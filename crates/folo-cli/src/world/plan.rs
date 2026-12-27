@@ -3,18 +3,15 @@
 //! or synthetic initial states, with optional matched-seed random baseline comparison.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 use folo_api::json;
+use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
 use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, Environment, create_env};
 use folo_data::{Image, mix_seed};
-use folo_nn::Module;
 use folo_world::{
-    PlannerConfig, PlannerKind, RolloutEngine, SampleConfig, SpatialCodec, VelocityOutput, WorldModel,
-    WorldModelConfig, WorldPlanner, WorldWeightsMeta,
+    PlannerConfig, PlannerKind, RolloutEngine, SampleConfig, WorldModel, WorldPlanner, WorldWeightsMeta,
 };
 use serde_json::json;
 
@@ -31,77 +28,7 @@ use super::{
     resolve_world_device, solver_name, validate_env_name, world_error,
 };
 
-/// Arc-backed [`WorldModel`] wrapper shared across rollout, temporal detection, and MPC planners.
-pub(crate) struct SharedWorldModel<W>(Arc<W>);
-
-impl<W> SharedWorldModel<W> {
-    pub(crate) fn new(model: W) -> Self {
-        Self(Arc::new(model))
-    }
-    pub(crate) fn inner(&self) -> &W {
-        self.0.as_ref()
-    }
-}
-
-impl<W> Clone for SharedWorldModel<W> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<W: WorldModel + 'static> Module for SharedWorldModel<W> {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("", self.0.as_ref());
-    }
-}
-
-impl<W: WorldModel + 'static> WorldModel for SharedWorldModel<W> {
-    fn config(&self) -> &WorldModelConfig {
-        self.0.config()
-    }
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.0.predict_velocity(x_t, context, t, tau, action)
-    }
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.0.memory_shape(batch, latent_hw)
-    }
-    fn memory_dtype(&self, default_dtype: DType) -> DType {
-        self.0.memory_dtype(default_dtype)
-    }
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.0.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
-    }
-    fn native_sampler(&self) -> Option<folo_world::NativeSampler<'_>> {
-        self.0.native_sampler()
-    }
-    fn supports_action_history(&self) -> bool {
-        self.0.supports_action_history()
-    }
-    fn codec(&self) -> &dyn SpatialCodec {
-        self.0.codec()
-    }
-    fn device(&self) -> Device {
-        self.0.device()
-    }
-    fn weight_dtype(&self) -> DType {
-        self.0.weight_dtype()
-    }
-}
+folo_world::define_shared_world_model!(SharedWorldModel);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_planner_config_common(
