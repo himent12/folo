@@ -6,9 +6,9 @@
 mod common;
 
 use common::{
-    assert_match, assert_near, cmd_json, cmd_lines, cmd_ok, events_of, first_event, invalid_config,
-    omni_detect, omni_resume, omni_train, rl_resume, rl_train, s, save_tiny_model, save_tiny_omni,
-    synth_arena, write_rgb,
+    OmniOptions, TINY_JOINT_STEP, assert_match, assert_near, cmd_json, cmd_lines, cmd_ok, events_of,
+    first_event, invalid_config, omni_detect, omni_resume, omni_train, rl_resume, rl_train, s,
+    save_tiny_model, save_tiny_omni, synth_arena, write_rgb,
 };
 use folo_test_support::TestDir;
 use serde_json::json;
@@ -50,7 +50,7 @@ fn omni_train_sota_v2_adaptive_balance_and_low_coverage_transfer_warning() {
             "--output",
             s(&dir.join("run_xfer")),
         ],
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 12",
+        &format!("{TINY_JOINT_STEP} --seed 12"),
     );
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stderr.matches("warning: low warm-start transfer coverage").count(), 1, "{stderr}");
@@ -75,7 +75,7 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
     let ds = dir.join("arena_ds");
     synth_arena("omni", &ds, "--episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 111");
     let model = dir.join("tiny_omni.folo");
-    save_tiny_omni(&model, "arena", 2, false, true, true, None, 109);
+    save_tiny_omni(&model, "arena", 109, OmniOptions { object_prior: true, ..Default::default() });
 
     let sota_policy = dir.join("sota_policy.folo");
     let rl_sota = cmd_ok(
@@ -136,7 +136,12 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
         &["omni", "synth", "--env", "drive", "--out", s(&cont_ds)],
         "--continuous --episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 112",
     );
-    save_tiny_omni(&cont_model, "drive", 2, true, true, true, None, 109);
+    save_tiny_omni(
+        &cont_model,
+        "drive",
+        109,
+        OmniOptions { continuous: true, object_prior: true, ..Default::default() },
+    );
     invalid_config(
         &rl_train(&cont_model, &cont_ds, &dir.join("bad_cont_q.folo")),
         "--q-critic --iterations 1 --hidden-dim 32 --device cpu",

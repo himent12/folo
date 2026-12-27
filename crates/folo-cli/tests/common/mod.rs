@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_test_support::ChildGuard;
+use folo_data::world::{ActionSpace, EnvConfig, create_env, env_entity_classes};
+use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniWeightsMeta, save_omni_weights};
+use folo_test_support::{ChildGuard, TestDir};
+use folo_world::{OdeSolver, WorldActionConfig};
 use serde_json::Value;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -685,26 +688,54 @@ pub fn assert_near(v: &Value, want: f64, tol: f64) {
     );
 }
 
-/// Save a deterministic small Omni checkpoint for the given environment and context length.
-pub fn tiny_omni(path: &Path, env: &str, ctx: usize) {
-    let _ = save_tiny_omni(path, env, ctx, false, true, false, None, 7);
+/// Common flags for one tiny joint CPU training step with EMA disabled.
+pub const TINY_JOINT_STEP: &str =
+    "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema";
+
+/// Keep the scratch directory alive until the seeded model's last reader exits.
+pub fn omni_fixture(tag: &str, file: &str, env: &str) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(tag);
+    let model = dir.join(file);
+    tiny_omni(&model, env, 7);
+    (dir, model)
+}
+
+/// Save a two-frame, discrete-action Omni checkpoint with the environment's class names.
+pub fn tiny_omni(path: &Path, env: &str, seed: u64) -> (OmniModelConfig, ActionSpace) {
+    save_tiny_omni(path, env, seed, OmniOptions::default())
+}
+
+fn write_omni(path: &Path, cfg: OmniModelConfig, space: Option<ActionSpace>, seed: u64) -> OmniModelConfig {
+    let model =
+        FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).expect("construct tiny omni");
+    let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, space).expect("omni meta");
+    save_omni_weights(path, &model, &meta, None).expect("save tiny omni");
+    meta.model
+}
+
+fn environment(
+    name: &str,
+    size: usize,
+    continuous: Option<bool>,
+    class_names: Option<Vec<String>>,
+) -> (ActionSpace, WorldActionConfig, Vec<String>) {
+    let config = EnvConfig { resolution: [size as u32; 2], max_steps: 16, continuous, ..Default::default() };
+    let space = create_env(name, config).expect("built-in env").action_space();
+    let action = WorldActionConfig::from_action_space(&space).expect("action config");
+    let classes = class_names.unwrap_or_else(|| {
+        env_entity_classes(name).expect("env classes").iter().map(|c| (*c).to_string()).collect()
+    });
+    (space, action, classes)
 }
 
 /// Save a seeded Omni fixture with a custom class count and optional names.
 pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usize, seed: u64) {
-    let mut cfg = folo_omni::OmniModelConfig::new(
-        folo_omni::OmniScale::TinyTest,
-        [32, 32],
-        num_classes,
-        2,
-        folo_world::WorldActionConfig::Discrete { num_actions: 4 },
-    );
+    let action = WorldActionConfig::Discrete { num_actions: 4 };
+    let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], num_classes, 2, action);
     if !class_names.is_empty() {
         cfg = cfg.with_class_names(class_names.iter().map(|s| (*s).to_string()).collect());
     }
-    let model = folo_omni::FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    let meta = folo_omni::OmniWeightsMeta::new(cfg, folo_world::OdeSolver::Euler, 1, None).unwrap();
-    folo_omni::save_omni_weights(path, &model, &meta, None).unwrap();
+    write_omni(path, cfg, None, seed);
 }
 
 /// Save a seeded V2 nano detector with the supplied classes and canvas size.
@@ -716,56 +747,30 @@ pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) 
     m.save(path).unwrap();
 }
 
-/// Save matching latent Omni and VAE checkpoints with the requested spatial scale.
+/// Save matching 128px latent Omni and four-channel VAE checkpoints.
 pub fn save_tiny_latent_omni_and_vae(
     omni_path: &Path,
     vae_path: &Path,
     env_name: Option<&str>,
     class_names: Option<Vec<String>>,
-    downsample: usize,
-    latent_channels: usize,
     seed: u64,
 ) {
-    let size = 32 * downsample;
-    let vae = save_vae(vae_path, seed + 100, 0.5, latent_channels, downsample);
-    let (space, act_cfg, classes) = if let Some(env_name) = env_name {
-        let env = folo_data::world::create_env(
-            env_name,
-            folo_data::world::EnvConfig {
-                resolution: [size as u32, size as u32],
-                max_steps: 16,
-                ..Default::default()
-            },
-        )
-        .expect("create env");
-        let space = env.action_space();
-        let act_cfg = folo_world::WorldActionConfig::from_action_space(&space).expect("action config");
-        let classes = class_names.unwrap_or_else(|| {
-            folo_data::world::env_entity_classes(env_name)
-                .expect("classes")
-                .iter()
-                .map(|c| (*c).to_string())
-                .collect()
-        });
-        (Some(space), act_cfg, classes)
+    let vae = save_tiny_vae(vae_path, seed + 100, 0.5);
+    let vae_cfg = vae.config();
+    let size = 32 * vae_cfg.downsample;
+    let (space, action, classes) = if let Some(name) = env_name {
+        let (space, action, classes) = environment(name, size, None, class_names);
+        (Some(space), action, classes)
     } else {
-        (None, folo_world::WorldActionConfig::Discrete { num_actions: 4 }, class_names.unwrap_or_default())
+        (None, WorldActionConfig::Discrete { num_actions: 4 }, class_names.unwrap_or_default())
     };
-    let mut cfg = folo_omni::OmniModelConfig::new(
-        folo_omni::OmniScale::TinyTest,
-        [size, size],
-        classes.len().max(1),
-        2,
-        act_cfg,
-    )
-    .with_latent(latent_channels, downsample)
-    .with_class_names(classes);
+    let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [size; 2], classes.len().max(1), 2, action)
+        .with_latent(vae_cfg.latent_channels, vae_cfg.downsample)
+        .with_class_names(classes);
     if space.is_some() {
         cfg = cfg.with_reward_done(true);
     }
-    let model = folo_omni::FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).unwrap();
-    let meta = folo_omni::OmniWeightsMeta::new(cfg, folo_world::OdeSolver::Euler, 1, space).unwrap();
-    folo_omni::save_omni_weights(omni_path, &model, &meta, None).unwrap();
+    write_omni(omni_path, cfg, space, seed);
     let fp = folo_omni::vae_fingerprint(&vae).unwrap();
     insert_meta_keys(
         omni_path,
@@ -773,58 +778,34 @@ pub fn save_tiny_latent_omni_and_vae(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Differences from the default seeded Omni checkpoint.
+#[derive(Default)]
+pub struct OmniOptions {
+    /// Request continuous actions from the environment.
+    pub continuous: bool,
+    /// Write legacy weights without the action space metadata.
+    pub omit_action_space: bool,
+    /// Enable the object prior.
+    pub object_prior: bool,
+    /// Override the built-in entity class names.
+    pub classes: Option<Vec<String>>,
+}
+
+/// Save a two-frame Omni checkpoint, returning the actual action space even for legacy metadata.
 pub fn save_tiny_omni(
     path: &Path,
-    env_name: &str,
-    context_len: usize,
-    continuous: bool,
-    save_action_space: bool,
-    object_prior: bool,
-    class_override: Option<Vec<String>>,
+    env: &str,
     seed: u64,
-) -> (folo_omni::OmniModelConfig, folo_data::world::ActionSpace) {
-    let env = folo_data::world::create_env(
-        env_name,
-        folo_data::world::EnvConfig {
-            resolution: [32, 32],
-            max_steps: 16,
-            continuous: Some(continuous),
-            ..Default::default()
-        },
-    )
-    .expect("built-in env");
-    let space = env.action_space();
-    let act_cfg = folo_world::WorldActionConfig::from_action_space(&space).expect("action config");
-    let classes: Vec<String> = class_override.unwrap_or_else(|| {
-        folo_data::world::env_entity_classes(env_name)
-            .expect("env classes")
-            .iter()
-            .map(|c| (*c).to_string())
-            .collect()
-    });
-    let mut cfg = folo_omni::OmniModelConfig::new(
-        folo_omni::OmniScale::TinyTest,
-        [32, 32],
-        classes.len(),
-        context_len,
-        act_cfg,
-    )
-    .with_class_names(classes)
-    .with_reward_done(true);
-    if object_prior {
+    opts: OmniOptions,
+) -> (OmniModelConfig, ActionSpace) {
+    let (space, action, classes) = environment(env, 32, Some(opts.continuous), opts.classes);
+    let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), 2, action)
+        .with_class_names(classes)
+        .with_reward_done(true);
+    if opts.object_prior {
         cfg = cfg.with_object_prior(true);
     }
-    let model = folo_omni::FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed))
-        .expect("construct tiny omni");
-    let meta = folo_omni::OmniWeightsMeta::new(
-        cfg.clone(),
-        folo_world::OdeSolver::Euler,
-        1,
-        save_action_space.then(|| space.clone()),
-    )
-    .expect("omni meta");
-    folo_omni::save_omni_weights(path, &model, &meta, None).expect("save tiny omni");
+    let cfg = write_omni(path, cfg, (!opts.omit_action_space).then(|| space.clone()), seed);
     (cfg, space)
 }
 

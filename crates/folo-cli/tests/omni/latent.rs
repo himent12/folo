@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::common::{
     assert_match, cmd_lines, cmd_ok, edit_folo_meta, invalid_config, s, save_tiny_latent_omni_and_vae,
-    save_tiny_omni, save_vae, varr, write_rgb,
+    save_vae, tiny_omni, varr, write_rgb,
 };
 
 #[test]
@@ -23,8 +23,8 @@ fn omni_latent_vae_detect_rollout_plan_bench_and_guards() {
     let wrong_vae_ch = dir.join("wrong_vae_ch.folo");
     let pixel_model = dir.join("tiny_pixel_omni.folo");
 
-    save_tiny_latent_omni_and_vae(&latent_model, &vae_path, Some("arena"), None, 4, 4, 41);
-    save_tiny_omni(&pixel_model, "arena", 2, false, true, false, None, 42);
+    save_tiny_latent_omni_and_vae(&latent_model, &vae_path, Some("arena"), None, 41);
+    tiny_omni(&pixel_model, "arena", 42);
 
     // Mismatched VAEs: (a) different weights -> fingerprint mismatch, (b) different channels.
     save_vae(&wrong_vae_fp, 999, 0.5, 4, 4);

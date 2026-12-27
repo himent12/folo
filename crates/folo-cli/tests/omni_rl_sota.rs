@@ -8,9 +8,9 @@ mod common;
 use std::path::Path;
 
 use common::{
-    assert_invalid_configs, assert_match, cmd_err, cmd_lines, cmd_ok, events_of, first_event, invalid_config,
-    omni_resume, omni_train, rl_resume, rl_train, s, save_tiny_omni, save_tiny_policy, save_tiny_vae,
-    synth_arena, varr, write_rgb,
+    OmniOptions, assert_invalid_configs, assert_match, cmd_err, cmd_lines, cmd_ok, events_of, first_event,
+    invalid_config, omni_resume, omni_train, rl_resume, rl_train, s, save_tiny_omni, save_tiny_policy,
+    save_tiny_vae, synth_arena, tiny_omni, varr, write_rgb,
 };
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
@@ -43,7 +43,7 @@ fn omni_rl_train_and_policy_guided_plan() {
     let ds = dir.join("arena_ds");
     synth_arena("omni", &ds, "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 31");
     let model = dir.join("tiny_omni.folo");
-    save_tiny_omni(&model, "arena", 2, false, true, false, None, 19);
+    tiny_omni(&model, "arena", 19);
 
     let policy_path = dir.join("policy.folo");
     let objectives = "--objective neural-reward:1.0 --objective approach:player:star:0.5";
@@ -162,12 +162,15 @@ fn omni_train_and_rl_train_latent_with_vae() {
         &rl_train(&best_weights, &ds, &policy_path),
         "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
     );
-    let rl_latent = cmd_ok(
-        &latent_rl(&best_weights, &vae_path, &ds, &policy_path),
-        "--iterations 1 --batch-size 1 --horizon 1 --hidden-dim 16 --critics 1 --steps 1 --device cpu",
-    );
-    assert_match(&rl_latent, json!({"event": "done", "latent_space": true}));
-    assert!(policy_path.is_file());
+    let train_policy = |weights: &Path, output: &Path| {
+        let result = cmd_ok(
+            &latent_rl(weights, &vae_path, &ds, output),
+            "--iterations 1 --batch-size 1 --horizon 1 --hidden-dim 16 --critics 1 --steps 1 --device cpu",
+        );
+        assert_match(&result, json!({"event": "done", "latent_space": true}));
+        assert!(output.is_file());
+    };
+    train_policy(&best_weights, &policy_path);
 
     // Mismatched VAE weights or scale rejected before creating output dirs across best/last/exported_f16.
     let exported_f16 = dir.join("latent_best_f16.folo");
@@ -190,20 +193,14 @@ fn omni_train_and_rl_train_latent_with_vae() {
         }
     }
 
-    let policy_from_ckpt = dir.join("latent_policy_ckpt.folo");
-    let rl_ckpt = cmd_ok(
-        &latent_rl(&last_ckpt, &vae_path, &ds, &policy_from_ckpt),
-        "--iterations 1 --batch-size 1 --horizon 1 --hidden-dim 16 --critics 1 --steps 1 --device cpu",
-    );
-    assert_match(&rl_ckpt, json!({"event": "done", "latent_space": true}));
-    assert!(policy_from_ckpt.is_file());
+    train_policy(&last_ckpt, &dir.join("latent_policy_ckpt.folo"));
 }
 
 #[test]
 fn omni_detect_no_anticipate_and_conflict_error() {
     let dir = TestDir::new("cli-omni-no-anticipate");
     let model = dir.join("tiny_omni.folo");
-    save_tiny_omni(&model, "arena", 2, false, true, false, None, 19);
+    tiny_omni(&model, "arena", 19);
     let frames_dir = dir.join("frames");
     write_rgb(&frames_dir.join("0000.png"), 32, 32, [30, 120, 200]);
     write_rgb(&frames_dir.join("0001.png"), 32, 32, [35, 130, 210]);
@@ -226,7 +223,7 @@ fn omni_rl_train_path_alias_empty_flags_survive_zero_and_deferred_output_dir() {
     let ds = dir.join("arena_ds");
     synth_arena("omni", &ds, "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 61");
     let (model, vae) = (dir.join("tiny_omni.folo"), dir.join("tiny_vae.folo"));
-    save_tiny_omni(&model, "arena", 2, false, true, false, None, 19);
+    tiny_omni(&model, "arena", 19);
     save_tiny_vae(&vae, 23, 1.0);
     let world_yaml = ds.join("world.yaml");
     let yaml_before = std::fs::read(&world_yaml).unwrap();
@@ -265,7 +262,7 @@ fn omni_policy_action_space_validation_and_legacy_image_adoption() {
     let disc_ds = dir.join("arena_disc");
     synth_arena("omni", &disc_ds, "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 71");
     let disc_model = dir.join("disc_model.folo");
-    let (disc_cfg, disc_space) = save_tiny_omni(&disc_model, "arena", 2, false, true, false, None, 19);
+    let (disc_cfg, disc_space) = tiny_omni(&disc_model, "arena", 19);
     let ActionSpace::Discrete { mut names } = disc_space else { panic!("discrete") };
     names.swap(0, 1);
     let swapped_policy = dir.join("swapped_disc_policy.folo");
@@ -299,7 +296,12 @@ fn omni_policy_action_space_validation_and_legacy_image_adoption() {
 
     // Legacy weights without saved action_space adopt the policy's validated action_space.
     let legacy_model = dir.join("legacy_disc_model.folo");
-    let (legacy_cfg, legacy_space) = save_tiny_omni(&legacy_model, "arena", 2, false, false, false, None, 19);
+    let (legacy_cfg, legacy_space) = save_tiny_omni(
+        &legacy_model,
+        "arena",
+        19,
+        OmniOptions { omit_action_space: true, ..Default::default() },
+    );
     let ActionSpace::Discrete { names: legacy_names } = legacy_space else { panic!("discrete") };
     let custom_names: Vec<String> = (0..legacy_names.len()).map(|i| format!("custom_move_{i}")).collect();
     let custom_policy = dir.join("custom_legacy_policy.folo");
@@ -320,7 +322,8 @@ fn omni_policy_action_space_validation_and_legacy_image_adoption() {
         "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --continuous --seed 74",
     );
     let cont_model = dir.join("cont_model.folo");
-    let (cont_cfg, cont_space) = save_tiny_omni(&cont_model, "arena", 2, true, true, false, None, 19);
+    let (cont_cfg, cont_space) =
+        save_tiny_omni(&cont_model, "arena", 19, OmniOptions { continuous: true, ..Default::default() });
     let ActionSpace::Continuous { dim, names: cnames, low, high } = cont_space else { panic!("continuous") };
     let wider_space = ActionSpace::Continuous {
         dim,

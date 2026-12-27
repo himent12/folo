@@ -20,9 +20,10 @@ mod temporal_confidence;
 use std::path::Path;
 
 use common::{
-    assert_cmd_errs, assert_describe_words, assert_described_args, assert_match, cmd_err, cmd_json,
-    cmd_lines, cmd_ok, described_arg, events_of, first_event, invalid_config, omni_detect, omni_resume,
-    omni_train, read_json, s, save_tiny_omni, synth_arena, synth_cli, tiny_omni, varr, write_rgb,
+    OmniOptions, TINY_JOINT_STEP, assert_cmd_errs, assert_describe_words, assert_described_args,
+    assert_match, cmd_err, cmd_json, cmd_lines, cmd_ok, described_arg, events_of, first_event,
+    invalid_config, omni_detect, omni_fixture, omni_resume, omni_train, read_json, s, save_tiny_omni,
+    synth_arena, synth_cli, tiny_omni, varr, write_rgb,
 };
 use folo_api::{OmniEvalReport, OmniRealWorldScorecard};
 use folo_core::rng::Rng;
@@ -114,7 +115,7 @@ fn rl_fit_protects_loose_recordings_before_creating_output_directories() {
     let dir = TestDir::new("cli-omni-fit-recordings");
     let ds = dir.join("replay");
     let model = dir.join("world.folo");
-    tiny_omni(&model, "arena", 2);
+    tiny_omni(&model, "arena", 7);
     synth_arena("world", &ds, "--format frames --episodes 2 --steps 2 --size 32 --val-fraction 0");
     let data = open_world(&ds).unwrap();
     let steps = data.loose_episode_files().find(|p| p.ends_with("steps.jsonl")).unwrap();
@@ -329,9 +330,7 @@ fn omni_train_rare_class_oversample_epochs_steps_and_resume() {
 
 #[test]
 fn omni_detect_single_temporal_and_anticipate() {
-    let dir = TestDir::new("cli-omni-detect");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "arena", 2);
+    let (dir, model) = omni_fixture("cli-omni-detect", "tiny_omni.folo", "arena");
 
     let img = dir.join("frame.png");
     write_rgb(&img, 32, 32, [40, 180, 220]);
@@ -396,7 +395,7 @@ fn omni_detect_single_temporal_and_anticipate() {
     assert!(ta.get("uncertainty").is_none(), "uncalibrated weights must omit anticipate.uncertainty");
     let (cal_model_p, _space) = {
         let p = dir.join("tiny_omni_calibrated.folo");
-        let (cfg, space) = save_tiny_omni(&p, "arena", 2, false, true, false, None, 7);
+        let (cfg, space) = tiny_omni(&p, "arena", 7);
         let m = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(7)).unwrap();
         let cal = folo_omni::OmniCalibration {
             cls_temperature: 1.5,
@@ -429,9 +428,7 @@ fn omni_detect_single_temporal_and_anticipate() {
 
 #[test]
 fn omni_rollout_env_and_image_with_saved_frames() {
-    let dir = TestDir::new("cli-omni-rollout");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "arena", 2);
+    let (dir, model) = omni_fixture("cli-omni-rollout", "tiny_omni.folo", "arena");
 
     let lines = cmd_lines(
         &["omni", "rollout", "--model", s(&model), "--env", "arena"],
@@ -474,9 +471,7 @@ fn omni_rollout_env_and_image_with_saved_frames() {
 
 #[test]
 fn forecast_filter_preserves_the_first_step_and_only_changes_detections() {
-    let dir = TestDir::new("cli-forecast-boxes");
-    let model = dir.join("omni.folo");
-    tiny_omni(&model, "arena", 2);
+    let (_dir, model) = omni_fixture("cli-forecast-boxes", "omni.folo", "arena");
     let run = |extra: &str| {
         cmd_lines(
             &["omni", "rollout", "--model", s(&model), "--env", "arena"],
@@ -507,9 +502,7 @@ fn forecast_filter_preserves_the_first_step_and_only_changes_detections() {
 
 #[test]
 fn omni_plan_strategies_and_objectives() {
-    let dir = TestDir::new("cli-omni-plan");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "breakout", 2);
+    let (dir, model) = omni_fixture("cli-omni-plan", "tiny_omni.folo", "breakout");
 
     let mut plan = vec!["omni", "plan", "--model", s(&model), "--env", "breakout"];
     for objective in [
@@ -551,9 +544,7 @@ fn omni_plan_strategies_and_objectives() {
 
 #[test]
 fn omni_bench_and_export() {
-    let dir = TestDir::new("cli-omni-bench-export");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "breakout", 2);
+    let (dir, model) = omni_fixture("cli-omni-bench-export", "tiny_omni.folo", "breakout");
 
     let report_path = dir.join("report.json");
     let raw = cmd_ok(
@@ -640,10 +631,7 @@ fn omni_bench_continuous_workflow_and_class_remap_validation() {
         &cont_ds,
         "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --continuous --seed 4",
     );
-    cmd_ok(
-        &omni_train(&cont_ds, &cont_run),
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema",
-    );
+    cmd_ok(&omni_train(&cont_ds, &cont_run), TINY_JOINT_STEP);
     let cont_rep: OmniEvalReport = serde_json::from_value(cmd_ok(
         &["omni", "bench", "--model", s(&cont_run.join("weights/best.folo"))],
         "--env arena --episodes 1 --horizon 2 --stress none --counterfactual-pairs 1 --denoise-steps 1 --device cpu --seed 3",
@@ -651,17 +639,13 @@ fn omni_bench_continuous_workflow_and_class_remap_validation() {
     .unwrap();
     assert!(cont_rep.env_name == "arena" && cont_rep.world.psnr_1.is_some());
 
-    let permuted = dir.join("breakout_permuted.folo");
-    save_tiny_omni(
-        &permuted,
-        "breakout",
-        2,
-        false,
-        true,
-        false,
-        Some(vec!["brick".into(), "ball".into(), "paddle".into()]),
-        7,
-    );
+    let breakout = |file: &str, names: [&str; 3]| {
+        let path = dir.join(file);
+        let classes = Some(names.map(str::to_owned).into());
+        save_tiny_omni(&path, "breakout", 7, OmniOptions { classes, ..Default::default() });
+        path
+    };
+    let permuted = breakout("breakout_permuted.folo", ["brick", "ball", "paddle"]);
     let perm_rep: OmniEvalReport = serde_json::from_value(cmd_ok(
         &["omni", "bench", "--model", s(&permuted)],
         "--episodes 1 --horizon 2 --stress none --counterfactual-pairs 1 --denoise-steps 1 --device cpu --seed 5",
@@ -669,17 +653,7 @@ fn omni_bench_continuous_workflow_and_class_remap_validation() {
     .unwrap();
     assert_eq!(perm_rep.env_name, "breakout");
 
-    let mismatched = dir.join("breakout_bad_classes.folo");
-    save_tiny_omni(
-        &mismatched,
-        "breakout",
-        2,
-        false,
-        true,
-        false,
-        Some(vec!["paddle".into(), "ball".into(), "alien".into()]),
-        7,
-    );
+    let mismatched = breakout("breakout_bad_classes.folo", ["paddle", "ball", "alien"]);
     for extra in ["--env breakout", ""] {
         invalid_config(
             &["omni", "bench", "--model", s(&mismatched)],
@@ -726,7 +700,7 @@ fn omni_readiness_baselines_and_weights_roundtrip() {
 
     // Saved `.folo` omni weights run cleanly through `folo omni readiness --weights`.
     let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "arena", 2);
+    tiny_omni(&model, "arena", 7);
     let raw_w = cmd_ok(
         &["omni", "readiness", "--weights", s(&model)],
         "--env arena --episodes 1 --seed 5 --denoise-steps 1 --device cpu",
@@ -762,7 +736,7 @@ fn omni_error_codes_and_invalid_args() {
     let dir = TestDir::new("cli-omni-errors");
     let (missing, model, bogus) =
         (dir.join("missing.folo"), dir.join("tiny_omni.folo"), dir.join("bogus.folo"));
-    tiny_omni(&model, "arena", 2);
+    tiny_omni(&model, "arena", 7);
     std::fs::write(&bogus, b"not a folo file").unwrap();
     let (out_d, out_fp) = (dir.join("out"), dir.join("out.folo"));
     let (ms, bs, out_s, out_f) = (s(&model), s(&bogus), s(&out_d), s(&out_fp));

@@ -6,7 +6,8 @@ use folo_omni::OmniDiagnoseReport;
 use folo_test_support::TestDir;
 
 use crate::common::{
-    assert_invalid_configs, cmd_err, cmd_ok, read_json, s, save_tiny_omni, synth_arena, tiny_omni,
+    OmniOptions, assert_invalid_configs, cmd_err, cmd_ok, read_json, s, save_tiny_omni, synth_arena,
+    tiny_omni,
 };
 
 #[test]
@@ -17,7 +18,7 @@ fn omni_diagnose_runs_on_world_and_vision_datasets_and_writes_json() {
     let world_ds = dir.join("arena_world");
     let model = dir.join("arena_omni.folo");
     synth_arena("omni", &world_ds, "--episodes 4 --steps 4 --size 32 --val-fraction 0.25 --seed 11");
-    tiny_omni(&model, "arena", 2);
+    tiny_omni(&model, "arena", 7);
 
     let out_json = dir.join("diag_world.json");
     let diagnose = |dataset: &std::path::Path, extra: &[&str], flags: &str| {
@@ -72,7 +73,12 @@ fn omni_diagnose_runs_on_world_and_vision_datasets_and_writes_json() {
     write_yolo(&syn_cfg, &vis_ds, ImageFormat::Png).unwrap();
     let vis_classes = folo_data::open(&vis_ds).unwrap().classes;
     let vis_model = dir.join("vis_omni.folo");
-    let _ = save_tiny_omni(&vis_model, "pong", 2, false, true, false, Some(vis_classes), 13);
+    let _ = save_tiny_omni(
+        &vis_model,
+        "pong",
+        13,
+        OmniOptions { classes: Some(vis_classes), ..Default::default() },
+    );
     let vrec = cmd_ok(
         &["omni", "diagnose", "--model", s(&vis_model), "--dataset", s(&vis_ds), "--split", "train"],
         "--device cpu --max-images 2 --batch 2",
