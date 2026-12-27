@@ -19,6 +19,7 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_data::world::metrics::{MAX_PSNR_DB, capped_psnr};
 use serde::{Deserialize, Serialize};
 
 use super::model::WorldVae;
@@ -29,13 +30,6 @@ use crate::model::match_dtype;
 /// `sqrt(3)` so continuous uniform noise in `[-SQRT_3 * sigma, +SQRT_3 * sigma]` has nominal
 /// pre-clamp mean `0` and standard deviation `sigma` with zero `libm` calls.
 const SQRT_3: f32 = 1.732_050_8;
-
-/// Maximum PSNR reported in dB when MSE approaches zero.
-const MAX_SHIFT_PSNR_DB: f64 = 100.0;
-
-/// `ln(2)` split into high (33 significant bits) and low parts for IEEE-exact `ieee_ln`.
-const LN2_HI: f64 = f64::from_bits(0x3FE6_2E42_FEE0_0000);
-const LN2_LO: f64 = f64::from_bits(0x3DEA_39EF_3579_3C76);
 
 /// Deterministic unseen-venue domain-shift photometric presets evaluated by
 /// [`evaluate_vae_domain_shift`]: `(contrast_gain, brightness_shift, color_temp_shift)`.
@@ -460,42 +454,7 @@ fn check_closed_range_f32(val: f32, hi: f32, name: &str) -> Result<()> {
 /// Convert pixel MSE in `[0.0, 1.0]` to PSNR in dB capped at `100.0` using zero-`libm` IEEE `ln`.
 #[inline]
 fn mse_to_psnr_ieee(mse: f64) -> f64 {
-    if mse <= 1e-10 {
-        MAX_SHIFT_PSNR_DB
-    } else {
-        (-10.0 * ieee_ln(mse) / std::f64::consts::LN_10).clamp(0.0, MAX_SHIFT_PSNR_DB)
-    }
-}
-
-/// Natural logarithm `ln(x)` for positive finite `f64` using IEEE 754 basic operations only
-/// (`+ - * /` and bit extraction, zero `libm`).
-fn ieee_ln(x: f64) -> f64 {
-    if x == 1.0 {
-        return 0.0;
-    }
-    let mut v = x;
-    let mut exp: i32 = 0;
-    if v < f64::from_bits(0x0010_0000_0000_0000) {
-        v *= f64::from_bits(0x4350_0000_0000_0000);
-        exp -= 54;
-    }
-    let bits = v.to_bits();
-    exp += ((bits >> 52) & 0x7FF) as i32 - 1023;
-    let mut m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
-    if m >= std::f64::consts::SQRT_2 {
-        m *= 0.5;
-        exp += 1;
-    }
-    let u = (m - 1.0) / (m + 1.0);
-    let u2 = u * u;
-    let mut term = u;
-    let mut sum = u;
-    for i in 1..=12 {
-        term *= u2;
-        sum += term / (2 * i + 1) as f64;
-    }
-    let k = exp as f64;
-    k * LN2_HI + (2.0 * sum + k * LN2_LO)
+    if mse <= 1e-10 { MAX_PSNR_DB } else { capped_psnr(mse) }
 }
 
 #[cfg(test)]
@@ -505,22 +464,16 @@ mod tests {
     #[test]
     fn ieee_ln_and_mse_to_psnr_match_reference_across_orders_of_magnitude() {
         for &mse in &[1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 0.0625, 0.25, 1.0] {
-            let got_ln = ieee_ln(mse);
-            let want_ln = mse.ln();
-            assert!((got_ln - want_ln).abs() < 1e-13, "ieee_ln({mse}): got={got_ln}, want={want_ln}");
             let got_psnr = mse_to_psnr_ieee(mse);
-            let want_psnr = if mse <= 1e-10 {
-                MAX_SHIFT_PSNR_DB
-            } else {
-                (-10.0 * mse.log10()).clamp(0.0, MAX_SHIFT_PSNR_DB)
-            };
+            let want_psnr =
+                if mse <= 1e-10 { MAX_PSNR_DB } else { (-10.0 * mse.log10()).clamp(0.0, MAX_PSNR_DB) };
             assert!(
                 (got_psnr - want_psnr).abs() < 1e-11,
                 "mse_to_psnr_ieee({mse}): got={got_psnr}, want={want_psnr}"
             );
         }
-        assert_eq!(mse_to_psnr_ieee(0.0), MAX_SHIFT_PSNR_DB);
-        assert_eq!(mse_to_psnr_ieee(1e-12), MAX_SHIFT_PSNR_DB);
+        assert_eq!(mse_to_psnr_ieee(0.0), MAX_PSNR_DB);
+        assert_eq!(mse_to_psnr_ieee(1e-12), MAX_PSNR_DB);
         assert!((mse_to_psnr_ieee(0.0625) - 12.041_199_826_559_248).abs() < 1e-11);
     }
 

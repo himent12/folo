@@ -6,7 +6,7 @@ use folo_data::world::{DoneFlag, StepOut, l1, motion_delta_error, motion_delta_l
 use rayon::prelude::*;
 
 use super::tracking::{EntityStepCounts, score_step_entities};
-use super::{env_err, finite_psnr, validate_prediction};
+use super::{env_err, report_psnr, validate_prediction};
 use crate::world::config::WorldBenchConfig;
 use crate::world::report::{HorizonMetrics, HorizonStepMetrics, RewardDoneMetrics, clean_f64};
 use crate::world::{Result, WorldBenchError, WorldEntry};
@@ -226,11 +226,11 @@ fn score_horizon_step(
 ) -> Result<([f64; 8], EntityStepCounts)> {
     let step_mse = mse(pred_frame, &gt.frame).map_err(env_err)?;
     let step_l1 = l1(pred_frame, &gt.frame).map_err(env_err)?;
-    let step_psnr = finite_psnr(pred_frame, &gt.frame).map_err(env_err)?;
+    let step_psnr = report_psnr(step_mse);
     let step_ssim = if step_mse == 0.0 { 1.0 } else { ssim(pred_frame, &gt.frame).map_err(env_err)? };
     let step_m_l1 = motion_delta_l1(pred_prev, pred_frame).map_err(env_err)?;
     let step_m_err = motion_delta_error(pred_prev, pred_frame, gt_prev, &gt.frame).map_err(env_err)?;
-    let cl_psnr = finite_psnr(ctx_last, &gt.frame).map_err(env_err)?;
+    let cl_psnr = report_psnr(mse(ctx_last, &gt.frame).map_err(env_err)?);
     let entities = score_step_entities(env_name, pred_frame, gt, color_tol);
     Ok((
         [step_psnr, step_ssim, step_l1, step_mse, step_m_l1, step_m_err, cl_psnr, step_psnr - cl_psnr],

@@ -2,9 +2,9 @@
 
 use folo_api::{WorldEvalReport, WorldHorizonMetric};
 use folo_data::Image;
-use folo_data::world::{Action, ActionSpace, DoneFlag, motion_delta_error, motion_delta_l1, mse, psnr, ssim};
+use folo_data::world::metrics::capped_psnr;
+use folo_data::world::{Action, ActionSpace, DoneFlag, motion_delta_error, motion_delta_l1, mse, ssim};
 
-use super::MAX_EVAL_PSNR_DB;
 use crate::error::Result;
 
 pub(super) fn pair_actions(space: &ActionSpace, idx: usize) -> (Action, Action) {
@@ -46,11 +46,6 @@ pub(super) fn contrasting_action(space: &ActionSpace, current: &Action) -> Optio
     }
 }
 
-fn finite_psnr(a: &Image, b: &Image) -> Result<f64> {
-    let raw = psnr(a, b)?;
-    Ok(if raw.is_finite() { raw.clamp(0.0, MAX_EVAL_PSNR_DB) } else { MAX_EVAL_PSNR_DB })
-}
-
 pub(super) struct HorizonAccum {
     counts: Vec<u64>,
     non_finite: Vec<bool>,
@@ -90,11 +85,11 @@ impl HorizonAccum {
         gt: &Image,
     ) -> Result<()> {
         let m = mse(pred, gt)?;
-        let p = finite_psnr(pred, gt)?;
+        let p = capped_psnr(m);
         let s = if m == 0.0 { 1.0 } else { ssim(pred, gt)? };
         let dl1 = motion_delta_l1(pred_prev, pred)?;
         let merr = motion_delta_error(pred_prev, pred, gt_prev, gt)?;
-        let cl_p = finite_psnr(ctx_last, gt)?;
+        let cl_p = capped_psnr(mse(ctx_last, gt)?);
 
         self.counts[h] += 1;
         self.psnr_sum[h] += p;

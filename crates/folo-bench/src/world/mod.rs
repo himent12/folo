@@ -41,7 +41,7 @@ pub use report::{
 pub const WORLD_BENCH_ENGINE_VERSION: u32 = 1;
 
 /// Finite upper cap (in dB) for exact-match or ultra-low-MSE PSNR so reports never emit `Infinity` or `NaN`.
-pub const MAX_PSNR_DB: f64 = 100.0;
+pub const MAX_PSNR_DB: f64 = folo_data::world::metrics::MAX_PSNR_DB;
 
 /// Errors returned by the world-model benchmark suite.
 #[derive(Clone, Debug, PartialEq, Eq)]
