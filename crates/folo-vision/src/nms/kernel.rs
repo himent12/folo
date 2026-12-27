@@ -321,6 +321,19 @@ fn nms_sorted_inner(
     track_owner: bool,
     diou: bool,
 ) -> (Vec<usize>, Vec<u32>) {
+    suppress_prefix(boxes, boxes.len(), iou_thr, limit, track_owner, diou)
+}
+
+// Only the score-ordered prefix may win. Every winner still suppresses
+// matching boxes in the entire suffix, including the unsorted tail.
+fn suppress_prefix(
+    boxes: &[Xyxy],
+    prefix: usize,
+    iou_thr: f32,
+    limit: usize,
+    track_owner: bool,
+    diou: bool,
+) -> (Vec<usize>, Vec<u32>) {
     let n = boxes.len();
     let mut keep = Vec::new();
     let mut owner = if track_owner { vec![u32::MAX; n] } else { Vec::new() };
@@ -341,7 +354,7 @@ fn nms_sorted_inner(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = all_finite;
 
-    for i in 0..n {
+    for i in 0..prefix {
         if suppressed[i] {
             continue;
         }
@@ -404,6 +417,16 @@ fn score_order(scores: &[f32], idx: &mut [u32]) {
     });
 }
 
+// Unsigned ascending key for the same order as score_order. Negative
+// floats already have descending magnitude order. Reverse the low 31
+// bits for nonnegative values, leaving +0 just before -0. The index
+// breaks ties, including between NaNs and negative infinity.
+fn score_key(score: f32, index: u32) -> u64 {
+    let bits = nan_last(score).to_bits();
+    let rank = if bits >> 31 == 0 { bits ^ 0x7fff_ffff } else { bits };
+    (u64::from(rank) << 32) | u64::from(index)
+}
+
 fn validate_batched(ctx: &str, boxes: &[Xyxy], scores: &[f32], classes: &[u32]) {
     assert_eq!(boxes.len(), scores.len(), "{ctx}: boxes/scores length mismatch");
     assert_eq!(boxes.len(), classes.len(), "{ctx}: boxes/classes length mismatch");
@@ -416,8 +439,9 @@ pub(super) fn bucket_by_class(order: &[u32], classes: &[u32]) -> (Vec<u32>, Vec<
     let max_class = classes.iter().copied().max().unwrap_or(0) as usize;
     if max_class <= n.max(1024) {
         let mut starts = vec![0usize; max_class + 2];
-        for &c in classes {
-            starts[c as usize + 1] += 1;
+        // A capped pass can supply only the highest-scoring indices.
+        for &id in order {
+            starts[classes[id as usize] as usize + 1] += 1;
         }
         for c in 0..=max_class {
             starts[c + 1] += starts[c];
@@ -512,12 +536,55 @@ pub(super) fn batched_nms_inner(
     if n == 0 || max_det == 0 {
         return (Vec::new(), None);
     }
-    let mut order: Vec<u32> = (0..n as u32).collect();
-    score_order(scores, &mut order);
+    let run = |indices: &[u32], prefix: usize| {
+        suppress_ordered(boxes, classes, indices, prefix, iou_thr, max_det, agnostic, track_owner, diou)
+    };
+    // Greedy suppression never changes an earlier winner. A prefix that
+    // yields the global limit is therefore conclusive. Leave room for some
+    // overlaps and only pay for selection when most of the sort can go away.
+    if n < 128 || max_det > n / 4 {
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        score_order(scores, &mut order);
+        return run(&order, n);
+    }
+    let end = 2 * max_det;
+    let mut keys: Vec<_> = scores.iter().enumerate().map(|(i, &s)| score_key(s, i as u32)).collect();
+    keys.select_nth_unstable(end);
+    keys[..end].sort_unstable();
+    // Fusion still needs each winner to suppress lower-ranked boxes.
+    // Their order doesn't matter unless we need more winners.
+    let len = if track_owner { n } else { end };
+    let mut order: Vec<u32> = keys[..len].iter().map(|&k| k as u32).collect();
+    let partial = run(&order, end);
+    // If every tail candidate has an owner, there are no more winners.
+    if partial.0.len() == max_det || partial.1.as_ref().is_some_and(|own| !own.contains(&u32::MAX)) {
+        return partial;
+    }
+    drop(partial);
+    keys[end..].sort_unstable();
+    order.truncate(end);
+    order.extend(keys[end..].iter().map(|&k| k as u32));
+    drop(keys);
+    run(&order, n)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn suppress_ordered(
+    boxes: &[Xyxy],
+    classes: &[u32],
+    order: &[u32],
+    prefix: usize,
+    iou_thr: f32,
+    max_det: usize,
+    agnostic: bool,
+    track_owner: bool,
+    diou: bool,
+) -> (Vec<usize>, Option<Vec<u32>>) {
+    let n = boxes.len();
+    debug_assert!(!track_owner || order.len() == n);
     if agnostic {
         let sorted: Vec<Xyxy> = order.iter().map(|&i| boxes[i as usize]).collect();
-        let (kept_s, own_s) = nms_sorted_inner(&sorted, iou_thr, max_det, track_owner, diou);
+        let (kept_s, own_s) = suppress_prefix(&sorted, prefix, iou_thr, max_det, track_owner, diou);
         let kept = kept_s.into_iter().map(|k| order[k] as usize).collect();
         let own = track_owner.then(|| {
             let mut own = vec![u32::MAX; n];
@@ -531,25 +598,46 @@ pub(super) fn batched_nms_inner(
         return (kept, own);
     }
 
-    let (bucketed, ranges) = bucket_by_class(&order, classes);
+    let (bucketed, ranges) = bucket_by_class(order, classes);
+    // Before suppression the mask marks the sorted prefix. Afterwards
+    // reuse the same allocation to mark survivors.
+    let mut marked = vec![false; n];
+    let has_tail = prefix < order.len();
+    if has_tail {
+        for &id in &order[..prefix] {
+            marked[id as usize] = true;
+        }
+    }
     let run_bucket = |&(lo, hi): &(usize, usize)| -> (Vec<u32>, Vec<u32>) {
         let ids = &bucketed[lo..hi];
+        // Stable bucketing keeps potential winners before the unsorted tail.
+        let scan = if has_tail { ids.partition_point(|&id| marked[id as usize]) } else { ids.len() };
+        if scan == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let sorted: Vec<Xyxy> = ids.iter().map(|&i| boxes[i as usize]).collect();
-        let (k, own) = nms_sorted_inner(&sorted, iou_thr, max_det, track_owner, diou);
+        let (k, own) = suppress_prefix(&sorted, scan, iou_thr, max_det, track_owner, diou);
         (k.into_iter().map(|m| ids[m]).collect(), own)
     };
-    let parts: Vec<(Vec<u32>, Vec<u32>)> = if n >= PAR_BUCKETS {
+    let parts: Vec<(Vec<u32>, Vec<u32>)> = if order.len() >= PAR_BUCKETS {
         ranges.par_iter().map(run_bucket).collect()
     } else {
         ranges.iter().map(run_bucket).collect()
     };
-    let mut kept: Vec<u32> = parts.iter().flat_map(|(k, _)| k.iter().copied()).collect();
-    score_order(scores, &mut kept);
-    kept.truncate(max_det);
+    // Recover global order directly from the sorted indices. No second sort
+    // is needed and the original index still breaks score ties.
+    if has_tail {
+        marked.fill(false);
+    }
+    for &id in parts.iter().flat_map(|(k, _)| k) {
+        marked[id as usize] = true;
+    }
+    let kept: Vec<usize> =
+        order[..prefix].iter().map(|&id| id as usize).filter(|&id| marked[id]).take(max_det).collect();
     let owner = track_owner.then(|| {
         let mut global_pos = vec![u32::MAX; n];
         for (kp, &cand_id) in kept.iter().enumerate() {
-            global_pos[cand_id as usize] = kp as u32;
+            global_pos[cand_id] = kp as u32;
         }
         let mut owner = vec![u32::MAX; n];
         for (&(lo, hi), (bk_kept, bk_own)) in ranges.iter().zip(&parts) {
@@ -561,7 +649,7 @@ pub(super) fn batched_nms_inner(
         }
         owner
     });
-    (kept.into_iter().map(|i| i as usize).collect(), owner)
+    (kept, owner)
 }
 
 /// Shared class-aware bucketing driver for score-decaying NMS variants (Soft-NMS and Matrix-NMS).
@@ -619,6 +707,113 @@ pub(super) fn batched_soft_dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_ranks_follow_score_order() {
+        let scores = [
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -1.,
+            -0.,
+            0.,
+            -0.,
+            1.,
+            1.,
+            f32::INFINITY,
+            -f32::NAN,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MAX,
+            f32::MIN,
+        ];
+        let mut expected: Vec<u32> = (0..scores.len() as u32).collect();
+        let mut keys: Vec<_> = expected.iter().map(|&i| score_key(scores[i as usize], i)).collect();
+        score_order(&scores, &mut expected);
+        keys.sort_unstable();
+        assert!(keys.into_iter().map(|k| k as u32).eq(expected));
+    }
+
+    #[test]
+    fn capped_suppression_matches_full_order_including_tail_owners() {
+        // Equal scores straddle the cut. Sparse class IDs also exercise the
+        // stable-sort branch of bucketing. Each repeated box is owned by the
+        // first winner of its class at that location.
+        let n = 384;
+        let limit = 19;
+        let mut scores: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
+        scores[1] = f32::NAN;
+        scores[101] = f32::NEG_INFINITY;
+        scores[66] = -0.;
+        let boxes: Vec<_> = (0..n)
+            .map(|i| {
+                let x = (i % 47) as f32 * 8.;
+                Xyxy::new(x, 0., x + 4., 4.)
+            })
+            .collect();
+        for agnostic in [false, true] {
+            for diou in [false, true] {
+                for cls in [1, u32::MAX] {
+                    let classes: Vec<_> = (0..n).map(|i| if i % 3 == 0 { cls } else { 0 }).collect();
+                    let run = |cap, owners| {
+                        batched_nms_inner(&boxes, &scores, &classes, 0.5, cap, agnostic, owners, diou)
+                    };
+                    let (mut expected, owner) = run(n, true);
+                    expected.truncate(limit);
+                    let mut owner = owner.unwrap();
+                    for o in &mut owner {
+                        if *o >= limit as u32 {
+                            *o = u32::MAX;
+                        }
+                    }
+                    assert!(owner.contains(&u32::MAX));
+                    assert!(owner.iter().filter(|&&o| o == (limit - 1) as u32).count() > 1);
+                    assert_eq!(run(limit, false), (expected.clone(), None));
+                    assert_eq!(run(limit, true), (expected, Some(owner)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_prefix_continues_to_lower_scores() {
+        let n = 256;
+        let mut boxes = vec![Xyxy::new(0., 0., 2., 2.); n];
+        let classes = vec![1; n];
+        let scores = vec![0.5; n];
+        for i in [220, 229, 240] {
+            let x = i as f32;
+            boxes[i] = Xyxy::new(x, 0., x + 4., 4.);
+        }
+        for agnostic in [false, true] {
+            let run = |owners| batched_nms_inner(&boxes, &scores, &classes, 0.5, 3, agnostic, owners, false);
+            assert_eq!(run(false), (vec![0, 220, 229], None));
+            let mut expected = vec![0; n];
+            expected[220] = 1;
+            expected[229] = 2;
+            expected[240] = u32::MAX;
+            assert_eq!(run(true), (vec![0, 220, 229], Some(expected)));
+        }
+    }
+
+    #[test]
+    fn tail_owners_use_first_match_and_respect_absent_classes() {
+        // The first two boxes survive each other. Every other box would
+        // match both, but class 7 has no winner before the global cap.
+        let mut boxes = vec![Xyxy::new(1., 0., 5., 4.); 128];
+        boxes[8] = Xyxy::new(0., 0., 4., 4.);
+        boxes[9] = Xyxy::new(2., 0., 6., 4.);
+        let mut classes = vec![2; boxes.len()];
+        classes[127] = 7;
+        let mut scores = vec![0.1; boxes.len()];
+        scores[8] = 0.8;
+        scores[9] = 0.9;
+        let (kept, owners) = batched_nms_inner(&boxes, &scores, &classes, 0.5, 2, false, true, false);
+        assert_eq!(kept, [9, 8]);
+        let mut expected = vec![0; boxes.len()];
+        expected[8] = 1;
+        expected[127] = u32::MAX;
+        assert_eq!(owners.unwrap(), expected);
+    }
 
     #[test]
     fn partial_nan_boxes_never_falsely_suppress_and_match_avx2() {

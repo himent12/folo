@@ -235,6 +235,14 @@ back to scalar on non-finite logits; `folo-vision --bench post` `decode_head` me
 `0.215 ms`), class-aware batched NMS (`nms/kernel.rs`: AVX2-vectorised SoA suppression loops on x86-64, plus opt-in
 `NmsKind::Diou` DIoU-NMS and `NmsKind::{SoftLinear, SoftGaussian { sigma }}` Soft-NMS), COCO-style mAP@0.5 and
 mAP@0.5:0.95 (101-point interpolation), precision / recall / F1 curves, confusion matrix.
+
+When there are at least 128 candidates and at least four times as many candidates as `max_det`,
+greedy IoU and DIoU NMS first sort only the best `2 × max_det` candidates. Ties still favor the
+earlier input index. Once that group yields `max_det` survivors, no lower-ranked box can change
+the result. Fusion still assigns every suppressed box to its first matching winner, including boxes
+outside the sorted group. If overlap leaves too few winners and more are possible, NMS sorts
+the remaining candidates and runs the full pass. Soft-NMS and Matrix-NMS keep their own ordering.
+
 `Evaluator` (`metrics.rs`) and `CocoEval` (`cocoeval.rs`) reuse scratch buffers across images (packing sort keys into
 register-sized `(u64, u32)` tuples sorted in place without indirection) and accumulate AP in a single pass.
 When `EvalConfig::record_diagnostics` is enabled (opt-in via `EvalConfig::with_diagnostics()`, zero overhead when off),

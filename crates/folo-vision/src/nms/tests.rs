@@ -356,3 +356,207 @@ fn diou_nms_behavior_ownership_and_random_reference_parity() {
         }
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn naive_batched_ref(
+    boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    iou_thr: f32,
+    max_det: usize,
+    agnostic: bool,
+    track_owner: bool,
+    diou: bool,
+) -> (Vec<usize>, Option<Vec<u32>>) {
+    use crate::boxes::{IouKind, box_iou, iou};
+
+    let n = boxes.len();
+    if n == 0 || max_det == 0 {
+        return (Vec::new(), None);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        kernel::nan_last(scores[b]).total_cmp(&kernel::nan_last(scores[a])).then(a.cmp(&b))
+    });
+    let mut kept = Vec::new();
+    let mut suppressed = vec![false; n];
+    let mut owner = vec![u32::MAX; n];
+    for (pos, &i) in order.iter().enumerate() {
+        if suppressed[i] {
+            continue;
+        }
+        let kp = kept.len() as u32;
+        kept.push(i);
+        owner[i] = kp;
+        for &j in &order[pos + 1..] {
+            if suppressed[j] || (!agnostic && classes[i] != classes[j]) {
+                continue;
+            }
+            let hit = if diou {
+                iou(&boxes[i], &boxes[j], IouKind::Diou) > iou_thr
+            } else {
+                boxes[i].is_finite() && boxes[j].is_finite() && box_iou(&boxes[i], &boxes[j]) > iou_thr
+            };
+            if hit {
+                suppressed[j] = true;
+                owner[j] = kp;
+            }
+        }
+        if kept.len() == max_det {
+            break;
+        }
+    }
+    (kept, track_owner.then_some(owner))
+}
+
+#[test]
+fn capped_nms_edge_cases_and_threshold_boundaries() {
+    for (agnostic, diou, track_owner) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        assert_eq!(
+            kernel::batched_nms_inner(&[], &[], &[], 0.5, 0, agnostic, track_owner, diou),
+            (vec![], None)
+        );
+        assert_eq!(
+            kernel::batched_nms_inner(&[], &[], &[], 0.5, 5, agnostic, track_owner, diou),
+            (vec![], None)
+        );
+    }
+    for n in [127usize, 128] {
+        let boxes: Vec<_> = (0..n)
+            .map(|i| {
+                let x = (i % 41) as f32 * 8.;
+                b(x, 0., x + 4., 4.)
+            })
+            .collect();
+        let scores: Vec<_> = (0..n).map(|i| ((i * 7) % 13) as f32 * 0.1).collect();
+        let classes: Vec<_> = (0..n).map(|i| (i % 3) as u32).collect();
+        for cap in [0, 1, 32, 33, n, n + 10, usize::MAX] {
+            for agnostic in [false, true] {
+                for diou in [false, true] {
+                    for track_owner in [false, true] {
+                        let got = kernel::batched_nms_inner(
+                            &boxes,
+                            &scores,
+                            &classes,
+                            0.5,
+                            cap,
+                            agnostic,
+                            track_owner,
+                            diou,
+                        );
+                        let want = naive_batched_ref(
+                            &boxes,
+                            &scores,
+                            &classes,
+                            0.5,
+                            cap,
+                            agnostic,
+                            track_owner,
+                            diou,
+                        );
+                        assert_eq!(got, want, "n={n} cap={cap} ag={agnostic} diou={diou} own={track_owner}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
+    // Every tail box is suppressed by the prefix winners (< max_det),
+    // exercising the early exit when no tail candidate remains unowned.
+    let n = 128;
+    let mut boxes: Vec<_> =
+        (0..n).map(|i| if i % 2 == 0 { b(0., 0., 4., 4.) } else { b(20., 0., 24., 4.) }).collect();
+    let classes: Vec<_> = (0..n).map(|i| (i % 2) as u32).collect();
+    let mut scores: Vec<_> = (0..n).map(|i| 0.5 - i as f32 * 1e-3).collect();
+    for agnostic in [false, true] {
+        for diou in [false, true] {
+            for track_owner in [false, true] {
+                let got =
+                    kernel::batched_nms_inner(&boxes, &scores, &classes, 0.5, 8, agnostic, track_owner, diou);
+                let want = naive_batched_ref(&boxes, &scores, &classes, 0.5, 8, agnostic, track_owner, diou);
+                assert_eq!(got, want);
+                assert_eq!(got.0.len(), 2);
+            }
+        }
+    }
+
+    // NaN / -NaN / -inf scores straddle the prefix cut, and NaN boxes sit in
+    // both prefix and tail (tail NaN stays unowned and prevents false early exit).
+    for (i, s) in scores.iter_mut().enumerate().skip(6) {
+        *s = [f32::NAN, -f32::NAN, f32::NEG_INFINITY][i % 3];
+    }
+    boxes[4] = b(f32::NAN, 0., 4., 4.);
+    boxes[120] = b(0., f32::NAN, 4., 4.);
+    for cap in [4, 10] {
+        for agnostic in [false, true] {
+            for diou in [false, true] {
+                for track_owner in [false, true] {
+                    let got = kernel::batched_nms_inner(
+                        &boxes,
+                        &scores,
+                        &classes,
+                        0.5,
+                        cap,
+                        agnostic,
+                        track_owner,
+                        diou,
+                    );
+                    let want =
+                        naive_batched_ref(&boxes, &scores, &classes, 0.5, cap, agnostic, track_owner, diou);
+                    assert_eq!(got, want, "cap={cap} ag={agnostic} diou={diou} own={track_owner}");
+                }
+            }
+        }
+    }
+
+    // End-to-end SEBF + ELC fusion parity under the capped path (n = 200, max_det = 10).
+    let (m, max_det, iou_thr) = (200usize, 10usize, 0.5f32);
+    let fboxes: Vec<_> = (0..m)
+        .map(|i| {
+            let x = (i % 19) as f32 * 12. + (i / 19) as f32 * 0.25;
+            b(x, 0., x + 10., 10.)
+        })
+        .collect();
+    let fscores: Vec<_> = (0..m).map(|i| 0.2 + ((i * 11) % 17) as f32 * 0.04).collect();
+    let fclasses: Vec<_> = (0..m).map(|i| (i % 3) as u32).collect();
+    let dets: Vec<_> = (0..m).map(|i| det(fboxes[i], fscores[i], fclasses[i])).collect();
+    for agnostic in [false, true] {
+        let cfg = NmsConfig {
+            conf: 0.01,
+            iou: iou_thr,
+            max_det,
+            agnostic,
+            fusion: BoxFusion::Sebf,
+            fusion_iou: 0.5,
+            score: ScoreRule::Elc,
+            ..Default::default()
+        };
+        let got = nms_detections(&dets, &cfg);
+        let (kept, own) =
+            naive_batched_ref(&fboxes, &fscores, &fclasses, iou_thr, max_det, agnostic, true, false);
+        let own = own.unwrap();
+        let fused =
+            fuse_boxes_sebf(&kept, &fboxes, &fscores, &fclasses, agnostic, 0.5, Some(&own), iou_thr, None);
+        let score_own = (!agnostic).then_some(own.as_slice());
+        let new_scores = elc_scores(&kept, &fboxes, &fscores, &fclasses, score_own, iou_thr);
+        let mut want: Vec<_> =
+            kept.iter().enumerate().map(|(i, &k)| det(fused[i], new_scores[i], fclasses[k])).collect();
+        want.sort_by(|a, b| b.score.total_cmp(&a.score));
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(
+                (g.class, g.score.to_bits(), g.bbox.to_array().map(f32::to_bits)),
+                (w.class, w.score.to_bits(), w.bbox.to_array().map(f32::to_bits))
+            );
+        }
+    }
+}
