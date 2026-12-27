@@ -336,6 +336,8 @@ folo serve                      # http://127.0.0.1:7878
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
+  On the Desktop model page, press **Tab** to focus the precision–recall chart. Use **←** and **→**
+  to inspect precision at a recall value, hold **Shift** for larger steps and press **Esc** to clear the reading.
   If you replace a checkpoint in place and the model list reports changed metadata, Desktop reloads
   the evaluation on the model page. If you opened Playground with the model's cutoffs, it drops the old
   per-class cutoffs and uses the new best F1 threshold when available (otherwise 0.25). Cutoffs you edited
