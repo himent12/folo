@@ -1,8 +1,8 @@
 //! Inference-only fused WGSL GPU dispatch wrappers for `folo-omni`:
 //! - [`group_norm_film_act_infer`]: single-dispatch WebGPU-portable [`folo_gpu::group_norm_film_act`]
 //!   (`adagn_act`, 6 storage buffers, zero stats-buffer allocation, zero-copy strided `FiLM` views).
-//! - [`adagn_res_block_infer`]: executes [`folo_world::AdaGnResBlock`] using `adagn_act` for both
-//!   `norm1` (`GELU`) and `norm2 + film` (`AdaGN + GELU`).
+//! - [`adagn_res_block_infer_owned`]: executes [`folo_world::AdaGnResBlock`] using `adagn_act` for
+//!   both `norm1` (`GELU`) and `norm2 + film` (`AdaGN + GELU`), releasing `x` early when projected.
 //! - [`qk_rmsnorm_rope2d_infer`]: single-dispatch WebGPU-portable [`folo_gpu::qk_rmsnorm_rope2d`]
 //!   (7 storage buffers, zero `rstd` allocation, direct `RoPE2d` table indexing).
 //!
@@ -243,8 +243,9 @@ pub(crate) fn adagn_res_block_infer(block: &AdaGnResBlock, x: &Tensor, cond: &Te
     Ok(h.conv2d_add(&block.conv2.weight, block.conv2.bias.as_ref(), &res, &p)?)
 }
 
-/// Owned-input variant of [`adagn_res_block_infer`] that releases `x` before `conv1` when
-/// `block.skip` projects `x` (e.g. decoder `2*C -> C` blocks).
+/// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
+/// (preserving zero-copy strided `[B, 2 * C]` `FiLM::project` slices), releasing `x` before `conv1`
+/// when `block.skip` projects `x` (e.g. decoder `2*C -> C` blocks).
 pub(crate) fn adagn_res_block_infer_owned(block: &AdaGnResBlock, x: Tensor, cond: &Tensor) -> Result<Tensor> {
     if !fused_omni_ops_enabled() || x.device().is_cpu() || is_grad_enabled() {
         return Ok(block.forward_owned(x, cond)?);

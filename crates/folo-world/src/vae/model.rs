@@ -107,17 +107,19 @@ impl VaeUpBlock {
     }
 
     fn forward_owned(&self, x: Tensor) -> Result<Tensor> {
-        let up = {
-            let up = match &self.up {
-                VaeUpOp::Nearest(u) => u.forward(&x)?,
-                VaeUpOp::PixelShuffle(conv) => {
-                    let expanded = conv.forward(&x)?;
-                    drop(x);
-                    return self.res.forward_owned(expanded.pixel_shuffle(2)?);
-                }
-            };
-            drop(x);
-            up
+        let up = match &self.up {
+            VaeUpOp::Nearest(u) => {
+                let up = u.forward(&x)?;
+                drop(x);
+                up
+            }
+            VaeUpOp::PixelShuffle(conv) => {
+                let expanded = conv.forward(&x)?;
+                drop(x);
+                let up = expanded.pixel_shuffle(2)?;
+                drop(expanded);
+                up
+            }
         };
         self.res.forward_owned(up)
     }

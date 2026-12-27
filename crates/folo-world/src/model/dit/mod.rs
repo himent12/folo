@@ -404,7 +404,13 @@ impl DiTWorldModel {
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
         let h_final = {
-            let tokens = if mhc { ManifoldHyperConnect::collapse_streams(&state)? } else { state };
+            let tokens = if mhc {
+                let collapsed = ManifoldHyperConnect::collapse_streams(&state)?;
+                drop(state);
+                collapsed
+            } else {
+                state
+            };
             let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
             self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?
         };
