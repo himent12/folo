@@ -18,7 +18,9 @@ use crate::config::WorldActionConfig;
 use crate::error::{
     Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_pos_usize, check_unit_f32,
 };
-use crate::model::{EvaluationCache, SolveCache, VelocityOutput, VelocityRequest, WorldModel, match_dtype};
+use crate::model::{
+    EvaluationCache, SolveCache, VelocityOutput, VelocityRequest, WorldModel, match_dtype_into,
+};
 
 /// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -436,12 +438,15 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
 
     let interleaved = midpoint && !times.is_empty();
     if opposites {
-        let start = Tensor::cat(&[z0.clone(), z0.mul_scalar(-1.)?], 0)?;
-        let mut endpoint = integrate(&start, cfg, interleaved, &mut eval)?;
+        let mut endpoint = {
+            let start = Tensor::cat(&[z0.clone(), z0.mul_scalar(-1.)?], 0)?;
+            integrate(&start, cfg, interleaved, &mut eval)?
+        };
         // The model has already combined the auxiliary outputs. The two
         // states must stay distinct all the way through the final solver step.
-        let raw = &endpoint.raw_frame;
+        let raw = endpoint.raw_frame;
         endpoint.raw_frame = trajectory_midpoint(&raw.narrow(0, 0, 1)?, &raw.narrow(0, 1, 1)?)?;
+        drop(raw);
         return endpoint.finish(cfg, context, model.codec().is_pixel_identity());
     }
     let endpoint = integrate(z0, cfg, interleaved, &mut eval)?;
@@ -471,35 +476,40 @@ fn integrate(
         let stage = if interleaved { 2 * step } else { step };
         let last = step + 1 == cfg.num_steps;
 
-        let out = match cfg.solver {
+        let (reward, done_logits, memory_out) = match cfg.solver {
             OdeSolver::Euler => {
                 let out = eval(&x, stage, t0, last)?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
-                out
+                (out.reward, out.done_logits, out.memory_out)
             }
             OdeSolver::Midpoint => {
-                let out1 = eval(&x, stage, t0, false)?;
-                let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
+                let x_mid = {
+                    let out1 = eval(&x, stage, t0, false)?;
+                    x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?
+                };
                 let out2 = eval(&x_mid, stage + 1, 0.5 * (t0 + t1), last)?;
+                drop(x_mid);
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
-                out2
+                (out2.reward, out2.done_logits, out2.memory_out)
             }
             OdeSolver::Heun => {
                 let out1 = eval(&x, stage, t0, last)?;
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
                 if !last {
                     let out2 = eval(&x_pred, stage + 1, t1, false)?;
+                    drop(x_pred);
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
+                    drop(out1);
                     x = x.add(&v_avg)?;
-                    out2
+                    (out2.reward, out2.done_logits, out2.memory_out)
                 } else {
                     // Final Heun step finishes at t = 1 via explicit Euler (standard EDM Alg. 1).
                     x = x_pred;
-                    out1
+                    (out1.reward, out1.done_logits, out1.memory_out)
                 }
             }
             OdeSolver::UniPc2 => {
-                let out = eval(&x, stage, t0, last)?;
+                let VelocityOutput { velocity, reward, done_logits, memory_out } = eval(&x, stage, t0, last)?;
                 let ab2_coeff = prev.as_ref().and_then(|(prev_v, prev_dt)| {
                     if *prev_dt > 0.0 {
                         let half_ratio = 0.5 * (dt / *prev_dt);
@@ -509,21 +519,25 @@ fn integrate(
                     }
                 });
                 if let Some((prev_v, half_ratio)) = ab2_coeff {
-                    let dv = out.velocity.sub(prev_v)?;
-                    let v_eff = out.velocity.add(&dv.mul_scalar(half_ratio)?)?;
+                    let dv = velocity.sub(prev_v)?;
+                    if last {
+                        prev = None;
+                    }
+                    let v_eff = velocity.add(&dv.mul_scalar(half_ratio)?)?;
+                    drop(dv);
                     x = x.add(&v_eff.mul_scalar(dt)?)?;
                 } else {
-                    x = x.add(&out.velocity.mul_scalar(dt)?)?;
+                    x = x.add(&velocity.mul_scalar(dt)?)?;
                 }
                 if !last {
-                    prev = Some((out.velocity.clone(), dt));
+                    prev = Some((velocity, dt));
                 }
-                out
+                (reward, done_logits, memory_out)
             }
         };
-        last_reward = out.reward;
-        last_done = out.done_logits;
-        last_memory = out.memory_out;
+        last_reward = reward;
+        last_done = done_logits;
+        last_memory = memory_out;
     }
 
     Ok(OdeEndpoint { raw_frame: x, reward: last_reward, done_logits: last_done, memory: last_memory })
@@ -584,29 +598,47 @@ fn guide_velocity(
     };
     let velocity = if cfg_rescale > 0.0 {
         // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
-        let cond_f32 = match_dtype(&cond.velocity, DType::F32)?;
-        let uncond_f32 = match_dtype(&uncond, DType::F32)?;
-        let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
         let anchored_std = |t: &Tensor| -> Result<Tensor> {
             let anchor = t.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
             Ok(t.sub(&anchor)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?)
         };
-        let std_cond = anchored_std(&cond_f32)?;
+        let (guided_f32, std_cond) = {
+            let cond_f32 = match_dtype_into(cond.velocity, DType::F32)?;
+            let uncond_f32 = match_dtype_into(uncond, DType::F32)?;
+            let std_cond = anchored_std(&cond_f32)?;
+            let delta = cond_f32.sub(&uncond_f32)?;
+            drop(cond_f32);
+            let scaled = delta.mul_scalar(cfg_scale)?;
+            drop(delta);
+            let guided_f32 = uncond_f32.add(&scaled)?;
+            (guided_f32, std_cond)
+        };
         let std_cfg = anchored_std(&guided_f32)?;
         let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
         let one = Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, x.device())?;
         let factor = std_cfg.gt(&eps)?.where_cond(&std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?, &one)?;
+        drop((std_cond, std_cfg, eps, one));
         let rescaled = guided_f32.mul(&factor)?;
+        drop(factor);
         let blended = if cfg_rescale == 1.0 {
+            drop(guided_f32);
             rescaled
         } else {
-            rescaled.mul_scalar(cfg_rescale)?.add(&guided_f32.mul_scalar(1.0 - cfg_rescale)?)?
+            let a = rescaled.mul_scalar(cfg_rescale)?;
+            drop(rescaled);
+            let b = guided_f32.mul_scalar(1.0 - cfg_rescale)?;
+            drop(guided_f32);
+            a.add(&b)?
         };
-        match_dtype(&blended, x.dtype())?
+        match_dtype_into(blended, x.dtype())?
     } else {
-        let cond_v = match_dtype(&cond.velocity, x.dtype())?;
-        let uncond_v = match_dtype(&uncond, x.dtype())?;
-        uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?
+        let cond_v = match_dtype_into(cond.velocity, x.dtype())?;
+        let uncond_v = match_dtype_into(uncond, x.dtype())?;
+        let delta = cond_v.sub(&uncond_v)?;
+        drop(cond_v);
+        let scaled = delta.mul_scalar(cfg_scale)?;
+        drop(delta);
+        uncond_v.add(&scaled)?
     };
     Ok(VelocityOutput {
         velocity,

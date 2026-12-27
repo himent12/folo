@@ -16,7 +16,7 @@ use folo_core::{NormAct, Tensor};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
 
 use super::fused_gpu::group_norm_film_act_infer;
-use super::ops::{match_dtype, safe_groups};
+use super::ops::{match_dtype, match_dtype_into, safe_groups};
 use crate::error::{OmniError, Result, ensure_omni};
 
 /// Maximum projection elements (`c_mid * c_mid`) allowed by [`MemoryWriteGate::new`] to guard
@@ -109,13 +109,21 @@ impl MemoryWriteGate {
 
         let dt = mid1.dtype();
         let ps = match_dtype(prior_spatial, dt)?;
-        let p_act = group_norm_film_act_infer(&self.prior_norm, &ps, None, None, NormAct::Silu)?;
-        let p_delta = self.prior_proj.forward(&p_act)?;
-        let mid1_out = mid1.add(&match_dtype(&p_delta, dt)?)?;
-
-        let cat = Tensor::cat(&[mid1.clone(), ps], 1)?;
-        let g_norm = group_norm_film_act_infer(&self.gate_norm, &cat, None, None, NormAct::None)?;
-        let write_gate = self.gate_conv.forward(&g_norm)?.sigmoid()?;
+        let mid1_out = {
+            let p_act = group_norm_film_act_infer(&self.prior_norm, &ps, None, None, NormAct::Silu)?;
+            let p_delta = self.prior_proj.forward(&p_act)?;
+            drop(p_act);
+            mid1.add(&match_dtype_into(p_delta, dt)?)?
+        };
+        let write_gate = {
+            let g_norm = {
+                let cat = Tensor::cat(&[mid1.clone(), ps], 1)?;
+                group_norm_film_act_infer(&self.gate_norm, &cat, None, None, NormAct::None)?
+            };
+            let logits = self.gate_conv.forward(&g_norm)?;
+            drop(g_norm);
+            logits.sigmoid()?
+        };
         Ok((mid1_out, write_gate))
     }
 }

@@ -180,6 +180,13 @@ pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
     if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
 }
 
+/// Cast owned `t` to `target` dtype if it differs, moving `t` directly when matching so any
+/// temporary input tensor drops immediately on cast.
+#[inline]
+pub(crate) fn match_dtype_into(t: Tensor, target: DType) -> Result<Tensor> {
+    if t.dtype() == target { Ok(t) } else { Ok(t.to_dtype(target)?) }
+}
+
 pub(crate) fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
     match e {
         WorldError::Core(c) => folo_nn::Error::Core(c),

@@ -9,7 +9,10 @@ use folo_vision::model::v2::space_to_depth_2x2;
 use folo_world::BottleneckAttnBlock;
 
 use super::neck::conv_gn_silu_cat;
-use super::ops::{ConvGnSilu, GnResBlock, run_attn_block_windowed, run_gn_res_block, spatial_max_safe};
+use super::ops::{
+    ConvGnSilu, GnResBlock, run_attn_block_windowed, run_gn_res_block, run_gn_res_block_owned,
+    spatial_max_safe,
+};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 
@@ -218,7 +221,7 @@ impl OmniPerceptionEncoder {
         let run_stage = |down: &ConvGnSilu, blocks: &[Arc<GnResBlock>], x: &Tensor| -> Result<Tensor> {
             let mut h = down.forward(x)?;
             for blk in blocks {
-                h = run_gn_res_block(blk, &h, ckpt)?;
+                h = run_gn_res_block_owned(blk, h, ckpt)?;
             }
             Ok(h)
         };
@@ -287,21 +290,21 @@ impl OmniPerceptionEncoder {
 
         let s1 = if let Some(ref spd) = self.stem_spd {
             let d1 = spd.forward(&space_to_depth_2x2(x)?)?;
-            run_gn_res_block(&self.stage1, &d1, ckpt)?
+            run_gn_res_block_owned(&self.stage1, d1, ckpt)?
         } else {
-            let s0 = run_gn_res_block(
+            let s0 = run_gn_res_block_owned(
                 self.stem_res.as_ref().expect("stem_res"),
-                &self.stem_conv.as_ref().expect("stem_conv").forward(x)?,
+                self.stem_conv.as_ref().expect("stem_conv").forward(x)?,
                 ckpt,
             )?;
             let d1 = self.down1.as_ref().expect("down1").forward(&s0)?;
             drop(s0);
-            run_gn_res_block(&self.stage1, &d1, ckpt)?
+            run_gn_res_block_owned(&self.stage1, d1, ckpt)?
         };
         let s2 = {
             let d2 = self.down2.forward(&s1)?;
             drop(s1);
-            run_gn_res_block(&self.stage2, &d2, ckpt)?
+            run_gn_res_block_owned(&self.stage2, d2, ckpt)?
         };
         self.forward_from_s2(s2, need_scene_vec)
     }

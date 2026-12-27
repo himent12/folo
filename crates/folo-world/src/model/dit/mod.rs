@@ -27,7 +27,7 @@ use folo_nn::{
 use super::blocks::CondEmbed;
 use super::{
     BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope,
-    impl_latent_world_model, match_dtype, step_bottleneck_memory, validate_latent_vae_pair,
+    impl_latent_world_model, match_dtype_into, step_bottleneck_memory, validate_latent_vae_pair,
     validate_xt_and_context, zero_linear,
 };
 use crate::codec::clone_module_structure;
@@ -43,7 +43,7 @@ pub use config::{DEFAULT_DIT_MLP_RATIO, DiTScale, DiTWorldConfig};
 fn run_dit_block(
     block: &Arc<DiTBlock>,
     rope: &Arc<RoPE2d>,
-    x: &Tensor,
+    x: Tensor,
     cond: &Tensor,
     [grid_h, grid_w]: [usize; 2],
     ckpt: bool,
@@ -51,7 +51,7 @@ fn run_dit_block(
     req: &mut VelocityRequest<'_>,
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
-        checkpoint_block_rope(block, rope, &[x, cond], move |b, r, xs| {
+        checkpoint_block_rope(block, rope, &[&x, cond], move |b, r, xs| {
             if streams {
                 b.forward_streams(&xs[0], &xs[1], r, grid_h, grid_w)
             } else {
@@ -61,9 +61,9 @@ fn run_dit_block(
     } else {
         let m = req.norm(&block.adaln, cond)?;
         if streams {
-            block.forward_streams_projected(x, m, rope, grid_h, grid_w)
+            block.forward_streams_projected_owned(x, m, rope, grid_h, grid_w)
         } else {
-            block.forward_projected(x, m, rope, grid_h, grid_w)
+            block.forward_projected_owned(x, m, rope, grid_h, grid_w)
         }
     }
 }
@@ -329,14 +329,17 @@ impl DiTWorldModel {
         let cond = req.condition(&self.cond_embed, b)?;
 
         // Patchify `[B, C_z * (1 + L), H, W] -> [B, D, H_p, W_p] -> [B, N, D]`.
-        let tokens = req.stem(&self.patch_embed, |grid| {
-            Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
-        })?;
-        let lanes = tokens.dims()[0];
         let mid_idx = self.blocks.len().div_ceil(2);
         let mhc = self.config.mhc_streams >= 2;
         let s = self.config.mhc_streams;
-        let mut state = if mhc { ManifoldHyperConnect::expand_streams(&tokens, s)? } else { tokens };
+        let (mut state, lanes) = {
+            let tokens = req.stem(&self.patch_embed, |grid| {
+                Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
+            })?;
+            let lanes = tokens.dims()[0];
+            let state = if mhc { ManifoldHyperConnect::expand_streams(&tokens, s)? } else { tokens };
+            (state, lanes)
+        };
         let mut memory_out = None;
 
         for loop_step in 0..self.config.loop_steps {
@@ -349,43 +352,80 @@ impl DiTWorldModel {
                 };
             }
             for blk in &self.blocks[..mid_idx] {
-                state = run_dit_block(blk, &self.rope2d, &state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+                state = run_dit_block(blk, &self.rope2d, state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
             }
             if loop_step == 0
                 && let Some(cell) = &self.spatial_memory
             {
-                let mem_tok =
-                    if mhc { ManifoldHyperConnect::collapse_streams(&state)? } else { state.clone() };
-                let feat_grid = mem_tok.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                let (fused, h_next) =
-                    step_bottleneck_memory(cell, &req, &feat_grid, memory, b, [h_p, w_p], "DiTWorldModel")?;
-                let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
-                state = if mhc {
-                    let delta = match_dtype(&fused_tok, state.dtype())?
-                        .sub(&match_dtype(&mem_tok, state.dtype())?)?;
-                    state.add(&delta.unsqueeze(1)?)?
+                let (next_state, h_next) = if mhc {
+                    let mem_tok = ManifoldHyperConnect::collapse_streams(&state)?;
+                    let (fused, h_next) = {
+                        let feat_grid =
+                            mem_tok.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                        step_bottleneck_memory(
+                            cell,
+                            &req,
+                            &feat_grid,
+                            memory,
+                            b,
+                            [h_p, w_p],
+                            "DiTWorldModel",
+                        )?
+                    };
+                    let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                    drop(fused);
+                    let delta = match_dtype_into(fused_tok, state.dtype())?
+                        .sub(&match_dtype_into(mem_tok, state.dtype())?)?;
+                    (state.add(&delta.unsqueeze(1)?)?, h_next)
                 } else {
-                    fused_tok
+                    let (fused, h_next) = {
+                        let feat_grid = state.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                        drop(state);
+                        step_bottleneck_memory(
+                            cell,
+                            &req,
+                            &feat_grid,
+                            memory,
+                            b,
+                            [h_p, w_p],
+                            "DiTWorldModel",
+                        )?
+                    };
+                    let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                    (fused_tok, h_next)
                 };
+                state = next_state;
                 memory_out = Some(h_next);
             }
             for blk in &self.blocks[mid_idx..] {
-                state = run_dit_block(blk, &self.rope2d, &state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+                state = run_dit_block(blk, &self.rope2d, state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
             }
         }
-        let tokens = if mhc { ManifoldHyperConnect::collapse_streams(&state)? } else { state };
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
-        let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
-        let h_final = self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?;
+        let h_final = {
+            let tokens = if mhc {
+                let collapsed = ManifoldHyperConnect::collapse_streams(&state)?;
+                drop(state);
+                collapsed
+            } else {
+                state
+            };
+            let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
+            self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?
+        };
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => {
                 req.heads(|start| head.forward(&h_final.narrow(0, start, b)?, &cond.narrow(0, start, b)?))?
             }
             None => (None, None),
         };
-        let patches = self.final_proj.forward(&h_final)?;
-        let delta = unpatchify(&patches, lanes, c_z, h_p, w_p, p)?;
+        drop(cond);
+        let delta = {
+            let patches = self.final_proj.forward(&h_final)?;
+            drop(h_final);
+            unpatchify(&patches, lanes, c_z, h_p, w_p, p)?
+        };
         let velocity = req.velocity(&delta, self.config.base.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
@@ -440,3 +480,98 @@ impl LatentDiTWorldModel {
 }
 
 impl_latent_world_model!(LatentDiTWorldModel, dit, "dit", DiTWorldModel);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::config::WorldActionConfig;
+
+    #[test]
+    fn dit_owned_blocks_preserve_live_outputs_and_backward_parity() -> Result<()> {
+        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        for mhc_streams in [0usize, 2] {
+            let mut rng = Rng::seed(4100 + mhc_streams as u64);
+            let mut cfg = DiTWorldConfig::from_scale(
+                DiTScale::TinyTest,
+                [16, 16],
+                2,
+                WorldActionConfig::Discrete { num_actions: 3 },
+            )
+            .with_patch_size(4);
+            cfg.mhc_streams = mhc_streams;
+            cfg.base = cfg.base.with_memory_channels(8).with_reward_done(true);
+            let mut model = DiTWorldModel::new(cfg, &mut rng)?;
+            {
+                let _ng = folo_core::no_grad();
+                model.final_proj.weight.copy_from(&Tensor::randn(
+                    model.final_proj.weight.dims(),
+                    0.0,
+                    0.05,
+                    &mut rng,
+                ))?;
+            }
+            let x1 = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
+            let ctx1 = Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng);
+            let t = Tensor::from_slice(&[0.4f32], [1])?;
+            let tau = Tensor::zeros([1]);
+            let act = Tensor::from_slice(&[1u32, 2], [1, 2])?;
+            let mem1 = Tensor::randn(model.memory_shape(1, [16, 16]).unwrap(), 0.0, 0.2, &mut rng);
+
+            // Verify no_grad pooled execution matches grad forward bit-identically and retains
+            // live outputs across a subsequent pooled call.
+            let out_grad = model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, Some(&mem1))?;
+            let (out_ng, vb, rb, db, mb) = {
+                let _ng = folo_core::no_grad();
+                let out = folo_core::cpu::in_pool(|| {
+                    model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, Some(&mem1))
+                })?;
+                let (vb, rb, db, mb) = (
+                    bits(&out.velocity),
+                    bits(out.reward.as_ref().unwrap()),
+                    bits(out.done_logits.as_ref().unwrap()),
+                    bits(out.memory_out.as_ref().unwrap()),
+                );
+                assert_eq!(vb, bits(&out_grad.velocity));
+                assert_eq!(rb, bits(out_grad.reward.as_ref().unwrap()));
+                assert_eq!(db, bits(out_grad.done_logits.as_ref().unwrap()));
+                assert_eq!(mb, bits(out_grad.memory_out.as_ref().unwrap()));
+                let x2 = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
+                let _ = folo_core::cpu::in_pool(|| {
+                    model.predict_velocity_with_memory(&x2, &ctx1, &t, &tau, &act, Some(&mem1))
+                })?;
+                (out, vb, rb, db, mb)
+            };
+            assert_eq!(bits(&out_ng.velocity), vb);
+            assert_eq!(bits(out_ng.reward.as_ref().unwrap()), rb);
+            assert_eq!(bits(out_ng.done_logits.as_ref().unwrap()), db);
+            assert_eq!(bits(out_ng.memory_out.as_ref().unwrap()), mb);
+
+            // Verify backward pass and grad_checkpoint parity.
+            let x_leaf = x1.detach().requires_grad_();
+            let o1 = model.predict_velocity_with_memory(&x_leaf, &ctx1, &t, &tau, &act, Some(&mem1))?;
+            let loss1 = o1
+                .velocity
+                .square()?
+                .mean_all()?
+                .add(&o1.memory_out.as_ref().unwrap().square()?.mean_all()?)?;
+            let g1 = loss1.backward()?;
+            let dx1 = g1.get(&x_leaf).unwrap().to_vec::<f32>()?;
+            assert!(dx1.iter().all(|v| v.is_finite()) && dx1.iter().any(|&v| v.abs() > 1e-6));
+
+            model.set_grad_checkpoint(true);
+            let x_ckpt = x1.detach().requires_grad_();
+            let o2 = model.predict_velocity_with_memory(&x_ckpt, &ctx1, &t, &tau, &act, Some(&mem1))?;
+            let loss2 = o2
+                .velocity
+                .square()?
+                .mean_all()?
+                .add(&o2.memory_out.as_ref().unwrap().square()?.mean_all()?)?;
+            let g2 = loss2.backward()?;
+            let dx2 = g2.get(&x_ckpt).unwrap().to_vec::<f32>()?;
+            for (a, b) in dx1.iter().zip(&dx2) {
+                assert!((a - b).abs() <= 1e-5, "mhc={mhc_streams} ckpt dx mismatch: {a} vs {b}");
+            }
+        }
+        Ok(())
+    }
+}

@@ -12,7 +12,7 @@ use folo_core::{DType, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 
 use super::memory::{check_memory_channels, check_memory_features, safe_gn_groups};
-use super::{match_dtype, residual_fuse_out, zero_conv2d};
+use super::{match_dtype, match_dtype_into, residual_fuse_out, zero_conv2d};
 use crate::error::{Result, WorldError};
 
 /// Fast-head chrono timescale for retention decay `alpha = 1 - 1 / tau`.
@@ -263,12 +263,16 @@ impl DeltaMemoryCell {
             }
         };
 
-        let feat_norm = self.norm.forward(feat)?;
-        let qkv = self.proj_qkv.forward(&feat_norm)?;
-        let comp_dt = qkv.dtype();
-        let write_logits = self.write_attn.forward(&feat_norm)?;
-        let gate_pool = feat_norm.mean([2, 3], false)?;
-        let gate_logits = self.proj_gates.forward(&gate_pool)?;
+        let (qkv, comp_dt, write_logits, gate_logits) = {
+            let feat_norm = self.norm.forward(feat)?;
+            let qkv = self.proj_qkv.forward(&feat_norm)?;
+            let comp_dt = qkv.dtype();
+            let write_logits = self.write_attn.forward(&feat_norm)?;
+            let gate_pool = feat_norm.mean([2, 3], false)?;
+            drop(feat_norm);
+            let gate_logits = self.proj_gates.forward(&gate_pool)?;
+            (qkv, comp_dt, write_logits, gate_logits)
+        };
 
         let n = h * w;
         let h_heads = self.num_heads;
@@ -278,48 +282,72 @@ impl DeltaMemoryCell {
         // Strictly execute key/query L2 normalization, gate sigmoids, rank-1 Householder erasure,
         // surprise write, and associative readout in F32 so AMP/F16 never breaks contractivity.
         let (o_f32, s_next_4d) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
-            let qkv_f32 = match_dtype(&qkv, DType::F32)?;
-            let write_f32 = match_dtype(&write_logits, DType::F32)?;
-            let gates_f32 = match_dtype(&gate_logits, DType::F32)?;
-            let s_prev_f32 = match_dtype(s_prev_ref, DType::F32)?;
+            let (q, k, v_pooled) = {
+                let qkv_f32 = match_dtype_into(qkv, DType::F32)?;
+                let q_raw = qkv_f32.narrow(1, 0, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
+                let k_raw = qkv_f32.narrow(1, c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
+                let v_raw = qkv_f32.narrow(1, 2 * c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
+                drop(qkv_f32);
 
-            let q_raw = qkv_f32.narrow(1, 0, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
-            let k_raw = qkv_f32.narrow(1, c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
-            let v_raw = qkv_f32.narrow(1, 2 * c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
+                let attn_w = match_dtype_into(write_logits, DType::F32)?
+                    .contiguous()?
+                    .reshape([b, h_heads, n, 1])?
+                    .softmax(2)?;
+                let k_pooled = k_raw.matmul(&attn_w)?;
+                drop(k_raw);
+                let v_pooled = v_raw.matmul(&attn_w)?;
+                drop((v_raw, attn_w));
 
-            let attn_w = write_f32.contiguous()?.reshape([b, h_heads, n, 1])?.softmax(2)?;
-            let k_pooled = k_raw.matmul(&attn_w)?;
-            let v_pooled = v_raw.matmul(&attn_w)?;
+                let k = l2_normalize_dim2(&k_pooled)?;
+                drop(k_pooled);
+                let q = l2_normalize_dim2(&q_raw)?;
+                (q, k, v_pooled)
+            };
 
-            let k = l2_normalize_dim2(&k_pooled)?;
-            let q = l2_normalize_dim2(&q_raw)?;
+            let (alpha, beta) = {
+                let gates_f32 = match_dtype_into(gate_logits, DType::F32)?;
+                let alpha =
+                    gates_f32.narrow(1, 0, h_heads)?.contiguous()?.sigmoid()?.reshape([b, h_heads, 1, 1])?;
+                let beta = gates_f32
+                    .narrow(1, h_heads, h_heads)?
+                    .contiguous()?
+                    .sigmoid()?
+                    .reshape([b, h_heads, 1, 1])?;
+                (alpha, beta)
+            };
 
-            let alpha =
-                gates_f32.narrow(1, 0, h_heads)?.contiguous()?.sigmoid()?.reshape([b, h_heads, 1, 1])?;
-            let beta = gates_f32
-                .narrow(1, h_heads, h_heads)?
-                .contiguous()?
-                .sigmoid()?
-                .reshape([b, h_heads, 1, 1])?;
-
-            let s_prev_mat = s_prev_f32.contiguous()?.reshape([b, h_heads, d, d])?;
-            let s_decayed = s_prev_mat.mul(&alpha)?;
-            // Associative prediction error ("surprise"): e_t = v_t - (alpha_t * S_{t-1}) k_t.
-            let v_pred = s_decayed.matmul(&k)?;
-            let surprise = v_pooled.sub(&v_pred)?;
-            // Rank-1 Householder erasure + surprise write:
-            // S_t = alpha_t * S_{t-1} (I - beta_t k_t k_t^T) + beta_t * v_t k_t^T.
-            let k_t = k.reshape([b, h_heads, 1, d])?;
-            let write_mat = surprise.mul(&beta)?.matmul(&k_t)?;
-            let s_next_mat = s_decayed.add(&write_mat)?;
+            let s_next_mat = {
+                let s_decayed = {
+                    let s_prev_mat =
+                        match_dtype(s_prev_ref, DType::F32)?.contiguous()?.reshape([b, h_heads, d, d])?;
+                    s_prev_mat.mul(&alpha)?
+                };
+                drop(alpha);
+                // Associative prediction error ("surprise"): e_t = v_t - (alpha_t * S_{t-1}) k_t.
+                let surprise = {
+                    let v_pred = s_decayed.matmul(&k)?;
+                    v_pooled.sub(&v_pred)?
+                };
+                drop(v_pooled);
+                // Rank-1 Householder erasure + surprise write:
+                // S_t = alpha_t * S_{t-1} (I - beta_t k_t k_t^T) + beta_t * v_t k_t^T.
+                let write_mat = {
+                    let k_t = k.reshape([b, h_heads, 1, d])?;
+                    let scaled = surprise.mul(&beta)?;
+                    drop((surprise, beta));
+                    scaled.matmul(&k_t)?
+                };
+                s_decayed.add(&write_mat)?
+            };
 
             // Spatial associative retrieval across all N = H_b * W_b bottleneck positions.
             let o_f32 = s_next_mat.matmul(&q)?.reshape([b, c_mem, h, w])?;
+            drop(q);
             let s_next_4d = s_next_mat.reshape([b, c_mem, d, 1])?;
             Ok((o_f32, s_next_4d))
         })?;
 
-        let o_comp = match_dtype(&o_f32, comp_dt)?;
+        let o_comp = match_dtype_into(o_f32, comp_dt)?;
         let feat_out = residual_fuse_out(&self.out_norm, &self.fuse_out, &o_comp, feat)?;
         Ok((feat_out, s_next_4d))
     }

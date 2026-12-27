@@ -1,8 +1,8 @@
 //! Inference-only fused WGSL GPU dispatch wrappers for `folo-omni`:
 //! - [`group_norm_film_act_infer`]: single-dispatch WebGPU-portable [`folo_gpu::group_norm_film_act`]
 //!   (`adagn_act`, 6 storage buffers, zero stats-buffer allocation, zero-copy strided `FiLM` views).
-//! - [`adagn_res_block_infer`]: executes [`folo_world::AdaGnResBlock`] using `adagn_act` for both
-//!   `norm1` (`GELU`) and `norm2 + film` (`AdaGN + GELU`).
+//! - [`adagn_res_block_infer_owned`]: executes [`folo_world::AdaGnResBlock`] using `adagn_act` for
+//!   both `norm1` (`GELU`) and `norm2 + film` (`AdaGN + GELU`), releasing `x` early when projected.
 //! - [`qk_rmsnorm_rope2d_infer`]: single-dispatch WebGPU-portable [`folo_gpu::qk_rmsnorm_rope2d`]
 //!   (7 storage buffers, zero `rstd` allocation, direct `RoPE2d` table indexing).
 //!
@@ -16,7 +16,9 @@ use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Forward, GroupNorm, MultiHeadAttention, RmsNorm, RoPE2d};
 use folo_world::AdaGnResBlock;
 
+#[cfg(test)]
 use super::ops::match_dtype;
+use super::ops::match_dtype_into;
 use crate::error::Result;
 
 static DEFAULT_FUSED_OMNI_OPS: OnceLock<bool> = OnceLock::new();
@@ -222,19 +224,50 @@ fn try_fused_group_norm_film_act_with_subgroups(
 /// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
 /// (preserving zero-copy strided `[B, 2 * C]` `FiLM::project` slices), falling back to
 /// `block.forward(x, cond)` on CPU, training/autograd, or when `FOLO_NO_FUSED_OMNI_OPS=1`.
+#[cfg(test)]
 pub(crate) fn adagn_res_block_infer(block: &AdaGnResBlock, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
     if !fused_omni_ops_enabled() || x.device().is_cpu() || is_grad_enabled() {
         return Ok(block.forward(x, cond)?);
     }
-    let h = group_norm_film_act_infer(&block.norm1, x, None, None, NormAct::Gelu)?;
-    let h = block.conv1.forward(&h)?;
-    let (scale, shift) = block.film.project(cond)?;
-    let h = group_norm_film_act_infer(&block.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+    let mut h = group_norm_film_act_infer(&block.norm1, x, None, None, NormAct::Gelu)?;
+    h = block.conv1.forward(&h)?;
+    {
+        let (scale, shift) = block.film.project(cond)?;
+        h = group_norm_film_act_infer(&block.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+    }
     let res = match &block.skip {
-        Some(proj) => proj.forward(x)?,
-        None => x.clone(),
+        Some(proj) => match_dtype_into(proj.forward(x)?, h.dtype())?,
+        None => match_dtype(x, h.dtype())?,
     };
-    let res = match_dtype(&res, h.dtype())?;
+    let p = block.conv2.config().params();
+    Ok(h.conv2d_add(&block.conv2.weight, block.conv2.bias.as_ref(), &res, &p)?)
+}
+
+/// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
+/// (preserving zero-copy strided `[B, 2 * C]` `FiLM::project` slices), releasing `x` before `conv1`
+/// when `block.skip` projects `x` (e.g. decoder `2*C -> C` blocks).
+pub(crate) fn adagn_res_block_infer_owned(block: &AdaGnResBlock, x: Tensor, cond: &Tensor) -> Result<Tensor> {
+    if !fused_omni_ops_enabled() || x.device().is_cpu() || is_grad_enabled() {
+        return Ok(block.forward_owned(x, cond)?);
+    }
+    let (mut h, res) = match &block.skip {
+        Some(proj) => {
+            let res = proj.forward(&x)?;
+            let h = group_norm_film_act_infer(&block.norm1, &x, None, None, NormAct::Gelu)?;
+            drop(x);
+            (h, res)
+        }
+        None => {
+            let h = group_norm_film_act_infer(&block.norm1, &x, None, None, NormAct::Gelu)?;
+            (h, x)
+        }
+    };
+    h = block.conv1.forward(&h)?;
+    {
+        let (scale, shift) = block.film.project(cond)?;
+        h = group_norm_film_act_infer(&block.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+    }
+    let res = match_dtype_into(res, h.dtype())?;
     let p = block.conv2.config().params();
     Ok(h.conv2d_add(&block.conv2.weight, block.conv2.bias.as_ref(), &res, &p)?)
 }
@@ -421,16 +454,23 @@ pub(crate) fn try_mha_2d_portable_fused(
         return Ok(None);
     }
     let n = gh * gw;
-    let tokens = x.reshape([b, c, n])?.transpose(1, 2)?;
-    let qkv = attn.qkv.forward(&tokens)?;
-    let q_raw = qkv.narrow(2, 0, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-    let k_raw = qkv.narrow(2, c, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-    let v = qkv.narrow(2, 2 * c, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-    let q = qk_rmsnorm_rope2d_infer(&q_raw, attn.q_norm.as_ref(), rope2d, gh, gw)?;
-    let k = qk_rmsnorm_rope2d_infer(&k_raw, attn.k_norm.as_ref(), rope2d, gh, gw)?;
-    let scale = (hd as f64).powf(-0.5) as f32;
-    let out = Tensor::flash_attn_with(&q, &k, &v, scale, cfg.causal, 0, true)?.reshape([b, n, c])?;
+    let out = {
+        let qkv = {
+            let tokens = x.reshape([b, c, n])?.transpose(1, 2)?;
+            attn.qkv.forward(&tokens)?
+        };
+        let q_raw = qkv.narrow(2, 0, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
+        let k_raw = qkv.narrow(2, c, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
+        let v = qkv.narrow(2, 2 * c, c)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
+        let q = qk_rmsnorm_rope2d_infer(&q_raw, attn.q_norm.as_ref(), rope2d, gh, gw)?;
+        drop(q_raw);
+        let k = qk_rmsnorm_rope2d_infer(&k_raw, attn.k_norm.as_ref(), rope2d, gh, gw)?;
+        drop((k_raw, qkv));
+        let scale = (hd as f64).powf(-0.5) as f32;
+        Tensor::flash_attn_with(&q, &k, &v, scale, cfg.causal, 0, true)?.reshape([b, n, c])?
+    };
     let proj = attn.out_proj.forward(&out)?;
+    drop(out);
     Ok(Some(proj.transpose(1, 2)?.contiguous()?.reshape([b, c, gh, gw])?))
 }
 

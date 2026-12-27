@@ -224,32 +224,48 @@ impl ObjectPriorInjector {
             && folo_core::backend::computes_f16(ctx.n3.device());
         let active_dt = |w_dt: DType| if w_dt == DType::F16 || amp_f16 { DType::F16 } else { w_dt };
         let sp_dt = active_dt(self.spatial_proj.weight.dtype());
-        let sp_cat = Tensor::cat(
-            &[match_dtype(&ctx.n3, sp_dt)?, match_dtype(&ctx.s3, sp_dt)?, match_dtype(&ctx.delta_n3, sp_dt)?],
-            1,
-        )?;
-        let sp_act = group_norm_film_act_infer(&self.spatial_norm, &sp_cat, None, None, NormAct::Silu)?;
-        let sp_feat = match &self.spatial_down {
-            Some((d1, d2)) => d2.forward(&d1.forward(&sp_act)?)?,
-            None => sp_act,
+        let spatial_delta = {
+            let sp_act = {
+                let sp_cat = Tensor::cat(
+                    &[
+                        match_dtype(&ctx.n3, sp_dt)?,
+                        match_dtype(&ctx.s3, sp_dt)?,
+                        match_dtype(&ctx.delta_n3, sp_dt)?,
+                    ],
+                    1,
+                )?;
+                group_norm_film_act_infer(&self.spatial_norm, &sp_cat, None, None, NormAct::Silu)?
+            };
+            let sp_feat = match &self.spatial_down {
+                Some((d1, d2)) => {
+                    let h = d1.forward(&sp_act)?;
+                    drop(sp_act);
+                    d2.forward(&h)?
+                }
+                None => sp_act,
+            };
+            self.spatial_proj.forward(&sp_feat)?
         };
-        let spatial_delta = self.spatial_proj.forward(&sp_feat)?;
 
         let fc_dt = active_dt(self.cond_fc1.weight.dtype());
         let prep_scene = |t: &Tensor| {
             if self.normalize_scene_prior { rms_normalize_2d(t, fc_dt) } else { match_dtype(t, fc_dt) }
         };
-        let g_cat = Tensor::cat(
-            &[
-                prep_scene(&ctx.n4.mean([2, 3], false)?)?,
-                match_dtype(&ctx.s4.mean([2, 3], false)?, fc_dt)?,
-                prep_scene(&ctx.n5.mean([2, 3], false)?)?,
-                match_dtype(&ctx.s5.mean([2, 3], false)?, fc_dt)?,
-                prep_scene(&ctx.scene_vec)?,
-            ],
-            1,
-        )?;
-        let cond_delta = self.cond_fc2.forward(&self.cond_fc1.forward(&g_cat)?.silu()?)?;
+        let cond_delta = {
+            let g_cat = Tensor::cat(
+                &[
+                    prep_scene(&ctx.n4.mean([2, 3], false)?)?,
+                    match_dtype(&ctx.s4.mean([2, 3], false)?, fc_dt)?,
+                    prep_scene(&ctx.n5.mean([2, 3], false)?)?,
+                    match_dtype(&ctx.s5.mean([2, 3], false)?, fc_dt)?,
+                    prep_scene(&ctx.scene_vec)?,
+                ],
+                1,
+            )?;
+            let h = self.cond_fc1.forward(&g_cat)?.silu()?;
+            drop(g_cat);
+            self.cond_fc2.forward(&h)?
+        };
 
         Ok((spatial_delta, cond_delta))
     }
@@ -371,15 +387,19 @@ impl FuturePyramidAdapter {
             ))
         })?;
         ensure_omni!(c == self.c_mid, "FuturePyramidAdapter: d3 channels {c} != expected {}", self.c_mid);
-        let (scale, shift) = self.film.project(cond)?;
-        let h = group_norm_film_act_infer(&self.norm, d3, Some(&scale), Some(&shift), NormAct::Silu)?;
+        let h = {
+            let (scale, shift) = self.film.project(cond)?;
+            group_norm_film_act_infer(&self.norm, d3, Some(&scale), Some(&shift), NormAct::Silu)?
+        };
         if let Some(ref proj5) = self.proj5 {
             let f5 = proj5.forward(&h)?;
+            drop(h);
             let f4 = refine_up(self.up4.as_ref().expect("up4"), &f5)?;
             let f3 = refine_up(self.up3.as_ref().expect("up3"), &f4)?;
             Ok(FuturePyramid { f3, f4, f5 })
         } else {
             let f3 = self.proj3.as_ref().expect("proj3").forward(&h)?;
+            drop(h);
             let f4 = self.down4.as_ref().expect("down4").forward(&f3)?;
             let f5 = self.down5.as_ref().expect("down5").forward(&f4)?;
             Ok(FuturePyramid { f3, f4, f5 })
