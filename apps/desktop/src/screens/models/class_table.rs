@@ -29,7 +29,7 @@ pub(super) fn visible_row_range(total: usize, scroll_y: f32, viewport_h: f32) ->
     let first = ((scroll_y - SCROLL_PAD).max(0.0) / ROW).floor() as usize;
     let last = ((scroll_y + viewport_h - SCROLL_PAD).max(0.0) / ROW).ceil() as usize;
     let start = first.saturating_sub(OVERSCAN).min(total);
-    let end = (last + OVERSCAN).min(total);
+    let end = last.saturating_add(OVERSCAN).min(total);
     start..end
 }
 
@@ -37,18 +37,26 @@ fn row_spacer(rows: usize) -> Option<AnyElement> {
     (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().into_any_element())
 }
 
-/// Orders `per` according to `sort` (`None` keeps class index order). Non-finite metric values
-/// always sort last in both directions; ties preserve ascending class index.
-pub(super) fn sort_per_class(per: &mut [&ClassMetrics], classes: &[String], sort: Option<(&str, bool)>) {
+/// Order row indices so equal metrics keep ascending class IDs and non-finite values
+/// come last in either direction. A name sort folds each class name only once.
+pub(super) fn sorted_class_indices(
+    per: &[ClassMetrics],
+    classes: &[String],
+    sort: Option<(&str, bool)>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..per.len()).collect();
     match sort {
-        None => per.sort_by_key(|c| c.class),
-        Some(("class", desc)) => per.sort_by(|a, b| {
+        None => order.sort_by_key(|&i| per[i].class),
+        Some(("class", desc)) => {
             let name =
-                |c: &ClassMetrics| classes.get(c.class as usize).map_or("", String::as_str).to_lowercase();
-            let ord = if desc { name(b).cmp(&name(a)) } else { name(a).cmp(&name(b)) };
-            ord.then_with(|| a.class.cmp(&b.class))
-        }),
-        Some((col, desc)) => per.sort_by(|a, b| {
+                |i: usize| classes.get(per[i].class as usize).map_or("", String::as_str).to_lowercase();
+            if desc {
+                order.sort_by_cached_key(|&i| (std::cmp::Reverse(name(i)), per[i].class));
+            } else {
+                order.sort_by_cached_key(|&i| (name(i), per[i].class));
+            }
+        }
+        Some((col, desc)) => order.sort_by(|&i, &j| {
             let val = |c: &ClassMetrics| match col {
                 "map50" => Some(c.map50 as f64),
                 "map50_95" => Some(c.map50_95 as f64),
@@ -56,9 +64,10 @@ pub(super) fn sort_per_class(per: &mut [&ClassMetrics], classes: &[String], sort
                 "recall" => Some(c.recall as f64),
                 _ => None,
             };
-            cmp_opt_f64(val(a), val(b), desc).then_with(|| a.class.cmp(&b.class))
+            cmp_opt_f64(val(&per[i]), val(&per[j]), desc).then_with(|| per[i].class.cmp(&per[j].class))
         }),
     }
+    order
 }
 
 impl FoloApp {
@@ -116,8 +125,7 @@ impl FoloApp {
                 .children(nums([mm.map50, mm.map50_95, mm.precision, mm.recall], t.text_primary))
         });
 
-        let order: Vec<usize> =
-            self.model_eval_cache.sorted_per_class(ev, &m.classes, self.class_table_sort).to_vec();
+        let order = self.model_eval_cache.sorted_per_class(ev, &m.classes, self.class_table_sort);
         let total_rows = order.len();
         let accessible = window.accessibility_requested();
         let vis = if accessible {
@@ -212,51 +220,22 @@ impl FoloApp {
                 .into_any_element()
         };
 
-        // Keep exact content height and mount an off-screen focused row at its exact Y offset
-        // so keyboard focus and `REVEAL` stay intact across scroll jumps.
-        let mut children: Vec<AnyElement> = Vec::with_capacity(vis.len() + 4);
-        match focused_pos {
-            Some(fp) if fp < vis.start => {
-                if let Some(sp) = row_spacer(fp) {
-                    children.push(sp);
-                }
-                children.push(build_row(&ev.per_class[order[fp]], self, cx));
-                if let Some(sp) = row_spacer(vis.start - fp - 1) {
-                    children.push(sp);
-                }
-                for &idx in &order[vis.clone()] {
-                    children.push(build_row(&ev.per_class[idx], self, cx));
-                }
-                if let Some(sp) = row_spacer(total_rows - vis.end) {
-                    children.push(sp);
-                }
+        // Tab follows paint order. Keep both entry points and the neighbours of the
+        // focused row mounted, even if a pointer scroll left that row off screen.
+        let focus = focused_pos.map_or(0..0, |p| p.saturating_sub(1)..(p + 2).min(total_rows));
+        let mut children = Vec::with_capacity(vis.len() + 8);
+        let (first, second) = if focus.start < vis.start { (focus, vis) } else { (vis, focus) };
+        let mut next = 0;
+        for range in [0..total_rows.min(1), first, second, total_rows.saturating_sub(1)..total_rows] {
+            if range.end <= next {
+                continue;
             }
-            Some(fp) if fp >= vis.end => {
-                if let Some(sp) = row_spacer(vis.start) {
-                    children.push(sp);
-                }
-                for &idx in &order[vis.clone()] {
-                    children.push(build_row(&ev.per_class[idx], self, cx));
-                }
-                if let Some(sp) = row_spacer(fp - vis.end) {
-                    children.push(sp);
-                }
-                children.push(build_row(&ev.per_class[order[fp]], self, cx));
-                if let Some(sp) = row_spacer(total_rows - fp - 1) {
-                    children.push(sp);
-                }
+            let start = range.start.max(next);
+            children.extend(row_spacer(start - next));
+            for &idx in &order[start..range.end] {
+                children.push(build_row(&ev.per_class[idx], self, cx));
             }
-            _ => {
-                if let Some(sp) = row_spacer(vis.start) {
-                    children.push(sp);
-                }
-                for &idx in &order[vis.clone()] {
-                    children.push(build_row(&ev.per_class[idx], self, cx));
-                }
-                if let Some(sp) = row_spacer(total_rows - vis.end) {
-                    children.push(sp);
-                }
-            }
+            next = range.end;
         }
 
         let row_focused = self.kb && focused_class.is_some_and(|fc| ev.pr.iter().any(|c| c.class == fc));
@@ -301,7 +280,7 @@ impl FoloApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROW, SCROLL_PAD, sort_per_class, visible_row_range};
+    use super::{ROW, SCROLL_PAD, sorted_class_indices, visible_row_range};
     use crate::api::ClassMetrics;
     use crate::app::test_helpers::AppHarness;
 
@@ -351,6 +330,38 @@ mod tests {
     }
 
     #[test]
+    fn tab_follows_class_order_even_after_scrolling_away_from_focus() {
+        let mut h = AppHarness::open_keys(1280., 800., crate::theme::Mode::Dark);
+        let spec = crate::scenario::Spec::parse("model+many-classes");
+        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
+
+        h.focus("pc-sort-class");
+        h.press_settle("shift-tab");
+        h.assert_focused("pr-chart");
+        h.press_settle("tab");
+        h.assert_focused("pc-sort-class");
+
+        // Entering the table backwards always starts on its final row.
+        h.focus("pc-row-79");
+        h.press_settle("tab");
+        assert!(!h.is_focused("pc-row-79"));
+        h.press_settle("shift-tab");
+        h.assert_focused("pc-row-79");
+
+        // When a pointer scroll moves the viewport away, Tab and Shift+Tab still
+        // visit the direct neighbours of the class that owns keyboard focus.
+        h.focus("pc-row-50");
+        h.assert_mounted(&["pc-row-49", "pc-row-50", "pc-row-51"]);
+        h.press_settle("tab");
+        h.assert_focused("pc-row-51");
+        h.focus("pc-row-20");
+        h.press_settle("shift-tab");
+        h.assert_focused("pc-row-19");
+        h.press_settle("enter");
+        assert_eq!(h.read(|t| t.pr_pin), Some(19));
+    }
+
+    #[test]
     fn sort_per_class_orders_metrics_and_keeps_non_finite_last() {
         let classes = vec!["zebra".into(), "apple".into(), "mango".into(), "berry".into()];
         let data = [
@@ -359,7 +370,6 @@ mod tests {
             cm(2, 0.90, 0.50, 0.70, f32::INFINITY),
             cm(3, 0.70, 0.80, 0.85, 0.75),
         ];
-        let mut refs: Vec<&ClassMetrics> = data.iter().collect();
         for (sort, want) in [
             (None, [0, 1, 2, 3]),
             (Some(("map50", true)), [2, 0, 3, 1]),
@@ -371,8 +381,8 @@ mod tests {
             (Some(("class", false)), [1, 3, 2, 0]),
             (Some(("class", true)), [0, 2, 3, 1]),
         ] {
-            sort_per_class(&mut refs, &classes, sort);
-            assert_eq!(refs.iter().map(|c| c.class).collect::<Vec<_>>(), want, "{sort:?}");
+            let order = sorted_class_indices(&data, &classes, sort);
+            assert_eq!(order.iter().map(|&i| data[i].class).collect::<Vec<_>>(), want, "{sort:?}");
         }
     }
 }

@@ -60,6 +60,18 @@ impl Page {
 }
 
 impl FoloApp {
+    // Leaving the grid or entering a gap only clears a pointer-owned reading.
+    fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Context<Self>) {
+        if cell.is_none() && !self.cm_hovered {
+            return;
+        }
+        self.cm_hovered = cell.is_some();
+        if self.cm_cell != cell {
+            self.cm_cell = cell;
+            cx.notify();
+        }
+    }
+
     fn reveal_cell(&mut self, (r, c): (usize, usize), classes: usize) {
         if r < classes {
             self.cm_anchor.0 = r;
@@ -68,6 +80,7 @@ impl FoloApp {
             self.cm_anchor.1 = c;
         }
         self.cm_cell = Some((r, c));
+        self.cm_hovered = false;
     }
 
     fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -88,6 +101,7 @@ impl FoloApp {
                     this.cm_anchor.1 = page.step(next);
                 }
                 this.cm_cell = None;
+                this.cm_hovered = false;
                 cx.notify();
             })
         };
@@ -138,7 +152,7 @@ impl FoloApp {
             self.cm_anchor.0,
         );
         let columns = col_page.end() - col_page.start + 1;
-        let labels: Vec<SharedString> = self.model_eval_cache.confusion_labels(&m.classes, classes).to_vec();
+        let labels = self.model_eval_cache.confusion_labels(&m.classes, classes);
         let row_sums = &prepared.cm_row_sums;
         let share = |r: usize, v: u32| v as f32 / row_sums[r].max(1) as f32;
         let cols = self.cm_cols.clone();
@@ -286,8 +300,6 @@ impl FoloApp {
             },
         )
         .size_full();
-        let hover_move = self.cm_hover_cell.clone();
-        let hover_leave = self.cm_hover_cell.clone();
         let cells_box = div()
             .id("cm-cells")
             .grow()
@@ -296,31 +308,11 @@ impl FoloApp {
                 let hit = cells_bounds.get().and_then(|b| {
                     cm_hit_test(b, ev.position, row_page, col_page, missed_w, window.scale_factor())
                 });
-                match hit {
-                    Some(cell) => {
-                        hover_move.set(Some(cell));
-                        if this.cm_cell != Some(cell) {
-                            this.cm_cell = Some(cell);
-                            cx.notify();
-                        }
-                    }
-                    None => {
-                        if let Some(prev) = hover_move.take()
-                            && this.cm_cell == Some(prev)
-                        {
-                            this.cm_cell = None;
-                            cx.notify();
-                        }
-                    }
-                }
+                this.hover_matrix_cell(hit, cx);
             }))
             .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                if !*h
-                    && let Some(prev) = hover_leave.take()
-                    && this.cm_cell == Some(prev)
-                {
-                    this.cm_cell = None;
-                    cx.notify();
+                if !*h {
+                    this.hover_matrix_cell(None, cx);
                 }
             }))
             .child(cells_canvas);
@@ -378,6 +370,7 @@ impl FoloApp {
             .relative().child_if(ring, || crate::app::focus_ring(&t, radius::MD))
             .on_action(cx.listener(|this, _: &crate::app::Dismiss, _, cx| {
                 if this.cm_cell.take().is_some() {
+                    this.cm_hovered = false;
                     cx.notify();
                 } else {
                     cx.propagate();
@@ -522,6 +515,7 @@ impl FoloApp {
                 list = list.child(self.kit(window, cx).bind_sm(el, &key, move |this, w, cx| {
                     if this.cm_cell == Some(cell) {
                         this.cm_cell = None;
+                        this.cm_hovered = false;
                     } else {
                         this.reveal_cell(cell, classes);
                         this.focus_key("cm-grid", w, cx);
@@ -693,35 +687,42 @@ mod tests {
         h.hover(10., 10.);
         assert_eq!(h.read(|t| t.cm_cell), Some((72, 74)));
 
-        // Toggle Row % -> Counts and switch Light <-> Dark themes cleanly.
-        h.activate_settle("cm-norm-1");
+        // Toggle Row % -> Counts via the segmented control and switch Light <-> Dark themes cleanly.
+        h.focus("cm-norm");
+        h.press_settle("right");
         assert!(!h.read(|t| t.confusion_norm));
         let dark_quads = quads_in(h.scene(), |_| true).len();
         assert!(dark_quads > 0);
         h.act_settle(|this, cx| this.set_mode(crate::theme::ModePref::Light, cx));
         let light_quads = quads_in(h.scene(), |_| true).len();
         assert!(light_quads > 0);
-        h.activate_settle("cm-norm-0");
+        h.focus("cm-norm");
+        h.press_settle("left");
         assert!(h.read(|t| t.confusion_norm));
 
-        // Hovering a cell sets both `cm_cell` and `cm_hover_cell`; moving away clears only the hovered cell.
+        // Moving over the already-selected cell transfers control to the pointer.
         let cell_quad = quads_in(h.scene(), |q| {
-            q.bounds.size.height >= px(28.).scale(1.)
-                && q.bounds.size.height <= px(31.).scale(1.)
-                && q.bounds.origin.y > px(400.).scale(1.)
-                && q.border_widths.top == px(1.).scale(1.)
+            q.corner_radii.top_left == px(3.).scale(1.)
+                && q.bounds.size.height == px(30.).scale(1.)
+                && q.border_widths.top == px(2.).scale(1.)
         })
         .into_iter()
         .next()
-        .expect("visible empty cell quad")
+        .expect("visible selected confusion cell quad")
         .bounds;
         let cx_pt = f64::from(cell_quad.center().x) as f32;
         let cy_pt = f64::from(cell_quad.center().y) as f32;
         h.hover(cx_pt, cy_pt);
-        let hovered = h.read(|t| t.cm_cell);
-        assert!(hovered.is_some() && h.read(|t| t.cm_hover_cell.get()) == hovered);
-        // Leaving clears the hovered cell.
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (Some((72, 74)), true));
+        // Moving the pointer out of the matrix clears the hovered cell.
         h.hover(10., 10.);
-        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hover_cell.get())), (None, None));
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (None, false));
+        // Hovering again then navigating with keyboard hands ownership back to keyboard selection.
+        h.hover(cx_pt, cy_pt);
+        h.focus("cm-grid");
+        h.press_settle("right");
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (Some((72, 75)), false));
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| t.cm_cell), Some((72, 75)));
     }
 }

@@ -294,6 +294,7 @@ pub struct FoloApp {
     pub runs_sort: Option<(&'static str, bool)>,
     pub confusion_norm: bool,
     pub cm_cell: Option<(usize, usize)>,
+    pub(crate) cm_hovered: bool,
     /// Actual and predicted class to keep in view when paging or resizing the confusion matrix.
     pub cm_anchor: (usize, usize),
 
@@ -414,7 +415,6 @@ pub struct FoloApp {
     pub menu_scroll: ScrollHandle,
     pub menu_trigger: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub cm_cols: Rc<std::cell::Cell<Option<Pixels>>>,
-    pub(crate) cm_hover_cell: Rc<std::cell::Cell<Option<(usize, usize)>>>,
     pub insp_view: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub insp_list_scroll: ScrollHandle,
     pub play_view: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -603,6 +603,7 @@ impl FoloApp {
             runs_sort: Some(("created", true)),
             confusion_norm: true,
             cm_cell: None,
+            cm_hovered: false,
             cm_anchor: (0, 0),
             play_model: None,
             play_model_run: None,
@@ -714,7 +715,6 @@ impl FoloApp {
             menu_scroll: ScrollHandle::new(),
             menu_trigger: Default::default(),
             cm_cols: Default::default(),
-            cm_hover_cell: Default::default(),
             insp_view: Default::default(),
             insp_list_scroll: ScrollHandle::new(),
             play_view: Default::default(),

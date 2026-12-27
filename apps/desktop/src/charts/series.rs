@@ -123,13 +123,13 @@ pub(super) fn memo(
         {
             return v.clone();
         }
-        let v = Arc::new(f(src));
+        // Only sweep on a miss. A replaced training history may own a large EMA,
+        // so don't keep its samples until hundreds of other series have loaded.
+        m.retain(|_, (w, _)| w.strong_count() > 0);
         if m.len() >= 256 {
-            m.retain(|_, (w, _)| w.strong_count() > 0);
-            if m.len() >= 256 {
-                m.clear();
-            }
+            m.clear();
         }
+        let v = Arc::new(f(src));
         m.insert(key, (Arc::downgrade(src), v.clone()));
         v
     })
@@ -401,6 +401,10 @@ mod tests {
         let s1 = smoothed(&a, 0.5);
         assert!(Arc::ptr_eq(&s1, &smoothed(&a, 0.5)) && !Arc::ptr_eq(&s1, &smoothed(&b, 0.5)));
         assert!(!Arc::ptr_eq(&s1, &smoothed(&a, 0.9)));
+        let abandoned = Arc::downgrade(&smoothed(&b, 0.5));
+        drop(b);
+        let _ = smoothed(&a, 0.8);
+        assert!(abandoned.upgrade().is_none());
         let s = ema(&[(0., 2.), (1., f32::NAN), (2., f32::INFINITY), (3., 6.)], 0.5);
         assert!(s.len() == 2 && s.iter().all(finite_pt) && (s[0].1 - 2.).abs() < 1e-4);
         assert!(ema(&[(0., 3.), (1., 5.)], 1.).iter().all(|p| p.1.is_finite()));

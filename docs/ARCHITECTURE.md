@@ -114,6 +114,12 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 FOLO Desktop (`apps/desktop/`, crate `folo-desktop`) depends on folo-ui, folo-api, folo-bench, folo-core, folo-data,
 folo-gpu, folo-nn and folo-vision by path.
 
+Desktop shares each model evaluation through an `Arc`. The detail screen caches the current evaluation’s
+precision–recall curves, confusion rankings and row totals in `screens/models/eval_cache.rs`. Replacing the
+evaluation or changing servers invalidates that work. The class table renders the visible rows, its keyboard
+entry points and the focused row’s neighbours. Accessibility clients can request the complete table.
+The confusion matrix uses the same cell geometry for painting and pointer selection.
+
 ## How things flow
 Each step names the file and the function or type that does it. Paths are under `crates/` unless they start with
 `web/`.

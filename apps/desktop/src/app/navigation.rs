@@ -236,7 +236,7 @@ impl FoloApp {
         };
         if matches!(route, Route::Model(_)) {
             self.cm_cell = None;
-            self.cm_hover_cell.set(None);
+            self.cm_hovered = false;
             self.cm_anchor = (0, 0);
         }
         if route == self.route {

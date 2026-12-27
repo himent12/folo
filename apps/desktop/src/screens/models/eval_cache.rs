@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use folo_ui::SharedString;
 
-use super::class_table::sort_per_class;
+use super::class_table::sorted_class_indices;
 use super::confusion_ink::{
     Entry, Kind, MIN_ROW, RANK_MAX, empty_rank_summary, missed_overall, rank_confusions,
 };
 use super::pr::{mean_curve, trim_tail};
-use crate::api::{ClassMetrics, ModelEval};
+use crate::api::ModelEval;
 use crate::charts::Points;
 use crate::screens::kit::class_name;
 
@@ -90,9 +90,9 @@ type SortedKey = (Arc<ModelEval>, Option<(&'static str, bool)>, Vec<String>);
 pub(crate) struct ModelEvalCache {
     prepared: Option<Arc<PreparedEval>>,
     sorted_key: Option<SortedKey>,
-    sorted_indices: Vec<usize>,
+    sorted_indices: Arc<[usize]>,
     labels_key: Option<(Vec<String>, usize)>,
-    cm_labels: Vec<SharedString>,
+    cm_labels: Arc<[SharedString]>,
     #[cfg(test)]
     pub(crate) build_count: usize,
     #[cfg(test)]
@@ -122,49 +122,43 @@ impl ModelEvalCache {
         ev: &Arc<ModelEval>,
         classes: &[String],
         sort: Option<(&'static str, bool)>,
-    ) -> &[usize] {
+    ) -> Arc<[usize]> {
         let hit = self
             .sorted_key
             .as_ref()
             .is_some_and(|(src, s, cls)| Arc::ptr_eq(src, ev) && *s == sort && cls.as_slice() == classes);
         if !hit {
-            let mut refs: Vec<&ClassMetrics> = ev.per_class.iter().collect();
-            sort_per_class(&mut refs, classes, sort);
-            // Map sorted references back to their exact index in `ev.per_class` by pointer offset.
-            let base = ev.per_class.as_ptr() as usize;
-            let stride = std::mem::size_of::<ClassMetrics>().max(1);
-            self.sorted_indices =
-                refs.into_iter().map(|c| (c as *const ClassMetrics as usize - base) / stride).collect();
+            self.sorted_indices = sorted_class_indices(&ev.per_class, classes, sort).into();
             self.sorted_key = Some((ev.clone(), sort, classes.to_vec()));
             #[cfg(test)]
             {
                 self.sort_count += 1;
             }
         }
-        &self.sorted_indices
+        self.sorted_indices.clone()
     }
 
     /// Returns cached `SharedString` labels for `0..classes_len` plus trailing `"Missed"`.
-    pub(super) fn confusion_labels(&mut self, classes: &[String], classes_len: usize) -> &[SharedString] {
+    pub(super) fn confusion_labels(&mut self, classes: &[String], classes_len: usize) -> Arc<[SharedString]> {
         let hit =
             self.labels_key.as_ref().is_some_and(|(cls, n)| *n == classes_len && cls.as_slice() == classes);
         if !hit {
             let mut labels: Vec<SharedString> =
                 (0..classes_len).map(|i| SharedString::from(class_name(classes, i))).collect();
             labels.push(SharedString::from("Missed"));
-            self.cm_labels = labels;
+            self.cm_labels = labels.into();
             self.labels_key = Some((classes.to_vec(), classes_len));
         }
-        &self.cm_labels
+        self.cm_labels.clone()
     }
 
     /// Drops cached entries when model evaluations are cleared or replaced.
     pub(crate) fn clear(&mut self) {
         self.prepared = None;
         self.sorted_key = None;
-        self.sorted_indices.clear();
+        self.sorted_indices = Arc::default();
         self.labels_key = None;
-        self.cm_labels.clear();
+        self.cm_labels = Arc::default();
     }
 }
 
@@ -213,9 +207,10 @@ mod tests {
         renamed[0] = "renamed_class".into();
 
         let mut cache = ModelEvalCache::default();
-        let idx1 = cache.sorted_per_class(&ev1, &classes, Some(("map50", true))).to_vec();
-        let idx1_hit = cache.sorted_per_class(&ev1, &classes, Some(("map50", true))).to_vec();
-        assert_eq!((cache.sort_count, idx1.as_slice()), (1, idx1_hit.as_slice()));
+        let idx1 = cache.sorted_per_class(&ev1, &classes, Some(("map50", true)));
+        let idx1_hit = cache.sorted_per_class(&ev1, &classes, Some(("map50", true)));
+        assert_eq!(cache.sort_count, 1);
+        assert!(Arc::ptr_eq(&idx1, &idx1_hit));
 
         // Changing sort key, classes, or eval Arc each invalidate the cached order.
         let _ = cache.sorted_per_class(&ev1, &classes, Some(("map50", false)));
@@ -225,10 +220,11 @@ mod tests {
         let _ = cache.sorted_per_class(&ev2, &renamed, Some(("map50", false)));
         assert_eq!(cache.sort_count, 4);
 
-        let labels = cache.confusion_labels(&classes, classes.len()).to_vec();
+        let labels = cache.confusion_labels(&classes, classes.len());
+        assert!(Arc::ptr_eq(&labels, &cache.confusion_labels(&classes, classes.len())));
         assert_eq!(labels.len(), classes.len() + 1);
         assert_eq!(labels.last().map(SharedString::as_ref), Some("Missed"));
-        let labels2 = cache.confusion_labels(&renamed, renamed.len()).to_vec();
+        let labels2 = cache.confusion_labels(&renamed, renamed.len());
         assert_eq!(labels2[0].as_ref(), "renamed_class");
     }
 }

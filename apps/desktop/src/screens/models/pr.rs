@@ -110,13 +110,8 @@ impl FoloApp {
         }
         let curves = &prepared.pr_curves;
         let mean = &prepared.pr_mean;
-        let cached_names: Vec<folo_ui::SharedString> = self
-            .model_eval_cache
-            .confusion_labels(&m.classes, m.classes.len())
-            .iter()
-            .take(m.classes.len())
-            .cloned()
-            .collect();
+        let names = self.model_eval_cache.confusion_labels(&m.classes, m.classes.len());
+        let cached_names = &names[..m.classes.len()];
         let name = |c: u32| -> folo_ui::SharedString {
             cached_names.get(c as usize).cloned().unwrap_or_else(|| class_name(&m.classes, c as usize).into())
         };

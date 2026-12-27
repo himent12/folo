@@ -1,8 +1,8 @@
 //! Confusion matrix cell-grid geometry, pointer hit-testing, and canvas painting.
 //!
-//! Renders all visible confusion matrix cells in a single canvas element while matching
-//! Taffy's `round_layout` + `layout_bounds` pixel geometry and `Style::paint` quad layering
-//! bit-for-bit across `1×` and fractional HiDPI scales.
+//! Renders the visible page in one canvas. Cell layout shares physical pixel
+//! boundaries with pointer hit-testing and paints the fill, value and border
+//! in the same order as the surrounding controls.
 
 use std::sync::LazyLock;
 
@@ -250,10 +250,13 @@ pub(super) fn paint_cells_grid(p: GridPaint<'_>, window: &mut Window, cx: &mut A
                             let clip = Bounds::new(
                                 point(cell_left + border_w, cell_top + border_w),
                                 size(inner_w, (cell_h - border_w * 2.).max(px(0.))),
-                            );
-                            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                                let _ = line.paint(point(tx, ty_px), px(ty::SM.line), window, cx);
-                            });
+                            )
+                            .intersect(&cur_mask);
+                            if !clip.is_empty() {
+                                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                                    let _ = line.paint(point(tx, ty_px), px(ty::SM.line), window, cx);
+                                });
+                            }
                         } else {
                             let _ = line.paint(point(tx, ty_px), px(ty::SM.line), window, cx);
                         }
@@ -322,7 +325,7 @@ mod tests {
         let col_page = Page::new(10, 3, 3); // cols 3, 4, 5 + Missed(10)
         let bounds = Bounds::new(point(px(100.0), px(200.0)), size(px(306.0), px(cm_grid_height(5))));
 
-        for sf in [1.0, 1.5] {
+        for sf in [1.0, 1.25, 1.5, 2.0] {
             // Outside bounds
             assert_eq!(cm_hit_test(bounds, point(px(99.0), px(210.0)), row_page, col_page, None, sf), None);
             // First cell (row 4, col 3)
