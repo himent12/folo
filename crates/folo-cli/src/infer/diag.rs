@@ -1,35 +1,14 @@
-//! Per-image detection error diagnosis for `folo val --diagnostics` / `--worst <N>`, on top of
-//! `folo_vision::eval::{diagnose_image, worst_images}`.
+//! CLI thresholds and human output for per-image detection error diagnosis.
 
-use std::path::Path;
-
-use folo_data::FileDataset;
-use folo_vision::eval::{ImageDiagnostics, diagnose_image, worst_images};
-use folo_vision::{Detection, Truth, Xyxy};
-use serde_json::{Value, json};
+use folo_server::store::{ValDiagConfig, ValDiagnostics};
 
 use crate::cli::ValArgs;
 use crate::output::CliError;
 
 use super::{check_pos, check_unit, invalid_config};
 
-/// Defaults for per-image error diagnosis (`--worst` and `EvalConfig::default()` thresholds).
-pub const DEFAULT_WORST: usize = 10;
-pub const DEFAULT_DIAG_CONF: f32 = 0.25;
-pub const DEFAULT_DIAG_TP_IOU: f32 = 0.50;
-pub const DEFAULT_DIAG_BG_IOU: f32 = 0.10;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct DiagSettings {
-    pub worst: usize,
-    pub conf: f32,
-    pub tp_iou: f32,
-    pub bg_iou: f32,
-    pub coco_compatible: bool,
-}
-
 /// Validates `--diagnostics` / `--worst` / `--diag-*` upfront before opening any model or dataset.
-pub(super) fn check_diag_args(args: &ValArgs) -> Result<Option<DiagSettings>, CliError> {
+pub(super) fn check_diag_args(args: &ValArgs) -> Result<Option<ValDiagConfig>, CliError> {
     if !(args.diagnostics || args.worst.is_some()) {
         if args.diag_conf.is_some() || args.diag_tp_iou.is_some() || args.diag_bg_iou.is_some() {
             return Err(invalid_config(
@@ -39,12 +18,14 @@ pub(super) fn check_diag_args(args: &ValArgs) -> Result<Option<DiagSettings>, Cl
         }
         return Ok(None);
     }
-    let worst = args.worst.unwrap_or(DEFAULT_WORST);
+    // The CLI accepts any positive count. The HTTP request limit does not apply here.
+    let defaults = ValDiagConfig::default();
+    let worst = args.worst.unwrap_or(defaults.worst);
     check_pos("val", "--worst", worst as u64)?;
     let (conf, tp_iou, bg_iou) = (
-        args.diag_conf.unwrap_or(DEFAULT_DIAG_CONF),
-        args.diag_tp_iou.unwrap_or(DEFAULT_DIAG_TP_IOU),
-        args.diag_bg_iou.unwrap_or(DEFAULT_DIAG_BG_IOU),
+        args.diag_conf.unwrap_or(defaults.conf),
+        args.diag_tp_iou.unwrap_or(defaults.tp_iou),
+        args.diag_bg_iou.unwrap_or(defaults.bg_iou),
     );
     for (flag, v) in [("--diag-conf", conf), ("--diag-tp-iou", tp_iou), ("--diag-bg-iou", bg_iou)] {
         check_unit("val", flag, v)?;
@@ -55,100 +36,37 @@ pub(super) fn check_diag_args(args: &ValArgs) -> Result<Option<DiagSettings>, Cl
             format!("--diag-bg-iou ({bg_iou}) must not exceed --diag-tp-iou ({tp_iou})"),
         ));
     }
-    Ok(Some(DiagSettings { worst, conf, tp_iou, bg_iou, coco_compatible: args.coco }))
+    Ok(Some(ValDiagConfig { worst, conf, tp_iou, bg_iou }))
 }
 
-pub(super) struct DiagOutput {
-    pub json: Value,
-    pub lines: Vec<String>,
-}
-
-/// Diagnoses every evaluated image in `detections` against `part`'s ground truths in original-image pixel coords.
-pub(super) fn compute(
-    part: &FileDataset,
-    root: &Path,
-    detections: &[(usize, Vec<Detection>)],
-    s: DiagSettings,
-) -> DiagOutput {
-    let entries = part.entries();
-    let diags: Vec<ImageDiagnostics> = detections
-        .iter()
-        .filter_map(|(img_idx, preds)| {
-            let entry = entries.get(*img_idx)?;
-            let (w, h) = entry.size.or_else(|| folo_data::probe_size(&entry.image).ok()).unwrap_or((1, 1));
-            let (fw, fh) = (w as f32, h as f32);
-            let truths: Vec<Truth> = entry
-                .boxes
-                .iter()
-                .map(|b| {
-                    let (cx, cy, hw, hh) = (b.cx * fw, b.cy * fh, b.w * fw * 0.5, b.h * fh * 0.5);
-                    Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: b.class }
-                })
-                .collect();
-            Some(diagnose_image(
-                *img_idx as u64,
-                Some(folo_data::paths::relative_to(&entry.image, root)),
-                preds,
-                &truths,
-                s.conf,
-                s.tp_iou,
-                s.bg_iou,
-                s.coco_compatible,
-            ))
-        })
-        .collect();
-
-    let (mut c, mut f1_sum, mut tp_iou_sum) = ([0u64; 10], 0.0f64, 0.0f64);
-    for d in &diags {
-        let vals = [
-            d.num_truths,
-            d.num_preds,
-            d.tp,
-            d.fp,
-            d.fn_count,
-            d.localization_errors,
-            d.class_confusions,
-            d.duplicate_errors,
-            d.background_fp,
-            u32::from(d.total_errors() > 0),
-        ];
-        for (acc, v) in c.iter_mut().zip(vals) {
-            *acc += u64::from(v);
-        }
-        f1_sum += f64::from(d.f1);
-        tp_iou_sum += f64::from(d.mean_tp_iou) * f64::from(d.tp);
-    }
-    let [num_truths, num_preds, tp, fp, fn_count, loc, cls, dup, bg, failing] = c;
-    let mean_f1 = if diags.is_empty() { 1.0 } else { (f1_sum / diags.len() as f64) as f32 };
-    let mean_tp_iou = if tp > 0 { (tp_iou_sum / tp as f64) as f32 } else { 0.0 };
-    let worst = worst_images(&diags, s.worst);
-
-    let json = json!({
-        "conf": s.conf, "tp_iou": s.tp_iou, "bg_iou": s.bg_iou,
-        "images_diagnosed": diags.len(), "failing_images": failing,
-        "summary": {
-            "num_truths": num_truths, "num_preds": num_preds, "tp": tp, "fp": fp, "fn_count": fn_count,
-            "localization_errors": loc, "class_confusions": cls, "duplicate_errors": dup, "background_fp": bg,
-            "mean_f1": mean_f1, "mean_tp_iou": mean_tp_iou,
-        },
-        "worst_images": worst,
-    });
+pub(super) fn human_lines(d: &ValDiagnostics) -> Vec<String> {
+    let s = &d.summary;
     let mut lines = vec![format!(
-        "Error diagnostics (conf {:.2}, TP IoU {:.2}, bg IoU {:.2}): {failing} / {} images with errors — TP {tp}, FP {fp} \
-         (loc {loc}, cls {cls}, dup {dup}, bg {bg}), FN {fn_count}, mean F1 {mean_f1:.3}, mean TP IoU {mean_tp_iou:.3}",
-        s.conf,
-        s.tp_iou,
-        s.bg_iou,
-        diags.len(),
+        "Error diagnostics (conf {:.2}, TP IoU {:.2}, bg IoU {:.2}): {} / {} images with errors — TP {}, FP {} \
+         (loc {}, cls {}, dup {}, bg {}), FN {}, mean F1 {:.3}, mean TP IoU {:.3}",
+        d.conf,
+        d.tp_iou,
+        d.bg_iou,
+        d.failing_images,
+        d.images_diagnosed,
+        s.tp,
+        s.fp,
+        s.localization_errors,
+        s.class_confusions,
+        s.duplicate_errors,
+        s.background_fp,
+        s.fn_count,
+        s.mean_f1,
+        s.mean_tp_iou,
     )];
-    if worst.is_empty() {
+    if d.worst_images.is_empty() {
         lines.push("  no failing images".into());
     } else {
         lines.push(format!(
             "  {:<32} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>5} {:>5}",
             "worst image", "err", "TP", "FP", "FN", "loc", "cls", "dup", "bg", "F1"
         ));
-        for d in &worst {
+        for d in &d.worst_images {
             let name = d.image_id.as_deref().unwrap_or("<image>");
             let n = name.chars().count();
             let shown = if n <= 32 {
@@ -170,7 +88,7 @@ pub(super) fn compute(
             ));
         }
     }
-    DiagOutput { json, lines }
+    lines
 }
 
 #[cfg(test)]
