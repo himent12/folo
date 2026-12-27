@@ -34,7 +34,7 @@ fn adaln_buf<'a>(
     })
 }
 
-fn as_swiglu(v: &(Dense<'_>, usize, usize)) -> swiglu::SwigluView<'_> {
+fn as_swiglu<'a>(v: &'a (Dense<'_>, usize, usize)) -> swiglu::SwigluView<'a> {
     swiglu::SwigluView { buf: v.0.raw(), offset: v.1, row_stride: v.2 }
 }
 
