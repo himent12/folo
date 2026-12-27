@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json, sys, unittest
 from pathlib import Path
+from unittest.mock import patch
 import numpy as np
 
 DISTILL_DIR = Path(__file__).resolve().parent
@@ -132,8 +133,14 @@ class TestMakePseudoDataset(DatasetCase):
         with self.assertRaises(FileNotFoundError):
             mpd.build_dataset(**options, forbidden_content_dirs=[dev, self.root / "absent"])
         options.update(forbidden_content_dirs=[dev])
+        with patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(ValueError, "requires Pillow"):
+            mpd.build_dataset(**options, forbidden_content_mode="rgb")
         with self.assertRaisesRegex(FileNotFoundError, "missing.jpg"):
             mpd.build_dataset(**options, unlabeled_dir=empty)
+        _write_jsonl(preds, [_pred_rec("999.jpg", [])])  # even an ID already excluded by val must exist
+        with self.assertRaisesRegex(FileNotFoundError, "999.jpg"):
+            mpd.build_dataset(**options, unlabeled_dir=empty)
+        _write_jsonl(preds, [])
         with self.assertRaisesRegex(ValueError, "requires --train-images-dir"):
             mpd.build_dataset(**options, train_annotations=train_ann)
         with self.assertRaisesRegex(ValueError, "real training data.*renamed.jpg"):
@@ -149,12 +156,13 @@ class TestMakePseudoDataset(DatasetCase):
         dev.mkdir()
         src.mkdir()
         image = Image.new("RGB", (320, 240), "red")
-        image.save(dev / "351991.png")
-        image.save(src / "000000000500.jpg", format="BMP")
+        image.save(src / "000000000500.jpg")
+        with Image.open(src / "000000000500.jpg") as decoded:
+            decoded.save(dev / "351991.png")
         self.assertNotEqual((dev / "351991.png").stat().st_size, (src / "000000000500.jpg").stat().st_size)
-        Image.new("RGB", (240, 320), "red").save(dev / "other.png")
-        image.putpixel((0, 0), (254, 0, 0))
-        image.save(src / "000000000501.jpg", format="PNG")
+        # The second image differs from the PNG above, and has the same RGB stream as a transposed holdout.
+        Image.new("RGB", (320, 240), "black").save(src / "000000000501.jpg")
+        Image.new("RGB", (240, 320), "black").save(dev / "other.png")
         preds = _write_json(self.root / "preds.json", [coco_det(i, 1, [2, 3, 10, 10], .8) for i in (500, 501)])
         options = dict(predictions=[preds], output_dir=self.root / "out", fmt="coco", link_mode="none",
                        categories_path=_write_json(self.root / "cats.json", [{"id": 1, "name": "person"}]),
@@ -168,6 +176,7 @@ class TestMakePseudoDataset(DatasetCase):
             mpd.build_dataset(**options)
         summary = mpd.build_dataset(**options, exclude_val=True)
         self.assertEqual((summary["val_content_overlap_found"], summary["pseudo_boxes"]), (1, 1))
+        self.assertEqual(summary["val_content_overlaps"], [{"file": "000000000500.jpg", "matched": str(dev / "351991.png")}])
         coco = json.loads((self.root / "out/annotations/instances_train.json").read_text())
         self.assertEqual([im["id"] for im in coco["images"]], [501])
 

@@ -143,6 +143,8 @@ def load_predictions(
     saw_coco_file = False
 
     def _register(name: str, path: Path, image_id: int | None, width: int, height: int, boxes: list[dict[str, Any]]) -> None:
+        if check_content and not path.is_file():
+            raise FileNotFoundError(f"Missing unlabeled source image: {path}")
         key, stem = name.lower(), _norm_stem(name)
         if key in records_by_key:
             raise ValueError(f"Duplicate prediction basename {name!r}: {records_by_key[key]['path']} vs {path}")
@@ -303,11 +305,14 @@ def build_dataset(
             raise ValueError(f"--forbidden-content-dir contains no supported images: {directory}")
 
     if not allow_no_val_guard and not (val_ids or val_stems or holdouts):
-        raise ValueError("Validation leakage guard is empty: supply --val-annotations, --val-images-dir, --forbidden-ids, or --forbidden-content-dir (or pass --allow-no-val-guard explicitly)")
+        raise ValueError(
+            "Validation leakage guard is empty: supply --val-annotations, --val-images-dir, "
+            "--forbidden-ids, or --forbidden-content-dir (or pass --allow-no-val-guard explicitly)"
+        )
 
-    prelim_cats, coco_to_idx, idx_to_coco = _extract_categories(train_data, categories_path, {})
     if holdouts and unlabeled_dir is not None and not unlabeled_dir.is_dir():
         raise FileNotFoundError(f"Missing --unlabeled-dir: {unlabeled_dir}")
+    prelim_cats, coco_to_idx, idx_to_coco = _extract_categories(train_data, categories_path, {})
     records, pred_classes = load_predictions(predictions, unlabeled_info, unlabeled_dir, coco_to_idx,
                                              check_content=bool(holdouts))
     if not prelim_cats:
@@ -355,13 +360,10 @@ def build_dataset(
             val_overlaps.append(rec["file_name"]); continue
         if (img_id is not None and img_id in real_ids) or (stem in real_stems):
             train_overlap_skipped += 1; continue
-        if holdouts:
-            if not rec["path"].is_file():
-                raise FileNotFoundError(f"Missing unlabeled source image: {rec['path']}")
-            if match := holdouts.get(fingerprint(rec["path"])):
-                val_overlaps.append(f"{rec['file_name']} matches {match}")
-                content_overlaps.append({"file": rec["file_name"], "matched": str(match)})
-                continue
+        if holdouts and (match := holdouts.get(fingerprint(rec["path"]))):
+            val_overlaps.append(f"{rec['file_name']} matches {match}")
+            content_overlaps.append({"file": rec["file_name"], "matched": str(match)})
+            continue
         kept = filter_boxes(rec["boxes"], rec["width"], rec["height"], min_conf, per_class_conf, class_topk, max_det_per_image, min_box_px)
         if not kept and not keep_empty:
             dropped_empty += 1; continue
@@ -487,9 +489,10 @@ def build_dataset(
         "per_class_pseudo_boxes": {str(k): int(v) for k, v in sorted(per_class_pseudo.items())},
     }
     if holdouts:
-        summary.update(val_content_guard_mode=forbidden_content_mode or "bytes",
-                       val_content_guard_images=holdout_images,
-                       val_content_overlap_found=len(content_overlaps), val_content_overlaps=content_overlaps)
+        summary.update(
+            val_content_guard_mode=forbidden_content_mode or "bytes", val_content_guard_images=holdout_images,
+            val_content_overlap_found=len(content_overlaps), val_content_overlaps=content_overlaps,
+        )
     write_json(output_dir / "pseudo_summary.json", summary, indent=2, trailing_nl=True)
     return summary
 

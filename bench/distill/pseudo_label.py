@@ -6,7 +6,7 @@ Designed for large unlabeled corpora such as COCO `unlabeled2017` (123,403 JPEGs
   `--iou 0.78`, `--iou-alpha 0.0`, and `--iou-rank-blend`.
 - Streams JSONL directly to disk with constant memory and periodic progress reporting.
 - Optionally converts the resulting JSONL + real `train2017` into a clean YOLO or COCO dataset via
-  `make_pseudo_dataset.py` with zero `val2017` leakage enforcement.
+  `make_pseudo_dataset.py` with validation IDs, filenames and optional holdout content checks.
 """
 
 from __future__ import annotations

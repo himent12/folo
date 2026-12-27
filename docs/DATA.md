@@ -17,6 +17,10 @@ produces plain buffers that the trainer wraps in tensors.
 | directory with `Annotations/*.xml`, `train|val|valid|test/*.xml`, or colocated `<annotation>` XML files | Pascal VOC (`Format::Voc`) |
 | directory with `images/` + `labels/` (or `train/images`, `valid/images`, ...) and no YAML | YOLO, names from `classes.txt` or `class0..` |
 
+When exporting YOLO or COCO pseudo-label datasets, use
+[`--forbidden-content-dir`](../bench/distill/README.md#checking-holdout-images-by-content)
+to check for renamed holdout images by exact bytes or decoded RGB pixels before training.
+
 ### YOLO
 - `data.yaml` keys: `path` (dataset root, relative to the YAML; default the YAML's folder), `train`, `val` (or
   `valid`), `test`: each a folder (searched recursively), a `.txt` image list, an image, or a list of those.
