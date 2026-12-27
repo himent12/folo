@@ -48,8 +48,9 @@ fn disambiguate(chosen: &mut [Model], all: &[Model]) {
     }
 }
 
-// In a narrow picker the end of a run name is often hidden. Lead with the
-// checkpoint kind and leave model names in reports and table headings intact.
+// In a narrow closed picker the end of a run name is often hidden. Lead with the
+// checkpoint kind on the trigger while keeping raw model names in menu options (for
+// run-name typeahead), reports, and table headings.
 fn picker_title(model: &Model, duplicate: bool) -> String {
     use crate::api::ModelSource;
     if model.run_id.is_some() && !matches!(model.source, Some(ModelSource::File | ModelSource::Published)) {
@@ -64,6 +65,21 @@ fn picker_title(model: &Model, duplicate: bool) -> String {
         }
     }
     if duplicate { format!("{} · {}", model.id, model.name) } else { model.name.clone() }
+}
+
+fn compact_trigger_titles(all: &[Model]) -> std::collections::HashMap<&str, SharedString> {
+    let raw: Vec<(&Model, String)> = all.iter().map(|m| (m, picker_title(m, false))).collect();
+    let mut counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(raw.len());
+    for (_, title) in &raw {
+        *counts.entry(title.as_str()).or_default() += 1;
+    }
+    raw.iter()
+        .map(|(m, title)| {
+            let text = if counts[title.as_str()] > 1 { picker_title(m, true) } else { title.clone() };
+            (m.id.as_str(), text.into())
+        })
+        .collect()
 }
 
 fn missing_delta(t: &Theme, slot: usize) -> Option<Div> {
@@ -345,9 +361,12 @@ impl FoloApp {
         all.iter().filter(|m| current == Some(&m.id) || !self.model_compare.ids.contains(&m.id)).collect()
     }
 
-    fn comparison_labels(&self) -> std::collections::HashMap<&str, (SharedString, Option<SharedString>)> {
+    fn comparison_labels(
+        &self,
+    ) -> std::collections::HashMap<&str, (SharedString, SharedString, Option<SharedString>)> {
         let all = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
         let duplicates = duplicate_names(all);
+        let triggers = compact_trigger_titles(all);
         all.iter()
             .map(|m| {
                 let arch = self.store.model_arch(m).as_str();
@@ -355,8 +374,14 @@ impl FoloApp {
                     .metrics
                     .as_ref()
                     .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95)));
-                let title = picker_title(m, duplicates.contains(m.name.as_str()));
-                (m.id.as_str(), (title.into(), Some(detail.into())))
+                let menu_label = if duplicates.contains(m.name.as_str()) {
+                    format!("{} · {}", m.id, m.name)
+                } else {
+                    m.name.clone()
+                };
+                let trigger =
+                    triggers.get(m.id.as_str()).cloned().unwrap_or_else(|| picker_title(m, false).into());
+                (m.id.as_str(), (trigger, menu_label.into(), Some(detail.into())))
             })
             .collect()
     }
@@ -373,20 +398,30 @@ impl FoloApp {
             ["model-cmp-slot-0", "model-cmp-slot-1", "model-cmp-slot-2", "model-cmp-slot-3"];
         let can_remove = chosen.len() > 2;
         let mut bar = wrap_row(8.);
-        // Each slot has a different filter, but the same title and metadata for an ID.
+        // Each slot has a different filter, but the same trigger title and menu entry for an ID.
         let labels = self.comparison_labels();
-        let label_for = |model: &Model| {
+        let trigger_for = |model: &Model| {
             labels
                 .get(model.id.as_str())
-                .cloned()
-                .unwrap_or_else(|| (picker_title(model, false).into(), None))
+                .map(|(trigger, _, _)| trigger.clone())
+                .unwrap_or_else(|| picker_title(model, false).into())
         };
-        let options_for = |models: &[&Model]| models.iter().map(|model| label_for(model)).collect::<Vec<_>>();
+        let options_for = |models: &[&Model]| {
+            models
+                .iter()
+                .map(|model| {
+                    labels
+                        .get(model.id.as_str())
+                        .map(|(_, option, detail)| (option.clone(), detail.clone()))
+                        .unwrap_or_else(|| (model.name.clone().into(), None))
+                })
+                .collect::<Vec<_>>()
+        };
 
         for (slot, (m, &arch)) in chosen.iter().zip(archs).enumerate() {
             let is_base = slot == 0;
             let candidates = self.comparison_options(Some(slot));
-            let title = label_for(m).0;
+            let title = trigger_for(m);
             let picker = if candidates.len() > 1 {
                 let index = candidates.iter().position(|c| c.id == m.id).unwrap_or(0);
                 let ids: Vec<_> = candidates.iter().map(|c| c.id.clone()).collect();

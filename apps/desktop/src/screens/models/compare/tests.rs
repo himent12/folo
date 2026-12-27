@@ -17,9 +17,15 @@ fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
     best.run_id = Some("run_44c0".into());
     let mut last = Model { id: "m_44c0-last".into(), name: format!("{name}-last"), ..best.clone() };
     let demo_last = Model { id: "m_90d2".into(), name: "shapes-mini-n-last".into(), ..best.clone() };
+    let legacy_source = Model { source: None, ..best.clone() };
+    let empty_best = Model { name: "-best".into(), ..best.clone() };
+    let empty_last = Model { name: "-last".into(), ..best.clone() };
     assert_eq!(picker_title(&best, false), format!("Best · {name}"));
     assert_eq!(picker_title(&last, false), format!("Last · {name}"));
     assert_eq!(picker_title(&demo_last, false), "Last · shapes-mini-n");
+    assert_eq!(picker_title(&legacy_source, false), format!("Best · {name}"));
+    assert_eq!(picker_title(&empty_best, false), "-best");
+    assert_eq!(picker_title(&empty_last, false), "-last");
     assert_eq!(picker_title(&best, true), format!("Best · m_44c0 · {name}"));
     assert_eq!(picker_title(&last, true), format!("Last · m_44c0-last · {name}"));
     last.source = Some(ModelSource::File);
@@ -32,6 +38,16 @@ fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
     best.run_id = Some("run_44c0".into());
     best.name = "user supplied name".into();
     assert_eq!(picker_title(&best, false), best.name);
+
+    // Distinct raw names that format to the same compact trigger title disambiguate with IDs.
+    let mut run_ckpt = sample_model("m_run", "shapes-best", Arch::N, 0.5, 0.7);
+    run_ckpt.run_id = Some("run_1".into());
+    let mut imported = sample_model("m_file", "Best · shapes", Arch::N, 0.5, 0.7);
+    imported.source = Some(ModelSource::File);
+    let models = [run_ckpt, imported];
+    let triggers = compact_trigger_titles(&models);
+    assert_eq!(triggers["m_run"].as_ref(), "Best · m_run · shapes");
+    assert_eq!(triggers["m_file"].as_ref(), "m_file · Best · shapes");
 }
 
 fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model {
