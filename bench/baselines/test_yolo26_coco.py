@@ -8,6 +8,7 @@ from unittest.mock import patch
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
+from _common import load_coco_truths  # noqa: E402
 from _test_support import TempDirCase  # noqa: E402
 from yolo26_coco import opencv_version, square, write_predictions  # noqa: E402
 
@@ -36,6 +37,20 @@ class CocoTest(TempDirCase):
         path = self.root / "predictions.json"
         write_predictions([dict(box, category_id=i) for i in (2, 1)], ids, path)
         self.assertEqual(json.loads(path.read_bytes()), [dict(box, category_id=i) for i in (13, 1)])
+
+    def test_string_category_ids_keep_their_original_sort_order(self):
+        image = "000000000007.jpg"
+        (self.root / "val2017").mkdir()
+        (self.root / "val2017" / image).touch()
+        annotations = self.root / "instances.json"
+        annotations.write_text(json.dumps({
+            "images": [dict(id=7, file_name=image, width=20, height=10)],
+            "categories": [dict(id="2", name="dog"), dict(id="10", name="cat")],
+            "annotations": [dict(image_id=7, category_id="2", bbox=[1, 1, 2, 2], iscrowd=0)],
+        }), encoding="utf-8")
+        self.assertEqual(load_coco_truths(annotations)[2][7], [(1, 1, 3, 3, 1)])
+        _, ids, names = square(self.root, annotations, self.root / "square")
+        self.assertEqual((ids, names), (["10", "2"], ["cat", "dog"]))
 
     def test_empty_predictions_are_valid_json(self):
         path = self.root / "empty.json"

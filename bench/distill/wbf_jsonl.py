@@ -21,7 +21,7 @@ from _shared import (  # noqa: E402,F401
     INPUT_FORMATS, KNOWN_NON_PREDICTION_EVENTS, detect_input_format, extract_basename as _extract_basename,
     has_val2017_component as _has_val2017_component, is_forbidden_jsonl_image as _is_forbidden_jsonl_image,
     load_jsonl_predictions, raise_val_leakage, require_dict_keys, resolve_input_format,
-    validate_score,
+    box_number,
 )
 
 
@@ -109,9 +109,13 @@ def fuse_jsonl_records(
                     if (prev_name := class_names.get(cls_id)) is not None and prev_name != raw_name:
                         raise ValueError(f"Conflicting class name for class {cls_id}: {prev_name!r} vs {raw_name!r}")
                     class_names[cls_id] = raw_name
-                prefix = f"model[{model_idx}].record[{rec_idx}].box[{box_idx}]"
-                score = validate_score(b["score"], f"{prefix}.score", blbl)
-                x1, y1, x2, y2 = (_to_finite_float(b[k], f"{prefix}.{k}") for k in ("x1", "y1", "x2", "y2"))
+                score = box_number(b["score"], "score", model_idx, rec_idx, box_idx)
+                if not 0.0 <= score <= 1.0:
+                    raise ValueError(f"{blbl} score must be in [0, 1], got {score}")
+                x1 = box_number(b["x1"], "x1", model_idx, rec_idx, box_idx)
+                y1 = box_number(b["y1"], "y1", model_idx, rec_idx, box_idx)
+                x2 = box_number(b["x2"], "x2", model_idx, rec_idx, box_idx)
+                y2 = box_number(b["y2"], "y2", model_idx, rec_idx, box_idx)
                 if x2 < x1 or y2 < y1:
                     raise ValueError(f"{blbl} must satisfy x2 >= x1 and y2 >= y1, got ({x1}, {y1}, {x2}, {y2})")
                 bw, bh = x2 - x1, y2 - y1

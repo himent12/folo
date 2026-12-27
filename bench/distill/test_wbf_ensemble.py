@@ -19,6 +19,11 @@ class TestWbfEnsemble(WbfCase):
     def _backends(self) -> list[bool]:
         return [False, True] if wbf._np is not None else [False]
 
+    def test_invalid_weights_report_the_first_bad_token(self) -> None:
+        for raw, expected in (("0,oops", "0.0"), ("NaN,1", "nan"), ("-3,1", "-3.0")):
+            with self.assertRaisesRegex(ValueError, f"Weight at index 0 must be finite and > 0, got {expected}"):
+                wbf.parse_weights(raw, 2)
+
     def test_two_model_weighted_coordinate_fusion_exact_analytical(self) -> None:
         m0, m1, weights = [coco_det(100, 1, [10.0, 20.0, 100.0, 100.0], 0.8)], [coco_det(100, 1, [20.0, 30.0, 100.0, 100.0], 0.6)], [1.5, 1.0]
         ws0, ws1 = 1.2, 0.6

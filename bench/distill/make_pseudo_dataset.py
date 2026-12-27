@@ -68,15 +68,15 @@ def _extract_categories(
 ) -> tuple[list[dict[str, Any]], dict[int, int], dict[int, int]]:
     """Return `(coco_categories, coco_cat_id -> 0-based class, 0-based class -> coco_cat_id)`."""
     if train_data is not None and train_data.get("categories"):
-        return coco_categories_map(train_data["categories"])
+        return coco_categories_map(train_data["categories"], numeric=True)
     if categories_path is not None:
         raw = read_json(categories_path)
-        return coco_categories_map(raw["categories"] if isinstance(raw, dict) else raw)
+        return coco_categories_map(raw["categories"] if isinstance(raw, dict) else raw, numeric=True)
     if not predictions_classes:
         return [], {}, {}
     cats = [{"id": i + 1, "name": predictions_classes.get(i, str(i)), "supercategory": "object"}
             for i in range(max(predictions_classes) + 1)]
-    return coco_categories_map(cats)
+    return coco_categories_map(cats, numeric=True)
 
 
 def _detect_prediction_format(path: Path) -> str:

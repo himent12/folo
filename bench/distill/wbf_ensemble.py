@@ -22,7 +22,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 from _common import cli, is_strict_int as _is_strict_int, to_finite_float as _to_finite_float, write_jsonl_atomic  # noqa: E402
 from _shared import (  # noqa: E402
     INPUT_FORMATS, VAL_GUARD_ARGS, detect_input_format, is_forbidden_coco_id, load_forbidden_set,
-    load_jsonl_predictions, raise_val_leakage, require_dict_keys, resolve_input_format, validate_score,
+    load_jsonl_predictions, raise_val_leakage, require_dict_keys, resolve_input_format, box_number,
 )
 import wbf_jsonl as _wbf_jsonl  # noqa: E402
 
@@ -64,10 +64,13 @@ def parse_weights(raw: str | None, num_models: int) -> list[float]:
     vals: list[float] = []
     for idx, tok in enumerate(parts):
         try:
-            vals.append(float(tok))
+            val = float(tok)
         except ValueError as exc:
             raise ValueError(f"Invalid weight at index {idx}: {tok!r}") from exc
-    return validate_weights(vals, num_models)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Weight at index {idx} must be finite and > 0, got {val!r}")
+        vals.append(val)
+    return vals
 
 
 def load_coco_results(path: Path) -> list[dict[str, Any]]:
@@ -314,11 +317,16 @@ def fuse_detections(
                 raise ValueError(f"{lbl} image_id must be an int, got {raw_img_id!r}")
             if not _is_strict_int(raw_cat_id):
                 raise ValueError(f"{lbl} category_id must be an int, got {raw_cat_id!r}")
-            score = validate_score(d["score"], f"model[{model_idx}].det[{det_idx}].score", lbl)
+            score = box_number(d["score"], "score", model_idx, det_idx)
+            if not 0.0 <= score <= 1.0:
+                raise ValueError(f"{lbl} score must be in [0, 1], got {score}")
             bbox = d["bbox"]
             if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
                 raise ValueError(f"{lbl} bbox must be a 4-element list [x,y,w,h], got {bbox!r}")
-            x, y, bw, bh = (_to_finite_float(bbox[k], f"model[{model_idx}].det[{det_idx}].bbox[{k}]") for k in range(4))
+            x = box_number(bbox[0], "bbox[0]", model_idx, det_idx)
+            y = box_number(bbox[1], "bbox[1]", model_idx, det_idx)
+            bw = box_number(bbox[2], "bbox[2]", model_idx, det_idx)
+            bh = box_number(bbox[3], "bbox[3]", model_idx, det_idx)
             if bw <= 0.0 or bh <= 0.0:
                 raise ValueError(f"{lbl} bbox width and height must be > 0, got ({bw}, {bh})")
             x2, y2 = x + bw, y + bh

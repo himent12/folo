@@ -98,6 +98,8 @@ class ExtractVfmDinov2Tests(TempDirCase):
         base = ["--images-dir", "imgs", "--output", "out"]
         vfm.validate_extract_args(vfm.parse_args(base))
         vfm.validate_extract_args(vfm.parse_args(base + ["--workers", "0"]))
+        with self.assertRaisesRegex(ValueError, "--grid-h and --grid-w must be >= 1, got 0x5"):
+            vfm.validate_extract_args(vfm.parse_args(base + ["--grid-h", "0", "--grid-w", "5"]))
         for bad in (["--input-size", "0"], ["--grid-h", "0"], ["--grid-w", "-2"], ["--channels", "0"],
                     ["--batch-size", "0"], ["--workers", "-1"], ["--limit", "0"]):
             with self.subTest(bad_flags=bad), self.assertRaises(ValueError):

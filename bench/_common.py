@@ -265,10 +265,15 @@ def format_yolo_line(cls_id: int, x1: float, y1: float, x2: float, y2: float, wi
     return f"{cls_id} {(x1 + x2) * 0.5 / fw:.6f} {(y1 + y2) * 0.5 / fh:.6f} {(x2 - x1) / fw:.6f} {(y2 - y1) / fh:.6f}"
 
 
-def coco_categories_map(categories: list[dict]) -> tuple[list[dict], dict[int, int], dict[int, int]]:
-    """Sort COCO categories by numeric id and return `(sorted_cats, coco_id -> idx, idx -> coco_id)`."""
-    ordered = sorted(categories, key=lambda c: int(c["id"]))
-    return ordered, {int(c["id"]): i for i, c in enumerate(ordered)}, {i: int(c["id"]) for i, c in enumerate(ordered)}
+def coco_categories_map(categories: list[dict], *, numeric: bool = False):
+    """Keep the source ID type and ordering unless building a numeric pseudo-label map."""
+    def category_id(category):
+        value = category["id"]
+        return int(value) if numeric else value
+
+    ordered = sorted(categories, key=category_id)
+    by_index = {i: category_id(cat) for i, cat in enumerate(ordered)}
+    return ordered, {cat: i for i, cat in by_index.items()}, by_index
 
 
 def load_coco_truths(gt_path: str | Path, *, include_crowd: bool = False, include_area: bool = False):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, re, sys
+import json, math, re, sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -201,12 +201,14 @@ def require_dict_keys(obj: Any, keys: tuple[str, ...], label: str) -> dict[str, 
     return obj
 
 
-def validate_score(raw: Any, label: str, err_prefix: str) -> float:
-    """Validate a finite confidence score in `[0.0, 1.0]`."""
-    score = to_finite_float(raw, label)
-    if score < 0.0 or score > 1.0:
-        raise ValueError(f"{err_prefix} score must be in [0, 1], got {score}")
-    return score
+def box_number(value: Any, field: str, model: int, index: int, box: int | None = None) -> float:
+    """Validate a box field without building a diagnostic path for each JSON number."""
+    if type(value) is float and math.isfinite(value):
+        return value
+    if type(value) is int:
+        return float(value)
+    source = f"det[{index}]" if box is None else f"record[{index}].box[{box}]"
+    return to_finite_float(value, f"model[{model}].{source}.{field}")
 
 
 def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) -> None:
