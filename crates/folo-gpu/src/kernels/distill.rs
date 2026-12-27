@@ -73,12 +73,14 @@ impl KdDesc {
 
     /// Errors on sizes the kernels do not take.
     pub fn validate(&self) -> Result<()> {
-        if !(2..=MAX_REG_MAX).contains(&self.reg_max) {
-            return Err(shape_err(format!("distill: reg_max {} must be in 2..={MAX_REG_MAX}", self.reg_max)));
-        }
-        if self.nc == 0 || self.a == 0 || self.b == 0 {
-            return Err(shape_err("distill: empty batch, anchors or classes"));
-        }
+        shape_error_if!(
+            !(2..=MAX_REG_MAX).contains(&self.reg_max),
+            format!("distill: reg_max {} must be in 2..={MAX_REG_MAX}", self.reg_max)
+        );
+        shape_error_if!(
+            self.nc == 0 || self.a == 0 || self.b == 0,
+            "distill: empty batch, anchors or classes"
+        );
         let elems = |c: usize| self.b.checked_mul(c)?.checked_mul(self.a);
         let words = elems(4 * self.reg_max).zip(elems(self.nc)).map(|(x, y)| x.max(y));
         if words.is_none_or(|w| w >= u32::MAX as usize / 4) {

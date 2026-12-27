@@ -41,12 +41,10 @@ fn decode_f16(bytes: &[u8]) -> impl Iterator<Item = half::f16> + '_ {
 impl GpuTensor {
     /// Wraps an existing buffer, failing if it is too small for `shape` and `dtype`.
     pub fn from_buffer(ctx: &GpuContext, buf: Arc<GpuBuffer>, shape: &[usize], dtype: DType) -> Result<Self> {
-        if buf.size() < dtype.bytes(shape_numel(shape)?) {
-            return Err(shape_err(format!(
-                "buffer of {} bytes is too small for {shape:?} {dtype:?}",
-                buf.size()
-            )));
-        }
+        shape_error_if!(
+            buf.size() < dtype.bytes(shape_numel(shape)?),
+            format!("buffer of {} bytes is too small for {shape:?} {dtype:?}", buf.size())
+        );
         Ok(Self { ctx: ctx.clone(), buf, shape: shape.to_vec(), dtype })
     }
 
@@ -69,9 +67,10 @@ impl GpuTensor {
         shape: &[usize],
         dtype: DType,
     ) -> Result<Self> {
-        if data.len() != shape_numel(shape)? {
-            return Err(shape_err(format!("{} values for shape {shape:?}", data.len())));
-        }
+        shape_error_if!(
+            data.len() != shape_numel(shape)?,
+            format!("{} values for shape {shape:?}", data.len())
+        );
         let buf = ctx.upload(bytemuck::cast_slice(data))?;
         Ok(Self { ctx: ctx.clone(), buf: Arc::new(buf), shape: shape.to_vec(), dtype })
     }
@@ -142,19 +141,19 @@ impl GpuTensor {
         let mut shape = shape.to_vec();
         let known = prod(&shape.iter().copied().filter(|&d| d != usize::MAX).collect::<Vec<_>>())?;
         let infer = shape.iter().filter(|&&d| d == usize::MAX).count();
-        if infer > 1 {
-            return Err(shape_err("reshape: at most one inferred dimension"));
-        }
+        shape_error_if!(infer > 1, "reshape: at most one inferred dimension");
         if infer == 1 {
-            if known == 0 || !self.numel().is_multiple_of(known) {
-                return Err(shape_err(format!("reshape {:?} -> {shape:?}", self.shape)));
-            }
+            shape_error_if!(
+                known == 0 || !self.numel().is_multiple_of(known),
+                format!("reshape {:?} -> {shape:?}", self.shape)
+            );
             let d = self.numel() / known;
             shape.iter_mut().filter(|d| **d == usize::MAX).for_each(|x| *x = d);
         }
-        if shape_numel(&shape)? != self.numel() {
-            return Err(shape_err(format!("reshape {:?} -> {shape:?}", self.shape)));
-        }
+        shape_error_if!(
+            shape_numel(&shape)? != self.numel(),
+            format!("reshape {:?} -> {shape:?}", self.shape)
+        );
         Ok(Self { ctx: self.ctx.clone(), buf: self.buf.clone(), shape, dtype: self.dtype })
     }
 
@@ -166,9 +165,7 @@ impl GpuTensor {
     }
 
     pub(crate) fn same_ctx(&self, other: &GpuTensor) -> Result<()> {
-        if !self.ctx.same_device(&other.ctx) {
-            return Err(shape_err("tensors live on different GPU contexts"));
-        }
+        shape_error_if!(!self.ctx.same_device(&other.ctx), "tensors live on different GPU contexts");
         Ok(())
     }
 
@@ -228,12 +225,10 @@ impl GpuTensor {
         let (channels, inner) = if let Some(b) = bias {
             b.require(DType::F32, "bias_act")?;
             self.same_ctx(b)?;
-            if dim >= self.rank() || b.numel() != self.shape[dim] {
-                return Err(shape_err(format!(
-                    "bias {:?} does not match dim {dim} of {:?}",
-                    b.shape, self.shape
-                )));
-            }
+            shape_error_if!(
+                dim >= self.rank() || b.numel() != self.shape[dim],
+                format!("bias {:?} does not match dim {dim} of {:?}", b.shape, self.shape)
+            );
             (self.shape[dim], numel(&self.shape[dim + 1..]))
         } else {
             (1, 1)
@@ -264,9 +259,10 @@ impl GpuTensor {
 
     /// `act(self · weightᵀ + bias)` for `self: [.., in]`, `weight: [out, in]`, `bias: [out]`.
     pub fn linear(&self, weight: &GpuTensor, bias: Option<&GpuTensor>, act: UnaryOp) -> Result<Self> {
-        if self.rank() < 1 || weight.rank() != 2 {
-            return Err(shape_err(format!("linear: input {:?}, weight {:?}", self.shape, weight.shape)));
-        }
+        shape_error_if!(
+            self.rank() < 1 || weight.rank() != 2,
+            format!("linear: input {:?}, weight {:?}", self.shape, weight.shape)
+        );
         let rows = numel(&self.shape[..self.rank() - 1]);
         let x = self.reshape(&[rows, self.shape[self.rank() - 1]])?;
         let kind = if bias.is_some() { GemmBias::Col } else { GemmBias::None };
@@ -289,12 +285,10 @@ impl GpuTensor {
         if self.dtype != rhs.dtype {
             return Err(GpuError::DType { op: "matmul (mixed dtypes)", dtype: rhs.dtype });
         }
-        if self.rank() < 2 || rhs.rank() < 2 {
-            return Err(shape_err(format!(
-                "matmul needs rank >= 2, got {:?} and {:?}",
-                self.shape, rhs.shape
-            )));
-        }
+        shape_error_if!(
+            self.rank() < 2 || rhs.rank() < 2,
+            format!("matmul needs rank >= 2, got {:?} and {:?}", self.shape, rhs.shape)
+        );
         let (ra, rb) = (self.rank(), rhs.rank());
         let (m, ka) = if trans_a {
             (self.shape[ra - 1], self.shape[ra - 2])
@@ -325,9 +319,10 @@ impl GpuTensor {
         if let Some(b) = bias {
             self.same_ctx(b)?;
             let want = if bias_kind == GemmBias::Row { m } else { n };
-            if b.numel() != want || b.dtype != self.dtype {
-                return Err(shape_err(format!("matmul bias {:?} {:?} does not match", b.shape, b.dtype)));
-            }
+            shape_error_if!(
+                b.numel() != want || b.dtype != self.dtype,
+                format!("matmul bias {:?} {:?} does not match", b.shape, b.dtype)
+            );
         }
         let mut d = GemmDesc::new(m, n, ka, trans_a, trans_b, numel(&shape));
         d.a = if na == 1 { BatchStrides::default() } else { BatchStrides::packed(m * ka) };
@@ -407,17 +402,16 @@ impl GpuTensor {
             return Err(GpuError::DType { op: "conv2d (mixed dtypes)", dtype: weight.dtype });
         }
         let ([n, c_in, h, w], [c_out, cin_g, kh, kw]) = (self.nchw("conv2d")?, weight.nchw("conv2d")?);
-        if groups == 0 || cin_g * groups != c_in {
-            return Err(shape_err(format!(
-                "conv2d: weight {:?} with {groups} groups for {c_in} input channels",
-                weight.shape
-            )));
-        }
+        shape_error_if!(
+            groups == 0 || cin_g * groups != c_in,
+            format!("conv2d: weight {:?} with {groups} groups for {c_in} input channels", weight.shape)
+        );
         if let Some(b) = bias {
             self.same_ctx(b)?;
-            if b.numel() != c_out {
-                return Err(shape_err(format!("conv2d: bias {:?} for {c_out} output channels", b.shape)));
-            }
+            shape_error_if!(
+                b.numel() != c_out,
+                format!("conv2d: bias {:?} for {c_out} output channels", b.shape)
+            );
         }
         let d = Conv2dDesc {
             n,
@@ -454,30 +448,24 @@ impl GpuTensor {
     }
 
     fn nchw(&self, op: &str) -> Result<[usize; 4]> {
-        if self.rank() != 4 {
-            return Err(shape_err(format!("{op} expects NCHW, got {:?}", self.shape)));
-        }
+        shape_error_if!(self.rank() != 4, format!("{op} expects NCHW, got {:?}", self.shape));
         Ok([self.shape[0], self.shape[1], self.shape[2], self.shape[3]])
     }
 
     /// Concatenates along `dim` (matching shapes outside `dim` and matching dtypes).
     pub fn concat(parts: &[&GpuTensor], dim: usize) -> Result<Self> {
         let first = parts.first().ok_or_else(|| shape_err("concat of nothing"))?;
-        if dim >= first.rank() {
-            return Err(shape_err(format!("concat dim {dim} out of range for {:?}", first.shape)));
-        }
+        shape_error_if!(dim >= first.rank(), format!("concat dim {dim} out of range for {:?}", first.shape));
         let mut shape = first.shape.clone();
         shape[dim] = 0;
         for p in parts {
             first.same_ctx(p)?;
             let same_rest = p.rank() == first.rank()
                 && p.shape.iter().zip(&first.shape).enumerate().all(|(i, (a, b))| i == dim || a == b);
-            if !same_rest || p.dtype != first.dtype {
-                return Err(shape_err(format!(
-                    "concat: {:?} does not match {:?} outside dim {dim}",
-                    p.shape, first.shape
-                )));
-            }
+            shape_error_if!(
+                !same_rest || p.dtype != first.dtype,
+                format!("concat: {:?} does not match {:?} outside dim {dim}", p.shape, first.shape)
+            );
             shape[dim] += p.shape[dim];
         }
         let (outer, inner) = (numel(&shape[..dim]), numel(&shape[dim + 1..]));
@@ -511,9 +499,10 @@ impl GpuTensor {
 
     /// Swaps two dims (materialised).
     pub fn transpose(&self, d0: usize, d1: usize) -> Result<Self> {
-        if d0 >= self.rank() || d1 >= self.rank() {
-            return Err(shape_err(format!("transpose({d0}, {d1}) of {:?}", self.shape)));
-        }
+        shape_error_if!(
+            d0 >= self.rank() || d1 >= self.rank(),
+            format!("transpose({d0}, {d1}) of {:?}", self.shape)
+        );
         let mut perm: Vec<usize> = (0..self.rank()).collect();
         perm.swap(d0, d1);
         self.permute(&perm)
@@ -551,23 +540,19 @@ impl GpuTensor {
         for (lbl, p) in [("gamma", gamma), ("beta", beta)] {
             if let Some(t) = p {
                 self.same_ctx(t)?;
-                if t.shape != [channels] {
-                    return Err(shape_err(format!(
-                        "group_norm_film_act: {lbl} {:?} does not match [{channels}]",
-                        t.shape
-                    )));
-                }
+                shape_error_if!(
+                    t.shape != [channels],
+                    format!("group_norm_film_act: {lbl} {:?} does not match [{channels}]", t.shape)
+                );
             }
         }
         for (lbl, f) in [("film_scale", film_scale), ("film_shift", film_shift)] {
             if let Some(t) = f {
                 self.same_ctx(t)?;
-                if t.shape != [batch, channels] && t.shape != [batch, channels, 1, 1] {
-                    return Err(shape_err(format!(
-                        "group_norm_film_act: {lbl} {:?} does not match [{batch}, {channels}]",
-                        t.shape
-                    )));
-                }
+                shape_error_if!(
+                    t.shape != [batch, channels] && t.shape != [batch, channels, 1, 1],
+                    format!("group_norm_film_act: {lbl} {:?} does not match [{batch}, {channels}]", t.shape)
+                );
             }
         }
         let cfg = AdagnActConfig { batch, channels, height, width, num_groups, eps, act, dtype: self.dtype };
@@ -608,25 +593,21 @@ impl GpuTensor {
                 return Err(shape_err(format!("qk_rmsnorm_rope2d expects [B, H, T, D], got {other:?}")));
             }
         };
-        if head_dim < 4 || !head_dim.is_multiple_of(4) {
-            return Err(shape_err(format!(
-                "qk_rmsnorm_rope2d: head_dim must be >= 4 and divisible by 4, got {head_dim}"
-            )));
-        }
-        if grid_h.checked_mul(grid_w) != Some(seq_len) {
-            return Err(shape_err(format!(
-                "qk_rmsnorm_rope2d: seq_len {seq_len} != grid_h * grid_w ({grid_h} * {grid_w})"
-            )));
-        }
+        shape_error_if!(
+            head_dim < 4 || !head_dim.is_multiple_of(4),
+            format!("qk_rmsnorm_rope2d: head_dim must be >= 4 and divisible by 4, got {head_dim}")
+        );
+        shape_error_if!(
+            grid_h.checked_mul(grid_w) != Some(seq_len),
+            format!("qk_rmsnorm_rope2d: seq_len {seq_len} != grid_h * grid_w ({grid_h} * {grid_w})")
+        );
         let q = head_dim / 4;
         if let Some(w) = weight {
             self.same_ctx(w)?;
-            if w.shape != [head_dim] {
-                return Err(shape_err(format!(
-                    "qk_rmsnorm_rope2d: weight {:?} does not match [{head_dim}]",
-                    w.shape
-                )));
-            }
+            shape_error_if!(
+                w.shape != [head_dim],
+                format!("qk_rmsnorm_rope2d: weight {:?} does not match [{head_dim}]", w.shape)
+            );
         }
         let table_dtype = cos_h.dtype;
         for (lbl, t, min_rows) in [
@@ -642,12 +623,10 @@ impl GpuTensor {
                     dtype: t.dtype,
                 });
             }
-            if t.rank() != 2 || t.shape[0] < min_rows || t.shape[1] != q {
-                return Err(shape_err(format!(
-                    "qk_rmsnorm_rope2d: {lbl} {:?} must be [>={min_rows}, {q}]",
-                    t.shape
-                )));
-            }
+            shape_error_if!(
+                t.rank() != 2 || t.shape[0] < min_rows || t.shape[1] != q,
+                format!("qk_rmsnorm_rope2d: {lbl} {:?} must be [>={min_rows}, {q}]", t.shape)
+            );
         }
         let cfg = QkRmsNormRope2dConfig {
             batch,

@@ -64,18 +64,18 @@ fn u32_param(v: usize) -> Result<u32> {
 
 /// Checks `parts` against `d` and returns `(part_table, vec4_eligible)`.
 pub(crate) fn part_table(d: &GemmDesc, parts: &[CatPart<'_>]) -> Result<([u32; 12], bool)> {
-    if !(2..=MAX_CAT_PARTS).contains(&parts.len()) {
-        return Err(shape_err(format!("gemm_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())));
-    }
-    if d.trans_b || d.batch.1 != 1 {
-        return Err(shape_err("gemm_cat: B must not be transposed and the inner batch must be 1"));
-    }
+    shape_error_if!(
+        !(2..=MAX_CAT_PARTS).contains(&parts.len()),
+        format!("gemm_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())
+    );
+    shape_error_if!(
+        d.trans_b || d.batch.1 != 1,
+        "gemm_cat: B must not be transposed and the inner batch must be 1"
+    );
     if parts.iter().map(|p| p.rows).sum::<usize>() != d.k || parts.iter().any(|p| p.rows == 0) {
         return Err(shape_err(format!("gemm_cat: parts must be non-empty and sum to K={}", d.k)));
     }
-    if d.ldb < d.n {
-        return Err(shape_err(format!("gemm_cat: ldb {} < N {}", d.ldb, d.n)));
-    }
+    shape_error_if!(d.ldb < d.n, format!("gemm_cat: ldb {} < N {}", d.ldb, d.n));
     let (mut table, mut end, mut vec) = ([0u32; 12], 0, d.ldb.is_multiple_of(4) && d.n.is_multiple_of(4));
     for (i, p) in parts.iter().enumerate() {
         let at = BatchStrides { offset: p.offset, outer: p.outer, inner: 0 };
@@ -92,24 +92,21 @@ pub(crate) fn conv_part_table(
     d: &super::conv::Conv2dDesc,
     parts: &[super::conv::ConvPart<'_>],
 ) -> Result<[u32; 12]> {
-    if !(2..=MAX_CAT_PARTS).contains(&parts.len()) {
-        return Err(shape_err(format!("conv2d_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())));
-    }
-    if d.groups != 1 {
-        return Err(shape_err("conv2d_cat: only ungrouped convs are supported"));
-    }
+    shape_error_if!(
+        !(2..=MAX_CAT_PARTS).contains(&parts.len()),
+        format!("conv2d_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())
+    );
+    shape_error_if!(d.groups != 1, "conv2d_cat: only ungrouped convs are supported");
     if parts.iter().map(|p| p.channels).sum::<usize>() != d.c_in || parts.iter().any(|p| p.channels == 0) {
         return Err(shape_err(format!("conv2d_cat: parts must be non-empty and sum to C_in={}", d.c_in)));
     }
     let (hw, mut table, mut end) = (super::prod(&[d.h, d.w])?, [0u32; 12], 0usize);
     for (i, p) in parts.iter().enumerate() {
         let image = super::prod(&[p.channels, hw])?;
-        if d.n > 1 && p.at.n_stride < image {
-            return Err(shape_err(format!(
-                "conv2d_cat: part {i} images {} elements apart overlap ({image} each)",
-                p.at.n_stride
-            )));
-        }
+        shape_error_if!(
+            d.n > 1 && p.at.n_stride < image,
+            format!("conv2d_cat: part {i} images {} elements apart overlap ({image} each)", p.at.n_stride)
+        );
         let last = match d.n.checked_sub(1) {
             Some(last_img) if image > 0 => last_img
                 .checked_mul(p.at.n_stride)
@@ -143,9 +140,10 @@ pub fn gemm_cat(
         return Ok(());
     }
     let (table, vec_b) = part_table(d, parts)?;
-    if d.trans_a || d.lda < d.k || d.ldc < d.n {
-        return Err(shape_err(format!("gemm_cat: unsupported A or C layout in {d:?}")));
-    }
+    shape_error_if!(
+        d.trans_a || d.lda < d.k || d.ldc < d.n,
+        format!("gemm_cat: unsupported A or C layout in {d:?}")
+    );
     if parts.iter().map(|p| p.buf).chain([a]).chain(bias).any(|b| b == c) {
         return Err(shape_err("gemm_cat: C must not share a buffer with A, the bias or a part of B"));
     }

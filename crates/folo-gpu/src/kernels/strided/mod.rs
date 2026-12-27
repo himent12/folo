@@ -431,9 +431,7 @@ pub(crate) fn push_dims_all(mut p: Params, dims: &[usize], strides: &[&[usize]])
 }
 
 pub(super) fn check_rank(op: &str, rank: usize) -> Result<()> {
-    if rank > MAX_RANK {
-        return Err(shape_err(format!("{op}: rank {rank} after coalescing exceeds {MAX_RANK}")));
-    }
+    shape_error_if!(rank > MAX_RANK, format!("{op}: rank {rank} after coalescing exceeds {MAX_RANK}"));
     Ok(())
 }
 
@@ -489,9 +487,10 @@ pub fn scatter_strided(
     dst: &wgpu::Buffer,
     dst_view: &Strided,
 ) -> Result<()> {
-    if src_view.dims != dst_view.dims {
-        return Err(shape_err(format!("scatter: dims {:?} vs {:?}", src_view.dims, dst_view.dims)));
-    }
+    shape_error_if!(
+        src_view.dims != dst_view.dims,
+        format!("scatter: dims {:?} vs {:?}", src_view.dims, dst_view.dims)
+    );
     let n = shape_numel(&src_view.dims)?;
     check_buf_elems(src, src_view.extent()?, elem, "scatter source")?;
     check_buf_elems(dst, dst_view.extent()?, elem, "scatter destination")?;
@@ -627,9 +626,7 @@ fn move_indexed_impl(
     out: &wgpu::Buffer,
 ) -> Result<()> {
     let n = prod(&[outer, l, inner])?;
-    if mode == 2 && idx.len != n {
-        return Err(shape_err(format!("gather: {} indices for {n} outputs", idx.len)));
-    }
+    shape_error_if!(mode == 2 && idx.len != n, format!("gather: {} indices for {n} outputs", idx.len));
     let (in_lbl, out_lbl, idx_lbl): (&'static str, &'static str, &'static str) = if mode == 1 {
         ("index_select input", "index_select output", "index_select indices")
     } else {
@@ -695,9 +692,7 @@ fn scatter_add_impl(
     src: &wgpu::Buffer,
 ) -> Result<()> {
     let n = prod(&[outer, l, inner])?;
-    if mode == 1 && idx.len != n {
-        return Err(shape_err(format!("scatter_add: {} indices for {n} sources", idx.len)));
-    }
+    shape_error_if!(mode == 1 && idx.len != n, format!("scatter_add: {} indices for {n} sources", idx.len));
     check_buf_elems(out, prod(&[outer, d, inner])?, Elem::F32, "scatter_add output")?;
     check_buf_elems(src, n, Elem::F32, "scatter_add source")?;
     idx.check("scatter_add indices")?;
@@ -715,12 +710,10 @@ fn scatter_add_impl(
 /// Validate the storage required by a strided element format.
 pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what: &str) -> Result<()> {
     let need = elem.buffer_bytes(elems)?;
-    if buf.size() < need {
-        return Err(shape_err(format!(
-            "{what}: buffer of {} bytes is smaller than {need} bytes",
-            buf.size()
-        )));
-    }
+    shape_error_if!(
+        buf.size() < need,
+        format!("{what}: buffer of {} bytes is smaller than {need} bytes", buf.size())
+    );
     Ok(())
 }
 

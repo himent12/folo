@@ -163,9 +163,7 @@ fn conv2d_at(
         if res.is_some() {
             return Err(GpuError::Unsupported("conv2d_add: depthwise conv"));
         }
-        if !dense {
-            return Err(shape_err("conv2d: a depthwise conv reads only dense inputs"));
-        }
+        shape_error_if!(!dense, "conv2d: a depthwise conv reads only dense inputs");
         let (kh, kw) = d.win.kernel;
         let k_ok = |k| (DW_TILED_MIN_K as usize..=DW_TILED_MAX_K as usize).contains(&k);
         let tiled =
@@ -290,12 +288,11 @@ pub fn conv2d_cat(
     if ctx.caps().max_storage_buffers < CAT_STORAGE_BUFFERS {
         return Err(GpuError::Unsupported("conv2d_cat: 7 storage buffers per shader stage"));
     }
-    if d.groups != 1 {
-        return Err(shape_err("conv2d_cat: only ungrouped convs are supported"));
-    }
-    if !(2..=MAX_CAT_PARTS).contains(&parts.len()) {
-        return Err(shape_err(format!("conv2d_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())));
-    }
+    shape_error_if!(d.groups != 1, "conv2d_cat: only ungrouped convs are supported");
+    shape_error_if!(
+        !(2..=MAX_CAT_PARTS).contains(&parts.len()),
+        format!("conv2d_cat: {} parts (2 to {MAX_CAT_PARTS})", parts.len())
+    );
     if parts.iter().map(|p| p.channels).sum::<usize>() != d.c_in {
         return Err(shape_err(format!("conv2d_cat: the parts do not add up to {} channels", d.c_in)));
     }

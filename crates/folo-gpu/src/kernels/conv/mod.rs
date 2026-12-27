@@ -113,15 +113,12 @@ impl Conv2dDesc {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.groups == 0
-            || !self.c_in.is_multiple_of(self.groups)
-            || !self.c_out.is_multiple_of(self.groups)
-        {
-            return Err(shape_err(format!(
-                "conv2d: groups {} must divide C_in {} and C_out {}",
-                self.groups, self.c_in, self.c_out
-            )));
-        }
+        shape_error_if!(
+            self.groups == 0
+                || !self.c_in.is_multiple_of(self.groups)
+                || !self.c_out.is_multiple_of(self.groups),
+            format!("conv2d: groups {} must divide C_in {} and C_out {}", self.groups, self.c_in, self.c_out)
+        );
         self.win.check_limits()
     }
 
@@ -220,9 +217,10 @@ pub(crate) fn check_strided_input(
     n_stride: usize,
     dtype: DType,
 ) -> Result<()> {
-    if n > 1 && n_stride < image {
-        return Err(shape_err(format!("{op}: images {n_stride} elements apart overlap ({image} each)")));
-    }
+    shape_error_if!(
+        n > 1 && n_stride < image,
+        format!("{op}: images {n_stride} elements apart overlap ({image} each)")
+    );
     let last = match n.checked_sub(1) {
         Some(last_img) if image > 0 => last_img
             .checked_mul(n_stride)

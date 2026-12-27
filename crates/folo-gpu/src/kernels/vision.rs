@@ -211,9 +211,10 @@ pub(crate) fn rgb_feedback<const MOTION: bool>(
 ) -> Result<()> {
     let def = if MOTION { &MOTION_FEEDBACK } else { &COLOR_FEEDBACK };
     check_dtype(ctx, dtype, def.name)?;
-    if b == 0 || h == 0 || w == 0 || cc < 3 || !cc.is_multiple_of(3) {
-        return Err(shape_err("RGB feedback: expected nonempty RGB history"));
-    }
+    shape_error_if!(
+        b == 0 || h == 0 || w == 0 || cc < 3 || !cc.is_multiple_of(3),
+        "RGB feedback: expected nonempty RGB history"
+    );
     let hw = prod(&[h, w])?;
     let pixels = prod(&[b, hw])?;
     let n = prod(&[pixels, 3])?;
@@ -289,9 +290,7 @@ pub fn letterbox_rgb8(
     {
         return Err(shape_err(format!("letterbox: invalid geometry {d:?}")));
     }
-    if !prefilter_fits(fx, fy) {
-        return Err(GpuError::Limit(format!("letterbox: a {fx}x{fy} prefilter block is too large")));
-    }
+    limit_error_if!(!prefilter_fits(fx, fy), format!("letterbox: a {fx}x{fy} prefilter block is too large"));
     let src_end = check_u32_end(d.src_offset, prod(&[sw, sh, 3])?, "letterbox: source range")?;
     let taps_len = rw
         .checked_add(rh)
@@ -455,15 +454,15 @@ pub fn detect_candidates_with_iou_stats(
 ) -> Result<()> {
     check_dtype(ctx, dtype, "detect_candidates")?;
     check_storage_slots(ctx, 5, "detect_candidates")?;
-    if anchors_n == 0 || nc == 0 || rm == 0 {
-        return Err(shape_err("detect_candidates: empty head"));
-    }
-    if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-        return Err(shape_err(format!("detect_candidates: iou_alpha must be in 0..=1, got {iou_alpha}")));
-    }
-    if stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY) {
-        return Err(shape_err(format!("detect_candidates: invalid stats_mask {stats_mask}")));
-    }
+    shape_error_if!(anchors_n == 0 || nc == 0 || rm == 0, "detect_candidates: empty head");
+    shape_error_if!(
+        !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha),
+        format!("detect_candidates: iou_alpha must be in 0..=1, got {iou_alpha}")
+    );
+    shape_error_if!(
+        stats_mask > (DETECT_STATS_MOMENTS | DETECT_STATS_ENTROPY),
+        format!("detect_candidates: invalid stats_mask {stats_mask}")
+    );
     let rec_words = detect_record_words(stats_mask);
     let too_many = || shape_err("detect_candidates: too many anchors");
     let ba = batch.checked_mul(anchors_n).ok_or_else(too_many)?;
@@ -477,9 +476,10 @@ pub fn detect_candidates_with_iou_stats(
     }
     check_buf(anchors, prod(&[3, anchors_n])?, DType::F32, "detect anchors")?;
     check_buf(out, words, DType::F32, "detect output")?;
-    if (words as u64).max(prod(&[ba, nc.max(box_ch)])? as u64) > u32::MAX as u64 {
-        return Err(GpuError::Limit("detect_candidates: head too large".into()));
-    }
+    limit_error_if!(
+        (words as u64).max(prod(&[ba, nc.max(box_ch)])? as u64) > u32::MAX as u64,
+        "detect_candidates: head too large".into()
+    );
     if batch == 0 {
         return Ok(());
     }
@@ -659,12 +659,13 @@ pub fn upload_rgb8_hwc_to_chw_norm(
 ) -> Result<GpuBuffer> {
     check_dtype(ctx, dtype, "upload_rgb8_hwc_to_chw_norm")?;
     let expected = prod(&[batch, height, width, 3])?;
-    if rgb.len() != expected {
-        return Err(shape_err(format!(
+    shape_error_if!(
+        rgb.len() != expected,
+        format!(
             "upload_rgb8_hwc_to_chw_norm: got {} bytes for [{batch}, {height}, {width}, 3] (expected {expected})",
             rgb.len()
-        )));
-    }
+        )
+    );
     upload_and_convert(ctx, rgb, dtype, |raw, out| {
         rgb8_hwc_to_chw_norm(ctx, raw, out, batch, height, width, 0, 0, scale, dtype)
     })

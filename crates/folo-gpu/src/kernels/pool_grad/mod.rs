@@ -38,9 +38,7 @@ impl Pool2d {
     /// Output size for an `h × w` plane (floor mode).
     pub fn output(&self, h: usize, w: usize) -> Result<(usize, usize)> {
         let axis = |i: usize, k: usize, s: usize, p: usize| {
-            if k == 0 || s == 0 || 2 * p > k {
-                return Err(shape_err(format!("pooling window {self:?} is invalid")));
-            }
+            shape_error_if!(k == 0 || s == 0 || 2 * p > k, format!("pooling window {self:?} is invalid"));
             (i + 2 * p)
                 .checked_sub(k)
                 .map(|v| v / s + 1)
@@ -231,9 +229,10 @@ fn launch(
 }
 
 fn check_maxpool_limits(in_elems: usize, n: usize, h: usize, w: usize, op: &str) -> Result<()> {
-    if in_elems > u32::MAX as usize || n > i32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: tensor exceeds u32 indexing")));
-    }
+    limit_error_if!(
+        in_elems > u32::MAX as usize || n > i32::MAX as usize,
+        format!("{op}: tensor exceeds u32 indexing")
+    );
     if h.checked_mul(w).is_none_or(|hw| hw > i32::MAX as usize) {
         return Err(GpuError::Limit(format!("{op}: plane size exceeds i32 indexing")));
     }
@@ -411,15 +410,14 @@ pub fn avg_pool2d_backward(
 
 /// The shader computes adaptive window bounds as `(o + 1) · in + out - 1` in `u32`; reject sizes where that wraps.
 fn check_adaptive((h, w): (usize, usize), (oh, ow): (usize, usize), op: &str) -> Result<()> {
-    if h == 0 || w == 0 || oh == 0 || ow == 0 {
-        return Err(shape_err(format!("{op}: empty plane")));
-    }
+    shape_error_if!(h == 0 || w == 0 || oh == 0 || ow == 0, format!("{op}: empty plane"));
     let fits = |i: usize, o: usize| (o as u64).saturating_mul(i as u64 + 1) <= u32::MAX as u64;
-    if !fits(h, oh) || !fits(w, ow) {
-        return Err(shape_err(format!(
+    shape_error_if!(
+        !fits(h, oh) || !fits(w, ow),
+        format!(
             "adaptive_avg_pool2d: {h}x{w} -> {oh}x{ow} overflows the window arithmetic (input · output must stay below 2^32)"
-        )));
-    }
+        )
+    );
     Ok(())
 }
 

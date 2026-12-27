@@ -15,7 +15,7 @@ use super::{
 };
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -293,9 +293,10 @@ fn check_aux_dtype(ctx: &GpuContext, dtype: DType, op: &'static str) -> Result<(
 
 fn check_desc(d: &DetectDesc) -> Result<()> {
     d.validate()?;
-    if !(2..=MAX_REG_MAX).contains(&d.reg_max) || !(1..=MAX_TOPK).contains(&d.k) {
-        return Err(shape_err("detect_aux: invalid reg_max or topk"));
-    }
+    shape_error_if!(
+        !(2..=MAX_REG_MAX).contains(&d.reg_max) || !(1..=MAX_TOPK).contains(&d.k),
+        "detect_aux: invalid reg_max or topk"
+    );
     Ok(())
 }
 

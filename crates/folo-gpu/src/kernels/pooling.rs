@@ -36,19 +36,16 @@ impl Window2d {
     /// Output size for an `h × w` input (floor mode, as PyTorch with `ceil_mode = false`).
     pub fn output(&self, h: usize, w: usize) -> Result<(usize, usize)> {
         let axis = |n: usize, k: usize, s: usize, p: usize, d: usize| -> Result<usize> {
-            if k == 0 || s == 0 || d == 0 {
-                return Err(shape_err(format!(
-                    "window {self:?}: kernel, stride and dilation must be non-zero"
-                )));
-            }
+            shape_error_if!(
+                k == 0 || s == 0 || d == 0,
+                format!("window {self:?}: kernel, stride and dilation must be non-zero")
+            );
             let span = d.checked_mul(k - 1).and_then(|v| v.checked_add(1));
             let padded = p.checked_mul(2).and_then(|v| v.checked_add(n));
             let (Some(span), Some(padded)) = (span, padded) else {
                 return Err(shape_err(format!("window {self:?} overflows for a {h}x{w} input")));
             };
-            if padded < span {
-                return Err(shape_err(format!("window {self:?} does not fit a {h}x{w} input")));
-            }
+            shape_error_if!(padded < span, format!("window {self:?} does not fit a {h}x{w} input"));
             Ok((padded - span) / s + 1)
         };
         Ok((
@@ -70,12 +67,12 @@ impl Window2d {
     }
 
     pub(crate) fn check_limits(&self) -> Result<()> {
-        if [self.kernel, self.stride, self.padding, self.dilation]
-            .iter()
-            .any(|&(a, b)| a > 1 << 16 || b > 1 << 16)
-        {
-            return Err(shape_err(format!("window {self:?} is implausibly large")));
-        }
+        shape_error_if!(
+            [self.kernel, self.stride, self.padding, self.dilation]
+                .iter()
+                .any(|&(a, b)| a > 1 << 16 || b > 1 << 16),
+            format!("window {self:?} is implausibly large")
+        );
         Ok(())
     }
 }
@@ -438,9 +435,10 @@ pub fn max_pool2d(
 ) -> Result<(usize, usize)> {
     check_dtype(ctx, dtype, "max_pool2d")?;
     win.check_limits()?;
-    if win.padding.0 * 2 > win.kernel.0 || win.padding.1 * 2 > win.kernel.1 {
-        return Err(shape_err(format!("max_pool2d: padding must be at most half the kernel, got {win:?}")));
-    }
+    shape_error_if!(
+        win.padding.0 * 2 > win.kernel.0 || win.padding.1 * 2 > win.kernel.1,
+        format!("max_pool2d: padding must be at most half the kernel, got {win:?}")
+    );
     let (oh, ow) = win.output(h, w)?;
     let in_elems = prod(&[planes, h, w])?;
     let n = prod(&[planes, oh, ow])?;
@@ -449,12 +447,14 @@ pub fn max_pool2d(
     if n == 0 {
         return Ok((oh, ow));
     }
-    if in_elems > u32::MAX as usize || n > u32::MAX as usize {
-        return Err(GpuError::Limit("max_pool2d: tensor exceeds u32 indexing".into()));
-    }
-    if h > i32::MAX as usize - 2 * win.padding.0 || w > i32::MAX as usize - 2 * win.padding.1 {
-        return Err(GpuError::Limit("max_pool2d: plane dimensions exceed i32 indexing".into()));
-    }
+    limit_error_if!(
+        in_elems > u32::MAX as usize || n > u32::MAX as usize,
+        "max_pool2d: tensor exceeds u32 indexing".into()
+    );
+    limit_error_if!(
+        h > i32::MAX as usize - 2 * win.padding.0 || w > i32::MAX as usize - 2 * win.padding.1,
+        "max_pool2d: plane dimensions exceed i32 indexing".into()
+    );
     let half = dtype == DType::F16;
     if *win == Window2d::square(2, 2, 0) && h == 2 * oh && w == 2 * ow && ow.is_multiple_of(2) {
         let w2 = ow / 2;
@@ -682,12 +682,11 @@ pub fn sppf_maxpool3(
     if out_elems == 0 {
         return Ok(());
     }
-    if out_elems > u32::MAX as usize {
-        return Err(GpuError::Limit("sppf_maxpool3: tensor exceeds u32 indexing".into()));
-    }
-    if h > i32::MAX as usize - 64 || w > i32::MAX as usize - 64 {
-        return Err(GpuError::Limit("sppf_maxpool3: plane dimensions exceed i32 indexing".into()));
-    }
+    limit_error_if!(out_elems > u32::MAX as usize, "sppf_maxpool3: tensor exceeds u32 indexing".into());
+    limit_error_if!(
+        h > i32::MAX as usize - 64 || w > i32::MAX as usize - 64,
+        "sppf_maxpool3: plane dimensions exceed i32 indexing".into()
+    );
     let half = dtype == DType::F16;
     if w.is_multiple_of(4) {
         let w4 = w / 4;
@@ -709,9 +708,10 @@ pub fn sppf_maxpool3(
         let p = Params::new().uz(planes)?.uz(c)?.uz(h)?.uz(w)?.uz(hw)?.f(f32::NEG_INFINITY);
         return ctx.dispatch(&k, &[x, y], &p, grid);
     }
-    if ctx.caps().max_workgroup_storage < SPPF_TILED_SMEM_BYTES {
-        return Err(GpuError::Limit("sppf_maxpool3: insufficient workgroup storage".into()));
-    }
+    limit_error_if!(
+        ctx.caps().max_workgroup_storage < SPPF_TILED_SMEM_BYTES,
+        "sppf_maxpool3: insufficient workgroup storage".into()
+    );
     let (total_tiles, tiles_x, tiles_y, grid) = tile_grid(ctx, planes, h, w, 16, 16, 256)
         .ok_or_else(|| GpuError::Limit("sppf_maxpool3: dispatch grid exceeds limits".into()))?;
     let k = ctx.kernel(&SPPF_MAXPOOL3, Spec::new().u32("MODE", 2).f16(half))?;

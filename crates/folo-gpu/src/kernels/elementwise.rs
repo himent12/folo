@@ -236,9 +236,7 @@ pub fn bias_act(
     check_buf(x, n, DType::F32, "bias_act input")?;
     check_buf(y, n, DType::F32, "bias_act output")?;
     if let Some(b) = bias {
-        if channels == 0 || inner == 0 {
-            return Err(shape_err("bias_act: channels and inner must be non-zero"));
-        }
+        shape_error_if!(channels == 0 || inner == 0, "bias_act: channels and inner must be non-zero");
         check_buf(b, channels, DType::F32, "bias_act bias")?;
     }
     let vec = n.is_multiple_of(4);
@@ -300,12 +298,10 @@ pub fn binary(
     }
     let (sa, sb) = (bcast_strides(a_shape, &oshape), bcast_strides(b_shape, &oshape));
     let plan = plan_ew(&oshape, &[&sa, &sb], vec![0, 0]);
-    if !plan.linear && plan.dims.len() > MAX_RANK {
-        return Err(shape_err(format!(
-            "binary: rank {} after coalescing exceeds {MAX_RANK}",
-            plan.dims.len()
-        )));
-    }
+    shape_error_if!(
+        !plan.linear && plan.dims.len() > MAX_RANK,
+        format!("binary: rank {} after coalescing exceeds {MAX_RANK}", plan.dims.len())
+    );
     let units = if plan.vec { n / 4 } else { n };
     let rank = if plan.linear { 0 } else { plan.dims.len() as u32 };
     let mut spec = Spec::new().u32("OP", op as u32).u32("RANK", rank).bool("VEC4", plan.vec);

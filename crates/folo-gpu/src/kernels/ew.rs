@@ -23,7 +23,7 @@ use super::strided::{Strided, coalesce, coords, push_dims};
 use super::{WGSL_MAIN_1D, shape_numel};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::{GpuError, Result};
 use crate::kernels::elementwise::MAX_RANK;
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
@@ -487,23 +487,23 @@ pub fn elementwise(
         EwOp::Binary(o) => (3, binary_code(o)?, 0.0, 0.0, 2, false),
         EwOp::Where { cond_u8 } => (4, 0, 0.0, 0.0, 3, cond_u8),
     };
-    if inputs.len() != nin {
-        return Err(shape_err(format!("elementwise: {op:?} takes {nin} inputs, got {}", inputs.len())));
-    }
+    shape_error_if!(
+        inputs.len() != nin,
+        format!("elementwise: {op:?} takes {nin} inputs, got {}", inputs.len())
+    );
     let n = shape_numel(dims)?;
     super::check_buf(out, n, dtype, "elementwise output")?;
     for (i, inp) in inputs.iter().enumerate() {
-        if inp.view.dims != dims {
-            return Err(shape_err(format!(
-                "elementwise: input {i} has dims {:?}, want {dims:?}",
-                inp.view.dims
-            )));
-        }
+        shape_error_if!(
+            inp.view.dims != dims,
+            format!("elementwise: input {i} has dims {:?}, want {dims:?}", inp.view.dims)
+        );
         let elems = inp.view.extent()?;
         if i == 0 && cond_u8 {
-            if inp.buf.size() < (elems as u64).next_multiple_of(4) {
-                return Err(shape_err("elementwise: condition buffer too small"));
-            }
+            shape_error_if!(
+                inp.buf.size() < (elems as u64).next_multiple_of(4),
+                "elementwise: condition buffer too small"
+            );
         } else {
             let dt = if i == 0 && kind == 4 { DType::F32 } else { dtype };
             super::check_buf(inp.buf, elems, dt, "elementwise input")?;
@@ -518,12 +518,10 @@ pub fn elementwise(
     }
     let offsets: Vec<usize> = inputs.iter().map(|i| i.view.offset).collect();
     let plan = plan_ew(dims, &strides[..nin], offsets);
-    if !plan.linear && plan.dims.len() > MAX_RANK {
-        return Err(shape_err(format!(
-            "elementwise: rank {} after coalescing exceeds {MAX_RANK}",
-            plan.dims.len()
-        )));
-    }
+    shape_error_if!(
+        !plan.linear && plan.dims.len() > MAX_RANK,
+        format!("elementwise: rank {} after coalescing exceeds {MAX_RANK}", plan.dims.len())
+    );
     let units = n / if plan.vec { 4 } else { 1 };
     let mut spec = Spec::new()
         .u32("KIND", kind)

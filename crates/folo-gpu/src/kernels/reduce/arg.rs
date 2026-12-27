@@ -6,7 +6,7 @@
 use super::split_plan;
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{Result, shape_err};
+use crate::error::Result;
 use crate::kernels::{check_buf, emit_binds, prod, use_subgroups, wg256_entry};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -88,9 +88,7 @@ pub fn arg_reduce(
     if n == 0 {
         return Ok(());
     }
-    if r == 0 {
-        return Err(shape_err("arg_reduce over an empty dimension"));
-    }
+    shape_error_if!(r == 0, "arg_reduce over an empty dimension");
     let use_rows = inner == 1
         && r < u32::MAX as usize
         && (r >= 256 || (!r.is_multiple_of(4) && r >= 128) || (outer < 256 && r >= 64));

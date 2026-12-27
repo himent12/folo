@@ -2,7 +2,7 @@
 
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{Result, shape_err};
+use crate::error::Result;
 use crate::kernels::elementwise::UnaryOp;
 
 /// Bias added in the epilogue.
@@ -170,9 +170,10 @@ impl TileConfig {
 
 /// Fails unless `cfg` is [`TileConfig::valid`] and fits the device's workgroup memory.
 pub(crate) fn check_config(ctx: &GpuContext, cfg: TileConfig) -> Result<()> {
-    if !cfg.valid() || cfg.workgroup_bytes() > ctx.caps().max_workgroup_storage {
-        return Err(shape_err(format!("invalid GEMM tile config {cfg:?} for this device")));
-    }
+    shape_error_if!(
+        !cfg.valid() || cfg.workgroup_bytes() > ctx.caps().max_workgroup_storage,
+        format!("invalid GEMM tile config {cfg:?} for this device")
+    );
     Ok(())
 }
 

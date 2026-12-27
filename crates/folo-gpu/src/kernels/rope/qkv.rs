@@ -125,9 +125,10 @@ fn qkv_base_spec(
 }
 
 fn check_buf_limit(ctx: &GpuContext, def: &KernelDef, op: &'static str) -> Result<()> {
-    if (ctx.caps().max_storage_buffers as usize) < def.storage.len() {
-        return Err(GpuError::Limit(format!("{op}: requires {} storage buffers", def.storage.len())));
-    }
+    limit_error_if!(
+        (ctx.caps().max_storage_buffers as usize) < def.storage.len(),
+        format!("{op}: requires {} storage buffers", def.storage.len())
+    );
     Ok(())
 }
 
@@ -319,20 +320,17 @@ pub fn qkv_qk_norm_rope2d_bwd(
         let def = if rope.is_some() { &QKV_ROPE_BWD_DW } else { &QKV_BWD_DW };
         check_buf_limit(ctx, def, op)?;
         let (col_groups, lim) = (cfg.head_dim.div_ceil(32), ctx.caps().max_workgroups_per_dim as usize);
-        if col_groups > lim {
-            return Err(GpuError::Limit(format!(
-                "{op}: col_groups ({col_groups}) exceeds workgroup limit {lim}"
-            )));
-        }
+        limit_error_if!(
+            col_groups > lim,
+            format!("{op}: col_groups ({col_groups}) exceeds workgroup limit {lim}")
+        );
         let (splits, chunk) = if total_items < 256 || col_groups >= 256 {
             (1, total_items)
         } else {
             let c = total_items.div_ceil(64usize.min((total_items / 32).max(1)));
             (total_items.div_ceil(c), c)
         };
-        if splits > lim {
-            return Err(GpuError::Limit(format!("{op}: splits ({splits}) exceeds workgroup limit {lim}")));
-        }
+        limit_error_if!(splits > lim, format!("{op}: splits ({splits}) exceeds workgroup limit {lim}"));
         let part_q = (splits > 1 && need_wq)
             .then(|| ctx.alloc(DType::F32.bytes(splits * cfg.head_dim)))
             .transpose()?;

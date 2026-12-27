@@ -106,12 +106,13 @@ fn gen_cast_many(spec: &Spec) -> String {
 fn check_pair_bufs(it: &CastPair<'_>) -> Result<()> {
     for (buf, elem, label) in [(it.src, Elem::F32, "input"), (it.dst, Elem::F16, "output")] {
         let need = elem.buffer_bytes(it.n)?;
-        if buf.size() < need {
-            return Err(shape_err(format!(
+        shape_error_if!(
+            buf.size() < need,
+            format!(
                 "cast_many_f32_to_f16 {label}: buffer of {} bytes is smaller than {need} bytes",
                 buf.size()
-            )));
-        }
+            )
+        );
     }
     Ok(())
 }
@@ -125,11 +126,10 @@ fn check_no_dst_alias(items: &[CastPair<'_>]) -> Result<()> {
                 v.insert(it.dst);
             }
             Entry::Occupied(o) => {
-                if *o.get() == it.dst || extra.contains(&it.dst) {
-                    return Err(shape_err(
-                        "cast_many_f32_to_f16: destination buffer aliases another destination in the same batch",
-                    ));
-                }
+                shape_error_if!(
+                    *o.get() == it.dst || extra.contains(&it.dst),
+                    "cast_many_f32_to_f16: destination buffer aliases another destination in the same batch",
+                );
                 extra.push(it.dst);
             }
         }
