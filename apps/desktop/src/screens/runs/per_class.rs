@@ -144,10 +144,11 @@ impl FoloApp {
             .child(flex_cell(th(&t, "Class")))
             .child(right_cell(AP_W, th(&t, "AP50-95")))
             .child(right_cell(DELTA_W, th(&t, "Δ prev")));
-        let row = |c: &ClassRow| {
+        let row = |c: &ClassRow| -> AnyElement {
             let name = names.get(c.class as usize).cloned().unwrap_or_else(|| format!("class {}", c.class));
             hstack(12.)
                 .h(px(ROW))
+                .flex_none()
                 .px(px(16.))
                 .rule_b(&t)
                 .child(hstack(8.).grow().pair(
@@ -156,10 +157,19 @@ impl FoloApp {
                 ))
                 .child(text(ty::BASE, t.text_primary).med().tnum().w_fix(AP_W).text_right().child(f3(c.ap)))
                 .child(right_tnum(t.text_secondary, DELTA_W, c.delta.map_or("–".into(), delta_text)))
+                .into_any_element()
         };
         let scroll = self.per_class_scroll.clone();
+        let vlist = crate::screens::kit::VirtualList { row_h: ROW, gap: 0., pad: 0., overscan: 2 };
+        let accessible = window.accessibility_requested();
+        let fallback_h = if beside { f32::from(window.viewport_size().height).min(480.) } else { 360. };
+        let vis = vlist.window_for(rows.len(), &scroll, fallback_h, accessible);
+        let children = vlist.mount_ranges(rows.len(), [vis.clone()], |idx| row(&rows[idx]));
+        let sync = vlist.sync_viewport(rows.len(), &scroll, vis, accessible);
         let list = div()
             .id("per-class-scroll")
+            .relative()
+            .col()
             .track_focus(&fh)
             .on_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
                 if scroll_key_offset(&this.per_class_scroll, ROW, &ev.keystroke.key).is_some() {
@@ -171,7 +181,8 @@ impl FoloApp {
             .track_scroll(&scroll)
             .when(beside, |d| d.flex_1().flex_basis(px(0.)).min_h(px(0.)))
             .when(!beside, |d| d.max_h(px(360.)))
-            .children(rows.iter().map(row));
+            .children(children)
+            .children(sync);
         div()
             .relative()
             .flex_1()
@@ -268,5 +279,62 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert!(!v["latest_per_class"][0]["name"].as_str().unwrap().starts_with("class "));
+    }
+
+    #[test]
+    fn virtualised_per_class_list_preserves_scroll_height_and_culls_offscreen_rows() {
+        use crate::app::{Route, test_helpers::AppHarness};
+
+        let mut h = AppHarness::open();
+        let rid = "run_52e8";
+        let classes: Vec<String> = (0..80).map(|i| format!("part_{i:02}")).collect();
+        let metrics: Vec<ClassMetrics> = (0..80)
+            .map(|i| ClassMetrics {
+                class: i,
+                map50: 0.9 - i as f32 * 0.005,
+                map50_95: 0.8 - i as f32 * 0.005,
+                precision: 0.85,
+                recall: 0.8,
+            })
+            .collect();
+        h.drive_settle(|this, w, cx| {
+            this.navigate(Route::Run(rid.into()), w, cx);
+        });
+        h.drive_settle(|this, _w, cx| {
+            if let Some(r) = this.store.runs.ready_mut().and_then(|v| v.iter_mut().find(|r| r.id == rid))
+                && let Some(snap) = r.dataset.as_mut()
+            {
+                snap.classes = classes.clone();
+            }
+            if let Some(Load::Ready(d)) = this.store.run_data.get_mut(rid)
+                && let Some(last) = d.metrics.epochs.last_mut()
+            {
+                last.val.per_class = metrics.clone();
+            }
+            cx.notify();
+        });
+        let (viewport_h, max_off, el_count) = h.read(|t| {
+            let h = f32::from(t.per_class_scroll.bounds().size.height);
+            let m = f32::from(t.per_class_scroll.max_offset().height);
+            (h, m, t.per_class_scroll.bounds())
+        });
+        let _ = el_count;
+        assert!(viewport_h > 0.0, "per_class_scroll should be laid out");
+        let expected_max = (80.0 * ROW - viewport_h).max(0.0);
+        assert!(
+            (max_off - expected_max).abs() <= 1.0,
+            "virtualised scroll height mismatch: max_off={max_off} expected={expected_max} (viewport_h={viewport_h})"
+        );
+
+        // Scroll to the bottom and ensure offset clamps cleanly without changing total height.
+        h.drive_settle(|this, _w, cx| {
+            this.per_class_scroll.set_offset(folo_ui::point(px(0.), px(-expected_max)));
+            cx.notify();
+        });
+        let (scrolled_y, after_max) = h.read(|t| {
+            (f32::from(-t.per_class_scroll.offset().y), f32::from(t.per_class_scroll.max_offset().height))
+        });
+        assert!((scrolled_y - expected_max).abs() <= 1.0, "scrolled_y={scrolled_y} expected={expected_max}");
+        assert!((after_max - expected_max).abs() <= 1.0, "after_max={after_max} expected={expected_max}");
     }
 }

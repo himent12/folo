@@ -43,9 +43,9 @@ pub(super) struct ColSlotGeo {
     cum_x: f32,
     /// Unrounded width in physical pixels.
     unrounded_w: f32,
-    /// Slot origin relative to the grid container in logical pixels (`loc_x.round() / sf`).
+    /// Slot origin relative to the grid container in logical pixels (`(cum_x.round() - cum_x0.round()) / sf`).
     loc_x_px: Pixels,
-    /// Final absolute left edge in physical pixels (`x0 + loc_x.round()`).
+    /// Final absolute left edge in physical pixels (`x0 + cum_x.round() - cum_x0.round()`).
     final_x: f32,
     /// Final width in physical pixels (`(cum_x + unrounded_w).round() - cum_x.round()`).
     final_w: f32,
@@ -65,11 +65,12 @@ pub(super) fn cm_column_slots(
     }
     let x0 = left_px * sf;
     let cum_x0 = x0 + (sf - sf.round());
+    let cum_x0_r = cum_x0.round();
     let (w, ml) = ((width_px * sf).max(0.0), MISSED_ML * sf);
     let mut slots = Vec::with_capacity(columns);
     let push_slot = |slots: &mut Vec<ColSlotGeo>, loc_x: f32, uw: f32| {
         let cum_x = cum_x0 + loc_x;
-        let loc_r = loc_x.round();
+        let loc_r = cum_x.round() - cum_x0_r;
         let final_x = x0 + loc_r;
         let final_w = (cum_x + uw).round() - cum_x.round();
         slots.push(ColSlotGeo { cum_x, unrounded_w: uw, loc_x_px: px(loc_r / sf), final_x, final_w });
@@ -317,6 +318,26 @@ mod tests {
         assert_eq!(with_missed.len(), 5);
         assert_eq!(with_missed[4].final_w, 120.0);
         assert!(cm_column_slots(0.0, 100.0, 0, None, 1.0).is_empty());
+
+        // Adjacent non-missed columns must tile seamlessly without 1-physical-pixel gaps
+        // across fractional DPI scales (even when loc_x lands on .5 at sf = 1.5).
+        for sf in [1.0, 1.25, 1.5, 2.0] {
+            for (left, width, cols, missed) in [
+                (100.0, 408.0, 5, Some(px(80.0))),
+                (100.0, 406.0, 6, None),
+                (101.0, 503.0, 7, Some(px(64.0))),
+            ] {
+                let s = cm_column_slots(left, width, cols, missed, sf);
+                for j in 0..cols.saturating_sub(2) {
+                    assert_eq!(
+                        s[j].final_x + s[j].final_w,
+                        s[j + 1].final_x,
+                        "gap between col {j} and {} at sf={sf} width={width}",
+                        j + 1
+                    );
+                }
+            }
+        }
     }
 
     #[test]
