@@ -87,18 +87,21 @@ impl OmniRuntime {
                 "detectNext",
                 "detectNext: another async operation is already in flight",
             )?;
+            let gpu_state = if self.meta.gpu.is_some() {
+                Some(inner.gpu_temporal.as_ref().ok_or(
+                    "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba",
+                )?)
+            } else {
+                None
+            };
             let (fitted, frame_fit) =
                 fit_frame_with_mode(rgb, inner.engine.world_config().image_size, opts.fit_mode);
             let sc = opts.resolve_sample_config(&inner.engine.temporal_sample_config())?;
             let class_names = inner.engine.omni_config().class_names.clone();
-            let branch = if self.meta.gpu.is_some() {
-                let prev_state = inner.gpu_temporal.clone().ok_or_else(|| {
-                    "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba"
-                        .to_string()
-                })?;
+            let branch = if let Some(prev_state) = gpu_state {
                 let (next_state, used_prior, cur_head, fut_head, reward_t, done_t) = gpu_temporal_step(
                     &inner.engine,
-                    &prev_state,
+                    prev_state,
                     &fitted,
                     prev_action.as_ref(),
                     use_fusion,
@@ -221,6 +224,7 @@ pub(super) fn slide_action_history(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_null_prior(
     engine: &OmniEngine,
+    prepared_step: Option<&Tensor>,
     context: &Tensor,
     action_history: &Tensor,
     memory: Option<&Tensor>,
@@ -241,7 +245,10 @@ pub(super) fn sample_null_prior(
         let mut rng = Rng::seed(folo_data::mix_seed(&[seed, philox_counter, 0x5445_4D50]));
         Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, dtype, device, &mut rng).map_err(err)?
     };
-    let null_step = null_action_step_tensor(&engine.omni_config().action, use_history, dtype, device)?;
+    let null_step = match prepared_step {
+        Some(step) => step.clone(),
+        None => null_action_step_tensor(&engine.omni_config().action, use_history, dtype, device)?,
+    };
     let full_action =
         if use_history { slide_action_history(action_history, null_step, context_len)? } else { null_step };
     let sampled =
@@ -270,6 +277,7 @@ fn finish_temporal_state(
     let mem_dtype = temporal_mem_dtype(engine.omni_model(), engine.dtype());
     let (mut sampled, _) = sample_null_prior(
         engine,
+        None,
         &context,
         &action_history,
         memory.as_ref(),

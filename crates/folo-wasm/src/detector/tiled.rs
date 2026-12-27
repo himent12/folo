@@ -29,6 +29,7 @@ use super::{DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAc
 define_detect_options! {
     /// Per-call options for SAHI tiled inference ([`Detector::detect_tiled`]).
     pub struct TileDetectOptions(TileDetectOptionsRaw) {
+        let defaults = TileConfig::default();
         /// Convenience square tile size in pixels (`tileWidth` / `tileHeight` override it when set; default `640`).
         pub tile_size: Option<u32> = None,
         /// Target tile width in pixels (defaults to `tileSize`, or `640`).
@@ -43,18 +44,18 @@ define_detect_options! {
         pub overlap_y: Option<f32> = None,
         /// Also run a full-image pass alongside the tiles to preserve large boundary-spanning objects (default `true`).
         @raw(serde(alias = "fullImagePass"))
-        pub full_image: bool = TileConfig::default().full_image,
+        pub full_image: bool = defaults.full_image,
         /// Maximum cropped tiles predicted per WebGPU batch, at least `1` (default `8`).
-        pub tile_batch: usize = TileConfig::default().tile_batch,
+        pub tile_batch: usize = defaults.tile_batch,
         /// Cross-tile merge overlap metric: `"ios"` (default) or `"iou"`.
-        pub merge_metric: TileMergeMetric = TileConfig::default().merge_metric,
+        pub merge_metric: TileMergeMetric = defaults.merge_metric,
         /// Cross-tile merge overlap threshold in `0..=1` (default `0.5`; also accepts JS alias `mergeIou`).
         @raw(serde(alias = "mergeIou"))
-        pub merge_threshold: f32 = TileConfig::default().merge_threshold,
+        pub merge_threshold: f32 = defaults.merge_threshold,
         /// Cross-tile box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
-        pub merge_fusion: BoxFusion = TileConfig::default().merge_fusion,
+        pub merge_fusion: BoxFusion = defaults.merge_fusion,
         /// Merge overlapping detections across different classes (default `false`).
-        pub class_agnostic: bool = TileConfig::default().class_agnostic,
+        pub class_agnostic: bool = defaults.class_agnostic,
     }
 }
 

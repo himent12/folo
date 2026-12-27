@@ -260,6 +260,7 @@ macro_rules! define_detect_options {
     (
         $(#[$meta:meta])*
         pub struct $options:ident($raw:ident) {
+            $(let $binding:ident = $source:expr;)?
             $(
                 $(#[$doc:meta])*
                 $(@raw($raw_attr:meta))*
@@ -343,6 +344,7 @@ macro_rules! define_detect_options {
 
         impl Default for $raw {
             fn default() -> Self {
+                $(let $binding = $source;)?
                 Self {
                     conf: None,
                     iou: None,

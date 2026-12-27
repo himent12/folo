@@ -538,6 +538,10 @@ fn omni_objectives_continuous_and_gpu_parity() {
     let (cpu, gpu) = (load_cpu(&bytes), load_gpu(&bytes));
     assert_eq!((gpu.backend(), gpu.info().supports_planning), (Backend::Webgpu, true));
     let img = pattern_rgba(32, 32, 17);
+    let bad = OmniTemporalOptions { denoise_steps: Some(0), ..Default::default() };
+    let err = pollster::block_on(gpu.detect_next_rgba(&img, 32, 32, None, bad)).err().unwrap();
+    assert_eq!(err, "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba");
+
     let d_opts: DetectOptions = from_json(r#"{"conf":0.01}"#);
     let (dc, dg) = (detect_rt(&cpu, &img, 32, 32, d_opts.clone()), detect_rt(&gpu, &img, 32, 32, d_opts));
     assert_boxes_close_ordered(&dg.boxes, &dc.boxes, 1e-2, 0.5, "omni gpu detect");

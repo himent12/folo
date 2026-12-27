@@ -10,7 +10,7 @@ use super::options::{
     OmniAnticipatedStep,
 };
 use super::step::{PreparedHead, decode_future_for_backend, detections_to_scored_boxes};
-use super::temporal::{cast_memory, sample_null_prior, slide_context};
+use super::temporal::{cast_memory, null_action_step_tensor, sample_null_prior, slide_context};
 use crate::detector::{Instant, ms};
 use crate::runtime::{
     FrameFit, TensorDownloadBatch, decode_done_host, decode_omni_reward_host, ensure_f32,
@@ -102,6 +102,12 @@ impl OmniRuntime {
             let context_len = inner.engine.omni_config().context_len;
             let use_history = inner.engine.supports_action_history() && context_len > 1;
 
+            let null_step = null_action_step_tensor(
+                &inner.engine.omni_config().action,
+                use_history,
+                dtype,
+                inner.engine.device(),
+            )?;
             let mut cpu_steps = Vec::with_capacity(if is_gpu { 0 } else { horizon });
             let mut gpu_steps = Vec::with_capacity(if is_gpu { horizon } else { 0 });
 
@@ -110,6 +116,7 @@ impl OmniRuntime {
                 for idx in 0..horizon {
                     let (sampled, full_action) = sample_null_prior(
                         &inner.engine,
+                        Some(&null_step),
                         &context,
                         &action_history,
                         memory.as_ref(),

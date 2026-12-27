@@ -126,7 +126,7 @@ pub fn assert_close_f32(got: f32, want: f32, tol: f32, label: &str) {
 #[track_caller]
 pub fn assert_opt_f32_close(got: Option<f32>, want: Option<f32>, tol: f32, label: &str) {
     match (got, want) {
-        (Some(g), Some(w)) => assert_close_f32(g, w, tol, label),
+        (Some(g), Some(w)) => assert!((g - w).abs() < tol, "{label}: got {g}, want {w} (tol {tol})"),
         _ => panic!("{label}: expected Some/Some, got {got:?} vs {want:?}"),
     }
 }

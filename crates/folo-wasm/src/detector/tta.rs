@@ -25,16 +25,17 @@ use super::{DetectResult, Detector, Instant, PooledRgb, PooledRgbaWork, TimingAc
 define_detect_options! {
     /// Per-call options for Test-Time Augmentation ([`Detector::detect_tta`]).
     pub struct TtaDetectOptions(TtaDetectOptionsRaw) {
+        let defaults = TtaConfig::default();
         /// Also evaluate a horizontally flipped mirror at each scale (default `true`).
-        pub hflip: bool = TtaConfig::default().hflip,
+        pub hflip: bool = defaults.hflip,
         /// Multi-scale multipliers applied to the detector's `imgsz` (default `[0.83, 1.0, 1.17]`).
-        pub scales: Vec<f32> = TtaConfig::default().scales,
+        pub scales: Vec<f32> = defaults.scales,
         /// Cross-view merge IoU threshold in `0..=1` (defaults to resolved `iou` when omitted).
-        pub merge_iou: Option<f32> = TtaConfig::default().merge_iou,
+        pub merge_iou: Option<f32> = defaults.merge_iou,
         /// Cross-view box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
-        pub merge_fusion: BoxFusion = TtaConfig::default().merge_fusion,
+        pub merge_fusion: BoxFusion = defaults.merge_fusion,
         /// Merge overlapping detections across different classes (default `false`).
-        pub class_agnostic: bool = TtaConfig::default().class_agnostic,
+        pub class_agnostic: bool = defaults.class_agnostic,
     }
 }
 

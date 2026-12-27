@@ -126,7 +126,7 @@ async fn verify_mppi_candidate(
     config: &PlannerConfig,
     gpu: Option<&GpuContext>,
     mut tracker: BestTracker,
-) -> Result<(PlanResult, Option<Vec<Action>>), String> {
+) -> Result<(PlanResult, bool), String> {
     let (cand_ret, cand_surv) = if let Some(pos) =
         last.and_then(|l| l.sequences.iter().position(|s| s.as_slice() == candidate.as_slice()))
     {
@@ -147,10 +147,9 @@ async fn verify_mppi_candidate(
         (verify.returns[0], verify.survivals[0])
     };
     if cand_ret >= tracker.ret {
-        Ok((tracker.finish_with(candidate, cand_ret, cand_surv)?, None))
+        Ok((tracker.finish_with(candidate, cand_ret, cand_surv)?, false))
     } else {
-        let fallback_seq = tracker.seq.clone();
-        Ok((tracker.finish()?, Some(fallback_seq)))
+        Ok((tracker.finish()?, true))
     }
 }
 
@@ -171,9 +170,9 @@ pub(super) async fn plan_sampling_async(
     let mut tracker = BestTracker::new();
     let mut last_eval: Option<LastEval> = None;
 
-    enum State {
+    enum State<'a> {
         Discrete { na: usize, uniform: f32, probs: Vec<Vec<f32>> },
-        Continuous { dim: usize, low: Vec<f32>, high: Vec<f32>, center: Vec<Vec<f32>>, stds: Vec<Vec<f32>> },
+        Continuous { dim: usize, low: &'a [f32], high: &'a [f32], center: Vec<Vec<f32>>, stds: Vec<Vec<f32>> },
     }
     let mut state = match action_space {
         ActionSpace::Discrete { names } => {
@@ -193,8 +192,8 @@ pub(super) async fn plan_sampling_async(
             };
             State::Continuous {
                 dim: *dim,
-                low: low.clone(),
-                high: high.clone(),
+                low,
+                high,
                 center: init_continuous_seq(prev, horizon, *dim, low, high),
                 stds: if is_mppi { Vec::new() } else { vec![vec![config.init_std; *dim]; horizon] },
             }
@@ -276,20 +275,21 @@ pub(super) async fn plan_sampling_async(
                             mean_t[d] = (acc[d] as f32).clamp(low[d], high[d]);
                         }
                     } else {
-                        let slices: Vec<&[f32]> = order.as_ref().unwrap()[..num_elites]
-                            .iter()
-                            .filter_map(|&idx| match &sequences[idx][t] {
-                                Action::Continuous(vals) => Some(vals.as_slice()),
-                                _ => None,
+                        let elites = || {
+                            order.as_ref().unwrap()[..num_elites].iter().filter_map(|&idx| {
+                                match &sequences[idx][t] {
+                                    Action::Continuous(vals) => Some(vals.as_slice()),
+                                    Action::Discrete(_) => None,
+                                }
                             })
-                            .collect();
+                        };
                         let (mut e_mean, mut e_var) = (vec![0.0f64; *dim], vec![0.0f64; *dim]);
-                        for vals in &slices {
+                        for vals in elites() {
                             for d in 0..*dim {
                                 e_mean[d] += f64::from(vals[d]) * inv_e;
                             }
                         }
-                        for vals in &slices {
+                        for vals in elites() {
                             for d in 0..*dim {
                                 let diff = f64::from(vals[d]) - e_mean[d];
                                 e_var[d] += diff * diff * inv_e;
@@ -320,19 +320,18 @@ pub(super) async fn plan_sampling_async(
             Ok((res, Some(AsyncWarmStart::MppiDiscrete { probs })))
         }
         State::Discrete { probs, .. } => Ok((tracker.finish()?, Some(AsyncWarmStart::CemDiscrete { probs }))),
-        State::Continuous { dim, mut center, .. } if is_mppi => {
+        State::Continuous { mut center, .. } if is_mppi => {
             let synth = center.iter().map(|m| Action::Continuous(m.clone())).collect();
-            let (res, fb) =
+            let (res, used_fallback) =
                 verify_mppi_candidate(engine, root_state, synth, last_eval.as_ref(), config, gpu, tracker)
                     .await?;
-            if let Some(fb) = fb {
-                center = fb
-                    .iter()
-                    .map(|a| match a {
-                        Action::Continuous(v) => v.clone(),
-                        Action::Discrete(_) => vec![0.0; dim],
-                    })
-                    .collect();
+            if used_fallback {
+                for (mean, action) in center.iter_mut().zip(&res.action_sequence) {
+                    match action {
+                        Action::Continuous(values) => mean.clone_from(values),
+                        Action::Discrete(_) => mean.fill(0.0),
+                    }
+                }
             }
             Ok((res, Some(AsyncWarmStart::MppiContinuous { nominal: center })))
         }

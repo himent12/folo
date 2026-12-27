@@ -124,8 +124,13 @@ impl AsyncTrajectoryAccumulator {
                 ));
             }
             let (d, a, s) = (d_raw.clamp(0.0, 1.0), a_raw.clamp(0.0, 1.0), self.survivals[b]);
-            let w = if self.survival_weighting { s } else { 1.0 };
-            let next_ret = self.returns[b] + gamma_t * w * (f64::from(r) - self.terminal_penalty * d);
+            // Match the native planner's grouping so a tied candidate stays tied.
+            let step_val = if self.survival_weighting {
+                s * f64::from(r) - self.terminal_penalty * s * d
+            } else {
+                f64::from(r) - self.terminal_penalty * d
+            };
+            let next_ret = self.returns[b] + gamma_t * step_val;
             if !next_ret.is_finite() {
                 return Err(format!("plan: branch {b} step {rollout_step} return overflowed to non-finite"));
             }
@@ -606,4 +611,14 @@ pub(super) fn sorted_indices(returns: &[f64]) -> Vec<usize> {
 #[inline]
 pub(super) fn cmp_desc_f64(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
+}
+
+#[test]
+fn survival_weighted_return_keeps_first_branch_on_native_tie() {
+    let mut acc =
+        AsyncTrajectoryAccumulator::from_initial(vec![0.0; 2], vec![0.2, 0.3], 0.99, 1.0, true).unwrap();
+    acc.accumulate_f64_probs(1, &[1.0; 2], &[0.4, 0.6], &[0.6, 0.4]).unwrap();
+    let scores = acc.returns_f64();
+    assert_eq!(scores[0].to_bits(), scores[1].to_bits());
+    assert_eq!(sorted_indices(scores), [0, 1]);
 }
