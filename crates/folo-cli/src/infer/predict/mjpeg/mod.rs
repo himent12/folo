@@ -213,6 +213,7 @@ pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
             .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
 }
 
+/// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
 pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
     let msg = if is_timeout_io(&e) {
         format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}")

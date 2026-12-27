@@ -163,6 +163,7 @@ fn bench_with_model<M: OmniModel + 'static>(
     Ok(())
 }
 
+/// Report invalid benchmark settings separately from runtime failures.
 pub(super) fn map_bench_err(e: OmniBenchError) -> CliError {
     match e {
         OmniBenchError::Config(m) => invalid_config(m),
@@ -170,6 +171,7 @@ pub(super) fn map_bench_err(e: OmniBenchError) -> CliError {
     }
 }
 
+/// Resolve an explicit or inferred environment, its action space and the class mapping.
 pub(super) fn resolve_bench_env(
     explicit_env: Option<String>,
     meta: &OmniWeightsMeta,
@@ -425,6 +427,7 @@ fn probe_env_cfg(want_continuous: bool) -> EnvConfig {
     }
 }
 
+/// Check the checkpoint against an environment and return its action space and class remapping.
 pub(super) fn verify_env_compat(
     env_name: &str,
     meta: &OmniWeightsMeta,

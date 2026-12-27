@@ -90,6 +90,7 @@ macro_rules! with_omni_model {
 }
 pub(super) use with_omni_model;
 
+/// Request tensor cores when enabled, then resolve the device for this command.
 pub(super) fn request_tc_and_device(cmd: &str, tensor_cores: bool, dev: &str) -> Result<Device, CliError> {
     if tensor_cores {
         folo_gpu::context::request_tensor_cores();
@@ -97,6 +98,7 @@ pub(super) fn request_tc_and_device(cmd: &str, tensor_cores: bool, dev: &str) ->
     crate::world::resolve_world_device(cmd, dev)
 }
 
+/// Use the checkpoint stem as the entry name, falling back to its model scale.
 pub(super) fn entry_name_for(path: &Path, meta: &OmniWeightsMeta) -> String {
     path.file_stem()
         .map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned())

@@ -33,6 +33,7 @@ pub(crate) enum ResolvedStore {
     Local { data_dir: PathBuf, lock: ServeLock },
 }
 
+/// Use the explicit server, reuse the server serving the directory, or acquire the local store lock.
 pub(crate) fn resolve_store(
     server: Option<&str>,
     data_dir: Option<PathBuf>,
@@ -74,6 +75,7 @@ pub(crate) enum StoreTarget {
     Local { data_dir: PathBuf, lock: ServeLock },
 }
 
+/// Build the resolved HTTP store or return the locked directory for an in-process store.
 pub(crate) fn connect_store(
     server: Option<&str>,
     data_dir: Option<PathBuf>,

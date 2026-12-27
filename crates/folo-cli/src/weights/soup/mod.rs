@@ -54,6 +54,7 @@ pub(super) fn soup_nn_err(e: folo_nn::Error) -> CliError {
     }
 }
 
+/// Check the canvas size against the bounds for prediction or BatchNorm recalibration.
 pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> Result<(), CliError> {
     let (b, min) = if require_recal { (bounds::RECAL_IMGSZ, 64) } else { (bounds::INFER_IMGSZ, 32) };
     if b.contains_u64(u64::from(imgsz)) {
@@ -62,6 +63,7 @@ pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> R
     Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in {min}..={}", bounds::INFER_IMGSZ_MAX)))
 }
 
+/// Explain why a split cannot be used and suggest a dataset check when loading found issues.
 pub(super) fn empty_split_err(data: &Path, split_name: &str, purpose: &str, has_issues: bool) -> CliError {
     let hint = if has_issues {
         json::cli_command(
@@ -272,6 +274,7 @@ pub(super) fn finalize_and_save_detector(
     Ok(())
 }
 
+/// Initialize the requested backend and verify that the detector can be placed on it.
 pub(super) fn resolve_soup_device(spec: &str) -> Result<Device, CliError> {
     crate::engine::init_device(spec);
     let device = resolve_device(spec).map_err(|e| engine_error("weights soup", e))?;
@@ -279,6 +282,7 @@ pub(super) fn resolve_soup_device(spec: &str) -> Result<Device, CliError> {
     Ok(device)
 }
 
+/// Load just the requested split and reject it if no examples are available.
 pub(super) fn open_non_empty_split(
     data: &Path,
     fmt: folo_data::Format,
@@ -298,6 +302,7 @@ pub(super) fn open_non_empty_split(
     Ok(part)
 }
 
+/// Combine the weighted checkpoints and return the detector, metadata and averaging summary.
 pub(super) fn soup_to_detector(
     weighted: &[(PathBuf, f32)],
     use_ema: bool,
@@ -329,6 +334,7 @@ pub(super) fn soup_to_detector(
     Ok((detector, meta, summary))
 }
 
+/// Recompute BatchNorm statistics on the selected device and optionally return the model to CPU.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recalibrate_on_device(
     detector: &mut Detector,

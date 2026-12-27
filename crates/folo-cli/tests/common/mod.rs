@@ -29,18 +29,22 @@ pub fn vstr(v: &Value) -> String {
 pub fn varr(v: &Value) -> &[Value] {
     v.as_array().unwrap_or_else(|| panic!("not an array: {v}"))
 }
+/// Collect all records for the named event in emission order.
 pub fn events_of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
     lines.iter().filter(|v| v["event"] == event).collect()
 }
+/// Return the first named event or fail with the complete output for diagnosis.
 pub fn first_event<'a>(lines: &'a [Value], event: &str) -> &'a Value {
     lines
         .iter()
         .find(|v| v["event"] == event)
         .unwrap_or_else(|| panic!("missing event `{event}` in {lines:?}"))
 }
+/// Read a JSON fixture or command output as the expected type.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
+/// Check that no temporary weight files remain in the output directory.
 #[track_caller]
 pub fn assert_no_temp_files(dir: &Path) {
     let entries: Vec<_> = std::fs::read_dir(dir)
@@ -162,6 +166,7 @@ pub fn invalid_config(prefix: &[&str], flags: &str) -> Value {
     cmd_err(prefix, flags, 2, "invalid_config")
 }
 
+/// Verify that every flag combination is rejected as an invalid configuration.
 #[track_caller]
 pub fn assert_invalid_configs(prefix: &[&str], cases: &[&str]) {
     for flags in cases {
@@ -169,6 +174,7 @@ pub fn assert_invalid_configs(prefix: &[&str], cases: &[&str]) {
     }
 }
 
+/// Check each command's exit status and structured error code.
 #[track_caller]
 pub fn assert_cmd_errs(cases: &[(&[&str], &str, i32, &str)]) {
     for &(prefix, flags, exit, code) in cases {
@@ -586,6 +592,7 @@ pub fn edit_folo_meta(path: &Path, f: impl FnOnce(&mut serde_json::Map<String, V
     std::fs::write(path, out).unwrap();
 }
 
+/// Insert or replace string metadata entries in a test checkpoint.
 pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
     edit_folo_meta(path, |meta| {
         for &(k, v) in pairs {
@@ -594,6 +601,7 @@ pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
     });
 }
 
+/// Serve one response on loopback and return the request URL and worker handle.
 pub fn spawn_http_once(path: &str, response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -628,6 +636,7 @@ pub fn described_arg<'a>(doc: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing argument {name} in {doc}"))
 }
 
+/// Match the named arguments in a command description against their expected fields.
 #[track_caller]
 pub fn assert_described_args(doc: &Value, checks: &[(&str, Value)]) {
     for (name, expected) in checks {
@@ -651,6 +660,7 @@ pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value 
     desc
 }
 
+/// Check each word in a description field and return the document for further assertions.
 #[track_caller]
 pub fn assert_describe_words(path: &[&str], field: &str, words: &str) -> Value {
     let wants: Vec<&str> = words.split_whitespace().collect();
@@ -675,10 +685,12 @@ pub fn assert_near(v: &Value, want: f64, tol: f64) {
     );
 }
 
+/// Save a deterministic small Omni checkpoint for the given environment and context length.
 pub fn tiny_omni(path: &Path, env: &str, ctx: usize) {
     let _ = save_tiny_omni(path, env, ctx, false, true, false, None, 7);
 }
 
+/// Save a seeded Omni fixture with a custom class count and optional names.
 pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usize, seed: u64) {
     let mut cfg = folo_omni::OmniModelConfig::new(
         folo_omni::OmniScale::TinyTest,
@@ -695,6 +707,7 @@ pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usi
     folo_omni::save_omni_weights(path, &model, &meta, None).unwrap();
 }
 
+/// Save a seeded V2 nano detector with the supplied classes and canvas size.
 pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
     let cfg = folo_vision::FoloV2Config::new("n", classes.len()).unwrap();
     let mut m = folo_vision::FoloV2Model::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
@@ -703,6 +716,7 @@ pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) 
     m.save(path).unwrap();
 }
 
+/// Save matching latent Omni and VAE checkpoints with the requested spatial scale.
 pub fn save_tiny_latent_omni_and_vae(
     omni_path: &Path,
     vae_path: &Path,

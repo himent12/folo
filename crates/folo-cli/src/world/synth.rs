@@ -73,6 +73,7 @@ pub(crate) fn prepare_world_synth_config(
     Ok((env_name, cfg))
 }
 
+/// Build the completion event with the output paths, episode and frame counts, seed and duration.
 pub(crate) fn synth_done_json(
     written: &WrittenWorldDataset,
     env_name: &str,

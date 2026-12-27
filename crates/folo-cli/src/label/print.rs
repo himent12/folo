@@ -16,6 +16,7 @@ pub(super) fn status_name(s: LabelJobStatus) -> &'static str {
     }
 }
 
+/// Print the installed agent and its model defaults or an installation hint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn print_agent_row(
     id: &str,

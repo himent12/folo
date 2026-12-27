@@ -9,6 +9,7 @@ use crate::output::{CliError, ExitCode};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Create a unique temporary output and return its path and handle, skipping the reserved name.
 pub(crate) fn create_temp_file_with(
     dir: &Path,
     skip_name: Option<&str>,

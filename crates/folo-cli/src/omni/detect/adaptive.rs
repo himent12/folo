@@ -629,6 +629,7 @@ pub(super) struct RoiProjector {
 }
 
 impl RoiProjector {
+    /// Map overview pixels into the given crop or the full source image.
     pub(super) fn new(from_size: [u32; 2], overview_roi: Option<[u32; 4]>, orig_size: [u32; 2]) -> Self {
         let (ox, oy, rw, rh) = match overview_roi {
             Some([x1, y1, x2, y2]) => (x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32),
@@ -646,6 +647,7 @@ impl RoiProjector {
         }
     }
 
+    /// Project a finite detection into the source bounds and discard empty boxes.
     pub(super) fn project_box(&self, bbox: Xyxy, score: f32) -> Option<Xyxy> {
         if !finite_box(bbox, score) {
             return None;

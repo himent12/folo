@@ -106,6 +106,7 @@ pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &s
     }
 }
 
+/// Prefix nonempty diagnostic detail with a colon and a space.
 pub(super) fn non_empty_suffix(detail: &str) -> String {
     if detail.is_empty() { String::new() } else { format!(": {detail}") }
 }

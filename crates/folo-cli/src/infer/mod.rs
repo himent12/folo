@@ -245,6 +245,7 @@ pub(super) fn precision_of(model: &Detector) -> &'static str {
     }
 }
 
+/// Check the inference canvas side and name the offending flag in a usage error.
 pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> {
     if bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
         return Ok(());
@@ -368,6 +369,7 @@ fn check_imgsz(
     Ok(())
 }
 
+/// Return the four pyramid sides after checking bounds and incompatible modes, or None if omitted.
 pub(super) fn pyramid_sizes(
     command: &str,
     sizes: &[u32],
@@ -546,6 +548,7 @@ fn report_pyramid(
     }
 }
 
+/// Check both canvas sizes when a mirrored view is requested.
 pub(super) fn check_paired_size(
     command: &str,
     base: Option<u32>,
