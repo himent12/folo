@@ -749,7 +749,7 @@ fn update_params(u: &OptimUpdate, momentum_buffer: bool, word0: usize) -> Result
     })
 }
 
-/// One update, with its hyper-parameters (the formulas are in `shaders/optim.wgsl` and folo-core's `OptimStep`).
+/// One update, with its hyper-parameters (the formulas are in `optim_update_body` in `kernels/optim.rs` and folo-core's `OptimStep`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OptimUpdate {
     /// SGD; `momentum` is used with a momentum buffer.

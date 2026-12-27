@@ -15,17 +15,26 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         var s = 0.0;
         for (var i = 0u; i < d; i++) {
             let sh = vals[i] - m; let e = exp(sh);
-            vals[i] = select(e, sh, LOG); s += e;
+            if (LOG) { vals[i] = sh; } else { vals[i] = e; }
+            s += e;
         }
-        let k = select(1.0 / s, log(s), LOG);
-        for (var i = 0u; i < d; i++) { Y[base + i * inner] = select(YT(vals[i] * k), YT(vals[i] - k), LOG); }
+        if (LOG) {
+            let ls = log(s);
+            for (var i = 0u; i < d; i++) { Y[base + i * inner] = YT(vals[i] - ls); }
+        } else {
+            let inv = 1.0 / s;
+            for (var i = 0u; i < d; i++) { Y[base + i * inner] = YT(vals[i] * inv); }
+        }
         return;
     }
     var st = vec2<f32>(neg_inf, 0.0);
     for (var i = 0u; i < d; i++) { st = online_step(st, f32(X[base + i * inner]), neg_inf); }
-    let ms = softmax_norm_ms(st); let m = ms.x; let k = select(1.0 / ms.y, log(ms.y), LOG);
-    for (var i = 0u; i < d; i++) {
-        let o = base + i * inner;
-        Y[o] = select(YT(exp(f32(X[o]) - m) * k), YT(f32(X[o]) - m - k), LOG);
+    let ms = softmax_norm_ms(st); let m = ms.x;
+    if (LOG) {
+        let ls = log(ms.y);
+        for (var i = 0u; i < d; i++) { let o = base + i * inner; Y[o] = YT(f32(X[o]) - m - ls); }
+    } else {
+        let inv = 1.0 / ms.y;
+        for (var i = 0u; i < d; i++) { let o = base + i * inner; Y[o] = YT(exp(f32(X[o]) - m) * inv); }
     }
 }

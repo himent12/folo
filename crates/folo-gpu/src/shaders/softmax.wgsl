@@ -10,8 +10,12 @@ fn online_merge(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(a.x, a.y + b.y);
 }
 
+fn softmax_k(s: f32) -> f32 {
+    if (LOG) { return log(s); } else { return 1.0 / s; }
+}
+
 fn softmax_out(v: f32, m: f32, k: f32) -> YT {
-    return select(YT(exp(v - m) * k), YT(v - m - k), LOG);
+    if (LOG) { return YT(v - m - k); } else { return YT(exp(v - m) * k); }
 }
 
 fn softmax_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
@@ -20,25 +24,26 @@ fn softmax_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
     let valid = row < rows; let base = row * n;
     var st = vec2<f32>(neg_inf, 0.0);
     if (CACHE_ROW) {
-        var v = vec4<f32>(0.0);
+        let i0 = lid; let i1 = lid + 256u; let i2 = lid + 512u; let i3 = lid + 768u;
+        var v0 = 0.0; var v1 = 0.0; var v2 = 0.0; var v3 = 0.0;
         if (valid) {
-            for (var j = 0u; j < 4u; j++) {
-                let idx = lid + j * 256u;
-                if (idx < n) { let x = f32(X[base + idx]); v[j] = x; st = online_step(st, x, neg_inf); }
-            }
+            if (i0 < n) { v0 = f32(X[base + i0]); st = online_step(st, v0, neg_inf); }
+            if (i1 < n) { v1 = f32(X[base + i1]); st = online_step(st, v1, neg_inf); }
+            if (i2 < n) { v2 = f32(X[base + i2]); st = online_step(st, v2, neg_inf); }
+            if (i3 < n) { v3 = f32(X[base + i3]); st = online_step(st, v3, neg_inf); }
         }
         st = reduce_online(lid, sgid, lane, st);
         if (!valid) { return; }
-        let ms = softmax_norm_ms(st); let m = ms.x; let k = select(1.0 / ms.y, log(ms.y), LOG);
-        for (var j = 0u; j < 4u; j++) {
-            let idx = lid + j * 256u;
-            if (idx < n) { Y[base + idx] = softmax_out(v[j], m, k); }
-        }
+        let ms = softmax_norm_ms(st); let m = ms.x; let k = softmax_k(ms.y);
+        if (i0 < n) { Y[base + i0] = softmax_out(v0, m, k); }
+        if (i1 < n) { Y[base + i1] = softmax_out(v1, m, k); }
+        if (i2 < n) { Y[base + i2] = softmax_out(v2, m, k); }
+        if (i3 < n) { Y[base + i3] = softmax_out(v3, m, k); }
         return;
     }
     if (valid) { for (var i = lid; i < n; i += 256u) { st = online_step(st, f32(X[base + i]), neg_inf); } }
     st = reduce_online(lid, sgid, lane, st);
     if (!valid) { return; }
-    let ms = softmax_norm_ms(st); let m = ms.x; let k = select(1.0 / ms.y, log(ms.y), LOG);
+    let ms = softmax_norm_ms(st); let m = ms.x; let k = softmax_k(ms.y);
     for (var i = lid; i < n; i += 256u) { Y[base + i] = softmax_out(f32(X[base + i]), m, k); }
 }

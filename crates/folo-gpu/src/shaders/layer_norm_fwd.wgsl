@@ -25,16 +25,21 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
     let valid = row < rows; let base = row * units;
     let rc = norm_fwd_row(row);
 
-    var vs: array<vec4<f32>, 4>;
+    let u0 = lid; let u1 = lid + 256u; let u2 = lid + 512u; let u3 = lid + 768u;
+    var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
     if (CACHE_ROW && valid) {
-        for (var j = 0u; j < 4u; j++) { let idx = lid + j * 256u; if (idx < units) { vs[j] = V4(X[base + idx]); } }
+        if (u0 < units) { v0 = V4(X[base + u0]); } if (u1 < units) { v1 = V4(X[base + u1]); }
+        if (u2 < units) { v2 = V4(X[base + u2]); } if (u3 < units) { v3 = V4(X[base + u3]); }
     }
 
     var mean = 0.0; var raw_amax = 0.0;
     if (!RMS) {
         var s = 0.0; var am = 0.0;
         if (CACHE_ROW && valid) {
-            for (var j = 0u; j < 4u; j++) { if (lid + j * 256u < units) { s += lane_sum(vs[j]); am = max(am, lane_amax(vs[j])); } }
+            if (u0 < units) { s += lane_sum(v0); am = max(am, lane_amax(v0)); }
+            if (u1 < units) { s += lane_sum(v1); am = max(am, lane_amax(v1)); }
+            if (u2 < units) { s += lane_sum(v2); am = max(am, lane_amax(v2)); }
+            if (u3 < units) { s += lane_sum(v3); am = max(am, lane_amax(v3)); }
         } else if (!CACHE_ROW && valid) {
             for (var i = lid; i < units; i += 256u) { let v = V4(X[base + i]); s += lane_sum(v); am = max(am, lane_amax(v)); }
         }
@@ -43,7 +48,10 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         if (!is_finite1(sm.x) && sm.y > 0.0 && is_finite1(sm.y)) {
             var ss = 0.0;
             if (CACHE_ROW && valid) {
-                for (var j = 0u; j < 4u; j++) { if (lid + j * 256u < units) { ss += lane_sum(ldexp(vs[j], vec4<i32>(-32))); } }
+                if (u0 < units) { ss += lane_sum(ldexp(v0, vec4<i32>(-32))); }
+                if (u1 < units) { ss += lane_sum(ldexp(v1, vec4<i32>(-32))); }
+                if (u2 < units) { ss += lane_sum(ldexp(v2, vec4<i32>(-32))); }
+                if (u3 < units) { ss += lane_sum(ldexp(v3, vec4<i32>(-32))); }
             } else if (!CACHE_ROW && valid) {
                 for (var i = lid; i < units; i += 256u) { ss += lane_sum(ldexp(V4(X[base + i]), vec4<i32>(-32))); }
             }
@@ -54,7 +62,10 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
     let mv = select(vec4<f32>(mean), vec4<f32>(0.0), RMS);
     var sq = 0.0; var dam = 0.0;
     if (CACHE_ROW && valid) {
-        for (var j = 0u; j < 4u; j++) { if (lid + j * 256u < units) { let d = vs[j] - mv; sq += lane_sum(d * d); dam = max(dam, lane_amax(d)); } }
+        if (u0 < units) { let d = v0 - mv; sq += lane_sum(d * d); dam = max(dam, lane_amax(d)); }
+        if (u1 < units) { let d = v1 - mv; sq += lane_sum(d * d); dam = max(dam, lane_amax(d)); }
+        if (u2 < units) { let d = v2 - mv; sq += lane_sum(d * d); dam = max(dam, lane_amax(d)); }
+        if (u3 < units) { let d = v3 - mv; sq += lane_sum(d * d); dam = max(dam, lane_amax(d)); }
     } else if (!CACHE_ROW && valid) {
         for (var i = lid; i < units; i += 256u) {
             var v = V4(X[base + i]); if (!RMS) { v -= vec4<f32>(mean); }
@@ -73,7 +84,10 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
         var usq = 0.0;
         if (CACHE_ROW && valid) {
-            for (var j = 0u; j < 4u; j++) { if (lid + j * 256u < units) { let u = (ldexp(vs[j], sv) - ms_s) * inv_adj; usq += lane_sum(u * u); } }
+            if (u0 < units) { let u = (ldexp(v0, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (u1 < units) { let u = (ldexp(v1, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (u2 < units) { let u = (ldexp(v2, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (u3 < units) { let u = (ldexp(v3, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
         } else if (!CACHE_ROW && valid) {
             for (var i = lid; i < units; i += 256u) { let u = (ldexp(V4(X[base + i]), sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
         }
@@ -83,21 +97,28 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
     }
     if (!valid) { return; }
     if (lid == 0u) { norm_write_stats(row, mean, rstd_s, scale_pow, shift_s, need_scale); }
-    let sv = vec4<i32>(shift_s);
-    let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
-    if (CACHE_ROW) {
-        for (var j = 0u; j < 4u; j++) {
-            let idx = lid + j * 256u;
-            if (idx < units) {
-                let xh = select((vs[j] - mv) * rstd_s, ((ldexp(vs[j], sv) - ms_s) * inv_adj) * inv_rms_s, need_scale);
-                Y[base + idx] = norm_apply_out(xh, idx, rc);
+    if (need_scale) {
+        let sv = vec4<i32>(shift_s);
+        let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
+        if (CACHE_ROW) {
+            if (u0 < units) { Y[base + u0] = norm_apply_out(((ldexp(v0, sv) - ms_s) * inv_adj) * inv_rms_s, u0, rc); }
+            if (u1 < units) { Y[base + u1] = norm_apply_out(((ldexp(v1, sv) - ms_s) * inv_adj) * inv_rms_s, u1, rc); }
+            if (u2 < units) { Y[base + u2] = norm_apply_out(((ldexp(v2, sv) - ms_s) * inv_adj) * inv_rms_s, u2, rc); }
+            if (u3 < units) { Y[base + u3] = norm_apply_out(((ldexp(v3, sv) - ms_s) * inv_adj) * inv_rms_s, u3, rc); }
+        } else {
+            for (var i = lid; i < units; i += 256u) {
+                let xh = ((ldexp(V4(X[base + i]), sv) - ms_s) * inv_adj) * inv_rms_s;
+                Y[base + i] = norm_apply_out(xh, i, rc);
             }
         }
+    } else if (CACHE_ROW) {
+        if (u0 < units) { Y[base + u0] = norm_apply_out((v0 - mv) * rstd_s, u0, rc); }
+        if (u1 < units) { Y[base + u1] = norm_apply_out((v1 - mv) * rstd_s, u1, rc); }
+        if (u2 < units) { Y[base + u2] = norm_apply_out((v2 - mv) * rstd_s, u2, rc); }
+        if (u3 < units) { Y[base + u3] = norm_apply_out((v3 - mv) * rstd_s, u3, rc); }
     } else {
         for (var i = lid; i < units; i += 256u) {
-            let vx = V4(X[base + i]);
-            let xh = select((vx - mv) * rstd_s, ((ldexp(vx, sv) - ms_s) * inv_adj) * inv_rms_s, need_scale);
-            Y[base + i] = norm_apply_out(xh, i, rc);
+            Y[base + i] = norm_apply_out((V4(X[base + i]) - mv) * rstd_s, i, rc);
         }
     }
 }

@@ -273,12 +273,8 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
         let (x_q, w_f32, b_f32, gu_q) =
             (f16_randn(&shape, s), randn_w(&[c], s + 1), randn(&[c], s + 2), f16_randn(&shape, s + 3));
         let [x32, wr, br] = [&x_q, &w_f32, &b_f32].map(|t| lift(t, dev, DType::F32));
-        let g32 = x32
-            .group_norm(g, Some(&wr), Some(&br), 1e-5)
-            .unwrap()
-            .backward_with(&gu_q.to_device(dev).unwrap())
-            .unwrap();
         let y32 = x32.group_norm(g, Some(&wr), Some(&br), 1e-5).unwrap();
+        let g32 = y32.backward_with(&gu_q.to_device(dev).unwrap()).unwrap();
         let dw_tol = if shape.iter().product::<usize>() >= 8192 { 6e-2 } else { 1.5e-2 };
         for portable in [false, true] {
             let _fg = force_no_subgroups(portable);
