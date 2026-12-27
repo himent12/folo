@@ -139,19 +139,17 @@ pub fn assert_rgba_close(got: &[u8], want: &[u8], max_diff: u8, label: &str) {
     assert!(diff <= max_diff, "{label}: RGBA max diff {diff} > {max_diff}");
 }
 
+/// Raw predictions may extend past an edge, but every coordinate and score must be finite.
+pub fn box_is_finite(b: &ScoredBox) -> bool {
+    [b.score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite)
+}
+
 /// Assert every box has finite score and coordinates within `[0..w, 0..h]`.
 #[track_caller]
 pub fn assert_boxes_valid_in_bounds(boxes: &[ScoredBox], w: u32, h: u32) {
     let (wf, hf) = (w as f32, h as f32);
     for b in boxes {
-        assert!(
-            b.score.is_finite()
-                && b.x1.is_finite()
-                && b.y1.is_finite()
-                && b.x2.is_finite()
-                && b.y2.is_finite(),
-            "non-finite box emitted: {b:?}"
-        );
+        assert!(box_is_finite(b), "non-finite box emitted: {b:?}");
         assert!(
             b.x1 >= 0.0 && b.y1 >= 0.0 && b.x2 <= wf && b.y2 <= hf && b.x1 <= b.x2 && b.y1 <= b.y2,
             "box out of [0..{w}, 0..{h}] bounds: {b:?}"
