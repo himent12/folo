@@ -17,7 +17,34 @@ xp = np
 width = 136
 
 
-def split(coco, output):
+def _excluded_ids(images, exclude):
+    """Resolve extra filename lists against the full split, including existing holdouts."""
+    by_name = {im["file_name"]: im["id"] for im in images}
+    if len(by_name) != len(images):
+        raise ValueError("duplicate filename in train2017 annotations")
+    blocked = set()
+    for path in exclude:
+        names = Path(path).read_text(encoding="utf-8-sig").splitlines()
+        names = {name.strip() for name in names if name.strip()}
+        if not names:
+            raise ValueError(f"{path}: empty exclusion list")
+        unknown = names - by_name.keys()
+        if unknown:
+            raise ValueError(f"{path}: unknown train2017 filename {min(unknown)!r}")
+        blocked.update(by_name[name] for name in names)
+    return blocked
+
+
+def select_ids(order, images, exclude, count):
+    """Take the first eligible images in the seeded order, refilling any held-out slots."""
+    blocked = _excluded_ids(images, exclude) if exclude else set()
+    eligible = [i for i in order if i not in blocked] if blocked else order
+    if len(eligible) < count:
+        raise ValueError(f"need {count} images after exclusions, only {len(eligible)} remain")
+    return sorted(eligible[:count])
+
+
+def split(coco, output, exclude=()):
     truth = json.loads((Path(coco) / "annotations" / "instances_train2017.json").read_bytes())
     pool = sorted(x["id"] for x in truth["images"])
     assert len(pool) == 118287 and len(set(pool)) == len(pool)
@@ -25,9 +52,12 @@ def split(coco, output):
         chosen = np.array(pool)[np.random.default_rng(seed).choice(len(pool), size=n, replace=False)]
         pool = sorted(set(pool) - set(chosen))
     pool = sorted(set(pool) - set(random.Random(118301).sample(pool, 20480)))
-    ids = sorted(random.Random(2316208).sample(pool, 49152)[:16384])
-    names = "".join(f"{i:012}.jpg\n" for i in ids).encode("ascii")
-    assert hashlib.sha256(names).hexdigest() == "944f144a5ea7540d55d38f13ecd4c60b42b61ba2a6f2784c69f8cd97ad25b634"
+    # Preserve the published prefix, including its digest check, before applying extra holdouts.
+    order = random.Random(2316208).sample(pool, len(pool))
+    names = "".join(f"{i:012}.jpg\n" for i in sorted(order[:16384])).encode("ascii")
+    if hashlib.sha256(names).hexdigest() != "944f144a5ea7540d55d38f13ecd4c60b42b61ba2a6f2784c69f8cd97ad25b634":
+        raise ValueError("unexpected reference split for COCO train2017")
+    ids = select_ids(order, truth["images"], exclude, 16384)
     classes = {c: j for j, c in enumerate(sorted(x["id"] for x in truth["categories"]))}
     assert len(classes) == 80
     data = {i: [] for i in ids}
@@ -238,6 +268,10 @@ def main():
     cmd = p.add_subparsers(dest="action", required=True)
     s, f, e = cmd.add_parser("split"), cmd.add_parser("fit"), cmd.add_parser("export")
     s.add_argument("coco", type=Path)
+    s.add_argument(
+        "--exclude", type=Path, action="append", default=[],
+        help="hold out extra train2017 filenames, one per line (repeat for multiple lists)",
+    )
     add_args(f, _FIT_ARGS)
     for c in (f, e):
         add_args(c, _EXPORT_ARGS)
@@ -247,7 +281,7 @@ def main():
     root = a.directory
     root.mkdir(parents=True, exist_ok=True)
     if a.action == "split":
-        split(a.coco, root)
+        split(a.coco, root, a.exclude)
         return
     if a.action == "fit":
         if not a.cpu:
