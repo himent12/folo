@@ -48,7 +48,7 @@ impl DistWarmStart {
     }
 
     /// Extract the greedy mode / nominal action sequence from the stored distribution.
-    pub(crate) fn nominal_sequence(&self) -> Vec<Action> {
+    pub fn nominal_sequence(&self) -> Vec<Action> {
         match self {
             Self::Discrete { probs } => {
                 probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect()
@@ -161,13 +161,43 @@ pub(crate) fn finalize_plan_result(
 }
 
 /// Shared discrete/continuous optimization distribution state for CEM and MPPI.
-pub(crate) enum DistState {
+pub enum DistState {
+    /// One categorical proposal distribution per horizon step.
     Discrete { probs: Vec<Vec<f32>>, num_actions: usize, uniform: f32 },
+    /// Per-step means and CEM deviations. MPPI uses one noise scale for the entire round.
     Continuous { means: Vec<Vec<f32>>, stds: Vec<Vec<f32>>, dim: usize },
 }
 
 impl DistState {
-    pub(crate) fn new(
+    /// Initialize a distribution for an already validated CEM or MPPI configuration.
+    pub fn from_prior(space: &ActionSpace, cfg: &PlannerConfig, prior: Option<&DistWarmStart>) -> Self {
+        let init = (cfg.kind == PlannerKind::Cem).then_some(cfg.init_std);
+        Self::new(space, cfg.horizon, init, prior)
+    }
+
+    /// Refit using complete trajectories and finite scores in evaluation order.
+    /// Return the first highest-scoring sample so auxiliary scores use the same branch.
+    pub fn refit(
+        &mut self,
+        space: &ActionSpace,
+        cfg: &PlannerConfig,
+        iter: usize,
+        sequences: &[Vec<Action>],
+        returns: &[f64],
+    ) -> usize {
+        let last = iter + 1 == cfg.iterations;
+        if cfg.kind == PlannerKind::Mppi {
+            self.update_mppi(space, sequences, returns, cfg.temperature, last)
+        } else {
+            let mut order: Vec<usize> = (0..sequences.len()).collect();
+            order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
+            let floor = if last { 1e-4 } else { 0.15 };
+            self.update_elites(space, sequences, &order[..cfg.num_elites], cfg, floor);
+            order[0]
+        }
+    }
+
+    fn new(
         action_space: &ActionSpace,
         horizon: usize,
         init_std: Option<f32>,
@@ -220,7 +250,8 @@ impl DistState {
         }
     }
 
-    pub(crate) fn into_warm_start(self) -> DistWarmStart {
+    /// Keep the fitted prior between planning calls, discarding scratch storage.
+    pub fn into_warm_start(self) -> DistWarmStart {
         match self {
             Self::Discrete { probs, .. } => DistWarmStart::Discrete { probs },
             Self::Continuous { means, .. } => DistWarmStart::Continuous { means },
@@ -355,11 +386,10 @@ pub struct SamplingSearch<'a> {
 impl<'a> SamplingSearch<'a> {
     /// Start a search with a validated CEM or MPPI configuration and optional shifted prior.
     pub fn new(space: &'a ActionSpace, cfg: &'a PlannerConfig, prior: Option<&DistWarmStart>) -> Self {
-        let init = (cfg.kind == PlannerKind::Cem).then_some(cfg.init_std);
         Self {
             space,
             cfg,
-            state: DistState::new(space, cfg.horizon, init, prior),
+            state: DistState::from_prior(space, cfg, prior),
             best: SamplingResult {
                 ret: f64::NEG_INFINITY,
                 surv: 1.0,
@@ -390,17 +420,7 @@ impl<'a> SamplingSearch<'a> {
         imagined_steps: usize,
     ) -> Option<Vec<Action>> {
         let cfg = self.cfg;
-        let last = iter + 1 == cfg.iterations;
-        let mppi = cfg.kind == PlannerKind::Mppi;
-        let idx = if mppi {
-            self.state.update_mppi(self.space, sequences, returns, cfg.temperature, last)
-        } else {
-            let mut order: Vec<usize> = (0..sequences.len()).collect();
-            order.sort_by(|&a, &b| cmp_desc_f64(returns[a], returns[b]).then_with(|| a.cmp(&b)));
-            let floor = if last { 1e-4 } else { 0.15 };
-            self.state.update_elites(self.space, sequences, &order[..cfg.num_elites], cfg, floor);
-            order[0]
-        };
+        let idx = self.state.refit(self.space, cfg, iter, sequences, returns);
         let best = &mut self.best;
         best.imagined_steps = best.imagined_steps.saturating_add(imagined_steps);
         best.branches_evaluated = best.branches_evaluated.saturating_add(sequences.len());
@@ -409,7 +429,7 @@ impl<'a> SamplingSearch<'a> {
             best.surv = survivals[idx];
             best.seq = sequences[idx].clone();
         }
-        if !mppi || !last {
+        if cfg.kind != PlannerKind::Mppi || iter + 1 != cfg.iterations {
             return None;
         }
         let candidate = self.state.nominal_sequence();

@@ -53,7 +53,7 @@ pub use self::value_bootstrap::ValueBootstrappedScorer;
 #[doc(hidden)]
 pub use self::{
     beam::{branch_factor, expand_beam_actions},
-    cem::{DistWarmStart, SamplingResult, SamplingSearch},
+    cem::{DistState, DistWarmStart, SamplingResult, SamplingSearch},
     exhaustive::{best_branch, exhaustive_sequences},
 };
 
