@@ -316,18 +316,10 @@ mod tests {
         bad_validate: &[&str],
         bad_parse: &[&str],
     ) -> (TrainConfig, TrainConfig) {
-        let json_has = |cfg: &TrainConfig| {
-            let mut slot = serde_json::to_value(cfg).unwrap();
-            for p in key.split('.') {
-                match slot.get(p) {
-                    Some(next) => slot = next.clone(),
-                    None => return false,
-                }
-            }
-            true
-        };
+        let path = format!("/{}", key.replace('.', "/"));
+        let saved = |cfg: &TrainConfig| serde_json::to_value(cfg).unwrap().pointer(&path).cloned();
         let base = mk_base();
-        assert!(!json_has(&base), "{key} should be omitted by default");
+        assert!(saved(&base).is_none(), "{key} should be omitted by default");
         let mut cur = base;
         let mut first = None;
         for &val in valid {
@@ -335,11 +327,13 @@ mod tests {
             cur.validate().unwrap();
             if first.is_none() {
                 first = Some(cur.clone());
+            } else {
+                assert_eq!(saved(&cur), Some(serde_json::from_str(val).unwrap()), "{key}={val}");
             }
         }
         let cleared = apply_sets(cur, &[format!("{key}={default_val}")]).unwrap();
         cleared.validate().unwrap();
-        assert!(!json_has(&cleared), "{key}={default_val} should omit key");
+        assert!(saved(&cleared).is_none(), "{key}={default_val} should omit key");
         for &bad in bad_validate {
             let out = apply_sets(mk_base(), &[format!("{key}={bad}")]).unwrap();
             assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{key}={bad}");

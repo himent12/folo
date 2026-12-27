@@ -256,9 +256,12 @@ fn predict_stream_errors_closed_reader_and_describe() {
     ] {
         run_err(&["predict", "--model", "missing.folo"], flags, 2, "usage");
     }
-    for (flags, needle) in
-        [("--vid-stride 0 a.jpg", "--vid-stride"), ("--max-frames 0 a.jpg", "--max-frames")]
-    {
+    for (flags, needle) in [
+        ("--vid-stride 0 a.jpg", "--vid-stride"),
+        ("--max-frames 0 a.jpg", "--max-frames"),
+        ("--vid-stride 0 --auto-size --batch 2 a.jpg", "--vid-stride"),
+        ("--max-frames 0 --paired-imgsz 33 a.jpg", "--max-frames"),
+    ] {
         let e = run_err(&["predict", "--model", "missing.folo"], flags, 2, "invalid_config");
         assert!(vs(&e["message"]).contains(needle), "{e}");
     }

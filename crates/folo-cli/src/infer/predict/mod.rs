@@ -544,16 +544,26 @@ struct Prepared {
     tracking: Option<folo_vision::TrackConfig>,
 }
 
-fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliError> {
-    let (views, mut overrides) =
-        prepare_common_infer!("predict", *args, bounds::INFER_IMGSZ, args.square.then_some(false))?;
+fn check_predict_views(args: &PredictArgs) -> Result<(), CliError> {
     check_pos("predict", "--vid-stride", args.vid_stride as u64)?;
     if let Some(limit) = args.max_frames {
         check_pos("predict", "--max-frames", limit as u64)?;
     }
+    super::check_auto_batch("predict", args.auto_size, args.batch)?;
     if let Some(budget_ms) = args.budget_ms {
         check_budget_ms("predict", budget_ms)?;
     }
+    super::check_paired_size("predict", args.imgsz, args.paired_imgsz)
+}
+
+fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliError> {
+    let (views, mut overrides) = prepare_common_infer!(
+        "predict",
+        *args,
+        bounds::INFER_IMGSZ,
+        args.square.then_some(false),
+        check_predict_views
+    )?;
     let options = build_predict_options(args)?;
     let tracking = build_track_config(args)?;
     if let Some(ffmpeg) = args.ffmpeg.as_deref()

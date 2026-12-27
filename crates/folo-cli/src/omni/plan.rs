@@ -429,19 +429,14 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
             }
             "align-axis" | "align-x" | "align-y" => {
                 let (a, t, axis, rest, expected) = if kind == "align-axis" {
+                    let expected = "expected `align-axis:<actor>:<target>:<x|y>[:weight]`";
                     let [_, a, t, ax, rest @ ..] = parts.as_slice() else {
-                        return Err(bad_objective(
-                            raw,
-                            "expected `align-axis:<actor>:<target>:<x|y>[:weight]`",
-                        ));
+                        return Err(bad_objective(raw, expected));
                     };
-                    (
-                        *a,
-                        *t,
-                        parse_axis(ax, raw)?,
-                        rest,
-                        "expected `align-axis:<actor>:<target>:<x|y>[:weight]`",
-                    )
+                    if rest.len() > 1 {
+                        return Err(bad_objective(raw, expected));
+                    }
+                    (*a, *t, parse_axis(ax, raw)?, rest, expected)
                 } else {
                     let [_, a, t, rest @ ..] = parts.as_slice() else {
                         return Err(bad_objective(raw, "expected `align-x:<actor>:<target>[:weight]`"));
@@ -516,6 +511,9 @@ mod tests {
         .unwrap();
         assert_eq!((parsed.planner_objectives.len(), parsed.wire_specs.len()), (5, 6));
         assert!((parsed.extra_terminal_penalty - 4.0).abs() < 1e-6);
+
+        let err = parse_objectives(&["align-axis:paddle:ball:z:1:extra".into()]).unwrap_err();
+        assert!(err.message.contains("expected `align-axis:"), "{err:?}");
 
         for bad in [
             "",

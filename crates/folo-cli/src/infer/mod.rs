@@ -594,9 +594,21 @@ pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
     explicit.iter().any(|s| s == id)
 }
 
+fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> {
+    if auto_size && batch != 1 {
+        return Err(invalid_config(command, "--auto-size requires --batch 1"));
+    }
+    Ok(())
+}
+
+fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
+    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
+    check_auto_batch("val", args.auto_size, args.batch)
+}
+
 /// Validates shared `ValArgs` / `PredictArgs` fields and builds `(Views, PresetOverrides)`.
 macro_rules! prepare_common_infer {
-    ($cmd:expr, $a:expr, $imgsz_bounds:expr, $rect_override:expr) => {{
+    ($cmd:expr, $a:expr, $imgsz_bounds:expr, $rect_override:expr, $check_views:path) => {{
         let cmd: &str = $cmd;
         let a = &$a;
         crate::infer::check_fusion_iou(a.fusion.fusion_iou.unwrap_or(folo_vision::fusion::FUSION_IOU))?;
@@ -613,10 +625,8 @@ macro_rules! prepare_common_infer {
             $imgsz_bounds,
             Some(a.batch),
         )?;
-        crate::infer::check_paired_size(cmd, a.imgsz, a.paired_imgsz)?;
-        if a.auto_size && a.batch != 1 {
-            return Err(crate::infer::invalid_config(cmd, "--auto-size requires --batch 1"));
-        }
+        // Predict and val report invalid combinations in different orders.
+        $check_views(a)?;
         let pyramid =
             crate::infer::pyramid_sizes(cmd, &a.pyramid_sizes, a.adaptive_pyramid, a.adaptive_pair)?;
         let views = crate::infer::Views {
@@ -657,7 +667,8 @@ pub(super) use prepare_common_infer;
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
     let imgsz_bounds = if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ };
-    let (views, ov) = prepare_common_infer!("val", args, imgsz_bounds, args.rect.then_some(true))?;
+    let (views, ov) =
+        prepare_common_infer!("val", args, imgsz_bounds, args.rect.then_some(true), check_val_views)?;
     let pyramid = views.pyramid;
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
