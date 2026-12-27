@@ -13,7 +13,164 @@ use smallvec::SmallVec;
 use super::{
     cast_dtype, check_bwd_grad_f16, check_f16_or_same, opt_unsupported_f16, push_opt, with_views_dyn,
 };
+use crate::backend::NormAct;
 use crate::{DType, Error, Result, Shape, Storage, Tensor};
+
+/// The two conditioned operations share the input order, one saved statistics buffer
+/// and the same five gradient slots. Plain layer, RMS and group norms have different
+/// statistics and stay on their own paths.
+#[derive(Clone, Copy)]
+enum Modulation {
+    AdaLn { outer: usize },
+    Film { batch: usize, groups: usize, act: NormAct },
+}
+
+fn modulated_norm(
+    x: &Tensor,
+    params: [Option<&Tensor>; 4],
+    eps: f32,
+    kind: Modulation,
+    op: &'static str,
+) -> Result<Tensor> {
+    let backend = x.backend()?;
+    let mut inputs: SmallVec<[&Tensor; 5]> = smallvec::smallvec![x];
+    let indices = params.map(|p| push_opt(&mut inputs, p));
+    let fused = opt_unsupported_f16(
+        x.dtype() == DType::F16,
+        with_views_dyn(&inputs, |v| {
+            let [w, b, scale, shift] = indices.map(|idx| idx.map(|i| v[i]));
+            match kind {
+                Modulation::AdaLn { .. } => backend.layer_norm_adaln(v[0], w, b, scale, shift, eps),
+                Modulation::Film { groups, act, .. } => {
+                    backend.group_norm_film_act(v[0], groups, w, b, scale, shift, eps, act)
+                }
+            }
+        }),
+    )?;
+    let Some((output, stats)) = fused else {
+        return modulated_fallback(x, params, eps, kind);
+    };
+    let out = Tensor::wrap(output, x.shape().clone(), op)?;
+    if !Tensor::needs_track(&inputs) {
+        return Ok(out);
+    }
+
+    let shape = match kind {
+        Modulation::AdaLn { outer } => [outer, 2],
+        Modulation::Film { batch, groups, .. } => [batch * groups, 3],
+    };
+    let stats = Tensor::wrap(stats, Shape::new(&shape), op)?;
+    let saved = smallvec::smallvec![stats.saved_cell()];
+    let (input, x) = (x.clone(), x.detach());
+    let params = params.map(|p| p.cloned());
+    Ok(out.track_saved_cells(op, &inputs, saved, move |g| {
+        let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
+        let params = params.each_ref().map(Option::as_ref);
+        let dx = input.requires_grad();
+        let [dw, db, dscale, dshift] = params.map(|p| p.is_some_and(Tensor::requires_grad));
+        let need = [dx, dw, db, dscale, dshift];
+        let result = if f32_on_f16 {
+            None
+        } else {
+            let backend = x.backend()?;
+            let mut inputs: SmallVec<[&Tensor; 7]> = smallvec::smallvec![&x, g, &stats];
+            let indices = params.map(|p| push_opt(&mut inputs, p));
+            opt_unsupported_f16(
+                x.dtype() == DType::F16,
+                with_views_dyn(&inputs, |v| {
+                    let [w, b, scale, shift] = indices.map(|idx| idx.map(|i| v[i]));
+                    match kind {
+                        Modulation::AdaLn { .. } => {
+                            backend.layer_norm_adaln_backward(v[0], v[1], w, b, scale, shift, v[2], need)
+                        }
+                        Modulation::Film { groups, act, .. } => backend.group_norm_film_act_backward(
+                            v[0], v[1], groups, w, b, scale, shift, v[2], act, need,
+                        ),
+                    }
+                }),
+            )?
+        };
+        let Some([dx, dw, db, dscale, dshift]) = result else {
+            let [w, b, scale, shift] = params;
+            return match kind {
+                Modulation::AdaLn { .. } => {
+                    adaln::layer_norm_adaln_backward_composite(&x, g, w, b, scale, shift, &stats, need)
+                }
+                Modulation::Film { groups, act, .. } => group_film::group_norm_film_act_backward_composite(
+                    &x, g, groups, w, b, scale, shift, &stats, act, need,
+                ),
+            };
+        };
+        wrap_norm_grads(dx, x.shape(), params.into_iter().zip([dw, db, dscale, dshift]), op)
+    }))
+}
+
+/// Compose the same operation when the backend lacks the fused kernel.
+fn modulated_fallback(
+    x: &Tensor,
+    [w, b, scale, shift]: [Option<&Tensor>; 4],
+    eps: f32,
+    kind: Modulation,
+) -> Result<Tensor> {
+    if x.dtype() == DType::F16 {
+        let x = x.to_dtype(DType::F32)?;
+        let promote = |p: Option<&Tensor>| p.map(|t| t.to_dtype(DType::F32)).transpose();
+        let params = [promote(w)?, promote(b)?, promote(scale)?, promote(shift)?];
+        return modulated_fallback(&x, params.each_ref().map(Option::as_ref), eps, kind)?
+            .to_dtype(DType::F16);
+    }
+    let (shape, mut y, act) = match kind {
+        Modulation::AdaLn { .. } => {
+            (adaln::adaln_broadcast_shape(x.dims()), x.layer_norm(w, b, eps)?, NormAct::None)
+        }
+        Modulation::Film { groups, act, .. } => {
+            let (n, c, _, _) = x.dims4()?;
+            (Shape::new(&[n, c, 1, 1]), x.group_norm(groups, w, b, eps)?, act)
+        }
+    };
+    let broadcast = |p: &Tensor| if p.shape() == &shape { Ok(p.clone()) } else { p.reshape(&shape) };
+    if let Some(s) = scale {
+        y = y.mul(&broadcast(s)?.add_scalar(1.0)?)?;
+    }
+    if let Some(t) = shift {
+        y = y.add(&broadcast(t)?)?;
+    }
+    match act {
+        NormAct::None => Ok(y),
+        NormAct::Gelu => y.gelu(),
+        NormAct::Silu => y.silu(),
+    }
+}
+
+/// Parameter slots must follow the present inputs, including placeholders for frozen tensors.
+fn modulated_grads(
+    dx: Option<Tensor>,
+    du: Option<&Tensor>,
+    xh: Option<&Tensor>,
+    [w, b, scale, shift]: [Option<&Tensor>; 4],
+    [_, need_w, need_b, _, _]: [bool; 5],
+    [dscale, dshift]: [Option<Tensor>; 2],
+    dims: &[usize],
+) -> Result<SmallVec<[Option<Tensor>; 2]>> {
+    let mut out = smallvec::smallvec![dx];
+    if let Some(w) = w {
+        out.push(
+            need_w
+                .then(|| cast_dtype(du.unwrap().mul(xh.unwrap())?.sum(dims, false)?, w.dtype()))
+                .transpose()?,
+        );
+    }
+    if let Some(b) = b {
+        out.push(need_b.then(|| cast_dtype(du.unwrap().sum(dims, false)?, b.dtype())).transpose()?);
+    }
+    if scale.is_some() {
+        out.push(dscale);
+    }
+    if shift.is_some() {
+        out.push(dshift);
+    }
+    Ok(out)
+}
 
 fn check_norm_args(
     x: &Tensor,

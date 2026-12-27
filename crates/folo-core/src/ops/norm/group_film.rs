@@ -2,13 +2,10 @@
 
 use smallvec::SmallVec;
 
-use super::{check_group_norm_base, empty_or_unused_norm_grads, gn_dx_from_du, wrap_norm_grads};
+use super::{Modulation, check_group_norm_base, empty_or_unused_norm_grads, gn_dx_from_du, modulated_norm};
 use crate::backend::{NormAct, UnaryOp};
-use crate::ops::{
-    cast_dtype, check_bwd_grad_f16, check_f16_or_same, opt_unsupported_f16, push_opt, to_f32_detached,
-    with_views_dyn, with_views_of,
-};
-use crate::{DType, Error, Result, Shape, Tensor};
+use crate::ops::{cast_dtype, check_f16_or_same, to_f32_detached, with_views_of};
+use crate::{Error, Result, Shape, Tensor};
 
 fn check_film_arg(x: &Tensor, param: &Tensor, n: usize, c: usize, op: &'static str) -> Result<()> {
     check_f16_or_same(x, param, op)?;
@@ -72,155 +69,13 @@ impl Tensor {
         {
             return Ok(y);
         }
-        let b = self.backend()?;
-        let mut ts: SmallVec<[&Tensor; 5]> = smallvec::smallvec![self];
-        let (wi, bi, fsi, fbi) = (
-            push_opt(&mut ts, weight),
-            push_opt(&mut ts, bias),
-            push_opt(&mut ts, film_scale),
-            push_opt(&mut ts, film_shift),
-        );
-        let fused = opt_unsupported_f16(
-            self.dtype() == DType::F16,
-            with_views_dyn(&ts, |v| {
-                b.group_norm_film_act(
-                    v[0],
-                    num_groups,
-                    wi.map(|i| v[i]),
-                    bi.map(|i| v[i]),
-                    fsi.map(|i| v[i]),
-                    fbi.map(|i| v[i]),
-                    eps,
-                    act,
-                )
-            }),
-        )?;
-        let Some((ys, ss)) = fused else {
-            return group_norm_film_act_composite(
-                self, num_groups, weight, bias, film_scale, film_shift, eps, act,
-            );
-        };
-        let out = Tensor::wrap(ys, self.shape().clone(), op)?;
-        if !Tensor::needs_track(&ts) {
-            return Ok(out);
-        }
-        let stats = Tensor::wrap(ss, Shape::new(&[n * num_groups, 3]), op)?;
-        let saved: SmallVec<[_; 1]> = smallvec::smallvec![stats.saved_cell()];
-        let (x_inp, x) = (self.clone(), self.detach());
-        let (w_inp, b_inp, fs_inp, fb_inp) =
-            (weight.cloned(), bias.cloned(), film_scale.cloned(), film_shift.cloned());
-        Ok(out.track_saved_cells(op, &ts, saved, move |g| {
-            let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
-            let need = [
-                x_inp.requires_grad(),
-                w_inp.as_ref().is_some_and(Tensor::requires_grad),
-                b_inp.as_ref().is_some_and(Tensor::requires_grad),
-                fs_inp.as_ref().is_some_and(Tensor::requires_grad),
-                fb_inp.as_ref().is_some_and(Tensor::requires_grad),
-            ];
-            let res = if f32_on_f16 {
-                None
-            } else {
-                let b = x.backend()?;
-                let mut bts: SmallVec<[&Tensor; 7]> = smallvec::smallvec![&x, g, &stats];
-                let (wi, bi, fsi, fbi) = (
-                    push_opt(&mut bts, w_inp.as_ref()),
-                    push_opt(&mut bts, b_inp.as_ref()),
-                    push_opt(&mut bts, fs_inp.as_ref()),
-                    push_opt(&mut bts, fb_inp.as_ref()),
-                );
-                opt_unsupported_f16(
-                    x.dtype() == DType::F16,
-                    with_views_dyn(&bts, |v| {
-                        b.group_norm_film_act_backward(
-                            v[0],
-                            v[1],
-                            num_groups,
-                            wi.map(|i| v[i]),
-                            bi.map(|i| v[i]),
-                            fsi.map(|i| v[i]),
-                            fbi.map(|i| v[i]),
-                            v[2],
-                            act,
-                            need,
-                        )
-                    }),
-                )?
-            };
-            let Some([dxs, dws, dbs, dfss, dfbs]) = res else {
-                return group_norm_film_act_backward_composite(
-                    &x,
-                    g,
-                    num_groups,
-                    w_inp.as_ref(),
-                    b_inp.as_ref(),
-                    fs_inp.as_ref(),
-                    fb_inp.as_ref(),
-                    &stats,
-                    act,
-                    need,
-                );
-            };
-            wrap_norm_grads(
-                dxs,
-                x.shape(),
-                [
-                    (w_inp.as_ref(), dws),
-                    (b_inp.as_ref(), dbs),
-                    (fs_inp.as_ref(), dfss),
-                    (fb_inp.as_ref(), dfbs),
-                ],
-                op,
-            )
-        }))
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn group_norm_film_act_composite(
-    x: &Tensor,
-    num_groups: usize,
-    weight: Option<&Tensor>,
-    bias: Option<&Tensor>,
-    film_scale: Option<&Tensor>,
-    film_shift: Option<&Tensor>,
-    eps: f32,
-    act: NormAct,
-) -> Result<Tensor> {
-    if x.dtype() == DType::F16 {
-        let (x32, w32, b32, fs32, fb32) = (
-            x.to_dtype(DType::F32)?,
-            weight.map(|t| t.to_dtype(DType::F32)).transpose()?,
-            bias.map(|t| t.to_dtype(DType::F32)).transpose()?,
-            film_scale.map(|t| t.to_dtype(DType::F32)).transpose()?,
-            film_shift.map(|t| t.to_dtype(DType::F32)).transpose()?,
-        );
-        return group_norm_film_act_composite(
-            &x32,
-            num_groups,
-            w32.as_ref(),
-            b32.as_ref(),
-            fs32.as_ref(),
-            fb32.as_ref(),
+        modulated_norm(
+            self,
+            [weight, bias, film_scale, film_shift],
             eps,
-            act,
-        )?
-        .to_dtype(DType::F16);
-    }
-    let (n, c, _, _) = x.dims4()?;
-    let mut y = x.group_norm(num_groups, weight, bias, eps)?;
-    if let Some(fs) = film_scale {
-        let s = if fs.rank() == 2 { fs.reshape([n, c, 1, 1])? } else { fs.clone() };
-        y = y.mul(&s.add_scalar(1.0)?)?;
-    }
-    if let Some(fb) = film_shift {
-        let t = if fb.rank() == 2 { fb.reshape([n, c, 1, 1])? } else { fb.clone() };
-        y = y.add(&t)?;
-    }
-    match act {
-        NormAct::None => Ok(y),
-        NormAct::Gelu => y.gelu(),
-        NormAct::Silu => y.silu(),
+            Modulation::Film { batch: n, groups: num_groups, act },
+            op,
+        )
     }
 }
 
@@ -325,32 +180,6 @@ pub(super) fn group_norm_film_act_backward_composite(
                 cast_dtype(dx32, x.dtype())
             })
             .transpose()?;
-        let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![dx];
-        if let Some(wt) = w {
-            out.push(
-                need_w
-                    .then(|| {
-                        cast_dtype(
-                            du.as_ref().unwrap().mul(xh.as_ref().unwrap())?.sum([0, 2, 3], false)?,
-                            wt.dtype(),
-                        )
-                    })
-                    .transpose()?,
-            );
-        }
-        if let Some(bt) = b {
-            out.push(
-                need_b
-                    .then(|| cast_dtype(du.as_ref().unwrap().sum([0, 2, 3], false)?, bt.dtype()))
-                    .transpose()?,
-            );
-        }
-        if fs.is_some() {
-            out.push(dfs);
-        }
-        if fb.is_some() {
-            out.push(dfb);
-        }
-        Ok(out)
+        super::modulated_grads(dx, du.as_ref(), xh.as_ref(), [w, b, fs, fb], need, [dfs, dfb], &[0, 2, 3])
     })
 }
