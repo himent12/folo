@@ -20,7 +20,9 @@ use crate::screens::overview::kit::*;
 use crate::screens::page_header;
 use crate::theme::{Theme, space, theme};
 use crate::ui::*;
-use crate::world::WorldTab;
+use crate::world::{WORLD_SOLVERS, WorldTab};
+
+pub(crate) const WORLD_SOLVER_LABELS: [&str; WORLD_SOLVERS.len()] = ["Euler", "Midpoint", "Heun", "UniPC-2"];
 
 /// Resolve the live form on interaction and keep its index within the backing options.
 fn form_index<T: 'static>(

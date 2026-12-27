@@ -130,7 +130,15 @@ impl FoloApp {
         let body: AnyElement = match self.world.run_metrics.get(&run_id) {
             None | Some(Load::Idle | Load::Loading) => loading_rows(t, "world-rm-load", 2).into_any_element(),
             Some(Load::Failed(e)) => {
-                div().p(px(space::S_4)).child(sm(t.danger_text, e.message.clone())).into_any_element()
+                let retry_id = run_id.clone();
+                let msg = e.message.clone();
+                let retry = self.kit(window, cx).retry("world-rm-retry", move |this, _, cx| {
+                    this.retry_world_run_metrics(&retry_id, cx);
+                });
+                hwrap(space::S_2)
+                    .p(px(space::S_4))
+                    .pair(sm(t.danger_text, msg).wrap(), retry)
+                    .into_any_element()
             }
             Some(Load::Ready(m)) => match m.epochs.last() {
                 None => div()
@@ -173,7 +181,31 @@ impl FoloApp {
             },
         };
 
-        Some(panel_col(t).pair(header, meta_strip).children(cloud_strip).child(body).into_any_element())
+        let stale = self.world.metrics_stale.contains(&run_id).then(|| {
+            let pending = self.world.metrics_polling.contains(&run_id);
+            let retry = (!pending).then(|| {
+                self.kit(window, cx).retry("world-rm-retry", move |this, _, cx| {
+                    this.retry_world_run_metrics(&run_id, cx);
+                })
+            });
+            let message = if pending {
+                "Refreshing diagnostics…"
+            } else {
+                "Couldn’t refresh diagnostics. Showing the last available metrics."
+            };
+            hwrap(space::S_2)
+                .pad_xy(space::S_4, space::S_2)
+                .child(sm(if pending { t.text_secondary } else { t.danger_text }, message).wrap())
+                .children(retry)
+        });
+        Some(
+            panel_col(t)
+                .pair(header, meta_strip)
+                .children(cloud_strip)
+                .children(stale)
+                .child(body)
+                .into_any_element(),
+        )
     }
 
     fn world_run_diagnostic_charts(

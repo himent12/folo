@@ -25,32 +25,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn ensure_world_cached<T: Send + 'static>(
-        &mut self,
-        id: &str,
-        map: fn(&mut super::WorldState) -> &mut std::collections::HashMap<String, Load<T>>,
-        call: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.world_on() || self.hold_loading {
-            return;
-        }
-        if !map(&mut self.world).get(id).is_none_or(|l| l.needs_fetch()) {
-            return;
-        }
-        let (req_id, key, epoch) = (id.to_string(), id.to_string(), self.world.epoch);
-        map(&mut self.world).insert(req_id.clone(), Load::Loading);
-        self.fetch(
-            cx,
-            move |api| call(api, &req_id),
-            move |this, r, _| {
-                if this.world.epoch == epoch {
-                    map(&mut this.world).insert(key, r.into());
-                }
-            },
-        );
-    }
-
     pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.world.form_seq += 1;
         let name = text_input("arena-synth", "arena-custom", cx);
@@ -189,8 +163,80 @@ impl FoloApp {
         cx.notify();
     }
 
+    pub(super) fn fetch_world_run_metrics(&mut self, run_id: &str, in_place: bool, cx: &mut Context<Self>) {
+        let ticket = self.world.bump_metrics_ticket(run_id);
+        self.world.metrics_refresh_queued.remove(run_id);
+        if in_place {
+            self.world.metrics_polling.insert(run_id.to_string());
+        } else {
+            self.world.metrics_polling.remove(run_id);
+            self.world.metrics_stale.remove(run_id);
+            self.world.run_metrics.insert(run_id.to_string(), Load::Loading);
+        }
+        let (req_id, key, epoch) = (run_id.to_string(), run_id.to_string(), self.world.epoch);
+        self.fetch(
+            cx,
+            move |api| api.world_run_metrics(&req_id),
+            move |this, r, cx| {
+                if this.world.epoch != epoch || !this.world.metrics_ticket_matches(&key, ticket) {
+                    return;
+                }
+                if in_place {
+                    this.world.metrics_polling.remove(&key);
+                }
+                let follow_up = this.world.metrics_refresh_queued.remove(&key);
+                match r {
+                    Ok(m) => {
+                        this.world.metrics_stale.remove(&key);
+                        this.world.run_metrics.insert(key.clone(), Load::Ready(m));
+                    }
+                    Err(e)
+                        if !in_place || !matches!(this.world.run_metrics.get(&key), Some(Load::Ready(_))) =>
+                    {
+                        this.world.run_metrics.insert(key.clone(), Load::Failed(e));
+                    }
+                    Err(_) => {
+                        this.world.metrics_stale.insert(key.clone());
+                    }
+                }
+                if follow_up
+                    && this.world.runs.ready().is_some_and(|l| l.runs.iter().any(|run| run.id == key))
+                {
+                    this.refresh_world_run_metrics(&key, cx);
+                }
+            },
+        );
+    }
+
     pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        self.ensure_world_cached(run_id, |w| &mut w.run_metrics, |api, id| api.world_run_metrics(id), cx);
+        if !self.world_on() || self.hold_loading {
+            return;
+        }
+        if !self.world.run_metrics.get(run_id).is_none_or(Load::needs_fetch) {
+            return;
+        }
+        self.fetch_world_run_metrics(run_id, false, cx);
+    }
+
+    /// Retry diagnostics, retaining the last good snapshot during an in-place refresh.
+    pub fn retry_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading {
+            return;
+        }
+        if !self.world.runs.ready().is_some_and(|l| l.runs.iter().any(|r| r.id == run_id)) {
+            return;
+        }
+        match self.world.run_metrics.get(run_id) {
+            Some(Load::Failed(_)) => self.fetch_world_run_metrics(run_id, false, cx),
+            Some(Load::Ready(_))
+                if self.world.metrics_stale.contains(run_id)
+                    && !self.world.metrics_polling.contains(run_id) =>
+            {
+                self.fetch_world_run_metrics(run_id, true, cx);
+            }
+            _ => return,
+        }
+        cx.notify();
     }
 
     pub fn world_open_new_run_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -416,9 +462,16 @@ impl FoloApp {
                             this.world.new_run_form = None;
                         }
                         let (id, name) = (run.id.clone(), run.name.clone());
+                        this.world.runs_refresh_queued = this.world.runs_polling;
                         if let Some(list) = this.world.runs.ready_mut() {
                             list.runs.retain(|x| x.id != run.id);
                             list.runs.insert(0, run);
+                        } else {
+                            // Datasets can be ready before the first run list. Keep the
+                            // acknowledged run visible while the full list catches up.
+                            this.world.runs = Load::Ready(WorldRunList { runs: vec![run] });
+                            this.world.runs_stale = true;
+                            this.refresh_world_runs(cx);
                         }
                         this.world.selected_run_id = Some(id.clone());
                         this.ensure_world_run_metrics(&id, cx);
@@ -443,6 +496,7 @@ impl FoloApp {
             |w| &mut w.busy_runs,
             move |api| api.world_stop_run(&req_id),
             |this, updated, cx| {
+                this.world.runs_refresh_queued = this.world.runs_polling;
                 let (name, terminal, uid) =
                     (updated.name.clone(), !updated.status.is_active(), updated.id.clone());
                 if let Some(slot) =
@@ -451,7 +505,9 @@ impl FoloApp {
                     *slot = updated;
                 }
                 if terminal {
-                    if this.world.selected_run_id.as_deref() == Some(uid.as_str()) {
+                    if this.world.selected_run_id.as_deref() == Some(uid.as_str())
+                        || this.world.run_metrics.contains_key(&uid)
+                    {
                         this.refresh_world_run_metrics(&uid, cx);
                     }
                     this.refresh_world_models(cx);
@@ -469,10 +525,15 @@ impl FoloApp {
             |w| &mut w.busy_runs,
             move |api| api.world_delete_run(&req_id),
             move |this, (), cx| {
+                this.world.runs_refresh_queued = this.world.runs_polling;
                 if let Some(list) = this.world.runs.ready_mut() {
                     list.runs.retain(|r| r.id != id);
                 }
                 this.world.run_metrics.remove(&id);
+                this.world.metrics_ticket.remove(&id);
+                this.world.metrics_polling.remove(&id);
+                this.world.metrics_stale.remove(&id);
+                this.world.metrics_refresh_queued.remove(&id);
                 if this.world.active_run_source.as_ref().is_some_and(|(rid, _)| rid == &id) {
                     this.world.active_run_source = None;
                     this.world_invalidate_session(cx);

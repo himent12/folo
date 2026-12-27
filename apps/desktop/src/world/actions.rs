@@ -301,8 +301,20 @@ impl FoloApp {
         {
             self.ensure_world_episodes(&id, cx);
         }
-        self.world.run_metrics.retain(|_, l| !l.error().is_some_and(unreachable));
+        self.world.run_metrics.retain(|id, l| {
+            let drop = l.error().is_some_and(unreachable);
+            if drop {
+                self.world.metrics_stale.remove(id);
+            }
+            !drop
+        });
         self.world.eval_reports.retain(|_, l| !l.error().is_some_and(unreachable));
+        if self.route == Route::World
+            && let Some(id) = self.world.selected_run_id.clone()
+            && self.world.runs.ready().is_some_and(|list| list.runs.iter().any(|r| r.id == id))
+        {
+            self.ensure_world_run_metrics(&id, cx);
+        }
     }
 
     pub fn after_world_navigate(&mut self) {
@@ -342,22 +354,13 @@ impl FoloApp {
             },
             cx,
         );
-        self.world_fetch_if_needed(
-            |w| &mut w.runs,
-            Backend::world_runs,
-            |t, r, cx| {
-                if let Ok(l) = &r
-                    && t.world.selected_run_id.is_none()
-                {
-                    t.world.selected_run_id = l.runs.first().map(|r| r.id.clone());
-                }
-                t.world.runs = r.into();
-                if let Some(id) = t.world.selected_run_id.clone() {
-                    t.ensure_world_run_metrics(&id, cx);
-                }
-            },
-            cx,
-        );
+        if self.world.runs.needs_fetch() {
+            self.refresh_world_runs(cx);
+        } else if let Some(id) = self.world.selected_run_id.clone()
+            && self.world.runs.ready().is_some_and(|list| list.runs.iter().any(|r| r.id == id))
+        {
+            self.ensure_world_run_metrics(&id, cx);
+        }
         self.world_fetch_if_needed(
             |w| &mut w.models,
             Backend::world_models,
@@ -386,11 +389,19 @@ impl FoloApp {
     /// Polls `world_runs` in place while any run is active; refreshes metrics for active or newly
     /// finished runs and refreshes `world.models` when any run transitions to a terminal state.
     pub fn poll_world_active_runs(&mut self, cx: &mut Context<Self>) {
+        if self.world.has_active_run() {
+            self.refresh_world_runs(cx);
+        }
+    }
+
+    /// Refresh the run list without discarding usable rows while the request is pending.
+    pub(crate) fn refresh_world_runs(&mut self, cx: &mut Context<Self>) {
         if !self.world_on() || self.hold_loading || self.world.runs_polling {
             return;
         }
-        if !self.world.has_active_run() {
-            return;
+        let initial = self.world.runs.ready().is_none();
+        if initial {
+            self.world.runs = Load::Loading;
         }
         self.world.runs_polling = true;
         let epoch = self.world.epoch;
@@ -402,8 +413,22 @@ impl FoloApp {
                     return;
                 }
                 this.world.runs_polling = false;
-                let Ok(next_list) = r else {
+                // A list captured before a create, stop or deletion can undo that action.
+                // Read again even when the last active run has just finished.
+                if std::mem::take(&mut this.world.runs_refresh_queued) {
+                    this.refresh_world_runs(cx);
                     return;
+                }
+                let next_list = match r {
+                    Ok(list) => list,
+                    Err(e) => {
+                        if initial {
+                            this.world.runs = Load::Failed(e);
+                        } else {
+                            this.world.runs_stale = true;
+                        }
+                        return;
+                    }
                 };
                 let prev_active: HashSet<String> = this
                     .world
@@ -417,20 +442,39 @@ impl FoloApp {
                     .filter(|r| prev_active.contains(&r.id) && !r.status.is_active())
                     .map(|r| r.id.clone())
                     .collect();
+                let lost_selection = this
+                    .world
+                    .selected_run_id
+                    .as_ref()
+                    .is_none_or(|id| !next_list.runs.iter().any(|r| &r.id == id));
+                if lost_selection {
+                    this.world.selected_run_id = next_list.runs.first().map(|r| r.id.clone());
+                }
+                this.world.runs_stale = false;
                 this.world.runs = Load::Ready(next_list);
                 if !newly_terminal.is_empty() {
                     this.refresh_world_models(cx);
                 }
-                if let Some(sel_id) = this.world.selected_run_id.clone() {
-                    let sel_finished = newly_terminal.iter().any(|id| id == &sel_id);
-                    let sel_active = this
+                // An unselected run can still have an older cached or in-flight snapshot.
+                for id in newly_terminal {
+                    if this.world.run_metrics.contains_key(&id)
+                        || this.world.selected_run_id.as_deref() == Some(id.as_str())
+                    {
+                        this.refresh_world_run_metrics(&id, cx);
+                    }
+                }
+                if let Some(id) = this.world.selected_run_id.clone() {
+                    if initial {
+                        this.ensure_world_run_metrics(&id, cx);
+                    } else if this
                         .world
                         .runs
                         .ready()
-                        .and_then(|l| l.runs.iter().find(|r| r.id == sel_id))
-                        .is_some_and(|r| r.status.is_active());
-                    if sel_finished || sel_active {
-                        this.refresh_world_run_metrics(&sel_id, cx);
+                        .is_some_and(|list| list.runs.iter().any(|r| r.id == id && r.status.is_active()))
+                    {
+                        this.refresh_world_run_metrics(&id, cx);
+                    } else if lost_selection && !this.world.metrics_polling.contains(&id) {
+                        this.ensure_world_run_metrics(&id, cx);
                     }
                 }
             },
@@ -438,32 +482,19 @@ impl FoloApp {
     }
 
     /// Refreshes `world_run_metrics` for `run_id` in place without flashing a loading skeleton.
-    pub(super) fn refresh_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if !self.world_on() || self.hold_loading || !self.world.metrics_polling.insert(run_id.to_string()) {
+    pub(crate) fn refresh_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self.world_on() || self.hold_loading {
             return;
         }
-        let id = run_id.to_string();
-        let key = id.clone();
-        let epoch = self.world.epoch;
-        self.fetch(
-            cx,
-            move |api| api.world_run_metrics(&id),
-            move |this, r, _| {
-                if this.world.epoch != epoch {
-                    return;
-                }
-                this.world.metrics_polling.remove(&key);
-                match r {
-                    Ok(m) => {
-                        this.world.run_metrics.insert(key, Load::Ready(m));
-                    }
-                    Err(e) if !matches!(this.world.run_metrics.get(&key), Some(Load::Ready(_))) => {
-                        this.world.run_metrics.insert(key, Load::Failed(e));
-                    }
-                    Err(_) => {}
-                }
-            },
-        );
+        if matches!(self.world.run_metrics.get(run_id), Some(Load::Loading))
+            || self.world.metrics_polling.contains(run_id)
+        {
+            // A completion can arrive during either an initial read or a background refresh.
+            // Coalesce the requests, since no later poll is guaranteed for a finished run.
+            self.world.metrics_refresh_queued.insert(run_id.to_string());
+            return;
+        }
+        self.fetch_world_run_metrics(run_id, true, cx);
     }
 
     /// Refreshes `world.models` in place so newly trained checkpoints appear in Models & Playground.

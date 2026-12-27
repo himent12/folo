@@ -30,11 +30,16 @@ pub(super) struct WorldSpyBackend {
     pub(super) deleted_sessions: Mutex<Vec<String>>,
     pub(super) fail_next_create: AtomicBool,
     pub(super) fail_next_frame: AtomicBool,
+    pub(super) fail_next_run_metrics: AtomicBool,
+    pub(super) fail_next_run_metrics_unreachable: AtomicBool,
+    pub(super) fail_next_runs: AtomicBool,
     pub(super) episode_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) frame_requests: Mutex<Vec<(String, u32)>>,
     pub(super) fail_next_episode_frame: AtomicBool,
     pub(super) create_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) rollout_gate: Mutex<Option<Arc<CallGate>>>,
+    pub(super) metrics_gate: Mutex<Option<Arc<CallGate>>>,
+    pub(super) runs_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) runs_override: Mutex<Option<WorldRunList>>,
     pub(super) models_override: Mutex<Option<WorldModelList>>,
     pub(super) metrics_override: Mutex<Option<WorldRunMetrics>>,
@@ -54,11 +59,16 @@ impl WorldSpyBackend {
             deleted_sessions: Default::default(),
             fail_next_create: Default::default(),
             fail_next_frame: Default::default(),
+            fail_next_run_metrics: Default::default(),
+            fail_next_run_metrics_unreachable: Default::default(),
+            fail_next_runs: Default::default(),
             episode_gate: Default::default(),
             frame_requests: Default::default(),
             fail_next_episode_frame: Default::default(),
             create_gate: Default::default(),
             rollout_gate: Default::default(),
+            metrics_gate: Default::default(),
+            runs_gate: Default::default(),
             runs_override: Default::default(),
             models_override: Default::default(),
             metrics_override: Default::default(),
@@ -150,10 +160,12 @@ impl Backend for WorldSpyBackend {
     }
     fn world_runs(&self) -> ApiResult<WorldRunList> {
         self.runs_poll_count.fetch_add(1, Ordering::SeqCst);
-        if let Some(ov) = self.runs_override.lock().unwrap().clone() {
-            return Ok(ov);
+        if self.fail_next_runs.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("internal", "Run list temporarily unavailable"));
         }
-        self.inner.world_runs()
+        let snapshot = self.runs_override.lock().unwrap().clone().map_or_else(|| self.inner.world_runs(), Ok);
+        CallGate::pause_slot(&self.runs_gate);
+        snapshot
     }
     fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {
         self.created_runs.lock().unwrap().push(req.clone());
@@ -161,8 +173,15 @@ impl Backend for WorldSpyBackend {
     }
     fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
         self.metrics_poll_count.fetch_add(1, Ordering::SeqCst);
-        if let Some(ov) = self.metrics_override.lock().unwrap().clone() {
+        CallGate::pause_slot(&self.metrics_gate);
+        if let Some(ov) = self.metrics_override.lock().unwrap().take() {
             return Ok(ov);
+        }
+        if self.fail_next_run_metrics_unreachable.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("server_unreachable", "Could not reach folo serve"));
+        }
+        if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
         }
         self.inner.world_run_metrics(id)
     }
