@@ -131,7 +131,6 @@ impl FoloApp {
         let vis = if accessible {
             0..total_rows
         } else {
-            let scroll_y = f32::from(-self.pc_scroll.offset().y).max(0.0);
             let measured_h = f32::from(self.pc_scroll.bounds().size.height);
             let viewport_h = if measured_h > 0.0 {
                 measured_h
@@ -140,10 +139,14 @@ impl FoloApp {
             } else {
                 320.0
             };
+            let max_scroll = (total_rows as f32 * ROW + SCROLL_PAD * 2.0 - viewport_h).max(0.0);
+            let scroll_y = f32::from(-self.pc_scroll.offset().y).clamp(0.0, max_scroll);
             visible_row_range(total_rows, scroll_y, viewport_h)
         };
         let focused_pos =
             focused_class.and_then(|fc| order.iter().position(|&idx| ev.per_class[idx].class == fc));
+        let hovered_pos =
+            self.pr_focus.and_then(|hc| order.iter().position(|&idx| ev.per_class[idx].class == hc));
         let num_w = if m.classes.len() <= 9 { 10. } else { 24. };
 
         let build_row = |c: &ClassMetrics, app: &Self, cx: &mut Context<Self>| -> AnyElement {
@@ -220,13 +223,16 @@ impl FoloApp {
                 .into_any_element()
         };
 
-        // Tab follows paint order. Keep both entry points and the neighbours of the
-        // focused row mounted, even if a pointer scroll left that row off screen.
+        // Tab follows paint order. Keep both entry points, the neighbours of the focused row,
+        // and any hovered row mounted so off-screen hover-out still clears `pr_focus`.
         let focus = focused_pos.map_or(0..0, |p| p.saturating_sub(1)..(p + 2).min(total_rows));
-        let mut children = Vec::with_capacity(vis.len() + 8);
-        let (first, second) = if focus.start < vis.start { (focus, vis) } else { (vis, focus) };
+        let hover = hovered_pos.map_or(0..0, |p| p..p + 1);
+        let mut ranges =
+            [0..total_rows.min(1), vis.clone(), focus, hover, total_rows.saturating_sub(1)..total_rows];
+        ranges.sort_by_key(|r| r.start);
+        let mut children = Vec::with_capacity(vis.len() + 10);
         let mut next = 0;
-        for range in [0..total_rows.min(1), first, second, total_rows.saturating_sub(1)..total_rows] {
+        for range in ranges {
             if range.end <= next {
                 continue;
             }
@@ -237,6 +243,27 @@ impl FoloApp {
             }
             next = range.end;
         }
+        // If layout changes the scrollport height or clamps the scroll offset after `vis` was
+        // chosen, schedule one follow-up draw so newly exposed rows never stay blank spacers.
+        let sync_viewport = (!accessible && total_rows > 0).then(|| {
+            let scroll = self.pc_scroll.clone();
+            let built = vis;
+            folo_ui::canvas(
+                move |_, window, _| {
+                    let post_h = f32::from(scroll.bounds().size.height);
+                    if post_h > 0.0 {
+                        let post_y = f32::from(-scroll.offset().y).max(0.0);
+                        let needed = visible_row_range(total_rows, post_y, post_h);
+                        if needed.start < built.start || needed.end > built.end {
+                            window.on_next_frame(|w, _| w.refresh());
+                        }
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .h(px(0.))
+            .flex_none()
+        });
 
         let row_focused = self.kb && focused_class.is_some_and(|fc| ev.pr.iter().any(|c| c.class == fc));
         if row_focused {
@@ -260,7 +287,8 @@ impl FoloApp {
             .track_scroll(&self.pc_scroll)
             .when(beside, |d| d.flex_1().flex_basis(px(0.)).min_h(px(0.)))
             .when(!beside, |d| d.max_h(px(320.)))
-            .children(children);
+            .children(children)
+            .children(sync_viewport);
         div()
             .flex_1()
             .min_h(px(0.))
@@ -327,6 +355,51 @@ mod tests {
         // Sorting still updates the table cleanly without dropping focus state.
         h.activate_settle("pc-sort-map50");
         assert_eq!(h.read(|t| t.class_table_sort), Some(("map50", true)));
+    }
+
+    #[test]
+    fn scrolled_away_hovered_row_clears_pr_focus_and_viewport_growth_mounts_rows() {
+        let mut h = AppHarness::settled_at(1280., 800.);
+        let spec = crate::scenario::Spec::parse("model+many-classes");
+        h.drive_settle(|this, w, cx| {
+            crate::scenario::apply(this, &spec, w, cx);
+            cx.notify();
+        });
+
+        // Scroll the page so the per-class table sits squarely inside the 800px window.
+        h.drive_settle(|this, _, cx| {
+            let y = f32::from(this.pc_scroll.bounds().origin.y);
+            if y > 240. {
+                this.page_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(-(y - 240.))));
+                cx.notify();
+            }
+        });
+        // Hover row 1, then scroll far below it so it leaves the visible range.
+        let b = h.read(|t| t.pc_scroll.bounds());
+        let (x, y1) = (f32::from(b.center().x), f32::from(b.origin.y) + SCROLL_PAD + ROW * 1.5);
+        h.hover(x, y1);
+        assert_eq!(h.read(|t| t.pr_focus), Some(1));
+        h.drive_settle(|this, _, cx| {
+            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(-1500.)));
+            cx.notify();
+        });
+        assert!(h.is_mounted("pc-row-1"), "hovered row stays mounted until hover ends");
+        // Moving the pointer outside the table clears `pr_focus`.
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| t.pr_focus), None);
+
+        // Growing the window height exposes more rows without leaving blank spacers.
+        h.drive_settle(|this, _, cx| {
+            this.pc_scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(0.)));
+            cx.notify();
+        });
+        h.resize(1280., 1200.);
+        h.settle();
+        let vp_h = h.read(|t| f32::from(t.pc_scroll.bounds().size.height));
+        let want = visible_row_range(80, 0.0, vp_h);
+        for idx in want {
+            assert!(h.is_mounted(&format!("pc-row-{idx}")), "expected pc-row-{idx} mounted after resize");
+        }
     }
 
     #[test]
