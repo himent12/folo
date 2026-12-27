@@ -8,9 +8,7 @@ use crate::module::Forward;
 use crate::{Error, Result};
 
 fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Result<Linear> {
-    if cond_dim == 0 || dim == 0 {
-        return Err(Error::Invalid(format!("{op}: cond_dim ({cond_dim}) and dim ({dim}) must be > 0")));
-    }
+    invalid_if!(cond_dim == 0 || dim == 0, "{op}: cond_dim ({cond_dim}) and dim ({dim}) must be > 0");
     let out_f =
         dim.checked_mul(mult).ok_or_else(|| Error::Invalid(format!("{op}: {mult} * dim overflow")))?;
     Linear::zeros(cond_dim, out_f, true)
@@ -18,12 +16,11 @@ fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Resul
 
 fn validate_cond_linear(op: &str, proj: &Linear, mult: usize) -> Result<usize> {
     let (out_f, in_f) = proj.weight.dims2()?;
-    if in_f == 0 || out_f == 0 || !out_f.is_multiple_of(mult) {
-        return Err(Error::Invalid(format!(
-            "{op}: proj weight {:?} must have positive dims and out_features divisible by {mult}",
-            proj.weight.dims()
-        )));
-    }
+    invalid_if!(
+        in_f == 0 || out_f == 0 || !out_f.is_multiple_of(mult),
+        "{op}: proj weight {:?} must have positive dims and out_features divisible by {mult}",
+        proj.weight.dims()
+    );
     Ok(out_f / mult)
 }
 
@@ -31,9 +28,7 @@ fn check_cond_2d(op: &str, cond: &Tensor, expected: usize) -> Result<usize> {
     let (b, cd) = cond
         .dims2()
         .map_err(|_| Error::Invalid(format!("{op}: cond must be [B, cond_dim], got {:?}", cond.dims())))?;
-    if cd != expected {
-        return Err(Error::Invalid(format!("{op}: cond has dim {cd}, expected {expected}")));
-    }
+    invalid_if!(cd != expected, "{op}: cond has dim {cd}, expected {expected}");
     Ok(b)
 }
 
@@ -94,16 +89,9 @@ impl FiLM {
         shape: impl Into<Shape>,
         cond: &Tensor,
     ) -> Result<Tensor> {
-        if c != self.channels {
-            return Err(Error::Invalid(format!("{op}: input has {c} channels, expected {}", self.channels)));
-        }
+        invalid_if!(c != self.channels, "{op}: input has {c} channels, expected {}", self.channels);
         let (scale, shift) = self.project(cond)?;
-        if scale.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "{op}: batch mismatch (input {b}, cond {})",
-                scale.dims()[0]
-            )));
-        }
+        invalid_if!(scale.dims()[0] != b, "{op}: batch mismatch (input {b}, cond {})", scale.dims()[0]);
         apply_affine(x, &scale, &shift, shape.into())
     }
 

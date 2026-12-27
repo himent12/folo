@@ -25,11 +25,10 @@ impl Embedding {
     /// Create a table of `num_embeddings` vectors of length `embedding_dim`, initialised from
     /// `N(0, 0.02²)` ([`EMBEDDING_INIT_STD`]).
     pub fn new(num_embeddings: usize, embedding_dim: usize, rng: &mut Rng) -> Result<Self> {
-        if num_embeddings == 0 || embedding_dim == 0 {
-            return Err(Error::Invalid(format!(
-                "Embedding: num_embeddings ({num_embeddings}) and embedding_dim ({embedding_dim}) must be > 0"
-            )));
-        }
+        invalid_if!(
+            num_embeddings == 0 || embedding_dim == 0,
+            "Embedding: num_embeddings ({num_embeddings}) and embedding_dim ({embedding_dim}) must be > 0"
+        );
         let weight = init::normal([num_embeddings, embedding_dim], EMBEDDING_INIT_STD, rng).requires_grad_();
         Ok(Self { weight })
     }
@@ -42,15 +41,12 @@ impl Embedding {
                 weight.dims()
             ))
         })?;
-        if v == 0 || d == 0 {
-            return Err(Error::Invalid(format!("Embedding: weight dims [{v}, {d}] must be non-zero")));
-        }
-        if !weight.dtype().is_float() {
-            return Err(Error::Invalid(format!(
-                "Embedding: weight must be floating-point, got {}",
-                weight.dtype()
-            )));
-        }
+        invalid_if!(v == 0 || d == 0, "Embedding: weight dims [{v}, {d}] must be non-zero");
+        invalid_if!(
+            !weight.dtype().is_float(),
+            "Embedding: weight must be floating-point, got {}",
+            weight.dtype()
+        );
         Ok(Self { weight })
     }
 
@@ -73,12 +69,11 @@ impl Module for Embedding {
 
 impl Forward for Embedding {
     fn forward(&self, indices: &Tensor) -> Result<Tensor> {
-        if !matches!(indices.dtype(), DType::I64 | DType::U32) {
-            return Err(Error::Invalid(format!(
-                "Embedding: indices must be I64 or U32, got {}",
-                indices.dtype()
-            )));
-        }
+        invalid_if!(
+            !matches!(indices.dtype(), DType::I64 | DType::U32),
+            "Embedding: indices must be I64 or U32, got {}",
+            indices.dtype()
+        );
         let mut out_shape = indices.dims().to_vec();
         out_shape.push(self.embedding_dim());
         let flat = indices.reshape([indices.numel()])?;
@@ -119,22 +114,20 @@ pub struct SinusoidalTimeEmbedding {
 impl SinusoidalTimeEmbedding {
     /// Sinusoidal embedding of even output dimension `dim >= 2` with `max_period = 10_000.0`.
     pub fn new(dim: usize) -> Result<Self> {
-        if dim < 2 || !dim.is_multiple_of(2) {
-            return Err(Error::Invalid(format!(
-                "SinusoidalTimeEmbedding: dim must be even and >= 2, got {dim}"
-            )));
-        }
+        invalid_if!(
+            dim < 2 || !dim.is_multiple_of(2),
+            "SinusoidalTimeEmbedding: dim must be even and >= 2, got {dim}"
+        );
         let freqs = build_sinusoidal_freqs(dim, DEFAULT_MAX_PERIOD)?;
         Ok(Self { freqs, dim, max_period: DEFAULT_MAX_PERIOD })
     }
 
     /// Set the maximum period (`max_period > 0` and finite), recomputing `freqs`.
     pub fn max_period(mut self, max_period: f32) -> Result<Self> {
-        if !max_period.is_finite() || max_period <= 0.0 {
-            return Err(Error::Invalid(format!(
-                "SinusoidalTimeEmbedding: max_period must be finite and > 0, got {max_period}"
-            )));
-        }
+        invalid_if!(
+            !max_period.is_finite() || max_period <= 0.0,
+            "SinusoidalTimeEmbedding: max_period must be finite and > 0, got {max_period}"
+        );
         let dev = self.freqs.device();
         let dt = self.freqs.dtype();
         let mut freqs = build_sinusoidal_freqs(self.dim, max_period)?;
@@ -168,12 +161,11 @@ impl Module for SinusoidalTimeEmbedding {
 
 impl Forward for SinusoidalTimeEmbedding {
     fn forward(&self, t: &Tensor) -> Result<Tensor> {
-        if !t.dtype().is_float() {
-            return Err(Error::Invalid(format!(
-                "SinusoidalTimeEmbedding: input must be floating-point, got {}",
-                t.dtype()
-            )));
-        }
+        invalid_if!(
+            !t.dtype().is_float(),
+            "SinusoidalTimeEmbedding: input must be floating-point, got {}",
+            t.dtype()
+        );
         let b = match t.dims() {
             [b] => *b,
             [b, 1] => *b,

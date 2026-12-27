@@ -13,42 +13,35 @@ pub const LAYER_NORM_EPS: f64 = 1e-5;
 pub const RMS_NORM_EPS: f64 = 1e-6;
 
 fn validate_eps(op: &str, eps: f64) -> Result<()> {
-    if !eps.is_finite() || eps < 0.0 || !(eps as f32).is_finite() {
-        return Err(Error::Invalid(format!("{op}: eps must be finite and >= 0, got {eps}")));
-    }
+    invalid_if!(
+        !eps.is_finite() || eps < 0.0 || !(eps as f32).is_finite(),
+        "{op}: eps must be finite and >= 0, got {eps}"
+    );
     Ok(())
 }
 
 fn validate_opt_1d(op: &str, name: &str, t: &Option<Tensor>, len: usize) -> Result<()> {
     if let Some(t) = t {
-        if !t.dtype().is_float() {
-            return Err(Error::Invalid(format!("{op}: {name} must be floating-point, got {}", t.dtype())));
-        }
-        if t.dims() != [len] {
-            return Err(Error::Invalid(format!("{op}: {name} shape {:?} does not match [{len}]", t.dims())));
-        }
+        invalid_if!(!t.dtype().is_float(), "{op}: {name} must be floating-point, got {}", t.dtype());
+        invalid_if!(t.dims() != [len], "{op}: {name} shape {:?} does not match [{len}]", t.dims());
     }
     Ok(())
 }
 
 fn validate_positive_dim(op: &str, dim: usize) -> Result<()> {
-    if dim == 0 {
-        return Err(Error::Invalid(format!("{op}: dim must be > 0")));
-    }
+    invalid_if!(dim == 0, "{op}: dim must be > 0");
     Ok(())
 }
 
 fn validate_group_dims(num_groups: usize, num_channels: usize) -> Result<()> {
-    if num_groups == 0 || num_channels == 0 {
-        return Err(Error::Invalid(format!(
-            "GroupNorm: num_groups ({num_groups}) and num_channels ({num_channels}) must be > 0"
-        )));
-    }
-    if !num_channels.is_multiple_of(num_groups) {
-        return Err(Error::Invalid(format!(
-            "GroupNorm: num_channels ({num_channels}) must be divisible by num_groups ({num_groups})"
-        )));
-    }
+    invalid_if!(
+        num_groups == 0 || num_channels == 0,
+        "GroupNorm: num_groups ({num_groups}) and num_channels ({num_channels}) must be > 0"
+    );
+    invalid_if!(
+        !num_channels.is_multiple_of(num_groups),
+        "GroupNorm: num_channels ({num_channels}) must be divisible by num_groups ({num_groups})"
+    );
     Ok(())
 }
 
@@ -56,23 +49,14 @@ fn validate_nchw(x: &Tensor, num_channels: usize) -> Result<()> {
     let (_, c, _, _) = x
         .dims4()
         .map_err(|_| Error::Invalid(format!("GroupNorm: expected NCHW input, got {:?}", x.dims())))?;
-    if c != num_channels {
-        return Err(Error::Invalid(format!("GroupNorm: input has {c} channels, expected {num_channels}")));
-    }
+    invalid_if!(c != num_channels, "GroupNorm: input has {c} channels, expected {num_channels}");
     Ok(())
 }
 
 fn validate_last_dim(op: &str, x: &Tensor, dim: usize, min_rank: usize) -> Result<()> {
-    if x.rank() < min_rank {
-        return Err(Error::Invalid(format!("{op}: expected rank >= {min_rank} input, got {:?}", x.dims())));
-    }
+    invalid_if!(x.rank() < min_rank, "{op}: expected rank >= {min_rank} input, got {:?}", x.dims());
     let last = *x.dims().last().expect("rank >= min_rank >= 1");
-    if last != dim {
-        return Err(Error::Invalid(format!(
-            "{op}: input {:?} has last dim {last}, expected {dim}",
-            x.dims()
-        )));
-    }
+    invalid_if!(last != dim, "{op}: input {:?} has last dim {last}, expected {dim}", x.dims());
     Ok(())
 }
 

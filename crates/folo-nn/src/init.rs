@@ -35,17 +35,13 @@ pub fn leaky_relu_gain(a: f64) -> f64 {
 fn fan(shape: &Shape, mode: FanMode) -> Result<usize> {
     let (fi, fo) = fans(shape);
     let f = if mode == FanMode::FanIn { fi } else { fo };
-    if f == 0 {
-        return Err(Error::Invalid(format!("init: zero fan for shape {shape}")));
-    }
+    invalid_if!(f == 0, "init: zero fan for shape {shape}");
     Ok(f)
 }
 
 fn xavier_fan_sum(shape: &Shape) -> Result<f64> {
     let (fi, fo) = fans(shape);
-    if fi + fo == 0 {
-        return Err(Error::Invalid(format!("init: zero fans for shape {shape}")));
-    }
+    invalid_if!(fi + fo == 0, "init: zero fans for shape {shape}");
     Ok((fi + fo) as f64)
 }
 

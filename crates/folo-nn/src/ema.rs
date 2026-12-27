@@ -246,9 +246,10 @@ impl<M: Module> ModelEma<M> {
         tau: f64,
         power: Option<EmaPowerConfig>,
     ) -> Result<Self> {
-        if !(0.0..=1.0).contains(&decay) || !(tau.is_finite() && tau > 0.0) {
-            return Err(Error::Invalid(format!("ModelEma: invalid decay {decay} / tau {tau}")));
-        }
+        invalid_if!(
+            !(0.0..=1.0).contains(&decay) || !(tau.is_finite() && tau > 0.0),
+            "ModelEma: invalid decay {decay} / tau {tau}"
+        );
         let mut ema = ModelEma {
             module,
             cached: Vec::new(),
@@ -355,18 +356,14 @@ impl<M: Module> ModelEma<M> {
 
     /// Fold the current `source` weights into the average with schedule LR factor `lf`.
     pub fn update_with_lf(&mut self, source: &dyn Module, lf: f64) -> Result<()> {
-        if !lf.is_finite() {
-            return Err(Error::Invalid(format!("ModelEma: non-finite LR factor {lf}")));
-        }
+        invalid_if!(!lf.is_finite(), "ModelEma: non-finite LR factor {lf}");
         let d = self.decay_at_with_lf(self.updates + 1, lf);
         self.update_with_decay(source, d)
     }
 
     /// Fold the current `source` weights into the average with an explicit decay `d in [0, 1]`.
     pub fn update_with_decay(&mut self, source: &dyn Module, d: f64) -> Result<()> {
-        if !d.is_finite() || !(0.0..=1.0).contains(&d) {
-            return Err(Error::Invalid(format!("ModelEma: invalid decay {d}")));
-        }
+        invalid_if!(!d.is_finite() || !(0.0..=1.0).contains(&d), "ModelEma: invalid decay {d}");
         let (d32, w) = (d as f32, (1.0 - d) as f32);
         let Self {
             cached,

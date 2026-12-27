@@ -106,13 +106,12 @@ impl BatchNorm2d {
             ("running_mean", &running_mean),
             ("running_var", &running_var),
         ] {
-            if t.dims() != [c] || t.dtype() != DType::F32 {
-                return Err(Error::Invalid(format!(
-                    "BatchNorm2d: {name} is {:?} {}, expected [{c}] f32",
-                    t.dims(),
-                    t.dtype()
-                )));
-            }
+            invalid_if!(
+                t.dims() != [c] || t.dtype() != DType::F32,
+                "BatchNorm2d: {name} is {:?} {}, expected [{c}] f32",
+                t.dims(),
+                t.dtype()
+            );
         }
         Ok(Self { weight, bias, running_mean, running_var, eps, momentum, mode: Mode::new() })
     }
@@ -126,12 +125,11 @@ impl BatchNorm2d {
         let (n, c, h, w) = x
             .dims4()
             .map_err(|_| Error::Invalid(format!("BatchNorm2d: input must be NCHW, got {:?}", x.dims())))?;
-        if c != self.channels() {
-            return Err(Error::Invalid(format!(
-                "BatchNorm2d: input has {c} channels, layer has {}",
-                self.channels()
-            )));
-        }
+        invalid_if!(
+            c != self.channels(),
+            "BatchNorm2d: input has {c} channels, layer has {}",
+            self.channels()
+        );
         Ok((c, n * h * w))
     }
 
@@ -262,11 +260,10 @@ fn update_running_cpu_or_tensor(dst: &Tensor, stat: &[f32], keep: f32, alpha: f3
 }
 
 fn check_train_count(n: usize, x: &Tensor) -> Result<()> {
-    if n < 2 {
-        return Err(Error::Invalid(format!(
-            "BatchNorm2d: training needs at least 2 values per channel, got N·H·W = {n} (input {:?})",
-            x.dims()
-        )));
-    }
+    invalid_if!(
+        n < 2,
+        "BatchNorm2d: training needs at least 2 values per channel, got N·H·W = {n} (input {:?})",
+        x.dims()
+    );
     Ok(())
 }

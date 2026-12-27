@@ -177,9 +177,7 @@ fn update_v_tensor(v: &Tensor, row_mean_sq: &Tensor, beta2: f32, one_minus_b2: f
 /// zero-host-sync tensor ops on GPU / non-contiguous tensors.
 pub(super) fn normuon_apply_inplace(o: &mut Tensor, v: &Tensor, cfg: NorMuonConfig) -> Result<()> {
     let dims = o.dims();
-    if dims.len() < 2 {
-        return Err(Error::Invalid(format!("normuon: expected rank >= 2, got {dims:?}")));
-    }
+    invalid_if!(dims.len() < 2, "normuon: expected rank >= 2, got {dims:?}");
     let rows = dims[0];
     let cols = o.numel() / rows.max(1);
     if rows == 0 || cols == 0 {

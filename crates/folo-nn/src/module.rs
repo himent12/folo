@@ -229,9 +229,7 @@ pub trait Module: Any + Send + Sync {
     /// assert_eq!(conv.weight.dtype(), DType::F16);
     /// ```
     fn to_dtype(&mut self, dtype: DType) -> Result<()> {
-        if !dtype.is_float() {
-            return Err(Error::Invalid(format!("Module::to_dtype: {dtype} is not a float dtype")));
-        }
+        invalid_if!(!dtype.is_float(), "Module::to_dtype: {dtype} is not a float dtype");
         for t in self.named_tensors() {
             if t.tensor.dtype().is_float() {
                 t.tensor.to_dtype_(dtype)?;
@@ -274,7 +272,7 @@ pub trait Forward {
 pub trait Layer: Module + Forward {}
 impl<T: Module + Forward> Layer for T {}
 
-/// Activation-checkpoint a closure over `module` and `inputs` via [`folo_core::checkpoint`].
+/// Activation-checkpoint a closure over `module` and `inputs` via [`folo_core::checkpoint()`].
 ///
 /// Automatically collects all unique leaf tensors from `module.named_tensors()` — both learnable parameters
 /// and non-grad leaf buffers (such as `freqs`, `cos`, `sin`, or running statistics) — so callers do not need

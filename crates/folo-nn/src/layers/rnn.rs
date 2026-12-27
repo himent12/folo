@@ -13,11 +13,10 @@ use crate::{Error, Result};
 pub const DEFAULT_NORM_GRU_UPDATE_BIAS: f32 = -1.0;
 
 fn check_gru_dims(op: &str, input_size: usize, hidden_size: usize) -> Result<usize> {
-    if input_size == 0 || hidden_size == 0 {
-        return Err(Error::Invalid(format!(
-            "{op}: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
-        )));
-    }
+    invalid_if!(
+        input_size == 0 || hidden_size == 0,
+        "{op}: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
+    );
     hidden_size.checked_mul(3).ok_or_else(|| Error::Invalid(format!("{op}: 3 * hidden_size overflow")))
 }
 
@@ -31,27 +30,23 @@ fn prepare_step(
     let (batch, inp) = x
         .dims2()
         .map_err(|_| Error::Invalid(format!("{op}: input must be [B, input_size], got {:?}", x.dims())))?;
-    if inp != input_size {
-        return Err(Error::Invalid(format!("{op}: input has dim {inp}, expected {input_size}")));
-    }
+    invalid_if!(inp != input_size, "{op}: input has dim {inp}, expected {input_size}");
     match h {
         Some(h) => {
             let (bh, dh) = h.dims2().map_err(|_| {
                 Error::Invalid(format!("{op}: hidden state must be [B, hidden_size], got {:?}", h.dims()))
             })?;
-            if bh != batch || dh != hidden_size {
-                return Err(Error::Invalid(format!(
-                    "{op}: hidden state {:?} does not match [{batch}, {hidden_size}]",
-                    h.dims()
-                )));
-            }
-            if h.device() != x.device() {
-                return Err(Error::Invalid(format!(
-                    "{op}: hidden state device {:?} does not match input device {:?}",
-                    h.device(),
-                    x.device()
-                )));
-            }
+            invalid_if!(
+                bh != batch || dh != hidden_size,
+                "{op}: hidden state {:?} does not match [{batch}, {hidden_size}]",
+                h.dims()
+            );
+            invalid_if!(
+                h.device() != x.device(),
+                "{op}: hidden state device {:?} does not match input device {:?}",
+                h.device(),
+                x.device()
+            );
             Ok(h.clone())
         }
         None => Ok(Tensor::zeros_with([batch, hidden_size], x.dtype(), x.device())?),
@@ -94,13 +89,12 @@ impl GRUCell {
     pub fn from_linears(ih: Linear, hh: Linear) -> Result<Self> {
         let ((ih_out, input_size), (hh_out, hidden_size)) = (ih.weight.dims2()?, hh.weight.dims2()?);
         let gates = check_gru_dims("GRUCell", input_size, hidden_size)?;
-        if ih_out != gates || hh_out != gates {
-            return Err(Error::Invalid(format!(
-                "GRUCell: incompatible linear shapes ih={:?}, hh={:?}",
-                ih.weight.dims(),
-                hh.weight.dims()
-            )));
-        }
+        invalid_if!(
+            ih_out != gates || hh_out != gates,
+            "GRUCell: incompatible linear shapes ih={:?}, hh={:?}",
+            ih.weight.dims(),
+            hh.weight.dims()
+        );
         Ok(Self { ih, hh, input_size, hidden_size })
     }
 
@@ -173,9 +167,7 @@ impl NormGRUCell {
 
     /// Set the update-gate additive bias (must be finite).
     pub fn update_bias(mut self, bias: f32) -> Result<Self> {
-        if !bias.is_finite() {
-            return Err(Error::Invalid(format!("NormGRUCell: update_bias must be finite, got {bias}")));
-        }
+        invalid_if!(!bias.is_finite(), "NormGRUCell: update_bias must be finite, got {bias}");
         self.update_bias = bias;
         Ok(self)
     }
@@ -189,20 +181,13 @@ impl NormGRUCell {
         update_bias: f32,
     ) -> Result<Self> {
         let (in_total, gates) = Self::check_dims(input_size, hidden_size)?;
-        if !update_bias.is_finite() {
-            return Err(Error::Invalid(format!(
-                "NormGRUCell: update_bias must be finite, got {update_bias}"
-            )));
-        }
-        if proj.weight.dims() != [gates, in_total] {
-            return Err(Error::Invalid(format!(
-                "NormGRUCell: proj weight {:?} does not match [{gates}, {in_total}]",
-                proj.weight.dims()
-            )));
-        }
-        if norm.dim() != gates {
-            return Err(Error::Invalid(format!("NormGRUCell: norm dim {} != {gates}", norm.dim())));
-        }
+        invalid_if!(!update_bias.is_finite(), "NormGRUCell: update_bias must be finite, got {update_bias}");
+        invalid_if!(
+            proj.weight.dims() != [gates, in_total],
+            "NormGRUCell: proj weight {:?} does not match [{gates}, {in_total}]",
+            proj.weight.dims()
+        );
+        invalid_if!(norm.dim() != gates, "NormGRUCell: norm dim {} != {gates}", norm.dim());
         Ok(Self { proj, norm, update_bias, input_size, hidden_size })
     }
 

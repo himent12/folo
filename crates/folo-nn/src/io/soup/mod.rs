@@ -90,13 +90,12 @@ fn is_quantized_dtype(d: FileDType) -> bool {
 }
 
 fn classify_dtype(name: &str, path: &Path, d: FileDType) -> Result<TensorKindAvg> {
-    if is_quantized_dtype(d) {
-        return Err(Error::Invalid(format!(
-            "{}: tensor `{name}` has quantized dtype {}; linear averaging requires floating-point tensors",
-            path.display(),
-            d.as_str()
-        )));
-    }
+    invalid_if!(
+        is_quantized_dtype(d),
+        "{}: tensor `{name}` has quantized dtype {}; linear averaging requires floating-point tensors",
+        path.display(),
+        d.as_str()
+    );
     match d {
         FileDType::F32 | FileDType::F16 | FileDType::BF16 | FileDType::F64 => Ok(TensorKindAvg::Float),
         FileDType::I64 => Ok(TensorKindAvg::I64),

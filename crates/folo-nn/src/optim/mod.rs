@@ -215,17 +215,14 @@ impl ParamGroup {
             && (0.0..1.0).contains(&self.beta2)
             && self.eps.is_finite()
             && self.eps > 0.0;
-        if !ok {
-            return Err(Error::Invalid(format!("optimizer group `{}`: invalid hyperparameters", self.name)));
-        }
-        if !self.depthwise.is_empty() && self.depthwise.len() != self.params.len() {
-            return Err(Error::Invalid(format!(
-                "optimizer group `{}`: depthwise mask length {} does not match {} parameters",
-                self.name,
-                self.depthwise.len(),
-                self.params.len()
-            )));
-        }
+        invalid_if!(!ok, "optimizer group `{}`: invalid hyperparameters", self.name);
+        invalid_if!(
+            !self.depthwise.is_empty() && self.depthwise.len() != self.params.len(),
+            "optimizer group `{}`: depthwise mask length {} does not match {} parameters",
+            self.name,
+            self.depthwise.len(),
+            self.params.len()
+        );
         Ok(())
     }
 }
@@ -529,19 +526,14 @@ fn validate_groups(groups: &[ParamGroup]) -> Result<()> {
     let (mut seen, mut names) = (HashSet::new(), HashSet::new());
     for g in groups {
         g.validate()?;
-        if !names.insert(g.name.as_str()) {
-            return Err(Error::Invalid(format!("optimizer: two groups are named `{}`", g.name)));
-        }
+        invalid_if!(!names.insert(g.name.as_str()), "optimizer: two groups are named `{}`", g.name);
         for (n, t) in &g.params {
-            if !seen.insert(n.as_str()) {
-                return Err(Error::Invalid(format!("optimizer: parameter `{n}` is in more than one group")));
-            }
-            if t.dtype() != folo_core::DType::F32 {
-                return Err(Error::Invalid(format!(
-                    "optimizer: parameter `{n}` is {}, expected f32",
-                    t.dtype()
-                )));
-            }
+            invalid_if!(!seen.insert(n.as_str()), "optimizer: parameter `{n}` is in more than one group");
+            invalid_if!(
+                t.dtype() != folo_core::DType::F32,
+                "optimizer: parameter `{n}` is {}, expected f32",
+                t.dtype()
+            );
         }
     }
     Ok(())

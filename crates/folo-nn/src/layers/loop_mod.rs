@@ -40,11 +40,10 @@ impl LoopedStepModulator {
     /// Create a zero-initialised [`LoopedStepModulator`] for `max_steps` loop iterations, embedding
     /// width `step_dim`, and feature/channel width `dim`.
     pub fn new(max_steps: usize, step_dim: usize, dim: usize, rng: &mut Rng) -> Result<Self> {
-        if max_steps == 0 || step_dim == 0 || dim == 0 {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator: max_steps ({max_steps}), step_dim ({step_dim}), and dim ({dim}) must be > 0"
-            )));
-        }
+        invalid_if!(
+            max_steps == 0 || step_dim == 0 || dim == 0,
+            "LoopedStepModulator: max_steps ({max_steps}), step_dim ({step_dim}), and dim ({dim}) must be > 0"
+        );
         let out_f = dim
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim overflow".into()))?;
@@ -64,17 +63,15 @@ impl LoopedStepModulator {
     /// Assemble from explicit [`Embedding`] (`[max_steps, step_dim]`) and [`Linear`] (`[2 * dim, step_dim]`).
     pub fn from_parts(step_embed: Embedding, proj: Linear) -> Result<Self> {
         let (out_f, in_f) = proj.weight.dims2()?;
-        if in_f != step_embed.embedding_dim() {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator: proj in_features ({in_f}) != step_embed dim ({})",
-                step_embed.embedding_dim()
-            )));
-        }
-        if out_f == 0 || !out_f.is_multiple_of(2) {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator: proj out_features ({out_f}) must be positive and even"
-            )));
-        }
+        invalid_if!(
+            in_f != step_embed.embedding_dim(),
+            "LoopedStepModulator: proj in_features ({in_f}) != step_embed dim ({})",
+            step_embed.embedding_dim()
+        );
+        invalid_if!(
+            out_f == 0 || !out_f.is_multiple_of(2),
+            "LoopedStepModulator: proj out_features ({out_f}) must be positive and even"
+        );
         Ok(Self { step_embed, proj, dim: out_f / 2 })
     }
 
@@ -97,12 +94,11 @@ impl LoopedStepModulator {
     ///
     /// Slices row `step` directly on-device via `narrow` (zero host-to-device uploads, GPU `ForwardPlans`-safe).
     pub fn project_step(&self, step: usize) -> Result<(Tensor, Tensor)> {
-        if step >= self.max_steps() {
-            return Err(Error::Invalid(format!(
-                "LoopedStepModulator::project_step: step ({step}) >= max_steps ({})",
-                self.max_steps()
-            )));
-        }
+        invalid_if!(
+            step >= self.max_steps(),
+            "LoopedStepModulator::project_step: step ({step}) >= max_steps ({})",
+            self.max_steps()
+        );
         let emb = self.step_embed.weight.narrow(0, step, 1)?;
         self.project_embedded(&emb)
     }
@@ -110,11 +106,10 @@ impl LoopedStepModulator {
     fn validate_step_indices_sync(&self, steps: &Tensor) -> Result<()> {
         let max_steps = self.max_steps();
         let check = |idx: i64| {
-            if usize::try_from(idx).ok().is_none_or(|u| u >= max_steps) {
-                return Err(Error::Invalid(format!(
-                    "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
-                )));
-            }
+            invalid_if!(
+                usize::try_from(idx).ok().is_none_or(|u| u >= max_steps),
+                "LoopedStepModulator::project_steps: step index {idx} out of range 0..{max_steps}"
+            );
             Ok(())
         };
         match steps.dtype() {
@@ -127,12 +122,12 @@ impl LoopedStepModulator {
     }
 
     fn project_steps_inner(&self, op: &str, steps: &Tensor, check_device: bool) -> Result<(Tensor, Tensor)> {
-        if steps.rank() != 1 {
-            return Err(Error::Invalid(format!("{op}: steps must be 1-D [B], got {:?}", steps.dims())));
-        }
-        if !matches!(steps.dtype(), DType::I64 | DType::U32) {
-            return Err(Error::Invalid(format!("{op}: steps must be I64 or U32, got {}", steps.dtype())));
-        }
+        invalid_if!(steps.rank() != 1, "{op}: steps must be 1-D [B], got {:?}", steps.dims());
+        invalid_if!(
+            !matches!(steps.dtype(), DType::I64 | DType::U32),
+            "{op}: steps must be I64 or U32, got {}",
+            steps.dtype()
+        );
         if check_device || steps.device().is_cpu() {
             self.validate_step_indices_sync(steps)?;
         }
@@ -176,18 +171,9 @@ impl LoopedStepModulator {
             Steps::Checked(indices) => self.project_steps_checked(indices)?,
         };
         let b = if matches!(steps, Steps::Single(_)) { 1 } else { batch };
-        if gamma.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "{op}: batch mismatch (input {batch}, steps {})",
-                gamma.dims()[0]
-            )));
-        }
-        if !x.dtype().is_float() {
-            return Err(Error::Invalid(format!("{op}: input must be floating-point, got {}", x.dtype())));
-        }
-        if dim != self.dim {
-            return Err(Error::Invalid(format!("{op}: input dim {dim} != layer dim {}", self.dim)));
-        }
+        invalid_if!(gamma.dims()[0] != b, "{op}: batch mismatch (input {batch}, steps {})", gamma.dims()[0]);
+        invalid_if!(!x.dtype().is_float(), "{op}: input must be floating-point, got {}", x.dtype());
+        invalid_if!(dim != self.dim, "{op}: input dim {dim} != layer dim {}", self.dim);
         let shape = if rank == 3 { Shape::from([b, 1, dim]) } else { Shape::from([b, dim, 1, 1]) };
         apply_affine(x, &gamma, &beta, shape)
     }

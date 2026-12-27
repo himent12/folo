@@ -63,12 +63,7 @@ impl Forward for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (o, i) = self.weight.dims2()?;
         let last = *x.dims().last().ok_or_else(|| Error::Invalid("Linear: scalar input".into()))?;
-        if last != i {
-            return Err(Error::Invalid(format!(
-                "Linear: input {:?} has {last} features, layer expects {i}",
-                x.dims()
-            )));
-        }
+        invalid_if!(last != i, "Linear: input {:?} has {last} features, layer expects {i}", x.dims());
         let rows = x.numel() / i.max(1);
         let mut out_shape = x.dims().to_vec();
         *out_shape.last_mut().expect("rank >= 1") = o;

@@ -7,7 +7,7 @@ use folo_core::backend::OptimStep;
 use folo_core::{DType, Device, Tensor};
 
 use super::{GradSource, ParamGroup};
-use crate::{Error, Result};
+use crate::Result;
 
 /// Stable storage identity key while `t` is alive (two live tensors share storage iff their keys match).
 ///
@@ -38,13 +38,12 @@ pub(crate) fn check_aliasing<'a>(
 /// Verify that gradient `g` has the exact same shape as parameter `p`.
 #[inline]
 pub(crate) fn check_grad_shape(what: &str, name: &str, g: &Tensor, p: &Tensor) -> Result<()> {
-    if g.shape() != p.shape() {
-        return Err(Error::Invalid(format!(
-            "{what}: gradient of `{name}` is {:?}, parameter is {:?}",
-            g.dims(),
-            p.dims()
-        )));
-    }
+    invalid_if!(
+        g.shape() != p.shape(),
+        "{what}: gradient of `{name}` is {:?}, parameter is {:?}",
+        g.dims(),
+        p.dims()
+    );
     Ok(())
 }
 

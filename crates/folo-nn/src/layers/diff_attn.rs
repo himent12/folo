@@ -105,12 +105,11 @@ impl DiffMultiHeadAttentionConfig {
 
     fn resolved_dims(&self) -> Result<(usize, usize, usize, usize)> {
         let v_head_dim = check_heads(OP, self.dim, self.num_heads)?;
-        if !self.lambda_init.is_finite() || !(0.0..1.0).contains(&self.lambda_init) {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: lambda_init must be finite and in [0, 1), got {}",
-                self.lambda_init
-            )));
-        }
+        invalid_if!(
+            !self.lambda_init.is_finite() || !(0.0..1.0).contains(&self.lambda_init),
+            "DiffMultiHeadAttention: lambda_init must be finite and in [0, 1), got {}",
+            self.lambda_init
+        );
         if self.qk_head_dim == Some(0) {
             return Err(Error::Invalid("DiffMultiHeadAttention: qk_head_dim must be >= 1".into()));
         }
@@ -118,12 +117,11 @@ impl DiffMultiHeadAttentionConfig {
             .num_heads
             .checked_mul(2)
             .ok_or_else(|| Error::Invalid("DiffMultiHeadAttention: 2 * num_heads overflow".into()))?;
-        if self.qk_head_dim.is_none() && !self.dim.is_multiple_of(two_h) {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: dim ({}) must be divisible by 2 * num_heads ({two_h}) when qk_head_dim is unset",
-                self.dim
-            )));
-        }
+        invalid_if!(
+            self.qk_head_dim.is_none() && !self.dim.is_multiple_of(two_h),
+            "DiffMultiHeadAttention: dim ({}) must be divisible by 2 * num_heads ({two_h}) when qk_head_dim is unset",
+            self.dim
+        );
         let qk_head_dim = self.qk_head_dim.unwrap_or(self.dim / two_h);
         let q_dim = two_h
             .checked_mul(qk_head_dim)
@@ -226,25 +224,23 @@ impl DiffMultiHeadAttention {
         let (qk_head_dim, v_head_dim, q_dim, qkv_out) = config.resolved_dims()?;
         check_projections(OP, config.dim, qkv_out, config.bias, &qkv, &out_proj)?;
         check_norms(OP, "qk_head_dim", qk_head_dim, config.qk_norm, &q_norm, &k_norm)?;
-        if subln.dim() != v_head_dim {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: subln dim {} != v_head_dim {v_head_dim}",
-                subln.dim()
-            )));
-        }
+        invalid_if!(
+            subln.dim() != v_head_dim,
+            "DiffMultiHeadAttention: subln dim {} != v_head_dim {v_head_dim}",
+            subln.dim()
+        );
         for (name, t) in [
             ("lambda_q1", &lambda_q1),
             ("lambda_k1", &lambda_k1),
             ("lambda_q2", &lambda_q2),
             ("lambda_k2", &lambda_k2),
         ] {
-            if !t.dtype().is_float() || t.dims() != [qk_head_dim] {
-                return Err(Error::Invalid(format!(
-                    "DiffMultiHeadAttention: {name} must be float [{qk_head_dim}], got {:?} {}",
-                    t.dims(),
-                    t.dtype()
-                )));
-            }
+            invalid_if!(
+                !t.dtype().is_float() || t.dims() != [qk_head_dim],
+                "DiffMultiHeadAttention: {name} must be float [{qk_head_dim}], got {:?} {}",
+                t.dims(),
+                t.dtype()
+            );
         }
         Ok(Self {
             qkv,
@@ -324,11 +320,10 @@ impl DiffMultiHeadAttention {
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (b, n, d) = token_dims(OP, x, self.config.dim, rope, rope2d)?;
-        if b == 0 || n == 0 {
-            return Err(Error::Invalid(format!(
-                "DiffMultiHeadAttention: batch ({b}) and sequence length ({n}) must be >= 1"
-            )));
-        }
+        invalid_if!(
+            b == 0 || n == 0,
+            "DiffMultiHeadAttention: batch ({b}) and sequence length ({n}) must be >= 1"
+        );
         let h = self.config.num_heads;
         let dk = self.qk_head_dim;
         let vd = self.v_head_dim;

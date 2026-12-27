@@ -134,9 +134,7 @@ pub fn fuse_conv_bn(
 ) -> Result<(Tensor, Tensor)> {
     let o = *weight.dims().first().ok_or_else(|| Error::Invalid("fuse_conv_bn: scalar weight".into()))?;
     let vec = |t: &Tensor, what: &str| -> Result<Vec<f32>> {
-        if t.dims() != [o] {
-            return Err(Error::Invalid(format!("fuse_conv_bn: {what} is {:?}, expected [{o}]", t.dims())));
-        }
+        invalid_if!(t.dims() != [o], "fuse_conv_bn: {what} is {:?}, expected [{o}]", t.dims());
         Ok(t.to_dtype(DType::F32)?.to_vec::<f32>()?)
     };
     let (g, be, rm, rv) = (

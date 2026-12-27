@@ -68,13 +68,13 @@ impl Conv2dConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if [self.in_channels, self.out_channels, self.kernel, self.stride, self.dilation, self.groups]
-            .contains(&0)
-            || !self.in_channels.is_multiple_of(self.groups)
-            || !self.out_channels.is_multiple_of(self.groups)
-        {
-            return Err(Error::Invalid(format!("Conv2d: invalid config {self:?}")));
-        }
+        invalid_if!(
+            [self.in_channels, self.out_channels, self.kernel, self.stride, self.dilation, self.groups]
+                .contains(&0)
+                || !self.in_channels.is_multiple_of(self.groups)
+                || !self.out_channels.is_multiple_of(self.groups),
+            "Conv2d: invalid config {self:?}"
+        );
         Ok(())
     }
 
@@ -117,14 +117,13 @@ impl Conv2d {
     pub fn from_tensors(mut config: Conv2dConfig, weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
         config.bias = bias.is_some();
         config.validate()?;
-        if weight.dims() != config.weight_shape() || !matches!(weight.dtype(), DType::F32 | DType::F16) {
-            return Err(Error::Invalid(format!(
-                "Conv2d: weight {:?} {} does not match {:?}",
-                weight.dims(),
-                weight.dtype(),
-                config.weight_shape()
-            )));
-        }
+        invalid_if!(
+            weight.dims() != config.weight_shape() || !matches!(weight.dtype(), DType::F32 | DType::F16),
+            "Conv2d: weight {:?} {} does not match {:?}",
+            weight.dims(),
+            weight.dtype(),
+            config.weight_shape()
+        );
         if let Some(b) = &bias
             && (b.dims() != [config.out_channels] || b.dtype() != weight.dtype())
         {
