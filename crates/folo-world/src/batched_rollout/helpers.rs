@@ -70,11 +70,14 @@ pub(crate) fn encode_context_rgb<W: WorldModel>(
                     cfg.context_len
                 ))
             })?;
-            let pixels_01 = ctx_rgb
-                .reshape([total_frames, 3, h as usize, w as usize])?
-                .add_scalar(1.0)?
-                .mul_scalar(0.5)?;
-            let latents = codec.encode(&pixels_01)?;
+            let latents = {
+                let pixels_01 = ctx_rgb
+                    .reshape([total_frames, 3, h as usize, w as usize])?
+                    .add_scalar(1.0)?
+                    .mul_scalar(0.5)?;
+                drop(ctx_rgb);
+                codec.encode(&pixels_01)?
+            };
             let (lb, lc, lh, lw) = latents.dims4()?;
             invalid_if!(
                 lb != total_frames || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds,
@@ -707,23 +710,29 @@ impl RolloutPlanRunner {
 
         // Every tensor pushed to `out` must own a distinct whole GPU buffer so
         // `ForwardPlans::run_many` never rejects aliased outputs.
+        let next_ctx_aliases_rgb = decode_frames && is_pixel_identity && context_len == 1;
+        let mut frame = Some(sampled.frame);
         if decode_frames {
             let rgb_frame = if is_pixel_identity {
-                sampled.frame.clone()
+                if next_ctx_aliases_rgb {
+                    frame.take().expect("sampled frame")
+                } else {
+                    frame.as_ref().expect("sampled frame").clone()
+                }
             } else {
-                model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                model.codec().decode(frame.as_ref().expect("sampled frame"))?.mul_scalar(2.0)?.sub_scalar(1.0)?
             };
             out.push(rgb_frame);
             mask |= SLOT_RGB_FRAME;
         }
 
-        let next_ctx_aliases_rgb = decode_frames && is_pixel_identity && context_len == 1;
         if !next_ctx_aliases_rgb {
+            let frame = frame.take().expect("sampled frame");
             if context_len > 1 {
                 let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
-                out.push(Tensor::cat(&[tail, sampled.frame], 1)?);
+                out.push(Tensor::cat(&[tail, frame], 1)?);
             } else {
-                out.push(sampled.frame);
+                out.push(frame);
             }
             mask |= SLOT_NEXT_CTX;
         }

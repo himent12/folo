@@ -50,8 +50,10 @@ impl DiffBottleneckAttnBlock {
     }
 
     fn forward_residual(&self, x: &Tensor, run: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
-        let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?;
-        let out = run(&h)?;
+        let out = {
+            let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?;
+            run(&h)?
+        };
         Ok(match_dtype(x, out.dtype())?.add(&out)?)
     }
 
@@ -86,8 +88,10 @@ impl DiffBottleneckAttnBlock {
         let (b, c, h, w) = x.dims4().map_err(|_| {
             OmniError::Invalid(format!("DiffBottleneckAttnBlock: expected NCHW, got {:?}", x.dims()))
         })?;
-        let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
-        let out = self.forward_tokens(&tokens, rope2d, h, w, None)?;
+        let out = {
+            let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
+            self.forward_tokens(&tokens, rope2d, h, w, None)?
+        };
         Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
     }
 
@@ -118,21 +122,25 @@ impl DiffBottleneckAttnBlock {
 
         let n_win = b * nh * nw;
         let win_tokens = window * window;
-        let tokens = cur
-            .reshape([b, c, nh, window, nw, window])?
-            .permute([0, 2, 4, 3, 5, 1])?
-            .reshape([n_win, win_tokens, c])?;
+        let attn_out = {
+            let tokens = cur
+                .reshape([b, c, nh, window, nw, window])?
+                .permute([0, 2, 4, 3, 5, 1])?
+                .reshape([n_win, win_tokens, c])?;
+            drop(cur);
 
-        let win_mask = if pad_h > 0 || pad_w > 0 || shift_h > 0 || shift_w > 0 {
-            Some(build_window_attn_mask(b, h, w, hp, wp, nh, nw, window, shift_h, shift_w, x.device())?)
-        } else {
-            None
+            let win_mask = if pad_h > 0 || pad_w > 0 || shift_h > 0 || shift_w > 0 {
+                Some(build_window_attn_mask(b, h, w, hp, wp, nh, nw, window, shift_h, shift_w, x.device())?)
+            } else {
+                None
+            };
+            self.forward_tokens(&tokens, rope2d, window, window, win_mask.as_ref())?
         };
-        let attn_out = self.forward_tokens(&tokens, rope2d, window, window, win_mask.as_ref())?;
         let mut out = attn_out
             .reshape([b, nh, nw, window, window, c])?
             .permute([0, 5, 1, 3, 2, 4])?
             .reshape([b, c, hp, wp])?;
+        drop(attn_out);
         out = cyclic_roll(&out, 2, shift_h, hp, true)?;
         out = cyclic_roll(&out, 3, shift_w, wp, true)?;
         if pad_h > 0 {
@@ -181,13 +189,17 @@ impl DiffBottleneckAttnBlock {
         }
         let qd = 2 * h * dk;
 
-        let qkv = self.attn.qkv.forward(tokens)?;
-        let q_raw = qkv.narrow(2, 0, qd)?.reshape([b, n, 2 * h, dk])?.transpose(1, 2)?;
-        let k_raw = qkv.narrow(2, qd, qd)?.reshape([b, n, 2 * h, dk])?.transpose(1, 2)?;
-        let v = qkv.narrow(2, 2 * qd, d)?.reshape([b, n, h, vd])?.transpose(1, 2)?;
-
-        let q = qk_rmsnorm_rope2d_infer(&q_raw, self.attn.q_norm.as_ref(), rope2d, gh, gw)?;
-        let k = qk_rmsnorm_rope2d_infer(&k_raw, self.attn.k_norm.as_ref(), rope2d, gh, gw)?;
+        let (q, k, v) = {
+            let qkv = self.attn.qkv.forward(tokens)?;
+            let q_raw = qkv.narrow(2, 0, qd)?.reshape([b, n, 2 * h, dk])?.transpose(1, 2)?;
+            let k_raw = qkv.narrow(2, qd, qd)?.reshape([b, n, 2 * h, dk])?.transpose(1, 2)?;
+            let v = qkv.narrow(2, 2 * qd, d)?.reshape([b, n, h, vd])?.transpose(1, 2)?;
+            let q = qk_rmsnorm_rope2d_infer(&q_raw, self.attn.q_norm.as_ref(), rope2d, gh, gw)?;
+            drop(q_raw);
+            let k = qk_rmsnorm_rope2d_infer(&k_raw, self.attn.k_norm.as_ref(), rope2d, gh, gw)?;
+            drop((k_raw, qkv));
+            (q, k, v)
+        };
 
         let scale = (dk as f64).powf(-0.5) as f32;
         let v_dt = v.dtype();
@@ -198,6 +210,7 @@ impl DiffBottleneckAttnBlock {
                 let q_c = match_dtype(&q, DType::F32)?.contiguous()?;
                 let k_c = match_dtype(&k, DType::F32)?.contiguous()?;
                 let v_f32 = match_dtype(&v, DType::F32)?;
+                drop((q, k, v));
                 let n_chunks = vd / dk;
                 let mut chunks = Vec::with_capacity(n_chunks);
                 for c_idx in 0..n_chunks {
@@ -208,8 +221,10 @@ impl DiffBottleneckAttnBlock {
                         n,
                         dk,
                     ])?;
+                    drop(vc);
                     let o_pair =
                         Tensor::flash_attn(&q_c, &k_c, &vc2, scale, cfg.causal)?.reshape([b, h, 2, n, dk])?;
+                    drop(vc2);
                     let o1 = o_pair.narrow(2, 0, 1)?.squeeze(2)?;
                     let o2 = o_pair.narrow(2, 1, 1)?.squeeze(2)?;
                     chunks.push(o1.sub(&o2.mul(&lam)?)?);
@@ -222,7 +237,9 @@ impl DiffBottleneckAttnBlock {
             })?
         } else {
             let k_t = k.transpose(-2, -1)?;
+            drop(k);
             let v_f32 = folo_core::with_autocast(false, || match_dtype(&v, DType::F32))?;
+            drop(v);
             if n > DIFF_ATTN_QUERY_CHUNK {
                 let mut outs = Vec::with_capacity(n.div_ceil(DIFF_ATTN_QUERY_CHUNK));
                 let mut qs = 0usize;
@@ -249,20 +266,26 @@ impl DiffBottleneckAttnBlock {
                     )?);
                     qs += qlen;
                 }
+                drop((q, k_t, v_f32));
                 Tensor::cat(&outs, 2)?
             } else {
                 diff_attn_scores_infer(&q, &k_t, &v_f32, b, h, n, n, scale, cfg.qk_norm, attn_mask, &lam)?
             }
         };
+        drop(lam);
 
-        let normed = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let subln_w = self.attn.subln.weight.as_ref().map(|w| match_dtype(w, DType::F32)).transpose()?;
-            let s = ctx_f32
-                .rms_norm(subln_w.as_ref(), self.attn.subln.epsilon() as f32)?
-                .mul_scalar(1.0 - cfg.lambda_init)?;
-            match_dtype(&s, v_dt)
-        })?;
-        let merged = normed.transpose(1, 2)?.reshape([b, n, d])?;
+        let merged = {
+            let normed = folo_core::with_autocast(false, || -> Result<Tensor> {
+                let subln_w =
+                    self.attn.subln.weight.as_ref().map(|w| match_dtype(w, DType::F32)).transpose()?;
+                let s = ctx_f32
+                    .rms_norm(subln_w.as_ref(), self.attn.subln.epsilon() as f32)?
+                    .mul_scalar(1.0 - cfg.lambda_init)?;
+                match_dtype(&s, v_dt)
+            })?;
+            drop(ctx_f32);
+            normed.transpose(1, 2)?.reshape([b, n, d])?
+        };
         Ok(self.attn.out_proj.forward(&merged)?)
     }
 }

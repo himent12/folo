@@ -8,13 +8,22 @@ use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module, RoPE2d, checkpoint_module};
 use folo_world::{AdaGnResBlock, BottleneckAttnBlock};
 
-use super::fused_gpu::{adagn_res_block_infer, group_norm_film_act_infer, try_mha_2d_portable_fused};
+#[cfg(test)]
+use super::fused_gpu::adagn_res_block_infer;
+use super::fused_gpu::{adagn_res_block_infer_owned, group_norm_film_act_infer, try_mha_2d_portable_fused};
 use crate::error::{OmniError, Result, omni_to_nn_err};
 
 /// Cast `t` to `target` dtype if it differs (zero-cost clone when matching).
 #[inline]
 pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
     if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
+}
+
+/// Cast owned `t` to `target` dtype if it differs, moving `t` directly when matching so any
+/// temporary input tensor drops immediately on cast.
+#[inline]
+pub(crate) fn match_dtype_into(t: Tensor, target: DType) -> Result<Tensor> {
+    if t.dtype() == target { Ok(t) } else { Ok(t.to_dtype(target)?) }
 }
 
 /// Choose the largest valid GroupNorm group count `g <= groups.min(channels)` dividing `channels`.
@@ -132,14 +141,35 @@ impl GnResBlock {
 
     /// Run forward pass on `[B, in_ch, H, W]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = group_norm_film_act_infer(&self.norm1, x, None, None, NormAct::Silu)?;
-        let h = self.conv1.forward(&h)?;
-        let h = group_norm_film_act_infer(&self.norm2, &h, None, None, NormAct::Silu)?;
+        let mut h = group_norm_film_act_infer(&self.norm1, x, None, None, NormAct::Silu)?;
+        h = self.conv1.forward(&h)?;
+        h = group_norm_film_act_infer(&self.norm2, &h, None, None, NormAct::Silu)?;
         let res = match &self.skip {
-            Some(proj) => proj.forward(x)?,
-            None => x.clone(),
+            Some(proj) => match_dtype_into(proj.forward(x)?, h.dtype())?,
+            None => match_dtype(x, h.dtype())?,
         };
-        let res = match_dtype(&res, h.dtype())?;
+        let p = self.conv2.config().params();
+        Ok(h.conv2d_add(&self.conv2.weight, self.conv2.bias.as_ref(), &res, &p)?)
+    }
+
+    /// Run forward pass consuming `x` (`[B, in_ch, H, W]`), releasing `x` before `conv1` when a
+    /// `skip` projection is present so the CPU/GPU buffer pool can reuse `x` immediately.
+    pub(crate) fn forward_owned(&self, x: Tensor) -> Result<Tensor> {
+        let (mut h, res) = match &self.skip {
+            Some(proj) => {
+                let res = proj.forward(&x)?;
+                let h = group_norm_film_act_infer(&self.norm1, &x, None, None, NormAct::Silu)?;
+                drop(x);
+                (h, res)
+            }
+            None => {
+                let h = group_norm_film_act_infer(&self.norm1, &x, None, None, NormAct::Silu)?;
+                (h, x)
+            }
+        };
+        h = self.conv1.forward(&h)?;
+        h = group_norm_film_act_infer(&self.norm2, &h, None, None, NormAct::Silu)?;
+        let res = match_dtype_into(res, h.dtype())?;
         let p = self.conv2.config().params();
         Ok(h.conv2d_add(&self.conv2.weight, self.conv2.bias.as_ref(), &res, &p)?)
     }
@@ -181,7 +211,18 @@ pub(crate) fn run_gn_res_block(block: &Arc<GnResBlock>, x: &Tensor, ckpt: bool) 
     }
 }
 
+/// Run a [`GnResBlock`] consuming `x`, releasing `x` immediately after its last use.
+pub(crate) fn run_gn_res_block_owned(block: &Arc<GnResBlock>, x: Tensor, ckpt: bool) -> Result<Tensor> {
+    if ckpt && is_grad_enabled() {
+        let b = Arc::clone(block);
+        Ok(checkpoint_module(block.as_ref(), &[&x], move |xs| b.forward(&xs[0]).map_err(omni_to_nn_err))?)
+    } else {
+        block.forward_owned(x)
+    }
+}
+
 /// Run a [`folo_world::AdaGnResBlock`], optionally wrapping in [`checkpoint_module`] during training.
+#[cfg(test)]
 pub(crate) fn run_adagn_res_block(
     block: &Arc<AdaGnResBlock>,
     x: &Tensor,
@@ -198,6 +239,23 @@ pub(crate) fn run_adagn_res_block(
     }
 }
 
+/// Run a [`folo_world::AdaGnResBlock`] consuming `x`, releasing `x` immediately after its last use.
+pub(crate) fn run_adagn_res_block_owned(
+    block: &Arc<AdaGnResBlock>,
+    x: Tensor,
+    cond: &Tensor,
+    ckpt: bool,
+) -> Result<Tensor> {
+    if ckpt && is_grad_enabled() {
+        let b = Arc::clone(block);
+        Ok(checkpoint_module(block.as_ref(), &[&x, cond], move |xs| {
+            b.forward(&xs[0], &xs[1]).map_err(|e| omni_to_nn_err(OmniError::World(e)))
+        })?)
+    } else {
+        adagn_res_block_infer_owned(block.as_ref(), x, cond)
+    }
+}
+
 /// Run a [`folo_world::BottleneckAttnBlock`] with optional windowed 2-D RoPE attention
 /// (`window == 0` uses global attention) and optional [`checkpoint_module`] during training.
 pub(crate) fn run_attn_block_windowed(
@@ -209,15 +267,17 @@ pub(crate) fn run_attn_block_windowed(
     ckpt: bool,
 ) -> Result<Tensor> {
     let eval = move |b: &BottleneckAttnBlock, r: &RoPE2d, inp: &Tensor| -> Result<Tensor> {
-        let h = group_norm_film_act_infer(&b.norm, inp, None, None, NormAct::None)?;
-        let out = if window == 0 {
-            if let Some(y) = try_mha_2d_portable_fused(&b.attn, &h, r)? {
-                y
+        let out = {
+            let h = group_norm_film_act_infer(&b.norm, inp, None, None, NormAct::None)?;
+            if window == 0 {
+                if let Some(y) = try_mha_2d_portable_fused(&b.attn, &h, r)? {
+                    y
+                } else {
+                    b.attn.forward_2d(&h, Some(r))?
+                }
             } else {
-                b.attn.forward_2d(&h, Some(r))?
+                b.attn.forward_2d_windowed(&h, r, window, shift)?
             }
-        } else {
-            b.attn.forward_2d_windowed(&h, r, window, shift)?
         };
         let x_cast = match_dtype(inp, out.dtype())?;
         Ok(x_cast.add(&out)?)

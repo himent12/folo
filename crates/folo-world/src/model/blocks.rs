@@ -9,7 +9,7 @@ use folo_nn::{
     MultiHeadAttentionConfig, RoPE2d, SinusoidalTimeEmbedding,
 };
 
-use super::{fused_ops, match_dtype, project_reward_done};
+use super::{fused_ops, match_dtype, match_dtype_into, project_reward_done};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError, check_pos_usize};
 
@@ -441,20 +441,57 @@ impl AdaGnResBlock {
         self.forward_with_film(x, || Ok(self.film.project(cond)?))
     }
 
+    /// Run forward pass consuming `x` (`[B, in_ch, H, W]`) conditioned on `cond` (`[B, cond_dim]`),
+    /// releasing `x` before `conv1` when a `skip` projection is present so the CPU/GPU buffer
+    /// pool can reuse `x` immediately during inference.
+    pub fn forward_owned(&self, x: Tensor, cond: &Tensor) -> Result<Tensor> {
+        self.forward_with_film_owned(x, || Ok(self.film.project(cond)?))
+    }
+
     pub(super) fn forward_with_film(
         &self,
         x: &Tensor,
         project: impl FnOnce() -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
-        let h = fused_ops::group_norm_film_act(&self.norm1, x, None, None, NormAct::Gelu)?;
-        let h = residual_conv(&self.conv1, &h, None)?;
-        let (scale, shift) = project()?;
-        let h = fused_ops::group_norm_film_act(&self.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+        let mut h = fused_ops::group_norm_film_act(&self.norm1, x, None, None, NormAct::Gelu)?;
+        h = residual_conv(&self.conv1, &h, None)?;
+        {
+            let (scale, shift) = project()?;
+            h = fused_ops::group_norm_film_act(&self.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+        }
         let res = match &self.skip {
-            Some(proj) => proj.forward(x)?,
-            None => x.clone(),
+            Some(proj) => match_dtype_into(proj.forward(x)?, h.dtype())?,
+            None => match_dtype(x, h.dtype())?,
         };
-        let res = match_dtype(&res, h.dtype())?;
+        residual_conv(&self.conv2, &h, Some(&res))
+    }
+
+    pub(super) fn forward_with_film_owned(
+        &self,
+        x: Tensor,
+        project: impl FnOnce() -> Result<(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
+        // When `skip` projects `x` (e.g. decoder `2*C -> C`), project `res` and run `norm1` before
+        // dropping `x` so `conv1` (and its Winograd/im2col scratch), `norm2`, and `conv2` never
+        // overlap with the full `2*C` input buffer.
+        let (mut h, res) = match &self.skip {
+            Some(proj) => {
+                let res = proj.forward(&x)?;
+                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
+                drop(x);
+                (h, res)
+            }
+            None => {
+                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
+                (h, x)
+            }
+        };
+        h = residual_conv(&self.conv1, &h, None)?;
+        {
+            let (scale, shift) = project()?;
+            h = fused_ops::group_norm_film_act(&self.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
+        }
+        let res = match_dtype_into(res, h.dtype())?;
         residual_conv(&self.conv2, &h, Some(&res))
     }
 }
@@ -493,11 +530,15 @@ impl BottleneckAttnBlock {
 
     /// Run `x + attn(norm(x), rope2d)` on `[B, C, H, W]`.
     pub fn forward(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
-        let h = fused_ops::group_norm_film_act(&self.norm, x, None, None, NormAct::None)?;
-        let (b, c, gh, gw) = h.dims4()?;
-        let tokens = h.reshape([b, c, gh * gw])?.transpose(1, 2)?;
-        let out = fused_ops::mha_rope2d_tokens(&self.attn, &tokens, rope2d, gh, gw)?;
-        let out = out.transpose(1, 2)?.contiguous()?.reshape([b, c, gh, gw])?;
+        let (mut out, b, c, gh, gw) = {
+            let h = fused_ops::group_norm_film_act(&self.norm, x, None, None, NormAct::None)?;
+            let (b, c, gh, gw) = h.dims4()?;
+            let tokens = h.reshape([b, c, gh * gw])?.transpose(1, 2)?;
+            drop(h);
+            let out = fused_ops::mha_rope2d_tokens(&self.attn, &tokens, rope2d, gh, gw)?;
+            (out, b, c, gh, gw)
+        };
+        out = out.transpose(1, 2)?.contiguous()?.reshape([b, c, gh, gw])?;
         let x_cast = match_dtype(x, out.dtype())?;
         Ok(x_cast.add(&out)?)
     }
@@ -636,9 +677,10 @@ fn encode_scalar_cond(
     fc1: &Linear,
     fc2: &Linear,
 ) -> Result<Tensor> {
-    let e = emb.forward(&x.mul_scalar(TIME_SCALE)?)?;
-    let e = match_dtype(&e, fc1.weight.dtype())?;
-    Ok(fc2.forward(&fc1.forward(&e)?.gelu()?)?)
+    let e = match_dtype_into(emb.forward(&x.mul_scalar(TIME_SCALE)?)?, fc1.weight.dtype())?;
+    let h = fc1.forward(&e)?.gelu()?;
+    drop(e);
+    Ok(fc2.forward(&h)?)
 }
 
 /// Max-reduction over `axes`, promoting F16 training activations to F32 so tied maxima across large

@@ -284,9 +284,11 @@ impl FoloOmniModel {
 
     pub(crate) fn encode_neck_raw(&self, image_neg1_to_1: &Tensor) -> Result<([usize; 2], OmniNeckFeatures)> {
         let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
-        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
-        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
-        let neck = self.neck.forward_from_inputs(&pyr)?;
+        let pyr = {
+            let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
+            self.encoder.forward_neck_inputs_opt(&x, false)?
+        };
+        let (neck, _) = self.neck.forward_into_inputs_opt(pyr, true)?;
         Ok((pixel_hw, neck))
     }
 
@@ -528,19 +530,18 @@ impl FoloOmniModel {
         let (b, _, _, _) = c_last.dims4()?;
         let last_cast = ops::match_dtype(c_last, self.weight_dtype())?;
         let (neck_last, delta_n3, scene_vec) = if let Some(prev_f) = c_prev.filter(|_| prev_n3.is_none()) {
-            let pair = Tensor::cat(&[ops::match_dtype(prev_f, self.weight_dtype())?, last_cast], 0)?;
-            let pyr_pair = self.encoder.forward_neck_inputs(&pair)?;
-            let (neck_last, n3_prev) =
-                self.neck.forward_pair_inputs_last_with_prev_n3_opt(&pyr_pair, b, include_p2)?;
-            let scene_vec = pyr_pair.scene_vec.narrow(0, b, b)?;
-            drop(pyr_pair);
+            let pyr_pair = {
+                let pair = Tensor::cat(&[ops::match_dtype(prev_f, self.weight_dtype())?, last_cast], 0)?;
+                self.encoder.forward_neck_inputs(&pair)?
+            };
+            let (neck_last, n3_prev, scene_vec) =
+                self.neck.forward_pair_into_inputs_last_with_prev_n3_opt(pyr_pair, b, include_p2)?;
             let delta_n3 = neck_last.n3.sub(&n3_prev)?;
             (neck_last, delta_n3, scene_vec)
         } else {
             let pyr = self.encoder.forward_neck_inputs(&last_cast)?;
-            let neck = self.neck.forward_from_inputs_opt(&pyr, include_p2)?;
-            let scene_vec = pyr.scene_vec;
-            drop((pyr.s2, pyr.p3, pyr.p4, pyr.p5));
+            drop(last_cast);
+            let (neck, scene_vec) = self.neck.forward_into_inputs_opt(pyr, include_p2)?;
             let delta_n3 = match prev_n3 {
                 Some(n3_prev) => {
                     let n3_prev_c = ops::match_dtype(n3_prev, neck.n3.dtype())?;
@@ -577,9 +578,11 @@ impl FoloOmniModel {
     /// tensor `[B, C_z, H_op, W_op]` to seed `prev_n3` caches on engine reset without occupying
     /// a hot-path `vision_plans` slot.
     pub(crate) fn encode_frame_n3(&self, frame: &Tensor) -> Result<Tensor> {
-        let x = ops::match_dtype(frame, self.weight_dtype())?;
-        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
-        self.neck.forward_n3_only(&pyr)
+        let pyr = {
+            let x = ops::match_dtype(frame, self.weight_dtype())?;
+            self.encoder.forward_neck_inputs_opt(&x, false)?
+        };
+        self.neck.forward_into_n3_only(pyr)
     }
 
     /// Unified velocity-field evaluation with optional cached [`OmniPerceptionContext`] (skipping

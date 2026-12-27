@@ -299,8 +299,12 @@ impl<'a> VelocityRequest<'a> {
             return Ok(stem);
         }
         let project = |state: &Tensor| -> Result<Tensor> {
-            let ctx = match_dtype(self.context, state.dtype())?;
-            layout(conv.forward(&Tensor::cat(&[state.clone(), ctx], 1)?)?)
+            let grid = {
+                let ctx = match_dtype(self.context, state.dtype())?;
+                let inp = Tensor::cat(&[state.clone(), ctx], 1)?;
+                conv.forward(&inp)?
+            };
+            layout(grid)
         };
         let first = reuse(self.pair.as_mut().map(|c| &mut c.stem), || project(self.x_t))?;
         if !self.paired() {
@@ -328,7 +332,10 @@ impl<'a> VelocityRequest<'a> {
             match_dtype(&self.t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, dt)
         })?;
         let states = self.joint.unwrap_or(self.x_t);
-        Ok(base.add(delta)?.sub(&match_dtype(states, dt)?)?.div(&denom)?)
+        let mut v = base.add(delta)?;
+        drop(base);
+        v = v.sub(&match_dtype(states, dt)?)?;
+        Ok(v.div(&denom)?)
     }
 }
 

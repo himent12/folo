@@ -8,7 +8,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, UnaryOp};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Module};
 
-use super::{match_dtype, residual_fuse_out, zero_conv2d};
+use super::{match_dtype, match_dtype_into, residual_fuse_out, zero_conv2d};
 use crate::config::MAX_MEMORY_CHANNELS;
 use crate::error::{Result, WorldError};
 
@@ -280,8 +280,10 @@ impl SpatialMemoryCell {
             );
         }
 
-        let feat_norm = self.norm.forward(feat)?;
-        let feat_proj = self.proj_in.forward(&feat_norm)?;
+        let feat_proj = {
+            let feat_norm = self.norm.forward(feat)?;
+            self.proj_in.forward(&feat_norm)?
+        };
         let comp_dt = feat_proj.dtype();
         let h_in = match_dtype(h_prev_ref, comp_dt)?;
         let is_gpu = feat.device().is_gpu();
@@ -290,65 +292,94 @@ impl SpatialMemoryCell {
         // Gate zero-copy `conv2d_act_cat` + fused activation on GPU: on CPU, `conv2d_act_cat`
         // dispatches Winograd / fused epilogue only under `no_grad()`, breaking bit-exact parity
         // with grad-enabled CPU passes across CPU ISAs.
-        let (z, h_cand) = if is_gpu {
-            let gates_p = self.gates_conv.config().params();
-            // Keep update-gate logits in F32 before sigmoid when chrono-initialized so tiny
-            // slow-lane rates never underflow to exact 0.0 in F16.
-            let act = (!chrono).then_some(UnaryOp::Sigmoid);
-            let gates = Tensor::conv2d_act_cat(
-                &[&feat_proj, &h_in],
-                &self.gates_conv.weight,
-                self.gates_conv.bias.as_ref(),
-                &gates_p,
-                act,
-            )?;
-            let r_raw = gates.narrow(1, 0, c)?;
-            let z_raw = gates.narrow(1, c, c)?;
-            let (r, z) = if chrono {
-                (r_raw.sigmoid()?, match_dtype(&z_raw, DType::F32)?.sigmoid()?)
+        let h_next = {
+            let (z, h_cand) = if is_gpu {
+                let gates_p = self.gates_conv.config().params();
+                // Keep update-gate logits in F32 before sigmoid when chrono-initialized so tiny
+                // slow-lane rates never underflow to exact 0.0 in F16.
+                let act = (!chrono).then_some(UnaryOp::Sigmoid);
+                let gates = Tensor::conv2d_act_cat(
+                    &[&feat_proj, &h_in],
+                    &self.gates_conv.weight,
+                    self.gates_conv.bias.as_ref(),
+                    &gates_p,
+                    act,
+                )?;
+                let (r, z) = if chrono {
+                    let r = gates.narrow(1, 0, c)?.sigmoid()?;
+                    let z = match_dtype(&gates.narrow(1, c, c)?, DType::F32)?.sigmoid()?;
+                    drop(gates);
+                    (r, z)
+                } else {
+                    (gates.narrow(1, 0, c)?, gates.narrow(1, c, c)?)
+                };
+                let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
+                drop(r);
+                let feat_proj_c = match_dtype_into(feat_proj, rh.dtype())?;
+                let cand_p = self.cand_conv.config().params();
+                let h_cand = Tensor::conv2d_act_cat(
+                    &[&feat_proj_c, &rh],
+                    &self.cand_conv.weight,
+                    self.cand_conv.bias.as_ref(),
+                    &cand_p,
+                    Some(UnaryOp::Tanh),
+                )?;
+                (z, h_cand)
             } else {
-                (r_raw, z_raw)
+                let gates = {
+                    let gate_in = Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1)?;
+                    self.gates_conv.forward(&gate_in)?
+                };
+                let r = gates.narrow(1, 0, c)?.sigmoid()?;
+                let z = {
+                    let z_logits = gates.narrow(1, c, c)?;
+                    if chrono {
+                        match_dtype(&z_logits, DType::F32)?.sigmoid()?
+                    } else {
+                        z_logits.sigmoid()?
+                    }
+                };
+                drop(gates);
+                let cand_in = {
+                    let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
+                    drop(r);
+                    Tensor::cat(&[match_dtype_into(feat_proj, rh.dtype())?, rh], 1)?
+                };
+                let h_cand_raw = self.cand_conv.forward(&cand_in)?;
+                drop(cand_in);
+                let h_cand = h_cand_raw.tanh()?;
+                (z, h_cand)
             };
-            let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
-            let feat_proj_c = match_dtype(&feat_proj, rh.dtype())?;
-            let cand_p = self.cand_conv.config().params();
-            let h_cand = Tensor::conv2d_act_cat(
-                &[&feat_proj_c, &rh],
-                &self.cand_conv.weight,
-                self.cand_conv.bias.as_ref(),
-                &cand_p,
-                Some(UnaryOp::Tanh),
-            )?;
-            (z, h_cand)
-        } else {
-            let gate_in = Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1)?;
-            let gates = self.gates_conv.forward(&gate_in)?;
-            let r = gates.narrow(1, 0, c)?.sigmoid()?;
-            let z_logits = gates.narrow(1, c, c)?;
-            let z =
-                if chrono { match_dtype(&z_logits, DType::F32)?.sigmoid()? } else { z_logits.sigmoid()? };
-            let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;
-            let cand_in = Tensor::cat(&[match_dtype(&feat_proj, rh.dtype())?, rh], 1)?;
-            let h_cand = self.cand_conv.forward(&cand_in)?.tanh()?;
-            (z, h_cand)
-        };
 
-        let carry_dt = if chrono { DType::F32 } else { h_cand.dtype() };
-        let h_base =
-            if chrono { match_dtype(h_prev_ref, DType::F32)? } else { match_dtype(&h_in, carry_dt)? };
-        let h_cand_c = match_dtype(&h_cand, carry_dt)?;
-        let z_c = match_dtype(&z, carry_dt)?;
-        let z_eff = match write_gate {
-            Some(wg) => z_c.mul(&match_dtype(wg, carry_dt)?)?,
-            None => z_c,
-        };
-        // Algebraically identical to `(1 - z_eff) * h_prev + z_eff * h_cand`: during GPU `no_grad`
-        // inference use `h_prev + z_eff * (h_cand - h_prev)` to eliminate the `1 - z_eff` dispatch,
-        // while keeping the exact grad-invariant formula on CPU and when autograd is enabled.
-        let h_next = if !is_gpu || folo_core::is_grad_enabled() {
-            z_eff.rsub_scalar(1.0)?.mul(&h_base)?.add(&z_eff.mul(&h_cand_c)?)?
-        } else {
-            h_base.add(&z_eff.mul(&h_cand_c.sub(&h_base)?)?)?
+            let carry_dt = if chrono { DType::F32 } else { h_cand.dtype() };
+            let h_base = if chrono {
+                drop(h_in);
+                match_dtype(h_prev_ref, DType::F32)?
+            } else {
+                match_dtype_into(h_in, carry_dt)?
+            };
+            let h_cand_c = match_dtype_into(h_cand, carry_dt)?;
+            let z_c = match_dtype_into(z, carry_dt)?;
+            let z_eff = match write_gate {
+                Some(wg) => z_c.mul(&match_dtype(wg, carry_dt)?)?,
+                None => z_c,
+            };
+            // Algebraically identical to `(1 - z_eff) * h_prev + z_eff * h_cand`: during GPU `no_grad`
+            // inference use `h_prev + z_eff * (h_cand - h_prev)` to eliminate the `1 - z_eff` dispatch,
+            // while keeping the exact grad-invariant formula on CPU and when autograd is enabled.
+            if !is_gpu || folo_core::is_grad_enabled() {
+                let keep = z_eff.rsub_scalar(1.0)?.mul(&h_base)?;
+                drop(h_base);
+                let write = z_eff.mul(&h_cand_c)?;
+                drop((z_eff, h_cand_c));
+                keep.add(&write)?
+            } else {
+                let diff = h_cand_c.sub(&h_base)?;
+                drop(h_cand_c);
+                let delta = z_eff.mul(&diff)?;
+                drop((z_eff, diff));
+                h_base.add(&delta)?
+            }
         };
         let h_for_norm = if chrono { match_dtype(&h_next, comp_dt)? } else { h_next.clone() };
         let feat_out = residual_fuse_out(&self.out_norm, &self.fuse_out, &h_for_norm, feat)?;

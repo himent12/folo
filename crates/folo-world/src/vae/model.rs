@@ -9,7 +9,7 @@ use super::augment::check_vae_spatial_divisible;
 use super::config::{VaeUpsample, WorldVaeConfig, validate_latent_scale};
 use crate::codec::{SpatialCodec, clone_module_structure, copy_module_weights};
 use crate::error::{Result, WorldError};
-use crate::model::{fused_ops, match_dtype};
+use crate::model::{fused_ops, match_dtype, match_dtype_into};
 
 /// Minimum log-variance clamp for numerical stability in `exp(0.5 * logvar)` and KL divergence.
 const LOGVAR_MIN: f32 = -20.0;
@@ -42,16 +42,23 @@ impl VaeResBlock {
         Ok(Self { norm1, conv1, norm2, conv2, skip })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = fused_ops::group_norm_film_act(&self.norm1, x, None, None, NormAct::Gelu)?;
-        let h = self.conv1.forward(&h)?;
-        let h = fused_ops::group_norm_film_act(&self.norm2, &h, None, None, NormAct::Gelu)?;
-        let h = self.conv2.forward(&h)?;
-        let res = match &self.skip {
-            Some(proj) => proj.forward(x)?,
-            None => x.clone(),
+    fn forward_owned(&self, x: Tensor) -> Result<Tensor> {
+        let (mut h, res) = match &self.skip {
+            Some(proj) => {
+                let res = proj.forward(&x)?;
+                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
+                drop(x);
+                (h, res)
+            }
+            None => {
+                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
+                (h, x)
+            }
         };
-        let res = match_dtype(&res, h.dtype())?;
+        h = self.conv1.forward(&h)?;
+        h = fused_ops::group_norm_film_act(&self.norm2, &h, None, None, NormAct::Gelu)?;
+        h = self.conv2.forward(&h)?;
+        let res = match_dtype_into(res, h.dtype())?;
         Ok(h.add(&res)?)
     }
 }
@@ -99,12 +106,20 @@ impl VaeUpBlock {
         }
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let up = match &self.up {
-            VaeUpOp::Nearest(u) => u.forward(x)?,
-            VaeUpOp::PixelShuffle(conv) => conv.forward(x)?.pixel_shuffle(2)?,
+    fn forward_owned(&self, x: Tensor) -> Result<Tensor> {
+        let up = {
+            let up = match &self.up {
+                VaeUpOp::Nearest(u) => u.forward(&x)?,
+                VaeUpOp::PixelShuffle(conv) => {
+                    let expanded = conv.forward(&x)?;
+                    drop(x);
+                    return self.res.forward_owned(expanded.pixel_shuffle(2)?);
+                }
+            };
+            drop(x);
+            up
         };
-        self.res.forward(&up)
+        self.res.forward_owned(up)
     }
 }
 
@@ -234,14 +249,18 @@ impl WorldVae {
         invalid_if!(c != 3, "WorldVae::encode_dist: expected 3 channels, got {c}");
         check_vae_spatial_divisible(h, w, self.config.downsample, "WorldVae::encode_dist")?;
 
-        let x = rgb_01.mul_scalar(2.0)?.sub_scalar(1.0)?;
-        let mut h = self.enc_stem.forward(&match_dtype(&x, self.enc_stem.weight.dtype())?)?;
+        let mut h = {
+            let x = rgb_01.mul_scalar(2.0)?.sub_scalar(1.0)?;
+            let x = match_dtype_into(x, self.enc_stem.weight.dtype())?;
+            self.enc_stem.forward(&x)?
+        };
         for blk in &self.enc_down {
-            h = blk.forward(&h)?;
+            h = blk.forward_owned(h)?;
         }
-        h = self.enc_mid.forward(&h)?;
+        h = self.enc_mid.forward_owned(h)?;
         h = fused_ops::group_norm_film_act(&self.enc_norm, &h, None, None, NormAct::Gelu)?;
         let stats = self.enc_out.forward(&h)?;
+        drop(h);
 
         let c_z = self.config.latent_channels;
         let mu = stats.narrow(1, 0, c_z)?.contiguous()?;
@@ -279,13 +298,16 @@ impl WorldVae {
         );
 
         let mut h = self.dec_stem.forward(&match_dtype(z, self.dec_stem.weight.dtype())?)?;
-        h = self.dec_mid.forward(&h)?;
+        h = self.dec_mid.forward_owned(h)?;
         for up in &self.dec_up {
-            h = up.forward(&h)?;
+            h = up.forward_owned(h)?;
         }
         h = fused_ops::group_norm_film_act(&self.dec_norm, &h, None, None, NormAct::Gelu)?;
-        let rgb_neg1_1 = self.dec_out.forward(&h)?.tanh()?;
-        Ok(rgb_neg1_1.add_scalar(1.0)?.mul_scalar(0.5)?)
+        let mut rgb = self.dec_out.forward(&h)?;
+        drop(h);
+        rgb = rgb.tanh()?;
+        rgb = rgb.add_scalar(1.0)?;
+        Ok(rgb.mul_scalar(0.5)?)
     }
 }
 

@@ -11,7 +11,7 @@ use folo_nn::{
 };
 
 use super::super::blocks::max_reduce_safe;
-use super::super::{fused_ops, match_dtype, project_reward_done, world_to_nn_err};
+use super::super::{fused_ops, match_dtype, match_dtype_into, project_reward_done, world_to_nn_err};
 use crate::error::{Result, WorldError};
 
 /// Bias-free SwiGLU feed-forward network (`w_down(silu(gate) * up)` with fused `w_gate_up`).
@@ -63,6 +63,7 @@ impl SwiGluFfn {
         }
         let proj = self.w_gate_up.forward(x)?;
         let h = proj.swiglu_split()?;
+        drop(proj);
         Ok(self.w_down.forward(&h)?)
     }
 }
@@ -253,15 +254,15 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        let h = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
-        let out = self.attn.forward_rope2d(&h, rope2d, grid_h, grid_w)?;
-        Ok(AdaLNZero::gate(&out, &m.gate_msa)?)
+        let mut h = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
+        h = self.attn.forward_rope2d(&h, rope2d, grid_h, grid_w)?;
+        Ok(AdaLNZero::gate(&h, &m.gate_msa)?)
     }
 
     fn ffn_branch(&self, x: &Tensor, m: &folo_nn::AdaLNZeroMod) -> Result<Tensor> {
-        let h = self.norm2.forward_adaln(x, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
-        let out = self.ffn.forward(&h)?;
-        Ok(AdaLNZero::gate(&out, &m.gate_mlp)?)
+        let mut h = self.norm2.forward_adaln(x, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
+        h = self.ffn.forward(&h)?;
+        Ok(AdaLNZero::gate(&h, &m.gate_mlp)?)
     }
 
     pub(super) fn forward_projected(
@@ -272,10 +273,28 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        let attn_gated = self.attn_branch(x, &m, rope2d, grid_h, grid_w)?;
-        let x = match_dtype(x, attn_gated.dtype())?.add(&attn_gated)?;
+        let x = {
+            let attn_gated = self.attn_branch(x, &m, rope2d, grid_h, grid_w)?;
+            match_dtype(x, attn_gated.dtype())?.add(&attn_gated)?
+        };
         let ffn_gated = self.ffn_branch(&x, &m)?;
         Ok(match_dtype(&x, ffn_gated.dtype())?.add(&ffn_gated)?)
+    }
+
+    pub(super) fn forward_projected_owned(
+        &self,
+        mut x: Tensor,
+        m: folo_nn::AdaLNZeroMod,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        {
+            let attn_gated = self.attn_branch(&x, &m, rope2d, grid_h, grid_w)?;
+            x = match_dtype_into(x, attn_gated.dtype())?.add(&attn_gated)?;
+        }
+        let ffn_gated = self.ffn_branch(&x, &m)?;
+        Ok(match_dtype_into(x, ffn_gated.dtype())?.add(&ffn_gated)?)
     }
 
     pub(super) fn forward_streams_projected(
@@ -290,6 +309,23 @@ impl DiTBlock {
             return Err(WorldError::Invalid("DiTBlock::forward_streams requires mhc_streams >= 2".into()));
         };
         let streams = mhc_attn.forward_tokens(streams, |x_in| {
+            self.attn_branch(x_in, &m, rope2d, grid_h, grid_w).map_err(world_to_nn_err)
+        })?;
+        Ok(mhc_mlp.forward_tokens(&streams, |x_in| self.ffn_branch(x_in, &m).map_err(world_to_nn_err))?)
+    }
+
+    pub(super) fn forward_streams_projected_owned(
+        &self,
+        mut streams: Tensor,
+        m: folo_nn::AdaLNZeroMod,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        let (Some(mhc_attn), Some(mhc_mlp)) = (&self.mhc_attn, &self.mhc_mlp) else {
+            return Err(WorldError::Invalid("DiTBlock::forward_streams requires mhc_streams >= 2".into()));
+        };
+        streams = mhc_attn.forward_tokens(&streams, |x_in| {
             self.attn_branch(x_in, &m, rope2d, grid_h, grid_w).map_err(world_to_nn_err)
         })?;
         Ok(mhc_mlp.forward_tokens(&streams, |x_in| self.ffn_branch(x_in, &m).map_err(world_to_nn_err))?)

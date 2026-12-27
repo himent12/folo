@@ -446,8 +446,11 @@ impl OmniDetectHead {
         }
 
         let box_raw = Tensor::cat(&box_parts, 2)?;
+        drop(box_parts);
         let cls_raw = Tensor::cat(&cls_flat, 2)?;
+        drop(cls_flat);
         let iou_raw = self.has_iou_head.then(|| Tensor::cat(&iou_parts, 2)).transpose()?;
+        drop(iou_parts);
         let cls_maps: [Tensor; 3] = cls_maps_vec.try_into().expect("3 pyramid levels");
 
         let (active_mode, o2o) = if training {

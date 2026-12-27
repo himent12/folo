@@ -321,9 +321,11 @@ fn try_gpu_qk_rope2d_qkv(
     let Some(q) = apply_qk_rope2d(&q_raw, qn, rope2d, grid_h, grid_w)? else {
         return Ok(None);
     };
+    drop(q_raw);
     let Some(k) = apply_qk_rope2d(&k_raw, kn, rope2d, grid_h, grid_w)? else {
         return Ok(None);
     };
+    drop((k_raw, proj));
     Ok(Some(GpuQkvRope { q, k, v, b, n, d }))
 }
 
@@ -359,6 +361,7 @@ fn try_gpu_mha_qk_rope2d(
     };
     let scale = (hd as f64).powf(-0.5) as f32;
     let out = Tensor::flash_attn_with(&q, &k, &v, scale, cfg.causal, 0, true)?.reshape([b, n, d])?;
+    drop((q, k, v));
     Ok(Some(attn.out_proj.forward(&out)?))
 }
 
@@ -425,29 +428,36 @@ fn try_gpu_diff_attn_qk_rope2d(
         let q_c = match_dtype(&q, DType::F32)?;
         let k_c = match_dtype(&k, DType::F32)?;
         let v_f32 = match_dtype(&v, DType::F32)?;
+        drop((q, k, v));
         let n_chunks = vd / dk;
         let mut chunks = Vec::with_capacity(n_chunks);
         for c in 0..n_chunks {
             let vc = if n_chunks == 1 { v_f32.clone() } else { v_f32.narrow(3, c * dk, dk)? };
             let vc2 =
                 vc.unsqueeze(2)?.broadcast_to([b, h, 2, n, dk])?.contiguous()?.reshape([b, 2 * h, n, dk])?;
+            drop(vc);
             let o_pair =
                 Tensor::flash_attn(&q_c, &k_c, &vc2, scale, cfg.causal)?.reshape([b, h, 2, n, dk])?;
+            drop(vc2);
             let o1 = o_pair.narrow(2, 0, 1)?.squeeze(2)?;
             let o2 = o_pair.narrow(2, 1, 1)?.squeeze(2)?;
             chunks.push(o1.sub(&o2.mul(&lam)?)?);
         }
         if chunks.len() == 1 { Ok(chunks.into_iter().next().unwrap()) } else { Ok(Tensor::cat(&chunks, 3)?) }
     })?;
+    drop(lam);
 
-    let normed = folo_core::with_autocast(false, || -> Result<Tensor> {
-        let subln_w = attn.subln.weight.as_ref().map(|w| match_dtype(w, DType::F32)).transpose()?;
-        let s = ctx_f32
-            .rms_norm(subln_w.as_ref(), attn.subln.epsilon() as f32)?
-            .mul_scalar(1.0 - cfg.lambda_init)?;
-        match_dtype(&s, v_dt)
-    })?;
-    let merged = normed.transpose(1, 2)?.reshape([b, n, d])?;
+    let merged = {
+        let normed = folo_core::with_autocast(false, || -> Result<Tensor> {
+            let subln_w = attn.subln.weight.as_ref().map(|w| match_dtype(w, DType::F32)).transpose()?;
+            let s = ctx_f32
+                .rms_norm(subln_w.as_ref(), attn.subln.epsilon() as f32)?
+                .mul_scalar(1.0 - cfg.lambda_init)?;
+            match_dtype(&s, v_dt)
+        })?;
+        drop(ctx_f32);
+        normed.transpose(1, 2)?.reshape([b, n, d])?
+    };
     Ok(Some(attn.out_proj.forward(&merged)?))
 }
 

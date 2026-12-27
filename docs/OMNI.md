@@ -179,7 +179,9 @@ output buffer and applies the channel affine transform, optional FiLM pair and G
 For standardized input `z`, the order before GELU is
 `((z * gamma[c] + beta[c]) * (1 + scale[n,c])) + shift[n,c]`. The first normalization in each block
 uses just the inner affine transform. The same [residual block](WORLD.md#cpu-flow-blocks) now
-serves both World and Omni.
+serves both World and Omni. Spent encoder pyramid taps, decoder skips, and per-block residual
+intermediates are released immediately after their last consumer so the CPU buffer pool and GPU
+`ForwardPlans` recycle buffers throughout perception and dynamics inference.
 Winograd changes the summation order, so small differences can accumulate across frames.
 GPU, wasm, reduced precision and gradient recording retain the original graph.
 

@@ -853,7 +853,11 @@ World and Omni share a native F32 inference path for the residual blocks. Both n
 use [row-wise conditioned normalization](CORE.md#conditioned-normalization-on-cpu). Large
 3×3 convolutions also reuse Winograd F(4×4) filter transforms across evaluations and frames.
 The second convolution adds the residual in place on its own output. The encoder skip stays
-available to later blocks. The same shape and overflow guards apply as in the
+available to later blocks. Spent activations, consumed skip connections, and per-block
+normalisation/convolution intermediates are dropped immediately after their last consumer across
+`FlowWorldModel`, `DiTWorldModel`, `WorldVae`, and recurrent memory cells so the CPU buffer pool
+and GPU `ForwardPlans` reuse buffers without waiting for `forward` to return. The same shape and
+overflow guards apply as in the
 [Omni CPU forecast](OMNI.md#cpu-inference-in-the-flow-loop). Cached filters cost memory and
 change rounding. The DiT uses the AdaLN path without these convolutions. Gradients, lower
 precision, GPU and WebAssembly keep their respective original implementations.

@@ -9,7 +9,7 @@ use folo_vision::model::v2::space_to_depth_2x2;
 use super::bridge::FuturePyramid;
 use super::encoder::{NeckInputs, PerceptionPyramid};
 use super::fused_gpu::group_norm_film_act_infer;
-use super::ops::{ConvGnSilu, GnResBlock, match_dtype, upsample_to};
+use super::ops::{ConvGnSilu, GnResBlock, match_dtype, match_dtype_into, upsample_to};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 
@@ -109,15 +109,20 @@ fn conv_gn_silu_up_split(
     let w_lo = w_src.narrow(1, 0, c_lo)?;
     let w_hi = w_src.narrow(1, c_lo, cfg.in_channels - c_lo)?;
 
-    let lo_proj = lo.conv2d_with(&w_lo, None, &p)?;
-    let up_proj = upsample_to(&lo_proj, target_hw)?;
+    let up_proj = {
+        let lo_proj = lo.conv2d_with(&w_lo, None, &p)?;
+        upsample_to(&lo_proj, target_hw)?
+    };
 
-    let hi_dt = up_proj.dtype();
-    let hi_cast: Vec<Tensor> = hi.iter().map(|h| match_dtype(h, hi_dt)).collect::<Result<_>>()?;
-    let hi_refs: Vec<&Tensor> = hi_cast.iter().collect();
-    let hi_proj = conv_linear_cat(&hi_refs, &w_hi, b_src.as_ref(), &p)?;
-    let hi_proj = match_dtype(&hi_proj, up_proj.dtype())?;
+    let hi_proj = {
+        let hi_dt = up_proj.dtype();
+        let hi_cast: Vec<Tensor> = hi.iter().map(|h| match_dtype(h, hi_dt)).collect::<Result<_>>()?;
+        let hi_refs: Vec<&Tensor> = hi_cast.iter().collect();
+        let proj = conv_linear_cat(&hi_refs, &w_hi, b_src.as_ref(), &p)?;
+        match_dtype_into(proj, up_proj.dtype())?
+    };
     let summed = up_proj.add(&hi_proj)?;
+    drop((up_proj, hi_proj));
     group_norm_film_act_infer(&layer.norm, &summed, None, None, NormAct::Silu)
 }
 
@@ -261,14 +266,12 @@ impl OmniNeck {
         let (_, _, h4, w4) = p4.dims4()?;
         let (_, _, h3, w3) = p3.dims4()?;
 
-        let td4 = self.td4_res.forward(&conv_gn_silu_up_split(&self.td4_proj, p5, &[p4], [h4, w4])?)?;
-        let p2_spd = self.forward_p2_proj(s2)?;
-        let n3 = self.out3_res.forward(&conv_gn_silu_up_split(
-            &self.out3_proj,
-            &td4,
-            &[p3, &p2_spd],
-            [h3, w3],
-        )?)?;
+        let td4 = self.td4_res.forward_owned(conv_gn_silu_up_split(&self.td4_proj, p5, &[p4], [h4, w4])?)?;
+        let out3_in = {
+            let p2_spd = self.forward_p2_proj(s2)?;
+            conv_gn_silu_up_split(&self.out3_proj, &td4, &[p3, &p2_spd], [h3, w3])?
+        };
+        let n3 = self.out3_res.forward_owned(out3_in)?;
         Ok((n3, td4))
     }
 
@@ -281,13 +284,22 @@ impl OmniNeck {
     /// Run only the bottom-up stage (`down3`, `out4_proj`, `out4_res`, `down4`, `out5_proj`,
     /// `out5_res`) from `(n3, td4, p5)`, returning `(n4, n5)`.
     fn forward_bottom_up(&self, n3: &Tensor, td4: &Tensor, p5: &Tensor) -> Result<(Tensor, Tensor)> {
-        let d3 = self.down3.forward(n3)?;
-        let td4_c = match_dtype(td4, d3.dtype())?;
-        let n4 = self.out4_res.forward(&conv_gn_silu_cat(&self.out4_proj, &[&d3, &td4_c])?)?;
-
-        let d4 = self.down4.forward(&n4)?;
-        let p5_c = match_dtype(p5, d4.dtype())?;
-        let n5 = self.out5_res.forward(&conv_gn_silu_cat(&self.out5_proj, &[&d4, &p5_c])?)?;
+        let n4 = {
+            let fused4 = {
+                let d3 = self.down3.forward(n3)?;
+                let td4_c = match_dtype(td4, d3.dtype())?;
+                conv_gn_silu_cat(&self.out4_proj, &[&d3, &td4_c])?
+            };
+            self.out4_res.forward_owned(fused4)?
+        };
+        let n5 = {
+            let fused5 = {
+                let d4 = self.down4.forward(&n4)?;
+                let p5_c = match_dtype(p5, d4.dtype())?;
+                conv_gn_silu_cat(&self.out5_proj, &[&d4, &p5_c])?
+            };
+            self.out5_res.forward_owned(fused5)?
+        };
         Ok((n4, n5))
     }
 
@@ -298,7 +310,127 @@ impl OmniNeck {
         };
         let (_, _, h2, w2) = s2.dims4()?;
         let fused = conv_gn_silu_up_split(out2_proj, n3, &[s2], [h2, w2])?;
-        Ok(Some(out2_res.forward(&fused)?))
+        Ok(Some(out2_res.forward_owned(fused)?))
+    }
+
+    /// Run bottom-up stage consuming `td4` and `p5` so each drops immediately after its projection.
+    fn forward_bottom_up_owned(&self, n3: &Tensor, td4: Tensor, p5: Tensor) -> Result<(Tensor, Tensor)> {
+        let n4 = {
+            let fused4 = {
+                let d3 = self.down3.forward(n3)?;
+                let td4_c = match_dtype_into(td4, d3.dtype())?;
+                conv_gn_silu_cat(&self.out4_proj, &[&d3, &td4_c])?
+            };
+            self.out4_res.forward_owned(fused4)?
+        };
+        let n5 = {
+            let fused5 = {
+                let d4 = self.down4.forward(&n4)?;
+                let p5_c = match_dtype_into(p5, d4.dtype())?;
+                conv_gn_silu_cat(&self.out5_proj, &[&d4, &p5_c])?
+            };
+            self.out5_res.forward_owned(fused5)?
+        };
+        Ok((n4, n5))
+    }
+
+    /// Consuming neck pass releasing each encoder pyramid level (`p4`, `s2`, `p3`, `td4`, `p5`)
+    /// immediately after its last consumer.
+    pub(crate) fn forward_into_inputs_opt(
+        &self,
+        pyr: NeckInputs,
+        compute_p2: bool,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let NeckInputs { s2, p3, p4, p5, scene_vec } = pyr;
+        let (_, _, h4, w4) = p4.dims4()?;
+        let (_, _, h3, w3) = p3.dims4()?;
+        let need_p2 = compute_p2 && self.out2_proj.is_some();
+
+        let td4 = {
+            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
+            drop(p4);
+            self.td4_res.forward_owned(fused4)?
+        };
+        let (n3, s2_opt) = {
+            let p2_spd = self.forward_p2_proj(&s2)?;
+            // `s2` is dead once `p2_proj` finishes whenever the stride-4 head is inactive.
+            let s2_opt = need_p2.then_some(s2);
+            let out3_in = conv_gn_silu_up_split(&self.out3_proj, &td4, &[&p3, &p2_spd], [h3, w3])?;
+            drop((p2_spd, p3));
+            (self.out3_res.forward_owned(out3_in)?, s2_opt)
+        };
+        let n2 = match s2_opt {
+            Some(s2) => self.forward_p2(&s2, &n3)?,
+            None => None,
+        };
+        let (n4, n5) = self.forward_bottom_up_owned(&n3, td4, p5)?;
+        Ok((OmniNeckFeatures { n2, n3, n4, n5 }, scene_vec))
+    }
+
+    /// Consuming top-down-only pass emitting `n3` and releasing `(p4, p5, s2, p3, td4)` immediately.
+    pub(crate) fn forward_into_n3_only(&self, pyr: NeckInputs) -> Result<Tensor> {
+        let NeckInputs { s2, p3, p4, p5, scene_vec } = pyr;
+        drop(scene_vec);
+        let (_, _, h4, w4) = p4.dims4()?;
+        let (_, _, h3, w3) = p3.dims4()?;
+        let td4 = {
+            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
+            drop((p4, p5));
+            self.td4_res.forward_owned(fused4)?
+        };
+        let out3_in = {
+            let p2_spd = self.forward_p2_proj(&s2)?;
+            drop(s2);
+            let y = conv_gn_silu_up_split(&self.out3_proj, &td4, &[&p3, &p2_spd], [h3, w3])?;
+            drop((p3, td4));
+            y
+        };
+        self.out3_res.forward_owned(out3_in)
+    }
+
+    /// Consuming pair pass (`[prev; last]`) releasing each encoder pyramid level immediately after
+    /// its last consumer and returning `(neck_last, n3_prev, scene_vec_last)`.
+    pub(crate) fn forward_pair_into_inputs_last_with_prev_n3_opt(
+        &self,
+        pyr_pair: NeckInputs,
+        batch: usize,
+        compute_p2: bool,
+    ) -> Result<(OmniNeckFeatures, Tensor, Tensor)> {
+        let NeckInputs { s2, p3, p4, p5, scene_vec } = pyr_pair;
+        let (_, _, h4, w4) = p4.dims4()?;
+        let (_, _, h3, w3) = p3.dims4()?;
+        let need_p2 = compute_p2 && self.out2_proj.is_some();
+
+        let td4_pair = {
+            let fused4 = conv_gn_silu_up_split(&self.td4_proj, &p5, &[&p4], [h4, w4])?;
+            drop(p4);
+            self.td4_res.forward_owned(fused4)?
+        };
+        let s2_last = need_p2.then(|| s2.narrow(0, batch, batch)).transpose()?;
+        let n3_pair = {
+            let out3_in = {
+                let p2_spd = self.forward_p2_proj(&s2)?;
+                drop(s2);
+                let y = conv_gn_silu_up_split(&self.out3_proj, &td4_pair, &[&p3, &p2_spd], [h3, w3])?;
+                drop(p3);
+                y
+            };
+            self.out3_res.forward_owned(out3_in)?
+        };
+        let n3_prev = n3_pair.narrow(0, 0, batch)?;
+        let n3_last = n3_pair.narrow(0, batch, batch)?;
+        drop(n3_pair);
+        let n2_last = match s2_last {
+            Some(s2_l) => self.forward_p2(&s2_l, &n3_last)?,
+            None => None,
+        };
+        let td4_last = td4_pair.narrow(0, batch, batch)?;
+        drop(td4_pair);
+        let p5_last = p5.narrow(0, batch, batch)?;
+        drop(p5);
+        let (n4_last, n5_last) = self.forward_bottom_up_owned(&n3_last, td4_last, p5_last)?;
+        let scene_vec_last = scene_vec.narrow(0, batch, batch)?;
+        Ok((OmniNeckFeatures { n2: n2_last, n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev, scene_vec_last))
     }
 
     fn forward_levels_opt(
@@ -404,23 +536,6 @@ impl OmniNeck {
     ) -> Result<(OmniNeckFeatures, Tensor)> {
         self.forward_pair_offset_last_with_prev_n3_opt(pyr_pair, batch, batch, compute_p2)
     }
-
-    pub(crate) fn forward_pair_inputs_last_with_prev_n3_opt(
-        &self,
-        pyr_pair: &NeckInputs,
-        batch: usize,
-        compute_p2: bool,
-    ) -> Result<(OmniNeckFeatures, Tensor)> {
-        self.forward_pair_levels_last_with_prev_n3_opt(
-            &pyr_pair.s2,
-            &pyr_pair.p3,
-            &pyr_pair.p4,
-            &pyr_pair.p5,
-            batch,
-            batch,
-            compute_p2,
-        )
-    }
 }
 
 impl Module for OmniNeck {
@@ -511,9 +626,13 @@ impl PredictiveFusionLevel {
                 Some(UnaryOp::Sigmoid),
             )?
         } else {
-            let joined = Tensor::cat(&[n, &f_c, &abs_diff], 1)?;
-            self.gate_conv.forward(&joined)?.sigmoid()?
+            let logits = {
+                let joined = Tensor::cat(&[n, &f_c, &abs_diff], 1)?;
+                self.gate_conv.forward(&joined)?
+            };
+            logits.sigmoid()?
         };
+        drop((f_c, abs_diff));
         Ok((diff, gate))
     }
 
@@ -543,26 +662,31 @@ impl PredictiveFusionLevel {
         let target_dt = if upcast { DType::F32 } else { dt };
 
         let n_c = match_dtype(n, target_dt)?;
-        let gate_c = match_dtype(gate, target_dt)?;
-        let diff_c = match_dtype(diff, target_dt)?;
-        let mut gamma_c = match_dtype(&self.gamma, target_dt)?;
-        if let Some(s) = scale_scalar
-            && s != 1.0
-        {
-            gamma_c = gamma_c.mul_scalar(s)?;
-        }
+        let delta = {
+            let gate_c = match_dtype(gate, target_dt)?;
+            let diff_c = match_dtype(diff, target_dt)?;
+            let mut gamma_c = match_dtype(&self.gamma, target_dt)?;
+            if let Some(s) = scale_scalar
+                && s != 1.0
+            {
+                gamma_c = gamma_c.mul_scalar(s)?;
+            }
+            if let Some(st) = scale_tensor {
+                gamma_c = gamma_c.mul(&match_dtype(st, target_dt)?)?;
+            }
+            let scaled = gamma_c.mul(&gate_c)?;
+            drop((gamma_c, gate_c));
+            scaled.mul(&diff_c)?
+        };
+        let mut out = n_c.add(&delta)?;
+        drop(delta);
         if let Some(st) = scale_tensor {
-            gamma_c = gamma_c.mul(&match_dtype(st, target_dt)?)?;
-        }
-        let out = n_c.add(&gamma_c.mul(&gate_c)?.mul(&diff_c)?)?;
-        let out = if let Some(st) = scale_tensor {
             // Device-side select guarantees exact raw neck `n_c` when `st == 0.0`, preventing
             // `0.0 * Inf = NaN` from poisoning abstained GPU planned outputs on overflow/NaN priors.
-            st.gt_scalar(0.0)?.where_cond(&out, &n_c)?
-        } else {
-            out
-        };
-        match_dtype(&out, dt)
+            out = st.gt_scalar(0.0)?.where_cond(&out, &n_c)?;
+        }
+        drop(n_c);
+        match_dtype_into(out, dt)
     }
 
     /// Blend current neck feature `n` with world-predicted prior `f` (identical `[B, C, H, W]` shapes).

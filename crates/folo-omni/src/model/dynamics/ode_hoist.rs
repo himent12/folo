@@ -135,10 +135,15 @@ pub(crate) fn decode_velocity_scalar(
     is_cfg: bool,
 ) -> Result<Tensor> {
     let out_dt = delta.dtype();
-    let x_t_c = match_dtype(x_t, out_dt)?;
-    let sc_c = match_dtype(scaled_c_last, out_dt)?;
-    let x1_hat = add_broadcast_cfg(delta, &sc_c, is_cfg)?;
-    let diff = x1_hat.sub(&x_t_c)?;
+    let x1_hat = {
+        let sc_c = match_dtype(scaled_c_last, out_dt)?;
+        add_broadcast_cfg(delta, &sc_c, is_cfg)?
+    };
+    let diff = {
+        let x_t_c = match_dtype(x_t, out_dt)?;
+        x1_hat.sub(&x_t_c)?
+    };
+    drop(x1_hat);
     let denom = (1.0f32 - t_val).max(0.05);
     if denom == 1.0 {
         Ok(diff)
@@ -370,6 +375,7 @@ impl OmniDynamicsCore {
             prepared.memory.as_ref(),
             prepared.prior_spatial.as_ref(),
             prepared.pair_mode,
+            compute_reward_done,
             return_memory,
             TrunkPath::Decoder,
         )?;
@@ -399,18 +405,21 @@ impl OmniDynamicsCore {
         return_bottleneck: bool,
         velocity_from_delta: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<PreparedOdeOutput> {
-        let out_feat = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
+        let EncoderMidOutput { d3, cond_eff, mid1, memory_out, skips } = enc;
+        let (d3_in, saved_d3) = if return_bottleneck { (d3.clone(), Some(d3)) } else { (d3, None) };
+        let out_feat = self.decode_up_out_feat(d3_in, &cond_eff, skips)?;
         let (reward, done_logits) =
             if let Some(head) = self.reward_done_head.as_ref().filter(|_| compute_reward_done) {
+                let mid1_t = mid1.as_ref().expect("mid1 retained when reward head active");
                 let eval_rows = |start, count| {
-                    let mid = enc.mid1.narrow(0, start, count)?;
+                    let mid = mid1_t.narrow(0, start, count)?;
                     let out = out_feat.narrow(0, start, count)?;
-                    let cond = enc.cond_eff.narrow(0, start, count)?;
+                    let cond = cond_eff.narrow(0, start, count)?;
                     head.forward_with_grounding(&mid, &out, &cond, grounding)
                 };
                 let (r, d) = match pair_mode {
                     OdePairMode::Single => {
-                        head.forward_with_grounding(&enc.mid1, &out_feat, &enc.cond_eff, grounding)?
+                        head.forward_with_grounding(mid1_t, &out_feat, &cond_eff, grounding)?
                     }
                     OdePairMode::Cfg => eval_rows(0, cond_batch)?,
                     OdePairMode::Antithetic => {
@@ -423,6 +432,8 @@ impl OmniDynamicsCore {
             } else {
                 (None, None)
             };
+        drop(mid1);
+        let saved_cond = if return_bottleneck { Some(cond_eff) } else { None };
         // Preserve per-lane split-K reduction order for the narrow output conv under antithetic pairing.
         let delta = if pair_mode == OdePairMode::Antithetic {
             let d0 = self.out_conv.forward(&out_feat.narrow(0, 0, 1)?)?;
@@ -433,23 +444,21 @@ impl OmniDynamicsCore {
         };
         drop(out_feat);
         let velocity = velocity_from_delta(&delta)?;
+        drop(delta);
 
         let memory_out = if return_memory {
-            match enc.memory_out {
+            match memory_out {
                 Some(m) if pair_mode == OdePairMode::Cfg => Some(tight_leading_batch(&m, cond_batch)?),
                 other => other,
             }
         } else {
             None
         };
-        let (d3_cond, cond_eff_cond) = if return_bottleneck {
-            if pair_mode == OdePairMode::Cfg {
-                (Some(enc.d3.narrow(0, 0, cond_batch)?), Some(enc.cond_eff.narrow(0, 0, cond_batch)?))
-            } else {
-                (Some(enc.d3), Some(enc.cond_eff))
+        let (d3_cond, cond_eff_cond) = match (saved_d3, saved_cond) {
+            (Some(d3), Some(cond_eff)) if pair_mode == OdePairMode::Cfg => {
+                (Some(d3.narrow(0, 0, cond_batch)?), Some(cond_eff.narrow(0, 0, cond_batch)?))
             }
-        } else {
-            (None, None)
+            (d3, cond_eff) => (d3, cond_eff),
         };
         Ok(PreparedOdeOutput { velocity, reward, done_logits, memory_out, d3_cond, cond_eff_cond })
     }

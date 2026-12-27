@@ -501,10 +501,11 @@ impl FoloOmniModel {
         dev: Device,
         pixel_hw: [usize; 2],
     ) -> Result<HeadOutputV2> {
-        let x = rgb8_u8_to_neg_one_gpu(u8_img, dev, self.weight_dtype())?;
-        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
-        let neck = self.neck.forward_from_inputs(&pyr)?;
-        drop(pyr);
+        let pyr = {
+            let x = rgb8_u8_to_neg_one_gpu(u8_img, dev, self.weight_dtype())?;
+            self.encoder.forward_neck_inputs_opt(&x, false)?
+        };
+        let (neck, _) = self.neck.forward_into_inputs_opt(pyr, true)?;
         Ok(self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?.0)
     }
 
