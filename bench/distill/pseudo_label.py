@@ -19,7 +19,9 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli  # noqa: E402
 from _shared import export_arg  # noqa: E402
-from make_pseudo_dataset import CONTENT_ARGS, build_dataset, content_sources, dataset_options, non_empty_path  # noqa: E402
+from make_pseudo_dataset import (  # noqa: E402
+    CONTENT_ARGS, build_dataset, content_sources, dataset_options, non_empty_path, require_train_images,
+)
 
 
 def build_predict_command(args: argparse.Namespace) -> list[str]:
@@ -147,7 +149,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if (args.forbidden_content_dir or args.forbidden_content_mode) and args.dataset_out is None:
         raise ValueError("Content checks require --dataset-out")
-    content_sources(args.forbidden_content_dir, args.forbidden_content_mode)
+    if content_sources(args.forbidden_content_dir, args.forbidden_content_mode):
+        if not args.source.is_dir():
+            raise FileNotFoundError(f"Missing --source directory: {args.source}")
+        if args.train_annotations is not None:
+            require_train_images(args.train_images_dir)
     cmd = build_predict_command(args)
     if args.dry_run:
         print(json.dumps({"command": cmd}, indent=2))

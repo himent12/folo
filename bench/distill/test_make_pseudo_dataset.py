@@ -195,11 +195,49 @@ class TestMakePseudoDataset(DatasetCase):
                                   forbidden_content_dirs=[dev], link_mode="copy", overwrite=True)
                 self.assertEqual((out / "images/train/a.jpg").read_bytes(), b"actual")
 
+    def test_guarded_paths_inside_image_root_use_the_declared_root(self) -> None:
+        train_ann, train, _ = self._make_coco_train_and_val()
+        dev = self.root / "dev"
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        _write_dummy_jpg(train / "nested/a.jpg").write_bytes(b"held")
+        _write_dummy_jpg(train / "nested/nested/a.jpg").write_bytes(b"clean")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("nested/a.jpg", [])])
+        opts = dict(predictions=[preds], output_dir=self.root / "out", forbidden_content_dirs=[dev],
+                    keep_empty=True, link_mode="none", exclude_val=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(train / "nested")
+        result = mpd.build_dataset(**opts, unlabeled_dir=train)
+        self.assertEqual((result["val_content_overlap_found"], result["pseudo_images"]), (1, 0))
+        data = json.loads(train_ann.read_text())
+        data["images"][0]["file_name"] = "nested/a.jpg"
+        _write_json(train_ann, data)
+        with self.assertRaisesRegex(ValueError, "real training data"):
+            mpd.build_dataset(**opts, train_annotations=train_ann, train_images_dir=train, overwrite=True)
+
+        os.chdir(train)
+        data["images"][0]["file_name"] = "train2017/000000000001.jpg"
+        _write_json(train_ann, data)
+        _write_jsonl(preds, [_pred_rec("old/coco/train2017/nested/a.jpg", [])])
+        result = mpd.build_dataset(**opts, train_annotations=train_ann, train_images_dir=Path("."),
+                                   unlabeled_dir=Path("."), overwrite=True)
+        self.assertEqual((result["real_images"], result["val_content_overlap_found"]), (1, 1))
+
+    def test_parent_component_cannot_relocate_a_missing_image(self) -> None:
+        src, dev = self.root / "src", self.root / "dev"
+        _write_dummy_jpg(src / "a.jpg")
+        _write_dummy_jpg(dev / "held.jpg").write_bytes(b"held")
+        (src / "sub").mkdir()
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("missing/../a.jpg", [])])
+        with self.assertRaisesRegex(FileNotFoundError, "Missing unlabeled"):
+            mpd.build_dataset(predictions=[preds], output_dir=self.root / "out", forbidden_content_dirs=[dev],
+                              unlabeled_dir=src / "sub/..", link_mode="none")
+
     def test_teacher_rejects_invalid_content_options_before_prediction(self) -> None:
         dev, empty = self.root / "dev", self.root / "empty"
         _write_dummy_jpg(dev / "held.jpg")
         empty.mkdir()
-        base = ["--model", "m", "--source", "src", "--out-jsonl", "p.jsonl", "--dataset-out", "out"]
+        base = ["--model", "m", "--source", str(empty), "--out-jsonl", "p.jsonl", "--dataset-out", "out"]
+        train_ann, _, _ = self._make_coco_train_and_val()
         with patch.object(pl, "stream_predict") as predict, patch.dict(sys.modules, {"PIL": None}):
             for extra in ([], ["--dry-run"]):
                 with self.assertRaisesRegex(ValueError, "requires --forbidden-content-dir"):
@@ -210,6 +248,15 @@ class TestMakePseudoDataset(DatasetCase):
                     pl.main(base + extra + ["--forbidden-content-dir", str(dev), str(empty)])
                 with self.assertRaises(FileNotFoundError):
                     pl.main(base + extra + ["--forbidden-content-dir", str(self.root / "missing")])
+                guarded = base + extra + ["--forbidden-content-dir", str(dev), "--link-mode", "none"]
+                train = guarded + ["--train-annotations", str(train_ann)]
+                with self.assertRaisesRegex(ValueError, "requires --train-images-dir"):
+                    pl.main(train)
+                for invalid in (self.root / "absent", train_ann):
+                    with self.assertRaisesRegex(FileNotFoundError, "--train-images-dir"):
+                        pl.main(train + ["--train-images-dir", str(invalid)])
+                    with self.assertRaisesRegex(FileNotFoundError, "--source"):
+                        pl.main(guarded + ["--source", str(invalid)])
             predict.assert_not_called()
 
     def test_rgb_compares_decoded_shape_and_pixels_across_encodings(self) -> None:

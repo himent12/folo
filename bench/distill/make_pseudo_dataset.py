@@ -85,15 +85,23 @@ def content_sources(directories: list[Path] | None, mode: str | None) -> list[Pa
     return images
 
 
-def _source_path(root: Path, path: Path) -> Path:
-    """Keep nested paths when a prediction or annotation already includes the image root."""
+def require_train_images(directory: Path | None) -> None:
+    """Require a real training directory before checking image content."""
+    if directory is None:
+        raise ValueError("--train-annotations requires --train-images-dir for linking or content checks")
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Missing --train-images-dir: {directory}")
+
+
+def _source_path(root: Path, path: Path, *, jsonl: bool = False) -> Path:
+    """Resolve relative to the image root, except for JSONL paths already rooted from outside."""
     if path.is_absolute() or len(path.parts) <= 1:
         return root / path
     resolved = root.resolve()
-    if path.parent.resolve().is_relative_to(resolved):
+    if jsonl and not Path.cwd().is_relative_to(resolved) and path.parent.resolve().is_relative_to(resolved):
         return path
     candidate = root / path
-    if not candidate.exists():
+    if ".." not in path.parts and not candidate.exists():
         # A moved dataset may have a different parent, e.g. old/coco/train2017/shard/a.jpg.
         for index, part in enumerate(path.parts[:-1]):
             if part in (root.name, resolved.name):
@@ -211,7 +219,7 @@ def load_predictions(
                     file_path = Path(file_str)
                     if not file_path.is_absolute() and unlabeled_dir is not None:
                         if check_content:
-                            file_path = _source_path(unlabeled_dir, file_path)
+                            file_path = _source_path(unlabeled_dir, file_path, jsonl=True)
                         elif (cand := unlabeled_dir / file_path.name).exists():
                             file_path = cand
                     boxes = []
@@ -359,10 +367,10 @@ def build_dataset(
     real_image_entries: list[tuple[dict[str, Any], Path | None]] = []
     if train_data is not None:
         need_source = link_mode != "none" or bool(holdouts)
-        if need_source and train_images_dir is None:
-            raise ValueError("--train-annotations requires --train-images-dir for linking or content checks")
-        if holdouts and train_images_dir is not None and not train_images_dir.is_dir():
-            raise FileNotFoundError(f"Missing --train-images-dir: {train_images_dir}")
+        if holdouts:
+            require_train_images(train_images_dir)
+        elif need_source and train_images_dir is None:
+            raise ValueError("--train-annotations requires --train-images-dir for linking")
         for im in sorted(train_data.get("images", []), key=lambda x: int(x["id"])):
             img_id, fn_raw, w, h = int(im["id"]), str(im["file_name"]), int(im["width"]), int(im["height"])
             fn, stem = Path(fn_raw).name, _norm_stem(Path(fn_raw).name)
