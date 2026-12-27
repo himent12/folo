@@ -263,13 +263,13 @@ pub struct TrainConfig {
     /// FOLO v2 only: loss weight for the opt-in training-only auxiliary backbone supervision head
     /// (`AuxBackboneHead` on backbone `[P3, P4, P5]`, `0.0` = disabled, valid `0.0..=10.0`; zero extra
     /// inference parameters or FLOPs).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub aux_head_gain: f32,
     /// When starting from `--weights`, load `ema.*` weights (if present) instead of raw live weights.
     pub transfer_load_ema: bool,
     /// When starting from `--weights`, partially copy classification output rows whose class names
     /// match between the source checkpoint and target dataset (default `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transfer_match_classes: bool,
     /// On a transfer run (`--weights`), clamp `warmup_bias_lr` to at most this value when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,7 +294,7 @@ pub struct TrainConfig {
     pub keep_last_epochs: u32,
     /// Opt-in class-balanced Repeat-Factor Sampling threshold `t` in `0.0..=1.0` (Gupta et al. 2019;
     /// `0.0` disables with zero overhead and is omitted from serialized JSON).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub repeat_factor_t: f32,
 }
 
@@ -319,7 +319,7 @@ pub struct MuSgdConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normuon_beta2: Option<f64>,
     /// Opt-in Cautious update masking (`u · g > 0` mask) on every MuSGD parameter group (default `false`).
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cautious: bool,
 }
 
@@ -441,17 +441,11 @@ fn legacy_musgd_config() -> MuSgdConfig {
 fn default_one() -> usize {
     1
 }
-fn is_false(b: &bool) -> bool {
-    !*b
-}
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
-}
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
 }
 
 /// `min(available cores, 16)`.

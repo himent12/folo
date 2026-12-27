@@ -276,10 +276,11 @@ pub fn fdr_summary(box_logits: &Tensor, reg_max: usize, bins_norm: &Tensor) -> R
 mod gpu_train_tests {
     use super::*;
     use crate::model::blocks::Init;
-    use crate::model::v2::fdr::LoopedFdrHead;
+    use crate::model::v2::fdr::{LoopedFdrHead, randomize_fdr};
+    use crate::test_util::{f32v, test_gpu_context};
     use folo_core::rng::Rng;
-    use folo_core::{Device, with_autocast};
-    use folo_nn::{Forward, Module, init};
+    use folo_core::with_autocast;
+    use folo_nn::{Forward, Module};
 
     /// Unfused reference matching `LoopedFdrHead::refine_level_with_cls_feat` (uses `fdr_summary_ref`
     /// and `FdrStepFilm::apply_ref`, bypassing the fused GPU kernels).
@@ -294,138 +295,77 @@ mod gpu_train_tests {
         let cls_ctx = fdr.project_cls_ctx(Some(feat_cls))?;
         let bins = fdr.bins_on(box_logits.device())?;
         let feat_dt = feat_box.dtype();
+        let cast = |t: Tensor, dt: DType| if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) };
         for k in 0..fdr.loops {
-            let s_f32 = fdr_summary_ref(&box_logits, fdr.reg_max, &bins)?;
-            let summary = if s_f32.dtype() == feat_dt { s_f32 } else { s_f32.to_dtype(feat_dt)? };
-            let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-            let pre = fdr.in_proj.forward(&inp)?;
+            let summary = cast(fdr_summary_ref(&box_logits, fdr.reg_max, &bins)?, feat_dt)?;
+            let pre = fdr.in_proj.forward(&Tensor::cat(&[feat_box, &summary], 1)?)?;
             let h = match &cls_ctx {
-                Some(cc) => {
-                    let cc = if cc.dtype() == pre.dtype() { cc.clone() } else { cc.to_dtype(pre.dtype())? };
-                    pre.add(&cc)?.silu()?
-                }
+                Some(cc) => pre.add(&cast(cc.clone(), pre.dtype())?)?.silu()?,
                 None => pre.silu()?,
             };
-            let h = fdr.dw_conv.forward(&h)?;
-            let h = fdr.steps.items()[k].apply_ref(&h)?;
-            let add_d = |base: &Tensor, delta: Tensor| -> Result<Tensor> {
-                let d = if delta.dtype() == base.dtype() { delta } else { delta.to_dtype(base.dtype())? };
-                Ok(base.add(&d)?)
-            };
-            box_logits = add_d(&box_logits, fdr.box_delta.forward(&h)?)?;
-            cls_logits = add_d(&cls_logits, fdr.cls_delta.forward(&h)?)?;
-            iou_logits = add_d(&iou_logits, fdr.iou_delta.as_ref().unwrap().forward(&h)?)?;
+            let h = fdr.steps.items()[k].apply_ref(&fdr.dw_conv.forward(&h)?)?;
+            box_logits = box_logits.add(&cast(fdr.box_delta.forward(&h)?, box_logits.dtype())?)?;
+            cls_logits = cls_logits.add(&cast(fdr.cls_delta.forward(&h)?, cls_logits.dtype())?)?;
+            iou_logits =
+                iou_logits.add(&cast(fdr.iou_delta.as_ref().unwrap().forward(&h)?, iou_logits.dtype())?)?;
         }
         Ok((box_logits, cls_logits, iou_logits))
     }
 
-    fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
-        let t32 = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() };
-        let c = if t32.device().is_cpu() { t32 } else { t32.to_device(Device::Cpu).unwrap() };
-        c.to_vec::<f32>().unwrap()
-    }
-
     #[test]
     fn looped_fdr_gpu_training_fwd_bwd_parity_f32_and_amp() {
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
+        let Some((dev, ctx)) = test_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 6 {
             return;
         }
-        let Ok(dev) = folo_gpu::init() else { return };
-        let has_f16 = ctx.caps().shader_f16;
-
-        let modes: Vec<(&str, bool, f32, f32)> = if has_f16 {
-            vec![("F32", false, 3e-4, 5e-4), ("F16-AMP", true, 2e-2, 5e-2)]
-        } else {
-            vec![("F32", false, 3e-4, 5e-4)]
-        };
+        let mut modes = vec![("F32", false, 3e-4, 5e-4)];
+        if ctx.caps().shader_f16 {
+            modes.push(("F16-AMP", true, 2e-2, 5e-2));
+        }
 
         for (tag, amp, fwd_tol, bwd_tol) in modes {
             let mut rng = Rng::seed(3377);
             let mut fdr =
                 LoopedFdrHead::new_with_cls_ctx(16, 12, 16, 5, 2, true, true, &mut Init::new(&mut rng))
                     .unwrap();
-            for t in [
-                &fdr.cls_proj.as_ref().unwrap().weight,
-                &fdr.box_delta.weight,
-                fdr.box_delta.bias.as_ref().unwrap(),
-                &fdr.cls_delta.weight,
-                fdr.cls_delta.bias.as_ref().unwrap(),
-                &fdr.iou_delta.as_ref().unwrap().weight,
-                fdr.iou_delta.as_ref().unwrap().bias.as_ref().unwrap(),
-            ] {
-                init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -0.2, 0.2, &mut rng)).unwrap();
-            }
-            for s in fdr.steps.items() {
-                init::copy_(&s.step_gamma, &Tensor::rand_uniform([16], -0.6, 0.6, &mut rng)).unwrap();
-                init::copy_(&s.bias, &Tensor::rand_uniform([16], -0.25, 0.25, &mut rng)).unwrap();
-            }
+            randomize_fdr(&fdr, 0.2, 0.6, 0.25, &mut rng);
             fdr.to_device(dev).unwrap();
 
-            let (b, h, w) = (2usize, 6usize, 8usize);
-            let mk = |shape: &[usize], dt: DType, rng: &mut Rng| {
-                let t = Tensor::rand_uniform(shape, -1.0, 1.0, rng).to_device(dev).unwrap();
-                let t = if dt == DType::F16 { t.to_dtype(DType::F16).unwrap() } else { t };
-                t.detach().requires_grad_()
+            let (b, h, w, act_dt) = (2usize, 6usize, 8usize, if amp { DType::F16 } else { DType::F32 });
+            let mk = |c: usize, rng: &mut Rng| {
+                let t = Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, rng).to_device(dev).unwrap();
+                (if amp { t.to_dtype(act_dt).unwrap() } else { t }).detach().requires_grad_()
             };
-            let act_dt = if amp { DType::F16 } else { DType::F32 };
-            let feat_u = mk(&[b, 16, h, w], act_dt, &mut rng);
-            let fcls_u = mk(&[b, 12, h, w], act_dt, &mut rng);
-            let bx_u = mk(&[b, 64, h, w], act_dt, &mut rng);
-            let cx_u = mk(&[b, 5, h, w], act_dt, &mut rng);
-            let ix_u = mk(&[b, 1, h, w], act_dt, &mut rng);
-
-            let feat_f = feat_u.detach().requires_grad_();
-            let fcls_f = fcls_u.detach().requires_grad_();
-            let bx_f = bx_u.detach().requires_grad_();
-            let cx_f = cx_u.detach().requires_grad_();
-            let ix_f = ix_u.detach().requires_grad_();
-
-            let wb = Tensor::randn([b, 64, h, w], 0.0, 0.3, &mut rng).to_device(dev).unwrap();
-            let wc = Tensor::randn([b, 5, h, w], 0.0, 0.3, &mut rng).to_device(dev).unwrap();
-            let wi = Tensor::randn([b, 1, h, w], 0.0, 0.3, &mut rng).to_device(dev).unwrap();
-            let (wb, wc, wi) = if amp {
-                (
-                    wb.to_dtype(DType::F16).unwrap(),
-                    wc.to_dtype(DType::F16).unwrap(),
-                    wi.to_dtype(DType::F16).unwrap(),
-                )
-            } else {
-                (wb, wc, wi)
+            let mk_w = |c: usize, rng: &mut Rng| {
+                let t = Tensor::randn([b, c, h, w], 0.0, 0.3, rng).to_device(dev).unwrap();
+                if amp { t.to_dtype(act_dt).unwrap() } else { t }
             };
+            let u = [mk(16, &mut rng), mk(12, &mut rng), mk(64, &mut rng), mk(5, &mut rng), mk(1, &mut rng)];
+            let f: [Tensor; 5] = std::array::from_fn(|i| u[i].detach().requires_grad_());
+            let (wb, wc, wi) = (mk_w(64, &mut rng), mk_w(5, &mut rng), mk_w(1, &mut rng));
 
             let eval_loss = |bx: &Tensor, cx: &Tensor, ix: &Tensor| {
-                bx.mul(&wb)
-                    .unwrap()
-                    .mean_all()
-                    .unwrap()
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .add(&cx.mul(&wc).unwrap().mean_all().unwrap().to_dtype(DType::F32).unwrap())
-                    .unwrap()
-                    .add(&ix.mul(&wi).unwrap().mean_all().unwrap().to_dtype(DType::F32).unwrap())
-                    .unwrap()
+                let term = |x: &Tensor, wt: &Tensor| {
+                    x.mul(wt).unwrap().mean_all().unwrap().to_dtype(DType::F32).unwrap()
+                };
+                term(bx, &wb).add(&term(cx, &wc)).unwrap().add(&term(ix, &wi)).unwrap()
             };
 
             let ((bx_ref, cx_ref, ix_ref), g_ref) = with_autocast(amp, || {
                 let (bx, cx, ix) =
-                    refine_level_unfused(&fdr, &feat_u, &fcls_u, bx_u.clone(), cx_u.clone(), ix_u.clone())
+                    refine_level_unfused(&fdr, &u[0], &u[1], u[2].clone(), u[3].clone(), u[4].clone())
                         .unwrap();
                 let g = eval_loss(&bx, &cx, &ix).backward().unwrap();
                 ((bx, cx, ix), g)
             });
-
             let ((bx_fus, cx_fus, ix_fus), g_fus) = with_autocast(amp, || {
                 let (bx, cx, ix, aux) = fdr
                     .refine_level_with_cls_feat(
-                        &feat_f,
-                        Some(&fcls_f),
-                        bx_f.clone(),
-                        cx_f.clone(),
-                        Some(ix_f.clone()),
+                        &f[0],
+                        Some(&f[1]),
+                        f[2].clone(),
+                        f[3].clone(),
+                        Some(f[4].clone()),
                         true,
                     )
                     .unwrap();
@@ -436,7 +376,7 @@ mod gpu_train_tests {
             });
 
             let check = |name: &str, got: &Tensor, want: &Tensor, tol: f32| {
-                let (gv, wv) = (to_cpu_f32(got), to_cpu_f32(want));
+                let (gv, wv) = (f32v(got), f32v(want));
                 assert_eq!(gv.len(), wv.len(), "{tag} {name} len");
                 for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
                     let diff = (a - b).abs();
@@ -447,15 +387,16 @@ mod gpu_train_tests {
                 }
             };
 
-            check("box_out", &bx_fus, &bx_ref, fwd_tol);
-            check("cls_out", &cx_fus, &cx_ref, fwd_tol);
-            check("iou_out", &ix_fus, &ix_ref, fwd_tol);
-            check("d_feat_box", g_fus.get(&feat_f).unwrap(), g_ref.get(&feat_u).unwrap(), bwd_tol);
-            check("d_feat_cls", g_fus.get(&fcls_f).unwrap(), g_ref.get(&fcls_u).unwrap(), bwd_tol);
-            check("d_box_in", g_fus.get(&bx_f).unwrap(), g_ref.get(&bx_u).unwrap(), bwd_tol);
-            check("d_cls_in", g_fus.get(&cx_f).unwrap(), g_ref.get(&cx_u).unwrap(), bwd_tol);
-            check("d_iou_in", g_fus.get(&ix_f).unwrap(), g_ref.get(&ix_u).unwrap(), bwd_tol);
-
+            for (name, g, w) in
+                [("box_out", &bx_fus, &bx_ref), ("cls_out", &cx_fus, &cx_ref), ("iou_out", &ix_fus, &ix_ref)]
+            {
+                check(name, g, w, fwd_tol);
+            }
+            for (i, name) in
+                ["d_feat_box", "d_feat_cls", "d_box_in", "d_cls_in", "d_iou_in"].into_iter().enumerate()
+            {
+                check(name, g_fus.get(&f[i]).unwrap(), g_ref.get(&u[i]).unwrap(), bwd_tol);
+            }
             for (name, p) in fdr.named_parameters() {
                 let gf = g_fus.get(&p).unwrap_or_else(|| panic!("{tag}: missing fused grad for {name}"));
                 let gr = g_ref.get(&p).unwrap_or_else(|| panic!("{tag}: missing ref grad for {name}"));

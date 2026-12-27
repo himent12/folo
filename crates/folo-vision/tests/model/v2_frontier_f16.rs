@@ -62,11 +62,6 @@ fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tenso
     mid.add(&ffn_out.mul(&g2).unwrap()).unwrap()
 }
 
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-}
-
 #[test]
 fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     let mut rng = CoreRng::seed(901);
@@ -100,12 +95,8 @@ fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     let x_g = unif(&mut rng, [2, 16, 4, 4], 0.3);
     let w_g = unif(&mut rng, [2, 16, 4, 4], 0.4);
     let cfg = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 902 };
-    grad_check_with(
-        |v| aa.forward(&v[0]).map_err(|e| folo_core::Error::Autograd(e.to_string()))?.mul(&w_g)?.mean_all(),
-        std::slice::from_ref(&x_g),
-        &cfg,
-    )
-    .unwrap();
+    grad_check_with(|v| nn_err(aa.forward(&v[0]))?.mul(&w_g)?.mean_all(), std::slice::from_ref(&x_g), &cfg)
+        .unwrap();
 
     // 3. Finite-difference gradient check for AifiBlock (batch=2, non-square spatial grid).
     let aifi = AifiBlock::new(16, 4, &mut Init::new(&mut rng)).unwrap();
@@ -114,12 +105,8 @@ fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     aifi.eval();
     let x_a = unif(&mut rng, [2, 16, 2, 3], 0.3);
     let w_a = unif(&mut rng, [2, 16, 2, 3], 0.4);
-    grad_check_with(
-        |v| aifi.forward(&v[0]).map_err(|e| folo_core::Error::Autograd(e.to_string()))?.mul(&w_a)?.mean_all(),
-        std::slice::from_ref(&x_a),
-        &cfg,
-    )
-    .unwrap();
+    grad_check_with(|v| nn_err(aifi.forward(&v[0]))?.mul(&w_a)?.mean_all(), std::slice::from_ref(&x_a), &cfg)
+        .unwrap();
 }
 
 // Train both attention blocks against the same CPU reference. AreaAttention uses
@@ -165,7 +152,7 @@ fn check_attention<B: Forward + Module>(
         "{label} AMP train must dispatch flash_attn_fwd_coop_lse; ops={:?}",
         fwd_ops.iter().map(|o| o.name).collect::<Vec<_>>()
     );
-    let y_amp_cpu = f32s(&y_amp.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
+    let y_amp_cpu = f32_host(&y_amp);
     let fwd_err = max_abs_diff(&y_amp_cpu, &f32s(&y_ref));
     assert!(fwd_err < 3e-2, "{label} AMP fwd diff vs CPU F32: {fwd_err}");
 
@@ -183,10 +170,7 @@ fn check_attention<B: Forward + Module>(
     let inv_scale = scaler.inv_scale();
     for ((name, p_cpu), (_, p_gpu)) in cpu.named_parameters().into_iter().zip(gpu.named_parameters()) {
         let gg = g_amp.get(&p_gpu).unwrap_or_else(|| panic!("missing AMP grad for {name}"));
-        let gv: Vec<f32> = f32s(&gg.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap())
-            .into_iter()
-            .map(|v| v * inv_scale)
-            .collect();
+        let gv: Vec<f32> = f32_host(gg).into_iter().map(|v| v * inv_scale).collect();
         assert!(gv.iter().all(|v| v.is_finite()), "non-finite AMP GradScaler grad on {label} `{name}`");
         let gr = f32s(g_ref.get(&p_cpu).unwrap());
         let max_ref = gr.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -223,10 +207,7 @@ fn check_attention<B: Forward + Module>(
         inf_ops.iter().any(|op| op.name == "flash_attn_fwd_coop"),
         "{label} F16 inference must dispatch flash_attn_fwd_coop"
     );
-    let inf_err = max_abs_diff(
-        &f32s(&y_f16.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap()),
-        &f32s(&reference),
-    );
+    let inf_err = max_abs_diff(&f32_host(&y_f16), &f32s(&reference));
     assert!(inf_err < 3e-2, "{label} F16 inference diff vs CPU F32: {inf_err}");
 }
 #[test]
@@ -296,82 +277,41 @@ fn frontier_v2_forward_plans_f32_and_f16_alternating_shapes() {
         (m_cpu.forward(&x_sq_cpu).unwrap(), m_cpu.forward(&x_rect_cpu).unwrap())
     };
 
-    // 1. F32 GPU ForwardPlans replay across alternating 64x64 and 64x96 shapes.
-    let mut m_f32 = m_cpu.fused_eval_clone().unwrap();
-    m_f32.to_device(dev).unwrap();
-    m_f32.set_forward_plans(true);
-    let x_sq_f32 = x_sq_cpu.to_device(dev).unwrap();
-    let x_rect_f32 = x_rect_cpu.to_device(dev).unwrap();
-    {
+    let check_alternating = |dtype: DType, tol: f32, tag: &str| -> (FoloV2Model, Tensor) {
+        let mut m = m_cpu.fused_eval_clone().unwrap();
+        m.to_device(dev).unwrap();
+        if dtype != DType::F32 {
+            m.to_dtype(dtype).unwrap();
+        }
+        m.set_forward_plans(true);
+        let x_sq = x_sq_cpu.to_device(dev).unwrap().to_dtype(dtype).unwrap();
+        let x_rect = x_rect_cpu.to_device(dev).unwrap().to_dtype(dtype).unwrap();
         let _g = no_grad();
-        let _s1 = m_f32.forward(&x_sq_f32).unwrap();
-        let _r1 = m_f32.forward(&x_rect_f32).unwrap();
-        let s2 = m_f32.forward(&x_sq_f32).unwrap();
-        let r2 = m_f32.forward(&x_rect_f32).unwrap();
-        let replays_before = m_f32.plan_replays();
-        let s3 = m_f32.forward(&x_sq_f32).unwrap();
-        let r3 = m_f32.forward(&x_rect_f32).unwrap();
-        assert!(m_f32.plan_refusal().is_none(), "F32 plan refusal: {:?}", m_f32.plan_refusal());
-        assert_eq!(
-            m_f32.plan_replays(),
-            replays_before + 2,
-            "expected 2 untraced F32 plan replays across alternating shapes"
-        );
-        assert_eq!(
-            f32s(&s2.box_raw.to_device(Device::Cpu).unwrap()),
-            f32s(&s3.box_raw.to_device(Device::Cpu).unwrap()),
-            "F32 ForwardPlans 64x64 replay mismatch"
-        );
-        assert_eq!(
-            f32s(&r2.box_raw.to_device(Device::Cpu).unwrap()),
-            f32s(&r3.box_raw.to_device(Device::Cpu).unwrap()),
-            "F32 ForwardPlans 64x96 replay mismatch"
-        );
-        let d_sq = max_abs_diff(&f32s(&s3.box_raw.to_device(Device::Cpu).unwrap()), &f32s(&ref_sq.box_raw));
-        let d_rect =
-            max_abs_diff(&f32s(&r3.box_raw.to_device(Device::Cpu).unwrap()), &f32s(&ref_rect.box_raw));
-        assert!(d_sq < 2e-3 && d_rect < 2e-3, "F32 GPU vs CPU mismatch: sq={d_sq}, rect={d_rect}");
-    }
-
-    // 2. F16 GPU ForwardPlans replay across alternating 64x64 and 64x96 shapes (exercises F16 AIFI PE cache).
-    if ctx.caps().shader_f16 {
-        let mut m_f16 = m_cpu.fused_eval_clone().unwrap();
-        m_f16.to_device(dev).unwrap();
-        m_f16.to_dtype(DType::F16).unwrap();
-        m_f16.set_forward_plans(true);
-        let x_sq_f16 = x_sq_f32.to_dtype(DType::F16).unwrap();
-        let x_rect_f16 = x_rect_f32.to_dtype(DType::F16).unwrap();
-        let _g = no_grad();
-        let _s1 = m_f16.forward(&x_sq_f16).unwrap();
-        let _r1 = m_f16.forward(&x_rect_f16).unwrap();
-        let s2 = m_f16.forward(&x_sq_f16).unwrap();
-        let r2 = m_f16.forward(&x_rect_f16).unwrap();
-        let replays_before = m_f16.plan_replays();
-        let s3 = m_f16.forward(&x_sq_f16).unwrap();
-        let r3 = m_f16.forward(&x_rect_f16).unwrap();
-        assert!(m_f16.plan_refusal().is_none(), "F16 plan refusal: {:?}", m_f16.plan_refusal());
-        assert_eq!(
-            m_f16.plan_replays(),
-            replays_before + 2,
-            "expected 2 untraced F16 plan replays across alternating shapes"
-        );
-        let s2v = f32s(&s2.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
-        let s3v = f32s(&s3.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
-        let r2v = f32s(&r2.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
-        let r3v = f32s(&r3.box_raw.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap());
-        assert_eq!(s2v, s3v, "F16 ForwardPlans 64x64 replay mismatch");
-        assert_eq!(r2v, r3v, "F16 ForwardPlans 64x96 replay mismatch");
+        let _ = (m.forward(&x_sq).unwrap(), m.forward(&x_rect).unwrap());
+        let (s2, r2) = (m.forward(&x_sq).unwrap(), m.forward(&x_rect).unwrap());
+        let replays_before = m.plan_replays();
+        let (s3, r3) = (m.forward(&x_sq).unwrap(), m.forward(&x_rect).unwrap());
+        assert!(m.plan_refusal().is_none(), "{tag} plan refusal: {:?}", m.plan_refusal());
+        assert_eq!(m.plan_replays(), replays_before + 2, "expected 2 untraced {tag} plan replays");
+        let (s2v, s3v, r2v, r3v) =
+            (f32_host(&s2.box_raw), f32_host(&s3.box_raw), f32_host(&r2.box_raw), f32_host(&r3.box_raw));
+        assert_eq!(s2v, s3v, "{tag} ForwardPlans 64x64 replay mismatch");
+        assert_eq!(r2v, r3v, "{tag} ForwardPlans 64x96 replay mismatch");
         assert!(s3v.iter().all(|v| v.is_finite()) && r3v.iter().all(|v| v.is_finite()));
-        let d_sq = max_abs_diff(&s3v, &f32s(&ref_sq.box_raw));
-        let d_rect = max_abs_diff(&r3v, &f32s(&ref_rect.box_raw));
-        assert!(d_sq < 5e-2 && d_rect < 5e-2, "F16 ForwardPlans vs CPU F32 diff: sq={d_sq}, rect={d_rect}");
+        let (d_sq, d_rect) =
+            (max_abs_diff(&s3v, &f32s(&ref_sq.box_raw)), max_abs_diff(&r3v, &f32s(&ref_rect.box_raw)));
+        assert!(d_sq < tol && d_rect < tol, "{tag} ForwardPlans vs CPU F32 diff: sq={d_sq}, rect={d_rect}");
+        (m, x_sq)
+    };
 
-        // Separately trace an F16 forward (outside plan-replay checks) to confirm all 3 attention blocks use coop_f16.
+    check_alternating(DType::F32, 2e-3, "F32");
+    if ctx.caps().shader_f16 {
+        let (m_f16, x_sq_f16) = check_alternating(DType::F16, 5e-2, "F16");
         if ctx.tensor_cores() {
+            let _g = no_grad();
             ctx.trace_begin();
             let _ = m_f16.forward(&x_sq_f16).unwrap();
-            let traced_ops = ctx.trace_end();
-            let coop_count = traced_ops.iter().filter(|op| op.name == "flash_attn_fwd_coop").count();
+            let coop_count = ctx.trace_end().iter().filter(|op| op.name == "flash_attn_fwd_coop").count();
             assert_eq!(coop_count, 3, "expected 1 AreaAttention + 2 AIFI coop_f16 dispatches in F16 forward");
         }
     }

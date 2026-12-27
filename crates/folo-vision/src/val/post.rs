@@ -258,39 +258,28 @@ impl<'a> Post<'a> {
             if pixels.len() != dets.len() * stride || meta.len() != dets.len() {
                 return Err(Error::Dataset("edge pixels and detections disagree on batch size".into()));
             }
-            if mirrored_width.is_some() {
+            let mirrored = mirrored_width.is_some();
+            if mirrored {
                 pixels.par_chunks_exact_mut(width).for_each(<[_]>::reverse);
-                dets.par_iter_mut().zip(&meta).zip(pixels.par_chunks_exact(stride)).for_each(
-                    |((ds, m), p)| {
-                        let rw = (m.orig_size[0] as f32 * m.ratio[0]).round();
-                        let mirrored_m =
-                            folo_data::ImageMeta { pad: [width as f32 - rw - m.pad[0], m.pad[1]], ..*m };
-                        crate::edges::refine_planar(
-                            p,
-                            width,
-                            &mirrored_m,
-                            ds,
-                            cfg.edge_max_area_frac,
-                            cfg.edge_table.as_deref(),
-                        );
-                    },
+            }
+            dets.par_iter_mut().zip(&meta).zip(pixels.par_chunks_exact(stride)).for_each(|((ds, m), p)| {
+                let eff = if mirrored {
+                    let rw = (m.orig_size[0] as f32 * m.ratio[0]).round();
+                    folo_data::ImageMeta { pad: [width as f32 - rw - m.pad[0], m.pad[1]], ..*m }
+                } else {
+                    *m
+                };
+                crate::edges::refine_planar(
+                    p,
+                    width,
+                    &eff,
+                    ds,
+                    cfg.edge_max_area_frac,
+                    cfg.edge_table.as_deref(),
                 );
-            } else {
-                dets.par_iter_mut().zip(&meta).zip(pixels.par_chunks_exact(stride)).for_each(
-                    |((ds, m), p)| {
-                        crate::edges::refine_planar(
-                            p,
-                            width,
-                            m,
-                            ds,
-                            cfg.edge_max_area_frac,
-                            cfg.edge_table.as_deref(),
-                        );
-                    },
-                );
-                if let Some(pool) = &self.edge_recycler {
-                    pool.recycle_u8(pixels);
-                }
+            });
+            if !mirrored && let Some(pool) = &self.edge_recycler {
+                pool.recycle_u8(pixels);
             }
         }
         let mut current = Predicted { dets, meta, truths, mirrored_width };

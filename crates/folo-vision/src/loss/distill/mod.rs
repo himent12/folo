@@ -33,14 +33,8 @@ pub const DEFAULT_CWD_TEMPERATURE: f32 = 4.0;
 /// Default VFM P5 cosine feature distillation gain (`1.0`) when `--vfm-dir` is enabled on the CLI.
 pub const DEFAULT_VFM_GAIN: f32 = 1.0;
 
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
 fn is_default_cwd_temperature(v: &f32) -> bool {
     *v == DEFAULT_CWD_TEMPERATURE
-}
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 /// `TrainConfig.distill` (docs/MODEL.md §8.9): teacher path/name and distillation loss settings.
@@ -61,18 +55,18 @@ pub struct DistillConfig {
     /// `T`, temperature of the DFL softmaxes (`> 0`).
     pub temperature: f32,
     /// BCKD focal disagreement exponent `γ` (`0.0` = legacy dense Bernoulli KL).
-    #[serde(skip_serializing_if = "is_zero_f32")]
+    #[serde(skip_serializing_if = "crate::is_zero_f32")]
     pub bckd_gamma: f32,
     /// GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gt_verify: bool,
     /// Box + Cls CrossKD gain multiplier (`0.0` = disabled; zero-adapter when head widths match,
     /// training-only `1×1` adapters across mismatched `folo2` scales; docs/MODEL.md §8.9, §11.1).
-    #[serde(skip_serializing_if = "is_zero_f32")]
+    #[serde(skip_serializing_if = "crate::is_zero_f32")]
     pub cross_kd_gain: f32,
     /// Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain on `[P3, P4, P5]` neck
     /// features (`0.0` = disabled; docs/MODEL.md §8.9).
-    #[serde(skip_serializing_if = "is_zero_f32")]
+    #[serde(skip_serializing_if = "crate::is_zero_f32")]
     pub cwd_gain: f32,
     /// Spatial softmax temperature `T` (`0.05..=100.0`, default `4.0`) for [`cwd_loss`].
     #[serde(skip_serializing_if = "is_default_cwd_temperature")]
@@ -83,14 +77,14 @@ pub struct DistillConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vfm_dir: Option<String>,
     /// Precomputed VFM P5 (stride-32) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
-    #[serde(skip_serializing_if = "is_zero_f32")]
+    #[serde(skip_serializing_if = "crate::is_zero_f32")]
     pub vfm_gain: f32,
     /// Opt-in precomputed VFM P4 (stride-16) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub vfm_p4_gain: f32,
     /// Opt-in localization-quality IoU-head distillation gain (`0.0` = disabled; requires a FOLO v2
     /// student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub iou_gain: f32,
 }
 
@@ -316,20 +310,67 @@ pub struct DistillTargets {
     pub box_prob: Tensor,
 }
 
+/// Reject tensors outside the two supported floating-point dtypes.
+pub(super) fn check_f32_or_f16(op: &'static str, t: &Tensor) -> Result<()> {
+    match t.dtype() {
+        DType::F32 | DType::F16 => Ok(()),
+        got => Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got }),
+    }
+}
+
+/// Return the input in a floating-point format supported by distillation.
+pub(super) fn as_f32_or_f16(op: &'static str, t: &Tensor) -> Result<Tensor> {
+    match t.dtype() {
+        DType::F32 => Ok(t.clone()),
+        DType::F16 => t.to_dtype(DType::F32),
+        got => Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got }),
+    }
+}
+
+/// Check the device, dtype and scalar shape of the inverse normalizer.
+pub(super) fn check_inv_normaliser(
+    op: &'static str,
+    dev: folo_core::Device,
+    inv_normaliser: &Tensor,
+) -> Result<()> {
+    if inv_normaliser.device() != dev {
+        return Err(folo_core::Error::DeviceMismatch { op, lhs: dev, rhs: inv_normaliser.device() });
+    }
+    if inv_normaliser.dtype() != DType::F32 {
+        return Err(folo_core::Error::DTypeMismatch {
+            op,
+            expected: DType::F32,
+            got: inv_normaliser.dtype(),
+        });
+    }
+    if !inv_normaliser.dims().is_empty() {
+        return Err(invalid(format!(
+            "{op}: inv_normaliser {:?} must be a rank-0 scalar",
+            inv_normaliser.dims()
+        )));
+    }
+    Ok(())
+}
+
+/// Compute the per-element Bernoulli entropy in nats, including the endpoints.
+pub(super) fn bernoulli_entropy(p: &Tensor) -> Result<Tensor> {
+    let tiny = f32::MIN_POSITIVE;
+    let xlogx = |t: &Tensor| t.mul(&t.clamp(tiny, f32::MAX)?.log()?);
+    xlogx(p)?.add(&xlogx(&p.rsub_scalar(1.0)?)?)?.neg()
+}
+
 impl DistillTargets {
     /// Build distillation targets from `view`.
     pub fn new(view: &TeacherView) -> Result<Self> {
         let _g = no_grad();
         let (p, s) = (&view.cls_prob, &view.box_prob);
         let (b, _, a) = p.dims3()?;
-        let tiny = f32::MIN_POSITIVE;
-        let xlogx = |t: &Tensor| t.mul(&t.clamp(tiny, f32::MAX)?.log()?);
-        let cls_entropy = xlogx(p)?.add(&xlogx(&p.rsub_scalar(1.0)?)?)?.neg()?;
+        let cls_entropy = bernoulli_entropy(p)?;
         let q = p.max(1, false)?.reshape([b, 1, 1, a])?;
         Ok(Self {
             cls_prob: p.clone(),
             cls_entropy,
-            box_log_prob: s.clamp(tiny, f32::MAX)?.log()?,
+            box_log_prob: s.clamp(f32::MIN_POSITIVE, f32::MAX)?.log()?,
             box_weight: s.mul(&q)?,
             box_prob: s.clone(),
         })

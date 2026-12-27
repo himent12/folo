@@ -4,6 +4,14 @@ use crate::loss::{ImageTargets, LossConfig, assign_batch};
 use folo_core::{Tensor, rng::Rng};
 
 #[test]
+fn assignment_diagnostics_validate_exponents_before_nwd() {
+    let mut cfg = AssignDiagConfig::default();
+    cfg.tal.alpha = -1.0;
+    cfg.tal.nwd_weight = 2.0;
+    assert_eq!(cfg.validate().unwrap_err(), "tal.alpha must be finite and >= 0, got -1");
+}
+
+#[test]
 fn bit_exact_positive_count_and_tss_parity_with_assign_batch() {
     let anchors = make_anchors(96, 320, &[8, 16, 32], 0.5);
     let (b, nc, rm, a) = (3usize, 2usize, 16usize, anchors.len());

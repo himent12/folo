@@ -32,8 +32,8 @@ use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, ModuleList, Result};
 use crate::decode::Anchors;
 use crate::model::blocks::{Init, Sppf, impl_fuse, impl_module_children};
 use crate::model::{
-    HeadMode, check_model_hw, check_model_input, clone_active_int8, copy_named_tensors, finalize_eval_clone,
-    impl_detector_common, quant, validate_set_int8,
+    HeadMode, clone_active_int8, copy_named_tensors, finalize_eval_clone, impl_detector_common, quant,
+    validate_set_int8,
 };
 
 pub use aifi::{AifiBlock, build_2d_sincos_pe_vec, default_aifi_heads};
@@ -66,6 +66,43 @@ pub(super) fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Resul
     } else {
         Ok(t.clone())
     }
+}
+
+/// Choose a compatible number of attention heads for the channel count.
+pub(super) fn default_heads(channels: usize, target_hd: usize, min_heads: usize) -> usize {
+    let desired = (channels / target_hd).max(min_heads).min(channels.max(1));
+    if let Some(h) =
+        (1..=desired).rev().find(|&h| channels.is_multiple_of(h) && (channels / h).is_multiple_of(16))
+    {
+        return h;
+    }
+    (1..=desired).rev().find(|&h| channels.is_multiple_of(h)).unwrap_or(1)
+}
+
+/// Validate an NCHW input and the channel count expected by the block.
+pub(super) fn validate_nchw_channels(
+    name: &str,
+    x: &Tensor,
+    expected: usize,
+) -> Result<(usize, usize, usize, usize)> {
+    let (b, c, h, w) =
+        x.dims4().map_err(|_| Error::Invalid(format!("{name}: expected NCHW, got {:?}", x.dims())))?;
+    if c != expected {
+        return Err(Error::Invalid(format!("{name}: expected {expected} channels, got {c}")));
+    }
+    Ok((b, c, h, w))
+}
+
+/// Check whether a convolution is an ungrouped pointwise projection with matching channels.
+pub(super) fn is_plain_1x1(c: &folo_nn::Conv2d, want_in: Option<usize>, want_out: usize) -> bool {
+    let g = c.config();
+    want_in.is_none_or(|i| g.in_channels == i)
+        && g.out_channels == want_out
+        && g.kernel == 1
+        && g.stride == 1
+        && g.padding == 0
+        && g.dilation == 1
+        && g.groups == 1
 }
 
 /// Active compute dtype for `AreaAttentionBlock` and `AifiBlock`: uses autocast or `out_dtype` on
@@ -490,16 +527,6 @@ impl FoloV2Model {
         Ok((neck_out, bb_taps))
     }
 
-    /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
-    pub fn forward(&self, x: &Tensor) -> Result<HeadOutputV2> {
-        self.forward_head(x, self.head_mode)
-    }
-
-    /// [`FoloV2Model::forward`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
-    pub fn forward_with_pyramid(&self, x: &Tensor) -> Result<(HeadOutputV2, [Tensor; 3])> {
-        self.forward_head_with_pyramid(x, self.head_mode)
-    }
-
     /// Run the detector forward pass and also return the intermediate `o2m` [`CrossKdFeatures`]
     /// (`box.conv0` and `cls.align` outputs at `[P3, P4, P5]`) for CrossKD.
     pub fn forward_with_cross_features(&self, x: &Tensor) -> Result<(HeadOutputV2, CrossKdFeatures)> {
@@ -599,22 +626,16 @@ impl FoloV2Model {
         if feats.box_feats[0].device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
+    /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
+    pub fn forward(&self, x: &Tensor) -> Result<HeadOutputV2> {
+        self.forward_head(x, self.head_mode)
+    }
+
     /// Run the detector forward pass selecting `mode` in eval mode (in training mode, `o2m` and optional
     /// `o2o` both run). A fused eval-mode model on a GPU goes through its recorded plans
     /// ([`FoloV2Model::set_forward_plans`]).
     pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutputV2> {
-        if mode == HeadMode::O2o && !self.has_o2o() {
-            return Err(Error::Invalid(format!("{} has no one-to-one head branch", self.arch())));
-        }
-        if !x.device().is_cpu() && self.fused && !self.is_training() {
-            return self.forward_planned(x, mode);
-        }
-        let run = || -> Result<HeadOutputV2> {
-            let (h, w) = self.check_input(x)?;
-            let feats = self.forward_features(x)?;
-            self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)
-        };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        Ok(self.forward_head_inner(x, mode, false)?.0)
     }
 
     /// [`FoloV2Model::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
@@ -623,17 +644,27 @@ impl FoloV2Model {
         x: &Tensor,
         mode: HeadMode,
     ) -> Result<(HeadOutputV2, [Tensor; 3])> {
+        let (out, pyr) = self.forward_head_inner(x, mode, true)?;
+        Ok((out, pyr.expect("pyramid requested")))
+    }
+
+    fn forward_head_inner(
+        &self,
+        x: &Tensor,
+        mode: HeadMode,
+        with_pyramid: bool,
+    ) -> Result<(HeadOutputV2, Option<[Tensor; 3]>)> {
         if mode == HeadMode::O2o && !self.has_o2o() {
             return Err(Error::Invalid(format!("{} has no one-to-one head branch", self.arch())));
         }
         if !x.device().is_cpu() && self.fused && !self.is_training() {
-            return self.forward_planned_with_pyramid(x, mode);
+            return self.forward_planned_inner(x, mode, with_pyramid);
         }
-        let run = || -> Result<(HeadOutputV2, [Tensor; 3])> {
+        let run = || {
             let (h, w) = self.check_input(x)?;
             let feats = self.forward_features(x)?;
             let out = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)?;
-            Ok((out, feats))
+            Ok((out, with_pyramid.then_some(feats)))
         };
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
@@ -675,7 +706,12 @@ impl FoloV2Model {
     /// Eval forward through [`folo_gpu::ForwardPlans`]: with plans enabled ([`FoloV2Model::set_forward_plans`])
     /// and under `no_grad`, the second call per input shape, dtype, and head mode records the forward's GPU
     /// dispatches and later calls replay them bit for bit until any model tensor changes.
-    fn forward_planned(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutputV2> {
+    fn forward_planned_inner(
+        &self,
+        x: &Tensor,
+        mode: HeadMode,
+        with_pyramid: bool,
+    ) -> Result<(HeadOutputV2, Option<[Tensor; 3]>)> {
         let (h, w) = self.check_input(x)?;
         let o2o = mode == HeadMode::O2o && self.has_o2o();
         let has_iou = self.head.has_iou_head;
@@ -684,72 +720,42 @@ impl FoloV2Model {
             crate::model::each_tensor(self, f);
             extra.iter().for_each(&mut *f);
         };
-        let sig = self.plan_signature();
-        let mut out = self.plans.run(&[0, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {
-            let feats = self.forward_features(x)?;
-            let o = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, mode)?;
-            let mut tensors = Vec::with_capacity(2 + usize::from(o.iou_raw.is_some()));
-            tensors.extend([o.box_raw, o.cls_raw]);
-            if let Some(iou) = o.iou_raw {
-                tensors.push(iou);
+        let key = [if with_pyramid { 2 } else { 0 }, o2o as u64, has_iou as u64, self.plan_signature()];
+        let mut out = self.plans.run(&key, x, &tensors, |x| {
+            let [p3, p4, p5] = self.forward_features(x)?;
+            let o = self.head_from_features([&p3, &p4, &p5], h, w, mode)?;
+            let mut ts =
+                Vec::with_capacity(2 + 3 * usize::from(with_pyramid) + usize::from(o.iou_raw.is_some()));
+            ts.extend([o.box_raw, o.cls_raw]);
+            if with_pyramid {
+                ts.extend([p3, p4, p5]);
             }
-            Ok::<_, Error>(tensors)
+            if let Some(iou) = o.iou_raw {
+                ts.push(iou);
+            }
+            Ok::<_, Error>(ts)
         })?;
         let iou_raw = if has_iou { out.pop() } else { None };
-        let (Some(cls_raw), Some(box_raw)) = (out.pop(), out.pop()) else {
-            unreachable!("dense forward_planned returns box_raw and cls_raw");
+        let pyramid = if with_pyramid {
+            let (Some(p5), Some(p4), Some(p3)) = (out.pop(), out.pop(), out.pop()) else {
+                unreachable!("forward_planned_with_pyramid returns 3 pyramid levels");
+            };
+            Some([p3, p4, p5])
+        } else {
+            None
         };
-        Ok(self.make_head_output(
+        let (Some(cls_raw), Some(box_raw)) = (out.pop(), out.pop()) else {
+            unreachable!("forward_planned returns box_raw and cls_raw");
+        };
+        let head = self.make_head_output(
             box_raw,
             cls_raw,
             iou_raw,
             if o2o { HeadMode::O2o } else { HeadMode::O2m },
             None,
             self.anchors(h, w),
-        ))
-    }
-
-    fn forward_planned_with_pyramid(
-        &self,
-        x: &Tensor,
-        mode: HeadMode,
-    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
-        let (h, w) = self.check_input(x)?;
-        let o2o = mode == HeadMode::O2o && self.has_o2o();
-        let has_iou = self.head.has_iou_head;
-        let extra = self.extra_plan_tensors(x.device(), x.dtype(), h, w)?;
-        let tensors = |f: &mut dyn FnMut(&Tensor)| {
-            crate::model::each_tensor(self, f);
-            extra.iter().for_each(&mut *f);
-        };
-        let sig = self.plan_signature();
-        let mut out = self.plans.run(&[2, o2o as u64, has_iou as u64, sig], x, &tensors, |x| {
-            let [p3, p4, p5] = self.forward_features(x)?;
-            let o = self.head_from_features([&p3, &p4, &p5], h, w, mode)?;
-            let mut tensors = Vec::with_capacity(5 + usize::from(o.iou_raw.is_some()));
-            tensors.extend([o.box_raw, o.cls_raw, p3, p4, p5]);
-            if let Some(iou) = o.iou_raw {
-                tensors.push(iou);
-            }
-            Ok::<_, Error>(tensors)
-        })?;
-        let iou_raw = if has_iou { out.pop() } else { None };
-        let (Some(p5), Some(p4), Some(p3), Some(cls_raw), Some(box_raw)) =
-            (out.pop(), out.pop(), out.pop(), out.pop(), out.pop())
-        else {
-            unreachable!("forward_planned_with_pyramid returns box_raw, cls_raw, and 3 pyramid levels");
-        };
-        Ok((
-            self.make_head_output(
-                box_raw,
-                cls_raw,
-                iou_raw,
-                if o2o { HeadMode::O2o } else { HeadMode::O2m },
-                None,
-                self.anchors(h, w),
-            ),
-            [p3, p4, p5],
-        ))
+        );
+        Ok((head, pyramid))
     }
 
     pub(super) fn make_head_output(
@@ -817,27 +823,17 @@ impl FoloV2Model {
             self.anchors(h, w),
         ))
     }
-
-    fn check_hw(&self, b: usize, h: usize, w: usize) -> Result<()> {
-        check_model_hw(
-            "FoloV2Model::forward",
-            self.config.in_channels,
-            self.config.strides[2] as usize,
-            b,
-            h,
-            w,
-        )
-    }
-
-    fn check_input(&self, x: &Tensor) -> Result<(usize, usize)> {
-        check_model_input("FoloV2Model::forward", self.config.in_channels, self.config.strides[2] as usize, x)
-    }
 }
 
 impl_detector_common!(
     FoloV2Model,
     cfg: FoloV2Config,
+    out: HeadOutputV2,
     prefix: "folo2",
     stem_name: "backbone.stem.conv",
-    weight: |s| &s.backbone.stem.conv.conv.weight
+    fwd_label: "FoloV2Model::forward",
+    candidate_requirements: ("eval-mode model (CPU F32 or GPU)", "CPU F32 eval-mode model"),
+    weight: |s| &s.backbone.stem.conv.conv.weight,
+    features_fn: |s, x| s.forward_features(x),
+    rgb0_features_fn: |s, plan, rgb0, b, h, w| crate::model::quant::exec::features_v2_rgb0_u8(s, plan, rgb0, b, h, w)
 );

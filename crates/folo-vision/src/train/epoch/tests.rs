@@ -17,23 +17,45 @@ use crate::boxes::Xyxy;
 use crate::loss::{DistillConfig, ImageTargets, LossConfig};
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::model::{DetectorOutput, HeadMode};
+use crate::test_util::test_gpu_context;
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
-fn gpu_ctx() -> Option<(folo_core::Device, folo_gpu::GpuContext)> {
-    folo_gpu::request_tensor_cores();
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
-        }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-        return None;
+fn vfm_pair(batch: usize, side: usize, dev: folo_core::Device, rng: &mut Rng) -> (Tensor, Tensor) {
+    (
+        Tensor::randn([batch, 12, side, side], 0.0, 1.0, rng).to_device(dev).unwrap(),
+        Tensor::full_with([batch, 1, side, side], 1.0, DType::F32, dev).unwrap(),
+    )
+}
+
+fn base_v2_train_cfg(
+    arch: &str,
+    batch: usize,
+    imgsz: u32,
+    head: HeadMode,
+    amp: bool,
+    seed: u64,
+    d: DistillConfig,
+) -> TrainConfig {
+    TrainConfig {
+        arch: arch.into(),
+        epochs: 2,
+        batch,
+        nbs: batch,
+        imgsz,
+        device: "gpu:0".into(),
+        amp,
+        head,
+        workers: 0,
+        seed,
+        augment: AugmentConfig::none(),
+        v2_iou_head: Some(true),
+        v2_fdr_loops: Some(2),
+        iou_loss_gain: 1.0,
+        aux_head_gain: 0.3,
+        loss: LossConfig { golsd_weight: 0.5, golsd_temp: 2.0, ..LossConfig::default() },
+        distill: Some(d),
+        ..TrainConfig::default()
     }
-    let dev = folo_gpu::init().ok()?;
-    Some((dev, ctx))
 }
 
 fn write_yolo_and_vfm_fixture(dir: &Path, imgsz: u32) -> (TrainData, String) {
@@ -90,38 +112,10 @@ fn make_teacher(path: &Path, scale: &str, classes: Vec<String>, seed: u64) {
 
 fn full_v2_cfg(teacher_path: &Path, vfm_dir: &str, head: HeadMode, amp: bool) -> TrainConfig {
     let mut d = DistillConfig::new(teacher_path.to_string_lossy());
-    d.cls_gain = 0.5;
-    d.dfl_gain = 1.5;
-    d.temperature = 2.0;
-    d.bckd_gamma = 1.0;
-    d.gt_verify = true;
-    d.cross_kd_gain = 0.7;
-    d.cwd_gain = 0.6;
-    d.cwd_temperature = 3.0;
-    d.vfm_dir = Some(vfm_dir.into());
-    d.vfm_gain = 0.8;
-    d.vfm_p4_gain = 0.4;
-    d.iou_gain = 0.5;
-    TrainConfig {
-        arch: "folo2-n".into(),
-        epochs: 2,
-        batch: 2,
-        nbs: 2,
-        imgsz: 64,
-        device: "gpu:0".into(),
-        amp,
-        head,
-        workers: 0,
-        seed: 17,
-        augment: AugmentConfig::none(),
-        v2_iou_head: Some(true),
-        v2_fdr_loops: Some(2),
-        iou_loss_gain: 1.0,
-        aux_head_gain: 0.3,
-        loss: LossConfig { golsd_weight: 0.5, golsd_temp: 2.0, ..LossConfig::default() },
-        distill: Some(d),
-        ..TrainConfig::default()
-    }
+    (d.cls_gain, d.dfl_gain, d.temperature, d.bckd_gamma, d.gt_verify) = (0.5, 1.5, 2.0, 1.0, true);
+    (d.cross_kd_gain, d.cwd_gain, d.cwd_temperature, d.iou_gain) = (0.7, 0.6, 3.0, 0.5);
+    (d.vfm_dir, d.vfm_gain, d.vfm_p4_gain) = (Some(vfm_dir.into()), 0.8, 0.4);
+    base_v2_train_cfg("folo2-n", 2, 64, head, amp, 17, d)
 }
 
 fn sample_targets() -> Vec<ImageTargets> {
@@ -259,7 +253,8 @@ impl<'a> StepFixture<'a> {
 
 #[test]
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
-    let Some((dev, ctx)) = gpu_ctx() else { return };
+    folo_gpu::request_tensor_cores();
+    let Some((dev, ctx)) = test_gpu_context() else { return };
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
@@ -268,14 +263,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let targets = sample_targets();
     let mut rng = Rng::seed(2026);
     let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
-    let vfm_p5 = (
-        Tensor::randn([2, 12, 2, 2], 0.0, 1.0, &mut rng).to_device(dev).unwrap(),
-        Tensor::full_with([2, 1, 2, 2], 1.0, DType::F32, dev).unwrap(),
-    );
-    let vfm_p4 = (
-        Tensor::randn([2, 12, 4, 4], 0.0, 1.0, &mut rng).to_device(dev).unwrap(),
-        Tensor::full_with([2, 1, 4, 4], 1.0, DType::F32, dev).unwrap(),
-    );
+    let (vfm_p5, vfm_p4) = (vfm_pair(2, 2, dev, &mut rng), vfm_pair(2, 4, dev, &mut rng));
 
     let has_tc = ctx.caps().coop_f16 && ctx.caps().shader_f16;
     let modes: Vec<(HeadMode, bool)> = if has_tc {
@@ -311,16 +299,12 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         );
 
         let tol = if amp { 2e-3 } else { 2e-4 };
+        let (pk, sk) = (pipe_out.kd.unwrap(), std_out.kd.unwrap());
+        let (pdet, sdet) = (pk.detector.unwrap(), sk.detector.unwrap());
         for (name, a, b) in [
             ("box", pipe_out.items.box_, std_out.items.box_),
             ("cls", pipe_out.items.cls, std_out.items.cls),
             ("dfl", pipe_out.items.dfl, std_out.items.dfl),
-        ] {
-            assert!((a - b).abs() <= tol + 1e-3 * b.abs(), "{head:?} amp={amp} {name}: {a} vs {b}");
-        }
-        let (pk, sk) = (pipe_out.kd.unwrap(), std_out.kd.unwrap());
-        let (pdet, sdet) = (pk.detector.unwrap(), sk.detector.unwrap());
-        for (name, a, b) in [
             ("kd.cls", pdet.0, sdet.0),
             ("kd.dfl", pdet.1, sdet.1),
             ("kd.cwd", pk.cwd.unwrap(), sk.cwd.unwrap()),
@@ -328,7 +312,10 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
             ("kd.vfm_p4", pk.vfm_p4.unwrap(), sk.vfm_p4.unwrap()),
             ("kd.iou", pk.iou.unwrap(), sk.iou.unwrap()),
         ] {
-            assert!((a - b).abs() <= tol + 1e-3 * b.abs(), "{head:?} amp={amp} {name}: {a} vs {b}");
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= tol + 1e-3 * b.abs(),
+                "{head:?} amp={amp} {name}: {a} vs {b}"
+            );
         }
 
         let (pg, sg) = (pipe_out.grads.unwrap(), std_out.grads.unwrap());
@@ -348,12 +335,8 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     }
 
     // Non-finite rollback safety in run_pipelined_step across IoU, GO-LSD, VFM, and O2M poisoning!
-    let trainer = Trainer::new(
-        full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false),
-        data.clone(),
-        TrainOptions::default(),
-    )
-    .unwrap();
+    let cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
+    let trainer = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
     let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
     let buffers = || {
         trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
@@ -368,17 +351,10 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     }
 
     // End-to-end 1-epoch Trainer::run() smoke + precompile registry check.
-    let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
-    cfg.epochs = 1;
-    let mut e2e = Trainer::new(cfg, data, TrainOptions::default()).unwrap();
+    let mut e2e = Trainer::new(TrainConfig { epochs: 1, ..cfg }, data, TrainOptions::default()).unwrap();
     let summary = e2e.run().unwrap();
-    assert_eq!(summary.epochs_completed, 1);
-    assert!(summary.epochs[0].train_loss.total.is_finite());
-    assert!(
-        ctx.kernels_without_registry().is_empty(),
-        "unregistered kernels: {:?}",
-        ctx.kernels_without_registry()
-    );
+    assert!(summary.epochs_completed == 1 && summary.epochs[0].train_loss.total.is_finite());
+    assert!(ctx.kernels_without_registry().is_empty(), "unregistered: {:?}", ctx.kernels_without_registry());
 }
 
 #[test]
@@ -387,7 +363,7 @@ fn bench_folo2s_pipelined_vs_standard_step() {
     use std::time::Instant;
 
     folo_gpu::request_tensor_cores();
-    let Some((dev, ctx)) = gpu_ctx() else { return };
+    let Some((dev, ctx)) = test_gpu_context() else { return };
     let amp = ctx.caps().coop_f16 && ctx.caps().shader_f16;
     let dir = TestDir::new("bench-folo2s-step");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
@@ -397,32 +373,25 @@ fn bench_folo2s_pipelined_vs_standard_step() {
     make_teacher(&teacher_path, "s", classes80.clone(), 77);
     let data80 = TrainData { classes: classes80, ..data };
 
-    let batch = 16usize;
-    let imgsz = 640usize;
-    let mut rng = Rng::seed(2026);
+    let (batch, imgsz, mut rng) = (16usize, 640usize, Rng::seed(2026));
     let x_f32 = Tensor::rand_uniform([batch, 3, imgsz, imgsz], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
     let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32 };
-    let mut targets = Vec::with_capacity(batch);
-    for img in 0..batch {
-        let mut boxes = Vec::with_capacity(5);
-        let mut labels = Vec::with_capacity(5);
-        for g in 0..5 {
-            let cx = ((img * 41 + g * 107) % (imgsz - 120) + 60) as f32;
-            let cy = ((img * 59 + g * 89) % (imgsz - 120) + 60) as f32;
-            let hw = 40.0 + ((img + g) % 4) as f32 * 20.0;
-            boxes.push(Xyxy::new(cx - hw, cy - hw, cx + hw, cy + hw));
-            labels.push(((img * 5 + g) % 80) as u32);
-        }
-        targets.push(ImageTargets { boxes, labels, weights: None });
-    }
-    let vfm_p5 = (
-        Tensor::randn([batch, 12, imgsz / 32, imgsz / 32], 0.0, 1.0, &mut rng).to_device(dev).unwrap(),
-        Tensor::full_with([batch, 1, imgsz / 32, imgsz / 32], 1.0, DType::F32, dev).unwrap(),
-    );
-    let vfm_p4 = (
-        Tensor::randn([batch, 12, imgsz / 16, imgsz / 16], 0.0, 1.0, &mut rng).to_device(dev).unwrap(),
-        Tensor::full_with([batch, 1, imgsz / 16, imgsz / 16], 1.0, DType::F32, dev).unwrap(),
-    );
+    let targets: Vec<_> = (0..batch)
+        .map(|img| ImageTargets {
+            boxes: (0..5)
+                .map(|g| {
+                    let cx = ((img * 41 + g * 107) % (imgsz - 120) + 60) as f32;
+                    let cy = ((img * 59 + g * 89) % (imgsz - 120) + 60) as f32;
+                    let hw = 40.0 + ((img + g) % 4) as f32 * 20.0;
+                    Xyxy::new(cx - hw, cy - hw, cx + hw, cy + hw)
+                })
+                .collect(),
+            labels: (0..5).map(|g| ((img * 5 + g) % 80) as u32).collect(),
+            weights: None,
+        })
+        .collect();
+    let (vfm_p5, vfm_p4) =
+        (vfm_pair(batch, imgsz / 32, dev, &mut rng), vfm_pair(batch, imgsz / 16, dev, &mut rng));
 
     println!(
         "\n=== End-to-End folo2-s 640p B={batch} (amp={amp}, tc={}) on {} ===",
@@ -437,41 +406,15 @@ fn bench_folo2s_pipelined_vs_standard_step() {
     for with_teacher in [false, true] {
         let mut d = if with_teacher {
             let mut dc = DistillConfig::new(teacher_path.to_string_lossy());
-            dc.cls_gain = 0.5;
-            dc.dfl_gain = 1.5;
-            dc.temperature = 4.0;
-            dc.bckd_gamma = 1.0;
-            dc.gt_verify = true;
-            dc.cross_kd_gain = 0.5;
-            dc.cwd_gain = 0.5;
-            dc.iou_gain = 0.5;
+            (dc.cls_gain, dc.dfl_gain, dc.temperature, dc.bckd_gamma, dc.gt_verify) =
+                (0.5, 1.5, 4.0, 1.0, true);
+            (dc.cross_kd_gain, dc.cwd_gain, dc.iou_gain) = (0.5, 0.5, 0.5);
             dc
         } else {
             DistillConfig::new_vfm_dual(vfm_dir.clone(), 1.0, 0.5)
         };
-        d.vfm_dir = Some(vfm_dir.clone());
-        d.vfm_gain = 1.0;
-        d.vfm_p4_gain = 0.5;
-        let cfg = TrainConfig {
-            arch: "folo2-s".into(),
-            epochs: 2,
-            batch,
-            nbs: batch,
-            imgsz: imgsz as u32,
-            device: "gpu:0".into(),
-            amp,
-            head: HeadMode::O2m,
-            workers: 0,
-            seed: 19,
-            augment: AugmentConfig::none(),
-            v2_iou_head: Some(true),
-            v2_fdr_loops: Some(2),
-            iou_loss_gain: 1.0,
-            aux_head_gain: 0.3,
-            loss: LossConfig { golsd_weight: 0.5, golsd_temp: 2.0, ..LossConfig::default() },
-            distill: Some(d),
-            ..TrainConfig::default()
-        };
+        (d.vfm_dir, d.vfm_gain, d.vfm_p4_gain) = (Some(vfm_dir.clone()), 1.0, 0.5);
+        let cfg = base_v2_train_cfg("folo2-s", batch, imgsz as u32, HeadMode::O2m, amp, 19, d);
         let trainer = Trainer::new(cfg, data80.clone(), TrainOptions::default()).unwrap();
         let inputs = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
         let run_step = |pipelined: bool| -> (f64, u64) {

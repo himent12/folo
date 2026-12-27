@@ -127,3 +127,95 @@ fn activate_mhc_fdr(m: &FoloV2Model, rng: &mut CoreRng, mix: f32, proj: f32) {
         }
     }
 }
+
+/// Find the Python interpreter configured for ONNX parity tests.
+pub(crate) fn onnx_python() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("FOLO_ONNX_PYTHON") {
+        return Some(p.into());
+    }
+    let venv = std::env::var_os("FOLO_ONNX_VENV")
+        .map_or_else(|| std::path::PathBuf::from("D:/folo-venvs/onnx"), std::path::PathBuf::from);
+    ["Scripts/python.exe", "bin/python"].iter().map(|p| venv.join(p)).find(|p| p.is_file())
+}
+
+/// Download the tensor as contiguous host f32 values.
+pub(crate) fn f32_host(t: &Tensor) -> Vec<f32> {
+    let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() };
+    let t = if t.device().is_cpu() { t } else { t.to_device(folo_core::Device::Cpu).unwrap() };
+    f32s(&t)
+}
+
+/// Compute the maximum elementwise absolute difference of equal-length slices.
+#[track_caller]
+pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    assert!(a.iter().chain(b).all(|v| v.is_finite()), "non-finite value in parity comparison");
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+/// Run the v2 model with each detection head mode.
+pub(crate) fn run_v2_both_heads(
+    m: &FoloV2Model,
+    x: &Tensor,
+) -> (folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2) {
+    let _g = no_grad();
+    let run = |mode| {
+        let head = m.forward_head(x, mode).unwrap();
+        assert_eq!(head.iou_raw.is_some(), m.config().iou_head, "{mode:?}: unexpected IoU output");
+        head
+    };
+    (run(HeadMode::O2m), run(HeadMode::O2o))
+}
+
+/// Compare both v2 head outputs to their matching references.
+#[track_caller]
+pub(crate) fn assert_v2_heads_close(
+    a: &(folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
+    b: &(folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
+    tol: f32,
+    tag: &str,
+) {
+    for (mode, lhs, rhs) in [("o2m", &a.0, &b.0), ("o2o", &a.1, &b.1)] {
+        let check =
+            |field, x, y| assert_rel_close(&f32_host(x), &f32_host(y), tol, &format!("{tag} {mode}.{field}"));
+        check("box", &lhs.box_raw, &rhs.box_raw);
+        check("cls", &lhs.cls_raw, &rhs.cls_raw);
+        match (&lhs.iou_raw, &rhs.iou_raw) {
+            (Some(x), Some(y)) => check("iou", x, y),
+            (None, None) => {}
+            _ => panic!("{tag} {mode}: IoU head presence changed"),
+        }
+    }
+}
+
+/// Compare v2 packed int8 inference against the fake-quantized reference.
+#[track_caller]
+pub(crate) fn check_v2_int8_fake_quant_parity(
+    m: &mut FoloV2Model,
+    imgs: &[Tensor],
+    x: &Tensor,
+    tol: f32,
+    tag: &str,
+) -> folo_vision::model::quant::Calibration {
+    use folo_vision::model::quant::{FakeQuant, Method, calibrate_v2};
+    let cal = calibrate_v2(m, || imgs.iter().cloned().map(Ok), Method::MinMax).unwrap();
+    let fq_feats = {
+        let _g = no_grad();
+        FakeQuant::new(&cal).features_v2(m, x).unwrap()
+    };
+    m.set_int8(Some(cal.clone())).unwrap();
+    let int8_feats = {
+        let _g = no_grad();
+        m.forward_features(x).unwrap()
+    };
+    for (lvl, (a, b)) in fq_feats.iter().zip(&int8_feats).enumerate() {
+        let d = max_abs_diff(&f32s(a), &f32s(b));
+        assert!(d < tol, "{tag} level {lvl} diff={d}");
+    }
+    cal
+}
+
+/// Convert a neural network test result into the core error type.
+pub(crate) fn nn_err<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
+    r.map_err(|e| folo_core::Error::Autograd(e.to_string()))
+}

@@ -58,6 +58,23 @@ macro_rules! gpu_tc {
 pub(crate) use {gpu, gpu_tc};
 
 #[test]
+fn spatial_pe_autocast_matches_f32_residual_dtype() {
+    use folo_core::autocast;
+    use folo_vision::model::{blocks::Init, v2::HyperContext};
+
+    let (dev, _lock) = gpu16!();
+    let mut rng = Rng::seed(61);
+    let mut block = HyperContext::new_with_pe(16, 4, true, &mut Init::new(&mut rng));
+    block.eval();
+    block.to_device(dev).unwrap();
+    let input = Tensor::rand_uniform([1, 16, 4, 4], -0.5, 0.5, &mut rng).to_device(dev).unwrap();
+    let (_ng, _amp) = (no_grad(), autocast());
+    let (out, _) = block.forward_with_scene(&input).unwrap();
+    assert_eq!(out.dtype(), input.dtype());
+    assert_eq!(out.dims(), input.dims());
+}
+
+#[test]
 fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
     let (dev, _lock) = gpu!();
 
@@ -309,29 +326,29 @@ fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
     );
     assert!("int8".parse::<Precision>().is_err());
 
+    let load_pair = |path: &std::path::Path, dev: folo_core::Device| {
+        let mf = ModelFile::open(path).unwrap();
+        (
+            FoloModel::from_file_for_inference(&mf, dev, DType::F32).unwrap(),
+            FoloModel::from_file_for_inference(&mf, dev, DType::F16).unwrap(),
+        )
+    };
+    let f16_rt = |x: &Tensor| x.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
     {
         let (dev, _lock) = gpu16!();
         let (src, exp) = (TestFile::new("f16-src", "m.folo"), TestFile::new("f16-exp", "m.folo"));
         let m = folo_model(4, "o2m", Some(0.0));
         m.save(&src).unwrap();
         m.export(&exp, FloatDType::F16).unwrap();
-        let (mf_s, mf_e) = (ModelFile::open(&src).unwrap(), ModelFile::open(&exp).unwrap());
-        let (m32, m16, m16_e) = (
-            FoloModel::from_file_for_inference(&mf_s, dev, DType::F32).unwrap(),
-            FoloModel::from_file_for_inference(&mf_s, dev, DType::F16).unwrap(),
-            FoloModel::from_file_for_inference(&mf_e, dev, DType::F16).unwrap(),
-        );
+        let (m32, m16) = load_pair(&src, dev);
+        let m16_e =
+            FoloModel::from_file_for_inference(&ModelFile::open(&exp).unwrap(), dev, DType::F16).unwrap();
         let x = Tensor::rand_uniform([2, 3, 64, 96], 0.0, 1.0, &mut Rng::seed(5)).to_device(dev).unwrap();
-        assert_decode_gap(
-            &m32,
-            &m16,
-            &x.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap(),
-            None,
-            "f16 vs f32",
-        );
+        assert_decode_gap(&m32, &m16, &f16_rt(&x), None, "f16 vs f32");
+        let x16 = x.to_dtype(DType::F16).unwrap();
         assert_eq!(
-            m16_e.predict_detections(&x.to_dtype(DType::F16).unwrap(), &NmsConfig::default()).unwrap(),
-            m16.predict_detections(&x.to_dtype(DType::F16).unwrap(), &NmsConfig::default()).unwrap()
+            m16_e.predict_detections(&x16, &NmsConfig::default()).unwrap(),
+            m16.predict_detections(&x16, &NmsConfig::default()).unwrap()
         );
         let (p16, img) = assert_f16_predictor_matches_f32(dev, None, "f16-predict");
         let b = p16.predict_batch(&[img.clone(), img]).unwrap();
@@ -347,18 +364,9 @@ fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
     let (dev, ctx, _g) = gpu_tc!();
     let path = TestFile::new("tc-decode", "m.folo");
     folo_model(4, "o2m", Some(0.0)).save(&path).unwrap();
-    let file = ModelFile::open(&path).unwrap();
-    let (m32, m16) = (
-        FoloModel::from_file_for_inference(&file, dev, DType::F32).unwrap(),
-        FoloModel::from_file_for_inference(&file, dev, DType::F16).unwrap(),
-    );
-    let x = Tensor::rand_uniform([2, 3, 160, 224], 0.0, 1.0, &mut Rng::seed(5))
-        .to_device(dev)
-        .unwrap()
-        .to_dtype(DType::F16)
-        .unwrap()
-        .to_dtype(DType::F32)
-        .unwrap();
+    let (m32, m16) = load_pair(&path, dev);
+    let x =
+        f16_rt(&Tensor::rand_uniform([2, 3, 160, 224], 0.0, 1.0, &mut Rng::seed(5)).to_device(dev).unwrap());
     assert_decode_gap(&m32, &m16, &x, Some((&ctx, false, true)), "tc vs f32");
     assert_decode_gap(&m16, &m16, &x, Some((&ctx, false, true)), "tc vs f16");
     assert_f16_predictor_matches_f32(dev, Some(&ctx), "tc-predict");

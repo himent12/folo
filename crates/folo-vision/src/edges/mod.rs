@@ -180,6 +180,26 @@ pub(super) fn refine_batch(
     }
 }
 
+fn refine_batch_chunks<T: Sync>(
+    buf: &[T],
+    img_len: usize,
+    boxes: &[Letterbox],
+    dets: &mut [Vec<Detection>],
+    opts: EdgeRefineOptions<'_>,
+    label: &str,
+    make_canvas: impl for<'a> Fn(&'a [T], &'a Letterbox) -> Canvas<'a> + Sync,
+) {
+    assert_eq!(buf.len(), boxes.len() * img_len, "{label} buffer length mismatch");
+    let params = EdgeParams::from_option(opts.table);
+    if let ([lb], [ds]) = (boxes, &mut *dets) {
+        refine(&make_canvas(buf, lb), ds, true, opts.max_area_frac, params);
+    } else {
+        dets.par_iter_mut().zip_eq(boxes).zip_eq(buf.par_chunks_exact(img_len)).for_each(
+            |((ds, lb), chunk)| refine(&make_canvas(chunk, lb), ds, false, opts.max_area_frac, params),
+        );
+    }
+}
+
 /// Refine detections directly from a host `[B, 3, H, W]` `f32` network-input tensor (`0..1`, `u8 * (1/255)`),
 /// avoiding any redundant CPU image resize or allocation.
 pub(super) fn refine_batch_planar_f32(
@@ -191,18 +211,15 @@ pub(super) fn refine_batch_planar_f32(
     max_area_frac: Option<f32>,
     edge_table: Option<&LoadedEdgeTable>,
 ) {
-    let img_len = 3 * height * width;
-    assert_eq!(pixels.len(), boxes.len() * img_len, "refine_batch_planar_f32: pixel buffer length mismatch");
-    let params = EdgeParams::from_option(edge_table);
-    if let ([lb], [ds]) = (boxes, &mut *dets) {
-        refine(&Canvas::planar_f32(pixels, height, width, lb), ds, true, max_area_frac, params);
-    } else {
-        dets.par_iter_mut().zip_eq(boxes).zip_eq(pixels.par_chunks_exact(img_len)).for_each(
-            |((ds, lb), img_px)| {
-                refine(&Canvas::planar_f32(img_px, height, width, lb), ds, false, max_area_frac, params)
-            },
-        );
-    }
+    refine_batch_chunks(
+        pixels,
+        3 * height * width,
+        boxes,
+        dets,
+        EdgeRefineOptions { max_area_frac, table: edge_table },
+        "refine_batch_planar_f32: pixel",
+        |px, lb| Canvas::planar_f32(px, height, width, lb),
+    );
 }
 
 /// Refine detections directly from host packed `[B, H, W]` `u32` `[R, G, B, 0]` canvases (direct CPU int8 stem),
@@ -216,21 +233,36 @@ pub(super) fn refine_batch_rgb0(
     max_area_frac: Option<f32>,
     edge_table: Option<&LoadedEdgeTable>,
 ) {
-    let img_len = height * width;
-    assert_eq!(words.len(), boxes.len() * img_len, "refine_batch_rgb0: word buffer length mismatch");
-    let params = EdgeParams::from_option(edge_table);
-    if let ([lb], [ds]) = (boxes, &mut *dets) {
-        refine(&Canvas::rgb0(words, width, lb), ds, true, max_area_frac, params);
-    } else {
-        dets.par_iter_mut().zip_eq(boxes).zip_eq(words.par_chunks_exact(img_len)).for_each(
-            |((ds, lb), img_w)| refine(&Canvas::rgb0(img_w, width, lb), ds, false, max_area_frac, params),
-        );
+    refine_batch_chunks(
+        words,
+        height * width,
+        boxes,
+        dets,
+        EdgeRefineOptions { max_area_frac, table: edge_table },
+        "refine_batch_rgb0: word",
+        |w, lb| Canvas::rgb0(w, width, lb),
+    );
+}
+
+#[inline]
+fn clamp_eligible_box(d: &Detection, bounds: [f32; 4], max_area_frac: Option<f32>) -> Option<[f32; 4]> {
+    if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
+        return None;
     }
+    let b = d.bbox.to_array();
+    let x = std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2]));
+    let clamped = Xyxy::from_array(x);
+    (good(clamped) && !exceeds_max_area(clamped, bounds, max_area_frac)).then_some(x)
 }
 
 #[cfg(test)]
 fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
     refine_image_inner(img, lb, dets, false, None, EdgeParams::from_option(None));
+}
+
+#[inline]
+fn lb_bounds(lb: &Letterbox) -> [f32; 4] {
+    [lb.pad[0], lb.pad[1], lb.pad[0] + lb.resized[0] as f32, lb.pad[1] + lb.resized[1] as f32]
 }
 
 /// Collect the sorted unique resized-window row indices (`0..rh`) sampled by eligible detections in `dets[..LIMIT]`.
@@ -239,10 +271,9 @@ fn collect_required_rows(
     dets: &[Detection],
     max_area_frac: Option<f32>,
 ) -> (Vec<usize>, Vec<u32>) {
-    let [rw, rh] = lb.resized.map(|v| v as usize);
-    let [pad_x, pad_y] = lb.pad;
-    let pad_yi = pad_y as usize;
-    let bounds = [pad_x, pad_y, pad_x + rw as f32, pad_y + rh as f32];
+    let [_, rh] = lb.resized.map(|v| v as usize);
+    let pad_yi = lb.pad[1] as usize;
+    let bounds = lb_bounds(lb);
     let mut bits = vec![0u64; rh.div_ceil(64)];
     let mut mark_y = |at: f32| {
         let v = (at - 0.5).clamp(bounds[1], bounds[3] - 1.);
@@ -255,15 +286,9 @@ fn collect_required_rows(
         }
     };
     for d in dets.iter().take(LIMIT) {
-        if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
+        let Some(x) = clamp_eligible_box(d, bounds, max_area_frac) else {
             continue;
-        }
-        let b = d.bbox.to_array();
-        let x = std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2]));
-        let clamped = Xyxy::from_array(x);
-        if !good(clamped) || exceeds_max_area(clamped, bounds, max_area_frac) {
-            continue;
-        }
+        };
         // Left & right edges (axis == 0) scan ALONG tangential positions on y (perp == 1).
         let y_span = x[3] - x[1];
         for r in 0..ALONG {
@@ -300,19 +325,8 @@ fn refine_image_inner(
     max_area_frac: Option<f32>,
     params: EdgeParams<'_>,
 ) {
-    let bounds = [lb.pad[0], lb.pad[1], lb.pad[0] + lb.resized[0] as f32, lb.pad[1] + lb.resized[1] as f32];
-    let has_eligible = dets.iter().take(LIMIT).any(|d| {
-        if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
-            return false;
-        }
-        if max_area_frac.is_none() {
-            return true;
-        }
-        let b = d.bbox.to_array();
-        let clamped = Xyxy::from_array(std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2])));
-        good(clamped) && !exceeds_max_area(clamped, bounds, max_area_frac)
-    });
-    if !has_eligible {
+    let bounds = lb_bounds(lb);
+    if !dets.iter().take(LIMIT).any(|d| clamp_eligible_box(d, bounds, max_area_frac).is_some()) {
         return;
     }
     // Recreate only the visible pixels. Keep the original canvas coordinates
@@ -371,22 +385,8 @@ fn refine(
 ) {
     let limit = dets.len().min(LIMIT);
     let slice = &mut dets[..limit];
-    let eligible = slice
-        .iter()
-        .filter(|d| {
-            if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
-                return false;
-            }
-            if max_area_frac.is_none() {
-                return true;
-            }
-            let b = d.bbox.to_array();
-            let clamped = Xyxy::from_array(std::array::from_fn(|i| {
-                b[i].clamp(canvas.bounds[i % 2], canvas.bounds[i % 2 + 2])
-            }));
-            good(clamped) && !exceeds_max_area(clamped, canvas.bounds, max_area_frac)
-        })
-        .count();
+    let eligible =
+        slice.iter().filter(|d| clamp_eligible_box(d, canvas.bounds, max_area_frac).is_some()).count();
     if eligible == 0 {
         return;
     }
@@ -439,6 +439,65 @@ fn f32_norm_to_u8_f32(v: f32) -> f32 {
     f32::from((v * 255.0 + 0.5) as u8)
 }
 
+#[inline(always)]
+fn bilinear_planar(x: Tap, y: Tap, plane: usize, load: impl Fn(usize) -> f32) -> [f32; 3] {
+    let (u, v) = (x.fraction, y.fraction);
+    let (iu, iv) = (1. - u, 1. - v);
+    let (i00, i10, i01, i11) = (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
+    std::array::from_fn(|k| {
+        let off = k * plane;
+        iv * (iu * load(off + i00) + u * load(off + i10)) + v * (iu * load(off + i01) + u * load(off + i11))
+    })
+}
+
+#[inline(always)]
+fn bilinear_interleaved(x: Tap, y: Tap, origin: usize, data: &[u8]) -> [f32; 3] {
+    let (u, v) = (x.fraction, y.fraction);
+    let (iu, iv) = (1. - u, 1. - v);
+    let (i00, i10, i01, i11) = (
+        y.index + x.index - origin,
+        y.index + x.next - origin,
+        y.next + x.index - origin,
+        y.next + x.next - origin,
+    );
+    std::array::from_fn(|k| {
+        iv * (iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]))
+            + v * (iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]))
+    })
+}
+
+#[inline(always)]
+fn bilinear_rgb0(x: Tap, y: Tap, data: &[u32]) -> [f32; 3] {
+    let (u, v) = (x.fraction, y.fraction);
+    let (iu, iv) = (1. - u, 1. - v);
+    let (p00, p10, p01, p11) = (
+        data[y.index + x.index].to_le_bytes(),
+        data[y.index + x.next].to_le_bytes(),
+        data[y.next + x.index].to_le_bytes(),
+        data[y.next + x.next].to_le_bytes(),
+    );
+    std::array::from_fn(|k| {
+        iv * (iu * f32::from(p00[k]) + u * f32::from(p10[k]))
+            + v * (iu * f32::from(p01[k]) + u * f32::from(p11[k]))
+    })
+}
+
+#[cfg(test)]
+impl Pixels<'_> {
+    #[inline(always)]
+    fn sample_at(&self, x: Tap, y: Tap) -> [f32; 3] {
+        match *self {
+            Pixels::PlanarU8 { data, plane } => bilinear_planar(x, y, plane, |i| f32::from(data[i])),
+            Pixels::RgbU8 { data, origin } => bilinear_interleaved(x, y, origin, data),
+            Pixels::SparseRgbU8 { data, .. } => bilinear_interleaved(x, y, 0, data),
+            Pixels::PlanarF32 { data, plane } => {
+                bilinear_planar(x, y, plane, |i| f32_norm_to_u8_f32(data[i]))
+            }
+            Pixels::Rgb0U32 { data } => bilinear_rgb0(x, y, data),
+        }
+    }
+}
+
 impl<'a> Canvas<'a> {
     fn planar(pixels: &'a [u8], width: usize, meta: &ImageMeta) -> Self {
         let [x, y] = meta.pad;
@@ -451,19 +510,15 @@ impl<'a> Canvas<'a> {
     }
 
     fn planar_f32(pixels: &'a [f32], height: usize, width: usize, lb: &Letterbox) -> Self {
-        let [x, y] = lb.pad;
-        let [w, h] = lb.resized.map(|v| v as f32);
         Self {
             pixels: Pixels::PlanarF32 { data: pixels, plane: height * width },
             row: width,
-            bounds: [x, y, x + w, y + h],
+            bounds: lb_bounds(lb),
         }
     }
 
     fn rgb0(words: &'a [u32], width: usize, lb: &Letterbox) -> Self {
-        let [x, y] = lb.pad;
-        let [w, h] = lb.resized.map(|v| v as f32);
-        Self { pixels: Pixels::Rgb0U32 { data: words }, row: width, bounds: [x, y, x + w, y + h] }
+        Self { pixels: Pixels::Rgb0U32 { data: words }, row: width, bounds: lb_bounds(lb) }
     }
 
     fn rgb(img: &'a Image, [x, y]: [f32; 2]) -> Self {
@@ -479,11 +534,10 @@ impl<'a> Canvas<'a> {
 
     fn sparse_rgb(data: &'a [u8], row_map: &'a [u32], lb: &Letterbox) -> Self {
         let [x, y] = lb.pad;
-        let [rw, rh] = lb.resized;
         Self {
             pixels: Pixels::SparseRgbU8 { data, row_map, pad_x: x as usize, pad_y: y as usize },
-            row: rw as usize * 3,
-            bounds: [x, y, x + rw as f32, y + rh as f32],
+            row: lb.resized[0] as usize * 3,
+            bounds: lb_bounds(lb),
         }
     }
 
@@ -494,164 +548,54 @@ impl<'a> Canvas<'a> {
         let v = (at - 0.5).clamp(self.bounds[axis], self.bounds[axis + 2] - 1.);
         let pos = v as usize;
         let fraction = v - pos as f32;
-        match self.pixels {
-            Pixels::SparseRgbU8 { row_map, pad_x, pad_y, .. } => {
-                if axis == 0 {
-                    let index = (pos - pad_x) * 3;
-                    Tap { index, next: if fraction == 0. { index } else { index + 3 }, fraction }
-                } else {
-                    let ry = pos - pad_y;
-                    let index = row_map[ry] as usize * self.row;
-                    let next = if fraction == 0. { index } else { row_map[ry + 1] as usize * self.row };
-                    Tap { index, next, fraction }
-                }
-            }
-            Pixels::RgbU8 { .. } => {
-                let stride = if axis == 0 { 3 } else { self.row };
-                let index = pos * stride;
-                Tap { index, next: if fraction == 0. { index } else { index + stride }, fraction }
-            }
-            Pixels::PlanarU8 { .. } | Pixels::PlanarF32 { .. } | Pixels::Rgb0U32 { .. } => {
-                let stride = if axis == 0 { 1 } else { self.row };
-                let index = pos * stride;
-                Tap { index, next: if fraction == 0. { index } else { index + stride }, fraction }
-            }
+        if let Pixels::SparseRgbU8 { row_map, pad_x, pad_y, .. } = self.pixels {
+            return if axis == 0 {
+                let index = (pos - pad_x) * 3;
+                Tap { index, next: if fraction == 0. { index } else { index + 3 }, fraction }
+            } else {
+                let ry = pos - pad_y;
+                let index = row_map[ry] as usize * self.row;
+                let next = if fraction == 0. { index } else { row_map[ry + 1] as usize * self.row };
+                Tap { index, next, fraction }
+            };
         }
+        let elem = usize::from(matches!(self.pixels, Pixels::RgbU8 { .. })) * 2 + 1;
+        let stride = if axis == 0 { elem } else { self.row };
+        let index = pos * stride;
+        Tap { index, next: if fraction == 0. { index } else { index + stride }, fraction }
     }
 
     #[cfg(test)]
     #[inline(always)]
     fn sample(&self, x: Tap, y: Tap) -> [f32; 3] {
-        let (u, v) = (x.fraction, y.fraction);
-        let (iu, iv) = (1. - u, 1. - v);
-        match self.pixels {
-            Pixels::PlanarU8 { data, plane } => {
-                let (i00, i10, i01, i11) =
-                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-                std::array::from_fn(|k| {
-                    let off = k * plane;
-                    let r0 = iu * f32::from(data[off + i00]) + u * f32::from(data[off + i10]);
-                    let r1 = iu * f32::from(data[off + i01]) + u * f32::from(data[off + i11]);
-                    iv * r0 + v * r1
-                })
-            }
-            Pixels::RgbU8 { data, origin } => {
-                let i00 = y.index + x.index - origin;
-                let i10 = y.index + x.next - origin;
-                let i01 = y.next + x.index - origin;
-                let i11 = y.next + x.next - origin;
-                std::array::from_fn(|k| {
-                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
-                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
-                    iv * r0 + v * r1
-                })
-            }
-            Pixels::SparseRgbU8 { data, .. } => {
-                let (i00, i10, i01, i11) =
-                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-                std::array::from_fn(|k| {
-                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
-                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
-                    iv * r0 + v * r1
-                })
-            }
-            Pixels::PlanarF32 { data, plane } => {
-                let (i00, i10, i01, i11) =
-                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-                std::array::from_fn(|k| {
-                    let off = k * plane;
-                    let r0 =
-                        iu * f32_norm_to_u8_f32(data[off + i00]) + u * f32_norm_to_u8_f32(data[off + i10]);
-                    let r1 =
-                        iu * f32_norm_to_u8_f32(data[off + i01]) + u * f32_norm_to_u8_f32(data[off + i11]);
-                    iv * r0 + v * r1
-                })
-            }
-            Pixels::Rgb0U32 { data } => {
-                let p00 = data[y.index + x.index].to_le_bytes();
-                let p10 = data[y.index + x.next].to_le_bytes();
-                let p01 = data[y.next + x.index].to_le_bytes();
-                let p11 = data[y.next + x.next].to_le_bytes();
-                std::array::from_fn(|k| {
-                    let r0 = iu * f32::from(p00[k]) + u * f32::from(p10[k]);
-                    let r1 = iu * f32::from(p01[k]) + u * f32::from(p11[k]);
-                    iv * r0 + v * r1
-                })
-            }
-        }
+        self.pixels.sample_at(x, y)
     }
 
     #[inline(always)]
     fn sample_row(&self, taps: &[Tap; STEPS + 1], along: Tap, axis: usize) -> [[f32; 3]; STEPS + 1] {
+        #[inline(always)]
+        fn map_row(
+            taps: &[Tap; STEPS + 1],
+            along: Tap,
+            axis: usize,
+            f: impl Fn(Tap, Tap) -> [f32; 3],
+        ) -> [[f32; 3]; STEPS + 1] {
+            taps.map(|t| if axis == 0 { f(t, along) } else { f(along, t) })
+        }
         match self.pixels {
-            Pixels::PlanarU8 { data, plane } => taps.map(|t| {
-                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
-                let (u, v) = (x.fraction, y.fraction);
-                let (iu, iv) = (1. - u, 1. - v);
-                let (i00, i10, i01, i11) =
-                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-                std::array::from_fn(|k| {
-                    let off = k * plane;
-                    let r0 = iu * f32::from(data[off + i00]) + u * f32::from(data[off + i10]);
-                    let r1 = iu * f32::from(data[off + i01]) + u * f32::from(data[off + i11]);
-                    iv * r0 + v * r1
-                })
+            Pixels::PlanarU8 { data, plane } => {
+                map_row(taps, along, axis, |x, y| bilinear_planar(x, y, plane, |i| f32::from(data[i])))
+            }
+            Pixels::RgbU8 { data, origin } => {
+                map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, origin, data))
+            }
+            Pixels::SparseRgbU8 { data, .. } => {
+                map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, 0, data))
+            }
+            Pixels::PlanarF32 { data, plane } => map_row(taps, along, axis, |x, y| {
+                bilinear_planar(x, y, plane, |i| f32_norm_to_u8_f32(data[i]))
             }),
-            Pixels::RgbU8 { data, origin } => taps.map(|t| {
-                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
-                let (u, v) = (x.fraction, y.fraction);
-                let (iu, iv) = (1. - u, 1. - v);
-                let i00 = y.index + x.index - origin;
-                let i10 = y.index + x.next - origin;
-                let i01 = y.next + x.index - origin;
-                let i11 = y.next + x.next - origin;
-                std::array::from_fn(|k| {
-                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
-                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
-                    iv * r0 + v * r1
-                })
-            }),
-            Pixels::SparseRgbU8 { data, .. } => taps.map(|t| {
-                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
-                let (u, v) = (x.fraction, y.fraction);
-                let (iu, iv) = (1. - u, 1. - v);
-                let (i00, i10, i01, i11) =
-                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-                std::array::from_fn(|k| {
-                    let r0 = iu * f32::from(data[i00 + k]) + u * f32::from(data[i10 + k]);
-                    let r1 = iu * f32::from(data[i01 + k]) + u * f32::from(data[i11 + k]);
-                    iv * r0 + v * r1
-                })
-            }),
-            Pixels::PlanarF32 { data, plane } => taps.map(|t| {
-                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
-                let (u, v) = (x.fraction, y.fraction);
-                let (iu, iv) = (1. - u, 1. - v);
-                let (i00, i10, i01, i11) =
-                    (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-                std::array::from_fn(|k| {
-                    let off = k * plane;
-                    let r0 =
-                        iu * f32_norm_to_u8_f32(data[off + i00]) + u * f32_norm_to_u8_f32(data[off + i10]);
-                    let r1 =
-                        iu * f32_norm_to_u8_f32(data[off + i01]) + u * f32_norm_to_u8_f32(data[off + i11]);
-                    iv * r0 + v * r1
-                })
-            }),
-            Pixels::Rgb0U32 { data } => taps.map(|t| {
-                let (x, y) = if axis == 0 { (t, along) } else { (along, t) };
-                let (u, v) = (x.fraction, y.fraction);
-                let (iu, iv) = (1. - u, 1. - v);
-                let p00 = data[y.index + x.index].to_le_bytes();
-                let p10 = data[y.index + x.next].to_le_bytes();
-                let p01 = data[y.next + x.index].to_le_bytes();
-                let p11 = data[y.next + x.next].to_le_bytes();
-                std::array::from_fn(|k| {
-                    let r0 = iu * f32::from(p00[k]) + u * f32::from(p10[k]);
-                    let r1 = iu * f32::from(p01[k]) + u * f32::from(p11[k]);
-                    iv * r0 + v * r1
-                })
-            }),
+            Pixels::Rgb0U32 { data } => map_row(taps, along, axis, |x, y| bilinear_rgb0(x, y, data)),
         }
     }
 
@@ -662,15 +606,8 @@ impl<'a> Canvas<'a> {
         max_area_frac: Option<f32>,
         params: EdgeParams<'_>,
     ) -> Option<Xyxy> {
-        if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
-            return None;
-        }
-        let b = d.bbox.to_array();
-        let x = std::array::from_fn(|i| b[i].clamp(self.bounds[i % 2], self.bounds[i % 2 + 2]));
+        let x = clamp_eligible_box(d, self.bounds, max_area_frac)?;
         let bbox = Xyxy::from_array(x);
-        if !good(bbox) || exceeds_max_area(bbox, self.bounds, max_area_frac) {
-            return None;
-        }
         let delta = shifts(self, &Detection { bbox, ..*d }, rank, params);
         let next = Xyxy::from_array(std::array::from_fn(|i| {
             let axis = i % 2;

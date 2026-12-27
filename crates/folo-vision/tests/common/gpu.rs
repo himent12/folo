@@ -228,11 +228,12 @@ pub fn assert_decode_gap(
     for (w, g) in want.images.iter().zip(&got.images) {
         assert_eq!((w.scores.len(), w.boxes.len()), (g.scores.len(), g.boxes.len()));
         for (p, q) in w.scores.iter().zip(&g.scores) {
-            assert!(q.is_finite(), "{what}: non-finite score");
+            assert!(p.is_finite() && q.is_finite(), "{what}: non-finite score ({p} vs {q})");
             ds = ds.max((p - q).abs());
         }
         for (p, q) in w.boxes.iter().zip(&g.boxes) {
             for (u, v) in p.to_array().into_iter().zip(q.to_array()) {
+                assert!(u.is_finite() && v.is_finite(), "{what}: non-finite box ({u} vs {v})");
                 db = db.max((u - v).abs() - 0.01 * u.abs());
             }
         }
@@ -336,6 +337,7 @@ pub fn assert_ckpts_eq(a: &Path, b: &Path, msg: &str) {
     }
 }
 
+#[track_caller]
 pub fn assert_gpu_resume_bit_exact(
     dev: Device,
     cfg: TrainConfig,

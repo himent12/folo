@@ -40,6 +40,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | `src/export/` | `onnx/`: `mod.rs` (`export`, `export_with_axes`, `export_v2`, `export_v2_with_axes`, `export_detector`, `export_detector_with_axes`, `export_file`, `export_file_with_axes`, `export_projected`, `export_projected_file`, `OnnxOptions`, `DynamicAxes`, the op table), `graph.rs`, `blocks.rs`, `v2.rs` / `v2_frontier.rs` (`FoloV2Model` export, including `AreaAttentionBlock` and `AifiBlock`), `decode.rs`, `proto.rs` (protobuf encoder) |
 | `src/precompile.rs` | GPU pipeline precompile for a run's kernels |
 | `src/error.rs` | `Error`: the trainer's, the validator's and the predictor's |
+| `src/test_util.rs` | Shared `#[cfg(test)]` helpers (deterministic synthetic datasets, NaN-safe tensor/detection assertions, model setup helpers) |
 | `tests/` | Four domain integration test binaries (`model/`, `train/`, `detect/`, `gpu/`), listed below; `common/` (shared test helpers), `golden/folo-n-names.txt`, `fixtures/` (`coco/`, `coco_full/`: from `bench/parity/coco_reference.py`; `fusion/`: from `bench/fusion/make_fixture.py`) |
 | `benches/` | Benchmarks, listed below, sharing `benches/common/mod.rs` |
 | `examples/candidate_dump.rs` | Dumps a model's pre-NMS candidates on a COCO split, for `bench/fusion/` |

@@ -25,13 +25,7 @@ fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
 
 /// Choose a valid head count dividing `channels`, targeting `head_dim = 64` (preferring `head_dim % 16 == 0`).
 pub fn default_aifi_heads(channels: usize) -> usize {
-    let desired = (channels / 64).max(2).min(channels.max(1));
-    if let Some(h) =
-        (1..=desired).rev().find(|&h| channels.is_multiple_of(h) && (channels / h).is_multiple_of(16))
-    {
-        return h;
-    }
-    (1..=desired).rev().find(|&h| channels.is_multiple_of(h)).unwrap_or(1)
+    super::default_heads(channels, 64, 2)
 }
 
 /// Analytical 2-D sinusoidal positional encoding of length `h * w * c` (`[1, H·W, C]` in `F32`).
@@ -193,11 +187,7 @@ impl Fuse for AifiBlock {
 
 impl Forward for AifiBlock {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, h, w) =
-            x.dims4().map_err(|_| Error::Invalid(format!("AifiBlock: expected NCHW, got {:?}", x.dims())))?;
-        if c != self.channels {
-            return Err(Error::Invalid(format!("AifiBlock: expected {} channels, got {c}", self.channels)));
-        }
+        let (b, c, h, w) = super::validate_nchw_channels("AifiBlock", x, self.channels)?;
         let (n, out_dtype) = (h * w, x.dtype());
         let attn_dt = active_attn_dtype(x.device(), out_dtype);
         let hd = self.head_dim();
@@ -259,12 +249,12 @@ impl Forward for AifiBlock {
 
 #[cfg(test)]
 mod tests {
+    use folo_core::DType;
     use folo_core::rng::Rng;
-    use folo_core::testing::{GradCheck, grad_check_with};
-    use folo_core::{DType, no_grad};
-    use folo_nn::{Forward, Module, init};
+    use folo_nn::{Forward, Module};
 
     use super::*;
+    use crate::test_util::{check_layerscale_block_identity_and_grad, f32v};
 
     #[test]
     fn aifi_identity_pe_shapes_and_grad_check() {
@@ -284,47 +274,15 @@ mod tests {
         let mut rng = Rng::seed(23);
         let blk = AifiBlock::new(8, 2, &mut Init::new(&mut rng)).unwrap();
         blk.eval();
-
-        // Step-0 identity across arbitrary (H, W).
-        for (h, w) in [(2, 2), (2, 3), (3, 5)] {
-            let x = init::uniform([1, 8, h, w], 0.5, &mut rng);
-            let y = {
-                let _g = no_grad();
-                blk.forward(&x).unwrap()
-            };
-            assert_eq!(y.to_vec::<f32>().unwrap(), x.to_vec::<f32>().unwrap(), "{h}x{w}");
-        }
-
-        // Non-zero gamma1/gamma2: finite-difference gradient check and AMP finiteness.
-        init::copy_(&blk.gamma1, &init::uniform([8], 0.3, &mut rng)).unwrap();
-        init::copy_(&blk.gamma2, &init::uniform([8], 0.3, &mut rng)).unwrap();
-        let x_g = init::uniform([1, 8, 2, 3], 0.3, &mut rng);
-        let w_g = init::uniform([1, 8, 2, 3], 0.5, &mut rng);
-        let cfg = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 27 };
-        grad_check_with(
-            |v| {
-                blk.forward(&v[0])
-                    .map_err(|e| folo_core::Error::Autograd(e.to_string()))?
-                    .mul(&w_g)?
-                    .mean_all()
-            },
-            std::slice::from_ref(&x_g),
-            &cfg,
-        )
-        .unwrap();
-        let loss = blk.forward(&x_g.clone().requires_grad_()).unwrap().mul(&w_g).unwrap().mean_all().unwrap();
-        let grads = loss.backward().unwrap();
-        for (name, p) in blk.named_parameters() {
-            let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
-            let vals = g.to_vec::<f32>().unwrap();
-            assert!(
-                vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > 1e-8),
-                "non-finite or zero grad on {name}"
-            );
-        }
-
-        let y_amp = folo_core::with_autocast(true, || blk.forward(&x_g)).unwrap();
-        assert!(y_amp.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        let x_g = check_layerscale_block_identity_and_grad(
+            &blk,
+            &blk.gamma1,
+            &blk.gamma2,
+            &[(2, 2), (2, 3), (3, 5)],
+            (2, 3),
+            27,
+            &mut rng,
+        );
 
         // On non-F16 backends (CPU), F16 input with F32 weights falls back to F32 internally without DTypeMismatch.
         let x_f16 = x_g.to_dtype(DType::F16).unwrap();
@@ -332,8 +290,8 @@ mod tests {
             let y_f16 = folo_core::with_autocast(autocast, || blk.forward(&x_f16)).unwrap();
             assert_eq!(y_f16.dtype(), DType::F16);
             assert!(
-                y_f16.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()),
-                "CPU F16 input fallback non-finite (autocast={autocast})"
+                f32v(&y_f16).iter().all(|v| v.is_finite()),
+                "CPU F16 fallback non-finite (autocast={autocast})"
             );
         }
 
@@ -346,17 +304,11 @@ mod tests {
         let a1 = blk2.cached_pe(Device::Cpu, DType::F32, 2, 3).unwrap();
         let b1 = blk2.cached_pe(Device::Cpu, DType::F32, 3, 2).unwrap();
         let h1 = blk2.cached_pe(Device::Cpu, DType::F16, 2, 3).unwrap();
-        let a2 = blk2.cached_pe(Device::Cpu, DType::F32, 2, 3).unwrap();
-        let b2 = blk2.cached_pe(Device::Cpu, DType::F32, 3, 2).unwrap();
-        let h2 = blk2.cached_pe(Device::Cpu, DType::F16, 2, 3).unwrap();
-        assert_eq!(a1.id(), a2.id());
-        assert_eq!(b1.id(), b2.id());
-        assert_eq!(h1.id(), h2.id());
-        assert_ne!(a1.id(), b1.id());
-        assert_ne!(a1.id(), h1.id());
-        assert_eq!(h1.dtype(), DType::F16);
+        assert_eq!(a1.id(), blk2.cached_pe(Device::Cpu, DType::F32, 2, 3).unwrap().id());
+        assert_eq!(b1.id(), blk2.cached_pe(Device::Cpu, DType::F32, 3, 2).unwrap().id());
+        assert_eq!(h1.id(), blk2.cached_pe(Device::Cpu, DType::F16, 2, 3).unwrap().id());
+        assert!(a1.id() != b1.id() && a1.id() != h1.id() && h1.dtype() == DType::F16);
         assert!(!a1.requires_grad() && !b1.requires_grad() && !h1.requires_grad());
-        // Fill beyond capacity and verify LRU stays bounded at PE_CACHE_CAPACITY while keeping MRU entries.
         for s in 1..=PE_CACHE_CAPACITY + 4 {
             let _ = blk2.cached_pe(Device::Cpu, DType::F32, s, s + 1).unwrap();
         }

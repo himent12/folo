@@ -28,7 +28,8 @@ use folo_nn::{Conv2d, ConvBnAct, Forward, Module, Result};
 
 use super::head::{HeadLevel, HeadMode};
 use super::predict::{
-    DflWants, candidates_of_records, dfl_stats_channels, dfl_stats_with, moment_bins, unpack_inline_records,
+    DflWants, bin_precision_from_moments, candidates_of_records, dfl_stats_channels, dfl_stats_with,
+    entropy_from_stats, moment_bins, precision_from_moments, unpack_inline_records,
 };
 use super::{FoloModel, HeadOutput, ImageCandidates, each_tensor};
 use crate::decode::Anchors;
@@ -607,7 +608,6 @@ fn unpack_site_stats(
         let mut p = wants.side.then(|| Vec::with_capacity(c.cands.len()));
         let mut bp = wants.bin.then(|| Vec::with_capacity(c.cands.len()));
         let mut ent = wants.ent.then(|| Vec::with_capacity(c.cands.len()));
-        let ent_ch = if wants.moments() { 8 } else { 0 };
         for cand in &c.cands {
             let &(l, col, stride) = at.get(&cand.anchor).ok_or_else(|| {
                 folo_nn::Error::Invalid(format!("candidate anchor {} is in no site list", cand.anchor))
@@ -616,22 +616,13 @@ fn unpack_site_stats(
             let (chunk_idx, local_b) = level_img_loc[l][i];
             let img = &stats_host[chunk_idx][local_b * ch * cap..(local_b + 1) * ch * cap];
             if let Some(pv) = &mut p {
-                pv.push(std::array::from_fn(|s| {
-                    let mean = img[s * cap + col];
-                    let var = (img[(4 + s) * cap + col] - mean * mean).max(0.0);
-                    crate::decode::side_precision(mean, var, stride)
-                }));
+                pv.push(precision_from_moments(img, cap, col, stride));
             }
             if let Some(bv) = &mut bp {
-                bv.push(std::array::from_fn(|s| {
-                    let mean = img[s * cap + col];
-                    let var = (img[(4 + s) * cap + col] - mean * mean).max(0.0);
-                    crate::decode::bin_precision(mean, var)
-                }));
+                bv.push(bin_precision_from_moments(img, cap, col));
             }
             if let Some(ev) = &mut ent {
-                let v = img[ent_ch * cap + col];
-                ev.push(if v.is_finite() { v.max(0.0) } else { f32::NAN });
+                ev.push(entropy_from_stats(img, cap, col, wants.moments()));
             }
         }
         c.precisions = p;

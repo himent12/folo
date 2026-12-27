@@ -275,16 +275,12 @@ fn unsupported_convs_run_in_f32_and_fused_cpu_attention_is_exact() {
         let _g = no_grad();
         f32s(&attn.forward(&xa).unwrap())
     };
-    let par_a: Vec<_> = pool(2).install(|| {
-        (0..8)
-            .into_par_iter()
-            .map(|_| {
-                let _g = no_grad();
-                f32s(&attn.forward(&xa).unwrap())
-            })
-            .collect()
+    pool(2).install(|| {
+        (0..8).into_par_iter().for_each(|_| {
+            let _g = no_grad();
+            assert_slice_bits_eq(&f32s(&attn.forward(&xa).unwrap()), &want_a, "concurrent attn");
+        });
     });
-    par_a.iter().for_each(|g| assert_slice_bits_eq(g, &want_a, "concurrent attn"));
 
     let mut ca = Attention::new(4, 1, &mut Init::new(&mut Rng::seed(41))).unwrap();
     ca.fuse_().unwrap();
@@ -413,18 +409,11 @@ fn sensitivity_policy_and_scratch_pool_reuse_and_recovery() {
     let _ = run();
     let after_rec = plan.scratch_stats();
     assert!(after_rec.allocs == after_err.allocs && after_rec.reuses > after_err.reuses);
-    let par_outs: Vec<_> = pool(4).install(|| {
-        (0..4)
-            .into_par_iter()
-            .map(|_| {
-                let _g = no_grad();
-                quant::exec::features(&m, &plan, &x).unwrap()
-            })
-            .collect()
+    pool(4).install(|| {
+        (0..4).into_par_iter().for_each(|_| {
+            let _g = no_grad();
+            let out = quant::exec::features(&m, &plan, &x).unwrap();
+            (0..3).for_each(|i| assert_bits_eq(&y1[i], &out[i], "concurrent pooled"));
+        });
     });
-    for out in &par_outs {
-        for i in 0..3 {
-            assert_bits_eq(&y1[i], &out[i], "concurrent pooled");
-        }
-    }
 }

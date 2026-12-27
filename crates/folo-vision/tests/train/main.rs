@@ -53,6 +53,7 @@ pub(crate) fn resume(p: impl AsRef<Path>, td: TrainData, opts: TrainOptions) -> 
 }
 
 // Compare the initial parameters with the state restored after the first epoch.
+#[track_caller]
 fn check_training_module(
     cfg: TrainConfig,
     data: &TrainData,
@@ -95,6 +96,7 @@ fn check_training_module(
 }
 
 // Check the unfused checkpoint against a fresh detector, and both export paths against its logits.
+#[track_caller]
 fn check_exports(ckpt: &Path, v2: bool, seed: u64) -> (std::path::PathBuf, usize) {
     use folo_nn::io::{FileKind, FloatDType, FoloFile};
     use folo_vision::model::{
@@ -542,32 +544,41 @@ fn musgd_o2o_branch_and_transfer_weights_resume_bit_exactly() {
     let cls = |n: &str| n.starts_with("head.cls.") || n.starts_with("head.o2o.cls.");
     for head in [HeadMode::O2m, HeadMode::O2o] {
         let cfg = TrainConfig { optimizer: OptimizerChoice::Musgd, lr0: 0.01, head, ..resume_config() };
-        let (opts, log_a) = train_opts(None);
-        let mut a = Trainer::new(cfg.clone(), data(&ds), opts).unwrap();
-        let lr0 = a.optimizer().lr0;
-        let mut muon = 0;
-        for g in a.param_groups() {
-            let boosted = g.name.ends_with(".cls");
-            assert!((g.base_lr - if boosted { lr0 * MUSGD_CLS_LR_FACTOR } else { lr0 }).abs() < 1e-12);
-            for (n, p) in &g.params {
-                assert_eq!(cls(n), boosted);
-                muon += usize::from(g.name.starts_with("decay") && matches!(p.rank(), 2 | 4));
-            }
-        }
-        assert_eq!(a.run().unwrap().epochs_completed, 2);
-        let (last, ckpt, resumed) = (root.join("a.folo"), root.join("b1.folo"), root.join("b2.folo"));
-        a.save_checkpoint(&last).unwrap();
-        assert_eq!(ckpt_tensors(&last).iter().filter(|(n, _)| n.ends_with(".muon_buffer")).count(), muon);
-        let mut b = Trainer::new(cfg, data(&ds), stop_after_first_epoch()).unwrap();
-        assert_eq!(b.run().unwrap().epochs_completed, 1);
-        b.save_checkpoint(&ckpt).unwrap();
-        let (opts_b, log_b) = train_opts(None);
-        let mut r = resume(&ckpt, data(&ds), opts_b);
-        assert_eq!((r.model().has_o2o(), r.optimizer().kind), (head == HeadMode::O2o, OptimKind::MuSgd));
-        r.run().unwrap();
+        let (dir_a, dir_b, muon) =
+            (root.join(format!("{head:?}-a")), root.join(format!("{head:?}-b")), std::cell::Cell::new(0));
+        let (log_a, log_b) = common::run_and_assert_resume_bit_exact_with(
+            cfg,
+            &data(&ds),
+            &dir_a,
+            &dir_b,
+            &format!("musgd {head:?}"),
+            |a| {
+                let (lr0, mut m) = (a.optimizer().lr0, 0);
+                for g in a.param_groups() {
+                    let boosted = g.name.ends_with(".cls");
+                    assert!(
+                        (g.base_lr - if boosted { lr0 * MUSGD_CLS_LR_FACTOR } else { lr0 }).abs() < 1e-12
+                    );
+                    for (n, p) in &g.params {
+                        assert_eq!(cls(n), boosted);
+                        m += usize::from(g.name.starts_with("decay") && matches!(p.rank(), 2 | 4));
+                    }
+                }
+                muon.set(m);
+            },
+            |r| {
+                assert_eq!(
+                    (r.model().has_o2o(), r.optimizer().kind),
+                    (head == HeadMode::O2o, OptimKind::MuSgd)
+                )
+            },
+        );
+        let last = dir_a.join("weights/last.folo");
+        assert_eq!(
+            ckpt_tensors(&last).iter().filter(|(n, _)| n.ends_with(".muon_buffer")).count(),
+            muon.get()
+        );
         assert_eq!(epochs_of(&log_a)[1].train_loss, epochs_of(&log_b)[0].train_loss);
-        r.save_checkpoint(&resumed).unwrap();
-        assert_ckpts_eq(&last, &resumed, &format!("musgd {head:?}"));
         if head == HeadMode::O2o {
             let p = Predictor::open(&last, pcfg(64, 0.001, 300)).unwrap();
             assert_eq!(p.model().head_mode(), HeadMode::O2o);
@@ -630,27 +641,29 @@ fn musgd_o2o_branch_and_transfer_weights_resume_bit_exactly() {
     );
 
     // Auto MuSGD scratch vs transfer weights survive resume
-    let auto_cfg = TrainConfig { optimizer: OptimizerChoice::Auto, transfer: true, ..micro_config(2) };
-    let scratch = Trainer::new(auto_cfg.clone(), data(&shapes(2, 1, 64)), train_opts(None).0).unwrap();
+    let (auto_cfg, td2) = (
+        TrainConfig { optimizer: OptimizerChoice::Auto, transfer: true, ..micro_config(2) },
+        data(&shapes(2, 1, 64)),
+    );
+    let scratch = Trainer::new(auto_cfg.clone(), td2.clone(), train_opts(None).0).unwrap();
     assert_eq!(
         (scratch.optimizer().kind, scratch.optimizer().musgd, scratch.config().transfer),
         (OptimKind::MuSgd, AUTO_MUSGD_SCRATCH_WEIGHTS, false)
     );
-    let sp = root.join("auto-start.folo");
+    let (sp, tp) = (root.join("auto-start.folo"), root.join("auto-tuned.folo"));
     scratch.save_checkpoint(&sp).unwrap();
     let tuned = Trainer::new(
         TrainConfig { transfer: false, ..auto_cfg },
-        data(&shapes(2, 1, 64)),
+        td2.clone(),
         TrainOptions { weights: Some(sp.clone()), ..train_opts(None).0 },
     )
     .unwrap();
     assert_eq!((tuned.optimizer().musgd, tuned.config().transfer), (MuSgdWeights::default(), true));
-    let tp = root.join("auto-tuned.folo");
     tuned.save_checkpoint(&tp).unwrap();
-    let r_sc = resume(&sp, data(&shapes(2, 1, 64)), train_opts(None).0);
-    let r_tu = resume(&tp, data(&shapes(2, 1, 64)), train_opts(None).0);
-    assert_eq!((r_sc.optimizer().musgd, r_sc.config().transfer), (AUTO_MUSGD_SCRATCH_WEIGHTS, false));
-    assert_eq!((r_tu.optimizer().musgd, r_tu.config().transfer), (MuSgdWeights::default(), true));
+    for (p, want) in [(&sp, (AUTO_MUSGD_SCRATCH_WEIGHTS, false)), (&tp, (MuSgdWeights::default(), true))] {
+        let r = resume(p, td2.clone(), train_opts(None).0);
+        assert_eq!((r.optimizer().musgd, r.config().transfer), want);
+    }
 }
 
 #[test]
@@ -786,18 +799,14 @@ fn mid_epoch_step_checkpointing_and_determinism() {
     det_tr.as_v1().unwrap().load(&sf, LoadOptions::strict(Purpose::Inference)).unwrap();
 
     // Transfer learning with `--weights weights/step.folo --set transfer_load_ema=true` loads EMA weights.
-    let (xfer_opts, xfer_log) = train_opts(None);
-    let xfer = Trainer::new(
+    let _xfer = Trainer::new(
         TrainConfig { transfer_load_ema: true, ..base_cfg.clone() },
         data(&ds),
-        TrainOptions { weights: Some(step_path.clone()), ..xfer_opts },
+        TrainOptions { weights: Some(step_path.clone()), ..train_opts(None).0 },
     )
     .unwrap();
-    drop(xfer);
-    let _ = xfer_log;
     let xfer_det = Detector::new(&sf.metadata().config).unwrap();
-    let xfer_rep = xfer_det.transfer_from_with_ema(&sf, true).unwrap();
-    assert_eq!(xfer_rep.source, Source::Ema);
+    assert_eq!(xfer_det.transfer_from_with_ema(&sf, true).unwrap().source, Source::Ema);
 
     // `--resume` refuses weights/step.folo while weights/last.folo stays a clean epoch-boundary checkpoint.
     assert_eq!(

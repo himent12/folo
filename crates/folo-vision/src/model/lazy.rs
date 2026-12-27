@@ -10,7 +10,7 @@
 //! own arithmetic, and whose site values depend only on that patch: every value a candidate reads is then the dense
 //! forward's, and every box is the dense path's bit for bit.
 
-use folo_core::{DType, Device, Tensor, no_grad, with_no_grad};
+use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_nn::{ConvBnAct, Forward, Module, Result};
 use rayon::prelude::*;
 
@@ -390,62 +390,8 @@ impl FoloModel {
             && (!device.is_cpu() || self.dtype() == DType::F32)
     }
 
-    /// Candidate-first prediction (MODEL.md §9.5) of a `[B, 3, H, W]` batch with the [`FoloModel::head_mode`]
-    /// branch: per image the candidates that [`FoloModel::finish_candidates`] can keep, with their boxes, in
-    /// anchor order, each bit for bit the record the dense path ([`HeadOutput::detections`] on the same device)
-    /// makes for that anchor. The backbone, the neck and the class branches run densely; the box branch only at
-    /// the candidates; the dense raw outputs ([`HeadOutput`]) are never made (on a GPU, only for an image with
-    /// more candidates than [`GPU_SITE_SLOTS`] on some level). Fails unless
-    /// [`FoloModel::candidates_first_applies`].
-    ///
-    /// [`GPU_SITE_SLOTS`]: super::lazy_gpu::GPU_SITE_SLOTS
-    ///
-    /// [`HeadOutput`]: super::HeadOutput
-    /// [`HeadOutput::detections`]: super::HeadOutput::detections
-    pub fn predict_candidates(&self, x: &Tensor, nms: &NmsConfig) -> Result<Vec<ImageCandidates>> {
-        if !self.candidates_first_applies(x.device(), nms) {
-            return Err(folo_nn::Error::Invalid(
-                "FoloModel::predict_candidates needs a fused model in eval mode (F32 on the CPU), single-label"
-                    .into(),
-            ));
-        }
-        if !x.device().is_cpu() {
-            return self.predict_candidates_gpu(x, nms);
-        }
-        folo_core::cpu::in_pool(|| {
-            let _g = no_grad();
-            let _ = self.check_input(x)?;
-            let feats = self.features(x, None)?;
-            self.predict_candidates_from_features(feats, x.dims()[0], nms)
-        })
-    }
-
-    /// Candidate-first prediction reading a pre-packed `[b, h, w]` `u32` `[R, G, B, 0]` canvas directly into the
-    /// int8 `u8` stem using an already-validated [`super::quant::Int8Plan`] (zero `f32` image materialisation).
-    pub(crate) fn predict_candidates_rgb0_u8_with_plan(
-        &self,
-        plan: &super::quant::Int8Plan,
-        rgb0: &[u32],
-        b: usize,
-        h: usize,
-        w: usize,
-        nms: &NmsConfig,
-    ) -> Result<Vec<ImageCandidates>> {
-        if !self.candidates_first_applies(Device::Cpu, nms) {
-            return Err(folo_nn::Error::Invalid(
-                "FoloModel::predict_candidates needs a fused model in eval mode (F32 on the CPU), single-label"
-                    .into(),
-            ));
-        }
-        folo_core::cpu::in_pool(|| {
-            let _g = no_grad();
-            self.check_hw(b, h, w)?;
-            let feats = super::quant::exec::features_rgb0_u8(self, plan, rgb0, b, h, w)?;
-            self.predict_candidates_from_features(feats, b, nms)
-        })
-    }
-
-    fn predict_candidates_from_features(
+    /// Select and decode candidates from the three feature pyramid levels.
+    pub(super) fn predict_candidates_from_features(
         &self,
         feats: [Tensor; 3],
         b: usize,
@@ -470,24 +416,6 @@ impl FoloModel {
                 self.boxes_at(&levels[l], x, need, offset, wants, want_strides)
             },
         )
-    }
-
-    /// The single-label post-process of one image's candidates from [`FoloModel::predict_candidates`] for the
-    /// [`FoloModel::head_mode`] branch: class-aware NMS (§9.3, with the box fusion `nms.fusion`, §9.4) for
-    /// `o2m`, §6.6's top-k for `o2o`. Highest score first, in network-input pixels. `c` must come from
-    /// [`FoloModel::predict_candidates`] with the same `nms` (DFL fusion needs its precisions).
-    pub fn finish_candidates(&self, c: &ImageCandidates, nms: &NmsConfig) -> Vec<Detection> {
-        c.finish(self.head_mode, nms)
-    }
-
-    /// Which DFL side statistics `nms` needs on this model's branch (`o2m` only).
-    pub(super) fn dfl_wants(&self, nms: &NmsConfig) -> DflWants {
-        DflWants::for_mode(self.head_mode, nms)
-    }
-
-    /// Whether the post-process of `nms` needs each candidate's anchor stride (`o2m` head).
-    pub(super) fn wants_strides(&self, nms: &NmsConfig) -> bool {
-        DflWants::wants_strides(self.head_mode, nms)
     }
 
     /// One level's box branch at the anchors `need[img]` (local, ascending) of `x` (`[B, C, h, w]`), decoded into
@@ -532,6 +460,7 @@ impl FoloModel {
 mod tests {
     use super::*;
     use crate::model::ModelConfig;
+    use folo_core::no_grad;
     use folo_core::rng::Rng;
 
     /// The box branch at isolated anchors (every corner, every border, even and odd coordinates, neighbours
@@ -581,6 +510,42 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn check_sites_match_dense(
+        m: &FoloModel,
+        level: usize,
+        feat: &Tensor,
+        anchors: &crate::decode::Anchors,
+        pts: &[(usize, usize)],
+        label: &str,
+    ) {
+        let lv = &anchors.levels[level];
+        let need: Vec<Vec<Found>> =
+            vec![pts.iter().map(|&(y, x)| ((y * lv.width + x) as u32, 0, 1.0)).collect()];
+        let dense_raw = m.head.levels[level].box_branch.forward(feat).unwrap();
+        let got =
+            m.boxes_at(&m.head.levels[level], feat, &need, lv.start, DflWants::default(), false).unwrap();
+        assert_eq!(got[0].cands.len(), pts.len());
+        let bits = |b: &crate::boxes::Xyxy| [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
+        let (hw, rm) = (lv.height * lv.width, m.head.reg_max);
+        dense_raw
+            .with_f32_slice(|rg| {
+                let mut bins = vec![0f32; rm];
+                for c in &got[0].cands {
+                    let k = c.anchor as usize;
+                    let (want, _, _, _) = dfl_box(
+                        &mut bins,
+                        |r| rg[r * hw + (k - lv.start)],
+                        anchors.points[k],
+                        anchors.strides[k],
+                        DflWants::default(),
+                    );
+                    assert_eq!(bits(&c.bbox), bits(&want), "{label} anchor {k}");
+                }
+            })
+            .unwrap();
+    }
+
     /// Mixed Winograd/direct dispatch (`conv0` on direct `8->64` or F(2×2) `16->64` at `40×40`, `conv1` on
     /// F(4×4) `64->64` at `40×40`) under `poison_uninit(true)`: `boxes_at` populates the full 6×6 patch of each
     /// requested 4×4 tile in `conv0`, so `conv1` never reads NaN and matches the dense forward bit for bit.
@@ -593,16 +558,13 @@ mod tests {
         let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut rng).unwrap();
         m.fuse().unwrap();
         let anchors = m.anchors(320, 320);
-        let lv = &anchors.levels[0]; // P3: 40×40
-        let (h, w) = (lv.height, lv.width);
+        let (h, w) = (anchors.levels[0].height, anchors.levels[0].width);
         assert_eq!((h, w), (40, 40));
         assert_eq!(m.head.levels[0].box_branch.conv1.conv.config().in_channels, 64);
         assert_eq!(m.head.levels[0].box_branch.conv1.conv.config().out_channels, 64);
         // Isolated sites covering tile corners, tile interior, borders and adjacent tile boundaries.
         let pts = [(0, 0), (4, 4), (5, 5), (7, 7), (16, 20), (23, 19), (39, 39)];
-        let need: Vec<Vec<Found>> = vec![pts.iter().map(|&(y, x)| ((y * w + x) as u32, 0, 1.0)).collect()];
         let _g = no_grad();
-        let (hw, rm) = (h * w, m.head.reg_max);
         // `c_in = 8` puts `conv0` on direct conv; `c_in = 16` puts `conv0` on F(2×2) (`16*64 < 2048`,
         // `tiles = 100 < 200`); in both cases `conv1` (`64->64` at `40×40`) runs F(4×4).
         for c_in in [8usize, 16] {
@@ -610,28 +572,7 @@ mod tests {
             conv0.fuse_().unwrap();
             m.head.levels[0].box_branch.conv0 = conv0;
             let feat = Tensor::rand_uniform([1, c_in, h, w], -1.0, 1.0, &mut rng);
-            let dense_raw = m.head.levels[0].box_branch.forward(&feat).unwrap();
-            let got =
-                m.boxes_at(&m.head.levels[0], &feat, &need, lv.start, DflWants::default(), false).unwrap();
-            assert_eq!(got[0].cands.len(), pts.len());
-            dense_raw
-                .with_f32_slice(|rg| {
-                    let mut bins = vec![0f32; rm];
-                    for c in &got[0].cands {
-                        let k = c.anchor as usize;
-                        let j = k - lv.start;
-                        let (want, _, _, _) = dfl_box(
-                            &mut bins,
-                            |r| rg[r * hw + j],
-                            anchors.points[k],
-                            anchors.strides[k],
-                            DflWants::default(),
-                        );
-                        let bits = |b: &crate::boxes::Xyxy| [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
-                        assert_eq!(bits(&c.bbox), bits(&want), "c_in={c_in} -> F(4x4) anchor {k}");
-                    }
-                })
-                .unwrap();
+            check_sites_match_dense(&m, 0, &feat, &anchors, &pts, &format!("c_in={c_in} -> F(4x4)"));
         }
     }
 
@@ -651,8 +592,7 @@ mod tests {
         m.head.levels[2].box_branch.conv1 = init.conv(c_mid, 64, 3, 1);
         m.fuse().unwrap();
         let anchors = m.anchors(640, 640);
-        let lv = &anchors.levels[2]; // P5: 20x20
-        let (h, w) = (lv.height, lv.width);
+        let (h, w) = (anchors.levels[2].height, anchors.levels[2].width);
         assert_eq!((h, w), (20, 20));
         assert!(folo_core::cpu::uses_winograd4_3x3(c_mid, 64, h, w));
         let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (11, 12), (16, 16), (19, 19)];
@@ -660,27 +600,6 @@ mod tests {
         assert!(build_sparse_sites_and_field(&need, 1, h, w, 4).unwrap().is_some());
         let _g = no_grad();
         let feat = Tensor::rand_uniform([1, 64, h, w], -1.0, 1.0, &mut rng);
-        let dense_raw = m.head.levels[2].box_branch.forward(&feat).unwrap();
-        let got = m.boxes_at(&m.head.levels[2], &feat, &need, lv.start, DflWants::default(), false).unwrap();
-        assert_eq!(got[0].cands.len(), pts.len());
-        let (hw, rm) = (h * w, m.head.reg_max);
-        dense_raw
-            .with_f32_slice(|rg| {
-                let mut bins = vec![0f32; rm];
-                for c in &got[0].cands {
-                    let k = c.anchor as usize;
-                    let j = k - lv.start;
-                    let (want, _, _, _) = dfl_box(
-                        &mut bins,
-                        |r| rg[r * hw + j],
-                        anchors.points[k],
-                        anchors.strides[k],
-                        DflWants::default(),
-                    );
-                    let bits = |b: &crate::boxes::Xyxy| [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
-                    assert_eq!(bits(&c.bbox), bits(&want), "P5 20x20 F(4x4) anchor {k}");
-                }
-            })
-            .unwrap();
+        check_sites_match_dense(&m, 2, &feat, &anchors, &pts, "P5 20x20 F(4x4)");
     }
 }

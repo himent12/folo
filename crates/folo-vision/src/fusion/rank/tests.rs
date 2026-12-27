@@ -6,6 +6,86 @@ fn rect(x: f32) -> Xyxy {
     Xyxy::new(x, 0., x + 32., 24.)
 }
 
+type RankScene = ([Xyxy; 4], [f32; 4], [u32; 4], [f32; 4], [f32; 4], [Candidate; 4]);
+
+fn sample_scene() -> RankScene {
+    let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)];
+    let scores = [0.91, 0.68, 0.73, 0.53];
+    let classes = [2, 2, 2, 5];
+    let entropy = [0.5, 1.1, 0.6, 1.];
+    let strides = [8., 16., 8., 8.];
+    let cands = [0, 1, 2, 3].map(|i| Candidate {
+        anchor: i as u32,
+        class: classes[i],
+        score: scores[i],
+        bbox: boxes[i],
+    });
+    (boxes, scores, classes, entropy, strides, cands)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_sebf_rank_matches_ref(
+    kept: &[usize],
+    boxes: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    fusion_iou: f32,
+    owner: Option<&[u32]>,
+    prec: Option<&[[f32; 4]]>,
+    ent: Option<&[f32]>,
+    st: Option<&[f32]>,
+    bit_exact_nan: bool,
+    tag: &str,
+) -> (Vec<Xyxy>, Vec<f32>) {
+    use crate::fusion::{fuse_boxes_sebf, fuse_sebf_and_dfl_rank};
+    let (ff, sf) = fuse_sebf_and_dfl_rank(
+        kept,
+        boxes,
+        scores,
+        classes,
+        fusion_iou,
+        owner,
+        0.78,
+        prec.map(|p| move |i| p[i]),
+        ent.map(|e| move |i| e[i]),
+        st.map(|s| move |i| s[i]),
+        None,
+        None::<fn(usize) -> f32>,
+    );
+    let fr = fuse_boxes_sebf(
+        kept,
+        boxes,
+        scores,
+        classes,
+        false,
+        fusion_iou,
+        owner,
+        0.78,
+        prec.map(|p| move |i| p[i]).as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]),
+    );
+    let sr = dfl_rank_scores(
+        kept,
+        boxes,
+        &fr,
+        scores,
+        classes,
+        owner,
+        0.78,
+        ent.map(|e| move |i| e[i]).as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+        st.map(|s| move |i| s[i]).as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+    );
+    if bit_exact_nan {
+        assert_eq!(ff.len(), fr.len(), "{tag}");
+        for (a, b) in ff.iter().zip(&fr) {
+            assert_eq!(a.to_array().map(f32::to_bits), b.to_array().map(f32::to_bits), "{tag}");
+        }
+    } else {
+        assert_eq!(ff, fr, "{tag}");
+    }
+    assert_eq!(sf, sr, "{tag}");
+    (fr, sf)
+}
+
 #[test]
 fn serialization_and_required_metadata() {
     let s = ScoreRule::DflRank;
@@ -63,29 +143,28 @@ fn missing_fields_and_malformed_cluster_data_preserve_loop_scores() {
     }
 }
 
+fn const_rank_input<'a>(
+    kept: &'a [usize],
+    boxes: &'a [Xyxy],
+    scores: &'a [f32],
+    classes: &'a [u32],
+    members: &'a Members,
+    entropy: &'a dyn Fn(usize) -> f32,
+    stride: &'a dyn Fn(usize) -> f32,
+) -> RankInput<'a> {
+    RankInput { kept, boxes, fused: boxes, scores, classes, members, entropy, stride }
+}
+
 #[test]
 fn ambiguity_and_shape_evidence_read_only_frozen_senders() {
-    let boxes = [rect(0.), rect(0.), rect(120.), rect(280.)];
-    let classes = [0, 1, 0, 2];
-    let kept = [0, 1, 2, 3];
-    let scores = [0.8, 0.65, 0.9, 0.7];
+    let (boxes, classes, kept, scores) =
+        ([rect(0.), rect(0.), rect(120.), rect(280.)], [0, 1, 0, 2], [0, 1, 2, 3], [0.8, 0.65, 0.9, 0.7]);
     let members = Members::new(&kept, &classes, false, &[0, 1, 2, 3]);
-    let input = RankInput {
-        kept: &kept,
-        boxes: &boxes,
-        fused: &boxes,
-        scores: &scores,
-        classes: &classes,
-        members: &members,
-        entropy: &|_| 0.9,
-        stride: &|_| 8.,
-    };
+    let input = const_rank_input(&kept, &boxes, &scores, &classes, &members, &|_| 0.9, &|_| 8.);
     let p = [0.5, 0.5, 0.7, 0.9];
     let senders = Sources::select(&boxes, &p, &kept, &classes);
     let x = input.neighbors(0, p[0], &senders).unwrap();
-    assert_eq!(x[0], 0.7); // separate same-class shape
-    assert_eq!(x[3], 0.5f32.ln_1p()); // one overlapping different-class prediction
-    assert_eq!(x[8], 0.5);
+    assert_eq!((x[0], x[3], x[8]), (0.7, 0.5f32.ln_1p(), 0.5));
     assert_eq!(input.neighbors(3, p[3], &senders), Some([0.; 10]));
     let expected = std::array::from_fn(|i| readout(input.features(i, p[i], &senders).unwrap()));
     let mut refined = p;
@@ -96,21 +175,9 @@ fn ambiguity_and_shape_evidence_read_only_frozen_senders() {
 
 #[test]
 fn bounded_logit_update_fades_for_weak_detections() {
-    let boxes = [rect(0.); 7];
-    let classes = [0; 7];
-    let kept = [0, 1, 2, 3, 4, 5, 6];
-    let scores = [0.9; 7];
+    let (boxes, classes, kept, scores) = ([rect(0.); 7], [0; 7], [0, 1, 2, 3, 4, 5, 6], [0.9; 7]);
     let members = Members::new(&kept, &classes, false, &[0, 1, 2, 3, 4, 5, 6]);
-    let input = RankInput {
-        kept: &kept,
-        boxes: &boxes,
-        fused: &boxes,
-        scores: &scores,
-        classes: &classes,
-        members: &members,
-        entropy: &|_| 1e18,
-        stride: &|_| 8.,
-    };
+    let input = const_rank_input(&kept, &boxes, &scores, &classes, &members, &|_| 1e18, &|_| 8.);
     let p = [0., FLOOR, 0.003, 0.006, FULL, 0.8, 1.];
     let mut refined = p;
     input.refine(&mut refined);
@@ -144,16 +211,7 @@ fn near_certain_cluster_updates_the_unclipped_loop_logit() {
 fn overflow_in_relative_distance_preserves_the_loop_score() {
     let boxes = [Xyxy::new(-1e19, 0., 0., 1e19), Xyxy::new(0., 0., 1e19, 1e19)];
     let members = Members::new(&[0, 1], &[0, 0], false, &[0, 1]);
-    let input = RankInput {
-        kept: &[0, 1],
-        boxes: &boxes,
-        fused: &boxes,
-        scores: &[0.8, 0.7],
-        classes: &[0, 0],
-        members: &members,
-        entropy: &|_| 0.7,
-        stride: &|_| 8.,
-    };
+    let input = const_rank_input(&[0, 1], &boxes, &[0.8, 0.7], &[0, 0], &members, &|_| 0.7, &|_| 8.);
     let mut p = [0.8, 0.7];
     assert!(input.neighbors(0, p[0], &Sources::select(&boxes, &p, &[0, 1], &[0, 0])).is_none());
     input.refine(&mut p);
@@ -162,17 +220,7 @@ fn overflow_in_relative_distance_preserves_the_loop_score() {
 
 #[test]
 fn nms_keeps_sebf_geometry_and_uses_raw_members_after_fusion() {
-    let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)];
-    let scores = [0.91, 0.68, 0.73, 0.53];
-    let classes = [2, 2, 2, 5];
-    let entropy = [0.5, 1.1, 0.6, 1.];
-    let strides = [8., 16., 8., 8.];
-    let candidates = [0, 1, 2, 3].map(|i| Candidate {
-        anchor: i as u32,
-        class: classes[i],
-        score: scores[i],
-        bbox: boxes[i],
-    });
+    let (boxes, scores, classes, entropy, strides, candidates) = sample_scene();
     let run = |score| {
         let cfg = NmsConfig { conf: 0., iou: 0.78, fusion: BoxFusion::Sebf, score, ..Default::default() };
         let dfl = DflInputs { entropy: Some(&entropy), strides: Some(&strides), ..Default::default() };
@@ -203,8 +251,6 @@ fn nms_keeps_sebf_geometry_and_uses_raw_members_after_fusion() {
 
 #[test]
 fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene() {
-    use crate::fusion::{fuse_boxes_sebf, fuse_sebf_and_dfl_rank};
-
     // 1. Verify AVX2+FMA readout matches scalar reference within 1e-6.
     let mut seed = 0x5EED_FACEu64;
     let mut next_f32 = || {
@@ -230,33 +276,26 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
     // 2. Dense stress test: 300 candidates across 80 classes (with overlapping clusters + cross-class rivals)
     // testing both default fusion_iou == ELC_IOU (0.75) and custom fusion_iou (0.80).
     let n = 300usize;
-    let mut boxes = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut classes = Vec::with_capacity(n);
-    let mut prec = Vec::with_capacity(n);
-    let mut entropy = Vec::with_capacity(n);
-    let mut strides = Vec::with_capacity(n);
-    let mut cands = Vec::with_capacity(n);
+    let (mut boxes, mut scores, mut classes, mut prec, mut entropy, mut strides, mut cands) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
     for i in 0..n {
-        let group = i / 3;
-        let cls = (group % 80) as u32;
-        let bx = ((group * 37) % 520) as f32;
-        let by = ((group * 53) % 520) as f32;
-        let bw = 24.0 + ((group * 19) % 90) as f32;
-        let bh = 20.0 + ((group * 29) % 85) as f32;
-        let jx = (i % 3) as f32 * 1.4;
-        let jy = (i % 3) as f32 * 0.9;
+        let (group, cls) = (i / 3, ((i / 3) % 80) as u32);
+        let (bx, by) = (((group * 37) % 520) as f32, ((group * 53) % 520) as f32);
+        let (bw, bh) = (24.0 + ((group * 19) % 90) as f32, 20.0 + ((group * 29) % 85) as f32);
+        let (jx, jy) = ((i % 3) as f32 * 1.4, (i % 3) as f32 * 0.9);
         let bb = Xyxy::new(bx + jx, by + jy, bx + bw + jx, by + bh + jy);
         let sc = (0.95 - (i % 3) as f32 * 0.14 - (group as f32) * 0.004).clamp(0.05, 0.99);
         boxes.push(bb);
         scores.push(sc);
         classes.push(cls);
-        prec.push([
-            1.0 + next_f32() * 4.0,
-            1.0 + next_f32() * 4.0,
-            1.0 + next_f32() * 4.0,
-            1.0 + next_f32() * 4.0,
-        ]);
+        prec.push(std::array::from_fn(|_| 1.0 + next_f32() * 4.0));
         entropy.push(0.3 + next_f32() * 1.8);
         strides.push([8.0, 16.0, 32.0][i % 3]);
         cands.push(Candidate { anchor: i as u32, class: cls, score: sc, bbox: bb });
@@ -282,44 +321,19 @@ fn readout_simd_and_fused_sebf_dfl_rank_match_reference_on_dense_80_class_scene(
         let kept = crate::nms::batched_nms(&boxes, &scores, &classes, 0.78, cfg_sebf.max_det, false);
         let owner =
             crate::fusion::resolve_owners("test", &kept, &boxes, &scores, &classes, false, None, 0.78, true);
-        let (fused_fast, scores_fast) = fuse_sebf_and_dfl_rank(
+        let (fused_ref, scores_fast) = assert_sebf_rank_matches_ref(
             &kept,
             &boxes,
             &scores,
             &classes,
             fusion_iou,
             Some(&owner),
-            0.78,
-            Some(|i| prec[i]),
-            Some(|i| entropy[i]),
-            Some(|i| strides[i]),
-            None,
-            None::<fn(usize) -> f32>,
-        );
-        let fused_ref = fuse_boxes_sebf(
-            &kept,
-            &boxes,
-            &scores,
-            &classes,
+            Some(&prec),
+            Some(&entropy),
+            Some(&strides),
             false,
-            fusion_iou,
-            Some(&owner),
-            0.78,
-            Some(&|i| prec[i]),
+            &format!("fusion_iou={fusion_iou}"),
         );
-        let scores_ref = dfl_rank_scores(
-            &kept,
-            &boxes,
-            &fused_ref,
-            &scores,
-            &classes,
-            Some(&owner),
-            0.78,
-            Some(&|i| entropy[i]),
-            Some(&|i| strides[i]),
-        );
-        assert_eq!(fused_fast, fused_ref, "fusion_iou={fusion_iou}");
-        assert_eq!(scores_fast, scores_ref, "fusion_iou={fusion_iou}");
 
         // Compare against independent two-pass RankInput::refine reference too.
         let mut loop_scores = dfl_loop_scores(
@@ -431,9 +445,9 @@ fn neighbors_soa_matches_independent_scalar_reference_including_large_coordinate
     let sender_pairs: Vec<(usize, f32)> =
         (0..senders.count).map(|s| (senders.slot[s], senders.prob[s])).collect();
 
-    for i in 0..fused.len() {
+    let call_soa = |i: usize| {
         let b = &fused[i];
-        let got = neighbors_soa(
+        neighbors_soa(
             i,
             probs[i],
             b,
@@ -442,31 +456,20 @@ fn neighbors_soa_matches_independent_scalar_reference_including_large_coordinate
             b.height().max(1.),
             classes[kept[i]],
             &senders,
-        );
-        let want = reference_neighbors(i, probs[i], &fused, &kept, &classes, &sender_pairs);
+        )
+    };
+    assert_eq!(probs.len(), fused.len());
+    for (i, &prob) in probs.iter().enumerate() {
+        let got = call_soa(i);
+        let want = reference_neighbors(i, prob, &fused, &kept, &classes, &sender_pairs);
         assert_eq!(got, want, "box {i} mismatch: got={got:?} want={want:?}");
     }
     // Specifically verify the large-coordinate pair does NOT produce `None` (no `inf - inf` NaN).
-    let b5 = &fused[5];
-    assert!(
-        neighbors_soa(
-            5,
-            probs[5],
-            b5,
-            b5.area(),
-            b5.width().max(1.),
-            b5.height().max(1.),
-            classes[5],
-            &senders
-        )
-        .is_some()
-    );
+    assert!(call_soa(5).is_some());
 }
 
 #[test]
 fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_missing_metadata() {
-    use crate::fusion::{fuse_boxes_sebf, fuse_sebf_and_dfl_rank};
-
     // 1. Custom owners omitting self (`has_self == false`).
     let boxes = [rect(0.), rect(1.2), rect(10.), rect(0.5), rect(11.0)];
     let scores = [0.90, 0.71, 0.80, 0.60, 0.55];
@@ -477,115 +480,52 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
     let prec = [[2.0f32; 4], [1.5; 4], [3.0; 4], [1.0; 4], [2.5; 4]];
     let ent = [0.5f32, 0.9, 0.7, 1.1, 0.8];
     let st = [8.0f32, 16.0, 8.0, 8.0, 16.0];
-    let (fused_fast, scores_fast) = fuse_sebf_and_dfl_rank(
+    assert_sebf_rank_matches_ref(
         &kept,
         &boxes,
         &scores,
         &classes,
         0.75,
         Some(&custom_owner),
-        0.78,
-        Some(|i| prec[i]),
-        Some(|i| ent[i]),
-        Some(|i| st[i]),
-        None,
-        None::<fn(usize) -> f32>,
-    );
-    let fused_ref = fuse_boxes_sebf(
-        &kept,
-        &boxes,
-        &scores,
-        &classes,
+        Some(&prec),
+        Some(&ent),
+        Some(&st),
         false,
-        0.75,
-        Some(&custom_owner),
-        0.78,
-        Some(&|i| prec[i]),
+        "custom_owner",
     );
-    let scores_ref = dfl_rank_scores(
-        &kept,
-        &boxes,
-        &fused_ref,
-        &scores,
-        &classes,
-        Some(&custom_owner),
-        0.78,
-        Some(&|i| ent[i]),
-        Some(&|i| st[i]),
-    );
-    assert_eq!(fused_fast, fused_ref);
-    assert_eq!(scores_fast, scores_ref);
 
     // 2. Non-finite boxes with `owner: None` (aligning `skip_non_finite = true` with `dfl_repulse_scores_with`).
     let nf_boxes =
         [rect(0.), Xyxy::new(f32::NAN, 0., 10., 10.), rect(1.0), Xyxy::new(0., f32::INFINITY, 10., 10.)];
-    let nf_scores = [0.88, 0.75, 0.65, 0.50];
-    let nf_classes = [0u32, 0, 0, 0];
-    let nf_kept = [0usize, 1, 3];
-    let (nf_fused_fast, nf_scores_fast) = fuse_sebf_and_dfl_rank(
-        &nf_kept,
+    assert_sebf_rank_matches_ref(
+        &[0, 1, 3],
         &nf_boxes,
-        &nf_scores,
-        &nf_classes,
+        &[0.88, 0.75, 0.65, 0.50],
+        &[0; 4],
         0.75,
         None,
-        0.78,
-        None::<fn(usize) -> [f32; 4]>,
-        Some(|i| ent[i]),
-        Some(|i| st[i]),
         None,
-        None::<fn(usize) -> f32>,
+        Some(&ent),
+        Some(&st),
+        true,
+        "non_finite",
     );
-    let nf_fused_ref =
-        fuse_boxes_sebf(&nf_kept, &nf_boxes, &nf_scores, &nf_classes, false, 0.75, None, 0.78, None);
-    let nf_scores_ref = dfl_rank_scores(
-        &nf_kept,
-        &nf_boxes,
-        &nf_fused_ref,
-        &nf_scores,
-        &nf_classes,
-        None,
-        0.78,
-        Some(&|i| ent[i]),
-        Some(&|i| st[i]),
-    );
-    assert_eq!(nf_fused_fast.len(), nf_fused_ref.len());
-    for (a, b) in nf_fused_fast.iter().zip(&nf_fused_ref) {
-        assert_eq!(a.to_array().map(f32::to_bits), b.to_array().map(f32::to_bits));
-    }
-    assert_eq!(nf_scores_fast, nf_scores_ref);
 
     // 3. Missing metadata (`entropy: None` and/or `stride: None`) matches `dfl_rank_scores` (= `dfl_loop_scores`).
     for (has_ent, has_st) in [(false, false), (true, false), (false, true)] {
-        let (ff, sf) = fuse_sebf_and_dfl_rank(
+        assert_sebf_rank_matches_ref(
             &kept,
             &boxes,
             &scores,
             &classes,
             0.75,
             None,
-            0.78,
-            Some(|i| prec[i]),
-            has_ent.then_some(|i| ent[i]),
-            has_st.then_some(|i| st[i]),
-            None,
-            None::<fn(usize) -> f32>,
+            Some(&prec),
+            has_ent.then_some(&ent[..]),
+            has_st.then_some(&st[..]),
+            false,
+            &format!("has_ent={has_ent} has_st={has_st}"),
         );
-        let fr =
-            fuse_boxes_sebf(&kept, &boxes, &scores, &classes, false, 0.75, None, 0.78, Some(&|i| prec[i]));
-        let sr = dfl_rank_scores(
-            &kept,
-            &boxes,
-            &fr,
-            &scores,
-            &classes,
-            None,
-            0.78,
-            has_ent.then_some(&(|i| ent[i]) as &dyn Fn(usize) -> f32),
-            has_st.then_some(&(|i| st[i]) as &dyn Fn(usize) -> f32),
-        );
-        assert_eq!(ff, fr, "has_ent={has_ent} has_st={has_st}");
-        assert_eq!(sf, sr, "has_ent={has_ent} has_st={has_st}");
     }
 }
 
@@ -648,12 +588,13 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     use std::sync::Arc;
 
     let builtin = LoadedRankTable::Base(Box::new(frozen_rank()));
-    assert_eq!(builtin.fingerprint(), "dfl-rank-25:fe9204ec6a1018b556940716c0061927");
     let json_25 = builtin.to_json_string().unwrap();
     let parsed_25 = LoadedRankTable::from_json_str(&json_25).unwrap();
+    assert_eq!(
+        (builtin.fingerprint(), parsed_25.num_features(), parsed_25.is_iou_aware()),
+        ("dfl-rank-25:fe9204ec6a1018b556940716c0061927".into(), 25, false)
+    );
     assert_eq!(parsed_25, builtin);
-    assert_eq!(parsed_25.num_features(), 25);
-    assert!(!parsed_25.is_iou_aware());
 
     // File loading round-trip via TestDir.
     let dir = folo_test_support::TestDir::new("rank-table-json");
@@ -662,53 +603,38 @@ fn loaded_rank_table_json_validation_and_25_feature_parity() {
     assert_eq!(LoadedRankTable::from_file(&path).unwrap(), builtin);
 
     // 25-feature runtime table matches default built-in DFL-Rank on NMS candidates (SEBF + plain).
-    let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)];
-    let scores = [0.91, 0.68, 0.73, 0.53];
-    let classes = [2, 2, 2, 5];
-    let entropy = [0.5, 1.1, 0.6, 1.];
-    let strides = [8., 16., 8., 8.];
-    let candidates = [0, 1, 2, 3].map(|i| Candidate {
-        anchor: i as u32,
-        class: classes[i],
-        score: scores[i],
-        bbox: boxes[i],
-    });
+    let (_, _, _, entropy, strides, candidates) = sample_scene();
     let dfl = DflInputs { entropy: Some(&entropy), strides: Some(&strides), ..Default::default() };
     let table_arc = Arc::new(parsed_25);
     let rank_cfg =
         |fusion| NmsConfig { conf: 0., iou: 0.78, fusion, score: ScoreRule::DflRank, ..Default::default() };
     for fusion in [BoxFusion::Sebf, BoxFusion::None] {
         let cfg_builtin = rank_cfg(fusion);
-        let cfg_loaded = cfg_builtin.clone().with_rank_table(Arc::clone(&table_arc));
         let dets_builtin = nms_candidates_with_inputs(&candidates, dfl, &cfg_builtin);
-        let dets_loaded = nms_candidates_with_inputs(&candidates, dfl, &cfg_loaded);
+        let dets_loaded = nms_candidates_with_inputs(
+            &candidates,
+            dfl,
+            &cfg_builtin.with_rank_table(Arc::clone(&table_arc)),
+        );
         assert_eq!(dets_builtin.len(), dets_loaded.len());
         for (a, b) in dets_builtin.iter().zip(&dets_loaded) {
-            assert_eq!(a.class, b.class);
-            assert_eq!(a.bbox, b.bbox);
-            assert!((a.score - b.score).abs() < 1e-6, "fusion={fusion:?} a={} b={}", a.score, b.score);
+            assert!((a.class, a.bbox) == (b.class, b.bbox) && (a.score - b.score).abs() < 1e-6);
         }
     }
 
     // 27-feature IoU table parses, validates, and responds to `iou_logits` on both SEBF and non-SEBF paths.
     let table27 = LoadedRankTable::Iou(Box::new(iou_rank([0.25, 0.15])));
-    let json_27 = table27.to_json_string().unwrap();
-    let parsed_27 = LoadedRankTable::from_json_str(&json_27).unwrap();
-    assert_eq!(parsed_27, table27);
-    assert_eq!(parsed_27.num_features(), 27);
-    assert!(parsed_27.is_iou_aware());
+    let parsed_27 = LoadedRankTable::from_json_str(&table27.to_json_string().unwrap()).unwrap();
+    assert!(parsed_27 == table27 && parsed_27.num_features() == 27 && parsed_27.is_iou_aware());
 
     let table27_arc = Arc::new(parsed_27);
-    let low_iou = [-2.5f32, -2.5, -2.5, -2.5];
-    let high_iou = [2.5f32, 2.5, 2.5, 2.5];
     for fusion in [BoxFusion::Sebf, BoxFusion::None] {
         let cfg = rank_cfg(fusion).with_rank_table(table27_arc.clone());
         let d_low =
-            nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&low_iou), ..dfl }, &cfg);
+            nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&[-2.5; 4]), ..dfl }, &cfg);
         let d_high =
-            nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&high_iou), ..dfl }, &cfg);
-        assert_eq!(d_low.len(), d_high.len());
-        assert!(d_low[0].score < d_high[0].score, "low={} high={}", d_low[0].score, d_high[0].score);
+            nms_candidates_with_inputs(&candidates, DflInputs { iou_logits: Some(&[2.5; 4]), ..dfl }, &cfg);
+        assert!(d_low.len() == d_high.len() && d_low[0].score < d_high[0].score);
     }
 
     // Invalid JSON cases must fail cleanly.
@@ -770,39 +696,26 @@ fn runtime_iou_rank_table_end_to_end_head_predictor_and_val() {
     use std::sync::Arc;
 
     use folo_core::{Tensor, no_grad};
-    use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
-    use folo_data::{Dataset, Image, Split};
+    use folo_data::Image;
 
     use crate::model::v2::{FoloV2Config, FoloV2Model};
     use crate::model::{Detector, DetectorOutput};
     use crate::predict::{PredictConfig, Predictor};
     use crate::preset::{PresetOverrides, resolve_inference};
+    use crate::test_util::{set_v2_iou_bias, tiny_synth_dataset};
     use crate::val::{ValConfig, validate_v2};
 
     let table27 = Arc::new(LoadedRankTable::Iou(Box::new(iou_rank([0.35, 0.25]))));
 
     let make_model = |iou_head: bool, iou_bias: f32| {
-        let mut cfg = FoloV2Config::new("n", 2).unwrap();
-        cfg.iou_head = iou_head;
-        let mut m = FoloV2Model::new(cfg).unwrap();
+        let mut m = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap().with_iou_head(iou_head)).unwrap();
         m.set_imgsz(64);
         if iou_head {
-            let _g = no_grad();
-            for lv in &m.head.levels {
-                if let Some(iou_out) = &lv.box_branch.iou_out
-                    && let Some(bias) = &iou_out.bias
-                {
-                    bias.copy_from(&Tensor::from_vec(vec![iou_bias], [1]).unwrap()).unwrap();
-                }
-            }
+            set_v2_iou_bias(&m, iou_bias);
         }
         m.fused_eval_clone().unwrap()
     };
-
-    let m_low = make_model(true, -3.5);
-    let m_high = make_model(true, 3.5);
-    let m_no_iou = make_model(false, 0.0);
-
+    let (m_low, m_high, m_no_iou) = (make_model(true, -3.5), make_model(true, 3.5), make_model(false, 0.0));
     let x = Tensor::full([1, 3, 64, 64], 0.45f32);
     let (out_low, out_high, out_no_iou) = {
         let _g = no_grad();
@@ -818,25 +731,23 @@ fn runtime_iou_rank_table_end_to_end_head_predictor_and_val() {
     }
     .with_rank_table(Arc::clone(&table27));
 
-    // 1. Positive vs negative IoU logits shift final DFL-Rank scores on HeadOutputV2::detections.
-    let d_low = out_low.detections(&nms27, 0.0).unwrap();
-    let d_high = out_high.detections(&nms27, 0.0).unwrap();
-    assert!(!d_low[0].is_empty() && d_low[0].len() == d_high[0].len());
+    let (d_low, d_high) =
+        (out_low.detections(&nms27, 0.0).unwrap(), out_high.detections(&nms27, 0.0).unwrap());
     assert!(
-        d_low[0][0].score < d_high[0][0].score,
-        "expected 27-feature IoU table to boost positive iou_logits: low={} high={}",
-        d_low[0][0].score,
-        d_high[0][0].score
+        !d_low[0].is_empty() && d_low[0].len() == d_high[0].len() && d_low[0][0].score < d_high[0][0].score
     );
 
-    // 2. Rejects iou_alpha > 0.0, score != DflRank, and models without an IoU head across all entry points.
-    assert!(out_high.detections(&nms27, 0.5).is_err());
-    assert!(DetectorOutput::from_v2(out_high.clone()).detections(&nms27, 0.5).is_err());
-    assert!(out_no_iou.detections(&nms27, 0.0).is_err());
-    assert!(DetectorOutput::from_v2(out_no_iou.clone()).detections(&nms27, 0.0).is_err());
+    for (out, nms, alpha) in [
+        (&out_high, &nms27, 0.5),
+        (&out_no_iou, &nms27, 0.0),
+        (&out_high, &NmsConfig { score: ScoreRule::None, ..nms27.clone() }, 0.0),
+    ] {
+        assert!(
+            out.detections(nms, alpha).is_err()
+                && DetectorOutput::from_v2(out.clone()).detections(nms, alpha).is_err()
+        );
+    }
     assert!(out_no_iou.clone().into_head_output().detections(&nms27).is_err());
-    let bad_score_nms = NmsConfig { score: ScoreRule::None, ..nms27.clone() };
-    assert!(out_high.detections(&bad_score_nms, 0.0).is_err());
 
     let pcfg_bad_alpha = PredictConfig {
         imgsz: 64,
@@ -852,53 +763,43 @@ fn runtime_iou_rank_table_end_to_end_head_predictor_and_val() {
     assert!(Predictor::new_v2(m_no_iou.fused_eval_clone().unwrap(), pcfg_ok.clone()).is_err());
 
     let img = Image::new(64, 64, [115, 115, 115]);
-    let p_low =
-        Predictor::new_v2(m_low.fused_eval_clone().unwrap(), pcfg_ok.clone()).unwrap().predict(&img).unwrap();
-    let p_high =
-        Predictor::new_v2(m_high.fused_eval_clone().unwrap(), pcfg_ok).unwrap().predict(&img).unwrap();
-    assert!(!p_low.detections.is_empty() && p_low.detections[0].score < p_high.detections[0].score);
+    let pred_score = |m: &FoloV2Model| {
+        let dets = Predictor::new_v2(m.fused_eval_clone().unwrap(), pcfg_ok.clone())
+            .unwrap()
+            .predict(&img)
+            .unwrap()
+            .detections;
+        assert!(!dets.is_empty());
+        dets[0].score
+    };
+    assert!(pred_score(&m_low) < pred_score(&m_high));
 
-    let ds: Arc<dyn Dataset> = Arc::new(
-        SyntheticDataset::new(
-            SyntheticConfig {
-                images: 1,
-                classes: vec!["circle".into(), "square".into()],
-                imgsz: 64,
-                seed: 7,
-                val_fraction: 0.0,
-                ..SyntheticConfig::default()
-            },
-            Split::Train,
-        )
-        .unwrap(),
-    );
+    let ds = tiny_synth_dataset(1, &["circle", "square"], 64, 7);
     let vcfg_bad_alpha =
         ValConfig { nms: nms27.clone(), keep_detections: true, iou_alpha: 0.5, ..ValConfig::new(64, 1) };
     assert!(validate_v2(&m_high, ds.clone(), &vcfg_bad_alpha).is_err());
     let vcfg_ok = ValConfig { iou_alpha: 0.0, ..vcfg_bad_alpha };
     assert!(validate_v2(&m_no_iou, ds.clone(), &vcfg_ok).is_err());
-    let v_low = validate_v2(&m_low, ds.clone(), &vcfg_ok).unwrap().detections;
-    let v_high = validate_v2(&m_high, ds, &vcfg_ok).unwrap().detections;
+    let (v_low, v_high) = (
+        validate_v2(&m_low, ds.clone(), &vcfg_ok).unwrap().detections,
+        validate_v2(&m_high, ds, &vcfg_ok).unwrap().detections,
+    );
     assert!(!v_low[0].1.is_empty() && v_low[0].1[0].score < v_high[0].1[0].score);
 
-    // Preset resolution rejects 27-feature IoU table on non-IoU profile or with iou_alpha > 0.
-    let prof_no_iou = Detector::from(m_no_iou).checkpoint_profile();
-    let prof_iou = Detector::from(m_high).checkpoint_profile();
+    let (prof_no_iou, prof_iou) =
+        (Detector::from(m_no_iou).checkpoint_profile(), Detector::from(m_high).checkpoint_profile());
     let ov_ok = PresetOverrides {
         score: Some(ScoreRule::DflRank),
         iou_alpha: Some(0.0),
         rank_table: Some(Arc::clone(&table27)),
         ..Default::default()
     };
-    assert!(resolve_inference(&prof_no_iou, None, folo_api::InferenceTask::Val, &ov_ok).is_err());
+    let res = |p: &crate::preset::CheckpointProfile, ov: &PresetOverrides| {
+        resolve_inference(p, None, folo_api::InferenceTask::Val, ov)
+    };
     assert!(
-        resolve_inference(
-            &prof_iou,
-            None,
-            folo_api::InferenceTask::Val,
-            &PresetOverrides { iou_alpha: Some(0.5), ..ov_ok.clone() }
-        )
-        .is_err()
+        res(&prof_no_iou, &ov_ok).is_err()
+            && res(&prof_iou, &PresetOverrides { iou_alpha: Some(0.5), ..ov_ok.clone() }).is_err()
+            && res(&prof_iou, &ov_ok).is_ok()
     );
-    assert!(resolve_inference(&prof_iou, None, folo_api::InferenceTask::Val, &ov_ok).is_ok());
 }

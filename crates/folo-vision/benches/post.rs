@@ -207,6 +207,50 @@ fn dense_cpu() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bench_dfl_scores(
+    label: &str,
+    iters: usize,
+    kept: &[usize],
+    boxes: &[Xyxy],
+    selected: &[Xyxy],
+    scores: &[f32],
+    classes: &[u32],
+    owners: &[u32],
+    iou: f32,
+    stride: &dyn Fn(usize) -> f32,
+) {
+    bench(&format!("DFL-CGR-DIoU {label}"), iters, || {
+        fusion::dfl_cgr_diou_scores(kept, boxes, selected, scores, classes, Some(owners), iou, None, None)
+    });
+    bench(&format!("DFL-Rank {label}"), iters, || {
+        fusion::dfl_rank_scores(
+            kept,
+            boxes,
+            selected,
+            scores,
+            classes,
+            Some(owners),
+            iou,
+            Some(&|_| 1.),
+            Some(stride),
+        )
+    });
+    bench(&format!("DFL-Loop {label}"), iters, || {
+        fusion::dfl_loop_scores(
+            kept,
+            boxes,
+            selected,
+            scores,
+            classes,
+            Some(owners),
+            iou,
+            Some(&|_| 1.),
+            Some(stride),
+        )
+    });
+}
+
 fn dense_feedback() {
     // With NMS at 1.0 all 1,000 single-class boxes survive. Every pair
     // is eligible, even though each receiver keeps only eight neighbors.
@@ -220,35 +264,18 @@ fn dense_feedback() {
     let classes = vec![0; boxes.len()];
     let (kept, owners) = folo_vision::nms::nms_sorted_with_owner(&boxes, 1., 1000);
     assert_eq!(kept.len(), boxes.len());
-    bench("DFL-CGR-DIoU 1000 overlapping, 1000 kept, 1 class", 21, || {
-        fusion::dfl_cgr_diou_scores(&kept, &boxes, &boxes, &scores, &classes, Some(&owners), 1., None, None)
-    });
-    bench("DFL-Rank 1000 overlapping, 1000 kept, 1 class", 21, || {
-        fusion::dfl_rank_scores(
-            &kept,
-            &boxes,
-            &boxes,
-            &scores,
-            &classes,
-            Some(&owners),
-            1.,
-            Some(&|_| 1.),
-            Some(&|_| 8.),
-        )
-    });
-    bench("DFL-Loop 1000 overlapping, 1000 kept, 1 class", 21, || {
-        fusion::dfl_loop_scores(
-            &kept,
-            &boxes,
-            &boxes,
-            &scores,
-            &classes,
-            Some(&owners),
-            1.,
-            Some(&|_| 1.),
-            Some(&|_| 8.),
-        )
-    });
+    bench_dfl_scores(
+        "1000 overlapping, 1000 kept, 1 class",
+        21,
+        &kept,
+        &boxes,
+        &boxes,
+        &scores,
+        &classes,
+        &owners,
+        1.,
+        &|_| 8.,
+    );
 }
 
 fn clustered_fusion() {
@@ -279,44 +306,8 @@ fn clustered_fusion() {
             fusion::consensus_scores(&kept, &boxes, &scores, &classes)
         });
         let selected: Vec<_> = kept.iter().map(|&k| boxes[k]).collect();
-        bench(&format!("DFL-CGR-DIoU {label}"), 51, || {
-            fusion::dfl_cgr_diou_scores(
-                &kept,
-                &boxes,
-                &selected,
-                &scores,
-                &classes,
-                Some(&owners),
-                0.75,
-                None,
-                None,
-            )
-        });
-        bench(&format!("DFL-Rank {label}"), 51, || {
-            fusion::dfl_rank_scores(
-                &kept,
-                &boxes,
-                &selected,
-                &scores,
-                &classes,
-                Some(&owners),
-                0.75,
-                Some(&|_| 1.),
-                Some(&|j| if j % 5 == 1 { 16. } else { 8. }),
-            )
-        });
-        bench(&format!("DFL-Loop {label}"), 51, || {
-            fusion::dfl_loop_scores(
-                &kept,
-                &boxes,
-                &selected,
-                &scores,
-                &classes,
-                Some(&owners),
-                0.75,
-                Some(&|_| 1.),
-                Some(&|j| if j % 5 == 1 { 16. } else { 8. }),
-            )
+        bench_dfl_scores(&label, 51, &kept, &boxes, &selected, &scores, &classes, &owners, 0.75, &|j| {
+            if j % 5 == 1 { 16. } else { 8. }
         });
     }
 }

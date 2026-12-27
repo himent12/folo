@@ -14,7 +14,7 @@
 
 use folo_core::{DType, Error, Result, Tensor, no_grad};
 
-use crate::loss::BatchAssignment;
+use crate::loss::{BatchAssignment, zero_connected};
 
 const OP: &str = "go_lsd_loss";
 
@@ -36,13 +36,15 @@ fn as_f32(t: &Tensor) -> Result<Tensor> {
     if t.dtype() == DType::F32 { Ok(t.clone()) } else { t.to_dtype(DType::F32) }
 }
 
-fn zero_connected(early: &Tensor) -> Result<Tensor> {
-    let dev = early.device();
-    let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let shape = early.shape().clone();
-    Tensor::custom_op("go_lsd_zero", &[early], out, move |_| {
-        Ok(vec![Some(Tensor::zeros_with(&shape, DType::F32, dev)?)])
-    })
+fn dfl_kl(early_scaled: &Tensor, prepare_teacher: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
+    let log_ps = early_scaled.log_softmax(2)?;
+    let (pt, log_pt) = {
+        let _g = no_grad();
+        // Release the scaled teacher logits before allocating the KL intermediates.
+        let final_scaled = prepare_teacher()?;
+        (final_scaled.softmax(2)?, final_scaled.log_softmax(2)?)
+    };
+    pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?.sum(1, false)
 }
 
 /// Temperature-scaled KL self-distillation loss from detached final-loop DFL box logits
@@ -91,7 +93,7 @@ pub fn go_lsd_loss(
     };
     let early = as_f32(early_box_logits)?;
     if a == 0 || b == 0 {
-        return zero_connected(&early);
+        return zero_connected("go_lsd_zero", &[&early]);
     }
 
     let reg_max = ch / 4;
@@ -105,20 +107,13 @@ pub fn go_lsd_loss(
         return Err(invalid("fg_mask contains non-finite values"));
     }
     if w_sum <= 0.0 {
-        return zero_connected(&early);
+        return zero_connected("go_lsd_zero", &[&early]);
     }
 
     let early_5 = early.reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)?;
-    let log_ps = early_5.log_softmax(2)?;
-    let (pt, log_pt) = {
-        let _g = no_grad();
-        let final_5 =
-            as_f32(final_box_logits_detached)?.detach().reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)?;
-        (final_5.softmax(2)?, final_5.log_softmax(2)?)
-    };
-
-    // Per-anchor mean across 4 sides of KL(p_T || p_S) = sum_r p_T * (log p_T - log p_S)
-    let kl_per_anchor = pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?.sum(1, false)?; // [B, A]
+    let kl_per_anchor = dfl_kl(&early_5, || {
+        as_f32(final_box_logits_detached)?.detach().reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)
+    })?; // [B, A]
     let denom = w_sum.max(1.0);
     let scale = (temp * temp) / (4.0 * denom);
     kl_per_anchor.mul(&mask_w)?.sum_all()?.mul_scalar(scale)
@@ -181,7 +176,7 @@ pub fn go_lsd_loss_for_assignment(
     }
     let early = as_f32(early_box_logits)?;
     if n_fg == 0 || weight == 0.0 {
-        return zero_connected(&early);
+        return zero_connected("go_lsd_zero", &[&early]);
     }
 
     let dev = early.device();
@@ -200,27 +195,15 @@ pub fn go_lsd_loss_for_assignment(
     let w_t = Tensor::from_slice(&asg.score, [n_fg])?.to_device(dev)?;
     let inv_t = 1.0 / temp;
 
-    let early_fg = early
-        .contiguous()?
-        .reshape([b * ch * a])?
-        .index_select(0, &idx_t)?
-        .reshape([n_fg, 4, reg_max])?
-        .mul_scalar(inv_t)?;
-    let log_ps = early_fg.log_softmax(2)?;
-
-    let (pt, log_pt) = {
-        let _g = no_grad();
-        let final_fg = as_f32(final_box_logits_detached)?
-            .detach()
-            .contiguous()?
+    let gather_fg = |t: &Tensor| -> Result<Tensor> {
+        t.contiguous()?
             .reshape([b * ch * a])?
             .index_select(0, &idx_t)?
             .reshape([n_fg, 4, reg_max])?
-            .mul_scalar(inv_t)?;
-        (final_fg.softmax(2)?, final_fg.log_softmax(2)?)
+            .mul_scalar(inv_t)
     };
-
-    let kl_fg = pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?.sum(1, false)?; // [n_fg]
+    let early_fg = gather_fg(&early)?;
+    let kl_fg = dfl_kl(&early_fg, || gather_fg(&as_f32(final_box_logits_detached)?.detach()))?; // [n_fg]
     let tss = asg.target_score_sum().max(1.0) as f32;
     let scale = (b as f32) * weight * (temp * temp) / (4.0 * tss);
     kl_fg.mul(&w_t)?.sum_all()?.mul_scalar(scale)

@@ -7,9 +7,7 @@ use super::terms::{loss_impl, sum_fixed_order};
 use super::*;
 use crate::decode::make_anchors;
 
-pub(super) fn f32v(t: &Tensor) -> Vec<f32> {
-    t.to_vec::<f32>().unwrap()
-}
+pub(super) use crate::test_util::f32v;
 pub(super) fn grad_vec(loss: &Tensor, leaf: &Tensor) -> Vec<f32> {
     f32v(loss.backward().unwrap().get(leaf).unwrap())
 }
@@ -52,11 +50,13 @@ pub(super) fn make_asg(
         inputs_finite: true,
     }
 }
+#[track_caller]
 fn assert_nan_poison(bad_row: [f32; 4], bg: &Tensor, f: impl Fn(&Tensor, &Tensor) -> Result<Tensor>) {
     let bp = boxes(&bad_row).requires_grad_();
     let l = f(&bp, bg).unwrap();
     assert!(f32v(&l)[0].is_nan() && grad_vec(&l.sum_all().unwrap(), &bp).iter().all(|v| v.is_nan()));
 }
+#[track_caller]
 fn assert_fused_eq_comp_cls(
     bx: &Tensor,
     cx: &Tensor,
@@ -379,6 +379,22 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
             let out_sat =
                 loss_impl(&bx_big, &cx_sat, &a1, &empty1, &cls_only(|c| c.mal_gamma = gamma), true).unwrap();
             assert!(grad_vec(&out_sat.total.mul_scalar(up).unwrap(), &cx_sat)[0].is_nan());
+        }
+    }
+}
+
+#[test]
+fn nwd_zero_seed_preserves_opposite_gradient_signs() {
+    let input = || Tensor::from_slice(&[0.0f32, 0.0, 2.0, 2.0], [1, 4]).unwrap().requires_grad_();
+    let (a, b) = (input(), input());
+    let scale = Tensor::from_slice(&[12.8f32], [1]).unwrap();
+    let loss = nwd_loss(&a, &b, &scale).unwrap();
+    for seed in [0.0f32, -0.0] {
+        let grads = loss.backward_with(&Tensor::from_slice(&[seed], [1]).unwrap()).unwrap();
+        for (t, want) in [(&a, seed), (&b, -seed)] {
+            let values = grads.get(t).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(values.len(), 4);
+            assert!(values.iter().all(|v| v.to_bits() == want.to_bits()), "{values:?} vs {want}");
         }
     }
 }

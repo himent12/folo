@@ -146,7 +146,68 @@ fn anchor_major(t: &Tensor) -> Result<Vec<f32>> {
     Ok(t.to_dtype(DType::F32)?.transpose(1, 2)?.to_vec::<f32>()?)
 }
 
+/// Validate a finite probability or blend weight in the closed unit interval.
+pub(super) fn check_unit(ctx: &str, name: &str, val: f32) -> Result<()> {
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(Error::Invalid(format!("{ctx}: {name} must be in 0..=1, got {val}")));
+    }
+    Ok(())
+}
+
+fn check_rank_table(
+    ctx: &str,
+    nms: &NmsConfig,
+    has_iou_raw: bool,
+    iou_alpha: f32,
+    required: &str,
+) -> Result<()> {
+    let Some(table) = &nms.rank_table else { return Ok(()) };
+    if nms.score != crate::fusion::ScoreRule::DflRank {
+        return Err(Error::Invalid(format!(
+            "{ctx}: rank_table requires ScoreRule::DflRank, got {}",
+            nms.score.as_str()
+        )));
+    }
+    if table.is_iou_aware() {
+        if iou_alpha > 0.0 {
+            return Err(Error::Invalid(format!(
+                "{ctx}: 27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+            )));
+        }
+        if !has_iou_raw {
+            return Err(Error::Invalid(format!("{ctx}: 27-feature IoU rank_table requires {required}")));
+        }
+    }
+    Ok(())
+}
+
+/// Check IoU weighting, rank blending and table compatibility before decoding.
+pub(super) fn check_iou_detections(
+    ctx: &str,
+    nms: &NmsConfig,
+    has_iou_raw: bool,
+    iou_alpha: f32,
+) -> Result<()> {
+    check_unit(ctx, "iou_alpha", iou_alpha)?;
+    check_unit(ctx, "iou_rank_blend", nms.iou_rank_blend)?;
+    if nms.iou_rank_blend > 0.0 && iou_alpha > 0.0 {
+        return Err(Error::Invalid(format!(
+            "{ctx}: iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}",
+            nms.iou_rank_blend
+        )));
+    }
+    check_rank_table(ctx, nms, has_iou_raw, iou_alpha, "iou_raw from a model with iou_head")
+}
+
 impl HeadOutput {
+    fn anchor_dimension_error(&self, a: usize) -> Error {
+        Error::Invalid(format!(
+            "HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors",
+            self.box_raw.dims(),
+            self.cls_raw.dims()
+        ))
+    }
+
     /// Decode every image (MODEL.md §6.4): `(boxes [A], scores [A, nc])` in input pixels. CPU outputs are
     /// decoded on the CPU; outputs on another device are decoded there ([`HeadOutput::decode_on_device`])
     /// and downloaded once.
@@ -159,11 +220,7 @@ impl HeadOutput {
         let reg = anchor_major(&self.box_raw)?;
         let cls = anchor_major(&self.cls_raw)?;
         if reg.len() != self.batch() * a * 4 * rm || cls.len() != self.batch() * a * nc {
-            return Err(Error::Invalid(format!(
-                "HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors",
-                self.box_raw.dims(),
-                self.cls_raw.dims()
-            )));
+            return Err(self.anchor_dimension_error(a));
         }
         Ok(reg
             .chunks_exact(a * 4 * rm)
@@ -189,11 +246,7 @@ impl HeadOutput {
         let _g = no_grad();
         let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
         if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] {
-            return Err(Error::Invalid(format!(
-                "HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors",
-                self.box_raw.dims(),
-                self.cls_raw.dims()
-            )));
+            return Err(self.anchor_dimension_error(a));
         }
         let dev = self.box_raw.device();
         let (box_raw, cls_raw) = (self.box_raw.to_dtype(DType::F32)?, self.cls_raw.to_dtype(DType::F32)?);
@@ -248,20 +301,7 @@ impl HeadOutput {
     /// [`crate::nms::non_max_suppression`] (or [`crate::nms::topk_detections`]). All paths give the same
     /// detections up to the device's float rounding.
     pub fn detections(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
-        if let Some(table) = &nms.rank_table {
-            if nms.score != crate::fusion::ScoreRule::DflRank {
-                return Err(folo_nn::Error::Invalid(format!(
-                    "HeadOutput::detections: rank_table requires ScoreRule::DflRank, got {}",
-                    nms.score.as_str()
-                )));
-            }
-            if table.is_iou_aware() {
-                return Err(folo_nn::Error::Invalid(
-                    "HeadOutput::detections: 27-feature IoU rank_table requires a model with an iou_head"
-                        .into(),
-                ));
-            }
-        }
+        check_rank_table("HeadOutput::detections", nms, false, 0.0, "a model with an iou_head")?;
         let _g = no_grad();
         if !nms.multi_label {
             let cands = if self.box_raw.device().is_cpu() {
@@ -396,20 +436,7 @@ impl HeadOutput {
             )?
         {
             let w = folo_gpu::detect_record_words(stats_mask);
-            let cap = CANDIDATE_READBACK.min(a);
-            let head = cands.narrow(1, 0, 1 + w * cap)?.to_vec::<u32>()?;
-            let mut records: Vec<Vec<u32>> = Vec::with_capacity(b);
-            for (i, row) in head.chunks_exact(1 + w * cap).enumerate() {
-                let n = row[0] as usize;
-                if n > a {
-                    return Err(Error::Invalid(format!("detect_candidates: {n} candidates for {a} anchors")));
-                }
-                records.push(if n <= cap {
-                    row[1..1 + w * n].to_vec()
-                } else {
-                    cands.narrow(0, i, 1)?.narrow(1, 1, w * n)?.to_vec::<u32>()?
-                });
-            }
+            let records = read_candidate_records(&cands, b, a, w)?;
             let margin = self.anchors.dfl_margin;
             return Ok(Some(
                 records
@@ -425,32 +452,21 @@ impl HeadOutput {
         else {
             return Ok(None);
         };
-        const W: usize = DETECT_RECORD_WORDS;
-        let cap = CANDIDATE_READBACK.min(a);
-        let head = cands.narrow(1, 0, 1 + W * cap)?.to_vec::<u32>()?;
-        let mut records: Vec<Vec<u32>> = Vec::with_capacity(b);
-        for (i, row) in head.chunks_exact(1 + W * cap).enumerate() {
-            let n = row[0] as usize;
-            if n > a {
-                return Err(Error::Invalid(format!("detect_candidates: {n} candidates for {a} anchors")));
-            }
-            records.push(if n <= cap {
-                row[1..1 + W * n].to_vec()
-            } else {
-                cands.narrow(0, i, 1)?.narrow(1, 1, W * n)?.to_vec::<u32>()?
-            });
-        }
+        let records = read_candidate_records(&cands, b, a, DETECT_RECORD_WORDS)?;
         let cands_per_img: Vec<Vec<Candidate>> =
             records.into_par_iter().map(|r| candidates_of_records(&r, self.anchors.dfl_margin)).collect();
         let total_cands: usize = cands_per_img.iter().map(Vec::len).sum();
+        let cand_strides = |cands: &[Candidate]| {
+            want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect())
+        };
         if !wants.any_stats() || total_cands == 0 {
             return Ok(Some(
                 cands_per_img
                     .into_iter()
-                    .map(|cands| {
-                        let st =
-                            want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect());
-                        ImageCandidates { cands, strides: st, ..ImageCandidates::empty(wants, false) }
+                    .map(|cands| ImageCandidates {
+                        strides: cand_strides(&cands),
+                        cands,
+                        ..ImageCandidates::empty(wants, false)
                     })
                     .collect(),
             ));
@@ -476,7 +492,7 @@ impl HeadOutput {
             // Bounded sparse gather: evaluate DFL stats over surviving candidates in chunks <= `max_cols`.
             let mut results = Vec::with_capacity(b);
             for (i, cands) in cands_per_img.into_iter().enumerate() {
-                let st = want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect());
+                let st = cand_strides(&cands);
                 if cands.is_empty() {
                     results.push(ImageCandidates {
                         cands,
@@ -504,23 +520,20 @@ impl HeadOutput {
                         .to_vec::<f32>()?;
                     for (m, c) in chunk.iter().enumerate() {
                         let stride = strides[c.anchor as usize];
-                        if let Some(pv) = &mut p {
-                            pv.push(std::array::from_fn(|s| {
-                                let mean = raw[s * cols + m];
-                                let var = (raw[(4 + s) * cols + m] - mean * mean).max(0.0);
-                                crate::decode::side_precision(mean, var, stride)
-                            }));
+                        let (ps, bs, es) = decode_dfl_stats(
+                            wants,
+                            stride,
+                            |s| (raw[s * cols + m], raw[(4 + s) * cols + m]),
+                            || raw[ent_ch * cols + m],
+                        );
+                        if let (Some(pv), Some(v)) = (&mut p, ps) {
+                            pv.push(v);
                         }
-                        if let Some(bv) = &mut bp {
-                            bv.push(std::array::from_fn(|s| {
-                                let mean = raw[s * cols + m];
-                                let var = (raw[(4 + s) * cols + m] - mean * mean).max(0.0);
-                                crate::decode::bin_precision(mean, var)
-                            }));
+                        if let (Some(bv), Some(v)) = (&mut bp, bs) {
+                            bv.push(v);
                         }
-                        if let Some(ev) = &mut ent {
-                            let v = raw[ent_ch * cols + m];
-                            ev.push(if v.is_finite() { v.max(0.0) } else { f32::NAN });
+                        if let (Some(ev), Some(v)) = (&mut ent, es) {
+                            ev.push(v);
                         }
                     }
                 }
@@ -550,7 +563,7 @@ impl HeadOutput {
                 .enumerate()
                 .map(|(local_i, cands)| {
                     let img = &raw[local_i * ch * a..(local_i + 1) * ch * a];
-                    let st = want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect());
+                    let st = cand_strides(&cands);
                     let mut ic = ImageCandidates { cands, strides: st, ..ImageCandidates::default() };
                     ic.fill_stats_from_moments(img, a, wants, |_, c| {
                         Ok((c.anchor as usize, strides[c.anchor as usize]))
@@ -581,26 +594,71 @@ impl HeadOutput {
     }
 }
 
+fn read_candidate_records(cands: &Tensor, b: usize, a: usize, w: usize) -> Result<Vec<Vec<u32>>> {
+    let cap = CANDIDATE_READBACK.min(a);
+    let head = cands.narrow(1, 0, 1 + w * cap)?.to_vec::<u32>()?;
+    let mut records = Vec::with_capacity(b);
+    for (i, row) in head.chunks_exact(1 + w * cap).enumerate() {
+        let n = row[0] as usize;
+        if n > a {
+            return Err(Error::Invalid(format!("detect_candidates: {n} candidates for {a} anchors")));
+        }
+        records.push(if n <= cap {
+            row[1..1 + w * n].to_vec()
+        } else {
+            cands.narrow(0, i, 1)?.narrow(1, 1, w * n)?.to_vec::<u32>()?
+        });
+    }
+    Ok(records)
+}
+
+#[inline]
+fn candidate_from_words(w: &[u32], margin: u32) -> Candidate {
+    Candidate {
+        anchor: w[0],
+        class: w[1],
+        score: f32::from_bits(w[2]),
+        bbox: Xyxy::new(
+            f32::from_bits(w[3]),
+            f32::from_bits(w[4]),
+            f32::from_bits(w[5]),
+            f32::from_bits(w[6]),
+        )
+        .remove_dfl_margin(margin),
+    }
+}
+
+#[inline]
+fn decode_dfl_stats(
+    wants: DflWants,
+    stride: f32,
+    moment: impl Fn(usize) -> (f32, f32),
+    entropy: impl FnOnce() -> f32,
+) -> (Option<[f32; 4]>, Option<[f32; 4]>, Option<f32>) {
+    let p = wants.side.then(|| {
+        std::array::from_fn(|s| {
+            let (mean, m2) = moment(s);
+            crate::decode::side_precision(mean, (m2 - mean * mean).max(0.0), stride)
+        })
+    });
+    let bp = wants.bin.then(|| {
+        std::array::from_fn(|s| {
+            let (mean, m2) = moment(s);
+            crate::decode::bin_precision(mean, (m2 - mean * mean).max(0.0))
+        })
+    });
+    let ent = wants.ent.then(|| {
+        let v = entropy();
+        if v.is_finite() { v.max(0.0) } else { f32::NAN }
+    });
+    (p, bp, ent)
+}
+
 /// The candidates of a device decode's records (`DETECT_RECORD_WORDS` words each, in arrival order), in anchor
 /// order (NMS tie-breaks by anchor).
 pub(super) fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> {
-    let mut c: Vec<Candidate> = r
-        .as_chunks::<DETECT_RECORD_WORDS>()
-        .0
-        .iter()
-        .map(|w| Candidate {
-            anchor: w[0],
-            class: w[1],
-            score: f32::from_bits(w[2]),
-            bbox: Xyxy::new(
-                f32::from_bits(w[3]),
-                f32::from_bits(w[4]),
-                f32::from_bits(w[5]),
-                f32::from_bits(w[6]),
-            )
-            .remove_dfl_margin(margin),
-        })
-        .collect();
+    let mut c: Vec<Candidate> =
+        r.as_chunks::<DETECT_RECORD_WORDS>().0.iter().map(|w| candidate_from_words(w, margin)).collect();
     c.sort_unstable_by_key(|c| c.anchor);
     c
 }
@@ -622,38 +680,14 @@ pub(super) fn unpack_inline_records(
     let ent_off = if wants.moments() { 15 } else { 7 };
     for k in order {
         let r = &records[k * rec_words..(k + 1) * rec_words];
-        let anchor = r[0];
-        let cand = Candidate {
-            anchor,
-            class: r[1],
-            score: f32::from_bits(r[2]),
-            bbox: Xyxy::new(
-                f32::from_bits(r[3]),
-                f32::from_bits(r[4]),
-                f32::from_bits(r[5]),
-                f32::from_bits(r[6]),
-            )
-            .remove_dfl_margin(margin),
-        };
-        let stride = if wants.side || want_strides { stride_of_anchor(anchor) } else { 0.0 };
-        let p = wants.side.then(|| {
-            std::array::from_fn(|side| {
-                let mean = f32::from_bits(r[7 + side]);
-                let var = (f32::from_bits(r[11 + side]) - mean * mean).max(0.0);
-                crate::decode::side_precision(mean, var, stride)
-            })
-        });
-        let bp = wants.bin.then(|| {
-            std::array::from_fn(|side| {
-                let mean = f32::from_bits(r[7 + side]);
-                let var = (f32::from_bits(r[11 + side]) - mean * mean).max(0.0);
-                crate::decode::bin_precision(mean, var)
-            })
-        });
-        let ent = wants.ent.then(|| {
-            let v = f32::from_bits(r[ent_off]);
-            if v.is_finite() { v.max(0.0) } else { f32::NAN }
-        });
+        let cand = candidate_from_words(r, margin);
+        let stride = if wants.side || want_strides { stride_of_anchor(cand.anchor) } else { 0.0 };
+        let (p, bp, ent) = decode_dfl_stats(
+            wants,
+            stride,
+            |s| (f32::from_bits(r[7 + s]), f32::from_bits(r[11 + s])),
+            || f32::from_bits(r[ent_off]),
+        );
         ic.push_cand(cand, p, bp, ent, stride);
     }
     ic

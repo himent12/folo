@@ -37,6 +37,17 @@ fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidArgument { op: OP, msg: msg.into() }
 }
 
+/// Return a graph-connected `F32` scalar zero on `inputs[0].device()` whose backward produces
+/// matching-shape/dtype zeros for every input (avoiding NaN/Inf poisoning on disabled losses).
+pub(crate) fn zero_connected<const N: usize>(op: &'static str, inputs: &[&Tensor; N]) -> Result<Tensor> {
+    let dev = inputs[0].device();
+    let out = Tensor::zeros_with([], DType::F32, dev)?;
+    let specs = inputs.map(|t| (t.shape().clone(), t.dtype()));
+    Tensor::custom_op(op, inputs, out, move |_| {
+        specs.iter().map(|(s, dt)| Ok(Some(Tensor::zeros_with(s, *dt, dev)?))).collect()
+    })
+}
+
 /// Which classification loss [`detection_loss`] uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,18 +125,14 @@ pub struct LossConfig {
     /// Weight `λ_crps >= 0` of the closed-form 1D excess CRPS term added to DFL.
     pub dfl_crps_weight: f32,
     /// Weight `λ_golsd >= 0` of GO-LSD self-distillation from final Looped-FDR logits to earlier loops (`0.0` = off).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub golsd_weight: f32,
     /// Distillation temperature `T` in `(0, GOLSD_MAX_TEMP]` for GO-LSD KL divergence (default `2.0`).
     #[serde(default = "default_golsd_temp", skip_serializing_if = "is_default_golsd_temp")]
     pub golsd_temp: f32,
     /// Exponent `γ` in `[0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ`; `0.0` = disabled).
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub pseudo_weight_gamma: f32,
-}
-
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
 }
 
 fn default_golsd_temp() -> f32 {

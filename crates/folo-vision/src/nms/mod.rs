@@ -186,6 +186,16 @@ fn finish(
     };
 
     let cs = cands.as_slice();
+    let build_dets = |fused: Option<&[Xyxy]>| -> Vec<Detection> {
+        kept.iter()
+            .enumerate()
+            .map(|(i, &k)| Detection {
+                bbox: fused.map_or(boxes[k], |f| f[i]),
+                score: kept_scores[i],
+                class: classes[k],
+            })
+            .collect()
+    };
     let (mut dets, new_scores) = if !cfg.agnostic
         && use_score_rule
         && cfg.fusion == BoxFusion::Sebf
@@ -205,12 +215,7 @@ fn finish(
             cfg.rank_table.as_deref(),
             by_cand(dfl.iou_logits, cs),
         );
-        let dets = kept
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| Detection { bbox: fused[i], score: kept_scores[i], class: classes[k] })
-            .collect();
-        (dets, Some(new_scores))
+        (build_dets(Some(&fused)), Some(new_scores))
     } else {
         let prec_fn = by_cand(dfl.precision, cs);
         let prec_ref = prec_fn.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
@@ -225,38 +230,21 @@ fn finish(
                 cfg.fusion_iou,
                 (cfg.fusion == BoxFusion::Dfl).then_some(prec_ref).flatten(),
             )),
-            BoxFusion::Sebf => Some(fuse_boxes_sebf(
-                &kept,
-                &boxes,
-                &scores,
-                &classes,
-                cfg.agnostic,
-                cfg.fusion_iou,
-                owner.as_deref(),
-                cfg.iou,
-                prec_ref,
-            )),
-            BoxFusion::W2 => Some(fuse_boxes_w2(
-                &kept,
-                &boxes,
-                &scores,
-                &classes,
-                cfg.agnostic,
-                cfg.fusion_iou,
-                owner.as_deref(),
-                cfg.iou,
-                prec_ref,
-            )),
+            BoxFusion::Sebf | BoxFusion::W2 => {
+                Some((if cfg.fusion == BoxFusion::W2 { fuse_boxes_w2 } else { fuse_boxes_sebf })(
+                    &kept,
+                    &boxes,
+                    &scores,
+                    &classes,
+                    cfg.agnostic,
+                    cfg.fusion_iou,
+                    owner.as_deref(),
+                    cfg.iou,
+                    prec_ref,
+                ))
+            }
         };
-        let dets: Vec<Detection> = kept
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| Detection {
-                bbox: fused.as_ref().map_or(boxes[k], |f| f[i]),
-                score: kept_scores[i],
-                class: classes[k],
-            })
-            .collect();
+        let dets = build_dets(fused.as_deref());
 
         let diou_own = (cfg.agnostic && calibrated && cfg.nms_kind == NmsKind::Diou)
             .then(|| class_local_diou_owners(&kept, &boxes, &scores, &classes, cfg.iou));

@@ -31,17 +31,7 @@ const BIRKHOFF_DIAG_INIT: f32 = 4.0;
 /// Small additive denominator guard inside Sinkhorn-Knopp normalization steps.
 pub(crate) const SINKHORN_EPS: f32 = 1e-7;
 
-fn to_f32_if_needed(t: Tensor) -> folo_core::Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t) } else { t.to_dtype(DType::F32) }
-}
-
-fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
-        t.to_dtype(target)
-    } else {
-        Ok(t.clone())
-    }
-}
+use super::{cast_if_no_autocast, to_f32 as to_f32_if_needed};
 
 /// Differentiable 4-step Sinkhorn-Knopp projection of a `[3, 3]` unconstrained logit matrix onto
 /// the Birkhoff polytope of doubly-stochastic matrices (`H >= 0`, `H 1 = 1`, `H^T 1 = 1`, `||H||_2 <= 1`).
@@ -125,29 +115,22 @@ impl BirkhoffNeckMix {
                 "BirkhoffNeckMix::new: channels {channels:?} and d_ctx {d_ctx} must be positive"
             )));
         }
-        let proj_in = [
-            Linear::new(channels[0], d_ctx, true, init_ctx.rng),
-            Linear::new(channels[1], d_ctx, true, init_ctx.rng),
-            Linear::new(channels[2], d_ctx, true, init_ctx.rng),
-        ];
+        let proj_in = std::array::from_fn(|l| Linear::new(channels[l], d_ctx, true, init_ctx.rng));
         let mut init_logits = [0.0f32; 9];
-        init_logits[0] = BIRKHOFF_DIAG_INIT;
-        init_logits[4] = BIRKHOFF_DIAG_INIT;
-        init_logits[8] = BIRKHOFF_DIAG_INIT;
+        for i in [0, 4, 8] {
+            init_logits[i] = BIRKHOFF_DIAG_INIT;
+        }
         let mix_logits = Tensor::from_slice(&init_logits, [9])?.requires_grad_();
-        let make_zero_linear = |c_out: usize, rng: &mut folo_core::rng::Rng| -> Result<Linear> {
-            let lin = Linear::new(d_ctx, c_out, true, rng);
+        let mut proj_out = Vec::with_capacity(3);
+        for c_out in channels {
+            let lin = Linear::new(d_ctx, c_out, true, init_ctx.rng);
             init::constant_(&lin.weight, 0.0)?;
             if let Some(b) = &lin.bias {
                 init::constant_(b, 0.0)?;
             }
-            Ok(lin)
-        };
-        let proj_out = [
-            make_zero_linear(channels[0], init_ctx.rng)?,
-            make_zero_linear(channels[1], init_ctx.rng)?,
-            make_zero_linear(channels[2], init_ctx.rng)?,
-        ];
+            proj_out.push(lin);
+        }
+        let proj_out: [Linear; 3] = proj_out.try_into().ok().expect("3 levels");
         Ok(Self { proj_in, mix_logits, proj_out, channels, d_ctx, h_cache: RwLock::new(None) })
     }
 
@@ -540,12 +523,8 @@ unsafe fn sum_f32_slice_avx2(src: &[f32]) -> f32 {
             i += 8;
         }
     }
-    let v = _mm256_add_ps(acc0, acc1);
-    let hi = _mm256_extractf128_ps::<1>(v);
-    let lo = _mm256_castps256_ps128(v);
-    let s1 = _mm_add_ps(lo, hi);
-    let s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
-    let mut sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)));
+    // SAFETY: AVX2 enabled by target_feature.
+    let mut sum = unsafe { attn_simd::hsum_avx2(_mm256_add_ps(acc0, acc1)) };
     for &x in &src[i..] {
         sum += x;
     }
@@ -608,6 +587,10 @@ impl Module for BirkhoffNeckMix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{
+        assert_all_params_finite_nonzero, assert_tensors_close, copy_uniform, f32v, hardware_gpu,
+        randomize_linear,
+    };
     use folo_core::rng::Rng;
     use folo_core::testing::{GradCheck, grad_check_with};
 
@@ -637,6 +620,30 @@ mod tests {
         lam.sqrt()
     }
 
+    fn assert_stochastic_3x3(h: &[f32], col_tol: f32, spec_max: f64, tag: &str) -> f32 {
+        assert!(h.iter().all(|&v| v.is_finite() && v >= 0.0), "{tag}: invalid entry");
+        let mut max_col_err = 0.0f32;
+        for i in 0..3 {
+            let rsum: f32 = (0..3).map(|j| h[i * 3 + j]).sum();
+            let csum: f32 = (0..3).map(|j| h[j * 3 + i]).sum();
+            assert!((rsum - 1.0).abs() < 1e-5, "{tag} row {i} sum = {rsum}");
+            let cerr = (csum - 1.0).abs();
+            assert!(cerr < col_tol, "{tag} col {i} sum = {csum}");
+            max_col_err = max_col_err.max(cerr);
+        }
+        let sn = spectral_norm_3x3(h);
+        assert!(sn <= spec_max, "{tag} spectral norm {sn} exceeded {spec_max}");
+        max_col_err
+    }
+
+    fn weighted_mean3(outs: &[Tensor; 3], weights: &[Tensor; 3]) -> folo_core::Result<Tensor> {
+        outs[0]
+            .mul(&weights[0])?
+            .mean_all()?
+            .add(&outs[1].mul(&weights[1])?.mean_all()?)?
+            .add(&outs[2].mul(&weights[2])?.mean_all()?)
+    }
+
     #[test]
     fn birkhoff_doubly_stochastic_spectral_bound_and_step0_identity() {
         let mut rng = Rng::seed(41);
@@ -644,15 +651,9 @@ mod tests {
         assert_eq!(mhc.num_parameters(), 12_729);
 
         // Near-identity doubly-stochastic H at init
-        let h0 = mhc.mixing_matrix().unwrap().to_vec::<f32>().unwrap();
+        let h0 = f32v(&mhc.mixing_matrix().unwrap());
         assert!(h0[0] > 0.96 && h0[4] > 0.96 && h0[8] > 0.96);
-        assert!(h0.iter().all(|&v| v >= 0.0));
-        for i in 0..3 {
-            let rsum: f32 = (0..3).map(|j| h0[i * 3 + j]).sum();
-            let csum: f32 = (0..3).map(|j| h0[j * 3 + i]).sum();
-            assert!((rsum - 1.0).abs() < 1e-5 && (csum - 1.0).abs() < 1e-5);
-        }
-        assert!(spectral_norm_3x3(&h0) <= 1.0 + 1e-5);
+        assert_stochastic_3x3(&h0, 1e-5, 1.0 + 1e-5, "init");
 
         // Step-0 exact identity on pyramid features
         let feats = [
@@ -662,41 +663,22 @@ mod tests {
         ];
         let out = mhc.forward(feats.clone()).unwrap();
         for l in 0..3 {
-            assert_eq!(out[l].to_vec::<f32>().unwrap(), feats[l].to_vec::<f32>().unwrap());
+            assert_eq!(f32v(&out[l]), f32v(&feats[l]));
         }
 
         // Doubly-stochastic & spectral norm <= 1 across typical learned logits [-2, 2]
         for seed in 0..12u64 {
             let l = Tensor::rand_uniform([3, 3], -2.0, 2.0, &mut Rng::seed(seed + 100));
-            let hv = sinkhorn_knopp_3x3(&l).unwrap().to_vec::<f32>().unwrap();
-            assert!(hv.iter().all(|&v| v.is_finite() && v >= 0.0));
-            for i in 0..3 {
-                let rsum: f32 = (0..3).map(|j| hv[i * 3 + j]).sum();
-                let csum: f32 = (0..3).map(|j| hv[j * 3 + i]).sum();
-                assert!((rsum - 1.0).abs() < 1e-5, "row {i} sum = {rsum}");
-                assert!((csum - 1.0).abs() < 0.025, "col {i} sum = {csum}");
-            }
-            let sn = spectral_norm_3x3(&hv);
-            assert!(sn <= 1.015, "spectral norm {sn} exceeded 1.015");
+            assert_stochastic_3x3(&f32v(&sinkhorn_knopp_3x3(&l).unwrap()), 0.025, 1.015, "typical");
         }
         // Extreme dynamic range [-4, 4]: stays finite, non-negative, row-exact, and strictly contracts col error
         for seed in 0..6u64 {
             let l = Tensor::rand_uniform([3, 3], -4.0, 4.0, &mut Rng::seed(seed + 200));
-            let s0 = l.softmax(1).unwrap().to_vec::<f32>().unwrap();
+            let s0 = f32v(&l.softmax(1).unwrap());
             let err0: f32 =
                 (0..3).map(|i| ((0..3).map(|j| s0[j * 3 + i]).sum::<f32>() - 1.0).abs()).fold(0.0, f32::max);
-            let hv = sinkhorn_knopp_3x3(&l).unwrap().to_vec::<f32>().unwrap();
-            assert!(hv.iter().all(|&v| v.is_finite() && v >= 0.0));
-            let mut err4 = 0.0f32;
-            for i in 0..3 {
-                let rsum: f32 = (0..3).map(|j| hv[i * 3 + j]).sum();
-                let csum: f32 = (0..3).map(|j| hv[j * 3 + i]).sum();
-                assert!((rsum - 1.0).abs() < 1e-5, "extreme row {i} sum = {rsum}");
-                err4 = err4.max((csum - 1.0).abs());
-            }
-            assert!(err4 < err0.min(0.25), "expected contraction: err4={err4}, err0={err0}");
-            let sn = spectral_norm_3x3(&hv);
-            assert!(sn <= 1.15, "extreme spectral norm {sn} exceeded bound");
+            let err4 = assert_stochastic_3x3(&f32v(&sinkhorn_knopp_3x3(&l).unwrap()), 0.25, 1.15, "extreme");
+            assert!(err4 < err0, "expected contraction: err4={err4}, err0={err0}");
         }
     }
 
@@ -704,49 +686,29 @@ mod tests {
     fn birkhoff_neck_mix_finite_difference_grad_check() {
         let mut rng = Rng::seed(53);
         let mhc = BirkhoffNeckMix::new([4, 6, 8], 4, &mut Init::new(&mut rng)).unwrap();
-        init::copy_(&mhc.mix_logits, &Tensor::rand_uniform([9], -1.5, 1.5, &mut rng)).unwrap();
+        copy_uniform(&mhc.mix_logits, -1.5, 1.5, &mut rng);
         for lin in &mhc.proj_out {
-            init::copy_(
-                &lin.weight,
-                &Tensor::rand_uniform(lin.weight.shape().clone(), -0.35, 0.35, &mut rng),
-            )
-            .unwrap();
-            init::copy_(
-                lin.bias.as_ref().unwrap(),
-                &Tensor::rand_uniform(lin.bias.as_ref().unwrap().shape().clone(), -0.2, 0.2, &mut rng),
-            )
-            .unwrap();
+            randomize_linear(lin, 0.35, 0.2, &mut rng);
         }
-        let inputs = [
-            Tensor::rand_uniform([1, 4, 4, 4], -0.8, 0.8, &mut rng),
-            Tensor::rand_uniform([1, 6, 2, 2], -0.8, 0.8, &mut rng),
-            Tensor::rand_uniform([1, 8, 2, 2], -0.8, 0.8, &mut rng),
-        ];
-        let weights = [
-            Tensor::randn([1, 4, 4, 4], 0.0, 0.3, &mut rng),
-            Tensor::randn([1, 6, 2, 2], 0.0, 0.3, &mut rng),
-            Tensor::randn([1, 8, 2, 2], 0.0, 0.3, &mut rng),
-        ];
+        let inputs =
+            [[1, 4, 4, 4], [1, 6, 2, 2], [1, 8, 2, 2]].map(|s| Tensor::rand_uniform(s, -0.8, 0.8, &mut rng));
+        let weights =
+            [[1, 4, 4, 4], [1, 6, 2, 2], [1, 8, 2, 2]].map(|s| Tensor::randn(s, 0.0, 0.3, &mut rng));
         let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 59 };
         grad_check_with(
             |v| {
                 let outs = mhc
                     .forward([v[0].clone(), v[1].clone(), v[2].clone()])
                     .map_err(|e| folo_core::Error::Autograd(e.to_string()))?;
-                outs[0]
-                    .mul(&weights[0])?
-                    .mean_all()?
-                    .add(&outs[1].mul(&weights[1])?.mean_all()?)?
-                    .add(&outs[2].mul(&weights[2])?.mean_all()?)
+                weighted_mean3(&outs, &weights)
             },
             &inputs,
             &opts,
         )
         .unwrap();
 
-        // Direct finite-difference check on Sinkhorn-Knopp logits themselves
-        let l_probe = Tensor::rand_uniform([3, 3], -1.5, 1.5, &mut rng);
-        let w_h = Tensor::randn([3, 3], 0.0, 0.5, &mut rng);
+        let (l_probe, w_h) =
+            (Tensor::rand_uniform([3, 3], -1.5, 1.5, &mut rng), Tensor::randn([3, 3], 0.0, 0.5, &mut rng));
         grad_check_with(
             |v| {
                 sinkhorn_knopp_3x3(&v[0])
@@ -759,26 +721,8 @@ mod tests {
         )
         .unwrap();
 
-        // Verify all module parameters receive finite non-zero gradients
-        let outs = mhc.forward(inputs).unwrap();
-        let loss = outs[0]
-            .mul(&weights[0])
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&outs[1].mul(&weights[1]).unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&outs[2].mul(&weights[2]).unwrap().mean_all().unwrap())
-            .unwrap();
-        let grads = loss.backward().unwrap();
-        for (name, p) in mhc.named_parameters() {
-            let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
-            let vals = g.to_vec::<f32>().unwrap();
-            assert!(
-                vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > 1e-7),
-                "non-finite or zero grad on {name}"
-            );
-        }
+        let loss = weighted_mean3(&mhc.forward(inputs).unwrap(), &weights).unwrap();
+        assert_all_params_finite_nonzero(&mhc, &loss.backward().unwrap(), 1e-7);
     }
 
     #[test]
@@ -788,149 +732,75 @@ mod tests {
         let mut mhc = BirkhoffNeckMix::new([16, 24, 32], 12, &mut init_ctx).unwrap();
         let mut pad3 = FullPadGate::new(16, 16, &mut init_ctx).unwrap();
         let mut pad4 = FullPadGate::new(16, 24, &mut init_ctx).unwrap();
-        init::copy_(&mhc.mix_logits, &Tensor::rand_uniform([9], -1.2, 1.2, &mut rng)).unwrap();
+        copy_uniform(&mhc.mix_logits, -1.2, 1.2, &mut rng);
         for lin in &mhc.proj_out {
-            init::copy_(
-                &lin.weight,
-                &Tensor::rand_uniform(lin.weight.shape().clone(), -0.25, 0.25, &mut rng),
-            )
-            .unwrap();
-            init::copy_(
-                lin.bias.as_ref().unwrap(),
-                &Tensor::rand_uniform(lin.bias.as_ref().unwrap().shape().clone(), -0.1, 0.1, &mut rng),
-            )
-            .unwrap();
+            randomize_linear(lin, 0.25, 0.1, &mut rng);
         }
         for pad in [&pad3, &pad4] {
-            init::copy_(
-                &pad.proj.weight,
-                &Tensor::rand_uniform(pad.proj.weight.shape().clone(), -0.2, 0.2, &mut rng),
-            )
-            .unwrap();
-            init::copy_(
-                pad.proj.bias.as_ref().unwrap(),
-                &Tensor::rand_uniform(pad.proj.bias.as_ref().unwrap().shape().clone(), -0.1, 0.1, &mut rng),
-            )
-            .unwrap();
+            randomize_linear(&pad.proj, 0.2, 0.1, &mut rng);
         }
         // 1. Sinkhorn H cache hit, external mutation isolation, and invalidation on mix_logits copy_from
         {
             let _g = folo_core::no_grad();
-            let h1 = mhc.cached_mixing_matrix().unwrap();
-            let h2 = mhc.cached_mixing_matrix().unwrap();
-            assert_eq!(h1.id(), h2.id(), "expected cached Sinkhorn H reuse on second call");
-            // Public `mixing_matrix()` returns an independent tensor so caller mutations cannot poison cache.
+            let (h1, h2) = (mhc.cached_mixing_matrix().unwrap(), mhc.cached_mixing_matrix().unwrap());
             let pub_h = mhc.mixing_matrix().unwrap();
-            assert!(!pub_h.same_storage(&h1), "public mixing_matrix() must not alias cached H storage");
-            let before_vals = h1.to_vec::<f32>().unwrap();
+            assert!(h1.id() == h2.id() && !pub_h.same_storage(&h1));
+            let before_vals = f32v(&h1);
             pub_h.fill_assign(99.0).unwrap();
-            assert_eq!(mhc.cached_mixing_matrix().unwrap().to_vec::<f32>().unwrap(), before_vals);
-            init::copy_(&mhc.mix_logits, &Tensor::rand_uniform([9], -1.5, 1.5, &mut rng)).unwrap();
+            assert_eq!(f32v(&mhc.cached_mixing_matrix().unwrap()), before_vals);
+            copy_uniform(&mhc.mix_logits, -1.5, 1.5, &mut rng);
             let h3 = mhc.cached_mixing_matrix().unwrap();
-            assert_ne!(h1.id(), h3.id(), "mix_logits update must invalidate Sinkhorn H cache");
-            let h_ref = sinkhorn_knopp_3x3(&mhc.mix_logits.reshape([3, 3]).unwrap()).unwrap();
-            for (a, b) in h3.to_vec::<f32>().unwrap().iter().zip(h_ref.to_vec::<f32>().unwrap()) {
-                assert!((a - b).abs() < 1e-6);
-            }
+            assert_ne!(h1.id(), h3.id());
+            assert_tensors_close(
+                &h3,
+                &sinkhorn_knopp_3x3(&mhc.mix_logits.reshape([3, 3]).unwrap()).unwrap(),
+                1e-6,
+                "sinkhorn cache",
+            );
         }
+        let check3 = |got: &[Tensor; 3], want: &[Tensor; 3], tol: f32, tag: &str| {
+            for l in 0..3 {
+                assert_tensors_close(&got[l], &want[l], tol, &format!("{tag} l={l}"));
+            }
+        };
+        let run_fused =
+            |mhc: &BirkhoffNeckMix, p3: &FullPadGate, p4: &FullPadGate, f: &[Tensor; 3], gs: &Tensor| {
+                let _g = folo_core::no_grad();
+                mhc.forward_with_fullpad(f.clone(), [Some(p3), Some(p4)], gs).unwrap()
+            };
+        let run_unfused =
+            |mhc: &BirkhoffNeckMix, p3: &FullPadGate, p4: &FullPadGate, f: &[Tensor; 3], gs: &Tensor| {
+                mhc.forward([p3.forward(&f[0], gs).unwrap(), p4.forward(&f[1], gs).unwrap(), f[2].clone()])
+                    .unwrap()
+            };
         // 2. FullPadGate x BirkhoffNeckMix fused CPU F32 matches unfused reference
-        let f3 = Tensor::rand_uniform([2, 16, 8, 8], -1.0, 1.0, &mut rng);
-        let f4 = Tensor::rand_uniform([2, 24, 4, 4], -1.0, 1.0, &mut rng);
-        let f5 = Tensor::rand_uniform([2, 32, 2, 2], -1.0, 1.0, &mut rng);
+        let f_cpu = [[2, 16, 8, 8], [2, 24, 4, 4], [2, 32, 2, 2]]
+            .map(|s| Tensor::rand_uniform(s, -1.0, 1.0, &mut rng));
         let g_scene = Tensor::rand_uniform([2, 16], -1.0, 1.0, &mut rng);
-        let ref_outs = {
-            // Training-mode path computes explicit unfused FullPadGate -> BirkhoffNeckMix.
-            let p3 = pad3.forward(&f3, &g_scene).unwrap();
-            let p4 = pad4.forward(&f4, &g_scene).unwrap();
-            mhc.forward([p3, p4, f5.clone()]).unwrap()
-        };
-        let fused_cpu = {
-            let _g = folo_core::no_grad();
-            mhc.forward_with_fullpad(
-                [f3.clone(), f4.clone(), f5.clone()],
-                [Some(&pad3), Some(&pad4)],
-                &g_scene,
-            )
-            .unwrap()
-        };
-        for l in 0..3 {
-            for (a, b) in
-                fused_cpu[l].to_vec::<f32>().unwrap().iter().zip(ref_outs[l].to_vec::<f32>().unwrap())
-            {
-                assert!((a - b).abs() < 1e-5, "cpu fullpad x mhc mismatch l={l}: {a} vs {b}");
-            }
-        }
+        let ref_outs = run_unfused(&mhc, &pad3, &pad4, &f_cpu, &g_scene);
+        check3(&run_fused(&mhc, &pad3, &pad4, &f_cpu, &g_scene), &ref_outs, 1e-5, "cpu fullpad x mhc");
+
         // 3. GPU F32 + F16 parity (skipped when no hardware GPU)
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if ctx.summary().device_type == "Cpu" {
-            return;
-        }
-        let Ok(dev) = folo_gpu::init() else { return };
+        let Some((dev, ctx)) = hardware_gpu() else { return };
         mhc.to_device(dev).unwrap();
         pad3.to_device(dev).unwrap();
         pad4.to_device(dev).unwrap();
-        let (f3g, f4g, f5g, gsg) = (
-            f3.to_device(dev).unwrap(),
-            f4.to_device(dev).unwrap(),
-            f5.to_device(dev).unwrap(),
-            g_scene.to_device(dev).unwrap(),
-        );
-        let fused_gpu = {
-            let _g = folo_core::no_grad();
-            mhc.forward_with_fullpad(
-                [f3g.clone(), f4g.clone(), f5g.clone()],
-                [Some(&pad3), Some(&pad4)],
-                &gsg,
-            )
-            .unwrap()
-        };
-        for l in 0..3 {
-            let got = fused_gpu[l].to_device(folo_core::Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-            for (a, b) in got.iter().zip(ref_outs[l].to_vec::<f32>().unwrap()) {
-                assert!((a - b).abs() < 1e-4, "gpu f32 fullpad x mhc mismatch l={l}: {a} vs {b}");
-            }
-        }
+        let (f_gpu, gsg) = (f_cpu.map(|t| t.to_device(dev).unwrap()), g_scene.to_device(dev).unwrap());
+        check3(&run_fused(&mhc, &pad3, &pad4, &f_gpu, &gsg), &ref_outs, 1e-4, "gpu f32 fullpad x mhc");
         if ctx.caps().shader_f16 {
             mhc.to_dtype(DType::F16).unwrap();
             pad3.to_dtype(DType::F16).unwrap();
             pad4.to_dtype(DType::F16).unwrap();
-            let f16_in = [
-                f3g.to_dtype(DType::F16).unwrap(),
-                f4g.to_dtype(DType::F16).unwrap(),
-                f5g.to_dtype(DType::F16).unwrap(),
-            ];
-            let gs16 = gsg.to_dtype(DType::F16).unwrap();
-            let fused_f16 = {
-                let _g = folo_core::no_grad();
-                mhc.forward_with_fullpad(f16_in.clone(), [Some(&pad3), Some(&pad4)], &gs16).unwrap()
-            };
+            let (f16_in, gs16) =
+                (f_gpu.map(|t| t.to_dtype(DType::F16).unwrap()), gsg.to_dtype(DType::F16).unwrap());
+            let fused_f16 = run_fused(&mhc, &pad3, &pad4, &f16_in, &gs16);
             let unfused_f16 = {
                 let _g = folo_core::no_grad();
-                let p3 = pad3.forward(&f16_in[0], &gs16).unwrap();
-                let p4 = pad4.forward(&f16_in[1], &gs16).unwrap();
-                mhc.forward([p3, p4, f16_in[2].clone()]).unwrap()
+                run_unfused(&mhc, &pad3, &pad4, &f16_in, &gs16)
             };
-            for l in 0..3 {
-                assert_eq!(fused_f16[l].dtype(), DType::F16);
-                let got = fused_f16[l]
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .to_device(folo_core::Device::Cpu)
-                    .unwrap()
-                    .to_vec::<f32>()
-                    .unwrap();
-                let unf = unfused_f16[l]
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .to_device(folo_core::Device::Cpu)
-                    .unwrap()
-                    .to_vec::<f32>()
-                    .unwrap();
-                for ((a, b), u) in got.iter().zip(ref_outs[l].to_vec::<f32>().unwrap()).zip(&unf) {
-                    assert!((a - b).abs() < 5e-3, "gpu f16 vs f32 fullpad x mhc l={l}: {a} vs {b}");
-                    assert!((a - u).abs() < 5e-3, "gpu f16 fused vs unfused fullpad x mhc l={l}: {a} vs {u}");
-                }
-            }
+            assert!(fused_f16.iter().all(|t| t.dtype() == DType::F16));
+            check3(&fused_f16, &ref_outs, 5e-3, "gpu f16 vs f32");
+            check3(&fused_f16, &unfused_f16, 5e-3, "gpu f16 fused");
         }
     }
 }

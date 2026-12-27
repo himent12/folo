@@ -112,6 +112,35 @@ fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
 }
 
 #[test]
+fn default_forward_keeps_the_o2m_fallback_when_o2o_was_removed() {
+    let mut cfg = ModelConfig::new("n", 3).unwrap();
+    cfg.head = "o2o".into();
+    let mut m = FoloModel::with_rng(cfg, &mut CoreRng::seed(441)).unwrap();
+    m.set_head_mode(HeadMode::O2o).unwrap();
+    m.eval();
+    m.head.o2o = None;
+    let _guard = no_grad();
+    let x = Tensor::zeros([1, 3, 32, 32]);
+    assert_eq!(m.forward(&x).unwrap().mode, HeadMode::O2m);
+    assert!(m.forward_head(&x, HeadMode::O2o).is_err());
+    assert!(m.forward_with_pyramid(&x).is_err());
+}
+
+#[test]
+fn cpu_decode_rejects_scalar_box_logits() {
+    let head = folo_vision::model::HeadOutput {
+        box_raw: Tensor::zeros([]),
+        cls_raw: Tensor::zeros([1, 1, 1]),
+        anchors: folo_vision::decode::make_anchors(8, 8, &[8], 0.5),
+        reg_max: 2,
+        num_classes: 1,
+        mode: HeadMode::O2m,
+        o2o: None,
+    };
+    assert!(head.decode_images().is_err());
+}
+
+#[test]
 fn signed_dfl_decodes_a_box_wholly_to_the_right_of_its_anchor() {
     let mut anchors = folo_vision::decode::make_anchors(8, 8, &[8], 0.5);
     anchors.dfl_margin = 4;
@@ -461,19 +490,14 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
         Predictor::new(v1_model("n", 4), pcfg_rect.clone()).unwrap(),
         Predictor::new(v1_model("n", 4), PredictConfig { rect: false, ..pcfg_rect }).unwrap(),
     );
-    let shared: Vec<_> = [(160, 90), (150, 84), (120, 66)]
-        .iter()
-        .enumerate()
-        .map(|(i, &(w, h))| rand_image(w, h, 22 + i as u64))
-        .collect();
+    let mk_imgs = |dims: [(u32, u32); 3], base: u64| -> Vec<_> {
+        dims.iter().enumerate().map(|(i, &(w, h))| rand_image(w, h, base + i as u64)).collect()
+    };
+    let shared = mk_imgs([(160, 90), (150, 84), (120, 66)], 22);
     let (b_rect, b_sq) = (p_rect.predict_batch(&shared).unwrap(), p_sq.predict_batch(&shared).unwrap());
     assert!(shared.iter().zip(&b_rect).all(|(im, b)| b.detections == p_rect.predict(im).unwrap().detections && !b.detections.is_empty()));
     assert!(b_rect.iter().zip(&b_sq).any(|(a, b)| a.detections != b.detections));
-    let mixed: Vec<_> = [(160, 90), (90, 160), (120, 66)]
-        .iter()
-        .enumerate()
-        .map(|(i, &(w, h))| rand_image(w, h, 30 + i as u64))
-        .collect();
+    let mixed = mk_imgs([(160, 90), (90, 160), (120, 66)], 30);
     assert!(
         p_rect
             .predict_batch(&mixed)

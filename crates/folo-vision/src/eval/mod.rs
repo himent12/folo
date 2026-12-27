@@ -290,12 +290,14 @@ mod tests {
         let dm = diag(0, None, &malformed, &g0, false);
         assert_eq!((dm.tp, dm.fp, dm.fn_count, dm.background_fp, dm.mean_tp_iou), (0, 4, 1, 4, 0.0));
         let disj = [det(50., 50., 60., 60., 0.9, 0)];
-        assert_eq!(diagnose_image(0, None, &disj, &[], 0.25, 0.5, 0.0, false).background_fp, 1);
-        assert_eq!(diagnose_image(0, None, &disj, &[], 0.25, 0.0, 0.0, false).background_fp, 1);
-        assert_eq!(diagnose_image(0, None, &disj, &g0, 0.25, 0.0, 0.0, false).background_fp, 1);
+        for (gs, tp_iou) in [(&[][..], 0.5), (&[][..], 0.0), (&g0[..], 0.0)] {
+            assert_eq!(diagnose_image(0, None, &disj, gs, 0.25, tp_iou, 0.0, false).background_fp, 1);
+        }
         let (empty, missed) = (diag(0, None, &[], &[], false), diag(0, None, &[], &g0, false));
-        assert_eq!((empty.precision(), empty.recall(), empty.f1), (1.0, 1.0, 1.0));
-        assert_eq!((missed.precision(), missed.recall(), missed.f1), (0.0, 0.0, 0.0));
+        assert_eq!(
+            ((empty.precision(), empty.recall(), empty.f1), (missed.precision(), missed.recall(), missed.f1)),
+            ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+        );
 
         let dc = diag(
             0,
@@ -310,26 +312,16 @@ mod tests {
         );
         assert!(
             (dc.num_truths, dc.num_preds, dc.tp, dc.fp, dc.fn_count, dc.total_errors()) == (1, 1, 1, 0, 0, 0)
+                && worst_images(&[dc], 5).is_empty()
         );
-        assert!(worst_images(&[dc], 5).is_empty());
 
+        let d0 = |x| det(x, 0., x + 50., 50., 0.9, 0);
+        let g = |x| gt(x, 0., x + 50., 50., 0);
         let all = [
-            diag(0, Some("perfect.jpg"), &[det(0., 0., 50., 50., 0.9, 0)], &[gt(0., 0., 50., 50., 0)], false),
-            diag(
-                1,
-                Some("mostly_ok.jpg"),
-                &[det(0., 0., 50., 50., 0.9, 0), det(100., 0., 150., 50., 0.9, 0)],
-                &[gt(0., 0., 50., 50., 0), gt(100., 0., 150., 50., 0), gt(200., 0., 250., 50., 0)],
-                false,
-            ),
-            diag(2, Some("total_miss.jpg"), &[], &[gt(0., 0., 50., 50., 0)], false),
-            diag(
-                3,
-                Some("worst.jpg"),
-                &[det(300., 0., 350., 50., 0.9, 0)],
-                &[gt(0., 0., 50., 50., 0), gt(100., 0., 150., 50., 0)],
-                false,
-            ),
+            diag(0, Some("perfect.jpg"), &[d0(0.)], &[g(0.)], false),
+            diag(1, Some("mostly_ok.jpg"), &[d0(0.), d0(100.)], &[g(0.), g(100.), g(200.)], false),
+            diag(2, Some("total_miss.jpg"), &[], &[g(0.)], false),
+            diag(3, Some("worst.jpg"), &[d0(300.)], &[g(0.), g(100.)], false),
         ];
         let ids: Vec<&str> = worst_images(&all, 10).iter().map(|d| d.image_id.as_deref().unwrap()).collect();
         assert_eq!(ids, vec!["worst.jpg", "total_miss.jpg", "mostly_ok.jpg"]);

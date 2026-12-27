@@ -655,11 +655,12 @@ impl Trainer {
         )?;
         let sched = build_schedule(&cfg, resolved, spe)?;
         let mut acc_params = model.parameters();
-        if let Some(ad) = &distill_adapters {
-            acc_params.extend(ad.parameters());
-        }
-        if let Some(aux) = &aux_head {
-            acc_params.extend(aux.parameters());
+        for extra in
+            [distill_adapters.as_ref().map(|a| a as &dyn Module), aux_head.as_ref().map(|a| a as &dyn Module)]
+                .into_iter()
+                .flatten()
+        {
+            acc_params.extend(extra.parameters());
         }
         let acc = GradAccumulator::new(&acc_params);
         let loss_cfg = LossConfig { reg_max: model.reg_max(), ..cfg.loss };
@@ -726,26 +727,21 @@ fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     mc.iou_head = cfg.v2_iou_head.or(mc.iou_head);
     mc.spd_stem = cfg.v2_spd_stem.or(mc.spd_stem);
     mc.fullpad = cfg.v2_fullpad.or(mc.fullpad);
-    if let Some(loops) = cfg.v2_fdr_loops {
-        mc.fdr_loops = (loops > 0).then_some(loops as u32);
+    for (src, dst) in [
+        (cfg.v2_mhc_neck, &mut mc.mhc_neck),
+        (cfg.v2_wide_p5, &mut mc.wide_p5),
+        (cfg.v2_spatial_pe, &mut mc.spatial_pe),
+        (cfg.v2_area_attn, &mut mc.area_attn),
+        (cfg.v2_fdr_cls_ctx, &mut mc.fdr_cls_ctx),
+    ] {
+        if let Some(flag) = src {
+            *dst = flag.then_some(true);
+        }
     }
-    if let Some(mhc) = cfg.v2_mhc_neck {
-        mc.mhc_neck = mhc.then_some(true);
-    }
-    if let Some(wide) = cfg.v2_wide_p5 {
-        mc.wide_p5 = wide.then_some(true);
-    }
-    if let Some(pe) = cfg.v2_spatial_pe {
-        mc.spatial_pe = pe.then_some(true);
-    }
-    if let Some(aa) = cfg.v2_area_attn {
-        mc.area_attn = aa.then_some(true);
-    }
-    if let Some(layers) = cfg.v2_aifi_layers {
-        mc.aifi_layers = (layers > 0).then_some(layers as u32);
-    }
-    if let Some(fdr_ctx) = cfg.v2_fdr_cls_ctx {
-        mc.fdr_cls_ctx = fdr_ctx.then_some(true);
+    for (src, dst) in [(cfg.v2_fdr_loops, &mut mc.fdr_loops), (cfg.v2_aifi_layers, &mut mc.aifi_layers)] {
+        if let Some(n) = src {
+            *dst = (n > 0).then_some(n as u32);
+        }
     }
     if let Some((_, _, m)) =
         folo_nn::io::scale_row_v2_spec_wide(&mc.scale, mc.spec, mc.wide_p5.unwrap_or(false))
@@ -908,19 +904,14 @@ fn build_optimizer(
         ));
     }
     let mut sg = StandardGroups::from_module(model);
-    if let Some(ad) = adapters {
-        let ad_sg = StandardGroups::from_module(ad);
-        sg.decay.extend(ad_sg.decay);
-        sg.bn.extend(ad_sg.bn);
-        sg.bias.extend(ad_sg.bias);
-        sg.depthwise.extend(ad_sg.depthwise);
-    }
-    if let Some(aux) = aux_head {
-        let aux_sg = StandardGroups::from_module(aux);
-        sg.decay.extend(aux_sg.decay);
-        sg.bn.extend(aux_sg.bn);
-        sg.bias.extend(aux_sg.bias);
-        sg.depthwise.extend(aux_sg.depthwise);
+    for extra in
+        [adapters.map(|a| a as &dyn Module), aux_head.map(|a| a as &dyn Module)].into_iter().flatten()
+    {
+        let eg = StandardGroups::from_module(extra);
+        sg.decay.extend(eg.decay);
+        sg.bn.extend(eg.bn);
+        sg.bias.extend(eg.bias);
+        sg.depthwise.extend(eg.depthwise);
     }
     let mut groups = match resolved.kind {
         OptimKind::MuSgd => {

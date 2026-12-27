@@ -205,6 +205,27 @@ pub(crate) fn gpu_loss_settings(
     }
 }
 
+/// Collect host box coordinates for the GPU ground-truth views.
+pub(crate) fn gpu_gts_boxes(tgts: &[ImageTargets]) -> Vec<Vec<[f32; 4]>> {
+    tgts.iter().map(|t| t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect()).collect()
+}
+
+/// Borrow the per-image ground-truth boxes, labels and optional weights.
+pub(crate) fn to_gpu_gts<'a>(
+    boxes: &'a [Vec<[f32; 4]>],
+    tgts: &'a [ImageTargets],
+) -> Vec<folo_gpu::detect::ImageGt<'a>> {
+    boxes
+        .iter()
+        .zip(tgts)
+        .map(|(b, t)| folo_gpu::detect::ImageGt {
+            boxes: b,
+            labels: &t.labels,
+            weights: t.weights.as_deref(),
+        })
+        .collect()
+}
+
 #[test]
 fn gpu_assigner_and_loss_variants_match_host() {
     let (dev, _lock) = gpu!();

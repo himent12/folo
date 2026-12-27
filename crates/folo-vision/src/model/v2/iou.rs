@@ -6,10 +6,11 @@
 //! - [`fuse_cls_iou_scores`]: fuses per-anchor class probabilities `p_cls` with `p_iou = sigmoid(iou_logit)` via
 //!   `p_cls^(1 - alpha) * p_iou^alpha` (geometric mean at [`DEFAULT_IOU_FUSION_ALPHA`] = `0.5`).
 
-use folo_core::{DType, Error, Result, Tensor, no_grad};
+use folo_core::{Error, Result, Tensor, no_grad};
 
+use super::to_f32;
 use crate::decode::Anchors;
-use crate::loss::BatchAssignment;
+use crate::loss::{BatchAssignment, zero_connected};
 
 const OP: &str = "iou_quality_loss";
 
@@ -18,10 +19,6 @@ pub const DEFAULT_IOU_FUSION_ALPHA: f32 = 0.5;
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidArgument { op: OP, msg: msg.into() }
-}
-
-fn as_f32(t: &Tensor) -> Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t.clone()) } else { t.to_dtype(DType::F32) }
 }
 
 /// Differentiable BCE-with-logits loss for `LazyAlignHead`'s opt-in `iou_out` branch (`[B, 1, A]`).
@@ -77,18 +74,13 @@ pub fn iou_quality_loss(
     );
     check!(iou_raw.device() == box_raw.device(), "iou_raw and box_raw must be on the same device");
 
-    let (dev, iou_f32, n_fg) = (iou_raw.device(), as_f32(iou_raw)?, asg.num_fg());
+    let (dev, iou_f32, n_fg) = (iou_raw.device(), to_f32(iou_raw.clone())?, asg.num_fg());
     check!(
         asg.image.len() == n_fg && asg.target.len() == n_fg && asg.score.len() == n_fg,
         "assignment foreground arrays have inconsistent lengths"
     );
     if n_fg == 0 || gain == 0.0 {
-        // Graph-connected zero without reducing `iou_f32` values so NaN/Inf logits cannot poison a disabled loss.
-        let out = Tensor::zeros_with([], DType::F32, dev)?;
-        let shape = iou_f32.shape().clone();
-        return Tensor::custom_op("iou_quality_zero", &[&iou_f32], out, move |_| {
-            Ok(vec![Some(Tensor::zeros_with(&shape, DType::F32, dev)?)])
-        });
+        return zero_connected("iou_quality_zero", &[&iou_f32]);
     }
 
     let box_total = b.checked_mul(c_box).and_then(|v| v.checked_mul(a));
@@ -150,10 +142,10 @@ pub fn iou_quality_loss(
                 .reshape([b * c_box * a])?
                 .index_select(0, &box_idx)?
                 .reshape([4, n_fg, reg_max])?;
-            let fg_box = as_f32(&gathered)?;
+            let fg_box = to_f32(gathered)?;
             fg_box.softmax(-1)?.mul(&bins)?.sum(2, false)? // [4, n_fg]
         } else {
-            let fg_box = as_f32(box_raw)?
+            let fg_box = to_f32(box_raw.clone())?
                 .transpose(1, 2)?
                 .contiguous()?
                 .reshape([b * a, c_box])?
@@ -322,6 +314,10 @@ mod tests {
     use super::*;
     use crate::boxes::Xyxy;
     use crate::decode::make_anchors;
+    use crate::test_util::{
+        assert_det_bits_eq, copy_matching_state, hardware_gpu, max_abs_diff, tiny_synth_dataset,
+    };
+    use folo_core::DType;
     use folo_core::rng::Rng;
     use folo_core::testing::{GradCheck, grad_check_with};
 
@@ -415,8 +411,7 @@ mod tests {
         let val = loss.item::<f32>().unwrap();
         assert!((val - ref_val).abs() < 1e-5, "val={val} ref={ref_val}");
         let g = loss.backward().unwrap().get(&iou_leaf).unwrap().to_vec::<f32>().unwrap();
-        let max_g = g.iter().zip(&ref_grad).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        assert!(max_g < 1e-6, "cpu grad diff={max_g}");
+        assert!(max_abs_diff(&g, &ref_grad) < 1e-6, "cpu grad diff");
 
         grad_check_with(
             |v| iou_quality_loss(&v[0], &box_t, &anchors, &asg, rm, gain),
@@ -425,18 +420,14 @@ mod tests {
         )
         .unwrap();
 
-        if let Ok(ctx) = folo_gpu::GpuContext::shared()
-            && ctx.summary().device_type != "Cpu"
-            && let Ok(dev) = folo_gpu::init()
-        {
+        if let Some((dev, ctx)) = hardware_gpu() {
             let gi = iou_t.to_device(dev).unwrap().detach().requires_grad_();
             let gb = box_t.to_device(dev).unwrap();
             let gl = iou_quality_loss(&gi, &gb, &anchors, &asg, rm, gain).unwrap();
             let gval = gl.item::<f32>().unwrap();
             assert!((gval - ref_val).abs() < 1e-4, "gpu val={gval} ref={ref_val}");
             let gg = gl.backward().unwrap().get(&gi).unwrap().to_vec::<f32>().unwrap();
-            let max_gg = gg.iter().zip(&ref_grad).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-            assert!(max_gg < 1e-5, "gpu grad diff={max_gg}");
+            assert!(max_abs_diff(&gg, &ref_grad) < 1e-5, "gpu grad diff");
 
             if ctx.caps().shader_f16 {
                 let gi16 = iou_t.to_device(dev).unwrap().detach().requires_grad_();
@@ -447,60 +438,71 @@ mod tests {
         }
     }
 
+    fn make_v2_iou_model(iou_head: bool, bias_fn: Option<fn(usize) -> f32>) -> crate::model::v2::FoloV2Model {
+        let cfg = crate::model::v2::FoloV2Config::new("n", 2).unwrap().with_iou_head(iou_head);
+        let mut m = crate::model::v2::FoloV2Model::new(cfg).unwrap();
+        m.set_imgsz(64);
+        if let Some(f) = bias_fn {
+            let _g = no_grad();
+            for (li, lv) in m.head.levels.iter().enumerate() {
+                if let Some(b) = lv.box_branch.iou_out.as_ref().and_then(|c| c.bias.as_ref()) {
+                    b.copy_from(&Tensor::from_slice(&[f(li)], [1]).unwrap()).unwrap();
+                }
+            }
+        }
+        m
+    }
+
+    fn rank_pcfg(conf: f32, max_det: usize, iou_rank_blend: f32) -> crate::predict::PredictConfig {
+        crate::predict::PredictConfig {
+            imgsz: 64,
+            conf,
+            max_det,
+            iou_alpha: 0.0,
+            iou_rank_blend,
+            fusion: crate::fusion::BoxFusion::Sebf,
+            score: crate::fusion::ScoreRule::DflRank,
+            ..Default::default()
+        }
+    }
+
+    fn rank_vcfg(batch: usize, conf: f32, max_det: usize, iou_rank_blend: f32) -> crate::val::ValConfig {
+        crate::val::ValConfig {
+            nms: crate::nms::NmsConfig {
+                conf,
+                iou: 0.78,
+                max_det,
+                fusion: crate::fusion::BoxFusion::Sebf,
+                score: crate::fusion::ScoreRule::DflRank,
+                iou_rank_blend,
+                ..crate::nms::NmsConfig::val()
+            },
+            keep_detections: true,
+            iou_alpha: 0.0,
+            ..crate::val::ValConfig::new(64, batch)
+        }
+    }
+
     #[test]
     fn iou_alpha_zero_matches_stripped_iou_head_bit_for_bit_and_validates_bounds() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
-        use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
-        use folo_data::{Dataset, Image, Split};
+        use folo_data::Image;
 
         use crate::fusion::{BoxFusion, ScoreRule};
-        use crate::model::v2::{FoloV2Config, FoloV2Model};
         use crate::nms::NmsConfig;
         use crate::predict::{PredictConfig, Predictor};
         use crate::val::{ValConfig, validate_v2};
 
-        let mut cfg_iou = FoloV2Config::new("n", 2).unwrap();
-        cfg_iou.iou_head = true;
-        let mut with_iou = FoloV2Model::new(cfg_iou).unwrap();
-        with_iou.set_imgsz(64);
-        {
-            let _g = no_grad();
-            for (li, lv) in with_iou.head.levels.iter().enumerate() {
-                if let Some(iou_out) = &lv.box_branch.iou_out
-                    && let Some(bias) = &iou_out.bias
-                {
-                    let val = if li % 2 == 0 { 3.5f32 } else { -3.5f32 };
-                    bias.copy_from(&Tensor::from_vec(vec![val], [1]).unwrap()).unwrap();
-                }
-            }
-        }
-        let mut cfg_stripped = FoloV2Config::new("n", 2).unwrap();
-        cfg_stripped.iou_head = false;
-        let mut stripped = FoloV2Model::new(cfg_stripped).unwrap();
-        stripped.set_imgsz(64);
-        {
-            let _g = no_grad();
-            let src: HashMap<String, Tensor> = with_iou.state().into_iter().collect();
-            for (name, dst) in stripped.state() {
-                if let Some(s) = src.get(&name) {
-                    dst.copy_from(s).unwrap();
-                }
-            }
-        }
+        let with_iou = make_v2_iou_model(true, Some(|li| if li % 2 == 0 { 3.5 } else { -3.5 }));
+        let stripped = make_v2_iou_model(false, None);
+        copy_matching_state(&with_iou, &stripped);
         let with_iou_eval = with_iou.fused_eval_clone().unwrap();
         let stripped_eval = stripped.fused_eval_clone().unwrap();
 
         let mut rng = Rng::seed(77);
         let x = Tensor::randn([2, 3, 64, 64], 0.5, 0.25, &mut rng).clamp(0.0, 1.0).unwrap();
-        let out_iou = {
+        let (out_iou, out_stripped) = {
             let _g = no_grad();
-            with_iou_eval.forward(&x).unwrap()
-        };
-        let out_stripped = {
-            let _g = no_grad();
-            stripped_eval.forward(&x).unwrap()
+            (with_iou_eval.forward(&x).unwrap(), stripped_eval.forward(&x).unwrap())
         };
 
         // 1. HeadOutputV2::detections with iou_alpha = 0.0 matches stripped model bit-for-bit across NMS & DFL-Rank.
@@ -519,12 +521,7 @@ mod tests {
             let d_strip = out_stripped.detections(&nms, 0.0).unwrap();
             assert_eq!(d_iou.len(), d_strip.len());
             for (a, b) in d_iou.iter().zip(&d_strip) {
-                assert_eq!(a.len(), b.len());
-                for (da, db) in a.iter().zip(b) {
-                    assert_eq!(da.class, db.class);
-                    assert_eq!(da.score.to_bits(), db.score.to_bits());
-                    assert_eq!(da.bbox, db.bbox);
-                }
+                assert_det_bits_eq(a, b, "iou_alpha=0 vs stripped");
             }
         }
 
@@ -570,20 +567,7 @@ mod tests {
                 PredictConfig { imgsz: 64, iou_alpha: 0.5, iou_rank_blend: 0.25, ..PredictConfig::default() };
             assert!(bad_pcfg.validate().is_err());
             let bad_vcfg = ValConfig::new(64, 1).with_iou_rank_blend(0.25);
-            let tiny_ds: Arc<dyn Dataset> = Arc::new(
-                SyntheticDataset::new(
-                    SyntheticConfig {
-                        images: 1,
-                        classes: vec!["circle".into(), "square".into()],
-                        imgsz: 64,
-                        seed: 13,
-                        val_fraction: 0.0,
-                        ..SyntheticConfig::default()
-                    },
-                    Split::Train,
-                )
-                .unwrap(),
-            );
+            let tiny_ds = tiny_synth_dataset(1, &["circle", "square"], 64, 13);
             assert!(validate_v2(&with_iou_eval, tiny_ds, &bad_vcfg).is_err());
             let det = crate::model::Detector::from(with_iou.fused_eval_clone().unwrap());
             let profile = det.checkpoint_profile();
@@ -604,186 +588,76 @@ mod tests {
 
         // 3. Predictor and validate_v2 with iou_alpha = 0.0 match stripped model bit-for-bit.
         let img = Image::new(64, 64, [120, 90, 60]);
-        let pcfg = PredictConfig {
-            imgsz: 64,
-            conf: 0.01,
-            max_det: 20,
-            iou_alpha: 0.0,
-            fusion: BoxFusion::Sebf,
-            score: ScoreRule::DflRank,
-            ..PredictConfig::default()
-        };
+        let pcfg = rank_pcfg(0.01, 20, 0.0);
         let p_iou = Predictor::new_v2(with_iou.fused_eval_clone().unwrap(), pcfg.clone())
             .unwrap()
             .predict(&img)
             .unwrap();
         let p_strip =
             Predictor::new_v2(stripped.fused_eval_clone().unwrap(), pcfg).unwrap().predict(&img).unwrap();
-        assert_eq!(p_iou.detections.len(), p_strip.detections.len());
-        for (a, b) in p_iou.detections.iter().zip(&p_strip.detections) {
-            assert_eq!((a.class, a.score.to_bits(), a.bbox), (b.class, b.score.to_bits(), b.bbox));
-        }
+        assert_det_bits_eq(&p_iou.detections, &p_strip.detections, "predictor iou_alpha=0");
 
-        let ds: Arc<dyn Dataset> = Arc::new(
-            SyntheticDataset::new(
-                SyntheticConfig {
-                    images: 2,
-                    classes: vec!["circle".into(), "square".into()],
-                    imgsz: 64,
-                    seed: 13,
-                    val_fraction: 0.0,
-                    ..SyntheticConfig::default()
-                },
-                Split::Train,
-            )
-            .unwrap(),
-        );
-        let vcfg = ValConfig {
-            nms: NmsConfig {
-                conf: 0.01,
-                iou: 0.78,
-                max_det: 20,
-                fusion: BoxFusion::Sebf,
-                score: ScoreRule::DflRank,
-                ..NmsConfig::val()
-            },
-            keep_detections: true,
-            iou_alpha: 0.0,
-            ..ValConfig::new(64, 2)
-        };
+        let ds = tiny_synth_dataset(2, &["circle", "square"], 64, 13);
+        let vcfg = rank_vcfg(2, 0.01, 20, 0.0);
         let r_iou = validate_v2(&with_iou_eval, ds.clone(), &vcfg).unwrap();
         let r_strip = validate_v2(&stripped_eval, ds, &vcfg).unwrap();
         assert_eq!(r_iou.detections.len(), r_strip.detections.len());
         for (a, b) in r_iou.detections.iter().zip(&r_strip.detections) {
             assert_eq!(a.0, b.0);
-            assert_eq!(a.1.len(), b.1.len());
-            for (da, db) in a.1.iter().zip(&b.1) {
-                assert_eq!((da.class, da.score.to_bits(), da.bbox), (db.class, db.score.to_bits(), db.bbox));
-            }
+            assert_det_bits_eq(&a.1, &b.1, "val iou_alpha=0");
         }
     }
 
     #[test]
     fn blend_rank_iou_score_and_post_rank_calibration_are_monotonic_and_preserve_boxes() {
-        use std::sync::Arc;
+        use folo_data::Image;
 
-        use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
-        use folo_data::{Dataset, Image, Split};
-
-        use crate::fusion::{BoxFusion, ScoreRule};
-        use crate::model::v2::{FoloV2Config, FoloV2Model};
-        use crate::nms::NmsConfig;
-        use crate::predict::{PredictConfig, Predictor};
-        use crate::val::{ValConfig, validate_v2};
+        use crate::model::v2::FoloV2Model;
+        use crate::predict::Predictor;
+        use crate::val::validate_v2;
 
         // Direct math checks on blend_rank_iou_score.
         assert_eq!(blend_rank_iou_score(0.42, 0.35, 2.0, 0.0), 0.42);
         assert_eq!(blend_rank_iou_score(0.42, 0.35, f32::NAN, 0.5), 0.42);
         assert_eq!(blend_rank_iou_score(0.0, 0.35, 2.0, 0.5), 0.0);
-        // When p_iou == p_cls (iou_logit = logit(p_cls)), blend is a no-op.
         let p_cls = 0.25f32;
-        let same_logit = (p_cls / (1.0 - p_cls)).ln();
-        assert!((blend_rank_iou_score(0.60, p_cls, same_logit, 0.5) - 0.60).abs() < 1e-6);
-        // Positive iou_logit > logit(p_cls) increases score monotonically with beta.
-        let b0 = blend_rank_iou_score(0.50, 0.30, 3.0, 0.0);
-        let b25 = blend_rank_iou_score(0.50, 0.30, 3.0, 0.25);
-        let b50 = blend_rank_iou_score(0.50, 0.30, 3.0, 0.50);
-        assert!(b0 < b25 && b25 < b50, "expected b0={b0} < b25={b25} < b50={b50}");
-        // Negative iou_logit < logit(p_cls) decreases score monotonically with beta.
-        let d25 = blend_rank_iou_score(0.50, 0.60, -3.0, 0.25);
-        let d50 = blend_rank_iou_score(0.50, 0.60, -3.0, 0.50);
-        assert!(b0 > d25 && d25 > d50, "expected b0={b0} > d25={d25} > d50={d50}");
+        assert!((blend_rank_iou_score(0.60, p_cls, (p_cls / (1.0 - p_cls)).ln(), 0.5) - 0.60).abs() < 1e-6);
+        let (b0, b25, b50) = (
+            blend_rank_iou_score(0.50, 0.30, 3.0, 0.0),
+            blend_rank_iou_score(0.50, 0.30, 3.0, 0.25),
+            blend_rank_iou_score(0.50, 0.30, 3.0, 0.50),
+        );
+        let (d25, d50) =
+            (blend_rank_iou_score(0.50, 0.60, -3.0, 0.25), blend_rank_iou_score(0.50, 0.60, -3.0, 0.50));
+        assert!(b0 < b25 && b25 < b50 && b0 > d25 && d25 > d50);
 
         // End-to-end Predictor & validate_v2 with iou_alpha = 0.0 + DFL-Rank + iou_rank_blend.
-        let mut cfg = FoloV2Config::new("n", 2).unwrap();
-        cfg.iou_head = true;
-        let mut model = FoloV2Model::new(cfg).unwrap();
-        model.set_imgsz(64);
-        {
-            let _g = no_grad();
-            for lv in &model.head.levels {
-                if let Some(iou_out) = &lv.box_branch.iou_out
-                    && let Some(bias) = &iou_out.bias
-                {
-                    bias.copy_from(&Tensor::from_vec(vec![4.0f32], [1]).unwrap()).unwrap();
-                }
-            }
-        }
+        let model = make_v2_iou_model(true, Some(|_| 4.0));
         let eval_model = model.fused_eval_clone().unwrap();
         let img = Image::new(64, 64, [130, 80, 50]);
         let run_pred = |blend: f32| {
-            let pcfg = PredictConfig {
-                imgsz: 64,
-                conf: 0.0,
-                max_det: 10,
-                iou_alpha: 0.0,
-                iou_rank_blend: blend,
-                fusion: BoxFusion::Sebf,
-                score: ScoreRule::DflRank,
-                ..PredictConfig::default()
-            };
-            Predictor::new_v2(model.fused_eval_clone().unwrap(), pcfg)
+            Predictor::new_v2(model.fused_eval_clone().unwrap(), rank_pcfg(0.0, 10, blend))
                 .unwrap()
                 .predict(&img)
                 .unwrap()
                 .detections
         };
-        let d0 = run_pred(0.0);
-        let d25 = run_pred(0.25);
-        let d50 = run_pred(0.50);
+        let (d0, d25, d50) = (run_pred(0.0), run_pred(0.25), run_pred(0.50));
         assert!(!d0.is_empty() && d0.len() == d25.len() && d25.len() == d50.len());
-        assert!(
-            d0[0].score < d25[0].score && d25[0].score < d50[0].score,
-            "expected post-rank IoU boost: {} < {} < {}",
-            d0[0].score,
-            d25[0].score,
-            d50[0].score
-        );
+        assert!(d0[0].score < d25[0].score && d25[0].score < d50[0].score);
 
-        let ds: Arc<dyn Dataset> = Arc::new(
-            SyntheticDataset::new(
-                SyntheticConfig {
-                    images: 1,
-                    classes: vec!["circle".into(), "square".into()],
-                    imgsz: 64,
-                    seed: 19,
-                    val_fraction: 0.0,
-                    ..SyntheticConfig::default()
-                },
-                Split::Train,
-            )
-            .unwrap(),
-        );
+        let ds = tiny_synth_dataset(1, &["circle", "square"], 64, 19);
         let run_val = |m: &FoloV2Model, blend: f32| {
-            let vcfg = ValConfig {
-                nms: NmsConfig {
-                    conf: 0.0,
-                    iou: 0.78,
-                    max_det: 10,
-                    fusion: BoxFusion::Sebf,
-                    score: ScoreRule::DflRank,
-                    iou_rank_blend: blend,
-                    ..NmsConfig::val()
-                },
-                keep_detections: true,
-                iou_alpha: 0.0,
-                ..ValConfig::new(64, 1)
-            };
-            validate_v2(m, ds.clone(), &vcfg).unwrap().detections
+            validate_v2(m, ds.clone(), &rank_vcfg(1, 0.0, 10, blend)).unwrap().detections
         };
-        let v0 = run_val(&eval_model, 0.0);
-        let v50 = run_val(&eval_model, 0.5);
+        let (v0, v50) = (run_val(&eval_model, 0.0), run_val(&eval_model, 0.5));
         assert!(!v0[0].1.is_empty() && v0[0].1[0].score < v50[0].1[0].score);
 
         // GPU parity check for iou_alpha = 0.0 + iou_rank_blend = 0.5 when a non-software GPU is present.
-        if let Ok(ctx) = folo_gpu::GpuContext::shared()
-            && ctx.summary().device_type != "Cpu"
-            && let Ok(dev) = folo_gpu::init()
-        {
+        if let Some((dev, _)) = hardware_gpu() {
             let mut gpu_model = model.fused_eval_clone().unwrap();
             gpu_model.to_device(dev).unwrap();
-            let vg0 = run_val(&gpu_model, 0.0);
-            let vg50 = run_val(&gpu_model, 0.5);
+            let (vg0, vg50) = (run_val(&gpu_model, 0.0), run_val(&gpu_model, 0.5));
             assert!((vg0[0].1[0].score - v0[0].1[0].score).abs() < 1e-3);
             assert!((vg50[0].1[0].score - v50[0].1[0].score).abs() < 1e-3);
         }

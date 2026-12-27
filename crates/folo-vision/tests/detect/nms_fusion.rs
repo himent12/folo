@@ -106,14 +106,15 @@ fn check_lazy(m: &FoloModel, x: &Tensor, nms: &NmsConfig) -> Vec<usize> {
 
 #[test]
 fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predictor() {
+    let fwd = |m: &FoloModel, x: &Tensor| {
+        let _g = no_grad();
+        m.forward(x).unwrap()
+    };
     // Shapes + scales + mixed/empty batches
     let mn = v1_model("n", 20, HeadMode::O2m, 1);
     for (b, h, w) in [(1, 640, 640), (2, 320, 320), (1, 384, 640), (2, 352, 640)] {
         let x = rand_img_tensor(b, h, w, (h * w + b) as u64);
-        let out = {
-            let _g = no_grad();
-            mn.forward(&x).unwrap()
-        };
+        let out = fwd(&mn, &x);
         let best = dense_best(&out);
         for frac in [0.03, 1.0] {
             assert!(
@@ -124,10 +125,7 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
         }
     }
     let (ms, xs) = (v1_model("s", 7, HeadMode::O2m, 2), rand_img_tensor(1, 320, 320, 5));
-    let out_s = {
-        let _g = no_grad();
-        ms.forward(&xs).unwrap()
-    };
+    let out_s = fwd(&ms, &xs);
     check_lazy(
         &ms,
         &xs,
@@ -136,20 +134,14 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
     let mut parts: Vec<_> = (0..3).map(|i| rand_img_tensor(1, 256, 320, 10 + i)).collect();
     parts.insert(1, Tensor::full([1, 3, 256, 320], 0.5));
     let xm = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).unwrap();
-    let out_m = {
-        let _g = no_grad();
-        mn.forward(&xm).unwrap()
-    };
+    let out_m = fwd(&mn, &xm);
     let flat = dense_best(&out_m)[1][out_m.anchors.levels[0].width * 10 + 10].0;
     assert!(check_lazy(&mn, &xm, &NmsConfig { conf: flat, ..Default::default() }).iter().any(|&n| n > 100));
     assert_eq!(check_lazy(&mn, &xm, &NmsConfig { conf: 1.0, ..Default::default() }), [0; 4]);
 
     // O2O top-k + ties + class filter + fusion + consensus
     let (mo, xo) = (v1_model("n", 5, HeadMode::O2o, 4), rand_img_tensor(2, 320, 384, 6));
-    let out_o = {
-        let _g = no_grad();
-        mo.forward(&xo).unwrap()
-    };
+    let out_o = fwd(&mo, &xo);
     let conf_o = conf_for(&out_o, &dense_best(&out_o), 0.2);
     for max_det in [0, 1, 37, 300] {
         check_lazy(&mo, &xo, &NmsConfig { conf: conf_o, max_det, ..Default::default() });
@@ -167,10 +159,7 @@ fn candidate_first_cpu_matches_dense_across_scales_shapes_heads_fusion_and_predi
 
     for (head, seed) in [(HeadMode::O2m, 14), (HeadMode::O2o, 15)] {
         let (m, x) = (v1_model("n", 6, head, seed), rand_img_tensor(2, 288, 352, seed + 100));
-        let out = {
-            let _g = no_grad();
-            m.forward(&x).unwrap()
-        };
+        let out = fwd(&m, &x);
         let conf = conf_for(&out, &dense_best(&out), 0.15);
         let cls_nms = NmsConfig { conf, max_det: 40, classes: Some(vec![1, 4]), ..Default::default() };
         let got_cls = m.predict_detections(&x, &cls_nms).unwrap();
@@ -510,10 +499,7 @@ fn parse_fusion_image(im: &Value, rm: usize, nc: usize) -> FusionImage<'_> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|b| {
-            let b = json_f32s(b);
-            Xyxy::new(b[0], b[1], b[2], b[3])
-        })
+        .map(|b| Xyxy::from_array(json_f32s(b)[..4].try_into().unwrap()))
         .collect();
     let logits: Vec<Vec<f32>> = im["logits"].as_array().unwrap().iter().map(json_f32s).collect();
     let prec = logits.iter().zip(&strides).map(|(l, &st)| side_precisions(l, rm, st)).collect();
@@ -635,14 +621,12 @@ fn dfl_fusion_and_repulse_match_the_python_reference() {
             nc,
             &NmsConfig { fusion: BoxFusion::None, ..fuse_cfg.clone() },
         );
+        let box_close =
+            |a: Xyxy, b: [f32; 4]| a.to_array().into_iter().zip(b).all(|(x, y)| (x - y).abs() <= 5e-4);
         assert_eq!((got.len(), plain.len()), (want.len(), want.len()), "{}", data.file);
         for ((g, w), p) in got.iter().zip(&want).zip(&plain) {
             assert_eq!((g.score, g.class), (w.score, w.class), "{}", data.file);
-            assert!(
-                g.bbox.to_array().into_iter().zip(w.bbox.to_array()).all(|(x, y)| (x - y).abs() <= 5e-4),
-                "{}",
-                data.file
-            );
+            assert!(box_close(g.bbox, w.bbox.to_array()), "{}", data.file);
             moved += usize::from(g.bbox != p.bbox);
         }
         kept += got.len();
@@ -656,9 +640,8 @@ fn dfl_fusion_and_repulse_match_the_python_reference() {
         let got_rep = non_max_suppression_with_inputs(&data.boxes, &data.scores, dfl, nc, &rep_cfg);
         assert_eq!(got_rep.len(), rep_want.len(), "{}", data.file);
         for (i, (g, &(x1, y1, x2, y2, sc, cls))) in got_rep.iter().zip(rep_want).enumerate() {
-            assert!(g.class == cls && (g.score - sc).abs() <= 1e-6, "{}[{i}]", data.file);
             assert!(
-                g.bbox.to_array().into_iter().zip([x1, y1, x2, y2]).all(|(x, y)| (x - y).abs() <= 5e-4),
+                g.class == cls && (g.score - sc).abs() <= 1e-6 && box_close(g.bbox, [x1, y1, x2, y2]),
                 "{}[{i}]",
                 data.file
             );

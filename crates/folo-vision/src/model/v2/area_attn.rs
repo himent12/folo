@@ -30,13 +30,7 @@ fn add_layerscale_residual(x: &Tensor, delta: &Tensor, gamma: &Tensor, out_dtype
 
 /// Choose a valid head count dividing `channels` targeting `head_dim = 32` (preferring `head_dim % 16 == 0`).
 pub fn default_area_heads(channels: usize) -> usize {
-    let desired = (channels / 32).max(1).min(channels.max(1));
-    if let Some(h) =
-        (1..=desired).rev().find(|&h| channels.is_multiple_of(h) && (channels / h).is_multiple_of(16))
-    {
-        return h;
-    }
-    (1..=desired).rev().find(|&h| channels.is_multiple_of(h)).unwrap_or(1)
+    super::default_heads(channels, 32, 1)
 }
 
 /// Largest area divisor `<= max_areas` dividing `h * w` cleanly.
@@ -128,15 +122,7 @@ impl_fuse!(AreaAttentionBlock => qkv, pe, proj, ffn1, ffn2);
 
 impl Forward for AreaAttentionBlock {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, h, w) = x
-            .dims4()
-            .map_err(|_| Error::Invalid(format!("AreaAttentionBlock: expected NCHW, got {:?}", x.dims())))?;
-        if c != self.channels {
-            return Err(Error::Invalid(format!(
-                "AreaAttentionBlock: expected {0} channels, got {c}",
-                self.channels
-            )));
-        }
+        let (b, c, h, w) = super::validate_nchw_channels("AreaAttentionBlock", x, self.channels)?;
         let out_dtype = x.dtype();
         let attn_dt = active_attn_dtype(x.device(), out_dtype);
         let a = effective_areas(h, w, self.areas);
@@ -181,80 +167,51 @@ impl Forward for AreaAttentionBlock {
 #[cfg(test)]
 mod tests {
     use crate::model::blocks::Fuse;
+    use folo_core::no_grad;
     use folo_core::rng::Rng;
-    use folo_core::testing::{GradCheck, grad_check_with};
-    use folo_core::{DType, no_grad};
     use folo_nn::{Forward, Module, init};
 
     use super::*;
+    use crate::test_util::{assert_tensors_close, check_layerscale_block_identity_and_grad, f32v};
 
     #[test]
     fn area_attn_identity_shapes_fuse_and_grad_check() {
-        assert_eq!(default_area_heads(128), 4);
-        assert_eq!(default_area_heads(256), 8);
-        assert_eq!(default_area_heads(512), 16);
-        assert_eq!(effective_areas(40, 40, 4), 4);
-        assert_eq!(effective_areas(6, 6, 4), 4);
-        assert_eq!(effective_areas(5, 5, 4), 1);
-        assert_eq!(effective_areas(3, 5, 4), 3);
+        assert_eq!((default_area_heads(128), default_area_heads(256), default_area_heads(512)), (4, 8, 16));
+        assert_eq!(
+            (
+                effective_areas(40, 40, 4),
+                effective_areas(6, 6, 4),
+                effective_areas(5, 5, 4),
+                effective_areas(3, 5, 4)
+            ),
+            (4, 4, 1, 3)
+        );
 
         let mut rng = Rng::seed(11);
         let mut blk = AreaAttentionBlock::new(8, 2, 4, &mut Init::new(&mut rng)).unwrap();
         blk.eval();
-
-        // Step-0 zero-init LayerScale is exact identity across regular, rectangular, and odd shapes.
-        for (h, w) in [(4, 4), (4, 6), (5, 5), (3, 5)] {
-            let x = init::uniform([1, 8, h, w], 0.5, &mut rng);
-            let y = {
-                let _g = no_grad();
-                blk.forward(&x).unwrap()
-            };
-            assert_eq!(y.to_vec::<f32>().unwrap(), x.to_vec::<f32>().unwrap(), "{h}x{w}");
-        }
-
-        // Non-zero gamma1/gamma2: finite-difference gradient check + parameter grads (unfused) and fuse parity < 1e-4.
-        init::copy_(&blk.gamma1, &init::uniform([8], 0.3, &mut rng)).unwrap();
-        init::copy_(&blk.gamma2, &init::uniform([8], 0.3, &mut rng)).unwrap();
-        let x_g = init::uniform([1, 8, 4, 4], 0.3, &mut rng);
-        let w_g = init::uniform([1, 8, 4, 4], 0.5, &mut rng);
-        let cfg = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 13 };
-        grad_check_with(
-            |v| {
-                blk.forward(&v[0])
-                    .map_err(|e| folo_core::Error::Autograd(e.to_string()))?
-                    .mul(&w_g)?
-                    .mean_all()
-            },
-            std::slice::from_ref(&x_g),
-            &cfg,
-        )
-        .unwrap();
-        let loss = blk.forward(&x_g.clone().requires_grad_()).unwrap().mul(&w_g).unwrap().mean_all().unwrap();
-        let grads = loss.backward().unwrap();
-        for (name, p) in blk.named_parameters() {
-            let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
-            let vals = g.to_vec::<f32>().unwrap();
-            assert!(
-                vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > 1e-8),
-                "non-finite or zero grad on {name}"
-            );
-        }
+        check_layerscale_block_identity_and_grad(
+            &blk,
+            &blk.gamma1,
+            &blk.gamma2,
+            &[(4, 4), (4, 6), (5, 5), (3, 5)],
+            (4, 4),
+            13,
+            &mut rng,
+        );
 
         let x = init::uniform([1, 8, 4, 4], 0.4, &mut rng);
         let y_unfused = {
             let _g = no_grad();
-            blk.forward(&x).unwrap().to_vec::<f32>().unwrap()
+            blk.forward(&x).unwrap()
         };
         blk.fuse_().unwrap();
         let y_fused = {
             let _g = no_grad();
-            blk.forward(&x).unwrap().to_vec::<f32>().unwrap()
+            blk.forward(&x).unwrap()
         };
-        let max_diff = y_unfused.iter().zip(&y_fused).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-4, "AreaAttentionBlock fuse diff {max_diff}");
-
-        // F16 autocast stays finite.
+        assert_tensors_close(&y_fused, &y_unfused, 1e-4, "AreaAttentionBlock fuse");
         let y_amp = folo_core::with_autocast(true, || blk.forward(&x)).unwrap();
-        assert!(y_amp.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+        assert!(f32v(&y_amp).iter().all(|v| v.is_finite()));
     }
 }

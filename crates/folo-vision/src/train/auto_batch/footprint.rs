@@ -72,6 +72,14 @@ pub(super) fn model_config_for(arch: &str, nc: usize, head: HeadMode) -> Result<
     Ok(mc)
 }
 
+fn optimizer_state_bytes(kind: OptimKind, params: u64, conv_weights: u64) -> u64 {
+    match kind {
+        OptimKind::Sgd => mul(params, 4),
+        OptimKind::MuSgd => mul(add(params, conv_weights), 4),
+        OptimKind::AdamW => mul(params, 8),
+    }
+}
+
 /// Analytically estimate GPU memory footprint without allocating tensors.
 pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootprint> {
     Ok(estimate_footprint_details(req)?.fp)
@@ -86,11 +94,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let imgsz = req.imgsz as usize;
     let mut st = analyze_model(&mconf, imgsz, req.amp, true)?;
     let (params_b, buffers_b) = (mul(st.params, 4), mul(st.bn_buffers, 4));
-    let opt_b = match req.optimizer {
-        OptimKind::Sgd => params_b,
-        OptimKind::MuSgd => mul(add(st.params, st.conv_weight_params), 4),
-        OptimKind::AdamW => mul(params_b, 2),
-    };
+    let opt_b = optimizer_state_bytes(req.optimizer, st.params, st.conv_weight_params);
     let mut fixed = add(add(mul(params_b, 2), opt_b), buffers_b);
     if req.ema {
         fixed = add(fixed, add(params_b, buffers_b));
@@ -116,11 +120,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             (mul3(mul(4, v2_cfg.reg_max as u64), anchors, 4), mul3(v2_cfg.num_classes as u64, anchors, 4));
         let loss_work = add(mul(add(box_b, cls_b), 3), mul(anchors, 32));
         let (aux_p_b, aux_buf_b) = (mul(aux_st.params, 4), mul(aux_st.bn_buffers, 4));
-        let aux_opt_b = match req.optimizer {
-            OptimKind::Sgd => aux_p_b,
-            OptimKind::MuSgd => mul(add(aux_st.params, aux_st.conv_weight_params), 4),
-            OptimKind::AdamW => mul(aux_p_b, 2),
-        };
+        let aux_opt_b = optimizer_state_bytes(req.optimizer, aux_st.params, aux_st.conv_weight_params);
         fixed = add(fixed, add(add(mul(aux_p_b, 2), aux_opt_b), aux_buf_b));
         per_sample = add(per_sample, add(aux_st.per_sample_bytes, loss_work));
         max_single = max_single.max(aux_st.max_single_tensor).max(box_b).max(cls_b);
@@ -173,13 +173,8 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
                 max_single = max_single.max(mul(elems_t, 4));
             }
             let ad_params = add(ad_w, ad_b);
-            let ad_params_b = mul(ad_params, 4);
-            let ad_opt_b = match req.optimizer {
-                OptimKind::Sgd => ad_params_b,
-                OptimKind::MuSgd => mul(add(ad_params, ad_w), 4),
-                OptimKind::AdamW => mul(ad_params_b, 2),
-            };
-            fixed = add(fixed, add(mul(ad_params_b, 2), ad_opt_b));
+            let ad_opt_b = optimizer_state_bytes(req.optimizer, ad_params, ad_w);
+            fixed = add(fixed, add(mul(ad_params, 8), ad_opt_b));
             max_fixed = max_fixed.max(mul(ad_max_w, 4));
         }
     }
@@ -192,13 +187,8 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         let w = mul(cs as u64, c_vfm as u64);
         let b = c_vfm as u64;
         let ad_params = add(w, b);
-        let ad_params_b = mul(ad_params, 4);
-        let ad_opt_b = match req.optimizer {
-            OptimKind::Sgd => ad_params_b,
-            OptimKind::MuSgd => mul(add(ad_params, w), 4),
-            OptimKind::AdamW => mul(ad_params_b, 2),
-        };
-        fixed = add(fixed, add(mul(ad_params_b, 2), ad_opt_b));
+        let ad_opt_b = optimizer_state_bytes(req.optimizer, ad_params, w);
+        fixed = add(fixed, add(mul(ad_params, 8), ad_opt_b));
         max_fixed = max_fixed.max(mul(w.max(b), 4));
         st.push_conv(cs, c_vfm, 1, 1, h);
 

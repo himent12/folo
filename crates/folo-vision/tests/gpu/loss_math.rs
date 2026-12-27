@@ -292,26 +292,15 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
                 );
             }
             "subnorm_jac" => assert!(r.g_box_cpu[0].abs() > 0.01 && r.g_box_gpu[0].abs() > 0.01),
-            "dom_bin_r4" => {
+            "dom_bin_r4" | "sym_r5" => {
+                let (stride, hi, thr) = if tag == "dom_bin_r4" { (4, 1, 0.04) } else { (5, 2, 0.01) };
                 for s in 0..4 {
-                    let (c0, c1, u0, u1) = (
-                        r.g_box_cpu[s * 4],
-                        r.g_box_cpu[s * 4 + 1],
-                        r.g_box_gpu[s * 4],
-                        r.g_box_gpu[s * 4 + 1],
+                    assert!(
+                        r.g_box_cpu[s * stride] > thr
+                            && r.g_box_cpu[s * stride + hi] < -thr
+                            && r.g_box_gpu[s * stride] > thr
+                            && r.g_box_gpu[s * stride + hi] < -thr
                     );
-                    assert!(c0 > 0.04 && c1 < -0.04 && u0 > 0.04 && u1 < -0.04);
-                }
-            }
-            "sym_r5" => {
-                for s in 0..4 {
-                    let (c0, c2, u0, u2) = (
-                        r.g_box_cpu[s * 5],
-                        r.g_box_cpu[s * 5 + 2],
-                        r.g_box_gpu[s * 5],
-                        r.g_box_gpu[s * 5 + 2],
-                    );
-                    assert!(c0 > 0.01 && c2 < -0.01 && u0 > 0.01 && u2 < -0.01);
                 }
             }
             _ => {}

@@ -106,16 +106,7 @@ impl ScoreRule {
     /// Whether this rule uses exclusive NMS suppressor ownership and centered logit-space calibration.
     #[inline]
     pub fn is_calibrated(self) -> bool {
-        matches!(
-            self,
-            ScoreRule::Elc
-                | ScoreRule::DflConsensus
-                | ScoreRule::DflRepulse
-                | ScoreRule::DflCgr
-                | ScoreRule::DflCgrDiou
-                | ScoreRule::DflLoop
-                | ScoreRule::DflRank
-        )
+        !matches!(self, ScoreRule::None | ScoreRule::Consensus)
     }
 
     /// Whether this rule uses per-anchor scale-free DFL bin precisions.
@@ -181,8 +172,9 @@ fn diou_pos(b: &Xyxy, ba: f32, c: &Xyxy) -> f64 {
     (o - penalty).max(0.0)
 }
 
+/// Evaluate the sigmoid without exponentiating a large positive argument.
 #[inline]
-fn branch_safe_sigmoid(z: f64) -> f64 {
+pub(crate) fn branch_safe_sigmoid(z: f64) -> f64 {
     if z >= 0.0 {
         1.0 / (1.0 + (-z).exp())
     } else {
@@ -366,9 +358,9 @@ macro_rules! def_repulse_scores {
                 entropy: Option<&dyn Fn(usize) -> f32>,
                 stride: Option<&dyn Fn(usize) -> f32>,
             ) -> Vec<f32> {
-                dfl_repulse_scores_impl(
-                    (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride),
-                    ScoreRule::$rule,
+                dfl_repulse_scores_with(
+                    kept, boxes, repulse_boxes, scores, classes, owner, nms_iou,
+                    entropy, stride, ScoreRule::$rule, None, None::<fn(usize) -> f32>,
                 )
             }
         )*
@@ -390,38 +382,6 @@ def_repulse_scores! {
     /// Refine the frozen feedback scores with DFL, localization and scene evidence.
     /// With no entropy or stride metadata this returns [`dfl_loop_scores`] unchanged.
     pub fn dfl_rank_scores => DflRank;
-}
-
-type RepulseArgs<'a> = (
-    &'a [usize],
-    &'a [Xyxy],
-    &'a [Xyxy],
-    &'a [f32],
-    &'a [u32],
-    Option<&'a [u32]>,
-    f32,
-    Option<&'a dyn Fn(usize) -> f32>,
-    Option<&'a dyn Fn(usize) -> f32>,
-);
-
-fn dfl_repulse_scores_impl(
-    (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride): RepulseArgs<'_>,
-    rule: ScoreRule,
-) -> Vec<f32> {
-    dfl_repulse_scores_with(
-        kept,
-        boxes,
-        repulse_boxes,
-        scores,
-        classes,
-        owner,
-        nms_iou,
-        entropy,
-        stride,
-        rule,
-        None,
-        None::<fn(usize) -> f32>,
-    )
 }
 
 /// Accumulate DFL-Repulse/Loop prior logit `z[kp]` (in exact `f64` order) and, when `rank_stats` is `Some`,
@@ -976,14 +936,13 @@ pub fn fuse_boxes(
                 }
             }
             let old = b.to_array();
-            let e = |i: usize| {
+            Xyxy::from_array(std::array::from_fn(|i| {
                 if sum[i] > 0.0 && sum[i].is_finite() && acc[i].is_finite() {
                     (acc[i] / sum[i]) as f32
                 } else {
                     old[i]
                 }
-            };
-            Xyxy::new(e(0), e(1), e(2), e(3))
+            }))
         })
         .collect()
 }

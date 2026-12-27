@@ -68,6 +68,12 @@ pub struct ValConfig {
     pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
 }
 
+macro_rules! val_builders {
+    ($($(#[$meta:meta])* pub fn $name:ident($arg:ident: $ty:ty) => $body:expr;)*) => {
+        $($(#[$meta])* pub fn $name(mut self, $arg: $ty) -> Self { $body(&mut self, $arg); self })*
+    };
+}
+
 impl ValConfig {
     /// MODEL.md §8.7 at `imgsz` with `batch` images per forward pass and 16 samples.
     pub fn new(imgsz: u32, batch: usize) -> Self {
@@ -88,46 +94,21 @@ impl ValConfig {
         }
     }
 
-    /// Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `[0, 1)`.
-    pub fn with_iou_alpha(mut self, iou_alpha: f32) -> Self {
-        self.iou_alpha = iou_alpha;
-        self
-    }
-
-    /// Builder setting post-rescoring localization-quality logit blend `iou_rank_blend` in `[0, 1]`.
-    pub fn with_iou_rank_blend(mut self, iou_rank_blend: f32) -> Self {
-        self.nms.iou_rank_blend = iou_rank_blend;
-        self
-    }
-
-    /// Builder attaching a runtime DFL-Rank readout table ([`crate::fusion::LoadedRankTable`]).
-    pub fn with_rank_table(mut self, rank_table: Arc<crate::fusion::LoadedRankTable>) -> Self {
-        self.nms.rank_table = Some(rank_table);
-        self
-    }
-
-    /// Builder setting the optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
-    pub fn with_edge_max_area_frac(mut self, edge_max_area_frac: f32) -> Self {
-        self.edge_max_area_frac = Some(edge_max_area_frac);
-        self
-    }
-
-    /// Builder attaching a runtime Box-Edges coefficient table ([`crate::edges::LoadedEdgeTable`]).
-    pub fn with_edge_table(mut self, edge_table: Arc<crate::edges::LoadedEdgeTable>) -> Self {
-        self.edge_table = Some(edge_table);
-        self
-    }
-
-    /// Builder setting the NMS suppression rule (`self.nms.nms_kind`).
-    pub fn with_nms_kind(mut self, nms_kind: crate::nms::NmsKind) -> Self {
-        self.nms.nms_kind = nms_kind;
-        self
-    }
-
-    /// Builder enabling or disabling opt-in horizontal-flip Test-Time Augmentation (`self.tta_hflip`).
-    pub fn with_tta_hflip(mut self, tta_hflip: bool) -> Self {
-        self.tta_hflip = tta_hflip;
-        self
+    val_builders! {
+        /// Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `[0, 1)`.
+        pub fn with_iou_alpha(v: f32) => |s: &mut Self, v| s.iou_alpha = v;
+        /// Builder setting post-rescoring localization-quality logit blend `iou_rank_blend` in `[0, 1]`.
+        pub fn with_iou_rank_blend(v: f32) => |s: &mut Self, v| s.nms.iou_rank_blend = v;
+        /// Builder attaching a runtime DFL-Rank readout table ([`crate::fusion::LoadedRankTable`]).
+        pub fn with_rank_table(v: Arc<crate::fusion::LoadedRankTable>) => |s: &mut Self, v| s.nms.rank_table = Some(v);
+        /// Builder setting the optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
+        pub fn with_edge_max_area_frac(v: f32) => |s: &mut Self, v| s.edge_max_area_frac = Some(v);
+        /// Builder attaching a runtime Box-Edges coefficient table ([`crate::edges::LoadedEdgeTable`]).
+        pub fn with_edge_table(v: Arc<crate::edges::LoadedEdgeTable>) => |s: &mut Self, v| s.edge_table = Some(v);
+        /// Builder setting the NMS suppression rule (`self.nms.nms_kind`).
+        pub fn with_nms_kind(v: crate::nms::NmsKind) => |s: &mut Self, v| s.nms.nms_kind = v;
+        /// Builder enabling or disabling opt-in horizontal-flip Test-Time Augmentation (`self.tta_hflip`).
+        pub fn with_tta_hflip(v: bool) => |s: &mut Self, v| s.tta_hflip = v;
     }
 }
 
@@ -328,6 +309,17 @@ pub fn validate_paired_detector(
     validate_views(ValModel::from_detector(model), ds, cfg, Views::Multi(pair)).map(|(r, _, _)| r)
 }
 
+fn validate_sides(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    sides: [u32; 4],
+    views: ViewSet,
+) -> Result<(ValResult, usize, [usize; 3])> {
+    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
+    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
+}
+
 /// Validate the same images at four sizes, reflecting views two and four.
 /// These sizes replace `cfg.imgsz`. Each repeated read of an index must
 /// return the same source image. See [`crate::Predictor::predict_pyramid`].
@@ -337,9 +329,7 @@ pub fn validate_pyramid_detector(
     cfg: &ValConfig,
     sides: [u32; 4],
 ) -> Result<ValResult> {
-    let views = ViewSet::pyramid(sides)?;
-    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views)).map(|(r, _, _)| r)
+    validate_sides(model, ds, cfg, sides, ViewSet::pyramid(sides)?).map(|(r, _, _)| r)
 }
 
 /// Evaluate with the learned four-view confidence and edge adjustment. The
@@ -351,9 +341,7 @@ pub fn validate_refined_pyramid_detector(
     cfg: &ValConfig,
     sides: [u32; 4],
 ) -> Result<ValResult> {
-    let views = ViewSet::refined_pyramid(sides)?;
-    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views)).map(|(r, _, _)| r)
+    validate_sides(model, ds, cfg, sides, ViewSet::refined_pyramid(sides)?).map(|(r, _, _)| r)
 }
 
 /// Validate with [`crate::Predictor::predict_adaptive_pyramid`]. Returns the
@@ -365,10 +353,7 @@ pub fn validate_adaptive_pyramid_detector(
     cfg: &ValConfig,
     sides: [u32; 4],
 ) -> Result<(ValResult, usize)> {
-    let views = ViewSet::adaptive_pyramid(sides)?;
-    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
-        .map(|(r, _, used)| (r, used[2]))
+    validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pyramid(sides)?).map(|(r, _, used)| (r, used[2]))
 }
 
 /// Validate with [crate::Predictor::predict_adaptive_pair]. Counts correspond
@@ -380,10 +365,7 @@ pub fn validate_adaptive_pair_detector(
     cfg: &ValConfig,
     sides: [u32; 4],
 ) -> Result<(ValResult, [usize; 3])> {
-    let views = ViewSet::adaptive_pair(sides)?;
-    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
-        .map(|(r, _, used)| (r, used))
+    validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pair(sides)?).map(|(r, _, used)| (r, used))
 }
 
 #[cfg(test)]
@@ -538,38 +520,28 @@ fn validate_views(
                 {
                     let _g = folo_core::no_grad();
                     let decoded_ba = output.decoded_on_device()?;
-                    if cfg.iou_alpha == 0.0 {
-                        if let Some(cap) = cap
-                            && mode == HeadMode::O2m
-                            && pairs_apply(&cfg.nms)
-                            && folo_gpu::detect::supported(device)
-                        {
-                            let decoded_ca = decoded_ba.transpose(1, 2)?;
-                            let pairs = folo_gpu::detect::multi_label_candidates(
+                    let pairs_mode = cap.and_then(|c| {
+                        if cfg.iou_alpha == 0.0 {
+                            (mode == HeadMode::O2m
+                                && pairs_apply(&cfg.nms)
+                                && folo_gpu::detect::supported(device))
+                            .then_some((c, None))
+                        } else {
+                            iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, device).map(|g| (c, Some(g)))
+                        }
+                    });
+                    if let Some((cap, conf_guard)) = pairs_mode {
+                        let decoded_ca = decoded_ba.transpose(1, 2)?;
+                        let pairs = match conf_guard {
+                            Some(g) => {
+                                folo_gpu::detect::multi_label_candidates_iou(&decoded_ca, iou_raw, g, cap)?
+                            }
+                            None => folo_gpu::detect::multi_label_candidates(
                                 &decoded_ca,
                                 cfg.nms.candidate_conf(),
                                 cap,
-                            )?;
-                            let boxes = decoded_ca.narrow(1, 0, 4)?;
-                            let overflow = PairsOverflow::DeviceIou {
-                                decoded: decoded_ca,
-                                iou_raw: iou_raw.clone(),
-                                iou_alpha: 0.0,
-                            };
-                            Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a }
-                        } else {
-                            Outputs::DeviceIou { decoded: decoded_ba, iou_raw: iou_raw.clone(), anchors: a }
-                        }
-                    } else if let Some(cap) = cap
-                        && let Some(conf_guard) = iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, device)
-                    {
-                        let decoded_ca = decoded_ba.transpose(1, 2)?;
-                        let pairs = folo_gpu::detect::multi_label_candidates_iou(
-                            &decoded_ca,
-                            iou_raw,
-                            conf_guard,
-                            cap,
-                        )?;
+                            )?,
+                        };
                         let boxes = decoded_ca.narrow(1, 0, 4)?;
                         let overflow = PairsOverflow::DeviceIou {
                             decoded: decoded_ca,
@@ -622,48 +594,25 @@ fn validate_views(
                 }
                 if !selection.iter().any(|&keep| keep) {
                     let canvas_w = batch.shape[3];
-                    if hflip {
-                        let meta_flip = batch.meta.clone();
-                        if tx
-                            .send(Decoded {
-                                images: Outputs::Host(Vec::new()),
-                                edge_pixels: None,
-                                aux: DflAuxOutputs::Host(DflAux::default()),
-                                nc,
-                                mode: head,
-                                truths,
-                                meta: batch.meta,
-                                mirrored_width: None,
-                            })
-                            .is_err()
-                        {
-                            return Ok(false);
-                        }
-                        return Ok(tx
-                            .send(Decoded {
-                                images: Outputs::Host(Vec::new()),
-                                edge_pixels: None,
-                                aux: DflAuxOutputs::Host(DflAux::default()),
-                                nc,
-                                mode: head,
-                                truths: Vec::new(),
-                                meta: meta_flip,
-                                mirrored_width: Some(canvas_w),
-                            })
-                            .is_ok());
-                    }
-                    return Ok(tx
-                        .send(Decoded {
+                    let send_empty = |truths, meta, mirrored_width| {
+                        tx.send(Decoded {
                             images: Outputs::Host(Vec::new()),
                             edge_pixels: None,
                             aux: DflAuxOutputs::Host(DflAux::default()),
                             nc,
                             mode: head,
                             truths,
-                            meta: batch.meta,
-                            mirrored_width: reflection.map(|_| canvas_w),
+                            meta,
+                            mirrored_width,
                         })
-                        .is_ok());
+                        .is_ok()
+                    };
+                    if hflip {
+                        let meta_flip = batch.meta.clone();
+                        return Ok(send_empty(truths, batch.meta, None)
+                            && send_empty(Vec::new(), meta_flip, Some(canvas_w)));
+                    }
+                    return Ok(send_empty(truths, batch.meta, reflection.map(|_| canvas_w)));
                 }
                 debug_assert!(staged.is_none());
                 paired::select_pixels(&mut batch, selection)?;

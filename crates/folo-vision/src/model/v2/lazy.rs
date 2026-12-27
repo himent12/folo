@@ -3,7 +3,7 @@
 //! from each level's class map, and the fused `BoxBranchV2` (`2 × WS-QARepConv3x3` + `1×1 out`) runs only at
 //! surviving candidate sites via [`Tensor::conv2d_act_at_tiles`] / [`Tensor::conv2d_act_at`].
 
-use folo_core::{DType, Device, Tensor, no_grad, with_no_grad};
+use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_nn::{Error, Forward, Module, Result};
 use rayon::prelude::*;
 
@@ -17,7 +17,7 @@ use crate::model::lazy::{
     build_sparse_sites_and_field, extract_cls_candidates, predict_candidates_cpu_levels, run_box_branch_at,
 };
 use crate::model::predict::{DflWants, Found, dfl_box};
-use crate::nms::{Candidate, Detection, NmsConfig, class_allowed};
+use crate::nms::{Candidate, NmsConfig, class_allowed};
 
 #[derive(Clone, Copy)]
 struct SiteEvalCfg<'a> {
@@ -98,52 +98,8 @@ impl FoloV2Model {
             && (!device.is_cpu() || self.dtype() == DType::F32)
     }
 
-    /// Candidate-first prediction of `[B, in_channels, H, W]` with [`FoloV2Model::head_mode`]: matches the
-    /// dense [`super::HeadOutputV2::detections`] path (with [`DEFAULT_IOU_FUSION_ALPHA`] when `iou_head` is
-    /// enabled) on both CPU and GPU while skipping `BoxBranchV2` (and `iou_out`) on non-candidate anchors.
-    pub fn predict_candidates(&self, x: &Tensor, nms: &NmsConfig) -> Result<Vec<ImageCandidates>> {
-        if !self.candidates_first_applies(x.device(), nms) {
-            return Err(Error::Invalid(
-                "FoloV2Model::predict_candidates needs a fused eval-mode model (CPU F32 or GPU), single-label"
-                    .into(),
-            ));
-        }
-        if !x.device().is_cpu() {
-            return self.predict_candidates_gpu(x, nms);
-        }
-        folo_core::cpu::in_pool(|| {
-            let _g = no_grad();
-            let _ = self.check_input(x)?;
-            let feats = self.forward_features(x)?;
-            self.predict_candidates_from_features(feats, x.dims()[0], nms)
-        })
-    }
-
-    /// Candidate-first prediction reading a pre-packed `[b, h, w]` `u32` `[R, G, B, 0]` canvas straight into the
-    /// int8 `u8` stem using an already-validated [`crate::model::quant::Int8Plan`].
-    pub(crate) fn predict_candidates_rgb0_u8_with_plan(
-        &self,
-        plan: &crate::model::quant::Int8Plan,
-        rgb0: &[u32],
-        b: usize,
-        h: usize,
-        w: usize,
-        nms: &NmsConfig,
-    ) -> Result<Vec<ImageCandidates>> {
-        if !self.candidates_first_applies(Device::Cpu, nms) {
-            return Err(Error::Invalid(
-                "FoloV2Model::predict_candidates needs a fused CPU F32 eval-mode model, single-label".into(),
-            ));
-        }
-        folo_core::cpu::in_pool(|| {
-            let _g = no_grad();
-            self.check_hw(b, h, w)?;
-            let feats = crate::model::quant::exec::features_v2_rgb0_u8(self, plan, rgb0, b, h, w)?;
-            self.predict_candidates_from_features(feats, b, nms)
-        })
-    }
-
-    fn predict_candidates_from_features(
+    /// Select and decode candidates from the three feature pyramid levels.
+    pub(super) fn predict_candidates_from_features(
         &self,
         feats: [Tensor; 3],
         b: usize,
@@ -265,7 +221,8 @@ impl FoloV2Model {
         // When `has_iou`, `extract_cls_candidates` already applied the class-agnostic minimum bound;
         // defer class allowlists and per-class thresholds until `SiteEvalCfg::fuse_and_filter` resolves
         // any fused-score ties.
-        let filter_level = |mut per_img: Vec<Vec<Found>>| -> Vec<Vec<Found>> {
+        let extract_and_filter = |cls: &Tensor, l: usize| -> Result<Vec<Vec<Found>>> {
+            let mut per_img = extract_cls_candidates(cls, b, hw[l], self.head.num_classes, pre_conf)?;
             if !has_iou {
                 if cfg.mode == HeadMode::O2m {
                     for v in &mut per_img {
@@ -279,7 +236,7 @@ impl FoloV2Model {
                     }
                 }
             }
-            per_img
+            Ok(per_img)
         };
 
         let want_cls_ctx = fdr.cls_proj.is_some();
@@ -288,19 +245,9 @@ impl FoloV2Model {
                 .into_par_iter()
                 .map(|l| {
                     with_no_grad(|| {
-                        let (cls, feat_cls) = if want_cls_ctx {
-                            let (c, fc) = self.head.forward_cls_level_with_feat(l, &feats[l], true)?;
-                            (c, Some(fc))
-                        } else {
-                            (self.head.forward_cls_level(l, &feats[l], true)?, None)
-                        };
-                        let per_img = filter_level(extract_cls_candidates(
-                            &cls,
-                            b,
-                            hw[l],
-                            self.head.num_classes,
-                            pre_conf,
-                        )?);
+                        let (cls, feat_cls) =
+                            self.head.forward_cls_level_opt_feat(l, &feats[l], true, want_cls_ctx)?;
+                        let per_img = extract_and_filter(&cls, l)?;
                         Ok::<_, Error>((cls, feat_cls, per_img))
                     })
                 })
@@ -350,13 +297,7 @@ impl FoloV2Model {
                         .into_par_iter()
                         .map(|l| {
                             with_no_grad(|| {
-                                if want_cls_ctx {
-                                    let (c, fc) =
-                                        self.head.levels[l].cls_branch.forward_with_feat(&feats[l])?;
-                                    Ok((c, Some(fc)))
-                                } else {
-                                    Ok((self.head.levels[l].cls_branch.forward(&feats[l])?, None))
-                                }
+                                self.head.forward_cls_level_opt_feat(l, &feats[l], false, want_cls_ctx)
                             })
                         })
                         .collect::<Result<Vec<_>>>()
@@ -367,18 +308,11 @@ impl FoloV2Model {
                 .into_par_iter()
                 .map(|l| {
                     with_no_grad(|| {
-                        let (bx0, feat_box) = &box_res[l];
-                        let (cx0, feat_cls) = &cls_res[l];
+                        let ((bx0, feat_box), (cx0, feat_cls)) = (&box_res[l], &cls_res[l]);
                         let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
                         let h = fdr.step_hidden_with_cls(0, feat_box, bx0, cls_ctx.as_ref())?;
                         let cx1 = LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, cx0)?;
-                        let need = filter_level(extract_cls_candidates(
-                            &cx1,
-                            b,
-                            hw[l],
-                            self.head.num_classes,
-                            pre_conf,
-                        )?);
+                        let need = extract_and_filter(&cx1, l)?;
                         if need.iter().all(Vec::is_empty) {
                             return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);
                         }
@@ -693,19 +627,6 @@ impl FoloV2Model {
             })
         })???)
     }
-
-    /// Post-process one image's candidates from [`FoloV2Model::predict_candidates`] with [`FoloV2Model::head_mode`].
-    pub fn finish_candidates(&self, c: &ImageCandidates, nms: &NmsConfig) -> Vec<Detection> {
-        c.finish(self.head_mode, nms)
-    }
-
-    pub(super) fn dfl_wants(&self, nms: &NmsConfig) -> DflWants {
-        DflWants::for_mode(self.head_mode, nms)
-    }
-
-    pub(super) fn wants_strides(&self, nms: &NmsConfig) -> bool {
-        DflWants::wants_strides(self.head_mode, nms)
-    }
 }
 
 #[cfg(test)]
@@ -721,49 +642,11 @@ mod tests {
     use super::super::{FoloV2Model, HeadMode};
     use crate::fusion::{BoxFusion, ScoreRule};
     use crate::nms::{Detection, NmsConfig};
+    use crate::test_util::{assert_det_bits_eq, det_bits, hardware_gpu, make_v2_test_model, run_lazy_v2};
 
     fn make_iou_v2(mode: HeadMode, seed: u64) -> FoloV2Model {
-        let mut rng = Rng::seed(seed);
-        let mut m = FoloV2Model::with_rng(
-            FoloV2Config::new("n", 5).unwrap().with_head(mode).with_iou_head(true),
-            &mut rng,
-        )
-        .unwrap();
-        {
-            let _g = no_grad();
-            for t in m.named_tensors() {
-                let n = t.tensor.numel();
-                let v = if t.name.ends_with("running_mean") {
-                    Some(Tensor::rand_uniform([n], -0.2, 0.2, &mut rng))
-                } else if t.name.ends_with("running_var") {
-                    Some(Tensor::rand_uniform([n], 0.5, 1.5, &mut rng))
-                } else if t.name.contains("pad_p") && t.name.ends_with(".weight") {
-                    Some(Tensor::rand_uniform(t.tensor.shape().clone(), -0.15, 0.15, &mut rng))
-                } else if (t.name.contains("head.cls.") || t.name.contains("head.o2o."))
-                    && t.name.ends_with(".out.bias")
-                {
-                    Some(t.tensor.zeros_like().unwrap().add_scalar(-1.2).unwrap())
-                } else if t.name.ends_with(".iou_out.bias") {
-                    Some(t.tensor.zeros_like().unwrap().add_scalar(0.8).unwrap())
-                } else {
-                    None
-                };
-                if let Some(src) = v {
-                    t.tensor.copy_from(&src).unwrap();
-                }
-            }
-        }
-        m.eval();
-        m.fuse().unwrap();
-        m
-    }
-
-    fn det_bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> {
-        d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect()
-    }
-
-    fn run_lazy(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig) -> Vec<Vec<Detection>> {
-        m.predict_candidates(x, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect()
+        let cfg = FoloV2Config::new("n", 5).unwrap().with_head(mode).with_iou_head(true);
+        make_v2_test_model(cfg, seed, -1.2, Some(0.8), false)
     }
 
     #[test]
@@ -798,18 +681,14 @@ mod tests {
             for (ci, nms) in configs.iter().enumerate() {
                 let _g = no_grad();
                 let dense = m.forward(&x_cpu).unwrap().detections(nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-                let lazy = run_lazy(&m, &x_cpu, nms);
+                let lazy = run_lazy_v2(&m, &x_cpu, nms);
                 assert_eq!(dense.len(), lazy.len());
                 for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
-                    assert_eq!(det_bits(l), det_bits(d), "cpu {mode:?} cfg={ci} img={bi}");
+                    assert_det_bits_eq(l, d, &format!("cpu {mode:?} cfg={ci} img={bi}"));
                 }
             }
         }
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if ctx.summary().device_type == "Cpu" {
-            return;
-        }
-        let Ok(dev) = folo_gpu::init() else { return };
+        let Some((dev, ctx)) = hardware_gpu() else { return };
         let x_gpu = x_cpu.to_device(dev).unwrap();
         for mode in [HeadMode::O2m, HeadMode::O2o] {
             let mut m = make_iou_v2(mode, 820 + (mode == HeadMode::O2o) as u64);
@@ -820,7 +699,7 @@ mod tests {
                 let nms = NmsConfig { iou: 1.0, max_det: 1000, ..base_nms.clone() };
                 let _g = no_grad();
                 let dense = m.forward(&x_gpu).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-                let lazy = run_lazy(&m, &x_gpu, &nms);
+                let lazy = run_lazy_v2(&m, &x_gpu, &nms);
                 for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
                     assert_eq!(l.len(), d.len(), "gpu len {mode:?} cfg={ci} img={bi}");
                     let mut used = vec![false; d.len()];
@@ -852,9 +731,9 @@ mod tests {
                 }
             }
             let (nms, before) = (&configs[0], m.plan_replays());
-            let first = run_lazy(&m, &x_gpu, nms);
+            let first = run_lazy_v2(&m, &x_gpu, nms);
             for _ in 0..3 {
-                let next = run_lazy(&m, &x_gpu, nms);
+                let next = run_lazy_v2(&m, &x_gpu, nms);
                 assert!(first.iter().zip(&next).all(|(a, b)| det_bits(a) == det_bits(b)));
             }
             assert!(m.plan_replays() - before >= 2, "{:?}", m.plan_refusal());
@@ -867,7 +746,7 @@ mod tests {
             let nms = NmsConfig { iou: 1.0, max_det: 1000, ..configs[0].clone() };
             let _g = no_grad();
             let dense = m16.forward(&x16).unwrap().detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-            let lazy = run_lazy(&m16, &x16, &nms);
+            let lazy = run_lazy_v2(&m16, &x16, &nms);
             for (d, l) in dense.iter().zip(&lazy) {
                 assert!(
                     l.len() == d.len()

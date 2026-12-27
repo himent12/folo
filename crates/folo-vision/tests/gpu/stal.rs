@@ -14,7 +14,8 @@ use folo_vision::model::v2::iou_quality_loss as iou_quality_loss_host;
 use crate::common::gpu::{close_slice, f32s, on_dev};
 use crate::gpu;
 use crate::loss::{
-    MATH_OPTS, assert_same_assignment, check_parity, gpu_loss_settings, single_anchor, single_gt,
+    MATH_OPTS, assert_same_assignment, check_parity, gpu_gts_boxes, gpu_loss_settings, single_anchor,
+    single_gt, to_gpu_gts,
 };
 
 #[track_caller]
@@ -158,13 +159,8 @@ fn gpu_stal_assign_and_loss_parity_across_scales_o2m_o2o_and_aux_losses() {
     let host_iou = iou_quality_loss_host(&iou_h, &bx, &anchors, &host_asg, r, 0.5).unwrap();
     let host_golsd = go_lsd_loss_for_assignment(&early_h, &bx, &host_asg, r, 2.0, 0.5).unwrap();
 
-    let raw_boxes: Vec<Vec<[f32; 4]>> =
-        tgts.iter().map(|t| t.boxes.iter().copied().map(Xyxy::to_array).collect()).collect();
-    let gts_gpu: Vec<_> = raw_boxes
-        .iter()
-        .zip(&tgts)
-        .map(|(boxes, t)| folo_gpu::detect::ImageGt { boxes, labels: &t.labels, weights: None })
-        .collect();
+    let raw_boxes = gpu_gts_boxes(&tgts);
+    let gts_gpu = to_gpu_gts(&raw_boxes, &tgts);
     let at = folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides };
     let mut ls = gpu_loss_settings(&aux_cfg, folo_gpu::detect::ClsLossKind::Bce);
     ls.box_loss = folo_gpu::detect::BoxLossKind::Rpiou;

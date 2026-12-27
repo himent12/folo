@@ -140,28 +140,22 @@ fn recommend_profile_selects_highest_feasible_distinct_tier_and_honors_override(
         assert_eq!((r.recommended, r.meets_budget), (expected, Some(false)), "{values:?}");
     }
 
-    // Sub-0.05 ms budget serialization and reason text must preserve median precision without contradicting `meets_budget: false`.
-    let sub_ms = timings([0.010031, 0.010040, 0.010050], 1);
-    let r = recommend_profile(meta(), &resolved, &sub_ms, Some(0.01002), None).unwrap();
-    assert_eq!(r.meets_budget, Some(false));
-    assert!(
-        r.reason.contains("0.010031 ms") && r.reason.contains("0.01002 ms") && !r.reason.contains("0.01 ms"),
-        "{}",
-        r.reason
-    );
-    let wire = serde_json::to_value(&r).unwrap();
-    assert!(wire["presets"][0]["median_ms"].as_f64().unwrap() > 0.01002, "{wire}");
-
-    // Near-integer budgets (`0.9999999999999` vs `1.0`) and half-to-even ties (`1.125` vs `1.12`) must never contradict.
-    let near_one = timings([1.0, 2.0, 3.0], 1);
-    let r = recommend_profile(meta(), &resolved, &near_one, Some(0.9999999999999), None).unwrap();
-    assert_eq!(r.meets_budget, Some(false));
-    assert!(r.reason.contains("0.9999999999999 ms budget"), "{}", r.reason);
-
-    let half_tie = timings([1.125, 2.0, 3.0], 1);
-    let r = recommend_profile(meta(), &resolved, &half_tie, Some(1.12), None).unwrap();
-    assert_eq!(r.meets_budget, Some(false));
-    assert!(r.reason.contains("1.125 ms") && r.reason.contains("1.12 ms budget"), "{}", r.reason);
+    for (vals, budget, want_substrs, forbid) in [
+        ([0.010031, 0.010040, 0.010050], 0.01002, &["0.010031 ms", "0.01002 ms"][..], Some("0.01 ms")),
+        ([1.0, 2.0, 3.0], 0.9999999999999, &["0.9999999999999 ms budget"], None),
+        ([1.125, 2.0, 3.0], 1.12, &["1.125 ms", "1.12 ms budget"], None),
+    ] {
+        let r = recommend_profile(meta(), &resolved, &timings(vals, 1), Some(budget), None).unwrap();
+        assert_eq!(r.meets_budget, Some(false));
+        for s in want_substrs {
+            assert!(r.reason.contains(s), "{vals:?}: {}", r.reason);
+        }
+        if let Some(ban) = forbid {
+            assert!(!r.reason.contains(ban), "{vals:?}: {}", r.reason);
+            let wire = serde_json::to_value(&r).unwrap();
+            assert!(wire["presets"][0]["median_ms"].as_f64().unwrap() > budget, "{wire}");
+        }
+    }
 
     // Reject missing, NaN, Inf, negative, out-of-order samples, `resolved.preset == None`,
     // mismatched `resolved.task != meta.task`, Unknown task, and guard NaN quantile in `percentile`.
@@ -201,71 +195,59 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     let probe = synthetic_probe_image(64, 48);
     assert_eq!((probe.width, probe.height, probe.data.len()), (64, 48, 64 * 48 * 3));
 
-    let cfg = ProfileConfig {
-        budget_ms: Some(10_000.0),
+    let small_cfg = |task, repeats, budget_ms, head| ProfileConfig {
+        task,
+        budget_ms,
         warmup: Some(1),
-        repeats: Some(2),
-        overrides: PresetOverrides { imgsz: Some(64), ..Default::default() },
+        repeats: Some(repeats),
+        overrides: PresetOverrides { imgsz: Some(64), head, ..Default::default() },
         ..Default::default()
     };
     let images = Some(std::slice::from_ref(&probe));
-    let report = profile_predictor(&mut predictor, images, &cfg).unwrap();
-    assert_eq!(report.presets.len(), 3);
-    assert_eq!(report.probe_source, "image");
-    assert_eq!((report.warmup, report.repeats), (1, 2));
-    assert_eq!(report.meets_budget, Some(true));
-    assert_eq!(report.recommended, InferencePreset::Accurate);
+    let report = profile_predictor(
+        &mut predictor,
+        images,
+        &small_cfg(InferenceTask::Predict, 2, Some(10_000.0), None),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report.presets.len(),
+            report.probe_source.as_str(),
+            report.warmup,
+            report.repeats,
+            report.meets_budget,
+            report.recommended
+        ),
+        (3, "image", 1, 2, Some(true), InferencePreset::Accurate)
+    );
     assert!(
         report.presets.iter().all(|e| e.median_ms > 0.0 && e.p90_ms >= e.median_ms && e.max_ms >= e.min_ms)
     );
+    assert_eq!((predictor.config(), predictor.conf_inclusive()), (&initial_cfg, true));
 
-    // Predictor state must be restored exactly (including `head: None` and `conf_inclusive: true`).
-    assert_eq!(predictor.config(), &initial_cfg);
-    assert!(predictor.conf_inclusive());
-
-    // Also verify default synthetic probe on a FOLO v2 o2o model.
     let v2 = fused_v2(FoloV2Config::new("n", 2).unwrap().with_head(HeadMode::O2o), 13, None);
     let mut pred_v2 = Predictor::new_v2(v2, PredictConfig { imgsz: 64, ..Default::default() }).unwrap();
-    let v2_report = profile_predictor(
-        &mut pred_v2,
-        None,
-        &ProfileConfig {
-            warmup: Some(1),
-            repeats: Some(2),
-            overrides: PresetOverrides { imgsz: Some(64), ..Default::default() },
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let v2_report =
+        profile_predictor(&mut pred_v2, None, &small_cfg(InferenceTask::Predict, 2, None, None)).unwrap();
     assert_eq!(
         (v2_report.probe_source.as_str(), v2_report.recommended),
         ("synthetic", InferencePreset::Balanced)
     );
     assert!(v2_report.presets.iter().all(|e| e.effective.head == "o2o" && !e.effective.refine_edges));
-    assert_eq!(v2_report.presets[0].median_ms.to_bits(), v2_report.presets[1].median_ms.to_bits());
-    assert_eq!(v2_report.presets[1].median_ms.to_bits(), v2_report.presets[2].median_ms.to_bits());
+    assert_eq!(
+        (v2_report.presets[0].median_ms.to_bits(), v2_report.presets[1].median_ms.to_bits()),
+        (v2_report.presets[1].median_ms.to_bits(), v2_report.presets[2].median_ms.to_bits())
+    );
 
-    // Also verify task = Val profiling applies multi_label + square canvas + conf 0.001 and restores state.
-    let val_report = profile_predictor(
-        &mut predictor,
-        images,
-        &ProfileConfig {
-            task: InferenceTask::Val,
-            warmup: Some(1),
-            repeats: Some(2),
-            overrides: PresetOverrides { imgsz: Some(64), ..Default::default() },
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let val_report =
+        profile_predictor(&mut predictor, images, &small_cfg(InferenceTask::Val, 2, None, None)).unwrap();
     assert_eq!(val_report.task, InferenceTask::Val);
     assert!(val_report.presets.iter().all(|e| {
         e.effective.multi_label && !e.effective.rect && (e.effective.conf - VAL_CONF).abs() < 1e-6
     }));
-    assert_eq!(predictor.config(), &initial_cfg);
-    assert!(predictor.conf_inclusive());
+    assert_eq!((predictor.config(), predictor.conf_inclusive()), (&initial_cfg, true));
 
-    // Reject invalid profile configs and malformed probe images upfront without mutating predictor state.
     let pcc = BTreeMap::from([(0, 0.33)]);
     for p in [&mut predictor, &mut pred_v2] {
         p.set_per_class_conf(Some(pcc.clone())).unwrap();
@@ -277,15 +259,14 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     let bad_img = Image { width: 64, height: 48, data: Vec::new() };
     assert!(profile_predictor(&mut predictor, Some(&[bad_img]), &ProfileConfig::default()).is_err());
     let assert_restored = |p: &Predictor, original: &PredictConfig, head, max_nms| {
-        assert_eq!(p.config(), original);
-        assert_eq!(p.detector().head_mode(), head);
-        assert_eq!(p.max_nms(), max_nms);
-        assert_eq!(p.per_class_conf(), Some(&pcc));
+        assert_eq!(
+            (p.config(), p.detector().head_mode(), p.max_nms(), p.per_class_conf()),
+            (original, head, max_nms, Some(&pcc))
+        );
         assert!(p.conf_inclusive() && p.multi_label() && p.refine_edges() && p.detailed_timing());
     };
     assert_restored(&predictor, &initial_cfg, HeadMode::O2m, None);
 
-    // `Val` with `imgsz > 8192` passes `resolve_all_presets` but must be rejected upfront before mutating predictor.
     let huge_val = ProfileConfig {
         task: InferenceTask::Val,
         overrides: PresetOverrides { imgsz: Some(8224), ..Default::default() },
@@ -294,21 +275,14 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     assert!(profile_predictor(&mut predictor, None, &huge_val).is_err());
     assert_restored(&predictor, &initial_cfg, HeadMode::O2m, None);
 
-    // The saved config has no explicit head. Restore the actual O2o branch as well as its overrides.
     pred_v2.set_max_nms(Some(100));
     let o2o_cfg = pred_v2.config().clone();
     let check_o2o = |p: &Predictor| assert_restored(p, &o2o_cfg, HeadMode::O2o, Some(100));
-    let override_cfg = ProfileConfig {
-        warmup: Some(1),
-        repeats: Some(1),
-        overrides: PresetOverrides { imgsz: Some(64), head: Some(HeadMode::O2m), ..Default::default() },
-        ..Default::default()
-    };
+    let override_cfg = small_cfg(InferenceTask::Predict, 1, None, Some(HeadMode::O2m));
     let report = profile_predictor(&mut pred_v2, images, &override_cfg).unwrap();
     assert!(report.presets.iter().all(|e| e.effective.head == "o2m"));
     check_o2o(&pred_v2);
 
-    // Let the first O2m warmup finish before interrupting the next pass.
     let interrupt = |p: &mut Predictor, unwind: bool| {
         let mut first = true;
         profile_predictor_while(p, images, &override_cfg, || {
@@ -327,19 +301,13 @@ fn profile_predictor_runs_end_to_end_and_restores_predictor_state() {
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"profiling interrupted"));
     check_o2o(&pred_v2);
 
-    // `profile_detector` honors explicit `overrides.imgsz` even if checkpoint metadata has non-multiple-of-32 `imgsz = 650`.
     let mut bad_imgsz_det = Detector::from(fused_v1("n", 3, HeadMode::O2m, 17, false));
     bad_imgsz_det.set_imgsz(650);
     let det_rep = profile_detector(
         bad_imgsz_det,
         Precision::F32,
         Some(&[synthetic_probe_image(64, 48)]),
-        &ProfileConfig {
-            warmup: Some(1),
-            repeats: Some(1),
-            overrides: PresetOverrides { imgsz: Some(64), ..Default::default() },
-            ..Default::default()
-        },
+        &small_cfg(InferenceTask::Predict, 1, None, None),
     )
     .unwrap();
     assert!(det_rep.presets.iter().all(|e| e.effective.imgsz == 64));

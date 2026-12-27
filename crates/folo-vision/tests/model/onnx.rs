@@ -1,7 +1,7 @@
 //! ONNX export tests for independent [`DynamicAxes`] (`batch` vs `hw`) and FOLO v2-Iso ([`FoloV2Model`]).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use folo_nn::init;
@@ -24,15 +24,6 @@ const TOL_F32_RAW: (f64, f64) = (2e-4, 1e-5);
 const TOL_F32_DEC: (f64, f64) = (1e-3, 1e-5);
 const TOL_F16_RAW: (f64, f64) = (1e-1, 5e-3);
 const TOL_F16_DEC: (f64, f64) = (0.5, 5e-3);
-
-fn python() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("FOLO_ONNX_PYTHON") {
-        return Some(p.into());
-    }
-    let venv =
-        std::env::var_os("FOLO_ONNX_VENV").map_or_else(|| PathBuf::from("D:/folo-venvs/onnx"), PathBuf::from);
-    ["Scripts/python.exe", "bin/python"].iter().map(|p| venv.join(p)).find(|p| p.is_file())
-}
 
 fn required() -> bool {
     std::env::var("FOLO_ONNX_REQUIRED").is_ok_and(|v| !v.is_empty() && v != "0")
@@ -460,7 +451,7 @@ fn push_case(
 
 #[test]
 fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
-    let Some(py) = python() else {
+    let Some(py) = onnx_python() else {
         let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
         assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
         eprintln!("skipped: {why}");

@@ -1,11 +1,7 @@
 //! GPU parity and end-to-end F32/AMP tests for soft-weighted pseudo-label training (`loss.pseudo_weight_gamma`).
 
-use std::sync::Arc;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, autocast};
-use folo_data::synthetic::{SyntheticConfig, write_yolo};
-use folo_data::{ImageFormat, open};
 use folo_test_support::TestDir;
 use folo_vision::assign::TalConfig;
 use folo_vision::boxes::Xyxy;
@@ -14,10 +10,11 @@ use folo_vision::loss::{
     BoxLossKind, ClsLossKind, ImageTargets, LossConfig, assign_batch, assign_batch_device, detection_loss,
 };
 use folo_vision::model::{FoloModel, ModelConfig};
-use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
+use folo_vision::{TrainConfig, TrainOptions, Trainer};
 
 use crate::common::gpu::{f32s, gpu_train_cfg, on_dev};
-use crate::loss::{MATH_OPTS, case, check_parity, gpu_loss_settings};
+use crate::common::write_soft_yolo_dataset;
+use crate::loss::{MATH_OPTS, case, check_parity, gpu_gts_boxes, gpu_loss_settings, to_gpu_gts};
 use crate::{gpu, gpu_tc};
 
 #[test]
@@ -27,53 +24,25 @@ fn gpu_soft_weighted_tal_and_loss_parity_unweighted_fast_path_and_validation() {
     // Mix: image 0 has mixed real (1.0) + pseudo (0.35, 0.72), image 1 has unweighted None (implicit 1.0),
     // image 2 is empty (0 boxes), image 3 has zero-weight edge case (0.0) + pseudo (0.45) + real (1.0).
     let mut mixed_tgts = base_tgts.clone();
-    mixed_tgts[0].weights = Some(
-        (0..mixed_tgts[0].len())
-            .map(|j| match j % 3 {
-                0 => 1.0,
-                1 => 0.35,
-                _ => 0.72,
-            })
-            .collect(),
-    );
-    mixed_tgts[1].weights = None;
-    mixed_tgts[2].weights = None;
-    mixed_tgts[3].weights = Some(
-        (0..mixed_tgts[3].len())
-            .map(|j| match j % 3 {
-                0 => 0.0,
-                1 => 0.45,
-                _ => 1.0,
-            })
-            .collect(),
-    );
+    mixed_tgts[0].weights = Some((0..mixed_tgts[0].len()).map(|j| [1.0, 0.35, 0.72][j % 3]).collect());
+    (mixed_tgts[1].weights, mixed_tgts[2].weights) = (None, None);
+    mixed_tgts[3].weights = Some((0..mixed_tgts[3].len()).map(|j| [0.0, 0.45, 1.0][j % 3]).collect());
 
     // 1. Zero-overhead unweighted fast path: gamma=0.0 ignores Some(weights), and weights=None with gamma>0
     //    both set `has_gt_weights = false` (no extra META words) and are bit-exact to unweighted GPU loss.
     let (bd, cd) = (on_dev(&bx, dev), on_dev(&cx, dev));
     let at = folo_gpu::detect::AnchorTable { points: &anc.points, strides: &anc.strides };
-    let raw_boxes: Vec<Vec<[f32; 4]>> =
-        base_tgts.iter().map(|t| t.boxes.iter().copied().map(Xyxy::to_array).collect()).collect();
-    let gts_none: Vec<_> = raw_boxes
-        .iter()
-        .zip(&base_tgts)
-        .map(|(b, t)| folo_gpu::detect::ImageGt { boxes: b, labels: &t.labels, weights: None })
-        .collect();
+    let raw_boxes = gpu_gts_boxes(&base_tgts);
     let tal_default = gpu_loss_settings(&LossConfig::default(), folo_gpu::detect::ClsLossKind::Bce).tal;
-    let asg_none = folo_gpu::detect::assign(&bd, &cd, &at, &gts_none, 16, &tal_default).unwrap();
+    let asg_none =
+        folo_gpu::detect::assign(&bd, &cd, &at, &to_gpu_gts(&raw_boxes, &base_tgts), 16, &tal_default)
+            .unwrap();
     assert!(!asg_none.desc.has_gt_weights);
     assert_eq!(asg_none.desc.meta_words(), asg_none.desc.gt_count_offset() + asg_none.desc.b);
 
-    let gts_w: Vec<_> = raw_boxes
-        .iter()
-        .zip(&mixed_tgts)
-        .map(|(b, t)| folo_gpu::detect::ImageGt {
-            boxes: b,
-            labels: &t.labels,
-            weights: t.weights.as_deref(),
-        })
-        .collect();
-    let asg_w = folo_gpu::detect::assign(&bd, &cd, &at, &gts_w, 16, &tal_default).unwrap();
+    let asg_w =
+        folo_gpu::detect::assign(&bd, &cd, &at, &to_gpu_gts(&raw_boxes, &mixed_tgts), 16, &tal_default)
+            .unwrap();
     assert!(asg_w.desc.has_gt_weights);
     assert_eq!(asg_w.desc.meta_words(), asg_w.desc.gt_weight_offset() + asg_w.desc.b * asg_w.desc.g);
 
@@ -200,33 +169,7 @@ fn gpu_amp_soft_weighted_loss_and_trainer_smoke() {
 
     // 2. End-to-end GPU AMP Trainer run on a soft-weighted YOLO dataset (`folo2-n` + `pseudo_weight_gamma=1.0`).
     let dir = TestDir::new("gpu-amp-soft");
-    write_yolo(
-        &SyntheticConfig {
-            images: 6,
-            val_fraction: 0.34,
-            imgsz: 64,
-            seed: 93,
-            classes: vec!["circle".into(), "square".into()],
-            ..Default::default()
-        },
-        dir.path(),
-        ImageFormat::Png,
-    )
-    .unwrap();
-    let base = open(dir.path()).unwrap();
-    let mut lines = String::new();
-    for (i, e) in base.train.entries().iter().enumerate() {
-        let name = e.image.file_name().unwrap().to_str().unwrap();
-        let sc = if i % 2 == 0 { 1.0f32 } else { 0.5f32 };
-        lines.push_str(&format!(
-            "{{\"file\":\"{name}\",\"is_pseudo\":{},\"scores\":{}}}\n",
-            i % 2 != 0,
-            serde_json::to_string(&vec![sc; e.boxes.len()]).unwrap()
-        ));
-    }
-    std::fs::write(dir.join("soft_scores.jsonl"), lines).unwrap();
-    let loaded = open(dir.path()).unwrap();
-    let td = TrainData { train: Arc::new(loaded.train), val: Arc::new(loaded.val), classes: loaded.classes };
+    let (_, td, _, _) = write_soft_yolo_dataset(dir.path(), 6, 0.34, 93, 0.5);
     let mut tcfg = TrainConfig { arch: "folo2-n".into(), ..gpu_train_cfg(1, 2, 2, true) };
     tcfg.imgsz = 64;
     tcfg.loss.pseudo_weight_gamma = 1.0;

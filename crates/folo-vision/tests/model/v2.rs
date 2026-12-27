@@ -175,11 +175,7 @@ fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
     }
     m.eval();
     let x = rand_img_tensor(1, 64, 64, 12);
-    let run = |m: &FoloV2Model| {
-        let _g = no_grad();
-        (m.forward_head(&x, HeadMode::O2m).unwrap(), m.forward_head(&x, HeadMode::O2o).unwrap())
-    };
-    let (m0, o0) = run(&m);
+    let h0 = run_v2_both_heads(&m, &x);
     m.fuse().unwrap();
     m.fuse().unwrap();
     assert!(
@@ -190,15 +186,7 @@ fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
                 .iter()
                 .all(|r| r.is_fused() && r.branches.is_none() && r.bn.is_none())
     );
-    let (m1, o1) = run(&m);
-    for (tag, a, b) in [
-        ("box", &m0.box_raw, &m1.box_raw),
-        ("cls", &m0.cls_raw, &m1.cls_raw),
-        ("iou", m0.iou_raw.as_ref().unwrap(), m1.iou_raw.as_ref().unwrap()),
-        ("o2o", &o0.cls_raw, &o1.cls_raw),
-    ] {
-        assert_rel_close(&f32s(a), &f32s(b), 1e-4, tag);
-    }
+    assert_v2_heads_close(&h0, &run_v2_both_heads(&m, &x), 1e-4, "v2 fuse");
 
     // O2O detach routing + BN stat preservation
     let (m_det, mut m_nodet) = (
@@ -246,26 +234,23 @@ fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
 
 #[test]
 fn grad_check_all_v2_blocks() {
-    fn nn<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
-        r.map_err(|e| folo_core::Error::Autograd(e.to_string()))
-    }
     let mut rng = CoreRng::seed(2026);
     let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 77 };
 
-    grad_check(|v| nn(space_to_depth_2x2(&v[0])), &[unif(&mut rng, [1, 3, 4, 4], 1.0)]).unwrap();
+    grad_check(|v| nn_err(space_to_depth_2x2(&v[0])), &[unif(&mut rng, [1, 3, 4, 4], 1.0)]).unwrap();
     let rep = WsQARepConv3x3::new(4, 4, &mut Init::new(&mut rng));
     rep.eval();
-    grad_check_with(|v| nn(rep.forward(&v[0])), &[unif(&mut rng, [1, 4, 4, 4], 0.8)], &opts).unwrap();
+    grad_check_with(|v| nn_err(rep.forward(&v[0])), &[unif(&mut rng, [1, 4, 4, 4], 0.8)], &opts).unwrap();
     for m in [2usize, 3] {
         let blk = FoloBlock::new(8, 8, m, 4, &mut Init::new(&mut rng));
         blk.eval();
-        grad_check_with(|v| nn(blk.forward(&v[0])), &[unif(&mut rng, [1, 8, 4, 4], 0.5)], &opts).unwrap();
+        grad_check_with(|v| nn_err(blk.forward(&v[0])), &[unif(&mut rng, [1, 8, 4, 4], 0.5)], &opts).unwrap();
     }
     let hyper = HyperContext::new(8, 4, &mut Init::new(&mut rng));
     hyper.eval();
     grad_check_with(
         |v| {
-            let (y, g) = nn(hyper.forward_with_scene(&v[0]))?;
+            let (y, g) = nn_err(hyper.forward_with_scene(&v[0]))?;
             y.narrow(1, 0, 4)?.add(&g.reshape([1, 4, 1, 1])?.broadcast_to([1, 4, 4, 4])?)
         },
         &[unif(&mut rng, [1, 8, 4, 4], 0.5)],
@@ -275,14 +260,14 @@ fn grad_check_all_v2_blocks() {
     let gate = FullPadGate::new(4, 6, &mut Init::new(&mut rng)).unwrap();
     init::copy_(&gate.proj.weight, &unif(&mut rng, [6, 4], 0.4)).unwrap();
     grad_check_with(
-        |v| nn(gate.forward(&v[0], &v[1])),
+        |v| nn_err(gate.forward(&v[0], &v[1])),
         &[unif(&mut rng, [1, 6, 4, 4], 0.8), unif(&mut rng, [1, 4], 0.8)],
         &opts,
     )
     .unwrap();
     let ps = PeakSuppress::new(4, 3, &mut Init::new(&mut rng));
     grad_check_with(
-        |v| nn(ps.apply(&v[0], &v[1])),
+        |v| nn_err(ps.apply(&v[0], &v[1])),
         &[unif(&mut rng, [1, 3, 4, 4], 1.0), unif(&mut rng, [1, 4, 4, 4], 0.8)],
         &opts,
     )
@@ -319,25 +304,12 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
     let x_gpu = on_dev(&x_cpu, gpu);
     m_cpu.fuse().unwrap();
     m_gpu.fuse().unwrap();
-    {
-        let _g = no_grad();
-        let (cm, gm) = (
-            m_cpu.forward_head(&x_cpu, HeadMode::O2m).unwrap(),
-            m_gpu.forward_head(&x_gpu, HeadMode::O2m).unwrap(),
-        );
-        let (co, go) = (
-            m_cpu.forward_head(&x_cpu, HeadMode::O2o).unwrap(),
-            m_gpu.forward_head(&x_gpu, HeadMode::O2o).unwrap(),
-        );
-        for (tag, c, g) in [
-            ("box", &cm.box_raw, &gm.box_raw),
-            ("cls", &cm.cls_raw, &gm.cls_raw),
-            ("iou", cm.iou_raw.as_ref().unwrap(), gm.iou_raw.as_ref().unwrap()),
-            ("o2o", &co.cls_raw, &go.cls_raw),
-        ] {
-            assert_rel_close(&f32s(c), &f32s(g), 5e-3, tag);
-        }
-    }
+    assert_v2_heads_close(
+        &run_v2_both_heads(&m_cpu, &x_cpu),
+        &run_v2_both_heads(&m_gpu, &x_gpu),
+        5e-3,
+        "cpu_vs_gpu",
+    );
 
     let mut m_tr = v2_model(cfg, Some(31));
     m_tr.to_device(gpu).unwrap();
