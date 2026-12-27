@@ -12,7 +12,10 @@ use folo_data::world::{
 
 use crate::error::{Error, Result};
 use crate::store::ImageData;
-use crate::util::{fnv1a, read_rw, remove_file_if_exists, rfc3339, unique_id, unix_now, write_rw};
+use crate::util::{
+    fnv1a, read_json, read_rw, remove_file_if_exists, rfc3339, sort_newest, trimmed, unique_id, unix_now,
+    write_rw,
+};
 
 use super::{RlEnvFilter, encode_png, err_env_not_found, err_invalid_body, from_data_action_space};
 
@@ -41,31 +44,26 @@ impl RlEnvs {
                 if path.extension().and_then(|s| s.to_str()) != Some("json") {
                     continue;
                 }
-                match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<RlEnv>(&b).ok()) {
+                match read_json::<RlEnv>(&path) {
                     Some(env) => saved.push(env),
                     None => tracing::warn!("skipping unreadable RL env {}", path.display()),
                 }
             }
         }
-        saved.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut saved, |e| (&e.created, &e.id));
         Self { dir, saved: RwLock::new(saved) }
     }
 
-    /// Lists persisted (newest first) and built-in RL environments matching `filter`.
-    pub fn list(&self, filter: &RlEnvFilter) -> Vec<RlEnv> {
-        let mut out = read_rw(&self.saved).clone();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
-        out.extend(builtin_envs());
-        out.retain(|e| filter.matches(e));
-        out
-    }
-
-    /// Returns one RL environment by id (built-in or persisted).
-    pub fn get(&self, id: &str) -> Result<RlEnv> {
-        if let Some(name) = id.strip_prefix("builtin:") {
-            return builtin_env_meta(name).ok_or_else(|| err_env_not_found(id));
-        }
-        read_rw(&self.saved).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_env_not_found(id))
+    crate::util::delegate_methods! {
+        /// Lists persisted (newest first) and built-in RL environments matching `filter`.
+        pub fn list(&self, filter: &RlEnvFilter) -> Vec<RlEnv> => list_saved_and_builtin(&self.saved, filter);
+        /// Returns one RL environment by id (built-in or persisted).
+        pub fn get(&self, id: &str) -> Result<RlEnv> => get_saved_or_builtin(&self.saved, id);
+        /// Instantiates a live executable [`Environment`] along with its semantic class list and [`RlEnv`] metadata.
+        pub fn instantiate(&self, id: &str) -> Result<(Box<dyn Environment>, Vec<String>, RlEnv)> => instantiate_env_meta(self.get(id)?);
+        /// Renders a deterministic preview frame of environment `id` at `seed` after `step.min(64)` steps as PNG.
+        pub fn preview(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> => preview_env_meta(self.get(id)?, seed, step);
+        fn write_env(&self, env: &RlEnv) -> Result<()> => crate::util::write_pretty(&self.dir.join(format!("{}.json", env.id)), env);
     }
 
     /// Validates, smoke-tests, and persists a custom procedural RL environment (`POST /api/rl/envs`).
@@ -90,43 +88,6 @@ impl RlEnvs {
         Ok(record)
     }
 
-    /// Instantiates a live executable [`Environment`] along with its semantic class list and [`RlEnv`] metadata.
-    pub fn instantiate(&self, id: &str) -> Result<(Box<dyn Environment>, Vec<String>, RlEnv)> {
-        if let Some(name) = id.strip_prefix("builtin:") {
-            let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
-            let env = create_env(
-                name,
-                EnvConfig {
-                    resolution: meta.resolution,
-                    fps: meta.fps,
-                    max_steps: meta.max_steps,
-                    continuous: None,
-                },
-            )
-            .map_err(|e| Error::internal(format!("instantiating built-in env '{name}': {e}")))?;
-            let classes = meta.classes.clone();
-            return Ok((env, classes, meta));
-        }
-
-        let meta = self.get(id)?;
-        let spec_val = meta
-            .spec
-            .clone()
-            .ok_or_else(|| Error::internal(format!("RL environment '{id}' is missing its spec")))?;
-        let spec: ProceduralEnvSpec = serde_json::from_value(spec_val)
-            .map_err(|e| Error::internal(format!("parsing spec of RL environment '{id}': {e}")))?;
-        let proc_env = ProceduralEnv::new(spec)
-            .map_err(|e| Error::internal(format!("building ProceduralEnv '{id}': {e}")))?;
-        let classes = proc_env.class_names().to_vec();
-        Ok((Box::new(proc_env), classes, meta))
-    }
-
-    /// Renders a deterministic preview frame of environment `id` at `seed` after `step.min(64)` steps as PNG.
-    pub fn preview(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        let (mut env, _, _) = self.instantiate(id)?;
-        render_preview_png(env.as_mut(), seed, step)
-    }
-
     /// Deletes a saved custom or agent-generated environment (`400 invalid_body` for built-ins).
     pub fn delete(&self, id: &str) -> Result<()> {
         if id.starts_with("builtin:") {
@@ -146,11 +107,60 @@ impl RlEnvs {
             existing.iter().any(|e| e.id == cand) || self.dir.join(format!("{cand}.json")).exists()
         })
     }
+}
 
-    fn write_env(&self, env: &RlEnv) -> Result<()> {
-        let path = self.dir.join(format!("{}.json", env.id));
-        crate::util::write_pretty(&path, env)
+crate::util::delegate_methods! {
+    /// Renders a deterministic PNG preview of an [`RlEnv`] descriptor at `(seed, step)`.
+    pub(crate) fn preview_env_meta(meta: RlEnv, seed: u64, step: u32) -> Result<ImageData> => render_preview_png(instantiate_env_meta(meta)?.0.as_mut(), seed, step);
+    /// Returns metadata for all 10 built-in simulation environments (`builtin:<name>`).
+    pub(crate) fn builtin_envs() -> Vec<RlEnv> => ALL_ENV_NAMES.iter().filter_map(|&n| builtin_env_meta(n)).collect();
+    fn infer_base_kind(base_model_id: &str) -> Option<RlBaseModelKind> => RlBaseModelKind::parse(base_model_id.split_once(':')?.0);
+}
+
+/// Lists saved (newest first) + built-in RL environments matching `filter` (shared by real & mock).
+pub(crate) fn list_saved_and_builtin(saved: &RwLock<Vec<RlEnv>>, filter: &RlEnvFilter) -> Vec<RlEnv> {
+    let mut out = read_rw(saved).clone();
+    sort_newest(&mut out, |e| (&e.created, &e.id));
+    out.extend(builtin_envs());
+    out.retain(|e| filter.matches(e));
+    out
+}
+
+/// Finds one RL environment by id across built-ins and `saved` (shared by real & mock).
+pub(crate) fn get_saved_or_builtin(saved: &RwLock<Vec<RlEnv>>, id: &str) -> Result<RlEnv> {
+    if let Some(name) = id.strip_prefix("builtin:") {
+        return builtin_env_meta(name).ok_or_else(|| err_env_not_found(id));
     }
+    read_rw(saved).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_env_not_found(id))
+}
+
+/// Instantiates a live [`Environment`] from its [`RlEnv`] descriptor (shared by real & mock).
+pub(crate) fn instantiate_env_meta(meta: RlEnv) -> Result<(Box<dyn Environment>, Vec<String>, RlEnv)> {
+    if let Some(name) = meta.id.strip_prefix("builtin:") {
+        let env = create_env(
+            name,
+            EnvConfig {
+                resolution: meta.resolution,
+                fps: meta.fps,
+                max_steps: meta.max_steps,
+                continuous: None,
+            },
+        )
+        .map_err(|e| Error::internal(format!("instantiating built-in env '{name}': {e}")))?;
+        let classes = meta.classes.clone();
+        return Ok((env, classes, meta));
+    }
+    let id = &meta.id;
+    let spec_val = meta
+        .spec
+        .clone()
+        .ok_or_else(|| Error::internal(format!("RL environment '{id}' is missing its spec")))?;
+    let spec: ProceduralEnvSpec = serde_json::from_value(spec_val)
+        .map_err(|e| Error::internal(format!("parsing spec of RL environment '{id}': {e}")))?;
+    let proc_env = ProceduralEnv::new(spec)
+        .map_err(|e| Error::internal(format!("building ProceduralEnv '{id}': {e}")))?;
+    let classes = proc_env.class_names().to_vec();
+    Ok((Box::new(proc_env), classes, meta))
 }
 
 /// Validated, smoke-tested custom environment ready to be assigned an id and stored.
@@ -172,7 +182,7 @@ impl ValidatedCustomEnv {
 pub(crate) fn validate_custom_env(req: CreateRlEnvRequest) -> Result<ValidatedCustomEnv> {
     let mut spec: ProceduralEnvSpec = serde_json::from_value(req.spec)
         .map_err(|e| err_invalid_body(format!("invalid ProceduralEnvSpec: {e}")))?;
-    if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = trimmed(req.name.as_deref()) {
         spec.name = name.chars().take(80).collect();
     }
     let mut env =
@@ -266,11 +276,6 @@ pub(crate) fn derive_default_objectives(spec: &ProceduralEnvSpec) -> Vec<OmniPla
     out
 }
 
-/// Returns metadata for all 10 built-in simulation environments (`builtin:<name>`).
-pub(crate) fn builtin_envs() -> Vec<RlEnv> {
-    ALL_ENV_NAMES.iter().filter_map(|&n| builtin_env_meta(n)).collect()
-}
-
 /// Returns metadata for one built-in simulation environment by bare name (`arena`, `pong`, ...).
 pub(crate) fn builtin_env_meta(name: &str) -> Option<RlEnv> {
     let canonical = ALL_ENV_NAMES.iter().copied().find(|&n| n.eq_ignore_ascii_case(name))?;
@@ -311,62 +316,50 @@ pub(crate) fn builtin_env_meta(name: &str) -> Option<RlEnv> {
 }
 
 fn builtin_copy(name: &str) -> (&'static str, &'static str, RlEnvDifficulty) {
+    use RlEnvDifficulty::{Easy, Hard, Medium};
     match name {
         "arena" => (
             "Arena",
             "2D physics arena with a controllable player disc, elastic obstacles, and collectible stars.",
-            RlEnvDifficulty::Easy,
+            Easy,
         ),
         "breakout" => (
             "Breakout",
             "Arcade brick-breaker with paddle control, swept ball collisions, and a persistent brick grid.",
-            RlEnvDifficulty::Medium,
+            Medium,
         ),
         "drive" => (
             "Drive",
             "Top-down continuous steering and throttle driving on a closed track with checkpoints and hazards.",
-            RlEnvDifficulty::Medium,
+            Medium,
         ),
-        "pong" => (
-            "Pong",
-            "Classic paddle rally against an AI opponent with elastic angle deflection.",
-            RlEnvDifficulty::Easy,
-        ),
-        "snake" => (
-            "Snake",
-            "Grid navigation collecting food while avoiding walls and a growing tail.",
-            RlEnvDifficulty::Medium,
-        ),
+        "pong" => {
+            ("Pong", "Classic paddle rally against an AI opponent with elastic angle deflection.", Easy)
+        }
+        "snake" => {
+            ("Snake", "Grid navigation collecting food while avoiding walls and a growing tail.", Medium)
+        }
         "shooter" => (
             "Space Shooter",
             "Top-down arcade shooter dodging incoming waves and firing at moving enemies.",
-            RlEnvDifficulty::Hard,
+            Hard,
         ),
-        "pacman" => (
-            "Maze Chaser",
-            "Corridor maze pellet collection while evading patrolling ghosts.",
-            RlEnvDifficulty::Hard,
-        ),
+        "pacman" => ("Maze Chaser", "Corridor maze pellet collection while evading patrolling ghosts.", Hard),
         "fps3d" => (
             "Raycaster 3D Arena",
             "First-person 3D raycasted corridor navigation and target engagement.",
-            RlEnvDifficulty::Hard,
+            Hard,
         ),
         "flight3d" => (
             "3D Flight Rings",
             "First-person 3D flight control threading through aerial checkpoint rings.",
-            RlEnvDifficulty::Hard,
+            Hard,
         ),
         "racer3d" => (
             "3D Pseudo-3D Racer",
             "High-speed pseudo-3D road racing overtaking traffic around curved horizons.",
-            RlEnvDifficulty::Hard,
+            Hard,
         ),
-        _ => ("Built-in Environment", "Built-in FOLO simulation environment.", RlEnvDifficulty::Medium),
+        _ => ("Built-in Environment", "Built-in FOLO simulation environment.", Medium),
     }
-}
-
-fn infer_base_kind(base_model_id: &str) -> Option<RlBaseModelKind> {
-    let prefix = base_model_id.split_once(':')?.0;
-    RlBaseModelKind::parse(prefix)
 }

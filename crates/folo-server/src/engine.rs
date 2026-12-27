@@ -51,20 +51,14 @@ pub fn engine_error(e: folo_vision::Error) -> Error {
     }
 }
 
-/// Maps a `folo-nn` error through [`engine_error`].
-pub fn nn_error(e: folo_nn::Error) -> Error {
-    engine_error(e.into())
-}
-
-pub(crate) fn train_config_from_api(
-    config: &folo_api::TrainConfig,
-    arch_override: Option<&str>,
-) -> folo_vision::Result<folo_vision::TrainConfig> {
-    folo_vision::TrainConfig::from_api_with_arch(config, arch_override)
-}
-
-fn is_auto(device: &str) -> bool {
-    matches!(device.trim().to_ascii_lowercase().as_str(), "" | "auto")
+crate::util::delegate_methods! {
+    /// Maps a `folo-nn` error through [`engine_error`].
+    pub fn nn_error(e: folo_nn::Error) -> Error => engine_error(e.into());
+    pub(crate) fn train_config_from_api(config: &folo_api::TrainConfig, arch_override: Option<&str>) -> folo_vision::Result<folo_vision::TrainConfig> => folo_vision::TrainConfig::from_api_with_arch(config, arch_override);
+    fn is_auto(device: &str) -> bool => matches!(device.trim().to_ascii_lowercase().as_str(), "" | "auto");
+    fn api_backend(name: &str) -> Option<GpuBackend> => match name { "Vulkan" => Some(GpuBackend::Vulkan), "Dx12" => Some(GpuBackend::Dx12), "Metal" => Some(GpuBackend::Metal), _ => None };
+    /// True when tensor-core kernels are active on `device`.
+    pub fn tensor_cores_on(device: Device) -> bool => folo_gpu::context_for(device).is_some_and(|c| c.tensor_cores());
 }
 
 fn init_gpu_for(device: &str) {
@@ -95,15 +89,6 @@ pub fn describe(device: Device) -> String {
             |_| device.to_string(),
             |ctx| format!("{} ({})", ctx.summary().name, ctx.summary().backend.to_ascii_lowercase()),
         ),
-    }
-}
-
-fn api_backend(name: &str) -> Option<GpuBackend> {
-    match name {
-        "Vulkan" => Some(GpuBackend::Vulkan),
-        "Dx12" => Some(GpuBackend::Dx12),
-        "Metal" => Some(GpuBackend::Metal),
-        _ => None,
     }
 }
 
@@ -220,11 +205,6 @@ pub fn device_id(device: Device) -> crate::throughput::DeviceId {
         }
     };
     crate::throughput::DeviceId { device: device.to_string(), device_name }
-}
-
-/// True when tensor-core kernels are active on `device`.
-pub fn tensor_cores_on(device: Device) -> bool {
-    folo_gpu::context_for(device).is_some_and(|c| c.tensor_cores())
 }
 
 /// Releases pooled GPU memory back to the driver if a context exists for `device`.
@@ -405,12 +385,9 @@ mod tests {
         Arc::new(Mutex::new(Loaded { predictor, warm: false }))
     }
 
-    fn key(name: &str) -> FileKey {
-        FileKey { path: PathBuf::from(name), len: 1, modified: None }
-    }
-
-    fn is_parked(predictors: &Predictors, name: &str) -> bool {
-        predictors.lock().in_flight[&(key(name), Device::Cpu, Precision::F32)].waiters() >= 1
+    crate::util::delegate_methods! {
+        fn key(name: &str) -> FileKey => FileKey { path: PathBuf::from(name), len: 1, modified: None };
+        fn is_parked(predictors: &Predictors, name: &str) -> bool => predictors.lock().in_flight[&(key(name), Device::Cpu, Precision::F32)].waiters() >= 1;
     }
 
     #[test]

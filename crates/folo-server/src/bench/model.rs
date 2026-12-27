@@ -121,8 +121,11 @@ impl Engine {
         }
     }
 
-    pub fn set_device(&self, device: String) {
-        *self.device.lock().unwrap() = device;
+    crate::util::delegate_methods! {
+        pub fn set_device(&self, device: String) => *self.device.lock().unwrap() = device;
+        pub fn drain(&self) -> Vec<Job> => self.queue.lock().unwrap().drain(..).collect();
+        pub fn wake(&self) => { let _q = lock(&self.queue); self.ready.notify_all(); };
+        pub fn wake_sweeper(&self) => { let mut e = lock(&self.sweep_lock); *e = e.wrapping_add(1); self.sweep_wake.notify_all(); };
     }
 
     pub fn push(&self, job: Job) -> std::result::Result<(), Job> {
@@ -139,21 +142,6 @@ impl Engine {
         let mut q = self.queue.lock().unwrap();
         let pos = q.iter().position(|j| j.slot.id == bench && j.entry == entry)?;
         q.remove(pos)
-    }
-
-    pub fn drain(&self) -> Vec<Job> {
-        self.queue.lock().unwrap().drain(..).collect()
-    }
-
-    pub fn wake(&self) {
-        let _q = lock(&self.queue);
-        self.ready.notify_all();
-    }
-
-    pub fn wake_sweeper(&self) {
-        let mut epoch = lock(&self.sweep_lock);
-        *epoch = epoch.wrapping_add(1);
-        self.sweep_wake.notify_all();
     }
 
     fn next(&self) -> Option<Job> {

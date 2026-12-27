@@ -18,10 +18,12 @@ use tokio::sync::broadcast;
 
 use crate::engine;
 use crate::error::{Error, Result};
-use crate::index::write_atomic;
 use crate::runs::{TrainingQueue, now, run_files};
-use crate::store::{SseFrame, check_run_name, weak_status_resync};
-use crate::util::{fnv1a, lock_m, read_rw, remove_dir_if_exists, unique_id, unix_now, write_rw};
+use crate::store::{SseFrame, check_run_name, default_run_name_for_arch, weak_status_resync};
+use crate::util::{
+    delegate_methods, fnv1a, lock_m, read_json, read_rw, remove_dir_if_exists, sort_newest, trimmed,
+    unique_id, unix_now, write_pretty, write_pretty_warn, write_rw,
+};
 
 use super::base_models::ResolvedBaseModel;
 use super::envs::RlEnvs;
@@ -90,33 +92,24 @@ impl RlRunEntry {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, RunState> {
-        lock_m(&self.state)
+    delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, RunState> => lock_m(&self.state);
+        pub(crate) fn id(&self) -> &str => &self.id;
+        pub(crate) fn dir(&self) -> &Path => &self.dir;
+        pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> => self.stop.clone();
+        pub(crate) fn stop_requested(&self) -> bool => self.stop.load(Ordering::Acquire);
+        pub(crate) fn run(&self) -> RlRun => self.lock().run.clone();
+        pub(crate) fn finish_stopped(&self) => self.stop_locked(self.lock(), |_| ());
+        fn status_event(r: &RlRun) -> StatusEvent => StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone());
+        fn broadcast(&self, ev: &RlEvent) => if self.sse_tx.receiver_count() > 0 { let _ = self.sse_tx.send(SseFrame::rl(ev)); };
+        fn persist_run_checked(&self, st: &RunState) -> Result<()> => write_pretty(&self.dir.join("run.json"), &st.run);
+        fn persist_run(&self, st: &RunState) => write_pretty_warn(&self.dir.join("run.json"), &st.run);
+        fn persist_metrics(&self, st: &RunState) => write_pretty_warn(&self.dir.join("metrics.json"), &st.metrics(&self.id));
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
         let st = self.lock();
         if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
-    }
-
-    pub(crate) fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
-    }
-
-    pub(crate) fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn run(&self) -> RlRun {
-        self.lock().run.clone()
     }
 
     pub(crate) fn mark_running(&self) {
@@ -194,10 +187,6 @@ impl RlRunEntry {
         );
     }
 
-    pub(crate) fn finish_stopped(&self) {
-        self.stop_locked(self.lock(), |_| ());
-    }
-
     fn stop_locked<T>(&self, st: MutexGuard<'_, RunState>, snapshot: impl FnOnce(&RlRun) -> T) -> T {
         self.finish(st, RlRunStatus::Stopped, RlRunPhase::Stopped, RlEvent::Stopped, snapshot)
     }
@@ -227,37 +216,6 @@ impl RlRunEntry {
         self.broadcast(&RlEvent::Status(status));
         out
     }
-
-    fn status_event(r: &RlRun) -> StatusEvent {
-        StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone())
-    }
-
-    fn broadcast(&self, ev: &RlEvent) {
-        if self.sse_tx.receiver_count() > 0 {
-            let _ = self.sse_tx.send(SseFrame::rl(ev));
-        }
-    }
-
-    fn persist_run_checked(&self, st: &RunState) -> Result<()> {
-        let path = self.dir.join("run.json");
-        crate::util::write_pretty(&path, &st.run)
-    }
-
-    fn persist_run(&self, st: &RunState) {
-        if let Err(e) = self.persist_run_checked(st) {
-            tracing::warn!("{e}");
-        }
-    }
-
-    fn persist_metrics(&self, st: &RunState) {
-        let path = self.dir.join("metrics.json");
-        let metrics = st.metrics(&self.id);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&metrics)
-            && let Err(e) = write_atomic(&path, &bytes)
-        {
-            tracing::warn!("writing {}: {e}", path.display());
-        }
-    }
 }
 
 struct QueuedRlRun {
@@ -280,9 +238,8 @@ impl RlRuns {
     pub fn open(dir: PathBuf, envs: Arc<RlEnvs>, policies: Arc<RlPolicies>) -> Arc<Self> {
         let mut list = Vec::new();
         for (d, mut run) in run_files(&dir, "rl run", |r: &RlRun| &r.id) {
-            let metrics: Option<RlRunMetrics> =
-                std::fs::read(d.join("metrics.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-            let iterations = metrics.map(|m| m.iterations).unwrap_or_default();
+            let iterations =
+                read_json::<RlRunMetrics>(&d.join("metrics.json")).map_or_else(Vec::new, |m| m.iterations);
             let interrupted = !run.status.is_terminal();
             if interrupted {
                 run.status = RlRunStatus::Failed;
@@ -307,26 +264,20 @@ impl RlRuns {
         })
     }
 
-    pub(crate) fn set_default_device(&self, device: &str) {
-        *write_rw(&self.default_device) = device.to_string();
+    delegate_methods! {
+        pub(crate) fn set_default_device(&self, device: &str) => *write_rw(&self.default_device) = device.to_string();
+        fn get_entry(&self, id: &str) -> Result<Arc<RlRunEntry>> => read_rw(&self.list).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_run_not_found(id));
+        /// Returns one RL run by id.
+        pub fn get_run(&self, id: &str) -> Result<RlRun> => Ok(self.get_entry(id)?.lock_live()?.run.clone());
+        /// Returns per-iteration metric history and latest per-env evaluation scores.
+        pub fn metrics(&self, id: &str) -> Result<RlRunMetrics> => Ok(self.get_entry(id)?.lock_live()?.metrics(id));
     }
 
     /// Lists all RL runs, newest first.
     pub fn list(&self) -> Vec<RlRun> {
         let mut runs: Vec<RlRun> = read_rw(&self.list).iter().map(|e| e.run()).collect();
-        runs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut runs, |r| (&r.created, &r.id));
         runs
-    }
-
-    fn get_entry(&self, id: &str) -> Result<Arc<RlRunEntry>> {
-        read_rw(&self.list).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_run_not_found(id))
-    }
-
-    /// Returns one RL run by id.
-    pub fn get_run(&self, id: &str) -> Result<RlRun> {
-        let e = self.get_entry(id)?;
-        let st = e.lock_live()?;
-        Ok(st.run.clone())
     }
 
     /// Validates, persists, and enqueues a new RL training run.
@@ -421,12 +372,12 @@ impl RlRuns {
         }
         let env_names: Vec<String> = envs.into_iter().map(|e| e.name).collect();
 
-        let run_name = match config.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let run_name = match trimmed(config.name.as_deref()) {
             Some(n) => {
                 check_run_name(n)?;
                 n.to_string()
             }
-            None => default_rl_run_name(&base.model.name, config.preset.as_str()),
+            None => default_run_name_for_arch(&base.model.name, &format!("rl-{}", config.preset.as_str())),
         };
         config.name = Some(run_name.clone());
 
@@ -439,8 +390,7 @@ impl RlRuns {
                 list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists()
             });
             let dir = self.dir.join(&id);
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
+            std::fs::create_dir_all(&dir).map_err(|e| Error::io_at("creating", &dir, e))?;
 
             let run = build_queued_rl_run(id.clone(), run_name, &base.model, env_names, config, now());
             let entry = Arc::new(RlRunEntry::new(id, dir.clone(), run, Vec::new(), policy_pin));
@@ -498,13 +448,6 @@ impl RlRuns {
         }
         write_rw(&self.list).retain(|x| x.id != id);
         Ok(())
-    }
-
-    /// Returns per-iteration metric history and latest per-env evaluation scores.
-    pub fn metrics(&self, id: &str) -> Result<RlRunMetrics> {
-        let e = self.get_entry(id)?;
-        let st = e.lock_live()?;
-        Ok(st.metrics(id))
     }
 
     /// Subscribes to an RL run's live SSE events with an initial status frame and atomic lag resync.
@@ -721,13 +664,6 @@ pub(crate) fn build_queued_rl_run(
         started: None,
         finished: None,
     }
-}
-
-fn default_rl_run_name(base_name: &str, preset: &str) -> String {
-    let suffix = format!("rl-{preset}");
-    let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(suffix.chars().count() + 1);
-    let base: String = base_name.chars().take(room).collect();
-    format!("{}-{suffix}", base.trim_end())
 }
 
 #[cfg(test)]

@@ -190,28 +190,14 @@ fn find_option<'a>(options: &'a [ConfigOption], cat: &str, ids: &[&str]) -> Opti
         .or_else(|| options.iter().find(|o| ids.iter().any(|id| o.id.eq_ignore_ascii_case(id))))
 }
 
-pub(super) fn is_effort_option(o: &ConfigOption) -> bool {
-    o.category.as_deref() == Some("thought_level")
-        || EFFORT_IDS.iter().any(|id| o.id.eq_ignore_ascii_case(id))
-}
-pub(super) fn find_model_option(o: &[ConfigOption]) -> Option<&ConfigOption> {
-    find_option(o, "model", &["model"])
-}
-pub(super) fn find_effort_option(o: &[ConfigOption]) -> Option<&ConfigOption> {
-    find_option(o, "thought_level", EFFORT_IDS)
-}
-pub(super) fn find_mode_option(o: &[ConfigOption]) -> Option<&ConfigOption> {
-    find_option(o, "mode", &["mode"])
-}
-
-pub(super) fn is_restricted_mode(mode: &str) -> bool {
-    RESTRICTED_MODES.contains(&mode.trim().to_ascii_lowercase().as_str())
-}
-
-pub(super) fn pick_safe_mode(values: &[(String, String)]) -> Option<String> {
-    RESTRICTED_MODES
-        .iter()
-        .find_map(|p| values.iter().find(|(v, _)| v.trim().eq_ignore_ascii_case(p)).map(|(v, _)| v.clone()))
+crate::util::delegate_methods! {
+    pub(super) fn is_effort_option(o: &ConfigOption) -> bool => o.category.as_deref() == Some("thought_level") || EFFORT_IDS.iter().any(|id| o.id.eq_ignore_ascii_case(id));
+    pub(super) fn find_model_option(o: &[ConfigOption]) -> Option<&ConfigOption> => find_option(o, "model", &["model"]);
+    pub(super) fn find_effort_option(o: &[ConfigOption]) -> Option<&ConfigOption> => find_option(o, "thought_level", EFFORT_IDS);
+    pub(super) fn find_mode_option(o: &[ConfigOption]) -> Option<&ConfigOption> => find_option(o, "mode", &["mode"]);
+    pub(super) fn is_restricted_mode(mode: &str) -> bool => RESTRICTED_MODES.contains(&mode.trim().to_ascii_lowercase().as_str());
+    pub(super) fn pick_safe_mode(values: &[(String, String)]) -> Option<String> => RESTRICTED_MODES.iter().find_map(|p| values.iter().find(|(v, _)| v.trim().eq_ignore_ascii_case(p)).map(|(v, _)| v.clone()));
+    pub(super) fn suffix_matches_effort(suffix: &str, desired: &str) -> bool => suffix.eq_ignore_ascii_case(desired) || (desired.eq_ignore_ascii_case("low") && suffix.eq_ignore_ascii_case("minimal")) || (desired.eq_ignore_ascii_case("minimal") && suffix.eq_ignore_ascii_case("low"));
 }
 
 pub(super) fn match_option_value<'a>(values: &'a [(String, String)], q: &str) -> Option<&'a str> {
@@ -270,12 +256,6 @@ fn find_suffixed<'a>(
         }
     }
     fallback
-}
-
-pub(super) fn suffix_matches_effort(suffix: &str, desired: &str) -> bool {
-    suffix.eq_ignore_ascii_case(desired)
-        || (desired.eq_ignore_ascii_case("low") && suffix.eq_ignore_ascii_case("minimal"))
-        || (desired.eq_ignore_ascii_case("minimal") && suffix.eq_ignore_ascii_case("low"))
 }
 
 pub(super) fn resolve_effort_value(desired: &str, opt: &ConfigOption) -> Result<String, String> {

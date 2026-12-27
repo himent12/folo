@@ -31,7 +31,9 @@ use tokio::sync::broadcast;
 use crate::error::{Error, Result};
 use crate::index::requested_path;
 use crate::store::{ImageData, SseFrame, Weights, weak_status_resync};
-use crate::util::{fnv1a, lock_m, mix64, read_rw, rfc3339, unique_id, unix_now, write_rw};
+use crate::util::{
+    fnv1a, lock_m, mix64, read_rw, rfc3339, sort_newest, trimmed, unique_id, unix_now, write_rw,
+};
 use crate::world::datasets::open_world_checked;
 use crate::world::envs::{canonical_env, catalog};
 use crate::world::sessions::BoundedSessionPool;
@@ -382,10 +384,10 @@ impl WorldStore for MockWorlds {
         let path_str = requested_path(&req.path)?;
         let loaded = open_world_checked(Path::new(&path_str), req.format)?;
         let env_name = loaded.manifest.environment.as_deref().unwrap_or("arena");
-        let name =
-            req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(
-                || loaded.root.file_name().and_then(|s| s.to_str()).unwrap_or("world-dataset").to_string(),
-            );
+        let name = trimmed(req.name.as_deref())
+            .or_else(|| loaded.root.file_name().and_then(|s| s.to_str()))
+            .unwrap_or("world-dataset")
+            .to_string();
         let [tr, va, _] = loaded.split_sizes();
         let total = (tr + va).max(1) as u32;
         let res = loaded.manifest.resolution[0].max(loaded.manifest.resolution[1]).max(32);
@@ -497,7 +499,7 @@ impl WorldStore for MockWorlds {
     fn list_runs(&self) -> Result<Vec<WorldRun>> {
         let mut out: Vec<WorldRun> =
             read_rw(&self.runs).iter().map(|r| lock_m(&r.state).run.clone()).collect();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut out, |r| (&r.created, &r.id));
         Ok(out)
     }
 
@@ -548,30 +550,15 @@ impl WorldStore for MockWorlds {
         });
         let model_id = format!("wm_{}", id.strip_prefix("wrun_").unwrap_or(&id));
         let steps_per_epoch = ds.meta.splits.train.clamp(1, 4);
-        let run = WorldRun {
-            id: id.clone(),
-            name: config.name.clone(),
-            status: RunStatus::Queued,
-            epochs: config.epochs,
-            config: config.clone(),
-            created: rfc3339(unix_now()),
-            started: None,
-            finished: None,
-            epoch: 0,
-            step: 0,
-            steps_per_epoch,
-            eta_s: None,
-            best: None,
-            device: device.into(),
-            model_id: None,
-            error: None,
-            error_code: None,
-            queue_position: Some(1),
-            dataset_name: Some(ds.meta.name.clone()),
-            cloud: None,
-            has_checkpoint: false,
-            has_best: false,
-        };
+        let mut run = crate::world::runs::queued_world_run(
+            id.clone(),
+            config.clone(),
+            device.into(),
+            Some(ds.meta.name.clone()),
+            rfc3339(unix_now()),
+            None,
+        );
+        (run.steps_per_epoch, run.queue_position) = (steps_per_epoch, Some(1));
         let (sse_tx, _) = broadcast::channel(EVENT_BUFFER);
         let entry = Arc::new(MockRun {
             id: id.clone(),
@@ -679,46 +666,20 @@ impl WorldStore for MockWorlds {
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
     }
 
-    fn list_models(&self) -> Result<Vec<WorldModel>> {
-        self.list_models_impl()
-    }
-    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> {
-        self.register_model_impl(req)
-    }
-    fn get_model(&self, id: &str) -> Result<WorldModel> {
-        Ok(self.find_model(id)?.model)
-    }
-    fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport> {
-        self.eval_model_impl(id, req)
-    }
-    fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> {
-        self.export_model_impl(id, spec)
-    }
-    fn model_weights(&self, id: &str) -> Result<Weights> {
-        self.model_weights_impl(id)
-    }
-    fn delete_model(&self, id: &str) -> Result<()> {
-        self.delete_model_impl(id)
-    }
-    fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> {
-        self.create_session_impl(req)
-    }
-    fn get_session(&self, id: &str) -> Result<WorldSession> {
-        self.get_session_impl(id)
-    }
-    fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
-        self.step_session_impl(id, req)
-    }
-    fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> {
-        self.reset_session_impl(id, req)
-    }
-    fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> {
-        self.rollout_session_impl(id, req)
-    }
-    fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> {
-        self.session_frame_impl(id, key)
-    }
-    fn delete_session(&self, id: &str) -> Result<()> {
-        self.delete_session_impl(id)
+    crate::util::delegate_methods! {
+        fn list_models(&self) -> Result<Vec<WorldModel>> => self.list_models_impl();
+        fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> => self.register_model_impl(req);
+        fn get_model(&self, id: &str) -> Result<WorldModel> => Ok(self.find_model(id)?.model);
+        fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport> => self.eval_model_impl(id, req);
+        fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> => self.export_model_impl(id, spec);
+        fn model_weights(&self, id: &str) -> Result<Weights> => self.model_weights_impl(id);
+        fn delete_model(&self, id: &str) -> Result<()> => self.delete_model_impl(id);
+        fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> => self.create_session_impl(req);
+        fn get_session(&self, id: &str) -> Result<WorldSession> => self.get_session_impl(id);
+        fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> => self.step_session_impl(id, req);
+        fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> => self.reset_session_impl(id, req);
+        fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> => self.rollout_session_impl(id, req);
+        fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> => self.session_frame_impl(id, key);
+        fn delete_session(&self, id: &str) -> Result<()> => self.delete_session_impl(id);
     }
 }

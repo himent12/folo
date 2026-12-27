@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::index::{Fingerprint, INDEX_VERSION, Index, default_name, free_name, write_atomic};
 use crate::runs::DatasetRef;
 use crate::store::Store;
-use crate::util::{claim_dir, fnv1a, rfc3339, unique_id, unix_now};
+use crate::util::{claim_dir, delegate_methods, fnv1a, read_json, rfc3339, unique_id, unix_now};
 
 use super::registry::{Gains, RegistryFile, Tombstone, read_registry, registry_path, tombstones_path};
 use super::{Entry, EntryTable, RealStore, Registration, State, lock_m, read_rw, write_rw};
@@ -47,12 +47,15 @@ fn new_rollback_token() -> String {
 }
 
 impl RealStore {
-    pub(super) fn entry(&self, id: &str) -> Result<Arc<Entry>> {
-        read_rw(&self.entries).get(id).ok_or_else(|| Error::not_found("dataset", id))
-    }
-
-    pub(super) fn read_registry_cached(&self) -> Result<RegistryFile> {
-        lock_m(&self.registry).read(&self.data_dir)
+    delegate_methods! {
+        pub(super) fn entry(&self, id: &str) -> Result<Arc<Entry>> => read_rw(&self.entries).get(id).ok_or_else(|| Error::not_found("dataset", id));
+        pub(super) fn read_registry_cached(&self) -> Result<RegistryFile> => lock_m(&self.registry).read(&self.data_dir);
+        pub(super) fn register(&self, name: Naming, path: String, format: DatasetFormat) -> Result<Dataset> => self.register_tracked(name, path, format, false).map(|(ds, _)| ds);
+        fn run_dataset_ids(&self) -> HashSet<String> => self.runs.entries().iter().map(|e| e.dataset().id).collect();
+        pub(super) fn unregister(&self, id: &str) -> Result<()> => { self.registry_loaded()?; self.unregister_locked(id, write_rw(&self.entries)) };
+        pub(super) fn thumbs_dir(&self, id: &str) -> PathBuf => self.data_dir.join("cache").join("thumbs").join(id);
+        pub(super) fn dataset_ref(&self, e: &Entry) -> DatasetRef => { let r = e.reg(); DatasetRef { id: r.id, name: r.name, path: r.path, format: r.format, classes: r.classes } };
+        pub(super) fn claim_dataset_dir(&self, base: &str) -> Result<PathBuf> => { let p = self.data_dir.join("datasets"); claim_dir(&p, base).map_err(|e| Error::internal(format!("creating a folder in {}: {e}", p.display()))) };
     }
 
     pub(super) fn fresh_index(&self, e: &Entry) -> Result<Arc<Index>> {
@@ -126,10 +129,6 @@ impl RealStore {
             format!("{} lists {n} dataset{s} this server did not load when it started", path.display()),
         )
         .hint("restart folo serve to load them"))
-    }
-
-    pub(super) fn register(&self, name: Naming, path: String, format: DatasetFormat) -> Result<Dataset> {
-        self.register_tracked(name, path, format, false).map(|(ds, _)| ds)
     }
 
     pub(super) fn register_tracked(
@@ -208,19 +207,10 @@ impl RealStore {
         Ok((out, rollback))
     }
 
-    fn run_dataset_ids(&self) -> HashSet<String> {
-        self.runs.entries().iter().map(|e| e.dataset().id).collect()
-    }
-
     pub(super) fn save_registry(&self, file: &mut RegistryFile, gains: Gains) -> Result<()> {
         let used = self.run_dataset_ids();
         file.prune(&|id| used.contains(id));
         lock_m(&self.registry).write(&self.data_dir, file, gains)
-    }
-
-    pub(super) fn unregister(&self, id: &str) -> Result<()> {
-        self.registry_loaded()?;
-        self.unregister_locked(id, write_rw(&self.entries))
     }
 
     pub(super) fn unregister_if_unused(&self, id: &str, token: &str) -> Result<()> {
@@ -270,21 +260,6 @@ impl RealStore {
         let _ = std::fs::remove_file(index_path(&self.data_dir, id));
         let _ = std::fs::remove_dir_all(self.thumbs_dir(id));
         Ok(())
-    }
-
-    pub(super) fn thumbs_dir(&self, id: &str) -> PathBuf {
-        self.data_dir.join("cache").join("thumbs").join(id)
-    }
-
-    pub(super) fn dataset_ref(&self, e: &Entry) -> DatasetRef {
-        let r = e.reg();
-        DatasetRef { id: r.id, name: r.name, path: r.path, format: r.format, classes: r.classes }
-    }
-
-    pub(super) fn claim_dataset_dir(&self, base: &str) -> Result<PathBuf> {
-        let parent = self.data_dir.join("datasets");
-        claim_dir(&parent, base)
-            .map_err(|e| Error::internal(format!("creating a folder in {}: {e}", parent.display())))
     }
 }
 
@@ -350,9 +325,8 @@ fn build_and_cache(
 pub(super) fn load_or_build(dir: &Path, e: &Entry) {
     let reg = e.reg();
     let cached = (!folo_data::guard::installed())
-        .then(|| std::fs::read(index_path(dir, &reg.id)).ok())
+        .then(|| read_json::<Index>(&index_path(dir, &reg.id)))
         .flatten()
-        .and_then(|b| serde_json::from_slice::<Index>(&b).ok())
         .filter(|i| i.version == INDEX_VERSION && i.is_fresh());
     if let Some(idx) = cached {
         tracing::debug!(id = %reg.id, "loaded the cached index");

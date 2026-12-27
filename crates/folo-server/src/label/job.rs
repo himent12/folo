@@ -17,7 +17,7 @@ use super::BULK_IMAGES;
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::store::SseFrame;
-use crate::util::{rfc3339, unix_now};
+use crate::util::{lock_m, rfc3339, unix_now};
 
 const VERSION: u32 = 1;
 const EVENT_BUFFER: usize = 4096;
@@ -163,18 +163,13 @@ impl State {
         }
     }
 
-    pub fn is_waiting(&self, image_id: &str) -> bool {
-        self.active.as_ref().is_some_and(|a| a.waiting.contains(image_id))
-    }
-    pub fn status(&self, r: &Record) -> LabelImageStatus {
-        if self.active.as_ref().is_some_and(|a| a.in_call.contains(&r.id)) {
-            LabelImageStatus::Labeling
-        } else {
-            r.status
-        }
-    }
-    pub fn reviewed(&self, r: &Record) -> bool {
-        r.reviewed && self.status(r) == LabelImageStatus::Labeled
+    crate::util::delegate_methods! {
+        pub fn is_waiting(&self, image_id: &str) -> bool => self.active.as_ref().is_some_and(|a| a.waiting.contains(image_id));
+        pub fn status(&self, r: &Record) -> LabelImageStatus => if self.active.as_ref().is_some_and(|a| a.in_call.contains(&r.id)) { LabelImageStatus::Labeling } else { r.status };
+        pub fn reviewed(&self, r: &Record) -> bool => r.reviewed && self.status(r) == LabelImageStatus::Labeled;
+        pub fn record(&self, image_id: &str) -> Result<&Record> => self.file.images.iter().find(|r| r.id == image_id).ok_or_else(|| Error::not_found("image", image_id));
+        pub fn record_mut(&mut self, image_id: &str) -> Option<&mut Record> => self.file.images.iter_mut().find(|r| r.id == image_id);
+        pub fn logs(&self, limit: usize) -> Vec<LogLine> => self.logs.iter().skip(self.logs.len().saturating_sub(limit)).cloned().collect();
     }
     pub fn image(&self, r: &Record) -> LabelImage {
         LabelImage {
@@ -189,12 +184,6 @@ impl State {
             reviewed: self.reviewed(r),
             provenance: r.provenance.clone(),
         }
-    }
-    pub fn record(&self, image_id: &str) -> Result<&Record> {
-        self.file.images.iter().find(|r| r.id == image_id).ok_or_else(|| Error::not_found("image", image_id))
-    }
-    pub fn record_mut(&mut self, image_id: &str) -> Option<&mut Record> {
-        self.file.images.iter_mut().find(|r| r.id == image_id)
     }
 
     fn exporting_err(&self, doing: &str) -> Error {
@@ -244,10 +233,6 @@ impl State {
             run.total = run.total.saturating_sub(1);
         }
         Ok(())
-    }
-
-    pub fn logs(&self, limit: usize) -> Vec<LogLine> {
-        self.logs.iter().skip(self.logs.len().saturating_sub(limit)).cloned().collect()
     }
 }
 
@@ -307,12 +292,16 @@ impl Job {
         Ok(job)
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-    pub fn live(&self) -> Result<MutexGuard<'_, State>> {
-        let s = self.lock();
-        if s.deleted { Err(Error::not_found("label_job", &self.id)) } else { Ok(s) }
+    crate::util::delegate_methods! {
+        pub fn lock(&self) -> MutexGuard<'_, State> => lock_m(&self.state);
+        pub fn live(&self) -> Result<MutexGuard<'_, State>> => { let s = self.lock(); if s.deleted { Err(Error::not_found("label_job", &self.id)) } else { Ok(s) } };
+        pub fn image_path(&self, r: &Record) -> PathBuf => r.external.clone().unwrap_or_else(|| self.images_dir().join(&r.file));
+        pub fn images_dir(&self) -> PathBuf => self.dir.join("images");
+        pub fn sigs_dir(&self) -> PathBuf => self.dir.join("sigs");
+        pub fn luma_sig_path(&self, image_id: &str) -> PathBuf => self.sigs_dir().join(format!("{image_id}.luma"));
+        pub fn save(&self, state: &State) -> Result<()> => if state.deleted { Ok(()) } else { write_json(&self.dir.join("job.json"), &state.file) };
+        pub fn subscribe(&self) -> broadcast::Receiver<LabelEvent> => self.events.subscribe();
+        pub fn subscribe_sse(&self) -> broadcast::Receiver<SseFrame> => self.sse.subscribe();
     }
 
     pub fn sweep(&self) {
@@ -331,22 +320,6 @@ impl Job {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-    }
-
-    pub fn image_path(&self, r: &Record) -> PathBuf {
-        r.external.clone().unwrap_or_else(|| self.images_dir().join(&r.file))
-    }
-    pub fn images_dir(&self) -> PathBuf {
-        self.dir.join("images")
-    }
-    pub fn sigs_dir(&self) -> PathBuf {
-        self.dir.join("sigs")
-    }
-    pub fn luma_sig_path(&self, image_id: &str) -> PathBuf {
-        self.sigs_dir().join(format!("{image_id}.luma"))
-    }
-    pub fn save(&self, state: &State) -> Result<()> {
-        if state.deleted { Ok(()) } else { write_json(&self.dir.join("job.json"), &state.file) }
     }
 
     pub fn emit(&self, event: LabelEvent) {
@@ -370,12 +343,6 @@ impl Job {
         if self.sse.receiver_count() > 0 || self.events.receiver_count() > 0 {
             self.emit(LabelEvent::Job(Box::new(state.job())));
         }
-    }
-    pub fn subscribe(&self) -> broadcast::Receiver<LabelEvent> {
-        self.events.subscribe()
-    }
-    pub fn subscribe_sse(&self) -> broadcast::Receiver<SseFrame> {
-        self.sse.subscribe()
     }
 
     pub fn log(&self, state: &mut State, level: LogLevel, message: impl Into<String>) {

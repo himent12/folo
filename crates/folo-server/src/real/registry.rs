@@ -55,21 +55,17 @@ impl Tombstone {
 }
 
 impl RegistryFile {
-    pub fn prune(&mut self, referenced: &dyn Fn(&str) -> bool) {
-        self.tombstones.retain(|t| referenced(&t.id));
-    }
-
-    pub fn holds(&self, id: &str) -> bool {
-        self.datasets.iter().any(|r| r.id == id) || self.tombstones.iter().any(|t| t.id == id)
+    crate::util::delegate_methods! {
+        pub fn prune(&mut self, referenced: &dyn Fn(&str) -> bool) => self.tombstones.retain(|t| referenced(&t.id));
+        pub fn holds(&self, id: &str) -> bool => self.datasets.iter().any(|r| r.id == id) || self.tombstones.iter().any(|t| t.id == id);
     }
 }
 
-pub(super) fn registry_path(dir: &Path) -> PathBuf {
-    dir.join("datasets.json")
-}
-
-pub(super) fn tombstones_path(dir: &Path) -> PathBuf {
-    dir.join("datasets.removed.json")
+crate::util::delegate_methods! {
+    pub(super) fn registry_path(dir: &Path) -> PathBuf => dir.join("datasets.json");
+    pub(super) fn tombstones_path(dir: &Path) -> PathBuf => dir.join("datasets.removed.json");
+    pub(super) fn write_registry(dir: &Path, file: &RegistryFile, gains: Gains) -> Result<()> => write_with(dir, file, gains, &mut write_atomic);
+    fn registry_stamps(dir: &Path) -> std::io::Result<RegistryStamps> => Ok((FileStamp::of(&registry_path(dir))?, FileStamp::of(&tombstones_path(dir))?));
 }
 
 pub(super) fn read_registry(dir: &Path) -> Result<RegistryFile> {
@@ -107,10 +103,6 @@ fn parse<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T> {
         Error::internal(format!("{} is malformed: {e}", path.display()))
             .hint("fix the JSON by hand or move the file away; FOLO will not overwrite it")
     })
-}
-
-pub(super) fn write_registry(dir: &Path, file: &RegistryFile, gains: Gains) -> Result<()> {
-    write_with(dir, file, gains, &mut write_atomic)
 }
 
 pub(super) fn write_with(
@@ -181,10 +173,6 @@ impl FileStamp {
 }
 
 pub(super) type RegistryStamps = (Option<FileStamp>, Option<FileStamp>);
-
-fn registry_stamps(dir: &Path) -> std::io::Result<RegistryStamps> {
-    Ok((FileStamp::of(&registry_path(dir))?, FileStamp::of(&tombstones_path(dir))?))
-}
 
 #[derive(Default)]
 pub(super) struct RegistryCache {

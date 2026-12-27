@@ -79,33 +79,33 @@ struct RlEnvsQuery {
     difficulty: Option<String>,
 }
 
+fn parse_opt_enum<T>(
+    raw: Option<&str>,
+    what: &str,
+    hint: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>> {
+    crate::util::trimmed(raw)
+        .map(|s| parse(s).ok_or_else(|| bad_query(format!("unknown {what} '{s}'")).hint(hint)))
+        .transpose()
+}
+
 async fn list_envs(State(st): St, ApiQuery(q): ApiQuery<RlEnvsQuery>) -> Result<Json<RlEnvList>> {
-    let source = q
-        .source
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            RlEnvSource::parse(s).ok_or_else(|| {
-                bad_query(format!("unknown source '{s}'")).hint("source is one of builtin, agent, custom")
-            })
-        })
-        .transpose()?;
-    let difficulty = q
-        .difficulty
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            RlEnvDifficulty::parse(s).ok_or_else(|| {
-                bad_query(format!("unknown difficulty '{s}'"))
-                    .hint("difficulty is one of easy, medium, hard, adversarial")
-            })
-        })
-        .transpose()?;
-    let base_model_id =
-        q.base_model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let filter = RlEnvFilter { source, base_model_id, difficulty };
+    let filter = RlEnvFilter {
+        source: parse_opt_enum(
+            q.source.as_deref(),
+            "source",
+            "source is one of builtin, agent, custom",
+            RlEnvSource::parse,
+        )?,
+        base_model_id: crate::util::trimmed(q.base_model_id.as_deref()).map(str::to_string),
+        difficulty: parse_opt_enum(
+            q.difficulty.as_deref(),
+            "difficulty",
+            "difficulty is one of easy, medium, hard, adversarial",
+            RlEnvDifficulty::parse,
+        )?,
+    };
     json(&st, move |s| Ok(RlEnvList { envs: s.rl()?.list_envs(&filter)? })).await
 }
 

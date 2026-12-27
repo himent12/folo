@@ -208,12 +208,9 @@ pub(crate) struct BoundedSessionPool<S> {
 }
 
 impl<S: SessionActivity> BoundedSessionPool<S> {
-    pub(crate) fn new(max_sessions: usize, idle_ttl: Duration) -> Self {
-        Self {
-            inner: Mutex::new(PoolInner { sessions: HashMap::new(), reserved: 0 }),
-            max_sessions,
-            idle_ttl,
-        }
+    crate::util::delegate_methods! {
+        pub(crate) fn new(max_sessions: usize, idle_ttl: Duration) -> Self => Self { inner: Mutex::new(PoolInner { sessions: HashMap::new(), reserved: 0 }), max_sessions, idle_ttl };
+        pub(crate) fn delete(&self, id: &str) -> Result<()> => lock_m(&self.inner).sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id));
     }
 
     pub(crate) fn reserve(&self) -> Result<SlotGuard<'_, S>> {
@@ -255,10 +252,6 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
         let mut s = lock_m(&handle);
         s.touch();
         f(&mut s)
-    }
-
-    pub(crate) fn delete(&self, id: &str) -> Result<()> {
-        lock_m(&self.inner).sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id))
     }
 }
 
@@ -335,14 +328,15 @@ pub(crate) enum SessionTarget<'a> {
 }
 
 pub(crate) fn parse_session_target(req: &CreateWorldSession) -> Result<SessionTarget<'_>> {
-    let bad = |m: &str| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
     let model_id = req.model_id.trim();
     let run_id = req.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     match (model_id.is_empty(), run_id) {
-        (true, None) => return Err(bad("specify either `model_id` or `run_id`")),
-        (false, Some(_)) => return Err(bad("specify either `model_id` or `run_id`, not both")),
+        (true, None) => return Err(Error::invalid_body("specify either `model_id` or `run_id`")),
+        (false, Some(_)) => {
+            return Err(Error::invalid_body("specify either `model_id` or `run_id`, not both"));
+        }
         (false, None) if req.checkpoint.is_some() => {
-            return Err(bad("`checkpoint` is only valid when `run_id` is specified"));
+            return Err(Error::invalid_body("`checkpoint` is only valid when `run_id` is specified"));
         }
         _ => {}
     }
@@ -359,11 +353,7 @@ pub(crate) fn parse_session_target(req: &CreateWorldSession) -> Result<SessionTa
 
 pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> {
     if !(1..=MAX_STEP_REPEAT).contains(&steps) {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_body",
-            format!("steps must be in 1..={MAX_STEP_REPEAT}"),
-        ));
+        return Err(Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}")));
     }
     Ok(())
 }
@@ -458,41 +448,31 @@ enum SessionEngine {
     Latent(Box<RolloutEngine<LatentFlowWorldModel>>),
 }
 
-macro_rules! dispatch_engine {
-    ($self:expr, $e:ident => $body:expr) => {
-        match $self {
-            Self::Pixel($e) => $body,
-            Self::Latent($e) => $body,
+macro_rules! dispatch_engine_methods {
+    () => {};
+    (fn $m:ident(&mut $this:ident $(, $a:ident: $t:ty)*) -> $r:ty => |$e:ident| $body:expr; $($rest:tt)*) => {
+        fn $m(&mut $this $(, $a: $t)*) -> $r {
+            match $this { Self::Pixel($e) => $body, Self::Latent($e) => $body }
         }
+        dispatch_engine_methods! { $($rest)* }
+    };
+    (fn $m:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $r:ty => |$e:ident| $body:expr; $($rest:tt)*) => {
+        fn $m(&$this $(, $a: $t)*) -> $r {
+            match $this { Self::Pixel($e) => $body, Self::Latent($e) => $body }
+        }
+        dispatch_engine_methods! { $($rest)* }
     };
 }
 
 impl SessionEngine {
-    fn sample_config(&self) -> &SampleConfig {
-        dispatch_engine!(self, e => e.sample_config())
-    }
-    fn state(&self) -> &RolloutState {
-        dispatch_engine!(self, e => e.state())
-    }
-    fn model_config(&self) -> &WorldModelConfig {
-        dispatch_engine!(self, e => e.model().config())
-    }
-    fn fork_state(&self) -> RolloutState {
-        dispatch_engine!(self, e => e.fork_state())
-    }
-    fn restore_state(&mut self, state: RolloutState) -> folo_world::Result<()> {
-        dispatch_engine!(self, e => e.restore_state(state))
-    }
-    fn reset_frames_with_actions(
-        &mut self,
-        frames: &[Image],
-        actions: &[Action],
-        seed: Option<u64>,
-    ) -> folo_world::Result<()> {
-        dispatch_engine!(self, e => e.reset_frames_with_actions(frames, actions, seed))
-    }
-    fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> folo_world::Result<RolloutStep> {
-        dispatch_engine!(self, e => e.step_with_config(action, cfg))
+    dispatch_engine_methods! {
+        fn sample_config(&self) -> &SampleConfig => |e| e.sample_config();
+        fn state(&self) -> &RolloutState => |e| e.state();
+        fn model_config(&self) -> &WorldModelConfig => |e| e.model().config();
+        fn fork_state(&self) -> RolloutState => |e| e.fork_state();
+        fn restore_state(&mut self, state: RolloutState) -> folo_world::Result<()> => |e| e.restore_state(state);
+        fn reset_frames_with_actions(&mut self, frames: &[Image], actions: &[Action], seed: Option<u64>) -> folo_world::Result<()> => |e| e.reset_frames_with_actions(frames, actions, seed);
+        fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> folo_world::Result<RolloutStep> => |e| e.step_with_config(action, cfg);
     }
 }
 
@@ -503,12 +483,9 @@ struct LiveSession {
 }
 
 impl SessionActivity for LiveSession {
-    fn touch(&mut self) -> Instant {
-        self.h.last_used = Instant::now();
-        self.h.last_used
-    }
-    fn last_used(&self) -> Instant {
-        self.h.last_used
+    crate::util::delegate_methods! {
+        fn touch(&mut self) -> Instant => { self.h.last_used = Instant::now(); self.h.last_used };
+        fn last_used(&self) -> Instant => self.h.last_used;
     }
 }
 
@@ -528,9 +505,15 @@ pub struct WorldSessions {
 }
 
 impl WorldSessions {
-    /// Creates an empty session pool with default cap (`16`) and idle TTL (`30 min`).
-    pub fn new(datasets: Arc<WorldDatasets>, models: Arc<WorldModels>, runs: Arc<WorldRuns>) -> Self {
-        Self { datasets, models, runs, pool: BoundedSessionPool::new(MAX_WORLD_SESSIONS, SESSION_IDLE_TTL) }
+    crate::util::delegate_methods! {
+        /// Creates an empty session pool with default cap (`16`) and idle TTL (`30 min`).
+        pub fn new(datasets: Arc<WorldDatasets>, models: Arc<WorldModels>, runs: Arc<WorldRuns>) -> Self => Self { datasets, models, runs, pool: BoundedSessionPool::new(MAX_WORLD_SESSIONS, SESSION_IDLE_TTL) };
+        /// Returns the current state of session `id`.
+        pub fn get(&self, id: &str) -> Result<WorldSession> => self.pool.with(id, |s| Ok(s.to_api(WorldStepFormat::Url)));
+        /// Serves a cached PNG frame of session `id` by key, always preserving the live current frame.
+        pub fn frame(&self, id: &str, key: &str) -> Result<ImageData> => self.pool.with(id, |s| s.h.frames.get(id, key));
+        /// Closes and removes session `id`.
+        pub fn delete(&self, id: &str) -> Result<()> => self.pool.delete(id);
     }
 
     /// Creates a new interactive world session backed by `FlowWorldModel` + `RolloutEngine`,
@@ -673,11 +656,6 @@ impl WorldSessions {
         }))
     }
 
-    /// Returns the current state of session `id`.
-    pub fn get(&self, id: &str) -> Result<WorldSession> {
-        self.pool.with(id, |s| Ok(s.to_api(WorldStepFormat::Url)))
-    }
-
     /// Advances session `id` by `req.steps` applications of `req.action`.
     pub fn step(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
         validate_step_repeat(req.steps)?;
@@ -774,16 +752,6 @@ impl WorldSessions {
             Ok(s.h.finish_rollout(start_step, req.format, batch, t0))
         })
     }
-
-    /// Serves a cached PNG frame of session `id` by key, always preserving the live current frame.
-    pub fn frame(&self, id: &str, key: &str) -> Result<ImageData> {
-        self.pool.with(id, |s| s.h.frames.get(id, key))
-    }
-
-    /// Closes and removes session `id`.
-    pub fn delete(&self, id: &str) -> Result<()> {
-        self.pool.delete(id)
-    }
 }
 
 struct LoadedSessionModel {
@@ -800,14 +768,13 @@ struct LoadedSessionModel {
 
 /// Validates rollout branch counts and step budgets (`400 invalid_body`).
 pub fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> Result<()> {
-    let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
     if branches.is_empty() || branches.len() > MAX_ROLLOUT_BRANCHES {
-        return Err(bad(format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}")));
+        return Err(Error::invalid_body(format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}")));
     }
     let mut total = 0usize;
     for (i, b) in branches.iter().enumerate() {
         if b.len() > MAX_ROLLOUT_STEPS_PER_BRANCH {
-            return Err(bad(format!(
+            return Err(Error::invalid_body(format!(
                 "branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})",
                 b.len()
             )));
@@ -815,7 +782,9 @@ pub fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> Result<()> {
         total += b.len();
     }
     if total > MAX_ROLLOUT_TOTAL_STEPS {
-        return Err(bad(format!("total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})")));
+        return Err(Error::invalid_body(format!(
+            "total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})"
+        )));
     }
     Ok(())
 }
@@ -922,10 +891,7 @@ fn resolve_init_frames(
         }
         WorldSessionInit::DatasetFrame { dataset_id, episode_id, frame } => {
             let (_, loaded) = datasets.open_dataset(dataset_id)?;
-            let (sp, ep_idx) = [&loaded.train, &loaded.val, &loaded.test]
-                .into_iter()
-                .find_map(|sp| (0..sp.len()).find(|&i| sp.episode_id(i) == episode_id).map(|i| (sp, i)))
-                .ok_or_else(|| err_episode_not_found(dataset_id, episode_id))?;
+            let (sp, ep_idx) = super::datasets::find_episode(&loaded, dataset_id, episode_id)?;
             let f = *frame as usize;
             if f >= sp.episode_len(ep_idx) {
                 return Err(err_episode_not_found(dataset_id, episode_id));

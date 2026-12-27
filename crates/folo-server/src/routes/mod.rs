@@ -239,30 +239,14 @@ pub(super) async fn no_content(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) fn bad_query(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_query", msg)
-}
-pub(super) fn invalid_body(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
-}
-pub(super) fn field_err(name: &str, e: impl std::fmt::Display) -> Error {
-    invalid_body(format!("field `{name}`: {e}"))
-}
-pub(super) fn deserialize_err(e: impl std::fmt::Display) -> Error {
-    Error::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "invalid_body",
-        format!("Failed to deserialize the JSON body into the target type: {e}"),
-    )
-}
-pub(super) fn is_multipart(req: &Request) -> bool {
-    req.headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"))
-}
-pub(super) fn clamp_thumb(thumb: Option<u32>) -> Option<u32> {
-    thumb.map(|t| t.clamp(16, 2048))
+crate::util::delegate_methods! {
+    pub(super) fn bad_query(msg: impl Into<String>) -> Error => Error::invalid_query(msg);
+    pub(super) fn invalid_body(msg: impl Into<String>) -> Error => Error::invalid_body(msg);
+    pub(super) fn field_err(name: &str, e: impl std::fmt::Display) -> Error => invalid_body(format!("field `{name}`: {e}"));
+    pub(super) fn deserialize_err(e: impl std::fmt::Display) -> Error => Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body", format!("Failed to deserialize the JSON body into the target type: {e}"));
+    pub(super) fn is_multipart(req: &Request) -> bool => req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    pub(super) fn clamp_thumb(thumb: Option<u32>) -> Option<u32> => thumb.map(|t| t.clamp(16, 2048));
+    pub(super) fn clamp_limit(limit: Option<u64>) -> u64 => limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
 }
 
 /// 128-bit SHA-256 ETag over `parts`, formatted as `"<32 hex>"` (strong) or `W/"<32 hex>"` (weak).
@@ -408,10 +392,6 @@ async fn method_not_allowed(OriginalUri(uri): OriginalUri, method: Method) -> Er
         "method_not_allowed",
         format!("{method} is not allowed on {}", uri.path()),
     )
-}
-
-pub(super) fn clamp_limit(limit: Option<u64>) -> u64 {
-    limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT)
 }
 
 #[derive(Deserialize)]

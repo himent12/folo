@@ -44,15 +44,15 @@ impl Fixture {
     async fn upload_images(&self, id: &str, files: &[(impl AsRef<str>, Vec<u8>)]) -> LabelImagesAdded {
         self.app.ok(upload(&format!("/api/label/jobs/{id}/images"), files)).await
     }
-    pub(crate) async fn start(&self, id: &str, body: Value) -> LabelJob {
-        self.app.post(&format!("/api/label/jobs/{id}/start"), body).await
-    }
-    pub(crate) async fn run_idle(&self, id: &str, body: Value) -> LabelJob {
-        self.start(id, body).await;
-        self.idle(id).await
-    }
-    pub(crate) async fn claude(&self, id: &str) -> LabelJob {
-        self.run_idle(id, json!({ "agent": "claude" })).await
+    test_fns! {
+        pub(crate) async fn start(&self, id: &str, body: Value) -> LabelJob => self.app.post(&format!("/api/label/jobs/{id}/start"), body).await;
+        pub(crate) async fn run_idle(&self, id: &str, body: Value) -> LabelJob => { self.start(id, body).await; self.idle(id).await };
+        pub(crate) async fn claude(&self, id: &str) -> LabelJob => self.run_idle(id, json!({ "agent": "claude" })).await;
+        pub(crate) async fn job(&self, id: &str) -> LabelJob => self.app.get(&format!("/api/label/jobs/{id}")).await;
+        pub(crate) async fn images(&self, id: &str, q: &str) -> LabelImagePage => self.app.get(&format!("/api/label/jobs/{id}/images{q}")).await;
+        pub(crate) async fn logs(&self, id: &str) -> RunLogs => self.app.get(&format!("/api/label/jobs/{id}/logs")).await;
+        pub(crate) async fn put_img(&self, job: &str, img: &str, body: Value) -> LabelImage => self.app.put(&format!("/api/label/jobs/{job}/images/{img}"), body).await;
+        pub(crate) async fn review(&self, job: &str, body: Value) -> LabelReviewResult => self.app.post(&format!("/api/label/jobs/{job}/review"), body).await;
     }
     pub(crate) async fn idle(&self, id: &str) -> LabelJob {
         let uri = format!("/api/label/jobs/{id}");
@@ -62,25 +62,10 @@ impl Fixture {
         })
         .await
     }
-    pub(crate) async fn job(&self, id: &str) -> LabelJob {
-        self.app.get(&format!("/api/label/jobs/{id}")).await
-    }
-    pub(crate) async fn images(&self, id: &str, q: &str) -> LabelImagePage {
-        self.app.get(&format!("/api/label/jobs/{id}/images{q}")).await
-    }
-    pub(crate) async fn logs(&self, id: &str) -> RunLogs {
-        self.app.get(&format!("/api/label/jobs/{id}/logs")).await
-    }
-    pub(crate) async fn put_img(&self, job: &str, img: &str, body: Value) -> LabelImage {
-        self.app.put(&format!("/api/label/jobs/{job}/images/{img}"), body).await
-    }
-    pub(crate) async fn review(&self, job: &str, body: Value) -> LabelReviewResult {
-        self.app.post(&format!("/api/label/jobs/{job}/review"), body).await
-    }
 }
 
-pub(crate) fn fixture(home: &Path, steps: Vec<Step>) -> Fixture {
-    fixture_with(home, steps, |s| s)
+test_fns! {
+    pub(crate) fn fixture(home: &Path, steps: Vec<Step>) -> Fixture => fixture_with(home, steps, |s| s);
 }
 
 pub(crate) fn fixture_with(

@@ -52,13 +52,12 @@ pub(crate) struct BoundedCache<K, V> {
 }
 
 impl<K: Eq + Hash, V> BoundedCache<K, V> {
-    pub(crate) fn new(cap: usize) -> Self {
-        Self { cap, clock: 0, entries: HashMap::new() }
-    }
-
-    fn tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    crate::util::delegate_methods! {
+        pub(crate) fn new(cap: usize) -> Self => Self { cap, clock: 0, entries: HashMap::new() };
+        fn tick(&mut self) -> u64 => { self.clock = self.clock.wrapping_add(1); self.clock };
+        pub(crate) fn cap(&self) -> usize => self.cap;
+        #[cfg(test)]
+        pub(crate) fn len(&self) -> usize => self.entries.len();
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
@@ -100,20 +99,11 @@ impl<K: Eq + Hash, V> BoundedCache<K, V> {
         self.entries.remove(key).map(|(_, v)| v)
     }
 
-    pub(crate) fn cap(&self) -> usize {
-        self.cap
-    }
-
     pub(crate) fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
     {
         self.entries.contains_key(key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -184,14 +174,19 @@ impl Models {
         true
     }
 
-    /// Sets the `folo weights` cache directory listed as published models.
-    pub fn set_published(&mut self, dir: Option<PathBuf>) {
-        self.published_dir = dir;
-    }
-
-    /// Returns the configured published weights cache directory.
-    pub fn published_dir(&self) -> Option<&Path> {
-        self.published_dir.as_deref()
+    crate::util::delegate_methods! {
+        /// Sets the `folo weights` cache directory listed as published models.
+        pub fn set_published(&mut self, dir: Option<PathBuf>) => { self.published_dir = dir; };
+        /// Returns the configured published weights cache directory.
+        pub fn published_dir(&self) -> Option<&Path> => self.published_dir.as_deref();
+        /// Lists downloaded published weights as models.
+        pub fn published(&self) -> Vec<ModelRef> => self.published_dir.as_deref().map_or_else(Vec::new, |dir| folo_api::weights::PUBLISHED.iter().filter_map(|p| self.published_entry(dir, p)).collect());
+        /// Looks up one downloaded published model by `name`.
+        pub fn published_model(&self, name: &str) -> Option<ModelRef> => self.published_entry(self.published_dir.as_ref()?, folo_api::weights::find(name)?);
+        /// Directory scanned for `.folo` files.
+        pub fn models_dir(&self) -> PathBuf => self.data_dir.join("models");
+        /// Reads header metadata for `path`, cached by [`FileKey`].
+        pub fn meta(&self, path: &Path) -> Result<Arc<FileMeta>> => self.meta_inner(path, true);
     }
 
     fn published_entry(&self, dir: &Path, p: &folo_api::weights::Published) -> Option<ModelRef> {
@@ -213,22 +208,6 @@ impl Models {
         }
     }
 
-    /// Lists downloaded published weights as models.
-    pub fn published(&self) -> Vec<ModelRef> {
-        let Some(dir) = &self.published_dir else { return Vec::new() };
-        folo_api::weights::PUBLISHED.iter().filter_map(|p| self.published_entry(dir, p)).collect()
-    }
-
-    /// Looks up one downloaded published model by `name`.
-    pub fn published_model(&self, name: &str) -> Option<ModelRef> {
-        self.published_entry(self.published_dir.as_ref()?, folo_api::weights::find(name)?)
-    }
-
-    /// Directory scanned for `.folo` files.
-    pub fn models_dir(&self) -> PathBuf {
-        self.data_dir.join("models")
-    }
-
     fn meta_inner(&self, path: &Path, insert_on_miss: bool) -> Result<Arc<FileMeta>> {
         let key = FileKey::of(path).map_err(|e| Error::internal(format!("{}: {e}", path.display())))?;
         if let Some((k, m)) = lock_m(&self.meta).get(path)
@@ -242,11 +221,6 @@ impl Models {
             guard.insert(path.to_path_buf(), (key, m.clone()));
         }
         Ok(m)
-    }
-
-    /// Reads header metadata for `path`, cached by [`FileKey`].
-    pub fn meta(&self, path: &Path) -> Result<Arc<FileMeta>> {
-        self.meta_inner(path, true)
     }
 
     fn file_model_at(&self, path: PathBuf, insert_meta: bool, insert_by_id: bool) -> Option<ModelRef> {

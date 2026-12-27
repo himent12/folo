@@ -14,6 +14,7 @@ use folo_api::{
 };
 
 use crate::error::{Error, Result};
+use crate::util::lock_m;
 
 const CAPACITY: usize = 8;
 const TTL: Duration = Duration::from_secs(30 * 60);
@@ -48,7 +49,7 @@ impl State {
 
 impl Job {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        lock_m(&self.state)
     }
 
     // The worker never holds this lock across model, simulator or encoding calls.
@@ -95,7 +96,7 @@ impl History {
 
 impl Lab {
     fn history(&self) -> MutexGuard<'_, History> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        lock_m(&self.0)
     }
 
     // Start the worker under the admission lock so shutdown cannot miss it. Publish the new
@@ -107,11 +108,9 @@ impl Lab {
         start: impl FnOnce(&Arc<Job>) -> Result<T>,
     ) -> Result<T> {
         if !(1..=WORLD_RL_MAX_ITERATIONS).contains(&config.iterations) {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                format!("iterations must be between 1 and {WORLD_RL_MAX_ITERATIONS}"),
-            ));
+            return Err(Error::invalid_config(format!(
+                "iterations must be between 1 and {WORLD_RL_MAX_ITERATIONS}"
+            )));
         }
         let mut history = self.history();
         if history.closed {
@@ -125,9 +124,7 @@ impl Lab {
                 || !id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
                 || history.jobs.iter().any(|job| job.lock().data.id == id)
             {
-                return Err(Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_config",
+                return Err(Error::invalid_config(
                     "Use a fresh request_id with 32 lowercase hexadecimal digits.",
                 ));
             }

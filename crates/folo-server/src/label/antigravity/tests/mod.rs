@@ -32,26 +32,18 @@ const NEON_XH: &str = "gemini-4-neon-xhigh";
 const BOTH: &[&str] = &[NEON, FLASH];
 const FLASH_NOT_NEON: &str = "selected model `gemini-3.8-flash` instead of requested `gemini-4-neon`";
 
-fn opt(id: &str, cur: &str, vals: &[&str]) -> Value {
-    let options: Vec<Value> = vals.iter().map(|v| json!({ "value": v })).collect();
-    json!({ "id": id, "category": id, "currentValue": cur, "options": options })
-}
-fn opt1(id: &str, v: &str) -> Value {
-    opt(id, v, &[v])
-}
-fn rpc(id: Option<u64>, r: Value) -> StdoutLine {
-    StdoutLine::Line(json!({ "jsonrpc": "2.0", "id": id, "result": r }).to_string())
-}
-fn upd(u: Value) -> StdoutLine {
-    StdoutLine::Line(
-        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": u } }).to_string(),
-    )
-}
-fn cfg_upd(opts: &[Value]) -> StdoutLine {
-    upd(json!({ "sessionUpdate": "config_option_update", "configOptions": opts }))
-}
-fn usage_upd(i: u64, o: u64) -> StdoutLine {
-    upd(json!({ "sessionUpdate": "usage_update", "inputTokens": i, "outputTokens": o }))
+crate::util::delegate_methods! {
+    fn opt(id: &str, cur: &str, vals: &[&str]) -> Value => json!({ "id": id, "category": id, "currentValue": cur, "options": vals.iter().map(|v| json!({ "value": v })).collect::<Vec<_>>() });
+    fn opt1(id: &str, v: &str) -> Value => opt(id, v, &[v]);
+    fn rpc(id: Option<u64>, r: Value) -> StdoutLine => StdoutLine::Line(json!({ "jsonrpc": "2.0", "id": id, "result": r }).to_string());
+    fn upd(u: Value) -> StdoutLine => StdoutLine::Line(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": u } }).to_string());
+    fn cfg_upd(opts: &[Value]) -> StdoutLine => upd(json!({ "sessionUpdate": "config_option_update", "configOptions": opts }));
+    fn usage_upd(i: u64, o: u64) -> StdoutLine => upd(json!({ "sessionUpdate": "usage_update", "inputTokens": i, "outputTokens": o }));
+    fn sess(opts: &[Value]) -> Value => json!({ "sessionId": "s1", "configOptions": opts });
+    fn end_prompt(tx: &mpsc::Sender<StdoutLine>, id: Option<u64>) => { let _ = tx.send(upd(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[]}" } }))); let _ = tx.send(rpc(id, json!({ "stopReason": "end_turn" }))); };
+    fn cfg_res(v: &[Value]) -> Value => json!({ "configOptions": v });
+    fn u_io(i: u64, o: u64) -> LabelUsage => LabelUsage { calls: 1, input_tokens: i, output_tokens: o, ..Default::default() };
+    fn mk_work(tag: &str) -> (TestDir, std::path::PathBuf) => { let dir = TestDir::new(tag); let work = dir.join("work"); std::fs::create_dir_all(&work).unwrap(); (dir, work) };
 }
 fn init_ok(id: Option<u64>, append: bool, close: bool) -> StdoutLine {
     let mut caps = json!({ "promptCapabilities": { "image": true } });
@@ -62,26 +54,6 @@ fn init_ok(id: Option<u64>, append: bool, close: bool) -> StdoutLine {
         caps["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": true } } });
     }
     rpc(id, json!({ "protocolVersion": 1, "agentCapabilities": caps }))
-}
-fn sess(opts: &[Value]) -> Value {
-    json!({ "sessionId": "s1", "configOptions": opts })
-}
-fn end_prompt(tx: &mpsc::Sender<StdoutLine>, id: Option<u64>) {
-    let c = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "{\"images\":[]}" } });
-    let _ = tx.send(upd(c));
-    let _ = tx.send(rpc(id, json!({ "stopReason": "end_turn" })));
-}
-fn cfg_res(v: &[Value]) -> Value {
-    json!({ "configOptions": v })
-}
-fn u_io(i: u64, o: u64) -> LabelUsage {
-    LabelUsage { calls: 1, input_tokens: i, output_tokens: o, ..Default::default() }
-}
-fn mk_work(tag: &str) -> (TestDir, std::path::PathBuf) {
-    let dir = TestDir::new(tag);
-    let work = dir.join("work");
-    std::fs::create_dir_all(&work).unwrap();
-    (dir, work)
 }
 
 fn drive_ex(

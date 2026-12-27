@@ -52,43 +52,15 @@ fn env_session(model_id: &str, env: &str, seed: u64, extra: Value) -> Value {
 }
 
 impl Http {
-    async fn session(&self, request: Value) -> WorldSession {
-        self.created("/api/world/sessions", request).await
-    }
-
-    async fn checkpoint_session(&self, run_id: &str, seed: u64, extra: Value) -> WorldSession {
-        let body = json!({
-            "run_id": run_id,
-            "init": { "kind": "env_seed", "env": "arena", "seed": seed },
-            "denoise_steps": 1
-        });
-        self.session(merge(body, extra)).await
-    }
-
-    async fn live_session(&self, session: &WorldSession) -> WorldSession {
-        self.get(&format!("/api/world/sessions/{}", session.id)).await
-    }
-
-    async fn step(&self, session: &WorldSession, body: Value) -> WorldStepResponse {
-        self.post_ok(&format!("/api/world/sessions/{}/step", session.id), body).await
-    }
-
-    async fn rollout(&self, session: &WorldSession, body: Value) -> WorldRolloutResponse {
-        self.post_ok(&format!("/api/world/sessions/{}/rollout", session.id), body).await
-    }
-
-    async fn reset(&self, session: &WorldSession, body: Value) -> WorldSession {
-        self.post_ok(&format!("/api/world/sessions/{}/reset", session.id), body).await
-    }
-
-    async fn reset_from_png(&self, session: &WorldSession, bytes: &[u8], format: &str) -> WorldSession {
-        let init = json!({ "kind": "frame_base64", "png_base64": BASE64.encode(bytes) });
-        self.reset(session, json!({ "init": init, "format": format })).await
-    }
-
-    async fn eval_episode(&self, model: &str, seed: u64) -> WorldEvalReport {
-        let body = json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": seed });
-        self.post_ok(&format!("/api/world/models/{model}/eval"), body).await
+    test_fns! {
+        async fn session(&self, request: Value) -> WorldSession => self.created("/api/world/sessions", request).await;
+        async fn checkpoint_session(&self, run_id: &str, seed: u64, extra: Value) -> WorldSession => self.session(merge(json!({ "run_id": run_id, "init": { "kind": "env_seed", "env": "arena", "seed": seed }, "denoise_steps": 1 }), extra)).await;
+        async fn live_session(&self, session: &WorldSession) -> WorldSession => self.get(&format!("/api/world/sessions/{}", session.id)).await;
+        async fn step(&self, session: &WorldSession, body: Value) -> WorldStepResponse => self.post_ok(&format!("/api/world/sessions/{}/step", session.id), body).await;
+        async fn rollout(&self, session: &WorldSession, body: Value) -> WorldRolloutResponse => self.post_ok(&format!("/api/world/sessions/{}/rollout", session.id), body).await;
+        async fn reset(&self, session: &WorldSession, body: Value) -> WorldSession => self.post_ok(&format!("/api/world/sessions/{}/reset", session.id), body).await;
+        async fn reset_from_png(&self, session: &WorldSession, bytes: &[u8], format: &str) -> WorldSession => self.reset(session, json!({ "init": { "kind": "frame_base64", "png_base64": BASE64.encode(bytes) }, "format": format })).await;
+        async fn eval_episode(&self, model: &str, seed: u64) -> WorldEvalReport => self.post_ok(&format!("/api/world/models/{model}/eval"), json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": seed })).await;
     }
 }
 

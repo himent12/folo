@@ -22,6 +22,10 @@ use crate::runs::append_line;
 pub(super) use crate::runs::shutting_down;
 use crate::runs::{TrainingQueue, now, run_files};
 use crate::store::{ImageData, SseFrame};
+use crate::util::{
+    delegate_methods, lock_m, read_json, read_rw, remove_dir_if_exists, sort_newest, write_pretty,
+    write_pretty_warn, write_rw,
+};
 
 use super::datasets::WorldDatasets;
 use super::models::WorldModels;
@@ -80,29 +84,24 @@ impl WorldRunEntry {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, RunState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, RunState> => lock_m(&self.state);
+        pub(crate) fn id(&self) -> &str => &self.id;
+        pub(crate) fn dir(&self) -> &Path => &self.dir;
+        pub(crate) fn stop_requested(&self) -> bool => self.stop.load(Ordering::Acquire);
+        pub(crate) fn is_deleted(&self) -> bool => self.lock().deleted;
+        pub(crate) fn finish_outcome(&self, status: RunStatus, error: Option<String>, error_code: Option<String>) => { let mut st = self.lock(); st.claimed = false; self.finish(&mut st, status, error, error_code); };
+        pub(crate) fn clear_model_id(&self) => { let mut st = self.lock(); if st.file.run.model_id.take().is_some() { self.persist(&st); } };
+        pub(crate) fn replace_model_id_if(&self, from: &str, to: Option<String>) => { let mut st = self.lock(); if st.file.run.model_id.as_deref() == Some(from) { st.file.run.model_id = to; self.persist(&st); } };
+        pub(super) fn persist_checked(&self, st: &RunState) -> Result<()> => write_pretty(&self.dir.join("run.json"), &st.file);
+        pub(super) fn persist(&self, st: &RunState) => write_pretty_warn(&self.dir.join("run.json"), &st.file);
+        pub(super) fn broadcast(&self, ev: &WorldEvent) => if self.sse_tx.receiver_count() > 0 { let _ = self.sse_tx.send(SseFrame::world(ev)); };
+        pub(super) fn status_event(r: &WorldRun) -> StatusEvent => StatusEvent::new(r.status, r.error.clone()).with_length(r.epochs, r.steps_per_epoch).with_error_code(r.error_code.clone());
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
         let st = self.lock();
         if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
-    }
-
-    pub(crate) fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub(crate) fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn is_deleted(&self) -> bool {
-        self.lock().deleted
     }
 
     pub(crate) fn run(&self) -> WorldRun {
@@ -198,7 +197,7 @@ impl WorldRunEntry {
 
     fn read_manifest(&self, epoch: u32) -> (PathBuf, Option<WorldRunSamples>) {
         let path = self.dir.join("samples").join(format!("epoch_{epoch:03}.json"));
-        let manifest = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let manifest = read_json(&path);
         (path, manifest)
     }
 
@@ -209,11 +208,7 @@ impl WorldRunEntry {
 
     pub(crate) fn record_sample(&self, mut sample: WorldSample, png: &[u8]) -> Result<()> {
         if !is_valid_sample_id(&sample.sample_id) {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_body",
-                format!("invalid sample_id '{}'", sample.sample_id),
-            ));
+            return Err(Error::invalid_body(format!("invalid sample_id '{}'", sample.sample_id)));
         }
         let (manifest_path, existing) = self.read_manifest(sample.epoch);
         let mut manifest =
@@ -225,10 +220,7 @@ impl WorldRunEntry {
             .map_err(|e| Error::io(format!("writing sample png: {e}")))?;
         sample.filmstrip_url = format!("/api/world/runs/{}/samples/{}.png", self.id, sample.sample_id);
         manifest.samples.push(sample.clone());
-        let json_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| Error::internal(format!("serializing world samples: {e}")))?;
-        write_atomic(&manifest_path, &json_bytes)
-            .map_err(|e| Error::io(format!("writing sample manifest: {e}")))?;
+        write_pretty(&manifest_path, &manifest)?;
         self.broadcast(&WorldEvent::Sample(sample));
         Ok(())
     }
@@ -240,57 +232,8 @@ impl WorldRunEntry {
         self.broadcast(&WorldEvent::Log(line));
     }
 
-    pub(crate) fn finish_outcome(
-        &self,
-        status: RunStatus,
-        error: Option<String>,
-        error_code: Option<String>,
-    ) {
-        let mut st = self.lock();
-        st.claimed = false;
-        self.finish(&mut st, status, error, error_code);
-    }
-
-    pub(crate) fn clear_model_id(&self) {
-        let mut st = self.lock();
-        if st.file.run.model_id.take().is_some() {
-            self.persist(&st);
-        }
-    }
-
-    pub(crate) fn replace_model_id_if(&self, from: &str, to: Option<String>) {
-        let mut st = self.lock();
-        if st.file.run.model_id.as_deref() == Some(from) {
-            st.file.run.model_id = to;
-            self.persist(&st);
-        }
-    }
-
-    pub(super) fn persist_checked(&self, st: &RunState) -> Result<()> {
-        let path = self.dir.join("run.json");
-        crate::util::write_pretty(&path, &st.file)
-    }
-
-    pub(super) fn persist(&self, st: &RunState) {
-        if let Err(e) = self.persist_checked(st) {
-            tracing::warn!("{e}");
-        }
-    }
-
-    pub(super) fn broadcast(&self, ev: &WorldEvent) {
-        if self.sse_tx.receiver_count() > 0 {
-            let _ = self.sse_tx.send(SseFrame::world(ev));
-        }
-    }
-
     pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
         self.record_log(LogLine { t: now(), level, message: message.into() });
-    }
-
-    pub(super) fn status_event(r: &WorldRun) -> StatusEvent {
-        StatusEvent::new(r.status, r.error.clone())
-            .with_length(r.epochs, r.steps_per_epoch)
-            .with_error_code(r.error_code.clone())
     }
 
     pub(super) fn finish(
@@ -327,9 +270,13 @@ pub struct WorldRuns {
 }
 
 impl WorldRuns {
-    /// Opens `<data_dir>/world/runs`, recovering any stale active runs.
-    pub fn open(dir: PathBuf, datasets: Arc<WorldDatasets>) -> Arc<Self> {
-        Self::open_with_cloud(dir, datasets, None)
+    delegate_methods! {
+        /// Opens `<data_dir>/world/runs`, recovering any stale active runs.
+        pub fn open(dir: PathBuf, datasets: Arc<WorldDatasets>) -> Arc<Self> => Self::open_with_cloud(dir, datasets, None);
+        pub(crate) fn attach_models(&self, models: Weak<WorldModels>) => { let _ = self.models.set(models); };
+        pub(crate) fn set_tiny_scale(&self, on: bool) => self.tiny_scale.store(on, Ordering::SeqCst);
+        pub(crate) fn entries(&self) -> Vec<Arc<WorldRunEntry>> => read_rw(&self.list).clone();
+        pub(crate) fn get_entry(&self, id: &str) -> Result<Arc<WorldRunEntry>> => read_rw(&self.list).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_run_not_found(id));
     }
 
     /// Opens `<data_dir>/world/runs` with an optional cloud control plane.
@@ -368,34 +315,12 @@ impl WorldRuns {
         })
     }
 
-    pub(crate) fn attach_models(&self, models: Weak<WorldModels>) {
-        let _ = self.models.set(models);
-    }
-
     pub(super) fn resolve_vae(&self, id: &str) -> Result<(PathBuf, folo_world::WorldVaeMeta)> {
         self.models
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::internal("world model registry is not attached to world runs"))?
             .resolve_vae(id)
-    }
-
-    pub(crate) fn set_tiny_scale(&self, on: bool) {
-        self.tiny_scale.store(on, Ordering::SeqCst);
-    }
-
-    pub(crate) fn entries(&self) -> Vec<Arc<WorldRunEntry>> {
-        self.list.read().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    pub(crate) fn get_entry(&self, id: &str) -> Result<Arc<WorldRunEntry>> {
-        self.list
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-            .ok_or_else(|| err_run_not_found(id))
     }
 
     /// Lists all world runs, newest first.
@@ -417,7 +342,7 @@ impl WorldRuns {
                 r
             })
             .collect();
-        runs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut runs, |r| (&r.created, &r.id));
         runs
     }
 
@@ -437,14 +362,10 @@ impl WorldRuns {
             if st.file.run.status.is_active() || st.claimed {
                 return Err(err_run_active(id));
             }
-            if let Err(err) = std::fs::remove_dir_all(&e.dir)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(Error::io(format!("removing {}: {err}", e.dir.display())));
-            }
+            remove_dir_if_exists(&e.dir)?;
             st.deleted = true;
         }
-        self.list.write().unwrap_or_else(|p| p.into_inner()).retain(|x| x.id != id);
+        write_rw(&self.list).retain(|x| x.id != id);
         Ok(())
     }
 
@@ -531,6 +452,41 @@ pub fn is_valid_sample_id(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Constructs an initial queued [`WorldRun`] record shared by real and mock world runs.
+pub(crate) fn queued_world_run(
+    id: String,
+    config: folo_api::WorldTrainConfig,
+    device: String,
+    dataset_name: Option<String>,
+    created: String,
+    cloud: Option<RunCloud>,
+) -> WorldRun {
+    WorldRun {
+        id,
+        name: config.name.clone(),
+        status: RunStatus::Queued,
+        epochs: config.epochs,
+        config,
+        created,
+        started: None,
+        finished: None,
+        epoch: 0,
+        step: 0,
+        steps_per_epoch: 0,
+        eta_s: None,
+        best: None,
+        device,
+        model_id: None,
+        error: None,
+        error_code: None,
+        queue_position: None,
+        dataset_name,
+        cloud,
+        has_checkpoint: false,
+        has_best: false,
+    }
+}
+
 /// Returns `wm_<suffix>` for a world run's `best.folo`, or `wm_<suffix>-last` for `last.folo`.
 pub fn world_run_model_id(run_id: &str, last: bool) -> String {
     let suffix = run_id.strip_prefix("wrun_").unwrap_or(run_id);
@@ -562,30 +518,9 @@ mod tests {
     fn test_entry(dir: &Path) -> WorldRunEntry {
         let config: WorldTrainConfig =
             serde_json::from_value(serde_json::json!({ "dataset_id": "wds_1" })).unwrap();
-        let run = WorldRun {
-            id: "wrun_test1".into(),
-            name: "test".into(),
-            status: RunStatus::Running,
-            config,
-            created: now(),
-            started: None,
-            finished: None,
-            epoch: 1,
-            epochs: 1,
-            step: 1,
-            steps_per_epoch: 1,
-            eta_s: None,
-            best: None,
-            device: "cpu".into(),
-            model_id: None,
-            error: None,
-            error_code: None,
-            queue_position: None,
-            dataset_name: None,
-            cloud: None,
-            has_checkpoint: false,
-            has_best: false,
-        };
+        let mut run = queued_world_run("wrun_test1".into(), config, "cpu".into(), None, now(), None);
+        (run.name, run.status, run.epoch, run.epochs, run.step, run.steps_per_epoch) =
+            ("test".into(), RunStatus::Running, 1, 1, 1, 1);
         WorldRunEntry::new(
             run.id.clone(),
             dir.to_path_buf(),

@@ -124,31 +124,24 @@ pub fn user_prompt(
 /// compliant: every object node has closed `properties`, `additionalProperties: false`, and every
 /// property key listed in `required`).
 pub fn reply_schema() -> Value {
+    let s = serde_json::json!({ "type": "string" });
     serde_json::json!({
-        "type": "object",
+        "type": "object", "required": ["environments", "rationale"], "additionalProperties": false,
         "properties": {
             "environments": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": MAX_ENV_COUNT,
+                "type": "array", "minItems": 1, "maxItems": MAX_ENV_COUNT,
                 "items": {
-                    "type": "object",
-                    "properties": {
-                        "description": { "type": "string" },
-                        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard", "adversarial"] },
-                        "name": { "type": "string" },
-                        "objectives_json": { "type": "string" },
-                        "rationale": { "type": "string" },
-                        "spec_json": { "type": "string" }
-                    },
+                    "type": "object", "additionalProperties": false,
                     "required": ["description", "difficulty", "name", "objectives_json", "rationale", "spec_json"],
-                    "additionalProperties": false
+                    "properties": {
+                        "description": s,
+                        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard", "adversarial"] },
+                        "name": s, "objectives_json": s, "rationale": s, "spec_json": s,
+                    }
                 }
             },
-            "rationale": { "type": "string" }
-        },
-        "required": ["environments", "rationale"],
-        "additionalProperties": false
+            "rationale": s
+        }
     })
 }
 
@@ -628,20 +621,10 @@ pub(crate) fn generate_envs(
 mod tests {
     use super::*;
 
-    fn check_strict(v: &Value) {
-        crate::util::assert_openai_strict_schema(v);
-    }
-
-    #[test]
-    fn reply_schema_is_openai_strict_compliant() {
-        let schema = reply_schema();
-        check_strict(&schema);
-    }
-
     #[test]
     fn system_prompt_is_single_line_and_parser_normalizes_and_validates_both_formats() {
         assert!(!SYSTEM.contains('\n'), "SYSTEM must be single-line for Windows .cmd shims");
-        check_strict(&reply_schema());
+        crate::util::assert_openai_strict_schema(&reply_schema());
 
         let space = ActionSpace::Discrete {
             names: vec!["stay".into(), "up".into(), "down".into(), "left".into(), "right".into()],
@@ -678,64 +661,50 @@ mod tests {
 }
 ```"#;
         let (rat, envs) = parse_generated_envs(raw_obj, [64, 64], &space, &classes, 4).unwrap();
-        assert_eq!(rat.as_deref(), Some("Progressive navigation curriculum."));
-        assert_eq!(envs.len(), 1);
-        assert_eq!(envs[0].spec.resolution, [64, 64]);
-        assert_eq!(envs[0].spec.action_space, space);
-        assert_eq!(envs[0].difficulty, RlEnvDifficulty::Easy);
-        assert_eq!(envs[0].objectives.len(), 2);
-        assert!(envs[0].classes.contains(&"drone".to_string()));
-        assert!(envs[0].classes.contains(&"beacon".to_string()));
+        assert_eq!(
+            (
+                rat.as_deref(),
+                envs.len(),
+                envs[0].spec.resolution,
+                &envs[0].spec.action_space,
+                envs[0].difficulty,
+                envs[0].objectives.len()
+            ),
+            (Some("Progressive navigation curriculum."), 1, [64, 64], &space, RlEnvDifficulty::Easy, 2)
+        );
+        assert!(
+            envs[0].classes.contains(&"drone".to_string()) && envs[0].classes.contains(&"beacon".to_string())
+        );
 
         // 2. Strict JSON-string `spec_json` + `objectives_json` format (Codex --output-schema)
-        let spec_str = serde_json::json!({
-            "name": "Storm Corridor",
-            "description": "Evade storms to collect beacons.",
-            "resolution": [64, 64],
-            "fps": 15.0,
-            "max_steps": 64,
-            "player": { "class_name": "drone", "radius": 0.05, "speed": 0.05, "start_pos": [0.5, 0.5], "hp": 3 },
-            "walls": [],
-            "entities": [
-                { "class_name": "beacon", "role": "target", "count": 2, "radius": 0.05, "speed": 0.01 },
-                { "class_name": "storm", "role": "hazard", "count": 1, "radius": 0.05, "speed": 0.02 }
-            ],
-            "rules": {
-                "step_reward": 0.0,
-                "approach_class": "beacon",
-                "approach_weight": 0.5,
-                "contacts": [{ "with_class": "beacon", "reward": 2.0, "effect": "collect_respawn" }]
-            }
-        })
-        .to_string();
-        let objectives_str = serde_json::json!([
-            { "kind": "neural_reward", "weight": 1.0 },
-            { "kind": "keep_visible", "class_name": "beacon", "bonus": 0.4 }
-        ])
-        .to_string();
+        let spec_str = r#"{"name":"Storm Corridor","description":"Evade storms to collect beacons.","resolution":[64,64],"fps":15.0,"max_steps":64,"player":{"class_name":"drone","radius":0.05,"speed":0.05,"start_pos":[0.5,0.5],"hp":3},"walls":[],"entities":[{"class_name":"beacon","role":"target","count":2,"radius":0.05,"speed":0.01},{"class_name":"storm","role":"hazard","count":1,"radius":0.05,"speed":0.02}],"rules":{"step_reward":0.0,"approach_class":"beacon","approach_weight":0.5,"contacts":[{"with_class":"beacon","reward":2.0,"effect":"collect_respawn"}]}}"#;
+        let objectives_str = r#"[{"kind":"neural_reward","weight":1.0},{"kind":"keep_visible","class_name":"beacon","bonus":0.4}]"#;
         let strict_reply = serde_json::json!({
             "rationale": "Strict schema curriculum.",
-            "environments": [{
-                "name": "Storm Corridor",
-                "description": "Evade storms to collect beacons.",
-                "difficulty": "hard",
-                "rationale": "Tests dodging.",
-                "objectives_json": objectives_str,
-                "spec_json": spec_str
-            }]
+            "environments": [{ "name": "Storm Corridor", "description": "Evade storms to collect beacons.", "difficulty": "hard", "rationale": "Tests dodging.", "objectives_json": objectives_str, "spec_json": spec_str }]
         })
         .to_string();
         let (rat2, envs2) = parse_generated_envs(&strict_reply, [64, 64], &space, &classes, 4).unwrap();
-        assert_eq!(rat2.as_deref(), Some("Strict schema curriculum."));
-        assert_eq!(envs2.len(), 1);
-        assert_eq!(envs2[0].name, "Storm Corridor");
-        assert_eq!(envs2[0].difficulty, RlEnvDifficulty::Hard);
-        assert_eq!(envs2[0].objectives.len(), 2);
-        assert!(envs2[0].classes.contains(&"storm".to_string()));
-
-        assert!(parse_generated_envs("not json at all", [64, 64], &space, &classes, 4).is_err());
+        assert_eq!(
+            (
+                rat2.as_deref(),
+                envs2.len(),
+                envs2[0].name.as_str(),
+                envs2[0].difficulty,
+                envs2[0].objectives.len()
+            ),
+            (Some("Strict schema curriculum."), 1, "Storm Corridor", RlEnvDifficulty::Hard, 2)
+        );
         assert!(
-            parse_generated_envs(r#"{"rationale":"x","environments":[]}"#, [64, 64], &space, &classes, 4)
+            envs2[0].classes.contains(&"storm".to_string())
+                && parse_generated_envs("not json at all", [64, 64], &space, &classes, 4).is_err()
+                && parse_generated_envs(
+                    r#"{"rationale":"x","environments":[]}"#,
+                    [64, 64],
+                    &space,
+                    &classes,
+                    4
+                )
                 .is_err()
         );
     }

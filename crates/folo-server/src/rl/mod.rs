@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use crate::error::{Error, Result};
+use crate::store::{ImageData, Store, Weights};
+use crate::util::{read_rw, write_rw};
 use folo_api::{
     CreateRlEnvRequest, GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, RegisterRlBaseModel,
     RlBaseModel, RlEnv, RlEnvDifficulty, RlEnvSource, RlPolicy, RlRun, RlRunConfig, RlRunMetrics,
@@ -37,11 +39,6 @@ use folo_api::{
 use folo_data::Image;
 use folo_data::world::ActionSpace;
 use folo_omni::OmniError;
-use tokio::sync::broadcast;
-
-use crate::error::{Error, Result};
-use crate::store::{ImageData, SseFrame, Store, Weights};
-use crate::util::{read_rw, write_rw};
 
 use base_models::RlBaseModels;
 use envs::RlEnvs;
@@ -53,14 +50,7 @@ use runs::RlRuns;
 pub type RlRunSseResync = crate::store::RunSseResync;
 
 /// Live SSE subscription to an RL training run's events.
-pub struct RlRunSseSubscription {
-    /// The run's initial `status` frame (sent first).
-    pub initial: SseFrame,
-    /// Subsequent live pre-serialized frames.
-    pub stream: broadcast::Receiver<SseFrame>,
-    /// Atomic status snapshot and tail-positioned receiver for lag recovery.
-    pub resync: Option<RlRunSseResync>,
-}
+pub type RlRunSseSubscription = crate::store::StatusSseSubscription;
 
 /// Query filters for listing RL environments (`GET /api/rl/envs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -208,94 +198,32 @@ impl RlService {
 }
 
 impl RlStore for RlService {
-    fn list_agents(&self, store: &dyn Store) -> Result<Vec<LabelAgent>> {
-        Ok(store.labeler()?.agents())
-    }
-
-    fn list_base_models(&self, store: &dyn Store) -> Result<Vec<RlBaseModel>> {
-        self.base_models.list(store, &self.policies)
-    }
-
-    fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel> {
-        self.base_models.register(req)
-    }
-
-    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> {
-        Ok(self.envs.list(filter))
-    }
-
-    fn get_env(&self, id: &str) -> Result<RlEnv> {
-        self.envs.get(id)
-    }
-
-    fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
-        self.envs.create(req)
-    }
-
-    fn generate_envs(&self, store: &dyn Store, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse> {
-        generate::generate_envs(
-            store,
-            &self.envs,
-            &self.base_models,
-            &self.policies,
-            &self.closing,
-            &self.root.join("tmp"),
-            req,
-        )
-    }
-
-    fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        self.envs.preview(id, seed, step)
-    }
-
-    fn delete_env(&self, id: &str) -> Result<()> {
-        self.envs.delete(id)
-    }
-
-    fn list_runs(&self) -> Result<Vec<RlRun>> {
-        Ok(self.runs.list())
-    }
-
-    fn create_run(&self, store: &dyn Store, config: RlRunConfig) -> Result<RlRun> {
-        let base = self.base_models.resolve(store, &self.policies, &config.base_model_id)?;
-        let default_device = read_rw(&self.device).clone();
-        self.runs.create(base, config, &default_device)
-    }
-
-    fn get_run(&self, id: &str) -> Result<RlRun> {
-        self.runs.get_run(id)
-    }
-
-    fn stop_run(&self, id: &str) -> Result<RlRun> {
-        self.runs.stop(id)
-    }
-
-    fn delete_run(&self, id: &str) -> Result<()> {
-        self.runs.delete(id)
-    }
-
-    fn run_metrics(&self, id: &str) -> Result<RlRunMetrics> {
-        self.runs.metrics(id)
-    }
-
-    fn subscribe_run_sse(&self, id: &str) -> Result<RlRunSseSubscription> {
-        self.runs.subscribe_sse(id)
-    }
-
-    fn list_policies(&self) -> Result<Vec<RlPolicy>> {
-        Ok(self.policies.list())
-    }
-
-    fn get_policy(&self, id: &str) -> Result<RlPolicy> {
-        self.policies.get(id)
-    }
-
-    fn policy_weights(&self, id: &str) -> Result<Weights> {
-        self.policies.weights(id)
-    }
-
-    fn delete_policy(&self, id: &str) -> Result<()> {
-        self.policies.delete(id)
+    crate::util::delegate_methods! {
+        fn list_agents(&self, store: &dyn Store) -> Result<Vec<LabelAgent>> => Ok(store.labeler()?.agents());
+        fn list_base_models(&self, store: &dyn Store) -> Result<Vec<RlBaseModel>> => self.base_models.list(store, &self.policies);
+        fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel> => self.base_models.register(req);
+        fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> => Ok(self.envs.list(filter));
+        fn get_env(&self, id: &str) -> Result<RlEnv> => self.envs.get(id);
+        fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> => self.envs.create(req);
+        fn generate_envs(&self, store: &dyn Store, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse> =>
+            generate::generate_envs(store, &self.envs, &self.base_models, &self.policies, &self.closing, &self.root.join("tmp"), req);
+        fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> => self.envs.preview(id, seed, step);
+        fn delete_env(&self, id: &str) -> Result<()> => self.envs.delete(id);
+        fn list_runs(&self) -> Result<Vec<RlRun>> => Ok(self.runs.list());
+        fn create_run(&self, store: &dyn Store, config: RlRunConfig) -> Result<RlRun> => {
+            let base = self.base_models.resolve(store, &self.policies, &config.base_model_id)?;
+            let default_device = read_rw(&self.device).clone();
+            self.runs.create(base, config, &default_device)
+        };
+        fn get_run(&self, id: &str) -> Result<RlRun> => self.runs.get_run(id);
+        fn stop_run(&self, id: &str) -> Result<RlRun> => self.runs.stop(id);
+        fn delete_run(&self, id: &str) -> Result<()> => self.runs.delete(id);
+        fn run_metrics(&self, id: &str) -> Result<RlRunMetrics> => self.runs.metrics(id);
+        fn subscribe_run_sse(&self, id: &str) -> Result<RlRunSseSubscription> => self.runs.subscribe_sse(id);
+        fn list_policies(&self) -> Result<Vec<RlPolicy>> => Ok(self.policies.list());
+        fn get_policy(&self, id: &str) -> Result<RlPolicy> => self.policies.get(id);
+        fn policy_weights(&self, id: &str) -> Result<Weights> => self.policies.weights(id);
+        fn delete_policy(&self, id: &str) -> Result<()> => self.policies.delete(id);
     }
 }
 
@@ -345,40 +273,36 @@ pub fn omni_error(err: OmniError) -> Error {
     }
 }
 
-macro_rules! rl_err_fn {
-    ($(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) => $status:ident, $code:literal, $msg:expr, $hint:expr) => {
-        $(#[$m])*
-        $vis fn $name($($arg: $ty),*) -> Error { Error::new(StatusCode::$status, $code, $msg).hint($hint) }
-    };
-    ($(#[$m:meta])* $vis:vis fn $name:ident($msg:ident) => $code:literal) => {
-        $(#[$m])*
-        $vis fn $name($msg: impl Into<String>) -> Error { Error::new(StatusCode::BAD_REQUEST, $code, $msg) }
-    };
+/// `400 invalid_body`.
+pub fn err_invalid_body(msg: impl Into<String>) -> Error {
+    Error::invalid_body(msg)
+}
+/// `400 invalid_config`.
+pub fn err_invalid_config(msg: impl Into<String>) -> Error {
+    Error::invalid_config(msg)
 }
 
-rl_err_fn!(/// `400 invalid_body`.
-    pub fn err_invalid_body(msg) => "invalid_body");
-rl_err_fn!(/// `400 invalid_config`.
-    pub fn err_invalid_config(msg) => "invalid_config");
-rl_err_fn!(/// `404 model_not_found` for an RL base model.
+crate::error::define_err_fns! {
+    /// `404 model_not_found` for an RL base model.
     pub fn err_base_model_not_found(id: &str) => NOT_FOUND, "model_not_found",
-    format!("RL base model '{id}' does not exist"), "GET /api/rl/base-models lists the available base models");
-rl_err_fn!(/// `404 world_env_not_found` for an RL environment.
+        format!("RL base model '{id}' does not exist"), "GET /api/rl/base-models lists the available base models";
+    /// `404 world_env_not_found` for an RL environment.
     pub fn err_env_not_found(id: &str) => NOT_FOUND, "world_env_not_found",
-    format!("RL environment '{id}' does not exist"), "GET /api/rl/envs lists the available RL environments");
-rl_err_fn!(/// `404 run_not_found` for an RL run.
+        format!("RL environment '{id}' does not exist"), "GET /api/rl/envs lists the available RL environments";
+    /// `404 run_not_found` for an RL run.
     pub fn err_run_not_found(id: &str) => NOT_FOUND, "run_not_found",
-    format!("RL run '{id}' does not exist"), "GET /api/rl/runs lists the RL training runs");
-rl_err_fn!(/// `404 model_not_found` for a saved RL policy.
+        format!("RL run '{id}' does not exist"), "GET /api/rl/runs lists the RL training runs";
+    /// `404 model_not_found` for a saved RL policy.
     pub fn err_policy_not_found(id: &str) => NOT_FOUND, "model_not_found",
-    format!("RL policy '{id}' does not exist"), "GET /api/rl/policies lists the saved RL policies");
-rl_err_fn!(/// `409 run_active` when attempting to delete an active RL run.
+        format!("RL policy '{id}' does not exist"), "GET /api/rl/policies lists the saved RL policies";
+    /// `409 run_active` when attempting to delete an active RL run.
     pub fn err_run_active(id: &str) => CONFLICT, "run_active",
-    format!("RL run '{id}' is still active"), format!("stop it first: POST /api/rl/runs/{id}/stop"));
-rl_err_fn!(/// `409 run_active` when attempting to delete an RL policy pinned by an active or queued RL run.
+        format!("RL run '{id}' is still active"), format!("stop it first: POST /api/rl/runs/{id}/stop");
+    /// `409 run_active` when attempting to delete an RL policy pinned by an active or queued RL run.
     pub fn err_policy_in_use(id: &str) => CONFLICT, "run_active",
-    format!("RL policy '{id}' is in use by an active RL run"),
-    "wait for queued or running RL runs using this policy to finish, or stop them first");
-rl_err_fn!(/// `409 run_not_active` when attempting to stop an already finished RL run.
+        format!("RL policy '{id}' is in use by an active RL run"),
+        "wait for queued or running RL runs using this policy to finish, or stop them first";
+    /// `409 run_not_active` when attempting to stop an already finished RL run.
     pub fn err_run_not_active(id: &str, status: &str) => CONFLICT, "run_not_active",
-    format!("RL run '{id}' is already {status}"), "nothing to stop: the RL run has already finished");
+        format!("RL run '{id}' is already {status}"), "nothing to stop: the RL run has already finished";
+}

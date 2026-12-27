@@ -244,24 +244,22 @@ mod tests {
             split_hint: Some(folo_api::Split::Train),
         })
         .unwrap();
-        assert_eq!(prov.clip, "game.mp4");
-        assert_eq!(prov.model_id.as_deref(), Some("m_base"));
-        assert_eq!(prov.model_name, None);
-        assert_eq!(prov.reasons, ["uncertain", "disappeared"]);
-        assert_eq!(prov.detail.as_deref(), Some("low margin"));
-        assert_eq!(prov.dhash.as_deref(), Some("0123456789abcdef"));
-
-        assert!(check_provenance(LabelImageProvenance { clip: " ".into(), ..prov.clone() }).is_err());
-        assert!(check_provenance(LabelImageProvenance { score: Some(f32::NAN), ..prov.clone() }).is_err());
-        assert!(
-            check_provenance(LabelImageProvenance { dhash: Some("xyz".into()), ..prov.clone() }).is_err()
+        assert_eq!(
+            (prov.clip.as_str(), prov.model_id.as_deref(), prov.model_name.as_deref()),
+            ("game.mp4", Some("m_base"), None)
         );
-        assert!(
-            check_provenance(LabelImageProvenance { dhash: Some("+0123456789abcde".into()), ..prov.clone() })
-                .is_err()
+        assert_eq!(
+            (prov.reasons.as_slice(), prov.detail.as_deref(), prov.dhash.as_deref()),
+            (&["uncertain".into(), "disappeared".into()][..], Some("low margin"), Some("0123456789abcdef"))
         );
-        assert!(
-            check_provenance(LabelImageProvenance { reasons: vec!["bad reason!".into()], ..prov }).is_err()
-        );
+        for bad in [
+            LabelImageProvenance { clip: " ".into(), ..prov.clone() },
+            LabelImageProvenance { score: Some(f32::NAN), ..prov.clone() },
+            LabelImageProvenance { dhash: Some("xyz".into()), ..prov.clone() },
+            LabelImageProvenance { dhash: Some("+0123456789abcde".into()), ..prov.clone() },
+            LabelImageProvenance { reasons: vec!["bad reason!".into()], ..prov },
+        ] {
+            assert!(check_provenance(bad).is_err());
+        }
     }
 }

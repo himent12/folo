@@ -16,7 +16,7 @@ use crate::index::requested_path;
 use crate::label::{agent_jpeg, agent_jpeg_of};
 use crate::models::read_meta;
 use crate::store::{ImageQuery, Store};
-use crate::util::{fnv1a, read_rw, rfc3339, unique_id, unix_now, write_rw};
+use crate::util::{fnv1a, read_rw, rfc3339, sort_newest, trimmed, unique_id, unix_now, write_rw};
 use crate::world::models::resolve_display_name;
 use crate::world::{
     WorldEpisodeQuery, check_guard, fallback_action_space, invalid_weights_err, open_regular_file,
@@ -206,7 +206,7 @@ impl RlBaseModels {
                 out.push(policy_descriptor(id, rec));
             }
         }
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut out, |m| (&m.created, &m.id));
         Ok(out)
     }
 
@@ -220,10 +220,9 @@ impl RlBaseModels {
 
         let display_name = resolve_display_name(req.name.as_deref(), &src, "model")?;
 
-        let vae_path = match req.vae_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let vae_path = match trimmed(req.vae_path.as_deref()) {
             Some(vp) => {
-                let vp_clean = requested_path(vp)?;
-                let vp_buf = PathBuf::from(&vp_clean);
+                let vp_buf = PathBuf::from(requested_path(vp)?);
                 check_guard(&vp_buf)?;
                 let _ = open_regular_file(&vp_buf)?;
                 inspect_world_vae_meta(&vp_buf)
@@ -235,8 +234,7 @@ impl RlBaseModels {
 
         let file = FoloFile::open(&src)
             .map_err(|e| invalid_weights_err(format!("not a readable .folo weights file: {e}")))?;
-        let fs = std::fs::metadata(&src).map_err(|e| Error::io(format!("stat {}: {e}", src.display())))?;
-        let size_bytes = fs.len();
+        let size_bytes = std::fs::metadata(&src).map_err(|e| Error::io_at("stat", &src, e))?.len();
         let created = rfc3339(unix_now());
         let canonical_path = folo_api::json::path(&src);
 

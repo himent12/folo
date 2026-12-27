@@ -113,21 +113,16 @@ impl std::ops::DerefMut for AcpSession<'_> {
 }
 
 impl AcpSession<'_> {
-    fn kill_err(&mut self, err: AgentError) -> AgentError {
-        self.kill_immediately = true;
-        err
-    }
-    fn cancel_err(&mut self) -> AgentError {
-        let u = self.usage.to_usage(0);
-        self.kill_err(AgentError::Cancelled(u))
+    crate::util::delegate_methods! {
+        fn kill_err(&mut self, err: AgentError) -> AgentError => { self.kill_immediately = true; err };
+        fn cancel_err(&mut self) -> AgentError => { let u = self.usage.to_usage(0); self.kill_err(AgentError::Cancelled(u)) };
+        fn exit_err(&mut self, kill: bool) -> AgentError => { self.kill_immediately |= kill; unexpected_exit(&self.usage, self.stderr_text) };
+        fn send_cancel(&mut self) => if !self.st.sid.is_empty() { let _ = (self.send)(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": self.st.sid } })); };
+        fn current_model(&self) -> Option<&str> => find_model_option(&self.config_options).and_then(|o| o.current_value.as_deref());
     }
     fn fail_err(&mut self, msg: impl Into<String>) -> AgentError {
         let f = Failure { used: self.usage.to_usage(0), ..Failure::new(msg) };
         self.kill_err(AgentError::Failed(f))
-    }
-    fn exit_err(&mut self, kill: bool) -> AgentError {
-        self.kill_immediately |= kill;
-        unexpected_exit(&self.usage, self.stderr_text)
     }
     fn check_active(&mut self) -> Result<(), AgentError> {
         if self.req.cancel.load(Ordering::Relaxed) {
@@ -139,19 +134,9 @@ impl AcpSession<'_> {
             Ok(())
         }
     }
-    fn send_cancel(&mut self) {
-        if !self.st.sid.is_empty() {
-            let _ = (self.send)(
-                &json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": self.st.sid } }),
-            );
-        }
-    }
     fn abort_policy(&mut self, msg: impl Into<String>) -> AgentError {
         self.send_cancel();
         self.fail_err(msg)
-    }
-    fn current_model(&self) -> Option<&str> {
-        find_model_option(&self.config_options).and_then(|o| o.current_value.as_deref())
     }
 
     fn apply_config_snapshot(&mut self, opts: Vec<ConfigOption>) {

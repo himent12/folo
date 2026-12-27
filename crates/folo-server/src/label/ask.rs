@@ -156,17 +156,11 @@ pub(crate) struct BatchState {
 }
 
 impl BatchState {
-    pub(crate) fn new(cancel: Arc<AtomicBool>) -> Self {
-        Self { cancel, soft_failures: AtomicU32::new(0), fatal: Mutex::new(None) }
-    }
-
-    pub(crate) fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn fail(&self, why: String, hint: Option<String>) {
-        self.fatal.lock().unwrap().get_or_insert((why, hint));
-        self.cancel.store(true, Ordering::Relaxed);
+    crate::util::delegate_methods! {
+        pub(crate) fn new(cancel: Arc<AtomicBool>) -> Self => Self { cancel, soft_failures: AtomicU32::new(0), fatal: Mutex::new(None) };
+        pub(crate) fn cancelled(&self) -> bool => self.cancel.load(Ordering::Relaxed);
+        pub(crate) fn fail(&self, why: String, hint: Option<String>) => { self.fatal.lock().unwrap().get_or_insert((why, hint)); self.cancel.store(true, Ordering::Relaxed); };
+        pub(crate) fn take_fatal(&self) -> Option<(String, Option<String>)> => self.fatal.lock().unwrap().take();
     }
 
     pub(crate) fn soft_failure(&self, why: &str, hint: Option<String>) {
@@ -174,10 +168,6 @@ impl BatchState {
         if self.soft_failures.fetch_add(1, Ordering::Relaxed) + 1 >= max {
             self.fail(format!("{max} calls in a row failed; the last one: {why}"), hint);
         }
-    }
-
-    pub(crate) fn take_fatal(&self) -> Option<(String, Option<String>)> {
-        self.fatal.lock().unwrap().take()
     }
 
     /// Runs [`ask`] and classifies soft vs. fatal failures; returns `None` when cancelled or fatal.

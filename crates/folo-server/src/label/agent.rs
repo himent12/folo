@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::util::lock_m;
 use folo_api::{LabelAgent, LabelAgentId, LabelEffort, LabelModel, LabelUsage};
 
 pub use super::ask::{BatchError, Event, MAX_CALLS, ask, failure_hint};
@@ -99,17 +100,13 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// A failure with `message` alone.
-    pub fn new(message: impl Into<String>) -> Failure {
-        Failure { message: message.into(), ..Failure::default() }
-    }
-    /// Whether the same call can get past it a little later ([`is_transient`]).
-    pub fn is_transient(&self) -> bool {
-        is_transient(&self.message, self.status)
-    }
-    /// The message capped to [`folo_api::codes::MAX_MESSAGE_CHARS`].
-    pub fn shown(&self) -> String {
-        folo_api::codes::cap(&self.message, folo_api::codes::MAX_MESSAGE_CHARS)
+    crate::util::delegate_methods! {
+        /// A failure with `message` alone.
+        pub fn new(message: impl Into<String>) -> Failure => Failure { message: message.into(), ..Failure::default() };
+        /// Whether the same call can get past it a little later ([`is_transient`]).
+        pub fn is_transient(&self) -> bool => is_transient(&self.message, self.status);
+        /// The message capped to [`folo_api::codes::MAX_MESSAGE_CHARS`].
+        pub fn shown(&self) -> String => folo_api::codes::cap(&self.message, folo_api::codes::MAX_MESSAGE_CHARS);
     }
 }
 
@@ -121,13 +118,15 @@ pub trait Agent: Send + Sync + 'static {
     fn info(&self) -> LabelAgent;
     /// Default images per call.
     fn default_batch(&self) -> usize;
-    /// Longest side in pixels of an image sent to this agent.
-    fn image_side(&self) -> u32 {
-        super::run::AGENT_IMAGE_SIDE
-    }
-    /// Whether the faster service tier is available for `model`.
-    fn check_fast(&self, _model: Option<&str>) -> Result<(), String> {
-        Err(format!("{} has no faster service tier", self.id().display_name()))
+    crate::util::delegate_methods! {
+        /// Longest side in pixels of an image sent to this agent.
+        fn image_side(&self) -> u32 => super::run::AGENT_IMAGE_SIDE;
+        /// Whether the faster service tier is available for `model`.
+        fn check_fast(&self, _model: Option<&str>) -> Result<(), String> => Err(format!("{} has no faster service tier", self.id().display_name()));
+        /// One-time run notice, if any.
+        fn notice(&self) -> Option<String> => None;
+        /// Actionable hint for a failure message.
+        fn hint(&self, _message: &str) -> Option<String> => None;
     }
     /// Resolves `(model, effort)` before a run or benchmark records them.
     fn resolve_request(
@@ -138,16 +137,8 @@ pub trait Agent: Send + Sync + 'static {
         let info = self.info();
         Ok((model.or(info.default_model), effort.unwrap_or(info.default_effort)))
     }
-    /// One-time run notice, if any.
-    fn notice(&self) -> Option<String> {
-        None
-    }
     /// Labels one batch: one model request, no tools.
     fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError>;
-    /// Actionable hint for a failure message.
-    fn hint(&self, _message: &str) -> Option<String> {
-        None
-    }
 }
 
 /// A probed value cached for [`PROBE_TTL`].
@@ -217,31 +208,17 @@ impl Cli {
         })
     }
 
-    /// The executable to start, or why there is none.
-    pub fn path(&self) -> Result<PathBuf, AgentError> {
-        self.found_pair()
-            .map(|(p, _)| p)
-            .ok_or_else(|| AgentError::Unavailable(format!("`{}` was not found on this machine", self.name)))
-    }
-
-    /// The version `--version` printed (`None`: not installed).
-    pub fn version(&self) -> Option<String> {
-        self.found_pair().map(|(_, v)| v)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remember(&self, path: &str, version: &str) {
-        self.probed.get_where(|_| false, || Some((PathBuf::from(path), version.into())));
-    }
-
-    /// Forgets the probe when it found `version`.
-    pub fn forget_version(&self, version: &str) {
-        self.probed.forget_if(|f| f.as_ref().is_some_and(|(_, v)| v == version));
-    }
-
-    /// How to make the CLI available.
-    pub fn hint(&self, install: &str) -> String {
-        format!("{install}, or point {} at its executable; then reload", self.env)
+    crate::util::delegate_methods! {
+        /// The executable to start, or why there is none.
+        pub fn path(&self) -> Result<PathBuf, AgentError> => self.found_pair().map(|(p, _)| p).ok_or_else(|| AgentError::Unavailable(format!("`{}` was not found on this machine", self.name)));
+        /// The version `--version` printed (`None`: not installed).
+        pub fn version(&self) -> Option<String> => self.found_pair().map(|(_, v)| v);
+        #[cfg(test)]
+        pub(crate) fn remember(&self, path: &str, version: &str) => { self.probed.get_where(|_| false, || Some((PathBuf::from(path), version.into()))); };
+        /// Forgets the probe when it found `version`.
+        pub fn forget_version(&self, version: &str) => self.probed.forget_if(|f| f.as_ref().is_some_and(|(_, v)| v == version));
+        /// How to make the CLI available.
+        pub fn hint(&self, install: &str) -> String => format!("{install}, or point {} at its executable; then reload", self.env);
     }
 
     pub(super) fn agent_info(
@@ -323,15 +300,10 @@ impl DoneSignal {
     pub(super) fn new() -> DoneSignal {
         DoneSignal { done: Mutex::new(false), cv: Condvar::new() }
     }
-    fn lock(&self) -> MutexGuard<'_, bool> {
-        self.done.lock().unwrap_or_else(|p| p.into_inner())
-    }
-    pub(super) fn mark(&self) {
-        *self.lock() = true;
-        self.cv.notify_all();
-    }
-    pub(super) fn is_done(&self) -> bool {
-        *self.lock()
+    crate::util::delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, bool> => lock_m(&self.done);
+        pub(super) fn mark(&self) => { *self.lock() = true; self.cv.notify_all(); };
+        pub(super) fn is_done(&self) -> bool => *self.lock();
     }
     pub(super) fn wait_timeout(&self, wait: Duration) -> bool {
         let done = self.lock();
@@ -383,8 +355,9 @@ pub(super) struct Piped {
 }
 
 impl Piped {
-    pub(super) fn new(max_bytes: usize) -> Arc<Piped> {
-        Arc::new(Piped { bytes: Mutex::new(VecDeque::new()), max_bytes, done: DoneSignal::new() })
+    crate::util::delegate_methods! {
+        pub(super) fn new(max_bytes: usize) -> Arc<Piped> => Arc::new(Piped { bytes: Mutex::new(VecDeque::new()), max_bytes, done: DoneSignal::new() });
+        pub(super) fn text(&self) -> String => self.drain_text(Duration::ZERO);
     }
 
     pub(super) fn read_joined(
@@ -405,7 +378,7 @@ impl Piped {
     }
 
     pub(super) fn push(&self, chunk: &[u8]) {
-        let mut buf = self.bytes.lock().unwrap_or_else(|p| p.into_inner());
+        let mut buf = lock_m(&self.bytes);
         if chunk.len() >= self.max_bytes {
             buf.clear();
             buf.extend(&chunk[chunk.len() - self.max_bytes..]);
@@ -418,12 +391,8 @@ impl Piped {
 
     pub(super) fn drain_text(&self, wait: Duration) -> String {
         let _ = self.done.wait_timeout(wait);
-        let all: Vec<u8> = self.bytes.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().collect();
+        let all: Vec<u8> = lock_m(&self.bytes).iter().copied().collect();
         String::from_utf8_lossy(&all).into_owned()
-    }
-
-    pub(super) fn text(&self) -> String {
-        self.drain_text(Duration::ZERO)
     }
 }
 

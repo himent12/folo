@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::files;
 use crate::error::{Error, Result};
-use crate::util::{fnv1a, parse_rfc3339, rfc3339, unique_id, unix_now};
+use crate::util::{fnv1a, parse_rfc3339, remove_file_warn, rfc3339, unique_id, unix_now};
 
 /// Retention period for ended instance records.
 pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -92,14 +92,6 @@ fn is_expired(r: &Record, now: f64) -> bool {
         && ts(&r.instance.ended).is_some_and(|t| now - t > KEEP_ENDED.as_secs_f64())
 }
 
-fn remove_record_file(path: &Path, id: &str) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("removing the ledger record {id}: {e}");
-    }
-}
-
 impl Ledger {
     pub fn new(cloud_dir: &Path, lock: PathBuf, self_terminating: Vec<String>) -> Ledger {
         Ledger { dir: cloud_dir.join("instances"), lock, self_terminating }
@@ -119,22 +111,25 @@ impl Ledger {
         i
     }
 
-    fn path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{id}.json"))
+    crate::util::delegate_methods! {
+        fn path(&self, id: &str) -> PathBuf => self.dir.join(format!("{id}.json"));
+        fn write(&self, r: &Record) -> Result<()> => files::write_json_private(&self.path(&r.instance.id), r);
+        pub fn get(&self, id: &str) -> Result<CloudInstance> => Ok(self.shown(self.read(id)?, unix_now()));
+        pub fn booted(&self, id: &str) -> Result<CloudInstance> => self.booted_at(id, unix_now());
+        fn booted_at(&self, id: &str, at: f64) -> Result<CloudInstance> => self.change(id, |r| { r.booted.get_or_insert_with(|| rfc3339(at)); });
+        pub fn list(&self) -> Vec<CloudInstance> => self.list_inner(true);
+        pub fn list_without_pruning(&self) -> Vec<CloudInstance> => self.list_inner(false);
+        pub fn remove(&self, id: &str) => { let _lock = files::lock(&self.lock); remove_file_warn(&self.path(id), "cloud instance ledger"); };
     }
 
     fn read(&self, id: &str) -> Result<Record> {
         let path = self.path(id);
         let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => not_found(id),
-            _ => Error::io(format!("reading {}: {e}", path.display())),
+            _ => Error::io_at("reading", &path, e),
         })?;
         serde_json::from_slice(&bytes)
             .map_err(|e| Error::internal(format!("{} is malformed: {e}", path.display())))
-    }
-
-    fn write(&self, r: &Record) -> Result<()> {
-        files::write_json_private(&self.path(&r.instance.id), r)
     }
 
     fn edit<T>(&self, id: &str, f: impl FnOnce(&mut Record) -> (bool, T)) -> Result<T> {
@@ -158,8 +153,7 @@ impl Ledger {
     ) -> Result<CloudInstance> {
         let nonce = files::random_hex(2).map_err(|e| Error::internal(e.to_string()))?;
         let _lock = files::lock_io(&self.lock)?;
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| Error::io(format!("creating {}: {e}", self.dir.display())))?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_at("creating", &self.dir, e))?;
         let id =
             unique_id("ci", fnv1a(run_id.as_bytes()) ^ unix_now().to_bits(), |id| self.path(id).exists());
         let record = Record {
@@ -189,9 +183,6 @@ impl Ledger {
         Ok(record.instance)
     }
 
-    pub fn get(&self, id: &str) -> Result<CloudInstance> {
-        Ok(self.shown(self.read(id)?, unix_now()))
-    }
     pub fn update(&self, id: &str, change: impl FnOnce(&mut CloudInstance)) -> Result<CloudInstance> {
         self.change(id, |r| change(&mut r.instance))
     }
@@ -215,15 +206,6 @@ impl Ledger {
                 r.instance.ended =
                     Some(rfc3339(self.last(r).filter(|_| was_gone).map_or(now, |l| now.min(l))));
             }
-        })
-    }
-
-    pub fn booted(&self, id: &str) -> Result<CloudInstance> {
-        self.booted_at(id, unix_now())
-    }
-    fn booted_at(&self, id: &str, at: f64) -> Result<CloudInstance> {
-        self.change(id, |r| {
-            r.booted.get_or_insert_with(|| rfc3339(at));
         })
     }
 
@@ -306,29 +288,17 @@ impl Ledger {
         })
     }
 
-    pub fn remove(&self, id: &str) {
-        let _lock = files::lock(&self.lock);
-        remove_record_file(&self.path(id), id);
-    }
-
     fn prune_if_expired(&self, id: &str, now: f64) -> Option<CloudInstance> {
         let Ok(_lock) = files::lock(&self.lock) else {
             return self.read(id).ok().map(|r| self.shown(r, now));
         };
         let r = self.read(id).ok()?;
         if is_expired(&r, now) {
-            remove_record_file(&self.path(id), id);
+            remove_file_warn(&self.path(id), "cloud instance ledger");
             None
         } else {
             Some(self.shown(r, now))
         }
-    }
-
-    pub fn list(&self) -> Vec<CloudInstance> {
-        self.list_inner(true)
-    }
-    pub fn list_without_pruning(&self) -> Vec<CloudInstance> {
-        self.list_inner(false)
     }
 
     fn list_inner(&self, prune: bool) -> Vec<CloudInstance> {

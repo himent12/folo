@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::store::{Weights, WeightsFormat, weights_file_name};
-use crate::util::{fnv1a, lock_m, read_rw, rfc3339, unique_id, unix_now, write_rw};
+use crate::util::{
+    fnv1a, lock_m, read_rw, remove_file_warn, rfc3339, sort_newest, unique_id, unix_now, write_rw,
+};
 
 use super::{err_policy_in_use, err_policy_not_found, omni_error};
 
@@ -115,7 +117,7 @@ impl RlPolicies {
     /// Lists all saved RL policies, newest first.
     pub fn list(&self) -> Vec<RlPolicy> {
         let mut policies: Vec<RlPolicy> = read_rw(&self.records).iter().map(|r| r.policy.clone()).collect();
-        policies.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut policies, |p| (&p.created, &p.id));
         policies
     }
 
@@ -168,17 +170,9 @@ impl RlPolicies {
         });
         drop(guard);
 
-        let path = PathBuf::from(&rec.weights_path);
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!("removing policy weights {}: {e}", path.display());
-        }
-        if let Some(omni_path) = orphan_omni
-            && let Err(e) = std::fs::remove_file(&omni_path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!("removing orphaned policy omni backbone {}: {e}", omni_path.display());
+        remove_file_warn(Path::new(&rec.weights_path), "policy weights");
+        if let Some(omni_path) = orphan_omni {
+            remove_file_warn(&omni_path, "orphaned policy omni backbone");
         }
         Ok(())
     }
@@ -188,10 +182,10 @@ impl RlPolicies {
     /// and writes the updated policy catalog atomically.
     pub(crate) fn register_trained(&self, req: RegisterTrainedPolicy<'_>) -> Result<RlPolicy> {
         std::fs::create_dir_all(&self.weights_dir)
-            .map_err(|e| Error::io(format!("creating {}: {e}", self.weights_dir.display())))?;
+            .map_err(|e| Error::io_at("creating", &self.weights_dir, e))?;
 
-        let bytes = std::fs::read(req.src_weights)
-            .map_err(|e| Error::io(format!("reading {}: {e}", req.src_weights.display())))?;
+        let bytes =
+            std::fs::read(req.src_weights).map_err(|e| Error::io_at("reading", req.src_weights, e))?;
         let size_bytes = bytes.len() as u64;
 
         let mut guard = write_rw(&self.records);
@@ -202,7 +196,7 @@ impl RlPolicies {
                 || self.weights_dir.join(format!("{cand}.omni.folo")).exists()
         });
         let dest = self.weights_dir.join(format!("{id}.folo"));
-        write_atomic(&dest, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", dest.display())))?;
+        write_atomic(&dest, &bytes).map_err(|e| Error::io_at("writing", &dest, e))?;
 
         let (parent_omni_path, saved_omni_dest) = if let Some((omni_model, omni_meta)) =
             req.parent_omni_to_save

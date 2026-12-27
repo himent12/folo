@@ -96,8 +96,16 @@ enum Halt {
     LetGo,
 }
 
-fn failed(code: &str, message: impl Into<String>) -> Halt {
-    Halt::Failed(Outcome::failed(code, message))
+crate::util::delegate_methods! {
+    fn failed(code: &str, message: impl Into<String>) -> Halt => Halt::Failed(Outcome::failed(code, message));
+    /// Allow intermediate events one second after the last publication, and always report completion.
+    pub(super) fn should_emit_progress(shown: Option<Instant>, done: u64, total: u64) -> bool => shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done >= total;
+    pub(crate) fn run_limit(core: &Core, max_hours: f32) -> Duration => core.tuning.max_run.unwrap_or(Duration::from_secs_f64(max_hours as f64 * 3600.0));
+    pub(crate) fn format_hours(core: &Core, max_hours: f32) -> String => match core.tuning.max_run { Some(d) => format!("{:.1} s", d.as_secs_f64()), None => format!("{max_hours} h") };
+    pub(crate) fn lookup_instance_state(core: &Core, c: &Connected, id: Option<&str>) -> Option<InstanceState> => c.provider.state(&c.connection.values(), &core.ledger.get(id?).ok()?.provider_ref?).ok();
+    pub(crate) fn disk_for(bytes: u64) -> u32 => ((2.0 * bytes as f64 / 1e9).ceil() as u32).saturating_add(20).clamp(*super::DISK_GB.start(), *super::DISK_GB.end());
+    pub(crate) fn ended_in(recorded: Option<CloudPhase>, phase: CloudPhase) -> Option<CloudPhase> => recorded.or_else(|| (!matches!(phase, CloudPhase::Releasing | CloudPhase::Released)).then_some(phase));
+    fn preemption_backoff_for(base: Duration, attempt: u32) -> Duration => base.saturating_mul(1u32 << attempt.saturating_sub(1).min(2));
 }
 
 /// Use a fixed worker endpoint or resolve one from a provisioned instance.
@@ -133,11 +141,6 @@ pub(crate) trait CloudHost {
     fn fail(&self, code: &str, msg: String) -> Self::Halt;
 }
 
-/// Allow intermediate events one second after the last publication, and always report completion.
-pub(super) fn should_emit_progress(shown: Option<Instant>, done: u64, total: u64) -> bool {
-    shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done >= total
-}
-
 /// Records an unreachable worker poll, backs off `wait`, and returns `true` once the worker/instance is lost.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track_worker_unreachable(
@@ -166,22 +169,6 @@ pub(crate) fn track_worker_unreachable(
         }
         None => instance_id.is_none() && since.elapsed() >= t.lost_grace,
     }
-}
-
-pub(crate) fn run_limit(core: &Core, max_hours: f32) -> Duration {
-    core.tuning.max_run.unwrap_or(Duration::from_secs_f64(max_hours as f64 * 3600.0))
-}
-
-pub(crate) fn format_hours(core: &Core, max_hours: f32) -> String {
-    match core.tuning.max_run {
-        Some(d) => format!("{:.1} s", d.as_secs_f64()),
-        None => format!("{max_hours} h"),
-    }
-}
-
-pub(crate) fn lookup_instance_state(core: &Core, c: &Connected, id: Option<&str>) -> Option<InstanceState> {
-    let provider_ref = core.ledger.get(id?).ok()?.provider_ref?;
-    c.provider.state(&c.connection.values(), &provider_ref).ok()
 }
 
 pub(crate) fn is_instance_ended(core: &Core, id: Option<&str>) -> bool {
@@ -241,12 +228,6 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
-pub(crate) fn disk_for(bytes: u64) -> u32 {
-    ((2.0 * bytes as f64 / 1e9).ceil() as u32)
-        .saturating_add(20)
-        .clamp(*super::DISK_GB.start(), *super::DISK_GB.end())
-}
-
 fn file_fingerprint(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let nanos = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
@@ -281,21 +262,12 @@ impl Release {
     ) -> Self {
         Self { core, entry, instance, prior_instances, done: false }
     }
-    fn arm(&mut self, id: &str) {
-        self.instance = Some(id.to_string());
-    }
-    fn disarm(&mut self) {
-        self.instance = None;
-    }
-    fn keep(mut self) {
-        self.done = true;
-    }
-    fn finish(mut self) {
-        self.release();
-    }
-
-    fn terminate_instance(&self, id: &str, start_msg: &str, ok_verb: &str, noun: &str) -> bool {
-        terminate_and_log(&self.core, id, start_msg, ok_verb, noun, |lvl, msg| self.entry.log(lvl, msg))
+    crate::util::delegate_methods! {
+        fn arm(&mut self, id: &str) => { self.instance = Some(id.to_string()); };
+        fn disarm(&mut self) => { self.instance = None; };
+        fn keep(mut self) => { self.done = true; };
+        fn finish(mut self) => self.release();
+        fn terminate_instance(&self, id: &str, start_msg: &str, ok_verb: &str, noun: &str) -> bool => terminate_and_log(&self.core, id, start_msg, ok_verb, noun, |lvl, msg| self.entry.log(lvl, msg));
     }
 
     fn release_for_retry(&mut self) -> Option<String> {
@@ -344,10 +316,6 @@ impl Release {
             self.entry.update_cloud(|c| c.cost_usd = total);
         }
     }
-}
-
-pub(crate) fn ended_in(recorded: Option<CloudPhase>, phase: CloudPhase) -> Option<CloudPhase> {
-    recorded.or_else(|| (!matches!(phase, CloudPhase::Releasing | CloudPhase::Released)).then_some(phase))
 }
 
 impl Drop for Release {
@@ -429,11 +397,9 @@ impl Exec {
         }
     }
 
-    pub(super) fn info(&self, msg: impl Into<String>) {
-        self.entry.log(LogLevel::Info, msg);
-    }
-    pub(super) fn warn(&self, msg: impl Into<String>) {
-        self.entry.log(LogLevel::Warn, msg);
+    crate::util::delegate_methods! {
+        pub(super) fn info(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Info, msg);
+        pub(super) fn warn(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Warn, msg);
     }
 
     pub(super) fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
@@ -507,13 +473,18 @@ impl Exec {
         Ended::Finished
     }
 
-    fn save(&self) {
-        if self.coordinator_lock.is_some() {
-            self.private.save(&self.dir);
-        }
-    }
-    fn phase_now(&self) -> CloudPhase {
-        self.entry.run().cloud.map_or(CloudPhase::Provisioning, |c| c.phase)
+    crate::util::delegate_methods! {
+        fn save(&self) => if self.coordinator_lock.is_some() { self.private.save(&self.dir); };
+        fn phase_now(&self) -> CloudPhase => self.entry.run().cloud.map_or(CloudPhase::Provisioning, |c| c.phase);
+        fn cost(&self) -> Option<f64> => sum_instance_costs(&self.core, &self.private.prior_instance_ids, self.private.instance_id.as_deref());
+        fn offer(&self) -> CloudOffer => self.entry.run().cloud.map(|c| c.offer).expect("a cloud run has its offer");
+        fn limit(&self) -> Duration => run_limit(&self.core, self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours));
+        fn hours(&self) -> String => format_hours(&self.core, self.entry.run().config.compute.map_or(0.0, |c| c.max_hours));
+        fn arm_deadline(&mut self) => { let dl = unix_now() + self.limit().as_secs_f64(); self.private.deadline = Some(dl); self.entry.update_cloud(|c| c.deadline = Some(rfc3339(dl))); };
+        fn past_deadline(&self) -> bool => self.private.deadline.is_some_and(|d| unix_now() >= d);
+        pub(super) fn is_stopping(&self) -> bool => self.entry.stop_requested() || self.entry.run().status == RunStatus::Stopping;
+        fn wait(&self, d: Duration) -> std::result::Result<(), Halt> => if self.core.halt.pause(d) { Err(Halt::LetGo) } else { Ok(()) };
+        pub(super) fn clear_unanswered(&self) => if self.entry.run().cloud.is_some_and(|c| c.unanswered_since.is_some()) { self.entry.update_cloud(|c| c.unanswered_since = None); };
     }
 
     fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
@@ -525,26 +496,6 @@ impl Exec {
         self.info(message);
     }
 
-    fn cost(&self) -> Option<f64> {
-        sum_instance_costs(&self.core, &self.private.prior_instance_ids, self.private.instance_id.as_deref())
-    }
-    fn offer(&self) -> CloudOffer {
-        self.entry.run().cloud.map(|c| c.offer).expect("a cloud run has its offer")
-    }
-    fn limit(&self) -> Duration {
-        run_limit(
-            &self.core,
-            self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours),
-        )
-    }
-    fn hours(&self) -> String {
-        format_hours(&self.core, self.entry.run().config.compute.map_or(0.0, |c| c.max_hours))
-    }
-    fn arm_deadline(&mut self) {
-        let dl = unix_now() + self.limit().as_secs_f64();
-        self.private.deadline = Some(dl);
-        self.entry.update_cloud(|c| c.deadline = Some(rfc3339(dl)));
-    }
     pub(super) fn ensure_deadline(&mut self) -> std::result::Result<Duration, Halt> {
         if let Some(dl) = self.private.deadline {
             let rem = dl - unix_now();
@@ -558,20 +509,6 @@ impl Exec {
         } else {
             self.arm_deadline();
             Ok(self.limit())
-        }
-    }
-    fn past_deadline(&self) -> bool {
-        self.private.deadline.is_some_and(|d| unix_now() >= d)
-    }
-    pub(super) fn is_stopping(&self) -> bool {
-        self.entry.stop_requested() || self.entry.run().status == RunStatus::Stopping
-    }
-    fn wait(&self, d: Duration) -> std::result::Result<(), Halt> {
-        if self.core.halt.pause(d) { Err(Halt::LetGo) } else { Ok(()) }
-    }
-    pub(super) fn clear_unanswered(&self) {
-        if self.entry.run().cloud.is_some_and(|c| c.unanswered_since.is_some()) {
-            self.entry.update_cloud(|c| c.unanswered_since = None);
         }
     }
     pub(super) fn preempt_or_lost(&self, allow_preempt: bool, preempt_msg: String, lost_msg: String) -> Halt {
@@ -717,50 +654,21 @@ impl Exec {
 
 impl CloudHost for Exec {
     type Halt = Halt;
-    fn core(&self) -> &Core {
-        &self.core
+    crate::util::delegate_methods! {
+        fn info(&self, msg: impl Into<String>) => Exec::info(self, msg);
+        fn warn(&self, msg: impl Into<String>) => Exec::warn(self, msg);
+        fn phase(&self, phase: CloudPhase, msg: impl Into<String>) => Exec::phase(self, phase, msg);
+        fn arm_deadline(&mut self) => Exec::arm_deadline(self);
+        fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), Halt> => { let rem = Exec::ensure_deadline(self)?; Ok((self.private.deadline, rem)) };
+        fn core(&self) -> &Core => &self.core;
+        fn connected(&self) -> &Connected => &self.c;
+        fn run_id(&self) -> &str => self.entry.id();
+        fn offer(&self) -> CloudOffer => Exec::offer(self);
+        fn token(&self) -> Option<&str> => self.private.token.as_deref();
+        fn interrupted(&self) -> std::result::Result<(), Halt> => Exec::interrupted(self);
+        fn wait(&self, d: Duration) -> std::result::Result<(), Halt> => Exec::wait(self, d);
+        fn fail(&self, code: &str, msg: String) -> Halt => failed(code, msg);
     }
-    fn connected(&self) -> &Connected {
-        &self.c
-    }
-    fn run_id(&self) -> &str {
-        self.entry.id()
-    }
-    fn offer(&self) -> CloudOffer {
-        Exec::offer(self)
-    }
-    fn token(&self) -> Option<&str> {
-        self.private.token.as_deref()
-    }
-    fn info(&self, msg: impl Into<String>) {
-        Exec::info(self, msg);
-    }
-    fn warn(&self, msg: impl Into<String>) {
-        Exec::warn(self, msg);
-    }
-    fn phase(&self, phase: CloudPhase, msg: impl Into<String>) {
-        Exec::phase(self, phase, msg);
-    }
-    fn arm_deadline(&mut self) {
-        Exec::arm_deadline(self);
-    }
-    fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), Halt> {
-        let rem = Exec::ensure_deadline(self)?;
-        Ok((self.private.deadline, rem))
-    }
-    fn interrupted(&self) -> std::result::Result<(), Halt> {
-        Exec::interrupted(self)
-    }
-    fn wait(&self, d: Duration) -> std::result::Result<(), Halt> {
-        Exec::wait(self, d)
-    }
-    fn fail(&self, code: &str, msg: String) -> Halt {
-        failed(code, msg)
-    }
-}
-
-fn preemption_backoff_for(base: Duration, attempt: u32) -> Duration {
-    base.saturating_mul(1u32 << attempt.saturating_sub(1).min(2))
 }
 
 #[cfg(test)]

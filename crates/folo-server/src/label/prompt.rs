@@ -61,14 +61,15 @@ pub fn user_prompt(classes: &[String], instructions: &str, note: &str, sent: &[(
     p
 }
 
-/// The strict JSON Schema of a labeling reply (5-item box lists).
-pub fn reply_schema(classes: &[String]) -> Value {
-    schema_with(classes, "integer", 5)
-}
-
-/// The strict JSON Schema of a benchmark agent reply (6-item box lists with confidence).
-pub fn bench_reply_schema(classes: &[String]) -> Value {
-    schema_with(classes, "number", 6)
+crate::util::delegate_methods! {
+    /// The strict JSON Schema of a labeling reply (5-item box lists).
+    pub fn reply_schema(classes: &[String]) -> Value => schema_with(classes, "integer", 5);
+    /// The strict JSON Schema of a benchmark agent reply (6-item box lists with confidence).
+    pub fn bench_reply_schema(classes: &[String]) -> Value => schema_with(classes, "number", 6);
+    /// Turns one image's parsed entry into an answer, rejecting omitted or all-dropped images.
+    pub fn image_answer(labels: Option<Labels>) -> Result<Labels, String> => check_answer(labels, |l| (l.boxes.is_empty(), l.dropped), false);
+    /// [`image_answer`] for benchmark replies ([`parse_scored_reply`]).
+    pub fn scored_image_answer(labels: Option<ScoredLabels>) -> Result<ScoredLabels, String> => check_answer(labels, |l| (l.boxes.is_empty(), l.dropped), true);
 }
 
 fn schema_with(classes: &[String], num_type: &str, len: usize) -> Value {
@@ -120,16 +121,6 @@ pub struct ScoredLabels {
     pub boxes: Vec<ScoredBox>,
     /// Boxes left out: an unknown label, a malformed box, an invalid confidence, or nothing left after clipping.
     pub dropped: usize,
-}
-
-/// Turns one image's parsed entry into an answer, rejecting omitted or all-dropped images.
-pub fn image_answer(labels: Option<Labels>) -> Result<Labels, String> {
-    check_answer(labels, |l| (l.boxes.is_empty(), l.dropped), false)
-}
-
-/// [`image_answer`] for benchmark replies ([`parse_scored_reply`]).
-pub fn scored_image_answer(labels: Option<ScoredLabels>) -> Result<ScoredLabels, String> {
-    check_answer(labels, |l| (l.boxes.is_empty(), l.dropped), true)
 }
 
 fn check_answer<L>(
@@ -296,27 +287,14 @@ fn parse_confidence(v: &Value) -> Option<f32> {
 mod tests {
     use super::*;
 
-    fn cls() -> Vec<String> {
-        vec!["car".into(), "Traffic Light".into()]
-    }
-    fn sz(sent: (u32, u32), file: (u32, u32)) -> ImageSize {
-        ImageSize { sent, file }
-    }
-    fn th(w: u32, h: u32) -> ImageSize {
-        sz((1000, 1000), (w, h))
-    }
-    fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-        BBox { class, x1, y1, x2, y2 }
-    }
-    fn wrap(boxes: &str) -> String {
-        format!(r#"{{"images":[{{"image":1,"boxes":[{boxes}]}}]}}"#)
-    }
-    fn p1(s: &str, sz: ImageSize) -> Labels {
-        parse_reply(s, &cls(), &[sz]).unwrap()[0].clone().unwrap()
-    }
-
-    fn check_strict(v: &Value) {
-        crate::util::assert_openai_strict_schema(v);
+    crate::util::delegate_methods! {
+        fn cls() -> Vec<String> => vec!["car".into(), "Traffic Light".into()];
+        fn sz(sent: (u32, u32), file: (u32, u32)) -> ImageSize => ImageSize { sent, file };
+        fn th(w: u32, h: u32) -> ImageSize => sz((1000, 1000), (w, h));
+        fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
+        fn wrap(boxes: &str) -> String => format!(r#"{{"images":[{{"image":1,"boxes":[{boxes}]}}]}}"#);
+        fn p1(s: &str, sz: ImageSize) -> Labels => parse_reply(s, &cls(), &[sz]).unwrap()[0].clone().unwrap();
+        fn check_strict(v: &Value) => crate::util::assert_openai_strict_schema(v);
     }
 
     #[test]

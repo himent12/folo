@@ -224,34 +224,15 @@ impl State {
         }
     }
 
-    pub fn entry(&self, id: &str) -> Result<&EntryState> {
-        self.entries.iter().find(|e| e.entry.id == id).ok_or_else(|| entry_not_found(&self.file.id, id))
-    }
-    pub fn entry_mut(&mut self, id: &str) -> Option<&mut EntryState> {
-        self.entries.iter_mut().find(|e| e.entry.id == id)
-    }
-    pub fn lp(&self, id: &str) -> Result<&LoopState> {
-        self.loops.iter().find(|l| l.lp.id == id).ok_or_else(|| loop_not_found(&self.file.id, id))
-    }
-    pub fn lp_mut(&mut self, id: &str) -> Option<&mut LoopState> {
-        self.loops.iter_mut().find(|l| l.lp.id == id)
-    }
-    pub fn leaderboard(&self) -> Vec<BenchEntry> {
-        let refs: Vec<&BenchEntry> = self.entries.iter().map(|e| &e.entry).collect();
-        ranked(&refs, &self.fingerprint).into_iter().cloned().collect()
-    }
-    pub fn busy(&self) -> bool {
-        self.entries.iter().any(|e| e.entry.status.is_active())
-            || self.loops.iter().any(|l| l.lp.status.is_active())
-    }
-    pub fn frozen_by(&self) -> Option<&BenchEntry> {
-        self.entries
-            .iter()
-            .map(|e| &e.entry)
-            .find(|e| e.status == BenchEntryStatus::Done || e.status.is_active())
-    }
-    pub fn active_loop(&self) -> Option<&BenchLoop> {
-        self.loops.iter().map(|l| &l.lp).find(|l| l.status.is_active())
+    crate::util::delegate_methods! {
+        pub fn entry(&self, id: &str) -> Result<&EntryState> => self.entries.iter().find(|e| e.entry.id == id).ok_or_else(|| entry_not_found(&self.file.id, id));
+        pub fn entry_mut(&mut self, id: &str) -> Option<&mut EntryState> => self.entries.iter_mut().find(|e| e.entry.id == id);
+        pub fn lp(&self, id: &str) -> Result<&LoopState> => self.loops.iter().find(|l| l.lp.id == id).ok_or_else(|| loop_not_found(&self.file.id, id));
+        pub fn lp_mut(&mut self, id: &str) -> Option<&mut LoopState> => self.loops.iter_mut().find(|l| l.lp.id == id);
+        pub fn leaderboard(&self) -> Vec<BenchEntry> => { let refs: Vec<&BenchEntry> = self.entries.iter().map(|e| &e.entry).collect(); ranked(&refs, &self.fingerprint).into_iter().cloned().collect() };
+        pub fn busy(&self) -> bool => self.entries.iter().any(|e| e.entry.status.is_active()) || self.loops.iter().any(|l| l.lp.status.is_active());
+        pub fn frozen_by(&self) -> Option<&BenchEntry> => self.entries.iter().map(|e| &e.entry).find(|e| e.status == BenchEntryStatus::Done || e.status.is_active());
+        pub fn active_loop(&self) -> Option<&BenchLoop> => self.loops.iter().map(|l| &l.lp).find(|l| l.status.is_active());
     }
 }
 
@@ -393,24 +374,21 @@ impl Slot {
         Ok(slot)
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
+    crate::util::delegate_methods! {
+        pub fn lock(&self) -> MutexGuard<'_, State> => lock(&self.state);
+        pub fn live(&self) -> Result<MutexGuard<'_, State>> => { let st = self.lock(); if st.deleted { Err(bench_not_found(&self.id)) } else { Ok(st) } };
+        pub fn image_path(&self, im: &ImageRecord) -> PathBuf => self.dir.join("images").join(&im.file);
+        fn item_path(&self, sub: &str, id: &str) -> PathBuf => self.dir.join(sub).join(format!("{id}.json"));
+        pub fn save_file(&self, state: &State, file: &BenchFile) -> Result<()> => self.save_if_live(state, &self.dir.join("bench.json"), file);
+        pub fn read_entry(&self, id: &str) -> Result<EntryFile> => read_json(&self.item_path("entries", id));
+        pub fn save_loop(&self, state: &State, lp: &BenchLoop) -> Result<()> => self.save_if_live(state, &self.item_path("loops", &lp.id), &LoopFile { version: VERSION, lp: lp.clone() });
+        pub fn emit(&self, event: BenchEvent) => if self.events.receiver_count() > 0 { let _ = self.events.send(SseFrame::bench(&event)); };
+        pub fn emit_bench(&self, state: &State) => if self.events.receiver_count() > 0 { self.emit(BenchEvent::Bench(Box::new(state.bench()))); };
+        pub fn subscribe(&self) -> broadcast::Receiver<SseFrame> => self.events.subscribe();
     }
-    pub fn live(&self) -> Result<MutexGuard<'_, State>> {
-        let st = self.lock();
-        if st.deleted { Err(bench_not_found(&self.id)) } else { Ok(st) }
-    }
-    pub fn image_path(&self, im: &ImageRecord) -> PathBuf {
-        self.dir.join("images").join(&im.file)
-    }
-    fn item_path(&self, sub: &str, id: &str) -> PathBuf {
-        self.dir.join(sub).join(format!("{id}.json"))
-    }
+
     fn save_if_live<T: Serialize>(&self, state: &State, path: &Path, val: &T) -> Result<()> {
         if state.deleted { Ok(()) } else { write_json(path, val) }
-    }
-    pub fn save_file(&self, state: &State, file: &BenchFile) -> Result<()> {
-        self.save_if_live(state, &self.dir.join("bench.json"), file)
     }
     pub fn save_entry(
         &self,
@@ -426,13 +404,6 @@ impl Slot {
         };
         self.save_if_live(state, &self.item_path("entries", &entry.id), &ef)
     }
-    pub fn read_entry(&self, id: &str) -> Result<EntryFile> {
-        read_json(&self.item_path("entries", id))
-    }
-    pub fn save_loop(&self, state: &State, lp: &BenchLoop) -> Result<()> {
-        let lf = LoopFile { version: VERSION, lp: lp.clone() };
-        self.save_if_live(state, &self.item_path("loops", &lp.id), &lf)
-    }
     pub fn remove_item(&self, sub: &str, id: &str) -> Result<()> {
         let path = self.item_path(sub, id);
         match std::fs::remove_file(&path) {
@@ -441,20 +412,6 @@ impl Slot {
             }
             _ => Ok(()),
         }
-    }
-
-    pub fn emit(&self, event: BenchEvent) {
-        if self.events.receiver_count() > 0 {
-            let _ = self.events.send(SseFrame::bench(&event));
-        }
-    }
-    pub fn emit_bench(&self, state: &State) {
-        if self.events.receiver_count() > 0 {
-            self.emit(BenchEvent::Bench(Box::new(state.bench())));
-        }
-    }
-    pub fn subscribe(&self) -> broadcast::Receiver<SseFrame> {
-        self.events.subscribe()
     }
 
     fn mutate(&self, bench_changed: bool, op: impl FnOnce(&mut State) -> Option<(Result<()>, BenchEvent)>) {

@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::error::{Error, Result};
+use crate::store::{ImageData, Weights};
 use axum::http::StatusCode;
 use folo_api::{
     CreateWorldSession, RegisterWorldDataset, Split, SyntheticWorldDataset, WorldAction, WorldActionSpace,
@@ -31,10 +33,6 @@ use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{OdeSolver, WorldActionConfig, WorldError, WorldScale, WorldVaeConfig};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
-
-use crate::error::{Error, Result};
-use crate::store::{ImageData, SseFrame, Weights};
 
 use datasets::WorldDatasets;
 use models::WorldModels;
@@ -71,35 +69,19 @@ pub struct WorldEpisodeQuery {
 pub type WorldRunSseResync = crate::store::RunSseResync;
 
 /// Live SSE subscription to a world training run's events.
-pub struct WorldRunSseSubscription {
-    /// The run's initial `status` frame (sent first).
-    pub initial: SseFrame,
-    /// Subsequent live pre-serialized frames.
-    pub stream: broadcast::Receiver<SseFrame>,
-    /// Atomic status snapshot and tail-positioned receiver for lag recovery.
-    pub resync: Option<WorldRunSseResync>,
-}
+pub type WorldRunSseSubscription = crate::store::StatusSseSubscription;
 
 /// Backend contract for all `/api/world/*` endpoints (implemented by [`Worlds`] and `MockWorlds`).
 pub trait WorldStore: Send + Sync {
-    /// Starts a bounded in-memory Omni experiment on stores with the world_rl capability.
-    fn start_rl(&self, _config: WorldRlConfig) -> Result<WorldRlExperiment> {
-        Err(Error::not_implemented("RL Lab"))
-    }
-
-    /// Starts an experiment with a client-generated recovery ID for a subsequent GET.
-    fn start_rl_with_id(&self, _config: WorldRlConfig, _id: &str) -> Result<WorldRlExperiment> {
-        Err(Error::not_implemented("RL Lab"))
-    }
-
-    /// Retrieves the current learning curve and, after evaluation, the measured results.
-    fn get_rl(&self, _id: &str) -> Result<WorldRlExperiment> {
-        Err(Error::not_implemented("RL Lab"))
-    }
-
-    /// Requests cancellation. A terminal snapshot stays available for inspection.
-    fn cancel_rl(&self, _id: &str) -> Result<WorldRlExperiment> {
-        Err(Error::not_implemented("RL Lab"))
+    crate::util::delegate_methods! {
+        /// Starts a bounded in-memory Omni experiment on stores with the world_rl capability.
+        fn start_rl(&self, _config: WorldRlConfig) -> Result<WorldRlExperiment> => Err(Error::not_implemented("RL Lab"));
+        /// Starts an experiment with a client-generated recovery ID for a subsequent GET.
+        fn start_rl_with_id(&self, _config: WorldRlConfig, _id: &str) -> Result<WorldRlExperiment> => Err(Error::not_implemented("RL Lab"));
+        /// Retrieves the current learning curve and, after evaluation, the measured results.
+        fn get_rl(&self, _id: &str) -> Result<WorldRlExperiment> => Err(Error::not_implemented("RL Lab"));
+        /// Requests cancellation. A terminal snapshot stays available for inspection.
+        fn cancel_rl(&self, _id: &str) -> Result<WorldRlExperiment> => Err(Error::not_implemented("RL Lab"));
     }
 
     /// Lists built-in simulation environments (`GET /api/world/envs`).
@@ -184,9 +166,17 @@ pub struct Worlds {
 }
 
 impl Worlds {
-    /// Opens or initializes `<data_dir>/world/{datasets,runs,models}/`.
-    pub fn open(data_dir: &std::path::Path) -> Self {
-        Self::open_with_cloud(data_dir, None)
+    crate::util::delegate_methods! {
+        /// Opens or initializes `<data_dir>/world/{datasets,runs,models}/`.
+        pub fn open(data_dir: &std::path::Path) -> Self => Self::open_with_cloud(data_dir, None);
+        /// Overrides the default inference/eval device (`auto`, `cpu`, `gpu:<n>`).
+        pub fn set_device(&self, device: &str) => *crate::util::write_rw(&self.device) = device.to_string();
+        /// Test support: trains using compact `WorldScale::TinyTest` weights so CPU tests finish in < 1 s.
+        #[doc(hidden)]
+        pub fn set_tiny_scale(&self, on: bool) => self.runs.set_tiny_scale(on);
+        /// Root `<data_dir>/world` path.
+        pub fn root(&self) -> &std::path::Path => &self.root;
+        fn device(&self) -> String => crate::util::read_rw(&self.device).clone();
     }
 
     /// Opens `<data_dir>/world/` with an optional cloud control plane for remote GPU world runs.
@@ -208,17 +198,6 @@ impl Worlds {
         }
     }
 
-    /// Overrides the default inference/eval device (`auto`, `cpu`, `gpu:<n>`).
-    pub fn set_device(&self, device: &str) {
-        *crate::util::write_rw(&self.device) = device.to_string();
-    }
-
-    /// Test support: trains using compact `WorldScale::TinyTest` weights so CPU tests finish in < 1 s.
-    #[doc(hidden)]
-    pub fn set_tiny_scale(&self, on: bool) {
-        self.runs.set_tiny_scale(on);
-    }
-
     /// Request both cancellations immediately, sharing one graceful shutdown budget.
     pub fn shutdown(&self, wait: Option<Duration>) {
         let start = std::time::Instant::now();
@@ -228,133 +207,46 @@ impl Worlds {
             self.lab.shutdown(Some(wait.saturating_sub(start.elapsed())));
         }
     }
-
-    /// Root `<data_dir>/world` path.
-    pub fn root(&self) -> &std::path::Path {
-        &self.root
-    }
-
-    fn device(&self) -> String {
-        crate::util::read_rw(&self.device).clone()
-    }
 }
 
 impl WorldStore for Worlds {
-    fn start_rl(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> {
-        self.lab.start(config)
-    }
-
-    fn start_rl_with_id(&self, config: WorldRlConfig, id: &str) -> Result<WorldRlExperiment> {
-        self.lab.start_with_id(config, Some(id))
-    }
-
-    fn get_rl(&self, id: &str) -> Result<WorldRlExperiment> {
-        self.lab.snapshot(id, false)
-    }
-
-    fn cancel_rl(&self, id: &str) -> Result<WorldRlExperiment> {
-        self.lab.snapshot(id, true)
-    }
-
-    fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> {
-        Ok(envs::catalog())
-    }
-
-    fn list_datasets(&self) -> Result<Vec<WorldDataset>> {
-        self.datasets.list()
-    }
-    fn register_dataset(&self, req: RegisterWorldDataset) -> Result<WorldDataset> {
-        self.datasets.register(req)
-    }
-    fn create_synthetic_dataset(&self, req: SyntheticWorldDataset) -> Result<WorldDataset> {
-        self.datasets.create_synthetic(req)
-    }
-    fn get_dataset(&self, id: &str) -> Result<WorldDataset> {
-        self.datasets.get(id)
-    }
-    fn delete_dataset(&self, id: &str) -> Result<()> {
-        self.datasets.delete(id)
-    }
-    fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage> {
-        self.datasets.list_episodes(id, q)
-    }
-    fn get_episode(&self, id: &str, episode_id: &str) -> Result<WorldEpisodeDetail> {
-        self.datasets.get_episode(id, episode_id)
-    }
-    fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> Result<ImageData> {
-        self.datasets.episode_frame(id, episode_id, frame)
-    }
-
-    fn list_runs(&self) -> Result<Vec<WorldRun>> {
-        Ok(self.runs.list())
-    }
-    fn create_run(&self, config: WorldTrainConfig) -> Result<WorldRun> {
-        self.runs.create(config)
-    }
-    fn get_run(&self, id: &str) -> Result<WorldRun> {
-        self.runs.get_run(id)
-    }
-    fn stop_run(&self, id: &str) -> Result<WorldRun> {
-        self.runs.stop(id)
-    }
-    fn delete_run(&self, id: &str) -> Result<()> {
-        self.runs.delete(id)
-    }
-    fn run_metrics(&self, id: &str) -> Result<WorldRunMetrics> {
-        self.runs.metrics(id)
-    }
-    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> {
-        self.runs.samples(id, epoch)
-    }
-    fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> {
-        self.runs.sample_png(id, sample_id)
-    }
-    fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
-        self.runs.subscribe_sse(id)
-    }
-
-    fn list_models(&self) -> Result<Vec<WorldModel>> {
-        Ok(self.models.list())
-    }
-    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> {
-        self.models.register(req)
-    }
-    fn get_model(&self, id: &str) -> Result<WorldModel> {
-        self.models.get(id)
-    }
-    fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport> {
-        self.models.eval(id, req, &self.device())
-    }
-    fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> {
-        self.models.export(id, spec)
-    }
-    fn model_weights(&self, id: &str) -> Result<Weights> {
-        self.models.weights(id)
-    }
-    fn delete_model(&self, id: &str) -> Result<()> {
-        self.models.delete(id)
-    }
-
-    fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> {
-        self.sessions.create(req, &self.device())
-    }
-    fn get_session(&self, id: &str) -> Result<WorldSession> {
-        self.sessions.get(id)
-    }
-    fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
-        self.sessions.step(id, req)
-    }
-    fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> {
-        self.sessions.reset(id, req)
-    }
-    fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> {
-        self.sessions.rollout(id, req)
-    }
-    fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> {
-        self.sessions.frame(id, key)
-    }
-    fn delete_session(&self, id: &str) -> Result<()> {
-        self.sessions.delete(id)
+    crate::util::delegate_methods! {
+        fn start_rl(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> => self.lab.start(config);
+        fn start_rl_with_id(&self, config: WorldRlConfig, id: &str) -> Result<WorldRlExperiment> => self.lab.start_with_id(config, Some(id));
+        fn get_rl(&self, id: &str) -> Result<WorldRlExperiment> => self.lab.snapshot(id, false);
+        fn cancel_rl(&self, id: &str) -> Result<WorldRlExperiment> => self.lab.snapshot(id, true);
+        fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> => Ok(envs::catalog());
+        fn list_datasets(&self) -> Result<Vec<WorldDataset>> => self.datasets.list();
+        fn register_dataset(&self, req: RegisterWorldDataset) -> Result<WorldDataset> => self.datasets.register(req);
+        fn create_synthetic_dataset(&self, req: SyntheticWorldDataset) -> Result<WorldDataset> => self.datasets.create_synthetic(req);
+        fn get_dataset(&self, id: &str) -> Result<WorldDataset> => self.datasets.get(id);
+        fn delete_dataset(&self, id: &str) -> Result<()> => self.datasets.delete(id);
+        fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage> => self.datasets.list_episodes(id, q);
+        fn get_episode(&self, id: &str, episode_id: &str) -> Result<WorldEpisodeDetail> => self.datasets.get_episode(id, episode_id);
+        fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> Result<ImageData> => self.datasets.episode_frame(id, episode_id, frame);
+        fn list_runs(&self) -> Result<Vec<WorldRun>> => Ok(self.runs.list());
+        fn create_run(&self, config: WorldTrainConfig) -> Result<WorldRun> => self.runs.create(config);
+        fn get_run(&self, id: &str) -> Result<WorldRun> => self.runs.get_run(id);
+        fn stop_run(&self, id: &str) -> Result<WorldRun> => self.runs.stop(id);
+        fn delete_run(&self, id: &str) -> Result<()> => self.runs.delete(id);
+        fn run_metrics(&self, id: &str) -> Result<WorldRunMetrics> => self.runs.metrics(id);
+        fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> => self.runs.samples(id, epoch);
+        fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> => self.runs.sample_png(id, sample_id);
+        fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> => self.runs.subscribe_sse(id);
+        fn list_models(&self) -> Result<Vec<WorldModel>> => Ok(self.models.list());
+        fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> => self.models.register(req);
+        fn get_model(&self, id: &str) -> Result<WorldModel> => self.models.get(id);
+        fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport> => self.models.eval(id, req, &self.device());
+        fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> => self.models.export(id, spec);
+        fn model_weights(&self, id: &str) -> Result<Weights> => self.models.weights(id);
+        fn delete_model(&self, id: &str) -> Result<()> => self.models.delete(id);
+        fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> => self.sessions.create(req, &self.device());
+        fn get_session(&self, id: &str) -> Result<WorldSession> => self.sessions.get(id);
+        fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> => self.sessions.step(id, req);
+        fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> => self.sessions.reset(id, req);
+        fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> => self.sessions.rollout(id, req);
+        fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> => self.sessions.frame(id, key);
+        fn delete_session(&self, id: &str) -> Result<()> => self.sessions.delete(id);
     }
 }
 
@@ -419,30 +311,32 @@ pub fn validate_action(space: &ActionSpace, action: &WorldAction) -> Result<Acti
     Ok(data)
 }
 
-/// Converts a `folo-data` [`Action`] to wire [`WorldAction`].
-pub fn action_to_api(action: &Action) -> WorldAction {
-    match action {
-        Action::Discrete(i) => WorldAction::Discrete(*i),
-        Action::Continuous(v) => WorldAction::Continuous(v.clone()),
-    }
-}
-
-/// Maps [`WorldScale`] to wire [`WorldArch`] (compact test weights map to `FoloWorldN`).
-pub fn scale_to_arch(scale: WorldScale) -> WorldArch {
-    scale.to_arch().unwrap_or(WorldArch::FoloWorldN)
-}
-
-/// Validates and converts wire [`WorldOdeSolver`] to [`OdeSolver`].
-pub fn parse_solver(solver: WorldOdeSolver) -> Result<OdeSolver> {
-    OdeSolver::from_api(solver).map_err(|_| {
-        err_invalid_config("unknown ODE solver (expected `euler`, `midpoint`, `heun`, or `unipc2`)")
-    })
-}
-
-/// Encodes an RGB [`Image`] to PNG bytes.
-pub fn encode_png(img: &Image) -> Result<Vec<u8>> {
-    folo_data::encode(img, folo_data::ImageFormat::Png)
-        .map_err(|e| Error::internal(format!("encoding PNG frame: {e}")))
+crate::util::delegate_methods! {
+    /// Converts a `folo-data` [`Action`] to wire [`WorldAction`].
+    pub fn action_to_api(action: &Action) -> WorldAction => match action { Action::Discrete(i) => WorldAction::Discrete(*i), Action::Continuous(v) => WorldAction::Continuous(v.clone()) };
+    /// Maps [`WorldScale`] to wire [`WorldArch`] (compact test weights map to `FoloWorldN`).
+    pub fn scale_to_arch(scale: WorldScale) -> WorldArch => scale.to_arch().unwrap_or(WorldArch::FoloWorldN);
+    /// Validates and converts wire [`WorldOdeSolver`] to [`OdeSolver`].
+    pub fn parse_solver(solver: WorldOdeSolver) -> Result<OdeSolver> => OdeSolver::from_api(solver).map_err(|_| err_invalid_config("unknown ODE solver (expected `euler`, `midpoint`, `heun`, or `unipc2`)"));
+    /// Encodes an RGB [`Image`] to PNG bytes.
+    pub fn encode_png(img: &Image) -> Result<Vec<u8>> => folo_data::encode(img, folo_data::ImageFormat::Png).map_err(|e| Error::internal(format!("encoding PNG frame: {e}")));
+    /// Converts a `folo_api::Split` to `folo_data::Split`.
+    pub fn to_data_split(s: Split) -> folo_data::Split => match s { Split::Train => folo_data::Split::Train, Split::Val => folo_data::Split::Val, Split::Test => folo_data::Split::Test };
+    /// Converts a `folo_data::Split` to `folo_api::Split`.
+    pub fn from_data_split(s: folo_data::Split) -> Split => match s { folo_data::Split::Train => Split::Train, folo_data::Split::Val => Split::Val, folo_data::Split::Test => Split::Test };
+    /// `400 invalid_action`.
+    pub fn err_invalid_action(msg: impl Into<String>) -> Error => Error::new(StatusCode::BAD_REQUEST, "invalid_action", msg);
+    /// `400 invalid_config`.
+    pub fn err_invalid_config(msg: impl Into<String>) -> Error => Error::invalid_config(msg);
+    /// `400 unknown_format`.
+    pub fn err_unknown_format(msg: impl Into<String>) -> Error => Error::new(StatusCode::BAD_REQUEST, "unknown_format", msg);
+    /// `400 invalid_dataset`.
+    pub fn err_invalid_dataset(msg: impl Into<String>) -> Error => Error::invalid_dataset(msg);
+    /// Default world run name `<dataset>-<arch suffix>`, bounded to `MAX_RUN_NAME_CHARS`.
+    pub fn default_world_run_name(dataset: &str, arch: WorldArch) -> String => crate::store::default_run_name_for_arch(dataset, arch.as_str());
+    pub(crate) fn check_guard(path: &Path) -> Result<()> => folo_data::guard::check(path).map_err(|e| Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", e.to_string()));
+    pub(crate) fn invalid_weights_err(msg: impl Into<String>) -> Error => Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg);
+    pub(crate) fn read_model_bytes(path: &Path, id: &str) -> Result<Vec<u8>> => std::fs::read(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { err_model_not_found(id) } else { Error::io_at("reading", path, e) });
 }
 
 /// Renders a two-row ground-truth (top) vs predicted (bottom) filmstrip PNG for rollout samples.
@@ -502,79 +396,39 @@ pub fn world_error(err: WorldError) -> Error {
     }
 }
 
-/// Converts a `folo_api::Split` to `folo_data::Split`.
-pub fn to_data_split(s: Split) -> folo_data::Split {
-    match s {
-        Split::Train => folo_data::Split::Train,
-        Split::Val => folo_data::Split::Val,
-        Split::Test => folo_data::Split::Test,
-    }
-}
-
-/// Converts a `folo_data::Split` to `folo_api::Split`.
-pub fn from_data_split(s: folo_data::Split) -> Split {
-    match s {
-        folo_data::Split::Train => Split::Train,
-        folo_data::Split::Val => Split::Val,
-        folo_data::Split::Test => Split::Test,
-    }
-}
-
-macro_rules! world_err_fn {
-    ($(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) => $status:ident, $code:literal, $msg:expr, $hint:expr) => {
-        $(#[$m])*
-        $vis fn $name($($arg: $ty),*) -> Error {
-            Error::new(StatusCode::$status, $code, $msg).hint($hint)
-        }
-    };
-    ($(#[$m:meta])* $vis:vis fn $name:ident($msg:ident) => $code:literal) => {
-        $(#[$m])*
-        $vis fn $name($msg: impl Into<String>) -> Error {
-            Error::new(StatusCode::BAD_REQUEST, $code, $msg)
-        }
-    };
-}
-
-world_err_fn!(/// `404 world_env_not_found`.
+crate::error::define_err_fns! {
+    /// `404 world_env_not_found`.
     pub fn err_env_not_found(id: &str) => NOT_FOUND, "world_env_not_found",
-    format!("world environment '{id}' does not exist"),
-    "GET /api/world/envs lists the built-in environments (arena, breakout, drive)");
-world_err_fn!(/// `404 world_dataset_not_found`.
+        format!("world environment '{id}' does not exist"),
+        "GET /api/world/envs lists the built-in environments (arena, breakout, drive)";
+    /// `404 world_dataset_not_found`.
     pub fn err_dataset_not_found(id: &str) => NOT_FOUND, "world_dataset_not_found",
-    format!("world dataset '{id}' does not exist"),
-    "GET /api/world/datasets lists the registered world datasets");
-world_err_fn!(/// `404 world_episode_not_found`.
+        format!("world dataset '{id}' does not exist"),
+        "GET /api/world/datasets lists the registered world datasets";
+    /// `404 world_episode_not_found`.
     pub fn err_episode_not_found(dataset_id: &str, episode_id: &str) => NOT_FOUND, "world_episode_not_found",
-    format!("episode '{episode_id}' does not exist in world dataset '{dataset_id}'"),
-    format!("GET /api/world/datasets/{dataset_id}/episodes lists its episodes"));
-world_err_fn!(/// `404 world_run_not_found`.
+        format!("episode '{episode_id}' does not exist in world dataset '{dataset_id}'"),
+        format!("GET /api/world/datasets/{dataset_id}/episodes lists its episodes");
+    /// `404 world_run_not_found`.
     pub fn err_run_not_found(id: &str) => NOT_FOUND, "world_run_not_found",
-    format!("world run '{id}' does not exist"), "GET /api/world/runs lists the world training runs");
-world_err_fn!(/// `404 world_model_not_found`.
+        format!("world run '{id}' does not exist"), "GET /api/world/runs lists the world training runs";
+    /// `404 world_model_not_found`.
     pub fn err_model_not_found(id: &str) => NOT_FOUND, "world_model_not_found",
-    format!("world model '{id}' does not exist"), "GET /api/world/models lists the available world models");
-world_err_fn!(/// `404 world_session_not_found`.
+        format!("world model '{id}' does not exist"), "GET /api/world/models lists the available world models";
+    /// `404 world_session_not_found`.
     pub fn err_session_not_found(id: &str) => NOT_FOUND, "world_session_not_found",
-    format!("world session '{id}' does not exist"), "create one with POST /api/world/sessions");
-world_err_fn!(/// `409 world_run_active`.
+        format!("world session '{id}' does not exist"), "create one with POST /api/world/sessions";
+    /// `409 world_run_active`.
     pub fn err_run_active(id: &str) => CONFLICT, "world_run_active",
-    format!("world run '{id}' is still active"), format!("stop it first: POST /api/world/runs/{id}/stop"));
-world_err_fn!(/// `409 world_run_not_active`.
+        format!("world run '{id}' is still active"), format!("stop it first: POST /api/world/runs/{id}/stop");
+    /// `409 world_run_not_active`.
     pub fn err_run_not_active(id: &str, status: &str) => CONFLICT, "world_run_not_active",
-    format!("world run '{id}' is already {status}"), "nothing to stop: the world run has already finished");
-world_err_fn!(/// `409 world_session_limit`.
+        format!("world run '{id}' is already {status}"), "nothing to stop: the world run has already finished";
+    /// `409 world_session_limit`.
     pub fn err_session_limit(max: usize) => CONFLICT, "world_session_limit",
-    format!("maximum concurrent interactive world sessions ({max}) reached"),
-    "close an unused session with DELETE /api/world/sessions/{id}");
-world_err_fn!(/// `400 invalid_action`.
-    pub fn err_invalid_action(msg) => "invalid_action");
-world_err_fn!(/// `400 invalid_config`.
-    pub fn err_invalid_config(msg) => "invalid_config");
-world_err_fn!(/// `400 unknown_format`.
-    pub fn err_unknown_format(msg) => "unknown_format");
-world_err_fn!(/// `400 invalid_dataset`.
-    pub fn err_invalid_dataset(msg) => "invalid_dataset");
-
+        format!("maximum concurrent interactive world sessions ({max}) reached"),
+        "close an unused session with DELETE /api/world/sessions/{id}";
+}
 /// Validates a world training config's static field bounds (`400 invalid_config`).
 pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
     crate::store::check_run_name(&c.name)?;
@@ -691,14 +545,6 @@ pub fn validate_latent_size(size: [u32; 2], vae: &WorldVaeConfig) -> Result<()> 
     Ok(())
 }
 
-/// Default world run name `<dataset>-<arch suffix>`, bounded to `MAX_RUN_NAME_CHARS`.
-pub fn default_world_run_name(dataset: &str, arch: WorldArch) -> String {
-    let suffix = arch.as_str().trim_start_matches("folo-");
-    let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(suffix.chars().count() + 1);
-    let base: String = dataset.chars().take(room).collect();
-    format!("{}-{suffix}", base.trim_end())
-}
-
 /// Maximum uncompressed RGB24 frame bytes allowed for one synthetic world dataset (128 MiB).
 pub const MAX_SYNTHETIC_WORLD_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -742,47 +588,21 @@ pub fn validate_synthetic_world_req(req: &SyntheticWorldDataset) -> Result<&'sta
     Ok(env_id)
 }
 
-pub(crate) fn check_guard(path: &Path) -> Result<()> {
-    folo_data::guard::check(path)
-        .map_err(|e| Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", e.to_string()))
-}
-
-pub(crate) fn invalid_weights_err(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg)
-}
-
 pub(crate) fn parse_vae_id_opt(raw: Option<&str>) -> Result<Option<String>> {
     match raw {
-        Some(r) => {
-            let trimmed = r.trim();
-            if trimmed.is_empty() {
-                Err(err_invalid_config("vae_id: must not be empty when specified"))
-            } else {
-                Ok(Some(trimmed.to_string()))
-            }
-        }
+        Some(r) if r.trim().is_empty() => Err(err_invalid_config("vae_id: must not be empty when specified")),
+        Some(r) => Ok(Some(r.trim().to_string())),
         None => Ok(None),
     }
 }
 
 pub(crate) fn empty_split_eval_err(target_split: Split, has_train: bool) -> Error {
-    let name = target_split.as_str();
-    let err = err_invalid_dataset(format!("split '{name}' has no episodes to evaluate"));
+    let err = err_invalid_dataset(format!("split '{}' has no episodes to evaluate", target_split.as_str()));
     if target_split == Split::Val && has_train {
         err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
     } else {
         err
     }
-}
-
-pub(crate) fn read_model_bytes(path: &Path, id: &str) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            err_model_not_found(id)
-        } else {
-            Error::io(format!("reading {}: {e}", path.display()))
-        }
-    })
 }
 
 pub(crate) fn open_regular_file(src: &Path) -> Result<std::fs::File> {

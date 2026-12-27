@@ -208,35 +208,22 @@ pub(super) fn seeded_completed_run(
         sample_pngs.insert(sample.sample_id.clone(), png);
         samples.insert(5, WorldRunSamples { epoch: 5, samples: vec![sample] });
     }
-    let run = WorldRun {
-        id: id.into(),
-        name: name.into(),
-        status: RunStatus::Completed,
+    let mut run = crate::world::runs::queued_world_run(
+        id.into(),
         config,
-        created: created.into(),
-        started: Some(created.into()),
-        finished: Some(created.into()),
-        epoch: 5,
-        epochs: 5,
-        step: 5,
-        steps_per_epoch: 1,
-        eta_s: None,
-        best: Some(WorldBestEpoch {
-            epoch: 5,
-            val_psnr_1step: Some(28.5),
-            val_ssim_1step: 0.90,
-            acs_acc: 0.95,
-        }),
-        device: "NVIDIA GeForce RTX 4080 SUPER (vulkan)".into(),
-        model_id: Some(model_id.into()),
-        error: None,
-        error_code: None,
-        queue_position: None,
-        dataset_name: Some(ds.meta.name.clone()),
-        cloud: None,
-        has_checkpoint: true,
-        has_best: true,
-    };
+        "NVIDIA GeForce RTX 4080 SUPER (vulkan)".into(),
+        Some(ds.meta.name.clone()),
+        created.into(),
+        None,
+    );
+    run.status = RunStatus::Completed;
+    run.started = Some(created.into());
+    run.finished = Some(created.into());
+    (run.epoch, run.step, run.steps_per_epoch) = (5, 5, 1);
+    run.best =
+        Some(WorldBestEpoch { epoch: 5, val_psnr_1step: Some(28.5), val_ssim_1step: 0.90, acs_acc: 0.95 });
+    run.model_id = Some(model_id.into());
+    (run.has_checkpoint, run.has_best) = (true, true);
     let (sse_tx, _) = broadcast::channel(EVENT_BUFFER);
     Arc::new(MockRun {
         id: id.into(),

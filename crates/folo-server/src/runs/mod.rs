@@ -137,8 +137,15 @@ impl RunFile {
     }
 }
 
-fn add_paused(r: &mut Run, secs: f64) {
-    r.paused_s = Some(r.paused_s.unwrap_or(0.0) + secs.max(0.0).round());
+crate::util::delegate_methods! {
+    fn add_paused(r: &mut Run, secs: f64) => r.paused_s = Some(r.paused_s.unwrap_or(0.0) + secs.max(0.0).round());
+    pub(crate) fn now() -> String => rfc3339(unix_now());
+    /// Ensures an existing non-empty JSONL file ends with `\n` so subsequent appends never glue onto a torn line.
+    pub(crate) fn ensure_trailing_newline(path: &Path) => append_after_newline(path, "to check trailing newline", None);
+    pub(super) fn mark_resume(path: &Path, epoch: u32) => append_after_newline(path, "for resume marker", Some(&format!("{{\"event\":\"resume\",\"epoch\":{epoch}}}\n")));
+    pub(crate) fn shutting_down() -> Error => Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "the server is shutting down");
+    /// Converts an API [`DatasetFormat`] to `folo_data::Format`.
+    pub fn data_format(f: DatasetFormat) -> folo_data::Format => match f { DatasetFormat::Auto => folo_data::Format::Auto, DatasetFormat::Yolo => folo_data::Format::Yolo, DatasetFormat::Coco => folo_data::Format::Coco };
 }
 
 pub(super) fn best_from_ckpt(best: folo_nn::io::BestState, max_epoch: Option<u32>) -> Option<BestEpoch> {
@@ -201,10 +208,6 @@ struct Measure {
     last_step: Option<Step>,
 }
 
-pub(crate) fn now() -> String {
-    rfc3339(unix_now())
-}
-
 /// Atomically appends `line\n` to `path`, logging any write failure.
 pub(crate) fn append_line(path: &Path, line: &str) {
     let r = std::fs::OpenOptions::new()
@@ -244,23 +247,6 @@ fn append_after_newline(path: &Path, what: &str, record: Option<&str>) {
     }
 }
 
-/// Ensures an existing non-empty JSONL file ends with `\n` so subsequent appends never glue onto a torn line.
-pub(crate) fn ensure_trailing_newline(path: &Path) {
-    append_after_newline(path, "to check trailing newline", None);
-}
-
-pub(super) fn mark_resume(path: &Path, epoch: u32) {
-    append_after_newline(
-        path,
-        "for resume marker",
-        Some(&format!("{{\"event\":\"resume\",\"epoch\":{epoch}}}\n")),
-    );
-}
-
-pub(crate) fn shutting_down() -> Error {
-    Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "the server is shutting down")
-}
-
 /// Each local world or RL queue has one worker. The worker takes the entry lock
 /// after releasing the pending lock. Each trainer owns its claim and stop transitions.
 pub(crate) struct TrainingQueue<Job, Entry> {
@@ -296,12 +282,10 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
         }
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> {
-        crate::util::lock_m(&self.pending)
-    }
-
-    pub(crate) fn notify(&self) {
-        self.wake.notify_all();
+    crate::util::delegate_methods! {
+        pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Pending<Job>> => crate::util::lock_m(&self.pending);
+        pub(crate) fn notify(&self) => self.wake.notify_all();
+        pub(crate) fn finish(&self) => { *crate::util::lock_m(&self.active) = None; self.idle.notify_all(); };
     }
 
     pub(crate) fn ensure_worker<S: Send + Sync + 'static>(
@@ -334,11 +318,6 @@ impl<Job, Entry> TrainingQueue<Job, Entry> {
             q = self.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         None
-    }
-
-    pub(crate) fn finish(&self) {
-        *crate::util::lock_m(&self.active) = None;
-        self.idle.notify_all();
     }
 
     pub(crate) fn close(&self) -> Vec<Job> {
@@ -409,14 +388,9 @@ struct Queue {
 }
 
 impl Queue {
-    fn position(&self, id: &str) -> Option<u32> {
-        self.runs.iter().position(|x| x.entry.id == id).map(|i| i as u32 + 1)
-    }
-
-    fn remove_id(&mut self, id: &str) -> bool {
-        let before = self.runs.len();
-        self.runs.retain(|x| x.entry.id != id);
-        self.runs.len() != before
+    crate::util::delegate_methods! {
+        fn position(&self, id: &str) -> Option<u32> => self.runs.iter().position(|x| x.entry.id == id).map(|i| i as u32 + 1);
+        fn remove_id(&mut self, id: &str) -> bool => { let before = self.runs.len(); self.runs.retain(|x| x.entry.id != id); self.runs.len() != before };
     }
 }
 
@@ -459,20 +433,9 @@ impl EpochHold {
 
 struct HoldHook(Arc<EpochHold>);
 impl folo_vision::train::EpochHook for HoldHook {
-    fn pauses(&mut self, _epoch: u32) -> bool {
-        *self.0.on.lock().unwrap_or_else(|p| p.into_inner())
-    }
-    fn pause(&mut self, _epoch: u32, stop: &AtomicBool) {
-        self.0.wait(stop);
-    }
-}
-
-/// Converts an API [`DatasetFormat`] to `folo_data::Format`.
-pub fn data_format(f: DatasetFormat) -> folo_data::Format {
-    match f {
-        DatasetFormat::Auto => folo_data::Format::Auto,
-        DatasetFormat::Yolo => folo_data::Format::Yolo,
-        DatasetFormat::Coco => folo_data::Format::Coco,
+    crate::util::delegate_methods! {
+        fn pauses(&mut self, _epoch: u32) -> bool => *crate::util::lock_m(&self.0.on);
+        fn pause(&mut self, _epoch: u32, stop: &AtomicBool) => self.0.wait(stop);
     }
 }
 

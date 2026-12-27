@@ -48,24 +48,12 @@ fn cand(
     }
 }
 
-fn c_clip(file: &str, clip: &str, ts_ms: Option<u64>, i: u64, split: Option<Split>) -> SplitCandidate {
-    cand(file, Some(clip), ts_ms, distinct_hash(i), None, split)
-}
-
-fn c_sig(file: &str, clip: &str, ts_ms: u64, i: u64, luma: u8, split: Split) -> SplitCandidate {
-    cand(file, Some(clip), Some(ts_ms), distinct_hash(i), Some([luma; LUMA_GRID_LEN]), Some(split))
-}
-
-fn temporal_req(val_fraction: f32) -> LabelDatasetRequest {
-    LabelDatasetRequest {
-        val_fraction,
-        split_strategy: LabelSplitStrategy::TemporalBlocks,
-        ..Default::default()
-    }
-}
-
-fn plan(eligible: Vec<SplitCandidate>, req: LabelDatasetRequest) -> SplitPlan {
-    plan_with_counts(eligible, 0, 0, req)
+crate::util::delegate_methods! {
+    fn c_clip(file: &str, clip: &str, ts_ms: Option<u64>, i: u64, split: Option<Split>) -> SplitCandidate => cand(file, Some(clip), ts_ms, distinct_hash(i), None, split);
+    fn c_sig(file: &str, clip: &str, ts_ms: u64, i: u64, luma: u8, split: Split) -> SplitCandidate => cand(file, Some(clip), Some(ts_ms), distinct_hash(i), Some([luma; LUMA_GRID_LEN]), Some(split));
+    fn temporal_req(val_fraction: f32) -> LabelDatasetRequest => LabelDatasetRequest { val_fraction, split_strategy: LabelSplitStrategy::TemporalBlocks, ..Default::default() };
+    fn plan(eligible: Vec<SplitCandidate>, req: LabelDatasetRequest) -> SplitPlan => plan_with_counts(eligible, 0, 0, req);
+    fn files(items: &[dataset::Item]) -> Vec<&str> => items.iter().map(|i| i.file.as_str()).collect();
 }
 
 fn plan_with_counts(
@@ -82,10 +70,6 @@ fn plan_with_counts(
         unreviewed_reserved_test: Vec::new(),
     };
     plan_dataset_split(input, &req, false).unwrap()
-}
-
-fn files(items: &[dataset::Item]) -> Vec<&str> {
-    items.iter().map(|i| i.file.as_str()).collect()
 }
 
 fn distinct_hash(i: u64) -> u64 {

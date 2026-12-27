@@ -7,6 +7,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Defines concise delegating methods in traits and impls while preserving `self` hygiene.
+macro_rules! delegate_methods {
+    () => {};
+    ($(#[$meta:meta])* $vis:vis fn $m:ident(&mut $this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m(&mut $this $(, $a: $t)*) $(-> $r)? { $body }
+        crate::util::delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident(&$this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m(&$this $(, $a: $t)*) $(-> $r)? { $body }
+        crate::util::delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident(mut $this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m(mut $this $(, $a: $t)*) $(-> $r)? { $body }
+        crate::util::delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident($this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m($this $(, $a: $t)*) $(-> $r)? { $body }
+        crate::util::delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m($($a: $t),*) $(-> $r)? { $body }
+        crate::util::delegate_methods! { $($rest)* }
+    };
+}
+pub(crate) use delegate_methods;
+
 /// Acquires a mutex, recovering from poison.
 pub(crate) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -203,8 +229,7 @@ pub(crate) fn dir_content_digest(root: &Path) -> Option<(usize, u64, u64)> {
         }
         let rel = entry.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
         let md = entry.metadata().ok()?;
-        let mtime =
-            md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let mtime = mtime_nanos(&md);
         entries.push((rel, md.len(), mtime));
     }
     if entries.is_empty() {
@@ -381,6 +406,11 @@ pub(crate) fn assert_openai_strict_schema(v: &serde_json::Value) {
     }
 }
 
+/// Reads and deserializes a JSON file, returning `None` if missing or unreadable.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
 /// Missing catalogs start empty. Keep malformed JSON visible in the startup log.
 pub(crate) fn read_catalog<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path)
@@ -398,13 +428,48 @@ pub(crate) fn write_pretty(path: &Path, value: &impl serde::Serialize) -> crate:
     use crate::error::Error;
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-    crate::index::write_atomic(path, &bytes)
-        .map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+    crate::index::write_atomic(path, &bytes).map_err(|e| Error::io_at("writing", path, e))
 }
 
-/// FNV-1a 64-bit hash of `bytes`.
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+delegate_methods! {
+    /// Best-effort pretty JSON write, logging a warning on failure.
+    pub(crate) fn write_pretty_warn(path: &Path, value: &impl serde::Serialize) => if let Err(e) = write_pretty(path, value) { tracing::warn!("{e}"); };
+    /// Trims an optional string and filters out blanks.
+    pub(crate) fn trimmed(s: Option<&str>) -> Option<&str> => s.map(str::trim).filter(|s| !s.is_empty());
+    /// File modification timestamp in Unix nanoseconds (0 when unavailable).
+    pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> u128 => meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    /// File modification timestamp in Unix seconds (0.0 when unavailable).
+    pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> f64 => meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+    /// `(byte_len, mtime_nanos)` stamp for file cache validation.
+    pub(crate) fn file_stamp(meta: &std::fs::Metadata) -> (u64, u128) => (meta.len(), mtime_nanos(meta));
+    /// FNV-1a 64-bit hash of `bytes`.
+    pub fn fnv1a(bytes: &[u8]) -> u64 => bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    /// Deterministic noise in `[-1, 1)` for a tuple of keys.
+    pub fn noise(keys: &[u64]) -> f32 => ((keys.iter().fold(0x5eed_u64, |h, &k| mix64(h ^ k)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+    /// Seconds since the Unix epoch now.
+    pub fn unix_now() -> f64 => SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    /// Formats Unix milliseconds as RFC 3339 UTC with millisecond precision.
+    pub fn rfc3339_millis(unix_ms: i64) -> String => format!("{}.{:03}Z", &rfc3339(unix_ms.div_euclid(1000) as f64)[..19], unix_ms.rem_euclid(1000));
+    /// Short lowercase hex id with prefix (e.g. `ds_8f2c`).
+    pub fn short_id(prefix: &str, h: u64) -> String => format!("{prefix}_{:04x}", (mix64(h) >> 48) as u16);
+    fn copy_order(dir: &Path, id: &str) -> (bool, PathBuf) => (dir.file_name() != Some(std::ffi::OsStr::new(id)), dir.to_path_buf());
+}
+
+/// Sorts items newest first by `(created, id)` descending.
+pub(crate) fn sort_newest<T>(items: &mut [T], key: impl Fn(&T) -> (&str, &str)) {
+    items.sort_by(|a, b| {
+        let ((ac, ai), (bc, bi)) = (key(a), key(b));
+        bc.cmp(ac).then_with(|| bi.cmp(ai))
+    });
+}
+
+/// Removes `path` (file), ignoring `NotFound` and warning on other IO errors.
+pub(crate) fn remove_file_warn(path: &Path, what: &str) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("removing {what} {}: {e}", path.display());
+    }
 }
 
 /// SplitMix64 finaliser.
@@ -415,53 +480,25 @@ pub fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Deterministic noise in `[-1, 1)` for a tuple of keys.
-pub fn noise(keys: &[u64]) -> f32 {
-    let h = keys.iter().fold(0x5eed_u64, |h, &k| mix64(h ^ k));
-    ((h >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-}
-
 /// Deterministic SplitMix64 RNG.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
 impl Rng {
-    /// Seeds a new generator.
-    pub fn new(seed: u64) -> Rng {
-        Rng(mix64(seed))
+    delegate_methods! {
+        /// Seeds a new generator.
+        pub fn new(seed: u64) -> Rng => Rng(mix64(seed));
+        /// Next raw 64 bits.
+        pub fn next_u64(&mut self) -> u64 => { let out = mix64(self.0); self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15); out };
+        /// Uniform in `[0, 1)`.
+        pub fn f32(&mut self) -> f32 => (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        /// Uniform in `[lo, hi)`.
+        pub fn range(&mut self, lo: f32, hi: f32) -> f32 => lo + (hi - lo) * self.f32();
+        /// Uniform integer in `[0, n)`.
+        pub fn below(&mut self, n: u64) -> u64 => self.next_u64() % n;
+        /// True with probability `p`.
+        pub fn chance(&mut self, p: f32) -> bool => self.f32() < p;
     }
-
-    /// Next raw 64 bits.
-    pub fn next_u64(&mut self) -> u64 {
-        let out = mix64(self.0);
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        out
-    }
-
-    /// Uniform in `[0, 1)`.
-    pub fn f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    /// Uniform in `[lo, hi)`.
-    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.f32()
-    }
-
-    /// Uniform integer in `[0, n)`.
-    pub fn below(&mut self, n: u64) -> u64 {
-        self.next_u64() % n
-    }
-
-    /// True with probability `p`.
-    pub fn chance(&mut self, p: f32) -> bool {
-        self.f32() < p
-    }
-}
-
-/// Seconds since the Unix epoch now.
-pub fn unix_now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 /// Formats Unix seconds as RFC 3339 UTC with second precision.
@@ -470,11 +507,6 @@ pub fn rfc3339(unix_secs: f64) -> String {
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let tod = secs.rem_euclid(86_400);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", tod / 3600, (tod / 60) % 60, tod % 60)
-}
-
-/// Formats Unix milliseconds as RFC 3339 UTC with millisecond precision.
-pub fn rfc3339_millis(unix_ms: i64) -> String {
-    format!("{}.{:03}Z", &rfc3339(unix_ms.div_euclid(1000) as f64)[..19], unix_ms.rem_euclid(1000))
 }
 
 /// Parses RFC 3339 UTC (second or millisecond precision) to Unix milliseconds.
@@ -528,11 +560,6 @@ pub fn unique_id(prefix: &str, mut h: u64, taken: impl Fn(&str) -> bool) -> Stri
         }
         h = mix64(h);
     }
-}
-
-/// Short lowercase hex id with prefix (e.g. `ds_8f2c`).
-pub fn short_id(prefix: &str, h: u64) -> String {
-    format!("{prefix}_{:04x}", (mix64(h) >> 48) as u16)
 }
 
 /// Converts a display name into a portable lowercase folder slug (avoiding Windows device names).
@@ -597,10 +624,6 @@ pub fn one_per_id<T>(what: &str, mut loaded: Vec<(PathBuf, String, T)>) -> Vec<(
         out.push((dir, record));
     }
     out
-}
-
-fn copy_order(dir: &Path, id: &str) -> (bool, PathBuf) {
-    (dir.file_name() != Some(std::ffi::OsStr::new(id)), dir.to_path_buf())
 }
 
 /// Groups subfolders under `root` holding `file` by JSON `id`, ordering readable copies first.
