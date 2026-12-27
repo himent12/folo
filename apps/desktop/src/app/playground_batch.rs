@@ -55,20 +55,10 @@ fn prepare_batch_input(
     }
 }
 
-fn truncate_batch(paths: &mut Vec<PathBuf>, truncated: &mut usize) {
-    if paths.len() > MAX_BATCH_FILES {
-        *truncated += paths.len() - MAX_BATCH_FILES;
-        paths.truncate(MAX_BATCH_FILES);
-    }
-}
-
-/// Collects all paths from a multi-file or folder picker; `None` when cancelled.
-pub(super) fn picked_paths(
-    this: &folo_ui::WeakEntity<FoloApp>,
-    answer: Result<anyhow::Result<Option<Vec<PathBuf>>>, folo_ui::oneshot::Canceled>,
-    cx: &mut folo_ui::AsyncApp,
-) -> Option<Vec<PathBuf>> {
-    super::actions::picked_dialog(this, answer, "The file dialog didn't open", cx).filter(|v| !v.is_empty())
+crate::impl_fns! {
+    fn truncate_batch(paths: &mut Vec<PathBuf>, truncated: &mut usize) => if paths.len() > MAX_BATCH_FILES { *truncated += paths.len() - MAX_BATCH_FILES; paths.truncate(MAX_BATCH_FILES); };
+    /// Collects all paths from a multi-file or folder picker; `None` when cancelled.
+    pub(super) fn picked_paths(this: &folo_ui::WeakEntity<FoloApp>, answer: Result<anyhow::Result<Option<Vec<PathBuf>>>, folo_ui::oneshot::Canceled>, cx: &mut folo_ui::AsyncApp) -> Option<Vec<PathBuf>> => super::actions::picked_dialog(this, answer, "The file dialog didn't open", cx).filter(|v| !v.is_empty());
 }
 
 impl FoloApp {
@@ -309,19 +299,16 @@ impl FoloApp {
         self.install_play_batch(items, cx);
     }
 
-    pub(crate) fn install_play_batch(&mut self, items: Vec<PlayBatchItem>, cx: &mut Cx<'_>) {
-        self.play_batch.clear();
-        (self.play_batch.items, self.play_batch.active) = (items, 0);
-        self.load_active_batch_item(cx);
-        cx.notify();
-    }
-
-    pub fn cancel_play_batch(&mut self) {
-        self.play_batch.cancel();
-    }
-
-    pub fn clear_play_batch(&mut self) {
-        self.play_batch.clear();
+    crate::impl_fns! {
+        pub(crate) fn install_play_batch(&mut self, items: Vec<PlayBatchItem>, cx: &mut Cx<'_>) => { self.play_batch.clear(); (self.play_batch.items, self.play_batch.active) = (items, 0); self.load_active_batch_item(cx); cx.notify(); };
+        pub fn cancel_play_batch(&mut self) => { self.play_batch.cancel(); };
+        pub fn clear_play_batch(&mut self) => self.play_batch.clear();
+        pub fn set_play_batch_qa_filter(&mut self, filter: BatchQaFilter, cx: &mut Cx<'_>) => { self.play_batch.qa_filter = filter; if matches!(filter, BatchQaFilter::ByClass(_)) { self.play_class = None; } self.clear_all_play_hover(); if !self.reconcile_play_batch_active(cx) { cx.notify(); } };
+        pub fn step_play_batch(&mut self, delta: i32, cx: &mut Cx<'_>) => if self.play_batch.items.len() >= 2 { let filtered: Vec<_> = self.batch_view().indices().collect(); if let Some(next) = self.play_batch.next_filtered_index(&filtered, delta) { self.select_play_batch_item(next, cx); } };
+        fn export_batch_text(&mut self, built: Option<anyhow::Result<(String, String, String)>>, empty: (&'static str, &'static str), titles: (&'static str, &'static str), cx: &mut Cx<'_>) => match built { Some(res) => self.save_text_export(res, titles.0, titles.1, cx), None => self.toast_detail(Tone::Neutral, empty.0, empty.1, cx) };
+        pub fn export_play_batch_json(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_batch_export_json(); self.export_batch_text(built, ("Nothing to export yet", "Run at least one batch image first."), ("Exported Batch JSON", "Batch JSON export failed"), cx); };
+        pub fn export_play_batch_csv(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_batch_export_csv().map(Ok); self.export_batch_text(built, ("Nothing to export yet", "Run at least one batch image first."), ("Exported Batch CSV", "Batch CSV export failed"), cx); };
+        pub fn export_play_batch_summary_csv(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_batch_summary_csv().map(Ok); self.export_batch_text(built, ("Nothing to export", "No batch images match the active QA filter."), ("Exported Batch Summary CSV", "Batch Summary CSV export failed"), cx); };
     }
 
     pub(super) fn invalidate_play_batch(&mut self) {
@@ -377,27 +364,6 @@ impl FoloApp {
         };
         self.select_play_batch_item(next, cx);
         true
-    }
-
-    pub fn set_play_batch_qa_filter(&mut self, filter: BatchQaFilter, cx: &mut Cx<'_>) {
-        self.play_batch.qa_filter = filter;
-        if matches!(filter, BatchQaFilter::ByClass(_)) {
-            self.play_class = None;
-        }
-        self.clear_all_play_hover();
-        if !self.reconcile_play_batch_active(cx) {
-            cx.notify();
-        }
-    }
-
-    pub fn step_play_batch(&mut self, delta: i32, cx: &mut Cx<'_>) {
-        if self.play_batch.items.len() < 2 {
-            return;
-        }
-        let filtered: Vec<_> = self.batch_view().indices().collect();
-        if let Some(next) = self.play_batch.next_filtered_index(&filtered, delta) {
-            self.select_play_batch_item(next, cx);
-        }
     }
 
     fn finish_batch_item_load(
@@ -656,48 +622,5 @@ impl FoloApp {
                 );
             }
         }
-    }
-
-    fn export_batch_text(
-        &mut self,
-        built: Option<anyhow::Result<(String, String, String)>>,
-        empty: (&'static str, &'static str),
-        titles: (&'static str, &'static str),
-        cx: &mut Cx<'_>,
-    ) {
-        match built {
-            Some(res) => self.save_text_export(res, titles.0, titles.1, cx),
-            None => self.toast_detail(Tone::Neutral, empty.0, empty.1, cx),
-        }
-    }
-
-    pub fn export_play_batch_json(&mut self, cx: &mut Cx<'_>) {
-        let built = self.build_play_batch_export_json();
-        self.export_batch_text(
-            built,
-            ("Nothing to export yet", "Run at least one batch image first."),
-            ("Exported Batch JSON", "Batch JSON export failed"),
-            cx,
-        );
-    }
-
-    pub fn export_play_batch_csv(&mut self, cx: &mut Cx<'_>) {
-        let built = self.build_play_batch_export_csv().map(Ok);
-        self.export_batch_text(
-            built,
-            ("Nothing to export yet", "Run at least one batch image first."),
-            ("Exported Batch CSV", "Batch CSV export failed"),
-            cx,
-        );
-    }
-
-    pub fn export_play_batch_summary_csv(&mut self, cx: &mut Cx<'_>) {
-        let built = self.build_play_batch_summary_csv().map(Ok);
-        self.export_batch_text(
-            built,
-            ("Nothing to export", "No batch images match the active QA filter."),
-            ("Exported Batch Summary CSV", "Batch Summary CSV export failed"),
-            cx,
-        );
     }
 }

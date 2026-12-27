@@ -316,23 +316,20 @@ enum AnyElementInner {
 pub struct AnyElement(AnyElementInner);
 
 impl AnyElement {
-    /// Erases `element`.
-    pub fn new<E: Element>(element: E) -> Self {
-        Self(AnyElementInner::Other(Box::new(Drawable { element, phase: ElementDrawPhase::Start })))
-    }
-    /// Wraps plain text inline without heap allocation.
-    pub(crate) fn text(text: SharedString) -> Self {
-        Self(AnyElementInner::TextStart(text))
-    }
-    /// Wraps a `Div` without trait-object vtable indirection.
-    pub(crate) fn div(element: crate::Div) -> Self {
-        Self(AnyElementInner::Div(Box::new(Drawable { element, phase: ElementDrawPhase::Start })))
-    }
-    /// Whether this element is a non-`Text`, non-`Div` element (such as `Canvas`, `AnyView`, or a
-    /// custom `Element`) that may register key/action/focus handlers directly on `Window`.
-    #[inline]
-    pub(crate) fn is_other(&self) -> bool {
-        matches!(self.0, AnyElementInner::Other(_))
+    crate::impl_fns! {
+        /// Erases `element`.
+        pub fn new<E: Element>(element: E) -> Self => Self(AnyElementInner::Other(Box::new(Drawable { element, phase: ElementDrawPhase::Start })));
+        /// Wraps plain text inline without heap allocation.
+        pub(crate) fn text(text: SharedString) -> Self => Self(AnyElementInner::TextStart(text));
+        /// Wraps a `Div` without trait-object vtable indirection.
+        pub(crate) fn div(element: crate::Div) -> Self => Self(AnyElementInner::Div(Box::new(Drawable { element, phase: ElementDrawPhase::Start })));
+        /// Whether this element is a non-`Text`, non-`Div` element (such as `Canvas`, `AnyView`, or a
+        /// custom `Element`) that may register key/action/focus handlers directly on `Window`.
+        #[inline] pub(crate) fn is_other(&self) -> bool => matches!(self.0, AnyElementInner::Other(_));
+        /// Prepaints at `origin` (after a layout), offset from the current element offset.
+        pub fn prepaint_at(&mut self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) -> Option<FocusHandle> => window.with_absolute_element_offset(origin, |window| self.prepaint(window, cx));
+        /// `layout_as_root` then `prepaint_at(origin)`.
+        pub fn prepaint_as_root(&mut self, origin: Point<Pixels>, available_space: Size<AvailableSpace>, window: &mut Window, cx: &mut App) -> Option<FocusHandle> => { self.layout_as_root(available_space, window, cx); self.prepaint_at(origin, window, cx) };
     }
     /// The element as `T`, if it is one.
     ///
@@ -434,26 +431,6 @@ impl AnyElement {
             AnyElementInner::Div(d) => ElementObject::layout_as_root(d.as_mut(), available_space, window, cx),
             AnyElementInner::Other(o) => o.layout_as_root(available_space, window, cx),
         }
-    }
-    /// Prepaints at `origin` (after a layout), offset from the current element offset.
-    pub fn prepaint_at(
-        &mut self,
-        origin: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<FocusHandle> {
-        window.with_absolute_element_offset(origin, |window| self.prepaint(window, cx))
-    }
-    /// `layout_as_root` then `prepaint_at(origin)`.
-    pub fn prepaint_as_root(
-        &mut self,
-        origin: Point<Pixels>,
-        available_space: Size<AvailableSpace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<FocusHandle> {
-        self.layout_as_root(available_space, window, cx);
-        self.prepaint_at(origin, window, cx)
     }
 }
 
@@ -593,19 +570,10 @@ impl_element_id_from! {
 pub struct GlobalElementId(pub(crate) Arc<[ElementId]>, u64);
 
 impl GlobalElementId {
-    #[inline]
-    pub(crate) fn hash_path(path: &[ElementId]) -> u64 {
-        let mut hasher = crate::text::fx_hash::FxHasher::default();
-        path.hash(&mut hasher);
-        std::hash::Hasher::finish(&hasher)
-    }
-    #[inline]
-    pub(crate) fn from_parts(path: &[ElementId], hash: u64) -> Self {
-        Self(Arc::from(path), hash)
-    }
-    #[inline]
-    pub(crate) fn path(&self) -> &[ElementId] {
-        &self.0
+    crate::impl_fns! {
+        #[inline] pub(crate) fn hash_path(path: &[ElementId]) -> u64 => { let mut hasher = crate::text::fx_hash::FxHasher::default(); path.hash(&mut hasher); std::hash::Hasher::finish(&hasher) };
+        #[inline] pub(crate) fn from_parts(path: &[ElementId], hash: u64) -> Self => Self(Arc::from(path), hash);
+        #[inline] pub(crate) fn path(&self) -> &[ElementId] => &self.0;
     }
 }
 

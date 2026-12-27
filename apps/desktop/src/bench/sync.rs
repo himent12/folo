@@ -11,30 +11,19 @@ use crate::app::{Cx, FoloApp, Route};
 use crate::store::{ImgKey, ImgKind, Load, drain_rx, upsert_by_id};
 use crate::ui::Tone;
 
-/// A benchmark route's benchmark id, if the route is one.
-pub fn route_bench(route: &Route) -> Option<&str> {
-    match route {
-        Route::Bench(id) | Route::BenchEntry(id, _) | Route::BenchCompare(id) => Some(id),
-        _ => None,
-    }
-}
-
-/// The severity a condition is previewed at: the middle of the ones the plan runs.
-pub fn preview_severity(severities: &[u8]) -> u8 {
-    let mut s = severities.to_vec();
-    s.sort_unstable();
-    s.get(s.len() / 2).copied().unwrap_or(3)
-}
-
-/// Image cache key for a benchmark image: one "dataset" per benchmark, condition in the image key.
-pub fn bench_img_key(bench: &str, image: &str, condition: Option<(&str, u8)>) -> (String, String) {
-    let img = condition.map_or_else(|| image.to_string(), |(c, s)| format!("{image}@{c}:{s}"));
-    (format!("bench:{bench}"), img)
-}
-
-fn bench_thumb_key(bench: &str, image: &str, condition: Option<(&str, u8)>) -> ImgKey {
-    let (dataset, image) = bench_img_key(bench, image, condition);
-    ImgKey { dataset, image, kind: ImgKind::Thumb }
+crate::impl_fns! {
+    /// A benchmark route's benchmark id, if the route is one.
+    pub fn route_bench(route: &Route) -> Option<&str> => match route { Route::Bench(id) | Route::BenchEntry(id, _) | Route::BenchCompare(id) => Some(id), _ => None };
+    /// The severity a condition is previewed at: the middle of the ones the plan runs.
+    pub fn preview_severity(severities: &[u8]) -> u8 => { let mut s = severities.to_vec(); s.sort_unstable(); s.get(s.len() / 2).copied().unwrap_or(3) };
+    /// Image cache key for a benchmark image: one "dataset" per benchmark, condition in the image key.
+    pub fn bench_img_key(bench: &str, image: &str, condition: Option<(&str, u8)>) -> (String, String) => (format!("bench:{bench}"), condition.map_or_else(|| image.to_string(), |(c, s)| format!("{image}@{c}:{s}")));
+    fn bench_thumb_key(bench: &str, image: &str, condition: Option<(&str, u8)>) -> ImgKey => { let (dataset, image) = bench_img_key(bench, image, condition); ImgKey { dataset, image, kind: ImgKind::Thumb } };
+    /// Inserts `e` first among unfinished entries, or replaces its old version in place.
+    pub fn upsert_entry(list: &mut Vec<BenchEntry>, e: BenchEntry) => upsert_active(list, e, |x| x.id.as_str(), |x| x.status.is_active(), |l| l.iter().position(|x| x.status != BenchEntryStatus::Done).unwrap_or(l.len()));
+    /// Inserts `l` first (newest first), or replaces its old version in place.
+    pub fn upsert_loop(list: &mut Vec<BenchLoop>, l: BenchLoop) => upsert_active(list, l, |x| x.id.as_str(), |x| x.status.is_active(), |_| 0);
+    fn ready_or_early<'a, T>(map: &'a mut HashMap<String, Load<Vec<T>>>, early: &'a mut HashMap<String, Vec<T>>, id: &str) -> &'a mut Vec<T> => map.get_mut(id).and_then(|l| l.ready_mut()).unwrap_or_else(|| early.entry(id.to_string()).or_default());
 }
 
 /// Installs a reloaded list over the one on screen, preserving newer stream updates/removals while
@@ -88,22 +77,6 @@ fn upsert_active<T>(
     }
 }
 
-/// Inserts `e` first among unfinished entries, or replaces its old version in place.
-pub fn upsert_entry(list: &mut Vec<BenchEntry>, e: BenchEntry) {
-    upsert_active(
-        list,
-        e,
-        |x| x.id.as_str(),
-        |x| x.status.is_active(),
-        |l| l.iter().position(|x| x.status != BenchEntryStatus::Done).unwrap_or(l.len()),
-    );
-}
-
-/// Inserts `l` first (newest first), or replaces its old version in place.
-pub fn upsert_loop(list: &mut Vec<BenchLoop>, l: BenchLoop) {
-    upsert_active(list, l, |x| x.id.as_str(), |x| x.status.is_active(), |_| 0);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_map_reload<T: Clone>(
     map: &mut HashMap<String, Load<Vec<T>>>,
@@ -135,14 +108,6 @@ fn apply_map_reload<T: Clone>(
     }
 }
 
-fn ready_or_early<'a, T>(
-    map: &'a mut HashMap<String, Load<Vec<T>>>,
-    early: &'a mut HashMap<String, Vec<T>>,
-    id: &str,
-) -> &'a mut Vec<T> {
-    map.get_mut(id).and_then(|l| l.ready_mut()).unwrap_or_else(|| early.entry(id.to_string()).or_default())
-}
-
 impl FoloApp {
     crate::impl_fns! {
         pub(super) fn bench_by_id(&self, id: &str) -> Option<&Bench> => self.bench.list.ready()?.iter().find(|b| b.id == id);
@@ -156,6 +121,26 @@ impl FoloApp {
         pub fn bench_blocked_error(&self) -> Option<&ApiError> => (!self.bench_on() && !self.bench_unsupported()).then(|| self.store.system.error()).flatten();
         /// True while benchmark capability discovery (`/api/system`) has not settled yet.
         pub fn bench_discovering(&self) -> bool => !self.bench_on() && !self.bench_unsupported() && self.store.system.error().is_none();
+        /// (Re)loads a benchmark's leaderboard, merged with what the stream said meanwhile.
+        pub fn load_bench_entries(&mut self, id: &str, cx: &mut Cx<'_>) => self.reload(id, Reload::Entries, cx);
+        /// Retries a failed benchmark leaderboard load.
+        pub fn retry_bench_entries(&mut self, id: &str, cx: &mut Cx<'_>) => self.retry_bench_map(id, Reload::Entries, cx);
+        /// (Re)loads a benchmark's loops, merged with what the stream said meanwhile.
+        pub fn load_bench_loops(&mut self, id: &str, cx: &mut Cx<'_>) => self.reload(id, Reload::Loops, cx);
+        /// Retries a failed benchmark loops load.
+        pub fn retry_bench_loops(&mut self, id: &str, cx: &mut Cx<'_>) => self.retry_bench_map(id, Reload::Loops, cx);
+        /// Reloads the benchmark list in place (no loading state once it has one).
+        pub fn refresh_benches(&mut self, cx: &mut Cx<'_>) => self.reload("", Reload::List, cx);
+        pub(super) fn forget(&mut self, id: &str) => { self.touch(id); self.bench.removed.insert(id.to_string(), self.bench.ev_seq); self.bench.refresh_failures.retain(|(b, _)| b != id); };
+        pub(super) fn touch(&mut self, id: &str) => { self.bench.ev_seq += 1; self.bench.touched.insert(id.to_string(), self.bench.ev_seq); };
+        /// Retries a failed benchmark entry result load.
+        pub fn retry_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) => { self.bench.results.remove(&(bench.to_string(), entry.to_string())); self.ensure_bench_result(bench, entry, cx); cx.notify(); };
+        /// Retries a failed entry images page load.
+        pub fn retry_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) => { self.bench.entry_images.remove(&(bench.to_string(), entry.to_string())); self.ensure_entry_images(bench, entry, cx); cx.notify(); };
+        /// Whether a benchmark image's thumbnail failed to load.
+        pub fn bench_image_failed(&self, bench: &str, image: &str, condition: Option<(&str, u8)>) -> bool => self.store.images_px.failed(&bench_thumb_key(bench, image, condition));
+        /// Retry by hand: the benchmark image's thumbnail is asked for again.
+        pub fn retry_bench_image(&mut self, bench: &str, image: &str, condition: Option<(&str, u8)>, cx: &mut Cx<'_>) => { self.store.images_px.retry(&bench_thumb_key(bench, image, condition)); cx.notify(); };
     }
 
     /// Loads the benchmark list and the catalog, once each.
@@ -201,31 +186,6 @@ impl FoloApp {
         }
         self.reload(id, what, cx);
         cx.notify();
-    }
-
-    /// (Re)loads a benchmark's leaderboard, merged with what the stream said meanwhile.
-    pub fn load_bench_entries(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.reload(id, Reload::Entries, cx);
-    }
-
-    /// Retries a failed benchmark leaderboard load.
-    pub fn retry_bench_entries(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.retry_bench_map(id, Reload::Entries, cx);
-    }
-
-    /// (Re)loads a benchmark's loops, merged with what the stream said meanwhile.
-    pub fn load_bench_loops(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.reload(id, Reload::Loops, cx);
-    }
-
-    /// Retries a failed benchmark loops load.
-    pub fn retry_bench_loops(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.retry_bench_map(id, Reload::Loops, cx);
-    }
-
-    /// Reloads the benchmark list in place (no loading state once it has one).
-    pub fn refresh_benches(&mut self, cx: &mut Cx<'_>) {
-        self.reload("", Reload::List, cx);
     }
 
     fn reload(&mut self, bench: &str, what: Reload, cx: &mut Cx<'_>) {
@@ -319,17 +279,6 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn forget(&mut self, id: &str) {
-        self.touch(id);
-        self.bench.removed.insert(id.to_string(), self.bench.ev_seq);
-        self.bench.refresh_failures.retain(|(b, _)| b != id);
-    }
-
-    pub(super) fn touch(&mut self, id: &str) {
-        self.bench.ev_seq += 1;
-        self.bench.touched.insert(id.to_string(), self.bench.ev_seq);
-    }
-
     pub(super) fn remove_bench_item(&mut self, bench: &str, item_id: &str) {
         if let Some(l) = self.bench.entries.get_mut(bench).and_then(|l| l.ready_mut()) {
             l.retain(|x| x.id != item_id);
@@ -355,13 +304,6 @@ impl FoloApp {
             move |api| api.bench_result(&b, &e),
             move |this, r, _| _ = this.bench.results.insert(key, r.into()),
         );
-    }
-
-    /// Retries a failed benchmark entry result load.
-    pub fn retry_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
-        self.bench.results.remove(&(bench.to_string(), entry.to_string()));
-        self.ensure_bench_result(bench, entry, cx);
-        cx.notify();
     }
 
     /// Forgets everything benchmark (a new data source, or Retry).
@@ -538,13 +480,6 @@ impl FoloApp {
         );
     }
 
-    /// Retries a failed entry images page load.
-    pub fn retry_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
-        self.bench.entry_images.remove(&(bench.to_string(), entry.to_string()));
-        self.ensure_entry_images(bench, entry, cx);
-        cx.notify();
-    }
-
     /// The next page of an entry's images, after the ones there are.
     pub fn more_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         let key = (bench.to_string(), entry.to_string());
@@ -604,23 +539,6 @@ impl FoloApp {
             move |api| api.bench_image(&b, &i, c.as_ref().map(|(c, s)| (c.as_str(), *s)), Some(320)),
             cx,
         )
-    }
-
-    /// Whether a benchmark image's thumbnail failed to load.
-    pub fn bench_image_failed(&self, bench: &str, image: &str, condition: Option<(&str, u8)>) -> bool {
-        self.store.images_px.failed(&bench_thumb_key(bench, image, condition))
-    }
-
-    /// Retry by hand: the benchmark image's thumbnail is asked for again.
-    pub fn retry_bench_image(
-        &mut self,
-        bench: &str,
-        image: &str,
-        condition: Option<(&str, u8)>,
-        cx: &mut Cx<'_>,
-    ) {
-        self.store.images_px.retry(&bench_thumb_key(bench, image, condition));
-        cx.notify();
     }
 }
 

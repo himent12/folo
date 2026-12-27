@@ -11,15 +11,12 @@ use crate::ui::Tone;
 
 const GENERATED_SUGGESTED_NAME: &str = "generated-shapes";
 
-/// True when `source` is the wire representation of a server-generated synthetic benchmark.
-pub fn is_generated_source(source: &BenchSource) -> bool {
-    matches!(source, BenchSource::Dataset { dataset_id, split: None } if dataset_id == GENERATED_BENCH_SOURCE_ID)
-}
-
-fn trim_optional_plus(s: &str) -> Option<&str> {
-    let t = s.trim();
-    let t = t.strip_prefix('+').unwrap_or(t);
-    (!t.is_empty() && !t.starts_with('+')).then_some(t)
+crate::impl_fns! {
+    /// True when `source` is the wire representation of a server-generated synthetic benchmark.
+    pub fn is_generated_source(source: &BenchSource) -> bool => matches!(source, BenchSource::Dataset { dataset_id, split: None } if dataset_id == GENERATED_BENCH_SOURCE_ID);
+    fn trim_optional_plus(s: &str) -> Option<&str> => { let t = s.trim(); let t = t.strip_prefix('+').unwrap_or(t); (!t.is_empty() && !t.starts_with('+')).then_some(t) };
+    /// Parses a generated benchmark's deterministic RNG seed (`0..=2^53 - 1`).
+    pub fn parse_bench_gen_seed(s: &str) -> Option<u64> => trim_optional_plus(s)?.parse::<u64>().ok().filter(|v| *v <= folo_bench::source::MAX_SEED);
 }
 
 /// Parses a generated benchmark's image count (`1..=5000`), accepting optional thousands separators.
@@ -32,11 +29,6 @@ pub fn parse_bench_gen_images(s: &str) -> Option<u32> {
         return None;
     }
     groups.concat().parse::<u32>().ok().filter(|v| (1..=folo_bench::source::MAX_IMAGES).contains(v))
-}
-
-/// Parses a generated benchmark's deterministic RNG seed (`0..=2^53 - 1`).
-pub fn parse_bench_gen_seed(s: &str) -> Option<u64> {
-    trim_optional_plus(s)?.parse::<u64>().ok().filter(|v| *v <= folo_bench::source::MAX_SEED)
 }
 
 /// Parses comma-separated class names (`1..=8` unique non-empty names) for a generated benchmark.
@@ -72,9 +64,9 @@ pub struct GeneratedBenchErrors {
 }
 
 impl GeneratedBenchErrors {
-    /// True when any field carries a validation error.
-    pub fn any(&self) -> bool {
-        self.images.is_some() || self.seed.is_some() || self.classes.is_some()
+    crate::impl_fns! {
+        /// True when any field carries a validation error.
+        pub fn any(&self) -> bool => self.images.is_some() || self.seed.is_some() || self.classes.is_some();
     }
 }
 
@@ -130,101 +122,40 @@ pub enum SourceChoice {
 }
 
 impl SourceChoice {
-    /// Index into `sources` when present.
-    pub fn index(self) -> Option<usize> {
-        match self {
-            SourceChoice::At(i) => Some(i),
-            _ => None,
-        }
+    crate::impl_fns! {
+        /// Index into `sources` when present.
+        pub fn index(self) -> Option<usize> => match self { SourceChoice::At(i) => Some(i), _ => None };
     }
 }
 
 impl SourcePick {
-    /// Typed source identifier.
-    pub fn id(&self) -> SourceId {
-        match self {
-            Self::Dataset { id, .. } => SourceId::Dataset(id.clone()),
-            Self::Job { id, .. } => SourceId::Job(id.clone()),
-        }
-    }
-
-    /// Display name of the dataset or labeling job.
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Dataset { name, .. } | Self::Job { name, .. } => name,
-        }
-    }
-
-    /// Number of images available for a benchmark from `split` (or labeled count for a job).
-    pub fn images(&self, split: Split) -> u64 {
-        match self {
-            Self::Dataset { splits, .. } => match split {
-                Split::Train => splits.train,
-                Split::Val => splits.val,
-                Split::Test => splits.test,
-            },
-            Self::Job { labeled, .. } => *labeled,
-        }
-    }
-
-    /// Number of pool images available to an improvement loop.
-    pub fn pool_images(&self) -> u64 {
-        match self {
-            Self::Dataset { splits, .. } => splits.train,
-            Self::Job { images, .. } => *images,
-        }
-    }
-
-    /// Keeps `split` if it has images, else picks the first non-empty split.
-    pub fn split_with_images(&self, split: usize) -> usize {
-        if self.images(BENCH_SPLITS[split]) > 0 {
-            split
-        } else {
-            (0..BENCH_SPLITS.len()).find(|&i| self.images(BENCH_SPLITS[i]) > 0).unwrap_or(split)
-        }
-    }
-
-    /// Wire `BenchSource` for this pick at `split`.
-    pub fn source(&self, split: Split) -> BenchSource {
-        match self {
-            Self::Dataset { id, .. } => BenchSource::Dataset { dataset_id: id.clone(), split: Some(split) },
-            Self::Job { id, .. } => BenchSource::LabelJob { job_id: id.clone() },
-        }
-    }
-
-    /// Default benchmark name derived from this source and `split`.
-    pub fn suggested_name(&self, split: Split) -> String {
-        match self {
-            Self::Dataset { name, .. } => format!("{name} {}", split.as_str()),
-            Self::Job { name, .. } => name.clone(),
-        }
+    crate::impl_fns! {
+        /// Typed source identifier.
+        pub fn id(&self) -> SourceId => match self { Self::Dataset { id, .. } => SourceId::Dataset(id.clone()), Self::Job { id, .. } => SourceId::Job(id.clone()) };
+        /// Display name of the dataset or labeling job.
+        pub fn name(&self) -> &str => match self { Self::Dataset { name, .. } | Self::Job { name, .. } => name };
+        /// Number of images available for a benchmark from `split` (or labeled count for a job).
+        pub fn images(&self, split: Split) -> u64 => match self { Self::Dataset { splits, .. } => match split { Split::Train => splits.train, Split::Val => splits.val, Split::Test => splits.test }, Self::Job { labeled, .. } => *labeled };
+        /// Number of pool images available to an improvement loop.
+        pub fn pool_images(&self) -> u64 => match self { Self::Dataset { splits, .. } => splits.train, Self::Job { images, .. } => *images };
+        /// Keeps `split` if it has images, else picks the first non-empty split.
+        pub fn split_with_images(&self, split: usize) -> usize => if self.images(BENCH_SPLITS[split]) > 0 { split } else { (0..BENCH_SPLITS.len()).find(|&i| self.images(BENCH_SPLITS[i]) > 0).unwrap_or(split) };
+        /// Wire `BenchSource` for this pick at `split`.
+        pub fn source(&self, split: Split) -> BenchSource => match self { Self::Dataset { id, .. } => BenchSource::Dataset { dataset_id: id.clone(), split: Some(split) }, Self::Job { id, .. } => BenchSource::LabelJob { job_id: id.clone() } };
+        /// Default benchmark name derived from this source and `split`.
+        pub fn suggested_name(&self, split: Split) -> String => match self { Self::Dataset { name, .. } => format!("{name} {}", split.as_str()), Self::Job { name, .. } => name.clone() };
     }
 }
 
-fn prefilled_input(placeholder: &'static str, value: String, cx: &mut Context<FoloApp>) -> Entity<TextInput> {
-    cx.new(|cx| {
-        let mut i = TextInput::new(placeholder, cx);
-        i.set_text(value, cx);
-        i
-    })
-}
-
-fn maybe_update_name(
-    f: &NewBenchForm,
-    allow: impl FnOnce(&str) -> bool,
-    next: String,
-    cx: &mut Context<FoloApp>,
-) {
-    let ok = allow(&f.name.read(cx).text());
-    if ok {
-        f.name.update(cx, |input, cx| input.set_text(next, cx));
-    }
+crate::impl_fns! {
+    fn prefilled_input(placeholder: &'static str, value: String, cx: &mut Context<FoloApp>) -> Entity<TextInput> => cx.new(|cx| { let mut i = TextInput::new(placeholder, cx); i.set_text(value, cx); i });
+    fn maybe_update_name(f: &NewBenchForm, allow: impl FnOnce(&str) -> bool, next: String, cx: &mut Context<FoloApp>) => if allow(&f.name.read(cx).text()) { f.name.update(cx, |input, cx| input.set_text(next, cx)); };
 }
 
 impl FoloApp {
-    /// True when the connected server advertises `bench_generated_source`.
-    pub fn bench_generated_on(&self) -> bool {
-        self.store.features.iter().any(|f| f == FEATURE_BENCH_GENERATED_SOURCE)
+    crate::impl_fns! {
+        /// True when the connected server advertises `bench_generated_source`.
+        pub fn bench_generated_on(&self) -> bool => self.store.features.iter().any(|f| f == FEATURE_BENCH_GENERATED_SOURCE);
     }
 
     /// Where images can come from: the datasets, then the labeling jobs with labeled images.

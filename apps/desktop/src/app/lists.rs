@@ -36,102 +36,31 @@ pub struct ListTickets {
 }
 
 impl ListTickets {
-    pub fn ask(&mut self) -> u64 {
-        self.seq += 1;
-        self.seq
-    }
-    pub fn list_installed(&self, list: List) -> u64 {
-        self.installed[list as usize]
-    }
-    /// Evaluation and calibration share a ticket for the current version of a checkpoint.
-    pub(super) fn model_report_ticket(&mut self, id: &str) -> u64 {
-        if let Some(&ticket) = self.model_reports.get(id) {
-            return ticket;
-        }
-        let ticket = self.ask();
-        self.model_reports.insert(id.into(), ticket);
-        ticket
-    }
-    /// Whether a result still belongs to the checkpoint in the model list.
-    pub(super) fn model_report_current(&self, id: &str, ticket: u64) -> bool {
-        self.model_reports.get(id) == Some(&ticket)
-    }
-    /// Starts an architecture probe ticket for a model (`is_run = false`) or run (`is_run = true`).
-    pub(super) fn start_arch_probe(&mut self, is_run: bool, id: &str) -> u64 {
-        let ticket = self.ask();
-        self.arch_probes.insert((is_run, id.to_string()), ticket);
-        ticket
-    }
-    /// Consumes an architecture probe ticket if it is still the active probe for `(is_run, id)`.
-    pub(super) fn finish_arch_probe(&mut self, is_run: bool, id: &str, ticket: u64) -> bool {
-        let key = (is_run, id.to_string());
-        if self.arch_probes.get(&key) == Some(&ticket) {
-            self.arch_probes.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-    pub(super) fn forget_arch_probe(&mut self, is_run: bool, id: &str) {
-        self.arch_probes.remove(&(is_run, id.to_string()));
-    }
-    pub fn start_detail(&mut self, id: &str) -> u64 {
-        let ticket = self.ask();
-        self.detail_in_flight.insert(id.to_string(), ticket);
-        ticket
-    }
-    pub fn detail_in_flight_older_than(&self, id: &str, list_ticket: u64) -> bool {
-        self.detail_in_flight.get(id).is_some_and(|&t| t < list_ticket)
-    }
-    pub fn finish_detail(&mut self, id: &str, ticket: Option<u64>) {
-        if ticket.is_none_or(|t| self.detail_in_flight.get(id) == Some(&t)) {
-            self.detail_in_flight.remove(id);
-        }
-    }
-    pub fn note_detail(&mut self, id: &str, ticket: u64) {
-        self.finish_detail(id, Some(ticket));
-        let e = self.detail_installed.entry(id.to_string()).or_insert(0);
-        *e = (*e).max(ticket);
-    }
-    pub fn detail_ticket(&self, id: &str) -> u64 {
-        self.detail_installed.get(id).copied().unwrap_or(0)
-    }
-    pub fn forget_detail(&mut self, id: &str) {
-        self.detail_installed.remove(id);
-        self.detail_in_flight.remove(id);
-    }
-    pub fn start(&mut self, list: List) -> u64 {
-        let ticket = self.ask();
-        self.in_flight[list as usize].push(ticket);
-        ticket
-    }
-    pub fn refresh_if_idle(&mut self, list: List) -> Option<u64> {
-        let i = list as usize;
-        (self.retrying[i] == 0 && !self.in_flight[i].iter().any(|&t| self.current(list, t)))
-            .then(|| self.start(list))
-    }
-    pub fn current(&self, list: List, ticket: u64) -> bool {
-        ticket > self.installed[list as usize] && ticket > self.changed[list as usize]
-    }
-    pub fn installed(&mut self, list: List, ticket: u64) {
-        self.installed[list as usize] = ticket;
-    }
-    pub fn changed(&mut self, list: List) {
-        self.changed[list as usize] = self.seq;
-    }
-    pub fn retry(&mut self, list: List) -> Option<u64> {
-        if self.retrying[list as usize] != 0 {
-            return None;
-        }
-        let ticket = self.start(list);
-        self.retrying[list as usize] = ticket;
-        Some(ticket)
-    }
-    pub fn answered(&mut self, list: List, ticket: u64) {
-        if self.retrying[list as usize] == ticket {
-            self.retrying[list as usize] = 0;
-        }
-        self.in_flight[list as usize].retain(|&t| t != ticket);
+    crate::impl_fns! {
+        pub fn ask(&mut self) -> u64 => { self.seq += 1; self.seq };
+        pub fn list_installed(&self, list: List) -> u64 => self.installed[list as usize];
+        /// Evaluation and calibration share a ticket for the current version of a checkpoint.
+        pub(super) fn model_report_ticket(&mut self, id: &str) -> u64 => if let Some(&t) = self.model_reports.get(id) { t } else { let t = self.ask(); self.model_reports.insert(id.into(), t); t };
+        /// Whether a result still belongs to the checkpoint in the model list.
+        pub(super) fn model_report_current(&self, id: &str, ticket: u64) -> bool => self.model_reports.get(id) == Some(&ticket);
+        /// Starts an architecture probe ticket for a model (`is_run = false`) or run (`is_run = true`).
+        pub(super) fn start_arch_probe(&mut self, is_run: bool, id: &str) -> u64 => { let t = self.ask(); self.arch_probes.insert((is_run, id.to_string()), t); t };
+        /// Consumes an architecture probe ticket if it is still the active probe for `(is_run, id)`.
+        pub(super) fn finish_arch_probe(&mut self, is_run: bool, id: &str, ticket: u64) -> bool => { let k = (is_run, id.to_string()); if self.arch_probes.get(&k) == Some(&ticket) { self.arch_probes.remove(&k); true } else { false } };
+        pub(super) fn forget_arch_probe(&mut self, is_run: bool, id: &str) => { self.arch_probes.remove(&(is_run, id.to_string())); };
+        pub fn start_detail(&mut self, id: &str) -> u64 => { let t = self.ask(); self.detail_in_flight.insert(id.to_string(), t); t };
+        pub fn detail_in_flight_older_than(&self, id: &str, list_ticket: u64) -> bool => self.detail_in_flight.get(id).is_some_and(|&t| t < list_ticket);
+        pub fn finish_detail(&mut self, id: &str, ticket: Option<u64>) => if ticket.is_none_or(|t| self.detail_in_flight.get(id) == Some(&t)) { self.detail_in_flight.remove(id); };
+        pub fn note_detail(&mut self, id: &str, ticket: u64) => { self.finish_detail(id, Some(ticket)); let e = self.detail_installed.entry(id.to_string()).or_insert(0); *e = (*e).max(ticket); };
+        pub fn detail_ticket(&self, id: &str) -> u64 => self.detail_installed.get(id).copied().unwrap_or(0);
+        pub fn forget_detail(&mut self, id: &str) => { self.detail_installed.remove(id); self.detail_in_flight.remove(id); };
+        pub fn start(&mut self, list: List) -> u64 => { let t = self.ask(); self.in_flight[list as usize].push(t); t };
+        pub fn refresh_if_idle(&mut self, list: List) -> Option<u64> => { let i = list as usize; (self.retrying[i] == 0 && !self.in_flight[i].iter().any(|&t| self.current(list, t))).then(|| self.start(list)) };
+        pub fn current(&self, list: List, ticket: u64) -> bool => ticket > self.installed[list as usize] && ticket > self.changed[list as usize];
+        pub fn installed(&mut self, list: List, ticket: u64) => self.installed[list as usize] = ticket;
+        pub fn changed(&mut self, list: List) => self.changed[list as usize] = self.seq;
+        pub fn retry(&mut self, list: List) -> Option<u64> => (self.retrying[list as usize] == 0).then(|| { let t = self.start(list); self.retrying[list as usize] = t; t });
+        pub fn answered(&mut self, list: List, ticket: u64) => { if self.retrying[list as usize] == ticket { self.retrying[list as usize] = 0; } self.in_flight[list as usize].retain(|&t| t != ticket); };
     }
     pub fn restart(&mut self, list: List) {
         self.changed(list);
@@ -180,51 +109,18 @@ macro_rules! list_slot_mut {
 }
 
 impl FoloApp {
-    /// Returns `(needs_fetch, ready, failed)` for `list`.
-    pub(super) fn list_state(&self, list: List) -> (bool, bool, bool) {
-        match list {
-            List::Datasets => load_state(&self.store.datasets),
-            List::Models => load_state(&self.store.models),
-            List::Runs => load_state(&self.store.runs),
-        }
-    }
-
-    pub(super) fn set_list_idle(&mut self, list: List) {
-        list_slot_mut!(self, list, |s| *s = Load::Idle);
-    }
-
-    pub(super) fn set_list_loading(&mut self, list: List) {
-        list_slot_mut!(self, list, |s| *s = Load::Loading);
-    }
-
-    pub(super) fn fetch_list(&mut self, list: List, cx: &mut Cx<'_>) {
-        if !self.hold_loading {
-            let ticket = self.list_tickets.start(list);
-            self.fetch_list_as(list, ticket, cx);
-        }
-    }
-
-    pub(super) fn refresh_list_if_idle(&mut self, list: List, cx: &mut Cx<'_>) {
-        if !self.hold_loading
-            && self.list_state(list).1
-            && let Some(ticket) = self.list_tickets.refresh_if_idle(list)
-        {
-            self.fetch_list_as(list, ticket, cx);
-        }
-    }
-
-    pub(super) fn retry_list(&mut self, list: List, cx: &mut Cx<'_>) {
-        if !self.hold_loading
-            && let Some(ticket) = self.list_tickets.retry(list)
-        {
-            self.fetch_list_as(list, ticket, cx);
-        }
-    }
-
-    pub fn restart_lists(&mut self) {
-        for list in [List::Datasets, List::Models, List::Runs] {
-            self.list_tickets.restart(list);
-        }
+    crate::impl_fns! {
+        /// Returns `(needs_fetch, ready, failed)` for `list`.
+        pub(super) fn list_state(&self, list: List) -> (bool, bool, bool) => match list { List::Datasets => load_state(&self.store.datasets), List::Models => load_state(&self.store.models), List::Runs => load_state(&self.store.runs) };
+        pub(super) fn set_list_idle(&mut self, list: List) => list_slot_mut!(self, list, |s| *s = Load::Idle);
+        pub(super) fn set_list_loading(&mut self, list: List) => list_slot_mut!(self, list, |s| *s = Load::Loading);
+        pub(super) fn fetch_list(&mut self, list: List, cx: &mut Cx<'_>) => if !self.hold_loading { let t = self.list_tickets.start(list); self.fetch_list_as(list, t, cx); };
+        pub(super) fn refresh_list_if_idle(&mut self, list: List, cx: &mut Cx<'_>) => if !self.hold_loading && self.list_state(list).1 && let Some(t) = self.list_tickets.refresh_if_idle(list) { self.fetch_list_as(list, t, cx); };
+        pub(super) fn retry_list(&mut self, list: List, cx: &mut Cx<'_>) => if !self.hold_loading && let Some(t) = self.list_tickets.retry(list) { self.fetch_list_as(list, t, cx); };
+        pub fn restart_lists(&mut self) => for list in [List::Datasets, List::Models, List::Runs] { self.list_tickets.restart(list); };
+        pub(super) fn changed_here(&mut self, list: List, cx: &mut Cx<'_>) => { self.list_tickets.changed(list); let (needs_fetch, _, failed) = self.list_state(list); if !needs_fetch && !failed { self.fetch_list(list, cx); } };
+        pub(crate) fn effective_dataset<'a>(&'a self, d: &'a Dataset) -> &'a Dataset => self.store.dataset.get(&d.id).and_then(|l| l.ready()).unwrap_or(d);
+        pub(super) fn sync_dataset_summary(&mut self, fresh: &Dataset) => if let Some(item) = self.store.datasets.ready_mut().and_then(|l| l.iter_mut().find(|d| d.id == fresh.id)) { copy_dataset_summary(item, fresh); };
     }
 
     fn take_list_answer<T>(&mut self, list: List, ticket: u64, r: ApiResult<T>) -> Option<T> {
@@ -273,26 +169,6 @@ impl FoloApp {
             ),
             List::Models => self.fetch_list_with(list, ticket, cx, |a| a.models(), Self::install_models),
             List::Runs => self.fetch_list_with(list, ticket, cx, |a| a.runs(), Self::install_runs),
-        }
-    }
-
-    pub(super) fn changed_here(&mut self, list: List, cx: &mut Cx<'_>) {
-        self.list_tickets.changed(list);
-        let (needs_fetch, _, failed) = self.list_state(list);
-        if !needs_fetch && !failed {
-            self.fetch_list(list, cx);
-        }
-    }
-
-    pub(crate) fn effective_dataset<'a>(&'a self, d: &'a Dataset) -> &'a Dataset {
-        self.store.dataset.get(&d.id).and_then(|l| l.ready()).unwrap_or(d)
-    }
-
-    pub(super) fn sync_dataset_summary(&mut self, fresh: &Dataset) {
-        if let Some(item) =
-            self.store.datasets.ready_mut().and_then(|l| l.iter_mut().find(|d| d.id == fresh.id))
-        {
-            copy_dataset_summary(item, fresh);
         }
     }
 

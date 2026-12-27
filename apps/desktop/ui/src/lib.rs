@@ -48,8 +48,18 @@ macro_rules! struct_defaults {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! impl_fns {
-    ($( $(#[$m:meta])* $vis:vis fn $name:ident $(<$($lt:lifetime,)? $($g:ident $(: $b1:ident $(+ $b2:ident)*)?),+>)? ($($p:tt)*) $(-> $r:ty)? => $body:expr; )*) => {
-        $( $(#[$m])* $vis fn $name $(<$($lt,)? $($g $(: $b1 $(+ $b2)*)?),+>)? ($($p)*) $(-> $r)? { $body } )*
+    () => {};
+    ($(#[$m:meta])* $vis:vis fn $name:ident [ $($gen:tt)* ] ($($p:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name < $($gen)* > ($($p)*) $(-> $r)? { $body }
+        $crate::impl_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident $(< $($lt:lifetime $(,)?)* $($g:ident $(: $b1:ident $(+ $b2:ident)*)? $(,)?)* >)? ($($p:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name $(< $($lt,)* $($g $(: $b1 $(+ $b2)*)?,)* >)? ($($p)*) $(-> $r)? { $body }
+        $crate::impl_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident $(< $($lt:lifetime $(,)?)* $($g:ident $(: $b1:ident $(+ $b2:ident)*)? $(,)?)* >)? ($($p:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis const fn $name $(< $($lt,)* $($g $(: $b1 $(+ $b2)*)?,)* >)? ($($p)*) $(-> $r)? { $body }
+        $crate::impl_fns!($($rest)*);
     };
 }
 

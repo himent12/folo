@@ -458,30 +458,12 @@ impl Interactivity {
         }
     }
 
-    /// The style for this frame: base refined by group hover, hover, group active, and active.
-    pub fn compute_style(
-        &self,
-        global_id: Option<&GlobalElementId>,
-        hitbox: Option<&Hitbox>,
-        window: &mut Window,
-        _cx: &mut App,
-    ) -> Style {
-        with_state(global_id, window, |element_state, window| {
-            (self.compute_style_internal(hitbox, element_state.as_ref(), window), element_state)
-        })
-    }
-
-    fn cached_style_index(&self, clicked: ElementClickedState, window: &Window) -> Option<usize> {
-        let cached_clicked = self.extras().map_or_else(ElementClickedState::default, |e| e.cached_clicked);
-        self.cached_style
-            .map(|i| i as usize)
-            .filter(|&i| window.drawing && clicked == cached_clicked && i < window.frame_styles.len())
-    }
-
-    fn take_cached_style_index(&mut self, clicked: ElementClickedState, window: &Window) -> Option<usize> {
-        let index = self.cached_style_index(clicked, window);
-        self.cached_style = None;
-        index
+    crate::impl_fns! {
+        /// The style for this frame: base refined by group hover, hover, group active, and active.
+        pub fn compute_style(&self, global_id: Option<&GlobalElementId>, hitbox: Option<&Hitbox>, window: &mut Window, _cx: &mut App) -> Style => with_state(global_id, window, |element_state, window| (self.compute_style_internal(hitbox, element_state.as_ref(), window), element_state));
+        fn cached_style_index(&self, clicked: ElementClickedState, window: &Window) -> Option<usize> => { let cached_clicked = self.extras().map_or_else(ElementClickedState::default, |e| e.cached_clicked); self.cached_style.map(|i| i as usize).filter(|&i| window.drawing && clicked == cached_clicked && i < window.frame_styles.len()) };
+        fn take_cached_style_index(&mut self, clicked: ElementClickedState, window: &Window) -> Option<usize> => { let index = self.cached_style_index(clicked, window); self.cached_style = None; index };
+        fn apply_refinements(style: &mut Style, a: Option<&StyleRefinement>, b: Option<&StyleRefinement>) => for r in [a, b].into_iter().flatten() { style.refine(r); };
     }
 
     fn active_hover_refinements(
@@ -500,12 +482,6 @@ impl Interactivity {
             .map(|g| g.style.as_ref());
         let self_hover = extras.hover_style.as_deref().filter(|_| hitbox.is_hovered(window));
         (group_hover, self_hover)
-    }
-
-    fn apply_refinements(style: &mut Style, a: Option<&StyleRefinement>, b: Option<&StyleRefinement>) {
-        for r in [a, b].into_iter().flatten() {
-            style.refine(r);
-        }
     }
 
     fn resolve_paint_style(
@@ -553,28 +529,14 @@ impl Interactivity {
 pub(crate) struct GroupHitboxes(pub(crate) HashMap<SharedString, SmallVec<[HitboxId; 1]>>);
 
 impl GroupHitboxes {
-    pub(crate) fn get(&self, name: &SharedString) -> Option<HitboxId> {
-        self.0.get(name).and_then(|stack| stack.last()).copied()
-    }
-
-    pub(crate) fn push(&mut self, name: SharedString, hitbox: HitboxId) {
-        self.0.entry(name).or_default().push(hitbox);
-    }
-
-    pub(crate) fn pop(&mut self, name: &SharedString) {
-        if let Some(stack) = self.0.get_mut(name) {
-            stack.pop();
-        }
+    crate::impl_fns! {
+        pub(crate) fn get(&self, name: &SharedString) -> Option<HitboxId> => self.0.get(name).and_then(|stack| stack.last()).copied();
+        pub(crate) fn push(&mut self, name: SharedString, hitbox: HitboxId) => self.0.entry(name).or_default().push(hitbox);
+        pub(crate) fn pop(&mut self, name: &SharedString) => if let Some(stack) = self.0.get_mut(name) { stack.pop(); };
     }
 }
 
-pub(crate) fn skips_children(style: &Style) -> bool {
-    style.display == Display::None
-}
-
-#[inline]
-fn element_clicked_state(element_state: Option<&InteractiveElementState>) -> ElementClickedState {
-    element_state
-        .and_then(|state| state.clicked_state.as_ref())
-        .map_or_else(ElementClickedState::default, |clicked| *clicked.borrow())
+crate::impl_fns! {
+    pub(crate) fn skips_children(style: &Style) -> bool => style.display == Display::None;
+    #[inline] fn element_clicked_state(element_state: Option<&InteractiveElementState>) -> ElementClickedState => element_state.and_then(|state| state.clicked_state.as_ref()).map_or_else(ElementClickedState::default, |clicked| *clicked.borrow());
 }

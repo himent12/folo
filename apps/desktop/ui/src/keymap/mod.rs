@@ -22,19 +22,13 @@ impl KeyContext {
         Ok(context)
     }
 
-    /// Adds an identifier.
-    pub fn add<I: Into<SharedString>>(&mut self, identifier: I) {
-        self.0.push(identifier.into());
-    }
-
-    /// Whether the context has `identifier`.
-    pub fn contains(&self, identifier: &str) -> bool {
-        self.0.iter().any(|i| i.as_str() == identifier)
-    }
-
-    /// Whether it has no identifiers.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    crate::impl_fns! {
+        /// Adds an identifier.
+        pub fn add[I: Into<SharedString>](&mut self, identifier: I) => self.0.push(identifier.into());
+        /// Whether the context has `identifier`.
+        pub fn contains(&self, identifier: &str) -> bool => self.0.iter().any(|i| i.as_str() == identifier);
+        /// Whether it has no identifiers.
+        pub fn is_empty(&self) -> bool => self.0.is_empty();
     }
 }
 
@@ -92,9 +86,15 @@ pub struct KeyBinding {
 }
 
 impl KeyBinding {
-    /// A binding of `keystrokes` to `action` in `context`. Panics on invalid syntax, as GPUI does.
-    pub fn new<A: Action>(keystrokes: &str, action: A, context: Option<&str>) -> Self {
-        Self::load(keystrokes, Box::new(action), context).expect("invalid key binding")
+    crate::impl_fns! {
+        /// A binding of `keystrokes` to `action` in `context`. Panics on invalid syntax, as GPUI does.
+        pub fn new<A: Action>(keystrokes: &str, action: A, context: Option<&str>) -> Self => Self::load(keystrokes, Box::new(action), context).expect("invalid key binding");
+        /// The keystrokes.
+        pub fn keystrokes(&self) -> &[KeybindingKeystroke] => &self.keystrokes;
+        /// The action.
+        pub fn action(&self) -> &dyn Action => self.action.as_ref();
+        pub(crate) fn match_keystrokes(&self, typed: &[Keystroke]) -> bool => self.keystrokes.len() == typed.len() && self.keystrokes.iter().zip(typed).all(|(target, typed)| typed.should_match(target));
+        fn enabled_depth(&self, contexts: &[KeyContext]) -> Option<usize> => match &self.context_predicate { Some(predicate) => predicate.depth_of(contexts), None => Some(contexts.len()) };
     }
 
     /// `new`, returning the parse error instead of panicking.
@@ -106,28 +106,6 @@ impl KeyBinding {
             .collect::<Result<SmallVec<_>, _>>()?;
         anyhow::ensure!(!keystrokes.is_empty(), "a key binding needs a keystroke");
         Ok(KeyBinding { keystrokes, action, context_predicate })
-    }
-
-    /// The keystrokes.
-    pub fn keystrokes(&self) -> &[KeybindingKeystroke] {
-        &self.keystrokes
-    }
-
-    /// The action.
-    pub fn action(&self) -> &dyn Action {
-        self.action.as_ref()
-    }
-
-    pub(crate) fn match_keystrokes(&self, typed: &[Keystroke]) -> bool {
-        self.keystrokes.len() == typed.len()
-            && self.keystrokes.iter().zip(typed).all(|(target, typed)| typed.should_match(target))
-    }
-
-    fn enabled_depth(&self, contexts: &[KeyContext]) -> Option<usize> {
-        match &self.context_predicate {
-            Some(predicate) => predicate.depth_of(contexts),
-            None => Some(contexts.len()),
-        }
     }
 }
 

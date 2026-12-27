@@ -140,28 +140,17 @@ fn pow2_bounds(y0: f32, y1: f32) -> Option<(i32, i32)> {
     (e1 >= e0).then_some((e0, e1))
 }
 
-pub(super) fn pow2_stride(y0: f32, y1: f32, max: usize) -> i32 {
-    pow2_bounds(y0, y1).map_or(1, |(e0, e1)| ((e1 - e0 + 1).max(1) as usize).div_ceil(max.max(1)) as i32)
-}
-
-#[cfg(test)]
-pub fn pow2_ticks(y0: f32, y1: f32, max: usize) -> Vec<f32> {
-    pow2_ticks_every(y0, y1, pow2_stride(y0, y1, max))
-}
-
-pub fn pow2_ticks_every(y0: f32, y1: f32, k: i32) -> Vec<f32> {
-    let Some((e0, e1)) = pow2_bounds(y0, y1) else { return Vec::new() };
-    let k = k.max(1);
-    (e0..=e1).filter(|e| (e1 - e) % k == 0).map(|e| 2f32.powi(e)).collect()
-}
-
-pub fn axis_pow(y0: f32, y1: f32, ticks: usize) -> Option<i32> {
-    let (step, top) = (nice_step(y1 - y0, ticks), y0.abs().max(y1.abs()));
-    (step > 0. && step < 0.01 && top > 0.).then(|| top.log10().floor() as i32)
-}
-
-pub fn label_pow(fitted: bool, formatted: bool, log_y: bool, y0: f32, y1: f32, ticks: usize) -> Option<i32> {
-    (!fitted && !formatted && !log_y).then(|| axis_pow(y0, y1, ticks)).flatten()
+crate::impl_fns! {
+    pub(super) fn pow2_stride(y0: f32, y1: f32, max: usize) -> i32 => pow2_bounds(y0, y1).map_or(1, |(e0, e1)| ((e1 - e0 + 1).max(1) as usize).div_ceil(max.max(1)) as i32);
+    #[cfg(test)]
+    pub fn pow2_ticks(y0: f32, y1: f32, max: usize) -> Vec<f32> => pow2_ticks_every(y0, y1, pow2_stride(y0, y1, max));
+    pub fn pow2_ticks_every(y0: f32, y1: f32, k: i32) -> Vec<f32> => pow2_bounds(y0, y1).map_or_else(Vec::new, |(e0, e1)| (e0..=e1).filter(|e| (e1 - e) % k.max(1) == 0).map(|e| 2f32.powi(e)).collect());
+    pub fn axis_pow(y0: f32, y1: f32, ticks: usize) -> Option<i32> => { let (step, top) = (nice_step(y1 - y0, ticks), y0.abs().max(y1.abs())); (step > 0. && step < 0.01 && top > 0.).then(|| top.log10().floor() as i32) };
+    pub fn label_pow(fitted: bool, formatted: bool, log_y: bool, y0: f32, y1: f32, ticks: usize) -> Option<i32> => (!fitted && !formatted && !log_y).then(|| axis_pow(y0, y1, ticks)).flatten();
+    /// Stepped y-axis ceiling for a 0–1 metric (max + 5% headroom quantized to a fifth of its decade, ≤ 1).
+    pub fn unit_top(max: f32) -> f32 => unit_top_f64(max) as f32;
+    /// Whether a 0–1 axis fitted to `max` is zoomed below [`UNIT_ZOOM_BELOW`].
+    pub fn unit_zoomed(max: f32) -> bool => unit_top(max) < UNIT_ZOOM_BELOW - 1e-6;
 }
 
 pub fn in_pow(x: f64, p: i32) -> String {
@@ -218,11 +207,6 @@ pub fn step_decimals(step: f64) -> usize {
         .unwrap_or(first + 8)
 }
 
-/// Stepped y-axis ceiling for a 0–1 metric (max + 5% headroom quantized to a fifth of its decade, ≤ 1).
-pub fn unit_top(max: f32) -> f32 {
-    unit_top_f64(max) as f32
-}
-
 fn unit_top_f64(max: f32) -> f64 {
     let max = max as f64;
     if !max.is_finite() || max <= 0. {
@@ -259,11 +243,6 @@ pub fn unit_domain(max: f32, plot_px: f32) -> Fit {
         None => vec![0., all[n - 1]],
     };
     Fit { domain: (0., top as f32), ticks, decimals: d }
-}
-
-/// Whether a 0–1 axis fitted to `max` is zoomed below [`UNIT_ZOOM_BELOW`].
-pub fn unit_zoomed(max: f32) -> bool {
-    unit_top(max) < UNIT_ZOOM_BELOW - 1e-6
 }
 
 #[cfg(test)]

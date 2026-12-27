@@ -29,41 +29,16 @@ pub struct BatchImageExport<'a> {
 }
 
 impl<'a> BatchImageExport<'a> {
-    fn new(
-        filename: &'a str,
-        width: u32,
-        height: u32,
-        pred: &'a PredictResponse,
-        boxes: Vec<&'a ScoredBox>,
-        truncated: bool,
-    ) -> Self {
-        Self {
-            filename,
-            width,
-            height,
-            device: &pred.device,
-            cold: pred.cold,
-            timing: &pred.timing,
-            detection_count: boxes.len(),
-            truncated,
-            detections: boxes,
-            effective: pred.effective.as_deref(),
-        }
+    crate::impl_fns! {
+        fn new(filename: &'a str, width: u32, height: u32, pred: &'a PredictResponse, boxes: Vec<&'a ScoredBox>, truncated: bool) -> Self => Self { filename, width, height, device: &pred.device, cold: pred.cold, timing: &pred.timing, detection_count: boxes.len(), truncated, detections: boxes, effective: pred.effective.as_deref() };
     }
 }
 
-/// Suggested filename for a Playground batch export (`.json` or `.csv`).
-pub fn batch_export_filename(model_name: &str, count: usize, ext: &str) -> String {
-    format!("playground-batch-{count}-{}.{ext}", slugify(model_name, 48, "model"))
-}
-
-/// Suggested filename for a Playground Batch Summary CSV export.
-pub fn batch_summary_export_filename(model_name: &str, count: usize) -> String {
-    batch_export_filename(model_name, count, "csv").replacen(
-        "playground-batch-",
-        "playground-batch-summary-",
-        1,
-    )
+crate::impl_fns! {
+    /// Suggested filename for a Playground batch export (`.json` or `.csv`).
+    pub fn batch_export_filename(model_name: &str, count: usize, ext: &str) -> String => format!("playground-batch-{count}-{}.{ext}", slugify(model_name, 48, "model"));
+    /// Suggested filename for a Playground Batch Summary CSV export.
+    pub fn batch_summary_export_filename(model_name: &str, count: usize) -> String => batch_export_filename(model_name, count, "csv").replacen("playground-batch-", "playground-batch-summary-", 1);
 }
 
 /// Formats completed Playground batch predictions as pretty-printed JSON.
@@ -163,8 +138,8 @@ pub struct BatchSummaryRow {
 }
 
 impl BatchSummaryRow {
-    fn empty(filename: String, status: &'static str) -> Self {
-        Self { filename, status, ..Default::default() }
+    crate::impl_fns! {
+        fn empty(filename: String, status: &'static str) -> Self => Self { filename, status, ..Default::default() };
     }
 }
 
@@ -193,9 +168,11 @@ pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
 }
 
 impl FoloApp {
-    /// True when at least one fresh completed batch image is ready for Batch JSON / Batch CSV export.
-    pub(crate) fn has_play_batch_export(&self) -> bool {
-        self.play_batch.is_active() && self.batch_view().fresh_items().next().is_some()
+    crate::impl_fns! {
+        /// True when at least one fresh completed batch image is ready for Batch JSON / Batch CSV export.
+        pub(crate) fn has_play_batch_export(&self) -> bool => self.play_batch.is_active() && self.batch_view().fresh_items().next().is_some();
+        /// Builds the Batch CSV payload, suggested filename, and summary string from fresh batch results.
+        pub(crate) fn build_play_batch_export_csv(&self) -> Option<(String, String, String)> => self.with_batch_entries("csv", |_, _, _, entries| batch_detections_csv(entries));
     }
 
     fn with_batch_entries<T>(
@@ -256,11 +233,6 @@ impl FoloApp {
                 )
             })?;
         Some(res.map(|s| (s, fname, summary)))
-    }
-
-    /// Builds the Batch CSV payload, suggested filename, and summary string from fresh batch results.
-    pub(crate) fn build_play_batch_export_csv(&self) -> Option<(String, String, String)> {
-        self.with_batch_entries("csv", |_, _, _, entries| batch_detections_csv(entries))
     }
 
     /// Builds the per-image Batch Summary CSV payload respecting the active Batch QA filter.
@@ -331,14 +303,8 @@ mod tests {
     use super::super::test_util::{fake_pred, sbox_rect};
     use super::*;
 
-    fn exp<'a>(
-        filename: &'a str,
-        width: u32,
-        height: u32,
-        pred: &'a PredictResponse,
-        boxes: &'a [&'a ScoredBox],
-    ) -> BatchImageExport<'a> {
-        BatchImageExport::new(filename, width, height, pred, boxes.to_vec(), false)
+    crate::impl_fns! {
+        fn exp<'a>(filename: &'a str, width: u32, height: u32, pred: &'a PredictResponse, boxes: &'a [&'a ScoredBox]) -> BatchImageExport<'a> => BatchImageExport::new(filename, width, height, pred, boxes.to_vec(), false);
     }
 
     #[test]

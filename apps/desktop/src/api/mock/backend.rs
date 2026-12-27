@@ -15,20 +15,11 @@ use super::{
     thumb_size,
 };
 
-fn f1_score(p: f32, r: f32) -> f32 {
-    2.0 * p * r / (p + r).max(1e-6)
-}
-
-fn pr_params(ap: f32) -> (f32, f32) {
-    if ap * 7. / 6. <= 1. { (ap * 7. / 6., 6.) } else { (1., ap / (1. - ap).max(1e-3)) }
-}
-
-fn pr_at(r1: f32, k: f32, r: f32) -> f32 {
-    if r > r1 { 0. } else { 1. - (r / r1).powf(k) }
-}
-
-fn scored_box(class: u32, names: &[String], score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox {
-    ScoredBox { class, name: names.get(class as usize).cloned().unwrap_or_default(), score, x1, y1, x2, y2 }
+crate::impl_fns! {
+    fn f1_score(p: f32, r: f32) -> f32 => 2.0 * p * r / (p + r).max(1e-6);
+    fn pr_params(ap: f32) -> (f32, f32) => if ap * 7. / 6. <= 1. { (ap * 7. / 6., 6.) } else { (1., ap / (1. - ap).max(1e-3)) };
+    fn pr_at(r1: f32, k: f32, r: f32) -> f32 => if r > r1 { 0. } else { 1. - (r / r1).powf(k) };
+    fn scored_box(class: u32, names: &[String], score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox => ScoredBox { class, name: names.get(class as usize).cloned().unwrap_or_default(), score, x1, y1, x2, y2 };
 }
 
 fn fake_predictions(truth: &[BBox], w: u32, h: u32, q: f32, names: &[String], seed: u64) -> Vec<ScoredBox> {
@@ -109,11 +100,9 @@ macro_rules! delegate_mock {
 }
 
 impl Backend for MockBackend {
-    fn describe(&self) -> String {
-        if self.fail { "127.0.0.1:7878".into() } else { "Built-in demo".into() }
-    }
-    fn now(&self) -> i64 {
-        self.sim_now()
+    crate::impl_fns! {
+        fn describe(&self) -> String => if self.fail { "127.0.0.1:7878".into() } else { "Built-in demo".into() };
+        fn now(&self) -> i64 => self.sim_now();
     }
 
     fn health(&self) -> ApiResult<Health> {
@@ -474,22 +463,10 @@ impl Backend for MockBackend {
         Ok(Some(folo_vision::ThresholdCalibration { global, per_class, macro_f1 }))
     }
 
-    fn model_arch(&self, id: &str) -> ApiResult<Option<String>> {
-        self.check()?;
-        let arch = self.model_archs.lock().unwrap().get(id).cloned();
-        self.hold_point(&format!("model_arch {id}"));
-        Ok(arch)
-    }
-    fn known_archs(
-        &self,
-    ) -> (std::collections::HashMap<String, String>, std::collections::HashMap<String, String>) {
-        (self.run_archs.lock().unwrap().clone(), self.model_archs.lock().unwrap().clone())
-    }
-    fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
-        self.export_model_with_options(
-            id,
-            ModelExportOptions::plain(if format == "onnx" { "onnx" } else { "folo-f16" }),
-        )
+    crate::impl_fns! {
+        fn model_arch(&self, id: &str) -> ApiResult<Option<String>> => { self.check()?; let arch = self.model_archs.lock().unwrap().get(id).cloned(); self.hold_point(&format!("model_arch {id}")); Ok(arch) };
+        fn known_archs(&self) -> (std::collections::HashMap<String, String>, std::collections::HashMap<String, String>) => (self.run_archs.lock().unwrap().clone(), self.model_archs.lock().unwrap().clone());
+        fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> => self.export_model_with_options(id, ModelExportOptions::plain(if format == "onnx" { "onnx" } else { "folo-f16" }));
     }
     fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> {
         self.check()?;
@@ -508,31 +485,17 @@ impl Backend for MockBackend {
         Ok(ExportResult { path: format!("D:/folo/models/{}{suffix}", m.name), bytes })
     }
 
-    fn runs(&self) -> ApiResult<Vec<Run>> {
-        self.list_or_empty("runs", || self.runs.lock().unwrap().iter().map(Self::snapshot).collect())
-    }
-    fn run(&self, id: &str) -> ApiResult<Run> {
-        self.check()?;
-        Ok(Self::snapshot(find_run(&self.runs.lock().unwrap(), id)?))
-    }
-    fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> {
-        self.check()?;
-        Ok(find_run(&self.runs.lock().unwrap(), id)?.cloud.as_ref().map(|sim| RunPreemption {
-            max_retries: sim.max_retries,
-            retries: u32::from(sim.preempted),
-            recovering: false,
-        }))
-    }
-    fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
-        self.check()?;
-        let arch = self.run_archs.lock().unwrap().get(id).cloned();
-        let runs = self.runs.lock().unwrap();
-        Ok(self.cli_for(&find_run(&runs, id)?.run.config, arch.as_deref()))
-    }
-    fn throughput(&self) -> ApiResult<ThroughputTable> {
-        self.check()?;
-        let (training, inference) = self.measured.lock().unwrap().clone();
-        Ok(with_reference(training, inference))
+    crate::impl_fns! {
+        fn runs(&self) -> ApiResult<Vec<Run>> => self.list_or_empty("runs", || self.runs.lock().unwrap().iter().map(Self::snapshot).collect());
+        fn run(&self, id: &str) -> ApiResult<Run> => { self.check()?; Ok(Self::snapshot(find_run(&self.runs.lock().unwrap(), id)?)) };
+        fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> => { self.check()?; Ok(find_run(&self.runs.lock().unwrap(), id)?.cloud.as_ref().map(|sim| RunPreemption { max_retries: sim.max_retries, retries: u32::from(sim.preempted), recovering: false })) };
+        fn run_cli(&self, id: &str) -> ApiResult<CliCommand> => { self.check()?; let arch = self.run_archs.lock().unwrap().get(id).cloned(); let runs = self.runs.lock().unwrap(); Ok(self.cli_for(&find_run(&runs, id)?.run.config, arch.as_deref())) };
+        fn throughput(&self) -> ApiResult<ThroughputTable> => { self.check()?; let (training, inference) = self.measured.lock().unwrap().clone(); Ok(with_reference(training, inference)) };
+        fn events(&self, id: &str) -> ApiResult<Subscription> => { Self::take_fault(&self.faults.fail_events)?; self.events_for(id) };
+        fn cloud_providers(&self) -> ApiResult<Vec<CloudProvider>> => { self.check()?; Ok(cloud_providers()) };
+        fn cloud_connections(&self) -> ApiResult<Vec<CloudConnection>> => { self.check()?; Ok(self.connections.lock().unwrap().clone()) };
+        fn profile_model(&self, id: &str, req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> => { let r = self.profile_model_impl(id, req); self.hold_point("profile"); r };
+        fn bench_catalog(&self) -> ApiResult<BenchCatalog> => { self.check()?; self.benches.catalog() };
     }
 
     fn queue_run(&self, id: &str, _req: QueueRequest) -> ApiResult<Run> {
@@ -681,19 +644,6 @@ impl Backend for MockBackend {
         Ok(RunLogs { lines, total })
     }
 
-    fn events(&self, id: &str) -> ApiResult<Subscription> {
-        Self::take_fault(&self.faults.fail_events)?;
-        self.events_for(id)
-    }
-    fn cloud_providers(&self) -> ApiResult<Vec<CloudProvider>> {
-        self.check()?;
-        Ok(cloud_providers())
-    }
-    fn cloud_connections(&self) -> ApiResult<Vec<CloudConnection>> {
-        self.check()?;
-        Ok(self.connections.lock().unwrap().clone())
-    }
-
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
         let r = (|| {
             self.check()?;
@@ -821,17 +771,6 @@ impl Backend for MockBackend {
         })();
         self.hold_point("predict");
         r
-    }
-
-    fn profile_model(&self, id: &str, req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> {
-        let report = self.profile_model_impl(id, req);
-        self.hold_point("profile");
-        report
-    }
-
-    fn bench_catalog(&self) -> ApiResult<BenchCatalog> {
-        self.check()?;
-        self.benches.catalog()
     }
 
     fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {

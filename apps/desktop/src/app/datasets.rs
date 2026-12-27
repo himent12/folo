@@ -50,17 +50,24 @@ pub(crate) fn is_transient_page_error(error: &ApiError) -> bool {
     matches!(status, Some(408 | 429 | 502 | 503 | 504))
 }
 
-fn is_dataset_error(e: &ApiError) -> bool {
-    e.code == "dataset_not_found" || crate::screens::dataset_problem(e).is_some()
-}
-
-fn remove_if_failed<V>(map: &mut std::collections::HashMap<String, Load<V>>, id: &str) {
-    if map.get(id).is_some_and(|l| l.error().is_some()) {
-        map.remove(id);
-    }
+crate::impl_fns! {
+    fn is_dataset_error(e: &ApiError) -> bool => e.code == "dataset_not_found" || crate::screens::dataset_problem(e).is_some();
+    fn remove_if_failed<V>(map: &mut std::collections::HashMap<String, Load<V>>, id: &str) => if map.get(id).is_some_and(|l| l.error().is_some()) { map.remove(id); };
 }
 
 impl FoloApp {
+    crate::impl_fns! {
+        pub(super) fn clear_scroll_anchor_for(&mut self, id: &str) => self.clear_scroll_anchor(id, false, false);
+        fn is_images_aligned(&self, id: &str, offset: u32) -> bool => self.store.images.get(id).and_then(|l| l.ready()).is_some_and(|l| l.len() == offset as usize);
+        fn is_detail_stale(&self, id: &str, order: u64, fresh: &Dataset) -> bool => order < self.list_tickets.detail_ticket(id) || (order < self.list_tickets.list_installed(List::Datasets) && self.store.dataset_summary(id).is_some_and(|s| dataset_summary_changed(s, fresh)));
+        fn install_dataset_detail(&mut self, id: String, order: u64, d: Dataset) => { self.list_tickets.note_detail(&id, order); self.sync_dataset_summary(&d); self.store.dataset.insert(id, Load::Ready(d)); };
+        fn cached_revisioned_dataset(&self, id: &str) -> Option<Dataset> => self.store.dataset.get(id).and_then(|l| l.ready()).filter(|c| c.revision.is_some()).cloned();
+        /// Drops cached images, previews, issues, decoded textures, and filters for dataset `id`.
+        pub(crate) fn forget_dataset_contents(&mut self, id: &str, cx: &mut Cx<'_>) => { self.capture_dataset_scroll_anchor(id); let mut textures = self.clear_dataset_data_caches(id); textures.extend(self.forget_play_dataset(id, cx)); drop_textures(textures, cx); };
+        pub fn failed_image_page(&self, id: &str) -> Option<&FailedImagePage> => self.failed_pages.get(id);
+        pub(crate) fn inspecting(&self, id: &str) -> bool => self.inspector.as_ref().is_some_and(|i| i.dataset == id);
+        pub fn images_pending(&self, id: &str) -> bool => self.images_more.contains_key(id);
+    }
     fn clear_scroll_anchor(&mut self, id: &str, only_pending: bool, check_recheck: bool) {
         if (!check_recheck || !self.ds_recheck.contains(id))
             && self
@@ -70,26 +77,6 @@ impl FoloApp {
         {
             self.ds_scroll_anchor = None;
         }
-    }
-
-    pub(super) fn clear_scroll_anchor_for(&mut self, id: &str) {
-        self.clear_scroll_anchor(id, false, false);
-    }
-
-    fn is_images_aligned(&self, id: &str, offset: u32) -> bool {
-        self.store.images.get(id).and_then(|l| l.ready()).is_some_and(|l| l.len() == offset as usize)
-    }
-
-    fn is_detail_stale(&self, id: &str, order: u64, fresh: &Dataset) -> bool {
-        order < self.list_tickets.detail_ticket(id)
-            || (order < self.list_tickets.list_installed(List::Datasets)
-                && self.store.dataset_summary(id).is_some_and(|s| dataset_summary_changed(s, fresh)))
-    }
-
-    fn install_dataset_detail(&mut self, id: String, order: u64, d: Dataset) {
-        self.list_tickets.note_detail(&id, order);
-        self.sync_dataset_summary(&d);
-        self.store.dataset.insert(id, Load::Ready(d));
     }
 
     fn apply_grid_scroll(
@@ -298,18 +285,6 @@ impl FoloApp {
         }
     }
 
-    fn cached_revisioned_dataset(&self, id: &str) -> Option<Dataset> {
-        self.store.dataset.get(id).and_then(|l| l.ready()).filter(|c| c.revision.is_some()).cloned()
-    }
-
-    /// Drops cached images, previews, issues, decoded textures, and filters for dataset `id`.
-    pub(crate) fn forget_dataset_contents(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.capture_dataset_scroll_anchor(id);
-        let mut textures = self.clear_dataset_data_caches(id);
-        textures.extend(self.forget_play_dataset(id, cx));
-        drop_textures(textures, cx);
-    }
-
     fn fail_or_retry_page(
         &mut self,
         id: String,
@@ -475,10 +450,6 @@ impl FoloApp {
         );
     }
 
-    pub fn failed_image_page(&self, id: &str) -> Option<&FailedImagePage> {
-        self.failed_pages.get(id)
-    }
-
     /// Clears a failed image page and resumes after revision revalidation (or reloads from 0).
     pub fn retry_failed_image_page(&mut self, id: &str, cx: &mut Cx<'_>) {
         let Some(failed) = self.failed_pages.remove(id) else { return };
@@ -494,14 +465,6 @@ impl FoloApp {
             self.ensure_dataset(id, cx);
         }
         cx.notify();
-    }
-
-    pub(crate) fn inspecting(&self, id: &str) -> bool {
-        self.inspector.as_ref().is_some_and(|i| i.dataset == id)
-    }
-
-    pub fn images_pending(&self, id: &str) -> bool {
-        self.images_more.contains_key(id)
     }
 
     fn capture_dataset_scroll_anchor(&mut self, id: &str) {

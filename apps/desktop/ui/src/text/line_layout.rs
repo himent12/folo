@@ -380,24 +380,20 @@ macro_rules! delegate_unwrapped {
 
 #[allow(clippy::len_without_is_empty)]
 impl WrappedLineLayout {
-    fn boundary_glyph(&self, b: WrapBoundary) -> &ShapedGlyph {
-        &self.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix]
-    }
-    /// The width of this line, whether or not it was wrapped.
-    pub fn width(&self) -> Pixels {
-        self.wrap_width.unwrap_or(Pixels::MAX).min(self.unwrapped_layout.width)
-    }
-    /// The size of the whole wrapped text for `line_height` (one line per wrap boundary, plus one).
-    pub fn size(&self, line_height: Pixels) -> Size<Pixels> {
-        Size { width: self.width(), height: line_height * (self.wrap_boundaries.len() + 1) }
-    }
-    /// The wrap boundaries in this layout.
-    pub fn wrap_boundaries(&self) -> &[WrapBoundary] {
-        &self.wrap_boundaries
-    }
-    /// The runs in this layout, sans wrapping.
-    pub fn runs(&self) -> &[ShapedRun] {
-        &self.unwrapped_layout.runs
+    crate::impl_fns! {
+        fn boundary_glyph(&self, b: WrapBoundary) -> &ShapedGlyph => &self.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix];
+        /// The width of this line, whether or not it was wrapped.
+        pub fn width(&self) -> Pixels => self.wrap_width.unwrap_or(Pixels::MAX).min(self.unwrapped_layout.width);
+        /// The size of the whole wrapped text for `line_height` (one line per wrap boundary, plus one).
+        pub fn size(&self, line_height: Pixels) -> Size<Pixels> => Size { width: self.width(), height: line_height * (self.wrap_boundaries.len() + 1) };
+        /// The wrap boundaries in this layout.
+        pub fn wrap_boundaries(&self) -> &[WrapBoundary] => &self.wrap_boundaries;
+        /// The runs in this layout, sans wrapping.
+        pub fn runs(&self) -> &[ShapedRun] => &self.unwrapped_layout.runs;
+        /// The index at `position` for `line_height`: `Ok` inside a visual line, `Err` with the nearest end outside one.
+        pub fn index_for_position(&self, position: Point<Pixels>, line_height: Pixels) -> Result<usize, usize> => self.index_for_position_impl(position, line_height, false);
+        /// The character boundary closest to `position` for `line_height` (see `LineLayout::closest_index_for_x`).
+        pub fn closest_index_for_position(&self, position: Point<Pixels>, line_height: Pixels) -> Result<usize, usize> => self.index_for_position_impl(position, line_height, true);
     }
     delegate_unwrapped! {
         /// The length of the underlying text, in utf-8 bytes.
@@ -408,20 +404,6 @@ impl WrappedLineLayout {
         descent -> Pixels,
         /// The font size of this layout.
         font_size -> Pixels,
-    }
-
-    /// The index at `position` for `line_height`: `Ok` inside a visual line, `Err` with the nearest end outside one.
-    pub fn index_for_position(&self, position: Point<Pixels>, line_height: Pixels) -> Result<usize, usize> {
-        self.index_for_position_impl(position, line_height, false)
-    }
-
-    /// The character boundary closest to `position` for `line_height` (see `LineLayout::closest_index_for_x`).
-    pub fn closest_index_for_position(
-        &self,
-        position: Point<Pixels>,
-        line_height: Pixels,
-    ) -> Result<usize, usize> {
-        self.index_for_position_impl(position, line_height, true)
     }
 
     fn index_for_position_impl(
@@ -527,48 +509,11 @@ impl ShapedLine {
         self
     }
 
-    /// Paints the line's glyphs and decorations, left-aligned, with its top-left at `origin`.
-    pub fn paint_with(
-        &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        text_system: &TextSystem,
-        content_mask: Bounds<Pixels>,
-        painter: &mut dyn GlyphPainter,
-    ) -> Result<()> {
-        paint_line(
-            origin,
-            &self.layout,
-            line_height,
-            TextAlign::default(),
-            None,
-            &self.decoration_runs,
-            &[],
-            text_system,
-            content_mask,
-            painter,
-        )
-    }
-
-    /// Paints the line's background colours (GPUI's `ShapedLine::paint_background`).
-    pub fn paint_background_with(
-        &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        text_system: &TextSystem,
-        painter: &mut dyn GlyphPainter,
-    ) -> Result<()> {
-        paint_line_background(
-            origin,
-            &self.layout,
-            line_height,
-            TextAlign::default(),
-            None,
-            &self.decoration_runs,
-            &[],
-            text_system,
-            painter,
-        )
+    crate::impl_fns! {
+        /// Paints the line's glyphs and decorations, left-aligned, with its top-left at `origin`.
+        pub fn paint_with(&self, origin: Point<Pixels>, line_height: Pixels, text_system: &TextSystem, content_mask: Bounds<Pixels>, painter: &mut dyn GlyphPainter) -> Result<()> => paint_line(origin, &self.layout, line_height, TextAlign::default(), None, &self.decoration_runs, &[], text_system, content_mask, painter);
+        /// Paints the line's background colours (GPUI's `ShapedLine::paint_background`).
+        pub fn paint_background_with(&self, origin: Point<Pixels>, line_height: Pixels, text_system: &TextSystem, painter: &mut dyn GlyphPainter) -> Result<()> => paint_line_background(origin, &self.layout, line_height, TextAlign::default(), None, &self.decoration_runs, &[], text_system, painter);
     }
 }
 
@@ -584,54 +529,10 @@ pub struct WrappedLine {
 impl_shaped_line_common!(WrappedLine, WrappedLineLayout, |l| l.len());
 
 impl WrappedLine {
-    /// Paints the wrapped line with its top-left at `origin`, aligned within `bounds`' width (or the wrap width).
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_with(
-        &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        align: TextAlign,
-        bounds: Option<Bounds<Pixels>>,
-        text_system: &TextSystem,
-        content_mask: Bounds<Pixels>,
-        painter: &mut dyn GlyphPainter,
-    ) -> Result<()> {
-        let w = bounds.map(|b| b.size.width).or(self.layout.wrap_width);
-        paint_line(
-            origin,
-            &self.layout.unwrapped_layout,
-            line_height,
-            align,
-            w,
-            &self.decoration_runs,
-            &self.wrap_boundaries,
-            text_system,
-            content_mask,
-            painter,
-        )
-    }
-
-    /// Paints the wrapped line's background colours (GPUI's `WrappedLine::paint_background`).
-    pub fn paint_background_with(
-        &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        align: TextAlign,
-        bounds: Option<Bounds<Pixels>>,
-        text_system: &TextSystem,
-        painter: &mut dyn GlyphPainter,
-    ) -> Result<()> {
-        let w = bounds.map(|b| b.size.width).or(self.layout.wrap_width);
-        paint_line_background(
-            origin,
-            &self.layout.unwrapped_layout,
-            line_height,
-            align,
-            w,
-            &self.decoration_runs,
-            &self.wrap_boundaries,
-            text_system,
-            painter,
-        )
+    crate::impl_fns! {
+        /// Paints the wrapped line with its top-left at `origin`, aligned within `bounds`' width (or the wrap width).
+        #[allow(clippy::too_many_arguments)] pub fn paint_with(&self, origin: Point<Pixels>, line_height: Pixels, align: TextAlign, bounds: Option<Bounds<Pixels>>, text_system: &TextSystem, content_mask: Bounds<Pixels>, painter: &mut dyn GlyphPainter) -> Result<()> => paint_line(origin, &self.layout.unwrapped_layout, line_height, align, bounds.map(|b| b.size.width).or(self.layout.wrap_width), &self.decoration_runs, &self.wrap_boundaries, text_system, content_mask, painter);
+        /// Paints the wrapped line's background colours (GPUI's `WrappedLine::paint_background`).
+        pub fn paint_background_with(&self, origin: Point<Pixels>, line_height: Pixels, align: TextAlign, bounds: Option<Bounds<Pixels>>, text_system: &TextSystem, painter: &mut dyn GlyphPainter) -> Result<()> => paint_line_background(origin, &self.layout.unwrapped_layout, line_height, align, bounds.map(|b| b.size.width).or(self.layout.wrap_width), &self.decoration_runs, &self.wrap_boundaries, text_system, painter);
     }
 }

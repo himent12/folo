@@ -30,28 +30,30 @@ pub struct PlayThresholdsState {
 }
 
 impl PlayThresholdsState {
-    pub fn override_count(&self) -> usize {
-        self.per_class.len()
-    }
-    pub fn reset_for_backend(&mut self) {
-        *self = Self::default();
-    }
-    pub(crate) fn forget_model_cutoffs(&mut self) {
-        self.model_global = false;
-        self.model_classes.clear();
-    }
-    pub fn clear_feedback(&mut self) {
-        (self.import_error, self.import_note) = (None, None);
+    crate::impl_fns! {
+        pub fn override_count(&self) -> usize => self.per_class.len();
+        pub fn reset_for_backend(&mut self) => *self = Self::default();
+        pub(crate) fn forget_model_cutoffs(&mut self) => { self.model_global = false; self.model_classes.clear(); };
+        pub fn clear_feedback(&mut self) => (self.import_error, self.import_note) = (None, None);
     }
 }
 
-fn valid_unit(v: f32) -> bool {
-    v.is_finite() && (0.0..=1.0).contains(&v)
-}
-
-/// Clamps `v` into `[0.0, 1.0]` and rounds to 4 decimal places.
-pub fn round_conf(v: f32) -> f32 {
-    if !v.is_finite() { 0.0 } else { ((v.clamp(0.0, 1.0) as f64) * 10_000.0).round() as f32 / 10_000.0 }
+crate::impl_fns! {
+    fn valid_unit(v: f32) -> bool => v.is_finite() && (0.0..=1.0).contains(&v);
+    /// Clamps `v` into `[0.0, 1.0]` and rounds to 4 decimal places.
+    pub fn round_conf(v: f32) -> f32 => if !v.is_finite() { 0.0 } else { ((v.clamp(0.0, 1.0) as f64) * 10_000.0).round() as f32 / 10_000.0 };
+    /// Effective confidence threshold for `class_id`: its override if set, else `global_conf`.
+    #[inline] pub fn effective_conf(global_conf: f32, per_class: &BTreeMap<u32, f32>, class_id: u32) -> f32 => per_class.get(&class_id).copied().unwrap_or(global_conf);
+    /// Filters `boxes` by effective per-class confidence thresholds and optional class index filter.
+    pub fn filter_detections_with_per_class<'a>(boxes: &'a [ScoredBox], global_conf: f32, per_class: &BTreeMap<u32, f32>, class: Option<u32>) -> Vec<&'a ScoredBox> => matching_boxes(boxes, global_conf, per_class, class).collect();
+    /// Borrow matches so counts, existence checks and exports need no temporary list.
+    pub(super) fn matching_boxes<'a>(boxes: &'a [ScoredBox], global_conf: f32, per_class: &BTreeMap<u32, f32>, class: Option<u32>) -> impl Iterator<Item = &'a ScoredBox> => boxes.iter().filter(move |b| b.score >= effective_conf(global_conf, per_class, b.class) && class.is_none_or(|c| b.class == c));
+    /// Classes with no correct detections tie at every cutoff. They inherit the global
+    /// setting instead of getting the evaluator's arbitrary tie-break value.
+    pub(crate) fn calibrated_classes(cal: &ThresholdCalibration) -> impl Iterator<Item = &folo_vision::ClassThreshold> => cal.per_class.iter().filter(|c| valid_unit(c.best_conf) && valid_unit(c.best_f1) && c.best_f1 > 0.);
+    fn is_canonical_uint(s: &str) -> bool => s == "0" || (!s.is_empty() && s.as_bytes()[0] != b'0' && s.bytes().all(|b| b.is_ascii_digit()));
+    fn parse_unit_f32(v: &Value) -> Option<f32> => v.as_f64().filter(|n| n.is_finite() && (0.0..=1.0).contains(n)).map(|n| round_conf(n as f32));
+    fn req_unit(v: &Value, field: &str) -> Result<f32, String> => parse_unit_f32(v).ok_or_else(|| format!("{field} must be a finite number in [0, 1]."));
 }
 
 /// Formats a confidence threshold for badges and readouts (2–4 decimals).
@@ -64,12 +66,6 @@ pub fn fmt_threshold(v: f32) -> String {
         }
     }
     format!("{r:.4}")
-}
-
-/// Effective confidence threshold for `class_id`: its override if set, else `global_conf`.
-#[inline]
-pub fn effective_conf(global_conf: f32, per_class: &BTreeMap<u32, f32>, class_id: u32) -> f32 {
-    per_class.get(&class_id).copied().unwrap_or(global_conf)
 }
 
 /// True when a cached prediction fetched with `(cached_floor, cached_per_class)` can safely serve
@@ -90,28 +86,6 @@ pub fn thresholds_match(
                 .zip(cur_pc.iter())
                 .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() <= 1e-6)
     }
-}
-
-/// Filters `boxes` by effective per-class confidence thresholds and optional class index filter.
-pub fn filter_detections_with_per_class<'a>(
-    boxes: &'a [ScoredBox],
-    global_conf: f32,
-    per_class: &BTreeMap<u32, f32>,
-    class: Option<u32>,
-) -> Vec<&'a ScoredBox> {
-    matching_boxes(boxes, global_conf, per_class, class).collect()
-}
-
-/// Borrow matches so counts, existence checks and exports need no temporary list.
-pub(super) fn matching_boxes<'a>(
-    boxes: &'a [ScoredBox],
-    global_conf: f32,
-    per_class: &BTreeMap<u32, f32>,
-    class: Option<u32>,
-) -> impl Iterator<Item = &'a ScoredBox> {
-    boxes.iter().filter(move |b| {
-        b.score >= effective_conf(global_conf, per_class, b.class) && class.is_none_or(|c| b.class == c)
-    })
 }
 
 /// Remaps per-class confidence overrides from one model's class list onto another by class name.
@@ -222,14 +196,6 @@ pub fn export_thresholds_json(
     serialize_thresholds(OperatingPoint { best_conf: g, ..Default::default() }, 0.0, entries)
 }
 
-/// Classes with no correct detections tie at every cutoff. They inherit the global
-/// setting instead of getting the evaluator's arbitrary tie-break value.
-pub(crate) fn calibrated_classes(
-    cal: &ThresholdCalibration,
-) -> impl Iterator<Item = &folo_vision::ClassThreshold> {
-    cal.per_class.iter().filter(|c| valid_unit(c.best_conf) && valid_unit(c.best_f1) && c.best_f1 > 0.)
-}
-
 /// Exports measured global and per-class thresholds with human-readable class names.
 pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> {
     let entries = calibrated_classes(cal)
@@ -248,10 +214,6 @@ pub struct ParsedThresholds {
     pub warnings: Vec<String>,
 }
 
-fn is_canonical_uint(s: &str) -> bool {
-    s == "0" || (!s.is_empty() && s.as_bytes()[0] != b'0' && s.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn looks_numeric(s: &str) -> bool {
     let rest = s.trim().strip_prefix(['+', '-']).unwrap_or(s.trim());
     let mut parts = rest.split('.');
@@ -262,14 +224,6 @@ fn looks_numeric(s: &str) -> bool {
             (Some(f), None) => digits(f),
             _ => false,
         }
-}
-
-fn parse_unit_f32(v: &Value) -> Option<f32> {
-    v.as_f64().filter(|n| n.is_finite() && (0.0..=1.0).contains(n)).map(|n| round_conf(n as f32))
-}
-
-fn req_unit(v: &Value, field: &str) -> Result<f32, String> {
-    parse_unit_f32(v).ok_or_else(|| format!("{field} must be a finite number in [0, 1]."))
 }
 
 enum ClassLookup {

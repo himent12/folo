@@ -52,26 +52,14 @@ pub struct WinitDispatcher {
 }
 
 impl WinitDispatcher {
-    fn new(waker: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
-        Self {
-            main: MainTaskQueue::default(),
-            waker,
-            core: DispatcherCore::new(MAX_BACKGROUND_THREADS, IDLE_EXIT, "folo-ui-background"),
-        }
-    }
-    /// Runs the main-thread runnables queued so far. Returns how many ran.
-    pub fn drain_main(&self) -> usize {
-        self.main.drain_all()
-    }
-    /// Background threads alive now (busy or idle).
-    pub fn background_threads(&self) -> usize {
-        self.core.threads()
-    }
-    /// Stops the dispatcher once the loop has ended: drops queued work and lets worker threads exit.
-    pub fn shut_down(&self) {
-        self.main.shut_down();
-        crate::executor::drop_foreground_futures(self);
-        self.core.shut_down();
+    crate::impl_fns! {
+        fn new(waker: Box<dyn Fn() -> bool + Send + Sync>) -> Self => Self { main: MainTaskQueue::default(), waker, core: DispatcherCore::new(MAX_BACKGROUND_THREADS, IDLE_EXIT, "folo-ui-background") };
+        /// Runs the main-thread runnables queued so far. Returns how many ran.
+        pub fn drain_main(&self) -> usize => self.main.drain_all();
+        /// Background threads alive now (busy or idle).
+        pub fn background_threads(&self) -> usize => self.core.threads();
+        /// Stops the dispatcher once the loop has ended: drops queued work and lets worker threads exit.
+        pub fn shut_down(&self) => { self.main.shut_down(); crate::executor::drop_foreground_futures(self); self.core.shut_down(); };
     }
 }
 
@@ -139,18 +127,16 @@ impl Clipboard {
         }
         self.clipboard.as_mut()
     }
-    fn write(&mut self, item: ClipboardItem) {
-        if let (Some(clipboard), Some(text)) = (self.get(), item.text()) {
-            let _ = clipboard.set_text(text);
-        }
-    }
-    fn read(&mut self) -> Option<ClipboardItem> {
-        self.get()?.get_text().ok().map(ClipboardItem::new_string)
+    crate::impl_fns! {
+        fn write(&mut self, item: ClipboardItem) => if let (Some(clipboard), Some(text)) = (self.get(), item.text()) { let _ = clipboard.set_text(text); };
+        fn read(&mut self) -> Option<ClipboardItem> => self.get()?.get_text().ok().map(ClipboardItem::new_string);
     }
 }
 
-fn on_thread(name: &str, job: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new().name(name.into()).spawn(job);
+crate::impl_fns! {
+    fn on_thread[F: FnOnce() + Send + 'static](name: &str, job: F) => { let _ = std::thread::Builder::new().name(name.into()).spawn(job); };
+    fn spawn_detached(mut command: Command) => if let Ok(mut child) = command.spawn() { on_thread("folo-ui-open", move || { let _ = child.wait(); }); };
+    fn log_error(message: &str) => eprintln!("folo-ui (winit): {message}");
 }
 
 fn open_url_command(url: &str) -> Command {
@@ -185,21 +171,11 @@ fn reveal_path_command(path: &Path) -> Command {
     }
 }
 
-fn spawn_detached(mut command: Command) {
-    if let Ok(mut child) = command.spawn() {
-        on_thread("folo-ui-open", move || {
-            let _ = child.wait();
-        });
-    }
-}
-
 struct Launch;
 impl Launcher for Launch {
-    fn open_url(&self, url: &str) {
-        spawn_detached(open_url_command(url));
-    }
-    fn reveal_path(&self, path: &Path) {
-        spawn_detached(reveal_path_command(path));
+    crate::impl_fns! {
+        fn open_url(&self, url: &str) => spawn_detached(open_url_command(url));
+        fn reveal_path(&self, path: &Path) => spawn_detached(reveal_path_command(path));
     }
     fn prompt_for_paths(
         &self,
@@ -425,10 +401,6 @@ impl Platform for WinitPlatform {
     fn write_to_clipboard(&self, item: ClipboardItem) { self.shared.clipboard.borrow_mut().write(item); }
     #[rustfmt::skip]
     fn read_from_clipboard(&self) -> Option<ClipboardItem> { self.shared.clipboard.borrow_mut().read() }
-}
-
-fn log_error(message: &str) {
-    eprintln!("folo-ui (winit): {message}");
 }
 
 struct LoopHandler {

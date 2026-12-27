@@ -139,32 +139,12 @@ pub struct Store => fn defaults(api: Arc<dyn Backend>) {
 }
 
 impl Store {
-    pub fn new(api: Arc<dyn Backend>) -> Self {
-        let mut store = Self::defaults(api);
-        store.sync_known_archs();
-        store
-    }
-
-    /// Clears cached/probed canonical architectures when swapping backends or retrying all data.
-    pub fn clear_arch_caches(&mut self) {
-        self.arch_probe_gen = self.arch_probe_gen.wrapping_add(1);
-        self.api.clear_arch_cache();
-        self.run_archs.clear();
-        self.model_archs.clear();
-        self.probed_model_archs.clear();
-        self.probed_run_archs.clear();
-        self.probing_model_archs.clear();
-        self.probing_run_archs.clear();
-    }
-
-    /// True when `key` is advertised by `/system`, or by `/health` before `/system` has loaded.
-    fn has_feature_or_health(&self, key: &str) -> bool {
-        self.has_feature(key)
-            || (self.system.ready().is_none()
-                && self.health.ready().is_some_and(|h| h.features.iter().any(|f| f == key)))
-    }
-
     crate::impl_fns! {
+        pub fn new(api: Arc<dyn Backend>) -> Self => { let mut store = Self::defaults(api); store.sync_known_archs(); store };
+        /// Clears cached/probed canonical architectures when swapping backends or retrying all data.
+        pub fn clear_arch_caches(&mut self) => { self.arch_probe_gen = self.arch_probe_gen.wrapping_add(1); self.api.clear_arch_cache(); self.run_archs.clear(); self.model_archs.clear(); self.probed_model_archs.clear(); self.probed_run_archs.clear(); self.probing_model_archs.clear(); self.probing_run_archs.clear(); };
+        /// True when `key` is advertised by `/system`, or by `/health` before `/system` has loaded.
+        fn has_feature_or_health(&self, key: &str) -> bool => self.has_feature(key) || (self.system.ready().is_none() && self.health.ready().is_some_and(|h| h.features.iter().any(|f| f == key)));
         pub fn has_feature(&self, name: &str) -> bool => self.features.iter().any(|f| f == name);
         pub fn supports_folo2(&self) -> bool => self.has_feature(crate::arch::FEATURE_FOLO2_ARCH);
         pub fn supports_run_cli(&self) -> bool => self.has_feature("run_cli");
@@ -189,14 +169,18 @@ impl Store {
         pub fn run_is_stale(&self, run: &Run) -> bool => run.status.is_active() && (self.health.error().is_some() || run.cloud.as_ref().is_some_and(|c| c.unanswered_since.is_some()));
         pub fn unreachable(&self) -> bool => matches!(&self.health, Load::Failed(e) if e.code == "server_unreachable");
         pub fn bad_address(&self) -> bool => matches!(&self.health, Load::Failed(e) if e.is_bad_address());
-    }
-
-    /// Pull canonical `folo2-*` run/model architectures known to the backend into the store cache.
-    pub fn sync_known_archs(&mut self) {
-        let (runs, models) = self.api.known_archs();
-        for (dst, src) in [(&mut self.run_archs, runs), (&mut self.model_archs, models)] {
-            dst.extend(src.into_iter().filter_map(|(id, raw)| Some((id, ModelArch::parse(&raw)?))));
-        }
+        /// Pull canonical `folo2-*` run/model architectures known to the backend into the store cache.
+        pub fn sync_known_archs(&mut self) => { let (runs, models) = self.api.known_archs(); for (dst, src) in [(&mut self.run_archs, runs), (&mut self.model_archs, models)] { dst.extend(src.into_iter().filter_map(|(id, raw)| Some((id, ModelArch::parse(&raw)?)))); } };
+        /// Record a model's canonical architecture (and its source run's, if known).
+        pub fn note_model_arch(&mut self, model_id: &str, arch: ModelArch) => { self.model_archs.insert(model_id.to_string(), arch); if let Some(run_id) = self.model(model_id).and_then(|m| m.run_id.clone()) { self.run_archs.insert(run_id, arch); } };
+        /// Canonical architecture for a run (`folo-*` or `folo2-*`).
+        pub fn run_arch(&self, r: &Run) -> ModelArch => self.run_archs.get(&r.id).or_else(|| r.model_id.as_deref().and_then(|id| self.model_archs.get(id))).or_else(|| r.config.weights.as_deref().and_then(|id| self.model_archs.get(id))).copied().unwrap_or_else(|| ModelArch::v1(r.config.arch));
+        /// Canonical architecture for a model (`folo-*` or `folo2-*`).
+        pub fn model_arch(&self, m: &Model) -> ModelArch => self.model_archs.get(&m.id).or_else(|| (!self.probed_model_archs.contains(&m.id)).then(|| m.run_id.as_deref().and_then(|id| self.run_archs.get(id))).flatten()).copied().unwrap_or_else(|| ModelArch::v1(m.arch));
+        /// Best model among those trained on `dataset` if any, else overall.
+        pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> => { let models = self.models.ready()?; models.iter().filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d))).min_by(|a, b| better_model(a, b)).or_else(|| models.iter().min_by(|a, b| better_model(a, b))) };
+        /// Update `health` from periodic `/system` refresh results (`err = None` triggers re-check after failure).
+        pub fn note_reachability(&mut self, err: Option<&ApiError>) => match err { Some(e) if e.code == "server_unreachable" || e.code == "unauthorized" => self.health = Load::Failed(e.clone()), None if matches!(self.health, Load::Failed(_)) => self.health = Load::Idle, _ => {} };
     }
 
     /// Record a run's canonical architecture (and its linked model's, if known).
@@ -209,47 +193,6 @@ impl Store {
         {
             self.model_archs.insert(model_id, arch);
         }
-    }
-
-    /// Record a model's canonical architecture (and its source run's, if known).
-    pub fn note_model_arch(&mut self, model_id: &str, arch: ModelArch) {
-        self.model_archs.insert(model_id.to_string(), arch);
-        if let Some(run_id) = self.model(model_id).and_then(|m| m.run_id.clone()) {
-            self.run_archs.insert(run_id, arch);
-        }
-    }
-
-    /// Canonical architecture for a run (`folo-*` or `folo2-*`).
-    pub fn run_arch(&self, r: &Run) -> ModelArch {
-        self.run_archs
-            .get(&r.id)
-            .or_else(|| r.model_id.as_deref().and_then(|id| self.model_archs.get(id)))
-            .or_else(|| r.config.weights.as_deref().and_then(|id| self.model_archs.get(id)))
-            .copied()
-            .unwrap_or_else(|| ModelArch::v1(r.config.arch))
-    }
-
-    /// Canonical architecture for a model (`folo-*` or `folo2-*`).
-    pub fn model_arch(&self, m: &Model) -> ModelArch {
-        self.model_archs
-            .get(&m.id)
-            .or_else(|| {
-                (!self.probed_model_archs.contains(&m.id))
-                    .then(|| m.run_id.as_deref().and_then(|id| self.run_archs.get(id)))
-                    .flatten()
-            })
-            .copied()
-            .unwrap_or_else(|| ModelArch::v1(m.arch))
-    }
-
-    /// Best model among those trained on `dataset` if any, else overall.
-    pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> {
-        let models = self.models.ready()?;
-        models
-            .iter()
-            .filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d)))
-            .min_by(|a, b| better_model(a, b))
-            .or_else(|| models.iter().min_by(|a, b| better_model(a, b)))
     }
 
     /// Dataset display name for a run (falls back to recorded name + `"(removed)"` once datasets load).
@@ -275,17 +218,6 @@ impl Store {
             on().find(|r| r.dataset.is_some()).or_else(|| on().next())
         });
         run.map_or(id.to_string(), |r| self.run_dataset_name(r))
-    }
-
-    /// Update `health` from periodic `/system` refresh results (`err = None` triggers re-check after failure).
-    pub fn note_reachability(&mut self, err: Option<&ApiError>) {
-        match err {
-            Some(e) if e.code == "server_unreachable" || e.code == "unauthorized" => {
-                self.health = Load::Failed(e.clone())
-            }
-            None if matches!(self.health, Load::Failed(_)) => self.health = Load::Idle,
-            _ => {}
-        }
     }
 }
 

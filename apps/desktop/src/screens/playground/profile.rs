@@ -24,21 +24,10 @@ pub struct PlayIou {
 }
 
 impl PlayIou {
-    pub(crate) fn new(slider: f32, iou_override: bool) -> Self {
-        Self { slider, iou_override, effective: slider }
-    }
-
-    pub(crate) fn resolved(mut self, pred: &crate::api::PredictResponse) -> Self {
-        if let Some(e) = &pred.effective {
-            self.effective = e.iou;
-        }
-        self
-    }
-
-    pub(crate) fn matches(self, current: Self) -> bool {
-        self.iou_override == current.iou_override
-            && self.slider == current.slider
-            && (!current.iou_override || (self.effective - current.slider).abs() < 1e-4)
+    crate::impl_fns! {
+        pub(crate) fn new(slider: f32, iou_override: bool) -> Self => Self { slider, iou_override, effective: slider };
+        pub(crate) fn resolved(mut self, pred: &crate::api::PredictResponse) -> Self => { if let Some(e) = &pred.effective { self.effective = e.iou; } self };
+        pub(crate) fn matches(self, current: Self) -> bool => self.iou_override == current.iou_override && self.slider == current.slider && (!current.iou_override || (self.effective - current.slider).abs() < 1e-4);
     }
 }
 
@@ -54,40 +43,24 @@ pub struct PlayProfileState {
 }
 
 impl PlayProfileState {
-    /// Cancels any in-flight profile run and discards cached measurements.
-    pub fn clear(&mut self) {
-        self.seq += 1;
-        let _ = crate::local::Ticket::take(&self.line);
-        self.report = Load::Idle;
-        self.input_error = None;
-        self.submitted_budget = None;
-    }
-
-    /// A queued edit notification can arrive after a submission in the same UI update.
-    pub(crate) fn budget_changed(&mut self, text: &str) {
-        if self.submitted_budget.as_deref().is_some_and(|submitted| submitted != text) {
-            self.clear();
-        }
-    }
-
-    /// Resets transient profiling state when switching backend sources.
-    pub fn reset_for_backend(&mut self) {
-        self.clear();
-        self.expanded = false;
+    crate::impl_fns! {
+        /// Cancels any in-flight profile run and discards cached measurements.
+        pub fn clear(&mut self) => { self.seq += 1; let _ = crate::local::Ticket::take(&self.line); (self.report, self.input_error, self.submitted_budget) = (Load::Idle, None, None); };
+        /// A queued edit notification can arrive after a submission in the same UI update.
+        pub(crate) fn budget_changed(&mut self, text: &str) => if self.submitted_budget.as_deref().is_some_and(|s| s != text) { self.clear(); };
+        /// Resets transient profiling state when switching backend sources.
+        pub fn reset_for_backend(&mut self) => { self.clear(); self.expanded = false; };
     }
 }
 
 /// Parses an optional positive latency budget in milliseconds from user text input.
 pub fn parse_budget_ms(raw: &str) -> Result<Option<f64>, &'static str> {
+    const ERR: &str = "Latency budget must be a positive number in milliseconds.";
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let v: f64 = trimmed.parse().map_err(|_| "Latency budget must be a positive number in milliseconds.")?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err("Latency budget must be a positive number in milliseconds.");
-    }
-    Ok(Some(v))
+    trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(Some).ok_or(ERR)
 }
 
 /// Compact human-readable summary of resolved [`EffectiveInference`] settings (matching Studio).
@@ -128,46 +101,24 @@ pub fn format_effective_summary(eff: &EffectiveInference) -> String {
     parts.join(" · ")
 }
 
-fn preset_index(preset: InferencePreset) -> usize {
-    match preset {
-        InferencePreset::Fast => 0,
-        InferencePreset::Balanced | InferencePreset::Unknown => 1,
-        InferencePreset::Accurate => 2,
-    }
-}
-
-fn preset_from_index(i: usize) -> InferencePreset {
-    match i {
-        0 => InferencePreset::Fast,
-        2 => InferencePreset::Accurate,
-        _ => InferencePreset::Balanced,
-    }
-}
-
-fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> El {
-    let summary = format_effective_summary(eff);
-    col(0.)
-        .child(xs_tnum(t.text_primary, summary).wrap())
-        .child_if(!eff.overrides.is_empty(), || {
-            xs_wrap(t.text_tertiary, format!("Overrides: {}", eff.overrides.join(", ")))
-        })
-        .children(eff.notes.iter().map(|n| xs_wrap(t.text_tertiary, format!("• {n}"))))
-        .any()
+crate::impl_fns! {
+    fn preset_index(preset: InferencePreset) -> usize => match preset { InferencePreset::Fast => 0, InferencePreset::Balanced | InferencePreset::Unknown => 1, InferencePreset::Accurate => 2 };
+    fn preset_from_index(i: usize) -> InferencePreset => match i { 0 => InferencePreset::Fast, 2 => InferencePreset::Accurate, _ => InferencePreset::Balanced };
+    fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> El => col(0.).child(xs_tnum(t.text_primary, format_effective_summary(eff)).wrap()).child_if(!eff.overrides.is_empty(), || xs_wrap(t.text_tertiary, format!("Overrides: {}", eff.overrides.join(", ")))).children(eff.notes.iter().map(|n| xs_wrap(t.text_tertiary, format!("• {n}")))).any();
 }
 
 impl FoloApp {
-    pub(crate) fn play_iou_setting(&self) -> PlayIou {
-        PlayIou::new(self.play_iou, self.play_iou_override)
-    }
-
-    /// A shared slider can match one checkpoint's default and still override the other.
-    pub(crate) fn play_differing_ious(&self) -> [Option<f32>; 2] {
-        let b = self.play_compare.enabled.then(|| self.play_compare.pred_b.ready()).flatten();
-        [self.play_pred.ready(), b].map(|pred| {
-            pred.and_then(|p| p.effective.as_ref())
-                .filter(|e| e.head != "o2o" && e.iou < 1. && (e.iou - self.play_iou).abs() > 1e-4)
-                .map(|e| e.iou)
-        })
+    crate::impl_fns! {
+        pub(crate) fn play_iou_setting(&self) -> PlayIou => PlayIou::new(self.play_iou, self.play_iou_override);
+        /// A shared slider can match one checkpoint's default and still override the other.
+        pub(crate) fn play_differing_ious(&self) -> [Option<f32>; 2] => [self.play_pred.ready(), self.play_compare.enabled.then(|| self.play_compare.pred_b.ready()).flatten()].map(|pred| pred.and_then(|p| p.effective.as_ref()).filter(|e| e.head != "o2o" && e.iou < 1. && (e.iou - self.play_iou).abs() > 1e-4).map(|e| e.iou));
+        pub(crate) fn clear_play_iou_override(&mut self) => { (self.play_iou_override, self.play_iou, self.play_iou_committed) = (false, 0.7, 0.7); };
+        /// True when connected to an older live server that finished `/system` without `inference_presets`.
+        pub(crate) fn play_server_lacks_presets(&self) -> bool => self.play_target.is_none() && self.store.api.local_inference() && self.store.system.ready().is_some() && !self.store.supports_inference_presets();
+        /// Clears a manual NMS IoU override so the active preset's checkpoint-aware IoU applies again.
+        pub fn reset_play_iou_override(&mut self, cx: &mut Cx<'_>) => { if self.play_iou_override { self.clear_play_iou_override(); self.refresh_play_inference(cx); } cx.notify(); };
+        /// Cancels an active device/model profiling run.
+        pub fn cancel_play_profile(&mut self, cx: &mut Cx<'_>) => { self.play_profile.seq += 1; let _ = crate::local::Ticket::take(&self.play_profile.line); if matches!(self.play_profile.report, Load::Loading) { self.play_profile.report = Load::Idle; } cx.notify(); };
     }
 
     pub(super) fn play_iou_hint(&self) -> Option<String> {
@@ -181,12 +132,6 @@ impl FoloApp {
         Some(format!("{label} · drag slider to override"))
     }
 
-    pub(crate) fn clear_play_iou_override(&mut self) {
-        self.play_iou_override = false;
-        self.play_iou = 0.7;
-        self.play_iou_committed = self.play_iou;
-    }
-
     pub(crate) fn reconcile_play_preset(&mut self) -> bool {
         if !self.play_server_lacks_presets() || self.play_inference.preset == InferencePreset::Fast {
             return false;
@@ -198,15 +143,14 @@ impl FoloApp {
 
     /// Returns a reason string when `Balanced`/`Accurate` presets cannot run on the active target.
     pub(crate) fn play_presets_unavailable(&self) -> Option<&'static str> {
-        if self.play_target.is_some() || !self.store.api.local_inference() {
-            return None;
-        }
-        self.play_server_feature_unavailable(
-            self.store.supports_inference_presets(),
-            "Cannot confirm server preset support. Check the connection.",
-            "Checking server preset support…",
-            "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.",
-        )
+        (self.play_target.is_none() && self.store.api.local_inference()).then(|| {
+            self.play_server_feature_unavailable(
+                self.store.supports_inference_presets(),
+                "Cannot confirm server preset support. Check the connection.",
+                "Checking server preset support…",
+                "This server does not advertise inference presets. Choose Local CPU or GPU, or upgrade folo serve.",
+            )
+        })?
     }
 
     /// Returns a reason string when automatic preset profiling cannot run on the active target.
@@ -214,23 +158,14 @@ impl FoloApp {
         if self.play_inference.active().is_some() {
             return Some("Auto-profile measures a single pass. Switch Inference to Standard to profile.");
         }
-        if self.play_target.is_some() || !self.store.api.local_inference() {
-            return None;
-        }
-        self.play_server_feature_unavailable(
-            self.store.supports_inference_profile(),
-            "Cannot confirm server profiling support. Check the connection.",
-            "Checking server profiling support…",
-            "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.",
-        )
-    }
-
-    /// True when connected to an older live server that finished `/system` without `inference_presets`.
-    pub(crate) fn play_server_lacks_presets(&self) -> bool {
-        self.play_target.is_none()
-            && self.store.api.local_inference()
-            && self.store.system.ready().is_some()
-            && !self.store.supports_inference_presets()
+        (self.play_target.is_none() && self.store.api.local_inference()).then(|| {
+            self.play_server_feature_unavailable(
+                self.store.supports_inference_profile(),
+                "Cannot confirm server profiling support. Check the connection.",
+                "Checking server profiling support…",
+                "This server does not support preset profiling. Choose Local CPU or GPU, or upgrade folo serve.",
+            )
+        })?
     }
 
     /// Selects a Playground inference preset (`Fast`, `Balanced`, or `Accurate`) and reruns inference.
@@ -242,25 +177,6 @@ impl FoloApp {
             self.play_inference.preset = preset;
             self.clear_play_iou_override();
             self.refresh_play_inference(cx);
-        }
-        cx.notify();
-    }
-
-    /// Clears a manual NMS IoU override so the active preset's checkpoint-aware IoU applies again.
-    pub fn reset_play_iou_override(&mut self, cx: &mut Cx<'_>) {
-        if self.play_iou_override {
-            self.clear_play_iou_override();
-            self.refresh_play_inference(cx);
-        }
-        cx.notify();
-    }
-
-    /// Cancels an active device/model profiling run.
-    pub fn cancel_play_profile(&mut self, cx: &mut Cx<'_>) {
-        self.play_profile.seq += 1;
-        let _ = crate::local::Ticket::take(&self.play_profile.line);
-        if matches!(self.play_profile.report, Load::Loading) {
-            self.play_profile.report = Load::Idle;
         }
         cx.notify();
     }

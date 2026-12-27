@@ -119,14 +119,8 @@ pub struct PaletteRow {
 }
 
 impl PaletteRow {
-    pub(crate) fn same_target(&self, other: &Self) -> bool {
-        match (&self.target, &other.target) {
-            (PaletteTarget::Route(a), PaletteTarget::Route(b)) => a == b,
-            (PaletteTarget::StopRun(a), PaletteTarget::StopRun(b)) => a == b,
-            (PaletteTarget::Theme(a), PaletteTarget::Theme(b)) => a == b,
-            (PaletteTarget::Command, PaletteTarget::Command) => self.title == other.title,
-            _ => false,
-        }
+    crate::impl_fns! {
+        pub(crate) fn same_target(&self, other: &Self) -> bool => match (&self.target, &other.target) { (PaletteTarget::Route(a), PaletteTarget::Route(b)) => a == b, (PaletteTarget::StopRun(a), PaletteTarget::StopRun(b)) => a == b, (PaletteTarget::Theme(a), PaletteTarget::Theme(b)) => a == b, (PaletteTarget::Command, PaletteTarget::Command) => self.title == other.title, _ => false };
     }
 }
 
@@ -161,27 +155,29 @@ pub(super) struct OverlayReturn {
     det_row: Option<(usize, Option<DetSig>)>,
 }
 
-/// Toast display duration (longer when an action button is present).
-pub(super) fn toast_ttl(has_action: bool) -> Duration {
-    Duration::from_millis(if has_action { 12_000 } else { 4200 })
+crate::impl_fns! {
+    /// Toast display duration (longer when an action button is present).
+    pub(super) fn toast_ttl(has_action: bool) -> Duration => Duration::from_millis(if has_action { 12_000 } else { 4200 });
 }
 
 impl FoloApp {
     pub const E2E_HELP: &'static str =
         "End-to-end: predicts boxes directly, without non-maximum suppression (NMS)";
 
-    pub fn run_meta(&self, r: &Run) -> String {
-        format!("{} · {}", self.store.run_arch(r).as_str(), self.store.run_dataset_name(r))
-    }
-
-    pub fn eval_split(&self, r: &Run) -> &'static str {
-        self.store
-            .dataset_summary(&r.config.dataset_id)
-            .map_or("val", |d| if d.splits.val == 0 { "train" } else { "val" })
-    }
-
-    pub fn map_title(&self, r: &Run) -> &'static str {
-        if self.eval_split(r) == "train" { "mAP on training images" } else { "Validation mAP" }
+    crate::impl_fns! {
+        pub fn run_meta(&self, r: &Run) -> String => format!("{} · {}", self.store.run_arch(r).as_str(), self.store.run_dataset_name(r));
+        pub fn eval_split(&self, r: &Run) -> &'static str => self.store.dataset_summary(&r.config.dataset_id).map_or("val", |d| if d.splits.val == 0 { "train" } else { "val" });
+        pub fn map_title(&self, r: &Run) -> &'static str => if self.eval_split(r) == "train" { "mAP on training images" } else { "Validation mAP" };
+        pub fn model_e2e(&self, m: &Model) -> bool => m.head == Head::O2o;
+        pub fn toast(&mut self, tone: Tone, title: impl Into<SharedString>, body: Option<SharedString>, cx: &mut Cx<'_>) => self.toast_with(tone, title, body, None, cx);
+        /// Show a notification with a required detail line.
+        pub(crate) fn toast_detail(&mut self, tone: Tone, title: impl Into<SharedString>, body: impl Into<SharedString>, cx: &mut Cx<'_>) => self.toast(tone, title, Some(body.into()), cx);
+        pub(crate) fn toast_api_err(&mut self, e: ApiError, cx: &mut Cx<'_>) => self.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
+        pub fn dismiss_toast(&mut self, id: u64, cx: &mut Cx<'_>) => { self.toasts.retain(|t| t.id != id); cx.notify(); };
+        pub fn close_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.palette = None; self.restore_focus(window); cx.notify(); };
+        pub fn ask_stop(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => { self.remember_focus(window, cx); self.confirm_stop = Some(id); window.focus(&self.fh("stop-cancel", cx)); cx.notify(); };
+        pub fn ask_delete(&mut self, target: DeleteTarget, window: &mut Window, cx: &mut Cx<'_>) => { self.remember_focus(window, cx); self.palette = None; self.close_menus(); (self.confirm_delete, self.delete_files) = (Some(target), false); window.focus(&self.fh("del-cancel", cx)); cx.notify(); };
+        pub(crate) fn take_inspector(&mut self, cx: &mut Cx<'_>) -> Option<Inspector> => { let closed = self.inspector.take(); if let Some(i) = &closed && self.ds_recheck.contains(&i.dataset) { self.ensure_dataset(&i.dataset, cx); } closed };
     }
 
     pub fn run_subtitle(
@@ -213,35 +209,6 @@ impl FoloApp {
         let arch = self.store.run_arch(r);
         let tag = (r.config.head == Head::O2o).then(|| e2e_tag(t, format!("e2e-{id}-{}", r.id)));
         meta_row(size, color, arch.as_str(), tag, &rest)
-    }
-
-    pub fn model_e2e(&self, m: &Model) -> bool {
-        m.head == Head::O2o
-    }
-
-    pub fn toast(
-        &mut self,
-        tone: Tone,
-        title: impl Into<SharedString>,
-        body: Option<SharedString>,
-        cx: &mut Cx<'_>,
-    ) {
-        self.toast_with(tone, title, body, None, cx);
-    }
-
-    /// Show a notification with a required detail line.
-    pub(crate) fn toast_detail(
-        &mut self,
-        tone: Tone,
-        title: impl Into<SharedString>,
-        body: impl Into<SharedString>,
-        cx: &mut Cx<'_>,
-    ) {
-        self.toast(tone, title, Some(body.into()), cx);
-    }
-
-    pub(crate) fn toast_api_err(&mut self, e: ApiError, cx: &mut Cx<'_>) {
-        self.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
     }
 
     pub fn toast_with(
@@ -288,11 +255,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Cx<'_>) {
-        self.toasts.retain(|t| t.id != id);
-        cx.notify();
-    }
-
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.palette.is_some() {
             return self.close_palette(window, cx);
@@ -324,12 +286,6 @@ impl FoloApp {
             scroll: ScrollHandle::new(),
             _sub: sub,
         });
-        cx.notify();
-    }
-
-    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        self.palette = None;
-        self.restore_focus(window);
         cx.notify();
     }
 
@@ -387,23 +343,6 @@ impl FoloApp {
         self.focus_mounted_or_root(target, window);
     }
 
-    pub fn ask_stop(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) {
-        self.remember_focus(window, cx);
-        self.confirm_stop = Some(id);
-        window.focus(&self.fh("stop-cancel", cx));
-        cx.notify();
-    }
-
-    pub fn ask_delete(&mut self, target: DeleteTarget, window: &mut Window, cx: &mut Cx<'_>) {
-        self.remember_focus(window, cx);
-        self.palette = None;
-        self.close_menus();
-        self.confirm_delete = Some(target);
-        self.delete_files = false;
-        window.focus(&self.fh("del-cancel", cx));
-        cx.notify();
-    }
-
     pub fn open_inspector(&mut self, dataset: String, index: usize, w: &mut Window, cx: &mut Cx<'_>) {
         self.ds_scroll_anchor = None;
         self.close_menus();
@@ -454,16 +393,6 @@ impl FoloApp {
             (i.want, i.sample, i.sample_snapshot) = (Some(image), Some((run, view)), snapshot);
         }
         self.ensure_dataset(&dataset, cx);
-    }
-
-    pub(crate) fn take_inspector(&mut self, cx: &mut Cx<'_>) -> Option<Inspector> {
-        let closed = self.inspector.take();
-        if let Some(i) = &closed
-            && self.ds_recheck.contains(&i.dataset)
-        {
-            self.ensure_dataset(&i.dataset, cx);
-        }
-        closed
     }
 
     pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Cx<'_>) {

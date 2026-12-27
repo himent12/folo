@@ -17,10 +17,13 @@ use crate::theme::{Theme, radius, size as tsize, theme, ty};
 pub use inputs::{Cursor, Tab};
 pub use select::{OnSelect, SelectTypeahead};
 
-/// True when Ctrl, Alt, or Platform modifier is held on `ev`.
-pub(super) fn has_cmd_mods(ev: &KeyDownEvent) -> bool {
-    let m = &ev.keystroke.modifiers;
-    m.control || m.alt || m.platform
+crate::impl_fns! {
+    /// True when Ctrl, Alt, or Platform modifier is held on `ev`.
+    pub(super) fn has_cmd_mods(ev: &KeyDownEvent) -> bool => { let m = &ev.keystroke.modifiers; m.control || m.alt || m.platform };
+    pub fn tip(text: impl Into<SharedString>, keys: Option<&'static str>) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static => { let text: SharedString = text.into(); move |_, cx| cx.new(|_| Tip(text.clone(), keys.map(Into::into))).into() };
+    fn overlay_popover(priority: usize, body: Div) -> impl IntoElement => folo_ui::deferred(folo_ui::anchored().snap_to_window_with_margin(px(8.)).child(body)).with_priority(priority);
+    fn switch_box(id: String) -> S => div().id(id).w(px(36.)).h(px(28.)).center().flex_none();
+    fn switch_track() -> Div => div().relative().w(px(30.)).h(px(18.)).flex_none().rounded_full();
 }
 
 pub struct Tip(pub SharedString, pub Option<SharedString>);
@@ -39,19 +42,6 @@ impl Render for Tip {
                 .child_some(self.1.clone(), |k| text(ty::SM, t.text_tertiary).child(k)),
         )
     }
-}
-
-pub fn tip(
-    text: impl Into<SharedString>,
-    keys: Option<&'static str>,
-) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
-    let text: SharedString = text.into();
-    move |_, cx| cx.new(|_| Tip(text.clone(), keys.map(Into::into))).into()
-}
-
-fn overlay_popover(priority: usize, body: Div) -> impl IntoElement {
-    folo_ui::deferred(folo_ui::anchored().snap_to_window_with_margin(px(8.)).child(body))
-        .with_priority(priority)
 }
 
 pub fn focus_tip(t: &Theme, text_: impl Into<SharedString>, below: f32) -> Div {
@@ -130,14 +120,6 @@ fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) {
     }
 }
 
-fn switch_box(id: String) -> S {
-    div().id(id).w(px(36.)).h(px(28.)).center().flex_none()
-}
-
-fn switch_track() -> Div {
-    div().relative().w(px(30.)).h(px(18.)).flex_none().rounded_full()
-}
-
 // Switches draw their labels outside the control. Only publish known public labels.
 fn switch_name(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -158,18 +140,9 @@ fn switch_name(key: &str) -> Option<&'static str> {
 }
 
 impl FoloApp {
-    /// Make `el` focusable and activatable by click, Enter and Space.
-    pub fn bind(
-        &self,
-        el: Stateful<Div>,
-        key: &str,
-        radius_px: f32,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        action: Action,
-    ) -> S {
-        let t = theme(cx);
-        self.bind_ring(el, key, radius_px, t.focus, w, cx, action)
+    crate::impl_fns! {
+        /// Make `el` focusable and activatable by click, Enter and Space.
+        pub fn bind(&self, el: Stateful<Div>, key: &str, radius_px: f32, w: &Window, cx: &mut Cx<'_>, action: Action) -> S => { let t = theme(cx); self.bind_ring(el, key, radius_px, t.focus, w, cx, action) };
     }
 
     /// [`Self::bind`] plus a hover tooltip and matching keyboard focus tip.

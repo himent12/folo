@@ -107,11 +107,12 @@ struct MockBenchData {
     label_logs: HashMap<String, Vec<LogLine>>,
 }
 
-fn bad(msg: impl Into<String>) -> ApiError {
-    ApiError::new("invalid_body", msg)
-}
-fn err(code: &str, msg: impl Into<String>) -> ApiError {
-    ApiError::new(code, msg)
+crate::impl_fns! {
+    fn bad(msg: impl Into<String>) -> ApiError => ApiError::new("invalid_body", msg);
+    fn err(code: &str, msg: impl Into<String>) -> ApiError => ApiError::new(code, msg);
+    fn plan_passes(plan: &BenchPlan) -> usize => plan.conditions.iter().map(|c| c.severities.len()).sum();
+    fn fingerprint_of(seed: u64, classes: &[String], images: usize, plan: &BenchPlan) -> String => fingerprint_of_source(seed, classes, images, None, plan);
+    fn resolve_bench_plan(plan: &Option<BenchPlan>) -> ApiResult<BenchPlan> => match plan { Some(p) => folo_bench::check_plan(p).map_err(bad), None => Ok(folo_bench::default_plan()) };
 }
 
 macro_rules! finders {
@@ -236,14 +237,6 @@ fn snapshot_bench(b: &BenchFixture) -> Bench {
     Bench { entries: b.entries.len() as u64, best, active, ..b.bench.clone() }
 }
 
-fn plan_passes(plan: &BenchPlan) -> usize {
-    plan.conditions.iter().map(|c| c.severities.len()).sum()
-}
-
-fn fingerprint_of(seed: u64, classes: &[String], images: usize, plan: &BenchPlan) -> String {
-    fingerprint_of_source(seed, classes, images, None, plan)
-}
-
 fn fingerprint_of_source(
     seed: u64,
     classes: &[String],
@@ -318,13 +311,6 @@ fn validate_bench_text<'a>(name: &'a str, desc: &str) -> ApiResult<&'a str> {
     );
     ensure!(desc.chars().count() <= 4000, bad("Description must be at most 4,000 characters."));
     Ok(name)
-}
-
-fn resolve_bench_plan(plan: &Option<BenchPlan>) -> ApiResult<BenchPlan> {
-    match plan {
-        Some(p) => folo_bench::check_plan(p).map_err(bad),
-        None => Ok(folo_bench::default_plan()),
-    }
 }
 
 fn scale_boxes(boxes: &[BBox], k: f32, ox: f32, oy: f32) -> Vec<BBox> {
@@ -475,24 +461,16 @@ fn make_bench_fixture(
 }
 
 impl MockBench {
-    pub fn new(frozen: bool, started: Instant) -> Self {
-        Self {
-            enabled: true,
-            frozen,
-            started,
-            state: Mutex::new(None),
-            variant_cache: Mutex::new(HashMap::new()),
-        }
-    }
-    #[cfg(test)]
-    pub fn disabled(frozen: bool, started: Instant) -> Self {
-        Self { enabled: false, ..Self::new(frozen, started) }
-    }
-    fn elapsed(&self) -> f64 {
-        if self.frozen { 0.0 } else { self.started.elapsed().as_secs_f64() }
-    }
-    fn sim_now(&self) -> i64 {
-        if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 }
+    crate::impl_fns! {
+        pub fn new(frozen: bool, started: Instant) -> Self => Self { enabled: true, frozen, started, state: Mutex::new(None), variant_cache: Mutex::new(HashMap::new()) };
+        #[cfg(test)]
+        pub fn disabled(frozen: bool, started: Instant) -> Self => Self { enabled: false, ..Self::new(frozen, started) };
+        fn elapsed(&self) -> f64 => if self.frozen { 0.0 } else { self.started.elapsed().as_secs_f64() };
+        fn sim_now(&self) -> i64 => if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 };
+        pub fn catalog(&self) -> ApiResult<BenchCatalog> => if !self.enabled { Err(super::no_bench()) } else { Ok(folo_bench::catalog()) };
+        pub fn agents(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelAgent>> => self.with(ctx, |d, _, _| Ok(d.agents.clone()));
+        pub fn jobs(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelJob>> => self.with(ctx, |d, _, _| Ok(d.jobs.clone()));
+        pub fn get(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Bench> => self.with(ctx, |d, _, _| Ok(snapshot_bench(find_bench(&d.benches, id)?)));
     }
 
     fn with<T>(
@@ -510,26 +488,12 @@ impl MockBench {
         f(data, dt, now)
     }
 
-    pub fn catalog(&self) -> ApiResult<BenchCatalog> {
-        if !self.enabled { Err(super::no_bench()) } else { Ok(folo_bench::catalog()) }
-    }
-    pub fn agents(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelAgent>> {
-        self.with(ctx, |d, _, _| Ok(d.agents.clone()))
-    }
-    pub fn jobs(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<LabelJob>> {
-        self.with(ctx, |d, _, _| Ok(d.jobs.clone()))
-    }
-
     pub fn list(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<Bench>> {
         self.with(ctx, |d, _, _| {
             let mut out: Vec<Bench> = d.benches.iter().map(snapshot_bench).collect();
             out.sort_by(|a, b| b.created.cmp(&a.created));
             Ok(out)
         })
-    }
-
-    pub fn get(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
-        self.with(ctx, |d, _, _| Ok(snapshot_bench(find_bench(&d.benches, id)?)))
     }
 
     pub fn create(&self, req: &CreateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {

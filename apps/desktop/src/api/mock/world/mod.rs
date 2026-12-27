@@ -369,24 +369,28 @@ impl MockWorlds {
         }
     }
 
-    pub(super) fn envs(&self) -> ApiResult<WorldEnvList> {
-        Ok(WorldEnvList { envs: env_catalog() })
+    crate::impl_fns! {
+        pub(super) fn envs(&self) -> ApiResult<WorldEnvList> => Ok(WorldEnvList { envs: env_catalog() });
+        pub(super) fn datasets(&self, empty: bool) -> ApiResult<WorldDatasetList> => Ok(WorldDatasetList { datasets: if empty { Vec::new() } else { self.inner.lock().unwrap().datasets.iter().map(|d| d.meta.clone()).collect() } });
+        #[allow(dead_code)]
+        pub(super) fn dataset(&self, id: &str) -> ApiResult<WorldDataset> => { let g = self.inner.lock().unwrap(); let ds = g.dataset(id)?; Ok(WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() }) };
+        fn find_dataset(&self, id: &str) -> ApiResult<MockWorldDataset> => self.inner.lock().unwrap().dataset(id).cloned();
+        pub(super) fn runs(&self, empty: bool) -> ApiResult<WorldRunList> => Ok(WorldRunList { runs: if empty { Vec::new() } else { self.inner.lock().unwrap().runs.iter().map(|r| r.run.clone()).collect() } });
+        #[allow(dead_code)]
+        pub(super) fn run(&self, id: &str) -> ApiResult<WorldRun> => Ok(self.inner.lock().unwrap().run(id)?.run.clone());
+        pub(super) fn run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> => Ok(self.inner.lock().unwrap().run(id)?.metrics.clone());
+        pub(super) fn models(&self, empty: bool) -> ApiResult<WorldModelList> => Ok(WorldModelList { models: if empty { Vec::new() } else { self.inner.lock().unwrap().models.iter().map(|m| m.model.clone()).collect() } });
+        #[allow(dead_code)]
+        pub(super) fn model(&self, id: &str) -> ApiResult<WorldModel> => Ok(self.inner.lock().unwrap().model(id)?.model.clone());
     }
 
-    pub(super) fn datasets(&self, empty: bool) -> ApiResult<WorldDatasetList> {
-        let datasets = if empty {
-            Vec::new()
-        } else {
-            self.inner.lock().unwrap().datasets.iter().map(|d| d.meta.clone()).collect()
-        };
-        Ok(WorldDatasetList { datasets })
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn dataset(&self, id: &str) -> ApiResult<WorldDataset> {
-        let g = self.inner.lock().unwrap();
-        let ds = g.dataset(id)?;
-        Ok(WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() })
+    fn load_episode(&self, id: &str, episode_id: &str) -> ApiResult<(MockWorldDataset, u64, EpisodeRollout)> {
+        let ds = self.find_dataset(id)?;
+        let idx = ds
+            .parse_episode_idx(episode_id)
+            .ok_or_else(|| err("episode_not_found", format!("No episode '{episode_id}'")))?;
+        let rollout = ds.rollout_episode(idx)?;
+        Ok((ds, idx, rollout))
     }
 
     pub(super) fn create_synthetic_dataset(
@@ -468,11 +472,7 @@ impl MockWorlds {
     }
 
     pub(super) fn episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> {
-        let ds = self.find_dataset(id)?;
-        let idx = ds
-            .parse_episode_idx(episode_id)
-            .ok_or_else(|| err("episode_not_found", format!("No episode '{episode_id}'")))?;
-        let (frames, actions, rewards, dones) = ds.rollout_episode(idx)?;
+        let (ds, idx, (frames, actions, rewards, dones)) = self.load_episode(id, episode_id)?;
         let n = frames.len() as u32;
         let frame_urls =
             (0..n).map(|i| format!("/api/world/datasets/{id}/episodes/{episode_id}/frames/{i}")).collect();
@@ -490,33 +490,11 @@ impl MockWorlds {
     }
 
     pub(super) fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> {
-        let ds = self.find_dataset(id)?;
-        let idx = ds
-            .parse_episode_idx(episode_id)
-            .ok_or_else(|| err("episode_not_found", format!("No episode '{episode_id}'")))?;
-        let (frames, _, _, _) = ds.rollout_episode(idx)?;
+        let (_, _, (frames, _, _, _)) = self.load_episode(id, episode_id)?;
         let img = frames
             .get(frame as usize)
             .ok_or_else(|| err("image_not_found", format!("Frame {frame} out of range")))?;
         Ok(ImageData::Encoded(encode_png(img)?))
-    }
-
-    fn find_dataset(&self, id: &str) -> ApiResult<MockWorldDataset> {
-        self.inner.lock().unwrap().dataset(id).cloned()
-    }
-
-    pub(super) fn runs(&self, empty: bool) -> ApiResult<WorldRunList> {
-        let runs = if empty {
-            Vec::new()
-        } else {
-            self.inner.lock().unwrap().runs.iter().map(|r| r.run.clone()).collect()
-        };
-        Ok(WorldRunList { runs })
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn run(&self, id: &str) -> ApiResult<WorldRun> {
-        Ok(self.inner.lock().unwrap().run(id)?.run.clone())
     }
 
     pub(super) fn create_run(
@@ -622,24 +600,6 @@ impl MockWorlds {
         );
         g.runs.remove(pos);
         Ok(())
-    }
-
-    pub(super) fn run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
-        Ok(self.inner.lock().unwrap().run(id)?.metrics.clone())
-    }
-
-    pub(super) fn models(&self, empty: bool) -> ApiResult<WorldModelList> {
-        let models = if empty {
-            Vec::new()
-        } else {
-            self.inner.lock().unwrap().models.iter().map(|m| m.model.clone()).collect()
-        };
-        Ok(WorldModelList { models })
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn model(&self, id: &str) -> ApiResult<WorldModel> {
-        Ok(self.inner.lock().unwrap().model(id)?.model.clone())
     }
 
     pub(super) fn eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> {

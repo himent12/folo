@@ -39,53 +39,14 @@ pub(crate) struct Services {
 }
 
 impl Services {
-    pub(crate) fn new(offscreen: bool, launcher: Box<dyn Launcher>) -> Self {
-        Self { offscreen, launcher }
-    }
-    #[cfg(all(test, windows))]
-    pub(crate) fn offscreen(&self) -> bool {
-        self.offscreen
-    }
-    pub(crate) fn open_url(&self, url: &str) {
-        if url.is_empty() {
-            return;
-        }
-        if self.offscreen {
-            eprintln!("folo-ui: not opening {url}: {REFUSED}");
-        } else {
-            self.launcher.open_url(url);
-        }
-    }
-    pub(crate) fn reveal_path(&self, path: &Path) {
-        if path.as_os_str().is_empty() {
-            return;
-        }
-        if self.offscreen {
-            eprintln!("folo-ui: not showing {} in the file manager: {REFUSED}", path.display());
-        } else {
-            self.launcher.reveal_path(path);
-        }
-    }
-    pub(crate) fn prompt_for_paths(
-        &self,
-        options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        if self.offscreen {
-            oneshot::resolved(Err(anyhow::anyhow!(REFUSED)))
-        } else {
-            self.launcher.prompt_for_paths(options)
-        }
-    }
-    pub(crate) fn prompt_for_new_path(
-        &self,
-        directory: &Path,
-        suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        if self.offscreen {
-            oneshot::resolved(Err(anyhow::anyhow!(REFUSED)))
-        } else {
-            self.launcher.prompt_for_new_path(directory, suggested_name)
-        }
+    crate::impl_fns! {
+        pub(crate) fn new(offscreen: bool, launcher: Box<dyn Launcher>) -> Self => Self { offscreen, launcher };
+        #[cfg(all(test, windows))]
+        pub(crate) fn offscreen(&self) -> bool => self.offscreen;
+        pub(crate) fn open_url(&self, url: &str) => if !url.is_empty() { if self.offscreen { eprintln!("folo-ui: not opening {url}: {REFUSED}"); } else { self.launcher.open_url(url); } };
+        pub(crate) fn reveal_path(&self, path: &Path) => if !path.as_os_str().is_empty() { if self.offscreen { eprintln!("folo-ui: not showing {} in the file manager: {REFUSED}", path.display()); } else { self.launcher.reveal_path(path); } };
+        pub(crate) fn prompt_for_paths(&self, options: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> => if self.offscreen { oneshot::resolved(Err(anyhow::anyhow!(REFUSED))) } else { self.launcher.prompt_for_paths(options) };
+        pub(crate) fn prompt_for_new_path(&self, directory: &Path, suggested_name: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> => if self.offscreen { oneshot::resolved(Err(anyhow::anyhow!(REFUSED))) } else { self.launcher.prompt_for_new_path(directory, suggested_name) };
     }
 }
 
@@ -338,21 +299,11 @@ impl MainTaskQueue {
         self.wake_if_pending(wake);
     }
 
-    pub(crate) fn clear(&self) {
-        let tasks = std::mem::take(&mut self.0.lock().tasks);
-        drop(tasks);
-    }
-    #[cfg(all(test, windows))]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.lock().tasks.is_empty()
-    }
-    pub(crate) fn shut_down(&self) {
-        let tasks = {
-            let mut s = self.0.lock();
-            s.shut_down = true;
-            std::mem::take(&mut s.tasks)
-        };
-        drop(tasks);
+    crate::impl_fns! {
+        pub(crate) fn clear(&self) => drop(std::mem::take(&mut self.0.lock().tasks));
+        #[cfg(all(test, windows))]
+        pub(crate) fn is_empty(&self) -> bool => self.0.lock().tasks.is_empty();
+        pub(crate) fn shut_down(&self) => { let tasks = { let mut s = self.0.lock(); s.shut_down = true; std::mem::take(&mut s.tasks) }; drop(tasks); };
     }
 }
 
@@ -364,32 +315,15 @@ pub(crate) struct DispatcherCore {
 }
 
 impl DispatcherCore {
-    pub(crate) fn new(max_threads: usize, idle_exit: Duration, thread_name: &'static str) -> Self {
-        Self {
-            main_thread: thread::current().id(),
-            pool: BackgroundPool::new(max_threads, idle_exit, thread_name),
-            timers: TimerQueue::new(),
-        }
-    }
-    pub(crate) fn is_main_thread(&self) -> bool {
-        thread::current().id() == self.main_thread
-    }
-    pub(crate) fn dispatch(&self, runnable: Runnable) {
-        self.pool.dispatch(runnable);
-    }
-    pub(crate) fn dispatch_after(&self, duration: Duration, runnable: Runnable) {
-        self.timers.schedule(duration, runnable, &self.pool);
-    }
-    pub(crate) fn threads(&self) -> usize {
-        self.pool.threads()
-    }
-    #[cfg(test)]
-    pub(crate) fn timer_worker_probe(&self) -> Option<TimerWorkerProbe> {
-        self.timers.worker_probe()
-    }
-    pub(crate) fn shut_down(&self) {
-        self.timers.shut_down();
-        self.pool.shut_down();
+    crate::impl_fns! {
+        pub(crate) fn new(max_threads: usize, idle_exit: Duration, thread_name: &'static str) -> Self => Self { main_thread: thread::current().id(), pool: BackgroundPool::new(max_threads, idle_exit, thread_name), timers: TimerQueue::new() };
+        pub(crate) fn is_main_thread(&self) -> bool => thread::current().id() == self.main_thread;
+        pub(crate) fn dispatch(&self, runnable: Runnable) => self.pool.dispatch(runnable);
+        pub(crate) fn dispatch_after(&self, duration: Duration, runnable: Runnable) => self.timers.schedule(duration, runnable, &self.pool);
+        pub(crate) fn threads(&self) -> usize => self.pool.threads();
+        #[cfg(test)]
+        pub(crate) fn timer_worker_probe(&self) -> Option<TimerWorkerProbe> => self.timers.worker_probe();
+        pub(crate) fn shut_down(&self) => { self.timers.shut_down(); self.pool.shut_down(); };
     }
 }
 

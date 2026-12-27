@@ -76,18 +76,36 @@ pub fn copy_scaled_boxes(
 }
 
 impl FoloApp {
-    pub(super) fn label_image_by_id(&self, job_id: &str, image_id: &str) -> Option<&LabelImage> {
-        self.label.images.get(job_id)?.ready()?.iter().find(|i| i.id == image_id)
-    }
-
-    pub(super) fn clear_box_selection(&mut self) {
-        (self.label.selected_box, self.label.hover_box) = (None, None);
-    }
-
-    fn clear_selection_and_notify(&mut self, cx: &mut Cx<'_>) {
-        self.clear_box_selection();
-        self.label.review_error = None;
-        cx.notify();
+    crate::impl_fns! {
+        pub(super) fn label_image_by_id(&self, job_id: &str, image_id: &str) -> Option<&LabelImage> => self.label.images.get(job_id)?.ready()?.iter().find(|i| i.id == image_id);
+        pub(super) fn clear_box_selection(&mut self) => (self.label.selected_box, self.label.hover_box) = (None, None);
+        fn clear_selection_and_notify(&mut self, cx: &mut Cx<'_>) => { self.clear_box_selection(); self.label.review_error = None; cx.notify(); };
+        /// A box edit or an approval requires a visible frame that the agent is not modifying.
+        pub(crate) fn label_frame_lock(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> => if im.status == LabelImageStatus::Labeling { Some("Agent is labeling this image") } else if !self.label_pixels_ready(job_id, &im.id) { Some("Load the image to edit or review it") } else { None };
+        /// Reasons an explicit overwrite save is blocked (a removed class can never be submitted).
+        pub(crate) fn label_overwrite_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> => self.label_frame_lock(job_id, im).or(self.label.mutating.then_some("Saving…")).or(self.label_draft_has_missing_class(job_id).then_some("A class in this draft was removed"));
+        /// Reasons the current draft cannot be saved with a normal (non-overwrite) save.
+        pub(crate) fn label_save_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> => self.label_overwrite_blocked(job_id, im).or(self.label.editor.changed_elsewhere.then_some("Resolve the server changes first"));
+        /// Guards image selection when unsaved box edits exist, prompting Save / Discard / Stay.
+        pub fn request_select_label_image(&mut self, image_id: String, cx: &mut Cx<'_>) => if self.label.selected_image.as_deref() != Some(image_id.as_str()) { self.dispatch_label_switch("", PendingImageSwitch::SelectImage(image_id), cx); };
+        /// Guards status filter changes when unsaved box edits exist.
+        pub fn request_label_img_filter(&mut self, job_id: &str, filter: LabelImageFilter, cx: &mut Cx<'_>) => if self.label.img_filter != filter { self.dispatch_label_switch(job_id, PendingImageSwitch::SetFilter(filter), cx); };
+        /// Guards class filter changes when unsaved box edits exist.
+        pub fn request_label_class_filter(&mut self, job_id: &str, class: Option<u32>, cx: &mut Cx<'_>) => if self.label.class_filter != class { self.dispatch_label_switch(job_id, PendingImageSwitch::SetClassFilter(class), cx); };
+        /// A removed class cannot be submitted, even after explicitly choosing Overwrite.
+        pub(crate) fn label_draft_has_missing_class(&self, job_id: &str) -> bool => { let n = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len()); self.label.editor.draft.iter().any(|b| b.class as usize >= n) };
+        /// Saves the local draft boxes using `expect_rev` so concurrent remote edits return 409.
+        pub fn save_label_edits(&mut self, job_id: &str, image_id: &str, advance: bool, cx: &mut Cx<'_>) => self.save_label_edits_inner(job_id, image_id, advance, false, None, cx);
+        /// Explicitly overwrites remote changes with the local draft after a conflict warning.
+        pub fn save_label_edits_overwrite(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => self.save_label_edits_inner(job_id, image_id, false, true, None, cx);
+        /// Undoes the last bounding-box edit on `image_id` (`Ctrl+Z`).
+        pub fn undo_label_edit(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => self.apply_label_history(job_id, image_id, true, cx);
+        /// Redoes the last undone bounding-box edit on `image_id` (`Ctrl+Shift+Z` / `Ctrl+Y`).
+        pub fn redo_label_edit(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => self.apply_label_history(job_id, image_id, false, cx);
+        pub(crate) fn finish_label_box_draw(&mut self, cx: &mut Cx<'_>) => self.finish_stage_gesture(true, cx);
+        pub(crate) fn update_label_box_transform(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) => self.update_stage_gesture(pos, false, cx);
+        pub(crate) fn finish_label_box_transform(&mut self, cx: &mut Cx<'_>) => self.finish_stage_gesture(false, cx);
+        pub(crate) fn update_label_box_draw(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) => self.update_stage_gesture(pos, true, cx);
     }
 
     fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Cx<'_>) {
@@ -167,33 +185,6 @@ impl FoloApp {
             .into_iter()
             .find_map(|(cond, msg)| cond.then_some(msg))
         })
-    }
-
-    /// A box edit or an approval requires a visible frame that the agent is not modifying.
-    pub(crate) fn label_frame_lock(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
-        if im.status == LabelImageStatus::Labeling {
-            Some("Agent is labeling this image")
-        } else if !self.label_pixels_ready(job_id, &im.id) {
-            Some("Load the image to edit or review it")
-        } else {
-            None
-        }
-    }
-
-    /// Reasons an explicit overwrite save is blocked (a removed class can never be submitted).
-    pub(crate) fn label_overwrite_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
-        self.label_frame_lock(job_id, im)
-            .or(self.label.mutating.then_some("Saving…"))
-            .or(self.label_draft_has_missing_class(job_id).then_some("A class in this draft was removed"))
-    }
-
-    /// Reasons the current draft cannot be saved with a normal (non-overwrite) save.
-    pub(crate) fn label_save_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
-        self.label_overwrite_blocked(job_id, im).or(self
-            .label
-            .editor
-            .changed_elsewhere
-            .then_some("Resolve the server changes first"))
     }
 
     /// Additional constraints for inserting a new, minimum-size box.
@@ -435,33 +426,12 @@ impl FoloApp {
         true
     }
 
-    /// Guards image selection when unsaved box edits exist, prompting Save / Discard / Stay.
-    pub fn request_select_label_image(&mut self, image_id: String, cx: &mut Cx<'_>) {
-        if self.label.selected_image.as_deref() != Some(image_id.as_str()) {
-            self.dispatch_label_switch("", PendingImageSwitch::SelectImage(image_id), cx);
-        }
-    }
-
     /// Guards stepping to prev/next image when unsaved box edits exist.
     pub fn request_step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Cx<'_>) {
         let shown = self.current_filtered_label_images(job_id);
         let cur_in = self.label.selected_image.as_deref().is_some_and(|s| shown.iter().any(|im| im.id == s));
         if !shown.is_empty() && !(shown.len() == 1 && cur_in) {
             self.dispatch_label_switch(job_id, PendingImageSwitch::Step(delta), cx);
-        }
-    }
-
-    /// Guards status filter changes when unsaved box edits exist.
-    pub fn request_label_img_filter(&mut self, job_id: &str, filter: LabelImageFilter, cx: &mut Cx<'_>) {
-        if self.label.img_filter != filter {
-            self.dispatch_label_switch(job_id, PendingImageSwitch::SetFilter(filter), cx);
-        }
-    }
-
-    /// Guards class filter changes when unsaved box edits exist.
-    pub fn request_label_class_filter(&mut self, job_id: &str, class: Option<u32>, cx: &mut Cx<'_>) {
-        if self.label.class_filter != class {
-            self.dispatch_label_switch(job_id, PendingImageSwitch::SetClassFilter(class), cx);
         }
     }
 
@@ -516,22 +486,6 @@ impl FoloApp {
         };
         self.label.pending_nav = Some(nav);
         cx.notify();
-    }
-
-    /// A removed class cannot be submitted, even after explicitly choosing Overwrite.
-    pub(crate) fn label_draft_has_missing_class(&self, job_id: &str) -> bool {
-        let classes = self.label_job_by_id(job_id).map_or(0, |job| job.classes.len());
-        self.label.editor.draft.iter().any(|b| b.class as usize >= classes)
-    }
-
-    /// Saves the local draft boxes using `expect_rev` so concurrent remote edits return 409.
-    pub fn save_label_edits(&mut self, job_id: &str, image_id: &str, advance: bool, cx: &mut Cx<'_>) {
-        self.save_label_edits_inner(job_id, image_id, advance, false, None, cx);
-    }
-
-    /// Explicitly overwrites remote changes with the local draft after a conflict warning.
-    pub fn save_label_edits_overwrite(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
-        self.save_label_edits_inner(job_id, image_id, false, true, None, cx);
     }
 
     fn save_label_edits_inner(
@@ -613,16 +567,6 @@ impl FoloApp {
         }
     }
 
-    /// Undoes the last bounding-box edit on `image_id` (`Ctrl+Z`).
-    pub fn undo_label_edit(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
-        self.apply_label_history(job_id, image_id, true, cx);
-    }
-
-    /// Redoes the last undone bounding-box edit on `image_id` (`Ctrl+Shift+Z` / `Ctrl+Y`).
-    pub fn redo_label_edit(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
-        self.apply_label_history(job_id, image_id, false, cx);
-    }
-
     /// Reverts unsaved box edits back to the last saved/server boxes (undoable via `Ctrl+Z`).
     pub fn discard_label_edits(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
         if !self.label.mutating
@@ -694,26 +638,6 @@ impl FoloApp {
         } else if (is_draw && !was_moved && self.label.selected_box.take().is_some()) || was_moved {
             cx.notify();
         }
-    }
-
-    pub(crate) fn finish_label_box_draw(&mut self, cx: &mut Cx<'_>) {
-        self.finish_stage_gesture(true, cx);
-    }
-
-    pub(crate) fn update_label_box_transform(
-        &mut self,
-        pos: folo_ui::Point<folo_ui::Pixels>,
-        cx: &mut Cx<'_>,
-    ) {
-        self.update_stage_gesture(pos, false, cx);
-    }
-
-    pub(crate) fn finish_label_box_transform(&mut self, cx: &mut Cx<'_>) {
-        self.finish_stage_gesture(false, cx);
-    }
-
-    pub(crate) fn update_label_box_draw(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) {
-        self.update_stage_gesture(pos, true, cx);
     }
 
     /// Jumps to the next unlabeled (`Pending` or `Failed`) image in `job_id`'s sequence (`U`).

@@ -43,12 +43,17 @@ pub type Points = Arc<Vec<(f32, f32)>>;
 const EASE_MS: f32 = 240.;
 const EASE_MAX_POINTS: usize = 512;
 
-pub(super) fn finite_pt(p: &(f32, f32)) -> bool {
-    p.0.is_finite() && p.1.is_finite()
-}
-
-pub(super) fn series_data(s: &Series) -> Points {
-    if s.smooth > 0.0 { smoothed(&s.points, s.smooth) } else { s.points.clone() }
+crate::impl_fns! {
+    pub(super) fn finite_pt(p: &(f32, f32)) -> bool => p.0.is_finite() && p.1.is_finite();
+    pub(super) fn series_data(s: &Series) -> Points => if s.smooth > 0.0 { smoothed(&s.points, s.smooth) } else { s.points.clone() };
+    /// Memoised EMA of `points` per allocation and smoothing weight.
+    pub fn smoothed(points: &Points, w: f32) -> Points => memo(points, [0, w.to_bits(), 0, 0], |p| ema(p, w));
+    pub(super) fn cached_envelope(points: &Points, x0: f32, x1: f32, columns: usize) -> Points => memo(points, [1, x0.to_bits(), x1.to_bits(), columns as u32], |p| envelope(p, x0, x1, columns));
+    pub(super) fn chip_label(spec: &LineChart, x: f32) -> String => { let v = cursor_value(spec, x); if spec.x_name.is_empty() { v } else { format!("{} {v}", spec.x_name) } };
+    pub(super) fn cursor_value(spec: &LineChart, x: f32) -> String => spec.cursor_fmt.as_ref().map_or_else(|| (spec.x_fmt)(x), |f| f(x));
+    /// X value the cursor snaps to at `hx` within `[x0, x1]` (first series point within 6% of span).
+    pub(super) fn cursor_x(series: &[Series], hx: f32, x0: f32, x1: f32) -> Option<f32> => series.iter().find_map(|s| snap_series(s, hx, x0, x1).map(|(x, _)| x));
+    fn ease_out(p: f32) -> f32 => 1. - (1. - p.clamp(0., 1.)).powi(3);
 }
 
 /// TensorBoard-style debiased EMA smoothing, skipping non-finite samples.
@@ -135,15 +140,6 @@ pub(super) fn memo(
     })
 }
 
-/// Memoised EMA of `points` per allocation and smoothing weight.
-pub fn smoothed(points: &Points, w: f32) -> Points {
-    memo(points, [0, w.to_bits(), 0, 0], |p| ema(p, w))
-}
-
-pub(super) fn cached_envelope(points: &Points, x0: f32, x1: f32, columns: usize) -> Points {
-    memo(points, [1, x0.to_bits(), x1.to_bits(), columns as u32], |p| envelope(p, x0, x1, columns))
-}
-
 /// Y value at `x` when `points` has a finite sample within 6% of `span`.
 pub fn value_near(points: &[(f32, f32)], x: f32, span: f32) -> Option<f32> {
     if !x.is_finite() || !span.is_finite() || span < 0.0 {
@@ -151,15 +147,6 @@ pub fn value_near(points: &[(f32, f32)], x: f32, span: f32) -> Option<f32> {
     }
     let (px_, py) = points[nearest(points, x)?];
     (finite_pt(&(px_, py)) && (px_ - x).abs() <= span * 0.06).then_some(py)
-}
-
-pub(super) fn chip_label(spec: &LineChart, x: f32) -> String {
-    let v = cursor_value(spec, x);
-    if spec.x_name.is_empty() { v } else { format!("{} {v}", spec.x_name) }
-}
-
-pub(super) fn cursor_value(spec: &LineChart, x: f32) -> String {
-    spec.cursor_fmt.as_ref().map_or_else(|| (spec.x_fmt)(x), |f| f(x))
 }
 
 /// Legend value: at the cursor fraction when hovered, else the latest finite point.
@@ -183,11 +170,6 @@ pub(super) fn snap_series(s: &Series, hx: f32, x0: f32, x1: f32) -> Option<(f32,
     let (x, y) = data[nearest_in_range(&data, hx, x0, x1)?];
     (finite_pt(&(x, y)) && (x0..=x1).contains(&x) && ((x - hx).abs() <= span * 0.06 || s.points.len() <= 1))
         .then_some((x, y))
-}
-
-/// X value the cursor snaps to at `hx` within `[x0, x1]` (first series point within 6% of span).
-pub(super) fn cursor_x(series: &[Series], hx: f32, x0: f32, x1: f32) -> Option<f32> {
-    series.iter().find_map(|s| snap_series(s, hx, x0, x1).map(|(x, _)| x))
 }
 
 fn nearest_linear(points: &[(f32, f32)], x: f32, range: Option<(f32, f32)>) -> Option<usize> {
@@ -276,10 +258,6 @@ pub fn ease_key(id: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     id.hash(&mut h);
     h.finish()
-}
-
-fn ease_out(p: f32) -> f32 {
-    1. - (1. - p.clamp(0., 1.)).powi(3)
 }
 
 impl Ease {

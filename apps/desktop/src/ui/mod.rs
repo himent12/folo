@@ -115,24 +115,18 @@ pub(crate) trait AnyExt: IntoElement {
 
 impl<T: IntoElement> AnyExt for T {}
 
-/// A fixed-width cell that cannot shrink.
-pub(crate) fn fixed_cell(width: f32, child: impl IntoElement) -> Div {
-    div().w_fix(width).child(child)
-}
-
-/// A fixed-width cell with content aligned to the right.
-pub(crate) fn right_cell(width: f32, child: impl IntoElement) -> Div {
-    div().w_fix(width).flex().justify_end().child(child)
-}
-
-/// A cell that shares free space and can shrink to zero.
-pub(crate) fn flex_cell(child: impl IntoElement) -> Div {
-    div().grow().child(child)
-}
-
-/// Keep a child at its intrinsic width in a flex row.
-pub(crate) fn unshrunk(child: impl IntoElement) -> Div {
-    div().flex_none().child(child)
+crate::impl_fns! {
+    /// A fixed-width cell that cannot shrink.
+    pub(crate) fn fixed_cell(width: f32, child: impl IntoElement) -> Div => div().w_fix(width).child(child);
+    /// A fixed-width cell with content aligned to the right.
+    pub(crate) fn right_cell(width: f32, child: impl IntoElement) -> Div => div().w_fix(width).flex().justify_end().child(child);
+    /// A cell that shares free space and can shrink to zero.
+    pub(crate) fn flex_cell(child: impl IntoElement) -> Div => div().grow().child(child);
+    /// Keep a child at its intrinsic width in a flex row.
+    pub(crate) fn unshrunk(child: impl IntoElement) -> Div => div().flex_none().child(child);
+    /// Pin [`reduce_motion`] on the current test thread so parallel tests cannot race it.
+    #[cfg(test)] pub(crate) fn override_reduce_motion_for_test(on: bool) -> ReduceMotionGuard => ReduceMotionGuard(TEST_REDUCE_MOTION.with(|c| c.replace(Some(on))), std::marker::PhantomData);
+    pub fn set_reduce_motion(on: bool) => REDUCE_MOTION.store(on, Ordering::Relaxed);
 }
 
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
@@ -153,12 +147,6 @@ impl Drop for ReduceMotionGuard {
     }
 }
 
-/// Pin [`reduce_motion`] on the current test thread so parallel tests cannot race it.
-#[cfg(test)]
-pub(crate) fn override_reduce_motion_for_test(on: bool) -> ReduceMotionGuard {
-    ReduceMotionGuard(TEST_REDUCE_MOTION.with(|c| c.replace(Some(on))), std::marker::PhantomData)
-}
-
 /// Whether the OS prefers reduced motion (deterministic `false` in unit tests).
 pub fn os_prefers_reduced_motion() -> bool {
     #[cfg(all(windows, not(test)))]
@@ -175,10 +163,6 @@ pub fn os_prefers_reduced_motion() -> bool {
     }
     #[cfg(not(all(windows, not(test))))]
     false
-}
-
-pub fn set_reduce_motion(on: bool) {
-    REDUCE_MOTION.store(on, Ordering::Relaxed);
 }
 
 pub fn reduce_motion() -> bool {

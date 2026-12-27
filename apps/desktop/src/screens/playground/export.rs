@@ -49,18 +49,22 @@ impl ExportPalette {
         }
     }
 
-    pub fn class_color(&self, class: u32) -> [u8; 4] {
-        self.classes
-            .get((class as usize) % self.classes.len().max(1))
-            .copied()
-            .unwrap_or([0xC5, 0xF8, 0x2A, 0xFF])
+    crate::impl_fns! {
+        pub fn class_color(&self, class: u32) -> [u8; 4] => self.classes.get((class as usize) % self.classes.len().max(1)).copied().unwrap_or([0xC5, 0xF8, 0x2A, 0xFF]);
     }
 }
 
-fn hsla_to_rgba(c: Hsla) -> [u8; 4] {
-    let r: Rgba = c.into();
-    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [ch(r.r), ch(r.g), ch(r.b), ch(r.a)]
+crate::impl_fns! {
+    fn hsla_to_rgba(c: Hsla) -> [u8; 4] => { let r: Rgba = c.into(); [r.r, r.g, r.b, r.a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8) };
+    /// Suggested filename for Single or Compare Playground export (`.png` or `.json`).
+    pub fn export_filename(image: &str, model_a: &str, model_b: Option<&str>, ext: &str) -> String => {
+        let (img, ma) = (sanitize_slug(image, true), sanitize_slug(model_a, false));
+        match model_b { Some(b) => format!("{img}-{ma}-vs-{}.{ext}", sanitize_slug(b, false)), None => format!("{img}-{ma}.{ext}") }
+    };
+    /// Writes `bytes` to `path` cleanly.
+    pub fn write_export_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> => { if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p)?; } std::fs::write(path, bytes) };
+    fn encode_png(img: &RgbaImage) -> anyhow::Result<Vec<u8>> => { let mut buf = Cursor::new(Vec::new()); img.write_to(&mut buf, ImageFormat::Png)?; Ok(buf.into_inner()) };
+    fn rect(x: i64, y: i64, w: i64, h: i64) -> RectI => RectI { x, y, w, h };
 }
 
 /// Converts a `RenderImage` (BGRA frame 0) back to an RGBA `image::RgbaImage`.
@@ -84,15 +88,6 @@ fn sanitize_slug(raw: &str, strip_ext: bool) -> String {
         tail
     };
     slugify(base, 64, "playground")
-}
-
-/// Suggested filename for Single or Compare Playground export (`.png` or `.json`).
-pub fn export_filename(image: &str, model_a: &str, model_b: Option<&str>, ext: &str) -> String {
-    let (img, ma) = (sanitize_slug(image, true), sanitize_slug(model_a, false));
-    match model_b {
-        Some(b) => format!("{img}-{ma}-vs-{}.{ext}", sanitize_slug(b, false)),
-        None => format!("{img}-{ma}.{ext}"),
-    }
 }
 
 /// Renders a Single-model annotated PNG to bytes.
@@ -185,20 +180,6 @@ pub fn render_annotated_compare_png(
         }
     }
     encode_png(&canvas)
-}
-
-/// Writes `bytes` to `path` cleanly.
-pub fn write_export_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)
-}
-
-fn encode_png(img: &RgbaImage) -> anyhow::Result<Vec<u8>> {
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)?;
-    Ok(buf.into_inner())
 }
 
 fn blit(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
@@ -316,15 +297,9 @@ struct RectI {
     w: i64,
     h: i64,
 }
-fn rect(x: i64, y: i64, w: i64, h: i64) -> RectI {
-    RectI { x, y, w, h }
-}
 impl RectI {
-    fn intersects(self, o: RectI, pad: i64) -> bool {
-        self.x < o.x + o.w + pad
-            && self.x + self.w + pad > o.x
-            && self.y < o.y + o.h + pad
-            && self.y + self.h + pad > o.y
+    crate::impl_fns! {
+        fn intersects(self, o: RectI, pad: i64) -> bool => self.x < o.x + o.w + pad && self.x + self.w + pad > o.x && self.y < o.y + o.h + pad && self.y + self.h + pad > o.y;
     }
 }
 
@@ -399,23 +374,14 @@ struct ExportText {
 }
 
 impl ExportText {
-    fn new(text_system: Option<&Arc<TextSystem>>) -> Self {
-        Self { wts: text_system.map(|ts| WindowTextSystem::new(Arc::clone(ts))) }
-    }
-
-    fn shape(
-        wts: &WindowTextSystem,
-        text: impl Into<SharedString>,
-        font_px: f32,
-        medium: bool,
-    ) -> ShapedLine {
-        let s: SharedString = text.into();
-        let mut f: Font = font(SANS);
-        if medium {
-            f.weight = FontWeight::MEDIUM;
-        }
-        let run = TextRun::plain(s.len(), f, white());
-        wts.shape_line(s, px(font_px), &[run], None)
+    crate::impl_fns! {
+        fn new(text_system: Option<&Arc<TextSystem>>) -> Self => Self { wts: text_system.map(|ts| WindowTextSystem::new(Arc::clone(ts))) };
+        fn shape(wts: &WindowTextSystem, text: impl Into<SharedString>, font_px: f32, medium: bool) -> ShapedLine => {
+            let s: SharedString = text.into();
+            let mut f: Font = font(SANS);
+            if medium { f.weight = FontWeight::MEDIUM; }
+            wts.shape_line(s.clone(), px(font_px), &[TextRun::plain(s.len(), f, white())], None)
+        };
     }
 
     fn line_height(&self, font_px: f32, fallback_scale: u32) -> u32 {
@@ -611,40 +577,18 @@ mod tests {
     use super::*;
     use crate::theme::Mode;
 
-    fn dec(bytes: &[u8]) -> RgbaImage {
-        image::load_from_memory(bytes).unwrap().to_rgba8()
-    }
-    fn cap((t, m): (&str, &str)) -> ComparePaneCaption {
-        ComparePaneCaption { title: t.into(), meta: m.into() }
-    }
-    fn img(w: u32, h: u32, c: [u8; 4]) -> RgbaImage {
-        RgbaImage::from_pixel(w, h, image::Rgba(c))
+    crate::impl_fns! {
+        fn dec(bytes: &[u8]) -> RgbaImage => image::load_from_memory(bytes).unwrap().to_rgba8();
+        fn cap((t, m): (&str, &str)) -> ComparePaneCaption => ComparePaneCaption { title: t.into(), meta: m.into() };
+        fn img(w: u32, h: u32, c: [u8; 4]) -> RgbaImage => RgbaImage::from_pixel(w, h, image::Rgba(c));
+        fn s_png(im: &RgbaImage, bx: &[ScoredBox], show: bool, p: &ExportPalette, ts: Option<&Arc<TextSystem>>) -> RgbaImage => dec(&render_annotated_single_png(im, bx, show, true, p, ts).unwrap());
+        fn c_png(im: &RgbaImage, ca: (&str, &str), ba: &[ScoredBox], cb: (&str, &str), bb: &[ScoredBox], p: &ExportPalette, ts: Option<&Arc<TextSystem>>) -> RgbaImage => dec(&render_annotated_compare_png(im, &cap(ca), ba, &cap(cb), bb, true, true, p, ts).unwrap());
     }
     fn test_ts(text: folo_ui::TextBackend) -> Arc<TextSystem> {
         let app = folo_ui::HeadlessApp::new(folo_ui::HeadlessOptions { text, ..Default::default() });
         let ts = app.read(|cx| cx.text_system().clone());
         ts.add_fonts(crate::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).expect("load Geist fonts");
         ts
-    }
-    fn s_png(
-        im: &RgbaImage,
-        bx: &[ScoredBox],
-        show: bool,
-        p: &ExportPalette,
-        ts: Option<&Arc<TextSystem>>,
-    ) -> RgbaImage {
-        dec(&render_annotated_single_png(im, bx, show, true, p, ts).unwrap())
-    }
-    fn c_png(
-        im: &RgbaImage,
-        ca: (&str, &str),
-        ba: &[ScoredBox],
-        cb: (&str, &str),
-        bb: &[ScoredBox],
-        p: &ExportPalette,
-        ts: Option<&Arc<TextSystem>>,
-    ) -> RgbaImage {
-        dec(&render_annotated_compare_png(im, &cap(ca), ba, &cap(cb), bb, true, true, p, ts).unwrap())
     }
 
     #[test]

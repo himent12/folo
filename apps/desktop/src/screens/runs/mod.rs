@@ -45,23 +45,23 @@ pub(super) use kit::{
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
 pub(super) const LOSS_EMA: f32 = 0.98;
 
-/// How long a run trained (or has trained, while it does): from `started` to `finished` (or now),
-/// less the time it sat stopped or failed before a resume (`paused_s`), as Studio counts it.
-pub(crate) fn duration_of(r: &Run, now: i64) -> Option<f64> {
-    let start = time::parse(r.started.as_deref()?)?;
-    let end = r.finished.as_deref().and_then(time::parse).unwrap_or(now);
-    Some(((end - start) as f64 - r.paused_s.unwrap_or(0.)).max(0.))
-}
-
-pub(super) fn flex_panel(t: &Theme) -> Div {
-    panel(t).grow().col()
-}
 pub(super) use crate::screens::kit::epoch_tick;
-pub(super) fn pad_row(t: &Theme, gap: f32, x: f32, y: f32) -> Div {
-    hstack(gap).pad_xy(x, y).rule_b(t)
-}
-pub(super) fn hover_bg(t: &Theme, d: Stateful<Div>) -> S {
-    d.click_bg(t)
+crate::impl_fns! {
+    /// How long a run trained (or has trained, while it does): from `started` to `finished` (or now),
+    /// less the time it sat stopped or failed before a resume (`paused_s`), as Studio counts it.
+    pub(crate) fn duration_of(r: &Run, now: i64) -> Option<f64> => { let s = time::parse(r.started.as_deref()?)?; let e = r.finished.as_deref().and_then(time::parse).unwrap_or(now); Some(((e - s) as f64 - r.paused_s.unwrap_or(0.)).max(0.)) };
+    pub(super) fn flex_panel(t: &Theme) -> Div => panel(t).grow().col();
+    pub(super) fn pad_row(t: &Theme, gap: f32, x: f32, y: f32) -> Div => hstack(gap).pad_xy(x, y).rule_b(t);
+    pub(super) fn hover_bg(t: &Theme, d: Stateful<Div>) -> S => d.click_bg(t);
+    pub(super) fn run_end(status: RunStatus, stale: bool) -> End => if stale { End::None } else { match status { RunStatus::Running | RunStatus::Stopping => End::Live, RunStatus::Completed => End::Done, RunStatus::Stopped => End::Stopped, RunStatus::Failed => End::Failed, RunStatus::Queued => End::None } };
+    pub(super) fn chart_hovered(on: Option<&'static str>, id: &'static str, f: Option<f32>) -> Option<(Option<f32>, Option<&'static str>)> => match f { Some(_) => Some((f, Some(id))), None if on.is_none_or(|o| o == id) => Some((None, None)), None => None };
+    pub(super) fn apply_loss_y(chart: &mut LineChart, log_on: bool, min: f32, max: f32) => { chart.log_y = log_on; chart.y_range = Some(if log_on { log_range(min, max) } else { (0., linear_top(max, 4)) }); };
+    pub(super) fn delta_color(t: &Theme, dir: Ordering) -> Hsla => match dir { Ordering::Greater => t.success_text, Ordering::Less => t.danger_text, Ordering::Equal => t.text_tertiary };
+    pub(super) fn resolved_opt_name(opt: ResolvedOptimizer, unknown: &'static str) -> &'static str => match opt { ResolvedOptimizer::Sgd => "SGD", ResolvedOptimizer::Adamw => "AdamW", ResolvedOptimizer::Musgd => "MuSGD", ResolvedOptimizer::Unknown => unknown };
+    pub(super) fn fmt_optimizer_name(r: &Run) -> String => match &r.resolved { Some(s) => { let opt = resolved_opt_name(s.optimizer, "Unknown"); if r.config.optimizer == Optimizer::Auto { format!("{opt} (auto)") } else { opt.into() } } None => r.config.optimizer.label().into() };
+    pub(super) fn head_label(head: Head) -> &'static str => if head == Head::O2o { "end-to-end (no NMS)" } else { "one-to-many + NMS" };
+    pub(super) fn precision_label(amp: bool) -> &'static str => if amp { "mixed (f16)" } else { "f32" };
+    pub(super) fn mosaic_label(mosaic: f32) -> String => if mosaic <= 0. { "off".into() } else { fmt_aug(mosaic) };
 }
 pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div {
     if stack {
@@ -96,31 +96,6 @@ pub(super) fn linear_top(hi: f32, ticks: usize) -> f32 {
     if !step.is_finite() || step <= 0. { top } else { (top / step).ceil() * step }
 }
 
-pub(super) fn run_end(status: RunStatus, stale: bool) -> End {
-    if stale {
-        return End::None;
-    }
-    match status {
-        RunStatus::Running | RunStatus::Stopping => End::Live,
-        RunStatus::Completed => End::Done,
-        RunStatus::Stopped => End::Stopped,
-        RunStatus::Failed => End::Failed,
-        RunStatus::Queued => End::None,
-    }
-}
-
-pub(super) fn chart_hovered(
-    on: Option<&'static str>,
-    id: &'static str,
-    f: Option<f32>,
-) -> Option<(Option<f32>, Option<&'static str>)> {
-    match f {
-        Some(_) => Some((f, Some(id))),
-        None if on.is_none_or(|o| o == id) => Some((None, None)),
-        None => None,
-    }
-}
-
 /// Builds a `HoverFn` that updates a chart hover slot `(Option<f32>, Option<&'static str>)` via `chart_hovered`.
 pub(super) fn hover_cb(
     view: folo_ui::WeakEntity<FoloApp>,
@@ -141,11 +116,6 @@ pub(super) fn hover_cb(
     })
 }
 
-pub(super) fn apply_loss_y(chart: &mut LineChart, log_on: bool, min: f32, max: f32) {
-    chart.log_y = log_on;
-    chart.y_range = Some(if log_on { log_range(min, max) } else { (0., linear_top(max, 4)) });
-}
-
 /// Shared panel frame for Run Detail and Multi-Run Compare custom chart cards.
 pub(super) fn chart_card(
     t: &Theme,
@@ -161,43 +131,6 @@ pub(super) fn chart_card(
         inner = inner.child(div().px(px(16.)).pb(px(8.)).child(f));
     }
     panel(t).grow().child(inner)
-}
-
-pub(super) fn delta_color(t: &Theme, dir: Ordering) -> Hsla {
-    match dir {
-        Ordering::Greater => t.success_text,
-        Ordering::Less => t.danger_text,
-        Ordering::Equal => t.text_tertiary,
-    }
-}
-
-pub(super) fn resolved_opt_name(opt: ResolvedOptimizer, unknown: &'static str) -> &'static str {
-    match opt {
-        ResolvedOptimizer::Sgd => "SGD",
-        ResolvedOptimizer::Adamw => "AdamW",
-        ResolvedOptimizer::Musgd => "MuSGD",
-        ResolvedOptimizer::Unknown => unknown,
-    }
-}
-
-pub(super) fn fmt_optimizer_name(r: &Run) -> String {
-    match &r.resolved {
-        Some(s) => {
-            let opt = resolved_opt_name(s.optimizer, "Unknown");
-            if r.config.optimizer == Optimizer::Auto { format!("{opt} (auto)") } else { opt.into() }
-        }
-        None => r.config.optimizer.label().into(),
-    }
-}
-
-pub(super) fn head_label(head: Head) -> &'static str {
-    if head == Head::O2o { "end-to-end (no NMS)" } else { "one-to-many + NMS" }
-}
-pub(super) fn precision_label(amp: bool) -> &'static str {
-    if amp { "mixed (f16)" } else { "f32" }
-}
-pub(super) fn mosaic_label(mosaic: f32) -> String {
-    if mosaic <= 0. { "off".into() } else { fmt_aug(mosaic) }
 }
 
 /// Applies Up/Down/PageUp/PageDown/Home/End scrolling on `s`, returning `(new_y, max_y)`.
@@ -219,20 +152,10 @@ pub(super) fn scroll_key_offset(s: &ScrollHandle, step: f32, key: &str) -> Optio
 }
 
 impl FoloApp {
-    pub(super) fn ready_run_data(&self, id: &str) -> Option<&RunData> {
-        self.store.run_data.get(id)?.ready()
-    }
-
-    pub(super) fn model_name_or_id(&self, id: &str) -> String {
-        self.store
-            .models
-            .ready()
-            .and_then(|ms| ms.iter().find(|m| m.id == id))
-            .map_or_else(|| id.to_string(), |m| m.name.clone())
-    }
-
-    pub(super) fn passing_anchor(&self, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> {
-        passing_anchor(self, key, active, cx)
+    crate::impl_fns! {
+        pub(super) fn ready_run_data(&self, id: &str) -> Option<&RunData> => self.store.run_data.get(id)?.ready();
+        pub(super) fn model_name_or_id(&self, id: &str) -> String => self.store.models.ready().and_then(|ms| ms.iter().find(|m| m.id == id)).map_or_else(|| id.to_string(), |m| m.name.clone());
+        pub(super) fn passing_anchor(&self, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> => passing_anchor(self, key, active, cx);
     }
 }
 

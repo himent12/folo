@@ -49,17 +49,11 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The mode's default theme id (`"dark"` or `"light"`).
-    pub fn default_theme(self) -> &'static str {
-        match self {
-            Mode::Dark => "dark",
-            Mode::Light => "light",
-        }
-    }
-
-    /// `"dark"` or `"light"`.
-    pub fn as_str(self) -> &'static str {
-        self.default_theme()
+    crate::impl_fns! {
+        /// The mode's default theme id (`"dark"` or `"light"`).
+        pub fn default_theme(self) -> &'static str => match self { Mode::Dark => "dark", Mode::Light => "light" };
+        /// `"dark"` or `"light"`.
+        pub fn as_str(self) -> &'static str => self.default_theme();
     }
 }
 
@@ -86,9 +80,7 @@ impl ThemeId {
         })
     }
 
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default()
-    }
+    crate::impl_fns! { pub fn as_str(&self) -> &str => std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default(); }
 }
 
 impl std::fmt::Debug for ThemeId {
@@ -165,25 +157,16 @@ impl Theme {
     }
 }
 
-/// WCAG relative luminance of `c` (alpha ignored).
-pub fn luminance(c: Hsla) -> f32 {
-    let c: Rgba = c.into();
-    let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
-}
-
-/// WCAG contrast ratio of two opaque colours.
-pub fn contrast(a: Hsla, b: Hsla) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+crate::impl_fns! {
+    /// WCAG relative luminance of `c` (alpha ignored).
+    pub fn luminance(c: Hsla) -> f32 => { let c: Rgba = c.into(); let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }; 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b) };
+    /// WCAG contrast ratio of two opaque colours.
+    pub fn contrast(a: Hsla, b: Hsla) -> f32 => { let (la, lb) = (luminance(a), luminance(b)); (la.max(lb) + 0.05) / (la.min(lb) + 0.05) };
+    /// The active theme (copied out so callers don't hold a borrow of the app).
+    pub fn theme(cx: &App) -> Theme => *cx.global::<Theme>();
 }
 
 impl Global for Theme {}
-
-/// The active theme (copied out so callers don't hold a borrow of the app).
-pub fn theme(cx: &App) -> Theme {
-    *cx.global::<Theme>()
-}
 
 /// User mode preference: Dark, Light, or System (follows OS appearance live).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,22 +177,10 @@ pub enum ModePref {
 }
 
 impl ModePref {
-    /// Parse `"dark"`, `"light"`, or `"system"`.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            "system" => Some(Self::System),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::System => "system",
-        }
+    crate::impl_fns! {
+        /// Parse `"dark"`, `"light"`, or `"system"`.
+        pub fn parse(s: &str) -> Option<Self> => match s { "dark" => Some(Self::Dark), "light" => Some(Self::Light), "system" => Some(Self::System), _ => None };
+        pub fn as_str(self) -> &'static str => match self { Self::Dark => "dark", Self::Light => "light", Self::System => "system" };
     }
 }
 
@@ -241,41 +212,15 @@ impl Default for ThemePrefs {
 }
 
 impl ThemePrefs {
-    /// Effective mode given current OS appearance (`system_dark`).
-    pub fn mode_now(&self, system_dark: bool) -> Mode {
-        match self.mode {
-            ModePref::Dark => Mode::Dark,
-            ModePref::Light => Mode::Light,
-            ModePref::System if system_dark => Mode::Dark,
-            ModePref::System => Mode::Light,
-        }
-    }
-
-    /// Stored theme id for `mode`.
-    pub fn slot(&self, mode: Mode) -> &str {
-        match mode {
-            Mode::Dark => &self.dark,
-            Mode::Light => &self.light,
-        }
-    }
-
-    /// Pick theme `id` for `mode`, switching active mode unless `System`.
-    pub fn pick(&mut self, mode: Mode, id: &str) {
-        *match mode {
-            Mode::Dark => &mut self.dark,
-            Mode::Light => &mut self.light,
-        } = id.to_string();
-        if self.mode != ModePref::System {
-            self.mode = mode.into();
-        }
-    }
-
-    /// Toggle to the opposite explicit mode (Dark/Light).
-    pub fn toggle(&mut self, system_dark: bool) {
-        self.mode = match self.mode_now(system_dark) {
-            Mode::Dark => ModePref::Light,
-            Mode::Light => ModePref::Dark,
-        };
+    crate::impl_fns! {
+        /// Effective mode given current OS appearance (`system_dark`).
+        pub fn mode_now(&self, system_dark: bool) -> Mode => match self.mode { ModePref::Dark => Mode::Dark, ModePref::Light => Mode::Light, ModePref::System if system_dark => Mode::Dark, ModePref::System => Mode::Light };
+        /// Stored theme id for `mode`.
+        pub fn slot(&self, mode: Mode) -> &str => match mode { Mode::Dark => &self.dark, Mode::Light => &self.light };
+        /// Pick theme `id` for `mode`, switching active mode unless `System`.
+        pub fn pick(&mut self, mode: Mode, id: &str) => { *match mode { Mode::Dark => &mut self.dark, Mode::Light => &mut self.light } = id.to_string(); if self.mode != ModePref::System { self.mode = mode.into(); } };
+        /// Toggle to the opposite explicit mode (Dark/Light).
+        pub fn toggle(&mut self, system_dark: bool) => self.mode = match self.mode_now(system_dark) { Mode::Dark => ModePref::Light, Mode::Light => ModePref::Dark };
     }
 
     /// Apply `--theme`: a mode name or a theme id in `catalog`. Returns `false` if unrecognized.
@@ -309,9 +254,7 @@ pub struct ThemeEntry {
 }
 
 impl ThemeEntry {
-    pub fn theme(&self) -> Theme {
-        Theme { mode: self.mode, id: ThemeId::new(&self.id).expect("theme ids are valid"), c: self.colors }
-    }
+    crate::impl_fns! { pub fn theme(&self) -> Theme => Theme { mode: self.mode, id: ThemeId::new(&self.id).expect("theme ids are valid"), c: self.colors }; }
 }
 
 /// A custom theme file that failed to load or validate.
@@ -335,14 +278,11 @@ impl Default for Catalog {
     }
 }
 
-/// Format `path` with platform separators.
-pub fn display_path(path: &Path) -> String {
-    path.components().collect::<PathBuf>().display().to_string()
-}
-
-/// `<FOLO_HOME or ~/.folo>/themes`.
-pub fn custom_folder() -> PathBuf {
-    folo_api::weights::home_dir().join("themes")
+crate::impl_fns! {
+    /// Format `path` with platform separators.
+    pub fn display_path(path: &Path) -> String => path.components().collect::<PathBuf>().display().to_string();
+    /// `<FOLO_HOME or ~/.folo>/themes`.
+    pub fn custom_folder() -> PathBuf => folo_api::weights::home_dir().join("themes");
 }
 
 impl Catalog {
@@ -362,11 +302,6 @@ impl Catalog {
             })
             .collect();
         Self { entries, folder: None, failed: Vec::new() }
-    }
-
-    #[cfg(test)]
-    pub fn with_custom(custom: Vec<custom::CustomTheme>) -> Self {
-        Self::with_files(custom.into_iter().map(|t| (String::new(), t)).collect())
     }
 
     fn with_files(custom: Vec<(String, custom::CustomTheme)>) -> Self {
@@ -422,6 +357,7 @@ impl Catalog {
     }
 
     crate::impl_fns! {
+        #[cfg(test)] pub fn with_custom(custom: Vec<custom::CustomTheme>) -> Self => Self::with_files(custom.into_iter().map(|t| (String::new(), t)).collect());
         pub fn entries(&self) -> &[ThemeEntry] => &self.entries;
         pub fn of_mode(&self, mode: Mode) -> impl Iterator<Item = &ThemeEntry> => self.entries.iter().filter(move |e| e.mode == mode);
         pub fn get(&self, id: &str) -> Option<&ThemeEntry> => self.entries.iter().find(|e| e.id == id);
@@ -466,18 +402,10 @@ mod tests {
     use super::*;
     use folo_test_support::TestDir;
 
-    fn all_builtin() -> Vec<Theme> {
-        tokens::THEMES.iter().map(|b| Theme::builtin(b.id).unwrap()).collect()
-    }
-
-    fn custom_json(id: &str, name: &str, mode: &str) -> String {
-        format!(
-            r##"{{"folo_theme": 1, "id": "{id}", "name": "{name}", "mode": "{mode}", "color": {{"bg": {{"app": "#010203"}}}}}}"##
-        )
-    }
-
-    fn write_file(folder: &Path, name: &str, body: impl AsRef<[u8]>) {
-        std::fs::write(folder.join(name), body).unwrap();
+    crate::impl_fns! {
+        fn all_builtin() -> Vec<Theme> => tokens::THEMES.iter().map(|b| Theme::builtin(b.id).unwrap()).collect();
+        fn custom_json(id: &str, name: &str, mode: &str) -> String => format!(r##"{{"folo_theme": 1, "id": "{id}", "name": "{name}", "mode": "{mode}", "color": {{"bg": {{"app": "#010203"}}}}}}"##);
+        fn write_file(folder: &Path, name: &str, body: impl AsRef<[u8]>) => std::fs::write(folder.join(name), body).unwrap();
     }
 
     #[test]

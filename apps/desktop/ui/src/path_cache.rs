@@ -27,16 +27,15 @@ fn table_bytes(n: usize) -> usize {
     slots * SLOT + 16
 }
 
-fn entry_bytes(key_words: usize, points: usize) -> usize {
-    key_words * std::mem::size_of::<u32>() + ARC_HEADER + points * std::mem::size_of::<Point<Pixels>>()
-}
-
-fn scaled_bytes(points: usize) -> usize {
-    ARC_HEADER + std::mem::size_of::<PathData>() + points * std::mem::size_of::<Point<ScaledPixels>>()
-}
-
-fn build_scaled(path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> {
-    Arc::new(PathData::from_triangles(path.triangles.iter().map(|p| p.scale(scale_factor)).collect()))
+crate::impl_fns! {
+    fn entry_bytes(key_words: usize, points: usize) -> usize => key_words * std::mem::size_of::<u32>() + ARC_HEADER + points * std::mem::size_of::<Point<Pixels>>();
+    fn scaled_bytes(points: usize) -> usize => ARC_HEADER + std::mem::size_of::<PathData>() + points * std::mem::size_of::<Point<ScaledPixels>>();
+    fn build_scaled(path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> => Arc::new(PathData::from_triangles(path.triangles.iter().map(|p| p.scale(scale_factor)).collect()));
+    fn hash(key: &[u32]) -> u64 => key.iter().fold(0u64, |h, &w| (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95));
+    /// Device-pixel [`PathData`] for `path` at `scale_factor`, reusing the cached scaled entry when present.
+    pub(crate) fn scaled_path_data(path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> => CACHE.try_with(|c| c.borrow_mut().cache.scaled_path_data(path, scale_factor)).unwrap_or_else(|_| build_scaled(path, scale_factor));
+    #[cfg(test)] pub(crate) fn stats() -> (usize, usize, u64) => CACHE.with_borrow(|c| (c.cache.entries.len(), c.cache.bytes(), c.cache.hits));
+    #[cfg(test)] pub(crate) fn clear() => CACHE.with_borrow_mut(|c| *c = ThreadPathCache::default());
 }
 
 struct Entry {
@@ -47,14 +46,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn base_bytes(&self) -> usize {
-        entry_bytes(self.key.len(), self.path.triangles.len())
-    }
-    fn scaled_bytes(&self) -> usize {
-        self.scaled.as_ref().map_or(0, |(_, data)| scaled_bytes(data.triangles.capacity()))
-    }
-    fn bytes(&self) -> usize {
-        self.base_bytes() + self.scaled_bytes()
+    crate::impl_fns! {
+        fn base_bytes(&self) -> usize => entry_bytes(self.key.len(), self.path.triangles.len());
+        fn scaled_bytes(&self) -> usize => self.scaled.as_ref().map_or(0, |(_, data)| scaled_bytes(data.triangles.capacity()));
+        fn bytes(&self) -> usize => self.base_bytes() + self.scaled_bytes();
     }
 }
 
@@ -75,10 +70,6 @@ struct ThreadPathCache {
 
 thread_local! {
     static CACHE: RefCell<ThreadPathCache> = RefCell::new(ThreadPathCache::default());
-}
-
-fn hash(key: &[u32]) -> u64 {
-    key.iter().fold(0u64, |h, &w| (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95))
 }
 
 impl PathCache {
@@ -198,23 +189,6 @@ pub(crate) fn cached<E>(
     Ok(path)
 }
 
-/// Device-pixel [`PathData`] for `path` at `scale_factor`, reusing the cached scaled entry when present.
-pub(crate) fn scaled_path_data(path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> {
-    CACHE
-        .try_with(|c| c.borrow_mut().cache.scaled_path_data(path, scale_factor))
-        .unwrap_or_else(|_| build_scaled(path, scale_factor))
-}
-
-#[cfg(test)]
-pub(crate) fn stats() -> (usize, usize, u64) {
-    CACHE.with_borrow(|c| (c.cache.entries.len(), c.cache.bytes(), c.cache.hits))
-}
-
-#[cfg(test)]
-pub(crate) fn clear() {
-    CACHE.with_borrow_mut(|c| *c = ThreadPathCache::default());
-}
-
 /// Per-thread byte-counting allocator over `System` for unit tests.
 #[cfg(test)]
 pub(crate) mod counting {
@@ -233,14 +207,10 @@ pub(crate) mod counting {
         });
     }
 
-    pub fn live() -> isize {
-        LIVE.with(Cell::get)
-    }
-    pub fn peak() -> isize {
-        PEAK.with(Cell::get)
-    }
-    pub fn reset_peak() {
-        PEAK.with(|peak| peak.set(live()));
+    crate::impl_fns! {
+        pub fn live() -> isize => LIVE.with(Cell::get);
+        pub fn peak() -> isize => PEAK.with(Cell::get);
+        pub fn reset_peak() => PEAK.with(|peak| peak.set(live()));
     }
 
     struct Counting;

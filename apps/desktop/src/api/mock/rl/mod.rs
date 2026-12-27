@@ -33,29 +33,11 @@ pub(super) struct MockRlInner {
 }
 
 impl MockRlInner {
-    pub(super) fn base_model(&self, id: &str) -> ApiResult<&RlBaseModel> {
-        self.base_models
-            .iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| err("base_model_not_found", format!("No RL base model '{id}'")))
-    }
-
-    pub(super) fn env(&self, id: &str) -> ApiResult<&RlEnv> {
-        self.envs.iter().find(|e| e.id == id).ok_or_else(|| err("env_not_found", format!("No RL env '{id}'")))
-    }
-
-    pub(super) fn run_entry(&self, id: &str) -> ApiResult<&MockRlRunEntry> {
-        self.runs
-            .iter()
-            .find(|r| r.run.id == id)
-            .ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")))
-    }
-
-    pub(super) fn run_entry_mut(&mut self, id: &str) -> ApiResult<&mut MockRlRunEntry> {
-        self.runs
-            .iter_mut()
-            .find(|r| r.run.id == id)
-            .ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")))
+    crate::impl_fns! {
+        pub(super) fn base_model(&self, id: &str) -> ApiResult<&RlBaseModel> => self.base_models.iter().find(|m| m.id == id).ok_or_else(|| err("base_model_not_found", format!("No RL base model '{id}'")));
+        pub(super) fn env(&self, id: &str) -> ApiResult<&RlEnv> => self.envs.iter().find(|e| e.id == id).ok_or_else(|| err("env_not_found", format!("No RL env '{id}'")));
+        pub(super) fn run_entry(&self, id: &str) -> ApiResult<&MockRlRunEntry> => self.runs.iter().find(|r| r.run.id == id).ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")));
+        pub(super) fn run_entry_mut(&mut self, id: &str) -> ApiResult<&mut MockRlRunEntry> => self.runs.iter_mut().find(|r| r.run.id == id).ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")));
     }
 }
 
@@ -65,19 +47,12 @@ pub(super) struct MockRl {
 }
 
 impl MockRl {
-    pub(super) fn new(frozen: bool) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(seed_rl_inner()), frozen })
-    }
-
-    pub(super) fn agents(&self) -> ApiResult<Vec<LabelAgent>> {
-        Ok(self.inner.lock().unwrap().agents.clone())
-    }
-
-    pub(super) fn base_models(&self, empty: bool) -> ApiResult<Vec<RlBaseModel>> {
-        if empty {
-            return Ok(Vec::new());
-        }
-        Ok(self.inner.lock().unwrap().base_models.clone())
+    crate::impl_fns! {
+        pub(super) fn new(frozen: bool) -> Arc<Self> => Arc::new(Self { inner: Mutex::new(seed_rl_inner()), frozen });
+        pub(super) fn agents(&self) -> ApiResult<Vec<LabelAgent>> => Ok(self.inner.lock().unwrap().agents.clone());
+        pub(super) fn base_models(&self, empty: bool) -> ApiResult<Vec<RlBaseModel>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().base_models.clone() });
+        pub(super) fn envs(&self, empty: bool) -> ApiResult<Vec<RlEnv>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().envs.clone() });
+        pub(super) fn policies(&self, empty: bool) -> ApiResult<Vec<RlPolicy>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().policies.clone() });
     }
 
     pub(super) fn register_base_model(&self, req: &RegisterRlBaseModel, now: i64) -> ApiResult<RlBaseModel> {
@@ -105,13 +80,6 @@ impl MockRl {
         };
         g.base_models.insert(0, model.clone());
         Ok(model)
-    }
-
-    pub(super) fn envs(&self, empty: bool) -> ApiResult<Vec<RlEnv>> {
-        if empty {
-            return Ok(Vec::new());
-        }
-        Ok(self.inner.lock().unwrap().envs.clone())
     }
 
     pub(super) fn generate_envs(
@@ -288,13 +256,6 @@ impl MockRl {
         img.fill_rect(ax, ay, ax + 8, ay + 8, [74, 184, 255]);
         folo_data::encode(&img, folo_data::ImageFormat::Png)
             .map_err(|e| err("internal", format!("Could not encode RL preview PNG: {e}")))
-    }
-
-    pub(super) fn policies(&self, empty: bool) -> ApiResult<Vec<RlPolicy>> {
-        if empty {
-            return Ok(Vec::new());
-        }
-        Ok(self.inner.lock().unwrap().policies.clone())
     }
 
     pub(super) fn delete_policy(&self, id: &str) -> ApiResult<()> {

@@ -457,10 +457,34 @@ impl LabelEditor {
         true
     }
 
-    fn edit_draft(&mut self, f: impl FnOnce(&mut Vec<BBox>)) -> bool {
-        let mut next = self.draft.clone();
-        f(&mut next);
-        self.push_edit(next)
+    crate::impl_fns! {
+        fn edit_draft(&mut self, f: impl FnOnce(&mut Vec<BBox>)) -> bool => { let mut next = self.draft.clone(); f(&mut next); self.push_edit(next) };
+        /// Steps back one edit (`Ctrl+Z`).
+        pub fn undo(&mut self) -> bool => self.step_history(true);
+        /// Steps forward one edit (`Ctrl+Shift+Z` / `Ctrl+Y`).
+        pub fn redo(&mut self) -> bool => self.step_history(false);
+        /// Marks the current draft as saved while preserving the undo stack.
+        pub fn commit_saved(&mut self, saved_boxes: Vec<BBox>) => self.set_clean_boxes(saved_boxes, false);
+        /// Begins a Move or Resize drag on `draft[index]`.
+        pub fn begin_transform(&mut self, index: usize, start_img: (f32, f32), start_px: (f32, f32), kind: TransformKind) -> bool => { let Some(&orig) = self.draft.get(index) else { return false }; self.drawing = None; self.transforming = Some(BoxTransform::new(index, orig, start_img, start_px, kind, self.draft_gen)); true };
+        fn active_transform(&self, t: &BoxTransform) -> bool => t.drag.moved && t.start_draft_gen == self.draft_gen && t.index < self.draft.len();
+        /// Live preview `(index, transformed_box)` while moving or resizing past threshold.
+        pub fn preview_transform(&self, img_w: f32, img_h: f32) -> Option<(usize, BBox)> => { let t = self.transforming.as_ref().filter(|t| self.active_transform(t))?; Some((t.index, t.apply(img_w, img_h))) };
+        /// Commits an active Move or Resize drag as a single undoable edit.
+        pub fn finish_transform(&mut self, img_w: f32, img_h: f32) -> Option<usize> => { let t = self.transforming.take().filter(|t| self.active_transform(t))?; self.update_box(t.index, t.apply(img_w, img_h)).then_some(t.index) };
+        /// Cancels an active Move or Resize drag without modifying `draft` or undo history.
+        pub fn cancel_transform(&mut self) -> bool => { (self.hover_handle, self.hover_move) = (None, false); self.transforming.take().is_some() };
+        /// Begins a click-drag box gesture on the canvas.
+        pub fn begin_draw(&mut self, start_img: (f32, f32), start_px: (f32, f32), class: u32) => self.drawing = Some(BoxDraft { drag: DragCoords::new(start_img, start_px), class });
+        /// Updates an active click-drag box gesture; returns `true` if state changed.
+        pub fn update_draw(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) -> bool => match self.drawing.as_mut() { Some(d) => { d.drag.update(cur_img, cur_px); true } None => false };
+        fn draft_bbox(d: &BoxDraft, img_w: f32, img_h: f32) -> Option<BBox> => { let (x1, y1, x2, y2) = clamp_box_coords(d.drag.start_img, d.drag.cur_img, img_w, img_h)?; Some(BBox { class: d.class, x1, y1, x2, y2 }) };
+        /// Returns the live preview `BBox` while dragging, if moved past threshold and >= `MIN_BOX_PX`.
+        pub fn preview_box(&self, img_w: f32, img_h: f32) -> Option<BBox> => Self::draft_bbox(self.drawing.as_ref().filter(|d| d.drag.moved)?, img_w, img_h);
+        /// Finishes an active drag gesture, committing the box if it meets minimum size.
+        pub fn finish_draw(&mut self, img_w: f32, img_h: f32) -> Option<usize> => { let d = self.drawing.take().filter(|d| d.drag.moved)?; Some(self.add_box(Self::draft_bbox(&d, img_w, img_h)?)) };
+        /// Cancels an active drag gesture without modifying `draft`.
+        pub fn cancel_draw(&mut self) -> bool => self.drawing.take().is_some();
     }
 
     /// Move or resize one selected box. A held arrow is a single undoable gesture.
@@ -512,16 +536,6 @@ impl LabelEditor {
         true
     }
 
-    /// Steps back one edit (`Ctrl+Z`).
-    pub fn undo(&mut self) -> bool {
-        self.step_history(true)
-    }
-
-    /// Steps forward one edit (`Ctrl+Shift+Z` / `Ctrl+Y`).
-    pub fn redo(&mut self) -> bool {
-        self.step_history(false)
-    }
-
     /// Reverts `draft` back to `base` (undoable for normal edits; clears history on conflict).
     pub fn discard(&mut self) -> bool {
         self.clear_drag();
@@ -541,25 +555,6 @@ impl LabelEditor {
         }
     }
 
-    /// Marks the current draft as saved while preserving the undo stack.
-    pub fn commit_saved(&mut self, saved_boxes: Vec<BBox>) {
-        self.set_clean_boxes(saved_boxes, false);
-    }
-
-    /// Begins a Move or Resize drag on `draft[index]`.
-    pub fn begin_transform(
-        &mut self,
-        index: usize,
-        start_img: (f32, f32),
-        start_px: (f32, f32),
-        kind: TransformKind,
-    ) -> bool {
-        let Some(&orig) = self.draft.get(index) else { return false };
-        self.drawing = None;
-        self.transforming = Some(BoxTransform::new(index, orig, start_img, start_px, kind, self.draft_gen));
-        true
-    }
-
     /// Updates an active Move or Resize drag; returns `true` when active.
     pub fn update_transform(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) -> bool {
         let Some(t) = self.transforming.as_mut() else { return false };
@@ -569,61 +564,6 @@ impl LabelEditor {
         }
         t.update(cur_img, cur_px);
         true
-    }
-
-    fn active_transform(&self, t: &BoxTransform) -> bool {
-        t.drag.moved && t.start_draft_gen == self.draft_gen && t.index < self.draft.len()
-    }
-
-    /// Live preview `(index, transformed_box)` while moving or resizing past threshold.
-    pub fn preview_transform(&self, img_w: f32, img_h: f32) -> Option<(usize, BBox)> {
-        let t = self.transforming.as_ref().filter(|t| self.active_transform(t))?;
-        Some((t.index, t.apply(img_w, img_h)))
-    }
-
-    /// Commits an active Move or Resize drag as a single undoable edit.
-    pub fn finish_transform(&mut self, img_w: f32, img_h: f32) -> Option<usize> {
-        let t = self.transforming.take().filter(|t| self.active_transform(t))?;
-        self.update_box(t.index, t.apply(img_w, img_h)).then_some(t.index)
-    }
-
-    /// Cancels an active Move or Resize drag without modifying `draft` or undo history.
-    pub fn cancel_transform(&mut self) -> bool {
-        (self.hover_handle, self.hover_move) = (None, false);
-        self.transforming.take().is_some()
-    }
-
-    /// Begins a click-drag box gesture on the canvas.
-    pub fn begin_draw(&mut self, start_img: (f32, f32), start_px: (f32, f32), class: u32) {
-        self.drawing = Some(BoxDraft { drag: DragCoords::new(start_img, start_px), class });
-    }
-
-    /// Updates an active click-drag box gesture; returns `true` if state changed.
-    pub fn update_draw(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) -> bool {
-        let Some(d) = self.drawing.as_mut() else { return false };
-        d.drag.update(cur_img, cur_px);
-        true
-    }
-
-    fn draft_bbox(d: &BoxDraft, img_w: f32, img_h: f32) -> Option<BBox> {
-        let (x1, y1, x2, y2) = clamp_box_coords(d.drag.start_img, d.drag.cur_img, img_w, img_h)?;
-        Some(BBox { class: d.class, x1, y1, x2, y2 })
-    }
-
-    /// Returns the live preview `BBox` while dragging, if moved past threshold and >= `MIN_BOX_PX`.
-    pub fn preview_box(&self, img_w: f32, img_h: f32) -> Option<BBox> {
-        Self::draft_bbox(self.drawing.as_ref().filter(|d| d.drag.moved)?, img_w, img_h)
-    }
-
-    /// Finishes an active drag gesture, committing the box if it meets minimum size.
-    pub fn finish_draw(&mut self, img_w: f32, img_h: f32) -> Option<usize> {
-        let d = self.drawing.take().filter(|d| d.drag.moved)?;
-        Some(self.add_box(Self::draft_bbox(&d, img_w, img_h)?))
-    }
-
-    /// Cancels an active drag gesture without modifying `draft`.
-    pub fn cancel_draw(&mut self) -> bool {
-        self.drawing.take().is_some()
     }
 }
 

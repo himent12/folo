@@ -99,24 +99,12 @@ macro_rules! ensure {
 }
 pub(in crate::api) use ensure;
 
-fn err(code: &str, msg: impl Into<String>) -> ApiError {
-    ApiError::new(code, msg)
-}
-
-fn log_line(t: String, level: LogLevel, message: impl Into<String>) -> LogLine {
-    LogLine { t, level, message: message.into() }
-}
-
-fn find_run<'a>(runs: &'a [RunFixture], id: &str) -> ApiResult<&'a RunFixture> {
-    runs.iter().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")))
-}
-
-fn find_run_mut<'a>(runs: &'a mut [RunFixture], id: &str) -> ApiResult<&'a mut RunFixture> {
-    runs.iter_mut().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")))
-}
-
-fn unreachable_err() -> ApiError {
-    err("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878")
+crate::impl_fns! {
+    fn err(code: &str, msg: impl Into<String>) -> ApiError => ApiError::new(code, msg);
+    fn log_line(t: String, level: LogLevel, message: impl Into<String>) -> LogLine => LogLine { t, level, message: message.into() };
+    fn find_run<'a>(runs: &'a [RunFixture], id: &str) -> ApiResult<&'a RunFixture> => runs.iter().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")));
+    fn find_run_mut<'a>(runs: &'a mut [RunFixture], id: &str) -> ApiResult<&'a mut RunFixture> => runs.iter_mut().find(|f| f.run.id == id).ok_or_else(|| err("run_not_found", format!("No run {id}")));
+    fn unreachable_err() -> ApiError => err("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878");
 }
 
 /// Scales `(w, h)` down to fit within `thumb` on the longest edge; returns `(w, h, scale)`.
@@ -360,21 +348,11 @@ impl RunSpec {
         };
         Self { id, config, status, step, spe, hrs, map_max, ips, model: None, error: None }
     }
-    fn model(mut self, id: &'static str) -> Self {
-        self.model = Some(id);
-        self
-    }
-    fn error(mut self, msg: &'static str) -> Self {
-        self.error = Some(msg);
-        self
-    }
-    fn cpu(mut self) -> Self {
-        self.config.device = "cpu".into();
-        self
-    }
-    fn o2o_amp(mut self) -> Self {
-        (self.config.head, self.config.amp) = (Head::O2o, true);
-        self
+    crate::impl_fns! {
+        fn model(mut self, id: &'static str) -> Self => { self.model = Some(id); self };
+        fn error(mut self, msg: &'static str) -> Self => { self.error = Some(msg); self };
+        fn cpu(mut self) -> Self => { self.config.device = "cpu".into(); self };
+        fn o2o_amp(mut self) -> Self => { (self.config.head, self.config.amp) = (Head::O2o, true); self };
     }
     fn cloud(mut self, offer: &str, max_hours: f32) -> Self {
         self.config.device = "auto".into();
@@ -400,26 +378,15 @@ fn model_hw(id: &str, arch: Arch, sz: u32) -> (u64, f64, u64) {
 }
 
 impl MockBackend {
-    /// `live_step`: where the live run starts. `frozen`: keep the clock still (screenshots).
-    pub fn new(live_step: u32, frozen: bool) -> Self {
-        Self::build(live_step, frozen, false)
-    }
-    /// The demo with two cloud runs under way: one uploading its dataset, one training.
-    pub fn with_cloud_runs(live_step: u32, frozen: bool) -> Self {
-        Self::build(live_step, frozen, true)
-    }
-    #[cfg(test)]
-    pub fn without_bench(mut self) -> Self {
-        self.benches = Arc::new(super::mock_bench::MockBench::disabled(self.frozen, self.started));
-        self
-    }
-    pub fn failing(mut self) -> Self {
-        self.fail = true;
-        self
-    }
-    pub fn empty(mut self) -> Self {
-        self.empty = true;
-        self
+    crate::impl_fns! {
+        /// `live_step`: where the live run starts. `frozen`: keep the clock still (screenshots).
+        pub fn new(live_step: u32, frozen: bool) -> Self => Self::build(live_step, frozen, false);
+        /// The demo with two cloud runs under way: one uploading its dataset, one training.
+        pub fn with_cloud_runs(live_step: u32, frozen: bool) -> Self => Self::build(live_step, frozen, true);
+        #[cfg(test)]
+        pub fn without_bench(mut self) -> Self => { self.benches = Arc::new(super::mock_bench::MockBench::disabled(self.frozen, self.started)); self };
+        pub fn failing(mut self) -> Self => { self.fail = true; self };
+        pub fn empty(mut self) -> Self => { self.empty = true; self };
     }
 
     fn build(live_step: u32, frozen: bool, cloud_runs: bool) -> Self {
@@ -723,13 +690,14 @@ impl MockBackend {
         let _released = gate.moved.wait_while(stage, |s| *s == Stage::Held).unwrap();
     }
 
-    fn check(&self) -> ApiResult<()> {
-        if self.fail {
-            Err(unreachable_err()
-                .with_hint("Start it with `folo serve`, or choose Built-in demo in Settings."))
-        } else {
-            Ok(())
-        }
+    crate::impl_fns! {
+        fn check(&self) -> ApiResult<()> => if self.fail { Err(unreachable_err().with_hint("Start it with `folo serve`, or choose Built-in demo in Settings.")) } else { Ok(()) };
+        fn take_fault(flag: &AtomicBool) -> ApiResult<()> => if flag.swap(false, Ordering::SeqCst) { Err(unreachable_err()) } else { Ok(()) };
+        fn fixture(&self, id: &str) -> ApiResult<&DatasetFixture> => self.datasets.iter().find(|d| d.ds.id == id && !self.is_removed(id)).ok_or_else(|| err("dataset_not_found", format!("No dataset with id {id}")));
+        fn model(&self, id: &str) -> ApiResult<&Model> => self.models.iter().find(|m| m.id == id).ok_or_else(|| err("model_not_found", format!("No model {id}")));
+        fn pixels_check(&self) -> ApiResult<()> => if self.faults.fail_pixels.load(Ordering::SeqCst) { Err(err("bad_response", "folo serve's answer was cut off")) } else { Ok(()) };
+        fn is_removed(&self, id: &str) -> bool => self.faults.removed.lock().unwrap().contains(id);
+        fn sim_now(&self) -> i64 => if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 };
     }
 
     fn list_or_empty<T>(&self, hold: &str, f: impl FnOnce() -> Vec<T>) -> ApiResult<Vec<T>> {
@@ -740,35 +708,6 @@ impl MockBackend {
         let list = f();
         self.hold_point(hold);
         Ok(list)
-    }
-
-    fn take_fault(flag: &AtomicBool) -> ApiResult<()> {
-        if flag.swap(false, Ordering::SeqCst) { Err(unreachable_err()) } else { Ok(()) }
-    }
-
-    fn fixture(&self, id: &str) -> ApiResult<&DatasetFixture> {
-        self.datasets
-            .iter()
-            .find(|d| d.ds.id == id && !self.is_removed(id))
-            .ok_or_else(|| err("dataset_not_found", format!("No dataset with id {id}")))
-    }
-
-    fn model(&self, id: &str) -> ApiResult<&Model> {
-        self.models
-            .iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| err("model_not_found", format!("No model {id}")))
-    }
-
-    fn pixels_check(&self) -> ApiResult<()> {
-        if self.faults.fail_pixels.load(Ordering::SeqCst) {
-            return Err(err("bad_response", "folo serve's answer was cut off"));
-        }
-        Ok(())
-    }
-
-    fn is_removed(&self, id: &str) -> bool {
-        self.faults.removed.lock().unwrap().contains(id)
     }
 
     fn current_step(f: &RunFixture) -> u64 {
@@ -804,10 +743,6 @@ impl MockBackend {
         run
     }
 
-    fn sim_now(&self) -> i64 {
-        if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 }
-    }
-
     fn val_images(&self, dataset_id: &str) -> Vec<(u32, &ImageInfo)> {
         let Ok(f) = self.fixture(dataset_id) else { return Vec::new() };
         f.images
@@ -821,27 +756,28 @@ impl MockBackend {
 
 #[cfg(test)]
 impl MockBackend {
-    pub fn hold(&self, call: &'static str) -> Held {
-        let gate = Arc::new(Gate { stage: Mutex::new(Stage::Armed), moved: Condvar::new() });
-        self.faults.holds.lock().unwrap().push((call, gate.clone()));
-        Held(gate)
-    }
-    fn dataset_mut(&mut self, id: &str) -> &mut DatasetFixture {
-        self.datasets.iter_mut().find(|d| d.ds.id == id).expect("a demo dataset")
-    }
-    pub fn with_data_dir(mut self, dir: &str) -> Self {
-        self.faults.data_dir = Some(dir.into());
-        self
-    }
-    /// Simulate a new checkpoint under an existing model id.
-    pub fn with_model_metrics(mut self, id: &str, metrics: ModelMetrics) -> Self {
-        self.models.iter_mut().find(|m| m.id == id).unwrap().metrics = Some(metrics);
-        self
-    }
-    /// Mutate a demo model fixture to simulate a replaced checkpoint under the same id.
-    pub fn with_model_mut(mut self, id: &str, f: impl FnOnce(&mut Model)) -> Self {
-        f(self.models.iter_mut().find(|m| m.id == id).unwrap());
-        self
+    crate::impl_fns! {
+        pub fn hold(&self, call: &'static str) -> Held => { let gate = Arc::new(Gate { stage: Mutex::new(Stage::Armed), moved: Condvar::new() }); self.faults.holds.lock().unwrap().push((call, gate.clone())); Held(gate) };
+        fn dataset_mut(&mut self, id: &str) -> &mut DatasetFixture => self.datasets.iter_mut().find(|d| d.ds.id == id).expect("a demo dataset");
+        pub fn with_data_dir(mut self, dir: &str) -> Self => { self.faults.data_dir = Some(dir.into()); self };
+        /// Simulate a new checkpoint under an existing model id.
+        pub fn with_model_metrics(mut self, id: &str, metrics: ModelMetrics) -> Self => { self.models.iter_mut().find(|m| m.id == id).unwrap().metrics = Some(metrics); self };
+        /// Mutate a demo model fixture to simulate a replaced checkpoint under the same id.
+        pub fn with_model_mut(mut self, id: &str, f: impl FnOnce(&mut Model)) -> Self => { f(self.models.iter_mut().find(|m| m.id == id).unwrap()); self };
+        pub fn with_background_first(mut self, id: &str, n: usize) -> Self => { self.dataset_mut(id).images.iter_mut().take(n).for_each(|im| im.boxes.clear()); self };
+        pub fn with_no_training_images(mut self, id: &str) -> Self => { self.dataset_mut(id).ds.splits.train = 0; self };
+        pub fn fail_metrics_once(&self) => self.faults.fail_metrics.store(true, Ordering::SeqCst);
+        pub fn fail_events_once(&self) => self.faults.fail_events.store(true, Ordering::SeqCst);
+        pub fn fail_instances_once(&self) => self.faults.fail_instances.store(true, Ordering::SeqCst);
+        pub fn fail_images_once_from(&self, offset: u32) => self.fail_images_from_with(offset, unreachable_err(), true);
+        pub fn fail_images_from_with(&self, offset: u32, error: ApiError, once: bool) => { *self.faults.fail_images_from.lock().unwrap() = Some((offset, error, once)); };
+        pub fn clear_fail_images(&self) => { *self.faults.fail_images_from.lock().unwrap() = None; };
+        pub fn image_lists(&self) -> Vec<(String, ImageQuery)> => self.faults.image_lists.lock().unwrap().clone();
+        pub fn system_calls(&self) -> usize => self.faults.system_calls.load(Ordering::SeqCst);
+        pub fn fail_pixels(&self, on: bool) => self.faults.fail_pixels.store(on, Ordering::SeqCst);
+        pub fn break_dataset(&self, id: &str, code: &str, message: &str) => { self.faults.broken.lock().unwrap().insert(id.into(), (code.into(), message.into())); };
+        pub fn mend_dataset(&self, id: &str) => { self.faults.broken.lock().unwrap().remove(id); };
+        pub fn restore(&self, id: &str) => { self.faults.removed.lock().unwrap().remove(id); };
     }
     /// Override or clear the mock's canonical architecture for a model (and its linked run).
     pub fn with_model_arch(self, id: &str, arch: Option<&str>) -> Self {
@@ -894,32 +830,6 @@ impl MockBackend {
         f.ds.splits = Splits { train: train as u64, val: val as u64, test: 0 };
         self
     }
-    #[rustfmt::skip]
-    pub fn with_background_first(mut self, id: &str, n: usize) -> Self { self.dataset_mut(id).images.iter_mut().take(n).for_each(|im| im.boxes.clear()); self }
-    #[rustfmt::skip]
-    pub fn with_no_training_images(mut self, id: &str) -> Self { self.dataset_mut(id).ds.splits.train = 0; self }
-    #[rustfmt::skip]
-    pub fn fail_metrics_once(&self) { self.faults.fail_metrics.store(true, Ordering::SeqCst); }
-    #[rustfmt::skip]
-    pub fn fail_events_once(&self) { self.faults.fail_events.store(true, Ordering::SeqCst); }
-    #[rustfmt::skip]
-    pub fn fail_instances_once(&self) { self.faults.fail_instances.store(true, Ordering::SeqCst); }
-    #[rustfmt::skip]
-    pub fn fail_images_once_from(&self, offset: u32) { self.fail_images_from_with(offset, unreachable_err(), true); }
-    #[rustfmt::skip]
-    pub fn fail_images_from_with(&self, offset: u32, error: ApiError, once: bool) { *self.faults.fail_images_from.lock().unwrap() = Some((offset, error, once)); }
-    #[rustfmt::skip]
-    pub fn clear_fail_images(&self) { *self.faults.fail_images_from.lock().unwrap() = None; }
-    #[rustfmt::skip]
-    pub fn image_lists(&self) -> Vec<(String, ImageQuery)> { self.faults.image_lists.lock().unwrap().clone() }
-    #[rustfmt::skip]
-    pub fn system_calls(&self) -> usize { self.faults.system_calls.load(Ordering::SeqCst) }
-    #[rustfmt::skip]
-    pub fn fail_pixels(&self, on: bool) { self.faults.fail_pixels.store(on, Ordering::SeqCst); }
-    #[rustfmt::skip]
-    pub fn break_dataset(&self, id: &str, code: &str, message: &str) { self.faults.broken.lock().unwrap().insert(id.into(), (code.into(), message.into())); }
-    #[rustfmt::skip]
-    pub fn mend_dataset(&self, id: &str) { self.faults.broken.lock().unwrap().remove(id); }
     pub fn set_dataset_revision(&self, id: &str, rev: Option<&str>) {
         let mut map = self.faults.revisions.lock().unwrap();
         if let Some(r) = rev {
@@ -928,6 +838,4 @@ impl MockBackend {
             map.remove(id);
         }
     }
-    #[rustfmt::skip]
-    pub fn restore(&self, id: &str) { self.faults.removed.lock().unwrap().remove(id); }
 }

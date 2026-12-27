@@ -18,12 +18,12 @@ use super::state::{
 };
 
 impl FoloApp {
-    // ---- Datasets tab actions ----
-
-    pub fn world_select_dataset(&mut self, id: String, cx: &mut Cx<'_>) {
-        self.world.selected_dataset_id = Some(id.clone());
-        self.ensure_world_episodes(&id, cx);
-        cx.notify();
+    crate::impl_fns! {
+        pub fn world_select_dataset(&mut self, id: String, cx: &mut Cx<'_>) => { self.world.selected_dataset_id = Some(id.clone()); self.ensure_world_episodes(&id, cx); cx.notify(); };
+        pub fn world_close_synth_form(&mut self, cx: &mut Cx<'_>) => { self.world.synth_form = None; cx.notify(); };
+        pub fn world_select_run(&mut self, id: String, cx: &mut Cx<'_>) => { self.world.selected_run_id = Some(id.clone()); self.ensure_world_run_metrics(&id, cx); cx.notify(); };
+        pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Cx<'_>) => if self.world_on() && !self.hold_loading && self.world.run_metrics.get(run_id).is_none_or(Load::needs_fetch) { self.fetch_world_run_metrics(run_id, false, cx); };
+        pub fn world_close_new_run_form(&mut self, cx: &mut Cx<'_>) => { self.world.new_run_form = None; cx.notify(); };
     }
 
     pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
@@ -40,11 +40,6 @@ impl FoloApp {
             submitting: false,
             error: None,
         });
-        cx.notify();
-    }
-
-    pub fn world_close_synth_form(&mut self, cx: &mut Cx<'_>) {
-        self.world.synth_form = None;
         cx.notify();
     }
 
@@ -156,14 +151,6 @@ impl FoloApp {
         );
     }
 
-    // ---- Runs tab actions ----
-
-    pub fn world_select_run(&mut self, id: String, cx: &mut Cx<'_>) {
-        self.world.selected_run_id = Some(id.clone());
-        self.ensure_world_run_metrics(&id, cx);
-        cx.notify();
-    }
-
     pub(super) fn fetch_world_run_metrics(&mut self, run_id: &str, in_place: bool, cx: &mut Cx<'_>) {
         let ticket = self.world.bump_metrics_ticket(run_id);
         self.world.metrics_refresh_queued.remove(run_id);
@@ -207,16 +194,6 @@ impl FoloApp {
                 }
             },
         );
-    }
-
-    pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Cx<'_>) {
-        if !self.world_on() || self.hold_loading {
-            return;
-        }
-        if !self.world.run_metrics.get(run_id).is_none_or(Load::needs_fetch) {
-            return;
-        }
-        self.fetch_world_run_metrics(run_id, false, cx);
     }
 
     /// Retry diagnostics, retaining the last good snapshot during an in-place refresh.
@@ -337,11 +314,6 @@ impl FoloApp {
         {
             f.offer = crate::cloud::pick_offer(offers, None).map(|o| o.id.clone());
         }
-    }
-
-    pub fn world_close_new_run_form(&mut self, cx: &mut Cx<'_>) {
-        self.world.new_run_form = None;
-        cx.notify();
     }
 
     pub fn world_submit_new_run_form(&mut self, cx: &mut Cx<'_>) {

@@ -25,8 +25,8 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(label: impl Into<SharedString>, meta: Option<String>) -> Self {
-        Tab { label: label.into(), meta: meta.map(Into::into) }
+    crate::impl_fns! {
+        pub fn new(label: impl Into<SharedString>, meta: Option<String>) -> Self => Tab { label: label.into(), meta: meta.map(Into::into) };
     }
 }
 
@@ -136,26 +136,13 @@ impl FoloApp {
             .any()
     }
 
-    /// Edge fades plus overlay scroll thumb for a `relative` scroll container wrapper.
-    pub fn scroll_chrome(
-        &self,
-        handle: folo_ui::ScrollHandle,
-        bg: Hsla,
-        inset: f32,
-        radius: f32,
-        cx: &mut Cx<'_>,
-    ) -> Vec<AnyElement> {
-        let mut v: Vec<AnyElement> =
-            scroll_edges(&handle, bg, inset, radius).map(IntoElement::into_any_element).collect();
-        v.push(self.scrollbar(handle, cx));
-        v
-    }
-
-    fn cursor_mut(&mut self, c: Cursor) -> &mut Option<f32> {
-        match c {
-            Cursor::Run => &mut self.chart_hover,
-            Cursor::Pr => &mut self.pr_hover,
-        }
+    crate::impl_fns! {
+        /// Edge fades plus overlay scroll thumb for a `relative` scroll container wrapper.
+        pub fn scroll_chrome(&self, handle: folo_ui::ScrollHandle, bg: Hsla, inset: f32, radius: f32, cx: &mut Cx<'_>) -> Vec<AnyElement> => { let mut out: Vec<AnyElement> = scroll_edges(&handle, bg, inset, radius).map(IntoElement::into_any_element).collect(); out.push(self.scrollbar(handle, cx)); out };
+        fn cursor_mut(&mut self, c: Cursor) -> &mut Option<f32> => match c { Cursor::Run => &mut self.chart_hover, Cursor::Pr => &mut self.pr_hover };
+        /// Accessibility sets an absolute value, even when the thumb already shows that value.
+        pub(crate) fn set_accessible_slider(&mut self, key: &str, value: &AccessibleValue, cx: &mut Cx<'_>) => { let range = self.slider_ranges.borrow().get(key).copied(); if let (AccessibleValue::Range(x), Some((min, max))) = (value, range) { self.adjust_slider(key, (*x - min) / (max - min), cx); } };
+        fn adjust_slider(&mut self, key: &str, fraction: f32, cx: &mut Cx<'_>) => { self.set_slider(key, fraction.clamp(0., 1.), cx); if key == "play-iou" { self.on_play_iou_changed(cx); } };
     }
 
     /// Wrap a group of charts in one Tab stop: ←/→ step by `step` (Shift ×10), Home/End jump, Esc clears.
@@ -353,21 +340,6 @@ impl FoloApp {
                         .child_if(ring, || focus_ring(&t, 7.)),
                 ),
             )
-    }
-
-    /// Accessibility sets an absolute value, even when the thumb already shows that value.
-    pub(crate) fn set_accessible_slider(&mut self, key: &str, value: &AccessibleValue, cx: &mut Cx<'_>) {
-        let range = self.slider_ranges.borrow().get(key).copied();
-        if let (AccessibleValue::Range(x), Some((min, max))) = (value, range) {
-            self.adjust_slider(key, (*x - min) / (max - min), cx);
-        }
-    }
-
-    fn adjust_slider(&mut self, key: &str, fraction: f32, cx: &mut Cx<'_>) {
-        self.set_slider(key, fraction.clamp(0., 1.), cx);
-        if key == "play-iou" {
-            self.on_play_iou_changed(cx);
-        }
     }
 
     /// Map a slider fraction in `0..=1` to its quantized state value.

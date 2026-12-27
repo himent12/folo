@@ -33,8 +33,12 @@ fn is_blank(id: GlyphId) -> bool {
 }
 
 impl PlatformTextSystem for FixedTextSystem {
-    fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        Ok(())
+    crate::impl_fns! {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> => Ok(());
+        fn typographic_bounds(&self, font_id: FontId, _glyph_id: GlyphId) -> Result<Bounds<f32>> => Ok(self.font_metrics(font_id).bounding_box);
+        fn advance(&self, _font_id: FontId, _glyph_id: GlyphId) -> Result<Size<f32>> => Ok(size(FIXED_ADVANCE_EM * UNITS_PER_EM as f32, 0.));
+        fn glyph_for_char(&self, _font_id: FontId, ch: char) -> Option<GlyphId> => Some(GlyphId(ch as u32));
+        fn glyph_blend(&self) -> GlyphBlend => GlyphBlend::none();
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -65,18 +69,6 @@ impl PlatformTextSystem for FixedTextSystem {
             x_height: 0.5 * em,
             bounding_box: Bounds::new(point(0., -FIXED_DESCENT_EM * em), size(FIXED_ADVANCE_EM * em, em)),
         }
-    }
-
-    fn typographic_bounds(&self, font_id: FontId, _glyph_id: GlyphId) -> Result<Bounds<f32>> {
-        Ok(self.font_metrics(font_id).bounding_box)
-    }
-
-    fn advance(&self, _font_id: FontId, _glyph_id: GlyphId) -> Result<Size<f32>> {
-        Ok(size(FIXED_ADVANCE_EM * UNITS_PER_EM as f32, 0.))
-    }
-
-    fn glyph_for_char(&self, _font_id: FontId, ch: char) -> Option<GlyphId> {
-        Some(GlyphId(ch as u32))
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -136,10 +128,6 @@ impl PlatformTextSystem for FixedTextSystem {
             runs: shaped,
             len: text.len(),
         }
-    }
-
-    fn glyph_blend(&self) -> GlyphBlend {
-        GlyphBlend::none()
     }
 }
 

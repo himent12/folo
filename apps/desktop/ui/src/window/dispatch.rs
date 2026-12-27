@@ -238,8 +238,19 @@ impl DispatchTree {
         self.tab_stop_last_index.clear();
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
+    crate::impl_fns! {
+        pub(crate) fn len(&self) -> usize => self.nodes.len();
+        pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> => self.node_stack.last().copied();
+        fn active_node(&mut self) -> Option<&mut DispatchNode> => { let id = self.active_node_id()?; Some(&mut self.nodes[id.0]) };
+        pub(crate) fn set_key_context(&mut self, context: KeyContext) => if let Some(node) = self.active_node() { node.context = Some(context.clone()); self.context_stack.push(context); };
+        pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) => if let Some(node_id) = self.active_node_id() { self.nodes[node_id.0].focus_id = Some(focus_id); self.focusable_node_ids.insert(focus_id, node_id); };
+        pub(crate) fn insert_tab_stop(&mut self, focus_id: FocusId, tab_index: isize, tab_stop: bool) => { let ix = self.tab_stops.len(); self.tab_stops.push(TabStop { focus_id, tab_index, tab_stop }); self.tab_stop_last_index.insert(focus_id, ix); };
+        pub(crate) fn on_key_event(&mut self, listener: KeyListener) => if let Some(node) = self.active_node() { node.key_listeners.push(listener); };
+        pub(crate) fn on_action(&mut self, action_type: TypeId, listener: ActionListener) => if let Some(node) = self.active_node() { node.action_listeners.push(DispatchActionListener { action_type, listener }); };
+        pub(crate) fn focusable_node_id(&self, focus_id: FocusId) -> Option<DispatchNodeId> => self.focusable_node_ids.get(&focus_id).copied();
+        pub(crate) fn context_path(&self, dispatch_path: &[DispatchNodeId]) -> SmallVec<[KeyContext; 4]> => dispatch_path.iter().filter_map(|id| self.nodes.get(id.0)?.context.clone()).collect();
+        pub(crate) fn node(&self, id: DispatchNodeId) -> &DispatchNode => &self.nodes[id.0];
+        pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> => (!self.nodes.is_empty()).then_some(DispatchNodeId(0));
     }
 
     pub(crate) fn push_node(&mut self) -> DispatchNodeId {
@@ -283,51 +294,6 @@ impl DispatchTree {
         }
     }
 
-    pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
-        self.node_stack.last().copied()
-    }
-
-    fn active_node(&mut self) -> Option<&mut DispatchNode> {
-        let id = self.active_node_id()?;
-        Some(&mut self.nodes[id.0])
-    }
-
-    pub(crate) fn set_key_context(&mut self, context: KeyContext) {
-        if let Some(node) = self.active_node() {
-            node.context = Some(context.clone());
-            self.context_stack.push(context);
-        }
-    }
-
-    pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) {
-        if let Some(node_id) = self.active_node_id() {
-            self.nodes[node_id.0].focus_id = Some(focus_id);
-            self.focusable_node_ids.insert(focus_id, node_id);
-        }
-    }
-
-    pub(crate) fn insert_tab_stop(&mut self, focus_id: FocusId, tab_index: isize, tab_stop: bool) {
-        let ix = self.tab_stops.len();
-        self.tab_stops.push(TabStop { focus_id, tab_index, tab_stop });
-        self.tab_stop_last_index.insert(focus_id, ix);
-    }
-
-    pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
-        if let Some(node) = self.active_node() {
-            node.key_listeners.push(listener);
-        }
-    }
-
-    pub(crate) fn on_action(&mut self, action_type: TypeId, listener: ActionListener) {
-        if let Some(node) = self.active_node() {
-            node.action_listeners.push(DispatchActionListener { action_type, listener });
-        }
-    }
-
-    pub(crate) fn focusable_node_id(&self, focus_id: FocusId) -> Option<DispatchNodeId> {
-        self.focusable_node_ids.get(&focus_id).copied()
-    }
-
     pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
         if parent == child {
             return true;
@@ -352,18 +318,6 @@ impl DispatchTree {
         }
         path.reverse();
         path
-    }
-
-    pub(crate) fn context_path(&self, dispatch_path: &[DispatchNodeId]) -> SmallVec<[KeyContext; 4]> {
-        dispatch_path.iter().filter_map(|id| self.nodes.get(id.0)?.context.clone()).collect()
-    }
-
-    pub(crate) fn node(&self, id: DispatchNodeId) -> &DispatchNode {
-        &self.nodes[id.0]
-    }
-
-    pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
-        (!self.nodes.is_empty()).then_some(DispatchNodeId(0))
     }
 
     pub(crate) fn bindings_for_input(

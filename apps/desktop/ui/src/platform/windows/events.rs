@@ -685,28 +685,12 @@ impl WindowInner {
     }
 }
 
-fn msg_button(msg: u32) -> MouseButton {
-    match msg {
-        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP => MouseButton::Right,
-        WM_MBUTTONDOWN | WM_MBUTTONUP | WM_NCMBUTTONDOWN | WM_NCMBUTTONUP => MouseButton::Middle,
-        _ => MouseButton::Left,
-    }
-}
-
-fn handled_result(result: Option<DispatchEventResult>) -> Option<isize> {
-    Some(if result.is_some_and(|r| !r.propagate) { 0 } else { 1 })
-}
-
-fn xbutton(wparam: WPARAM) -> Option<MouseButton> {
-    match wparam.hiword() {
-        XBUTTON1 => Some(MouseButton::Navigate(NavigationDirection::Back)),
-        XBUTTON2 => Some(MouseButton::Navigate(NavigationDirection::Forward)),
-        _ => None,
-    }
-}
-
-fn is_resize_hit(hit: u32) -> bool {
-    matches!(hit, HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT)
+crate::impl_fns! {
+    fn msg_button(msg: u32) -> MouseButton => match msg { WM_RBUTTONDOWN | WM_RBUTTONUP | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP => MouseButton::Right, WM_MBUTTONDOWN | WM_MBUTTONUP | WM_NCMBUTTONDOWN | WM_NCMBUTTONUP => MouseButton::Middle, _ => MouseButton::Left };
+    fn handled_result(result: Option<DispatchEventResult>) -> Option<isize> => Some(if result.is_some_and(|r| !r.propagate) { 0 } else { 1 });
+    fn xbutton(wparam: WPARAM) -> Option<MouseButton> => match wparam.hiword() { XBUTTON1 => Some(MouseButton::Navigate(NavigationDirection::Back)), XBUTTON2 => Some(MouseButton::Navigate(NavigationDirection::Forward)), _ => None };
+    fn is_resize_hit(hit: u32) -> bool => matches!(hit, HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT);
+    fn notify_frame_changed(hwnd: HWND) => { set_pos_noactivate(hwnd, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOCOPYBITS | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOREPOSITION | SWP_NOSENDCHANGING | SWP_NOSIZE); };
 }
 
 fn client_area_insets(hwnd: HWND, is_maximized: bool, version: WindowsVersion) -> RECT {
@@ -719,17 +703,6 @@ fn client_area_insets(hwnd: HWND, is_maximized: bool, version: WindowsVersion) -
         0
     };
     RECT { left: frame, top, right: frame, bottom: frame }
-}
-
-fn notify_frame_changed(hwnd: HWND) {
-    let flags = SWP_FRAMECHANGED
-        | SWP_NOCOPYBITS
-        | SWP_NOMOVE
-        | SWP_NOOWNERZORDER
-        | SWP_NOREPOSITION
-        | SWP_NOSENDCHANGING
-        | SWP_NOSIZE;
-    set_pos_noactivate(hwnd, 0, 0, 0, 0, flags);
 }
 
 pub(crate) fn auto_hide_taskbar_edge(display: &WindowsDisplay) -> Option<TaskbarEdge> {

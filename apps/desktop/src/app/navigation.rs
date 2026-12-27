@@ -41,16 +41,11 @@ impl Deleted {
         }
     }
 
-    pub fn get(&self, id: &str) -> Option<&String> {
-        self.names.get(id)
-    }
-    pub fn clear(&mut self) {
-        self.names.clear();
-        self.order.clear();
-    }
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.order.len()
+    crate::impl_fns! {
+        pub fn get(&self, id: &str) -> Option<&String> => self.names.get(id);
+        pub fn clear(&mut self) => { self.names.clear(); self.order.clear(); };
+        #[cfg(test)]
+        fn len(&self) -> usize => self.order.len();
     }
 }
 
@@ -176,22 +171,10 @@ pub(super) fn deleted_route(deleted: &Deleted, route: &Route) -> Option<(String,
     deleted.get(id).map(|name| (name.clone(), list))
 }
 
-pub(super) fn gone_title(name: &str, route: &Route) -> String {
-    match route {
-        Route::Dataset(_) => format!("{name} was removed"),
-        _ => format!("{name} was deleted"),
-    }
-}
-
-fn push_history(stack: &mut Vec<Route>, route: Route) {
-    stack.push(route);
-    if stack.len() > 50 {
-        stack.remove(0);
-    }
-}
-
-fn input_focused(input: &Entity<TextInput>, window: &Window, cx: &App) -> bool {
-    input.read(cx).focus_handle(cx).is_focused(window)
+crate::impl_fns! {
+    pub(super) fn gone_title(name: &str, route: &Route) -> String => match route { Route::Dataset(_) => format!("{name} was removed"), _ => format!("{name} was deleted") };
+    fn push_history(stack: &mut Vec<Route>, route: Route) => { stack.push(route); if stack.len() > 50 { stack.remove(0); } };
+    fn input_focused(input: &Entity<TextInput>, window: &Window, cx: &App) -> bool => input.read(cx).focus_handle(cx).is_focused(window);
 }
 
 type PressListener = Box<dyn Fn(&folo_ui::MouseDownEvent, &mut Window, &mut App)>;
@@ -372,45 +355,16 @@ impl FoloApp {
             || self.cloud.terminate.is_some()
     }
 
-    pub fn modal_open(&self) -> bool {
-        self.dialog_open() || self.inspector.is_some()
-    }
-
-    pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) {
-        if !self.modal_open() {
-            self.palette = None;
-            self.navigate(route, window, cx);
-        }
-    }
-
-    /// Returns a stable focus handle for `key`; tab order follows paint order.
-    pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Cx<'_>) -> FocusHandle {
-        self.focus.borrow_mut().entry(key.into()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
-    }
-
-    pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> {
-        if !shown && !self.focus.borrow().contains_key(key) {
-            return None;
-        }
-        Some(self.fh(key.to_string(), cx).tab_stop(shown))
-    }
-
-    pub fn hint_keys(&self, keys: impl Into<SharedString>) {
-        *self.key_hint.borrow_mut() = Some(keys.into());
-    }
-    pub fn ring(&self, fh: &FocusHandle, window: &Window) -> bool {
-        self.kb && fh.is_focused(window)
-    }
-    pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) {
-        window.focus(&self.fh(key.to_string(), cx));
-    }
-
-    pub fn focus_key_and_reveal(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) {
-        self.kb = true;
-        self.focus_key(key, window, cx);
-        REVEAL
-            .with(|r| *r.borrow_mut() = Some(vec![self.play_side_scroll.clone(), self.page_scroll.clone()]));
-        cx.notify();
+    crate::impl_fns! {
+        pub fn modal_open(&self) -> bool => self.dialog_open() || self.inspector.is_some();
+        pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) => if !self.modal_open() { self.palette = None; self.navigate(route, window, cx); };
+        /// Returns a stable focus handle for `key`; tab order follows paint order.
+        pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Cx<'_>) -> FocusHandle => self.focus.borrow_mut().entry(key.into()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> => (shown || self.focus.borrow().contains_key(key)).then(|| self.fh(key.to_string(), cx).tab_stop(shown));
+        pub fn hint_keys(&self, keys: impl Into<SharedString>) => *self.key_hint.borrow_mut() = Some(keys.into());
+        pub fn ring(&self, fh: &FocusHandle, window: &Window) -> bool => self.kb && fh.is_focused(window);
+        pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => window.focus(&self.fh(key.to_string(), cx));
+        pub fn focus_key_and_reveal(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => { self.kb = true; self.focus_key(key, window, cx); REVEAL.with(|r| *r.borrow_mut() = Some(vec![self.play_side_scroll.clone(), self.page_scroll.clone()])); cx.notify(); };
     }
 
     pub(super) fn bind_activate(

@@ -43,73 +43,38 @@ impl PaintQuad {
     );
 }
 
-/// A quad with everything given.
-pub fn quad(
-    bounds: Bounds<Pixels>,
-    corner_radii: impl Into<Corners<Pixels>>,
-    background: impl Into<Background>,
-    border_widths: impl Into<Edges<Pixels>>,
-    border_color: impl Into<Hsla>,
-    border_style: BorderStyle,
-) -> PaintQuad {
-    PaintQuad {
-        bounds,
-        corner_radii: corner_radii.into(),
-        background: background.into(),
-        border_widths: border_widths.into(),
-        border_color: border_color.into(),
-        border_style,
-    }
-}
-
-/// A filled rectangle.
-pub fn fill(bounds: impl Into<Bounds<Pixels>>, background: impl Into<Background>) -> PaintQuad {
-    quad(bounds.into(), 0., background, 0., transparent_black(), BorderStyle::default())
-}
-
-/// A 1 px outline.
-pub fn outline(
-    bounds: impl Into<Bounds<Pixels>>,
-    border_color: impl Into<Hsla>,
-    border_style: BorderStyle,
-) -> PaintQuad {
-    quad(bounds.into(), 0., transparent_black(), 1., border_color, border_style)
+crate::impl_fns! {
+    /// A quad with everything given.
+    pub fn quad(bounds: Bounds<Pixels>, corner_radii: impl Into<Corners<Pixels>>, background: impl Into<Background>, border_widths: impl Into<Edges<Pixels>>, border_color: impl Into<Hsla>, border_style: BorderStyle) -> PaintQuad => PaintQuad { bounds, corner_radii: corner_radii.into(), background: background.into(), border_widths: border_widths.into(), border_color: border_color.into(), border_style };
+    /// A filled rectangle.
+    pub fn fill(bounds: impl Into<Bounds<Pixels>>, background: impl Into<Background>) -> PaintQuad => quad(bounds.into(), 0., background, 0., transparent_black(), BorderStyle::default());
+    /// A 1 px outline.
+    pub fn outline(bounds: impl Into<Bounds<Pixels>>, border_color: impl Into<Hsla>, border_style: BorderStyle) -> PaintQuad => quad(bounds.into(), 0., transparent_black(), 1., border_color, border_style);
 }
 
 impl Window {
-    /// The window state the style package's paint functions read (rem size, scale, element opacity, mask).
-    pub(crate) fn style_paint(&self) -> StylePaint {
-        StylePaint {
-            rem_size: self.rem_size(),
-            scale_factor: self.scale_factor,
-            opacity: self.element_opacity,
-            content_mask: self.content_mask(),
-        }
-    }
-
-    fn scaled_clip(&self) -> Bounds<ScaledPixels> {
-        self.content_mask().bounds.scale(self.scale_factor)
-    }
-
-    /// Paints a quad (GPUI's `paint_quad`: scaled, not rounded; radii may exceed the bounds).
-    pub fn paint_quad(&mut self, q: PaintQuad) {
-        let cx = self.style_paint();
-        crate::paint_quad(
-            &mut self.next_frame.scene,
-            &cx,
-            q.bounds,
-            q.corner_radii,
-            q.background,
-            q.border_widths,
-            q.border_color,
-            q.border_style,
-        );
-    }
-
-    /// Paints a path built by `PathBuilder` (fill or stroke) with a colour or gradient.
-    pub fn paint_path(&mut self, path: BuiltPath, color: impl Into<Background>) {
-        let cx = self.style_paint();
-        crate::paint_path(&mut self.next_frame.scene, &cx, &path, color);
+    crate::impl_fns! {
+        /// The window state the style package's paint functions read (rem size, scale, element opacity, mask).
+        pub(crate) fn style_paint(&self) -> StylePaint => StylePaint { rem_size: self.rem_size(), scale_factor: self.scale_factor, opacity: self.element_opacity, content_mask: self.content_mask() };
+        fn scaled_clip(&self) -> Bounds<ScaledPixels> => self.content_mask().bounds.scale(self.scale_factor);
+        /// Paints a quad (GPUI's `paint_quad`: scaled, not rounded; radii may exceed the bounds).
+        pub fn paint_quad(&mut self, q: PaintQuad) => { let cx = self.style_paint(); crate::paint_quad(&mut self.next_frame.scene, &cx, q.bounds, q.corner_radii, q.background, q.border_widths, q.border_color, q.border_style); };
+        /// Paints a path built by `PathBuilder` (fill or stroke) with a colour or gradient.
+        pub fn paint_path(&mut self, path: BuiltPath, color: impl Into<Background>) => { let cx = self.style_paint(); crate::paint_path(&mut self.next_frame.scene, &cx, &path, color); };
+        /// Paints an SVG asset as a single-colour icon.
+        pub fn paint_svg(&mut self, bounds: Bounds<Pixels>, path: SharedString, color: Hsla, cx: &App) -> Result<()> => self.paint_svg_ref(bounds, &path, color, cx);
+        /// Paints one monochrome glyph whose baseline origin is `origin`.
+        pub fn paint_glyph(&mut self, origin: Point<Pixels>, font_id: FontId, glyph_id: GlyphId, font_size: Pixels, color: Hsla) -> Result<()> => self.paint_glyph_inner(origin, font_id, glyph_id, font_size, Some(color));
+        /// Paints a colour emoji glyph (no subpixel variants; a premultiplied BGRA mask).
+        pub fn paint_emoji(&mut self, origin: Point<Pixels>, font_id: FontId, glyph_id: GlyphId, font_size: Pixels) -> Result<()> => self.paint_glyph_inner(origin, font_id, glyph_id, font_size, None);
+        /// Paints box shadows under a rounded rectangle.
+        pub fn paint_shadows(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, shadows: &[BoxShadow]) => { let cx = self.style_paint(); crate::paint_shadows(&mut self.next_frame.scene, &cx, bounds, corner_radii, shadows); };
+        /// Paints an underline (straight, or wavy and three times as tall), as GPUI.
+        pub fn paint_underline(&mut self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) => self.push_underline(origin, size(width, if style.wavy { style.thickness * 3. } else { style.thickness }), style.color.unwrap_or_default(), style.thickness, style.wavy);
+        /// Paints a strikethrough.
+        pub fn paint_strikethrough(&mut self, origin: Point<Pixels>, width: Pixels, style: &StrikethroughStyle) => self.push_underline(origin, size(width, style.thickness), style.color.unwrap_or_default(), style.thickness, false);
+        /// Runs `f` as one layer (the CPU renderer has nothing to batch).
+        pub fn paint_layer<R>(&mut self, _bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R => f(self);
     }
 
     /// Paints frame `frame_index` of an image (origin floored, size ceiled in device pixels, as GPUI).
@@ -137,17 +102,6 @@ impl Window {
             });
         }
         Ok(())
-    }
-
-    /// Paints an SVG asset as a single-colour icon.
-    pub fn paint_svg(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        path: SharedString,
-        color: Hsla,
-        cx: &App,
-    ) -> Result<()> {
-        self.paint_svg_ref(bounds, &path, color, cx)
     }
 
     /// Borrowed-path variant of [`Self::paint_svg`] that avoids cloning `path` on icon cache hits.
@@ -181,29 +135,6 @@ impl Window {
             });
         }
         Ok(())
-    }
-
-    /// Paints one monochrome glyph whose baseline origin is `origin`.
-    pub fn paint_glyph(
-        &mut self,
-        origin: Point<Pixels>,
-        font_id: FontId,
-        glyph_id: GlyphId,
-        font_size: Pixels,
-        color: Hsla,
-    ) -> Result<()> {
-        self.paint_glyph_inner(origin, font_id, glyph_id, font_size, Some(color))
-    }
-
-    /// Paints a colour emoji glyph (no subpixel variants; a premultiplied BGRA mask).
-    pub fn paint_emoji(
-        &mut self,
-        origin: Point<Pixels>,
-        font_id: FontId,
-        glyph_id: GlyphId,
-        font_size: Pixels,
-    ) -> Result<()> {
-        self.paint_glyph_inner(origin, font_id, glyph_id, font_size, None)
     }
 
     fn paint_glyph_inner(
@@ -279,40 +210,6 @@ impl Window {
         Ok(())
     }
 
-    /// Paints box shadows under a rounded rectangle.
-    pub fn paint_shadows(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        shadows: &[BoxShadow],
-    ) {
-        let cx = self.style_paint();
-        crate::paint_shadows(&mut self.next_frame.scene, &cx, bounds, corner_radii, shadows);
-    }
-
-    /// Paints an underline (straight, or wavy and three times as tall), as GPUI.
-    pub fn paint_underline(&mut self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) {
-        let height = if style.wavy { style.thickness * 3. } else { style.thickness };
-        self.push_underline(
-            origin,
-            size(width, height),
-            style.color.unwrap_or_default(),
-            style.thickness,
-            style.wavy,
-        );
-    }
-
-    /// Paints a strikethrough.
-    pub fn paint_strikethrough(&mut self, origin: Point<Pixels>, width: Pixels, style: &StrikethroughStyle) {
-        self.push_underline(
-            origin,
-            size(width, style.thickness),
-            style.color.unwrap_or_default(),
-            style.thickness,
-            false,
-        );
-    }
-
     fn push_underline(
         &mut self,
         origin: Point<Pixels>,
@@ -335,11 +232,6 @@ impl Window {
             });
         }
     }
-
-    /// Runs `f` as one layer (the CPU renderer has nothing to batch).
-    pub fn paint_layer<R>(&mut self, _bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
-        f(self)
-    }
 }
 
 #[rustfmt::skip]
@@ -352,39 +244,19 @@ impl GlyphPainter for Window {
 }
 
 impl ShapedLine {
-    /// Paints the line with its top-left at `origin` (GPUI's `ShapedLine::paint`).
-    pub fn paint(&self, o: Point<Pixels>, lh: Pixels, w: &mut Window, cx: &mut App) -> Result<()> {
-        self.paint_with(o, lh, cx.text_system(), w.content_mask().bounds, w)
-    }
-    /// Paints the line's run backgrounds (GPUI's `ShapedLine::paint_background`).
-    pub fn paint_background(&self, o: Point<Pixels>, lh: Pixels, w: &mut Window, cx: &mut App) -> Result<()> {
-        self.paint_background_with(o, lh, cx.text_system(), w)
+    crate::impl_fns! {
+        /// Paints the line with its top-left at `origin` (GPUI's `ShapedLine::paint`).
+        pub fn paint(&self, o: Point<Pixels>, lh: Pixels, w: &mut Window, cx: &mut App) -> Result<()> => self.paint_with(o, lh, cx.text_system(), w.content_mask().bounds, w);
+        /// Paints the line's run backgrounds (GPUI's `ShapedLine::paint_background`).
+        pub fn paint_background(&self, o: Point<Pixels>, lh: Pixels, w: &mut Window, cx: &mut App) -> Result<()> => self.paint_background_with(o, lh, cx.text_system(), w);
     }
 }
 
 impl WrappedLine {
-    /// Paints the wrapped line, each visual line aligned within `bounds` (GPUI's `WrappedLine::paint`).
-    pub fn paint(
-        &self,
-        o: Point<Pixels>,
-        lh: Pixels,
-        a: TextAlign,
-        b: Option<Bounds<Pixels>>,
-        w: &mut Window,
-        cx: &mut App,
-    ) -> Result<()> {
-        self.paint_with(o, lh, a, b, cx.text_system(), w.content_mask().bounds, w)
-    }
-    /// Paints the run backgrounds of the wrapped line (GPUI's `WrappedLine::paint_background`).
-    pub fn paint_background(
-        &self,
-        o: Point<Pixels>,
-        lh: Pixels,
-        a: TextAlign,
-        b: Option<Bounds<Pixels>>,
-        w: &mut Window,
-        cx: &mut App,
-    ) -> Result<()> {
-        self.paint_background_with(o, lh, a, b, cx.text_system(), w)
+    crate::impl_fns! {
+        /// Paints the wrapped line, each visual line aligned within `bounds` (GPUI's `WrappedLine::paint`).
+        pub fn paint(&self, o: Point<Pixels>, lh: Pixels, a: TextAlign, b: Option<Bounds<Pixels>>, w: &mut Window, cx: &mut App) -> Result<()> => self.paint_with(o, lh, a, b, cx.text_system(), w.content_mask().bounds, w);
+        /// Paints the run backgrounds of the wrapped line (GPUI's `WrappedLine::paint_background`).
+        pub fn paint_background(&self, o: Point<Pixels>, lh: Pixels, a: TextAlign, b: Option<Bounds<Pixels>>, w: &mut Window, cx: &mut App) -> Result<()> => self.paint_background_with(o, lh, a, b, cx.text_system(), w);
     }
 }

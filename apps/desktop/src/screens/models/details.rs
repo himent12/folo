@@ -30,12 +30,16 @@ pub(super) fn classes_summary(classes: &[String], expanded: bool) -> String {
     )
 }
 
-/// The epochs a run finished, None when not known (Studio's `finishedEpochs`).
-pub(super) fn finished_epochs(status: RunStatus, epoch: u32, history_top: Option<u32>) -> Option<u32> {
-    if matches!(status, RunStatus::Completed | RunStatus::Stopped) {
-        return (epoch > 0).then_some(epoch);
-    }
-    history_top.filter(|&n| n > 0 && epoch <= n)
+crate::impl_fns! {
+    /// The epochs a run finished, None when not known (Studio's `finishedEpochs`).
+    pub(super) fn finished_epochs(status: RunStatus, epoch: u32, history_top: Option<u32>) -> Option<u32> => if matches!(status, RunStatus::Completed | RunStatus::Stopped) { (epoch > 0).then_some(epoch) } else { history_top.filter(|&n| n > 0 && epoch <= n) };
+    fn measured_latency<'a>(t: &'a crate::api::ThroughputTable, m: &Model, ma: ModelArch) -> Option<&'a InferThroughput> => (!ma.is_v2()).then(|| t.inference.iter().filter(|r| r.source == ThroughputSource::Measured && r.arch == m.arch && r.imgsz == m.imgsz && r.device == t.device && r.measured_on == t.device_name).max_by_key(|r| r.samples))?;
+    fn reference_latency<'a>(t: &'a crate::api::ThroughputTable, m: &Model, ma: ModelArch) -> Option<&'a InferThroughput> => (!ma.is_v2()).then(|| t.inference.iter().filter(|r| r.source == ThroughputSource::Reference && r.arch == m.arch && r.imgsz == 640).min_by_key(|r| r.precision != InferPrecision::F16))?;
+    fn ms(x: f64) -> String => if x < 10. { format!("{x:.2} ms") } else { format!("{x:.1} ms") };
+    fn value(t: &Theme, s: impl Into<SharedString>) -> Div => sm_tnum(t.text_primary, s).w_full().text_right().wrap();
+    fn value_with(t: &Theme, s: impl Into<SharedString>, faint: impl Into<SharedString>) -> Div => div().w_full().flex().flex_wrap().justify_end().gap_x(px(4.)).pair(sm_tnum(t.text_primary, s), sm_tnum(t.text_tertiary, faint).wrap());
+    fn right_box(child: impl IntoElement) -> Div => div().w_full().flex().justify_end().child(child);
+    fn nav_link(u: &mut ModelCtx<'_, '_, '_, '_>, t: &Theme, key: &'static str, label: impl Into<SharedString>, route: Route) -> El => u.bind_sm(hover_bg(t, row(3.).id(key).max_w_full().min_w_0().px(px(4.)).mx(px(-4.))).pair(sm(t.text_primary, label).min_w_0().ellipsis(), icon("icons/arrow-up-right.svg", 11., t.text_tertiary)), key, move |this, w, cx| this.navigate(route.clone(), w, cx)).any();
 }
 
 /// The Details' "Trained for": the epochs the model's run finished, of the planned ones when it
@@ -69,100 +73,15 @@ pub(super) fn weights_epoch(m: &Model, run: Option<&Run>, done: Option<u32>) -> 
     Some(format!("best epoch {best} of {}{same}", run.epochs))
 }
 
-fn measured_latency<'a>(
-    t: &'a crate::api::ThroughputTable,
-    m: &Model,
-    ma: ModelArch,
-) -> Option<&'a InferThroughput> {
-    (!ma.is_v2()).then(|| {
-        t.inference
-            .iter()
-            .filter(|r| {
-                r.source == ThroughputSource::Measured
-                    && r.arch == m.arch
-                    && r.imgsz == m.imgsz
-                    && r.device == t.device
-                    && r.measured_on == t.device_name
-            })
-            .max_by_key(|r| r.samples)
-    })?
-}
-
-fn reference_latency<'a>(
-    t: &'a crate::api::ThroughputTable,
-    m: &Model,
-    ma: ModelArch,
-) -> Option<&'a InferThroughput> {
-    (!ma.is_v2()).then(|| {
-        t.inference
-            .iter()
-            .filter(|r| r.source == ThroughputSource::Reference && r.arch == m.arch && r.imgsz == 640)
-            .min_by_key(|r| r.precision != InferPrecision::F16)
-    })?
-}
-
-fn ms(x: f64) -> String {
-    if x < 10. { format!("{x:.2} ms") } else { format!("{x:.1} ms") }
-}
-
-fn value(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm_tnum(t.text_primary, s).w_full().text_right().wrap()
-}
-
-fn value_with(t: &Theme, s: impl Into<SharedString>, faint: impl Into<SharedString>) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .justify_end()
-        .gap_x(px(4.))
-        .pair(sm_tnum(t.text_primary, s), sm_tnum(t.text_tertiary, faint).wrap())
-}
-
-fn right_box(child: impl IntoElement) -> Div {
-    div().w_full().flex().justify_end().child(child)
-}
-
 struct Facts<'a>(&'a Theme, Vec<(&'static str, AnyElement)>);
 impl<'a> Facts<'a> {
-    fn push(&mut self, k: &'static str, v: impl IntoElement) {
-        self.1.push((k, v.any()));
+    crate::impl_fns! {
+        fn push(&mut self, k: &'static str, v: impl IntoElement) => self.1.push((k, v.any()));
+        fn val(&mut self, k: &'static str, s: impl Into<SharedString>) => self.push(k, value(self.0, s));
+        fn opt(&mut self, k: &'static str, s: Option<impl Into<SharedString>>) => if let Some(s) = s { self.val(k, s); };
+        fn with(&mut self, k: &'static str, s: impl Into<SharedString>, faint: impl Into<SharedString>) => self.push(k, value_with(self.0, s, faint));
+        fn right_link(&mut self, u: &mut ModelCtx<'_, '_, '_, '_>, k: &'static str, id: &'static str, lbl: impl Into<SharedString>, route: Route) => self.push(k, right_box(nav_link(u, self.0, id, lbl, route)));
     }
-    fn val(&mut self, k: &'static str, s: impl Into<SharedString>) {
-        self.push(k, value(self.0, s));
-    }
-    fn opt(&mut self, k: &'static str, s: Option<impl Into<SharedString>>) {
-        if let Some(s) = s {
-            self.val(k, s);
-        }
-    }
-    fn with(&mut self, k: &'static str, s: impl Into<SharedString>, faint: impl Into<SharedString>) {
-        self.push(k, value_with(self.0, s, faint));
-    }
-    fn right_link(
-        &mut self,
-        u: &mut ModelCtx<'_, '_, '_, '_>,
-        k: &'static str,
-        id: &'static str,
-        lbl: impl Into<SharedString>,
-        route: Route,
-    ) {
-        self.push(k, right_box(nav_link(u, self.0, id, lbl, route)));
-    }
-}
-
-fn nav_link(
-    u: &mut ModelCtx<'_, '_, '_, '_>,
-    t: &Theme,
-    key: &'static str,
-    label: impl Into<SharedString>,
-    route: Route,
-) -> El {
-    let el = hover_bg(t, row(3.).id(key).max_w_full().min_w_0().px(px(4.)).mx(px(-4.))).pair(
-        sm(t.text_primary, label).min_w_0().ellipsis(),
-        icon("icons/arrow-up-right.svg", 11., t.text_tertiary),
-    );
-    u.bind_sm(el, key, move |this, w, cx| this.navigate(route.clone(), w, cx)).any()
 }
 
 impl FoloApp {

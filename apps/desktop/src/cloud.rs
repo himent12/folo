@@ -89,28 +89,15 @@ pub fn pick_offer(offers: &[CloudOffer], need: Option<u64>) -> Option<&CloudOffe
     })
 }
 
-/// GPU menu order: startable offers first, out-of-stock offers after.
-pub fn menu_order(offers: &[CloudOffer]) -> Vec<&CloudOffer> {
-    let none = |o: &&CloudOffer| o.availability == CloudAvailability::None;
-    offers.iter().filter(|o| !none(o)).chain(offers.iter().filter(none)).collect()
-}
-
-/// Default `max_hours` from the high end of the estimate (`ceil(high * 1.5 + 0.5h)`, clamped `[1, MAX]`).
-pub fn default_max_hours(est_high_s: Option<f64>) -> f32 {
-    match est_high_s {
-        Some(s) => ((s / 3600. * 1.5 + 0.5).ceil().max(1.) as f32).min(folo_api::MAX_MAX_HOURS),
-        None => folo_api::DEFAULT_MAX_HOURS,
-    }
-}
-
-/// Parse user-typed hours (`0.25..=720`, optional trailing `h`).
-pub fn parse_hours(s: &str) -> Option<f32> {
-    s.trim()
-        .trim_end_matches('h')
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|h| (folo_api::MIN_MAX_HOURS..=folo_api::MAX_MAX_HOURS).contains(h))
+crate::impl_fns! {
+    /// GPU menu order: startable offers first, out-of-stock offers after.
+    pub fn menu_order(offers: &[CloudOffer]) -> Vec<&CloudOffer> => { let none = |o: &&CloudOffer| o.availability == CloudAvailability::None; offers.iter().filter(|o| !none(o)).chain(offers.iter().filter(none)).collect() };
+    /// Default `max_hours` from the high end of the estimate (`ceil(high * 1.5 + 0.5h)`, clamped `[1, MAX]`).
+    pub fn default_max_hours(est_high_s: Option<f64>) -> f32 => est_high_s.map_or(folo_api::DEFAULT_MAX_HOURS, |s| ((s / 3600. * 1.5 + 0.5).ceil().max(1.) as f32).min(folo_api::MAX_MAX_HOURS));
+    /// Parse user-typed hours (`0.25..=720`, optional trailing `h`).
+    pub fn parse_hours(s: &str) -> Option<f32> => s.trim().trim_end_matches('h').trim().parse::<f32>().ok().filter(|h| (folo_api::MIN_MAX_HOURS..=folo_api::MAX_MAX_HOURS).contains(h));
+    pub fn field_named(fields: &[CloudField], message: &str) -> Option<usize> => { let m = message.to_lowercase(); fields.iter().position(|f| m.contains(&f.key.to_lowercase()) || m.contains(&f.label.to_lowercase())) };
+    fn released_id(c: &RunCloud) -> Option<&String> => c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released);
 }
 
 pub fn form_compute(
@@ -127,11 +114,6 @@ pub fn form_compute(
         disk_gb: None,
         swarm_size: 1,
     })
-}
-
-pub fn field_named(fields: &[CloudField], message: &str) -> Option<usize> {
-    let m = message.to_lowercase();
-    fields.iter().position(|f| m.contains(&f.key.to_lowercase()) || m.contains(&f.label.to_lowercase()))
 }
 
 pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> {
@@ -168,25 +150,26 @@ pub fn in_sentence(label: &str) -> String {
     }
 }
 
-fn released_id(c: &RunCloud) -> Option<&String> {
-    c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released)
-}
-
 impl FoloApp {
-    pub fn cloud_on(&self) -> bool {
-        self.store.has_feature(folo_api::FEATURE_CLOUD)
-    }
-
-    pub fn cloud_provisions(&self, c: &CloudConnection) -> bool {
-        self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions))
-    }
-
-    /// Use the same gate when rendering the field and creating the run. Zero is an explicit opt-out.
-    pub fn preemption_retries(&self) -> Option<u32> {
-        let form = self.new_run.as_ref()?;
-        let connection = self.connection(form.run_on.as_deref()?)?;
-        (self.cloud_on() && self.store.has_feature(SPOT_RESUME) && self.cloud_provisions(connection))
-            .then_some(form.preempt_retries)
+    crate::impl_fns! {
+        pub fn cloud_on(&self) -> bool => self.store.has_feature(folo_api::FEATURE_CLOUD);
+        pub fn cloud_provisions(&self, c: &CloudConnection) -> bool => self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions));
+        /// Use the same gate when rendering the field and creating the run. Zero is an explicit opt-out.
+        pub fn preemption_retries(&self) -> Option<u32> => { let form = self.new_run.as_ref()?; let conn = self.connection(form.run_on.as_deref()?)?; (self.cloud_on() && self.store.has_feature(SPOT_RESUME) && self.cloud_provisions(conn)).then_some(form.preempt_retries) };
+        pub fn colab_swarm_available(&self) -> bool => self.cloud_on() && self.store.has_feature(folo_api::FEATURE_COLAB_SWARM) && self.new_run.as_ref().and_then(|f| f.run_on.as_deref()).and_then(|id| self.connection(id)).is_some_and(|c| c.provider == "colab");
+        pub fn colab_swarm_size(&self) -> u32 => self.new_run.as_ref().filter(|_| self.colab_swarm_available()).map_or(1, |f| f.swarm_size);
+        pub fn load_connections(&mut self, cx: &mut Cx<'_>) => { self.cloud.connections = Load::Loading; self.fetch(cx, |api| api.cloud_connections(), |this, r, _| this.cloud.connections = r.into()); };
+        pub fn clear_cloud(&mut self) => { let (connect_seq, reads) = (self.cloud.connect_seq, self.cloud.instances_seq); self.cloud = CloudState { connect_seq, instances_seq: reads, instances_shown: reads, ..Default::default() }; };
+        pub fn instance_alive(&self) -> bool => self.cloud.instances.ready().is_some_and(|l| l.iter().any(|i| i.status.is_alive()));
+        pub fn released_instance(&self, c: &RunCloud) -> Option<&CloudInstance> => { let id = released_id(c)?; self.cloud.instances.ready()?.iter().find(|i| i.id == *id) };
+        pub fn released_instance_unverified(&self, c: &RunCloud) -> bool => released_id(c).is_some_and(|id| self.cloud.instances.ready().is_none_or(|list| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id)));
+        pub fn released_instance_unknown(&self, c: &RunCloud) -> bool => self.released_instance_unverified(c) && (self.cloud.instances_failed || self.cloud.instances.error().is_some());
+        pub fn provider_name(&self, id: &str) -> String => self.cloud.providers.ready().and_then(|ps| ps.iter().find(|p| p.id == id)).map_or(id.into(), |p| p.name.clone());
+        pub fn connection(&self, id: &str) -> Option<&CloudConnection> => self.cloud.connections.ready()?.iter().find(|c| c.id == id);
+        pub fn close_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.cloud.connect = None; self.restore_focus(window); cx.notify(); };
+        pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => self.ask_confirm(|c| &mut c.disconnect, id, "cd-cancel", window, cx);
+        pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => self.ask_confirm(|c| &mut c.terminate, id, "ct-cancel", window, cx);
+        pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { (self.cloud.disconnect, self.cloud.terminate) = (None, None); self.restore_focus(window); cx.notify(); };
     }
 
     /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
@@ -215,21 +198,6 @@ impl FoloApp {
         );
     }
 
-    pub fn colab_swarm_available(&self) -> bool {
-        self.cloud_on()
-            && self.store.has_feature(folo_api::FEATURE_COLAB_SWARM)
-            && self
-                .new_run
-                .as_ref()
-                .and_then(|f| f.run_on.as_deref())
-                .and_then(|id| self.connection(id))
-                .is_some_and(|c| c.provider == "colab")
-    }
-
-    pub fn colab_swarm_size(&self) -> u32 {
-        self.new_run.as_ref().filter(|_| self.colab_swarm_available()).map_or(1, |f| f.swarm_size)
-    }
-
     pub fn ensure_cloud(&mut self, cx: &mut Cx<'_>) {
         if !self.cloud_on() {
             return;
@@ -245,11 +213,6 @@ impl FoloApp {
             self.cloud.instances = Load::Loading;
             self.refresh_instances(cx);
         }
-    }
-
-    pub fn load_connections(&mut self, cx: &mut Cx<'_>) {
-        self.cloud.connections = Load::Loading;
-        self.fetch(cx, |api| api.cloud_connections(), |this, r, _| this.cloud.connections = r.into());
     }
 
     pub fn retry_cloud(&mut self, cx: &mut Cx<'_>) {
@@ -347,39 +310,11 @@ impl FoloApp {
         }
     }
 
-    pub fn clear_cloud(&mut self) {
-        let (connect_seq, reads) = (self.cloud.connect_seq, self.cloud.instances_seq);
-        self.cloud =
-            CloudState { connect_seq, instances_seq: reads, instances_shown: reads, ..Default::default() };
-    }
-
-    pub fn instance_alive(&self) -> bool {
-        self.cloud.instances.ready().is_some_and(|l| l.iter().any(|i| i.status.is_alive()))
-    }
-
     pub fn instances_missing(&self) -> bool {
         let Some(list) = self.cloud.instances.ready() else { return false };
         self.run_instance_ids()
             .iter()
             .any(|id| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id))
-    }
-
-    pub fn released_instance(&self, c: &RunCloud) -> Option<&CloudInstance> {
-        let id = released_id(c)?;
-        self.cloud.instances.ready()?.iter().find(|i| &i.id == id)
-    }
-
-    pub fn released_instance_unverified(&self, c: &RunCloud) -> bool {
-        let Some(id) = released_id(c) else { return false };
-        self.cloud
-            .instances
-            .ready()
-            .is_none_or(|list| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id))
-    }
-
-    pub fn released_instance_unknown(&self, c: &RunCloud) -> bool {
-        self.released_instance_unverified(c)
-            && (self.cloud.instances_failed || self.cloud.instances.error().is_some())
     }
 
     pub fn ensure_offers(&mut self, connection: &str, refresh: bool, cx: &mut Cx<'_>) {
@@ -445,18 +380,6 @@ impl FoloApp {
             f.swarm_size = 1;
             f.note = Some(format!("{why}: this run trains on this machine. Run on picks another."));
         }
-    }
-
-    pub fn provider_name(&self, id: &str) -> String {
-        self.cloud
-            .providers
-            .ready()
-            .and_then(|ps| ps.iter().find(|p| p.id == id))
-            .map_or(id.into(), |p| p.name.clone())
-    }
-
-    pub fn connection(&self, id: &str) -> Option<&CloudConnection> {
-        self.cloud.connections.ready()?.iter().find(|c| c.id == id)
     }
 
     pub fn cloud_device(&self, r: &Run, c: &RunCloud) -> String {
@@ -543,12 +466,6 @@ impl FoloApp {
             form.show_command = false;
             (form.provider, form.fields, form.name, form.error) = (i, fields, name, None);
         }
-        cx.notify();
-    }
-
-    pub fn close_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        self.cloud.connect = None;
-        self.restore_focus(window);
         cx.notify();
     }
 
@@ -654,10 +571,6 @@ impl FoloApp {
         );
     }
 
-    pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) {
-        self.ask_confirm(|c| &mut c.disconnect, id, "cd-cancel", window, cx);
-    }
-
     pub fn disconnect(&mut self, cx: &mut Cx<'_>) {
         let name = self
             .cloud
@@ -679,10 +592,6 @@ impl FoloApp {
         );
     }
 
-    pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) {
-        self.ask_confirm(|c| &mut c.terminate, id, "ct-cancel", window, cx);
-    }
-
     pub fn terminate(&mut self, cx: &mut Cx<'_>) {
         self.run_confirm(
             |c| &mut c.terminate,
@@ -701,12 +610,6 @@ impl FoloApp {
                 this.refresh_runs(cx);
             },
         );
-    }
-
-    pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        (self.cloud.disconnect, self.cloud.terminate) = (None, None);
-        self.restore_focus(window);
-        cx.notify();
     }
 }
 

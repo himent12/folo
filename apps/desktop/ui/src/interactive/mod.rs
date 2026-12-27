@@ -213,29 +213,17 @@ pub struct Interactivity {
 }
 
 impl Interactivity {
-    #[inline]
-    pub(crate) fn invalidate_cached_style(&mut self) {
-        self.cached_style = None;
-    }
-
-    #[inline]
-    pub(crate) fn extras(&self) -> Option<&InteractiveExtras> {
-        self.extras.as_deref()
-    }
-
-    #[inline]
-    pub(crate) fn extras_mut(&mut self) -> &mut InteractiveExtras {
-        self.extras.get_or_insert_with(Default::default)
-    }
-
-    #[inline]
-    pub(crate) fn scroll_offset(&self) -> Option<&Rc<RefCell<Point<Pixels>>>> {
-        self.extras.as_deref().and_then(|e| e.scroll_offset.as_ref())
-    }
-
-    #[inline]
-    pub(crate) fn tracked_scroll_handle(&self) -> Option<&ScrollHandle> {
-        self.extras.as_deref().and_then(|e| e.tracked_scroll_handle.as_ref())
+    crate::impl_fns! {
+        #[inline]
+        pub(crate) fn invalidate_cached_style(&mut self) => self.cached_style = None;
+        #[inline]
+        pub(crate) fn extras(&self) -> Option<&InteractiveExtras> => self.extras.as_deref();
+        #[inline]
+        pub(crate) fn extras_mut(&mut self) -> &mut InteractiveExtras => self.extras.get_or_insert_with(Default::default);
+        #[inline]
+        pub(crate) fn scroll_offset(&self) -> Option<&Rc<RefCell<Point<Pixels>>>> => self.extras.as_deref().and_then(|e| e.scroll_offset.as_ref());
+        #[inline]
+        pub(crate) fn tracked_scroll_handle(&self) -> Option<&ScrollHandle> => self.extras.as_deref().and_then(|e| e.tracked_scroll_handle.as_ref());
     }
 }
 
@@ -523,56 +511,22 @@ pub trait InteractiveElement: Sized {
 
 /// An interactive element with an id: clicks, active styles, scrolling, tooltips, hover listeners.
 pub trait StatefulInteractiveElement: InteractiveElement {
-    /// Scrolls horizontally on overflow.
-    fn overflow_x_scroll(mut self) -> Self {
-        self.interactivity().base_style.overflow.x = Some(Overflow::Scroll);
-        self
-    }
-
-    /// Scrolls vertically on overflow.
-    fn overflow_y_scroll(mut self) -> Self {
-        self.interactivity().base_style.overflow.y = Some(Overflow::Scroll);
-        self
-    }
-
-    /// Reports scroll state to (and takes offsets from) `scroll_handle`.
-    fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
-        self.interactivity().extras_mut().tracked_scroll_handle = Some(scroll_handle.clone());
-        self
-    }
-
-    /// Style while pressed.
-    fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
-        self.interactivity().extras_mut().active_style = Some(Box::new(f(StyleRefinement::default())));
-        self
-    }
-
-    /// Style while the named group is pressed.
-    fn group_active(
-        mut self,
-        group_name: impl Into<SharedString>,
-        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
-    ) -> Self {
-        self.interactivity().extras_mut().group_active_style =
-            Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) });
-        self
-    }
-
-    /// A click (mouse down and up on the element, or Enter / Space while focused).
-    fn on_click(mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().extras_mut().click_listeners.push(Rc::new(listener));
-        self
-    }
-
-    /// Hover enter (`true`) and leave (`false`).
-    fn on_hover(mut self, listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().extras_mut().hover_listener = Some(Box::new(listener));
-        self
-    }
-
-    /// A tooltip shown after the hover delay.
-    fn tooltip(mut self, build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
-        self.interactivity().extras_mut().tooltip_builder = Some(Rc::new(build_tooltip));
-        self
+    crate::impl_fns! {
+        /// Scrolls horizontally on overflow.
+        fn overflow_x_scroll(mut self) -> Self => { self.interactivity().base_style.overflow.x = Some(Overflow::Scroll); self };
+        /// Scrolls vertically on overflow.
+        fn overflow_y_scroll(mut self) -> Self => { self.interactivity().base_style.overflow.y = Some(Overflow::Scroll); self };
+        /// Reports scroll state to (and takes offsets from) `scroll_handle`.
+        fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self => { self.interactivity().extras_mut().tracked_scroll_handle = Some(scroll_handle.clone()); self };
+        /// Style while pressed.
+        fn active[F: FnOnce(StyleRefinement) -> StyleRefinement](mut self, f: F) -> Self => { self.interactivity().extras_mut().active_style = Some(Box::new(f(StyleRefinement::default()))); self };
+        /// Style while the named group is pressed.
+        fn group_active[G: Into<SharedString>, F: FnOnce(StyleRefinement) -> StyleRefinement](mut self, group_name: G, f: F) -> Self => { self.interactivity().extras_mut().group_active_style = Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) }); self };
+        /// A click (mouse down and up on the element, or Enter / Space while focused).
+        fn on_click[F: Fn(&ClickEvent, &mut Window, &mut App) + 'static](mut self, listener: F) -> Self => { self.interactivity().extras_mut().click_listeners.push(Rc::new(listener)); self };
+        /// Hover enter (`true`) and leave (`false`).
+        fn on_hover[F: Fn(&bool, &mut Window, &mut App) + 'static](mut self, listener: F) -> Self => { self.interactivity().extras_mut().hover_listener = Some(Box::new(listener)); self };
+        /// A tooltip shown after the hover delay.
+        fn tooltip[F: Fn(&mut Window, &mut App) -> AnyView + 'static](mut self, build_tooltip: F) -> Self => { self.interactivity().extras_mut().tooltip_builder = Some(Rc::new(build_tooltip)); self };
     }
 }

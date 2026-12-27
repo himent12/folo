@@ -42,19 +42,11 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.into(), message: message.into(), hint: None, status: None }
-    }
-    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
-        self
-    }
-    pub fn with_status(mut self, status: u16) -> Self {
-        self.status = Some(status);
-        self
-    }
-    pub fn is_bad_address(&self) -> bool {
-        self.code == "server_unreachable" && self.message.ends_with(NOT_AN_ADDRESS)
+    crate::impl_fns! {
+        pub fn new(code: &str, message: impl Into<String>) -> Self => Self { code: code.into(), message: message.into(), hint: None, status: None };
+        pub fn with_hint(mut self, hint: impl Into<String>) -> Self => { self.hint = Some(hint.into()); self };
+        pub fn with_status(mut self, status: u16) -> Self => { self.status = Some(status); self };
+        pub fn is_bad_address(&self) -> bool => self.code == "server_unreachable" && self.message.ends_with(NOT_AN_ADDRESS);
     }
 }
 
@@ -177,61 +169,33 @@ pub trait Backend: Send + Sync + 'static {
 
     fn models(&self) -> ApiResult<Vec<Model>>;
     fn model_eval(&self, id: &str) -> ApiResult<ModelEval>;
-    fn model_arch(&self, _id: &str) -> ApiResult<Option<String>> {
-        Ok(None)
+    crate::impl_fns! {
+        fn model_arch(&self, _id: &str) -> ApiResult<Option<String>> => Ok(None);
+        fn known_archs(&self) -> (HashMap<String, String>, HashMap<String, String>) => Default::default();
+        fn clear_arch_cache(&self) => {};
+        fn forget_model_arch(&self, _id: &str, _run_id: Option<&str>) => {};
+        fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> => self.export_model(id, opts.format);
+        fn is_remote(&self) -> bool => false;
+        fn export_download_url(&self, _id: &str, _format: &str) -> Option<String> => None;
+        fn export_download_url_with_options(&self, id: &str, opts: ModelExportOptions) -> Option<String> => self.export_download_url(id, opts.format);
+        fn run_preemption(&self, _id: &str) -> ApiResult<Option<RunPreemption>> => Ok(None);
+        fn create_run_with_options(&self, config: TrainConfig, _arch_override: Option<&str>, _max_preempt_retries: Option<u32>) -> ApiResult<Run> => self.create_run(config);
+        fn estimate_run_with_arch(&self, config: &TrainConfig, _arch_override: Option<&str>) -> ApiResult<RunEstimate> => self.estimate_run(config);
+        fn local_inference(&self) -> bool => false;
     }
-    fn known_archs(&self) -> (HashMap<String, String>, HashMap<String, String>) {
-        Default::default()
-    }
-    fn clear_arch_cache(&self) {}
-    fn forget_model_arch(&self, _id: &str, _run_id: Option<&str>) {}
     fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
-    fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> {
-        self.export_model(id, opts.format)
-    }
-    fn is_remote(&self) -> bool {
-        false
-    }
-    fn export_download_url(&self, _id: &str, _format: &str) -> Option<String> {
-        None
-    }
-    fn export_download_url_with_options(&self, id: &str, opts: ModelExportOptions) -> Option<String> {
-        self.export_download_url(id, opts.format)
-    }
-
     fn runs(&self) -> ApiResult<Vec<Run>>;
     #[allow(dead_code)]
     fn run(&self, id: &str) -> ApiResult<Run>;
-    fn run_preemption(&self, _id: &str) -> ApiResult<Option<RunPreemption>> {
-        Ok(None)
-    }
     fn create_run(&self, config: TrainConfig) -> ApiResult<Run>;
-    fn create_run_with_options(
-        &self,
-        config: TrainConfig,
-        _arch_override: Option<&str>,
-        _max_preempt_retries: Option<u32>,
-    ) -> ApiResult<Run> {
-        self.create_run(config)
-    }
     fn stop_run(&self, id: &str) -> ApiResult<Run>;
     fn delete_run(&self, id: &str) -> ApiResult<()>;
     fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()>;
-    fn estimate_run_with_arch(
-        &self,
-        config: &TrainConfig,
-        _arch_override: Option<&str>,
-    ) -> ApiResult<RunEstimate> {
-        self.estimate_run(config)
-    }
     fn metrics(&self, id: &str) -> ApiResult<RunMetrics>;
     fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples>;
     fn logs(&self, id: &str) -> ApiResult<RunLogs>;
     fn events(&self, id: &str) -> ApiResult<Subscription>;
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse>;
-    fn local_inference(&self) -> bool {
-        false
-    }
 
     unsupported_one! {
         fn profile_model(&self, _id: &str, _req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> => "This server doesn't profile inference presets";
@@ -252,19 +216,10 @@ pub trait Backend: Send + Sync + 'static {
     http::optional_routes!(unsupported_methods);
 }
 
-fn no_bench() -> ApiError {
-    ApiError::new("not_supported", "Vision benchmarks need a real folo serve")
-        .with_hint("Start folo serve without --mock, or switch to the built-in demo in Settings.")
-}
-
-fn no_world() -> ApiError {
-    ApiError::new("not_supported", "This server does not support world models")
-        .with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.")
-}
-
-fn no_rl() -> ApiError {
-    ApiError::new("not_supported", "This server does not support reinforcement learning")
-        .with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.")
+crate::impl_fns! {
+    fn no_bench() -> ApiError => ApiError::new("not_supported", "Vision benchmarks need a real folo serve").with_hint("Start folo serve without --mock, or switch to the built-in demo in Settings.");
+    fn no_world() -> ApiError => ApiError::new("not_supported", "This server does not support world models").with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.");
+    fn no_rl() -> ApiError => ApiError::new("not_supported", "This server does not support reinforcement learning").with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.");
 }
 
 /// A `.folo` file and its ETag.
@@ -437,28 +392,13 @@ pub mod types {
                 .and_then(|r| r.close_mosaic)
                 .unwrap_or_else(|| capped_close_mosaic(self.config.augment.close_mosaic, self.epochs))
         }
-        fn progress(&self) -> f32 {
-            run_progress(self) as f32
-        }
-        fn progress_percent(&self) -> u32 {
-            (run_progress(self) * 100. + 1e-9).floor() as u32
-        }
-        fn failed_epoch(&self) -> u32 {
-            let from_steps =
-                if self.steps_per_epoch > 0 { self.step.div_ceil(self.steps_per_epoch) } else { 0 };
-            self.epoch.max(u32::try_from(from_steps).unwrap_or(u32::MAX))
-        }
-        fn cloud_pending(&self) -> Option<&RunCloud> {
-            self.cloud.as_ref().filter(|c| {
-                self.status == RunStatus::Queued
-                    && matches!(c.phase, CloudPhase::Provisioning | CloudPhase::Booting | CloudPhase::Syncing)
-            })
-        }
-        fn can_continue(&self) -> bool {
-            self.model_id.is_some() || self.best.is_some()
-        }
-        fn never_started(&self) -> bool {
-            self.status == RunStatus::Queued && self.started.is_none() && self.cloud.is_none()
+        crate::impl_fns! {
+            fn progress(&self) -> f32 => run_progress(self) as f32;
+            fn progress_percent(&self) -> u32 => (run_progress(self) * 100. + 1e-9).floor() as u32;
+            fn failed_epoch(&self) -> u32 => self.epoch.max(u32::try_from(if self.steps_per_epoch > 0 { self.step.div_ceil(self.steps_per_epoch) } else { 0 }).unwrap_or(u32::MAX));
+            fn cloud_pending(&self) -> Option<&RunCloud> => self.cloud.as_ref().filter(|c| self.status == RunStatus::Queued && matches!(c.phase, CloudPhase::Provisioning | CloudPhase::Booting | CloudPhase::Syncing));
+            fn can_continue(&self) -> bool => self.model_id.is_some() || self.best.is_some();
+            fn never_started(&self) -> bool => self.status == RunStatus::Queued && self.started.is_none() && self.cloud.is_none();
         }
         fn stopped_title(&self) -> String {
             match (self.error_code.as_deref() == Some("interrupted"), self.started.is_some()) {

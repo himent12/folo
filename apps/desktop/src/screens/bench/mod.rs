@@ -44,37 +44,10 @@ crate::impl_fns! {
     pub(super) fn form_row() -> Div => wrap_gap(16.).items_start();
     pub(super) fn field(t: &Theme, l: &str, ctl: impl IntoElement) -> Div => vstack(6.).pair(caption(t, l), ctl);
     pub(super) fn panel_card_sub(t: &Theme, min_w: f32, title: &str, sub: impl Str) -> Div => panel_sub(t, title, sub).grow_from(min_w);
-}
-pub(super) fn with_form_error(d: Div, t: &Theme, err: Option<ApiError>, wrap: bool) -> Div {
-    d.when_some(err, |d, e| {
-        d.child(hstack(6.).pair(
-            icon("icons/circle-alert.svg", 14., t.danger_text),
-            sm(t.danger_text, e.message).when(wrap, |x| x.wrap()),
-        ))
-        .child_some(e.hint, |h| sm(t.text_tertiary, h).when(wrap, |x| x.wrap()))
-    })
-}
-pub(super) fn when_reveal(d: Div, should: bool, scroll: ScrollHandle) -> Div {
-    d.child_if(should, || {
-        folo_ui::canvas(move |b, w, _| crate::app::reveal_bounds_in_scroll(b, &scroll, w), |_, _, _, _| {})
-            .inset_fill()
-    })
-}
-
-pub(super) fn axis_val(e: &BenchEntry, a: BenchAxis) -> Option<f32> {
-    e.score
-        .as_ref()
-        .and_then(|s| s.axes.iter().find(|x| x.axis == a))
-        .and_then(|x| x.value)
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(0., 1.))
-}
-pub(super) fn readiness_tone(r: BenchReadiness) -> Tone {
-    match r {
-        BenchReadiness::Ready => Tone::Success,
-        BenchReadiness::Partial => Tone::Warning,
-        BenchReadiness::NotReady => Tone::Neutral,
-    }
+    pub(super) fn with_form_error(d: Div, t: &Theme, err: Option<ApiError>, wrap: bool) -> Div => d.when_some(err, |d, e| d.child(hstack(6.).pair(icon("icons/circle-alert.svg", 14., t.danger_text), sm(t.danger_text, e.message).when(wrap, |x| x.wrap()))).child_some(e.hint, |h| sm(t.text_tertiary, h).when(wrap, |x| x.wrap())));
+    pub(super) fn when_reveal(d: Div, should: bool, scroll: ScrollHandle) -> Div => d.child_if(should, || folo_ui::canvas(move |b, w, _| crate::app::reveal_bounds_in_scroll(b, &scroll, w), |_, _, _, _| {}).inset_fill());
+    pub(super) fn axis_val(e: &BenchEntry, a: BenchAxis) -> Option<f32> => e.score.as_ref().and_then(|s| s.axes.iter().find(|x| x.axis == a)).and_then(|x| x.value).filter(|v| v.is_finite()).map(|v| v.clamp(0., 1.));
+    pub(super) fn readiness_tone(r: BenchReadiness) -> Tone => match r { BenchReadiness::Ready => Tone::Success, BenchReadiness::Partial => Tone::Warning, BenchReadiness::NotReady => Tone::Neutral };
 }
 pub(super) fn entry_draw_boxes(
     b: &Bench,
@@ -108,15 +81,12 @@ pub(super) fn entry_draw_boxes(
 }
 
 impl BenchUi<'_, '_, '_, '_> {
-    pub(super) fn flag_chip(&mut self, k: &str, l: impl Str, on: bool, tip: &'static str, f: BenchAct) -> S {
-        self.chip_tip(k, l, on, tip, move |this, _, _| {
-            let v = f(&mut this.bench);
-            *v = !*v;
-        })
-    }
-    pub(super) fn retry_empty(&mut self, t: &Theme, k: &str, title: &str, msg: &str, f: impl AppFn) -> Div {
-        let retry = self.retry(k, f);
-        toned_empty_state(t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry)
+    crate::impl_fns! {
+        pub(super) fn flag_chip(&mut self, k: &str, l: impl Str, on: bool, tip: &'static str, f: BenchAct) -> S => self.chip_tip(k, l, on, tip, move |this, _, _| { let v = f(&mut this.bench); *v = !*v; });
+        pub(super) fn retry_empty(&mut self, t: &Theme, k: &str, title: &str, msg: &str, f: impl AppFn) -> Div => { let retry = self.retry(k, f); toned_empty_state(t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry) };
+        pub(super) fn del_icon(&mut self, k: &str, tip: &'static str, bid: String, item: String) -> S => { let keep_key = format!("{k}-keep"); self.ico(&format!("{k}-del"), "icons/trash-2.svg", tip, move |this, w, cx| { this.bench.confirm_delete = Some((bid.clone(), Some(item.clone()))); this.focus_key(&keep_key, w, cx); }) };
+        pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S => self.nav_sec(k, l, "icons/arrow-left.svg", Route::Bench(bid));
+        pub(super) fn text_field(&mut self, t: &Theme, input: Entity<TextInput>, w_px: f32, bad: bool, submit: bool) -> Div => if submit { self.app.enter_input_box(t, input, 32., ty::SM.size, bad, self.w, self.cx, |this, _, cx| this.submit_new_bench(cx)) } else { kit::input_box(t, self.app, input, 32., 10., ty::SM.size, false, bad, self.w, self.cx) }.w(px(w_px));
     }
     pub(super) fn del_confirm(&mut self, k: &str) -> El {
         let del_key = format!("{k}-del");
@@ -128,33 +98,6 @@ impl BenchUi<'_, '_, '_, '_> {
             this.confirm_bench_delete(cx)
         });
         div().flex_gap(4.).pair(keep, del).any()
-    }
-    pub(super) fn del_icon(&mut self, k: &str, tip: &'static str, bid: String, item: String) -> S {
-        let keep_key = format!("{k}-keep");
-        self.ico(&format!("{k}-del"), "icons/trash-2.svg", tip, move |this, w, cx| {
-            this.bench.confirm_delete = Some((bid.clone(), Some(item.clone())));
-            this.focus_key(&keep_key, w, cx);
-        })
-    }
-    pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S {
-        self.nav_sec(k, l, "icons/arrow-left.svg", Route::Bench(bid))
-    }
-    pub(super) fn text_field(
-        &mut self,
-        t: &Theme,
-        input: Entity<TextInput>,
-        w_px: f32,
-        bad: bool,
-        submit: bool,
-    ) -> Div {
-        if submit {
-            self.app.enter_input_box(t, input, 32., ty::SM.size, bad, self.w, self.cx, |this, _, cx| {
-                this.submit_new_bench(cx)
-            })
-        } else {
-            kit::input_box(t, self.app, input, 32., 10., ty::SM.size, false, bad, self.w, self.cx)
-        }
-        .w(px(w_px))
     }
 }
 

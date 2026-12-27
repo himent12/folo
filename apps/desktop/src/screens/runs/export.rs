@@ -26,16 +26,16 @@ pub struct CheckpointCliBundle {
 }
 
 impl CheckpointCliBundle {
-    /// Returns the shell-quoting note applicable to `mode` (`Predict` never surfaces `<dataset>` notes).
-    pub fn quote_note(&self, mode: CheckpointCliMode) -> Option<String> {
-        match mode {
+    crate::impl_fns! {
+        /// Returns the shell-quoting note applicable to `mode` (`Predict` never surfaces `<dataset>` notes).
+        pub fn quote_note(&self, mode: CheckpointCliMode) -> Option<String> => match mode {
             CheckpointCliMode::Predict => self.model_quote_note.clone(),
             CheckpointCliMode::Val => match (&self.model_quote_note, &self.data_quote_note) {
                 (Some(m), Some(d)) => Some(format!("{m} {d}")),
                 (Some(m), None) | (None, Some(m)) => Some(m.clone()),
                 (None, None) => None,
             },
-        }
+        };
     }
 }
 
@@ -51,8 +51,12 @@ pub struct RunPerClassExportRow {
     pub delta_prev: Option<f32>,
 }
 
-fn class_name(classes: &[String], id: u32) -> String {
-    kit_class_name(classes, id as usize)
+crate::impl_fns! {
+    fn class_name(classes: &[String], id: u32) -> String => kit_class_name(classes, id as usize);
+    /// Computes the latest epoch's per-class AP table sorted by AP50-95 descending (ties by class id).
+    pub fn build_latest_per_class(epochs: &[Epoch], classes: &[String]) -> Vec<RunPerClassExportRow> => latest_per_class_ranked(epochs, |c, delta_prev| RunPerClassExportRow { class: c.class, name: class_name(classes, c.class), map50_95: c.map50_95, map50: c.map50, precision: c.precision, recall: c.recall, delta_prev }, |r| (r.map50_95, r.class));
+    /// Suggested filename for a run export (`<slug>-metrics.csv`, `<slug>-per-class.csv`, `<slug>-metrics.json`).
+    pub fn run_export_filename(r: &Run, suffix: &str, ext: &str) -> String => format!("{}-{suffix}.{ext}", slugify(if r.name.trim().is_empty() { r.id.as_str() } else { r.name.as_str() }, 64, "run"));
 }
 
 /// Maps and ranks the latest epoch's per-class metrics by AP50-95 descending (ties by class id),
@@ -79,23 +83,6 @@ pub(super) fn latest_per_class_ranked<T>(
         ap_b.total_cmp(&ap_a).then(cls_a.cmp(&cls_b))
     });
     rows
-}
-
-/// Computes the latest epoch's per-class AP table sorted by AP50-95 descending (ties by class id).
-pub fn build_latest_per_class(epochs: &[Epoch], classes: &[String]) -> Vec<RunPerClassExportRow> {
-    latest_per_class_ranked(
-        epochs,
-        |c, delta_prev| RunPerClassExportRow {
-            class: c.class,
-            name: class_name(classes, c.class),
-            map50_95: c.map50_95,
-            map50: c.map50,
-            precision: c.precision,
-            recall: c.recall,
-            delta_prev,
-        },
-        |r| (r.map50_95, r.class),
-    )
 }
 
 fn push_csv_f32s(out: &mut String, vals: &[Option<f32>]) {
@@ -254,12 +241,6 @@ pub fn build_run_metrics_json(
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
-/// Suggested filename for a run export (`<slug>-metrics.csv`, `<slug>-per-class.csv`, `<slug>-metrics.json`).
-pub fn run_export_filename(r: &Run, suffix: &str, ext: &str) -> String {
-    let raw = if r.name.trim().is_empty() { r.id.as_str() } else { r.name.as_str() };
-    format!("{}-{suffix}.{ext}", slugify(raw, 64, "run"))
-}
-
 fn resolve_cli_path(
     path: Option<&str>,
     tag: &str,
@@ -316,21 +297,13 @@ pub fn build_checkpoint_cli(
 }
 
 impl FoloApp {
-    pub(crate) fn run_classes(&self, r: &Run) -> Vec<String> {
-        let non_empty = |v: &[String]| (!v.is_empty()).then(|| v.to_vec());
-        r.dataset
-            .as_ref()
-            .and_then(|d| non_empty(&d.classes))
-            .or_else(|| {
-                r.model_id.as_deref().and_then(|id| self.store.model(id)).and_then(|m| non_empty(&m.classes))
-            })
-            .or_else(|| self.store.dataset_summary(&r.config.dataset_id).and_then(|d| non_empty(&d.classes)))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn checkpoint_cli_for(&self, r: &Run) -> Option<CheckpointCliBundle> {
-        let model = r.model_id.as_deref().and_then(|mid| self.store.model(mid));
-        build_checkpoint_cli(r, model, self.store.dataset_summary(&r.config.dataset_id), self.eval_split(r))
+    crate::impl_fns! {
+        pub(crate) fn run_classes(&self, r: &Run) -> Vec<String> => {
+            let ne = |v: &[String]| (!v.is_empty()).then(|| v.to_vec());
+            r.dataset.as_ref().and_then(|d| ne(&d.classes)).or_else(|| r.model_id.as_deref().and_then(|id| self.store.model(id)).and_then(|m| ne(&m.classes))).or_else(|| self.store.dataset_summary(&r.config.dataset_id).and_then(|d| ne(&d.classes))).unwrap_or_default()
+        };
+        pub(crate) fn checkpoint_cli_for(&self, r: &Run) -> Option<CheckpointCliBundle> => build_checkpoint_cli(r, r.model_id.as_deref().and_then(|mid| self.store.model(mid)), self.store.dataset_summary(&r.config.dataset_id), self.eval_split(r));
+        pub(super) fn save_run_export_file(&mut self, suggested: String, content: String, ok_title: &'static str, summary: String, cx: &mut Cx<'_>) => self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
     }
 
     fn export_run_epochs(&mut self, run_id: &str, cx: &mut Cx<'_>) -> Option<(Run, Vec<Epoch>)> {
@@ -395,17 +368,6 @@ impl FoloApp {
             ),
             Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx),
         }
-    }
-
-    pub(super) fn save_run_export_file(
-        &mut self,
-        suggested: String,
-        content: String,
-        ok_title: &'static str,
-        summary: String,
-        cx: &mut Cx<'_>,
-    ) {
-        self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
     }
 
     pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Cx<'_>) {

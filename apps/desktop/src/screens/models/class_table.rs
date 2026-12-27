@@ -15,23 +15,15 @@ const ROW: f32 = 32.;
 const SCROLL_PAD: f32 = 4.;
 const OVERSCAN: usize = 2;
 
-/// Computes the visible row index window `[start..end)` for a fixed-height virtualised list
-/// inside a padded scroll container (`SCROLL_PAD` top padding, `ROW` px per row).
-pub(super) fn visible_row_range(total: usize, scroll_y: f32, viewport_h: f32) -> Range<usize> {
-    if total == 0 {
-        return 0..0;
-    }
-    let scroll_y = scroll_y.max(0.0);
-    let viewport_h = viewport_h.max(ROW);
-    let first = ((scroll_y - SCROLL_PAD).max(0.0) / ROW).floor() as usize;
-    let last = ((scroll_y + viewport_h - SCROLL_PAD).max(0.0) / ROW).ceil() as usize;
-    let start = first.saturating_sub(OVERSCAN).min(total);
-    let end = last.saturating_add(OVERSCAN).min(total);
-    start..end
-}
-
-fn row_spacer(rows: usize) -> Option<AnyElement> {
-    (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().any())
+crate::impl_fns! {
+    /// Computes the visible row index window `[start..end)` for a fixed-height virtualised list
+    /// inside a padded scroll container (`SCROLL_PAD` top padding, `ROW` px per row).
+    pub(super) fn visible_row_range(total: usize, scroll_y: f32, viewport_h: f32) -> Range<usize> => if total == 0 { 0..0 } else {
+        let (sy, vh) = (scroll_y.max(0.0), viewport_h.max(ROW));
+        (((sy - SCROLL_PAD).max(0.0) / ROW).floor() as usize).saturating_sub(OVERSCAN).min(total)
+            ..(((sy + vh - SCROLL_PAD).max(0.0) / ROW).ceil() as usize).saturating_add(OVERSCAN).min(total)
+    };
+    fn row_spacer(rows: usize) -> Option<AnyElement> => (rows > 0).then(|| div().h(px(rows as f32 * ROW)).flex_none().any());
 }
 
 /// Order row indices so equal metrics keep ascending class IDs and non-finite values

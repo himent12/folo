@@ -56,43 +56,28 @@ pub(super) struct CellRamp {
 }
 
 impl CellRamp {
-    pub(super) fn new(t: &Theme) -> Self {
-        Self {
-            mode: t.mode,
-            bg_panel: t.bg_panel,
-            ink_ok: oklab(t.text_primary.into()),
-            bg_ok: oklab(t.bg_panel.into()),
-        }
-    }
-
-    pub(super) fn fill(self, v: f32) -> Hsla {
-        let s = ramp_share(v, self.mode);
-        if s <= 0. {
-            self.bg_panel
-        } else {
-            let m = [0, 1, 2].map(|i| self.ink_ok[i] * s + self.bg_ok[i] * (1. - s));
-            let mut out = from_oklab(m);
-            out.a = 1.;
-            out.into()
-        }
+    crate::impl_fns! {
+        pub(super) fn new(t: &Theme) -> Self => Self { mode: t.mode, bg_panel: t.bg_panel, ink_ok: oklab(t.text_primary.into()), bg_ok: oklab(t.bg_panel.into()) };
+        pub(super) fn fill(self, v: f32) -> Hsla => { let s = ramp_share(v, self.mode); if s <= 0. { self.bg_panel } else { from_oklab([0, 1, 2].map(|i| self.ink_ok[i] * s + self.bg_ok[i] * (1. - s))).into() } };
     }
 }
 
-/// A cell's fill at share `v`: ink mixed into the panel; the panel itself when empty.
-pub fn cell_fill(t: &Theme, v: f32) -> Hsla {
-    let s = ramp_share(v, t.mode);
-    if s <= 0. { t.bg_panel } else { mix_oklab(t.text_primary, t.bg_panel, s) }
-}
-
-/// A cell label's ink on `fill`: pure white or pure black, whichever contrasts more.
-pub fn label_ink(fill: Hsla) -> Hsla {
-    let l = luminance(fill);
-    if (1.05) / (l + 0.05) >= (l + 0.05) / 0.05 { folo_ui::white() } else { folo_ui::black() }
-}
-
-fn luminance(c: Hsla) -> f32 {
-    let c: Rgba = c.into();
-    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+crate::impl_fns! {
+    /// A cell's fill at share `v`: ink mixed into the panel; the panel itself when empty.
+    pub fn cell_fill(t: &Theme, v: f32) -> Hsla => { let s = ramp_share(v, t.mode); if s <= 0. { t.bg_panel } else { mix_oklab(t.text_primary, t.bg_panel, s) } };
+    /// A cell label's ink on `fill`: pure white or pure black, whichever contrasts more.
+    pub fn label_ink(fill: Hsla) -> Hsla => { let l = luminance(fill); if 1.05 / (l + 0.05) >= (l + 0.05) / 0.05 { folo_ui::white() } else { folo_ui::black() } };
+    fn luminance(c: Hsla) -> f32 => { let c: Rgba = c.into(); 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b) };
+    /// Zero-allocation cell label for a row share (`"<1%"`, `"1%"..="100%"`, or `""` when empty),
+    /// matching `format!("{}%", share_pct(v))` for every share in `0.0..=1.0`.
+    pub(super) fn share_pct_label(v: f32) -> &'static str => if v.is_nan() || v <= 0. { "" } else if v < 0.005 { "<1%" } else { PCT_LABELS[((v * 100.).round().clamp(1., 100.)) as usize] };
+    /// A share of the row as the matrix writes it, one rule everywhere (cells, readout, lists): whole
+    /// percentages, "<1" for a share above zero that rounds below 1, "" for none. No "%" sign.
+    pub fn share_pct(v: f32) -> String => if v.is_nan() || v <= 0. { String::new() } else if v < 0.005 { "<1".into() } else { format!("{}", (v * 100.).round().max(1.) as u32) };
+    /// `a` mixed into `b` at share `s` of `a`, in oklab (CSS `color-mix(in oklab, a s, b)`).
+    pub fn mix_oklab(a: Hsla, b: Hsla, s: f32) -> Hsla => { let (x, y) = (oklab(a.into()), oklab(b.into())); from_oklab([0, 1, 2].map(|i| x[i] * s + y[i] * (1. - s))).into() };
+    fn lin(v: f32) -> f32 => if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    fn gamma(v: f32) -> f32 => { let v = v.clamp(0., 1.); if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 } };
 }
 
 const PCT_LABELS: [&str; 101] = [
@@ -104,48 +89,6 @@ const PCT_LABELS: [&str; 101] = [
     "76%", "77%", "78%", "79%", "80%", "81%", "82%", "83%", "84%", "85%", "86%", "87%", "88%", "89%", "90%",
     "91%", "92%", "93%", "94%", "95%", "96%", "97%", "98%", "99%", "100%",
 ];
-
-/// Zero-allocation cell label for a row share (`"<1%"`, `"1%"..="100%"`, or `""` when empty),
-/// matching `format!("{}%", share_pct(v))` for every share in `0.0..=1.0`.
-pub(super) fn share_pct_label(v: f32) -> &'static str {
-    if v.is_nan() || v <= 0. {
-        ""
-    } else if v < 0.005 {
-        "<1%"
-    } else {
-        PCT_LABELS[((v * 100.).round().clamp(1., 100.)) as usize]
-    }
-}
-
-/// A share of the row as the matrix writes it, one rule everywhere (cells, readout, lists): whole
-/// percentages, "<1" for a share above zero that rounds below 1, "" for none. No "%" sign.
-pub fn share_pct(v: f32) -> String {
-    if v.is_nan() || v <= 0. {
-        String::new()
-    } else if v < 0.005 {
-        "<1".into()
-    } else {
-        format!("{}", (v * 100.).round().max(1.) as u32)
-    }
-}
-
-/// `a` mixed into `b` at share `s` of `a`, in oklab (CSS `color-mix(in oklab, a s, b)`).
-pub fn mix_oklab(a: Hsla, b: Hsla, s: f32) -> Hsla {
-    let (x, y) = (oklab(a.into()), oklab(b.into()));
-    let m = [0, 1, 2].map(|i| x[i] * s + y[i] * (1. - s));
-    let mut out = from_oklab(m);
-    out.a = 1.;
-    out.into()
-}
-
-fn lin(v: f32) -> f32 {
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-}
-
-fn gamma(v: f32) -> f32 {
-    let v = v.clamp(0., 1.);
-    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 }
-}
 
 fn oklab(c: Rgba) -> [f32; 3] {
     let (r, g, b) = (lin(c.r), lin(c.g), lin(c.b));

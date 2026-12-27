@@ -12,41 +12,38 @@ use crate::app::{FoloApp, Route};
 use crate::store::{Load, better_model};
 use crate::ui::Tone;
 
-fn class_key(s: &str) -> String {
-    s.trim().to_lowercase()
-}
-
-/// A model can run on a benchmark when it knows at least one of its classes (case-insensitive).
-pub fn model_fits(model: &[String], bench: &[String]) -> bool {
-    model.iter().any(|m| bench.iter().any(|b| class_key(b) == class_key(m)))
-}
-
-/// A model can teach a loop on a benchmark when its classes match in the same order.
-pub fn model_teaches(model: &[String], bench: &[String]) -> bool {
-    model.len() == bench.len() && model.iter().zip(bench).all(|(m, b)| class_key(m) == class_key(b))
-}
-
-/// Whether `picked`'s loop pool overlaps the source frozen into benchmark `b`.
-pub fn loop_pool_overlaps(b: &Bench, picked: &SourcePick) -> bool {
-    !is_generated_source(&b.source)
-        && match (picked, &b.source) {
-            (SourcePick::Dataset { id, .. }, BenchSource::Dataset { dataset_id, split }) => {
-                id == dataset_id && split.unwrap_or(Split::Val) == Split::Train
-            }
-            (SourcePick::Job { id, .. }, BenchSource::LabelJob { job_id }) => id == job_id,
-            _ => false,
-        }
-}
-
-/// Whether `picked` comes from the same source frozen into `b` and has no more pool images than `b`.
-pub fn loop_pool_likely_empty(b: &Bench, picked: &SourcePick) -> bool {
-    loop_pool_overlaps(b, picked) && picked.pool_images() <= b.images
+crate::impl_fns! {
+    fn class_key(s: &str) -> String => s.trim().to_lowercase();
+    /// A model can run on a benchmark when it knows at least one of its classes (case-insensitive).
+    pub fn model_fits(model: &[String], bench: &[String]) -> bool => model.iter().any(|m| bench.iter().any(|b| class_key(b) == class_key(m)));
+    /// A model can teach a loop on a benchmark when its classes match in the same order.
+    pub fn model_teaches(model: &[String], bench: &[String]) -> bool => model.len() == bench.len() && model.iter().zip(bench).all(|(m, b)| class_key(m) == class_key(b));
+    /// Whether `picked`'s loop pool overlaps the source frozen into benchmark `b`.
+    pub fn loop_pool_overlaps(b: &Bench, picked: &SourcePick) -> bool => !is_generated_source(&b.source) && match (picked, &b.source) { (SourcePick::Dataset { id, .. }, BenchSource::Dataset { dataset_id, split }) => id == dataset_id && split.unwrap_or(Split::Val) == Split::Train, (SourcePick::Job { id, .. }, BenchSource::LabelJob { job_id }) => id == job_id, _ => false };
+    /// Whether `picked` comes from the same source frozen into `b` and has no more pool images than `b`.
+    pub fn loop_pool_likely_empty(b: &Bench, picked: &SourcePick) -> bool => loop_pool_overlaps(b, picked) && picked.pool_images() <= b.images;
 }
 
 impl FoloApp {
-    /// The server runs coding agents (`agent_labeling`).
-    pub fn agents_on(&self) -> bool {
-        self.store.features.iter().any(|f| f == FEATURE_AGENT_LABELING)
+    crate::impl_fns! {
+        /// The server runs coding agents (`agent_labeling`).
+        pub fn agents_on(&self) -> bool => self.store.features.iter().any(|f| f == FEATURE_AGENT_LABELING);
+        /// The agents installed on the server's machine.
+        pub fn bench_agents(&self) -> Vec<LabelAgent> => self.bench.agents.ready().map(|l| l.iter().filter(|a| a.available).cloned().collect()).unwrap_or_default();
+        /// Who Run would start on `b`: the picked contestant while valid, else the best model or first agent.
+        pub fn bench_run_model(&self, b: &Bench) -> Option<Contender> => { let opts = self.bench_contenders(b); self.bench.run_model.as_ref().filter(|c| opts.contains(c)).cloned().or_else(|| opts.into_iter().next()) };
+        /// Applies an entry the server answered with, unless a newer stream event arrived since `since`.
+        pub fn apply_entry(&mut self, bench: &str, e: BenchEntry, since: u64) => { let id = e.id.clone(); self.apply_bench_item(&id, since, e, |s| &mut s.entries, bench, upsert_entry); };
+        /// Applies a loop the server answered with, unless a newer stream event arrived since `since`.
+        pub fn apply_loop(&mut self, bench: &str, l: BenchLoop, since: u64) => { let id = l.id.clone(); self.apply_bench_item(&id, since, l, |s| &mut s.loops, bench, upsert_loop); };
+        /// Stops a queued or running entry.
+        pub fn stop_bench_entry(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) => self.stop_bench_item(bench, entry, "Couldn't stop the entry", |api, b, e| api.stop_bench_entry(b, e), Self::apply_entry, cx);
+        /// Stops a running loop.
+        pub fn stop_bench_loop(&mut self, bench: &str, id: &str, cx: &mut Cx<'_>) => self.stop_bench_item(bench, id, "Couldn't stop the loop", |api, b, l| api.stop_bench_loop(b, l), Self::apply_loop, cx);
+        /// The New loop form's teacher was deleted while the form was open.
+        pub fn loop_teacher_deleted(&self) -> bool => self.bench.new_loop.as_ref().and_then(|f| f.teacher.as_ref()).is_some_and(|id| self.store.models.ready().is_some_and(|l| !l.iter().any(|m| m.id == *id)));
+        /// The models that can teach a loop on `b` (its classes, in its order), newest first.
+        pub fn bench_teachers(&self, b: &Bench) -> Vec<Model> => self.store.models.ready().into_iter().flatten().filter(|m| model_teaches(&m.classes, &b.classes)).cloned().collect();
     }
 
     /// Loads the server's coding agents and labeling jobs, once each.
@@ -62,15 +59,6 @@ impl FoloApp {
             self.bench.jobs = Load::Loading;
             self.fetch(cx, |api| api.label_jobs(), |this, r, _| this.bench.jobs = r.into());
         }
-    }
-
-    /// The agents installed on the server's machine.
-    pub fn bench_agents(&self) -> Vec<LabelAgent> {
-        self.bench
-            .agents
-            .ready()
-            .map(|l| l.iter().filter(|a| a.available).cloned().collect())
-            .unwrap_or_default()
     }
 
     /// Runs the picked contestant on a benchmark.
@@ -108,17 +96,6 @@ impl FoloApp {
                 }
             },
         );
-    }
-
-    /// Who Run would start on `b`: the picked contestant while valid, else the best model or first agent.
-    pub fn bench_run_model(&self, b: &Bench) -> Option<Contender> {
-        let options = self.bench_contenders(b);
-        self.bench
-            .run_model
-            .as_ref()
-            .filter(|c| options.contains(c))
-            .cloned()
-            .or_else(|| options.into_iter().next())
     }
 
     /// Everyone the leaderboard of `b` can run: fitting models (same-dataset first, best first), then agents.
@@ -164,18 +141,6 @@ impl FoloApp {
         }
     }
 
-    /// Applies an entry the server answered with, unless a newer stream event arrived since `since`.
-    pub fn apply_entry(&mut self, bench: &str, e: BenchEntry, since: u64) {
-        let id = e.id.clone();
-        self.apply_bench_item(&id, since, e, |s| &mut s.entries, bench, upsert_entry);
-    }
-
-    /// Applies a loop the server answered with, unless a newer stream event arrived since `since`.
-    pub fn apply_loop(&mut self, bench: &str, l: BenchLoop, since: u64) {
-        let id = l.id.clone();
-        self.apply_bench_item(&id, since, l, |s| &mut s.loops, bench, upsert_loop);
-    }
-
     fn stop_bench_item<T: Send + 'static>(
         &mut self,
         bench: &str,
@@ -202,51 +167,6 @@ impl FoloApp {
             },
         );
         cx.notify();
-    }
-
-    /// Stops a queued or running entry.
-    pub fn stop_bench_entry(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
-        self.stop_bench_item(
-            bench,
-            entry,
-            "Couldn't stop the entry",
-            |api, b, e| api.stop_bench_entry(b, e),
-            Self::apply_entry,
-            cx,
-        );
-    }
-
-    /// Stops a running loop.
-    pub fn stop_bench_loop(&mut self, bench: &str, id: &str, cx: &mut Cx<'_>) {
-        self.stop_bench_item(
-            bench,
-            id,
-            "Couldn't stop the loop",
-            |api, b, l| api.stop_bench_loop(b, l),
-            Self::apply_loop,
-            cx,
-        );
-    }
-
-    /// The New loop form's teacher was deleted while the form was open.
-    pub fn loop_teacher_deleted(&self) -> bool {
-        self.bench
-            .new_loop
-            .as_ref()
-            .and_then(|f| f.teacher.as_ref())
-            .is_some_and(|id| self.store.models.ready().is_some_and(|l| !l.iter().any(|m| m.id == *id)))
-    }
-
-    /// The models that can teach a loop on `b` (its classes, in its order), newest first.
-    pub fn bench_teachers(&self, b: &Bench) -> Vec<Model> {
-        self.store
-            .models
-            .ready()
-            .into_iter()
-            .flatten()
-            .filter(|m| model_teaches(&m.classes, &b.classes))
-            .cloned()
-            .collect()
     }
 
     /// Opens the New loop form for the benchmark on screen.

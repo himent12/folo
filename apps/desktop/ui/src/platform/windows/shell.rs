@@ -155,9 +155,10 @@ fn plan_reveal_with_cwd(target: &Path, cwd: Option<&Path>) -> Result<RevealPlan>
     }
 }
 
-fn prepare_reveal(target: &Path) -> Result<RevealPlan> {
-    let (slashed, _) = validate_and_slash(target)?;
-    plan_reveal_with_cwd(&std::path::absolute(&slashed)?, None)
+crate::impl_fns! {
+    pub(crate) fn open_target[T: AsRef<OsStr>](target: T) -> Result<()> => shell_execute(w!("open"), target.as_ref());
+    fn open_folder(dir: &Path) -> Result<()> => if !dir.is_dir() { Err(anyhow!("not a directory: {}", dir.display())) } else { shell_execute(w!("explore"), dir.as_os_str()) };
+    fn prepare_reveal(target: &Path) -> Result<RevealPlan> => { let (slashed, _) = validate_and_slash(target)?; plan_reveal_with_cwd(&std::path::absolute(&slashed)?, None) };
 }
 
 fn shell_execute(verb: PCWSTR, target: &OsStr) -> Result<()> {
@@ -168,17 +169,6 @@ fn shell_execute(verb: PCWSTR, target: &OsStr) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-pub(crate) fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
-    shell_execute(w!("open"), target.as_ref())
-}
-
-fn open_folder(dir: &Path) -> Result<()> {
-    if !dir.is_dir() {
-        return Err(anyhow!("not a directory: {}", dir.display()));
-    }
-    shell_execute(w!("explore"), dir.as_os_str())
 }
 
 struct CoMem(*mut std::ffi::c_void);
@@ -418,28 +408,18 @@ pub(crate) fn revoke_drop_target(window: &WindowInner) {
     let _ = unsafe { RevokeDragDrop(window.hwnd) };
 }
 
-fn hdrop_format() -> FORMATETC {
-    FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    }
+crate::impl_fns! {
+    fn to_point(pt: &POINTL) -> POINT => POINT { x: pt.x, y: pt.y };
+    fn hdrop_format() -> FORMATETC => FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
 }
 
 #[implement(IDropTarget)]
 struct DropTarget(Weak<WindowInner>);
 
-fn to_point(pt: &POINTL) -> POINT {
-    POINT { x: pt.x, y: pt.y }
-}
-
 impl DropTarget {
-    fn send(&self, input: PlatformInput) {
-        if let Some(w) = self.0.upgrade() {
-            w.dispatch_input(input);
-        }
+    crate::impl_fns! {
+        fn send(&self, input: PlatformInput) => if let Some(w) = self.0.upgrade() { w.dispatch_input(input); };
+        fn helper(&self) -> Option<IDropTargetHelper> => self.0.upgrade().and_then(|w| w.shared.drop_helper());
     }
     fn position(&self, pt: &POINTL) -> Point<Pixels> {
         let Some(w) = self.0.upgrade() else { return Point::default() };
@@ -447,9 +427,6 @@ impl DropTarget {
         // SAFETY: valid in/out pointer.
         let _ = unsafe { ScreenToClient(w.hwnd, &mut p) };
         logical_point(p.x as f32, p.y as f32, w.state.borrow().scale_factor)
-    }
-    fn helper(&self) -> Option<IDropTargetHelper> {
-        self.0.upgrade().and_then(|w| w.shared.drop_helper())
     }
 }
 

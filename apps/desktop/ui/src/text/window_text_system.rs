@@ -219,53 +219,27 @@ impl Deref for WindowTextSystem {
 }
 
 impl WindowTextSystem {
-    /// A window text system over the app's text system, with an empty layout cache.
-    pub fn new(text_system: Arc<TextSystem>) -> Self {
-        Self { cache: Mutex::default(), shaped_lines: AtomicUsize::new(0), text_system }
-    }
-
-    /// Acquires the text cache lock once for a batch of wrapped-line keep-alive touches.
-    #[inline]
-    pub(crate) fn begin_touch_wrapped(&self) -> TouchWrappedGuard<'_> {
-        TouchWrappedGuard { state: self.cache.lock() }
-    }
-
-    /// The position in the current frame's used layouts (the window marks a cached element's range).
-    pub fn layout_index(&self) -> LineLayoutIndex {
-        let s = self.cache.lock();
-        LineLayoutIndex {
-            lines_index: s.lines.current_used.len(),
-            wrapped_lines_index: s.wrapped_lines.current_used.len(),
-        }
-    }
-
-    /// Carries the previous frame's layouts in `index` over to this frame (a reused element).
-    pub fn reuse_layouts(&self, index: Range<LineLayoutIndex>) {
-        let mut s = self.cache.lock();
-        let frame = s.frame;
-        s.lines.reuse(index.start.lines_index..index.end.lines_index, frame);
-        s.wrapped_lines.reuse(index.start.wrapped_lines_index..index.end.wrapped_lines_index, frame);
-    }
-
-    /// Forgets the layouts this frame used after `index`.
-    pub fn truncate_layouts(&self, index: LineLayoutIndex) {
-        let mut s = self.cache.lock();
-        s.lines.current_used.truncate(index.lines_index);
-        s.wrapped_lines.current_used.truncate(index.wrapped_lines_index);
-    }
-
-    /// How many lines this window has asked the platform to shape (cache misses).
-    pub fn shaped_line_count(&self) -> usize {
-        self.shaped_lines.load(Ordering::Relaxed)
-    }
-
-    /// Ends the frame: layouts used this frame become the "previous frame" the next one reuses.
-    pub fn finish_frame(&self) {
-        let mut s = self.cache.lock();
-        let frame = s.frame;
-        s.lines.finish_frame(frame);
-        s.wrapped_lines.finish_frame(frame);
-        s.frame = if frame == EVICTED_FRAME - 1 { 0 } else { frame + 1 };
+    crate::impl_fns! {
+        /// A window text system over the app's text system, with an empty layout cache.
+        pub fn new(text_system: Arc<TextSystem>) -> Self => Self { cache: Mutex::default(), shaped_lines: AtomicUsize::new(0), text_system };
+        /// Acquires the text cache lock once for a batch of wrapped-line keep-alive touches.
+        #[inline] pub(crate) fn begin_touch_wrapped(&self) -> TouchWrappedGuard<'_> => TouchWrappedGuard { state: self.cache.lock() };
+        /// The position in the current frame's used layouts (the window marks a cached element's range).
+        pub fn layout_index(&self) -> LineLayoutIndex => { let s = self.cache.lock(); LineLayoutIndex { lines_index: s.lines.current_used.len(), wrapped_lines_index: s.wrapped_lines.current_used.len() } };
+        /// Carries the previous frame's layouts in `index` over to this frame (a reused element).
+        pub fn reuse_layouts(&self, index: Range<LineLayoutIndex>) => { let mut s = self.cache.lock(); let frame = s.frame; s.lines.reuse(index.start.lines_index..index.end.lines_index, frame); s.wrapped_lines.reuse(index.start.wrapped_lines_index..index.end.wrapped_lines_index, frame); };
+        /// Forgets the layouts this frame used after `index`.
+        pub fn truncate_layouts(&self, index: LineLayoutIndex) => { let mut s = self.cache.lock(); s.lines.current_used.truncate(index.lines_index); s.wrapped_lines.current_used.truncate(index.wrapped_lines_index); };
+        /// How many lines this window has asked the platform to shape (cache misses).
+        pub fn shaped_line_count(&self) -> usize => self.shaped_lines.load(Ordering::Relaxed);
+        /// Ends the frame: layouts used this frame become the "previous frame" the next one reuses.
+        pub fn finish_frame(&self) => { let mut s = self.cache.lock(); let frame = s.frame; s.lines.finish_frame(frame); s.wrapped_lines.finish_frame(frame); s.frame = if frame == EVICTED_FRAME - 1 { 0 } else { frame + 1 }; };
+        /// Shapes text with newlines into one `WrappedLine` per line, wrapped at `wrap_width` and limited to `line_clamp`.
+        pub fn shape_text(&self, text: SharedString, font_size: Pixels, runs: &[TextRun], wrap_width: Option<Pixels>, line_clamp: Option<usize>) -> Result<SmallVec<[WrappedLine; 1]>> => self.shape_text_collecting_keys(text, font_size, runs, wrap_width, line_clamp, None);
+        /// Single-style fast path for plain text elements (test convenience wrapper).
+        #[cfg(test)] pub(crate) fn shape_text_with_style(&self, text: SharedString, font_size: Pixels, style: &crate::TextStyle, wrap_width: Option<Pixels>, line_clamp: Option<usize>) -> Result<SmallVec<[WrappedLine; 1]>> => self.shape_text_with_style_collecting_keys(text, font_size, style, wrap_width, line_clamp, None);
+        /// Lays out one line at `font_size`, styled by `runs` (prefer `shape_line`, which can be painted).
+        pub fn layout_line(&self, text: &str, font_size: Pixels, runs: &[TextRun], force_width: Option<Pixels>) -> Arc<LineLayout> => self.layout_line_with(text, || SharedString::new(text), font_size, runs, force_width);
     }
 
     fn cached<T>(
@@ -424,18 +398,6 @@ impl WindowTextSystem {
         lines
     }
 
-    /// Shapes text with newlines into one `WrappedLine` per line, wrapped at `wrap_width` and limited to `line_clamp`.
-    pub fn shape_text(
-        &self,
-        text: SharedString,
-        font_size: Pixels,
-        runs: &[TextRun],
-        wrap_width: Option<Pixels>,
-        line_clamp: Option<usize>,
-    ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        self.shape_text_collecting_keys(text, font_size, runs, wrap_width, line_clamp, None)
-    }
-
     pub(crate) fn shape_text_collecting_keys(
         &self,
         text: SharedString,
@@ -481,19 +443,6 @@ impl WindowTextSystem {
         }))
     }
 
-    /// Single-style fast path for plain text elements (test convenience wrapper).
-    #[cfg(test)]
-    pub(crate) fn shape_text_with_style(
-        &self,
-        text: SharedString,
-        font_size: Pixels,
-        style: &crate::TextStyle,
-        wrap_width: Option<Pixels>,
-        line_clamp: Option<usize>,
-    ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        self.shape_text_with_style_collecting_keys(text, font_size, style, wrap_width, line_clamp, None)
-    }
-
     /// Single-style fast path for plain text elements, collecting cache keys for zero-replay reuse.
     pub(crate) fn shape_text_with_style_collecting_keys(
         &self,
@@ -520,17 +469,6 @@ impl WindowTextSystem {
             }
             decoration_runs
         }))
-    }
-
-    /// Lays out one line at `font_size`, styled by `runs` (prefer `shape_line`, which can be painted).
-    pub fn layout_line(
-        &self,
-        text: &str,
-        font_size: Pixels,
-        runs: &[TextRun],
-        force_width: Option<Pixels>,
-    ) -> Arc<LineLayout> {
-        self.layout_line_with(text, || SharedString::new(text), font_size, runs, force_width)
     }
 
     fn layout_line_with(

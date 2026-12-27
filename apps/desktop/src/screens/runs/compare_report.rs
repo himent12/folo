@@ -17,8 +17,10 @@ struct Report {
     winners: Vec<bool>,
 }
 
-fn metric(value: Option<f32>) -> String {
-    value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_default()
+crate::impl_fns! {
+    fn metric(value: Option<f32>) -> String => value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_default();
+    // Brackets stay escaped, so parentheses in plain text and batch notes are safe.
+    fn report_cell(s: &str) -> String => escape_md_cell(s).replace(r"\(", "(").replace(r"\)", ")");
 }
 
 fn column_names(runs: &[Run]) -> Vec<String> {
@@ -41,19 +43,9 @@ fn column_names(runs: &[Run]) -> Vec<String> {
 }
 
 impl FoloApp {
-    pub(super) fn comparison_settings(&self, runs: &[Run]) -> Vec<HyperparamRow> {
-        hyperparam_rows_with_arch(
-            runs,
-            |r| self.store.run_dataset_name(r),
-            |w| self.model_name_or_id(w),
-            |r| self.store.run_arch(r),
-        )
-    }
-
-    pub(super) fn comparison_best_val(&self, run: &Run) -> Option<&ValMetrics> {
-        let best = run.best.as_ref()?;
-        let epochs = &self.ready_run_data(&run.id)?.metrics.epochs;
-        epochs.iter().find(|e| e.epoch == best.epoch).map(|e| &e.val)
+    crate::impl_fns! {
+        pub(super) fn comparison_settings(&self, runs: &[Run]) -> Vec<HyperparamRow> => hyperparam_rows_with_arch(runs, |r| self.store.run_dataset_name(r), |w| self.model_name_or_id(w), |r| self.store.run_arch(r));
+        pub(super) fn comparison_best_val(&self, run: &Run) -> Option<&ValMetrics> => { let best = run.best.as_ref()?; self.ready_run_data(&run.id)?.metrics.epochs.iter().find(|e| e.epoch == best.epoch).map(|e| &e.val) };
     }
 
     fn run_report(&self, runs: &[Run]) -> Report {
@@ -136,11 +128,6 @@ fn csv_row(out: &mut String, lead: [&str; 3], values: &[String]) {
         push_csv_safe_text(out, v);
     }
     out.push_str("\r\n");
-}
-
-fn report_cell(s: &str) -> String {
-    // Brackets stay escaped, so parentheses in plain text and batch notes are safe.
-    escape_md_cell(s).replace(r"\(", "(").replace(r"\)", ")")
 }
 
 fn md_row(out: &mut String, label: &str, values: &[String], highlight: &[bool]) {

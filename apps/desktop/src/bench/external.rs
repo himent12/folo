@@ -82,9 +82,14 @@ macro_rules! bail {
     };
 }
 
-fn strip_tail<'a>(s: &'a str, tails: &[&str]) -> &'a str {
-    let lower = s.to_ascii_lowercase();
-    tails.iter().find_map(|t| lower.ends_with(t).then(|| &s[..s.len() - t.len()])).unwrap_or(s)
+crate::impl_fns! {
+    fn strip_tail<'a>(s: &'a str, tails: &[&str]) -> &'a str => { let lower = s.to_ascii_lowercase(); tails.iter().find_map(|t| lower.ends_with(t).then(|| &s[..s.len() - t.len()])).unwrap_or(s) };
+    #[inline] fn canonical_bits(v: f32) -> u32 => if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    /// Conservative JSON byte estimate for one record (matches Studio's `recordBytes`).
+    pub fn record_bytes(p: &BenchPrediction) -> usize => 48 + p.image.len() + p.condition.as_ref().map_or(0, |c| c.len() + 16) + p.boxes.len() * 112;
+    /// Estimated JSON size for a slice of prediction records.
+    pub fn estimate_prediction_bytes(preds: &[BenchPrediction]) -> usize => preds.iter().map(record_bytes).sum::<usize>() + 32;
+    fn is_transient(e: &ApiError) -> bool => e.code == "server_unreachable" || e.status.is_some_and(|s| s >= 500);
 }
 
 /// Suggests a leaderboard name from a predictions file name (`yolo26n-predictions.json` -> `yolo26n`).
@@ -134,11 +139,6 @@ pub fn parse_predictions_text(text: &str) -> Result<ParsedExternal, String> {
     Ok(ParsedExternal { records, has_scores })
 }
 
-#[inline]
-fn canonical_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
-}
-
 fn boxes_digest(boxes: &[BenchDetection], scored: bool) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     let mut eat = |v: u64| {
@@ -155,16 +155,6 @@ fn boxes_digest(boxes: &[BenchDetection], scored: bool) -> u64 {
         }
     }
     h
-}
-
-/// Conservative JSON byte estimate for one record (matches Studio's `recordBytes`).
-pub fn record_bytes(p: &BenchPrediction) -> usize {
-    48 + p.image.len() + p.condition.as_ref().map_or(0, |c| c.len() + 16) + p.boxes.len() * 112
-}
-
-/// Estimated JSON size for a slice of prediction records.
-pub fn estimate_prediction_bytes(preds: &[BenchPrediction]) -> usize {
-    preds.iter().map(record_bytes).sum::<usize>() + 32
 }
 
 /// Splits `predictions` into pass-by-pass chunks capped at `max_bytes`.
@@ -388,10 +378,6 @@ pub fn check_predictions(
         predictions: Arc::new(out),
         checked_scored: scored,
     })
-}
-
-fn is_transient(e: &ApiError) -> bool {
-    e.code == "server_unreachable" || e.status.is_some_and(|s| s >= 500)
 }
 
 /// Uploads validated external predictions in one request or pass-by-pass parts.
@@ -735,34 +721,16 @@ mod tests {
     }
 
     impl Backend for CancelDuringFinishBackend {
-        delegate_backend_core!();
-        fn health(&self) -> ApiResult<Health> {
-            self.inner.health()
-        }
-        fn system(&self) -> ApiResult<SystemResponse> {
-            self.inner.system()
-        }
-        fn export_model(&self, id: &str, fmt: &str) -> ApiResult<ExportResult> {
-            self.inner.export_model(id, fmt)
-        }
-        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> {
-            self.inner.start_bench_entry(id, req)
-        }
-        fn send_bench_predictions(
-            &self,
-            id: &str,
-            entry_id: &str,
-            req: &BenchPredictions,
-        ) -> ApiResult<BenchEntry> {
-            self.inner.send_bench_predictions(id, entry_id, req)
+        delegate_backend_core!(@health @system @export);
+        crate::impl_fns! {
+            fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> => self.inner.start_bench_entry(id, req);
+            fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> ApiResult<BenchEntry> => self.inner.send_bench_predictions(id, entry_id, req);
+            fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> => self.inner.stop_bench_entry(id, entry_id);
         }
         fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
             let done = self.inner.finish_bench_entry(id, entry_id)?;
             self.cancel.store(true, Ordering::Relaxed);
             Ok(done)
-        }
-        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
-            self.inner.stop_bench_entry(id, entry_id)
         }
         fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> {
             if self.delete_calls.fetch_add(1, Ordering::Relaxed) == 0 {

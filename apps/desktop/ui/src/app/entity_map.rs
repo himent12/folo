@@ -145,23 +145,13 @@ pub struct AnyEntity {
 }
 
 impl AnyEntity {
-    /// The entity id.
-    pub fn entity_id(&self) -> EntityId {
-        self.entity_id
-    }
-
-    /// The state's type id.
-    pub fn entity_type(&self) -> TypeId {
-        self.entity_type
-    }
-
-    /// A weak handle to the same entity.
-    pub fn downgrade(&self) -> AnyWeakEntity {
-        AnyWeakEntity {
-            entity_id: self.entity_id,
-            entity_type: self.entity_type,
-            entity_ref_counts: self.entity_map.clone(),
-        }
+    crate::impl_fns! {
+        /// The entity id.
+        pub fn entity_id(&self) -> EntityId => self.entity_id;
+        /// The state's type id.
+        pub fn entity_type(&self) -> TypeId => self.entity_type;
+        /// A weak handle to the same entity.
+        pub fn downgrade(&self) -> AnyWeakEntity => AnyWeakEntity { entity_id: self.entity_id, entity_type: self.entity_type, entity_ref_counts: self.entity_map.clone() };
     }
 
     /// The typed handle, if the state is a `T`.
@@ -211,38 +201,19 @@ pub struct Entity<T> {
 }
 
 impl<T: 'static> Entity<T> {
-    /// The entity id.
-    pub fn entity_id(&self) -> EntityId {
-        self.any_entity.entity_id
-    }
-
-    /// A weak handle.
-    pub fn downgrade(&self) -> WeakEntity<T> {
-        WeakEntity { any_entity: self.any_entity.downgrade(), entity_type: PhantomData }
-    }
-
-    /// Erases the type.
-    pub fn into_any(self) -> AnyEntity {
-        self.any_entity
-    }
-
-    /// Reads the state.
-    pub fn read<'a>(&self, cx: &'a App) -> &'a T {
-        cx.entities.read(self)
-    }
-
-    /// Reads the state through a closure.
-    pub fn read_with<R, C: AppContext>(&self, cx: &C, f: impl FnOnce(&T, &App) -> R) -> C::Result<R> {
-        cx.read_entity(self, f)
-    }
-
-    /// Updates the state (leased out of the map for the call).
-    pub fn update<R, C: AppContext>(
-        &self,
-        cx: &mut C,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> C::Result<R> {
-        cx.update_entity(self, update)
+    crate::impl_fns! {
+        /// The entity id.
+        pub fn entity_id(&self) -> EntityId => self.any_entity.entity_id;
+        /// A weak handle.
+        pub fn downgrade(&self) -> WeakEntity<T> => WeakEntity { any_entity: self.any_entity.downgrade(), entity_type: PhantomData };
+        /// Erases the type.
+        pub fn into_any(self) -> AnyEntity => self.any_entity;
+        /// Reads the state.
+        pub fn read<'a>(&self, cx: &'a App) -> &'a T => cx.entities.read(self);
+        /// Reads the state through a closure.
+        pub fn read_with<R, C: AppContext>(&self, cx: &C, f: impl FnOnce(&T, &App) -> R) -> C::Result<R> => cx.read_entity(self, f);
+        /// Updates the state (leased out of the map for the call).
+        pub fn update<R, C: AppContext>(&self, cx: &mut C, update: impl FnOnce(&mut T, &mut Context<T>) -> R) -> C::Result<R> => cx.update_entity(self, update);
     }
 }
 
@@ -326,14 +297,11 @@ pub struct WeakEntity<T> {
 }
 
 impl<T: 'static> WeakEntity<T> {
-    /// The entity id.
-    pub fn entity_id(&self) -> EntityId {
-        self.any_entity.entity_id
-    }
-
-    /// A strong handle, if the entity is still alive.
-    pub fn upgrade(&self) -> Option<Entity<T>> {
-        self.any_entity.upgrade().map(|any_entity| Entity { any_entity, entity_type: PhantomData })
+    crate::impl_fns! {
+        /// The entity id.
+        pub fn entity_id(&self) -> EntityId => self.any_entity.entity_id;
+        /// A strong handle, if the entity is still alive.
+        pub fn upgrade(&self) -> Option<Entity<T>> => self.any_entity.upgrade().map(|any_entity| Entity { any_entity, entity_type: PhantomData });
     }
 
     /// Updates the entity if it is alive; `Err` when released (or when the app is gone).
