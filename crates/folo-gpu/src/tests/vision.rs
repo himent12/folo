@@ -1,13 +1,13 @@
 //! Vision pre-processing and packed `u8` upload/normalize kernel tests against CPU references.
 
 use super::{
-    Rng, close, f16_dtypes, f32_v, gpu, on_dev, private_gpu, read_dtype, read_pod, register_private_dev,
-    trace_names, trace_with, upload_dtype, upload_pod,
+    Rng, alloc_private_dev, alloc_private_no_f16_dev, close, f16_dtypes, f32_v, gpu, on_dev, private_gpu,
+    read_dtype, read_pod, register_private_dev, trace_names, trace_with, upload_dtype, upload_pod,
 };
 use crate::kernels::strided::{self, Elem};
 use crate::kernels::vision::{
-    LetterboxDesc, letterbox_rgb8, rgb8_hwc_to_chw_norm, u8_to_float_scale, upload_rgb8_hwc_to_chw_norm,
-    upload_u8_scaled,
+    LetterboxDesc, letterbox_rgb8, rgb8_hwc_to_chw_affine, rgb8_hwc_to_chw_norm, u8_to_float_scale,
+    upload_rgb8_hwc_to_chw_norm, upload_u8_scaled,
 };
 use crate::{DType, GpuContext as Ctx};
 use wgpu::Buffer as Buf;
@@ -54,14 +54,67 @@ fn cpu_scale(bytes: &[u8], scale: f32, dt: DType) -> Vec<f32> {
 }
 
 fn cpu_hwc_to_chw(rgb: &[u8], (batch, h, w): (usize, usize, usize), scale: f32, dt: DType) -> Vec<f32> {
+    cpu_hwc_to_chw_affine(rgb, (batch, h, w), scale, 0.0, dt)
+}
+
+fn cpu_hwc_to_chw_affine(
+    rgb: &[u8],
+    (batch, h, w): (usize, usize, usize),
+    scale: f32,
+    bias: f32,
+    dt: DType,
+) -> Vec<f32> {
     let (hw, mut out) = (h * w, vec![0.0f32; batch * 3 * h * w]);
     for b in 0..batch {
         for p in 0..hw {
             let s = (b * hw + p) * 3;
-            (0..3).for_each(|c| out[b * 3 * hw + c * hw + p] = round_dt(rgb[s + c] as f32 * scale, dt));
+            (0..3)
+                .for_each(|c| out[b * 3 * hw + c * hw + p] = round_dt(rgb[s + c] as f32 * scale + bias, dt));
         }
     }
     out
+}
+
+fn cpu_hwc_to_chw_affine_fma(
+    rgb: &[u8],
+    (batch, h, w): (usize, usize, usize),
+    scale: f32,
+    bias: f32,
+) -> Vec<f32> {
+    let (hw, mut out) = (h * w, vec![0.0f32; batch * 3 * h * w]);
+    for b in 0..batch {
+        for p in 0..hw {
+            let s = (b * hw + p) * 3;
+            (0..3).for_each(|c| out[b * 3 * hw + c * hw + p] = (rgb[s + c] as f32).mul_add(scale, bias));
+        }
+    }
+    out
+}
+
+#[track_caller]
+fn assert_affine_parity(
+    got: &[f32],
+    rgb: &[u8],
+    shape: (usize, usize, usize),
+    scale: f32,
+    bias: f32,
+    dt: DType,
+) {
+    let want = cpu_hwc_to_chw_affine(rgb, shape, scale, bias, dt);
+    if bias == 0.0 || dt == DType::F16 {
+        return assert_vision_parity(got, &want, dt);
+    }
+    let want_fma = cpu_hwc_to_chw_affine_fma(rgb, shape, scale, bias);
+    assert_eq!(got.len(), want.len());
+    for (i, ((&g, &w), &wf)) in got.iter().zip(&want).zip(&want_fma).enumerate() {
+        assert!(
+            g == w || g == wf,
+            "[{i}]: got {g} (0x{:08x}) vs non-FMA {w} (0x{:08x}) / FMA {wf} (0x{:08x})",
+            g.to_bits(),
+            w.to_bits(),
+            wf.to_bits(),
+        );
+    }
 }
 
 /// Independent exact-integer CPU reference for `letterbox_rgb8` (shared with `tests/runtime.rs`).
@@ -355,4 +408,135 @@ fn letterbox_rgb8_identity_batch_uses_single_rgb8_hwc_to_chw_dispatch() {
     assert_eq!(names, vec!["letterbox"; batch]);
     let want_u = cpu_hwc_to_chw(&raw[1..1 + batch * per], (batch, h, w), scale, DType::F32);
     close(&out_u.unwrap().to_vec::<f32>().unwrap(), &want_u, 0.0, 0.0);
+}
+
+#[test]
+fn rgb8_hwc_to_chw_affine_parity_vec4_scalar_and_slack_safety() {
+    let (ctx, mut rng) = (gpu!(), Rng::new(0xaff1_0e25_5001));
+    let cases = [
+        (1, 4, 4, 0, 0),   // VEC4 = true, batch = 1
+        (3, 8, 6, 4, 8),   // VEC4 = true, batch > 1, 4-aligned non-zero offsets
+        (2, 16, 17, 0, 0), // VEC4 = true (hw = 272 % 4 == 0), batch > 1
+        (1, 1, 1, 0, 0),   // VEC4 = false (odd hw = 1)
+        (2, 5, 7, 0, 0),   // VEC4 = false (odd hw = 35), batch > 1
+        (2, 3, 5, 1, 3),   // VEC4 = false (odd hw + unaligned offsets)
+        (2, 4, 4, 2, 0),   // VEC4 = false (aligned hw + unaligned src_offset)
+        (2, 4, 4, 3, 1),   // VEC4 = false (aligned hw + unaligned src & out offsets)
+        (0, 4, 4, 0, 0),   // empty batch
+    ];
+    let params = [(2.0 / 255.0, -1.0), (1.0 / 255.0, 0.0), (1.0 / 128.0, 0.25)];
+    for &dt in f16_dtypes(&ctx) {
+        let sv = round_dt(-13.75, dt);
+        for &(scale, bias) in &params {
+            for (b, h, w, so, oo) in cases {
+                let total = b * h * w * 3;
+                let mut src: Vec<u8> = (0..so + total + 5).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+                for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
+                    if k < total {
+                        src[so + k] = edge;
+                    }
+                }
+                let sb = ctx.upload(&src).unwrap();
+                let tot = oo + total + 6;
+                let out = upload_dtype(&ctx, &vec![sv; tot], dt);
+                rgb8_hwc_to_chw_affine(&ctx, sb.raw(), out.raw(), b, h, w, so, oo, scale, bias, dt).unwrap();
+                let got = read_dtype(&ctx, out.raw(), tot, dt);
+                if total > 0 {
+                    assert_affine_parity(
+                        &got[oo..oo + total],
+                        &src[so..so + total],
+                        (b, h, w),
+                        scale,
+                        bias,
+                        dt,
+                    );
+                }
+                assert!(got[..oo].iter().all(|&v| v == sv) && got[oo + total..].iter().all(|&v| v == sv));
+            }
+        }
+    }
+    assert!(ctx.kernels_without_registry().is_empty());
+}
+
+#[test]
+fn rgb8_hwc_to_chw_affine_batch_single_dispatch_and_parity() {
+    use folo_core::{DType as CDType, Tensor};
+    let Some((ctx, d)) = alloc_private_dev() else { return };
+    let (scale, bias) = (2.0 / 255.0, -1.0);
+    for (batch, h, w) in [(3usize, 8usize, 8usize), (2, 5, 7)] {
+        let per = h * w * 3;
+        let mut raw: Vec<u8> = (0..batch * per + 8).map(|i| ((i * 59 + 11) % 256) as u8).collect();
+        for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
+            if 4 + k < raw.len() {
+                raw[4 + k] = edge;
+            }
+        }
+        let packed = on_dev(Tensor::from_vec(raw.clone(), [raw.len()]).unwrap(), d);
+        let slice = |s| -> Vec<Tensor> {
+            (0..batch)
+                .map(|i| packed.narrow(0, s + i * per, per).unwrap().reshape([h, w, 3]).unwrap())
+                .collect()
+        };
+        let (aligned, unaligned) = (slice(4), slice(1));
+        let (arefs, urefs): (Vec<&Tensor>, Vec<&Tensor>) =
+            (aligned.iter().collect(), unaligned.iter().collect());
+        for &gdt in f16_dtypes(&ctx) {
+            let dt = if gdt == DType::F16 { CDType::F16 } else { CDType::F32 };
+            let (out, names) = trace_with(&ctx, || {
+                crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &arefs, h, w, scale, bias, dt).unwrap()
+            });
+            assert_eq!(names, ["rgb8_hwc_to_chw_norm"]);
+            let out = out.expect("aligned batch should qualify");
+            assert_eq!((out.dims(), out.dtype()), (&[batch, 3, h, w][..], dt));
+            assert_affine_parity(&f32_v(&out), &raw[4..4 + batch * per], (batch, h, w), scale, bias, gdt);
+
+            let (zero_bias, znames) = trace_with(&ctx, || {
+                crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &arefs, h, w, 1.0 / 255.0, 0.0, dt).unwrap()
+            });
+            let norm_out =
+                crate::rgb8_hwc_to_chw_norm_batch(&ctx, d, &arefs, h, w, 1.0 / 255.0, dt).unwrap().unwrap();
+            assert_eq!(znames, ["rgb8_hwc_to_chw_norm"]);
+            assert_eq!(f32_v(&zero_bias.unwrap()), f32_v(&norm_out));
+        }
+        assert!(
+            crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &urefs, h, w, scale, bias, CDType::F32)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        crate::rgb8_hwc_to_chw_affine_batch(&ctx, d, &[], 4, 4, scale, bias, CDType::F32).unwrap().is_none()
+    );
+    if let Some((ctx_no_f16, d_no_f16)) = alloc_private_no_f16_dev() {
+        let img = on_dev(Tensor::from_vec(vec![0u8; 4 * 4 * 3], [4, 4, 3]).unwrap(), d_no_f16);
+        assert!(
+            crate::rgb8_hwc_to_chw_affine_batch(
+                &ctx_no_f16,
+                d_no_f16,
+                &[&img],
+                4,
+                4,
+                scale,
+                bias,
+                CDType::F16
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            crate::rgb8_hwc_to_chw_affine_batch(
+                &ctx_no_f16,
+                d_no_f16,
+                &[&img],
+                4,
+                4,
+                scale,
+                bias,
+                CDType::F32
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+    assert!(ctx.kernels_without_registry().is_empty());
 }
