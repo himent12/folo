@@ -2,11 +2,8 @@
 
 use smallvec::SmallVec;
 
-use super::{check_norm_args, empty_or_unused_norm_grads, wrap_norm_grads};
-use crate::ops::{
-    cast_dtype, check_bwd_grad_f16, check_f16_or_same, opt_unsupported_f16, push_opt, to_f32_detached,
-    with_views_dyn,
-};
+use super::{Modulation, check_norm_args, empty_or_unused_norm_grads, modulated_norm};
+use crate::ops::{cast_dtype, check_f16_or_same, to_f32_detached};
 use crate::shape::DimVec;
 use crate::{DType, Error, Result, Shape, Tensor};
 
@@ -25,7 +22,7 @@ fn check_adaln_arg(x: &Tensor, param: &Tensor, op: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn adaln_broadcast_shape(x_dims: &[usize]) -> Shape {
+pub(super) fn adaln_broadcast_shape(x_dims: &[usize]) -> Shape {
     let mut dims = DimVec::from_elem(1, x_dims.len());
     dims[0] = x_dims[0];
     dims[x_dims.len() - 1] = x_dims[x_dims.len() - 1];
@@ -65,138 +62,8 @@ impl Tensor {
         {
             return Ok(y);
         }
-        let b = self.backend()?;
-        let mut ts: SmallVec<[&Tensor; 5]> = smallvec::smallvec![self];
-        let (wi, bi, sci, shi) = (
-            push_opt(&mut ts, weight),
-            push_opt(&mut ts, bias),
-            push_opt(&mut ts, scale),
-            push_opt(&mut ts, shift),
-        );
-        let fused = opt_unsupported_f16(
-            self.dtype() == DType::F16,
-            with_views_dyn(&ts, |v| {
-                b.layer_norm_adaln(
-                    v[0],
-                    wi.map(|i| v[i]),
-                    bi.map(|i| v[i]),
-                    sci.map(|i| v[i]),
-                    shi.map(|i| v[i]),
-                    eps,
-                )
-            }),
-        )?;
-        let Some((ys, ss)) = fused else {
-            return layer_norm_adaln_composite(self, weight, bias, scale, shift, eps);
-        };
-        let out = Tensor::wrap(ys, self.shape().clone(), op)?;
-        if !Tensor::needs_track(&ts) {
-            return Ok(out);
-        }
-        let stats = Tensor::wrap(ss, Shape::new(&[outer, 2]), op)?;
-        let saved: SmallVec<[_; 1]> = smallvec::smallvec![stats.saved_cell()];
-        let (x_inp, x) = (self.clone(), self.detach());
-        let (w_inp, b_inp, sc_inp, sh_inp) = (weight.cloned(), bias.cloned(), scale.cloned(), shift.cloned());
-        Ok(out.track_saved_cells(op, &ts, saved, move |g| {
-            let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
-            let need = [
-                x_inp.requires_grad(),
-                w_inp.as_ref().is_some_and(Tensor::requires_grad),
-                b_inp.as_ref().is_some_and(Tensor::requires_grad),
-                sc_inp.as_ref().is_some_and(Tensor::requires_grad),
-                sh_inp.as_ref().is_some_and(Tensor::requires_grad),
-            ];
-            let res = if f32_on_f16 {
-                None
-            } else {
-                let b = x.backend()?;
-                let mut bts: SmallVec<[&Tensor; 7]> = smallvec::smallvec![&x, g, &stats];
-                let (wi, bi, sci, shi) = (
-                    push_opt(&mut bts, w_inp.as_ref()),
-                    push_opt(&mut bts, b_inp.as_ref()),
-                    push_opt(&mut bts, sc_inp.as_ref()),
-                    push_opt(&mut bts, sh_inp.as_ref()),
-                );
-                opt_unsupported_f16(
-                    x.dtype() == DType::F16,
-                    with_views_dyn(&bts, |v| {
-                        b.layer_norm_adaln_backward(
-                            v[0],
-                            v[1],
-                            wi.map(|i| v[i]),
-                            bi.map(|i| v[i]),
-                            sci.map(|i| v[i]),
-                            shi.map(|i| v[i]),
-                            v[2],
-                            need,
-                        )
-                    }),
-                )?
-            };
-            let Some([dxs, dws, dbs, dscs, dshs]) = res else {
-                return layer_norm_adaln_backward_composite(
-                    &x,
-                    g,
-                    w_inp.as_ref(),
-                    b_inp.as_ref(),
-                    sc_inp.as_ref(),
-                    sh_inp.as_ref(),
-                    &stats,
-                    need,
-                );
-            };
-            wrap_norm_grads(
-                dxs,
-                x.shape(),
-                [
-                    (w_inp.as_ref(), dws),
-                    (b_inp.as_ref(), dbs),
-                    (sc_inp.as_ref(), dscs),
-                    (sh_inp.as_ref(), dshs),
-                ],
-                op,
-            )
-        }))
+        modulated_norm(self, [weight, bias, scale, shift], eps, Modulation::AdaLn { outer }, op)
     }
-}
-
-fn layer_norm_adaln_composite(
-    x: &Tensor,
-    weight: Option<&Tensor>,
-    bias: Option<&Tensor>,
-    scale: Option<&Tensor>,
-    shift: Option<&Tensor>,
-    eps: f32,
-) -> Result<Tensor> {
-    if x.dtype() == DType::F16 {
-        let (x32, w32, b32, sc32, sh32) = (
-            x.to_dtype(DType::F32)?,
-            weight.map(|t| t.to_dtype(DType::F32)).transpose()?,
-            bias.map(|t| t.to_dtype(DType::F32)).transpose()?,
-            scale.map(|t| t.to_dtype(DType::F32)).transpose()?,
-            shift.map(|t| t.to_dtype(DType::F32)).transpose()?,
-        );
-        return layer_norm_adaln_composite(
-            &x32,
-            w32.as_ref(),
-            b32.as_ref(),
-            sc32.as_ref(),
-            sh32.as_ref(),
-            eps,
-        )?
-        .to_dtype(DType::F16);
-    }
-    let bcast = adaln_broadcast_shape(x.dims());
-    let mut y = x.layer_norm(weight, bias, eps)?;
-    if let Some(sc) = scale {
-        let s = if sc.shape() == &bcast { sc.clone() } else { sc.reshape(&bcast)? };
-        y = y.mul(&s.add_scalar(1.0)?)?;
-    }
-    if let Some(sh) = shift {
-        let t = if sh.shape() == &bcast { sh.clone() } else { sh.reshape(&bcast)? };
-        y = y.add(&t)?;
-    }
-    Ok(y)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,32 +149,14 @@ pub(super) fn layer_norm_adaln_backward_composite(
             })
             .transpose()?;
         let outer_dims: DimVec = (0..x.rank() - 1).collect();
-        let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![dx];
-        if let Some(wt) = w {
-            out.push(
-                need_w
-                    .then(|| {
-                        cast_dtype(
-                            du.as_ref().unwrap().mul(xh.as_ref().unwrap())?.sum(&outer_dims, false)?,
-                            wt.dtype(),
-                        )
-                    })
-                    .transpose()?,
-            );
-        }
-        if let Some(bt) = b {
-            out.push(
-                need_b
-                    .then(|| cast_dtype(du.as_ref().unwrap().sum(&outer_dims, false)?, bt.dtype()))
-                    .transpose()?,
-            );
-        }
-        if scale.is_some() {
-            out.push(dsc);
-        }
-        if shift.is_some() {
-            out.push(dsh);
-        }
-        Ok(out)
+        super::modulated_grads(
+            dx,
+            du.as_ref(),
+            xh.as_ref(),
+            [w, b, scale, shift],
+            need,
+            [dsc, dsh],
+            &outer_dims,
+        )
     })
 }
