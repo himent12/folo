@@ -79,6 +79,22 @@ impl SavedRope {
     }
 }
 
+#[inline(always)]
+fn rotate_2d_head(
+    src: &[f32],
+    out: &mut [f32],
+    q: usize,
+    (ch_row, sh_row, cw_row, sw_row): (&[f32], &[f32], &[f32], &[f32]),
+    sign: f32,
+) {
+    for j in 0..q {
+        let (a, b, c, s) = (src[j], src[q + j], ch_row[j], sh_row[j] * sign);
+        (out[j], out[q + j]) = (a * c - b * s, a * s + b * c);
+        let (a, b, c, s) = (src[2 * q + j], src[3 * q + j], cw_row[j], sw_row[j] * sign);
+        (out[2 * q + j], out[3 * q + j]) = (a * c - b * s, a * s + b * c);
+    }
+}
+
 fn rope2d_cpu_f32(
     x: &Tensor,
     cos_h: &Tensor,
@@ -87,60 +103,42 @@ fn rope2d_cpu_f32(
     sin_w: &Tensor,
     inverse: bool,
 ) -> Result<Tensor> {
-    let (b, heads, n, d) = x.dims4()?;
-    let ((h, q), (w, _), total) = (cos_h.dims2()?, cos_w.dims2()?, x.numel());
+    let ((b, heads, n, d), (h, q), (w, _), total) = (x.dims4()?, cos_h.dims2()?, cos_w.dims2()?, x.numel());
     if total == 0 {
         return Tensor::zeros_with(x.shape(), DType::F32, x.device());
     }
-    let (ch_t, sh_t, cw_t, sw_t) = crate::with_no_grad(|| {
-        Ok::<_, Error>((
+    let [ch_t, sh_t, cw_t, sw_t] = crate::with_no_grad(|| {
+        Ok::<_, Error>([
             to_f32_detached(cos_h)?,
             to_f32_detached(sin_h)?,
             to_f32_detached(cos_w)?,
             to_f32_detached(sin_w)?,
-        ))
+        ])
     })?;
     let sign = if inverse { -1.0f32 } else { 1.0f32 };
-    let out =
-        with_views_of([x, &ch_t, &sh_t, &cw_t, &sw_t], |[xv, chv, shv, cwv, swv]| -> Result<Vec<f32>> {
-            let xs = crate::cpu::contiguous_f32(&xv, "rope2d")?;
-            let ch = crate::cpu::contiguous_f32(&chv, "rope2d")?;
-            let sh = crate::cpu::contiguous_f32(&shv, "rope2d")?;
-            let cw = crate::cpu::contiguous_f32(&cwv, "rope2d")?;
-            let sw = crate::cpu::contiguous_f32(&swv, "rope2d")?;
-            let mut dst = crate::cpu::alloc_uninit(total);
-            let plane = n * d;
-            let run_plane = |p_idx: usize, out_plane: &mut [f32]| {
-                let src_plane = &xs[p_idx * plane..(p_idx + 1) * plane];
-                for yi in 0..h {
-                    let (ch_row, sh_row) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
-                    for xi in 0..w {
-                        let (cw_row, sw_row) = (&cw[xi * q..(xi + 1) * q], &sw[xi * q..(xi + 1) * q]);
-                        let off = (yi * w + xi) * d;
-                        let (src, out) = (&src_plane[off..off + d], &mut out_plane[off..off + d]);
-                        let (s0, s1, s2, s3) =
-                            (&src[..q], &src[q..2 * q], &src[2 * q..3 * q], &src[3 * q..4 * q]);
-                        let (y01, y23) = out.split_at_mut(2 * q);
-                        let ((o0, o1), (o2, o3)) = (y01.split_at_mut(q), y23.split_at_mut(q));
-                        for j in 0..q {
-                            let (a, b_v, c, s) = (s0[j], s1[j], ch_row[j], sh_row[j] * sign);
-                            (o0[j], o1[j]) = (a * c - b_v * s, a * s + b_v * c);
-                            let (a, b_v, c, s) = (s2[j], s3[j], cw_row[j], sw_row[j] * sign);
-                            (o2[j], o3[j]) = (a * c - b_v * s, a * s + b_v * c);
-                        }
-                    }
-                }
-            };
-            let bh = b * heads;
-            if total >= crate::cpu::PAR_MIN && bh > 1 {
-                crate::cpu::par_chunks(&mut dst, plane, &run_plane);
-            } else {
-                for p_idx in 0..bh {
-                    run_plane(p_idx, &mut dst[p_idx * plane..(p_idx + 1) * plane]);
+    let out = with_views_of([x, &ch_t, &sh_t, &cw_t, &sw_t], |vs| -> Result<Vec<f32>> {
+        let [xs, ch, sh, cw, sw] = [0, 1, 2, 3, 4].map(|i| crate::cpu::contiguous_f32(&vs[i], "rope2d"));
+        let (xs, ch, sh, cw, sw) = (xs?, ch?, sh?, cw?, sw?);
+        let (mut dst, plane) = (crate::cpu::alloc_uninit(total), n * d);
+        let run_plane = |p_idx: usize, out_plane: &mut [f32]| {
+            let src_plane = &xs[p_idx * plane..(p_idx + 1) * plane];
+            for yi in 0..h {
+                let (ch_row, sh_row) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
+                for xi in 0..w {
+                    let off = (yi * w + xi) * d;
+                    rotate_2d_head(
+                        &src_plane[off..off + d],
+                        &mut out_plane[off..off + d],
+                        q,
+                        (ch_row, sh_row, &cw[xi * q..(xi + 1) * q], &sw[xi * q..(xi + 1) * q]),
+                        sign,
+                    );
                 }
             }
-            Ok(dst)
-        })?;
+        };
+        crate::cpu::run_par_chunks(&mut dst, plane, total >= crate::cpu::PAR_MIN && b * heads > 1, run_plane);
+        Ok(dst)
+    })?;
     Tensor::from_storage(Storage::Cpu(CpuStorage::F32(out)), x.shape().clone())
 }
 
@@ -158,18 +156,15 @@ fn rope2d_composite(
     }
     crate::with_no_grad(|| {
         let x5 = to_f32_detached(x)?.reshape([b, heads, h, w, d])?;
-        let ch = to_f32_detached(cos_h)?.reshape([1, 1, h, 1, q])?;
-        let sh_r = to_f32_detached(sin_h)?.reshape([1, 1, h, 1, q])?;
-        let sh = if inverse { sh_r.neg()? } else { sh_r };
-        let (xy1, xy2) = (x5.narrow(4, 0, q)?, x5.narrow(4, q, q)?);
-        let (ry1, ry2) = (xy1.mul(&ch)?.sub(&xy2.mul(&sh)?)?, xy1.mul(&sh)?.add(&xy2.mul(&ch)?)?);
-        let cw = to_f32_detached(cos_w)?.reshape([1, 1, 1, w, q])?;
-        let sw_r = to_f32_detached(sin_w)?.reshape([1, 1, 1, w, q])?;
-        let sw = if inverse { sw_r.neg()? } else { sw_r };
-        let (xx1, xx2) = (x5.narrow(4, 2 * q, q)?, x5.narrow(4, 3 * q, q)?);
-        let (rx1, rx2) = (xx1.mul(&cw)?.sub(&xx2.mul(&sw)?)?, xx1.mul(&sw)?.add(&xx2.mul(&cw)?)?);
-        let y = Tensor::cat(&[ry1, ry2, rx1, rx2], 4)?.reshape([b, heads, n, d])?;
-        cast_dtype(y, dt)
+        let rot = |base: usize, c: &Tensor, s: &Tensor, sh: [usize; 5]| -> Result<(Tensor, Tensor)> {
+            let (c, s_r) = (to_f32_detached(c)?.reshape(sh)?, to_f32_detached(s)?.reshape(sh)?);
+            let s = if inverse { s_r.neg()? } else { s_r };
+            let (x0, x1) = (x5.narrow(4, base, q)?, x5.narrow(4, base + q, q)?);
+            Ok((x0.mul(&c)?.sub(&x1.mul(&s)?)?, x0.mul(&s)?.add(&x1.mul(&c)?)?))
+        };
+        let (ry1, ry2) = rot(0, cos_h, sin_h, [1, 1, h, 1, q])?;
+        let (rx1, rx2) = rot(2 * q, cos_w, sin_w, [1, 1, 1, w, q])?;
+        cast_dtype(Tensor::cat(&[ry1, ry2, rx1, rx2], 4)?.reshape([b, heads, n, d])?, dt)
     })
 }
 
@@ -307,66 +302,68 @@ fn rms_rstd_cpu(xs: &[f32], eps: f32) -> (f32, f32, f32) {
     (1.0 / (ms + eps).sqrt(), 0.0, 0.0)
 }
 
+fn cast_opt4(mut raw: [Option<Tensor>; 4], dts: [DType; 4]) -> Result<[Option<Tensor>; 4]> {
+    for i in 0..4 {
+        if let Some(t) = raw[i].take() {
+            raw[i] = Some(cast_dtype(t, dts[i])?);
+        }
+    }
+    Ok(raw)
+}
+
 fn qkv_cpu_f32(
     qkv: &Tensor,
     c: &QkvCfg<'_>,
     save_rstd: bool,
 ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
     let (b, n, h, hd, d, m) = (c.b, c.n, c.h, c.hd, c.h * c.hd, c.b * c.h * c.n);
-    let snapshot = |x: &Tensor| {
-        let [values] = crate::cpu::snapshots_f32([x], "qkv_qk_norm_rope2d")?;
-        Ok::<_, Error>(values)
-    };
-    let vec_of =
-        |t: Option<&Tensor>| t.map(|x| crate::with_no_grad(|| snapshot(&to_f32_detached(x)?))).transpose();
-    let (wq, wk) = (vec_of(c.w_q)?, vec_of(c.w_k)?);
-    let rtabs = match c.rope2d {
-        Some((ch, sh, cw, sw, _, gw)) => Some((
-            vec_of(Some(ch))?.unwrap(),
-            vec_of(Some(sh))?.unwrap(),
-            vec_of(Some(cw))?.unwrap(),
-            vec_of(Some(sw))?.unwrap(),
-            gw,
-        )),
-        None => None,
-    };
-    let total = m * hd;
+    let snap_f32 = |x: &Tensor| crate::with_no_grad(|| crate::cpu::snapshot_f32(&to_f32_detached(x)?));
+    let (wq, wk) = (c.w_q.map(snap_f32).transpose()?, c.w_k.map(snap_f32).transpose()?);
+    let rtabs = c
+        .rope2d
+        .map(|(ch, sh, cw, sw, _, gw)| {
+            Ok::<_, Error>((snap_f32(ch)?, snap_f32(sh)?, snap_f32(cw)?, snap_f32(sw)?, gw))
+        })
+        .transpose()?;
+    let (total, q_dim, xs) = (m * hd, hd / 4, crate::cpu::snapshot_f32(qkv)?);
     let (mut qo, mut ko, mut vo) =
         (crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total));
     let mut rstd = if c.qk_norm && save_rstd { crate::cpu::alloc_uninit(2 * m) } else { Vec::new() };
-    let q_dim = hd / 4;
-    let xs = snapshot(qkv)?;
     // Write complete BHND rows. Each one reads one head of one
     // packed token and owns the paired Q, K and V destinations.
     let project = |idx: usize, qd: &mut [f32], kd: &mut [f32], vd: &mut [f32]| {
         let (bi, hi, ni) = (idx / (h * n), idx / n % h, idx % n);
         let row = (bi * n + ni) * (3 * d);
-        let (yi, xi) = rtabs.as_ref().map_or((0, 0), |t| (ni / t.4, ni % t.4));
-        let qs = &xs[row + hi * hd..row + (hi + 1) * hd];
-        let ks = &xs[row + d + hi * hd..row + d + (hi + 1) * hd];
+        let (qs, ks) =
+            (&xs[row + hi * hd..row + (hi + 1) * hd], &xs[row + d + hi * hd..row + d + (hi + 1) * hd]);
         vd.copy_from_slice(&xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd]);
-        let mut stats = (0., 0.);
-        if c.qk_norm {
+        let stats = if c.qk_norm {
             let ((rq, siq, iq), (rk, sik, ik)) = (rms_rstd_cpu(qs, c.eps_q), rms_rstd_cpu(ks, c.eps_k));
-            stats = (rq, rk);
             for j in 0..hd {
                 let xhq = if siq == 0.0 { qs[j] * rq } else { (qs[j] * siq) * iq };
                 let xhk = if sik == 0.0 { ks[j] * rk } else { (ks[j] * sik) * ik };
-                qd[j] = wq.as_ref().map_or(xhq, |w| xhq * w[j]);
-                kd[j] = wk.as_ref().map_or(xhk, |w| xhk * w[j]);
+                (qd[j], kd[j]) =
+                    (wq.as_ref().map_or(xhq, |w| xhq * w[j]), wk.as_ref().map_or(xhk, |w| xhk * w[j]));
             }
+            (rq, rk)
         } else {
             qd.copy_from_slice(qs);
             kd.copy_from_slice(ks);
-        }
-        if let Some((ch, sh, cw, sw, _)) = &rtabs {
+            (0.0, 0.0)
+        };
+        if let Some((ch, sh, cw, sw, gw)) = &rtabs {
+            let (yi, xi) = (ni / gw, ni % gw);
+            let (ch_r, sh_r, cw_r, sw_r) = (
+                &ch[yi * q_dim..(yi + 1) * q_dim],
+                &sh[yi * q_dim..(yi + 1) * q_dim],
+                &cw[xi * q_dim..(xi + 1) * q_dim],
+                &sw[xi * q_dim..(xi + 1) * q_dim],
+            );
             for s_out in [qd, kd] {
                 for j in 0..q_dim {
-                    let (a, bv, cc, ss) =
-                        (s_out[j], s_out[q_dim + j], ch[yi * q_dim + j], sh[yi * q_dim + j]);
+                    let (a, bv, cc, ss) = (s_out[j], s_out[q_dim + j], ch_r[j], sh_r[j]);
                     (s_out[j], s_out[q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
-                    let (a, bv, cc, ss) =
-                        (s_out[2 * q_dim + j], s_out[3 * q_dim + j], cw[xi * q_dim + j], sw[xi * q_dim + j]);
+                    let (a, bv, cc, ss) = (s_out[2 * q_dim + j], s_out[3 * q_dim + j], cw_r[j], sw_r[j]);
                     (s_out[2 * q_dim + j], s_out[3 * q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
                 }
             }
@@ -410,9 +407,9 @@ fn qkv_composite(
     let (b, n, h, hd, d, dt) = (c.b, c.n, c.h, c.hd, c.h * c.hd, qkv.dtype());
     crate::with_no_grad(|| {
         let qkv32 = to_f32_detached(qkv)?;
-        let q0 = qkv32.narrow(2, 0, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?.contiguous()?;
-        let k0 = qkv32.narrow(2, d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?.contiguous()?;
-        let v0 = qkv32.narrow(2, 2 * d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?.contiguous()?;
+        let split =
+            |i: usize| qkv32.narrow(2, i * d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?.contiguous();
+        let (q0, k0, v0) = (split(0)?, split(1)?, split(2)?);
         let (mut q, mut k, rstd) = if c.qk_norm {
             let (wq, wk) = (c.w_q.map(to_f32_detached).transpose()?, c.w_k.map(to_f32_detached).transpose()?);
             let r = if save_rstd {
@@ -669,12 +666,7 @@ pub(super) fn qkv_rope2d_table_grads(
                 }
             }
         }
-        for i in 0..4 {
-            if let Some(t) = acc[i].take() {
-                acc[i] = Some(cast_dtype(t, dts[i])?);
-            }
-        }
-        Ok(acc)
+        cast_opt4(acc, dts)
     })
 }
 
@@ -718,21 +710,18 @@ impl Tensor {
                 if !any_tab {
                     return Ok(grads![dx, None, None, None, None]);
                 }
-                let tg = crate::with_no_grad(|| {
-                    let mut raw = rope2d_table_grads_one(
-                        saved_x.as_ref().unwrap(),
-                        g,
-                        (b, heads, h, w, d),
-                        [req[1], req[2], req[3], req[4]],
-                    )?;
-                    for i in 0..4 {
-                        if let Some(t) = raw[i].take() {
-                            raw[i] = Some(cast_dtype(t, dts[i + 1])?);
-                        }
-                    }
-                    Ok::<_, Error>(raw)
+                let [g1, g2, g3, g4] = crate::with_no_grad(|| {
+                    cast_opt4(
+                        rope2d_table_grads_one(
+                            saved_x.as_ref().unwrap(),
+                            g,
+                            (b, heads, h, w, d),
+                            [req[1], req[2], req[3], req[4]],
+                        )?,
+                        [dts[1], dts[2], dts[3], dts[4]],
+                    )
                 })?;
-                Ok(grads![dx, tg[0].clone(), tg[1].clone(), tg[2].clone(), tg[3].clone()])
+                Ok(grads![dx, g1, g2, g3, g4])
             }
         }))
     }
@@ -818,14 +807,16 @@ impl Tensor {
                         eps_k,
                         rope2d: None,
                     };
-                    let (dqkv, _, _) = qkv_qk_norm_rope2d_bwd_raw(
-                        &qkv_d,
-                        &c_v,
-                        [None, None, Some(g)],
-                        None,
-                        [true, false, false],
-                    )?;
-                    Ok(grads![dqkv])
+                    Ok(grads![
+                        qkv_qk_norm_rope2d_bwd_raw(
+                            &qkv_d,
+                            &c_v,
+                            [None, None, Some(g)],
+                            None,
+                            [true, false, false]
+                        )?
+                        .0
+                    ])
                 }
             })
         } else {
@@ -853,30 +844,19 @@ mod tests {
         for &(b, heads, h, w, d) in &[(2usize, 3usize, 2usize, 3usize, 4usize), (2, 2, 3, 2, 16)] {
             let x = Tensor::randn([b, heads, h * w, d], 0.0, 1.0, &mut rng);
             let (ch, sh, cw, sw) = make_tables(h, w, d / 4, &mut rng);
-            assert_close(
-                &x.rope2d(&ch, &sh, &cw, &sw)?,
-                &rope2d_composite(&x, &ch, &sh, &cw, &sw, false)?,
-                1e-6,
-                "rope2d",
-            );
-            grad_check(|xs| xs[0].rope2d(&ch, &sh, &cw, &sw), std::slice::from_ref(&x))?;
-            grad_check(
-                |xs| xs[0].rope2d(&xs[1], &xs[2], &xs[3], &xs[4]),
-                &[x.clone(), ch.clone(), sh.clone(), cw.clone(), sw.clone()],
-            )?;
-            let (ch16, sh16, cw16, sw16) = (
-                ch.to_dtype(DType::F16)?,
-                sh.to_dtype(DType::F16)?,
-                cw.to_dtype(DType::F16)?,
-                sw.to_dtype(DType::F16)?,
-            );
-            assert_close(
-                &x.rope2d(&ch16, &sh16, &cw16, &sw16)?,
-                &rope2d_composite(&x, &ch16, &sh16, &cw16, &sw16, false)?,
-                1e-6,
-                "rope2d_f16",
-            );
-            grad_check(|xs| xs[0].rope2d(&ch16, &sh16, &cw16, &sw16), &[x])?;
+            let f16 = [&ch, &sh, &cw, &sw].map(|t| t.to_dtype(DType::F16).unwrap());
+            for (tag, (ch, sh, cw, sw)) in
+                [("rope2d", (&ch, &sh, &cw, &sw)), ("rope2d_f16", (&f16[0], &f16[1], &f16[2], &f16[3]))]
+            {
+                assert_close(
+                    &x.rope2d(ch, sh, cw, sw)?,
+                    &rope2d_composite(&x, ch, sh, cw, sw, false)?,
+                    1e-6,
+                    tag,
+                );
+                grad_check(|xs| xs[0].rope2d(ch, sh, cw, sw), std::slice::from_ref(&x))?;
+            }
+            grad_check(|xs| xs[0].rope2d(&xs[1], &xs[2], &xs[3], &xs[4]), &[x, ch, sh, cw, sw])?;
         }
         let x_nc = Tensor::randn([2, 6, 3, 8], 0.0, 1.0, &mut rng).transpose(1, 2)?;
         let (ch_b, sh_b, cw_b, sw_b) = make_tables(5, 6, 2, &mut rng);

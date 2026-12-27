@@ -349,13 +349,13 @@ impl GroupEpi {
     }
 
     #[inline(always)]
-    pub(super) unsafe fn single<const HAS_RES: bool, const OUT_U8: bool>(
-        t: &SinglePartTask<'_>,
+    unsafe fn from_common<const HAS_RES: bool, const OUT_U8: bool>(
+        c: &TaskCommon<'_>,
         g: usize,
+        corr: [i32; MR],
+        scale: [f32; MR],
     ) -> Self {
-        let (c, ohw) = (&t.c, t.c.oh * t.c.ow);
-        let (corr, scale) =
-            (t.corr[4 * g..4 * g + 4].try_into().unwrap(), t.scale[4 * g..4 * g + 4].try_into().unwrap());
+        let ohw = c.oh * c.ow;
         // SAFETY: forwarded from caller.
         unsafe {
             Self::build::<HAS_RES, OUT_U8>(
@@ -369,21 +369,28 @@ impl GroupEpi {
     }
 
     #[inline(always)]
+    pub(super) unsafe fn single<const HAS_RES: bool, const OUT_U8: bool>(
+        t: &SinglePartTask<'_>,
+        g: usize,
+    ) -> Self {
+        // SAFETY: forwarded from caller.
+        unsafe {
+            Self::from_common::<HAS_RES, OUT_U8>(
+                &t.c,
+                g,
+                t.corr[4 * g..4 * g + 4].try_into().unwrap(),
+                t.scale[4 * g..4 * g + 4].try_into().unwrap(),
+            )
+        }
+    }
+
+    #[inline(always)]
     pub(super) unsafe fn multi<const HAS_RES: bool, const OUT_U8: bool>(
         c: &TaskCommon<'_>,
         g: usize,
     ) -> Self {
-        let ohw = c.oh * c.ow;
         // SAFETY: forwarded from caller.
-        unsafe {
-            Self::build::<HAS_RES, OUT_U8>(
-                g,
-                ([0; MR], [0.0; MR], c.bias),
-                (c.group_out, c.group_res),
-                (c.res_img_ptr, c.q_img_ptr, c.f_img_ptr),
-                (ohw, ohw),
-            )
-        }
+        unsafe { Self::from_common::<HAS_RES, OUT_U8>(c, g, [0; MR], [0.0; MR]) }
     }
 
     #[inline(always)]
@@ -598,12 +605,12 @@ impl GroupEpi {
                 off,
                 cols,
                 VECS * 8,
-                |rp, q_dst, f_dst, f_stride| {
+                |rp, q, f, s| {
                     apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32, true>(
                         acc_ptr,
                         tile_ptr,
                         self,
-                        (rp, q_dst, f_dst, f_stride),
+                        (rp, q, f, s),
                     );
                 },
             );
@@ -627,19 +634,24 @@ impl GroupEpi {
         (oy0, ox0): (usize, usize),
         (oh, ow, wq): (usize, usize, usize),
     ) {
-        let direct = cols == VECS * 8 && oy0 < oh && ox0 + cols <= ow;
-        let acc_ptr = sc.acc.0.as_ptr() as *const i32;
+        let (direct, acc_ptr) =
+            (cols == VECS * 8 && oy0 < oh && ox0 + cols <= ow, sc.acc.0.as_ptr() as *const i32);
         // SAFETY: caller validated all tile bounds and disjoint ownership.
         unsafe {
+            let scatter = |src: *const u32, dst: *mut u32| {
+                walk_noncontiguous(cols, (oy0, ox0), (oh, ow, wq), |j, px, take| {
+                    std::ptr::copy_nonoverlapping(src.add(j), dst.add(px), take);
+                });
+            };
             self.emit_body_w::<HAS_RES, OUT_U8, NR>(
                 (direct, oy0 * ow + ox0),
                 (&mut sc.qw, &mut sc.fv),
-                |rp, q_dst, f_dst, f_stride| {
+                |rp, q, f, s| {
                     apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, VECS, FROM_F32, true>(
                         acc_ptr,
                         tile_ptr,
                         self,
-                        (rp, q_dst, f_dst, f_stride),
+                        (rp, q, f, s),
                     );
                 },
                 |resw| {
@@ -647,16 +659,12 @@ impl GroupEpi {
                         std::ptr::copy_nonoverlapping(self.res_plane.add(px), resw.as_mut_ptr().add(j), take);
                     })
                 },
-                |q| {
-                    walk_noncontiguous(cols, (oy0, ox0), (oh, ow, wq), |j, px, take| {
-                        std::ptr::copy_nonoverlapping(q.as_ptr().add(j), self.q_plane.add(px), take);
-                    })
-                },
+                |q| scatter(q.as_ptr(), self.q_plane),
                 |f| {
                     for (rr, row) in f.iter().enumerate() {
-                        let dst_plane = self.f_base.add(rr * self.ohw);
+                        let dst = self.f_base.add(rr * self.ohw);
                         walk_noncontiguous(cols, (oy0, ox0), (oh, ow, wq), |j, px, take| {
-                            std::ptr::copy_nonoverlapping(row.as_ptr().add(j), dst_plane.add(px), take);
+                            std::ptr::copy_nonoverlapping(row.as_ptr().add(j), dst.add(px), take);
                         });
                     }
                 },
@@ -726,6 +734,30 @@ unsafe fn finish_pair_256<const SILU: bool, const HAS_RES: bool, const OUT_U8: b
     }
 }
 
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn apply_epi_256_loop<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool, const VECS: usize>(
+    ge: &GroupEpi,
+    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
+    mut row: impl FnMut(usize, usize) -> __m256,
+) {
+    let z0 = _mm256_setzero_si256();
+    // SAFETY: caller guarantees `VECS <= 3` and valid pointers for `VECS * 8` lanes.
+    unsafe {
+        for k in 0..VECS {
+            let off = 8 * k;
+            let dst = (
+                if HAS_RES { res_ptr.add(off) } else { std::ptr::null() },
+                if OUT_U8 { q_dst.add(off) } else { std::ptr::null_mut() },
+                if !OUT_U8 { f_dst.add(off) } else { std::ptr::null_mut() },
+                f_stride,
+            );
+            let p01 = finish_pair_256::<SILU, HAS_RES, OUT_U8, false>([row(0, k), row(1, k)], ge, dst, z0);
+            finish_pair_256::<SILU, HAS_RES, OUT_U8, true>([row(2, k), row(3, k)], ge, dst, p01);
+        }
+    }
+}
+
 /// Apply the split-pair AVX2+FMA epilogue directly from register-resident `i32` accumulators
 /// `c: [[__m256i; 3]; 4]`, eliminating the `AlignedTile` stack store/reload round-trip.
 #[target_feature(enable = "avx2,fma")]
@@ -738,39 +770,17 @@ pub(super) unsafe fn apply_epi_256_regs<
 >(
     c: [[__m256i; 3]; 4],
     ge: &GroupEpi,
-    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
+    dst: (*const u32, *mut u32, *mut f32, usize),
 ) {
-    // SAFETY: caller guarantees `VECS <= 3` and valid output/residual pointers for `VECS * 8` lanes.
+    // SAFETY: forwarded from caller.
     unsafe {
-        let dequant = |v: __m256i, r: usize| {
+        apply_epi_256_loop::<SILU, HAS_RES, OUT_U8, VECS>(ge, dst, |r, k| {
             _mm256_fmadd_ps(
-                _mm256_cvtepi32_ps(_mm256_sub_epi32(v, _mm256_set1_epi32(ge.corr[r]))),
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(c[r][k], _mm256_set1_epi32(ge.corr[r]))),
                 _mm256_set1_ps(ge.scale[r]),
                 _mm256_set1_ps(ge.bias[r]),
             )
-        };
-        let z0 = _mm256_setzero_si256();
-        for k in 0..VECS {
-            let off = 8 * k;
-            let dst = (
-                if HAS_RES { res_ptr.add(off) } else { std::ptr::null() },
-                if OUT_U8 { q_dst.add(off) } else { std::ptr::null_mut() },
-                if !OUT_U8 { f_dst.add(off) } else { std::ptr::null_mut() },
-                f_stride,
-            );
-            let p01 = finish_pair_256::<SILU, HAS_RES, OUT_U8, false>(
-                [dequant(c[0][k], 0), dequant(c[1][k], 1)],
-                ge,
-                dst,
-                z0,
-            );
-            finish_pair_256::<SILU, HAS_RES, OUT_U8, true>(
-                [dequant(c[2][k], 2), dequant(c[3][k], 3)],
-                ge,
-                dst,
-                p01,
-            );
-        }
+        });
     }
 }
 
@@ -789,11 +799,12 @@ pub(super) unsafe fn apply_epi_256_raw<
     acc_ptr: *const i32,
     tile_ptr: *const f32,
     ge: &GroupEpi,
-    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
+    dst: (*const u32, *mut u32, *mut f32, usize),
 ) {
     // SAFETY: caller guarantees `acc_ptr`/`tile_ptr` valid for `MR * NR` elements and `VECS <= 3`.
     unsafe {
-        let load_row = |r: usize, off: usize| {
+        apply_epi_256_loop::<SILU, HAS_RES, OUT_U8, VECS>(ge, dst, |r, k| {
+            let off = 8 * k;
             if FROM_F32 {
                 let p = tile_ptr.add(r * NR + off);
                 let v = if ALIGNED { _mm256_load_ps(p) } else { _mm256_loadu_ps(p) };
@@ -807,29 +818,7 @@ pub(super) unsafe fn apply_epi_256_raw<
                     _mm256_set1_ps(ge.bias[r]),
                 )
             }
-        };
-        let z0 = _mm256_setzero_si256();
-        for k in 0..VECS {
-            let off = 8 * k;
-            let dst = (
-                if HAS_RES { res_ptr.add(off) } else { std::ptr::null() },
-                if OUT_U8 { q_dst.add(off) } else { std::ptr::null_mut() },
-                if !OUT_U8 { f_dst.add(off) } else { std::ptr::null_mut() },
-                f_stride,
-            );
-            let p01 = finish_pair_256::<SILU, HAS_RES, OUT_U8, false>(
-                [load_row(0, off), load_row(1, off)],
-                ge,
-                dst,
-                z0,
-            );
-            finish_pair_256::<SILU, HAS_RES, OUT_U8, true>(
-                [load_row(2, off), load_row(3, off)],
-                ge,
-                dst,
-                p01,
-            );
-        }
+        });
     }
 }
 

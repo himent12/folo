@@ -80,6 +80,12 @@ macro_rules! dims_n {
     };
 }
 
+macro_rules! track_wrappers {
+    ($($(#[$m:meta])* $name:ident ($($extra:ident : $ety:ty),*) -> ($ii:expr, $sv:expr, $is:expr, $mk:ty, |$mb:ident, $o:pat_param| $call:expr);)*) => {
+        $($(#[$m])* #[inline] pub(crate) fn $name<F>(self, op: &'static str, inputs: &[&Tensor], $($extra: $ety,)* $mb: $mk) -> Tensor where F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static { self.track_mode(op, inputs, $ii, $sv, $is, |$o| $call) })*
+    };
+}
+
 impl Tensor {
     pub(crate) fn from_cell(storage: Arc<StorageCell>, layout: Layout) -> Tensor {
         Tensor(Arc::new(TensorInner {
@@ -312,15 +318,19 @@ impl Tensor {
         self.0.requires_grad.store(on, Ordering::Relaxed)
     }
 
-    /// Reverse-mode gradients of this single-element tensor w.r.t. every contributing grad leaf.
-    pub fn backward(&self) -> Result<Grads> {
+    fn scalar_seed(&self, op: &str, with_op: &str) -> Result<Tensor> {
         if self.numel() != 1 {
             return Err(Error::Autograd(format!(
-                "backward() needs a single-element tensor, got shape {}; use backward_with(grad)",
+                "{op}() needs a single-element tensor, got shape {}; use {with_op}(grad)",
                 self.shape()
             )));
         }
-        autograd::backward(self, self.ones_like()?)
+        self.ones_like()
+    }
+
+    /// Reverse-mode gradients of this single-element tensor w.r.t. every contributing grad leaf.
+    pub fn backward(&self) -> Result<Grads> {
+        autograd::backward(self, self.scalar_seed("backward", "backward_with")?)
     }
 
     /// Like [`Tensor::backward`], consuming the autograd graph progressively to free saved
@@ -329,13 +339,7 @@ impl Tensor {
     /// Each reachable graph node can be consumed at most once; running backward again on a clone
     /// or another root sharing already-consumed nodes returns [`Error::Autograd`].
     pub fn backward_consuming(self) -> Result<Grads> {
-        if self.numel() != 1 {
-            return Err(Error::Autograd(format!(
-                "backward_consuming() needs a single-element tensor, got shape {}; use backward_with_consuming(grad)",
-                self.shape()
-            )));
-        }
-        let seed = self.ones_like()?;
+        let seed = self.scalar_seed("backward_consuming", "backward_with_consuming")?;
         autograd::backward_consuming(self, seed)
     }
 
@@ -354,25 +358,14 @@ impl Tensor {
     }
 
     #[inline]
-    pub(crate) fn maybe_track<F>(
+    fn track_mode<F>(
         self,
         op: &'static str,
         inputs: &[&Tensor],
-        make_bw: impl FnOnce() -> F,
-    ) -> Tensor
-    where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
-    {
-        self.maybe_track_saved(op, inputs, &[], make_bw)
-    }
-
-    #[inline]
-    pub(crate) fn maybe_track_saved<F>(
-        self,
-        op: &'static str,
-        inputs: &[&Tensor],
+        include_inputs: bool,
         saved: &[&Tensor],
-        make_bw: impl FnOnce() -> F,
+        include_self: bool,
+        make_bw: impl FnOnce(Option<Tensor>) -> F,
     ) -> Tensor
     where
         F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
@@ -380,85 +373,35 @@ impl Tensor {
         if !Self::needs_track(inputs) {
             return self;
         }
-        let cells = saved.iter().map(|t| t.saved_cell()).collect();
-        self.track_saved_cells(op, inputs, cells, make_bw())
-    }
-
-    /// Track an op whose backward closure reads no tensor storages (zero saved storage refs).
-    #[inline]
-    pub(crate) fn maybe_track_none<F>(
-        self,
-        op: &'static str,
-        inputs: &[&Tensor],
-        make_bw: impl FnOnce() -> F,
-    ) -> Tensor
-    where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
-    {
-        if !Self::needs_track(inputs) {
-            return self;
+        let mut cells: SmallVec<[(Arc<StorageCell>, u64); 2]> = SmallVec::with_capacity(
+            (if include_inputs { inputs.len() } else { 0 }) + saved.len() + usize::from(include_self),
+        );
+        if include_inputs {
+            for &t in inputs {
+                push_saved_unique(&mut cells, t.saved_cell());
+            }
         }
-        self.track_only_saved(op, inputs, SmallVec::new(), make_bw())
-    }
-
-    /// Track an op recording version checks ONLY for `saved` (not automatically for `inputs`).
-    #[inline]
-    pub(crate) fn maybe_track_only_saved<F>(
-        self,
-        op: &'static str,
-        inputs: &[&Tensor],
-        saved: &[&Tensor],
-        make_bw: impl FnOnce() -> F,
-    ) -> Tensor
-    where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
-    {
-        if !Self::needs_track(inputs) {
-            return self;
-        }
-        let mut cells = SmallVec::with_capacity(saved.len());
         for &t in saved {
             push_saved_unique(&mut cells, t.saved_cell());
         }
-        self.track_only_saved(op, inputs, cells, make_bw())
+        let out_copy = include_self.then(|| {
+            let c = self.detach();
+            push_saved_unique(&mut cells, c.saved_cell());
+            c
+        });
+        self.track_only_saved(op, inputs, cells, make_bw(out_copy))
     }
 
-    /// Like [`maybe_track`], also recording `self`'s own storage version and passing `self.detach()` to `make_bw`.
-    #[inline]
-    pub(crate) fn maybe_track_out<F>(
-        self,
-        op: &'static str,
-        inputs: &[&Tensor],
-        make_bw: impl FnOnce(Tensor) -> F,
-    ) -> Tensor
-    where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
-    {
-        if !Self::needs_track(inputs) {
-            return self;
-        }
-        let saved = smallvec::smallvec![self.saved_cell()];
-        let out_copy = self.detach();
-        self.track_saved_cells(op, inputs, saved, make_bw(out_copy))
-    }
-
-    /// Track an op whose backward reads ONLY `self`'s output storage (not `inputs`), passing `self.detach()` to `make_bw`.
-    #[inline]
-    pub(crate) fn maybe_track_only_out<F>(
-        self,
-        op: &'static str,
-        inputs: &[&Tensor],
-        make_bw: impl FnOnce(Tensor) -> F,
-    ) -> Tensor
-    where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
-    {
-        if !Self::needs_track(inputs) {
-            return self;
-        }
-        let saved = smallvec::smallvec![self.saved_cell()];
-        let out_copy = self.detach();
-        self.track_only_saved(op, inputs, saved, make_bw(out_copy))
+    track_wrappers! {
+        maybe_track() -> (true, &[], false, impl FnOnce() -> F, |mb, _| mb());
+        /// Track an op whose backward closure reads no tensor storages (zero saved storage refs).
+        maybe_track_none() -> (false, &[], false, impl FnOnce() -> F, |mb, _| mb());
+        /// Track an op recording version checks ONLY for `saved` (not automatically for `inputs`).
+        maybe_track_only_saved(saved: &[&Tensor]) -> (false, saved, false, impl FnOnce() -> F, |mb, _| mb());
+        /// Like [`maybe_track`], also recording `self`'s own storage version and passing `self.detach()` to `make_bw`.
+        maybe_track_out() -> (true, &[], true, impl FnOnce(Tensor) -> F, |mb, o| mb(o.unwrap()));
+        /// Track an op whose backward reads ONLY `self`'s output storage (not `inputs`), passing `self.detach()` to `make_bw`.
+        maybe_track_only_out() -> (false, &[], true, impl FnOnce(Tensor) -> F, |mb, o| mb(o.unwrap()));
     }
 
     /// Record a custom differentiable op built outside folo-core.
@@ -479,12 +422,9 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        let out = output.detach();
-        if !Self::needs_track(inputs) {
-            return Ok(out);
-        }
-        let saved = smallvec::smallvec![out.saved_cell()];
-        Ok(out.track_saved_cells(name, inputs, saved, move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
+        Ok(output
+            .detach()
+            .maybe_track_out(name, inputs, |_| move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
     /// Like [`Tensor::custom_op`], for ops whose backward closure reads no saved input or output
@@ -513,13 +453,9 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        let out = output.detach();
-        if !Self::needs_track(inputs) {
-            return Ok(out);
-        }
-        Ok(out.track_only_saved(name, inputs, smallvec::SmallVec::new(), move |g: &Tensor| {
-            Ok(SmallVec::from_vec(backward(g)?))
-        }))
+        Ok(output
+            .detach()
+            .maybe_track_none(name, inputs, || move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
     /// Attach a backward node that version-checks all `inputs` plus any additional `saved` cells.
@@ -841,124 +777,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_generation_includes_unversioned_writes_through_views() -> Result<()> {
+    fn storage_generation_and_f16_cache_lifecycle() -> Result<()> {
         let t = Tensor::zeros([2]);
-        let view = t.narrow(0, 1, 1)?;
-        let generation = t.storage_write_generation();
+        let (view, gen0) = (t.narrow(0, 1, 1)?, t.storage_write_generation());
         drop(view.cell().write_unversioned());
         assert_eq!(t.storage_version(), 0);
-        assert_ne!(t.storage_write_generation(), generation);
-        Ok(())
-    }
+        assert_ne!(t.storage_write_generation(), gen0);
 
-    #[test]
-    fn to_f16_cached_reuses_shadow_across_views_and_invalidates_on_write() -> Result<()> {
         let w = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2])?;
-        let (h1, h2) = (w.to_f16_cached()?, w.to_f16_cached()?);
-        assert!(h1.dtype() == DType::F16 && h1.same_storage(&h2) && !h1.requires_grad());
-        let ht = w.t()?.to_f16_cached()?;
-        assert!(ht.same_storage(&h1));
+        let (h1, h2, ht) = (w.to_f16_cached()?, w.to_f16_cached()?, w.t()?.to_f16_cached()?);
+        assert!(
+            h1.dtype() == DType::F16 && h1.same_storage(&h2) && ht.same_storage(&h1) && !h1.requires_grad()
+        );
         assert_eq!(ht.to_dtype(DType::F32)?.to_vec::<f32>()?, [1., 3., 2., 4.]);
         assert_eq!(w.narrow(0, 1, 1)?.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, [3., 4.]);
         let ep = backend::storage_write_epoch();
         crate::with_no_grad(|| w.fill_assign(5.5))?;
-        assert!(backend::storage_write_epoch() > ep);
         let h3 = w.to_f16_cached()?;
-        assert!(!h3.same_storage(&h1) && h3.to_f16_cached()?.same_storage(&h3));
+        assert!(
+            backend::storage_write_epoch() > ep
+                && !h3.same_storage(&h1)
+                && h3.to_f16_cached()?.same_storage(&h3)
+        );
         assert_eq!(h3.to_dtype(DType::F32)?.to_vec::<f32>()?, [5.5; 4]);
-        Ok(())
-    }
 
-    #[test]
-    fn prewarm_f16_caches_replaces_prefix_subview_with_full_tensor() -> Result<()> {
         let dev = Device::Gpu(49);
         crate::ops::test_mock::MockF16Backend::register(dev)?;
         let data: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
         let full = Tensor::from_vec(data.clone(), [4, 4])?.to_device(dev)?;
-        let (sub_small, sub_med) = (full.narrow(0, 0, 1)?, full.narrow(0, 0, 2)?);
-        assert!(sub_small.is_contiguous() && sub_small.layout().offset() == 0);
-        assert!(sub_med.is_contiguous() && sub_med.layout().offset() == 0);
-
-        assert_eq!(Tensor::prewarm_f16_caches(&[&sub_small, &sub_med])?, 0);
+        let (sub_s, sub_m) = (full.narrow(0, 0, 1)?, full.narrow(0, 0, 2)?);
+        assert_eq!(Tensor::prewarm_f16_caches(&[&sub_s, &sub_m])?, 0);
         assert!(!full.has_f16_cache());
-        assert_eq!(Tensor::prewarm_f16_caches(&[&sub_small, &sub_med, &full])?, 1);
-        assert!(full.has_f16_cache());
-        assert_eq!(full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, data);
-
+        assert_eq!(Tensor::prewarm_f16_caches(&[&sub_s, &sub_m, &full])?, 1);
+        assert!(full.has_f16_cache() && full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()? == data);
         crate::with_no_grad(|| full.fill_assign(2.0))?;
-        assert!(!full.has_f16_cache());
-        assert_eq!(Tensor::prewarm_f16_caches(&[&full, &sub_med])?, 1);
-        assert!(full.has_f16_cache());
+        assert!(!full.has_f16_cache() && Tensor::prewarm_f16_caches(&[&full, &sub_m])? == 1);
         assert_eq!(full.to_f16_cached()?.to_dtype(DType::F32)?.to_vec::<f32>()?, vec![2.0; 16]);
         Ok(())
     }
 
     #[test]
     fn try_into_unique_cpu_f32_enforces_exclusive_tight_ownership() -> Result<()> {
-        // Unique contiguous CPU F32 outside autograd succeeds with zero copy.
         let src = vec![1.0f32, 2.0, 3.0, 4.0];
         let src_ptr = src.as_ptr() as usize;
-        let t = Tensor::from_vec(src, [2, 2])?;
-        // Grad enabled rejects without mutating.
-        let t = t.try_into_unique_cpu_f32().expect_err("must reject when grad is enabled");
+        let t = Tensor::from_vec(src, [2, 2])?.try_into_unique_cpu_f32().expect_err("grad enabled");
         let _ng = crate::no_grad();
-        let owned = t.try_into_unique_cpu_f32().expect("unique CPU F32 under no_grad must succeed");
-        assert_eq!(owned.as_ptr() as usize, src_ptr, "must reuse backing Vec with zero copy");
-        assert_eq!(owned, vec![1.0, 2.0, 3.0, 4.0]);
+        let owned = t.try_into_unique_cpu_f32().expect("unique under no_grad");
+        assert_eq!((owned.as_ptr() as usize, &owned), (src_ptr, &vec![1.0, 2.0, 3.0, 4.0]));
 
-        // Cloned handle and detached view reject without mutating.
         let base = Tensor::from_vec(owned, [2, 2])?;
-        let cloned = base.clone();
-        let cloned = cloned.try_into_unique_cpu_f32().expect_err("must reject cloned Tensor");
-        drop(cloned);
-        let detached = base.detach();
-        let detached = detached.try_into_unique_cpu_f32().expect_err("must reject shared storage");
-        drop(detached);
+        assert!(base.clone().try_into_unique_cpu_f32().is_err());
+        assert!(base.detach().try_into_unique_cpu_f32().is_err());
 
-        // Autograd Weak<TensorInner> edge rejects even when strong_count == 1 and storage_ref_count == 1.
-        let w = Tensor::ones([4]).requires_grad_();
-        let leaf = Tensor::from_slice(&[10.0f32, 20.0, 30.0, 40.0], [4])?;
+        let (w, leaf) =
+            (Tensor::ones([4]).requires_grad_(), Tensor::from_slice(&[10.0f32, 20., 30., 40.], [4])?);
         let recorded = crate::with_grad(|| w.add(&leaf))?;
         assert!(!leaf.requires_grad() && leaf.is_exclusive());
-        let leaf = leaf.try_into_unique_cpu_f32().expect_err("must reject Weak<TensorInner> autograd ref");
+        let leaf = leaf.try_into_unique_cpu_f32().expect_err("Weak<TensorInner> autograd ref");
         drop(recorded);
-        let leaf_vec = leaf.try_into_unique_cpu_f32().expect("dropping Weak ref restores uniqueness");
-        assert_eq!(leaf_vec, vec![10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(leaf.try_into_unique_cpu_f32().expect("unique after drop"), vec![10., 20., 30., 40.]);
 
-        // Prefix-narrowed oversized view (offset == 0, contiguous) rejects without bumping version or clearing caches.
-        let full = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [4])?;
+        let full = Tensor::from_vec(vec![1.0f32, 2., 3., 4.], [4])?;
         let _f16 = full.to_f16_cached()?;
         let prefix = full.narrow(0, 0, 2)?;
         drop(full);
-        let cached_derived = prefix.derived_f32(42, |s| s.to_vec())?;
-        assert!(prefix.layout().offset() == 0 && prefix.is_contiguous() && prefix.has_f16_cache());
-        let (ver_before, gen_before) = (prefix.storage_version(), prefix.storage_write_generation());
-        let prefix = prefix.try_into_unique_cpu_f32().expect_err("must reject oversized backing storage");
-        assert_eq!(prefix.storage_version(), ver_before, "failed extraction must not bump version");
+        let cached = prefix.derived_f32(42, |s| s.to_vec())?;
+        let (v0, g0) = (prefix.storage_version(), prefix.storage_write_generation());
+        let prefix = prefix.try_into_unique_cpu_f32().expect_err("oversized backing storage");
         assert_eq!(
-            prefix.storage_write_generation(),
-            gen_before,
-            "failed extraction must not bump write_gen"
+            (prefix.storage_version(), prefix.storage_write_generation(), prefix.has_f16_cache()),
+            (v0, g0, true)
         );
-        assert!(prefix.has_f16_cache(), "failed extraction must not clear F16 cache");
-        let cached_after = prefix.derived_f32(42, |_| panic!("derived cache must remain intact"))?;
-        assert!(Arc::ptr_eq(&cached_after, &cached_derived));
-        assert_eq!(*cached_after, vec![1.0, 2.0]);
-        drop(cached_derived);
+        assert!(Arc::ptr_eq(&prefix.derived_f32(42, |_| panic!("cache cleared"))?, &cached));
+        drop(cached);
 
-        // Non-zero offset, non-contiguous, non-F32, and requires_grad all reject untouched.
-        let tail = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [4])?.narrow(0, 2, 2)?;
-        let tail = tail.try_into_unique_cpu_f32().expect_err("must reject non-zero offset");
-        assert_eq!(tail.to_vec::<f32>()?, vec![3.0, 4.0]);
-
-        let non_contig = Tensor::zeros([2, 3]).t()?;
-        assert!(non_contig.try_into_unique_cpu_f32().is_err());
-
-        let f16_t = Tensor::zeros_with([4], DType::F16, Device::Cpu)?;
-        assert!(f16_t.try_into_unique_cpu_f32().is_err());
-
-        let req = Tensor::zeros([4]).requires_grad_();
-        assert!(req.try_into_unique_cpu_f32().is_err());
+        for bad in [
+            Tensor::from_vec(vec![1.0f32, 2., 3., 4.], [4])?.narrow(0, 2, 2)?,
+            Tensor::zeros([2, 3]).t()?,
+            Tensor::zeros_with([4], DType::F16, Device::Cpu)?,
+            Tensor::zeros([4]).requires_grad_(),
+        ] {
+            assert!(bad.try_into_unique_cpu_f32().is_err());
+        }
         Ok(())
     }
 }

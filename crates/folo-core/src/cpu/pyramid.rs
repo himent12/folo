@@ -420,39 +420,35 @@ mod tests {
     use crate::{Conv2dParams, no_grad, rng::Rng};
 
     #[test]
-    fn projection_views_share_one_read_and_decline_a_busy_storage() -> Result<()> {
+    fn projection_views_and_packing_decline_busy_or_unversioned_writes() -> Result<()> {
         let x = Tensor::from_vec(vec![1., 2., 3., 4., 5., 6.], [3, 2])?;
         let (a, b, bias) = (x.narrow(1, 0, 1)?, x.narrow(1, 1, 1)?, Tensor::zeros([3]));
         let read = || projection_inputs(&a, &b, Some(&x), &bias, &bias);
         let maps = read()?.unwrap();
         {
-            let _writer = bias.cell().write();
+            let _w = bias.cell().write();
             assert!(read()?.is_none());
         }
         x.fill_assign(0.)?;
         maps.x.read(|v| assert_eq!(v, [1., 3., 5.])).unwrap();
         maps.y.read(|v| assert_eq!(v, [2., 4., 6.])).unwrap();
         assert!(maps.tail.unwrap().read(|_| panic!("stale activation")).is_none());
-        Ok(())
-    }
 
-    #[test]
-    fn packing_declines_busy_and_unversioned_writes() -> Result<()> {
         let t = Tensor::from_vec((0..48).map(|x| x as f32).collect(), [3, 16])?;
         let view = t.narrow(0, 1, 2)?;
         let maps = projection_inputs(&view, &t, None, &view, &view)?.unwrap();
-        let failed = AtomicBool::new(false);
+        let (failed, mut panel) = (AtomicBool::new(false), [0.; 16]);
         let rhs = maps.x.rhs(1, 16, &failed);
-        let mut panel = [0.; 16];
         rhs.pack_panels(0, 16, 0, 1, &mut panel);
-        assert_eq!(panel, std::array::from_fn(|i| (32 + i) as f32));
-        assert!(!failed.load(Ordering::Relaxed));
+        assert_eq!(
+            (panel, failed.load(Ordering::Relaxed)),
+            (std::array::from_fn(|i| (32 + i) as f32), false)
+        );
         let version = t.storage_version();
         {
-            let _writer = t.cell().write_unversioned();
+            let _w = t.cell().write_unversioned();
             rhs.pack(0, 16, 0, 1, 16, &mut panel);
-            assert!(failed.swap(false, Ordering::Relaxed));
-            assert_eq!(panel, [0.; 16]);
+            assert!(failed.swap(false, Ordering::Relaxed) && panel == [0.; 16]);
         }
         assert_eq!(version, t.storage_version());
         rhs.pack_panels(0, 16, 0, 1, &mut panel);
@@ -462,149 +458,200 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn three_k_blocks_preserve_the_two_internal_boundaries() -> Result<()> {
-        check_projections(&[(384, 256, 0, 256), (256, 256, 64, 128)])
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn wide_projections_preserve_each_rounded_block() -> Result<()> {
-        check_projections(&[(512, 256, 0, 256), (384, 384, 96, 192), (800, 640, 0, 640)])
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn partial_first_block_continues_through_the_skip() -> Result<()> {
-        check_projections(&[(192, 128, 0, 128), (128, 128, 32, 64)])
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn two_images_keep_separate_prefixes_and_skip_planes() -> Result<()> {
-        check_projections_for(
-            2,
-            &[(128, 128, 0, 64), (256, 128, 0, 128), (384, 256, 0, 256), (256, 256, 64, 128)],
-        )?;
-        let _guard = no_grad();
-        let low = Tensor::zeros([2, 128, 8, 8]);
-        let skip = Tensor::zeros([1, 128, 16, 16]);
-        let bias = Tensor::zeros([64]);
-        let wt = Tensor::zeros([64, 256, 1, 1]);
-        assert!(try_project_upcat2x_silu(&low, &skip, None, &wt, &bias)?.is_none());
-        Ok(())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn check_projections(shapes: &[(usize, usize, usize, usize)]) -> Result<()> {
-        check_projections_for(1, shapes)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn check_projections_for(batch: usize, shapes: &[(usize, usize, usize, usize)]) -> Result<()> {
+    fn upcat2x_silu_blocks_batches_determinism_and_declines() -> Result<()> {
         let mut rng = Rng::seed(7113);
-        for &(lo, hi, extra, out) in shapes {
-            // Enough saved products for the four-worker path, even for Nano P3.
-            let w = if out < 128 { 24 } else { 12 };
-            let low = Tensor::randn([batch, lo, w, 8], 0., 0.35, &mut rng).transpose(2, 3)?;
-            let fine = Tensor::randn([batch, hi + extra, 16, 2 * w], 0., 0.45, &mut rng);
-            let skip = fine.narrow(1, 0, hi)?;
-            let detail = (extra > 0).then(|| fine.narrow(1, hi, extra)).transpose()?;
-            let (wt, b) = (
-                Tensor::randn([out, lo + hi + extra, 1, 1], 0., 0.15, &mut rng),
-                Tensor::randn([out], 0., 0.35, &mut rng),
-            );
-            let op = || try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b);
-            assert!(op()?.is_none());
-            let _guard = no_grad();
-            let up = low.upsample_nearest2d(2)?;
-            let parts = [&up, &skip, detail.as_ref().unwrap_or(&skip)];
-            let expected = to_f32(&Tensor::conv2d_act_cat(
-                &parts[..2 + usize::from(extra > 0)],
-                &wt,
-                Some(&b),
-                &Conv2dParams::default(),
-                Some(UnaryOp::Silu),
-            )?);
-            for threads in [1, 4] {
-                let actual = with_threads_no_grad(threads, || op().unwrap().unwrap());
-                assert_eq!(actual.dims(), &[batch, out, 16, 2 * w]);
-                assert_bits_eq(
-                    &to_f32(&actual),
-                    &expected,
-                    &format!("batch={batch} {lo}+{hi}+{extra}->{out} threads={threads}"),
+        type UpcatGroup = (usize, &'static [(usize, usize, usize, usize)]);
+        let cases: &[UpcatGroup] = &[
+            (
+                1,
+                &[
+                    (384, 256, 0, 256),
+                    (256, 256, 64, 128),
+                    (512, 256, 0, 256),
+                    (384, 384, 96, 192),
+                    (800, 640, 0, 640),
+                    (192, 128, 0, 128),
+                    (128, 128, 32, 64),
+                ],
+            ),
+            (2, &[(128, 128, 0, 64), (256, 128, 0, 128), (384, 256, 0, 256), (256, 256, 64, 128)]),
+        ];
+        for &(batch, shapes) in cases {
+            for &(lo, hi, extra, out) in shapes {
+                let w = if out < 128 { 24 } else { 12 };
+                let low = Tensor::randn([batch, lo, w, 8], 0., 0.35, &mut rng).transpose(2, 3)?;
+                let fine = Tensor::randn([batch, hi + extra, 16, 2 * w], 0., 0.45, &mut rng);
+                let (skip, detail) =
+                    (fine.narrow(1, 0, hi)?, (extra > 0).then(|| fine.narrow(1, hi, extra)).transpose()?);
+                let (wt, b) = (
+                    Tensor::randn([out, lo + hi + extra, 1, 1], 0., 0.15, &mut rng),
+                    Tensor::randn([out], 0., 0.35, &mut rng),
+                );
+                let op = || try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b);
+                assert!(op()?.is_none());
+                let _g = no_grad();
+                let up = low.upsample_nearest2d(2)?;
+                let parts = [&up, &skip, detail.as_ref().unwrap_or(&skip)];
+                let expected = to_f32(&Tensor::conv2d_act_cat(
+                    &parts[..2 + usize::from(extra > 0)],
+                    &wt,
+                    Some(&b),
+                    &Conv2dParams::default(),
+                    Some(UnaryOp::Silu),
+                )?);
+                for threads in [1, 4] {
+                    let actual = with_threads_no_grad(threads, || op().unwrap().unwrap());
+                    assert_eq!(actual.dims(), &[batch, out, 16, 2 * w]);
+                    assert_bits_eq(
+                        &to_f32(&actual),
+                        &expected,
+                        &format!("b={batch} {lo}+{hi}+{extra}->{out} t={threads}"),
+                    );
+                }
+                assert!(try_project_upcat2x_silu(&low, &skip, Some(&skip), &wt, &b)?.is_none());
+                assert!(
+                    try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b.to_dtype(DType::F16)?)?
+                        .is_none()
                 );
             }
-            assert!(try_project_upcat2x_silu(&low, &skip, Some(&skip), &wt, &b)?.is_none());
+        }
+        // Batch mismatch + boundary declines + busy storage.
+        with_threads_no_grad(1, || {
+            let (low, bias) = (Tensor::zeros([1, 384, 8, 8]), Tensor::zeros([32]));
+            let skip = |hi| Tensor::zeros([1, hi, 16, 16]);
+            let try_join = |hi, extra| {
+                try_project_upcat2x_silu(
+                    &low,
+                    &skip(hi),
+                    (extra > 0).then(|| skip(extra)).as_ref(),
+                    &Tensor::zeros([32, 384 + hi + extra, 1, 1]),
+                    &bias,
+                )
+                .unwrap()
+            };
             assert!(
-                try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b.to_dtype(DType::F16)?)?
-                    .is_none()
+                try_project_upcat2x_silu(
+                    &Tensor::zeros([2, 128, 8, 8]),
+                    &skip(128),
+                    None,
+                    &Tensor::zeros([64, 256, 1, 1]),
+                    &Tensor::zeros([64])
+                )
+                .unwrap()
+                .is_none()
             );
+            assert!(
+                try_join(64, 0).is_none()
+                    && try_join(256, 64).is_none()
+                    && try_join(gemm::MIN_SPLIT_K - 384, 0).is_none()
+                    && try_join(256, 0).is_some()
+            );
+            let (narrow, wt, fine) =
+                (low.narrow(1, 0, KC).unwrap(), Tensor::zeros([32, KC + 128, 1, 1]), skip(128));
+            let short = || try_project_upcat2x_silu(&narrow, &fine, None, &wt, &bias).unwrap();
+            assert!(short().is_some());
+            let _w = bias.cell().write();
+            assert!(try_join(256, 0).is_none() && short().is_none());
+        });
+
+        // Determinism across 1, 4, 8, 28 threads.
+        let mut r2 = Rng::seed(8811);
+        for (lo, extra, out, h, w) in [(384usize, 0usize, 256usize, 20usize, 20usize), (256, 64, 128, 40, 40)]
+        {
+            let (coarse, fine) = (
+                Tensor::randn([1, lo, h, w], 0., 0.35, &mut r2),
+                Tensor::randn([1, 256, 2 * h, 2 * w], 0., 0.45, &mut r2),
+            );
+            let detail = (extra > 0).then(|| Tensor::randn([1, extra, 2 * h, 2 * w], 0., 0.3, &mut r2));
+            let (wt, b) = (
+                Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.1, &mut r2),
+                Tensor::randn([out], 0., 0.25, &mut r2),
+            );
+            let run = |t| {
+                with_threads_no_grad(t, || {
+                    tensor_bits(
+                        &try_project_upcat2x_silu(&coarse, &fine, detail.as_ref(), &wt, &b)
+                            .unwrap()
+                            .expect("eligible"),
+                    )
+                })
+            };
+            let want = run(1);
+            for threads in [4, 8, 28] {
+                assert_eq!(run(threads), want, "lo={lo} extra={extra} t={threads}");
+            }
         }
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn decline_unsupported_reduction_boundaries_and_busy_storage() {
-        with_threads_no_grad(1, || {
-            let low = Tensor::zeros([1, 384, 8, 8]);
-            let bias = Tensor::zeros([32]);
-            let skip = |hi| Tensor::zeros([1, hi, 16, 16]);
-            let try_join = |hi, extra| {
-                let weight = Tensor::zeros([32, 384 + hi + extra, 1, 1]);
-                let detail = (extra > 0).then(|| skip(extra));
-                try_project_upcat2x_silu(&low, &skip(hi), detail.as_ref(), &weight, &bias).unwrap()
-            };
-            assert!(try_join(64, 0).is_none()); // Skip ends inside the shared block.
-            assert!(try_join(256, 64).is_none()); // Detail would share a skip block.
-            assert!(try_join(gemm::MIN_SPLIT_K - 384, 0).is_none());
-            assert!(try_join(256, 0).is_some());
-            let narrow = low.narrow(1, 0, KC).unwrap();
-            let weight = Tensor::zeros([32, KC + 128, 1, 1]);
-            let fine = skip(128);
-            let short = || try_project_upcat2x_silu(&narrow, &fine, None, &weight, &bias).unwrap();
-            assert!(short().is_some());
-            let _writer = bias.cell().write();
-            assert!(try_join(256, 0).is_none());
-            assert!(short().is_none());
-        });
-    }
-
-    #[test]
-    fn large_pools_keep_small_parallel_projections_in_one_gemm() {
+    fn upcat2x_prefix_positions_declines_worth_splitting_and_upsample_add2x() -> Result<()> {
         for (out, stride, lo, cin) in [(128, 16, 256, 384), (64, 8, 128, 256)] {
             let sites = |w: usize, h: usize| (w / stride) * (h / stride);
-            assert!(worth_splitting(out, sites(320, 320), lo, cin, 8));
-            assert!(!worth_splitting(out, sites(320, 320), lo, cin, 16));
-            assert!(worth_splitting(out, sites(640, 384), lo, cin, 16));
-            assert!(!worth_splitting(out, sites(640, 384), lo, cin, 28));
+            assert!(
+                worth_splitting(out, sites(320, 320), lo, cin, 8)
+                    && !worth_splitting(out, sites(320, 320), lo, cin, 16)
+            );
+            assert!(
+                worth_splitting(out, sites(640, 384), lo, cin, 16)
+                    && !worth_splitting(out, sites(640, 384), lo, cin, 28)
+            );
             assert!(worth_splitting(out, sites(640, 640), lo, cin, 28));
         }
-    }
 
-    #[test]
-    fn both_prefix_positions_are_bit_exact_including_row_tails_and_strides() -> Result<()> {
-        let (_guard, mut rng) = (no_grad(), Rng::seed(2316));
+        let (low, skip, w, b) = (
+            Tensor::zeros([1, 16, 8, 8]).requires_grad_(),
+            Tensor::zeros([1, 8, 16, 16]),
+            Tensor::zeros([7, 24, 1, 1]),
+            Tensor::zeros([7]),
+        );
+        assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_none());
+        let (_g, mut rng) = (no_grad(), Rng::seed(2316));
+        assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_some());
+        for bad in [
+            try_project_upcat2x(&low, &skip, &Tensor::zeros([17, 24, 1, 1]), &Tensor::zeros([17]), None)?,
+            try_project_upcat2x(
+                &low,
+                &Tensor::zeros([1, 250, 16, 16]),
+                &Tensor::zeros([7, 266, 1, 1]),
+                &b,
+                None,
+            )?,
+            try_project_upcat2x(&low, &low, &w, &b, None)?,
+            try_project_upcat2x(
+                &low.broadcast_to([2, 16, 8, 8])?,
+                &skip.broadcast_to([2, 8, 16, 16])?,
+                &w,
+                &b,
+                None,
+            )?,
+            try_project_upcat2x(&Tensor::zeros([1, 16, 9, 9]), &Tensor::zeros([1, 8, 18, 18]), &w, &b, None)?,
+            try_project_upcat2x(&low, &skip, &w, &b.to_dtype(DType::F16)?, None)?,
+        ] {
+            assert!(bad.is_none());
+        }
+
         for (lo, hi, out) in [(128, 128, 64), (256, 128, 128), (13, 18, 7), (24, 17, 11)] {
             let coarse = Tensor::randn([1, lo, 12, 16], 0., 0.45, &mut rng).transpose(2, 3)?;
             let fine = Tensor::randn([1, hi, 32, 24], 0., 0.45, &mut rng);
-            let (weight, bias) = (
+            let (wt, bi) = (
                 Tensor::randn([out, lo + hi, 1, 1], 0., 0.15, &mut rng),
                 Tensor::randn([out], 0., 0.25, &mut rng),
             );
             for act in [None, Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
-                let up = coarse.upsample_nearest2d(2)?;
                 let reference = Tensor::conv2d_act_cat(
-                    &[&up, &fine],
-                    &weight,
-                    Some(&bias),
+                    &[&coarse.upsample_nearest2d(2)?, &fine],
+                    &wt,
+                    Some(&bi),
                     &Conv2dParams::default(),
                     act,
                 )?;
                 let check = || -> Result<()> {
-                    let _guard = no_grad();
-                    let got = try_project_upcat2x(&coarse, &fine, &weight, &bias, act)?.unwrap();
-                    assert_tensor_bits_eq(&got, &reference, &format!("{lo}+{hi} -> {out}, {act:?}"));
+                    assert_tensor_bits_eq(
+                        &try_project_upcat2x(&coarse, &fine, &wt, &bi, act)?.unwrap(),
+                        &reference,
+                        &format!("{lo}+{hi}->{out} {act:?}"),
+                    );
                     Ok(())
                 };
                 #[cfg(not(target_arch = "wasm32"))]
@@ -615,86 +662,12 @@ mod tests {
                 check()?;
             }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn unsupported_shapes_and_gradients_stay_on_the_original_path() -> Result<()> {
-        let (low, skip) = (Tensor::zeros([1, 16, 8, 8]).requires_grad_(), Tensor::zeros([1, 8, 16, 16]));
-        let (w, b) = (Tensor::zeros([7, 24, 1, 1]), Tensor::zeros([7]));
-        assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_none());
-        let _guard = no_grad();
-        assert!(try_project_upcat2x(&low, &skip, &w, &b, None)?.is_some());
-        assert!(
-            try_project_upcat2x(&low, &skip, &Tensor::zeros([17, 24, 1, 1]), &Tensor::zeros([17]), None)?
-                .is_none()
-        );
-        assert!(
-            try_project_upcat2x(
-                &low,
-                &Tensor::zeros([1, 250, 16, 16]),
-                &Tensor::zeros([7, 266, 1, 1]),
-                &b,
-                None
-            )?
-            .is_none()
-        );
-        assert!(try_project_upcat2x(&low, &low, &w, &b, None)?.is_none());
-        assert!(
-            try_project_upcat2x(
-                &low.broadcast_to([2, 16, 8, 8])?,
-                &skip.broadcast_to([2, 8, 16, 16])?,
-                &w,
-                &b,
-                None
-            )?
-            .is_none()
-        );
-        assert!(
-            try_project_upcat2x(&Tensor::zeros([1, 16, 9, 9]), &Tensor::zeros([1, 8, 18, 18]), &w, &b, None)?
-                .is_none()
-        );
-        assert!(try_project_upcat2x(&low, &skip, &w, &b.to_dtype(DType::F16)?, None)?.is_none());
-        Ok(())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn pyramid_is_bitwise_deterministic_across_1_4_8_28_threads() -> Result<()> {
-        let mut rng = Rng::seed(8811);
-        for (lo, extra, out, h, w) in [(384usize, 0usize, 256usize, 20usize, 20usize), (256, 64, 128, 40, 40)]
-        {
-            let coarse = Tensor::randn([1, lo, h, w], 0., 0.35, &mut rng);
-            let fine = Tensor::randn([1, 256, 2 * h, 2 * w], 0., 0.45, &mut rng);
-            let detail = (extra > 0).then(|| Tensor::randn([1, extra, 2 * h, 2 * w], 0., 0.3, &mut rng));
-            let (wt, b) = (
-                Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.1, &mut rng),
-                Tensor::randn([out], 0., 0.25, &mut rng),
-            );
-            let run = |threads| {
-                with_threads_no_grad(threads, || {
-                    tensor_bits(
-                        &try_project_upcat2x_silu(&coarse, &fine, detail.as_ref(), &wt, &b)
-                            .unwrap()
-                            .expect("eligible"),
-                    )
-                })
-            };
-            let want = run(1);
-            for threads in [4, 8, 28] {
-                assert_eq!(run(threads), want, "lo={lo} extra={extra} threads={threads}");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn upsample_add2x_matches_scalar_bitwise_across_widths_and_threads() {
-        let mut rng = Rng::seed(9911);
+        let mut r3 = Rng::seed(9911);
         for &(rows, w) in &[(3usize, 1usize), (7, 7), (16, 8), (19, 13), (32, 20), (512, 20)] {
             let (prefix, init): (Vec<f32>, Vec<f32>) = (
-                (0..rows * w).map(|_| rng.normal()).collect(),
-                (0..rows * 4 * w).map(|_| rng.normal()).collect(),
+                (0..rows * w).map(|_| r3.normal()).collect(),
+                (0..rows * 4 * w).map(|_| r3.normal()).collect(),
             );
             let mut want = init.clone();
             for (src, pair) in prefix.chunks_exact(w).zip(want.chunks_exact_mut(4 * w)) {
@@ -709,5 +682,6 @@ mod tests {
                 assert_bits_eq(&got, &want, &format!("rows={rows} w={w} par={par}"));
             }
         }
+        Ok(())
     }
 }

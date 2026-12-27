@@ -97,7 +97,7 @@ fn visit_affine(
 }
 
 macro_rules! impl_norm_common {
-    ($ty:ident, $op:literal, $dim_field:ident, bias) => {
+    ($ty:ident, $op:literal, $dim_field:ident, $has_bias:tt) => {
         impl $ty {
             /// Set the numerical stability epsilon (`eps >= 0` and finite).
             pub fn eps(mut self, eps: f64) -> Result<Self> {
@@ -105,9 +105,9 @@ macro_rules! impl_norm_common {
                 self.eps = eps;
                 Ok(self)
             }
-            /// Enable or disable learnable `weight` and `bias`.
+            /// Enable or disable learnable affine parameters.
             pub fn affine(mut self, on: bool) -> Self {
-                set_affine(&mut self.weight, Some(&mut self.bias), self.$dim_field, on);
+                impl_norm_common!(@set_affine self, on, $dim_field, $has_bias);
                 self
             }
             /// Configured epsilon.
@@ -116,42 +116,32 @@ macro_rules! impl_norm_common {
             }
             /// True if learnable affine parameters are present.
             pub fn is_affine(&self) -> bool {
-                self.weight.is_some() || self.bias.is_some()
+                impl_norm_common!(@is_affine self, $has_bias)
             }
         }
         impl Module for $ty {
             fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-                visit_affine(self.weight.as_ref(), self.bias.as_ref(), f);
+                impl_norm_common!(@visit self, f, $has_bias);
             }
         }
     };
-    ($ty:ident, $op:literal, $dim_field:ident, weight_only) => {
-        impl $ty {
-            /// Set the numerical stability epsilon (`eps >= 0` and finite).
-            pub fn eps(mut self, eps: f64) -> Result<Self> {
-                validate_eps($op, eps)?;
-                self.eps = eps;
-                Ok(self)
-            }
-            /// Enable or disable the learnable `weight` parameter.
-            pub fn affine(mut self, on: bool) -> Self {
-                set_affine(&mut self.weight, None, self.$dim_field, on);
-                self
-            }
-            /// Configured epsilon.
-            pub fn epsilon(&self) -> f64 {
-                self.eps
-            }
-            /// True if a learnable scale parameter is present.
-            pub fn is_affine(&self) -> bool {
-                self.weight.is_some()
-            }
-        }
-        impl Module for $ty {
-            fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-                visit_affine(self.weight.as_ref(), None, f);
-            }
-        }
+    (@set_affine $self:ident, $on:ident, $dim:ident, bias) => {
+        set_affine(&mut $self.weight, Some(&mut $self.bias), $self.$dim, $on)
+    };
+    (@set_affine $self:ident, $on:ident, $dim:ident, weight_only) => {
+        set_affine(&mut $self.weight, None, $self.$dim, $on)
+    };
+    (@is_affine $self:ident, bias) => {
+        $self.weight.is_some() || $self.bias.is_some()
+    };
+    (@is_affine $self:ident, weight_only) => {
+        $self.weight.is_some()
+    };
+    (@visit $self:ident, $f:ident, bias) => {
+        visit_affine($self.weight.as_ref(), $self.bias.as_ref(), $f)
+    };
+    (@visit $self:ident, $f:ident, weight_only) => {
+        visit_affine($self.weight.as_ref(), None, $f)
     };
 }
 

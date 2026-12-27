@@ -33,17 +33,16 @@ fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonC
 
 #[test]
 fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
-    // 1. Disabled NorMuon (default) keeps contract JSON and state_tensors 100% byte-identical.
-    let w_a = Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_();
-    let w_b = Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_();
-    let mut opt_a =
-        MuSgd::new(vec![ParamGroup::new("decay", vec![("w".into(), w_a.clone())]).lr(0.05).momentum(0.9)])
-            .unwrap();
-    let mut opt_b =
-        MuSgd::new(vec![ParamGroup::new("decay", vec![("w".into(), w_b.clone())]).lr(0.05).momentum(0.9)])
-            .unwrap()
+    let (w_a, w_b) = (
+        Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_(),
+        Tensor::from_slice(&[0.3f32, -0.2, 0.5, 0.1, 0.4, -0.6], [2, 3]).unwrap().requires_grad_(),
+    );
+    let (mut opt_a, mut opt_b) = (
+        mk_decay_musgd(vec![("w".into(), w_a.clone())], 0.05, 0.9, 0.0, true, false, MuSgdWeights::default()),
+        mk_decay_musgd(vec![("w".into(), w_b.clone())], 0.05, 0.9, 0.0, true, false, MuSgdWeights::default())
             .with_norm_mode(MuonNormMode::None)
-            .unwrap();
+            .unwrap(),
+    );
     let contract_json = serde_json::to_string(&opt_a.contract()).unwrap();
     assert!(!contract_json.contains("muon_norm") && !contract_json.contains("cautious"));
     assert_eq!(contract_json, serde_json::to_string(&opt_b.contract()).unwrap());
@@ -164,19 +163,12 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
             orig.step(&grads_map(&gs)).unwrap();
         }
 
-        // Snapshot contract & state tensors.
-        let c = orig.contract();
-        let json = serde_json::to_string(&c).unwrap();
+        let json = serde_json::to_string(&orig.contract()).unwrap();
         let parsed: OptimContract = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, c);
-        if norm.is_none() {
-            assert!(!json.contains("muon_norm"));
-        } else {
-            assert!(json.contains("\"muon_norm\"") && json.contains("\"normuon\""));
-        }
+        assert_eq!(parsed, orig.contract());
+        assert_eq!(json.contains("\"muon_norm\"") && json.contains("\"normuon\""), !norm.is_none());
         let st_vec = orig.state_tensors().unwrap();
-        let has_v = st_vec.iter().any(|(n, _)| n.ends_with(".normuon_v"));
-        assert_eq!(has_v, !norm.is_none());
+        assert_eq!(st_vec.iter().any(|(n, _)| n.ends_with(".normuon_v")), !norm.is_none());
         let st_map: HashMap<String, Tensor> = st_vec.into_iter().collect();
 
         // Resume into a fresh default MuSgd (starting from disabled NorMuon + non-cautious).
@@ -498,38 +490,22 @@ fn normuon_cautious_musgd_gpu_parity() {
 fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f64)> {
     let (batch, in_d, hid_d, out_d) = (32usize, 16, 48, 16);
     let mut data_rng = Rng::seed(20250549);
-    // Anisotropic input features + heavily skewed per-output-neuron scales (16x spread: 4.0 vs 0.25).
-    let x_raw = Tensor::randn([batch, in_d], 0.0, 1.0, &mut data_rng);
-    let mut feat_scale = vec![1.0f32; in_d];
-    for (j, s) in feat_scale.iter_mut().enumerate() {
-        *s = 10.0f32.powf((j as f32) / (in_d as f32) - 0.5);
-    }
-    let x = x_raw.mul(&Tensor::from_vec(feat_scale, [1, in_d]).unwrap()).unwrap();
-    let teacher_w1 = Tensor::randn([hid_d, in_d], 0.0, 0.35, &mut data_rng);
-    let teacher_w2 = Tensor::randn([out_d, hid_d], 0.0, 0.35, &mut data_rng);
-    let mut out_scale = vec![1.0f32; out_d];
-    for (i, s) in out_scale.iter_mut().enumerate() {
-        *s = if i < 4 { 4.0 } else { 0.25 };
-    }
-    let scale_t = Tensor::from_vec(out_scale, [1, out_d]).unwrap();
-    let y_target = x
-        .matmul(&teacher_w1.t().unwrap().contiguous().unwrap())
-        .unwrap()
-        .silu()
-        .unwrap()
-        .matmul(&teacher_w2.t().unwrap().contiguous().unwrap())
-        .unwrap()
-        .mul(&scale_t)
-        .unwrap()
-        .detach();
-
-    let init_w1 = f32s(&Tensor::randn([hid_d, in_d], 0.0, 0.15, &mut Rng::seed(7)));
-    let init_b1 = vec![0.0f32; hid_d];
-    let init_w2 = f32s(&Tensor::randn([out_d, hid_d], 0.0, 0.15, &mut Rng::seed(8)));
-    let init_b2 = vec![0.0f32; out_d];
-
-    let configs: [(&str, u8); 4] = [("AdamW", 0), ("MuSgd", 1), ("NorMuon", 2), ("Cautious NorMuon", 3)];
-    let mut results = Vec::new();
+    let feat_scale: Vec<f32> = (0..in_d).map(|j| 10.0f32.powf((j as f32) / (in_d as f32) - 0.5)).collect();
+    let x = Tensor::randn([batch, in_d], 0.0, 1.0, &mut data_rng)
+        .mul(&Tensor::from_vec(feat_scale, [1, in_d]).unwrap())
+        .unwrap();
+    let (tw1, tw2) = (
+        Tensor::randn([hid_d, in_d], 0.0, 0.35, &mut data_rng).t().unwrap().contiguous().unwrap(),
+        Tensor::randn([out_d, hid_d], 0.0, 0.35, &mut data_rng).t().unwrap().contiguous().unwrap(),
+    );
+    let scale_t =
+        Tensor::from_vec((0..out_d).map(|i| if i < 4 { 4.0 } else { 0.25 }).collect(), [1, out_d]).unwrap();
+    let y_target =
+        x.matmul(&tw1).unwrap().silu().unwrap().matmul(&tw2).unwrap().mul(&scale_t).unwrap().detach();
+    let (init_w1, init_b1) =
+        (f32s(&Tensor::randn([hid_d, in_d], 0.0, 0.15, &mut Rng::seed(7))), vec![0.0f32; hid_d]);
+    let (init_w2, init_b2) =
+        (f32s(&Tensor::randn([out_d, hid_d], 0.0, 0.15, &mut Rng::seed(8))), vec![0.0f32; out_d]);
     let mk_lin = |w: &[f32], b: &[f32], out: usize, inp: usize| {
         Linear::from_tensors(
             Tensor::from_slice(w, [out, inp]).unwrap().requires_grad_(),
@@ -537,90 +513,75 @@ fn run_convergence_ab(steps: usize, verbose: bool) -> Vec<(&'static str, f64, f6
         )
         .unwrap()
     };
-    for (label, kind) in configs {
-        let net = Sequential::new()
-            .push_named("l1", mk_lin(&init_w1, &init_b1, hid_d, in_d))
-            .push(Activation::Silu)
-            .push_named("l2", mk_lin(&init_w2, &init_b2, out_d, hid_d));
-        let sg = StandardGroups::from_module(&net);
-        let mut opt: Box<dyn Optimizer> = if kind == 0 {
-            Box::new(AdamW::new(sg.into_groups(0.03, 0.9, 1e-4)).unwrap())
-        } else {
-            let mut gs = sg.into_groups(0.06, 0.9, 1e-4);
-            if kind == 3 {
-                gs.iter_mut().for_each(|g| g.cautious = true);
-            }
-            let mut o = MuSgd::with_weights(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }).unwrap();
-            if kind >= 2 {
-                o = o.with_normuon(0.95).unwrap();
-            }
-            Box::new(o)
-        };
-
-        let mut last_loss = 0.0f64;
-        let mut step_delta_cv_sum = 0.0f64;
-        let mut cv_count = 0usize;
-        let mut opt_elapsed = std::time::Duration::ZERO;
-        for step in 0..steps {
-            let t = (step as f64) / (steps as f64);
-            let lr_mult = 0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
-            for g in opt.groups_mut() {
-                g.lr = g.base_lr * lr_mult;
-            }
-            let w2_before = f32s(&net.named_parameters()[2].1);
-            let pred = net.forward(&x).unwrap();
-            let diff = pred.sub(&y_target).unwrap();
-            let loss = diff.square().unwrap().mean_all().unwrap();
-            last_loss = loss.item::<f32>().unwrap() as f64;
-            let grads = loss.backward().unwrap();
-            let t0 = std::time::Instant::now();
-            opt.step(&grads).unwrap();
-            opt_elapsed += t0.elapsed();
-            if step >= steps / 2 {
-                let w2_after = f32s(&net.named_parameters()[2].1);
-                let row_norms: Vec<f64> = (0..out_d)
-                    .map(|r| {
-                        (0..hid_d)
-                            .map(|c| {
-                                let d = (w2_after[r * hid_d + c] - w2_before[r * hid_d + c]) as f64;
-                                d * d
-                            })
-                            .sum::<f64>()
-                            .sqrt()
-                    })
-                    .collect();
-                let mean = row_norms.iter().sum::<f64>() / (out_d as f64);
-                let var = row_norms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (out_d as f64);
-                if mean > 0.0 {
-                    step_delta_cv_sum += var.sqrt() / mean;
-                    cv_count += 1;
+    [("AdamW", 0u8), ("MuSgd", 1), ("NorMuon", 2), ("Cautious NorMuon", 3)]
+        .into_iter()
+        .map(|(label, kind)| {
+            let net = Sequential::new()
+                .push_named("l1", mk_lin(&init_w1, &init_b1, hid_d, in_d))
+                .push(Activation::Silu)
+                .push_named("l2", mk_lin(&init_w2, &init_b2, out_d, hid_d));
+            let sg = StandardGroups::from_module(&net);
+            let mut opt: Box<dyn Optimizer> = if kind == 0 {
+                Box::new(AdamW::new(sg.into_groups(0.03, 0.9, 1e-4)).unwrap())
+            } else {
+                let mut gs = sg.into_groups(0.06, 0.9, 1e-4);
+                if kind == 3 {
+                    gs.iter_mut().for_each(|g| g.cautious = true);
+                }
+                let mut o = MuSgd::with_weights(gs, MuSgdWeights { muon: 0.5, sgd: 0.5 }).unwrap();
+                if kind >= 2 {
+                    o = o.with_normuon(0.95).unwrap();
+                }
+                Box::new(o)
+            };
+            let (mut last_loss, mut cv_sum, mut cv_count, mut elapsed) =
+                (0.0f64, 0.0f64, 0usize, std::time::Duration::ZERO);
+            for step in 0..steps {
+                let lr_mult = 0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / steps as f64).cos());
+                opt.groups_mut().iter_mut().for_each(|g| g.lr = g.base_lr * lr_mult);
+                let w2_before = f32s(&net.named_parameters()[2].1);
+                let loss = net.forward(&x).unwrap().sub(&y_target).unwrap().square().unwrap().mean_all().unwrap();
+                last_loss = loss.item::<f32>().unwrap() as f64;
+                let grads = loss.backward().unwrap();
+                let t0 = std::time::Instant::now();
+                opt.step(&grads).unwrap();
+                elapsed += t0.elapsed();
+                if step >= steps / 2 {
+                    let w2_after = f32s(&net.named_parameters()[2].1);
+                    let norms: Vec<f64> = (0..out_d)
+                        .map(|r| {
+                            (0..hid_d)
+                                .map(|c| ((w2_after[r * hid_d + c] - w2_before[r * hid_d + c]) as f64).powi(2))
+                                .sum::<f64>()
+                                .sqrt()
+                        })
+                        .collect();
+                    let mean = norms.iter().sum::<f64>() / out_d as f64;
+                    let var = norms.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / out_d as f64;
+                    if mean > 0.0 {
+                        (cv_sum, cv_count) = (cv_sum + var.sqrt() / mean, cv_count + 1);
+                    }
+                }
+                if verbose && (step == 0 || (step + 1) % 20 == 0 || step + 1 == steps) {
+                    println!("  [{label:<16}] step {:>3}: loss = {:.6}", step + 1, last_loss);
                 }
             }
-            if verbose && (step == 0 || (step + 1) % 20 == 0 || step + 1 == steps) {
-                println!("  [{label:<16}] step {:>3}: loss = {:.6}", step + 1, last_loss);
+            let mean_cv = cv_sum / cv_count.max(1) as f64;
+            if verbose {
+                let us = elapsed.as_secs_f64() * 1e6 / steps.max(1) as f64;
+                println!("==> {label:<16} | final_loss = {last_loss:.6} | w2_row_update_CV = {mean_cv:.4} | opt_step = {us:.1} us");
             }
-        }
-        let mean_cv = step_delta_cv_sum / (cv_count.max(1) as f64);
-        let us_per_step = opt_elapsed.as_secs_f64() * 1e6 / (steps.max(1) as f64);
-        if verbose {
-            println!(
-                "==> {label:<16} | final_loss = {last_loss:.6} | w2_row_update_CV = {mean_cv:.4} | opt_step = {us_per_step:.1} us"
-            );
-        }
-        results.push((label, last_loss, mean_cv));
-    }
-    results
+            (label, last_loss, mean_cv)
+        })
+        .collect()
 }
 
 #[test]
 fn normuon_improves_neuron_utilization_and_converges() {
     let res = run_convergence_ab(25, false);
-    let (_, musgd_loss, musgd_cv) = res[1];
-    let (_, normuon_loss, normuon_cv) = res[2];
-    let (_, cautious_loss, _) = res[3];
-    assert!(normuon_loss.is_finite() && cautious_loss.is_finite());
-    assert!(normuon_loss < musgd_loss * 1.1, "normuon={normuon_loss} vs musgd={musgd_loss}");
-    assert!(normuon_cv < musgd_cv, "NorMuon should lower per-neuron update CV: {normuon_cv} vs {musgd_cv}");
+    assert!(res[2].1.is_finite() && res[3].1.is_finite());
+    assert!(res[2].1 < res[1].1 * 1.1, "normuon={} vs musgd={}", res[2].1, res[1].1);
+    assert!(res[2].2 < res[1].2, "NorMuon should lower per-neuron update CV: {} vs {}", res[2].2, res[1].2);
 }
 
 #[test]

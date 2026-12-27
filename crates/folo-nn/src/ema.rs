@@ -67,16 +67,16 @@ impl EmaPowerConfig {
 
     /// Validate all fields are finite and in range.
     pub fn validate(&self) -> Result<()> {
-        let ok = self.gamma_0.is_finite()
-            && self.gamma_0 >= 0.0
-            && self.rho.is_finite()
-            && self.rho >= 0.0
-            && self.lf_min.is_finite()
-            && self.lf_min > 0.0
-            && self.lf_min <= 1.0
-            && self.t_0.is_finite()
-            && self.t_0 >= 0.0;
-        if ok { Ok(()) } else { Err(Error::Invalid(format!("ModelEma: invalid PC-PEMA config {self:?}"))) }
+        let finite = [self.gamma_0, self.rho, self.lf_min, self.t_0].iter().all(|v| v.is_finite());
+        invalid_if!(
+            !finite
+                || self.gamma_0 < 0.0
+                || self.rho < 0.0
+                || !(self.lf_min > 0.0 && self.lf_min <= 1.0)
+                || self.t_0 < 0.0,
+            "ModelEma: invalid PC-PEMA config {self:?}"
+        );
+        Ok(())
     }
 
     /// Compute `PC-PEMA` decay `β_u` at update `u >= 1` with LR factor `lf`.
@@ -223,6 +223,10 @@ pub struct ModelEma<M: Module> {
 }
 
 impl<M: Module> ModelEma<M> {
+    fn tracked(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.cached.iter().filter(|c| is_tracked(c.kind, &c.tensor)).map(|c| (c.name.as_str(), &c.tensor))
+    }
+
     /// Track `source` in `module` with default decay 0.9999 and tau 2000.
     pub fn new(module: M, source: &dyn Module) -> Result<Self> {
         Self::with_params(module, source, EMA_DECAY, EMA_TAU)
@@ -587,11 +591,7 @@ pub trait EmaState {
 
 impl<M: Module> EmaState for ModelEma<M> {
     fn ema_tensors(&self) -> Vec<(String, Tensor)> {
-        self.cached
-            .iter()
-            .filter(|c| is_tracked(c.kind, &c.tensor))
-            .map(|c| (c.name.clone(), c.tensor.clone()))
-            .collect()
+        self.tracked().map(|(n, t)| (n.to_string(), t.clone())).collect()
     }
 
     fn updates(&self) -> u64 {
@@ -608,12 +608,7 @@ impl<M: Module> EmaState for ModelEma<M> {
         updates: u64,
         contract: EmaContract,
     ) -> Result<()> {
-        let mine: Vec<(&str, &Tensor)> = self
-            .cached
-            .iter()
-            .filter(|c| is_tracked(c.kind, &c.tensor))
-            .map(|c| (c.name.as_str(), &c.tensor))
-            .collect();
+        let mine: Vec<(&str, &Tensor)> = self.tracked().collect();
         let mut problems = Vec::new();
         for &(n, t) in &mine {
             match tensors.get(n) {
@@ -625,11 +620,12 @@ impl<M: Module> EmaState for ModelEma<M> {
             }
         }
         let names: HashSet<&str> = mine.iter().map(|&(n, _)| n).collect();
-        for n in tensors.keys() {
-            if !names.contains(n.as_str()) {
-                problems.push(format!("`ema.{n}` is not a tensor of this model"));
-            }
-        }
+        problems.extend(
+            tensors
+                .keys()
+                .filter(|n| !names.contains(n.as_str()))
+                .map(|n| format!("`ema.{n}` is not a tensor of this model")),
+        );
         if !problems.is_empty() {
             problems.sort();
             return Err(Error::Load(format!("EMA state: {}", problems.join("; "))));
@@ -659,7 +655,6 @@ mod tests {
 
     #[test]
     fn ema_special_ieee_and_pc_pema_contract() {
-        // Signed zeros, subnormals, and infinities match scalar bitwise (`simd/tests.rs` covers all lengths).
         let se = [
             0.0f32,
             -0.0,
@@ -692,12 +687,16 @@ mod tests {
 
         let scratch = EmaPowerConfig::new(0.0);
         scratch.validate().unwrap();
-        assert_eq!(scratch.decay_at(1, 1.0), 0.0);
         let d10 = scratch.decay_at(10, 1.0);
-        assert!((d10 - ((PEMA_GAMMA_0 + 1.0) * (-1.0f64 / 10.0).ln_1p()).exp()).abs() < 1e-14);
-        assert!(scratch.decay_at(10, 0.04) < d10);
-        assert_eq!(scratch.decay_at(50, 0.0001).to_bits(), scratch.decay_at(50, PEMA_LF_MIN).to_bits());
-        assert_eq!(scratch.decay_at(50, 1.5).to_bits(), scratch.decay_at(50, 1.0).to_bits());
+        assert_eq!(scratch.decay_at(1, 1.0), 0.0);
+        assert!(
+            (d10 - ((PEMA_GAMMA_0 + 1.0) * (-0.1f64).ln_1p()).exp()).abs() < 1e-14
+                && scratch.decay_at(10, 0.04) < d10
+        );
+        assert_eq!(
+            (scratch.decay_at(50, 0.0001).to_bits(), scratch.decay_at(50, 1.5).to_bits()),
+            (scratch.decay_at(50, PEMA_LF_MIN).to_bits(), scratch.decay_at(50, 1.0).to_bits())
+        );
 
         let xfer = EmaPowerConfig::new(39.0);
         let d1_xfer = xfer.decay_at(1, 1.0);
@@ -735,24 +734,19 @@ mod tests {
             assert!(bad.validate().is_err());
         }
         let zero_g = EmaPowerConfig { gamma_0: 0.0, rho: 1000.0, lf_min: 0.01, t_0: 0.0 };
+        let huge_eff = EmaPowerConfig { gamma_0: 1.0, ..zero_g };
         assert!(zero_g.validate().is_ok() && (zero_g.decay_at(10, 0.01) - 0.9).abs() < 1e-14);
-        let huge_eff = EmaPowerConfig { gamma_0: 1.0, rho: 1000.0, lf_min: 0.01, t_0: 0.0 };
         assert!(huge_eff.validate().is_ok() && huge_eff.decay_at(10, 0.01) == 0.0);
 
         let mut rng = folo_core::rng::Rng::seed(1);
-        let src = crate::Conv2d::new(crate::Conv2dConfig::new(3, 4, 1), &mut rng);
-        let mut ema = ModelEma::with_power(
-            crate::Conv2d::new(crate::Conv2dConfig::new(3, 4, 1), &mut rng),
-            &src,
-            EmaPowerConfig::new(5.0),
-        )
-        .unwrap();
+        let mk_conv = |r: &mut folo_core::rng::Rng| crate::Conv2d::new(crate::Conv2dConfig::new(3, 4, 1), r);
+        let src = mk_conv(&mut rng);
+        let mut ema = ModelEma::with_power(mk_conv(&mut rng), &src, EmaPowerConfig::new(5.0)).unwrap();
         let before = ema.module().weight.to_vec::<f32>().unwrap();
         assert!(ema.update_with_lf(&src, f64::NAN).is_err());
         assert_eq!((ema.module().weight.to_vec::<f32>().unwrap(), ema.updates()), (before, 0));
 
-        let bn_src = crate::BatchNorm2d::new(4);
-        let mut bn_ema = ModelEma::new(crate::BatchNorm2d::new(4), &bn_src).unwrap();
+        let mut bn_ema = ModelEma::new(crate::BatchNorm2d::new(4), &crate::BatchNorm2d::new(4)).unwrap();
         let ch = bn_ema.with_module_mut(|m| {
             m.train();
             m.weight.set_requires_grad(true);

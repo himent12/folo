@@ -309,9 +309,8 @@ pub type FileContents = (BTreeMap<String, String>, Vec<(String, Tensor)>);
 
 /// Tensors and metadata map of a checkpoint (what [`save_checkpoint`] writes).
 pub fn checkpoint_contents(meta: &Metadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
-    checkpoint_contents_with_adapters(meta, p, None)
+    checkpoint_contents_with_extras(meta, p, None, None)
 }
-
 /// [`checkpoint_contents`] with optional training-only distillation adapters (`distill_adapter.*`).
 ///
 /// Adapter tensors are written in [`Namespace::DistillAdapter`] (checkpoint-only, excluded from
@@ -323,7 +322,6 @@ pub fn checkpoint_contents_with_adapters(
 ) -> Result<FileContents> {
     checkpoint_contents_with_extras(meta, p, adapters, None)
 }
-
 /// [`checkpoint_contents`] with optional training-only modules (`distill_adapter.*` and `aux_head.*`).
 ///
 /// Both namespaces are checkpoint-only (excluded from `ema.*` and exported inference weights); all
@@ -336,12 +334,10 @@ pub fn checkpoint_contents_with_extras(
 ) -> Result<FileContents> {
     checkpoint_contents_any_with_extras(&FileMetadata::Detect(meta.clone()), p, adapters, aux_head)
 }
-
 /// Tensors and metadata map of a checkpoint for any task (what [`save_checkpoint_any`] writes).
 pub fn checkpoint_contents_any(meta: &FileMetadata, p: &CheckpointParts<'_>) -> Result<FileContents> {
     checkpoint_contents_any_with_extras(meta, p, None, None)
 }
-
 /// [`checkpoint_contents_any`] with optional training-only distillation adapters (`distill_adapter.*`).
 pub fn checkpoint_contents_any_with_adapters(
     meta: &FileMetadata,
@@ -384,21 +380,13 @@ pub fn checkpoint_contents_any_with_extras(
                 "invalid {label} tensor name `{}` (must start with `{label}.`)",
                 t.name
             );
-            if params_only {
-                ensure_err!(
-                    t.kind == crate::TensorKind::Parameter && t.tensor.dtype() == DType::F32,
-                    Invalid,
-                    "{label} tensor `{}` must be an F32 parameter",
-                    t.name
-                );
-            } else {
-                ensure_err!(
-                    t.tensor.dtype() == DType::F32,
-                    Invalid,
-                    "{label} tensor `{}` must be F32",
-                    t.name
-                );
-            }
+            ensure_err!(
+                t.tensor.dtype() == DType::F32 && (!params_only || t.kind == crate::TensorKind::Parameter),
+                Invalid,
+                "{label} tensor `{}` must be {}",
+                t.name,
+                if params_only { "an F32 parameter" } else { "F32" }
+            );
         }
         Ok(tensors)
     };
@@ -450,8 +438,7 @@ pub fn checkpoint_contents_any_with_extras(
 
 /// Write a checkpoint atomically to `path`.
 pub fn save_checkpoint(path: impl AsRef<Path>, meta: &Metadata, parts: &CheckpointParts<'_>) -> Result<()> {
-    let (map, tensors) = checkpoint_contents(meta, parts)?;
-    safetensors::write_file(path.as_ref(), Some(&map), &tensors)
+    save_checkpoint_any(path, &FileMetadata::Detect(meta.clone()), parts)
 }
 
 /// Write a checkpoint for any task atomically to `path`.
@@ -505,12 +492,20 @@ impl FoloFile {
         self.checkpoint().ok_or_else(|| Error::Load("not a checkpoint (folo.kind is `weights`)".into()))
     }
 
-    fn check_ema_presence(&self, c: &CheckpointMeta, has_ema: bool) -> Result<()> {
+    fn begin_resume(
+        &self,
+        model: &dyn Module,
+        has_ema: bool,
+        classes: Option<Vec<String>>,
+    ) -> Result<(&CheckpointMeta, LoadReport)> {
+        let c = self.require_checkpoint()?;
         match (has_ema, c.ema.is_some()) {
-            (true, false) => Err(Error::Load("the run has EMA but the checkpoint has none".into())),
-            (false, true) => Err(Error::Load("the checkpoint has EMA but the run has none".into())),
-            _ => Ok(()),
+            (true, false) => return Err(Error::Load("the run has EMA but the checkpoint has none".into())),
+            (false, true) => return Err(Error::Load("the checkpoint has EMA but the run has none".into())),
+            _ => {}
         }
+        let report = self.load(model, &LoadOptions { classes, ..LoadOptions::strict(Purpose::Training) })?;
+        Ok((c, report))
     }
 
     fn copy_named_tensor(&self, t: &crate::NamedTensor) -> Result<()> {
@@ -522,33 +517,27 @@ impl FoloFile {
     fn extra_namespace_problems(&self, ns: Namespace, live: &[crate::NamedTensor]) -> Vec<String> {
         let file_set: BTreeSet<&str> = self.names(ns).into_iter().collect();
         let live_set: BTreeSet<&str> = live.iter().map(|t| t.name.as_str()).collect();
-        let shapes_match = live.iter().all(|t| {
-            self.info(&t.name)
-                .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
-        });
-        if file_set == live_set && shapes_match {
-            return Vec::new();
-        }
-        let mut problems = Vec::new();
-        for n in live_set.difference(&file_set) {
-            problems.push(format!("missing `{n}`"));
-        }
-        for n in file_set.difference(&live_set) {
-            problems.push(format!("unexpected `{n}`"));
-        }
+        let mut problems: Vec<String> = live_set
+            .difference(&file_set)
+            .map(|n| format!("missing `{n}`"))
+            .chain(file_set.difference(&live_set).map(|n| format!("unexpected `{n}`")))
+            .collect();
+        let mut bad_dtype = false;
         for t in live {
-            if let Some(i) = self.info(&t.name)
-                && i.shape != t.tensor.dims()
-            {
-                problems.push(format!(
-                    "`{}` has shape {:?} in the checkpoint, {:?} in the run",
-                    t.name,
-                    i.shape,
-                    t.tensor.dims()
-                ));
+            if let Some(i) = self.info(&t.name) {
+                if i.shape != t.tensor.dims() {
+                    problems.push(format!(
+                        "`{}` has shape {:?} in the checkpoint, {:?} in the run",
+                        t.name,
+                        i.shape,
+                        t.tensor.dims()
+                    ));
+                } else if i.dtype.to_core() != Some(DType::F32) {
+                    bad_dtype = true;
+                }
             }
         }
-        if problems.is_empty() {
+        if problems.is_empty() && bad_dtype {
             problems.push("dtype mismatch".into());
         }
         problems
@@ -586,9 +575,7 @@ impl FoloFile {
         ema: Option<&mut dyn EmaState>,
         classes: Option<Vec<String>>,
     ) -> Result<Resumed> {
-        let c = self.require_checkpoint()?;
-        self.check_ema_presence(c, ema.is_some())?;
-        let report = self.load(model, &LoadOptions { classes, ..LoadOptions::strict(Purpose::Training) })?;
+        let (c, report) = self.begin_resume(model, ema.is_some(), classes)?;
 
         optimizer.apply_contract(&c.optim)?;
         let states = optim_state_keys(optimizer.kind());
@@ -635,7 +622,7 @@ impl FoloFile {
         classes: Option<Vec<String>>,
         allow_adapter_change: bool,
     ) -> Result<Resumed> {
-        let c = self.require_checkpoint()?;
+        self.require_checkpoint()?;
         let live_aux = aux_head.map(Module::named_tensors).unwrap_or_default();
         let aux_problems = self.extra_namespace_problems(Namespace::AuxHead, &live_aux);
         ensure_err!(
@@ -662,8 +649,7 @@ impl FoloFile {
             adapter_problems.join("; ")
         );
 
-        self.check_ema_presence(c, ema.is_some())?;
-        let report = self.load(model, &LoadOptions { classes, ..LoadOptions::strict(Purpose::Training) })?;
+        let (c, report) = self.begin_resume(model, ema.is_some(), classes)?;
 
         let mut reused_adapters = BTreeSet::new();
         {
@@ -672,9 +658,9 @@ impl FoloFile {
                 self.copy_named_tensor(t)?;
             }
             for t in &live_adapters {
-                if let Some(info) = self.info(&t.name)
-                    && info.shape == t.tensor.dims()
-                    && info.dtype.to_core() == Some(DType::F32)
+                if self
+                    .info(&t.name)
+                    .is_some_and(|i| i.shape == t.tensor.dims() && i.dtype.to_core() == Some(DType::F32))
                 {
                     self.copy_named_tensor(t)?;
                     reused_adapters.insert(t.name.as_str());
@@ -696,22 +682,19 @@ impl FoloFile {
             Load,
             "optimizer group mismatch on resume"
         );
+        fn non_adapter<'a>(it: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str> {
+            it.filter(|n| Namespace::of(n) != Namespace::DistillAdapter).collect()
+        }
         let mut adapted_contract = c.optim.clone();
         let mut live_param_set = BTreeSet::new();
         for (g, gc) in opt_groups.iter().zip(&mut adapted_contract.groups) {
-            let ours: BTreeSet<&str> = g
-                .params
-                .iter()
-                .map(|(n, _)| n.as_str())
-                .filter(|n| Namespace::of(n) != Namespace::DistillAdapter)
-                .collect();
-            let theirs: BTreeSet<&str> = gc
-                .params
-                .iter()
-                .map(String::as_str)
-                .filter(|n| Namespace::of(n) != Namespace::DistillAdapter)
-                .collect();
-            ensure_err!(ours == theirs, Load, "optimizer model parameter mismatch in group `{}`", g.name);
+            ensure_err!(
+                non_adapter(g.params.iter().map(|(n, _)| n.as_str()))
+                    == non_adapter(gc.params.iter().map(String::as_str)),
+                Load,
+                "optimizer model parameter mismatch in group `{}`",
+                g.name
+            );
             gc.params = g.params.iter().map(|(n, _)| n.clone()).collect();
             live_param_set.extend(g.params.iter().map(|(n, _)| n.as_str()));
         }

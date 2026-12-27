@@ -121,60 +121,60 @@ pub(crate) fn sum_sq_f32_slice(src: &[f32], scale: f32) -> f32 {
 
 #[inline]
 fn sum_sq_f32_scalar(src: &[f32], scale: f32) -> f32 {
-    if scale == 1.0 {
-        src.iter().fold(0.0f32, |sq, &v| sq + v * v)
-    } else {
-        src.iter().fold(0.0f32, |sq, &v| {
-            let vs = v * scale;
-            sq + vs * vs
-        })
-    }
+    src.iter().fold(0.0f32, |sq, &v| {
+        let vs = if scale == 1.0 { v } else { v * scale };
+        sq + vs * vs
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! avx2_reduce_f32 {
+    (@merge 4, $comb:ident, $a:ident) => ($comb($comb($a[0], $a[1]), $comb($a[2], $a[3])));
+    (@merge 2, $comb:ident, $a:ident) => ($comb($a[0], $a[1]));
+    ($src:expr, $unroll:tt, $comb:ident, |$ptr:ident, $off:ident| $load:expr) => {{
+        let (n, $ptr, mut i) = ($src.len(), $src.as_ptr(), 0usize);
+        let mut accs = [_mm256_setzero_ps(); $unroll];
+        while i + $unroll * 8 <= n {
+            // SAFETY: `i + $unroll * 8 <= n`.
+            unsafe {
+                for (k, a) in accs.iter_mut().enumerate() {
+                    let $off = i + k * 8;
+                    *a = $comb($load, *a);
+                }
+            }
+            i += $unroll * 8;
+        }
+        let mut acc = avx2_reduce_f32!(@merge $unroll, $comb, accs);
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let $off = i;
+                acc = $comb($load, acc);
+            }
+            i += 8;
+        }
+        let mut lanes = [0.0f32; 8];
+        // SAFETY: `lanes` holds 8 `f32` elements.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+        (lanes, &($src)[i..])
+    }};
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn sum_sq_f32_avx2<const SCALED: bool>(src: &[f32], scale: f32) -> f32 {
     use std::arch::x86_64::*;
-
-    let (n, ptr, vs) = (src.len(), src.as_ptr(), _mm256_set1_ps(scale));
-    let (mut acc0, mut acc1, mut acc2, mut acc3) =
-        (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
-    let mut i = 0;
-
-    macro_rules! sq8 {
-        ($off:expr) => {{
-            let mut v = _mm256_loadu_ps(ptr.add($off));
-            if SCALED {
-                v = _mm256_mul_ps(v, vs);
-            }
-            _mm256_mul_ps(v, v)
-        }};
-    }
-
-    while i + 32 <= n {
-        // SAFETY: `i + 32 <= n`.
-        unsafe {
-            acc0 = _mm256_add_ps(acc0, sq8!(i));
-            acc1 = _mm256_add_ps(acc1, sq8!(i + 8));
-            acc2 = _mm256_add_ps(acc2, sq8!(i + 16));
-            acc3 = _mm256_add_ps(acc3, sq8!(i + 24));
+    let vs = _mm256_set1_ps(scale);
+    let (lanes, tail) = avx2_reduce_f32!(src, 4, _mm256_add_ps, |ptr, off| {
+        let mut v = _mm256_loadu_ps(ptr.add(off));
+        if SCALED {
+            v = _mm256_mul_ps(v, vs);
         }
-        i += 32;
-    }
-    let mut acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`.
-        unsafe {
-            acc = _mm256_add_ps(acc, sq8!(i));
-        }
-        i += 8;
-    }
-    let mut lanes = [0.0f32; 8];
-    // SAFETY: `lanes` has 8 `f32` elements.
-    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
-    let vec_sum =
-        ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
-    vec_sum + sum_sq_f32_scalar(&src[i..], scale)
+        _mm256_mul_ps(v, v)
+    });
+    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+        + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+        + sum_sq_f32_scalar(tail, scale)
 }
 
 /// Maximum absolute value over `src` (`0.0` when empty).
@@ -187,32 +187,11 @@ fn max_abs_f32_slice(src: &[f32]) -> f32 {
 #[target_feature(enable = "avx2")]
 unsafe fn max_abs_f32_avx2(src: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
-    let (n, ptr) = (src.len(), src.as_ptr());
     let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
-    let (mut m0, mut m1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-    let mut i = 0;
-
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n`.
-        unsafe {
-            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(ptr.add(i)), abs_mask), m0);
-            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(ptr.add(i + 8)), abs_mask), m1);
-        }
-        i += 16;
-    }
-    let mut mv = _mm256_max_ps(m0, m1);
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`.
-        unsafe {
-            mv = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(ptr.add(i)), abs_mask), mv);
-        }
-        i += 8;
-    }
-    let mut lanes = [0.0f32; 8];
-    // SAFETY: `lanes` has 8 `f32` elements.
-    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), mv) };
-    src[i..].iter().fold(lanes.into_iter().fold(0.0f32, f32::max), |out, &v| out.max(v.abs()))
+    let (lanes, tail) = avx2_reduce_f32!(src, 2, _mm256_max_ps, |ptr, off| {
+        _mm256_and_ps(_mm256_loadu_ps(ptr.add(off)), abs_mask)
+    });
+    tail.iter().fold(lanes.into_iter().fold(0.0f32, f32::max), |out, &v| out.max(v.abs()))
 }
 
 /// In-place `buf[i] = (buf[i] * scale) / denom` (or `buf[i] / denom` when `scale == 1.0`).

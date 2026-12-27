@@ -195,6 +195,13 @@ fn run_winograd_gemms<const XI: usize>(
     }
 }
 
+#[inline(always)]
+fn part_range(total: usize, parts: usize, idx: usize) -> std::ops::Range<usize> {
+    let (base, rem) = (total / parts, total % parts);
+    let s = idx * base + idx.min(rem);
+    s..s + base + usize::from(idx < rem)
+}
+
 /// Shared single-pass / two-pass block-parallel Winograd driver for F(2x2) and F(4x4).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT: usize>(
@@ -258,18 +265,13 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         let optr = SendPtr(out_img.as_mut_ptr());
         let optr = &optr;
         if threads > 1 && (2 * blocks <= threads || (blocks < 2 * threads && c.saturating_mul(o) >= 8192)) {
-            let cparts = threads.div_ceil(blocks).min(c.div_ceil(8)).max(1);
-            let (base_c, rem_c) = (c / cparts, c % cparts);
-            let vlen = XI * c * tb;
+            let (cparts, vlen) = (threads.div_ceil(blocks).min(c.div_ceil(8)).max(1), XI * c * tb);
             let mut vall = crate::cpu::alloc_uninit(blocks * vlen);
-            let vptr = SendPtr(vall.as_mut_ptr());
-            let vptr = &vptr;
+            let vptr = &SendPtr(vall.as_mut_ptr());
             par_for(blocks * cparts, &|q| {
-                let (b, part) = (q / cparts, q % cparts);
-                let ci0 = part * base_c + part.min(rem_c);
-                let ci1 = ci0 + base_c + usize::from(part < rem_c);
-                // SAFETY: block `b`'s V is at `b * vlen`; this task owns rows `(xi, ci0..ci1)`.
-                in_tx(&planes_ref[ci0..ci1], ci0, blk(b), unsafe { vptr.0.add(b * vlen) });
+                let (b, ci) = (q / cparts, part_range(c, cparts, q % cparts));
+                // SAFETY: block `b`'s V is at `b * vlen`; this task owns rows `(xi, ci)`.
+                in_tx(&planes_ref[ci.clone()], ci.start, blk(b), unsafe { vptr.0.add(b * vlen) });
             });
             let vall_ref = &vall;
             let m_total =
@@ -278,20 +280,15 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             {
                 // Parallelize across the `XI` independent GEMM planes into `mall` before parallel `out_tx` over `o`.
                 let xi_parts = threads.div_ceil(blocks * pm).clamp(1, XI);
-                let (base_xi, rem_xi) = (XI / xi_parts, XI % xi_parts);
                 let mut mall = crate::cpu::alloc_uninit(m_total.unwrap());
-                let mptr = SendPtr(mall.as_mut_ptr());
-                let mptr = &mptr;
+                let mptr = &SendPtr(mall.as_mut_ptr());
                 par_for(blocks * pm * xi_parts, &|q| {
                     let (bp, xp) = (q / xi_parts, q % xi_parts);
                     let (b, part) = (bp / pm, bp % pm);
                     let (o0, o1) = (part * MR, ((part + 1) * MR).min(o));
-                    let mo = o1 - o0;
-                    let xi0 = xp * base_xi + xp.min(rem_xi);
-                    let xi1 = xi0 + base_xi + usize::from(xp < rem_xi);
-                    let v = &vall_ref[b * vlen..(b + 1) * vlen];
-                    let m_base = (b * o + o0) * XI * tb;
-                    for xi in xi0..xi1 {
+                    let (mo, v, m_base) =
+                        (o1 - o0, &vall_ref[b * vlen..(b + 1) * vlen], (b * o + o0) * XI * tb);
+                    for xi in part_range(XI, xi_parts, xp) {
                         let a = &u[(xi * pm + part) * c * MR..(xi * pm + part + 1) * c * MR];
                         let bv = &v[xi * c * tb..(xi + 1) * c * tb];
                         // SAFETY: `(b, part, xi)` owns disjoint `[m_base + xi * mo * tb .. + mo * tb]` in `mall`.
@@ -306,19 +303,21 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let (b, part) = (q / pm, q % pm);
                     let (o0, o1) = (part * MR, ((part + 1) * MR).min(o));
                     let m_base = (b * o + o0) * XI * tb;
-                    let m_slice = &mall_ref[m_base..m_base + XI * (o1 - o0) * tb];
-                    out_tx(m_slice, o0..o1, blk(b), planes_ref, optr.0);
+                    out_tx(
+                        &mall_ref[m_base..m_base + XI * (o1 - o0) * tb],
+                        o0..o1,
+                        blk(b),
+                        planes_ref,
+                        optr.0,
+                    );
                 });
                 crate::cpu::recycle(mall);
             } else {
                 let target_o = if c.saturating_mul(o) >= 16_384 { threads + threads / 2 } else { threads };
                 let oparts = target_o.div_ceil(blocks).min(pm).max(1);
-                let (base_s, rem_s) = (pm / oparts, pm % oparts);
                 par_for(blocks * oparts, &|q| {
-                    let (b, part) = (q / oparts, q % oparts);
-                    let s0 = part * base_s + part.min(rem_s);
-                    let s1 = s0 + base_s + usize::from(part < rem_s);
-                    let (o0, o1) = (s0 * MR, (s1 * MR).min(o));
+                    let (b, s) = (q / oparts, part_range(pm, oparts, q % oparts));
+                    let (o0, o1) = (s.start * MR, (s.end * MR).min(o));
                     let v = &vall_ref[b * vlen..(b + 1) * vlen];
                     with_scratch(XI * (o1 - o0) * tb, |m| {
                         let m = &mut m[..XI * (o1 - o0) * tb];

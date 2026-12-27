@@ -1,8 +1,5 @@
 #[cfg(target_arch = "x86_64")]
-use super::norm::{
-    check_finite_scalar, check_sum_sq_f64_scalar, scale2_scalar, scale2_slice, unscale_check_scalar,
-    unscale_check_sum_sq_scalar,
-};
+use super::norm::{scale_scalar, scale2_slice, scan_finite_scalar, scan_sum_sq_f64_scalar};
 #[cfg(target_arch = "x86_64")]
 use super::vec_ops::{axpby_scalar, muon_momentum_nesterov_scalar};
 use super::*;
@@ -51,14 +48,14 @@ fn avx2_kernels_match_scalar_bitwise() {
             let ((mut ps, mut bs), (mut pv, mut bv)) = ((p0.clone(), b0.clone()), (p0.clone(), b0.clone()));
             let (mut ns, mut nv, c0) = (p0.clone(), p0.clone(), SgdParams { mu: 0.0, ..c });
             if dec {
-                sgd_decoupled_mom_scalar(&mut ps, &g0, &mut bs, c, wd != 0.0);
+                sgd_scalar::<true, true>(&mut ps, &g0, &mut bs, c, wd != 0.0);
                 sgd_decoupled_slice(&mut pv, &g0, Some(&mut bv), c);
-                sgd_decoupled_nomom_scalar(&mut ns, &g0, c0, wd != 0.0);
+                sgd_scalar::<true, false>(&mut ns, &g0, &mut [], c0, wd != 0.0);
                 sgd_decoupled_slice(&mut nv, &g0, None, c0);
             } else {
-                sgd_coupled_mom_scalar(&mut ps, &g0, &mut bs, c, wd != 0.0);
+                sgd_scalar::<false, true>(&mut ps, &g0, &mut bs, c, wd != 0.0);
                 sgd_coupled_slice(&mut pv, &g0, Some(&mut bv), c);
-                sgd_coupled_nomom_scalar(&mut ns, &g0, c0, wd != 0.0);
+                sgd_scalar::<false, false>(&mut ns, &g0, &mut [], c0, wd != 0.0);
                 sgd_coupled_slice(&mut nv, &g0, None, c0);
             }
             bits_eq(&ps, &pv, &format!("sgd p n={n} dec={dec} wd={wd}"));
@@ -99,22 +96,33 @@ fn avx2_kernels_match_scalar_bitwise() {
         bits_eq(&us, &uv, &format!("muon u n={n}"));
 
         let ((mut as_, mut av), (mut qs, mut qv)) = ((p0.clone(), p0.clone()), (p0.clone(), p0.clone()));
-        assert_eq!(unscale_check_scalar(&mut as_, 0.25), unscale_check_slice(&mut av, 0.25));
+        assert_eq!(
+            unsafe { scan_finite_scalar::<true>(as_.as_mut_ptr(), as_.len(), 0.25) },
+            unscale_check_slice(&mut av, 0.25)
+        );
         bits_eq(&as_, &av, &format!("unscale n={n}"));
-        let ((fs, sqs), (fv, sqv)) =
-            (unscale_check_sum_sq_scalar(&mut qs, 0.25), unscale_check_sum_sq_slice(&mut qv, 0.25));
+        let ((fs, sqs), (fv, sqv)) = (
+            unsafe { scan_sum_sq_f64_scalar::<true, true>(qs.as_mut_ptr(), qs.len(), 0.25) },
+            unscale_check_sum_sq_slice(&mut qv, 0.25),
+        );
         assert_eq!(fs, fv);
         bits_eq(&qs, &qv, &format!("unscale_sum_sq buf n={n}"));
         rel_eq(sqs, sqv, &format!("unscale_sum_sq n={n}"));
         rel_eq(sqs, sum_sq_f64_slice(&qv), &format!("sum_sq_f64 n={n}"));
 
         let (mut s2s, mut s2v) = (p0.clone(), p0.clone());
-        scale2_scalar(&mut s2s, 1e-19, 2.5e-20);
+        scale_scalar::<true>(&mut s2s, 1e-19, 2.5e-20);
         scale2_slice(&mut s2v, 1e-19, 2.5e-20);
         bits_eq(&s2s, &s2v, &format!("scale2 n={n}"));
 
-        assert_eq!(check_finite_scalar(&p0), check_finite_slice(&p0));
-        let ((cfs, csqs), (cfv, csqv)) = (check_sum_sq_f64_scalar(&p0), check_sum_sq_f64_slice(&p0));
+        assert_eq!(
+            unsafe { scan_finite_scalar::<false>(p0.as_ptr().cast_mut(), p0.len(), 1.0) },
+            check_finite_slice(&p0)
+        );
+        let ((cfs, csqs), (cfv, csqv)) = (
+            unsafe { scan_sum_sq_f64_scalar::<false, true>(p0.as_ptr().cast_mut(), p0.len(), 1.0) },
+            check_sum_sq_f64_slice(&p0),
+        );
         assert_eq!(cfs, cfv);
         rel_eq(csqs, csqv, &format!("check_sum_sq n={n}"));
     }

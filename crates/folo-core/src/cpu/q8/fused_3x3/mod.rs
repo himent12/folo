@@ -124,15 +124,6 @@ macro_rules! walk_3x3_taps {
 }
 pub(super) use walk_3x3_taps;
 
-#[inline]
-fn par_or_seq(n: usize, par: bool, f: impl Fn(usize) + Sync) {
-    if par && n > 1 {
-        crate::cpu::par_for(n, &f);
-    } else {
-        (0..n).for_each(f);
-    }
-}
-
 mod kernels;
 use kernels::{avx2_3x3, avx512vnni_3x3, vnni_3x3};
 
@@ -329,9 +320,9 @@ pub(super) unsafe fn try_run_3x3_strip(
             };
             fill_row(p, gsrcs, img, 0, group_stride, r as isize - 1, dst);
         };
-        par_or_seq(p.n * padded_rows, total_words >= (1 << 14) && threads > 1, fill_one);
+        crate::cpu::run_par(p.n * padded_rows, total_words >= (1 << 14) && threads > 1, fill_one);
         let shared_slice: &[u32] = &shared[..total_words];
-        par_or_seq(tasks, true, |t| {
+        crate::cpu::run_par(tasks, true, |t| {
             let (img, rest) = (t / (rbs * obs), t % (rbs * obs));
             let (ob, rb) = (rest / rbs, rest % rbs);
             let (oy0, oy1) = (rb * row_blk, ((rb + 1) * row_blk).min(p.oh));
@@ -423,7 +414,7 @@ pub(super) unsafe fn try_run_3x3_strip(
             }
         });
     };
-    par_or_seq(tasks, true, run_task);
+    crate::cpu::run_par(tasks, true, run_task);
     true
 }
 

@@ -9,8 +9,8 @@ use super::cautious::{adamw_cautious_slice, cautious_mask_and_scale_tensor};
 use super::simd::{AdamWParams, adamw_slice};
 use super::{
     GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract,
-    check_grad_shape, collect_f16_shadow_indices, collect_state, cpu_fast_disjoint, for_each_param_planned,
-    group_contract, refresh_f16_shadows, step_many_per_param, validate_groups,
+    check_grad_shape, collect_f16_shadow_indices, collect_state, cpu_fast_disjoint, group_contract,
+    impl_optim_basics, refresh_f16_shadows, run_remaining_planned, step_many_per_param, validate_groups,
 };
 use crate::{Error, Result};
 
@@ -122,17 +122,7 @@ fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: AdamWParams, cautio
 }
 
 impl Optimizer for AdamW {
-    fn kind(&self) -> OptimKind {
-        OptimKind::AdamW
-    }
-
-    fn groups(&self) -> &[ParamGroup] {
-        &self.groups
-    }
-
-    fn groups_mut(&mut self) -> &mut [ParamGroup] {
-        &mut self.groups
-    }
+    impl_optim_basics!(AdamW, groups, step);
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
         self.plan.sync(&self.groups);
@@ -156,17 +146,12 @@ impl Optimizer for AdamW {
                 |gi, pi| vec![&state[gi][pi].0, &state[gi][pi].1],
             )?
         };
-        if done.as_ref().is_none_or(|d| !d.all_done()) {
-            for_each_param_planned(plan, groups, grads, |gi, pi| {
-                if done.as_ref().is_some_and(|d| d.is_done(gi, pi)) {
-                    return Ok(());
-                }
-                let grp = &groups[gi];
-                let Some(g) = grads.grad(&grp.params[pi].1) else { return Ok(()) };
-                let (m, v) = &state[gi][pi];
-                update(&grp.params[pi].1, g, m, v, params_for(grp, param_steps[gi][pi]), grp.cautious)
-            })?;
-        }
+        run_remaining_planned(done.as_ref(), plan, groups, grads, |gi, pi| {
+            let grp = &groups[gi];
+            let Some(g) = grads.grad(&grp.params[pi].1) else { return Ok(()) };
+            let (m, v) = &state[gi][pi];
+            update(&grp.params[pi].1, g, m, v, params_for(grp, param_steps[gi][pi]), grp.cautious)
+        })?;
         for (gi, g) in self.groups.iter().enumerate() {
             for (pi, (_, p)) in g.params.iter().enumerate() {
                 if grads.grad(p).is_some() {
@@ -176,10 +161,6 @@ impl Optimizer for AdamW {
         }
         self.step += 1;
         refresh_f16_shadows(&self.groups, &f16_shadows)
-    }
-
-    fn step_count(&self) -> u64 {
-        self.step
     }
 
     fn contract(&self) -> OptimContract {

@@ -23,14 +23,35 @@ fn check_ps_grad(g: &Tensor, dev: Device, dims: [usize; 4], op: &'static str) ->
     Ok(())
 }
 
-fn run_ps_chunks(buf: &mut [f32], chunk: usize, parallel: bool, f: &(impl Fn(usize, &mut [f32]) + Sync)) {
-    if parallel {
-        crate::cpu::par_chunks(buf, chunk, f);
-    } else {
-        for (i, c) in buf.chunks_exact_mut(chunk).enumerate() {
-            f(i, c);
-        }
+fn track_peak_suppress<F>(
+    out: Tensor,
+    cls: &Tensor,
+    alpha_raw: &Tensor,
+    gate_logit: &Tensor,
+    dims: [usize; 4],
+    bwd: F,
+) -> Tensor
+where
+    F: Fn(&Tensor, &Tensor, &Tensor, &Tensor, [bool; 3]) -> Result<SmallVec<[Option<Tensor>; 2]>>
+        + Send
+        + Sync
+        + 'static,
+{
+    const OP: &str = "peak_suppress";
+    if !Tensor::needs_track(&[cls, alpha_raw, gate_logit]) {
+        return out;
     }
+    let (cls_inp, cls_d) = (cls.clone(), cls.detach());
+    let (alpha_inp, alpha_d) = (alpha_raw.clone(), alpha_raw.detach());
+    let (gate_inp, gate_d) = (gate_logit.clone(), gate_logit.detach());
+    out.track_saved_cells(OP, &[cls, alpha_raw, gate_logit], SmallVec::new(), move |g| {
+        check_ps_grad(g, cls_d.device(), dims, OP)?;
+        let need = [cls_inp.requires_grad(), alpha_inp.requires_grad(), gate_inp.requires_grad()];
+        if !need.iter().any(|&v| v) {
+            return Ok(grads![None, None, None]);
+        }
+        bwd(&cls_d, &alpha_d, &gate_d, g, need)
+    })
 }
 
 impl Tensor {
@@ -161,17 +182,14 @@ impl Tensor {
                 return Err(bad(iou));
             }
         }
-        let be = box_raw.backend()?;
-        let eff_alpha = if iou_raw.is_some() { iou_alpha } else { 0.0 };
-        let r = if let Some(iou) = iou_raw {
-            with_views_dyn(&[box_raw, cls_raw, anchors, iou], |v| {
-                be.detect_candidates_with_iou(v[0], v[1], Some(v[3]), v[2], p, eff_alpha)
-            })
-        } else {
-            with_views_dyn(&[box_raw, cls_raw, anchors], |v| {
-                be.detect_candidates_with_iou(v[0], v[1], None, v[2], p, 0.0)
-            })
-        };
+        let (be, eff_alpha) = (box_raw.backend()?, if iou_raw.is_some() { iou_alpha } else { 0.0 });
+        let mut ts: SmallVec<[&Tensor; 4]> = smallvec::smallvec![box_raw, cls_raw, anchors];
+        if let Some(iou) = iou_raw {
+            ts.push(iou);
+        }
+        let r = with_views_dyn(&ts, |v| {
+            be.detect_candidates_with_iou(v[0], v[1], (v.len() == 4).then(|| v[3]), v[2], p, eff_alpha)
+        });
         wrap_opt(r, || Shape::new(&[b, 1 + DETECT_RECORD_WORDS * a]), OP)
     }
 
@@ -313,35 +331,23 @@ impl Tensor {
         };
 
         let out = Tensor::wrap(ys, self.shape().clone(), OP)?;
-        if !Tensor::needs_track(&[self, alpha_raw, gate_logit]) {
-            return Ok(out);
-        }
-        let (cls_inp, cls_d) = (self.clone(), self.detach());
-        let (alpha_inp, alpha_d) = (alpha_raw.clone(), alpha_raw.detach());
-        let (gate_inp, gate_d) = (gate_logit.clone(), gate_logit.detach());
-        Ok(out.track_saved_cells(OP, &[self, alpha_raw, gate_logit], SmallVec::new(), move |g| {
-            check_ps_grad(g, cls_d.device(), [b, c, h, w], OP)?;
-            let need = [cls_inp.requires_grad(), alpha_inp.requires_grad(), gate_inp.requires_grad()];
-            if !need.iter().any(|&v| v) {
-                return Ok(grads![None, None, None]);
-            }
-            let be = cls_d.backend()?;
+        Ok(track_peak_suppress(out, self, alpha_raw, gate_logit, [b, c, h, w], move |cd, ad, gd, g, need| {
+            let be = cd.backend()?;
             let g_use = if g.dtype() == DType::F16 && !be.computes_f16() {
                 g.to_dtype(DType::F32)?
             } else {
                 g.clone()
             };
-            let res =
-                opt_unsupported(with_views_of([&cls_d, &alpha_d, &gate_d, &g_use], |[cv, av, gv, dyv]| {
-                    be.peak_suppress_backward(cv, av, gv, dyv, need)
-                }))?;
+            let res = opt_unsupported(with_views_of([cd, ad, gd, &g_use], |[cv, av, gv, dyv]| {
+                be.peak_suppress_backward(cv, av, gv, dyv, need)
+            }))?;
             let Some([dcs, das, dgs]) = res else {
-                return peak_suppress_backward_composite(&cls_d, &alpha_d, &gate_d, &g_use, need);
+                return peak_suppress_backward_composite(cd, ad, gd, &g_use, need);
             };
             Ok(grads![
-                dcs.map(|s| Tensor::wrap(s, cls_d.shape().clone(), OP)).transpose()?,
+                dcs.map(|s| Tensor::wrap(s, cd.shape().clone(), OP)).transpose()?,
                 das.map(|s| cast_dtype(Tensor::wrap(s, Shape::new(&[c]), OP)?, alpha_dt)).transpose()?,
-                dgs.map(|s| Tensor::wrap(s, gate_d.shape().clone(), OP)).transpose()?,
+                dgs.map(|s| Tensor::wrap(s, gd.shape().clone(), OP)).transpose()?,
             ])
         }))
     }
@@ -401,48 +407,28 @@ fn ps_window_argmax(plane: &[f32], h: usize, w: usize, y: usize, x: usize) -> (f
 fn peak_suppress_cpu_f32(cls: &Tensor, alpha_raw: &Tensor, gate_logit: &Tensor) -> Result<Tensor> {
     const OP: &str = "peak_suppress";
     let (b, c, h, w) = cls.dims4()?;
-    let hw = h * w;
-    let total = b * c * hw;
+    let (hw, total) = (h * w, b * c * h * w);
     let out_vec = with_views_of([cls, alpha_raw, gate_logit], |[cv, av, gv]| -> Result<Vec<f32>> {
-        let cs = crate::cpu::contiguous_f32(&cv, OP)?;
-        let als = crate::cpu::contiguous_f32(&av, OP)?;
-        let gs = crate::cpu::contiguous_f32(&gv, OP)?;
+        let [cs, als, gs] = [cv, av, gv].map(|v| crate::cpu::contiguous_f32(&v, OP));
+        let (cs, als, gs) = (cs?, als?, gs?);
         let alphas: Vec<f32> = als.iter().map(|&v| ps_softplus_f32(v)).collect();
         let gates: Vec<f32> = gs.iter().map(|&v| ps_sigmoid_f32(v)).collect();
         let mut dst = crate::cpu::alloc_uninit(total);
-        let run_plane = |pl: usize, out_p: &mut [f32]| {
-            let bi = pl / c;
-            let ci = pl % c;
-            let a = alphas[ci];
-            let g_b = &gates[bi * hw..(bi + 1) * hw];
-            let z_p = &cs[pl * hw..(pl + 1) * hw];
+        crate::cpu::run_par_chunks(&mut dst, hw, total >= crate::cpu::PAR_MIN && b * c > 1, |pl, out_p| {
+            let (a, g_b, z_p) = (alphas[pl % c], &gates[(pl / c) * hw..], &cs[pl * hw..(pl + 1) * hw]);
             for y in 0..h {
-                let row = y * w;
                 for x in 0..w {
-                    let idx = row + x;
+                    let idx = y * w + x;
                     let (m, _) = ps_window_argmax(z_p, h, w, y, x);
-                    let z = z_p[idx];
-                    out_p[idx] = z - ((m - z) * g_b[idx]) * a;
+                    out_p[idx] = z_p[idx] - ((m - z_p[idx]) * g_b[idx]) * a;
                 }
             }
-        };
-        run_ps_chunks(&mut dst, hw, total >= crate::cpu::PAR_MIN && b * c > 1, &run_plane);
+        });
         Ok(dst)
     })?;
     let out = Tensor::from_storage(Storage::Cpu(CpuStorage::F32(out_vec)), cls.shape().clone())?;
-    if !Tensor::needs_track(&[cls, alpha_raw, gate_logit]) {
-        return Ok(out);
-    }
-    let (cls_inp, cls_d) = (cls.clone(), cls.detach());
-    let (alpha_inp, alpha_d) = (alpha_raw.clone(), alpha_raw.detach());
-    let (gate_inp, gate_d) = (gate_logit.clone(), gate_logit.detach());
-    Ok(out.track_saved_cells(OP, &[cls, alpha_raw, gate_logit], SmallVec::new(), move |g| {
-        check_ps_grad(g, cls_d.device(), [b, c, h, w], OP)?;
-        let need = [cls_inp.requires_grad(), alpha_inp.requires_grad(), gate_inp.requires_grad()];
-        if !need.iter().any(|&v| v) {
-            return Ok(grads![None, None, None]);
-        }
-        peak_suppress_backward_cpu_f32(&cls_d, &alpha_d, &gate_d, &to_f32_detached(g)?, need)
+    Ok(track_peak_suppress(out, cls, alpha_raw, gate_logit, [b, c, h, w], |cd, ad, gd, g, need| {
+        peak_suppress_backward_cpu_f32(cd, ad, gd, &to_f32_detached(g)?, need)
     }))
 }
 
@@ -455,123 +441,88 @@ fn peak_suppress_backward_cpu_f32(
 ) -> Result<SmallVec<[Option<Tensor>; 2]>> {
     const OP: &str = "peak_suppress_backward";
     let (b, c, h, w) = cls.dims4()?;
-    let hw = h * w;
-    let total = b * c * hw;
+    let (hw, total) = (h * w, b * c * h * w);
     type PeakSuppressGradVecs = (Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<f32>>);
     let (dc_v, da_v, dg_v) = with_views_of(
         [cls, alpha_raw, gate_logit, grad],
         |[cv, av, gv, dyv]| -> Result<PeakSuppressGradVecs> {
-            let cs = crate::cpu::contiguous_f32(&cv, OP)?;
-            let als = crate::cpu::contiguous_f32(&av, OP)?;
-            let gs = crate::cpu::contiguous_f32(&gv, OP)?;
-            let dys = crate::cpu::contiguous_f32(&dyv, OP)?;
+            let [cs, als, gs, dys] = [cv, av, gv, dyv].map(|v| crate::cpu::contiguous_f32(&v, OP));
+            let (cs, als, gs, dys) = (cs?, als?, gs?, dys?);
             let alphas: Vec<f32> = als.iter().map(|&v| ps_softplus_f32(v)).collect();
             let gates: Vec<f32> = gs.iter().map(|&v| ps_sigmoid_f32(v)).collect();
-
-            let dc_out = if need[0] {
-                let mut dc = crate::cpu::alloc_zeroed(total);
-                let run_plane = |pl: usize, dc_p: &mut [f32]| {
-                    let bi = pl / c;
-                    let ci = pl % c;
-                    let a = alphas[ci];
-                    let g_b = &gates[bi * hw..(bi + 1) * hw];
-                    let z_p = &cs[pl * hw..(pl + 1) * hw];
-                    let dy_p = &dys[pl * hw..(pl + 1) * hw];
-                    for y in 0..h {
-                        let row = y * w;
-                        for x in 0..w {
-                            let idx = row + x;
-                            let (_, win) = ps_window_argmax(z_p, h, w, y, x);
-                            let dy = dy_p[idx];
-                            let w_p = a * g_b[idx];
-                            if win == idx && w_p.is_finite() {
-                                dc_p[idx] += dy;
-                            } else {
-                                dc_p[idx] += dy * (1.0 + w_p);
-                                dc_p[win] -= dy * w_p;
-                            }
-                        }
+            let par_pl = total >= crate::cpu::PAR_MIN && b * c > 1;
+            #[allow(clippy::too_many_arguments)]
+            fn visit_plane(
+                cs: &[f32],
+                dys: &[f32],
+                gates: &[f32],
+                c: usize,
+                h: usize,
+                w: usize,
+                pl: usize,
+                mut f: impl FnMut(usize, f32, usize, f32, f32),
+            ) {
+                let hw = h * w;
+                let (z_p, dy_p) = (&cs[pl * hw..(pl + 1) * hw], &dys[pl * hw..(pl + 1) * hw]);
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = y * w + x;
+                        let (m, win) = ps_window_argmax(z_p, h, w, y, x);
+                        f(idx, m - z_p[idx], win, dy_p[idx], gates[(pl / c) * hw + idx]);
                     }
-                };
-                run_ps_chunks(&mut dc, hw, total >= crate::cpu::PAR_MIN && b * c > 1, &run_plane);
-                Some(dc)
-            } else {
-                None
-            };
-
-            let da_out = if need[1] {
-                let mut per_plane = vec![0.0f32; b * c];
-                let run_alpha = |pl: usize, slot: &mut [f32]| {
-                    let bi = pl / c;
-                    let g_b = &gates[bi * hw..(bi + 1) * hw];
-                    let z_p = &cs[pl * hw..(pl + 1) * hw];
-                    let dy_p = &dys[pl * hw..(pl + 1) * hw];
-                    let mut sum = 0.0f32;
-                    for y in 0..h {
-                        let row = y * w;
-                        for x in 0..w {
-                            let idx = row + x;
-                            let (m, _) = ps_window_argmax(z_p, h, w, y, x);
-                            sum -= (dy_p[idx] * g_b[idx]) * (m - z_p[idx]);
-                        }
-                    }
-                    slot[0] = sum;
-                };
-                run_ps_chunks(&mut per_plane, 1, total >= crate::cpu::PAR_MIN && b * c > 1, &run_alpha);
-                let mut da = vec![0.0f32; c];
-                for ci in 0..c {
-                    let mut s = 0.0f32;
-                    for bi in 0..b {
-                        s += per_plane[bi * c + ci];
-                    }
-                    da[ci] = s * ps_sigmoid_f32(als[ci]);
                 }
-                Some(da)
-            } else {
-                None
-            };
-
-            let dg_out = if need[2] {
-                let mut dg = crate::cpu::alloc_zeroed(b * hw);
-                let run_batch = |bi: usize, dg_b: &mut [f32]| {
-                    let g_b = &gates[bi * hw..(bi + 1) * hw];
-                    for (ci, &a) in alphas.iter().enumerate() {
-                        let pl = bi * c + ci;
-                        let z_p = &cs[pl * hw..(pl + 1) * hw];
-                        let dy_p = &dys[pl * hw..(pl + 1) * hw];
-                        for y in 0..h {
-                            let row = y * w;
-                            for x in 0..w {
-                                let idx = row + x;
-                                let (m, _) = ps_window_argmax(z_p, h, w, y, x);
-                                dg_b[idx] -= (dy_p[idx] * a) * (m - z_p[idx]);
-                            }
+            }
+            let dc_out = need[0].then(|| {
+                let mut dc = crate::cpu::alloc_zeroed(total);
+                crate::cpu::run_par_chunks(&mut dc, hw, par_pl, |pl, dc_p| {
+                    let a = alphas[pl % c];
+                    visit_plane(&cs, &dys, &gates, c, h, w, pl, |idx, _, win, dy, g| {
+                        let w_p = a * g;
+                        if win == idx && w_p.is_finite() {
+                            dc_p[idx] += dy;
+                        } else {
+                            dc_p[idx] += dy * (1.0 + w_p);
+                            dc_p[win] -= dy * w_p;
                         }
+                    });
+                });
+                dc
+            });
+            let da_out = need[1].then(|| {
+                let mut per_plane = vec![0.0f32; b * c];
+                crate::cpu::run_par_chunks(&mut per_plane, 1, par_pl, |pl, slot| {
+                    let mut sum = 0.0f32;
+                    visit_plane(&cs, &dys, &gates, c, h, w, pl, |_, diff, _, dy, g| sum -= (dy * g) * diff);
+                    slot[0] = sum;
+                });
+                (0..c)
+                    .map(|ci| (0..b).map(|bi| per_plane[bi * c + ci]).sum::<f32>() * ps_sigmoid_f32(als[ci]))
+                    .collect()
+            });
+            let dg_out = need[2].then(|| {
+                let mut dg = crate::cpu::alloc_zeroed(b * hw);
+                crate::cpu::run_par_chunks(&mut dg, hw, total >= crate::cpu::PAR_MIN && b > 1, |bi, dg_b| {
+                    for (ci, &a) in alphas.iter().enumerate() {
+                        visit_plane(&cs, &dys, &gates, c, h, w, bi * c + ci, |idx, diff, _, dy, _| {
+                            dg_b[idx] -= (dy * a) * diff;
+                        });
                     }
-                    for idx in 0..hw {
-                        let g = g_b[idx];
-                        dg_b[idx] *= g * (1.0 - g);
-                    }
-                };
-                run_ps_chunks(&mut dg, hw, total >= crate::cpu::PAR_MIN && b > 1, &run_batch);
-                Some(dg)
-            } else {
-                None
-            };
-
+                    dg_b.iter_mut().zip(&gates[bi * hw..]).for_each(|(d, &g)| *d *= g * (1.0 - g));
+                });
+                dg
+            });
             Ok((dc_out, da_out, dg_out))
         },
     )?;
 
-    let dc = dc_v
-        .map(|v| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(v)), cls.shape().clone()))
-        .transpose()?;
-    let da =
-        da_v.map(|v| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(v)), Shape::new(&[c]))).transpose()?;
-    let dg = dg_v
-        .map(|v| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(v)), gate_logit.shape().clone()))
-        .transpose()?;
-    Ok(grads![dc, da, dg])
+    let to_cpu = |v: Option<Vec<f32>>, shape: Shape| {
+        v.map(|d| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(d)), shape)).transpose()
+    };
+    Ok(grads![
+        to_cpu(dc_v, cls.shape().clone())?,
+        to_cpu(da_v, Shape::new(&[c]))?,
+        to_cpu(dg_v, gate_logit.shape().clone())?,
+    ])
 }
 
 fn peak_suppress_composite(cls: &Tensor, alpha_raw: &Tensor, gate_logit: &Tensor) -> Result<Tensor> {
@@ -590,27 +541,14 @@ fn peak_suppress_backward_composite(
     grad: &Tensor,
     need: [bool; 3],
 ) -> Result<SmallVec<[Option<Tensor>; 2]>> {
-    let (_, c, _, _) = cls.dims4()?;
     let g32 = to_f32_detached(grad)?;
     let [dc32, da32, dg32] = crate::with_grad(|| -> Result<[Option<Tensor>; 3]> {
-        let (mut z, mut a, mut gl) =
-            (to_f32_detached(cls)?, to_f32_detached(alpha_raw)?, to_f32_detached(gate_logit)?);
-        if need[0] {
-            z = z.requires_grad_();
-        }
-        if need[1] {
-            a = a.requires_grad_();
-        }
-        if need[2] {
-            gl = gl.requires_grad_();
-        }
-        let y = z.sub(
-            &z.max_pool2d(3, 1, 1)?
-                .sub(&z)?
-                .mul(&gl.sigmoid()?)?
-                .mul(&a.softplus()?.reshape([1, c, 1, 1])?)?,
-        )?;
-        let mut gm = y.backward_with_consuming(&g32)?;
+        let prep = |t: &Tensor, req: bool| -> Result<Tensor> {
+            let d = to_f32_detached(t)?;
+            Ok(if req { d.requires_grad_() } else { d })
+        };
+        let (z, a, gl) = (prep(cls, need[0])?, prep(alpha_raw, need[1])?, prep(gate_logit, need[2])?);
+        let mut gm = peak_suppress_composite(&z, &a, &gl)?.backward_with_consuming(&g32)?;
         Ok([
             need[0].then(|| gm.remove(&z)).flatten(),
             need[1].then(|| gm.remove(&a)).flatten(),

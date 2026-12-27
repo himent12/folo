@@ -1,20 +1,11 @@
 //! conv2d throughput at YOLO-typical shapes: `cargo bench -p folo-core --bench conv`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use folo_core::rng::Rng;
 use folo_core::{Result, Tensor, no_grad};
 
-fn bench(budget: Duration, mut f: impl FnMut()) -> Duration {
-    f();
-    let (mut best, start, mut runs) = (Duration::MAX, Instant::now(), 0);
-    while runs < 3 || start.elapsed() < budget {
-        let t = Instant::now();
-        f();
-        (best, runs) = (best.min(t.elapsed()), runs + 1);
-    }
-    best
-}
+mod common;
 
 fn main() -> Result<()> {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
@@ -52,14 +43,14 @@ fn main() -> Result<()> {
         let flops = 2.0 * (n * o * oh * oh * (c / groups) * k * k) as f64;
         let fwd = {
             let _g = no_grad();
-            bench(budget, || {
+            common::best_dur(budget, 3, || {
                 std::hint::black_box(x.conv2d(&w, None, stride, p, 1, groups).unwrap());
             })
         };
         let gy = Tensor::randn([n, o, oh, oh], 0.0, 1.0, &mut rng);
         let back = |xr: &Tensor, wr: &Tensor| {
             let y = xr.conv2d(wr, None, stride, p, 1, groups).unwrap();
-            bench(budget, || {
+            common::best_dur(budget, 3, || {
                 std::hint::black_box(y.backward_with(&gy).unwrap());
             })
         };

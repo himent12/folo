@@ -10,7 +10,7 @@ use folo_core::{Grads, Tensor};
 use folo_nn::optim::{Optimizer, ParamGroup, Sgd};
 use folo_nn::{
     Activation, Concat, Conv2d, Conv2dConfig, ConvBnAct, Forward, Layer, MaxPool2d, Module, ModuleList,
-    Result, Sequential, Upsample,
+    Result, Sequential, Upsample, impl_module_children,
 };
 
 fn conv(c1: usize, c2: usize, k: usize, s: usize, rng: &mut Rng) -> ConvBnAct {
@@ -23,21 +23,11 @@ fn cat<T: Borrow<Tensor>>(xs: &[T]) -> Result<Tensor> {
     Concat::channels().forward(xs)
 }
 
-macro_rules! impl_module {
-    ($ty:ty => $($field:ident),+ $(,)?) => {
-        impl Module for $ty {
-            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-                $(f(stringify!($field), &self.$field);)+
-            }
-        }
-    };
-}
-
 struct Bottleneck {
     cv1: ConvBnAct,
     cv2: ConvBnAct,
 }
-impl_module!(Bottleneck => cv1, cv2);
+impl_module_children!(Bottleneck => cv1, cv2);
 impl Bottleneck {
     fn new(c: usize, e: f64, rng: &mut Rng) -> Self {
         let h = (c as f64 * e) as usize;
@@ -51,27 +41,23 @@ impl Forward for Bottleneck {
 }
 
 struct C3k {
-    cv1: ConvBnAct,
-    cv2: ConvBnAct,
-    cv3: ConvBnAct,
+    cv: [ConvBnAct; 3],
     blocks: ModuleList<Bottleneck>,
 }
-impl_module!(C3k => cv1, cv2, cv3, blocks);
+impl_module_children!(C3k => (each "cv": cv), blocks);
 impl C3k {
     fn new(c1: usize, c2: usize, rng: &mut Rng) -> Self {
         let h = c2 / 2;
         Self {
-            cv1: conv(c1, h, 1, 1, rng),
-            cv2: conv(c1, h, 1, 1, rng),
-            cv3: conv(2 * h, c2, 1, 1, rng),
+            cv: [conv(c1, h, 1, 1, rng), conv(c1, h, 1, 1, rng), conv(2 * h, c2, 1, 1, rng)],
             blocks: ModuleList::new(vec![Bottleneck::new(h, 1.0, rng), Bottleneck::new(h, 1.0, rng)]),
         }
     }
 }
 impl Forward for C3k {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let a = self.blocks.iter().try_fold(self.cv1.forward(x)?, |a, b| b.forward(&a))?;
-        self.cv3.forward(&cat(&[a, self.cv2.forward(x)?])?)
+        let a = self.blocks.iter().try_fold(self.cv[0].forward(x)?, |a, b| b.forward(&a))?;
+        self.cv[2].forward(&cat(&[a, self.cv[1].forward(x)?])?)
     }
 }
 
@@ -81,13 +67,7 @@ struct C3k2 {
     cv2: ConvBnAct,
     block: Box<dyn Layer>,
 }
-impl Module for C3k2 {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cv1", &self.cv1);
-        f("cv2", &self.cv2);
-        f("block", self.block.as_ref());
-    }
-}
+impl_module_children!(C3k2 => cv1, cv2, (deref "block": block));
 impl C3k2 {
     fn new(c1: usize, c2: usize, c3k: bool, e: f64, rng: &mut Rng) -> Self {
         let c = (c2 as f64 * e) as usize;
@@ -109,7 +89,7 @@ struct Sppf {
     cv1: ConvBnAct,
     cv2: ConvBnAct,
 }
-impl_module!(Sppf => cv1, cv2);
+impl_module_children!(Sppf => cv1, cv2);
 impl Sppf {
     fn new(c1: usize, c2: usize, rng: &mut Rng) -> Self {
         Self { cv1: conv(c1, c1 / 2, 1, 1, rng), cv2: conv(2 * c1, c2, 1, 1, rng) }
@@ -130,7 +110,7 @@ struct HeadLevel {
     bx: Sequential,
     cls: Sequential,
 }
-impl_module!(HeadLevel => bx, cls);
+impl_module_children!(HeadLevel => bx, cls);
 impl HeadLevel {
     fn new(c: usize, c_box: usize, c_cls: usize, nc: usize, rng: &mut Rng) -> Self {
         Self {
@@ -154,59 +134,50 @@ impl Forward for HeadLevel {
 }
 
 struct Net {
-    stem: ConvBnAct,
-    down2: ConvBnAct,
-    stage2: C3k2,
-    down3: ConvBnAct,
-    stage3: C3k2,
-    down4: ConvBnAct,
-    stage4: C3k2,
-    down5: ConvBnAct,
-    stage5: C3k2,
+    down: [ConvBnAct; 7],
+    stage: [C3k2; 8],
     sppf: Sppf,
-    td4: C3k2,
-    out3: C3k2,
-    down3n: ConvBnAct,
-    out4: C3k2,
-    down4n: ConvBnAct,
-    out5: C3k2,
     head: ModuleList<HeadLevel>,
 }
-impl_module!(Net => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, td4, out3, down3n, out4, down4n, out5, head);
+impl_module_children!(Net => (each "down": down), (each "stage": stage), sppf, head);
 
 impl Net {
     fn new(rng: &mut Rng) -> Self {
         Self {
-            stem: conv(3, 16, 3, 2, rng),
-            down2: conv(16, 32, 3, 2, rng),
-            stage2: C3k2::new(32, 64, false, 0.25, rng),
-            down3: conv(64, 64, 3, 2, rng),
-            stage3: C3k2::new(64, 128, false, 0.25, rng),
-            down4: conv(128, 128, 3, 2, rng),
-            stage4: C3k2::new(128, 128, true, 0.5, rng),
-            down5: conv(128, 256, 3, 2, rng),
-            stage5: C3k2::new(256, 256, true, 0.5, rng),
+            down: [
+                conv(3, 16, 3, 2, rng),
+                conv(16, 32, 3, 2, rng),
+                conv(64, 64, 3, 2, rng),
+                conv(128, 128, 3, 2, rng),
+                conv(128, 256, 3, 2, rng),
+                conv(64, 64, 3, 2, rng),
+                conv(128, 128, 3, 2, rng),
+            ],
+            stage: [
+                C3k2::new(32, 64, false, 0.25, rng),
+                C3k2::new(64, 128, false, 0.25, rng),
+                C3k2::new(128, 128, true, 0.5, rng),
+                C3k2::new(256, 256, true, 0.5, rng),
+                C3k2::new(384, 128, false, 0.5, rng),
+                C3k2::new(256, 64, false, 0.5, rng),
+                C3k2::new(192, 128, false, 0.5, rng),
+                C3k2::new(384, 256, true, 0.5, rng),
+            ],
             sppf: Sppf::new(256, 256, rng),
-            td4: C3k2::new(384, 128, false, 0.5, rng),
-            out3: C3k2::new(256, 64, false, 0.5, rng),
-            down3n: conv(64, 64, 3, 2, rng),
-            out4: C3k2::new(192, 128, false, 0.5, rng),
-            down4n: conv(128, 128, 3, 2, rng),
-            out5: C3k2::new(384, 256, true, 0.5, rng),
             head: ModuleList::new([64, 128, 256].map(|c| HeadLevel::new(c, 64, 80, 80, rng)).into()),
         }
     }
 
     fn forward(&self, x: &Tensor) -> Result<[Tensor; 3]> {
         let up = Upsample::nearest(2);
-        let x = self.stage2.forward(&self.down2.forward(&self.stem.forward(x)?)?)?;
-        let p3 = self.stage3.forward(&self.down3.forward(&x)?)?;
-        let p4 = self.stage4.forward(&self.down4.forward(&p3)?)?;
-        let p5 = self.sppf.forward(&self.stage5.forward(&self.down5.forward(&p4)?)?)?;
-        let t4 = self.td4.forward(&cat(&[up.forward(&p5)?, p4])?)?;
-        let o3 = self.out3.forward(&cat(&[up.forward(&t4)?, p3])?)?;
-        let o4 = self.out4.forward(&cat(&[self.down3n.forward(&o3)?, t4])?)?;
-        let o5 = self.out5.forward(&cat(&[self.down4n.forward(&o4)?, p5])?)?;
+        let x = self.stage[0].forward(&self.down[1].forward(&self.down[0].forward(x)?)?)?;
+        let p3 = self.stage[1].forward(&self.down[2].forward(&x)?)?;
+        let p4 = self.stage[2].forward(&self.down[3].forward(&p3)?)?;
+        let p5 = self.sppf.forward(&self.stage[3].forward(&self.down[4].forward(&p4)?)?)?;
+        let t4 = self.stage[4].forward(&cat(&[up.forward(&p5)?, p4])?)?;
+        let o3 = self.stage[5].forward(&cat(&[up.forward(&t4)?, p3])?)?;
+        let o4 = self.stage[6].forward(&cat(&[self.down[5].forward(&o3)?, t4])?)?;
+        let o5 = self.stage[7].forward(&cat(&[self.down[6].forward(&o4)?, p5])?)?;
         Ok([self.head[0].forward(&o3)?, self.head[1].forward(&o4)?, self.head[2].forward(&o5)?])
     }
 }

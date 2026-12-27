@@ -67,25 +67,21 @@ fn fused_matches_composite_and_fused_act_is_bitwise() {
         .unwrap()
         .add(&b.reshape([1, 4, 1, 1]).unwrap())
         .unwrap();
-    let near = |a: &Tensor, b: &Tensor, tol: f32| {
-        let (av, bv) = (f32s(a), f32s(b));
-        assert_eq!(av.len(), bv.len());
-        let worst = av
-            .into_iter()
-            .zip(bv)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, |acc, d| if d.is_nan() || acc.is_nan() { f32::NAN } else { acc.max(d) });
-        assert!(worst <= tol, "max diff {worst}");
+    let check_norm_eq = |a: &Tensor, b: &Tensor, tol: f32, tag: &str| {
+        assert_eq!(a.dims(), b.dims(), "{tag}");
+        for (x, y) in f32s(a).into_iter().zip(f32s(b)) {
+            assert!((x - y).abs() <= tol, "{tag}: {x} vs {y}");
+        }
     };
-    near(&y1, &y2, 1e-5);
-    near(&m1, &mean.reshape([4]).unwrap(), 1e-5);
-    near(&v1, &var.reshape([4]).unwrap(), 1e-4);
+    check_norm_eq(&y1, &y2, 1e-5, "y");
+    check_norm_eq(&m1, &mean.reshape([4]).unwrap(), 1e-5, "mean");
+    check_norm_eq(&v1, &var.reshape([4]).unwrap(), 1e-4, "var");
     let (g1, g2) = (
         y1.mul(&w).unwrap().sum_all().unwrap().backward().unwrap(),
         y2.mul(&w).unwrap().sum_all().unwrap().backward().unwrap(),
     );
     for t in [&x, &g, &b] {
-        near(g1.get(t).unwrap(), g2.get(t).unwrap(), 1e-4);
+        check_norm_eq(g1.get(t).unwrap(), g2.get(t).unwrap(), 1e-4, "grad");
     }
 
     for act in [Activation::Silu, Activation::Relu] {
@@ -296,16 +292,16 @@ fn running_stats_and_no_bn_stats_update_guards() {
         }
         assert!(!is_bn_stats_update_enabled());
     }
-    assert!(is_bn_stats_update_enabled());
     assert!(
-        std::panic::catch_unwind(|| {
-            let _g = no_bn_stats_update();
-            assert!(!is_bn_stats_update_enabled());
-            panic!("simulated unwind");
-        })
-        .is_err()
+        is_bn_stats_update_enabled()
+            && std::panic::catch_unwind(|| {
+                let _g = no_bn_stats_update();
+                assert!(!is_bn_stats_update_enabled());
+                panic!("simulated unwind");
+            })
+            .is_err()
+            && is_bn_stats_update_enabled()
     );
-    assert!(is_bn_stats_update_enabled());
 
     for act in [Activation::Identity, Activation::Silu, Activation::Relu] {
         let mut rng = Rng::seed(42);

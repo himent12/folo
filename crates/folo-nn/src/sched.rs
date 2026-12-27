@@ -267,42 +267,40 @@ impl LrSchedule {
                 return err(format!("{desc}, got {:?}", c.kind));
             }
         }
-        if let Some(df) = c.decay_fraction
-            && (!df.is_finite() || df <= 0.0 || df > 1.0)
-        {
-            return err(format!("decay_fraction must be in (0, 1], got {df}"));
-        }
-        if c.restart_period == Some(0) {
-            return err("restart_period must be >= 1".into());
-        }
-        if c.restart_mult == Some(0) {
-            return err("restart_mult must be >= 1".into());
-        }
-        if let Some(p) = c.poly_power
-            && (!p.is_finite() || p <= 0.0)
-        {
-            return err(format!("poly_power must be finite and > 0, got {p}"));
-        }
-        if c.kind == DecayKind::OneCycle {
-            if c.warmup_iters > 0 {
-                return err(format!(
+        for (bad, msg) in [
+            (
+                c.decay_fraction.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 1.0),
+                format!("decay_fraction must be in (0, 1], got {:?}", c.decay_fraction),
+            ),
+            (c.restart_period == Some(0), "restart_period must be >= 1".into()),
+            (c.restart_mult == Some(0), "restart_mult must be >= 1".into()),
+            (
+                c.poly_power.is_some_and(|p| !p.is_finite() || p <= 0.0),
+                format!("poly_power must be finite and > 0, got {:?}", c.poly_power),
+            ),
+            (
+                c.kind == DecayKind::OneCycle && c.warmup_iters > 0,
+                format!(
                     "one_cycle manages its own warmup via pct_start/div_factor; warmup_iters must be 0, got {}",
                     c.warmup_iters
-                ));
+                ),
+            ),
+            (
+                c.kind == DecayKind::OneCycle && !(0.0..=1.0).contains(&c.lrf),
+                format!("one_cycle lrf must be in 0..=1, got {}", c.lrf),
+            ),
+            (
+                c.one_cycle_pct_start.is_some_and(|v| !v.is_finite() || v <= 0.0 || v >= 1.0),
+                format!("one_cycle_pct_start must be finite and in (0, 1), got {:?}", c.one_cycle_pct_start),
+            ),
+            (
+                c.one_cycle_div_factor.is_some_and(|v| !v.is_finite() || v < 1.0),
+                format!("one_cycle_div_factor must be finite and >= 1, got {:?}", c.one_cycle_div_factor),
+            ),
+        ] {
+            if bad {
+                return err(msg);
             }
-            if !(0.0..=1.0).contains(&c.lrf) {
-                return err(format!("one_cycle lrf must be in 0..=1, got {}", c.lrf));
-            }
-        }
-        if let Some(pct) = c.one_cycle_pct_start
-            && (!pct.is_finite() || pct <= 0.0 || pct >= 1.0)
-        {
-            return err(format!("one_cycle_pct_start must be finite and in (0, 1), got {pct}"));
-        }
-        if let Some(div) = c.one_cycle_div_factor
-            && (!div.is_finite() || div < 1.0)
-        {
-            return err(format!("one_cycle_div_factor must be finite and >= 1, got {div}"));
         }
         Ok(LrSchedule { c })
     }

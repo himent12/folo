@@ -562,14 +562,14 @@ fn conv_inner(
             return;
         }
     }
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    let pointwise_multi = !single_part
+        && cv.pointwise()
+        && xs.len() == cv.parts.len()
+        && xs.iter().zip(&cv.parts).all(|(x, p)| x.c / 4 == p.ks);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if super::kernel::uses_wasm_simd() {
-        let direct_1x1_single = single_part && cv.pointwise();
-        let direct_1x1_multi = !single_part
-            && cv.pointwise()
-            && xs.len() == cv.parts.len()
-            && xs.iter().zip(&cv.parts).all(|(x, p)| x.c / 4 == p.ks);
-        let skip_rows = direct_1x1_single || direct_1x1_multi;
+        let skip_rows = (single_part && cv.pointwise()) || pointwise_multi;
         let rows_storage: Vec<Rows> =
             if skip_rows { Vec::new() } else { (0..n).map(|i| image_rows(xs, i, h, w, cv)).collect() };
         let wasm_args = super::wasm_simd::WasmConvArgs {
@@ -591,24 +591,17 @@ fn conv_inner(
         };
         // SAFETY: all slice bounds and disjoint output ownership were validated above.
         unsafe { super::wasm_simd::run_conv_wasm(&wasm_args) };
-        for r in rows_storage {
-            if !r.buf.is_empty() {
-                recycle(r.buf);
-            }
-        }
+        rows_storage.into_iter().filter(|r| !r.buf.is_empty()).for_each(|r| recycle(r.buf));
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    let direct_1x1_single = fused_isa.is_some()
-        && single_part
-        && cv.pointwise()
-        && xs.len() <= super::fused::MAX_INLINE_1X1_PARTS;
-    #[cfg(target_arch = "x86_64")]
-    let direct_1x1_multi = fused_isa.is_some()
-        && !single_part
-        && cv.pointwise()
-        && xs.len() == cv.parts.len()
-        && xs.iter().zip(&cv.parts).all(|(x, p)| x.c / 4 == p.ks);
+    let (direct_1x1_single, direct_1x1_multi) = (
+        fused_isa.is_some()
+            && single_part
+            && cv.pointwise()
+            && xs.len() <= super::fused::MAX_INLINE_1X1_PARTS,
+        fused_isa.is_some() && pointwise_multi,
+    );
     #[cfg(target_arch = "x86_64")]
     let skip_image_rows = direct_1x1_single || direct_1x1_multi;
     #[cfg(not(target_arch = "x86_64"))]
@@ -777,8 +770,8 @@ fn conv_inner(
                                 r.rows[part.row_offset..].as_ptr(),
                                 col,
                                 &mut acc,
-                            );
-                        }
+                            )
+                        };
                         accumulate_part_f32(
                             &acc,
                             part.corr[4 * g..4 * g + 4].try_into().unwrap(),
@@ -801,13 +794,13 @@ fn conv_inner(
                     },
                 };
                 if is_u8 && contiguous {
-                    let at = (img * og + g) * ohw + pix[0];
+                    let dst = qptr.at((img * og + g) * ohw + pix[0]);
                     // SAFETY: disjoint `NR`-word slice in `qptr`; `res_direct_ptr` valid when `res` is Some.
                     unsafe {
                         if single_part {
-                            e.apply_full_u8_direct(&acc, res_direct_ptr, qptr.at(at));
+                            e.apply_full_u8_direct(&acc, res_direct_ptr, dst)
                         } else {
-                            e.apply_f32_full_u8_direct(&tile_f32, res_direct_ptr, qptr.at(at));
+                            e.apply_f32_full_u8_direct(&tile_f32, res_direct_ptr, dst)
                         }
                     }
                     continue;
@@ -815,8 +808,8 @@ fn conv_inner(
                 if let Some(rv) = &res_view
                     && contiguous
                 {
-                    let base = rv.offset + img * rv.img_stride + g * ohw;
-                    resw.copy_from_slice(&rv.data[base + pix[0]..base + pix[0] + NR]);
+                    let off = rv.offset + img * rv.img_stride + g * ohw + pix[0];
+                    resw.copy_from_slice(&rv.data[off..off + NR]);
                 }
                 match (single_part, cols == NR) {
                     (true, true) => e.apply_full(&acc, &resw, &mut qw, &mut fv),
@@ -826,11 +819,9 @@ fn conv_inner(
                 }
                 if is_u8 {
                     let base = (img * og + g) * ohw;
-                    for (j, &px) in pix.iter().enumerate().take(cols) {
-                        if px != usize::MAX {
-                            // SAFETY: (img, g, px) is this task's own output word, inside `data`.
-                            unsafe { *qptr.at(base + px) = qw[j] };
-                        }
+                    for (j, &px) in pix[..cols].iter().enumerate().filter(|&(_, &p)| p != usize::MAX) {
+                        // SAFETY: (img, g, px) is this task's own output word, inside `data`.
+                        unsafe { *qptr.at(base + px) = qw[j] };
                     }
                 } else {
                     for (rr, row) in fv.iter().enumerate() {
@@ -841,11 +832,10 @@ fn conv_inner(
                                 std::ptr::copy_nonoverlapping(row.as_ptr(), fptr.at(base + pix[0]), NR)
                             };
                         } else {
-                            for (j, &px) in pix.iter().enumerate().take(cols) {
-                                if px != usize::MAX {
-                                    // SAFETY: as above, for the f32 output.
-                                    unsafe { *fptr.at(base + px) = row[j] };
-                                }
+                            for (j, &px) in pix[..cols].iter().enumerate().filter(|&(_, &p)| p != usize::MAX)
+                            {
+                                // SAFETY: as above, for the f32 output.
+                                unsafe { *fptr.at(base + px) = row[j] };
                             }
                         }
                     }

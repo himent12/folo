@@ -23,13 +23,8 @@ fn run_alias_sgd(dev: Device, p0_c: Tensor, p1_c: Tensor, g0: Tensor, cautious_g
         .unwrap()
     };
     let (mut oc, mut og) = (mk(&p0_c, &p1_c), mk(&p0_g, &p1_g));
-    let (mut gc, mut gg) = (Grads::default(), Grads::default());
-    gc.insert(&p0_c, g0.clone());
-    gc.insert(&p1_c, p0_c.detach());
-    gg.insert(&p0_g, to_dev(&g0, dev));
-    gg.insert(&p1_g, p0_g.detach());
-    oc.step(&gc).unwrap();
-    og.step(&gg).unwrap();
+    oc.step(&grads_map(&[(&p0_c, g0.clone()), (&p1_c, p0_c.detach())])).unwrap();
+    og.step(&grads_map(&[(&p0_g, to_dev(&g0, dev)), (&p1_g, p0_g.detach())])).unwrap();
     close(&p0_g, &p0_c, 1e-6, 1e-6, &format!("{label} p0"));
     close(&p1_g, &p1_c, 1e-6, 1e-6, &format!("{label} p1"));
 }
@@ -43,18 +38,17 @@ fn multi_group_coalescing_alias_agc_and_cautious_gpu_parity() {
     for kind in [OptimKind::Sgd, OptimKind::AdamW] {
         let (cp, gp) = paired_leaves(&init, dev);
         let mk_opt = |ps: &[Tensor]| -> Box<dyn Optimizer> {
-            let gs = vec![
-                ParamGroup::new("decay", vec![("w0".into(), ps[0].clone()), ("w1".into(), ps[1].clone())])
+            let gs = [("decay", 0, 5e-4), ("bn", 2, 0.0), ("bias", 4, 0.0)]
+                .map(|(n, i, wd)| {
+                    ParamGroup::new(
+                        n,
+                        vec![(format!("{n}0"), ps[i].clone()), (format!("{n}1"), ps[i + 1].clone())],
+                    )
                     .lr(0.02)
                     .momentum(0.9)
-                    .weight_decay(5e-4),
-                ParamGroup::new("bn", vec![("bn0".into(), ps[2].clone()), ("bn1".into(), ps[3].clone())])
-                    .lr(0.02)
-                    .momentum(0.9),
-                ParamGroup::new("bias", vec![("b0".into(), ps[4].clone()), ("b1".into(), ps[5].clone())])
-                    .lr(0.02)
-                    .momentum(0.9),
-            ];
+                    .weight_decay(wd)
+                })
+                .to_vec();
             if kind == OptimKind::Sgd {
                 Box::new(Sgd::new(gs).unwrap())
             } else {
@@ -133,15 +127,12 @@ fn multi_group_coalescing_alias_agc_and_cautious_gpu_parity() {
         }
     }
     let n = 40_000usize;
+    let vec_n = |f: fn(usize) -> f32| Tensor::from_vec((0..n).map(f).collect(), [n]).unwrap();
     run_alias_sgd(
         dev,
-        Tensor::from_vec((0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect(), [n])
-            .unwrap()
-            .requires_grad_(),
-        Tensor::from_vec((0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect(), [n])
-            .unwrap()
-            .requires_grad_(),
-        Tensor::from_vec((0..n).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect(), [n]).unwrap(),
+        vec_n(|i| ((i % 7) as f32 - 3.0) * 0.25).requires_grad_(),
+        vec_n(|i| ((i % 5) as f32 - 2.0) * 0.3).requires_grad_(),
+        vec_n(|i| if i % 2 == 0 { 0.5 } else { -0.5 }),
         true,
         "large cautious alias",
     );
@@ -174,18 +165,13 @@ fn deferred_unscale_clip_and_live_finite_probe_match_sync() {
         }
         (ps, acc)
     };
-    let dl_finite = |t: &Tensor| {
-        folo_gpu::download_deferred(&ctx, t).unwrap().finish().unwrap().item::<f32>().unwrap().is_finite()
-    };
-    let dl_u32 = |t: &Tensor| {
-        folo_gpu::download_deferred(&ctx, t).unwrap().finish().unwrap().to_vec::<u32>().unwrap()[0]
-    };
+    let dl = |t: &Tensor| folo_gpu::download_deferred(&ctx, t).unwrap().finish().unwrap();
     let run_def = |acc: &mut GradAccumulator, max_norm: f64| -> bool {
         let plan = acc.unscale_clip_device_prepare(inv, max_norm).unwrap().expect("gpu plan");
-        let dl = folo_gpu::download_deferred(&ctx, plan.finite_scalar()).unwrap();
+        let d = folo_gpu::download_deferred(&ctx, plan.finite_scalar()).unwrap();
         plan.apply().unwrap();
         ctx.flush();
-        dl.finish().unwrap().item::<f32>().unwrap().is_finite()
+        d.finish().unwrap().item::<f32>().unwrap().is_finite()
     };
 
     let mut empty = GradAccumulator::new(&[gpu_zeros(&[4], dev).requires_grad_()]);
@@ -210,7 +196,9 @@ fn deferred_unscale_clip_and_live_finite_probe_match_sync() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(!run_def(&mut build_acc(2, Some(bad), &mut rng).1, 10.0));
         assert_ne!(
-            dl_u32(&build_acc(2, Some(bad), &mut rng).1.unscale_prepare_device(inv).unwrap().expect("flag")),
+            dl(&build_acc(2, Some(bad), &mut rng).1.unscale_prepare_device(inv).unwrap().expect("flag"))
+                .to_vec::<u32>()
+                .unwrap()[0],
             0
         );
     }
@@ -218,7 +206,8 @@ fn deferred_unscale_clip_and_live_finite_probe_match_sync() {
     let (ps_d, mut acc_d) = build_acc(2, None, &mut Rng::seed(3200));
     assert!(
         acc_s.unscale_clip(inv, 0.0).unwrap()
-            && dl_u32(&acc_d.unscale_prepare_device(inv).unwrap().expect("flag")) == 0
+            && dl(&acc_d.unscale_prepare_device(inv).unwrap().expect("flag")).to_vec::<u32>().unwrap()[0]
+                == 0
     );
     for (a, b) in ps_s.iter().zip(&ps_d) {
         assert_bits_eq(acc_s.grad(a).unwrap(), acc_d.grad(b).unwrap(), "unscale no-clip");
@@ -228,7 +217,7 @@ fn deferred_unscale_clip_and_live_finite_probe_match_sync() {
     m.to_device(dev).unwrap();
     let snap = RunningStats::capture_training(&m).unwrap();
     let probe = || match snap.prepare_live_finite_check().unwrap() {
-        LiveFiniteCheck::DeviceScalar(s) => dl_finite(&s),
+        LiveFiniteCheck::DeviceScalar(s) => dl(&s).item::<f32>().unwrap().is_finite(),
         _ => panic!("expected DeviceScalar"),
     };
     assert!(probe());
@@ -281,9 +270,8 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     }
 
     let (bp0, bm0) = (f32s(&gp[0]), f32s(og.moments(0, 0).unwrap().0));
-    let mut bad = Grads::default();
-    bad.insert(&gp[0], to_dev(&Tensor::ones([32]), dev));
-    bad.insert(&gp[1], to_dev(&Tensor::ones([7]), dev));
+    let bad =
+        grads_map(&[(&gp[0], to_dev(&Tensor::ones([32]), dev)), (&gp[1], to_dev(&Tensor::ones([7]), dev))]);
     assert!(og.step(&bad).is_err());
     assert_eq!(
         (f32s(&gp[0]), f32s(og.moments(0, 0).unwrap().0), og.step_count(), og.param_step(0, 0)),
@@ -303,10 +291,9 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
         .unwrap()
     };
     let (mut oac, mut oag) = (mk_ma(&ac), mk_ma(&ag));
-    let (g_seed_c, g_seed_g) =
-        paired_grads(&ac, &ag, dev, |i, _| (i == 1).then(|| Tensor::full([8], 0.4f32)));
-    oac.step(&g_seed_c).unwrap();
-    oag.step(&g_seed_g).unwrap();
+    let (gsc, gsg) = paired_grads(&ac, &ag, dev, |i, _| (i == 1).then(|| Tensor::full([8], 0.4f32)));
+    oac.step(&gsc).unwrap();
+    oag.step(&gsg).unwrap();
     assert_eq!((oag.param_step(0, 0), oag.param_step(0, 1)), (Some(0), Some(1)));
     let (mut g_al_c, mut g_al_g) = paired_grads(&ac, &ag, dev, |i, _| match i {
         0 => Some(Tensor::full([8], 1.0f32)),
@@ -325,11 +312,14 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     // Mixed empty CPU + GPU global_grad_norm uses host f64.
     let (p_cpu, p_gpu) = (Tensor::zeros([0]).requires_grad_(), gpu_zeros(&[2], dev).requires_grad_());
     let small = 2.0f32.powi(-12);
-    let mut mg = Grads::default();
-    mg.insert(&p_cpu, Tensor::zeros([0]));
-    mg.insert(&p_gpu, to_dev(&Tensor::from_slice(&[1.0f32, small], [2]).unwrap(), dev));
-    let got = global_grad_norm(&[p_cpu, p_gpu], &mg).unwrap();
-    assert_eq!(got.to_bits(), (1.0f64 + (small as f64).powi(2)).sqrt().to_bits());
+    let mg = grads_map(&[
+        (&p_cpu, Tensor::zeros([0])),
+        (&p_gpu, to_dev(&Tensor::from_slice(&[1.0f32, small], [2]).unwrap(), dev)),
+    ]);
+    assert_eq!(
+        global_grad_norm(&[p_cpu, p_gpu], &mg).unwrap().to_bits(),
+        (1.0f64 + (small as f64).powi(2)).sqrt().to_bits()
+    );
 
     if !folo_core::backend::computes_f16(dev) {
         return;
@@ -342,8 +332,7 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
 
     // Linear::bias under AMP + cached F16 shadow invalidation + partial requires_grad backward.
     let mk_lin = |w_rg: bool, b_rg: bool| {
-        let w = to_dev(&Tensor::full([4, 4], 0.25f32), dev);
-        let b = gpu_zeros(&[4], dev);
+        let (w, b) = (to_dev(&Tensor::full([4, 4], 0.25f32), dev), gpu_zeros(&[4], dev));
         Linear::from_tensors(
             if w_rg { w.requires_grad_() } else { w },
             Some(if b_rg { b.requires_grad_() } else { b }),

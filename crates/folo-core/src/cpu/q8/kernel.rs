@@ -343,8 +343,7 @@ impl Epi<'_> {
         }
     }
 
-    /// The portable epilogue of `acc` for the first `n` columns: C4 words into `q` (with `res` the residual
-    /// words), or `f32` rows into `f` (`f[r][j]`).
+    /// Portable epilogue of `acc` for the first `n` columns: C4 words into `q`, or `f32` rows into `f`.
     pub(crate) fn apply(
         &self,
         acc: &Tile,
@@ -355,7 +354,6 @@ impl Epi<'_> {
     ) {
         self.apply_scalar::<false>(Some(acc), None, n, res, q, f);
     }
-
     /// Portable epilogue from a pre-accumulated `TileF32` (adds `bias`, runs SiLU/residual/requant).
     pub(crate) fn apply_f32(
         &self,
@@ -411,7 +409,6 @@ impl Epi<'_> {
         // SAFETY: `res` and `q` have length `NR`.
         unsafe { self.apply_raw_impl::<false>(Some(acc), None, res.as_ptr(), q.as_mut_ptr(), f) };
     }
-
     /// [`Epi::apply_f32`] for all `NR` columns, vectorised when the CPU has AVX2+FMA or Wasm SIMD128; the same bits.
     pub(crate) fn apply_f32_full(
         &self,
@@ -442,8 +439,8 @@ impl Epi<'_> {
                 res.as_ptr(),
                 q.as_mut_ptr(),
                 f,
-            );
-        }
+            )
+        };
     }
 
     /// [`apply_full`] writing a full `NR`-word contiguous C4 tile directly to `q_dst` (skipping the `qw` copy).
@@ -454,7 +451,6 @@ impl Epi<'_> {
         // SAFETY: forwarded.
         unsafe { self.apply_raw_impl::<false>(Some(acc), None, res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
     }
-
     /// [`apply_f32_full`] writing a full `NR`-word contiguous C4 tile directly to `q_dst`.
     ///
     /// # Safety
@@ -488,11 +484,7 @@ impl Epi<'_> {
             const OUT_U8: bool,
         >(
             epi: &Epi<'_>,
-            acc_ptr: *const i32,
-            tile_ptr: *const f32,
-            res: *const u32,
-            q: *mut u32,
-            f: &mut [[f32; NR]; MR],
+            (acc_ptr, tile_ptr, res, q, f): (*const i32, *const f32, *const u32, *mut u32, *mut f32),
         ) {
             let ge = super::fused_epi::GroupEpi::from_epi::<HAS_RES, OUT_U8>(epi);
             // SAFETY: pointer contract forwarded from caller.
@@ -501,7 +493,7 @@ impl Epi<'_> {
                     acc_ptr,
                     tile_ptr,
                     &ge,
-                    (res, q, f.as_mut_ptr() as *mut f32, NR),
+                    (res, q, f, NR),
                 );
             }
         }
@@ -509,7 +501,7 @@ impl Epi<'_> {
         unsafe {
             super::fused_epi::dispatch_epi8!(
                 self.silu, self.res.is_some(), matches!(self.out, Out::U8 { .. })
-                => run_spec; pre = [FROM_F32]; (self, acc_ptr, tile_ptr, res, q, f)
+                => run_spec; pre = [FROM_F32]; (self, (acc_ptr, tile_ptr, res, q, f.as_mut_ptr() as *mut f32))
             );
         }
     }

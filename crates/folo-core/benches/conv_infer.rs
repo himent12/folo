@@ -7,10 +7,10 @@
 //! Pass `pw-n`, `pw-s` or `pw-v2` for pointwise SiLU layers and bias-only output heads of folo-n, folo-s
 //! or folo2-n, including channel concatenations.
 
-use std::time::{Duration, Instant};
-
 use folo_core::rng::Rng;
 use folo_core::{Conv2dParams, Tensor, UnaryOp, no_grad};
+
+mod common;
 
 /// `(group, c_in, c_out, k, stride, input h = w, groups, calls per forward)`.
 type Shape = (&'static str, usize, usize, usize, usize, usize, usize, usize);
@@ -96,27 +96,13 @@ const POINTWISE: &[Pointwise] = &[
     ("pw-v2", &[192], 64, 20, 1),
 ];
 
-fn time(budget: Duration, mut f: impl FnMut()) -> (f64, f64) {
-    (0..3).for_each(|_| f());
-    let (mut t, start) = (Vec::new(), Instant::now());
-    while t.len() < 7 || start.elapsed() < budget {
-        let s = Instant::now();
-        f();
-        t.push(s.elapsed().as_secs_f64());
-    }
-    t.sort_by(f64::total_cmp);
-    (t[t.len() / 2], t[0])
-}
-
 fn main() {
     folo_core::cpu::in_pool(run);
 }
 
 fn run() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-    let budget = Duration::from_millis(
-        std::env::var("FOLO_BENCH_BUDGET_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(150),
-    );
+    let budget = common::budget(150);
     let threads = rayon::current_num_threads();
     // Box and class branch widths for 80 classes and 16 DFL bins.
     let (name, shapes, heads): (_, &[Shape], _) = match filter.as_deref() {
@@ -180,7 +166,7 @@ fn run() {
         let p = Conv2dParams { stride: [s, s], padding: [k / 2, k / 2], dilation: [1, 1], groups: gr };
         let oh = (hw + 2 * (k / 2) - k) / s + 1;
         let flops = 2.0 * (o * oh * oh * (c / gr) * k * k) as f64;
-        let (t, tmin) = time(budget, || {
+        let (t, tmin) = common::median_and_min(budget, || {
             let y = if head {
                 xs[0].conv2d_with(&w, Some(&b), &p)
             } else if xs.len() == 1 {

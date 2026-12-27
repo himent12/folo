@@ -241,6 +241,22 @@ fn run_band(
     });
 }
 
+#[inline(always)]
+fn deint_scalar_tail(
+    tile: &mut [f32],
+    strip: usize,
+    ch: usize,
+    r0: &[f32],
+    r1: &[f32],
+    start: usize,
+    end: usize,
+) {
+    for i in start..end {
+        (tile[ch * strip + i], tile[(3 + ch) * strip + i]) = (r0[2 * i], r0[2 * i + 1]);
+        (tile[(6 + ch) * strip + i], tile[(9 + ch) * strip + i]) = (r1[2 * i], r1[2 * i + 1]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn stem_spd12_row_scalar(
     x_img: &[f32],
@@ -262,14 +278,9 @@ unsafe fn stem_spd12_row_scalar(
     while x0 < ow {
         let tlen = (ow - x0).min(TILE_W);
         for ch in 0..3 {
-            let r0 = &x_img[ch * hw + y0 + 2 * x0..][..2 * tlen];
-            let r1 = &x_img[ch * hw + y1 + 2 * x0..][..2 * tlen];
-            for i in 0..tlen {
-                tile[ch * strip + i] = r0[2 * i];
-                tile[(3 + ch) * strip + i] = r0[2 * i + 1];
-                tile[(6 + ch) * strip + i] = r1[2 * i];
-                tile[(9 + ch) * strip + i] = r1[2 * i + 1];
-            }
+            let (r0, r1) =
+                (&x_img[ch * hw + y0 + 2 * x0..][..2 * tlen], &x_img[ch * hw + y1 + 2 * x0..][..2 * tlen]);
+            deint_scalar_tail(tile, strip, ch, r0, r1, 0, tlen);
         }
         for oc in 0..o {
             let wrow = &wt[oc * 12..(oc + 1) * 12];
@@ -336,37 +347,41 @@ unsafe fn stem_spd12_row_avx2(
                 }
                 i += 8;
             }
-            while i < tlen {
-                tile[ch * strip + i] = r0[2 * i];
-                tile[(3 + ch) * strip + i] = r0[2 * i + 1];
-                tile[(6 + ch) * strip + i] = r1[2 * i];
-                tile[(9 + ch) * strip + i] = r1[2 * i + 1];
-                i += 1;
-            }
+            deint_scalar_tail(tile, strip, ch, r0, r1, vec8, tlen);
             if tlen < tpad {
                 for phase in [0, 3, 6, 9] {
                     tile[(phase + ch) * strip + tlen..(phase + ch) * strip + tpad].fill(0.0);
                 }
             }
         }
-
         let mut oc = 0;
-        while oc + 4 <= o {
-            let b4: Option<[f32; 4]> = bias.map(|b| [b[oc], b[oc + 1], b[oc + 2], b[oc + 3]]);
-            // SAFETY: 4 output rows `(img, oc..oc+4, oy)` are disjointly owned; `wt` covers `(oc + 4) * 12`.
+        let run_oc = |oc: usize, n: usize| {
+            // SAFETY: `n` output rows `(img, oc..oc+n, oy)` are disjointly owned; `wt` covers `(oc + n) * 12`.
             unsafe {
-                let dsts = std::array::from_fn(|j| out.add((img * o + oc + j) * ohw + oy * ow + x0));
-                stem_spd12_oc_avx2::<4>(tile, strip, &wt[oc * 12..(oc + 4) * 12], b4, dsts, tlen, tpad);
+                if n == 4 {
+                    let b4 = bias.map(|b| std::array::from_fn(|j| b[oc + j]));
+                    let dsts = std::array::from_fn(|j| out.add((img * o + oc + j) * ohw + oy * ow + x0));
+                    stem_spd12_oc_avx2::<4>(tile, strip, &wt[oc * 12..(oc + 4) * 12], b4, dsts, tlen, tpad);
+                } else {
+                    let dsts = [out.add((img * o + oc) * ohw + oy * ow + x0)];
+                    stem_spd12_oc_avx2::<1>(
+                        tile,
+                        strip,
+                        &wt[oc * 12..(oc + 1) * 12],
+                        bias.map(|b| [b[oc]]),
+                        dsts,
+                        tlen,
+                        tpad,
+                    );
+                }
             }
+        };
+        while oc + 4 <= o {
+            run_oc(oc, 4);
             oc += 4;
         }
         while oc < o {
-            let b1: Option<[f32; 1]> = bias.map(|b| [b[oc]]);
-            // SAFETY: output row `(img, oc, oy)` is disjointly owned; `wt` covers `(oc + 1) * 12`.
-            unsafe {
-                let dsts = [out.add((img * o + oc) * ohw + oy * ow + x0)];
-                stem_spd12_oc_avx2::<1>(tile, strip, &wt[oc * 12..(oc + 1) * 12], b1, dsts, tlen, tpad);
-            }
+            run_oc(oc, 1);
             oc += 1;
         }
         x0 += tlen;
@@ -433,47 +448,50 @@ unsafe fn stem_spd12_oc_avx2<const O: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::test_support::{assert_bits_eq, assert_close_max, to_f32, with_threads_no_grad};
     use crate::{Conv2dParams, UnaryOp, no_grad, rng::Rng};
 
+    const P1: Conv2dParams = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
+
     fn run_stem(x: &Tensor, wt: &Tensor, bias: Option<&Tensor>, threads: usize) -> Result<Vec<f32>> {
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let _ng = no_grad();
+        with_threads_no_grad(threads, || {
             try_stem_spd12_silu(x, wt, bias)?.expect("eligible stem").to_vec::<f32>()
         })
+    }
+    fn ref_stem(x: &Tensor, wt: &Tensor, bias: Option<&Tensor>) -> Result<Vec<f32>> {
+        x.space_to_depth_2x2()?.conv2d_act(wt, bias, &P1, Some(UnaryOp::Silu))?.to_vec::<f32>()
     }
 
     #[test]
     fn stem_declines_locked_or_invalidated_inputs() -> Result<()> {
-        let _ng = no_grad();
-        let x = Tensor::ones([1, 3, 4, 4]);
-        let w = Tensor::ones([2, 12, 1, 1]);
+        let (_ng, x, w) = (no_grad(), Tensor::ones([1, 3, 4, 4]), Tensor::ones([2, 12, 1, 1]));
         let generation = x.cell().write_generation();
         let guard = x.cell().write_unversioned();
         assert!(try_stem_spd12_silu(&x, &w, None)?.is_none());
         drop(guard);
-
-        let stale = Input::Locked(&x, 0..x.numel(), generation);
         let mut out = [f32::NAN; 8];
-        assert!(!run_bands(stale, &[1.; 24], None, &mut out, [1, 2, 2, 2], 4));
-        assert!(out.iter().all(|v| v.is_nan()));
+        assert!(
+            !run_bands(
+                Input::Locked(&x, 0..x.numel(), generation),
+                &[1.; 24],
+                None,
+                &mut out,
+                [1, 2, 2, 2],
+                4
+            ) && out.iter().all(|v| v.is_nan())
+        );
         Ok(())
     }
 
     #[test]
     fn stem_spd12_silu_matches_reference_across_batches_shapes_and_threads() -> Result<()> {
         let mut rng = Rng::seed(4201);
-        let p = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
-        for (b, o, h, w) in [
-            (1, 32, 640, 640),
-            (1, 32, 384, 640),
-            (1, 16, 192, 320),
-            (1, 16, 4, 1060),
-            (4, 32, 64, 96),
-            (2, 19, 34, 50),
-            (1, 7, 14, 18),
-            (1, 3, 2, 2),
-        ] {
-            // Test both contiguous and strided (`narrow`) inputs to exercise both zero-copy and snapshot paths.
+        #[rustfmt::skip]
+        let shapes = [
+            (1, 32, 640, 640), (1, 32, 384, 640), (1, 16, 192, 320), (1, 16, 4, 1060),
+            (4, 32, 64, 96), (2, 19, 34, 50), (1, 7, 14, 18), (1, 3, 2, 2),
+        ];
+        for (b, o, h, w) in shapes {
             for strided in [false, true] {
                 let x = if strided {
                     Tensor::randn([b, 3, h, w + 1], 0.0, 0.7, &mut rng).narrow(3, 1, w)?
@@ -482,27 +500,15 @@ mod tests {
                 };
                 let wt = Tensor::randn([o, 12, 1, 1], 0.0, 0.2, &mut rng);
                 let bias = Tensor::randn([o + 1], 0.0, 0.3, &mut rng).narrow(0, 1, o)?;
-                // Under grad mode, must decline.
                 assert!(try_stem_spd12_silu(&x, &wt, Some(&bias))?.is_none());
-
                 let _ng = no_grad();
                 let spd = x.space_to_depth_2x2()?;
                 for opt_b in [Some(&bias), None] {
-                    let want = spd.conv2d_act(&wt, opt_b, &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
-                    let got_1 = run_stem(&x, &wt, opt_b, 1)?;
-                    let got_4 = run_stem(&x, &wt, opt_b, 4)?;
-                    assert_eq!(got_1.len(), want.len());
-                    assert!(
-                        got_1.iter().zip(&got_4).all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "1t vs 4t determinism mismatch for ({b}, {o}, {h}, {w}) strided={strided}"
-                    );
-                    for (idx, (&a, &e)) in got_1.iter().zip(&want).enumerate() {
-                        let err = (a - e).abs();
-                        assert!(
-                            err <= 1e-5,
-                            "({b},{o},{h},{w}) strided={strided}[{idx}]: got {a}, want {e}, err {err}"
-                        );
-                    }
+                    let want = to_f32(&spd.conv2d_act(&wt, opt_b, &P1, Some(UnaryOp::Silu))?);
+                    let (got_1, got_4) = (run_stem(&x, &wt, opt_b, 1)?, run_stem(&x, &wt, opt_b, 4)?);
+                    let tag = format!("({b},{o},{h},{w}) strided={strided}");
+                    assert_bits_eq(&got_1, &got_4, &tag);
+                    assert_close_max(&got_1, &want, 1e-5, &tag);
                 }
             }
         }
@@ -511,9 +517,7 @@ mod tests {
 
     #[test]
     fn stem_spd12_silu_declines_invalid_inputs_and_handles_poison_uninit() -> Result<()> {
-        let _ng = no_grad();
-        let wt = Tensor::zeros([16, 12, 1, 1]);
-        let bias = Tensor::zeros([16]);
+        let (_ng, wt, bias) = (no_grad(), Tensor::zeros([16, 12, 1, 1]), Tensor::zeros([16]));
         for bad in [
             Tensor::zeros([1, 4, 32, 32]),
             Tensor::zeros([1, 3, 31, 32]),
@@ -522,78 +526,64 @@ mod tests {
         ] {
             assert!(try_stem_spd12_silu(&bad, &wt, Some(&bias))?.is_none());
         }
+        let z = Tensor::zeros([1, 3, 32, 32]);
         assert!(
-            try_stem_spd12_silu(&Tensor::zeros([1, 3, 32, 32]), &Tensor::zeros([16, 12, 3, 3]), Some(&bias))?
-                .is_none()
-        );
-        assert!(
-            try_stem_spd12_silu(&Tensor::zeros([1, 3, 32, 32]), &wt, Some(&Tensor::zeros([15])))?.is_none()
+            try_stem_spd12_silu(&z, &Tensor::zeros([16, 12, 3, 3]), Some(&bias))?.is_none()
+                && try_stem_spd12_silu(&z, &wt, Some(&Tensor::zeros([15])))?.is_none()
         );
 
-        // Verify no deadlock or uninit leakage when `poison_uninit(true)` is active.
         let mut rng = Rng::seed(99);
-        let x = Tensor::randn([2, 3, 64, 64], 0.0, 0.5, &mut rng);
-        let w = Tensor::randn([32, 12, 1, 1], 0.0, 0.2, &mut rng);
-        let b = Tensor::randn([32], 0.0, 0.1, &mut rng);
-        let p = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
-        let want =
-            x.space_to_depth_2x2()?.conv2d_act(&w, Some(&b), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+        let (x, w, b) = (
+            Tensor::randn([2, 3, 64, 64], 0.0, 0.5, &mut rng),
+            Tensor::randn([32, 12, 1, 1], 0.0, 0.2, &mut rng),
+            Tensor::randn([32], 0.0, 0.1, &mut rng),
+        );
+        let want = ref_stem(&x, &w, Some(&b))?;
         crate::cpu::poison_uninit(true);
         let got = try_stem_spd12_silu(&x, &w, Some(&b));
         crate::cpu::poison_uninit(false);
-        let got = got?.expect("poisoned stem").to_vec::<f32>()?;
-        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-5));
+        assert_close_max(&to_f32(&got?.expect("poisoned stem")), &want, 1e-5, "poison");
 
-        // Verify batch-offset contiguous slice (`narrow(0, 1, 1)`) matches reference across 1t/4t.
         let x_off = x.narrow(0, 1, 1)?;
-        let want_off =
-            x_off.space_to_depth_2x2()?.conv2d_act(&w, Some(&b), &p, Some(UnaryOp::Silu))?.to_vec::<f32>()?;
+        let want_off = ref_stem(&x_off, &w, Some(&b))?;
         for threads in [1, 4] {
-            let got_off = run_stem(&x_off, &w, Some(&b), threads)?;
-            assert!(got_off.iter().zip(&want_off).all(|(a, b)| (a - b).abs() <= 1e-5));
+            assert_close_max(&run_stem(&x_off, &w, Some(&b), threads)?, &want_off, 1e-5, "offset");
         }
         Ok(())
     }
 
     #[test]
     fn stem_spd12_scalar_path_matches_portable_non_fma_rounding() {
-        // Invoke the portable scalar stem directly on AVX2 hosts too, pinning non-FMA rounding
-        // matching `gemm/kernel.rs`: `(-2^46) + (2^23 + 1) * (2^23 - 1)` rounds the product to `2^46`
-        // before adding, giving `0.0` (whereas FMA would produce `-1.0` -> `SiLU(-1.0) ≈ -0.2689`).
-        let (o, oh, ow) = (1, 1, 1);
-        let (h, w) = (oh * 2, ow * 2);
-        let mut x = vec![0.0f32; 3 * h * w];
-        // Channel 0 top-left `(0, 0)` maps to `k = 0`; channel 1 top-left `(0, 0)` maps to `k = 1`.
-        x[0] = -((1u64 << 46) as f32);
-        x[h * w] = ((1u32 << 23) - 1) as f32;
-        let mut wt = vec![0.0f32; 12];
-        wt[0] = 1.0;
-        wt[1] = ((1u32 << 23) + 1) as f32;
-        let mut out = vec![f32::NAN; o * oh * ow];
-        run_band(&x, &wt, None, out.as_mut_ptr(), 0..1, o, oh, h * w, w, oh * ow, ow, false);
+        // Pin non-FMA rounding matching `gemm/kernel.rs`: `(-2^46) + (2^23 + 1) * (2^23 - 1) == 0.0`.
+        let (mut x, mut wt, mut out) = (vec![0.0f32; 12], vec![0.0f32; 12], vec![f32::NAN; 1]);
+        (x[0], x[4], wt[0], wt[1]) =
+            (-((1u64 << 46) as f32), ((1u32 << 23) - 1) as f32, 1.0, ((1u32 << 23) + 1) as f32);
+        run_band(&x, &wt, None, out.as_mut_ptr(), 0..1, 1, 1, 4, 2, 1, 1, false);
         assert_eq!(out[0].to_bits(), 0.0f32.to_bits(), "expected portable non-FMA 0.0, got {}", out[0]);
 
-        // Also check scalar path against direct f32 reference on a multi-strip row (`ow = 530 > TILE_W`).
-        let mut rng = Rng::seed(777);
-        let (o, oh, ow) = (5, 2, 530);
+        let (mut rng, o, oh, ow) = (Rng::seed(777), 5, 2, 530);
         let (h, w) = (oh * 2, ow * 2);
-        let x = Tensor::randn([1, 3, h, w], 0.0, 0.6, &mut rng);
-        let wt_t = Tensor::randn([o, 12, 1, 1], 0.0, 0.25, &mut rng);
-        let bias_t = Tensor::randn([o], 0.0, 0.3, &mut rng);
-        let xv = x.to_vec::<f32>().unwrap();
-        let wv = wt_t.to_vec::<f32>().unwrap();
-        let bv = bias_t.to_vec::<f32>().unwrap();
+        let (x, wt_t, bias_t) = (
+            Tensor::randn([1, 3, h, w], 0.0, 0.6, &mut rng),
+            Tensor::randn([o, 12, 1, 1], 0.0, 0.25, &mut rng),
+            Tensor::randn([o], 0.0, 0.3, &mut rng),
+        );
         let mut out = vec![0.0f32; o * oh * ow];
-        run_band(&xv, &wv, Some(&bv), out.as_mut_ptr(), 0..oh, o, oh, h * w, w, oh * ow, ow, false);
+        run_band(
+            &to_f32(&x),
+            &to_f32(&wt_t),
+            Some(&to_f32(&bias_t)),
+            out.as_mut_ptr(),
+            0..oh,
+            o,
+            oh,
+            h * w,
+            w,
+            oh * ow,
+            ow,
+            false,
+        );
         let _ng = no_grad();
-        let p = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
-        let want = x
-            .space_to_depth_2x2()
-            .unwrap()
-            .conv2d_act(&wt_t, Some(&bias_t), &p, Some(UnaryOp::Silu))
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        assert!(out.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-5));
+        assert_close_max(&out, &ref_stem(&x, &wt_t, Some(&bias_t)).unwrap(), 1e-5, "scalar multi-strip");
     }
 }

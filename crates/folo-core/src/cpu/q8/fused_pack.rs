@@ -66,80 +66,10 @@ pub(super) fn should_pack_1x1(t: &SinglePartTask<'_>) -> bool {
 /// chunk block into L1D (`PackedB`).
 #[inline]
 pub(super) fn should_pack_1x1_multi(t: &MultiPartTask<'_>) -> bool {
-    if t.pointwise_hw == 0 || t.parts.is_empty() {
-        return false;
-    }
     let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
-    pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), total_ks, t.pointwise_hw)
-}
-
-/// Pack `g_cnt` planes of stride `hw` at `col0` across `count` full `NR`-word chunks into `dst` (stride `stride`).
-#[target_feature(enable = "avx2")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn pack_planes_24(
-    base: *const u32,
-    g_cnt: usize,
-    hw: usize,
-    stride: usize,
-    col0: usize,
-    count: usize,
-    dst: *mut u32,
-    p_global: &mut usize,
-) {
-    if g_cnt == 0 {
-        return;
-    }
-    // SAFETY: pointer bounds and 32-byte alignment of `dst` guaranteed by caller.
-    unsafe {
-        let mut src_p = base.add(col0);
-        for _ in 0..g_cnt {
-            let (mut sp, mut dp) = (src_p, dst.add(*p_global * NR));
-            for _ in 0..count {
-                let (v0, v1, v2) = (
-                    _mm256_loadu_si256(sp as *const __m256i),
-                    _mm256_loadu_si256(sp.add(8) as *const __m256i),
-                    _mm256_loadu_si256(sp.add(16) as *const __m256i),
-                );
-                _mm256_store_si256(dp as *mut __m256i, v0);
-                _mm256_store_si256(dp.add(8) as *mut __m256i, v1);
-                _mm256_store_si256(dp.add(16) as *mut __m256i, v2);
-                sp = sp.add(NR);
-                dp = dp.wrapping_add(stride);
-            }
-            src_p = src_p.wrapping_add(hw);
-            *p_global += 1;
-        }
-    }
-}
-
-/// Pack one tail chunk (`VECS * 8` readable words at `col`) from `g_cnt` planes of stride `hw` into `dp`.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn pack_planes_tail<const VECS: usize>(
-    base: *const u32,
-    g_cnt: usize,
-    hw: usize,
-    col: usize,
-    dp: &mut *mut u32,
-) {
-    if g_cnt == 0 {
-        return;
-    }
-    // SAFETY: pointer bounds and 32-byte alignment of `*dp` guaranteed by caller.
-    unsafe {
-        let mut sp = base.add(col);
-        for _ in 0..g_cnt {
-            for v in 0..VECS {
-                _mm256_store_si256(
-                    (*dp).add(8 * v) as *mut __m256i,
-                    _mm256_loadu_si256(sp.add(8 * v) as *const __m256i),
-                );
-            }
-            sp = sp.wrapping_add(hw);
-            *dp = (*dp).wrapping_add(NR);
-        }
-    }
+    t.pointwise_hw != 0
+        && !t.parts.is_empty()
+        && pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), total_ks, t.pointwise_hw)
 }
 
 #[inline(always)]
@@ -158,6 +88,7 @@ pub(super) fn bmode_parts<'a>(
     }
 }
 
+/// Pack `count` full `NR`-word chunks from every `(base, g_cnt)` part into 32-byte aligned `dst`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn pack_chunks_24(
@@ -168,15 +99,29 @@ unsafe fn pack_chunks_24(
     count: usize,
     dst: *mut u32,
 ) {
-    let mut pg = 0;
-    // SAFETY: pointer bounds and alignment guaranteed by caller.
+    let (stride, mut pg) = (total_ks * NR, 0usize);
+    // SAFETY: pointer bounds and 32-byte alignment of `dst` guaranteed by caller.
     unsafe {
         for (base, g_cnt) in parts {
-            pack_planes_24(base, g_cnt, hw, total_ks * NR, col0, count, dst, &mut pg);
+            let mut src_p = base.add(col0);
+            for _ in 0..g_cnt {
+                let (mut sp, mut dp) = (src_p, dst.add(pg * NR));
+                for _ in 0..count {
+                    for v in 0..3 {
+                        _mm256_store_si256(
+                            dp.add(8 * v) as *mut __m256i,
+                            _mm256_loadu_si256(sp.add(8 * v) as *const __m256i),
+                        );
+                    }
+                    (sp, dp) = (sp.add(NR), dp.wrapping_add(stride));
+                }
+                (src_p, pg) = (src_p.wrapping_add(hw), pg + 1);
+            }
         }
     }
 }
 
+/// Pack one tail chunk (`VECS * 8` readable words at `col`) from every `(base, g_cnt)` part into `dp`.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn pack_tail_vecs<const VECS: usize>(
@@ -185,10 +130,19 @@ unsafe fn pack_tail_vecs<const VECS: usize>(
     col: usize,
     mut dp: *mut u32,
 ) {
-    // SAFETY: pointer bounds and alignment guaranteed by caller.
+    // SAFETY: pointer bounds and 32-byte alignment of `dp` guaranteed by caller.
     unsafe {
         for (base, g_cnt) in parts {
-            pack_planes_tail::<VECS>(base, g_cnt, hw, col, &mut dp);
+            let mut sp = base.add(col);
+            for _ in 0..g_cnt {
+                for v in 0..VECS {
+                    _mm256_store_si256(
+                        dp.add(8 * v) as *mut __m256i,
+                        _mm256_loadu_si256(sp.add(8 * v) as *const __m256i),
+                    );
+                }
+                (sp, dp) = (sp.wrapping_add(hw), dp.wrapping_add(NR));
+            }
         }
     }
 }

@@ -18,7 +18,7 @@ use std::arch::x86_64::*;
 pub(super) use fused::{run_multi_part, run_single_part, run_stem_row};
 pub(super) use strip_3x3::run_3x3_row;
 
-use super::fused_epi::{AlignedTile, BMode, GroupEpi, PartSlice, store_tile_4x3};
+use super::fused_epi::{AlignedTile, BMode, GroupEpi, PartSlice};
 use super::kernel::{MR, NR, Tile};
 
 /// Columns (output pixels) per 512-bit ZMM tile: three 16-lane ZMM registers (`2 * NR`).
@@ -34,8 +34,7 @@ struct AlignedTileF32_512([[f32; NR512]; MR]);
 
 /// Reusable per-task stack buffers for 512-bit `4 × 48` and `8 × 48` tile drivers.
 struct Scratch512 {
-    acc0: AlignedTile512,
-    acc1: AlignedTile512,
+    acc: [AlignedTile512; 2],
     qw: [u32; NR512],
     fv: [[f32; NR512]; MR],
 }
@@ -44,48 +43,111 @@ impl Scratch512 {
     #[inline(always)]
     fn new() -> Self {
         Self {
-            acc0: AlignedTile512([[0; NR512]; MR]),
-            acc1: AlignedTile512([[0; NR512]; MR]),
+            acc: [AlignedTile512([[0; NR512]; MR]), AlignedTile512([[0; NR512]; MR])],
             qw: [0; NR512],
             fv: [[0.0; NR512]; MR],
         }
     }
 }
 
-/// Load `ZVECS` 512-bit vectors from `$bp` with `$load` and accumulate into `c: [[__m512i; 3]; 4]`.
-macro_rules! load_and_dp_512 {
-    ($load:ident, $zvecs:expr, $z:ident, $bp:expr, $ap:expr, $c:ident) => {{
+/// Load `ZVECS` 512-bit vectors from `$bp` with `$load` ONCE and accumulate into `$groups` (`1` or `2`)
+/// adjacent output channel groups (`4 × 48` = 12 ZMMs or `8 × 48` = 24 ZMMs, zero register spills).
+macro_rules! load_and_dp_512_n {
+    ($load:ident, $zvecs:expr, $groups:expr, $z:ident, $bp:expr, $ap:expr, $c:ident) => {{
         let bp = ($bp) as *const __m512i;
         let b0 = $load(bp);
         let b1 = if $zvecs >= 2 { $load(bp.add(1)) } else { $z };
         let b2 = if $zvecs >= 3 { $load(bp.add(2)) } else { $z };
-        $crate::cpu::q8::fused_epi::dp_4x3!(avx512zmm, $zvecs, b0, b1, b2, $ap, $c);
+        let ap_arr = $ap;
+        for gi in 0..$groups {
+            let mut cg = $c[gi];
+            $crate::cpu::q8::fused_epi::dp_4x3!(avx512zmm, $zvecs, b0, b1, b2, ap_arr[gi], cg);
+            $c[gi] = cg;
+        }
     }};
 }
-use load_and_dp_512;
+use load_and_dp_512_n;
 
-/// Load `ZVECS` 512-bit vectors from `$bp` with `$load` ONCE and accumulate into two adjacent output channel
-/// groups `c0` (`g`) and `c1` (`g + 1`) — `8 × 48` (24 ZMM accumulators, 28 ZMMs live).
-macro_rules! load_and_dp_8x3_512 {
-    ($load:ident, $zvecs:expr, $z:ident, $bp:expr, $a0p:expr, $a1p:expr, $c0:ident, $c1:ident) => {{
-        let bp = ($bp) as *const __m512i;
-        let b0 = $load(bp);
-        let b1 = if $zvecs >= 2 { $load(bp.add(1)) } else { $z };
-        let b2 = if $zvecs >= 3 { $load(bp.add(2)) } else { $z };
-        $crate::cpu::q8::fused_epi::dp_4x3!(avx512zmm, $zvecs, b0, b1, b2, $a0p, $c0);
-        $crate::cpu::q8::fused_epi::dp_4x3!(avx512zmm, $zvecs, b0, b1, b2, $a1p, $c1);
+/// Wrap a 512-bit K-loop body with accumulator zero-init and 64-byte aligned tile stores.
+macro_rules! run_k_512 {
+    ($zvecs:expr, $groups:expr, $acc:expr, |$z:ident, $c:ident| $body:block) => {{
+        let $z = _mm512_setzero_si512();
+        let mut $c = [[[$z; 3]; 4]; $groups];
+        $body
+        for gi in 0..$groups {
+            let cg = $c[gi];
+            $crate::cpu::q8::fused_epi::store_tile_4x3!(
+                _mm512_store_si512,
+                __m512i,
+                $zvecs,
+                $acc[gi].0.as_mut_ptr(),
+                cg
+            );
+        }
     }};
 }
-use load_and_dp_8x3_512;
+use run_k_512;
+
+/// 8-column (1 YMM) EVEX `vpdpbusd` K-loop wrapper + per-step multiply-add for `GROUPS` (`1` or `2`) groups.
+macro_rules! run_k_8 {
+    ($groups:expr, $acc0:expr, $acc1:expr, |$c:ident| $body:block) => {{
+        let mut $c = [[_mm256_setzero_si256(); 4]; $groups];
+        $body
+        for r in 0..4 {
+            _mm256_store_si256($acc0.0[r].as_mut_ptr() as *mut __m256i, $c[0][r]);
+            if $groups == 2 {
+                _mm256_store_si256($acc1.0[r].as_mut_ptr() as *mut __m256i, $c[1][r]);
+            }
+        }
+    }};
+}
+use run_k_8;
+
+macro_rules! load_and_dp_8_n {
+    ($load:ident, $groups:expr, $bp:expr, $ap:expr, $c:ident) => {{
+        let b0 = $load(($bp) as *const __m256i);
+        let ap_arr = $ap;
+        for gi in 0..$groups {
+            for r in 0..4 {
+                $c[gi][r] = _mm256_dpbusd_epi32($c[gi][r], b0, _mm256_set1_epi32(*ap_arr[gi].add(r)));
+            }
+        }
+    }};
+}
+use load_and_dp_8_n;
+
+macro_rules! a_ptrs_n {
+    ($a:expr, $g:expr, $ks:expr, $groups:ident) => {
+        std::array::from_fn::<*const i32, $groups, _>(|gi| ($a).as_ptr().add(($g + gi) * $ks * MR))
+    };
+}
+use a_ptrs_n;
+
+/// Iterate output-group range `$start..$end` in `const $groups: usize = 2` pairs followed by a `1`-group tail.
+macro_rules! for_og_groups {
+    ($start:expr, $end:expr, |$g:ident, $groups:ident| $body:block) => {{
+        let mut $g = $start;
+        while $g + 2 <= $end {
+            const $groups: usize = 2;
+            $body
+            $g += 2;
+        }
+        if $g < $end {
+            const $groups: usize = 1;
+            $body
+        }
+    }};
+}
+use for_og_groups;
 
 /// Sweep a contiguous column span `c0..c1` using 48-, 32-, 16-column ZMM steps, then either `<= 8` (YMM) or
 /// `9..=15` (1×ZMM) tail steps.
 macro_rules! sweep_zmm_cols {
     ($c0:expr, $c1:expr, $on_z:ident, $on_8:ident) => {{
         let mut col = $c0;
-        while col + NR512 <= $c1 {
-            $on_z!(col, 3, NR512);
-            col += NR512;
+        while col + $crate::cpu::q8::vnni512::NR512 <= $c1 {
+            $on_z!(col, 3, $crate::cpu::q8::vnni512::NR512);
+            col += $crate::cpu::q8::vnni512::NR512;
         }
         let mut rem = $c1 - col;
         if rem >= 32 {
@@ -295,102 +357,71 @@ unsafe fn emit_contig_512_raw<
     }
 }
 
-/// Emit a contiguous `len`-column (`1 <= len <= ZVECS * 16`) 512-bit tile from `sc.acc0` into `ge`'s planes.
+/// Emit `GROUPS` (`1` or `2`) contiguous `len`-column (`1 <= len <= ZVECS * 16`) 512-bit tiles from
+/// `sc.acc[0..GROUPS]` / `tiles[0..GROUPS]` into output planes.
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
-unsafe fn emit_contig_512<
+unsafe fn emit_contig_512_n<
     const SILU: bool,
     const HAS_RES: bool,
     const OUT_U8: bool,
     const ZVECS: usize,
     const FROM_F32: bool,
+    const GROUPS: usize,
 >(
-    ge: &GroupEpi,
-    tile_ptr: *const f32,
+    ges: &[GroupEpi; GROUPS],
+    tiles: [*const f32; GROUPS],
     sc: &mut Scratch512,
     off: usize,
     len: usize,
 ) {
-    let acc_ptr = sc.acc0.0.as_ptr() as *const i32;
-    // SAFETY: forwarded from caller.
+    let acc_ptrs = [sc.acc[0].0.as_ptr() as *const i32, sc.acc[1].0.as_ptr() as *const i32];
+    // SAFETY: forwarded from caller; `GROUPS <= 2`.
     unsafe {
-        emit_contig_512_raw::<SILU, HAS_RES, OUT_U8, ZVECS, FROM_F32>(
-            ge,
-            acc_ptr,
-            tile_ptr,
-            (&mut sc.qw, &mut sc.fv),
-            off,
-            len,
-        );
+        for gi in 0..GROUPS {
+            emit_contig_512_raw::<SILU, HAS_RES, OUT_U8, ZVECS, FROM_F32>(
+                &ges[gi],
+                acc_ptrs[gi],
+                tiles[gi],
+                (&mut sc.qw, &mut sc.fv),
+                off,
+                len,
+            );
+        }
     }
 }
 
-/// Emit two adjacent output groups (`g, g + 1`) from `sc24.acc` and `acc1` for a narrow `1..=8` column tail.
+/// Emit `GROUPS` (`1` or `2`) adjacent output groups from `sc24.acc` (and `acc1` when `GROUPS == 2`) for a
+/// narrow `1..=8` column tail.
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
-unsafe fn emit_pair_8<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool>(
-    (ge0, ge1): (&GroupEpi, &GroupEpi),
+unsafe fn emit_contig_8_n<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool, const GROUPS: usize>(
+    ges: &[GroupEpi; GROUPS],
     sc24: &mut super::fused_epi::Scratch256,
     acc1: &AlignedTile,
     off: usize,
     len: usize,
 ) {
-    // SAFETY: caller guarantees `off + len` is inside `ge0`/`ge1` planes and `len <= 8`.
+    // SAFETY: caller guarantees `off + len` is inside `ges` planes and `len <= 8`.
     unsafe {
-        ge0.emit_contig::<SILU, HAS_RES, OUT_U8, 1, false>(std::ptr::null(), sc24, off, len);
-        let acc1_ptr = acc1.0.as_ptr() as *const i32;
-        ge1.emit_contig_w::<HAS_RES, OUT_U8, NR>(
-            (&mut sc24.qw, &mut sc24.fv),
-            off,
-            len,
-            8,
-            |rp, q_dst, f_dst, f_stride| {
-                super::fused_epi::apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, 1, false, true>(
-                    acc1_ptr,
-                    std::ptr::null(),
-                    ge1,
-                    (rp, q_dst, f_dst, f_stride),
-                );
-            },
-        );
-    }
-}
-
-/// Emit both output groups (`ge0`, `ge1`) of a finished `8 × 48` tile (`sc.acc0`, `sc.acc1`) into output planes.
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[inline]
-unsafe fn emit_contig_512_pair<
-    const SILU: bool,
-    const HAS_RES: bool,
-    const OUT_U8: bool,
-    const ZVECS: usize,
-    const FROM_F32: bool,
->(
-    (ge0, ge1): (&GroupEpi, &GroupEpi),
-    (tile0, tile1): (*const f32, *const f32),
-    sc: &mut Scratch512,
-    off: usize,
-    len: usize,
-) {
-    let (a0, a1) = (sc.acc0.0.as_ptr() as *const i32, sc.acc1.0.as_ptr() as *const i32);
-    // SAFETY: forwarded from caller.
-    unsafe {
-        emit_contig_512_raw::<SILU, HAS_RES, OUT_U8, ZVECS, FROM_F32>(
-            ge0,
-            a0,
-            tile0,
-            (&mut sc.qw, &mut sc.fv),
-            off,
-            len,
-        );
-        emit_contig_512_raw::<SILU, HAS_RES, OUT_U8, ZVECS, FROM_F32>(
-            ge1,
-            a1,
-            tile1,
-            (&mut sc.qw, &mut sc.fv),
-            off,
-            len,
-        );
+        ges[0].emit_contig::<SILU, HAS_RES, OUT_U8, 1, false>(std::ptr::null(), sc24, off, len);
+        if GROUPS == 2 {
+            let acc1_ptr = acc1.0.as_ptr() as *const i32;
+            ges[1].emit_contig_w::<HAS_RES, OUT_U8, NR>(
+                (&mut sc24.qw, &mut sc24.fv),
+                off,
+                len,
+                8,
+                |rp, q_dst, f_dst, f_stride| {
+                    super::fused_epi::apply_epi_256_raw::<SILU, HAS_RES, OUT_U8, 1, false, true>(
+                        acc1_ptr,
+                        std::ptr::null(),
+                        &ges[1],
+                        (rp, q_dst, f_dst, f_stride),
+                    );
+                },
+            );
+        }
     }
 }
 
@@ -422,322 +453,152 @@ unsafe fn accum_part_f32_512<const ZVECS: usize>(
     }
 }
 
+/// Direct `1×1` K-loop over `GROUPS` (`1` = `4 × 48` or `2` = `8 × 48`) adjacent output groups.
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
-unsafe fn k_loop_1x1_parts_512<const ZVECS: usize>(
+unsafe fn k_loop_1x1_parts_512<const ZVECS: usize, const GROUPS: usize>(
     parts: &[(*const u32, usize)],
     hw: usize,
-    a: *const i32,
+    mut ap: [*const i32; GROUPS],
     col: usize,
-    acc: &mut AlignedTile512,
+    acc: &mut [AlignedTile512; 2],
 ) {
-    let z = _mm512_setzero_si512();
-    let mut c = [[z; 3]; 4];
     // SAFETY: caller guarantees each part `(base, g_cnt)` has `g_cnt` planes of stride `hw` with
-    // `col + ZVECS * 16` readable words, and `a` holds `sum(g_cnt) * MR` words.
+    // `col + ZVECS * 16` readable words, and each `ap[gi]` holds `sum(g_cnt) * MR` words.
     unsafe {
-        let hw2 = hw.wrapping_mul(2);
-        let mut ap = a;
-        for &(base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let (mut bp, mut p) = (base.add(col), 0);
-            while p + 2 <= g_cnt {
-                load_and_dp_512!(_mm512_loadu_si512, ZVECS, z, bp, ap, c);
-                load_and_dp_512!(_mm512_loadu_si512, ZVECS, z, bp.add(hw), ap.add(MR), c);
-                bp = bp.wrapping_add(hw2);
-                ap = ap.wrapping_add(2 * MR);
-                p += 2;
-            }
-            if p < g_cnt {
-                load_and_dp_512!(_mm512_loadu_si512, ZVECS, z, bp, ap, c);
-                ap = ap.wrapping_add(MR);
-            }
-        }
-        store_tile_4x3!(_mm512_store_si512, __m512i, ZVECS, acc.0.as_mut_ptr(), c);
-    }
-}
-
-/// `8 × 48` (24 ZMM accumulators) direct `1×1` K-loop over two adjacent output groups `(a0, a1)`.
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[inline]
-unsafe fn k_loop_1x1_parts_8x3_512<const ZVECS: usize>(
-    parts: &[(*const u32, usize)],
-    hw: usize,
-    (a0, a1): (*const i32, *const i32),
-    col: usize,
-    (acc0, acc1): (&mut AlignedTile512, &mut AlignedTile512),
-) {
-    let z = _mm512_setzero_si512();
-    let (mut c0, mut c1) = ([[z; 3]; 4], [[z; 3]; 4]);
-    // SAFETY: caller guarantees each part `(base, g_cnt)` has `g_cnt` planes of stride `hw` with
-    // `col + ZVECS * 16` readable words, and both `a0` and `a1` hold `sum(g_cnt) * MR` words.
-    unsafe {
-        let hw2 = hw.wrapping_mul(2);
-        let (mut a0p, mut a1p) = (a0, a1);
-        for &(base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let (mut bp, mut p) = (base.add(col), 0);
-            while p + 2 <= g_cnt {
-                load_and_dp_8x3_512!(_mm512_loadu_si512, ZVECS, z, bp, a0p, a1p, c0, c1);
-                load_and_dp_8x3_512!(
-                    _mm512_loadu_si512,
-                    ZVECS,
-                    z,
-                    bp.add(hw),
-                    a0p.add(MR),
-                    a1p.add(MR),
-                    c0,
-                    c1
-                );
-                bp = bp.wrapping_add(hw2);
-                a0p = a0p.wrapping_add(2 * MR);
-                a1p = a1p.wrapping_add(2 * MR);
-                p += 2;
-            }
-            if p < g_cnt {
-                load_and_dp_8x3_512!(_mm512_loadu_si512, ZVECS, z, bp, a0p, a1p, c0, c1);
-                a0p = a0p.wrapping_add(MR);
-                a1p = a1p.wrapping_add(MR);
-            }
-        }
-        store_tile_4x3!(_mm512_store_si512, __m512i, ZVECS, acc0.0.as_mut_ptr(), c0);
-        store_tile_4x3!(_mm512_store_si512, __m512i, ZVECS, acc1.0.as_mut_ptr(), c1);
-    }
-}
-
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[inline]
-unsafe fn k_loop_rows_512<const ZVECS: usize>(
-    ks: usize,
-    a: *const i32,
-    rows: *const *const u32,
-    col: usize,
-    acc: &mut AlignedTile512,
-) {
-    let z = _mm512_setzero_si512();
-    let mut c = [[z; 3]; 4];
-    // SAFETY: caller guarantees `ks * MR` weights and `col + ZVECS * 16` readable words per row.
-    unsafe {
-        let mut p = 0;
-        while p + 2 <= ks {
-            load_and_dp_512!(_mm512_loadu_si512, ZVECS, z, (*rows.add(p)).add(col), a.add(p * MR), c);
-            load_and_dp_512!(
-                _mm512_loadu_si512,
-                ZVECS,
-                z,
-                (*rows.add(p + 1)).add(col),
-                a.add((p + 1) * MR),
-                c
-            );
-            p += 2;
-        }
-        if p < ks {
-            load_and_dp_512!(_mm512_loadu_si512, ZVECS, z, (*rows.add(p)).add(col), a.add(p * MR), c);
-        }
-        store_tile_4x3!(_mm512_store_si512, __m512i, ZVECS, acc.0.as_mut_ptr(), c);
-    }
-}
-
-/// `8 × 48` (24 ZMM accumulators) row-pointer K-loop over two adjacent output groups `(a0, a1)`.
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[inline]
-unsafe fn k_loop_rows_8x3_512<const ZVECS: usize>(
-    ks: usize,
-    (a0, a1): (*const i32, *const i32),
-    rows: *const *const u32,
-    col: usize,
-    (acc0, acc1): (&mut AlignedTile512, &mut AlignedTile512),
-) {
-    let z = _mm512_setzero_si512();
-    let (mut c0, mut c1) = ([[z; 3]; 4], [[z; 3]; 4]);
-    // SAFETY: caller guarantees `ks * MR` weights in both `a0` and `a1`, and `col + ZVECS * 16` readable words per row.
-    unsafe {
-        let mut p = 0;
-        while p + 2 <= ks {
-            load_and_dp_8x3_512!(
-                _mm512_loadu_si512,
-                ZVECS,
-                z,
-                (*rows.add(p)).add(col),
-                a0.add(p * MR),
-                a1.add(p * MR),
-                c0,
-                c1
-            );
-            load_and_dp_8x3_512!(
-                _mm512_loadu_si512,
-                ZVECS,
-                z,
-                (*rows.add(p + 1)).add(col),
-                a0.add((p + 1) * MR),
-                a1.add((p + 1) * MR),
-                c0,
-                c1
-            );
-            p += 2;
-        }
-        if p < ks {
-            load_and_dp_8x3_512!(
-                _mm512_loadu_si512,
-                ZVECS,
-                z,
-                (*rows.add(p)).add(col),
-                a0.add(p * MR),
-                a1.add(p * MR),
-                c0,
-                c1
-            );
-        }
-        store_tile_4x3!(_mm512_store_si512, __m512i, ZVECS, acc0.0.as_mut_ptr(), c0);
-        store_tile_4x3!(_mm512_store_si512, __m512i, ZVECS, acc1.0.as_mut_ptr(), c1);
-    }
-}
-
-/// 8-column (1 YMM) EVEX `vpdpbusd` K-loop for narrow `1..=8` row/plane tails without reading 16 words.
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[inline]
-unsafe fn k_loop_bmode_8(
-    b_mode: BMode<'_>,
-    ks: usize,
-    a: *const i32,
-    rows: *const *const u32,
-    col: usize,
-    acc: &mut AlignedTile,
-) {
-    let mut c = [_mm256_setzero_si256(); 4];
-    macro_rules! step8 {
-        ($bp:expr, $ap:expr) => {{
-            let b0 = _mm256_loadu_si256(($bp) as *const __m256i);
-            let ap = $ap;
-            for r in 0..4 {
-                c[r] = _mm256_dpbusd_epi32(c[r], b0, _mm256_set1_epi32(*ap.add(r)));
-            }
-        }};
-    }
-    // SAFETY: caller guarantees `col + 8` readable words in B (when `ks > 0` / `g_cnt > 0`) and `ks * MR` weights.
-    unsafe {
-        if matches!(b_mode, BMode::Rows) {
-            for p in 0..ks {
-                step8!((*rows.add(p)).add(col), a.add(p * MR));
-            }
-        } else {
-            let mut slot = [(std::ptr::null(), 0); 1];
-            let (parts, hw) = super::fused_pack::bmode_parts(b_mode, ks, &mut slot);
-            let mut ap = a;
+        run_k_512!(ZVECS, GROUPS, acc, |z, c| {
+            let hw2 = hw.wrapping_mul(2);
             for &(base, g_cnt) in parts {
-                if g_cnt > 0 {
-                    let mut bp = base.add(col);
-                    for _ in 0..g_cnt {
-                        step8!(bp, ap);
-                        bp = bp.wrapping_add(hw);
-                        ap = ap.wrapping_add(MR);
-                    }
+                if g_cnt == 0 {
+                    continue;
+                }
+                let (mut bp, mut p) = (base.add(col), 0);
+                while p + 2 <= g_cnt {
+                    load_and_dp_512_n!(_mm512_loadu_si512, ZVECS, GROUPS, z, bp, ap, c);
+                    load_and_dp_512_n!(
+                        _mm512_loadu_si512,
+                        ZVECS,
+                        GROUPS,
+                        z,
+                        bp.add(hw),
+                        ap.map(|a| a.add(MR)),
+                        c
+                    );
+                    bp = bp.wrapping_add(hw2);
+                    ap = ap.map(|a| a.wrapping_add(2 * MR));
+                    p += 2;
+                }
+                if p < g_cnt {
+                    load_and_dp_512_n!(_mm512_loadu_si512, ZVECS, GROUPS, z, bp, ap, c);
+                    ap = ap.map(|a| a.wrapping_add(MR));
                 }
             }
-        }
-        for (r, v) in c.into_iter().enumerate() {
-            _mm256_store_si256(acc.0[r].as_mut_ptr() as *mut __m256i, v);
-        }
+        });
     }
 }
 
-/// Paired `8 × 8` (2 output groups × 1 YMM) EVEX `vpdpbusd` K-loop for narrow `1..=8` tails.
+/// Row-pointer K-loop over `GROUPS` (`1` = `4 × 48` or `2` = `8 × 48`) adjacent output groups.
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
-unsafe fn k_loop_bmode_8x1_256(
+unsafe fn k_loop_rows_512<const ZVECS: usize, const GROUPS: usize>(
+    ks: usize,
+    a: [*const i32; GROUPS],
+    rows: *const *const u32,
+    col: usize,
+    acc: &mut [AlignedTile512; 2],
+) {
+    // SAFETY: caller guarantees `ks * MR` weights per group and `col + ZVECS * 16` readable words per row.
+    unsafe {
+        run_k_512!(ZVECS, GROUPS, acc, |z, c| {
+            macro_rules! step {
+                ($p:expr) => {
+                    load_and_dp_512_n!(
+                        _mm512_loadu_si512,
+                        ZVECS,
+                        GROUPS,
+                        z,
+                        (*rows.add($p)).add(col),
+                        a.map(|ap| ap.add(($p) * MR)),
+                        c
+                    )
+                };
+            }
+            let mut p = 0;
+            while p + 2 <= ks {
+                step!(p);
+                step!(p + 1);
+                p += 2;
+            }
+            if p < ks {
+                step!(p);
+            }
+        });
+    }
+}
+
+/// 8-column (1 YMM) EVEX `vpdpbusd` K-loop over `GROUPS` (`1` or `2`) groups for narrow `1..=8` tails.
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn k_loop_bmode_8<const GROUPS: usize>(
     b_mode: BMode<'_>,
     ks: usize,
-    (a0, a1): (*const i32, *const i32),
+    a: [*const i32; GROUPS],
     rows: *const *const u32,
     col: usize,
     (acc0, acc1): (&mut AlignedTile, &mut AlignedTile),
 ) {
-    let (mut c0, mut c1) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
-    macro_rules! step8x2 {
-        ($bp:expr, $a0p:expr, $a1p:expr) => {{
-            let b0 = _mm256_loadu_si256(($bp) as *const __m256i);
-            let (a0p, a1p) = ($a0p, $a1p);
-            for r in 0..4 {
-                c0[r] = _mm256_dpbusd_epi32(c0[r], b0, _mm256_set1_epi32(*a0p.add(r)));
-            }
-            for r in 0..4 {
-                c1[r] = _mm256_dpbusd_epi32(c1[r], b0, _mm256_set1_epi32(*a1p.add(r)));
-            }
-        }};
-    }
-    // SAFETY: caller guarantees `col + 8` readable words in B (when `ks > 0` / `g_cnt > 0`) and `ks * MR` weights in both `a0` and `a1`.
+    // SAFETY: caller guarantees `col + 8` readable words in B and `ks * MR` weights per group.
     unsafe {
-        if matches!(b_mode, BMode::Rows) {
-            for p in 0..ks {
-                step8x2!((*rows.add(p)).add(col), a0.add(p * MR), a1.add(p * MR));
-            }
-        } else {
-            let mut slot = [(std::ptr::null(), 0); 1];
-            let (parts, hw) = super::fused_pack::bmode_parts(b_mode, ks, &mut slot);
-            let (mut a0p, mut a1p) = (a0, a1);
-            for &(base, g_cnt) in parts {
-                if g_cnt > 0 {
-                    let mut bp = base.add(col);
-                    for _ in 0..g_cnt {
-                        step8x2!(bp, a0p, a1p);
-                        bp = bp.wrapping_add(hw);
-                        a0p = a0p.wrapping_add(MR);
-                        a1p = a1p.wrapping_add(MR);
+        run_k_8!(GROUPS, acc0, acc1, |c| {
+            if matches!(b_mode, BMode::Rows) {
+                for p in 0..ks {
+                    load_and_dp_8_n!(
+                        _mm256_loadu_si256,
+                        GROUPS,
+                        (*rows.add(p)).add(col),
+                        a.map(|ap| ap.add(p * MR)),
+                        c
+                    );
+                }
+            } else {
+                let mut slot = [(std::ptr::null(), 0); 1];
+                let (parts, hw) = super::fused_pack::bmode_parts(b_mode, ks, &mut slot);
+                let mut ap = a;
+                for &(base, g_cnt) in parts {
+                    if g_cnt > 0 {
+                        let mut bp = base.add(col);
+                        for _ in 0..g_cnt {
+                            load_and_dp_8_n!(_mm256_loadu_si256, GROUPS, bp, ap, c);
+                            bp = bp.wrapping_add(hw);
+                            ap = ap.map(|p| p.wrapping_add(MR));
+                        }
                     }
                 }
             }
-        }
-        for r in 0..4 {
-            _mm256_store_si256(acc0.0[r].as_mut_ptr() as *mut __m256i, c0[r]);
-            _mm256_store_si256(acc1.0[r].as_mut_ptr() as *mut __m256i, c1[r]);
-        }
+        });
     }
 }
 
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
-unsafe fn k_loop_bmode_512<const ZVECS: usize>(
+unsafe fn k_loop_bmode_512<const ZVECS: usize, const GROUPS: usize>(
     b_mode: BMode<'_>,
     ks: usize,
-    a: *const i32,
+    a: [*const i32; GROUPS],
     rows: *const *const u32,
     col: usize,
-    acc: &mut AlignedTile512,
-) {
-    // SAFETY: forwarded from caller.
-    unsafe {
-        match b_mode {
-            BMode::Pointwise1x1 { base, hw } => k_loop_1x1_parts_512::<ZVECS>(&[(base, ks)], hw, a, col, acc),
-            BMode::Pointwise1x1Parts { parts, hw } => k_loop_1x1_parts_512::<ZVECS>(parts, hw, a, col, acc),
-            BMode::Rows => k_loop_rows_512::<ZVECS>(ks, a, rows, col, acc),
-        }
-    }
-}
-
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-#[inline]
-unsafe fn k_loop_bmode_8x3_512<const ZVECS: usize>(
-    b_mode: BMode<'_>,
-    ks: usize,
-    a_pair: (*const i32, *const i32),
-    rows: *const *const u32,
-    col: usize,
-    acc_pair: (&mut AlignedTile512, &mut AlignedTile512),
+    acc: &mut [AlignedTile512; 2],
 ) {
     // SAFETY: forwarded from caller.
     unsafe {
         match b_mode {
             BMode::Pointwise1x1 { base, hw } => {
-                k_loop_1x1_parts_8x3_512::<ZVECS>(&[(base, ks)], hw, a_pair, col, acc_pair)
+                k_loop_1x1_parts_512::<ZVECS, GROUPS>(&[(base, ks)], hw, a, col, acc)
             }
             BMode::Pointwise1x1Parts { parts, hw } => {
-                k_loop_1x1_parts_8x3_512::<ZVECS>(parts, hw, a_pair, col, acc_pair)
+                k_loop_1x1_parts_512::<ZVECS, GROUPS>(parts, hw, a, col, acc)
             }
-            BMode::Rows => k_loop_rows_8x3_512::<ZVECS>(ks, a_pair, rows, col, acc_pair),
+            BMode::Rows => k_loop_rows_512::<ZVECS, GROUPS>(ks, a, rows, col, acc),
         }
     }
 }

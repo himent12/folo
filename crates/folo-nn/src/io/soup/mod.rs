@@ -132,31 +132,26 @@ fn check_metadata_compatible(
     path: &Path,
     meta: &FileMetadata,
 ) -> Result<()> {
+    let (fp, p) = (first_path.display(), path.display());
     ensure_err!(
         first.task() == meta.task(),
         Invalid,
-        "incompatible tasks: {} has folo.task `{}`, but {} has `{}`",
-        first_path.display(),
+        "incompatible tasks: {fp} has folo.task `{}`, but {p} has `{}`",
         first.task(),
-        path.display(),
         meta.task()
     );
     ensure_err!(
         first.fused() == meta.fused(),
         Invalid,
-        "cannot mix fused and unfused models: {} has folo.fused={}, but {} has folo.fused={}",
-        first_path.display(),
+        "cannot mix fused and unfused models: {fp} has folo.fused={}, but {p} has folo.fused={}",
         first.fused(),
-        path.display(),
         meta.fused()
     );
     ensure_err!(
         first.arch() == meta.arch(),
         Invalid,
-        "incompatible architectures: {} is `{}`, but {} is `{}`",
-        first_path.display(),
+        "incompatible architectures: {fp} is `{}`, but {p} is `{}`",
         first.arch(),
-        path.display(),
         meta.arch()
     );
     let configs_match = match (first, meta) {
@@ -164,10 +159,8 @@ fn check_metadata_compatible(
             ensure_err!(
                 a.classes == b.classes,
                 Invalid,
-                "incompatible class lists: {} has {:?}, but {} has {:?}",
-                first_path.display(),
+                "incompatible class lists: {fp} has {:?}, but {p} has {:?}",
                 a.classes,
-                path.display(),
                 b.classes
             );
             a.config == b.config
@@ -178,9 +171,7 @@ fn check_metadata_compatible(
     ensure_err!(
         configs_match,
         Invalid,
-        "incompatible model configs between {} and {} (all folo.config fields must match)",
-        first_path.display(),
-        path.display()
+        "incompatible model configs between {fp} and {p} (all folo.config fields must match)"
     );
     Ok(())
 }
@@ -283,18 +274,22 @@ struct ValidatedInputs {
     non_float_tensors: usize,
 }
 
+fn check_min_inputs(len: usize, min_inputs: usize) -> Result<()> {
+    ensure_err!(
+        len >= min_inputs,
+        Invalid,
+        "model soup requires at least {min_inputs} input .folo {}, got {len}",
+        if min_inputs == 1 { "file" } else { "files" }
+    );
+    Ok(())
+}
+
 fn open_and_validate_inputs(
     paths: &[PathBuf],
     opts: &SoupOptions,
     min_inputs: usize,
 ) -> Result<ValidatedInputs> {
-    ensure_err!(
-        paths.len() >= min_inputs,
-        Invalid,
-        "model soup requires at least {min_inputs} input .folo {}, got {}",
-        if min_inputs == 1 { "file" } else { "files" },
-        paths.len()
-    );
+    check_min_inputs(paths.len(), min_inputs)?;
 
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
@@ -384,15 +379,8 @@ fn open_and_validate_inputs(
 }
 
 fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize) -> Result<PreparedSoup> {
+    check_min_inputs(inputs.len(), min_inputs)?;
     let paths: Vec<PathBuf> = inputs.iter().map(|(p, _)| p.clone()).collect();
-    ensure_err!(
-        inputs.len() >= min_inputs,
-        Invalid,
-        "model soup requires at least {min_inputs} input .folo {}, got {}",
-        if min_inputs == 1 { "file" } else { "files" },
-        inputs.len()
-    );
-
     let mut weight_sum = 0.0f64;
     for (path, w) in inputs {
         ensure_err!(
@@ -408,10 +396,9 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
         Invalid,
         "sum of soup weights must be finite and > 0, got {weight_sum}"
     );
-    let weights_norm: Vec<f64> = inputs.iter().map(|(_, w)| f64::from(*w) / weight_sum).collect();
-
     let ValidatedInputs { files, sources, entries_per_file, plan, float_tensors, non_float_tensors } =
         open_and_validate_inputs(&paths, opts, min_inputs)?;
+    let weights_norm: Vec<f64> = inputs.iter().map(|(_, w)| f64::from(*w) / weight_sum).collect();
     let first_meta = files[0].file_metadata();
 
     let mut averaged: Vec<(String, Tensor)> = Vec::with_capacity(plan.len());
@@ -461,26 +448,23 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
         fuse_bn: opts.fuse_bn,
     };
     let soup_json = to_json(&provenance);
-    match &mut out_meta {
+    let extra = match &mut out_meta {
         FileMetadata::Detect(m) => {
-            m.metrics = None;
-            m.created = None;
+            (m.metrics, m.created) = (None, None);
             if all_coco_fit {
                 m.extra.insert("folo.coco_fit".into(), "true".into());
             } else {
                 m.extra.remove("folo.coco_fit");
             }
-            m.extra.insert("folo.soup".into(), soup_json);
+            &mut m.extra
         }
         FileMetadata::Custom(c) => {
-            c.metrics = None;
-            c.created = None;
-            c.extra.insert("folo.soup".into(), soup_json);
+            (c.metrics, c.created) = (None, None);
+            &mut c.extra
         }
-    }
-    let arch = out_meta.arch().to_string();
-    let task = out_meta.task();
-    let was_fused = out_meta.fused();
+    };
+    extra.insert("folo.soup".into(), soup_json);
+    let (arch, task, was_fused) = (out_meta.arch().to_string(), out_meta.task(), out_meta.fused());
     let final_fused = was_fused || opts.fuse_bn;
 
     // Release all mapped input files before returning (safe if the caller overwrites an input on Windows).

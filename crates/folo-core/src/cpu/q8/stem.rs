@@ -147,40 +147,50 @@ pub(super) fn pack_rgb0_tail(r: &[f32], g: &[f32], b: &[f32], out: &mut [u32], s
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pack_rgb0_slice_avx2(r: &[f32], g: &[f32], b: &[f32], out: &mut [u32]) {
+#[inline]
+unsafe fn pack_rgb0_8_avx2(
+    r: *const f32,
+    g: *const f32,
+    b: *const f32,
+    off: usize,
+) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
-    let len = out.len();
     let (scale, zero, z_i) = (_mm256_set1_ps(255.0), _mm256_setzero_ps(), _mm256_setzero_si256());
     let transpose = _mm256_setr_epi8(
         0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7,
         11, 15,
     );
-    macro_rules! pack8 {
-        ($off:expr) => {{
-            let cvt = |p: *const f32| {
-                _mm256_cvtps_epi32(_mm256_min_ps(
-                    _mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add($off)), scale), zero),
-                    scale,
-                ))
-            };
-            let (vr, vg, vb) = (cvt(r.as_ptr()), cvt(g.as_ptr()), cvt(b.as_ptr()));
-            _mm256_shuffle_epi8(
-                _mm256_packus_epi16(_mm256_packs_epi32(vr, vg), _mm256_packs_epi32(vb, z_i)),
-                transpose,
-            )
-        }};
+    // SAFETY: caller guarantees `off + 8` fits in `r`, `g`, `b`.
+    unsafe {
+        let cvt = |p: *const f32| {
+            _mm256_cvtps_epi32(_mm256_min_ps(
+                _mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add(off)), scale), zero),
+                scale,
+            ))
+        };
+        let (vr, vg, vb) = (cvt(r), cvt(g), cvt(b));
+        _mm256_shuffle_epi8(
+            _mm256_packus_epi16(_mm256_packs_epi32(vr, vg), _mm256_packs_epi32(vb, z_i)),
+            transpose,
+        )
     }
-    let mut i = 0;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pack_rgb0_slice_avx2(r: &[f32], g: &[f32], b: &[f32], out: &mut [u32]) {
+    use std::arch::x86_64::*;
+    let (len, rp, gp, bp, mut i) = (out.len(), r.as_ptr(), g.as_ptr(), b.as_ptr(), 0usize);
     // SAFETY: `i + 16 <= len` (and `i + 8 <= len`) and all four slices have length `>= len`.
     unsafe {
         while i + 16 <= len {
-            let (a, b) = (pack8!(i), pack8!(i + 8));
+            let (a, b) = (pack_rgb0_8_avx2(rp, gp, bp, i), pack_rgb0_8_avx2(rp, gp, bp, i + 8));
             _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, a);
             _mm256_storeu_si256(out.as_mut_ptr().add(i + 8) as *mut __m256i, b);
             i += 16;
         }
         while i + 8 <= len {
-            let v = pack8!(i);
+            let v = pack_rgb0_8_avx2(rp, gp, bp, i);
             _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, v);
             i += 8;
         }
@@ -266,6 +276,39 @@ fn pack_rgb0_to_spd12_tail(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_spd12_quads_avx2<const MASK_TL: bool>(
+    (p_tl, p_tr, p_bl, p_br): (
+        std::arch::x86_64::__m256i,
+        std::arch::x86_64::__m256i,
+        std::arch::x86_64::__m256i,
+        std::arch::x86_64::__m256i,
+    ),
+    (o0, o1, o2): (&mut [u32], &mut [u32], &mut [u32]),
+    ox: usize,
+) {
+    use std::arch::x86_64::*;
+    let (m24, m16, m08) = (
+        _mm256_set1_epi32(0x00FF_FFFFu32 as i32),
+        _mm256_set1_epi32(0x0000_FFFFu32 as i32),
+        _mm256_set1_epi32(0x0000_00FFu32 as i32),
+    );
+    let tl = if MASK_TL { _mm256_and_si256(p_tl, m24) } else { p_tl };
+    let v0 = _mm256_or_si256(tl, _mm256_slli_epi32::<24>(p_tr));
+    let v1 =
+        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<8>(p_tr), m16), _mm256_slli_epi32::<16>(p_bl));
+    let v2 =
+        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<16>(p_bl), m08), _mm256_slli_epi32::<8>(p_br));
+    // SAFETY: caller guarantees `ox + 8 <= o{0,1,2}.len()`.
+    unsafe {
+        _mm256_storeu_si256(o0.as_mut_ptr().add(ox) as *mut __m256i, v0);
+        _mm256_storeu_si256(o1.as_mut_ptr().add(ox) as *mut __m256i, v1);
+        _mm256_storeu_si256(o2.as_mut_ptr().add(ox) as *mut __m256i, v2);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn pack_rgb0_to_spd12_row_avx2(
     r_even: &[u32],
     r_odd: &[u32],
@@ -275,33 +318,17 @@ unsafe fn pack_rgb0_to_spd12_row_avx2(
     ow: usize,
 ) {
     use std::arch::x86_64::*;
-    let (m24, m16, m08) = (
-        _mm256_set1_epi32(0x00FF_FFFFu32 as i32),
-        _mm256_set1_epi32(0x0000_FFFFu32 as i32),
-        _mm256_set1_epi32(0x0000_00FFu32 as i32),
-    );
     let mut ox = 0usize;
     // SAFETY: `2 * (ox + 8) <= 2 * ow <= r_even.len(), r_odd.len()` and `ox + 8 <= ow <= o{0,1,2}.len()`.
     unsafe {
         while ox + 8 <= ow {
-            let ep = r_even.as_ptr().add(2 * ox) as *const __m256i;
-            let op = r_odd.as_ptr().add(2 * ox) as *const __m256i;
+            let (ep, op) =
+                (r_even.as_ptr().add(2 * ox) as *const __m256i, r_odd.as_ptr().add(2 * ox) as *const __m256i);
             let (p_tl, p_tr) =
                 deinterleave_u32x16_avx2(_mm256_loadu_si256(ep), _mm256_loadu_si256(ep.add(1)));
             let (p_bl, p_br) =
                 deinterleave_u32x16_avx2(_mm256_loadu_si256(op), _mm256_loadu_si256(op.add(1)));
-            let v0 = _mm256_or_si256(_mm256_and_si256(p_tl, m24), _mm256_slli_epi32::<24>(p_tr));
-            let v1 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi32::<8>(p_tr), m16),
-                _mm256_slli_epi32::<16>(p_bl),
-            );
-            let v2 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi32::<16>(p_bl), m08),
-                _mm256_slli_epi32::<8>(p_br),
-            );
-            _mm256_storeu_si256(o0.as_mut_ptr().add(ox) as *mut __m256i, v0);
-            _mm256_storeu_si256(o1.as_mut_ptr().add(ox) as *mut __m256i, v1);
-            _mm256_storeu_si256(o2.as_mut_ptr().add(ox) as *mut __m256i, v2);
+            store_spd12_quads_avx2::<true>((p_tl, p_tr, p_bl, p_br), (o0, o1, o2), ox);
             ox += 8;
         }
     }
@@ -336,52 +363,21 @@ unsafe fn pack_f32_to_spd12_row_avx2(
     (o0, o1, o2): (&mut [u32], &mut [u32], &mut [u32]),
     ow: usize,
 ) {
-    use std::arch::x86_64::*;
-    let (scale, zero, z_i) = (_mm256_set1_ps(255.0), _mm256_setzero_ps(), _mm256_setzero_si256());
-    let transpose = _mm256_setr_epi8(
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7,
-        11, 15,
-    );
-    let (m16, m08) = (_mm256_set1_epi32(0x0000_FFFFu32 as i32), _mm256_set1_epi32(0x0000_00FFu32 as i32));
-    macro_rules! pack8 {
-        ($rp:expr, $gp:expr, $bp:expr, $off:expr) => {{
-            let cvt = |p: *const f32| {
-                _mm256_cvtps_epi32(_mm256_min_ps(
-                    _mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add($off)), scale), zero),
-                    scale,
-                ))
-            };
-            let (vr, vg, vb) = (cvt($rp), cvt($gp), cvt($bp));
-            _mm256_shuffle_epi8(
-                _mm256_packus_epi16(_mm256_packs_epi32(vr, vg), _mm256_packs_epi32(vb, z_i)),
-                transpose,
-            )
-        }};
-    }
     let mut ox = 0usize;
     // SAFETY: `2 * (ox + 8) <= 2 * ow <= input row lengths` and `ox + 8 <= ow <= output row lengths`.
     unsafe {
         while ox + 8 <= ow {
             let x0 = 2 * ox;
-            let e_lo = pack8!(re.as_ptr(), ge.as_ptr(), be.as_ptr(), x0);
-            let e_hi = pack8!(re.as_ptr(), ge.as_ptr(), be.as_ptr(), x0 + 8);
-            let o_lo = pack8!(ro.as_ptr(), go.as_ptr(), bo.as_ptr(), x0);
-            let o_hi = pack8!(ro.as_ptr(), go.as_ptr(), bo.as_ptr(), x0 + 8);
-            let (p_tl, p_tr) = deinterleave_u32x16_avx2(e_lo, e_hi);
-            let (p_bl, p_br) = deinterleave_u32x16_avx2(o_lo, o_hi);
-            // Byte 3 of `p_tl`/`p_tr`/`p_bl`/`p_br` is guaranteed 0 by `pack8!`.
-            let v0 = _mm256_or_si256(p_tl, _mm256_slli_epi32::<24>(p_tr));
-            let v1 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi32::<8>(p_tr), m16),
-                _mm256_slli_epi32::<16>(p_bl),
+            let (p_tl, p_tr) = deinterleave_u32x16_avx2(
+                pack_rgb0_8_avx2(re.as_ptr(), ge.as_ptr(), be.as_ptr(), x0),
+                pack_rgb0_8_avx2(re.as_ptr(), ge.as_ptr(), be.as_ptr(), x0 + 8),
             );
-            let v2 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi32::<16>(p_bl), m08),
-                _mm256_slli_epi32::<8>(p_br),
+            let (p_bl, p_br) = deinterleave_u32x16_avx2(
+                pack_rgb0_8_avx2(ro.as_ptr(), go.as_ptr(), bo.as_ptr(), x0),
+                pack_rgb0_8_avx2(ro.as_ptr(), go.as_ptr(), bo.as_ptr(), x0 + 8),
             );
-            _mm256_storeu_si256(o0.as_mut_ptr().add(ox) as *mut __m256i, v0);
-            _mm256_storeu_si256(o1.as_mut_ptr().add(ox) as *mut __m256i, v1);
-            _mm256_storeu_si256(o2.as_mut_ptr().add(ox) as *mut __m256i, v2);
+            // Byte 3 of `p_tl`/`p_tr`/`p_bl`/`p_br` is guaranteed 0 by `pack_rgb0_8_avx2`.
+            store_spd12_quads_avx2::<false>((p_tl, p_tr, p_bl, p_br), (o0, o1, o2), ox);
             ox += 8;
         }
     }
@@ -441,6 +437,96 @@ pub fn pack_f32_to_spd12_c4(x: &[f32], n: usize, h: usize, w: usize, out: &mut [
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+type StemWeights<'a> = (&'a [i32], Option<&'a [i32]>, &'a [f32], &'a [f32], usize, bool);
+
+fn stem_run_bands(
+    x_rgb0: &[u32],
+    (n, h, w): (usize, usize, usize),
+    (oh, ow, o): (usize, usize, usize),
+    out: QOut<'_>,
+    label: &str,
+    body: impl Fn(
+        usize,
+        usize,
+        usize,
+        usize,
+        &dyn Fn(
+            bool,
+            &[*const u32],
+            usize,
+            usize,
+            StemWeights<'_>,
+            (&mut Tile, &mut [u32; NR], &mut [[f32; NR]; MR]),
+        ),
+    ) + Sync,
+) {
+    let hw = h.checked_mul(w).unwrap_or_else(|| panic!("{label}: h * w overflow"));
+    let n_hw = n.checked_mul(hw).unwrap_or_else(|| panic!("{label}: n * h * w overflow"));
+    assert!(x_rgb0.len() >= n_hw, "{label}: input too short");
+    let ohw = oh.checked_mul(ow).unwrap_or_else(|| panic!("{label}: oh * ow overflow"));
+    let og = o / 4;
+    let n_ohw = n.checked_mul(ohw).unwrap_or_else(|| panic!("{label}: n * oh * ow overflow"));
+    let u8_need = n_ohw.checked_mul(og).unwrap_or_else(|| panic!("{label}: u8 output size overflow"));
+    let f32_need = n_ohw.checked_mul(o).unwrap_or_else(|| panic!("{label}: f32 output size overflow"));
+    let (qptr, fptr, is_u8, group_out_buf) = prepare_qout(out, o, u8_need, f32_need, label);
+    let group_out = group_out_buf.as_slice();
+    if n_ohw == 0 {
+        return;
+    }
+    let (kern, strip_w) =
+        (kernel(), ow.checked_next_multiple_of(NR).unwrap_or_else(|| panic!("{label}: strip_w overflow")));
+    let threads = rayon::current_num_threads();
+    let total_rows = n.checked_mul(oh).unwrap_or_else(|| panic!("{label}: n * oh overflow"));
+    let band = (total_rows / (2 * threads).max(1)).max(4);
+    let dispatch = |allow_fused: bool,
+                    row_ptrs: &[*const u32],
+                    img: usize,
+                    oy: usize,
+                    w: StemWeights<'_>,
+                    scratch: (&mut Tile, &mut [u32; NR], &mut [[f32; NR]; MR])| {
+        #[cfg(target_arch = "x86_64")]
+        if allow_fused && let Some(isa) = super::fused::active_isa() {
+            let (a, corr, scale, bias, _, silu) = w;
+            let args = super::fused::StemRowArgs {
+                a,
+                corr,
+                scale,
+                bias,
+                og,
+                ow,
+                ohw,
+                img,
+                oy,
+                silu,
+                is_u8,
+                row_ptrs,
+                group_out,
+                qptr: qptr.0,
+                fptr: fptr.0,
+            };
+            // SAFETY: `isa` matches `active_isa()`; row `oy` of `img` is disjointly owned by this band.
+            unsafe { super::fused::run_stem_row(isa, &args) };
+            return;
+        }
+        let _ = allow_fused;
+        run_stem_row_portable(
+            kern,
+            w,
+            o,
+            row_ptrs,
+            (img, oy, ow, ohw),
+            is_u8,
+            group_out,
+            (qptr, fptr),
+            scratch,
+        );
+    };
+    crate::cpu::run_par(total_rows.div_ceil(band), threads > 1, |bi| {
+        body(bi * band, ((bi + 1) * band).min(total_rows), hw, strip_w, &dispatch);
+    });
+}
+
 /// Fused `SPD(2×2)` + `1×1` int8 stem over pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` pixels (`h, w` even):
 /// packs each output row into a 4 KiB L1-resident 3-group strip and immediately runs `cv` (`c = 12, k = 1,
 /// stride = 1, pad = 0`, single-part), eliminating the `1.2 MB` `spd_buf` intermediate allocation and RAM round-trip
@@ -454,120 +540,48 @@ pub fn stem_spd12_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, cv: &QConv, o
         cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
         "q8::stem_spd12_u8: expected single-part 1×1 conv with 12 input channels"
     );
-    let hw = h.checked_mul(w).expect("q8::stem_spd12_u8: h * w overflow");
-    let n_hw = n.checked_mul(hw).expect("q8::stem_spd12_u8: n * h * w overflow");
-    assert!(x_rgb0.len() >= n_hw, "q8::stem_spd12_u8: input too short");
-    let (oh, ow) = (h / 2, w / 2);
-    let ohw = oh.checked_mul(ow).expect("q8::stem_spd12_u8: oh * ow overflow");
-    let og = cv.o / 4;
-    let n_ohw = n.checked_mul(ohw).expect("q8::stem_spd12_u8: n * oh * ow overflow");
-    let u8_need = n_ohw.checked_mul(og).expect("q8::stem_spd12_u8: u8 output size overflow");
-    let f32_need = n_ohw.checked_mul(cv.o).expect("q8::stem_spd12_u8: f32 output size overflow");
-    let (qptr, fptr, is_u8, group_out_buf) = prepare_qout(out, cv.o, u8_need, f32_need, "q8::stem_spd12_u8");
-    let group_out = group_out_buf.as_slice();
-    if n_ohw == 0 {
-        return;
-    }
-    let p0 = &cv.parts[0];
-    let kern = kernel();
-    #[cfg(target_arch = "x86_64")]
-    let fused_isa = super::fused::active_isa();
-    let strip_w = ow.checked_next_multiple_of(NR).expect("q8::stem_spd12_u8: strip_w overflow");
-    let threads = rayon::current_num_threads();
-    let total_rows = n.checked_mul(oh).expect("q8::stem_spd12_u8: n * oh overflow");
-    let band = (total_rows / (2 * threads).max(1)).max(4);
-    let bands = total_rows.div_ceil(band);
-    let run_band = |bi: usize| {
-        let (r0, r1) = (bi * band, ((bi + 1) * band).min(total_rows));
-        let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
-        let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
-        let (s0, rest) = strip.split_at_mut(strip_w);
-        let (s1, s2) = rest.split_at_mut(strip_w);
-        for row_idx in r0..r1 {
-            let (img, oy) = (row_idx / oh, row_idx % oh);
-            let src = &x_rgb0[img * hw..(img + 1) * hw];
-            let (r_even, r_odd) =
-                (&src[(2 * oy) * w..(2 * oy + 1) * w], &src[(2 * oy + 1) * w..(2 * oy + 2) * w]);
-            pack_rgb0_to_spd12_row(r_even, r_odd, &mut s0[..ow], &mut s1[..ow], &mut s2[..ow], ow);
-            let row_ptrs = [s0.as_ptr(), s1.as_ptr(), s2.as_ptr()];
-            #[cfg(target_arch = "x86_64")]
-            if let Some(isa) = fused_isa {
-                let args = super::fused::StemRowArgs {
-                    a: &p0.a,
-                    corr: Some(&p0.corr),
-                    scale: &p0.scale,
-                    bias: &cv.bias,
-                    og,
+    let ((oh, ow), p0) = ((h / 2, w / 2), &cv.parts[0]);
+    let winfo = (&p0.a[..], Some(&p0.corr[..]), &p0.scale[..], &cv.bias[..], 3usize, cv.silu);
+    stem_run_bands(
+        x_rgb0,
+        (n, h, w),
+        (oh, ow, cv.o),
+        out,
+        "q8::stem_spd12_u8",
+        |r0, r1, hw, strip_w, dispatch| {
+            let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
+            let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
+            let (s0, rest) = strip.split_at_mut(strip_w);
+            let (s1, s2) = rest.split_at_mut(strip_w);
+            for row_idx in r0..r1 {
+                let (img, oy) = (row_idx / oh, row_idx % oh);
+                let src = &x_rgb0[img * hw..(img + 1) * hw];
+                pack_rgb0_to_spd12_row(
+                    &src[(2 * oy) * w..(2 * oy + 1) * w],
+                    &src[(2 * oy + 1) * w..(2 * oy + 2) * w],
+                    &mut s0[..ow],
+                    &mut s1[..ow],
+                    &mut s2[..ow],
                     ow,
-                    ohw,
+                );
+                dispatch(
+                    true,
+                    &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
                     img,
                     oy,
-                    silu: cv.silu,
-                    is_u8,
-                    row_ptrs: &row_ptrs,
-                    group_out,
-                    qptr: qptr.0,
-                    fptr: fptr.0,
-                };
-                // SAFETY: `isa` matches `active_isa()`; row `oy` of `img` is disjointly owned by this band.
-                unsafe { super::fused::run_stem_row(isa, &args) };
-                continue;
+                    winfo,
+                    (&mut acc, &mut qw, &mut fv),
+                );
             }
-            let (chunks, resw) = (ow.div_ceil(NR), [0u32; NR]);
-            for chunk in 0..chunks {
-                let (col, cols) = (chunk * NR, NR.min(ow - chunk * NR));
-                for g in 0..og {
-                    let e = Epi {
-                        corr: p0.corr[4 * g..4 * g + 4].try_into().unwrap(),
-                        scale: p0.scale[4 * g..4 * g + 4].try_into().unwrap(),
-                        bias: cv.bias[4 * g..4 * g + 4].try_into().unwrap(),
-                        silu: cv.silu,
-                        res: None,
-                        out: if is_u8 {
-                            Out::U8 { inv: &group_out[g].0, zero: &group_out[g].1 }
-                        } else {
-                            Out::F32
-                        },
-                    };
-                    // SAFETY: `panel` has `3 * MR` words; each strip has `strip_w >= col + NR` words.
-                    unsafe { kern(3, p0.a[g * 3 * MR..].as_ptr(), row_ptrs.as_ptr(), col, &mut acc) };
-                    if is_u8 {
-                        let at = (img * og + g) * ohw + oy * ow + col;
-                        if cols == NR {
-                            // SAFETY: disjoint `NR`-word output slice owned by this task.
-                            unsafe { e.apply_full_u8_direct(&acc, std::ptr::null(), qptr.at(at)) };
-                        } else {
-                            e.apply(&acc, cols, &resw, &mut qw, &mut fv);
-                            // SAFETY: disjoint `cols`-word output slice owned by this task.
-                            unsafe { std::ptr::copy_nonoverlapping(qw.as_ptr(), qptr.at(at), cols) };
-                        }
-                    } else {
-                        if cols == NR {
-                            e.apply_full(&acc, &resw, &mut qw, &mut fv);
-                        } else {
-                            e.apply(&acc, cols, &resw, &mut qw, &mut fv);
-                        }
-                        for (rr, row) in fv.iter().enumerate() {
-                            let at = (img * cv.o + 4 * g + rr) * ohw + oy * ow + col;
-                            // SAFETY: disjoint output row owned by this task.
-                            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), fptr.at(at), cols) };
-                        }
-                    }
-                }
-            }
-        }
-    };
-    if bands <= 1 || threads <= 1 {
-        (0..bands).for_each(run_band)
-    } else {
-        crate::cpu::par_for(bands, &run_band)
-    };
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_stem_row_portable(
     kern: QKernel,
-    stem: &QStem,
+    (a, corr, scale, bias, ks, silu): StemWeights<'_>,
+    o: usize,
     row_ptrs: &[*const u32],
     (img, oy, ow, ohw): (usize, usize, usize, usize),
     is_u8: bool,
@@ -575,21 +589,21 @@ fn run_stem_row_portable(
     (qptr, fptr): (OutPtr<u32>, OutPtr<f32>),
     (acc, qw, fv): (&mut Tile, &mut [u32; NR], &mut [[f32; NR]; MR]),
 ) {
-    let (og, ks, chunks) = (stem.o / 4, stem.ks, ow.div_ceil(NR));
+    let (og, chunks) = (o / 4, ow.div_ceil(NR));
     let (zero_corr, resw) = ([0i32; MR], [0u32; NR]);
     for chunk in 0..chunks {
         let (col, cols) = (chunk * NR, NR.min(ow - chunk * NR));
         for g in 0..og {
             let e = Epi {
-                corr: &zero_corr,
-                scale: stem.scale[4 * g..4 * g + 4].try_into().unwrap(),
-                bias: stem.bias[4 * g..4 * g + 4].try_into().unwrap(),
-                silu: stem.silu,
+                corr: corr.map_or(&zero_corr, |c| c[4 * g..4 * g + 4].try_into().unwrap()),
+                scale: scale[4 * g..4 * g + 4].try_into().unwrap(),
+                bias: bias[4 * g..4 * g + 4].try_into().unwrap(),
+                silu,
                 res: None,
                 out: if is_u8 { Out::U8 { inv: &group_out[g].0, zero: &group_out[g].1 } } else { Out::F32 },
             };
             // SAFETY: `panel` has `ks * MR` words; each strip has `strip_w >= col + NR` words.
-            unsafe { kern(ks, stem.a[g * ks * MR..].as_ptr(), row_ptrs.as_ptr(), col, acc) };
+            unsafe { kern(ks, a[g * ks * MR..].as_ptr(), row_ptrs.as_ptr(), col, acc) };
             if is_u8 {
                 let at = (img * og + g) * ohw + oy * ow + col;
                 if cols == NR {
@@ -607,7 +621,7 @@ fn run_stem_row_portable(
                     e.apply(acc, cols, &resw, qw, fv)
                 };
                 for (rr, row) in fv.iter().enumerate() {
-                    let at = (img * stem.o + 4 * g + rr) * ohw + oy * ow + col;
+                    let at = (img * o + 4 * g + rr) * ohw + oy * ow + col;
                     // SAFETY: disjoint output row owned by this task.
                     unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), fptr.at(at), cols) };
                 }
@@ -620,148 +634,92 @@ fn run_stem_row_portable(
 /// packed 3-channel kernel, and `out` is C4 u8 (single-grid or per-channel) or `f32`. Runs row bands in
 /// parallel with L1-resident tap strips; bit-identical across thread counts and scalar/AVX2/VNNI.
 pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: QOut<'_>) {
-    let hw = h.checked_mul(w).expect("q8::stem_u8: h * w overflow");
-    let n_hw = n.checked_mul(hw).expect("q8::stem_u8: n * h * w overflow");
-    assert!(x_rgb0.len() >= n_hw, "q8::stem_u8: input too short");
-    let (oh, ow) = stem.out_hw(h, w);
-    let ohw = oh.checked_mul(ow).expect("q8::stem_u8: oh * ow overflow");
-    let og = stem.o / 4;
-    let n_ohw = n.checked_mul(ohw).expect("q8::stem_u8: n * oh * ow overflow");
-    let u8_need = n_ohw.checked_mul(og).expect("q8::stem_u8: u8 output size overflow");
-    let f32_need = n_ohw.checked_mul(stem.o).expect("q8::stem_u8: f32 output size overflow");
-    let (qptr, fptr, is_u8, group_out_buf) = prepare_qout(out, stem.o, u8_need, f32_need, "q8::stem_u8");
-    let group_out = group_out_buf.as_slice();
-    if n_ohw == 0 {
-        return;
-    }
-    let kern = kernel();
-    #[cfg(target_arch = "x86_64")]
-    let fused_isa = super::fused::active_isa();
-    let (k, s, p, ks) = (stem.k, stem.stride, stem.pad, stem.ks);
-    let strip_w = ow.checked_next_multiple_of(NR).expect("q8::stem_u8: strip_w overflow");
-    let strip_len = ks.checked_mul(strip_w).expect("q8::stem_u8: strip buffer overflow");
-    let threads = rayon::current_num_threads();
-    let total_rows = n.checked_mul(oh).expect("q8::stem_u8: n * oh overflow");
-    let band = (total_rows / (2 * threads).max(1)).max(4);
-    let bands = total_rows.div_ceil(band);
+    let ((oh, ow), (k, s, p, ks)) = (stem.out_hw(h, w), (stem.k, stem.stride, stem.pad, stem.ks));
+    let winfo = (&stem.a[..], None, &stem.scale[..], &stem.bias[..], ks, stem.silu);
     let fast_k3s2p1 = k == 3 && s == 2 && p == 1;
-    let run_band = |bi: usize| {
-        let (r0, r1) = (bi * band, ((bi + 1) * band).min(total_rows));
-        let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
-        let mut run_portable = |row_ptrs: &[*const u32], img: usize, oy: usize| {
-            run_stem_row_portable(
-                kern,
-                stem,
-                row_ptrs,
-                (img, oy, ow, ohw),
-                is_u8,
-                group_out,
-                (qptr, fptr),
-                (&mut acc, &mut qw, &mut fv),
-            );
-        };
-        if fast_k3s2p1 {
-            let mut ev_buf: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
-            let mut od_buf: smallvec::SmallVec<[u32; 3 * 513]> = smallvec::smallvec![0u32; 3 * (strip_w + 1)];
-            let (e0, rest) = ev_buf.split_at_mut(strip_w);
-            let (e1, e2) = rest.split_at_mut(strip_w);
-            let (o0, rest) = od_buf.split_at_mut(strip_w + 1);
-            let (o1, o2) = rest.split_at_mut(strip_w + 1);
-            let (evens, odds) = ([e0, e1, e2], [o0, o1, o2]);
-            let fill_slot = |ev: &mut [u32], od: &mut [u32], img: usize, iy: isize| {
-                od[0] = 0;
-                if iy < 0 || iy >= h as isize {
-                    ev[..ow].fill(0);
-                    od[1..ow + 1].fill(0);
-                } else {
-                    super::deinterleave_even_odd(
-                        &x_rgb0[img * hw + iy as usize * w..][..w],
-                        &mut ev[..ow],
-                        &mut od[1..ow + 1],
-                        0,
-                    );
+    stem_run_bands(
+        x_rgb0,
+        (n, h, w),
+        (oh, ow, stem.o),
+        out,
+        "q8::stem_u8",
+        |r0, r1, hw, strip_w, dispatch| {
+            let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
+            if fast_k3s2p1 {
+                let mut ev_buf: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
+                let mut od_buf: smallvec::SmallVec<[u32; 3 * 513]> =
+                    smallvec::smallvec![0u32; 3 * (strip_w + 1)];
+                let (e0, rest) = ev_buf.split_at_mut(strip_w);
+                let (e1, e2) = rest.split_at_mut(strip_w);
+                let (o0, rest) = od_buf.split_at_mut(strip_w + 1);
+                let (o1, o2) = rest.split_at_mut(strip_w + 1);
+                let (evens, odds) = ([e0, e1, e2], [o0, o1, o2]);
+                let fill_slot = |ev: &mut [u32], od: &mut [u32], img: usize, iy: isize| {
+                    od[0] = 0;
+                    if iy < 0 || iy >= h as isize {
+                        ev[..ow].fill(0);
+                        od[1..ow + 1].fill(0);
+                    } else {
+                        super::deinterleave_even_odd(
+                            &x_rgb0[img * hw + iy as usize * w..][..w],
+                            &mut ev[..ow],
+                            &mut od[1..ow + 1],
+                            0,
+                        );
+                    }
+                };
+                let (mut row_ptrs, mut prev_img, mut prev_oy, mut ord) =
+                    ([std::ptr::null::<u32>(); 9], usize::MAX, usize::MAX, [0usize, 1, 2]);
+                for row_idx in r0..r1 {
+                    let (img, oy) = (row_idx / oh, row_idx % oh);
+                    if img == prev_img && oy == prev_oy + 1 {
+                        ord.rotate_left(2);
+                        fill_slot(evens[ord[1]], odds[ord[1]], img, (2 * oy) as isize);
+                        fill_slot(evens[ord[2]], odds[ord[2]], img, (2 * oy + 1) as isize);
+                    } else {
+                        ord = [0, 1, 2];
+                        (0..3).for_each(|ky| fill_slot(evens[ky], odds[ky], img, (2 * oy + ky) as isize - 1));
+                    }
+                    (prev_img, prev_oy) = (img, oy);
+                    for (ky, &sl) in ord.iter().enumerate() {
+                        let (od_ptr, ev_ptr) = (odds[sl].as_ptr(), evens[sl].as_ptr());
+                        // SAFETY: `odds[sl]` has `strip_w + 1` words (`od_ptr.add(1)` has `strip_w`).
+                        (row_ptrs[3 * ky], row_ptrs[3 * ky + 1], row_ptrs[3 * ky + 2]) =
+                            (od_ptr, ev_ptr, unsafe { od_ptr.add(1) });
+                    }
+                    dispatch(true, &row_ptrs, img, oy, winfo, (&mut acc, &mut qw, &mut fv));
                 }
-            };
-            let (mut row_ptrs, mut prev_img, mut prev_oy, mut ord) =
-                ([std::ptr::null::<u32>(); 9], usize::MAX, usize::MAX, [0usize, 1, 2]);
+                return;
+            }
+            let strip_len = ks.checked_mul(strip_w).expect("q8::stem_u8: strip buffer overflow");
+            let (mut strips, mut row_ptrs) = (vec![0u32; strip_len], vec![std::ptr::null::<u32>(); ks]);
             for row_idx in r0..r1 {
                 let (img, oy) = (row_idx / oh, row_idx % oh);
-                if img == prev_img && oy == prev_oy + 1 {
-                    ord.rotate_left(2);
-                    fill_slot(evens[ord[1]], odds[ord[1]], img, (2 * oy) as isize);
-                    fill_slot(evens[ord[2]], odds[ord[2]], img, (2 * oy + 1) as isize);
-                } else {
-                    ord = [0, 1, 2];
-                    for ky in 0..3 {
-                        fill_slot(evens[ky], odds[ky], img, (2 * oy + ky) as isize - 1);
-                    }
-                }
-                (prev_img, prev_oy) = (img, oy);
-                for (ky, &sl) in ord.iter().enumerate() {
-                    let (od_ptr, ev_ptr) = (odds[sl].as_ptr(), evens[sl].as_ptr());
-                    // SAFETY: `odds[sl]` has `strip_w + 1` words (`od_ptr.add(1)` has `strip_w`).
-                    (row_ptrs[3 * ky], row_ptrs[3 * ky + 1], row_ptrs[3 * ky + 2]) =
-                        (od_ptr, ev_ptr, unsafe { od_ptr.add(1) });
-                }
-                #[cfg(target_arch = "x86_64")]
-                if let Some(isa) = fused_isa {
-                    let args = super::fused::StemRowArgs {
-                        a: &stem.a,
-                        corr: None,
-                        scale: &stem.scale,
-                        bias: &stem.bias,
-                        og,
-                        ow,
-                        ohw,
-                        img,
-                        oy,
-                        silu: stem.silu,
-                        is_u8,
-                        row_ptrs: &row_ptrs,
-                        group_out,
-                        qptr: qptr.0,
-                        fptr: fptr.0,
-                    };
-                    // SAFETY: `isa` matches `active_isa()`; row `oy` of `img` is disjointly owned by this band.
-                    unsafe { super::fused::run_stem_row(isa, &args) };
-                    continue;
-                }
-                run_portable(&row_ptrs, img, oy);
-            }
-            return;
-        }
-        let (mut strips, mut row_ptrs) = (vec![0u32; strip_len], vec![std::ptr::null::<u32>(); ks]);
-        for row_idx in r0..r1 {
-            let (img, oy) = (row_idx / oh, row_idx % oh);
-            let src = &x_rgb0[img * hw..(img + 1) * hw];
-            for ky in 0..k {
-                let iy = (oy * s + ky) as isize - p as isize;
-                for kx in 0..k {
-                    let dst = &mut strips[(ky * k + kx) * strip_w..][..ow];
-                    if iy < 0 || iy >= h as isize {
-                        dst.fill(0);
-                    } else {
-                        let srow = &src[iy as usize * w..][..w];
-                        for (ox, d) in dst.iter_mut().enumerate() {
-                            let ix = (ox * s + kx) as isize - p as isize;
-                            *d = if ix < 0 || ix >= w as isize { 0 } else { srow[ix as usize] };
+                let src = &x_rgb0[img * hw..(img + 1) * hw];
+                for ky in 0..k {
+                    let iy = (oy * s + ky) as isize - p as isize;
+                    for kx in 0..k {
+                        let dst = &mut strips[(ky * k + kx) * strip_w..][..ow];
+                        if iy < 0 || iy >= h as isize {
+                            dst.fill(0);
+                        } else {
+                            let srow = &src[iy as usize * w..][..w];
+                            for (ox, d) in dst.iter_mut().enumerate() {
+                                let ix = (ox * s + kx) as isize - p as isize;
+                                *d = if ix < 0 || ix >= w as isize { 0 } else { srow[ix as usize] };
+                            }
                         }
                     }
                 }
+                let base = strips.as_ptr();
+                for (t, ptr) in row_ptrs.iter_mut().enumerate().take(ks) {
+                    // SAFETY: `t * strip_w` is inside `strips` and every strip has `strip_w >= chunks * NR` words.
+                    *ptr = unsafe { base.add(t * strip_w) };
+                }
+                dispatch(false, &row_ptrs, img, oy, winfo, (&mut acc, &mut qw, &mut fv));
             }
-            let base = strips.as_ptr();
-            for (t, ptr) in row_ptrs.iter_mut().enumerate().take(ks) {
-                // SAFETY: `t * strip_w` is inside `strips` and every strip has `strip_w >= chunks * NR` words.
-                *ptr = unsafe { base.add(t * strip_w) };
-            }
-            run_portable(&row_ptrs, img, oy);
-        }
-    };
-    if bands <= 1 || threads <= 1 {
-        (0..bands).for_each(run_band)
-    } else {
-        crate::cpu::par_for(bands, &run_band)
-    };
+        },
+    );
 }
 
 #[cfg(test)]

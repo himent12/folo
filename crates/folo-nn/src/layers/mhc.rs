@@ -130,25 +130,16 @@ impl ManifoldHyperConnectConfig {
         self
     }
 
-    /// Set the number of Sinkhorn–Knopp iterations (`>= 1`).
-    pub fn sinkhorn_iters(mut self, iters: usize) -> Self {
-        self.sinkhorn_iters = iters;
-        self
-    }
-
-    /// Set the initial diagonal logit boost of `res_bias` (finite, typically `10.0..=16.0`).
-    pub fn diag_init(mut self, diag_init: f32) -> Self {
-        self.diag_init = diag_init;
-        self
+    super::config_setters! {
+        /// Set the number of Sinkhorn–Knopp iterations (`>= 1`).
+        sinkhorn_iters: usize;
+        /// Set the initial diagonal logit boost of `res_bias` (finite, typically `10.0..=16.0`).
+        diag_init: f32;
     }
 
     fn validate(&self) -> Result<()> {
-        if self.num_streams == 0 {
-            return Err(Error::Invalid("ManifoldHyperConnect: num_streams must be >= 1".into()));
-        }
-        if self.sinkhorn_iters == 0 {
-            return Err(Error::Invalid("ManifoldHyperConnect: sinkhorn_iters must be >= 1".into()));
-        }
+        invalid_if!(self.num_streams == 0, "ManifoldHyperConnect: num_streams must be >= 1");
+        invalid_if!(self.sinkhorn_iters == 0, "ManifoldHyperConnect: sinkhorn_iters must be >= 1");
         invalid_if!(
             !self.diag_init.is_finite(),
             "ManifoldHyperConnect: diag_init must be finite, got {}",
@@ -160,9 +151,7 @@ impl ManifoldHyperConnectConfig {
             .checked_add(mul_checked(self.num_streams, 2, "2 * num_streams")?)
             .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: routing projection size overflow".into()))?;
         if let Some(fd) = self.feature_dim {
-            if fd == 0 {
-                return Err(Error::Invalid("ManifoldHyperConnect: feature_dim must be >= 1".into()));
-            }
+            invalid_if!(fd == 0, "ManifoldHyperConnect: feature_dim must be >= 1");
             let in_dim = mul_checked(self.num_streams, fd, "num_streams * feature_dim")?;
             check_f32_alloc("ManifoldHyperConnect", "dyn.norm", in_dim)?;
             check_f32_alloc(
@@ -305,30 +294,35 @@ impl ManifoldHyperConnect {
     ) -> Result<Self> {
         config.validate()?;
         let n = config.num_streams;
-        check_float_shape("ManifoldHyperConnect", "res_bias", &res_bias, &[n, n])?;
-        check_float_shape("ManifoldHyperConnect", "pre_bias", &pre_bias, &[n])?;
-        check_float_shape("ManifoldHyperConnect", "post_bias", &post_bias, &[n])?;
+        for (name, t, exp) in [
+            ("res_bias", &res_bias, &[n, n][..]),
+            ("pre_bias", &pre_bias, &[n]),
+            ("post_bias", &post_bias, &[n]),
+        ] {
+            check_float_shape("ManifoldHyperConnect", name, t, exp)?;
+        }
         match (config.feature_dim, &dynamic) {
             (Some(fd), Some(dr)) => {
-                let in_dim = n * fd;
-                let out_dim = n * n + 2 * n;
+                let (in_dim, out_dim) = (n * fd, n * n + 2 * n);
                 invalid_if!(
                     dr.norm.dim() != in_dim,
                     "ManifoldHyperConnect: dyn.norm dim {} != {in_dim}",
                     dr.norm.dim()
                 );
-                invalid_if!(
-                    !dr.proj.weight.dtype().is_float() || dr.proj.weight.dims() != [out_dim, in_dim],
-                    "ManifoldHyperConnect: dyn.proj weight must be float [{out_dim}, {in_dim}], got {:?} {}",
-                    dr.proj.weight.dims(),
-                    dr.proj.weight.dtype()
-                );
-                if dr.proj.bias.is_some() {
-                    return Err(Error::Invalid("ManifoldHyperConnect: dyn.proj must be bias-free".into()));
+                check_float_shape(
+                    "ManifoldHyperConnect",
+                    "dyn.proj weight",
+                    &dr.proj.weight,
+                    &[out_dim, in_dim],
+                )?;
+                invalid_if!(dr.proj.bias.is_some(), "ManifoldHyperConnect: dyn.proj must be bias-free");
+                for (name, t) in [
+                    ("alpha_res", &dr.alpha_res),
+                    ("alpha_pre", &dr.alpha_pre),
+                    ("alpha_post", &dr.alpha_post),
+                ] {
+                    check_float_shape("ManifoldHyperConnect", name, t, &[1])?;
                 }
-                check_float_shape("ManifoldHyperConnect", "alpha_res", &dr.alpha_res, &[1])?;
-                check_float_shape("ManifoldHyperConnect", "alpha_pre", &dr.alpha_pre, &[1])?;
-                check_float_shape("ManifoldHyperConnect", "alpha_post", &dr.alpha_post, &[1])?;
             }
             (None, None) => {}
             _ => {
@@ -456,22 +450,18 @@ impl ManifoldHyperConnect {
         let Some(fd) = self.config.feature_dim else {
             return Ok(None);
         };
-        let n = self.config.num_streams;
-        let b = x.dims()[0];
+        let (n, b) = (self.config.num_streams, x.dims()[0]);
+        let reduce_mean = |dims: &[usize], denom: usize| {
+            folo_core::with_autocast(false, || -> Result<Tensor> {
+                Ok(x.reduce_sum_as(dims, false, DType::F32)?
+                    .mul_scalar(1.0 / denom as f32)?
+                    .reshape([b, n * fd])?)
+            })
+        };
         let pooled = match x.dims() {
             [_, _, d] if *d == fd => x.reshape([b, n * fd])?,
-            [_, _, t, d] if *t >= 1 && *d == fd => folo_core::with_autocast(false, || -> Result<Tensor> {
-                Ok(x.reduce_sum_as(2, false, DType::F32)?
-                    .mul_scalar(1.0 / *t as f32)?
-                    .reshape([b, n * fd])?)
-            })?,
-            [_, _, c, h, w] if *c == fd && *h >= 1 && *w >= 1 => {
-                folo_core::with_autocast(false, || -> Result<Tensor> {
-                    Ok(x.reduce_sum_as([3, 4], false, DType::F32)?
-                        .mul_scalar(1.0 / (*h * *w) as f32)?
-                        .reshape([b, n * fd])?)
-                })?
-            }
+            [_, _, t, d] if *t >= 1 && *d == fd => reduce_mean(&[2], *t)?,
+            [_, _, c, h, w] if *c == fd && *h >= 1 && *w >= 1 => reduce_mean(&[3, 4], *h * *w)?,
             dims => {
                 return Err(Error::Invalid(format!(
                     "{op}: dynamic routing (feature_dim={fd}) expects [B, N, D], [B, N, T, D], or [B, N, C, H, W], got {dims:?}"
@@ -526,29 +516,29 @@ impl ManifoldHyperConnect {
         self.routing_weights(x)
     }
 
+    fn validate_and_flat(&self, op: &str, x: &Tensor, weights: &RoutingWeights) -> Result<(usize, Tensor)> {
+        let (b, rest) = self.validate_streams(op, x)?;
+        self.validate_routing_weights(op, b, weights)?;
+        Ok((rest, flat_streams(x, rest)?))
+    }
+
     /// Aggregate `N` streams `[B, N, ...]` into a single branch input `[B, ...]` using `weights.h_pre`.
     pub fn read(&self, x: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
-        let (b, rest) = self.validate_streams("ManifoldHyperConnect::read", x)?;
-        self.validate_routing_weights("ManifoldHyperConnect::read", b, weights)?;
-        let x_f32_flat = flat_streams(x, rest)?;
+        let (_, x_f32_flat) = self.validate_and_flat("ManifoldHyperConnect::read", x, weights)?;
         self.read_from_flat(x, &x_f32_flat, weights)
     }
 
     fn read_from_flat(&self, x: &Tensor, x_f32_flat: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
         let out_dims = branch_dims(x);
-        let dt = x.dtype();
         let y = folo_core::with_autocast(false, || -> Result<Tensor> {
-            let h_pre = match_dtype(&weights.h_pre, DType::F32)?;
-            Ok(h_pre.matmul(x_f32_flat)?.reshape(Shape::from(out_dims))?)
+            Ok(match_dtype(&weights.h_pre, DType::F32)?.matmul(x_f32_flat)?.reshape(Shape::from(out_dims))?)
         })?;
-        match_dtype(&y, dt)
+        match_dtype(&y, x.dtype())
     }
 
     /// Mix `N` streams `[B, N, ...]` via `H_res @ X` and write `branch_out` (`[B, ...]`) via `H_post`.
     pub fn mix_and_write(&self, x: &Tensor, branch_out: &Tensor, weights: &RoutingWeights) -> Result<Tensor> {
-        let (b, rest) = self.validate_streams("ManifoldHyperConnect::mix_and_write", x)?;
-        self.validate_routing_weights("ManifoldHyperConnect::mix_and_write", b, weights)?;
-        let x_f32_flat = flat_streams(x, rest)?;
+        let (rest, x_f32_flat) = self.validate_and_flat("ManifoldHyperConnect::mix_and_write", x, weights)?;
         self.mix_and_write_from_flat(x, &x_f32_flat, rest, branch_out, weights)
     }
 
