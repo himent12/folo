@@ -8,7 +8,7 @@
 mod cache;
 mod loader;
 
-use folo_core::no_grad;
+use folo_core::{Tensor, no_grad};
 use folo_nn::Module;
 
 use crate::codec::{SpatialCodec, tensor_to_cpu_f32};
@@ -30,6 +30,14 @@ const GPU_ENCODE_BINDING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// (including `latent_scale`, `downsample`, `latent_channels`, and `base_channels`) and all
 /// parameter values so mismatched VAEs or recalibrated scales are rejected on cache reuse and resume.
 pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
+    vae_fingerprint_with(vae, tensor_to_cpu_f32)
+}
+
+/// Both trainers fingerprint the same byte stream but read tensor values through their own backends.
+pub fn vae_fingerprint_with<E>(
+    vae: &WorldVae,
+    read: impl Fn(&Tensor) -> std::result::Result<Vec<f32>, E>,
+) -> std::result::Result<u64, E> {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
@@ -51,7 +59,7 @@ pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
     for nt in vae.named_tensors() {
         feed(nt.name.as_bytes());
         feed(&[0xff]);
-        let vals = tensor_to_cpu_f32(&nt.tensor)?;
+        let vals = read(&nt.tensor)?;
         feed(&(vals.len() as u64).to_le_bytes());
         for v in vals {
             feed(&v.to_bits().to_le_bytes());

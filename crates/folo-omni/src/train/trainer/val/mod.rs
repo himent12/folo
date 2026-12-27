@@ -20,6 +20,7 @@ use folo_vision::loss::{ImageTargets, targets_from_normalized};
 use folo_vision::metrics::{Evaluator, Truth};
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2};
 use folo_vision::nms::{Detection, NmsConfig};
+use folo_world::train::prepare_frozen_vae;
 use folo_world::{RolloutEngine, SpatialCodec, WorldEvalConfig, WorldEvaluator, WorldVae};
 
 use super::super::batch::U8_TO_NEG_ONE_LUT as U8_TO_NEG_ONE_ONE;
@@ -269,14 +270,8 @@ impl OmniTrainer {
                 };
                 let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
                 eval_model.eval();
-                let mut eval_vae = vae.clone_weights()?;
-                if eval_vae.weight_dtype() != eval_model.weight_dtype() {
-                    eval_vae.to_dtype(eval_model.weight_dtype())?;
-                }
-                if eval_vae.device() != eval_model.device() {
-                    eval_vae.to_device(eval_model.device())?;
-                }
-                eval_vae.eval();
+                let eval_vae =
+                    prepare_frozen_vae(vae.clone_weights()?, eval_model.weight_dtype(), eval_model.device())?;
                 let latent_model = LatentOmniModel::new(eval_model, eval_vae)?;
                 let eval_cfg = self.build_world_eval_cfg();
                 let mut engine = RolloutEngine::new(latent_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;

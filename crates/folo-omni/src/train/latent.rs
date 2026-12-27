@@ -11,11 +11,12 @@ use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, no_grad};
+use folo_core::{DType, Device};
 use folo_data::world::{WorldBoxSidecar, WorldDataset};
-use folo_nn::Module;
 pub(super) use folo_world::train::auto_latent_encode_batch;
-use folo_world::train::{LatentLoaderConfig, LatentSequenceLoader, validate_sidecar_episodes};
+use folo_world::train::{
+    LatentLoaderConfig, LatentSequenceLoader, prepare_frozen_vae, validate_sidecar_episodes,
+};
 use folo_world::{LatentEpisodeCache, SpatialCodec, WorldError, WorldVae};
 
 use super::checkpoint::{
@@ -42,51 +43,11 @@ pub(super) fn loader_error(error: WorldError) -> OmniError {
 /// (including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all
 /// parameter values — byte-identical to [`folo_world::LatentEpisodeCache::vae_fingerprint`].
 pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = FNV_OFFSET;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-    };
-
-    let cfg = vae.config();
-    feed(&(cfg.downsample as u64).to_le_bytes());
-    feed(&(cfg.latent_channels as u64).to_le_bytes());
-    feed(&(cfg.base_channels as u64).to_le_bytes());
-    feed(&(cfg.groups as u64).to_le_bytes());
-    feed(&cfg.latent_scale.to_bits().to_le_bytes());
-
-    let _ng = no_grad();
-    for nt in vae.named_tensors() {
-        feed(nt.name.as_bytes());
-        feed(&[0xff]);
-        let t = if nt.tensor.dtype() == DType::F32 {
-            nt.tensor.clone()
-        } else {
-            nt.tensor.to_dtype(DType::F32)?
-        };
+    folo_world::train::vae_fingerprint_with(vae, |t| {
+        let t = t.to_dtype(DType::F32)?;
         let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
-        let vals = cpu.to_vec::<f32>()?;
-        feed(&(vals.len() as u64).to_le_bytes());
-        for v in vals {
-            feed(&v.to_bits().to_le_bytes());
-        }
-    }
-    Ok(h)
-}
-
-fn prepare_frozen_vae(mut vae: WorldVae, device: Device) -> Result<WorldVae> {
-    if vae.weight_dtype() != DType::F32 {
-        vae.to_dtype(DType::F32)?;
-    }
-    if vae.device() != device {
-        vae.to_device(device)?;
-    }
-    vae.eval();
-    Ok(vae)
+        Ok(cpu.to_vec::<f32>()?)
+    })
 }
 
 fn validate_latent_cache_compat(
@@ -216,7 +177,7 @@ impl OmniTrainer {
                 validate_val_boxes(vds.as_ref(), &mcfg, train_boxes.as_ref().map(|s| s.classes.as_slice()))?;
         }
 
-        let vae = prepare_frozen_vae(vae, cfg.device)?;
+        let vae = prepare_frozen_vae(vae, DType::F32, cfg.device)?;
         let img_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         let encode_batch = auto_latent_encode_batch(&vae, img_size);
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(
@@ -273,7 +234,7 @@ impl OmniTrainer {
             None
         };
 
-        let vae = prepare_frozen_vae(vae, cfg.device)?;
+        let vae = prepare_frozen_vae(vae, DType::F32, cfg.device)?;
         let has_rewards = cache.has_rewards();
         let has_dones = cache.has_dones();
         let action_space = cache.action_space().clone();
@@ -342,20 +303,14 @@ impl OmniTrainer {
     /// Consume this latent-space trainer and return an eval-mode [`LatentOmniModel`] carrying the
     /// best-epoch weights paired with the owned frozen [`WorldVae`].
     pub fn into_best_latent_model(mut self) -> Result<LatentOmniModel> {
-        let Some(mut vae) = self.vae.take() else {
+        let Some(vae) = self.vae.take() else {
             return Err(OmniError::Invalid(
                 "into_best_latent_model requires a latent-space OmniTrainer constructed via OmniTrainer::new_latent"
                     .into(),
             ));
         };
         let best_omni = self.into_best_model()?;
-        if vae.weight_dtype() != best_omni.weight_dtype() {
-            vae.to_dtype(best_omni.weight_dtype())?;
-        }
-        if vae.device() != best_omni.device() {
-            vae.to_device(best_omni.device())?;
-        }
-        vae.eval();
+        let vae = prepare_frozen_vae(vae, best_omni.weight_dtype(), best_omni.device())?;
         LatentOmniModel::new(best_omni, vae)
     }
 

@@ -33,8 +33,10 @@ pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisode
 #[doc(hidden)]
 pub use latent::{
     LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader, auto_latent_encode_batch,
-    validate_sidecar_episodes,
+    vae_fingerprint_with, validate_sidecar_episodes,
 };
+#[doc(hidden)]
+pub use source::prepare_frozen_vae;
 pub use trainer::{WorldTrainSummary, WorldTrainer};
 pub use value::{
     DEFAULT_VALUE_TARGET_EMA_DECAY, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
@@ -83,19 +85,51 @@ pub(crate) fn is_stop_requested(stop: &Option<Arc<AtomicBool>>) -> bool {
     stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
 }
 
-pub(crate) fn build_wsd_schedule(
+/// Compute the effective Self-Forcing probability for the current optimizer `step`.
+///
+/// - Returns `0.0` while `target_prob <= 0.0` or during linear warmup (`step < warmup_iters`).
+/// - Returns `target_prob` immediately after warmup when `ramp_epochs == 0` (preserving bit-exact
+///   existing behavior).
+/// - When `ramp_epochs > 0`, linearly ramps from `0.0` at `step == warmup_iters` to `target_prob`
+///   over `ramp_epochs * steps_per_epoch.max(1)` optimizer steps.
+#[doc(hidden)]
+pub fn effective_self_forcing_prob(
+    step: u64,
+    warmup_iters: u64,
+    target_prob: f32,
+    ramp_epochs: u32,
+    steps_per_epoch: u64,
+) -> f32 {
+    if target_prob <= 0.0 || step < warmup_iters {
+        return 0.0;
+    }
+    if ramp_epochs == 0 {
+        return target_prob;
+    }
+    let ramp_steps = (ramp_epochs as u64).saturating_mul(steps_per_epoch.max(1));
+    let post_warmup = step.saturating_sub(warmup_iters);
+    if post_warmup >= ramp_steps {
+        return target_prob;
+    }
+    let frac = (post_warmup as f64) / (ramp_steps as f64);
+    ((target_prob as f64) * frac) as f32
+}
+
+/// Build the shared warmup, stable and decay schedule with a bounded warmup.
+#[doc(hidden)]
+pub fn build_wsd_schedule(
     epochs: u32,
     steps_per_epoch: u64,
     lrf: f64,
     warmup_iters: u64,
     wsd_decay_fraction: f64,
     wsd_tail: folo_nn::WsdTail,
-) -> Result<LrSchedule> {
+) -> folo_nn::Result<LrSchedule> {
     let spe = steps_per_epoch.max(1);
     let total = (epochs as u64).saturating_mul(spe);
     let warmup = warmup_iters.min(total);
-    Ok(LrSchedule::with_warmup_iters(folo_nn::DecayKind::Wsd, epochs as u64, spe, lrf, warmup, 0.0, 0.9)?
-        .with_wsd(wsd_decay_fraction, wsd_tail)?)
+    LrSchedule::with_warmup_iters(folo_nn::DecayKind::Wsd, epochs as u64, spe, lrf, warmup, 0.0, 0.9)?
+        .with_wsd(wsd_decay_fraction, wsd_tail)
 }
 
 pub(crate) fn shuffle_slice<T>(slice: &mut [T], rng: &mut Rng) {
