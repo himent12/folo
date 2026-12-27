@@ -224,7 +224,7 @@ export function spread(el: Element, props: object | (() => object), scope?: stri
       if (key === 'value') { setValue(el, value); continue; }
       const name = el.namespaceURI === HTML_NS ? (ALIASES[key.toLowerCase()] ?? key) : key;
       if (value == null) { if (typeof prev[key] === 'boolean' && setters(el).has(name)) (el as any)[name] = false; setAttribute(el, key, null); }
-      else if (typeof value !== 'function') setAttribute(el, name, value);
+      else if (typeof value !== 'function' || setters(el).has(name)) setAttribute(el, name, value);
     }
     prev = next;
     const sd = styleDirs?.(), si = styleImportant?.();

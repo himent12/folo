@@ -10,6 +10,10 @@ import { defaultOut, isMain, onlyFilter, opt, positionalArgs, rootFrom, serveVit
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const paeth = (/** @type {number} */ a, /** @type {number} */ b, /** @type {number} */ c) => {
+  const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+};
 /** @typedef {{ width: number, height: number, data: Uint8Array }} Image */
 
 /** Decodes an 8-bit non-interlaced PNG buffer into RGBA pixels. @param {Buffer} buf @returns {Image} */
@@ -30,9 +34,10 @@ export function decodePng(buf) {
   const raw = inflateSync(Buffer.concat(idat)), stride = width * ch, px = new Uint8Array(stride * height);
   for (let y = 0; y < height; y++) {
     const filter = raw[y * (stride + 1)], src = y * (stride + 1) + 1, dst = y * stride, up = dst - stride;
+    if (filter > 4) throw new Error(`PNG row filter ${filter}`);
     for (let x = 0; x < stride; x++) {
       const a = x >= ch ? px[dst + x - ch] : 0, b = y > 0 ? px[up + x] : 0, c = x >= ch && y > 0 ? px[up + x - ch] : 0;
-      const pred = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >> 1 : filter === 4 ? (() => { const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c); return pa <= pb && pa <= pc ? a : pb <= pc ? b : c; })() : (() => { throw new Error(`PNG row filter ${filter}`); })();
+      const pred = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >> 1 : paeth(a, b, c);
       px[dst + x] = (raw[src + x] + pred) & 0xff;
     }
   }
@@ -40,9 +45,9 @@ export function decodePng(buf) {
   if (type === 3 && !palette) throw new Error('PNG palette missing');
   const data = new Uint8Array(width * height * 4);
   for (let i = 0, j = 0; i < px.length; i += ch, j += 4) {
-    if (type === 2) data.set([px[i], px[i + 1], px[i + 2], 255], j);
-    else if (type === 0 || type === 4) data.set([px[i], px[i], px[i], type === 4 ? px[i + 1] : 255], j);
-    else { const k = px[i], p = /** @type {Buffer} */ (palette); data.set([p[k * 3], p[k * 3 + 1], p[k * 3 + 2], trns && k < trns.length ? trns[k] : 255], j); }
+    if (type === 2) ((data[j] = px[i]), (data[j + 1] = px[i + 1]), (data[j + 2] = px[i + 2]), (data[j + 3] = 255));
+    else if (type === 0 || type === 4) ((data[j] = data[j + 1] = data[j + 2] = px[i]), (data[j + 3] = type === 4 ? px[i + 1] : 255));
+    else { const k = px[i], p = /** @type {Buffer} */ (palette); data[j] = p[k * 3]; data[j + 1] = p[k * 3 + 1]; data[j + 2] = p[k * 3 + 2]; data[j + 3] = trns && k < trns.length ? trns[k] : 255; }
   }
   return { width, height, data };
 }

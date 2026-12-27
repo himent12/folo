@@ -2,7 +2,12 @@
 import { createRoot, effect, flush, render as mountRoot, tick } from 'fw';
 import { afterEach, expect, vi } from 'vitest';
 
-export interface Rendered { container: HTMLElement; unmount(): void }
+export interface Rendered {
+  /** The host element containing the rendered DOM. */
+  container: HTMLElement;
+  /** Disposes the reactive root and removes the host element if created by `render`. */
+  unmount(): void;
+}
 export { flush, tick };
 
 /** Renders `code()` into a fresh `<div>` in `document.body` (or into `target`); render effects have run. */

@@ -19,7 +19,11 @@ const setItemSignal = <T>(sig: Signal<T>, item: T) => sig.set(typeof item === 'f
 const mountList = (mapped: ReadSignal<JSX.Element[]>): JSX.Element => { owning(mapped); try { mapped.peek(); } catch { /* rethrown on read */ } return reader(() => mapped.get()); };
 const dropRow = (row: RowBase) => { if (row.t !== null) leaveBranch(row.t, row.value); dispose(row.root); };
 const dropRows = (rows: readonly RowBase[], from: number, to: number, note: (e: unknown) => void) => { for (let i = from; i < to; i++) try { dropRow(rows[i]!); } catch (e) { note(e); } };
-const rowValues = (rows: readonly RowBase[], n = rows.length): JSX.Element[] => Array.from({ length: n }, (_, i) => rows[i]!.value);
+function rowValues(rows: readonly RowBase[], n = rows.length): JSX.Element[] {
+  const out = new Array<JSX.Element>(n);
+  for (let i = 0; i < n; i++) out[i] = rows[i]!.value;
+  return out;
+}
 function buildRange<R extends RowBase>(target: R[], from: number, to: number, make: (i: number) => R, trimOnThrow = false): void {
   let built = from;
   try { for (let i = from; i < to; i++) { target[i] = make(i); built = i + 1; } }
@@ -99,7 +103,8 @@ export function For<T>(props: ForProps<T>): JSX.Element {
   };
   return mountList(computed(() => {
     const list = props.each || [], n = list.length;
-    const keys: readonly unknown[] = n > 0 ? Array.from({ length: n }, (_, j) => (keyFn ? keyFn(list[j]!, j) : list[j])) : EMPTY;
+    let keys: readonly unknown[] = EMPTY;
+    if (n > 0) { const arr = new Array<unknown>(n); for (let j = 0; j < n; j++) arr[j] = keyFn ? keyFn(list[j]!, j) : list[j]; keys = arr; }
     return untrack(() => {
       const drops = ls.dropTracker(), done = (nextOut?: JSX.Element[]) => ls.finish(rows, n, drops, nextOut), makeAt = (j: number) => make(list[j]!, j, keys[j]);
       if (n === 0) { if (rows.length > 0) { dropRows(rows, 0, rows.length, drops.note); rows = []; ls.state.dirty = true; } ls.syncFallback(true, drops.note); return done(); }
@@ -159,7 +164,7 @@ export interface IndexProps<T> { each: readonly T[] | null | undefined | false; 
 export function Index<T>(props: IndexProps<T>): JSX.Element {
   const parent = getOwner(), fn = props.children, rows: (RowBase & { sig: Signal<T> })[] = [], ls = createListState(parent, props);
   return mountList(computed(() => {
-    const list = props.each || [], n = list.length, items = n > 0 ? Array.from({ length: n }, (_, i) => list[i]!) : (EMPTY as unknown as T[]);
+    const list = props.each || [], n = list.length, items = n > 0 ? list.slice() : (EMPTY as unknown as T[]);
     return untrack(() => {
       const drops = ls.dropTracker(), prevLen = rows.length;
       for (let i = 0, common = Math.min(n, prevLen); i < common; i++) setItemSignal(rows[i]!.sig, items[i]!);

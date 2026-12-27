@@ -177,6 +177,7 @@ function loop(c: (now: number) => boolean): TaskHandle {
   } };
 }
 
+const isDate = (v: unknown): v is Date => Object.prototype.toString.call(v) === '[object Date]';
 function interpolator<T>(a: T, b: T): (t: number) => T {
   // eslint-disable-next-line no-self-compare
   if (a === b || a !== a) return () => a;
@@ -185,7 +186,7 @@ function interpolator<T>(a: T, b: T): (t: number) => T {
   if (Array.isArray(a)) { const fns = (b as unknown[]).map((bi, i) => interpolator((a as unknown[])[i], bi)); return ((t: number) => fns.map((fn) => fn(t))) as (t: number) => T; }
   if (type === 'object') {
     if (!a || !b) throw new Error('Object cannot be null');
-    if (a instanceof Date && b instanceof Date) { const an = a.getTime(), d = b.getTime() - an; return ((t: number) => new Date(an + t * d)) as (t: number) => T; }
+    if (isDate(a) && isDate(b)) { const an = a.getTime(), d = b.getTime() - an; return ((t: number) => new Date(an + t * d)) as (t: number) => T; }
     const fns = Object.keys(b as object).map((k) => [k, interpolator((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])] as const);
     return ((t: number) => Object.fromEntries(fns.map(([k, fn]) => [k, fn(t)]))) as (t: number) => T;
   }
@@ -233,7 +234,9 @@ export class Tween<T> {
         const elapsed = t - start;
         if (aborted) return false;
         if (!(elapsed < (duration as number))) return complete();
-        const next = fn(easing(elapsed / (duration as number)));
+        const p = easing(elapsed / (duration as number));
+        if (aborted) return false;
+        const next = fn(p);
         if (aborted) return false;
         this.#current.set(next); return true;
       } catch (e) { if (this.#task === handle) this.#task = null; handle.abort(); throw e; }

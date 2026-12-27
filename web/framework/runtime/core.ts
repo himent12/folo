@@ -125,8 +125,15 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
     if (this._flags & HAS_ERROR) throw this._value;
     return this._value;
   }
-  peek(): T { return untrack(() => this.get()); }
-  _update(): void { if ((this._flags & (NOTIFIED | TRACKING)) === (NOTIFIED | TRACKING)) untrack(() => this._refresh()); }
+  peek(): T {
+    const prev = listener; listener = undefined;
+    try { return this.get(); } finally { listener = prev; }
+  }
+  _update(): void {
+    if ((this._flags & (NOTIFIED | TRACKING)) !== (NOTIFIED | TRACKING)) return;
+    const prev = listener; listener = undefined;
+    try { this._refresh(); } finally { listener = prev; }
+  }
 }
 
 /** A lazy, memoized derived value (port of `$derived` / `$derived.by`). */
@@ -168,15 +175,18 @@ const addCleanup = (node: Owner, fn: Cleanup) => {
 };
 
 function cleanOwner(node: Owner): void {
+  if (node._first === null && node._cleanups === null) return;
   let err: unknown, hasErr = false;
-  const note = (e: unknown) => { if (!hasErr) { hasErr = true; err = e; } };
-  runWithOwner(null, () => {
-    while (node._first !== null) { const child = node._first; detach(child); try { disposeTree(child); } catch (e) { note(e); } }
+  const prevOwner = owner, prevListener = listener; owner = null; listener = undefined;
+  try {
+    while (node._first !== null) { const child = node._first; detach(child); try { disposeTree(child); } catch (e) { if (!hasErr) { hasErr = true; err = e; } } }
     const c = node._cleanups;
-    if (c === null) return;
-    node._cleanups = null;
-    if (typeof c === 'function') { try { c(); } catch (e) { note(e); } } else for (const fn of c) { try { fn(); } catch (e) { note(e); } }
-  });
+    if (c !== null) {
+      node._cleanups = null;
+      if (typeof c === 'function') { try { c(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } } }
+      else for (let i = 0; i < c.length; i++) { try { c[i]!(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } } }
+    }
+  } finally { owner = prevOwner; listener = prevListener; }
   if (hasErr) throw err;
 }
 
