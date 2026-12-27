@@ -296,6 +296,19 @@ export function makeFakeWasm(opts: FakeWasmOpts = {}) {
   return { mod, spy, detectOpts, getTiledRuns: () => tiledRuns, makeEngine };
 }
 
+/** Fresh file, display state and idle engine shared by the ImagePanel mounts. */
+export const makeImagePanelProps = () => ({
+  notice: null, badFile: null, model: null, chooseWeights: () => {}, browse: () => {},
+  error: null, oom: false, browserOff: null, smaller: null, localBackend: 'cpu' as const, chooseModel: () => {},
+  ondragover: () => {}, ondragleave: () => {}, ondrop: () => {},
+  source: { kind: 'file' as const, file: new File([], 'a.jpg'), name: 'a.jpg', url: 'blob:a', width: 100, height: 100 },
+  onSeg: () => {}, runOnNote: null, sourceName: 'a.jpg', shortName: 'a.jpg', dims: { width: 100, height: 100 },
+  clear: () => {}, dragging: false, samples: undefined, setSource: () => {}, src: 'blob:a',
+  kept: [], truthBoxes: [], classes: [], labels: true, scores: true, only: null, activeIdx: null, selectedIdx: null,
+  pickFromImage: () => {}, predicting: false, engine: { phase: 'idle' } as unknown as BrowserEngine,
+  rail: false, rows: [], hidden: new Set<number>(), weightsMissing: false,
+});
+
 export const makeCompareInput = (over: Partial<CompareControllerInput> & { engine: BrowserEngine }): CompareControllerInput => ({
   ranked: () => [], choices: () => [], modelA: () => null, modelAId: () => 'm_a', chooseModelA: () => {},
   runOnA: signal<'server' | 'webgpu' | 'cpu'>('server'), predA: signal<Prediction | null>(null), predSourceKeyA: signal<string | null>(null),

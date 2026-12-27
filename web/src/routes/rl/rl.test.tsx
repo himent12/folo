@@ -31,8 +31,12 @@ async function monitor(api: MockApi, run: RlRun, ready: string) {
   return { target, events: () => handlers!, eventsSpy, closeSpy, onRefresh, setRun };
 }
 
-const mkRun = async (api: MockApi, over: Partial<RlRun>): Promise<RlRun> => ({
-  ...(await api.rlRuns())[0]!, mean_return: null, best_return: null, env_scores: [], policy_id: null, error: null, finished: null, ...over,
+const stubEmptyMetrics = (api: MockApi, run: RlRun) =>
+  vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: run.id, iterations: [], env_scores: [] });
+
+const runFixture = (seed: RlRun, over: Partial<RlRun>): RlRun => ({
+  ...seed, iteration: 0, total_iterations: 3, mean_return: null, best_return: null,
+  env_scores: [], policy_id: null, error: null, finished: null, ...over,
 });
 const mkIter = (i: number, ret: number): RlRunIteration => ({
   iteration: i, total_iterations: 3, actor_loss: 0.25 / i, critic_loss: 0.35 / i, entropy: 0.9, mean_return: ret, elapsed_s: i * 1.1,
@@ -265,7 +269,10 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('handles queued -> running -> completed SSE status events, reconnect deduplication, and closes SSE on terminal status', async () => {
     const api = new MockApi('normal', 0);
-    const queuedRun = await mkRun(api, { id: 'rlrun_queued_sse', name: 'queued-sse-run', status: 'queued', phase: 'queued', phase_detail: 'Waiting in FIFO queue', iteration: 0, total_iterations: 3 });
+    const queuedRun = runFixture((await api.rlRuns())[0]!, {
+      id: 'rlrun_queued_sse', name: 'queued-sse-run',
+      status: 'queued', phase: 'queued', phase_detail: 'Waiting in FIFO queue',
+    });
     let currentRun: RlRun = queuedRun;
     let currentMetrics: RlRunMetrics = { run_id: queuedRun.id, iterations: [], env_scores: [] };
     const rlRunSpy = vi.spyOn(api, 'rlRun').mockImplementation(async () => structuredClone(currentRun));
@@ -296,7 +303,10 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('clears stale phaseDetail when terminal done or stopped SSE events arrive', async () => {
     const api = new MockApi('normal', 0);
-    const runningRun = await mkRun(api, { id: 'rlrun_terminal_detail', name: 'terminal-detail-run', status: 'running', phase: 'training_rl', phase_detail: 'Dyna round 2/2', iteration: 2, total_iterations: 4 });
+    const runningRun = runFixture((await api.rlRuns())[0]!, {
+      id: 'rlrun_terminal_detail', name: 'terminal-detail-run', status: 'running',
+      phase: 'training_rl', phase_detail: 'Dyna round 2/2', iteration: 2, total_iterations: 4,
+    });
     for (const kind of ['done', 'stopped'] as const) {
       const { target, events } = await monitor(api, runningRun, `subscribed (${kind})`);
       const heading = () => textOf(q('.prog-head', target));
@@ -361,23 +371,10 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('reconciles external props.run updates without resetting SSE/iterations and closes SSE on terminal transitions', async () => {
     const api = new MockApi('normal', 0);
-    const seed = (await api.rlRuns())[0]!;
-    const runningRun: RlRun = {
-      ...seed,
-      id: 'rlrun_ext_reconcile',
-      name: 'ext-reconcile-run',
-      status: 'running',
-      phase: 'training_rl',
-      phase_detail: 'Dyna round 1/2',
-      iteration: 0,
-      total_iterations: 3,
-      mean_return: null,
-      best_return: null,
-      env_scores: [],
-      policy_id: null,
-      error: null,
-      finished: null,
-    };
+    const runningRun = runFixture((await api.rlRuns())[0]!, {
+      id: 'rlrun_ext_reconcile', name: 'ext-reconcile-run',
+      status: 'running', phase: 'training_rl', phase_detail: 'Dyna round 1/2',
+    });
     const mkIter = (i: number, ret: number): RlRunIteration => ({
       iteration: i,
       total_iterations: 3,
@@ -387,7 +384,7 @@ describe('FOLO Studio RL (#/rl)', () => {
       mean_return: ret,
       elapsed_s: i * 1.0,
     });
-    const metricsSpy = vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runningRun.id, iterations: [], env_scores: [] });
+    const metricsSpy = stubEmptyMetrics(api, runningRun);
     const { target, events, eventsSpy, closeSpy, onRefresh, setRun } = await monitor(api, runningRun, 'subscribed');
 
     // Stream two live iterations so sparklines mount
@@ -453,34 +450,11 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('ignores stale external props.run snapshots without clobbering live SSE progress or terminal state', async () => {
     const api = new MockApi('normal', 0);
-    const seed = (await api.rlRuns())[0]!;
-    const queuedRun: RlRun = {
-      ...seed,
-      id: 'rlrun_stale_guard',
-      name: 'stale-guard-run',
-      status: 'queued',
-      phase: 'queued',
-      phase_detail: 'Waiting in FIFO queue',
-      transfer: null,
-      iteration: 0,
-      total_iterations: 3,
-      mean_return: null,
-      best_return: null,
-      env_scores: [],
-      policy_id: null,
-      error: null,
-      finished: null,
-    };
-    const mkIter = (i: number, ret: number): RlRunIteration => ({
-      iteration: i,
-      total_iterations: 3,
-      actor_loss: 0.25 / i,
-      critic_loss: 0.35 / i,
-      entropy: 0.9,
-      mean_return: ret,
-      elapsed_s: i * 1.1,
+    const queuedRun = runFixture((await api.rlRuns())[0]!, {
+      id: 'rlrun_stale_guard', name: 'stale-guard-run',
+      status: 'queued', phase: 'queued', phase_detail: 'Waiting in FIFO queue', transfer: null,
     });
-    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: queuedRun.id, iterations: [], env_scores: [] });
+    stubEmptyMetrics(api, queuedRun);
     const { target, events, eventsSpy, closeSpy, setRun } = await monitor(api, queuedRun, 'subscribed');
 
     // Live SSE advances to running -> training_rl with 2 iterations
@@ -498,15 +472,11 @@ describe('FOLO Studio RL (#/rl)', () => {
 
     // Stale queued poll and stale earlier-iteration running poll must not regress live SSE state or reset SSE
     setRun({ ...queuedRun });
-    setRun({
-      ...queuedRun,
-      status: 'running',
-      phase: 'training_rl',
-      phase_detail: 'Stale iteration 1',
-      iteration: 1,
-      mean_return: 5.5,
-      best_return: 5.5,
+    const stalePoll = (phase_detail: string, iteration: number, score: number): RlRun => ({
+      ...queuedRun, status: 'running', phase: 'training_rl', phase_detail, iteration,
+      mean_return: score, best_return: score,
     });
+    setRun(stalePoll('Stale iteration 1', 1, 5.5));
     expect(eventsSpy).toHaveBeenCalledTimes(1);
     expect(closeSpy).not.toHaveBeenCalled();
     expect(textOf(q('.badge', target))).toBe('Training RL');
@@ -520,16 +490,7 @@ describe('FOLO Studio RL (#/rl)', () => {
     await until(() => textOf(q('.badge', target)) === 'Done', 'live done applied');
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
-    setRun({
-      ...queuedRun,
-      status: 'running',
-      phase: 'training_rl',
-      phase_detail: 'Stale running poll',
-      iteration: 2,
-      mean_return: 11.25,
-      best_return: 11.25,
-      policy_id: null,
-    });
+    setRun(stalePoll('Stale running poll', 2, 11.25));
     expect(eventsSpy).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(textOf(q('.badge', target))).toBe('Done');
@@ -542,22 +503,11 @@ describe('FOLO Studio RL (#/rl)', () => {
   it('reconciles LiveRunMonitor when stopping a run from RlRunsTab without a stopped SSE event and surfaces late failed/policy updates', async () => {
     const api = new MockApi('normal', 0);
     const seed = (await api.rlRuns())[0]!;
-    let activeRun: RlRun = {
-      ...seed,
-      id: 'rlrun_runs_tab_stop',
-      name: 'runs-tab-stop-target',
-      status: 'running',
-      phase: 'training_rl',
-      phase_detail: 'Dyna round 2/2',
-      iteration: 2,
-      total_iterations: 5,
-      mean_return: 8.4,
-      best_return: 8.4,
-      env_scores: [],
-      policy_id: null,
-      error: null,
-      finished: null,
-    };
+    let activeRun = runFixture(seed, {
+      id: 'rlrun_runs_tab_stop', name: 'runs-tab-stop-target', status: 'running',
+      phase: 'training_rl', phase_detail: 'Dyna round 2/2', iteration: 2, total_iterations: 5,
+      mean_return: 8.4, best_return: 8.4,
+    });
     const closeSpy = vi.fn();
     let handlers: RlEventHandlers | null = null;
     const eventsSpy = vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
@@ -565,7 +515,7 @@ describe('FOLO Studio RL (#/rl)', () => {
       return closeSpy;
     });
     vi.spyOn(api, 'rlRuns').mockImplementation(async () => [structuredClone(activeRun), structuredClone(seed)]);
-    const metricsSpy = vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: activeRun.id, iterations: [], env_scores: [] });
+    const metricsSpy = stubEmptyMetrics(api, activeRun);
     vi.spyOn(api, 'stopRlRun').mockImplementation(async (id) => {
       expect(id).toBe(activeRun.id);
       // Simulate server marking stopped without an SSE stopped frame arriving
@@ -598,7 +548,7 @@ describe('FOLO Studio RL (#/rl)', () => {
     // Also verify external failed transition, late policy_id attachment on done, and switching run IDs
     const failedBase: RlRun = { ...activeRun, id: 'rlrun_ext_fail', status: 'running', phase: 'training_rl', error: null };
     const api2 = new MockApi('normal', 0);
-    vi.spyOn(api2, 'rlRunMetrics').mockResolvedValue({ run_id: failedBase.id, iterations: [], env_scores: [] });
+    stubEmptyMetrics(api2, failedBase);
     const m2 = await monitor(api2, failedBase, 'subscribed fail');
     m2.setRun({ ...failedBase, status: 'failed', phase: 'failed', phase_detail: 'Diverged', error: 'Gradient exploded' });
     expect(m2.closeSpy).toHaveBeenCalledTimes(1);
@@ -635,23 +585,10 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('guards SSE phase against regression and triggers reconcile on terminal phase events', async () => {
     const api = new MockApi('normal', 0);
-    const seed = (await api.rlRuns())[0]!;
-    const runningRun: RlRun = {
-      ...seed,
-      id: 'rlrun_phase_guard',
-      name: 'phase-guard-run',
-      status: 'running',
-      phase: 'collecting_episodes',
-      phase_detail: 'Collecting 4 episodes/env',
-      iteration: 0,
-      total_iterations: 2,
-      mean_return: null,
-      best_return: null,
-      env_scores: [],
-      policy_id: null,
-      error: null,
-      finished: null,
-    };
+    const runningRun = runFixture((await api.rlRuns())[0]!, {
+      id: 'rlrun_phase_guard', name: 'phase-guard-run', status: 'running',
+      phase: 'collecting_episodes', phase_detail: 'Collecting 4 episodes/env', total_iterations: 2,
+    });
     const finishedRun: RlRun = {
       ...runningRun,
       status: 'done',
@@ -663,7 +600,7 @@ describe('FOLO Studio RL (#/rl)', () => {
       policy_id: 'rlpol_phase_reconciled',
     };
     const runSpy = vi.spyOn(api, 'rlRun').mockResolvedValue(finishedRun);
-    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runningRun.id, iterations: [], env_scores: [] });
+    stubEmptyMetrics(api, runningRun);
     const { target, events, closeSpy, onRefresh } = await monitor(api, runningRun, 'subscribed');
 
     // In mock mode, mounting on collecting_episodes seeds adapting_dynamics as already seen, so both tier-1 and tier-2 regressions are ignored
@@ -695,13 +632,10 @@ describe('FOLO Studio RL (#/rl)', () => {
       ...seed, id: 'rlrun_stop_a', name: 'stop-race-a', status: 'running', phase: 'training_rl',
       phase_detail: 'Iter 1/4', iteration: 1, total_iterations: 4, policy_id: null, error: null, finished: null,
     };
-    const runB: RlRun = {
-      ...seed, id: 'rlrun_stop_b', name: 'stop-race-b', status: 'running', phase: 'training_rl',
-      phase_detail: 'Iter 1/4', iteration: 1, total_iterations: 4, policy_id: null, error: null, finished: null,
-    };
+    const runB: RlRun = { ...runA, id: 'rlrun_stop_b', name: 'stop-race-b' };
     const stopA = deferred<RlRun>();
     const stopB = deferred<RlRun>();
-    vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: runA.id, iterations: [], env_scores: [] });
+    stubEmptyMetrics(api, runA);
     vi.spyOn(api, 'stopRlRun')
       .mockReturnValueOnce(stopA.promise)
       .mockReturnValueOnce(stopB.promise);
@@ -731,12 +665,10 @@ describe('FOLO Studio RL (#/rl)', () => {
 
   it('backfills missed terminal iteration metrics into KPIs after SSE done and handles A -> B -> A switching + post-close SSE frames', async () => {
     const api = new MockApi('normal', 0);
-    const seed = (await api.rlRuns())[0]!;
-    const runA: RlRun = {
-      ...seed, id: 'rlrun_bf_a', name: 'backfill-a', status: 'running', phase: 'training_rl',
-      phase_detail: 'Iter 0/2', iteration: 0, total_iterations: 2,
-      mean_return: null, best_return: null, env_scores: [], policy_id: null, error: null, finished: null,
-    };
+    const runA = runFixture((await api.rlRuns())[0]!, {
+      id: 'rlrun_bf_a', name: 'backfill-a', status: 'running', phase: 'training_rl',
+      phase_detail: 'Iter 0/2', total_iterations: 2,
+    });
     const runB: RlRun = {
       ...runA, id: 'rlrun_bf_b', name: 'backfill-b',
     };

@@ -129,6 +129,19 @@ describe('rowNav', () => {
 });
 
 describe('TileGrid', () => {
+  const trackScroll = (grid: HTMLElement, clamp = true) => {
+    const position = { y: 0, defer: false, pending: null as number | null };
+    vi.spyOn(grid, 'getBoundingClientRect').mockImplementation(() => makeRect({ top: -position.y }));
+    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => position.y);
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((pos: number | ScrollToOptions) => {
+      if (typeof pos === 'number' || pos.top === undefined) return;
+      const y = clamp ? Math.max(0, pos.top) : pos.top;
+      if (position.defer) position.pending = y;
+      else position.y = y;
+    });
+    return { position, scroll };
+  };
+
   const setupGridEnv = () => {
     vi.useFakeTimers();
     let gridTop = 0, gridWidth = 800;
@@ -138,6 +151,11 @@ describe('TileGrid', () => {
     return {
       setHeight: (h: number) => height.mockReturnValue(h),
       setWidth: (w: number) => (gridWidth = w),
+      resizeWidth: (width: number) => {
+        gridWidth = width;
+        window.dispatchEvent(new Event('resize'));
+        return vi.advanceTimersByTimeAsync(20);
+      },
       scrollToTop: async (top: number, ms = 20) => { gridTop = top; window.dispatchEvent(new Event('scroll')); await vi.advanceTimersByTimeAsync(ms); flush(); },
       mountGrid: (over: Partial<TileGridProps> = {}) => mountUi(() => <TileGrid total={400} density="m" aspect={4 / 3} label={(i) => `tile ${i}`} onopen={() => {}} toolbar=".toolbar" tile={(i) => <span>{i()}</span>} {...over} />),
     };
@@ -147,9 +165,7 @@ describe('TileGrid', () => {
     const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ onopen });
     const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
     const resize = async (width: number) => {
-      g.setWidth(width);
-      window.dispatchEvent(new Event('resize'));
-      await vi.advanceTimersByTimeAsync(20);
+      await g.resizeWidth(width);
       flush();
     };
 
@@ -178,25 +194,20 @@ describe('TileGrid', () => {
     const g = setupGridEnv(), onopen = vi.fn();
     g.setHeight(1200);
     const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!;
-    let y = 0;
-    vi.spyOn(grid, 'getBoundingClientRect').mockImplementation(() => makeRect({ top: -y }));
-    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
-    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((pos: number | ScrollToOptions) => {
-      if (typeof pos !== 'number') y = pos.top ?? y;
-    });
+    const { position, scroll } = trackScroll(grid, false);
     const cell = () => grid.querySelector<HTMLElement>('[data-i="20"]');
     cell()!.focus();
     g.setHeight(375);
     window.dispatchEvent(new Event('resize'));
     await vi.advanceTimersByTimeAsync(20);
     expect(grid.getAttribute('aria-colcount')).toBe('4');
-    expect(y).toBeGreaterThan(0);
+    expect(position.y).toBeGreaterThan(0);
     expect(document.activeElement).toBe(cell());
     fireKey(cell()!, 'Enter');
     expect(onopen).toHaveBeenCalledWith(20);
 
     scroll.mockClear();
-    y = 3000;
+    position.y = 3000;
     window.dispatchEvent(new Event('scroll'));
     await vi.advanceTimersByTimeAsync(20);
     expect(cell()).toBeNull();
@@ -224,9 +235,7 @@ describe('TileGrid', () => {
     cell.focus();
     await g.scrollToTop(to);
     expect(document.activeElement).toBe(cell);
-    g.setWidth(780);
-    window.dispatchEvent(new Event('resize'));
-    await vi.advanceTimersByTimeAsync(20);
+    await g.resizeWidth(780);
     expect(scroll).not.toHaveBeenCalled();
   });
 
@@ -238,9 +247,7 @@ describe('TileGrid', () => {
     original.focus();
     await g.scrollToTop(-304);
     expect(document.activeElement).toBe(original);
-    g.setWidth(500);
-    window.dispatchEvent(new Event('resize'));
-    await vi.advanceTimersByTimeAsync(20);
+    await g.resizeWidth(500);
     expect(original).toBe(cell(2));
     expect(document.activeElement).toBe(cell(4));
     expect(cell(4).tabIndex).toBe(0);
@@ -257,9 +264,7 @@ describe('TileGrid', () => {
     original.focus();
     await g.scrollToTop(0);
     expect(document.activeElement).toBe(original);
-    g.setWidth(500);
-    window.dispatchEvent(new Event('resize'));
-    await vi.advanceTimersByTimeAsync(20);
+    await g.resizeWidth(500);
     expect(original.dataset.i).toBe('8');
     expect(target.querySelector('[data-i="16"]')).toBeNull();
     expect(document.activeElement).toBe(document.body);
@@ -284,14 +289,7 @@ describe('TileGrid', () => {
     const g = setupGridEnv(), onopen = vi.fn();
     g.setWidth(360);
     const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!;
-    let y = 0, deferScroll = false, pendingY: number | null = null;
-    vi.spyOn(grid, 'getBoundingClientRect').mockImplementation(() => makeRect({ top: -y }));
-    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
-    vi.spyOn(window, 'scrollTo').mockImplementation((pos: number | ScrollToOptions) => {
-      if (typeof pos === 'number' || pos.top === undefined) return;
-      if (deferScroll) pendingY = Math.max(0, pos.top);
-      else y = Math.max(0, pos.top);
-    });
+    const { position } = trackScroll(grid);
     const cell = (i: number) => grid.querySelector<HTMLElement>(`[data-i="${i}"]`);
 
     cell(0)!.focus();
@@ -302,7 +300,7 @@ describe('TileGrid', () => {
     // Dragging wider shrinks .grid height and emits a clamping scroll in the same frame as resize.
     g.setWidth(800);
     window.dispatchEvent(new Event('resize'));
-    y = 12000;
+    position.y = 12000;
     window.dispatchEvent(new Event('scroll'));
     await vi.advanceTimersByTimeAsync(20);
     expect(document.activeElement).toBe(cell(399));
@@ -312,25 +310,25 @@ describe('TileGrid', () => {
 
     // An async scroll event from moveTo coalesced with a height-only resize still reveals the tile.
     g.setHeight(1200);
-    y = 0;
+    position.y = 0;
     window.dispatchEvent(new Event('resize'));
     window.dispatchEvent(new Event('scroll'));
     await vi.advanceTimersByTimeAsync(20);
     cell(8)!.focus();
-    deferScroll = true;
+    position.defer = true;
     g.setHeight(375);
     window.dispatchEvent(new Event('resize'));
     await vi.advanceTimersByTimeAsync(20);
-    expect(pendingY).toBeGreaterThan(0);
+    expect(position.pending).toBeGreaterThan(0);
 
-    const movedY = pendingY!;
-    deferScroll = false;
-    y = movedY;
+    const movedY = position.pending!;
+    position.defer = false;
+    position.y = movedY;
     g.setHeight(220);
     window.dispatchEvent(new Event('resize'));
     window.dispatchEvent(new Event('scroll'));
     await vi.advanceTimersByTimeAsync(20);
-    expect(y).toBeGreaterThan(movedY);
+    expect(position.y).toBeGreaterThan(movedY);
     expect(document.activeElement).toBe(cell(8));
   });
 
@@ -338,18 +336,13 @@ describe('TileGrid', () => {
     const g = setupGridEnv(), aspect = signal(4 / 3), density = signal<Density>('m');
     const { target } = mountUi(() => <TileGrid total={400} density={density.get()} aspect={aspect.get()} label={(i) => `tile ${i}`} onopen={() => {}} toolbar=".toolbar" directional tile={(i) => <span>{i()}</span>} />);
     const grid = target.querySelector<HTMLElement>('.grid')!;
-    let y = 0;
-    vi.spyOn(grid, 'getBoundingClientRect').mockImplementation(() => makeRect({ top: -y }));
-    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
-    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((pos: number | ScrollToOptions) => {
-      if (typeof pos !== 'number' && pos.top !== undefined) y = Math.max(0, pos.top);
-    });
+    const { position, scroll } = trackScroll(grid);
     const cell = (i: number) => grid.querySelector<HTMLElement>(`[data-i="${i}"]`);
 
     cell(4)!.focus();
     g.setHeight(560);
     window.dispatchEvent(new Event('resize'));
-    y = 304;
+    position.y = 304;
     window.dispatchEvent(new Event('scroll'));
     await vi.advanceTimersByTimeAsync(20);
     flush();
@@ -361,7 +354,7 @@ describe('TileGrid', () => {
     flush();
     await tick();
     expect(scroll).toHaveBeenCalled();
-    expect(y).toBeGreaterThan(304);
+    expect(position.y).toBeGreaterThan(304);
     expect(document.activeElement).toBe(cell(20));
 
     // Even when focus is outside the grid during height-resize+scroll, the flag must clear before a density change.
@@ -371,7 +364,7 @@ describe('TileGrid', () => {
     flush();
     g.setHeight(520);
     window.dispatchEvent(new Event('resize'));
-    y = 0;
+    position.y = 0;
     window.dispatchEvent(new Event('scroll'));
     await vi.advanceTimersByTimeAsync(20);
     flush();
@@ -382,7 +375,7 @@ describe('TileGrid', () => {
     flush();
     await tick();
     expect(scroll).toHaveBeenCalled();
-    expect(y).toBeGreaterThan(0);
+    expect(position.y).toBeGreaterThan(0);
     expect(document.activeElement).toBe(cell(11));
   });
 

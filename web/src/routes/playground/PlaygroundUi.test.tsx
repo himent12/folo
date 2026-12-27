@@ -9,7 +9,7 @@ import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
 import type { Bench, BenchCatalog, BenchEntry, BenchResult, Dataset, DatasetStats, Prediction } from '$lib/api/types';
-import { resetWasmProbe, type BrowserEngine } from '$lib/inference/browser';
+import { resetWasmProbe } from '$lib/inference/browser';
 import { parse, router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import { compareMarkdown } from '../bench/export';
@@ -28,7 +28,7 @@ import { ClassList, JsonView } from './ResultsPanel';
 import { session } from './session';
 import {
   btn, chooseRunOn, cleanupPlayground, clearToasts, click, clickTab, findBtn, firstDatasetImages, makeBox, makeDeferred,
-  makeFakeWasm, makePred, makeTrackingInput, mockClipboard, mockDownloads, mockVideoMedia, mockWebcam,
+  makeFakeWasm, makeImagePanelProps, makePred, makeTrackingInput, mockClipboard, mockDownloads, mockVideoMedia, mockWebcam,
   mountPlaygroundView, mountView, openPlaygroundSample, q, qa, setInput, setupVideoElement, setViewportWidth, sleep,
   until, waitUrlSettled,
 } from './testHelpers';
@@ -49,18 +49,10 @@ function mountImagePanel(over: { tablet?: boolean; phone?: boolean; sheetTitle: 
   modal.appendChild(modalInput); document.body.append(outsideBtn, modal);
   const view = mountView(() => (
     <ImagePanel
-      notice={null} badFile={null} model={null} chooseWeights={() => {}} browse={() => {}}
-      error={null} oom={false} browserOff={null} smaller={null} localBackend="cpu" chooseModel={() => {}}
-      ondragover={() => {}} ondragleave={() => {}} ondrop={() => {}}
-      source={{ kind: 'file', file: new File([], 'a.jpg'), name: 'a.jpg', url: 'blob:a', width: 100, height: 100 }}
-      onSeg={() => {}} runOnNote={null} sourceName="a.jpg" shortName="a.jpg" dims={{ width: 100, height: 100 }}
-      clear={() => {}} dragging={false} samples={undefined} setSource={() => {}} src="blob:a"
-      pred={over.pred ?? null} kept={[]} truthBoxes={[]} classes={[]} labels={true} scores={true}
-      only={null} activeIdx={null} selectedIdx={null} pickFromImage={() => {}} predicting={false}
-      engine={{ phase: 'idle' } as unknown as BrowserEngine}
-      sheetShown={moreOpen.get()} tablet={over.tablet ?? false} phone={over.phone ?? false} rail={false}
-      iou={over.iou} result={over.result ?? null} rows={[]} hidden={new Set()} maxDet={over.maxDet ?? 100}
-      weightsMissing={false} bind:moreBtn={moreBtn} closeSheet={() => moreOpen.set(false)} bind:moreOpen={moreOpen}
+      {...makeImagePanelProps()} pred={over.pred ?? null}
+      sheetShown={moreOpen.get()} tablet={over.tablet ?? false} phone={over.phone ?? false}
+      iou={over.iou} result={over.result ?? null} maxDet={over.maxDet ?? 100}
+      bind:moreBtn={moreBtn} closeSheet={() => moreOpen.set(false)} bind:moreOpen={moreOpen}
       sheetTitle={over.sheetTitle} bind:sheetEl={sheetEl}
       resetButton={() => <button type="button">Reset</button>} moreBody={() => <button type="button" id="inside-pop">Inside</button>}
     />
