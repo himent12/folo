@@ -95,8 +95,31 @@ pub(crate) fn encode_detection_loss_device(
 ) -> Result<(folo_gpu::detect::DeviceLoss, folo_gpu::detect::Assignment)> {
     let (b, nc, _) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
     check_targets(targets, b, nc)?;
-    let tables = gpu_targets(targets, cfg.pseudo_weight_gamma);
-    let s = folo_gpu::detect::LossSettings {
+    with_device_targets(anchors, targets, cfg.pseudo_weight_gamma, |anchors, gts| {
+        folo_gpu::detect::detection_loss_with_assignment(
+            box_raw,
+            cls_raw,
+            anchors,
+            gts,
+            &device_loss_settings(cfg),
+        )
+    })
+}
+
+/// Borrow the anchors and packed targets for a dispatch, sharing the same buffers across heads.
+pub fn with_device_targets<R>(
+    anchors: &Anchors,
+    targets: &[ImageTargets],
+    pseudo_weight_gamma: f32,
+    dispatch: impl FnOnce(&folo_gpu::detect::AnchorTable<'_>, &[folo_gpu::detect::ImageGt<'_>]) -> R,
+) -> R {
+    let tables = gpu_targets(targets, pseudo_weight_gamma);
+    dispatch(&anchor_table(anchors), &image_gts(&tables))
+}
+
+/// Convert a loss configuration already checked by [`super::device_loss_supported`].
+pub fn device_loss_settings(cfg: &LossConfig) -> folo_gpu::detect::LossSettings {
+    folo_gpu::detect::LossSettings {
         reg_max: cfg.reg_max,
         gains: [cfg.box_gain, cfg.cls_gain, cfg.dfl_gain],
         tal: gpu_tal(cfg),
@@ -121,14 +144,7 @@ pub(crate) fn encode_detection_loss_device(
         rpiou_delta: cfg.rpiou_delta,
         dfl_ot_weight: cfg.dfl_ot_weight,
         dfl_crps_weight: cfg.dfl_crps_weight,
-    };
-    folo_gpu::detect::detection_loss_with_assignment(
-        box_raw,
-        cls_raw,
-        &anchor_table(anchors),
-        &image_gts(&tables),
-        &s,
-    )
+    }
 }
 
 /// Unpack `DeviceLoss::stats` into `(total_value, items, num_fg, target_score_sum, inputs_finite)`.
@@ -141,8 +157,9 @@ pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f
 }
 
 /// Unpack pre-downloaded GPU assignment buffers (`picks`, `slots`) into a host [`BatchAssignment`].
+/// The sizes and slices must come from the same assignment and matching image targets.
 #[allow(clippy::too_many_arguments)]
-fn assignment_from_device_slices(
+pub fn assignment_from_device_slices(
     batch: usize,
     num_anchors: usize,
     num_classes: usize,
@@ -152,6 +169,15 @@ fn assignment_from_device_slices(
     picks: &[u32],
     slots: &[u32],
 ) -> BatchAssignment {
+    if g == 0 || k == 0 {
+        return BatchAssignment {
+            batch,
+            num_anchors,
+            num_classes,
+            inputs_finite: true,
+            ..BatchAssignment::default()
+        };
+    }
     let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = (0..batch * g * k)
         .filter(|&s| slots[2 * s + 1] == 1)
         .map(|s| {
