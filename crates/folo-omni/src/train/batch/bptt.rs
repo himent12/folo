@@ -5,11 +5,12 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::SequenceBatch;
 use folo_world::apply_context_noise;
+use folo_world::train::TrainingWindow;
 
 use super::occlusion::SustainedOcclusionState;
 use super::{
-    PrevN3Cache, UnpackedOmniStep, extract_step_boxes, integrate_self_forcing_euler, interior_ep_start_slots,
-    merge_rows_at_lanes, pack_action_window, pack_frame_pair, pack_reward_done, u32_idx_on,
+    PrevN3Cache, UnpackedOmniStep, extract_step_boxes, integrate_self_forcing_euler, merge_rows_at_lanes,
+    u32_idx_on,
 };
 use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
@@ -51,25 +52,17 @@ fn unpack_bptt_step(
     );
     ensure_omni!(!frames.is_empty(), "OmniTrainer requires float frames (`u8_frames = false`)");
 
-    let steps = t - 1;
-    let act_step = step_offset + l - 1;
-    let ep_starts = interior_ep_start_slots(batch, b, l, steps, step_offset);
-
     // Keep validation and packing on the host until both frame and action targets are ready.
-    let (mut ctx, mut x1) = pack_frame_pair(
-        frames,
-        batch.shape,
-        l,
-        step_offset,
-        &ep_starts,
-        Device::Cpu,
-        Vec::extend_from_slice,
-    )?;
-    let mut act = pack_action_window(batch, &cfg.action, b, l, steps, step_offset, &ep_starts, true)?;
+    let window = TrainingWindow::new(batch, &cfg.action, l, Device::Cpu);
+    let starts = window.starts(step_offset, true);
+    let (mut ctx, mut x1) = window.frame_pair(frames, step_offset, &starts, Vec::extend_from_slice)?;
+    let mut act = window.actions(step_offset, &starts, true)?;
     let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, step_offset, opts.use_boxes)?;
-
-    let (mut rew, mut done) =
-        pack_reward_done(batch, cfg, act_step, opts.has_rewards, opts.has_dones, Device::Cpu)?;
+    let (mut rew, mut done) = window.targets(
+        step_offset,
+        cfg.predict_reward_done && opts.has_rewards,
+        cfg.predict_reward_done && opts.has_dones,
+    )?;
 
     if !device.is_cpu() {
         ctx = ctx.to_device(device)?;
