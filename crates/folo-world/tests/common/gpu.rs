@@ -1,8 +1,6 @@
 //! Shared GPU adapter discovery, CPU/GPU parity, and `ForwardPlans::run_many` test helpers.
 #![allow(dead_code)]
 
-use std::sync::Arc;
-
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_data::Image;
@@ -49,7 +47,7 @@ pub fn trace_inputs(size: usize, dev: Device, rng: &mut Rng) -> [Tensor; 4] {
 }
 
 /// Registers a fresh private `GpuContext` on `Device::Gpu(slot)` for isolated dispatch tracing.
-pub fn private_gpu_ctx(slot: usize) -> (Arc<folo_gpu::GpuContext>, Device) {
+pub fn private_gpu_ctx(slot: usize) -> (folo_gpu::GpuContext, Device) {
     let pctx = folo_gpu::GpuContext::new().unwrap();
     let pdev = Device::Gpu(slot);
     folo_gpu::register(pctx.clone(), pdev).unwrap();

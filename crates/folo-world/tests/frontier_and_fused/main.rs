@@ -10,11 +10,15 @@ use common::*;
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{Tensor, no_grad};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any, write_weights_any};
+use folo_nn::io::{
+    CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind, save_weights_any, write_weights_any,
+};
 use folo_nn::optim::{GradAccumulator, MuSgd, Optimizer, StandardGroups};
 use folo_nn::{ManifoldHyperConnect, Module, RoPE2d};
 use folo_test_support::TestDir;
-use folo_world::{DiTBlock, DiTScale, DiTWorldConfig, DiTWorldModel, VelocityOutput, WorldActionConfig, WorldModel};
+use folo_world::{
+    DiTBlock, DiTScale, DiTWorldConfig, DiTWorldModel, VelocityOutput, WorldActionConfig, WorldModel,
+};
 
 fn all_head_loss(out: &VelocityOutput) -> Tensor {
     sq_mean_sum(&[
@@ -27,7 +31,12 @@ fn all_head_loss(out: &VelocityOutput) -> Tensor {
 
 #[test]
 fn dit_frontier_config_serde_backward_compat_and_validation() {
-    let base = DiTWorldConfig::from_scale(DiTScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 });
+    let base = DiTWorldConfig::from_scale(
+        DiTScale::Nano,
+        [64, 64],
+        4,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    );
     assert!(!base.diff_attn && base.mhc_streams == 0 && base.loop_steps == 1);
 
     let json = serde_json::to_string(&base).unwrap();
@@ -75,7 +84,12 @@ fn dit_frontier_config_serde_backward_compat_and_validation() {
     }
 
     let m_default = DiTWorldModel::new(tiny_dit_cfg(16, 2, 4), &mut Rng::seed(1)).unwrap();
-    assert!(!m_default.named_parameters().into_iter().any(|(n, _)| n.contains("loop_mod") || n.contains("mhc_") || n.contains("lambda_")));
+    assert!(
+        !m_default
+            .named_parameters()
+            .into_iter()
+            .any(|(n, _)| n.contains("loop_mod") || n.contains("mhc_") || n.contains("lambda_"))
+    );
 }
 
 #[test]
@@ -86,45 +100,92 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
         ("diff_attn", base_t.clone().with_diff_attn(true)),
         ("mhc3", base_t.clone().with_mhc_streams(3)),
         ("loop3", base_t.clone().with_loop_steps(3)),
-        ("all_frontier", base_t.with_diff_attn(true).with_mhc_streams(3).with_loop_steps(2).with_memory_channels(8).with_reward_done(true)),
+        (
+            "all_frontier",
+            base_t
+                .with_diff_attn(true)
+                .with_mhc_streams(3)
+                .with_loop_steps(2)
+                .with_memory_channels(8)
+                .with_reward_done(true),
+        ),
     ];
-    let (x_t, ctx) = (Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng));
+    let (x_t, ctx) = (
+        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
+        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
+    );
     let (t, tau, act) = (t_f32(&[0.25, 0.8], [2]), t_f32(&[0.0, 0.2], [2]), t_u32(&[1, 3, 2, 4], [2, 2]));
     let want_v = zero_init_expected_velocity(&x_t, &ctx, &t, &tau);
 
     for (label, cfg) in &cases {
         let model = DiTWorldModel::new(cfg.clone(), &mut Rng::seed(7)).unwrap();
         let _ng = no_grad();
-        assert_close(&model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap().velocity, &want_v, 1e-5, 1e-5, &format!("{label} step-0 identity"));
+        assert_close(
+            &model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap().velocity,
+            &want_v,
+            1e-5,
+            1e-5,
+            &format!("{label} step-0 identity"),
+        );
     }
 
     let blk = DiTBlock::new_configured(32, 32, 4, 64, true, 3, 1, &mut Rng::seed(9)).unwrap();
-    let (rope, streams, cond) = (RoPE2d::new(4, 4, 4).unwrap(), ManifoldHyperConnect::expand_streams(&Tensor::randn([2, 16, 32], 0.0, 0.5, &mut rng), 3).unwrap(), Tensor::randn([2, 32], 0.0, 0.5, &mut rng));
-    folo_core::with_no_grad(|| assert_close(&blk.forward_streams(&streams, &cond, &rope, 4, 4).unwrap(), &streams, 1e-4, 1e-4, "mhc block step-0 identity"));
+    let (rope, streams, cond) = (
+        RoPE2d::new(4, 4, 4).unwrap(),
+        ManifoldHyperConnect::expand_streams(&Tensor::randn([2, 16, 32], 0.0, 0.5, &mut rng), 3).unwrap(),
+        Tensor::randn([2, 32], 0.0, 0.5, &mut rng),
+    );
+    folo_core::with_no_grad(|| {
+        assert_close(
+            &blk.forward_streams(&streams, &cond, &rope, 4, 4).unwrap(),
+            &streams,
+            1e-4,
+            1e-4,
+            "mhc block step-0 identity",
+        )
+    });
 
     let cfg = cases[3].1.clone();
     let model = DiTWorldModel::new(cfg.clone(), &mut Rng::seed(15)).unwrap();
-    perturb_layers(&model, 101, 0.1, &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "dyn.alpha_"]);
+    perturb_layers(
+        &model,
+        101,
+        0.1,
+        &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "dyn.alpha_"],
+    );
 
     let sg = StandardGroups::from_module(&model);
     let bn_names: Vec<&str> = sg.bn.iter().map(|(n, _)| n.as_str()).collect();
     let decay_names: Vec<&str> = sg.decay.iter().map(|(n, _)| n.as_str()).collect();
     for expected_bn in [
-        "blocks.0.attn.lambda_q1", "blocks.0.attn.lambda_k1", "blocks.0.attn.lambda_q2", "blocks.0.attn.lambda_k2",
-        "blocks.0.attn.subln.weight", "blocks.0.attn.q_norm.weight", "blocks.0.attn.k_norm.weight",
-        "blocks.0.mhc_attn.res_bias", "blocks.0.mhc_attn.pre_bias", "blocks.0.mhc_attn.post_bias",
-        "blocks.0.mhc_attn.dyn.alpha_res", "blocks.0.mhc_attn.dyn.alpha_pre", "blocks.0.mhc_attn.dyn.alpha_post",
-        "blocks.0.mhc_attn.dyn.norm.weight", "blocks.1.mhc_mlp.res_bias",
+        "blocks.0.attn.lambda_q1",
+        "blocks.0.attn.lambda_k1",
+        "blocks.0.attn.lambda_q2",
+        "blocks.0.attn.lambda_k2",
+        "blocks.0.attn.subln.weight",
+        "blocks.0.attn.q_norm.weight",
+        "blocks.0.attn.k_norm.weight",
+        "blocks.0.mhc_attn.res_bias",
+        "blocks.0.mhc_attn.pre_bias",
+        "blocks.0.mhc_attn.post_bias",
+        "blocks.0.mhc_attn.dyn.alpha_res",
+        "blocks.0.mhc_attn.dyn.alpha_pre",
+        "blocks.0.mhc_attn.dyn.alpha_post",
+        "blocks.0.mhc_attn.dyn.norm.weight",
+        "blocks.1.mhc_mlp.res_bias",
     ] {
         assert!(bn_names.contains(&expected_bn) && !decay_names.contains(&expected_bn), "{expected_bn}");
     }
-    for expected_decay in ["blocks.0.mhc_attn.dyn.proj.weight", "loop_mod.step_embed.weight", "loop_mod.proj.weight"] {
+    for expected_decay in
+        ["blocks.0.mhc_attn.dyn.proj.weight", "loop_mod.step_embed.weight", "loop_mod.proj.weight"]
+    {
         assert!(decay_names.contains(&expected_decay), "{expected_decay}");
     }
 
     let mut musgd = MuSgd::new(sg.into_groups(1e-3, 0.9, 1e-4)).unwrap();
     let mut acc = GradAccumulator::new(&model.parameters());
-    acc.add(&all_head_loss(&model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap()).backward().unwrap()).unwrap();
+    acc.add(&all_head_loss(&model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap()).backward().unwrap())
+        .unwrap();
     musgd.step(&acc).unwrap();
     assert_eq!(musgd.step_count(), 1);
     for (name, p) in model.named_parameters() {
@@ -132,9 +193,15 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
     }
 
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-    struct DiTTestMeta { family: String, spec: u32, dit: DiTWorldConfig }
+    struct DiTTestMeta {
+        family: String,
+        spec: u32,
+        dit: DiTWorldConfig,
+    }
     let meta = DiTTestMeta { family: "folo-dit".into(), spec: 1, dit: cfg.clone() };
-    let fm = FileMetadata::from(CustomMetadata::new(TaskKind::World, FileKind::Weights, cfg.scale.as_str(), &meta).unwrap());
+    let fm = FileMetadata::from(
+        CustomMetadata::new(TaskKind::World, FileKind::Weights, cfg.scale.as_str(), &meta).unwrap(),
+    );
     let mut bytes = Vec::new();
     write_weights_any(&mut bytes, &fm, &model).unwrap();
     let dir = TestDir::new("folo-dit-frontier-io");
@@ -148,10 +215,23 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
         file.load_for_inference(&loaded).unwrap();
         loaded.eval();
         let _ng = no_grad();
-        let (y0, y1) = (model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap(), loaded.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap());
+        let (y0, y1) = (
+            model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap(),
+            loaded.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap(),
+        );
         assert_eq!(
-            (bits(&y0.velocity), bits(y0.reward.as_ref().unwrap()), bits(y0.done_logits.as_ref().unwrap()), bits(y0.memory_out.as_ref().unwrap())),
-            (bits(&y1.velocity), bits(y1.reward.as_ref().unwrap()), bits(y1.done_logits.as_ref().unwrap()), bits(y1.memory_out.as_ref().unwrap()))
+            (
+                bits(&y0.velocity),
+                bits(y0.reward.as_ref().unwrap()),
+                bits(y0.done_logits.as_ref().unwrap()),
+                bits(y0.memory_out.as_ref().unwrap())
+            ),
+            (
+                bits(&y1.velocity),
+                bits(y1.reward.as_ref().unwrap()),
+                bits(y1.done_logits.as_ref().unwrap()),
+                bits(y1.memory_out.as_ref().unwrap())
+            )
         );
     }
 }
@@ -164,19 +244,37 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
     let blk = DiTBlock::new_configured(16, 16, 2, 32, true, 2, 0, &mut Rng::seed(31)).unwrap();
     perturb_layers(&blk, 32, 0.25, &["adaln.proj.", "dyn.alpha_"]);
     let rope = RoPE2d::new(4, 4, 4).unwrap();
-    let (streams, cond) = (Tensor::randn([1, 2, 4, 16], 0.0, 0.4, &mut rng), Tensor::randn([1, 16], 0.0, 0.4, &mut rng));
+    let (streams, cond) =
+        (Tensor::randn([1, 2, 4, 16], 0.0, 0.4, &mut rng), Tensor::randn([1, 16], 0.0, 0.4, &mut rng));
     grad_check_with(
-        |vs| blk.forward_streams(&vs[0], &vs[1], &rope, 2, 2).map_err(|e| folo_core::Error::InvalidArgument { op: "dit_blk", msg: e.to_string() }),
+        |vs| {
+            blk.forward_streams(&vs[0], &vs[1], &rope, 2, 2)
+                .map_err(|e| folo_core::Error::InvalidArgument { op: "dit_blk", msg: e.to_string() })
+        },
         &[streams, cond],
         &GradCheck { eps: 1e-3, atol: 3e-3, rtol: 3e-2, max_checks: 16, seed: 303 },
     )
     .unwrap();
 
     // 2. Full parameter gradient flow + grad_checkpoint parity on combined frontier DiTWorldModel.
-    let cfg = tiny_dit_cfg(16, 2, 5).with_dims(32, 2, 4).with_diff_attn(true).with_mhc_streams(2).with_loop_steps(2).with_memory_channels(8).with_reward_done(true);
+    let cfg = tiny_dit_cfg(16, 2, 5)
+        .with_dims(32, 2, 4)
+        .with_diff_attn(true)
+        .with_mhc_streams(2)
+        .with_loop_steps(2)
+        .with_memory_channels(8)
+        .with_reward_done(true);
     let mut model = DiTWorldModel::new(cfg, &mut Rng::seed(44)).unwrap();
-    perturb_layers(&model, 45, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "dyn.alpha_", "fuse_out."]);
-    let (x_t, ctx) = (Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).requires_grad_(), Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng));
+    perturb_layers(
+        &model,
+        45,
+        0.15,
+        &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "dyn.alpha_", "fuse_out."],
+    );
+    let (x_t, ctx) = (
+        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng).requires_grad_(),
+        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
+    );
     let (t, tau, act) = (t_f32(&[0.3, 0.7], [2]), t_f32(&[0.0, 0.1], [2]), t_u32(&[0, 1, 2, 3], [2, 2]));
 
     let y_plain = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
@@ -191,14 +289,23 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
 
     // 3. Training loss drop with AdamW on FlowObjective.
     let train_model = DiTWorldModel::new(
-        tiny_dit_cfg(16, 2, 4).with_dims(32, 2, 4).with_diff_attn(true).with_mhc_streams(2).with_loop_steps(2),
+        tiny_dit_cfg(16, 2, 4)
+            .with_dims(32, 2, 4)
+            .with_diff_attn(true)
+            .with_mhc_streams(2)
+            .with_loop_steps(2),
         &mut Rng::seed(55),
     )
     .unwrap();
     let obj = flow_without_cfg_dropout(0.0);
-    let (x1, c_train, a_train) = (Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng), t_u32(&[0, 1, 2, 3], [2, 2]));
+    let (x1, c_train, a_train) = (
+        Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
+        Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng),
+        t_u32(&[0, 1, 2, 3], [2, 2]),
+    );
     let losses = run_adamw_steps(&train_model, 8, 3e-3, 1e-4, None, |_| {
-        let fl = obj.compute_loss(&train_model, &x1, &c_train, &a_train, None, None, &mut Rng::seed(77)).unwrap();
+        let fl =
+            obj.compute_loss(&train_model, &x1, &c_train, &a_train, None, None, &mut Rng::seed(77)).unwrap();
         (fl.total, fl.total_value)
     });
     assert!(losses.last().unwrap() < losses.first().unwrap(), "frontier DiT loss did not drop: {losses:?}");

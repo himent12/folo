@@ -53,11 +53,6 @@ pub fn disc_acts(xs: &[u32]) -> Vec<Action> {
     xs.iter().map(|&a| Action::Discrete(a)).collect()
 }
 
-/// Converts a slice of continuous action vectors into `Vec<Action>`.
-pub fn cont_acts(xs: &[&[f32]]) -> Vec<Action> {
-    xs.iter().map(|v| Action::Continuous(v.to_vec())).collect()
-}
-
 /// Builds a discrete action space with `n` named actions (`a0`, `a1`, ...).
 pub fn discrete_space(n: usize) -> ActionSpace {
     ActionSpace::Discrete { names: (0..n).map(|i| format!("a{i}")).collect() }
@@ -187,8 +182,9 @@ pub fn tiny_vae(downsample: usize, latent_ch: usize, seed: u64) -> WorldVae {
 
 /// Builds a compact eval-mode `WorldVae` with explicit `latent_scale`.
 pub fn tiny_vae_eval(downsample: usize, latent_ch: usize, scale: f32, seed: u64) -> WorldVae {
-    let vae = WorldVae::new(tiny_vae_cfg(downsample, latent_ch).with_latent_scale(scale), &mut Rng::seed(seed))
-        .unwrap();
+    let vae =
+        WorldVae::new(tiny_vae_cfg(downsample, latent_ch).with_latent_scale(scale), &mut Rng::seed(seed))
+            .unwrap();
     vae.eval();
     vae
 }
@@ -243,8 +239,8 @@ pub fn make_flow(cfg: WorldModelConfig, seed: u64, dev: Device) -> FlowWorldMode
 
 /// Builds an eval-mode `LatentFlowWorldModel` pairing `make_flow` with `tiny_vae(4, 4)` on `dev`.
 pub fn make_latent(fcfg: WorldModelConfig, seed: u64, dev: Device) -> LatentFlowWorldModel {
-    let mut m = LatentFlowWorldModel::new(make_flow(fcfg, seed, Device::Cpu), tiny_vae(4, 4, seed ^ 0x5A5A))
-        .unwrap();
+    let mut m =
+        LatentFlowWorldModel::new(make_flow(fcfg, seed, Device::Cpu), tiny_vae(4, 4, seed ^ 0x5A5A)).unwrap();
     if !dev.is_cpu() {
         m.to_device(dev).unwrap();
     }
@@ -272,7 +268,8 @@ pub fn clean_flow_cfg() -> FlowObjectiveConfig {
 
 /// Sum of `F32` mean-squared norms across a non-empty slice of tensors.
 pub fn sq_mean_sum(tensors: &[&Tensor]) -> Tensor {
-    let mut iter = tensors.iter().map(|t| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap());
+    let mut iter =
+        tensors.iter().map(|t| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap());
     let first = iter.next().expect("sq_mean_sum requires at least one tensor");
     iter.fold(first, |acc, x| acc.add(&x).unwrap())
 }
@@ -328,10 +325,7 @@ pub fn make_singles<W: WorldModel>(
 /// Assembles a mock `VelocityOutput` targeting `next_frames` from `x_t` with optional symlog rewards and done logits.
 pub fn step_world_velocity(
     x_t: &Tensor,
-    b: usize,
-    c: usize,
-    h: usize,
-    w: usize,
+    [b, c, h, w]: [usize; 4],
     next_frames: Vec<f32>,
     rewards: Option<Vec<f32>>,
     done_logits: Option<Vec<f32>>,

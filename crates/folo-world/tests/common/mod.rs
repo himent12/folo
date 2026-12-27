@@ -10,17 +10,12 @@ pub mod builders;
 pub mod datasets;
 /// GPU adapter discovery, parity, and `ForwardPlans` helpers.
 pub mod gpu;
-/// Delayed-cue recall and 2-step BPTT memory fixtures.
-pub mod memory;
-/// Trainer configs, bit-exact resume, legacy checkpoint rewrite, and AMP smoke helpers.
+/// Trainer configurations, bit-exact resume and checkpoint metadata helpers.
 pub mod train;
 
-pub use asserts::*;
-pub use builders::*;
-pub use datasets::*;
-pub use gpu::*;
-pub use memory::*;
-pub use train::*;
+// Each integration binary uses its own subset of these fixtures.
+#[allow(unused_imports)]
+pub use {asserts::*, builders::*, datasets::*, gpu::*, train::*};
 
 use folo_core::Tensor;
 use folo_nn::Module;

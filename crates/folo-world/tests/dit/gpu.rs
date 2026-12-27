@@ -19,7 +19,17 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
     let gpu_model = clone_dit_model(&cpu_model, dev);
 
     // 1. Forward & backward parity on GPU vs CPU (velocity, reward, done, recurrent memory).
-    assert_gpu_world_model_parity(&cpu_model, &gpu_model, dev, 16, Some([2, 8, 8, 8]), &t_u32(&[1, 3, 2, 4], [2, 2]), 3e-3, 8e-3, &mut rng);
+    assert_gpu_world_model_parity(
+        &cpu_model,
+        &gpu_model,
+        dev,
+        16,
+        Some([2, 8, 8, 8]),
+        &t_u32(&[1, 3, 2, 4], [2, 2]),
+        3e-3,
+        8e-3,
+        &mut rng,
+    );
 
     // 2. RolloutEngine GPU-vs-CPU parity & ForwardPlans replay.
     let _ = assert_rollout_gpu_parity(cpu_model, gpu_model, 16, 555, &mut rng);
@@ -37,12 +47,24 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
 
     // 4. Depth-1 F16 rollout replay + GPU AMP grad_checkpoint parity.
     let Some(_) = gpu_f16() else { return };
-    let cfg_d1 = tiny_dit_cfg(16, 2, 4).with_patch_size(2).with_dims(64, 1, 4).with_memory_channels(8).with_reward_done(true);
+    let cfg_d1 = tiny_dit_cfg(16, 2, 4)
+        .with_patch_size(2)
+        .with_dims(64, 1, 4)
+        .with_memory_channels(8)
+        .with_reward_done(true);
     let mut gf16 = DiTWorldModel::new(cfg_d1.clone(), &mut Rng::seed(81)).unwrap();
     randomize_zero_init_layers(&gf16, 82, 0.08);
     gf16.to_dtype(DType::F16).unwrap();
     gf16.to_device(dev).unwrap();
-    assert_rollout_plan_replays(gf16, SampleConfig::new(OdeSolver::Euler, 2), &synth_images(16, &[1, 2]), &[0, 1, 2], 83, 1, "dit f16");
+    assert_rollout_plan_replays(
+        gf16,
+        SampleConfig::new(OdeSolver::Euler, 2),
+        &synth_images(16, &[1, 2]),
+        &[0, 1, 2],
+        83,
+        1,
+        "dit f16",
+    );
 
     let mut gamp = DiTWorldModel::new(cfg_d1, &mut Rng::seed(84)).unwrap();
     randomize_zero_init_layers(&gamp, 85, 0.08);
@@ -67,6 +89,6 @@ fn dit_gpu_parity_and_forward_plans_run_many() {
         let l = obj.compute_loss(&gamp, &xa, &ca, &aa, Some(&ra), Some(&da), &mut Rng::seed(86)).unwrap();
         (l.total_value, l.total.backward().unwrap())
     });
-    assert_close_f32(lc, lp, 1e-3, 0.0, "amp ckpt loss");
+    assert_abs_lt(lc, lp, 1e-3, "amp ckpt loss");
     assert_param_grads_close(&gamp, &gamp, &gp, &gc, 5e-3, true, "amp ckpt");
 }

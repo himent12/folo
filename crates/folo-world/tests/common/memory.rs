@@ -15,9 +15,7 @@ use folo_world::{
     sample_next_frame_from_noise_with_memory,
 };
 
-use super::asserts::{assert_all_grads_finite, assert_close, assert_finite_diff_1d};
-use super::builders::{copy_module_tensors, flow_without_cfg_dropout, t_u32};
-use super::train::tiny_train_cfg;
+use crate::common::{assert_close, copy_module_tensors, flow_without_cfg_dropout, t_u32, tiny_train_cfg};
 
 /// Builds the 2-episode delayed-cue dataset (`red_0`, `blue_0`) with a 6-step gray corridor.
 pub fn delayed_cue_dataset(
@@ -177,52 +175,6 @@ pub fn assert_memory_swap(
         0.5 * (frame_mse(&ir, red) + frame_mse(&ib, blue))
             < 0.25 * 0.5 * (frame_mse(&iz, red) + frame_mse(&iz, blue))
     );
-}
-
-/// Runs a 2-step BPTT parameter gradient & central finite-difference input check on any recurrent cell.
-#[track_caller]
-#[allow(clippy::too_many_arguments)]
-pub fn assert_memory_cell_bptt_grad_check<M: Module>(
-    cell: &M,
-    f_shape: [usize; 4],
-    s_shape: [usize; 4],
-    f_std: f32,
-    rng: &mut Rng,
-    state_label: &str,
-    forward_fn: impl Fn(&M, &Tensor, &Tensor) -> (Tensor, Tensor),
-) {
-    let f1 = Tensor::randn(f_shape, 0.0, f_std, rng).requires_grad_();
-    let f2 = Tensor::randn(f_shape, 0.0, f_std, rng).requires_grad_();
-    let s_in = Tensor::randn(s_shape, 0.0, 0.4, rng).requires_grad_();
-    let wf = Tensor::randn(f_shape, 0.0, 0.5, rng);
-    let ws = Tensor::randn(s_shape, 0.0, 0.5, rng);
-    let eval = |a: &Tensor, b: &Tensor, s: &Tensor| {
-        let (y1, s1) = forward_fn(cell, a, s);
-        let (y2, s2) = forward_fn(cell, b, &s1);
-        y1.mul(&wf)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .add(&y2.mul(&wf).unwrap().sum_all().unwrap())
-            .unwrap()
-            .add(&s2.mul(&ws).unwrap().sum_all().unwrap())
-            .unwrap()
-    };
-    let grads = eval(&f1, &f2, &s_in).backward().unwrap();
-    assert_all_grads_finite(cell, &grads, true, state_label);
-    for (label, target, is_state) in [(state_label, &s_in, true), ("f1", &f1, false)] {
-        let ana = grads.get(target).unwrap().to_vec::<f32>().unwrap();
-        let base = target.detach().to_vec::<f32>().unwrap();
-        let dims = target.dims().to_vec();
-        assert_finite_diff_1d(&base, &ana, 1e-3, 5e-3, 2e-2, 8, label, |vals| {
-            let t = Tensor::from_vec(vals, dims.clone()).unwrap();
-            if is_state {
-                eval(&f1.detach(), &f2.detach(), &t).item::<f32>().unwrap()
-            } else {
-                eval(&t, &f2.detach(), &s_in.detach()).item::<f32>().unwrap()
-            }
-        });
-    }
 }
 
 /// Two-step BPTT batch fixture whose frames/contexts share one RNG stream (both frames drawn first).

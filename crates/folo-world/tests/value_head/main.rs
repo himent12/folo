@@ -26,7 +26,10 @@ fn symlog_twohot_roundtrip_and_grad_checks() {
     }
     let codec = SymlogTwoHot::default();
     let centers = codec.bin_centers();
-    assert_eq!((codec.num_bins, codec.max_symlog, centers.len(), centers[0], centers[127], centers[254]), (255, 20.0, 255, -20.0, 0.0, 20.0));
+    assert_eq!(
+        (codec.num_bins, codec.max_symlog, centers.len(), centers[0], centers[127], centers[254]),
+        (255, 20.0, 255, -20.0, 0.0, 20.0)
+    );
 
     let targets = [-1e6f32, -100.0, -1.0, 0.0, 1.0, 100.0, 1e6];
     let t = t_f32(&targets, [targets.len()]);
@@ -38,22 +41,44 @@ fn symlog_twohot_roundtrip_and_grad_checks() {
         assert_close_f32(row.iter().sum(), 1.0, 1e-5, 0.0, "sum");
         let nz: Vec<(usize, f32)> = row.iter().copied().enumerate().filter(|&(_, w)| w > 0.0).collect();
         assert!(nz.len() == 1 || (nz.len() == 2 && nz[1].0 == nz[0].0 + 1));
-        if want == 0.0 { assert_eq!(nz, vec![(127, 1.0)]); }
-        assert_close_f32(symexp_f32(row.iter().zip(&centers).map(|(&w, &c)| w * c).sum()), want, 1e-4, 1e-4, "roundtrip");
+        if want == 0.0 {
+            assert_eq!(nz, vec![(127, 1.0)]);
+        }
+        assert_close_f32(
+            symexp_f32(row.iter().zip(&centers).map(|(&w, &c)| w * c).sum()),
+            want,
+            1e-4,
+            1e-4,
+            "roundtrip",
+        );
     }
 
     let ext = f32s(&codec.encode_twohot(&t_f32(&[-1e20, 1e20], [2])).unwrap());
-    assert!(ext[0] == 1.0 && ext[1..255].iter().all(|&w| w == 0.0) && ext[509] == 1.0 && ext[255..509].iter().all(|&w| w == 0.0));
-    assert!(f32s(&codec.decode_expectation(&Tensor::zeros([3, 255])).unwrap()).iter().all(|&v| v.abs() < 1e-5));
+    assert!(
+        ext[0] == 1.0
+            && ext[1..255].iter().all(|&w| w == 0.0)
+            && ext[509] == 1.0
+            && ext[255..509].iter().all(|&w| w == 0.0)
+    );
+    assert!(
+        f32s(&codec.decode_expectation(&Tensor::zeros([3, 255])).unwrap()).iter().all(|&v| v.abs() < 1e-5)
+    );
 
     let mut peaked = vec![-30.0f32; 255];
     peaked[200] = 30.0;
     let (pf32, want_v) = (Tensor::from_vec(peaked, [1, 255]).unwrap(), symexp_f32(centers[200]));
     assert_close_f32(f32s(&codec.decode_expectation(&pf32).unwrap())[0], want_v, 1e-2, 1e-4, "peaked f32");
-    assert_close_f32(f32s(&codec.decode_expectation(&pf32.to_dtype(DType::F16).unwrap()).unwrap())[0], want_v, 1e-1, 1e-3, "peaked f16");
+    assert_close_f32(
+        f32s(&codec.decode_expectation(&pf32.to_dtype(DType::F16).unwrap()).unwrap())[0],
+        want_v,
+        1e-1,
+        1e-3,
+        "peaked f16",
+    );
 
     let small = SymlogTwoHot::new(11, 5.0).unwrap();
-    let (logits, tgts) = (Tensor::randn([3, 11], 0.0, 1.0, &mut Rng::seed(1234)), t_f32(&[-25.0, 0.0, 17.5], [3]));
+    let (logits, tgts) =
+        (Tensor::randn([3, 11], 0.0, 1.0, &mut Rng::seed(1234)), t_f32(&[-25.0, 0.0, 17.5], [3]));
     grad_check_with(
         |xs| small.loss(&xs[0], &tgts).map_err(|e| folo_core::Error::Autograd(e.to_string())),
         &[logits],
@@ -101,7 +126,13 @@ fn compute_lambda_returns_analytical_and_validation() {
     let e3 = 4.0 + 0.9 * 50.0;
     let e2 = 3.0 + 0.9 * e3;
     let e1 = 2.0 + 0.9 * e2;
-    assert_slice_close(&run_mc, &[(1.0 + 0.9 * e1) as f32, e1 as f32, e2 as f32, e3 as f32], 1e-4, 0.0, "open");
+    assert_slice_close(
+        &run_mc,
+        &[(1.0 + 0.9 * e1) as f32, e1 as f32, e2 as f32, e3 as f32],
+        1e-4,
+        0.0,
+        "open",
+    );
     assert!(compute_lambda_returns(&rewards, &flags[..3], &boot, gamma, 0.95).is_err());
     assert!(compute_lambda_returns(&rewards, &flags, &boot[..4], gamma, 0.95).is_err());
     assert!(compute_lambda_returns(&rewards, &flags, &boot, 1.1, 0.95).is_err());
@@ -123,22 +154,46 @@ fn world_value_head_io_bytes_f16_and_gpu_parity() {
     let path = dir.path().join("critic.folo");
     head.save_folo(&path).unwrap();
     assert_eq!(inspect_world_value_head_meta(&path).unwrap().value_head, cfg);
-    for loaded in [WorldValueHead::load_folo(&path, Device::Cpu).unwrap(), WorldValueHead::from_bytes(head.to_bytes().unwrap(), Device::Cpu).unwrap()] {
-        assert_eq!((loaded.config(), f32s(&loaded.forward_logits(&x).unwrap()), f32s(&loaded.predict_value(&x).unwrap())), (&cfg, ref_l.clone(), ref_v.clone()));
+    for loaded in [
+        WorldValueHead::load_folo(&path, Device::Cpu).unwrap(),
+        WorldValueHead::from_bytes(head.to_bytes().unwrap(), Device::Cpu).unwrap(),
+    ] {
+        assert_eq!(
+            (
+                loaded.config(),
+                f32s(&loaded.forward_logits(&x).unwrap()),
+                f32s(&loaded.predict_value(&x).unwrap())
+            ),
+            (&cfg, ref_l.clone(), ref_v.clone())
+        );
     }
     let f16_path = dir.path().join("critic_f16.folo");
     head.export_f16(&f16_path).unwrap();
-    assert_slice_close(&f32s(&WorldValueHead::load_folo(&f16_path, Device::Cpu).unwrap().predict_value(&x).unwrap()), &ref_v, 5e-2, 2e-2, "f16 reload");
+    assert_slice_close(
+        &f32s(&WorldValueHead::load_folo(&f16_path, Device::Cpu).unwrap().predict_value(&x).unwrap()),
+        &ref_v,
+        5e-2,
+        2e-2,
+        "f16 reload",
+    );
 
     let Some(dev) = gpu() else { return };
-    let gcfg = WorldValueHeadConfig::new(8).with_channels(vec![16, 32]).with_hidden_dim(32).with_groups(8).with_num_bins(65).with_max_symlog(15.0);
+    let gcfg = WorldValueHeadConfig::new(8)
+        .with_channels(vec![16, 32])
+        .with_hidden_dim(32)
+        .with_groups(8)
+        .with_num_bins(65)
+        .with_max_symlog(15.0);
     let cpu_h = WorldValueHead::new(gcfg, &mut Rng::seed(314)).unwrap();
     perturb_layers(&cpu_h, 271, 0.2, &["out."]);
     cpu_h.eval();
     let mut gpu_h = cpu_h.clone_weights().unwrap();
     gpu_h.to_device(dev).unwrap();
     gpu_h.eval();
-    let (xc, tc) = (Tensor::randn([4, 8, 16, 16], 0.0, 1.0, &mut Rng::seed(999)), t_f32(&[-50.0, -1.0, 0.0, 120.0], [4]));
+    let (xc, tc) = (
+        Tensor::randn([4, 8, 16, 16], 0.0, 1.0, &mut Rng::seed(999)),
+        t_f32(&[-50.0, -1.0, 0.0, 120.0], [4]),
+    );
     let (xg, tg, _ng) = (to_dev(&xc, dev), to_dev(&tc, dev), no_grad());
     let (cl, cv) = (cpu_h.forward_logits(&xc).unwrap(), cpu_h.predict_value(&xc).unwrap());
     let cc = cpu_h.dist().loss(&cl, &tc).unwrap().item::<f32>().unwrap();
@@ -148,7 +203,13 @@ fn world_value_head_io_bytes_f16_and_gpu_parity() {
     assert_close(&gv, &cv, 5e-3, 1e-3, "gpu val");
     assert_close_f32(gc, cc, 2e-3, 1e-3, "gpu ce");
     gpu_h.to_dtype(DType::F16).unwrap();
-    assert_close(&gpu_h.predict_value(&xg.to_dtype(DType::F16).unwrap()).unwrap(), &cv, 5e-2, 2e-2, "gpu f16 val");
+    assert_close(
+        &gpu_h.predict_value(&xg.to_dtype(DType::F16).unwrap()).unwrap(),
+        &cv,
+        5e-2,
+        2e-2,
+        "gpu f16 val",
+    );
 }
 
 fn step_marked_image(w: u32, h: u32, bg: [u8; 3], step: usize) -> Image {
@@ -173,7 +234,12 @@ pub(crate) fn build_synthetic_value_dataset() -> InMemoryWorldDataset {
                 (0..5).map(|t| step_marked_image(16, 16, bg, t)).collect(),
                 vec![0, 1, 0, 1],
                 Some(if hi { vec![1.0, 1.0, 2.0, 6.0] } else { vec![-1.0, -1.0, -1.0, -2.0] }),
-                Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Running, if trunc { DoneFlag::Truncated } else { DoneFlag::Terminated }]),
+                Some(vec![
+                    DoneFlag::Running,
+                    DoneFlag::Running,
+                    DoneFlag::Running,
+                    if trunc { DoneFlag::Truncated } else { DoneFlag::Terminated },
+                ]),
             )
         })
         .collect();
@@ -192,12 +258,29 @@ fn value_head_trainer_converges_is_deterministic_and_supports_latent_codec() {
         .with_seed(2026);
     let mut ta = ValueHeadTrainer::new(cfg.clone(), &ds, None).unwrap();
     let ra = ta.train().unwrap();
-    assert!(ra.epoch_losses.len() == 25 && ra.steps_completed > 0 && *ra.epoch_losses.last().unwrap() < ra.epoch_losses[0] * 0.6 && ra.final_twohot_ce.is_finite() && ra.final_mse < 4.0 && ra.final_mae < 2.0);
+    assert!(
+        ra.epoch_losses.len() == 25
+            && ra.steps_completed > 0
+            && *ra.epoch_losses.last().unwrap() < ra.epoch_losses[0] * 0.6
+            && ra.final_twohot_ce.is_finite()
+            && ra.final_mse < 4.0
+            && ra.final_mae < 2.0
+    );
     let head = ta.into_model();
     let pair = Tensor::cat(
         &[
-            folo_world::image_to_neg_one_tensor(&step_marked_image(16, 16, [20, 220, 40], 0), Device::Cpu, DType::F32).unwrap(),
-            folo_world::image_to_neg_one_tensor(&step_marked_image(16, 16, [220, 25, 25], 0), Device::Cpu, DType::F32).unwrap(),
+            folo_world::image_to_neg_one_tensor(
+                &step_marked_image(16, 16, [20, 220, 40], 0),
+                Device::Cpu,
+                DType::F32,
+            )
+            .unwrap(),
+            folo_world::image_to_neg_one_tensor(
+                &step_marked_image(16, 16, [220, 25, 25], 0),
+                Device::Cpu,
+                DType::F32,
+            )
+            .unwrap(),
         ],
         0,
     )
@@ -221,7 +304,8 @@ fn terminal_value_world(step_rewards: Vec<f32>, step_done_probs: Vec<f32>) -> im
         let (b, c, h, w) = context.dims4()?;
         let (ctx_vals, acts, plane) = (f32s(context), action.to_vec::<u32>()?, h * w);
         let stride = c * plane;
-        let (mut next, mut rews, mut dones) = (vec![0.0f32; b * stride], Vec::with_capacity(b), Vec::with_capacity(b * 2));
+        let (mut next, mut rews, mut dones) =
+            (vec![0.0f32; b * stride], Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for (bi, &act) in acts.iter().enumerate().take(b) {
             let base = bi * stride;
             let s = (ctx_vals[base] * 10.0).round().max(0.0) as usize;
@@ -229,9 +313,12 @@ fn terminal_value_world(step_rewards: Vec<f32>, step_done_probs: Vec<f32>) -> im
             next[base..base + plane].fill(((s + 1).min(9) as f32) * 0.1);
             next[base + plane..base + 3 * plane].fill(ns);
             rews.push(symlog_f32(step_rewards[s.min(step_rewards.len() - 1)]));
-            dones.extend_from_slice(&[0.0, done_logit(step_done_probs[s.min(step_done_probs.len() - 1)], 30.0)]);
+            dones.extend_from_slice(&[
+                0.0,
+                done_logit(step_done_probs[s.min(step_done_probs.len() - 1)], 30.0),
+            ]);
         }
-        step_world_velocity(x_t, b, c, h, w, next, Some(rews), Some(dones))
+        step_world_velocity(x_t, [b, c, h, w], next, Some(rews), Some(dones))
     })
 }
 
@@ -239,13 +326,22 @@ pub(crate) fn build_trained_mock_value_head() -> WorldValueHead {
     let episodes = [-0.8f32, -0.4, 0.0, 0.4, 0.8]
         .into_iter()
         .map(|s| {
-            let frames = [0.2f32, 0.3].into_iter().flat_map(|se| {
-                let mut f = vec![0.0f32; 3 * 64];
-                f[..64].fill(se);
-                f[64..192].fill(s);
-                f
-            }).collect();
-            folo_world::ValueEpisode { num_frames: 2, frame_shape: [3, 8, 8], frames, rewards: vec![s * 10.0], dones: vec![DoneFlag::Terminated] }
+            let frames = [0.2f32, 0.3]
+                .into_iter()
+                .flat_map(|se| {
+                    let mut f = vec![0.0f32; 3 * 64];
+                    f[..64].fill(se);
+                    f[64..192].fill(s);
+                    f
+                })
+                .collect();
+            folo_world::ValueEpisode {
+                num_frames: 2,
+                frame_shape: [3, 8, 8],
+                frames,
+                rewards: vec![s * 10.0],
+                dones: vec![DoneFlag::Terminated],
+            }
         })
         .collect();
     let cfg = ValueHeadTrainConfig::new(tiny_value_cfg(3, vec![8], 16, 41, 6.0), [8, 8])
@@ -266,33 +362,71 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
     scfg.clamp_output = false;
     let init = Image::new(8, 8, [128, 128, 128]);
     let (rews, dones, gamma, pen, vw) = (vec![0.5f32, 0.5], vec![0.20f32, 0.10], 0.9f32, 0.25f32, 1.5f32);
-    let tune = |c: PlannerConfig| c.with_discount(gamma).with_terminal_penalty(pen).with_survival_weighting(true).with_seed(7);
+    let tune = |c: PlannerConfig| {
+        c.with_discount(gamma).with_terminal_penalty(pen).with_survival_weighting(true).with_seed(7)
+    };
     let base_cfg = tune(PlannerConfig::exhaustive(2));
-    let mut bp = WorldPlanner::new(terminal_value_world(rews.clone(), dones.clone()), scfg, space.clone(), base_cfg.clone()).unwrap();
-    assert_eq!(bp.plan_from_context_frames(std::slice::from_ref(&init)).unwrap().best_action, Action::Discrete(0));
+    let mut bp = WorldPlanner::new(
+        terminal_value_world(rews.clone(), dones.clone()),
+        scfg,
+        space.clone(),
+        base_cfg.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        bp.plan_from_context_frames(std::slice::from_ref(&init)).unwrap().best_action,
+        Action::Discrete(0)
+    );
 
     let mut term = vec![0.0f32; 3 * 64];
     term[..64].fill(0.2);
     term[64..192].fill((128.0f32 * (2.0 / 255.0) - 1.0 + 0.8).clamp(-1.0, 1.0));
-    let v_high = folo_core::with_no_grad(|| f32s(&head.predict_value(&Tensor::from_vec(term, [1, 3, 8, 8]).unwrap()).unwrap())[0]);
+    let v_high = folo_core::with_no_grad(|| {
+        f32s(&head.predict_value(&Tensor::from_vec(term, [1, 3, 8, 8]).unwrap()).unwrap())[0]
+    });
     assert!(v_high > 4.0);
     let (g, p, s1, s2) = (f64::from(gamma), f64::from(pen), 0.80f64, 0.72f64);
-    let want_total = (0.5 - p * 0.20) + g * (s1 * 0.5 - p * s1 * 0.10) + g * g * s2 * f64::from(vw) * f64::from(v_high);
+    let want_total =
+        (0.5 - p * 0.20) + g * (s1 * 0.5 - p * s1 * 0.10) + g * g * s2 * f64::from(vw) * f64::from(v_high);
 
-    for cfg in [base_cfg, tune(PlannerConfig::beam_search(2, 4)), tune(PlannerConfig::cem(2, 16, 4, 3)), tune(PlannerConfig::mppi(2, 16, 0.25).with_iterations(2))] {
-        let mut pl = WorldPlanner::new(terminal_value_world(rews.clone(), dones.clone()), scfg, space.clone(), cfg.clone()).unwrap();
-        let mut sc = ValueBootstrappedScorer::from_planner_config(&head, &cfg).unwrap().with_value_weight(vw).unwrap();
+    for cfg in [
+        base_cfg,
+        tune(PlannerConfig::beam_search(2, 4)),
+        tune(PlannerConfig::cem(2, 16, 4, 3)),
+        tune(PlannerConfig::mppi(2, 16, 0.25).with_iterations(2)),
+    ] {
+        let mut pl = WorldPlanner::new(
+            terminal_value_world(rews.clone(), dones.clone()),
+            scfg,
+            space.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+        let mut sc =
+            ValueBootstrappedScorer::from_planner_config(&head, &cfg).unwrap().with_value_weight(vw).unwrap();
         let res = pl.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc).unwrap();
         assert_eq!(res.action_sequence, disc_acts(&[1, 1]));
         assert_close_f32(res.expected_return, want_total as f32, 2e-3, 1e-4, "bootstrapped return");
         assert_close_f32(res.survival_prob, s2 as f32, 1e-4, 0.0, "surv");
     }
 
-    let rcfg = PlannerConfig::exhaustive(1).with_action_repeat(2).with_discount(gamma).with_terminal_penalty(0.0).with_survival_weighting(true).with_seed(7);
-    let mut rp = WorldPlanner::new(terminal_value_world(vec![0.0, 0.0], vec![0.0, 0.0]), scfg, space, rcfg.clone()).unwrap();
-    let mut dsc = ValueBootstrappedScorer::from_planner_config(&head, &rcfg).unwrap().with_inner(|ctx: &BranchScoreContext<'_>| {
-        Ok((vec![if ctx.rollout_step == 0 { 1.0 } else { 2.0 }; ctx.active_branches], vec![if ctx.rollout_step == 0 { 0.0 } else { 1.0 }; ctx.active_branches]))
-    });
+    let rcfg = PlannerConfig::exhaustive(1)
+        .with_action_repeat(2)
+        .with_discount(gamma)
+        .with_terminal_penalty(0.0)
+        .with_survival_weighting(true)
+        .with_seed(7);
+    let mut rp =
+        WorldPlanner::new(terminal_value_world(vec![0.0, 0.0], vec![0.0, 0.0]), scfg, space, rcfg.clone())
+            .unwrap();
+    let mut dsc = ValueBootstrappedScorer::from_planner_config(&head, &rcfg).unwrap().with_inner(
+        |ctx: &BranchScoreContext<'_>| {
+            Ok((
+                vec![if ctx.rollout_step == 0 { 1.0 } else { 2.0 }; ctx.active_branches],
+                vec![if ctx.rollout_step == 0 { 0.0 } else { 1.0 }; ctx.active_branches],
+            ))
+        },
+    );
     let dres = rp.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut dsc).unwrap();
     assert_close_f32(dres.expected_return, 1.0 + 0.9 * 2.0, 1e-5, 0.0, "death zeroes bootstrap");
     assert_close_f32(dres.survival_prob, 0.0, 1e-6, 0.0, "death surv");

@@ -47,6 +47,12 @@ pub fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
         .fold(0.0f32, max_or_nan)
 }
 
+/// Compare a scalar against an exclusive absolute error limit.
+#[track_caller]
+pub fn assert_abs_lt(got: f32, want: f32, limit: f32, label: &str) {
+    assert!((got - want).abs() < limit, "{label}: {got} vs {want} (limit={limit})");
+}
+
 /// Asserts two `f32` scalars are finite and within `atol + rtol * want.abs()`.
 #[track_caller]
 pub fn assert_close_f32(got: f32, want: f32, atol: f32, rtol: f32, label: &str) {

@@ -29,7 +29,10 @@ fn check(model: impl WorldModel, action: Tensor) {
         SampleConfig::new(OdeSolver::Euler, 3),
         SampleConfig::new(OdeSolver::Midpoint, 1).with_cfg_scale(1.7),
         // Predictor and corrected state share t but must have different stems.
-        SampleConfig::new(OdeSolver::Heun, 3).with_schedule(TimeSchedule::Shifted(2.5)).with_cfg_scale(2.0).with_cfg_rescale(0.45),
+        SampleConfig::new(OdeSolver::Heun, 3)
+            .with_schedule(TimeSchedule::Shifted(2.5))
+            .with_cfg_scale(2.0)
+            .with_cfg_rescale(0.45),
     ] {
         let cfg = cfg.with_context_noise_level(0.17);
         let sample = |m: &dyn WorldModel, cfg: &SampleConfig| {
@@ -37,7 +40,10 @@ fn check(model: impl WorldModel, action: Tensor) {
         };
         let (expected, got) = (sample(&reference, &cfg), sample(&reference.0, &cfg));
         if cfg.uses_cfg() {
-            assert_ne!(bits(&sample(&reference, &cfg.with_cfg_scale(1.0)).raw_frame), bits(&expected.raw_frame));
+            assert_ne!(
+                bits(&sample(&reference, &cfg.with_cfg_scale(1.0)).raw_frame),
+                bits(&expected.raw_frame)
+            );
         }
         for (label, a, b) in [
             ("raw", got.raw_frame, expected.raw_frame),
@@ -54,7 +60,11 @@ fn check(model: impl WorldModel, action: Tensor) {
 
 #[test]
 fn unet_discrete_history_and_memory_match_full_forwards() {
-    let model = FlowWorldModel::new(tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true), &mut Rng::seed(31)).unwrap();
+    let model = FlowWorldModel::new(
+        tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true),
+        &mut Rng::seed(31),
+    )
+    .unwrap();
     check(model, t_u32(&[0, 3, 2, 1], [2, 2]));
 }
 
@@ -62,10 +72,19 @@ fn unet_discrete_history_and_memory_match_full_forwards() {
 fn dit_continuous_history_and_memory_match_full_forwards() {
     let mut cfg = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
     cfg.base.action = WorldActionConfig::Continuous { dim: 2 };
-    check(DiTWorldModel::new(cfg, &mut Rng::seed(43)).unwrap(), Tensor::randn([2, 2, 2], 0.0, 0.4, &mut Rng::seed(63)));
+    check(
+        DiTWorldModel::new(cfg, &mut Rng::seed(43)).unwrap(),
+        Tensor::randn([2, 2, 2], 0.0, 0.4, &mut Rng::seed(63)),
+    );
 }
 
-fn check_gpu_grid(mut model: impl WorldModel, dev: folo_core::Device, actions: [Tensor; 2], cfg: SampleConfig, dtype: DType) {
+fn check_gpu_grid(
+    mut model: impl WorldModel,
+    dev: folo_core::Device,
+    actions: [Tensor; 2],
+    cfg: SampleConfig,
+    dtype: DType,
+) {
     let _guard = no_grad();
     randomize_zero_init_layers(&model, 72, 0.02);
     model.to_dtype(dtype).unwrap();
@@ -74,13 +93,19 @@ fn check_gpu_grid(mut model: impl WorldModel, dev: folo_core::Device, actions: [
     let [w, h] = model.config().image_size.map(|n| n as usize);
     let mut rng = Rng::seed(481);
     let mut rand = |dims| Tensor::randn_on(dims, 0., 0.4, dtype, dev, &mut rng).unwrap();
-    let (ctx, z0, mem) = (rand([1, 6, h, w]), rand([1, 3, h, w]), rand(model.memory_shape(1, [h, w]).unwrap()));
+    let (ctx, z0, mem) =
+        (rand([1, 6, h, w]), rand([1, 3, h, w]), rand(model.memory_shape(1, [h, w]).unwrap()));
     let params = model.named_tensors();
     let list = |visit: &mut dyn FnMut(&Tensor)| params.iter().for_each(|nt| visit(&nt.tensor));
     let reference = FullForward(model);
     let sample = |m: &dyn WorldModel, xs: &[&Tensor]| {
         let out = sample_next_frame_from_noise_with_memory(m, xs[0], xs[1], xs[2], Some(xs[3]), &cfg)?;
-        Ok::<_, WorldError>(vec![out.raw_frame, out.reward.unwrap(), out.done_logits.unwrap(), out.memory.unwrap()])
+        Ok::<_, WorldError>(vec![
+            out.raw_frame,
+            out.reward.unwrap(),
+            out.done_logits.unwrap(),
+            out.memory.unwrap(),
+        ])
     };
     let plans = folo_gpu::ForwardPlans::new();
     let first = actions[0].to_device(dev).unwrap();
@@ -114,7 +139,10 @@ fn gpu_paired_unet_replays_changed_action_and_midpoint_rows() {
         model,
         dev,
         actions,
-        SampleConfig::new(OdeSolver::Midpoint, 2).with_schedule(TimeSchedule::Cosine).with_cfg_scale(1.8).with_context_noise_level(0.12),
+        SampleConfig::new(OdeSolver::Midpoint, 2)
+            .with_schedule(TimeSchedule::Cosine)
+            .with_cfg_scale(1.8)
+            .with_context_noise_level(0.12),
         DType::F32,
     );
 }
@@ -129,7 +157,10 @@ fn gpu_paired_dit_reuses_heun_rows_with_implicit_action_flags() {
         DiTWorldModel::new(cfg, &mut Rng::seed(24)).unwrap(),
         dev,
         std::array::from_fn(|_| Tensor::randn([1, 2, 2], 0., 0.4, &mut rng)),
-        SampleConfig::new(OdeSolver::Heun, 3).with_schedule(TimeSchedule::Shifted(1.7)).with_cfg_scale(1.5).with_cfg_rescale(0.4),
+        SampleConfig::new(OdeSolver::Heun, 3)
+            .with_schedule(TimeSchedule::Shifted(1.7))
+            .with_cfg_scale(1.5)
+            .with_cfg_rescale(0.4),
         DType::F32,
     );
 }
@@ -139,7 +170,10 @@ fn gpu_opposite_unet_replays_both_stems_and_heads() {
     let Some(dev) = gpu() else { return };
     let model = FlowWorldModel::new(nano_unet_gpu_cfg(), &mut Rng::seed(39)).unwrap();
     let actions = [[0u32, 3], [1, 2]].map(|a| t_u32(&a, [1, 2]));
-    let cfg = SampleConfig::new(OdeSolver::Midpoint, 2).with_antithetic_mean(true).with_context_noise_level(0.12).with_schedule(TimeSchedule::Shifted(1.7));
+    let cfg = SampleConfig::new(OdeSolver::Midpoint, 2)
+        .with_antithetic_mean(true)
+        .with_context_noise_level(0.12)
+        .with_schedule(TimeSchedule::Shifted(1.7));
     check_gpu_grid(model, dev, actions, cfg, DType::F32);
 }
 
@@ -151,8 +185,11 @@ fn gpu_opposite_dit_averages_recurrent_predictions_with_changing_actions() {
     let mut rng = Rng::seed(38);
     for &dtype in gpu_dtypes(dev) {
         let model = DiTWorldModel::new(spec.clone(), &mut rng).unwrap();
-        let actions = std::array::from_fn(|_| Tensor::randn([1, 2, 2], 0., 0.4, &mut rng).to_dtype(dtype).unwrap());
-        let cfg = SampleConfig::new(OdeSolver::Heun, 3).with_schedule(TimeSchedule::Cosine).with_antithetic_mean(true);
+        let actions =
+            std::array::from_fn(|_| Tensor::randn([1, 2, 2], 0., 0.4, &mut rng).to_dtype(dtype).unwrap());
+        let cfg = SampleConfig::new(OdeSolver::Heun, 3)
+            .with_schedule(TimeSchedule::Cosine)
+            .with_antithetic_mean(true);
         check_gpu_grid(model, dev, actions, cfg, dtype);
     }
 }
@@ -160,8 +197,14 @@ fn gpu_opposite_dit_averages_recurrent_predictions_with_changing_actions() {
 #[test]
 fn latent_wrappers_select_their_single_native_backbone() -> folo_world::Result<()> {
     let mut rng = Rng::seed(120);
-    let unet = LatentFlowWorldModel::new(FlowWorldModel::new(tiny_cfg(32, 2, 3).with_latent_channels(4), &mut rng)?, tiny_vae(4, 4, 9))?;
-    let dit = LatentDiTWorldModel::new(DiTWorldModel::new(tiny_dit_cfg(32, 2, 3).with_patch_size(2).with_latent_channels(4), &mut rng)?, tiny_vae(4, 4, 9))?;
+    let unet = LatentFlowWorldModel::new(
+        FlowWorldModel::new(tiny_cfg(32, 2, 3).with_latent_channels(4), &mut rng)?,
+        tiny_vae(4, 4, 9),
+    )?;
+    let dit = LatentDiTWorldModel::new(
+        DiTWorldModel::new(tiny_dit_cfg(32, 2, 3).with_patch_size(2).with_latent_channels(4), &mut rng)?,
+        tiny_vae(4, 4, 9),
+    )?;
     assert!(matches!(unet.native_sampler(), Some(NativeSampler::Unet(_))));
     assert!(matches!(dit.native_sampler(), Some(NativeSampler::Dit(_))));
     Ok(())
@@ -177,8 +220,17 @@ fn custom_router_can_use_a_different_backbone_for_the_null_branch() -> folo_worl
         }
     }
     impl WorldModel for Router {
-        fn config(&self) -> &WorldModelConfig { self.0.config() }
-        fn predict_velocity(&self, x: &Tensor, ctx: &Tensor, t: &Tensor, tau: &Tensor, a: &Tensor) -> folo_world::Result<VelocityOutput> {
+        fn config(&self) -> &WorldModelConfig {
+            self.0.config()
+        }
+        fn predict_velocity(
+            &self,
+            x: &Tensor,
+            ctx: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            a: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
             (if a.to_vec::<u32>()?[0] == 5 { &self.1 } else { &self.0 }).predict_velocity(x, ctx, t, tau, a)
         }
     }
@@ -189,7 +241,8 @@ fn custom_router_can_use_a_different_backbone_for_the_null_branch() -> folo_worl
     randomize_zero_init_layers(&router.1, 24, 0.04);
     assert!(router.native_sampler().is_none());
     let (action, null) = (t_u32(&[2], [1]), t_u32(&[5], [1]));
-    let (ctx, z0) = (Tensor::randn([1, 6, 8, 8], 0., 0.35, &mut rng), Tensor::randn([1, 3, 8, 8], 0., 1., &mut rng));
+    let (ctx, z0) =
+        (Tensor::randn([1, 6, 8, 8], 0., 0.35, &mut rng), Tensor::randn([1, 3, 8, 8], 0., 1., &mut rng));
     let config = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.7).with_context_noise_level(0.2);
     let sample = sample_next_frame_from_noise_with_memory(&router, &ctx, &action, &z0, None, &config)?;
     let (tau, mut x) = (t_f32(&[0.2], [1]), z0);
@@ -211,7 +264,11 @@ fn differentiable_solve_matches_factored_finite_differences() {
     let mut rng = Rng::seed(75);
     let model = DiTWorldModel::new(config, &mut rng).unwrap();
     randomize_zero_init_layers(&model, 49, 0.025);
-    let (ctx, act, z0) = (Tensor::randn([1, 6, 8, 8], 0.0, 0.35, &mut rng), t_f32(&[0.6, -0.2], [1, 2, 1]), Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut rng));
+    let (ctx, act, z0) = (
+        Tensor::randn([1, 6, 8, 8], 0.0, 0.35, &mut rng),
+        t_f32(&[0.6, -0.2], [1, 2, 1]),
+        Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut rng),
+    );
     let cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5).with_context_noise_level(0.2);
     grad_check_with(
         |xs| Ok(sample_next_frame_from_noise(&model, &xs[0], &xs[1], &xs[2], &cfg).unwrap().raw_frame),

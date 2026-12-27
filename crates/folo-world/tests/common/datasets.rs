@@ -9,7 +9,7 @@ use folo_data::world::{
 };
 use folo_data::{Image, Split};
 
-use super::builders::{continuous_space, discrete_space};
+use super::builders::continuous_space;
 
 /// Builds a synthetic RGB gradient pattern image of dimensions `(w, h)` salted by `salt`.
 pub fn synth_image(w: u32, h: u32, salt: u8) -> Image {
@@ -41,12 +41,7 @@ pub fn build_episode(
     InMemoryEpisode {
         id: id.into(),
         frames,
-        transitions: EpisodeTransitions {
-            actions_discrete,
-            actions_continuous: Vec::new(),
-            rewards,
-            dones,
-        },
+        transitions: EpisodeTransitions { actions_discrete, actions_continuous: Vec::new(), rewards, dones },
         meta_json: None,
     }
 }
@@ -60,7 +55,15 @@ pub fn build_dataset(
 ) -> InMemoryWorldDataset {
     let has_rewards = episodes.first().is_some_and(|e| e.transitions.rewards.is_some());
     let has_dones = episodes.first().is_some_and(|e| e.transitions.dones.is_some());
-    InMemoryWorldDataset { split, action_space, fps: 15.0, resolution: [size, size], has_rewards, has_dones, episodes }
+    InMemoryWorldDataset {
+        split,
+        action_space,
+        fps: 15.0,
+        resolution: [size, size],
+        has_rewards,
+        has_dones,
+        episodes,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,36 +228,4 @@ pub fn record_env_dataset(
 /// Shorthand for recording `arena` training episodes at `size x size`.
 pub fn arena_ds(episodes: usize, steps: usize, size: u32, seed: u64) -> Arc<InMemoryWorldDataset> {
     record_env_dataset("arena", size, episodes, steps, seed, Split::Train)
-}
-
-/// Builds a synthetic solid-color dataset with `num_episodes` episodes of `steps` transitions.
-pub fn make_solid_dataset(
-    size: u32,
-    num_episodes: usize,
-    steps: usize,
-    num_actions: usize,
-    split: Split,
-) -> Arc<InMemoryWorldDataset> {
-    build_synth_dataset(
-        size,
-        split,
-        15.0,
-        discrete_space(num_actions),
-        &vec![steps + 1; num_episodes],
-        "ep",
-        |ep, s| {
-            let v = ((ep * 37 + s * 29) % 256) as u8;
-            [v, v.wrapping_add(50), v.wrapping_add(100)]
-        },
-        |ep, steps| EpisodeTransitions {
-            actions_discrete: (0..steps).map(|s| ((ep + s) % num_actions) as u32).collect(),
-            actions_continuous: Vec::new(),
-            rewards: Some((0..steps).map(|s| if s + 1 == steps { 1.0 } else { 0.0 }).collect()),
-            dones: Some(
-                (0..steps)
-                    .map(|s| if s + 1 == steps { DoneFlag::Terminated } else { DoneFlag::Running })
-                    .collect(),
-            ),
-        },
-    )
 }
