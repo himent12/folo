@@ -269,7 +269,7 @@ export function openRoute(
   const hash = path.startsWith('#') ? path : `#${path}`;
   if (opts.syncHistory !== false) history.replaceState(history.state, '', hash);
   router.route = parse(hash);
-  if (router.route.name === 'playground' || router.route.name === 'label-video') stubWasmAssetChecks();
+  if (['playground', 'label-video', 'world'].includes(router.route.name)) stubWasmAssetChecks();
   return { ...mountView(code, { flush: opts.flush }), api };
 }
 

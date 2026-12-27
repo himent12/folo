@@ -7,6 +7,7 @@ vi.mock('$lib/inference/browser', async (importOriginal) => ({ ...(await importO
 import { hub } from '$lib/api/index';
 import { probeWasm } from '$lib/inference/browser';
 import Playground from '../Playground';
+import { openRoute, teardownRoute } from '../routeTestHarness.testing';
 import { cleanupPlayground, makeDeferred, makeLiveApi, mountPlaygroundView, until } from './testHelpers';
 
 const pg = () => <Playground />;
@@ -15,6 +16,17 @@ const saved = { api: hub.api, mode: hub.mode, features: hub.features };
 afterEach(() => { cleanupPlayground(); hub.api = saved.api; hub.mode = saved.mode; hub.features = saved.features; });
 
 describe('Playground same-origin wasm feature detection (#309)', () => {
+  it.each(['/world', '/datasets/label/video'])('scopes the optional probe to %s and releases it at teardown', async (path) => {
+    const original = globalThis.fetch;
+    openRoute(path, () => <div />);
+    expect(globalThis.fetch).not.toBe(original);
+    expect(await probeWasm()).toBeNull();
+    teardownRoute();
+    expect(globalThis.fetch).toBe(original);
+    openRoute('/datasets', () => <div />);
+    expect(globalThis.fetch).toBe(original);
+  });
+
   it('keeps optional checks offline and restores fetch after a later test stub', async () => {
     const original = globalThis.fetch;
     mountPlaygroundView(pg);
