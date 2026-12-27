@@ -149,6 +149,85 @@ def _pixels(norm: MemoryImageSource) -> bytes:
 
 
 class TestImageNormalization(unittest.TestCase):
+    def test_bgra_swaps_only_red_and_blue_and_skips_padding(self) -> None:
+        width, height = 17, 3
+        row = width * 4
+        pixels = bytes((i * 73 + 19) % 256 for i in range(row * height))
+        expected = bytes(pixels[i + c] for i in range(0, len(pixels), 4) for c in (2, 1, 0, 3))
+        for stride, extra in ((0, 0), (row, 5), (row + 7, 0), (row + 7, 7)):
+            gap = bytes(max(0, stride - row))
+            packed = gap.join(pixels[i : i + row] for i in range(0, len(pixels), row))
+            raw = bytearray(b"!" + packed + bytes(extra))
+            buf = memoryview(raw)[1:]
+            norm = normalize_source((buf, width, height, 4, stride), bgr=True)
+            assert isinstance(norm, MemoryImageSource)
+            self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (width, height, 4, 0))
+            self.assertEqual(ctypes.string_at(norm.ptr, norm.data_len), expected)
+            self.assertEqual(buf, packed + bytes(extra))
+            with self.assertRaises(FoloInvalidImageError):
+                normalize_source((packed[:-1], width, height, 4, stride), bgr=True)
+        with self.assertRaises(FoloInvalidImageError):
+            normalize_source((pixels + b"!", width, height, 4), bgr=True)
+
+        # Temporary memoryviews must be released even when a bytearray fails validation.
+        short_buf = bytearray(pixels[:-1])
+        try:
+            normalize_source((short_buf, width, height, 4), bgr=True)
+        except FoloInvalidImageError:
+            short_buf.append(0)
+        else:
+            self.fail("expected FoloInvalidImageError for short BGRA bytearray")
+
+    def test_bgra_array_buffers_and_fallbacks(self) -> None:
+        raw = bytearray(range(24))
+        shape = (2, 3, 4)
+        # A duck array without a buffer must still use its array-interface pointer.
+        # The buffer protocol can describe a flat byte stream while the array
+        # interface describes an image starting after a leading sentinel byte.
+        class FlatArray(bytearray):
+            pass
+
+        flat_storage = bytearray(b"\xff") + raw
+        flat = FlatArray(flat_storage)
+        flat_iface = dict(_FakeArray(flat_storage, shape).__array_interface__)
+        flat_iface["data"] = (flat_iface["data"][0] + 1, False)
+        flat.__array_interface__ = flat_iface
+        sources = [_FakeArray(raw, shape, "|u1"), flat]
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            pass
+        else:
+            packed = np.frombuffer(bytes(raw), dtype=np.uint8).reshape(shape)
+            sliced = np.frombuffer(b"!" + bytes(raw), dtype=np.uint8)[1:].reshape(shape)
+            padded = np.pad(packed, ((0, 0), (0, 1), (0, 0)))[:, :3, :]
+            sources.extend([packed, sliced, padded])
+
+            # Masked BGRA arrays must preserve fill_value consistently across packed and strided layouts.
+            mask = np.zeros(shape, dtype=bool)
+            mask[0, 0, 0] = True
+            packed_ma = np.ma.masked_array(packed.copy(), mask=mask, fill_value=99)
+            strided_ma = np.ma.masked_array(
+                np.pad(packed, ((0, 0), (0, 1), (0, 0))),
+                mask=np.pad(mask, ((0, 0), (0, 1), (0, 0))),
+                fill_value=99,
+            )[:, :3, :]
+            packed_ma_norm = normalize_source(packed_ma, bgr=True)
+            strided_ma_norm = normalize_source(strided_ma, bgr=True)
+            assert isinstance(packed_ma_norm, MemoryImageSource)
+            assert isinstance(strided_ma_norm, MemoryImageSource)
+            packed_ma_bytes = ctypes.string_at(packed_ma_norm.ptr, packed_ma_norm.data_len)
+            strided_ma_bytes = ctypes.string_at(strided_ma_norm.ptr, strided_ma_norm.data_len)
+            self.assertEqual(packed_ma_bytes, strided_ma_bytes)
+            self.assertEqual(list(packed_ma_bytes[:4]), [2, 1, 99, 3])
+        expected = bytes(raw[i + c] for i in range(0, len(raw), 4) for c in (2, 1, 0, 3))
+        for source in sources:
+            norm = normalize_source(source, bgr=True)
+            assert isinstance(norm, MemoryImageSource)
+            self.assertEqual(ctypes.string_at(norm.ptr, norm.data_len), expected)
+        # Fallback path must release the temporary memoryview before returning.
+        flat.append(0)
+
     def test_file_raw_tuple_duck_array_and_duck_pil(self) -> None:
         src_path = normalize_source("photo.jpg")
         self.assertIsInstance(src_path, FileImageSource)
