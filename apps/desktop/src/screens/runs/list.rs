@@ -378,13 +378,7 @@ impl FoloApp {
             } else if total == 0 {
                 if let Some(err) = ds_err.as_ref() {
                     d.child(
-                        empty_state(
-                            &t,
-                            "icons/circle-alert.svg",
-                            "Datasets didn't load",
-                            &format!("{} · retry datasets to start a run.", err.message),
-                            Tone::Danger,
-                        )
+                        toned_empty_state(&t, "icons/circle-alert.svg", "Datasets didn't load", &format!("{} · retry datasets to start a run.", err.message), Tone::Danger)
                         .children(empty_retry),
                     )
                 } else {
@@ -393,14 +387,14 @@ impl FoloApp {
                         _ => "Start one with New run: pick a dataset, an architecture and how long to train.",
                     };
                     d.child(
-                        empty_state(&t, "icons/activity.svg", "No runs yet", body, Tone::Neutral)
+                        empty_state(&t, "icons/activity.svg", "No runs yet", body)
                             .child_some(empty_retry_ds_stop.clone(), |fh| div().track_focus(&fh))
                             .children(first.take()),
                     )
                 }
             } else if rows.is_empty() {
                 d.child(
-                    empty_state(&t, "icons/activity.svg", "No runs here", "Runs matching this filter will show up here.", Tone::Neutral)
+                    empty_state(&t, "icons/activity.svg", "No runs here", "Runs matching this filter will show up here.")
                         .children(show_all),
                 )
             } else {

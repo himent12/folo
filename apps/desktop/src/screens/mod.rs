@@ -217,7 +217,7 @@ impl FoloApp {
         };
         panel(&t)
             .child(
-                empty_state(&t, "icons/plug.svg", title.unwrap_or(&e.message), &hint, Tone::Danger)
+                toned_empty_state(&t, "icons/plug.svg", title.unwrap_or(&e.message), &hint, Tone::Danger)
                     .py(px(48.))
                     .child(
                         div()

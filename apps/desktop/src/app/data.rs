@@ -399,10 +399,10 @@ impl FoloApp {
         let name = self.store.run(id).map_or(id.to_string(), |r| r.name.clone());
         match status {
             RunStatus::Completed => {
-                self.toast(
+                self.toast_detail(
                     Tone::Success,
                     format!("{name} finished"),
-                    Some("Best weights saved to Models.".into()),
+                    "Best weights saved to Models.",
                     cx,
                 );
                 if self.store.models.ready().is_some() {

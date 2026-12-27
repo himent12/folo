@@ -46,7 +46,6 @@ impl FoloApp {
                 "icons/box.svg",
                 "No base models available",
                 "Train a detector or world model first, or register a `.folo` checkpoint via the API.",
-                Tone::Neutral,
             )
             .into_any_element(),
             Load::Ready(models) => {
@@ -283,13 +282,7 @@ impl FoloApp {
         let body: AnyElement = match &self.rl.envs {
             Load::Idle | Load::Loading => loading_rows(t, "rl-envs-load", 3).into_any_element(),
             Load::Failed(e) => self.error_panel(e, "rl-envs-retry", window, cx),
-            Load::Ready(envs) if envs.is_empty() => empty_state(
-                t,
-                "icons/sparkles.svg",
-                "No RL environments yet",
-                "Use the coding-agent generator above to synthesize procedural environments for your base model.",
-                Tone::Neutral,
-            )
+            Load::Ready(envs) if envs.is_empty() => empty_state(t, "icons/sparkles.svg", "No RL environments yet", "Use the coding-agent generator above to synthesize procedural environments for your base model.")
             .into_any_element(),
             Load::Ready(envs) => {
                 let rows: Vec<AnyElement> = envs

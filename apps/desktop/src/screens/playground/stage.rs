@@ -261,13 +261,13 @@ impl FoloApp {
                 )
             };
             return stage_frame(&t)
-                .child(center_box().flex_1().min_h_0().bg(t.bg_panel).child(empty_state(
-                    &t,
-                    icon_path,
-                    title,
-                    subtitle,
-                    Tone::Neutral,
-                )))
+                .child(
+                    center_box()
+                        .flex_1()
+                        .min_h_0()
+                        .bg(t.bg_panel)
+                        .child(empty_state(&t, icon_path, title, subtitle)),
+                )
                 .children(err_banner)
                 .child(batch_strip)
                 .into_any_element();

@@ -189,12 +189,7 @@ impl FoloApp {
                     app.toast(Tone::Success, "Diagnostics copied", None, cx);
                 } else {
                     app.store.diagnostics_copy_status = Some("Could not confirm the copy");
-                    app.toast(
-                        Tone::Neutral,
-                        "Could not confirm the copy",
-                        Some("Try copying again.".into()),
-                        cx,
-                    );
+                    app.toast_detail(Tone::Neutral, "Could not confirm the copy", "Try copying again.", cx);
                 }
             })
             .accessible("Copy diagnostics", AccessibleRole::StatusButton { value: copy_status.into() });

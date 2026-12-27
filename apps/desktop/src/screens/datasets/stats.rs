@@ -30,7 +30,6 @@ impl FoloApp {
                 "icons/chart-line.svg",
                 "No statistics",
                 "This dataset has not been scanned yet.",
-                Tone::Neutral,
                 None,
             );
         };

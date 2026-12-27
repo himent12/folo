@@ -47,7 +47,6 @@ impl FoloApp {
                     "icons/cloud.svg",
                     "No cloud connected",
                     "Connect RunPod, Google Colab, Google Cloud, or another FOLO server of yours.",
-                    Tone::Neutral,
                 )
                 .py(px(28.))
                 .children(connect.take())

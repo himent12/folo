@@ -31,7 +31,6 @@ impl FoloApp {
                 "icons/zap.svg",
                 "No saved RL policies yet",
                 "Complete an RL training run in Studio to save a trained policy checkpoint.",
-                Tone::Neutral,
                 None,
             ),
             Load::Ready(policies) => {

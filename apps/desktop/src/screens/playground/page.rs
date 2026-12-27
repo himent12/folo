@@ -175,7 +175,7 @@ impl FoloApp {
                 };
                 self.copy_toast(json, Tone::Success, title, Some(summary.into()), cx);
             }
-            Err(e) => self.toast(Tone::Danger, "JSON export failed", Some(e.to_string().into()), cx),
+            Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx),
         }
     }
 

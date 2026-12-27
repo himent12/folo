@@ -396,7 +396,13 @@ pub fn skeleton(t: &Theme, id: impl Into<SharedString>) -> AnyElement {
     )
 }
 
-pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str, tone: Tone) -> Div {
+/// A neutral placeholder for a screen that has no content yet.
+pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str) -> Div {
+    toned_empty_state(t, icon_path, title, body, Tone::Neutral)
+}
+
+/// A placeholder whose icon reflects a warning, an error or another status.
+pub fn toned_empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str, tone: Tone) -> Div {
     let (bg, _, dotc) = tone.colors(t);
     let (icon_bg, icon_fg) = if tone == Tone::Neutral { (t.bg_raised, t.text_secondary) } else { (bg, dotc) };
     div().col().items_center().justify_center().gap(px(12.)).py(px(40.)).px(px(24.)).pair(

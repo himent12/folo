@@ -779,7 +779,7 @@ impl FoloApp {
                 format!("All {} in this job have labels.", counted(all.len() as u64, "image", "images")),
             )
         };
-        self.toast(tone, title, Some(body.into()), cx);
+        self.toast_detail(tone, title, body, cx);
     }
 
     fn jump_to_label_image(
@@ -795,10 +795,10 @@ impl FoloApp {
         let target_file = self.label_image_by_id(job_id, &image_id).map(|im| im.file.clone());
         self.select_label_image(image_id, cx);
         if clear_filters && let Some(file) = target_file {
-            self.toast(
+            self.toast_detail(
                 Tone::Info,
                 "Switched filter to All",
-                Some(format!("Jumped to unlabeled image {file}.").into()),
+                format!("Jumped to unlabeled image {file}."),
                 cx,
             );
         }
@@ -819,18 +819,18 @@ impl FoloApp {
         let Some(all) = self.label.images.get(job_id).and_then(|l| l.ready()).cloned() else { return };
         let Some(cur_idx) = all.iter().position(|i| i.id == image_id) else { return };
         if cur_idx == 0 {
-            return self.toast(
+            return self.toast_detail(
                 Tone::Info,
                 "No previous frame",
-                Some("This is the first image in the job sequence.".into()),
+                "This is the first image in the job sequence.",
                 cx,
             );
         }
         let Some(prev) = previous_labeled_frame(&all, image_id) else {
-            return self.toast(
+            return self.toast_detail(
                 Tone::Info,
                 "No previous labeled boxes",
-                Some("No earlier labeled image in this sequence has boxes to copy.".into()),
+                "No earlier labeled image in this sequence has boxes to copy.",
                 cx,
             );
         };
@@ -854,7 +854,7 @@ impl FoloApp {
             } else {
                 ("Boxes already present", format!("All boxes from {} are already on this image.", prev.file))
             };
-            return self.toast(Tone::Info, title, Some(body.into()), cx);
+            return self.toast_detail(Tone::Info, title, body, cx);
         }
         let count = self.label.editor.add_boxes_atomic(added);
         if count > 0 {
@@ -864,10 +864,10 @@ impl FoloApp {
                 format!("From {}", prev.file)
             };
             self.select_draft_box(image_id, self.label.editor.draft.len() - 1, cx);
-            self.toast(
+            self.toast_detail(
                 Tone::Success,
                 format!("Copied {}", counted(count as u64, "box", "boxes")),
-                Some(detail.into()),
+                detail,
                 cx,
             );
         }

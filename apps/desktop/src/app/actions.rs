@@ -21,7 +21,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.server_mode == ServerMode::Mock {
-            self.toast(Tone::Info, title, Some(body.into()), cx);
+            self.toast_detail(Tone::Info, title, body, cx);
             return false;
         }
         true
@@ -67,10 +67,10 @@ impl FoloApp {
 
     pub fn close_synth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.synth.take().filter(|f| f.submitting) {
-            self.toast(
+            self.toast_detail(
                 Tone::Info,
                 format!("Generating {} in the background", f.sent_name),
-                Some("It's added to Datasets when it's ready.".into()),
+                "It's added to Datasets when it's ready.",
                 cx,
             );
         }
@@ -169,7 +169,7 @@ impl FoloApp {
                             "From its last finished epoch, with the optimizer state.",
                         )
                     };
-                    this.toast(Tone::Accent, title, Some(body.into()), cx);
+                    this.toast_detail(Tone::Accent, title, body, cx);
                 }
                 Err(e) => this.toast_api_err(e, cx),
             },
@@ -196,7 +196,7 @@ impl FoloApp {
                     } else {
                         &e.message
                     };
-                    this.toast(Tone::Danger, "Couldn't move the run", Some(msg.to_string().into()), cx);
+                    this.toast_detail(Tone::Danger, "Couldn't move the run", msg.to_string(), cx);
                 }
             },
         );
@@ -236,15 +236,15 @@ impl FoloApp {
                         } else {
                             format!("{name} is no longer registered. Files on disk were not touched.")
                         };
-                        this.toast(Tone::Info, "Dataset removed", Some(body.into()), cx);
+                        this.toast_detail(Tone::Info, "Dataset removed", body, cx);
                     }
                 },
                 Err(e) => {
                     let verb = if matches!(target, DeleteTarget::Run(_)) { "delete" } else { "remove" };
-                    this.toast(
+                    this.toast_detail(
                         Tone::Danger,
                         format!("Couldn't {verb} {name}"),
-                        Some(removal_refused(&e, files).into()),
+                        removal_refused(&e, files),
                         cx,
                     );
                 }
@@ -315,16 +315,14 @@ impl FoloApp {
             move |this, r, cx| match r {
                 Ok(()) => {
                     this.forget_run(&id, cx);
-                    this.toast(
+                    this.toast_detail(
                         Tone::Neutral,
                         format!("Removed {name} from the queue"),
-                        Some("It hadn't started, so nothing was lost.".into()),
+                        "It hadn't started, so nothing was lost.",
                         cx,
                     );
                 }
-                Err(e) => {
-                    this.toast(Tone::Danger, format!("Couldn't remove {name}"), Some(e.message.into()), cx)
-                }
+                Err(e) => this.toast_detail(Tone::Danger, format!("Couldn't remove {name}"), e.message, cx),
             },
         );
         cx.notify();
@@ -358,7 +356,7 @@ impl FoloApp {
                     {
                         r.status = prev;
                     }
-                    this.toast(Tone::Danger, "Could not stop the run", Some(e.message.into()), cx);
+                    this.toast_detail(Tone::Danger, "Could not stop the run", e.message, cx);
                 }
             },
         );
@@ -415,7 +413,7 @@ impl FoloApp {
                             cx,
                         );
                     }
-                    Err(e) => this.toast(Tone::Danger, "Export failed", Some(e.message.into()), cx),
+                    Err(e) => this.toast_detail(Tone::Danger, "Export failed", e.message, cx),
                 }
             },
         );
@@ -452,8 +450,7 @@ pub(super) fn picked_dialog<T>(
     match answer {
         Ok(Ok(value)) => value,
         Ok(Err(e)) => {
-            this.update(cx, |this, cx| this.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx))
-                .ok();
+            this.update(cx, |this, cx| this.toast_detail(Tone::Danger, err_title, e.to_string(), cx)).ok();
             None
         }
         Err(_) => None,

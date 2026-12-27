@@ -159,10 +159,10 @@ impl FoloApp {
 
     pub(crate) fn close_register(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.register.take().is_some_and(|f| f.submitting) {
-            self.toast(
+            self.toast_detail(
                 Tone::Info,
                 "Indexing in the background",
-                Some("The dataset will appear when it's ready.".into()),
+                "The dataset will appear when it's ready.",
                 cx,
             );
         }

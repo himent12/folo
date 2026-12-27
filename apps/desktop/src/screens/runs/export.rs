@@ -343,10 +343,10 @@ impl FoloApp {
         let r = self.store.run(run_id)?.clone();
         let epochs = self.ready_run_data(run_id).map(|d| d.metrics.epochs.clone()).unwrap_or_default();
         if epochs.is_empty() {
-            self.toast(
+            self.toast_detail(
                 Tone::Neutral,
                 "Nothing to export yet",
-                Some("Wait for at least one evaluated epoch first.".into()),
+                "Wait for at least one evaluated epoch first.",
                 cx,
             );
             return None;
@@ -371,10 +371,10 @@ impl FoloApp {
         let classes = self.run_classes(&r);
         let rows = build_latest_per_class(&epochs, &classes);
         if rows.is_empty() {
-            self.toast(
+            self.toast_detail(
                 Tone::Neutral,
                 "No per-class metrics to export",
-                Some("Wait for an evaluated epoch with per-class AP metrics.".into()),
+                "Wait for an evaluated epoch with per-class AP metrics.",
                 cx,
             );
             return;
@@ -399,7 +399,7 @@ impl FoloApp {
                 counted(epochs.len() as u64, "epoch", "epochs"),
                 cx,
             ),
-            Err(e) => self.toast(Tone::Danger, "JSON export failed", Some(e.to_string().into()), cx),
+            Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx),
         }
     }
 
@@ -417,10 +417,10 @@ impl FoloApp {
     pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Context<Self>) {
         let Some(r) = self.store.run(run_id).cloned() else { return };
         let Some(bundle) = self.checkpoint_cli_for(&r) else {
-            self.toast(
+            self.toast_detail(
                 Tone::Neutral,
                 "No checkpoint saved yet",
-                Some("A checkpoint command is ready once the run saves weights.".into()),
+                "A checkpoint command is ready once the run saves weights.",
                 cx,
             );
             return;

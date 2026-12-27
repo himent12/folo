@@ -424,17 +424,12 @@ impl FoloApp {
             && self.store.models.ready().is_some_and(|m| !m.iter().any(|m| m.id == *id))
         {
             let title = if single { "The image was not opened" } else { "The batch was not opened" };
-            self.toast(
-                Tone::Neutral,
-                title,
-                Some(format!("Model {name} is no longer available.").into()),
-                cx,
-            );
+            self.toast_detail(Tone::Neutral, title, format!("Model {name} is no longer available."), cx);
             return false;
         }
         if let Some(why) = self.open_image_blocked() {
             let title = if single { "Can't open an image yet" } else { "Can't open images yet" };
-            self.toast(Tone::Neutral, title, Some(why.into()), cx);
+            self.toast_detail(Tone::Neutral, title, why, cx);
             return false;
         }
         true
@@ -473,7 +468,7 @@ impl FoloApp {
         on_paths: impl FnOnce(&mut Self, Vec<PathBuf>, OpenRequest, &mut Window, &mut Context<Self>) + 'static,
     ) {
         if let Some(why) = self.open_image_blocked() {
-            return self.toast(Tone::Neutral, blocked_title, Some(why.into()), cx);
+            return self.toast_detail(Tone::Neutral, blocked_title, why, cx);
         }
         let (req, handle, rx) = (self.open_request(), window.window_handle(), cx.prompt_for_paths(options));
         cx.spawn(async move |this, cx| {
@@ -538,9 +533,7 @@ impl FoloApp {
                         this.retry_failed_thumb(&thumb);
                         this.set_play_image(img, cx);
                     }
-                    Err(e) => {
-                        this.toast(Tone::Danger, "Could not open the image", Some(e.message.into()), cx)
-                    }
+                    Err(e) => this.toast_detail(Tone::Danger, "Could not open the image", e.message, cx),
                 }
             },
         );
@@ -740,7 +733,7 @@ impl FoloApp {
 
     pub(super) fn toast_deleted_model(&mut self, gone: Option<String>, body: String, cx: &mut Context<Self>) {
         if let Some(gone) = gone.filter(|_| self.play_image.is_some() || self.route == Route::Playground) {
-            self.toast(Tone::Neutral, format!("{gone} was deleted"), Some(body.into()), cx);
+            self.toast_detail(Tone::Neutral, format!("{gone} was deleted"), body, cx);
         }
     }
 

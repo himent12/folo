@@ -21,7 +21,7 @@ impl FoloApp {
                 self.kit(window, cx)
                     .pri("ov-ds-retry", "Retry", "icons/refresh-cw.svg", |this, _, cx| this.retry_all(cx));
             let hint = e.hint.clone().unwrap_or_else(|| format!("Error code {}", e.code));
-            empty_state(&t, "icons/circle-alert.svg", &e.message, &hint, Tone::Danger).child(retry)
+            toned_empty_state(&t, "icons/circle-alert.svg", &e.message, &hint, Tone::Danger).child(retry)
         });
         panel(&t)
             .col()
@@ -35,7 +35,6 @@ impl FoloApp {
                         "icons/images.svg",
                         "No datasets registered",
                         "Datasets you add or generate show up here with a preview of their images.",
-                        Tone::Neutral,
                     ))
                 } else if cards.is_empty() {
                     d.child(row(16.).p(px(16.)).children(

@@ -93,7 +93,6 @@ impl FoloApp {
                     if has_ds || ds_failed { "icons/activity.svg" } else { "icons/images.svg" },
                     title,
                     body,
-                    Tone::Neutral,
                 )
                 .children(action),
             )

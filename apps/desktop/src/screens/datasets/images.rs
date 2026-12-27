@@ -300,7 +300,7 @@ impl FoloApp {
             panel(&t)
                 .flex_1()
                 .center()
-                .child(empty_state(&t, ic, title, body, Tone::Neutral).children(empty_reset))
+                .child(empty_state(&t, ic, title, body).children(empty_reset))
                 .into_any_element()
         } else {
             let cols = self.grid_cols();

@@ -680,15 +680,10 @@ impl Render for FoloApp {
         .on_drop(cx.listener(|this, paths: &folo_ui::ExternalPaths, w, cx| {
             this.play_drop_hover = false;
             if this.modal_open() {
-                return this.toast(
-                    Tone::Info,
-                    "Close the dialog first",
-                    Some("Then drop the image again.".into()),
-                    cx,
-                );
+                return this.toast_detail(Tone::Info, "Close the dialog first", "Then drop the image again.", cx);
             }
             if let Some(why) = this.open_image_blocked() {
-                return this.toast(Tone::Neutral, "Can't open an image yet", Some(why.into()), cx);
+                return this.toast_detail(Tone::Neutral, "Can't open an image yet", why, cx);
             }
             if !paths.paths().is_empty() {
                 let req = this.open_request();

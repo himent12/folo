@@ -320,7 +320,6 @@ impl FoloApp {
                     "icons/play.svg",
                     "No entries yet",
                     empty_leaderboard_copy(has_models, has_agents),
-                    Tone::Neutral,
                 ))
                 .into_any_element(),
             Load::Ready(list) => {

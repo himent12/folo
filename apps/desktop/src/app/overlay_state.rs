@@ -230,6 +230,17 @@ impl FoloApp {
         self.toast_with(tone, title, body, None, cx);
     }
 
+    /// Show a notification with a required detail line.
+    pub(crate) fn toast_detail(
+        &mut self,
+        tone: Tone,
+        title: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast(tone, title, Some(body.into()), cx);
+    }
+
     pub(crate) fn toast_api_err(&mut self, e: ApiError, cx: &mut Context<Self>) {
         self.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
     }

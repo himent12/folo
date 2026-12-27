@@ -134,7 +134,6 @@ impl FoloApp {
                 "icons/images.svg",
                 "No datasets yet",
                 "Point FOLO at a YOLO or COCO folder, or generate a synthetic shapes dataset to try training end to end.",
-                Tone::Neutral,
                 None,
             ),
             Some(l) => {
@@ -226,7 +225,6 @@ impl FoloApp {
                         "icons/list-filter.svg",
                         "No datasets match",
                         "Try another format or clear the search filter.",
-                        Tone::Neutral,
                         Some(clear),
                     )
                 } else {

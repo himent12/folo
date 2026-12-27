@@ -464,9 +464,7 @@ impl FoloApp {
                         f.submitting = false;
                         f.error = Some(e);
                     }
-                    None => {
-                        this.toast(Tone::Danger, "Couldn't create the benchmark", Some(e.message.into()), cx)
-                    }
+                    None => this.toast_detail(Tone::Danger, "Couldn't create the benchmark", e.message, cx),
                 },
             }
         });

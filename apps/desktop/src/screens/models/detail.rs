@@ -18,7 +18,7 @@ impl FoloApp {
             let header = page_header(&t, "Model", "", vec![]);
             let missing = |title: &str, msg: &str, tone: Tone, btn: AnyElement| {
                 panel(&t)
-                    .child(empty_state(&t, "icons/circle-alert.svg", title, msg, tone))
+                    .child(toned_empty_state(&t, "icons/circle-alert.svg", title, msg, tone))
                     .child(div().pb(px(24.)).flex().justify_center().child(btn))
                     .into_any_element()
             };
@@ -209,7 +209,6 @@ impl FoloApp {
                         "icons/chart-line.svg",
                         "Evaluation isn't available on this server",
                         "Its PR curves and confusion matrix need a server that evaluates models. `folo val` prints its metrics in a terminal.",
-                        Tone::Neutral,
                     ))
                     .into_any_element(),
             ],

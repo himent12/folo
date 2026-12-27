@@ -449,7 +449,7 @@ impl FoloApp {
                         cx,
                     );
                 }
-                Err(e) => this.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx),
+                Err(e) => this.toast_detail(Tone::Danger, err_title, e.to_string(), cx),
             })
             .ok();
         })
@@ -478,16 +478,16 @@ impl FoloApp {
                     cx,
                 );
             }
-            Err(e) => self.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx),
+            Err(e) => self.toast_detail(Tone::Danger, err_title, e.to_string(), cx),
         }
     }
 
     pub fn export_play_json(&mut self, cx: &mut Context<Self>) {
         let Some(built) = self.build_play_export_json() else {
-            return self.toast(
+            return self.toast_detail(
                 Tone::Neutral,
                 "Nothing to export yet",
-                Some("Wait for the current prediction to finish first.".into()),
+                "Wait for the current prediction to finish first.",
                 cx,
             );
         };
@@ -503,15 +503,10 @@ impl FoloApp {
             } else {
                 "Wait for the matching batch image to finish loading first."
             };
-            return self.toast(Tone::Neutral, "Nothing to export", Some(body.into()), cx);
+            return self.toast_detail(Tone::Neutral, "Nothing to export", body, cx);
         }
         let Some(img) = self.play_image.as_ref() else {
-            return self.toast(
-                Tone::Neutral,
-                "Nothing to export yet",
-                Some("Open an image first.".into()),
-                cx,
-            );
+            return self.toast_detail(Tone::Neutral, "Nothing to export yet", "Open an image first.", cx);
         };
         let (render_img, image_name, palette) =
             (img.image.clone(), img.name.to_string(), ExportPalette::from_theme(&theme(cx)));

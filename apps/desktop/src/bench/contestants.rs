@@ -95,17 +95,15 @@ impl FoloApp {
                     Ok(e) => {
                         let name = e.name.clone();
                         this.apply_entry(&b, e, since);
-                        this.toast(
+                        this.toast_detail(
                             Tone::Info,
                             format!("{name} started"),
-                            Some("It appears on the leaderboard as it runs.".into()),
+                            "It appears on the leaderboard as it runs.",
                             cx,
                         );
                         this.refresh_benches(cx);
                     }
-                    Err(e) => {
-                        this.toast(Tone::Danger, "Couldn't start the entry", Some(e.message.into()), cx)
-                    }
+                    Err(e) => this.toast_detail(Tone::Danger, "Couldn't start the entry", e.message, cx),
                 }
             },
         );
@@ -198,7 +196,7 @@ impl FoloApp {
                 this.bench.busy.remove(&i2);
                 match r {
                     Ok(item) => apply(this, &b, item, since),
-                    Err(e) => this.toast(Tone::Danger, err_title, Some(e.message.into()), cx),
+                    Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx),
                 }
             },
         );
@@ -358,9 +356,7 @@ impl FoloApp {
                             f.submitting = false;
                             f.error = Some(e);
                         }
-                        None => {
-                            this.toast(Tone::Danger, "Couldn't start the loop", Some(e.message.into()), cx)
-                        }
+                        None => this.toast_detail(Tone::Danger, "Couldn't start the loop", e.message, cx),
                     },
                 }
             },
@@ -429,7 +425,7 @@ impl FoloApp {
                         }
                         this.refresh_benches(cx);
                     }
-                    (Err(e), _) => this.toast(Tone::Danger, "Couldn't delete it", Some(e.message.into()), cx),
+                    (Err(e), _) => this.toast_detail(Tone::Danger, "Couldn't delete it", e.message, cx),
                 }
             },
         );

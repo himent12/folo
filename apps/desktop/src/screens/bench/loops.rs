@@ -54,13 +54,7 @@ impl FoloApp {
                 return panel(&t)
                     .child(header)
                     .children(retry_anchor)
-                    .child(empty_state(
-                        &t,
-                        "icons/repeat.svg",
-                        "No loops yet",
-                        "A loop asks whether a model's own labels can train a better one: it labels a pool of images, a student trains on those labels alone, and this benchmark grades the student.",
-                        Tone::Neutral,
-                    ))
+                    .child(empty_state(&t, "icons/repeat.svg", "No loops yet", "A loop asks whether a model's own labels can train a better one: it labels a pool of images, a student trains on those labels alone, and this benchmark grades the student."))
                     .into_any_element();
             }
             Load::Ready(l) => l.clone(),

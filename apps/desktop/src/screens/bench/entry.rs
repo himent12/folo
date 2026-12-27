@@ -113,7 +113,7 @@ impl FoloApp {
             return self.page_frame(
                 &t,
                 header,
-                empty_panel(&t, "icons/clock.svg", e.status.label(), &msg, tone, None),
+                toned_empty_panel(&t, "icons/clock.svg", e.status.label(), &msg, tone, None),
                 cx,
             );
         }

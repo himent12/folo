@@ -133,7 +133,7 @@ impl FoloApp {
             .hint
             .as_deref()
             .unwrap_or("Put the folder back (or fix it) and retry, or remove the dataset from FOLO.");
-        empty_panel(
+        toned_empty_panel(
             &t,
             "icons/circle-alert.svg",
             label,
@@ -258,7 +258,6 @@ impl FoloApp {
                         "icons/circle-alert.svg",
                         "Dataset not found",
                         "It may have been removed.",
-                        Tone::Neutral,
                         Some(all),
                     )
                 } else if let Some(label) = crate::screens::dataset_problem(&e) {

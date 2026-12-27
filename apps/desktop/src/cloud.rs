@@ -501,9 +501,7 @@ impl FoloApp {
                         }
                         this.cloud.offers.remove(&key);
                     }
-                    Err(e) => {
-                        this.toast(Tone::Danger, "Couldn't check the connection", Some(e.message.into()), cx)
-                    }
+                    Err(e) => this.toast_detail(Tone::Danger, "Couldn't check the connection", e.message, cx),
                 }
             },
         );

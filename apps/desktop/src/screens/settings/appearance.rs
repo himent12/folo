@@ -126,7 +126,7 @@ impl FoloApp {
         let open_folder =
             ui.sec("set-themes-open", "Open folder", "icons/folder-open.svg", move |this, _, cx| {
                 if let Err(e) = std::fs::create_dir_all(&folder) {
-                    this.toast(Tone::Danger, "Could not open themes folder", Some(e.to_string().into()), cx);
+                    this.toast_detail(Tone::Danger, "Could not open themes folder", e.to_string(), cx);
                     return;
                 }
                 cx.reveal_path(&folder);

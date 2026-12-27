@@ -39,13 +39,7 @@ impl FoloApp {
             Load::Ready(list) if list.datasets.is_empty() => panel_col(t)
                 .pair(
                     hdr(),
-                    empty_state(
-                        t,
-                        "icons/database.svg",
-                        "No world datasets yet",
-                        "Generate a synthetic episode dataset from Arena, Breakout, or Drive to start training.",
-                        Tone::Neutral,
-                    ),
+                    empty_state(t, "icons/database.svg", "No world datasets yet", "Generate a synthetic episode dataset from Arena, Breakout, or Drive to start training."),
                 )
                 .into_any_element(),
             Load::Ready(list) => {
