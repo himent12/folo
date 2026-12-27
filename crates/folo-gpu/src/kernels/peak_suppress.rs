@@ -11,8 +11,8 @@
 
 use super::detect::common_prelude;
 use super::{
-    WGSL_ISNAN1, check_buf, check_bufs, check_dtypes, check_storage_slots, check_u32_span, emit_binds, prod,
-    push_uz, scalar_io, spec_f16_flags, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_ISNAN1, check_buf, check_dtypes, check_storage_slots, emit_binds, prod, push_uz, scalar_io,
+    spec_f16_flags, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -327,21 +327,18 @@ pub fn peak_suppress_forward(
     const OP: &str = "peak_suppress";
     check_storage_slots(ctx, 4, OP)?;
     let (total, gate_n) = validate_cfg(ctx, cfg, OP)?;
-    check_bufs(
-        &[
-            (cls, total, cfg.cls_dtype),
-            (alpha, cfg.c, cfg.alpha_dtype),
-            (gate, gate_n, cfg.gate_dtype),
-            (out, total, cfg.cls_dtype),
-        ],
-        OP,
-    )?;
+    check_buf(cls, total, cfg.cls_dtype, "peak_suppress cls")?;
+    check_buf(alpha, cfg.c, cfg.alpha_dtype, "peak_suppress alpha")?;
+    check_buf(gate, gate_n, cfg.gate_dtype, "peak_suppress gate")?;
+    check_buf(out, total, cfg.cls_dtype, "peak_suppress out")?;
     if total == 0 {
         return Ok(());
     }
     let (tiles_x, tiles_y) = (cfg.w.div_ceil(16), cfg.h.div_ceil(16));
     let total_tiles = prod(&[cfg.b, cfg.c, tiles_y, tiles_x])?;
-    check_u32_span(total_tiles, OP)?;
+    if total_tiles > u32::MAX as usize {
+        return Err(GpuError::Limit(format!("{OP}: tile count exceeds u32")));
+    }
     let k = ctx.kernel(&PEAK_SUPPRESS_FWD, ps_spec(cfg, None))?;
     let p = tile_params(total_tiles, cfg, tiles_x, tiles_y)?;
     ctx.dispatch(&k, &[cls, alpha, gate, out], &p, ctx.grid_1d(total_tiles as u64, 1)?)
@@ -363,23 +360,18 @@ pub fn peak_suppress_backward(
     const OP: &str = "peak_suppress_backward";
     check_dtype(ctx, grad_dtype, OP)?;
     let (total, gate_n) = validate_cfg(ctx, cfg, OP)?;
-    check_bufs(
-        &[
-            (cls, total, cfg.cls_dtype),
-            (alpha, cfg.c, cfg.alpha_dtype),
-            (gate, gate_n, cfg.gate_dtype),
-            (grad, total, grad_dtype),
-        ],
-        OP,
-    )?;
-    for (buf, n, dt) in [
-        (out.d_cls, total, cfg.cls_dtype),
-        (out.d_alpha, cfg.c, DType::F32),
-        (out.d_gate, gate_n, cfg.gate_dtype),
-    ] {
-        if let Some(b) = buf {
-            check_buf(b, n, dt, OP)?;
-        }
+    check_buf(cls, total, cfg.cls_dtype, "peak_suppress_bwd cls")?;
+    check_buf(alpha, cfg.c, cfg.alpha_dtype, "peak_suppress_bwd alpha")?;
+    check_buf(gate, gate_n, cfg.gate_dtype, "peak_suppress_bwd gate")?;
+    check_buf(grad, total, grad_dtype, "peak_suppress_bwd grad")?;
+    if let Some(dc) = out.d_cls {
+        check_buf(dc, total, cfg.cls_dtype, "peak_suppress_bwd d_cls")?;
+    }
+    if let Some(da) = out.d_alpha {
+        check_buf(da, cfg.c, DType::F32, "peak_suppress_bwd d_alpha")?;
+    }
+    if let Some(dg) = out.d_gate {
+        check_buf(dg, gate_n, cfg.gate_dtype, "peak_suppress_bwd d_gate")?;
     }
     let need_any = out.d_cls.is_some() || out.d_alpha.is_some() || out.d_gate.is_some();
     if !need_any {
@@ -404,7 +396,9 @@ pub fn peak_suppress_backward(
     let (tiles_x, tiles_y) = (cfg.w.div_ceil(16), cfg.h.div_ceil(16));
     let tiles_per_c = prod(&[cfg.b, tiles_y, tiles_x])?;
     let total_tiles = prod(&[cfg.c, tiles_per_c])?;
-    check_u32_span(total_tiles, OP)?;
+    if total_tiles > u32::MAX as usize {
+        return Err(GpuError::Limit(format!("{OP}: tile count exceeds u32")));
+    }
     let base_spec = ps_spec(cfg, Some(grad_dtype));
     let sg = use_subgroups(ctx);
 

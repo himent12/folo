@@ -14,16 +14,15 @@
 use std::fmt::Write as _;
 
 use super::fdr_mhc::{
-    check_storage_buf_fit, check_storage_bufs_fit, emit_fdr_summary_body, fdr_summary_dims,
-    fdr_summary_params,
+    check_storage_buf_fit, check_u32_len, emit_fdr_summary_body, fdr_summary_dims, fdr_summary_params,
 };
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::detect::{MAX_REG_MAX, common_prelude};
 use crate::kernels::{
-    WGSL_MAIN_1D, check_dtypes, check_storage_slots, check_u32_span, emit_binds, prod, push_uz, scalar_io,
-    spec_f16_flags, typed_io, use_subgroups, wg256_entry, wg256_reduce_sums,
+    WGSL_MAIN_1D, check_dtypes, check_storage_slots, emit_binds, prod, push_uz, scalar_io, spec_f16_flags,
+    typed_io, use_subgroups, wg256_entry, wg256_reduce_sums,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -172,19 +171,13 @@ pub fn fdr_summary_bwd(
     check_storage_slots(ctx, 3, OP)?;
     check_dtypes(ctx, &[box_dtype, grad_dtype], OP)?;
     let (hw, pixels, in_elems, out_elems) = fdr_summary_dims([b, reg_max, h, w], OP)?;
-    check_storage_bufs_fit(
-        ctx,
-        &[
-            (box_logits, in_elems, box_dtype, false),
-            (grad_out, out_elems, grad_dtype, false),
-            (d_box, in_elems, box_dtype, false),
-        ],
-        OP,
-    )?;
+    check_storage_buf_fit(ctx, box_logits, in_elems, box_dtype, false, "fdr_summary_bwd box_logits")?;
+    check_storage_buf_fit(ctx, grad_out, out_elems, grad_dtype, false, "fdr_summary_bwd grad_out")?;
+    check_storage_buf_fit(ctx, d_box, in_elems, box_dtype, false, "fdr_summary_bwd d_box")?;
     if pixels == 0 {
         return Ok(());
     }
-    check_u32_span(in_elems.max(out_elems), OP)?;
+    check_u32_len(in_elems.max(out_elems), OP)?;
 
     let spec = spec_f16_flags(
         Spec::new(),
@@ -347,20 +340,14 @@ pub fn fdr_film_silu_fwd(
     check_dtypes(ctx, &[h_dt, g_dt, b_dt], OP)?;
     let hw = prod(&[hh, ww])?;
     let total = prod(&[b, c, hw])?;
-    check_storage_bufs_fit(
-        ctx,
-        &[
-            (h, total, h_dt, false),
-            (step_gamma, c, g_dt, false),
-            (bias, c, b_dt, false),
-            (y, total, h_dt, false),
-        ],
-        OP,
-    )?;
+    check_storage_buf_fit(ctx, h, total, h_dt, false, "fdr_film_silu_fwd h")?;
+    check_storage_buf_fit(ctx, step_gamma, c, g_dt, false, "fdr_film_silu_fwd step_gamma")?;
+    check_storage_buf_fit(ctx, bias, c, b_dt, false, "fdr_film_silu_fwd bias")?;
+    check_storage_buf_fit(ctx, y, total, h_dt, false, "fdr_film_silu_fwd y")?;
     if total == 0 {
         return Ok(());
     }
-    check_u32_span(total, OP)?;
+    check_u32_len(total, OP)?;
 
     let vec4 = hw.is_multiple_of(4);
     let plane_u = if vec4 { hw / 4 } else { hw };
@@ -396,25 +383,23 @@ pub fn fdr_film_silu_bwd(
     check_dtypes(ctx, &[h_dt, dy_dt, g_dt, b_dt], OP)?;
     let hw = prod(&[hh, ww])?;
     let total = prod(&[b, c, hw])?;
-    check_storage_bufs_fit(
-        ctx,
-        &[
-            (h, total, h_dt, false),
-            (dy, total, dy_dt, false),
-            (step_gamma, c, g_dt, false),
-            (bias, c, b_dt, false),
-        ],
-        OP,
-    )?;
-    for (opt, elems, dt) in [(dh, total, h_dt), (dg, c, g_dt), (db, c, b_dt)] {
+    check_storage_buf_fit(ctx, h, total, h_dt, false, "fdr_film_silu_bwd h")?;
+    check_storage_buf_fit(ctx, dy, total, dy_dt, false, "fdr_film_silu_bwd dy")?;
+    check_storage_buf_fit(ctx, step_gamma, c, g_dt, false, "fdr_film_silu_bwd step_gamma")?;
+    check_storage_buf_fit(ctx, bias, c, b_dt, false, "fdr_film_silu_bwd bias")?;
+    for (opt, elems, dt, label) in [
+        (dh, total, h_dt, "fdr_film_silu_bwd dh"),
+        (dg, c, g_dt, "fdr_film_silu_bwd dg"),
+        (db, c, b_dt, "fdr_film_silu_bwd db"),
+    ] {
         if let Some(buf) = opt {
-            check_storage_buf_fit(ctx, buf, elems, dt, false, OP)?;
+            check_storage_buf_fit(ctx, buf, elems, dt, false, label)?;
         }
     }
     if (!need_dh && !need_param) || c == 0 {
         return Ok(());
     }
-    check_u32_span(total.max(c), OP)?;
+    check_u32_len(total.max(c), OP)?;
 
     let (h_f16, dy_f16, g_f16, b_f16) =
         (h_dt == DType::F16, dy_dt == DType::F16, g_dt == DType::F16, b_dt == DType::F16);
@@ -468,7 +453,7 @@ pub fn fdr_film_silu_bwd(
     let n_tiles = film_bwd_tiles(m_units);
     let chunk = m_units.div_ceil(n_tiles);
     let total_wgs = prod(&[c, n_tiles])?;
-    check_u32_span(total_wgs, OP)?;
+    check_u32_len(total_wgs, OP)?;
     let part_bytes = (total_wgs as u64)
         .checked_mul(8)
         .ok_or_else(|| GpuError::Limit(format!("{OP}: partials buffer bytes overflow")))?;

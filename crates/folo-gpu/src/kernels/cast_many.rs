@@ -14,7 +14,6 @@ use std::sync::{Mutex, OnceLock};
 use crate::context::binds::FxMap;
 use crate::context::{GpuContext, buffer_id};
 use crate::error::{GpuError, Result, shape_err};
-use crate::kernels::WGSL_MAIN_1D;
 use crate::kernels::strided::{self, Elem};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
@@ -73,9 +72,13 @@ fn gen_cast_many(spec: &Spec) -> String {
             2 * t + 2,
         );
     }
-    let _ = writeln!(
-        s,
-        "{WGSL_MAIN_1D}  let w = wid.y * nwg.x + wid.x; if (w >= pu(32u)) {{ return; }} var j = 0u;"
+    s.push_str(
+        "@compute @workgroup_size(256)\n\
+         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+         \x20       @builtin(local_invocation_index) lid: u32) {\n\
+         \x20 let w = wid.y * nwg.x + wid.x;\n\
+         \x20 if (w >= pu(32u)) { return; }\n\
+         \x20 var j = 0u;\n",
     );
     for t in 1..j {
         let _ = writeln!(s, "  if (w >= pu({t}u)) {{ j = {t}u; }}");
@@ -107,8 +110,16 @@ fn gen_cast_many(spec: &Spec) -> String {
 }
 
 fn check_pair_bufs(it: &CastPair<'_>) -> Result<()> {
-    strided::check_buf_elems(it.src, it.n, Elem::F32, "cast_many_f32_to_f16 input")?;
-    strided::check_buf_elems(it.dst, it.n, Elem::F16, "cast_many_f32_to_f16 output")
+    for (buf, elem, label) in [(it.src, Elem::F32, "input"), (it.dst, Elem::F16, "output")] {
+        let need = elem.buffer_bytes(it.n)?;
+        if buf.size() < need {
+            return Err(shape_err(format!(
+                "cast_many_f32_to_f16 {label}: buffer of {} bytes is smaller than {need} bytes",
+                buf.size()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_no_dst_alias(items: &[CastPair<'_>]) -> Result<()> {

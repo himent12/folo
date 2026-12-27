@@ -484,7 +484,12 @@ pub(crate) fn check_storage_slots(ctx: &GpuContext, need: u32, op: &'static str)
 }
 
 /// Fails unless `buf` holds at least `elems` elements of `dtype`.
-pub(crate) fn check_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &str) -> Result<()> {
+pub(crate) fn check_buf(
+    buf: &wgpu::Buffer,
+    elems: usize,
+    dtype: DType,
+    what: impl std::fmt::Display,
+) -> Result<()> {
     let need = elems.checked_mul(dtype.size()).ok_or_else(|| overflow(&[elems, dtype.size()]))? as u64;
     if buf.size() < need {
         return Err(GpuError::Shape(format!(
@@ -498,21 +503,22 @@ pub(crate) fn check_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &s
 /// Fails unless `elems` fits in `u32` (required for 32-bit WGSL indexing).
 pub(crate) fn check_u32_span(elems: usize, op: &str) -> Result<()> {
     if elems > u32::MAX as usize {
-        return Err(GpuError::Limit(format!("{op}: tensor span {elems} exceeds u32")));
+        return Err(GpuError::Limit(format!("{op}: {elems} units exceed u32 indexing")));
     }
     Ok(())
 }
 
 /// Fails unless `buf`'s byte length is a multiple of 4 (WebGPU storage-binding rule) and holds at least `elems`
 /// elements of `dtype`.
-pub(crate) fn check_storage_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, op: &str) -> Result<()> {
+pub(crate) fn check_storage_buf(buf: &wgpu::Buffer, elems: usize, dtype: DType, what: &str) -> Result<()> {
+    check_buf(buf, elems, dtype, what)?;
     if !buf.size().is_multiple_of(4) {
         return Err(GpuError::Shape(format!(
-            "{op}: storage buffer size {} must be a multiple of 4 bytes",
+            "{what}: storage buffer size {} must be a multiple of 4 bytes",
             buf.size()
         )));
     }
-    check_buf(buf, elems, dtype, op)
+    Ok(())
 }
 
 /// Validates a 2-D row-strided storage buffer view `[rows, cols]` with element `(offset, row_stride)`.
@@ -537,7 +543,7 @@ pub(crate) fn check_strided_view(
             .checked_mul(row_stride)
             .and_then(|s| s.checked_add(cols))
             .and_then(|s| s.checked_add(offset))
-            .ok_or_else(|| GpuError::Limit(format!("{op}: strided buffer span overflows")))?;
+            .ok_or_else(|| GpuError::Limit(format!("{op}: strided view span overflows")))?;
         check_u32_span(span, op)?;
         check_buf(buf, span, dtype, op)?;
     }
@@ -545,6 +551,7 @@ pub(crate) fn check_strided_view(
 }
 
 /// Validates an optional per-row strided parameter buffer (`FiLM` / `AdaLN`) compatible with `x_dtype`.
+/// Pass the vectorization choice for AdaLN and None for FiLM.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_strided_param_buf(
     ctx: &GpuContext,
@@ -552,26 +559,42 @@ pub(crate) fn check_strided_param_buf(
     rows: usize,
     cols: usize,
     x_dtype: DType,
-    align4: bool,
+    adaln_vec4: Option<bool>,
     op: &'static str,
 ) -> Result<()> {
     let Some((buf, dtype, offset, row_stride)) = param else { return Ok(()) };
+    let (kind, param_kind) = if adaln_vec4.is_some() { ("AdaLN", "param") } else { ("FiLM", "parameter") };
     match dtype {
         DType::F32 => {}
         DType::F16 if x_dtype == DType::F16 && ctx.caps().shader_f16 => {}
         DType::F16 if x_dtype == DType::F16 => return Err(GpuError::Unsupported("f16")),
         other => {
             return Err(GpuError::Shape(format!(
-                "{op}: parameter dtype {other:?} incompatible with activation dtype {x_dtype:?}"
+                "{op}: {kind} {param_kind} dtype {other:?} incompatible with activation dtype {x_dtype:?}"
             )));
         }
     }
-    if align4 && (!offset.is_multiple_of(4) || !row_stride.is_multiple_of(4)) {
+    if !buf.size().is_multiple_of(4) {
         return Err(GpuError::Shape(format!(
-            "{op}: offset ({offset}) and row_stride ({row_stride}) must be multiples of 4 when d ({cols}) % 4 == 0"
+            "{op}: {kind} storage buffer size {} must be a multiple of 4 bytes",
+            buf.size()
         )));
     }
-    check_strided_view(buf, offset, row_stride, rows, cols, dtype, op)
+    if adaln_vec4 == Some(true) && (!offset.is_multiple_of(4) || !row_stride.is_multiple_of(4)) {
+        return Err(GpuError::Shape(format!(
+            "{op}: AdaLN offset ({offset}) and row_stride ({row_stride}) must be multiples of 4 when d ({cols}) % 4 == 0"
+        )));
+    }
+    if rows > 0 {
+        let end = (rows - 1)
+            .checked_mul(row_stride)
+            .and_then(|n| n.checked_add(cols))
+            .and_then(|n| n.checked_add(offset))
+            .ok_or_else(|| GpuError::Limit(format!("{op}: {kind} buffer span overflows")))?;
+        check_u32_span(end, op)?;
+        check_buf(buf, end, dtype, op)?;
+    }
+    Ok(())
 }
 
 /// Split-K plan `(splits, chunk)` targeting 512 total workgroups across `groups_base` base groups.
@@ -611,14 +634,6 @@ pub(crate) fn spec_f16_flags(mut spec: Spec, flags: &[(&'static str, bool)]) -> 
         any |= on;
     }
     spec.f16(any)
-}
-
-/// Fails unless every `(buf, elems, dtype)` satisfies [`check_buf`].
-pub(crate) fn check_bufs(bufs: &[(&wgpu::Buffer, usize, DType)], what: &str) -> Result<()> {
-    for &(b, n, dt) in bufs {
-        check_buf(b, n, dt, what)?;
-    }
-    Ok(())
 }
 
 /// Fails unless every `(buf, elems, dtype)` satisfies [`check_storage_buf`].

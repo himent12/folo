@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{WGSL_ISNAN1, WGSL_ISNAN4, check_bufs, emit_binds, prod, push_uz, wgsl_1d};
+use super::{WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_1D, check_buf, emit_binds, prod};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -94,20 +94,17 @@ pub(crate) fn is_same_vec4_k(k: usize) -> bool {
     matches!(k, 3 | 5 | 7)
 }
 
-fn fit_plane_cap(ctx: &GpuContext, hw: usize, caps: &[(u32, u32)], smem_per_unit: u32) -> Option<(u32, u32)> {
-    let &(cap, wg) = caps.iter().find(|&&(c, _)| hw <= c as usize)?;
-    (cap.saturating_mul(smem_per_unit) <= ctx.caps().max_workgroup_storage).then_some((cap, wg))
-}
-
 /// Selects `(plane_cap, workgroup_size)` for whole-plane `vec4` pooling when `hw4` fits in workgroup storage
 /// (`smem_per_unit` bytes per `vec4` slot).
 pub(crate) fn plane_vec4_plan(ctx: &GpuContext, hw4: usize, smem_per_unit: u32) -> Option<(u32, u32)> {
-    fit_plane_cap(
-        ctx,
-        hw4,
-        &[(PLANE_VEC4_SMALL_CAP as u32, 128), (PLANE_VEC4_LARGE_CAP as u32, 256)],
-        smem_per_unit,
-    )
+    let (cap, wg) = if hw4 <= PLANE_VEC4_SMALL_CAP {
+        (PLANE_VEC4_SMALL_CAP as u32, 128u32)
+    } else if hw4 <= PLANE_VEC4_LARGE_CAP {
+        (PLANE_VEC4_LARGE_CAP as u32, 256u32)
+    } else {
+        return None;
+    };
+    (cap.saturating_mul(smem_per_unit) <= ctx.caps().max_workgroup_storage).then_some((cap, wg))
 }
 
 /// Computes a 2-D tile dispatch grid for `planes × dim_y × dim_x` with `(tx, ty)` tile size and `wg` threads.
@@ -165,7 +162,7 @@ pub(crate) fn try_stride1_maxpool(
             && let Ok(grid) = ctx.grid_1d(threads, wg)
         {
             let k = ctx.kernel(def, mk_spec("PLANE_VEC4").u32("PLANE_CAP", cap))?;
-            let mut p = push_uz(Params::new(), &[planes, h, w4, hw4])?;
+            let mut p = Params::new().uz(planes)?.uz(h)?.uz(w4)?.uz(hw4)?;
             if has_neg_inf {
                 p = p.f(f32::NEG_INFINITY);
             }
@@ -174,11 +171,11 @@ pub(crate) fn try_stride1_maxpool(
         }
         if let Some((total_tiles, tiles_x, tiles_y, grid)) = tile_grid(ctx, planes, h, w4, 8, 16, 128) {
             let k = ctx.kernel(def, mk_spec("TILED_VEC4"))?;
-            let mut p = push_uz(Params::new(), &[total_tiles, h, w4])?;
+            let mut p = Params::new().uz(total_tiles)?.uz(h)?.uz(w4)?;
             if has_neg_inf {
                 p = p.f(f32::NEG_INFINITY);
             }
-            let p = push_uz(p, &[tiles_x, tiles_y])?;
+            let p = p.uz(tiles_x)?.uz(tiles_y)?;
             ctx.dispatch(&k, bufs, &p, grid)?;
             return Ok(true);
         }
@@ -189,28 +186,19 @@ pub(crate) fn try_stride1_maxpool(
             tile_grid(ctx, planes, tile_dims.0, tile_dims.1, 16, 16, 256)
     {
         let k = ctx.kernel(def, mk_spec("TILED"))?;
-        let mut p = push_uz(Params::new(), &[total_tiles, h, w, oh, ow])?;
+        let mut p = Params::new().uz(total_tiles)?.uz(h)?.uz(w)?.uz(oh)?.uz(ow)?;
         if has_neg_inf {
             p = p.f(f32::NEG_INFINITY);
         }
-        let p = push_uz(p, &[ph, pw, tiles_x, tiles_y])?;
+        let p = p.uz(ph)?.uz(pw)?.uz(tiles_x)?.uz(tiles_y)?;
         ctx.dispatch(&k, bufs, &p, grid)?;
         return Ok(true);
     }
     Ok(false)
 }
 
-/// Emit the compute entry point for a two-dimensional pooling tile.
-pub(crate) fn wgsl_tile_main(wx: u32, wy: u32) -> String {
-    format!(
-        "@compute @workgroup_size({wx}, {wy}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);"
-    )
-}
-
 const MAX_NAN_SCALAR: &str =
     "fn max_nan(a: f32, b: f32) -> f32 { return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }\n";
-const MAX_NAN4: &str = "fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }\n";
 const VI_HELPERS: &str = "struct VI { v: f32, i: i32 }\nstruct VI4 { v: vec4<f32>, i: vec4<i32> }\n\
 fn pick_vi(a: VI, b: VI) -> VI { if (b.i < 0) { return a; } if (a.i < 0) { return b; } let take_b = !isnan1(a.v) && (isnan1(b.v) || b.v > a.v); return VI(select(a.v, b.v, take_b), select(a.i, b.i, take_b)); }\n\
 fn take_vi4(av: vec4<f32>, ai: vec4<i32>, bv: vec4<f32>, bi: vec4<i32>) -> vec4<bool> { return (bi >= vec4<i32>(0)) & ((ai < vec4<i32>(0)) | (!isnan4(av) & (isnan4(bv) | (bv > av)))); }\n";
@@ -271,7 +259,14 @@ fn vec4_pool_hdr(with_idx: bool, in_n: u32, h_n: u32, kw: u32) -> String {
         if with_idx { &[("Y", "vec4<T>"), ("YI", "vec4<u32>")] } else { &[("Y", "vec4<T>")] };
     let sh_hi =
         if with_idx { format!("var<workgroup> sh_hi: array<vec4<i32>, {h_n}u>;\n") } else { String::new() };
-    let extra = if with_idx { VI_HELPERS.into() } else { format!("{MAX_NAN_SCALAR}{MAX_NAN4}") };
+    let extra = if with_idx {
+        VI_HELPERS
+    } else {
+        concat!(
+            "fn max_nan(a: f32, b: f32) -> f32 { return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }\n",
+            "fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }\n"
+        )
+    };
     format!(
         "{}var<workgroup> sh_in: array<vec4<f32>, {in_n}u>; var<workgroup> sh_h: array<vec4<f32>, {h_n}u>;\n{sh_hi}{WGSL_ISNAN1}{WGSL_ISNAN4}{extra}{}",
         emit_binds(&[("X", "vec4<T>")], rws),
@@ -299,10 +294,15 @@ pub(crate) fn gen_maxpool_plane_vec4(kh: u32, kw: u32, cap: u32, with_idx: bool)
              if (iy >= 0 && iy < i32(h)) {{ m = max_nan4(m, sh_h[u32(iy) * w4 + x4]); }} }} Y[base4 + u] = vec4<T>(m);"
         )
     };
-    format!(
-        "{}@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n  let p = wid.y * nwg.x + wid.x; let valid = p < pu(0u); let h = pu(1u); let w4 = pu(2u); let hw4 = pu(3u); let neg_inf = vec4<f32>(pf(4u)); let base4 = p * hw4;\n  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ sh_in[u] = vec4<f32>(X[base4 + u]); }} }} workgroupBarrier();\n  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; var left = neg_inf; if (hl) {{ left = sh_in[u - 1u]; }} var right = neg_inf; if (hr) {{ right = sh_in[u + 1u]; }} {h_step} }} }}\n  workgroupBarrier(); if (!valid) {{ return; }} for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; {v_body} }}\n}}\n",
-        vec4_pool_hdr(with_idx, cap, cap, kw),
-    )
+    let b = |s: &mut String, base: &str, h_step: &str, v_body: &str, wg: u32| {
+        let _ = writeln!(
+            s,
+            "{base}@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n  let p = wid.y * nwg.x + wid.x; let valid = p < pu(0u); let h = pu(1u); let w4 = pu(2u); let hw4 = pu(3u); let neg_inf = vec4<f32>(pf(4u)); let base4 = p * hw4;\n  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ sh_in[u] = vec4<f32>(X[base4 + u]); }} }} workgroupBarrier();\n  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; var left = neg_inf; if (hl) {{ left = sh_in[u - 1u]; }} var right = neg_inf; if (hr) {{ right = sh_in[u + 1u]; }} {h_step} }} }}\n  workgroupBarrier(); if (!valid) {{ return; }} for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; {v_body} }}\n}}"
+        );
+    };
+    let mut s = String::new();
+    b(&mut s, &vec4_pool_hdr(with_idx, cap, cap, kw), h_step, &v_body, wg);
+    s
 }
 
 /// Shared-memory `32×16` (`8×16` threads of `vec4`) separable stride-1 same-padded max-pool.
@@ -330,8 +330,8 @@ pub(crate) fn gen_maxpool_tiled_vec4(kh: u32, kw: u32, with_idx: bool) -> String
         )
     };
     format!(
-        "{}{}\n\
-         \x20 let h = pu(1u); let w4 = pu(2u); let neg_inf = vec4<f32>(pf(3u)); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
+        "{}@compute @workgroup_size(8, 16) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u); let h = pu(1u); let w4 = pu(2u); let neg_inf = vec4<f32>(pf(3u)); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
          \x20 let tx4_0 = (tile_id % tiles_x) * 8u; let tmp = tile_id / tiles_x; let ty0 = (tmp % tiles_y) * 16u; let base4 = (tmp / tiles_y) * h * w4; let tid = lid.y * 8u + lid.x;\n\
          \x20 if (valid) {{ for (var idx = tid; idx < {load_n}u; idx += 128u) {{\n\
          \x20   let ly = idx / 10u; let iy = i32(ty0 + ly) - {ph}; let ix4 = i32(tx4_0 + idx - ly * 10u) - 1;\n\
@@ -340,7 +340,6 @@ pub(crate) fn gen_maxpool_tiled_vec4(kh: u32, kw: u32, with_idx: bool) -> String
          \x20 workgroupBarrier(); if (!valid) {{ return; }}\n\
          \x20 let ox4 = tx4_0 + lid.x; let oy = ty0 + lid.y; if (oy < h && ox4 < w4) {{ {v_body} }}\n}}\n",
         vec4_pool_hdr(with_idx, load_n, h_n, kw),
-        wgsl_tile_main(8, 16),
     )
 }
 
@@ -369,8 +368,9 @@ pub(crate) fn gen_maxpool_tiled_16x16(with_idx: bool) -> String {
     };
     format!(
         "{hdr}{}const LOAD_H: u32 = 16u + KH - 1u; const LOAD_W: u32 = 16u + KW - 1u; const LOAD_N: u32 = LOAD_H * LOAD_W; const H_N: u32 = LOAD_H * 16u;\n\
-         var<workgroup> sh_in: array<f32, LOAD_N>; var<workgroup> sh_h: array<f32, H_N>;\n{sh_i}{}\n\
-         \x20 let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u);\n\
+         var<workgroup> sh_in: array<f32, LOAD_N>; var<workgroup> sh_h: array<f32, H_N>;\n{sh_i}\
+         @compute @workgroup_size(16, 16) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u); let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u);\n\
          \x20 let neg_inf = pf(5u); let ph = i32(pu(6u)); let pw = i32(pu(7u)); let tiles_x = pu(8u); let tiles_y = pu(9u);\n\
          \x20 let tx0 = (tile_id % tiles_x) * 16u; let tmp = tile_id / tiles_x; let ty0 = (tmp % tiles_y) * 16u; let p = tmp / tiles_y; let base = p * h * w; let tid = lid.y * 16u + lid.x;\n\
          \x20 if (valid) {{ for (var idx = tid; idx < LOAD_N; idx += 256u) {{ let iy = i32(ty0 + idx / LOAD_W) - ph; let ix = i32(tx0 + idx % LOAD_W) - pw;\n\
@@ -379,20 +379,18 @@ pub(crate) fn gen_maxpool_tiled_16x16(with_idx: bool) -> String {
          \x20 workgroupBarrier(); if (!valid) {{ return; }}\n\
          \x20 let ox = tx0 + lid.x; let oy = ty0 + lid.y; if (oy < oh && ox < ow) {{ {v_body} }}\n}}\n",
         emit_binds(&[("X", "T")], rws),
-        wgsl_tile_main(16, 16),
     )
 }
 
 fn gen_maxpool(spec: &Spec) -> String {
     let (kh, kw) = (spec.get_u32("KH", 5), spec.get_u32("KW", 5));
     if spec.get_bool("S2_VEC4") {
-        wgsl_1d(
-            &[("X", "vec4<T>")],
-            &[("Y", "vec2<T>")],
-            &format!("{WGSL_ISNAN1}{MAX_NAN_SCALAR}"),
-            "pu(0u)",
-            "  let w2 = pu(1u); let in0 = (i / w2) * (2u * w2) + (i % w2); let r0 = vec4<f32>(X[in0]); let r1 = vec4<f32>(X[in0 + w2]);\n\
-             \x20 Y[i] = vec2<T>(T(max_nan(max_nan(r0.x, r0.y), max_nan(r1.x, r1.y))), T(max_nan(max_nan(r0.z, r0.w), max_nan(r1.z, r1.w))));\n",
+        format!(
+            "{WGSL_ISNAN1}{MAX_NAN_SCALAR}{}{WGSL_MAIN_1D}\
+             \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
+             \x20 let w2 = pu(1u); let in0 = (i / w2) * (2u * w2) + (i % w2); let r0 = vec4<f32>(X[in0]); let r1 = vec4<f32>(X[in0 + w2]);\n\
+             \x20 Y[i] = vec2<T>(T(max_nan(max_nan(r0.x, r0.y), max_nan(r1.x, r1.y))), T(max_nan(max_nan(r0.z, r0.w), max_nan(r1.z, r1.w))));\n}}\n",
+            emit_binds(&[("X", "vec4<T>")], &[("Y", "vec2<T>")]),
         )
     } else if spec.get_bool("PLANE_VEC4") {
         gen_maxpool_plane_vec4(kh, kw, spec.get_u32("PLANE_CAP", PLANE_VEC4_SMALL_CAP as u32), false)
@@ -446,7 +444,8 @@ pub fn max_pool2d(
     let (oh, ow) = win.output(h, w)?;
     let in_elems = prod(&[planes, h, w])?;
     let n = prod(&[planes, oh, ow])?;
-    check_bufs(&[(x, in_elems, dtype), (y, n, dtype)], "max_pool2d")?;
+    check_buf(x, in_elems, dtype, "max_pool2d input")?;
+    check_buf(y, n, dtype, "max_pool2d output")?;
     if n == 0 {
         return Ok((oh, ow));
     }
@@ -461,7 +460,7 @@ pub fn max_pool2d(
         let w2 = ow / 2;
         let units = planes * oh * w2;
         let k = ctx.kernel(&MAXPOOL, Spec::new().bool("S2_VEC4", true).f16(half))?;
-        let p = push_uz(Params::new(), &[units, w2])?;
+        let p = Params::new().uz(units)?.uz(w2)?;
         ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(units as u64, 256)?)?;
         return Ok((oh, ow));
     }
@@ -484,7 +483,7 @@ pub fn max_pool2d(
         return Ok((oh, ow));
     }
     let k = ctx.kernel(&MAXPOOL, win.spec().f16(half))?;
-    let p = push_uz(Params::new(), &[n, h, w, oh, ow])?.f(f32::NEG_INFINITY);
+    let p = Params::new().uz(n)?.uz(h)?.uz(w)?.uz(oh)?.uz(ow)?.f(f32::NEG_INFINITY);
     ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(n as u64, 256)?)?;
     Ok((oh, ow))
 }
@@ -497,76 +496,84 @@ const SPPF_SCALAR_CAPS: [u32; 4] = [256, 512, 1024, 2048];
 const SPPF_TILED_SMEM_BYTES: u32 = (28 * 28 + 28 * 24) * 4; // 5,824 B
 
 fn sppf_vec4_plan(ctx: &GpuContext, hw4: usize) -> Option<(u32, u32)> {
-    fit_plane_cap(
-        ctx,
-        hw4,
-        &[(SPPF_VEC4_TINY_CAP, 128), (PLANE_VEC4_SMALL_CAP as u32, 128), (PLANE_VEC4_LARGE_CAP as u32, 256)],
-        32,
-    )
+    let (cap, wg) = if hw4 <= SPPF_VEC4_TINY_CAP as usize {
+        (SPPF_VEC4_TINY_CAP, 128u32)
+    } else if hw4 <= PLANE_VEC4_SMALL_CAP {
+        (PLANE_VEC4_SMALL_CAP as u32, 128u32)
+    } else if hw4 <= PLANE_VEC4_LARGE_CAP {
+        (PLANE_VEC4_LARGE_CAP as u32, 256u32)
+    } else {
+        return None;
+    };
+    (cap.saturating_mul(32) <= ctx.caps().max_workgroup_storage).then_some((cap, wg))
 }
 
 fn sppf_scalar_plan(ctx: &GpuContext, hw: usize) -> Option<(u32, u32)> {
-    fit_plane_cap(ctx, hw, &[(256, 128), (512, 256), (1024, 256), (2048, 256)], 8)
+    let cap = SPPF_SCALAR_CAPS.into_iter().find(|&c| hw <= c as usize)?;
+    let wg = if cap <= 256 { 128u32 } else { 256u32 };
+    (cap.saturating_mul(8) <= ctx.caps().max_workgroup_storage).then_some((cap, wg))
 }
 
 fn gen_sppf_vec4(cap: u32) -> String {
-    let (wg, single) = (if cap > 256 { 256u32 } else { 128u32 }, cap <= if cap > 256 { 256 } else { 128 });
-    let mut s = format!(
+    let wg = if cap > 256 { 256u32 } else { 128u32 };
+    let hdr = format!(
         "{}var<workgroup> sh_a: array<vec4<f32>, {cap}u>; var<workgroup> sh_b: array<vec4<f32>, {cap}u>;\n\
-         {WGSL_ISNAN1}{WGSL_ISNAN4}{MAX_NAN_SCALAR}{MAX_NAN4}{}\
-         @compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let p = wid.y * nwg.x + wid.x; let c = pu(1u); let h = pu(2u); let w4 = pu(3u); let hw4 = pu(4u); let neg_inf = vec4<f32>(pf(5u));\n\
-         \x20 let bi = p / c; let ci = p - bi * c; let x_base4 = p * hw4; let y_base4 = (bi * 4u * c + ci) * hw4; let c_stride4 = c * hw4; let h_max = i32(h) - 1;\n",
+         {WGSL_ISNAN1}{WGSL_ISNAN4}\
+         fn max_nan(a: f32, b: f32) -> f32 {{ return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }}\n\
+         fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{ return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }}\n\
+         {}",
         emit_binds(&[("X", "vec4<T>")], &[("Y", "vec4<T>")]),
         emit_horiz_vec4(5, false),
     );
-    if single {
+    if cap <= wg {
         // Every active thread owns exactly one vec4 slot: hoist geometry & clamp vertical indices once.
-        s.push_str(
-            "  let live = p < pu(0u) && lid < hw4; let y = lid / w4; let x4 = lid - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4;\n\
-             \x20 let l_idx = select(0u, lid - 1u, hl); let r_idx = select(0u, lid + 1u, hr); let yi = i32(y);\n\
+        let stage = |s: u32, write_back: bool| {
+            let store_sh = if write_back { " sh_a[lid] = m;" } else { "" };
+            let bar_end = if write_back { "\n  workgroupBarrier();" } else { "" };
+            format!(
+                "  if (live) {{ let left = select(neg_inf, sh_a[l_idx], hl); let right = select(neg_inf, sh_a[r_idx], hr); sh_b[lid] = horiz_max_vec4(left, sh_a[lid], right); }}\n\
+                 \x20 workgroupBarrier();\n\
+                 \x20 if (live) {{ let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[lid]), sh_b[r3]), sh_b[r4]);{store_sh} Y[y_base4 + {s}u * c_stride4 + lid] = vec4<T>(m); }}{bar_end}\n"
+            )
+        };
+        return format!(
+            "{hdr}@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+             \x20 let p = wid.y * nwg.x + wid.x; let c = pu(1u); let h = pu(2u); let w4 = pu(3u); let hw4 = pu(4u); let neg_inf = vec4<f32>(pf(5u));\n\
+             \x20 let live = p < pu(0u) && lid < hw4;\n\
+             \x20 let bi = p / c; let ci = p - bi * c; let x_base4 = p * hw4; let y_base4 = (bi * 4u * c + ci) * hw4; let c_stride4 = c * hw4;\n\
+             \x20 let y = lid / w4; let x4 = lid - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4;\n\
+             \x20 let l_idx = select(0u, lid - 1u, hl); let r_idx = select(0u, lid + 1u, hr);\n\
+             \x20 let yi = i32(y); let h_max = i32(h) - 1;\n\
              \x20 let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4;\n\
              \x20 let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4;\n\
-             \x20 if (live) { let v = vec4<f32>(X[x_base4 + lid]); sh_a[lid] = v; Y[y_base4 + lid] = vec4<T>(v); }\n  workgroupBarrier();\n",
-        );
-    } else {
-        let _ = writeln!(
-            s,
-            "  let valid = p < pu(0u);\n\
-             \x20 if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let v = vec4<f32>(X[x_base4 + u]); sh_a[u] = v; Y[y_base4 + u] = vec4<T>(v); }} }}\n\
-             \x20 workgroupBarrier();"
+             \x20 if (live) {{ let v = vec4<f32>(X[x_base4 + lid]); sh_a[lid] = v; Y[y_base4 + lid] = vec4<T>(v); }}\n\
+             \x20 workgroupBarrier();\n{}{}{}}}\n",
+            stage(1, true),
+            stage(2, true),
+            stage(3, false),
         );
     }
     // Unroll the 3 pooling stages so every `workgroupBarrier()` sits in top-level uniform control flow
     // (FXC rejects `workgroupBarrier()` inside loops / `if (s < 3u)` with error X3663).
-    let u = if single { "lid" } else { "u" };
-    let v5 = format!(
-        "let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[{u}]), sh_b[r3]), sh_b[r4]);"
-    );
-    for st in 1u32..=3 {
-        let (wb, bar) = if st < 3 {
-            (format!(" sh_a[{u}] = m;"), "\n  workgroupBarrier();")
-        } else {
-            (String::new(), "")
-        };
-        if single {
-            let _ = writeln!(
-                s,
-                "  if (live) {{ let left = select(neg_inf, sh_a[l_idx], hl); let right = select(neg_inf, sh_a[r_idx], hr); sh_b[lid] = horiz_max_vec4(left, sh_a[lid], right); }}\n\
-                 \x20 workgroupBarrier();\n\
-                 \x20 if (live) {{ {v5}{wb} Y[y_base4 + {st}u * c_stride4 + lid] = vec4<T>(m); }}{bar}"
-            );
-        } else {
-            let _ = writeln!(
-                s,
-                "  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; let left = select(neg_inf, sh_a[select(0u, u - 1u, hl)], hl); let right = select(neg_inf, sh_a[select(0u, u + 1u, hr)], hr); sh_b[u] = horiz_max_vec4(left, sh_a[u], right); }} }}\n\
-                 \x20 workgroupBarrier();\n\
-                 \x20 if (valid) {{ let dst_base4 = y_base4 + {st}u * c_stride4; for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let yi = i32(y); let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4; let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4; {v5}{wb} Y[dst_base4 + u] = vec4<T>(m); }} }}{bar}"
-            );
-        }
-    }
-    s.push_str("}\n");
-    s
+    let stage = |s: u32, write_back: bool| {
+        let store_sh = if write_back { " sh_a[u] = m;" } else { "" };
+        let bar_end = if write_back { "\n  workgroupBarrier();" } else { "" };
+        format!(
+            "  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; let left = select(neg_inf, sh_a[select(0u, u - 1u, hl)], hl); let right = select(neg_inf, sh_a[select(0u, u + 1u, hr)], hr); sh_b[u] = horiz_max_vec4(left, sh_a[u], right); }} }}\n\
+             \x20 workgroupBarrier();\n\
+             \x20 if (valid) {{ let dst_base4 = y_base4 + {s}u * c_stride4; for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let yi = i32(y); let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4; let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4; let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[u]), sh_b[r3]), sh_b[r4]);{store_sh} Y[dst_base4 + u] = vec4<T>(m); }} }}{bar_end}\n"
+        )
+    };
+    format!(
+        "{hdr}@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let p = wid.y * nwg.x + wid.x; let valid = p < pu(0u); let c = pu(1u); let h = pu(2u); let w4 = pu(3u); let hw4 = pu(4u); let neg_inf = vec4<f32>(pf(5u));\n\
+         \x20 let bi = p / c; let ci = p - bi * c; let x_base4 = p * hw4; let y_base4 = (bi * 4u * c + ci) * hw4; let c_stride4 = c * hw4; let h_max = i32(h) - 1;\n\
+         \x20 if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let v = vec4<f32>(X[x_base4 + u]); sh_a[u] = v; Y[y_base4 + u] = vec4<T>(v); }} }}\n\
+         \x20 workgroupBarrier();\n{}{}{}}}\n",
+        stage(1, true),
+        stage(2, true),
+        stage(3, false),
+    )
 }
 
 fn gen_sppf_scalar(cap: u32) -> String {
@@ -595,44 +602,37 @@ fn gen_sppf_scalar(cap: u32) -> String {
 }
 
 fn gen_sppf_tiled() -> String {
-    let mut s = format!(
+    format!(
         "{WGSL_ISNAN1}{MAX_NAN_SCALAR}\
          fn max5(a0: f32, a1: f32, a2: f32, a3: f32, a4: f32) -> f32 {{ return max_nan(max_nan(max_nan(max_nan(a0, a1), a2), a3), a4); }}\n\
-         {}var<workgroup> sh_a: array<f32, 784u>; var<workgroup> sh_b: array<f32, 672u>;\n{}\n\
-         \x20 let c = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u); let neg_inf = pf(6u);\n\
+         {}var<workgroup> sh_a: array<f32, 784u>; var<workgroup> sh_b: array<f32, 672u>;\n\
+         @compute @workgroup_size(16, 16) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u); let c = pu(1u); let h = pu(2u); let w = pu(3u);\n\
+         \x20 let tiles_x = pu(4u); let tiles_y = pu(5u); let neg_inf = pf(6u);\n\
          \x20 let tx0 = (tile_id % tiles_x) * 16u; let tmp = tile_id / tiles_x; let ty0 = (tmp % tiles_y) * 16u; let p = tmp / tiles_y;\n\
          \x20 let bi = p / c; let ci = p - bi * c; let hw = h * w; let x_base = p * hw; let y_base = (bi * 4u * c + ci) * hw; let c_stride = c * hw;\n\
          \x20 let tid = lid.y * 16u + lid.x; let ox = tx0 + lid.x; let oy = ty0 + lid.y; let in_out = valid && oy < h && ox < w; let out_off = oy * w + ox;\n\
          \x20 if (valid) {{ for (var idx = tid; idx < 784u; idx += 256u) {{ let ly = idx / 28u; let lx = idx - ly * 28u; let iy = i32(ty0 + ly) - 6; let ix = i32(tx0 + lx) - 6;\n\
          \x20   if (iy >= 0 && iy < i32(h) && ix >= 0 && ix < i32(w)) {{ sh_a[idx] = f32(X[x_base + u32(iy) * w + u32(ix)]); }} else {{ sh_a[idx] = neg_inf; }} }} }}\n\
          \x20 workgroupBarrier();\n\
-         \x20 if (in_out) {{ Y[y_base + out_off] = T(sh_a[(lid.y + 6u) * 28u + (lid.x + 6u)]); }}\n",
+         \x20 if (in_out) {{ Y[y_base + out_off] = T(sh_a[(lid.y + 6u) * 28u + (lid.x + 6u)]); }}\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < 672u; idx += 256u) {{ let ly = idx / 24u; let lx = idx - ly * 24u; let r = ly * 28u + lx; sh_b[idx] = max5(sh_a[r], sh_a[r + 1u], sh_a[r + 2u], sh_a[r + 3u], sh_a[r + 4u]); }} }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < 576u; idx += 256u) {{ let ly = idx / 24u; let lx = idx - ly * 24u; let gy = i32(ty0 + ly) - 4; let gx = i32(tx0 + lx) - 4;\n\
+         \x20   if (gy >= 0 && gy < i32(h) && gx >= 0 && gx < i32(w)) {{ sh_a[idx] = max5(sh_b[ly * 24u + lx], sh_b[(ly + 1u) * 24u + lx], sh_b[(ly + 2u) * 24u + lx], sh_b[(ly + 3u) * 24u + lx], sh_b[(ly + 4u) * 24u + lx]); }} else {{ sh_a[idx] = neg_inf; }} }} }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (in_out) {{ Y[y_base + c_stride + out_off] = T(sh_a[(lid.y + 4u) * 24u + (lid.x + 4u)]); }}\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < 480u; idx += 256u) {{ let ly = idx / 20u; let lx = idx - ly * 20u; let r = ly * 24u + lx; sh_b[idx] = max5(sh_a[r], sh_a[r + 1u], sh_a[r + 2u], sh_a[r + 3u], sh_a[r + 4u]); }} }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < 400u; idx += 256u) {{ let ly = idx / 20u; let lx = idx - ly * 20u; let gy = i32(ty0 + ly) - 2; let gx = i32(tx0 + lx) - 2;\n\
+         \x20   if (gy >= 0 && gy < i32(h) && gx >= 0 && gx < i32(w)) {{ sh_a[idx] = max5(sh_b[ly * 20u + lx], sh_b[(ly + 1u) * 20u + lx], sh_b[(ly + 2u) * 20u + lx], sh_b[(ly + 3u) * 20u + lx], sh_b[(ly + 4u) * 20u + lx]); }} else {{ sh_a[idx] = neg_inf; }} }} }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (in_out) {{ Y[y_base + 2u * c_stride + out_off] = T(sh_a[(lid.y + 2u) * 20u + (lid.x + 2u)]); }}\n\
+         \x20 if (valid) {{ for (var idx = tid; idx < 320u; idx += 256u) {{ let ly = idx / 16u; let lx = idx - ly * 16u; let r = ly * 20u + lx; sh_b[idx] = max5(sh_a[r], sh_a[r + 1u], sh_a[r + 2u], sh_a[r + 3u], sh_a[r + 4u]); }} }}\n\
+         \x20 workgroupBarrier();\n\
+         \x20 if (in_out) {{ Y[y_base + 3u * c_stride + out_off] = T(max5(sh_b[lid.y * 16u + lid.x], sh_b[(lid.y + 1u) * 16u + lid.x], sh_b[(lid.y + 2u) * 16u + lid.x], sh_b[(lid.y + 3u) * 16u + lid.x], sh_b[(lid.y + 4u) * 16u + lid.x])); }}\n}}\n",
         emit_binds(&[("X", "T")], &[("Y", "T")]),
-        wgsl_tile_main(16, 16),
-    );
-    for (st, in_w, out_w, halo) in [(1u32, 28u32, 24u32, 4u32), (2, 24, 20, 2), (3, 20, 16, 0)] {
-        let h_n = in_w * out_w;
-        let _ = writeln!(
-            s,
-            "  if (valid) {{ for (var idx = tid; idx < {h_n}u; idx += 256u) {{ let ly = idx / {out_w}u; let lx = idx - ly * {out_w}u; let r = ly * {in_w}u + lx; sh_b[idx] = max5(sh_a[r], sh_a[r + 1u], sh_a[r + 2u], sh_a[r + 3u], sh_a[r + 4u]); }} }}\n  workgroupBarrier();"
-        );
-        if st < 3 {
-            let v_n = out_w * out_w;
-            let _ = writeln!(
-                s,
-                "  if (valid) {{ for (var idx = tid; idx < {v_n}u; idx += 256u) {{ let ly = idx / {out_w}u; let lx = idx - ly * {out_w}u; let gy = i32(ty0 + ly) - {halo}; let gx = i32(tx0 + lx) - {halo};\n\
-                 \x20   if (gy >= 0 && gy < i32(h) && gx >= 0 && gx < i32(w)) {{ sh_a[idx] = max5(sh_b[ly * {out_w}u + lx], sh_b[(ly + 1u) * {out_w}u + lx], sh_b[(ly + 2u) * {out_w}u + lx], sh_b[(ly + 3u) * {out_w}u + lx], sh_b[(ly + 4u) * {out_w}u + lx]); }} else {{ sh_a[idx] = neg_inf; }} }} }}\n\
-                 \x20 workgroupBarrier();\n\
-                 \x20 if (in_out) {{ Y[y_base + {st}u * c_stride + out_off] = T(sh_a[(lid.y + {halo}u) * {out_w}u + (lid.x + {halo}u)]); }}"
-            );
-        } else {
-            s.push_str(
-                "  if (in_out) { Y[y_base + 3u * c_stride + out_off] = T(max5(sh_b[lid.y * 16u + lid.x], sh_b[(lid.y + 1u) * 16u + lid.x], sh_b[(lid.y + 2u) * 16u + lid.x], sh_b[(lid.y + 3u) * 16u + lid.x], sh_b[(lid.y + 4u) * 16u + lid.x])); }\n",
-            );
-        }
-    }
-    s.push_str("}\n");
-    s
+    )
 }
 
 fn gen_sppf_maxpool3(spec: &Spec) -> String {
@@ -677,7 +677,8 @@ pub fn sppf_maxpool3(
     let planes = prod(&[b, c])?;
     let in_elems = prod(&[planes, hw])?;
     let out_elems = prod(&[4, in_elems])?;
-    check_bufs(&[(x, in_elems, dtype), (y, out_elems, dtype)], "sppf_maxpool3")?;
+    check_buf(x, in_elems, dtype, "sppf_maxpool3 input")?;
+    check_buf(y, out_elems, dtype, "sppf_maxpool3 output")?;
     if out_elems == 0 {
         return Ok(());
     }
@@ -688,17 +689,24 @@ pub fn sppf_maxpool3(
         return Err(GpuError::Limit("sppf_maxpool3: plane dimensions exceed i32 indexing".into()));
     }
     let half = dtype == DType::F16;
-    let plane_plan = w
-        .is_multiple_of(4)
-        .then(|| sppf_vec4_plan(ctx, h * (w / 4)).map(|(cap, wg)| (0u32, cap, wg, w / 4, h * (w / 4))))
-        .flatten()
-        .or_else(|| sppf_scalar_plan(ctx, hw).map(|(cap, wg)| (1u32, cap, wg, w, hw)));
-    if let Some((mode, cap, wg, wu, hwu)) = plane_plan
+    if w.is_multiple_of(4) {
+        let w4 = w / 4;
+        let hw4 = h * w4;
+        if let Some((cap, wg)) = sppf_vec4_plan(ctx, hw4)
+            && let Some(threads) = (planes as u64).checked_mul(wg as u64)
+            && let Ok(grid) = ctx.grid_1d(threads, wg)
+        {
+            let k = ctx.kernel(&SPPF_MAXPOOL3, Spec::new().u32("MODE", 0).u32("PLANE_CAP", cap).f16(half))?;
+            let p = Params::new().uz(planes)?.uz(c)?.uz(h)?.uz(w4)?.uz(hw4)?.f(f32::NEG_INFINITY);
+            return ctx.dispatch(&k, &[x, y], &p, grid);
+        }
+    }
+    if let Some((cap, wg)) = sppf_scalar_plan(ctx, hw)
         && let Some(threads) = (planes as u64).checked_mul(wg as u64)
         && let Ok(grid) = ctx.grid_1d(threads, wg)
     {
-        let k = ctx.kernel(&SPPF_MAXPOOL3, Spec::new().u32("MODE", mode).u32("PLANE_CAP", cap).f16(half))?;
-        let p = push_uz(Params::new(), &[planes, c, h, wu, hwu])?.f(f32::NEG_INFINITY);
+        let k = ctx.kernel(&SPPF_MAXPOOL3, Spec::new().u32("MODE", 1).u32("PLANE_CAP", cap).f16(half))?;
+        let p = Params::new().uz(planes)?.uz(c)?.uz(h)?.uz(w)?.uz(hw)?.f(f32::NEG_INFINITY);
         return ctx.dispatch(&k, &[x, y], &p, grid);
     }
     if ctx.caps().max_workgroup_storage < SPPF_TILED_SMEM_BYTES {
@@ -707,6 +715,7 @@ pub fn sppf_maxpool3(
     let (total_tiles, tiles_x, tiles_y, grid) = tile_grid(ctx, planes, h, w, 16, 16, 256)
         .ok_or_else(|| GpuError::Limit("sppf_maxpool3: dispatch grid exceeds limits".into()))?;
     let k = ctx.kernel(&SPPF_MAXPOOL3, Spec::new().u32("MODE", 2).f16(half))?;
-    let p = push_uz(Params::new(), &[total_tiles, c, h, w, tiles_x, tiles_y])?.f(f32::NEG_INFINITY);
+    let p =
+        Params::new().uz(total_tiles)?.uz(c)?.uz(h)?.uz(w)?.uz(tiles_x)?.uz(tiles_y)?.f(f32::NEG_INFINITY);
     ctx.dispatch(&k, &[x, y], &p, grid)
 }

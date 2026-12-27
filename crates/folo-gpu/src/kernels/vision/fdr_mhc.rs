@@ -16,8 +16,8 @@ use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::detect::{MAX_REG_MAX, common_prelude};
 use crate::kernels::strided::{FN_F16_DECODE, FN_F16_ENCODE};
 use crate::kernels::{
-    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_uz,
-    scalar_io, spec_f16_flags, vec_prelude_for, wgsl_1d, wgsl_packed_f16_load, wgsl_packed_f16_word_main,
+    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_storage_slots, emit_binds, prod, push_uz, scalar_io,
+    spec_f16_flags, vec_prelude_for, wgsl_1d, wgsl_packed_f16_load, wgsl_packed_f16_word_main,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -272,6 +272,14 @@ fn gen_conv1x1_sites_add(spec: &Spec) -> String {
     )
 }
 
+/// Check that a kernel's logical length fits the FDR shader's u32 index space.
+pub(super) fn check_u32_len(n: usize, op: &'static str) -> Result<()> {
+    if n > u32::MAX as usize {
+        return Err(GpuError::Limit(format!("{op}: size {n} exceeds u32")));
+    }
+    Ok(())
+}
+
 /// Validate storage binding limit, logical element byte size, and packed-`u32` F16 alignment/size.
 pub(super) fn check_storage_buf_fit(
     ctx: &GpuContext,
@@ -309,18 +317,6 @@ pub(super) fn check_storage_buf_fit(
     Ok(())
 }
 
-/// Validate storage binding limit, logical element byte size, and packed-`u32` F16 alignment/size for a list.
-pub(super) fn check_storage_bufs_fit(
-    ctx: &GpuContext,
-    bufs: &[(&wgpu::Buffer, usize, DType, bool)],
-    label: &str,
-) -> Result<()> {
-    for &(b, elems, dt, packed) in bufs {
-        check_storage_buf_fit(ctx, b, elems, dt, packed, label)?;
-    }
-    Ok(())
-}
-
 /// Single-dispatch `Y[b, c, p] = cast(f32(X[b, c, p]) * GATE[b, c])` for dense NCHW `[B, C, H, W]`.
 pub fn channel_scale_f32_gate(
     ctx: &GpuContext,
@@ -336,15 +332,13 @@ pub fn channel_scale_f32_gate(
     let bc = prod(&[b, c])?;
     let total = prod(&[bc, hw])?;
     let packed = dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_bufs_fit(
-        ctx,
-        &[(x, total, dtype, packed), (gate, bc, DType::F32, false), (y, total, dtype, packed)],
-        "channel_scale",
-    )?;
+    check_storage_buf_fit(ctx, x, total, dtype, packed, "channel_scale x")?;
+    check_storage_buf_fit(ctx, gate, bc, DType::F32, false, "channel_scale gate")?;
+    check_storage_buf_fit(ctx, y, total, dtype, packed, "channel_scale y")?;
     if total == 0 {
         return Ok(());
     }
-    check_u32_span(total, OP)?;
+    check_u32_len(total, OP)?;
 
     let (spec, units, plane, threads) = if packed {
         (Spec::new().bool("PACKED_HALF", true), total, hw, total.div_ceil(2))
@@ -375,15 +369,12 @@ pub fn fdr_summary(
     }
     let (hw, pixels, in_elems, out_elems) = fdr_summary_dims([b, reg_max, h, w], OP)?;
     let in_packed = in_dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_bufs_fit(
-        ctx,
-        &[(box_logits, in_elems, in_dtype, in_packed), (out, out_elems, out_dtype, false)],
-        OP,
-    )?;
+    check_storage_buf_fit(ctx, box_logits, in_elems, in_dtype, in_packed, "fdr_summary box_logits")?;
+    check_storage_buf_fit(ctx, out, out_elems, out_dtype, false, "fdr_summary out")?;
     if pixels == 0 {
         return Ok(());
     }
-    check_u32_span(in_elems.max(out_elems), OP)?;
+    check_u32_len(in_elems.max(out_elems), OP)?;
 
     let spec = spec_f16_flags(
         Spec::new().bool("IN_PACKED_HALF", in_packed),
@@ -424,16 +415,8 @@ pub fn conv1x1_sites_add(
         cap.checked_add(1).ok_or_else(|| shape_err(format!("{OP}: cap={cap} overflows 1 + cap")))?;
     let sites_elems = prod(&[b, site_stride])?;
     let packed = dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_bufs_fit(
-        ctx,
-        &[
-            (x, in_elems, dtype, packed),
-            (weight, w_elems, dtype, packed),
-            (sites, sites_elems, DType::F32, false),
-            (out, out_elems, dtype, packed),
-        ],
-        OP,
-    )?;
+    check_storage_buf_fit(ctx, x, in_elems, dtype, packed, "conv1x1_sites_add x")?;
+    check_storage_buf_fit(ctx, weight, w_elems, dtype, packed, "conv1x1_sites_add weight")?;
     if let Some(bi) = bias {
         check_storage_buf_fit(ctx, bi, c_out, dtype, packed, "conv1x1_sites_add bias")?;
     }
@@ -442,17 +425,19 @@ pub fn conv1x1_sites_add(
         (SitesBaseMode::Map, Some(ba)) => {
             let base_elems = prod(&[b, c_out, hw])?;
             check_storage_buf_fit(ctx, ba, base_elems, dtype, packed, "conv1x1_sites_add base map")?;
-            check_u32_span(base_elems, OP)?;
+            check_u32_len(base_elems, OP)?;
         }
         (SitesBaseMode::Sites, Some(ba)) => {
             check_storage_buf_fit(ctx, ba, out_elems, dtype, packed, "conv1x1_sites_add base sites")?;
         }
         (_, None) => return Err(shape_err(format!("{OP}: missing base buffer for {base_mode:?}"))),
     }
+    check_storage_buf_fit(ctx, sites, sites_elems, DType::F32, false, "conv1x1_sites_add sites")?;
+    check_storage_buf_fit(ctx, out, out_elems, dtype, packed, "conv1x1_sites_add out")?;
     if b == 0 {
         return Ok(());
     }
-    check_u32_span(in_elems.max(out_elems).max(sites_elems).max(w_elems), OP)?;
+    check_u32_len(in_elems.max(out_elems).max(sites_elems).max(w_elems), OP)?;
 
     let d = ctx.dummy();
     let binds = [x, weight, bias.unwrap_or(d), base.unwrap_or(d), sites, out];
@@ -513,25 +498,31 @@ mod tests {
 
     fn fdr_summary_cpu_ref(logits: &[f32], b: usize, rm: usize, hw: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; b * 8 * hw];
-        let (inv_rm1, inv_log_r) = (1.0 / (rm - 1) as f64, 1.0 / (rm as f64).ln());
+        let inv_rm1 = 1.0 / (rm - 1) as f32;
+        let inv_log_r = 1.0 / (rm as f32).ln();
         for bi in 0..b {
             for side in 0..4 {
                 for p in 0..hw {
                     let base = (bi * 4 + side) * rm * hw + p;
-                    let (mut m, mut has_nan) = (f32::NEG_INFINITY, false);
+                    let mut m = f32::NEG_INFINITY;
+                    let mut has_nan = false;
                     for k in 0..rm {
                         let v = logits[base + k * hw];
-                        has_nan |= v.is_nan();
+                        if v.is_nan() {
+                            has_nan = true;
+                        }
                         if v > m {
                             m = v;
                         }
                     }
                     if has_nan || !m.is_finite() {
-                        (out[(bi * 8 + side) * hw + p], out[(bi * 8 + 4 + side) * hw + p]) =
-                            (f32::NAN, f32::NAN);
+                        out[(bi * 8 + side) * hw + p] = f32::NAN;
+                        out[(bi * 8 + 4 + side) * hw + p] = f32::NAN;
                         continue;
                     }
-                    let (mut z, mut dist, mut su) = (0.0f64, 0.0f64, 0.0f64);
+                    let mut z = 0.0f64;
+                    let mut dist = 0.0f64;
+                    let mut su = 0.0f64;
                     for k in 0..rm {
                         let u = f64::from(logits[base + k * hw]) - f64::from(m);
                         let e = u.exp();
@@ -541,8 +532,9 @@ mod tests {
                             su += e * u;
                         }
                     }
-                    out[(bi * 8 + side) * hw + p] = ((dist / z) * inv_rm1) as f32;
-                    out[(bi * 8 + 4 + side) * hw + p] = ((z.ln() - su / z).max(0.0) * inv_log_r) as f32;
+                    out[(bi * 8 + side) * hw + p] = ((dist / z) * f64::from(inv_rm1)) as f32;
+                    let ent = (z.ln() - su / z).max(0.0) * f64::from(inv_log_r);
+                    out[(bi * 8 + 4 + side) * hw + p] = ent as f32;
                 }
             }
         }

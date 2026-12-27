@@ -264,22 +264,33 @@ impl<'a> GnAffine<'a> {
     }
 }
 
-fn check_gn_common(
-    ctx: &GpuContext,
-    stats: &wgpu::Buffer,
-    aff: &GnAffine<'_>,
-    (n, c, hw, num_groups): (usize, usize, usize, usize),
-    dtype: DType,
+fn check_gn_dims(
+    n: usize,
+    c: usize,
+    hw: usize,
+    num_groups: usize,
     op: &'static str,
-) -> Result<(usize, usize, usize, usize, usize)> {
-    check_dtype(ctx, dtype, op)?;
+) -> Result<(usize, usize, usize, usize)> {
     if num_groups == 0 || c == 0 || !c.is_multiple_of(num_groups) || hw == 0 {
         return Err(GpuError::Shape(format!(
             "{op}: invalid NCHW/groups (n={n}, c={c}, hw={hw}, num_groups={num_groups})"
         )));
     }
-    let (cpg, m, ng) = (c / num_groups, prod(&[c / num_groups, hw])?, prod(&[n, num_groups])?);
-    let (total, stats_len) = (prod(&[ng, m])?, prod(&[ng, 3])?);
+    let cpg = c / num_groups;
+    let m = prod(&[cpg, hw])?;
+    let ng = prod(&[n, num_groups])?;
+    let total = prod(&[ng, m])?;
+    Ok((cpg, m, ng, total))
+}
+
+fn check_gn_params(
+    ctx: &GpuContext,
+    stats: &wgpu::Buffer,
+    aff: &GnAffine<'_>,
+    [n, c, stats_len]: [usize; 3],
+    dtype: DType,
+    op: &'static str,
+) -> Result<()> {
     check_storage_buf(stats, stats_len, DType::F32, op)?;
     check_param_buf(ctx, aff.w, c, dtype, op)?;
     check_param_buf(ctx, aff.b, c, dtype, op)?;
@@ -290,11 +301,11 @@ fn check_gn_common(
             n,
             c,
             dtype,
-            false,
+            None,
             op,
         )?;
     }
-    Ok((cpg, m, ng, total, stats_len))
+    Ok(())
 }
 
 /// Fused GroupNorm forward over dense NCHW `[n, c, hw]` (`F32` or `F16` activations and params, `F32` stats).
@@ -353,12 +364,14 @@ pub fn group_norm_film_act_forward(
     dtype: DType,
 ) -> Result<()> {
     let op = "group_norm_forward";
-    let aff = GnAffine { w: weight, b: bias, fs: film_scale, fb: film_shift };
+    check_dtype(ctx, dtype, op)?;
     check_eps(eps, op)?;
-    let (cpg, m, ng, total, stats_len) =
-        check_gn_common(ctx, stats, &aff, (n, c, hw, num_groups), dtype, op)?;
+    let (cpg, m, ng, total) = check_gn_dims(n, c, hw, num_groups, op)?;
+    let stats_len = prod(&[ng, 3])?;
     check_storage_buf(x, total, dtype, op)?;
     check_storage_buf(y, total, dtype, op)?;
+    let aff = GnAffine { w: weight, b: bias, fs: film_scale, fb: film_shift };
+    check_gn_params(ctx, stats, &aff, [n, c, stats_len], dtype, op)?;
     let has_film = aff.has_film();
     check_storage_slots(ctx, if has_film { 7 } else { 5 }, op)?;
     if total == 0 {
@@ -454,9 +467,9 @@ pub fn group_norm_film_act_backward(
     dtype: DType,
 ) -> Result<()> {
     let op = "group_norm_backward";
-    let aff = GnAffine { w: weight, b: bias, fs: film_scale, fb: film_shift };
-    let (cpg, m, ng, total, stats_len) =
-        check_gn_common(ctx, stats, &aff, (n, c, hw, num_groups), dtype, op)?;
+    check_dtype(ctx, dtype, op)?;
+    let (cpg, m, ng, total) = check_gn_dims(n, c, hw, num_groups, op)?;
+    let stats_len = prod(&[ng, 3])?;
     let nc = prod(&[n, c])?;
     for buf in [x, grad] {
         check_storage_buf(buf, total, dtype, op)?;
@@ -464,6 +477,8 @@ pub fn group_norm_film_act_backward(
     if let Some(dx_buf) = dx {
         check_storage_buf(dx_buf, total, dtype, op)?;
     }
+    let aff = GnAffine { w: weight, b: bias, fs: film_scale, fb: film_shift };
+    check_gn_params(ctx, stats, &aff, [n, c, stats_len], dtype, op)?;
     for opt in [dweight, dbias].into_iter().flatten() {
         check_storage_buf(opt, c, DType::F32, op)?;
     }
@@ -676,6 +691,35 @@ pub fn group_norm_film_act_backward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_checks_input_before_incompatible_parameters() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        let x = ctx.dummy();
+        let output = ctx.alloc(4096).unwrap();
+        let y = output.raw();
+        let weight = Some((y, DType::F16));
+        let gn = group_norm_forward_typed(&ctx, x, weight, None, y, y, 1, 4, 256, 1, 1e-5, DType::F32);
+        let ln = crate::kernels::layer_norm::layer_norm_adaln_forward(
+            &ctx,
+            x,
+            weight,
+            None,
+            None,
+            None,
+            y,
+            y,
+            1,
+            4,
+            256,
+            1e-5,
+            DType::F32,
+        );
+        for (result, op) in [(gn, "group_norm_forward"), (ln, "layer_norm_adaln_forward")] {
+            let GpuError::Shape(msg) = result.unwrap_err() else { panic!("{op} input should fail first") };
+            assert!(msg.starts_with(&format!("{op}: buffer of ")), "{msg}");
+        }
+    }
 
     #[test]
     fn group_norm_portable_emits_no_subgroup_tokens() {

@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use super::detect::{DetectDesc, MAX_REG_MAX, MAX_TOPK, common_prelude};
 use super::{
-    WGSL_MAIN_64, check_buf, check_bufs, check_storage_slots, emit_binds, push_uz, scalar_io, spec_f16_flags,
+    WGSL_MAIN_64, check_buf, check_storage_slots, emit_binds, push_uz, scalar_io, spec_f16_flags,
     use_subgroups, wg256_entry, wg256_reduce_sums,
 };
 use crate::DType;
@@ -349,11 +349,14 @@ fn dispatch_aux(
     let box_elems = d.b * 4 * d.reg_max * d.a;
     let first_elems = if is_iou { d.b * d.a } else { box_elems };
     let tail = if is_iou { 3 } else { 2 };
-    check_bufs(&[(ins[0], first_elems, dtypes.0), (ins[1], box_elems, dtypes.1)], op)?;
+    let (first, second) = if is_iou { ("iou_raw", "box_raw") } else { ("early_box", "final_box") };
+    check_buf(ins[0], first_elems, dtypes.0, format_args!("{op} {first}"))?;
+    check_buf(ins[1], box_elems, dtypes.1, format_args!("{op} {second}"))?;
     if is_iou {
-        check_buf(ins[2], d.meta_words(), DType::F32, op)?;
+        check_buf(ins[2], d.meta_words(), DType::F32, format_args!("{op} meta"))?;
     }
-    check_bufs(&[(ins[tail], slots * 3, DType::F32), (ins[tail + 1], slots * 2, DType::F32)], op)?;
+    check_buf(ins[tail], slots * 3, DType::F32, format_args!("{op} pick"))?;
+    check_buf(ins[tail + 1], slots * 2, DType::F32, format_args!("{op} slot"))?;
 
     let mut bufs = [ctx.dummy(); 8];
     let n_in = ins.len();
@@ -375,10 +378,10 @@ fn dispatch_aux(
             (if is_iou { &IOU_FWD } else { &GOLSD_FWD }, p, slots, n_in + 1)
         }
         AuxMode::Bwd(stats, grad, d_out, scale_num) => {
-            check_bufs(
-                &[(stats, 12, DType::F32), (grad, 1, DType::F32), (d_out, first_elems, dtypes.0)],
-                op,
-            )?;
+            check_buf(stats, 12, DType::F32, format_args!("{op} stats"))?;
+            check_buf(grad, 1, DType::F32, format_args!("{op} grad"))?;
+            let name = if is_iou { "d_iou" } else { "d_early" };
+            check_buf(d_out, first_elems, dtypes.0, format_args!("{op} {name}"))?;
             bufs[n_in..n_in + 3].copy_from_slice(&[stats, grad, d_out]);
             let tasks = if is_iou { slots } else { slots * 4 };
             let p = if is_iou {
@@ -491,7 +494,9 @@ pub fn aux_reduce(
 ) -> Result<()> {
     const OP: &str = "det_aux_reduce";
     check_storage_slots(ctx, 3, OP)?;
-    check_bufs(&[(terms, slots.max(1), DType::F32), (stats, 12, DType::F32), (total, 1, DType::F32)], OP)?;
+    check_buf(terms, slots.max(1), DType::F32, "det_aux_reduce terms")?;
+    check_buf(stats, 12, DType::F32, "det_aux_reduce stats")?;
+    check_buf(total, 1, DType::F32, "det_aux_reduce total")?;
     let k = ctx.kernel(&AUX_REDUCE, Spec::new().subgroups(use_subgroups(ctx)))?;
     ctx.dispatch(&k, &[terms, stats, total], &Params::new().uz(slots)?.f(scale_num), [1, 1, 1])
 }

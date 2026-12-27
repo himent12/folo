@@ -199,7 +199,7 @@ pub fn group_norm_film_act(
             cfg.batch,
             cfg.channels,
             cfg.dtype,
-            false,
+            None,
             OP,
         )?;
     }

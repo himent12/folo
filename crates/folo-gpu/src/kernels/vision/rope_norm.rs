@@ -15,10 +15,11 @@
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
+use crate::kernels::gemm::check_dtype;
 use crate::kernels::layer_norm::check_eps;
 use crate::kernels::{
-    check_dtypes, check_storage_buf, check_storage_bufs, check_storage_slots, check_u32_span, emit_binds,
-    prod, push_f, push_uz, scalar_io, spec_opt_flags,
+    check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_f, push_uz, scalar_io,
+    spec_opt_flags,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -97,10 +98,11 @@ pub fn qk_rmsnorm_rope2d(
     cfg: QkRmsNormRope2dConfig,
 ) -> Result<()> {
     const OP: &str = "qk_rmsnorm_rope2d";
-    check_dtypes(ctx, &[cfg.x_dtype, cfg.table_dtype], OP)?;
+    check_dtype(ctx, cfg.x_dtype, OP)?;
     if weight.is_some() {
-        check_dtypes(ctx, &[cfg.w_dtype], OP)?;
+        check_dtype(ctx, cfg.w_dtype, OP)?;
     }
+    check_dtype(ctx, cfg.table_dtype, OP)?;
     check_eps(cfg.eps, OP)?;
     check_storage_slots(ctx, 7, OP)?;
     if cfg.head_dim < 4 || !cfg.head_dim.is_multiple_of(4) {
@@ -114,24 +116,22 @@ pub fn qk_rmsnorm_rope2d(
     let total_rows = prod(&[cfg.batch, cfg.heads, t_len])?;
     let total_elems = prod(&[total_rows, cfg.head_dim])?;
     let (h_elems, w_elems) = (prod(&[cfg.grid_h, q])?, prod(&[cfg.grid_w, q])?);
-    check_storage_bufs(
-        &[
-            (x, total_elems, cfg.x_dtype),
-            (y, total_elems, cfg.x_dtype),
-            (cos_h, h_elems, cfg.table_dtype),
-            (sin_h, h_elems, cfg.table_dtype),
-            (cos_w, w_elems, cfg.table_dtype),
-            (sin_w, w_elems, cfg.table_dtype),
-        ],
-        OP,
-    )?;
+    check_storage_buf(x, total_elems, cfg.x_dtype, OP)?;
+    check_storage_buf(y, total_elems, cfg.x_dtype, OP)?;
     if let Some(w) = weight {
         check_storage_buf(w, cfg.head_dim, cfg.w_dtype, OP)?;
     }
+    check_storage_buf(cos_h, h_elems, cfg.table_dtype, OP)?;
+    check_storage_buf(sin_h, h_elems, cfg.table_dtype, OP)?;
+    check_storage_buf(cos_w, w_elems, cfg.table_dtype, OP)?;
+    check_storage_buf(sin_w, w_elems, cfg.table_dtype, OP)?;
     if total_elems == 0 {
         return Ok(());
     }
-    check_u32_span(total_elems.max(h_elems).max(w_elems), OP)?;
+    check_u32_span(total_elems, OP)?;
+    check_u32_span(total_rows, OP)?;
+    check_u32_span(h_elems, OP)?;
+    check_u32_span(w_elems, OP)?;
 
     let (grp, cache) = select_grp(cfg.head_dim);
     let workgroups = total_rows.div_ceil((256 / grp) as usize);

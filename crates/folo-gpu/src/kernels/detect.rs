@@ -2,7 +2,7 @@
 //! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
 use super::strided::FN_F16_DECODE;
-use super::{check_buf, check_bufs, prod, push_f, push_uz, use_subgroups, wgsl_sum8};
+use super::{check_buf, prod, push_f, push_uz, use_subgroups, wgsl_sum8};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -651,7 +651,8 @@ pub fn dfl_stats(
     if in_e.max(out_e) > u32::MAX as usize {
         return Err(ov());
     }
-    check_bufs(&[(box_raw, in_e, dtype), (out, out_e, DType::F32)], "dfl_stats")?;
+    check_buf(box_raw, in_e, dtype, "dfl_stats box_raw")?;
+    check_buf(out, out_e, DType::F32, "dfl_stats output")?;
     if batch == 0 {
         return Ok(());
     }
@@ -694,9 +695,14 @@ fn dispatch_candidates(
     if dec.max(words) > u32::MAX as usize {
         return Err(ov());
     }
-    check_bufs(&[(decoded, dec, DType::F32), (out, words, DType::F32)], op)?;
     if let Some((iou_raw, dt)) = iou {
-        check_buf(iou_raw, if dt == DType::F16 { ba.div_ceil(2) } else { ba }, DType::F32, op)?;
+        check_buf(decoded, dec, DType::F32, "candidates_iou decoded_ca")?;
+        let packed = if dt == DType::F16 { ba.div_ceil(2) } else { ba };
+        check_buf(iou_raw, packed, DType::F32, "candidates_iou iou_raw")?;
+        check_buf(out, words, DType::F32, "candidates_iou output")?;
+    } else {
+        check_buf(decoded, dec, DType::F32, "candidates decoded")?;
+        check_buf(out, words, DType::F32, "candidates output")?;
     }
     if batch == 0 {
         return Ok(());
@@ -784,6 +790,28 @@ mod tests {
             dfl_gain: 1.5,
             ..DetectDesc::base(1, 100, 2)
         }
+    }
+
+    #[test]
+    fn candidate_iou_is_checked_before_the_output() {
+        let Some(ctx) = crate::tests::ctx() else { return };
+        let anchors = 128;
+        let decoded = ctx.alloc((6 * anchors * 4) as u64).unwrap();
+        assert!(ctx.dummy().size() < (anchors * 4) as u64);
+        let err = multi_label_candidates_iou(
+            &ctx,
+            decoded.raw(),
+            ctx.dummy(),
+            ctx.dummy(),
+            1,
+            anchors,
+            2,
+            anchors,
+            0.1,
+            DType::F32,
+        )
+        .unwrap_err();
+        assert!(matches!(err, GpuError::Shape(ref s) if s.starts_with("candidates_iou iou_raw:")), "{err}");
     }
 
     #[test]

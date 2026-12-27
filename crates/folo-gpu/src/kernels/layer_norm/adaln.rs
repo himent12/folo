@@ -55,31 +55,24 @@ fn adaln_view(p: Option<AdalnBuf<'_>>) -> Option<(&wgpu::Buffer, DType, usize, u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_adaln_common(
+fn check_adaln_params(
     ctx: &GpuContext,
     stats: &wgpu::Buffer,
     weight: Option<(&wgpu::Buffer, DType)>,
     bias: Option<(&wgpu::Buffer, DType)>,
     scale: Option<AdalnBuf<'_>>,
     shift: Option<AdalnBuf<'_>>,
-    (batch, s_len, d): (usize, usize, usize),
+    (batch, d, stats_len): (usize, usize, usize),
     dtype: DType,
     op: &'static str,
-) -> Result<(usize, usize, usize, bool)> {
-    check_dtype(ctx, dtype, op)?;
-    if d == 0 {
-        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
-    }
-    let outer = prod(&[batch, s_len])?;
-    let total = prod(&[outer, d])?;
-    let stats_len = prod(&[outer, 2])?;
+) -> Result<bool> {
     check_storage_buf(stats, stats_len, DType::F32, op)?;
     check_param_buf(ctx, weight, d, dtype, op)?;
     check_param_buf(ctx, bias, d, dtype, op)?;
     let vec4 = d.is_multiple_of(4);
-    check_strided_param_buf(ctx, adaln_view(scale), batch, d, dtype, vec4, op)?;
-    check_strided_param_buf(ctx, adaln_view(shift), batch, d, dtype, vec4, op)?;
-    Ok((outer, total, stats_len, vec4))
+    check_strided_param_buf(ctx, adaln_view(scale), batch, d, dtype, Some(vec4), op)?;
+    check_strided_param_buf(ctx, adaln_view(shift), batch, d, dtype, Some(vec4), op)?;
+    Ok(vec4)
 }
 
 fn dispatch_rw_pair(
@@ -119,11 +112,17 @@ pub fn layer_norm_adaln_forward(
     dtype: DType,
 ) -> Result<()> {
     let op = "layer_norm_adaln_forward";
+    check_dtype(ctx, dtype, op)?;
     check_eps(eps, op)?;
-    let (outer, total, stats_len, vec4) =
-        check_adaln_common(ctx, stats, weight, bias, scale, shift, (batch, s_len, d), dtype, op)?;
+    if d == 0 {
+        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
+    }
+    let outer = prod(&[batch, s_len])?;
+    let total = prod(&[outer, d])?;
+    let stats_len = prod(&[outer, 2])?;
     check_storage_buf(x, total, dtype, op)?;
     check_storage_buf(y, total, dtype, op)?;
+    let vec4 = check_adaln_params(ctx, stats, weight, bias, scale, shift, (batch, d, stats_len), dtype, op)?;
     check_storage_slots(ctx, 7, op)?;
     if total == 0 {
         return Ok(());
@@ -202,15 +201,21 @@ pub fn layer_norm_adaln_backward(
     dtype: DType,
 ) -> Result<()> {
     let op = "layer_norm_adaln_backward";
-    let (outer, total, stats_len, vec4) =
-        check_adaln_common(ctx, stats, weight, bias, scale, None, (batch, s_len, d), dtype, op)?;
+    check_dtype(ctx, dtype, op)?;
+    if d == 0 {
+        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
+    }
+    let outer = prod(&[batch, s_len])?;
+    let total = prod(&[outer, d])?;
     let bd = prod(&[batch, d])?;
+    let stats_len = prod(&[outer, 2])?;
     for buf in [x, grad] {
         check_storage_buf(buf, total, dtype, op)?;
     }
     if let Some(dx_buf) = dx {
         check_storage_buf(dx_buf, total, dtype, op)?;
     }
+    let vec4 = check_adaln_params(ctx, stats, weight, bias, scale, None, (batch, d, stats_len), dtype, op)?;
     for opt in [dweight, dbias].into_iter().flatten() {
         check_storage_buf(opt, d, DType::F32, op)?;
     }

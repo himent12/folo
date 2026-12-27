@@ -21,7 +21,7 @@ pub use ws_repconv::{ws_repconv_fold_bwd, ws_repconv_fold_fwd};
 
 use super::detect::{MAX_REG_MAX, common_prelude};
 use super::{
-    check_buf, check_bufs, check_storage_slots, emit_binds, prod, push_uz, wgsl_1d, wgsl_packed_f16_load,
+    check_buf, check_storage_slots, emit_binds, prod, push_uz, wgsl_1d, wgsl_packed_f16_load,
     wgsl_packed_f16_word_main,
 };
 use crate::DType;
@@ -213,7 +213,9 @@ pub(crate) fn rgb_feedback<const MOTION: bool>(
     let n = prod(&[pixels, 3])?;
     let xe = check_u32_end(x_off, n, "RGB feedback: prediction range")?;
     let he = check_u32_end(hist_off, prod(&[pixels, cc])?, "RGB feedback: history range")?;
-    check_bufs(&[(raw, xe, dtype), (history, he, dtype), (out, n, dtype)], "RGB feedback")?;
+    check_buf(raw, xe, dtype, "RGB feedback prediction")?;
+    check_buf(history, he, dtype, "RGB feedback history")?;
+    check_buf(out, n, dtype, "RGB feedback output")?;
     let k = ctx.kernel(def, Spec::new().f16(dtype == DType::F16))?;
     let p = push_uz(Params::new(), &[pixels, hw, w, cc, x_off, hist_off])?;
     ctx.dispatch(&k, &[raw, history, out], &p, ctx.grid_1d(pixels as u64, if MOTION { 64 } else { 256 })?)
@@ -292,10 +294,9 @@ pub fn letterbox_rgb8(
     let taps_words = check_u32_end(d.taps, taps_len, "letterbox: taps range")?;
     let n = prod(&[ow, oh])?;
     let out_end = check_u32_end(d.out_offset, prod(&[n, 3])?, "letterbox: output range")?;
-    check_bufs(
-        &[(src, src_end.div_ceil(4), DType::F32), (taps, taps_words, DType::F32), (y, out_end, dtype)],
-        "letterbox",
-    )?;
+    check_buf(src, src_end.div_ceil(4), DType::F32, "letterbox source")?;
+    check_buf(taps, taps_words, DType::F32, "letterbox taps")?;
+    check_buf(y, out_end, dtype, "letterbox output")?;
     let (prefilter, pw, ph) = (fx > 1 || fy > 1, sw.div_ceil(fx), sh.div_ceil(fy));
     let pre_cells = (prefilter && fx.saturating_mul(fy) >= 4)
         .then(|| {
@@ -463,18 +464,13 @@ pub fn detect_candidates_with_iou_stats(
     let per_img = rec_words.checked_mul(anchors_n).and_then(|v| v.checked_add(1)).ok_or_else(too_many)?;
     let words = batch.checked_mul(per_img).ok_or_else(too_many)?;
     let box_ch = prod(&[4, rm])?;
-    check_bufs(
-        &[
-            (box_raw, prod(&[ba, box_ch])?, dtype),
-            (cls_raw, prod(&[ba, nc])?, dtype),
-            (anchors, prod(&[3, anchors_n])?, DType::F32),
-            (out, words, DType::F32),
-        ],
-        "detect_candidates",
-    )?;
+    check_buf(box_raw, prod(&[ba, box_ch])?, dtype, "detect box_raw")?;
+    check_buf(cls_raw, prod(&[ba, nc])?, dtype, "detect cls_raw")?;
     if let Some(iou) = iou_raw {
         check_buf(iou, ba, dtype, "detect iou_raw")?;
     }
+    check_buf(anchors, prod(&[3, anchors_n])?, DType::F32, "detect anchors")?;
+    check_buf(out, words, DType::F32, "detect output")?;
     if (words as u64).max(prod(&[ba, nc.max(box_ch)])? as u64) > u32::MAX as u64 {
         return Err(GpuError::Limit("detect_candidates: head too large".into()));
     }

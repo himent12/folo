@@ -10,10 +10,9 @@ use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::{
-    check_storage_buf, check_storage_slots, check_u32_span, prod, push_uz, reduce, spec_f16_flags, strided,
-    use_subgroups,
+    check_storage_buf, check_u32_span, prod, push_uz, reduce, spec_f16_flags, strided, use_subgroups,
 };
-use crate::pipeline::{Kernel, Params, Spec};
+use crate::pipeline::{Kernel, KernelDef, Params, Spec};
 
 /// Shape and normalisation parameters for [`qkv_qk_norm_rope2d_fwd`] and [`qkv_qk_norm_rope2d_bwd`].
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +124,13 @@ fn qkv_base_spec(
         .subgroups(sg)
 }
 
+fn check_buf_limit(ctx: &GpuContext, def: &KernelDef, op: &'static str) -> Result<()> {
+    if (ctx.caps().max_storage_buffers as usize) < def.storage.len() {
+        return Err(GpuError::Limit(format!("{op}: requires {} storage buffers", def.storage.len())));
+    }
+    Ok(())
+}
+
 fn check_qkv_weights(
     w_q: Option<&wgpu::Buffer>,
     w_k: Option<&wgpu::Buffer>,
@@ -186,7 +192,7 @@ pub fn qkv_qk_norm_rope2d_fwd(
         (true, false) => &QKV_ROPE_FWD,
         (true, true) => &QKV_ROPE_FWD_RSTD,
     };
-    check_storage_slots(ctx, def.storage.len() as u32, op)?;
+    check_buf_limit(ctx, def, op)?;
     let (total_items, part_elems, qkv_elems) = check_qkv_common(ctx, qkv, rope, cfg, op)?;
     for b in [q_out, k_out, v_out] {
         check_storage_buf(b, part_elems, cfg.x_dtype, op)?;
@@ -271,7 +277,7 @@ pub fn qkv_qk_norm_rope2d_bwd(
 
     if let Some(dqkv) = grads_out.dqkv {
         let def = if rope.is_some() { &QKV_ROPE_BWD_DX } else { &QKV_BWD_DX };
-        check_storage_slots(ctx, def.storage.len() as u32, op)?;
+        check_buf_limit(ctx, def, op)?;
         let t = pick_t(cfg.head_dim);
         let sg =
             cfg.qk_norm && (grads_in.dq.is_some() || grads_in.dk.is_some()) && t <= 32 && use_subgroups(ctx);
@@ -311,7 +317,7 @@ pub fn qkv_qk_norm_rope2d_bwd(
     }
     if need_wq || need_wk {
         let def = if rope.is_some() { &QKV_ROPE_BWD_DW } else { &QKV_BWD_DW };
-        check_storage_slots(ctx, def.storage.len() as u32, op)?;
+        check_buf_limit(ctx, def, op)?;
         let (col_groups, lim) = (cfg.head_dim.div_ceil(32), ctx.caps().max_workgroups_per_dim as usize);
         if col_groups > lim {
             return Err(GpuError::Limit(format!(

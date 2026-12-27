@@ -10,9 +10,9 @@ use std::fmt::Write as _;
 
 use super::detect::common_prelude;
 use super::{
-    WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_64, check_buf, check_bufs, check_dtypes, check_storage_slots,
-    check_u32_span, emit_binds, prod, push_f, push_uz, spec_f16_flags, typed_io, use_subgroups, wg_entry,
-    wg256_entry, wg256_reduce_sum_fn, wg256_reduce_sums, wgsl_sh_decls,
+    WGSL_ISNAN1, WGSL_ISNAN4, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, emit_binds, prod,
+    push_f, push_uz, spec_f16_flags, typed_io, use_subgroups, wg_entry, wg256_entry, wg256_reduce_sum_fn,
+    wg256_reduce_sums, wgsl_sh_decls,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -477,6 +477,13 @@ static VFM_FWD: KernelDef = KernelDef::generated("vfm_fwd", &[R, R, R, RW], gen_
 static VFM_COMBINE: KernelDef = KernelDef::generated("vfm_combine", &[R, RW, RW], gen_vfm_combine);
 static VFM_BWD: KernelDef = KernelDef::generated("vfm_bwd", &[R, R, R, R, R, RW], gen_vfm_bwd);
 
+fn check_u32_span(elems: usize, op: &'static str) -> Result<()> {
+    if elems > u32::MAX as usize {
+        return Err(GpuError::Limit(format!("{op}: tensor span {elems} exceeds u32")));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cwd_level_setup(
     ctx: &GpuContext,
@@ -494,7 +501,8 @@ fn cwd_level_setup(
     let rows = prod(&[b, c])?;
     let total = prod(&[rows, hw])?;
     check_u32_span(total, op)?;
-    check_bufs(&[(student, total, s_dtype), (teacher, total, t_dtype)], op)?;
+    check_buf(student, total, s_dtype, format_args!("{op} student"))?;
+    check_buf(teacher, total, t_dtype, format_args!("{op} teacher"))?;
     let vec4 = hw.is_multiple_of(4);
     let units = if vec4 { hw / 4 } else { hw };
     let spec =
@@ -527,7 +535,9 @@ fn vfm_setup(
         .and_then(|x| x.checked_add(1))
         .ok_or_else(|| GpuError::Limit(format!("{op}: span overflow")))?;
     check_u32_span(prod(&[bc1, hw])?, op)?;
-    check_bufs(&[(pred, elems, dtypes[0]), (target, elems, dtypes[1]), (mask, cells, dtypes[2])], op)?;
+    check_buf(pred, elems, dtypes[0], format_args!("{op} pred"))?;
+    check_buf(target, elems, dtypes[1], format_args!("{op} target"))?;
+    check_buf(mask, cells, dtypes[2], format_args!("{op} mask"))?;
     let vec4 = hw.is_multiple_of(4);
     let plane_units = if vec4 { hw / 4 } else { hw };
     let total_units = prod(&[b, plane_units])?;

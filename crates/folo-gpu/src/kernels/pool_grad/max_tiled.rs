@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::kernels::emit_binds;
-use crate::kernels::pooling::{maxpool_fits, wgsl_tile_main};
+use crate::kernels::pooling::maxpool_fits;
 use crate::pipeline::{Spec, SpecVal};
 
 const UNPACK_BW_V4: &str = "let g4 = vec4<f32>(X[o4]); let p01 = IDX[2u * o4]; let p23 = IDX[2u * o4 + 1u]; \
@@ -57,7 +57,9 @@ pub(super) fn gen_pool_bw_idx_tiled_vec4(kh: u32, kw: u32) -> String {
     let (ph, pw, load_v4) = (kh / 2, kw / 2, (16 + kh - 1) * 10);
     let load_sc = load_v4 * 4;
     format!(
-        "{}var<workgroup> sh_idx: array<u32, {load_sc}u>; var<workgroup> sh_g: array<f32, {load_sc}u>;\n{}\n\
+        "{}var<workgroup> sh_idx: array<u32, {load_sc}u>; var<workgroup> sh_g: array<f32, {load_sc}u>;\n\
+         @compute @workgroup_size(8, 16) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
          \x20 let h = pu(1u); let w4 = pu(2u); let tiles_x = pu(3u); let tiles_y = pu(4u);\n\
          \x20 let tx4_0 = (tile_id % tiles_x) * 8u; let tmp = tile_id / tiles_x; let ty0 = (tmp % tiles_y) * 16u; let base4 = (tmp / tiles_y) * h * w4; let tid = lid.y * 8u + lid.x;\n\
          \x20 if (valid) {{ for (var idx = tid; idx < {load_v4}u; idx += 128u) {{\n\
@@ -71,7 +73,6 @@ pub(super) fn gen_pool_bw_idx_tiled_vec4(kh: u32, kw: u32) -> String {
          \x20   for (var dy = 0u; dy < {kh}u; dy++) {{ let row = (lid.y + dy) * 40u + col0;\n{}    }}\n\
          \x20   Y[base4 + iy * w4 + ix4] = vec4<T>(vec4<f32>(a0, a1, a2, a3));\n  }}\n}}\n",
         emit_binds(&[("X", "vec4<T>"), ("IDX", "vec4<u32>")], &[("Y", "vec4<T>")]),
-        wgsl_tile_main(8, 16),
         emit_bw_dx_loop(kw, "row", false),
     )
 }
@@ -80,7 +81,9 @@ pub(super) fn gen_pool_bw_idx_tiled_vec4(kh: u32, kw: u32) -> String {
 pub(super) fn gen_pool_bw_idx_tiled() -> String {
     format!(
         "{}const LOAD_H: u32 = 16u + KH - 1u; const LOAD_W: u32 = 16u + KW - 1u; const LOAD_N: u32 = LOAD_H * LOAD_W;\n\
-         var<workgroup> sh_idx: array<u32, LOAD_N>; var<workgroup> sh_g: array<f32, LOAD_N>;\n{}\n\
+         var<workgroup> sh_idx: array<u32, LOAD_N>; var<workgroup> sh_g: array<f32, LOAD_N>;\n\
+         @compute @workgroup_size(16, 16) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
          \x20 let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u); let ph = i32(pu(5u)); let pw = i32(pu(6u)); let tiles_x = pu(7u); let tiles_y = pu(8u);\n\
          \x20 let tx0 = (tile_id % tiles_x) * 16u; let tmp = tile_id / tiles_x; let ty0 = (tmp % tiles_y) * 16u; let p = tmp / tiles_y;\n\
          \x20 let gbase = p * oh * ow; let oy_base = i32(ty0) + ph - i32(KH - 1u); let ox_base = i32(tx0) + pw - i32(KW - 1u);\n\
@@ -94,7 +97,6 @@ pub(super) fn gen_pool_bw_idx_tiled() -> String {
          \x20   for (var dy = 0u; dy < KH; dy++) {{ let row = (lid.y + dy) * LOAD_W + lid.x; for (var dx = 0u; dx < KW; dx++) {{ if (sh_idx[row + dx] == own) {{ acc += sh_g[row + dx]; }} }} }}\n\
          \x20   Y[(p * h + iy) * w + ix] = T(acc); }}\n}}\n",
         emit_binds(&[("X", "T"), ("IDX", "u32")], &[("Y", "T")]),
-        wgsl_tile_main(16, 16),
     )
 }
 
