@@ -61,10 +61,10 @@ impl Iterator for TrainEpochIter {
     }
 }
 
-/// Normalize a frozen [`WorldVae`] onto `device` in `F32` eval mode for latent encoding and validation.
-pub(super) fn prepare_frozen_vae(mut vae: WorldVae, device: Device) -> Result<WorldVae> {
-    if vae.weight_dtype() != DType::F32 {
-        vae.to_dtype(DType::F32)?;
+/// Set a frozen [`WorldVae`] to the requested evaluation precision and device, in that order.
+pub fn prepare_frozen_vae(mut vae: WorldVae, dtype: DType, device: Device) -> folo_nn::Result<WorldVae> {
+    if vae.weight_dtype() != dtype {
+        vae.to_dtype(dtype)?;
     }
     if vae.device() != device {
         vae.to_device(device)?;

@@ -213,14 +213,14 @@ impl WorldTrainConfig {
 
     /// Build the WSD [`LrSchedule`] with `warmup_bias_lr = 0.0` for `steps_per_epoch` optimizer steps/epoch.
     pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> {
-        super::build_wsd_schedule(
+        Ok(super::build_wsd_schedule(
             self.epochs,
             steps_per_epoch,
             self.lrf,
             self.warmup_iters,
             self.wsd_decay_fraction,
             self.wsd_tail,
-        )
+        )?)
     }
 
     /// Build the configured optimizer over [`StandardGroups::from_module`].

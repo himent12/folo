@@ -202,27 +202,7 @@ impl PrevN3Cache {
     }
 }
 
-pub(super) fn effective_self_forcing_prob(
-    step: u64,
-    warmup_iters: u64,
-    target_prob: f32,
-    ramp_epochs: u32,
-    steps_per_epoch: u64,
-) -> f32 {
-    if target_prob <= 0.0 || step < warmup_iters {
-        return 0.0;
-    }
-    if ramp_epochs == 0 {
-        return target_prob;
-    }
-    let ramp_steps = (ramp_epochs as u64).saturating_mul(steps_per_epoch.max(1));
-    let post_warmup = step.saturating_sub(warmup_iters);
-    if post_warmup >= ramp_steps {
-        target_prob
-    } else {
-        ((post_warmup as f64 / ramp_steps as f64) * target_prob as f64) as f32
-    }
-}
+pub(super) use folo_world::train::effective_self_forcing_prob;
 
 pub(super) type BatchFrameBoxes = Vec<Vec<FrameBox>>;
 

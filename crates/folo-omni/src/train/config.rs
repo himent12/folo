@@ -6,7 +6,7 @@ use folo_core::Device;
 use folo_data::AugmentConfig;
 use folo_data::world::{ActionSpace, FlipActionMap, SequenceAugmentConfig};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, StandardGroups};
-use folo_nn::{DecayKind, EmaPowerConfig, LrSchedule, WsdTail};
+use folo_nn::{EmaPowerConfig, LrSchedule, WsdTail};
 use folo_world::{SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 use serde::{Deserialize, Serialize};
 
@@ -426,18 +426,14 @@ impl OmniTrainConfig {
 
     /// Build the WSD [`LrSchedule`] for `steps_per_epoch` optimizer steps per epoch.
     pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> {
-        let warmup = self.warmup_iters(steps_per_epoch);
-        let sched = LrSchedule::with_warmup_iters(
-            DecayKind::Wsd,
-            self.epochs as u64,
-            steps_per_epoch.max(1),
+        Ok(folo_world::train::build_wsd_schedule(
+            self.epochs,
+            steps_per_epoch,
             self.lr_min_ratio,
-            warmup,
-            0.0,
-            0.9,
-        )?
-        .with_wsd(self.wsd_decay_fraction, self.wsd_tail)?;
-        Ok(sched)
+            self.warmup_iters(steps_per_epoch),
+            self.wsd_decay_fraction,
+            self.wsd_tail,
+        )?)
     }
 
     /// Build the configured optimizer (`AdamW` or `MuSgd`) over [`StandardGroups::from_module`],

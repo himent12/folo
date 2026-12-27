@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use folo_api::{WorldEvent, WorldLoss};
+use folo_core::DType;
 use folo_core::rng::Rng;
 use folo_data::world::{ActionSpace, WorldDataset};
 use folo_nn::amp::GradScaler;
@@ -171,7 +172,7 @@ impl WorldTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
         Self::validate_latent_inputs(&cfg, &vae, train_ds.action_space(), val_ds.as_deref())?;
-        let vae = prepare_frozen_vae(vae, cfg.device)?;
+        let vae = prepare_frozen_vae(vae, DType::F32, cfg.device)?;
         let encode_batch = auto_latent_encode_batch(&vae, cfg.model.image_size);
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(
             train_ds.as_ref(),
@@ -192,7 +193,7 @@ impl WorldTrainer {
     ) -> Result<Self> {
         Self::validate_latent_inputs(&cfg, &vae, cache.action_space(), val_ds.as_deref())?;
         validate_latent_cache_compat(&cfg.model, &vae, &cache, cfg.augment.flip_lr > 0.0)?;
-        let vae = prepare_frozen_vae(vae, cfg.device)?;
+        let vae = prepare_frozen_vae(vae, DType::F32, cfg.device)?;
         let train_has_rewards = cache.has_rewards();
         let train_has_dones = cache.has_dones();
         let action_space = cache.action_space().clone();
