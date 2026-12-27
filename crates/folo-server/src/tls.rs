@@ -1,4 +1,4 @@
-//! Native TLS configuration and HTTPS serving for `folo serve` (`rustls` + `ring`).
+//! Native TLS configuration and HTTPS serving for `folo serve` (`rustls` + `aws-lc-rs`).
 
 use std::fmt;
 use std::future::Future;
@@ -108,19 +108,20 @@ impl TlsConfig {
     ) -> Result<Self, TlsError> {
         let certs = parse_certs(cert_pem, cert_label)?;
         let key = parse_key(key_pem, key_label)?;
-        let mut config =
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| {
-                    TlsError::new(
-                        TlsErrorKind::Config,
-                        format!("could not initialize TLS protocol versions: {e}"),
-                        "check your TLS certificate and key configuration",
-                    )
-                })?
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .map_err(|e| map_rustls_error(e, cert_label, key_label))?;
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            TlsError::new(
+                TlsErrorKind::Config,
+                format!("could not initialize TLS protocol versions: {e}"),
+                "check your TLS certificate and key configuration",
+            )
+        })?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| map_rustls_error(e, cert_label, key_label))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self { server: Arc::new(config) })
     }
@@ -446,6 +447,58 @@ mod tests {
         assert_eq!(
             TlsConfig::from_pem(trailing_bad.as_bytes(), leaf_key_pem.as_bytes()).unwrap_err().kind(),
             TlsErrorKind::InvalidCert
+        );
+    }
+
+    #[test]
+    fn negotiates_hybrid_x25519_mlkem768_with_folo_client() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (cert_pem, key_pem) = generate_self_signed("127.0.0.1");
+        let tls = TlsConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+        let server_cfg = tls.server_config();
+        assert_eq!(
+            server_cfg.crypto_provider().kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "TlsConfig must prefer hybrid X25519MLKEM768 key exchange"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req).unwrap();
+            let kx = stream.conn.negotiated_key_exchange_group().map(|g| g.name());
+            let body = br#"{"status":"ok","version":"0.1.0","mock":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+            kx
+        });
+
+        let client = folo_client::Client::with_tls_ca_pem(
+            &format!("https://{addr}"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            cert_pem.as_bytes(),
+        )
+        .unwrap();
+        let health: folo_api::Health = client.get("/health").unwrap();
+        assert_eq!(health.status, "ok");
+        assert_eq!(
+            srv.join().unwrap(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "folo_client -> TlsConfig handshake must negotiate hybrid X25519MLKEM768"
         );
     }
 }

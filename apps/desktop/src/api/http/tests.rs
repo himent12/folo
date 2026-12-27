@@ -938,3 +938,49 @@ fn forget_model_arch_evicts_cached_header_for_reprobe() {
     assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo-n"));
     assert!(requests.recv().unwrap().starts_with("GET /api/models/m_1 "));
 }
+
+#[test]
+fn tls_config_prefers_hybrid_x25519_mlkem768_and_initiates_tls_handshake() {
+    let cfg1 = super::tls_config();
+    let cfg2 = super::tls_config();
+    let p1 = cfg1.unversioned_rustls_crypto_provider().as_ref().expect("provider attached");
+    let p2 = cfg2.unversioned_rustls_crypto_provider().as_ref().expect("provider attached");
+    assert!(std::sync::Arc::ptr_eq(p1, p2));
+    assert_eq!(p1.kx_groups.first().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_srv = std::sync::Arc::clone(&done);
+    let srv = std::thread::spawn(move || {
+        let mut headers = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut hdr = [0u8; 2];
+                    if s.read_exact(&mut hdr).is_ok() {
+                        headers.push(hdr);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if done_srv.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        headers
+    });
+    let url = format!("https://{addr}");
+    assert!(HttpBackend::new(&url).health().is_err());
+    assert!(runs_now(&url).is_none());
+    assert_eq!(super::server::probe_through(&url, None), Probe::Nothing);
+    done.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(srv.join().unwrap(), vec![[0x16, 0x03]; 3], "expected TLS handshake records from aws-lc-rs");
+}

@@ -53,7 +53,8 @@ folo-data = { path = "../../crates/folo-data" }
 folo-gpu = { path = "../../crates/folo-gpu" }
 folo-nn = { path = "../../crates/folo-nn" }
 folo-vision = { path = "../../crates/folo-vision" }
-ureq = { version = "3", features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["gzip", "json", "rustls-no-provider", "rustls-webpki-roots"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: decimal numbers round correctly, as JavaScript's do, so a custom theme's numbers (and its range

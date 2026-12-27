@@ -90,6 +90,7 @@ impl Api {
             .max_redirects_will_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(timeout))
+            .tls_config(folo_client::ureq_tls_config())
             .build()
             .into();
         Api { agent, service }
@@ -271,6 +272,7 @@ fn status_agent() -> &'static ureq::Agent {
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(STATUS_TIMEOUT))
+            .tls_config(folo_client::ureq_tls_config())
             .build()
             .into()
     })
@@ -513,5 +515,53 @@ mod tests {
         );
         srv.join().unwrap();
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn https_agents_initiate_tls_client_hello_with_configured_provider() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = std::thread::spawn(move || {
+            let mut headers = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut hdr = [0u8; 2];
+                        if s.read_exact(&mut hdr).is_ok() {
+                            headers.push(hdr);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if done_srv.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            headers
+        });
+        let url = format!("https://{addr}/probe");
+        assert!(Api::with_timeout("test", Duration::from_secs(2)).get(&url, "").is_err());
+        assert!(status_of(&url).is_err());
+        done.store(true, Ordering::Release);
+        assert_eq!(
+            srv.join().unwrap(),
+            vec![[0x16, 0x03]; 2],
+            "expected TLS handshake records from aws-lc-rs"
+        );
     }
 }

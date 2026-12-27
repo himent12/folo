@@ -54,15 +54,15 @@ bare `cargo test` there builds only the app.
 - **`desktop (linux)`**: clippy and the tests of the workspace (through `tools/test-tmp.sh`) on Linux, where the winit backend and cosmic-text are
   plain dependencies. Every test is headless, so no display is needed. Building needs no system package: wayland
   and Xlib are loaded at run time (`wayland-sys` and `tiny-xlib` on their `dlopen` features; pkg-config is only
-  asked for the library folder and may be missing), `drm-sys` ships its bindings, and the only C code (ring, for
-  the HTTP client's TLS) needs the runner's C compiler. Then a smoke test: `folo-desktop --scenario overview
+  asked for the library folder and may be missing), `drm-sys` ships its bindings, and the C crypto code (`aws-lc-sys`, for
+  the HTTP client's TLS) needs only the runner's C compiler. Then a smoke test: `folo-desktop --scenario overview
   --shot <png>` must exit 0 and write a 1280 x 800 PNG, which runs the whole UI stack (runtime, layout,
   cosmic-text, the renderer) on the headless platform.
 - **macOS, in the Linux job:** `apps/desktop/tools/cross-check.sh` with `CROSS_TARGETS="aarch64-apple-darwin
   x86_64-apple-darwin"` runs `cargo check` and `cargo clippy -D warnings` on folo-ui for both targets. This proves
   that folo-ui (the winit backend and cosmic-text on macOS, AppKit through objc2) type-checks and lints for macOS.
   It does not prove that it links or runs there: nothing is linked or run on macOS, and no macOS runner is used.
-  The app crate is not checked for macOS: ring (the HTTP client's TLS) compiles C for the target in its build
+  The app crate is not checked for macOS: `aws-lc-sys` (the HTTP client's TLS) compiles C for the target in its build
   script, so `cargo check -p folo-desktop --target aarch64-apple-darwin` needs a C compiler for macOS. On
   Windows it fails there (`failed to find tool "cc"`); a Linux runner has no macOS SDK either.
 

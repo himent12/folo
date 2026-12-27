@@ -62,6 +62,7 @@ pub(crate) fn http_agent(connect: Duration, read: Duration) -> ureq::Agent {
         .timeout_per_write(Some(read))
         .timeout_recv_response(Some(read))
         .timeout_per_read(Some(read))
+        .tls_config(folo_client::ureq_tls_config())
         .build()
         .into()
 }
@@ -594,5 +595,48 @@ mod tests {
             (short.chars().count(), w1, format!("\r{short}{}", " ".repeat(w1 - w2)))
         );
         assert_eq!(render_progress_clear(w2, max_w), format!("\r{}\r", " ".repeat(w2)));
+    }
+
+    #[test]
+    fn http_agent_initiates_tls_client_hello_with_configured_provider() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = std::thread::spawn(move || {
+            let mut headers = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut hdr = [0u8; 2];
+                        if s.read_exact(&mut hdr).is_ok() {
+                            headers.push(hdr);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if done_srv.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            headers
+        });
+        let agent = http_agent(Duration::from_secs(2), Duration::from_secs(2));
+        assert!(agent.get(&format!("https://{addr}/weights")).call().is_err());
+        done.store(true, Ordering::Release);
+        assert_eq!(srv.join().unwrap(), vec![[0x16, 0x03]]);
     }
 }

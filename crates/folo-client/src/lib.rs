@@ -9,7 +9,7 @@ pub mod world;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use folo_api::{ApiError, ErrorBody};
@@ -129,6 +129,20 @@ impl std::fmt::Display for TlsCaError {
 }
 
 impl std::error::Error for TlsCaError {}
+
+/// Shared `aws-lc-rs` crypto provider for rustls (enables hybrid post-quantum `X25519MLKEM768` key exchange).
+pub fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())))
+}
+
+/// Default `ureq` TLS configuration using [`tls_crypto_provider`] (`aws-lc-rs`) and bundled WebPKI roots.
+pub fn ureq_tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(tls_crypto_provider())
+        .build()
+}
 
 /// A validated custom PEM CA bundle for [`Client::with_tls_ca`] (self-signed or private-CA `https://` workers).
 #[derive(Clone)]
@@ -286,19 +300,20 @@ impl Client {
     }
 
     fn build(base: &str, connect: Duration, request: Duration, ca: Option<&TlsCa>) -> Client {
+        let mut tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(tls_crypto_provider());
+        if let Some(ca) = ca {
+            tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&ca.certs));
+        }
         // Never follow redirects: FOLO endpoints do not redirect, and following one could hit an unexpected host.
-        let mut builder = ureq::Agent::config_builder()
+        let builder = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
             .timeout_connect(Some(connect))
-            .timeout_global(Some(request));
-        if let Some(ca) = ca {
-            let tls = ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::new_with_certs(&ca.certs))
-                .build();
-            builder = builder.tls_config(tls);
-        }
+            .timeout_global(Some(request))
+            .tls_config(tls.build());
         Client {
             base: base.trim_end_matches('/').to_string(),
             token: None,

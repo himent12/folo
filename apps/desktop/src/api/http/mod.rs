@@ -7,7 +7,7 @@ mod world;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::sync::{Mutex, atomic::Ordering, mpsc::channel};
+use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering, mpsc::channel};
 use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -27,6 +27,16 @@ fn json<T: DeserializeOwned>(body: &mut ureq::Body, limit: u64) -> Result<T, ure
     serde_json::from_slice(&body.with_config().limit(limit).read_to_vec()?).map_err(ureq::Error::Json)
 }
 
+pub(super) fn tls_config() -> ureq::tls::TlsConfig {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    let provider =
+        Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())));
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .build()
+}
+
 fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -34,6 +44,7 @@ fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Optio
         .timeout_global(global)
         .timeout_recv_response(recv)
         .timeout_per_read(per_read)
+        .tls_config(tls_config())
         .build()
         .into()
 }

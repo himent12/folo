@@ -9,7 +9,7 @@ folo-cli and folo-mcp sit on it. The contracts live elsewhere and are not repeat
 
 ```text
 lib.rs             Server: the router and its middleware, Options, AppState, serve / serve_tls
-tls.rs             native TLS (rustls + ring): TlsConfig PEM validation and HTTPS accept / graceful drain loop
+tls.rs             native TLS (rustls + aws-lc-rs): TlsConfig PEM validation and HTTPS accept / graceful drain loop
 routes/            handler modules grouped by area (`mod.rs`, `system.rs`, `assets.rs`, `infer.rs`, `runs.rs`,
                    `bench_label.rs`, `world.rs`, `rl.rs`); `routes::blocking` runs a Store call on tokio's blocking
                    pool; `mod.rs` reports full request paths via `OriginalUri` on 404/405; `assets.rs` serves weak-ETag

@@ -43,6 +43,7 @@ pub fn runs_now(url: &str) -> Option<Vec<Run>> {
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_millis(500)))
         .timeout_global(Some(Duration::from_secs(1)))
+        .tls_config(super::tls_config())
         .build()
         .into();
     let mut r = agent
@@ -123,6 +124,7 @@ fn probe_with_found(url: &str, health: &str, proxy: Option<ureq::Proxy>, found: 
         .timeout_connect(Some(connect))
         .timeout_global(Some(Duration::from_secs(10)))
         .proxy(proxy)
+        .tls_config(super::tls_config())
         .build();
     let (agent, retry_connect) = match found {
         Found::Listener(Some(conn)) => {

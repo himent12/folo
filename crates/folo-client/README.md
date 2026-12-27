@@ -15,13 +15,13 @@ upload protocol's `/uploads` family): paths are relative to `/api`, most request
 JSON (with binary byte methods for uploads, downloads, and multipart payloads), non-2xx error answers decode the JSON
 error envelope `{ "error": { code, message, hint } }` (while `get_range` also handles bodyless RFC 9110 statuses such
 as `412` / `416` on `/weights`), and a token is sent as
-`Authorization: Bearer`. `http://` and `https://` (rustls) both work.
+`Authorization: Bearer`. `http://` and `https://` (`rustls` + `aws-lc-rs`) both work.
 
 ## Where things are
 
 | path | what it holds |
 |---|---|
-| `src/lib.rs` | `Client` (`get`, `post`, `put` (bytes), `put_json`, `delete`, raw bytes, `get_range`, custom CA via `with_tls_ca_pem` / `with_tls_ca_file`), `Error` (`is_unreachable`, `is_transient`, `code`), the codes `UNREACHABLE` and `NOT_FOLO`, `encode` for path segments |
+| `src/lib.rs` | `Client` (`get`, `post`, `put` (bytes), `put_json`, `delete`, raw bytes, `get_range`, custom CA via `with_tls_ca_pem` / `with_tls_ca_file`), `tls_crypto_provider` / `ureq_tls_config` (`aws-lc-rs` rustls defaults), `Error` (`is_unreachable`, `is_transient`, `code`), the codes `UNREACHABLE` and `NOT_FOLO`, `encode` for path segments |
 | `src/sse.rs` | Blocking Server-Sent Events (`Client::stream_sse`, `SseMessage`, `SseEnd`) with bounded read windows |
 | `src/transfer.rs` | `upload` (a stream a caller produces, sent in parts, resumed after a lost answer), `download` (a file fetched with `Range` requests into a temporary file, renamed into place), `remove_partial`, `Control` (progress, stop, backoff) |
 | `src/world.rs` | World-model remote orchestration helpers (`upload_world_dataset`, `create_world_run`, `stream_world_events`, `world_run_metrics`, `world_run_samples`, `world_run_sample_png`, `download_world_model_weights`) |
