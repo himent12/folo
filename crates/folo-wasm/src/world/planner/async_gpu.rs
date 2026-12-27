@@ -12,6 +12,7 @@ use folo_core::{Tensor, no_grad};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_gpu::GpuContext;
+use folo_world::planner::{best_branch, exhaustive_sequences};
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutState, BatchedRolloutStep, PlanResult, PlannerConfig, PlannerKind,
     RolloutState, SampleConfig, symexp_f32,
@@ -520,32 +521,14 @@ async fn plan_exhaustive_async(
     let ActionSpace::Discrete { names } = action_space else {
         return Err("Exhaustive planner requires ActionSpace::Discrete".into());
     };
-    let num_actions = names.len();
-    let horizon = config.horizon;
-    let total_branches = checked_pow_usize(num_actions, horizon)
-        .ok_or_else(|| format!("Exhaustive planner: {num_actions}^{horizon} overflows usize"))?;
-    let mut sequences = Vec::with_capacity(total_branches);
-    for idx in 0..total_branches {
-        let mut seq = vec![Action::Discrete(0); horizon];
-        let mut rem = idx;
-        for step in (0..horizon).rev() {
-            seq[step] = Action::Discrete((rem % num_actions) as u32);
-            rem /= num_actions;
-        }
-        sequences.push(seq);
-    }
-
+    let sequences = exhaustive_sequences(names.len(), config.horizon, config.max_branches)?;
     let eval = evaluate_trajectories_async(engine, root_state, &sequences, config, 0, gpu).await?;
-    let (best_idx, &best_ret) = eval
-        .returns
-        .iter()
-        .enumerate()
-        .fold((0, &eval.returns[0]), |(bi, br), (i, r)| if r > br { (i, r) } else { (bi, br) });
+    let best_idx = best_branch(&eval.returns);
     build_plan_result(
         sequences[best_idx].clone(),
-        best_ret,
+        eval.returns[best_idx],
         eval.survivals[best_idx],
-        total_branches,
+        sequences.len(),
         eval.imagined_steps,
     )
 }
@@ -573,10 +556,6 @@ pub(super) fn build_plan_result(
         branches_evaluated,
         imagined_steps,
     })
-}
-
-fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {
-    (0..exp).try_fold(1usize, |acc, _| acc.checked_mul(base))
 }
 
 #[inline]

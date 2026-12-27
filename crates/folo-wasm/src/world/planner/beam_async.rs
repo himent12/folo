@@ -7,12 +7,13 @@ use folo_core::rng::Rng;
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_gpu::GpuContext;
+use folo_world::planner::{branch_factor, expand_beam_actions};
 use folo_world::{BatchedNoiseMode, BatchedRolloutState, PlanResult, PlannerConfig, RolloutState};
 
 use super::super::engine::BatchedWorldEngine;
 use super::async_gpu::{
-    AsyncTrajectoryAccumulator, build_plan_result, cmp_desc_f64, download_and_accumulate_steps, midpoint_vec,
-    pad_actions, prepare_step_score_tensors, sorted_indices,
+    AsyncTrajectoryAccumulator, build_plan_result, cmp_desc_f64, download_and_accumulate_steps, pad_actions,
+    prepare_step_score_tensors, sorted_indices,
 };
 use crate::detector::err;
 
@@ -35,7 +36,9 @@ struct BeamCtx<'a> {
 impl BeamCtx<'_> {
     fn expand(&self, p_idx: usize, h: usize, parent_last: Option<&Action>, rng: &mut Rng) -> Vec<Action> {
         let hint = (p_idx == 0).then(|| self.warm_start.and_then(|ws| ws.get(h))).flatten();
-        expand_actions(self.action_space, self.k, self.config.init_std, hint, parent_last, rng)
+        expand_beam_actions(self.action_space, self.k, hint, parent_last, rng, |center, noise| {
+            center + self.config.init_std * noise
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -79,10 +82,7 @@ pub(super) async fn plan_beam_async(
     warm_start: Option<&[Action]>,
     gpu: Option<&GpuContext>,
 ) -> Result<(PlanResult, Vec<Action>), String> {
-    let k = match action_space {
-        ActionSpace::Discrete { names } => names.len(),
-        ActionSpace::Continuous { .. } => config.continuous_branch_factor,
-    };
+    let k = branch_factor(action_space, config);
     let ctx = BeamCtx { action_space, config, k, warm_start, gpu };
     if engine.batch_size() >= config.beam_width.saturating_mul(k) {
         plan_beam_in_place_async(engine, root_state, &ctx, rng).await
@@ -249,41 +249,4 @@ async fn plan_beam_chunked_async(
     }
 
     finish_beam(&beams[0], branches_evaluated, imagined_steps)
-}
-
-fn expand_actions(
-    action_space: &ActionSpace,
-    k: usize,
-    init_std: f32,
-    nominal_hint: Option<&Action>,
-    parent_last: Option<&Action>,
-    rng: &mut Rng,
-) -> Vec<Action> {
-    match action_space {
-        ActionSpace::Discrete { names } => (0..names.len()).map(|a| Action::Discrete(a as u32)).collect(),
-        ActionSpace::Continuous { dim, low, high, .. } => {
-            let midpoint = midpoint_vec(*dim, low, high);
-            let center: Vec<f32> = match nominal_hint.or(parent_last) {
-                Some(Action::Continuous(vals)) if vals.len() == *dim => {
-                    vals.iter().enumerate().map(|(d, &v)| v.clamp(low[d], high[d])).collect()
-                }
-                _ => midpoint.clone(),
-            };
-            let mut out = Vec::with_capacity(k);
-            out.push(Action::Continuous(center.clone()));
-            for idx in 1..k {
-                let anchor = if nominal_hint.is_none() && parent_last.is_some() && idx % 2 == 0 {
-                    &midpoint
-                } else {
-                    &center
-                };
-                out.push(Action::Continuous(
-                    (0..anchor.len())
-                        .map(|d| (anchor[d] + init_std * rng.normal()).clamp(low[d], high[d]))
-                        .collect(),
-                ));
-            }
-            out
-        }
-    }
 }

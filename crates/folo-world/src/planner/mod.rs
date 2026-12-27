@@ -44,9 +44,13 @@ use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
-use self::beam::{BeamWarmStart, branch_factor, plan_beam};
+use self::beam::{BeamWarmStart, plan_beam};
+#[doc(hidden)]
+pub use self::beam::{branch_factor, expand_beam_actions};
 use self::cem::{DistWarmStart, plan_cem};
 use self::exhaustive::plan_exhaustive;
+#[doc(hidden)]
+pub use self::exhaustive::{best_branch, exhaustive_sequences};
 use self::mppi::plan_mppi;
 
 pub use self::scoring::{BranchScoreContext, BranchScorer, StepScore, TrajectoryAccumulator};
@@ -200,6 +204,25 @@ impl PlannerConfig {
         self.init_std = init_std;
         self.min_std = min_std;
         self
+    }
+
+    /// Validate and size a rollout batch for either the World or Omni engine.
+    #[doc(hidden)]
+    pub fn recommended_batch_size(&self, action_space: &ActionSpace) -> Result<usize> {
+        self.validate(action_space)?;
+        let batch = match self.kind {
+            PlannerKind::Exhaustive => {
+                let a = action_space.size();
+                let total = checked_pow_usize(a, self.horizon).unwrap_or(self.max_branches);
+                total.clamp(1, 64)
+            }
+            PlannerKind::BeamSearch => {
+                let k = branch_factor(action_space, self);
+                self.beam_width.saturating_mul(k).clamp(1, 256)
+            }
+            PlannerKind::Cem | PlannerKind::Mppi => self.num_samples.max(1),
+        };
+        Ok(batch)
     }
 
     /// Strictly validate every hyperparameter against `action_space`.
@@ -369,20 +392,7 @@ impl<W: WorldModel> WorldPlanner<W> {
     ///   `select_branches` GPU path active for standard beam widths).
     /// - `Cem` / `Mppi`: `num_samples`.
     pub fn recommended_batch_size(config: &PlannerConfig, action_space: &ActionSpace) -> Result<usize> {
-        config.validate(action_space)?;
-        let batch = match config.kind {
-            PlannerKind::Exhaustive => {
-                let a = action_space.size();
-                let total = checked_pow_usize(a, config.horizon).unwrap_or(config.max_branches);
-                total.clamp(1, 64)
-            }
-            PlannerKind::BeamSearch => {
-                let k = branch_factor(action_space, config);
-                config.beam_width.saturating_mul(k).clamp(1, 256)
-            }
-            PlannerKind::Cem | PlannerKind::Mppi => config.num_samples.max(1),
-        };
-        Ok(batch)
+        config.recommended_batch_size(action_space)
     }
 
     /// Construct a [`WorldPlanner`] owning a freshly sized [`BatchedRolloutEngine`].
@@ -681,17 +691,6 @@ pub(crate) fn midpoint_action(action_space: &ActionSpace) -> Action {
             Action::Continuous((0..*dim).map(|d| midpoint_f32(low[d], high[d])).collect())
         }
     }
-}
-
-pub(crate) fn sample_continuous_perturbation(
-    center: &[f32],
-    std: f32,
-    low: &[f32],
-    high: &[f32],
-    rng: &mut Rng,
-) -> Action {
-    let vals = (0..center.len()).map(|d| (center[d] + std * rng.normal()).clamp(low[d], high[d])).collect();
-    Action::Continuous(vals)
 }
 
 pub(crate) fn sample_categorical(probs: &[f32], rng: &mut Rng) -> usize {

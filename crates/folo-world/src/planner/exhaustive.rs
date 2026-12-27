@@ -27,17 +27,33 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
             "Exhaustive planner requires ActionSpace::Discrete; use BeamSearch, Cem, or Mppi for continuous action spaces".into(),
         ));
     };
-    let num_actions = names.len();
-    let horizon = config.horizon;
-    let total_branches = checked_pow_usize(num_actions, horizon).ok_or_else(|| {
-        WorldError::Invalid(format!("Exhaustive planner: {num_actions}^{horizon} overflows usize"))
-    })?;
-    invalid_if!(
-        total_branches > config.max_branches,
-        "Exhaustive planner: {num_actions}^{horizon} = {total_branches} exceeds max_branches ({})",
-        config.max_branches
-    );
+    let sequences = exhaustive_sequences(names.len(), config.horizon, config.max_branches)
+        .map_err(WorldError::Invalid)?;
+    let eval = evaluate_trajectories(engine, root_state, &sequences, config, 0, scorer)?;
+    let best_idx = best_branch(&eval.returns);
+    finalize_plan_result(
+        sequences[best_idx].clone(),
+        eval.returns[best_idx],
+        eval.survivals[best_idx],
+        sequences.len(),
+        eval.imagined_steps,
+        "Exhaustive",
+    )
+}
 
+/// Enumerate all discrete trajectories in lexicographic order, after checking the search budget.
+pub fn exhaustive_sequences(
+    num_actions: usize,
+    horizon: usize,
+    max_branches: usize,
+) -> std::result::Result<Vec<Vec<Action>>, String> {
+    let total_branches = checked_pow_usize(num_actions, horizon)
+        .ok_or_else(|| format!("Exhaustive planner: {num_actions}^{horizon} overflows usize"))?;
+    if total_branches > max_branches {
+        return Err(format!(
+            "Exhaustive planner: {num_actions}^{horizon} = {total_branches} exceeds max_branches ({max_branches})"
+        ));
+    }
     // Enumerate all A^H sequences in deterministic lexicographic order.
     let mut sequences = Vec::with_capacity(total_branches);
     for idx in 0..total_branches {
@@ -49,23 +65,10 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
         }
         sequences.push(seq);
     }
+    Ok(sequences)
+}
 
-    let eval = evaluate_trajectories(engine, root_state, &sequences, config, 0, scorer)?;
-    let mut best_idx = 0usize;
-    let mut best_return = eval.returns[0];
-    for (idx, &ret) in eval.returns.iter().enumerate().skip(1) {
-        if ret > best_return {
-            best_return = ret;
-            best_idx = idx;
-        }
-    }
-
-    finalize_plan_result(
-        sequences[best_idx].clone(),
-        best_return,
-        eval.survivals[best_idx],
-        total_branches,
-        eval.imagined_steps,
-        "Exhaustive",
-    )
+/// Index of the first maximum in a nonempty batch of trajectory returns.
+pub fn best_branch(returns: &[f64]) -> usize {
+    (1..returns.len()).fold(0, |best, i| if returns[i] > returns[best] { i } else { best })
 }
