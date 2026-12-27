@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use folo_core::backend::{Conv2dParams, UnaryOp, View};
 use folo_core::{DType, Device, Error, Result, Storage, Tensor, no_grad};
 
-use super::fixtures::{assert_close_t, dev, f16_dtypes, f16_round, randn};
+use super::fixtures::{close_t, dev, f16_dtypes, f16_round, f32_t, randn};
 use crate::DType as GpuDType;
 use crate::backend::storage_buffer;
 use crate::kernels::gemm::{BatchStrides, GemmBias, GemmDesc, TileConfig};
@@ -15,7 +15,6 @@ use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, gemm_cat};
 use crate::tests::gemm::cpu_gemm;
 use crate::tests::{Rng, assert_close, gpu, on_dev, tensor, zeros};
 
-/// One test traces at a time: [`crate::GpuContext::trace_begin`] restarts the shared context's trace.
 static TRACE: Mutex<()> = Mutex::new(());
 
 fn traced<R>(ts: &[&Tensor], f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
@@ -24,8 +23,7 @@ fn traced<R>(ts: &[&Tensor], f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let _g = TRACE.lock().unwrap_or_else(|e| e.into_inner());
     ctx.trace_begin();
     let r = f();
-    let ops = ctx.trace_end();
-    (r, ops.iter().filter(|o| bufs.iter().any(|b| o.touches(b))).map(|o| o.name).collect())
+    (r, ctx.trace_end().iter().filter(|o| bufs.iter().any(|b| o.touches(b))).map(|o| o.name).collect())
 }
 
 fn one_cat_gemm(ops: &[&str]) -> bool {
@@ -51,7 +49,7 @@ fn direct(xs: &[&Tensor], w: &Tensor, b: &Tensor, p: &Conv2dParams, act: Option<
     with_views(&ts, &[], |v| be.conv2d_act_cat(&v[..xs.len()], v[xs.len()], Some(v[xs.len() + 1]), p, act))
 }
 fn cpu_cat(xs: &[&Tensor], w: &Tensor, b: &Tensor, p: &Conv2dParams, act: Option<UnaryOp>) -> Tensor {
-    let cpu = |t: &Tensor| on_dev(t.clone(), Device::Cpu).to_dtype(DType::F32).unwrap();
+    let cpu = |t: &Tensor| f32_t(&on_dev(t.clone(), Device::Cpu));
     let parts: Vec<Tensor> = xs.iter().map(|t| cpu(t)).collect();
     let refs: Vec<&Tensor> = parts.iter().collect();
     Tensor::conv2d_act_cat(&refs, &cpu(w), Some(&cpu(b)), p, act).unwrap()
@@ -59,10 +57,9 @@ fn cpu_cat(xs: &[&Tensor], w: &Tensor, b: &Tensor, p: &Conv2dParams, act: Option
 
 #[test]
 fn pointwise_conv_reads_a_concatenation_in_place() {
-    let (dev, _g) = (dev!(), no_grad());
-    let (act, p) = (Some(UnaryOp::Silu), Conv2dParams::default());
-    for dtype in f16_dtypes(dev) {
-        let (atol, rtol) = if dtype == DType::F16 { (1e-2, 1e-2) } else { (1e-4, 1e-4) };
+    let (dev, _g, act, p) = (dev!(), no_grad(), Some(UnaryOp::Silu), Conv2dParams::default());
+    for &dtype in f16_dtypes(dev) {
+        let tol = if dtype == DType::F16 { 1e-2 } else { 1e-4 };
         for (n, h, w) in [(1, 4, 5), (2, 4, 5), (2, 3, 5), (1, 20, 20)] {
             let to = |t: Tensor| on_dev(rounded(t, dtype), dev).to_dtype(dtype).unwrap();
             let (big, whole, other) =
@@ -75,23 +72,16 @@ fn pointwise_conv_reads_a_concatenation_in_place() {
             {
                 let c: usize = parts.iter().map(|t| t.dims()[1]).sum();
                 let (wt, bias) = (to(randn(&[7, c, 1, 1], 10 + i as u64)), to(randn(&[7], 20 + i as u64)));
-                let what = format!("{dtype:?} n{n} {h}x{w} case {i}");
-                let cpu = cpu_cat(parts, &wt, &bias, &p, act);
+                let (what, cpu) =
+                    (format!("{dtype:?} n{n} {h}x{w} case {i}"), cpu_cat(parts, &wt, &bias, &p, act));
                 let (out, ops) = traced(parts, || direct(parts, &wt, &bias, &p, act));
-                assert!(one_cat_gemm(&ops), "{what}: the hook encoded {ops:?}");
-                let got = Tensor::from_storage(out.expect("read in place"), [n, 7, h, w]).unwrap();
-                assert_close_t(
-                    &got.to_dtype(DType::F32).unwrap(),
-                    &cpu,
-                    atol,
-                    rtol,
-                    &format!("{what} (hook)"),
-                );
+                assert!(one_cat_gemm(&ops), "{what}: hook encoded {ops:?}");
+                let got_d = f32_t(&Tensor::from_storage(out.expect("in place"), [n, 7, h, w]).unwrap());
+                close_t(&got_d, &cpu, tol, &what);
                 let (gpu, ops) = traced(parts, || Tensor::conv2d_act_cat(parts, &wt, Some(&bias), &p, act));
-                assert!(one_cat_gemm(&ops), "{what}: Tensor::conv2d_act_cat encoded {ops:?}");
                 let gpu = gpu.unwrap();
-                assert_eq!(gpu.device(), dev, "{what}");
-                assert_close_t(&gpu.to_dtype(DType::F32).unwrap(), &cpu, atol, rtol, &what);
+                assert!(one_cat_gemm(&ops) && gpu.device() == dev, "{what}: {ops:?}");
+                close_t(&f32_t(&gpu), &cpu, tol, &what);
             }
         }
     }
@@ -99,25 +89,29 @@ fn pointwise_conv_reads_a_concatenation_in_place() {
 
 #[test]
 fn concatenations_it_cannot_read_in_place_fall_back() {
-    let (dev, _g) = (dev!(), no_grad());
+    let (dev, _g, p) = (dev!(), no_grad(), Conv2dParams::default());
     let (a, b, e) = (
         on_dev(randn(&[2, 4, 6, 6], 1), dev),
         on_dev(randn(&[2, 4, 6, 6], 2), dev),
         on_dev(randn(&[2, 2, 6, 6], 8), dev),
     );
-    let (p, t) = (Conv2dParams::default(), b.transpose(2, 3).unwrap());
-    let w = |co, ci, k, seed| on_dev(randn(&[co, ci, k, k], seed), dev);
-    let bias = |co, seed| on_dev(randn(&[co], seed), dev);
+    let t = b.transpose(2, 3).unwrap();
+    let w = |co, ci, k, s| on_dev(randn(&[co, ci, k, k], s), dev);
+    let bias = |co, s| on_dev(randn(&[co], s), dev);
     let (w3, b3) = (w(5, 8, 3, 4), bias(5, 3));
-    if crate::tests::ctx().expect("a GPU test").caps().max_storage_buffers >= CAT_STORAGE_BUFFERS {
+    let cpu3 = cpu_cat(&[&a, &b], &w3, &b3, &p, None);
+    if crate::tests::ctx().expect("GPU").caps().max_storage_buffers >= CAT_STORAGE_BUFFERS {
         let (out3, ops3) = traced(&[&a, &b], || direct(&[&a, &b], &w3, &b3, &p, None));
-        assert!(one_cat_gemm(&ops3), "3x3 conv_cat should run in place, got {ops3:?}");
-        let got3 = Tensor::from_storage(out3.expect("3x3 read in place"), [2, 5, 4, 4]).unwrap();
-        assert_close_t(&got3, &cpu_cat(&[&a, &b], &w3, &b3, &p, None), 1e-4, 1e-4, "3x3 in-place");
+        assert!(one_cat_gemm(&ops3), "3x3 conv_cat: {ops3:?}");
+        close_t(&Tensor::from_storage(out3.unwrap(), [2, 5, 4, 4]).unwrap(), &cpu3, 1e-4, "3x3 in-place");
     } else {
         assert!(matches!(direct(&[&a, &b], &w3, &b3, &p, None).err(), Some(Error::NotSupported { .. })));
-        let gpu3 = Tensor::conv2d_act_cat(&[&a, &b], &w3, Some(&b3), &p, None).unwrap();
-        assert_close_t(&gpu3, &cpu_cat(&[&a, &b], &w3, &b3, &p, None), 1e-4, 1e-4, "3x3 fallback");
+        close_t(
+            &Tensor::conv2d_act_cat(&[&a, &b], &w3, Some(&b3), &p, None).unwrap(),
+            &cpu3,
+            1e-4,
+            "3x3 fallback",
+        );
     }
 
     for (what, parts, wt, bt, pp) in [
@@ -126,20 +120,17 @@ fn concatenations_it_cannot_read_in_place_fall_back() {
         ("strided part", vec![&a, &t], w(5, 8, 1, 7), bias(5, 3), p),
         ("five parts", vec![&a, &b, &e, &a, &e], w(5, 16, 1, 9), bias(5, 3), p),
     ] {
-        let err = direct(&parts, &wt, &bt, &pp, None).err();
-        assert!(matches!(err, Some(Error::NotSupported { .. })), "{what}: {err:?}");
+        assert!(
+            matches!(direct(&parts, &wt, &bt, &pp, None).err(), Some(Error::NotSupported { .. })),
+            "{what}"
+        );
         let gpu = Tensor::conv2d_act_cat(&parts, &wt, Some(&bt), &pp, None).unwrap();
         assert_eq!(gpu.device(), dev, "{what}");
-        assert_close_t(&gpu, &cpu_cat(&parts, &wt, &bt, &pp, None), 1e-4, 1e-4, what);
+        close_t(&gpu, &cpu_cat(&parts, &wt, &bt, &pp, None), 1e-4, what);
     }
     let (w1, b1) = (w(5, 8, 1, 7), bias(5, 3));
-    for (what, other) in
-        [("batch", on_dev(randn(&[1, 4, 6, 6], 10), dev)), ("size", on_dev(randn(&[2, 4, 5, 6], 11), dev))]
-    {
-        assert!(
-            matches!(direct(&[&a, &other], &w1, &b1, &p, None).err(), Some(Error::NotSupported { .. })),
-            "mismatched {what}"
-        );
+    for other in [on_dev(randn(&[1, 4, 6, 6], 10), dev), on_dev(randn(&[2, 4, 5, 6], 11), dev)] {
+        assert!(matches!(direct(&[&a, &other], &w1, &b1, &p, None).err(), Some(Error::NotSupported { .. })));
     }
 }
 
@@ -150,24 +141,16 @@ fn empty_batches_images_and_parts() {
     for dims in [[0, 2, 3, 3], [0, 2, 4, 4]] {
         let (x, y) = (on_dev(randn(&dims, 3), dev), on_dev(randn(&dims, 4), dev));
         let want = [dims[0], 4, dims[2], dims[3]];
-        assert_eq!(
-            Tensor::from_storage(direct(&[&x, &y], &w4, &b4, &p, None).unwrap(), want).unwrap().dims(),
-            want
-        );
+        let d_out = Tensor::from_storage(direct(&[&x, &y], &w4, &b4, &p, None).unwrap(), want).unwrap();
+        assert_eq!(d_out.dims(), want);
         let got = Tensor::conv2d_act_cat(&[&x, &y], &w4, Some(&b4), &p, Some(UnaryOp::Silu)).unwrap();
-        assert_eq!((got.dims(), got.numel()), (&want[..], 0), "cat {dims:?}");
+        assert_eq!((got.dims(), got.numel()), (&want[..], 0));
     }
-    let (w3, b3, pad) = (
-        on_dev(randn(&[5, 3, 3, 3], 5), dev),
-        on_dev(randn(&[5], 6), dev),
-        Conv2dParams { padding: [1, 1], ..p },
-    );
-    let x = on_dev(randn(&[0, 6, 5, 7], 7), dev);
-    for (what, x) in
-        [("dense", x.narrow(1, 0, 3).unwrap().contiguous().unwrap()), ("slice", x.narrow(1, 2, 3).unwrap())]
-    {
+    let (w3, b3) = (on_dev(randn(&[5, 3, 3, 3], 5), dev), on_dev(randn(&[5], 6), dev));
+    let (pad, x) = (Conv2dParams { padding: [1, 1], ..p }, on_dev(randn(&[0, 6, 5, 7], 7), dev));
+    for x in [x.narrow(1, 0, 3).unwrap().contiguous().unwrap(), x.narrow(1, 2, 3).unwrap()] {
         let got = x.conv2d_act(&w3, Some(&b3), &pad, Some(UnaryOp::Silu)).unwrap();
-        assert_eq!((got.dims(), got.numel()), (&[0, 5, 5, 7][..], 0), "{what}");
+        assert_eq!((got.dims(), got.numel()), (&[0, 5, 5, 7][..], 0));
     }
     let (none, two, more) = (
         on_dev(randn(&[1, 0, 4, 4], 10), dev),
@@ -176,46 +159,42 @@ fn empty_batches_images_and_parts() {
     );
     let (w2, b2) = (on_dev(randn(&[3, 2, 1, 1], 8), dev), on_dev(randn(&[3], 9), dev));
     let (w5, b5) = (on_dev(randn(&[4, 5, 1, 1], 13), dev), on_dev(randn(&[4], 14), dev));
-    for (i, (parts, wt, bt, kernels)) in [
+    for (parts, wt, bt, kernels) in [
         (&[&none, &two][..], &w2, &b2, &["gemm", "coop_gemm"][..]),
         (&[&two, &none, &more, &none][..], &w5, &b5, &["gemm_cat", "coop_gemm_cat"][..]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let (out, ops) = traced(&[&two, &more], || direct(parts, wt, bt, &p, None));
-        assert!(matches!(&ops[..], [k] if kernels.contains(k)), "empty parts {i}: {ops:?}");
+        assert!(matches!(&ops[..], [k] if kernels.contains(k)), "{ops:?}");
         let got = Tensor::from_storage(out.unwrap(), [1, wt.dims()[0], 4, 4]).unwrap();
-        assert_close_t(&got, &cpu_cat(parts, wt, bt, &p, None), 1e-4, 1e-4, &format!("empty parts {i}"));
+        close_t(&got, &cpu_cat(parts, wt, bt, &p, None), 1e-4, "empty parts");
     }
 }
 
 #[test]
 fn conv_reads_a_channel_slice_in_place() {
     let (dev, _g) = (dev!(), no_grad());
-    for dtype in f16_dtypes(dev) {
-        let (atol, rtol) = if dtype == DType::F16 { (1e-2, 1e-2) } else { (1e-4, 1e-4) };
+    for &dtype in f16_dtypes(dev) {
+        let tol = if dtype == DType::F16 { 1e-2 } else { 1e-4 };
         for (n, k, pad) in [(1, 1, 0), (2, 1, 0), (1, 3, 1), (2, 3, 1)] {
             let big = rounded(randn(&[n, 10, 7, 9], 30), dtype);
             let slice = big.narrow(1, 3, 6).unwrap();
             let (wt, bias) = (rounded(randn(&[5, 6, k, k], 31), dtype), rounded(randn(&[5], 32), dtype));
-            let (p, act) =
-                (Conv2dParams { padding: [pad, pad], ..Conv2dParams::default() }, Some(UnaryOp::Silu));
+            let p = Conv2dParams { padding: [pad, pad], ..Conv2dParams::default() };
+            let act = Some(UnaryOp::Silu);
             let cpu = slice.conv2d_act(&wt, Some(&bias), &p, act).unwrap();
             let to = |t: &Tensor| on_dev(t.clone(), dev).to_dtype(dtype).unwrap();
-            let gbig = to(&big);
+            let (gbig, gw, gb) = (to(&big), to(&wt), to(&bias));
             let gslice = gbig.narrow(1, 3, 6).unwrap();
             assert_eq!(
                 gslice.with_view(|v| crate::backend::conv_input(&v)).expect("addressable").offset,
                 3 * 7 * 9
             );
-            let (gw, gb, what) = (to(&wt), to(&bias), format!("{dtype:?} n{n} k{k}"));
             let (gpu, ops) = traced(&[&gbig], || gslice.conv2d_act(&gw, Some(&gb), &p, act));
             assert!(
                 matches!(&ops[..], [k] if !["copy", "move", "scatter", "cast_any"].contains(k)),
-                "{what}: {ops:?}"
+                "{ops:?}"
             );
-            assert_close_t(&gpu.unwrap().to_dtype(DType::F32).unwrap(), &cpu, atol, rtol, &what);
+            close_t(&f32_t(&gpu.unwrap()), &cpu, tol, "channel slice");
         }
     }
 }
@@ -228,11 +207,9 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
     use crate::kernels::pooling::Window2d;
     use crate::tests::{draw, empty, private_gpu, traced_gemm_tile, upload_tensor};
 
-    let ctx = private_gpu!();
+    let (ctx, mut rng) = (private_gpu!(), Rng::new(771));
     ctx.set_tensor_cores(false);
-    let mut rng = Rng::new(771);
     for &dtype in crate::tests::f16_dtypes(&ctx) {
-        // Partial rows and columns, and parts crossing K-tile boundaries.
         let (m, n, k) = (80, 20 * 13, 128);
         let d = GemmDesc {
             dtype,
@@ -240,10 +217,8 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
             bias: GemmBias::Row,
             ..GemmDesc::new(m, n, k, false, false, 1)
         };
-        let ordinary = pick_config_conv(&ctx, &d);
-        assert_eq!(pointwise_config(&ctx, &d), ordinary);
-        let _ng = no_grad();
-        let cfg = pointwise_config(&ctx, &d);
+        assert_eq!(pointwise_config(&ctx, &d), pick_config_conv(&ctx, &d));
+        let (_ng, cfg) = (no_grad(), pointwise_config(&ctx, &d));
         if ctx.summary().vendor == 0x10de
             && ctx.summary().backend == "Vulkan"
             && ctx.caps().max_workgroup_storage >= 16896
@@ -251,8 +226,7 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
             assert_eq!((cfg.bm, cfg.bn, cfg.bk), (32, 32, 32));
         }
         let a = draw(&mut rng, m * k, 0.25, dtype);
-        let b = draw(&mut rng, k * n, 0.25, dtype);
-        let bias = draw(&mut rng, m, 0.1, dtype);
+        let (b, bias) = (draw(&mut rng, k * n, 0.25, dtype), draw(&mut rng, m, 0.1, dtype));
         let want = cpu_gemm(&d, &a, &b, Some(&bias));
         let up = |data: &[f32]| upload_tensor(&ctx, data, dtype);
         let (w, x, z, y) = (up(&a), up(&b), up(&bias), empty(&ctx, m * n, dtype));
@@ -268,11 +242,11 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
             act: d.act,
             dtype,
         };
-        let tile = traced_gemm_tile(&ctx, "gemm", || {
+        let t1 = traced_gemm_tile(&ctx, "gemm", || {
             conv2d(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), y.raw()).unwrap();
         });
-        assert_eq!(tile, (cfg.bm, cfg.bn, cfg.bk));
-        assert_close(&y.to_vec().unwrap(), &want, atol, rtol, "pointwise 1×1");
+        assert_eq!(t1, (cfg.bm, cfg.bn, cfg.bk));
+        assert_close(&y.to_vec().unwrap(), &want, atol, rtol, "pointwise 1x1");
         let parts = [0, 15, 48, 79, k];
         let inputs: Vec<_> = parts.windows(2).map(|p| up(&b[p[0] * n..p[1] * n])).collect();
         let cat: Vec<_> = inputs
@@ -281,20 +255,17 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
             .map(|(t, p)| CatPart { buf: t.raw(), rows: p[1] - p[0], offset: 0, outer: 0 })
             .collect();
         let out = empty(&ctx, m * n, dtype);
-        let tile = traced_gemm_tile(&ctx, "gemm_cat", || {
+        let t2 = traced_gemm_tile(&ctx, "gemm_cat", || {
             gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), out.raw(), None).unwrap();
         });
-        assert_eq!(tile, (cfg.bm, cfg.bn, cfg.bk));
+        assert_eq!(t2, (cfg.bm, cfg.bn, cfg.bk));
         assert_close(&out.to_vec().unwrap(), &want, atol, rtol, "pointwise 4-part");
-        // Exercise tails on non-NVIDIA hardware even when the selector
-        // leaves it on the ordinary tile.
         let tile = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 };
         if cfg != tile && ctx.caps().max_workgroup_storage >= tile.workgroup_bytes() {
-            let z1 = empty(&ctx, m * n, dtype);
-            let z2 = empty(&ctx, m * n, dtype);
+            let (z1, z2) = (empty(&ctx, m * n, dtype), empty(&ctx, m * n, dtype));
             conv2d_with_config(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), z1.raw(), Some(tile)).unwrap();
             gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), z2.raw(), Some(tile)).unwrap();
-            assert_close(&z1.to_vec().unwrap(), &want, atol, rtol, "explicit compact 1×1");
+            assert_close(&z1.to_vec().unwrap(), &want, atol, rtol, "explicit compact 1x1");
             assert_close(&z2.to_vec().unwrap(), &want, atol, rtol, "explicit compact 4-part");
         }
     }
@@ -304,16 +275,14 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
 fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
     let (ctx, cfg, mut rng) = (gpu!(), TileConfig::SMALL, Rng::new(9));
     let (m, n, batch, rows) = (cfg.bm as usize, 2 * cfg.bn as usize, 2, [cfg.bk as usize; 2]);
-    let mut d = GemmDesc::new(m, n, rows[0] + rows[1], false, false, batch);
-    d.a = BatchStrides { offset: 0, outer: 0, inner: 0 };
-    d.bias = GemmBias::Row;
-    d.bias_strides = BatchStrides { offset: 3, outer: m, inner: 0 };
-    let (a, bias, off0, outer0) = (
-        rng.vec(m * (rows[0] + rows[1]), -1.0, 1.0),
-        rng.vec(3 + batch * m, -1.0, 1.0),
-        4,
-        (rows[0] + 8) * n,
-    );
+    let d = GemmDesc {
+        a: BatchStrides { offset: 0, outer: 0, inner: 0 },
+        bias: GemmBias::Row,
+        bias_strides: BatchStrides { offset: 3, outer: m, inner: 0 },
+        ..GemmDesc::new(m, n, rows[0] + rows[1], false, false, batch)
+    };
+    let (a, bias) = (rng.vec(m * (rows[0] + rows[1]), -1.0, 1.0), rng.vec(3 + batch * m, -1.0, 1.0));
+    let (off0, outer0) = (4, (rows[0] + 8) * n);
     let (p0, p1) = (rng.vec(off0 + batch * outer0, -1.0, 1.0), rng.vec(batch * rows[1] * n, -1.0, 1.0));
     let mut dense = Vec::with_capacity(batch * (rows[0] + rows[1]) * n);
     for b1 in 0..batch {
@@ -321,12 +290,8 @@ fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
         dense.extend_from_slice(&p1[b1 * rows[1] * n..][..rows[1] * n]);
     }
     let want = cpu_gemm(&d, &a, &dense, Some(&bias));
-    let (ga, gbias, g0, g1) = (
-        tensor(&ctx, &a, &[a.len()]),
-        tensor(&ctx, &bias, &[bias.len()]),
-        tensor(&ctx, &p0, &[p0.len()]),
-        tensor(&ctx, &p1, &[p1.len()]),
-    );
+    let (ga, gbias) = (tensor(&ctx, &a, &[a.len()]), tensor(&ctx, &bias, &[bias.len()]));
+    let (g0, g1) = (tensor(&ctx, &p0, &[p0.len()]), tensor(&ctx, &p1, &[p1.len()]));
     let gc = zeros(&ctx, want.len(), GpuDType::F32);
     let parts = [
         CatPart { buf: g0.raw(), rows: rows[0], offset: off0, outer: outer0 },
@@ -336,21 +301,11 @@ fn gemm_cat_tile_multiples_bias_strides_and_misuse() {
     assert_close(&gc.to_vec().unwrap(), &want, 1e-4, 1e-5, "gemm_cat on tile multiples");
 
     let short = tensor(&ctx, &bias[..3 + m], &[3 + m]);
-    assert!(
-        gemm_cat(&ctx, &d, ga.raw(), &parts, Some(short.raw()), gc.raw(), Some(cfg)).is_err(),
-        "bias extent"
-    );
-    assert!(
-        gemm_cat(&ctx, &d, ga.raw(), &parts, Some(gbias.raw()), g1.raw(), Some(cfg))
-            .unwrap_err()
-            .to_string()
-            .contains("must not share a buffer")
-    );
-    let empty = [parts[0], CatPart { rows: 0, ..parts[1] }, parts[1]];
-    assert!(
-        gemm_cat(&ctx, &d, ga.raw(), &empty, Some(gbias.raw()), gc.raw(), Some(cfg)).is_err(),
-        "empty part"
-    );
+    assert!(gemm_cat(&ctx, &d, ga.raw(), &parts, Some(short.raw()), gc.raw(), Some(cfg)).is_err());
+    let alias_err = gemm_cat(&ctx, &d, ga.raw(), &parts, Some(gbias.raw()), g1.raw(), Some(cfg)).unwrap_err();
+    assert!(alias_err.to_string().contains("must not share a buffer"));
+    let empty_p = [parts[0], CatPart { rows: 0, ..parts[1] }, parts[1]];
+    assert!(gemm_cat(&ctx, &d, ga.raw(), &empty_p, Some(gbias.raw()), gc.raw(), Some(cfg)).is_err());
     let tiny = zeros(&ctx, 1, GpuDType::F32);
     for (bm, bn, bb) in [(0, n, batch), (m, 0, batch), (m, n, 0)] {
         let e = GemmDesc { m: bm, n: bn, batch: (bb, 1), ..d.clone() };
@@ -365,10 +320,8 @@ fn coarse_projection_leaves_f32_autocast_to_the_convolution() {
         return;
     }
     let _ng = no_grad();
-    let low = on_dev(randn(&[1, 256, 20, 20], 13), dev);
-    let skip = on_dev(randn(&[1, 128, 40, 40], 14), dev);
-    let w = on_dev(randn(&[128, 384, 1, 1], 15), dev);
-    let b = on_dev(randn(&[128], 16), dev);
+    let (low, skip) = (on_dev(randn(&[1, 256, 20, 20], 13), dev), on_dev(randn(&[1, 128, 40, 40], 14), dev));
+    let (w, b) = (on_dev(randn(&[128, 384, 1, 1], 15), dev), on_dev(randn(&[128], 16), dev));
     let project = || crate::try_project_upcat2x(&low, &skip, None, &w, &b).unwrap();
     let ctx = crate::context_for(dev).unwrap();
     if ctx.summary().vendor == 0x10de
@@ -393,7 +346,6 @@ fn conv2d_act_and_cat_non_recording_autocast() {
 
     let dev = dev!();
     if !folo_core::backend::computes_f16(dev) {
-        eprintln!("skipping conv2d_act_and_cat_non_recording_autocast: GPU does not support shader f16");
         return;
     }
     let (p, act) = (Conv2dParams::default(), Some(UnaryOp::Silu));
@@ -405,8 +357,7 @@ fn conv2d_act_and_cat_non_recording_autocast() {
         x.conv2d_act(&w, Some(&bias), &p, act).unwrap()
     };
     assert_eq!(ref_y.dtype(), DType::F32);
-    let (a16, b16, x16) =
-        (a.to_dtype(DType::F16).unwrap(), b.to_dtype(DType::F16).unwrap(), x.to_dtype(DType::F16).unwrap());
+    let [a16, b16, x16] = [&a, &b, &x].map(|t| t.to_dtype(DType::F16).unwrap());
     let (y_act, y_cat) = {
         let _a = autocast();
         (
@@ -422,33 +373,25 @@ fn conv2d_act_and_cat_non_recording_autocast() {
             Tensor::conv2d_act_cat(&[&a, &b16], &w, Some(&bias), &p, act).unwrap(),
         )
     };
-    for (y, label) in [
-        (&y_act, "conv2d_act !records autocast"),
-        (&y_cat, "conv2d_act_cat !records autocast"),
-        (&ym_act, "conv2d_act mixed !records"),
-        (&ym_cat, "conv2d_act_cat mixed !records"),
-        (&ym_mix, "conv2d_act_cat mixed F32+F16 parts !records"),
-    ] {
+    for (y, label) in
+        [(&y_act, "act"), (&y_cat, "cat"), (&ym_act, "m_act"), (&ym_cat, "m_cat"), (&ym_mix, "m_mix")]
+    {
         assert_eq!(y.dtype(), DType::F16, "{label}");
-        assert_close_t(&y.to_dtype(DType::F32).unwrap(), &ref_y, 2e-2, 2e-2, label);
+        close_t(&f32_t(y), &ref_y, 2e-2, label);
     }
 
-    // Recording path under autocast still returns F16 and keeps F32 weight/bias grads.
     let (wr, br) = (w.detach().requires_grad_(), bias.detach().requires_grad_());
     let yr = {
         let _a = autocast();
         Tensor::conv2d_act_cat(&[&a16, &b16], &wr, Some(&br), &p, act).unwrap()
     };
     assert_eq!(yr.dtype(), DType::F16);
-    let gr = yr.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
+    let gr = f32_t(&yr).sum_all().unwrap().backward().unwrap();
     assert_eq!((gr.get(&wr).unwrap().dtype(), gr.get(&br).unwrap().dtype()), (DType::F32, DType::F32));
 
-    // CPU stays F32 under autocast.
     let _a = autocast();
     let (xc, wc) = (randn(&[1, 4, 4, 4], 65), randn(&[4, 4, 1, 1], 66));
     assert_eq!(xc.conv2d_act(&wc, None, &p, act).unwrap().dtype(), DType::F32);
-    assert_eq!(
-        Tensor::conv2d_act_cat(&[&xc, &xc], &randn(&[4, 8, 1, 1], 67), None, &p, act).unwrap().dtype(),
-        DType::F32
-    );
+    let yc = Tensor::conv2d_act_cat(&[&xc, &xc], &randn(&[4, 8, 1, 1], 67), None, &p, act).unwrap();
+    assert_eq!(yc.dtype(), DType::F32);
 }

@@ -23,8 +23,8 @@ fn cpu_permute(x: &[f32], shape: &[usize], perm: &[usize]) -> Vec<f32> {
 #[test]
 fn permute_and_transpose() {
     let (ctx, mut rng) = (gpu!(), Rng::new(30));
-    let cases: &[(&[usize], &[usize])] = &[
-        (&[2, 3, 4, 5], &[0, 2, 3, 1]),
+    for &(shape, perm) in &[
+        (&[2usize, 3, 4, 5][..], &[0usize, 2, 3, 1][..]),
         (&[2, 3, 4, 5], &[0, 3, 1, 2]),
         (&[37, 45], &[1, 0]),
         (&[3, 65, 33], &[0, 2, 1]),
@@ -32,8 +32,7 @@ fn permute_and_transpose() {
         (&[2, 3, 4], &[0, 1, 2]),
         (&[1, 6, 1, 7], &[3, 2, 1, 0]),
         (&[2, 2, 2, 2, 2, 2], &[5, 3, 1, 4, 2, 0]),
-    ];
-    for &(shape, perm) in cases {
+    ] {
         let x = rng.vec(shape.iter().product(), -1.0, 1.0);
         let got = tensor(&ctx, &x, shape).permute(perm).unwrap();
         let ws: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
@@ -58,9 +57,8 @@ fn concat_along_dims() {
         let data: Vec<Vec<f32>> = shapes.iter().map(|s| rng.vec(s.iter().product(), -1.0, 1.0)).collect();
         let parts: Vec<GpuTensor> = data.iter().zip(shapes).map(|(d, s)| tensor(&ctx, d, s)).collect();
         let refs: Vec<&GpuTensor> = parts.iter().collect();
-        let outer: usize = shapes[0][..dim].iter().product();
         let mut want = Vec::new();
-        for o in 0..outer {
+        for o in 0..shapes[0][..dim].iter().product() {
             for (d, s) in data.iter().zip(shapes) {
                 let row: usize = s[dim..].iter().product();
                 want.extend_from_slice(&d[o * row..(o + 1) * row]);
@@ -68,9 +66,16 @@ fn concat_along_dims() {
         }
         assert_eq!(GpuTensor::concat(&refs, dim).unwrap().to_vec().unwrap(), want);
     }
-    let a = GpuTensor::zeros(&ctx, &[2, 3], DType::F32).unwrap();
-    let b = GpuTensor::zeros(&ctx, &[3, 3], DType::F32).unwrap();
-    assert!(GpuTensor::concat(&[&a, &b], 1).is_err());
+    assert!(
+        GpuTensor::concat(
+            &[
+                &GpuTensor::zeros(&ctx, &[2, 3], DType::F32).unwrap(),
+                &GpuTensor::zeros(&ctx, &[3, 3], DType::F32).unwrap()
+            ],
+            1
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -92,8 +97,10 @@ fn cpu_max_pool(x: &[f32], planes: usize, h: usize, w: usize, win: &Window2d) ->
         .map(|i| {
             let (p, oy, ox, mut m) = (i / (oh * ow), (i / ow) % oh, i % ow, f32::NEG_INFINITY);
             for k in 0..kh * kw {
-                let iy = (oy * win.stride.0 + (k / kw) * win.dilation.0) as isize - win.padding.0 as isize;
-                let ix = (ox * win.stride.1 + (k % kw) * win.dilation.1) as isize - win.padding.1 as isize;
+                let (iy, ix) = (
+                    (oy * win.stride.0 + (k / kw) * win.dilation.0) as isize - win.padding.0 as isize,
+                    (ox * win.stride.1 + (k % kw) * win.dilation.1) as isize - win.padding.1 as isize,
+                );
                 if (0..h as isize).contains(&iy) && (0..w as isize).contains(&ix) {
                     m = m.max(x[(p * h + iy as usize) * w + ix as usize]);
                 }
@@ -110,12 +117,13 @@ fn max_pool() {
         let x = rng.vec(6 * 9 * 11, -1.0, 1.0);
         let (got, (oh, ow)) =
             (tensor(&ctx, &x, &[2, 3, 9, 11]).max_pool2d(w).unwrap(), w.output(9, 11).unwrap());
-        assert_eq!(got.shape(), &[2, 3, oh, ow]);
-        assert_eq!(got.to_vec().unwrap(), cpu_max_pool(&x, 6, 9, 11, &w));
+        assert_eq!(
+            (got.shape(), got.to_vec().unwrap()),
+            (&[2, 3, oh, ow][..], cpu_max_pool(&x, 6, 9, 11, &w))
+        );
     }
     let gx = GpuTensor::zeros(&ctx, &[1, 1, 4, 4], DType::F32).unwrap();
-    let dil_bad = win((3, 3), (1, 1), (0, 0), (usize::MAX, 1));
-    [sq(2, 2, 2), sq(1, 1, usize::MAX), dil_bad]
+    [sq(2, 2, 2), sq(1, 1, usize::MAX), win((3, 3), (1, 1), (0, 0), (usize::MAX, 1))]
         .into_iter()
         .for_each(|bad| assert!(gx.max_pool2d(bad).is_err()));
     let w = GpuTensor::zeros(&ctx, &[1, 1, 3, 3], DType::F32).unwrap();
@@ -143,8 +151,10 @@ fn f16_layout_ops() {
     }
     let x = f16_round(&Rng::new(35).vec(2 * 4 * 36, -1.0, 1.0));
     let gx = GpuTensor::from_f16(&ctx, &to_f16(&x), &[2, 4, 6, 6]).unwrap();
-    let p = gx.permute(&[0, 2, 3, 1]).unwrap().to_vec().unwrap();
-    assert_eq!(p, cpu_permute(&x, &[2, 4, 6, 6], &[0, 2, 3, 1]));
+    assert_eq!(
+        gx.permute(&[0, 2, 3, 1]).unwrap().to_vec().unwrap(),
+        cpu_permute(&x, &[2, 4, 6, 6], &[0, 2, 3, 1])
+    );
     let w = sq(3, 2, 1);
     assert_eq!(gx.max_pool2d(w).unwrap().to_vec().unwrap(), cpu_max_pool(&x, 8, 6, 6, &w));
     let up = gx.upsample_nearest2d(12, 12).unwrap().to_vec().unwrap();
@@ -158,7 +168,7 @@ fn f16_layout_ops() {
 fn space_to_depth_2x2_f32_and_f16_bit_exact() {
     let Some((ctx, dev)) = super::alloc_private_dev() else { return };
     let mut rng = Rng::new(36);
-    let shapes = [
+    for shape @ [b, c, h, w] in [
         [1, 1, 2, 2],
         [1, 3, 6, 6],
         [2, 5, 10, 6],
@@ -167,56 +177,30 @@ fn space_to_depth_2x2_f32_and_f16_bit_exact() {
         [1, 64, 160, 160],
         [16, 3, 64, 64],
         [16, 64, 32, 32],
-    ];
-    for shape in shapes {
-        let [b, c, h, w] = shape;
-        let data = rng.vec(b * c * h * w, -4.0, 4.0);
-        let x_cpu = folo_core::Tensor::from_vec(data, shape).unwrap();
-        let want_f32: Vec<u32> = x_cpu
-            .space_to_depth_2x2()
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-
-        // F32 GPU parity + single-dispatch check.
-        let x_gpu_f32 = x_cpu.to_device(dev).unwrap();
-        let d0 = ctx.work_stats().dispatches;
-        let y_gpu_f32 = x_gpu_f32.space_to_depth_2x2().unwrap();
-        assert_eq!(ctx.work_stats().dispatches - d0, 1, "expected 1 dispatch for F32 {shape:?}");
-        assert_eq!(y_gpu_f32.dims(), &[b, 4 * c, h / 2, w / 2]);
-        let got_f32: Vec<u32> = y_gpu_f32.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        assert_eq!(got_f32, want_f32, "F32 bit mismatch for {shape:?}");
-
-        // F16 GPU parity (zero-atomic packed u32 kernels work regardless of shader_f16) + single-dispatch check.
-        let x_cpu_f16 = x_cpu.to_dtype(folo_core::DType::F16).unwrap();
-        let want_f16: Vec<u16> = x_cpu_f16
-            .space_to_depth_2x2()
-            .unwrap()
-            .to_vec::<half::f16>()
-            .unwrap()
-            .into_iter()
-            .map(half::f16::to_bits)
-            .collect();
-        let x_gpu_f16 = x_cpu_f16.to_device(dev).unwrap();
-        let d1 = ctx.work_stats().dispatches;
-        let y_gpu_f16 = x_gpu_f16.space_to_depth_2x2().unwrap();
-        assert_eq!(ctx.work_stats().dispatches - d1, 1, "expected 1 dispatch for F16 {shape:?}");
-        assert_eq!(y_gpu_f16.dims(), &[b, 4 * c, h / 2, w / 2]);
-        let got_f16: Vec<u16> =
-            y_gpu_f16.to_vec::<half::f16>().unwrap().into_iter().map(half::f16::to_bits).collect();
-        assert_eq!(got_f16, want_f16, "F16 bit mismatch for {shape:?}");
+    ] {
+        let x_cpu = folo_core::Tensor::from_vec(rng.vec(b * c * h * w, -4.0, 4.0), shape).unwrap();
+        for dt in [folo_core::DType::F32, folo_core::DType::F16] {
+            let xc = if dt == folo_core::DType::F32 { x_cpu.clone() } else { x_cpu.to_dtype(dt).unwrap() };
+            let xg = xc.to_device(dev).unwrap();
+            let d0 = ctx.work_stats().dispatches;
+            let yg = xg.space_to_depth_2x2().unwrap();
+            assert_eq!((ctx.work_stats().dispatches - d0, yg.dims()), (1, &[b, 4 * c, h / 2, w / 2][..]));
+            let yc = xc.space_to_depth_2x2().unwrap();
+            assert_eq!(
+                yg.to_cpu_storage().unwrap().as_bytes(),
+                yc.to_cpu_storage().unwrap().as_bytes(),
+                "{dt:?} {shape:?}"
+            );
+        }
     }
 
-    // Non-contiguous transposed view + autograd backward parity on GPU vs CPU.
     let base = folo_core::Tensor::from_vec(rng.vec(2 * 3 * 6 * 8, -2.0, 2.0), [2, 3, 6, 8]).unwrap();
-    let cpu_t = base.transpose(2, 3).unwrap().requires_grad_();
-    let gpu_t = base.to_device(dev).unwrap().transpose(2, 3).unwrap().requires_grad_();
+    let (cpu_t, gpu_t) = (
+        base.transpose(2, 3).unwrap().requires_grad_(),
+        base.to_device(dev).unwrap().transpose(2, 3).unwrap().requires_grad_(),
+    );
     let weights = folo_core::Tensor::from_vec(rng.vec(2 * 12 * 4 * 3, -1.0, 1.0), [2, 12, 4, 3]).unwrap();
-    let cpu_y = cpu_t.space_to_depth_2x2().unwrap();
-    let gpu_y = gpu_t.space_to_depth_2x2().unwrap();
+    let (cpu_y, gpu_y) = (cpu_t.space_to_depth_2x2().unwrap(), gpu_t.space_to_depth_2x2().unwrap());
     assert_eq!(gpu_y.to_vec::<f32>().unwrap(), cpu_y.to_vec::<f32>().unwrap());
     let g_cpu = cpu_y.mul(&weights).unwrap().sum_all().unwrap().backward().unwrap();
     let g_gpu = gpu_y.mul(&weights.to_device(dev).unwrap()).unwrap().sum_all().unwrap().backward().unwrap();

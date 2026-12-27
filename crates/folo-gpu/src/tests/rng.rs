@@ -12,7 +12,6 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
     let (cpu_be, gpu_be) =
         (folo_core::backend::backend(Device::Cpu).unwrap(), folo_core::backend::backend(dev).unwrap());
 
-    // Direct backend parity with explicit counter wrap across u32::MAX (carry into c1).
     for &(len, lo, hi, key, offset) in &[
         (0usize, 0.0f32, 1.0f32, 0u64, 0u64),
         (1, 0.0, 1.0, 42, 7),
@@ -25,9 +24,8 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
         (40_005, 0.0, 1.0, 777, 123_456),
     ] {
         let span = hi - lo;
-        // Exact bit equality whenever `span` is a power of two (no FMA contraction possible in `lo + span * u`).
         let exact_bits = span == 0.0 || (span.to_bits() & 0x007f_ffff) == 0;
-        let tag = format!("uniform len={len} [{lo}, {hi}) off={offset:#x}");
+        let tag = format!("uniform len={len} [{lo},{hi}) off={offset:#x}");
         for dt in [DType::F32, DType::F16] {
             let tc = Tensor::from_storage(
                 cpu_be.rand_uniform_philox(Device::Cpu, dt, len, lo, hi, key, offset).unwrap(),
@@ -39,47 +37,23 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
                 [len],
             )
             .unwrap();
-            match dt {
-                DType::F32 => {
-                    let (vc, vg) = (tc.to_vec::<f32>().unwrap(), tg.to_vec::<f32>().unwrap());
-                    if exact_bits {
-                        assert_eq!(
-                            vg.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-                            vc.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-                            "f32 {tag}"
-                        );
-                    } else {
-                        assert_close(
-                            &vg,
-                            &vc,
-                            lo.abs().max(hi.abs()).max(span) * f32::EPSILON,
-                            0.0,
-                            &format!("f32 {tag}"),
-                        );
-                    }
-                }
-                DType::F16 => {
-                    let (vc, vg) = (tc.to_vec::<half::f16>().unwrap(), tg.to_vec::<half::f16>().unwrap());
-                    if exact_bits {
-                        assert_eq!(
-                            vg.into_iter().map(half::f16::to_bits).collect::<Vec<_>>(),
-                            vc.into_iter().map(half::f16::to_bits).collect::<Vec<_>>(),
-                            "f16 {tag}"
-                        );
-                    } else {
-                        let (vf_g, vf_c): (Vec<f32>, Vec<f32>) = (
-                            vg.into_iter().map(half::f16::to_f32).collect(),
-                            vc.into_iter().map(half::f16::to_f32).collect(),
-                        );
-                        assert_close(&vf_g, &vf_c, span * 2e-3 + 1e-6, 0.0, &format!("f16 {tag}"));
-                    }
-                }
-                _ => unreachable!(),
+            if exact_bits {
+                assert_eq!(
+                    tg.to_cpu_storage().unwrap().as_bytes(),
+                    tc.to_cpu_storage().unwrap().as_bytes(),
+                    "{dt:?} {tag}"
+                );
+            } else {
+                let tol = if dt == DType::F32 {
+                    lo.abs().max(hi.abs()).max(span) * f32::EPSILON
+                } else {
+                    span * 2e-3 + 1e-6
+                };
+                assert_close(&f32_v(&tg), &f32_v(&tc), tol, 0.0, &format!("{dt:?} {tag}"));
             }
         }
     }
 
-    // High-level `Tensor::rand_uniform_on` with identical seeded Rng gives bit-exact CPU == GPU.
     for dt in [DType::F32, DType::F16] {
         let (mut r_cpu, mut r_gpu) = (Rng::seed(2026), Rng::seed(2026));
         let tc = Tensor::rand_uniform_on([16, 37], -1.0, 3.0, dt, Device::Cpu, &mut r_cpu).unwrap();

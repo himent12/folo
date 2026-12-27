@@ -2,8 +2,11 @@
 
 use folo_core::{Conv2dParams, DType, Device, Tensor};
 
-use super::fixtures::{assert_close_t, check, check_f16_fwd_bwd, dev, f16_round, force_no_subgroups, randn};
-use crate::tests::{assert_registered, on_dev};
+use super::fixtures::{
+    assert_close_t, assert_registered, check, check_f16_fwd_bwd, dev, f16_round, f32_t, force_no_subgroups,
+    randn,
+};
+use crate::tests::on_dev;
 
 fn conv_grad_wrt(dev: Device, x: Tensor, w: Tensor, gy: Tensor, p: &Conv2dParams, wrt_w: bool) -> Vec<f32> {
     let (mut xg, mut wg) = (on_dev(x, dev).detach(), on_dev(w, dev).detach());
@@ -12,12 +15,11 @@ fn conv_grad_wrt(dev: Device, x: Tensor, w: Tensor, gy: Tensor, p: &Conv2dParams
     } else {
         xg = xg.requires_grad_();
     }
-    let target = if wrt_w { &wg } else { &xg };
     xg.conv2d_with(&wg, None, p)
         .unwrap()
         .backward_with(&on_dev(gy, dev))
         .unwrap()
-        .get(target)
+        .get(if wrt_w { &wg } else { &xg })
         .unwrap()
         .to_vec::<f32>()
         .unwrap()
@@ -26,7 +28,6 @@ fn conv_grad_wrt(dev: Device, x: Tensor, w: Tensor, gy: Tensor, p: &Conv2dParams
 #[test]
 fn conv2d_forward_and_backward() {
     let dev = dev!();
-    // (x, w, stride, padding, dilation, groups, bias)
     let cases = [
         ([2, 5, 9, 11], [7, 5, 3, 3], 1, 1, 1, 1, true),
         ([2, 6, 13, 10], [8, 6, 3, 3], 2, 1, 1, 1, false),
@@ -37,13 +38,11 @@ fn conv2d_forward_and_backward() {
         ([2, 6, 11, 11], [6, 1, 3, 3], 1, 1, 1, 6, true),
         ([1, 4, 12, 13], [8, 1, 5, 5], 2, 2, 1, 4, false),
         ([1, 3, 32, 32], [16, 3, 3, 3], 2, 1, 1, 1, true),
-        // Stride phases (input gradient decomposition).
         ([2, 8, 11, 9], [12, 4, 3, 3], 2, 1, 1, 2, false),
         ([2, 5, 13, 12], [7, 5, 3, 3], 2, 0, 1, 1, false),
         ([1, 6, 14, 13], [9, 6, 2, 2], 3, 1, 1, 1, false),
         ([2, 4, 12, 15], [8, 4, 4, 4], 2, 1, 1, 1, false),
         ([1, 4, 15, 15], [6, 4, 3, 3], 2, 2, 2, 1, false),
-        // Weight-gradient tiles picked by shape (`conv::pick_config_weight_grad`).
         ([2, 16, 20, 19], [24, 16, 3, 3], 1, 1, 1, 1, true),
         ([2, 16, 12, 12], [128, 16, 3, 3], 1, 1, 1, 1, false),
         ([1, 20, 10, 11], [70, 20, 3, 3], 2, 1, 1, 1, false),
@@ -69,17 +68,12 @@ fn conv2d_weight_gradient_split_k() {
         &[randn(&[2, 3, 96, 96], 60), randn(&[4, 3, 3, 3], 61).mul_scalar(0.3).unwrap()],
         2e-3,
         1e-4,
-        "split-k weight gradient",
+        "split-k wgrad",
         |v| v[0].conv2d(&v[1], None, 1, 1, 1, 1),
     );
-    check(
-        dev,
-        &[randn(&[2, 4, 80, 80], 63), randn(&[4, 1, 3, 3], 62)],
-        2e-3,
-        1e-4,
-        "depthwise weight gradient chunks",
-        |v| v[0].conv2d(&v[1], None, 1, 1, 1, 4),
-    );
+    check(dev, &[randn(&[2, 4, 80, 80], 63), randn(&[4, 1, 3, 3], 62)], 2e-3, 1e-4, "dw wgrad chunks", |v| {
+        v[0].conv2d(&v[1], None, 1, 1, 1, 4)
+    });
 }
 
 #[test]
@@ -92,11 +86,7 @@ fn conv2d_input_gradient_stride_beyond_kernel() {
     let y = x.conv2d(&on_dev(Tensor::ones([3, 2, 1, 1]), dev), None, 65536, 0, 1, 1).unwrap();
     assert_eq!(y.dims(), &[1, 3, 1, 1]);
     let gx = y.sum_all().unwrap().backward().unwrap().get(&x).unwrap().to_vec::<f32>().unwrap();
-    assert_eq!(
-        gx,
-        (0..32).map(|i| if i % 16 == 0 { 3.0 } else { 0.0 }).collect::<Vec<_>>(),
-        "stride 65536 input gradient"
-    );
+    assert_eq!(gx, (0..32).map(|i| if i % 16 == 0 { 3.0 } else { 0.0 }).collect::<Vec<_>>());
     for (i, (xs, ws, s, p)) in [
         ([2, 3, 17, 19], [4, 3, 1, 1], 4, 0),
         ([1, 4, 23, 21], [5, 4, 3, 3], 5, 1),
@@ -107,7 +97,7 @@ fn conv2d_input_gradient_stride_beyond_kernel() {
     {
         let (x, w) = (randn(&xs, 70 + i as u64), randn(&ws, 80 + i as u64).mul_scalar(0.3).unwrap());
         let atol = 1e-4 * ((ws[1] * ws[2] * ws[3]) as f32).sqrt();
-        check(dev, &[x, w], atol, 1e-4, &format!("kernel {} stride {s}", ws[2]), move |v| {
+        check(dev, &[x, w], atol, 1e-4, &format!("kernel {} s{s}", ws[2]), move |v| {
             v[0].conv2d(&v[1], None, s, p, 1, 1)
         });
     }
@@ -130,20 +120,23 @@ fn conv2d_batches_beyond_one_dispatch() {
             randn(&ws, 120 + i as u64).mul_scalar(0.3).unwrap(),
             randn(&[ws[0]], 130 + i as u64),
         );
-        check(dev, &[x, w, b], 2e-3, 1e-4, &format!("conv {xs:?} {ws:?} s{s} g{g}"), move |v| {
+        check(dev, &[x, w, b], 2e-3, 1e-4, &format!("conv {xs:?} s{s} g{g}"), move |v| {
             v[0].conv2d(&v[1], Some(&v[2]), s, p, 1, g)
         });
     }
     if folo_core::backend::computes_f16(dev) {
-        let x = randn(&[70001, 1, 3, 3], 140).to_dtype(DType::F16).unwrap();
-        let w = randn(&[2, 1, 3, 3], 141).mul_scalar(0.3).unwrap().to_dtype(DType::F16).unwrap();
+        let (x, w) = (
+            randn(&[70001, 1, 3, 3], 140).to_dtype(DType::F16).unwrap(),
+            randn(&[2, 1, 3, 3], 141).mul_scalar(0.3).unwrap().to_dtype(DType::F16).unwrap(),
+        );
         let y = on_dev(x.clone(), dev).conv2d(&on_dev(w.clone(), dev), None, 1, 1, 1, 1).unwrap();
-        let want = x
-            .to_dtype(DType::F32)
-            .unwrap()
-            .conv2d(&w.to_dtype(DType::F32).unwrap(), None, 1, 1, 1, 1)
-            .unwrap();
-        assert_close_t(&y.to_dtype(DType::F32).unwrap(), &want, 2e-3, 2e-3, "f16 conv batch 70001");
+        assert_close_t(
+            &f32_t(&y),
+            &f32_t(&x).conv2d(&f32_t(&w), None, 1, 1, 1, 1).unwrap(),
+            2e-3,
+            2e-3,
+            "f16 conv batch 70001",
+        );
     }
 }
 
@@ -169,12 +162,11 @@ fn conv2d_many_groups_run_one_image_at_a_time() {
             let xl = on_dev(x.clone(), d).detach().requires_grad_();
             let y = {
                 let _a = amp.then(folo_core::autocast);
-                xl.conv2d(&on_dev(w.clone(), d), None, 1, 0, 1, g)
-                    .unwrap_or_else(|e| panic!("conv {xs:?} {ws:?} on {d:?} amp {amp}: {e}"))
+                xl.conv2d(&on_dev(w.clone(), d), None, 1, 0, 1, g).unwrap()
             };
             assert_eq!(y.dtype(), if amp { DType::F16 } else { DType::F32 });
             let gr = y.backward_with(&on_dev(gy.clone(), d).to_dtype(y.dtype()).unwrap()).unwrap();
-            (y.to_dtype(DType::F32).unwrap(), gr.get(&xl).unwrap().clone())
+            (f32_t(&y), gr.get(&xl).unwrap().clone())
         };
         let (yc, gc) = run(Device::Cpu, false);
         for &(amp, tol) in if folo_core::backend::computes_f16(dev) {
@@ -183,17 +175,15 @@ fn conv2d_many_groups_run_one_image_at_a_time() {
             &[(false, 1e-5)][..]
         } {
             let (yg, gg) = run(dev, amp);
-            let what = format!("conv {xs:?} {ws:?} g{g} amp {amp}");
-            assert_close_t(&yg, &yc, tol, tol, &what);
-            assert_close_t(&gg, &gc, tol, tol, &format!("{what}: input gradient"));
+            assert_close_t(&yg, &yc, tol, tol, "many groups fwd");
+            assert_close_t(&gg, &gc, tol, tol, "many groups bwd");
         }
     }
 }
 
 #[test]
 fn depthwise_grad_vx4_and_subgroup_vec4_parity() {
-    let dev = dev!();
-    let has_f16 = folo_core::backend::computes_f16(dev);
+    let (dev, has_f16) = (dev!(), folo_core::backend::computes_f16(dev!()));
     let cases = [
         ([2, 8, 9, 16], [8, 1, 3, 3], 1, 1, 1, 8),
         ([2, 6, 7, 5], [6, 1, 3, 3], 1, 1, 1, 6),
@@ -211,10 +201,10 @@ fn depthwise_grad_vx4_and_subgroup_vec4_parity() {
     for (idx, &(xs, ws, s, p, dil, g)) in cases.iter().enumerate() {
         let seed = 200 + idx as u64 * 4;
         let (x, w) = (randn(&xs, seed), randn(&ws, seed + 1).mul_scalar(0.3).unwrap());
-        for force_portable in [false, true] {
-            let _guard = force_no_subgroups(force_portable);
-            let label = format!("dw {xs:?} {ws:?} s{s} p{p} d{dil} g{g} portable={force_portable}");
-            check(dev, &[x.clone(), w.clone()], 5e-4, 2e-4, &format!("f32 {label}"), move |v| {
+        for portable in [false, true] {
+            let (_fg, label) =
+                (force_no_subgroups(portable), format!("dw {xs:?} s{s} p{p} d{dil} g{g} fb={portable}"));
+            check(dev, &[x.clone(), w.clone()], 5e-4, 2e-4, &label, move |v| {
                 v[0].conv2d(&v[1], None, s, p, dil, g)
             });
             if has_f16 {
@@ -224,84 +214,73 @@ fn depthwise_grad_vx4_and_subgroup_vec4_parity() {
                     seed + 2,
                     None,
                     &[3e-3, 5e-3],
-                    &format!("f16 {label}"),
+                    &label,
                     move |v| v[0].conv2d(&v[1], None, s, p, dil, g),
                 );
             }
         }
     }
 
-    // Asymmetric stride (SH=2, SW=1, ow % 4 == 0).
-    let params = Conv2dParams { stride: [2, 1], padding: [1, 1], dilation: [1, 1], groups: 4 };
+    let p_asym = Conv2dParams { stride: [2, 1], padding: [1, 1], dilation: [1, 1], groups: 4 };
     check(
         dev,
         &[randn(&[2, 4, 11, 12], 290), randn(&[4, 1, 3, 3], 291).mul_scalar(0.3).unwrap()],
         5e-4,
         2e-4,
-        "dw asymmetric stride [2, 1]",
-        move |v| v[0].conv2d_with(&v[1], None, &params),
+        "dw asym [2,1]",
+        move |v| v[0].conv2d_with(&v[1], None, &p_asym),
     );
 
-    // Non-finite border checks: padded terms must not multiply 0.0 * ±inf into NaN in VX4 dX or VEC4 dW.
-    let params = Conv2dParams { stride: [1, 1], padding: [0, 1], dilation: [1, 1], groups: 2 };
+    let p_pad = Conv2dParams { stride: [1, 1], padding: [0, 1], dilation: [1, 1], groups: 2 };
     let dx = conv_grad_wrt(
         dev,
         Tensor::ones([1, 2, 1, 4]),
         Tensor::from_slice(&[0.0f32, 1.0, f32::INFINITY, 0.0, 1.0, f32::INFINITY], [2, 1, 1, 3]).unwrap(),
         Tensor::from_slice(&[2.0f32, 3.0, 4.0, 5.0, 2.0, 3.0, 4.0, 5.0], [1, 2, 1, 4]).unwrap(),
-        &params,
+        &p_pad,
         false,
     );
-    assert_eq!((dx[0], dx[4]), (2.0, 2.0), "VX4 dX padded border must not turn 0 * inf into NaN: {dx:?}");
-
+    assert_eq!((dx[0], dx[4]), (2.0, 2.0));
     let dw = conv_grad_wrt(
         dev,
         Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0], [1, 2, 1, 4]).unwrap(),
         Tensor::ones([2, 1, 1, 3]),
         Tensor::from_slice(&[f32::INFINITY, 1.0, 1.0, 1.0, f32::INFINITY, 1.0, 1.0, 1.0], [1, 2, 1, 4])
             .unwrap(),
-        &params,
+        &p_pad,
         true,
     );
-    assert_eq!((dw[0], dw[3]), (6.0, 6.0), "VEC4 dW padded border must not turn inf * 0 into NaN: {dw:?}");
+    assert_eq!((dw[0], dw[3]), (6.0, 6.0));
 }
 
 #[test]
 fn depthwise_backward_input_tiled_s2_and_vx4_parity() {
     let dev = dev!();
     let ctx = crate::context_for(dev).unwrap();
-    let has_f16 = ctx.caps().shader_f16;
     let cases = [
-        ([1, 4, 64, 64], [4, 1, 3, 3], 1, 1, 4, "dw_dx tiled 3x3 even"),
-        ([1, 3, 65, 67], [3, 1, 5, 5], 1, 2, 3, "dw_dx tiled 5x5 odd"),
-        ([1, 2, 64, 68], [4, 1, 7, 7], 1, 3, 2, "dw_dx tiled 7x7 mult2"),
-        ([2, 4, 16, 16], [4, 1, 3, 3], 2, 1, 4, "dw_dx s2 3x3 p1 even"),
-        ([2, 3, 15, 17], [3, 1, 3, 3], 2, 1, 3, "dw_dx s2 3x3 p1 odd"),
-        ([1, 4, 14, 15], [4, 1, 3, 3], 2, 0, 4, "dw_dx s2 3x3 p0 odd"),
-        ([2, 3, 18, 19], [6, 1, 5, 5], 2, 2, 3, "dw_dx s2 5x5 p2 mult2"),
-        ([1, 4, 12, 14], [4, 1, 2, 2], 2, 0, 4, "dw_dx s2 2x2 p0"),
-        ([2, 4, 12, 16], [4, 1, 3, 3], 1, 1, 4, "dw_dx vx4 vec4_out 3x3"),
-        ([2, 4, 10, 12], [4, 1, 1, 1], 1, 0, 4, "dw_dx vx4 vec4_out 1x1"),
-        ([2, 3, 9, 11], [6, 1, 5, 5], 1, 2, 3, "dw_dx vx4 scalar_out 5x5 mult2"),
+        ([1, 4, 64, 64], [4, 1, 3, 3], 1, 1, 4, "tiled 3x3"),
+        ([1, 3, 65, 67], [3, 1, 5, 5], 1, 2, 3, "tiled 5x5"),
+        ([1, 2, 64, 68], [4, 1, 7, 7], 1, 3, 2, "tiled 7x7"),
+        ([2, 4, 16, 16], [4, 1, 3, 3], 2, 1, 4, "s2 3x3 even"),
+        ([2, 3, 15, 17], [3, 1, 3, 3], 2, 1, 3, "s2 3x3 odd"),
+        ([1, 4, 14, 15], [4, 1, 3, 3], 2, 0, 4, "s2 3x3 p0"),
+        ([2, 3, 18, 19], [6, 1, 5, 5], 2, 2, 3, "s2 5x5"),
+        ([1, 4, 12, 14], [4, 1, 2, 2], 2, 0, 4, "s2 2x2"),
+        ([2, 4, 12, 16], [4, 1, 3, 3], 1, 1, 4, "vx4 3x3"),
+        ([2, 4, 10, 12], [4, 1, 1, 1], 1, 0, 4, "vx4 1x1"),
+        ([2, 3, 9, 11], [6, 1, 5, 5], 1, 2, 3, "vx4 5x5"),
     ];
     for (idx, &(xs, ws, s, p, g, label)) in cases.iter().enumerate() {
         let (x, w) = (randn(&xs, 600 + idx as u64), randn(&ws, 700 + idx as u64).mul_scalar(0.3).unwrap());
         let atol = 2e-4 * ((ws[2] * ws[3]) as f32).sqrt();
         check(dev, &[x.clone(), w.clone()], atol, 1e-4, label, move |v| v[0].conv2d(&v[1], None, s, p, 1, g));
-        if has_f16 && xs[2] <= 64 {
-            check_f16_fwd_bwd(
-                dev,
-                &[x, w],
-                800 + idx as u64,
-                None,
-                &[5e-3],
-                &format!("f16 {label}"),
-                move |v| v[0].conv2d(&v[1].detach(), None, s, p, 1, g),
-            );
+        if ctx.caps().shader_f16 && xs[2] <= 64 {
+            check_f16_fwd_bwd(dev, &[x, w], 800 + idx as u64, None, &[5e-3], label, move |v| {
+                v[0].conv2d(&v[1].detach(), None, s, p, 1, g)
+            });
         }
     }
 
-    // Infinite weight at a padded corner must not turn zero-padded out-of-bounds taps into NaN on TILED or S2.
     for &(h, w_dim, stride) in &[(64usize, 64usize, 1usize), (16, 16, 2)] {
         let mut wv = vec![1.0f32; 18];
         (wv[0], wv[9]) = (f32::INFINITY, f32::INFINITY);
@@ -316,15 +295,11 @@ fn depthwise_backward_input_tiled_s2_and_vx4_parity() {
             false,
         );
         let want = if stride == 1 { 4.0f32 } else { 1.0f32 };
-        assert_eq!((gv[h * w_dim - 1], gv[2 * h * w_dim - 1]), (want, want), "stride={stride} corner");
+        assert_eq!((gv[h * w_dim - 1], gv[2 * h * w_dim - 1]), (want, want));
     }
 
-    // Stride-2 tap accumulation preserves ascending (ky, kx) order so cancelling extreme weights do not overflow.
-    let a = 2.0f32.powi(127);
-    let mut wv = vec![0.0f32; 18];
-    for ch in 0..2 {
-        (wv[ch * 9], wv[ch * 9 + 2], wv[ch * 9 + 6]) = (a, -a, a);
-    }
+    let (a, mut wv) = (2.0f32.powi(127), vec![0.0f32; 18]);
+    (0..2).for_each(|ch| (wv[ch * 9], wv[ch * 9 + 2], wv[ch * 9 + 6]) = (a, -a, a));
     let p = Conv2dParams { stride: [2, 2], padding: [0, 0], dilation: [1, 1], groups: 2 };
     let gv = conv_grad_wrt(
         dev,
@@ -334,6 +309,6 @@ fn depthwise_backward_input_tiled_s2_and_vx4_parity() {
         &p,
         false,
     );
-    assert_eq!((gv[12], gv[37]), (a, a), "s2 tap order (2,2)");
+    assert_eq!((gv[12], gv[37]), (a, a));
     assert_registered(&ctx);
 }

@@ -4,11 +4,8 @@
 use folo_core::backend::UnaryOp;
 use folo_core::{DType, Device as Dev, Tensor as T, autocast, no_grad};
 
-use super::backend::{assert_close_t, dev, randn};
-use super::{
-    assert_registered, dev16, f32_v, on_dev, on16, private_gpu, q_tensor, sg_guard as norm_guard,
-    trace_names, trace_with,
-};
+use super::backend::{FreshCtx, assert_close_t, dev, randn};
+use super::{dev16, f32_v, on_dev, on16, q_tensor, sg_guard as norm_guard};
 
 pub(crate) type Tol = (f32, f32);
 pub(crate) type RunCfg = Option<(T, T, f64)>;
@@ -20,7 +17,8 @@ pub(crate) fn tols(st: Tol, yd: Tol, gr: Tol, rn: Tol) -> [Tol; 8] {
     [st, st, yd, yd, gr, gr, rn, rn]
 }
 pub(crate) fn run_bn(ins: &[T; 4], dt: DType, eps: f64, act: Option<UnaryOp>, run: RunCfg) -> BnOut {
-    let (x, g) = (ins[0].to_dtype(dt).unwrap(), ins[1].to_dtype(dt).unwrap());
+    let cast = |t: &T| if t.dtype() == dt { t.clone() } else { t.to_dtype(dt).unwrap() };
+    let (x, g) = (cast(&ins[0]), cast(&ins[1]));
     let r = run.as_ref().map(|(rm, rv, m)| (rm, rv, *m));
     let o = x.batch_norm_act_train(&ins[2], &ins[3], eps, act, r).unwrap().expect("kernels");
     let b = x.batch_norm_act_train_backward(&g, &ins[2], &ins[3], &o.mean, &o.invstd, act).unwrap().unwrap();
@@ -54,7 +52,7 @@ pub(crate) fn cpu_bn_f64(
     let (mut yv, mut dxv, mut dzb) = (vec![0.0; xv.len()], vec![0.0; xv.len()], vec![0.0f64; n * hw]);
     let (mut rmv, mut rvv) = run.map_or((Vec::new(), Vec::new()), |(r0, v0, _)| (vec![r0; c], vec![v0; c]));
     for ch in 0..c {
-        let idxs: Vec<usize> = (0..n).flat_map(|bi| (0..hw).map(move |j| (bi * c + ch) * hw + j)).collect();
+        let idxs: Vec<_> = (0..n).flat_map(|bi| (0..hw).map(move |j| (bi * c + ch) * hw + j)).collect();
         let mean = idxs.iter().map(|&i| xv[i] as f64).sum::<f64>() / m;
         let var_b = idxs.iter().map(|&i| (xv[i] as f64 - mean).powi(2)).sum::<f64>() / m;
         let inv = 1.0 / (var_b + eps).sqrt();
@@ -81,53 +79,40 @@ pub(crate) fn cpu_bn_f64(
         }
         (dbv[ch], dwv[ch]) = (db as f32, dw as f32);
         for (k, &i) in idxs.iter().enumerate() {
-            let xh = (xv[i] as f64 - mean) * inv;
-            dxv[i] = (wc * inv * (dzb[k] - db / m - xh * dw / m)) as f32;
+            dxv[i] = (wc * inv * (dzb[k] - db / m - ((xv[i] as f64 - mean) * inv) * dw / m)) as f32;
         }
     }
     let mk = |v| T::from_vec(v, [c]).unwrap();
-    let (y, dx) = (T::from_vec(yv, shape).unwrap(), T::from_vec(dxv, shape).unwrap());
-    ([mk(mv), mk(iv), y, dx, mk(dwv), mk(dbv)], run.map(|_| [mk(rmv), mk(rvv)]))
+    (
+        [mk(mv), mk(iv), T::from_vec(yv, shape).unwrap(), T::from_vec(dxv, shape).unwrap(), mk(dwv), mk(dbv)],
+        run.map(|_| [mk(rmv), mk(rvv)]),
+    )
 }
 
 #[track_caller]
-pub(crate) fn assert_bn_close(
-    got: &BnOut,
-    want: &BnOut,
-    got_dt: DType,
-    want_dt: DType,
-    ts: &[Tol],
-    tag: &str,
-) {
+pub(crate) fn assert_bn_close(got: &BnOut, want: &BnOut, gdt: DType, wdt: DType, ts: &[Tol], tag: &str) {
     for (i, (g, w)) in got.0.iter().zip(&want.0).enumerate() {
-        let (eg, ew) = if i == 2 || i == 3 { (got_dt, want_dt) } else { (DType::F32, DType::F32) };
+        let (eg, ew) = if i == 2 || i == 3 { (gdt, wdt) } else { (DType::F32, DType::F32) };
         assert_eq!((g.dtype(), w.dtype()), (eg, ew), "{tag}[{i}] dtype");
-        if eg != ew {
-            assert_close_t(
-                &g.to_dtype(DType::F32).unwrap(),
-                &w.to_dtype(DType::F32).unwrap(),
-                ts[i].0,
-                ts[i].1,
-                tag,
-            );
+        let (ga, wa) = if eg != ew {
+            (g.to_dtype(DType::F32).unwrap(), w.to_dtype(DType::F32).unwrap())
         } else {
-            assert_close_t(g, w, ts[i].0, ts[i].1, tag);
-        }
+            (g.clone(), w.clone())
+        };
+        assert_close_t(&ga, &wa, ts[i].0, ts[i].1, tag);
     }
     if let (Some(g), Some(w)) = (&got.1, &want.1) {
         for i in 0..2 {
-            assert_eq!((g[i].dtype(), w[i].dtype()), (DType::F32, DType::F32), "{tag} running[{i}] dtype");
+            assert_eq!((g[i].dtype(), w[i].dtype()), (DType::F32, DType::F32), "{tag} running[{i}]");
             assert_close_t(&g[i], &w[i], ts[6 + i].0, ts[6 + i].1, tag);
         }
     }
 }
 
-type BnSpec = ([usize; 4], Option<UnaryOp>);
-type BnCfg = (u64, f32, f32, RunInit);
 fn check_bn(
     dev: Dev,
-    (s, act): BnSpec,
-    (s0, sc, sh, ri): BnCfg,
+    (s, act): ([usize; 4], Option<UnaryOp>),
+    (s0, sc, sh, ri): (u64, f32, f32, RunInit),
     ts: &[Tol],
     fbs: &[bool],
 ) -> ([T; 4], BnOut) {
@@ -147,14 +132,14 @@ fn check_bn(
 fn batch_norm_on_f16_data_matches_f32() {
     let (dev, _g) = (dev16!(), no_grad());
     let ts = tols((1e-5, 1e-5), (2e-3, 2e-3), (1e-4, 1e-4), (1e-6, 1e-5));
-    let cases =
-        [([4, 6, 9, 11], Some(UnaryOp::Silu)), ([2, 5, 8, 8], None), ([3, 4, 4, 4], Some(UnaryOp::Relu))];
-    for (shape, act) in cases {
-        let ins = bn_inputs(shape, 1, 3.0, 0.5, true).map(|t| on_dev(t, dev));
-        let mk = || Some((on_dev(T::zeros([shape[1]]), dev), on_dev(T::ones([shape[1]]), dev), 0.03));
-        let (o16, o32) =
+    for (s, act) in
+        [([4, 6, 9, 11], Some(UnaryOp::Silu)), ([2, 5, 8, 8], None), ([3, 4, 4, 4], Some(UnaryOp::Relu))]
+    {
+        let ins = bn_inputs(s, 1, 3.0, 0.5, true).map(|t| on_dev(t, dev));
+        let mk = || Some((on_dev(T::zeros([s[1]]), dev), on_dev(T::ones([s[1]]), dev), 0.03));
+        let (g16, g32) =
             (run_bn(&ins, DType::F16, 1e-3, act, mk()), run_bn(&ins, DType::F32, 1e-3, act, mk()));
-        assert_bn_close(&o16, &o32, DType::F16, DType::F32, &ts, &format!("{shape:?} {act:?}"));
+        assert_bn_close(&g16, &g32, DType::F16, DType::F32, &ts, &format!("{s:?} {act:?}"));
     }
 }
 
@@ -173,10 +158,13 @@ fn pooling_and_upsampling_gradients_in_f16() {
             xl.upsample_nearest2d(2).unwrap(),
         ];
         assert_eq!((outs[1].dtype(), outs[3].dtype()), (dt, dt));
-        let terms =
-            outs.iter().zip(&gs).map(|(o, g)| o.mul(&g.to_dtype(dt).unwrap()).unwrap().sum_all().unwrap());
-        let gx =
-            terms.reduce(|a, b| a.add(&b).unwrap()).unwrap().backward().unwrap().get(&xl).unwrap().clone();
+        let loss = outs
+            .iter()
+            .zip(&gs)
+            .map(|(o, g)| o.mul(&g.to_dtype(dt).unwrap()).unwrap().sum_all().unwrap())
+            .reduce(|a, b| a.add(&b).unwrap())
+            .unwrap();
+        let gx = loss.backward().unwrap().get(&xl).unwrap().clone();
         assert_eq!(gx.dtype(), dt);
         gx.to_dtype(DType::F32).unwrap()
     };
@@ -209,13 +197,12 @@ fn autocast_conv_and_matmul_train_f32_leaves() {
     let ((y16, g16), (y32, g32)) = (run(true), run(false));
     assert_close_t(&y16, &y32, 1e-2, 1e-2, "autocast forward");
     for (name, (a, b)) in ["x", "weight", "bias", "matmul rhs"].iter().zip(g16.iter().zip(&g32)) {
-        let scale = b.abs().unwrap().max_all().unwrap().item::<f32>().unwrap();
-        assert_close_t(a, b, 1e-2 * scale, 2e-2, name);
+        assert_close_t(a, b, 1e-2 * b.abs().unwrap().max_all().unwrap().item::<f32>().unwrap(), 2e-2, name);
     }
     assert_eq!(base[0].conv2d(&base[1], Some(&base[2]), 1, 1, 1, 1).unwrap().dtype(), DType::F32);
     let _a = autocast();
-    let (cx, cw) = (randn(&[1, 2, 5, 5], 12), randn(&[3, 2, 3, 3], 13));
-    assert_eq!(cx.conv2d(&cw, None, 1, 1, 1, 1).unwrap().dtype(), DType::F32);
+    let cpu_y = randn(&[1, 2, 5, 5], 12).conv2d(&randn(&[3, 2, 3, 3], 13), None, 1, 1, 1, 1).unwrap();
+    assert_eq!(cpu_y.dtype(), DType::F32);
 }
 
 #[test]
@@ -223,13 +210,12 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
     let (dev, _g) = (dev16!(), no_grad());
     let mut sg_ts = tols((1e-4, 1e-4), (2e-3, 2e-3), (2e-3, 2e-3), (0.0, 0.0));
     (sg_ts[0], sg_ts[4]) = ((1e-4, 1e-5), (2e-3, 1e-3));
-    let cases = [
+    for (shape, act, shift) in [
         ([4, 16, 20, 20], Some(UnaryOp::Silu), 500.0f32),
         ([3, 8, 9, 11], Some(UnaryOp::Silu), 120.0),
         ([2, 12, 8, 8], Some(UnaryOp::Relu), -300.0),
         ([2, 8, 16, 16], None, 0.0),
-    ];
-    for (shape, act, shift) in cases {
+    ] {
         let ins = bn_inputs(shape, 41, 1.0, shift, true).map(|t| on_dev(t, dev));
         for dt in [DType::F32, DType::F16] {
             let go = |fb| {
@@ -240,14 +226,14 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
         }
     }
 
-    let mut spike = vec![0.0f32; 2048];
-    let mut outlier: Vec<f32> = (0..1024).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let (mut spike, mut outlier) =
+        (vec![0.0f32; 2048], (0..1024).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect::<Vec<_>>());
     (spike[0], outlier[0]) = (1e19, 1e5);
     for vals in [spike, vec![1e37f32; 1024], outlier] {
         let n = vals.len();
         let mr = vals.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
-        let vr = vals.iter().map(|&v| (v as f64 - mr).powi(2)).sum::<f64>() / n as f64;
-        let ir = (vr + 1e-5).sqrt().recip() as f32;
+        let ir = (vals.iter().map(|&v| (v as f64 - mr).powi(2)).sum::<f64>() / n as f64 + 1e-5).sqrt().recip()
+            as f32;
         let x = on_dev(T::from_vec(vals, [1, 1, 1, n]).unwrap(), dev);
         for fb in [false, true] {
             let _g = norm_guard(fb);
@@ -262,16 +248,21 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
         for fb in [false, true] {
             let _g = norm_guard(fb);
             let [mv, iv, yv] = bn_plain(dev, &x, 1, 1e-5, None);
-            assert!(mv[0] == val && (iv[0] - exp_inv).abs() <= 1e-3 * exp_inv);
-            assert!(yv.iter().all(|&v| v.abs() < 1e-4));
+            assert!(
+                mv[0] == val
+                    && (iv[0] - exp_inv).abs() <= 1e-3 * exp_inv
+                    && yv.iter().all(|&v| v.abs() < 1e-4)
+            );
         }
     }
 
     let ins = bn_inputs([4, 2, 64, 320], 51, 1.0, 25.0, false).map(|t| on_dev(t, dev));
     let run_mc = |fb| {
         let _g = norm_guard(fb);
-        let rm = on_dev(T::from_slice(&[1.0f32, -2.0], [2]).unwrap(), dev);
-        let rv = on_dev(T::from_slice(&[0.5f32, 1.5], [2]).unwrap(), dev);
+        let (rm, rv) = (
+            on_dev(T::from_slice(&[1.0f32, -2.0], [2]).unwrap(), dev),
+            on_dev(T::from_slice(&[0.5f32, 1.5], [2]).unwrap(), dev),
+        );
         run_bn(&ins, DType::F32, 1e-3, Some(UnaryOp::Silu), Some((rm, rv, 0.03)))
     };
     let mut mc_ts = tols((1e-4, 1e-4), (1e-4, 1e-4), (1e-3, 1e-4), (1e-4, 1e-4));
@@ -282,13 +273,12 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
 #[test]
 fn batch_norm_fused_single_dispatch_parity_and_trace() {
     use folo_core::backend::{Backend, RunningUpdate, View};
-    use folo_core::{Layout, Shape};
 
     let (dev, _g) = (dev!(), no_grad());
     let ctx = crate::context_for(dev).unwrap();
     let mut ts = tols((1e-4, 1e-4), (5e-4, 2e-4), (2e-3, 5e-4), (1e-4, 1e-4));
     (ts[1], ts[7]) = ((2e-4, 1e-4), (2e-4, 1e-4));
-    let cases = [
+    for (shape, act, with_run) in [
         ([4, 32, 8, 8], Some(UnaryOp::Silu), true),
         ([16, 32, 16, 16], Some(UnaryOp::Relu), true),
         ([16, 32, 20, 20], Some(UnaryOp::Silu), false),
@@ -297,8 +287,7 @@ fn batch_norm_fused_single_dispatch_parity_and_trace() {
         ([4, 32, 21, 21], Some(UnaryOp::Silu), true),
         ([3, 1, 1, 2049], Some(UnaryOp::Silu), false),
         ([1, 3, 1, 1], Some(UnaryOp::Silu), true),
-    ];
-    for (shape, act, with_run) in cases {
+    ] {
         let (s0, ri) = (100 + (shape[1] + shape[2] * shape[3]) as u64, with_run.then_some((0.25, 0.75, 0.1)));
         check_bn(dev, (shape, act), (s0, 1.0, 0.0, ri), &ts, &[false, true]);
     }
@@ -306,9 +295,11 @@ fn batch_norm_fused_single_dispatch_parity_and_trace() {
         let f_ts = tols((1e-4, 1e-4), (3e-3, 3e-3), (2e-3, 1e-3), (0.0, 0.0));
         for shape in [[16usize, 32, 20, 20], [4, 32, 9, 11]] {
             let ins = bn_inputs(shape, 501, 1.0, 0.0, true).map(|t| on_dev(t, dev));
-            let o32 = run_bn(&ins, DType::F32, 1e-3, Some(UnaryOp::Silu), None);
-            let o16 = run_bn(&ins, DType::F16, 1e-3, Some(UnaryOp::Silu), None);
-            assert_bn_close(&o16, &o32, DType::F16, DType::F32, &f_ts, "f16 fused");
+            let (g16, g32) = (
+                run_bn(&ins, DType::F16, 1e-3, Some(UnaryOp::Silu), None),
+                run_bn(&ins, DType::F32, 1e-3, Some(UnaryOp::Silu), None),
+            );
+            assert_bn_close(&g16, &g32, DType::F16, DType::F32, &f_ts, "f16 fused");
         }
     }
 
@@ -322,15 +313,18 @@ fn batch_norm_fused_single_dispatch_parity_and_trace() {
     }
     let [mv, iv, yv] = bn_plain(dev, &on_dev(T::from_vec(data, [1, c, 1, hw]).unwrap(), dev), c, 1e-3, None);
     let (wi0, wi1) = (1.0f32 / (1.001f32).sqrt(), 1.0f32 / (0.4385f32).sqrt());
-    assert!(mv[0] == 10_000_000.0 && (iv[0] - wi0).abs() < 1e-6);
-    assert!((yv[0] + wi0).abs() < 1e-5 && (iv[1] - wi1).abs() < 1e-5);
+    assert!(
+        mv[0] == 10_000_000.0
+            && (iv[0] - wi0).abs() < 1e-6
+            && (yv[0] + wi0).abs() < 1e-5
+            && (iv[1] - wi1).abs() < 1e-5
+    );
 
-    let fresh = private_gpu!();
-    let backend = crate::GpuBackend::new(fresh.clone(), dev);
+    let f = FreshCtx::new(dev);
     let mbwd: &[&str] = &["bn_bwd_reduce", "bn_bwd_finalize", "bn_bwd_dx"];
-    let fbwd: &[&str] = if fresh.caps().max_storage_buffers >= 9 { &["bn_fused_bwd"] } else { mbwd };
+    let fbwd: &[&str] = if f.ctx.caps().max_storage_buffers >= 9 { &["bn_fused_bwd"] } else { mbwd };
     let (ffwd, mfwd): (&[&str], &[&str]) = (&["bn_fused_fwd"], &["bn_stats", "bn_finalize", "bn_apply"]);
-    let trace_cases: &[([usize; 4], bool)] = &[
+    for (dims, fused) in [
         ([4, 32, 8, 8], true),
         ([16, 32, 20, 20], true),
         ([16, 64, 40, 40], true),
@@ -338,26 +332,26 @@ fn batch_norm_fused_single_dispatch_parity_and_trace() {
         ([16, 64, 80, 80], true),
         ([16, 16, 40, 40], false),
         ([16, 32, 80, 80], false),
-    ];
-    for &(dims, fused) in trace_cases {
-        let (ef, eb) = if fused { (ffwd, fbwd) } else { (mfwd, mbwd) };
-        let (s, c) = (Shape::new(&dims), dims[1]);
-        let (lx, lc) = (Layout::contiguous(s.clone()), Layout::contiguous(Shape::new(&[c])));
-        let full = |n, v| backend.full(dev, DType::F32, n, v).unwrap();
-        let (x, g, w, b) = (full(s.numel(), 1.0), full(s.numel(), 0.5), full(c, 1.0), full(c, 0.0));
-        let (mut rm, mut rv) = (full(c, 0.0), full(c, 1.0));
-        let (vx, vg) = (View::new(&x, &lx), View::new(&g, &lx));
-        let (vw, vb) = (View::new(&w, &lc), View::new(&b, &lc));
+    ] {
+        let (ef, eb, c) = (if fused { ffwd } else { mfwd }, if fused { fbwd } else { mbwd }, dims[1]);
+        let ((_, lx, x), (_, _, g), (_, lc, w), (_, _, b)) = (
+            f.full(&dims, DType::F32, 1.0),
+            f.full(&dims, DType::F32, 0.5),
+            f.full(&[c], DType::F32, 1.0),
+            f.full(&[c], DType::F32, 0.0),
+        );
+        let ((_, _, mut rm), (_, _, mut rv)) = (f.full(&[c], DType::F32, 0.0), f.full(&[c], DType::F32, 1.0));
+        let (vx, vg, vw, vb) =
+            (View::new(&x, &lx), View::new(&g, &lx), View::new(&w, &lc), View::new(&b, &lc));
         let ru = Some(RunningUpdate { mean: &mut rm, var: &mut rv, momentum: 0.03 });
-        let f_fwd = || backend.batch_norm_act(vx, vw, vb, 1e-3, Some(UnaryOp::Silu), ru).unwrap();
-        let ((_, mean, inv), nf) = trace_with(&fresh, f_fwd);
-        assert_eq!(nf, ef);
+        let (_, mean, inv) =
+            f.assert_ops(ef, || f.backend.batch_norm_act(vx, vw, vb, 1e-3, Some(UnaryOp::Silu), ru).unwrap());
         let (vm, vi) = (View::new(&mean, &lc), View::new(&inv, &lc));
-        let f_bwd =
-            || _ = backend.batch_norm_act_backward(vx, vg, vw, vb, vm, vi, Some(UnaryOp::Silu)).unwrap();
-        assert_eq!(trace_names(&fresh, f_bwd), eb);
+        f.assert_ops(eb, || {
+            f.backend.batch_norm_act_backward(vx, vg, vw, vb, vm, vi, Some(UnaryOp::Silu)).unwrap()
+        });
     }
-    assert_registered(&fresh);
+    f.assert_registered();
 }
 
 #[test]
@@ -367,12 +361,11 @@ fn batch_norm_streaming_fused_matches_cpu_f32_and_f16() {
     let mut s_ts = tols((1e-4, 1e-4), (1e-4, 1e-4), (2e-3, 2e-3), (1e-4, 1e-4));
     s_ts[3] = (2e-4, 2e-4);
     let f_ts = tols((2e-3, 2e-3), (4e-3, 4e-3), (5e-2, 5e-3), (0.0, 0.0));
-    let cases = [
+    for (shape, act, fb) in [
         ([16usize, 64, 40, 40], Some(UnaryOp::Silu), false),
         ([8, 64, 17, 17], Some(UnaryOp::Relu), false),
         ([16, 64, 40, 40], Some(UnaryOp::Silu), true),
-    ];
-    for (shape, act, fb) in cases {
+    ] {
         let cr = shape == [16, 64, 40, 40];
         let (ins, got) =
             check_bn(dev, (shape, act), (71, 2.5, -0.3, cr.then_some((0.25, 1.5, 0.1))), &s_ts, &[fb]);
@@ -396,8 +389,12 @@ fn batch_norm_streaming_fused_matches_cpu_f32_and_f16() {
         let _g = norm_guard(fb);
         let (rm, rv) = (on_dev(T::zeros([c]), dev), on_dev(T::zeros([c]), dev));
         let [mv, iv, yv] = bn_plain(dev, &x, c, 1e-3, Some((&rm, &rv, 1.0)));
-        assert!((mv[0] - 10_000_001.0).abs() < 1e-3 && (iv[0] - wi).abs() < 1e-4);
-        assert!((yv[0] + wi).abs() < 1e-4 && (yv[hw - 1] - wi).abs() < 1e-4);
+        assert!(
+            (mv[0] - 10_000_001.0).abs() < 1e-3
+                && (iv[0] - wi).abs() < 1e-4
+                && (yv[0] + wi).abs() < 1e-4
+                && (yv[hw - 1] - wi).abs() < 1e-4
+        );
         assert!((f32_v(&rm)[0] - 10_000_001.0).abs() < 1e-3 && (f32_v(&rv)[0] - 1.0).abs() < 1e-3);
     }
 }
@@ -405,35 +402,53 @@ fn batch_norm_streaming_fused_matches_cpu_f32_and_f16() {
 #[test]
 fn autocast_matmul_keeps_f32_weight_grad_without_f16_overflow() {
     let dev = dev16!();
-    let x = on16(T::ones([16, 4]), dev).requires_grad_();
-    let w = on_dev(T::full([4, 4], 0.25f32), dev).requires_grad_();
+    let bwd_scaled = |y: &T, s: &[usize]| {
+        y.mul(&on16(T::full(s, 8192.0f32), dev))
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .backward()
+            .unwrap()
+    };
+    let (x, w) = (
+        on16(T::ones([16, 4]), dev).requires_grad_(),
+        on_dev(T::full([4, 4], 0.25f32), dev).requires_grad_(),
+    );
     let y = {
         let _a = autocast();
         x.matmul(&w.t().unwrap()).unwrap()
     };
-    let gu = on16(T::full([16, 4], 8192.0f32), dev);
-    let gr = y.mul(&gu).unwrap().to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
+    let gr = bwd_scaled(&y, &[16, 4]);
     let (gw, gx) = (gr.get(&w).unwrap(), gr.get(&x).unwrap());
     assert_eq!((y.dtype(), gw.dtype(), gx.dtype()), (DType::F16, DType::F32, DType::F16));
-    assert!(f32_v(gw).iter().all(|&v| v.is_finite() && (v - 131_072.0).abs() < 1e-1));
-    assert!(f32_v(gx).iter().all(|&v| (v - 8192.0).abs() < 1.0));
+    assert!(
+        f32_v(gw).iter().all(|&v| v.is_finite() && (v - 131_072.0).abs() < 1e-1)
+            && f32_v(gx).iter().all(|&v| (v - 8192.0).abs() < 1.0)
+    );
 
-    let a = on_dev(T::from_slice(&[2049.0f32], [1, 1]).unwrap(), dev).requires_grad_();
-    let b = on_dev(T::from_slice(&[1.0f32], [1, 1]).unwrap(), dev).requires_grad_();
-    let _a = autocast();
+    let (a, b, _a) = (
+        on_dev(T::from_slice(&[2049.0f32], [1, 1]).unwrap(), dev).requires_grad_(),
+        on_dev(T::from_slice(&[1.0f32], [1, 1]).unwrap(), dev).requires_grad_(),
+        autocast(),
+    );
     let prod = a.matmul(&b).unwrap();
     assert_eq!((prod.dtype(), f32_v(&prod)), (DType::F16, vec![2048.0]));
     let g_ab = prod.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
     let (ga, gb) = (g_ab.get(&a).unwrap(), g_ab.get(&b).unwrap());
-    assert_eq!((ga.dtype(), gb.dtype()), (DType::F32, DType::F32));
-    assert_eq!((f32_v(ga), f32_v(gb)), (vec![1.0], vec![2048.0]));
+    assert_eq!(
+        (ga.dtype(), gb.dtype(), f32_v(ga), f32_v(gb)),
+        (DType::F32, DType::F32, vec![1.0], vec![2048.0])
+    );
 
-    let x3 = on16(T::ones([2, 8, 4]), dev).requires_grad_();
-    let w2 = on_dev(T::full([4, 3], 0.5f32), dev).requires_grad_();
+    let (x3, w2) = (
+        on16(T::ones([2, 8, 4]), dev).requires_grad_(),
+        on_dev(T::full([4, 3], 0.5f32), dev).requires_grad_(),
+    );
     let y3 = x3.matmul(&w2).unwrap();
     assert_eq!(y3.dtype(), DType::F16);
-    let gu = on16(T::full([2, 8, 3], 8192.0f32), dev);
-    let g3 = y3.mul(&gu).unwrap().to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
+    let g3 = bwd_scaled(&y3, &[2, 8, 3]);
     let gw2 = g3.get(&w2).unwrap();
     assert!(gw2.dtype() == DType::F32 && f32_v(gw2).iter().all(|&v| (v - 131_072.0).abs() < 1e-1));
 }

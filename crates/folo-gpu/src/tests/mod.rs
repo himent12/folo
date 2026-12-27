@@ -185,21 +185,22 @@ pub(crate) fn shuffle<T>(v: &mut [T], rng: &mut Rng) {
 #[track_caller]
 pub(crate) fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length");
-    let mut worst = (0usize, f32::NEG_INFINITY);
+    let mut worst: Option<(usize, f64)> = None;
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
         if w.is_nan() || g.is_nan() {
             assert!(w.is_nan() && g.is_nan(), "{what}[{i}]: got {g}, want {w}");
         } else if w.is_infinite() || g.is_infinite() {
             assert_eq!(g, w, "{what}[{i}]");
         } else {
-            let err = (g - w).abs() - rtol * w.abs();
-            if err > worst.1 {
-                worst = (i, err);
+            let err = (g as f64 - w as f64).abs() - rtol as f64 * (w as f64).abs();
+            if (err > atol as f64 || err.is_nan()) && worst.is_none_or(|(_, b)| err > b) {
+                worst = Some((i, err));
             }
         }
     }
-    let (i, err) = worst;
-    assert!(err <= atol, "{what}[{i}]: got {}, want {} (err {err}, tol {atol}/{rtol})", got[i], want[i]);
+    if let Some((i, err)) = worst {
+        panic!("{what}[{i}]: got {}, want {} (err {err}, tol {atol}/{rtol})", got[i], want[i]);
+    }
 }
 
 #[track_caller]
