@@ -14,6 +14,9 @@ mod tests_math;
 
 pub use assignment::assign_batch;
 pub use device::assign_batch_device;
+// Omni encodes several heads before a single readback.
+#[doc(hidden)]
+pub use device::{assignment_from_device_slices, device_loss_settings, with_device_targets};
 pub(crate) use device::{decode_device_loss_values, encode_detection_loss_device};
 pub use distill::{
     DEFAULT_VFM_GAIN, DistillAdapters, DistillConfig, DistillLoss, DistillTargets, TeacherView, cwd_loss,

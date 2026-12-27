@@ -12,110 +12,15 @@ use std::borrow::Cow;
 use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{
-    BatchAssignment, BoxLossKind, ClsLossKind, ImageTargets, LossConfig, assign_batch, detection_loss_host,
-    device_loss_supported, dual_loss, loss_with_assignment,
+    BatchAssignment, ImageTargets, LossConfig, assign_batch, assignment_from_device_slices,
+    detection_loss_host, device_loss_settings, device_loss_supported, dual_loss, loss_with_assignment,
+    with_device_targets,
 };
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{HeadOutputV2, iou_quality_loss};
 
 use super::loss_helpers::match_dtype;
 use crate::error::{Result, ensure_omni};
-
-fn to_gpu_loss_settings(cfg: &LossConfig) -> folo_gpu::detect::LossSettings {
-    let t = &cfg.tal;
-    folo_gpu::detect::LossSettings {
-        reg_max: cfg.reg_max,
-        gains: [cfg.box_gain, cfg.cls_gain, cfg.dfl_gain],
-        tal: folo_gpu::detect::TalSettings {
-            topk: t.topk,
-            topk2: t.topk2,
-            alpha: t.alpha,
-            beta: t.beta,
-            eps: t.eps,
-            min_box_size: t.min_box_size,
-            eps_free: t.eps_free,
-            nwd_weight: t.nwd_weight,
-            stal_min_px: t.stal_min_px,
-        },
-        mal_gamma: cfg.mal_gamma,
-        cls_loss: match cfg.cls_loss {
-            ClsLossKind::Bce => folo_gpu::detect::ClsLossKind::Bce,
-            ClsLossKind::Vfl => folo_gpu::detect::ClsLossKind::Vfl,
-            ClsLossKind::Qfl => folo_gpu::detect::ClsLossKind::Qfl,
-        },
-        vfl_alpha: cfg.vfl_alpha,
-        vfl_gamma: cfg.vfl_gamma,
-        qfl_beta: cfg.qfl_beta,
-        nwd_weight: cfg.nwd_weight,
-        box_loss: match cfg.box_loss {
-            BoxLossKind::Ciou => folo_gpu::detect::BoxLossKind::Ciou,
-            BoxLossKind::Rpiou => folo_gpu::detect::BoxLossKind::Rpiou,
-            BoxLossKind::Saeiou => folo_gpu::detect::BoxLossKind::Saeiou,
-            other => unreachable!("device_loss_supported excludes {other:?}"),
-        },
-        rpiou_beta: cfg.rpiou_beta,
-        rpiou_kappa: cfg.rpiou_kappa,
-        rpiou_delta: cfg.rpiou_delta,
-        dfl_ot_weight: cfg.dfl_ot_weight,
-        dfl_crps_weight: cfg.dfl_crps_weight,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn assignment_from_slices(
-    batch: usize,
-    num_anchors: usize,
-    num_classes: usize,
-    targets: &[ImageTargets],
-    g: usize,
-    k: usize,
-    picks: &[u32],
-    slots: &[u32],
-) -> BatchAssignment {
-    if g == 0 || k == 0 {
-        return BatchAssignment {
-            batch,
-            num_anchors,
-            num_classes,
-            inputs_finite: true,
-            ..BatchAssignment::default()
-        };
-    }
-    let mut fg: Vec<(u32, u32, u32, f32, Xyxy)> = (0..batch * g * k)
-        .filter(|&s| slots[2 * s + 1] == 1)
-        .map(|s| {
-            let (i, gi) = (s / (g * k), (s / k) % g);
-            (
-                i as u32,
-                picks[3 * s],
-                targets[i].labels[gi],
-                f32::from_bits(slots[2 * s]),
-                targets[i].boxes[gi],
-            )
-        })
-        .collect();
-    fg.sort_by_key(|e| (e.0, e.1));
-    let n = fg.len();
-    let mut out = BatchAssignment {
-        batch,
-        num_anchors,
-        num_classes,
-        inputs_finite: true,
-        image: Vec::with_capacity(n),
-        anchor: Vec::with_capacity(n),
-        label: Vec::with_capacity(n),
-        score: Vec::with_capacity(n),
-        target: Vec::with_capacity(n),
-    };
-    for (i, a, l, t, bx) in fg {
-        out.image.push(i);
-        out.anchor.push(a);
-        out.label.push(l);
-        out.score.push(t);
-        out.target.push(bx);
-    }
-    out
-}
 
 /// Result of one head's detection + optional IoU quality loss computation.
 pub(super) struct HeadDetLoss {
@@ -395,82 +300,50 @@ pub(super) fn compute_heads_detection_losses_batched(
                 let cls_f32 = match_dtype(&head.cls_raw, DType::F32)?;
                 let want_iou = head.iou_raw.is_some() && iou_loss_weight > 0.0;
 
-                let (o2m_loss, o2m_asg, o2o_loss) = {
-                    let use_w =
-                        primary_cfg.pseudo_weight_gamma > 0.0 && targets.iter().any(|t| t.weights.is_some());
-                    type GpuGtRow<'a> = (Vec<[f32; 4]>, &'a [u32], Option<Vec<f32>>);
-                    let tables: Vec<GpuGtRow<'_>> = targets
-                        .iter()
-                        .map(|t| {
-                            let ws = use_w.then(|| {
-                                t.weights.as_ref().map(|ws| {
-                                    ws.iter()
-                                        .map(|&s| {
-                                            folo_vision::assign::pseudo_gt_weight(
-                                                s,
-                                                primary_cfg.pseudo_weight_gamma,
-                                            )
-                                        })
-                                        .collect()
-                                })
-                            });
-                            (
-                                t.boxes.iter().map(|b| [b.x1, b.y1, b.x2, b.y2]).collect(),
-                                &t.labels[..],
-                                ws.flatten(),
-                            )
-                        })
-                        .collect();
-                    let gts: Vec<folo_gpu::detect::ImageGt<'_>> = tables
-                        .iter()
-                        .map(|(boxes, labels, weights)| folo_gpu::detect::ImageGt {
-                            boxes,
-                            labels,
-                            weights: weights.as_deref(),
-                        })
-                        .collect();
-                    let anchor_table = folo_gpu::detect::AnchorTable {
-                        points: &head.anchors.points,
-                        strides: &head.anchors.strides,
-                    };
-                    let primary_settings = to_gpu_loss_settings(&primary_cfg);
+                let (o2m_loss, o2m_asg, o2o_loss) = with_device_targets(
+                    &head.anchors,
+                    &targets,
+                    primary_cfg.pseudo_weight_gamma,
+                    |anchor_table, gts| -> Result<_> {
+                        let primary_settings = device_loss_settings(&primary_cfg);
 
-                    let (o2m_loss, o2m_asg) = if want_iou {
-                        let (l, a) = folo_gpu::detect::detection_loss_with_assignment(
-                            &box_f32,
-                            &cls_f32,
-                            &anchor_table,
-                            &gts,
-                            &primary_settings,
-                        )?;
-                        (l, Some(a))
-                    } else {
-                        let l = folo_gpu::detect::detection_loss(
-                            &box_f32,
-                            &cls_f32,
-                            &anchor_table,
-                            &gts,
-                            &primary_settings,
-                        )?;
-                        (l, None)
-                    };
+                        let (o2m_loss, o2m_asg) = if want_iou {
+                            let (l, a) = folo_gpu::detect::detection_loss_with_assignment(
+                                &box_f32,
+                                &cls_f32,
+                                anchor_table,
+                                gts,
+                                &primary_settings,
+                            )?;
+                            (l, Some(a))
+                        } else {
+                            let l = folo_gpu::detect::detection_loss(
+                                &box_f32,
+                                &cls_f32,
+                                anchor_table,
+                                gts,
+                                &primary_settings,
+                            )?;
+                            (l, None)
+                        };
 
-                    let o2o_loss = if let Some((o2o_box, o2o_cls)) = &head.o2o {
-                        let o2o_settings = to_gpu_loss_settings(&eff_cfg.o2o_branch(true));
-                        let o2o_box_f32 = match_dtype(o2o_box, DType::F32)?;
-                        let o2o_cls_f32 = match_dtype(o2o_cls, DType::F32)?;
-                        Some(folo_gpu::detect::detection_loss(
-                            &o2o_box_f32,
-                            &o2o_cls_f32,
-                            &anchor_table,
-                            &gts,
-                            &o2o_settings,
-                        )?)
-                    } else {
-                        None
-                    };
-                    (o2m_loss, o2m_asg, o2o_loss)
-                };
+                        let o2o_loss = if let Some((o2o_box, o2o_cls)) = &head.o2o {
+                            let o2o_settings = device_loss_settings(&eff_cfg.o2o_branch(true));
+                            let o2o_box_f32 = match_dtype(o2o_box, DType::F32)?;
+                            let o2o_cls_f32 = match_dtype(o2o_cls, DType::F32)?;
+                            Some(folo_gpu::detect::detection_loss(
+                                &o2o_box_f32,
+                                &o2o_cls_f32,
+                                anchor_table,
+                                gts,
+                                &o2o_settings,
+                            )?)
+                        } else {
+                            None
+                        };
+                        Ok((o2m_loss, o2m_asg, o2o_loss))
+                    },
+                )?;
 
                 let iou_raw_f32 = if want_iou {
                     Some(match_dtype(head.iou_raw.as_ref().expect("checked"), DType::F32)?)
@@ -549,7 +422,7 @@ pub(super) fn compute_heads_detection_losses_batched(
 
                 if let Some(iou_raw_f32) = p.iou_raw_f32 {
                     let host_asg = match asg_vecs {
-                        Some((g, k, picks, slots)) => assignment_from_slices(
+                        Some((g, k, picks, slots)) => assignment_from_device_slices(
                             b,
                             p.head.anchors.len(),
                             p.head.num_classes,
