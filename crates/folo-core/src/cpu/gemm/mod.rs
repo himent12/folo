@@ -7,13 +7,16 @@
 //!
 //! Files: `mod.rs` holds [`Operand`], [`gemm`] / [`sgemm`] and panel packing; `blocked.rs` the blocked driver;
 //! `kernel.rs` the micro-kernels; `rows.rs` and `arows.rs` the variants reading B or A in place through row
-//! pointers; `pair.rs` the AVX-512F twin-column micro-kernel; `tests.rs` the unit tests.
+//! pointers; `pair.rs` the AVX-512F twin-column micro-kernel; `pointwise.rs` dense AVX2 inference
+//! from cached pointwise weights; `tests.rs` the unit tests.
 
 mod arows;
 mod blocked;
 mod kernel;
 #[cfg(target_arch = "x86_64")]
 mod pair;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod pointwise;
 mod rows;
 #[cfg(test)]
 mod tests;

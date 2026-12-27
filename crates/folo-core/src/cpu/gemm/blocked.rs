@@ -84,6 +84,11 @@ const TASK_FLOPS: usize = 1 << 20;
 pub(super) fn plan_tiles(m: usize, n: usize, k: usize, threads: usize) -> Geometry {
     let flops = super::gemm_flops(m, n, k);
     let want = if threads > 1 { (3 * threads).min(flops / TASK_FLOPS).max(1) } else { 1 };
+    tile_geometry(m, n, want)
+}
+
+/// Divide output columns first, then split rows on MR boundaries if more tasks are needed.
+pub(super) fn tile_geometry(m: usize, n: usize, want: usize) -> Geometry {
     let panels = n.div_ceil(NR);
     let nc = (panels.div_ceil(want) * NR).min(NC_MAX);
     let tn = n.div_ceil(nc);

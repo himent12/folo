@@ -232,10 +232,12 @@ pub(crate) fn pointwise_pack_count() -> usize {
     POINTWISE_PACKS.get()
 }
 
-/// Whether a fused inference pointwise conv caches MR-packed A panels on the weight tensor.
-pub(crate) fn uses_packed_pointwise_a(g: &ConvGeom) -> bool {
+/// Fused projections cache MR-packed weights. Dense bias-only detection heads can
+/// use the same cache on the AVX2 pointwise path, including plain conv2d calls.
+pub(crate) fn uses_packed_pointwise_a(g: &ConvGeom, fused: bool, bias: bool) -> bool {
     !crate::is_grad_enabled()
         && g.is_pointwise()
+        && (fused || (bias && fast_pointwise(g)))
         && g.og() >= MR
         && g.kdim() >= 32
         && g.p
@@ -244,6 +246,18 @@ pub(crate) fn uses_packed_pointwise_a(g: &ConvGeom) -> bool {
             .and_then(|v| v.checked_mul(MR))
             .and_then(|v| v.checked_mul(g.kdim()))
             .is_some_and(|v| v <= PACK_BUDGET)
+}
+
+fn fast_pointwise(g: &ConvGeom) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::gemm::pointwise::eligible(g.og(), g.ohw(), g.kdim())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = g;
+        false
+    }
 }
 
 /// Pack pointwise weights `[O, C/groups, 1, 1]` into `[groups][og.div_ceil(MR)][kdim][MR]` panels.
@@ -310,11 +324,16 @@ pub(crate) fn conv2d_forward_parts_with_packed(
                 super::recycle(sr.buf);
             } else if g.is_pointwise() {
                 if let Some(pa) = packed_a {
+                    let pa = &pa[grp * per_grp_packed..(grp + 1) * per_grp_packed];
+                    #[cfg(target_arch = "x86_64")]
+                    if !accumulate && super::gemm::pointwise::try_run(og, ohw, pa, planes, c, threads, rows) {
+                        continue;
+                    }
                     gemm_ex_packed_a(
                         og,
                         ohw,
                         kdim,
-                        &pa[grp * per_grp_packed..(grp + 1) * per_grp_packed],
+                        pa,
                         &PlaneRows { planes },
                         c,
                         ohw,

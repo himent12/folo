@@ -949,7 +949,7 @@ fn conv_forward(
             }
             return Ok(f32_storage(out));
         }
-        let packed_a = (inference && conv::uses_packed_pointwise_a(&g)).then(|| {
+        let packed_a = conv::uses_packed_pointwise_a(&g, inference, bd.is_some()).then(|| {
             w.derived(derived_key_with("pointwise packed A", g.p.groups, w.layout), || {
                 conv::pack_pointwise_weights(&wd, &g)
             })
