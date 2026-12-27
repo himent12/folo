@@ -356,6 +356,17 @@ class Render(unittest.TestCase):
 
 
 class Runners(unittest.TestCase):
+    def test_dangling_destination_does_not_hide_a_missing_source(self):
+        from unittest.mock import patch
+
+        # Windows runners cannot always create symlinks. Emulate a dangling destination
+        # while exercising the real hardlink and copy error paths.
+        with make_temp_dir("folo-ft-") as t, patch.object(Path, "is_symlink", return_value=True):
+            src = Path(t) / "missing.jpg"
+            with self.assertRaises(FileNotFoundError) as ctx:
+                common.link_or_copy(src, Path(t) / "dangling.jpg")
+            self.assertEqual(Path(ctx.exception.filename), src)
+
     def test_parse_compute_keeps_colons_in_the_offer(self):
         self.assertEqual(run_folo.parse_compute("cc_1f2e:NVIDIA GeForce RTX 4090@community", 0.5, None),
                          {"connection_id": "cc_1f2e", "offer_id": "NVIDIA GeForce RTX 4090@community", "max_hours": 0.5})

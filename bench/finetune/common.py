@@ -19,16 +19,14 @@ def cli(spec, desc: str | None = None, argv: list[str] | None = None, *, raw: bo
     return ap.parse_args(argv)
 
 
-def link_or_copy(src: str | Path, dst: str | Path, *, copy_meta: bool = False) -> None:
-    """Hardlink `src` to `dst`, falling back to copying if hardlinking fails."""
-    dst_p = Path(dst)
-    if dst_p.exists() or dst_p.is_symlink():
-        return
-    dst_p.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(src, dst_p)
-    except OSError:
-        (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst_p)
+def link_or_copy(src: Path, dst: Path, *, copy_meta: bool = False) -> None:
+    """Hardlink a missing destination, preserving the copy error on fallback."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        try:
+            os.link(src, dst)
+        except OSError:
+            (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
 
 
 @dataclass(frozen=True)
