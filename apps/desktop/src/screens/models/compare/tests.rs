@@ -16,17 +16,22 @@ fn compact_picker_titles_distinguish_run_checkpoints_without_renaming_files() {
     let mut best = sample_model("m_44c0", &format!("{name}-best"), Arch::N, 0.5, 0.7);
     best.run_id = Some("run_44c0".into());
     let mut last = Model { id: "m_44c0-last".into(), name: format!("{name}-last"), ..best.clone() };
-    assert_eq!(picker_title(&best), format!("Best · {name}"));
-    assert_eq!(picker_title(&last), format!("Last · {name}"));
+    let demo_last = Model { id: "m_90d2".into(), name: "shapes-mini-n-last".into(), ..best.clone() };
+    assert_eq!(picker_title(&best, false), format!("Best · {name}"));
+    assert_eq!(picker_title(&last, false), format!("Last · {name}"));
+    assert_eq!(picker_title(&demo_last, false), "Last · shapes-mini-n");
+    assert_eq!(picker_title(&best, true), format!("Best · m_44c0 · {name}"));
+    assert_eq!(picker_title(&last, true), format!("Last · m_44c0-last · {name}"));
     last.source = Some(ModelSource::File);
-    assert_eq!(picker_title(&last), last.name);
+    assert_eq!(picker_title(&last, false), last.name);
+    assert_eq!(picker_title(&last, true), format!("{} · {}", last.id, last.name));
     last.source = Some(ModelSource::Published);
-    assert_eq!(picker_title(&last), last.name);
+    assert_eq!(picker_title(&last, false), last.name);
     best.run_id = None;
-    assert_eq!(picker_title(&best), best.name);
+    assert_eq!(picker_title(&best, false), best.name);
     best.run_id = Some("run_44c0".into());
     best.name = "user supplied name".into();
-    assert_eq!(picker_title(&best), best.name);
+    assert_eq!(picker_title(&best, false), best.name);
 }
 
 fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model {

@@ -50,15 +50,20 @@ fn disambiguate(chosen: &mut [Model], all: &[Model]) {
 
 // In a narrow picker the end of a run name is often hidden. Lead with the
 // checkpoint kind and leave model names in reports and table headings intact.
-fn picker_title(model: &Model) -> String {
+fn picker_title(model: &Model, duplicate: bool) -> String {
     use crate::api::ModelSource;
     if model.run_id.is_some() && !matches!(model.source, Some(ModelSource::File | ModelSource::Published)) {
-        let (suffix, kind) = if model.id.ends_with("-last") { ("-last", "Last") } else { ("-best", "Best") };
-        if let Some(run) = model.name.strip_suffix(suffix).filter(|name| !name.is_empty()) {
-            return format!("{kind} · {run}");
+        for (suffix, kind) in [("-last", "Last"), ("-best", "Best")] {
+            if let Some(run) = model.name.strip_suffix(suffix).filter(|name| !name.is_empty()) {
+                return if duplicate {
+                    format!("{kind} · {} · {run}", model.id)
+                } else {
+                    format!("{kind} · {run}")
+                };
+            }
         }
     }
-    model.name.clone()
+    if duplicate { format!("{} · {}", model.id, model.name) } else { model.name.clone() }
 }
 
 fn missing_delta(t: &Theme, slot: usize) -> Option<Div> {
@@ -350,11 +355,7 @@ impl FoloApp {
                     .metrics
                     .as_ref()
                     .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95)));
-                let title = if duplicates.contains(m.name.as_str()) {
-                    format!("{} · {}", m.id, m.name)
-                } else {
-                    picker_title(m)
-                };
+                let title = picker_title(m, duplicates.contains(m.name.as_str()));
                 (m.id.as_str(), (title.into(), Some(detail.into())))
             })
             .collect()
@@ -375,7 +376,10 @@ impl FoloApp {
         // Each slot has a different filter, but the same title and metadata for an ID.
         let labels = self.comparison_labels();
         let label_for = |model: &Model| {
-            labels.get(model.id.as_str()).cloned().unwrap_or_else(|| (picker_title(model).into(), None))
+            labels
+                .get(model.id.as_str())
+                .cloned()
+                .unwrap_or_else(|| (picker_title(model, false).into(), None))
         };
         let options_for = |models: &[&Model]| models.iter().map(|model| label_for(model)).collect::<Vec<_>>();
 
