@@ -35,11 +35,12 @@ async function checkSplitCounts(/** @type {Page} */ page) {
         observer.observe(el);
       });
       const [train, rest] = Array.from(el.querySelectorAll('.seg'), (s) => s.getBoundingClientRect());
-      const box = el.getBoundingClientRect(), dot = el.querySelector('.sep')?.getBoundingClientRect();
-      if (!train || !rest || !dot) throw new Error('Missing split groups or separator');
+      const clip = el.closest('.splits'), dot = el.querySelector('.sep')?.getBoundingClientRect();
+      if (!clip || !train || !rest || !dot) throw new Error('Missing split groups or separator');
+      const box = clip.getBoundingClientRect();
       const wrapped = rest.top > train.top;
       const separator = wrapped ? dot.right <= box.left : dot.left >= train.right && dot.right <= rest.left;
-      const clipped = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1 ||
+      const clipped = clip.scrollWidth > clip.clientWidth + 1 || clip.scrollHeight > clip.clientHeight + 1 ||
         [train, rest].some((r) => r.left < box.left || r.right > box.right || r.top < box.top || r.bottom > box.bottom);
       return { wrapped, separator, clipped };
     });
