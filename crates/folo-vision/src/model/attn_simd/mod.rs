@@ -142,7 +142,7 @@ const C6: f32 = 1.0 / 720.0;
 
 /// Fast degree-6 `exp(z)` for `z <= 0` (`< 2e-7` relative error, exact `0.0` for `z < EXP_LO`, `1.0` at `0.0`).
 #[inline(always)]
-fn fast_exp_neg_scalar(z: f32) -> f32 {
+pub(crate) fn fast_exp_neg_scalar(z: f32) -> f32 {
     if z < EXP_LO {
         return 0.0;
     }
@@ -162,7 +162,7 @@ fn fast_exp_neg_scalar(z: f32) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn fast_exp_neg_avx2(z: __m256) -> __m256 {
+pub(crate) unsafe fn fast_exp_neg_avx2(z: __m256) -> __m256 {
     let v_lo = _mm256_set1_ps(EXP_LO);
     let v_one = _mm256_set1_ps(1.0);
     let v = _mm256_max_ps(z, v_lo);
@@ -184,14 +184,14 @@ unsafe fn fast_exp_neg_avx2(z: __m256) -> __m256 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn is_non_finite_avx2(v: __m256, exp_mask: __m256i) -> __m256i {
+pub(crate) unsafe fn is_non_finite_avx2(v: __m256, exp_mask: __m256i) -> __m256i {
     _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hmax_avx2(v: __m256) -> f32 {
+pub(crate) unsafe fn hmax_avx2(v: __m256) -> f32 {
     let hi = _mm256_extractf128_ps::<1>(v);
     let lo = _mm256_castps256_ps128(v);
     let m1 = _mm_max_ps(lo, hi);
@@ -203,7 +203,7 @@ unsafe fn hmax_avx2(v: __m256) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-pub(super) unsafe fn hsum_avx2(v: __m256) -> f32 {
+pub(crate) unsafe fn hsum_avx2(v: __m256) -> f32 {
     let hi = _mm256_extractf128_ps::<1>(v);
     let lo = _mm256_castps256_ps128(v);
     let s1 = _mm_add_ps(lo, hi);
@@ -213,7 +213,7 @@ pub(super) unsafe fn hsum_avx2(v: __m256) -> f32 {
 }
 
 #[inline(always)]
-fn nan_max(a: f32, b: f32) -> f32 {
+pub(crate) fn nan_max(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
 }
 

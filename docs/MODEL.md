@@ -2206,7 +2206,7 @@ adapters in `DistillAdapters`, §8.9). Every
   positional encoding `pe: Conv(c_g → c_g, 5×5, g=c_g, act=none)` is applied to spatial `V` (`[B, c_g, H, W]`) and
   added to `Y_ctx` in `F32` (`Y_ctx + pe(V)`) before `out_proj`.
 - **Opt-in `AreaAttentionBlock(c, heads, areas)` (`backbone.area_attn.*`, when `area_attn = true`,
-  `model/v2/area_attn.rs`):** YOLO12-style P4 Area Self-Attention (`A2`) applied right after `backbone.stage4`
+  `model/v2/area_attn/`):** YOLO12-style P4 Area Self-Attention (`A2`) applied right after `backbone.stage4`
   (`40×40` at 640 px, `areas = 4` → 4 horizontal strips of 400 tokens, falling back to the largest divisor of `H·W`
   `≤ areas` for arbitrary spatial sizes; `heads` targets `head_dim = 32` with `head_dim % 16 == 0`). Computes
   `qkv: Conv(c → 3·c, 1×1, none)` → single-permute multi-head FlashAttention (`O(N)` memory; runs in `F16` Tensor
