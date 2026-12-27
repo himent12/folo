@@ -25,7 +25,7 @@ macro_rules! struct_defaults {
     };
     (
         $(#[$meta:meta])*
-        $vis:vis struct $name:ident => $cvis:vis fn $ctor:ident ( $($params:tt)* ) {
+        $vis:vis struct $name:ident => $(#[$cmeta:meta])* $cvis:vis fn $ctor:ident ( $($params:tt)* ) {
             $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty $(= $val:expr)? ),* $(,)?
         }
     ) => {
@@ -34,6 +34,7 @@ macro_rules! struct_defaults {
             $( $(#[$fmeta])* $fvis $field: $fty, )*
         }
         impl $name {
+            $(#[$cmeta])*
             $cvis fn $ctor($($params)*) -> Self {
                 Self { $( $field: $crate::struct_defaults!(@val $($val)?), )* }
             }

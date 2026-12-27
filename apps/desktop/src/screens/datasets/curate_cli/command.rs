@@ -51,7 +51,7 @@ crate::struct_defaults! {
 pub struct DatasetCliState {
     pub dataset_id: Option<String>,
     pub mode: DatasetCliMode,
-    pub convert_to: DatasetTargetFormat,
+    pub convert_to: DatasetTargetFormat = DatasetTargetFormat::Coco,
     pub split_val_idx: usize = 1,
     pub split_test_idx: usize,
     pub split_to: Option<DatasetTargetFormat>,

@@ -36,7 +36,9 @@ impl PlatformDisplay for HeadlessDisplay {
 
 crate::struct_defaults! {
 /// The headless platform.
-pub struct HeadlessPlatform => pub fn new(
+pub struct HeadlessPlatform =>
+/// A platform with windows of `size` at `scale_factor`, shaping text with `text_system`.
+pub fn new(
     size: Size<Pixels>,
     scale_factor: f32,
     text_system: Arc<dyn PlatformTextSystem>,

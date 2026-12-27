@@ -155,7 +155,9 @@ pub struct RenderStats {
 
 crate::struct_defaults! {
 /// The tile renderer. One per window: keeps last frame's tile hashes, caches, and thread pool.
-pub struct Renderer => pub fn with_threads(threads: usize) {
+pub struct Renderer =>
+/// A renderer drawing with up to `threads` threads (1: always on the calling thread).
+pub fn with_threads(threads: usize) {
     tiles: Tiles,
     items: Vec<Item>,
     last_salt: Option<u64>,
