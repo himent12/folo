@@ -19,13 +19,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli  # noqa: E402
 from _shared import export_arg  # noqa: E402
-from make_pseudo_dataset import build_dataset, dataset_options  # noqa: E402
-
-
-def _non_empty_path(raw: str) -> Path:
-    if not raw or not raw.strip():
-        raise argparse.ArgumentTypeError("path must not be empty")
-    return Path(raw)
+from make_pseudo_dataset import CONTENT_ARGS, build_dataset, dataset_options, non_empty_path  # noqa: E402
 
 
 def build_predict_command(args: argparse.Namespace) -> list[str]:
@@ -120,7 +114,7 @@ _CLI_SPEC = (
     ("--score", {"default": "dfl-rank", "help": "scoring rule (default: dfl-rank)"}),
     ("--iou-alpha", {"type": float, "default": 0.0, "help": "FOLO v2 IoU-head pre-NMS exponent (default: 0.0 for clean DFL-Rank scores)"}),
     ("--iou-rank-blend", {"type": float, "default": 0.0, "help": "optional post-rank IoU logit calibration blend weight in [0, 1]"}),
-    ("--rank-table", {"type": _non_empty_path, "default": None, "help": "optional runtime JSON DFL-Rank readout table (requires --score dfl-rank)"}),
+    ("--rank-table", {"type": non_empty_path, "default": None, "help": "optional runtime JSON DFL-Rank readout table (requires --score dfl-rank)"}),
     ("--device", {"default": "auto", "help": "device: auto, cpu, gpu, or gpu:<n>"}),
     ("--half", {"action": "store_true", "help": "run teacher inference in f16"}),
     ("--tensor-cores", {"action": "store_true", "help": "enable GPU tensor cores with --half"}),
@@ -137,6 +131,7 @@ _CLI_SPEC = (
     export_arg("--train-images-dir", 'real train2017 images dir'),
     export_arg("--val-annotations", 'COCO instances_val2017.json'),
     export_arg("--val-images-dir", 'val2017 images dir'),
+    *CONTENT_ARGS,
     export_arg("--exclude-val", 'drop val overlaps instead of aborting'),
     export_arg("--allow-no-val-guard", 'explicitly bypass the requirement for a validation leakage reference'),
     export_arg("--overwrite", 'replace generated files in a non-empty --dataset-out'),
@@ -150,6 +145,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if (args.forbidden_content_dir or args.forbidden_content_mode) and args.dataset_out is None:
+        raise ValueError("Content checks require --dataset-out")
     cmd = build_predict_command(args)
     if args.dry_run:
         print(json.dumps({"command": cmd}, indent=2))

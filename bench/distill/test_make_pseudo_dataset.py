@@ -87,6 +87,90 @@ class TestMakePseudoDataset(DatasetCase):
         coco = json.loads((out_dir / "annotations/instances_train.json").read_text(encoding="utf-8"))
         self.assertEqual({im["id"] for im in coco["images"]}, {1, 200})
 
+    def test_content_matches_are_excluded_once_before_export(self) -> None:
+        _, _, val_ann = self._make_coco_train_and_val()
+        val, dev, src = (self.root / name for name in ("val2017", "dev", "unlabeled"))
+        _write_dummy_jpg(val / "521259.jpg")
+        _write_dummy_jpg(dev / "nested/copy.JPG")
+        (dev / "second.png").write_bytes(b"abcd")
+        names = ["999.jpg", "303819.jpg", "another.jpg", "clean.jpg"]
+        for name, data in zip(names, [b"abcd", (val / "521259.jpg").read_bytes(), b"abcd", b"abce"]):
+            _write_dummy_jpg(src / name).write_bytes(data)
+        box = jbox(0, 1, 2, 10, 20, 0.8, "person")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec(n, [box]) for n in names])
+        out = self.root / "out"
+        options = dict(predictions=[preds], output_dir=out, unlabeled_dir=src, val_annotations=val_ann,
+                       exclude_val=True, soft_scores=True, link_mode="copy", overwrite=True)
+        self.assertEqual(mpd.build_dataset(**options)["pseudo_images"], 3)
+        args = pl.parse_args(["--model", "m", "--source", str(src), "--out-jsonl", str(preds),
+                              "--dataset-out", str(out), "--forbidden-content-dir", str(val),
+                              "--forbidden-content-dir", str(dev)])
+        dirs = mpd.dataset_options(args)["forbidden_content_dirs"]
+        options.update(forbidden_content_dirs=dirs, exclude_val=False)
+        with self.assertRaisesRegex(ValueError, "303819.jpg matches .*521259.jpg"):
+            mpd.build_dataset(**options)
+        self.assertTrue((out / "images/train/303819.jpg").exists())  # failed --overwrite preserved the old split
+        options.update(exclude_val=True)
+        summary = mpd.build_dataset(**options)
+        self.assertEqual((summary["val_overlap_found"], summary["val_content_overlap_found"]), (3, 2))
+        self.assertEqual((summary["pseudo_images"], summary["pseudo_boxes"]), (1, 1))
+        self.assertEqual([p.name for p in (out / "images/train").iterdir()], ["clean.jpg"])
+        self.assertEqual(json.loads((out / "soft_scores.jsonl").read_text())["file"], "clean.jpg")
+
+    def test_content_checks_require_readable_sources_even_without_links(self) -> None:
+        train_ann, train_imgs, val_ann = self._make_coco_train_and_val()
+        dev, empty, out = self.root / "dev", self.root / "empty", self.root / "out"
+        empty.mkdir()
+        _write_dummy_jpg(dev / "renamed.jpg")
+        preds = _write_jsonl(self.root / "preds.jsonl", [_pred_rec("missing.jpg", [])])
+        options = dict(predictions=[preds], output_dir=out, link_mode="none", exclude_val=True,
+                       val_annotations=val_ann, allow_no_val_guard=True)
+        with self.assertRaisesRegex(ValueError, "requires --forbidden-content-dir"):
+            mpd.build_dataset(**options, forbidden_content_mode="rgb")
+        with self.assertRaisesRegex(ValueError, "no supported images"):
+            mpd.build_dataset(**options, forbidden_content_dirs=[dev, empty])
+        with self.assertRaises(FileNotFoundError):
+            mpd.build_dataset(**options, forbidden_content_dirs=[dev, self.root / "absent"])
+        options.update(forbidden_content_dirs=[dev])
+        with self.assertRaisesRegex(FileNotFoundError, "missing.jpg"):
+            mpd.build_dataset(**options, unlabeled_dir=empty)
+        with self.assertRaisesRegex(ValueError, "requires --train-images-dir"):
+            mpd.build_dataset(**options, train_annotations=train_ann)
+        with self.assertRaisesRegex(ValueError, "real training data.*renamed.jpg"):
+            mpd.build_dataset(**options, train_annotations=train_ann, train_images_dir=train_imgs)
+        self.assertFalse(out.exists())
+
+    def test_rgb_compares_decoded_shape_and_pixels_across_encodings(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("RGB checks require Pillow")
+        dev, src = self.root / "dev", self.root / "src"
+        dev.mkdir()
+        src.mkdir()
+        image = Image.new("RGB", (320, 240), "red")
+        image.save(dev / "351991.png")
+        image.save(src / "000000000500.jpg", format="BMP")
+        self.assertNotEqual((dev / "351991.png").stat().st_size, (src / "000000000500.jpg").stat().st_size)
+        Image.new("RGB", (240, 320), "red").save(dev / "other.png")
+        image.putpixel((0, 0), (254, 0, 0))
+        image.save(src / "000000000501.jpg", format="PNG")
+        preds = _write_json(self.root / "preds.json", [coco_det(i, 1, [2, 3, 10, 10], .8) for i in (500, 501)])
+        options = dict(predictions=[preds], output_dir=self.root / "out", fmt="coco", link_mode="none",
+                       categories_path=_write_json(self.root / "cats.json", [{"id": 1, "name": "person"}]),
+                       unlabeled_info=unlabeled_info(self.root), forbidden_content_dirs=[dev])
+        with self.assertRaisesRegex(ValueError, "--unlabeled-dir"):
+            mpd.build_dataset(**options)
+        options.update(unlabeled_dir=src)
+        self.assertEqual(mpd.build_dataset(**options)["pseudo_images"], 2)
+        options.update(forbidden_content_mode="rgb", overwrite=True)
+        with self.assertRaisesRegex(ValueError, "500.jpg matches .*351991.png"):
+            mpd.build_dataset(**options)
+        summary = mpd.build_dataset(**options, exclude_val=True)
+        self.assertEqual((summary["val_content_overlap_found"], summary["pseudo_boxes"]), (1, 1))
+        coco = json.loads((self.root / "out/annotations/instances_train.json").read_text())
+        self.assertEqual([im["id"] for im in coco["images"]], [501])
+
     def test_coco_multi_shards_categories_required_collisions_and_missing_images(self) -> None:
         train_ann, train_imgs, val_ann = self._make_coco_train_and_val()
         unlab_info = unlabeled_info(self.root)

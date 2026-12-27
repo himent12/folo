@@ -5,14 +5,15 @@ Supports both:
 - COCO results JSON (`[{"image_id": ..., "category_id": ..., "bbox": [x,y,w,h], "score": ...}]`), paired with
   `--unlabeled-info` (e.g. `image_info_unlabeled2017.json`) and `--train-annotations` or `--categories`.
 
-Guarantees zero `val2017` leakage via `--val-annotations`, `--val-images-dir`, and/or `--forbidden-ids`
+Checks IDs, stems and paths via `--val-annotations`, `--val-images-dir`, and/or `--forbidden-ids`,
+with optional byte or decoded RGB checks via `--forbidden-content-dir`
 (fail-closed by default, requiring at least one non-empty validation reference unless `--allow-no-val-guard`
 is explicitly passed; pass `--exclude-val` to drop overlapping unlabeled images instead of aborting).
 """
 
 from __future__ import annotations
 
-import argparse, json, math, shutil, sys
+import argparse, hashlib, json, math, shutil, stat, sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -21,12 +22,45 @@ _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import (  # noqa: E402
-    IMAGE_EXTS, cli, coco_categories_map, format_yolo_line, link_or_copy, read_json, write_json,
+    IMAGE_EXTS, cli, coco_categories_map, format_yolo_line, link_or_copy, read_json, sha256_file, write_json,
 )
 from _shared import (  # noqa: E402,F401
     export_arg, has_val2017_component as _has_val2017_component,
     load_forbidden_set, norm_stem as _norm_stem, raise_val_leakage, stem_int as _stem_int,
 )
+
+
+def _rgb_key(path: Path) -> str:
+    """Fingerprint upright RGB pixels including shape, independent of encoded file size."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise ValueError("--forbidden-content-mode rgb requires Pillow (pip install Pillow)") from exc
+
+    with Image.open(path) as image:
+        if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
+            image = ImageOps.exif_transpose(image)
+        rgb = image.convert("RGB")
+        return f"{rgb.width}x{rgb.height}:{hashlib.sha256(rgb.tobytes()).hexdigest()}"
+
+
+def _holdout_images(root: Path):
+    """Traverse nested directories without silently skipping unreadable entries or looping on links."""
+    pending, seen = [root], set()
+    while pending:
+        directory = pending.pop()
+        resolved = directory.resolve(strict=True)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        for path in sorted(directory.iterdir()):
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif path.suffix.lower() in IMAGE_EXTS:
+                if not stat.S_ISREG(mode):
+                    raise ValueError(f"Expected a regular holdout image: {path}")
+                yield path
 
 
 def load_per_class_conf(path: Path | None, class_names: list[str] | None = None) -> dict[int, float]:
@@ -98,7 +132,7 @@ def _detect_prediction_format(path: Path) -> str:
 
 def load_predictions(
     prediction_paths: list[Path], unlabeled_info: Path | None,
-    unlabeled_dir: Path | None, coco_to_idx: dict[int, int],
+    unlabeled_dir: Path | None, coco_to_idx: dict[int, int], *, check_content: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Load predictions into normalized records: `{image_id, file_name, path, width, height, boxes}`."""
     info_by_id = {int(im["id"]): im for im in (read_json(unlabeled_info).get("images", []) if unlabeled_info else ())}
@@ -131,8 +165,13 @@ def load_predictions(
                     if w <= 0 or h <= 0:
                         raise ValueError(f"Invalid image dimensions ({w}x{h}) for {file_str!r} in {pred_path}")
                     file_path = Path(file_str)
-                    if not file_path.is_absolute() and unlabeled_dir is not None and (cand := unlabeled_dir / file_path.name).exists():
-                        file_path = cand
+                    if not file_path.is_absolute() and unlabeled_dir is not None:
+                        if check_content:
+                            # A relative prediction may already include the source directory.
+                            if not file_path.absolute().is_relative_to(unlabeled_dir.absolute()):
+                                file_path = unlabeled_dir / file_path
+                        elif (cand := unlabeled_dir / file_path.name).exists():
+                            file_path = cand
                     boxes = []
                     for b in obj.get("boxes", []):
                         cls_id = int(b["class"])
@@ -166,6 +205,8 @@ def load_predictions(
                 x, y, bw, bh = (float(v) for v in d["bbox"])
                 boxes.append({"class": coco_to_idx[int(d["category_id"])], "x1": x, "y1": y,
                               "x2": x + bw, "y2": y + bh, "score": float(d["score"])})
+            if check_content and unlabeled_dir is None and not Path(fn).is_absolute():
+                raise ValueError("Content checks for relative COCO filenames require --unlabeled-dir")
             _register(Path(fn).name, (unlabeled_dir / fn) if unlabeled_dir is not None else Path(fn), img_id, w, h, boxes)
 
     return [records_by_key[k] for k in sorted(records_by_key)], seen_classes
@@ -228,6 +269,7 @@ def build_dataset(
     train_annotations: Path | None = None, train_images_dir: Path | None = None,
     categories_path: Path | None = None, val_annotations: Path | None = None,
     val_images_dir: Path | None = None, forbidden_ids_path: Path | None = None,
+    forbidden_content_dirs: list[Path] | None = None, forbidden_content_mode: str | None = None,
     exclude_val: bool = False, allow_no_val_guard: bool = False, overwrite: bool = False,
     link_mode: str = "auto",
 ) -> dict[str, Any]:
@@ -245,11 +287,29 @@ def build_dataset(
 
     train_data = read_json(train_annotations) if train_annotations is not None else None
     val_ids, val_stems = load_forbidden_set(val_annotations, val_images_dir, forbidden_ids_path)
-    if not allow_no_val_guard and not (val_ids or val_stems):
-        raise ValueError("Validation leakage guard is empty: supply --val-annotations, --val-images-dir, or --forbidden-ids (or pass --allow-no-val-guard explicitly)")
+    if forbidden_content_mode is not None and not forbidden_content_dirs:
+        raise ValueError("--forbidden-content-mode requires --forbidden-content-dir")
+    if forbidden_content_mode not in (None, "bytes", "rgb"):
+        raise ValueError(f"Unknown --forbidden-content-mode: {forbidden_content_mode}")
+    fingerprint = _rgb_key if forbidden_content_mode == "rgb" else sha256_file
+    holdouts: dict[str, Path] = {}
+    holdout_images = 0
+    for directory in forbidden_content_dirs or ():
+        before = holdout_images
+        for path in _holdout_images(directory):
+            holdouts.setdefault(fingerprint(path), path)
+            holdout_images += 1
+        if holdout_images == before:
+            raise ValueError(f"--forbidden-content-dir contains no supported images: {directory}")
+
+    if not allow_no_val_guard and not (val_ids or val_stems or holdouts):
+        raise ValueError("Validation leakage guard is empty: supply --val-annotations, --val-images-dir, --forbidden-ids, or --forbidden-content-dir (or pass --allow-no-val-guard explicitly)")
 
     prelim_cats, coco_to_idx, idx_to_coco = _extract_categories(train_data, categories_path, {})
-    records, pred_classes = load_predictions(predictions, unlabeled_info, unlabeled_dir, coco_to_idx)
+    if holdouts and unlabeled_dir is not None and not unlabeled_dir.is_dir():
+        raise FileNotFoundError(f"Missing --unlabeled-dir: {unlabeled_dir}")
+    records, pred_classes = load_predictions(predictions, unlabeled_info, unlabeled_dir, coco_to_idx,
+                                             check_content=bool(holdouts))
     if not prelim_cats:
         prelim_cats, coco_to_idx, idx_to_coco = _extract_categories(train_data, categories_path, pred_classes)
     class_names = [str(c["name"]) for c in prelim_cats]
@@ -259,8 +319,11 @@ def build_dataset(
     real_stems: set[str] = set()
     real_image_entries: list[tuple[dict[str, Any], Path | None]] = []
     if train_data is not None:
-        if link_mode != "none" and train_images_dir is None:
-            raise ValueError("--train-annotations with link_mode != 'none' requires --train-images-dir")
+        need_source = link_mode != "none" or bool(holdouts)
+        if need_source and train_images_dir is None:
+            raise ValueError("--train-annotations requires --train-images-dir for linking or content checks")
+        if holdouts and train_images_dir is not None and not train_images_dir.is_dir():
+            raise FileNotFoundError(f"Missing --train-images-dir: {train_images_dir}")
         for im in sorted(train_data.get("images", []), key=lambda x: int(x["id"])):
             img_id, fn_raw, w, h = int(im["id"]), str(im["file_name"]), int(im["width"]), int(im["height"])
             fn, stem = Path(fn_raw).name, _norm_stem(Path(fn_raw).name)
@@ -269,17 +332,21 @@ def build_dataset(
             if (img_id in val_ids) or (stem in val_stems) or _has_val2017_component(fn_raw):
                 raise ValueError(f"val2017 leakage detected in --train-annotations: image_id={img_id} ({fn_raw})")
             src: Path | None = None
-            if train_images_dir is not None and link_mode != "none":
+            if train_images_dir is not None and need_source:
                 cand = train_images_dir / fn_raw
-                cand = cand if cand.exists() else train_images_dir / fn
-                if not cand.exists():
+                if not holdouts and not cand.exists():
+                    cand = train_images_dir / fn
+                if not cand.is_file():
                     raise FileNotFoundError(f"Missing real train image: {cand}")
                 if _has_val2017_component(cand):
                     raise ValueError(f"val2017 path component detected in train image: {cand}")
+                if holdouts and (match := holdouts.get(fingerprint(cand))):
+                    raise ValueError(f"Holdout content in real training data: {cand} matches {match}")
                 src = cand
             real_ids.add(img_id); real_stems.add(stem); real_image_entries.append((im, src))
 
     val_overlaps: list[str] = []
+    content_overlaps = []
     filtered_records: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     train_overlap_skipped = dropped_empty = 0
     for rec in records:
@@ -288,6 +355,13 @@ def build_dataset(
             val_overlaps.append(rec["file_name"]); continue
         if (img_id is not None and img_id in real_ids) or (stem in real_stems):
             train_overlap_skipped += 1; continue
+        if holdouts:
+            if not rec["path"].is_file():
+                raise FileNotFoundError(f"Missing unlabeled source image: {rec['path']}")
+            if match := holdouts.get(fingerprint(rec["path"])):
+                val_overlaps.append(f"{rec['file_name']} matches {match}")
+                content_overlaps.append({"file": rec["file_name"], "matched": str(match)})
+                continue
         kept = filter_boxes(rec["boxes"], rec["width"], rec["height"], min_conf, per_class_conf, class_topk, max_det_per_image, min_box_px)
         if not kept and not keep_empty:
             dropped_empty += 1; continue
@@ -295,7 +369,7 @@ def build_dataset(
             for b in kept:
                 if b["class"] not in idx_to_coco:
                     raise ValueError(f"Class id {b['class']} in {rec['file_name']} is missing from COCO categories mapping")
-        if link_mode != "none" and not rec["path"].is_file():
+        if not holdouts and link_mode != "none" and not rec["path"].is_file():
             raise FileNotFoundError(f"Missing unlabeled source image: {rec['path']}")
         filtered_records.append((rec, kept))
 
@@ -409,11 +483,30 @@ def build_dataset(
         "real_images": real_images, "real_boxes": real_boxes, "pseudo_images": pseudo_images, "pseudo_boxes": pseudo_boxes,
         "total_images": real_images + pseudo_images, "total_boxes": real_boxes + pseudo_boxes,
         "dropped_empty": dropped_empty, "train_overlap_skipped": train_overlap_skipped,
-        "val_guard_entries": len(val_ids) + len(val_stems), "val_overlap_found": len(val_overlaps),
+        "val_guard_entries": len(val_ids) + len(val_stems) + len(holdouts), "val_overlap_found": len(val_overlaps),
         "per_class_pseudo_boxes": {str(k): int(v) for k, v in sorted(per_class_pseudo.items())},
     }
+    if holdouts:
+        summary.update(val_content_guard_mode=forbidden_content_mode or "bytes",
+                       val_content_guard_images=holdout_images,
+                       val_content_overlap_found=len(content_overlaps), val_content_overlaps=content_overlaps)
     write_json(output_dir / "pseudo_summary.json", summary, indent=2, trailing_nl=True)
     return summary
+
+
+def non_empty_path(raw: str) -> Path:
+    """Reject blank CLI paths before Path turns them into the current directory."""
+    if not raw or not raw.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(raw)
+
+
+CONTENT_ARGS = (
+    ("--forbidden-content-dir", {"type": non_empty_path, "action": "extend", "nargs": "+",
+                                "help": "holdout image directories to compare by content (repeatable)"}),
+    ("--forbidden-content-mode", {"choices": ("bytes", "rgb"),
+                                 "help": "match encoded bytes (default) or decoded RGB pixels (requires Pillow)"}),
+)
 
 
 _CLI_SPEC = (
@@ -435,6 +528,7 @@ _CLI_SPEC = (
     export_arg("--val-annotations", 'COCO instances_val2017.json for mandatory zero-leakage validation check'),
     export_arg("--val-images-dir", 'folder of validation images for zero-leakage check'),
     ("--forbidden-ids", {"type": Path, "default": None, "help": "optional text/JSON file of forbidden image IDs or filenames"}),
+    *CONTENT_ARGS,
     export_arg("--exclude-val", 'drop any unlabeled images overlapping with val instead of aborting'),
     export_arg("--allow-no-val-guard", 'explicitly bypass the requirement for at least one non-empty validation leakage reference'),
     export_arg("--overwrite", 'clear and replace generated output inside a non-empty --output directory'),
@@ -453,6 +547,7 @@ def dataset_options(args: argparse.Namespace) -> dict[str, Any]:
         class_topk=args.class_topk, max_det_per_image=args.max_det_per_image, soft_scores=args.soft_scores,
         train_annotations=args.train_annotations, train_images_dir=args.train_images_dir,
         val_annotations=args.val_annotations, val_images_dir=args.val_images_dir,
+        forbidden_content_dirs=args.forbidden_content_dir, forbidden_content_mode=args.forbidden_content_mode,
         exclude_val=args.exclude_val, allow_no_val_guard=args.allow_no_val_guard,
         overwrite=args.overwrite, link_mode=args.link_mode,
     )
