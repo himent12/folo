@@ -766,7 +766,7 @@ fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
     assert!(a > 1024);
     // Sparse, empty, then overflow. Class 1 fills the last image's records before the host
     // class filter. Only well-separated winners and one overlapping pair survive that filter.
-    let mut cls = vec![-12f32; b * 2 * a];
+    let mut cls = vec![-1000f32; b * 2 * a];
     cls[5 * a..].fill(-1.);
     let mut iou = vec![0f32; b * (a + 2)];
     for img in [0, 2] {
@@ -832,41 +832,46 @@ fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
         }
     };
     let reference = make_head(Device::Cpu, DType::F32);
+    let check = |head: &HeadOutputV2, nms: &NmsConfig, compact: bool| {
+        let want = HeadOutputV2 { mode: head.mode, ..reference.clone() }.detections(nms, 0.).unwrap();
+        if compact && head.mode == HeadMode::O2m {
+            assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3, 0, 3]);
+            assert_ne!(want[0], want[2], "IoU logits must affect ranking");
+        }
+        ctx.trace_begin();
+        let got = head.detections(nms, 0.).unwrap();
+        let ops: Vec<_> = ctx.trace_end().iter().map(|op| op.name).collect();
+        assert_eq!(ops.contains(&"detect"), compact, "{ops:?}");
+        if compact {
+            assert!(!ops.contains(&"softmax") && !ops.contains(&"det_dfl_stats"), "{ops:?}");
+        }
+        assert_eq!(got.len(), b);
+        for (g, w) in got.iter().zip(&want) {
+            assert_dets_close(g, w, 1e-4, 2e-2, "IoU ranking");
+        }
+    };
     for dt in [DType::F32, DType::F16] {
         if dt == DType::F16 && !ctx.caps().shader_f16 {
             continue;
         }
         let head = make_head(dev, dt);
-        for nms in [&rank, &blend] {
-            let want = reference.detections(nms, 0.).unwrap();
-            assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3, 0, 3]);
-            assert_ne!(want[0], want[2], "IoU logits must affect ranking");
-            ctx.trace_begin();
-            let got = head.detections(nms, 0.).unwrap();
-            let ops: Vec<_> = ctx.trace_end().iter().map(|op| op.name).collect();
-            assert!(
-                ops.contains(&"detect") && !ops.contains(&"softmax") && !ops.contains(&"det_dfl_stats"),
-                "{ops:?}"
-            );
-            assert_eq!(got.len(), b);
-            for (g, w) in got.iter().zip(&want) {
-                assert_dets_close(g, w, 1e-4, 2e-2, "IoU ranking");
-            }
-        }
+        check(&head, &rank, true);
+        check(&head, &blend, true);
+        check(&HeadOutputV2 { mode: HeadMode::O2o, ..head }, &rank, true);
     }
     let head = make_head(dev, DType::F32);
+    {
+        // Even the seven-word records exceed this cap.
+        let _cap = PreflightCapGuard::set(64 * 1024);
+        check(&head, &rank, false);
+    }
+    check(&HeadOutputV2 { iou_raw: reference.iou_raw.clone(), ..head.clone() }, &rank, false);
     for nms in [
         NmsConfig { multi_label: true, ..rank.clone() },
         NmsConfig { conf_inclusive: true, ..rank.clone() },
         NmsConfig { conf: f32::MIN_POSITIVE, ..rank.clone() },
         NmsConfig { per_class_conf: Some([(1, f32::NAN)].into()), ..rank },
     ] {
-        ctx.trace_begin();
-        let got = head.detections(&nms, 0.).unwrap();
-        assert!(!ctx.trace_end().iter().any(|op| op.name == "detect"));
-        let want = reference.detections(&nms, 0.).unwrap();
-        for (g, w) in got.iter().zip(&want) {
-            assert_dets_close(g, w, 1e-4, 2e-2, "dense fallback");
-        }
+        check(&head, &nms, false);
     }
 }
