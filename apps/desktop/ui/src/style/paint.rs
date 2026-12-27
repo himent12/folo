@@ -2,10 +2,7 @@
 //! Painting a `Style` as pure functions into a [`Scene`].
 
 use super::{BoxShadow, Overflow, Style};
-use crate::{
-    Background, BackgroundTag, BorderStyle, Bounds, Corners, Edges, Fill, Hsla, Pixels, Quad, ScaledPixels,
-    Scene, Shadow, point,
-};
+use crate::*;
 use std::fmt::Debug;
 
 /// A rectangle that clips what is painted (GPUI's `ContentMask`).

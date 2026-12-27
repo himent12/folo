@@ -12,10 +12,9 @@ use folo_ui::{
 
 use super::cls_name;
 use crate::api::{ApiError, BBox, LabelImage, LabelImageStatus, LabelJob};
-use crate::app::FoloApp;
 use crate::label::{EditTool, SelectedBox, TransformKind, handle_points, hit_resize_handle};
 use crate::store::ImgKind;
-use crate::theme::{Theme, radius, tokens};
+use crate::theme::tokens;
 use crate::viz::{DrawBox, Fit, hit_box, image_rect, paint_image_with_boxes, to_image, zoom_about};
 
 const HANDLE_HIT_RADIUS_PX: f32 = 8.0;
@@ -48,8 +47,8 @@ impl FoloApp {
         draft_rev: &str,
         sel_box: Option<usize>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let img = self
             .label_image_px(&job.id, &active.id, ImgKind::Full, cx)
             .or_else(|| self.label_image_px(&job.id, &active.id, ImgKind::Thumb, cx));
@@ -62,7 +61,7 @@ impl FoloApp {
             self.label.stage_view.set(None);
             self.label.editor.clear_drag();
             let mut message =
-                vstack(8.).size_full().items_center().justify_center().rounded(px(radius::MD)).bg(t.bg_app);
+                vstack(8.).size_full().items_center().justify_center().rad(radius::MD).bg(t.bg_app);
             if failed {
                 let (jid, iid) = (job.id.clone(), active.id.clone());
                 let retry = self.kit(window, cx).sec(
@@ -74,17 +73,15 @@ impl FoloApp {
                         this.retry_label_pixels(&jid, &iid, cx);
                     },
                 );
-                message = message
-                    .child(sm(t.text_primary, "Image unavailable"))
-                    .child(sm(
-                        t.text_secondary,
-                        "Retry to edit or approve this image, or skip to the next one.",
-                    ))
-                    .child(retry);
+                message = message.trio(
+                    sm(t.text_primary, "Image unavailable"),
+                    sm(t.text_secondary, "Retry to edit or approve this image, or skip to the next one."),
+                    retry,
+                );
             } else {
                 message = message.child(sm(t.text_secondary, "Loading image…"));
             }
-            return message.into_any_element();
+            return message.any();
         }
         let dims = (active.width.max(1) as f32, active.height.max(1) as f32);
         let class_filter = self.label.class_filter;
@@ -223,7 +220,7 @@ impl FoloApp {
             .id("label-stage")
             .relative()
             .size_full()
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .bg(t.bg_app)
             .border_1()
             .border_color(if is_drawing || is_transforming { t.accent_line } else { t.line_subtle })
@@ -353,7 +350,7 @@ impl FoloApp {
                 }
             }))
             .child(canvas_el)
-            .into_any_element()
+            .any()
     }
 }
 

@@ -10,7 +10,6 @@ use super::{ScreenUi, SelOpts, cli_code_box, sync_disabled_focus};
 use crate::api::{Dataset, Split};
 use crate::app::FoloApp;
 use crate::theme::{radius, theme};
-use crate::ui::*;
 
 pub use command::{
     CocoImageMode, DHASH_PRESETS, DatasetCliMode, DatasetCliState, DatasetTargetFormat, FilterClassMode,
@@ -30,12 +29,8 @@ fn cli_chip(
     l: impl Into<SharedString>,
     on: bool,
     f: impl Fn(&mut DatasetCliState) + 'static,
-) -> AnyElement {
-    ui.toggle_chip(k, l, on, move |this, _, cx| {
-        f(&mut this.ds_cli);
-        cx.notify();
-    })
-    .into_any_element()
+) -> El {
+    ui.toggle_chip(k, l, on, move |this, _, _| f(&mut this.ds_cli)).any()
 }
 
 fn tog_chip(
@@ -44,7 +39,7 @@ fn tog_chip(
     l: &'static str,
     on: bool,
     f: fn(&mut DatasetCliState) -> &mut bool,
-) -> AnyElement {
+) -> El {
     cli_chip(ui, k, l, on, move |s| {
         let b = f(s);
         *b = !*b;
@@ -81,19 +76,14 @@ fn fmt_chips(
 }
 
 impl FoloApp {
-    pub(super) fn dataset_curate_cli_panel(
-        &mut self,
-        ds: &Dataset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn dataset_curate_cli_panel(&mut self, ds: &Dataset, w: &mut Window, cx: &mut Cx<'_>) -> El {
         self.ds_cli.sync_dataset(ds);
         let t = theme(cx);
         let built = build_dataset_cli(ds, &self.ds_cli);
-        sync_disabled_focus(self, "ds-cli-copy", built.copy_blocked.is_some(), window, cx);
+        sync_disabled_focus(self, "ds-cli-copy", built.copy_blocked.is_some(), w, cx);
 
         let cli = self.ds_cli.clone();
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         let mode_seg = ui.enum_seg(
             "ds-cli-mode",
             &DatasetCliMode::ALL,
@@ -114,7 +104,7 @@ impl FoloApp {
                         move |s| s.convert_to = fmt,
                     )
                 }))
-                .into_any_element(),
+                .any(),
             DatasetCliMode::Split => {
                 let val_chips = choice_chips(
                     &mut ui,
@@ -132,10 +122,12 @@ impl FoloApp {
                 );
                 let to_chips = fmt_chips(&mut ui, "ds-cli-split-to", cli.split_to, |s, f| s.split_to = f);
                 hwrap(12.)
-                    .child(hstack(6.).child(sm(t.text_tertiary, "Val")).children(val_chips))
-                    .child(hstack(6.).child(sm(t.text_tertiary, "Test")).children(test_chips))
-                    .child(hstack(6.).child(sm(t.text_tertiary, "Format")).children(to_chips))
-                    .into_any_element()
+                    .trio(
+                        hstack(6.).child(sm(t.text_tertiary, "Val")).children(val_chips),
+                        hstack(6.).child(sm(t.text_tertiary, "Test")).children(test_chips),
+                        hstack(6.).child(sm(t.text_tertiary, "Format")).children(to_chips),
+                    )
+                    .any()
             }
             DatasetCliMode::Filter => {
                 let split_chips =
@@ -158,31 +150,26 @@ impl FoloApp {
                         "ds-cli-flt-clsmode",
                         &["Include", "Exclude"],
                         usize::from(cli.filter_class_mode == FilterClassMode::Exclude),
-                        |this, i, cx| {
+                        |this, i, _| {
                             this.ds_cli.filter_class_mode =
                                 if i == 1 { FilterClassMode::Exclude } else { FilterClassMode::Include };
-                            cx.notify();
                         },
                     );
                     let mut opts: SelOpts = vec![("Any class".into(), None)];
                     opts.extend(ds.classes.iter().map(|c| (SharedString::from(c.clone()), None)));
                     let sel = cli.filter_class.map_or(0, |c| (c as usize) + 1).min(opts.len() - 1);
                     let cur = opts[sel].0.clone();
-                    let cls_sel = ui.select("ds-cli-flt-class", cur, opts, sel, |this, i, cx| {
-                        this.ds_cli.filter_class = i.checked_sub(1).map(|c| c as u32);
-                        cx.notify();
+                    let cls_sel = ui.select("ds-cli-flt-class", cur, opts, sel, |this, i, _| {
+                        this.ds_cli.filter_class = i.checked_sub(1).map(|c| c as u32)
                     });
-                    hwrap(8.)
-                        .child(sm(t.text_tertiary, "Class"))
-                        .child(cls_mode)
-                        .child(div().w(px(180.)).child(cls_sel))
+                    hwrap(8.).trio(sm(t.text_tertiary, "Class"), cls_mode, div().w(px(180.)).child(cls_sel))
                 });
                 let to_chips = fmt_chips(&mut ui, "ds-cli-flt-to", cli.filter_to, |s, f| s.filter_to = f);
                 vstack(8.)
                     .child(hwrap(6.).children(split_chips).pair(drop_empty, drop_tiny))
                     .children(class_row)
                     .child(hwrap(6.).child(sm(t.text_tertiary, "Format")).children(to_chips))
-                    .into_any_element()
+                    .any()
             }
             DatasetCliMode::DedupCheck => {
                 let perceptual = tog_chip(
@@ -212,7 +199,7 @@ impl FoloApp {
                         .collect();
                     hstack(6.).child(sm(t.text_tertiary, "dHash max distance")).children(chips)
                 });
-                hwrap(8.).child(perceptual).children(dhash_group).child(dry_run).into_any_element()
+                hwrap(8.).child(perceptual).children(dhash_group).child(dry_run).any()
             }
             DatasetCliMode::ExportCoco => {
                 let split_chips: Vec<AnyElement> = SPLIT_CHOICES
@@ -221,16 +208,15 @@ impl FoloApp {
                     .map(|(i, (sp, label))| {
                         if sp.is_some_and(|s| split_image_count(ds, s) == 0) {
                             return hstack(0.)
-                                .id(SharedString::from(format!("ds-cli-coco-split-{i}-disabled")))
+                                .id(format!("ds-cli-coco-split-{i}-disabled"))
                                 .h(px(26.))
                                 .px(px(10.))
-                                .rounded(px(radius::SM))
-                                .border_1()
-                                .border_color(t.line_subtle)
+                                .rad(radius::SM)
+                                .border_col(t.line_subtle)
                                 .opacity(0.45)
-                                .tooltip(tip0(format!("No {label} images in this dataset")))
+                                .tip(format!("No {label} images in this dataset"))
                                 .child(sm(t.text_tertiary, label))
-                                .into_any_element();
+                                .any();
                         }
                         cli_chip(
                             &mut ui,
@@ -258,9 +244,11 @@ impl FoloApp {
                         &mut s.export_coco_pretty
                     });
                 vstack(8.)
-                    .child(hwrap(6.).child(sm(t.text_tertiary, "Split")).children(split_chips))
-                    .child(hwrap(6.).child(sm(t.text_tertiary, "Images")).children(img_chips).child(pretty))
-                    .into_any_element()
+                    .pair(
+                        hwrap(6.).child(sm(t.text_tertiary, "Split")).children(split_chips),
+                        hwrap(6.).child(sm(t.text_tertiary, "Images")).children(img_chips).child(pretty),
+                    )
+                    .any()
             }
         };
 
@@ -276,22 +264,20 @@ impl FoloApp {
         );
         panel(&t)
             .col()
-            .child(panel_header(&t, "Curate & export CLI").child(mode_seg))
-            .child(
-                vstack(10.)
-                    .p(px(16.))
-                    .child(controls)
-                    .child(cli_code_box(&t, built.command, 12., 10.))
-                    .child(
-                        hwrap(10.).justify_between().pair(
-                            vstack(2.)
-                                .grow_from(200.)
-                                .child(sm(t.text_tertiary, built.hint).wrap())
-                                .child_some(built.quote_note, |note| sm(t.warning_text, note).wrap()),
-                            unshrunk(copy_btn),
-                        ),
+            .pair(
+                panel_header(&t, "Curate & export CLI").child(mode_seg),
+                vstack(10.).pad(16.).trio(
+                    controls,
+                    cli_code_box(&t, built.command, 12., 10.),
+                    hwrap(10.).justify_between().pair(
+                        vstack(2.)
+                            .grow_from(200.)
+                            .child(sm(t.text_tertiary, built.hint).wrap())
+                            .child_some(built.quote_note, |note| sm(t.warning_text, note).wrap()),
+                        unshrunk(copy_btn),
                     ),
+                ),
             )
-            .into_any_element()
+            .any()
     }
 }

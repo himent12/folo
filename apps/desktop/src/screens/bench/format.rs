@@ -1,9 +1,6 @@
 //! Benchmarks as text: axis names and scores, contestants, sources, status tones, ranks and names.
 
-use crate::api::{
-    Bench, BenchAccuracy, BenchAxis, BenchContestant, BenchEntry, BenchEntryImagePage, BenchEntryStatus,
-    BenchLoop, BenchPlan, BenchSource, Label, LabelAgentId,
-};
+use crate::api::*;
 use crate::app::FoloApp;
 use crate::ui::*;
 use folo_bench::score::CALIBRATION_FLOOR;

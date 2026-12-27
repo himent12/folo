@@ -153,8 +153,9 @@ pub struct RenderStats {
     pub threads_used: usize,
 }
 
+crate::struct_defaults! {
 /// The tile renderer. One per window: keeps last frame's tile hashes, caches, and thread pool.
-pub struct Renderer {
+pub struct Renderer => pub fn with_threads(threads: usize) {
     tiles: Tiles,
     items: Vec<Item>,
     last_salt: Option<u64>,
@@ -165,10 +166,11 @@ pub struct Renderer {
     quads: Vec<OnceLock<QuadPrep>>,
     glyphs: GlyphTables,
     dirty: Vec<u32>,
-    caches: Caches,
+    caches: Caches = Caches::new(),
     pool: Option<Pool>,
-    threads: usize,
+    threads: usize = threads.max(1),
     stats: RenderStats,
+}
 }
 
 impl Default for Renderer {
@@ -182,26 +184,6 @@ impl Renderer {
     pub fn new() -> Self {
         let n = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self::with_threads(n.min(8))
-    }
-
-    /// A renderer drawing with up to `threads` threads (1: always on the calling thread).
-    pub fn with_threads(threads: usize) -> Self {
-        Self {
-            tiles: Tiles::default(),
-            items: Vec::new(),
-            last_salt: None,
-            slot: Vec::new(),
-            mark: Vec::new(),
-            stamp: 0,
-            preps: Vec::new(),
-            quads: Vec::new(),
-            glyphs: GlyphTables::default(),
-            dirty: Vec::new(),
-            caches: Caches::new(),
-            pool: None,
-            threads: threads.max(1),
-            stats: RenderStats::default(),
-        }
     }
 
     /// The most threads a frame uses.

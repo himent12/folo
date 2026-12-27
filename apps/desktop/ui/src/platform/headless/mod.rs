@@ -3,12 +3,7 @@
 
 use crate::platform::framebuffer::{clip_damage_rect, copy_damage_rect};
 use crate::platform::services::{WindowCallbacks, impl_callback_setters, with_slot};
-use crate::{
-    Bounds, Capslock, ClipboardItem, CursorStyle, DevicePixels, DisplayId, Framebuffer, HeadlessOptions,
-    Modifiers, PathPromptOptions, Pixels, Platform, PlatformDispatcher, PlatformDisplay,
-    PlatformInputHandler, PlatformTextSystem, PlatformWindow, Point, Size, TextBackend, WindowAppearance,
-    WindowBounds, WindowParams, oneshot,
-};
+use crate::*;
 use anyhow::Result;
 use async_task::Runnable;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -39,41 +34,29 @@ impl PlatformDisplay for HeadlessDisplay {
     fn bounds(&self) -> Bounds<Pixels> { self.bounds }
 }
 
+crate::struct_defaults! {
 /// The headless platform.
-pub struct HeadlessPlatform {
-    pub(crate) dispatcher: Arc<HeadlessDispatcher>,
-    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
-    pub(crate) size: Size<Pixels>,
-    pub(crate) scale_factor: f32,
-    pub(crate) display: Rc<HeadlessDisplay>,
+pub struct HeadlessPlatform => pub fn new(
+    size: Size<Pixels>,
+    scale_factor: f32,
+    text_system: Arc<dyn PlatformTextSystem>,
+) {
+    pub(crate) dispatcher: Arc<HeadlessDispatcher> = Arc::new(HeadlessDispatcher::new()),
+    pub(crate) text_system: Arc<dyn PlatformTextSystem> = text_system,
+    pub(crate) size: Size<Pixels> = size,
+    pub(crate) scale_factor: f32 = scale_factor,
+    pub(crate) display: Rc<HeadlessDisplay> = Rc::new(HeadlessDisplay { bounds: Bounds::new(Point::default(), size) }),
     pub(crate) clipboard: RefCell<Option<ClipboardItem>>,
     pub(crate) cursor_style: Cell<CursorStyle>,
     pub(crate) windows: RefCell<Vec<Rc<HeadlessWindowState>>>,
     pub(crate) quit_requested: Cell<bool>,
     pub(crate) prompt_answer: RefCell<Option<Vec<PathBuf>>>,
     pub(crate) opened: RefCell<Vec<String>>,
-    pub(crate) appearance: Rc<Cell<WindowAppearance>>,
+    pub(crate) appearance: Rc<Cell<WindowAppearance>> = Rc::new(Cell::new(WindowAppearance::Dark)),
+}
 }
 
 impl HeadlessPlatform {
-    /// A platform with windows of `size` at `scale_factor`, shaping text with `text_system`.
-    pub fn new(size: Size<Pixels>, scale_factor: f32, text_system: Arc<dyn PlatformTextSystem>) -> Self {
-        Self {
-            dispatcher: Arc::new(HeadlessDispatcher::new()),
-            text_system,
-            size,
-            scale_factor,
-            display: Rc::new(HeadlessDisplay { bounds: Bounds::new(Point::default(), size) }),
-            clipboard: RefCell::default(),
-            cursor_style: Cell::default(),
-            windows: RefCell::default(),
-            quit_requested: Cell::default(),
-            prompt_answer: RefCell::default(),
-            opened: RefCell::default(),
-            appearance: Rc::new(Cell::new(WindowAppearance::Dark)),
-        }
-    }
-
     /// Changes the system's appearance and notifies every window through `on_appearance_changed`.
     pub fn set_appearance(&self, appearance: WindowAppearance) {
         if self.appearance.replace(appearance) != appearance {
@@ -241,8 +224,9 @@ pub(crate) fn text_backend(backend: TextBackend) -> Result<Arc<dyn PlatformTextS
     }
 }
 
-struct DispatcherState {
-    now: Instant,
+crate::struct_defaults! {
+struct DispatcherState => fn new() {
+    now: Instant = Instant::now(),
     foreground: VecDeque<Runnable>,
     background: VecDeque<Runnable>,
     delayed: Vec<(Instant, Runnable)>,
@@ -252,21 +236,9 @@ struct DispatcherState {
     panic: Option<String>,
     shut_down: bool,
 }
+}
 
 impl DispatcherState {
-    fn new() -> Self {
-        Self {
-            now: Instant::now(),
-            foreground: VecDeque::new(),
-            background: VecDeque::new(),
-            delayed: Vec::new(),
-            outstanding: 0,
-            completed: 0,
-            idle_workers: 0,
-            panic: None,
-            shut_down: false,
-        }
-    }
     fn has_due(&self) -> bool {
         self.delayed.iter().any(|(d, _)| *d <= self.now)
     }

@@ -1,16 +1,13 @@
 //! winit keyboard, pointer, cursor, file-drop, and custom caption (`Chrome`) translation to GPUI types.
 
 use crate::platform::services::ClickTracker;
-use crate::{
-    Capslock, CursorStyle, ExternalPaths, FileDropEvent, Keystroke, Modifiers, MouseButton,
-    NavigationDirection, Pixels, Point, ScrollDelta, TouchPhase, WindowControlArea, point, px,
-};
+use crate::*;
+use ::winit::event::{MouseButton as WinitButton, MouseScrollDelta, TouchPhase as WinitPhase};
+use ::winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use ::winit::window::CursorIcon;
 use smallvec::SmallVec;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use winit::event::{MouseButton as WinitButton, MouseScrollDelta, TouchPhase as WinitPhase};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::CursorIcon;
 
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration =
     Duration::from_millis(if cfg!(target_os = "macos") { 500 } else { 400 });
@@ -318,8 +315,8 @@ impl Chrome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winit::dpi::PhysicalPosition;
-    use winit::keyboard::SmolStr;
+    use ::winit::dpi::PhysicalPosition;
+    use ::winit::keyboard::SmolStr;
 
     fn ch(s: &str) -> Key {
         Key::Character(SmolStr::new(s))

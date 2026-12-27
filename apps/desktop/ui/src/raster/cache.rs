@@ -142,34 +142,18 @@ pub enum Mask {
     Color(Arc<ColorMask>),
 }
 
+#[rustfmt::skip]
 impl Mask {
     /// The bytes the mask holds.
-    pub fn byte_size(&self) -> usize {
-        match self {
-            Self::Alpha(m) => m.data.len(),
-            Self::Color(m) => m.data.len(),
-        }
-    }
-
+    pub fn byte_size(&self) -> usize { match self { Self::Alpha(m) => m.data.len(), Self::Color(m) => m.data.len() } }
     /// The alpha mask, if this is one.
-    pub fn alpha(&self) -> Option<&Arc<AlphaMask>> {
-        if let Self::Alpha(m) = self { Some(m) } else { None }
-    }
-
+    pub fn alpha(&self) -> Option<&Arc<AlphaMask>> { if let Self::Alpha(m) = self { Some(m) } else { None } }
     /// The colour mask, if this is one.
-    pub fn color(&self) -> Option<&Arc<ColorMask>> {
-        if let Self::Color(m) = self { Some(m) } else { None }
-    }
-
+    pub fn color(&self) -> Option<&Arc<ColorMask>> { if let Self::Color(m) = self { Some(m) } else { None } }
     /// Consumes this mask and returns the alpha mask, if it is one.
-    pub fn into_alpha(self) -> Option<Arc<AlphaMask>> {
-        if let Self::Alpha(m) = self { Some(m) } else { None }
-    }
-
+    pub fn into_alpha(self) -> Option<Arc<AlphaMask>> { if let Self::Alpha(m) = self { Some(m) } else { None } }
     /// Consumes this mask and returns the colour mask, if it is one.
-    pub fn into_color(self) -> Option<Arc<ColorMask>> {
-        if let Self::Color(m) = self { Some(m) } else { None }
-    }
+    pub fn into_color(self) -> Option<Arc<ColorMask>> { if let Self::Color(m) = self { Some(m) } else { None } }
 }
 
 /// A value stored in a [`MaskCache`] whose pixel memory can be accounted against the byte budget.

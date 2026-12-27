@@ -3,27 +3,22 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{panel_col, sync_disabled_focus, tip};
+use super::{panel_col, sync_disabled_focus};
 use crate::api::{LabelImage, LabelImageStatus, LabelJob};
-use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::label::{EditTool, LabelImageFilter, filter_label_images, previous_labeled_frame};
 use crate::screens::loading_rows;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 use crate::viz::zoom_step;
 
 impl FoloApp {
-    fn label_shortcuts(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn label_shortcuts(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         const KEY: &str = "label-shortcuts";
         let open = self.menu_open == Some(KEY);
-        let button = self.kit(window, cx).sec(KEY, "Shortcuts", "icons/keyboard.svg", |this, _, cx| {
+        let button = self.kit(window, cx).sec(KEY, "Shortcuts", "icons/keyboard.svg", |this, _, _| {
             let show = this.menu_open != Some(KEY);
             this.close_menus();
             if show {
                 this.menu_open = Some(KEY);
             }
-            cx.notify();
         });
         button
             .when(open, |button| {
@@ -38,46 +33,48 @@ impl FoloApp {
                     .id("label-shortcuts-popup")
                     .occlude()
                     .items_start()
-                    .p(px(16.))
+                    .pad(16.)
                     .overlay_box(t, radius::MD)
                     .shadow(t.shadow_md())
-                    .child(group(
-                        "Review",
-                        &[
-                            ("Step without selection", "← / →"),
-                            ("Skip", "S"),
-                            ("Next unlabeled", "U"),
-                            ("Approve, save or next", "A"),
-                            ("Show boxes", "B"),
-                            ("Show labels", "L"),
-                            ("Zoom", "− / +"),
-                            ("Fit image", "0"),
-                        ],
-                    ))
-                    .child(group(
-                        "Edit",
-                        &[
-                            ("Select / draw", "D"),
-                            ("Set class", "1–9"),
-                            ("Duplicate", "Ctrl D"),
-                            ("Copy previous", "P"),
-                            ("Delete box", "Del"),
-                            ("Undo", "Ctrl Z"),
-                            ("Redo", "Ctrl Shift Z"),
-                            ("Save", "Ctrl S"),
-                        ],
-                    ))
-                    .child(group(
-                        "Focused canvas",
-                        &[
-                            ("Add box", "N"),
-                            ("Select previous / next", "[ / ]"),
-                            ("Clear selection", "Esc"),
-                            ("Move box", "Arrows"),
-                            ("Resize box", "Ctrl + arrows"),
-                            ("Step by 10 pixels", "Hold Shift"),
-                        ],
-                    ));
+                    .trio(
+                        group(
+                            "Review",
+                            &[
+                                ("Step without selection", "← / →"),
+                                ("Skip", "S"),
+                                ("Next unlabeled", "U"),
+                                ("Approve, save or next", "A"),
+                                ("Show boxes", "B"),
+                                ("Show labels", "L"),
+                                ("Zoom", "− / +"),
+                                ("Fit image", "0"),
+                            ],
+                        ),
+                        group(
+                            "Edit",
+                            &[
+                                ("Select / draw", "D"),
+                                ("Set class", "1–9"),
+                                ("Duplicate", "Ctrl D"),
+                                ("Copy previous", "P"),
+                                ("Delete box", "Del"),
+                                ("Undo", "Ctrl Z"),
+                                ("Redo", "Ctrl Shift Z"),
+                                ("Save", "Ctrl S"),
+                            ],
+                        ),
+                        group(
+                            "Focused canvas",
+                            &[
+                                ("Add box", "N"),
+                                ("Select previous / next", "[ / ]"),
+                                ("Clear selection", "Esc"),
+                                ("Move box", "Arrows"),
+                                ("Resize box", "Ctrl + arrows"),
+                                ("Step by 10 pixels", "Hold Shift"),
+                            ],
+                        ),
+                    );
                 button
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         if this.menu_open == Some(KEY) {
@@ -94,7 +91,7 @@ impl FoloApp {
                         ),
                     )
             })
-            .into_any_element()
+            .any()
     }
 
     pub(super) fn label_review_workspace(
@@ -103,8 +100,8 @@ impl FoloApp {
         job: &LabelJob,
         review_w: f32,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let jid: SharedString = job.id.clone().into();
         let images_load = self.label.images.get(jid.as_ref());
         let Some(all_images) = images_load.and_then(|l| l.ready()).cloned() else {
@@ -114,7 +111,7 @@ impl FoloApp {
                     .pri("label-imgs-retry", "Retry", "icons/refresh-cw.svg", move |this, _, cx| {
                         this.retry_label_job(&jid, cx)
                     })
-                    .into_any_element();
+                    .any();
                 return toned_empty_panel(
                     t,
                     "icons/circle-alert.svg",
@@ -124,9 +121,7 @@ impl FoloApp {
                     Some(retry),
                 );
             }
-            return panel(t)
-                .pair(panel_header(t, "Images"), loading_rows(t, "label-imgs", 5))
-                .into_any_element();
+            return panel(t).pair(panel_header(t, "Images"), loading_rows(t, "label-imgs", 5)).any();
         };
 
         if all_images.is_empty() {
@@ -135,7 +130,7 @@ impl FoloApp {
                     .pri("label-imgs-empty-add", "Add folder", "icons/folder-open.svg", move |this, w, cx| {
                         this.open_add_label_folder(&jid, w, cx)
                     })
-                    .into_any_element()
+                    .any()
             });
             return empty_panel(
                 t,
@@ -201,10 +196,10 @@ impl FoloApp {
                 .into_iter()
                 .cloned()
                 .collect();
-        let filter_bar = hstack(12.)
-            .justify_between()
-            .child(hstack(12.).grow().pair(status_seg, div().grow().max_w(px(220.)).child(class_menu)))
-            .child(self.label_shortcuts(t, window, cx));
+        let filter_bar = hstack(12.).justify_between().pair(
+            hstack(12.).grow().pair(status_seg, div().grow().max_w(px(220.)).child(class_menu)),
+            self.label_shortcuts(t, window, cx),
+        );
 
         let dirty_outside = (self.label.editor.is_dirty()
             && self.label.editor.job_id.as_deref() == Some(jid.as_ref()))
@@ -229,12 +224,11 @@ impl FoloApp {
             }
             let mut ui = self.kit(window, cx);
             let jr = jid.clone();
-            let reset = ui.plain("label-imgs-reset", "Clear filters", move |this, _, cx| {
+            let reset = ui.plain("label-imgs-reset", "Clear filters", move |this, _, _| {
                 this.label.img_filter = LabelImageFilter::All;
                 this.label.class_filter = None;
                 this.label.editor.pending_switch = None;
                 this.reconcile_selected_label_image(&jr);
-                cx.notify();
             });
             let jump_unlabeled = (pending_n + failed_n > 0).then(|| {
                 let ju = jid.clone();
@@ -247,7 +241,7 @@ impl FoloApp {
                     ("Jump to the next pending or failed image in sequence", Some("U")),
                     move |this, _, cx| this.request_jump_next_unlabeled(&ju, cx),
                 )
-                .into_any_element()
+                .any()
             });
             return vstack(12.)
                 .pair(
@@ -257,10 +251,10 @@ impl FoloApp {
                         "icons/list-filter.svg",
                         "No images match this filter",
                         "Switch status filter or clear the class filter to review other images.",
-                        Some(hstack(8.).child(reset).children(jump_unlabeled).into_any_element()),
+                        Some(hstack(8.).child(reset).children(jump_unlabeled).any()),
                     ),
                 )
-                .into_any_element();
+                .any();
         }
 
         let (cur_pos, active) = if let Some(dirty_im) = dirty_outside {
@@ -467,13 +461,12 @@ impl FoloApp {
                 step_ico(&mut ui, "label-prev", "icons/chevron-left.svg", "Previous image (←)", -1);
             let next_btn = step_ico(&mut ui, "label-next", "icons/chevron-right.svg", "Next image (→)", 1);
             let tool_seg = ui
-                .seg("label-edit-tool", &["Select", "Draw"], tool_idx, |this, idx, cx| {
+                .seg("label-edit-tool", &["Select", "Draw"], tool_idx, |this, idx, _| {
                     this.label.editor.cancel_draw();
                     this.label.editor.cancel_transform();
                     this.label.editor.tool = if idx == 1 { EditTool::Draw } else { EditTool::Select };
-                    cx.notify();
-                })
-                .tooltip(tip("Select boxes or drag on empty space to draw; Draw mode lets you drag overlapping boxes (D)", None));
+})
+                .tip("Select boxes or drag on empty space to draw; Draw mode lets you drag overlapping boxes (D)");
             let (j_unlab, j_skip) = (jid.clone(), jid.clone());
             let next_unlabeled_btn = ui.opt_tip(
                 "label-next-unlabeled",
@@ -493,12 +486,11 @@ impl FoloApp {
                 "label-toggle-boxes",
                 if show_boxes { "icons/eye.svg" } else { "icons/eye-off.svg" },
                 "Toggle boxes (B)",
-                |this, _, cx| {
+                |this, _, _| {
                     this.label.show_boxes = !this.label.show_boxes;
                     if !this.label.show_boxes {
                         this.label.editor.cancel_transform();
                     }
-                    cx.notify();
                 },
             );
             let [zoom_out, zoom_in] = [
@@ -506,9 +498,8 @@ impl FoloApp {
                 ("label-zoom-in", "icons/zoom-in.svg", "Zoom in (+)", 1.4),
             ]
             .map(|(k, ic, h, factor)| {
-                ui.ico(k, ic, h, move |this, _, cx| {
-                    (this.label.zoom, this.label.pan) = zoom_step(this.label.zoom, this.label.pan, factor);
-                    cx.notify();
+                ui.ico(k, ic, h, move |this, _, _| {
+                    (this.label.zoom, this.label.pan) = zoom_step(this.label.zoom, this.label.pan, factor)
                 })
             });
             let del_off = dup_dis.then(|| locked_busy_why("Select a box on the image or list to delete it"));
@@ -522,49 +513,42 @@ impl FoloApp {
                 move |this, _, cx| this.delete_selected_label_box(&j_del, &i_del, cx),
             );
             let (st_label, st_tone) = super::filmstrip::review_status(&active);
-            vstack(8.)
-                .pad_xy(12., 8.)
-                .rule_b(t)
-                .child(
-                    hstack(8.)
-                        .justify_between()
+            vstack(8.).pad_xy(12., 8.).rule_b(t).pair(
+                hstack(8.).justify_between().pair(
+                    hstack(6.)
+                        .grow()
+                        .child(prev_btn)
+                        .child(sm_tnum(t.text_secondary, counter).nw().flex_none())
+                        .child(next_btn)
                         .child(
-                            hstack(6.)
+                            div()
+                                .id("label-file")
                                 .grow()
-                                .child(prev_btn)
-                                .child(sm_tnum(t.text_secondary, counter).nw().flex_none())
-                                .child(next_btn)
-                                .child(
-                                    div()
-                                        .id("label-file")
-                                        .grow()
-                                        .max_w(px(264.))
-                                        .tooltip(tip(active.file.clone(), None))
-                                        .child(sm(t.text_primary, active.file.clone()).med().ellipsis()),
-                                )
-                                .child(unshrunk(badge(t, st_label, st_tone)))
-                                .children(dirty.then(|| unshrunk(badge(t, "Unsaved", Tone::Warning)))),
+                                .max_w(px(264.))
+                                .tip(active.file.clone())
+                                .child(sm(t.text_primary, active.file.clone()).med().ellipsis()),
                         )
-                        .child(
-                            hstack(6.)
-                                .flex_none()
-                                .child(next_unlabeled_btn)
-                                .children(skip_btn)
-                                .children(unreview_btn)
-                                .child(approve_btn),
-                        ),
-                )
-                .child(
-                    hstack(8.).justify_between().pair(
-                        hstack(12.)
-                            .flex_none()
-                            .child(tool_seg)
-                            .child(hstack(4.).pair(undo_btn, redo_btn))
-                            .child(hstack(4.).child(dup_box_btn).child(copy_prev_btn).child(del_box_btn))
-                            .child(hstack(4.).child(boxes_btn).child(zoom_out).child(zoom_in)),
-                        hstack(4.).flex_none().pair(discard_btn, save_btn),
-                    ),
-                )
+                        .child(unshrunk(badge(t, st_label, st_tone)))
+                        .children(dirty.then(|| unshrunk(badge(t, "Unsaved", Tone::Warning)))),
+                    hstack(6.)
+                        .flex_none()
+                        .child(next_unlabeled_btn)
+                        .children(skip_btn)
+                        .children(unreview_btn)
+                        .child(approve_btn),
+                ),
+                hstack(8.).justify_between().pair(
+                    hstack(12.)
+                        .flex_none()
+                        .trio(
+                            tool_seg,
+                            hstack(4.).pair(undo_btn, redo_btn),
+                            hstack(4.).child(dup_box_btn).child(copy_prev_btn).child(del_box_btn),
+                        )
+                        .child(hstack(4.).child(boxes_btn).child(zoom_out).child(zoom_in)),
+                    hstack(4.).flex_none().pair(discard_btn, save_btn),
+                ),
+            )
         };
 
         let notices = self.label_review_notices(
@@ -622,6 +606,6 @@ impl FoloApp {
             .child(review_header)
             .children(notices)
             .child(stage_area);
-        vstack(12.).pair(filter_bar, stage_panel).into_any_element()
+        vstack(12.).pair(filter_bar, stage_panel).any()
     }
 }

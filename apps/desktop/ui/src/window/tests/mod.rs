@@ -50,16 +50,34 @@ impl Win {
         Self { app, handle }
     }
 
-    fn open<E: IntoElement>(
-        w: f32,
-        h: f32,
-        scale: f32,
-        render: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static,
-    ) -> Self {
-        Self::open_on(fixed_app(size(px(w), px(h)), scale), render)
-    }
-    fn open_1x<E: IntoElement>(w: f32, h: f32, mut render: impl FnMut() -> E + 'static) -> Self {
-        Self::open(w, h, 1.0, move |_, _| render())
+    crate::impl_fns! {
+        fn open<E: IntoElement>(w: f32, h: f32, scale: f32, r: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static) -> Self => Self::open_on(fixed_app(size(px(w), px(h)), scale), r);
+        fn open_1x<E: IntoElement>(w: f32, h: f32, mut r: impl FnMut() -> E + 'static) -> Self => Self::open(w, h, 1.0, move |_, _| r());
+        fn open_on<E: IntoElement>(app: HeadlessApp, r: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static) -> Self => { let mut win = Self::mount(app, WindowOptions::default(), r); win.frame(); win };
+        pub(crate) fn frame(&mut self) -> &crate::Framebuffer => self.app.frame(self.handle);
+        pub(crate) fn scene(&mut self) -> &crate::Scene => self.app.scene(self.handle);
+        fn refresh_frame(&mut self) => { self.with(|w, _| w.refresh()); self.frame(); };
+        pub(crate) fn is_dirty(&self) -> bool => self.app.is_dirty(self.handle);
+        pub(crate) fn advance_ms(&mut self, ms: u64) => self.app.advance_clock(Duration::from_millis(ms));
+        pub(crate) fn with<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R => self.app.update(|cx| cx.update_window(self.handle, |_, w, cx| f(w, cx))).expect("window open");
+        pub(crate) fn input(&mut self, event: PlatformInput) => self.app.simulate_input(self.handle, event);
+        fn move_to(&mut self, x: f32, y: f32) => self.input(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), ..Default::default() }));
+        fn move_frame(&mut self, x: f32, y: f32) => { self.move_to(x, y); self.frame(); };
+        pub(crate) fn down(&mut self, x: f32, y: f32) => self.input(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(px(x), px(y)), click_count: 1, ..Default::default() }));
+        pub(crate) fn up(&mut self, x: f32, y: f32) => self.input(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(px(x), px(y)), click_count: 1, ..Default::default() }));
+        fn click(&mut self, x: f32, y: f32) => { self.down(x, y); self.up(x, y); };
+        pub(crate) fn wheel(&mut self, x: f32, y: f32, dy: f32) => self.input(PlatformInput::ScrollWheel(ScrollWheelEvent { position: point(px(x), px(y)), delta: ScrollDelta::Pixels(point(px(0.), px(dy))), modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved }));
+        fn key(&mut self, source: &str, key_char: Option<&str>) => { let mut keystroke = Keystroke::parse(source).unwrap(); keystroke.key_char = key_char.map(Into::into); self.input(PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held: false })); };
+        pub(crate) fn file_drop(&mut self, event: FileDropEvent) => self.input(PlatformInput::FileDrop(event));
+        fn set_hovered(&mut self, hovered: bool) => self.with(|w, cx| w.on_hover_status_change(hovered, cx));
+        fn frame_count(&mut self) -> u64 => self.with(|w, _| w.frame_times.frame);
+        fn frame_requested(&self) -> bool => self.app.platform().windows.borrow()[0].frame_requested.get();
+        fn clear_frame_requested(&self) => self.app.platform().windows.borrow()[0].frame_requested.set(false);
+        fn request_frame(&mut self, options: RequestFrameOptions) => self.with(|w, cx| w.on_request_frame(options, cx));
+        pub(crate) fn read<R>(&self, f: impl FnOnce(&Window) -> R) -> R => self.app.read(|cx| f(cx.windows[&self.handle.id].as_ref().expect("window open")));
+        pub(crate) fn layout_stats(&self) -> (u32, u32) => self.read(|w| { let t = &w.layout_engine.as_ref().expect("engine").tree; (t.answered_last, t.computed_last) });
+        fn has_quad(&mut self, c: Hsla) -> bool => self.quads(c).len() == 1;
+        fn no_quad(&mut self, c: Hsla) -> bool => self.quads(c).is_empty();
     }
     fn open_with<S: Clone + 'static, E: IntoElement>(
         w: f32,
@@ -72,106 +90,6 @@ impl Win {
         let s = state.clone();
         (Self::open_on(app, move |_, _| render(&s)), state)
     }
-    fn open_on<E: IntoElement>(
-        app: HeadlessApp,
-        render: impl FnMut(&mut Window, &mut Context<TestView>) -> E + 'static,
-    ) -> Self {
-        let mut win = Self::mount(app, WindowOptions::default(), render);
-        win.frame();
-        win
-    }
-    pub(crate) fn frame(&mut self) -> &crate::Framebuffer {
-        self.app.frame(self.handle)
-    }
-    pub(crate) fn scene(&mut self) -> &crate::Scene {
-        self.app.scene(self.handle)
-    }
-    fn refresh_frame(&mut self) {
-        self.with(|w, _| w.refresh());
-        self.frame();
-    }
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.app.is_dirty(self.handle)
-    }
-    pub(crate) fn advance_ms(&mut self, ms: u64) {
-        self.app.advance_clock(Duration::from_millis(ms));
-    }
-    pub(crate) fn with<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
-        self.app.update(|cx| cx.update_window(self.handle, |_, w, cx| f(w, cx))).expect("window open")
-    }
-    pub(crate) fn input(&mut self, event: PlatformInput) {
-        self.app.simulate_input(self.handle, event);
-    }
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.input(PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(x), px(y)),
-            ..Default::default()
-        }));
-    }
-    fn move_frame(&mut self, x: f32, y: f32) {
-        self.move_to(x, y);
-        self.frame();
-    }
-    pub(crate) fn down(&mut self, x: f32, y: f32) {
-        self.input(PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position: point(px(x), px(y)),
-            click_count: 1,
-            ..Default::default()
-        }));
-    }
-    pub(crate) fn up(&mut self, x: f32, y: f32) {
-        self.input(PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position: point(px(x), px(y)),
-            click_count: 1,
-            ..Default::default()
-        }));
-    }
-    fn click(&mut self, x: f32, y: f32) {
-        self.down(x, y);
-        self.up(x, y);
-    }
-    pub(crate) fn wheel(&mut self, x: f32, y: f32, dy: f32) {
-        self.input(PlatformInput::ScrollWheel(ScrollWheelEvent {
-            position: point(px(x), px(y)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
-            modifiers: Modifiers::default(),
-            touch_phase: TouchPhase::Moved,
-        }));
-    }
-    fn key(&mut self, source: &str, key_char: Option<&str>) {
-        let mut keystroke = Keystroke::parse(source).unwrap();
-        keystroke.key_char = key_char.map(Into::into);
-        self.input(PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held: false }));
-    }
-    pub(crate) fn file_drop(&mut self, event: FileDropEvent) {
-        self.input(PlatformInput::FileDrop(event));
-    }
-    fn set_hovered(&mut self, hovered: bool) {
-        self.with(|w, cx| w.on_hover_status_change(hovered, cx));
-    }
-    fn frame_count(&mut self) -> u64 {
-        self.with(|w, _| w.frame_times.frame)
-    }
-    fn frame_requested(&self) -> bool {
-        self.app.platform().windows.borrow()[0].frame_requested.get()
-    }
-    fn clear_frame_requested(&self) {
-        self.app.platform().windows.borrow()[0].frame_requested.set(false);
-    }
-    fn request_frame(&mut self, options: RequestFrameOptions) {
-        self.with(|w, cx| w.on_request_frame(options, cx));
-    }
-    pub(crate) fn read<R>(&self, f: impl FnOnce(&Window) -> R) -> R {
-        self.app.read(|cx| f(cx.windows[&self.handle.id].as_ref().expect("window open")))
-    }
-    pub(crate) fn layout_stats(&self) -> (u32, u32) {
-        self.read(|w| {
-            let t = &w.layout_engine.as_ref().expect("engine").tree;
-            (t.answered_last, t.computed_last)
-        })
-    }
     fn quads(&mut self, c: Hsla) -> Vec<Bounds<ScaledPixels>> {
         self.scene()
             .primitives
@@ -181,12 +99,6 @@ impl Win {
                 _ => None,
             })
             .collect()
-    }
-    fn has_quad(&mut self, c: Hsla) -> bool {
-        self.quads(c).len() == 1
-    }
-    fn no_quad(&mut self, c: Hsla) -> bool {
-        self.quads(c).is_empty()
     }
     #[track_caller]
     fn quad(&mut self, c: Hsla) -> Bounds<ScaledPixels> {

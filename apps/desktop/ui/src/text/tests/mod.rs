@@ -21,7 +21,7 @@ pub(super) fn dummy_font() -> Font {
     font("Dummy")
 }
 pub(super) fn run(len: usize, color: Hsla) -> TextRun {
-    TextRun { len, font: dummy_font(), color, background_color: None, underline: None, strikethrough: None }
+    TextRun::plain(len, dummy_font(), color)
 }
 pub(super) fn runs(lens: &[usize]) -> Vec<TextRun> {
     lens.iter().map(|&len| run(len, Hsla::default())).collect()

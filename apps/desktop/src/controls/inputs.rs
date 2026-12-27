@@ -1,18 +1,16 @@
 //! Interactive inputs and navigation controls: search, scrollbars, chart groups, sliders, tabs, and segmented pickers.
 
-use folo_ui::prelude::FluentBuilder;
+use crate::screens::kit::prelude::*;
 use folo_ui::{
-    AccessibleRole, AccessibleValue, AnyElement, Context, Div, Entity, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
+    AccessibleRole, AccessibleValue, Entity, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, canvas,
+    relative,
 };
 
 use super::select::{OnSelect, resolve_disabled};
 use super::{focus_tip, has_cmd_mods, tip};
-use crate::app::{Drag, FoloApp, act, focus_ring};
+use crate::app::{Drag, focus_ring};
 use crate::input::TextInput;
 use crate::theme::{radius, size as tsize, theme, ty};
-use crate::ui::*;
 
 /// Which shared chart cursor a chart group drives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,19 +37,19 @@ impl FoloApp {
         input: Entity<TextInput>,
         width: f32,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let fh = input.read(cx).focus_handle(cx);
         let ring = self.ring(&fh, window);
         let clear = (!input.read(cx).text().is_empty()).then(|| {
             let (to_clear, clear_key) = (input.clone(), format!("{key}-clear"));
             let el = div()
-                .id(SharedString::from(clear_key.clone()))
+                .id(clear_key.clone())
                 .size(px(20.))
                 .center()
                 .flex_none()
-                .rounded(px(radius::SM))
+                .rad(radius::SM)
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_hover))
                 .child(icon("icons/x.svg", 12., t.text_tertiary));
@@ -69,7 +67,7 @@ impl FoloApp {
                     cx.notify();
                 }),
             )
-            .into_any_element()
+            .any()
         });
         let focus_fh = fh.clone();
         div()
@@ -91,14 +89,16 @@ impl FoloApp {
                 cx.listener(move |_, _: &MouseDownEvent, w, cx| (w.focus(&focus_fh), cx.notify()).0),
             )
             .child_if(ring, || focus_ring(&t, radius::MD))
-            .child(icon("icons/search.svg", 14., t.text_tertiary))
-            .child(div().grow().text_size(px(ty::SM.size)).child(input))
+            .pair(
+                icon("icons/search.svg", 14., t.text_tertiary),
+                div().grow().text_size(px(ty::SM.size)).child(input),
+            )
             .child_some(clear, |c| c)
-            .into_any_element()
+            .any()
     }
 
     /// Draggable overlay scroll thumb (click on track jumps to pointer).
-    pub fn scrollbar(&self, handle: folo_ui::ScrollHandle, cx: &mut Context<Self>) -> AnyElement {
+    pub fn scrollbar(&self, handle: folo_ui::ScrollHandle, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let paint = handle.clone();
         let persistent = handle.ptr_eq(&self.dialog_scroll);
@@ -133,7 +133,7 @@ impl FoloApp {
                 canvas(|_, _, _| (), move |_, _, w, cx| paint_thumb(&t, &paint, hot, persistent, w, cx))
                     .size_full(),
             )
-            .into_any_element()
+            .any()
     }
 
     /// Edge fades plus overlay scroll thumb for a `relative` scroll container wrapper.
@@ -143,7 +143,7 @@ impl FoloApp {
         bg: Hsla,
         inset: f32,
         radius: f32,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> =
             scroll_edges(&handle, bg, inset, radius).map(IntoElement::into_any_element).collect();
@@ -167,17 +167,17 @@ impl FoloApp {
         end: f32,
         cursor: Cursor,
         content: Div,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let fh = self.fh(key.to_string(), cx);
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         content
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .track_focus(&fh)
-            .when(key == "run-charts" && window.accessibility_requested(), |d| {
-                let value = if fh.is_focused(window) {
+            .when(key == "run-charts" && w.accessibility_requested(), |d| {
+                let value = if fh.is_focused(w) {
                     self.run_chart_readout(step)
                 } else {
                     "Focus to inspect metrics".into()
@@ -227,7 +227,7 @@ impl FoloApp {
                 );
                 d.child(focus_ring(&t, radius::LG))
             })
-            .into_any_element()
+            .any()
     }
 
     /// Horizontal slider over `[min, max]` supporting click, drag, arrows (Shift ×10), Home, and End.
@@ -239,9 +239,9 @@ impl FoloApp {
         min: f32,
         max: f32,
         step: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> S {
         let t = theme(cx);
         let dragging = self.drag.as_ref().is_some_and(|d| d.id == key);
         let (min, max) = match self.slider_ranges.borrow().get(key) {
@@ -250,7 +250,7 @@ impl FoloApp {
         };
         self.slider_ranges.borrow_mut().insert(key, (min, max));
         let fh = self.fh(key, cx);
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         let span = max - min;
         let valid = span.is_finite() && span > 0.0 && value.is_finite();
         let f = if valid { ((value - min) / span).clamp(0.0, 1.0) } else { 0.0 };
@@ -258,7 +258,7 @@ impl FoloApp {
         div()
             .id(key)
             .track_focus(&fh)
-            .when(window.accessibility_requested() && valid, |d| {
+            .when(w.accessibility_requested() && valid, |d| {
                 d.when_some(super::accessibility::slider_name(key), |d, name| {
                     d.accessible(
                         name,
@@ -276,8 +276,8 @@ impl FoloApp {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    window.focus(&this.fh(key, cx));
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    w.focus(&this.fh(key, cx));
                     this.drag = Some(Drag { id: key });
                     let b = this.slider_bounds.borrow().get(key).copied();
                     if let Some(b) = b
@@ -305,7 +305,7 @@ impl FoloApp {
                 }
                 cx.stop_propagation();
             }))
-            .child(
+            .trio(
                 canvas(
                     move |b, _, _| {
                         store.borrow_mut().insert(key, b);
@@ -317,8 +317,6 @@ impl FoloApp {
                 .right(px(7.))
                 .top_0()
                 .bottom_0(),
-            )
-            .child(
                 div()
                     .absolute()
                     .left_0()
@@ -337,8 +335,6 @@ impl FoloApp {
                             .h_full()
                             .child(div().h_full().w(relative(f)).bg(fill_color)),
                     ),
-            )
-            .child(
                 div().absolute().left(px(7.)).right(px(7.)).top_0().bottom_0().child(
                     div()
                         .absolute()
@@ -360,19 +356,14 @@ impl FoloApp {
     }
 
     /// Accessibility sets an absolute value, even when the thumb already shows that value.
-    pub(crate) fn set_accessible_slider(
-        &mut self,
-        key: &str,
-        value: &AccessibleValue,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_accessible_slider(&mut self, key: &str, value: &AccessibleValue, cx: &mut Cx<'_>) {
         let range = self.slider_ranges.borrow().get(key).copied();
         if let (AccessibleValue::Range(x), Some((min, max))) = (value, range) {
             self.adjust_slider(key, (*x - min) / (max - min), cx);
         }
     }
 
-    fn adjust_slider(&mut self, key: &str, fraction: f32, cx: &mut Context<Self>) {
+    fn adjust_slider(&mut self, key: &str, fraction: f32, cx: &mut Cx<'_>) {
         self.set_slider(key, fraction.clamp(0., 1.), cx);
         if key == "play-iou" {
             self.on_play_iou_changed(cx);
@@ -380,7 +371,7 @@ impl FoloApp {
     }
 
     /// Map a slider fraction in `0..=1` to its quantized state value.
-    pub fn set_slider(&mut self, key: &str, frac: f32, cx: &mut Context<Self>) {
+    pub fn set_slider(&mut self, key: &str, frac: f32, cx: &mut Cx<'_>) {
         let q = |v: f32, step: f32| (v / step).round() * step;
         let range = self.slider_ranges.borrow().get(key).copied();
         let at = |lo: f32, hi: f32| {
@@ -454,7 +445,7 @@ impl FoloApp {
         tabs: Vec<Tab>,
         selected: usize,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
         on_select: OnSelect,
     ) -> Div {
         let (t, n) = (theme(cx), tabs.len().max(1));
@@ -465,7 +456,7 @@ impl FoloApp {
                 let (on, id) = (i == selected, format!("{key}-{i}"));
                 let (keys, f, tab_key) = (on_select.clone(), on_select.clone(), key.to_string());
                 let el = div()
-                    .id(SharedString::from(id.clone()))
+                    .id(id.clone())
                     .h(px(tsize::CONTROL_LG))
                     .row()
                     .border_b_2()
@@ -473,23 +464,21 @@ impl FoloApp {
                     .cursor_pointer()
                     .child(
                         div()
-                            .id(SharedString::from(format!("{id}-in")))
+                            .id(format!("{id}-in"))
                             .h(px(26.))
                             .px(px(6.))
                             .row()
                             .gap(px(6.))
-                            .rounded(px(radius::SM))
+                            .rad(radius::SM)
                             .hover(|s| s.bg(t.bg_hover))
                             .active(|s| s.bg(t.bg_active))
                             .child(
                                 text(ty::BASE, if on { t.text_primary } else { t.text_secondary })
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .whitespace_nowrap()
+                                    .med()
+                                    .nw()
                                     .child(tab.label),
                             )
-                            .children(tab.meta.map(|m| {
-                                text(ty::BASE, t.text_tertiary).tnum().whitespace_nowrap().child(m)
-                            })),
+                            .children(tab.meta.map(|m| text(ty::BASE, t.text_tertiary).tnum().nw().child(m))),
                     )
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                         if has_cmd_mods(ev) {
@@ -517,7 +506,7 @@ impl FoloApp {
                     cx,
                     act(move |this, w, cx| (f(this, i, w, cx), cx.notify()).0),
                 )
-                .into_any_element()
+                .any()
             })
             .collect();
         div().flex_gap(12.).children(items)
@@ -532,15 +521,15 @@ impl FoloApp {
         fill: bool,
         disabled: &[Option<SharedString>],
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
         on_select: OnSelect,
-    ) -> Stateful<Div> {
+    ) -> S {
         let t = theme(cx);
         let fh = self.fh(key.to_string(), cx);
         let (ring, n, keys) = (self.ring(&fh, window), options.len(), on_select.clone());
         let (off, usable) = resolve_disabled(n, disabled);
         div()
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .track_focus(&fh)
             .when(window.accessibility_requested(), |d| {
                 d.when_some(
@@ -550,7 +539,7 @@ impl FoloApp {
             })
             .relative()
             .h(px(tsize::CONTROL_MD))
-            .p(px(2.))
+            .pad(2.)
             .row()
             .map(|d| if fill { d.w_full() } else { d.flex_none() })
             .gap(px(2.))
@@ -602,13 +591,13 @@ impl FoloApp {
                     t.text_secondary
                 };
                 div()
-                    .id(SharedString::from(format!("{key}-{i}")))
+                    .id(format!("{key}-{i}"))
                     .when_some(why, |d, w| d.tooltip(tip(w, None)))
                     .h_full()
                     .px(px(10.))
                     .when(fill, |d| d.flex_1())
                     .center()
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .border_1()
                     .border_color(folo_ui::transparent_black())
                     .when(on, |d| {
@@ -632,15 +621,11 @@ impl FoloApp {
                             .items_baseline()
                             .gap(px(6.))
                             .child(
-                                text(ty::SM, ink)
-                                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                                    .whitespace_nowrap()
-                                    .tnum()
-                                    .child(name.to_string()),
+                                text(ty::SM, ink).when(on, |d| d.med()).nw().tnum().child(name.to_string()),
                             )
-                            .children(count.map(|c| {
-                                text(ty::SM, t.text_tertiary).tnum().whitespace_nowrap().child(c.to_string())
-                            })),
+                            .children(
+                                count.map(|c| text(ty::SM, t.text_tertiary).tnum().nw().child(c.to_string())),
+                            ),
                     )
             }))
     }

@@ -1,5 +1,6 @@
 //! Connection-scoped RL Lab controls. A late poll can never overwrite a cancellation or new result.
 
+use crate::app::Cx;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -23,13 +24,14 @@ enum Pending {
     Cancel,
 }
 
+crate::struct_defaults! {
 pub(crate) struct Lab {
-    pub environment: WorldRlEnvironment,
+    pub environment: WorldRlEnvironment = WorldRlEnvironment::Arena,
     pub seed: Option<Entity<TextInput>>,
     seed_listener: Option<Subscription>,
-    pub budget: usize,
+    pub budget: usize = 1,
     pub current: Option<Arc<WorldRlExperiment>>,
-    pub example: bool,
+    pub example: bool = true,
     pub frames: Vec<Arc<RenderImage>>,
     pub distinct_actions: usize,
     pub index: usize,
@@ -41,27 +43,6 @@ pub(crate) struct Lab {
     // Retain the recovery ID across outages. A read can resume an admitted run without a second POST.
     recovery: Option<(String, WorldRlConfig)>,
 }
-
-impl Default for Lab {
-    fn default() -> Self {
-        Self {
-            environment: WorldRlEnvironment::Arena,
-            seed: None,
-            seed_listener: None,
-            budget: 1,
-            current: None,
-            example: true,
-            frames: Vec::new(),
-            distinct_actions: 0,
-            index: 0,
-            playing: false,
-            metric: 0,
-            error: None,
-            sequence: 0,
-            pending: None,
-            recovery: None,
-        }
-    }
 }
 
 impl Lab {
@@ -210,7 +191,7 @@ impl Snapshot {
 }
 
 impl FoloApp {
-    pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.label_route_has_renderable_dirty_draft() {
             self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::RlLab);
             return cx.notify();
@@ -223,7 +204,7 @@ impl FoloApp {
         self.store.features.iter().any(|f| f == FEATURE_WORLD_RL)
     }
 
-    pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Cx<'_>) {
         if self.world.rl.seed.is_none() {
             let input = text_input("Seed", "42", cx);
             self.world.rl.seed_listener =
@@ -240,7 +221,7 @@ impl FoloApp {
         }
     }
 
-    pub(crate) fn rl_start(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rl_start(&mut self, cx: &mut Cx<'_>) {
         if !self.rl_available() || self.hold_loading || self.world.rl.busy() {
             return;
         }
@@ -259,7 +240,7 @@ impl FoloApp {
         self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config, &id), cx);
     }
 
-    pub(crate) fn rl_cancel(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rl_cancel(&mut self, cx: &mut Cx<'_>) {
         if !self.rl_available() || self.hold_loading || !self.world.rl.running() || self.world.rl.stopping() {
             return;
         }
@@ -267,7 +248,7 @@ impl FoloApp {
         self.rl_request(Pending::Cancel, move |api| api.cancel_world_rl(&id), cx);
     }
 
-    pub(crate) fn rl_poll(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rl_poll(&mut self, cx: &mut Cx<'_>) {
         if !self.rl_available()
             || self.hold_loading
             || !(self.world.rl.running() || self.world.rl.recovering())
@@ -284,7 +265,7 @@ impl FoloApp {
         &mut self,
         kind: Pending,
         request: impl FnOnce(&dyn Backend) -> ApiResult<WorldRlExperiment> + Send + 'static,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let epoch = self.world.epoch;
         let lab = &mut self.world.rl;
@@ -339,7 +320,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn rl_tick(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+    pub(super) fn rl_tick(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool {
         if self.route != Route::World || self.world.tab != WorldTab::Rl {
             self.world.rl.playing = false;
             return false;
@@ -362,7 +343,7 @@ impl FoloApp {
         false
     }
 
-    pub(crate) fn rl_export(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rl_export(&mut self, cx: &mut Cx<'_>) {
         let Some(run) = self.world.rl.current.as_ref().filter(|r| r.report.is_some()) else { return };
         let filename = format!("folo-rl-{}-{}.json", run.config.environment.as_str(), run.config.seed);
         let built =

@@ -3,13 +3,9 @@
 use crate::screens::kit::prelude::*;
 
 use super::{dialog_body, dialog_ok_footer, dialog_para, field_label};
-use crate::app::{FoloApp, act};
-use crate::controls::Btn;
-use crate::theme::theme;
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn register_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn register_dialog(&mut self, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let form = self.register.as_ref().unwrap();
         let fields = form.fields(cx);
@@ -66,26 +62,22 @@ impl FoloApp {
                 sm(t.text_tertiary, "Leave blank to use the folder name.")
             };
             body = body
-                .child(
-                    vstack(6.)
-                        .child(field_label(&t, "Server path"))
-                        .child(hstack(8.).w_full().pair(path_box, browse))
-                        .child(if let Some(err) = path_error.filter(|_| !fields.path.is_empty()) {
+                .trio(
+                    vstack(6.).trio(
+                        field_label(&t, "Server path"),
+                        hstack(8.).w_full().pair(path_box, browse),
+                        if let Some(err) = path_error.filter(|_| !fields.path.is_empty()) {
                             sm(t.danger_text, err)
                         } else {
                             sm_wrap(
                                 t.text_secondary,
                                 "Paste a path on the server. Browse selects a folder on this computer.",
                             )
-                        }),
+                        },
+                    ),
+                    vstack(6.).trio(field_label(&t, "Dataset name (optional)"), name_box, name_note),
+                    vstack(6.).pair(field_label(&t, "Format"), hstack(8.).child(formats)),
                 )
-                .child(
-                    vstack(6.)
-                        .child(field_label(&t, "Dataset name (optional)"))
-                        .child(name_box)
-                        .child(name_note),
-                )
-                .child(vstack(6.).pair(field_label(&t, "Format"), hstack(8.).child(formats)))
                 .child_some(error, |e| error_note(&t, e.message, e.hint));
         }
         let cancel = self.button(

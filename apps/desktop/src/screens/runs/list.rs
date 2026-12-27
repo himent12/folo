@@ -5,15 +5,12 @@ use std::rc::Rc;
 use crate::screens::kit::prelude::*;
 use folo_ui::{AvailableSpace, Focusable, canvas, size};
 
-use super::{duration_of, fit_prefix, fixed_cols_width, hover_bg, nbsp_count, right_tnum, tnum_sm};
+use super::{duration_of, hover_bg, tnum_sm};
 use crate::api::{Arch, Head, Label, Run, RunStatus, time};
-use crate::app::{FoloApp, Route, RunFilter};
+use crate::app::RunFilter;
 use crate::arch::{ArchFamily, ModelArch};
-use crate::controls::{Btn, focus_tip, tip};
-use crate::screens::kit::RowKeys;
+use crate::controls::{focus_tip, tip};
 use crate::screens::{FirstStep, loading_rows, page_header, th};
-use crate::theme::{Theme, theme, ty};
-use crate::ui::*;
 
 /// Filters `runs` by status, optional architecture family, optional scale, and case-insensitive
 /// substring query across run name, id, dataset name, canonical architecture, and status label.
@@ -71,7 +68,7 @@ struct CellLayout {
 }
 
 impl FoloApp {
-    pub fn runs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn runs(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let runs = self.store.runs.ready().map(Vec::as_slice).unwrap_or_default();
         let total = runs.len();
@@ -111,18 +108,18 @@ impl FoloApp {
                     ui.sec("runs-retry-ds", "Retry datasets", "icons/refresh-cw.svg", |this, _, cx| {
                         this.retry_datasets(cx)
                     })
-                    .tooltip(tip(format!("Datasets didn't load: {}", err.message), None))
-                    .into_any_element(),
+                    .tip(format!("Datasets didn't load: {}", err.message))
+                    .any(),
                 );
             } else if let Some(fh) = retry_ds_stop {
-                header_actions.push(div().track_focus(&fh).into_any_element());
+                header_actions.push(div().track_focus(&fh).any());
             }
             let cmp_btn = if total >= 2 && runs_ok {
                 let lbl = if pinned_n >= 2 { format!("Compare ({pinned_n})") } else { "Compare runs".into() };
                 ui.sec("runs-compare", lbl, "icons/git-compare-arrows.svg", |this, w, cx| {
                     this.open_run_compare(None, w, cx)
                 })
-                .tooltip(tip("Overlay loss & mAP curves and diff hyperparameters of 2–4 runs", None))
+                .tip("Overlay loss & mAP curves and diff hyperparameters of 2–4 runs")
             } else {
                 ui.dis(
                     "runs-compare",
@@ -138,7 +135,7 @@ impl FoloApp {
                     .pri("runs-new", "New run", "icons/plus.svg", FoloApp::start_new_run)
                     .tooltip(tip("Start training", Some("Ctrl N"))),
             };
-            header_actions.extend([cmp_btn.into_any_element(), new_btn.into_any_element()]);
+            header_actions.extend([cmp_btn.any(), new_btn.any()]);
         }
         let header = page_header(&t, "Runs", subtitle, header_actions);
         if let Some(e) = self.store.runs.error().cloned() {
@@ -171,11 +168,10 @@ impl FoloApp {
                 } else {
                     ("Pin to compare", Btn::Secondary)
                 };
-                ui.btn("runs-select-cmp", lbl, kind, "icons/pin.svg", |this, _, cx| {
-                    this.run_compare.select_mode = !this.run_compare.select_mode;
-                    cx.notify();
+                ui.btn("runs-select-cmp", lbl, kind, "icons/pin.svg", |this, _, _| {
+                    this.run_compare.select_mode = !this.run_compare.select_mode
                 })
-                .tooltip(tip("Pin 2–4 runs from the table to compare side by side", None))
+                .tip("Pin 2–4 runs from the table to compare side by side")
             });
             (seg, fam_seg, arch_seg, select_toggle)
         };
@@ -209,9 +205,11 @@ impl FoloApp {
             .pair(th(&t, "Run").grow_from(RUN_NAME_MIN), th(&t, "Architecture").w_fix(96.))
             .child_if(c.dataset, || th(&t, "Dataset").w_fix(120.))
             .child_if(c.setup, || th(&t, "Image size · batch").w_fix(120.))
-            .child(th(&t, "Status").w_fix(96.))
-            .child(th(&t, "Progress").w_fix(120.))
-            .child(sort_th("best", "Best mAP50-95", 96., cx))
+            .trio(
+                th(&t, "Status").w_fix(96.),
+                th(&t, "Progress").w_fix(120.),
+                sort_th("best", "Best mAP50-95", 96., cx),
+            )
             .child_if(c.trend, || th(&t, "Trend").w_fix(TREND_W))
             .child_if(c.duration, || sort_th("duration", "Duration", 80., cx))
             .child_if(c.created, || sort_th("created", "Created", 80., cx));
@@ -240,7 +238,7 @@ impl FoloApp {
                 let row = hover_bg(
                     &t,
                     hstack(16.)
-                        .id(SharedString::from(key.clone()))
+                        .id(key.clone())
                         .child_some(focus_text, |s| focus_tip(&t, s, ROW_HEIGHT))
                         .px(px(16.))
                         .h(px(ROW_HEIGHT))
@@ -266,10 +264,8 @@ impl FoloApp {
                             if clip.size.width <= px(0.) || clip.size.height <= px(0.) {
                                 return None;
                             }
-                            let mut cells = build((), window, cx)?
-                                .w(bounds.size.width)
-                                .h(px(ROW_HEIGHT - 1.))
-                                .into_any_element();
+                            let mut cells =
+                                build((), window, cx)?.w(bounds.size.width).h(px(ROW_HEIGHT - 1.)).any();
                             let space = size(
                                 AvailableSpace::Definite(bounds.size.width),
                                 AvailableSpace::Definite(bounds.size.height),
@@ -299,7 +295,7 @@ impl FoloApp {
                             this.navigate(Route::Run(id.to_string()), w, cx);
                         }
                     })
-                    .into_any_element()
+                    .any()
             })
             .collect();
 
@@ -329,7 +325,6 @@ impl FoloApp {
                     this.run_arch_filter = None;
                     this.run_search.update(cx, |i, cx| i.set_text("", cx));
                     w.focus(&this.run_search.read(cx).focus_handle(cx));
-                    cx.notify();
                 })
             });
             let empty_retry = (!self.store.runs.is_loading() && total == 0 && ds_err.is_some()).then(|| {
@@ -354,10 +349,9 @@ impl FoloApp {
                         "Click at least 2 runs below to compare them",
                     )
                 };
-                let clear_btn = ui.plain("runs-sel-clear", "Clear", |this, _, cx| {
+                let clear_btn = ui.plain("runs-sel-clear", "Clear", |this, _, _| {
                     this.run_compare.ids.clear();
                     this.run_compare.pinned_run = None;
-                    cx.notify();
                 });
                 panel(&t).bg(t.bg_raised).pad_xy(14., 8.).wrap_between(8.).pair(
                     sm(
@@ -403,12 +397,11 @@ impl FoloApp {
         });
         let narrowed =
             shown_line(visible_count, total).map(|line| sm_tnum(t.text_tertiary, line).px(px(16.)));
-        let toolbar = hwrap(12.)
-            .child(seg)
-            .child(fam_seg)
-            .child(arch_seg)
-            .child(div().grow_from(8.))
-            .child(hstack(12.).flex_none().children(select_toggle).child(search));
+        let toolbar = hwrap(12.).child(seg).child(fam_seg).trio(
+            arch_seg,
+            div().grow_from(8.),
+            hstack(12.).flex_none().children(select_toggle).child(search),
+        );
         let body = vstack(12.).child(toolbar).children(select_bar).child(table).children(narrowed);
         self.page_frame(&t, header, body, cx)
     }
@@ -425,8 +418,8 @@ impl FoloApp {
             RunStatus::Queued => sm(t.text_tertiary, if stale { "Queued".into() } else { waiting_text(r) })
                 .nw()
                 .ellipsis()
-                .into_any_element(),
-            _ => run_progress_cell(t, r, stale, 56.).into_any_element(),
+                .any(),
+            _ => run_progress_cell(t, r, stale, 56.).any(),
         };
         let trend = c.trend.then(|| {
             let vals = self
@@ -440,11 +433,11 @@ impl FoloApp {
             .as_ref()
             .map_or(sm(t.text_tertiary, "–"), |b| sm_tnum(t.text_primary, f3(b.map50_95)).med());
 
-        row.child(
+        row.pair(
             hstack(8.)
-                .id(SharedString::from(format!("rn-{}", r.id)))
+                .id(format!("rn-{}", r.id))
                 .grow_from(RUN_NAME_MIN)
-                .when(may_overflow(&r.name, ty::SM.size, name_w), |d| d.tooltip(tip(r.name.clone(), None)))
+                .when(may_overflow(&r.name, ty::SM.size, name_w), |d| d.tip(r.name.clone()))
                 .child_if(select_mode, || {
                     div()
                         .size(px(16.))
@@ -458,8 +451,6 @@ impl FoloApp {
                         .child_if(is_pinned, || icon("icons/check.svg", 11., t.accent_on))
                 })
                 .child(sm(t.text_primary, r.name.clone()).med().grow().ellipsis()),
-        )
-        .child(
             hstack(4.)
                 .w_fix(96.)
                 .child(
@@ -471,21 +462,21 @@ impl FoloApp {
         )
         .child_if(c.dataset, || sm(t.text_secondary, self.store.run_dataset_name(r)).w_fix(120.).ellipsis())
         .child_if(c.setup, || {
-            tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch))
-                .w_fix(120.)
-                .whitespace_nowrap()
+            tnum_sm(t.text_secondary, format!("{} px · {}", r.config.imgsz, r.config.batch)).w_fix(120.).nw()
         })
-        .child(fixed_cell(96., status_dot(t, r, &format!("row-{}", r.id), stale)))
-        .child(fixed_cell(120., progress_cell))
-        .child(right_cell(96., best))
+        .trio(
+            fixed_cell(96., status_dot(t, r, &format!("row-{}", r.id), stale)),
+            fixed_cell(120., progress_cell),
+            right_cell(96., best),
+        )
         .children(trend.map(|el| fixed_cell(TREND_W, el)))
         .child_if(c.duration, || right_tnum(t.text_secondary, 80., dur))
         .when(c.created, |d| {
             d.child(
                 right_tnum(t.text_tertiary, 80., created)
-                    .id(SharedString::from(format!("rc-{}", r.id)))
-                    .when_some(created_at, |d, ts| d.tooltip(tip(time::local_datetime(ts), None)))
-                    .whitespace_nowrap(),
+                    .id(format!("rc-{}", r.id))
+                    .when_some(created_at, |d, ts| d.tip(time::local_datetime(ts)))
+                    .nw(),
             )
         })
     }
@@ -592,43 +583,21 @@ const RUN_NAME_MIN: f32 = 140.;
 const RUN_SLACK: f32 = 32. + 2. + 8.;
 const TREND_W: f32 = 96.;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RunCols {
-    pub trend: bool,
-    pub created: bool,
-    pub dataset: bool,
-    pub duration: bool,
-    pub setup: bool,
-}
-
-impl RunCols {
-    const BASE: [f32; 4] = [96., 96., 120., 96.];
-    const WIDTHS: [f32; 5] = [TREND_W, 80., 120., 80., 120.];
-
-    pub fn fit(content: f32) -> Self {
-        let n = fit_prefix(content, &Self::BASE, &Self::WIDTHS, RUN_NAME_MIN + RUN_SLACK);
-        Self { trend: n >= 1, created: n >= 2, dataset: n >= 3, duration: n >= 4, setup: n >= 5 }
-    }
-
-    fn fixed(&self) -> f32 {
-        let opt = [
-            (self.trend, TREND_W),
-            (self.created, 80.),
-            (self.dataset, 120.),
-            (self.duration, 80.),
-            (self.setup, 120.),
-        ];
-        fixed_cols_width(&Self::BASE, &opt)
+crate::screens::kit::cols_spec! {
+    pub(crate) struct RunCols {
+        base: [96., 96., 120., 96.],
+        min: RUN_NAME_MIN + RUN_SLACK,
+        optional: [trend: TREND_W, created: 80., dataset: 120., duration: 80., setup: 120.],
     }
 }
 
-fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool) -> AnyElement {
+fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool) -> El {
     const H: f32 = 20.;
     const INSET: f32 = 3.;
     let values: Vec<f32> = values.into_iter().filter(|v| v.is_finite()).collect();
     let n = values.len();
     if n < 2 {
-        return div().h(px(H)).into_any_element();
+        return div().h(px(H)).any();
     }
     let hi = values.iter().copied().fold(0.1f32, f32::max);
     let span = (epochs.max(n as u32) - 1).max(1) as f32;
@@ -655,7 +624,7 @@ fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool)
                 .rounded_full()
                 .bg(t.accent_fill())
         })
-        .into_any_element()
+        .any()
 }
 
 #[cfg(test)]

@@ -7,12 +7,8 @@
 
 use std::any::Any;
 
-use crate::{
-    Action, AnyDrag, App, Bounds, DispatchEventResult, DispatchPhase, ExternalPaths, FileDropEvent,
-    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, ScrollWheelEvent, Window, WindowControlArea,
-    window::{AnyMouseListener, DispatchNodeId, MouseDownEntry, MouseMoveEntry},
-};
+use crate::window::{AnyMouseListener, DispatchNodeId, MouseDownEntry, MouseMoveEntry};
+use crate::*;
 
 fn walk_path(
     path: &[DispatchNodeId],

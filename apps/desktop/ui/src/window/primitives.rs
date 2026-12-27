@@ -7,15 +7,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::{
-    AlphaMask, App, Background, BorderStyle, Bounds, BoxShadow, BuiltPath, ColorMask, ColorSprite, Corners,
-    Edges, FontId, GlyphId, GlyphPainter, Hsla, Image, MonoSprite, Pixels, Point, RenderGlyphParams,
-    RenderImage, RenderSvgParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, ShapedLine,
-    SharedString, Size, SpriteKind, StrikethroughStyle, StylePaint, TextAlign, Underline, UnderlineStyle,
-    Window, WrappedLine,
-    raster::{GlyphMask, Mask},
-    size, svg_sprite_bounds, transparent_black,
-};
+use crate::raster::{GlyphMask, Mask};
+use crate::*;
 
 /// A quad to paint: bounds, corner radii, background, borders.
 #[derive(Clone, Debug)]
@@ -349,62 +342,23 @@ impl Window {
     }
 }
 
+#[rustfmt::skip]
 impl GlyphPainter for Window {
-    fn paint_glyph(
-        &mut self,
-        origin: Point<Pixels>,
-        font_id: FontId,
-        glyph_id: GlyphId,
-        font_size: Pixels,
-        color: Hsla,
-    ) -> Result<()> {
-        Window::paint_glyph(self, origin, font_id, glyph_id, font_size, color)
-    }
-
-    fn paint_emoji(
-        &mut self,
-        origin: Point<Pixels>,
-        font_id: FontId,
-        glyph_id: GlyphId,
-        font_size: Pixels,
-    ) -> Result<()> {
-        Window::paint_emoji(self, origin, font_id, glyph_id, font_size)
-    }
-
-    fn paint_underline(&mut self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) {
-        Window::paint_underline(self, origin, width, style)
-    }
-
-    fn paint_strikethrough(&mut self, origin: Point<Pixels>, width: Pixels, style: &StrikethroughStyle) {
-        Window::paint_strikethrough(self, origin, width, style)
-    }
-
-    fn paint_background(&mut self, bounds: Bounds<Pixels>, color: Hsla) {
-        self.paint_quad(fill(bounds, color))
-    }
+    fn paint_glyph(&mut self, o: Point<Pixels>, f: FontId, g: GlyphId, sz: Pixels, c: Hsla) -> Result<()> { Window::paint_glyph(self, o, f, g, sz, c) }
+    fn paint_emoji(&mut self, o: Point<Pixels>, f: FontId, g: GlyphId, sz: Pixels) -> Result<()> { Window::paint_emoji(self, o, f, g, sz) }
+    fn paint_underline(&mut self, o: Point<Pixels>, w: Pixels, s: &UnderlineStyle) { Window::paint_underline(self, o, w, s) }
+    fn paint_strikethrough(&mut self, o: Point<Pixels>, w: Pixels, s: &StrikethroughStyle) { Window::paint_strikethrough(self, o, w, s) }
+    fn paint_background(&mut self, b: Bounds<Pixels>, c: Hsla) { self.paint_quad(fill(b, c)) }
 }
 
 impl ShapedLine {
     /// Paints the line with its top-left at `origin` (GPUI's `ShapedLine::paint`).
-    pub fn paint(
-        &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<()> {
-        self.paint_with(origin, line_height, cx.text_system(), window.content_mask().bounds, window)
+    pub fn paint(&self, o: Point<Pixels>, lh: Pixels, w: &mut Window, cx: &mut App) -> Result<()> {
+        self.paint_with(o, lh, cx.text_system(), w.content_mask().bounds, w)
     }
-
     /// Paints the line's run backgrounds (GPUI's `ShapedLine::paint_background`).
-    pub fn paint_background(
-        &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<()> {
-        self.paint_background_with(origin, line_height, cx.text_system(), window)
+    pub fn paint_background(&self, o: Point<Pixels>, lh: Pixels, w: &mut Window, cx: &mut App) -> Result<()> {
+        self.paint_background_with(o, lh, cx.text_system(), w)
     }
 }
 
@@ -412,34 +366,25 @@ impl WrappedLine {
     /// Paints the wrapped line, each visual line aligned within `bounds` (GPUI's `WrappedLine::paint`).
     pub fn paint(
         &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        align: TextAlign,
-        bounds: Option<Bounds<Pixels>>,
-        window: &mut Window,
+        o: Point<Pixels>,
+        lh: Pixels,
+        a: TextAlign,
+        b: Option<Bounds<Pixels>>,
+        w: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-        self.paint_with(
-            origin,
-            line_height,
-            align,
-            bounds,
-            cx.text_system(),
-            window.content_mask().bounds,
-            window,
-        )
+        self.paint_with(o, lh, a, b, cx.text_system(), w.content_mask().bounds, w)
     }
-
     /// Paints the run backgrounds of the wrapped line (GPUI's `WrappedLine::paint_background`).
     pub fn paint_background(
         &self,
-        origin: Point<Pixels>,
-        line_height: Pixels,
-        align: TextAlign,
-        bounds: Option<Bounds<Pixels>>,
-        window: &mut Window,
+        o: Point<Pixels>,
+        lh: Pixels,
+        a: TextAlign,
+        b: Option<Bounds<Pixels>>,
+        w: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-        self.paint_background_with(origin, line_height, align, bounds, cx.text_system(), window)
+        self.paint_background_with(o, lh, a, b, cx.text_system(), w)
     }
 }

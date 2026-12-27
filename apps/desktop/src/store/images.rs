@@ -111,37 +111,24 @@ impl<T> LoadQueue<T> {
     }
 }
 
+crate::struct_defaults! {
 /// Decoded images evicted oldest-first past count (`BUDGET`) and byte (`BYTE_BUDGET`) caps.
 pub struct ImageCache {
     pub slots: HashMap<ImgKey, ImgSlot>,
     order: VecDeque<ImgKey>,
     bytes: usize,
-    byte_budget: usize,
+    byte_budget: usize = Self::BYTE_BUDGET,
     failures: HashMap<ImgKey, Failure>,
     next_token: u64,
     loading: HashMap<ImgKey, u64>,
     next_attempt: u64,
+}
 }
 
 #[derive(Clone, Copy, Default)]
 struct Failure {
     count: u32,
     token: u64,
-}
-
-impl Default for ImageCache {
-    fn default() -> Self {
-        Self {
-            slots: Default::default(),
-            order: Default::default(),
-            bytes: 0,
-            byte_budget: Self::BYTE_BUDGET,
-            failures: Default::default(),
-            next_token: 0,
-            loading: Default::default(),
-            next_attempt: 0,
-        }
-    }
 }
 
 fn image_bytes(img: &RenderImage) -> usize {

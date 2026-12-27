@@ -3,11 +3,9 @@
 use crate::screens::kit::prelude::*;
 
 use crate::api::{LabelImage, LabelImageStatus, LabelSource};
-use crate::app::FoloApp;
-use crate::controls::{focus_tip, tip};
+use crate::controls::focus_tip;
 use crate::store::ImgKind;
-use crate::theme::{Theme, alpha, radius};
-use crate::ui::{ChildExt, LayoutExt, Tone, icon};
+use crate::theme::alpha;
 use crate::viz::{DrawBox, Fit};
 
 /// Shared by the active frame header and the thumbnail's keyboard and pointer descriptions.
@@ -22,16 +20,16 @@ pub(super) fn review_status(active: &LabelImage) -> (&'static str, Tone) {
     }
 }
 
-fn review_mark(t: &Theme, im: &LabelImage, tone: Tone) -> AnyElement {
+fn review_mark(t: &Theme, im: &LabelImage, tone: Tone) -> El {
     let (_, ink, _) = tone.colors(t);
     let mark = match (im.status, im.reviewed) {
-        (LabelImageStatus::Labeled, true) => icon("icons/status-check.svg", 9., ink).into_any_element(),
+        (LabelImageStatus::Labeled, true) => icon("icons/status-check.svg", 9., ink).any(),
         (LabelImageStatus::Labeled, false) => {
-            div().size(px(8.)).rounded_full().border_2().border_color(ink).into_any_element()
+            div().size(px(8.)).rounded_full().border_2().border_color(ink).any()
         }
-        (LabelImageStatus::Failed, _) => icon("icons/status-cross.svg", 9., ink).into_any_element(),
-        (LabelImageStatus::Labeling, _) => icon("icons/clock.svg", 11., ink).into_any_element(),
-        (LabelImageStatus::Pending, _) => div().size(px(5.)).rounded_full().bg(ink).into_any_element(),
+        (LabelImageStatus::Failed, _) => icon("icons/status-cross.svg", 9., ink).any(),
+        (LabelImageStatus::Labeling, _) => icon("icons/clock.svg", 11., ink).any(),
+        (LabelImageStatus::Pending, _) => div().size(px(5.)).rounded_full().bg(ink).any(),
     };
     div()
         .absolute()
@@ -42,7 +40,7 @@ fn review_mark(t: &Theme, im: &LabelImage, tone: Tone) -> AnyElement {
         .center()
         .bg(t.bg_panel)
         .child(mark)
-        .into_any_element()
+        .any()
 }
 
 /// Computes how many 72 px thumbnails (with 6 px gaps) fit inside `review_w` without clipping.
@@ -60,12 +58,12 @@ impl FoloApp {
         shown: &[LabelImage],
         active_id: &str,
         review_w: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let cur = shown.iter().position(|im| im.id == active_id).unwrap_or(0);
         let max_tiles = filmstrip_max_tiles(review_w);
-        let tile_h = if window.viewport_size().height < px(700.) { 36. } else { 54. };
+        let tile_h = if w.viewport_size().height < px(700.) { 36. } else { 54. };
         let start = cur.saturating_sub(max_tiles / 2).min(shown.len().saturating_sub(max_tiles));
         let end = (start + max_tiles).min(shown.len());
         let tiles: Vec<AnyElement> = shown[start..end]
@@ -79,27 +77,29 @@ impl FoloApp {
                 let description = format!("{} · {status}", im.file);
                 let target_id = im.id.clone();
                 let key = format!("label-thumb-{}", im.id);
-                let focused = self.ring(&self.fh(key.clone(), cx), window);
+                let focused = self.ring(&self.fh(key.clone(), cx), w);
                 let el = div()
-                    .id(SharedString::from(key.clone()))
+                    .id(key.clone())
                     .w(px(72.))
                     .h(px(tile_h))
                     .flex_none()
                     .relative()
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .overflow_hidden()
                     .cursor_pointer()
                     .border_2()
                     .border_color(if im.id == active_id { t.accent_solid } else { alpha(t.line_subtle, 0.8) })
-                    .child(crate::screens::image_canvas(t, thumb, dims, boxes, Fit::Cover, false, false))
-                    .child(review_mark(t, im, tone))
-                    .tooltip(tip(description.clone(), None))
+                    .pair(
+                        crate::screens::image_canvas(t, thumb, dims, boxes, Fit::Cover, false, false),
+                        review_mark(t, im, tone),
+                    )
+                    .tip(description.clone())
                     .child_if(focused, || focus_tip(t, description, tile_h));
-                self.kit(window, cx).bind_any(el, &key, radius::SM, move |this, _, cx| {
+                self.kit(w, cx).bind_any(el, &key, radius::SM, move |this, _, cx| {
                     this.request_select_label_image(target_id.clone(), cx)
                 })
             })
             .collect();
-        hstack(6.).overflow_hidden().children(tiles).into_any_element()
+        hstack(6.).overflow_hidden().children(tiles).any()
     }
 }

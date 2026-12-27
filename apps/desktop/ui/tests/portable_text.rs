@@ -144,14 +144,7 @@ fn rtl_filename_with_english_reason_wraps_and_keeps_both_inks() {
         fn paint_background(&mut self, _: Bounds<Pixels>, _: Hsla) {}
     }
 
-    let run = |len, font, color| TextRun {
-        len,
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
+    let run = |len, font, color| TextRun::plain(len, font, color);
     let ts = Arc::new(TextSystem::new(Arc::new(text_system())));
     let wts = WindowTextSystem::new(ts.clone());
     let (file, reason) =

@@ -6,18 +6,13 @@ mod inputs;
 mod key_tests;
 mod select;
 
+use crate::screens::kit::prelude::*;
 use std::time::Duration;
 
-use folo_ui::prelude::FluentBuilder;
-use folo_ui::{
-    AccessibleRole, AnimationExt, AnyElement, AnyView, AppContext, ClickEvent, Context, Div, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
+use folo_ui::{AccessibleRole, AnimationExt, AnyView, AppContext, ClickEvent, KeyDownEvent, Render};
 
-use crate::app::{Action, FoloApp, focus_ring};
+use crate::app::{Action, focus_ring};
 use crate::theme::{Theme, radius, size as tsize, theme, ty};
-use crate::ui::*;
 
 pub use inputs::{Cursor, Tab};
 pub use select::{OnSelect, SelectTypeahead};
@@ -31,9 +26,9 @@ pub(super) fn has_cmd_mods(ev: &KeyDownEvent) -> bool {
 pub struct Tip(pub SharedString, pub Option<SharedString>);
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement {
         let t = theme(cx);
-        div().p(px(4.)).child(
+        div().pad(4.).child(
             div()
                 .row()
                 .gap(px(8.))
@@ -67,7 +62,7 @@ pub fn focus_tip(t: &Theme, text_: impl Into<SharedString>, below: f32) -> Div {
             .overlay_box(t, radius::SM)
             .shadow(t.shadow_lg())
             .max_w(px(320.))
-            .child(text(ty::SM, t.text_secondary).whitespace_normal().child(text_.into())),
+            .child(text(ty::SM, t.text_secondary).wrap().child(text_.into())),
     ))
 }
 
@@ -86,7 +81,7 @@ fn button_shell(
     bg: Hsla,
     fg: Hsla,
     border: Option<Hsla>,
-) -> Stateful<Div> {
+) -> S {
     div()
         .id(id.into())
         .when_some(label.as_static(), |d, name| d.accessible(name, AccessibleRole::Button))
@@ -95,11 +90,11 @@ fn button_shell(
         .center()
         .flex_none()
         .gap(px(6.))
-        .rounded(px(radius::MD))
+        .rad(radius::MD)
         .bg(bg)
-        .when_some(border, |d, b| d.border_1().border_color(b))
+        .when_some(border, |d, b| d.border_col(b))
         .child_some(icon_path, |p| icon(p, 14., fg))
-        .child(text(ty::BASE, fg).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(label))
+        .child(text(ty::BASE, fg).med().nw().child(label))
 }
 
 fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) {
@@ -135,8 +130,8 @@ fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) {
     }
 }
 
-fn switch_box(id: String) -> Stateful<Div> {
-    div().id(SharedString::from(id)).w(px(36.)).h(px(28.)).center().flex_none()
+fn switch_box(id: String) -> S {
+    div().id(id).w(px(36.)).h(px(28.)).center().flex_none()
 }
 
 fn switch_track() -> Div {
@@ -169,12 +164,12 @@ impl FoloApp {
         el: Stateful<Div>,
         key: &str,
         radius_px: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: Action,
-    ) -> Stateful<Div> {
+    ) -> S {
         let t = theme(cx);
-        self.bind_ring(el, key, radius_px, t.focus, window, cx, action)
+        self.bind_ring(el, key, radius_px, t.focus, w, cx, action)
     }
 
     /// [`Self::bind`] plus a hover tooltip and matching keyboard focus tip.
@@ -186,17 +181,17 @@ impl FoloApp {
         radius_px: f32,
         tip_text: &'static str,
         below: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: Action,
-    ) -> Stateful<Div> {
+    ) -> S {
         let t = theme(cx);
-        let ring = self.ring(&self.fh(key.to_string(), cx), window);
+        let ring = self.ring(&self.fh(key.to_string(), cx), w);
         let el = el
             .accessible(tip_text, AccessibleRole::Button)
             .tooltip(tip(tip_text, None))
             .child_if(ring, || focus_tip(&t, tip_text, below));
-        self.bind(el, key, radius_px, window, cx, action)
+        self.bind(el, key, radius_px, w, cx, action)
     }
 
     /// [`Self::bind`] with a custom focus ring colour.
@@ -207,29 +202,29 @@ impl FoloApp {
         key: &str,
         radius_px: f32,
         ring_color: Hsla,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: Action,
-    ) -> Stateful<Div> {
+    ) -> S {
         let fh = self.fh(key.to_string(), cx);
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         let t = theme(cx);
         let (on_click, click_fh) = (action.clone(), fh.clone());
         el.track_focus(&fh)
             .when(key == "nr-adv", |d| d.accessible("Advanced options", AccessibleRole::Button))
             .relative()
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
                 if ev.is_keyboard() {
                     return;
                 }
-                window.focus(&click_fh);
-                on_click(this, window, cx);
+                w.focus(&click_fh);
+                on_click(this, w, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !has_cmd_mods(ev) {
-                    action(this, window, cx);
+                    action(this, w, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -237,23 +232,17 @@ impl FoloApp {
             .child_if(ring, || focus_ring(&t, radius_px).border_color(ring_color))
     }
 
-    pub fn help_icon(
-        &self,
-        key: &str,
-        help: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub fn help_icon(&self, key: &str, help: &'static str, w: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
-        let shown = self.ring(&self.fh(key.to_string(), cx), window);
+        let shown = self.ring(&self.fh(key.to_string(), cx), w);
         let el = div()
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .relative()
             .size(px(28.))
             .m(px(-4.))
             .center()
             .flex_none()
-            .rounded(px(radius::SM))
+            .rad(radius::SM)
             .cursor_default()
             .hover(|s| s.bg(t.bg_hover))
             .tooltip(tip(help, None))
@@ -263,13 +252,13 @@ impl FoloApp {
                     1,
                     div()
                         .w(px(260.))
-                        .p(px(8.))
+                        .pad(8.)
                         .overlay_box(&t, radius::MD)
                         .shadow(t.shadow_md())
                         .child(text(ty::SM, t.text_primary).child(help)),
                 ))
             });
-        self.bind(el, key, radius::SM, window, cx, std::rc::Rc::new(|_, _, _| {})).into_any_element()
+        self.bind(el, key, radius::SM, w, cx, std::rc::Rc::new(|_, _, _| {})).any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,14 +270,14 @@ impl FoloApp {
         long: bool,
         below: f32,
         tab_stop: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> S {
         if !long {
             return el;
         }
         let (t, full, fh) = (theme(cx), full.into(), self.fh(key.to_string(), cx));
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         el.relative()
             .tooltip(tip(full.clone(), None))
             .when(tab_stop, |d| d.track_focus(&fh))
@@ -303,10 +292,10 @@ impl FoloApp {
         label: impl Into<SharedString>,
         kind: Btn,
         icon_path: Option<&'static str>,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: Action,
-    ) -> Stateful<Div> {
+    ) -> S {
         let t = theme(cx);
         let (bg, fg, border, hover, pressed) = btn_colors(&t, kind);
         let el = button_shell(key.to_string(), label.into(), icon_path, bg, fg, border)
@@ -318,7 +307,7 @@ impl FoloApp {
             key,
             radius::MD,
             if kind == Btn::Primary { t.text_primary } else { t.focus },
-            window,
+            w,
             cx,
             action,
         )
@@ -332,13 +321,13 @@ impl FoloApp {
         _kind: Btn,
         icon_path: Option<&'static str>,
         reason: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> S {
         let t = theme(cx);
         let id = format!("{key}-disabled");
         let fh = self.fh(id.clone(), cx);
-        let ring = self.ring(&fh, window);
+        let ring = self.ring(&fh, w);
         button_shell(id, label.into(), icon_path, t.bg_inset, t.text_disabled, Some(t.line_default))
             .cursor_not_allowed()
             .tooltip(tip(reason, None))
@@ -352,49 +341,37 @@ impl FoloApp {
         key: &str,
         icon_path: &'static str,
         tooltip: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: Action,
-    ) -> Stateful<Div> {
+    ) -> S {
         let t = theme(cx);
         let el = div()
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .size(px(tsize::CONTROL_MD))
             .center()
             .flex_none()
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .cursor_pointer()
             .hover(move |s| s.bg(t.bg_hover))
             .active(move |s| s.bg(t.bg_active))
             .child(icon(icon_path, 16., t.text_secondary));
-        self.bind_with_tip(el, key, radius::MD, tooltip, tsize::CONTROL_MD, window, cx, action)
+        self.bind_with_tip(el, key, radius::MD, tooltip, tsize::CONTROL_MD, w, cx, action)
     }
 
-    pub fn zoom_readout(
-        &self,
-        key: &str,
-        zoom: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-        action: Action,
-    ) -> Stateful<Div> {
+    pub fn zoom_readout(&self, key: &str, zoom: f32, w: &Window, cx: &mut Cx<'_>, action: Action) -> S {
         let t = theme(cx);
-        let base = div()
-            .id(SharedString::from(key.to_string()))
-            .h(px(tsize::CONTROL_MD))
-            .w(px(48.))
-            .center()
-            .flex_none();
+        let base = div().id(key.to_string()).h(px(tsize::CONTROL_MD)).w(px(48.)).center().flex_none();
         if zoom <= 1.0 {
             return base.child(text(ty::SM, t.text_tertiary).child("Fit"));
         }
         let el = base
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .cursor_pointer()
             .hover(move |s| s.bg(t.bg_hover))
             .active(move |s| s.bg(t.bg_active))
             .child(text(ty::SM, t.text_secondary).tnum().child(format!("{zoom:.1}×")));
-        self.bind_with_tip(el, key, radius::MD, "Fit to the view (0)", tsize::CONTROL_MD, window, cx, action)
+        self.bind_with_tip(el, key, radius::MD, "Fit to the view (0)", tsize::CONTROL_MD, w, cx, action)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -405,19 +382,19 @@ impl FoloApp {
         on: bool,
         swatch_class: Option<u32>,
         count: Option<u64>,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: Action,
-    ) -> Stateful<Div> {
+    ) -> S {
         let t = theme(cx);
         let el = div()
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .h(px(tsize::CONTROL_SM))
             .px(px(8.))
             .row()
             .flex_none()
             .gap(px(6.))
-            .rounded(px(radius::SM))
+            .rad(radius::SM)
             .border_1()
             .cursor_pointer()
             .when(on, |d| {
@@ -437,33 +414,25 @@ impl FoloApp {
             })
             .when_some(swatch_class, |d, c| {
                 let mark = if on {
-                    icon("icons/check.svg", 12., t.class_on(c, crate::theme::Surface::Panel))
-                        .into_any_element()
+                    icon("icons/check.svg", 12., t.class_on(c, crate::theme::Surface::Panel)).any()
                 } else {
-                    class_swatch(&t, c, 8.).into_any_element()
+                    class_swatch(&t, c, 8.).any()
                 };
                 d.child(div().size(px(12.)).center().child(mark))
             })
             .child(
                 text(ty::SM, if on { t.accent_text } else { t.text_secondary })
-                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                    .whitespace_nowrap()
+                    .when(on, |d| d.med())
+                    .nw()
                     .child(label.into()),
             )
             .child_some(count, |c| {
                 text(ty::SM, if on { t.text_secondary } else { t.text_tertiary }).tnum().child(int(c))
             });
-        self.bind(el, key, radius::SM, window, cx, action)
+        self.bind(el, key, radius::SM, w, cx, action)
     }
 
-    pub fn switch(
-        &self,
-        key: &str,
-        on: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-        action: Action,
-    ) -> Stateful<Div> {
+    pub fn switch(&self, key: &str, on: bool, w: &Window, cx: &mut Cx<'_>, action: Action) -> S {
         let t = theme(cx);
         let group = SharedString::from(format!("{key}-sw"));
         let knob_color = if on && t.is_dark() {
@@ -486,17 +455,17 @@ impl FoloApp {
             e.1.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(150))
         };
         let knob = if reduce_motion() || !changed {
-            knob.left(px(to)).into_any_element()
+            knob.left(px(to)).any()
         } else {
             knob.with_animation(
                 SharedString::from(format!("{key}-knob-{on}")),
                 folo_ui::Animation::new(Duration::from_millis(120)).with_easing(folo_ui::ease_out_quint()),
                 move |d, p| d.left(px(from + (to - from) * p)),
             )
-            .into_any_element()
+            .any()
         };
         let track = switch_track()
-            .id(SharedString::from(format!("{key}-track")))
+            .id(format!("{key}-track"))
             .bg(if on { t.accent_fill() } else { t.line_control })
             .when(!on, |d| {
                 d.group_hover(group.clone(), |s| s.bg(t.text_tertiary))
@@ -515,21 +484,21 @@ impl FoloApp {
             switch_box(key.to_string())
                 .when_some(switch_name(key), |d, name| d.accessible(name, AccessibleRole::Toggle { on }))
                 .group(group)
-                .rounded(px(radius::SM))
+                .rad(radius::SM)
                 .cursor_pointer()
                 .child(track),
             key,
             radius::SM,
-            window,
+            w,
             cx,
             action,
         )
     }
 
-    pub fn switch_disabled(&self, key: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn switch_disabled(&self, key: &str, cx: &mut Cx<'_>) -> S {
         let t = theme(cx);
         switch_box(format!("{key}-disabled")).child(
-            switch_track().bg(t.bg_inset).border_1().border_color(t.line_default).child(
+            switch_track().bg(t.bg_inset).border_col(t.line_default).child(
                 div().absolute().top(px(1.)).left(px(1.)).size(px(14.)).rounded_full().bg(t.text_tertiary),
             ),
         )

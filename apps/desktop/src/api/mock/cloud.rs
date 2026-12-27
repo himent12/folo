@@ -18,23 +18,25 @@ pub(super) enum Ended {
     InstanceLost,
 }
 
+crate::struct_defaults! {
 #[derive(Clone)]
-pub(super) struct CloudSim {
-    pub(super) base: RunCloud,
-    clock: Clock,
-    pub(super) t0: f64,
-    pub(super) pre: [f64; 3],
-    pub(super) upload_bytes: u64,
-    pub(super) step_dt: f64,
-    pub(super) anchor: (f64, u64),
-    pub(super) total: u64,
+pub(super) struct CloudSim => pub(super) fn new(base: RunCloud, clock: Clock, t0: f64, total: u64) {
+    pub(super) base: RunCloud = base,
+    clock: Clock = clock,
+    pub(super) t0: f64 = t0,
+    pub(super) pre: [f64; 3] = [2., 2., 2.],
+    pub(super) upload_bytes: u64 = 600 << 20,
+    pub(super) step_dt: f64 = STEP_DT,
+    pub(super) anchor: (f64, u64) = (6., 0),
+    pub(super) total: u64 = total,
     pub(super) ended: Option<(f64, Ended)>,
     pub(super) lost_at: Option<f64>,
     pub(super) release_error: Option<String>,
     pub(super) silent_since: Option<f64>,
     pub(super) preempted: bool,
-    pub(super) max_retries: u32,
+    pub(super) max_retries: u32 = crate::cloud::DEFAULT_RETRIES,
     pub(super) read: (usize, u32),
+}
 }
 
 pub(super) const COLLECT_S: f64 = 1.;
@@ -45,26 +47,6 @@ pub(super) const L40S_OFFER: &str = "NVIDIA L40S@secure";
 pub(super) const A100_OFFER: &str = "NVIDIA A100 80GB PCIe@secure";
 
 impl CloudSim {
-    pub(super) fn new(base: RunCloud, clock: Clock, t0: f64, total: u64) -> Self {
-        Self {
-            base,
-            clock,
-            t0,
-            pre: [2., 2., 2.],
-            upload_bytes: 600 << 20,
-            step_dt: STEP_DT,
-            anchor: (6., 0),
-            total,
-            ended: None,
-            lost_at: None,
-            release_error: None,
-            silent_since: None,
-            preempted: false,
-            max_retries: crate::cloud::DEFAULT_RETRIES,
-            read: (0, 0),
-        }
-    }
-
     pub(super) fn elapsed(&self) -> f64 {
         (self.clock.now() - self.t0).max(0.)
     }

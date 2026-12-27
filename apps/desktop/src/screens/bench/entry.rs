@@ -8,26 +8,16 @@ use super::format::{
     axis_name, axis_text, calibration_none, calibration_why_not, contestant_line, entry_frac, partial_why,
     pct, prf_label,
 };
-use super::{Str, col, grow, id_div, pad, panel_card_sub, panel_sub, readiness_tone, vpad, wrap_gap};
+use super::{col, grow, id_div, pad, panel_card_sub, readiness_tone, vpad, wrap_gap};
 use crate::api::{Bench, BenchAxis, BenchEntryStatus, BenchReadiness, BenchResult, Label, time};
-use crate::app::FoloApp;
 use crate::screens::{detail_header, loading_rows};
-use crate::store::Load;
-use crate::theme::{Theme, theme, ty};
-use crate::ui::*;
 
 fn kv_block<V: Str>(t: &Theme, rows: impl IntoIterator<Item = (SharedString, V)>) -> Div {
     pad(16., 8.).children(rows.into_iter().map(|(k, v)| kv(t, k.as_ref(), sm_tnum(t.text_primary, v))))
 }
 
 impl FoloApp {
-    pub fn bench_entry_view(
-        &mut self,
-        bench: &str,
-        entry: &str,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub fn bench_entry_view(&mut self, bench: &str, entry: &str, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_bench(bench, cx);
         if self.bench_unsupported() {
@@ -95,10 +85,10 @@ impl FoloApp {
                     u.sec("entry-compare", "Compare", "icons/git-compare-arrows.svg", move |this, w, cx| {
                         this.open_bench_compare(&bid, Some(&eid), w, cx)
                     })
-                    .into_any_element(),
+                    .any(),
                 );
             }
-            actions.push(u.board_btn("entry-board", "Leaderboard", b.id.clone()).into_any_element());
+            actions.push(u.board_btn("entry-board", "Leaderboard", b.id.clone()).any());
         }
         let header = detail_header(&t, title, subtitle, actions);
         if e.status != BenchEntryStatus::Done {
@@ -126,7 +116,7 @@ impl FoloApp {
                 let images = self.entry_images_panel(&t, &b, &e, &r.accuracy, w, cx);
                 vstack(16.)
                     .pair(div().children(retry_anchor).child(self.entry_result(&t, &b, &r, w)), images)
-                    .into_any_element()
+                    .any()
             }
             Load::Failed(err) => {
                 let (bid, eid) = (b.id.clone(), e.id.clone());
@@ -137,23 +127,21 @@ impl FoloApp {
                     &err.message,
                     move |this, _, cx| this.retry_bench_result(&bid, &eid, cx),
                 );
-                panel(&t).child(empty).into_any_element()
+                panel(&t).child(empty).any()
             }
-            _ => panel(&t).children(retry_anchor).child(loading_rows(&t, "result", 6)).into_any_element(),
+            _ => panel(&t).children(retry_anchor).child(loading_rows(&t, "result", 6)).any(),
         };
         self.page_frame(&t, header, body, cx)
     }
 
-    fn entry_result(&self, t: &Theme, b: &Bench, r: &BenchResult, w: &Window) -> AnyElement {
+    fn entry_result(&self, t: &Theme, b: &Bench, r: &BenchResult, w: &Window) -> El {
         let (t, e, score, two_rows) = (*t, &r.entry, r.entry.score.as_ref(), self.content_width(w) < 960.);
         let kpi = |basis: f32, label: &str, value_el: AnyElement, note: SharedString| {
-            let cell = pad(16., 14.).min_w_0().overflow_hidden().child(
-                vstack(4.)
-                    .min_w_0()
-                    .child(kpi_label(&t, label).min_w_0().ellipsis())
-                    .child(value_el)
-                    .child(kpi_note(&t).ellipsis().child(note)),
-            );
+            let cell = pad(16., 14.).min_w_0().overflow_hidden().child(vstack(4.).min_w_0().trio(
+                kpi_label(&t, label).min_w_0().ellipsis(),
+                value_el,
+                kpi_note(&t).ellipsis().child(note),
+            ));
             if two_rows { cell.flex_1() } else { cell.flex_grow().flex_basis(relative(basis)) }
         };
         let mut tiles = Vec::with_capacity(6);
@@ -167,7 +155,7 @@ impl FoloApp {
                 KPI_HEADLINE,
                 KPI_UNIT,
             )
-            .into_any_element(),
+            .any(),
             if score.is_some_and(|s| s.partial) {
                 "Partial: over what was measured"
             } else {
@@ -204,7 +192,7 @@ impl FoloApp {
                     metric(&t, axis_text(s.and_then(|s| s.value)), "", KPI_VALUE, KPI_UNIT)
                         .pb(px(baseline_lift(KPI_HEADLINE, KPI_VALUE))),
                 )
-                .into_any_element();
+                .any();
             tiles.push(kpi(
                 0.12,
                 &format!("{} · {}", axis_name(a), pct(s.map_or(a.weight(), |s| s.weight))),
@@ -253,14 +241,13 @@ impl FoloApp {
                 |c| format!("confidence {}", fmt_conf(c)).into(),
             )
         };
-        let self_label = panel(&t)
-            .grow_from(320.)
-            .child(panel_header(&t, "Self-labeling").child(badge(
+        let self_label = panel(&t).grow_from(320.).pair(
+            panel_header(&t, "Self-labeling").child(badge(
                 &t,
                 sl.readiness.label(),
                 readiness_tone(sl.readiness),
-            )))
-            .child(kv_block(
+            )),
+            kv_block(
                 &t,
                 [
                     ("Threshold".into(), thr),
@@ -272,7 +259,8 @@ impl FoloApp {
                     ("Labels per image".into(), format!("{:.1}", sl.labels_per_image).into()),
                     ("Mean IoU of right labels".into(), opt(sl.mean_iou)),
                 ],
-            ));
+            ),
+        );
 
         let robustness = r.robustness.as_ref().map(|rob| {
             let rows = rob.conditions.iter().map(|c| {
@@ -336,13 +324,12 @@ impl FoloApp {
         let calib = panel_card_sub(&t, 320., "Calibration", calib_sub);
         let calib = match &r.calibration {
             Some(c) => calib
-                .child(pad(16., 8.).children(c.bins.iter().filter(|b| b.count > 0).map(|bin| {
+                .pair(pad(16., 8.).children(c.bins.iter().filter(|b| b.count > 0).map(|bin| {
                     let p = bin.precision.unwrap_or(0.);
                     let col = if bin.confidence.is_some_and(|c| (c - p).abs() <= 0.1) { t.success_solid } else { t.warning_solid };
                     bar_row(&t, format!("{:.1}–{:.1} · {}", bin.lo, bin.hi, int(bin.count)), p, pct(p), col)
-                })))
-                .child(div().px(px(16.)).pb(px(10.)).child(sm(t.text_tertiary, "Share right per confidence band: a trustworthy model is right about as often as it is sure.").whitespace_normal())),
-            None => calib.child(pad(16., 12.).child(sm(t.text_tertiary, format!("{} Calibration is left out of the score.", calibration_why_not(e))).whitespace_normal())),
+                })), div().px(px(16.)).pb(px(10.)).child(sm(t.text_tertiary, "Share right per confidence band: a trustworthy model is right about as often as it is sure.").wrap())),
+            None => calib.child(pad(16., 12.).child(sm(t.text_tertiary, format!("{} Calibration is left out of the score.", calibration_why_not(e))).wrap())),
         };
 
         let loc = &r.localization;
@@ -357,7 +344,7 @@ impl FoloApp {
                     .justify_end()
                     .rounded_t(px(2.))
                     .hover(|s| s.bg(t.bg_hover))
-                    .tooltip(tip0(iou_bin_tooltip(i, bins, n, loc.matches)))
+                    .tip(iou_bin_tooltip(i, bins, n, loc.matches))
                     .child(
                         div()
                             .w_full()
@@ -384,7 +371,7 @@ impl FoloApp {
             .pair(kpis, wrap_gap(16.).pair(accuracy, self_label))
             .children(robustness)
             .child(wrap_gap(16.).pair(classes, vstack(16.).grow_from(320.).pair(calib, localization)))
-            .into_any_element()
+            .any()
     }
 }
 

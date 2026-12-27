@@ -5,16 +5,13 @@ mod policies;
 mod runs;
 mod studio;
 
-use folo_ui::{AnyElement, Context, ParentElement, Styled, Window, div};
-
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::controls::{Btn, Tab};
 use crate::rl::RlTab;
+use crate::screens::kit::prelude::*;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
-use crate::theme::{Theme, space, theme};
-use crate::ui::*;
 
 pub(super) fn base_kind_tone(kind: RlBaseModelKind) -> Tone {
     match kind {
@@ -103,7 +100,7 @@ impl ScreenUi<'_, '_, '_, '_> {
 
 impl FoloApp {
     /// Root Reinforcement Learning screen (`Route::Rl`).
-    pub fn rl_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn rl_screen(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_rl(cx);
 
@@ -156,7 +153,7 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn rl_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rl_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         self.unsupported_frame(
             t,
             "RL",

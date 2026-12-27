@@ -3,15 +3,11 @@
 use super::input::{self, ChromeAction, KeyInput, TextRules};
 use super::window::WindowInner;
 use crate::platform::services::clamp_cancelled_position;
-use crate::{
-    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, PlatformInputHandler, RequestFrameOptions, ScrollWheelEvent,
-    point, px,
-};
+use crate::*;
+use ::winit::event::{ElementState, Ime, KeyEvent, MouseButton as WinitButton, WindowEvent};
+use ::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use std::ops::Range;
 use std::time::Instant;
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton as WinitButton, WindowEvent};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 impl WindowInner {
     pub fn handle_event(&self, event: WindowEvent) {

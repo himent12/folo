@@ -33,84 +33,43 @@ pub(crate) mod ui_ext {
     use crate::theme::Theme;
     use folo_ui::{FontWeight, Hsla, Styled, px};
 
+    macro_rules! ext_methods {
+        ($(fn $name:ident($self:ident $(, $arg:ident : $ty:ty)*) => $body:expr;)*) => {
+            $(fn $name($self $(, $arg: $ty)*) -> Self { $body })*
+        };
+    }
+
     pub(crate) trait LayoutExt: Styled + Sized {
-        fn row(self) -> Self {
-            self.flex().items_center()
-        }
-        fn col(self) -> Self {
-            self.flex().flex_col()
-        }
-        fn center(self) -> Self {
-            self.row().justify_center()
-        }
-        fn inset_fill(self) -> Self {
-            self.absolute().top_0().left_0().size_full()
-        }
-        fn pad(self, p: f32) -> Self {
-            self.p(px(p))
-        }
-        fn pad_xy(self, x: f32, y: f32) -> Self {
-            self.px(px(x)).py(px(y))
-        }
-        fn rule_b(self, t: &Theme) -> Self {
-            self.border_b_1().border_color(t.line_subtle)
-        }
-        fn rule_t(self, t: &Theme) -> Self {
-            self.border_t_1().border_color(t.line_subtle)
-        }
-        fn rule_l(self, t: &Theme) -> Self {
-            self.border_l_1().border_color(t.line_subtle)
-        }
-        fn grow(self) -> Self {
-            self.flex_1().min_w_0()
-        }
-        fn full_min0(self) -> Self {
-            self.w_full().min_w_0()
-        }
-        fn w_fix(self, w: f32) -> Self {
-            self.w(px(w)).flex_none()
-        }
-        fn med(self) -> Self {
-            self.font_weight(FontWeight::MEDIUM)
-        }
-        fn mono(self) -> Self {
-            self.font_family(crate::theme::MONO)
-        }
-        fn nw(self) -> Self {
-            self.whitespace_nowrap()
-        }
-        fn wrap(self) -> Self {
-            self.whitespace_normal()
-        }
-        fn row_end(self) -> Self {
-            self.row().justify_end()
-        }
-        fn row_between(self, gap: f32) -> Self {
-            self.row().justify_between().gap(px(gap))
-        }
-        fn wrap_gaps(self, horizontal: f32, vertical: f32) -> Self {
-            self.row().flex_wrap().gap_x(px(horizontal)).gap_y(px(vertical))
-        }
-        fn wrap_between(self, gap: f32) -> Self {
-            self.flex().flex_wrap().items_center().justify_between().gap(px(gap))
-        }
-        fn surface_box(self, bg: Hsla, border: Hsla, r: f32) -> Self {
-            self.rounded(px(r)).bg(bg).border_1().border_color(border)
-        }
-        fn flex_gap(self, gap: f32) -> Self {
-            self.flex().gap(px(gap))
-        }
-        fn top_row(self, gap: f32) -> Self {
-            self.flex().items_start().gap(px(gap))
-        }
-        fn bottom_row(self, gap: f32) -> Self {
-            self.flex().items_end().gap(px(gap))
-        }
-        fn grow_from(self, min_width: f32) -> Self {
-            self.flex_1().min_w(px(min_width))
-        }
-        fn overlay_box(self, t: &Theme, r: f32) -> Self {
-            self.surface_box(t.bg_overlay, t.line_default, r)
+        ext_methods! {
+            fn row(self) => self.flex().items_center();
+            fn col(self) => self.flex().flex_col();
+            fn center(self) => self.row().justify_center();
+            fn inset_fill(self) => self.absolute().top_0().left_0().size_full();
+            fn pad(self, p: f32) => self.p(px(p));
+            fn pad_xy(self, x: f32, y: f32) => self.px(px(x)).py(px(y));
+            fn rule_b(self, t: &Theme) => self.border_b_1().border_color(t.line_subtle);
+            fn rule_t(self, t: &Theme) => self.border_t_1().border_color(t.line_subtle);
+            fn rule_l(self, t: &Theme) => self.border_l_1().border_color(t.line_subtle);
+            fn grow(self) => self.flex_1().min_w_0();
+            fn full_min0(self) => self.w_full().min_w_0();
+            fn w_fix(self, w: f32) => self.w(px(w)).flex_none();
+            fn med(self) => self.font_weight(FontWeight::MEDIUM);
+            fn semi(self) => self.font_weight(FontWeight::SEMIBOLD);
+            fn rad(self, r: f32) => self.rounded(px(r));
+            fn border_col(self, c: Hsla) => self.border_1().border_color(c);
+            fn mono(self) => self.font_family(crate::theme::MONO);
+            fn nw(self) => self.whitespace_nowrap();
+            fn wrap(self) => self.whitespace_normal();
+            fn row_end(self) => self.row().justify_end();
+            fn row_between(self, gap: f32) => self.row().justify_between().gap(px(gap));
+            fn wrap_gaps(self, h: f32, v: f32) => self.row().flex_wrap().gap_x(px(h)).gap_y(px(v));
+            fn wrap_between(self, gap: f32) => self.flex().flex_wrap().items_center().justify_between().gap(px(gap));
+            fn surface_box(self, bg: Hsla, border: Hsla, r: f32) => self.rad(r).bg(bg).border_col(border);
+            fn flex_gap(self, gap: f32) => self.flex().gap(px(gap));
+            fn top_row(self, gap: f32) => self.flex().items_start().gap(px(gap));
+            fn bottom_row(self, gap: f32) => self.flex().items_end().gap(px(gap));
+            fn grow_from(self, min_w: f32) => self.flex_1().min_w(px(min_w));
+            fn overlay_box(self, t: &Theme, r: f32) => self.surface_box(t.bg_overlay, t.line_default, r);
         }
     }
 
@@ -124,6 +83,11 @@ pub(crate) trait ChildExt: ParentElement + Sized {
     /// Two children, such as a label and a control, without an intermediate container.
     fn pair(self, first: impl IntoElement, second: impl IntoElement) -> Self {
         self.child(first).child(second)
+    }
+
+    /// Three children in order without an intermediate container.
+    fn trio(self, a: impl IntoElement, b: impl IntoElement, c: impl IntoElement) -> Self {
+        self.child(a).child(b).child(c)
     }
 
     /// Build a child only when it is visible. Hidden controls must not register focus stops.
@@ -141,6 +105,15 @@ pub(crate) trait ChildExt: ParentElement + Sized {
 }
 
 impl<T: ParentElement> ChildExt for T {}
+
+/// Shorthand for erasing any element into [`AnyElement`].
+pub(crate) trait AnyExt: IntoElement {
+    fn any(self) -> AnyElement {
+        self.into_any_element()
+    }
+}
+
+impl<T: IntoElement> AnyExt for T {}
 
 /// A fixed-width cell that cannot shrink.
 pub(crate) fn fixed_cell(width: f32, child: impl IntoElement) -> Div {

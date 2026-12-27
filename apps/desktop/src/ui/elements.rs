@@ -11,7 +11,7 @@ use folo_ui::{
 };
 
 use super::format::sci;
-use super::{ChildExt, LayoutExt, flex_cell, reduce_motion};
+use super::{AnyExt, ChildExt, LayoutExt, flex_cell, reduce_motion};
 use crate::api::{BenchEntryStatus, BenchLoopStatus, CloudInstanceStatus, Label, Run, RunExt, RunStatus};
 use crate::theme::{MONO, SANS, Surface, Theme, TypeStep, radius, ty};
 
@@ -37,25 +37,38 @@ impl<T: Styled> StyledExt for T {}
 /// Single-line ellipsis that re-measures at flex widths (preferred over `.truncate()`).
 pub trait Ellipsis: Styled + Sized {
     fn ellipsis(self) -> Self {
-        self.overflow_hidden().whitespace_normal().line_clamp(1).text_ellipsis()
+        self.overflow_hidden().wrap().line_clamp(1).text_ellipsis()
     }
 }
 
 impl<T: Styled> Ellipsis for T {}
 
-/// Sans text at a type step.
-pub fn text(s: TypeStep, color: Hsla) -> Div {
-    div().font_family(SANS).step(s).text_color(color)
-}
-
-/// Sentence-case section heading.
-pub fn overline(t: &Theme, label: &str) -> Div {
-    text(ty::SM, t.text_tertiary).font_weight(FontWeight::MEDIUM).child(label.to_string())
-}
-
-/// Single-line metric or field label.
-pub fn caption(t: &Theme, label: &str) -> Div {
-    overline(t, label).whitespace_nowrap()
+crate::impl_fns! {
+    /// Sans text at a type step.
+    pub fn text(s: TypeStep, color: Hsla) -> Div => div().font_family(SANS).step(s).text_color(color);
+    /// Sentence-case section heading.
+    pub fn overline(t: &Theme, label: &str) -> Div => text(ty::SM, t.text_tertiary).med().child(label.to_string());
+    /// Single-line metric or field label.
+    pub fn caption(t: &Theme, label: &str) -> Div => overline(t, label).nw();
+    pub fn icon(path: &'static str, size: f32, color: Hsla) -> Svg => svg().path(path).size(px(size)).flex_none().text_color(color);
+    /// Inline action link with secondary ink and trailing chevron.
+    pub fn inline_link(t: &Theme, label: impl Into<SharedString>) -> Div => div().row().gap(px(2.)).pair(text(ty::SM, t.text_secondary).child(label.into()), icon("icons/chevron-right.svg", 12., t.text_secondary));
+    /// Row of keycaps (`"Ctrl"`, `"K"`).
+    pub fn shortcut(t: &Theme, keys: &[&str]) -> Div => div().row().gap(px(3.)).children(keys.iter().map(|k| kbd(t, k.to_string())));
+    pub fn legend_value(t: &Theme, name: &str, color: Hsla, dashed: bool, value: Option<String>) -> Div => div().row().gap(px(5.)).pair(line_swatch(color, dashed, false, 2.), text(ty::SM, t.text_secondary).nw().child(name.to_string())).child_some(value, |v| sci(ty::SM, t.text_primary, v));
+    pub fn best_legend(t: &Theme, value: String) -> Div => div().row().gap(px(5.)).trio(div().size(px(9.)).flex_none().rounded_full().border(px(1.5)).border_color(t.text_primary), text(ty::SM, t.text_secondary).child("best"), text(ty::SM, t.text_primary).tnum().child(value));
+    pub fn swatch(color: Hsla, size: f32) -> Div => div().size(px(size)).flex_none().rad(2.).bg(color);
+    pub fn class_swatch(t: &Theme, class: u32, size: f32) -> Div => swatch(t.class_on(class, Surface::Photo), size).border_col(if t.is_dark() { t.chart_swatch_edge } else { t.class_on(class, Surface::Panel) });
+    pub fn kpi_label(t: &Theme, label: &str) -> Div => text(ty::SM, t.text_secondary).med().nw().child(label.to_string());
+    pub fn kpi_note(t: &Theme) -> Div => text(ty::SM, t.text_secondary).tnum();
+    pub fn metric_pair(t: &Theme, size: TypeStep, a: String, b: String) -> Div => div().flex().items_baseline().gap(px(4.)).trio(text(size, t.text_primary).tnum().child(a), text(ty::LG, t.text_tertiary).child("/"), text(size, t.text_primary).tnum().child(b));
+    fn stat_col(t: &Theme, label: &str, value: impl Into<SharedString>, unit: &str, step: TypeStep, gap: f32, detail: Option<Div>) -> Div => div().col().gap(px(gap)).min_w_0().pair(kpi_label(t, label), metric(t, value, unit, step, ty::SM)).children(detail);
+    pub fn stat_sized(t: &Theme, label: &str, value: impl Into<SharedString>, size: TypeStep, detail: Option<Div>) -> Div => stat_col(t, label, value, "", size, 6., detail);
+    pub fn stat_at(t: &Theme, label: &str, value: impl Into<SharedString>, unit: &str, detail: Option<Div>, step: TypeStep) -> Div => stat_col(t, label, value, unit, step, if step.size < ty::X2XL.size { 4. } else { 6. }, detail);
+    pub fn detail_line(content: impl IntoElement) -> Div => div().h(px(ty::SM.line)).w_full().row().child(content);
+    pub fn baseline_lift(big: TypeStep, small: TypeStep) -> f32 => { let f = |s: TypeStep| (s.line - s.size) / 2. + 0.2 * s.size; (f(big) - f(small)).max(0.) };
+    pub fn kv(t: &Theme, key: &str, value: impl IntoElement) -> Div => div().row().justify_between().gap(px(12.)).min_h(px(28.)).pair(text(ty::SM, t.text_tertiary).flex_none().child(key.to_string()), div().min_w_0().flex().justify_end().child(value));
+    pub fn panel(t: &Theme) -> Div => div().bg(t.bg_panel).border_col(t.line_default).rad(radius::LG);
 }
 
 /// Centred text where `` `backticked` `` spans render as inline mono code chips.
@@ -87,18 +100,6 @@ pub fn rich(t: &Theme, s: TypeStep, color: Hsla, content: &str) -> Div {
         .child(folo_ui::StyledText::new(out).with_runs(runs))
 }
 
-pub fn icon(path: &'static str, size: f32, color: Hsla) -> Svg {
-    svg().path(path).size(px(size)).flex_none().text_color(color)
-}
-
-/// Inline action link with secondary ink and trailing chevron.
-pub fn inline_link(t: &Theme, label: impl Into<SharedString>) -> Div {
-    div().row().gap(px(2.)).pair(
-        text(ty::SM, t.text_secondary).child(label.into()),
-        icon("icons/chevron-right.svg", 12., t.text_secondary),
-    )
-}
-
 /// Metadata line: fixed `lead` + optional `tag`, followed by ellipsized `" · "`-joined `rest`.
 pub fn meta_row(
     size: TypeStep,
@@ -113,7 +114,7 @@ pub fn meta_row(
         .row()
         .gap(px(4.))
         .min_w_0()
-        .child(text(size, color).flex_none().whitespace_nowrap().child(lead.into()))
+        .child(text(size, color).flex_none().nw().child(lead.into()))
         .children(tag)
         .child_if(!rest.is_empty(), || {
             text(size, color).grow().ml(px(-4.)).ellipsis().child(format!(" · {}", rest.join(" · ")))
@@ -123,7 +124,7 @@ pub fn meta_row(
 /// Keycap for shortcut hints.
 pub fn kbd(t: &Theme, key: impl Into<SharedString>) -> Div {
     text(ty::SM, t.text_secondary)
-        .font_weight(FontWeight::MEDIUM)
+        .med()
         .h(px(18.))
         .min_w(px(18.))
         .px(px(4.))
@@ -133,18 +134,13 @@ pub fn kbd(t: &Theme, key: impl Into<SharedString>) -> Div {
         .child(key.into())
 }
 
-/// Row of keycaps (`"Ctrl"`, `"K"`).
-pub fn shortcut(t: &Theme, keys: &[&str]) -> Div {
-    div().row().gap(px(3.)).children(keys.iter().map(|k| kbd(t, k.to_string())))
-}
-
 /// Monospace path wrapped after path separators to fit `width`.
 pub fn path_text(window: &mut folo_ui::Window, s: TypeStep, color: Hsla, path: &str, width: f32) -> Div {
     let lines = path_lines(path, width, |p| crate::charts::mono_width(window, p, s.size) / px(1.));
     div()
         .full_min0()
         .col()
-        .children(lines.into_iter().map(|l| text(s, color).font_family(MONO).whitespace_normal().child(l)))
+        .children(lines.into_iter().map(|l| text(s, color).font_family(MONO).wrap().child(l)))
 }
 
 fn path_lines(path: &str, width: f32, mut width_of: impl FnMut(&str) -> f32) -> Vec<String> {
@@ -171,54 +167,6 @@ pub fn line_swatch(color: Hsla, dashed: bool, dotted: bool, weight: f32) -> Div 
     }
 }
 
-pub fn legend_value(t: &Theme, name: &str, color: Hsla, dashed: bool, value: Option<String>) -> Div {
-    div()
-        .row()
-        .gap(px(5.))
-        .child(line_swatch(color, dashed, false, 2.))
-        .child(text(ty::SM, t.text_secondary).whitespace_nowrap().child(name.to_string()))
-        .child_some(value, |v| sci(ty::SM, t.text_primary, v))
-}
-
-pub fn best_legend(t: &Theme, value: String) -> Div {
-    div()
-        .row()
-        .gap(px(5.))
-        .child(div().size(px(9.)).flex_none().rounded_full().border(px(1.5)).border_color(t.text_primary))
-        .child(text(ty::SM, t.text_secondary).child("best"))
-        .child(text(ty::SM, t.text_primary).tnum().child(value))
-}
-
-pub fn swatch(color: Hsla, size: f32) -> Div {
-    div().size(px(size)).flex_none().rounded(px(2.)).bg(color)
-}
-
-pub fn class_swatch(t: &Theme, class: u32, size: f32) -> Div {
-    let edge = if t.is_dark() { t.chart_swatch_edge } else { t.class_on(class, Surface::Panel) };
-    swatch(t.class_on(class, Surface::Photo), size).border_1().border_color(edge)
-}
-
-pub fn kpi_label(t: &Theme, label: &str) -> Div {
-    text(ty::SM, t.text_secondary)
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .child(label.to_string())
-}
-
-pub fn kpi_note(t: &Theme) -> Div {
-    text(ty::SM, t.text_secondary).tnum()
-}
-
-pub fn metric_pair(t: &Theme, size: TypeStep, a: String, b: String) -> Div {
-    div()
-        .flex()
-        .items_baseline()
-        .gap(px(4.))
-        .child(text(size, t.text_primary).tnum().child(a))
-        .child(text(ty::LG, t.text_tertiary).child("/"))
-        .child(text(size, t.text_primary).tnum().child(b))
-}
-
 pub fn metric(
     t: &Theme,
     value: impl Into<SharedString>,
@@ -226,63 +174,15 @@ pub fn metric(
     s: TypeStep,
     unit_step: TypeStep,
 ) -> Div {
-    div()
-        .bottom_row(4.)
-        .whitespace_nowrap()
-        .child(text(s, t.text_primary).tnum().child(value.into()))
-        .child_if(!unit.is_empty(), || {
+    div().bottom_row(4.).nw().child(text(s, t.text_primary).tnum().child(value.into())).child_if(
+        !unit.is_empty(),
+        || {
             text(unit_step, t.text_tertiary)
                 .tnum()
                 .pb(px(baseline_lift(s, unit_step)))
                 .child(unit.to_string())
-        })
-}
-
-fn stat_col(
-    t: &Theme,
-    label: &str,
-    value: impl Into<SharedString>,
-    unit: &str,
-    step: TypeStep,
-    gap: f32,
-    detail: Option<Div>,
-) -> Div {
-    div()
-        .col()
-        .gap(px(gap))
-        .min_w_0()
-        .pair(kpi_label(t, label), metric(t, value, unit, step, ty::SM))
-        .children(detail)
-}
-
-pub fn stat_sized(
-    t: &Theme,
-    label: &str,
-    value: impl Into<SharedString>,
-    size: TypeStep,
-    detail: Option<Div>,
-) -> Div {
-    stat_col(t, label, value, "", size, 6., detail)
-}
-
-pub fn stat_at(
-    t: &Theme,
-    label: &str,
-    value: impl Into<SharedString>,
-    unit: &str,
-    detail: Option<Div>,
-    step: TypeStep,
-) -> Div {
-    stat_col(t, label, value, unit, step, if step.size < ty::X2XL.size { 4. } else { 6. }, detail)
-}
-
-pub fn detail_line(content: impl IntoElement) -> Div {
-    div().h(px(ty::SM.line)).w_full().row().child(content)
-}
-
-pub fn baseline_lift(big: TypeStep, small: TypeStep) -> f32 {
-    let from_bottom = |s: TypeStep| (s.line - s.size) / 2. + 0.2 * s.size;
-    (from_bottom(big) - from_bottom(small)).max(0.)
+        },
+    )
 }
 
 pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: TypeStep) -> Div {
@@ -296,26 +196,12 @@ pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: Typ
         vec![((total / 3600).to_string(), "h"), (format!("{:02}", total / 60 % 60), "m")]
     };
     let lift = baseline_lift(s, unit_step);
-    div().bottom_row(5.).whitespace_nowrap().children(parts.into_iter().map(|(v, u)| {
+    div().bottom_row(5.).nw().children(parts.into_iter().map(|(v, u)| {
         div().bottom_row(1.).pair(
             text(s, t.text_primary).tnum().child(v),
             text(unit_step, t.text_tertiary).pb(px(lift)).child(u),
         )
     }))
-}
-
-pub fn kv(t: &Theme, key: &str, value: impl IntoElement) -> Div {
-    div()
-        .row()
-        .justify_between()
-        .gap(px(12.))
-        .min_h(px(28.))
-        .child(text(ty::SM, t.text_tertiary).flex_none().child(key.to_string()))
-        .child(div().min_w_0().flex().justify_end().child(value))
-}
-
-pub fn panel(t: &Theme) -> Div {
-    div().bg(t.bg_panel).border_1().border_color(t.line_default).rounded(px(radius::LG))
 }
 
 pub fn chart_section(
@@ -327,25 +213,19 @@ pub fn chart_section(
     plot: impl IntoElement,
     short: bool,
 ) -> Div {
-    div()
-        .w_full()
-        .col()
-        .min_w_0()
-        .child(
-            panel_header(t, title)
-                .child(sci(ty::SM, t.text_tertiary, sub.to_string()).font_weight(FontWeight::MEDIUM))
-                .when_some(action, |d, control| d.pair(div().flex_1(), control))
-                .when(short, |d| d.h(px(32.))),
-        )
-        .child(
-            div()
-                .h(px(if short { 24. } else { 28. }))
-                .px(px(16.))
-                .pt(px(if short { 4. } else { 6. }))
-                .row()
-                .child(legend),
-        )
-        .child(div().px(px(12.)).pb(px(6.)).child(plot))
+    div().w_full().col().min_w_0().trio(
+        panel_header(t, title)
+            .child(sci(ty::SM, t.text_tertiary, sub.to_string()).med())
+            .when_some(action, |d, control| d.pair(div().flex_1(), control))
+            .when(short, |d| d.h(px(32.))),
+        div()
+            .h(px(if short { 24. } else { 28. }))
+            .px(px(16.))
+            .pt(px(if short { 4. } else { 6. }))
+            .row()
+            .child(legend),
+        div().px(px(12.)).pb(px(6.)).child(plot),
+    )
 }
 
 pub fn panel_header(t: &Theme, title: &str) -> Div {
@@ -357,7 +237,7 @@ pub fn panel_header(t: &Theme, title: &str) -> Div {
         .px(px(16.))
         .border_b_1()
         .border_color(t.line_default)
-        .child(text(ty::MD, t.text_primary).font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
+        .child(text(ty::MD, t.text_primary).semi().child(title.to_string()))
 }
 
 pub fn vline(t: &Theme) -> Div {
@@ -377,19 +257,19 @@ pub fn progress(t: &Theme, frac: f32, color: Hsla, height: f32) -> Div {
 
 fn pulse_opacity(el: Div, id: String, ms: u64, curve: impl Fn(f32) -> f32 + 'static) -> AnyElement {
     if reduce_motion() {
-        return el.into_any_element();
+        return el.any();
     }
     el.with_opacity_animation(
         folo_ui::ElementId::Name(id.into()),
         Animation::new(Duration::from_millis(ms)).repeat(),
         curve,
     )
-    .into_any_element()
+    .any()
 }
 
 pub fn skeleton(t: &Theme, id: impl Into<SharedString>) -> AnyElement {
     pulse_opacity(
-        div().size_full().rounded(px(radius::SM)).bg(t.bg_active),
+        div().size_full().rad(radius::SM).bg(t.bg_active),
         format!("skel-{}", id.into()),
         1400,
         |p| 0.55 + 0.45 * ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5),
@@ -413,10 +293,7 @@ pub fn toned_empty_state(t: &Theme, icon_path: &'static str, title: &str, body: 
             .center()
             .child(icon(icon_path, 20., icon_fg)),
         div().col().items_center().gap(px(4.)).pair(
-            text(ty::LG, t.text_primary)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_center()
-                .child(title.to_string()),
+            text(ty::LG, t.text_primary).semi().text_center().child(title.to_string()),
             rich(t, ty::BASE, t.text_secondary, body).max_w(px(448.)),
         ),
     )
@@ -530,13 +407,19 @@ impl StatusKind {
     }
 }
 
-pub fn dot(color: Hsla, size: f32, live: bool, id: impl Into<SharedString>) -> AnyElement {
-    breathe(div().size(px(size)).flex_none().rounded_full().bg(color), live, id)
+crate::impl_fns! {
+    pub fn dot(color: Hsla, size: f32, live: bool, id: impl Into<SharedString>) -> AnyElement => breathe(div().size(px(size)).flex_none().rounded_full().bg(color), live, id);
+    pub fn status_cell(t: &Theme, kind: StatusKind, word: impl Into<SharedString>, id: impl Into<SharedString>) -> Div => div().row().gap(px(6.)).min_w_0().pair(status_mark(kind, kind.hue(t), id), text(ty::SM, kind.ink(t)).med().nw().child(word.into()));
+    pub fn status_badge_of(t: &Theme, kind: StatusKind, word: impl Into<SharedString>, id: impl Into<SharedString>) -> Div => { let (el, fg) = pill_text(t, kind.tone(), radius::FULL); el.pl(px(6.)).pr(px(8.)).gap(px(6.)).pair(status_mark(kind, fg, id), word.into()) };
+    pub fn badge(t: &Theme, label: impl Into<SharedString>, tone: Tone) -> Div => pill_text(t, tone, radius::XS).0.px(px(6.)).gap(px(5.)).child(label.into());
+    pub fn status_label(r: &Run) -> &'static str => r.cloud_pending().map_or(r.status.label(), |c| c.phase.label());
+    pub fn status_dot(t: &Theme, r: &Run, id: &str, stale: bool) -> Div => if stale { text(ty::SM, t.text_secondary).nw().child("Last known") } else { status_cell(t, StatusKind::of_run(r.status), status_label(r), format!("sd-{id}")) };
+    pub fn status_badge(t: &Theme, r: &Run, id: &str, stale: bool) -> Div => if stale { badge(t, format!("Last known · {}", status_label(r)), Tone::Warning) } else { status_badge_of(t, StatusKind::of_run(r.status), status_label(r), format!("badge-{id}")) };
 }
 
 fn breathe(el: Div, live: bool, id: impl Into<SharedString>) -> AnyElement {
     if !live {
-        return el.into_any_element();
+        return el.any();
     }
     pulse_opacity(el, format!("breathe-{}", id.into()), 2400, |p| {
         0.7 + 0.3 * (p * std::f32::consts::TAU).cos()
@@ -545,9 +428,7 @@ fn breathe(el: Div, live: bool, id: impl Into<SharedString>) -> AnyElement {
 
 pub fn status_mark(kind: StatusKind, color: Hsla, id: impl Into<SharedString>) -> AnyElement {
     let mark = match kind {
-        StatusKind::Queued => {
-            div().size(px(6.)).rounded_full().border_1().border_color(color).into_any_element()
-        }
+        StatusKind::Queued => div().size(px(6.)).rounded_full().border_col(color).any(),
         StatusKind::Running => div()
             .size(px(8.))
             .rounded_full()
@@ -555,48 +436,19 @@ pub fn status_mark(kind: StatusKind, color: Hsla, id: impl Into<SharedString>) -
             .border_color(color)
             .center()
             .child(breathe(div().size(px(4.)).rounded_full().bg(color), true, id))
-            .into_any_element(),
-        StatusKind::Stopping => div().size(px(6.)).rounded_full().bg(color).into_any_element(),
-        StatusKind::Completed => icon("icons/status-check.svg", 8., color).into_any_element(),
-        StatusKind::Failed => icon("icons/status-cross.svg", 8., color).into_any_element(),
-        StatusKind::Stopped => div().size(px(6.)).rounded(px(1.5)).bg(color).into_any_element(),
+            .any(),
+        StatusKind::Stopping => div().size(px(6.)).rounded_full().bg(color).any(),
+        StatusKind::Completed => icon("icons/status-check.svg", 8., color).any(),
+        StatusKind::Failed => icon("icons/status-cross.svg", 8., color).any(),
+        StatusKind::Stopped => div().size(px(6.)).rad(1.5).bg(color).any(),
     };
-    div().size(px(8.)).flex_none().center().child(mark).into_any_element()
-}
-
-pub fn status_cell(
-    t: &Theme,
-    kind: StatusKind,
-    word: impl Into<SharedString>,
-    id: impl Into<SharedString>,
-) -> Div {
-    div().row().gap(px(6.)).min_w_0().pair(
-        status_mark(kind, kind.hue(t), id),
-        text(ty::SM, kind.ink(t)).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(word.into()),
-    )
+    div().size(px(8.)).flex_none().center().child(mark).any()
 }
 
 fn pill_text(t: &Theme, tone: Tone, r: f32) -> (Div, Hsla) {
     let (bg, fg, _) = tone.colors(t);
-    let el = text(ty::SM, fg)
-        .font_weight(FontWeight::MEDIUM)
-        .h(px(20.))
-        .row()
-        .flex_none()
-        .rounded(px(r))
-        .bg(bg)
-        .whitespace_nowrap();
+    let el = text(ty::SM, fg).med().h(px(20.)).row().flex_none().rad(r).bg(bg).nw();
     (el, fg)
-}
-
-pub fn status_badge_of(
-    t: &Theme,
-    kind: StatusKind,
-    word: impl Into<SharedString>,
-    id: impl Into<SharedString>,
-) -> Div {
-    let (el, fg) = pill_text(t, kind.tone(), radius::FULL);
-    el.pl(px(6.)).pr(px(8.)).gap(px(6.)).pair(status_mark(kind, fg, id), word.into())
 }
 
 pub fn e2e_tag(t: &Theme, id: impl Into<SharedString>) -> folo_ui::Stateful<Div> {
@@ -605,13 +457,9 @@ pub fn e2e_tag(t: &Theme, id: impl Into<SharedString>) -> folo_ui::Stateful<Div>
         .tooltip(crate::controls::tip(crate::app::FoloApp::E2E_HELP, None))
         .flex_none()
         .px(px(4.))
-        .rounded(px(radius::XS))
+        .rad(radius::XS)
         .bg(t.bg_active)
         .child(text(ty::SM, t.text_secondary).child("e2e"))
-}
-
-pub fn badge(t: &Theme, label: impl Into<SharedString>, tone: Tone) -> Div {
-    pill_text(t, tone, radius::XS).0.px(px(6.)).gap(px(5.)).child(label.into())
 }
 
 pub fn badge_icon(t: &Theme, mark: &'static str, label: impl Into<SharedString>, tone: Tone) -> Div {
@@ -622,28 +470,9 @@ pub fn badge_icon(t: &Theme, mark: &'static str, label: impl Into<SharedString>,
         .row()
         .flex_none()
         .gap(px(5.))
-        .rounded(px(radius::XS))
+        .rad(radius::XS)
         .bg(bg)
-        .child(icon(mark, 12., fg))
-        .child(text(ty::SM, fg).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(label.into()))
-}
-
-pub fn status_label(r: &Run) -> &'static str {
-    r.cloud_pending().map_or(r.status.label(), |c| c.phase.label())
-}
-
-pub fn status_dot(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
-    if stale {
-        return text(ty::SM, t.text_secondary).whitespace_nowrap().child("Last known");
-    }
-    status_cell(t, StatusKind::of_run(r.status), status_label(r), format!("sd-{id}"))
-}
-
-pub fn status_badge(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
-    if stale {
-        return badge(t, format!("Last known · {}", status_label(r)), Tone::Warning);
-    }
-    status_badge_of(t, StatusKind::of_run(r.status), status_label(r), format!("badge-{id}"))
+        .pair(icon(mark, 12., fg), text(ty::SM, fg).med().nw().child(label.into()))
 }
 
 pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div {
@@ -658,7 +487,7 @@ pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div {
         text(ty::SM, t.text_secondary)
             .tnum()
             .w_fix(num_w)
-            .whitespace_nowrap()
+            .nw()
             .text_right()
             .child(format!("{} / {}", r.epoch, r.epochs)),
     )

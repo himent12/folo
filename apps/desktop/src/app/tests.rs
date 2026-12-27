@@ -11,10 +11,7 @@ use super::test_helpers::{AppHarness, down_err, err_load, mk_box, mk_sample, sec
 use super::{
     DeleteTarget, FoloApp, LogFilter, NewRunForm, PaletteTarget, Route, RunFilter, SampleView, ServerMode,
 };
-use crate::api::{
-    Backend, BenchSource, ImageInfo, IssueCounts, Loss, RunExt, RunMetrics, RunSamples, RunStatus, Step,
-    Subscription,
-};
+use crate::api::*;
 use crate::bench::{SourceChoice, SourceId};
 use crate::input::TextInput;
 use crate::store::{ImgKind, Load, RunData};

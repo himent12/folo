@@ -4,10 +4,7 @@
 //! reused, and `finish_frame` drops anything unused so steady frames shape nothing.
 
 use super::fx_hash::FxHashMap;
-use crate::{
-    DecorationRun, FontId, FontRun, LineLayout, Pixels, ShapedLine, SharedString, TextRun, TextSystem,
-    WrappedLine, WrappedLineLayout, px,
-};
+use crate::*;
 use anyhow::Result;
 use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -153,7 +150,7 @@ struct CacheKeyRef<'a> {
     font_generation: u64,
 }
 
-impl_borrowed_key!(
+crate::impl_borrowed_key!(
     trait AsCacheKeyRef,
     as_cache_key_ref,
     CacheKey,

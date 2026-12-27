@@ -19,10 +19,8 @@ use crate::screens::kit::prelude::*;
 use folo_ui::{RenderImage, canvas};
 
 use crate::api::{ApiError, ImageInfo};
-use crate::app::FoloApp;
 use crate::store::ImgKind;
-use crate::theme::{Theme, size, theme, ty};
-use crate::ui::*;
+use crate::theme::size;
 use crate::viz::{DrawBox, Fit, paint_image_with_boxes};
 
 pub use first_step::FirstStep;
@@ -50,33 +48,21 @@ pub fn detail_header(
     subtitle: impl IntoElement,
     actions: Vec<AnyElement>,
 ) -> Div {
-    div()
-        .min_w_0()
-        .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(16.))
-        .pb(px(4.))
-        .child(
-            div()
-                .col()
-                .flex_1()
-                .gap(px(4.))
-                .min_w_0()
-                .child(div().h(px(ty::X2XL.line)).w_full().row().min_w_0().child(title))
-                .child(div().text_color(t.text_secondary).step(ty::BASE).min_w_0().child(subtitle)),
-        )
-        .child(
-            div()
-                .ml_auto()
-                .min_h(px(ty::X2XL.line))
-                .min_w_0()
-                .row()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(8.))
-                .children(actions),
-        )
+    div().min_w_0().flex().items_start().justify_between().gap(px(16.)).pb(px(4.)).pair(
+        div().col().flex_1().gap(px(4.)).min_w_0().pair(
+            div().h(px(ty::X2XL.line)).w_full().row().min_w_0().child(title),
+            div().text_color(t.text_secondary).step(ty::BASE).min_w_0().child(subtitle),
+        ),
+        div()
+            .ml_auto()
+            .min_h(px(ty::X2XL.line))
+            .min_w_0()
+            .row()
+            .flex_wrap()
+            .justify_end()
+            .gap(px(8.))
+            .children(actions),
+    )
 }
 
 impl FoloApp {
@@ -91,8 +77,8 @@ impl FoloApp {
         labels: bool,
         fit: Fit,
         reveal: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         self.tile_with_classes(dataset, meta, None, boxes, labels, fit, reveal, cx)
     }
 
@@ -108,8 +94,8 @@ impl FoloApp {
         labels: bool,
         fit: Fit,
         reveal: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let img = self.image(dataset, &meta.id, ImgKind::Thumb, cx);
         let dims = (meta.width as f32, meta.height as f32);
@@ -166,14 +152,8 @@ impl FoloApp {
     }
 
     /// A centred error panel with retry.
-    pub fn error_panel(
-        &self,
-        e: &ApiError,
-        retry_key: &str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.error_panel_for(None, e, retry_key, window, cx)
+    pub fn error_panel(&self, e: &ApiError, retry_key: &str, w: &Window, cx: &mut Cx<'_>) -> El {
+        self.error_panel_for(None, e, retry_key, w, cx)
     }
 
     /// Give a failed section its own title while retaining the connection diagnosis.
@@ -183,8 +163,8 @@ impl FoloApp {
         e: &ApiError,
         retry_key: &str,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         // The address answered, but not as folo serve: the health check says so, and what a page's
         // own call got back (a web page, another answer) would only say it couldn't read it.
@@ -194,11 +174,9 @@ impl FoloApp {
         };
         let hint = match &self.start_error {
             // Nothing answers because the local server didn't start: why, not "start it yourself" alone.
-            Some(why) if e.code == "server_unreachable" => {
-                format!(
-                    "Couldn't start folo serve: {why}. Start one yourself, or switch to the built-in demo in Settings."
-                )
-            }
+            Some(why) if e.code == "server_unreachable" => format!(
+                "Couldn't start folo serve: {why}. Start one yourself, or switch to the built-in demo in Settings."
+            ),
             _ => e.hint.clone().unwrap_or_else(|| format!("Error code {}", e.code)),
         };
         let retry = self
@@ -226,10 +204,10 @@ impl FoloApp {
                             .pair(settings.h(px(size::CONTROL_LG)), retry.h(px(size::CONTROL_LG))),
                     ),
             )
-            .into_any_element()
+            .any()
     }
 
-    pub fn retry_all(&mut self, cx: &mut Context<Self>) {
+    pub fn retry_all(&mut self, cx: &mut Cx<'_>) {
         use crate::store::Load;
         *self.ds_filter_cache.borrow_mut() = None;
         *self.ds_split_counts.borrow_mut() = None;
@@ -288,8 +266,8 @@ impl FoloApp {
 
 /// A painted image whose pixels failed to load, marked so over its placeholder: an image glyph and,
 /// with `words` (a tile tall enough), "Image unavailable". Without the mark it reads as loading.
-pub fn unavailable_over(t: &Theme, painted: AnyElement, words: bool) -> AnyElement {
-    div().size_full().relative().pair(painted, unavailable_mark(t, words)).into_any_element()
+pub fn unavailable_over(t: &Theme, painted: AnyElement, words: bool) -> El {
+    div().size_full().relative().pair(painted, unavailable_mark(t, words)).any()
 }
 
 /// The mark of [`unavailable_over`] alone, laid over its positioned parent: for a frame whose size
@@ -316,7 +294,7 @@ pub fn image_canvas(
     fit: Fit,
     labels: bool,
     reveal: bool,
-) -> AnyElement {
+) -> El {
     let t = *t;
     canvas(
         |_, _, _| (),
@@ -339,7 +317,7 @@ pub fn image_canvas(
         },
     )
     .size_full()
-    .into_any_element()
+    .any()
 }
 
 /// Shimmering placeholder blocks shaped like a panel of rows.
@@ -362,8 +340,7 @@ pub fn loading_rows(t: &Theme, id: &str, rows: usize) -> Div {
                     .min_w_0()
                     .child(skeleton(t, format!("{id}-b{i}"))),
             )
-            .child(div().flex_1())
-            .child(div().h(px(10.)).w_fix(48.).child(skeleton(t, format!("{id}-c{i}"))))
+            .pair(div().flex_1(), div().h(px(10.)).w_fix(48.).child(skeleton(t, format!("{id}-c{i}"))))
     }))
 }
 
@@ -371,13 +348,10 @@ pub fn loading_rows(t: &Theme, id: &str, rows: usize) -> Div {
 pub fn cell2(t: &Theme, primary: impl Into<SharedString>, secondary: impl Into<SharedString>) -> Div {
     // It takes the row's remaining width (basis 0), so its ellipses cut only where the row ends,
     // not at the text's own minimum.
-    div()
-        .flex_1()
-        .flex_basis(px(0.))
-        .col()
-        .min_w_0()
-        .child(text(ty::BASE, t.text_primary).med().ellipsis().child(primary.into()))
-        .child(sm(t.text_tertiary, secondary.into()).ellipsis())
+    div().flex_1().flex_basis(px(0.)).col().min_w_0().pair(
+        text(ty::BASE, t.text_primary).med().ellipsis().child(primary.into()),
+        sm(t.text_tertiary, secondary.into()).ellipsis(),
+    )
 }
 
 /// Table header cell (design §2 Tables: the head row in `sm` secondary ink).

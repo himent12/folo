@@ -28,23 +28,18 @@ pub enum RlTab {
 }
 
 impl RlTab {
+    const ALL: [Self; 3] = [Self::Studio, Self::Runs, Self::Policies];
+
     pub fn index(self) -> usize {
-        match self {
-            Self::Studio => 0,
-            Self::Runs => 1,
-            Self::Policies => 2,
-        }
+        self as usize
     }
 
     pub fn from_index(i: usize) -> Self {
-        match i {
-            1 => Self::Runs,
-            2 => Self::Policies,
-            _ => Self::Studio,
-        }
+        Self::ALL.get(i).copied().unwrap_or(Self::Studio)
     }
 }
 
+crate::struct_defaults! {
 /// All RL screen state held per connected server.
 pub struct RlState {
     pub epoch: u64,
@@ -52,9 +47,9 @@ pub struct RlState {
 
     // Coding agent selection (Claude Code / Codex / Antigravity)
     pub agents: Load<Vec<LabelAgent>>,
-    pub agent_id: LabelAgentId,
+    pub agent_id: LabelAgentId = LabelAgentId::Codex,
     pub model_idx: usize,
-    pub effort: LabelEffort,
+    pub effort: LabelEffort = LabelEffort::Medium,
     pub fast: bool,
 
     // Base models & environments
@@ -70,8 +65,8 @@ pub struct RlState {
 
     // Agent environment generation form
     pub goal: String,
-    pub count: u32,
-    pub difficulty_spread: String,
+    pub count: u32 = 4,
+    pub difficulty_spread: String = "curriculum".into(),
     pub generating: bool,
     pub gen_seq: u64,
     pub last_rationale: Option<String>,
@@ -79,12 +74,12 @@ pub struct RlState {
     pub gen_error: Option<String>,
 
     // Training form & live tracking
-    pub preset: RlPreset,
-    pub iterations: u32,
-    pub episodes_per_env: u32,
-    pub dyna_rounds: u32,
-    pub horizon: u32,
-    pub adapt_epochs: u32,
+    pub preset: RlPreset = RlPreset::Balanced,
+    pub iterations: u32 = 20,
+    pub episodes_per_env: u32 = 4,
+    pub dyna_rounds: u32 = 2,
+    pub horizon: u32 = 6,
+    pub adapt_epochs: u32 = 1,
     pub runs: Load<Vec<RlRun>>,
     pub active_run_id: Option<String>,
     pub active_metrics: Option<RlRunMetrics>,
@@ -97,82 +92,18 @@ pub struct RlState {
     pub events: Option<(String, RlSubscription)>,
     pub subscribing: Option<String>,
 }
-
-impl Default for RlState {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            tab: RlTab::Studio,
-            agents: Load::Idle,
-            agent_id: LabelAgentId::Codex,
-            model_idx: 0,
-            effort: LabelEffort::Medium,
-            fast: false,
-            base_models: Load::Idle,
-            selected_base_id: None,
-            envs: Load::Idle,
-            selected_env_ids: BTreeSet::new(),
-            env_selection_touched: false,
-            previews: HashMap::new(),
-            preview_images: HashMap::new(),
-            preview_loading: HashSet::new(),
-            preview_failed: HashSet::new(),
-            goal: String::new(),
-            count: 4,
-            difficulty_spread: "curriculum".into(),
-            generating: false,
-            gen_seq: 0,
-            last_rationale: None,
-            last_usage: None,
-            gen_error: None,
-            preset: RlPreset::Balanced,
-            iterations: 20,
-            episodes_per_env: 4,
-            dyna_rounds: 2,
-            horizon: 6,
-            adapt_epochs: 1,
-            runs: Load::Idle,
-            active_run_id: None,
-            active_metrics: None,
-            policies: Load::Idle,
-            starting_run: false,
-            run_error: None,
-            busy_runs: HashSet::new(),
-            busy_envs: HashSet::new(),
-            busy_policies: HashSet::new(),
-            events: None,
-            subscribing: None,
-        }
-    }
 }
 
 impl RlState {
     /// Applies a preset's default iteration/rollout/Dyna/horizon/adaptation budgets.
     pub fn apply_preset(&mut self, preset: RlPreset) {
         self.preset = preset;
-        match preset {
-            RlPreset::Fast => {
-                self.iterations = 8;
-                self.episodes_per_env = 2;
-                self.dyna_rounds = 1;
-                self.horizon = 4;
-                self.adapt_epochs = 1;
-            }
-            RlPreset::Balanced => {
-                self.iterations = 20;
-                self.episodes_per_env = 4;
-                self.dyna_rounds = 2;
-                self.horizon = 6;
-                self.adapt_epochs = 1;
-            }
-            RlPreset::Sota => {
-                self.iterations = 50;
-                self.episodes_per_env = 8;
-                self.dyna_rounds = 4;
-                self.horizon = 10;
-                self.adapt_epochs = 3;
-            }
-        }
+        (self.iterations, self.episodes_per_env, self.dyna_rounds, self.horizon, self.adapt_epochs) =
+            match preset {
+                RlPreset::Fast => (8, 2, 1, 4, 1),
+                RlPreset::Balanced => (20, 4, 2, 6, 1),
+                RlPreset::Sota => (50, 8, 4, 10, 3),
+            };
     }
 
     /// Currently selected coding agent entry, falling back to the first available or first listed.

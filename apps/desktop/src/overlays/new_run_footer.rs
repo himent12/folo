@@ -4,11 +4,6 @@
 use crate::screens::kit::prelude::*;
 
 use crate::api::RunStatus;
-use crate::app::{FoloApp, Route, act};
-use crate::controls::Btn;
-use crate::store::Load;
-use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::*;
 
 use super::{danger_wrap, field_label, help_wrap, muted_box, two_col};
 
@@ -85,11 +80,11 @@ impl FoloApp {
         &mut self,
         cloud: Option<&crate::api::CloudConnection>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         use crate::cloud::ComputeField;
         let t = theme(cx);
-        let Some(f) = self.new_run.as_ref() else { return div().into_any_element() };
+        let Some(f) = self.new_run.as_ref() else { return div().any() };
         let width = self.colab_swarm_size();
         let (offer_id, hours, hours_input, hours_bad, compute_error) =
             (f.offer.clone(), f.max_hours, f.hours_input.clone(), f.hours_invalid, f.compute_error.clone());
@@ -115,7 +110,9 @@ impl FoloApp {
             }
             Some(_) => "That server trains it, in its own queue".into(),
         };
-        let left = vstack(8.).child(field_label(&t, "Run on")).child(run_on).child(
+        let left = vstack(8.).trio(
+            field_label(&t, "Run on"),
+            run_on,
             match error_on(ComputeField::RunOn) {
                 Some(e) => danger_wrap(&t, e),
                 None => help_wrap(&t, run_on_help),
@@ -128,7 +125,7 @@ impl FoloApp {
                     .mt(px(24.))
                     .px(px(4.))
                     .mx(px(-4.))
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg_hover))
                     .child(hstack(4.).pair(
@@ -140,7 +137,7 @@ impl FoloApp {
                     this.navigate(Route::Settings, w, cx);
                 })
             });
-            return two_col(left, div().children(right)).into_any_element();
+            return two_col(left, div().children(right)).any();
         };
         let offers = self.cloud.offers.get(&conn.id).cloned().unwrap_or(Load::Loading);
         let offer =
@@ -168,7 +165,7 @@ impl FoloApp {
                         self.kit(window, cx)
                             .retry("nr-offers-retry", move |this, _, cx| this.ensure_offers(&id, true, cx)),
                     )
-                    .into_any_element()
+                    .any()
             }
             _ => muted_box(
                 &t,
@@ -178,7 +175,7 @@ impl FoloApp {
             )
             .bg(t.bg_inset)
             .border_color(t.line_default)
-            .into_any_element(),
+            .any(),
         };
         let gpu_help = match (error_on(ComputeField::Gpu), &offer) {
             (Some(e), _) => danger_wrap(&t, e),
@@ -191,7 +188,7 @@ impl FoloApp {
             }
             _ => help_wrap(&t, "Billed by the hour while its instance exists"),
         };
-        let right = vstack(8.).child(field_label(&t, "GPU")).child(gpu).child(gpu_help);
+        let right = vstack(8.).trio(field_label(&t, "GPU"), gpu, gpu_help);
         let bad = hours_bad || error_on(ComputeField::StopAfter).is_some();
         let hours_box = self
             .dialog_input_box(
@@ -215,14 +212,15 @@ impl FoloApp {
             (true, None) => "At this limit, FOLO requests shutdown and release. Billing can continue until release is confirmed.".into(),
             (false, _) => "FOLO requests a stop at this time. You manage the remote server.".into(),
         };
-        let stop_after = hstack(12.)
-            .child(field_label(&t, "Stop after").flex_none())
-            .child(hstack(6.).flex_none().pair(hours_box, sm(t.text_secondary, "hours")))
-            .child(match error_on(ComputeField::StopAfter) {
+        let stop_after = hstack(12.).trio(
+            field_label(&t, "Stop after").flex_none(),
+            hstack(6.).flex_none().pair(hours_box, sm(t.text_secondary, "hours")),
+            match error_on(ComputeField::StopAfter) {
                 Some(e) => danger_wrap(&t, e).grow(),
                 None if hours_bad => danger_wrap(&t, "Enter hours from 0.25 to 720").grow(),
                 None => help_wrap(&t, limit).grow(),
-            });
+            },
+        );
         let swarm = self.colab_swarm_available().then(|| {
             let label = |n| if n == 1 { "1 GPU".to_owned() } else { format!("{n} GPUs") };
             let choices = (1..=folo_api::MAX_SWARM_SIZE).map(|n| (label(n).into(), None)).collect();
@@ -242,10 +240,11 @@ impl FoloApp {
             } else {
                 "Each GPU trains a different shard at the batch size above. Each runtime uses paid units."
             };
-            hstack(12.)
-                .child(field_label(&t, "GPU swarm").flex_none())
-                .child(fixed_cell(120., pick))
-                .child(help_wrap(&t, help).grow())
+            hstack(12.).trio(
+                field_label(&t, "GPU swarm").flex_none(),
+                fixed_cell(120., pick),
+                help_wrap(&t, help).grow(),
+            )
         });
         let recovery = self.preemption_retries().map(|count| {
             let label = |n| match n {
@@ -270,9 +269,7 @@ impl FoloApp {
             };
             let name = if width > 1 { "Swarm retries" } else { "Spot auto-resume" };
             hstack(12.)
-                .child(field_label(&t, name).flex_none())
-                .child(fixed_cell(120., pick))
-                .child(match error_on(ComputeField::Retries) {
+                .trio(field_label(&t, name).flex_none(), fixed_cell(120., pick), match error_on(ComputeField::Retries) {
                     Some(e) => danger_wrap(&t, e).grow(),
                     None => help_wrap(&t, help).grow(),
                 })
@@ -282,7 +279,7 @@ impl FoloApp {
             .children(swarm)
             .child(stop_after)
             .children(recovery)
-            .into_any_element()
+            .any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -292,10 +289,10 @@ impl FoloApp {
         presets: &'static [u32],
         val: u32,
         custom: Option<u32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
         fields: fn(&mut crate::app::NewRunForm) -> (&mut usize, &mut Option<u32>),
-    ) -> AnyElement {
+    ) -> El {
         let mut vals = presets.to_vec();
         if let Some(cv) = custom
             && !vals.contains(&cv)
@@ -306,7 +303,7 @@ impl FoloApp {
         let sel = vals.iter().position(|&v| v == val).unwrap_or(0);
         let labels: Vec<String> = vals.iter().map(u32::to_string).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.kit(window, cx)
+        self.kit(w, cx)
             .seg_fill(key, &refs, sel, &[], move |this, i, _| {
                 if let Some(f) = this.new_run.as_mut()
                     && let Some(&v) = vals.get(i)
@@ -318,7 +315,7 @@ impl FoloApp {
                     }
                 }
             })
-            .into_any_element()
+            .any()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -331,8 +328,8 @@ impl FoloApp {
         cloud_offer: Option<crate::api::CloudOffer>,
         amp_why: Option<String>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let f = self.new_run.as_ref().unwrap();
         let width = self.colab_swarm_size();
         let colab = cloud.as_ref().is_some_and(|c| c.provider == "colab");
@@ -495,22 +492,18 @@ impl FoloApp {
                 None,
             ),
         };
-        let estimate_line = hstack(8.)
-            .id("nr-estimate")
-            .when_some(note, |d, n| d.tooltip(crate::controls::tip(n, None)))
-            .min_w_0()
-            .child(icon(
+        let estimate_line = hstack(8.).id("nr-estimate").when_some(note, |d, n| d.tip(n)).min_w_0().pair(
+            icon(
                 if fits { "icons/timer.svg" } else { "icons/triangle-alert.svg" },
                 14.,
                 if fits { t.text_tertiary } else { t.warning_solid },
-            ))
-            .child(
-                div()
-                    .col()
-                    .min_w_0()
-                    .child(sm_tnum(if fits { t.text_secondary } else { t.warning_text }, headline).nw())
-                    .child_if(!basis.is_empty(), || sm(t.text_tertiary, basis).nw()),
-            );
+            ),
+            div()
+                .col()
+                .min_w_0()
+                .child(sm_tnum(if fits { t.text_secondary } else { t.warning_text }, headline).nw())
+                .child_if(!basis.is_empty(), || sm(t.text_tertiary, basis).nw()),
+        );
         let close = act(|this, w, cx| this.close_new_run(w, cx));
         let cancel = self.button("nr-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
         let busy_with = self
@@ -570,16 +563,14 @@ impl FoloApp {
             let fact = |name: &'static str, value: SharedString| {
                 hstack(6.)
                     .flex_none()
-                    .child(sm(t.text_tertiary, name).nw())
-                    .child(sm_tnum(t.text_primary, value).med().nw())
+                    .pair(sm(t.text_tertiary, name).nw(), sm_tnum(t.text_primary, value).med().nw())
             };
             hstack(24.)
                 .pb(px(10.))
                 .mb(px(2.))
                 .border_b_1()
                 .border_color(t.line_subtle)
-                .child(fact("Runs on", on.into()))
-                .child(fact(if colab { "Billing" } else { "Est. cost" }, est_cost).child(
+                .trio(fact("Runs on", on.into()), fact(if colab { "Billing" } else { "Est. cost" }, est_cost).child(
                     div().size(px(20.)).flex_none().center().child(self.help_icon(
                         "nr-help-cost",
                         if colab { "Each runtime uses compute units throughout setup and training." }
@@ -587,8 +578,7 @@ impl FoloApp {
                         window,
                         cx,
                     )),
-                ))
-                .child(fact(if price.is_some() { "Est. at limit" } else { "Stop after" }, limit_text(price, hours, hours_bad).into()))
+                ), fact(if price.is_some() { "Est. at limit" } else { "Stop after" }, limit_text(price, hours, hours_bad).into()))
         });
         let short = window.viewport_size().height < px(760.);
         let footer = vstack(if short { 6. } else { 10. })
@@ -601,7 +591,7 @@ impl FoloApp {
             .children(cost_facts)
             .child(hstack(12.).justify_between().pair(
                 estimate_line.flex_1(),
-                hstack(8.).flex_none().child(cancel).child(start).child(shortcut(&t, &["Ctrl", "Enter"])),
+                hstack(8.).flex_none().trio(cancel, start, shortcut(&t, &["Ctrl", "Enter"])),
             ));
         let target = match (&busy_with, &runs_on) {
             (_, Some(on)) => on.clone(),

@@ -128,24 +128,15 @@ pub struct AppCell {
 }
 
 impl AppCell {
-    /// Borrows the app.
-    #[track_caller]
-    pub fn borrow(&self) -> Ref<'_, App> {
-        self.app.borrow()
-    }
-
-    /// Borrows the app mutably (panics on a re-entrant borrow).
-    #[track_caller]
-    pub fn borrow_mut(&self) -> RefMut<'_, App> {
-        self.app.borrow_mut()
-    }
-
-    pub(crate) fn try_borrow(&self) -> Option<Ref<'_, App>> {
-        self.app.try_borrow().ok()
-    }
-
-    pub(crate) fn try_borrow_mut(&self) -> Option<RefMut<'_, App>> {
-        self.app.try_borrow_mut().ok()
+    crate::impl_fns! {
+        /// Borrows the app.
+        #[track_caller] pub fn borrow(&self) -> Ref<'_, App> => self.app.borrow();
+        /// Borrows the app mutably (panics on a re-entrant borrow).
+        #[track_caller] pub fn borrow_mut(&self) -> RefMut<'_, App> => self.app.borrow_mut();
+        pub(crate) fn try_borrow(&self) -> Option<Ref<'_, App>> => self.app.try_borrow().ok();
+        pub(crate) fn try_borrow_mut(&self) -> Option<RefMut<'_, App>> => self.app.try_borrow_mut().ok();
+        /// Runs `f` with the app, then flushes its effects.
+        #[track_caller] pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R => self.borrow_mut().update(f);
     }
 
     #[cfg(windows)]
@@ -154,12 +145,6 @@ impl AppCell {
         if !pending.contains(&window) {
             pending.push(window);
         }
-    }
-
-    /// Runs `f` with the app, then flushes its effects.
-    #[track_caller]
-    pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        self.borrow_mut().update(f)
     }
 }
 
@@ -175,18 +160,25 @@ pub(crate) type LocalBoxFuture = std::pin::Pin<Box<dyn Future<Output = ()> + 'st
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
+crate::struct_defaults! {
 /// The app: entities, windows, globals, keymap, executors, the platform.
-pub struct App {
-    pub(crate) this: Weak<AppCell>,
-    pub(crate) platform: Rc<dyn Platform>,
-    pub(crate) text_system: Arc<TextSystem>,
-    pub(crate) asset_source: Arc<dyn AssetSource>,
-    pub(crate) background_executor: BackgroundExecutor,
-    pub(crate) foreground_executor: ForegroundExecutor,
-    pub(crate) entities: EntityMap,
+pub struct App => fn defaults(
+    this: Weak<AppCell>,
+    platform: Rc<dyn Platform>,
+    text_system: Arc<TextSystem>,
+    asset_source: Arc<dyn AssetSource>,
+    dispatcher: Arc<dyn crate::PlatformDispatcher>,
+) {
+    pub(crate) this: Weak<AppCell> = this,
+    pub(crate) platform: Rc<dyn Platform> = platform,
+    pub(crate) text_system: Arc<TextSystem> = text_system,
+    pub(crate) asset_source: Arc<dyn AssetSource> = asset_source,
+    pub(crate) background_executor: BackgroundExecutor = BackgroundExecutor::new(dispatcher.clone()),
+    pub(crate) foreground_executor: ForegroundExecutor = ForegroundExecutor::new(dispatcher),
+    pub(crate) entities: EntityMap = EntityMap::new(),
     pub(crate) windows: HashMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_order: Vec<WindowId>,
-    pub(crate) next_window_id: u64,
+    pub(crate) next_window_id: u64 = 1,
     pub(crate) focus_handles: Arc<FocusMap>,
     pub(crate) globals_by_type: HashMap<TypeId, Box<dyn Any>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
@@ -199,12 +191,13 @@ pub struct App {
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
     pub(crate) quit_observers: SubscriberSet<(), QuitHandler>,
     pub(crate) window_closed_observers: SubscriberSet<(), WindowClosedHandler>,
-    pub(crate) propagate_event: bool,
+    pub(crate) propagate_event: bool = true,
     pub(crate) quitting: bool,
     pub(crate) pending_notifications: HashSet<crate::EntityId>,
     pub(crate) pending_global_notifications: HashSet<TypeId>,
     pub(crate) windows_need_refresh: bool,
     pub(crate) drawing_window: Option<WindowId>,
+}
 }
 
 macro_rules! forward_platform {
@@ -223,36 +216,7 @@ impl App {
         Rc::new_cyclic(|this| AppCell {
             #[cfg(windows)]
             pending_snapshots: RefCell::default(),
-            app: RefCell::new(App {
-                this: this.clone(),
-                platform,
-                text_system,
-                asset_source,
-                background_executor: BackgroundExecutor::new(dispatcher.clone()),
-                foreground_executor: ForegroundExecutor::new(dispatcher),
-                entities: EntityMap::new(),
-                windows: HashMap::new(),
-                window_order: Vec::new(),
-                next_window_id: 1,
-                focus_handles: Arc::default(),
-                globals_by_type: HashMap::new(),
-                keymap: Rc::default(),
-                global_action_listeners: HashMap::new(),
-                pending_effects: VecDeque::new(),
-                pending_updates: 0,
-                flushing_effects: false,
-                observers: SubscriberSet::new(),
-                event_listeners: SubscriberSet::new(),
-                global_observers: SubscriberSet::new(),
-                quit_observers: SubscriberSet::new(),
-                window_closed_observers: SubscriberSet::new(),
-                propagate_event: true,
-                quitting: false,
-                pending_notifications: HashSet::new(),
-                pending_global_notifications: HashSet::new(),
-                windows_need_refresh: false,
-                drawing_window: None,
-            }),
+            app: RefCell::new(App::defaults(this.clone(), platform, text_system, asset_source, dispatcher)),
         })
     }
 
@@ -268,14 +232,43 @@ impl App {
         result
     }
 
-    /// The background executor.
-    pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
-    }
-
-    /// The UI-thread executor.
-    pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+    crate::impl_fns! {
+        /// The background executor.
+        pub fn background_executor(&self) -> &BackgroundExecutor => &self.background_executor;
+        /// The UI-thread executor.
+        pub fn foreground_executor(&self) -> &ForegroundExecutor => &self.foreground_executor;
+        /// An `AsyncApp` for this app.
+        pub fn to_async(&self) -> AsyncApp => AsyncApp { app: self.this.clone(), background_executor: self.background_executor.clone(), foreground_executor: self.foreground_executor.clone() };
+        /// Runs `f` after the current effect flush.
+        pub fn defer(&mut self, f: impl FnOnce(&mut App) + 'static) => self.push_effect(Effect::Defer { callback: Box::new(f) });
+        /// The app-wide text system (fonts, metrics).
+        pub fn text_system(&self) -> &Arc<TextSystem> => &self.text_system;
+        /// The asset source.
+        pub fn asset_source(&self) -> &Arc<dyn AssetSource> => &self.asset_source;
+        /// Adds key bindings.
+        pub fn bind_keys(&mut self, bindings: impl IntoIterator<Item = KeyBinding>) => { self.keymap.borrow_mut().add_bindings(bindings); self.refresh_windows(); };
+        /// The keymap.
+        pub fn keymap(&self) -> Rc<RefCell<Keymap>> => self.keymap.clone();
+        /// Stops the mouse or key event being dispatched from reaching further listeners.
+        pub fn stop_propagation(&mut self) => self.propagate_event = false;
+        /// Lets the event continue to further listeners (undoes `stop_propagation`).
+        pub fn propagate(&mut self) => self.propagate_event = true;
+        /// Marks every window dirty (each draws at its next refresh).
+        pub fn refresh_windows(&mut self) => self.push_effect(Effect::RefreshWindows);
+        /// Makes a new focus handle.
+        pub fn focus_handle(&self) -> crate::FocusHandle => crate::FocusHandle::new(&self.focus_handles);
+        /// Releases the caller's reference to `image`.
+        pub fn drop_image(&mut self, image: Arc<crate::RenderImage>, _current_window: Option<&mut Window>) => drop(image);
+        /// Stores `global`, replacing any previous value of its type.
+        pub fn set_global<G: Global>(&mut self, global: G) => { self.globals_by_type.insert(TypeId::of::<G>(), Box::new(global)); self.push_effect(Effect::NotifyGlobalObservers { global_type: TypeId::of::<G>() }); };
+        /// The global of type `G`. Panics when there is none.
+        #[track_caller] pub fn global<G: Global>(&self) -> &G => self.try_global::<G>().expect("no global of this type has been set");
+        /// The global of type `G`, if set.
+        pub fn try_global<G: Global>(&self) -> Option<&G> => self.globals_by_type.get(&TypeId::of::<G>()).map(|g| g.downcast_ref::<G>().expect("global type"));
+        /// Whether a global of type `G` is set.
+        pub fn has_global<G: Global>(&self) -> bool => self.globals_by_type.contains_key(&TypeId::of::<G>());
+        /// Every open window, in the order opened.
+        pub fn windows(&self) -> Vec<AnyWindowHandle> => self.window_order.iter().filter_map(|id| self.windows.get(id)?.as_ref().map(|w| w.handle)).collect();
     }
 
     /// Spawns `f` on the UI thread with an `AsyncApp`.
@@ -287,90 +280,11 @@ impl App {
         self.foreground_executor.spawn(async move { f(&mut cx).await })
     }
 
-    /// An `AsyncApp` for this app.
-    pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: self.this.clone(),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
-    }
-
-    /// Runs `f` after the current effect flush.
-    pub fn defer(&mut self, f: impl FnOnce(&mut App) + 'static) {
-        self.push_effect(Effect::Defer { callback: Box::new(f) });
-    }
-
-    /// The app-wide text system (fonts, metrics).
-    pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
-    }
-
-    /// The asset source.
-    pub fn asset_source(&self) -> &Arc<dyn AssetSource> {
-        &self.asset_source
-    }
-
-    /// Adds key bindings.
-    pub fn bind_keys(&mut self, bindings: impl IntoIterator<Item = KeyBinding>) {
-        self.keymap.borrow_mut().add_bindings(bindings);
-        self.refresh_windows();
-    }
-
-    /// The keymap.
-    pub fn keymap(&self) -> Rc<RefCell<Keymap>> {
-        self.keymap.clone()
-    }
-
-    /// Stops the mouse or key event being dispatched from reaching further listeners.
-    pub fn stop_propagation(&mut self) {
-        self.propagate_event = false;
-    }
-
-    /// Lets the event continue to further listeners (undoes `stop_propagation`).
-    pub fn propagate(&mut self) {
-        self.propagate_event = true;
-    }
-
-    /// Marks every window dirty (each draws at its next refresh).
-    pub fn refresh_windows(&mut self) {
-        self.push_effect(Effect::RefreshWindows);
-    }
-
     /// Registers `on_closed` to run when a window has closed.
     pub fn on_window_closed(&self, on_closed: impl FnMut(&mut App) + 'static) -> Subscription {
         let (subscription, activate) = self.window_closed_observers.insert((), Box::new(on_closed));
         activate();
         subscription
-    }
-
-    /// Makes a new focus handle.
-    pub fn focus_handle(&self) -> crate::FocusHandle {
-        crate::FocusHandle::new(&self.focus_handles)
-    }
-
-    /// Releases the caller's reference to `image`.
-    pub fn drop_image(&mut self, image: Arc<crate::RenderImage>, _current_window: Option<&mut Window>) {
-        drop(image);
-    }
-
-    // --- Globals ---
-
-    /// Stores `global`, replacing any previous value of its type.
-    pub fn set_global<G: Global>(&mut self, global: G) {
-        self.globals_by_type.insert(TypeId::of::<G>(), Box::new(global));
-        self.push_effect(Effect::NotifyGlobalObservers { global_type: TypeId::of::<G>() });
-    }
-
-    /// The global of type `G`. Panics when there is none.
-    #[track_caller]
-    pub fn global<G: Global>(&self) -> &G {
-        self.try_global::<G>().expect("no global of this type has been set")
-    }
-
-    /// The global of type `G`, if set.
-    pub fn try_global<G: Global>(&self) -> Option<&G> {
-        self.globals_by_type.get(&TypeId::of::<G>()).map(|g| g.downcast_ref::<G>().expect("global type"))
     }
 
     /// The global of type `G`, mutably (observers are notified). Panics when there is none.
@@ -381,11 +295,6 @@ impl App {
             .get_mut(&TypeId::of::<G>())
             .and_then(|g| g.downcast_mut::<G>())
             .expect("no global of this type has been set")
-    }
-
-    /// Whether a global of type `G` is set.
-    pub fn has_global<G: Global>(&self) -> bool {
-        self.globals_by_type.contains_key(&TypeId::of::<G>())
     }
 
     /// Updates the global of type `G` (leased out for the call, so `f` gets the app too).
@@ -430,11 +339,6 @@ impl App {
                 }
             }
         })
-    }
-
-    /// Every open window, in the order opened.
-    pub fn windows(&self) -> Vec<AnyWindowHandle> {
-        self.window_order.iter().filter_map(|id| self.windows.get(id)?.as_ref().map(|w| w.handle)).collect()
     }
 
     pub(crate) fn update_window_id<T>(

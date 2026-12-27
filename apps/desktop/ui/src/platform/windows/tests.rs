@@ -25,19 +25,7 @@ fn bounds() -> Bounds<Pixels> {
 }
 
 fn hidden_params() -> WindowParams {
-    WindowParams {
-        bounds: bounds(),
-        titlebar: None,
-        kind: WindowKind::Normal,
-        is_movable: true,
-        is_resizable: true,
-        is_minimizable: true,
-        focus: false,
-        show: false,
-        display_id: None,
-        window_min_size: None,
-        app_id: None,
-    }
+    WindowParams { bounds: bounds(), focus: false, show: false, ..Default::default() }
 }
 
 fn open_app<V: Render + 'static>(

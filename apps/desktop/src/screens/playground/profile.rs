@@ -8,15 +8,10 @@ use crate::screens::kit::prelude::*;
 use folo_ui::AccessibleRole;
 
 use super::{between, card_box, col, hover_bg, label_med, row, surface, text_box, tnum_xs, wrap_row};
-use crate::api::{
-    EffectiveInference, InferencePreset, InferenceProfileReport, InferenceProfileRequest, InferenceTask,
-    Label, PredictInput, PresetProfileEntry,
-};
-use crate::app::{FoloApp, set_input};
-use crate::controls::{Btn, tip};
-use crate::store::Load;
+use crate::api::*;
+use crate::app::set_input;
+use crate::controls::tip;
 use crate::theme::{Theme, radius, size as tsize, theme, ty};
-use crate::ui::{ChildExt, LayoutExt, Tone, badge, flex_cell, icon, text};
 
 const QUICK_BUDGETS: [(&str, &str); 3] = [("16.7 ms", "16.7"), ("33.3 ms", "33.3"), ("100 ms", "100")];
 
@@ -48,6 +43,7 @@ impl PlayIou {
 }
 
 /// Transient UI and request state for the Playground latency-budget auto-profiler.
+#[derive(Default)]
 pub struct PlayProfileState {
     pub expanded: bool,
     pub report: Load<InferenceProfileReport>,
@@ -55,19 +51,6 @@ pub struct PlayProfileState {
     submitted_budget: Option<String>,
     pub seq: u64,
     pub line: Arc<AtomicU64>,
-}
-
-impl Default for PlayProfileState {
-    fn default() -> Self {
-        Self {
-            expanded: false,
-            report: Load::Idle,
-            input_error: None,
-            submitted_budget: None,
-            seq: 0,
-            line: Arc::new(AtomicU64::new(0)),
-        }
-    }
 }
 
 impl PlayProfileState {
@@ -161,15 +144,15 @@ fn preset_from_index(i: usize) -> InferencePreset {
     }
 }
 
-fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> AnyElement {
+fn render_effective_card(t: &Theme, eff: &EffectiveInference) -> El {
     let summary = format_effective_summary(eff);
     col(0.)
-        .child(xs_tnum(t.text_primary, summary).whitespace_normal())
+        .child(xs_tnum(t.text_primary, summary).wrap())
         .child_if(!eff.overrides.is_empty(), || {
             xs_wrap(t.text_tertiary, format!("Overrides: {}", eff.overrides.join(", ")))
         })
         .children(eff.notes.iter().map(|n| xs_wrap(t.text_tertiary, format!("• {n}"))))
-        .into_any_element()
+        .any()
 }
 
 impl FoloApp {
@@ -251,7 +234,7 @@ impl FoloApp {
     }
 
     /// Selects a Playground inference preset (`Fast`, `Balanced`, or `Accurate`) and reruns inference.
-    pub fn set_play_preset(&mut self, preset: InferencePreset, cx: &mut Context<Self>) {
+    pub fn set_play_preset(&mut self, preset: InferencePreset, cx: &mut Cx<'_>) {
         if self.play_presets_unavailable().is_some() && preset != InferencePreset::Fast {
             return;
         }
@@ -264,7 +247,7 @@ impl FoloApp {
     }
 
     /// Clears a manual NMS IoU override so the active preset's checkpoint-aware IoU applies again.
-    pub fn reset_play_iou_override(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_play_iou_override(&mut self, cx: &mut Cx<'_>) {
         if self.play_iou_override {
             self.clear_play_iou_override();
             self.refresh_play_inference(cx);
@@ -273,7 +256,7 @@ impl FoloApp {
     }
 
     /// Cancels an active device/model profiling run.
-    pub fn cancel_play_profile(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_play_profile(&mut self, cx: &mut Cx<'_>) {
         self.play_profile.seq += 1;
         let _ = crate::local::Ticket::take(&self.play_profile.line);
         if matches!(self.play_profile.report, Load::Loading) {
@@ -283,7 +266,7 @@ impl FoloApp {
     }
 
     /// Measures `Fast`, `Balanced`, and `Accurate` on the active device and model against the budget.
-    pub fn run_play_profile(&mut self, cx: &mut Context<Self>) {
+    pub fn run_play_profile(&mut self, cx: &mut Cx<'_>) {
         let Some(model_id) = self.play_model.clone() else { return };
         if self.play_profile_unavailable().is_some() {
             return;
@@ -343,9 +326,9 @@ impl FoloApp {
         t: &Theme,
         entry: &PresetProfileEntry,
         report: &InferenceProfileReport,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let preset = entry.preset;
         let is_rec = preset == report.recommended;
         let over = is_rec && report.meets_budget == Some(false);
@@ -362,7 +345,7 @@ impl FoloApp {
                 if is_active { t.accent_text } else { t.line_subtle },
                 radius::SM,
             )
-            .id(SharedString::from(key.clone()))
+            .id(key.clone())
             .pad_xy(8., 5.)
             .row()
             .gap(px(6.)),
@@ -377,23 +360,21 @@ impl FoloApp {
             ),
             None,
         ))
-        .child(
+        .trio(
             row(4.)
                 .grow()
                 .child(sm(t.text_primary, preset.label()).med())
                 .child_if(is_rec && !over, || badge(t, "Rec", Tone::Success))
                 .child_if(over, || badge(t, "Fastest (over)", Tone::Warning))
                 .child_if(is_active && !is_rec, || badge(t, "Override", Tone::Warning)),
+            tnum_xs(t.text_primary, format!("{:.2} ms", entry.median_ms)),
+            tnum_xs(t.text_tertiary, format!("p90 {:.2}", entry.p90_ms)),
         )
-        .child(tnum_xs(t.text_primary, format!("{:.2} ms", entry.median_ms)))
-        .child(tnum_xs(t.text_tertiary, format!("p90 {:.2}", entry.p90_ms)))
         .children(status);
-        self.kit(window, cx)
-            .bind_sm(row_el, &key, move |app, _, cx| app.set_play_preset(preset, cx))
-            .into_any_element()
+        self.kit(w, cx).bind_sm(row_el, &key, move |app, _, cx| app.set_play_preset(preset, cx)).any()
     }
 
-    pub(super) fn play_preset_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn play_preset_controls(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let presets_reason = self.play_presets_unavailable();
         let why_preset = presets_reason.map(SharedString::from);
@@ -420,7 +401,7 @@ impl FoloApp {
         });
         let toggle_el = hover_bg(&t, row(4.).id("play-profile-toggle").h(px(22.)).px(px(4.)))
             .accessible("Auto-profile latency budget", AccessibleRole::Toggle { on: expanded })
-            .when_some(eff_tip, |d, summary| d.tooltip(tip(summary, None)))
+            .when_some(eff_tip, |d, summary| d.tip(summary))
             .pair(
                 icon(
                     if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
@@ -430,9 +411,8 @@ impl FoloApp {
                 xs(t.text_secondary, "Auto-profile"),
             )
             .children(rec_badge);
-        let toggle = self.kit(window, cx).bind_sm(toggle_el, "play-profile-toggle", |app, _, cx| {
-            app.play_profile.expanded = !app.play_profile.expanded;
-            cx.notify();
+        let toggle = self.kit(window, cx).bind_sm(toggle_el, "play-profile-toggle", |app, _, _| {
+            app.play_profile.expanded = !app.play_profile.expanded
         });
 
         let profiler_body = expanded.then(|| {
@@ -465,8 +445,7 @@ impl FoloApp {
                 let mut u = self.kit(window, cx);
                 let mut chip = |key: &str, label: &'static str, value: &'static str| {
                     u.toggle_chip(key, label, cur_budget == value, move |app, _, cx| {
-                        set_input(&app.play_profile_budget, value, cx);
-                        cx.notify();
+                        set_input(&app.play_profile_budget, value, cx)
                     })
                 };
                 let choices =
@@ -513,8 +492,8 @@ impl FoloApp {
                     Some(
                         card_box(t.bg_inset, t.line_subtle, 8., 6.)
                             .child(tnum_xs(t.text_tertiary, meta))
-                            .child(col(4.).children(rows))
-                            .child(
+                            .trio(
+                                col(4.).children(rows),
                                 text(
                                     ty::XS,
                                     if rep.meets_budget == Some(false) {
@@ -523,19 +502,18 @@ impl FoloApp {
                                         t.text_secondary
                                     },
                                 )
-                                .whitespace_normal()
+                                .wrap()
                                 .child(rep.reason)
                                 .w_full(),
+                                div().flex().justify_end().child(apply_btn),
                             )
-                            .child(div().flex().justify_end().child(apply_btn))
-                            .into_any_element(),
+                            .any(),
                     )
                 }
-                Load::Loading => Some(
-                    muted_wrap(&t, "Warming up and measuring Fast, Balanced, and Accurate…")
-                        .into_any_element(),
-                ),
-                Load::Failed(err) => Some(xs_wrap(t.danger_text, err.message.clone()).into_any_element()),
+                Load::Loading => {
+                    Some(muted_wrap(&t, "Warming up and measuring Fast, Balanced, and Accurate…").any())
+                }
+                Load::Failed(err) => Some(xs_wrap(t.danger_text, err.message.clone()).any()),
                 Load::Idle => None,
             };
 
@@ -553,7 +531,7 @@ impl FoloApp {
             .children(eff_card)
             .child_some(presets_reason, |why| xs_wrap(t.warning_text, why))
             .children(profiler_body)
-            .into_any_element()
+            .any()
     }
 }
 

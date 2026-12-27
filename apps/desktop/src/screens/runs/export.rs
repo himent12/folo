@@ -3,14 +3,8 @@
 
 use crate::screens::kit::prelude::*;
 
-use crate::api::{
-    BestEpoch, ClassMetrics, Dataset, Epoch, Loss, Model, ModelSource, ResolvedTrain, Run, RunStatus,
-    TrainConfig,
-};
-use crate::app::FoloApp;
+use crate::api::*;
 use crate::screens::kit::{class_name as kit_class_name, cli_code_box, slugify};
-use crate::theme::theme;
-use crate::ui::*;
 
 /// Active tab of the Run Detail Checkpoint CLI quick-copy block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -339,7 +333,7 @@ impl FoloApp {
         build_checkpoint_cli(r, model, self.store.dataset_summary(&r.config.dataset_id), self.eval_split(r))
     }
 
-    fn export_run_epochs(&mut self, run_id: &str, cx: &mut Context<Self>) -> Option<(Run, Vec<Epoch>)> {
+    fn export_run_epochs(&mut self, run_id: &str, cx: &mut Cx<'_>) -> Option<(Run, Vec<Epoch>)> {
         let r = self.store.run(run_id)?.clone();
         let epochs = self.ready_run_data(run_id).map(|d| d.metrics.epochs.clone()).unwrap_or_default();
         if epochs.is_empty() {
@@ -354,7 +348,7 @@ impl FoloApp {
         Some((r, epochs))
     }
 
-    pub fn export_run_metrics_csv(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub fn export_run_metrics_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) {
         let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return };
         self.save_run_export_file(
             run_export_filename(&r, "metrics", "csv"),
@@ -365,7 +359,7 @@ impl FoloApp {
         );
     }
 
-    pub fn export_run_per_class_csv(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub fn export_run_per_class_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) {
         let Some(r) = self.store.run(run_id).cloned() else { return };
         let epochs = self.ready_run_data(run_id).map(|d| d.metrics.epochs.clone()).unwrap_or_default();
         let classes = self.run_classes(&r);
@@ -388,7 +382,7 @@ impl FoloApp {
         );
     }
 
-    pub fn export_run_metrics_json(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub fn export_run_metrics_json(&mut self, run_id: &str, cx: &mut Cx<'_>) {
         let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return };
         let (classes, ds_name) = (self.run_classes(&r), self.store.run_dataset_name(&r));
         match build_run_metrics_json(&r, &epochs, &classes, Some(&ds_name)) {
@@ -409,12 +403,12 @@ impl FoloApp {
         content: String,
         ok_title: &'static str,
         summary: String,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
     }
 
-    pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Context<Self>) {
+    pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Cx<'_>) {
         let Some(r) = self.store.run(run_id).cloned() else { return };
         let Some(bundle) = self.checkpoint_cli_for(&r) else {
             self.toast_detail(
@@ -444,12 +438,12 @@ impl FoloApp {
         r: &Run,
         epoch_count: usize,
         has_per_class: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        w: &Window,
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let (rid_csv, rid_pc, rid_json) = (r.id.clone(), r.id.clone(), r.id.clone());
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         let csv_tip = format!(
             "Save {} of training & validation metrics as CSV",
             counted(epoch_count as u64, "epoch", "epochs")
@@ -482,14 +476,14 @@ impl FoloApp {
             .child(csv_btn)
             .children(pc_btn)
             .child(json_btn)
-            .into_any_element()
+            .any()
     }
 
     pub(super) fn run_checkpoint_cli_panel(
         &self,
         r: &Run,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         let bundle = self.checkpoint_cli_for(r)?;
         let t = theme(cx);
@@ -499,7 +493,7 @@ impl FoloApp {
             CheckpointCliMode::Val => ("Copy val CLI", bundle.val.clone()),
             CheckpointCliMode::Predict => ("Copy predict CLI", bundle.predict.clone()),
         };
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         let seg = ui.seg_bool(
             "run-ckpt-cli-mode",
             ["Validate", "Predict"],
@@ -539,8 +533,8 @@ impl FoloApp {
             panel(&t)
                 .flex_none()
                 .col()
-                .child(panel_header(&t, "Checkpoint CLI").child(seg))
-                .child(
+                .pair(
+                    panel_header(&t, "Checkpoint CLI").child(seg),
                     vstack(8.)
                         .pad(12.)
                         .child(cli_code_box(&t, cmd, 10., 8.))
@@ -548,7 +542,7 @@ impl FoloApp {
                         .child_some(bundle.quote_note(mode), |n| xs_wrap(t.warning_text, n))
                         .child(div().flex().justify_end().child(copy_btn)),
                 )
-                .into_any_element(),
+                .any(),
         )
     }
 }

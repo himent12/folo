@@ -258,6 +258,13 @@ impl GenericRepetition for UniformRepeat {
     }
 }
 
+macro_rules! field_getters {
+    ($( $name:ident -> $ret:ty ),* $(,)?) => {$(
+        #[inline(always)]
+        fn $name(&self) -> $ret { self.$name }
+    )*};
+}
+
 impl CoreStyle for LayoutStyle {
     type CustomIdent = String;
 
@@ -272,49 +279,11 @@ impl CoreStyle for LayoutStyle {
     fn is_block(&self) -> bool {
         matches!(self.display, Display::Block)
     }
-    #[inline(always)]
-    fn overflow(&self) -> Point<Overflow> {
-        self.overflow
-    }
-    #[inline(always)]
-    fn scrollbar_width(&self) -> f32 {
-        self.scrollbar_width
-    }
-    #[inline(always)]
-    fn position(&self) -> Position {
-        self.position
-    }
-    #[inline(always)]
-    fn inset(&self) -> Rect<LengthPercentageAuto> {
-        self.inset
-    }
-    #[inline(always)]
-    fn size(&self) -> Size<Dimension> {
-        self.size
-    }
-    #[inline(always)]
-    fn min_size(&self) -> Size<Dimension> {
-        self.min_size
-    }
-    #[inline(always)]
-    fn max_size(&self) -> Size<Dimension> {
-        self.max_size
-    }
-    #[inline(always)]
-    fn aspect_ratio(&self) -> Option<f32> {
-        self.aspect_ratio
-    }
-    #[inline(always)]
-    fn margin(&self) -> Rect<LengthPercentageAuto> {
-        self.margin
-    }
-    #[inline(always)]
-    fn padding(&self) -> Rect<LengthPercentage> {
-        self.padding
-    }
-    #[inline(always)]
-    fn border(&self) -> Rect<LengthPercentage> {
-        self.border
+    field_getters! {
+        overflow -> Point<Overflow>, scrollbar_width -> f32, position -> Position,
+        inset -> Rect<LengthPercentageAuto>, size -> Size<Dimension>, min_size -> Size<Dimension>,
+        max_size -> Size<Dimension>, aspect_ratio -> Option<f32>, margin -> Rect<LengthPercentageAuto>,
+        padding -> Rect<LengthPercentage>, border -> Rect<LengthPercentage>,
     }
 }
 
@@ -322,48 +291,16 @@ impl BlockContainerStyle for LayoutStyle {}
 impl BlockItemStyle for LayoutStyle {}
 
 impl FlexboxContainerStyle for LayoutStyle {
-    #[inline(always)]
-    fn flex_direction(&self) -> FlexDirection {
-        self.flex_direction
-    }
-    #[inline(always)]
-    fn flex_wrap(&self) -> FlexWrap {
-        self.flex_wrap
-    }
-    #[inline(always)]
-    fn gap(&self) -> Size<LengthPercentage> {
-        self.gap
-    }
-    #[inline(always)]
-    fn align_content(&self) -> Option<AlignContent> {
-        self.align_content
-    }
-    #[inline(always)]
-    fn align_items(&self) -> Option<AlignItems> {
-        self.align_items
-    }
-    #[inline(always)]
-    fn justify_content(&self) -> Option<JustifyContent> {
-        self.justify_content
+    field_getters! {
+        flex_direction -> FlexDirection, flex_wrap -> FlexWrap, gap -> Size<LengthPercentage>,
+        align_content -> Option<AlignContent>, align_items -> Option<AlignItems>,
+        justify_content -> Option<JustifyContent>,
     }
 }
 
 impl FlexboxItemStyle for LayoutStyle {
-    #[inline(always)]
-    fn flex_basis(&self) -> Dimension {
-        self.flex_basis
-    }
-    #[inline(always)]
-    fn flex_grow(&self) -> f32 {
-        self.flex_grow
-    }
-    #[inline(always)]
-    fn flex_shrink(&self) -> f32 {
-        self.flex_shrink
-    }
-    #[inline(always)]
-    fn align_self(&self) -> Option<AlignSelf> {
-        self.align_self
+    field_getters! {
+        flex_basis -> Dimension, flex_grow -> f32, flex_shrink -> f32, align_self -> Option<AlignSelf>,
     }
 }
 
@@ -417,27 +354,12 @@ impl GridContainerStyle for LayoutStyle {
     fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> {
         Some(EmptyLineNames(PhantomData))
     }
-    #[inline(always)]
-    fn gap(&self) -> Size<LengthPercentage> {
-        self.gap
-    }
-    #[inline(always)]
-    fn align_content(&self) -> Option<AlignContent> {
-        self.align_content
-    }
-    #[inline(always)]
-    fn justify_content(&self) -> Option<JustifyContent> {
-        self.justify_content
-    }
-    #[inline(always)]
-    fn align_items(&self) -> Option<AlignItems> {
-        self.align_items
+    field_getters! {
+        gap -> Size<LengthPercentage>, align_content -> Option<AlignContent>,
+        justify_content -> Option<JustifyContent>, align_items -> Option<AlignItems>,
     }
 }
 
 impl GridItemStyle for LayoutStyle {
-    #[inline(always)]
-    fn align_self(&self) -> Option<AlignSelf> {
-        self.align_self
-    }
+    field_getters! { align_self -> Option<AlignSelf> }
 }

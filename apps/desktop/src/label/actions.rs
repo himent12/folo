@@ -3,14 +3,15 @@
 use folo_ui::{AppContext, Context, Entity, FocusHandle, Focusable, Window};
 
 use super::editor::{EditTool, PendingImageSwitch};
-use super::sync::{route_label, upsert_by_id};
+use super::sync::route_label;
 use super::{
     AddFolderForm, ExportDatasetForm, LABEL_VAL_FRACTIONS, LabelJobForm, SelectedBox, filter_label_images,
     validate_new_job,
 };
 use crate::api::*;
-use crate::app::{FoloApp, Route, act};
+use crate::app::{Cx, FoloApp, Route, act};
 use crate::input::TextInput;
+use crate::store::upsert_by_id;
 use crate::ui::Tone;
 
 // The native text field is single-line. Keep the original line breaks on
@@ -101,7 +102,7 @@ impl FoloApp {
     }
 
     /// Selects a specific image in the review workspace, resetting box selection, draft, and zoom.
-    pub fn select_label_image(&mut self, image_id: String, cx: &mut Context<Self>) {
+    pub fn select_label_image(&mut self, image_id: String, cx: &mut Cx<'_>) {
         (self.label.pending_advance, self.label.editor.pending_switch) = (None, None);
         if self.label.selected_image.as_deref() != Some(image_id.as_str()) {
             self.label.selected_image = Some(image_id);
@@ -114,7 +115,7 @@ impl FoloApp {
     }
 
     /// Steps through the filtered images (`delta = -1` prev, `+1` next).
-    pub fn step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Context<Self>) {
+    pub fn step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Cx<'_>) {
         let shown = self.current_filtered_label_images(job_id);
         if shown.is_empty() {
             return;
@@ -130,7 +131,7 @@ impl FoloApp {
     }
 
     /// Return a clean, reviewed frame to the review queue without rewriting its boxes or source.
-    pub(crate) fn mark_label_not_reviewed(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn mark_label_not_reviewed(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
         let Some(im) = self.label_image_by_id(job_id, image_id) else { return };
         if !im.reviewed
             || im.status != LabelImageStatus::Labeled
@@ -148,7 +149,7 @@ impl FoloApp {
     }
 
     /// Save edits or approve an unreviewed image, then advance. Reviewed frames need no write.
-    pub fn approve_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+    pub fn approve_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
         let Some(im) = self.label_image_by_id(job_id, image_id) else { return };
         if self.label_edit_blocked(job_id, im).is_some() {
             return;
@@ -208,7 +209,7 @@ impl FoloApp {
         req: UpdateLabelImage,
         advance_to: Option<String>,
         then_switch: Option<PendingImageSwitch>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let mseq = self.begin_label_mutation();
         let key = (job_id.to_string(), image_id.to_string());
@@ -315,7 +316,7 @@ impl FoloApp {
     }
 
     /// Removes an image from the labeling job (two-click confirmed).
-    pub fn delete_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+    pub fn delete_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
         if self.label.mutating {
             return;
         }
@@ -354,7 +355,7 @@ impl FoloApp {
     }
 
     /// Starts an agent labeling run on `job_id` for `scope`.
-    pub fn start_label_run(&mut self, job_id: &str, scope: LabelScope, cx: &mut Context<Self>) {
+    pub fn start_label_run(&mut self, job_id: &str, scope: LabelScope, cx: &mut Cx<'_>) {
         if self.label.starting {
             return;
         }
@@ -436,7 +437,7 @@ impl FoloApp {
     }
 
     /// Stops an active agent labeling run on `job_id`.
-    pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Context<Self>) {
+    pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Cx<'_>) {
         let seen = self.job_event_seq(job_id);
         self.run_busy_job_op(job_id, cx, Backend::stop_labeling, move |this, _, r, cx| match r {
             Ok(job) => {
@@ -460,7 +461,7 @@ impl FoloApp {
     }
 
     /// Deletes a labeling job (two-click confirmed).
-    pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Context<Self>) {
+    pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Cx<'_>) {
         if self.label.busy.contains(job_id) {
             return;
         }
@@ -482,10 +483,10 @@ impl FoloApp {
     fn capture_label_return_focus(
         &self,
         openers: &[&'static str],
-        window: &Window,
-        cx: &Context<Self>,
+        w: &Window,
+        cx: &Cx<'_>,
     ) -> Option<FocusHandle> {
-        let fh = window.focused(cx)?;
+        let fh = w.focused(cx)?;
         openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh)
     }
 
@@ -493,11 +494,11 @@ impl FoloApp {
         &mut self,
         target: Option<FocusHandle>,
         fallback_key: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx));
-        window.focus(&fh);
+        w.focus(&fh);
         self.verify_focus = Some(fh);
         cx.notify();
     }
@@ -507,7 +508,7 @@ impl FoloApp {
         path_input: Entity<TextInput>,
         seq: u64,
         is_new_job: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
             files: false,
@@ -536,7 +537,7 @@ impl FoloApp {
         .detach();
     }
 
-    fn fail_label_form(&mut self, kind: LabelFormKind, seq: u64, err: ApiError, cx: &mut Context<Self>) {
+    fn fail_label_form(&mut self, kind: LabelFormKind, seq: u64, err: ApiError, cx: &mut Cx<'_>) {
         let slot = match kind {
             LabelFormKind::NewJob => self
                 .label
@@ -569,10 +570,10 @@ impl FoloApp {
         openers: &[&'static str],
         placeholder: &'static str,
         initial: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> (u64, Entity<TextInput>, Option<FocusHandle>) {
-        let ret = self.capture_label_return_focus(openers, window, cx);
+        let ret = self.capture_label_return_focus(openers, w, cx);
         self.label.form_seq += 1;
         let input = cx.new(|cx| {
             let mut i = TextInput::new(placeholder, cx);
@@ -581,12 +582,12 @@ impl FoloApp {
             }
             i
         });
-        window.focus(&input.read(cx).focus_handle(cx));
+        w.focus(&input.read(cx).focus_handle(cx));
         (self.label.form_seq, input, ret)
     }
 
     /// Open job details for an idle job. Keep the original values for a partial PUT.
-    pub fn edit_label_job(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn edit_label_job(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) {
         let Some(job) = self.label_job_by_id(id).cloned() else { return };
         if job.status.is_active() || self.label.editor.is_dirty() || self.label.new_job.is_some() {
             return;
@@ -598,14 +599,14 @@ impl FoloApp {
     }
 
     /// Opens the inline New labeling job form.
-    pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if !self.label_on() {
             return;
         }
         self.open_job_fields(None, window, cx);
     }
 
-    fn open_job_fields(&mut self, editing: Option<LabelJob>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_job_fields(&mut self, editing: Option<LabelJob>, window: &mut Window, cx: &mut Cx<'_>) {
         let (seq, name, return_focus) = self.begin_label_form(
             &["label-new", "label-empty-new", "label-edit"],
             "e.g. street-scenes",
@@ -636,26 +637,26 @@ impl FoloApp {
     }
 
     /// Closes the job form and restores focus.
-    pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let Some(f) = self.label.new_job.take() else { return };
         let key = if f.editing.is_some() { "label-edit" } else { "label-new" };
         self.restore_label_focus(f.return_focus, key, window, cx);
     }
 
     /// Closes the Add folder form and restores focus.
-    pub fn close_add_label_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_add_label_folder(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let ret = self.label.add_folder.take().and_then(|f| f.return_focus);
         self.restore_label_focus(ret, "label-add-folder", window, cx);
     }
 
     /// Closes the Export dataset form and restores focus.
-    pub fn close_export_label_dataset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_export_label_dataset(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         let ret = self.label.export_ds.take().and_then(|f| f.return_focus);
         self.restore_label_focus(ret, "label-export-open", window, cx);
     }
 
     /// Opens the native folder picker for the New labeling job form.
-    pub fn browse_new_label_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn browse_new_label_folder(&mut self, cx: &mut Cx<'_>) {
         if let Some((path, seq)) = self.label.new_job.as_ref().map(|f| (f.path.clone(), f.seq)) {
             self.browse_label_folder(path, seq, true, cx);
         }
@@ -672,7 +673,7 @@ impl FoloApp {
                 .is_some_and(|images| images.iter().any(|image| !image.boxes.is_empty()))
     }
 
-    fn finish_job_edit(&mut self, seq: u64, cx: &mut Context<Self>) {
+    fn finish_job_edit(&mut self, seq: u64, cx: &mut Cx<'_>) {
         if self.label.new_job.take_if(|f| f.seq == seq).is_some() {
             self.label.focus_edit_after_save = true;
             cx.notify();
@@ -680,7 +681,7 @@ impl FoloApp {
     }
 
     /// Validates and submits the New labeling job form.
-    pub fn submit_new_label_job(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_new_label_job(&mut self, cx: &mut Cx<'_>) {
         let Some(form) = self.label.new_job.as_mut().filter(|f| !f.submitting) else { return };
         form.touched = true;
         let (name, classes_raw, path_raw, instructions) = (
@@ -775,7 +776,7 @@ impl FoloApp {
     }
 
     /// Opens the inline Add folder form for `job_id`.
-    pub fn open_add_label_folder(&mut self, job_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_add_label_folder(&mut self, job_id: &str, window: &mut Window, cx: &mut Cx<'_>) {
         if self.label.new_job.is_some() {
             return;
         }
@@ -799,14 +800,14 @@ impl FoloApp {
     }
 
     /// Opens the native folder picker for the Add folder form.
-    pub fn browse_add_label_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn browse_add_label_folder(&mut self, cx: &mut Cx<'_>) {
         if let Some((path, seq)) = self.label.add_folder.as_ref().map(|f| (f.path.clone(), f.seq)) {
             self.browse_label_folder(path, seq, false, cx);
         }
     }
 
     /// Submits the Add folder form.
-    pub fn submit_add_label_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_add_label_folder(&mut self, cx: &mut Cx<'_>) {
         let Some(form) = self.label.add_folder.as_mut().filter(|f| !f.submitting) else { return };
         let path = form.path.read(cx).text().trim().to_string();
         if path.is_empty() {
@@ -841,7 +842,7 @@ impl FoloApp {
     }
 
     /// Opens the inline Export dataset form for `job`.
-    pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Cx<'_>) {
         if self.label.new_job.is_some() {
             return;
         }
@@ -861,7 +862,7 @@ impl FoloApp {
     }
 
     /// Validates and submits the Export dataset form.
-    pub fn submit_export_label_dataset(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_export_label_dataset(&mut self, cx: &mut Cx<'_>) {
         let Some(form) = self.label.export_ds.as_mut().filter(|f| !f.submitting) else { return };
         let job_id = form.job.clone();
         if self.label.editor.is_dirty() && self.label.editor.job_id.as_deref() == Some(job_id.as_str()) {
@@ -918,7 +919,7 @@ impl FoloApp {
     }
 
     /// Closes an inline labeling form or delete confirmation on `Esc`, restoring focus.
-    pub fn dismiss_label_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn dismiss_label_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
         if self.label.new_job.is_some() {
             self.close_new_label_job(window, cx);
         } else if self.label.add_folder.is_some() {
@@ -944,7 +945,7 @@ impl FoloApp {
     }
 
     /// Submits the open inline labeling form on `Ctrl+Enter`.
-    pub fn submit_label_form(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn submit_label_form(&mut self, cx: &mut Cx<'_>) -> bool {
         if self.label.new_job.is_some() {
             self.submit_new_label_job(cx);
         } else if self.label.add_folder.is_some() {

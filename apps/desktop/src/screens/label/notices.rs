@@ -3,22 +3,18 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{Str, sync_disabled_focus};
+use super::sync_disabled_focus;
 use crate::api::LabelImage;
-use crate::app::FoloApp;
-use crate::controls::Btn;
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 
-fn simple_notice(t_bg: Hsla, ic: &'static str, ic_c: Hsla, fg: Hsla, msg: impl Str) -> AnyElement {
+fn simple_notice(t_bg: Hsla, ic: &'static str, ic_c: Hsla, fg: Hsla, msg: impl Str) -> El {
     hstack(8.)
         .mx(px(14.))
         .mt(px(10.))
-        .p(px(10.))
-        .rounded(px(radius::MD))
+        .pad(10.)
+        .rad(radius::MD)
         .bg(t_bg)
         .pair(unshrunk(icon(ic, 14., ic_c)), sm(fg, msg).grow().wrap())
-        .into_any_element()
+        .any()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -30,24 +26,23 @@ fn action_notice(
     bold: bool,
     msg: impl Str,
     actions: Vec<AnyElement>,
-) -> AnyElement {
+) -> El {
     hwrap(8.)
         .mx(px(14.))
         .mt(px(10.))
-        .p(px(10.))
-        .rounded(px(radius::MD))
+        .pad(10.)
+        .rad(radius::MD)
         .bg(t.warning_muted)
-        .when(bordered, |d| d.border_1().border_color(t.warning_solid))
+        .when(bordered, |d| d.border_col(t.warning_solid))
         .justify_between()
         .pair(
-            hstack(8.)
-                .grow_from(min_w)
-                .max_w_full()
-                .child(unshrunk(icon(ic, 14., t.warning_solid)))
-                .child(sm(t.warning_text, msg).when(bold, |d| d.med()).grow().wrap()),
+            hstack(8.).grow_from(min_w).max_w_full().pair(
+                unshrunk(icon(ic, 14., t.warning_solid)),
+                sm(t.warning_text, msg).when(bold, |d| d.med()).grow().wrap(),
+            ),
             hwrap(6.).flex_none().max_w_full().children(actions),
         )
-        .into_any_element()
+        .any()
 }
 
 impl FoloApp {
@@ -60,8 +55,8 @@ impl FoloApp {
         changed_elsewhere: bool,
         has_pending_switch: bool,
         busy: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> Vec<AnyElement> {
         let mut notices = Vec::new();
         if let Some(err) = &active.error {
@@ -89,12 +84,12 @@ impl FoloApp {
         let overwrite_off = self.label_overwrite_blocked(jid, active);
         let save_cont_off = self.label_save_blocked(jid, active);
         if changed_elsewhere {
-            sync_disabled_focus(self, "label-overwrite-edits", overwrite_off.is_some(), window, cx);
+            sync_disabled_focus(self, "label-overwrite-edits", overwrite_off.is_some(), w, cx);
         }
         if has_pending_switch {
-            sync_disabled_focus(self, "label-sw-save", save_cont_off.is_some(), window, cx);
+            sync_disabled_focus(self, "label-sw-save", save_cont_off.is_some(), w, cx);
         }
-        let mut ui = self.kit(window, cx);
+        let mut ui = self.kit(w, cx);
         if changed_elsewhere {
             let (j_ov, i_ov) = (jid.to_string(), active.id.clone());
             let (j_ld, i_ld) = (jid.to_string(), active.id.clone());
@@ -106,12 +101,12 @@ impl FoloApp {
                     overwrite_off,
                     move |this, _, cx| this.save_label_edits_overwrite(&j_ov, &i_ov, cx),
                 )
-                .into_any_element();
+                .any();
             let load_btn = ui
                 .opt_sec("label-load-server", "Load server boxes", None, busy_off, move |this, _, cx| {
                     this.discard_label_edits(&j_ld, &i_ld, cx)
                 })
-                .into_any_element();
+                .any();
             notices.push(action_notice(
                 t,
                 false,
@@ -138,18 +133,14 @@ impl FoloApp {
                     save_cont_off,
                     move |this, _, cx| this.resolve_pending_label_switch(&j_save, true, cx),
                 )
-                .into_any_element();
+                .any();
             let disc_cont = ui
                 .opt("label-sw-discard", "Discard", Btn::Danger, None, busy_off, move |this, _, cx| {
                     this.resolve_pending_label_switch(&j_disc, false, cx)
                 })
-                .into_any_element();
-            let stay_btn = ui
-                .plain("label-sw-stay", "Stay", |this, _, cx| {
-                    this.label.editor.pending_switch = None;
-                    cx.notify();
-                })
-                .into_any_element();
+                .any();
+            let stay_btn =
+                ui.plain("label-sw-stay", "Stay", |this, _, _| this.label.editor.pending_switch = None).any();
             let msg = if missing && !changed_elsewhere {
                 format!(
                     "Unsaved box edits on {}. A class in this draft was removed — discard to continue.",

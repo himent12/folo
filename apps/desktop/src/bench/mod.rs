@@ -7,11 +7,12 @@ mod external;
 mod forms;
 mod sync;
 
+use crate::app::Cx;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use folo_ui::{Context, Entity, ScrollHandle, Window};
+use folo_ui::{Entity, ScrollHandle, Window};
 
 use crate::api::*;
 use crate::app::{FoloApp, Route};
@@ -119,15 +120,21 @@ pub struct DesignForm {
     pub seq: u64,
 }
 
+crate::struct_defaults! {
 /// "Import predictions" inline form on a benchmark's Leaderboard tab (external model contestant).
-pub struct ExternalEntryForm {
-    pub bench: String,
-    pub seq: u64,
-    pub file_path: Entity<TextInput>,
+pub struct ExternalEntryForm => pub(super) fn new(
+    bench: String,
+    seq: u64,
+    file_path: Entity<TextInput>,
+    name: Entity<TextInput>,
+) {
+    pub bench: String = bench,
+    pub seq: u64 = seq,
+    pub file_path: Entity<TextInput> = file_path,
     pub checked_path: Option<String>,
-    pub name: Entity<TextInput>,
+    pub name: Entity<TextInput> = name,
     pub suggested_name: Option<String>,
-    pub scored: bool,
+    pub scored: bool = true,
     pub scored_edited: bool,
     pub reading: bool,
     pub file_name: Option<String>,
@@ -137,6 +144,7 @@ pub struct ExternalEntryForm {
     pub cancel: Option<Arc<AtomicBool>>,
     pub error: Option<ApiError>,
     pub show_how: bool,
+}
 }
 
 impl Drop for ExternalEntryForm {
@@ -257,7 +265,7 @@ pub struct BenchState {
 
 impl FoloApp {
     /// Closes `form` and returns focus to the button that opened it.
-    pub fn close_bench_form(&mut self, form: BenchForm, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_bench_form(&mut self, form: BenchForm, window: &mut Window, cx: &mut Cx<'_>) {
         let opener = match form {
             BenchForm::Design => {
                 self.bench.design = None;
@@ -297,7 +305,7 @@ impl FoloApp {
     }
 
     /// Esc: closes a visible entry image preview, stands down a pending delete, or closes the open form.
-    pub fn dismiss_bench_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn dismiss_bench_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
         if let Route::BenchEntry(bid, eid) = &self.route
             && let Some((_, _, img_id)) =
                 self.bench.selected_entry_image.as_ref().filter(|(sb, se, _)| sb == bid && se == eid).cloned()
@@ -350,7 +358,7 @@ impl FoloApp {
     }
 
     /// Ctrl+Enter: submits the inline bench form on screen. False when none is open.
-    pub fn submit_bench_form(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn submit_bench_form(&mut self, cx: &mut Cx<'_>) -> bool {
         match self.shown_bench_form() {
             Some(BenchForm::NewBench) => self.submit_new_bench(cx),
             Some(BenchForm::NewLoop) => {

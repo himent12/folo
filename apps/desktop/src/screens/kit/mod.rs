@@ -3,13 +3,23 @@
 mod ui;
 pub use ui::*;
 
-/// Common `folo_ui` types and traits plus ubiquitous `kit` helpers imported across screens and overlays.
+/// Common `folo_ui` types and traits plus ubiquitous `kit`, `ui`, `theme`, and `app` helpers
+/// imported across screens and overlays.
 pub mod prelude {
-    pub(crate) use super::elems;
     pub use super::{
-        ClickBgExt, empty_panel, error_note, hbetween, hstack, hwrap, loading_panel, muted_wrap, sm, sm_tnum,
-        sm_wrap, tip0, titled_loading_panel, toned_empty_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
+        ClickBgExt, El, S, SelOpts, Str, action_cell, class_name, col, dense_table_panel, dense_table_row,
+        ell_sm, empty_panel, error_note, fit_cols, fmt_pair, form_field, hbetween, hrow, hstack, hwrap,
+        loading_panel, mono_sm, muted_wrap, nbsp_count, panel_col, panel_sub, right_tnum, row,
+        selectable_row, sm, sm_tnum, sm_wrap, table_head, text_box, titled_loading_panel, tnum_cell,
+        toned_empty_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
     };
+    pub(crate) use super::{RowKeys, elems};
+    pub(crate) use crate::app::Cx;
+    pub use crate::app::{FoloApp, Route, act};
+    pub use crate::controls::Btn;
+    pub use crate::store::Load;
+    pub use crate::theme::{Theme, radius, space, theme, ty};
+    pub use crate::ui::*;
     pub use folo_ui::prelude::FluentBuilder;
     pub use folo_ui::{
         AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
@@ -34,7 +44,7 @@ use prelude::*;
 
 /// Builds a `Vec<AnyElement>` from heterogeneous `IntoElement` items.
 macro_rules! elems {
-    ($($e:expr),* $(,)?) => { vec![$($e.into_any_element()),*] };
+    ($($e:expr),* $(,)?) => { vec![$($e.any()),*] };
 }
 pub(crate) use elems;
 
@@ -60,6 +70,30 @@ macro_rules! cli_enum {
 }
 pub(crate) use cli_enum;
 
+/// Defines a responsive optional-column set backed by [`fit_prefix`] and [`fixed_cols_width`].
+macro_rules! cols_spec {
+    ($vis:vis struct $name:ident {
+        base: [$($base:expr),+ $(,)?],
+        min: $min:expr,
+        optional: [$($field:ident : $w:expr),+ $(,)?] $(,)?
+    }) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        $vis struct $name { $($vis $field: bool,)+ }
+        impl $name {
+            const BASE: [f32; [$($base),+].len()] = [$($base),+];
+            $vis fn fit(content: f32) -> Self {
+                let n = crate::screens::kit::fit_prefix(content, &Self::BASE, &[$($w),+], $min);
+                let mut i = 0usize;
+                Self { $($field: { i += 1; n >= i },)+ }
+            }
+            fn fixed(&self) -> f32 {
+                crate::screens::kit::fixed_cols_width(&Self::BASE, &[$((self.$field, $w)),+])
+            }
+        }
+    };
+}
+pub(crate) use cols_spec;
+
 pub trait Str: Into<SharedString> {}
 impl<T: Into<SharedString>> Str for T {}
 pub trait AppFn: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static {}
@@ -67,80 +101,42 @@ impl<F: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static> AppFn fo
 pub trait IdxFn: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static {}
 impl<F: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static> IdxFn for F {}
 
+pub type El = AnyElement;
 pub type S = Stateful<Div>;
 pub type Opt = Option<&'static str>;
 pub type SelOpts = Vec<(SharedString, Option<SharedString>)>;
-pub(super) type Cx<'b> = Context<'b, FoloApp>;
 
 pub trait ClickBgExt: StatefulInteractiveElement + Styled {
     fn click_bg(self, t: &Theme) -> Self {
         self.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
     }
+    fn tip(self, text: impl Str) -> Self {
+        self.tooltip(tip0(text))
+    }
 }
 impl<T: StatefulInteractiveElement + Styled> ClickBgExt for T {}
 
-pub fn col() -> Div {
-    div().col()
-}
-pub fn row(g: f32) -> Div {
-    div().flex_gap(g)
-}
-pub fn vstack(g: f32) -> Div {
-    col().gap(px(g))
-}
-pub fn hstack(g: f32) -> Div {
-    div().row().gap(px(g))
-}
-pub fn hwrap(g: f32) -> Div {
-    hstack(g).flex_wrap()
-}
-pub fn hbetween(g: f32) -> Div {
-    div().wrap_between(g)
-}
-pub fn w_fix(w: f32) -> Div {
-    div().w_fix(w)
-}
-/// Right-aligned tabular numbers in a fixed column.
-pub fn tnum_cell(width: f32, color: Hsla, value: impl Str) -> Div {
-    crate::ui::right_cell(width, sm_tnum(color, value))
-}
-pub fn right_tnum(color: Hsla, width: f32, value: impl Str) -> Div {
-    sm_tnum(color, value).w_fix(width).text_right()
-}
-pub fn epoch_tick(x: f32) -> String {
-    format!("{}", x.round().max(0.) as u32)
-}
-
-pub fn panel_col(t: &Theme) -> Div {
-    panel(t).col().overflow_hidden()
-}
-pub fn hrow(t: &Theme, gap: f32, pad_x: f32) -> Div {
-    hstack(gap).px(px(pad_x)).rule_b(t)
-}
-pub fn table_head(t: &Theme, gap: f32, pad_x: f32) -> Div {
-    hrow(t, gap, pad_x).h(px(36.)).bg(t.bg_hover)
-}
-pub fn panel_sub(t: &Theme, title: &str, sub: impl Str) -> Div {
-    panel(t).child(panel_header(t, title).child(sm(t.text_tertiary, sub)))
-}
-pub fn loading_panel(t: &Theme, id: &str, rows: usize) -> AnyElement {
-    panel(t).child(super::loading_rows(t, id, rows)).into_any_element()
-}
-pub fn titled_loading_panel(t: &Theme, header: Div, id: &str, rows: usize) -> AnyElement {
-    panel_col(t).pair(header, super::loading_rows(t, id, rows)).into_any_element()
-}
-pub fn dense_table_panel(t: &Theme, header: Div, head: Div, rows: Vec<AnyElement>) -> AnyElement {
-    panel_col(t)
-        .child(header)
-        .child(head)
-        .child(vstack(space::S_0_5).py(px(space::S_1)).children(rows))
-        .into_any_element()
-}
-pub fn danger_callout(t: &Theme, msg: impl Str) -> Div {
-    div().p(px(space::S_2)).rounded(px(radius::MD)).bg(t.danger_muted).child(xs_wrap(t.danger_text, msg))
-}
-pub fn sep_v(t: &Theme, h: f32) -> Div {
-    div().w(px(1.)).h(px(h)).bg(t.line_subtle)
+crate::impl_fns! {
+    pub fn col() -> Div => div().col();
+    pub fn row(g: f32) -> Div => div().flex_gap(g);
+    pub fn vstack(g: f32) -> Div => col().gap(px(g));
+    pub fn hstack(g: f32) -> Div => div().row().gap(px(g));
+    pub fn hwrap(g: f32) -> Div => hstack(g).flex_wrap();
+    pub fn hbetween(g: f32) -> Div => div().wrap_between(g);
+    pub fn w_fix(w: f32) -> Div => div().w_fix(w);
+    /// Right-aligned tabular numbers in a fixed column.
+    pub fn tnum_cell(width: f32, color: Hsla, value: impl Str) -> Div => crate::ui::right_cell(width, sm_tnum(color, value));
+    pub fn right_tnum(color: Hsla, width: f32, value: impl Str) -> Div => sm_tnum(color, value).w_fix(width).text_right();
+    pub fn epoch_tick(x: f32) -> String => format!("{}", x.round().max(0.) as u32);
+    pub fn panel_col(t: &Theme) -> Div => panel(t).col().overflow_hidden();
+    pub fn hrow(t: &Theme, gap: f32, pad_x: f32) -> Div => hstack(gap).px(px(pad_x)).rule_b(t);
+    pub fn table_head(t: &Theme, gap: f32, pad_x: f32) -> Div => hrow(t, gap, pad_x).h(px(36.)).bg(t.bg_hover);
+    pub fn panel_sub(t: &Theme, title: &str, sub: impl Str) -> Div => panel(t).child(panel_header(t, title).child(sm(t.text_tertiary, sub)));
+    pub fn loading_panel(t: &Theme, id: &str, rows: usize) -> El => panel(t).child(super::loading_rows(t, id, rows)).any();
+    pub fn titled_loading_panel(t: &Theme, header: Div, id: &str, rows: usize) -> El => panel_col(t).pair(header, super::loading_rows(t, id, rows)).any();
+    pub fn dense_table_panel(t: &Theme, header: Div, head: Div, rows: Vec<El>) -> El => panel_col(t).trio(header, head, vstack(space::S_0_5).py(px(space::S_1)).children(rows)).any();
+    pub fn danger_callout(t: &Theme, msg: impl Str) -> Div => div().pad(space::S_2).rad(radius::MD).bg(t.danger_muted).child(xs_wrap(t.danger_text, msg));
+    pub fn sep_v(t: &Theme, h: f32) -> Div => div().w(px(1.)).h(px(h)).bg(t.line_subtle);
 }
 pub fn eval_error_badges(t: &Theme, tp: u32, fp: u32, fn_count: u32) -> Div {
     hwrap(4.)
@@ -198,101 +194,40 @@ pub fn agent_unavailable_reason(
         None
     }
 }
-/// Inset monospace command box shared by CLI builders.
-pub fn cli_code_box(t: &Theme, cmd: impl Str, pad_x: f32, pad_y: f32) -> Div {
-    div()
-        .pad_xy(pad_x, pad_y)
-        .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-        .child(mono_sm(t.text_primary, cmd).wrap())
-}
-/// Stacked label and control used by the World and RL forms.
-pub fn form_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
-    vstack(space::S_1).pair(text(ty::SM, t.text_secondary).med().child(label), control)
-}
-/// Dense header or data row aligned with inset, rounded rows.
-pub fn dense_table_row(t: &Theme, gap: f32) -> Div {
-    hstack(gap).h(px(size::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t)
-}
-/// Selected rows keep their highlight on hover and press.
-pub fn selectable_row(t: &Theme, gap: f32, key: String, selected: bool) -> S {
-    let row = hstack(gap)
-        .id(SharedString::from(key))
-        .h(px(size::ROW))
-        .mx(px(space::S_1))
-        .px(px(space::S_3))
-        .rounded(px(radius::MD));
-    if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) }
-}
-/// Reserve a minimum width for actions without clipping their labels.
-pub fn action_cell(min_width: f32, actions: impl IntoElement) -> Div {
-    div().min_w(px(min_width)).flex_none().flex().justify_end().child(actions)
-}
-pub fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E {
-    el.rounded(px(radius::SM)).click_bg(t)
-}
-pub fn dot(c: Hsla) -> Div {
-    dot_px(6., c)
-}
-pub fn dot_px(sz: f32, c: Hsla) -> Div {
-    div().size(px(sz)).flex_none().rounded_full().bg(c)
-}
-pub fn sm(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).child(s.into())
-}
-pub fn sm_tnum(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).tnum().child(s.into())
-}
-pub fn sm_wrap(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).whitespace_normal().child(s.into())
-}
-pub fn muted_wrap(t: &Theme, s: impl Str) -> Div {
-    sm_wrap(t.text_tertiary, s)
-}
-pub fn ell_sm(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).min_w_0().ellipsis().child(s.into())
-}
-pub fn mono_sm(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).mono().child(s.into())
-}
-pub fn xs(c: Hsla, s: impl Str) -> Div {
-    text(ty::XS, c).child(s.into())
-}
-pub fn xs_wrap(c: Hsla, s: impl Str) -> Div {
-    text(ty::XS, c).whitespace_normal().child(s.into())
-}
-pub fn xs_tnum(c: Hsla, s: impl Str) -> Div {
-    text(ty::XS, c).tnum().child(s.into())
-}
-pub fn tip(
-    s: impl Str,
-    key: Option<&'static str>,
-) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
-    crate::controls::tip(s, key)
-}
-pub fn tip0(s: impl Str) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
-    crate::controls::tip(s, None)
-}
-/// A neutral placeholder in a panel, optionally followed by an action.
-pub fn empty_panel(
-    t: &Theme,
-    ic: &'static str,
-    title: &str,
-    body: &str,
-    action: Option<AnyElement>,
-) -> AnyElement {
-    toned_empty_panel(t, ic, title, body, Tone::Neutral, action)
-}
-
-/// A panel with a status-specific placeholder and optional action.
-pub fn toned_empty_panel(
-    t: &Theme,
-    ic: &'static str,
-    title: &str,
-    body: &str,
-    tone: Tone,
-    action: Option<AnyElement>,
-) -> AnyElement {
-    panel(t).child(crate::ui::toned_empty_state(t, ic, title, body, tone).children(action)).into_any_element()
+crate::impl_fns! {
+    /// Inset monospace command box shared by CLI builders.
+    pub fn cli_code_box(t: &Theme, cmd: impl Str, pad_x: f32, pad_y: f32) -> Div => div().pad_xy(pad_x, pad_y).surface_box(t.bg_inset, t.line_subtle, radius::MD).child(mono_sm(t.text_primary, cmd).wrap());
+    /// Stacked label and control used by the World and RL forms.
+    pub fn form_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div => vstack(space::S_1).pair(text(ty::SM, t.text_secondary).med().child(label), control);
+    /// Dense header or data row aligned with inset, rounded rows.
+    pub fn dense_table_row(t: &Theme, gap: f32) -> Div => hstack(gap).h(px(size::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t);
+    /// Selected rows keep their highlight on hover and press.
+    pub fn selectable_row(t: &Theme, gap: f32, key: String, selected: bool) -> S => { let row = hstack(gap).id(key).h(px(size::ROW)).mx(px(space::S_1)).px(px(space::S_3)).rounded(px(radius::MD)); if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) } };
+    /// Reserve a minimum width for actions without clipping their labels.
+    pub fn action_cell(min_width: f32, actions: impl IntoElement) -> Div => div().min_w(px(min_width)).flex_none().flex().justify_end().child(actions);
+    pub fn hover_bg<E: StatefulInteractiveElement + Styled>(t: &Theme, el: E) -> E => el.rounded(px(radius::SM)).click_bg(t);
+    pub fn dot(c: Hsla) -> Div => dot_px(6., c);
+    pub fn dot_px(sz: f32, c: Hsla) -> Div => div().size(px(sz)).flex_none().rounded_full().bg(c);
+    pub fn sm(c: Hsla, s: impl Str) -> Div => text(ty::SM, c).child(s.into());
+    pub fn sm_tnum(c: Hsla, s: impl Str) -> Div => text(ty::SM, c).tnum().child(s.into());
+    pub fn sm_wrap(c: Hsla, s: impl Str) -> Div => text(ty::SM, c).wrap().child(s.into());
+    pub fn muted_wrap(t: &Theme, s: impl Str) -> Div => sm_wrap(t.text_tertiary, s);
+    pub fn ell_sm(c: Hsla, s: impl Str) -> Div => text(ty::SM, c).min_w_0().ellipsis().child(s.into());
+    pub fn mono_sm(c: Hsla, s: impl Str) -> Div => text(ty::SM, c).mono().child(s.into());
+    pub fn xs(c: Hsla, s: impl Str) -> Div => text(ty::XS, c).child(s.into());
+    pub fn xs_wrap(c: Hsla, s: impl Str) -> Div => text(ty::XS, c).wrap().child(s.into());
+    pub fn xs_tnum(c: Hsla, s: impl Str) -> Div => text(ty::XS, c).tnum().child(s.into());
+    pub fn tip(s: impl Str, key: Option<&'static str>) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static => crate::controls::tip(s, key);
+    pub fn tip0(s: impl Str) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static => crate::controls::tip(s, None);
+    /// A neutral placeholder in a panel, optionally followed by an action.
+    pub fn empty_panel(t: &Theme, ic: &'static str, title: &str, body: &str, action: Option<El>) -> El => toned_empty_panel(t, ic, title, body, Tone::Neutral, action);
+    /// A panel with a status-specific placeholder and optional action.
+    pub fn toned_empty_panel(t: &Theme, ic: &'static str, title: &str, body: &str, tone: Tone, action: Option<El>) -> El => panel(t).child(crate::ui::toned_empty_state(t, ic, title, body, tone).children(action)).any();
+    pub fn passing_anchor(app: &FoloApp, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> => app.passing_stop(key, active, cx).filter(|_| !active).map(|fh| div().track_focus(&fh));
+    pub fn nbsp_count(label: &str, count: impl Display) -> String => format!("{label}\u{a0}{count}");
+    pub fn class_name(classes: &[String], c: usize) -> String => classes.get(c).cloned().unwrap_or_else(|| format!("class {c}"));
+    /// Joins a `(value, unit)` pair from `count_si` or `bytes` with a space.
+    pub fn fmt_pair((v, u): (String, &str)) -> String => format!("{v} {u}");
 }
 /// Rounded inline danger notice with icon, message, and optional secondary hint.
 pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div {
@@ -363,19 +298,6 @@ pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut 
     } else if !dis && app.fh(&dis_key, cx).is_focused(w) {
         w.focus(&app.fh(key, cx));
     }
-}
-pub fn passing_anchor(app: &FoloApp, key: &str, active: bool, cx: &mut Cx<'_>) -> Option<Div> {
-    app.passing_stop(key, active, cx).filter(|_| !active).map(|fh| div().track_focus(&fh))
-}
-pub fn nbsp_count(label: &str, count: impl Display) -> String {
-    format!("{label}\u{a0}{count}")
-}
-pub fn class_name(classes: &[String], c: usize) -> String {
-    classes.get(c).cloned().unwrap_or_else(|| format!("class {c}"))
-}
-/// Joins a `(value, unit)` pair from `count_si` or `bytes` with a space.
-pub fn fmt_pair((v, u): (String, &str)) -> String {
-    format!("{v} {u}")
 }
 /// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
 pub fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) {
@@ -592,7 +514,7 @@ impl VirtualList {
             }
             let start = range.start.max(next).min(total);
             if let Some(h) = self.spacer_height(start - next) {
-                children.push(div().h(px(h)).flex_none().into_any_element());
+                children.push(div().h(px(h)).flex_none().any());
             }
             for idx in start..end {
                 children.push(build_row(idx));
@@ -600,7 +522,7 @@ impl VirtualList {
             next = end;
         }
         if let Some(h) = self.spacer_height(total.saturating_sub(next)) {
-            children.push(div().h(px(h)).flex_none().into_any_element());
+            children.push(div().h(px(h)).flex_none().any());
         }
         children
     }
@@ -634,7 +556,7 @@ impl VirtualList {
             .top(px(self.pad))
             .left(px(self.pad))
             .size_0()
-            .into_any_element()
+            .any()
         })
     }
 }
@@ -684,17 +606,13 @@ mod tests {
                         continue;
                     }
                     let start = r.start.max(next);
-                    if let Some(h) = list.spacer_height(start - next) {
-                        child_heights.push(h);
-                    }
+                    child_heights.extend(list.spacer_height(start - next));
                     for _ in start..end {
                         child_heights.push(list.row_h);
                     }
                     next = end;
                 }
-                if let Some(h) = list.spacer_height(total - next) {
-                    child_heights.push(h);
-                }
+                child_heights.extend(list.spacer_height(total - next));
                 let actual = child_heights.iter().sum::<f32>()
                     + child_heights.len().saturating_sub(1) as f32 * list.gap
                     + list.pad * 2.0;

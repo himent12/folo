@@ -8,7 +8,7 @@ use crate::api::*;
 use crate::store::*;
 use crate::ui::*;
 
-use super::{FoloApp, ServerMode, set_input};
+use super::{Cx, FoloApp, ServerMode, set_input};
 
 const RECOVER_WAIT_MAX: u32 = 30;
 
@@ -98,7 +98,7 @@ pub(crate) fn persistable_server_url(raw: &str) -> Option<String> {
 
 impl FoloApp {
     /// Swaps the data source; everything reloads from the new backend.
-    pub fn set_backend(&mut self, api: Arc<dyn Backend>, mode: ServerMode, cx: &mut Context<Self>) {
+    pub fn set_backend(&mut self, api: Arc<dyn Backend>, mode: ServerMode, cx: &mut Cx<'_>) {
         self.backend_gen += 1;
         self.register = None;
         (self.throughput, self.bench_busy, self.bench_note) = (Load::Idle, false, None);
@@ -231,7 +231,7 @@ impl FoloApp {
         }
     }
 
-    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+    pub fn reconnected(&mut self, cx: &mut Cx<'_>) {
         self.clear_unreachable_dialogs();
         if unreachable(&self.play_pred) {
             self.rerun_predict(cx);
@@ -249,7 +249,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(super) fn forget_unreachable_loads(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn forget_unreachable_loads(&mut self, cx: &mut Cx<'_>) {
         let s = &mut self.store;
         forget_unreachable(&mut s.dataset);
         forget_unreachable(&mut s.images);
@@ -318,13 +318,7 @@ impl FoloApp {
         }
     }
 
-    fn install_http_backend(
-        &mut self,
-        url: &str,
-        connector: Connector,
-        is_local: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn install_http_backend(&mut self, url: &str, connector: Connector, is_local: bool, cx: &mut Cx<'_>) {
         self.set_backend((connector.backend)(url), ServerMode::Local, cx);
         if is_local {
             self.local_url = Some(url.to_string());
@@ -333,7 +327,7 @@ impl FoloApp {
     }
 
     /// Connects to a running `folo serve`, optionally spawning or finding the local server.
-    pub fn autoconnect(&mut self, url: String, spawn: bool, why: Reason, cx: &mut Context<Self>) {
+    pub fn autoconnect(&mut self, url: String, spawn: bool, why: Reason, cx: &mut Cx<'_>) {
         use crate::api::http::{Probe, Spawned};
         let connector = self.connector;
         self.hold_loading = why != Reason::Recover;
@@ -459,7 +453,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn said_where(&mut self, why: Reason, asked: &str, local: &str, started: bool, cx: &mut Context<Self>) {
+    fn said_where(&mut self, why: Reason, asked: &str, local: &str, started: bool, cx: &mut Cx<'_>) {
         let host = |u: &str| u.trim().trim_start_matches("http://").trim_end_matches('/').to_string();
         let (title, body) = match why {
             Reason::Launch => return,
@@ -484,7 +478,7 @@ impl FoloApp {
         self.toast_detail(Tone::Info, title, body, cx);
     }
 
-    pub fn connection_lost(&mut self, cx: &mut Context<Self>) {
+    pub fn connection_lost(&mut self, cx: &mut Cx<'_>) {
         if self.server_mode != ServerMode::Local || !self.spawn_server || self.connecting.is_some() {
             return;
         }
@@ -516,7 +510,7 @@ impl FoloApp {
         (self.recover_tries, self.recover_wait) = (0, 0);
     }
 
-    pub fn connect_server(&mut self, cx: &mut Context<Self>) {
+    pub fn connect_server(&mut self, cx: &mut Cx<'_>) {
         let url = self.server_url.read(cx).text().to_string();
         if let Some(saveable) = persistable_server_url(&url) {
             self.saved_server_url = Some(saveable);
@@ -524,7 +518,7 @@ impl FoloApp {
         self.switch_source(ServerMode::Local, cx);
     }
 
-    pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Context<Self>) {
+    pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Cx<'_>) {
         match mode {
             ServerMode::Mock => {
                 self.connect_seq += 1;

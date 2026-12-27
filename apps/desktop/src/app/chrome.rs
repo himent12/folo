@@ -6,7 +6,6 @@ use folo_ui::{AccessibleRole, WindowControlArea};
 use crate::api::*;
 use crate::store::*;
 use crate::theme::{ModePref, Theme, radius, size as tsize, theme, ty};
-use crate::ui::*;
 
 use super::{FoloApp, Route, Section, act};
 
@@ -22,7 +21,7 @@ fn sidebar_row(id: &'static str, compact: bool, dense: bool) -> folo_ui::Statefu
         .px(px(if compact { 0. } else { 12. }))
         .row()
         .gap(px(12.))
-        .rounded(px(radius::MD))
+        .rad(radius::MD)
         .cursor_pointer()
 }
 
@@ -141,7 +140,7 @@ impl FoloApp {
         scope.finish()
     }
 
-    fn drag_strip(&self, id: &'static str, cx: &mut Context<Self>) -> folo_ui::Stateful<folo_ui::Div> {
+    fn drag_strip(&self, id: &'static str, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> {
         div()
             .id(id)
             .window_control_area(WindowControlArea::Drag)
@@ -149,7 +148,7 @@ impl FoloApp {
             .capture_any_mouse_down(self.leave_kb(cx))
     }
 
-    pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> impl IntoElement {
         let t = theme(cx);
         let forced_compact = window.viewport_size().width < px(1120.);
         let compact = self.sidebar_compact(window);
@@ -180,7 +179,7 @@ impl FoloApp {
                 .flex_none()
                 .child_if(labels, || {
                     text(ty::SM, t.text_tertiary)
-                        .font_weight(FontWeight::MEDIUM)
+                        .med()
                         .px(px(12.))
                         .pt(px(if second { 20. } else { 8. }))
                         .pb(px(6.))
@@ -203,10 +202,10 @@ impl FoloApp {
             .child_if(!compact, || {
                 div().bottom_row(8.).pair(
                     div().pb(px(MD_UNDER_BASELINE)).child(wordmark(&t, 24.)),
-                    text(ty::MD, t.text_secondary).font_weight(FontWeight::MEDIUM).child("Desktop"),
+                    text(ty::MD, t.text_secondary).med().child("Desktop"),
                 )
             });
-        let health = self.connection_line(compact, window, cx).into_any_element();
+        let health = self.connection_line(compact, window, cx).any();
         let toggle = (!forced_compact).then(|| self.sidebar_toggle(compact, window, cx));
         div()
             .w_fix(if compact { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR })
@@ -215,16 +214,16 @@ impl FoloApp {
             .bg(t.bg_panel)
             .border_r_1()
             .border_color(t.line_subtle)
-            .child(brand)
-            .child(
+            .trio(
+                brand,
                 div()
                     .col()
                     .flex_none()
                     .px(px(8.))
                     .pt(px(8.))
                     .pair(group("Workspace", items, false), group("Tools", tools, true)),
+                div().flex_1(),
             )
-            .child(div().flex_1())
             .children(live_card)
             .pair(
                 div().col().gap(px(2.)).px(px(8.)).pb(px(4.)).child(settings),
@@ -242,7 +241,7 @@ impl FoloApp {
             )
     }
 
-    fn sidebar_toggle(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar_toggle(&self, compact: bool, window: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let (label, icon_path) = if compact {
             ("Expand sidebar", "icons/sidebar-open.svg")
@@ -257,7 +256,7 @@ impl FoloApp {
             .flex_none()
             .center()
             .cursor_pointer()
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .accessible(label, AccessibleRole::Button)
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
@@ -266,7 +265,7 @@ impl FoloApp {
             .child(icon(icon_path, 16., t.text_tertiary));
         self.kit(window, cx)
             .bind(el, "nav-sidebar-toggle", radius::MD, |app, w, cx| app.toggle_sidebar(w, cx))
-            .into_any_element()
+            .any()
     }
 
     fn nav_item(
@@ -277,8 +276,8 @@ impl FoloApp {
         compact: bool,
         dense: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let id = entry.route.section().nav_id();
         let ring = self.ring(&self.fh(id, cx), window);
@@ -309,14 +308,14 @@ impl FoloApp {
         .when(!compact, |d| {
             d.child(
                 text(ty::MD, if active { t.text_primary } else { t.text_secondary })
-                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(active, |d| d.semi())
                     .flex_1()
                     .child(entry.label),
             )
             .child_some(badge, |b| {
                 text(ty::SM, if active { t.on_accent_fill() } else { t.accent_text })
                     .tnum()
-                    .font_weight(FontWeight::MEDIUM)
+                    .med()
                     .h(px(20.))
                     .min_w(px(20.))
                     .px(px(6.))
@@ -324,21 +323,15 @@ impl FoloApp {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(10.))
+                    .rad(10.)
                     .bg(if active { t.accent_fill() } else { t.accent_muted })
                     .child(b.total().to_string())
             })
         })
-        .into_any_element()
+        .any()
     }
 
-    fn live_card(
-        &mut self,
-        r: &Run,
-        compact: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn live_card(&mut self, r: &Run, compact: bool, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let (t, id) = (theme(cx), r.id.clone());
         let stale = self.store.run_is_stale(r);
         let ink = if stale { t.text_tertiary } else { t.accent_fill() };
@@ -350,12 +343,12 @@ impl FoloApp {
             })
             .col()
             .justify_center()
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .bg(t.bg_raised)
             .border_1()
             .cursor_pointer()
             .active(|s| s.bg(t.bg_active))
-            .tooltip(crate::controls::tip(live_tip(r, stale), None));
+            .tip(live_tip(r, stale));
         if compact {
             let el = card
                 .mx(px(10.))
@@ -365,9 +358,11 @@ impl FoloApp {
                 .gap(px(5.))
                 .border_color(t.line_subtle)
                 .hover(|s| s.border_color(t.line_default))
-                .child(text(ty::SM, t.text_secondary).tnum().child(live_pct(r)))
-                .child(div().w(px(24.)).child(progress(&t, r.progress(), ink, 2.)));
-            return self.bind(el, "live-rail", radius::MD, window, cx, nav).into_any_element();
+                .pair(
+                    text(ty::SM, t.text_secondary).tnum().child(live_pct(r)),
+                    div().w(px(24.)).child(progress(&t, r.progress(), ink, 2.)),
+                );
+            return self.bind(el, "live-rail", radius::MD, window, cx, nav).any();
         }
         let el = card
             .relative()
@@ -380,36 +375,30 @@ impl FoloApp {
             .border_color(t.line_default)
             .hover(|s| s.bg(t.bg_hover));
         self.bind_activate(el, "live-mini", radius::MD, window, cx, nav)
-            .child(
+            .trio(
                 div()
                     .row()
                     .gap(px(8.))
                     .child_if(!stale, || status_mark(StatusKind::Running, ink, "nav-live"))
                     .child(
                         text(ty::SM, if stale { t.text_secondary } else { t.accent_text })
-                            .font_weight(FontWeight::MEDIUM)
+                            .med()
                             .flex_1()
                             .child(if stale { "Last known" } else { "Training" }),
                     )
                     .child_some(sidebar_eta(r, stale), |eta| {
                         text(ty::SM, t.text_secondary).tnum().child(eta_label(eta))
                     }),
-            )
-            .child(
                 div().row().gap(px(8.)).pair(
-                    text(ty::BASE, t.text_primary)
-                        .font_weight(FontWeight::MEDIUM)
-                        .grow()
-                        .ellipsis()
-                        .child(r.name.clone()),
+                    text(ty::BASE, t.text_primary).med().grow().ellipsis().child(r.name.clone()),
                     text(ty::SM, t.text_secondary).tnum().child(live_pct(r)),
                 ),
+                progress(&t, r.progress(), ink, 4.),
             )
-            .child(progress(&t, r.progress(), ink, 4.))
-            .into_any_element()
+            .any()
     }
 
-    fn connection_line(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn connection_line(&self, compact: bool, window: &Window, cx: &mut Cx<'_>) -> impl IntoElement {
         let t = theme(cx);
         let (color, glyph, label): (_, &'static str, SharedString) = match &self.store.health {
             _ if self.connecting.is_some() => {
@@ -440,14 +429,14 @@ impl FoloApp {
             .id("connection")
             .relative()
             .h(px(tsize::CONTROL_MD))
-            .rounded(px(radius::MD))
+            .rad(radius::MD)
             .when(compact, |d| d.w_fix(tsize::CONTROL_MD))
             .when(!compact, |d| d.grow())
             .row()
             .gap(px(8.))
             .px(px(if compact { 0. } else { 8. }))
             .click_bg(&t)
-            .tooltip(crate::controls::tip(tip.clone(), None))
+            .tip(tip.clone())
             .when(compact, |d| {
                 d.justify_center()
                     .child(icon(glyph, 14., color))
@@ -465,7 +454,7 @@ impl FoloApp {
     }
 
     /// Keep the destination when a labeling draft defers navigation until the next frame.
-    pub(super) fn open_keyboard_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_keyboard_shortcuts(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if self.label_route_has_renderable_dirty_draft() {
             self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Shortcuts);
             return cx.notify();
@@ -477,7 +466,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(super) fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn titlebar(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> impl IntoElement {
         let t = theme(cx);
         let crumbs = self.breadcrumbs();
         let (maximized, fullscreen) = (window.is_maximized(), window.is_fullscreen());
@@ -504,9 +493,11 @@ impl FoloApp {
                 cx,
                 act(|this, w, cx| this.open_palette(w, cx)),
             )
-            .child(icon("icons/search.svg", 16., t.text_secondary))
-            .child(text(ty::BASE, t.text_secondary).flex_1().child("Search and commands"))
-            .child(shortcut(&t, &["Ctrl", "K"]));
+            .trio(
+                icon("icons/search.svg", 16., t.text_secondary),
+                text(ty::BASE, t.text_secondary).flex_1().child("Search and commands"),
+                shortcut(&t, &["Ctrl", "K"]),
+            );
         let shortcuts = self.kit(window, cx).ico(
             "titlebar-shortcuts",
             "icons/keyboard.svg",
@@ -547,7 +538,7 @@ impl FoloApp {
         titlebar_row()
             .bg(t.bg_panel)
             .border_color(t.line_default)
-            .child(
+            .trio(
                 self.drag_strip("titlebar-drag", cx)
                     .flex_1()
                     .h_full()
@@ -564,12 +555,12 @@ impl FoloApp {
                             })
                             .when(shrinks, |d| d.min_w_0())
                             .pad_xy(4., 2.)
-                            .rounded(px(4.))
+                            .rad(4.)
                             .child(
                                 text(ty::BASE, if last { t.text_primary } else { t.text_tertiary })
-                                    .when(last, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .when(last, |d| d.med())
                                     .when(shrinks, |d| d.ellipsis())
-                                    .when(!shrinks, |d| d.whitespace_nowrap())
+                                    .when(!shrinks, |d| d.nw())
                                     .child(label),
                             );
                         let crumb = match route {
@@ -583,7 +574,7 @@ impl FoloApp {
                                     move |this, w, cx| this.navigate(r.clone(), w, cx),
                                 )
                             }
-                            None => crumb.into_any_element(),
+                            None => crumb.any(),
                         };
                         div()
                             .row()
@@ -593,11 +584,10 @@ impl FoloApp {
                             .child_if(i > 0, || icon("icons/chevron-right.svg", 12., t.text_disabled))
                             .child(crumb)
                     })),
+                search,
+                shortcuts,
             )
-            .child(search)
-            .child(shortcuts)
-            .child(div().w(px(1.)).h(px(20.)).mx(px(8.)).bg(t.line_default))
-            .child(theme_button.mr(px(8.)))
+            .pair(div().w(px(1.)).h(px(20.)).mx(px(8.)).bg(t.line_default), theme_button.mr(px(8.)))
             .children(captions)
     }
 
@@ -606,7 +596,7 @@ impl FoloApp {
         id: &'static str,
         area: WindowControlArea,
         fullscreen: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> folo_ui::Stateful<folo_ui::Div> {
         div()
             .id(id)
@@ -628,12 +618,8 @@ impl FoloApp {
     }
 
     /// Bare window caption drag band and buttons placed over overlay scrims so window chrome stays usable.
-    pub fn caption_controls(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> folo_ui::Stateful<folo_ui::Div> {
-        let fullscreen = window.is_fullscreen();
+    pub fn caption_controls(&self, w: &Window, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> {
+        let fullscreen = w.is_fullscreen();
         titlebar_row()
             .id("caption-controls")
             .absolute()

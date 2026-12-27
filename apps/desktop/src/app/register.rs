@@ -1,6 +1,7 @@
 //! Add a dataset by its path on the connected server. The browse dialog only
 //! fills the path field, so remote paths never go through host path resolution.
-use folo_ui::{App, Context, Entity, Focusable, Subscription, Window};
+use super::Cx;
+use folo_ui::{App, Entity, Focusable, Subscription, Window};
 
 use super::actions::picked;
 use super::{FoloApp, set_input, text_input};
@@ -97,7 +98,7 @@ impl FolderFields {
 
 impl FoloApp {
     /// Open the registration form, preserving the native folder picker as a shortcut.
-    pub fn add_dataset_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn add_dataset_folder(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.register.is_some()
             || !self.require_server(
                 "Registering folders needs folo serve",
@@ -130,7 +131,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(crate) fn browse_dataset(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn browse_dataset(&mut self, cx: &mut Cx<'_>) {
         let Some(f) = self.register.as_ref().filter(|f| !f.submitting) else { return };
         let field = f.path.clone();
         let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
@@ -157,7 +158,7 @@ impl FoloApp {
         .detach();
     }
 
-    pub(crate) fn close_register(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_register(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.register.take().is_some_and(|f| f.submitting) {
             self.toast_detail(
                 Tone::Info,
@@ -185,7 +186,7 @@ impl FoloApp {
         name
     }
 
-    pub(crate) fn submit_register(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_register(&mut self, cx: &mut Cx<'_>) {
         if self.hold_loading {
             return;
         }

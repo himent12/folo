@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use folo_ui::{Context, Window};
+use folo_ui::Window;
 
 use crate::api::*;
 use crate::screens::models::{recommended_conf, useful_calibration};
@@ -15,7 +15,7 @@ use crate::store::Load;
 use crate::ui::*;
 
 use super::playground_batch::picked_paths;
-use super::{FoloApp, PLAY_CONF_FLOOR, Route};
+use super::{Cx, FoloApp, PLAY_CONF_FLOOR, Route};
 
 fn overrides_text(n: usize) -> String {
     counted(n as u64, "class override", "class overrides")
@@ -86,7 +86,7 @@ impl FoloApp {
     }
 
     /// Keep manual overrides by class name, and discard predictions made with the old weights.
-    pub(super) fn refresh_play_checkpoint(&mut self, previous_classes: Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn refresh_play_checkpoint(&mut self, previous_classes: Vec<String>, cx: &mut Cx<'_>) {
         let Some(model) = self.play_model.as_deref().and_then(|id| self.store.model(id)) else { return };
         self.play_model_run = model.run_id.clone();
         self.play_thresh_import_seq += 1;
@@ -122,7 +122,7 @@ impl FoloApp {
         self.clear_all_play_hover();
     }
 
-    fn after_play_thresholds_changed(&mut self, cx: &mut Context<Self>) {
+    fn after_play_thresholds_changed(&mut self, cx: &mut Cx<'_>) {
         self.invalidate_for_thresholds_change();
         if !self.reconcile_play_batch_active(cx) {
             self.rerun_stale_thresholds(cx);
@@ -130,7 +130,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn mutate_per_class(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut BTreeMap<u32, f32>) -> bool) {
+    fn mutate_per_class(&mut self, cx: &mut Cx<'_>, f: impl FnOnce(&mut BTreeMap<u32, f32>) -> bool) {
         self.play_thresholds.clear_feedback();
         if f(&mut self.play_thresholds.per_class) {
             self.after_play_thresholds_changed(cx);
@@ -139,17 +139,17 @@ impl FoloApp {
         }
     }
 
-    fn note_thresholds_applied(&mut self, title: &'static str, note: String, cx: &mut Context<Self>) {
+    fn note_thresholds_applied(&mut self, title: &'static str, note: String, cx: &mut Cx<'_>) {
         (self.play_thresholds.import_error, self.play_thresholds.import_note) = (None, Some(note.clone()));
         self.toast_detail(Tone::Success, title, note, cx);
     }
 
-    fn set_threshold_import_error(&mut self, err: String, cx: &mut Context<Self>) {
+    fn set_threshold_import_error(&mut self, err: String, cx: &mut Cx<'_>) {
         (self.play_thresholds.import_error, self.play_thresholds.import_note) = (Some(err), None);
         cx.notify();
     }
 
-    pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Context<Self>) {
+    pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Cx<'_>) {
         self.play_thresholds.model_classes.remove(&class_id);
         let val = round_conf(conf);
         self.mutate_per_class(cx, |map| {
@@ -161,12 +161,12 @@ impl FoloApp {
         });
     }
 
-    pub fn clear_play_class_conf(&mut self, class_id: u32, cx: &mut Context<Self>) {
+    pub fn clear_play_class_conf(&mut self, class_id: u32, cx: &mut Cx<'_>) {
         self.play_thresholds.model_classes.remove(&class_id);
         self.mutate_per_class(cx, |map| map.remove(&class_id).is_some());
     }
 
-    pub fn reset_all_play_class_conf(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_all_play_class_conf(&mut self, cx: &mut Cx<'_>) {
         self.play_thresholds.model_classes.clear();
         self.mutate_per_class(cx, |map| {
             let had = !map.is_empty();
@@ -175,7 +175,7 @@ impl FoloApp {
         });
     }
 
-    pub fn apply_play_thresholds_json(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
+    pub fn apply_play_thresholds_json(&mut self, raw: &str, cx: &mut Cx<'_>) -> bool {
         self.play_thresh_import_seq += 1;
         let classes: Vec<String> = self.play_shown_model().map(|m| m.classes.clone()).unwrap_or_default();
         match parse_thresholds_json(raw, &classes) {
@@ -206,7 +206,7 @@ impl FoloApp {
         }
     }
 
-    pub fn pick_play_thresholds_file(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn pick_play_thresholds_file(&mut self, window: &Window, cx: &mut Cx<'_>) {
         self.play_thresh_import_seq += 1;
         let (seq, backend_gen, active_model, handle) =
             (self.play_thresh_import_seq, self.backend_gen, self.play_model.clone(), window.window_handle());
@@ -272,7 +272,7 @@ impl FoloApp {
         res: anyhow::Result<(String, String)>,
         ok_title: &'static str,
         err_title: &'static str,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         match res {
             Ok((json, summary)) => self.copy_toast(json, Tone::Success, ok_title, Some(summary.into()), cx),
@@ -280,12 +280,12 @@ impl FoloApp {
         }
     }
 
-    pub fn copy_play_thresholds_json(&mut self, cx: &mut Context<Self>) {
+    pub fn copy_play_thresholds_json(&mut self, cx: &mut Cx<'_>) {
         let res = self.build_play_thresholds_export().map(|(json, _, summary)| (json, summary));
         self.copy_json_toast(res, "Copied thresholds JSON", "Threshold export failed", cx);
     }
 
-    pub fn export_play_thresholds_json(&mut self, cx: &mut Context<Self>) {
+    pub fn export_play_thresholds_json(&mut self, cx: &mut Cx<'_>) {
         let built = self.build_play_thresholds_export();
         self.save_text_export(built, "Exported thresholds JSON", "Threshold export failed", cx);
     }
@@ -294,11 +294,11 @@ impl FoloApp {
         &mut self,
         model_id: String,
         apply_calibrated: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         self.play_pred = Load::Idle;
-        self.navigate(Route::Playground, window, cx);
+        self.navigate(Route::Playground, w, cx);
         self.select_play_model(model_id.clone());
         if apply_calibrated {
             let classes = self.store.model(&model_id).map(|m| m.classes.clone()).unwrap_or_default();
@@ -342,7 +342,7 @@ impl FoloApp {
         model_id: String,
         dataset_id: String,
         split: Split,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         if self.hold_loading || matches!(self.store.calibrations.get(&model_id), Some(Load::Loading)) {
             return;
@@ -406,7 +406,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn copy_model_calibration_json(&mut self, model_id: &str, cx: &mut Context<Self>) {
+    pub fn copy_model_calibration_json(&mut self, model_id: &str, cx: &mut Cx<'_>) {
         let Some(cal) = self.useful_model_calibration(model_id) else { return };
         let classes = self.store.model(model_id).map(|m| m.classes.as_slice()).unwrap_or(&[]);
         let note = threshold_summary(cal.global.best_conf, calibrated_classes(&cal).count());

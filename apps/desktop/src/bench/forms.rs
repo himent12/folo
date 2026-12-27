@@ -5,7 +5,7 @@ use folo_ui::{AppContext, Context, Entity, Focusable, Window};
 
 use super::{BENCH_GEN_IMGSZ, BENCH_SPLITS, BenchSourceKind, DesignForm, NewBenchForm};
 use crate::api::*;
-use crate::app::{FoloApp, Route, SYNTH_CLASSES};
+use crate::app::{Cx, FoloApp, Route, SYNTH_CLASSES};
 use crate::input::TextInput;
 use crate::ui::Tone;
 
@@ -261,7 +261,7 @@ impl FoloApp {
     }
 
     /// Opens the New benchmark form.
-    pub fn open_new_bench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_new_bench(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.ensure_agents(cx);
         let first = self.bench_sources().into_iter().next();
         let source_kind = if first.is_none() && self.bench_generated_on() {
@@ -301,7 +301,7 @@ impl FoloApp {
     }
 
     /// Switches the New benchmark form between Existing and Generated scenes.
-    pub fn pick_bench_source_kind(&mut self, kind: BenchSourceKind, cx: &mut Context<Self>) {
+    pub fn pick_bench_source_kind(&mut self, kind: BenchSourceKind, cx: &mut Cx<'_>) {
         if kind == BenchSourceKind::Generated && !self.bench_generated_on() {
             return;
         }
@@ -324,7 +324,7 @@ impl FoloApp {
     }
 
     /// Fills the generated-source Classes input with one of the built-in shape presets (`3`, `5`, `8`).
-    pub fn set_bench_gen_class_preset(&mut self, preset: usize, cx: &mut Context<Self>) {
+    pub fn set_bench_gen_class_preset(&mut self, preset: usize, cx: &mut Cx<'_>) {
         let (Some(classes), Some(f)) = (SYNTH_CLASSES.get(preset), self.bench.new_bench.as_mut()) else {
             return;
         };
@@ -335,12 +335,7 @@ impl FoloApp {
     }
 
     /// Sets the New benchmark form's source and split, and updates its name if unedited.
-    pub fn pick_bench_source(
-        &mut self,
-        source: Option<SourceId>,
-        split: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn pick_bench_source(&mut self, source: Option<SourceId>, split: Option<usize>, cx: &mut Cx<'_>) {
         let sources = self.bench_sources();
         let Some(f) = self.bench.new_bench.as_ref() else { return };
         let at = |id: Option<&SourceId>| self.source_choice(&sources, id).index().map(|i| &sources[i]);
@@ -361,7 +356,7 @@ impl FoloApp {
     }
 
     /// Creates the benchmark the form describes (the default plan) and opens it.
-    pub fn submit_new_bench(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_new_bench(&mut self, cx: &mut Cx<'_>) {
         let (generated_on, sources) = (self.bench_generated_on(), self.bench_sources());
         let choice =
             self.source_choice(&sources, self.bench.new_bench.as_ref().and_then(|f| f.source.as_ref()));
@@ -472,7 +467,7 @@ impl FoloApp {
     }
 
     /// Opens "Design with an agent" for a benchmark, with the first installed agent.
-    pub fn open_design(&mut self, bench: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_design(&mut self, bench: &str, window: &mut Window, cx: &mut Cx<'_>) {
         self.ensure_agents(cx);
         let agent = self.bench_agents().first().map_or(LabelAgentId::Claude, |a| a.id);
         let note = cx.new(|cx| TextInput::new("Optional: what matters most, what to leave out", cx));
@@ -493,7 +488,7 @@ impl FoloApp {
     }
 
     /// Asks the chosen agent for a plan.
-    pub fn ask_design(&mut self, cx: &mut Context<Self>) {
+    pub fn ask_design(&mut self, cx: &mut Cx<'_>) {
         if self.bench_agents().is_empty() {
             return;
         }
@@ -523,7 +518,7 @@ impl FoloApp {
     }
 
     /// Makes the proposed plan the benchmark's.
-    pub fn apply_design(&mut self, cx: &mut Context<Self>) {
+    pub fn apply_design(&mut self, cx: &mut Cx<'_>) {
         let Some(f) = self.bench.design.as_mut().filter(|f| !f.applying) else { return };
         let Some(plan) = f.proposal.as_ref().map(|d| d.plan.clone()) else { return };
         f.applying = true;

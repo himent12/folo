@@ -1,6 +1,7 @@
 //! Contestants, improvement loops, and deletion: matching models/agents, running/stopping entries
 //! and loops, and confirming benchmark/entry/loop deletion.
 
+use crate::app::Cx;
 use folo_ui::Context;
 
 use super::forms::{SourceChoice, SourceId, SourcePick, is_generated_source};
@@ -49,7 +50,7 @@ impl FoloApp {
     }
 
     /// Loads the server's coding agents and labeling jobs, once each.
-    pub fn ensure_agents(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_agents(&mut self, cx: &mut Cx<'_>) {
         if !self.agents_on() {
             return;
         }
@@ -73,7 +74,7 @@ impl FoloApp {
     }
 
     /// Runs the picked contestant on a benchmark.
-    pub fn run_bench_model(&mut self, bench: &str, cx: &mut Context<Self>) {
+    pub fn run_bench_model(&mut self, bench: &str, cx: &mut Cx<'_>) {
         let Some(b) = self.bench_by_id(bench).cloned() else { return };
         let Some(who) = self.bench_run_model(&b) else { return };
         if self.bench.starting {
@@ -204,7 +205,7 @@ impl FoloApp {
     }
 
     /// Stops a queued or running entry.
-    pub fn stop_bench_entry(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
+    pub fn stop_bench_entry(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         self.stop_bench_item(
             bench,
             entry,
@@ -216,7 +217,7 @@ impl FoloApp {
     }
 
     /// Stops a running loop.
-    pub fn stop_bench_loop(&mut self, bench: &str, id: &str, cx: &mut Context<Self>) {
+    pub fn stop_bench_loop(&mut self, bench: &str, id: &str, cx: &mut Cx<'_>) {
         self.stop_bench_item(
             bench,
             id,
@@ -249,7 +250,7 @@ impl FoloApp {
     }
 
     /// Opens the New loop form for the benchmark on screen.
-    pub fn open_new_loop(&mut self, cx: &mut Context<Self>) {
+    pub fn open_new_loop(&mut self, cx: &mut Cx<'_>) {
         self.ensure_agents(cx);
         let Some(bench) = route_bench(&self.route).map(str::to_string) else { return };
         let b = self.bench_by_id(&bench).cloned();
@@ -290,7 +291,7 @@ impl FoloApp {
     }
 
     /// Starts the loop the New loop form describes.
-    pub fn submit_new_loop(&mut self, bench: &str, cx: &mut Context<Self>) {
+    pub fn submit_new_loop(&mut self, bench: &str, cx: &mut Cx<'_>) {
         let sources = self.bench_sources();
         let choice = self.source_choice(&sources, self.bench.new_loop.as_ref().and_then(|f| f.pool.as_ref()));
         let teacher_gone = self.loop_teacher_deleted();
@@ -368,7 +369,7 @@ impl FoloApp {
     /// benchmark itself (which then closes).
     ///
     /// [`BenchState::confirm_delete`]: super::BenchState::confirm_delete
-    pub fn confirm_bench_delete(&mut self, cx: &mut Context<Self>) {
+    pub fn confirm_bench_delete(&mut self, cx: &mut Cx<'_>) {
         let Some((bench, item)) = self.bench.confirm_delete.take() else { return };
         let key = item.clone().unwrap_or_else(|| bench.clone());
         if !self.bench.busy.insert(key.clone()) {

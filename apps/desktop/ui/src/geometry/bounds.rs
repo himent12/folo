@@ -70,47 +70,24 @@ impl<T: Sub<T, Output = T> + Half + Clone + Debug + Default + PartialEq> Bounds<
     }
 }
 
+#[rustfmt::skip]
 impl<T: Add<T, Output = T> + Clone + Debug + Default + PartialEq> Bounds<T> {
     /// Calculates the half perimeter of a rectangle defined by the bounds.
-    pub fn half_perimeter(&self) -> T {
-        self.size.width.clone() + self.size.height.clone()
-    }
-
+    pub fn half_perimeter(&self) -> T { self.size.width.clone() + self.size.height.clone() }
     /// Returns the top edge of the bounds.
-    pub fn top(&self) -> T {
-        self.origin.y.clone()
-    }
-
+    pub fn top(&self) -> T { self.origin.y.clone() }
     /// Returns the bottom edge of the bounds.
-    pub fn bottom(&self) -> T {
-        self.origin.y.clone() + self.size.height.clone()
-    }
-
+    pub fn bottom(&self) -> T { self.origin.y.clone() + self.size.height.clone() }
     /// Returns the left edge of the bounds.
-    pub fn left(&self) -> T {
-        self.origin.x.clone()
-    }
-
+    pub fn left(&self) -> T { self.origin.x.clone() }
     /// Returns the right edge of the bounds.
-    pub fn right(&self) -> T {
-        self.origin.x.clone() + self.size.width.clone()
-    }
-
+    pub fn right(&self) -> T { self.origin.x.clone() + self.size.width.clone() }
     /// Returns the top right corner point of the bounds.
-    pub fn top_right(&self) -> Point<T> {
-        Point { x: self.right(), y: self.origin.y.clone() }
-    }
-
+    pub fn top_right(&self) -> Point<T> { Point { x: self.right(), y: self.origin.y.clone() } }
     /// Returns the bottom right corner point of the bounds.
-    pub fn bottom_right(&self) -> Point<T> {
-        Point { x: self.right(), y: self.bottom() }
-    }
-
+    pub fn bottom_right(&self) -> Point<T> { Point { x: self.right(), y: self.bottom() } }
     /// Returns the bottom left corner point of the bounds.
-    pub fn bottom_left(&self) -> Point<T> {
-        Point { x: self.origin.x.clone(), y: self.bottom() }
-    }
-
+    pub fn bottom_left(&self) -> Point<T> { Point { x: self.origin.x.clone(), y: self.bottom() } }
     /// Returns the requested corner point of the bounds.
     pub fn corner(&self, corner: Corner) -> Point<T> {
         match corner {
@@ -120,47 +97,21 @@ impl<T: Add<T, Output = T> + Clone + Debug + Default + PartialEq> Bounds<T> {
             Corner::BottomRight => self.bottom_right(),
         }
     }
-
     /// Returns the center point of the bounds.
-    pub fn center(&self) -> Point<T>
-    where
-        T: Half,
-    {
-        Point {
-            x: self.origin.x.clone() + self.size.width.half(),
-            y: self.origin.y.clone() + self.size.height.half(),
-        }
+    pub fn center(&self) -> Point<T> where T: Half {
+        Point { x: self.origin.x.clone() + self.size.width.half(), y: self.origin.y.clone() + self.size.height.half() }
     }
-
     /// Checks if this `Bounds` intersects with another `Bounds`.
-    pub fn intersects(&self, other: &Bounds<T>) -> bool
-    where
-        T: PartialOrd,
-    {
-        let my_br = self.bottom_right();
-        let their_br = other.bottom_right();
-        self.origin.x < their_br.x
-            && my_br.x > other.origin.x
-            && self.origin.y < their_br.y
-            && my_br.y > other.origin.y
+    pub fn intersects(&self, other: &Bounds<T>) -> bool where T: PartialOrd {
+        let (my_br, their_br) = (self.bottom_right(), other.bottom_right());
+        self.origin.x < their_br.x && my_br.x > other.origin.x && self.origin.y < their_br.y && my_br.y > other.origin.y
     }
-
     /// Checks if the given point is within the bounds.
-    pub fn contains(&self, point: &Point<T>) -> bool
-    where
-        T: PartialOrd,
-    {
-        point.x >= self.origin.x
-            && point.x <= self.right()
-            && point.y >= self.origin.y
-            && point.y <= self.bottom()
+    pub fn contains(&self, p: &Point<T>) -> bool where T: PartialOrd {
+        p.x >= self.origin.x && p.x <= self.right() && p.y >= self.origin.y && p.y <= self.bottom()
     }
-
     /// Checks if this bounds is completely contained within another bounds.
-    pub fn is_contained_within(&self, other: &Self) -> bool
-    where
-        T: PartialOrd,
-    {
+    pub fn is_contained_within(&self, other: &Self) -> bool where T: PartialOrd {
         other.contains(&self.origin) && other.contains(&self.bottom_right())
     }
 }

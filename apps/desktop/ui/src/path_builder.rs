@@ -1,38 +1,25 @@
 // Adapted from GPUI (Apache-2.0): crates/gpui/src/path_builder.rs
 //! `PathBuilder`: GPUI's SVG-style path builder tessellated by lyon into logical-pixel triangles.
 
-use crate::{
-    Background, Bounds, FillRule, LineCap, LineJoin, PathData, Pixels, Point, ScaledPixels, Scene,
-    StylePaint, point, px,
-};
+use crate::*;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+crate::struct_defaults! {
 /// How a stroked path is drawn (lyon's `StrokeOptions` defaults).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StrokeOptions {
     /// Line width in logical pixels.
-    pub line_width: f32,
+    pub line_width: f32 = 1.,
     /// Cap at open ends.
     pub line_cap: LineCap,
     /// Join between segments.
     pub line_join: LineJoin,
     /// Miter limit (beyond it a miter join is beveled).
-    pub miter_limit: f32,
+    pub miter_limit: f32 = 4.,
     /// Maximum distance between a curve and its flattened polyline.
-    pub tolerance: f32,
+    pub tolerance: f32 = 0.1,
 }
-
-impl Default for StrokeOptions {
-    fn default() -> Self {
-        Self {
-            line_width: 1.,
-            line_cap: LineCap::Butt,
-            line_join: LineJoin::Miter,
-            miter_limit: 4.,
-            tolerance: 0.1,
-        }
-    }
 }
 
 impl StrokeOptions {
@@ -161,6 +148,7 @@ impl Affine {
     }
 }
 
+crate::struct_defaults! {
 /// Builds a filled or stroked [`BuiltPath`] (GPUI's `PathBuilder`).
 #[derive(Clone, Debug)]
 pub struct PathBuilder {
@@ -170,22 +158,9 @@ pub struct PathBuilder {
     first: Point<Pixels>,
     transform: Option<Affine>,
     /// Fill or stroke, and their options.
-    pub style: PathStyle,
+    pub style: PathStyle = PathStyle::Fill(FillOptions::default()),
     dash_array: Option<Vec<Pixels>>,
 }
-
-impl Default for PathBuilder {
-    fn default() -> Self {
-        Self {
-            subpaths: Vec::new(),
-            in_subpath: false,
-            current: Point::default(),
-            first: Point::default(),
-            transform: None,
-            style: PathStyle::Fill(FillOptions::default()),
-            dash_array: None,
-        }
-    }
 }
 
 impl PathBuilder {

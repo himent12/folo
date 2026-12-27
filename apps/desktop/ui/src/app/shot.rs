@@ -14,11 +14,8 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 
-use crate::{
-    App, AppCell, AppContext, FrameTimes, Framebuffer, HeadlessApp, HeadlessOptions, PlatformInput,
-    RequestFrameOptions, ScrollDelta, ScrollWheelEvent, TextBackend, platform::headless::HeadlessPlatform,
-    point, px, size,
-};
+use crate::platform::headless::HeadlessPlatform;
+use crate::*;
 
 const SETTLE_STEP: Duration = Duration::from_millis(50);
 const SETTLE_TIME: Duration = Duration::from_millis(2200);

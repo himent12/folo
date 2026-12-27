@@ -1,6 +1,7 @@
 //! World Models management actions for Datasets, Runs, and Models tabs (synthetic dataset
 //! generation, episode listing, training run lifecycle & metrics, evaluation, and export).
 
+use crate::app::Cx;
 use folo_ui::{Context, Focusable, Window};
 
 use crate::api::*;
@@ -19,13 +20,13 @@ use super::state::{
 impl FoloApp {
     // ---- Datasets tab actions ----
 
-    pub fn world_select_dataset(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn world_select_dataset(&mut self, id: String, cx: &mut Cx<'_>) {
         self.world.selected_dataset_id = Some(id.clone());
         self.ensure_world_episodes(&id, cx);
         cx.notify();
     }
 
-    pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.world.form_seq += 1;
         let name = text_input("arena-synth", "arena-custom", cx);
         window.focus(&name.read(cx).focus_handle(cx));
@@ -42,12 +43,12 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn world_close_synth_form(&mut self, cx: &mut Context<Self>) {
+    pub fn world_close_synth_form(&mut self, cx: &mut Cx<'_>) {
         self.world.synth_form = None;
         cx.notify();
     }
 
-    pub fn world_submit_synth_form(&mut self, cx: &mut Context<Self>) {
+    pub fn world_submit_synth_form(&mut self, cx: &mut Cx<'_>) {
         let Some(f) = self.world.synth_form.as_mut().filter(|f| !f.submitting) else {
             return;
         };
@@ -130,7 +131,7 @@ impl FoloApp {
         });
     }
 
-    pub fn world_delete_dataset(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn world_delete_dataset(&mut self, id: String, cx: &mut Cx<'_>) {
         let req_id = id.clone();
         self.world_busy_op(
             id.clone(),
@@ -157,13 +158,13 @@ impl FoloApp {
 
     // ---- Runs tab actions ----
 
-    pub fn world_select_run(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn world_select_run(&mut self, id: String, cx: &mut Cx<'_>) {
         self.world.selected_run_id = Some(id.clone());
         self.ensure_world_run_metrics(&id, cx);
         cx.notify();
     }
 
-    pub(super) fn fetch_world_run_metrics(&mut self, run_id: &str, in_place: bool, cx: &mut Context<Self>) {
+    pub(super) fn fetch_world_run_metrics(&mut self, run_id: &str, in_place: bool, cx: &mut Cx<'_>) {
         let ticket = self.world.bump_metrics_ticket(run_id);
         self.world.metrics_refresh_queued.remove(run_id);
         if in_place {
@@ -208,7 +209,7 @@ impl FoloApp {
         );
     }
 
-    pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_world_run_metrics(&mut self, run_id: &str, cx: &mut Cx<'_>) {
         if !self.world_on() || self.hold_loading {
             return;
         }
@@ -219,7 +220,7 @@ impl FoloApp {
     }
 
     /// Retry diagnostics, retaining the last good snapshot during an in-place refresh.
-    pub fn retry_world_run_metrics(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub fn retry_world_run_metrics(&mut self, run_id: &str, cx: &mut Cx<'_>) {
         if !self.world_on() || self.hold_loading {
             return;
         }
@@ -239,7 +240,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn world_open_new_run_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn world_open_new_run_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         self.ensure_cloud(cx);
         self.world.form_seq += 1;
         let name = text_input("Leave blank for auto name", "", cx);
@@ -283,41 +284,17 @@ impl FoloApp {
             cx,
         );
         window.focus(&name.read(cx).focus_handle(cx));
-        self.world.new_run_form = Some(WorldNewRunForm {
-            seq: self.world.form_seq,
-            name,
-            dataset_idx: 0,
-            arch_idx: 0,
-            epochs_idx: 1,
-            width: 64,
-            height: 64,
-            width_input,
-            height_input,
-            width_invalid: false,
-            height_invalid: false,
-            solver_idx: 0,
-            amp: false,
-            memory_idx: 0,
-            bptt_idx: 0,
-            self_forcing_idx: 0,
-            terminal_oversample_idx: 0,
-            cache_ram: false,
-            flip_augment: false,
-            vae_id,
-            run_on: None,
-            offer: None,
-            max_hours: default_hours,
-            hours_input,
-            hours_invalid: false,
-            submitting: false,
-            error: None,
-            _subs: vec![sub_w, sub_h, sub_hrs],
-        });
+        self.world.new_run_form = Some(WorldNewRunForm::new(
+            self.world.form_seq,
+            [name, width_input, height_input, vae_id, hours_input],
+            default_hours,
+            vec![sub_w, sub_h, sub_hrs],
+        ));
         cx.notify();
     }
 
     /// Applies a `(width, height)` resolution preset to the open New World Run form.
-    pub fn world_apply_size_preset(&mut self, w: u32, h: u32, cx: &mut Context<Self>) {
+    pub fn world_apply_size_preset(&mut self, w: u32, h: u32, cx: &mut Cx<'_>) {
         let Some(f) = self.world.new_run_form.as_mut() else {
             return;
         };
@@ -333,7 +310,7 @@ impl FoloApp {
 
     /// Ensures cloud offers are fetched and a valid GPU offer is preselected for the open World
     /// New Run form when a cloud connection is selected.
-    pub fn world_sync_compute(&mut self, cx: &mut Context<Self>) {
+    pub fn world_sync_compute(&mut self, cx: &mut Cx<'_>) {
         let Some(conn) =
             self.world.new_run_form.as_ref().and_then(|f| f.run_on.clone()).filter(|_| self.cloud_on())
         else {
@@ -362,12 +339,12 @@ impl FoloApp {
         }
     }
 
-    pub fn world_close_new_run_form(&mut self, cx: &mut Context<Self>) {
+    pub fn world_close_new_run_form(&mut self, cx: &mut Cx<'_>) {
         self.world.new_run_form = None;
         cx.notify();
     }
 
-    pub fn world_submit_new_run_form(&mut self, cx: &mut Context<Self>) {
+    pub fn world_submit_new_run_form(&mut self, cx: &mut Cx<'_>) {
         let Some(datasets) = self.world.datasets.ready().map(|l| l.datasets.clone()) else {
             return;
         };
@@ -489,7 +466,7 @@ impl FoloApp {
         );
     }
 
-    pub fn world_stop_run(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn world_stop_run(&mut self, id: String, cx: &mut Cx<'_>) {
         let req_id = id.clone();
         self.world_busy_op(
             id,
@@ -518,7 +495,7 @@ impl FoloApp {
         );
     }
 
-    pub fn world_delete_run(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn world_delete_run(&mut self, id: String, cx: &mut Cx<'_>) {
         let req_id = id.clone();
         self.world_busy_op(
             id.clone(),
@@ -553,7 +530,7 @@ impl FoloApp {
 
     // ---- Models tab actions ----
 
-    pub fn world_eval_model(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn world_eval_model(&mut self, id: String, cx: &mut Cx<'_>) {
         if matches!(self.world.eval_reports.get(&id), Some(Load::Loading)) {
             return;
         }
@@ -595,7 +572,7 @@ impl FoloApp {
         );
     }
 
-    pub fn world_export_model(&mut self, id: String, format: WorldExportFormat, cx: &mut Context<Self>) {
+    pub fn world_export_model(&mut self, id: String, format: WorldExportFormat, cx: &mut Cx<'_>) {
         let key = format!("{id}:{}", format.as_str());
         let spec = WorldExportSpec { format, dynamic: false };
         self.world_busy_op(
@@ -615,7 +592,7 @@ impl FoloApp {
         );
     }
 
-    pub fn dismiss_world_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn dismiss_world_form(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
         if self.route != Route::World {
             return false;
         }
@@ -631,7 +608,7 @@ impl FoloApp {
         dismissed
     }
 
-    pub fn submit_world_form(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn submit_world_form(&mut self, cx: &mut Cx<'_>) -> bool {
         if self.route != Route::World {
             return false;
         }

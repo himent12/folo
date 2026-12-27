@@ -4,15 +4,10 @@ use crate::screens::kit::prelude::*;
 use folo_ui::Focusable;
 
 use super::format::source_line;
-use super::{BenchUi, cmp_opt, cmp_opt_f32, hrow, id_div, table_head};
+use super::{BenchUi, cmp_opt, cmp_opt_f32, id_div};
 use crate::api::{Bench, time};
-use crate::app::{FoloApp, Route};
 use crate::bench::BenchListFilter;
-use crate::screens::kit::RowKeys;
-use crate::screens::kit::tnum_cell;
 use crate::screens::{page_header, th};
-use crate::theme::{Theme, theme, ty};
-use crate::ui::*;
 
 /// Filters benchmarks by status (`All`, `Running`, `Scored`) and a case-insensitive substring match
 /// across name, id, source label, and current leader name.
@@ -61,7 +56,7 @@ fn bench_list_row(
     name_w: f32,
     leader_w: f32,
     now: i64,
-) -> AnyElement {
+) -> El {
     let t = crate::theme::theme(u.cx);
     let (key, id) = (format!("bench-row-{}", b.id), b.id.clone());
     let leader = match &b.best {
@@ -76,37 +71,42 @@ fn bench_list_row(
     };
     let active_w = if b.active { 14. } else { 0. };
     let name = hstack(6.)
-        .id(SharedString::from(format!("bench-name-{}", b.id)))
+        .id(format!("bench-name-{}", b.id))
         .grow_from(name_w)
-        .when(may_overflow(&b.name, ty::SM.size, name_w - active_w), |d| d.tooltip(tip0(b.name.clone())))
+        .when(may_overflow(&b.name, ty::SM.size, name_w - active_w), |d| d.tip(b.name.clone()))
         .child(sm(t.text_primary, b.name.clone()).med().max_w(px(name_w - active_w)).ellipsis())
         .child_if(b.active, || {
-            id_div(format!("bench-live-{}", b.id)).tooltip(tip0("An entry or loop is running")).child(
-                status_mark(StatusKind::Running, StatusKind::Running.hue(&t), format!("bench-{}", b.id)),
-            )
+            id_div(format!("bench-live-{}", b.id)).tip("An entry or loop is running").child(status_mark(
+                StatusKind::Running,
+                StatusKind::Running.hue(&t),
+                format!("bench-{}", b.id),
+            ))
         });
     let row = hrow(&t, 16., 16.)
-        .id(SharedString::from(key.clone()))
+        .id(key.clone())
         .h(px(36.))
         .click_bg(&t)
         .on_key_down(u.cx.listener(keys.at(i)))
-        .child(name)
-        .child(sm(t.text_secondary, source_line(b)).w_fix(FROM_W).ellipsis())
-        .child(tnum_cell(72., t.text_secondary, int(b.images)))
+        .trio(
+            name,
+            sm(t.text_secondary, source_line(b)).w_fix(FROM_W).ellipsis(),
+            tnum_cell(72., t.text_secondary, int(b.images)),
+        )
         .child_if(c.classes, || tnum_cell(64., t.text_secondary, b.classes.len().to_string()))
         .child_if(c.conditions, || tnum_cell(84., t.text_secondary, b.plan.conditions.len().to_string()))
-        .child(tnum_cell(64., t.text_secondary, b.entries.to_string()))
-        .child(w_fix(leader_w).min_w_0().child(leader))
+        .pair(
+            tnum_cell(64., t.text_secondary, b.entries.to_string()),
+            w_fix(leader_w).min_w_0().child(leader),
+        )
         .when(c.created, |d| {
             let ago = time::parse(&b.created).map_or(String::new(), |ts| time::ago(ts, now));
-            d.child(right_cell(84., sm_tnum(t.text_tertiary, ago).whitespace_nowrap()))
+            d.child(right_cell(84., sm_tnum(t.text_tertiary, ago).nw()))
         });
-    u.bind(row, &key, 0., move |this, w, cx| this.navigate(Route::Bench(id.clone()), w, cx))
-        .into_any_element()
+    u.bind(row, &key, 0., move |this, w, cx| this.navigate(Route::Bench(id.clone()), w, cx)).any()
 }
 
 impl FoloApp {
-    fn reset_bench_list_filters(&mut self, focus_search: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn reset_bench_list_filters(&mut self, focus_search: bool, w: &mut Window, cx: &mut Cx<'_>) {
         (self.bench.list_filter, self.bench.list_sort) = (BenchListFilter::All, None);
         self.bench_search.update(cx, |i, cx| i.set_text("", cx));
         if focus_search {
@@ -116,16 +116,11 @@ impl FoloApp {
     }
 
     /// Without `vision_bench`: what the section needs, in place of its content.
-    pub(super) fn bench_unsupported_panel(
-        &self,
-        t: &Theme,
-        w: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn bench_unsupported_panel(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> El {
         let settings = self
             .kit(w, cx)
             .nav_sec("bench-settings", "Connection settings", "icons/settings.svg", Route::Settings)
-            .into_any_element();
+            .any();
         empty_panel(
             t,
             "icons/lock.svg",
@@ -135,7 +130,7 @@ impl FoloApp {
         )
     }
 
-    pub fn benches(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn benches(&mut self, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_benches(cx);
         if std::mem::take(&mut self.bench.list_stale) && self.bench.list.ready().is_some() {
@@ -169,7 +164,7 @@ impl FoloApp {
             .then(|| {
                 self.kit(w, cx)
                     .opt_pri("bench-new", "New benchmark", "icons/plus.svg", None, FoloApp::open_new_bench)
-                    .into_any_element()
+                    .any()
             })
             .into_iter()
             .collect();
@@ -214,13 +209,17 @@ impl FoloApp {
                 )
             };
             let head = table_head(&t, 16., 16.)
-                .child(th(&t, "Benchmark").grow_from(name_w))
-                .child(th(&t, "Images from").w_fix(FROM_W))
-                .child(sort_col("images", "Images", 72., true))
+                .trio(
+                    th(&t, "Benchmark").grow_from(name_w),
+                    th(&t, "Images from").w_fix(FROM_W),
+                    sort_col("images", "Images", 72., true),
+                )
                 .child_if(c.classes, || right_cell(64., th(&t, "Classes")))
                 .child_if(c.conditions, || right_cell(84., th(&t, "Conditions")))
-                .child(sort_col("entries", "Entries", 64., true))
-                .child(sort_col("leader", "Leader", leader_w, false))
+                .pair(
+                    sort_col("entries", "Entries", 64., true),
+                    sort_col("leader", "Leader", leader_w, false),
+                )
                 .child_if(c.created, || sort_col("created", "Created", 84., true));
             let toolbar =
                 list.as_ref().filter(|l| !l.is_empty()).map(|l| {
@@ -254,9 +253,9 @@ impl FoloApp {
                         u.plain("bench-filter-reset", "Reset", |this, w, cx| {
                             this.reset_bench_list_filters(false, w, cx)
                         })
-                        .tooltip(tip0("Reset filter, search and sort"))
+                        .tip("Reset filter, search and sort")
                     });
-                    hwrap(8.).child(seg).child(div().flex_1()).child(search_wrap).children(reset_btn)
+                    hwrap(8.).trio(seg, div().flex_1(), search_wrap).children(reset_btn)
                 });
             let table = match list {
                 None => crate::screens::kit::titled_loading_panel(&t, head, "benches", 3),
@@ -276,8 +275,8 @@ impl FoloApp {
                         });
                         panel(&t)
                             .overflow_hidden()
-                            .child(head)
-                            .child(
+                            .pair(
+                                head,
                                 empty_state(
                                     &t,
                                     "icons/list-filter.svg",
@@ -286,7 +285,7 @@ impl FoloApp {
                                 )
                                 .child(reset),
                             )
-                            .into_any_element()
+                            .any()
                     } else {
                         let keys = RowKeys::new("bench-row", shown.iter().map(|b| &b.id));
                         let rows: Vec<_> = shown
@@ -294,7 +293,7 @@ impl FoloApp {
                             .enumerate()
                             .map(|(i, b)| bench_list_row(&mut u, b, &keys, i, c, name_w, leader_w, now))
                             .collect();
-                        panel(&t).overflow_hidden().child(head).children(rows).into_any_element()
+                        panel(&t).overflow_hidden().child(head).children(rows).any()
                     }
                 }
             };
@@ -310,29 +309,11 @@ const BENCH_SLACK: f32 = 32. + 2. + 8.;
 const FROM_W: f32 = 140.;
 const LEADER_W: f32 = 180.;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct BenchCols {
-    conditions: bool,
-    classes: bool,
-    created: bool,
-}
-
-impl BenchCols {
-    const BASE: [f32; 4] = [FROM_W, 72., 64., LEADER_W];
-    fn fit(content: f32) -> Self {
-        let n = crate::screens::kit::fit_prefix(
-            content,
-            &Self::BASE,
-            &[84., 64., 84.],
-            BENCH_NAME_MIN + BENCH_SLACK,
-        );
-        Self { conditions: n >= 1, classes: n >= 2, created: n >= 3 }
-    }
-    fn fixed(&self) -> f32 {
-        crate::screens::kit::fixed_cols_width(
-            &Self::BASE,
-            &[(self.conditions, 84.), (self.classes, 64.), (self.created, 84.)],
-        )
+crate::screens::kit::cols_spec! {
+    struct BenchCols {
+        base: [FROM_W, 72., 64., LEADER_W],
+        min: BENCH_NAME_MIN + BENCH_SLACK,
+        optional: [conditions: 84., classes: 64., created: 84.],
     }
 }
 

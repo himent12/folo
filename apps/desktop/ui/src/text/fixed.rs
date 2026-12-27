@@ -2,10 +2,7 @@
 //! ascent is 0.8 em and the descent 0.2 em, a glyph's id is its char code, and its mask is a solid
 //! block (empty for whitespace and control characters).
 
-use crate::{
-    Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphBlend, GlyphId, LineLayout, Pixels,
-    PlatformTextSystem, RenderGlyphParams, ShapedGlyph, ShapedRun, Size, point, px, size,
-};
+use crate::*;
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use std::borrow::Cow;

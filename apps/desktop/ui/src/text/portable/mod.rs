@@ -4,11 +4,7 @@
 //! level 3 face matching, shaping, and swash glyph rasterization.
 
 use crate::text::{font_name_with_fallbacks, gamma_ratios};
-use crate::{
-    Bounds, DevicePixels, Font, FontFeatures, FontId, FontMetrics, FontRun, FontStyle, FontWeight,
-    GlyphBlend, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    ShapedGlyph, ShapedRun, SharedString, Size, point, size,
-};
+use crate::*;
 use anyhow::{Context as _, Result, bail};
 use cosmic_text::{
     Attrs, AttrsList, CacheKey, CacheKeyFlags, Family, FontFeatures as CosmicFontFeatures, FontSystem,

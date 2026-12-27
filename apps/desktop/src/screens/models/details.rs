@@ -5,15 +5,8 @@
 use crate::screens::kit::prelude::*;
 
 use super::{ModelCtx, col, eval_dataset_split, hover_bg, muted, panel_col, row, run_dataset_split};
-use crate::api::{
-    InferPrecision, InferThroughput, Model, ModelEval, ModelSource, Run, RunStatus, ThroughputSource, time,
-};
-use crate::app::{FoloApp, Route};
+use crate::api::*;
 use crate::arch::ModelArch;
-use crate::controls::tip;
-use crate::store::Load;
-use crate::theme::{Theme, radius, theme};
-use crate::ui::*;
 
 /// Maximum classes previewed inline before collapsing behind a "Show all" toggle.
 pub(super) const CLASS_PREVIEW_CAP: usize = 10;
@@ -113,7 +106,7 @@ fn ms(x: f64) -> String {
 }
 
 fn value(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm_tnum(t.text_primary, s).w_full().text_right().whitespace_normal()
+    sm_tnum(t.text_primary, s).w_full().text_right().wrap()
 }
 
 fn value_with(t: &Theme, s: impl Into<SharedString>, faint: impl Into<SharedString>) -> Div {
@@ -123,7 +116,7 @@ fn value_with(t: &Theme, s: impl Into<SharedString>, faint: impl Into<SharedStri
         .flex_wrap()
         .justify_end()
         .gap_x(px(4.))
-        .pair(sm_tnum(t.text_primary, s), sm_tnum(t.text_tertiary, faint).whitespace_normal())
+        .pair(sm_tnum(t.text_primary, s), sm_tnum(t.text_tertiary, faint).wrap())
 }
 
 fn right_box(child: impl IntoElement) -> Div {
@@ -133,7 +126,7 @@ fn right_box(child: impl IntoElement) -> Div {
 struct Facts<'a>(&'a Theme, Vec<(&'static str, AnyElement)>);
 impl<'a> Facts<'a> {
     fn push(&mut self, k: &'static str, v: impl IntoElement) {
-        self.1.push((k, v.into_any_element()));
+        self.1.push((k, v.any()));
     }
     fn val(&mut self, k: &'static str, s: impl Into<SharedString>) {
         self.push(k, value(self.0, s));
@@ -164,12 +157,12 @@ fn nav_link(
     key: &'static str,
     label: impl Into<SharedString>,
     route: Route,
-) -> AnyElement {
+) -> El {
     let el = hover_bg(t, row(3.).id(key).max_w_full().min_w_0().px(px(4.)).mx(px(-4.))).pair(
         sm(t.text_primary, label).min_w_0().ellipsis(),
         icon("icons/arrow-up-right.svg", 11., t.text_tertiary),
     );
-    u.bind_sm(el, key, move |this, w, cx| this.navigate(route.clone(), w, cx)).into_any_element()
+    u.bind_sm(el, key, move |this, w, cx| this.navigate(route.clone(), w, cx)).any()
 }
 
 impl FoloApp {
@@ -178,8 +171,8 @@ impl FoloApp {
         m: &Model,
         ev: Option<&ModelEval>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         if matches!(self.throughput, Load::Idle) {
             self.load_throughput(cx);
@@ -250,19 +243,18 @@ impl FoloApp {
                 let el =
                     hover_bg(&t, div().id("model-classes-toggle").px(px(4.))).child(inline_link(&t, lbl));
                 class_actions.push(
-                    u.bind_sm(el, "model-classes-toggle", move |this, _, cx| {
+                    u.bind_sm(el, "model-classes-toggle", move |this, _, _| {
                         if !this.model_classes_expanded.remove(&mid) {
                             this.model_classes_expanded.insert(mid.clone());
                         }
-                        cx.notify();
                     })
-                    .into_any_element(),
+                    .any(),
                 );
             }
             if !m.classes.is_empty() {
                 let (classes_text, class_count) = (m.classes.join(", "), m.classes.len());
                 let el = hover_bg(&t, row(4.).id("model-classes-copy").px(px(4.)))
-                    .tooltip(tip("Copy all class names", None))
+                    .tip("Copy all class names")
                     .pair(icon("icons/copy.svg", 12., t.text_secondary), sm(t.text_secondary, "Copy"));
                 class_actions.push(
                     u.bind_sm(el, "model-classes-copy", move |this, _, cx| {
@@ -274,7 +266,7 @@ impl FoloApp {
                             cx,
                         );
                     })
-                    .into_any_element(),
+                    .any(),
                 );
             }
         }
@@ -324,19 +316,15 @@ impl FoloApp {
                                     Route::Dataset(r.config.dataset_id.clone()),
                                 )
                             } else {
-                                sm_wrap(t.text_tertiary, d).into_any_element()
+                                sm_wrap(t.text_tertiary, d).any()
                             };
                             f.push(
                                 "Source",
-                                div()
-                                    .w_full()
-                                    .row()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .gap_x(px(4.))
-                                    .child(run_link)
-                                    .child(muted(&t, "on"))
-                                    .child(ds_el),
+                                div().w_full().row().flex_wrap().justify_end().gap_x(px(4.)).trio(
+                                    run_link,
+                                    muted(&t, "on"),
+                                    ds_el,
+                                ),
                             );
                         }
                         None => f.push("Source", right_box(run_link)),
@@ -424,26 +412,20 @@ impl FoloApp {
         panel_col(&t)
             .pair(panel_header(&t, "Details"), div().flex_gap(32.).pad_xy(16., 8.).children(columns))
             .child_if(classes_expanded, || {
-                col(8.)
-                    .border_t_1()
-                    .border_color(t.line_subtle)
-                    .pad_xy(16., 12.)
-                    .child(muted(&t, format!("All {} classes", int(m.classes.len() as u64))))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(m.classes.iter().enumerate().map(
+                col(8.).border_t_1().border_color(t.line_subtle).pad_xy(16., 12.).pair(
+                    muted(&t, format!("All {} classes", int(m.classes.len() as u64))),
+                    div().flex().flex_wrap().gap(px(6.)).children(m.classes.iter().enumerate().map(
                         |(i, name)| {
-                            row(5.)
-                                .max_w_full()
-                                .min_w_0()
-                                .pad_xy(8., 2.)
-                                .rounded(px(radius::SM))
-                                .bg(t.bg_inset)
-                                .child(class_swatch(&t, i as u32, 6.))
-                                .child(sm_tnum(t.text_tertiary, i.to_string()).flex_none())
-                                .child(sm_wrap(t.text_primary, name.clone()).min_w_0().max_w_full())
+                            row(5.).max_w_full().min_w_0().pad_xy(8., 2.).rad(radius::SM).bg(t.bg_inset).trio(
+                                class_swatch(&t, i as u32, 6.),
+                                sm_tnum(t.text_tertiary, i.to_string()).flex_none(),
+                                sm_wrap(t.text_primary, name.clone()).min_w_0().max_w_full(),
+                            )
                         },
-                    )))
+                    )),
+                )
             })
-            .into_any_element()
+            .any()
     }
 }
 

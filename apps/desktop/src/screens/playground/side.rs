@@ -6,11 +6,8 @@ use folo_ui::relative;
 use super::page::{offered_conf, pick_val_samples, sample_tile_tip};
 use super::{between, col, err_panel, hover_bg, label_med, rail_width, row, section_bar, surface, wrap_row};
 use crate::api::{PredictResponse, ScoredBox, SystemInfo};
-use crate::app::FoloApp;
 use crate::screens::{image_canvas, loading_rows};
-use crate::store::{ImgKind, Load};
-use crate::theme::{Theme, radius, theme, ty};
-use crate::ui::*;
+use crate::store::ImgKind;
 use crate::viz::Fit;
 
 /// "gpu:0" as the adapter's name ("RTX 4080 SUPER"), "cpu" as "CPU"; anything else as given.
@@ -35,7 +32,7 @@ fn play_timing_panel(
     system: Option<&SystemInfo>,
     simulated: bool,
     e2e: bool,
-) -> AnyElement {
+) -> El {
     let total = p.timing.total_ms.max(0.001);
     let seg = |v: f64, c| {
         let frac = if v.is_finite() { (v / total).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -56,30 +53,24 @@ fn play_timing_panel(
         .w_full()
         .pad_xy(16., 12.)
         .rule_t(t)
-        .child(
+        .trio(
             div().flex().justify_between().items_start().gap(px(8.)).pair(
                 col(2.)
                     .grow()
-                    .child(label_med(t, if simulated { "Simulated latency" } else { "Latency" }))
-                    .child(muted_wrap(t, subtitle).tnum())
+                    .pair(
+                        label_med(t, if simulated { "Simulated latency" } else { "Latency" }),
+                        muted_wrap(t, subtitle).tnum(),
+                    )
                     .child_some(p.effective.as_deref(), |eff| {
                         muted_wrap(t, super::format_effective_summary(eff)).tnum()
                     }),
                 metric(t, format!("{:.1}", p.timing.total_ms), "ms", ty::LG, ty::SM),
             ),
-        )
-        .child(
-            div()
-                .flex()
-                .h(px(6.))
-                .gap(px(2.))
-                .rounded_full()
-                .overflow_hidden()
-                .child(seg(p.timing.preprocess_ms, c_pre))
-                .child(seg(p.timing.inference_ms, c_model))
-                .child(seg(p.timing.postprocess_ms, c_nms).border_1().border_color(t.text_tertiary)),
-        )
-        .child(
+            div().flex().h(px(6.)).gap(px(2.)).rounded_full().overflow_hidden().trio(
+                seg(p.timing.preprocess_ms, c_pre),
+                seg(p.timing.inference_ms, c_model),
+                seg(p.timing.postprocess_ms, c_nms).border_col(t.text_tertiary),
+            ),
             div().flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).children(
                 [
                     ("Pre", "Preprocess", p.timing.preprocess_ms, c_pre),
@@ -88,29 +79,24 @@ fn play_timing_panel(
                 ]
                 .into_iter()
                 .map(|(n, full, v, c)| {
-                    row(5.)
-                        .id(SharedString::from(format!("lat-{n}")))
-                        .tooltip(crate::controls::tip(full, None))
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .child(
-                            swatch(c, 8.).when(n == "Post", |d| d.border_1().border_color(t.text_tertiary)),
-                        )
-                        .child(sm(t.text_tertiary, n))
-                        .child(sm_tnum(t.text_secondary, format!("{v:.1} ms")))
+                    row(5.).id(format!("lat-{n}")).tip(full).flex_none().nw().trio(
+                        swatch(c, 8.).when(n == "Post", |d| d.border_col(t.text_tertiary)),
+                        sm(t.text_tertiary, n),
+                        sm_tnum(t.text_secondary, format!("{v:.1} ms")),
+                    )
                 }),
             ),
         )
-        .into_any_element()
+        .any()
 }
 
 impl FoloApp {
     /// Server / Local GPU / Local CPU, with what each means here.
-    fn run_on(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn run_on(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         use crate::local::Target;
         let t = theme(cx);
         if self.simulated_predictions() {
-            return muted_wrap(&t, "Demo predictions · Connect to run locally").w_full().into_any_element();
+            return muted_wrap(&t, "Demo predictions · Connect to run locally").w_full().any();
         }
         let gpu_why = match &self.local_gpu {
             Load::Ready(_) => None,
@@ -151,18 +137,16 @@ impl FoloApp {
             (Some(Target::Cpu), _) => "In this app, on the CPU".into(),
         };
         col(6.)
-            .child(row(4.).pair(label_med(&t, "Run on"), help))
-            .child(control)
-            .child(muted_wrap(&t, note).w_full())
-            .into_any_element()
+            .trio(row(4.).pair(label_med(&t, "Run on"), help), control, muted_wrap(&t, note).w_full())
+            .any()
     }
 
     pub(super) fn play_side(
         &mut self,
         comparison: Option<&super::compare::CompareSummary>,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let models = self.store.models.ready().cloned().unwrap_or_default();
         let model = self.play_shown_model().cloned();
@@ -198,7 +182,7 @@ impl FoloApp {
                 let setup = jump("play-jump-setup", "Setup", false, "play-model");
                 let focus = if pin_single { "play-export-png" } else { "play-compare-tab" };
                 let results = jump("play-jump-results", "Results", true, focus);
-                options.flex_none().px(px(10.)).child(div().flex_1()).child(setup).child(results)
+                options.flex_none().px(px(10.)).trio(div().flex_1(), setup, results)
             });
         let select = self.play_model_select(
             "play-model",
@@ -234,10 +218,11 @@ impl FoloApp {
         // Leave the first detection rows visible below the effective settings on laptop screens.
         let tight = window.viewport_size().height < px(900.);
         let field = |label: &str, value: String, control: AnyElement, help: AnyElement| {
-            row(10.)
-                .child(row(4.).w_fix(92.).pair(label_med(&t, label.to_string()), help))
-                .child(flex_cell(control))
-                .child(div().w_fix(32.).flex().justify_end().child(sm_tnum(t.text_primary, value)))
+            row(10.).trio(
+                row(4.).w_fix(92.).pair(label_med(&t, label.to_string()), help),
+                flex_cell(control),
+                div().w_fix(32.).flex().justify_end().child(sm_tnum(t.text_primary, value)),
+            )
         };
         let no_models = models.is_empty() && self.store.models.ready().is_some();
         let compare_on = comparison.is_some();
@@ -251,21 +236,21 @@ impl FoloApp {
             .pad_xy(16., if tight { 10. } else { 16. })
             .child(
                 col(if tight { 4. } else { 8. })
-                    .child(
+                    .pair(
                         row(6.)
                             .child_if(compare_on, || badge(&t, "A", Tone::Accent))
                             .child(label_med(&t, if compare_on { "Model A" } else { "Model" })),
+                        if no_models {
+                            surface(t.bg_inset, t.line_subtle, radius::MD)
+                                .h(px(32.))
+                                .px(px(10.))
+                                .row()
+                                .child(sm(t.text_disabled, "No trained models"))
+                                .any()
+                        } else {
+                            select
+                        },
                     )
-                    .child(if no_models {
-                        surface(t.bg_inset, t.line_subtle, radius::MD)
-                            .h(px(32.))
-                            .px(px(10.))
-                            .row()
-                            .child(sm(t.text_disabled, "No trained models"))
-                            .into_any_element()
-                    } else {
-                        select
-                    })
                     .child_some(model.as_ref(), |m| self.play_model_meta(&t, m))
                     .child_if(no_models, || {
                         sm(t.text_tertiary, "No models yet. Finished runs add their best weights here.")
@@ -277,7 +262,7 @@ impl FoloApp {
                     // A supplies the suggested operating point for both models.
                     let source = if compare_on { "A’s best F1" } else { "best F1" };
                     if (c - self.play_conf).abs() < 0.0005 {
-                        sm(t.text_tertiary, format!("At {source} ({})", fmt_conf(c))).into_any_element()
+                        sm(t.text_tertiary, format!("At {source} ({})", fmt_conf(c))).any()
                     } else {
                         self.kit(window, cx).link(
                             &t,
@@ -297,7 +282,7 @@ impl FoloApp {
                         .h(px(20.))
                         .pair(label_med(&t, "NMS"), sm(t.text_tertiary, "Not used · end-to-end model"))
                 } else {
-                    field("NMS IoU", format!("{:.2}", self.play_iou), iou.into_any_element(), iou_help)
+                    field("NMS IoU", format!("{:.2}", self.play_iou), iou.any(), iou_help)
                 };
                 let iou_note = (!e2e_controls)
                     .then(|| {
@@ -305,35 +290,37 @@ impl FoloApp {
                             Some(
                                 between(6.)
                                     .h(px(20.))
-                                    .child(xs(t.text_tertiary, "Manual IoU override"))
-                                    .child(self.kit(window, cx).link(
-                                        &t,
-                                        "play-iou-reset",
-                                        "Reset to preset",
-                                        -4.,
-                                        |this, w, cx| {
-                                            this.reset_play_iou_override(cx);
-                                            this.focus_key("play-iou", w, cx);
-                                        },
-                                    ))
-                                    .into_any_element(),
+                                    .pair(
+                                        xs(t.text_tertiary, "Manual IoU override"),
+                                        self.kit(window, cx).link(
+                                            &t,
+                                            "play-iou-reset",
+                                            "Reset to preset",
+                                            -4.,
+                                            |this, w, cx| {
+                                                this.reset_play_iou_override(cx);
+                                                this.focus_key("play-iou", w, cx);
+                                            },
+                                        ),
+                                    )
+                                    .any(),
                             )
                         } else {
-                            self.play_iou_hint().map(|hint| xs_tnum(t.text_tertiary, hint).into_any_element())
+                            self.play_iou_hint().map(|hint| xs_tnum(t.text_tertiary, hint).any())
                         }
                     })
                     .flatten();
                 let preset_controls = self.play_preset_controls(window, cx);
-                d.child(run_on)
-                    .child(preset_controls)
-                    .child(self.play_inference_controls(window, cx))
+                d.trio(run_on, preset_controls, self.play_inference_controls(window, cx))
                     .child_if(
                         self.prediction_truncated(false)
                             || (self.play_compare_on() && self.prediction_truncated(true)),
                         || muted_wrap(&t, "Candidate limit reached. Some detections may be missing."),
                     )
-                    .child(field("Confidence", fmt_conf(self.play_conf), conf.into_any_element(), conf_help))
-                    .child(between(6.).h(px(22.)).children(per_class_toggle).children(best_el))
+                    .pair(
+                        field("Confidence", fmt_conf(self.play_conf), conf.any(), conf_help),
+                        between(6.).h(px(22.)).children(per_class_toggle).children(best_el),
+                    )
                     .children(per_class_drawer)
                     .child(nms_row)
                     .children(iou_note)
@@ -399,7 +386,7 @@ impl FoloApp {
                                     }
                                 },
                             );
-                            chips.push(chip.into_any_element());
+                            chips.push(chip.any());
                         };
                         add("play-class-all", "All".into(), None, above_conf.len() as u64);
                         for (cid, (name, count)) in class_counts {
@@ -463,7 +450,7 @@ impl FoloApp {
                                     d.child(col(8.).pad(10.).items_start().child(muted_wrap(&t, msg)).children(clear_class))
                                 }),
                         )
-                        .into_any_element()
+                        .any()
                 }
                 Load::Failed(e) => {
                     let oom_gpu =
@@ -482,7 +469,7 @@ impl FoloApp {
                         6.,
                         msg,
                         hint,
-                        div().pt(px(4.)).flex_gap(8.).child(retry).children(to_cpu).into_any_element(),
+                        div().pt(px(4.)).flex_gap(8.).child(retry).children(to_cpu).any(),
                     )
                 }
                 Load::Loading => div()
@@ -491,8 +478,8 @@ impl FoloApp {
                         panel_header(&t, "Detections").h(px(32.)).child(sm(t.text_tertiary, "Detecting…")),
                         loading_rows(&t, "det", 4),
                     )
-                    .into_any_element(),
-                Load::Idle => div().into_any_element(),
+                    .any(),
+                Load::Idle => div().any(),
             }
         };
 
@@ -520,23 +507,23 @@ impl FoloApp {
                     false,
                 );
                 let el = div()
-                    .id(SharedString::from(key.clone()))
-                    .tooltip(crate::controls::tip(sample_tile_tip(m), None))
+                    .id(key.clone())
+                    .tip(sample_tile_tip(m))
                     .flex_1()
                     .h(px(48.))
-                    .rounded(px(radius::SM))
+                    .rad(radius::SM)
                     .cursor_pointer()
                     .border_1()
                     .border_color(folo_ui::transparent_black())
                     .hover(|s| s.border_color(t.line_strong))
                     .active(|s| s.border_color(t.text_tertiary))
-                    .child(div().size_full().rounded(px(radius::SM)).overflow_hidden().bg(t.bg_inset).child(
+                    .child(div().size_full().rad(radius::SM).overflow_hidden().bg(t.bg_inset).child(
                         if failed { crate::screens::unavailable_over(&t, painted, false) } else { painted },
                     ));
                 thumbs.push(
                     self.kit(window, cx)
                         .bind_sm(el, &key, move |a, _, cx| a.play_dataset_image(&d, &i, cx))
-                        .into_any_element(),
+                        .any(),
                 );
             }
         }
@@ -553,13 +540,10 @@ impl FoloApp {
                     ),
                 );
             self.kit(window, cx)
-                .bind_sm(el, "play-picker-toggle", |a, _, cx| {
-                    a.play_picker_open = !a.play_picker_open;
-                    cx.notify();
-                })
-                .into_any_element()
+                .bind_sm(el, "play-picker-toggle", |a, _, _| a.play_picker_open = !a.play_picker_open)
+                .any()
         } else {
-            label_med(&t, "Try a validation image").into_any_element()
+            label_med(&t, "Try a validation image").any()
         };
         let batch_link = (thumbs.len() >= 2 && !no_models).then(|| {
             let lbl =
@@ -625,6 +609,6 @@ impl FoloApp {
                         cx,
                     )),
             )
-            .into_any_element()
+            .any()
     }
 }

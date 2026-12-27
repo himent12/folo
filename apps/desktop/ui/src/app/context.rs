@@ -10,10 +10,8 @@ use std::{
 
 use anyhow::anyhow;
 
-use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, DispatchPhase, Entity,
-    EntityId, ForegroundExecutor, Global, Subscription, Task, WeakEntity, Window, app::LocalBoxFuture,
-};
+use crate::app::LocalBoxFuture;
+use crate::*;
 
 /// Declares that an entity of this type emits events of type `E` (`cx.emit`, `cx.subscribe`).
 pub trait EventEmitter<E: 'static>: 'static {}

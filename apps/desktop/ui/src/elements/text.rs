@@ -6,13 +6,10 @@ use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use smallvec::SmallVec;
 
-use crate::{
-    App, AvailableSpace, Bounds, IntoElement, LayoutId, Pixels, SharedString, Size, TextAlign, TextOverflow,
-    TextRun, TextStyle, WhiteSpace, Window, WrappedLine,
-    element::impl_simple_element,
-    text::{fx_hash::FxHasher, runs_after_truncation},
-    window::TextMeasure,
-};
+use crate::element::impl_simple_element;
+use crate::text::{fx_hash::FxHasher, runs_after_truncation};
+use crate::window::TextMeasure;
+use crate::*;
 
 /// Text with explicit runs (fonts, colours, underlines per byte range).
 pub struct StyledText {
@@ -236,34 +233,29 @@ pub(crate) fn paint_text_lines(
     }
 }
 
-impl_simple_element!(
-    for () &'static str,
-    state = (PlainTextState, ()),
-    request_layout(this, _, w, _) => {
-        let layout_id = w.request_text_layout(SharedString::from(*this), None, None);
-        (layout_id, PlainTextState { layout_id, bounds: None })
-    },
-    prepaint(this, _, bounds, s, w, _) => {
-        assert!(w.has_measured_text(s.layout_id), "text {this:?} was not measured");
-        s.bounds = Some(bounds);
-    },
-    paint(this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, this, cx),
-    into_any_element(this) => crate::AnyElement::text(SharedString::from(this))
-);
-impl_simple_element!(
-    for () SharedString,
-    state = (PlainTextState, ()),
-    request_layout(this, _, w, _) => {
-        let layout_id = w.request_text_layout(this.clone(), None, None);
-        (layout_id, PlainTextState { layout_id, bounds: None })
-    },
-    prepaint(this, _, bounds, s, w, _) => {
-        assert!(w.has_measured_text(s.layout_id), "text {this:?} was not measured");
-        s.bounds = Some(bounds);
-    },
-    paint(this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, this, cx),
-    into_any_element(this) => crate::AnyElement::text(this)
-);
+macro_rules! impl_plain_text {
+    ($($ty:ty => |$this:ident| $to_shared:expr, $into_shared:expr);+ $(;)?) => {$(
+        impl_simple_element!(
+            for () $ty,
+            state = (PlainTextState, ()),
+            request_layout($this, _, w, _) => {
+                let layout_id = w.request_text_layout($to_shared, None, None);
+                (layout_id, PlainTextState { layout_id, bounds: None })
+            },
+            prepaint($this, _, bounds, s, w, _) => {
+                assert!(w.has_measured_text(s.layout_id), "text {:?} was not measured", $this);
+                s.bounds = Some(bounds);
+            },
+            paint($this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, $this, cx),
+            into_any_element($this) => crate::AnyElement::text($into_shared)
+        );
+    )+};
+}
+
+impl_plain_text! {
+    &'static str => |this| SharedString::from(*this), SharedString::from(this);
+    SharedString => |this| this.clone(), this;
+}
 impl_simple_element!(
     for () StyledText,
     state = ((), ()),

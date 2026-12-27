@@ -6,8 +6,8 @@ use crate::api::*;
 use crate::arch::ModelArch;
 use crate::store::*;
 
-use super::FoloApp;
 use super::connection::drop_textures;
+use super::{Cx, FoloApp};
 
 #[derive(Debug, PartialEq)]
 enum ArchProbe {
@@ -197,14 +197,14 @@ impl FoloApp {
         list_slot_mut!(self, list, |s| *s = Load::Loading);
     }
 
-    pub(super) fn fetch_list(&mut self, list: List, cx: &mut Context<Self>) {
+    pub(super) fn fetch_list(&mut self, list: List, cx: &mut Cx<'_>) {
         if !self.hold_loading {
             let ticket = self.list_tickets.start(list);
             self.fetch_list_as(list, ticket, cx);
         }
     }
 
-    pub(super) fn refresh_list_if_idle(&mut self, list: List, cx: &mut Context<Self>) {
+    pub(super) fn refresh_list_if_idle(&mut self, list: List, cx: &mut Cx<'_>) {
         if !self.hold_loading
             && self.list_state(list).1
             && let Some(ticket) = self.list_tickets.refresh_if_idle(list)
@@ -213,7 +213,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn retry_list(&mut self, list: List, cx: &mut Context<Self>) {
+    pub(super) fn retry_list(&mut self, list: List, cx: &mut Cx<'_>) {
         if !self.hold_loading
             && let Some(ticket) = self.list_tickets.retry(list)
         {
@@ -262,7 +262,7 @@ impl FoloApp {
         });
     }
 
-    fn fetch_list_as(&mut self, list: List, ticket: u64, cx: &mut Context<Self>) {
+    fn fetch_list_as(&mut self, list: List, ticket: u64, cx: &mut Cx<'_>) {
         match list {
             List::Datasets => self.fetch_list_with(
                 list,
@@ -276,7 +276,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn changed_here(&mut self, list: List, cx: &mut Context<Self>) {
+    pub(super) fn changed_here(&mut self, list: List, cx: &mut Cx<'_>) {
         self.list_tickets.changed(list);
         let (needs_fetch, _, failed) = self.list_state(list);
         if !needs_fetch && !failed {
@@ -296,12 +296,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn invalidate_or_recheck_dataset(
-        &mut self,
-        id: &str,
-        drop_record: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn invalidate_or_recheck_dataset(&mut self, id: &str, drop_record: bool, cx: &mut Cx<'_>) {
         if self.inspecting(id) {
             self.ds_recheck.insert(id.to_string());
         } else {
@@ -313,7 +308,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn install_datasets(&mut self, mut list: Vec<Dataset>, ticket: u64, cx: &mut Context<Self>) {
+    pub(super) fn install_datasets(&mut self, mut list: Vec<Dataset>, ticket: u64, cx: &mut Cx<'_>) {
         for d in &mut list {
             if self.list_tickets.detail_ticket(&d.id) > ticket
                 && let Some(newer) = self.store.dataset.get(&d.id).and_then(|l| l.ready())
@@ -400,7 +395,7 @@ impl FoloApp {
         }
     }
 
-    fn install_models(&mut self, mut models: Vec<Model>, cx: &mut Context<Self>) {
+    fn install_models(&mut self, mut models: Vec<Model>, cx: &mut Cx<'_>) {
         models.sort_by(|a, b| b.created.cmp(&a.created));
         if self.store.models.ready() != Some(&models) {
             for (id, name) in gone_from(self.store.models.ready(), &models, |m| (&m.id, &m.name)) {
@@ -491,7 +486,7 @@ impl FoloApp {
         ticket: u64,
         id: String,
         r: ApiResult<Option<ModelArch>>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         if self.store.arch_probe_gen != probe_gen || !self.list_tickets.finish_arch_probe(is_run, &id, ticket)
         {
@@ -530,7 +525,7 @@ impl FoloApp {
             && !self.store.probing_model_archs.contains(id)
     }
 
-    pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.can_probe_arch() || !self.needs_model_arch_probe(id) {
             return;
         }
@@ -544,7 +539,7 @@ impl FoloApp {
         );
     }
 
-    pub(super) fn probe_missing_model_archs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn probe_missing_model_archs(&mut self, cx: &mut Cx<'_>) {
         if !self.can_probe_arch() {
             return;
         }
@@ -562,7 +557,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.can_probe_arch() || self.store.run_archs.contains_key(id) {
             return;
         }
@@ -572,7 +567,7 @@ impl FoloApp {
         self.start_run_probes(probes, cx);
     }
 
-    pub(super) fn probe_missing_run_archs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn probe_missing_run_archs(&mut self, cx: &mut Cx<'_>) {
         if !self.can_probe_arch() {
             return;
         }
@@ -610,7 +605,7 @@ impl FoloApp {
         }
     }
 
-    fn start_run_probes(&mut self, probes: Vec<ArchProbe>, cx: &mut Context<Self>) {
+    fn start_run_probes(&mut self, probes: Vec<ArchProbe>, cx: &mut Cx<'_>) {
         for probe in probes {
             let rid = match probe {
                 ArchProbe::Model(id) => {
@@ -632,7 +627,7 @@ impl FoloApp {
         }
     }
 
-    fn install_runs(&mut self, mut runs: Vec<Run>, cx: &mut Context<Self>) {
+    fn install_runs(&mut self, mut runs: Vec<Run>, cx: &mut Cx<'_>) {
         self.store.sync_known_archs();
         for (id, name) in gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name)) {
             self.removed_elsewhere(&id, name, cx);
@@ -675,7 +670,7 @@ impl FoloApp {
         self.store.images_px.forget_dataset(id)
     }
 
-    pub(super) fn purge_dataset_cache(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn purge_dataset_cache(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.ds_recheck.remove(id);
         self.ds_reads.remove(id);
         self.list_tickets.forget_detail(id);
@@ -689,7 +684,7 @@ impl FoloApp {
         drop_textures(textures, cx);
     }
 
-    fn removed_elsewhere(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
+    fn removed_elsewhere(&mut self, id: &str, name: String, cx: &mut Cx<'_>) {
         self.deleted.insert(id.to_string(), name);
         self.purge_run_cache(id);
         self.purge_dataset_cache(id, cx);

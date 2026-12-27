@@ -19,7 +19,7 @@ use image::{ImageFormat, RgbaImage};
 use super::compare::ComparePaneCaption;
 use super::{box_class_name, safe_score, slugify};
 use crate::api::ScoredBox;
-use crate::theme::{SANS, Theme, tokens};
+use crate::theme::{SANS, tokens};
 
 /// Colours derived from the active theme for off-thread annotated PNG rendering.
 #[derive(Clone, Debug)]
@@ -414,14 +414,7 @@ impl ExportText {
         if medium {
             f.weight = FontWeight::MEDIUM;
         }
-        let run = TextRun {
-            len: s.len(),
-            font: f,
-            color: white(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let run = TextRun::plain(s.len(), f, white());
         wts.shape_line(s, px(font_px), &[run], None)
     }
 

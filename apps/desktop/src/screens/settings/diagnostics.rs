@@ -4,9 +4,8 @@ use crate::screens::kit::prelude::*;
 use folo_ui::{AccessibleRole, ClipboardItem};
 
 use super::{help_rich, panel_col, settings_row};
-use crate::app::{FoloApp, ServerMode};
-use crate::theme::{Mode, theme};
-use crate::ui::{Tone, panel_header};
+use crate::app::ServerMode;
+use crate::theme::Mode;
 
 // Both the report and the on-screen list use these public labels. An extension's
 // arbitrary feature string might contain a private path, host or access token.
@@ -145,7 +144,7 @@ impl FoloApp {
         Snapshot { server, latency, hardware, tools, tools_pending, environment }
     }
 
-    pub(super) fn diagnostics_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn diagnostics_panel(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let info = self.diagnostics(t.mode);
         let tools = info.tool_summary();
@@ -196,32 +195,32 @@ impl FoloApp {
         let row = |title: &str, help: &str, control: AnyElement| {
             settings_row(&t, title, help_rich(&t, help), control)
         };
-        let value = |s: String| sm_tnum(t.text_primary, s).into_any_element();
+        let value = |s: String| sm_tnum(t.text_primary, s).any();
         let count = if info.tools_pending.is_none() { info.tools.len().to_string() } else { "—".into() };
         panel_col(&t)
-            .child(panel_header(&t, "Diagnostics"))
-            .child(row(
-                "Server and latency",
-                &info.server,
-                hstack(12.).child(sm_tnum(t.text_primary, info.latency)).child(check).into_any_element(),
-            ))
-            .child(row(
-                "Server hardware",
-                "Resources reported by the connected server.",
-                value(info.hardware),
-            ))
-            .child(row("Available tools", &tools, value(count)))
-            .child(row(
-                "Desktop environment",
-                &info.environment,
-                value(format!("v{}", env!("CARGO_PKG_VERSION"))),
-            ))
-            .child(row(
-                "Bug report summary",
-                "Copy these details without server addresses, credentials, paths or error messages.",
-                copy.into_any_element(),
-            ))
-            .into_any_element()
+            .trio(
+                panel_header(&t, "Diagnostics"),
+                row(
+                    "Server and latency",
+                    &info.server,
+                    hstack(12.).pair(sm_tnum(t.text_primary, info.latency), check).any(),
+                ),
+                row("Server hardware", "Resources reported by the connected server.", value(info.hardware)),
+            )
+            .trio(
+                row("Available tools", &tools, value(count)),
+                row(
+                    "Desktop environment",
+                    &info.environment,
+                    value(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                ),
+                row(
+                    "Bug report summary",
+                    "Copy these details without server addresses, credentials, paths or error messages.",
+                    copy.any(),
+                ),
+            )
+            .any()
     }
 }
 

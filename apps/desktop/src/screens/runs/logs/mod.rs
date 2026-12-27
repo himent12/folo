@@ -9,14 +9,10 @@ use crate::screens::kit::prelude::*;
 use folo_ui::Focusable;
 
 use self::rows::{FormattedLog, LOG_LINE, LogViewState, VirtualLogRows};
-use super::{flex_panel, hover_bg, nbsp_count, scroll_key_offset, wrap_sm};
+use super::{flex_panel, hover_bg, scroll_key_offset, wrap_sm};
 use crate::api::{LogLevel, LogLine, Run, RunStatus, time};
-use crate::app::{FoloApp, LogFilter};
-use crate::controls::Btn;
+use crate::app::LogFilter;
 use crate::screens::loading_rows;
-use crate::store::Load;
-use crate::theme::{radius, theme};
-use crate::ui::*;
 
 pub(crate) const LOG_DISPLAY_CAP: usize = 300;
 const LOG_H: f32 = 372.;
@@ -110,8 +106,8 @@ impl FoloApp {
         beside: bool,
         with_ckpt_cli: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let filter = self.log_filter;
         let query = self.log_search.read(cx).text().to_string();
@@ -151,7 +147,7 @@ impl FoloApp {
                                 "icons/copy.svg",
                                 "No matching log lines to copy",
                             )
-                            .into_any_element(),
+                            .any(),
                         )
                     } else {
                         let rid = r.id.clone();
@@ -167,7 +163,7 @@ impl FoloApp {
                             ui.sec_tip("log-copy", label, "icons/copy.svg", tip_msg, move |this, _, cx| {
                                 this.copy_log(&rid, cx)
                             })
-                            .into_any_element(),
+                            .any(),
                         )
                     };
                     let clear = (total_in_buf > 0 && matched == 0).then(|| {
@@ -177,7 +173,6 @@ impl FoloApp {
                             this.log_follow = true;
                             this.log_scroll.scroll_to_bottom();
                             w.focus(&this.log_search.read(cx).focus_handle(cx));
-                            cx.notify();
                         })
                     });
                     (copy, clear)
@@ -227,14 +222,14 @@ impl FoloApp {
                                     .pad_xy(16., 4.)
                                     .child(sm(t.text_tertiary, empty_msg))
                                     .children(clear_btn)
-                                    .into_any_element()
+                                    .any()
                             } else {
-                                VirtualLogRows { view: log_view, t, fallback_width }.into_any_element()
+                                VirtualLogRows { view: log_view, t, fallback_width }.any()
                             }),
                     )
                     .children(log_chrome)
                     .child_if(log_ring, || crate::app::focus_ring(&t, radius::SM))
-                    .into_any_element();
+                    .any();
                 (notice, copy_btn, warns, errors, scroll)
             }
             Some(Load::Failed(e)) => {
@@ -244,7 +239,7 @@ impl FoloApp {
                     .failed_row(&t, msg, "run-logs-retry", move |this, _, cx| this.retry_logs(&rid, cx));
                 (None, None, 0, 0, body)
             }
-            _ => (None, None, 0, 0, loading_rows(&t, "logs", 8).into_any_element()),
+            _ => (None, None, 0, 0, loading_rows(&t, "logs", 8).any()),
         };
 
         let reflowed = self.log_cache.take_pending_reflow();
@@ -283,23 +278,22 @@ impl FoloApp {
         );
         let search = self.search_field("log-search", self.log_search.clone(), 210., window, cx);
         let follow = if r.status != RunStatus::Running {
-            div().into_any_element()
+            div().any()
         } else if at_bottom {
             hstack(6.)
-                .child(dot(t.accent_fill(), 6., true, "log-live"))
-                .child(sm(t.text_tertiary, "Following"))
-                .into_any_element()
+                .pair(dot(t.accent_fill(), 6., true, "log-live"), sm(t.text_tertiary, "Following"))
+                .any()
         } else {
-            let el = hover_bg(&t, hstack(4.).id("log-resume").px(px(6.)).h(px(20.)).rounded(px(radius::SM)))
-                .child(sm(t.text_secondary, "Resume following"))
-                .child(icon("icons/chevron-down.svg", 12., t.text_secondary));
+            let el = hover_bg(&t, hstack(4.).id("log-resume").px(px(6.)).h(px(20.)).rad(radius::SM)).pair(
+                sm(t.text_secondary, "Resume following"),
+                icon("icons/chevron-down.svg", 12., t.text_secondary),
+            );
             self.kit(window, cx)
-                .bind_sm(el, "log-resume", |this, _, cx| {
+                .bind_sm(el, "log-resume", |this, _, _| {
                     this.log_follow = true;
                     this.log_scroll.scroll_to_bottom();
-                    cx.notify();
                 })
-                .into_any_element()
+                .any()
         };
         let toolbar = hbetween(8.).pad_xy(16., 8.).rule_b(&t).pair(levels, search);
 
@@ -314,10 +308,10 @@ impl FoloApp {
                 )
             })
             .child(body)
-            .into_any_element()
+            .any()
     }
 
-    pub(crate) fn copy_log(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn copy_log(&mut self, id: &str, cx: &mut Cx<'_>) {
         let query = self.log_search.read(cx).text().to_string();
         let filtered = self.log_filter != LogFilter::All || !query.trim().is_empty();
         if let Some(Load::Ready(hist)) = self.store.logs.get(id) {

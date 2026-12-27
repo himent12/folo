@@ -1,14 +1,13 @@
 //! Loading, pixel caching, live SSE event streaming, and route reset for Agent Labeling.
 
 use std::sync::Arc;
-use std::sync::mpsc::TryRecvError;
 
 use folo_ui::{Context, RenderImage};
 
 use super::{LabelImageFilter, LabelState, PendingImageEvent};
 use crate::api::*;
-use crate::app::{FoloApp, Route};
-use crate::store::{ImgKey, ImgKind, ImgSlot, Load};
+use crate::app::{Cx, FoloApp, Route};
+use crate::store::{ImgKey, ImgKind, ImgSlot, Load, drain_rx, upsert_by_id};
 use crate::ui::Tone;
 
 /// The job id of a labeling route, if the route is a job detail page.
@@ -48,14 +47,6 @@ pub(crate) fn label_img_key(job_id: &str, image_id: &str, kind: ImgKind) -> ImgK
     ImgKey { dataset: format!("label:{job_id}"), image: image_id.to_string(), kind }
 }
 
-pub(super) fn upsert_by_id<T>(list: &mut Vec<T>, item: T, id: impl Fn(&T) -> &str, front: bool) {
-    match list.iter_mut().find(|x| id(x) == id(&item)) {
-        Some(slot) => *slot = item,
-        None if front => list.insert(0, item),
-        None => list.push(item),
-    }
-}
-
 impl FoloApp {
     pub(super) fn fetch_label<T: Send + 'static>(
         &mut self,
@@ -71,33 +62,21 @@ impl FoloApp {
         });
     }
 
-    /// Whether the connected server advertises `agent_labeling`.
-    pub fn label_on(&self) -> bool {
-        self.store.features.iter().any(|f| f == FEATURE_AGENT_LABELING)
-    }
-
-    /// True once `/api/system` has answered without `agent_labeling`.
-    pub fn label_unsupported(&self) -> bool {
-        self.store.system.ready().is_some() && !self.label_on()
-    }
-
-    /// Surfacing `/api/system` failure while waiting to discover `agent_labeling`.
-    pub fn label_blocked_error(&self) -> Option<&ApiError> {
-        (!self.label_on() && !self.label_unsupported()).then(|| self.store.system.error()).flatten()
-    }
-
-    /// Look up a labeling job by id from the loaded list.
-    pub fn label_job_by_id(&self, id: &str) -> Option<&LabelJob> {
-        self.label.jobs.ready()?.iter().find(|j| j.id == id)
-    }
-
-    /// Display name of a labeling job (for breadcrumbs and confirmations).
-    pub fn label_job_name(&self, id: &str) -> String {
-        self.label_job_by_id(id).map_or_else(|| id.to_string(), |j| j.name.clone())
+    crate::impl_fns! {
+        /// Whether the connected server advertises `agent_labeling`.
+        pub fn label_on(&self) -> bool => self.store.has_feature(FEATURE_AGENT_LABELING);
+        /// True once `/api/system` has answered without `agent_labeling`.
+        pub fn label_unsupported(&self) -> bool => self.store.system.ready().is_some() && !self.label_on();
+        /// Surfacing `/api/system` failure while waiting to discover `agent_labeling`.
+        pub fn label_blocked_error(&self) -> Option<&ApiError> => (!self.label_on() && !self.label_unsupported()).then(|| self.store.system.error()).flatten();
+        /// Look up a labeling job by id from the loaded list.
+        pub fn label_job_by_id(&self, id: &str) -> Option<&LabelJob> => self.label.jobs.ready()?.iter().find(|j| j.id == id);
+        /// Display name of a labeling job (for breadcrumbs and confirmations).
+        pub fn label_job_name(&self, id: &str) -> String => self.label_job_by_id(id).map_or_else(|| id.to_string(), |j| j.name.clone());
     }
 
     /// Loads the labeling jobs list and available coding agents once each.
-    pub fn ensure_label_jobs(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_label_jobs(&mut self, cx: &mut Cx<'_>) {
         if !self.label_on() {
             return;
         }
@@ -132,7 +111,7 @@ impl FoloApp {
     }
 
     /// Reloads the labeling jobs list in place without dropping newer SSE updates.
-    pub fn refresh_label_jobs(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_label_jobs(&mut self, cx: &mut Cx<'_>) {
         if !self.label_on() {
             return;
         }
@@ -181,7 +160,7 @@ impl FoloApp {
     }
 
     /// Loads a job's images, logs, and agents.
-    pub fn ensure_label_job(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_label_job(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.ensure_label_jobs(cx);
         if !self.label_on() {
             return;
@@ -197,7 +176,7 @@ impl FoloApp {
     }
 
     /// Reloads a job's log history in place, replaying any live log lines received while in flight.
-    pub fn reload_label_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn reload_label_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.label_on() || self.label.removed.contains(id) {
             return;
         }
@@ -233,7 +212,7 @@ impl FoloApp {
     }
 
     /// Loads every image of a labeling job (paging in chunks of 1,000, replaying live SSE events).
-    pub fn reload_label_images(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn reload_label_images(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.label_on() {
             return;
         }
@@ -321,7 +300,7 @@ impl FoloApp {
     }
 
     /// Retries a failed job images fetch.
-    pub fn retry_label_job(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_label_job(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.label.images.remove(id);
         self.label.logs.remove(id);
         self.ensure_label_job(id, cx);
@@ -330,7 +309,7 @@ impl FoloApp {
     }
 
     /// Retries a failed activity log fetch without reloading images or clearing editor state.
-    pub fn retry_label_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_label_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.label_on()
             || self.label.removed.contains(id)
             || route_label(&self.route) != Some(id)
@@ -349,24 +328,12 @@ impl FoloApp {
         job_id: &str,
         image_id: &str,
         kind: ImgKind,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Option<Arc<RenderImage>> {
         let key = label_img_key(job_id, image_id, kind);
-        match self.store.images_px.get(&key) {
-            Some(ImgSlot::Ready(img)) => return Some(img.clone()),
-            Some(_) => {
-                self.store.image_queue.touch(&key);
-                return None;
-            }
-            None => {}
-        }
-        if self.hold_loading || !self.store.images_px.begin(&key) {
-            return None;
-        }
         let (thumb, jid, iid) =
             ((kind == ImgKind::Thumb).then_some(256), job_id.to_string(), image_id.to_string());
-        self.load_cached_image(key, move |api| api.label_image(&jid, &iid, thumb), cx);
-        None
+        self.cached_image(key, move |api| api.label_image(&jid, &iid, thumb), cx)
     }
 
     /// Whether a labeling image failed to decode or fetch.
@@ -385,7 +352,7 @@ impl FoloApp {
     }
 
     /// Reset exhausted retries for this frame without replacing the editor or its draft.
-    pub(crate) fn retry_label_pixels(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn retry_label_pixels(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
         if !self.label.editor.is_for(job_id, image_id)
             || self.label.selected_image.as_deref() != Some(image_id)
         {
@@ -512,7 +479,7 @@ impl FoloApp {
         self.label.editor.sync_image(job_id, image, n_cls, self.label.mutating);
     }
 
-    fn reload_label_job_data(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn reload_label_job_data(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.reload_label_images(id, cx);
         self.reload_label_logs(id, cx);
         self.refresh_label_jobs(cx);
@@ -544,7 +511,7 @@ impl FoloApp {
 
     /// Called from the app's 100 ms pump: applies live events for the open labeling job, keeps its
     /// SSE stream connected, and polls the jobs list every 5 s while on `Route::LabelJobs`.
-    pub fn label_pump(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+    pub fn label_pump(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool {
         if !self.label_on() {
             self.label.events = None;
             self.label.sub_for = None;
@@ -562,17 +529,11 @@ impl FoloApp {
             self.label.sub_for = None;
             return false;
         };
-        let (mut changed, mut ended, mut reload) = (false, false, false);
-        loop {
-            let ev = match self.label.events.as_ref().map(|(_, rx)| rx.try_recv()) {
-                Some(Ok(ev)) => ev,
-                Some(Err(TryRecvError::Empty)) | None => break,
-                Some(Err(TryRecvError::Disconnected)) => {
-                    ended = true;
-                    break;
-                }
-            };
-            changed = true;
+        let mut events = Vec::new();
+        let (changed, ended) =
+            self.label.events.as_ref().map_or((false, false), |(_, rx)| drain_rx(rx, |ev| events.push(ev)));
+        let mut reload = false;
+        for ev in events {
             match ev {
                 LabelEvent::Job(job) => {
                     if self.label_job_by_id(&job.id).is_some_and(|p| p.status.is_active())
@@ -644,7 +605,7 @@ impl FoloApp {
         changed
     }
 
-    fn subscribe_label(&mut self, id: String, cx: &mut Context<Self>) {
+    fn subscribe_label(&mut self, id: String, cx: &mut Cx<'_>) {
         self.label.subscribing = Some(id.clone());
         self.label.sub_for = Some(id.clone());
         let jid = id.clone();

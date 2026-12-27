@@ -46,12 +46,13 @@ pub const SPLIT_TEST_PRESETS: [&str; 3] = ["0.0", "0.1", "0.2"];
 pub const DHASH_PRESETS: [u32; 3] = [4, 6, 10];
 const TINY_BOX_MIN_AREA: &str = "0.0025";
 
+crate::struct_defaults! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatasetCliState {
     pub dataset_id: Option<String>,
     pub mode: DatasetCliMode,
     pub convert_to: DatasetTargetFormat,
-    pub split_val_idx: usize,
+    pub split_val_idx: usize = 1,
     pub split_test_idx: usize,
     pub split_to: Option<DatasetTargetFormat>,
     pub filter_split: Option<Split>,
@@ -60,37 +61,13 @@ pub struct DatasetCliState {
     pub filter_class_mode: FilterClassMode,
     pub filter_class: Option<u32>,
     pub filter_to: Option<DatasetTargetFormat>,
-    pub check_perceptual: bool,
-    pub check_dhash_idx: usize,
-    pub check_fix_dry_run: bool,
+    pub check_perceptual: bool = true,
+    pub check_dhash_idx: usize = 1,
+    pub check_fix_dry_run: bool = true,
     pub export_coco_split: Option<Split>,
     pub export_coco_images: CocoImageMode,
     pub export_coco_pretty: bool,
 }
-
-impl Default for DatasetCliState {
-    fn default() -> Self {
-        Self {
-            dataset_id: None,
-            mode: DatasetCliMode::Convert,
-            convert_to: DatasetTargetFormat::Coco,
-            split_val_idx: 1,
-            split_test_idx: 0,
-            split_to: None,
-            filter_split: None,
-            filter_drop_empty: false,
-            filter_drop_tiny: false,
-            filter_class_mode: FilterClassMode::Include,
-            filter_class: None,
-            filter_to: None,
-            check_perceptual: true,
-            check_dhash_idx: 1,
-            check_fix_dry_run: true,
-            export_coco_split: None,
-            export_coco_images: CocoImageMode::Copy,
-            export_coco_pretty: false,
-        }
-    }
 }
 
 pub fn split_image_count(ds: &Dataset, sp: Split) -> u64 {

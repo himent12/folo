@@ -5,24 +5,14 @@ use crate::screens::kit::prelude::*;
 use super::format::pct;
 use super::{col, field, form_body, form_row, with_form_error};
 use crate::api::{Bench, LabelAgentId};
-use crate::app::FoloApp;
 use crate::bench::BenchForm;
-use crate::screens::kit::tnum_cell;
-use crate::theme::Theme;
-use crate::ui::*;
 
 impl FoloApp {
     /// "Design with an agent": pick the agent, add a note, ask; then the proposal, to use or discard.
-    pub(super) fn design_panel(
-        &mut self,
-        t: &Theme,
-        b: &Bench,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn design_panel(&mut self, t: &Theme, b: &Bench, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = *t;
         let agents = self.bench_agents();
-        let Some(f) = self.bench.design.as_ref() else { return div().into_any_element() };
+        let Some(f) = self.bench.design.as_ref() else { return div().any() };
         let (agent, asking, applying, error, proposal, note_input) =
             (f.agent, f.asking, f.applying, f.error.clone(), f.proposal.clone(), f.note.clone());
         let mut u = self.kit(w, cx);
@@ -42,26 +32,18 @@ impl FoloApp {
                 .map(|c| {
                     let sev = c.severities.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
                     let is_new = !current.contains(&c.condition.as_str());
-                    div()
-                        .top_row(12.)
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_color(t.line_subtle)
-                        .child(
-                            vstack(2.)
-                                .grow()
-                                .child(
-                                    hstack(8.)
-                                        .child(
-                                            sm(t.text_primary, u.app.bench_condition_name(&c.condition))
-                                                .med(),
-                                        )
-                                        .child_if(is_new, || badge(&t, "new", Tone::Accent)),
-                                )
-                                .children(c.why.clone().map(|why| sm(t.text_tertiary, why))),
-                        )
-                        .child(sm_tnum(t.text_secondary, format!("severities {sev}")).w_fix(140.))
-                        .child(tnum_cell(56., t.text_secondary, pct(c.weight / total)))
+                    div().top_row(12.).py(px(6.)).border_b_1().border_color(t.line_subtle).trio(
+                        vstack(2.)
+                            .grow()
+                            .child(
+                                hstack(8.)
+                                    .child(sm(t.text_primary, u.app.bench_condition_name(&c.condition)).med())
+                                    .child_if(is_new, || badge(&t, "new", Tone::Accent)),
+                            )
+                            .children(c.why.clone().map(|why| sm(t.text_tertiary, why))),
+                        sm_tnum(t.text_secondary, format!("severities {sev}")).w_fix(140.),
+                        tnum_cell(56., t.text_secondary, pct(c.weight / total)),
+                    )
                 })
                 .collect();
             let dropped: Vec<String> = b
@@ -88,19 +70,20 @@ impl FoloApp {
                 .child_if(!dropped.is_empty(), || {
                     sm(t.text_tertiary, format!("Leaves out: {}.", dropped.join(", ")))
                 })
-                .child(sm_tnum(t.text_tertiary, format!("{}{cost}", plural(d.usage.calls as usize, "call"))))
-                .child(div().flex_gap(8.).pair(use_btn, discard));
+                .pair(
+                    sm_tnum(t.text_tertiary, format!("{}{cost}", plural(d.usage.calls as usize, "call"))),
+                    div().flex_gap(8.).pair(use_btn, discard),
+                );
         } else {
             let names: Vec<String> = agents.iter().map(|a| a.name.clone()).collect();
             let ids: Vec<LabelAgentId> = agents.iter().map(|a| a.id).collect();
             let sel = ids.iter().position(|a| *a == agent).unwrap_or(0);
             let picker = (!names.is_empty()).then(|| {
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                u.seg("bench-design-agent", &refs, sel, move |this, i, cx| {
+                u.seg("bench-design-agent", &refs, sel, move |this, i, _| {
                     if let (Some(f), Some(a)) = (this.bench.design.as_mut(), ids.get(i)) {
                         f.agent = *a;
                     }
-                    cx.notify();
                 })
             });
             let note = u.text_field(&t, note_input, 420., false, false);
@@ -117,14 +100,10 @@ impl FoloApp {
                     this.ask_design(cx)
                 });
             body = body
-                .child(sm(t.text_secondary, "One request, no tools: the agent reads the description, the classes and a few of the images, and answers with a plan from the catalog. You see it here before anything changes."))
-                .child(
-                    form_row()
+                .trio(sm(t.text_secondary, "One request, no tools: the agent reads the description, the classes and a few of the images, and answers with a plan from the catalog. You see it here before anything changes."), form_row()
                         .child_some(picker, |p| field(&t, "Agent", p))
-                        .child(field(&t, "Note", note)),
-                )
-                .child(div().flex().child(ask));
+                        .child(field(&t, "Note", note)), div().flex().child(ask));
         }
-        panel(&t).pair(header, with_form_error(body, &t, error, false)).into_any_element()
+        panel(&t).pair(header, with_form_error(body, &t, error, false)).any()
     }
 }

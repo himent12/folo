@@ -13,11 +13,9 @@ use taffy::{
 };
 
 use super::{style::LayoutStyle, view::View};
-use crate::{
-    App, AvailableSpace, Pixels, SharedString, TextLayout, TextRun, TextStyle, Window,
-    elements::text::{TextLayoutInner, text_measure_hash},
-    text::{TextCacheKey, fx_hash::FxHasher},
-};
+use crate::elements::text::{TextLayoutInner, text_measure_hash};
+use crate::text::{TextCacheKey, fx_hash::FxHasher};
+use crate::*;
 
 pub(super) const DEFAULT_STYLE_IDX: u32 = u32::MAX;
 pub(super) const NO_CACHE: u32 = u32::MAX;
@@ -183,30 +181,24 @@ pub(crate) struct LayoutTree {
 
 impl LayoutTree {
     pub(crate) fn clear(&mut self) {
-        std::mem::swap(&mut self.nodes, &mut self.previous);
-        std::mem::swap(&mut self.styles, &mut self.previous_styles);
-        std::mem::swap(&mut self.children, &mut self.previous_children);
-        std::mem::swap(&mut self.text_measures, &mut self.previous_text_measures);
-        std::mem::swap(&mut self.uniform_lists, &mut self.previous_uniform_lists);
-        std::mem::swap(&mut self.custom_measures, &mut self.previous_custom_measures);
-        self.previous_caches_len = self.caches.len();
-        self.nodes.clear();
-        self.styles.clear();
-        self.caches.clear();
-        self.children.clear();
-        self.text_measures.clear();
-        self.uniform_lists.clear();
-        self.custom_measures.clear();
-        self.previous_scale = self.scale;
         let room = |len: usize| len + len / 8 + 16;
-        let node_room = room(self.previous.len());
-        trim(&mut self.nodes, node_room);
-        trim(&mut self.styles, room(self.previous_styles.len()));
+        fn swap_reset<T>(cur: &mut Vec<T>, prev: &mut Vec<T>, reserve: bool) {
+            std::mem::swap(cur, prev);
+            cur.clear();
+            let r = prev.len() + prev.len() / 8 + 16;
+            if reserve { trim(cur, r) } else { trim_shrink_only(cur, r) }
+        }
+        swap_reset(&mut self.nodes, &mut self.previous, true);
+        swap_reset(&mut self.styles, &mut self.previous_styles, true);
+        swap_reset(&mut self.children, &mut self.previous_children, true);
+        swap_reset(&mut self.text_measures, &mut self.previous_text_measures, true);
+        swap_reset(&mut self.uniform_lists, &mut self.previous_uniform_lists, true);
+        swap_reset(&mut self.custom_measures, &mut self.previous_custom_measures, false);
+        self.previous_caches_len = self.caches.len();
+        self.caches.clear();
         trim_shrink_only(&mut self.caches, room(self.previous_caches_len));
-        trim(&mut self.children, room(self.previous_children.len()));
-        trim(&mut self.text_measures, room(self.previous_text_measures.len()));
-        trim(&mut self.uniform_lists, room(self.previous_uniform_lists.len()));
-        trim_shrink_only(&mut self.custom_measures, room(self.previous_custom_measures.len()));
+        self.previous_scale = self.scale;
+        let node_room = room(self.previous.len());
 
         self.by_sig.clear();
         if self.by_sig.capacity() > node_room * 2 {
@@ -448,6 +440,11 @@ impl LayoutTree {
         self.finish_add(None, &[], MeasuredSlot::Text(slot), sig, font_generation, reuse)
     }
 
+    fn prev_leaf_matches(&self, ix: usize, font_generation: u64, style: &LayoutStyle) -> bool {
+        let old = &self.previous[ix];
+        old.font_generation == font_generation && old.count == 0 && *self.prev_style_of(ix) == *style
+    }
+
     pub(super) fn add_uniform_list(
         &mut self,
         style: LayoutStyle,
@@ -460,13 +457,9 @@ impl LayoutTree {
         style.hash_into(&mut hasher);
         measure.hash_into(&mut hasher);
         let sig = hasher.finish();
-        let reuse = self.take_previous(sig, |tree, ix| {
-            let old = &tree.previous[ix];
-            if old.font_generation != font_generation || old.count != 0 || *tree.prev_style_of(ix) != style {
-                return false;
-            }
-            let MeasuredSlot::UniformList(old_slot) = old.measured else { return false };
-            tree.previous_uniform_lists[old_slot as usize] == measure
+        let reuse = self.take_previous(sig, |t, ix| {
+            t.prev_leaf_matches(ix, font_generation, &style)
+                && matches!(t.previous[ix].measured, MeasuredSlot::UniformList(s) if t.previous_uniform_lists[s as usize] == measure)
         });
         let slot = self.uniform_lists.len() as u32;
         self.uniform_lists.push(measure);
@@ -488,21 +481,12 @@ impl LayoutTree {
             key.hash_into(&mut hasher);
         }
         let sig = hasher.finish();
-        let reuse = if let Some(key) = measured.key.as_ref() {
-            self.take_previous(sig, |tree, ix| {
-                let old = &tree.previous[ix];
-                if old.font_generation != font_generation
-                    || old.count != 0
-                    || *tree.prev_style_of(ix) != style
-                {
-                    return false;
-                }
-                let MeasuredSlot::Custom(old_slot) = old.measured else { return false };
-                tree.previous_custom_measures[old_slot as usize].key.as_ref() == Some(key)
+        let reuse = measured.key.as_ref().and_then(|key| {
+            self.take_previous(sig, |t, ix| {
+                t.prev_leaf_matches(ix, font_generation, &style)
+                    && matches!(t.previous[ix].measured, MeasuredSlot::Custom(s) if t.previous_custom_measures[s as usize].key.as_ref() == Some(key))
             })
-        } else {
-            None
-        };
+        });
         let slot = self.custom_measures.len() as u32;
         self.custom_measures.push(measured);
         self.finish_add(Some(style), &[], MeasuredSlot::Custom(slot), sig, font_generation, reuse)
@@ -529,16 +513,16 @@ impl LayoutTree {
         let records = |nodes: &[Node]| -> usize {
             nodes.iter().map(|n| spilled(&n.answers) + spilled(&n.requests) + spilled(&n.invocations)).sum()
         };
-        (self.nodes.capacity() + self.previous.capacity()) * std::mem::size_of::<Node>()
-            + (self.styles.capacity() + self.previous_styles.capacity()) * std::mem::size_of::<LayoutStyle>()
+        fn pair_bytes<T>(a: &Vec<T>, b: &Vec<T>) -> usize {
+            (a.capacity() + b.capacity()) * std::mem::size_of::<T>()
+        }
+        pair_bytes(&self.nodes, &self.previous)
+            + pair_bytes(&self.styles, &self.previous_styles)
+            + pair_bytes(&self.children, &self.previous_children)
+            + pair_bytes(&self.text_measures, &self.previous_text_measures)
+            + pair_bytes(&self.uniform_lists, &self.previous_uniform_lists)
+            + pair_bytes(&self.custom_measures, &self.previous_custom_measures)
             + self.caches.capacity() * std::mem::size_of::<Cache>()
-            + (self.children.capacity() + self.previous_children.capacity()) * std::mem::size_of::<NodeId>()
-            + (self.text_measures.capacity() + self.previous_text_measures.capacity())
-                * std::mem::size_of::<Option<TextMeasure>>()
-            + (self.uniform_lists.capacity() + self.previous_uniform_lists.capacity())
-                * std::mem::size_of::<UniformListMeasure>()
-            + (self.custom_measures.capacity() + self.previous_custom_measures.capacity())
-                * std::mem::size_of::<CustomMeasure>()
             + self.sig_next.capacity() * std::mem::size_of::<u32>()
             + records(&self.nodes)
             + records(&self.previous)

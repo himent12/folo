@@ -185,45 +185,26 @@ const_colors! {
     yellow => (0.16666667, 1., 0.5, 1.),
 }
 
+#[rustfmt::skip]
 impl Hsla {
     /// Converts this HSLA color to an RGBA color.
-    pub fn to_rgb(self) -> Rgba {
-        self.into()
-    }
+    pub fn to_rgb(self) -> Rgba { self.into() }
     /// Returns true if the HSLA color is fully transparent.
-    pub fn is_transparent(&self) -> bool {
-        self.a == 0.0
-    }
+    pub fn is_transparent(&self) -> bool { self.a == 0.0 }
     /// Returns true if the HSLA color is fully opaque.
-    pub fn is_opaque(&self) -> bool {
-        self.a == 1.0
-    }
+    pub fn is_opaque(&self) -> bool { self.a == 1.0 }
     /// Blends `other` on top of `self` based on `other`'s alpha value.
     pub fn blend(self, other: Hsla) -> Hsla {
-        if other.a >= 1.0 {
-            other
-        } else if other.a <= 0.0 {
-            self
-        } else {
-            Hsla::from(Rgba::from(self).blend(Rgba::from(other)))
-        }
+        if other.a >= 1.0 { other } else if other.a <= 0.0 { self } else { Hsla::from(Rgba::from(self).blend(Rgba::from(other))) }
     }
     /// Returns a new HSLA color with no saturation.
-    pub fn grayscale(&self) -> Self {
-        Self { s: 0., ..*self }
-    }
+    pub fn grayscale(&self) -> Self { Self { s: 0., ..*self } }
     /// Fade out the color by `factor` in `0.0..=1.0`.
-    pub fn fade_out(&mut self, factor: f32) {
-        self.a *= 1.0 - factor.clamp(0., 1.);
-    }
+    pub fn fade_out(&mut self, factor: f32) { self.a *= 1.0 - factor.clamp(0., 1.); }
     /// Multiplies the alpha value of the color by `factor`.
-    pub fn opacity(&self, factor: f32) -> Self {
-        Self { a: self.a * factor.clamp(0., 1.), ..*self }
-    }
+    pub fn opacity(&self, factor: f32) -> Self { Self { a: self.a * factor.clamp(0., 1.), ..*self } }
     /// Returns a new HSLA color with a new alpha value `a`.
-    pub fn alpha(&self, a: f32) -> Self {
-        Self { a: a.clamp(0., 1.), ..*self }
-    }
+    pub fn alpha(&self, a: f32) -> Self { Self { a: a.clamp(0., 1.), ..*self } }
 }
 
 impl From<Rgba> for Hsla {
@@ -251,10 +232,11 @@ impl From<Rgba> for Hsla {
 }
 
 /// The kind of a `Background`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[repr(C)]
 pub enum BackgroundTag {
     /// One colour.
+    #[default]
     Solid = 0,
     /// A linear gradient between two stops.
     LinearGradient = 1,
@@ -283,7 +265,7 @@ impl Display for ColorSpace {
 }
 
 /// A background color, which can be either a solid color or a linear gradient.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 #[repr(C)]
 pub struct Background {
     /// Which kind of background this is.
@@ -315,17 +297,6 @@ impl fmt::Debug for Background {
 }
 
 impl Eq for Background {}
-impl Default for Background {
-    fn default() -> Self {
-        Self {
-            tag: BackgroundTag::Solid,
-            solid: Hsla::default(),
-            color_space: ColorSpace::default(),
-            gradient_angle_or_pattern_height: 0.0,
-            colors: [LinearColorStop::default(); 2],
-        }
-    }
-}
 
 /// Creates a hash pattern background.
 pub fn pattern_slash(color: Hsla, width: f32, interval: f32) -> Background {

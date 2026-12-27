@@ -4,10 +4,8 @@
 use crate::screens::kit::prelude::*;
 use folo_ui::{Bounds, KeyDownEvent};
 
-use crate::app::{FoloApp, SampleView, act};
+use crate::app::SampleView;
 use crate::store::ImgKind;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 use crate::viz::{DrawBox, Fit};
 
 use super::inspector_ui::interrupt_stage_drag;
@@ -50,7 +48,7 @@ impl FoloApp {
         interrupt_stage_drag(was_dragging);
     }
 
-    fn land_inspector(&mut self, cx: &mut Context<Self>) {
+    fn land_inspector(&mut self, cx: &mut Cx<'_>) {
         if let Some(i) = self.inspector.as_ref()
             && i.want.is_none()
             && let Some((image, class, empty, query, sort, len)) = &i.shown
@@ -100,11 +98,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn inspector_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn inspector_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let t = theme(cx);
         self.land_inspector(cx);
         let insp = self.inspector.as_ref()?;
@@ -254,43 +248,37 @@ impl FoloApp {
             cx,
         );
         Some(crate::ui::appear(
-            fill_layer()
-                .child(self.scrim(
-                    &t,
-                    "insp-scrim",
-                    window,
-                    cx,
-                    act(|this, w, cx| this.close_inspector(w, cx)),
-                ))
-                .child(
-                    div()
-                        .id("inspector")
-                        .track_focus(&self.inspector_focus)
-                        .absolute()
-                        .top(px(24.))
-                        .left(px(24.))
-                        .right(px(24.))
-                        .bottom(px(24.))
-                        .occlude()
-                        .capture_any_mouse_down(Self::guard_presses(cx))
-                        .col()
-                        .rounded(px(radius::XL))
-                        .border_1()
-                        .border_color(t.line_default)
-                        .shadow(t.shadow_lg())
-                        .overflow_hidden()
-                        .on_key_down(
-                            cx.listener(|this, ev: &KeyDownEvent, _, cx| this.inspector_key_down(ev, cx)),
-                        )
-                        .child(self.inspector_focus_guard())
-                        .child(header)
-                        .child(div().flex_1().min_h_0().flex().pair(stage, side)),
-                ),
+            fill_layer().pair(
+                self.scrim(&t, "insp-scrim", window, cx, act(|this, w, cx| this.close_inspector(w, cx))),
+                div()
+                    .id("inspector")
+                    .track_focus(&self.inspector_focus)
+                    .absolute()
+                    .top(px(24.))
+                    .left(px(24.))
+                    .right(px(24.))
+                    .bottom(px(24.))
+                    .occlude()
+                    .capture_any_mouse_down(Self::guard_presses(cx))
+                    .col()
+                    .rad(radius::XL)
+                    .border_col(t.line_default)
+                    .shadow(t.shadow_lg())
+                    .overflow_hidden()
+                    .on_key_down(
+                        cx.listener(|this, ev: &KeyDownEvent, _, cx| this.inspector_key_down(ev, cx)),
+                    )
+                    .trio(
+                        self.inspector_focus_guard(),
+                        header,
+                        div().flex_1().min_h_0().flex().pair(stage, side),
+                    ),
+            ),
             "inspector-in",
         ))
     }
 
-    fn inspector_focus_guard(&self) -> AnyElement {
+    fn inspector_focus_guard(&self) -> El {
         let insp_focus = self.inspector_focus.clone();
         folo_ui::canvas(
             |_, _, _| {},
@@ -301,10 +289,10 @@ impl FoloApp {
             },
         )
         .absolute()
-        .into_any_element()
+        .any()
     }
 
-    fn inspector_waiting_root(&self, cx: &mut Context<Self>) -> folo_ui::Stateful<folo_ui::Div> {
+    fn inspector_waiting_root(&self, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> {
         fill_layer()
             .id("inspector")
             .track_focus(&self.inspector_focus)
@@ -317,7 +305,7 @@ impl FoloApp {
         t: &crate::theme::Theme,
         ds_id: &str,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         let close_act = act(|this, w, cx| this.close_inspector(w, cx));
         if let Some(failed) = self.failed_image_page(ds_id).cloned() {
@@ -345,35 +333,34 @@ impl FoloApp {
             );
             let card = overlay_panel(t, "insp-page-error")
                 .w(px(420.))
-                .p(px(20.))
+                .pad(20.)
                 .capture_any_mouse_down(Self::guard_presses(cx))
                 .gap(px(12.))
-                .child(
-                    hstack(8.)
-                        .child(icon("icons/circle-alert.svg", 16., t.warning_text))
-                        .child(text(ty::MD, t.text_primary).child("Couldn't open this image")),
-                )
-                .child(sm_wrap(t.text_secondary, msg))
-                .child(div().flex().justify_end().gap(px(8.)).pair(close, retry));
+                .trio(
+                    hstack(8.).pair(
+                        icon("icons/circle-alert.svg", 16., t.warning_text),
+                        text(ty::MD, t.text_primary).child("Couldn't open this image"),
+                    ),
+                    sm_wrap(t.text_secondary, msg),
+                    div().flex().justify_end().gap(px(8.)).pair(close, retry),
+                );
             return Some(
                 self.inspector_waiting_root(cx)
-                    .child(self.scrim(t, "insp-scrim", window, cx, close_act))
-                    .child(fill_layer().center().child(card))
-                    .into_any_element(),
+                    .pair(
+                        self.scrim(t, "insp-scrim", window, cx, close_act),
+                        fill_layer().center().child(card),
+                    )
+                    .any(),
             );
         }
         if self.store.images.get(ds_id).is_some_and(|l| !l.is_loading()) && !self.images_pending(ds_id) {
             self.close_inspector(window, cx);
             return None;
         }
-        Some(
-            self.inspector_waiting_root(cx)
-                .child(self.scrim(t, "insp-scrim", window, cx, close_act))
-                .into_any_element(),
-        )
+        Some(self.inspector_waiting_root(cx).child(self.scrim(t, "insp-scrim", window, cx, close_act)).any())
     }
 
-    fn inspector_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn inspector_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Cx<'_>) {
         let mods = &ev.keystroke.modifiers;
         if mods.control || mods.alt || mods.platform {
             return;
@@ -418,7 +405,7 @@ impl FoloApp {
     }
 
     /// Toggles bounding box overlays in the inspector (`B`).
-    pub fn toggle_inspector_boxes(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_inspector_boxes(&mut self, cx: &mut Cx<'_>) {
         if let Some(i) = self.inspector.as_mut() {
             i.boxes = !i.boxes;
             if !i.boxes {
@@ -429,7 +416,7 @@ impl FoloApp {
     }
 
     /// Toggles label chips on bounding boxes in the inspector (`L`).
-    pub fn toggle_inspector_labels(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_inspector_labels(&mut self, cx: &mut Cx<'_>) {
         if let Some(i) = self.inspector.as_mut() {
             (i.boxes, i.labels) = if !i.boxes { (true, true) } else { (true, !i.labels) };
             cx.notify();
@@ -442,7 +429,7 @@ impl FoloApp {
         box_idx: usize,
         dims: (f32, f32),
         coords: (f32, f32, f32, f32),
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let bounds = self.insp_view.get();
         let Some(insp) = self.inspector.as_mut() else { return };
@@ -460,7 +447,7 @@ impl FoloApp {
     }
 
     /// Steps the inspector backward (`-1`) or forward (`+1`) through samples or filtered images.
-    pub fn step_inspector(&mut self, d: i32, cx: &mut Context<Self>) {
+    pub fn step_inspector(&mut self, d: i32, cx: &mut Cx<'_>) {
         self.land_inspector(cx);
         let next_sample = self.inspector.as_ref().and_then(|i| {
             let samples = match i.sample_snapshot.as_ref() {
@@ -505,7 +492,7 @@ impl FoloApp {
     }
 
     /// Multiplies the inspector zoom factor by `f`.
-    pub fn zoom_by(&mut self, f: f32, cx: &mut Context<Self>) {
+    pub fn zoom_by(&mut self, f: f32, cx: &mut Cx<'_>) {
         if let Some(i) = self.inspector.as_mut() {
             (i.zoom, i.pan) = crate::viz::zoom_step(i.zoom, i.pan, f);
             let was_dragging = i.drag_from.take().is_some();

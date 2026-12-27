@@ -219,14 +219,7 @@ pub(super) fn paint_cells_grid(p: GridPaint<'_>, window: &mut Window, cx: &mut A
                 let content_w_u = (inner_w_u - 2.0 * bw_u).max(0.0);
                 let inner_w = px(content_w_u / sf);
                 if inner_w > px(0.) {
-                    let run = TextRun {
-                        len: label.len(),
-                        font: font.clone(),
-                        color: ink,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
+                    let run = TextRun::plain(label.len(), font.clone(), ink);
                     let shaped = window.text_system().shape_line(
                         label.clone(),
                         px(ty::SM.size),

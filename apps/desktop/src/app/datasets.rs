@@ -3,14 +3,12 @@
 
 use std::time::Duration;
 
-use folo_ui::Context;
-
 use crate::api::*;
 use crate::store::*;
 
 use super::connection::drop_textures;
 use super::lists::{List, dataset_summary_changed};
-use super::{DsTab, FoloApp, Route};
+use super::{Cx, DsTab, FoloApp, Route};
 
 pub(crate) const IMAGE_PAGE: u32 = 10_000;
 const IMAGE_PAGE_RETRY: Duration = Duration::from_secs(3);
@@ -114,7 +112,7 @@ impl FoloApp {
     }
 
     /// Ensures dataset `d`'s detail record and card preview images are loaded.
-    pub fn ensure_dataset_card(&mut self, d: &Dataset, cx: &mut Context<Self>) {
+    pub fn ensure_dataset_card(&mut self, d: &Dataset, cx: &mut Cx<'_>) {
         self.ensure_dataset_record(&d.id, cx);
         if self.store.images.contains_key(&d.id)
             || self.store.previews.get(&d.id).is_some_and(|l| !l.needs_fetch())
@@ -163,7 +161,7 @@ impl FoloApp {
     }
 
     /// Fetches label-issue counts for dataset `id` once, dropping stale results if files changed.
-    pub fn ensure_issues(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_issues(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.store.issues.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
         }
@@ -185,7 +183,7 @@ impl FoloApp {
     }
 
     /// Ensures dataset `id`'s detail record and paged image list are loaded.
-    pub fn ensure_dataset(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_dataset(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.ensure_dataset_record(id, cx);
         if self.store.images.get(id).is_none_or(|l| l.needs_fetch()) {
             self.failed_pages.remove(id);
@@ -196,7 +194,7 @@ impl FoloApp {
         }
     }
 
-    fn fetch_dataset_record(&mut self, id: &str, in_place: bool, cx: &mut Context<Self>) {
+    fn fetch_dataset_record(&mut self, id: &str, in_place: bool, cx: &mut Cx<'_>) {
         if !in_place {
             self.store.dataset.insert(id.to_string(), Load::Loading);
         }
@@ -275,7 +273,7 @@ impl FoloApp {
     }
 
     /// Ensures dataset `id`'s detail record is loaded and handles deferred in-place rechecks.
-    pub(crate) fn ensure_dataset_record(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_dataset_record(&mut self, id: &str, cx: &mut Cx<'_>) {
         if matches!(self.store.dataset.get(id), Some(Load::Failed(e)) if e.code == "dataset_not_found")
             && self.store.dataset_summary(id).is_some()
         {
@@ -305,7 +303,7 @@ impl FoloApp {
     }
 
     /// Drops cached images, previews, issues, decoded textures, and filters for dataset `id`.
-    pub(crate) fn forget_dataset_contents(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn forget_dataset_contents(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.capture_dataset_scroll_anchor(id);
         let mut textures = self.clear_dataset_data_caches(id);
         textures.extend(self.forget_play_dataset(id, cx));
@@ -319,7 +317,7 @@ impl FoloApp {
         (offset, attempt): (u32, u8),
         error: ApiError,
         clear_failed_unaligned: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> bool {
         if !self.is_images_aligned(&id, offset) {
             self.images_more.remove(&id);
@@ -337,14 +335,7 @@ impl FoloApp {
         true
     }
 
-    fn load_images_from(
-        &mut self,
-        id: String,
-        generation: u64,
-        offset: u32,
-        attempt: u8,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_images_from(&mut self, id: String, generation: u64, offset: u32, attempt: u8, cx: &mut Cx<'_>) {
         let a = id.clone();
         self.fetch(
             cx,
@@ -401,7 +392,7 @@ impl FoloApp {
         generation: u64,
         offset: u32,
         attempt: u8,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let (backend, wait) = (self.backend_gen, IMAGE_PAGE_RETRY * (1u32 << attempt));
         self.spawn_after(wait, cx, move |this, cx| {
@@ -427,7 +418,7 @@ impl FoloApp {
         offset: u32,
         attempt: u8,
         cached: Dataset,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let req_id = id.clone();
         let order = self.list_tickets.ask();
@@ -489,7 +480,7 @@ impl FoloApp {
     }
 
     /// Clears a failed image page and resumes after revision revalidation (or reloads from 0).
-    pub fn retry_failed_image_page(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_failed_image_page(&mut self, id: &str, cx: &mut Cx<'_>) {
         let Some(failed) = self.failed_pages.remove(id) else { return };
         if self.is_images_aligned(id, failed.offset)
             && let Some(cached) = self.cached_revisioned_dataset(id)
@@ -566,7 +557,7 @@ impl FoloApp {
         more: bool,
         has_failed_page: bool,
         window: &mut folo_ui::Window,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let Some(anchor) =
             self.ds_scroll_anchor.as_ref().filter(|a| a.dataset == id && !a.pending_recheck).cloned()

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use folo_ui::{Context, SharedString};
+use folo_ui::SharedString;
 
 use crate::api::*;
 use crate::screens::playground::{
@@ -16,7 +16,7 @@ use crate::store::Load;
 use crate::theme::theme;
 use crate::ui::*;
 
-use super::{FoloApp, PLAY_CONF_FLOOR, act};
+use super::{Cx, FoloApp, PLAY_CONF_FLOOR, act};
 
 impl FoloApp {
     fn pred_is_fresh(&self, is_b: bool) -> bool {
@@ -103,7 +103,7 @@ impl FoloApp {
     }
 
     /// Enables or disables Compare A/B mode in Playground.
-    pub fn set_play_compare(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub fn set_play_compare(&mut self, enabled: bool, cx: &mut Cx<'_>) {
         if self.play_compare.enabled == enabled {
             return;
         }
@@ -142,7 +142,7 @@ impl FoloApp {
         }
     }
 
-    pub fn pick_play_model_b(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn pick_play_model_b(&mut self, id: String, cx: &mut Cx<'_>) {
         if self.play_compare.model_b.as_deref() != Some(id.as_str()) {
             self.play_compare.clear_hover();
         }
@@ -155,7 +155,7 @@ impl FoloApp {
     }
 
     /// Swaps Model A and Model B along with their cached predictions and metadata.
-    pub fn swap_play_models(&mut self, cx: &mut Context<Self>) {
+    pub fn swap_play_models(&mut self, cx: &mut Cx<'_>) {
         if !self.play_compare.enabled {
             return;
         }
@@ -218,7 +218,7 @@ impl FoloApp {
         self.clear_play_pred_b();
     }
 
-    pub(super) fn reconcile_play_model_b(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reconcile_play_model_b(&mut self, cx: &mut Cx<'_>) {
         if self.store.models.ready().is_none() {
             return;
         }
@@ -263,7 +263,7 @@ impl FoloApp {
     }
 
     /// Discards cached/in-flight Model B predictions when its checkpoint is replaced in place.
-    pub(super) fn refresh_play_checkpoint_b(&mut self, rerun: bool, cx: &mut Context<Self>) {
+    pub(super) fn refresh_play_checkpoint_b(&mut self, rerun: bool, cx: &mut Cx<'_>) {
         self.play_compare.model_b_run = self.play_shown_model_b().and_then(|m| m.run_id.clone());
         self.clear_play_pred_b();
         if rerun && self.play_compare.enabled && self.play_image.is_some() {
@@ -271,12 +271,12 @@ impl FoloApp {
         }
     }
 
-    pub fn rerun_predict_b(&mut self, cx: &mut Context<Self>) {
+    pub fn rerun_predict_b(&mut self, cx: &mut Cx<'_>) {
         self.rerun_stage_predict(true, cx);
     }
 
     /// Runs real inference for Model B (server or local GPU/CPU) with independent sequence cancellation.
-    pub fn run_predict_b(&mut self, cx: &mut Context<Self>) {
+    pub fn run_predict_b(&mut self, cx: &mut Cx<'_>) {
         self.start_stage_predict(true, cx);
     }
 
@@ -429,7 +429,7 @@ impl FoloApp {
         ok_title: impl Into<SharedString>,
         err_title: impl Into<SharedString>,
         write: impl FnOnce(&Path) -> anyhow::Result<String> + Send + 'static,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let (ok_title, err_title) = (ok_title.into(), err_title.into());
         let rx = cx.prompt_for_new_path(&export_default_dir(), Some(&suggested));
@@ -461,7 +461,7 @@ impl FoloApp {
         built: anyhow::Result<(String, String, String)>,
         ok_title: impl Into<SharedString>,
         err_title: impl Into<SharedString>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         let err_title = err_title.into();
         match built {
@@ -482,7 +482,7 @@ impl FoloApp {
         }
     }
 
-    pub fn export_play_json(&mut self, cx: &mut Context<Self>) {
+    pub fn export_play_json(&mut self, cx: &mut Cx<'_>) {
         let Some(built) = self.build_play_export_json() else {
             return self.toast_detail(
                 Tone::Neutral,
@@ -496,7 +496,7 @@ impl FoloApp {
         self.save_text_export(built, title, "JSON export failed", cx);
     }
 
-    pub fn export_play_png(&mut self, cx: &mut Context<Self>) {
+    pub fn export_play_png(&mut self, cx: &mut Cx<'_>) {
         if self.play_stage_excluded_by_qa() {
             let body = if self.play_batch_qa_zero_match() {
                 "No batch images match the active QA filter."

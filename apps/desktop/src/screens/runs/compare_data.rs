@@ -35,6 +35,7 @@ pub enum CompareXAxis {
     Progress,
 }
 
+crate::struct_defaults! {
 /// Persistent client state for the Multi-Run Compare workflow.
 #[derive(Clone, Debug)]
 pub struct RunCompareState {
@@ -44,35 +45,15 @@ pub struct RunCompareState {
     pub select_mode: bool,
     pub pinned_run: Option<String>,
     pub map_metric: CompareMapMetric,
-    pub loss_part: usize,
-    pub loss_smooth: bool,
-    pub loss_log_y: bool,
+    pub loss_part: usize = 3,
+    pub loss_smooth: bool = true,
+    pub loss_log_y: bool = true,
     pub x_axis: CompareXAxis,
     pub show_identical: bool,
     pub hover: Option<f32>,
     pub hover_on: Option<&'static str>,
     pub loss_cache: Option<CachedLossSeries>,
 }
-
-impl Default for RunCompareState {
-    fn default() -> Self {
-        Self {
-            ids: Vec::new(),
-            styles: Default::default(),
-            seeded: false,
-            select_mode: false,
-            pinned_run: None,
-            map_metric: CompareMapMetric::Map50_95,
-            loss_part: 3,
-            loss_smooth: true,
-            loss_log_y: true,
-            x_axis: CompareXAxis::Epochs,
-            show_identical: false,
-            hover: None,
-            hover_on: None,
-            loss_cache: None,
-        }
-    }
 }
 
 impl RunCompareState {

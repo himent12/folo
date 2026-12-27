@@ -2,18 +2,13 @@
 //! checkpoint Playground launch (`best` / `last`), per-horizon rollout PSNR & SSIM decay charts,
 //! counterfactual ACS accuracy over epochs chart, and per-horizon breakdown table.
 
+use crate::screens::kit::prelude::*;
 use std::sync::Arc;
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
-
 use crate::api::*;
-use crate::app::FoloApp;
 use crate::charts::{LineChart, Series, line_chart};
 use crate::screens::kit::*;
 use crate::screens::loading_rows;
-use crate::store::Load;
-use crate::theme::{Theme, space, ty};
-use crate::ui::*;
 
 use super::super::{
     fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_cloud_badge, world_horizon_rows,
@@ -52,8 +47,8 @@ impl FoloApp {
     pub(super) fn world_run_metrics_panel(
         &mut self,
         t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) -> Option<AnyElement> {
         let run_id = self.world.selected_run_id.as_ref()?.clone();
         let run = self.world.runs.ready()?.runs.iter().find(|r| r.id == run_id)?.clone();
@@ -64,7 +59,7 @@ impl FoloApp {
         let can_play = run.has_best || run.has_checkpoint || run.model_id.is_some();
 
         let play_controls: Option<AnyElement> = can_play.then(|| {
-            let mut ui = self.kit(window, cx);
+            let mut ui = self.kit(w, cx);
             if run.has_best && run.has_checkpoint {
                 let (id_best, id_last) = (run.id.clone(), run.id.clone());
                 let best_btn = ui.pri(
@@ -79,7 +74,7 @@ impl FoloApp {
                     ui.sec("world-run-test-last", "Test last", "icons/play.svg", move |this, _, cx| {
                         this.world_open_run_in_playground(id_last.clone(), Some("last"), cx);
                     });
-                hstack(space::S_2).pair(best_btn, last_btn).into_any_element()
+                hstack(space::S_2).pair(best_btn, last_btn).any()
             } else {
                 let id_any = run.id.clone();
                 let ckpt = if run.has_best {
@@ -97,7 +92,7 @@ impl FoloApp {
                         this.world_open_run_in_playground(id_any.clone(), ckpt, cx);
                     },
                 )
-                .into_any_element()
+                .any()
             }
         });
 
@@ -122,29 +117,28 @@ impl FoloApp {
                 .pad_xy(space::S_4, space::S_2)
                 .rule_b(t)
                 .child(badge(t, format!("{provider} · {}", c.offer.gpu), Tone::Info))
-                .child(sm(t.text_secondary, format!("Phase: {}", c.phase.label())))
-                .child(sm_tnum(t.text_secondary, format!("Cost: {cost}")))
-                .child(sm_tnum(t.text_tertiary, format!("Limit: {limit}")))
+                .trio(
+                    sm(t.text_secondary, format!("Phase: {}", c.phase.label())),
+                    sm_tnum(t.text_secondary, format!("Cost: {cost}")),
+                    sm_tnum(t.text_tertiary, format!("Limit: {limit}")),
+                )
         });
 
         let body: AnyElement = match self.world.run_metrics.get(&run_id) {
-            None | Some(Load::Idle | Load::Loading) => loading_rows(t, "world-rm-load", 2).into_any_element(),
+            None | Some(Load::Idle | Load::Loading) => loading_rows(t, "world-rm-load", 2).any(),
             Some(Load::Failed(e)) => {
                 let retry_id = run_id.clone();
                 let msg = e.message.clone();
-                let retry = self.kit(window, cx).retry("world-rm-retry", move |this, _, cx| {
+                let retry = self.kit(w, cx).retry("world-rm-retry", move |this, _, cx| {
                     this.retry_world_run_metrics(&retry_id, cx);
                 });
-                hwrap(space::S_2)
-                    .p(px(space::S_4))
-                    .pair(sm(t.danger_text, msg).wrap(), retry)
-                    .into_any_element()
+                hwrap(space::S_2).pad(space::S_4).pair(sm(t.danger_text, msg).wrap(), retry).any()
             }
             Some(Load::Ready(m)) => match m.epochs.last() {
                 None => div()
-                    .p(px(space::S_4))
+                    .pad(space::S_4)
                     .child(sm(t.text_tertiary, "Waiting for first completed epoch."))
-                    .into_any_element(),
+                    .any(),
                 Some(ep) => {
                     let eval_ep = latest_eval_world_epoch(m);
                     let kpis = world_kpi_row(
@@ -169,14 +163,14 @@ impl FoloApp {
                     let charts_row = self.world_run_diagnostic_charts(t, &run.id, m, eval_ep);
                     let rollout_table = eval_ep.filter(|e| !e.rollout.is_empty()).map(|e| {
                         let (head, rows) = world_horizon_rows(t, &e.rollout);
-                        panel_col(t).child(head).children(rows).into_any_element()
+                        panel_col(t).child(head).children(rows).any()
                     });
 
                     vstack(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
                         .pair(kpis, charts_row)
                         .children(rollout_table)
-                        .into_any_element()
+                        .any()
                 }
             },
         };
@@ -184,7 +178,7 @@ impl FoloApp {
         let stale = self.world.metrics_stale.contains(&run_id).then(|| {
             let pending = self.world.metrics_polling.contains(&run_id);
             let retry = (!pending).then(|| {
-                self.kit(window, cx).retry("world-rm-retry", move |this, _, cx| {
+                self.kit(w, cx).retry("world-rm-retry", move |this, _, cx| {
                     this.retry_world_run_metrics(&run_id, cx);
                 })
             });
@@ -198,14 +192,7 @@ impl FoloApp {
                 .child(sm(if pending { t.text_secondary } else { t.danger_text }, message).wrap())
                 .children(retry)
         });
-        Some(
-            panel_col(t)
-                .pair(header, meta_strip)
-                .children(cloud_strip)
-                .children(stale)
-                .child(body)
-                .into_any_element(),
-        )
+        Some(panel_col(t).pair(header, meta_strip).children(cloud_strip).children(stale).child(body).any())
     }
 
     fn world_run_diagnostic_charts(
@@ -214,7 +201,7 @@ impl FoloApp {
         run_id: &str,
         metrics: &WorldRunMetrics,
         eval_ep: Option<&WorldEpoch>,
-    ) -> AnyElement {
+    ) -> El {
         let rollout = eval_ep.map_or(&[][..], |e| e.rollout.as_slice());
 
         // 1. Per-horizon rollout PSNR decay (dB)
@@ -239,52 +226,54 @@ impl FoloApp {
             eval_ep.map_or_else(|| "–".into(), |e| format!("{} (ep {})", fmt_pct(e.acs_acc), e.epoch));
 
         row(space::S_3)
-            .child(world_diag_chart(
-                t,
-                "Rollout PSNR",
-                &psnr_txt,
-                format!("world-rollout-psnr-{run_id}"),
-                "PSNR (dB)",
-                t.chart_series[0],
-                psnr_pts,
-                (1.0, max_h),
-                None,
-                horizon_tick,
-                None,
-                "horizon",
-                "Need ≥ 2 rollout horizons",
-            ))
-            .child(world_diag_chart(
-                t,
-                "Rollout SSIM",
-                &ssim_txt,
-                format!("world-rollout-ssim-{run_id}"),
-                "SSIM",
-                t.chart_series[1],
-                ssim_pts,
-                (1.0, max_h),
-                Some((min_ssim, 1.0)),
-                horizon_tick,
-                None,
-                "horizon",
-                "Need ≥ 2 rollout horizons",
-            ))
-            .child(world_diag_chart(
-                t,
-                "ACS Accuracy",
-                &acs_txt,
-                format!("world-acs-epochs-{run_id}"),
-                "ACS Acc (%)",
-                t.chart_series[2],
-                acs_pts,
-                (1.0, max_ep),
-                Some((0.0, 100.0)),
-                epoch_tick,
-                Some(pct_tick),
-                "epoch",
-                "Need ≥ 2 eval epochs",
-            ))
-            .into_any_element()
+            .trio(
+                world_diag_chart(
+                    t,
+                    "Rollout PSNR",
+                    &psnr_txt,
+                    format!("world-rollout-psnr-{run_id}"),
+                    "PSNR (dB)",
+                    t.chart_series[0],
+                    psnr_pts,
+                    (1.0, max_h),
+                    None,
+                    horizon_tick,
+                    None,
+                    "horizon",
+                    "Need ≥ 2 rollout horizons",
+                ),
+                world_diag_chart(
+                    t,
+                    "Rollout SSIM",
+                    &ssim_txt,
+                    format!("world-rollout-ssim-{run_id}"),
+                    "SSIM",
+                    t.chart_series[1],
+                    ssim_pts,
+                    (1.0, max_h),
+                    Some((min_ssim, 1.0)),
+                    horizon_tick,
+                    None,
+                    "horizon",
+                    "Need ≥ 2 rollout horizons",
+                ),
+                world_diag_chart(
+                    t,
+                    "ACS Accuracy",
+                    &acs_txt,
+                    format!("world-acs-epochs-{run_id}"),
+                    "ACS Acc (%)",
+                    t.chart_series[2],
+                    acs_pts,
+                    (1.0, max_ep),
+                    Some((0.0, 100.0)),
+                    epoch_tick,
+                    Some(pct_tick),
+                    "epoch",
+                    "Need ≥ 2 eval epochs",
+                ),
+            )
+            .any()
     }
 }
 
@@ -303,7 +292,7 @@ fn world_diag_chart(
     y_fmt: Option<fn(f32) -> String>,
     x_name: &'static str,
     empty_msg: &'static str,
-) -> AnyElement {
+) -> El {
     let chart: AnyElement = if pts.len() >= 2 {
         let mut spec =
             LineChart::new(id, vec![Series::new(series_name, color, Arc::new(pts)).area().width(1.75)]);
@@ -318,20 +307,17 @@ fn world_diag_chart(
         spec.readout = false;
         line_chart(t, spec)
     } else {
-        div().h(px(148.)).center().child(sm(t.text_tertiary, empty_msg)).into_any_element()
+        div().h(px(148.)).center().child(sm(t.text_tertiary, empty_msg)).any()
     };
     panel(t)
         .grow()
         .pad_xy(space::S_3, space::S_2)
-        .child(
-            vstack(space::S_2).pair(
-                hstack(space::S_2)
-                    .justify_between()
-                    .min_w_0()
-                    .child(text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()))
-                    .child(sm_tnum(t.text_secondary, value.to_string()).flex_none()),
-                chart,
+        .child(vstack(space::S_2).pair(
+            hstack(space::S_2).justify_between().min_w_0().pair(
+                text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()),
+                sm_tnum(t.text_secondary, value.to_string()).flex_none(),
             ),
-        )
-        .into_any_element()
+            chart,
+        ))
+        .any()
 }

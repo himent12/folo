@@ -1,6 +1,7 @@
 //! One bounded episode page, one detail and one decoded frame. A drag can only queue the newest
 //! position behind an in-flight frame. Switching episode, page or dataset invalidates all old replies.
 
+use crate::app::Cx;
 use std::sync::Arc;
 
 use folo_ui::{Context, RenderImage};
@@ -59,11 +60,11 @@ impl Inspector {
 }
 
 impl FoloApp {
-    pub(super) fn clear_world_episodes(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_world_episodes(&mut self, cx: &mut Cx<'_>) {
         self.world.inspector.reset(cx);
     }
 
-    pub(crate) fn ensure_world_episodes(&mut self, dataset: &str, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_world_episodes(&mut self, dataset: &str, cx: &mut Cx<'_>) {
         if !self.world_on() || self.hold_loading || self.world.tab != WorldTab::Datasets {
             return;
         }
@@ -79,7 +80,7 @@ impl FoloApp {
         }
     }
 
-    pub(crate) fn world_episode_page(&mut self, offset: u64, cx: &mut Context<Self>) {
+    pub(crate) fn world_episode_page(&mut self, offset: u64, cx: &mut Cx<'_>) {
         let Some(id) = self.world.selected_dataset_id.clone() else { return };
         let state = &mut self.world.inspector;
         state.reset(cx);
@@ -109,7 +110,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(crate) fn world_select_episode(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn world_select_episode(&mut self, index: usize, cx: &mut Cx<'_>) {
         let state = &mut self.world.inspector;
         let Some(ep) = state.page.ready().and_then(|p| p.episodes.get(index)) else { return };
         let (dataset, id) = (state.dataset.clone(), ep.id.clone());
@@ -139,7 +140,7 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(crate) fn world_seek_frame(&mut self, index: u32, cx: &mut Context<Self>) {
+    pub(crate) fn world_seek_frame(&mut self, index: u32, cx: &mut Cx<'_>) {
         let state = &mut self.world.inspector;
         let Some(detail) = state.detail.ready() else { return };
         let index = index.min(state.last());

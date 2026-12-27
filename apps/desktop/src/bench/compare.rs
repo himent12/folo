@@ -3,10 +3,10 @@
 
 use std::collections::HashSet;
 
-use folo_ui::{Context, Window};
+use folo_ui::Window;
 
 use crate::api::{Bench, BenchEntry, BenchEntryStatus, BenchResult};
-use crate::app::{FoloApp, Route};
+use crate::app::{Cx, FoloApp, Route};
 
 /// Maximum entries compared side by side at once (matches Studio's `COMPARE_MAX`).
 pub const COMPARE_MAX: usize = 4;
@@ -293,8 +293,8 @@ impl FoloApp {
         &mut self,
         bench_id: &str,
         preferred_baseline: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        w: &mut Window,
+        cx: &mut Cx<'_>,
     ) {
         let entries = self.bench.entries.get(bench_id).and_then(|l| l.ready()).cloned().unwrap_or_default();
         let preferred = preferred_baseline.or_else(|| self.pinned_entry_for(bench_id));
@@ -319,7 +319,7 @@ impl FoloApp {
         }
         self.bench.compare.insert(bench_id.to_string(), next);
         self.bench.compare_all_classes = false;
-        self.navigate(Route::BenchCompare(bench_id.to_string()), window, cx);
+        self.navigate(Route::BenchCompare(bench_id.to_string()), w, cx);
     }
 
     /// Resolves active compared entries for `bench_id` against loaded `entries`, lazily seeding defaults.
@@ -346,7 +346,7 @@ impl FoloApp {
     }
 
     /// Appends a finished entry to the comparison for `bench_id` (up to [`COMPARE_MAX`]).
-    pub fn compare_add_entry(&mut self, bench_id: &str, entry_id: String, cx: &mut Context<Self>) {
+    pub fn compare_add_entry(&mut self, bench_id: &str, entry_id: String, cx: &mut Cx<'_>) {
         let list = self.bench.compare.entry(bench_id.to_string()).or_default();
         if list.len() < COMPARE_MAX && !list.iter().any(|x| x == &entry_id) {
             list.push(entry_id);
@@ -355,7 +355,7 @@ impl FoloApp {
     }
 
     /// Removes `entry_id` from the comparison for `bench_id`.
-    pub fn compare_remove_entry(&mut self, bench_id: &str, entry_id: &str, cx: &mut Context<Self>) {
+    pub fn compare_remove_entry(&mut self, bench_id: &str, entry_id: &str, cx: &mut Cx<'_>) {
         if let Some(list) = self.bench.compare.get_mut(bench_id) {
             list.retain(|x| x != entry_id);
             cx.notify();
@@ -363,7 +363,7 @@ impl FoloApp {
     }
 
     /// Moves `entry_id` to slot 0 (baseline) for `bench_id`.
-    pub fn compare_make_baseline(&mut self, bench_id: &str, entry_id: &str, cx: &mut Context<Self>) {
+    pub fn compare_make_baseline(&mut self, bench_id: &str, entry_id: &str, cx: &mut Cx<'_>) {
         if let Some(list) = self.bench.compare.get_mut(bench_id)
             && let Some(pos) = list.iter().position(|x| x == entry_id)
         {

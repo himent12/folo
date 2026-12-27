@@ -3,14 +3,10 @@
 use crate::screens::kit::prelude::*;
 
 use super::format::{agent_name, pct, plan_intro};
-use super::{hrow, pad, table_head, vpad};
+use super::{pad, vpad};
 use crate::api::{BENCH_SEVERITIES, Bench, BenchEntryStatus, Label};
-use crate::app::FoloApp;
 use crate::bench::preview_severity;
-use crate::screens::kit::tnum_cell;
 use crate::screens::{image_canvas, th};
-use crate::theme::{Theme, radius};
-use crate::ui::*;
 use crate::viz::Fit;
 
 impl FoloApp {
@@ -29,46 +25,40 @@ impl FoloApp {
         b: &Bench,
         condition: Option<(&str, u8)>,
         w: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let first =
             self.bench.previews.get(&b.id).and_then(|l| l.ready()).and_then(|p| p.images.first()).cloned();
-        let frame = div().w(px(72.)).h(px(48.)).flex_none().rounded(px(radius::SM)).bg(t.bg_inset);
-        let Some(im) = first else { return frame.into_any_element() };
+        let frame = div().w(px(72.)).h(px(48.)).flex_none().rad(radius::SM).bg(t.bg_inset);
+        let Some(im) = first else { return frame.any() };
         let img = self.bench_image(&b.id, &im.id, condition, cx);
         let failed = img.is_none() && self.bench_image_failed(&b.id, &im.id, condition);
         let painted =
             image_canvas(t, img, (im.width as f32, im.height as f32), Vec::new(), Fit::Cover, false, false);
         let painted = if failed { crate::screens::unavailable_over(t, painted, false) } else { painted };
-        let frame = frame.child(div().size_full().rounded(px(radius::SM)).overflow_hidden().child(painted));
+        let frame = frame.child(div().size_full().rad(radius::SM).overflow_hidden().child(painted));
         let key = condition
             .map_or_else(|| "bench-preview-retry".into(), |(c, s)| format!("bench-preview-retry-{c}-{s}"));
         if !failed {
             return match self.passing_stop(&key, false, cx) {
-                Some(fh) => frame.track_focus(&fh).into_any_element(),
-                None => frame.into_any_element(),
+                Some(fh) => frame.track_focus(&fh).any(),
+                None => frame.any(),
             };
         }
         self.passing_stop(&key, true, cx);
         let (bid, iid, cond) = (b.id.clone(), im.id.clone(), condition.map(|(c, s)| (c.to_string(), s)));
         let el = frame
-            .id(SharedString::from(key.clone()))
+            .id(key.clone())
             .cursor_pointer()
-            .tooltip(tip0(format!("{} · Retry", crate::screens::TILE_UNAVAILABLE)));
+            .tip(format!("{} · Retry", crate::screens::TILE_UNAVAILABLE));
         self.kit(w, cx)
             .bind_sm(el, &key, move |this, _, cx| {
                 this.retry_bench_image(&bid, &iid, cond.as_ref().map(|(c, s)| (c.as_str(), *s)), cx)
             })
-            .into_any_element()
+            .any()
     }
 
-    pub(super) fn bench_plan(
-        &mut self,
-        t: &Theme,
-        b: &Bench,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn bench_plan(&mut self, t: &Theme, b: &Bench, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = *t;
         self.ensure_previews(&b.id, cx);
         let open = self.plan_open(b);
@@ -114,7 +104,7 @@ impl FoloApp {
                     "This plan runs no conditions, so no entry has a robustness axis.",
                 ),
             );
-            return vstack(16.).children(design).child(plan).into_any_element();
+            return vstack(16.).children(design).child(plan).any();
         }
         let (gap, pad_x, cond_min, group_w, sev_w, share_w, share_hdr) = if self.content_width(w) < 740. {
             (10., 12., 140., 68., 130., 64., "Share")
@@ -122,25 +112,29 @@ impl FoloApp {
             (16., 16., 220., 84., 150., 110., "Share of robustness")
         };
         let head = table_head(&t, gap, pad_x)
-            .child(fixed_cell(72., th(&t, "Preview")))
-            .child(th(&t, "Condition").grow_from(cond_min))
-            .child(th(&t, "Group").w_fix(group_w))
-            .child(th(&t, "Severities").w_fix(sev_w))
-            .child(right_cell(share_w, th(&t, share_hdr)));
+            .pair(fixed_cell(72., th(&t, "Preview")), th(&t, "Condition").grow_from(cond_min))
+            .trio(
+                th(&t, "Group").w_fix(group_w),
+                th(&t, "Severities").w_fix(sev_w),
+                right_cell(share_w, th(&t, share_hdr)),
+            );
         let row =
             |thumb: AnyElement, name: String, what: String, group: &str, sev: folo_ui::Div, share: String| {
                 hrow(&t, gap, pad_x)
                     .py(px(8.))
                     .min_h(px(64.))
-                    .child(thumb)
-                    .child(vstack(2.).grow_from(cond_min).pair(
-                        sm(t.text_primary, name).med().whitespace_normal(),
-                        sm(t.text_tertiary, what).whitespace_normal(),
-                    ))
-                    .child(sm(t.text_secondary, group.to_string()).w_fix(group_w))
-                    .child(sev.w_fix(sev_w))
-                    .child(tnum_cell(share_w, t.text_secondary, share))
-                    .into_any_element()
+                    .pair(
+                        thumb,
+                        vstack(2.)
+                            .grow_from(cond_min)
+                            .pair(sm(t.text_primary, name).med().wrap(), sm(t.text_tertiary, what).wrap()),
+                    )
+                    .trio(
+                        sm(t.text_secondary, group.to_string()).w_fix(group_w),
+                        sev.w_fix(sev_w),
+                        tnum_cell(share_w, t.text_secondary, share),
+                    )
+                    .any()
             };
         let unchanged = self.condition_thumb(&t, b, None, w, cx);
         let mut rows = vec![row(
@@ -174,14 +168,12 @@ impl FoloApp {
                     (false, false) => (t.bg_inset, t.text_disabled),
                 };
                 let base = div()
-                    .id(SharedString::from(key.clone()))
+                    .id(key.clone())
                     .size(px(22.))
-                    .rounded(px(radius::XS))
+                    .rad(radius::XS)
                     .center()
                     .bg(bg)
-                    .when(on, |d| {
-                        d.border_1().border_color(if active { t.accent_line } else { t.line_subtle })
-                    })
+                    .when(on, |d| d.border_col(if active { t.accent_line } else { t.line_subtle }))
                     .child(sm_tnum(fg, s.to_string()));
                 if on {
                     let (bid, cond_id) = (b.id.clone(), c.condition.clone());
@@ -189,24 +181,23 @@ impl FoloApp {
                         .cursor_pointer()
                         .hover(|st| st.bg(t.bg_hover))
                         .active(|st| st.bg(t.bg_active))
-                        .tooltip(tip0(format!("Preview {name} at severity {s}")));
-                    u.bind(el, &key, radius::XS, move |this, _, cx| {
+                        .tip(format!("Preview {name} at severity {s}"));
+                    u.bind(el, &key, radius::XS, move |this, _, _| {
                         this.bench.plan_preview_sev.insert((bid.clone(), cond_id.clone()), s);
-                        cx.notify();
                     })
-                    .into_any_element()
+                    .any()
                 } else {
-                    base.tooltip(tip0(format!("Severity {s} is not in this plan"))).into_any_element()
+                    base.tip(format!("Severity {s} is not in this plan")).any()
                 }
             }));
             rows.push(row(thumb, name, what, group, sev, pct(c.weight / total)));
         }
-        let plan = panel(&t).overflow_hidden().child(header).child(intro).child(head).children(rows).child(
+        let plan = panel(&t).overflow_hidden().trio(header, intro, head).children(rows).child(
             pad(16., 10.).child(sm(
                 t.text_tertiary,
                 format!("Click a severity (1–{BENCH_SEVERITIES}) to preview the first image under it."),
             )),
         );
-        vstack(16.).children(design).child(plan).into_any_element()
+        vstack(16.).children(design).child(plan).any()
     }
 }

@@ -2,15 +2,12 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{ClickBgExt, row};
+use super::row;
 use crate::api::{Label, SplitsExt};
-use crate::app::{FoloApp, Route, act};
 use crate::screens::cell2;
-use crate::theme::{radius, theme};
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn dataset_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn dataset_strip(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let all = self.view_all("ov-ds-all", "All datasets", Route::Datasets, window, cx);
         let datasets = self.store.datasets.ready().cloned().unwrap_or_default();
@@ -37,7 +34,7 @@ impl FoloApp {
                         "Datasets you add or generate show up here with a preview of their images.",
                     ))
                 } else if cards.is_empty() {
-                    d.child(row(16.).p(px(16.)).children(
+                    d.child(row(16.).pad(16.).children(
                         (0..3).map(|i| div().flex_1().h(px(196.)).child(skeleton(&t, format!("ov-ds-{i}")))),
                     ))
                 } else {
@@ -45,23 +42,18 @@ impl FoloApp {
                     let slot = || div().flex_grow().flex_basis(px(0.)).min_w_0();
                     d.child(
                         row(16.)
-                            .p(px(16.))
-                            .children(cards.into_iter().map(|c| slot().flex().child(c).into_any_element()))
+                            .pad(16.)
+                            .children(cards.into_iter().map(|c| slot().flex().child(c).any()))
                             .children((n..3).map(|_| slot())),
                     )
                 }
             })
-            .into_any_element()
+            .any()
     }
 
     /// Dataset card: a 2×2 mosaic of its first images, name and counts, and its class balance along
     /// the bottom edge.
-    pub fn dataset_card(
-        &mut self,
-        d: &crate::api::Dataset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub fn dataset_card(&mut self, d: &crate::api::Dataset, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_dataset_card(d, cx);
         let metas = self.card_images(&d.id, 4);
@@ -69,9 +61,9 @@ impl FoloApp {
             .map(|i| match metas.get(i) {
                 Some(m) => {
                     let tile = self.tile(&d.id, m, true, false, crate::viz::Fit::Cover, false, cx);
-                    div().flex_1().h_full().overflow_hidden().child(tile).into_any_element()
+                    div().flex_1().h_full().overflow_hidden().child(tile).any()
                 }
-                None => div().flex_1().h_full().bg(t.bg_raised).into_any_element(),
+                None => div().flex_1().h_full().bg(t.bg_raised).any(),
             })
             .collect();
         let row2 = row1.split_off(2);
@@ -91,8 +83,8 @@ impl FoloApp {
         }
         let focused = self.ring(&self.fh(key.clone(), cx), window);
         let card = div()
-            .id(SharedString::from(key.clone()))
-            .tooltip(tip0(full.clone()))
+            .id(key.clone())
+            .tip(full.clone())
             .child_if(focused, || crate::controls::focus_tip(&t, full.clone(), 196.))
             .grow()
             .col()
@@ -101,21 +93,17 @@ impl FoloApp {
             .cursor_pointer()
             .hover(|s| s.border_color(t.line_strong))
             .active(|s| s.bg(crate::theme::over(t.bg_panel, t.bg_active)))
-            .child(
+            .trio(
                 vstack(1.)
                     .h(px(136.))
                     .bg(t.bg_inset)
                     .pair(row(1.).flex_1().children(row1), row(1.).flex_1().children(row2)),
-            )
-            .child(
-                hstack(8.)
-                    .p(px(12.))
-                    .justify_between()
-                    .rule_t(&t)
-                    .child(cell2(&t, view.name.clone(), card_facts(&view, self.dataset_unreadable(&d.id))))
-                    .child(badge(&t, badge_label, badge_tone)),
-            )
-            .child(class_strip(&t, counts.as_deref()));
+                hstack(8.).pad(12.).justify_between().rule_t(&t).pair(
+                    cell2(&t, view.name.clone(), card_facts(&view, self.dataset_unreadable(&d.id))),
+                    badge(&t, badge_label, badge_tone),
+                ),
+                class_strip(&t, counts.as_deref()),
+            );
         self.kit(window, cx).bind_any(card, &key, radius::LG, move |this, w, cx| {
             this.navigate(Route::Dataset(id.clone()), w, cx)
         })
@@ -140,19 +128,19 @@ impl FoloApp {
         &self,
         key: &str,
         label: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
+        w: &Window,
+        cx: &mut Cx<'_>,
         action: crate::app::Action,
-    ) -> AnyElement {
+    ) -> El {
         let t = theme(cx);
         let group = SharedString::from(format!("{key}-link"));
         let el = hstack(4.)
-            .id(SharedString::from(key.to_string()))
+            .id(key.to_string())
             .group(group.clone())
             .px(px(6.))
             .mr(px(-6.))
             .h(px(28.))
-            .rounded(px(radius::SM))
+            .rad(radius::SM)
             .click_bg(&t)
             .pair(
                 sm(t.text_secondary, label)
@@ -162,7 +150,7 @@ impl FoloApp {
                 icon("icons/arrow-right.svg", 12., t.text_secondary)
                     .group_hover(group, |s| s.text_color(t.text_primary)),
             );
-        self.bind(el, key, radius::SM, window, cx, action).into_any_element()
+        self.bind(el, key, radius::SM, w, cx, action).any()
     }
 
     /// The quiet link from a panel to the list it previews ("All datasets →").
@@ -172,8 +160,8 @@ impl FoloApp {
         label: &'static str,
         route: Route,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         self.quiet_link(key, label, window, cx, act(move |this, w, cx| this.navigate(route.clone(), w, cx)))
     }
 }

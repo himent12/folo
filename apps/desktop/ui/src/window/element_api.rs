@@ -7,18 +7,12 @@ use std::{
     rc::Rc,
 };
 
-use crate::{
-    AnyElement, AnyTooltip, App, Bounds, ContentMask, CursorStyle, CursorStyleRequest, DeferredDraw,
-    DispatchPhase, ElementId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InputHandler,
-    KeyEvent, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
-    TextStyle, TextStyleRefinement, TooltipId, TooltipRequest, Window, WindowControlArea,
-    WindowControlHitbox,
-    style::Refineable,
-    window::{
-        AnyMouseListener, AsElementStateKey, DispatchNodeId, ElementStateKey, ElementStateKeyRef,
-        HitboxEntry, InputHandlerSlot, MouseDownEntry, MouseMoveEntry,
-    },
+use crate::style::Refineable;
+use crate::window::{
+    AnyMouseListener, AsElementStateKey, DispatchNodeId, ElementStateKey, ElementStateKeyRef, HitboxEntry,
+    InputHandlerSlot, MouseDownEntry, MouseMoveEntry,
 };
+use crate::*;
 
 macro_rules! with_stack {
     ($self:ident . $stack:ident, $val:expr, $f:expr) => {{
@@ -255,24 +249,28 @@ impl Window {
         Hitbox { id, bounds, content_mask, behavior }
     }
 
-    /// Adds a window control area (caption, minimize, maximize, close) for the platform's hit test.
-    pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) {
-        self.next_frame.window_control_hitboxes.push(WindowControlHitbox { area, hitbox });
-    }
-
-    /// Sets the cursor over `hitbox`.
-    pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
-        self.next_frame.cursor_styles.push(CursorStyleRequest { hitbox_id: Some(hitbox.id), style });
-    }
-
-    /// Sets the cursor for the whole window this frame.
-    pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
-        self.next_frame.cursor_styles.push(CursorStyleRequest { hitbox_id: None, style });
-    }
-
-    /// Asks for a tooltip this frame.
-    pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
-        self.set_tooltip_for(tooltip, None)
+    crate::impl_fns! {
+        /// Adds a window control area (caption, minimize, maximize, close) for the platform's hit test.
+        pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) => self.next_frame.window_control_hitboxes.push(WindowControlHitbox { area, hitbox });
+        /// Sets the cursor over `hitbox`.
+        pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) => self.next_frame.cursor_styles.push(CursorStyleRequest { hitbox_id: Some(hitbox.id), style });
+        /// Sets the cursor for the whole window this frame.
+        pub fn set_window_cursor_style(&mut self, style: CursorStyle) => self.next_frame.cursor_styles.push(CursorStyleRequest { hitbox_id: None, style });
+        /// Asks for a tooltip this frame.
+        pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId => self.set_tooltip_for(tooltip, None);
+        pub(crate) fn on_mouse_down_focus(&mut self, hitbox_id: HitboxId, focus_handle: FocusHandle) => self.next_frame.mouse_down_listeners.push(MouseDownEntry::Focus { hitbox_id, focus_handle });
+        pub(crate) fn on_hover_refresh(&mut self, hitbox_id: HitboxId, was_hovered: bool) => self.next_frame.mouse_move_listeners.push(MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered });
+        /// Adds an action listener to the current dispatch node.
+        pub fn on_action(&mut self, action_type: TypeId, listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static) => self.next_frame.dispatch_tree.on_action(action_type, Rc::new(listener));
+        pub(crate) fn push_dispatch_node(&mut self) -> DispatchNodeId => self.next_frame.dispatch_tree.push_node();
+        pub(crate) fn pop_dispatch_node(&mut self) => self.next_frame.dispatch_tree.pop_node();
+        pub(crate) fn set_active_dispatch_node(&mut self, node: DispatchNodeId) => self.next_frame.dispatch_tree.set_active_node(node);
+        /// Sets the current dispatch node's key context.
+        pub fn set_key_context(&mut self, context: crate::KeyContext) => self.next_frame.dispatch_tree.set_key_context(context);
+        /// Prevents the default of the event being dispatched.
+        pub fn prevent_default(&mut self) => self.default_prevented = true;
+        /// Whether `prevent_default` was called for the event being dispatched.
+        pub fn default_prevented(&self) -> bool => self.default_prevented;
     }
 
     pub(crate) fn set_tooltip_for(
@@ -311,14 +309,6 @@ impl Window {
         }
     }
 
-    pub(crate) fn on_mouse_down_focus(&mut self, hitbox_id: HitboxId, focus_handle: FocusHandle) {
-        self.next_frame.mouse_down_listeners.push(MouseDownEntry::Focus { hitbox_id, focus_handle });
-    }
-
-    pub(crate) fn on_hover_refresh(&mut self, hitbox_id: HitboxId, was_hovered: bool) {
-        self.next_frame.mouse_move_listeners.push(MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered });
-    }
-
     /// Adds a key listener of event type `Event` to the current dispatch node.
     pub fn on_key_event<Event: KeyEvent>(
         &mut self,
@@ -331,15 +321,6 @@ impl Window {
                 }
             },
         ));
-    }
-
-    /// Adds an action listener to the current dispatch node.
-    pub fn on_action(
-        &mut self,
-        action_type: TypeId,
-        listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
-    ) {
-        self.next_frame.dispatch_tree.on_action(action_type, Rc::new(listener));
     }
 
     /// Records `input_handler` for the focused element's `focus_handle`.
@@ -364,23 +345,6 @@ impl Window {
         });
     }
 
-    pub(crate) fn push_dispatch_node(&mut self) -> DispatchNodeId {
-        self.next_frame.dispatch_tree.push_node()
-    }
-
-    pub(crate) fn pop_dispatch_node(&mut self) {
-        self.next_frame.dispatch_tree.pop_node()
-    }
-
-    pub(crate) fn set_active_dispatch_node(&mut self, node: DispatchNodeId) {
-        self.next_frame.dispatch_tree.set_active_node(node)
-    }
-
-    /// Sets the current dispatch node's key context.
-    pub fn set_key_context(&mut self, context: crate::KeyContext) {
-        self.next_frame.dispatch_tree.set_key_context(context);
-    }
-
     /// Makes the current dispatch node track `focus_handle` (prepaint: the focus path).
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _cx: &App) {
         if focus_handle.is_focused(self) {
@@ -392,15 +356,5 @@ impl Window {
     pub(crate) fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) {
         let (tab_index, tab_stop) = focus_handle.tab_stop_config();
         self.next_frame.dispatch_tree.insert_tab_stop(focus_handle.id, tab_index, tab_stop);
-    }
-
-    /// Prevents the default of the event being dispatched.
-    pub fn prevent_default(&mut self) {
-        self.default_prevented = true;
-    }
-
-    /// Whether `prevent_default` was called for the event being dispatched.
-    pub fn default_prevented(&self) -> bool {
-        self.default_prevented
     }
 }

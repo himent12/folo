@@ -2,10 +2,7 @@
 //! callbacks (`WindowCallbacks`), click-count & cancelled-release helpers, process age / first-present
 //! tracing, and the shared main-task queue, background thread pool, and timer wheel.
 
-use crate::{
-    DispatchEventResult, MouseButton, PathPromptOptions, Pixels, PlatformInput, RequestFrameOptions, Size,
-    WindowControlArea, oneshot,
-};
+use crate::*;
 use anyhow::Result;
 use async_task::Runnable;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -731,21 +728,10 @@ mod tests {
 
         // Replacing a callback drops the old one after releasing the borrow.
         use crate::headless::HeadlessPlatform;
-        use crate::{Bounds, FixedTextSystem, Platform, PlatformWindow, WindowKind, WindowParams, px, size};
+        use crate::{Bounds, FixedTextSystem, Platform, PlatformWindow, WindowParams, px, size};
         let p = HeadlessPlatform::new(size(px(100.), px(100.)), 1.0, Arc::new(FixedTextSystem::new()));
-        let params = WindowParams {
-            bounds: Bounds::default(),
-            titlebar: None,
-            kind: WindowKind::Normal,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: true,
-            focus: false,
-            show: false,
-            display_id: None,
-            window_min_size: None,
-            app_id: None,
-        };
+        let params =
+            WindowParams { bounds: Bounds::default(), focus: false, show: false, ..Default::default() };
         let (win, nested_ran) =
             (std::rc::Rc::new(p.open_window(params).unwrap()), std::rc::Rc::new(std::cell::Cell::new(false)));
         struct ReregisterOnDrop(std::rc::Rc<Box<dyn PlatformWindow>>, std::rc::Rc<std::cell::Cell<bool>>);

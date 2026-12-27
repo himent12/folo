@@ -5,8 +5,6 @@ use crate::screens::kit::prelude::*;
 
 use super::{UNDERREPRESENTED_BOXES, fmt_share};
 use crate::api::{Dataset, DatasetStats, Histogram, IssueCounts, SplitsExt};
-use crate::theme::{Theme, ty};
-use crate::ui::*;
 
 /// How much a finding matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -207,18 +205,20 @@ pub fn health_line(t: &Theme, items: &[Finding], width: f32) -> folo_ui::Div {
                 Severity::Info => ("icons/info.svg", t.text_tertiary, t.text_secondary),
             };
             hstack(6.)
-                .id(SharedString::from(format!("ds-health-{i}")))
+                .id(format!("ds-health-{i}"))
                 .flex_none()
-                .tooltip(tip0(f.detail))
-                .child(icon(mark, 14., color))
-                .child(sm_tnum(ink, f.short.clone()).nw().when(f.severity == Severity::Danger, |d| d.med()))
-                .into_any_element()
+                .tip(f.detail)
+                .pair(
+                    icon(mark, 14., color),
+                    sm_tnum(ink, f.short.clone()).nw().when(f.severity == Severity::Danger, |d| d.med()),
+                )
+                .any()
         }))
         .child_if(!rest.is_empty(), || {
             div()
                 .id("ds-health-more")
                 .flex_none()
-                .tooltip(tip0(rest.join(" · ")))
+                .tip(rest.join(" · "))
                 .child(sm(t.text_tertiary, format!("+{} more", rest.len())).nw())
         })
 }

@@ -364,9 +364,7 @@ impl AnyElement {
             }
             AnyElementInner::TextLaidOut(_)
             | AnyElementInner::TextPrepaint(_)
-            | AnyElementInner::TextPainted => {
-                panic!("must call request_layout only once")
-            }
+            | AnyElementInner::TextPainted => panic!("must call request_layout only once"),
             AnyElementInner::Div(d) => ElementObject::request_layout(d.as_mut(), window, cx),
             AnyElementInner::Other(o) => o.request_layout(window, cx),
         }
@@ -384,9 +382,7 @@ impl AnyElement {
             }
             AnyElementInner::TextStart(_)
             | AnyElementInner::TextPrepaint(_)
-            | AnyElementInner::TextPainted => {
-                panic!("must call request_layout before prepaint")
-            }
+            | AnyElementInner::TextPainted => panic!("must call request_layout before prepaint"),
             AnyElementInner::Div(d) => ElementObject::prepaint(d.as_mut(), window, cx),
             AnyElementInner::Other(o) => o.prepaint(window, cx),
         }
@@ -406,9 +402,7 @@ impl AnyElement {
             }
             AnyElementInner::TextStart(_)
             | AnyElementInner::TextLaidOut(_)
-            | AnyElementInner::TextPainted => {
-                panic!("must call prepaint before paint")
-            }
+            | AnyElementInner::TextPainted => panic!("must call prepaint before paint"),
             AnyElementInner::Div(d) => ElementObject::paint(d.as_mut(), window, cx),
             AnyElementInner::Other(o) => o.paint(window, cx),
         }
@@ -587,6 +581,7 @@ macro_rules! impl_element_id_from {
 impl_element_id_from! {
     usize => |id| ElementId::Integer(id as u64),
     SharedString => |name| ElementId::Name(name),
+    String => |name| ElementId::Name(name.into()),
     &'static str => |name| ElementId::Name(name.into()),
     (&'static str, usize) => |(name, id)| ElementId::NamedInteger(name.into(), id as u64),
     (&'static str, u64) => |(name, id)| ElementId::NamedInteger(name.into(), id),

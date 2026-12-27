@@ -3,6 +3,55 @@
 //!
 //! Everything public is re-exported flat from the crate root (and `prelude`), as GPUI does (`ui/README.md`).
 
+/// Defines a struct whose fields default to [`Default::default()`] unless given `= expr`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! struct_defaults {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty $(= $val:expr)? ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $( $(#[$fmeta])* $fvis $field: $fty, )*
+        }
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $( $field: $crate::struct_defaults!(@val $($val)?), )* }
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident => $cvis:vis fn $ctor:ident ( $($params:tt)* ) {
+            $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty $(= $val:expr)? ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $( $(#[$fmeta])* $fvis $field: $fty, )*
+        }
+        impl $name {
+            $cvis fn $ctor($($params)*) -> Self {
+                Self { $( $field: $crate::struct_defaults!(@val $($val)?), )* }
+            }
+        }
+    };
+    (@val $e:expr) => { $e };
+    (@val) => { ::core::default::Default::default() };
+}
+
+/// Defines a group of short single-expression functions or methods with their attributes and docs.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! impl_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident $(<$($lt:lifetime,)? $($g:ident $(: $b1:ident $(+ $b2:ident)*)?),+>)? ($($p:tt)*) $(-> $r:ty)? => $body:expr; )*) => {
+        $( $(#[$m])* $vis fn $name $(<$($lt,)? $($g $(: $b1 $(+ $b2)*)?),+>)? ($($p)*) $(-> $r)? { $body } )*
+    };
+}
+
 mod action;
 mod app;
 mod assets;
@@ -61,26 +110,29 @@ pub use view::*;
 pub use window::*;
 
 /// Generates a trait-object bridge (`Borrow<dyn $trait>`) for zero-clone `HashMap` lookups with a
-/// borrowed key view `$borrowed<'_>`.
+/// borrowed key view.
 macro_rules! impl_borrowed_key {
-    (@eq_hash $($ty:ty),+) => {$(
-        impl PartialEq for $ty { fn eq(&self, other: &Self) -> bool { self.as_key_ref() == other.as_key_ref() } }
-        impl std::hash::Hash for $ty { fn hash<H: std::hash::Hasher>(&self, s: &mut H) { self.as_key_ref().hash(s); } }
+    (@eq_hash $method:ident; $($ty:ty),+) => {$(
+        impl PartialEq for $ty { fn eq(&self, other: &Self) -> bool { self.$method() == other.$method() } }
+        impl std::hash::Hash for $ty { fn hash<H: std::hash::Hasher>(&self, s: &mut H) { self.$method().hash(s); } }
     )+};
-    ($trait:ident, $owned:ty => $borrowed:ident, |$s:ident| $to_ref:expr) => {
-        pub(crate) trait $trait {
-            fn as_key_ref(&self) -> $borrowed<'_>;
+    ($vis:vis trait $trait:ident, $method:ident, $owned:ty, $ref_ty:ty, borrow $borrow_for:ty => |$b:ident| $b_expr:expr) => {
+        $vis trait $trait {
+            fn $method(&self) -> $ref_ty;
         }
+        impl $trait for $ref_ty {
+            fn $method(&self) -> $ref_ty { *self }
+        }
+        $crate::impl_borrowed_key!(@eq_hash $method; dyn $trait + '_, $owned);
+        impl Eq for dyn $trait + '_ {}
+        impl<'a> std::borrow::Borrow<dyn $trait + 'a> for $borrow_for {
+            fn borrow(&self) -> &(dyn $trait + 'a) { let $b = self; $b_expr }
+        }
+    };
+    ($trait:ident, $owned:ty => $borrowed:ident, |$s:ident| $to_ref:expr) => {
+        $crate::impl_borrowed_key!(pub(crate) trait $trait, as_key_ref, $owned, $borrowed<'_>, borrow $owned => |this| this);
         impl $trait for $owned {
             fn as_key_ref(&self) -> $borrowed<'_> { let $s = self; $to_ref }
-        }
-        impl $trait for $borrowed<'_> {
-            fn as_key_ref(&self) -> $borrowed<'_> { *self }
-        }
-        $crate::impl_borrowed_key!(@eq_hash dyn $trait + '_, $owned);
-        impl Eq for dyn $trait + '_ {}
-        impl<'a> std::borrow::Borrow<dyn $trait + 'a> for $owned {
-            fn borrow(&self) -> &(dyn $trait + 'a) { self }
         }
     };
 }

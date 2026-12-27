@@ -2,14 +2,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::TryRecvError;
 
 use folo_ui::Context;
 
 use super::{BenchState, BenchTab, ENTRY_IMAGES_PAGE, EntryImages, Reload};
 use crate::api::*;
-use crate::app::{FoloApp, Route};
-use crate::store::{ImgKey, ImgKind, ImgSlot, Load};
+use crate::app::{Cx, FoloApp, Route};
+use crate::store::{ImgKey, ImgKind, Load, drain_rx, upsert_by_id};
 use crate::ui::Tone;
 
 /// A benchmark route's benchmark id, if the route is one.
@@ -145,40 +144,22 @@ fn ready_or_early<'a, T>(
 }
 
 impl FoloApp {
-    pub(super) fn bench_by_id(&self, id: &str) -> Option<&Bench> {
-        self.bench.list.ready()?.iter().find(|b| b.id == id)
-    }
-
-    pub(super) fn has_bench_entry(&self, bench: &str, id: &str) -> bool {
-        self.bench.entries.get(bench).and_then(|l| l.ready()).is_some_and(|l| l.iter().any(|x| x.id == id))
-    }
-
-    pub(super) fn has_bench_loop(&self, bench: &str, id: &str) -> bool {
-        self.bench.loops.get(bench).and_then(|l| l.ready()).is_some_and(|l| l.iter().any(|x| x.id == id))
-    }
-
-    /// The server has the `/api/bench` endpoints.
-    pub fn bench_on(&self) -> bool {
-        self.store.features.iter().any(|f| f == FEATURE_VISION_BENCH)
-    }
-
-    /// The server is known not to have them (its system info is in and doesn't list the feature).
-    pub fn bench_unsupported(&self) -> bool {
-        self.store.system.ready().is_some() && !self.bench_on()
-    }
-
-    /// Why benchmark capability discovery failed before `/api/bench` could be requested.
-    pub fn bench_blocked_error(&self) -> Option<&ApiError> {
-        (!self.bench_on() && !self.bench_unsupported()).then(|| self.store.system.error()).flatten()
-    }
-
-    /// True while benchmark capability discovery (`/api/system`) has not settled yet.
-    pub fn bench_discovering(&self) -> bool {
-        !self.bench_on() && !self.bench_unsupported() && self.store.system.error().is_none()
+    crate::impl_fns! {
+        pub(super) fn bench_by_id(&self, id: &str) -> Option<&Bench> => self.bench.list.ready()?.iter().find(|b| b.id == id);
+        pub(super) fn has_bench_entry(&self, bench: &str, id: &str) -> bool => self.bench.entries.get(bench).and_then(|l| l.ready()).is_some_and(|l| l.iter().any(|x| x.id == id));
+        pub(super) fn has_bench_loop(&self, bench: &str, id: &str) -> bool => self.bench.loops.get(bench).and_then(|l| l.ready()).is_some_and(|l| l.iter().any(|x| x.id == id));
+        /// The server has the `/api/bench` endpoints.
+        pub fn bench_on(&self) -> bool => self.store.has_feature(FEATURE_VISION_BENCH);
+        /// The server is known not to have them (its system info is in and doesn't list the feature).
+        pub fn bench_unsupported(&self) -> bool => self.store.system.ready().is_some() && !self.bench_on();
+        /// Why benchmark capability discovery failed before `/api/bench` could be requested.
+        pub fn bench_blocked_error(&self) -> Option<&ApiError> => (!self.bench_on() && !self.bench_unsupported()).then(|| self.store.system.error()).flatten();
+        /// True while benchmark capability discovery (`/api/system`) has not settled yet.
+        pub fn bench_discovering(&self) -> bool => !self.bench_on() && !self.bench_unsupported() && self.store.system.error().is_none();
     }
 
     /// Loads the benchmark list and the catalog, once each.
-    pub fn ensure_benches(&mut self, cx: &mut Context<Self>) {
+    pub fn ensure_benches(&mut self, cx: &mut Cx<'_>) {
         if !self.bench_on() {
             return;
         }
@@ -194,7 +175,7 @@ impl FoloApp {
     }
 
     /// Loads a benchmark's entries and loops, once each.
-    pub fn ensure_bench(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn ensure_bench(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.ensure_benches(cx);
         if !self.bench_on() {
             return;
@@ -209,7 +190,7 @@ impl FoloApp {
         }
     }
 
-    fn retry_bench_map(&mut self, id: &str, what: Reload, cx: &mut Context<Self>) {
+    fn retry_bench_map(&mut self, id: &str, what: Reload, cx: &mut Cx<'_>) {
         if !self.bench_on() {
             return;
         }
@@ -223,31 +204,31 @@ impl FoloApp {
     }
 
     /// (Re)loads a benchmark's leaderboard, merged with what the stream said meanwhile.
-    pub fn load_bench_entries(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn load_bench_entries(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.reload(id, Reload::Entries, cx);
     }
 
     /// Retries a failed benchmark leaderboard load.
-    pub fn retry_bench_entries(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_bench_entries(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.retry_bench_map(id, Reload::Entries, cx);
     }
 
     /// (Re)loads a benchmark's loops, merged with what the stream said meanwhile.
-    pub fn load_bench_loops(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn load_bench_loops(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.reload(id, Reload::Loops, cx);
     }
 
     /// Retries a failed benchmark loops load.
-    pub fn retry_bench_loops(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn retry_bench_loops(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.retry_bench_map(id, Reload::Loops, cx);
     }
 
     /// Reloads the benchmark list in place (no loading state once it has one).
-    pub fn refresh_benches(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_benches(&mut self, cx: &mut Cx<'_>) {
         self.reload("", Reload::List, cx);
     }
 
-    fn reload(&mut self, bench: &str, what: Reload, cx: &mut Context<Self>) {
+    fn reload(&mut self, bench: &str, what: Reload, cx: &mut Cx<'_>) {
         let key = (bench.to_string(), what);
         if let Some(again) = self.bench.reloading.get_mut(&key) {
             *again = true;
@@ -362,7 +343,7 @@ impl FoloApp {
     }
 
     /// Loads a finished entry's full result, once.
-    pub fn ensure_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
+    pub fn ensure_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         let key = (bench.to_string(), entry.to_string());
         if self.bench.results.get(&key).is_some_and(|l| !l.needs_fetch()) {
             return;
@@ -377,7 +358,7 @@ impl FoloApp {
     }
 
     /// Retries a failed benchmark entry result load.
-    pub fn retry_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
+    pub fn retry_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         self.bench.results.remove(&(bench.to_string(), entry.to_string()));
         self.ensure_bench_result(bench, entry, cx);
         cx.notify();
@@ -429,32 +410,27 @@ impl FoloApp {
 
     /// Called from the app's 100 ms pump: applies the open benchmark's events, keeps its stream open
     /// while a benchmark page shows and closes it when none does.
-    pub fn bench_pump(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+    pub fn bench_pump(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool {
         let open = self.bench_on().then(|| route_bench(&self.route).map(str::to_string)).flatten();
         self.bench.events.take_if(|(id, _)| Some(id.as_str()) != open.as_deref());
         let Some(id) = open else {
             self.bench.sub_for = None;
             return false;
         };
-        let (mut changed, mut ended, mut reload) = (false, false, false);
-        loop {
-            let ev = match self.bench.events.as_ref().map(|(_, rx)| rx.try_recv()) {
-                Some(Ok(ev)) => ev,
-                Some(Err(TryRecvError::Empty)) | None => break,
-                Some(Err(TryRecvError::Disconnected)) => {
-                    ended = true;
-                    break;
-                }
-            };
-            changed = true;
+        let mut events = Vec::new();
+        let (changed, ended) =
+            self.bench.events.as_ref().map_or((false, false), |(_, rx)| drain_rx(rx, |ev| events.push(ev)));
+        let mut reload = false;
+        for ev in events {
             match ev {
                 BenchEvent::Bench(b) => {
                     self.touch(&b.id);
-                    let list = self.bench.list.ready_mut().unwrap_or(&mut self.bench.early_list);
-                    match list.iter_mut().find(|x| x.id == b.id) {
-                        Some(old) => *old = *b,
-                        None => list.insert(0, *b),
-                    }
+                    upsert_by_id(
+                        self.bench.list.ready_mut().unwrap_or(&mut self.bench.early_list),
+                        *b,
+                        |x| x.id.as_str(),
+                        true,
+                    );
                     reload = true;
                 }
                 BenchEvent::Entry(e) => {
@@ -520,7 +496,7 @@ impl FoloApp {
         changed
     }
 
-    fn subscribe_bench(&mut self, id: String, cx: &mut Context<Self>) {
+    fn subscribe_bench(&mut self, id: String, cx: &mut Cx<'_>) {
         self.bench.subscribing = Some(id.clone());
         self.bench.sub_for = Some(id.clone());
         let a = id.clone();
@@ -539,7 +515,7 @@ impl FoloApp {
     }
 
     /// An entry's first page of images in the chosen order (again when the order changes).
-    pub fn ensure_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
+    pub fn ensure_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         let (key, sort) = ((bench.to_string(), entry.to_string()), self.bench.image_sort);
         if self.bench.entry_images.get(&key).is_some_and(|x| x.sort == sort && !x.page.needs_fetch()) {
             return;
@@ -563,14 +539,14 @@ impl FoloApp {
     }
 
     /// Retries a failed entry images page load.
-    pub fn retry_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
+    pub fn retry_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         self.bench.entry_images.remove(&(bench.to_string(), entry.to_string()));
         self.ensure_entry_images(bench, entry, cx);
         cx.notify();
     }
 
     /// The next page of an entry's images, after the ones there are.
-    pub fn more_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Context<Self>) {
+    pub fn more_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
         let key = (bench.to_string(), entry.to_string());
         let Some(x) = self.bench.entry_images.get_mut(&key) else { return };
         let Some(page) = x.page.ready() else { return };
@@ -600,7 +576,7 @@ impl FoloApp {
     }
 
     /// A benchmark's first image, the one the Plan tab shows under each condition.
-    pub fn ensure_previews(&mut self, bench: &str, cx: &mut Context<Self>) {
+    pub fn ensure_previews(&mut self, bench: &str, cx: &mut Cx<'_>) {
         if self.bench.previews.get(bench).is_some_and(|l| !l.needs_fetch()) {
             return;
         }
@@ -619,27 +595,15 @@ impl FoloApp {
         bench: &str,
         image: &str,
         condition: Option<(&str, u8)>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) -> Option<Arc<folo_ui::RenderImage>> {
         let key = bench_thumb_key(bench, image, condition);
-        match self.store.images_px.get(&key) {
-            Some(ImgSlot::Ready(img)) => return Some(img.clone()),
-            Some(_) => {
-                self.store.image_queue.touch(&key);
-                return None;
-            }
-            None => {}
-        }
-        if self.hold_loading || !self.store.images_px.begin(&key) {
-            return None;
-        }
         let (b, i, c) = (bench.to_string(), image.to_string(), condition.map(|(c, s)| (c.to_string(), s)));
-        self.load_cached_image(
+        self.cached_image(
             key,
             move |api| api.bench_image(&b, &i, c.as_ref().map(|(c, s)| (c.as_str(), *s)), Some(320)),
             cx,
-        );
-        None
+        )
     }
 
     /// Whether a benchmark image's thumbnail failed to load.
@@ -653,7 +617,7 @@ impl FoloApp {
         bench: &str,
         image: &str,
         condition: Option<(&str, u8)>,
-        cx: &mut Context<Self>,
+        cx: &mut Cx<'_>,
     ) {
         self.store.images_px.retry(&bench_thumb_key(bench, image, condition));
         cx.notify();

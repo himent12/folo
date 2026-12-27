@@ -3,15 +3,13 @@
 
 use crate::screens::kit::prelude::*;
 
-use super::{SelOpts, col, help_rich, panel_col, settings_row};
-use crate::app::FoloApp;
-use crate::theme::{Mode, ModePref, radius, theme, ty};
-use crate::ui::*;
+use super::{col, help_rich, panel_col, settings_row};
+use crate::theme::{Mode, ModePref};
 
 const SELECT_W: f32 = 232.;
 
 impl FoloApp {
-    pub(super) fn appearance_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn appearance_panel(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let modes = [ModePref::Dark, ModePref::Light, ModePref::System];
         let mode_sel = modes.iter().position(|m| *m == self.theme_prefs.mode).unwrap_or(0);
@@ -27,10 +25,10 @@ impl FoloApp {
         } else {
             hstack(6.)
                 .pair(shortcut(&t, &["Ctrl", "Shift", "L"]), sm(t.text_tertiary, "switches anywhere"))
-                .into_any_element()
+                .any()
         };
 
-        let mut rows = vec![settings_row(&t, "Theme", mode_help, mode_seg.into_any_element())];
+        let mut rows = vec![settings_row(&t, "Theme", mode_help, mode_seg.any())];
         for (mode, key, title, what) in [
             (
                 Mode::Dark,
@@ -62,11 +60,11 @@ impl FoloApp {
                 sm(t.text_secondary, crate::theme::display_path(&folder)).mono().text_left(),
                 sm(t.text_tertiary, what).text_left(),
             )
-            .into_any_element();
+            .any();
         let below = !customs.is_empty() || !failed.is_empty();
         let themes_list = (!customs.is_empty()).then(|| {
-            col().border_1().border_color(t.line_subtle).rounded(px(radius::MD)).children(
-                customs.iter().enumerate().map(|(i, e)| {
+            col().border_col(t.line_subtle).rad(radius::MD).children(customs.iter().enumerate().map(
+                |(i, e)| {
                     let facts = self.themes.facts(e).join(" · ");
                     vstack(2.)
                         .justify_center()
@@ -80,19 +78,12 @@ impl FoloApp {
                                 sm(t.text_tertiary, e.file.clone()).min_w_0().mono().ellipsis(),
                             ),
                         )
-                }),
-            )
+                },
+            ))
         });
         let failed_list = (!failed.is_empty()).then(|| {
             let (sans, mono) = (folo_ui::font(crate::theme::SANS), folo_ui::font(crate::theme::MONO));
-            let run = |len, font, color| folo_ui::TextRun {
-                len,
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
+            let run = |len, font, color| folo_ui::TextRun::plain(len, font, color);
             vstack(4.).children(failed.iter().map(|f| {
                 let error = f.error.strip_prefix("(file): ").unwrap_or(&f.error);
                 let mut combined = String::with_capacity(f.file.len() + 1 + error.len());
@@ -142,13 +133,9 @@ impl FoloApp {
             set_reduce_motion(this.reduce_motion);
             cx.refresh_windows();
         });
-        let custom_row = settings_row(
-            &t,
-            "Custom themes",
-            custom_help,
-            hstack(8.).pair(open_folder, reload).into_any_element(),
-        )
-        .when(below, |d| d.border_b_0());
+        let custom_row =
+            settings_row(&t, "Custom themes", custom_help, hstack(8.).pair(open_folder, reload).any())
+                .when(below, |d| d.border_b_0());
         panel_col(&t)
             .child(panel_header(&t, "Appearance"))
             .children(rows)
@@ -158,18 +145,12 @@ impl FoloApp {
                 &t,
                 "Reduce motion",
                 help_rich(&t, "Turn off pulsing live indicators and transitions."),
-                motion.into_any_element(),
+                motion.any(),
             ))
-            .into_any_element()
+            .any()
     }
 
-    fn theme_select(
-        &self,
-        mode: Mode,
-        key: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn theme_select(&self, mode: Mode, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> El {
         let entries: Vec<_> = self.themes.of_mode(mode).cloned().collect();
         let current = self.themes.entry_for(&self.theme_prefs, mode).id.clone();
         let selected = entries.iter().position(|e| e.id == current).unwrap_or(0);
@@ -186,12 +167,12 @@ impl FoloApp {
             .collect();
         let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
         let name: SharedString = entries.get(selected).map(|e| e.name.clone()).unwrap_or_default().into();
-        let sel = self.kit(window, cx).select(key, name, options, selected, move |this, i, cx| {
+        let sel = self.kit(w, cx).select(key, name, options, selected, move |this, i, cx| {
             let shown = this.themes.entry_for(&this.theme_prefs, mode).id.clone();
             if let Some(id) = ids.get(i).filter(|id| **id != shown) {
                 this.pick_theme(id, cx);
             }
         });
-        div().w(px(SELECT_W)).child(sel).into_any_element()
+        div().w(px(SELECT_W)).child(sel).any()
     }
 }

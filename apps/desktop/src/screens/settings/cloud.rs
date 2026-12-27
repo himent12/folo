@@ -5,15 +5,10 @@ use crate::screens::kit::prelude::*;
 use super::page::COLUMN_MAX;
 use super::{col, dot, panel_col, retry_anchor};
 use crate::api::Label;
-use crate::app::{FoloApp, Route};
-use crate::controls::Btn;
 use crate::screens::{loading_rows, th};
-use crate::store::Load;
-use crate::theme::{radius, theme, ty};
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn cloud_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn cloud_panel(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         let now = self.store.api.now();
         let connect_off = match &self.cloud.providers {
@@ -33,11 +28,10 @@ impl FoloApp {
         let mut ui = self.kit(window, cx);
         let mut connect = Some(
             ui.opt_sec("cloud-connect", "Connect", "icons/plug.svg", connect_off, FoloApp::open_connect)
-                .into_any_element(),
+                .any(),
         );
-        let providers_retry = show_providers_retry.then(|| {
-            ui.retry("cloud-providers-retry", |this, _, cx| this.retry_cloud(cx)).into_any_element()
-        });
+        let providers_retry = show_providers_retry
+            .then(|| ui.retry("cloud-providers-retry", |this, _, cx| this.retry_cloud(cx)).any());
         let body = if let Some(msg) = conn_err {
             ui.failed_row(&t, msg, "cloud-retry", |this, _, cx| this.retry_cloud(cx))
         } else if let Some(list) = connections {
@@ -50,14 +44,12 @@ impl FoloApp {
                 )
                 .py(px(28.))
                 .children(connect.take())
-                .into_any_element()
+                .any()
             } else {
-                col()
-                    .children(list.iter().map(|c| self.connection_row(c, now, window, cx)))
-                    .into_any_element()
+                col().children(list.iter().map(|c| self.connection_row(c, now, window, cx))).any()
             }
         } else {
-            loading_rows(&t, "cloud-sk", 2).into_any_element()
+            loading_rows(&t, "cloud-sk", 2).any()
         };
         let header_actions = (providers_retry.is_some() || connect.is_some())
             .then(|| hstack(8.).children(providers_retry).children(connect));
@@ -66,7 +58,7 @@ impl FoloApp {
             .child(panel_header(&t, "Cloud").children(header_actions))
             .children(cloud_retry_anchor)
             .child(body)
-            .into_any_element()
+            .any()
     }
 
     fn connection_row(
@@ -74,8 +66,8 @@ impl FoloApp {
         c: &crate::api::CloudConnection,
         now: i64,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let failed = c.status == crate::api::CloudConnectionStatus::Error;
         let provider = self.provider_name(&c.provider);
@@ -115,11 +107,10 @@ impl FoloApp {
             this.ask_disconnect(id.clone(), w, cx)
         });
         let line = |mark: &'static str, mark_c: Hsla, ink: Hsla, words: &str| {
-            div()
-                .top_row(6.)
-                .pt(px(4.))
-                .child(div().pt(px(2.)).flex_none().child(icon(mark, 12., mark_c)))
-                .child(rich(&t, ty::SM, ink, words).text_left().grow())
+            div().top_row(6.).pt(px(4.)).pair(
+                div().pt(px(2.)).flex_none().child(icon(mark, 12., mark_c)),
+                rich(&t, ty::SM, ink, words).text_left().grow(),
+            )
         };
         col()
             .justify_center()
@@ -148,14 +139,10 @@ impl FoloApp {
             .child_some(c.note.as_deref().filter(|_| !failed), |n| {
                 line("icons/triangle-alert.svg", t.warning_solid, t.text_secondary, n)
             })
-            .into_any_element()
+            .any()
     }
 
-    pub(super) fn instances_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn instances_panel(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let t = theme(cx);
         let provisions = |p: &str| {
             self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|x| x.id == p && x.provisions))
@@ -192,13 +179,13 @@ impl FoloApp {
         let cell = |w: f32, right: bool, el: folo_ui::Div| el.w_fix(w).when(right, |d| d.text_right());
         let cols = || hstack(GAP).px(px(16.)).h(px(36.)).rule_b(&t);
         let head = cols()
-            .child(th(&t, "GPU").grow())
-            .child(cell(128., false, th(&t, "Run")))
-            .child(cell(100., false, th(&t, "Status")))
+            .trio(th(&t, "GPU").grow(), cell(128., false, th(&t, "Run")), cell(100., false, th(&t, "Status")))
             .child_if(show_started, || cell(72., true, th(&t, "Started")))
-            .child(cell(64., true, th(&t, "Cost")))
-            .child(cell(stops_w, true, th(&t, "Stop request")))
-            .child(cell(88., false, div()));
+            .trio(
+                cell(64., true, th(&t, "Cost")),
+                cell(stops_w, true, th(&t, "Stop request")),
+                cell(88., false, div()),
+            );
         let inst_err =
             self.cloud.instances.error().map(|e| format!("Couldn't load the instances: {}", e.message));
         let body = if let Some(msg) = inst_err {
@@ -207,12 +194,12 @@ impl FoloApp {
         } else if let Some(list) = instances {
             if list.is_empty() {
                 div()
-                    .p(px(16.))
+                    .pad(16.)
                     .child(sm(
                         t.text_tertiary,
                         "No instances. FOLO starts one per cloud run and terminates it when the run ends.",
                     ))
-                    .into_any_element()
+                    .any()
             } else {
                 let rows: Vec<AnyElement> = list
                     .iter()
@@ -232,8 +219,8 @@ impl FoloApp {
                             Some((rid, name)) => {
                                 let k = format!("cloud-run-{}", i.id);
                                 let el = div()
-                                    .id(SharedString::from(k.clone()))
-                                    .rounded(px(radius::SM))
+                                    .id(k.clone())
+                                    .rad(radius::SM)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.bg_hover))
                                     .child(sm(quiet, name).ellipsis());
@@ -241,16 +228,16 @@ impl FoloApp {
                                     this.navigate(Route::Run(rid.clone()), w, cx)
                                 })
                             }
-                            None => sm(t.text_tertiary, "—").into_any_element(),
+                            None => sm(t.text_tertiary, "—").any(),
                         };
                         let action = if !live {
-                            div().into_any_element()
+                            div().any()
                         } else {
                             let id = i.id.clone();
                             ui.plain(&format!("cloud-term-{}", i.id), "Terminate", move |this, w, cx| {
                                 this.ask_terminate(id.clone(), w, cx)
                             })
-                            .into_any_element()
+                            .any()
                         };
                         let cost: SharedString = if i.provider == "colab" {
                             "Compute units".into()
@@ -258,29 +245,33 @@ impl FoloApp {
                             i.cost_usd.map_or_else(|| "—".into(), |c| fmt_cost(c).into())
                         };
                         cols()
-                            .id(SharedString::from(format!("cloud-inst-{}", i.id)))
-                            .tooltip(tip0(format!("{line} · {}", i.name)))
-                            .child(sm(ink, line).grow().ellipsis())
-                            .child(cell(128., false, div().child(run_cell)))
-                            .child(cell(
-                                100.,
-                                false,
-                                status_cell(
-                                    &t,
-                                    StatusKind::of_instance(i.status),
-                                    i.status.label(),
-                                    format!("inst-{}", i.id),
+                            .id(format!("cloud-inst-{}", i.id))
+                            .tip(format!("{line} · {}", i.name))
+                            .trio(
+                                sm(ink, line).grow().ellipsis(),
+                                cell(128., false, div().child(run_cell)),
+                                cell(
+                                    100.,
+                                    false,
+                                    status_cell(
+                                        &t,
+                                        StatusKind::of_instance(i.status),
+                                        i.status.label(),
+                                        format!("inst-{}", i.id),
+                                    ),
                                 ),
-                            ))
+                            )
                             .when(show_started, |d| {
                                 let started = crate::api::time::parse(&i.created)
                                     .map_or(String::new(), |c| crate::api::time::ago(c, now));
                                 d.child(cell(72., true, sm_tnum(quiet, started).nw()))
                             })
-                            .child(cell(64., true, sm_tnum(ink, cost)))
-                            .child(cell(stops_w, true, sm_tnum(quiet, deadline(i)).nw()))
-                            .child(cell(88., false, div().flex().justify_end().child(action)))
-                            .into_any_element()
+                            .trio(
+                                cell(64., true, sm_tnum(ink, cost)),
+                                cell(stops_w, true, sm_tnum(quiet, deadline(i)).nw()),
+                                cell(88., false, div().flex().justify_end().child(action)),
+                            )
+                            .any()
                     })
                     .collect();
                 let stuck: Vec<AnyElement> = list
@@ -293,18 +284,17 @@ impl FoloApp {
                         div()
                             .m(px(12.))
                             .mb(px(4.))
-                            .p(px(10.)).top_row(8.)
-                            .rounded(px(radius::MD))
+                            .pad(10.).top_row(8.)
+                            .rad(radius::MD)
                             .bg(t.warning_muted)
-                            .child(icon("icons/triangle-alert.svg", 14., t.warning_solid))
-                            .child(rich(&t, ty::SM, t.text_primary, &format!("FOLO could not confirm that `{}` is terminated: {err_txt}. It keeps trying. Check the provider's console; the instance may still be billed.{reference}", i.name)).text_left().grow())
-                            .into_any_element()
+                            .pair(icon("icons/triangle-alert.svg", 14., t.warning_solid), rich(&t, ty::SM, t.text_primary, &format!("FOLO could not confirm that `{}` is terminated: {err_txt}. It keeps trying. Check the provider's console; the instance may still be billed.{reference}", i.name)).text_left().grow())
+                            .any()
                     })
                     .collect();
-                col().children(stuck).child(head).children(rows).into_any_element()
+                col().children(stuck).child(head).children(rows).any()
             }
         } else {
-            loading_rows(&t, "cloud-inst-sk", 2).into_any_element()
+            loading_rows(&t, "cloud-inst-sk", 2).any()
         };
         Some(
             panel_col(&t)
@@ -314,7 +304,7 @@ impl FoloApp {
                     }),
                     body,
                 )
-                .into_any_element(),
+                .any(),
         )
     }
 }

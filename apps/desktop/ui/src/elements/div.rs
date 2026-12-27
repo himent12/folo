@@ -47,9 +47,7 @@ impl_simple_element!(
         let mut child_layout_ids = SmallVec::new();
         let children = &mut this.children;
         let layout_id = this.interactivity.request_layout_ref(gid, None, window, cx, |style, window, cx| {
-            window.with_text_style_ref(style.text_style(), |window| {
-                child_layout_ids.extend(children.iter_mut().map(|c| c.request_layout(window, cx)));
-            });
+            window.with_text_style_ref(style.text_style(), |window| child_layout_ids.extend(children.iter_mut().map(|c| c.request_layout(window, cx))));
             window.request_layout_ref(style, child_layout_ids.iter().copied())
         });
         (layout_id, DivFrameState { child_layout_ids })
@@ -108,52 +106,15 @@ impl<E: ParentElement> ParentElement for Stateful<E> {
     }
 }
 
+#[rustfmt::skip]
 impl<E: Element> Element for Stateful<E> {
     type RequestLayoutState = E::RequestLayoutState;
     type PrepaintState = E::PrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        self.element.id()
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        self.element.source_location()
-    }
-
-    fn request_layout(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        self.element.request_layout(id, inspector_id, window, cx)
-    }
-
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        self.element.prepaint(id, inspector_id, bounds, request_layout, window, cx)
-    }
-
-    fn paint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.element.paint(id, inspector_id, bounds, request_layout, prepaint, window, cx)
-    }
+    fn id(&self) -> Option<ElementId> { self.element.id() }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { self.element.source_location() }
+    fn request_layout(&mut self, id: Option<&GlobalElementId>, i: Option<&InspectorElementId>, w: &mut Window, cx: &mut App) -> (LayoutId, Self::RequestLayoutState) { self.element.request_layout(id, i, w, cx) }
+    fn prepaint(&mut self, id: Option<&GlobalElementId>, i: Option<&InspectorElementId>, b: Bounds<Pixels>, r: &mut Self::RequestLayoutState, w: &mut Window, cx: &mut App) -> Self::PrepaintState { self.element.prepaint(id, i, b, r, w, cx) }
+    fn paint(&mut self, id: Option<&GlobalElementId>, i: Option<&InspectorElementId>, b: Bounds<Pixels>, r: &mut Self::RequestLayoutState, p: &mut Self::PrepaintState, w: &mut Window, cx: &mut App) { self.element.paint(id, i, b, r, p, w, cx) }
 }
 
 impl<E: Element> IntoElement for Stateful<E> {

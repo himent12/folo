@@ -111,7 +111,7 @@ fn world_episode_paging_selects_detail_and_includes_the_last_transition() {
     );
     // A persistent failure on the second page must not trap a one-dataset workspace.
     let fail_page = |t: &mut crate::app::FoloApp| {
-        t.world.inspector.page = Load::Failed(ApiError::new("internal", "Page unavailable"));
+        t.world.inspector.page = Load::Failed(ApiError::new("internal", "Page unavailable"))
     };
     h.mutate_settle(fail_page);
     h.assert_mounted(&["world-ep-page-prev", "world-ep-retry"]);

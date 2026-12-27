@@ -1,27 +1,17 @@
 //! World Datasets tab: dataset table, inline Generate Synthetic form, delete action, and episode
 //! inspector for the selected dataset.
 
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
-
 use super::action_space_summary;
-use crate::app::FoloApp;
-use crate::controls::Btn;
+use crate::screens::kit::prelude::*;
 use crate::screens::overview::kit::*;
 use crate::screens::th;
-use crate::store::Load;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
-use crate::ui::*;
 use crate::world::{WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS};
 
 impl FoloApp {
-    pub(super) fn world_datasets_tab(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn world_datasets_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let header_btn = self
-            .kit(window, cx)
+            .kit(w, cx)
             .opt_pri(
                 "world-ds-synth-open",
                 "Generate Synthetic",
@@ -29,31 +19,27 @@ impl FoloApp {
                 self.world.synth_form.is_some().then_some("Synthetic dataset form is already open"),
                 FoloApp::world_open_synth_form,
             )
-            .into_any_element();
+            .any();
 
-        let synth_form = self.world_synth_form_panel(t, window, cx);
+        let synth_form = self.world_synth_form_panel(t, w, cx);
         let hdr = || panel_header(t, "World Datasets").child(header_btn);
         let table_panel = match &self.world.datasets {
             Load::Loading | Load::Idle => titled_loading_panel(t, hdr(), "world-ds-load", 3),
-            Load::Failed(e) => self.error_panel(e, "world-ds-retry", window, cx),
+            Load::Failed(e) => self.error_panel(e, "world-ds-retry", w, cx),
             Load::Ready(list) if list.datasets.is_empty() => panel_col(t)
                 .pair(
                     hdr(),
                     empty_state(t, "icons/database.svg", "No world datasets yet", "Generate a synthetic episode dataset from Arena, Breakout, or Drive to start training."),
                 )
-                .into_any_element(),
+                .any(),
             Load::Ready(list) => {
                 let datasets = list.datasets.clone();
                 let selected_id = self.world.selected_dataset_id.clone();
                 let deleting = self.world.deleting_datasets.clone();
                 let head = dense_table_row(t, space::S_3)
-                    .child(flex_cell(th(t, "Dataset")))
-                    .child(fixed_cell(space::S_16 + space::S_6, th(t, "Env")))
-                    .child(fixed_cell(space::S_16 + space::S_4, th(t, "Res")))
+                    .trio(flex_cell(th(t, "Dataset")), fixed_cell(space::S_16 + space::S_6, th(t, "Env")), fixed_cell(space::S_16 + space::S_4, th(t, "Res")))
                     .child(fixed_cell(space::S_16 * 2., th(t, "Action Space")))
-                    .child(right_cell(space::S_16 + space::S_4, th(t, "Episodes")))
-                    .child(right_cell(space::S_16 + space::S_6, th(t, "Frames")))
-                    .child(right_cell(space::S_16 + space::S_8, th(t, "Action")));
+                    .trio(right_cell(space::S_16 + space::S_4, th(t, "Episodes")), right_cell(space::S_16 + space::S_6, th(t, "Frames")), right_cell(space::S_16 + space::S_8, th(t, "Action")));
 
                 let rows: Vec<AnyElement> = datasets
                     .into_iter()
@@ -62,7 +48,7 @@ impl FoloApp {
                         let is_del = deleting.contains(&ds.id);
                         let (sel_id, del_id) = (ds.id.clone(), ds.id.clone());
                         let env_label = ds.env.clone().unwrap_or_else(|| "custom".into());
-                        let mut ui = self.kit(window, cx);
+                        let mut ui = self.kit(w, cx);
                         let del_btn = ui.opt(
                             &format!("world-ds-del-{}", ds.id),
                             if is_del { "Removing…" } else { "Delete" },
@@ -72,9 +58,7 @@ impl FoloApp {
                             move |this, _, cx| this.world_delete_dataset(del_id.clone(), cx),
                         );
                         let row_el = selectable_row(t, space::S_3, format!("world-ds-row-{}", ds.id), is_sel)
-                            .child(flex_cell(text(ty::BASE, t.text_primary).med().ellipsis().child(ds.name)))
-                            .child(fixed_cell(space::S_16 + space::S_6, badge(t, env_label, Tone::Neutral)))
-                            .child(fixed_cell(
+                            .trio(flex_cell(text(ty::BASE, t.text_primary).med().ellipsis().child(ds.name)), fixed_cell(space::S_16 + space::S_6, badge(t, env_label, Tone::Neutral)), fixed_cell(
                                 space::S_16 + space::S_4,
                                 sm_tnum(t.text_secondary, format!("{}×{}", ds.resolution, ds.resolution)),
                             ))
@@ -82,9 +66,7 @@ impl FoloApp {
                                 space::S_16 * 2.,
                                 sm(t.text_secondary, action_space_summary(&ds.action_space)),
                             ))
-                            .child(tnum_cell(space::S_16 + space::S_4, t.text_primary, int(ds.episodes)))
-                            .child(tnum_cell(space::S_16 + space::S_6, t.text_secondary, int(ds.frames)))
-                            .child(right_cell(space::S_16 + space::S_8, del_btn));
+                            .trio(tnum_cell(space::S_16 + space::S_4, t.text_primary, int(ds.episodes)), tnum_cell(space::S_16 + space::S_6, t.text_secondary, int(ds.frames)), right_cell(space::S_16 + space::S_8, del_btn));
                         ui.bind_any(
                             row_el,
                             &format!("world-ds-row-{}", ds.id),
@@ -103,21 +85,16 @@ impl FoloApp {
         if let Some(id) = self.world.selected_dataset_id.clone() {
             self.ensure_world_episodes(&id, cx);
         }
-        let episodes_panel = self.world_episode_panel(t, window, cx);
+        let episodes_panel = self.world_episode_panel(t, w, cx);
 
-        vstack(space::S_4).children(synth_form).child(table_panel).children(episodes_panel).into_any_element()
+        vstack(space::S_4).children(synth_form).child(table_panel).children(episodes_panel).any()
     }
 
-    fn world_synth_form_panel(
-        &mut self,
-        t: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    fn world_synth_form_panel(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> Option<AnyElement> {
         let f = self.world.synth_form.as_ref()?;
         let name_box =
-            text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
-        let mut ui = self.kit(window, cx);
+            text_box(t, self, f.name.clone(), false, tsize::CONTROL_LG, w, cx).w(px(tsize::SIDEBAR));
+        let mut ui = self.kit(w, cx);
         form_segments!(ui, f, synth_form;
             env_seg: "world-synth-env", env_idx, WORLD_ENV_OPTIONS, super::WORLD_ENV_LABELS;
             ep_seg: "world-synth-ep", episodes_idx, WORLD_EPISODES_OPTIONS, ["8", "16", "32"];
@@ -149,11 +126,13 @@ impl FoloApp {
                         .pad_xy(space::S_4, space::S_3)
                         .child(form_field(t, "Name", name_box))
                         .child(form_field(t, "Environment", env_seg))
-                        .child(form_field(t, "Episodes", ep_seg))
-                        .child(form_field(t, "Steps / Episode", steps_seg))
-                        .child(form_field(t, "Resolution", res_seg)),
+                        .trio(
+                            form_field(t, "Episodes", ep_seg),
+                            form_field(t, "Steps / Episode", steps_seg),
+                            form_field(t, "Resolution", res_seg),
+                        ),
                 )
-                .into_any_element(),
+                .any(),
         )
     }
 }

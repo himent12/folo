@@ -9,12 +9,11 @@ macro_rules! form_segments {
     )+) => {$(
         let $control = {
             const LABELS: [&str; $options.len()] = $labels;
-            $ui.seg($key, &LABELS, $current.$field, |app, index, cx| {
+            $ui.seg($key, &LABELS, $current.$field, |app, index, _| {
                 if let Some(form) = app.world.$form.as_mut() {
                     form.$field = index % LABELS.len();
                 }
-                cx.notify();
-            })
+})
         };
     )+};
 }
@@ -29,15 +28,12 @@ mod runs;
 #[cfg(test)]
 pub(crate) use runs::{is_eval_world_epoch, latest_eval_world_epoch, world_acs_eval_points};
 
-use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div};
-
 use crate::api::*;
 use crate::app::FoloApp;
 use crate::controls::Tab;
+use crate::screens::kit::prelude::*;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
-use crate::theme::{Theme, space, theme};
-use crate::ui::*;
 use crate::world::{WORLD_ENV_OPTIONS, WORLD_SOLVERS, WorldTab};
 
 pub(crate) const WORLD_SOLVER_LABELS: [&str; WORLD_SOLVERS.len()] = ["Euler", "Midpoint", "Heun", "UniPC-2"];
@@ -53,22 +49,22 @@ pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32
 pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> {
     let mut out = Vec::new();
     if memory_channels > 0 {
-        out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).into_any_element());
+        out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).any());
     }
     if latent_space {
-        out.push(badge(t, "Latent VAE", Tone::Accent).into_any_element());
+        out.push(badge(t, "Latent VAE", Tone::Accent).any());
     }
     out
 }
 
-pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> AnyElement {
+pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> El {
     let tone = match cloud.phase {
         CloudPhase::Training => Tone::Accent,
         CloudPhase::Released => Tone::Neutral,
         CloudPhase::Unknown => Tone::Warning,
         _ => Tone::Info,
     };
-    badge(t, format!("Cloud · {}", cloud.phase.label()), tone).into_any_element()
+    badge(t, format!("Cloud · {}", cloud.phase.label()), tone).any()
 }
 
 pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String {
@@ -90,20 +86,28 @@ pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div {
 pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
     let w = space::S_16 * 1.5;
     let head = dense_table_row(t, space::S_3)
-        .child(fixed_cell(w, crate::screens::th(t, "Horizon")))
-        .child(right_cell(w, crate::screens::th(t, "PSNR (dB)")))
-        .child(right_cell(w, crate::screens::th(t, "SSIM")))
-        .child(right_cell(w, crate::screens::th(t, "MSE")))
-        .child(right_cell(w, crate::screens::th(t, "Δ L1")));
+        .pair(
+            fixed_cell(w, crate::screens::th(t, "Horizon")),
+            right_cell(w, crate::screens::th(t, "PSNR (dB)")),
+        )
+        .trio(
+            right_cell(w, crate::screens::th(t, "SSIM")),
+            right_cell(w, crate::screens::th(t, "MSE")),
+            right_cell(w, crate::screens::th(t, "Δ L1")),
+        );
     let rows = rollout
         .iter()
         .map(|h| {
             dense_table_row(t, space::S_3)
-                .child(fixed_cell(w, sm_tnum(t.text_primary, format!("Step +{}", h.horizon))))
-                .child(tnum_cell(w, t.text_primary, fmt_opt_f32(h.psnr, 2)))
-                .child(tnum_cell(w, t.text_secondary, format!("{:.3}", h.ssim)))
-                .child(tnum_cell(w, t.text_secondary, format!("{:.4}", h.mse)))
-                .child(tnum_cell(w, t.text_secondary, format!("{:.4}", h.delta_l1)))
+                .pair(
+                    fixed_cell(w, sm_tnum(t.text_primary, format!("Step +{}", h.horizon))),
+                    tnum_cell(w, t.text_primary, fmt_opt_f32(h.psnr, 2)),
+                )
+                .trio(
+                    tnum_cell(w, t.text_secondary, format!("{:.3}", h.ssim)),
+                    tnum_cell(w, t.text_secondary, format!("{:.4}", h.mse)),
+                    tnum_cell(w, t.text_secondary, format!("{:.4}", h.delta_l1)),
+                )
         })
         .collect();
     (head, rows)
@@ -111,7 +115,7 @@ pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (
 
 impl FoloApp {
     /// Open the next useful setup form without discarding a draft from another tab.
-    fn world_setup_action(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn world_setup_action(&self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let ready = self.world.datasets.ready().map(|list| !list.datasets.is_empty());
         let (label, key) = match ready {
             Some(true) => ("New world run", "world-first-train"),
@@ -132,10 +136,10 @@ impl FoloApp {
                     }
                 }
             })
-            .into_any_element()
+            .any()
     }
 
-    fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) {
             "Train on an episode dataset, then open the model here to try different actions."
         } else {
@@ -151,7 +155,7 @@ impl FoloApp {
     }
 
     /// Root World Models screen (`Route::World`).
-    pub fn world_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn world_screen(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_world(cx);
 
@@ -207,7 +211,7 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         self.unsupported_frame(
             t,
             "World Models",

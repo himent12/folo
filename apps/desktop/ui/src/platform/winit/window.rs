@@ -7,17 +7,13 @@ use crate::platform::framebuffer::{clip_damage_rect, copy_damage_rect};
 use crate::platform::services::{
     ClickTracker, WindowCallbacks, impl_callback_setters, trace_first_present, with_slot,
 };
-use crate::{
-    Bounds, Capslock, CursorStyle, DevicePixels, DispatchEventResult, Framebuffer, Modifiers, MouseButton,
-    Pixels, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, RequestFrameOptions,
-    Size, WindowAppearance, WindowBounds, WindowKind, WindowParams, point, px, size,
-};
+use crate::*;
+use ::winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use ::winit::window::{Fullscreen, Theme, Window, WindowAttributes, WindowButtons, WindowLevel};
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
-use winit::window::{Fullscreen, Theme, Window, WindowAttributes, WindowButtons, WindowLevel};
 
 #[derive(Default)]
 pub(crate) struct WindowState {
@@ -93,26 +89,26 @@ pub(crate) fn window_attributes(
     }
     #[cfg(target_os = "macos")]
     if titlebar.is_some_and(|t| t.appears_transparent) {
-        use winit::platform::macos::WindowAttributesExtMacOS;
+        use ::winit::platform::macos::WindowAttributesExtMacOS;
         attrs =
             attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(app_id) = &params.app_id {
-        use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+        use ::winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
         attrs = WindowAttributesExtX11::with_name(attrs, app_id, app_id);
         attrs = WindowAttributesExtWayland::with_name(attrs, app_id, app_id);
     }
     #[cfg(windows)]
     if offscreen_origin.is_some() {
-        use winit::platform::windows::WindowAttributesExtWindows;
+        use ::winit::platform::windows::WindowAttributesExtWindows;
         attrs = attrs.with_skip_taskbar(true);
     }
     attrs
 }
 
 pub(crate) fn offscreen_origin(
-    monitors: impl Iterator<Item = winit::monitor::MonitorHandle>,
+    monitors: impl Iterator<Item = ::winit::monitor::MonitorHandle>,
 ) -> PhysicalPosition<i32> {
     let (mut x, mut y) = (0i32, 0i32);
     for monitor in monitors {

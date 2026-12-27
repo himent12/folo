@@ -4,15 +4,10 @@ use crate::screens::kit::prelude::*;
 
 use super::{col, dot, panel_col, row};
 use crate::api::ThroughputSource;
-use crate::app::FoloApp;
-use crate::controls::Btn;
 use crate::screens::th;
-use crate::store::Load;
-use crate::theme::theme;
-use crate::ui::*;
 
 impl FoloApp {
-    pub(super) fn throughput_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn throughput_panel(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         if self.throughput.needs_fetch() {
             self.load_throughput(cx);
@@ -42,15 +37,19 @@ impl FoloApp {
         let cell = |w: f32, right: bool, el: folo_ui::Div| el.w_fix(w).nw().when(right, |d| d.text_right());
         let row_box = || hstack(16.).h(px(36.)).px(px(16.)).rule_b(&t);
         let head = row_box()
-            .child(cell(64., false, th(&t, "Device")))
-            .child(cell(96., false, th(&t, "Architecture")))
-            .child(cell(72., false, th(&t, "Image size")))
+            .trio(
+                cell(64., false, th(&t, "Device")),
+                cell(96., false, th(&t, "Architecture")),
+                cell(72., false, th(&t, "Image size")),
+            )
             .child_if(!infer, || cell(40., true, th(&t, "Batch")))
             .child(cell(80., false, th(&t, "Precision")))
             .child_if(infer, || cell(72., true, th(&t, "Latency")))
-            .child(cell(72., true, th(&t, "img/s")))
-            .child(th(&t, "Source").grow())
-            .child(cell(72., true, th(&t, "Updated")));
+            .trio(
+                cell(72., true, th(&t, "img/s")),
+                th(&t, "Source").grow(),
+                cell(72., true, th(&t, "Updated")),
+            );
         let source = |measured: bool, samples: u64, probes: u64, on: &str, device: &str| {
             if !measured {
                 return "Reference · not measured here".to_string();
@@ -91,23 +90,25 @@ impl FoloApp {
                 .and_then(crate::api::time::parse)
                 .map_or_else(|| "–".into(), |u| crate::api::time::ago(u, now).into());
             row_box()
-                .id(SharedString::from(key))
-                .tooltip(tip0(note.map_or_else(|| src.clone(), |n| format!("{src} · {n}"))))
-                .child(cell(64., false, sm(t.text_secondary, dev)))
-                .child(cell(96., false, sm(ink, arch)))
-                .child(cell(72., false, sm_tnum(t.text_secondary, format!("{imgsz} px"))))
+                .id(key)
+                .tip(note.map_or_else(|| src.clone(), |n| format!("{src} · {n}")))
+                .trio(
+                    cell(64., false, sm(t.text_secondary, dev)),
+                    cell(96., false, sm(ink, arch)),
+                    cell(72., false, sm_tnum(t.text_secondary, format!("{imgsz} px"))),
+                )
                 .child_some(batch, |b| cell(40., true, sm_tnum(t.text_secondary, b.to_string())))
                 .child(cell(80., false, sm(t.text_secondary, prec)))
                 .child_some(lat, |l| cell(72., true, sm_tnum(ink, format!("{l:.1} ms"))))
-                .child(cell(72., true, sm_tnum(ink, int(rate.round() as u64))))
-                .child(
-                    hstack(6.)
-                        .grow()
-                        .child(dot(if measured { t.success_solid } else { t.text_disabled }))
-                        .child(sm(if measured { t.text_secondary } else { t.text_tertiary }, src).ellipsis()),
+                .trio(
+                    cell(72., true, sm_tnum(ink, int(rate.round() as u64))),
+                    hstack(6.).grow().pair(
+                        dot(if measured { t.success_solid } else { t.text_disabled }),
+                        sm(if measured { t.text_secondary } else { t.text_tertiary }, src).ellipsis(),
+                    ),
+                    cell(72., true, sm_tnum(t.text_tertiary, upd)),
                 )
-                .child(cell(72., true, sm_tnum(t.text_tertiary, upd)))
-                .into_any_element()
+                .any()
         };
         let rows: Vec<AnyElement> = match &table {
             None => Vec::new(),
@@ -191,7 +192,7 @@ impl FoloApp {
             ui.failed_row(&t, msg, "tp-retry", |this, _, cx| this.load_throughput(cx))
         } else if ready && rows.is_empty() {
             div()
-                .p(px(16.))
+                .pad(16.)
                 .child(sm(
                     t.text_tertiary,
                     if can_measure {
@@ -200,14 +201,14 @@ impl FoloApp {
                         "Nothing measured on this server yet: train a run. With reference shows FOLO's figures."
                     },
                 ))
-                .into_any_element()
+                .any()
         } else if ready {
-            col().child(head).children(rows).into_any_element()
+            col().child(head).children(rows).any()
         } else {
             vstack(8.)
-                .p(px(16.))
+                .pad(16.)
                 .children((0..3).map(|i| div().h(px(20.)).child(skeleton(&t, format!("tp-sk-{i}")))))
-                .into_any_element()
+                .any()
         };
         let actions = hstack(12.)
             .child_some(device_name, |n| sm(t.text_tertiary, short_gpu(&n)))
@@ -218,8 +219,8 @@ impl FoloApp {
             if measured_n == 0 { "No rows".into() } else { plural(measured_n, "row") }
         );
         panel_col(&t)
-            .child(panel_header(&t, "Device throughput").child(actions))
-            .child(
+            .pair(
+                panel_header(&t, "Device throughput").child(actions),
                 hstack(16.)
                     .pad_xy(16., 10.)
                     .justify_between()
@@ -231,15 +232,15 @@ impl FoloApp {
                 hstack(8.).pad_xy(16., 8.).rule_b(&t).pair(dot(dot_c), sm(fg, msg))
             })
             .child(body)
-            .into_any_element()
+            .any()
     }
 
-    pub fn load_throughput(&mut self, cx: &mut Context<Self>) {
+    pub fn load_throughput(&mut self, cx: &mut Cx<'_>) {
         self.throughput = Load::Loading;
         self.fetch(cx, |api| api.throughput(), |this, r, _| this.throughput = r.into());
     }
 
-    fn measure_now(&mut self, cx: &mut Context<Self>) {
+    fn measure_now(&mut self, cx: &mut Cx<'_>) {
         if self.bench_busy {
             return;
         }

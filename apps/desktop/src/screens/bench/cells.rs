@@ -3,9 +3,7 @@
 use crate::screens::kit::prelude::*;
 
 use super::leaderboard::delta_text;
-use super::{Str, grow, id_div};
-use crate::theme::Theme;
-use crate::ui::*;
+use super::{grow, id_div};
 
 /// A name, its status (the table form: glyph and plain word) and its badges on one line `width` px
 /// wide. folo-ui truncates text only against a width it knows, so the name gets one: its own width,
@@ -27,13 +25,9 @@ pub(super) fn name_with_badges(
     let name_w = full_w.min(avail_w);
     let name_text = sm(t.text_primary, name.to_string()).med().w(px(name_w)).ellipsis();
     let name_el: AnyElement = if full_w > avail_w + 0.5 {
-        id_div(format!("{id}-name"))
-            .w(px(name_w))
-            .tooltip(tip0(name.to_string()))
-            .child(name_text)
-            .into_any_element()
+        id_div(format!("{id}-name")).w(px(name_w)).tip(name.to_string()).child(name_text).any()
     } else {
-        name_text.into_any_element()
+        name_text.any()
     };
     hstack(8.)
         .w(px(width))
@@ -42,19 +36,15 @@ pub(super) fn name_with_badges(
         .children(badges.iter().enumerate().map(|(i, (l, tone, tip))| {
             let b = badge(t, l.to_string(), *tone);
             match tip {
-                Some(tip) => id_div(format!("{id}-badge-{i}"))
-                    .flex_none()
-                    .tooltip(tip0(tip.clone()))
-                    .child(b)
-                    .into_any_element(),
-                None => b.into_any_element(),
+                Some(tip) => id_div(format!("{id}-badge-{i}")).flex_none().tip(tip.clone()).child(b).any(),
+                None => b.any(),
             }
         }))
 }
 
 /// The "partial" badge with its reasons on hover (`partial_why`), as Studio's.
-pub(super) fn partial_badge(t: &Theme, why: String, id: String) -> AnyElement {
-    id_div(id).flex_none().tooltip(tip0(why)).child(badge(t, "partial", Tone::Neutral)).into_any_element()
+pub(super) fn partial_badge(t: &Theme, why: String, id: String) -> El {
+    id_div(id).flex_none().tip(why).child(badge(t, "partial", Tone::Neutral)).any()
 }
 
 pub(super) fn tnum_right(w: f32, color: Hsla, value: impl Str) -> Div {
@@ -74,9 +64,9 @@ pub(super) fn delta_el(t: &Theme, val: f32, base: f32, decimals: usize, higher_i
 
 /// A labelled bar: a 0..=1 value as a filled track with its text on the right.
 pub(super) fn bar_row(t: &Theme, label: impl Str, frac: f32, value: String, color: Hsla) -> Div {
-    hstack(12.)
-        .h(px(28.))
-        .child(sm(t.text_secondary, label).w_fix(140.).ellipsis())
-        .child(grow().child(progress(t, frac, color, 6.)))
-        .child(tnum_right(56., t.text_primary, value))
+    hstack(12.).h(px(28.)).trio(
+        sm(t.text_secondary, label).w_fix(140.).ellipsis(),
+        grow().child(progress(t, frac, color, 6.)),
+        tnum_right(56., t.text_primary, value),
+    )
 }

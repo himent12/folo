@@ -8,12 +8,9 @@ use super::health::{finding_count, health_checks};
 use super::images::file_name;
 use super::{col, path_contains_ci, row};
 use crate::api::{ImageInfo, Label, Split, SplitsExt};
-use crate::app::{DsTab, FoloApp};
+use crate::app::DsTab;
 use crate::controls::Tab;
 use crate::screens::{detail_header, loading_rows, page_header};
-use crate::store::Load;
-use crate::theme::{theme, ty};
-use crate::ui::*;
 
 /// How a dataset's Images grid is ordered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -113,14 +110,13 @@ impl FoloApp {
         label: &'static str,
         e: &crate::api::ApiError,
         window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &mut Cx<'_>,
+    ) -> El {
         let t = theme(cx);
         let (again, target) = (id.to_string(), crate::app::DeleteTarget::Dataset(id.to_string()));
         let mut ui = self.kit(window, cx);
-        let retry = ui.pri("ds-problem-retry", "Retry", "icons/refresh-cw.svg", move |this, _, cx| {
+        let retry = ui.pri("ds-problem-retry", "Retry", "icons/refresh-cw.svg", move |this, _, _| {
             this.ds_recheck.insert(again.clone());
-            cx.notify();
         });
         let remove =
             ui.sec("ds-problem-delete", "Remove from FOLO", "icons/trash-2.svg", move |this, w, cx| {
@@ -139,7 +135,7 @@ impl FoloApp {
             label,
             &format!("{} {hint}", e.message),
             Tone::Warning,
-            Some(row(8.).child(all).child(remove).child(retry).into_any_element()),
+            Some(row(8.).trio(all, remove, retry).any()),
         )
     }
 
@@ -170,7 +166,7 @@ impl FoloApp {
             || self.img_sort(id) != ImageSort::Default
     }
 
-    pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Cx<'_>) {
         self.ds_split = None;
         self.clear_class_for(id);
         self.clear_empty_for(id);
@@ -238,7 +234,7 @@ impl FoloApp {
         self.ready_images(id)?.get(*self.filtered_indices(id).get(n)?)
     }
 
-    pub fn dataset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn dataset(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
         self.ensure_dataset(id, cx);
         let ds = match self.store.dataset.get(id) {
@@ -252,7 +248,7 @@ impl FoloApp {
                         .plain("ds-missing-all", "All datasets", |this, w, cx| {
                             this.navigate(crate::app::Route::Datasets, w, cx)
                         })
-                        .into_any_element();
+                        .any();
                     empty_panel(
                         &t,
                         "icons/circle-alert.svg",
@@ -308,7 +304,7 @@ impl FoloApp {
         let (short, narrow_vp) =
             (window.viewport_size().height < px(700.), window.viewport_size().width < px(1280.));
         let title = hstack(10.).full_min0().pair(
-            div().id("ds-title").min_w_0().flex_shrink().tooltip(tip0(ds.name.clone())).child(
+            div().id("ds-title").min_w_0().flex_shrink().tip(ds.name.clone()).child(
                 text(ty::X2XL, t.text_primary)
                     .max_w(px(if narrow_vp { 300. } else { 560. }))
                     .ellipsis()
@@ -332,7 +328,7 @@ impl FoloApp {
         }
         let disp_path = display_path(&ds.path);
         let meta = hstack(6.).min_w_0().pair(
-            div().id("ds-path").min_w_0().flex_shrink().tooltip(tip0(disp_path.clone())).child(
+            div().id("ds-path").min_w_0().flex_shrink().tip(disp_path.clone()).child(
                 sm(t.text_secondary, disp_path)
                     .mono()
                     .max_w(px(if narrow_vp { 220. } else { 420. }))
@@ -373,10 +369,12 @@ impl FoloApp {
             .px(px(self.gutter()))
             .pt(px(if short { 16. } else { 20. }))
             .pb(px(if self.kb { 48. } else { 16. }))
-            .child(header)
-            .child(hwrap(12.).justify_between().child(tabs).children(quick_pills))
-            .child(col().flex_1().min_h_0().child(content))
-            .into_any_element()
+            .trio(
+                header,
+                hwrap(12.).justify_between().child(tabs).children(quick_pills),
+                col().flex_1().min_h_0().child(content),
+            )
+            .any()
     }
 }
 
