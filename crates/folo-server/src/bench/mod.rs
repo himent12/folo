@@ -38,7 +38,7 @@ use crate::error::{Error, Result};
 pub(super) use crate::label::{invalid, io_error};
 use crate::store::{SseFrame, Store};
 use crate::util::{parse_rfc3339_millis, rfc3339, unix_now};
-use entries::{add_entry, enqueue_model, status_name, stop_entry_in};
+use entries::{add_entry, enqueue_model, stop_entry_in};
 use model::Engine;
 use state::{Slot, bench_not_found, lock};
 

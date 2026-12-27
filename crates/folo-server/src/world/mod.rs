@@ -766,11 +766,7 @@ pub(crate) fn parse_vae_id_opt(raw: Option<&str>) -> Result<Option<String>> {
 }
 
 pub(crate) fn empty_split_eval_err(target_split: Split, has_train: bool) -> Error {
-    let name = match target_split {
-        Split::Train => "train",
-        Split::Val => "val",
-        Split::Test => "test",
-    };
+    let name = target_split.as_str();
     let err = err_invalid_dataset(format!("split '{name}' has no episodes to evaluate"));
     if target_split == Split::Val && has_train {
         err.hint("pass `\"split\": \"train\"` to evaluate on the training split")

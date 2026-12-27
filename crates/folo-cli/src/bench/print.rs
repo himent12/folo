@@ -5,17 +5,6 @@ use folo_mcp::types::{BenchCatalogResult, BenchDetail, BenchEntryState, BenchPla
 
 use crate::output::Out;
 
-fn status_name(s: BenchEntryStatus) -> &'static str {
-    match s {
-        BenchEntryStatus::Queued => "queued",
-        BenchEntryStatus::Running => "running",
-        BenchEntryStatus::Stopping => "stopping",
-        BenchEntryStatus::Done => "done",
-        BenchEntryStatus::Failed => "failed",
-        BenchEntryStatus::Stopped => "stopped",
-    }
-}
-
 fn plan(rows: &[BenchPlanRow]) -> String {
     if rows.is_empty() {
         return "the unchanged images only".into();
@@ -89,7 +78,7 @@ pub(super) fn detail(b: &BenchDetail, out: Out) {
         let stale = if e.stale { " (another version of the benchmark)" } else { "" };
         let coverage =
             if e.images < b.images { format!(" [{}/{} images]", e.images, b.images) } else { String::new() };
-        let st = status_name(e.status);
+        let st = e.status.as_str();
         out.human(format!(
             "{:<4} {:<14} {st:<9} {score:>6} {map:>8}  {ci:<15} {} ({}){coverage}{stale}",
             i + 1,
@@ -109,11 +98,11 @@ pub(super) fn progress(e: &BenchEntry) -> String {
         (Some(c), Some(s)) => format!(" ({c} {s})"),
         _ => String::new(),
     };
-    format!("{} {}/{} images{pass}", status_name(e.status), p.done, p.total)
+    format!("{} {}/{} images{pass}", e.status.as_str(), p.done, p.total)
 }
 
 pub(super) fn state(s: &BenchEntryState, out: Out) {
-    let st = status_name(s.status);
+    let st = s.status.as_str();
     out.human(format!(
         "entry {} '{}' of {}: {st} {}/{}",
         s.entry_id, s.name, s.benchmark_id, s.done, s.total

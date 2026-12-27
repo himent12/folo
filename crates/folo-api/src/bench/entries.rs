@@ -81,9 +81,9 @@ api_enums! {
     #[serde(rename_all = "lowercase")]
     [Hash]
     BenchEntryStatus {
-        Queued => "Waiting for the entries ahead of it.", Running => "Running the benchmark.",
-        Stopping => "A stop was requested.", Done => "Finished and scored.",
-        Failed => "Ended on an error; `error` says why.", Stopped => "Stopped on request; nothing was scored.",
+        Queued = "queued" => "Waiting for the entries ahead of it.", Running = "running" => "Running the benchmark.",
+        Stopping = "stopping" => "A stop was requested.", Done = "done" => "Finished and scored.",
+        Failed = "failed" => "Ended on an error; `error` says why.", Stopped = "stopped" => "Stopped on request; nothing was scored.",
     }
 }
 

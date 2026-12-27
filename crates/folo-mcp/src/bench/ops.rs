@@ -422,21 +422,9 @@ fn check_interrupt(stop: &AtomicBool) -> Result<(), Error> {
     ))
 }
 
-/// Return the stable lower-case name of a benchmark entry state.
-pub(super) fn status_word(status: BenchEntryStatus) -> &'static str {
-    match status {
-        BenchEntryStatus::Queued => "queued",
-        BenchEntryStatus::Running => "running",
-        BenchEntryStatus::Stopping => "stopping",
-        BenchEntryStatus::Done => "done",
-        BenchEntryStatus::Failed => "failed",
-        BenchEntryStatus::Stopped => "stopped",
-    }
-}
-
 fn left(who: &str, e: &BenchEntry) -> String {
     let state =
-        if e.status == BenchEntryStatus::Running { "open or being scored" } else { status_word(e.status) };
+        if e.status == BenchEntryStatus::Running { "open or being scored" } else { e.status.as_str() };
     format!("{who} was left: it is {state}; {ENTRY_COMMANDS}")
 }
 

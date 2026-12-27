@@ -298,10 +298,7 @@ impl DiagState {
             dfl_margin: self.dfl_margin,
             iou_head: mcfg.iou_head,
             o2o_head: model.detect_head.o2o_cls.is_some(),
-            active_head: match self.active_mode {
-                HeadMode::O2o => "o2o".to_string(),
-                HeadMode::O2m => "o2m".to_string(),
-            },
+            active_head: self.active_mode.as_str().to_string(),
             iou_alpha: self.iou_alpha,
             nms_conf: self.nms.conf,
             nms_iou: self.nms.iou,

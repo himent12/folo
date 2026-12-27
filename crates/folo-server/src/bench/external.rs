@@ -16,7 +16,7 @@ use super::entries::{check_entry_id_free, new_entry};
 use super::model::{self, write_closed};
 use super::results;
 use super::state::{BenchFile, Slot, lock};
-use super::{add_entry, invalid, status_name};
+use super::{add_entry, invalid};
 use crate::error::{Error, Result};
 use crate::util::{rfc3339, unix_now};
 
@@ -476,7 +476,7 @@ pub(super) fn expire(slot: &Slot, timeout: Duration, now: Instant) {
 pub(super) fn not_open(id: &str, entry: &BenchEntry) -> Error {
     let what = match (&entry.contestant, entry.status) {
         (BenchContestant::External, BenchEntryStatus::Running) => "being finished".into(),
-        (BenchContestant::External, s) => format!("an external entry that is {}", status_name(s)),
+        (BenchContestant::External, s) => format!("an external entry that is {}", s.as_str()),
         (BenchContestant::Model { .. }, _) => "a model entry".into(),
         (BenchContestant::Agent { .. }, _) => "an agent entry".into(),
     };

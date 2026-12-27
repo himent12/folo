@@ -8,7 +8,10 @@ use crate::{BBox, QueueEvent, RunCloud, RunStatus, ScoredBox};
 api_enums! {
     /// Log level.
     #[serde(rename_all = "lowercase")]
-    LogLevel { Debug => "Debug.", Info => "Info.", Warn => "Warning.", Error => "Error." }
+    LogLevel {
+        Debug = "debug" => "Debug.", Info = "info" => "Info.",
+        Warn = "warn" => "Warning.", Error = "error" => "Error.",
+    }
 }
 
 api_structs! {

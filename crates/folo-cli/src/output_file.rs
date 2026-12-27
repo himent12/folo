@@ -256,10 +256,7 @@ pub(crate) fn read_inspect_summary(
         .clone();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let params = crate::world::count_model_params(&file, skip_buffer);
-    let kind = match cm.kind {
-        folo_nn::io::FileKind::Weights => "weights",
-        folo_nn::io::FileKind::Checkpoint => "checkpoint",
-    };
+    let kind = cm.kind.as_str();
     let precision = cm.dtype.as_str().to_ascii_lowercase();
     let has_ema = file.has_ema();
     Ok(InspectSummary { kind, precision, has_ema, bytes, params, cm })

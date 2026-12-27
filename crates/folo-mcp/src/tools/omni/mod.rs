@@ -14,7 +14,7 @@ use folo_data::world::ActionSpace;
 use folo_nn::io::safetensors::Container;
 use folo_nn::io::{FileKind, FileMetadata, FloatDType, Namespace};
 use folo_omni::{OMNI_TASK, OmniModelConfig, OmniWeightsMeta, omni_task_kind, validate_omni_header_tensors};
-use folo_world::{OdeSolver, WorldActionConfig};
+use folo_world::WorldActionConfig;
 use http::StatusCode;
 
 use super::dispatch::run_blocking;
@@ -257,15 +257,6 @@ pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniH
     })
 }
 
-fn solver_name(solver: OdeSolver) -> &'static str {
-    match solver {
-        OdeSolver::Euler => "euler",
-        OdeSolver::Midpoint => "midpoint",
-        OdeSolver::Heun => "heun",
-        OdeSolver::UniPc2 => "unipc2",
-    }
-}
-
 /// Report the discrete choices or continuous dimensions of an Omni action space.
 pub(super) fn summarize_action_space(space: &ActionSpace) -> OmniActionSummary {
     match space {
@@ -376,10 +367,7 @@ fn build_inspect_result(policy: &PathPolicy, path: &Path) -> Result<InspectOmniM
     let [op_w, op_h] = m.operating_size();
     let (capabilities, readiness_warnings) =
         build_readiness_diagnostics(m, &info.meta, info.has_ema, info.vae_fingerprint.as_deref());
-    let file_kind = match info.file_kind {
-        FileKind::Weights => "weights",
-        FileKind::Checkpoint => "checkpoint",
-    };
+    let file_kind = info.file_kind.as_str();
     Ok(crate::map_fields!(info => InspectOmniModelResult {
         tensor_count, model_tensor_count, approx_weight_bytes, estimated_weights_bytes,
         estimated_context_bytes, file_bytes, vae_fingerprint;
@@ -402,7 +390,7 @@ fn build_inspect_result(policy: &PathPolicy, path: &Path) -> Result<InspectOmniM
         has_iou_head: m.iou_head,
         has_o2o: m.o2o_head,
         action_space: summarize_model_action(&m.action, info.meta.action_space.as_ref()),
-        default_solver: solver_name(info.meta.default_solver).into(),
+        default_solver: info.meta.default_solver.to_api().as_str().into(),
         default_denoise_steps: info.meta.default_denoise_steps as u32,
         format_spec: info.meta.spec,
         capabilities,

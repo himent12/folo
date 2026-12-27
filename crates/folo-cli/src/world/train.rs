@@ -180,13 +180,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         }
         WorldEvent::Log(l) => {
             out.record(&json!({ "event": "log", "level": l.level, "message": l.message }));
-            let lvl = match l.level {
-                folo_api::LogLevel::Debug => "debug",
-                folo_api::LogLevel::Info => "info",
-                folo_api::LogLevel::Warn => "warn",
-                folo_api::LogLevel::Error => "error",
-            };
-            out.human(format!("{lvl}: {}", l.message));
+            out.human(format!("{}: {}", l.level.as_str(), l.message));
         }
         WorldEvent::Status(st) => {
             out.record(&json!({ "event": "status", "status": st.status }));

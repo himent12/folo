@@ -9,6 +9,9 @@ This file is the contract between `folo-server` and its clients. Change it in th
 behaviour, and keep the Rust types in `crates/folo-api` (used by the server, the CLI and FOLO Desktop) and
 `web/src/lib/api/types.ts` in sync.
 
+In Rust, `as_str()` on `BenchEntryStatus`, `BenchConditionGroup`, `LabelJobStatus` and `LogLevel` returns the
+same lowercase name used in JSON. For example, `BenchEntryStatus::Stopping.as_str()` returns `"stopping"`.
+
 ## Conventions
 - Creating endpoints answer `201 Created` with the new object; deletes answer `204 No Content`; everything else `200`.
 - Request bodies are JSON (`Content-Type: application/json`) except multipart uploads (`/api/predict`, and
