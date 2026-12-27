@@ -538,10 +538,10 @@ impl OmniModelConfig {
     /// True if `self` and `other` define identical model weights and architecture (ignoring the
     /// runtime-only `grad_checkpoint` flag).
     pub fn same_architecture(&self, other: &Self) -> bool {
-        let mut a = self.clone();
-        a.grad_checkpoint = other.grad_checkpoint;
-        a.max_context_noise = other.max_context_noise;
-        a == *other && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
+        let (mut a, mut b) = (self.clone(), other.clone());
+        (a.grad_checkpoint, b.grad_checkpoint) = (false, false);
+        (a.max_context_noise, b.max_context_noise) = (0.0, 0.0);
+        a == b && self.max_context_noise.to_bits() == other.max_context_noise.to_bits()
     }
 
     /// Validate every architectural and numeric invariant.

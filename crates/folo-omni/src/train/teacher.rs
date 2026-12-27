@@ -275,7 +275,7 @@ impl FrozenVisionTeacher {
     /// active head mode, fused state, dtype, class order/mapping, and every parameter & buffer
     /// tensor value (used to enforce bit-exact teacher identity on checkpoint resume).
     pub fn fingerprint(&self) -> Result<u64> {
-        let mut h = Fnv1a64::new();
+        let mut h = Fnv1a64::with_prime(0x1000_0000_01b3);
         let mix_u64 = |h: &mut Fnv1a64, v: u64| h.write(&v.to_le_bytes());
         let mix_str = |h: &mut Fnv1a64, s: &str| {
             mix_u64(h, s.len() as u64);

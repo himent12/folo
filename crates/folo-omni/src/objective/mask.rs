@@ -158,6 +158,8 @@ pub fn build_object_weight_map(
                 .par_chunks_mut(plane)
                 .zip(boxes_per_sample.par_iter())
                 .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
+                .collect::<Vec<f64>>()
+                .into_iter()
                 .sum()
         } else {
             weights

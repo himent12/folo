@@ -374,13 +374,13 @@ impl OmniTrainer {
         }
 
         let (total, known_finite, dev) = (tensors.total.clone(), tensors.known_finite, self.cfg.device);
-        self.finalize_microbatch(
-            total,
-            known_finite,
-            loss_scale_factor,
-            || tensors.download_values(Device::Cpu),
-            || tensors.pack_12(dev),
-        )
+        let (cpu_vals, gpu_packed) = if dev.is_cpu() {
+            (Some(tensors.download_values(Device::Cpu)?), None)
+        } else {
+            (None, Some(tensors.pack_12(dev)?))
+        };
+        drop(tensors);
+        self.finalize_microbatch(total, known_finite, loss_scale_factor, cpu_vals, gpu_packed)
     }
 
     fn finalize_microbatch(
@@ -388,18 +388,17 @@ impl OmniTrainer {
         total: Tensor,
         known_finite: bool,
         loss_scale_factor: f32,
-        cpu_vals: impl FnOnce() -> Result<OmniLossValues>,
-        gpu_pack: impl FnOnce() -> Result<Tensor>,
+        cpu_vals: Option<OmniLossValues>,
+        gpu_packed: Option<Tensor>,
     ) -> Result<PendingMicrobatchLoss> {
-        if self.cfg.device.is_cpu() {
-            let vals = cpu_vals()?;
+        if let Some(vals) = cpu_vals {
             let ok = known_finite && vals.is_finite() && total.requires_grad();
             if ok {
                 self.backward_and_accumulate(total, loss_scale_factor)?;
             }
             Ok(PendingMicrobatchLoss::Immediate(vals, ok))
         } else {
-            let packed = gpu_pack()?;
+            let packed = gpu_packed.expect("gpu_packed set for non-CPU microbatch");
             let can_backward = known_finite && total.requires_grad();
             if can_backward {
                 self.backward_and_accumulate(total, loss_scale_factor)?;
@@ -438,22 +437,19 @@ impl OmniTrainer {
             )?
         };
         drop(model_in);
-        let det_ref = det_t.clone();
         let dev = self.cfg.device;
-        self.finalize_microbatch(
-            det_t,
-            det_known_finite,
-            loss_scale_factor,
-            || OmniLossValues::vision_only(&det_ref),
-            || {
-                with_autocast(false, || -> Result<Tensor> {
-                    let d1 = det_ref.detach().reshape([1])?;
-                    let z3 = Tensor::zeros_with([3], DType::F32, dev)?;
-                    let z7 = Tensor::zeros_with([7], DType::F32, dev)?;
-                    Ok(Tensor::cat(&[d1.clone(), z3, d1, z7], 0)?)
-                })
-            },
-        )
+        let (cpu_vals, gpu_packed) = if dev.is_cpu() {
+            (Some(OmniLossValues::vision_only(&det_t)?), None)
+        } else {
+            let packed = with_autocast(false, || -> Result<Tensor> {
+                let d1 = det_t.detach().reshape([1])?;
+                let z3 = Tensor::zeros_with([3], DType::F32, dev)?;
+                let z7 = Tensor::zeros_with([7], DType::F32, dev)?;
+                Ok(Tensor::cat(&[d1.clone(), z3, d1, z7], 0)?)
+            })?;
+            (None, Some(packed))
+        };
+        self.finalize_microbatch(det_t, det_known_finite, loss_scale_factor, cpu_vals, gpu_packed)
     }
 
     fn backward_and_accumulate(&mut self, total: Tensor, loss_scale_factor: f32) -> Result<()> {

@@ -363,7 +363,6 @@ fn nonsquare_latent_omni_256x128_and_128x256_forward_rollout_and_temporal() {
         let cfg = nonsquare_model_cfg(w, h, 3, 2, 4)
             .with_class_names(vec!["a".into(), "b".into(), "c".into()])
             .with_latent(4, 4)
-            .with_iou_head(false)
             .with_o2o_head(false);
         assert_eq!((cfg.operating_size(), cfg.detection_strides()), ([w / 4, h / 4], [32, 64, 128]));
 

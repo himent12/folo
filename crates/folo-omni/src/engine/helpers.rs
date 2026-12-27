@@ -30,6 +30,7 @@ const fn build_u8_lut(scale: f32, bias: f32, last: f32) -> [f32; 256] {
 pub(crate) const U8_TO_NEG_ONE_LUT: [f32; 256] = build_u8_lut(2.0 / 255.0, -1.0, 1.0);
 
 /// Exact `u8 -> [0.0, 1.0]` lookup table for [`folo_world::WorldVae::encode`] and RL frames.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const U8_TO_ZERO_ONE_LUT: [f32; 256] = build_u8_lut(1.0 / 255.0, 0.0, 1.0);
 
 /// Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.
@@ -162,14 +163,22 @@ pub(crate) fn next_engine_id() -> u64 {
     NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(crate) struct Fnv1a64(u64);
+pub(crate) struct Fnv1a64 {
+    state: u64,
+    prime: u64,
+}
 
 impl Fnv1a64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
     pub(crate) const fn new() -> Self {
-        Self(Self::OFFSET)
+        Self { state: Self::OFFSET, prime: Self::PRIME }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn with_prime(prime: u64) -> Self {
+        Self { state: Self::OFFSET, prime }
     }
 
     #[inline]
@@ -182,13 +191,13 @@ impl Fnv1a64 {
 
 impl Hasher for Fnv1a64 {
     fn finish(&self) -> u64 {
-        self.0
+        self.state
     }
 
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(Self::PRIME);
+            self.state ^= u64::from(b);
+            self.state = self.state.wrapping_mul(self.prime);
         }
     }
 }

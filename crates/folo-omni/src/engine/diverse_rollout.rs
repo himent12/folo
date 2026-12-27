@@ -562,12 +562,13 @@ pub fn sample_diverse_futures<M: OmniModel>(
             .then(|| null_action_batch_tensor(&model_cfg.action, k, use_history, dtype, device))
             .transpose()?;
 
-        let mut branch_detections: Vec<Vec<Vec<Detection>>> = vec![Vec::with_capacity(horizon); k];
-        let mut branch_rewards: Option<Vec<Vec<f32>>> = has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
-        let mut branch_done_probs: Option<Vec<Vec<f32>>> =
-            has_rd.then(|| vec![Vec::with_capacity(horizon); k]);
-        let mut branch_frames: Option<Vec<Vec<Image>>> =
-            cfg.decode_frames.then(|| vec![Vec::with_capacity(horizon); k]);
+        fn vecs_with_cap<T>(k: usize, cap: usize) -> Vec<Vec<T>> {
+            (0..k).map(|_| Vec::with_capacity(cap)).collect()
+        }
+        let mut branch_detections: Vec<Vec<Vec<Detection>>> = vecs_with_cap(k, horizon);
+        let mut branch_rewards: Option<Vec<Vec<f32>>> = has_rd.then(|| vecs_with_cap(k, horizon));
+        let mut branch_done_probs: Option<Vec<Vec<f32>>> = has_rd.then(|| vecs_with_cap(k, horizon));
+        let mut branch_frames: Option<Vec<Vec<Image>>> = cfg.decode_frames.then(|| vecs_with_cap(k, horizon));
 
         let state_dim = c_z * h * w;
         let mut mean_noise_abs_cosine = 0.0f32;

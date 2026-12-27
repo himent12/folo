@@ -537,7 +537,10 @@ impl ActionPriorHead {
         let h = self.norm1.forward(&self.fc1.forward(&feat)?)?.silu()?;
         let h = self.norm2.forward(&self.fc2.forward(&h)?)?.silu()?;
 
-        let out_f32 = |lin: &Linear| with_autocast(false, || match_dtype(&lin.forward(&h)?, DType::F32));
+        let out_f32 = |lin: &Linear| -> Result<Tensor> {
+            let raw = lin.forward(&h)?;
+            with_autocast(false, || match_dtype(&raw, DType::F32))
+        };
         match &self.out {
             ActionPriorOut::Discrete { logits_out } => {
                 Ok(ActionPriorOutput::Discrete { logits: out_f32(logits_out)? })
