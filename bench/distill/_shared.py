@@ -11,7 +11,7 @@ _BENCH = str(Path(__file__).resolve().parents[1])
 if _BENCH not in sys.path:
     sys.path.insert(0, _BENCH)
 
-from _common import IMAGE_EXTS, is_strict_int, read_json, to_finite_float  # noqa: E402
+from _common import IMAGE_EXTS, is_strict_int, read_json, to_finite_float  # noqa: E402,F401
 
 INPUT_FORMATS = ("auto", "coco", "jsonl")
 KNOWN_NON_PREDICTION_EVENTS = frozenset({"done", "error", "profile"})
@@ -19,28 +19,28 @@ _PATH_SPLIT_RE = re.compile(r"[/\\]+")
 
 
 def split_path_parts(raw: str) -> list[str]:
-    """Split a POSIX or Windows path string into non-empty path components."""
+    """Split a POSIX or Windows path string into non-empty components."""
     return [part for part in _PATH_SPLIT_RE.split(raw) if part]
 
 
 def stem_int(name: str) -> int | None:
-    """Parse numeric stems, including Unicode decimal digits in COCO blocklists."""
+    """Parse an all-decimal filename stem as an integer, or return None."""
     stem = Path(name).stem
     return int(stem) if stem.isdecimal() else None
 
 
 def norm_stem(path_or_name: str) -> str:
-    """Lowercase filename stem of `path_or_name`."""
+    """Return the lowercased filename stem."""
     return Path(path_or_name).stem.lower()
 
 
 def has_val2017_component(path_or_name: str | Path) -> bool:
-    """Return True if any POSIX/Windows path component equals `'val2017'` (case-insensitive)."""
+    """Return True if any path component matches `val2017` (case-insensitive)."""
     return any(part.lower() == "val2017" for part in split_path_parts(str(path_or_name)))
 
 
 def extract_basename(file_str: Any, label: str) -> str:
-    """Validate a prediction `file` string and return its final filename component."""
+    """Validate and return the image filename component of `file_str`, raising ValueError if invalid."""
     if not isinstance(file_str, str) or not file_str.strip():
         raise ValueError(f"{label} must be a non-empty string, got {file_str!r}")
     if file_str.endswith(("/", "\\")):
@@ -52,9 +52,7 @@ def extract_basename(file_str: Any, label: str) -> str:
 
 
 def load_forbidden_set(
-    val_annotations: Path | None = None,
-    val_images_dir: Path | None = None,
-    forbidden_ids_path: Path | None = None,
+    val_annotations: Path | None = None, val_images_dir: Path | None = None, forbidden_ids_path: Path | None = None,
 ) -> tuple[set[int], set[str]]:
     """Collect forbidden image IDs and lowercase filename stems from val2017 / blocklists."""
     ids: set[int] = set()
@@ -85,12 +83,9 @@ def load_forbidden_set(
         if text.startswith(("[", "{")):
             raw = json.loads(text)
             for item in (raw.get("images", raw) if isinstance(raw, dict) else raw):
-                if isinstance(item, dict):
-                    add_image(item)
-                elif isinstance(item, int):
-                    ids.add(item)
-                elif s := str(item).strip():
-                    add_name(s)
+                if isinstance(item, dict): add_image(item)
+                elif isinstance(item, int): ids.add(item)
+                elif s := str(item).strip(): add_name(s)
         else:
             for line in text.splitlines():
                 if (s := line.strip()) and not s.startswith("#"):
@@ -99,24 +94,20 @@ def load_forbidden_set(
 
 
 def is_forbidden_coco_id(img_id: int, val_ids: set[int], val_stems: set[str]) -> bool:
-    """Return True if integer COCO `img_id` matches forbidden IDs or zero-padded stems."""
-    return (
-        img_id in val_ids
-        or str(img_id) in val_stems
-        or (img_id >= 0 and f"{img_id:012d}" in val_stems)
-    )
+    """Return True if a COCO integer image ID overlaps the validation blocklist."""
+    return img_id in val_ids or str(img_id) in val_stems or (img_id >= 0 and f"{img_id:012d}" in val_stems)
 
 
 def is_forbidden_jsonl_image(file_str: str, basename: str, val_ids: set[int], val_stems: set[str]) -> bool:
-    """Return True if a JSONL prediction path/basename overlaps forbidden val2017 references."""
+    """Return True if a JSONL prediction path/basename overlaps the validation blocklist or val2017."""
     base_lower = basename.lower()
     stem_lower = PurePosixPath(base_lower).stem
     num_id = int(stem_lower) if (stem_lower.isascii() and stem_lower.isdigit()) else None
-    if stem_lower in val_stems or base_lower in val_stems:
-        return True
-    if num_id is not None and is_forbidden_coco_id(num_id, val_ids, val_stems):
-        return True
-    return has_val2017_component(file_str)
+    return (
+        stem_lower in val_stems or base_lower in val_stems
+        or (num_id is not None and is_forbidden_coco_id(num_id, val_ids, val_stems))
+        or has_val2017_component(file_str)
+    )
 
 
 def detect_input_format(path: Path) -> str:
@@ -134,20 +125,14 @@ def detect_input_format(path: Path) -> str:
                     raise ValueError(f"Unrecognized or malformed prediction file {path}: {exc}") from exc
                 if isinstance(obj, dict):
                     ev = obj.get("event")
-                    if isinstance(ev, str) and (ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS):
+                    if (isinstance(ev, str) and (ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS)) or (
+                        ev is None and {"file", "image", "boxes"} <= obj.keys()
+                    ):
                         return "jsonl"
-                    if ev is None and {"file", "image", "boxes"} <= obj.keys():
-                        return "jsonl"
-            raise ValueError(
-                f"Unrecognized prediction file format in {path}: "
-                f"expected COCO results JSON list or `folo predict --json` JSONL"
-            )
+            raise ValueError(f"Unrecognized prediction file format in {path}: expected COCO results JSON list or `folo predict --json` JSONL")
     if path.suffix.lower() == ".jsonl":
         return "jsonl"
-    raise ValueError(
-        f"Cannot auto-detect format of empty file {path}; "
-        f"pass --input-format explicitly or write '[]' for empty COCO results"
-    )
+    raise ValueError(f"Cannot auto-detect format of empty file {path}; pass --input-format explicitly or write '[]' for empty COCO results")
 
 
 def resolve_input_format(inputs: Sequence[Path], input_format: str = "auto") -> str:
@@ -162,10 +147,7 @@ def resolve_input_format(inputs: Sequence[Path], input_format: str = "auto") -> 
     for path in inputs:
         by_fmt[detect_input_format(path)].append(str(path))
     if len(by_fmt) > 1:
-        raise ValueError(
-            f"Mixed input formats detected across --inputs "
-            f"(coco: {by_fmt['coco']}, jsonl: {by_fmt['jsonl']}); all inputs must use the same format"
-        )
+        raise ValueError(f"Mixed input formats detected across --inputs (coco: {by_fmt['coco']}, jsonl: {by_fmt['jsonl']}); all inputs must use the same format")
     return next(iter(by_fmt))
 
 
@@ -192,7 +174,7 @@ def load_jsonl_predictions(path: Path) -> list[dict[str, Any]]:
 
 
 def require_dict_keys(obj: Any, keys: tuple[str, ...], label: str) -> dict[str, Any]:
-    """Validate `obj` is a dict containing all `keys`."""
+    """Validate `obj` is a dict containing every key in `keys`, raising ValueError otherwise."""
     if not isinstance(obj, dict):
         raise ValueError(f"{label} must be a dict, got {type(obj).__name__}")
     for key in keys:
@@ -202,7 +184,7 @@ def require_dict_keys(obj: Any, keys: tuple[str, ...], label: str) -> dict[str, 
 
 
 def box_number(value: Any, field: str, model: int, index: int, box: int | None = None) -> float:
-    """Validate a box field without building a diagnostic path for each JSON number."""
+    """Convert a detection coordinate/score field to a finite float, raising ValueError on invalid input."""
     if type(value) is float and math.isfinite(value):
         return value
     if type(value) is int:
@@ -212,37 +194,30 @@ def box_number(value: Any, field: str, model: int, index: int, box: int | None =
 
 
 def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) -> None:
-    """Raise a standardized fail-closed val2017 leakage error."""
+    """Raise a standardized ValueError describing detected val2017 leakage."""
     if n_boxes is not None:
-        raise ValueError(
-            f"val2017 leakage detected: {n_images} image(s) ({n_boxes} box(es)) overlap with "
-            f"validation set (e.g. {sample}). Remove them or pass --exclude-val."
-        )
-    raise ValueError(
-        f"val2017 leakage detected: {n_images} unlabeled image(s) overlap with validation set "
-        f"(e.g. {sample}). Remove them or pass --exclude-val."
-    )
+        raise ValueError(f"val2017 leakage detected: {n_images} image(s) ({n_boxes} box(es)) overlap with validation set (e.g. {sample}). Remove them or pass --exclude-val.")
+    raise ValueError(f"val2017 leakage detected: {n_images} unlabeled image(s) overlap with validation set (e.g. {sample}). Remove them or pass --exclude-val.")
 
 
-# Commands use the same defaults and constraints but describe their output paths differently.
 _EXPORT_OPTIONS = {
-    "--format": {"choices": ('yolo', 'coco'), "default": 'yolo'},
+    "--format": {"choices": ("yolo", "coco"), "default": "yolo"},
     "--min-conf": {"type": float, "default": 0.45},
     "--per-class-conf": {"type": Path, "default": None},
     "--class-topk": {"type": int, "default": None},
     "--max-det-per-image": {"type": int, "default": 100},
-    "--soft-scores": {"action": 'store_true'},
+    "--soft-scores": {"action": "store_true"},
     "--train-annotations": {"type": Path, "default": None},
     "--train-images-dir": {"type": Path, "default": None},
     "--val-annotations": {"type": Path, "default": None},
     "--val-images-dir": {"type": Path, "default": None},
-    "--exclude-val": {"action": 'store_true'},
-    "--allow-no-val-guard": {"action": 'store_true'},
-    "--overwrite": {"action": 'store_true'},
-    "--link-mode": {"choices": ('auto', 'hardlink', 'symlink', 'copy', 'none'), "default": 'auto'},
+    "--exclude-val": {"action": "store_true"},
+    "--allow-no-val-guard": {"action": "store_true"},
+    "--overwrite": {"action": "store_true"},
+    "--link-mode": {"choices": ("auto", "hardlink", "symlink", "copy", "none"), "default": "auto"},
 }
 
 
 def export_arg(flag: str, help_text: str) -> tuple[str, dict[str, Any]]:
-    """Pair an export option's shared constraints with command-specific help."""
+    """Build an argparse `(flag, kwargs)` pair from shared pseudo-label export option defaults."""
     return flag, {**_EXPORT_OPTIONS[flag], "help": help_text}

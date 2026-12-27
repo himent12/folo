@@ -17,8 +17,7 @@ KEY, OTHER, LAYOUT = common.RunKey("folo", "folo-n", "bccd", "scratch", 0), comm
 
 
 def toy_spec(classes=("thing",), eval_split="val", sha256="0" * 64, layout_sha256="") -> datasets.Spec:
-    return datasets.Spec("toy", "Toy", "test", "https://example.invalid/toy.zip", sha256, "MIT", "", "",
-                         "yolo_zip", classes, eval_split, layout_sha256)
+    return datasets.Spec("toy", "Toy", "test", "https://example.invalid/toy.zip", sha256, "MIT", "", "", "yolo_zip", classes, eval_split, layout_sha256)
 
 
 def make_toy_src(root: Path, splits=(("train", 2), ("val", 1))) -> None:
@@ -27,12 +26,10 @@ def make_toy_src(root: Path, splits=(("train", 2), ("val", 1))) -> None:
         (root / "images" / split).mkdir(parents=True); (root / "labels" / split).mkdir(parents=True)
         for i in range(n):
             Image.new("RGB", (40, 20), (i * 50, 0, 0)).save(root / "images" / split / f"{i:04d}.jpg")
-            if i == 0:
-                (root / "labels" / split / f"{i:04d}.txt").write_text("0 0.5 0.5 0.5 0.5\n0 0.5 0.5 0.5 0.5\n")
+            if i == 0: (root / "labels" / split / f"{i:04d}.txt").write_text("0 0.5 0.5 0.5 0.5\n0 0.5 0.5 0.5 0.5\n")
 
 
 def make_toy_layout(root: Path, spec: datasets.Spec, train: int = 5, test_box=(0, 0.25, 0.25, 0.5, 0.5)) -> None:
-    """Create a laid-out toy dataset with train/val/test splits, data.yaml, and COCO test GT."""
     from PIL import Image
     for split, names in (("train", [f"{i:03d}.jpg" for i in range(train)]), ("val", ["v00.jpg"]), ("test", ["t00.jpg"])):
         (root / "images" / split).mkdir(parents=True); (root / "labels" / split).mkdir(parents=True)
@@ -47,8 +44,6 @@ def make_toy_layout(root: Path, spec: datasets.Spec, train: int = 5, test_box=(0
 
 
 class FakeServer:
-    """In-memory mock of run_folo.py's run and cloud endpoints with configurable failure injection."""
-
     def __init__(self):
         self.lock, self.runs, self.instances, self.pending = threading.Lock(), [], [], []
         self.posts = self.lose = self.late = self.fail_create_5xx = 0
@@ -60,15 +55,12 @@ class FakeServer:
             rid = f"run_{len(self.runs) + 1}"
             run = {"id": rid, "name": name, "status": status, "config": {}, "epoch": 0, "epochs": 1}
             if cloud:
-                run["cloud"] = {"phase": "training" if status not in run_folo.TERMINAL else "released",
-                                **({"cost_usd": cost} if cost is not None else {})}
+                run["cloud"] = {"phase": "training" if status not in run_folo.TERMINAL else "released", **({"cost_usd": cost} if cost is not None else {})}
                 self.instances.append({"id": f"ci_{rid}", "name": f"pod-{rid}", "run_id": rid, "status": "running"})
-            self.runs.append(run)
-            return run
+            self.runs.append(run); return run
 
     def commit_late(self, cost=None) -> list[dict]:
-        with self.lock:
-            pending, self.pending = self.pending, []
+        with self.lock: pending, self.pending = self.pending, []
         return [self.add_run(b["name"], cost=cost) for b in pending]
 
     def run(self, rid): return next(r for r in self.runs if r["id"] == rid)
@@ -76,21 +68,16 @@ class FakeServer:
 
     def call(self, method, path, body=None, ok=(200, 201, 204), retries=5):
         if method == "POST" and path == "/api/runs":
-            if self.late_commits_on_post:
-                self.commit_late()
-            if self.create_gate is not None:
-                self.create_gate.wait(10)
+            if self.late_commits_on_post: self.commit_late()
+            if self.create_gate is not None: self.create_gate.wait(10)
             time.sleep(self.create_delay_s)
             with self.lock:
                 self.posts += 1
-                if self.fail_create_5xx:
-                    self.fail_create_5xx -= 1; raise ApiError(502, "bad gateway")
-                if self.late:
-                    self.late -= 1; self.pending.append(body); raise TransportError("POST /api/runs: no answer: read timed out")
+                if self.fail_create_5xx: self.fail_create_5xx -= 1; raise ApiError(502, "bad gateway")
+                if self.late: self.late -= 1; self.pending.append(body); raise TransportError("POST /api/runs: no answer: read timed out")
                 lose = self.lose > 0; self.lose -= lose
             run = self.add_run(body["name"])
-            if lose:
-                raise TransportError("POST /api/runs: no answer: read timed out")
+            if lose: raise TransportError("POST /api/runs: no answer: read timed out")
             return dict(run)
         if method == "POST" and path == "/api/datasets":
             return {"id": f"ds_{body['name']}", "classes": ["RBC", "WBC", "Platelets"] if "bccd" in body["name"] else ["signature"]}
@@ -101,30 +88,21 @@ class FakeServer:
                     self.fail_stop[rid] = left - 1 if left > 0 else left
                     raise TransportError(f"POST {path}: no answer: connection refused")
                 run = self.run(rid)
-                if run["status"] in run_folo.TERMINAL:
-                    raise ApiError(409, '{"error":{"code":"run_not_active"}}')
+                if run["status"] in run_folo.TERMINAL: raise ApiError(409, '{"error":{"code":"run_not_active"}}')
                 self.stops.append(rid); run["status"] = "stopped"
-                if "cloud" in run:
-                    run["cloud"]["phase"] = "released"
+                if "cloud" in run: run["cloud"]["phase"] = "released"
                 return dict(run)
         if method == "GET" and path == "/api/runs":
-            if self.list_fails:
-                raise TransportError("GET /api/runs: no answer")
-            with self.lock:
-                return {"runs": [dict(r) for r in reversed(self.runs)]}
+            if self.list_fails: raise TransportError("GET /api/runs: no answer")
+            with self.lock: return {"runs": [dict(r) for r in reversed(self.runs)]}
         if method == "GET" and path.startswith("/api/runs/"):
-            if (rid := path.split("/")[3]) in self.fail_get:
-                raise TransportError(f"GET {path}: no answer")
+            if (rid := path.split("/")[3]) in self.fail_get: raise TransportError(f"GET {path}: no answer")
             return dict(self.run(rid))
-        if method == "GET" and path == "/api/cloud/instances":
-            return {"instances": [dict(i) for i in self.instances]}
+        if method == "GET" and path == "/api/cloud/instances": return {"instances": [dict(i) for i in self.instances]}
         if method == "DELETE" and path.startswith("/api/cloud/instances/"):
-            iid = path.rsplit("/", 1)[1]
-            inst = next(i for i in self.instances if i["id"] == iid)
-            inst["status"] = "terminated"; self.deleted.append(iid)
-            return dict(inst)
-        if method == "GET" and path == "/api/system":
-            return {"data_dir": "D:/fake-data"}
+            inst = next(i for i in self.instances if i["id"] == path.rsplit("/", 1)[1])
+            inst["status"] = "terminated"; self.deleted.append(inst["id"]); return dict(inst)
+        if method == "GET" and path == "/api/system": return {"data_dir": "D:/fake-data"}
         raise AssertionError(f"unexpected {method} {path}")
 
     def get(self, path): return self.call("GET", path)
@@ -142,17 +120,13 @@ def args(work: Path, **over) -> SimpleNamespace:
 
 
 def identity(m: run_folo.Matrix, key=KEY):
-    spec = m.run_spec(key)
-    fp = run_state.fingerprint(spec)
+    spec = m.run_spec(key); fp = run_state.fingerprint(spec)
     return run_state.run_name(key.stem, m.state.owner, fp), fp, spec
 
 
 class Case(TempDirCase):
     prefix = "folo-ft-"
-
-    def setUp(self):
-        super().setUp()
-        self.server = FakeServer()
+    def setUp(self): super().setUp(); self.server = FakeServer()
 
     def matrix(self, work: Path | str = "a", server: FakeServer | None = None, **over) -> run_folo.Matrix:
         m = run_folo.Matrix(args(self.root / work, **over), api=server or self.server)

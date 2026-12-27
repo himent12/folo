@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import argparse, json, os, platform, re, subprocess, sys, threading, time
+import argparse, os, platform, re, subprocess, sys, threading, time
 from pathlib import Path
 
 sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
 
 from _common import cli, isolate_ultralytics, read_json, write_json  # noqa: E402
 from bench_timing import (  # noqa: E402,F401  (percentile, summarize: test_ultralytics_bench.py)
-    cpu_cores_busy, cpu_snapshot, cpu_wait_seconds, percentile, summarize, summarize_training, time_cuda, time_host,
-    wait_for_quiet_cpu,
+    cpu_cores_busy, cpu_snapshot, cpu_wait_seconds, percentile, summarize, summarize_training, time_cuda, time_host, wait_for_quiet_cpu,
 )
 from bench_workloads import IMGSZ, MODELS, TRAIN_MODELS, load_detection_model, make_dataset, predict_e2e, sample_images  # noqa: E402
 
@@ -21,10 +20,10 @@ BUSY_PCT, SECTIONS = 5.0, ("params", "gpu_fwd", "gpu_e2e", "cpu", "train_step", 
 def nvidia_smi(*, single_gpu: bool = False) -> dict:
     q = "name,driver_version,memory.used,memory.total,utilization.gpu,clocks.sm,clocks.max.sm,power.draw,temperature.gpu"
     try:
-        out = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout.strip()
-        if single_gpu and len(out.splitlines()) != 1:
+        lines = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
+        if single_gpu and len(lines) != 1:
             return {"error": "matched prediction requires one physical GPU"}
-        return dict(zip(q.split(","), (v.strip() for v in out.splitlines()[0].split(","))))
+        return dict(zip(q.split(","), (v.strip() for v in lines[0].split(","))))
     except Exception as e:
         return {"error": str(e)}
 
@@ -45,10 +44,8 @@ def foreign_gpu_load(budget_s: float | None = None) -> dict[str, float] | None:
     ours, load = our_pids(), {}
     ps = r"(Get-Counter '\GPU Engine(*)\Utilization Percentage').CounterSamples | Where-Object CookedValue -gt 0.5 | ForEach-Object { $_.InstanceName + ' ' + $_.CookedValue }"
     cmd, timeout = (["powershell", "-NoProfile", "-Command", ps], 30) if sys.platform == "win32" else (["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], 10)
-    if budget_s is not None:
-        timeout = min(timeout, budget_s)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=min(timeout, budget_s) if budget_s is not None else timeout)
     except (OSError, subprocess.SubprocessError):
         return None
     if res.returncode != 0:
@@ -67,8 +64,7 @@ def foreign_gpu_load(budget_s: float | None = None) -> dict[str, float] | None:
 class ContentionWatch(threading.Thread):
     def __init__(self, gap_s: float = 0.5):
         super().__init__(daemon=True)
-        self.gap_s, self.lock, self.samples = gap_s, threading.Lock(), []
-        self.window_start, self.paused = time.perf_counter(), threading.Event()
+        self.gap_s, self.lock, self.samples, self.window_start, self.paused = gap_s, threading.Lock(), [], time.perf_counter(), threading.Event()
 
     def run(self) -> None:
         while True:
@@ -110,12 +106,10 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
                 break
             delay = 5
         else:
-            failures = 0
+            failures, delay = 0, 20
             print(f"[wait] GPU busy: {load} (% engine use); waited {max_wait_s - remaining:.0f} s", flush=True)
-            delay = 20
         time.sleep(min(delay, remaining))
-        remaining = deadline - time.perf_counter()
-        if remaining <= 0:
+        if (remaining := deadline - time.perf_counter()) <= 0:
             break
         load = foreign_gpu_load(remaining)
     if load:
@@ -125,20 +119,17 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
 
 
 def cpu_name() -> str:
-    if sys.platform == "win32":
-        try:
+    try:
+        if sys.platform == "win32":
             if out := subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"],
                                      capture_output=True, text=True, timeout=20).stdout.strip():
                 return out
-        except Exception:
-            pass
-    if sys.platform.startswith("linux"):
-        try:
+        elif sys.platform.startswith("linux"):
             for line in Path("/proc/cpuinfo").read_text().splitlines():
                 if line.partition(":")[0].strip() == "model name":
                     return line.partition(":")[2].strip()
-        except OSError:
-            pass
+    except Exception:
+        pass
     return platform.processor()
 
 
@@ -150,8 +141,7 @@ def environment() -> dict:
         "cudnn": torch.backends.cudnn.version(), "ultralytics": ultralytics.__version__, "numpy": numpy.__version__,
         "opencv": cv2.__version__, "os": platform.platform(), "cpu": cpu_name(), "cpu_logical": os.cpu_count(),
         "cpu_physical": psutil.cpu_count(logical=False), "torch_default_threads": torch.get_num_threads(),
-        "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
-        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"), "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "nvidia_smi": nvidia_smi(), "other_gpu_load_at_start": foreign_gpu_load(),
         "tf32_defaults": {"cudnn.allow_tf32": torch.backends.cudnn.allow_tf32, "cuda.matmul.allow_tf32": torch.backends.cuda.matmul.allow_tf32},
     }
@@ -229,8 +219,7 @@ def section_cpu(weights_dir: Path, data_dir: Path, threads: list[int], quick: bo
         rows.append(r)
         return r
 
-    cpu_iters = {"yolo26n": 50, "yolo26s": 30, "yolo26m": 20}
-    mem_fmt = "channels_last" if torch.backends.mkldnn.is_available() else "contiguous"
+    cpu_iters, mem_fmt = {"yolo26n": 50, "yolo26s": 30, "yolo26m": 20}, "channels_last" if torch.backends.mkldnn.is_available() else "contiguous"
     for nt in threads:
         torch.set_num_threads(nt)
         for name in MODELS:
@@ -255,14 +244,12 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
     from ultralytics.cfg import get_cfg
 
     torch.backends.cudnn.benchmark = False
-    g, rows, batch = torch.Generator().manual_seed(0), [], 16
+    g, rows, batch, per_img = torch.Generator().manual_seed(0), [], 16, 8
     for name in TRAIN_MODELS:
         for amp in (True, False):
             m = YOLO(str(weights_dir / f"{name}.pt")).model.float().cuda().train()
-            for p in m.parameters():
-                p.requires_grad_(True)
-            m.args, per_img = get_cfg(), 8
-            n = batch * per_img
+            for p in m.parameters(): p.requires_grad_(True)
+            m.args, n = get_cfg(), batch * per_img
             bboxes = torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda()
             targets = {
                 "img": torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda(),
@@ -311,21 +298,17 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
         torch.cuda.synchronize()
         epoch_wall[tr.epoch].append(time.perf_counter()); epoch_cpu[tr.epoch].append(cpu_snapshot()); state["batch_size"] = tr.batch_size
         mem.update(max_memory_allocated_mib=round(torch.cuda.max_memory_allocated() / 2**20),
-                   max_memory_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20),
-                   nvidia_smi_memory_used_mib=nvidia_smi().get("memory.used"))
+                   max_memory_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20), nvidia_smi_memory_used_mib=nvidia_smi().get("memory.used"))
 
     for ev, cb in (("on_train_start", on_train_start), ("on_train_epoch_start", on_epoch_start),
                    ("on_train_batch_end", on_batch_end), ("on_train_epoch_end", on_epoch_end)):
         model.add_callback(ev, cb)
     batch, t0 = 16, time.perf_counter()
-    model.train(data=str(data_yaml), imgsz=IMGSZ, epochs=epochs, batch=batch, workers=8, amp=amp, device=0,
-                optimizer="MuSGD", close_mosaic=0, val=False, plots=False, save=False,
-                project=str(work_dir / "runs"), name=f"{weights.stem}-amp{int(amp)}", exist_ok=True, verbose=False, seed=0)
-    total_train_call_s = round(time.perf_counter() - t0, 2)
+    model.train(data=str(data_yaml), imgsz=IMGSZ, epochs=epochs, batch=batch, workers=8, amp=amp, device=0, optimizer="MuSGD", close_mosaic=0,
+                val=False, plots=False, save=False, project=str(work_dir / "runs"), name=f"{weights.stem}-amp{int(amp)}", exist_ok=True, verbose=False, seed=0)
     write_json(out_json, {
-        "model": weights.stem, "amp": amp, "batch": batch, "effective_batch": state.get("batch_size", batch),
-        "imgsz": IMGSZ, "workers": 8, **summarize_training(stamps, counts, epoch_wall, epoch_cpu),
-        "total_train_call_s": total_train_call_s, **mem, **WATCH.tag({}),
+        "model": weights.stem, "amp": amp, "batch": batch, "effective_batch": state.get("batch_size", batch), "imgsz": IMGSZ, "workers": 8,
+        **summarize_training(stamps, counts, epoch_wall, epoch_cpu), "total_train_call_s": round(time.perf_counter() - t0, 2), **mem, **WATCH.tag({}),
     }, indent=2)
 
 
@@ -335,8 +318,7 @@ def section_train(weights_dir: Path, work_dir: Path, data_yaml: Path, epochs: in
         out = work_dir / f"train-{name}-amp{int(amp)}-r{rep_i}.json"
         out.unlink(missing_ok=True)
         cmd = [sys.executable, str(Path(__file__).resolve()), "--_train-one", str(weights_dir / f"{name}.pt"),
-               "--amp", str(int(amp)), "--epochs", str(epochs), "--work-dir", str(work_dir),
-               "--_data-yaml", str(data_yaml), "--_out-json", str(out)]
+               "--amp", str(int(amp)), "--epochs", str(epochs), "--work-dir", str(work_dir), "--_data-yaml", str(data_yaml), "--_out-json", str(out)]
         cpu_load = wait_for_quiet_cpu(min(max_wait_s, 600), below_pct=20.0)
         wait_for_quiet_gpu(max_wait_s)
         print(f"[train] {name} amp={int(amp)} (cpu load before {cpu_load}%) ...", flush=True)
@@ -346,8 +328,7 @@ def section_train(weights_dir: Path, work_dir: Path, data_yaml: Path, epochs: in
         rows.append(r)
         last = r["epochs"][-1]
         print(f"[train] {name} amp={int(amp)} r{rep_i}: median-batch equivalent {r['steady_images_per_s']:.0f} img/s, "
-              f"last epoch {last['images_per_s']:.0f} img/s (median batch {last['median_batch_ms']:.1f} ms), "
-              f"peak reserved {r.get('max_memory_reserved_mib')} MiB", flush=True)
+              f"last epoch {last['images_per_s']:.0f} img/s (median batch {last['median_batch_ms']:.1f} ms), peak reserved {r.get('max_memory_reserved_mib')} MiB", flush=True)
     return rows
 
 
@@ -355,10 +336,10 @@ _CLI_ARGS = (
     ("--weights-dir", {"type": Path, "default": Path(".")}), ("--work-dir", {"type": Path, "default": Path("D:/folo-bench")}),
     ("--out", {"type": Path, "default": Path("bench/baselines/results.json")}), ("--sections", {"default": ",".join(SECTIONS)}),
     ("--cpu-threads", {"default": "", "help": "comma list, default: logical cores, physical cores, 8"}),
-    ("--n-train", {"type": int, "default": 512}), ("--n-val", {"type": int, "default": 64}),
-    ("--epochs", {"type": int, "default": 2}), ("--train-repeats", {"type": int, "default": 2}),
-    ("--train-append", {"action": "store_true"}), ("--quick", {"action": "store_true"}),
-    ("--max-wait", {"type": cpu_wait_seconds, "default": 3600, "help": "zero or at least 0.5 seconds"}), ("--amp", {"type": int, "default": 1, "help": argparse.SUPPRESS}),
+    ("--n-train", {"type": int, "default": 512}), ("--n-val", {"type": int, "default": 64}), ("--epochs", {"type": int, "default": 2}),
+    ("--train-repeats", {"type": int, "default": 2}), ("--train-append", {"action": "store_true"}), ("--quick", {"action": "store_true"}),
+    ("--max-wait", {"type": cpu_wait_seconds, "default": 3600, "help": "zero or at least 0.5 seconds"}),
+    ("--amp", {"type": int, "default": 1, "help": argparse.SUPPRESS}),
     ("--_train-one", {"dest": "train_one", "type": Path, "help": argparse.SUPPRESS}),
     ("--_out-json", {"dest": "out_json", "type": Path, "help": argparse.SUPPRESS}),
     ("--_data-yaml", {"dest": "data_yaml", "type": Path, "help": argparse.SUPPRESS}),
@@ -367,21 +348,18 @@ _CLI_ARGS = (
 
 def main() -> None:
     args = cli(_CLI_ARGS, __doc__, raw=True)
-    work_dir = args.work_dir.resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
-    isolate_ultralytics(work_dir)
+    work_dir = args.work_dir.resolve(); work_dir.mkdir(parents=True, exist_ok=True); isolate_ultralytics(work_dir)
     seed, data_dir = 0, work_dir / f"data-{args.n_train}-{args.n_val}-seed0"
     os.environ["FOLO_BENCH_PIDS"] = ",".join(p for p in (os.environ.get("FOLO_BENCH_PIDS"), str(os.getpid())) if p)
     if args.train_one:
-        train_one(args.train_one, args.data_yaml, work_dir, bool(args.amp), args.epochs, args.out_json)
-        return
+        train_one(args.train_one, args.data_yaml, work_dir, bool(args.amp), args.epochs, args.out_json); return
 
     import psutil, torch
 
     sections, weights_dir = [s.strip() for s in args.sections.split(",") if s.strip()], args.weights_dir.resolve()
     if missing := [f"{m}.pt" for m in dict.fromkeys(MODELS + TRAIN_MODELS) if not (weights_dir / f"{m}.pt").is_file()]:
         raise SystemExit(f"missing weights in {weights_dir}: {', '.join(missing)}")
-    if "train" in sections and args.n_train < 16 * 8:
+    if "train" in sections and args.n_train < 128:
         raise SystemExit("--n-train must give at least 8 batches of 16 per epoch for the steady-state statistics")
     data_yaml = make_dataset(data_dir, args.n_train, args.n_val, seed)
     threads = [int(t) for t in args.cpu_threads.split(",")] if args.cpu_threads else list(dict.fromkeys([os.cpu_count(), psutil.cpu_count(logical=False), 8]))
@@ -419,8 +397,7 @@ def main() -> None:
     }
     WATCH.start()
     for s in sections:
-        if s not in runners:
-            raise SystemExit(f"unknown section {s!r}")
+        if s not in runners: raise SystemExit(f"unknown section {s!r}")
         still_busy = wait_for_quiet_gpu(args.max_wait) if s not in ("params", "cpu") else {}
         t0, before = time.perf_counter(), nvidia_smi()
         results[s] = runners[s]()
@@ -433,8 +410,7 @@ def main() -> None:
         }
         if not (s == "train" and args.train_append and "train" in results["sections_meta"]):
             results["sections_meta"][s] = {"environment": env, "config": config}
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
         write_json(args.out, results, indent=2, trailing_nl=True)
         print(f"== {s} done in {time.perf_counter() - t0:.1f} s -> {args.out}", flush=True)
 

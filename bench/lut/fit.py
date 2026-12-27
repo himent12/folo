@@ -16,9 +16,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 from _common import read_json  # noqa: E402
 import packing  # noqa: E402
 
-MAX_SMEM_K = 12287
-_KERNEL = None
-nbits = packing.nbits
+MAX_SMEM_K, _KERNEL, nbits = 12287, None, packing.nbits
 
 
 def _cupy():
@@ -41,9 +39,8 @@ def load(path: Path, observations: Path):
         raise ValueError("calibration patches came from a different checkpoint")
     start, meta, header = packing.parse_safetensors_header(buf)
     cfg = json.loads(meta["folo.config"])
-    if (meta.get("folo.task", "detect") != "detect" or meta.get("folo.fused") != "true"
-            or meta.get("folo.dtype") != "F16" or meta.get("folo.kind") != "weights"
-            or "folo.packing" in meta or "folo.quant" in meta or meta["folo.imgsz"] != "640"
+    if (meta.get("folo.task", "detect") != "detect" or meta.get("folo.fused") != "true" or meta.get("folo.dtype") != "F16"
+            or meta.get("folo.kind") != "weights" or "folo.packing" in meta or "folo.quant" in meta or meta["folo.imgsz"] != "640"
             or cfg["head"] != "o2m" or cfg["num_classes"] != 80 or meta["folo.arch"] not in packing.ALLOWED_ARCHS):
         raise ValueError("use ordinary fused F16 COCO weights for FOLO or FOLO2 at 640")
     weights, prev = {}, 0
@@ -51,15 +48,11 @@ def load(path: Path, observations: Path):
         if info["dtype"] != "F16" or not key.isascii() or any(not p.isidentifier() and not p.isdecimal() for p in key.split(".")):
             raise ValueError(f"unexpected weight {key!r}")
         a, b = info["data_offsets"]
-        if a != prev or b < a or start + b > len(buf) or (b - a) % 2:
-            raise ValueError(f"invalid offsets for {key}")
-        prev = b
-        arr = np.frombuffer(buf, offset=start + a, dtype="<f2", count=(b - a) // 2).reshape(info["shape"])
-        if not np.isfinite(arr).all():
-            raise ValueError(f"non-finite input {key}")
+        if a != prev or b < a or start + b > len(buf) or (b - a) % 2: raise ValueError(f"invalid offsets for {key}")
+        prev, arr = b, np.frombuffer(buf, offset=start + a, dtype="<f2", count=(b - a) // 2).reshape(info["shape"])
+        if not np.isfinite(arr).all(): raise ValueError(f"non-finite input {key}")
         weights[key] = arr
-    if start + prev != len(buf):
-        raise ValueError("extra or missing data")
+    if start + prev != len(buf): raise ValueError("extra or missing data")
     return meta, weights
 
 
@@ -77,35 +70,21 @@ extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
  for(int k=0;k<width;k++){
     int j=perm[rev?width-1-k:k];
     if(!lane){
-      int code=codes[i+j];
-      float d=0.f;
+      int code=codes[i+j]; float d=0.f;
       if (code<=last) {
-       float c=scale[(i+j)/group];
-       float old=Q[i+j];
-       float tgt=old+sm[j]/H[j*width+j];
+       float c=scale[(i+j)/group], old=Q[i+j], tgt=old+sm[j]/H[j*width+j];
        int a=0,b=last;
-       while(a<b){
-         int m=(a+b)>>1;
-         if(2.f*tgt>c*(book[m]+book[m+1]))a=m+1;
-         else b=m;
-       }
+       while(a<b){ int m=(a+b)>>1; if(2.f*tgt>c*(book[m]+book[m+1]))a=m+1; else b=m; }
        if(code!=a){
          float z=__half2float(__float2half_rn(c*book[a]));
-         if(fabsf(tgt-z)<fabsf(tgt-old)){
-           d=z-old;
-           codes[i+j]=a;Q[i+j]=z;
-         }
+         if(fabsf(tgt-z)<fabsf(tgt-old)){ d=z-old; codes[i+j]=a; Q[i+j]=z; }
        }
       }
       sm[width]=d;
     }
     __syncthreads();
     float delta=sm[width];
-    if(delta!=0.f){
-       for(int t=lane;t<width;t+=blockDim.x){
-         sm[t]-=delta*H[j*width+t];
-       }
-    }
+    if(delta!=0.f){ for(int t=lane;t<width;t+=blockDim.x) sm[t]-=delta*H[j*width+t]; }
     __syncthreads();
  }
 }""", "adjust")
@@ -114,93 +93,63 @@ extern "C" __global__ void adjust(const float *H, float *Q, const float *g,
 
 def hstats(path, n):
     cp = _cupy()
-    if path.stat().st_size % (2 * n):
-        raise ValueError(f"incomplete sample in {path}")
+    if path.stat().st_size % (2 * n): raise ValueError(f"incomplete sample in {path}")
     a = np.fromfile(path, "<f2").reshape(-1, n)
-    if len(a) == 0 or not np.isfinite(a).all():
-        raise ValueError(f"invalid samples in {path}")
-    x = cp.array(a, dtype=cp.float32)
-    mean = x.mean(0)
-    x -= mean
+    if len(a) == 0 or not np.isfinite(a).all(): raise ValueError(f"invalid samples in {path}")
+    x = cp.array(a, dtype=cp.float32); mean = x.mean(0); x -= mean
     return (x.T @ x) / x.shape[0], mean
 
 
 def solve(w, bits, hpath):
     gs, init, frac, tune = 128, 10, 0.008, 6
-    W = w.reshape(len(w), -1).astype("f")
-    M, K = W.shape
+    W = w.reshape(len(w), -1).astype("f"); M, K = W.shape
     if hpath is not None and K > MAX_SMEM_K:
-        print(f"warning: kernel width K={K} exceeds 48 KiB shared gradient buffer (max K={MAX_SMEM_K}); falling back to weight-only LUT1 fit",
-              file=sys.stderr, flush=True)
+        print(f"warning: kernel width K={K} exceeds 48 KiB shared gradient buffer (max K={MAX_SMEM_K}); falling back to weight-only LUT1 fit", file=sys.stderr, flush=True)
         hpath = None
     gs = next(t for t in range(min(gs, K), 0, -1) if K % t == 0)
-    x = W.reshape(-1, gs)
-    spill = bits <= 5 and frac > 0
+    x, spill = W.reshape(-1, gs), bits <= 5 and frac > 0
     L = (1 << bits) - int(spill)
-    sig = np.sqrt((x * x).mean(1, keepdims=True)).clip(min=1e-7)
-    z = x / sig
+    sig = np.sqrt((x * x).mean(1, keepdims=True)).clip(min=1e-7); z = x / sig
     if spill:
-        rare = abs(z) > np.quantile(abs(z), 1.0 - frac)
-        z[rare] = 0.0
+        rare = abs(z) > np.quantile(abs(z), 1.0 - frac); z[rare] = 0.0
         sig = np.sqrt(np.mean(np.where(rare, 0, x * x), 1, keepdims=True)).clip(min=1e-7)
     else:
         rare = np.zeros_like(x, dtype=bool)
     book = (_ndtri((np.arange(L, dtype=np.float32) + 0.5) / L) * (1.50 if L <= 32 else 1.90)).copy()
     for _ in range(init):
-        z = x / sig
-        idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, z)
-        idx[rare] = L
+        z = x / sig; idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, z); idx[rare] = L
         c = np.bincount(idx.ravel(), minlength=L + 1)[:L]
         cent = np.bincount(idx.ravel(), weights=z.ravel(), minlength=L + 1)[:L]
         book = np.where(c > 0, cent / np.maximum(c, 1), book).astype("<f2").astype("f")
         if not np.all(np.diff(book) >= 0.0):
-            book = np.sort(book)
-            idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, z)
-            idx[rare] = L
+            book = np.sort(book); idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, z); idx[rare] = L
         y = np.append(book, np.float32(0.0))[idx]
         sig = ((x * y).sum(1, keepdims=True) / (y * y).sum(1, keepdims=True).clip(min=1e-12)).clip(min=1e-7).astype("<f2").astype("f")
-    if not np.all(np.diff(book) >= 0.0):
-        raise ValueError("nonmonotone codebook")
-    idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, x / sig).astype("i")
-    idx[rare] = L
+    if not np.all(np.diff(book) >= 0.0): raise ValueError("nonmonotone codebook")
+    idx = np.searchsorted((book[:-1] + book[1:]) * 0.5, x / sig).astype("i"); idx[rare] = L
     q = np.where(rare, x, np.append(book, np.float32(0.0))[idx] * sig).astype("<f2").astype("f")
-    e0 = e1 = 0
-    bias = np.zeros(M, "f")
+    e0, e1, bias = 0, 0, np.zeros(M, "f")
     if hpath is not None:
         cp, code = _cupy(), _adjust_kernel()
         W_g, Q, S, indices, B = cp.asarray(W), cp.asarray(q.reshape(M, K)), cp.asarray(sig), cp.asarray(idx), cp.asarray(np.append(book, np.float32(0.0)))
-        H, mu = hstats(hpath, K)
-        diag = cp.diag(H).copy()
-        order = cp.argsort(-diag).astype("i")
-        H.ravel()[:: K + 1] += 0.013 * diag.mean() + 0.0000001
-        levels = K // gs
-
-        def err():
-            diff = W_g - Q
-            return float(((diff @ H) * diff).sum() / ((W_g @ H) * W_g).sum().clip(min=1e-12)) ** 0.5
-
+        H, mu = hstats(hpath, K); diag = cp.diag(H).copy(); order = cp.argsort(-diag).astype("i")
+        H.ravel()[:: K + 1] += 0.013 * diag.mean() + 0.0000001; levels = K // gs
+        err = lambda: float((((W_g - Q) @ H) * (W_g - Q)).sum() / ((W_g @ H) * W_g).sum().clip(min=1e-12)) ** 0.5
         e0 = err()
         if tune:
-            p = cp.arange(levels)[:, None] * gs + cp.arange(gs)[None, :]
-            HH = H[p[:, :, None], p[:, None, :]]
+            p = cp.arange(levels)[:, None] * gs + cp.arange(gs)[None, :]; HH = H[p[:, :, None], p[:, None, :]]
             for it in range(tune):
                 g = (W_g - Q) @ H
                 code((M,), (128,), (H, Q, g, S, B, indices, order, np.int32(K), np.int32(gs), np.int32(L - 1), np.int32(it % 2)), shared_mem=4 * (K + 1))
-                if it + 1 == tune:
-                    break
-                g = (W_g - Q) @ H
-                C = B[indices].reshape(M, levels, gs).transpose(1, 0, 2).copy()
-                HC = (C @ HH).transpose(1, 0, 2).reshape(-1, gs)
-                y = C.transpose(1, 0, 2).reshape(-1, gs)
-                diff = (g.reshape(-1, gs) * y).sum(1, keepdims=True) / (HC * y).sum(1, keepdims=True).clip(min=1e-12)
-                S2 = (S + diff * 0.8).clip(min=1e-7).astype("e").astype("f")
+                if it + 1 == tune: break
+                g = (W_g - Q) @ H; C = B[indices].reshape(M, levels, gs).transpose(1, 0, 2).copy()
+                HC, y = (C @ HH).transpose(1, 0, 2).reshape(-1, gs), C.transpose(1, 0, 2).reshape(-1, gs)
+                S2 = (S + (g.reshape(-1, gs) * y).sum(1, keepdims=True) / (HC * y).sum(1, keepdims=True).clip(min=1e-12) * 0.8).clip(min=1e-7).astype("e").astype("f")
                 Q2 = cp.where(indices == L, W_g.reshape(-1, gs), y * S2).reshape(M, K).astype("e").astype("f")
-                D = Q2 - Q
-                select = (D * (D @ H - 2 * g)).sum(1) < 0
+                D = Q2 - Q; select = (D * (D @ H - 2 * g)).sum(1) < 0
                 Q = cp.where(select[:, None], Q2, Q)
                 S = cp.where(select[:, None, None], S2.reshape(M, levels, 1), S.reshape(M, levels, 1)).reshape(-1, 1)
-        e1 = err()
-        bias = cp.asnumpy((W_g - Q) @ mu)
+        e1, bias = err(), cp.asnumpy((W_g - Q) @ mu)
         out, ss, ii = cp.asnumpy(Q).reshape(w.shape).astype("<f2"), cp.asnumpy(S).ravel().astype("<f2"), cp.asnumpy(indices).reshape(-1)
     else:
         out, ss, ii = q.reshape(w.shape).astype("<f2"), sig.ravel().astype("<f2"), idx.reshape(-1)
@@ -212,10 +161,8 @@ def fit(src, observations, dest, lean=False):
     meta, weights = load(src, observations)
     nano, plan = meta["folo.arch"] == "folo-n", None
     if lean:
-        if meta["folo.arch"] not in ("folo-n", "folo2-s"):
-            raise ValueError("--lean is only defined for compact FOLO-n and FOLO2-s")
-        if nano and not json.loads(meta["folo.config"]).get("compact_box"):
-            raise ValueError("--lean requires the compact box head for FOLO-n")
+        if meta["folo.arch"] not in ("folo-n", "folo2-s"): raise ValueError("--lean is only defined for compact FOLO-n and FOLO2-s")
+        if nano and not json.loads(meta["folo.config"]).get("compact_box"): raise ValueError("--lean requires the compact box head for FOLO-n")
         name = "nano.json" if nano else "lean.json"
         plan = read_json(Path(__file__).with_name(name))
         expected = {k for k, v in weights.items() if v.ndim in (2, 4) and v.size >= 4096 and not packing.is_depthwise(v) and not k.startswith("head.fdr.")}
@@ -223,34 +170,27 @@ def fit(src, observations, dest, lean=False):
             raise ValueError(f"weight layout or bit count disagrees with {name}")
     state = {}
     for k, v in weights.items():
-        if (bits := nbits(k, v, nano, plan)) == 16:
-            continue
-        if not k.endswith(".weight"):
-            raise ValueError(f"unexpected matrix {k}")
+        if (bits := nbits(k, v, nano, plan)) == 16: continue
+        if not k.endswith(".weight"): raise ValueError(f"unexpected matrix {k}")
         cand = observations / (k.removesuffix(".weight").removesuffix(".conv") + ".x")
         path = cand if (v.ndim == 4 or cand.exists()) else None
         q, db, initial, final, desc = solve(v, bits, path)
-        if not np.isfinite(q).all() or not np.isfinite(db).all():
-            raise ValueError(f"non-finite result for {k}")
+        if not np.isfinite(q).all() or not np.isfinite(db).all(): raise ValueError(f"non-finite result for {k}")
         if (bias := k.removesuffix("weight") + "bias") in weights:
             weights[bias][:] = weights[bias].astype("f") + db
-            if not np.isfinite(weights[bias]).all():
-                raise ValueError(f"bias overflow in {k}")
-        v[:] = q; state[k] = desc
+            if not np.isfinite(weights[bias]).all(): raise ValueError(f"bias overflow in {k}")
+        v[:], state[k] = q, desc
         error = f"{initial:.5f} -> {final:.5f}" if (path is not None and (v.size // len(v)) <= MAX_SMEM_K) else "weight-only"
         print(f"{k} {bits} bits {v.size} values {error}", flush=True)
-    if not state:
-        raise ValueError("no matrices to pack")
+    if not state: raise ValueError("no matrices to pack")
     packing.export(meta, weights, state, dest)
     print(dest, dest.stat().st_size, hashlib.sha256(dest.read_bytes()).hexdigest(), f"{time.monotonic() - start:.2f}s")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("weights", "observations", "output"):
-        parser.add_argument(arg, type=Path)
-    parser.add_argument("--lean", action="store_true", help="use the smaller allocation for compact FOLO-n or FOLO2-s")
-    args = parser.parse_args()
-    if args.output.exists():
-        parser.error("choose a new output path")
+    p = argparse.ArgumentParser(description=__doc__)
+    for arg in ("weights", "observations", "output"): p.add_argument(arg, type=Path)
+    p.add_argument("--lean", action="store_true", help="use the smaller allocation for compact FOLO-n or FOLO2-s")
+    args = p.parse_args()
+    if args.output.exists(): p.error("choose a new output path")
     fit(args.weights, args.observations, args.output, args.lean)
