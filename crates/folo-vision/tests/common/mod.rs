@@ -2,7 +2,10 @@
 //! fixtures, and GPU test helpers.
 #![allow(dead_code, unused_imports)]
 
+mod detections;
 pub mod gpu;
+
+pub use detections::Rng;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,45 +36,6 @@ pub use gpu::{
     assert_ckpts_eq, ckpt_tensors, close_slice, close_tensor, det_bits, f32s, gpu_dev, gpu_lock,
     log_messages, on_dev,
 };
-
-/// SplitMix64: small, fast, deterministic.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    pub fn f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.f32()
-    }
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
-    }
-    pub fn bbox(&mut self, size: f32, min_side: f32, max_side: f32) -> Xyxy {
-        let (w, h) = (self.range(min_side, max_side), self.range(min_side, max_side));
-        let (x, y) = (self.range(0.0, size - w), self.range(0.0, size - h));
-        Xyxy::new(x, y, x + w, y + h)
-    }
-    pub fn jitter(&mut self, b: &Xyxy, frac: f32) -> Xyxy {
-        let (w, h) = (b.width(), b.height());
-        Xyxy::new(
-            b.x1 + self.range(-frac, frac) * w,
-            b.y1 + self.range(-frac, frac) * h,
-            b.x2 + self.range(-frac, frac) * w,
-            b.y2 + self.range(-frac, frac) * h,
-        )
-    }
-}
 
 // ---- Tensor, bit-exact, and detection assertions ----
 

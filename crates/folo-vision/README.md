@@ -42,7 +42,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | `src/error.rs` | `Error`: the trainer's, the validator's and the predictor's |
 | `src/test_util.rs` | Shared `#[cfg(test)]` helpers (deterministic synthetic datasets, NaN-safe tensor/detection assertions, model setup helpers) |
 | `tests/` | Four domain integration test binaries (`model/`, `train/`, `detect/`, `gpu/`), listed below; `common/` (shared test helpers), `golden/folo-n-names.txt`, `fixtures/` (`coco/`, `coco_full/`: from `bench/parity/coco_reference.py`; `fusion/`: from `bench/fusion/make_fixture.py`) |
-| `benches/` | Benchmarks, listed below, sharing `benches/common/mod.rs` |
+| `benches/` | Benchmarks share `benches/common/mod.rs` and use the same seeded boxes, labels and detection comparisons as the tests in `tests/common/detections.rs` |
 | `examples/candidate_dump.rs` | Dumps a model's pre-NMS candidates on a COCO split, for `bench/fusion/` |
 | `examples/matched_predict.rs` | Resident CPU or GPU predictor for the [matched detector benchmark](../../bench/baselines/README.md#matched-prediction-latency). Sends the same decoded pixels to the Python predictor. |
 | `examples/lut_calibration.rs` | Samples unlabeled input patches for the [LUT1 fitter](../../bench/lut/README.md) |

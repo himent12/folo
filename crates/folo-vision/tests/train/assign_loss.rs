@@ -49,14 +49,7 @@ fn random_head(rng: &mut Rng, b: usize, nc: usize, a: usize, cls: (f32, f32)) ->
     )
 }
 fn random_targets(rng: &mut Rng, counts: &[usize], nc: usize, size: f32) -> Vec<ImageTargets> {
-    counts
-        .iter()
-        .map(|&g| ImageTargets {
-            boxes: (0..g).map(|_| rng.bbox(size, 0.1 * size, 0.6 * size)).collect(),
-            labels: (0..g).map(|_| rng.below(nc) as u32).collect(),
-            weights: None,
-        })
-        .collect()
+    rng.targets(counts.iter().copied(), nc, size, 0.1 * size, 0.6 * size)
 }
 
 // ---- Assigner rules (docs/MODEL.md §7.3 & §10.3) ----
