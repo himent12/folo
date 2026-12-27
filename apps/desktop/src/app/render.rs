@@ -57,30 +57,6 @@ impl FoloApp {
         (vw - side).min(crate::theme::layout::DESKTOP_CONTENT_MAX) - 2. * self.gutter()
     }
 
-    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match self.route.clone() {
-            Route::Overview => self.overview(window, cx),
-            Route::Datasets => self.datasets(window, cx),
-            Route::Dataset(id) => self.dataset(&id, window, cx),
-            Route::Runs => self.runs(window, cx),
-            Route::Run(id) => self.run_view(&id, window, cx),
-            Route::RunCompare => self.run_compare_view(window, cx),
-            Route::Models => self.models(window, cx),
-            Route::Model(id) => self.model_view(&id, window, cx),
-            Route::ModelCompare => self.model_compare_view(window, cx),
-            Route::Benches => self.benches(window, cx),
-            Route::Bench(id) => self.bench_view(&id, window, cx),
-            Route::BenchEntry(b, e) => self.bench_entry_view(&b, &e, window, cx),
-            Route::BenchCompare(id) => self.bench_compare_view(&id, window, cx),
-            Route::Playground => self.playground(window, cx),
-            Route::LabelJobs => self.label_jobs_screen(window, cx),
-            Route::LabelJob(id) => self.label_job_view(&id, window, cx),
-            Route::World => self.world_screen(window, cx),
-            Route::Rl => self.rl_screen(window, cx),
-            Route::Settings => self.settings(window, cx),
-        }
-    }
-
     pub fn page_frame(
         &self,
         t: &Theme,
