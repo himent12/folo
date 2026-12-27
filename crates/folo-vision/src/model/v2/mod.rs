@@ -437,7 +437,7 @@ impl FoloV2Model {
         Ok(self.forward_features_inner(x, false)?.0)
     }
 
-    fn project_p2(&self, p2: &Tensor) -> Result<Tensor> {
+    fn project_p2(&self, p2: Tensor) -> Result<Tensor> {
         let layer = &self.neck.p2_proj;
         let conv = &layer.conv;
         if self.fused
@@ -448,11 +448,13 @@ impl FoloV2Model {
             && layer.act == folo_nn::Activation::Silu
             && conv.config().params() == folo_core::Conv2dParams::default()
             && let Some(bias) = &conv.bias
-            && let Some(y) = folo_core::cpu::try_project_spd2x_silu(p2, &conv.weight, bias)?
+            && let Some(y) = folo_core::cpu::try_project_spd2x_silu(&p2, &conv.weight, bias)?
         {
             return Ok(y);
         }
-        layer.forward(&space_to_depth_2x2(p2)?)
+        let patches = space_to_depth_2x2(&p2)?;
+        drop(p2);
+        layer.forward(&patches)
     }
 
     fn forward_features_inner(
@@ -471,21 +473,22 @@ impl FoloV2Model {
         let b = &self.backbone;
         let n = &self.neck;
 
-        let y = b.stem.forward(x)?;
-        let y = b.down2.forward(&y)?;
-        let p2 = b.stage2.forward(&y)?;
-        let y = b.down3.forward(&p2)?;
-        let p3 = b.stage3.forward(&y)?;
-        let y = b.down4.forward(&p3)?;
-        let p4 = b.stage4.forward(&y)?;
-        let p4 = match &b.area_attn {
-            Some(a) => a.forward(&p4)?,
-            None => p4,
+        // In inference, let the pool reuse each transient after its last consumer.
+        // Only the feature taps need to stay live through the backbone.
+        let p2 = {
+            let down = b.down2.forward(&b.stem.forward(x)?)?;
+            b.stage2.forward(&down)?
         };
-        let y = b.down5.forward(&p4)?;
-        let y = b.stage5.forward(&y)?;
-        let y = b.sppf.forward(&y)?;
-        let (mut p5, g_scene) = b.hyper.forward_with_scene(&y)?;
+        let p3 = b.stage3.forward(&b.down3.forward(&p2)?)?;
+        let mut p4 = b.stage4.forward(&b.down4.forward(&p3)?)?;
+        if let Some(a) = &b.area_attn {
+            p4 = a.forward(&p4)?;
+        }
+        let (mut p5, g_scene) = {
+            let mut y = b.stage5.forward(&b.down5.forward(&p4)?)?;
+            y = b.sppf.forward(&y)?;
+            b.hyper.forward_with_scene(&y)?
+        };
         for blk in b.aifi.items() {
             p5 = blk.forward(&p5)?;
         }
@@ -505,8 +508,7 @@ impl FoloV2Model {
 
         // Preserve the order of the unfused graph during training.
         let up14 = (!reuse).then(|| td4.upsample_nearest2d(2)).transpose()?;
-        let p2_spd = self.project_p2(&p2)?;
-        drop(p2);
+        let p2_spd = self.project_p2(p2)?;
         let out3_raw = if let Some(up) = up14 {
             n.out3.forward_cat(&[&up, &p3, &p2_spd])?
         } else {
@@ -516,11 +518,9 @@ impl FoloV2Model {
         drop(p2_spd);
 
         // Bottom-up down3/down4 tap raw neck outputs BEFORE head-only FullPAD FiLM modulation.
-        let nd3 = n.down3.forward(&out3_raw)?;
-        let out4_raw = n.out4.forward_cat(&[&nd3, &td4])?;
+        let out4_raw = n.out4.forward_cat(&[&n.down3.forward(&out3_raw)?, &td4])?;
         drop(td4);
-        let nd4 = n.down4.forward(&out4_raw)?;
-        let out5 = n.out5.forward_cat(&[&nd4, &p5])?;
+        let out5 = n.out5.forward_cat(&[&n.down4.forward(&out4_raw)?, &p5])?;
         drop(p5);
 
         let neck_out = match &n.mhc_mix {

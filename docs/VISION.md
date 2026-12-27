@@ -478,6 +478,9 @@ measurements and the calibration procedure.
 - The letterbox is one fused pass per image (`Letterbox::apply_planar_f32`: resize, padding and `/ 255` straight into
   planar f32, rows in parallel) into an input buffer from folo-core's buffer cache.
 - The neck's Concat layers are never written (`C3k2::forward_cat`).
+- During v2 inference, each intermediate backbone and downsampling buffer becomes available for reuse
+  after its last consumer. The feature maps needed for later neck connections and any requested
+  backbone outputs stay live.
 - The head is evaluated candidate-first (MODEL.md §9.5, `FoloModel::predict_candidates`, `model/lazy.rs`): the three
   class branches run side by side, each level's candidates come straight from its class map (blocks of 1024 anchors
   in parallel). In the plain `o2m` head each level can begin its box work independently. The `o2o` head first
