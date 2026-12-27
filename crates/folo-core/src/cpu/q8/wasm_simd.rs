@@ -155,12 +155,7 @@ pub(super) fn pack_rgb0_slice_wasm(r: &[f32], g: &[f32], b: &[f32], out: &mut [u
             i += 4;
         }
     }
-    for j in i..len {
-        let to_u8 = |x: f32| {
-            super::silu::minps(super::silu::maxps(x * 255.0, 0.0), 255.0).round_ties_even() as i32 as u8
-        };
-        out[j] = u32::from_le_bytes([to_u8(r[j]), to_u8(g[j]), to_u8(b[j]), 0]);
-    }
+    super::stem::pack_rgb0_tail(r, g, b, out, i);
 }
 
 #[inline(always)]
