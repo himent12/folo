@@ -148,8 +148,8 @@ pub(crate) fn finalize_plan_result(
     imagined_steps: usize,
     label: &str,
 ) -> Result<PlanResult> {
-    let expected_return = checked_f64_to_f32(ret, &format!("{label} expected_return"))?;
-    let survival_prob = checked_f64_to_f32(surv.clamp(0.0, 1.0), &format!("{label} survival_prob"))?;
+    let expected_return = checked_f64_to_f32(ret, format_args!("{label} expected_return"))?;
+    let survival_prob = checked_f64_to_f32(surv.clamp(0.0, 1.0), format_args!("{label} survival_prob"))?;
     Ok(PlanResult {
         best_action: action_sequence[0].clone(),
         action_sequence,

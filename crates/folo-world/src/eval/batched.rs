@@ -68,15 +68,18 @@ enum ChunkSnapshot {
     Batched(BatchedRolloutState),
 }
 
+// Keep a single stream inline. Larger batches can adopt the engine's existing vectors.
+type Batch<T> = smallvec::SmallVec<[T; 1]>;
+
 struct ChunkStepOut {
-    frames: Option<Vec<(bool, Image)>>,
-    rewards: Option<Vec<f32>>,
-    dones: Option<Vec<Option<DoneFlag>>>,
+    frames: Option<Batch<(bool, Image)>>,
+    rewards: Option<Batch<f32>>,
+    dones: Option<Batch<Option<DoneFlag>>>,
     z0: Option<Tensor>,
 }
 
 struct StepSpec<'a> {
-    actions: &'a mut Vec<Action>,
+    actions: &'a mut Batch<Action>,
     seeds: &'a [u64],
     rng_counter: u64,
     sample: &'a SampleConfig,
@@ -84,7 +87,6 @@ struct StepSpec<'a> {
     need_rew: bool,
     need_done: bool,
     keep_z0: bool,
-    dummy: &'a Action,
     padded_b: usize,
 }
 
@@ -96,36 +98,34 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
         }
     }
 
-    fn is_gpu(&self) -> bool {
-        !self.model().device().is_cpu()
+    fn needs_padding(&self) -> bool {
+        // Querying the device may walk the model. A single stream is never padded.
+        matches!(self, Self::Batched { model, .. } if !model.device().is_cpu())
     }
 
     fn reset_chunk(
         &mut self,
-        ep_specs: &[(&[Image], &[Action])],
-        seeds: &[u64],
+        mut specs: Batch<(&[Image], &[Action])>,
+        mut seeds: Batch<u64>,
         padded_b: usize,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<Batch<u64>> {
+        let seed = seeds[0];
         match self {
-            Self::Single(eng) => {
-                eng.reset_frames_with_actions(ep_specs[0].0, ep_specs[0].1, Some(seeds[0]))?;
-                Ok(vec![seeds[0]])
-            }
+            Self::Single(eng) => eng.reset_frames_with_actions(specs[0].0, specs[0].1, Some(seed))?,
             Self::Batched { model, pool } => {
-                let mut padded_specs = ep_specs.to_vec();
-                let mut padded_seeds = seeds.to_vec();
-                while padded_specs.len() < padded_b {
-                    padded_specs.push(padded_specs[0]);
-                    padded_seeds.push(padded_seeds[0]);
+                if specs.len() < padded_b {
+                    let first = specs[0];
+                    specs.resize(padded_b, first);
+                    seeds.resize(padded_b, seed);
                 }
-                pool.get_or_create(*model, padded_b, padded_seeds[0])?.reset_batch_frames_with_actions(
+                pool.get_or_create(*model, padded_b, seed)?.reset_batch_frames_with_actions(
                     *model,
-                    &padded_specs,
-                    Some(padded_seeds[0]),
+                    &specs,
+                    Some(seed),
                 )?;
-                Ok(padded_seeds)
             }
         }
+        Ok(seeds)
     }
 
     fn fork_chunk(&mut self, padded_b: usize, seed0: u64) -> Result<ChunkSnapshot> {
@@ -148,17 +148,18 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
                 }
                 // The single-stream timer excludes fallback decoding and result packing.
                 let frames = match checked {
-                    Some(img) => Some(vec![(true, img)]),
-                    None if s.decode_frames => Some(vec![(false, pred.frame_image()?)]),
+                    Some(img) => Some(Batch::from_buf([(true, img)])),
+                    None if s.decode_frames => Some(Batch::from_buf([(false, pred.frame_image()?)])),
                     None => None,
                 };
-                let rewards = if s.need_rew { pred.reward()?.map(|r| vec![r]) } else { None };
-                let dones = if s.need_done { pred.done_checked()?.map(|d| vec![d]) } else { None };
+                let rewards = if s.need_rew { pred.reward()?.map(|r| Batch::from_buf([r])) } else { None };
+                let dones =
+                    if s.need_done { pred.done_checked()?.map(|d| Batch::from_buf([d])) } else { None };
                 Ok(ChunkStepOut { frames, rewards, dones, z0: None })
             }
             Self::Batched { model, pool } => {
                 let active_len = s.actions.len();
-                s.actions.resize_with(s.padded_b, || s.dummy.clone());
+                s.actions.resize_with(s.padded_b, || default_valid_action(&model.config().action));
                 let core = pool.get_or_create(*model, s.padded_b, s.seeds[0])?;
                 let (device, dtype) = (core.device(), core.dtype());
                 let t0 = timer.as_ref().map(|t| t.mark());
@@ -171,7 +172,12 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
                 }
                 let rewards = if s.need_rew { pred.rewards_raw()? } else { None };
                 let dones = if s.need_done { pred.dones_checked()? } else { None };
-                Ok(ChunkStepOut { frames, rewards, dones, z0: z0_saved })
+                Ok(ChunkStepOut {
+                    frames: frames.map(Batch::from_vec),
+                    rewards: rewards.map(Batch::from_vec),
+                    dones: dones.map(Batch::from_vec),
+                    z0: z0_saved,
+                })
             }
         }
     }
@@ -404,8 +410,7 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
         _ => EvalRunner::Single(engine),
     };
     let ctx_len = runner.model().config().context_len;
-    let is_gpu = runner.is_gpu();
-    let dummy = default_valid_action(&runner.model().config().action);
+    let is_gpu = runner.needs_padding();
 
     struct EnvSlot {
         w: EnvWarmup,
@@ -417,10 +422,10 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
     for ep_start in (0..total_eps).step_by(batch_size) {
         let ep_end = (ep_start + batch_size).min(total_eps);
         let active_len = ep_end - ep_start;
-        let padded_b = if is_gpu && use_batched { batch_size } else { active_len };
+        let padded_b = if is_gpu { batch_size } else { active_len };
 
-        let mut slots = Vec::with_capacity(active_len);
-        let mut raw_seeds = Vec::with_capacity(active_len);
+        let mut slots = Batch::with_capacity(active_len);
+        let mut raw_seeds = Batch::with_capacity(padded_b);
         for ep_idx in ep_start..ep_end {
             let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
             let w = warmup_env_prefix(
@@ -435,13 +440,13 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
             raw_seeds.push(mix_seed(&[cfg.seed, ep_idx as u64]));
         }
 
-        let ep_specs: Vec<(&[Image], &[Action])> =
+        let ep_specs: Batch<(&[Image], &[Action])> =
             slots.iter().map(|s| (s.w.ctx_frames.as_slice(), s.w.ctx_actions.as_slice())).collect();
-        let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_b)?;
+        let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
 
         for step_i in 0..cfg.horizon {
-            let mut step_actions = Vec::with_capacity(padded_b);
-            let mut gts = Vec::with_capacity(active_len);
+            let mut step_actions = Batch::with_capacity(padded_b);
+            let mut gts = Batch::with_capacity(active_len);
             for slot in &mut slots {
                 let a = slot.w.policy.act(env_name, &slot.w.space, &slot.w.cur_info, &mut slot.w.pol_rng);
                 let gt = slot.w.env.step(&a);
@@ -459,7 +464,6 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
                     need_rew: true,
                     need_done: true,
                     keep_z0: false,
-                    dummy: &dummy,
                     padded_b,
                 },
                 Some(out.timer),
@@ -501,8 +505,8 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
     }
     let ctx_len = engine.model().config().context_len;
     let cf_h = cfg.counterfactual_horizon;
-    let dummy = default_valid_action(&engine.model().config().action);
-    let is_gpu = !engine.model().device().is_cpu();
+    let dummy = pool.as_ref().map(|_| default_valid_action(&engine.model().config().action));
+    let is_gpu = pool.is_some() && !engine.model().device().is_cpu();
     let pairs_per_chunk = if pool.is_some() { (cfg.eval_batch_size / 2).max(1).min(total_pairs) } else { 1 };
     let mut runner = match pool {
         Some(p) => EvalRunner::Batched { model: engine.model(), pool: p },
@@ -514,8 +518,8 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
         let pair_end = (pair_start + pairs_per_chunk).min(total_pairs);
         let active_pairs = pair_end - pair_start;
 
-        let mut warmups = Vec::with_capacity(active_pairs);
-        let mut pairs = Vec::with_capacity(active_pairs);
+        let mut warmups = Batch::with_capacity(active_pairs);
+        let mut pairs = Batch::with_capacity(active_pairs);
         for pair_idx in pair_start..pair_end {
             let w = warmup_env_prefix(
                 env_name,
@@ -554,23 +558,24 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                 *fin = first && advance(eng, a2, p2)?;
             }
             EvalRunner::Batched { .. } => {
+                let dummy = dummy.as_ref().expect("batched rollout");
                 let padded_branches = (if is_gpu { pairs_per_chunk } else { active_pairs }) * 2;
-                let mut ep_specs = Vec::with_capacity(active_pairs * 2);
-                let mut raw_seeds = Vec::with_capacity(active_pairs * 2);
+                let mut ep_specs = Batch::with_capacity(padded_branches);
+                let mut raw_seeds = Batch::with_capacity(padded_branches);
                 for (f, a, seed) in &warmups {
                     for _ in 0..2 {
                         ep_specs.push((f.as_slice(), a.as_slice()));
                         raw_seeds.push(*seed);
                     }
                 }
-                let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_branches)?;
+                let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_branches)?;
                 for t in 0..cf_h {
                     if !pairs.iter().any(|p| p.6) {
                         break;
                     }
-                    let mut acts = Vec::with_capacity(padded_branches);
+                    let mut acts = Batch::with_capacity(padded_branches);
                     for (a1, a2, _, _, _, _, fin) in &pairs {
-                        let (b1, b2) = if *fin { (a1, a2) } else { (&dummy, &dummy) };
+                        let (b1, b2) = if *fin { (a1, a2) } else { (dummy, dummy) };
                         acts.push(b1.clone());
                         acts.push(b2.clone());
                     }
@@ -584,7 +589,6 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                             need_rew: false,
                             need_done: false,
                             keep_z0: false,
-                            dummy: &dummy,
                             padded_b: padded_branches,
                         },
                         None,
@@ -652,14 +656,15 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
     let target_size = runner.model().config().image_size;
     let h_steps = cfg.horizon;
     let space = ds.action_space();
-    let is_gpu = runner.is_gpu();
-    let dummy = default_valid_action(&runner.model().config().action);
+    let is_gpu = runner.needs_padding();
     let initial_end_t = ctx_len - 1 + h_steps;
 
-    let mut terminal_probes: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
+    let mut terminal_probes: Batch<(usize, usize, usize, usize, bool)> = Batch::new();
 
     struct DatasetSlot {
         qual_idx: usize,
+        ctx_frames: Vec<Image>,
+        ctx_actions: Vec<Action>,
         ctx_last: Image,
         pred_prev: Image,
         gt_prev: Image,
@@ -673,11 +678,10 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
     for chunk_start in (0..qualifying.len()).step_by(batch_size) {
         let chunk_end = (chunk_start + batch_size).min(qualifying.len());
         let active_len = chunk_end - chunk_start;
-        let padded_b = if is_gpu && use_batched { batch_size } else { active_len };
+        let padded_b = if is_gpu { batch_size } else { active_len };
 
-        let mut slots = Vec::with_capacity(active_len);
-        let mut ctx_data = Vec::with_capacity(active_len);
-        let mut raw_seeds = Vec::with_capacity(active_len);
+        let mut slots = Batch::with_capacity(active_len);
+        let mut raw_seeds = Batch::with_capacity(padded_b);
         let (mut any_has_rew, mut any_has_done) = (false, false);
         for (offset, q) in qualifying[chunk_start..chunk_end].iter().enumerate() {
             let (ctx_frames, ctx_actions) = load_dataset_context(ds, q, space, 0, ctx_len, target_size)?;
@@ -688,6 +692,8 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
             any_has_done |= has_done;
             slots.push(DatasetSlot {
                 qual_idx: chunk_start + offset,
+                ctx_frames,
+                ctx_actions,
                 pred_prev: ctx_last.clone(),
                 gt_prev: ctx_last.clone(),
                 ctx_last,
@@ -697,21 +703,20 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                 gt_already_terminated: prefix_already_terminated(&q.trans, ctx_len, has_done),
                 initial_saw_done: false,
             });
-            ctx_data.push((ctx_frames, ctx_actions));
             raw_seeds.push(mix_seed(&[cfg.seed, q.ep as u64]));
         }
 
-        let ep_specs: Vec<(&[Image], &[Action])> =
-            ctx_data.iter().map(|(f, a)| (f.as_slice(), a.as_slice())).collect();
-        let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_b)?;
+        let ep_specs: Batch<(&[Image], &[Action])> =
+            slots.iter().map(|s| (s.ctx_frames.as_slice(), s.ctx_actions.as_slice())).collect();
+        let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
         let need_acs_budget = out.acs_pairs < cfg.counterfactual_pairs as u64;
         let initial_state = need_acs_budget.then(|| runner.fork_chunk(padded_b, seeds[0])).transpose()?;
         let mut step0_z0: Option<Tensor> = None;
 
         for step_i in 0..h_steps {
             let t_idx = ctx_len - 1 + step_i;
-            let mut step_actions = Vec::with_capacity(padded_b);
-            let mut gt_frames = Vec::with_capacity(active_len);
+            let mut step_actions = Batch::with_capacity(padded_b);
+            let mut gt_frames = Batch::with_capacity(active_len);
             for slot in &slots {
                 let q = &qualifying[slot.qual_idx];
                 step_actions.push(extract_action(&q.trans, space, t_idx));
@@ -727,7 +732,6 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                     need_rew: any_has_rew,
                     need_done: any_has_done,
                     keep_z0: step_i == 0 && need_acs_budget,
-                    dummy: &dummy,
                     padded_b,
                 },
                 Some(&mut out.timer),
@@ -775,7 +779,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
 
         // 1-step counterfactual divergence & accuracy probe against contrasting actions.
         if let Some(init_snap) = initial_state {
-            let mut eligible_acs = Vec::new();
+            let mut eligible_acs = Batch::new();
             let mut remaining = (cfg.counterfactual_pairs as u64).saturating_sub(out.acs_pairs);
             for (slot_idx, slot) in slots.iter_mut().enumerate() {
                 if remaining == 0 {
@@ -802,14 +806,15 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                         if is_gpu || eligible_acs.len() == padded_b {
                             let core = pool.get_or_create(*model, padded_b, seeds[0])?;
                             core.restore_state(*model, init_state)?;
-                            let mut alt_actions = vec![dummy.clone(); padded_b];
+                            let mut alt_actions =
+                                vec![default_valid_action(&model.config().action); padded_b];
                             for (slot_idx, _, _, alt) in &eligible_acs {
                                 alt_actions[*slot_idx] = alt.clone();
                             }
                             let all = core
                                 .step_batch_inner(*model, &alt_actions, Some(z0_first), &cfg.sample, true)?
                                 .frame_images_checked()?;
-                            (all, true)
+                            (Batch::from_vec(all), true)
                         } else {
                             let sub_slots: Vec<usize> = eligible_acs.iter().map(|(i, ..)| *i).collect();
                             let sub_state = gather_state_subset(&init_state, &sub_slots)?;
@@ -826,7 +831,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                             let sub = sub_core
                                 .step_batch_inner(*model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
                                 .frame_images_checked()?;
-                            (sub, false)
+                            (Batch::from_vec(sub), false)
                         }
                     }
                     _ => unreachable!(),
@@ -866,9 +871,9 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
         let term_batch = if use_batched { cfg.eval_batch_size.min(terminal_probes.len()) } else { 1 };
         for probe_chunk in terminal_probes.chunks(term_batch) {
             let active_len = probe_chunk.len();
-            let padded_b = if is_gpu && use_batched { term_batch } else { active_len };
-            let mut ctx_data = Vec::with_capacity(active_len);
-            let mut raw_seeds = Vec::with_capacity(active_len);
+            let padded_b = if is_gpu { term_batch } else { active_len };
+            let mut ctx_data = Batch::with_capacity(active_len);
+            let mut raw_seeds = Batch::with_capacity(padded_b);
             let mut any_has_rew = false;
             for &(qual_idx, ep, _, probe_ctx_start, has_rew) in probe_chunk {
                 any_has_rew |= has_rew;
@@ -882,14 +887,14 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                 )?);
                 raw_seeds.push(mix_seed(&[cfg.seed, 0x7E43_0001, ep as u64]));
             }
-            let ep_specs: Vec<(&[Image], &[Action])> =
+            let ep_specs: Batch<(&[Image], &[Action])> =
                 ctx_data.iter().map(|(f, a)| (f.as_slice(), a.as_slice())).collect();
-            let seeds = runner.reset_chunk(&ep_specs, &raw_seeds, padded_b)?;
+            let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
 
             // The single-stream probe advances through the overlap without reading its heads.
             let skip = if use_batched { 0 } else { initial_end_t.saturating_sub(probe_chunk[0].2) };
             for step_i in 0..h_steps {
-                let mut step_actions = Vec::with_capacity(padded_b);
+                let mut step_actions = Batch::with_capacity(padded_b);
                 for &(qi, _, pft, ..) in probe_chunk {
                     step_actions.push(extract_action(&qualifying[qi].trans, space, pft + step_i));
                 }
@@ -903,7 +908,6 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                         need_rew: step_i >= skip && any_has_rew,
                         need_done: step_i >= skip,
                         keep_z0: false,
-                        dummy: &dummy,
                         padded_b,
                     },
                     None,

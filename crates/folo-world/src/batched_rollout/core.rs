@@ -289,7 +289,10 @@ impl BatchedRolloutCore {
             cb != expect_b || c != expected_c || h == 0 || w == 0,
             "{caller}: shape [{cb}, {c}, {h}, {w}] does not match [{expect_b}, {expected_c}, H>0, W>0]"
         );
-        checked_shape_bytes(&[b, c, h, w], self.dtype(), caller)?;
+        // A broadcast checks the expanded allocation in tile_batch, after converting the source.
+        if cb == b {
+            checked_shape_bytes(&[b, c, h, w], self.dtype(), "BatchedRolloutEngine::reset_tensor")?;
+        }
         let _ng = no_grad();
         let mut ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device(), self.dtype())?;
         if expect_b == 1 && b > 1 {

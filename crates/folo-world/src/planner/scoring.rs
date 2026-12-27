@@ -146,7 +146,7 @@ pub(crate) fn narrow_batch(t: &Tensor, batch: usize, active: usize) -> Result<Te
 /// Narrow a finite `f64` scalar to `f32`, returning [`WorldError::Invalid`] if the narrowed value
 /// overflows to `±inf` or is `NaN`.
 #[inline]
-pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
+pub(crate) fn checked_f64_to_f32(val: f64, label: impl std::fmt::Display) -> Result<f32> {
     let f = val as f32;
     invalid_if!(!f.is_finite(), "{label} ({val}) is non-finite in f32");
     Ok(f)
@@ -418,10 +418,10 @@ impl TrajectoryAccumulator {
         let mut out_r = Vec::with_capacity(self.returns.len());
         let mut out_s = Vec::with_capacity(self.survivals.len());
         for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() {
-            let rf = checked_f64_to_f32(r, &format!("TrajectoryAccumulator::finish branch {b} return"))?;
+            let rf = checked_f64_to_f32(r, format_args!("TrajectoryAccumulator::finish branch {b} return"))?;
             let sf = checked_f64_to_f32(
                 s.clamp(0.0, 1.0),
-                &format!("TrajectoryAccumulator::finish branch {b} survival"),
+                format_args!("TrajectoryAccumulator::finish branch {b} survival"),
             )?;
             out_r.push(rf);
             out_s.push(sf);
