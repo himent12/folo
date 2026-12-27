@@ -418,6 +418,26 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
+fn rgb_size_overflow_is_reported_before_reserving_latents() {
+    let mut ds = build_synthetic_value_dataset();
+    ds.episodes.truncate(1);
+    ds.episodes[0].frames.truncate(2);
+    let vae = tiny_vae_eval(4, 4, 1.0, 77);
+    // The latent element count fits usize, but width * height * 3 does not.
+    let size = [3 << 30; 2];
+    let cfg = ValueHeadTrainConfig::new(tiny_value_cfg(4, vec![8], 16, 11, 5.0), size).with_context_len(1);
+    let cache = LatentEpisodeCache::build(&ds, &vae, size, 1).expect_err("RGB overflow");
+    let value = ValueHeadTrainer::new(cfg, &ds, Some(&vae)).err().expect("RGB overflow");
+    for (err, op) in [(cache, "LatentEpisodeCache"), (value, "ValueHeadTrainer")] {
+        assert!(
+            matches!(err, folo_world::WorldError::Invalid(ref msg) if msg == &format!("{op}: RGB frame size overflow")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn value_head_trainer_reset_boundary_latent_cache_amp_and_cross_device() {
     // Episode reset boundary clamping for context_len=2.
     let pat = |ch: usize| {

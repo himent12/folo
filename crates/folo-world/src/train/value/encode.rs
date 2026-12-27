@@ -5,8 +5,8 @@ use folo_data::world::WorldDataset;
 
 use super::{ValueEpisode, ValueHeadTrainConfig, extract_value_transitions};
 use crate::codec::{
-    SpatialCodec, checked_latent_frame_elems, tensor_to_cpu_f32, to_device_if_needed,
-    unpack_dataset_rgb_chunk,
+    SpatialCodec, checked_latent_frame_elems, checked_rgb_frame_elems, frame_capacity, tensor_to_cpu_f32,
+    to_device_if_needed, unpack_dataset_rgb_chunk,
 };
 use crate::error::{Result, WorldError};
 
@@ -20,6 +20,7 @@ pub(super) fn encode_dataset_episodes(
     let c_z = codec.latent_channels();
     let (hz, wz) = ((h as usize) / down, (w as usize) / down);
     let frame_elems = checked_latent_frame_elems(c_z, hz, wz, "ValueHeadTrainer")?;
+    let rgb_elems = checked_rgb_frame_elems(cfg.image_size, "ValueHeadTrainer")?;
 
     let _ng = no_grad();
     let mut encode_device = if codec.is_pixel_identity() { Device::Cpu } else { cfg.device };
@@ -37,12 +38,20 @@ pub(super) fn encode_dataset_episodes(
             "episode",
         )?;
 
-        let mut encoded_frames = Vec::with_capacity(n * frame_elems);
+        let total = frame_capacity(n, frame_elems, "ValueHeadTrainer: episode latent buffer")?;
+        let mut encoded_frames = Vec::with_capacity(total);
         for start in (0..n).step_by(cfg.encode_batch_size) {
             let end = (start + cfg.encode_batch_size).min(n);
             let chunk_len = end - start;
-            let (rgb_buf, _) =
-                unpack_dataset_rgb_chunk(ds, ep, start..end, cfg.image_size, "ValueHeadTrainer", false)?;
+            let (rgb_buf, _) = unpack_dataset_rgb_chunk(
+                ds,
+                ep,
+                start..end,
+                cfg.image_size,
+                rgb_elems,
+                "ValueHeadTrainer",
+                false,
+            )?;
             let z_vals = encode_chunk_with_codec(
                 codec,
                 rgb_buf,

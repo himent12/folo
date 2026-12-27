@@ -5,8 +5,8 @@ use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset};
 
 use super::vae_fingerprint;
 use crate::codec::{
-    SpatialCodec, checked_latent_frame_elems, tensor_to_cpu_f32, to_device_if_needed,
-    unpack_dataset_rgb_chunk,
+    SpatialCodec, checked_latent_frame_elems, checked_rgb_frame_elems, frame_capacity, tensor_to_cpu_f32,
+    to_device_if_needed, unpack_dataset_rgb_chunk,
 };
 use crate::error::{Result, WorldError, check_divisible_hw, check_pos_usize};
 use crate::vae::WorldVae;
@@ -99,6 +99,7 @@ impl LatentEpisodeCache {
         let hz = (h as usize) / down;
         let wz = (w as usize) / down;
         let frame_elems = checked_latent_frame_elems(c_z, hz, wz, "LatentEpisodeCache")?;
+        let rgb_elems = checked_rgb_frame_elems(image_size, "LatentEpisodeCache")?;
 
         let device = vae.device();
         let _ng = no_grad();
@@ -108,9 +109,7 @@ impl LatentEpisodeCache {
             let n = ds.episode_len(ep);
             let orig_size = ds.episode_resolution(ep);
             let transitions = ds.get_transitions(ep)?;
-            let total_latents = n.checked_mul(frame_elems).ok_or_else(|| {
-                WorldError::Invalid("LatentEpisodeCache: episode latent buffer overflow".into())
-            })?;
+            let total_latents = frame_capacity(n, frame_elems, "LatentEpisodeCache: episode latent buffer")?;
             let mut latents = Vec::with_capacity(total_latents);
             let mut latents_flipped = include_flipped.then(|| Vec::with_capacity(total_latents));
 
@@ -122,6 +121,7 @@ impl LatentEpisodeCache {
                     ep,
                     start..end,
                     image_size,
+                    rgb_elems,
                     "LatentEpisodeCache",
                     include_flipped,
                 )?;

@@ -215,6 +215,15 @@ pub(crate) fn download_packed_scalars<const N: usize>(slots: [Option<&Tensor>; N
     Ok(out)
 }
 
+/// Check both element-count overflow and the byte limit of a contiguous f32 vector.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn frame_capacity(count: usize, elems: usize, what: impl std::fmt::Display) -> Result<usize> {
+    count
+        .checked_mul(elems)
+        .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+        .ok_or_else(|| WorldError::Invalid(format!("{what} overflow")))
+}
+
 /// Load and resize a frame range, optionally packing a horizontally flipped copy.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn unpack_dataset_rgb_chunk(
@@ -222,14 +231,14 @@ pub(crate) fn unpack_dataset_rgb_chunk(
     ep: usize,
     range: std::ops::Range<usize>,
     target_size: [u32; 2],
+    rgb_elems: usize,
     op: &str,
     include_flipped: bool,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let [w, h] = target_size;
-    let rgb_elems = checked_rgb_frame_elems(target_size, op)?;
-    let chunk_len = range.len();
-    let mut rgb_buf = vec![0.0f32; chunk_len * rgb_elems];
-    let mut flip_buf = if include_flipped { vec![0.0f32; chunk_len * rgb_elems] } else { Vec::new() };
+    let elements = frame_capacity(range.len(), rgb_elems, format_args!("{op}: RGB chunk size"))?;
+    let mut rgb_buf = vec![0.0f32; elements];
+    let mut flip_buf = if include_flipped { vec![0.0f32; elements] } else { Vec::new() };
     for (bi, fi) in range.enumerate() {
         let dst = &mut rgb_buf[bi * rgb_elems..(bi + 1) * rgb_elems];
         with_dataset_rgb24(ds, ep, fi, target_size, op, |rgb| {
