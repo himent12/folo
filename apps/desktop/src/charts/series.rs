@@ -103,10 +103,10 @@ fn envelope(points: &[(f32, f32)], x0: f32, x1: f32, columns: usize) -> Vec<(f32
     out
 }
 
-type Memo = Vec<(Weak<Vec<(f32, f32)>>, [u32; 4], Points)>;
+type Memo = HashMap<(usize, [u32; 4]), (Weak<Vec<(f32, f32)>>, Points)>;
 
 thread_local! {
-    static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(Vec::new()) };
+    static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
     static EASES: std::cell::RefCell<HashMap<SharedString, Ease>> = std::cell::RefCell::new(HashMap::new());
 }
 
@@ -115,19 +115,22 @@ pub(super) fn memo(
     params: [u32; 4],
     f: impl FnOnce(&[(f32, f32)]) -> Vec<(f32, f32)>,
 ) -> Points {
+    let key = (Arc::as_ptr(src) as usize, params);
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        m.retain(|(w, _, _)| w.strong_count() > 0);
-        if let Some((_, _, v)) =
-            m.iter().find(|(w, p, _)| *p == params && w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, src)))
+        if let Some((w, v)) = m.get(&key)
+            && w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, src))
         {
             return v.clone();
         }
-        let v = Arc::new(f(src));
-        if m.len() > 256 {
-            m.remove(0);
+        // Only sweep on a miss. A replaced training history may own a large EMA,
+        // so don't keep its samples until hundreds of other series have loaded.
+        m.retain(|_, (w, _)| w.strong_count() > 0);
+        if m.len() >= 256 {
+            m.clear();
         }
-        m.push((Arc::downgrade(src), params, v.clone()));
+        let v = Arc::new(f(src));
+        m.insert(key, (Arc::downgrade(src), v.clone()));
         v
     })
 }
@@ -398,6 +401,10 @@ mod tests {
         let s1 = smoothed(&a, 0.5);
         assert!(Arc::ptr_eq(&s1, &smoothed(&a, 0.5)) && !Arc::ptr_eq(&s1, &smoothed(&b, 0.5)));
         assert!(!Arc::ptr_eq(&s1, &smoothed(&a, 0.9)));
+        let abandoned = Arc::downgrade(&smoothed(&b, 0.5));
+        drop(b);
+        let _ = smoothed(&a, 0.8);
+        assert!(abandoned.upgrade().is_none());
         let s = ema(&[(0., 2.), (1., f32::NAN), (2., f32::INFINITY), (3., 6.)], 0.5);
         assert!(s.len() == 2 && s.iter().all(finite_pt) && (s[0].1 - 2.).abs() < 1e-4);
         assert!(ema(&[(0., 3.), (1., 5.)], 1.).iter().all(|p| p.1.is_finite()));

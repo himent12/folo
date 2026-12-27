@@ -45,6 +45,39 @@ pub fn ramp_share(v: f32, mode: Mode) -> f32 {
     }
 }
 
+/// Precomputed oklab endpoints for [`cell_fill`] so painting a matrix grid converts
+/// `t.text_primary` and `t.bg_panel` once per frame instead of once per cell.
+#[derive(Clone, Copy)]
+pub(super) struct CellRamp {
+    mode: Mode,
+    bg_panel: Hsla,
+    ink_ok: [f32; 3],
+    bg_ok: [f32; 3],
+}
+
+impl CellRamp {
+    pub(super) fn new(t: &Theme) -> Self {
+        Self {
+            mode: t.mode,
+            bg_panel: t.bg_panel,
+            ink_ok: oklab(t.text_primary.into()),
+            bg_ok: oklab(t.bg_panel.into()),
+        }
+    }
+
+    pub(super) fn fill(self, v: f32) -> Hsla {
+        let s = ramp_share(v, self.mode);
+        if s <= 0. {
+            self.bg_panel
+        } else {
+            let m = [0, 1, 2].map(|i| self.ink_ok[i] * s + self.bg_ok[i] * (1. - s));
+            let mut out = from_oklab(m);
+            out.a = 1.;
+            out.into()
+        }
+    }
+}
+
 /// A cell's fill at share `v`: ink mixed into the panel; the panel itself when empty.
 pub fn cell_fill(t: &Theme, v: f32) -> Hsla {
     let s = ramp_share(v, t.mode);
@@ -60,6 +93,28 @@ pub fn label_ink(fill: Hsla) -> Hsla {
 fn luminance(c: Hsla) -> f32 {
     let c: Rgba = c.into();
     0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+const PCT_LABELS: [&str; 101] = [
+    "0%", "1%", "2%", "3%", "4%", "5%", "6%", "7%", "8%", "9%", "10%", "11%", "12%", "13%", "14%", "15%",
+    "16%", "17%", "18%", "19%", "20%", "21%", "22%", "23%", "24%", "25%", "26%", "27%", "28%", "29%", "30%",
+    "31%", "32%", "33%", "34%", "35%", "36%", "37%", "38%", "39%", "40%", "41%", "42%", "43%", "44%", "45%",
+    "46%", "47%", "48%", "49%", "50%", "51%", "52%", "53%", "54%", "55%", "56%", "57%", "58%", "59%", "60%",
+    "61%", "62%", "63%", "64%", "65%", "66%", "67%", "68%", "69%", "70%", "71%", "72%", "73%", "74%", "75%",
+    "76%", "77%", "78%", "79%", "80%", "81%", "82%", "83%", "84%", "85%", "86%", "87%", "88%", "89%", "90%",
+    "91%", "92%", "93%", "94%", "95%", "96%", "97%", "98%", "99%", "100%",
+];
+
+/// Zero-allocation cell label for a row share (`"<1%"`, `"1%"..="100%"`, or `""` when empty),
+/// matching `format!("{}%", share_pct(v))` for every share in `0.0..=1.0`.
+pub(super) fn share_pct_label(v: f32) -> &'static str {
+    if v.is_nan() || v <= 0. {
+        ""
+    } else if v < 0.005 {
+        "<1%"
+    } else {
+        PCT_LABELS[((v * 100.).round().clamp(1., 100.)) as usize]
+    }
 }
 
 /// A share of the row as the matrix writes it, one rule everywhere (cells, readout, lists): whole
@@ -138,8 +193,24 @@ pub struct Entry {
     pub v: f32,
 }
 
+/// Minimum ground-truth objects in a class row for it to appear in the ranked confusion lists.
+pub(super) const MIN_ROW: u32 = 20;
+
 /// How many lines each list shows.
 pub const RANK_MAX: usize = 5;
+
+/// Explanation shown in the confusion rail when no class qualifies for the ranked lists.
+pub(super) fn empty_rank_summary(conf: &[Vec<u32>]) -> &'static str {
+    if rank_confusions(conf, 1, 1).is_empty() {
+        return "No confusions and no misses: every object was found as its own class.";
+    }
+    let k = conf.len().saturating_sub(1);
+    if conf.iter().take(k).any(|r| r.iter().sum::<u32>() >= MIN_ROW) {
+        "No class with 20 or more objects had errors; classes with fewer than 20 objects are shown in the matrix."
+    } else {
+        "Classes need at least 20 objects to rank here; see the matrix for per-class errors."
+    }
+}
 
 /// The strongest confusions and misses of an (n+1)×(n+1) matrix (last row and column: no object /
 /// missed), largest share of the true class first (ties: more objects first). Rows with fewer than
@@ -222,6 +293,19 @@ mod tests {
         );
         for (v, want) in [(0., ""), (0.004, "<1"), (0.005, "1"), (0.126, "13"), (1., "100")] {
             assert_eq!(share_pct(v), want);
+        }
+        for v in [f32::NAN, -0.1, 0.0, 0.0001, 0.0049, 0.005, 0.01, 0.126, 0.5, 0.996, 1.0] {
+            let want = {
+                let s = share_pct(v);
+                if s.is_empty() { String::new() } else { format!("{s}%") }
+            };
+            assert_eq!(share_pct_label(v), want, "share_pct_label({v})");
+        }
+        for t in [Theme::new(Mode::Dark), Theme::new(Mode::Light)] {
+            let ramp = CellRamp::new(&t);
+            for v in [f32::NAN, -0.5, 0.0, 0.004, 0.01, 0.05, 0.099, 0.1, 0.35, 0.72, 1.0] {
+                assert_eq!(ramp.fill(v), cell_fill(&t, v), "{:?} @ {v}", t.mode);
+            }
         }
 
         let conf = vec![vec![80, 10, 0, 10], vec![5, 30, 0, 15], vec![0, 5, 3, 2], vec![9, 9, 9, 0]];

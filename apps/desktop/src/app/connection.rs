@@ -143,6 +143,7 @@ impl FoloApp {
         self.reset_run_filters(super::RunFilter::All, cx);
         (self.models_family_filter, self.models_arch_filter, self.class_table_sort) = (None, None, None);
         self.model_compare = Default::default();
+        self.model_eval_cache.clear();
         self.model_classes_expanded.clear();
         self.exporting.clear();
         self.forward_history.clear();

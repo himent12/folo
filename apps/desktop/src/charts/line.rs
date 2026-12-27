@@ -518,21 +518,23 @@ fn paint_line_chart(
     let mask =
         rect(plot.left() - px(4.), plot.top() - px(4.), plot.size.width + px(8.), plot.size.height + px(5.));
     window.with_content_mask(Some(folo_ui::ContentMask { bounds: mask }), |window| {
+        let mut raw_buf: Vec<Point<Pixels>> = Vec::new();
+        let mut pts: Vec<Point<Pixels>> = Vec::new();
         for s in &spec.series {
             if s.points.is_empty() {
                 continue;
             }
             let main = if s.smooth > 0.0 {
-                let raw: Vec<_> = cached_envelope(&s.points, x0, x1, ctx.columns)
-                    .iter()
-                    .map(|&(x, y)| ctx.pt(x, y))
-                    .collect();
-                stroke_path(window, &raw, 1.0, alpha(s.color, 0.05), &[]);
+                let raw_env = cached_envelope(&s.points, x0, x1, ctx.columns);
+                raw_buf.clear();
+                raw_buf.extend(raw_env.iter().map(|&(x, y)| ctx.pt(x, y)));
+                stroke_path(window, &raw_buf, 1.0, alpha(s.color, 0.05), &[]);
                 cached_envelope(&smoothed(&s.points, s.smooth), x0, x1, ctx.columns / 2 + 1)
             } else {
                 cached_envelope(&s.points, x0, x1, ctx.columns)
             };
-            let pts: Vec<_> = main.iter().map(|&(x, y)| ctx.pt(x, y)).collect();
+            pts.clear();
+            pts.extend(main.iter().map(|&(x, y)| ctx.pt(x, y)));
             if s.area {
                 fill_area(window, &pts, plot.bottom(), s.color, t.chart_area_opacity * 1.6);
             }

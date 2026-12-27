@@ -284,6 +284,7 @@ pub struct FoloApp {
     pub exporting: HashSet<(String, &'static str)>,
     pub model_cli: crate::screens::models::ModelCliState,
     pub model_compare: crate::screens::models::ModelCompareState,
+    pub(crate) model_eval_cache: crate::screens::models::ModelEvalCache,
     pub pr_hover: Option<f32>,
     pub pr_focus: Option<u32>,
     pub pr_pin: Option<u32>,
@@ -293,6 +294,7 @@ pub struct FoloApp {
     pub runs_sort: Option<(&'static str, bool)>,
     pub confusion_norm: bool,
     pub cm_cell: Option<(usize, usize)>,
+    pub(crate) cm_hovered: bool,
     /// Actual and predicted class to keep in view when paging or resizing the confusion matrix.
     pub cm_anchor: (usize, usize),
 
@@ -591,6 +593,7 @@ impl FoloApp {
             exporting: Default::default(),
             model_cli: Default::default(),
             model_compare: Default::default(),
+            model_eval_cache: Default::default(),
             pr_hover: None,
             pr_focus: None,
             pr_pin: None,
@@ -600,6 +603,7 @@ impl FoloApp {
             runs_sort: Some(("created", true)),
             confusion_norm: true,
             cm_cell: None,
+            cm_hovered: false,
             cm_anchor: (0, 0),
             play_model: None,
             play_model_run: None,
