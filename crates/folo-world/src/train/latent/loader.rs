@@ -182,9 +182,7 @@ impl LatentSequenceLoader {
                     all_windows.len().checked_add(repeat).is_none_or(|tot| tot > MAX_ALL_WINDOWS),
                     "{caller}: expanded window count exceeds maximum {MAX_ALL_WINDOWS}"
                 );
-                for _ in 0..repeat {
-                    all_windows.push(WindowSpec { ep: ep_idx, c_last });
-                }
+                all_windows.extend(std::iter::repeat_n(WindowSpec { ep: ep_idx, c_last }, repeat));
             }
         }
         invalid_if!(
@@ -254,23 +252,15 @@ impl LatentEpochIter {
         let p = &self.params;
         let continuous = self.cache.action_space.is_continuous();
         let action_dim = if continuous { self.cache.action_space.size() } else { 0 };
-        let b = specs.len();
-        let t_len = p.context_len + p.rollout_len;
-        let steps = t_len - 1;
-        let c_z = self.cache.latent_channels;
-        let [hz, wz] = self.cache.latent_hw;
-        let frame_elems = self.cache.frame_elems();
-        let ctx_off = p.context_len - 1;
+        let (b, t_len) = (specs.len(), p.context_len + p.rollout_len);
+        let (steps, frame_elems, ctx_off) = (t_len - 1, self.cache.frame_elems(), p.context_len - 1);
         let flip_map = p.augment.flip_action_map.as_ref();
 
         let mut frames = Vec::with_capacity(b * t_len * frame_elems);
-        let mut actions_discrete = if continuous { Vec::new() } else { vec![0u32; b * steps] };
-        let mut actions_continuous =
-            if continuous { vec![0.0f32; b * steps * action_dim] } else { Vec::new() };
-        let mut rewards = vec![0.0f32; b * steps];
-        let mut dones = vec![0u8; b * steps];
-        let mut frame_mask = vec![0u8; b * t_len];
-        let mut step_mask = vec![0u8; b * steps];
+        let mut actions_discrete = vec![0u32; if continuous { 0 } else { b * steps }];
+        let mut actions_continuous = vec![0.0f32; if continuous { b * steps * action_dim } else { 0 }];
+        let (mut rewards, mut dones) = (vec![0.0f32; b * steps], vec![0u8; b * steps]);
+        let (mut frame_mask, mut step_mask) = (vec![0u8; b * t_len], vec![0u8; b * steps]);
         let mut meta = Vec::with_capacity(b);
         let mut frame_boxes = self.episode_boxes.as_ref().map(|_| Vec::with_capacity(b));
 
@@ -363,7 +353,7 @@ impl LatentEpochIter {
         Ok(SequenceBatch {
             frames,
             frames_u8: Vec::new(),
-            shape: [b, t_len, c_z, hz, wz],
+            shape: [b, t_len, self.cache.latent_channels, self.cache.latent_hw[0], self.cache.latent_hw[1]],
             actions_discrete,
             actions_continuous,
             action_dim,
@@ -392,17 +382,14 @@ mod tests {
     fn latent_loader_flip_lr_one_selects_flipped_latents_and_remaps_actions() {
         let mut env = create_env(
             "drive",
-            EnvConfig { resolution: [32, 32], max_steps: 6, continuous: Some(true), ..EnvConfig::default() },
+            EnvConfig { resolution: [32, 32], max_steps: 6, continuous: Some(true), ..Default::default() },
         )
         .unwrap();
-        let mut frames = Vec::new();
+        let mut frames = vec![env.reset(7).frame];
         let mut actions_continuous = Vec::new();
-        let r0 = env.reset(7);
-        frames.push(r0.frame);
         for step in 0..5 {
             let a = [0.6f32, 0.25f32 + step as f32 * 0.05];
-            let out = env.step(&Action::Continuous(a.to_vec()));
-            frames.push(out.frame);
+            frames.push(env.step(&Action::Continuous(a.to_vec())).frame);
             actions_continuous.extend_from_slice(&a);
         }
         let ds = InMemoryWorldDataset {
@@ -424,64 +411,64 @@ mod tests {
                 meta_json: None,
             }],
         };
-        let mut rng = Rng::seed(99);
         let vae =
-            WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut rng).unwrap();
+            WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut Rng::seed(99))
+                .unwrap();
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(&ds, &vae, [32, 32], 4, true).unwrap());
-        let aug = SequenceAugmentConfig {
-            flip_lr: 1.0,
-            flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
-            ..SequenceAugmentConfig::default()
-        };
         let cfg = LatentLoaderConfig {
             batch_size: 2,
             context_len: 2,
             rollout_len: 1,
             terminal_oversample: 1,
             rare_class_oversample: 1,
-            augment: aug,
+            augment: SequenceAugmentConfig {
+                flip_lr: 1.0,
+                flip_action_map: Some(FlipActionMap::ContinuousNegate { dims: vec![0] }),
+                ..Default::default()
+            },
             seed: 123,
         };
-        let loader =
-            LatentSequenceLoader::new(cache.clone(), cfg.clone(), None, "LatentSequenceLoader").unwrap();
-        let batch = loader.epoch(0).next().unwrap().unwrap();
-        // Verify selected latent slice equals pre-encoded flipped slice (and differs from unflipped),
-        // and continuous dim 0 was negated while dim 1 stayed positive.
-        let frame_elems = cache.frame_elems();
-        let m0 = &batch.meta[0];
-        let expected_flipped = cache.flipped_frame_slice(m0.episode_index, m0.start_frame).unwrap();
+        let first_batch = |c: Arc<LatentEpisodeCache>, lc, sc: Option<&WorldBoxSidecar>, tag| {
+            LatentSequenceLoader::new(c, lc, sc, tag).unwrap().epoch(0).next().unwrap().unwrap()
+        };
+        let batch = first_batch(cache.clone(), cfg.clone(), None, "LatentSequenceLoader");
+        let (frame_elems, m0) = (cache.frame_elems(), &batch.meta[0]);
         let slot_offset = m0.padded_prefix * frame_elems;
-        assert_eq!(&batch.frames[slot_offset..slot_offset + frame_elems], expected_flipped);
+        assert_eq!(
+            &batch.frames[slot_offset..slot_offset + frame_elems],
+            cache.flipped_frame_slice(m0.episode_index, m0.start_frame).unwrap()
+        );
         let act_base = m0.padded_prefix * 2;
-        assert!(batch.actions_continuous[act_base] < 0.0, "steer dim 0 must be negated on flip_lr=1.0");
-        assert!(batch.actions_continuous[act_base + 1] > 0.0, "throttle dim 1 must stay unchanged");
-
+        assert!(batch.actions_continuous[act_base] < 0.0 && batch.actions_continuous[act_base + 1] > 0.0);
         assert!(batch.frame_boxes.is_none());
 
-        // Only frame zero has the rare class. Its window repeats three times. The padded
-        // slot must repeat the flipped box as well as the latent, without adding a transition.
+        // Only frame zero has the rare class -> repeats 3x; padded slot repeats flipped box without transition.
         let mut boxes = vec![vec![FrameBox::from_array([0., 0.25, 0.5, 0.1, 0.1])]; 6];
         boxes[0] = vec![FrameBox::from_array([1., 0.125, 0.5, 0.1, 0.1])];
         let labels = WorldBoxSidecar {
             classes: vec!["common".into(), "rare".into()],
             episodes: [("ep0".into(), boxes)].into(),
         };
-        let cfg = LatentLoaderConfig { batch_size: 8, rare_class_oversample: 3, ..cfg };
-        let labeled =
-            LatentSequenceLoader::new(cache, cfg, Some(&labels), "OmniLatentSequenceLoader").unwrap();
-        let batch = labeled.epoch(0).next().unwrap().unwrap();
+        let batch = first_batch(
+            cache,
+            LatentLoaderConfig { batch_size: 8, rare_class_oversample: 3, ..cfg },
+            Some(&labels),
+            "OmniLatentSequenceLoader",
+        );
         assert_eq!(batch.shape[0], 7);
         let slots = batch.frame_boxes.unwrap();
-        let mut padded = 0;
-        for (i, row) in batch.meta.iter().enumerate() {
-            if row.padded_prefix == 1 {
-                padded += 1;
+        let padded = batch
+            .meta
+            .iter()
+            .enumerate()
+            .filter(|&(_, row)| row.padded_prefix == 1)
+            .inspect(|&(i, _)| {
                 assert_eq!(slots[i][0], slots[i][1]);
                 assert_eq!((slots[i][0][0].cx, slots[i][2][0].cx), (0.875, 0.75));
                 assert_eq!(batch.frame_mask[3 * i..3 * i + 3], [0, 1, 1]);
                 assert_eq!(batch.step_mask[2 * i..2 * i + 2], [0, 1]);
-            }
-        }
+            })
+            .count();
         assert_eq!(padded, 3);
     }
 }

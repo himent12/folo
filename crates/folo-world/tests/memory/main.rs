@@ -13,18 +13,18 @@ use memory_fixture::{assert_memory_swap, delayed_cue_dataset, eval_delayed_cue, 
 use std::sync::Mutex;
 
 use common::{
-    assert_close, bits, gpu_f16, perturb_layers, state_bits, stop_after_epoch, tiny_cfg, tiny_train_cfg,
+    assert_all_grads_finite, assert_close, assert_finite_diff_1d, assert_serde_roundtrip, bits, f32s,
+    flow_raw, gpu_f16, perturb_layers, t_f32, t_u32, tiny_cfg, tiny_train_cfg, to_gpu_dt,
+    verify_bit_exact_resume, verify_world_io_and_f16,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_nn::Module;
-use folo_nn::io::FoloFile;
 use folo_test_support::TestDir;
 use folo_world::{
-    FlowWorldModel, OdeSolver, SampleConfig, SpatialMemoryCell, VelocityOutput, WorldActionConfig,
-    WorldModel, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer, WorldWeightsMeta,
-    export_world_f16, load_world_weights, load_world_weights_from_bytes,
-    sample_next_frame_from_noise_with_memory, save_world_weights, write_world_weights_to_bytes,
+    OdeSolver, SampleConfig, SpatialMemoryCell, VelocityOutput, WorldActionConfig, WorldModel,
+    WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer, WorldWeightsMeta,
+    sample_next_frame_from_noise_with_memory,
 };
 
 #[test]
@@ -47,10 +47,7 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     }
     let mem_cfg = base_cfg.clone().with_memory_channels(64);
     assert!(!base_cfg.same_architecture(&mem_cfg));
-    assert_eq!(
-        serde_json::from_str::<WorldModelConfig>(&serde_json::to_string(&mem_cfg).unwrap()).unwrap(),
-        mem_cfg
-    );
+    assert_serde_roundtrip(&mem_cfg);
 
     // SpatialMemoryCell zero-init + 2-step ConvGRU finite-difference gradient check.
     let mut rng = Rng::seed(17);
@@ -60,20 +57,14 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     let (fo, h1) = cell.forward(&feat, &h0).unwrap();
     assert_close(&fo, &feat, 1e-6, 1e-6, "zero-init");
     assert!(h1.dims() == [1, 4, 2, 2] && bits(&h1) != bits(&h0));
-    {
-        let _g = no_grad();
-        cell.fuse_out.weight.copy_from(&Tensor::randn([8, 4, 1, 1], 0.0, 0.4, &mut rng)).unwrap();
-        if let Some(ref b) = cell.fuse_out.bias {
-            b.copy_from(&Tensor::randn([8], 0.0, 0.2, &mut rng)).unwrap();
-        }
-    }
-    let (f1, f2, h_in) = (
+    perturb_layers(&cell, 18, 0.35, &["fuse_out."]);
+    let (f1, f2, h_in, wp, wh) = (
         Tensor::randn([1, 8, 2, 2], 0.0, 0.4, &mut rng).requires_grad_(),
         Tensor::randn([1, 8, 2, 2], 0.0, 0.4, &mut rng).requires_grad_(),
         Tensor::randn([1, 4, 2, 2], 0.0, 0.4, &mut rng).requires_grad_(),
+        Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut rng),
+        Tensor::randn([1, 4, 2, 2], 0.0, 0.5, &mut rng),
     );
-    let (wp, wh) =
-        (Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut rng), Tensor::randn([1, 4, 2, 2], 0.0, 0.5, &mut rng));
     let eval = |a: &Tensor, b: &Tensor, h: &Tensor| {
         let (y1, h1s) = cell.forward(a, h).unwrap();
         let (y2, h2s) = cell.forward(b, &h1s).unwrap();
@@ -87,33 +78,27 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
             .unwrap()
     };
     let grads = eval(&f1, &f2, &h_in).backward().unwrap();
-    for (n, p) in cell.named_parameters() {
-        let v = grads.get(&p).unwrap().to_vec::<f32>().unwrap();
-        assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 1e-6), "{n}");
-    }
+    assert_all_grads_finite(&cell, &grads, true, "convgru cell");
     for (label, target, is_h) in [("h_in", &h_in, true), ("f1", &f1, false)] {
-        let (ana, base) =
-            (grads.get(target).unwrap().to_vec::<f32>().unwrap(), target.detach().to_vec::<f32>().unwrap());
-        for idx in 0..base.len().min(8) {
-            let (mut p, mut m) = (base.clone(), base.clone());
-            p[idx] += 1e-3;
-            m[idx] -= 1e-3;
-            let (tp, tm) =
-                (Tensor::from_vec(p, target.dims()).unwrap(), Tensor::from_vec(m, target.dims()).unwrap());
-            let (lp, lm) = if is_h {
-                (
-                    eval(&f1.detach(), &f2.detach(), &tp).item::<f32>().unwrap(),
-                    eval(&f1.detach(), &f2.detach(), &tm).item::<f32>().unwrap(),
-                )
-            } else {
-                (
-                    eval(&tp, &f2.detach(), &h_in.detach()).item::<f32>().unwrap(),
-                    eval(&tm, &f2.detach(), &h_in.detach()).item::<f32>().unwrap(),
-                )
-            };
-            let fd = (lp - lm) / 2e-3;
-            assert!((ana[idx] - fd).abs() < 5e-3 + 2e-2 * fd.abs(), "{label}[{idx}]: {} vs {fd}", ana[idx]);
-        }
+        assert_finite_diff_1d(
+            &f32s(target),
+            &f32s(grads.get(target).unwrap()),
+            1e-3,
+            5e-3,
+            2e-2,
+            8,
+            label,
+            |vals| {
+                let t = Tensor::from_vec(vals, target.dims()).unwrap();
+                if is_h {
+                    eval(&f1.detach(), &f2.detach(), &t)
+                } else {
+                    eval(&t, &f2.detach(), &h_in.detach())
+                }
+                .item::<f32>()
+                .unwrap()
+            },
+        );
     }
 
     // ODE substeps all read identical incoming h_{t-1} and emit final conditioned memory_out.
@@ -171,7 +156,7 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
     let (ctx, z0, act, hp) = (
         Tensor::zeros([1, 6, 16, 16]),
         Tensor::zeros([1, 3, 16, 16]),
-        Tensor::from_slice(&[2u32], [1]).unwrap(),
+        t_u32(&[2], [1]),
         Tensor::full_with([1, 4, 2, 2], 7.25, DType::F32, Device::Cpu).unwrap(),
     );
     for (solver, steps, cfg_s, calls, tag) in [
@@ -199,15 +184,14 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
 #[test]
 fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
     let (ds, red, blue, gray) = delayed_cue_dataset(8, "noop");
-    let baseline = tiny_cfg(8, 2, 2).with_memory_channels(0);
-    let (smse, spsnr, _, _) = eval_delayed_cue(&train_delayed_cue(&ds, baseline, 85), &red, &blue);
+    let (smse, spsnr, _, _) =
+        eval_delayed_cue(&train_delayed_cue(&ds, tiny_cfg(8, 2, 2).with_memory_channels(0), 85), &red, &blue);
     let mem_model = train_delayed_cue(&ds, tiny_cfg(8, 2, 2).with_memory_channels(16), 85);
     let (mmse, mpsnr, mred, mblue) = eval_delayed_cue(&mem_model, &red, &blue);
     assert!(
         mmse < smse * 0.5 && mpsnr > spsnr + 3.0 && mred > 60.0 && mblue < -60.0,
-        "mmse={mmse} smse={smse} mpsnr={mpsnr} spsnr={spsnr}"
+        "mmse={mmse} smse={smse}"
     );
-
     assert_memory_swap(&mem_model, &red, &blue, &gray, [1, 16, 1, 1]);
 }
 
@@ -216,53 +200,42 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
     let dir = TestDir::new("world-memory-io");
     let cfg = tiny_cfg(16, 2, 4).with_memory_channels(16).with_reward_done(true);
     let mut rng = Rng::seed(77);
-    let model = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
+    let model = flow_raw(cfg.clone(), 77);
     perturb_layers(&model, 77, 0.2, &["out_conv.", "fuse_out"]);
     let meta = WorldWeightsMeta::new(cfg, OdeSolver::Euler, 2, None).unwrap();
 
     let (x, ctx, t, tau, act, h_in) = (
         Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng),
         Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng),
-        Tensor::from_slice(&[0.25f32], [1]).unwrap(),
-        Tensor::from_slice(&[0.0f32], [1]).unwrap(),
-        Tensor::from_slice(&[1u32, 3], [1, 2]).unwrap(),
+        t_f32(&[0.25], [1]),
+        t_f32(&[0.0], [1]),
+        t_u32(&[1, 3], [1, 2]),
         Tensor::randn([1, 16, 2, 2], 0.0, 0.5, &mut rng),
     );
-    let want = model.predict_velocity_with_memory(&x, &ctx, &t, &tau, &act, Some(&h_in)).unwrap();
-
-    let w_path = dir.path().join("mem.folo");
-    save_world_weights(&w_path, &model, &meta, None).unwrap();
-    for (loaded, lm) in [
-        load_world_weights(&w_path).unwrap(),
-        load_world_weights_from_bytes(write_world_weights_to_bytes(&model, &meta, None).unwrap()).unwrap(),
-    ] {
-        assert_eq!(lm.model.memory_channels, 16);
-        let got = loaded.predict_velocity_with_memory(&x, &ctx, &t, &tau, &act, Some(&h_in)).unwrap();
-        assert_eq!(
-            (bits(&got.velocity), bits(got.memory_out.as_ref().unwrap())),
-            (bits(&want.velocity), bits(want.memory_out.as_ref().unwrap()))
-        );
-    }
-
-    let f16_path = dir.path().join("mem_f16.folo");
-    export_world_f16(&f16_path, &model, &meta, None).unwrap();
-    assert!(!FoloFile::open(&f16_path).unwrap().file_metadata().fused());
-    let (mut f16_m, f16_meta) = load_world_weights(&f16_path).unwrap();
-    assert_eq!(f16_meta.model.memory_channels, 16);
-    let up = f16_m.predict_velocity_with_memory(&x, &ctx, &t, &tau, &act, Some(&h_in)).unwrap();
-    assert_close(&up.velocity, &want.velocity, 2e-2, 2e-2, "f16 vel");
-    assert_close(up.memory_out.as_ref().unwrap(), want.memory_out.as_ref().unwrap(), 2e-2, 2e-2, "f16 mem");
+    let (mut f16_m, want) = verify_world_io_and_f16(
+        dir.path(),
+        "mem",
+        &model,
+        &meta,
+        &x,
+        &ctx,
+        &t,
+        &tau,
+        &act,
+        Some(&h_in),
+        2e-2,
+    );
     if let Some(dev) = gpu_f16() {
         f16_m.to_dtype(DType::F16).unwrap();
         f16_m.to_device(dev).unwrap();
         let gf = f16_m
             .predict_velocity_with_memory(
-                &x.to_dtype(DType::F16).unwrap().to_device(dev).unwrap(),
-                &ctx.to_dtype(DType::F16).unwrap().to_device(dev).unwrap(),
-                &t.to_dtype(DType::F16).unwrap().to_device(dev).unwrap(),
-                &tau.to_dtype(DType::F16).unwrap().to_device(dev).unwrap(),
+                &to_gpu_dt(&x, dev, DType::F16, false),
+                &to_gpu_dt(&ctx, dev, DType::F16, false),
+                &to_gpu_dt(&t, dev, DType::F16, false),
+                &to_gpu_dt(&tau, dev, DType::F16, false),
                 &act.to_device(dev).unwrap(),
-                Some(&h_in.to_dtype(DType::F16).unwrap().to_device(dev).unwrap()),
+                Some(&to_gpu_dt(&h_in, dev, DType::F16, false)),
             )
             .unwrap();
         assert_close(&gf.velocity, &want.velocity, 3e-2, 3e-2, "gpu f16 vel");
@@ -284,33 +257,13 @@ fn weights_io_f16_and_bit_exact_bptt_resume() {
         seed: 123,
         ..tiny_train_cfg(16, 2, 2, 2)
     };
-    let mut full = WorldTrainer::new(bcfg.clone(), ds.clone(), None).unwrap();
-    let sfull = full.train().unwrap();
-
-    let rdir = dir.path().join("resume_run");
-    let s1 = stop_after_epoch(
-        WorldTrainer::new(
-            WorldTrainConfig { save_dir: Some(rdir.clone()), ..bcfg.clone() },
-            ds.clone(),
-            None,
-        )
-        .unwrap(),
-        1,
-    );
-    assert!(s1.epochs_completed == 1 && s1.stopped);
-    let ckpt = rdir.join("weights/last.folo");
-    assert!(
-        WorldTrainer::resume(&ckpt, WorldTrainConfig { bptt_steps: 2, ..bcfg.clone() }, ds.clone(), None)
-            .is_err()
-    );
-    let mut bad_mem = bcfg.clone();
-    bad_mem.model.memory_channels = 8;
-    assert!(WorldTrainer::resume(&ckpt, bad_mem, ds.clone(), None).is_err());
-    let mut res = WorldTrainer::resume(&ckpt, bcfg, ds, None).unwrap();
-    assert_eq!(
-        (res.train().unwrap().final_train_loss.total.to_bits(), state_bits(res.model())),
-        (sfull.final_train_loss.total.to_bits(), state_bits(full.model()))
-    );
+    let (_, ckpt) = verify_bit_exact_resume(&dir.path().join("resume_run"), bcfg.clone(), ds.clone(), None);
+    for bad in [
+        WorldTrainConfig { bptt_steps: 2, ..bcfg.clone() },
+        WorldTrainConfig { model: bcfg.model.clone().with_memory_channels(8), ..bcfg },
+    ] {
+        assert!(WorldTrainer::resume(&ckpt, bad, ds.clone(), None).is_err());
+    }
 }
 
 #[test]
@@ -323,19 +276,17 @@ fn chrono_horizon_and_write_gate_retention() {
     {
         let _ng = no_grad();
         for c in [&cell_chrono, &cell_legacy] {
-            if let Some(ref b) = c.proj_in.bias {
-                b.copy_from(&Tensor::zeros(b.dims())).unwrap();
-            }
-            if let Some(ref b) = c.cand_conv.bias {
+            for b in [&c.proj_in.bias, &c.cand_conv.bias].into_iter().flatten() {
                 b.copy_from(&Tensor::zeros(b.dims())).unwrap();
             }
         }
     }
     let mut rng = Rng::seed(5102);
-    let h0 = Tensor::randn([1, 16, 2, 2], 0.0, 1.0, &mut rng);
-    let blank = Tensor::zeros([1, 16, 2, 2]);
-    let gate_05 = Tensor::full_with([1, 1, 2, 2], 0.05, DType::F32, Device::Cpu).unwrap();
-
+    let (h0, blank, gate_05) = (
+        Tensor::randn([1, 16, 2, 2], 0.0, 1.0, &mut rng),
+        Tensor::zeros([1, 16, 2, 2]),
+        Tensor::full_with([1, 1, 2, 2], 0.05, DType::F32, Device::Cpu).unwrap(),
+    );
     let (mut hl, mut hc, mut hg) = (h0.clone(), h0.clone(), h0.clone());
     {
         let _ng = no_grad();
@@ -347,7 +298,7 @@ fn chrono_horizon_and_write_gate_retention() {
     }
     let slow = |t: &Tensor| t.narrow(1, 8, 8).unwrap().to_vec::<f32>().unwrap();
     let cos = |a: &[f32], b: &[f32]| -> f32 {
-        let (dot, na, nb) = a.iter().zip(b).fold((0.0f64, 0.0f64, 0.0f64), |(d, x, y), (&u, &v)| {
+        let (dot, na, nb) = a.iter().zip(b).fold((0.0f64, 0.0, 0.0), |(d, x, y), (&u, &v)| {
             (d + f64::from(u) * f64::from(v), x + f64::from(u).powi(2), y + f64::from(v).powi(2))
         });
         let denom = na.sqrt() * nb.sqrt();
@@ -356,7 +307,5 @@ fn chrono_horizon_and_write_gate_retention() {
     let h0_s = slow(&h0);
     let leg_ratio =
         slow(&hl).iter().map(|v| v * v).sum::<f32>().sqrt() / h0_s.iter().map(|v| v * v).sum::<f32>().sqrt();
-    assert!(leg_ratio < 1e-5, "legacy decayed ratio {leg_ratio} >= 1e-5");
-    assert!(cos(&h0_s, &slow(&hc)) > 0.50, "chrono 300-step slow-lane cos <= 0.50");
-    assert!(cos(&h0_s, &slow(&hg)) > 0.90, "chrono + write_gate=0.05 slow-lane cos <= 0.90");
+    assert!(leg_ratio < 1e-5 && cos(&h0_s, &slow(&hc)) > 0.50 && cos(&h0_s, &slow(&hg)) > 0.90);
 }

@@ -10,14 +10,12 @@ use std::time::Instant;
 
 use common::{
     GpuBenchEnv, bench_single_rollout, build_latent_flow, d8c8_vae_cfg, nano_latent_cfg, prep_eval, sync,
+    synth_arena_dataset, time_ms,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use folo_data::Split;
-use folo_data::world::{
-    EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind, ScriptedPolicy,
-    WorldDataset, create_env,
-};
+use folo_data::world::{PolicyKind, WorldDataset};
 use folo_nn::Module;
 use folo_world::vae::VaeUpsample;
 use folo_world::{
@@ -25,69 +23,13 @@ use folo_world::{
     WorldVaeTrainer,
 };
 
-fn synth_arena_256(episodes: usize, steps: usize, seed: u64) -> Arc<InMemoryWorldDataset> {
-    let env_cfg =
-        EnvConfig { resolution: [256, 256], fps: 15.0, max_steps: steps as u32 + 4, continuous: Some(false) };
-    let (mut eps, mut space) = (Vec::with_capacity(episodes), None);
-    for ep in 0..episodes {
-        let mut env = create_env("arena", env_cfg.clone()).unwrap();
-        let sp = env.action_space();
-        space = Some(sp.clone());
-        let (mut rng, mut pol) = (
-            folo_data::Rng::derive(&[seed, ep as u64]),
-            ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.25 }),
-        );
-        pol.reset();
-        let init = env.reset(seed + ep as u64);
-        let (mut frames, mut actions, mut info) = (vec![init.frame], Vec::with_capacity(steps), init.info);
-        for _ in 0..steps {
-            let a = pol.act("arena", &sp, &info, &mut rng);
-            let out = env.step(&a);
-            actions.push(a.as_discrete().unwrap());
-            frames.push(out.frame);
-            info = out.info;
-        }
-        eps.push(InMemoryEpisode {
-            id: format!("arena256_{ep:03}"),
-            frames,
-            transitions: EpisodeTransitions {
-                actions_discrete: actions,
-                actions_continuous: Vec::new(),
-                rewards: None,
-                dones: None,
-            },
-            meta_json: None,
-        });
-    }
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: space.unwrap(),
-        fps: 15.0,
-        resolution: [256, 256],
-        has_rewards: false,
-        has_dones: false,
-        episodes: eps,
-    })
-}
-
 fn bench_vae_decode(upsample: VaeUpsample, dtype: DType, dev: Device, iters: usize) {
     let vae = prep_eval(WorldVae::new(d8c8_vae_cfg(upsample), &mut Rng::seed(11)).unwrap(), dtype, dev);
-    let mut z = Tensor::randn([1, 8, 32, 32], 0.0, 0.5, &mut Rng::seed(19));
-    if dtype != DType::F32 {
-        z = z.to_dtype(dtype).unwrap();
-    }
-    let z = z.to_device(dev).unwrap();
+    let z = Tensor::randn_on([1, 8, 32, 32], 0.0, 0.5, dtype, dev, &mut Rng::seed(19)).unwrap();
     let _g = folo_core::no_grad();
-    for _ in 0..4 {
+    let ms = time_ms(dev, 4, iters, |_| {
         let _ = vae.decode(&z).unwrap();
-    }
-    sync(dev);
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        let _ = vae.decode(&z).unwrap();
-    }
-    sync(dev);
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    });
     println!(
         "WorldVae decode 256x256 ({upsample:?}, {dtype}, {} params) | {ms:7.3} ms/decode | {:7.1} FPS",
         vae.num_parameters(),
@@ -109,29 +51,17 @@ fn bench_vae_train_step(
     let mut rng = Rng::seed(99);
     let frames =
         Tensor::randn([8, 3, 256, 256], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap().to_device(dev).unwrap();
-    let run_one = |vae: &WorldVae, rng: &mut Rng| {
+    let ms = time_ms(dev, 2, iters, |_| {
         let l = {
             let _amp = amp.then(folo_core::autocast);
             let (mu, logvar) = vae.encode_dist(&frames).unwrap();
-            let z = vae.reparameterize(&mu, &logvar, rng).unwrap();
+            let z = vae.reparameterize(&mu, &logvar, &mut rng).unwrap();
             let recon = vae.decode_unscaled(&z).unwrap();
             folo_world::VaeLoss::compute(&loss, &recon, &frames, &mu, &logvar).unwrap()
         };
         let _ = l.total.backward().unwrap();
-    };
-    for _ in 0..2 {
-        run_one(&vae, &mut rng);
-    }
-    sync(dev);
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        run_one(&vae, &mut rng);
-    }
-    sync(dev);
-    println!(
-        "{label:<46} | {:7.2} ms/step (batch=8, 256x256)",
-        t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64)
-    );
+    });
+    println!("{label:<46} | {ms:7.2} ms/step (batch=8, 256x256)");
 }
 
 fn bench_vae_recon_psnr(dev: Device, f16_ok: bool) {
@@ -145,36 +75,21 @@ fn bench_vae_recon_psnr(dev: Device, f16_ok: bool) {
         ..Default::default()
     };
     let sota_loss = VaeLossConfig { ssim_weight: 0.25, laplacian_weight: 0.25, ..legacy_loss.clone() };
-    bench_vae_train_step("Nearest + legacy loss (F32)", VaeUpsample::Nearest, legacy_loss, false, dev, 8);
-    bench_vae_train_step(
-        "Nearest + SOTA SSIM/Lap loss (F32)",
-        VaeUpsample::Nearest,
-        sota_loss.clone(),
-        false,
-        dev,
-        8,
-    );
-    bench_vae_train_step(
-        "PixelShuffle + SOTA SSIM/Lap loss (F32)",
-        VaeUpsample::PixelShuffle,
-        sota_loss.clone(),
-        false,
-        dev,
-        8,
-    );
-    if f16_ok {
-        bench_vae_train_step(
-            "PixelShuffle + SOTA SSIM/Lap loss (AMP)",
-            VaeUpsample::PixelShuffle,
-            sota_loss.clone(),
-            true,
-            dev,
-            8,
-        );
+    for (label, up, loss, amp) in [
+        ("Nearest + legacy loss (F32)", VaeUpsample::Nearest, legacy_loss, false),
+        ("Nearest + SOTA SSIM/Lap loss (F32)", VaeUpsample::Nearest, sota_loss.clone(), false),
+        ("PixelShuffle + SOTA SSIM/Lap loss (F32)", VaeUpsample::PixelShuffle, sota_loss.clone(), false),
+        ("PixelShuffle + SOTA SSIM/Lap loss (AMP)", VaeUpsample::PixelShuffle, sota_loss.clone(), true),
+    ] {
+        if !amp || f16_ok {
+            bench_vae_train_step(label, up, loss, amp, dev, 8);
+        }
     }
 
-    let train_ds: Arc<dyn WorldDataset> = synth_arena_256(4, 16, 100);
-    let val_ds: Arc<dyn WorldDataset> = synth_arena_256(2, 12, 200);
+    let pol = PolicyKind::Random { sticky_prob: 0.25 };
+    let train_ds: Arc<dyn WorldDataset> =
+        synth_arena_dataset(Split::Train, 256, 15.0, 4, 16, 100, false, pol.clone());
+    let val_ds: Arc<dyn WorldDataset> = synth_arena_dataset(Split::Train, 256, 15.0, 2, 12, 200, false, pol);
     for (upsample, amp, tag) in [
         (VaeUpsample::Nearest, false, "Nearest + SOTA loss, F32"),
         (

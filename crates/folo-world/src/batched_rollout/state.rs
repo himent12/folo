@@ -12,6 +12,7 @@ use crate::codec::{
 };
 use crate::error::{Result, WorldError};
 use crate::model::symexp_f32;
+use crate::planner::decode_symlog_rewards;
 use crate::rollout::{RolloutState, decode_done_flag_checked, softmax_done_pair_f64};
 
 /// Snapshot of a [`crate::BatchedRolloutEngine`]'s device-resident batched context buffer, action
@@ -67,16 +68,11 @@ impl BatchedRolloutState {
             self.batch_size
         );
         let _ng = no_grad();
-        let context = ensure_tight_dense(&self.context.narrow(0, branch, 1)?)?;
-        let action_history = ensure_tight_dense(&self.action_history.narrow(0, branch, 1)?)?;
-        let memory = match &self.memory {
-            Some(m) => Some(ensure_tight_dense(&m.narrow(0, branch, 1)?)?),
-            None => None,
-        };
+        let slice = |t: &Tensor| ensure_tight_dense(&t.narrow(0, branch, 1)?);
         Ok(RolloutState {
-            context,
-            action_history,
-            memory,
+            context: slice(&self.context)?,
+            action_history: slice(&self.action_history)?,
+            memory: self.memory.as_ref().map(slice).transpose()?,
             step: self.step,
             seed: self.seed,
             rng_counter: self.rng_counter,
@@ -114,23 +110,9 @@ impl BatchedRolloutStep {
     /// Returns [`WorldError::Invalid`] if `reward_tensor` has an unexpected shape, contains any
     /// non-finite prediction, or overflows `f32` under `symexp`.
     pub fn rewards(&self) -> Result<Option<Vec<f32>>> {
-        let Some(vals) = self.download_raw_rewards("rewards")? else {
-            return Ok(None);
-        };
-        let mut rewards = Vec::with_capacity(vals.len());
-        for (branch, raw) in vals.into_iter().enumerate() {
-            invalid_if!(
-                !raw.is_finite(),
-                "BatchedRolloutStep::rewards: branch {branch} contains non-finite symlog reward ({raw})"
-            );
-            let decoded = symexp_f32(raw);
-            invalid_if!(
-                !decoded.is_finite(),
-                "BatchedRolloutStep::rewards: branch {branch} symexp({raw}) overflowed to non-finite ({decoded})"
-            );
-            rewards.push(decoded);
-        }
-        Ok(Some(rewards))
+        self.download_raw_rewards("rewards")?
+            .map(|vals| decode_symlog_rewards(&vals, "BatchedRolloutStep::rewards"))
+            .transpose()
     }
 
     /// Download 2-class done logits for all `B` branches in a single CPU transfer and compute

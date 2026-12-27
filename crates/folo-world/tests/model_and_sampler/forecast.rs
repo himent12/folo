@@ -75,28 +75,23 @@ fn independent(model: impl WorldModel, action: Tensor) {
 
 #[test]
 fn antithetic_trajectories_share_only_the_incoming_memory() {
-    let unet = tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
-    independent(FlowWorldModel::new(unet, &mut Rng::seed(377)).unwrap(), t_u32(&[2, 3, 1, 4], [2, 2]));
+    independent(
+        flow_raw(tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true), 377),
+        t_u32(&[2, 3, 1, 4], [2, 2]),
+    );
     let mut dit = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
     dit.base.action = WorldActionConfig::Continuous { dim: 2 };
-    independent(
-        folo_world::DiTWorldModel::new(dit, &mut Rng::seed(17)).unwrap(),
-        Tensor::randn([2, 2, 2], 0., 0.45, &mut Rng::seed(55)),
-    );
+    independent(dit_raw(dit, 17), Tensor::randn([2, 2, 2], 0., 0.45, &mut Rng::seed(55)));
 }
 
 #[test]
 fn antithetic_plan_does_not_replay_a_previous_single_trajectory() {
     let Some(dev) = gpu() else { return };
     let _guard = no_grad();
-    let model = FlowWorldModel::new(
-        tiny_cfg(16, 2, 4).with_memory_channels(8).with_reward_done(true),
-        &mut Rng::seed(53),
-    )
-    .unwrap();
+    let model = flow_raw(tiny_cfg(16, 2, 4).with_memory_channels(8).with_reward_done(true), 53);
     randomize_zero_init_layers(&model, 723, 0.04);
     let base = SampleConfig::new(OdeSolver::Euler, 1);
-    let build = || RolloutEngine::new(clone_flow_model(&model, dev), base, 991).unwrap();
+    let build = || rollout_e(clone_flow_model(&model, dev), base, 991);
     let (mut planned, mut eager) = (build(), build());
     eager.set_plans_enabled(false);
     let imgs = synth_images(16, &[5, 13]);

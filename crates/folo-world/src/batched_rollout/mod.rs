@@ -24,6 +24,8 @@ use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
 pub(crate) use self::core::BatchedRolloutCore;
+#[doc(hidden)]
+pub use self::helpers::{empty_batched_action_history, encode_single_action_tensor, null_action_step_tensor};
 pub use self::state::{BatchedRolloutState, BatchedRolloutStep};
 
 /// How per-step Gaussian noise `z0` is sampled across the `B` parallel branches of a

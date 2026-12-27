@@ -19,6 +19,15 @@ pub struct FoloWorld {
     inner: Rc<WorldRuntime>,
 }
 
+impl FoloWorld {
+    fn run_gen<F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static>(
+        &self,
+        f: impl FnOnce(Rc<WorldRuntime>, u64) -> F,
+    ) -> Promise {
+        wasm_bindgen_futures::future_to_promise(f(self.inner.clone(), self.inner.generation()))
+    }
+}
+
 #[wasm_bindgen]
 impl FoloWorld {
     /// Load a `.folo` (`folo.task = "world"`) file (`Uint8Array` or `ArrayBuffer`) onto WebGPU or the CPU.
@@ -99,32 +108,31 @@ impl FoloWorld {
     /// Advance the world model by one step. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub fn step(&self, action: JsValue, options_: Option<JsValue>) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
-        wasm_bindgen_futures::future_to_promise(async move {
+        self.run_gen(|inner, g| async move {
             let act = parse_world_action(&action, "step")?;
             let opts = parse_world_step_options(options_.as_ref())?;
-            step_output_to_js(inner.step_action_at(act, opts, Some(entry_gen)).await.map_err(js_err)?)
+            step_output_to_js(inner.step_action_at(act, opts, Some(g)).await.map_err(js_err)?)
         })
     }
 
     /// Run GPU/CPU MPC planning without mutating the rollout state. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub fn plan(&self, options_: Option<JsValue>) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
-        wasm_bindgen_futures::future_to_promise(async move {
+        self.run_gen(|inner, g| async move {
             let opts = parse_world_plan_options(options_.as_ref())?;
-            to_js(&inner.plan_at(opts, Some(entry_gen)).await.map_err(js_err)?)
+            to_js(&inner.plan_at(opts, Some(g)).await.map_err(js_err)?)
         })
     }
 
     /// Plan and immediately execute the recommended action. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(js_name = planAndStep, skip_typescript)]
     pub fn plan_and_step(&self, plan_options: Option<JsValue>, step_options: Option<JsValue>) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
-        wasm_bindgen_futures::future_to_promise(async move {
-            let p_opts = parse_world_plan_options(plan_options.as_ref())?;
-            let s_opts = parse_world_step_options(step_options.as_ref())?;
-            let out = inner.plan_and_step_at(p_opts, s_opts, Some(entry_gen)).await.map_err(js_err)?;
+        self.run_gen(|inner, g| async move {
+            let (p_opts, s_opts) = (
+                parse_world_plan_options(plan_options.as_ref())?,
+                parse_world_step_options(step_options.as_ref())?,
+            );
+            let out = inner.plan_and_step_at(p_opts, s_opts, Some(g)).await.map_err(js_err)?;
             plan_and_step_to_js(&out.plan, step_output_to_js(out.step)?)
         })
     }

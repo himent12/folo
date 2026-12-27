@@ -16,17 +16,27 @@ use crate::world::{WorldPrecision, WorldPrecisionChoice};
 
 pub(crate) use codec::*;
 
-/// Implement [`std::fmt::Display`] by delegating to `self.as_str()`.
-macro_rules! impl_display_as_str {
-    ($ty:ty) => {
+/// Implement `pub const fn as_str(self) -> &'static str` and optional [`std::fmt::Display`] for an enum.
+macro_rules! impl_enum_str {
+    ($ty:ty, doc = $doc:literal, display = $disp:tt { $($var:ident => $s:literal),+ $(,)? }) => {
+        impl $ty {
+            #[doc = $doc]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $s,)+ }
+            }
+        }
+        $crate::runtime::impl_enum_str!(@disp $ty, $disp);
+    };
+    (@disp $ty:ty, true) => {
         impl ::std::fmt::Display for $ty {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(self.as_str())
             }
         }
     };
+    (@disp $ty:ty, false) => {};
 }
-pub(crate) use impl_display_as_str;
+pub(crate) use impl_enum_str;
 
 /// Generate identical runtime accessor & lifecycle forwarding methods for `WorldRuntime` and `OmniRuntime`.
 macro_rules! impl_runtime_accessors {
@@ -500,27 +510,16 @@ mod tests {
 
         let lb = Letterbox::compute(64, 32, 32, 32, &LetterboxOptions::default());
         let fit = FrameFit::Letterbox(lb);
-        let mut boxes = vec![
-            ScoredBox { class: 0, name: "a".into(), score: 0.9, x1: 8.0, y1: 12.0, x2: 16.0, y2: 20.0 },
-            ScoredBox {
-                class: 0,
-                name: "nan".into(),
-                score: f32::NAN,
-                x1: 8.0,
-                y1: 12.0,
-                x2: 16.0,
-                y2: 20.0,
-            },
-            ScoredBox {
-                class: 0,
-                name: "inf".into(),
-                score: 0.8,
-                x1: f32::INFINITY,
-                y1: 12.0,
-                x2: 16.0,
-                y2: 20.0,
-            },
-        ];
+        let mk = |name: &str, score, x1| ScoredBox {
+            class: 0,
+            name: name.into(),
+            score,
+            x1,
+            y1: 12.0,
+            x2: 16.0,
+            y2: 20.0,
+        };
+        let mut boxes = vec![mk("a", 0.9, 8.0), mk("nan", f32::NAN, 8.0), mk("inf", 0.8, f32::INFINITY)];
         fit.unmap_boxes(&mut boxes);
         assert_eq!(boxes.len(), 1);
         assert_eq!((boxes[0].x1, boxes[0].y1, boxes[0].x2, boxes[0].y2), (16.0, 8.0, 32.0, 24.0));

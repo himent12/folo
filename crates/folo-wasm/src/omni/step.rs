@@ -268,13 +268,12 @@ impl OmniRuntime {
 
 fn nms_from_detect_options(opts: &DetectOptions) -> Result<NmsConfig, String> {
     validate_detect_params(opts.conf, opts.iou, opts.max_det)?;
-    let per_class_conf = match opts.per_class_conf.as_ref() {
-        Some(map) => {
-            validate_per_class_conf(map).map_err(err)?;
-            (!map.is_empty()).then(|| map.clone())
-        }
-        None => None,
-    };
+    let per_class_conf = opts
+        .per_class_conf
+        .as_ref()
+        .map(|m| validate_per_class_conf(m).map_err(err).map(|()| (!m.is_empty()).then(|| m.clone())))
+        .transpose()?
+        .flatten();
     Ok(NmsConfig {
         conf: opts.conf,
         iou: opts.iou,
@@ -307,18 +306,14 @@ mod tests {
 
     #[test]
     fn detections_to_scored_boxes_drops_non_finite_entries() {
-        let dets = vec![
-            Detection { bbox: Xyxy { x1: 1.0, y1: 2.0, x2: 10.0, y2: 20.0 }, score: 0.9, class: 0 },
-            Detection { bbox: Xyxy { x1: f32::NAN, y1: 2.0, x2: 10.0, y2: 20.0 }, score: 0.8, class: 0 },
-            Detection { bbox: Xyxy { x1: 1.0, y1: 2.0, x2: f32::INFINITY, y2: 20.0 }, score: 0.7, class: 0 },
-            Detection {
-                bbox: Xyxy { x1: 1.0, y1: 2.0, x2: 10.0, y2: 20.0 },
-                score: f32::NEG_INFINITY,
-                class: 0,
-            },
-        ];
+        let dets = [
+            (1.0, 2.0, 10.0, 20.0, 0.9),
+            (f32::NAN, 2.0, 10.0, 20.0, 0.8),
+            (1.0, 2.0, f32::INFINITY, 20.0, 0.7),
+            (1.0, 2.0, 10.0, 20.0, f32::NEG_INFINITY),
+        ]
+        .map(|(x1, y1, x2, y2, score)| Detection { bbox: Xyxy { x1, y1, x2, y2 }, score, class: 0 });
         let boxes = detections_to_scored_boxes(&dets, &["player".into()]);
-        assert_eq!(boxes.len(), 1);
-        assert_eq!((boxes[0].name.as_str(), boxes[0].score), ("player", 0.9));
+        assert_eq!((boxes.len(), boxes[0].name.as_str(), boxes[0].score), (1, "player", 0.9));
     }
 }

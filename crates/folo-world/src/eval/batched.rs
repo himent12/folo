@@ -78,19 +78,32 @@ struct ChunkStepOut {
     z0: Option<Tensor>,
 }
 
-struct StepSpec<'a> {
-    actions: &'a mut Batch<Action>,
-    seeds: &'a [u64],
-    rng_counter: u64,
-    sample: &'a SampleConfig,
+#[derive(Clone, Copy)]
+struct StepOpts {
     decode_frames: bool,
-    need_rew: bool,
-    need_done: bool,
+    heads: (bool, bool),
     keep_z0: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkMeta<'a> {
+    seeds: &'a [u64],
+    sample: &'a SampleConfig,
     padded_b: usize,
 }
 
 impl<'a, W: WorldModel> EvalRunner<'a, W> {
+    fn new(
+        engine: &'a mut RolloutEngine<W>,
+        pool: Option<&'a mut BatchedCorePool>,
+        use_batched: bool,
+    ) -> Self {
+        match pool {
+            Some(p) if use_batched => Self::Batched { model: engine.model(), pool: p },
+            _ => Self::Single(engine),
+        }
+    }
+
     fn model(&self) -> &W {
         match self {
             Self::Single(eng) => eng.model(),
@@ -98,9 +111,9 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
         }
     }
 
-    fn needs_padding(&self) -> bool {
+    fn padded_len(&self, full: usize, active: usize) -> usize {
         // Querying the device may walk the model. A single stream is never padded.
-        matches!(self, Self::Batched { model, .. } if !model.device().is_cpu())
+        if matches!(self, Self::Batched { model, .. } if !model.device().is_cpu()) { full } else { active }
     }
 
     fn reset_chunk(
@@ -114,8 +127,7 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
             Self::Single(eng) => eng.reset_frames_with_actions(specs[0].0, specs[0].1, Some(seed))?,
             Self::Batched { model, pool } => {
                 if specs.len() < padded_b {
-                    let first = specs[0];
-                    specs.resize(padded_b, first);
+                    specs.resize(padded_b, specs[0]);
                     seeds.resize(padded_b, seed);
                 }
                 pool.get_or_create(*model, padded_b, seed)?.reset_batch_frames_with_actions(
@@ -137,45 +149,51 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
         }
     }
 
-    fn step_chunk(&mut self, s: StepSpec<'_>, timer: Option<&mut StepTimer>) -> Result<ChunkStepOut> {
+    fn step_chunk(
+        &mut self,
+        actions: &mut Batch<Action>,
+        meta: ChunkMeta<'_>,
+        rng_counter: u64,
+        opts: StepOpts,
+        timer: Option<&mut StepTimer>,
+    ) -> Result<ChunkStepOut> {
         match self {
             Self::Single(eng) => {
                 let t0 = timer.as_ref().map(|t| t.mark());
-                let pred = eng.step_with_config(&s.actions[0], s.sample)?;
-                let checked = if s.decode_frames { pred.frame_image_checked()? } else { None };
+                let pred = eng.step_with_config(&actions[0], meta.sample)?;
+                let checked = if opts.decode_frames { pred.frame_image_checked()? } else { None };
                 if let (Some(tm), Some(mark)) = (timer, t0) {
                     tm.record(mark);
                 }
                 // The single-stream timer excludes fallback decoding and result packing.
                 let frames = match checked {
                     Some(img) => Some(Batch::from_buf([(true, img)])),
-                    None if s.decode_frames => Some(Batch::from_buf([(false, pred.frame_image()?)])),
+                    None if opts.decode_frames => Some(Batch::from_buf([(false, pred.frame_image()?)])),
                     None => None,
                 };
-                let rewards = if s.need_rew { pred.reward()?.map(|r| Batch::from_buf([r])) } else { None };
+                let rewards = if opts.heads.0 { pred.reward()?.map(|r| Batch::from_buf([r])) } else { None };
                 let dones =
-                    if s.need_done { pred.done_checked()?.map(|d| Batch::from_buf([d])) } else { None };
+                    if opts.heads.1 { pred.done_checked()?.map(|d| Batch::from_buf([d])) } else { None };
                 Ok(ChunkStepOut { frames, rewards, dones, z0: None })
             }
             Self::Batched { model, pool } => {
-                let active_len = s.actions.len();
-                s.actions.resize_with(s.padded_b, || default_valid_action(&model.config().action));
-                let core = pool.get_or_create(*model, s.padded_b, s.seeds[0])?;
+                let active_len = actions.len();
+                actions.resize_with(meta.padded_b, || default_valid_action(&model.config().action));
+                let core = pool.get_or_create(*model, meta.padded_b, meta.seeds[0])?;
                 let (device, dtype) = (core.device(), core.dtype());
                 let t0 = timer.as_ref().map(|t| t.mark());
-                let z0 = build_per_branch_z0(*model, s.seeds, s.rng_counter, s.sample, device, dtype)?;
-                let z0_saved = s.keep_z0.then(|| z0.clone());
-                let pred = core.step_batch_inner(*model, s.actions, Some(z0), s.sample, s.decode_frames)?;
-                let frames = s.decode_frames.then(|| pred.frame_images_checked()).transpose()?;
+                let z0 = build_per_branch_z0(*model, meta.seeds, rng_counter, meta.sample, device, dtype)?;
+                let z0_saved = opts.keep_z0.then(|| z0.clone());
+                let pred =
+                    core.step_batch_inner(*model, actions, Some(z0), meta.sample, opts.decode_frames)?;
+                let frames = opts.decode_frames.then(|| pred.frame_images_checked()).transpose()?;
                 if let (Some(tm), Some(mark)) = (timer, t0) {
                     tm.record_batch(mark, active_len as u64);
                 }
-                let rewards = if s.need_rew { pred.rewards_raw()? } else { None };
-                let dones = if s.need_done { pred.dones_checked()? } else { None };
                 Ok(ChunkStepOut {
                     frames: frames.map(Batch::from_vec),
-                    rewards: rewards.map(Batch::from_vec),
-                    dones: dones.map(Batch::from_vec),
+                    rewards: if opts.heads.0 { pred.rewards_raw()?.map(Batch::from_vec) } else { None },
+                    dones: if opts.heads.1 { pred.dones_checked()?.map(Batch::from_vec) } else { None },
                     z0: z0_saved,
                 })
             }
@@ -405,78 +423,54 @@ pub(super) fn evaluate_env_episodes<W: WorldModel>(
     let total_eps = cfg.max_episodes;
     let use_batched = pool.is_some() && total_eps > 1;
     let batch_size = if use_batched { cfg.eval_batch_size.min(total_eps) } else { 1 };
-    let mut runner = match pool {
-        Some(p) if use_batched => EvalRunner::Batched { model: engine.model(), pool: p },
-        _ => EvalRunner::Single(engine),
-    };
+    let mut runner = EvalRunner::new(engine, pool, use_batched);
     let ctx_len = runner.model().config().context_len;
-    let is_gpu = runner.needs_padding();
-
-    struct EnvSlot {
-        w: EnvWarmup,
-        ctx_last: Image,
-        pred_prev: Image,
-        gt_prev: Image,
-    }
 
     for ep_start in (0..total_eps).step_by(batch_size) {
         let ep_end = (ep_start + batch_size).min(total_eps);
-        let active_len = ep_end - ep_start;
-        let padded_b = if is_gpu { batch_size } else { active_len };
+        let (active_len, padded_b) = (ep_end - ep_start, runner.padded_len(batch_size, ep_end - ep_start));
 
         let mut slots = Batch::with_capacity(active_len);
         let mut raw_seeds = Batch::with_capacity(padded_b);
         for ep_idx in ep_start..ep_end {
-            let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
             let w = warmup_env_prefix(
                 env_name,
                 env_cfg,
-                ep_seed,
+                mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]),
                 &[cfg.seed, 0xE7A1_0002, ep_idx as u64],
                 ctx_len,
             )?;
             let ctx_last = w.ctx_frames.last().expect("non-empty").clone();
-            slots.push(EnvSlot { w, pred_prev: ctx_last.clone(), gt_prev: ctx_last.clone(), ctx_last });
+            slots.push((w, ctx_last.clone(), ctx_last.clone(), ctx_last));
             raw_seeds.push(mix_seed(&[cfg.seed, ep_idx as u64]));
         }
 
-        let ep_specs: Batch<(&[Image], &[Action])> =
-            slots.iter().map(|s| (s.w.ctx_frames.as_slice(), s.w.ctx_actions.as_slice())).collect();
+        let ep_specs: Batch<_> =
+            slots.iter().map(|s| (s.0.ctx_frames.as_slice(), s.0.ctx_actions.as_slice())).collect();
         let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
+        let meta = ChunkMeta { seeds: &seeds, sample: &cfg.sample, padded_b };
+        let opts = StepOpts { decode_frames: true, heads: (true, true), keep_z0: false };
 
         for step_i in 0..cfg.horizon {
             let mut step_actions = Batch::with_capacity(padded_b);
             let mut gts = Batch::with_capacity(active_len);
-            for slot in &mut slots {
-                let a = slot.w.policy.act(env_name, &slot.w.space, &slot.w.cur_info, &mut slot.w.pol_rng);
-                let gt = slot.w.env.step(&a);
-                slot.w.cur_info = gt.info.clone();
+            for (w, ..) in &mut slots {
+                let a = w.policy.act(env_name, &w.space, &w.cur_info, &mut w.pol_rng);
+                let gt = w.env.step(&a);
+                w.cur_info = gt.info.clone();
                 step_actions.push(a);
                 gts.push(gt);
             }
-            let step = runner.step_chunk(
-                StepSpec {
-                    actions: &mut step_actions,
-                    seeds: &seeds,
-                    rng_counter: step_i as u64,
-                    sample: &cfg.sample,
-                    decode_frames: true,
-                    need_rew: true,
-                    need_done: true,
-                    keep_z0: false,
-                    padded_b,
-                },
-                Some(out.timer),
-            )?;
-            for ((slot_idx, slot), (gt, (is_finite, pred_img))) in
+            let step = runner.step_chunk(&mut step_actions, meta, step_i as u64, opts, Some(out.timer))?;
+            for ((slot_idx, (w, pred_prev, gt_prev, ctx_last)), (gt, (is_finite, pred_img))) in
                 slots.iter_mut().enumerate().zip(gts.into_iter().zip(step.frames.expect("env frames")))
             {
                 out.record_step(
                     step_i,
-                    &slot.ctx_last,
-                    &mut slot.pred_prev,
-                    &mut slot.gt_prev,
-                    &mut slot.w.prefix_terminated,
+                    ctx_last,
+                    pred_prev,
+                    gt_prev,
+                    &mut w.prefix_terminated,
                     is_finite,
                     pred_img,
                     gt,
@@ -503,15 +497,10 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
     if total_pairs == 0 {
         return Ok((0.0, 0.0));
     }
-    let ctx_len = engine.model().config().context_len;
-    let cf_h = cfg.counterfactual_horizon;
+    let (ctx_len, cf_h) = (engine.model().config().context_len, cfg.counterfactual_horizon);
     let dummy = pool.as_ref().map(|_| default_valid_action(&engine.model().config().action));
-    let is_gpu = pool.is_some() && !engine.model().device().is_cpu();
     let pairs_per_chunk = if pool.is_some() { (cfg.eval_batch_size / 2).max(1).min(total_pairs) } else { 1 };
-    let mut runner = match pool {
-        Some(p) => EvalRunner::Batched { model: engine.model(), pool: p },
-        None => EvalRunner::Single(engine),
-    };
+    let mut runner = EvalRunner::new(engine, pool, true);
     let (mut eligible, mut matched, mut div_sum) = (0u64, 0u64, 0.0f64);
 
     for pair_start in (0..total_pairs).step_by(pairs_per_chunk) {
@@ -559,7 +548,7 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
             }
             EvalRunner::Batched { .. } => {
                 let dummy = dummy.as_ref().expect("batched rollout");
-                let padded_branches = (if is_gpu { pairs_per_chunk } else { active_pairs }) * 2;
+                let padded_branches = runner.padded_len(pairs_per_chunk, active_pairs) * 2;
                 let mut ep_specs = Batch::with_capacity(padded_branches);
                 let mut raw_seeds = Batch::with_capacity(padded_branches);
                 for (f, a, seed) in &warmups {
@@ -569,6 +558,8 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                     }
                 }
                 let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_branches)?;
+                let meta = ChunkMeta { seeds: &seeds, sample: &cfg.sample, padded_b: padded_branches };
+                let opts = StepOpts { decode_frames: true, heads: (false, false), keep_z0: false };
                 for t in 0..cf_h {
                     if !pairs.iter().any(|p| p.6) {
                         break;
@@ -579,20 +570,7 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
                         acts.push(b1.clone());
                         acts.push(b2.clone());
                     }
-                    let step = runner.step_chunk(
-                        StepSpec {
-                            actions: &mut acts,
-                            seeds: &seeds,
-                            rng_counter: t as u64,
-                            sample: &cfg.sample,
-                            decode_frames: true,
-                            need_rew: false,
-                            need_done: false,
-                            keep_z0: false,
-                            padded_b: padded_branches,
-                        },
-                        None,
-                    )?;
+                    let step = runner.step_chunk(&mut acts, meta, t as u64, opts, None)?;
                     let mut iter = step.frames.expect("cf frames").into_iter();
                     for (_, _, _, _, p1, p2, fin) in &mut pairs {
                         let ((f1, i1), (f2, i2)) = (iter.next().unwrap(), iter.next().unwrap());
@@ -647,17 +625,16 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
     let use_batched = cfg.eval_batch_size > 1 && qualifying.len() > 1;
     let batch_size = if use_batched { cfg.eval_batch_size.min(qualifying.len()) } else { 1 };
     let mut pool = use_batched.then(|| BatchedCorePool::new(cfg.sample, engine.plans_enabled()));
-    let mut runner = match pool.as_mut() {
-        Some(p) => EvalRunner::Batched { model: engine.model(), pool: p },
-        None => EvalRunner::Single(engine),
-    };
+    let mut runner = EvalRunner::new(engine, pool.as_mut(), use_batched);
 
-    let ctx_len = runner.model().config().context_len;
-    let target_size = runner.model().config().image_size;
-    let h_steps = cfg.horizon;
-    let space = ds.action_space();
-    let is_gpu = runner.needs_padding();
+    let (ctx_len, target_size, h_steps, space) = (
+        runner.model().config().context_len,
+        runner.model().config().image_size,
+        cfg.horizon,
+        ds.action_space(),
+    );
     let initial_end_t = ctx_len - 1 + h_steps;
+    let is_gpu = runner.padded_len(2, 1) == 2;
 
     let mut terminal_probes: Batch<(usize, usize, usize, usize, bool)> = Batch::new();
 
@@ -709,6 +686,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
         let ep_specs: Batch<(&[Image], &[Action])> =
             slots.iter().map(|s| (s.ctx_frames.as_slice(), s.ctx_actions.as_slice())).collect();
         let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
+        let meta = ChunkMeta { seeds: &seeds, sample: &cfg.sample, padded_b };
         let need_acs_budget = out.acs_pairs < cfg.counterfactual_pairs as u64;
         let initial_state = need_acs_budget.then(|| runner.fork_chunk(padded_b, seeds[0])).transpose()?;
         let mut step0_z0: Option<Tensor> = None;
@@ -722,20 +700,13 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                 step_actions.push(extract_action(&q.trans, space, t_idx));
                 gt_frames.push(fit_frame(ds.get_frame(q.ep, ctx_len + step_i)?, target_size));
             }
-            let step = runner.step_chunk(
-                StepSpec {
-                    actions: &mut step_actions,
-                    seeds: &seeds,
-                    rng_counter: step_i as u64,
-                    sample: &cfg.sample,
-                    decode_frames: true,
-                    need_rew: any_has_rew,
-                    need_done: any_has_done,
-                    keep_z0: step_i == 0 && need_acs_budget,
-                    padded_b,
-                },
-                Some(&mut out.timer),
-            )?;
+            let opts = StepOpts {
+                decode_frames: true,
+                heads: (any_has_rew, any_has_done),
+                keep_z0: step_i == 0 && need_acs_budget,
+            };
+            let step =
+                runner.step_chunk(&mut step_actions, meta, step_i as u64, opts, Some(&mut out.timer))?;
             if step_i == 0 && need_acs_budget {
                 step0_z0 = step.z0;
             }
@@ -803,18 +774,13 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                     }
                     (EvalRunner::Batched { model, pool }, ChunkSnapshot::Batched(init_state)) => {
                         let z0_first = step0_z0.expect("saved step-0 z0");
-                        if is_gpu || eligible_acs.len() == padded_b {
-                            let core = pool.get_or_create(*model, padded_b, seeds[0])?;
-                            core.restore_state(*model, init_state)?;
-                            let mut alt_actions =
-                                vec![default_valid_action(&model.config().action); padded_b];
-                            for (slot_idx, _, _, alt) in &eligible_acs {
-                                alt_actions[*slot_idx] = alt.clone();
+                        let full = is_gpu || eligible_acs.len() == padded_b;
+                        let (run_b, run_seed, run_state, alt_actions, run_z0) = if full {
+                            let mut alt = vec![default_valid_action(&model.config().action); padded_b];
+                            for (slot_idx, _, _, a) in &eligible_acs {
+                                alt[*slot_idx] = a.clone();
                             }
-                            let all = core
-                                .step_batch_inner(*model, &alt_actions, Some(z0_first), &cfg.sample, true)?
-                                .frame_images_checked()?;
-                            (Batch::from_vec(all), true)
+                            (padded_b, seeds[0], init_state, alt, z0_first)
                         } else {
                             let sub_slots: Vec<usize> = eligible_acs.iter().map(|(i, ..)| *i).collect();
                             let sub_state = gather_state_subset(&init_state, &sub_slots)?;
@@ -823,16 +789,15 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                                 let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
                                 z0_first.index_select(0, &Tensor::from_vec(ids, [sub_slots.len()])?)?
                             };
-                            let alt_actions: Vec<Action> =
-                                eligible_acs.iter().map(|(_, _, _, a)| a.clone()).collect();
-                            let sub_core =
-                                pool.get_or_create(*model, sub_slots.len(), seeds[sub_slots[0]])?;
-                            sub_core.restore_state(*model, sub_state)?;
-                            let sub = sub_core
-                                .step_batch_inner(*model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
-                                .frame_images_checked()?;
-                            (Batch::from_vec(sub), false)
-                        }
+                            let alt = eligible_acs.iter().map(|(_, _, _, a)| a.clone()).collect();
+                            (sub_slots.len(), seeds[sub_slots[0]], sub_state, alt, sub_z0)
+                        };
+                        let core = pool.get_or_create(*model, run_b, run_seed)?;
+                        core.restore_state(*model, run_state)?;
+                        let imgs = core
+                            .step_batch_inner(*model, &alt_actions, Some(run_z0), &cfg.sample, true)?
+                            .frame_images_checked()?;
+                        (Batch::from_vec(imgs), full)
                     }
                     _ => unreachable!(),
                 };
@@ -890,6 +855,7 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
             let ep_specs: Batch<(&[Image], &[Action])> =
                 ctx_data.iter().map(|(f, a)| (f.as_slice(), a.as_slice())).collect();
             let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
+            let meta = ChunkMeta { seeds: &seeds, sample: &cfg.sample, padded_b };
 
             // The single-stream probe advances through the overlap without reading its heads.
             let skip = if use_batched { 0 } else { initial_end_t.saturating_sub(probe_chunk[0].2) };
@@ -898,20 +864,12 @@ pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
                 for &(qi, _, pft, ..) in probe_chunk {
                     step_actions.push(extract_action(&qualifying[qi].trans, space, pft + step_i));
                 }
-                let step = runner.step_chunk(
-                    StepSpec {
-                        actions: &mut step_actions,
-                        seeds: &seeds,
-                        rng_counter: step_i as u64,
-                        sample: &cfg.sample,
-                        decode_frames: false,
-                        need_rew: step_i >= skip && any_has_rew,
-                        need_done: step_i >= skip,
-                        keep_z0: false,
-                        padded_b,
-                    },
-                    None,
-                )?;
+                let opts = StepOpts {
+                    decode_frames: false,
+                    heads: (step_i >= skip && any_has_rew, step_i >= skip),
+                    keep_z0: false,
+                };
+                let step = runner.step_chunk(&mut step_actions, meta, step_i as u64, opts, None)?;
                 for (slot_idx, &(qual_idx, _, probe_first_t, _, has_rew)) in probe_chunk.iter().enumerate() {
                     let t_idx = probe_first_t + step_i;
                     if t_idx >= initial_end_t {

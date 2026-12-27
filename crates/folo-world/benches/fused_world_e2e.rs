@@ -5,48 +5,26 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::time::Instant;
-
-use common::{GpuBenchEnv, prep_eval, sync};
+use common::{
+    GpuBenchEnv, alternating_rounds, dit_cfg, median_f64, perturb_named, prep_eval, sync, to_cpu_f32,
+    trace_ops,
+};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::Module;
 use folo_world::model::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
 use folo_world::{
-    BatchedRolloutEngine, DiTScale, DiTWorldConfig, DiTWorldModel, FlowWorldModel, OdeSolver, RolloutEngine,
-    SampleConfig, WorldActionConfig, WorldModel, WorldModelConfig, WorldScale,
+    BatchedRolloutEngine, DiTScale, DiTWorldModel, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig,
+    WorldActionConfig, WorldModel, WorldModelConfig, WorldScale,
 };
 
-fn perturb_zero_inits(m: &dyn Module, seed: u64, std: f32) {
-    let mut rng = Rng::seed(seed);
-    let _ng = no_grad();
-    for (name, p) in m.named_parameters() {
-        if name.contains("film.proj.")
-            || name.contains("out_film.proj.")
-            || name.contains("out_conv.")
-            || name.contains("adaln.proj.")
-            || name.contains("final_film.proj.")
-            || name.contains("final_proj.")
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, std, &mut rng)).unwrap();
-        }
-    }
-}
-
+const ZERO_INIT_PATS: &[&str] =
+    &["film.proj.", "out_film.proj.", "out_conv.", "adaln.proj.", "final_film.proj.", "final_proj."];
 const PAIRS: usize = 5;
 const WARMUP: usize = 4;
 
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.total_cmp(b));
-    let n = v.len();
-    if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
-}
-
 fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
-    let av = a.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-    let bv = b.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-    av.into_iter().zip(bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    to_cpu_f32(a).into_iter().zip(to_cpu_f32(b)).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
 // Single rollouts set the attention override explicitly. Batched Flow measurements
@@ -89,31 +67,18 @@ impl Workload {
             }
             sync(dev);
         }
-        let mut ms = [Vec::with_capacity(PAIRS), Vec::with_capacity(PAIRS)];
-        for p in 0..PAIRS {
-            for j in 0..2 {
-                let on = (p + j) % 2 == 1;
-                self.select(on);
-                let engine = if on { &mut *fused } else { &mut *base };
-                sync(dev);
-                let start = Instant::now();
-                for i in 0..repeats {
-                    step(engine, p * repeats + i);
-                }
-                sync(dev);
-                let elapsed = start.elapsed().as_secs_f64() * 1000.0 / repeats as f64;
-                ms[usize::from(on)].push(elapsed);
-            }
-        }
+        let mut ms = alternating_rounds(dev, PAIRS, repeats, 1000.0, |i, step_idx| {
+            let on = i == 1;
+            self.select(on);
+            step(if on { &mut *fused } else { &mut *base }, step_idx);
+        });
         self.reset_rope();
         set_fused_world_ops_override(None);
-        let [base_ms, fused_ms] = ms;
-        (median(base_ms), median(fused_ms))
+        (median_f64(&mut ms[0]), median_f64(&mut ms[1]))
     }
 }
 
 struct Suite {
-    ctx: folo_gpu::GpuContext,
     dev: Device,
 }
 
@@ -128,93 +93,78 @@ impl Suite {
         build: impl Fn() -> W,
     ) {
         let dev = self.dev;
-        let m_base = build();
-        let m_fused = build();
+        let (m_base, m_fused) = (build(), build());
         let (_, _, h, w) = init_ctx.dims4().unwrap();
         let (batch, seed) = match workload {
             Workload::Single { .. } => (1, 901),
             Workload::Batched(n) => (n, 902),
         };
-        let x = Tensor::randn([batch, 3, h, w], 0.0, 0.5, &mut Rng::seed(seed))
-            .to_dtype(m_base.weight_dtype())
+        let dt = m_base.weight_dtype();
+        let (x, context, t, tau, action) = (
+            Tensor::randn_on([batch, 3, h, w], 0.0, 0.5, dt, dev, &mut Rng::seed(seed)).unwrap(),
+            Tensor::cat(&vec![init_ctx.clone(); batch], 0)
+                .unwrap()
+                .to_dtype(dt)
+                .unwrap()
+                .to_device(dev)
+                .unwrap(),
+            Tensor::full([batch], 0.5f32).to_device(dev).unwrap(),
+            Tensor::zeros([batch]).to_device(dev).unwrap(),
+            Tensor::from_vec(
+                if batch == 1 { vec![1u32, 2, 3, 4] } else { vec![1u32; batch * 4] },
+                [batch, 4],
+            )
             .unwrap()
             .to_device(dev)
-            .unwrap();
-        let (context, t, tau, action) = match workload {
-            Workload::Single { .. } => (
-                init_ctx.to_dtype(m_base.weight_dtype()).unwrap().to_device(dev).unwrap(),
-                Tensor::from_slice(&[0.5f32], [1]).unwrap().to_device(dev).unwrap(),
-                Tensor::from_slice(&[0.0f32], [1]).unwrap().to_device(dev).unwrap(),
-                Tensor::from_slice(&[1u32, 2, 3, 4], [1, 4]).unwrap().to_device(dev).unwrap(),
-            ),
-            Workload::Batched(n) => (
-                Tensor::cat(&vec![init_ctx.clone(); n], 0)
-                    .unwrap()
-                    .to_dtype(m_base.weight_dtype())
-                    .unwrap()
-                    .to_device(dev)
-                    .unwrap(),
-                Tensor::full([n], 0.5f32).to_device(dev).unwrap(),
-                Tensor::zeros([n]).to_device(dev).unwrap(),
-                Tensor::from_vec(vec![1u32; n * 4], [n, 4]).unwrap().to_device(dev).unwrap(),
-            ),
-        };
+            .unwrap(),
+        );
         let (y_u, ops_u, y_f, ops_f) = {
             let _ng = no_grad();
             let trace = |on, model: &W| {
                 workload.select(on);
-                self.ctx.trace_begin();
-                let out = model.predict_velocity(&x, &context, &t, &tau, &action).unwrap().velocity;
-                (out, self.ctx.trace_end().len())
+                trace_ops(dev, || model.predict_velocity(&x, &context, &t, &tau, &action).unwrap().velocity)
             };
-            let (a, na) = trace(false, &m_base);
-            let (b, nb) = trace(true, &m_fused);
+            let ((a, na), (b, nb)) = (trace(false, &m_base), trace(true, &m_fused));
             workload.reset_rope();
             (a, na, b, nb)
         };
         let max_err = max_abs_diff(&y_u, &y_f);
-        match workload {
+        let (u, f, unit, scale) = match workload {
             Workload::Single { plans, .. } => {
-                let engine = |m| {
+                let mk = |m| {
                     let mut eng = RolloutEngine::new(m, SampleConfig::new(OdeSolver::Euler, 1), 123).unwrap();
                     eng.set_plans_enabled(plans);
                     eng.reset_tensor(init_ctx.clone(), Some(123)).unwrap();
                     eng
                 };
-                let mut base = engine(m_base);
-                let mut fused = engine(m_fused);
-                let (u, f) = workload.paired_ms(dev, repeats, &mut base, &mut fused, |engine, i| {
-                    let _ = engine.step(&Action::Discrete((i % 9) as u32)).unwrap();
+                let (mut base, mut fused) = (mk(m_base), mk(m_fused));
+                let (u, f) = workload.paired_ms(dev, repeats, &mut base, &mut fused, |e, i| {
+                    let _ = e.step(&Action::Discrete((i % 9) as u32)).unwrap();
                 });
-                let speedup = u / f;
-                let hz_u = 1000.0 / u;
-                let hz_f = 1000.0 / f;
-                println!(
-                    "{label:<44} {dt_name:<3} | {u:7.3} ms ({hz_u:6.1} Hz) -> {f:7.3} ms ({hz_f:6.1} Hz) | {speedup:5.2}x | ops {ops_u:>3}->{ops_f:<3} | err {max_err:.2e}"
-                );
+                (u, f, "Hz", 1000.0)
             }
             Workload::Batched(batch) => {
-                let engine = |m| {
+                let mk = |m| {
                     let mut eng =
                         BatchedRolloutEngine::new(m, SampleConfig::new(OdeSolver::Euler, 1), batch, 123)
                             .unwrap();
                     eng.reset_tensor_broadcast(init_ctx.clone(), Some(123)).unwrap();
                     eng
                 };
-                let mut base = engine(m_base);
-                let mut fused = engine(m_fused);
+                let (mut base, mut fused) = (mk(m_base), mk(m_fused));
                 let actions: Vec<Action> = (0..batch).map(|i| Action::Discrete((i % 9) as u32)).collect();
-                let (u, f) = workload.paired_ms(dev, repeats, &mut base, &mut fused, |engine, _| {
-                    let _ = engine.step_batch(&actions).unwrap();
+                let (u, f) = workload.paired_ms(dev, repeats, &mut base, &mut fused, |e, _| {
+                    let _ = e.step_batch(&actions).unwrap();
                 });
-                let speedup = u / f;
-                let br_u = (batch as f64) * 1000.0 / u;
-                let br_f = (batch as f64) * 1000.0 / f;
-                println!(
-                    "{label:<44} {dt_name:<3} | {u:7.3} ms ({br_u:6.0} br/s) -> {f:7.3} ms ({br_f:6.0} br/s) | {speedup:5.2}x | ops {ops_u:>3}->{ops_f:<3} | err {max_err:.2e}"
-                );
+                (u, f, "br/s", (batch as f64) * 1000.0)
             }
-        }
+        };
+        println!(
+            "{label:<44} {dt_name:<3} | {u:7.3} ms ({:6.1} {unit}) -> {f:7.3} ms ({:6.1} {unit}) | {:5.2}x | ops {ops_u:>3}->{ops_f:<3} | err {max_err:.2e}",
+            scale / u,
+            scale / f,
+            u / f
+        );
     }
 }
 
@@ -223,7 +173,7 @@ fn flow_builder(size: [u32; 2], dtype: DType, dev: Device) -> impl Fn() -> FlowW
         WorldModelConfig::new(WorldScale::Nano, size, 4, WorldActionConfig::Discrete { num_actions: 9 });
     move || {
         let m = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(42)).unwrap();
-        perturb_zero_inits(&m, 43, 0.05);
+        perturb_named(&m, ZERO_INIT_PATS, 0.05, &mut Rng::seed(43));
         prep_eval(m, dtype, dev)
     }
 }
@@ -239,7 +189,7 @@ fn main() {
     println!("max_storage_buffers = {}", ctx.caps().max_storage_buffers);
     println!("Protocol: {PAIRS} alternated paired rounds (median ms/step, {WARMUP} warmup steps)");
 
-    let suite = Suite { ctx, dev: env.dev };
+    let suite = Suite { dev: env.dev };
     let dtypes = env.dtypes();
 
     println!("\n=== 1. FlowWorldModel (Nano, 1-step Euler) — Baseline vs Fused adagn_act ===");
@@ -275,17 +225,10 @@ fn main() {
         for &(label, size, patch, plans, reps) in cases {
             let init_ctx = initial_context(size);
             for &(dt_name, dtype) in &dtypes {
-                let cfg = DiTWorldConfig::from_scale(
-                    DiTScale::Nano,
-                    size,
-                    4,
-                    WorldActionConfig::Discrete { num_actions: 9 },
-                )
-                .with_patch_size(patch)
-                .with_diff_attn(diff_attn);
+                let cfg = dit_cfg(DiTScale::Nano, size, patch, None, false).with_diff_attn(diff_attn);
                 let build = || {
                     let m = DiTWorldModel::new(cfg.clone(), &mut Rng::seed(42)).unwrap();
-                    perturb_zero_inits(&m, if diff_attn { 44 } else { 45 }, 0.05);
+                    perturb_named(&m, ZERO_INIT_PATS, 0.05, &mut Rng::seed(if diff_attn { 44 } else { 45 }));
                     prep_eval(m, dtype, env.dev)
                 };
                 let workload = Workload::Single { plans, force_rope: !diff_attn };

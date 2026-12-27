@@ -120,23 +120,14 @@ impl SymlogTwoHot {
         if k < 2 {
             return Vec::new();
         }
-        let mid = k / 2;
-        let max = f64::from(self.max_symlog);
+        let (mid, max) = (k / 2, f64::from(self.max_symlog));
         (0..k)
-            .map(|i| {
-                if i == 0 {
-                    -self.max_symlog
-                } else if i + 1 == k {
-                    self.max_symlog
-                } else if k % 2 == 1 {
-                    if i == mid {
-                        0.0
-                    } else {
-                        (((i as isize - mid as isize) as f64) * max / mid as f64) as f32
-                    }
-                } else {
-                    (-max + 2.0 * max * (i as f64 / (k - 1) as f64)) as f32
-                }
+            .map(|i| match i {
+                0 => -self.max_symlog,
+                j if j + 1 == k => self.max_symlog,
+                j if k % 2 == 1 && j == mid => 0.0,
+                j if k % 2 == 1 => (((j as isize - mid as isize) as f64) * max / mid as f64) as f32,
+                j => (-max + 2.0 * max * (j as f64 / (k - 1) as f64)) as f32,
             })
             .collect()
     }
@@ -622,18 +613,27 @@ fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig
     };
     let mut cur_ch = cfg.in_channels;
     for (i, &out_ch) in cfg.channels.iter().enumerate() {
-        check(&format!("stages.{i}.conv.weight"), &[out_ch, cur_ch, 3, 3])?;
-        check(&format!("stages.{i}.norm.weight"), &[out_ch])?;
-        check(&format!("stages.{i}.norm.bias"), &[out_ch])?;
+        for (suffix, shape) in [
+            ("conv.weight", [out_ch, cur_ch, 3, 3].as_slice()),
+            ("norm.weight", &[out_ch]),
+            ("norm.bias", &[out_ch]),
+        ] {
+            check(&format!("stages.{i}.{suffix}"), shape)?;
+        }
         cur_ch = out_ch;
     }
     let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
         WorldError::Invalid(format!("world-value header: 2 * last_channels ({cur_ch}) overflows usize"))
     })?;
-    check("fc1.weight", &[cfg.hidden_dim, pooled_dim])?;
-    check("fc1.bias", &[cfg.hidden_dim])?;
-    check("out.weight", &[cfg.dist.num_bins, cfg.hidden_dim])?;
-    check("out.bias", &[cfg.dist.num_bins])
+    for (name, shape) in [
+        ("fc1.weight", [cfg.hidden_dim, pooled_dim].as_slice()),
+        ("fc1.bias", &[cfg.hidden_dim]),
+        ("out.weight", &[cfg.dist.num_bins, cfg.hidden_dim]),
+        ("out.bias", &[cfg.dist.num_bins]),
+    ] {
+        check(name, shape)?;
+    }
+    Ok(())
 }
 
 fn parse_value_head_meta(file: &FoloFile) -> Result<WorldValueHeadMeta> {

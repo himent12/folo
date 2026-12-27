@@ -11,7 +11,6 @@ use folo_data::{Image, Split};
 
 use super::builders::continuous_space;
 
-/// Builds a synthetic RGB gradient pattern image of dimensions `(w, h)` salted by `salt`.
 pub fn synth_image(w: u32, h: u32, salt: u8) -> Image {
     let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
     for y in 0..h as usize {
@@ -25,12 +24,10 @@ pub fn synth_image(w: u32, h: u32, salt: u8) -> Image {
     Image { width: w, height: h, data }
 }
 
-/// Builds a vector of square `size x size` synthetic images from `salts`.
 pub fn synth_images(size: u32, salts: &[u8]) -> Vec<Image> {
     salts.iter().map(|&s| synth_image(size, size, s)).collect()
 }
 
-/// Builds an `InMemoryEpisode` with discrete actions and optional rewards/dones.
 pub fn build_episode(
     id: impl Into<String>,
     frames: Vec<Image>,
@@ -46,7 +43,6 @@ pub fn build_episode(
     }
 }
 
-/// Wraps `episodes` into an `InMemoryWorldDataset`, inferring `has_rewards` / `has_dones` from the first episode.
 pub fn build_dataset(
     split: Split,
     action_space: ActionSpace,
@@ -69,8 +65,6 @@ pub fn build_dataset(
 #[allow(clippy::too_many_arguments)]
 fn build_synth_dataset(
     size: u32,
-    split: Split,
-    fps: f32,
     action_space: ActionSpace,
     ep_lens: &[usize],
     prefix: &str,
@@ -88,9 +82,9 @@ fn build_synth_dataset(
         })
         .collect();
     Arc::new(InMemoryWorldDataset {
-        split,
+        split: Split::Train,
         action_space,
-        fps,
+        fps: 10.0,
         resolution: [size, size],
         has_rewards: true,
         has_dones: true,
@@ -98,12 +92,9 @@ fn build_synth_dataset(
     })
 }
 
-/// Builds a synthetic 3-action discrete training dataset with optional interior terminal flags.
 pub fn synth_disc_dataset(size: u32, ep_lens: &[usize], interior_dones: bool) -> Arc<InMemoryWorldDataset> {
     build_synth_dataset(
         size,
-        Split::Train,
-        10.0,
         ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] },
         ep_lens,
         "disc_ep",
@@ -130,12 +121,9 @@ pub fn synth_disc_dataset(size: u32, ep_lens: &[usize], interior_dones: bool) ->
     )
 }
 
-/// Builds a synthetic continuous-action training dataset of dimension `dim`.
 pub fn synth_cont_dataset(size: u32, dim: usize) -> Arc<InMemoryWorldDataset> {
     build_synth_dataset(
         size,
-        Split::Train,
-        10.0,
         continuous_space(dim),
         &[3, 7],
         "cont_ep",
@@ -163,28 +151,28 @@ pub fn synth_cont_dataset(size: u32, dim: usize) -> Arc<InMemoryWorldDataset> {
     )
 }
 
-/// Records `num_episodes` episodes from built-in environment `env_name` using `ScriptedPolicy::default()`.
-pub fn record_env_dataset(
+#[allow(clippy::too_many_arguments)]
+pub fn record_env_dataset_with(
     env_name: &str,
-    size: u32,
+    env_cfg: EnvConfig,
     num_episodes: usize,
     steps_per_ep: usize,
-    seed: u64,
+    policy_kind: PolicyKind,
+    ep_seed_fn: impl Fn(usize) -> u64,
+    pol_rng_fn: impl Fn(usize) -> folo_data::Rng,
+    stop_on_done: bool,
     split: Split,
 ) -> Arc<InMemoryWorldDataset> {
-    let env_cfg =
-        EnvConfig { resolution: [size, size], max_steps: steps_per_ep as u32, ..EnvConfig::default() };
     let mut episodes = Vec::with_capacity(num_episodes);
     let mut space = ActionSpace::Discrete { names: vec!["a0".into()] };
     for ep in 0..num_episodes {
         let mut env = create_env(env_name, env_cfg.clone()).unwrap();
         space = env.action_space();
-        let mut pol = ScriptedPolicy::new(PolicyKind::default());
+        let mut pol = ScriptedPolicy::new(policy_kind.clone());
         pol.reset();
-        let mut rng = folo_data::Rng::new(seed + ep as u64);
-        let init = env.reset(seed * 31 + ep as u64);
-        let mut frames = vec![init.frame];
-        let mut info = init.info;
+        let mut rng = pol_rng_fn(ep);
+        let init = env.reset(ep_seed_fn(ep));
+        let (mut frames, mut info) = (vec![init.frame], init.info);
         let (mut actions_discrete, mut actions_continuous) = (Vec::new(), Vec::new());
         let (mut rewards, mut dones) = (Vec::with_capacity(steps_per_ep), Vec::with_capacity(steps_per_ep));
         for _ in 0..steps_per_ep {
@@ -198,7 +186,7 @@ pub fn record_env_dataset(
             rewards.push(out.reward);
             dones.push(out.done);
             info = out.info;
-            if !matches!(out.done, DoneFlag::Running) {
+            if stop_on_done && !matches!(out.done, DoneFlag::Running) {
                 break;
             }
         }
@@ -217,15 +205,37 @@ pub fn record_env_dataset(
     Arc::new(InMemoryWorldDataset {
         split,
         action_space: space,
-        fps: 15.0,
-        resolution: [size, size],
+        fps: env_cfg.fps,
+        resolution: env_cfg.resolution,
         has_rewards: true,
         has_dones: true,
         episodes,
     })
 }
 
-/// Shorthand for recording `arena` training episodes at `size x size`.
+pub fn record_env_dataset(
+    env_name: &str,
+    size: u32,
+    num_episodes: usize,
+    steps_per_ep: usize,
+    seed: u64,
+    split: Split,
+) -> Arc<InMemoryWorldDataset> {
+    let env_cfg =
+        EnvConfig { resolution: [size, size], max_steps: steps_per_ep as u32, ..EnvConfig::default() };
+    record_env_dataset_with(
+        env_name,
+        env_cfg,
+        num_episodes,
+        steps_per_ep,
+        PolicyKind::default(),
+        |ep| seed * 31 + ep as u64,
+        |ep| folo_data::Rng::new(seed + ep as u64),
+        true,
+        split,
+    )
+}
+
 pub fn arena_ds(episodes: usize, steps: usize, size: u32, seed: u64) -> Arc<InMemoryWorldDataset> {
     record_env_dataset("arena", size, episodes, steps, seed, Split::Train)
 }

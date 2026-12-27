@@ -541,25 +541,15 @@ pub(crate) fn charbonnier_mean(err: &Tensor, eps: f32, eps_sq: f32) -> Result<Te
 /// Edge-preserving spatial-gradient MSE loss on linear finite differences
 /// `dx(x1_hat) - dx(x1) == dx(x1_err)` and `dy(x1_hat) - dy(x1) == dy(x1_err)`.
 fn spatial_gradient_mse(x1_err: &Tensor, h: usize, w: usize) -> Result<Tensor> {
-    let mut sum: Option<Tensor> = None;
-    let mut count = 0.0f32;
-    if w > 1 {
-        let dx = x1_err.narrow(3, 1, w - 1)?.sub(&x1_err.narrow(3, 0, w - 1)?)?;
-        let lx = dx.square()?.mean_all()?;
-        sum = Some(lx);
-        count += 1.0;
+    let diff_mse = |dim: usize, n: usize| -> Result<Tensor> {
+        Ok(x1_err.narrow(dim, 1, n - 1)?.sub(&x1_err.narrow(dim, 0, n - 1)?)?.square()?.mean_all()?)
+    };
+    match (w > 1, h > 1) {
+        (true, true) => Ok(diff_mse(3, w)?.add(&diff_mse(2, h)?)?.mul_scalar(0.5)?),
+        (true, false) => diff_mse(3, w),
+        (false, true) => diff_mse(2, h),
+        (false, false) => unreachable!("checked h > 1 || w > 1"),
     }
-    if h > 1 {
-        let dy = x1_err.narrow(2, 1, h - 1)?.sub(&x1_err.narrow(2, 0, h - 1)?)?;
-        let ly = dy.square()?.mean_all()?;
-        sum = Some(match sum {
-            Some(prev) => prev.add(&ly)?,
-            None => ly,
-        });
-        count += 1.0;
-    }
-    let total = sum.expect("checked h > 1 || w > 1");
-    Ok(if count > 1.0 { total.mul_scalar(1.0 / count)? } else { total })
 }
 
 fn apply_cfg_dropout(

@@ -3,6 +3,7 @@
 //! WebGPU batched readback without mutating live temporal or rollout state.
 
 use folo_core::{Tensor, no_grad, with_autocast};
+use folo_world::batched_rollout::null_action_step_tensor;
 
 use super::OmniRuntime;
 use super::options::{
@@ -10,8 +11,8 @@ use super::options::{
     OmniAnticipatedStep,
 };
 use super::step::{PreparedHead, decode_future_for_backend, detections_to_scored_boxes};
-use super::temporal::{cast_memory, null_action_step_tensor, sample_null_prior, slide_context};
-use crate::detector::{Instant, ms};
+use super::temporal::{cast_memory, sample_null_prior, slide_context};
+use crate::detector::{Instant, err, ms};
 use crate::runtime::{
     FrameFit, TensorDownloadBatch, decode_done_host, decode_omni_reward_host, ensure_f32,
     solver_evals_per_step,
@@ -107,7 +108,8 @@ impl OmniRuntime {
                 use_history,
                 dtype,
                 inner.engine.device(),
-            )?;
+            )
+            .map_err(err)?;
             let mut cpu_steps = Vec::with_capacity(if is_gpu { 0 } else { horizon });
             let mut gpu_steps = Vec::with_capacity(if is_gpu { horizon } else { 0 });
 

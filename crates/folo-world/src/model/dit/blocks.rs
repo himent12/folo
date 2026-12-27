@@ -268,12 +268,7 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        let x = {
-            let attn_gated = self.attn_branch(x, &m, rope2d, grid_h, grid_w)?;
-            match_dtype(x, attn_gated.dtype())?.add(&attn_gated)?
-        };
-        let ffn_gated = self.ffn_branch(&x, &m)?;
-        Ok(match_dtype(&x, ffn_gated.dtype())?.add(&ffn_gated)?)
+        self.forward_projected_owned(x.clone(), m, rope2d, grid_h, grid_w)
     }
 
     pub(super) fn forward_projected_owned(
@@ -300,13 +295,7 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        let (Some(mhc_attn), Some(mhc_mlp)) = (&self.mhc_attn, &self.mhc_mlp) else {
-            return Err(WorldError::Invalid("DiTBlock::forward_streams requires mhc_streams >= 2".into()));
-        };
-        let streams = mhc_attn.forward_tokens(streams, |x_in| {
-            self.attn_branch(x_in, &m, rope2d, grid_h, grid_w).map_err(world_to_nn_err)
-        })?;
-        Ok(mhc_mlp.forward_tokens(&streams, |x_in| self.ffn_branch(x_in, &m).map_err(world_to_nn_err))?)
+        self.forward_streams_projected_owned(streams.clone(), m, rope2d, grid_h, grid_w)
     }
 
     pub(super) fn forward_streams_projected_owned(

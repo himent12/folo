@@ -7,10 +7,10 @@ use common::*;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::{AdaLNZero, Forward, Module, RoPE2d};
+use folo_nn::{AdaLNZero, Forward, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, DiTWorldModel, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig,
-    SpatialCodec, WorldModel, WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, OdeSolver, SampleConfig, SpatialCodec, WorldModel, WorldTrainConfig,
+    WorldTrainer, WorldVae, WorldVaeConfig,
 };
 
 #[test]
@@ -50,13 +50,10 @@ fn color_feedback_plans_separate_modes_and_replay_the_latest_context() {
 
 fn check_feedback_replay(dev: Device, dt: DType, history: usize) {
     let _guard = no_grad();
-    let mut model = FlowWorldModel::new(tiny_cfg(32, history, 5), &mut Rng::seed(72)).unwrap();
-    model.to_dtype(dt).unwrap();
-    model.to_device(dev).unwrap();
-    model.eval();
+    let model = prep_gpu(flow_raw(tiny_cfg(32, history, 5), 72), dev, dt, true);
     let base =
         SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_deterministic_init(true);
-    let mut engine = RolloutEngine::new(model, base, 88).unwrap();
+    let mut engine = rollout_e(model, base, 88);
     let (mut changed, tol) = ([false; 2], if dt == DType::F16 { 6.2e-5 } else { 2e-6 });
     let options = [base.with_color_feedback(true), base.with_motion_feedback(true)];
     for v in [0.02, -0.03, 0.015, -0.04] {
@@ -135,11 +132,9 @@ fn motion_feedback_keeps_nan_proposals_out_of_neighbor_updates() {
 fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(2026);
-    let cpu_model =
-        FlowWorldModel::new(tiny_cfg(32, 2, 5).with_reward_done(true), &mut Rng::seed(10)).unwrap();
+    let cpu_model = flow_raw(tiny_cfg(32, 2, 5).with_reward_done(true), 10);
     perturb_layers(&cpu_model, 2026, 0.1, &["out_conv.", "film.proj."]);
     let gpu_model = clone_flow_model(&cpu_model, dev);
-
     assert_gpu_world_model_parity(
         &cpu_model,
         &gpu_model,
@@ -160,19 +155,20 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
     }
     assert!(ge.plan_replays() > before);
 
-    let mut gpu_l1 = FlowWorldModel::new(tiny_cfg(32, 1, 4), &mut Rng::seed(29)).unwrap();
-    gpu_l1.to_device(dev).unwrap();
-    let mut eng_l1 = RolloutEngine::new(gpu_l1, SampleConfig::new(OdeSolver::Euler, 1), 99).unwrap();
+    let mut eng_l1 = rollout_e(
+        prep_gpu(flow_raw(tiny_cfg(32, 1, 4), 29), dev, DType::F32, false),
+        SampleConfig::new(OdeSolver::Euler, 1),
+        99,
+    );
     eng_l1.reset_tensor(Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng), Some(99)).unwrap();
     for _ in 0..4 {
         eng_l1.step(&Action::Discrete(2)).unwrap();
     }
     assert!(eng_l1.plan_replays() >= 2);
 
-    let ds = arena_ds(1, 8, 32, 19);
     let sum = WorldTrainer::new(
         WorldTrainConfig { lr0: 1e-3, amp: true, device: dev, ..tiny_train_cfg(32, 2, 9, 1) },
-        ds,
+        arena_ds(1, 8, 32, 19),
         None,
     )
     .unwrap()
@@ -187,14 +183,11 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
     let mut rng = Rng::seed(2027);
     for &dt in gpu_dtypes(dev) {
         let (atol, gatol) = if dt == DType::F16 { (3e-2, 6e-2) } else { (2e-3, 4e-3) };
-        let mut blk = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(71)).unwrap();
+        let blk = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(71)).unwrap();
         perturb_layers(&blk, 2027, 0.2, &["film.proj."]);
         let blk_ref = AdaGnResBlock::new(16, 24, 32, 8, &mut Rng::seed(72)).unwrap();
         copy_module_tensors(&blk_ref, &blk);
-        if dt != DType::F32 {
-            blk.to_dtype(dt).unwrap();
-        }
-        blk.to_device(dev).unwrap();
+        let blk = prep_gpu(blk, dev, dt, false);
 
         let (xc, cc, goc) = (
             Tensor::randn([2, 16, 8, 8], 0.0, 0.7, &mut rng).requires_grad_(),
@@ -223,12 +216,9 @@ fn gpu_fused_adagn_resblock_and_world_vae_match_unfused_reference() {
 
         let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
         let cpu_vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(81)).unwrap();
-        let mut gpu_vae = WorldVae::new(vcfg, &mut Rng::seed(82)).unwrap();
+        let gpu_vae = WorldVae::new(vcfg, &mut Rng::seed(82)).unwrap();
         copy_module_tensors(&gpu_vae, &cpu_vae);
-        if dt != DType::F32 {
-            gpu_vae.to_dtype(dt).unwrap();
-        }
-        gpu_vae.to_device(dev).unwrap();
+        let gpu_vae = prep_gpu(gpu_vae, dev, dt, false);
 
         let img_c = Tensor::rand_uniform([2, 3, 16, 16], 0.0, 1.0, &mut rng).requires_grad_();
         let (mu_c, lv_c) = cpu_vae.encode_dist(&img_c).unwrap();
@@ -263,17 +253,13 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
 
     for &dt in gpu_dtypes(dev) {
         let (atol, gatol) = if dt == DType::F16 { (3e-2, 6e-2) } else { (2e-3, 3e-3) };
-        let mut blk = DiTBlock::new(32, 32, 4, 64, &mut Rng::seed(91)).unwrap();
+        let blk = DiTBlock::new(32, 32, 4, 64, &mut Rng::seed(91)).unwrap();
         perturb_layers(&blk, 2028, 0.2, &["adaln.proj."]);
         let blk_ref = DiTBlock::new(32, 32, 4, 64, &mut Rng::seed(92)).unwrap();
         copy_module_tensors(&blk_ref, &blk);
-        let (rope_c, mut rope_g) = (RoPE2d::new(8, 8, 8).unwrap(), RoPE2d::new(8, 8, 8).unwrap());
-        if dt != DType::F32 {
-            blk.to_dtype(dt).unwrap();
-            rope_g.to_dtype(dt).unwrap();
-        }
-        blk.to_device(dev).unwrap();
-        rope_g.to_device(dev).unwrap();
+        let (rope_c, rope_g) =
+            (RoPE2d::new(8, 8, 8).unwrap(), prep_gpu(RoPE2d::new(8, 8, 8).unwrap(), dev, dt, false));
+        let blk = prep_gpu(blk, dev, dt, false);
 
         let (xc, cc, goc) = (
             Tensor::randn([2, 16, 32], 0.0, 0.7, &mut rng).requires_grad_(),
@@ -318,10 +304,14 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
 
         let (xg, cg, gog) =
             (to_gpu_dt(&xc, dev, dt, true), to_gpu_dt(&cc, dev, dt, true), to_gpu_dt(&goc, dev, dt, false));
-        let yg = blk.forward(&xg, &cg, &rope_g, 4, 4).unwrap();
-        assert_eq!(yg.dtype(), dt);
-        assert_close(&yg, &y_ref, atol, atol, &format!("dit_blk fwd {dt}"));
-        let gg = yg.backward_with(&gog).unwrap();
+        let (yg, gg) = {
+            let yg = blk.forward(&xg, &cg, &rope_g, 4, 4).unwrap();
+            assert_eq!(yg.dtype(), dt);
+            assert_close(&yg, &y_ref, atol, atol, &format!("dit_blk fwd {dt}"));
+            let gg = yg.backward_with(&gog).unwrap();
+            (yg, gg)
+        };
+        let _ = yg;
         assert_close(
             gg.get(&xg).unwrap(),
             g_ref.get(&xc).unwrap(),
@@ -341,7 +331,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
 
     let dcfg = tiny_dit_cfg(16, 2, 5).with_reward_done(true);
     let depth = dcfg.depth;
-    let cpu_dit = DiTWorldModel::new(dcfg.clone(), &mut Rng::seed(95)).unwrap();
+    let cpu_dit = dit_raw(dcfg.clone(), 95);
     perturb_layers(&cpu_dit, 2028, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
 
     let (xc, ctxc) = (
@@ -357,11 +347,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     } else {
         &[(DType::F32, false)][..]
     } {
-        let mut gdit = clone_dit_model(&cpu_dit, Device::Cpu);
-        if dt != DType::F32 {
-            gdit.to_dtype(dt).unwrap();
-        }
-        gdit.to_device(dev).unwrap();
+        let gdit = prep_gpu(clone_dit_model(&cpu_dit, Device::Cpu), dev, dt, false);
         let (xg, ctxg, tg, taug, actg) = (
             to_gpu_dt(&xc, dev, dt, true),
             to_gpu_dt(&ctxc, dev, dt, false),
@@ -380,9 +366,7 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     }
 
     let (pctx, pdev) = private_gpu_ctx(7);
-    let mut trace_dit = DiTWorldModel::new(dcfg, &mut Rng::seed(97)).unwrap();
-    trace_dit.to_device(pdev).unwrap();
-    trace_dit.eval();
+    let trace_dit = prep_gpu(dit_raw(dcfg, 97), pdev, DType::F32, true);
     let _ng = no_grad();
     let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[2], [1]), pdev);

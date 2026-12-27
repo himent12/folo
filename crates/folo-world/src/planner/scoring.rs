@@ -19,6 +19,7 @@ use crate::codec::tensor_to_cpu_f32;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::softmax_done_pair_f64;
+use crate::symexp_f32;
 
 use super::PlannerConfig;
 
@@ -229,6 +230,19 @@ impl TrajectoryAccumulator {
         self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, None)
     }
 
+    /// Accumulate one rollout step from `f32` rewards and full-precision `f64` `(done_probs, alive_probs)`.
+    #[doc(hidden)]
+    pub fn accumulate_f64_probs(
+        &mut self,
+        rollout_step: usize,
+        rewards: &[f32],
+        done_probs: &[f64],
+        alive_probs: &[f64],
+    ) -> Result<()> {
+        let rew_f64 = slice_f32_to_f64(rewards);
+        self.accumulate_f64_full(rollout_step, &rew_f64, done_probs, alive_probs, None, None)
+    }
+
     fn accumulate_f64_full(
         &mut self,
         rollout_step: usize,
@@ -436,6 +450,49 @@ pub(crate) struct ExtractedStepScores {
     pub alive_probs_f64: Vec<f64>,
 }
 
+/// Decode raw symlog reward predictions into finite `f32` rewards.
+#[doc(hidden)]
+pub fn decode_symlog_rewards(vals: &[f32], op: &str) -> Result<Vec<f32>> {
+    vals.iter()
+        .enumerate()
+        .map(|(branch, &raw)| {
+            invalid_if!(!raw.is_finite(), "{op}: branch {branch} produced non-finite symlog reward ({raw})");
+            let dec = symexp_f32(raw);
+            invalid_if!(!dec.is_finite(), "{op}: branch {branch} symexp({raw}) overflowed f32");
+            Ok(dec)
+        })
+        .collect()
+}
+
+/// Decode `[N, 2]` done logits into full-precision `f64` `(P(done), P(alive))` vectors.
+#[doc(hidden)]
+pub fn decode_done_logits_f64(vals: &[f32], op: &str) -> Result<(Vec<f64>, Vec<f64>)> {
+    let n = vals.len() / 2;
+    let (mut dones, mut alives) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
+        BatchedRolloutStep::check_done_pair(op, branch, l0, l1)?;
+        let (p_done, p_alive) = softmax_done_pair_f64(l0, l1)?;
+        dones.push(p_done);
+        alives.push(p_alive);
+    }
+    Ok((dones, alives))
+}
+
+/// Derive a per-chunk root state with deterministic independent-noise seed mixing.
+#[doc(hidden)]
+pub fn chunk_root_state(
+    root_state: &BatchedRolloutState,
+    noise_mode: BatchedNoiseMode,
+    iter_tag: u64,
+    chunk_idx: usize,
+) -> BatchedRolloutState {
+    let mut chunk_root = root_state.clone();
+    if matches!(noise_mode, BatchedNoiseMode::Independent) && (chunk_idx > 0 || iter_tag > 0) {
+        chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x4D50_4349]);
+    }
+    chunk_root
+}
+
 /// Extract per-branch model rewards and full-precision `f64` `(P(done), P(running))` probabilities
 /// for slots `0..active_branches`, slicing head tensors to active lanes **before** decoding and
 /// validating so inactive padding lanes cannot abort a valid search and small survival probabilities
@@ -456,36 +513,18 @@ pub(crate) fn extract_step_scores(
             alive_probs_f64: Vec::new(),
         });
     }
-
-    // Validate full-batch reward shape, then slice to `0..active_branches` before decoding.
-    let reward_view =
-        step.checked_reward_tensor("rewards")?.map(|t| narrow_batch(t, b, active_branches)).transpose()?;
-    let reward_step = BatchedRolloutStep {
-        frames: None,
-        raw_latents: narrow_batch(&step.raw_latents, b, active_branches)?,
-        reward_tensor: reward_view,
-        done_logits: None,
-        step: step.step,
+    let rewards = match step.checked_reward_tensor("rewards")? {
+        Some(t) => {
+            decode_symlog_rewards(&tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?, "rewards")?
+        }
+        None => vec![0.0; active_branches],
     };
-    let rewards = reward_step.rewards()?.unwrap_or_else(|| vec![0.0; active_branches]);
-
-    // Decode both `P(terminated)` and `P(running)` directly in `f64` from active-lane logits.
     let (done_probs_f64, alive_probs_f64) = match step.checked_done_logits("done_probs")? {
         Some(t) => {
-            let vals = tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?;
-            let mut dones = Vec::with_capacity(active_branches);
-            let mut alives = Vec::with_capacity(active_branches);
-            for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-                BatchedRolloutStep::check_done_pair("done_probs", branch, l0, l1)?;
-                let (p_done, p_alive) = softmax_done_pair_f64(l0, l1)?;
-                dones.push(p_done);
-                alives.push(p_alive);
-            }
-            (dones, alives)
+            decode_done_logits_f64(&tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?, "done_probs")?
         }
         None => (vec![0.0; active_branches], vec![1.0; active_branches]),
     };
-
     Ok(ExtractedStepScores { rewards, done_probs_f64, alive_probs_f64 })
 }
 
@@ -528,8 +567,9 @@ pub(crate) fn rollout_repeat_steps<'a, W: WorldModel>(
 }
 
 /// Repeat the first action to fill unused slots in a nonempty partial batch.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) {
+pub fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) {
     if !step_actions.is_empty() && step_actions.len() < batch_size {
         step_actions.resize(batch_size, step_actions[0].clone());
     }
@@ -561,11 +601,7 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
 
     for (chunk_idx, chunk) in sequences.chunks(batch_size).enumerate() {
         let chunk_len = chunk.len();
-        let mut chunk_root = root_state.clone();
-        if matches!(engine.noise_mode(), BatchedNoiseMode::Independent) && (chunk_idx > 0 || iter_tag > 0) {
-            chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x4D50_4349]);
-        }
-        engine.restore_state(chunk_root)?;
+        engine.restore_state(chunk_root_state(root_state, engine.noise_mode(), iter_tag, chunk_idx))?;
 
         let mut acc = TrajectoryAccumulator::new(
             chunk_len,

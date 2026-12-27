@@ -245,62 +245,40 @@ mod tests {
                 }
             }
         }
-
-        // B = 3, T = 4 (context_len = 2, bptt_steps = 2 => steps = 3).
-        // Step k=0 uses act_step = 1: lane 0 = Running(0), lane 1 = Terminated(1), lane 2 = Truncated(2).
-        let mut frames = vec![0.0f32; 3 * 4 * 3 * 8 * 8];
+        // B = 3, T = 4 (L = 2, bptt_steps = 2): at act_step = 1, lanes = [Running, Terminated, Truncated].
+        let mut frames = vec![0.0f32; 3 * 4 * 3 * 64];
         rng.fill_normal(&mut frames, 0.0, 0.4);
         let batch = crate::train::test_helpers::mk_seq_batch(
             [3, 4, 3, 8, 8],
             frames,
             vec![0, 1, 0, 0, 1, 0, 0, 1, 0],
-            Vec::new(),
+            vec![],
             0,
-            vec![
-                0, 0, 0, // lane 0: Running at act_step=1
-                0, 1, 0, // lane 1: Terminated at act_step=1
-                0, 2, 0, // lane 2: Truncated at act_step=1
-            ],
-            vec![1; 3 * 3],
+            vec![0, 0, 0, 0, 1, 0, 0, 2, 0],
+            vec![1; 9],
         );
-
         let obj = FlowObjective::new(FlowObjectiveConfig {
             context_noise_prob: 0.0,
             cfg_drop_prob: 0.0,
             t_zero_prob: 1.0,
-            ..FlowObjectiveConfig::default()
+            ..Default::default()
         })
         .unwrap();
-
-        // End-to-end production path runs cleanly even with predict_reward_done = false & has_dones = false.
-        let (tot_opt, loss, finite) = compute_bptt_microbatch(
-            &obj,
-            &model,
-            None,
-            &batch,
-            &cfg,
-            BpttOptions {
-                bptt_steps: 2,
-                has_rewards: false,
-                has_dones: false,
-                self_forcing_prob: 0.0,
-                context_noise_std: 0.0,
-                device: Device::Cpu,
-            },
-            &mut Rng::seed(7),
-        )
-        .unwrap();
-        assert!(finite && loss.total.is_finite());
-        assert!(tot_opt.is_some());
+        let opts = BpttOptions {
+            bptt_steps: 2,
+            has_rewards: false,
+            has_dones: false,
+            self_forcing_prob: 0.0,
+            context_noise_std: 0.0,
+            device: Device::Cpu,
+        };
+        let (tot_opt, loss, finite) =
+            compute_bptt_microbatch(&obj, &model, None, &batch, &cfg, opts, &mut Rng::seed(7)).unwrap();
+        assert!(finite && loss.total.is_finite() && tot_opt.is_some());
 
         // Directly prove forward masking AND backward gradient cut through the real model graph on step 1.
         let h0_leaf = Tensor::randn([3, 8, 1, 1], 0.0, 0.5, &mut rng).requires_grad_();
         let h_masked = mask_boundary_lanes(h0_leaf.clone(), &batch, 3, 3, 1, Device::Cpu).unwrap();
-        let masked_vals = h_masked.detach().to_vec::<f32>().unwrap();
-        assert!(masked_vals[0..8].iter().any(|v| v.abs() > 1e-5), "lane 0 (Running) must stay live");
-        assert!(masked_vals[8..16].iter().all(|&v| v == 0.0), "lane 1 (Terminated) state must be zeroed");
-        assert!(masked_vals[16..24].iter().all(|&v| v == 0.0), "lane 2 (Truncated) state must be zeroed");
-
         let (x1_1, ctx_1, act_1, _, _) =
             unpack_target_step(&batch, 1, &cfg, false, false, true, Device::Cpu).unwrap();
         let (fl1, _) = obj
@@ -316,10 +294,15 @@ mod tests {
                 &mut Rng::seed(11),
             )
             .unwrap();
-        let grads = fl1.total.backward().unwrap();
-        let dh0 = grads.get(&h0_leaf).expect("grad for h0_leaf").to_vec::<f32>().unwrap();
-        assert!(dh0[0..8].iter().any(|v| v.abs() > 1e-6), "lane 0 (Running) must receive BPTT gradient");
-        assert!(dh0[8..16].iter().all(|&v| v == 0.0), "lane 1 (Terminated) BPTT gradient must be zeroed");
-        assert!(dh0[16..24].iter().all(|&v| v == 0.0), "lane 2 (Truncated) BPTT gradient must be zeroed");
+        let dh0 = fl1.total.backward().unwrap().get(&h0_leaf).unwrap().to_vec::<f32>().unwrap();
+        for (vals, tol, label) in
+            [(h_masked.detach().to_vec::<f32>().unwrap(), 1e-5, "fwd"), (dh0, 1e-6, "grad")]
+        {
+            assert!(vals[0..8].iter().any(|v| v.abs() > tol), "{label}: lane 0 must stay live");
+            assert!(
+                vals[8..24].iter().all(|&v| v == 0.0),
+                "{label}: terminated/truncated lanes must be zeroed"
+            );
+        }
     }
 }

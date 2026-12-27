@@ -2,15 +2,13 @@
 //!
 //! Lazily caches a [`CpuWorldPlanner`] (backed directly by [`folo_world::WorldPlanner`]) on CPU or a
 //! [`GpuAsyncPlanner`] (backed by [`BatchedWorldEngine`] + [`folo_gpu::download_many_async`] +
-//! full-precision `f64` [`AsyncTrajectoryAccumulator`]) on WebGPU, sharing model weights via `Arc`
+//! [`folo_world::TrajectoryAccumulator`]) on WebGPU, sharing model weights via `Arc`
 //! with zero tensor duplication and dropping all `RefCell` borrows before `.await`ing GPU readbacks.
 
 mod async_gpu;
 mod beam_async;
 mod sampling_async;
 
-#[cfg(test)]
-pub(super) use self::async_gpu::{AsyncTrajectoryAccumulator, decode_done_alive_probs_f64};
 use self::async_gpu::{GpuAsyncPlanner, GpuWarmSnapshot};
 use super::WorldRuntime;
 use super::engine::CpuWorldPlanner;

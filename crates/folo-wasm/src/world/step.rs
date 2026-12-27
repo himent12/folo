@@ -98,33 +98,5 @@ impl WorldRuntime {
 /// Convert planar `[3, H, W]` `f32` pixels in `[-1.0, 1.0]` to tight RGBA `[R, G, B, 255]` bytes,
 /// matching `folo_world::codec::neg_one_tensor_to_image` bit for bit on the RGB channels.
 pub(crate) fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let plane = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| format!("frame dimensions overflow: {width}x{height}"))?;
-    let expected =
-        plane.checked_mul(3).ok_or_else(|| format!("frame element count overflow: {width}x{height}x3"))?;
-    if planar.len() != expected {
-        return Err(format!(
-            "expected {expected} planar frame values for {width}x{height}, got {}",
-            planar.len()
-        ));
-    }
-    let (r, rest) = planar.split_at(plane);
-    let (g, b) = rest.split_at(plane);
-    let mut rgba = vec![255u8; plane * 4];
-    for i in 0..plane {
-        let base = i * 4;
-        rgba[base] = neg_one_to_u8(r[i]);
-        rgba[base + 1] = neg_one_to_u8(g[i]);
-        rgba[base + 2] = neg_one_to_u8(b[i]);
-    }
-    Ok(rgba)
-}
-
-#[inline]
-fn neg_one_to_u8(v: f32) -> u8 {
-    if !v.is_finite() {
-        return 0;
-    }
-    (((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor()).clamp(0.0, 255.0) as u8
+    folo_world::codec::neg_one_planar_to_rgba(planar, width, height).map_err(err)
 }

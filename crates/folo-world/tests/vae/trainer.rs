@@ -5,17 +5,18 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use folo_core::Tensor;
+use folo_core::{DType, Device, Tensor};
 use folo_data::world::{ActionSpace, EpisodeTransitions, InMemoryWorldDataset, WorldDataset};
 use folo_data::{DataError, Image, Split};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{
-    SpatialCodec, WorldVaeEpochEvent, WorldVaeTrainConfig, WorldVaeTrainer, inspect_world_vae_meta,
-    load_world_vae,
+    SpatialCodec, WorldVae, WorldVaeEpochEvent, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
+    image_to_neg_one_tensor, inspect_world_vae_meta, load_world_vae,
 };
 
 use crate::common::*;
+use crate::train_vae;
 
 /// Wraps an `InMemoryWorldDataset` to count frame reads, optionally reject transitions, trigger a
 /// cooperative stop flag, or emit solid color frames that shift after `shift_after` reads.
@@ -27,40 +28,38 @@ struct TestWorldDataset {
     shift_after: Option<usize>,
 }
 
+impl TestWorldDataset {
+    fn new(inner: Arc<InMemoryWorldDataset>) -> Self {
+        Self {
+            inner,
+            frame_reads: AtomicUsize::new(0),
+            fail_transitions: false,
+            stop_at_read: None,
+            shift_after: None,
+        }
+    }
+}
+
+macro_rules! fwd_ds {
+    ($(fn $m:ident(&self $(, $a:ident: $t:ty)*) -> $r:ty;)*) => {
+        $(fn $m(&self $(, $a: $t)*) -> $r { self.inner.$m($($a),*) })*
+    };
+}
+
 impl WorldDataset for TestWorldDataset {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn split(&self) -> Split {
-        self.inner.split()
-    }
-    fn action_space(&self) -> &ActionSpace {
-        self.inner.action_space()
-    }
-    fn fps(&self) -> f32 {
-        self.inner.fps()
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.inner.resolution()
-    }
-    fn has_rewards(&self) -> bool {
-        self.inner.has_rewards()
-    }
-    fn has_dones(&self) -> bool {
-        self.inner.has_dones()
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.inner.episode_len(ep)
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        self.inner.episode_id(ep)
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        self.inner.episode_resolution(ep)
-    }
-    fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
-        self.inner.get_meta_json(ep)
-    }
+    fwd_ds!(
+        fn len(&self) -> usize;
+        fn split(&self) -> Split;
+        fn action_space(&self) -> &ActionSpace;
+        fn fps(&self) -> f32;
+        fn resolution(&self) -> [u32; 2];
+        fn has_rewards(&self) -> bool;
+        fn has_dones(&self) -> bool;
+        fn episode_len(&self, ep: usize) -> usize;
+        fn episode_id(&self, ep: usize) -> &str;
+        fn episode_resolution(&self, ep: usize) -> [u32; 2];
+        fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>>;
+    );
     fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image> {
         let prev = self.frame_reads.fetch_add(1, Ordering::Relaxed);
         if let Some(thr) = self.shift_after {
@@ -83,19 +82,27 @@ impl WorldDataset for TestWorldDataset {
 }
 
 fn dataset_frames_tensor(ds: &InMemoryWorldDataset) -> Tensor {
-    let [w, h] = ds.resolution;
-    let (hw, mut all, mut n) = ((w * h) as usize, Vec::new(), 0usize);
-    for img in ds.episodes.iter().flat_map(|e| &e.frames) {
-        n += 1;
-        let base = all.len();
-        all.resize(base + 3 * hw, 0.0f32);
-        for p in 0..hw {
-            for c in 0..3 {
-                all[base + c * hw + p] = (img.data[p * 3 + c] as f32) / 255.0;
-            }
-        }
-    }
-    Tensor::from_vec(all, [n, 3, h as usize, w as usize]).unwrap()
+    let parts: Vec<Tensor> = ds
+        .episodes
+        .iter()
+        .flat_map(|e| &e.frames)
+        .map(|img| {
+            image_to_neg_one_tensor(img, Device::Cpu, DType::F32)
+                .unwrap()
+                .add_scalar(1.0)
+                .unwrap()
+                .mul_scalar(0.5)
+                .unwrap()
+        })
+        .collect();
+    Tensor::cat(&parts, 0).unwrap()
+}
+
+fn load_pair(dir: &std::path::Path) -> ((WorldVae, WorldVaeMeta), (WorldVae, WorldVaeMeta)) {
+    (
+        load_world_vae(dir.join("weights/vae_best.folo")).unwrap(),
+        load_world_vae(dir.join("weights/vae_last.folo")).unwrap(),
+    )
 }
 
 #[test]
@@ -157,10 +164,7 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
         tr_u.ema_model().unwrap().config().latent_scale.to_bits()
     );
 
-    let ((bl, bm), (ll, lm)) = (
-        load_world_vae(dir.join("uncached/weights/vae_best.folo")).unwrap(),
-        load_world_vae(dir.join("uncached/weights/vae_last.folo")).unwrap(),
-    );
+    let ((bl, bm), (ll, lm)) = load_pair(&dir.join("uncached"));
     assert!(
         bm.vae.latent_scale.to_bits() == su.latent_scale.to_bits()
             && (0.05..=20.0).contains(&lm.vae.latent_scale)
@@ -172,21 +176,13 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
         }
     });
 
-    let counting = Arc::new(TestWorldDataset {
-        inner: train_raw.clone(),
-        frame_reads: AtomicUsize::new(0),
-        fail_transitions: true,
-        stop_at_read: None,
-        shift_after: None,
-    });
-    let sc = WorldVaeTrainer::new(
+    let counting =
+        Arc::new(TestWorldDataset { fail_transitions: true, ..TestWorldDataset::new(train_raw.clone()) });
+    let sc = train_vae(
         WorldVaeTrainConfig { cache_ram: true, save_dir: Some(dir.join("cached")), ..base.clone() },
         counting.clone(),
         Some(val_ds),
-    )
-    .unwrap()
-    .train()
-    .unwrap();
+    );
     assert_eq!(
         (
             counting.frame_reads.load(Ordering::Relaxed),
@@ -198,7 +194,7 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
     let (cb, cm) = load_world_vae(dir.join("cached/weights/vae_best.folo")).unwrap();
     assert_eq!((cm, state_bits(&cb)), (bm, state_bits(&bl)));
 
-    let s_nc = WorldVaeTrainer::new(
+    let s_nc = train_vae(
         WorldVaeTrainConfig {
             epochs: 1,
             calibrate_latent_scale: false,
@@ -207,10 +203,7 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
         },
         train_raw.clone(),
         None,
-    )
-    .unwrap()
-    .train()
-    .unwrap();
+    );
     assert_eq!(
         (
             s_nc.latent_scale,
@@ -252,11 +245,8 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
     let all_frames = dataset_frames_tensor(&train_raw);
 
     let val: Arc<dyn WorldDataset> = Arc::new(TestWorldDataset {
-        inner: record_env_dataset("arena", 32, 1, 1, 0, Split::Val),
-        frame_reads: AtomicUsize::new(0),
-        fail_transitions: false,
-        stop_at_read: None,
         shift_after: Some(2),
+        ..TestWorldDataset::new(record_env_dataset("arena", 32, 1, 1, 0, Split::Val))
     });
     let earlier_dir = dir.join("earlier_best");
     let cap = Arc::new(Mutex::new(None::<Vec<(String, Vec<u32>)>>));
@@ -282,10 +272,7 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
         .train()
         .unwrap();
     assert_eq!((sum.epochs_completed, sum.best_epoch), (3, Some(1)));
-    let ((fb, fbm), (fl, _)) = (
-        load_world_vae(earlier_dir.join("weights/vae_best.folo")).unwrap(),
-        load_world_vae(earlier_dir.join("weights/vae_last.folo")).unwrap(),
-    );
+    let ((fb, fbm), (fl, _)) = load_pair(&earlier_dir);
     assert_eq!(state_bits(&fb), cap.lock().unwrap().clone().unwrap());
     assert!(
         state_bits(&fb) != state_bits(&fl) && fbm.vae.latent_scale.to_bits() == sum.latent_scale.to_bits()
@@ -300,11 +287,8 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
     for (tag, epochs) in [("stop_mid", 3u32), ("stop_cal", 1)] {
         let (sdir, stop) = (dir.join(tag), Arc::new(AtomicBool::new(false)));
         let ds = Arc::new(TestWorldDataset {
-            inner: train_raw.clone(),
-            frame_reads: AtomicUsize::new(0),
-            fail_transitions: false,
             stop_at_read: Some((total_frames + 1, stop.clone())),
-            shift_after: None,
+            ..TestWorldDataset::new(train_raw.clone())
         });
         let snap = Arc::new(Mutex::new(None::<(Vec<(String, Vec<u32>)>, Vec<(String, Vec<u32>)>)>));
         let (scb, dcb) = (snap.clone(), sdir.clone());
@@ -317,10 +301,8 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
         .with_stop_flag(stop)
         .with_event_callback(move |ev| {
             if ev.epoch == 1 {
-                *scb.lock().unwrap() = Some((
-                    state_bits(&load_world_vae(dcb.join("weights/vae_last.folo")).unwrap().0),
-                    state_bits(&load_world_vae(dcb.join("weights/vae_best.folo")).unwrap().0),
-                ));
+                let ((b, _), (l, _)) = load_pair(&dcb);
+                *scb.lock().unwrap() = Some((state_bits(&l), state_bits(&b)));
             }
         })
         .train()
@@ -333,10 +315,7 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
             "{tag}"
         );
         let (lbits, bbits) = snap.lock().unwrap().clone().unwrap();
-        let ((dl, dlm), (db, dbm)) = (
-            load_world_vae(sdir.join("weights/vae_last.folo")).unwrap(),
-            load_world_vae(sdir.join("weights/vae_best.folo")).unwrap(),
-        );
+        let ((db, dbm), (dl, dlm)) = load_pair(&sdir);
         assert_eq!(
             (state_bits(&dl), state_bits(&db), dlm.vae.latent_scale, dbm.vae.latent_scale),
             (lbits, bbits, 1.0, 1.0)

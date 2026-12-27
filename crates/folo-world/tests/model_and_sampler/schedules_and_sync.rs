@@ -8,9 +8,8 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
 use folo_world::{
-    BatchedNoiseMode, BatchedRolloutEngine, FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver,
-    RolloutEngine, SampleConfig, TimeSchedule, VelocityOutput, WorldActionConfig, WorldModelConfig,
-    sample_next_frame, sample_next_frame_from_noise,
+    BatchedNoiseMode, FlowObjective, FlowObjectiveConfig, OdeSolver, SampleConfig, TimeSchedule,
+    VelocityOutput, WorldActionConfig, WorldModelConfig, sample_next_frame, sample_next_frame_from_noise,
 };
 
 use super::common::*;
@@ -67,12 +66,13 @@ fn time_schedule_bounds_validation_serde_and_solvers() {
     for bad in [0.0f32, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(TimeSchedule::Shifted(bad).validate().is_err());
     }
-    let rich = SampleConfig::new(OdeSolver::Heun, 6)
-        .with_cfg_scale(2.0)
-        .with_schedule(TimeSchedule::Shifted(3.0))
-        .with_cfg_rescale(0.7)
-        .with_deterministic_init(true);
-    assert_serde_roundtrip(&rich);
+    assert_serde_roundtrip(
+        &SampleConfig::new(OdeSolver::Heun, 6)
+            .with_cfg_scale(2.0)
+            .with_schedule(TimeSchedule::Shifted(3.0))
+            .with_cfg_rescale(0.7)
+            .with_deterministic_init(true),
+    );
     let legacy: SampleConfig = serde_json::from_str(r#"{"solver":"midpoint","num_steps":3,"cfg_scale":1.5,"context_noise_level":0.1,"clamp_output":false}"#).unwrap();
     assert_eq!(
         (legacy.solver, legacy.num_steps, legacy.schedule, legacy.cfg_rescale, legacy.deterministic_init),
@@ -143,13 +143,15 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
     let (ctx, z0, act) = (Tensor::zeros([2, 3, 4, 4]), Tensor::zeros([2, 3, 4, 4]), t_u32(&[1, 2], [2]));
     let mut base = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(3.0);
     base.clamp_output = false;
+    let run_f =
+        |m: &_, sc: &SampleConfig| sample_next_frame_from_noise(m, &ctx, &act, &z0, sc).unwrap().frame;
 
-    let raw = sample_next_frame_from_noise(&model, &ctx, &act, &z0, &base).unwrap();
+    let raw = run_f(&model, &base);
     let want_cfg = vu.add(&vc.sub(&vu).unwrap().mul_scalar(3.0).unwrap()).unwrap();
-    assert_eq!(bits(&raw.frame), bits(&want_cfg));
+    assert_eq!(bits(&raw), bits(&want_cfg));
 
-    let full = sample_next_frame_from_noise(&model, &ctx, &act, &z0, &base.with_cfg_rescale(1.0)).unwrap();
-    let (vcv, vcfgv, vfullv, per) = (f32s(&vc), f32s(&want_cfg), f32s(&full.frame), 48);
+    let full = run_f(&model, &base.with_cfg_rescale(1.0));
+    let (vcv, vcfgv, vfullv, per) = (f32s(&vc), f32s(&want_cfg), f32s(&full), 48);
     for bi in 0..2 {
         assert_abs_lt(
             sample_std_f32(&vfullv[bi * per..(bi + 1) * per]),
@@ -158,56 +160,33 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
             "std",
         );
     }
-    let blend = sample_next_frame_from_noise(&model, &ctx, &act, &z0, &base.with_cfg_rescale(0.7)).unwrap();
+    let blend = run_f(&model, &base.with_cfg_rescale(0.7));
     let want_blend: Vec<f32> = vfullv.iter().zip(&vcfgv).map(|(&r, &c)| 0.7 * r + 0.3 * c).collect();
-    assert_slice_close(&f32s(&blend.frame), &want_blend, 1e-5, 0.0, "cfg_rescale=0.7");
+    assert_slice_close(&f32s(&blend), &want_blend, 1e-5, 0.0, "cfg_rescale=0.7");
 
     let (zero_m, _) = mk_analytic(m_cfg.clone(), Tensor::zeros([2, 3, 4, 4]), Tensor::zeros([2, 3, 4, 4]));
-    assert!(
-        f32s(
-            &sample_next_frame_from_noise(&zero_m, &ctx, &act, &z0, &base.with_cfg_rescale(1.0))
-                .unwrap()
-                .frame
-        )
-        .iter()
-        .all(|&v| v == 0.0)
-    );
+    assert!(f32s(&run_f(&zero_m, &base.with_cfg_rescale(1.0))).iter().all(|&v| v == 0.0));
     let c_vc =
         Tensor::cat(&[Tensor::full([1, 3, 4, 4], 1.0), Tensor::randn([1, 3, 4, 4], 1.0, 0.5, &mut rng)], 0)
             .unwrap();
     let (c_m, c_tau) =
         mk_analytic(m_cfg.clone(), c_vc.clone(), c_vc.mul_scalar(1.5).unwrap().sub_scalar(1.0).unwrap());
     assert_slice_close(
-        &f32s(
-            &sample_next_frame_from_noise(&c_m, &ctx, &act, &z0, &base.with_cfg_rescale(1.0)).unwrap().frame,
-        ),
+        &f32s(&run_f(&c_m, &base.with_cfg_rescale(1.0))),
         &vec![2.0; 96],
         1e-5,
         0.0,
         "const guided",
     );
-    sample_next_frame_from_noise(
-        &c_m,
-        &ctx,
-        &act,
-        &z0,
-        &SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(-0.0),
-    )
-    .unwrap();
+    let _ = run_f(&c_m, &SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(-0.0));
     assert_eq!(*c_tau.lock().unwrap(), Some(0.0f32.to_bits()));
 
     let (c32, _) =
         mk_analytic(tiny_cfg(32, 1, 4), Tensor::zeros([1, 3, 32, 32]), Tensor::full([1, 3, 32, 32], -0.882));
     let mut c32_sc = SampleConfig::new(OdeSolver::Euler, 1).with_cfg_scale(2.0).with_cfg_rescale(1.0);
     c32_sc.clamp_output = false;
-    let out32 = sample_next_frame_from_noise(
-        &c32,
-        &Tensor::zeros([1, 3, 32, 32]),
-        &t_u32(&[1], [1]),
-        &Tensor::zeros([1, 3, 32, 32]),
-        &c32_sc,
-    )
-    .unwrap();
+    let z32 = Tensor::zeros([1, 3, 32, 32]);
+    let out32 = sample_next_frame_from_noise(&c32, &z32, &t_u32(&[1], [1]), &z32, &c32_sc).unwrap();
     assert_slice_close(&f32s(&out32.frame), &vec![0.882; 3 * 1024], 1e-6, 0.0, "0.882 anchor");
 
     if let Some(dev) = gpu() {
@@ -226,7 +205,7 @@ fn cfg_rescale_accuracy_zero_variance_f16_and_neg_zero_tau() {
 #[test]
 fn deterministic_init_zero_noise_parity_and_rollout_engines() {
     let mut rng = Rng::seed(2025);
-    let model = FlowWorldModel::new(tiny_cfg(16, 2, 4).with_reward_done(true), &mut Rng::seed(17)).unwrap();
+    let model = flow_raw(tiny_cfg(16, 2, 4).with_reward_done(true), 17);
     perturb_layers(&model, 2025, 0.15, &["out_conv.", "film.proj."]);
     let _g = no_grad();
     let (ctx, act_t) = (Tensor::randn([1, 6, 16, 16], 0.0, 0.4, &mut rng), t_u32(&[2], [1]));
@@ -246,7 +225,7 @@ fn deterministic_init_zero_noise_parity_and_rollout_engines() {
     );
 
     let mk = |sc, s| {
-        let mut e = RolloutEngine::new(clone_flow_model(&model, Device::Cpu), sc, s).unwrap();
+        let mut e = rollout_e(clone_flow_model(&model, Device::Cpu), sc, s);
         e.reset_tensor(ctx.clone(), Some(s)).unwrap();
         e
     };
@@ -261,7 +240,7 @@ fn deterministic_init_zero_noise_parity_and_rollout_engines() {
         })
         .collect();
     for mode in [BatchedNoiseMode::Shared, BatchedNoiseMode::Independent] {
-        let mut beng = BatchedRolloutEngine::new(clone_flow_model(&model, Device::Cpu), det, 2, 777).unwrap();
+        let mut beng = batched_e(clone_flow_model(&model, Device::Cpu), det, 2, 777);
         beng.set_noise_mode(mode);
         beng.reset_tensor_broadcast(ctx.clone(), Some(777)).unwrap();
         for (i, a) in actions.iter().enumerate() {
@@ -313,70 +292,46 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
         .sum::<f32>()
         / batch as f32;
 
+    fn chk<T: PartialEq + std::fmt::Debug>(slot: &mut Option<Vec<T>>, dev: Device, got: Vec<T>) {
+        if dev.is_cpu() {
+            *slot = Some(got);
+        } else {
+            assert_eq!(Some(got), *slot);
+        }
+    }
     let (mut ref1_u32, mut ref2_u32, mut ref1_i64, mut ref2_i64) = (None, None, None, None);
-    let check_ref = |slot: &mut Option<Vec<u32>>, dev: Device, got: Vec<u32>| {
-        if dev.is_cpu() {
-            *slot = Some(got);
-        } else {
-            assert_eq!(Some(got), *slot);
-        }
-    };
-    let check_ref_i = |slot: &mut Option<Vec<i64>>, dev: Device, got: Vec<i64>| {
-        if dev.is_cpu() {
-            *slot = Some(got);
-        } else {
-            assert_eq!(Some(got), *slot);
-        }
-    };
     for dev in [Some(Device::Cpu), gpu()].into_iter().flatten() {
         let (x1, ctx) = (
             Tensor::zeros_with([batch, 3, 16, 16], DType::F32, dev).unwrap(),
             Tensor::zeros_with([batch, 9, 16, 16], DType::F32, dev).unwrap(),
         );
+        let run = |a: &Tensor, d: Option<&Tensor>| {
+            obj.compute_loss(&cap, &x1, &ctx, a, None, d, &mut Rng::seed(777)).unwrap().done
+        };
         let a1u = to_dev(&t_u32(&[0, 1, 2, 3], [batch]), dev);
         let d_u8 = to_dev(&t_u8(&[9, 0, 1, 2, 0, 7], [6]), dev).narrow(0, 1, batch).unwrap();
-        let l = obj.compute_loss(&cap, &x1, &ctx, &a1u, None, Some(&d_u8), &mut Rng::seed(777)).unwrap();
-        assert_abs_lt(l.done, expected_ce, 1e-5, "done u8");
+        assert_abs_lt(run(&a1u, Some(&d_u8)), expected_ce, 1e-5, "done u8");
         let g1u = u32s.lock().unwrap().clone();
         assert!(g1u.contains(&5) && g1u.iter().any(|&v| v < 5));
-        check_ref(&mut ref1_u32, dev, g1u);
+        chk(&mut ref1_u32, dev, g1u);
 
         let a2u = to_dev(&t_u32(&[0, 3, 1, 4, 1, 4, 2, 0, 2, 0, 3, 1], [ctx_len, batch]), dev)
             .transpose(0, 1)
             .unwrap();
         let d_st = to_dev(&t_u8(&[9, 0, 7, 1, 8, 2, 6, 0], [batch, 2]), dev).narrow(1, 1, 1).unwrap();
-        assert_abs_lt(
-            obj.compute_loss(&cap, &x1, &ctx, &a2u, None, Some(&d_st), &mut Rng::seed(777)).unwrap().done,
-            expected_ce,
-            1e-5,
-            "done st",
-        );
-        check_ref(&mut ref2_u32, dev, u32s.lock().unwrap().clone());
+        assert_abs_lt(run(&a2u, Some(&d_st)), expected_ce, 1e-5, "done st");
+        chk(&mut ref2_u32, dev, u32s.lock().unwrap().clone());
 
-        let a1i = to_dev(&t_i64(&[0, 1, 2, 3], [batch]), dev);
-        let d_i64 = to_dev(&t_i64(&[0, 1, -3, 0], [batch]), dev);
-        assert_abs_lt(
-            obj.compute_loss(&cap, &x1, &ctx, &a1i, None, Some(&d_i64), &mut Rng::seed(777)).unwrap().done,
-            expected_ce,
-            1e-5,
-            "done i64",
-        );
-        check_ref_i(&mut ref1_i64, dev, i64s.lock().unwrap().clone());
+        let (a1i, d_i64) =
+            (to_dev(&t_i64(&[0, 1, 2, 3], [batch]), dev), to_dev(&t_i64(&[0, 1, -3, 0], [batch]), dev));
+        assert_abs_lt(run(&a1i, Some(&d_i64)), expected_ce, 1e-5, "done i64");
+        chk(&mut ref1_i64, dev, i64s.lock().unwrap().clone());
 
         let a2i = to_dev(&t_i64(&[0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1], [batch, ctx_len]), dev);
-        obj.compute_loss(&cap, &x1, &ctx, &a2i, None, Some(&d_i64), &mut Rng::seed(777)).unwrap();
-        check_ref_i(&mut ref2_i64, dev, i64s.lock().unwrap().clone());
+        let _ = run(&a2i, Some(&d_i64));
+        chk(&mut ref2_i64, dev, i64s.lock().unwrap().clone());
 
-        obj.compute_loss(
-            &cap,
-            &x1,
-            &ctx,
-            &to_dev(&t_u32(&[0, 1, 2, 3], [batch, 1]), dev),
-            None,
-            None,
-            &mut Rng::seed(777),
-        )
-        .unwrap();
+        let _ = run(&to_dev(&t_u32(&[0, 1, 2, 3], [batch, 1]), dev), None);
         assert_eq!(Some(u32s.lock().unwrap().clone()), ref1_u32);
         let nodrop = FlowObjective::new(FlowObjectiveConfig {
             t_zero_prob: 1.0,
@@ -394,8 +349,7 @@ fn flow_objective_discrete_cfg_dropout_and_done_one_hot_cpu_and_gpu_parity() {
 fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(404);
-    let cpu_model =
-        FlowWorldModel::new(tiny_cfg(32, 2, 5).with_reward_done(true), &mut Rng::seed(21)).unwrap();
+    let cpu_model = flow_raw(tiny_cfg(32, 2, 5).with_reward_done(true), 21);
     perturb_layers(&cpu_model, 404, 0.15, &["out_conv.", "film.proj."]);
     let cfg = SampleConfig::new(OdeSolver::Midpoint, 2)
         .with_cfg_scale(2.0)
@@ -404,8 +358,10 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
         .with_deterministic_init(true);
     let (init_ctx, actions) = (Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng), disc_acts(&[1, 2, 3, 0]));
 
-    let mut c_eng = RolloutEngine::new(clone_flow_model(&cpu_model, Device::Cpu), cfg, 10).unwrap();
-    let mut g_eng = RolloutEngine::new(clone_flow_model(&cpu_model, dev), cfg, 9999).unwrap();
+    let (mut c_eng, mut g_eng) = (
+        rollout_e(clone_flow_model(&cpu_model, Device::Cpu), cfg, 10),
+        rollout_e(clone_flow_model(&cpu_model, dev), cfg, 9999),
+    );
     c_eng.reset_tensor(init_ctx.clone(), Some(10)).unwrap();
     g_eng.reset_tensor(init_ctx.clone(), Some(9999)).unwrap();
     for (i, a) in actions.iter().enumerate() {
@@ -414,7 +370,7 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
             &c_eng.step(a).unwrap().frame,
             5e-3,
             0.0,
-            &format!("single step {i}"),
+            &format!("single {i}"),
         );
     }
     assert!(g_eng.plan_replays() >= 1, "refusal={:?}", g_eng.plan_refusal());
@@ -429,9 +385,10 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
         assert_ne!(base_b, bits(&g_eng.step_with_config(&Action::Discrete(1), &alt).unwrap().frame));
     }
 
-    let mut c_beng =
-        BatchedRolloutEngine::new(clone_flow_model(&cpu_model, Device::Cpu), cfg, 2, 10).unwrap();
-    let mut g_beng = BatchedRolloutEngine::new(clone_flow_model(&cpu_model, dev), cfg, 2, 8888).unwrap();
+    let (mut c_beng, mut g_beng) = (
+        batched_e(clone_flow_model(&cpu_model, Device::Cpu), cfg, 2, 10),
+        batched_e(clone_flow_model(&cpu_model, dev), cfg, 2, 8888),
+    );
     c_beng.reset_tensor_broadcast(init_ctx.clone(), Some(10)).unwrap();
     g_beng.reset_tensor_broadcast(init_ctx, Some(8888)).unwrap();
     for (i, a) in actions.iter().enumerate() {
@@ -441,13 +398,12 @@ fn gpu_shifted_cfg_rescaled_deterministic_init_forward_plans_replay() {
             c_beng.step_batch(&pair).unwrap().frames.as_ref().unwrap(),
             5e-3,
             0.0,
-            &format!("batched step {i}"),
+            &format!("batched {i}"),
         );
     }
     assert!(g_beng.plan_replays() >= 1, "refusal={:?}", g_beng.plan_refusal());
     g_beng.set_noise_mode(BatchedNoiseMode::Shared);
-    let bsnap = g_beng.fork_state();
-    let bpair = disc_acts(&[1, 2]);
+    let (bsnap, bpair) = (g_beng.fork_state(), disc_acts(&[1, 2]));
     let b_base = bits(g_beng.step_batch_with_config(&bpair, &cfg).unwrap().frames.as_ref().unwrap());
     for alt in [
         cfg.with_schedule(TimeSchedule::Shifted(1.5)),

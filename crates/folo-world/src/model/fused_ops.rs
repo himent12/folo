@@ -121,59 +121,47 @@ fn try_gpu_adagn_act(
     act: NormAct,
 ) -> Result<Option<Tensor>> {
     let dev = x.device();
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        return Ok(None);
-    };
+    let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(None) };
     let caps = ctx.caps();
-    if caps.max_storage_buffers < 6 {
+    let (has_f16, x_dt, num_groups) = (caps.shader_f16, x.dtype(), norm.num_groups());
+    let Ok((batch, channels, height, width)) = x.dims4() else { return Ok(None) };
+    if caps.max_storage_buffers < 6
+        || !gpu_float_ok(x_dt, has_f16)
+        || channels != norm.num_channels()
+        || height == 0
+        || width == 0
+    {
         return Ok(None);
     }
-    let has_f16 = caps.shader_f16;
-    let x_dt = x.dtype();
-    if !gpu_float_ok(x_dt, has_f16) {
-        return Ok(None);
-    }
-    let Ok((batch, channels, height, width)) = x.dims4() else {
-        return Ok(None);
-    };
-    if channels != norm.num_channels() || height == 0 || width == 0 {
-        return Ok(None);
-    }
-    let num_groups = norm.num_groups();
     // On subgroup-capable desktop GPUs with >= 7 storage slots, `gn_film_fwd`'s 2-pass spatial split
     // distributes huge single-stream feature maps (`units > 1024`, `B * G < 64`) across all SMs,
     // whereas single-workgroup `adagn_act` shines on register-cached layers (`units <= 1024`),
     // high-occupancy batches (`B * G >= 64`), non-subgroup adapters, and 6-buffer WebGPU adapters
     // (where 7-slot `gn_film_fwd` cannot run at all).
-    let hw = height.saturating_mul(width);
-    let m = (channels / num_groups).saturating_mul(hw);
+    let m = (channels / num_groups).saturating_mul(height.saturating_mul(width));
     let units = if m.is_multiple_of(4) { m / 4 } else { m };
     let need_portable = caps.max_storage_buffers < 7 || !caps.subgroups;
     let fast_on_gpu = units <= 1024 || batch.saturating_mul(num_groups) >= 64;
     if !need_portable && !fast_on_gpu {
         return Ok(None);
     }
-    let param_ok = |t: &Tensor| {
-        t.device() == dev
-            && (t.dtype() == DType::F32 || (t.dtype() == DType::F16 && x_dt == DType::F16 && has_f16))
-    };
-    for p in [norm.weight.as_ref(), norm.bias.as_ref()].into_iter().flatten() {
-        if !param_ok(p) {
-            return Ok(None);
-        }
+    let dt_ok = |dt: DType| dt == DType::F32 || (dt == DType::F16 && x_dt == DType::F16 && has_f16);
+    if [norm.weight.as_ref(), norm.bias.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|p| p.device() != dev || !dt_ok(p.dtype()))
+    {
+        return Ok(None);
     }
     // Match `GroupNorm::forward_film_act`: promote F16 FiLM views when `x` is F32, else pass
     // zero-copy strided `[B, 2*C]` `narrow` views straight into `folo_gpu::group_norm_film_act`.
     let align_film = |f: Option<&Tensor>| -> Result<Option<Option<Tensor>>> {
         let Some(t) = f else { return Ok(Some(None)) };
-        if t.device() != dev {
-            return Ok(None);
-        }
         let dims = t.dims();
-        if dims != [batch, channels] && dims != [batch, channels, 1, 1] {
+        if t.device() != dev || (dims != [batch, channels] && dims != [batch, channels, 1, 1]) {
             return Ok(None);
         }
-        if t.dtype() == DType::F32 || (t.dtype() == DType::F16 && x_dt == DType::F16 && has_f16) {
+        if dt_ok(t.dtype()) {
             Ok(Some(None))
         } else if x_dt == DType::F32 && t.dtype() == DType::F16 {
             Ok(Some(Some(t.to_dtype(DType::F32)?)))
@@ -181,14 +169,10 @@ fn try_gpu_adagn_act(
             Ok(None)
         }
     };
-    let Some(fs_owned) = align_film(film_scale)? else {
+    let (Some(fs_owned), Some(fb_owned)) = (align_film(film_scale)?, align_film(film_shift)?) else {
         return Ok(None);
     };
-    let Some(fb_owned) = align_film(film_shift)? else {
-        return Ok(None);
-    };
-    let fs_ref = fs_owned.as_ref().or(film_scale);
-    let fb_ref = fb_owned.as_ref().or(film_shift);
+    let (fs_ref, fb_ref) = (fs_owned.as_ref().or(film_scale), fb_owned.as_ref().or(film_shift));
 
     match folo_gpu::group_norm_film_act(
         x,
@@ -279,30 +263,23 @@ fn try_gpu_qk_rope2d_qkv(
     grid_w: usize,
 ) -> Result<Option<GpuQkvRope>> {
     let dev = x.device();
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        return Ok(None);
-    };
-    let max_bufs = ctx.caps().max_storage_buffers;
-    if max_bufs < 7 || (skip_if_packed_qkv && max_bufs >= 10 && !force_mha_qk_rope()) {
-        return Ok(None);
-    }
-    let (Some(qn), Some(kn)) = (q_norm, k_norm) else {
-        return Ok(None);
-    };
-    let Ok((b, n, d)) = x.dims3() else {
-        return Ok(None);
-    };
-    if d != cfg_dim || b == 0 || n == 0 || grid_h.checked_mul(grid_w) != Some(n) {
-        return Ok(None);
-    }
-    if qk_hd < 4 || !qk_hd.is_multiple_of(4) || qk_hd > FLASH_ATTN_MAX_HEAD_DIM {
-        return Ok(None);
-    }
-    if rope2d.head_dim() != qk_hd || grid_h > rope2d.max_h() || grid_w > rope2d.max_w() {
-        return Ok(None);
-    }
-    let has_f16 = ctx.caps().shader_f16;
-    if !gpu_float_ok(x.dtype(), has_f16)
+    let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(None) };
+    let (max_bufs, has_f16) = (ctx.caps().max_storage_buffers, ctx.caps().shader_f16);
+    let (Some(qn), Some(kn)) = (q_norm, k_norm) else { return Ok(None) };
+    let Ok((b, n, d)) = x.dims3() else { return Ok(None) };
+    if max_bufs < 7
+        || (skip_if_packed_qkv && max_bufs >= 10 && !force_mha_qk_rope())
+        || d != cfg_dim
+        || b == 0
+        || n == 0
+        || grid_h.checked_mul(grid_w) != Some(n)
+        || qk_hd < 4
+        || !qk_hd.is_multiple_of(4)
+        || qk_hd > FLASH_ATTN_MAX_HEAD_DIM
+        || rope2d.head_dim() != qk_hd
+        || grid_h > rope2d.max_h()
+        || grid_w > rope2d.max_w()
+        || !gpu_float_ok(x.dtype(), has_f16)
         || qkv.weight.device() != dev
         || !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
         || !opt_weight_gpu_ok(qn.weight.as_ref(), dev, has_f16)

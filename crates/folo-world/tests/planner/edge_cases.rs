@@ -4,13 +4,13 @@ use folo_core::Tensor;
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{
-    BatchedNoiseMode, BatchedRolloutEngine, BranchScoreContext, OdeSolver, PlannerConfig, Result,
-    SampleConfig, TrajectoryAccumulator, VelocityOutput, WorldError, WorldModel, WorldModelConfig,
-    WorldPlanner, symlog_f32,
+    BatchedNoiseMode, BranchScoreContext, OdeSolver, PlannerConfig, Result, SampleConfig,
+    TrajectoryAccumulator, VelocityOutput, WorldError, WorldModel, WorldModelConfig, WorldPlanner,
+    symlog_f32,
 };
 
 use super::common::*;
-use super::{continuous_world, discrete_world, zero_rollout_state};
+use super::{continuous_world, discrete_world, mk_planner, plan_state, zero_rollout_state};
 
 fn noise_sensitive_world(num_actions: usize, poison_from: Option<usize>) -> impl WorldModel {
     FnWorldModel::new(
@@ -44,17 +44,13 @@ fn zero_head_model(cfg: WorldModelConfig) -> impl WorldModel {
 
 #[test]
 fn mppi_multimodal_honesty_and_transactional_recovery() {
-    let scfg = SampleConfig::new(OdeSolver::Euler, 1);
-
     let d_cfg = tiny_cfg(8, 1, 2);
     let root_d = zero_rollout_state(zero_head_model(d_cfg.clone()));
-    let mut dp = WorldPlanner::new(
+    let mut dp = mk_planner(
         zero_head_model(d_cfg),
-        scfg,
-        discrete_space(2),
+        &discrete_space(2),
         PlannerConfig::mppi(2, 32, 0.25).with_discount(1.0).with_terminal_penalty(20.0).with_seed(13),
-    )
-    .unwrap();
+    );
     let mut prev = Vec::new();
     let mut d_scorer = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         let (mut r, mut d) = (vec![0.0; ctx.active_branches], vec![0.0; ctx.active_branches]);
@@ -78,17 +74,15 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
 
     let c_cfg = tiny_cont_cfg(8, 1, 1);
     let root_c = zero_rollout_state(zero_head_model(c_cfg.clone()));
-    let mut cp = WorldPlanner::new(
+    let mut cp = mk_planner(
         zero_head_model(c_cfg),
-        scfg,
-        continuous_space_range(1, -1.0, 1.0),
+        &continuous_space_range(1, -1.0, 1.0),
         PlannerConfig::mppi(1, 32, 0.25)
             .with_std(0.8, 0.05)
             .with_discount(1.0)
             .with_terminal_penalty(20.0)
             .with_seed(17),
-    )
-    .unwrap();
+    );
     let mut c_scorer = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         Ok(ctx
             .actions
@@ -114,8 +108,10 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
         Ok((ctx.model_rewards.to_vec(), ctx.model_done_probs.to_vec()))
     };
     for use_frames in [false, true] {
-        let mut p = WorldPlanner::new(discrete_world(true), scfg, space.clone(), cfg.clone()).unwrap();
-        let mut pref = WorldPlanner::new(discrete_world(true), scfg, space.clone(), cfg.clone()).unwrap();
+        let (mut p, mut pref) = (
+            mk_planner(discrete_world(true), &space, cfg.clone()),
+            mk_planner(discrete_world(true), &space, cfg.clone()),
+        );
         let run = |pl: &mut WorldPlanner<_>| {
             if use_frames {
                 pl.plan_from_context_frames(&frames).unwrap()
@@ -140,13 +136,11 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
 fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     let (scfg, root) = (SampleConfig::new(OdeSolver::Euler, 1), zero_rollout_state(discrete_world(false)));
 
-    let mut exh = WorldPlanner::new(
+    let mut exh = mk_planner(
         discrete_world(false),
-        scfg,
-        discrete_space(4),
+        &discrete_space(4),
         PlannerConfig::exhaustive(2).with_discount(1.0),
-    )
-    .unwrap();
+    );
     let mut delta_s = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         assert_eq!(ctx.actions.len(), ctx.active_branches);
         Ok((
@@ -174,13 +168,10 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     let mut ovf = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         Ok((vec![2.0e38; ctx.active_branches], vec![0.0; ctx.active_branches]))
     };
-    let mut bf = WorldPlanner::new(discrete_world(false), scfg, discrete_space(4), bcfg.clone()).unwrap();
-    let mut bc = WorldPlanner::from_engine(
-        BatchedRolloutEngine::new(discrete_world(false), scfg, 1, 0).unwrap(),
-        discrete_space(4),
-        bcfg,
-    )
-    .unwrap();
+    let mut bf = mk_planner(discrete_world(false), &discrete_space(4), bcfg.clone());
+    let mut bc =
+        WorldPlanner::from_engine(batched_e(discrete_world(false), scfg, 1, 0), discrete_space(4), bcfg)
+            .unwrap();
     assert!(
         bf.plan_from_state_with_scorer(&root, &mut ovf).is_err()
             && bc.plan_from_state_with_scorer(&root, &mut ovf).is_err()
@@ -188,7 +179,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
 
     let proot = zero_rollout_state(noise_sensitive_world(2, None));
     let mut pp = WorldPlanner::from_engine(
-        BatchedRolloutEngine::new(noise_sensitive_world(2, Some(2)), scfg, 4, 7).unwrap(),
+        batched_e(noise_sensitive_world(2, Some(2)), scfg, 4, 7),
         discrete_space(2),
         PlannerConfig::exhaustive(1).with_noise_mode(BatchedNoiseMode::Independent),
     )
@@ -200,7 +191,7 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     assert!(
         acc.accumulate_values(1, &[10.0, f32::NAN], &[0.0, 0.0]).is_err() && acc.returns_f64() == [1.0, 2.0]
     );
-    let mut seng = BatchedRolloutEngine::new(discrete_world(true), scfg, 2, 0).unwrap();
+    let mut seng = batched_e(discrete_world(true), scfg, 2, 0);
     seng.reset_from_rollout_state(&root).unwrap();
     let mut step = seng.step_batch_latents(&disc_acts(&[0, 1])).unwrap();
     assert!(acc.accumulate_step(&step, 2, 0, 0, 0, &[Action::Discrete(0)], None).is_err());
@@ -223,13 +214,10 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         PlannerConfig::cem(2, 8, 3, 2).with_seed(42),
         PlannerConfig::mppi(2, 8, 0.8).with_iterations(2).with_seed(42),
     ] {
-        let rf = WorldPlanner::new(noise_sensitive_world(3, None), scfg, space3.clone(), cfg.clone())
-            .unwrap()
-            .plan_from_state(&nroot)
-            .unwrap();
+        let rf = plan_state(noise_sensitive_world(3, None), &space3, cfg.clone(), &nroot);
         for b in [1usize, 3] {
             let mut pb = WorldPlanner::from_engine(
-                BatchedRolloutEngine::new(noise_sensitive_world(3, None), scfg, b, 42).unwrap(),
+                batched_e(noise_sensitive_world(3, None), scfg, b, 42),
                 space3.clone(),
                 cfg.clone(),
             )
@@ -237,24 +225,18 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
             assert_eq!(rf, pb.plan_from_state(&nroot).unwrap());
         }
     }
-    let ps = WorldPlanner::new(
+    let ps = plan_state(
         noise_sensitive_world(3, None),
-        scfg,
-        space3.clone(),
+        &space3,
         PlannerConfig::exhaustive(2).with_noise_mode(BatchedNoiseMode::Shared).with_seed(42),
-    )
-    .unwrap()
-    .plan_from_state(&nroot)
-    .unwrap();
-    let pi = WorldPlanner::new(
+        &nroot,
+    );
+    let pi = plan_state(
         noise_sensitive_world(3, None),
-        scfg,
-        space3.clone(),
+        &space3,
         PlannerConfig::exhaustive(2).with_noise_mode(BatchedNoiseMode::Independent).with_seed(42),
-    )
-    .unwrap()
-    .plan_from_state(&nroot)
-    .unwrap();
+        &nroot,
+    );
     assert_ne!(ps.expected_return, pi.expected_return);
 
     let fixed = ActionSpace::Continuous {
@@ -269,14 +251,10 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         PlannerConfig::cem(1, 1, 1, 1),
         PlannerConfig::mppi(1, 1, 1.0),
     ] {
-        let r = WorldPlanner::from_engine(
-            BatchedRolloutEngine::new(continuous_world(), scfg, 1, 5).unwrap(),
-            fixed.clone(),
-            cfg,
-        )
-        .unwrap()
-        .plan_from_state(&croot)
-        .unwrap();
+        let r = WorldPlanner::from_engine(batched_e(continuous_world(), scfg, 1, 5), fixed.clone(), cfg)
+            .unwrap()
+            .plan_from_state(&croot)
+            .unwrap();
         assert!(
             r.action_sequence.len() == 1
                 && fixed.contains(&r.best_action)
@@ -284,13 +262,11 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
                 && r.expected_return.is_finite()
         );
     }
-    let mut wp = WorldPlanner::new(
+    let mut wp = mk_planner(
         noise_sensitive_world(3, None),
-        scfg,
-        space3,
+        &space3,
         PlannerConfig::cem(2, 8, 3, 2).with_action_repeat(1),
-    )
-    .unwrap();
+    );
     let _ = wp.plan_from_state(&nroot).unwrap();
     assert!(wp.warm_start_sequence().is_some());
     for cfg in [

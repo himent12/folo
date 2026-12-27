@@ -13,8 +13,8 @@ use folo_nn::Module;
 use folo_world::model::dit::{DEFAULT_DIT_MLP_RATIO, LatentDiTWorldModel};
 use folo_world::model::{DiTScale, DiTWorldConfig, DiTWorldModel};
 use folo_world::{
-    BatchedNoiseMode, BatchedRolloutEngine, FlowObjective, FlowObjectiveConfig, OdeSolver, RolloutEngine,
-    SampleConfig, WorldActionConfig, WorldModel, sample_next_frame_from_noise,
+    BatchedNoiseMode, FlowObjective, FlowObjectiveConfig, OdeSolver, SampleConfig, WorldActionConfig,
+    WorldModel, sample_next_frame_from_noise,
 };
 
 #[test]
@@ -157,16 +157,11 @@ fn dit_config_validation_serde_scales_shapes_and_zero_init() {
             assert_eq!(m.memory_shape(1, [15, 24]), Some([1, 8, 0, 0]));
         }
     }
-    let mut eng = RolloutEngine::new(
-        DiTWorldModel::new(
-            tiny_dit_cfg(16, 2, 4).with_patch_size(4).with_memory_channels(8),
-            &mut Rng::seed(19),
-        )
-        .unwrap(),
+    let mut eng = rollout_e(
+        dit_raw(tiny_dit_cfg(16, 2, 4).with_patch_size(4).with_memory_channels(8), 19),
         SampleConfig::new(OdeSolver::Euler, 1),
         19,
-    )
-    .unwrap();
+    );
     assert!(eng.reset_tensor(Tensor::zeros([1, 6, 15, 24]), Some(19)).is_err());
 }
 
@@ -183,7 +178,7 @@ fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
             .with_dims(64, depth, 4)
             .with_reward_done(true)
             .with_memory_channels(8);
-        let mut model = DiTWorldModel::new(cfg, &mut Rng::seed(7)).unwrap();
+        let mut model = dit_raw(cfg, 7);
         randomize_zero_init_layers(&model, 91, 0.08);
         let (x1, ctx, rew, done) = (
             Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),
@@ -210,11 +205,8 @@ fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
 
 #[test]
 fn dit_flow_objective_cpu_training_convergence() {
-    let model = DiTWorldModel::new(
-        tiny_dit_cfg(16, 2, 2).with_patch_size(4).with_dims(64, 2, 4).with_reward_done(true),
-        &mut Rng::seed(17),
-    )
-    .unwrap();
+    let model =
+        dit_raw(tiny_dit_cfg(16, 2, 2).with_patch_size(4).with_dims(64, 2, 4).with_reward_done(true), 17);
     let (batch, actions_raw, rewards_raw, dones_raw) =
         (4usize, [0u32, 1, 0, 1], [1.0f32, -1.0, 1.0, -1.0], [0u8, 1, 0, 1]);
     let (mut ctx_data, mut x1_data) = (vec![0.0f32; batch * 6 * 256], vec![0.0f32; batch * 3 * 256]);
@@ -267,7 +259,7 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
     for mem_ch in [0usize, 8] {
         let cfg =
             tiny_dit_cfg(16, 2, 5).with_patch_size(2).with_reward_done(true).with_memory_channels(mem_ch);
-        let base = DiTWorldModel::new(cfg, &mut Rng::seed(31)).unwrap();
+        let base = dit_raw(cfg, 31);
         randomize_zero_init_layers(&base, 101, 0.12);
         if mem_ch == 0 {
             let (mut rng, _g) = (Rng::seed(9), no_grad());
@@ -289,7 +281,7 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
         let sc = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.5);
         let frames = synth_images(16, &[1, 2]);
         let init_a = disc_acts(&[3]);
-        let mut batched = BatchedRolloutEngine::new(clone_dit_model(&base, Device::Cpu), sc, 3, 777).unwrap();
+        let mut batched = batched_e(clone_dit_model(&base, Device::Cpu), sc, 3, 777);
         batched.set_noise_mode(BatchedNoiseMode::Shared);
         batched.reset_broadcast(&frames, &init_a, Some(777)).unwrap();
         let mut singles = make_singles(|| clone_dit_model(&base, Device::Cpu), 3, sc, &frames, &init_a, 777);
@@ -298,22 +290,20 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
     }
 
     // LatentDiTWorldModel + BatchedRolloutEngine::step_batch_latents.
-    let dit = DiTWorldModel::new(
+    let dit = dit_raw(
         tiny_dit_cfg(32, 2, 4)
             .with_patch_size(2)
             .with_dims(64, 2, 4)
             .with_latent_channels(4)
             .with_reward_done(true),
-        &mut Rng::seed(56),
-    )
-    .unwrap();
-    let mut bl = BatchedRolloutEngine::new(
+        56,
+    );
+    let mut bl = batched_e(
         LatentDiTWorldModel::new(dit, tiny_vae(4, 4, 55)).unwrap(),
         SampleConfig::new(OdeSolver::Euler, 2),
         2,
         88,
-    )
-    .unwrap();
+    );
     bl.reset_broadcast(&synth_images(32, &[3, 4]), &[Action::Discrete(1)], Some(88)).unwrap();
     let ls = bl.step_batch_latents(&disc_acts(&[0, 2])).unwrap();
     assert!(ls.frames.is_none() && ls.raw_latents.dims() == [2, 4, 8, 8]);
@@ -321,7 +311,7 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
 
     // Exact rectangular unpatchify ordering check (H=12, W=20, p=4 => 3x5 patches).
     let (h, w, p, c_z, d) = (12usize, 20usize, 4usize, 3usize, 16usize);
-    let m = DiTWorldModel::new(
+    let m = dit_raw(
         DiTWorldConfig::from_scale(
             DiTScale::TinyTest,
             [24, 16],
@@ -330,9 +320,8 @@ fn dit_rollout_batched_crn_parity_latent_codec_and_unpatchify_ordering() {
         )
         .with_patch_size(p)
         .with_dims(d, 1, 2),
-        &mut Rng::seed(10),
-    )
-    .unwrap();
+        10,
+    );
     let _g = no_grad();
     let mut pe_w = vec![0.0f32; d * 2 * c_z * p * p];
     (pe_w[0], pe_w[(2 * c_z + 1) * p * p]) = (1.0, 1.0);

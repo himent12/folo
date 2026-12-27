@@ -10,15 +10,15 @@ use folo_data::world::{Action, DoneFlag};
 
 use crate::batched_rollout::helpers::{
     RolloutPlanRunner, build_single_action_history, empty_batched_action_history, encode_context_rgb,
-    init_batched_memory, sample_step_z0, validate_context_actions_len, validate_full_state,
-    validate_rollout_model,
+    encode_single_action_tensor, init_batched_memory, sample_step_z0, validate_context_actions_len,
+    validate_full_state, validate_rollout_model,
 };
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
     to_device_dtype,
 };
 use crate::config::WorldActionConfig;
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::model::{WorldModel, symexp_f32};
 use crate::sampler::SampleConfig;
 
@@ -64,8 +64,9 @@ pub struct RolloutStep {
 
 /// Decode raw `[running, done]` logits into `(P(terminated), P(running))` in `f64` with full
 /// numerical stability across extreme finite `f32` logit magnitudes.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn softmax_done_pair_f64(running: f32, done: f32) -> Result<(f64, f64)> {
+pub fn softmax_done_pair_f64(running: f32, done: f32) -> Result<(f64, f64)> {
     let diff = f64::from(done) - f64::from(running);
     invalid_if!(diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
     let (p_done, p_alive) = if diff >= 0.0 {
@@ -414,44 +415,17 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Roll out a sequence of actions autoregressively, returning one [`RolloutStep`] per action.
     pub fn rollout(&mut self, actions: &[Action]) -> Result<Vec<RolloutStep>> {
-        let mut out = Vec::with_capacity(actions.len());
-        for a in actions {
-            out.push(self.step(a)?);
-        }
-        Ok(out)
+        actions.iter().map(|a| self.step(a)).collect()
     }
 
     fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
-        match (&self.model.config().action, action) {
-            (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-                let i = *idx as usize;
-                invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
-                Ok(self.discrete_actions[i].clone())
-            }
-            (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-                invalid_if!(
-                    vals.len() != *dim,
-                    "continuous action length {} != expected dim {dim}",
-                    vals.len()
-                );
-                invalid_if!(
-                    vals.iter().any(|v| !v.is_finite()),
-                    "continuous action contains non-finite value"
-                );
-                let t = if use_history {
-                    let mut with_flag = Vec::with_capacity(*dim + 1);
-                    with_flag.extend_from_slice(vals);
-                    with_flag.push(1.0);
-                    Tensor::from_vec(with_flag, [1, 1, *dim + 1])?
-                } else {
-                    Tensor::from_slice(vals, [1, *dim])?
-                };
-                to_device_dtype(t, self.runner.device, self.runner.dtype)
-            }
-            (cfg, act) => {
-                Err(WorldError::Invalid(format!("action {act:?} does not match model action config {cfg:?}")))
-            }
+        let cfg = &self.model.config().action;
+        if let (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) = (cfg, action) {
+            let i = *idx as usize;
+            invalid_if!(i >= *num_actions, "discrete action {i} out of range 0..{num_actions}");
+            return Ok(self.discrete_actions[i].clone());
         }
+        encode_single_action_tensor(cfg, action, use_history, self.runner.dtype, self.runner.device)
     }
 }
 
@@ -460,19 +434,14 @@ fn build_discrete_action_cache(
     use_history: bool,
     device: Device,
 ) -> Result<Vec<Tensor>> {
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let mut cache = Vec::with_capacity(num_actions);
-            for i in 0..num_actions {
-                let t = if use_history {
-                    Tensor::full_with([1, 1], i as f64, DType::U32, device)?
-                } else {
-                    Tensor::full_with([1], i as f64, DType::U32, device)?
-                };
-                cache.push(t);
-            }
-            Ok(cache)
-        }
-        WorldActionConfig::Continuous { .. } => Ok(Vec::new()),
-    }
+    let WorldActionConfig::Discrete { num_actions } = *cfg else { return Ok(Vec::new()) };
+    (0..num_actions)
+        .map(|i| {
+            Ok(if use_history {
+                Tensor::full_with([1, 1], i as f64, DType::U32, device)?
+            } else {
+                Tensor::full_with([1], i as f64, DType::U32, device)?
+            })
+        })
+        .collect()
 }

@@ -1,8 +1,10 @@
 //! Streaming temporal object detection (`detect_next_rgba`) and GPU-resident temporal prior state
 //! (`GpuTemporalState`) for [`super::OmniRuntime`].
 
+#[cfg(not(target_arch = "wasm32"))]
+use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::Action;
 use folo_omni::{FoloOmniModel, FuturePyramid, OmniPerceptionContext, OmniSampleOutput};
@@ -12,7 +14,10 @@ use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::Detection;
 #[cfg(not(target_arch = "wasm32"))]
 use folo_vision::nms::NmsConfig;
-use folo_world::{SampleConfig, WorldActionConfig};
+use folo_world::SampleConfig;
+use folo_world::batched_rollout::{
+    empty_batched_action_history, encode_single_action_tensor, null_action_step_tensor,
+};
 
 use super::OmniRuntime;
 use super::engine::OmniEngine;
@@ -68,15 +73,15 @@ impl OmniRuntime {
         let rgb = rgba_to_image(rgba, width, height)?;
 
         enum TemporalBranch {
-            Gpu {
-                step_gen: u64,
-                next_state: GpuTemporalState,
-                used_prior: bool,
-                cur_head: PreparedHead,
-                fut_head: Option<PreparedHead>,
-                reward_t: Option<Tensor>,
-                done_t: Option<Tensor>,
-            },
+            Gpu(
+                u64,
+                GpuTemporalState,
+                bool,
+                PreparedHead,
+                Option<PreparedHead>,
+                Option<Tensor>,
+                Option<Tensor>,
+            ),
             Cpu(u64, Vec<Detection>, Vec<Detection>, Option<f32>, Option<f32>, bool),
         }
 
@@ -87,19 +92,22 @@ impl OmniRuntime {
                 "detectNext",
                 "detectNext: another async operation is already in flight",
             )?;
-            let gpu_state = if self.meta.gpu.is_some() {
-                Some(inner.gpu_temporal.as_ref().ok_or(
-                    "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba",
-                )?)
-            } else {
-                None
-            };
+            let gpu_state = self
+                .meta
+                .gpu
+                .is_some()
+                .then(|| {
+                    inner.gpu_temporal.as_ref().ok_or(
+                        "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba",
+                    )
+                })
+                .transpose()?;
             let (fitted, frame_fit) =
                 fit_frame_with_mode(rgb, inner.engine.world_config().image_size, opts.fit_mode);
             let sc = opts.resolve_sample_config(&inner.engine.temporal_sample_config())?;
             let class_names = inner.engine.omni_config().class_names.clone();
             let branch = if let Some(prev_state) = gpu_state {
-                let (next_state, used_prior, cur_head, fut_head, reward_t, done_t) = gpu_temporal_step(
+                let (ns, up, ch, fh, rt, dt) = gpu_temporal_step(
                     &inner.engine,
                     prev_state,
                     &fitted,
@@ -108,14 +116,16 @@ impl OmniRuntime {
                     &sc,
                 )?;
                 inner.rt.in_flight_gen = Some(step_gen);
-                TemporalBranch::Gpu { step_gen, next_state, used_prior, cur_head, fut_head, reward_t, done_t }
+                TemporalBranch::Gpu(step_gen, ns, up, ch, fh, rt, dt)
             } else {
                 let tout = inner
                     .engine
                     .detect_next_temporal_cpu(&fitted, prev_action.as_ref(), nms.clone(), use_fusion, sc)
                     .map_err(err)?;
-                let reward = validate_finite_opt_f32(tout.reward, "reward")?;
-                let done_prob = validate_finite_opt_prob(tout.done_prob, "done_prob")?;
+                let (reward, done_prob) = (
+                    validate_finite_opt_f32(tout.reward, "reward")?,
+                    validate_finite_opt_prob(tout.done_prob, "done_prob")?,
+                );
                 inner.last_temporal_fit = Some(frame_fit);
                 TemporalBranch::Cpu(
                     tout.frame_index,
@@ -130,20 +140,12 @@ impl OmniRuntime {
         };
 
         let (frame_index, cur_dets, fut_dets, reward, done_prob, used_prior) = match branch {
-            TemporalBranch::Gpu {
-                step_gen,
-                next_state,
-                used_prior,
-                cur_head,
-                fut_head,
-                reward_t,
-                done_t,
-            } => {
+            TemporalBranch::Gpu(step_gen, next_state, used_prior, cur_head, fut_head, reward_t, done_t) => {
                 let ctx = self.meta.gpu.as_ref().expect("gpu context");
                 let txn = TxnGuard::new(&self.inner, step_gen);
                 let mut batch = TensorDownloadBatch::with_capacity(6);
-                let cur_idx = cur_head.push_to(&mut batch);
-                let fut_idx = fut_head.as_ref().map(|h| h.push_to(&mut batch));
+                let (cur_idx, fut_idx) =
+                    (cur_head.push_to(&mut batch), fut_head.as_ref().map(|h| h.push_to(&mut batch)));
                 let (ri, di) = (batch.push_opt(reward_t.as_ref()), batch.push_opt(done_t.as_ref()));
                 let dl = batch.download(ctx).await?;
                 let cur_dets = PreparedHead::decode_opt(Some(&cur_head), Some(cur_idx), &dl, &nms)?;
@@ -247,7 +249,9 @@ pub(super) fn sample_null_prior(
     };
     let null_step = match prepared_step {
         Some(step) => step.clone(),
-        None => null_action_step_tensor(&engine.omni_config().action, use_history, dtype, device)?,
+        None => {
+            null_action_step_tensor(&engine.omni_config().action, use_history, dtype, device).map_err(err)?
+        }
     };
     let full_action =
         if use_history { slide_action_history(action_history, null_step, context_len)? } else { null_step };
@@ -333,7 +337,9 @@ pub(super) fn init_gpu_temporal_state(
         } else {
             Tensor::cat(&vec![frame_latent; context_len], 1).map_err(err)?
         };
-        let action_history = empty_action_history(&omni.config().action, context_len, dtype, device)?;
+        let action_history =
+            empty_batched_action_history(&omni.config().action, 1, context_len, dtype, device)
+                .map_err(err)?;
         let mem_dtype = temporal_mem_dtype(omni, dtype);
         let memory = engine
             .memory_shape(1, [h, w])
@@ -357,30 +363,24 @@ pub(super) fn init_gpu_temporal_state(
         #[cfg(not(target_arch = "wasm32"))]
         let (init_dets, init_ant, reward, done_prob) = {
             let nms = NmsConfig::default();
-            let d =
-                cur_head.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).map_err(err)?.pop().unwrap_or_default();
+            let dec = |h: folo_vision::model::v2::HeadOutputV2| -> Result<Vec<Detection>, String> {
+                Ok(h.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).map_err(err)?.pop().unwrap_or_default())
+            };
             let a = match &sampled.future_pyramid {
-                Some(fp) => omni
-                    .decode_future_head_eval(fp, pixel_hw)
-                    .map_err(err)?
-                    .detections(&nms, DEFAULT_IOU_FUSION_ALPHA)
-                    .map_err(err)?
-                    .pop()
-                    .unwrap_or_default(),
+                Some(fp) => dec(omni.decode_future_head_eval(fp, pixel_hw).map_err(err)?)?,
                 None => Vec::new(),
             };
             let to_cpu = |t: Option<&Tensor>| -> Result<Option<Tensor>, String> {
                 t.map(|t| ensure_f32(t)?.to_device(Device::Cpu).map_err(err)).transpose()
             };
             let (r, dp) = (to_cpu(sampled.reward.as_ref())?, to_cpu(sampled.done_logits.as_ref())?);
-            (d, a, decode_omni_reward_host(r.as_ref())?, decode_done_host(dp.as_ref())?.0)
+            (dec(cur_head)?, a, decode_omni_reward_host(r.as_ref())?, decode_done_host(dp.as_ref())?.0)
         };
         #[cfg(target_arch = "wasm32")]
         let (init_dets, init_ant, reward, done_prob) = {
             let _ = sampled;
             (Vec::new(), Vec::new(), None, None)
         };
-
         Ok((state, init_dets, init_ant, reward, done_prob))
     })
 }
@@ -406,7 +406,10 @@ fn gpu_temporal_step(
 
         let (frame_latent, perception_in) = engine.encode_frame_pair(frame)?;
         let prev_action_t = prev_action
-            .map(|act| encode_action_tensor(&omni.config().action, act, use_history, dtype, device))
+            .map(|act| {
+                encode_single_action_tensor(&omni.config().action, act, use_history, dtype, device)
+                    .map_err(err)
+            })
             .transpose()?;
 
         let pyr = omni.encoder.forward(&perception_in).map_err(err)?;
@@ -434,44 +437,35 @@ fn gpu_temporal_step(
         let next_action_history = if use_history {
             let step_tok = match &prev_action_t {
                 Some(t) => t.clone(),
-                None => null_action_step_tensor(&omni.config().action, true, dtype, device)?,
+                None => null_action_step_tensor(&omni.config().action, true, dtype, device).map_err(err)?,
             };
             slide_action_history(&prev.action_history, step_tok, context_len)?
         } else {
             prev.action_history.clone()
         };
 
-        let mem_dtype = temporal_mem_dtype(omni, dtype);
-        let next_live_memory = if let Some(ref prev_mem) = prev.memory {
-            if let Some(ref act_t) = prev_action_t {
-                let full_prev = if use_history { &next_action_history } else { act_t };
+        let next_live_memory = match (&prev.memory, &prev_action_t) {
+            (Some(prev_mem), Some(act_t)) => {
                 let (_, _, h, w) = prev.context.dims4().map_err(err)?;
-                let z0 = Tensor::zeros_with([1, c_z, h, w], dtype, device).map_err(err)?;
-                let t0 = Tensor::zeros_with([1], dtype, device).map_err(err)?;
-                let tau = Tensor::full_with([1], f64::from(sample_cfg.context_noise_level), dtype, device)
-                    .map_err(err)?;
                 let dyn_out = omni
                     .predict_velocity_omni(
-                        &z0,
+                        &Tensor::zeros_with([1, c_z, h, w], dtype, device).map_err(err)?,
                         &prev.context,
-                        &t0,
-                        &tau,
-                        full_prev,
+                        &Tensor::zeros_with([1], dtype, device).map_err(err)?,
+                        &Tensor::full_with([1], f64::from(sample_cfg.context_noise_level), dtype, device)
+                            .map_err(err)?,
+                        if use_history { &next_action_history } else { act_t },
                         Some(prev_mem),
                         prev.prev_perception_ctx.as_ref(),
                         false,
                     )
                     .map_err(err)?;
-                cast_memory(dyn_out.memory_out, true, mem_dtype, "detectNext")?
-            } else {
-                Some(
-                    prev.pending_null_memory
-                        .clone()
-                        .ok_or_else(|| "detectNext: missing pending_null_memory".to_string())?,
-                )
+                cast_memory(dyn_out.memory_out, true, temporal_mem_dtype(omni, dtype), "detectNext")?
             }
-        } else {
-            None
+            (Some(_), None) => {
+                Some(prev.pending_null_memory.clone().ok_or("detectNext: missing pending_null_memory")?)
+            }
+            (None, _) => None,
         };
 
         let (state, sampled) = finish_temporal_state(
@@ -531,89 +525,6 @@ fn build_perception_ctx(
         delta_n3,
         scene_vec: scene_vec.clone(),
     }))
-}
-
-fn discrete_tok(val: f64, use_history: bool, device: Device) -> Result<Tensor, String> {
-    if use_history {
-        Tensor::full_with([1, 1], val, DType::U32, device)
-    } else {
-        Tensor::full_with([1], val, DType::U32, device)
-    }
-    .map_err(err)
-}
-
-fn empty_action_history(
-    cfg: &WorldActionConfig,
-    context_len: usize,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor, String> {
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            Tensor::full_with([1, context_len], num_actions as f64, DType::U32, device).map_err(err)
-        }
-        WorldActionConfig::Continuous { dim } => {
-            Tensor::zeros_with([1, context_len, dim + 1], dtype, device).map_err(err)
-        }
-    }
-}
-
-pub(super) fn null_action_step_tensor(
-    cfg: &WorldActionConfig,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor, String> {
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => discrete_tok(num_actions as f64, use_history, device),
-        WorldActionConfig::Continuous { dim } => if use_history {
-            Tensor::zeros_with([1, 1, dim + 1], dtype, device)
-        } else {
-            Tensor::zeros_with([1, dim + 1], dtype, device)
-        }
-        .map_err(err),
-    }
-}
-
-fn encode_action_tensor(
-    cfg: &WorldActionConfig,
-    action: &Action,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor, String> {
-    match (cfg, action) {
-        (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-            if (*idx as usize) >= *num_actions {
-                return Err(format!("discrete action {idx} out of range 0..{num_actions}"));
-            }
-            discrete_tok(f64::from(*idx), use_history, device)
-        }
-        (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-            if vals.len() != *dim {
-                return Err(format!("continuous action length {} != expected dim {dim}", vals.len()));
-            }
-            if vals.iter().any(|v| !v.is_finite()) {
-                return Err("continuous action contains non-finite value".into());
-            }
-            let mut t = if use_history {
-                let mut v = Vec::with_capacity(*dim + 1);
-                v.extend_from_slice(vals);
-                v.push(1.0);
-                Tensor::from_vec(v, [1, 1, *dim + 1]).map_err(err)?
-            } else {
-                Tensor::from_slice(vals, [1, *dim]).map_err(err)?
-            };
-            if dtype != DType::F32 {
-                t = t.to_dtype(dtype).map_err(err)?;
-            }
-            if !device.is_cpu() {
-                t = t.to_device(device).map_err(err)?;
-            }
-            Ok(t)
-        }
-        _ => Err(format!("action {action:?} does not match model action config {cfg:?}")),
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

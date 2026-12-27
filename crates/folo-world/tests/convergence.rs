@@ -11,16 +11,13 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use common::{test_eval_cfg, tiny_cfg, tiny_train_cfg};
+use common::{record_env_dataset_with, test_eval_cfg, tiny_cfg, tiny_train_cfg};
 use folo_bench::world::{
     WorldBenchConfig, WorldBenchError, WorldEntry, WorldRolloutContext, WorldStepPrediction,
     evaluate_world_entry,
 };
 use folo_data::Split;
-use folo_data::world::{
-    Action, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind,
-    ScriptedPolicy, create_env,
-};
+use folo_data::world::{Action, EnvConfig, PolicyKind};
 use folo_world::{
     FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldEvaluator,
     WorldTrainConfig, WorldTrainer,
@@ -59,61 +56,20 @@ impl WorldEntry for FlowWorldBenchEntry {
     }
 }
 
-fn build_arena_episodes(episodes: usize, steps: usize, seed: u64) -> Arc<InMemoryWorldDataset> {
-    let env_cfg =
-        EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: steps as u32 + 4, continuous: Some(false) };
-    let (mut eps, mut space) = (Vec::with_capacity(episodes), None);
-    for ep in 0..episodes {
-        let mut env = create_env("arena", env_cfg.clone()).unwrap();
-        let sp = env.action_space();
-        space = Some(sp.clone());
-        let mut rng = folo_data::Rng::derive(&[seed, 0xA2E4, ep as u64]);
-        let mut pol = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.25 });
-        pol.reset();
-        let init = env.reset(seed + ep as u64);
-        let (mut frames, mut actions, mut rewards, mut dones) = (
-            vec![init.frame],
-            Vec::with_capacity(steps),
-            Vec::with_capacity(steps),
-            Vec::with_capacity(steps),
-        );
-        let mut info = init.info;
-        for _ in 0..steps {
-            let a = pol.act("arena", &sp, &info, &mut rng);
-            let out = env.step(&a);
-            actions.push(a.as_discrete().unwrap());
-            rewards.push(out.reward);
-            dones.push(out.done);
-            frames.push(out.frame);
-            info = out.info;
-        }
-        eps.push(InMemoryEpisode {
-            id: format!("arena_{ep:03}"),
-            frames,
-            transitions: EpisodeTransitions {
-                actions_discrete: actions,
-                actions_continuous: Vec::new(),
-                rewards: Some(rewards),
-                dones: Some(dones),
-            },
-            meta_json: None,
-        });
-    }
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: space.unwrap(),
-        fps: 15.0,
-        resolution: [32, 32],
-        has_rewards: true,
-        has_dones: true,
-        episodes: eps,
-    })
-}
-
 #[test]
 fn cpu_arena_32_convergence_gate() {
     let t0 = Instant::now();
-    let train_ds = build_arena_episodes(6, 12, 100);
+    let train_ds = record_env_dataset_with(
+        "arena",
+        EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 16, continuous: Some(false) },
+        6,
+        12,
+        PolicyKind::Random { sticky_prob: 0.25 },
+        |ep| 100 + ep as u64,
+        |ep| folo_data::Rng::derive(&[100, 0xA2E4, ep as u64]),
+        false,
+        Split::Train,
+    );
     let eval_sample = SampleConfig::new(OdeSolver::Euler, 2);
     let train_cfg = WorldTrainConfig {
         model: tiny_cfg(32, 2, 9),

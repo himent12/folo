@@ -251,14 +251,15 @@ impl Detector {
                     Some(format!("int8 calibration unavailable ({e}); running in f32")),
                 ),
             },
-            p => {
-                let vp = if p == Some(Precision::F16) { VisionPrecision::F16 } else { VisionPrecision::F32 };
-                (
-                    Predictor::from_detector_with_precision(cpu_model(&file)?, cfg.clone(), vp)
-                        .map_err(err)?,
-                    None,
+            p => (
+                Predictor::from_detector_with_precision(
+                    cpu_model(&file)?,
+                    cfg.clone(),
+                    if p == Some(Precision::F16) { VisionPrecision::F16 } else { VisionPrecision::F32 },
                 )
-            }
+                .map_err(err)?,
+                None,
+            ),
         };
 
         Ok(Self::from_parts(predictor, cfg, Backend::Cpu, None, model_id, fallback, precision_fallback))
@@ -300,10 +301,8 @@ impl Detector {
         let ctx = GpuContext::shared().map_err(err)?;
         let mut model = cpu_model(file)?;
         model.to_device(device).map_err(err)?;
-        let predictor =
-            Predictor::from_detector_with_precision(model, cfg.clone(), precision).map_err(err)?;
         let d = Self::from_parts(
-            predictor,
+            Predictor::from_detector_with_precision(model, cfg.clone(), precision).map_err(err)?,
             cfg.clone(),
             Backend::Webgpu,
             Some(ctx),
@@ -357,15 +356,13 @@ impl Detector {
         } else {
             Precision::F32
         };
-        let precision_fallback = self.precision_fallback.clone().or_else(|| p.fallback().map(str::to_string));
-        let tier = self.checkpoint_profile().tier_for(self.default_head);
         DetectorInfo {
             backend: self.backend,
             device: p.device().to_string(),
             adapter: gpu_adapter_name(self.gpu.as_ref()),
             fallback: self.fallback.clone(),
             precision,
-            precision_fallback,
+            precision_fallback: self.precision_fallback.clone().or_else(|| p.fallback().map(str::to_string)),
             simd128: folo_core::cpu::gemm::uses_simd128(),
             threads: available_threads(),
             family: if det.is_v2() { "folo2" } else { "folo" }.to_string(),
@@ -373,7 +370,7 @@ impl Detector {
             head_mode: self.default_head.as_str().to_string(),
             has_o2o: det.has_o2o(),
             has_iou_head: p.model_v2().is_some_and(|m| m.config().iou_head),
-            checkpoint_profile: tier.as_str().to_string(),
+            checkpoint_profile: self.checkpoint_profile().tier_for(self.default_head).as_str().to_string(),
             imgsz: self.base_cfg.imgsz,
             classes: p.classes().to_vec(),
             model_id: self.model_id.clone(),

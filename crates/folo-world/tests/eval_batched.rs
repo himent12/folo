@@ -6,17 +6,17 @@
 mod common;
 
 use folo_core::{DType, Device, Tensor, with_autocast};
-use folo_data::world::{DoneFlag, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
+use folo_data::world::{DoneFlag, EnvConfig, InMemoryEpisode, InMemoryWorldDataset};
 use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_world::{
     DEFAULT_EVAL_BATCH_SIZE, OdeSolver, RolloutEngine, SampleConfig, TimeSchedule, VelocityOutput,
-    WorldActionConfig, WorldEvalConfig, WorldEvalResult, WorldEvaluator, WorldModel, WorldModelConfig,
-    WorldScale, symlog_f32,
+    WorldEvalConfig, WorldEvalResult, WorldEvaluator, WorldModel, WorldModelConfig, symlog_f32,
 };
 
 use common::{
-    FnWorldModel, discrete_space, gpu, make_flow, make_latent, synth_image, test_eval_cfg, tiny_cfg,
+    FnWorldModel, build_dataset, build_episode, discrete_space, gpu, make_flow, make_latent, rollout_e,
+    synth_image, test_eval_cfg, tiny_cfg, tiny_cont_cfg,
 };
 
 fn assert_opt_close(label: &str, a: Option<f32>, b: Option<f32>, tol: f32) {
@@ -56,6 +56,35 @@ fn assert_eval_close(label: &str, s: &WorldEvalResult, b: &WorldEvalResult, tol:
     }
 }
 
+#[track_caller]
+fn check_env_pair<W: WorldModel>(
+    label: &str,
+    eng: &mut RolloutEngine<W>,
+    env: &str,
+    ecfg: &EnvConfig,
+    ev: &WorldEvalConfig,
+    tol: f32,
+) {
+    let a = WorldEvaluator::evaluate_env(eng, env, ecfg.clone(), ev).unwrap();
+    let b =
+        WorldEvaluator::evaluate_env(eng, env, ecfg.clone(), &ev.clone().with_eval_batch_size(4)).unwrap();
+    assert_eval_close(label, &a, &b, tol);
+}
+
+#[track_caller]
+fn check_ds_pair<W: WorldModel>(
+    label: &str,
+    eng: &mut RolloutEngine<W>,
+    ds: &InMemoryWorldDataset,
+    ev: &WorldEvalConfig,
+    tol: f32,
+) -> (WorldEvalResult, WorldEvalResult) {
+    let a = WorldEvaluator::evaluate_dataset(eng, ds, ev).unwrap();
+    let b = WorldEvaluator::evaluate_dataset(eng, ds, &ev.clone().with_eval_batch_size(4)).unwrap();
+    assert_eval_close(label, &a, &b, tol);
+    (a, b)
+}
+
 fn make_mixed_dataset(size: u32) -> InMemoryWorldDataset {
     let mk_ep = |id: &str, ep_seed: usize, n_frames: usize, term_at: Option<usize>| {
         let n_trans = n_frames - 1;
@@ -65,28 +94,21 @@ fn make_mixed_dataset(size: u32) -> InMemoryWorldDataset {
             dones[t] = DoneFlag::Terminated;
             rews[t] = 4.0;
         }
-        InMemoryEpisode {
-            id: id.into(),
-            frames: (0..n_frames).map(|k| synth_image(size, size, (ep_seed * 17 + k) as u8)).collect(),
-            transitions: EpisodeTransitions {
-                actions_discrete: (0..n_trans).map(|t| ((ep_seed + t) % 9) as u32).collect(),
-                actions_continuous: Vec::new(),
-                rewards: Some(rews),
-                dones: Some(dones),
-            },
-            meta_json: None,
-        }
+        build_episode(
+            id,
+            (0..n_frames).map(|k| synth_image(size, size, (ep_seed * 17 + k) as u8)).collect(),
+            (0..n_trans).map(|t| ((ep_seed + t) % 9) as u32).collect(),
+            Some(rews),
+            Some(dones),
+        )
     };
     let mut bad_ep6 = mk_ep("ep6_beyond_max", 6, 8, None);
     bad_ep6.transitions.actions_discrete.truncate(1);
-    InMemoryWorldDataset {
-        split: Split::Val,
-        action_space: discrete_space(9),
-        fps: 15.0,
-        resolution: [size, size],
-        has_rewards: true,
-        has_dones: true,
-        episodes: vec![
+    build_dataset(
+        Split::Val,
+        discrete_space(9),
+        size,
+        vec![
             mk_ep("ep0_early", 0, 8, Some(2)),
             mk_ep("ep1_short", 1, 3, None),
             mk_ep("ep2_run", 2, 10, None),
@@ -95,7 +117,7 @@ fn make_mixed_dataset(size: u32) -> InMemoryWorldDataset {
             mk_ep("ep5_ctx_term", 5, 7, Some(0)),
             bad_ep6,
         ],
-    }
+    )
 }
 
 #[test]
@@ -108,38 +130,27 @@ fn eval_config_validation_and_cpu_batched_parity() {
         serde_json::from_str(r#"{"horizon":6,"max_episodes":3,"seed":99}"#).unwrap();
     assert_eq!((legacy.eval_batch_size, legacy.horizon, legacy.seed), (DEFAULT_EVAL_BATCH_SIZE, 6, 99));
 
-    // Built-in env parity (discrete arena + CFG/rescale/shifted + determinism, continuous drive + memory + det_init).
     let sc = SampleConfig::new(OdeSolver::Euler, 2)
         .with_cfg_scale(1.5)
         .with_cfg_rescale(0.5)
         .with_schedule(TimeSchedule::Shifted(2.0));
-    let mut eng =
-        RolloutEngine::new(make_flow(tiny_cfg(32, 2, 9).with_reward_done(true), 101, Device::Cpu), sc, 7)
-            .unwrap();
+    let mut eng = rollout_e(make_flow(tiny_cfg(32, 2, 9).with_reward_done(true), 101, Device::Cpu), sc, 7);
     let ecfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(false) };
     let ev = test_eval_cfg(sc, 3, 5, 3, 2, 77);
     let r1 = WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev).unwrap();
-    // Single-stream evaluation leaves the caller at the end of the second branch.
     assert_eq!((eng.state().step, eng.state().rng_counter), (2, 2));
-    let r4 =
-        WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev.clone().with_eval_batch_size(4))
-            .unwrap();
-    let r3 =
-        WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev.clone().with_eval_batch_size(3))
-            .unwrap();
-    let r4b =
-        WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg, &ev.clone().with_eval_batch_size(4)).unwrap();
+    let mut eval_b = |bs| {
+        WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev.clone().with_eval_batch_size(bs))
+            .unwrap()
+    };
+    let (r4, r3, r4b) = (eval_b(4), eval_b(3), eval_b(4));
     assert_eval_close("arena b4", &r1, &r4, 1e-3);
     assert_eval_close("arena b3", &r1, &r3, 1e-3);
     assert_eval_close("arena det", &r4, &r4b, 0.0);
 
-    let m_cfg =
-        WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, WorldActionConfig::Continuous { dim: 2 })
-            .with_memory_channels(8)
-            .with_reward_done(true);
+    let m_cfg = tiny_cont_cfg(32, 2, 2).with_memory_channels(8).with_reward_done(true);
     let mut mem_eng =
-        RolloutEngine::new(make_flow(m_cfg, 202, Device::Cpu), SampleConfig::new(OdeSolver::Euler, 1), 9)
-            .unwrap();
+        rollout_e(make_flow(m_cfg, 202, Device::Cpu), SampleConfig::new(OdeSolver::Euler, 1), 9);
     let dcfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(true) };
     for det in [false, true] {
         let e = test_eval_cfg(
@@ -150,16 +161,9 @@ fn eval_config_validation_and_cpu_batched_parity() {
             2,
             55,
         );
-        assert_eval_close(
-            &format!("drive det={det}"),
-            &WorldEvaluator::evaluate_env(&mut mem_eng, "drive", dcfg.clone(), &e).unwrap(),
-            &WorldEvaluator::evaluate_env(&mut mem_eng, "drive", dcfg.clone(), &e.with_eval_batch_size(4))
-                .unwrap(),
-            1e-3,
-        );
+        check_env_pair(&format!("drive det={det}"), &mut mem_eng, "drive", &dcfg, &e, 1e-3);
     }
 
-    // Mixed dataset parity across stateless+rd, memory+rd, plain, and LatentFlowWorldModel.
     let ds = make_mixed_dataset(32);
     let ds_ev = test_eval_cfg(SampleConfig::new(OdeSolver::Euler, 1), 3, 5, 3, 1, 123);
     for (tag, cfg) in [
@@ -167,67 +171,30 @@ fn eval_config_validation_and_cpu_batched_parity() {
         ("memory_rd", tiny_cfg(32, 2, 9).with_memory_channels(8).with_reward_done(true)),
         ("plain", tiny_cfg(32, 2, 9)),
     ] {
-        let mut e = RolloutEngine::new(make_flow(cfg, 301, Device::Cpu), ds_ev.sample, 1).unwrap();
-        let a = WorldEvaluator::evaluate_dataset(&mut e, &ds, &ds_ev).unwrap();
-        let b =
-            WorldEvaluator::evaluate_dataset(&mut e, &ds, &ds_ev.clone().with_eval_batch_size(4)).unwrap();
+        let mut e = rollout_e(make_flow(cfg, 301, Device::Cpu), ds_ev.sample, 1);
+        let (_, b) = check_ds_pair(tag, &mut e, &ds, &ds_ev, 1e-3);
         assert_eq!(b.episodes_evaluated, 5);
-        assert_eval_close(tag, &a, &b, 1e-3);
     }
 
-    let mut l_eng = RolloutEngine::new(
+    let mut l_eng = rollout_e(
         make_latent(tiny_cfg(32, 2, 9).with_latent_channels(4).with_reward_done(true), 404, Device::Cpu),
         ds_ev.sample,
         11,
-    )
-    .unwrap();
+    );
     let lev = test_eval_cfg(ds_ev.sample, 2, 4, 2, 2, 88);
     let ecfg2 = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 20, continuous: Some(false) };
-    assert_eval_close(
-        "latent env",
-        &WorldEvaluator::evaluate_env(&mut l_eng, "arena", ecfg2.clone(), &lev).unwrap(),
-        &WorldEvaluator::evaluate_env(&mut l_eng, "arena", ecfg2, &lev.clone().with_eval_batch_size(4))
-            .unwrap(),
-        1e-3,
-    );
-    assert_eval_close(
-        "latent ds",
-        &WorldEvaluator::evaluate_dataset(&mut l_eng, &ds, &lev).unwrap(),
-        &WorldEvaluator::evaluate_dataset(&mut l_eng, &ds, &lev.with_eval_batch_size(4)).unwrap(),
-        1e-3,
-    );
+    check_env_pair("latent env", &mut l_eng, "arena", &ecfg2, &lev, 1e-3);
+    check_ds_pair("latent ds", &mut l_eng, &ds, &lev, 1e-3);
 }
 
-fn isolation_episode(id: String, frames: Vec<Image>, actions_discrete: Vec<u32>) -> InMemoryEpisode {
-    InMemoryEpisode {
-        id,
-        frames,
-        transitions: EpisodeTransitions {
-            actions_discrete,
-            actions_continuous: Vec::new(),
-            rewards: Some(vec![1.0; 5]),
-            dones: Some(vec![
-                DoneFlag::Running,
-                DoneFlag::Running,
-                DoneFlag::Running,
-                DoneFlag::Running,
-                DoneFlag::Terminated,
-            ]),
-        },
-        meta_json: None,
-    }
+fn iso_ds(eps: Vec<InMemoryEpisode>) -> InMemoryWorldDataset {
+    build_dataset(Split::Val, discrete_space(2), 16, eps)
 }
 
-fn isolation_dataset(episodes: impl Iterator<Item = InMemoryEpisode>) -> InMemoryWorldDataset {
-    InMemoryWorldDataset {
-        split: Split::Val,
-        action_space: discrete_space(2),
-        fps: 15.0,
-        resolution: [16, 16],
-        has_rewards: true,
-        has_dones: true,
-        episodes: episodes.collect(),
-    }
+fn iso_ep(id: impl Into<String>, frames: Vec<Image>, actions: Vec<u32>) -> InMemoryEpisode {
+    let mut dones = vec![DoneFlag::Running; 5];
+    dones[4] = DoneFlag::Terminated;
+    build_episode(id, frames, actions, Some(vec![1.0; 5]), Some(dones))
 }
 
 #[test]
@@ -252,8 +219,7 @@ fn evaluate_batched_isolates_non_finite_branches() {
             if tag == bad_done {
                 done[s * 2 + 1] = f32::NAN;
             } else {
-                done[s * 2] = 2.0;
-                done[s * 2 + 1] = -2.0;
+                (done[s * 2], done[s * 2 + 1]) = (2.0, -2.0);
             }
         }
         Ok(VelocityOutput {
@@ -263,20 +229,16 @@ fn evaluate_batched_isolates_non_finite_branches() {
             memory_out: None,
         })
     });
-    let ds = isolation_dataset([("ok0", 10), ("bad_f", 20), ("ok2", 30), ("bad_d", 40)].into_iter().map(
-        |(id, tag)| {
-            isolation_episode(id.into(), vec![Image::new(16, 16, [tag, 0, 0]); 6], vec![0, 1, 0, 1, 0])
-        },
-    ));
-    let sc = SampleConfig::new(OdeSolver::Euler, 1);
-    let mut eng = RolloutEngine::new(model, sc, 5).unwrap();
-    let ev = test_eval_cfg(sc, 2, 4, 4, 1, 13);
-    let (r1, r4) = (
-        WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev).unwrap(),
-        WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev.with_eval_batch_size(4)).unwrap(),
+    let ds = iso_ds(
+        [("ok0", 10), ("bad_f", 20), ("ok2", 30), ("bad_d", 40)]
+            .into_iter()
+            .map(|(id, tag)| iso_ep(id, vec![Image::new(16, 16, [tag, 0, 0]); 6], vec![0, 1, 0, 1, 0]))
+            .collect(),
     );
+    let sc = SampleConfig::new(OdeSolver::Euler, 1);
+    let mut eng = rollout_e(model, sc, 5);
+    let (_, r4) = check_ds_pair("non_finite", &mut eng, &ds, &test_eval_cfg(sc, 2, 4, 4, 1, 13), 1e-5);
     assert!(r4.report.psnr_1step.is_none() && r4.report.reward_mae.is_none() && r4.report.done_f1.is_none());
-    assert_eval_close("non_finite", &r1, &r4, 1e-5);
 }
 
 #[test]
@@ -286,57 +248,35 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
 
     let sc =
         SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.25).with_schedule(TimeSchedule::Shifted(1.5));
-    let mut eng = RolloutEngine::new(
+    let mut eng = rollout_e(
         make_flow(tiny_cfg(32, 2, 9).with_memory_channels(8).with_reward_done(true), 505, dev),
         sc,
         3,
-    )
-    .unwrap();
+    );
     let ecfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(false) };
     let ev = test_eval_cfg(sc, 3, 5, 3, 2, 42);
-    assert_eval_close(
-        "gpu env",
-        &WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev).unwrap(),
-        &WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg, &ev.clone().with_eval_batch_size(4)).unwrap(),
-        1e-2,
-    );
-    assert_eval_close(
-        "gpu ds",
-        &WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev).unwrap(),
-        &WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev.with_eval_batch_size(4)).unwrap(),
-        1e-2,
-    );
+    check_env_pair("gpu env", &mut eng, "arena", &ecfg, &ev, 1e-2);
+    check_ds_pair("gpu ds", &mut eng, &ds, &ev, 1e-2);
 
-    // GPU LatentFlowWorldModel + ambient with_autocast(true).
     let lsc = SampleConfig::new(OdeSolver::Euler, 1);
-    let mut leng = RolloutEngine::new(
+    let mut leng = rollout_e(
         make_latent(tiny_cfg(32, 2, 9).with_latent_channels(4).with_reward_done(true), 606, dev),
         lsc,
         5,
-    )
-    .unwrap();
+    );
     let lev = test_eval_cfg(lsc, 2, 4, 2, 2, 71);
-    let (ac1, ac4) = with_autocast(true, || {
-        (
-            WorldEvaluator::evaluate_dataset(&mut leng, &ds, &lev).unwrap(),
-            WorldEvaluator::evaluate_dataset(&mut leng, &ds, &lev.clone().with_eval_batch_size(4)).unwrap(),
-        )
-    });
-    assert_eval_close("gpu latent autocast", &ac1, &ac4, 1e-2);
+    with_autocast(true, || check_ds_pair("gpu latent autocast", &mut leng, &ds, &lev, 1e-2));
 
     // GPU dummy padding slots emitting NaN must not poison active episodes in tail chunk (5 eps, B=4).
-    struct DummyNanGpu {
-        cfg: WorldModelConfig,
-        anchor: Tensor,
-    }
+    struct DummyNanGpu(WorldModelConfig, Tensor);
     impl Module for DummyNanGpu {
         fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, folo_nn::TensorKind)) {
-            f("anchor", &self.anchor, folo_nn::TensorKind::Buffer);
+            f("anchor", &self.1, folo_nn::TensorKind::Buffer);
         }
     }
     impl WorldModel for DummyNanGpu {
         fn config(&self) -> &WorldModelConfig {
-            &self.cfg
+            &self.0
         }
         fn predict_velocity(
             &self,
@@ -350,15 +290,12 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
             let (dev, acts, stride) = (x.device(), act.to_vec::<u32>()?, 3 * h * w);
             let (mut vel, mut rew, mut done) =
                 (vec![0.25f32; b * stride], vec![symlog_f32(1.0); b], vec![0.0f32; b * 2]);
-            for s in 0..b {
-                if acts[s] == 0 {
+            for (s, &a) in acts.iter().enumerate().take(b) {
+                if a == 0 {
                     vel[s * stride..(s + 1) * stride].fill(f32::NAN);
-                    rew[s] = f32::NAN;
-                    done[s * 2] = f32::NAN;
-                    done[s * 2 + 1] = f32::NAN;
+                    (rew[s], done[s * 2], done[s * 2 + 1]) = (f32::NAN, f32::NAN, f32::NAN);
                 } else {
-                    done[s * 2] = -2.0;
-                    done[s * 2 + 1] = 2.0;
+                    (done[s * 2], done[s * 2 + 1]) = (-2.0, 2.0);
                 }
             }
             Ok(VelocityOutput {
@@ -369,27 +306,26 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
             })
         }
     }
-    let pad_ds = isolation_dataset((0..5).map(|ep| {
-        isolation_episode(
-            format!("pad_{ep}"),
-            (0..6).map(|k| synth_image(16, 16, (ep * 7 + k) as u8)).collect(),
-            vec![1; 5],
-        )
-    }));
-    let mut peng = RolloutEngine::new(
-        DummyNanGpu {
-            cfg: tiny_cfg(16, 2, 2).with_reward_done(true),
-            anchor: Tensor::zeros_with([1], DType::F32, dev).unwrap(),
-        },
+    let pad_ds = iso_ds(
+        (0..5)
+            .map(|ep| {
+                iso_ep(
+                    format!("pad_{ep}"),
+                    (0..6).map(|k| synth_image(16, 16, (ep * 7 + k) as u8)).collect(),
+                    vec![1; 5],
+                )
+            })
+            .collect(),
+    );
+    let mut peng = rollout_e(
+        DummyNanGpu(
+            tiny_cfg(16, 2, 2).with_reward_done(true),
+            Tensor::zeros_with([1], DType::F32, dev).unwrap(),
+        ),
         lsc,
         17,
-    )
-    .unwrap();
-    let pev = test_eval_cfg(lsc, 2, 5, 0, 1, 29);
-    let (p1, p4) = (
-        WorldEvaluator::evaluate_dataset(&mut peng, &pad_ds, &pev).unwrap(),
-        WorldEvaluator::evaluate_dataset(&mut peng, &pad_ds, &pev.with_eval_batch_size(4)).unwrap(),
     );
+    let (_, p4) =
+        check_ds_pair("gpu pad nan isolation", &mut peng, &pad_ds, &test_eval_cfg(lsc, 2, 5, 0, 1, 29), 1e-4);
     assert!(p4.report.psnr_1step.is_some() && p4.report.reward_mae.is_some() && p4.report.done_f1.is_some());
-    assert_eval_close("gpu pad nan isolation", &p1, &p4, 1e-4);
 }

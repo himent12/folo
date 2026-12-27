@@ -10,22 +10,18 @@ use folo_world::{BatchedRolloutEngine, RolloutEngine, WorldModel};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Copies a tensor to CPU `F32` and returns its flat `Vec<f32>`.
 pub fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
 }
 
-/// Returns the IEEE-754 bit patterns of a tensor converted to CPU `F32`.
 pub fn bits(t: &Tensor) -> Vec<u32> {
     f32s(t).into_iter().map(f32::to_bits).collect()
 }
 
-/// Returns `(name, bit_patterns)` for every named tensor in `m`.
 pub fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
 }
 
-/// NaN-propagating maximum for error-bound folds (unlike IEEE `f32::max`, never swallows `NaN`).
 pub fn max_or_nan(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -36,7 +32,6 @@ pub fn max_or_nan(a: f32, b: f32) -> f32 {
     }
 }
 
-/// Maximum absolute elementwise difference between two same-shape tensors; propagates non-finite values as `NaN`.
 #[track_caller]
 pub fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
     assert_eq!(a.dims(), b.dims(), "max_abs_diff: shape mismatch");
@@ -47,13 +42,11 @@ pub fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
         .fold(0.0f32, max_or_nan)
 }
 
-/// Compare a scalar against an exclusive absolute error limit.
 #[track_caller]
 pub fn assert_abs_lt(got: f32, want: f32, limit: f32, label: &str) {
     assert!((got - want).abs() < limit, "{label}: {got} vs {want} (limit={limit})");
 }
 
-/// Asserts two `f32` scalars are finite and within `atol + rtol * want.abs()`.
 #[track_caller]
 pub fn assert_close_f32(got: f32, want: f32, atol: f32, rtol: f32, label: &str) {
     assert!(
@@ -62,7 +55,6 @@ pub fn assert_close_f32(got: f32, want: f32, atol: f32, rtol: f32, label: &str) 
     );
 }
 
-/// Asserts two `f32` slices have identical length and all finite elements within tolerance.
 #[track_caller]
 pub fn assert_slice_close(got: &[f32], want: &[f32], atol: f32, rtol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch ({} vs {})", got.len(), want.len());
@@ -74,61 +66,49 @@ pub fn assert_slice_close(got: &[f32], want: &[f32], atol: f32, rtol: f32, label
     }
 }
 
-/// Asserts two tensors have identical shapes and finite elements within tolerance.
 #[track_caller]
 pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
     assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
     assert_slice_close(&f32s(got), &f32s(want), atol, rtol, label);
 }
 
-/// Asserts `max_abs_diff(got, want)` is finite and `<= tol`.
 #[track_caller]
 pub fn assert_max_diff_le(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
     let err = max_abs_diff(got, want);
     assert!(err.is_finite() && err <= tol, "{label}: max_err={err} > {tol}");
 }
 
-/// Asserts every element of `t` is finite.
 #[track_caller]
 pub fn assert_all_finite(t: &Tensor, label: &str) {
     assert!(f32s(t).iter().all(|v| v.is_finite()), "{label}: non-finite element");
 }
 
-/// Asserts every element of `t` is finite and lies in `[lo, hi]`.
 #[track_caller]
 pub fn assert_in_range(t: &Tensor, lo: f32, hi: f32, label: &str) {
     assert!(f32s(t).iter().all(|&v| v.is_finite() && (lo..=hi).contains(&v)), "{label}: out of [{lo}, {hi}]");
 }
 
-/// Asserts a tensor is contiguous, zero-offset, and backed by an exact-sized storage buffer.
 #[track_caller]
 pub fn assert_tight_dense(t: &Tensor, label: &str) {
-    assert!(t.is_contiguous(), "{label}: expected contiguous");
-    assert_eq!(t.layout().offset(), 0, "{label}: expected zero offset");
+    assert!(t.is_contiguous() && t.layout().offset() == 0, "{label}: expected contiguous zero-offset");
     assert_eq!(t.with_view(|v| v.storage.len()), t.numel(), "{label}: expected tight storage");
 }
 
-/// Asserts JSON serialization and deserialization round-trips `val` with equality.
 #[track_caller]
 pub fn assert_serde_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(val: &T) {
-    let json = serde_json::to_string(val).unwrap();
-    assert_eq!(serde_json::from_str::<T>(&json).unwrap(), *val);
+    assert_eq!(serde_json::from_str::<T>(&serde_json::to_string(val).unwrap()).unwrap(), *val);
 }
 
-/// Asserts every parameter of `model` has a finite gradient (and optionally non-zero magnitude).
 #[track_caller]
 pub fn assert_all_grads_finite(model: &impl Module, grads: &Grads, require_nonzero: bool, label: &str) {
     for (name, p) in model.named_parameters() {
         let g = grads.get(&p).unwrap_or_else(|| panic!("{label}: missing grad for `{name}`"));
         let vals = f32s(g);
         assert!(vals.iter().all(|v| v.is_finite()), "{label}: non-finite grad for `{name}`");
-        if require_nonzero {
-            assert!(vals.iter().any(|v| v.abs() > 0.0), "{label}: zero grad for `{name}`");
-        }
+        assert!(!require_nonzero || vals.iter().any(|v| v.abs() > 0.0), "{label}: zero grad for `{name}`");
     }
 }
 
-/// Asserts parameter gradients of two matching modules agree within `tol`.
 #[track_caller]
 pub fn assert_param_grads_close(
     cpu_m: &impl Module,
@@ -160,7 +140,6 @@ pub fn assert_param_grads_close(
     assert!(checked > 0, "{label}: no parameter gradients checked");
 }
 
-/// Central finite-difference check over the first `max_checks` (or all if 0) elements of `base`.
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn assert_finite_diff_1d(
@@ -177,10 +156,8 @@ pub fn assert_finite_diff_1d(
     let count = if max_checks == 0 { base.len() } else { base.len().min(max_checks) };
     for idx in 0..count {
         let (mut p, mut m) = (base.to_vec(), base.to_vec());
-        p[idx] += eps;
-        m[idx] -= eps;
-        let fd = (eval_fn(p) - eval_fn(m)) / (2.0 * eps);
-        let a = analytic[idx];
+        (p[idx], m[idx]) = (p[idx] + eps, m[idx] - eps);
+        let (fd, a) = ((eval_fn(p) - eval_fn(m)) / (2.0 * eps), analytic[idx]);
         assert!(
             a.is_finite() && fd.is_finite() && (a - fd).abs() <= atol + rtol * fd.abs().max(a.abs()),
             "{label}[{idx}]: analytic={a} vs fd={fd}"
@@ -188,7 +165,6 @@ pub fn assert_finite_diff_1d(
     }
 }
 
-/// Computes the analytical step-0 zero-init residual velocity `(1 - tau) * last_ctx - x_t` divided by `max(1 - t, 0.05)`.
 pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: &Tensor) -> Tensor {
     let (b, c, _, _) = x_t.dims4().unwrap();
     let ctx_c = ctx.dims()[1];
@@ -202,7 +178,6 @@ pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: 
         .unwrap()
 }
 
-/// Steps a `BatchedRolloutEngine` alongside `B` independent `RolloutEngine`s and checks frame, raw_latent, and optional reward/done parity.
 #[track_caller]
 pub fn assert_batched_vs_singles<W: WorldModel>(
     batched: &mut BatchedRolloutEngine<W>,

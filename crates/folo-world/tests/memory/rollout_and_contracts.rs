@@ -6,24 +6,23 @@ use folo_core::{DType, Device, Tensor};
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
-    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, VelocityOutput, WorldModel,
-    WorldModelConfig, WorldTrainConfig, WorldTrainer,
+    LatentFlowWorldModel, OdeSolver, SampleConfig, VelocityOutput, WorldModel, WorldModelConfig,
+    WorldTrainConfig, WorldTrainer,
 };
 
 use super::common::{
-    assert_close, bits, clone_flow_model, copy_module_tensors, gpu, gpu_f16, perturb_layers, tiny_cfg,
-    tiny_train_cfg, tiny_vae,
+    assert_close, assert_param_grads_close, bits, clone_flow_model, copy_module_tensors, flow_raw, gpu,
+    gpu_f16, perturb_layers, rollout_e, t_f32, tiny_cfg, tiny_train_cfg, tiny_vae,
 };
 use super::memory_fixture::{BpttBatch, assert_gpu_memory_rollout, delayed_cue_dataset};
 
 #[test]
 fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
     let mut rng = Rng::seed(314);
-    let cfg = tiny_cfg(32, 2, 5).with_memory_channels(16).with_reward_done(true);
-    let cpu_m = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(21)).unwrap();
+    let cpu_m = flow_raw(tiny_cfg(32, 2, 5).with_memory_channels(16).with_reward_done(true), 21);
     perturb_layers(&cpu_m, 314, 0.15, &["out_conv.", "film.proj.", "fuse_out"]);
 
-    let mut ce = RolloutEngine::new(cpu_m, SampleConfig::new(OdeSolver::Euler, 2), 777).unwrap();
+    let mut ce = rollout_e(cpu_m, SampleConfig::new(OdeSolver::Euler, 2), 777);
     let init_ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
     ce.reset_tensor(init_ctx.clone(), Some(777)).unwrap();
     let im = ce.state().memory.as_ref().unwrap();
@@ -55,12 +54,7 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
         st.memory = bad_mem;
         assert!(ce.restore_state(st).is_err());
     }
-    let mut sl_eng = RolloutEngine::new(
-        FlowWorldModel::new(tiny_cfg(32, 2, 5), &mut Rng::seed(22)).unwrap(),
-        SampleConfig::new(OdeSolver::Euler, 1),
-        1,
-    )
-    .unwrap();
+    let mut sl_eng = rollout_e(flow_raw(tiny_cfg(32, 2, 5), 22), SampleConfig::new(OdeSolver::Euler, 1), 1);
     let mut bad_sl = sl_eng.fork_state();
     bad_sl.memory = Some(Tensor::zeros([1, 16, 4, 4]));
     assert!(sl_eng.state().memory.is_none() && sl_eng.restore_state(bad_sl).is_err());
@@ -68,16 +62,19 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
     // GPU 2-step BPTT parity + RolloutEngine ForwardPlans::run_many (L=2 & L=1).
     let Some(dev) = gpu() else { return };
     let gpu_m = clone_flow_model(ce.model(), dev);
-    let batch = BpttBatch::new(32, &mut rng, [[1, 2, 3, 4], [2, 3, 4, 0]]);
-    batch.assert_gpu_parity(ce.model(), &gpu_m, dev, 404, 8e-3);
-    let mut ge = RolloutEngine::new(gpu_m, SampleConfig::new(OdeSolver::Euler, 2), 777).unwrap();
+    BpttBatch::new(32, &mut rng, [[1, 2, 3, 4], [2, 3, 4, 0]]).assert_gpu_parity(
+        ce.model(),
+        &gpu_m,
+        dev,
+        404,
+        8e-3,
+    );
+    let mut ge = rollout_e(gpu_m, SampleConfig::new(OdeSolver::Euler, 2), 777);
     assert_gpu_memory_rollout(&mut ce, &mut ge, init_ctx, 777, [1, 2, 3, 4]);
 
-    // L=1 + memory_channels>0 repeated-action GPU ForwardPlans replay + fork/restore.
-    let mut mc1 =
-        FlowWorldModel::new(tiny_cfg(16, 1, 4).with_memory_channels(8), &mut Rng::seed(55)).unwrap();
+    let mut mc1 = flow_raw(tiny_cfg(16, 1, 4).with_memory_channels(8), 55);
     mc1.to_device(dev).unwrap();
-    let mut ec1 = RolloutEngine::new(mc1, SampleConfig::new(OdeSolver::Euler, 1), 888).unwrap();
+    let mut ec1 = rollout_e(mc1, SampleConfig::new(OdeSolver::Euler, 1), 888);
     ec1.reset_tensor(Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng), Some(888)).unwrap();
     let _ = ec1.step(&Action::Discrete(1)).unwrap();
     let snap1 = ec1.fork_state();
@@ -93,50 +90,47 @@ fn rollout_memory_fork_restore_validation_and_gpu_plans_parity() {
 fn grad_checkpoint_amp_and_strict_memory_contracts() {
     let mut rng = Rng::seed(2025);
     let bcfg = tiny_cfg(16, 2, 4).with_memory_channels(8);
-    let m_plain = FlowWorldModel::new(bcfg.clone(), &mut Rng::seed(61)).unwrap();
+    let m_plain = flow_raw(bcfg.clone(), 61);
     perturb_layers(&m_plain, 2025, 0.25, &["out_conv.", "fuse_out"]);
-    let mut ccfg = bcfg;
-    ccfg.grad_checkpoint = true;
-    let m_ckpt = FlowWorldModel::new(ccfg, &mut Rng::seed(61)).unwrap();
+    let m_ckpt = flow_raw(bcfg.with_grad_checkpoint(true), 61);
     copy_module_tensors(&m_ckpt, &m_plain);
 
     let batch = BpttBatch::new(16, &mut rng, [[0, 1, 2, 3], [1, 2, 3, 0]]);
-    let (hp, gp) = batch.backward(&m_plain, Device::Cpu, 99);
-    let (hc, gc) = batch.backward(&m_ckpt, Device::Cpu, 99);
+    let ((hp, gp), (hc, gc)) =
+        (batch.backward(&m_plain, Device::Cpu, 99), batch.backward(&m_ckpt, Device::Cpu, 99));
     assert_close(&hc, &hp, 1e-5, 1e-5, "ckpt h1");
-    for ((n, pp), (_, pc)) in m_plain.named_parameters().into_iter().zip(m_ckpt.named_parameters()) {
-        assert_close(gc.get(&pc).unwrap(), gp.get(&pp).unwrap(), 1e-4, 1e-4, &n);
-    }
+    assert_param_grads_close(&m_plain, &m_ckpt, &gp, &gc, 1e-4, true, "ckpt");
 
     // AMP 2-step BPTT (CPU + F16 GPU).
     let (ds, _, _, _) = delayed_cue_dataset(16, "noop");
     for dev in [Some(Device::Cpu), gpu_f16()].into_iter().flatten() {
-        let s = WorldTrainer::new(
-            WorldTrainConfig {
-                model: tiny_cfg(16, 2, 2).with_memory_channels(8),
-                batch_size: 2,
-                bptt_steps: 2,
-                amp: true,
-                use_ema: false,
-                device: dev,
-                ..tiny_train_cfg(16, 2, 2, 1)
-            },
-            ds.clone(),
-            None,
-        )
-        .unwrap()
-        .train()
-        .unwrap();
-        assert!(s.final_train_loss.total.is_finite());
+        let cfg = WorldTrainConfig {
+            model: tiny_cfg(16, 2, 2).with_memory_channels(8),
+            batch_size: 2,
+            bptt_steps: 2,
+            amp: true,
+            use_ema: false,
+            device: dev,
+            ..tiny_train_cfg(16, 2, 2, 1)
+        };
+        assert!(
+            WorldTrainer::new(cfg, ds.clone(), None)
+                .unwrap()
+                .train()
+                .unwrap()
+                .final_train_loss
+                .total
+                .is_finite()
+        );
     }
 
     // Stateless memory rejection + mismatched (memory_shape, memory_out) contracts.
-    let sl = FlowWorldModel::new(tiny_cfg(16, 2, 4), &mut Rng::seed(7)).unwrap();
+    let sl = flow_raw(tiny_cfg(16, 2, 4), 7);
     assert!(
         sl.predict_velocity_with_memory(
             &batch.frames[0],
             &batch.contexts[0],
-            &Tensor::from_slice(&[0.5f32; 2], [2]).unwrap(),
+            &t_f32(&[0.5; 2], [2]),
             &Tensor::zeros([2]),
             &batch.actions[0],
             Some(&Tensor::zeros([2, 8, 2, 2]))
@@ -188,12 +182,11 @@ fn grad_checkpoint_amp_and_strict_memory_contracts() {
     let bad_cfg = tiny_cfg(16, 1, 2);
     for (adv, emit) in [(true, false), (false, true)] {
         assert!(
-            RolloutEngine::new(
+            rollout_e(
                 BadMem { cfg: bad_cfg.clone(), advertise: adv, emit },
                 SampleConfig::new(OdeSolver::Euler, 1),
                 1
             )
-            .unwrap()
             .step(&Action::Discrete(0))
             .is_err()
         );
@@ -201,16 +194,12 @@ fn grad_checkpoint_amp_and_strict_memory_contracts() {
 
     // LatentFlowWorldModel forwards memory_shape & memory_out.
     let lat_w = LatentFlowWorldModel::new(
-        FlowWorldModel::new(
-            tiny_cfg(32, 2, 3).with_latent_channels(4).with_memory_channels(8),
-            &mut Rng::seed(32),
-        )
-        .unwrap(),
+        flow_raw(tiny_cfg(32, 2, 3).with_latent_channels(4).with_memory_channels(8), 32),
         tiny_vae(4, 4, 31),
     )
     .unwrap();
     assert_eq!(lat_w.memory_shape(1, [8, 8]), Some([1, 8, 1, 1]));
-    let mut le = RolloutEngine::new(lat_w, SampleConfig::new(OdeSolver::Euler, 1), 99).unwrap();
+    let mut le = rollout_e(lat_w, SampleConfig::new(OdeSolver::Euler, 1), 99);
     assert_eq!(le.state().memory.as_ref().unwrap().dims(), [1, 8, 1, 1]);
     assert!(
         le.step(&Action::Discrete(1)).unwrap().frame.dims() == [1, 3, 32, 32]

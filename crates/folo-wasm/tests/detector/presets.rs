@@ -4,18 +4,19 @@
 use folo_api::{InferencePreset, InferenceTask};
 use folo_core::rng::Rng;
 use folo_data::Image;
-use folo_nn::io::{FloatDType, ModelFile, Purpose, export_tensors};
+use folo_nn::io::{FloatDType, ModelFile, export_tensors};
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA;
 use folo_vision::preset::{
     COCO_CLASSES, PresetOverrides, metadata_coco_fit, propagate_coco_fit, resolve_inference,
 };
-use folo_vision::{Detector as VisionDetector, FoloModel, FoloV2Config, FoloV2Model, ModelConfig, Predictor};
+use folo_vision::{FoloModel, FoloV2Config, FoloV2Model, ModelConfig, Predictor};
 use folo_wasm::{Backend, DetectOptions, DetectResult, Detector, ProfileOptions};
 
 use super::{
-    TestFrame, assert_boxes_close, fill_cls_biases, folo2_iou_bytes, folo2_o2o_bytes, from_json, has_gpu,
-    load_cpu, load_gpu, model_bytes, pred_boxes, rgba, run_detect, run_profile, save_to_bytes,
+    TestFrame, assert_boxes_close, assert_json_err_all, block_on, fill_cls_biases, folo2_iou_bytes,
+    folo2_o2o_bytes, from_json, has_gpu, load_cpu, load_gpu, load_vision_det, model_bytes, pred_boxes, rgba,
+    run_detect, run_profile, save_to_bytes,
 };
 
 fn p_opts(preset: InferencePreset) -> DetectOptions {
@@ -62,28 +63,6 @@ cached_bytes!(folo2_attn_bytes, {
     save_to_bytes("wasm-v2-attn", "m2-attn.folo", |p| m.save(p).unwrap())
 });
 
-fn native_predictor(
-    bytes: Vec<u8>,
-    gpu: bool,
-    imgsz: u32,
-    preset: Option<InferencePreset>,
-    ov: &PresetOverrides,
-) -> Predictor {
-    let file = ModelFile::from_bytes(bytes).unwrap();
-    let (mut m, _) = VisionDetector::from_file(&file, Purpose::Inference).unwrap();
-    m.fuse().unwrap();
-    if gpu {
-        m.to_device(folo_gpu::init().unwrap()).unwrap();
-    }
-    let profile = m.checkpoint_profile();
-    let mut ov = ov.clone();
-    if ov.imgsz.is_none() && imgsz != profile.imgsz {
-        ov.imgsz = Some(imgsz);
-    }
-    let resolved = resolve_inference(&profile, preset, InferenceTask::Predict, &ov).unwrap();
-    Predictor::from_resolved(m, &resolved).unwrap()
-}
-
 fn native_boxes(
     bytes: Vec<u8>,
     gpu: bool,
@@ -91,12 +70,23 @@ fn native_boxes(
     ov: &PresetOverrides,
     rgb: &Image,
 ) -> Vec<folo_api::ScoredBox> {
-    pred_boxes(&native_predictor(bytes, gpu, 128, preset, ov), rgb)
+    let m = load_vision_det(bytes, gpu, false);
+    let profile = m.checkpoint_profile();
+    let mut ov = ov.clone();
+    if ov.imgsz.is_none() && 128 != profile.imgsz {
+        ov.imgsz = Some(128);
+    }
+    let resolved = resolve_inference(&profile, preset, InferenceTask::Predict, &ov).unwrap();
+    pred_boxes(&Predictor::from_resolved(m, &resolved).unwrap(), rgb)
+}
+
+fn eff(res: &DetectResult) -> &folo_api::EffectiveInference {
+    res.response.effective.as_deref().expect("effective populated")
 }
 
 #[track_caller]
 fn assert_eff(res: &DetectResult, want: (Option<InferencePreset>, &str, &str, &str, f32, bool)) {
-    let e = res.response.effective.as_ref().expect("effective populated");
+    let e = eff(res);
     assert_eq!(
         (e.preset, e.checkpoint_profile.as_str(), e.fusion.as_str(), e.score.as_str(), e.iou, e.refine_edges),
         want
@@ -154,14 +144,14 @@ fn coco_presets_overrides_legacy_compat_and_multiview_match_predictor() {
 
     let legacy = f.detect(&det, from_json(r#"{"conf":0.3,"iou":0.7,"maxDet":40}"#));
     assert_eff(&legacy, (None, "coco_o2m", "none", "none", 0.70, false));
-    assert_eq!(legacy.response.effective.as_ref().unwrap().nms_sigma, None);
+    assert_eq!(eff(&legacy).nms_sigma, None);
     let legacy_obj = serde_json::to_value(&legacy).unwrap()["effective"].as_object().unwrap().clone();
     assert!(!legacy_obj.contains_key("preset") && !legacy_obj.contains_key("nms_sigma"));
     assert_eq!(legacy.response.boxes, f.detect(&det, p_opts(InferencePreset::Fast)).response.boxes);
 
     let ov_res = f.detect(&det, from_json(r#"{"preset":"balanced","conf":0.3,"iou":0.7,"maxDet":40}"#));
     assert_eff(&ov_res, (Some(InferencePreset::Balanced), "coco_o2m", "sebf", "dfl-rank", 0.70, false));
-    assert!(ov_res.response.effective.as_ref().unwrap().overrides.iter().any(|k| k == "iou"));
+    assert!(eff(&ov_res).overrides.iter().any(|k| k == "iou"));
 
     for (kind, want_sigma, check_note) in [
         ("soft_linear", None, true),
@@ -172,7 +162,7 @@ fn coco_presets_overrides_legacy_compat_and_multiview_match_predictor() {
             &det,
             from_json(&format!(r#"{{"preset":"balanced","conf":0.3,"maxDet":40,"nmsKind":"{kind}"}}"#)),
         );
-        let e = res.response.effective.as_ref().unwrap();
+        let e = eff(&res);
         assert_eq!(
             (e.nms_kind.as_str(), e.nms_sigma, e.fusion.as_str(), e.score.as_str()),
             (kind, want_sigma, "none", "none")
@@ -189,46 +179,37 @@ fn coco_presets_overrides_legacy_compat_and_multiview_match_predictor() {
 
     let check_mv = |full: DetectResult, capped: DetectResult, needle: &str| {
         assert!(full.response.boxes.len() > 1);
-        let e = capped.response.effective.as_ref().unwrap();
+        let e = eff(&capped);
         assert!(!e.refine_edges && (capped.response.boxes.len(), e.max_det) == (1, 1));
         assert!(e.notes.iter().any(|n| n.contains(needle)));
     };
-    check_mv(
+    let tile_acc = |max_det| {
         f.tiled(
             &det,
-            from_json(r#"{"preset":"accurate","conf":0.3,"maxDet":40,"tileSize":112,"overlap":0.25}"#),
-        ),
-        f.tiled(
+            from_json(&format!(
+                r#"{{"preset":"accurate","conf":0.3,"maxDet":{max_det},"tileSize":112,"overlap":0.25}}"#
+            )),
+        )
+    };
+    check_mv(tile_acc(40), tile_acc(1), "SAHI tiled inference");
+    assert!(
+        block_on(det.detect_tiled(&f.img, f.w, f.h, from_json(r#"{"refineEdges":true,"tileSize":112}"#)))
+            .unwrap_err()
+            .contains("refine_edges")
+    );
+    let tta_acc = |max_det| {
+        f.tta(
             &det,
-            from_json(r#"{"preset":"accurate","conf":0.3,"maxDet":1,"tileSize":112,"overlap":0.25}"#),
-        ),
-        "SAHI tiled inference",
-    );
+            from_json(&format!(
+                r#"{{"preset":"accurate","conf":0.3,"maxDet":{max_det},"scales":[0.75,1.0]}}"#
+            )),
+        )
+    };
+    check_mv(tta_acc(40), tta_acc(1), "TTA");
     assert!(
-        pollster::block_on(det.detect_tiled(
-            &f.img,
-            f.w,
-            f.h,
-            from_json(r#"{"refineEdges":true,"tileSize":112}"#)
-        ))
-        .unwrap_err()
-        .contains("refine_edges")
-    );
-
-    check_mv(
-        f.tta(&det, from_json(r#"{"preset":"accurate","conf":0.3,"maxDet":40,"scales":[0.75,1.0]}"#)),
-        f.tta(&det, from_json(r#"{"preset":"accurate","conf":0.3,"maxDet":1,"scales":[0.75,1.0]}"#)),
-        "TTA",
-    );
-    assert!(
-        pollster::block_on(det.detect_tta(
-            &f.img,
-            f.w,
-            f.h,
-            from_json(r#"{"refineEdges":true,"scales":[1.0]}"#)
-        ))
-        .unwrap_err()
-        .contains("refine_edges")
+        block_on(det.detect_tta(&f.img, f.w, f.h, from_json(r#"{"refineEdges":true,"scales":[1.0]}"#)))
+            .unwrap_err()
+            .contains("refine_edges")
     );
 }
 
@@ -295,7 +276,7 @@ fn custom_iou_head_and_o2o_checkpoint_tiers_and_head_override_match_predictor() 
     assert_eq!(iou_det.info().checkpoint_profile, "iou_head");
     let got_iou =
         f.detect(&iou_det, from_json(r#"{"preset":"balanced","conf":0.3,"maxDet":40,"iouAlpha":0.25}"#));
-    let ieff = got_iou.response.effective.as_ref().unwrap();
+    let ieff = eff(&got_iou);
     assert_eq!((ieff.fusion.as_str(), ieff.score.as_str(), ieff.iou_alpha), ("sebf", "none", 0.25));
     let ov_iou = PresetOverrides { iou_alpha: Some(0.25), ..p_ov() };
     assert_eq!(
@@ -308,16 +289,8 @@ fn custom_iou_head_and_o2o_checkpoint_tiers_and_head_override_match_predictor() 
         &custom,
         from_json(r#"{"preset":"balanced","nmsKind":{"kind":"soft_gaussian","sigma":0.4}}"#),
     );
-    assert_eq!(s_res.response.effective.as_ref().unwrap().nms_sigma, Some(0.4));
-    assert_eq!(
-        f.tta(&custom, from_json(r#"{"hflip":false,"scales":[0.5],"conf":0.3}"#))
-            .response
-            .effective
-            .as_ref()
-            .unwrap()
-            .imgsz,
-        64
-    );
+    assert_eq!(eff(&s_res).nms_sigma, Some(0.4));
+    assert_eq!(eff(&f.tta(&custom, from_json(r#"{"hflip":false,"scales":[0.5],"conf":0.3}"#))).imgsz, 64);
 
     let o2o_det = load_cpu(folo2_o2o_bytes(), 128);
     assert_eq!(
@@ -326,11 +299,8 @@ fn custom_iou_head_and_o2o_checkpoint_tiers_and_head_override_match_predictor() 
     );
     let res_o2m =
         f.detect(&o2o_det, from_json(r#"{"preset":"balanced","conf":0.3,"maxDet":40,"head":"o2m"}"#));
-    assert_eq!(
-        (res_o2m.response.effective.as_ref().unwrap().head.as_str(), o2o_det.info().head_mode.as_str()),
-        ("o2m", "o2o")
-    );
-    assert_eq!(f.detect(&o2o_det, DetectOptions::default()).response.effective.as_ref().unwrap().head, "o2o");
+    assert_eq!((eff(&res_o2m).head.as_str(), o2o_det.info().head_mode.as_str()), ("o2m", "o2o"));
+    assert_eq!(eff(&f.detect(&o2o_det, DetectOptions::default())).head, "o2o");
 }
 
 #[test]
@@ -380,31 +350,22 @@ fn browser_profile_recommends_respects_budget_override_and_deduplicates_o2o() {
             && e.p90_ms >= e.median_ms
     }));
 
-    for j in [
-        r#"{"budgetMs":0}"#,
-        r#"{"budgetMs":-5}"#,
-        r#"{"warmup":101}"#,
-        r#"{"repeats":0}"#,
-        r#"{"repeats":501}"#,
+    for o in [
+        from_json(r#"{"budgetMs":0}"#),
+        from_json(r#"{"budgetMs":-5}"#),
+        from_json(r#"{"warmup":101}"#),
+        from_json(r#"{"repeats":0}"#),
+        from_json(r#"{"repeats":501}"#),
+        ProfileOptions { budget_ms: Some(f64::NAN), ..Default::default() },
     ] {
-        assert!(pollster::block_on(det.profile(None, from_json(j))).is_err());
+        assert!(block_on(det.profile(None, o)).is_err());
     }
-    assert!(
-        pollster::block_on(
-            det.profile(None, ProfileOptions { budget_ms: Some(f64::NAN), ..Default::default() })
-        )
-        .is_err()
-    );
-    for bad_j in [r#"{"preset":"turbo"}"#, r#"{"nmsKind":"bogus"}"#] {
-        assert!(serde_json::from_str::<DetectOptions>(bad_j).is_err());
-    }
-    for bad_j in [r#"{"overridePreset":"ultra"}"#, r#"{"task":"train"}"#] {
-        assert!(serde_json::from_str::<ProfileOptions>(bad_j).is_err());
-    }
+    assert_json_err_all::<DetectOptions>(&[r#"{"preset":"turbo"}"#, r#"{"nmsKind":"bogus"}"#]);
+    assert_json_err_all::<ProfileOptions>(&[r#"{"overridePreset":"ultra"}"#, r#"{"task":"train"}"#]);
     let bad_combo: DetectOptions = from_json(
         r#"{"preset":"fast","conf":0.3,"maxDet":40,"fusion":"sebf","nmsKind":"soft_linear","score":"dfl-rank"}"#,
     );
-    assert!(pollster::block_on(det.detect(&img, w, h, bad_combo)).is_err());
+    assert!(block_on(det.detect(&img, w, h, bad_combo)).is_err());
 }
 
 #[test]
@@ -440,7 +401,7 @@ fn gpu_presets_dfl_stats_edge_refine_and_profile_match_native() {
     check_iou_rank_blend(&gpu_iou, &iou_bytes, true, &f);
 
     let gpu_o2o = load_gpu(folo2_o2o_bytes(), 128);
-    assert_eq!(f.detect(&gpu_o2o, DetectOptions::default()).response.effective.as_ref().unwrap().head, "o2o");
+    assert_eq!(eff(&f.detect(&gpu_o2o, DetectOptions::default())).head, "o2o");
 
     let attn_bytes = folo2_attn_bytes();
     let (gpu_attn, cpu_attn) = (load_gpu(attn_bytes.clone(), 128), load_cpu(attn_bytes, 128));

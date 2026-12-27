@@ -504,25 +504,19 @@ fn integrate(
             }
             OdeSolver::UniPc2 => {
                 let VelocityOutput { velocity, reward, done_logits, memory_out } = eval(&x, stage, t0, last)?;
-                let ab2_coeff = prev.as_ref().and_then(|(prev_v, prev_dt)| {
-                    if *prev_dt > 0.0 {
-                        let half_ratio = 0.5 * (dt / *prev_dt);
-                        half_ratio.is_finite().then_some((prev_v, half_ratio))
-                    } else {
-                        None
-                    }
+                let ab2 = prev.as_ref().and_then(|(pv, pdt)| {
+                    (*pdt > 0.0).then(|| 0.5 * (dt / *pdt)).filter(|r| r.is_finite()).map(|r| (pv, r))
                 });
-                if let Some((prev_v, half_ratio)) = ab2_coeff {
+                let v_step = if let Some((prev_v, half_ratio)) = ab2 {
                     let dv = velocity.sub(prev_v)?;
                     if last {
                         prev = None;
                     }
-                    let v_eff = velocity.add(&dv.mul_scalar(half_ratio)?)?;
-                    drop(dv);
-                    x = x.add(&v_eff.mul_scalar(dt)?)?;
+                    velocity.add(&dv.mul_scalar(half_ratio)?)?
                 } else {
-                    x = x.add(&velocity.mul_scalar(dt)?)?;
-                }
+                    velocity.clone()
+                };
+                x = x.add(&v_step.mul_scalar(dt)?)?;
                 if !last {
                     prev = Some((velocity, dt));
                 }
@@ -585,23 +579,23 @@ fn guide_velocity(
         }
         return Ok(cond);
     };
+    let blend_cfg = |c: Tensor, u: Tensor| -> Result<Tensor> {
+        let delta = c.sub(&u)?;
+        drop(c);
+        let scaled = delta.mul_scalar(cfg_scale)?;
+        drop(delta);
+        Ok(u.add(&scaled)?)
+    };
     let velocity = if cfg_rescale > 0.0 {
         // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
         let anchored_std = |t: &Tensor| -> Result<Tensor> {
             let anchor = t.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
             Ok(t.sub(&anchor)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?)
         };
-        let (guided_f32, std_cond) = {
-            let cond_f32 = match_dtype_into(cond.velocity, DType::F32)?;
-            let uncond_f32 = match_dtype_into(uncond, DType::F32)?;
-            let std_cond = anchored_std(&cond_f32)?;
-            let delta = cond_f32.sub(&uncond_f32)?;
-            drop(cond_f32);
-            let scaled = delta.mul_scalar(cfg_scale)?;
-            drop(delta);
-            let guided_f32 = uncond_f32.add(&scaled)?;
-            (guided_f32, std_cond)
-        };
+        let cond_f32 = match_dtype_into(cond.velocity, DType::F32)?;
+        let uncond_f32 = match_dtype_into(uncond, DType::F32)?;
+        let std_cond = anchored_std(&cond_f32)?;
+        let guided_f32 = blend_cfg(cond_f32, uncond_f32)?;
         let std_cfg = anchored_std(&guided_f32)?;
         let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
         let one = Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, x.device())?;
@@ -621,13 +615,7 @@ fn guide_velocity(
         };
         match_dtype_into(blended, x.dtype())?
     } else {
-        let cond_v = match_dtype_into(cond.velocity, x.dtype())?;
-        let uncond_v = match_dtype_into(uncond, x.dtype())?;
-        let delta = cond_v.sub(&uncond_v)?;
-        drop(cond_v);
-        let scaled = delta.mul_scalar(cfg_scale)?;
-        drop(delta);
-        uncond_v.add(&scaled)?
+        blend_cfg(match_dtype_into(cond.velocity, x.dtype())?, match_dtype_into(uncond, x.dtype())?)?
     };
     Ok(VelocityOutput {
         velocity,

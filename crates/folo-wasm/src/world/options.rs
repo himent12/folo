@@ -5,7 +5,7 @@ use folo_world::{BatchedNoiseMode, OdeSolver, PlanResult, PlannerConfig, Planner
 use serde::{Deserialize, Serialize};
 
 use crate::detector::{Backend, BackendChoice};
-use crate::runtime::{impl_display_as_str, solver_evals_per_step};
+use crate::runtime::{impl_enum_str, solver_evals_per_step};
 
 /// Requested precision for [`super::WorldRuntime::load`] (`WorldLoadOptions.precision`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -20,18 +20,9 @@ pub enum WorldPrecisionChoice {
     F32,
 }
 
-impl WorldPrecisionChoice {
-    /// `"auto"`, `"f16"`, or `"f32"`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::F16 => "f16",
-            Self::F32 => "f32",
-        }
-    }
-}
-
-impl_display_as_str!(WorldPrecisionChoice);
+impl_enum_str!(WorldPrecisionChoice, doc = "`\"auto\"`, `\"f16\"`, or `\"f32\"`.", display = true {
+    Auto => "auto", F16 => "f16", F32 => "f32"
+});
 
 /// Active numeric precision reported by [`WorldInfo::precision`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,17 +35,9 @@ pub enum WorldPrecision {
     F16,
 }
 
-impl WorldPrecision {
-    /// `"f32"` or `"f16"`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::F32 => "f32",
-            Self::F16 => "f16",
-        }
-    }
-}
-
-impl_display_as_str!(WorldPrecision);
+impl_enum_str!(WorldPrecision, doc = "`\"f32\"` or `\"f16\"`.", display = true {
+    F32 => "f32", F16 => "f16"
+});
 
 /// Options of [`super::WorldRuntime::load`] (JS: `WorldLoadOptions`; camelCase, unknown fields ignored).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -229,16 +212,6 @@ impl WorldPlanStrategy {
         }
     }
 
-    /// Canonical lowercase JS name (`"exhaustive"`, `"beam"`, `"cem"`, `"mppi"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Exhaustive => "exhaustive",
-            Self::Beam => "beam",
-            Self::Cem => "cem",
-            Self::Mppi => "mppi",
-        }
-    }
-
     /// Convert to [`PlannerKind`].
     pub const fn to_planner_kind(self) -> PlannerKind {
         match self {
@@ -260,7 +233,9 @@ impl WorldPlanStrategy {
     }
 }
 
-impl_display_as_str!(WorldPlanStrategy);
+impl_enum_str!(WorldPlanStrategy, doc = "Canonical lowercase JS name (`\"exhaustive\"`, `\"beam\"`, `\"cem\"`, `\"mppi\"`).", display = true {
+    Exhaustive => "exhaustive", Beam => "beam", Cem => "cem", Mppi => "mppi"
+});
 
 /// Parallel noise sharing mode for `FoloWorld.plan` (`"shared"` CRN or `"independent"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

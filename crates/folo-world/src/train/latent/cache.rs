@@ -125,26 +125,20 @@ impl LatentEpisodeCache {
                     "LatentEpisodeCache",
                     include_flipped,
                 )?;
-                let expected_elems = chunk_len * frame_elems;
-                latents.extend_from_slice(&encode_rgb_chunk(
-                    vae,
-                    rgb_buf,
-                    chunk_len,
-                    h as usize,
-                    w as usize,
-                    device,
-                    expected_elems,
-                )?);
-                if let Some(ref mut flipped_out) = latents_flipped {
-                    flipped_out.extend_from_slice(&encode_rgb_chunk(
+                let encode = |buf| {
+                    encode_rgb_chunk(
                         vae,
-                        rgb_flip_buf,
+                        buf,
                         chunk_len,
                         h as usize,
                         w as usize,
                         device,
-                        expected_elems,
-                    )?);
+                        chunk_len * frame_elems,
+                    )
+                };
+                latents.extend_from_slice(&encode(rgb_buf)?);
+                if let Some(ref mut flipped_out) = latents_flipped {
+                    flipped_out.extend_from_slice(&encode(rgb_flip_buf)?);
                 }
             }
 

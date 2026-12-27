@@ -8,7 +8,7 @@ use folo_vision::nms::Detection;
 use folo_vision::{ByteTracker, FoloV2Config, FoloV2Model, TrackConfig};
 use folo_wasm::{Detector, TrackInputBox, TrackStateLabel, Tracker, TrackerOptions};
 
-use common::{from_json, rgba_gradient, save_to_bytes, zero_cls_biases};
+use common::{block_on, from_json, rgba_gradient, save_to_bytes, sorted_json_keys, zero_cls_biases};
 
 fn ibox(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32, name: Option<&str>) -> TrackInputBox {
     TrackInputBox { class, name: name.map(str::to_string), score, x1, y1, x2, y2 }
@@ -126,10 +126,10 @@ fn occlusion_recovery_label_isolation_min_hits_and_json_contract() {
     );
     let conf = mh.update(&[good]);
     assert_eq!((conf.len(), conf[0].track_id, conf[0].hits, conf[0].age), (1, 1, 2, 2));
-    let bj = serde_json::to_value(&conf[0]).unwrap();
-    let mut keys: Vec<&str> = bj.as_object().unwrap().keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["age", "class", "hits", "name", "score", "state", "track_id", "x1", "x2", "y1", "y2"]);
+    assert_eq!(
+        sorted_json_keys(&conf[0]),
+        ["age", "class", "hits", "name", "score", "state", "track_id", "x1", "x2", "y1", "y2"]
+    );
     let ij = serde_json::to_value(mh.info()).unwrap();
     assert_eq!(
         (&ij["frameId"], &ij["activeTracks"], &ij["config"]["minHits"]),
@@ -190,12 +190,10 @@ fn js_json_options_invalid_configs_and_folo2_pipeline() {
     m.set_classes(vec!["alpha".into(), "beta".into()]).unwrap();
     zero_cls_biases(&m);
     let bytes = save_to_bytes("wasm-v2-track", "v2.folo", |p| m.save(p).unwrap());
-    let det =
-        pollster::block_on(Detector::load(bytes, from_json(r#"{"backend":"cpu","imgsz":128}"#))).unwrap();
+    let det = block_on(Detector::load(bytes, from_json(r#"{"backend":"cpu","imgsz":128}"#))).unwrap();
     let rgba = rgba_gradient(128, 96);
     let res =
-        pollster::block_on(det.detect(&rgba, 128, 96, from_json(r#"{"conf":0.3,"iou":0.7,"maxDet":20}"#)))
-            .unwrap();
+        block_on(det.detect(&rgba, 128, 96, from_json(r#"{"conf":0.3,"iou":0.7,"maxDet":20}"#))).unwrap();
     assert!(!res.response.boxes.is_empty());
 
     let mut trk = Tracker::new(TrackerOptions {

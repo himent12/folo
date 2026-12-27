@@ -15,11 +15,11 @@ use folo_world::{
     BranchScoreContext, BranchScorer, LatentEpisodeCache, OdeSolver, PlannerConfig, SampleConfig,
     SymlogTwoHot, ValueBootstrappedScorer, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
     ValueHeadTrainer, WORLD_VALUE_FAMILY, WORLD_VALUE_FORMAT_SPEC, WorldModel, WorldPlanner, WorldValueHead,
-    WorldValueHeadConfig, WorldValueHeadMeta, symlog_f32, world_value_task_kind,
+    WorldValueHeadConfig, WorldValueHeadMeta, world_value_task_kind,
 };
 
 use super::common::*;
-use super::{build_synthetic_value_dataset, build_trained_mock_value_head, output_f32};
+use super::{build_synthetic_value_dataset, build_trained_mock_value_head, mock_value_world, output_f32};
 
 #[test]
 fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
@@ -103,11 +103,6 @@ impl Module for DummyModule {
 fn world_value_head_rejects_malformed_headers_and_corrupt_ema_shapes() {
     assert!(WorldValueHeadConfig::new(3).with_channels(vec![usize::MAX / 2 + 1]).validate().is_err());
     let dummy = DummyModule(vec![("stages.0.conv.weight".into(), Tensor::zeros([1]))]);
-    let write_bad = |cm: CustomMetadata| {
-        let mut buf = Vec::new();
-        write_weights_any(&mut buf, &FileMetadata::from(cm), &dummy).unwrap();
-        buf
-    };
     let ovf_meta = serde_json::json!({ "family": WORLD_VALUE_FAMILY, "spec": WORLD_VALUE_FORMAT_SPEC, "value_head": { "in_channels": 3, "channels": [usize::MAX / 2 + 1], "hidden_dim": 16, "groups": 1, "dist": { "num_bins": 11, "max_symlog": 5.0 } } });
     let cfg = tiny_value_cfg(3, vec![4], 8, 11, 20.0);
     let meta = WorldValueHeadMeta::new(cfg.clone()).unwrap();
@@ -116,7 +111,9 @@ fn world_value_head_rejects_malformed_headers_and_corrupt_ema_shapes() {
         CustomMetadata::new(TaskKind::Other("world-vae".into()), FileKind::Weights, "w", &meta).unwrap(),
         meta.to_custom_metadata(FileKind::Weights, None).unwrap(),
     ] {
-        assert!(WorldValueHead::from_bytes(write_bad(cm), Device::Cpu).is_err());
+        let mut buf = Vec::new();
+        write_weights_any(&mut buf, &FileMetadata::from(cm), &dummy).unwrap();
+        assert!(WorldValueHead::from_bytes(buf, Device::Cpu).is_err());
     }
 
     let head = WorldValueHead::new(cfg, &mut Rng::seed(5)).unwrap();
@@ -170,24 +167,8 @@ fn precision_world(
     done_logits_per_step: Vec<[f32; 2]>,
     unclamped_overshoot: bool,
 ) -> impl WorldModel {
-    let cfg = tiny_cfg(8, ctx_len, 2).with_reward_done(true);
-    let channels = cfg.latent_channels;
-    FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
-        let (b, ctx_c, h, w) = context.dims4()?;
-        let (c, plane, last_off) = (channels, h * w, ctx_c - channels);
-        let (ctx_vals, acts) = (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?);
-        let (mut next, mut rew, mut dones) =
-            (vec![0.0f32; b * c * plane], Vec::with_capacity(b), Vec::with_capacity(b * 2));
-        for (bi, &act) in acts.iter().enumerate().take(b) {
-            let s = (ctx_vals[bi * ctx_c * plane + last_off * plane] * 10.0).round().max(0.0) as usize;
-            let val = if act == 1 { if unclamped_overshoot { 3.0 } else { 0.9 } } else { -0.9 };
-            let dst = &mut next[bi * c * plane..(bi + 1) * c * plane];
-            dst[..plane].fill(((s + 1).min(9) as f32) * 0.1);
-            dst[plane..3 * plane].fill(val);
-            rew.push(symlog_f32(immediate_reward));
-            dones.extend_from_slice(&done_logits_per_step[s.min(done_logits_per_step.len() - 1)]);
-        }
-        step_world_velocity(x_t, [b, c, h, w], next, Some(rew), Some(dones))
+    mock_value_world(ctx_len, vec![immediate_reward], done_logits_per_step, move |_, act| {
+        if act == 1 { if unclamped_overshoot { 3.0 } else { 0.9 } } else { -0.9 }
     })
 }
 
@@ -212,6 +193,18 @@ fn make_peaked_bias_value_head(
     head
 }
 
+fn mk_sc<'a>(h: &'a WorldValueHead, cfg: &PlannerConfig) -> ValueBootstrappedScorer<'a> {
+    ValueBootstrappedScorer::from_planner_config(h, cfg).unwrap()
+}
+
+fn plan_sc<W: WorldModel, S: BranchScorer>(
+    p: &mut WorldPlanner<W>,
+    frames: &[Image],
+    sc: &mut S,
+) -> folo_world::Result<folo_world::PlanResult> {
+    p.plan_from_context_frames_with_scorer(frames, &[], sc)
+}
+
 #[test]
 fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting() {
     let (space, scfg, init) = (
@@ -219,6 +212,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true),
         Image::new(8, 8, [128, 128, 128]),
     );
+    let f1 = std::slice::from_ref(&init);
     let mk_p = |w, cfg: PlannerConfig| WorldPlanner::new(w, scfg, space.clone(), cfg).unwrap();
 
     let hi_h = make_peaked_bias_value_head(3, 254, 255, 20.0);
@@ -227,12 +221,9 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         .with_terminal_penalty(0.0)
         .with_survival_weighting(true);
     let mut p_hi = mk_p(precision_world(1, 0.0, vec![[0.0, 20.0]], false), cfg_hi.clone());
-    let mut sc_hi = ValueBootstrappedScorer::from_planner_config(&hi_h, &cfg_hi).unwrap();
     let want_boot = (1.0 / (1.0 + 20.0f64.exp())) * f64::from(folo_world::symexp_f32(20.0));
     assert_close_f32(
-        p_hi.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc_hi)
-            .unwrap()
-            .expected_return,
+        plan_sc(&mut p_hi, f1, &mut mk_sc(&hi_h, &cfg_hi)).unwrap().expected_return,
         want_boot as f32,
         1e-2,
         1e-3,
@@ -242,12 +233,8 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     let small_h = build_trained_mock_value_head();
     let cfg_big = PlannerConfig::exhaustive(1).with_discount(0.1).with_survival_weighting(true);
     let mut p_big = mk_p(precision_world(1, 1e8, vec![[20.0, 0.0]], false), cfg_big.clone());
-    let mut sc_big = ValueBootstrappedScorer::from_planner_config(&small_h, &cfg_big).unwrap();
     assert_eq!(
-        p_big
-            .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc_big)
-            .unwrap()
-            .best_action,
+        plan_sc(&mut p_big, f1, &mut mk_sc(&small_h, &cfg_big)).unwrap().best_action,
         Action::Discrete(1)
     );
 
@@ -267,48 +254,35 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
             ))
         }
     };
-    let mut sc_u = ValueBootstrappedScorer::from_planner_config(&cv_h, &cfg_ns).unwrap().with_inner(mk_in());
+    let mut sc_u = mk_sc(&cv_h, &cfg_ns).with_inner(mk_in());
     assert!(!sc_u.survival_weighting());
-    let mut sc_s = ValueBootstrappedScorer::from_planner_config(&cv_h, &cfg_ns)
-        .unwrap()
-        .with_survival_weighting(true)
-        .with_inner(mk_in());
-    let mut sc_z = ValueBootstrappedScorer::from_planner_config(&cv_h, &cfg_ns)
-        .unwrap()
-        .with_value_weight(0.0)
-        .unwrap()
-        .with_inner(mk_in());
+    let mut sc_s = mk_sc(&cv_h, &cfg_ns).with_survival_weighting(true).with_inner(mk_in());
+    let mut sc_z = mk_sc(&cv_h, &cfg_ns).with_value_weight(0.0).unwrap().with_inner(mk_in());
     for (sc, want, tol, lbl) in [
         (&mut sc_u, 1.4 + 0.81 * v_const, 1e-3, "unweighted"),
         (&mut sc_s, 1.4, 1e-4, "full S_H"),
         (&mut sc_z, 1.4, 1e-4, "zero w"),
     ] {
-        assert_close_f32(
-            p_ns.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], sc)
-                .unwrap()
-                .expected_return,
-            want,
-            tol,
-            1e-4,
-            lbl,
-        );
+        assert_close_f32(plan_sc(&mut p_ns, f1, sc).unwrap().expected_return, want, tol, 1e-4, lbl);
     }
 
     let h6 = WorldValueHead::new(tiny_value_cfg(6, vec![8], 16, 21, 6.0), &mut Rng::seed(13)).unwrap();
     perturb_layers(&h6, 29, 0.5, &["out."]);
     h6.eval();
     let cfg2 = PlannerConfig::exhaustive(1).with_discount(0.95);
-    let mut sc6 = ValueBootstrappedScorer::from_planner_config(&h6, &cfg2).unwrap();
+    let mut sc6 = mk_sc(&h6, &cfg2);
     assert!(
-        mk_p(precision_world(1, 0.0, vec![[20.0, 0.0]], false), cfg2.clone())
-            .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc6)
+        plan_sc(&mut mk_p(precision_world(1, 0.0, vec![[20.0, 0.0]], false), cfg2.clone()), f1, &mut sc6)
             .is_err()
     );
 
     let prev_f = Image::new(8, 8, [64, 192, 32]);
-    let res2 = mk_p(precision_world(2, 0.0, vec![[20.0, 0.0]], true), cfg2)
-        .plan_from_context_frames_with_scorer(&[init.clone(), prev_f.clone()], &[], &mut sc6)
-        .unwrap();
+    let res2 = plan_sc(
+        &mut mk_p(precision_world(2, 0.0, vec![[20.0, 0.0]], true), cfg2),
+        &[init.clone(), prev_f.clone()],
+        &mut sc6,
+    )
+    .unwrap();
     let prev_t = folo_world::image_to_neg_one_tensor(&prev_f, Device::Cpu, DType::F32).unwrap();
     let ns_e = (((output_f32(&prev_t)[0] * 10.0).round().max(0.0) as usize + 1).min(9) as f32) * 0.1;
     let eval_nf = |v: f32| {
@@ -362,45 +336,37 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         ..bad
     };
     let mut scorer = ValueBootstrappedScorer::new(&unit, 1, 0.99).unwrap().with_value_weight(0.7).unwrap();
-    let (rewards, _) = scorer.score_step(&ctx).unwrap();
-    assert_eq!(rewards[0].to_bits(), 0xb0fb_4771);
+    assert_eq!(scorer.score_step(&ctx).unwrap().0[0].to_bits(), 0xb0fb_4771);
 
     let cfg_n = PlannerConfig::exhaustive(1).with_discount(1.0).with_survival_weighting(true);
     let mut pn = mk_p(precision_world(1, 0.0, vec![[0.0, 0.0]], false), cfg_n.clone());
+    let mk_n = |w: f32, s: bool| {
+        ValueBootstrappedScorer::new(&cv_h, 1, 1.0)
+            .unwrap()
+            .with_value_weight(w / v_const)
+            .unwrap()
+            .with_survival_weighting(s)
+    };
     for (w_in, s_in, w_out, s_out) in [(2.0, false, 10.0, true), (10.0, true, 2.0, false)] {
-        let inner = ValueBootstrappedScorer::new(&cv_h, 1, 1.0)
-            .unwrap()
-            .with_value_weight(w_in / v_const)
-            .unwrap()
-            .with_survival_weighting(s_in);
-        let mut outer = ValueBootstrappedScorer::new(&cv_h, 1, 1.0)
-            .unwrap()
-            .with_value_weight(w_out / v_const)
-            .unwrap()
-            .with_survival_weighting(s_out)
-            .with_inner(inner);
+        let mut outer = mk_n(w_out, s_out).with_inner(mk_n(w_in, s_in));
         assert_close_f32(
-            pn.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut outer)
-                .unwrap()
-                .expected_return,
+            plan_sc(&mut pn, f1, &mut outer).unwrap().expected_return,
             7.0,
             1e-3,
             1e-4,
             "nested",
         );
     }
-    let mut stale = ValueBootstrappedScorer::from_planner_config(&cv_h, &cfg_n).unwrap();
+    let mut stale = mk_sc(&cv_h, &cfg_n);
     for bad_cfg in
         [PlannerConfig::exhaustive(2).with_discount(1.0), PlannerConfig::exhaustive(1).with_discount(0.85)]
     {
         pn.set_config(bad_cfg).unwrap();
-        assert!(
-            pn.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut stale).is_err()
-        );
+        assert!(plan_sc(&mut pn, f1, &mut stale).is_err());
     }
     let mut tiny_sc = ValueBootstrappedScorer::new(&cv_h, 1, 9e-7).unwrap();
     pn.set_config(PlannerConfig::exhaustive(1).with_discount(1e-8)).unwrap();
-    assert!(pn.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut tiny_sc).is_err());
+    assert!(plan_sc(&mut pn, f1, &mut tiny_sc).is_err());
 }
 
 #[test]

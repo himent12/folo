@@ -56,13 +56,14 @@ impl ConditionGrid {
             slot.insert(norm.forward(&self.cond)?);
         }
         let m = &self.norms[&id];
+        let r = |x| self.rows(stage, x);
         Ok(AdaLNZeroMod {
-            shift_msa: self.rows(stage, &m.shift_msa)?,
-            scale_msa: self.rows(stage, &m.scale_msa)?,
-            gate_msa: self.rows(stage, &m.gate_msa)?,
-            shift_mlp: self.rows(stage, &m.shift_mlp)?,
-            scale_mlp: self.rows(stage, &m.scale_mlp)?,
-            gate_mlp: self.rows(stage, &m.gate_mlp)?,
+            shift_msa: r(&m.shift_msa)?,
+            scale_msa: r(&m.scale_msa)?,
+            gate_msa: r(&m.gate_msa)?,
+            shift_mlp: r(&m.shift_mlp)?,
+            scale_mlp: r(&m.scale_mlp)?,
+            gate_mlp: r(&m.gate_mlp)?,
         })
     }
 }
@@ -245,12 +246,13 @@ impl<'a> VelocityRequest<'a> {
         predict: impl Fn(usize) -> Result<(Tensor, Tensor)>,
     ) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let (r, d) = predict(0)?;
-        if self.joint.is_some() {
+        let (r, d) = if self.joint.is_some() {
             let (rr, dd) = predict(1)?;
-            Ok((Some(trajectory_midpoint(&r, &rr)?), Some(trajectory_midpoint(&d, &dd)?)))
+            (trajectory_midpoint(&r, &rr)?, trajectory_midpoint(&d, &dd)?)
         } else {
-            Ok((Some(r), Some(d)))
-        }
+            (r, d)
+        };
+        Ok((Some(r), Some(d)))
     }
 
     pub(super) fn film(&mut self, layer: &FiLM, cond: &Tensor) -> Result<(Tensor, Tensor)> {
@@ -299,12 +301,8 @@ impl<'a> VelocityRequest<'a> {
             return Ok(stem);
         }
         let project = |state: &Tensor| -> Result<Tensor> {
-            let grid = {
-                let ctx = match_dtype(self.context, state.dtype())?;
-                let inp = Tensor::cat(&[state.clone(), ctx], 1)?;
-                conv.forward(&inp)?
-            };
-            layout(grid)
+            let ctx = match_dtype(self.context, state.dtype())?;
+            layout(conv.forward(&Tensor::cat(&[state.clone(), ctx], 1)?)?)
         };
         let first = reuse(self.pair.as_mut().map(|c| &mut c.stem), || project(self.x_t))?;
         if !self.paired() {
@@ -375,8 +373,7 @@ mod tests {
             WorldActionConfig::Discrete { num_actions: 3 },
         );
         let model = FlowWorldModel::new(cfg, &mut rng)?;
-        let real = Tensor::from_slice(&[1u32, 2], [1, 2])?;
-        let null = Tensor::from_slice(&[3u32, 3], [1, 2])?;
+        let (real, null) = (Tensor::from_slice(&[1u32, 2], [1, 2])?, Tensor::from_slice(&[3u32, 3], [1, 2])?);
         let tau = Tensor::from_slice(&[0.12f32], [1])?;
         let times = [0.0f32, 0.25, 0.5].map(|t| Tensor::from_slice(&[t], [1]).unwrap());
         let dim = model.cond_embed.forward(&times[0], &tau, &real, 1)?.dims()[1];
@@ -386,20 +383,28 @@ mod tests {
         }
         for (opposites, second) in [(false, &null), (true, &real)] {
             let mut cache = SolveCache::default();
-            let other = (!opposites).then_some(&null);
-            NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, other, opposites)?;
+            NativeSampler::Unet(&model).prepare(
+                &mut cache,
+                &times,
+                &tau,
+                &real,
+                (!opposites).then_some(&null),
+                opposites,
+            )?;
             let grid = cache.grid.as_mut().unwrap();
-            assert_eq!(grid.lanes, 2);
-            assert_eq!(grid.cond.dims(), [2 * times.len(), dim]);
+            assert_eq!((grid.lanes, grid.cond.dims()), (2, [2 * times.len(), dim].as_slice()));
             for stage in [2, 0, 1, 2] {
                 for (lane, action) in [&real, second].into_iter().enumerate() {
                     let cond = model.cond_embed.forward(&times[stage], &tau, action, 1)?;
                     for layer in &layers {
-                        let (scale, shift) = grid.film(stage, layer)?;
-                        let (s, b) = layer.project(&cond)?;
+                        let ((scale, shift), (s, b)) = (grid.film(stage, layer)?, layer.project(&cond)?);
                         for (rows, expected) in [(scale, s), (shift, b)] {
-                            let got = rows.narrow(0, lane, 1)?.to_vec::<f32>()?;
-                            for (x, y) in got.into_iter().zip(expected.to_vec::<f32>()?) {
+                            for (x, y) in rows
+                                .narrow(0, lane, 1)?
+                                .to_vec::<f32>()?
+                                .into_iter()
+                                .zip(expected.to_vec::<f32>()?)
+                            {
                                 assert!((x - y).abs() < 1e-5, "stage {stage} lane {lane}: {x} vs {y}");
                             }
                         }

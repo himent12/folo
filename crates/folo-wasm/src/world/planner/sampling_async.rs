@@ -3,11 +3,12 @@
 use folo_core::rng::Rng;
 use folo_data::world::ActionSpace;
 use folo_gpu::GpuContext;
-use folo_world::planner::SamplingSearch;
-use folo_world::{BatchedRolloutState, PlanResult, PlannerConfig, PlannerKind};
+use folo_world::planner::{DistWarmStart, SamplingSearch, finalize_plan_result};
+use folo_world::{BatchedRolloutState, PlanResult, PlannerConfig};
 
 use super::super::engine::BatchedWorldEngine;
-use super::async_gpu::{AsyncWarmStart, build_plan_result, evaluate_trajectories_async};
+use super::async_gpu::evaluate_trajectories_async;
+use crate::detector::err;
 
 pub(super) async fn plan_sampling_async(
     engine: &mut BatchedWorldEngine,
@@ -15,14 +16,9 @@ pub(super) async fn plan_sampling_async(
     action_space: &ActionSpace,
     config: &PlannerConfig,
     rng: &mut Rng,
-    warm_start: Option<&AsyncWarmStart>,
+    prior: Option<&DistWarmStart>,
     gpu: Option<&GpuContext>,
-) -> Result<(PlanResult, Option<AsyncWarmStart>), String> {
-    let prior = match (config.kind, warm_start) {
-        (PlannerKind::Cem, Some(AsyncWarmStart::Cem(p)))
-        | (PlannerKind::Mppi, Some(AsyncWarmStart::Mppi(p))) => Some(p),
-        _ => None,
-    };
+) -> Result<(PlanResult, DistWarmStart), String> {
     let mut search = SamplingSearch::new(action_space, config, prior);
     for iter in 0..config.iterations {
         let sequences = search.sample(iter, rng);
@@ -44,12 +40,14 @@ pub(super) async fn plan_sampling_async(
         }
     }
     let (best, prior) = search.finish();
-    let result =
-        build_plan_result(best.seq, best.ret, best.surv, best.branches_evaluated, best.imagined_steps)?;
-    let next = if config.kind == PlannerKind::Mppi {
-        AsyncWarmStart::Mppi(prior)
-    } else {
-        AsyncWarmStart::Cem(prior)
-    };
-    Ok((result, Some(next)))
+    let result = finalize_plan_result(
+        best.seq,
+        best.ret,
+        best.surv,
+        best.branches_evaluated,
+        best.imagined_steps,
+        "plan",
+    )
+    .map_err(err)?;
+    Ok((result, prior))
 }

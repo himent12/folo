@@ -43,23 +43,13 @@ impl VaeResBlock {
     }
 
     fn forward_owned(&self, x: Tensor) -> Result<Tensor> {
-        let (mut h, res) = match &self.skip {
-            Some(proj) => {
-                let res = proj.forward(&x)?;
-                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
-                drop(x);
-                (h, res)
-            }
-            None => {
-                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
-                (h, x)
-            }
-        };
+        let res = self.skip.as_ref().map(|proj| proj.forward(&x)).transpose()?;
+        let mut h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
+        let res = res.unwrap_or(x);
         h = self.conv1.forward(&h)?;
         h = fused_ops::group_norm_film_act(&self.norm2, &h, None, None, NormAct::Gelu)?;
         h = self.conv2.forward(&h)?;
-        let res = match_dtype_into(res, h.dtype())?;
-        Ok(h.add(&res)?)
+        Ok(h.add(&match_dtype_into(res, h.dtype())?)?)
     }
 }
 
@@ -106,9 +96,7 @@ impl VaeUpBlock {
             VaeUpOp::PixelShuffle(conv) => {
                 let expanded = conv.forward(&x)?;
                 drop(x);
-                let up = expanded.pixel_shuffle(2)?;
-                drop(expanded);
-                up
+                expanded.pixel_shuffle(2)?
             }
         };
         self.res.forward_owned(up)
@@ -150,29 +138,28 @@ impl WorldVae {
     /// Construct and validate a new [`WorldVae`] initialised deterministically from `rng`.
     pub fn new(config: WorldVaeConfig, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
-        let stages = config.stage_channels();
-        let groups = config.groups;
-        let base_ch = stages[0];
-        let mid_ch = *stages.last().expect("non-empty VAE stages");
+        let (stages, groups) = (config.stage_channels(), config.groups);
+        let (base_ch, mid_ch) = (stages[0], *stages.last().expect("non-empty VAE stages"));
+        let conv3 = |ic, oc, rng: &mut Rng| Conv2d::try_new(Conv2dConfig::new(ic, oc, 3).padding(1), rng);
 
-        let enc_stem = Conv2d::try_new(Conv2dConfig::new(3, base_ch, 3).padding(1), rng)?;
-        let mut enc_down = Vec::with_capacity(stages.len() - 1);
-        for pair in stages.windows(2) {
-            enc_down.push(VaeResBlock::new(pair[0], pair[1], 2, groups, rng)?);
-        }
+        let enc_stem = conv3(3, base_ch, rng)?;
+        let enc_down = stages
+            .windows(2)
+            .map(|p| VaeResBlock::new(p[0], p[1], 2, groups, rng))
+            .collect::<Result<Vec<_>>>()?;
         let enc_mid = VaeResBlock::new(mid_ch, mid_ch, 1, groups, rng)?;
         let enc_norm = GroupNorm::new(groups.min(mid_ch), mid_ch)?;
-        let enc_out =
-            Conv2d::try_new(Conv2dConfig::new(mid_ch, 2 * config.latent_channels, 3).padding(1), rng)?;
+        let enc_out = conv3(mid_ch, 2 * config.latent_channels, rng)?;
 
-        let dec_stem = Conv2d::try_new(Conv2dConfig::new(config.latent_channels, mid_ch, 3).padding(1), rng)?;
+        let dec_stem = conv3(config.latent_channels, mid_ch, rng)?;
         let dec_mid = VaeResBlock::new(mid_ch, mid_ch, 1, groups, rng)?;
-        let mut dec_up = Vec::with_capacity(stages.len() - 1);
-        for pair in stages.windows(2).rev() {
-            dec_up.push(VaeUpBlock::new(pair[1], pair[0], groups, config.upsample, rng)?);
-        }
+        let dec_up = stages
+            .windows(2)
+            .rev()
+            .map(|p| VaeUpBlock::new(p[1], p[0], groups, config.upsample, rng))
+            .collect::<Result<Vec<_>>>()?;
         let dec_norm = GroupNorm::new(groups.min(base_ch), base_ch)?;
-        let dec_out = Conv2d::try_new(Conv2dConfig::new(base_ch, 3, 3).padding(1), rng)?;
+        let dec_out = conv3(base_ch, 3, rng)?;
 
         Ok(Self {
             config,
@@ -289,11 +276,9 @@ impl WorldVae {
             h = up.forward_owned(h)?;
         }
         h = fused_ops::group_norm_film_act(&self.dec_norm, &h, None, None, NormAct::Gelu)?;
-        let mut rgb = self.dec_out.forward(&h)?;
+        let rgb = self.dec_out.forward(&h)?;
         drop(h);
-        rgb = rgb.tanh()?;
-        rgb = rgb.add_scalar(1.0)?;
-        Ok(rgb.mul_scalar(0.5)?)
+        Ok(rgb.tanh()?.add_scalar(1.0)?.mul_scalar(0.5)?)
     }
 }
 
