@@ -8,7 +8,7 @@ from unittest.mock import patch
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import load_coco_truths  # noqa: E402
+from _common import link_or_copy, load_coco_truths  # noqa: E402
 from _test_support import TempDirCase  # noqa: E402
 from yolo26_coco import opencv_version, square, write_predictions  # noqa: E402
 
@@ -51,6 +51,12 @@ class CocoTest(TempDirCase):
         self.assertEqual(load_coco_truths(annotations)[2][7], [(1, 1, 3, 3, 1)])
         _, ids, names = square(self.root, annotations, self.root / "square")
         self.assertEqual((ids, names), (["10", "2"], ["cat", "dog"]))
+
+    def test_missing_proxy_image_keeps_copy_error(self):
+        source = self.root / "missing.jpg"
+        with self.assertRaises(FileNotFoundError) as ctx:
+            link_or_copy(source, self.root / "images" / "val.jpg")
+        self.assertEqual(Path(ctx.exception.filename), source)
 
     def test_empty_predictions_are_valid_json(self):
         path = self.root / "empty.json"

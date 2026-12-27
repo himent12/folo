@@ -223,20 +223,25 @@ def link_or_copy(src: str | Path, dst: str | Path, *, copy_meta: bool = False, m
     if mode == "none":
         return
     dst_p = Path(dst)
-    if dst_p.exists() or dst_p.is_symlink():
+    if dst_p.exists() or (allow_symlink and dst_p.is_symlink()):
         return
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     copier = shutil.copy2 if copy_meta else shutil.copyfile
-    src_p = Path(src).resolve() if (mode != "auto" or allow_symlink) else Path(src)
+    src_p = Path(src).resolve() if (mode != "auto" or allow_symlink) else src
     if mode == "copy":
         copier(src_p, dst_p)
     elif mode == "hardlink":
         os.link(src_p, dst_p)
     elif mode == "symlink":
         os.symlink(src_p, dst_p)
+    elif mode == "auto" and not allow_symlink:
+        try:
+            os.link(src_p, dst_p)
+        except OSError:
+            # Proxy datasets expose the final copy error, including its errno and filename.
+            copier(src_p, dst_p)
     elif mode == "auto":
-        attempts = (os.link, os.symlink, copier) if allow_symlink else (os.link, copier)
-        for fn in attempts:
+        for fn in (os.link, os.symlink, copier):
             try:
                 fn(src_p, dst_p)
                 return
