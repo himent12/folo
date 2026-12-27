@@ -316,6 +316,23 @@ fn device_candidates_and_detections_match_cpu() {
 }
 
 #[test]
+fn repeated_detector_loads_submit_weights_without_a_forward() {
+    with_locked_gpu(|dev, ctx| {
+        let path = TestFile::new("f16-upload", "m.folo");
+        folo_model(3, "o2m", Some(0.0)).export(&path, FloatDType::F16).unwrap();
+        let file = ModelFile::open(&path).unwrap();
+        ctx.flush();
+        for dtype in [DType::F16, DType::F16, DType::F32] {
+            let before = ctx.work_stats().submissions;
+            let model = FoloModel::from_file_for_inference(&file, dev, dtype).unwrap();
+            assert_eq!(ctx.work_stats().submissions - before, 1);
+            drop(model);
+        }
+        ctx.sync().unwrap();
+    });
+}
+
+#[test]
 fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
     // CPU fallback + Precision parsing
     let p_cpu = Predictor::new_f16(folo_model(2, "o2m", Some(0.0)), PredictConfig::default()).unwrap();

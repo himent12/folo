@@ -15,6 +15,7 @@ use rayon::prelude::*;
 
 use crate::model::blocks::{Fuse, Init};
 use crate::model::head::LEVELS;
+use crate::model::init::LayerInit;
 
 use super::config::MAL_CLS_BIAS_PRIOR;
 use super::fdr::LoopedFdrHead;
@@ -63,6 +64,33 @@ impl LazyAlignHead {
         mal_bias_prior: bool,
         init_ctx: &mut Init,
     ) -> Result<Self> {
+        Self::build(
+            in_channels,
+            strides,
+            c_box,
+            c_cls,
+            num_classes,
+            reg_max,
+            o2o,
+            iou_head,
+            mal_bias_prior,
+            &mut init_ctx.layers(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build(
+        in_channels: [usize; 3],
+        strides: [u32; 3],
+        c_box: usize,
+        c_cls: usize,
+        num_classes: usize,
+        reg_max: usize,
+        o2o: bool,
+        iou_head: bool,
+        mal_bias_prior: bool,
+        init_ctx: &mut LayerInit,
+    ) -> Result<Self> {
         let levels = in_channels
             .iter()
             .zip(&strides)
@@ -93,9 +121,18 @@ impl LazyAlignHead {
     }
 
     /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` and optional classification-feature context.
-    pub fn with_fdr_cls_ctx(mut self, loops: usize, fdr_cls_ctx: bool, init_ctx: &mut Init) -> Result<Self> {
+    pub fn with_fdr_cls_ctx(self, loops: usize, fdr_cls_ctx: bool, init_ctx: &mut Init) -> Result<Self> {
+        self.build_fdr(loops, fdr_cls_ctx, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build_fdr(
+        mut self,
+        loops: usize,
+        fdr_cls_ctx: bool,
+        init_ctx: &mut LayerInit,
+    ) -> Result<Self> {
         if loops > 0 {
-            self.fdr = Some(LoopedFdrHead::new_with_cls_ctx(
+            self.fdr = Some(LoopedFdrHead::build(
                 self.c_box,
                 self.c_cls,
                 self.reg_max,

@@ -31,6 +31,7 @@ use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, ModuleList, Result};
 
 use crate::decode::Anchors;
 use crate::model::blocks::{Init, Sppf, impl_fuse, impl_module_children};
+use crate::model::init::LayerInit;
 use crate::model::{
     HeadMode, clone_active_int8, copy_named_tensors, finalize_eval_clone, impl_detector_common, quant,
     validate_set_int8,
@@ -222,10 +223,13 @@ impl FoloV2Model {
 
     /// Build a FOLO v2 model from `config`, drawing initial weights deterministically from `rng`.
     pub fn with_rng(config: FoloV2Config, rng: &mut Rng) -> Result<Self> {
+        let init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
+        Self::build(config, &mut LayerInit::Seeded(init))
+    }
+
+    fn build(config: FoloV2Config, i: &mut LayerInit) -> Result<Self> {
         config.validate()?;
         let s = ScalingV2::of(&config);
-        let mut init_ctx = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
-        let i = &mut init_ctx;
 
         let (c0, c1, c3, c4) = (s.ch(64), s.ch(128), s.ch(256), s.ch(512));
         let (c5, c6, c7, c8) = (s.ch(512), s.ch(512), s.ch(1024), s.ch(1024));
@@ -236,43 +240,43 @@ impl FoloV2Model {
         let stage2 = if config.is_legacy_spec() {
             Stage2V2::RepList(ModuleList::with_prefix(
                 "rep",
-                (0..s.stage2_m).map(|_| WsQARepConv3x3::new(c1, c1, i)).collect(),
+                (0..s.stage2_m).map(|_| WsQARepConv3x3::build(c1, c1, i)).collect(),
             ))
         } else {
-            Stage2V2::Folo(Box::new(FoloBlock::new(c1, c1, s.stage2_m, c1 / 2, i)))
+            Stage2V2::Folo(Box::new(FoloBlock::build(c1, c1, s.stage2_m, c1 / 2, i)))
         };
         let mut backbone = BackboneV2 {
-            stem: StemV2::new(config.in_channels, c0, config.spd_stem, i),
+            stem: StemV2::build(config.in_channels, c0, config.spd_stem, i),
             down2: i.conv(c0, c1, 3, 2),
             stage2,
             down3: i.conv(c1, c3, 3, 2),
-            stage3: FoloBlock::new(c3, c4, s.bb_m, c3 / 2, i),
+            stage3: FoloBlock::build(c3, c4, s.bb_m, c3 / 2, i),
             down4: i.conv(c4, c5, 3, 2),
-            stage4: FoloBlock::new(c5, c6, s.bb_m, c6 / 2, i),
+            stage4: FoloBlock::build(c5, c6, s.bb_m, c6 / 2, i),
             area_attn: None,
             down5: i.conv(c6, c7, 3, 2),
-            stage5: FoloBlock::new(c7, c8, s.stage5_m, c8 / 2, i),
-            sppf: Sppf::new(c8, c9, 5, i),
-            hyper: HyperContext::new_with_pe(c9, s.hyper_edges, config.spatial_pe, i),
+            stage5: FoloBlock::build(c7, c8, s.stage5_m, c8 / 2, i),
+            sppf: Sppf::build(c8, c9, 5, i),
+            hyper: HyperContext::build(c9, s.hyper_edges, config.spatial_pe, i),
             aifi: ModuleList::with_prefix("aifi", Vec::new()),
         };
 
-        let pad_p3 = config.fullpad.then(|| FullPadGate::new(c_g, c16, i)).transpose()?;
-        let pad_p4 = config.fullpad.then(|| FullPadGate::new(c_g, c19, i)).transpose()?;
+        let pad_p3 = config.fullpad.then(|| FullPadGate::build(c_g, c16, i)).transpose()?;
+        let pad_p4 = config.fullpad.then(|| FullPadGate::build(c_g, c19, i)).transpose()?;
         let mut neck = NeckV2 {
-            td4: FoloBlock::new(c9 + c6, c13, s.neck_m, c13 / 2, i),
+            td4: FoloBlock::build(c9 + c6, c13, s.neck_m, c13 / 2, i),
             p2_proj: i.conv(4 * c1, c_p2, 1, 1),
-            out3: FoloBlock::new(c13 + c4 + c_p2, c16, s.out3_m, c16 / 2, i),
+            out3: FoloBlock::build(c13 + c4 + c_p2, c16, s.out3_m, c16 / 2, i),
             down3: i.conv(c16, c16, 3, 2),
-            out4: FoloBlock::new(c16 + c13, c19, s.neck_m, c19 / 2, i),
+            out4: FoloBlock::build(c16 + c13, c19, s.neck_m, c19 / 2, i),
             down4: i.conv(c19, c19, 3, 2),
-            out5: FoloBlock::new(c19 + c9, c22, s.out5_m, c22 / 2, i),
+            out5: FoloBlock::build(c19 + c9, c22, s.out5_m, c22 / 2, i),
             pad_p3,
             pad_p4,
             mhc_mix: None,
         };
 
-        let head = LazyAlignHead::new(
+        let head = LazyAlignHead::build(
             [c16, c19, c22],
             config.strides,
             s.c_box,
@@ -290,18 +294,18 @@ impl FoloV2Model {
         neck.mhc_mix = config
             .mhc_neck
             .then(|| {
-                BirkhoffNeckMix::new([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
+                BirkhoffNeckMix::build([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
             })
             .transpose()?;
-        let head = head.with_fdr_cls_ctx(config.fdr_loops, config.fdr_cls_ctx, i)?;
+        let head = head.build_fdr(config.fdr_loops, config.fdr_cls_ctx, i)?;
         backbone.area_attn = config
             .area_attn
-            .then(|| AreaAttentionBlock::new(c6, default_area_heads(c6), DEFAULT_AREA_ATTN_AREAS, i))
+            .then(|| AreaAttentionBlock::build(c6, default_area_heads(c6), DEFAULT_AREA_ATTN_AREAS, i))
             .transpose()?;
         if config.aifi_layers > 0 {
             let aifi_heads = default_aifi_heads(c9);
             let blocks = (0..config.aifi_layers)
-                .map(|_| AifiBlock::new(c9, aifi_heads, i))
+                .map(|_| AifiBlock::build(c9, aifi_heads, i))
                 .collect::<Result<Vec<_>>>()?;
             backbone.aifi = ModuleList::with_prefix("aifi", blocks);
         }

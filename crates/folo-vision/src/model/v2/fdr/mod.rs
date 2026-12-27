@@ -25,6 +25,7 @@ use folo_core::{DType, Device, Tensor, TensorId, UnaryOp, is_grad_enabled, no_gr
 use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, ModuleList, Result, TensorKind, init};
 
 use crate::model::blocks::Init;
+use crate::model::init::LayerInit;
 use summary::{fdr_summary_canonical, fdr_summary_ref};
 
 pub use summary::fdr_summary;
@@ -82,8 +83,8 @@ fn normalized_bins(reg_max: usize) -> Result<Tensor> {
     Ok(Tensor::from_vec(data, [1, 1, reg_max, 1, 1])?)
 }
 
-fn zero_conv1x1(c_in: usize, c_out: usize, bias: bool, rng: &mut folo_core::rng::Rng) -> Result<Conv2d> {
-    let conv = Conv2d::new(Conv2dConfig::new(c_in, c_out, 1).bias(bias), rng);
+fn zero_conv1x1(c_in: usize, c_out: usize, bias: bool, init_ctx: &mut LayerInit) -> Result<Conv2d> {
+    let conv = init_ctx.conv2d(Conv2dConfig::new(c_in, c_out, 1).bias(bias));
     init::constant_(&conv.weight, 0.0)?;
     if let Some(b) = &conv.bias {
         init::constant_(b, 0.0)?;
@@ -172,6 +173,20 @@ impl LoopedFdrHead {
         fdr_cls_ctx: bool,
         init_ctx: &mut Init,
     ) -> Result<Self> {
+        Self::build(c_box, c_cls, reg_max, num_classes, loops, iou_head, fdr_cls_ctx, &mut init_ctx.layers())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build(
+        c_box: usize,
+        c_cls: usize,
+        reg_max: usize,
+        num_classes: usize,
+        loops: usize,
+        iou_head: bool,
+        fdr_cls_ctx: bool,
+        init_ctx: &mut LayerInit,
+    ) -> Result<Self> {
         if loops == 0 {
             return Err(Error::Invalid("LoopedFdrHead::new: loops must be >= 1".into()));
         }
@@ -181,14 +196,14 @@ impl LoopedFdrHead {
         if fdr_cls_ctx && c_cls == 0 {
             return Err(Error::Invalid("LoopedFdrHead::new_with_cls_ctx: c_cls must be > 0".into()));
         }
-        let in_proj = Conv2d::new(Conv2dConfig::new(c_box + 8, c_box, 1), init_ctx.rng);
-        let dw_conv = Conv2d::new(Conv2dConfig::new(c_box, c_box, 3).groups(c_box), init_ctx.rng);
+        let in_proj = init_ctx.conv2d(Conv2dConfig::new(c_box + 8, c_box, 1));
+        let dw_conv = init_ctx.conv2d(Conv2dConfig::new(c_box, c_box, 3).groups(c_box));
         let steps = ModuleList::with_prefix("step", (0..loops).map(|_| FdrStepFilm::new(c_box)).collect());
-        let box_delta = zero_conv1x1(c_box, 4 * reg_max, true, init_ctx.rng)?;
-        let cls_delta = zero_conv1x1(c_box, num_classes, true, init_ctx.rng)?;
-        let iou_delta = iou_head.then(|| zero_conv1x1(c_box, 1, true, init_ctx.rng)).transpose()?;
+        let box_delta = zero_conv1x1(c_box, 4 * reg_max, true, init_ctx)?;
+        let cls_delta = zero_conv1x1(c_box, num_classes, true, init_ctx)?;
+        let iou_delta = iou_head.then(|| zero_conv1x1(c_box, 1, true, init_ctx)).transpose()?;
         // Allocate optional `cls_proj` after base FDR weights so enabling `fdr_cls_ctx` leaves base RNG identical.
-        let cls_proj = fdr_cls_ctx.then(|| zero_conv1x1(c_cls, c_box, false, init_ctx.rng)).transpose()?;
+        let cls_proj = fdr_cls_ctx.then(|| zero_conv1x1(c_cls, c_box, false, init_ctx)).transpose()?;
         let bins_cache = RwLock::new(normalized_bins(reg_max)?);
         let dw_folded_cache = RwLock::new(vec![None; loops]);
         Ok(Self {

@@ -8,12 +8,11 @@ use std::cell::RefCell;
 
 use folo_core::Tensor;
 use folo_core::cpu::q8::Grid;
-use folo_core::rng::Rng;
-use folo_nn::{
-    Activation, BN_EPS, BN_MOMENTUM, Conv2dConfig, ConvBnAct, Error, Forward, Module, ModuleList, Result,
-};
+use folo_nn::{Activation, ConvBnAct, Error, Forward, Module, ModuleList, Result};
 use rayon::prelude::*;
 
+pub use super::init::Init;
+use super::init::LayerInit;
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32};
 
 thread_local! {
@@ -25,42 +24,6 @@ thread_local! {
 
 /// Cap retained TLS attention scratch vectors (4 MiB per thread) so oversized test shapes do not linger.
 const MAX_ATTN_TLS_ELEMS: usize = 1 << 20;
-
-/// Construction context: the model's RNG stream and the BatchNorm options of its config.
-pub struct Init<'a> {
-    /// The seeded stream every conv weight draws from, in canonical order.
-    pub rng: &'a mut Rng,
-    /// BatchNorm ε (`folo.config.bn_eps`).
-    pub bn_eps: f64,
-    /// BatchNorm momentum (`folo.config.bn_momentum`).
-    pub bn_momentum: f64,
-}
-
-impl<'a> Init<'a> {
-    /// docs/MODEL.md's BatchNorm defaults (`eps = 1e-3`, `momentum = 0.03`).
-    pub fn new(rng: &'a mut Rng) -> Self {
-        Init { rng, bn_eps: BN_EPS, bn_momentum: BN_MOMENTUM }
-    }
-
-    /// `Conv(c1→c2, k, s, g, act)` (MODEL.md §2.1).
-    pub fn conv_with(
-        &mut self,
-        c1: usize,
-        c2: usize,
-        k: usize,
-        s: usize,
-        g: usize,
-        act: Activation,
-    ) -> ConvBnAct {
-        let cfg = Conv2dConfig::new(c1, c2, k).stride(s).groups(g);
-        ConvBnAct::with_config(cfg, act, self.bn_eps, self.bn_momentum, self.rng)
-    }
-
-    /// `Conv(c1→c2, k, s)` with SiLU.
-    pub fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct {
-        self.conv_with(c1, c2, k, s, 1, Activation::Silu)
-    }
-}
 
 /// Fold every BatchNorm of a block into its conv, in place (docs/MODEL.md §9.1).
 pub trait Fuse {
@@ -147,6 +110,10 @@ pub struct Bottleneck {
 impl Bottleneck {
     /// `Bottleneck(c1→c2, k=(3,3), e)` with the shortcut on (it applies only when `c1 == c2`).
     pub fn new(c1: usize, c2: usize, e: f64, init: &mut Init) -> Self {
+        Self::build(c1, c2, e, &mut init.layers())
+    }
+
+    fn build(c1: usize, c2: usize, e: f64, init: &mut LayerInit) -> Self {
         let h = hidden(c2, e);
         let cv1 = init.conv(c1, h, 3, 1);
         let cv2 = init.conv(h, c2, 3, 1);
@@ -179,11 +146,15 @@ pub struct C3k {
 impl C3k {
     /// `C3k(c1→c2, n, e)`.
     pub fn new(c1: usize, c2: usize, n: usize, e: f64, init: &mut Init) -> Self {
+        Self::build(c1, c2, n, e, &mut init.layers())
+    }
+
+    fn build(c1: usize, c2: usize, n: usize, e: f64, init: &mut LayerInit) -> Self {
         let h = hidden(c2, e);
         let cv1 = init.conv(c1, h, 1, 1);
         let cv2 = init.conv(c1, h, 1, 1);
         let cv3 = init.conv(2 * h, c2, 1, 1);
-        let blocks = (0..n).map(|_| Bottleneck::new(h, h, 1.0, init)).collect();
+        let blocks = (0..n).map(|_| Bottleneck::build(h, h, 1.0, init)).collect();
         C3k { cv1, cv2, cv3, blocks: ModuleList::with_prefix("block", blocks) }
     }
 }
@@ -280,15 +251,19 @@ pub(super) fn project_neck(
 impl C3k2 {
     /// `C3k2(c1→c2, n, c3k, e)`.
     pub fn new(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, init: &mut Init) -> Self {
+        Self::build(c1, c2, n, c3k, e, &mut init.layers())
+    }
+
+    pub(super) fn build(c1: usize, c2: usize, n: usize, c3k: bool, e: f64, init: &mut LayerInit) -> Self {
         let c = hidden(c2, e);
         let cv1 = init.conv(c1, 2 * c, 1, 1);
         let cv2 = init.conv((2 + n) * c, c2, 1, 1);
         let blocks = (0..n)
             .map(|_| {
                 if c3k {
-                    C3k2Block::C3k(C3k::new(c, c, 2, 0.5, init))
+                    C3k2Block::C3k(C3k::build(c, c, 2, 0.5, init))
                 } else {
-                    C3k2Block::Bottleneck(Bottleneck::new(c, c, 0.5, init))
+                    C3k2Block::Bottleneck(Bottleneck::build(c, c, 0.5, init))
                 }
             })
             .collect();
@@ -347,6 +322,10 @@ pub struct Sppf {
 impl Sppf {
     /// `SPPF(c1→c2, k)`.
     pub fn new(c1: usize, c2: usize, k: usize, init: &mut Init) -> Self {
+        Self::build(c1, c2, k, &mut init.layers())
+    }
+
+    pub(super) fn build(c1: usize, c2: usize, k: usize, init: &mut LayerInit) -> Self {
         let h = c1 / 2;
         Sppf { cv1: init.conv(c1, h, 1, 1), cv2: init.conv(4 * h, c2, 1, 1), k }
     }
@@ -550,6 +529,10 @@ pub struct Attention {
 impl Attention {
     /// `Attention(C, heads)`. `C` must be divisible by `heads`.
     pub fn new(c: usize, heads: usize, init: &mut Init) -> Result<Self> {
+        Self::build(c, heads, &mut init.layers())
+    }
+
+    fn build(c: usize, heads: usize, init: &mut LayerInit) -> Result<Self> {
         if heads == 0 || !c.is_multiple_of(heads) || c / heads < 2 {
             return Err(Error::Invalid(format!(
                 "Attention: {c} channels cannot be split into {heads} heads"
@@ -852,7 +835,11 @@ pub struct PsaBlock {
 impl PsaBlock {
     /// `PSABlock(c)`.
     pub fn new(c: usize, init: &mut Init) -> Result<Self> {
-        let attn = Attention::new(c, (c / 64).max(1), init)?;
+        Self::build(c, &mut init.layers())
+    }
+
+    fn build(c: usize, init: &mut LayerInit) -> Result<Self> {
+        let attn = Attention::build(c, (c / 64).max(1), init)?;
         let ffn1 = init.conv(c, 2 * c, 1, 1);
         let ffn2 = init.conv_with(2 * c, c, 1, 1, 1, Activation::Identity);
         Ok(PsaBlock { attn, ffn1, ffn2 })
@@ -911,10 +898,14 @@ pub struct C2Psa {
 impl C2Psa {
     /// `C2PSA(c1→c1, n)`.
     pub fn new(c1: usize, n: usize, init: &mut Init) -> Result<Self> {
+        Self::build(c1, n, &mut init.layers())
+    }
+
+    pub(super) fn build(c1: usize, n: usize, init: &mut LayerInit) -> Result<Self> {
         let c = c1 / 2;
         let cv1 = init.conv(c1, 2 * c, 1, 1);
         let cv2 = init.conv(2 * c, c1, 1, 1);
-        let blocks = (0..n).map(|_| PsaBlock::new(c, init)).collect::<Result<Vec<_>>>()?;
+        let blocks = (0..n).map(|_| PsaBlock::build(c, init)).collect::<Result<Vec<_>>>()?;
         Ok(C2Psa { cv1, cv2, blocks: ModuleList::with_prefix("block", blocks), c })
     }
 

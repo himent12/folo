@@ -219,3 +219,110 @@ pub(crate) fn check_v2_int8_fake_quant_parity(
 pub(crate) fn nn_err<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
     r.map_err(|e| folo_core::Error::Autograd(e.to_string()))
 }
+
+fn assert_same_state(actual: &dyn Module, expected: &dyn Module) {
+    let (actual, expected) = (actual.named_tensors(), expected.named_tensors());
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(&expected) {
+        assert_eq!((&a.name, a.kind), (&b.name, b.kind));
+        let (x, y) = (&a.tensor, &b.tensor);
+        assert_eq!(
+            (x.dims(), x.dtype(), x.requires_grad()),
+            (y.dims(), y.dtype(), y.requires_grad()),
+            "{}",
+            a.name
+        );
+        assert!(
+            x.to_cpu_storage().unwrap().as_bytes() == y.to_cpu_storage().unwrap().as_bytes(),
+            "{}",
+            a.name
+        );
+    }
+}
+
+fn check_strict_inference_load(config: ModelConfig) {
+    use folo_core::Device;
+    use folo_nn::io::{LoadOptions, ModelFile, Purpose, Source, safetensors, write_weights};
+    use folo_vision::Detector;
+
+    let _guard = no_grad();
+    let mut source = Detector::from_model_config(&config, &mut CoreRng::seed(392)).unwrap();
+    randomize_bn_params(&source, 393, (0.8, 1.2), (-0.1, 0.1));
+    let x = rand_img_tensor(1, 64, 96, 394);
+
+    for fused in [false, true] {
+        let mut reference = Detector::new(&config).unwrap();
+        let mut bytes = Vec::new();
+        if fused {
+            source.fuse().unwrap();
+            source.to_dtype(DType::F16).unwrap();
+            write_weights(&mut bytes, &source.metadata().unwrap(), &source).unwrap();
+            reference.fuse().unwrap();
+        } else {
+            // Distinct live and EMA weights make namespace selection observable.
+            let mut tensors: Vec<_> =
+                reference.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+            tensors.extend(source.named_tensors().into_iter().map(|t| (format!("ema.{}", t.name), t.tensor)));
+            safetensors::write(&mut bytes, Some(&source.metadata().unwrap().to_map()), &tensors).unwrap();
+        }
+        let file = ModelFile::from_bytes(bytes).unwrap();
+        reference.eval();
+        let opts = LoadOptions::strict(Purpose::Inference);
+        let expected = match &reference {
+            Detector::V1(m) => m.load(&file, opts),
+            Detector::V2(m) => m.load(&file, opts),
+        }
+        .unwrap();
+        let (loaded, report) = Detector::from_file(&file, Purpose::Inference).unwrap();
+        assert_eq!(report, expected);
+        assert_eq!(report.source, if fused { Source::Model } else { Source::Ema });
+        assert!(!loaded.is_training() && loaded.is_fused() == fused);
+        assert_same_state(&loaded, &reference);
+        let (a, b) = (loaded.forward(&x).unwrap(), reference.forward(&x).unwrap());
+        assert_bits_eq(&a.head.box_raw, &b.head.box_raw, "box");
+        assert_bits_eq(&a.head.cls_raw, &b.head.cls_raw, "class");
+        if let Some(iou) = b.iou_raw {
+            assert_bits_eq(&a.iou_raw.unwrap(), &iou, "IoU");
+        }
+        if fused {
+            let half = Detector::from_file_for_inference(&file, Device::Cpu, DType::F16).unwrap();
+            assert_same_state(&half, &source);
+        }
+    }
+}
+
+#[test]
+fn folo_strict_inference_matches_seeded_load() {
+    let mut cfg = v1_head_cfg("n", 3, "o2o");
+    cfg.compact_box = true;
+    check_strict_inference_load(cfg);
+}
+
+#[test]
+fn folo2_strict_inference_matches_seeded_load() {
+    let cfg = v2_cfg("n", 3)
+        .with_head(HeadMode::O2o)
+        .with_iou_head(true)
+        .with_mhc_neck(true)
+        .with_fdr_loops(1)
+        .with_fdr_cls_ctx(true)
+        .with_spatial_pe(true)
+        .with_area_attn(true)
+        .with_aifi_layers(1);
+    check_strict_inference_load(cfg.to_model_config().unwrap());
+}
+
+#[test]
+fn strict_inference_rejects_an_unfilled_fused_weight() {
+    use folo_nn::io::{ModelFile, Purpose, safetensors};
+
+    let mut model = v1_model("n", 3);
+    model.fuse().unwrap();
+    let mut tensors = model.state();
+    let (missing, _) = tensors.pop().unwrap();
+    let mut bytes = Vec::new();
+    safetensors::write(&mut bytes, Some(&model.metadata().unwrap().to_map()), &tensors).unwrap();
+    let file = ModelFile::from_bytes(bytes).unwrap();
+    assert!(matches!(FoloModel::from_file(&file, Purpose::Inference),
+        Err(folo_nn::Error::Load(msg)) if msg.contains(&missing)));
+}

@@ -13,6 +13,7 @@ use folo_nn::{Activation, ConvBnAct, Error, Forward, Module, Result, TensorKind}
 
 use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Init, impl_fuse};
+use crate::model::init::LayerInit;
 
 /// Default number of spatial strips for P4 Area Self-Attention (`40×40 → 4 × 400` tokens at 640 px).
 pub const DEFAULT_AREA_ATTN_AREAS: usize = 4;
@@ -75,6 +76,15 @@ pub struct AreaAttentionBlock {
 impl AreaAttentionBlock {
     /// Build `AreaAttentionBlock(channels, heads, areas)` with zero-initialized `gamma1`/`gamma2`.
     pub fn new(channels: usize, heads: usize, areas: usize, init_ctx: &mut Init) -> Result<Self> {
+        Self::build(channels, heads, areas, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build(
+        channels: usize,
+        heads: usize,
+        areas: usize,
+        init_ctx: &mut LayerInit,
+    ) -> Result<Self> {
         if channels == 0 || heads == 0 || !channels.is_multiple_of(heads) {
             return Err(Error::Invalid(format!(
                 "AreaAttentionBlock: channels ({channels}) must be positive and divisible by heads ({heads})"

@@ -12,11 +12,12 @@
 use std::sync::RwLock;
 
 use folo_core::{DType, Device, Tensor, TensorId, is_grad_enabled, no_grad};
-use folo_nn::{Error, Forward, Linear, Module, Result, TensorKind, init};
+use folo_nn::{Error, Forward, Linear, Module, Result, TensorKind};
 use rayon::prelude::*;
 
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32};
 use crate::model::blocks::Init;
+use crate::model::init::LayerInit;
 use crate::model::v2::blocks::FullPadGate;
 
 const IN_NAMES: [&str; 3] = ["in_p3", "in_p4", "in_p5"];
@@ -110,27 +111,26 @@ impl BirkhoffNeckMix {
 
     /// Build a step-0-identity `BirkhoffNeckMix` for `[c_p3, c_p4, c_p5]` with shared descriptor width `d_ctx`.
     pub fn new(channels: [usize; 3], d_ctx: usize, init_ctx: &mut Init) -> Result<Self> {
+        Self::build(channels, d_ctx, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build(channels: [usize; 3], d_ctx: usize, init_ctx: &mut LayerInit) -> Result<Self> {
         if d_ctx == 0 || channels.contains(&0) {
             return Err(Error::Invalid(format!(
                 "BirkhoffNeckMix::new: channels {channels:?} and d_ctx {d_ctx} must be positive"
             )));
         }
-        let proj_in = std::array::from_fn(|l| Linear::new(channels[l], d_ctx, true, init_ctx.rng));
+        let proj_in = channels.map(|c| init_ctx.linear(c, d_ctx));
         let mut init_logits = [0.0f32; 9];
         for i in [0, 4, 8] {
             init_logits[i] = BIRKHOFF_DIAG_INIT;
         }
         let mix_logits = Tensor::from_slice(&init_logits, [9])?.requires_grad_();
-        let mut proj_out = Vec::with_capacity(3);
-        for c_out in channels {
-            let lin = Linear::new(d_ctx, c_out, true, init_ctx.rng);
-            init::constant_(&lin.weight, 0.0)?;
-            if let Some(b) = &lin.bias {
-                init::constant_(b, 0.0)?;
-            }
-            proj_out.push(lin);
-        }
-        let proj_out: [Linear; 3] = proj_out.try_into().ok().expect("3 levels");
+        let proj_out = [
+            init_ctx.zero_linear(d_ctx, channels[0])?,
+            init_ctx.zero_linear(d_ctx, channels[1])?,
+            init_ctx.zero_linear(d_ctx, channels[2])?,
+        ];
         Ok(Self { proj_in, mix_logits, proj_out, channels, d_ctx, h_cache: RwLock::new(None) })
     }
 

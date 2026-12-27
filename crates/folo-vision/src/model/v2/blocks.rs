@@ -22,6 +22,7 @@ use folo_nn::{
 
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32, with_stack_or_heap};
 use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use crate::model::init::LayerInit;
 use crate::model::v2::mhc::{scale_f32_plane, scale_feature_with_f32_gate};
 
 thread_local! {
@@ -59,6 +60,10 @@ pub struct StemV2 {
 impl StemV2 {
     /// Build a v2 stem (`SPD + 1×1` when `spd`, else standard `3×3 s=2`).
     pub fn new(c_in: usize, c_out: usize, spd: bool, init: &mut Init) -> Self {
+        Self::build(c_in, c_out, spd, &mut init.layers())
+    }
+
+    pub(super) fn build(c_in: usize, c_out: usize, spd: bool, init: &mut LayerInit) -> Self {
         let conv = if spd { init.conv(4 * c_in, c_out, 1, 1) } else { init.conv(c_in, c_out, 3, 2) };
         StemV2 { conv, spd }
     }
@@ -160,14 +165,17 @@ impl WsQARepConv3x3 {
     /// Each of the four conv branches is Kaiming-uniform initialised with variance scaled by `1/4`
     /// (`bound = 0.5 / sqrt(fan_in_branch)`) so the summed `W_eff` starts at unit variance alongside `γ_id = 1`.
     pub fn new(c_in: usize, c_out: usize, init_ctx: &mut Init) -> Self {
-        Self::with_act(c_in, c_out, Activation::Silu, init_ctx)
+        Self::build(c_in, c_out, &mut init_ctx.layers())
     }
 
     /// Construct a `WS-QARepConv3x3(c_in → c_out)` with an explicit activation.
     pub fn with_act(c_in: usize, c_out: usize, act: Activation, init_ctx: &mut Init) -> Self {
+        Self { act, ..Self::new(c_in, c_out, init_ctx) }
+    }
+
+    pub(super) fn build(c_in: usize, c_out: usize, init_ctx: &mut LayerInit) -> Self {
         let mut mk_w = |kh: usize, kw: usize, fan: usize| {
-            init::uniform([c_out, c_in, kh, kw], 0.5 * init::default_conv_bound(fan), init_ctx.rng)
-                .requires_grad_()
+            init_ctx.uniform([c_out, c_in, kh, kw], 0.5 * init::default_conv_bound(fan)).requires_grad_()
         };
         let w3x3 = mk_w(3, 3, c_in * 9);
         let w1x3 = mk_w(1, 3, c_in * 3);
@@ -178,12 +186,12 @@ impl WsQARepConv3x3 {
         } else {
             (None, None)
         };
-        let bn = BatchNorm2d::with_options(c_out, init_ctx.bn_eps, init_ctx.bn_momentum);
+        let bn = init_ctx.batch_norm(c_out);
         WsQARepConv3x3 {
             branches: Some(QARepBranches { w3x3, w1x3, w3x1, w1x1, gamma_id, eye_cache }),
             bn: Some(bn),
             fused: None,
-            act,
+            act: Activation::Silu,
             in_channels: c_in,
             out_channels: c_out,
         }
@@ -324,10 +332,14 @@ pub struct FoloBlock {
 impl FoloBlock {
     /// Build `FoloBlock(c1 → c2, m, c_mid)`.
     pub fn new(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut Init) -> Self {
+        Self::build(c1, c2, m, c_mid, &mut init.layers())
+    }
+
+    pub(super) fn build(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut LayerInit) -> Self {
         assert!(m >= 1, "FoloBlock requires m >= 1");
         let taps = if m <= 2 { 1 } else { 2 };
         let cv1 = init.conv(c1, 2 * c_mid, 1, 1);
-        let reps = (0..m).map(|_| WsQARepConv3x3::new(c_mid, c_mid, init)).collect();
+        let reps = (0..m).map(|_| WsQARepConv3x3::build(c_mid, c_mid, init)).collect();
         let cv2 = init.conv((2 + taps) * c_mid, c2, 1, 1);
         FoloBlock { cv1, reps: ModuleList::with_prefix("rep", reps), cv2, c_mid }
     }
@@ -405,11 +417,15 @@ impl HyperContext {
 
     /// Build `HyperContext(c5, m_edges)`, adding `DWConv5×5` PE on `V` when `spatial_pe == true`.
     pub fn new_with_pe(c5: usize, m_edges: usize, spatial_pe: bool, init_ctx: &mut Init) -> Self {
+        Self::build(c5, m_edges, spatial_pe, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build(c5: usize, m_edges: usize, spatial_pe: bool, init_ctx: &mut LayerInit) -> Self {
         let c_g = c5 / 2;
         HyperContext {
             av_proj: init_ctx.conv_with(c5, m_edges + c_g, 1, 1, 1, Activation::Identity),
-            ffn1: Linear::new(c_g, c_g, true, init_ctx.rng),
-            ffn2: Linear::new(c_g, c_g, true, init_ctx.rng),
+            ffn1: init_ctx.linear(c_g, c_g),
+            ffn2: init_ctx.linear(c_g, c_g),
             out_proj: init_ctx.conv_with(c_g, c5, 1, 1, 1, Activation::Identity),
             pe: spatial_pe.then(|| init_ctx.conv_with(c_g, c_g, 5, 1, c_g, Activation::Identity)),
             m_edges,
@@ -730,12 +746,11 @@ pub struct FullPadGate {
 impl FullPadGate {
     /// Build a zero-initialised `FullPadGate(c_g → c_tgt)`.
     pub fn new(c_g: usize, c_tgt: usize, init_ctx: &mut Init) -> Result<Self> {
-        let proj = Linear::new(c_g, c_tgt, true, init_ctx.rng);
-        init::constant_(&proj.weight, 0.0)?;
-        if let Some(b) = &proj.bias {
-            init::constant_(b, 0.0)?;
-        }
-        Ok(FullPadGate { proj, c_tgt })
+        Self::build(c_g, c_tgt, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build(c_g: usize, c_tgt: usize, init_ctx: &mut LayerInit) -> Result<Self> {
+        Ok(FullPadGate { proj: init_ctx.zero_linear(c_g, c_tgt)?, c_tgt })
     }
 
     /// Compute `out[bi * c + ch] = 1.0 + tanh(proj(g_scene)[bi, ch])` directly on CPU `F32` slices with

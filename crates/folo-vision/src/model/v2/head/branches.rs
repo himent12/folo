@@ -8,6 +8,7 @@ use folo_core::{Conv2dParams, DType, Tensor, is_grad_enabled, with_no_grad};
 use folo_nn::{Activation, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Module, Result, TensorKind};
 
 use crate::model::blocks::{Init, impl_fuse, impl_module_children};
+use crate::model::init::LayerInit;
 
 use super::super::blocks::WsQARepConv3x3;
 
@@ -99,10 +100,14 @@ pub struct BoxBranchV2 {
 impl BoxBranchV2 {
     /// Build a v2 box branch for level input width `c_in`.
     pub fn new(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut Init) -> Self {
-        let conv0 = WsQARepConv3x3::new(c_in, c_box, init_ctx);
-        let conv1 = WsQARepConv3x3::new(c_box, c_box, init_ctx);
-        let out = Conv2d::new(Conv2dConfig::new(c_box, 4 * reg_max, 1), init_ctx.rng);
-        let iou_out = iou_head.then(|| Conv2d::new(Conv2dConfig::new(c_box, 1, 1), init_ctx.rng));
+        Self::build(c_in, c_box, reg_max, iou_head, &mut init_ctx.layers())
+    }
+
+    fn build(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut LayerInit) -> Self {
+        let conv0 = WsQARepConv3x3::build(c_in, c_box, init_ctx);
+        let conv1 = WsQARepConv3x3::build(c_box, c_box, init_ctx);
+        let out = init_ctx.conv2d(Conv2dConfig::new(c_box, 4 * reg_max, 1));
+        let iou_out = iou_head.then(|| init_ctx.conv2d(Conv2dConfig::new(c_box, 1, 1)));
         BoxBranchV2 { conv0, conv1, out, iou_out }
     }
 
@@ -186,9 +191,13 @@ pub struct ClsBranchV2 {
 impl ClsBranchV2 {
     /// Build a DW-free v2 classification branch for level input width `c_in`.
     pub fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self {
+        Self::build(c_in, c_cls, num_classes, &mut init_ctx.layers())
+    }
+
+    fn build(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
         let align = (c_in != c_cls).then(|| init_ctx.conv(c_in, c_cls, 1, 1));
-        let conv0 = WsQARepConv3x3::new(c_cls, c_cls, init_ctx);
-        let out = Conv2d::new(Conv2dConfig::new(c_cls, num_classes, 1), init_ctx.rng);
+        let conv0 = WsQARepConv3x3::build(c_cls, c_cls, init_ctx);
+        let out = init_ctx.conv2d(Conv2dConfig::new(c_cls, num_classes, 1));
         ClsBranchV2 { align, conv0, out }
     }
 
@@ -261,7 +270,11 @@ pub struct PeakSuppress {
 impl PeakSuppress {
     /// Build a `PeakSuppress` gate for `c_cls` feature channels and `num_classes` classes.
     pub fn new(c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self {
-        let gate = Conv2d::new(Conv2dConfig::new(c_cls, 1, 1), init_ctx.rng);
+        Self::build(c_cls, num_classes, &mut init_ctx.layers())
+    }
+
+    fn build(c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
+        let gate = init_ctx.conv2d(Conv2dConfig::new(c_cls, 1, 1));
         let alpha_raw = Tensor::full([num_classes], PEAK_SUPPRESS_ALPHA_INIT).requires_grad_();
         PeakSuppress { gate, alpha_raw, num_classes }
     }
@@ -299,10 +312,10 @@ pub struct O2oClsLevel {
 }
 
 impl O2oClsLevel {
-    pub(super) fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self {
+    pub(super) fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
         O2oClsLevel {
-            cls_branch: ClsBranchV2::new(c_in, c_cls, num_classes, init_ctx),
-            suppress: PeakSuppress::new(c_cls, num_classes, init_ctx),
+            cls_branch: ClsBranchV2::build(c_in, c_cls, num_classes, init_ctx),
+            suppress: PeakSuppress::build(c_cls, num_classes, init_ctx),
         }
     }
 
@@ -342,11 +355,11 @@ impl HeadLevelV2 {
         nc: usize,
         reg_max: usize,
         iou_head: bool,
-        init_ctx: &mut Init,
+        init_ctx: &mut LayerInit,
     ) -> Self {
         HeadLevelV2 {
-            box_branch: BoxBranchV2::new(c_in, c_box, reg_max, iou_head, init_ctx),
-            cls_branch: ClsBranchV2::new(c_in, c_cls, nc, init_ctx),
+            box_branch: BoxBranchV2::build(c_in, c_box, reg_max, iou_head, init_ctx),
+            cls_branch: ClsBranchV2::build(c_in, c_cls, nc, init_ctx),
             stride,
         }
     }
