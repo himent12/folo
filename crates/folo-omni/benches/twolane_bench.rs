@@ -19,9 +19,9 @@ use folo_world::sampler::trajectory_midpoint;
 use folo_world::{OdeSolver, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig};
 
 use folo_omni::{
-    FoloOmniModel, GaussianBox, KalmanBoxFusionConfig, OmniModelConfig, OmniPlanner, OmniPlannerConfig,
-    OmniRolloutEngine, OmniScale, TemporalFusionSource, fuse_temporal_gaussian_boxes, sample_next_frame_omni,
-    set_fused_omni_ops_enabled,
+    FoloOmniModel, GaussianBox, KalmanBoxFusionConfig, OmniModelConfig, OmniPerceptionContext, OmniPlanner,
+    OmniPlannerConfig, OmniRolloutEngine, OmniSampleOutput, OmniScale, TemporalFusionSource,
+    fuse_temporal_gaussian_boxes, sample_next_frame_omni, set_fused_omni_ops_enabled,
 };
 
 fn sync_gpu(dev: Device) {
@@ -98,10 +98,91 @@ fn median_ms(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
+const RESOLUTIONS: [(&str, [usize; 2]); 3] =
+    [("64x64", [64, 64]), ("192x192", [192, 192]), ("320x96", [320, 96])];
+
+fn rollout_frames([w, h]: [usize; 2]) -> [Image; 3] {
+    [3, 7, 13].map(|phase| make_image(w as u32, h as u32, phase))
+}
+
+struct RolloutInputs {
+    action: Tensor,
+    memory: Tensor,
+    noise: Tensor,
+    context: Tensor,
+}
+
+impl RolloutInputs {
+    fn new([w, h]: [usize; 2], dev: Device, dt: DType, seed: u64) -> Self {
+        let mut rng = Rng::seed(seed);
+        let upload = |t: Tensor| t.to_dtype(dt).unwrap().to_device(dev).unwrap();
+        let context = upload(Tensor::randn([1, 9, h, w], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap());
+        let noise = upload(Tensor::randn([1, 3, h, w], 0.0, 1.0, &mut rng));
+        let memory = upload(Tensor::randn([1, 16, h / 8, w / 8], 0.0, 0.25, &mut rng));
+        let action = Tensor::from_slice(&[0u32, 1, 2], [1, 3]).unwrap().to_device(dev).unwrap();
+        Self { action, memory, noise, context }
+    }
+
+    fn sample(
+        &self,
+        model: &FoloOmniModel,
+        pctx: &OmniPerceptionContext,
+        noise: &Tensor,
+        cfg: &SampleConfig,
+    ) -> OmniSampleOutput {
+        sample_next_frame_omni(
+            model,
+            &self.context,
+            &self.action,
+            noise,
+            Some(&self.memory),
+            Some(pctx),
+            cfg,
+            true,
+        )
+        .unwrap()
+    }
+}
+
+fn time_gpu_ms(dev: Device, reps: u32, mut step: impl FnMut(u32)) -> f64 {
+    sync_gpu(dev);
+    let start = Instant::now();
+    for i in 0..reps {
+        step(i);
+    }
+    sync_gpu(dev);
+    start.elapsed().as_secs_f64() * 1e3 / f64::from(reps)
+}
+
+fn measure_plan_ms(dev: Device, engine: &mut OmniRolloutEngine<FoloOmniModel>, reps: u32) -> f64 {
+    let mut step = |i: u32| {
+        let _ = engine.step(&Action::Discrete(i % 4)).unwrap();
+    };
+    for i in 0..4 {
+        step(i);
+    }
+    time_gpu_ms(dev, reps, step)
+}
+
+// Alternate the first measurement of each pair to balance ordering effects.
+fn paired_medians(pairs: usize, mut run: impl FnMut(bool) -> f64) -> (f64, f64) {
+    let mut base = Vec::with_capacity(pairs);
+    let mut candidate = Vec::with_capacity(pairs);
+    for i in 0..pairs {
+        if i % 2 == 0 {
+            base.push(run(false));
+            candidate.push(run(true));
+        } else {
+            candidate.push(run(true));
+            base.push(run(false));
+        }
+    }
+    (median_ms(&mut base), median_ms(&mut candidate))
+}
+
 fn bench_twolane_gpu(dev: Device) {
     println!("=== 1. Two-Lane Batched Opposite-Noise vs Sequential Antithetic (Nano, GPU) ===");
     let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
-    let configs = [("64x64", [64usize, 64usize]), ("192x192", [192, 192]), ("320x96", [320, 96])];
     let solvers = [
         ("Euler x1", SampleConfig::new(OdeSolver::Euler, 1)),
         ("Euler x2", SampleConfig::new(OdeSolver::Euler, 2)),
@@ -109,53 +190,27 @@ fn bench_twolane_gpu(dev: Device) {
     ];
 
     let _ng = no_grad();
-    for (res_lbl, hw) in configs {
+    for (res_lbl, hw) in RESOLUTIONS {
         for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
             if dt == DType::F16 && !f16_ok {
                 continue;
             }
             let model = build_nano_model(hw, dev, dt, 2316);
-            let mut rng = Rng::seed(42);
-            let ctx = Tensor::randn([1, 9, hw[1], hw[0]], 0.0, 0.35, &mut rng)
-                .clamp(-1.0, 1.0)
-                .unwrap()
-                .to_dtype(dt)
-                .unwrap()
-                .to_device(dev)
-                .unwrap();
-            let z0 = Tensor::randn([1, 3, hw[1], hw[0]], 0.0, 1.0, &mut rng)
-                .to_dtype(dt)
-                .unwrap()
-                .to_device(dev)
-                .unwrap();
-            let mem = Tensor::randn([1, 16, hw[1] / 8, hw[0] / 8], 0.0, 0.25, &mut rng)
-                .to_dtype(dt)
-                .unwrap()
-                .to_device(dev)
-                .unwrap();
-            let act = Tensor::from_slice(&[0u32, 1, 2], [1, 3]).unwrap().to_device(dev).unwrap();
-            let pctx = model.extract_perception_context(&ctx).unwrap();
+            let inputs = RolloutInputs::new(hw, dev, dt, 42);
+            let pctx = model.extract_perception_context(&inputs.context).unwrap();
 
             for (sol_lbl, base_cfg) in &solvers {
                 let pair_cfg = base_cfg.with_antithetic_mean(true);
-                // Parity check: paired two-lane vs sequential (+z0, -z0) + trajectory_midpoint.
-                let paired_out =
-                    sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), &pair_cfg, true)
-                        .unwrap();
-                let pos_out =
-                    sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), base_cfg, true)
-                        .unwrap();
-                let neg_out = sample_next_frame_omni(
-                    &model,
-                    &ctx,
-                    &act,
-                    &z0.mul_scalar(-1.0).unwrap(),
-                    Some(&mem),
-                    Some(&pctx),
-                    base_cfg,
-                    true,
-                )
-                .unwrap();
+                let paired = || inputs.sample(&model, &pctx, &inputs.noise, &pair_cfg);
+                let sequential = || {
+                    let pos = inputs.sample(&model, &pctx, &inputs.noise, base_cfg);
+                    let neg = inputs.sample(&model, &pctx, &inputs.noise.mul_scalar(-1.0).unwrap(), base_cfg);
+                    (pos, neg)
+                };
+
+                // Check the paired sampler against opposite-noise trajectories.
+                let paired_out = paired();
+                let (pos_out, neg_out) = sequential();
                 let raw_ref = trajectory_midpoint(&pos_out.raw_frame, &neg_out.raw_frame).unwrap();
                 let f3_ref = trajectory_midpoint(
                     &pos_out.future_pyramid.as_ref().unwrap().f3,
@@ -170,127 +225,39 @@ fn bench_twolane_gpu(dev: Device) {
                         .unwrap(),
                 );
 
-                // Alternating A/B timing (eager sampler, sharing exact same prepared context once).
-                let warmup = 3usize;
-                let iters = 9usize;
-                for _ in 0..warmup {
-                    let _ = sample_next_frame_omni(
-                        &model,
-                        &ctx,
-                        &act,
-                        &z0,
-                        Some(&mem),
-                        Some(&pctx),
-                        &pair_cfg,
-                        true,
-                    )
-                    .unwrap();
-                    let a = sample_next_frame_omni(
-                        &model,
-                        &ctx,
-                        &act,
-                        &z0,
-                        Some(&mem),
-                        Some(&pctx),
-                        base_cfg,
-                        true,
-                    )
-                    .unwrap();
-                    let b = sample_next_frame_omni(
-                        &model,
-                        &ctx,
-                        &act,
-                        &z0.mul_scalar(-1.0).unwrap(),
-                        Some(&mem),
-                        Some(&pctx),
-                        base_cfg,
-                        true,
-                    )
-                    .unwrap();
+                // Both paths reuse the prepared perception context. Warmups only average the frame.
+                for _ in 0..3 {
+                    let _ = paired();
+                    let (a, b) = sequential();
                     let _ = trajectory_midpoint(&a.raw_frame, &b.raw_frame).unwrap();
                     sync_gpu(dev);
                 }
 
-                let mut seq_ms = Vec::with_capacity(iters);
-                let mut two_ms = Vec::with_capacity(iters);
-                let batch_reps = 4usize;
-                for i in 0..iters {
-                    let run_seq = || -> f64 {
-                        sync_gpu(dev);
-                        let t0 = Instant::now();
-                        for _ in 0..batch_reps {
-                            let a = sample_next_frame_omni(
-                                &model,
-                                &ctx,
-                                &act,
-                                &z0,
-                                Some(&mem),
-                                Some(&pctx),
-                                base_cfg,
-                                true,
-                            )
-                            .unwrap();
-                            let b = sample_next_frame_omni(
-                                &model,
-                                &ctx,
-                                &act,
-                                &z0.mul_scalar(-1.0).unwrap(),
-                                Some(&mem),
-                                Some(&pctx),
-                                base_cfg,
-                                true,
-                            )
-                            .unwrap();
-                            let _ = trajectory_midpoint(&a.raw_frame, &b.raw_frame).unwrap();
-                            let _ =
-                                trajectory_midpoint(a.reward.as_ref().unwrap(), b.reward.as_ref().unwrap())
-                                    .unwrap();
-                            let _ = trajectory_midpoint(
-                                a.done_logits.as_ref().unwrap(),
-                                b.done_logits.as_ref().unwrap(),
-                            )
-                            .unwrap();
-                            let _ =
-                                trajectory_midpoint(a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap())
-                                    .unwrap();
-                            let fa = a.future_pyramid.unwrap();
-                            let fb = b.future_pyramid.unwrap();
-                            let _ = trajectory_midpoint(&fa.f3, &fb.f3).unwrap();
-                            let _ = trajectory_midpoint(&fa.f4, &fb.f4).unwrap();
-                            let _ = trajectory_midpoint(&fa.f5, &fb.f5).unwrap();
-                        }
-                        sync_gpu(dev);
-                        t0.elapsed().as_secs_f64() * 1e3 / batch_reps as f64
-                    };
-                    let run_two = || -> f64 {
-                        sync_gpu(dev);
-                        let t0 = Instant::now();
-                        for _ in 0..batch_reps {
-                            let _ = sample_next_frame_omni(
-                                &model,
-                                &ctx,
-                                &act,
-                                &z0,
-                                Some(&mem),
-                                Some(&pctx),
-                                &pair_cfg,
-                                true,
-                            )
-                            .unwrap();
-                        }
-                        sync_gpu(dev);
-                        t0.elapsed().as_secs_f64() * 1e3 / batch_reps as f64
-                    };
-                    if i % 2 == 0 {
-                        seq_ms.push(run_seq());
-                        two_ms.push(run_two());
-                    } else {
-                        two_ms.push(run_two());
-                        seq_ms.push(run_seq());
+                let (m_seq, m_two) = paired_medians(9, |two_lane| {
+                    if two_lane {
+                        return time_gpu_ms(dev, 4, |_| {
+                            let _ = paired();
+                        });
                     }
-                }
-                let m_seq = median_ms(&mut seq_ms);
-                let m_two = median_ms(&mut two_ms);
+                    time_gpu_ms(dev, 4, |_| {
+                        let (a, b) = sequential();
+                        let _ = trajectory_midpoint(&a.raw_frame, &b.raw_frame).unwrap();
+                        let _ = trajectory_midpoint(a.reward.as_ref().unwrap(), b.reward.as_ref().unwrap())
+                            .unwrap();
+                        let _ = trajectory_midpoint(
+                            a.done_logits.as_ref().unwrap(),
+                            b.done_logits.as_ref().unwrap(),
+                        )
+                        .unwrap();
+                        let _ = trajectory_midpoint(a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap())
+                            .unwrap();
+                        let fa = a.future_pyramid.unwrap();
+                        let fb = b.future_pyramid.unwrap();
+                        let _ = trajectory_midpoint(&fa.f3, &fb.f3).unwrap();
+                        let _ = trajectory_midpoint(&fa.f4, &fb.f4).unwrap();
+                        let _ = trajectory_midpoint(&fa.f5, &fb.f5).unwrap();
+                    })
+                });
                 let speedup = m_seq / m_two;
                 println!(
                     "  {res_lbl:7} {dt_lbl:3} {sol_lbl:11} | seq={m_seq:7.3} ms | two-lane={m_two:7.3} ms | speedup={speedup:.2}x | max_diff(raw={max_raw_diff:.2e}, f3={max_f3_diff:.2e}, mem={max_mem_diff:.2e})"
@@ -298,24 +265,11 @@ fn bench_twolane_gpu(dev: Device) {
             }
 
             // Also measure full OmniRolloutEngine with ForwardPlans replay on 1-step Euler.
-            let frames = [
-                make_image(hw[0] as u32, hw[1] as u32, 3),
-                make_image(hw[0] as u32, hw[1] as u32, 7),
-                make_image(hw[0] as u32, hw[1] as u32, 13),
-            ];
+            let frames = rollout_frames(hw);
             let pair_e1 = SampleConfig::new(OdeSolver::Euler, 1).with_antithetic_mean(true);
             let mut eng = OmniRolloutEngine::new(model, pair_e1, 101).unwrap();
             eng.reset_frames(&frames, Some(101)).unwrap();
-            for s in 0..4u32 {
-                let _ = eng.step(&Action::Discrete(s % 4)).unwrap();
-            }
-            sync_gpu(dev);
-            let t0 = Instant::now();
-            for s in 0..8u32 {
-                let _ = eng.step(&Action::Discrete(s % 4)).unwrap();
-            }
-            sync_gpu(dev);
-            let plan_ms = t0.elapsed().as_secs_f64() * 1e3 / 8.0;
+            let plan_ms = measure_plan_ms(dev, &mut eng, 8);
             println!(
                 "  {res_lbl:7} {dt_lbl:3} RolloutPlan | two-lane ForwardPlans={plan_ms:7.3} ms/frame | replays={} | refusal={:?}",
                 eng.plan_replays(),
@@ -531,7 +485,6 @@ fn bench_fused_wgsl_ab(dev: Device) {
     );
     let gctx = folo_gpu::context_for(dev).expect("gpu context");
     let f16_ok = gctx.caps().shader_f16;
-    let configs = [("64x64", [64usize, 64usize]), ("192x192", [192, 192]), ("320x96", [320, 96])];
     let _ng = no_grad();
 
     for diff_attn in [false, true] {
@@ -541,124 +494,51 @@ fn bench_fused_wgsl_ab(dev: Device) {
             "  {:<7} {:<3} {:<10} {:>10} {:>10} {:>8} {:>9} {:>10} {:>9}",
             "res", "dt", "lane", "base_ms", "fused_ms", "speedup", "fused_Hz", "dispatches", "max_diff"
         );
-        for (res_lbl, hw) in configs {
+        for (res_lbl, hw) in RESOLUTIONS {
             for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
                 if dt == DType::F16 && !f16_ok {
                     continue;
                 }
                 let model = build_nano_model_opts(hw, dev, dt, 2320, diff_attn);
-                let mut rng = Rng::seed(55);
-                let ctx = Tensor::randn([1, 9, hw[1], hw[0]], 0.0, 0.35, &mut rng)
-                    .clamp(-1.0, 1.0)
-                    .unwrap()
-                    .to_dtype(dt)
-                    .unwrap()
-                    .to_device(dev)
-                    .unwrap();
-                let z0 = Tensor::randn([1, 3, hw[1], hw[0]], 0.0, 1.0, &mut rng)
-                    .to_dtype(dt)
-                    .unwrap()
-                    .to_device(dev)
-                    .unwrap();
-                let mem = Tensor::randn([1, 16, hw[1] / 8, hw[0] / 8], 0.0, 0.25, &mut rng)
-                    .to_dtype(dt)
-                    .unwrap()
-                    .to_device(dev)
-                    .unwrap();
-                let act = Tensor::from_slice(&[0u32, 1, 2], [1, 3]).unwrap().to_device(dev).unwrap();
+                let inputs = RolloutInputs::new(hw, dev, dt, 55);
 
                 let lanes = [
                     ("Single", SampleConfig::new(OdeSolver::Euler, 2)),
                     ("Antithetic", SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(true)),
                 ];
                 for (lane_lbl, scfg) in &lanes {
+                    let sample =
+                        |pctx: &OmniPerceptionContext| inputs.sample(&model, pctx, &inputs.noise, scfg);
                     set_fused_omni_ops_enabled(false);
                     gctx.trace_begin();
-                    let pctx_b = model.extract_perception_context(&ctx).unwrap();
-                    let out_b = sample_next_frame_omni(
-                        &model,
-                        &ctx,
-                        &act,
-                        &z0,
-                        Some(&mem),
-                        Some(&pctx_b),
-                        scfg,
-                        true,
-                    )
-                    .unwrap();
+                    let pctx_b = model.extract_perception_context(&inputs.context).unwrap();
+                    let out_b = sample(&pctx_b);
                     let disp_b = gctx.trace_end().len();
 
                     set_fused_omni_ops_enabled(true);
                     gctx.trace_begin();
-                    let pctx_f = model.extract_perception_context(&ctx).unwrap();
-                    let out_f = sample_next_frame_omni(
-                        &model,
-                        &ctx,
-                        &act,
-                        &z0,
-                        Some(&mem),
-                        Some(&pctx_f),
-                        scfg,
-                        true,
-                    )
-                    .unwrap();
+                    let pctx_f = model.extract_perception_context(&inputs.context).unwrap();
+                    let out_f = sample(&pctx_f);
                     let disp_f = gctx.trace_end().len();
                     let diff = max_diff(&out_b.raw_frame, &out_f.raw_frame);
 
-                    let warmup = 3usize;
-                    let pairs = 9usize;
-                    let reps = if hw[0] * hw[1] <= 64 * 64 { 6usize } else { 3usize };
-                    for _ in 0..warmup {
-                        for &on in &[false, true] {
+                    // The fused comparison includes preparing perception on every repetition.
+                    let run = || {
+                        let pctx = model.extract_perception_context(&inputs.context).unwrap();
+                        let _ = sample(&pctx);
+                    };
+                    for _ in 0..3 {
+                        for on in [false, true] {
                             set_fused_omni_ops_enabled(on);
-                            let pctx = model.extract_perception_context(&ctx).unwrap();
-                            let _ = sample_next_frame_omni(
-                                &model,
-                                &ctx,
-                                &act,
-                                &z0,
-                                Some(&mem),
-                                Some(&pctx),
-                                scfg,
-                                true,
-                            )
-                            .unwrap();
+                            run();
                         }
                         sync_gpu(dev);
                     }
-                    let mut base_ms = Vec::with_capacity(pairs);
-                    let mut fused_ms = Vec::with_capacity(pairs);
-                    for i in 0..pairs {
-                        for j in 0..2 {
-                            let on = (i + j) % 2 == 1;
-                            set_fused_omni_ops_enabled(on);
-                            sync_gpu(dev);
-                            let t0 = Instant::now();
-                            for _ in 0..reps {
-                                let pctx = model.extract_perception_context(&ctx).unwrap();
-                                let _ = sample_next_frame_omni(
-                                    &model,
-                                    &ctx,
-                                    &act,
-                                    &z0,
-                                    Some(&mem),
-                                    Some(&pctx),
-                                    scfg,
-                                    true,
-                                )
-                                .unwrap();
-                            }
-                            sync_gpu(dev);
-                            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
-                            if on {
-                                fused_ms.push(ms);
-                            } else {
-                                base_ms.push(ms);
-                            }
-                        }
-                    }
-                    let mb = median_ms(&mut base_ms);
-                    let mf = median_ms(&mut fused_ms);
+                    let reps = if hw[0] * hw[1] <= 64 * 64 { 6 } else { 3 };
+                    let (mb, mf) = paired_medians(9, |on| {
+                        set_fused_omni_ops_enabled(on);
+                        time_gpu_ms(dev, reps, |_| run())
+                    });
                     let dstr = format!("{disp_b}->{disp_f}");
                     println!(
                         "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {:>10.3} {:>10.3} {:>7.2}x {:>9.1} {:>10} {:>9.2e}",
@@ -672,48 +552,23 @@ fn bench_fused_wgsl_ab(dev: Device) {
                 }
 
                 // Also measure ForwardPlans steady-state rollout replay A/B (Euler x2, Single & Antithetic).
-                let frames = [
-                    make_image(hw[0] as u32, hw[1] as u32, 3),
-                    make_image(hw[0] as u32, hw[1] as u32, 7),
-                    make_image(hw[0] as u32, hw[1] as u32, 13),
-                ];
+                let frames = rollout_frames(hw);
                 for (lane_lbl, anti) in [("PlanSgl", false), ("PlanAnti", true)] {
                     let scfg = SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(anti);
-                    let run_plan = |on: bool| -> (f64, u64) {
+                    let reps = if hw[0] * hw[1] <= 64 * 64 { 12 } else { 6 };
+                    let mut replays_f = 0;
+                    let (mb, mf) = paired_medians(5, |on| {
                         set_fused_omni_ops_enabled(on);
                         let mut eng =
                             OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg, 101).unwrap();
                         eng.reset_frames(&frames, Some(101)).unwrap();
-                        for s in 0..4u32 {
-                            let _ = eng.step(&Action::Discrete(s % 4)).unwrap();
+                        let ms = measure_plan_ms(dev, &mut eng, reps);
+                        let replays = eng.plan_replays();
+                        if on {
+                            replays_f = replays;
                         }
-                        sync_gpu(dev);
-                        let reps_p = if hw[0] * hw[1] <= 64 * 64 { 12u32 } else { 6u32 };
-                        let t0 = Instant::now();
-                        for s in 0..reps_p {
-                            let _ = eng.step(&Action::Discrete(s % 4)).unwrap();
-                        }
-                        sync_gpu(dev);
-                        (t0.elapsed().as_secs_f64() * 1e3 / reps_p as f64, eng.plan_replays())
-                    };
-                    let mut b_s = Vec::with_capacity(5);
-                    let mut f_s = Vec::with_capacity(5);
-                    let mut replays_f = 0u64;
-                    for i in 0..5 {
-                        if i % 2 == 0 {
-                            b_s.push(run_plan(false).0);
-                            let (ms, r) = run_plan(true);
-                            f_s.push(ms);
-                            replays_f = r;
-                        } else {
-                            let (ms, r) = run_plan(true);
-                            f_s.push(ms);
-                            replays_f = r;
-                            b_s.push(run_plan(false).0);
-                        }
-                    }
-                    let mb = median_ms(&mut b_s);
-                    let mf = median_ms(&mut f_s);
+                        ms
+                    });
                     println!(
                         "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {:>10.3} {:>10.3} {:>7.2}x {:>9.1} replays={replays_f}",
                         mb,
