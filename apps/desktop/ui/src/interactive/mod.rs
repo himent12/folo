@@ -168,10 +168,10 @@ pub(crate) struct AccessibleControl {
     pub setter: Option<ValueListener>,
 }
 
-/// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
+/// Cold interactive state allocated lazily only when an element uses listeners, focus, scroll,
+/// hover/active styles, tooltips, groups, or accessibility.
 #[derive(Default)]
-pub struct Interactivity {
-    pub(crate) element_id: Option<ElementId>,
+pub(crate) struct InteractiveExtras {
     pub(crate) active: Option<bool>,
     pub(crate) hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
@@ -184,7 +184,6 @@ pub struct Interactivity {
     pub(crate) accessible: Option<AccessibleControl>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-    pub(crate) base_style: StyleRefinement,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
@@ -204,15 +203,43 @@ pub struct Interactivity {
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_stop: bool,
-    pub(crate) dispatch_node: Option<DispatchNodeId>,
-    pub(crate) cached_style: Option<u32>,
     pub(crate) cached_clicked: ElementClickedState,
+}
+
+/// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
+#[derive(Default)]
+pub struct Interactivity {
+    pub(crate) element_id: Option<ElementId>,
+    pub(crate) base_style: StyleRefinement,
+    pub(crate) cached_style: Option<u32>,
+    pub(crate) dispatch_node: Option<DispatchNodeId>,
+    pub(crate) extras: Option<Box<InteractiveExtras>>,
 }
 
 impl Interactivity {
     #[inline]
     pub(crate) fn invalidate_cached_style(&mut self) {
         self.cached_style = None;
+    }
+
+    #[inline]
+    pub(crate) fn extras(&self) -> Option<&InteractiveExtras> {
+        self.extras.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn extras_mut(&mut self) -> &mut InteractiveExtras {
+        self.extras.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    pub(crate) fn scroll_offset(&self) -> Option<&Rc<RefCell<Point<Pixels>>>> {
+        self.extras.as_deref().and_then(|e| e.scroll_offset.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn tracked_scroll_handle(&self) -> Option<&ScrollHandle> {
+        self.extras.as_deref().and_then(|e| e.tracked_scroll_handle.as_ref())
     }
 }
 
@@ -340,7 +367,7 @@ macro_rules! mouse_listener_methods {
     )*) => {$(
         #[doc = $doc]
         fn $name(mut self, $($btn: MouseButton,)? listener: impl Fn(&$event, &mut Window, &mut App) + 'static) -> Self {
-            self.interactivity().$field.push(Box::new(move |$e, $phase, $hitbox, $win, cx| {
+            self.interactivity().extras_mut().$field.push(Box::new(move |$e, $phase, $hitbox, $win, cx| {
                 if $cond { listener($e, $win, cx) }
             }));
             self
@@ -349,7 +376,7 @@ macro_rules! mouse_listener_methods {
     (key $( $doc:literal $name:ident => $want:ident; )*) => {$(
         #[doc = $doc]
         fn $name(mut self, listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
-            self.interactivity().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
+            self.interactivity().extras_mut().key_down_listeners.push(Box::new(move |e, phase, w, cx| {
                 if phase == DispatchPhase::$want { listener(e, w, cx) }
             }));
             self
@@ -364,7 +391,7 @@ pub trait InteractiveElement: Sized {
 
     /// Names a group, for `group_hover` / `group_active` on descendants.
     fn group(mut self, group: impl Into<SharedString>) -> Self {
-        self.interactivity().group = Some(group.into());
+        self.interactivity().extras_mut().group = Some(group.into());
         self
     }
 
@@ -380,7 +407,8 @@ pub trait InteractiveElement: Sized {
     fn accessible(mut self, name: &'static str, role: AccessibleRole) -> Self {
         #[cfg(windows)]
         {
-            self.interactivity().accessible = Some(AccessibleControl { name, role, setter: None });
+            self.interactivity().extras_mut().accessible =
+                Some(AccessibleControl { name, role, setter: None });
         }
         #[cfg(not(windows))]
         let _ = (name, role);
@@ -394,7 +422,8 @@ pub trait InteractiveElement: Sized {
         setter: impl Fn(&AccessibleValue, &mut Window, &mut App) + 'static,
     ) -> Self {
         #[cfg(windows)]
-        if let Some(control) = &mut self.interactivity().accessible
+        if let Some(extras) = self.interactivity().extras.as_deref_mut()
+            && let Some(control) = &mut extras.accessible
             && matches!(control.role, AccessibleRole::Slider { .. } | AccessibleRole::Number { .. })
         {
             control.setter = Some(Rc::new(setter));
@@ -406,22 +435,23 @@ pub trait InteractiveElement: Sized {
 
     /// Tracks a focus handle (focus styles, key dispatch, tab stops).
     fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
-        self.interactivity().focusable = true;
-        self.interactivity().tracked_focus_handle = Some(focus_handle.clone());
+        let extras = self.interactivity().extras_mut();
+        extras.focusable = true;
+        extras.tracked_focus_handle = Some(focus_handle.clone());
         self
     }
 
     /// Adds a key context (`"TextInput"`); one that does not parse is ignored, as GPUI does.
     fn key_context<C: TryInto<KeyContext, Error = E>, E: Debug>(mut self, key_context: C) -> Self {
         if let Ok(key_context) = key_context.try_into() {
-            self.interactivity().key_context = Some(key_context);
+            self.interactivity().extras_mut().key_context = Some(key_context);
         }
         self
     }
 
     /// Style while hovered.
     fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
-        self.interactivity().hover_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().extras_mut().hover_style = Some(Box::new(f(StyleRefinement::default())));
         self
     }
 
@@ -431,7 +461,7 @@ pub trait InteractiveElement: Sized {
         group_name: impl Into<SharedString>,
         f: impl FnOnce(StyleRefinement) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().group_hover_style =
+        self.interactivity().extras_mut().group_hover_style =
             Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) });
         self
     }
@@ -465,21 +495,23 @@ pub trait InteractiveElement: Sized {
         mut self,
         listener: impl Fn(&DragMoveEvent<T>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.interactivity().mouse_move_listeners.push(Box::new(move |event, phase, hitbox, window, cx| {
-            if phase == DispatchPhase::Capture
-                && let Some(drag) = window.active_drag.as_ref()
-                && drag.value_type == TypeId::of::<T>()
-            {
-                let event = DragMoveEvent::new(event.clone(), hitbox.bounds, drag.value.clone());
-                listener(&event, window, cx)
-            }
-        }));
+        self.interactivity().extras_mut().mouse_move_listeners.push(Box::new(
+            move |event, phase, hitbox, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && let Some(drag) = window.active_drag.as_ref()
+                    && drag.value_type == TypeId::of::<T>()
+                {
+                    let event = DragMoveEvent::new(event.clone(), hitbox.bounds, drag.value.clone());
+                    listener(&event, window, cx)
+                }
+            },
+        ));
         self
     }
 
     /// Bubble-phase handler of action `A` when the element is on the focus path.
     fn on_action<A: Action>(mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().action_listeners.push((
+        self.interactivity().extras_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
@@ -499,7 +531,7 @@ pub trait InteractiveElement: Sized {
 
     /// A `T` (`ExternalPaths` for files) dropped on the element.
     fn on_drop<T: 'static>(mut self, listener: impl Fn(&T, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().drop_listeners.push((
+        self.interactivity().extras_mut().drop_listeners.push((
             TypeId::of::<T>(),
             Box::new(move |value, window, cx| {
                 if let Some(value) = value.downcast_ref::<T>() {
@@ -512,13 +544,13 @@ pub trait InteractiveElement: Sized {
 
     /// Blocks mouse events and hover for whatever is under the element.
     fn occlude(mut self) -> Self {
-        self.interactivity().hitbox_behavior = HitboxBehavior::BlockMouse;
+        self.interactivity().extras_mut().hitbox_behavior = HitboxBehavior::BlockMouse;
         self
     }
 
     /// Makes the element a window control area (caption, minimize, maximize, close).
     fn window_control_area(mut self, area: WindowControlArea) -> Self {
-        self.interactivity().window_control = Some(area);
+        self.interactivity().extras_mut().window_control = Some(area);
         self
     }
 }
@@ -539,13 +571,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
 
     /// Reports scroll state to (and takes offsets from) `scroll_handle`.
     fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
-        self.interactivity().tracked_scroll_handle = Some(scroll_handle.clone());
+        self.interactivity().extras_mut().tracked_scroll_handle = Some(scroll_handle.clone());
         self
     }
 
     /// Style while pressed.
     fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
-        self.interactivity().active_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().extras_mut().active_style = Some(Box::new(f(StyleRefinement::default())));
         self
     }
 
@@ -555,26 +587,26 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         group_name: impl Into<SharedString>,
         f: impl FnOnce(StyleRefinement) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().group_active_style =
+        self.interactivity().extras_mut().group_active_style =
             Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) });
         self
     }
 
     /// A click (mouse down and up on the element, or Enter / Space while focused).
     fn on_click(mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().click_listeners.push(Rc::new(listener));
+        self.interactivity().extras_mut().click_listeners.push(Rc::new(listener));
         self
     }
 
     /// Hover enter (`true`) and leave (`false`).
     fn on_hover(mut self, listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        self.interactivity().hover_listener = Some(Box::new(listener));
+        self.interactivity().extras_mut().hover_listener = Some(Box::new(listener));
         self
     }
 
     /// A tooltip shown after the hover delay.
     fn tooltip(mut self, build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
-        self.interactivity().tooltip_builder = Some(Rc::new(build_tooltip));
+        self.interactivity().extras_mut().tooltip_builder = Some(Rc::new(build_tooltip));
         self
     }
 }

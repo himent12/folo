@@ -107,6 +107,7 @@ macro_rules! impl_simple_element {
             fn request_layout(&mut self, $g1: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>, $w1: &mut $crate::Window, $c1: &mut $crate::App) -> ($crate::LayoutId, $rs) { let $s1 = self; $req }
             fn prepaint(&mut self, $g2: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>, $b2: $crate::Bounds<$crate::Pixels>, $r2: &mut $rs, $w2: &mut $crate::Window, $c2: &mut $crate::App) -> $ps { let $s2 = self; $pre }
             fn paint(&mut self, $g3: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>, $b3: $crate::Bounds<$crate::Pixels>, $r3: &mut $rs, $p3: &mut $ps, $w3: &mut $crate::Window, $c3: &mut $crate::App) { let $s3 = self; $pnt }
+            $(fn into_any(self) -> $crate::AnyElement { let $sa = self; $any })?
         }
         impl<$($gen)*> $crate::IntoElement for $ty {
             type Element = Self;
@@ -150,7 +151,7 @@ pub trait ParentElement {
     where
         Self: Sized,
     {
-        self.extend(std::iter::once(child.into_element().into_any()));
+        self.extend(std::iter::once(child.into_any_element()));
         self
     }
 
@@ -301,26 +302,94 @@ impl<E: Element> ElementObject for Drawable<E> {
     }
 }
 
-/// A type-erased element. Boxed once when built; the frame drops it after paint.
-pub struct AnyElement(Box<dyn ElementObject>);
+enum AnyElementInner {
+    TextStart(SharedString),
+    TextLaidOut(LayoutId),
+    TextPrepaint(LayoutId),
+    TextPainted,
+    Div(Box<Drawable<crate::Div>>),
+    Other(Box<dyn ElementObject>),
+}
+
+/// A type-erased element. Plain text lives inline with no heap allocation (24 bytes total);
+/// `Div` avoids trait-object vtable dispatch.
+pub struct AnyElement(AnyElementInner);
 
 impl AnyElement {
     /// Erases `element`.
     pub fn new<E: Element>(element: E) -> Self {
-        Self(Box::new(Drawable { element, phase: ElementDrawPhase::Start }))
+        Self(AnyElementInner::Other(Box::new(Drawable { element, phase: ElementDrawPhase::Start })))
+    }
+    /// Wraps plain text inline without heap allocation.
+    pub(crate) fn text(text: SharedString) -> Self {
+        Self(AnyElementInner::TextStart(text))
+    }
+    /// Wraps a `Div` without trait-object vtable indirection.
+    pub(crate) fn div(element: crate::Div) -> Self {
+        Self(AnyElementInner::Div(Box::new(Drawable { element, phase: ElementDrawPhase::Start })))
+    }
+    /// Whether this element is a non-`Text`, non-`Div` element (such as `Canvas`, `AnyView`, or a
+    /// custom `Element`) that may register key/action/focus handlers directly on `Window`.
+    #[inline]
+    pub(crate) fn is_other(&self) -> bool {
+        matches!(self.0, AnyElementInner::Other(_))
     }
     /// The element as `T`, if it is one.
+    ///
+    /// Plain text leaves (`&'static str`, `String`, `SharedString`) are stored inline as
+    /// `SharedString` and can be downcast as `SharedString` prior to `request_layout`.
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        self.0.inner_element().downcast_mut::<T>()
+        match &mut self.0 {
+            AnyElementInner::TextStart(text) => (text as &mut dyn Any).downcast_mut::<T>(),
+            AnyElementInner::TextLaidOut(_)
+            | AnyElementInner::TextPrepaint(_)
+            | AnyElementInner::TextPainted => None,
+            AnyElementInner::Div(d) => (&mut d.element as &mut dyn Any).downcast_mut::<T>(),
+            AnyElementInner::Other(o) => o.inner_element().downcast_mut::<T>(),
+        }
     }
     /// Phase 1: requests the layout of the element and its children.
     pub fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
-        self.0.request_layout(window, cx)
+        match &mut self.0 {
+            AnyElementInner::TextStart(_) => {
+                let AnyElementInner::TextStart(text) =
+                    mem::replace(&mut self.0, AnyElementInner::TextPainted)
+                else {
+                    unreachable!()
+                };
+                window.frame_times.elements += 1;
+                let layout_id = window.request_text_layout(text, None, None);
+                self.0 = AnyElementInner::TextLaidOut(layout_id);
+                layout_id
+            }
+            AnyElementInner::TextLaidOut(_)
+            | AnyElementInner::TextPrepaint(_)
+            | AnyElementInner::TextPainted => {
+                panic!("must call request_layout only once")
+            }
+            AnyElementInner::Div(d) => ElementObject::request_layout(d.as_mut(), window, cx),
+            AnyElementInner::Other(o) => o.request_layout(window, cx),
+        }
     }
     /// Phase 2. Returns the focus handle a child asked to be focused during prepaint.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
         let focus_assigned = window.next_frame.focus.is_some();
-        self.0.prepaint(window, cx);
+        match &mut self.0 {
+            AnyElementInner::TextLaidOut(layout_id) => {
+                let layout_id = *layout_id;
+                self.0 = AnyElementInner::TextPainted;
+                let bounds = window.layout_bounds(layout_id);
+                window.prepaint_text_node(layout_id, bounds);
+                self.0 = AnyElementInner::TextPrepaint(layout_id);
+            }
+            AnyElementInner::TextStart(_)
+            | AnyElementInner::TextPrepaint(_)
+            | AnyElementInner::TextPainted => {
+                panic!("must call request_layout before prepaint")
+            }
+            AnyElementInner::Div(d) => ElementObject::prepaint(d.as_mut(), window, cx),
+            AnyElementInner::Other(o) => o.prepaint(window, cx),
+        }
         window
             .next_frame
             .focus
@@ -329,7 +398,20 @@ impl AnyElement {
     }
     /// Phase 3.
     pub fn paint(&mut self, window: &mut Window, cx: &mut App) {
-        self.0.paint(window, cx)
+        match &mut self.0 {
+            AnyElementInner::TextPrepaint(layout_id) => {
+                let layout_id = *layout_id;
+                self.0 = AnyElementInner::TextPainted;
+                window.paint_inline_text_node(layout_id, cx);
+            }
+            AnyElementInner::TextStart(_)
+            | AnyElementInner::TextLaidOut(_)
+            | AnyElementInner::TextPainted => {
+                panic!("must call prepaint before paint")
+            }
+            AnyElementInner::Div(d) => ElementObject::paint(d.as_mut(), window, cx),
+            AnyElementInner::Other(o) => o.paint(window, cx),
+        }
     }
     /// Lays the element out as its own root in `available_space` and returns its size.
     pub fn layout_as_root(
@@ -338,7 +420,26 @@ impl AnyElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels> {
-        self.0.layout_as_root(available_space, window, cx)
+        match &mut self.0 {
+            AnyElementInner::TextStart(_) | AnyElementInner::TextLaidOut(_) => {
+                if matches!(self.0, AnyElementInner::TextStart(_)) {
+                    self.request_layout(window, cx);
+                }
+                let AnyElementInner::TextLaidOut(layout_id) =
+                    mem::replace(&mut self.0, AnyElementInner::TextPainted)
+                else {
+                    unreachable!()
+                };
+                window.compute_layout(layout_id, available_space, cx);
+                self.0 = AnyElementInner::TextLaidOut(layout_id);
+                window.layout_bounds(layout_id).size
+            }
+            AnyElementInner::TextPrepaint(_) | AnyElementInner::TextPainted => {
+                panic!("cannot measure after painting")
+            }
+            AnyElementInner::Div(d) => ElementObject::layout_as_root(d.as_mut(), available_space, window, cx),
+            AnyElementInner::Other(o) => o.layout_as_root(available_space, window, cx),
+        }
     }
     /// Prepaints at `origin` (after a layout), offset from the current element offset.
     pub fn prepaint_at(

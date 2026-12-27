@@ -88,7 +88,7 @@ impl UniformListScrollHandle {
 impl UniformList {
     /// Reports to (and takes scroll requests from) `handle`.
     pub fn track_scroll(mut self, handle: UniformListScrollHandle) -> Self {
-        self.interactivity.tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone());
+        self.interactivity.extras_mut().tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone());
         self.scroll_handle = Some(handle);
         self
     }
@@ -137,7 +137,7 @@ impl_simple_element!(
         let items_height = item_height * this.item_count as f32;
         let content_height = items_height + padding.top + padding.bottom;
         let content_size = size(padded_bounds.size.width, if has_rows { items_height } else { Pixels::ZERO });
-        let shared_scroll = this.interactivity.scroll_offset.clone().expect("a uniform list scrolls (overflow-y: scroll)");
+        let shared_scroll = this.interactivity.scroll_offset().cloned().expect("a uniform list scrolls (overflow-y: scroll)");
         let deferred_scroll = this.scroll_handle.as_ref().and_then(|h| {
             let mut s = h.0.borrow_mut();
             s.last_item_height = Some(item_height);
@@ -177,8 +177,9 @@ impl_simple_element!(
         if has_rows {
             let list_max = (content_height - inner_size.height).max(Pixels::ZERO);
             if list_max.0.is_finite() {
-                this.interactivity.scroll_max.height = this.interactivity.scroll_max.height.min(list_max);
-                if let Some(h) = this.interactivity.tracked_scroll_handle.as_ref() {
+                let extras = this.interactivity.extras_mut();
+                extras.scroll_max.height = extras.scroll_max.height.min(list_max);
+                if let Some(h) = extras.tracked_scroll_handle.as_ref() {
                     let mut s = h.0.borrow_mut();
                     s.max_offset.height = s.max_offset.height.min(list_max);
                 }

@@ -115,3 +115,161 @@ fn tab_order_focus_on_mouse_down_and_shared_tab_stop_mutation() {
     };
     assert_eq!((next2(), next2()), (Some(0), Some(2)));
 }
+
+#[test]
+fn passthrough_divs_skip_dispatch_nodes_and_hidden_sibling_balances_stack() {
+    let events = log();
+    let ev = events.clone();
+    let (mut w, (root_fh, hidden_fh, active_fh)) = Win::open_with(
+        240.,
+        100.,
+        |cx| {
+            cx.bind_keys([
+                KeyBinding::new("a", Alpha, Some("HiddenCtx")),
+                KeyBinding::new("b", Beta, Some("ActiveCtx")),
+            ]);
+            (cx.focus_handle(), cx.focus_handle(), cx.focus_handle())
+        },
+        move |(root_fh, hidden_fh, active_fh): &(FocusHandle, FocusHandle, FocusHandle)| {
+            // Multiple nested plain layout divs between dispatch-bearing nodes must not allocate
+            // extra dispatch nodes, and a hidden interactive sibling must pop its dispatch node.
+            div()
+                .key_context("Root")
+                .track_focus(root_fh)
+                .size_full()
+                .child(div().flex().child(
+                    div().invisible().key_context("HiddenCtx").track_focus(hidden_fh).on_action(record::<
+                        Alpha,
+                    >(
+                        &ev,
+                        "hidden alpha",
+                    )),
+                ))
+                .child(
+                    div().flex().child(
+                        div().flex().child(
+                            box_div(80., 24.)
+                                .key_context("ActiveCtx")
+                                .track_focus(active_fh)
+                                .on_action(record::<Alpha>(&ev, "active alpha"))
+                                .on_action(record::<Beta>(&ev, "active beta"))
+                                .child("label"),
+                        ),
+                    ),
+                )
+        },
+    );
+    w.with(|win, _| win.focus(&active_fh));
+    w.frame();
+    // Only the 3 dispatch-bearing divs (root, hidden, active) allocate nodes; plain wrappers do not.
+    w.with(|win, _| assert_eq!(win.rendered_frame.dispatch_tree.len(), 3));
+    assert!(hidden_fh != active_fh && root_fh != active_fh);
+
+    // Active sibling must receive its own context action (Beta) and must NOT inherit HiddenCtx (Alpha).
+    w.key("b", Some("b"));
+    assert_eq!(take_log(&events), ["active beta"]);
+    w.key("a", Some("a"));
+    assert!(take_log(&events).is_empty(), "hidden sibling context must not leak into active sibling");
+}
+
+#[test]
+fn plain_wrapper_around_custom_canvas_isolates_direct_window_key_listener_from_focused_sibling() {
+    let events = log();
+    let ev = events.clone();
+    let (mut w, (root_fh, sibling_fh)) = Win::open_with(
+        240.,
+        100.,
+        |cx| (cx.focus_handle(), cx.focus_handle()),
+        move |(root_fh, sibling_fh): &(FocusHandle, FocusHandle)| {
+            let ev_canvas = ev.clone();
+            let ev_sib = ev.clone();
+            div()
+                .track_focus(root_fh)
+                .size_full()
+                .child(
+                    // Plain non-interactive wrapper containing a custom Canvas that registers a
+                    // key listener directly on `Window`: must retain its own dispatch node so
+                    // sibling focus does not trigger it.
+                    div().flex().child(paint_hook(move |w, _| {
+                        let ev_c = ev_canvas.clone();
+                        w.on_key_event(move |_: &crate::KeyDownEvent, phase, _, _| {
+                            if phase == crate::DispatchPhase::Bubble {
+                                ev_c.borrow_mut().push("canvas key".into());
+                            }
+                        });
+                    })),
+                )
+                .child(div().flex().child(
+                    box_div(80., 24.).track_focus(sibling_fh).on_key_down(record(&ev_sib, "sibling key")),
+                ))
+        },
+    );
+    let _ = root_fh;
+    w.with(|win, _| win.focus(&sibling_fh));
+    w.frame();
+    w.key("x", Some("x"));
+    assert_eq!(
+        take_log(&events),
+        ["sibling key"],
+        "custom canvas key listener in an unrelated sibling wrapper must not fire"
+    );
+}
+
+#[test]
+fn inline_text_and_interactivity_stay_compact_and_enforce_phases() {
+    use crate::{
+        AnyElement, AvailableSpace, Interactivity, IntoElement, SharedString, StyleRefinement, size,
+    };
+
+    assert!(
+        std::mem::size_of::<AnyElement>() <= 24,
+        "AnyElement grew to {} bytes",
+        std::mem::size_of::<AnyElement>()
+    );
+    assert!(
+        std::mem::size_of::<Interactivity>() < std::mem::size_of::<StyleRefinement>() + 80,
+        "Interactivity grew to {} bytes (StyleRefinement is {} bytes)",
+        std::mem::size_of::<Interactivity>(),
+        std::mem::size_of::<StyleRefinement>()
+    );
+
+    let mut literal = "lit".into_any_element();
+    assert_eq!(literal.downcast_mut::<SharedString>().map(|s| s.as_str()), Some("lit"));
+
+    let mut el = SharedString::from("hello").into_any_element();
+    assert_eq!(el.downcast_mut::<SharedString>().map(|s| s.as_str()), Some("hello"));
+    if let Some(s) = el.downcast_mut::<SharedString>() {
+        *s = SharedString::from("world");
+    }
+
+    let (mut w, ()) = Win::open_with(200., 80., |_| (), |_| div().size_full());
+    w.with(|win, cx| {
+        let measured = el.layout_as_root(
+            size(AvailableSpace::Definite(px(200.)), AvailableSpace::Definite(px(80.))),
+            win,
+            cx,
+        );
+        assert!(measured.width > px(0.) && measured.height > px(0.));
+        assert!(el.downcast_mut::<SharedString>().is_none());
+        el.prepaint(win, cx);
+        el.paint(win, cx);
+    });
+
+    // Out-of-order phase calls must still panic cleanly.
+    let mut unlaid = "oops".into_any_element();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.with(|win, cx| {
+            unlaid.prepaint(win, cx);
+        });
+    }));
+    assert!(res.is_err(), "prepaint before request_layout must panic");
+
+    let mut unprepainted = String::from("oops2").into_any_element();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.with(|win, cx| {
+            let _ = unprepainted.request_layout(win, cx);
+            unprepainted.paint(win, cx);
+        });
+    }));
+    assert!(res.is_err(), "paint before prepaint must panic");
+}
