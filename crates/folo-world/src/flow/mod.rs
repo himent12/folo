@@ -161,6 +161,54 @@ impl ConsistencySlice {
     }
 }
 
+/// Sample logit-normal flow times with an optional point mass at zero.
+/// Draw the full normal vector before the optional Bernoulli draws for deterministic resume.
+#[doc(hidden)]
+pub fn sample_flow_times(batch: usize, mean: f32, std: f32, zero_prob: f32, rng: &mut Rng) -> Vec<f32> {
+    let mut times = vec![0.0; batch];
+    rng.fill_normal(&mut times, mean, std);
+    for t in &mut times {
+        *t = if zero_prob > 0.0 && rng.next_f32() < zero_prob {
+            0.0
+        } else {
+            (1.0 / (1.0 + (-*t).exp())).clamp(1e-4, 0.95)
+        };
+    }
+    times
+}
+
+/// Sample per-example noise levels. A selected row consumes noise even if its draw rounds to zero.
+#[doc(hidden)]
+pub fn sample_context_levels(batch: usize, probability: f32, cap: f32, rng: &mut Rng) -> (Vec<f32>, bool) {
+    let mut levels = vec![0.0; batch];
+    let mut selected = false;
+    if probability > 0.0 && cap > 0.0 {
+        for level in &mut levels {
+            if rng.next_f32() < probability {
+                *level = rng.uniform(0.0, cap);
+                selected = true;
+            }
+        }
+    }
+    (levels, selected)
+}
+
+/// Mix an F32 context with Gaussian noise using one level per batch row.
+#[doc(hidden)]
+pub fn mix_context_noise(
+    context: Tensor,
+    levels: &Tensor,
+    selected: bool,
+    rng: &mut Rng,
+) -> folo_core::Result<Tensor> {
+    if !selected {
+        return Ok(context);
+    }
+    let noise = Tensor::randn_on(context.dims(), 0.0, 1.0, DType::F32, levels.device(), rng)?;
+    let tau = levels.reshape([levels.numel(), 1, 1, 1])?;
+    tau.rsub_scalar(1.0)?.mul(&context)?.add(&tau.mul(&noise)?)
+}
+
 /// Interpolate initial noise and clean targets at the sampled per-example times.
 pub(super) fn lerp_x_t(z0: &Tensor, x1: &Tensor, t: &Tensor, batch: usize) -> Result<(Tensor, Tensor)> {
     let t_4d = t.reshape([batch, 1, 1, 1])?;
@@ -341,18 +389,7 @@ impl FlowObjective {
 
         // 1. Logit-normal flow time t = sigmoid(u), u ~ N(mu, sigma^2), with optional exact t = 0.0
         //    boundary sampling so 1-step and step-0 of few-step Euler rollouts are densely supervised.
-        let mut u_vals = vec![0.0f32; b];
-        rng.fill_normal(&mut u_vals, cfg.logit_normal_mean, cfg.logit_normal_std);
-        let t_vals: Vec<f32> = u_vals
-            .into_iter()
-            .map(|u| {
-                if cfg.t_zero_prob > 0.0 && rng.next_f32() < cfg.t_zero_prob {
-                    0.0
-                } else {
-                    (1.0 / (1.0 + (-u).exp())).clamp(1e-4, 0.95)
-                }
-            })
-            .collect();
+        let t_vals = sample_flow_times(b, cfg.logit_normal_mean, cfg.logit_normal_std, cfg.t_zero_prob, rng);
         let t_dev = to_device_if_needed(Tensor::from_vec(t_vals, [b])?, device)?;
 
         // 2. Linear interpolant x_t = (1 - t) * z0 + t * x1, target velocity v* = x1 - z0.
@@ -362,26 +399,10 @@ impl FlowObjective {
         let v_target = x1_f32.sub(&z0)?;
 
         // 3. Context noise augmentation: tau ~ U(0, tau_cap) with prob context_noise_prob.
-        let mut tau_vals = vec![0.0f32; b];
-        let mut any_noise = false;
-        if cfg.context_noise_prob > 0.0 && tau_cap > 0.0 {
-            for tv in &mut tau_vals {
-                if rng.next_f32() < cfg.context_noise_prob {
-                    *tv = rng.uniform(0.0, tau_cap);
-                    any_noise = true;
-                }
-            }
-        }
+        let (tau_vals, any_noise) = sample_context_levels(b, cfg.context_noise_prob, tau_cap, rng);
         let tau_dev = to_device_if_needed(Tensor::from_vec(tau_vals, [b])?, device)?;
         let ctx_f32 = match_dtype(context, DType::F32)?;
-        let ctx_noisy = if any_noise {
-            let eps_c = Tensor::randn_on(ctx_f32.dims(), 0.0, 1.0, DType::F32, device, rng)?;
-            let tau_4d = tau_dev.reshape([b, 1, 1, 1])?;
-            let keep = tau_4d.rsub_scalar(1.0)?;
-            keep.mul(&ctx_f32)?.add(&tau_4d.mul(&eps_c)?)?
-        } else {
-            ctx_f32
-        };
+        let ctx_noisy = mix_context_noise(ctx_f32, &tau_dev, any_noise, rng)?;
 
         // 4. Optional CFG action dropout (handles both single-action and L-step action history tensors).
         let action_in = apply_cfg_dropout(
@@ -562,6 +583,19 @@ fn apply_cfg_dropout(
     if !dropped.iter().any(|&d| d) {
         return Ok(action.clone());
     }
+    mask_cfg_actions(action, cfg, context_len, &dropped, device)
+}
+
+/// Apply a per-example classifier-free guidance mask to an action or its complete history.
+#[doc(hidden)]
+pub fn mask_cfg_actions(
+    action: &Tensor,
+    cfg: &WorldActionConfig,
+    context_len: usize,
+    dropped: &[bool],
+    device: Device,
+) -> Result<Tensor> {
+    let batch = dropped.len();
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
             invalid_if!(
@@ -618,7 +652,9 @@ fn apply_cfg_dropout(
     }
 }
 
-fn build_binary_one_hot_weighted(
+/// Build weighted two-class termination targets from integer done flags.
+#[doc(hidden)]
+pub fn build_binary_one_hot_weighted(
     done_target: &Tensor,
     batch: usize,
     pos_weight: f32,

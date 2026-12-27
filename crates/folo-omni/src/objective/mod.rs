@@ -330,18 +330,8 @@ impl OmniObjective {
         let tau_cap = cfg.max_context_noise.min(mcfg.max_context_noise);
 
         // 1. Logit-normal flow time t = sigmoid(u), with t_zero_prob exact t = 0.0.
-        let mut u_vals = vec![0.0f32; b];
-        rng.fill_normal(&mut u_vals, cfg.logit_mean, cfg.logit_std);
-        let t_vals: Vec<f32> = u_vals
-            .into_iter()
-            .map(|u| {
-                if cfg.t_zero_prob > 0.0 && rng.next_f32() < cfg.t_zero_prob {
-                    0.0
-                } else {
-                    (1.0 / (1.0 + (-u).exp())).clamp(1e-4, 0.95)
-                }
-            })
-            .collect();
+        let t_vals =
+            folo_world::flow::sample_flow_times(b, cfg.logit_mean, cfg.logit_std, cfg.t_zero_prob, rng);
         let t_dev = to_device_f32(&t_vals, [b], device)?;
         let t_4d = t_dev.reshape([b, 1, 1, 1])?;
         let one_minus_t = t_4d.rsub_scalar(1.0)?;
@@ -357,28 +347,14 @@ impl OmniObjective {
         let v_target = x1_f32.sub(&z0)?;
 
         // 3. Context noise augmentation: tau ~ U(0, tau_cap) with prob context_noise_prob.
-        let mut tau_vals = vec![0.0f32; b];
-        let mut any_noise = false;
-        if cfg.context_noise_prob > 0.0 && tau_cap > 0.0 {
-            for tv in &mut tau_vals {
-                if rng.next_f32() < cfg.context_noise_prob {
-                    *tv = rng.uniform(0.0, tau_cap);
-                    any_noise = true;
-                }
-            }
-        }
+        let (tau_vals, any_noise) =
+            folo_world::flow::sample_context_levels(b, cfg.context_noise_prob, tau_cap, rng);
         let tau_dev = to_device_f32(&tau_vals, [b], device)?;
         let ctx_f32 = match_dtype(context, DType::F32)?;
         let c_last_clean = (cfg.motion_flow_weight > 0.0)
             .then(|| ctx_f32.narrow(1, c * (mcfg.context_len - 1), c))
             .transpose()?;
-        let ctx_noisy = if any_noise {
-            let eps_c = Tensor::randn_on(ctx_f32.dims(), 0.0, 1.0, DType::F32, device, rng)?;
-            let tau_4d = tau_dev.reshape([b, 1, 1, 1])?;
-            tau_4d.rsub_scalar(1.0)?.mul(&ctx_f32)?.add(&tau_4d.mul(&eps_c)?)?
-        } else {
-            ctx_f32
-        };
+        let ctx_noisy = folo_world::flow::mix_context_noise(ctx_f32, &tau_dev, any_noise, rng)?;
 
         // 4. Optional CFG action dropout (all slots) + suffix-only current-action dropout (slot L - 1).
         let action_after_cfg =
