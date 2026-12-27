@@ -7,7 +7,7 @@ vi.mock('$lib/inference/browser', async (importOriginal) => ({ ...(await importO
 import { hub } from '$lib/api/index';
 import { probeWasm } from '$lib/inference/browser';
 import Playground from '../Playground';
-import { openRoute, teardownRoute } from '../routeTestHarness.testing';
+import { openRoute, resetSubcase, teardownRoute } from '../routeTestHarness.testing';
 import { cleanupPlayground, makeDeferred, makeLiveApi, mountPlaygroundView, until } from './testHelpers';
 
 const pg = () => <Playground />;
@@ -25,6 +25,31 @@ describe('Playground same-origin wasm feature detection (#309)', () => {
     expect(globalThis.fetch).toBe(original);
     openRoute('/datasets', () => <div />);
     expect(globalThis.fetch).toBe(original);
+  });
+
+  it('releases the harness fallback when replacing a covered route with an unrelated route', () => {
+    const original = globalThis.fetch;
+    openRoute('/world', () => <div />);
+    expect(globalThis.fetch).not.toBe(original);
+    openRoute('/datasets', () => <div />);
+    expect(globalThis.fetch).toBe(original);
+    const custom: typeof fetch = async () => new Response(null, { status: 404 });
+    openRoute('/world', () => <div />);
+    vi.stubGlobal('fetch', custom);
+    openRoute('/datasets', () => <div />);
+    expect(globalThis.fetch).toBe(custom);
+  });
+
+  it.each([
+    ['teardownRoute', teardownRoute],
+    ['resetSubcase', resetSubcase],
+  ])('clears a cached definitive wasm probe result during %s', async (_name, cleanup) => {
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 404 }));
+    openRoute('/world', () => <div />);
+    expect(await probeWasm()).toBe(false);
+    cleanup();
+    openRoute('/world', () => <div />);
+    expect(await probeWasm()).toBeNull();
   });
 
   it('keeps optional checks offline and restores fetch after a later test stub', async () => {
