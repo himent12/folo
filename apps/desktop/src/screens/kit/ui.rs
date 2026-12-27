@@ -477,14 +477,7 @@ impl FoloApp {
         } else if loading {
             loading_panel(t, skel.0, skel.1)
         } else {
-            empty_panel(
-                t,
-                "icons/circle-alert.svg",
-                not_found,
-                "It may have been deleted.",
-                Tone::Neutral,
-                None,
-            )
+            empty_panel(t, "icons/circle-alert.svg", not_found, "It may have been deleted.", None)
         };
         self.page_frame(t, header, body, cx)
     }
@@ -504,7 +497,7 @@ impl FoloApp {
             .kit(window, cx)
             .nav_sec(key, "Connection settings", "icons/settings.svg", Route::Settings)
             .into_any_element();
-        let body = empty_panel(t, "icons/lock.svg", heading, body_text, Tone::Neutral, Some(settings));
+        let body = empty_panel(t, "icons/lock.svg", heading, body_text, Some(settings));
         self.page_frame(t, header, body, cx)
     }
 }

@@ -138,7 +138,7 @@ impl BenchUi<'_, '_, '_, '_> {
     }
     pub(super) fn retry_empty(&mut self, t: &Theme, k: &str, title: &str, msg: &str, f: impl AppFn) -> Div {
         let retry = self.retry(k, f);
-        empty_state(t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry)
+        toned_empty_state(t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry)
     }
     pub(super) fn del_confirm(&mut self, k: &str) -> AnyElement {
         let del_key = format!("{k}-del");

@@ -146,7 +146,6 @@ impl FoloApp {
             "icons/layers.svg",
             "No playable world models yet",
             help,
-            Tone::Neutral,
             Some(self.world_setup_action(window, cx)),
         )
     }

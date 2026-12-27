@@ -369,7 +369,7 @@ impl FoloApp {
         let stage_canvas: AnyElement = if let Some(img) = frame_img {
             image_canvas(t, Some(img), (stage_w, stage_h), Vec::new(), Fit::Contain, false, false)
         } else if missing_frame {
-            empty_state(
+            toned_empty_state(
                 t,
                 "icons/play.svg",
                 "No image for this step",
@@ -387,7 +387,6 @@ impl FoloApp {
                 "icons/play.svg",
                 "Ready to simulate",
                 "Start a session, then choose an action to advance one frame.",
-                Tone::Neutral,
             )
             .into_any_element()
         };

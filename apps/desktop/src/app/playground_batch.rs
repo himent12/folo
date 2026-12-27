@@ -119,10 +119,10 @@ impl FoloApp {
                 Ok((paths, truncated)) if !paths.is_empty() => {
                     this.apply_file_batch(paths, truncated, req, window, cx)
                 }
-                Ok(_) => this.toast(
+                Ok(_) => this.toast_detail(
                     Tone::Neutral,
                     empty_title,
-                    Some(format!("Use {} files.", super::IMAGE_FORMATS).into()),
+                    format!("Use {} files.", super::IMAGE_FORMATS),
                     cx,
                 ),
                 Err(e) => this.toast_api_err(e, cx),
@@ -199,10 +199,10 @@ impl FoloApp {
             ok
         });
         if supported.is_empty() {
-            return self.toast(
+            return self.toast_detail(
                 Tone::Neutral,
                 "No supported images selected",
-                Some(format!("Use {} files.", super::IMAGE_FORMATS).into()),
+                format!("Use {} files.", super::IMAGE_FORMATS),
                 cx,
             );
         }
@@ -211,10 +211,10 @@ impl FoloApp {
             return;
         }
         if rejected > 0 {
-            self.toast(
+            self.toast_detail(
                 Tone::Info,
                 format!("Skipped {}", counted(rejected as u64, "unsupported file", "unsupported files")),
-                Some(format!("Supported: {}.", super::IMAGE_FORMATS).into()),
+                format!("Supported: {}.", super::IMAGE_FORMATS),
                 cx,
             );
         }
@@ -223,10 +223,10 @@ impl FoloApp {
         }
         truncate_batch(&mut supported, &mut truncated);
         if truncated > 0 {
-            self.toast(
+            self.toast_detail(
                 Tone::Info,
                 format!("Loaded first {MAX_BATCH_FILES} images"),
-                Some(format!("{} additional images were skipped.", int(truncated as u64)).into()),
+                format!("{} additional images were skipped.", int(truncated as u64)),
                 cx,
             );
         }
@@ -248,13 +248,13 @@ impl FoloApp {
     /// Loads up to 6 validation images from the active sample dataset as a Playground batch.
     pub fn load_play_demo_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(why) = self.open_image_blocked() {
-            return self.toast(Tone::Neutral, "Can't load a batch yet", Some(why.into()), cx);
+            return self.toast_detail(Tone::Neutral, "Can't load a batch yet", why, cx);
         }
         let Some(ds_id) = self.play_sample_dataset() else {
-            return self.toast(
+            return self.toast_detail(
                 Tone::Neutral,
                 "No validation samples available",
-                Some("Select a model with a matching dataset, or pick local images/folders.".into()),
+                "Select a model with a matching dataset, or pick local images/folders.",
                 cx,
             );
         };
@@ -278,9 +278,7 @@ impl FoloApp {
                 }
                 match r {
                     Ok(page) => this.install_dataset_batch(&ds_id, &page.images, cx),
-                    Err(e) => {
-                        this.toast(Tone::Danger, "Could not load batch samples", Some(e.message.into()), cx)
-                    }
+                    Err(e) => this.toast_detail(Tone::Danger, "Could not load batch samples", e.message, cx),
                 }
             },
         );
@@ -289,10 +287,10 @@ impl FoloApp {
     fn install_dataset_batch(&mut self, ds_id: &str, imgs: &[ImageInfo], cx: &mut Context<Self>) {
         let samples = pick_val_samples(imgs, 6);
         if samples.len() < 2 {
-            return self.toast(
+            return self.toast_detail(
                 Tone::Neutral,
                 "Need at least 2 validation images for a batch",
-                Some("Pick multiple local images or open a folder instead.".into()),
+                "Pick multiple local images or open a folder instead.",
                 cx,
             );
         }
@@ -433,7 +431,7 @@ impl FoloApp {
                     slot.status = BatchItemStatus::Failed(e.message.clone());
                 }
                 if thumb.is_some() {
-                    self.toast(Tone::Danger, "Could not open the image", Some(e.message.into()), cx);
+                    self.toast_detail(Tone::Danger, "Could not open the image", e.message, cx);
                 } else {
                     self.toast_api_err(e, cx);
                 }
@@ -650,10 +648,10 @@ impl FoloApp {
                 .count();
             if failed > 0 {
                 let done = self.batch_view().fresh_items().count();
-                self.toast(
+                self.toast_detail(
                     Tone::Warning,
                     "Batch run finished with errors",
-                    Some(format!("{done} succeeded · {failed} failed").into()),
+                    format!("{done} succeeded · {failed} failed"),
                     cx,
                 );
             }
@@ -669,7 +667,7 @@ impl FoloApp {
     ) {
         match built {
             Some(res) => self.save_text_export(res, titles.0, titles.1, cx),
-            None => self.toast(Tone::Neutral, empty.0, Some(empty.1.into()), cx),
+            None => self.toast_detail(Tone::Neutral, empty.0, empty.1, cx),
         }
     }
 

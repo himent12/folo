@@ -31,7 +31,6 @@ impl FoloApp {
                 "icons/zap.svg",
                 "No RL runs yet",
                 "Configure a base model and environments in Studio, then launch RL training.",
-                Tone::Neutral,
                 None,
             ),
             Load::Ready(runs) => {

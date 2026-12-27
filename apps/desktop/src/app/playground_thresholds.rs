@@ -141,7 +141,7 @@ impl FoloApp {
 
     fn note_thresholds_applied(&mut self, title: &'static str, note: String, cx: &mut Context<Self>) {
         (self.play_thresholds.import_error, self.play_thresholds.import_note) = (None, Some(note.clone()));
-        self.toast(Tone::Success, title, Some(note.into()), cx);
+        self.toast_detail(Tone::Success, title, note, cx);
     }
 
     fn set_threshold_import_error(&mut self, err: String, cx: &mut Context<Self>) {
@@ -276,7 +276,7 @@ impl FoloApp {
     ) {
         match res {
             Ok((json, summary)) => self.copy_toast(json, Tone::Success, ok_title, Some(summary.into()), cx),
-            Err(e) => self.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx),
+            Err(e) => self.toast_detail(Tone::Danger, err_title, e.to_string(), cx),
         }
     }
 
@@ -395,7 +395,7 @@ impl FoloApp {
                             )
                         };
                         this.store.calibrations.insert(model_id, Load::Ready(cal));
-                        this.toast(tone, title, Some(body.into()), cx);
+                        this.toast_detail(tone, title, body, cx);
                     }
                     Err(err) => {
                         this.store.calibrations.insert(model_id, Load::Failed(err));

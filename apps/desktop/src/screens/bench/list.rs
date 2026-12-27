@@ -131,7 +131,6 @@ impl FoloApp {
             "icons/lock.svg",
             "This server has no vision benchmarks",
             "Benchmarks need a real folo serve: the demo server (folo serve --mock) has none. Start folo serve without --mock, connect to another server, or use the built-in demo.",
-            Tone::Neutral,
             Some(settings),
         )
     }
@@ -266,7 +265,6 @@ impl FoloApp {
                     "icons/target.svg",
                     "No benchmarks yet",
                     "A benchmark copies a dataset split, freezes it, and grades any model on it: accuracy, how much survives low light, blur or haze, whether its confidences can be trusted, and whether it could label new images by itself.",
-                    Tone::Neutral,
                     None,
                 ),
                 Some(l) => {
@@ -285,7 +283,6 @@ impl FoloApp {
                                     "icons/list-filter.svg",
                                     "No benchmarks match",
                                     "Try another status filter or search term.",
-                                    Tone::Neutral,
                                 )
                                 .child(reset),
                             )

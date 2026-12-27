@@ -85,7 +85,7 @@ impl FoloApp {
             PerClass::NoMetrics(e) | PerClass::Rows(e, _) => Some(*e),
             _ => None,
         };
-        let empty = |title, msg, tone| empty_state(&t, "icons/chart-line.svg", title, msg, tone);
+        let empty = |title, msg, tone| toned_empty_state(&t, "icons/chart-line.svg", title, msg, tone);
         let body = match state {
             PerClass::Failed(message) => {
                 let retry = self.kit(window, cx).retry("per-class-retry", |this, _, cx| this.retry_all(cx));

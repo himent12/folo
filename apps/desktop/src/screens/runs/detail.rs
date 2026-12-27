@@ -610,7 +610,7 @@ impl FoloApp {
                         cx,
                     );
                 }
-                Err(e) => this.toast(Tone::Danger, "Couldn't get the command", Some(e.message.into()), cx),
+                Err(e) => this.toast_detail(Tone::Danger, "Couldn't get the command", e.message, cx),
             },
         );
     }

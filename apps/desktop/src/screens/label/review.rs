@@ -115,7 +115,7 @@ impl FoloApp {
                         this.retry_label_job(&jid, cx)
                     })
                     .into_any_element();
-                return empty_panel(
+                return toned_empty_panel(
                     t,
                     "icons/circle-alert.svg",
                     "Could not load images",
@@ -142,7 +142,6 @@ impl FoloApp {
                 "icons/images.svg",
                 "No images in this job yet",
                 "Add a folder of JPEG, PNG, BMP, or WebP images on the server's machine, then run an agent to generate draft boxes.",
-                Tone::Neutral,
                 cta,
             );
         }
@@ -258,7 +257,6 @@ impl FoloApp {
                         "icons/list-filter.svg",
                         "No images match this filter",
                         "Switch status filter or clear the class filter to review other images.",
-                        Tone::Neutral,
                         Some(hstack(8.).child(reset).children(jump_unlabeled).into_any_element()),
                     ),
                 )

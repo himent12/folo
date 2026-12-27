@@ -207,7 +207,6 @@ impl FoloApp {
                     "icons/image.svg",
                     "No evaluation yet",
                     &format!("Predictions on up to 8 fixed {images} images appear after the first epoch."),
-                    Tone::Neutral,
                 ))
                 .into_any_element(),
             Some(Load::Ready(s)) => {

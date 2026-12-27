@@ -32,7 +32,6 @@ impl FoloApp {
                     "icons/activity.svg",
                     "No runs yet",
                     "Runs you start appear here with their progress and best mAP.",
-                    Tone::Neutral,
                 ))
                 .into_any_element(),
             Load::Ready(runs) => {
@@ -142,7 +141,6 @@ impl FoloApp {
                     "icons/box.svg",
                     "No models yet",
                     "Finished runs save their best weights here.",
-                    Tone::Neutral,
                 ))
                 .into_any_element(),
             Load::Ready(models) => 'card: {
@@ -168,7 +166,7 @@ impl FoloApp {
                         "Evaluated models trained here show up per dataset."
                     };
                     break 'card div()
-                        .child(empty_state(&t, "icons/box.svg", "Nothing to compare yet", msg, Tone::Neutral))
+                        .child(empty_state(&t, "icons/box.svg", "Nothing to compare yet", msg))
                         .into_any_element();
                 }
                 let wide = !self.tables_beside(window);

@@ -604,10 +604,10 @@ impl FoloApp {
             move |api| api.world_export_model(&id, &spec),
             |this, res, cx| {
                 let (v, u) = bytes(res.bytes);
-                this.toast(
+                this.toast_detail(
                     Tone::Success,
                     format!("Exported {} ({v} {u})", res.format.label()),
-                    Some(res.path.into()),
+                    res.path,
                     cx,
                 );
             },

@@ -337,10 +337,10 @@ impl FoloApp {
                             this.rl.selected_env_ids.insert(id.clone());
                             this.rl_ensure_env_preview(id, cx);
                         }
-                        this.toast(
+                        this.toast_detail(
                             Tone::Success,
                             format!("Generated {new_count} RL environments"),
-                            Some(format!("Designed by {agent_name}").into()),
+                            format!("Designed by {agent_name}"),
                             cx,
                         );
                     }
@@ -376,7 +376,7 @@ impl FoloApp {
                         this.toast(Tone::Neutral, "Deleted RL environment", None, cx);
                     }
                     Err(e) => {
-                        this.toast(Tone::Danger, "Could not delete environment", Some(e.message.into()), cx);
+                        this.toast_detail(Tone::Danger, "Could not delete environment", e.message, cx);
                     }
                 }
             },
@@ -517,7 +517,7 @@ impl FoloApp {
                         this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx);
                     }
                     Err(e) => {
-                        this.toast(Tone::Danger, "Could not stop RL run", Some(e.message.into()), cx);
+                        this.toast_detail(Tone::Danger, "Could not stop RL run", e.message, cx);
                     }
                 }
             },
@@ -549,7 +549,7 @@ impl FoloApp {
                         this.toast(Tone::Neutral, "Deleted RL run", None, cx);
                     }
                     Err(e) => {
-                        this.toast(Tone::Danger, "Could not delete RL run", Some(e.message.into()), cx);
+                        this.toast_detail(Tone::Danger, "Could not delete RL run", e.message, cx);
                     }
                 }
             },
@@ -576,7 +576,7 @@ impl FoloApp {
                         this.toast(Tone::Neutral, "Deleted RL policy", None, cx);
                     }
                     Err(e) => {
-                        this.toast(Tone::Danger, "Could not delete RL policy", Some(e.message.into()), cx);
+                        this.toast_detail(Tone::Danger, "Could not delete RL policy", e.message, cx);
                     }
                 }
             },
@@ -832,7 +832,7 @@ impl FoloApp {
                     run_id.to_string()
                 };
                 *completed_id = Some(run_id.to_string());
-                self.toast(Tone::Danger, format!("{name} failed"), Some(f.error.into()), cx);
+                self.toast_detail(Tone::Danger, format!("{name} failed"), f.error, cx);
             }
             RlEvent::Stopped => {
                 if let Some(r) = run_mut {

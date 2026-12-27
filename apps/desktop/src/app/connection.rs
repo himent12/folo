@@ -444,10 +444,10 @@ impl FoloApp {
                     this.start_error = Some(e.clone().into());
                 }
                 if let Some(e) = spawn_err.filter(|_| say) {
-                    this.toast(
+                    this.toast_detail(
                         Tone::Danger,
                         "Couldn't start folo serve",
-                        Some(format!("{e}. Start one yourself, or pick Built-in demo in Settings.").into()),
+                        format!("{e}. Start one yourself, or pick Built-in demo in Settings."),
                         cx,
                     );
                 }
@@ -481,7 +481,7 @@ impl FoloApp {
                 },
             ),
         };
-        self.toast(Tone::Info, title, Some(body.into()), cx);
+        self.toast_detail(Tone::Info, title, body, cx);
     }
 
     pub fn connection_lost(&mut self, cx: &mut Context<Self>) {

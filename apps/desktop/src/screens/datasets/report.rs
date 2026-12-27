@@ -232,10 +232,10 @@ impl FoloApp {
     ) {
         let Some(ds) = self.store.dataset.get(ds_id).and_then(|l| l.ready()).cloned() else { return };
         let Some(stats) = ds.stats.as_ref() else {
-            self.toast(
+            self.toast_detail(
                 Tone::Neutral,
                 "No statistics to export",
-                Some("Wait for the dataset scan to finish first.".into()),
+                "Wait for the dataset scan to finish first.",
                 cx,
             );
             return;
@@ -243,7 +243,7 @@ impl FoloApp {
         let content = match build(&ds, stats, self.store.issues.get(ds_id).and_then(|l| l.ready())) {
             Ok(s) => s,
             Err(e) => {
-                self.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx);
+                self.toast_detail(Tone::Danger, err_title, e.to_string(), cx);
                 return;
             }
         };

@@ -286,7 +286,6 @@ impl FoloApp {
                 "icons/git-compare-arrows.svg",
                 "Need 2 models to compare",
                 "Finish at least two training runs to compare summary metrics and per-class AP deltas.",
-                Tone::Neutral,
             ));
             return self.page_frame(&t, header, empty, cx);
         }
@@ -690,7 +689,6 @@ impl FoloApp {
                     "icons/bar-chart-3.svg",
                     "No per-class scores available",
                     "Only classes with labeled examples in the evaluation split have scores.",
-                    Tone::Neutral,
                 )
             };
             return p.child(empty).into_any_element();

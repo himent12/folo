@@ -99,7 +99,6 @@ impl FoloApp {
                         } else {
                             "Train a world model on one of your episode datasets."
                         },
-                        Tone::Neutral,
                     ),
                 )
                 .into_any_element(),

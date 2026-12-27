@@ -444,7 +444,7 @@ impl FoloApp {
                 this.toast(Tone::Neutral, "Stopping labeling run", None, cx);
             }
             Err(e) if e.code == "label_job_not_active" => this.refresh_label_jobs(cx),
-            Err(e) => this.toast(Tone::Danger, "Couldn't stop labeling", Some(e.message.into()), cx),
+            Err(e) => this.toast_detail(Tone::Danger, "Couldn't stop labeling", e.message, cx),
         });
     }
 
@@ -475,7 +475,7 @@ impl FoloApp {
                 }
                 this.toast(Tone::Info, format!("Deleted {name}"), None, cx);
             }
-            Err(e) => this.toast(Tone::Danger, format!("Couldn't delete {name}"), Some(e.message.into()), cx),
+            Err(e) => this.toast_detail(Tone::Danger, format!("Couldn't delete {name}"), e.message, cx),
         });
     }
 
@@ -761,10 +761,10 @@ impl FoloApp {
                             this.label.new_job = None;
                             this.route_pending = Some(Route::LabelJob(id));
                         }
-                        this.toast(
+                        this.toast_detail(
                             Tone::Accent,
                             format!("Created {title}"),
-                            Some(crate::ui::counted(n_cls as u64, "class", "classes").into()),
+                            crate::ui::counted(n_cls as u64, "class", "classes"),
                             cx,
                         );
                     }

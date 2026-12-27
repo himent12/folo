@@ -44,7 +44,6 @@ impl FoloApp {
                 "icons/circle-alert.svg",
                 "Labeling job not found",
                 &format!("No labeling job `{id}` exists on this server."),
-                Tone::Neutral,
                 None,
             );
             return self.page_frame(&t, header, body, cx);

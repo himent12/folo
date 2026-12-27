@@ -157,7 +157,7 @@ impl FoloApp {
                     }
                 };
                 let first = self.first_step_button("models-first", step, window, cx);
-                empty_panel(&t, "icons/box.svg", "No models yet", msg, Tone::Neutral, first)
+                empty_panel(&t, "icons/box.svg", "No models yet", msg, first)
             }
             Some(l) => {
                 let total = l.len();
@@ -196,7 +196,6 @@ impl FoloApp {
                                 "icons/list-filter.svg",
                                 "No models match",
                                 "Try another architecture or clear the search filter.",
-                                Tone::Neutral,
                             )
                             .child(clear),
                         )

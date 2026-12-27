@@ -122,7 +122,6 @@ impl FoloApp {
                     "icons/sparkles.svg",
                     "No labeling jobs yet",
                     "Point a job at a folder of unlabeled images, name the classes, let Claude Code, Codex or Antigravity draw the draft boxes, then review and export a YOLO dataset.",
-                    Tone::Neutral,
                     Some(cta),
                 )
             }
@@ -143,7 +142,6 @@ impl FoloApp {
                                 "icons/list-filter.svg",
                                 "No labeling jobs match",
                                 "Try another status filter or search term.",
-                                Tone::Neutral,
                             )
                             .child(reset),
                         )

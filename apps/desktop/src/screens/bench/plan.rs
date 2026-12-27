@@ -112,7 +112,6 @@ impl FoloApp {
                     "icons/sliders-horizontal.svg",
                     "Unchanged images only",
                     "This plan runs no conditions, so no entry has a robustness axis.",
-                    Tone::Neutral,
                 ),
             );
             return vstack(16.).children(design).child(plan).into_any_element();

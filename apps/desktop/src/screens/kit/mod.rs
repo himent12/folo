@@ -8,7 +8,7 @@ pub mod prelude {
     pub(crate) use super::elems;
     pub use super::{
         ClickBgExt, empty_panel, error_note, hbetween, hstack, hwrap, loading_panel, muted_wrap, sm, sm_tnum,
-        sm_wrap, tip0, titled_loading_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
+        sm_wrap, tip0, titled_loading_panel, toned_empty_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
     };
     pub use folo_ui::prelude::FluentBuilder;
     pub use folo_ui::{
@@ -157,9 +157,7 @@ pub fn compare_need_two(
 ) -> Div {
     vstack(16.).pair(
         chips_bar,
-        panel(t).child(
-            empty_state(t, "icons/git-compare-arrows.svg", title, desc, Tone::Neutral).child(back_btn),
-        ),
+        panel(t).child(empty_state(t, "icons/git-compare-arrows.svg", title, desc).child(back_btn)),
     )
 }
 pub fn compare_make_baseline(ids: &mut Vec<String>, id: &str) -> bool {
@@ -274,7 +272,19 @@ pub fn tip(
 pub fn tip0(s: impl Str) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
     crate::controls::tip(s, None)
 }
+/// A neutral placeholder in a panel, optionally followed by an action.
 pub fn empty_panel(
+    t: &Theme,
+    ic: &'static str,
+    title: &str,
+    body: &str,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    toned_empty_panel(t, ic, title, body, Tone::Neutral, action)
+}
+
+/// A panel with a status-specific placeholder and optional action.
+pub fn toned_empty_panel(
     t: &Theme,
     ic: &'static str,
     title: &str,
@@ -282,7 +292,7 @@ pub fn empty_panel(
     tone: Tone,
     action: Option<AnyElement>,
 ) -> AnyElement {
-    panel(t).child(empty_state(t, ic, title, body, tone).children(action)).into_any_element()
+    panel(t).child(crate::ui::toned_empty_state(t, ic, title, body, tone).children(action)).into_any_element()
 }
 /// Rounded inline danger notice with icon, message, and optional secondary hint.
 pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div {

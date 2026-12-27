@@ -83,10 +83,10 @@ impl FoloApp {
             return;
         }
         if self.run_compare.ids.len() >= RUN_COMPARE_MAX {
-            self.toast(
+            self.toast_detail(
                 Tone::Info,
                 format!("Up to {RUN_COMPARE_MAX} runs can be compared at once"),
-                Some("Remove a selected run first to add another.".into()),
+                "Remove a selected run first to add another.",
                 cx,
             );
             return;
