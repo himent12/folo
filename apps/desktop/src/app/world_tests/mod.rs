@@ -31,6 +31,7 @@ pub(super) struct WorldSpyBackend {
     pub(super) fail_next_create: AtomicBool,
     pub(super) fail_next_frame: AtomicBool,
     pub(super) fail_next_run_metrics: AtomicBool,
+    pub(super) fail_next_runs: AtomicBool,
     pub(super) episode_gate: Mutex<Option<Arc<CallGate>>>,
     pub(super) frame_requests: Mutex<Vec<(String, u32)>>,
     pub(super) fail_next_episode_frame: AtomicBool,
@@ -58,6 +59,7 @@ impl WorldSpyBackend {
             fail_next_create: Default::default(),
             fail_next_frame: Default::default(),
             fail_next_run_metrics: Default::default(),
+            fail_next_runs: Default::default(),
             episode_gate: Default::default(),
             frame_requests: Default::default(),
             fail_next_episode_frame: Default::default(),
@@ -156,6 +158,9 @@ impl Backend for WorldSpyBackend {
     }
     fn world_runs(&self) -> ApiResult<WorldRunList> {
         self.runs_poll_count.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_runs.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::new("internal", "Run list temporarily unavailable"));
+        }
         let snapshot = self.runs_override.lock().unwrap().clone().map_or_else(|| self.inner.world_runs(), Ok);
         CallGate::pause_slot(&self.runs_gate);
         snapshot

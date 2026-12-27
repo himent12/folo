@@ -183,6 +183,8 @@ pub struct WorldState {
     pub runs_polling: bool,
     /// A successful mutation made the outstanding list snapshot obsolete.
     pub(super) runs_refresh_queued: bool,
+    /// The displayed run list is provisional or its latest refresh failed.
+    pub(crate) runs_stale: bool,
     pub metrics_polling: HashSet<String>,
     /// Runs whose last good diagnostic snapshot survived a failed refresh.
     pub(crate) metrics_stale: HashSet<String>,
@@ -241,6 +243,7 @@ impl Default for WorldState {
             busy_runs: HashSet::new(),
             runs_polling: false,
             runs_refresh_queued: false,
+            runs_stale: false,
             metrics_polling: HashSet::new(),
             metrics_stale: HashSet::new(),
             metrics_refresh_queued: HashSet::new(),

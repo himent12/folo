@@ -470,6 +470,7 @@ impl FoloApp {
                             // Datasets can be ready before the first run list. Keep the
                             // acknowledged run visible while the full list catches up.
                             this.world.runs = Load::Ready(WorldRunList { runs: vec![run] });
+                            this.world.runs_stale = true;
                             this.refresh_world_runs(cx);
                         }
                         this.world.selected_run_id = Some(id.clone());

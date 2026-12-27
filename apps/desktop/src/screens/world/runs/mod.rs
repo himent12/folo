@@ -68,6 +68,21 @@ impl FoloApp {
         };
 
         let new_run_form = self.world_new_run_form_panel(t, window, cx);
+        let incomplete = self.world.runs_stale.then(|| {
+            if self.world.runs_polling {
+                return sm(t.text_secondary, "Refreshing run history…").into_any_element();
+            }
+            let retry = self.kit(window, cx).retry("world-runs-retry", |this, _, cx| {
+                this.refresh_world_runs(cx);
+                cx.notify();
+            });
+            hwrap(space::S_2)
+                .pair(
+                    sm(t.danger_text, "Couldn’t refresh run history. Some runs may be missing.").wrap(),
+                    retry,
+                )
+                .into_any_element()
+        });
         let hdr = || panel_header(t, "World Training Runs").child(new_btn);
         let table_panel = match &self.world.runs {
             Load::Loading | Load::Idle => titled_loading_panel(t, hdr(), "world-runs-load", 3),
@@ -78,7 +93,7 @@ impl FoloApp {
                     empty_state(
                         t,
                         "icons/activity.svg",
-                        "No world training runs",
+                        if self.world.runs_stale { "No cached runs" } else { "No world training runs" },
                         if needs_dataset {
                             "Generate an episode dataset before starting your first training run."
                         } else {
@@ -192,6 +207,7 @@ impl FoloApp {
 
         vstack(space::S_4)
             .children(new_run_form)
+            .children(incomplete)
             .child(table_panel)
             .children(metrics_panel)
             .into_any_element()

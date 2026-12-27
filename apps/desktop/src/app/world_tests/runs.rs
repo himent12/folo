@@ -553,11 +553,21 @@ fn a_run_created_during_the_initial_list_read_survives_the_delayed_empty_reply()
     h.step_cx(1, |t, cx| t.world_submit_new_run_form(cx));
     let id = h.upd(|t| t.world.selected_run_id.clone()).expect("new run is selected");
     assert!(h.upd(|t| t.world_runs().iter().any(|r| r.id == id)));
+    // If the new run stops before the first full list arrives there may be no
+    // more automatic polls. A failed reconciliation must stay recoverable.
+    h.step_cx(1, |t, cx| t.world_stop_run(id.clone(), cx));
+    api.fail_next_runs.store(true, Ordering::SeqCst);
     release.send(()).unwrap();
     h.settle();
     assert_eq!(api.runs_poll_count.load(Ordering::SeqCst), polls + 2);
+    h.check(|t| t.world.runs_stale && !t.world.has_active_run() && t.world_runs()[0].id == id);
+    h.assert_mounted(&["world-runs-retry"]);
+    h.activate_settle("world-runs-retry");
+    assert_eq!(api.runs_poll_count.load(Ordering::SeqCst), polls + 3);
+    assert!(!h.is_mounted("world-runs-retry"));
     h.check(|t| {
-        t.world_runs().len() == previous + 1
+        !t.world.runs_stale
+            && t.world_runs().len() == previous + 1
             && t.world_runs().iter().any(|r| r.id == id)
             && t.world.selected_run_id.as_ref() == Some(&id)
             && t.world.run_metrics[&id].ready().is_some()

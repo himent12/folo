@@ -378,7 +378,8 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn refresh_world_runs(&mut self, cx: &mut Context<Self>) {
+    /// Refresh the run list without discarding usable rows while the request is pending.
+    pub(crate) fn refresh_world_runs(&mut self, cx: &mut Context<Self>) {
         if !self.world_on() || self.hold_loading || self.world.runs_polling {
             return;
         }
@@ -407,6 +408,8 @@ impl FoloApp {
                     Err(e) => {
                         if initial {
                             this.world.runs = Load::Failed(e);
+                        } else {
+                            this.world.runs_stale = true;
                         }
                         return;
                     }
@@ -431,6 +434,7 @@ impl FoloApp {
                 if lost_selection {
                     this.world.selected_run_id = next_list.runs.first().map(|r| r.id.clone());
                 }
+                this.world.runs_stale = false;
                 this.world.runs = Load::Ready(next_list);
                 if !newly_terminal.is_empty() {
                     this.refresh_world_models(cx);
