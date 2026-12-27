@@ -20,7 +20,6 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 from _common import (  # noqa: E402,F401
     IMAGE_EXTS, acquire_file_lock as _acquire_file_lock, cli, read_json, release_file_lock as _release_file_lock,
 )
-from _shared import load_forbidden_set  # noqa: E402
 
 DEFAULT_MODEL = "vit_large_patch14_reg4_dinov2.lvd142m"
 DEFAULT_LICENSE = "Apache-2.0"
@@ -49,7 +48,16 @@ def check_val2017_guard(paths: Iterable[Path], *, allow_val: bool = False) -> No
 
 def load_val_blocklist(val_annotations: Path | None = None, val_images_dir: Path | None = None) -> set[str]:
     """Collect lowercase image filename stems from optional COCO val annotations or val image dir."""
-    return load_forbidden_set(val_annotations=val_annotations, val_images_dir=val_images_dir)[1]
+    # VFM indexes files by stem only. Annotation IDs can be nonnumeric or absent.
+    stems: set[str] = set()
+    if val_annotations is not None:
+        images = read_json(val_annotations).get("images", [])
+        stems.update(Path(str(name)).stem.lower() for im in images if (name := im.get("file_name")))
+    if val_images_dir is not None:
+        if not val_images_dir.is_dir():
+            raise FileNotFoundError(f"--val-images-dir is not a directory: {val_images_dir}")
+        stems.update(p.stem.lower() for p in val_images_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+    return stems
 
 
 def discover_images(

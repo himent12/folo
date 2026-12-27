@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, math, re, sys
+import json, re, sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -207,12 +207,6 @@ def validate_score(raw: Any, label: str, err_prefix: str) -> float:
     if score < 0.0 or score > 1.0:
         raise ValueError(f"{err_prefix} score must be in [0, 1], got {score}")
     return score
-
-
-def validate_dims_finite(bw: float, bh: float, err_msg: str) -> None:
-    """Ensure finite box widths/heights and area without float64 overflow."""
-    if not (math.isfinite(bw) and math.isfinite(bh) and math.isfinite(bw * bh)):
-        raise ValueError(err_msg)
 
 
 def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) -> None:

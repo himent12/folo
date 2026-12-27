@@ -58,6 +58,15 @@ class ExtractVfmDinov2Tests(TempDirCase):
         np.testing.assert_allclose(out[:, :, 2], np.broadcast_to(oy[:, None], (3, 4)), atol=1e-5)
         np.testing.assert_allclose(out[:, :, 3], 2.0 * ox[None, :] - 0.5 * oy[:, None], atol=1e-5)
 
+    def test_vfm_blocklist_uses_stems_without_parsing_ids(self) -> None:
+        val_dir = self.root / "images"
+        val_dir.mkdir()
+        (val_dir / "\u00b2.jpg").touch()
+        self.assertEqual(vfm.load_val_blocklist(val_images_dir=val_dir), {"\u00b2"})
+        ann = self.root / "annotations.json"
+        ann.write_text(json.dumps({"images": [{"id": "alpha", "file_name": "Img.PNG"}]}), encoding="utf-8")
+        self.assertEqual(vfm.load_val_blocklist(ann, val_dir), {"img", "\u00b2"})
+
     def test_strict_val2017_guard_and_allow_val_override(self) -> None:
         val_dir = self.root / "coco" / "val2017"
         val_dir.mkdir(parents=True)

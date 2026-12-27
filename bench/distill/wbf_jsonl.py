@@ -8,7 +8,7 @@ mathematical parity with COCO results JSON fusion.
 
 from __future__ import annotations
 
-import sys, time
+import math, sys, time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Sequence
@@ -21,7 +21,7 @@ from _shared import (  # noqa: E402,F401
     INPUT_FORMATS, KNOWN_NON_PREDICTION_EVENTS, detect_input_format, extract_basename as _extract_basename,
     has_val2017_component as _has_val2017_component, is_forbidden_jsonl_image as _is_forbidden_jsonl_image,
     load_jsonl_predictions, raise_val_leakage, require_dict_keys, resolve_input_format,
-    validate_dims_finite, validate_score,
+    validate_score,
 )
 
 
@@ -114,7 +114,9 @@ def fuse_jsonl_records(
                 x1, y1, x2, y2 = (_to_finite_float(b[k], f"{prefix}.{k}") for k in ("x1", "y1", "x2", "y2"))
                 if x2 < x1 or y2 < y1:
                     raise ValueError(f"{blbl} must satisfy x2 >= x1 and y2 >= y1, got ({x1}, {y1}, {x2}, {y2})")
-                validate_dims_finite(x2 - x1, y2 - y1, f"{blbl} box dimensions or area overflow float64: ({x1}, {y1}, {x2}, {y2})")
+                bw, bh = x2 - x1, y2 - y1
+                if not (math.isfinite(bw) and math.isfinite(bh) and math.isfinite(bw * bh)):
+                    raise ValueError(f"{blbl} box dimensions or area overflow float64: ({x1}, {y1}, {x2}, {y2})")
                 parsed_boxes.append((cls_id, x1, y1, x2, y2, score))
 
             model_box_count += len(parsed_boxes)
