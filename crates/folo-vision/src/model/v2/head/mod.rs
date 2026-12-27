@@ -9,12 +9,12 @@
 
 mod branches;
 
-use folo_core::{Tensor, is_grad_enabled, with_no_grad};
+use folo_core::autograd::ForwardModes;
+use folo_core::{Tensor, is_grad_enabled};
 use folo_nn::{Error, Forward, Module, Result, init};
-use rayon::prelude::*;
 
 use crate::model::blocks::{Fuse, Init};
-use crate::model::head::LEVELS;
+use crate::model::head::{LEVELS, branch_modes, run_branches};
 use crate::model::init::LayerInit;
 
 use super::config::MAL_CLS_BIAS_PRIOR;
@@ -251,24 +251,15 @@ impl LazyAlignHead {
         }
     }
 
-    fn run_levels<T: Send>(cpu_eval: bool, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-        if cpu_eval {
-            (0..3).into_par_iter().map(|i| with_no_grad(|| f(i))).collect()
-        } else {
-            (0..3).map(f).collect()
-        }
-    }
-
     fn run_box_cls_levels<B: Send, C: Send>(
-        cpu_eval: bool,
+        modes: Option<ForwardModes>,
         run_box: impl Fn(usize) -> Result<B> + Sync,
         run_cls: impl Fn(usize) -> Result<C> + Sync,
     ) -> Result<(Vec<B>, Vec<C>)> {
-        let (b, c) = if cpu_eval {
-            let (rb, rc) = (&run_box, &run_cls);
-            rayon::join(|| Self::run_levels(true, rb), || Self::run_levels(true, rc))
+        let (b, c) = if modes.is_some() {
+            rayon::join(|| run_branches(modes, 3, &run_box), || run_branches(modes, 3, &run_cls))
         } else {
-            (Self::run_levels(false, run_box), Self::run_levels(false, run_cls))
+            (run_branches(None, 3, run_box), run_branches(None, 3, run_cls))
         };
         Ok((b?, c?))
     }
@@ -279,9 +270,9 @@ impl LazyAlignHead {
             let (bx, cx, ix, _) = self.forward_with_aux(feats, false)?;
             return Ok((bx, cx, ix));
         }
-        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let modes = branch_modes(feats);
         let (box_outs, cls_outs) = Self::run_box_cls_levels(
-            cpu_eval,
+            modes,
             |i| self.run_box_level(i, feats[i], true, None),
             |i| {
                 let (b, _, h, w) = feats[i].dims4()?;
@@ -303,10 +294,10 @@ impl LazyAlignHead {
             let (bx, cx, ix) = self.forward(feats)?;
             return Ok((bx, cx, ix, Vec::new()));
         };
-        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let modes = branch_modes(feats);
         let want_cls_feat = fdr.cls_proj.is_some();
         let (box_res, cls_res) = Self::run_box_cls_levels(
-            cpu_eval,
+            modes,
             |i| self.levels[i].box_branch.forward_box_iou_with_feat(feats[i]),
             |i| {
                 if want_cls_feat {
@@ -317,7 +308,7 @@ impl LazyAlignHead {
                 }
             },
         )?;
-        let per_level = Self::run_levels(cpu_eval, |i| {
+        let per_level = run_branches(modes, 3, |i| {
             let (b, _, h, w) = feats[i].dims4()?;
             let (bx0, iou0, feat_box) = &box_res[i];
             let (cx0, feat_cls) = &cls_res[i];
@@ -373,9 +364,9 @@ impl LazyAlignHead {
         feats: [&Tensor; 3],
         record_aux: bool,
     ) -> Result<CrossHeadAuxOutputs> {
-        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let modes = branch_modes(feats);
         let (box_res, cls_res) = Self::run_box_cls_levels(
-            cpu_eval,
+            modes,
             |i| self.levels[i].box_branch.forward_with_cross_and_box_feat(feats[i]),
             |i| self.levels[i].cls_branch.forward_with_cross_and_cls_feat(feats[i]),
         )?;
@@ -449,10 +440,9 @@ impl LazyAlignHead {
             }
             batch = Some(bb);
         }
-        let cpu_eval =
-            feats.box_feats.iter().chain(&feats.cls_feats).all(|x| x.device().is_cpu()) && !is_grad_enabled();
+        let modes = branch_modes(feats.box_feats.iter().chain(&feats.cls_feats));
         let (box_outs, cls_outs) = Self::run_box_cls_levels(
-            cpu_eval,
+            modes,
             |i| {
                 let (b, _, h, w) = feats.box_feats[i].dims4()?;
                 Ok(self.levels[i].box_branch.forward_tail_frozen(&feats.box_feats[i])?.reshape([
@@ -496,20 +486,20 @@ impl LazyAlignHead {
             feats
         };
         let want_cls_ctx = self.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some());
-        let cpu_eval = feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled();
-        if shared_box.is_none() && cpu_eval && !want_cls_ctx {
+        let modes = branch_modes(feats);
+        if shared_box.is_none() && modes.is_some() && !want_cls_ctx {
             let run_o2o_cls = |i: usize| -> Result<Tensor> {
                 let (b, _, h, w) = cls_feats[i].dims4()?;
                 Ok(o2o_levels[i].forward_o2o_cls(cls_feats[i])?.reshape([b, self.num_classes, h * w])?)
             };
             let (box_outs, cls_parts) = rayon::join(
-                || Self::run_levels(true, |i| self.run_box_level(i, cls_feats[i], true, None)),
-                || Self::run_levels(true, run_o2o_cls),
+                || run_branches(modes, 3, |i| self.run_box_level(i, cls_feats[i], true, None)),
+                || run_branches(modes, 3, run_o2o_cls),
             );
             let (box_raw, iou_raw) = self.cat_box_iou(box_outs?, true)?;
             return Ok(Some((box_raw, Tensor::cat(&cls_parts?, 2)?, iou_raw)));
         }
-        let cls_res = Self::run_levels(cpu_eval, |i| -> Result<(Tensor, Option<Tensor>)> {
+        let cls_res = run_branches(modes, 3, |i| -> Result<(Tensor, Option<Tensor>)> {
             let (b, _, h, w) = cls_feats[i].dims4()?;
             if want_cls_ctx {
                 let (logits, feat) = o2o_levels[i].forward_o2o_cls_with_feat(cls_feats[i])?;
@@ -531,7 +521,7 @@ impl LazyAlignHead {
                 // training-mode `box_branch` BN running stats updated only once per batch (from the `o2m` pass)
                 // and skipping `iou_out`.
                 let _no_bn = folo_nn::no_bn_stats_update();
-                let box_outs = Self::run_levels(false, |i| {
+                let box_outs = run_branches(None, 3, |i| {
                     self.run_box_level(i, cls_feats[i], false, cls_ctx_feats[i].as_ref())
                 })?;
                 self.cat_box_iou(box_outs, false)?
@@ -541,7 +531,7 @@ impl LazyAlignHead {
                 // `shared_box` because `o2o` injects its own `cls_ctx_feats`). Guard BN running stats if
                 // `shared_box` was already computed on this batch.
                 let skip_bn = shared_box.is_some();
-                let box_outs = Self::run_levels(cpu_eval, |i| {
+                let box_outs = run_branches(modes, 3, |i| {
                     let _no_bn = skip_bn.then(folo_nn::no_bn_stats_update);
                     self.run_box_level(i, cls_feats[i], true, cls_ctx_feats[i].as_ref())
                 })?;

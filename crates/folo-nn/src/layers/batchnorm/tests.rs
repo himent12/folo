@@ -317,7 +317,7 @@ fn running_stats_and_no_bn_stats_update_guards() {
         let g_ref = weighted_grads(&y_ref, &w, [&x1, &bn_ref.weight, &bn_ref.bias]);
         let (y_guard, g_guard) = {
             let _no_stats = no_bn_stats_update();
-            let y = bn_guard.forward_act(&x2, act).unwrap();
+            let y = folo_core::cpu::in_pool(|| bn_guard.forward_act(&x2, act)).unwrap();
             (y.clone(), weighted_grads(&y, &w, [&x2, &bn_guard.weight, &bn_guard.bias]))
         };
         assert_eq!((bits(&y_guard), g_guard), (bits(&y_ref), g_ref), "{act:?}");

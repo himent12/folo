@@ -939,9 +939,11 @@ longest they ever went unused before coming back, are evicted for the ones now a
 cache-sized part.
 
 ### The dedicated pool
-`cpu::in_pool` runs a closure on a worker of a dedicated rayon pool (so the per-thread state cannot reach other jobs of
-the global pool) with the caller's grad mode and autocast state. CPU forwards and predictions use it so their many
-parallel kernels start inside a pool instead of each waking one from outside.
+`cpu::in_pool` runs a forward or prediction in a dedicated Rayon pool so its kernels can reuse the same workers.
+The closure inherits the caller's grad mode, autocast state and BatchNorm update policy. A worker can pause a
+recomputation under `folo_nn::no_bn_stats_update()` to run another training job. That job still updates its own
+running statistics, and the worker restores the paused job's guards on return or panic. The v1 and v2 detection
+heads also capture these modes before splitting box and class work across workers and feature levels.
 
 ### Conditioned normalization on CPU
 

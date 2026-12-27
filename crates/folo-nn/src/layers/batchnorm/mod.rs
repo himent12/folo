@@ -7,45 +7,13 @@ mod tests;
 
 pub use stats::{LiveFiniteCheck, RunningStats};
 
-use std::cell::Cell;
-use std::marker::PhantomData;
-
+pub use folo_core::autograd::{NoBnStatsGuard, is_bn_stats_update_enabled, no_bn_stats_update};
 use folo_core::{DType, Tensor, UnaryOp, no_grad};
 
 use super::simple::Activation;
 use crate::module::{Forward, Mode, Module, TensorKind};
 use crate::{Error, Result};
 use cpu::{ACT_NONE, ACT_RELU, ACT_SILU, train_cpu_raw};
-
-thread_local! {
-    static BN_STATS_UPDATE_DISABLED: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Whether [`BatchNorm2d`] updates its running statistics during training forward on this thread.
-#[inline]
-pub fn is_bn_stats_update_enabled() -> bool {
-    BN_STATS_UPDATE_DISABLED.with(|c| c.get() == 0)
-}
-
-/// RAII guard returned by [`no_bn_stats_update`] suppressing running-stats updates on the current thread.
-#[must_use = "the guard immediately restores BN stats updates if dropped"]
-pub struct NoBnStatsGuard {
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for NoBnStatsGuard {
-    fn drop(&mut self) {
-        BN_STATS_UPDATE_DISABLED.with(|c| c.set(c.get() - 1));
-    }
-}
-
-/// Suppress [`BatchNorm2d`] running-statistics updates on this thread while still using batch statistics in
-/// training mode. Nesting-safe and panic-safe.
-#[inline]
-pub fn no_bn_stats_update() -> NoBnStatsGuard {
-    BN_STATS_UPDATE_DISABLED.with(|c| c.set(c.get() + 1));
-    NoBnStatsGuard { _not_send: PhantomData }
-}
 
 /// docs/MODEL.md §2.1: `eps = 1e-3`.
 pub const BN_EPS: f64 = 1e-3;

@@ -1,7 +1,8 @@
 //! The detect head of docs/MODEL.md §6: per level a box branch (DFL logits) and a class branch, flattened and
 //! concatenated along the anchor axis; with `head = "o2o"` a second, one-to-one copy of both (§6.6).
 
-use folo_core::{Tensor, is_grad_enabled, with_no_grad};
+use folo_core::autograd::ForwardModes;
+use folo_core::{Tensor, is_grad_enabled};
 use folo_nn::{Activation, Conv2d, Conv2dConfig, ConvBnAct, Forward, Module, Result, init};
 
 use rayon::prelude::*;
@@ -9,6 +10,25 @@ use serde::{Deserialize, Serialize};
 
 use super::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use super::init::LayerInit;
+
+/// Capture before either the box/class split or the per-level split can move to another worker.
+/// A training head can run under no-grad during recalibration or guarded recomputation.
+pub(super) fn branch_modes<'a>(feats: impl IntoIterator<Item = &'a Tensor>) -> Option<ForwardModes> {
+    (feats.into_iter().all(|x| x.device().is_cpu()) && !is_grad_enabled()).then(ForwardModes::capture)
+}
+
+/// Collect levels in order, restoring the captured modes on each worker in the parallel path.
+pub(super) fn run_branches<T: Send>(
+    modes: Option<ForwardModes>,
+    n: usize,
+    branch: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    if let Some(modes) = modes {
+        (0..n).into_par_iter().map(|i| modes.run(|| branch(i))).collect()
+    } else {
+        (0..n).map(branch).collect()
+    }
+}
 
 /// The level names of the head, `p3 p4 p5` (strides 8, 16, 32).
 pub const LEVELS: [&str; 3] = ["p3", "p4", "p5"];
@@ -253,12 +273,7 @@ impl Detect {
             }
         };
         let n = 2 * levels.len().min(feats.len());
-        let outs: Vec<Tensor> = if feats.iter().all(|x| x.device().is_cpu()) && !is_grad_enabled() {
-            // Grad mode is per thread: the workers must not record either.
-            (0..n).into_par_iter().map(|j| with_no_grad(|| branch(j))).collect::<Result<_>>()?
-        } else {
-            (0..n).map(branch).collect::<Result<_>>()?
-        };
+        let outs = run_branches(branch_modes(feats), n, branch)?;
         let boxes: Vec<_> = outs.iter().step_by(2).collect();
         let classes: Vec<_> = outs.iter().skip(1).step_by(2).collect();
         Ok((Tensor::cat(&boxes, 2)?, Tensor::cat(&classes, 2)?))
@@ -285,4 +300,43 @@ impl Fuse for Detect {
         }
         Ok(())
     }
+}
+
+#[test]
+fn parallel_heads_respect_running_stat_guards_without_gradients() -> Result<()> {
+    use crate::model::v2::head::LazyAlignHead;
+    use folo_core::rng::Rng;
+
+    let mut rng = Rng::seed(56);
+    let init = &mut Init::new(&mut rng);
+    let v1 = Detect::new([8; 3], [8, 16, 32], 3, 4, true, init)?;
+    let v2 = LazyAlignHead::new([8; 3], [8, 16, 32], 8, 8, 3, 4, true, true, false, init)?;
+    let input = Tensor::ones([2, 8, 4, 4]);
+    let feats = [&input; 3];
+    let stats: Vec<_> = v1
+        .named_tensors()
+        .into_iter()
+        .chain(v2.named_tensors())
+        .filter(|t| t.name.ends_with("running_mean") || t.name.ends_with("running_var"))
+        .map(|t| t.tensor)
+        .collect();
+    assert!(!stats.is_empty());
+    let run = || -> Result<()> {
+        let _g = folo_core::no_grad();
+        for suppress in [true, false] {
+            let before: Vec<_> = stats.iter().map(Tensor::storage_version).collect();
+            let _guard = suppress.then(folo_nn::no_bn_stats_update);
+            v1.forward(feats)?;
+            v1.forward_o2o(feats)?.unwrap();
+            v2.forward(feats)?;
+            v2.forward_o2o(feats, None)?.unwrap();
+            for (t, version) in stats.iter().zip(before) {
+                assert_eq!(t.storage_version() == version, suppress);
+            }
+        }
+        Ok(())
+    };
+    // The external caller must hand off to a worker even in a single-thread global pool.
+    run()?;
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(run)
 }

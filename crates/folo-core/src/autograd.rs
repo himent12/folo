@@ -16,6 +16,7 @@ use crate::{DType, Device, Error, Result, Shape, Tensor};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static BN_SUPPRESSIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// True unless a [`no_grad`] guard is alive on this thread.
@@ -67,6 +68,83 @@ impl Drop for NoGradGuard {
     fn drop(&mut self) {
         GRAD_ENABLED.with(|g| g.set(self.prev));
     }
+}
+
+/// Whether `BatchNorm2d` updates its running statistics during training forward on this thread.
+#[inline]
+pub fn is_bn_stats_update_enabled() -> bool {
+    BN_SUPPRESSIONS.get() == 0
+}
+
+/// Guard returned by [`no_bn_stats_update`]. Updates resume after the last guard is dropped.
+#[must_use = "the guard immediately restores BN stats updates if dropped"]
+pub struct NoBnStatsGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for NoBnStatsGuard {
+    fn drop(&mut self) {
+        BN_SUPPRESSIONS.set(BN_SUPPRESSIONS.get() - 1);
+    }
+}
+
+/// Suppress `BatchNorm2d` running-statistics updates on this thread while still using batch statistics in
+/// training mode. Nesting-safe and panic-safe.
+#[inline]
+pub fn no_bn_stats_update() -> NoBnStatsGuard {
+    BN_SUPPRESSIONS.set(BN_SUPPRESSIONS.get() + 1);
+    NoBnStatsGuard { _not_send: PhantomData }
+}
+
+/// Thread-local forward modes captured before handing work to the CPU pool or splitting a head.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ForwardModes {
+    grad: bool,
+    cast: Option<DType>,
+    bn_suppressions: usize,
+}
+
+impl ForwardModes {
+    /// Capture on the caller before Rayon can move the work to another thread.
+    pub fn capture() -> Self {
+        Self {
+            grad: is_grad_enabled(),
+            cast: crate::autocast_dtype(),
+            bn_suppressions: BN_SUPPRESSIONS.get(),
+        }
+    }
+
+    /// A worker may be partway through a different forward. Restore its modes even on unwind.
+    pub fn run<R: Send>(self, f: impl FnOnce() -> R + Send) -> R {
+        struct RestoreBn(usize);
+        impl Drop for RestoreBn {
+            fn drop(&mut self) {
+                BN_SUPPRESSIONS.set(self.0);
+            }
+        }
+        let _g = grad_mode(self.grad);
+        let _c = crate::autocast::autocast_as(self.cast);
+        let _bn = RestoreBn(BN_SUPPRESSIONS.replace(self.bn_suppressions));
+        f()
+    }
+}
+
+#[test]
+fn worker_keeps_suspended_batch_norm_guards_separate() {
+    // Simulate a worker picking up an independent forward while two replay guards are alive.
+    let forward = ForwardModes::capture();
+    let first = no_bn_stats_update();
+    let second = no_bn_stats_update();
+    assert!(forward.run(is_bn_stats_update_enabled));
+    assert!(std::panic::catch_unwind(|| forward.run(|| panic!("interrupted forward"))).is_err());
+    drop(first);
+    assert!(!is_bn_stats_update_enabled());
+    let replay = ForwardModes::capture();
+    drop(second);
+    assert!(is_bn_stats_update_enabled());
+    assert!(!replay.run(is_bn_stats_update_enabled));
+    assert!(is_bn_stats_update_enabled());
 }
 
 pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync>;
