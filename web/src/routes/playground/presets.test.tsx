@@ -18,7 +18,7 @@ import { batchPredKey, useBatchSession } from './useBatchSession';
 import { playgroundPath, presetFromUrl, session } from './session';
 import {
   balancedPrediction, btn, cleanupPlayground, click, clickTab, findBtn, makeBatchItem, makeBatchSessionInput, makeBox, makeDeferred, makeFakeWasm,
-  makeFileSource, makeLiveApi, makePred, mountController, mountView, openPlaygroundSample, PNG_1X1, q, qa, setInput,
+  makeFileSource, makeLiveApi, makeImagePanelProps, makePred, mountController, mountView, openPlaygroundSample, PNG_1X1, q, qa, setInput,
   setViewportWidth, until, waitUrlSettled,
 } from './testHelpers';
 
@@ -391,30 +391,21 @@ describe('Playground inference presets & latency-budget profiling', () => {
       compareFacts?: { countA: number | null; countB: number | null; deltaText: string | null; side: string; selected: undefined } | null;
     }) => mountView(() => (
       <ImagePanel
-        notice={null} badFile={null} model={null} chooseWeights={() => {}} browse={() => {}}
-        error={null} oom={false} browserOff={null} smaller={null} localBackend="cpu" chooseModel={() => {}}
-        ondragover={() => {}} ondragleave={() => {}} ondrop={() => {}}
-        source={{ kind: 'file', file: new File([], 'a.jpg'), name: 'a.jpg', url: 'blob:a', width: 100, height: 100 }}
-        onSeg={() => {}} runOnNote={null} sourceName="a.jpg" shortName="a.jpg" dims={{ width: 100, height: 100 }}
-        clear={() => {}} dragging={false} samples={undefined} setSource={() => {}} src="blob:a"
-        pred={over.pred} kept={[]} truthBoxes={[]} classes={[]} labels={true} scores={true}
-        only={null} activeIdx={null} selectedIdx={null} pickFromImage={() => {}} predicting={false}
-        engine={{ phase: 'idle' } as unknown as BrowserEngine} sheetShown={false} tablet={true} rail={false}
+        {...makeImagePanelProps()} pred={over.pred} sheetShown={false} tablet={true}
         conf={over.conf ?? 0.25} hasPerClassConf={over.hasPerClassConf} iou={over.iou ?? 0.7}
-        result={{ boxes: [], ms: 0.1 }} rows={[]} hidden={new Set()} maxDet={300} weightsMissing={false}
+        result={{ boxes: [], ms: 0.1 }} maxDet={300}
         closeSheet={() => {}} sheetTitle="More settings" resetButton={() => <span />} moreBody={() => <span />}
         compareFacts={over.compareFacts}
       />
     ));
 
-    const vO2o = mountPanel({ pred: makePred([], { effective: { ...bal.effective!, head: 'o2o', checkpoint_profile: 'o2o', iou: 0.7 } }) });
+    const o2oPrediction = () => makePred([], { effective: { ...bal.effective!, head: 'o2o' as const, checkpoint_profile: 'o2o' as const, iou: 0.7 } });
+    const compareFacts = () => ({ countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined });
+    const vO2o = mountPanel({ pred: o2oPrediction() });
     expect([q(vO2o.container, '.vfoot').textContent?.includes('IoU'), q(vO2o.container, '.qconf').classList.contains('single'), vO2o.container.querySelector('.qiou')]).toEqual([false, true, null]);
     vO2o.unmount();
 
-    const vMixedCmp = mountPanel({
-      pred: makePred([], { effective: { ...bal.effective!, head: 'o2o', checkpoint_profile: 'o2o', iou: 0.7 } }),
-      compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined },
-    });
+    const vMixedCmp = mountPanel({ pred: o2oPrediction(), compareFacts: compareFacts() });
     expect([q(vMixedCmp.container, '.qconf').classList.contains('single'), Boolean(vMixedCmp.container.querySelector('.qiou'))]).toEqual([false, true]);
     vMixedCmp.unmount();
 
@@ -433,11 +424,11 @@ describe('Playground inference presets & latency-budget profiling', () => {
     expect(q(vLoose.container, '.vfoot').textContent).not.toContain('IoU 1.00');
     vLoose.unmount();
 
-    const vCmp = mountPanel({ pred: bal, conf: 0.005, hasPerClassConf: false, compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined } });
+    const vCmp = mountPanel({ pred: bal, conf: 0.005, hasPerClassConf: false, compareFacts: compareFacts() });
     expect(q(vCmp.container, '.vfoot').textContent).toContain('conf ≥ 0.005');
     vCmp.unmount();
 
-    const vCmpPcc = mountPanel({ pred: bal, conf: 0.005, hasPerClassConf: true, compareFacts: { countA: 2, countB: 3, deltaText: '+1', side: 'A', selected: undefined } });
+    const vCmpPcc = mountPanel({ pred: bal, conf: 0.005, hasPerClassConf: true, compareFacts: compareFacts() });
     const cmpConf = [...q(vCmpPcc.container, '.vfoot').querySelectorAll<HTMLElement>('.fi')].find((el) => el.textContent === 'per-class conf');
     expect([Boolean(cmpConf), cmpConf?.classList.contains('wide')]).toEqual([true, false]);
     vCmpPcc.unmount();
