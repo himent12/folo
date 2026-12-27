@@ -97,13 +97,13 @@ impl Models {
         key: &str,
         mut run: impl FnMut() -> Result<ModelEval>,
     ) -> Result<ModelEval> {
-        let disk = self.data_dir.join("cache").join("eval").join(format!("{model_id}.json"));
         crate::util::single_flight(
             &self.evals,
             (model_id.to_string(), key.to_string()),
             |cache, (mid, k)| cache.done.get(mid).filter(|(ck, _)| ck == k).map(|(_, e)| Ok(e.clone())),
             |cache| &mut cache.in_flight,
             || {
+                let disk = self.data_dir.join("cache").join("eval").join(format!("{model_id}.json"));
                 if let Some(c) =
                     std::fs::read(&disk).ok().and_then(|b| serde_json::from_slice::<CachedEval>(&b).ok())
                     && c.key == key
