@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use folo_bench::Condition;
 
-use crate::api::mock::{DatasetFixture, MOCK_NOW};
+use crate::api::mock::{AgentCatalog, DatasetFixture, MOCK_NOW};
 use crate::api::time;
 use crate::api::*;
 use crate::synth::{Rng, hash};
@@ -504,35 +504,7 @@ fn mk_loop(
 }
 
 pub(super) fn seed_data(datasets: &[DatasetFixture], models: &[Model]) -> MockBenchData {
-    use {LabelAgentId as Id, LabelEffort as Eff};
-    let claude_m = &[("sonnet", "Sonnet", false), ("haiku", "Haiku", false), ("opus", "Opus", false)][..];
-    let codex_m = &[("o3", "o3", true), ("codex-mini", "codex-mini", true)][..];
-    let agy_m = &[
-        ("gemini-4-neon", "Gemini 4 Neon", false),
-        ("gemini-4-hydrogen", "Gemini 4 Hydrogen", false),
-        ("gemini-4-carbon", "Gemini 4 Carbon", false),
-        ("gemini-4-argon", "Gemini 4 Argon", false),
-        ("gemini-3.8-flash", "Gemini 3.8 Flash", false),
-    ][..];
-    let agents = [
-        (Id::Claude, "Claude Code", "2.1.30", claude_m, Some("sonnet"), Eff::Medium, false),
-        (Id::Codex, "Codex", "0.42.0", codex_m, Some("o3"), Eff::Medium, true),
-        (Id::Antigravity, "Antigravity", "1.5.13", agy_m, None, Eff::Low, false),
-    ]
-    .into_iter()
-    .map(|(id, name, ver, list, def, default_effort, fast)| LabelAgent {
-        id,
-        name: name.into(),
-        available: true,
-        version: Some(ver.into()),
-        models: list.iter().map(|&(i, l, f)| LabelModel { id: i.into(), label: l.into(), fast: f }).collect(),
-        default_model: def.map(Into::into),
-        default_effort,
-        fast,
-        hint: None,
-    })
-    .collect();
-
+    let agents = AgentCatalog::Labeling.agents();
     let mut jobs = vec![LabelJob {
         id: "lb_4f10".into(),
         name: "line-rejects".into(),
