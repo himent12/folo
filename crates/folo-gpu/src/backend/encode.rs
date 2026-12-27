@@ -5,8 +5,11 @@ use folo_core::backend::{Backend, Conv2dParams, LetterboxImage, Pool2dParams, Un
 use folo_core::{DType as CoreDType, Error, Layout, Result, Shape, Storage};
 
 use super::convert::{Core, bn_act, elem, kdt, nchw, pool2d, split3, strided_of};
-use super::validate::{check_dim_in_range, check_dtype_eq, check_gpu_float, check_same_shape};
-use super::{BACKEND_NAME, GpuBackend, core_err};
+use super::validate::{
+    check_dim_in_range, check_dtype_eq, check_float_dt, check_gpu_float, check_same_shape, inv_shape,
+    not_supported,
+};
+use super::{GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::conv::{Conv2dDesc, ConvInput};
 use crate::kernels::coop;
@@ -41,6 +44,11 @@ pub(crate) fn conv_input(v: &View<'_>) -> Option<ConvInput> {
     let inner = (w <= 1 || s[3] == 1) && (h <= 1 || s[2] == w) && (c <= 1 || s[1] == h * w);
     let n_stride = if n <= 1 { image } else { s[0] };
     (inner && n_stride >= image).then_some(ConvInput { offset: v.layout.offset(), n_stride })
+}
+
+pub(super) fn conv_out_len(d: &Conv2dDesc) -> Result<((usize, usize), usize)> {
+    let (oh, ow) = d.output().core()?;
+    Ok(((oh, ow), crate::kernels::prod(&[d.n, d.c_out, oh, ow]).core()?))
 }
 
 fn encode_gemm_f16_out_f32(
@@ -83,7 +91,7 @@ fn encode_gemm_f16_out_f32(
 
 impl GpuBackend {
     pub(super) fn bn_desc(&self, x: &View<'_>, act: Option<UnaryOp>, op: &'static str) -> Result<BnDesc> {
-        let act = bn_act(act).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+        let act = bn_act(act).ok_or_else(|| not_supported(op))?;
         let (n, c, h, w) = nchw(x.shape());
         Ok(BnDesc { n, c, hw: h * w, act, dtype: kdt(x.storage.dtype()) })
     }
@@ -115,9 +123,10 @@ impl GpuBackend {
         let ((id, i64), sd) = (self.indices(&idx, op)?, self.dense(&src)?);
         let (ix, ob) = (Indices { buf: id.raw(), i64, len: idx.layout.numel() }, self.storage_buf(&out)?);
         match di {
-            None => strided::index_add(&self.ctx, ob, dims, ix, sd.raw()).core()?,
-            Some(di) => strided::scatter_add(&self.ctx, ob, dims, ix, di, sd.raw()).core()?,
+            None => strided::index_add(&self.ctx, ob, dims, ix, sd.raw()),
+            Some(di) => strided::scatter_add(&self.ctx, ob, dims, ix, di, sd.raw()),
         }
+        .core()?;
         Ok(out)
     }
 
@@ -135,9 +144,10 @@ impl GpuBackend {
             let ((id, i64), xd) = (self.indices(&idx, op)?, self.dense(&x)?);
             let ix = Indices { buf: id.raw(), i64, len: l };
             match di {
-                None => strided::index_select(&self.ctx, elem(dtype), xd.raw(), dims, ix, out).core(),
-                Some(di) => strided::gather(&self.ctx, elem(dtype), xd.raw(), dims, ix, di, out).core(),
+                None => strided::index_select(&self.ctx, elem(dtype), xd.raw(), dims, ix, out),
+                Some(di) => strided::gather(&self.ctx, elem(dtype), xd.raw(), dims, ix, di, out),
             }
+            .core()
         })
     }
 
@@ -146,30 +156,34 @@ impl GpuBackend {
         x: &View<'_>,
         p: &Pool2dParams,
     ) -> Result<((usize, usize, usize), pool_grad::Pool2d, usize)> {
-        let (n, c, h, w) = nchw(x.shape());
-        let win = pool2d(p);
+        let ((n, c, h, w), win) = (nchw(x.shape()), pool2d(p));
         let (oh, ow) = win.output(h, w).core()?;
         let len = crate::kernels::prod(&[n, c, oh, ow]).core()?;
         Ok(((n * c, h, w), win, len))
     }
 
-    pub(super) fn ew(&self, op: EwOp, out_shape: &Shape, inputs: &[View<'_>]) -> Result<Storage> {
+    pub(super) fn ew<const N: usize>(
+        &self,
+        op: EwOp,
+        out_shape: &Shape,
+        inputs: [View<'_>; N],
+    ) -> Result<Storage> {
         let n = out_shape.numel();
         let _p = profile::scope(|| format!("ew {op:?} {:?}", out_shape.dims()));
-        let value = if matches!(op, EwOp::Where { .. }) { &inputs[1] } else { &inputs[0] };
-        let dtype = value.storage.dtype();
+        let dtype = inputs[usize::from(matches!(op, EwOp::Where { .. }))].storage.dtype();
         let out = self.alloc(dtype, n)?;
-        let views: Vec<Strided> = inputs.iter().map(|v| strided_of(v.layout)).collect();
-        let bufs = inputs.iter().map(|v| self.buf(v)).collect::<Result<Vec<_>>>()?;
-        let ins: Vec<EwInput<'_>> =
-            bufs.iter().zip(&views).map(|(b, v)| EwInput { buf: b, view: v }).collect();
+        let views = inputs.map(|v| strided_of(v.layout));
+        let mut bufs = [self.buf(&inputs[0])?; N];
+        for i in 1..N {
+            bufs[i] = self.buf(&inputs[i])?;
+        }
+        let ins = std::array::from_fn::<_, N, _>(|i| EwInput { buf: bufs[i], view: &views[i] });
         ew::elementwise(&self.ctx, op, out_shape.dims(), &ins, out.raw(), kdt(dtype)).core()?;
         Ok(self.wrap(dtype, n, out))
     }
 
     pub(super) fn conv_desc(&self, x: &Shape, w: &Shape, p: &Conv2dParams, dtype: CoreDType) -> Conv2dDesc {
-        let (n, c_in, h, wi) = nchw(x);
-        let (c_out, _, kh, kw) = nchw(w);
+        let ((n, c_in, h, wi), (c_out, _, kh, kw)) = (nchw(x), nchw(w));
         Conv2dDesc {
             n,
             c_in,
@@ -199,8 +213,7 @@ impl GpuBackend {
         dst: &wgpu::Buffer,
         mut run: impl FnMut(usize, &wgpu::Buffer, &wgpu::Buffer) -> Result<()>,
     ) -> Result<()> {
-        let el = if dtype == crate::DType::F16 { Elem::F16 } else { Elem::F32 };
-        let eb = dtype.size() as u64;
+        let (el, eb) = (if dtype == crate::DType::F16 { Elem::F16 } else { Elem::F32 }, dtype.size() as u64);
         for n0 in (0..n).step_by(piece) {
             let pn = piece.min(n - n0);
             let tx = self.ctx.alloc(((pn * in_per) as u64 * eb).next_multiple_of(4)).core()?;
@@ -247,10 +260,10 @@ impl GpuBackend {
         let (la, lb) = (a.layout, b.layout);
         let r = la.rank();
         let (m, k, n) = (la.dims()[r - 2], la.dims()[r - 1], lb.dims()[r - 1]);
-        let Some((ta, lda)) = mat_operand(m, k, la.strides()[r - 2], la.strides()[r - 1]) else {
-            return Ok(None);
-        };
-        let Some((tb, ldb)) = mat_operand(k, n, lb.strides()[r - 2], lb.strides()[r - 1]) else {
+        let (Some((ta, lda)), Some((tb, ldb))) = (
+            mat_operand(m, k, la.strides()[r - 2], la.strides()[r - 1]),
+            mat_operand(k, n, lb.strides()[r - 2], lb.strides()[r - 1]),
+        ) else {
             return Ok(None);
         };
         let bdims = &la.dims()[..r - 2];
@@ -267,19 +280,13 @@ impl GpuBackend {
         let mut g = GemmDesc::new(m, n, k, ta, tb, outer);
         g.dtype = kdt(a.storage.dtype());
         g.alpha = alpha;
-        g.lda = lda;
-        g.ldb = ldb;
-        g.ldc = n;
-        g.batch = (outer, inner);
+        (g.lda, g.ldb, g.ldc, g.batch) = (lda, ldb, n, (outer, inner));
         g.a = BatchStrides { offset: la.offset(), outer: get(&cs[0], 0), inner: get(&cs[0], 1) };
         g.b = BatchStrides { offset: lb.offset(), outer: get(&cs[1], 0), inner: get(&cs[1], 1) };
         g.c = BatchStrides { offset: 0, outer: get(&cs[2], 0), inner: get(&cs[2], 1) };
         // A shared B and contiguous-row batch A fold into one taller GEMM.
         if cd.len() == 1 && g.b.outer == 0 && !ta && g.a.outer == m * lda {
-            g.m = outer * m;
-            g.batch = (1, 1);
-            g.a.outer = 0;
-            g.c.outer = 0;
+            (g.m, g.batch, g.a.outer, g.c.outer) = (outer * m, (1, 1), 0, 0);
         }
         let (outer, inner) = g.batch;
         let (step_i, step_o) = (inner.min(65535), (65535 / inner).max(1));
@@ -344,22 +351,14 @@ impl GpuBackend {
     ) -> Result<Storage> {
         const OP: &str = "matmul_as";
         let in_dtype = a.storage.dtype();
-        if !matches!(in_dtype, CoreDType::F32 | CoreDType::F16) {
-            return Err(Error::UnsupportedDType { op: OP, dtype: in_dtype });
-        }
+        check_float_dt(OP, in_dtype)?;
         check_dtype_eq(OP, in_dtype, b.storage.dtype())?;
-        if !matches!(out_dtype, CoreDType::F32 | CoreDType::F16) {
-            return Err(Error::UnsupportedDType { op: OP, dtype: out_dtype });
-        }
+        check_float_dt(OP, out_dtype)?;
         if !self.computes_f16() && in_dtype == CoreDType::F16 {
-            let a32 = self.cast(a, CoreDType::F32)?;
-            let b32 = self.cast(b, CoreDType::F32)?;
-            let tmp = self.run_matmul_as(
-                View::new(&a32, &Layout::contiguous(a.shape().clone())),
-                View::new(&b32, &Layout::contiguous(b.shape().clone())),
-                alpha,
-                CoreDType::F32,
-            )?;
+            let (a32, b32) = (self.cast(a, CoreDType::F32)?, self.cast(b, CoreDType::F32)?);
+            let (la, lb) = (Layout::contiguous(a.shape().clone()), Layout::contiguous(b.shape().clone()));
+            let tmp =
+                self.run_matmul_as(View::new(&a32, &la), View::new(&b32, &lb), alpha, CoreDType::F32)?;
             return if out_dtype == CoreDType::F32 { Ok(tmp) } else { self.cast_whole(&tmp, CoreDType::F16) };
         }
         if in_dtype == CoreDType::F32 && out_dtype == CoreDType::F16 {
@@ -384,9 +383,7 @@ impl GpuBackend {
     ) -> Result<Storage> {
         let op = if is_gather { "gather_backward" } else { "index_select_backward" };
         let dtype = grad.storage.dtype();
-        if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
-            return Err(Error::UnsupportedDType { op, dtype });
-        }
+        check_float_dt(op, dtype)?;
         if !matches!(idx.storage.dtype(), CoreDType::I64 | CoreDType::U32) {
             return Err(Error::UnsupportedDType { op, dtype: idx.storage.dtype() });
         }
@@ -404,18 +401,13 @@ impl GpuBackend {
             check_same_shape(op, idx.shape(), grad.shape())?;
         } else {
             if idx.shape().rank() != 1 {
-                return Err(Error::InvalidShape {
-                    op,
-                    shape: idx.shape().clone(),
-                    msg: "index must be 1-D".into(),
-                });
+                return Err(inv_shape(op, idx.shape(), "index must be 1-D"));
             }
             let mut exp_dims = input_shape.dims().to_vec();
             exp_dims[dim] = idx.layout.numel();
             check_same_shape(op, &Shape::from(exp_dims), grad.shape())?;
         }
-        let dims = split3(input_shape.dims(), dim);
-        let len = input_shape.numel();
+        let (dims, len) = (split3(input_shape.dims(), dim), input_shape.numel());
         if len == 0 || grad.layout.numel() == 0 {
             return self.alloc_wrap_nonempty(dtype, len, |out| {
                 self.ctx.clear(out, elem(dtype).buffer_bytes(len).core()?);
@@ -431,16 +423,13 @@ impl GpuBackend {
                 strided::index_add(&self.ctx, acc, dims, ix, src).core()
             }
         };
-        if dtype == CoreDType::F32 {
-            return self.alloc_wrap(CoreDType::F32, len, |out| {
-                self.ctx.clear(out, Elem::F32.buffer_bytes(len).core()?);
-                let gd = self.dense(&grad)?;
-                accumulate(out, gd.raw())
-            });
-        }
-        // CoreDType::F16: accumulate in F32 via atomic float add, then cast back to F16.
         let acc = self.alloc(CoreDType::F32, len)?;
         self.ctx.clear(acc.raw(), Elem::F32.buffer_bytes(len).core()?);
+        if dtype == CoreDType::F32 {
+            let gd = self.dense(&grad)?;
+            accumulate(acc.raw(), gd.raw())?;
+            return Ok(self.wrap(CoreDType::F32, len, acc));
+        }
         {
             let grad_f32 = self.cast(grad, CoreDType::F32)?;
             accumulate(acc.raw(), self.storage_buf(&grad_f32)?)?;
@@ -456,10 +445,10 @@ impl GpuBackend {
         scale: f32,
         out_dtype: CoreDType,
     ) -> Result<Storage> {
-        let op = "u8_to_float_scale";
-        self.check_fits(&input, op)?;
-        check_dtype_eq(op, CoreDType::U8, input.storage.dtype())?;
-        check_gpu_float(&self.ctx, out_dtype, op)?;
+        const OP: &str = "u8_to_float_scale";
+        self.check_fits(&input, OP)?;
+        check_dtype_eq(OP, CoreDType::U8, input.storage.dtype())?;
+        check_gpu_float(&self.ctx, out_dtype, OP)?;
         let n = input.layout.numel();
         let _p = profile::scope(|| format!("u8_scale {out_dtype} {n}"));
         self.alloc_wrap_nonempty(out_dtype, n, |out| {
@@ -483,7 +472,7 @@ impl GpuBackend {
         let [oh, ow] = out_hw;
         let per = 3 * oh * ow;
         if geoms.iter().any(|g| !vision::prefilter_fits(g.prefilter[0], g.prefilter[1])) {
-            return Err(Error::NotSupported { op: "letterbox_rgb8", backend: BACKEND_NAME });
+            return Err(not_supported("letterbox_rgb8"));
         }
         self.alloc_wrap(dtype, images.len() * per, |out| {
             let td = self.dense(&taps)?;

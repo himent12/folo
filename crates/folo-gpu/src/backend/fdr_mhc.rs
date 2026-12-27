@@ -4,10 +4,10 @@
 use folo_core::{DType as CoreDType, Device, Error, Result, Tensor, no_grad};
 
 use super::convert::{Core, elem, kdt};
-use super::storage::{alloc_opt_min4, detached_dense_tensor};
+use super::storage::{alloc_opt_min4, detached_dense_tensor, require_dense_buf};
 use super::validate::{check_device_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
 use super::vision::storage_fits;
-use super::{BACKEND_NAME, dense_buffer, raw_storage_buf, tensor_from_buffer};
+use super::{raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
 use crate::kernels::vision::{self, SitesBaseMode};
 use crate::pool::GpuBuffer;
@@ -21,10 +21,14 @@ fn with_dense_bufs<R>(
     inputs: &[(&Tensor, CoreDType)],
     f: impl FnOnce(&[&wgpu::Buffer]) -> Result<Option<R>>,
 ) -> Result<Option<R>> {
-    let ts: Vec<&Tensor> = inputs.iter().map(|&(t, _)| t).collect();
-    match Tensor::try_with_views(&ts, |views| {
-        let mut bufs = Vec::with_capacity(views.len());
-        for (v, &(_, want_dt)) in views.iter().zip(inputs) {
+    debug_assert!(!inputs.is_empty() && inputs.len() <= 5);
+    let mut ts = [inputs[0].0; 5];
+    for (slot, &(t, _)) in ts.iter_mut().zip(inputs) {
+        *slot = t;
+    }
+    Tensor::try_with_views(&ts[..inputs.len()], |views| {
+        let mut bufs: [Option<&wgpu::Buffer>; 5] = [None; 5];
+        for ((v, &(_, want_dt)), slot) in views.iter().zip(inputs).zip(&mut bufs) {
             if !v.layout.is_contiguous()
                 || v.layout.offset() != 0
                 || v.storage.dtype() != want_dt
@@ -32,16 +36,14 @@ fn with_dense_bufs<R>(
             {
                 return Ok(None);
             }
-            let Some(buf) = raw_storage_buf(v.storage) else {
-                return Ok(None);
-            };
-            bufs.push(buf);
+            let Some(buf) = raw_storage_buf(v.storage) else { return Ok(None) };
+            *slot = Some(buf);
         }
-        f(&bufs)
-    }) {
-        Some(res) => res,
-        None => Ok(None),
-    }
+        let first = bufs[0].expect("non-empty inputs");
+        let refs = bufs.map(|b| b.unwrap_or(first));
+        f(&refs[..inputs.len()])
+    })
+    .unwrap_or(Ok(None))
 }
 
 fn prep_grad_tensor(
@@ -60,7 +62,7 @@ fn prep_grad_tensor(
             let _ng = no_grad();
             g.detach().to_dtype(CoreDType::F32)
         }
-        other => Err(Error::UnsupportedDType { op, dtype: other }),
+        dtype => Err(Error::UnsupportedDType { op, dtype }),
     }
 }
 
@@ -68,8 +70,7 @@ fn prep_grad_tensor(
 /// `F16`, computing `cast(f32(x[b, c, p]) * gate[b, c])`). Returns `Ok(None)` when recording gradients, on
 /// CPU, or for unsupported dtypes/layouts.
 pub fn try_channel_scale_f32_gate(x: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
-    let dt = x.dtype();
-    let dev = x.device();
+    let (dt, dev) = (x.dtype(), x.device());
     if folo_core::is_grad_enabled()
         || dev.is_cpu()
         || gate.device() != dev
@@ -78,16 +79,11 @@ pub fn try_channel_scale_f32_gate(x: &Tensor, gate: &Tensor) -> Result<Option<Te
     {
         return Ok(None);
     }
-    let Ok((b, c, h, w)) = x.dims4() else {
-        return Ok(None);
-    };
-    let g_dims = gate.dims();
-    if (g_dims != [b, c] && g_dims != [b, c, 1, 1]) || x.numel() == 0 {
+    let Ok((b, c, h, w)) = x.dims4() else { return Ok(None) };
+    if (gate.dims() != [b, c] && gate.dims() != [b, c, 1, 1]) || x.numel() == 0 {
         return Ok(None);
     }
-    let Some(ctx) = ctx_ready(dev, 3, false) else {
-        return Ok(None);
-    };
+    let Some(ctx) = ctx_ready(dev, 3, false) else { return Ok(None) };
     let out_bytes = elem(dt).buffer_bytes(x.numel()).core()?;
     let _p = profile::scope(|| format!("channel_scale_f32_gate {b}x{c}x{h}x{w} {dt:?}"));
     with_dense_bufs(&[(x, dt), (gate, CoreDType::F32)], |bufs| {
@@ -108,8 +104,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     const OP: &str = "fdr_summary";
     const OP_BWD: &str = "fdr_summary_bwd";
 
-    let in_dt = box_logits.dtype();
-    let dev = box_logits.device();
+    let (in_dt, dev) = (box_logits.dtype(), box_logits.device());
     if dev.is_cpu()
         || reg_max < 2
         || !matches!(in_dt, CoreDType::F32 | CoreDType::F16)
@@ -117,19 +112,13 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
     {
         return Ok(None);
     }
-    let Ok((b, c, h, w)) = box_logits.dims4() else {
-        return Ok(None);
-    };
+    let Ok((b, c, h, w)) = box_logits.dims4() else { return Ok(None) };
     if reg_max.checked_mul(4) != Some(c) || b == 0 || h == 0 || w == 0 {
         return Ok(None);
     }
     let track = folo_core::is_grad_enabled() && box_logits.requires_grad();
-    let Some(ctx) = ctx_ready(dev, if track { 3 } else { 2 }, false) else {
-        return Ok(None);
-    };
-    let Some(pixels) = b.checked_mul(h).and_then(|n| n.checked_mul(w)) else {
-        return Ok(None);
-    };
+    let Some(ctx) = ctx_ready(dev, if track { 3 } else { 2 }, false) else { return Ok(None) };
+    let Some(pixels) = b.checked_mul(h).and_then(|n| n.checked_mul(w)) else { return Ok(None) };
     let (Some(in_elems), Some(out_elems)) = (pixels.checked_mul(c), pixels.checked_mul(8)) else {
         return Ok(None);
     };
@@ -146,7 +135,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
         return Ok(None);
     };
 
-    let x_cast = if track && work_in_dt != in_dt { Some(box_logits.to_dtype(work_in_dt)?) } else { None };
+    let x_cast = (track && work_in_dt != in_dt).then(|| box_logits.to_dtype(work_in_dt)).transpose()?;
     let x_ref = x_cast.as_ref().unwrap_or(box_logits);
     let (x_saved, x_buf) = detached_dense_tensor(&ctx, dev, x_ref, OP)?;
     let _p =
@@ -161,8 +150,7 @@ pub fn try_fdr_summary(box_logits: &Tensor, reg_max: usize, out_dtype: CoreDType
             let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, 8, h, w], OP_BWD)?;
             let g_dt = g_work.dtype();
             let (_g_dense, g_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
-            let x_b =
-                dense_buffer(&x_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
+            let x_b = require_dense_buf(&x_saved, OP_BWD)?;
             let d_box = ctx_bwd.alloc(elem(work_in_dt).buffer_bytes(in_elems).core()?).core()?;
             let _p =
                 profile::scope(|| format!("fdr_summary_bwd {b}x{reg_max}x{h}x{w} {work_in_dt:?}<-{g_dt:?}"));
@@ -202,33 +190,23 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     check_device_eq(OP, dev, step_gamma.device())?;
     check_device_eq(OP, dev, bias.device())?;
     let (h_dt, g_dt, b_dt) = (h.dtype(), step_gamma.dtype(), bias.dtype());
-    if !matches!(h_dt, CoreDType::F32 | CoreDType::F16)
-        || !matches!(g_dt, CoreDType::F32 | CoreDType::F16)
-        || !matches!(b_dt, CoreDType::F32 | CoreDType::F16)
-    {
+    if [h_dt, g_dt, b_dt].iter().any(|dt| !matches!(dt, CoreDType::F32 | CoreDType::F16)) {
         return Ok(None);
     }
-    let Ok((b, c, hh, ww)) = h.dims4() else {
-        return Ok(None);
-    };
+    let Ok((b, c, hh, ww)) = h.dims4() else { return Ok(None) };
     if step_gamma.dims() != [c] || bias.dims() != [c] {
         return Ok(None);
     }
-    let any_f16 = h_dt == CoreDType::F16 || g_dt == CoreDType::F16 || b_dt == CoreDType::F16;
+    let any_f16 = [h_dt, g_dt, b_dt].contains(&CoreDType::F16);
     let track = folo_core::is_grad_enabled()
         && (h.requires_grad() || step_gamma.requires_grad() || bias.requires_grad());
-    let Some(ctx) = ctx_ready(dev, if track { 6 } else { 4 }, any_f16) else {
+    let Some(ctx) = ctx_ready(dev, if track { 6 } else { 4 }, any_f16) else { return Ok(None) };
+    let Some(hw) = hh.checked_mul(ww) else { return Ok(None) };
+    let Some(total) =
+        b.checked_mul(c).and_then(|bc| bc.checked_mul(hw)).filter(|&n| n.max(c) <= u32::MAX as usize)
+    else {
         return Ok(None);
     };
-    let Some(hw) = hh.checked_mul(ww) else {
-        return Ok(None);
-    };
-    let Some(total) = b.checked_mul(c).and_then(|bc| bc.checked_mul(hw)) else {
-        return Ok(None);
-    };
-    if total.max(c) > u32::MAX as usize {
-        return Ok(None);
-    }
     let (Some(h_bytes), Some(_), Some(_)) = (
         storage_bytes_fit(&ctx, h_dt, total),
         storage_bytes_fit(&ctx, g_dt, c),
@@ -238,17 +216,15 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
     };
     if track && total > 0 {
         let plane_u = if hw.is_multiple_of(4) { hw / 4 } else { hw };
-        let Some(m_units) = b.checked_mul(plane_u) else {
+        let Some(part_bytes) = b
+            .checked_mul(plane_u)
+            .and_then(|m| c.checked_mul(vision::film_bwd_tiles(m)))
+            .filter(|&wgs| wgs <= u32::MAX as usize)
+            .and_then(|wgs| (wgs as u64).checked_mul(8))
+        else {
             return Ok(None);
         };
-        let n_tiles = vision::film_bwd_tiles(m_units);
-        let Some(total_wgs) = c.checked_mul(n_tiles) else {
-            return Ok(None);
-        };
-        let Some(part_bytes) = (total_wgs as u64).checked_mul(8) else {
-            return Ok(None);
-        };
-        if total_wgs > u32::MAX as usize || !storage_fits(&ctx, part_bytes) {
+        if !storage_fits(&ctx, part_bytes) {
             return Ok(None);
         }
     }
@@ -281,14 +257,14 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
         let g_work = prep_grad_tensor(&ctx_bwd, g, dev, &[b, c, hh, ww], OP_BWD)?;
         let dy_dt = g_work.dtype();
         let (_dy_dense, dy_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
-        let hb = dense_buffer(&h_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
-        let gb = dense_buffer(&g_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
-        let bb = dense_buffer(&b_saved).ok_or(Error::NotSupported { op: OP_BWD, backend: BACKEND_NAME })?;
-
+        let (hb, gb, bb) = (
+            require_dense_buf(&h_saved, OP_BWD)?,
+            require_dense_buf(&g_saved, OP_BWD)?,
+            require_dense_buf(&b_saved, OP_BWD)?,
+        );
         let dh_buf = alloc_opt_min4(&ctx_bwd, need_h, h_dt, total)?;
         let dg_buf = alloc_opt_min4(&ctx_bwd, need_g, g_dt, c)?;
         let db_buf = alloc_opt_min4(&ctx_bwd, need_b, b_dt, c)?;
-
         let _p = profile::scope(|| {
             format!("fdr_film_silu_bwd {b}x{c}x{hh}x{ww} {h_dt:?}<-{dy_dt:?}/{g_dt:?}/{b_dt:?}")
         });
@@ -305,7 +281,6 @@ pub fn try_fdr_film_silu(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Resu
             [kdt(h_dt), kdt(dy_dt), kdt(g_dt), kdt(b_dt)],
         )
         .core()?;
-
         Ok(vec![
             dh_buf.map(|buf| tensor_from_buffer(dev, h_dt, [b, c, hh, ww], buf)).transpose()?,
             dg_buf.map(|buf| tensor_from_buffer(dev, g_dt, [c], buf)).transpose()?,
@@ -327,8 +302,7 @@ pub fn try_conv1x1_sites_add(
     base: Option<(&Tensor, bool)>,
     sites: &Tensor,
 ) -> Result<Option<Tensor>> {
-    let dt = x.dtype();
-    let dev = x.device();
+    let (dt, dev) = (x.dtype(), x.device());
     if folo_core::is_grad_enabled()
         || dev.is_cpu()
         || !matches!(dt, CoreDType::F32 | CoreDType::F16)
@@ -344,9 +318,7 @@ pub fn try_conv1x1_sites_add(
     let (Ok((b, c_in, h, w)), Ok((c_out, w_ci, kh, kw))) = (x.dims4(), weight.dims4()) else {
         return Ok(None);
     };
-    let [sb, s1] = *sites.dims() else {
-        return Ok(None);
-    };
+    let [sb, s1] = *sites.dims() else { return Ok(None) };
     let cap = s1.saturating_sub(1);
     if w_ci != c_in || kh != 1 || kw != 1 || sb != b || cap == 0 || b == 0 || h == 0 || w == 0 {
         return Ok(None);
@@ -360,31 +332,29 @@ pub fn try_conv1x1_sites_add(
         Some((t, true)) if t.dims() == [b, c_out, cap] => SitesBaseMode::Sites,
         Some(_) => return Ok(None),
     };
-    let Some(ctx) = ctx_ready(dev, 6, false) else {
-        return Ok(None);
-    };
+    let Some(ctx) = ctx_ready(dev, 6, false) else { return Ok(None) };
     let (Some(hw), Some(out_elems)) =
         (h.checked_mul(w), b.checked_mul(c_out).and_then(|n| n.checked_mul(cap)))
     else {
         return Ok(None);
     };
     let out_bytes = elem(dt).buffer_bytes(out_elems).core()?;
-    let mut inputs = Vec::with_capacity(5);
-    inputs.push((x, dt));
-    inputs.push((weight, dt));
-    inputs.push((sites, CoreDType::U32));
+    let mut inputs = [(x, dt), (weight, dt), (sites, CoreDType::U32), (x, dt), (x, dt)];
+    let mut n_in = 3usize;
     let bias_idx = bias.map(|t| {
-        let i = inputs.len();
-        inputs.push((t, dt));
+        let i = n_in;
+        inputs[i] = (t, dt);
+        n_in += 1;
         i
     });
     let base_idx = base.map(|(t, _)| {
-        let i = inputs.len();
-        inputs.push((t, dt));
+        let i = n_in;
+        inputs[i] = (t, dt);
+        n_in += 1;
         i
     });
     let _p = profile::scope(|| format!("conv1x1_sites_add {b}x{c_in}->{c_out} cap={cap} {dt:?}"));
-    with_dense_bufs(&inputs, |bufs| {
+    with_dense_bufs(&inputs[..n_in], |bufs| {
         let out = ctx.alloc(out_bytes).core()?;
         vision::conv1x1_sites_add(
             &ctx,

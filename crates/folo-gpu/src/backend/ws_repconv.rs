@@ -1,12 +1,14 @@
 //! Fused GPU autograd entry points for FOLO v2 `WsQARepConv3x3::effective_weight` weight-space folding
 //! (`try_ws_repconv_fold`, `ws_repconv_fold`).
 
-use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor, no_grad};
 
 use super::convert::{Core, kdt};
 use super::storage::{Dense, alloc_min4, alloc_opt_min4, dense_raw_view, detached_dense_tensor};
-use super::validate::{check_device_eq, check_dtype_eq, check_shape_eq, ctx_ready, storage_bytes_fit};
-use super::{BACKEND_NAME, tensor_from_buffer};
+use super::tensor_from_buffer;
+use super::validate::{
+    check_device_eq, check_dtype_eq, check_shape_eq, ctx_ready, inv_shape, not_supported, storage_bytes_fit,
+};
 use crate::kernels::vision;
 use crate::pool::GpuBuffer;
 use crate::profile;
@@ -39,53 +41,33 @@ pub fn try_ws_repconv_fold(
         check_device_eq(OP, dev, t.device())?;
         check_dtype_eq(OP, dt, t.dtype())?;
     }
-    let (co, ci, kh, kw) = w3x3.dims4().map_err(|_| Error::InvalidShape {
-        op: OP,
-        shape: w3x3.shape().clone(),
-        msg: "expected w3x3 shape [co, ci, 3, 3]".into(),
-    })?;
+    let (co, ci, kh, kw) =
+        w3x3.dims4().map_err(|_| inv_shape(OP, w3x3.shape(), "expected w3x3 shape [co, ci, 3, 3]"))?;
     if kh != 3 || kw != 3 {
-        return Err(Error::InvalidShape {
-            op: OP,
-            shape: w3x3.shape().clone(),
-            msg: format!("expected w3x3 kernel [3, 3], got [{kh}, {kw}]"),
-        });
+        return Err(inv_shape(OP, w3x3.shape(), format!("expected w3x3 kernel [3, 3], got [{kh}, {kw}]")));
     }
     check_shape_eq(OP, &[co, ci, 1, 3], w1x3.shape())?;
     check_shape_eq(OP, &[co, ci, 3, 1], w3x1.shape())?;
     check_shape_eq(OP, &[co, ci, 1, 1], w1x1.shape())?;
     if let Some(g) = gamma_id {
         if co != ci {
-            return Err(Error::InvalidShape {
-                op: OP,
-                shape: g.shape().clone(),
-                msg: format!("gamma_id requires co == ci (got co={co}, ci={ci})"),
-            });
+            return Err(inv_shape(
+                OP,
+                g.shape(),
+                format!("gamma_id requires co == ci (got co={co}, ci={ci})"),
+            ));
         }
         check_shape_eq(OP, &[co], g.shape())?;
     }
-
     if !matches!(dt, CoreDType::F32 | CoreDType::F16) {
         return Ok(None);
     }
-    let Some(ctx) = ctx_ready(dev, 6, dt == CoreDType::F16) else {
-        return Ok(None);
-    };
-    let Some(pairs) = co.checked_mul(ci) else {
-        return Ok(None);
-    };
-    let Some(elems_3x3) = pairs.checked_mul(9) else {
-        return Ok(None);
-    };
-    if elems_3x3 > u32::MAX as usize {
-        return Ok(None);
-    }
-    let Some(out_bytes) = storage_bytes_fit(&ctx, dt, elems_3x3) else {
-        return Ok(None);
-    };
+    let Some(ctx) = ctx_ready(dev, 6, dt == CoreDType::F16) else { return Ok(None) };
+    let Some(pairs) = co.checked_mul(ci) else { return Ok(None) };
+    let Some(elems_3x3) = pairs.checked_mul(9).filter(|&n| n <= u32::MAX as usize) else { return Ok(None) };
+    let Some(out_bytes) = storage_bytes_fit(&ctx, dt, elems_3x3) else { return Ok(None) };
 
-    let has_gamma_id = gamma_id.is_some();
-    let k_dtype = kdt(dt);
+    let (has_gamma_id, k_dtype) = (gamma_id.is_some(), kdt(dt));
     let input_buf = [w3x3, w1x3, w3x1, w1x1, gamma_id.unwrap_or(w3x3)];
     let inputs = &input_buf[..4 + usize::from(has_gamma_id)];
 
@@ -127,17 +109,17 @@ pub fn try_ws_repconv_fold(
             g.detach().to_dtype(dt)?
         };
         if !need_sub {
-            let mut grads = Vec::with_capacity(4 + usize::from(has_gamma_id));
-            grads.push(need_w3x3.then_some(g_dt));
-            grads.resize_with(4 + usize::from(has_gamma_id), || None);
+            let mut grads = vec![None; 4 + usize::from(has_gamma_id)];
+            grads[0] = need_w3x3.then_some(g_dt);
             return Ok(grads);
         }
         let (g_dense, g_buf) = detached_dense_tensor(&ctx, dev, &g_dt, OP_BWD)?;
-        let elems_3 = pairs * 3;
-        let b_1x3 = alloc_min4(&ctx, dt, elems_3)?;
-        let b_3x1 = alloc_min4(&ctx, dt, elems_3)?;
-        let b_1x1 = alloc_min4(&ctx, dt, pairs)?;
-        let b_gid = alloc_opt_min4(&ctx, has_gamma_id, dt, co)?;
+        let (b_1x3, b_3x1, b_1x1, b_gid) = (
+            alloc_min4(&ctx, dt, pairs * 3)?,
+            alloc_min4(&ctx, dt, pairs * 3)?,
+            alloc_min4(&ctx, dt, pairs)?,
+            alloc_opt_min4(&ctx, has_gamma_id, dt, co)?,
+        );
         let _p =
             profile::scope(|| format!("ws_repconv_fold_bwd {co}x{ci} gid={} {dt:?}", has_gamma_id as u8));
         if pairs > 0 {
@@ -176,6 +158,5 @@ pub fn ws_repconv_fold(
     w1x1: &Tensor,
     gamma_id: Option<&Tensor>,
 ) -> Result<Tensor> {
-    try_ws_repconv_fold(w3x3, w1x3, w3x1, w1x1, gamma_id)?
-        .ok_or(Error::NotSupported { op: "ws_repconv_fold", backend: BACKEND_NAME })
+    try_ws_repconv_fold(w3x3, w1x3, w3x1, w1x1, gamma_id)?.ok_or_else(|| not_supported("ws_repconv_fold"))
 }

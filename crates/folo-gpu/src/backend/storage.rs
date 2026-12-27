@@ -6,10 +6,8 @@ use folo_core::backend::{Backend, View};
 use folo_core::{DType as CoreDType, Device, DeviceStorage, Error, Layout, Result, Shape, Storage, Tensor};
 
 use super::convert::{Core, elem, strided_of};
-use super::validate::check_layout_fits;
-use super::{
-    BACKEND_NAME, GpuBackend, GpuStorage, core_err, dense_buffer, raw_storage_buf, tensor_from_buffer,
-};
+use super::validate::{check_layout_fits, not_supported};
+use super::{GpuBackend, GpuStorage, core_err, dense_buffer, raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
 use crate::error::GpuError;
 use crate::kernels::strided;
@@ -50,6 +48,21 @@ impl OwnedDense {
     }
 }
 
+/// Storage for one requested gradient and the metadata needed to wrap it.
+pub(super) struct OptBuf {
+    pub(super) buf: Option<GpuBuffer>,
+    dt: CoreDType,
+    len: usize,
+}
+
+impl OptBuf {
+    const NONE: Self = Self { buf: None, dt: CoreDType::F32, len: 0 };
+
+    pub(super) fn raw(&self) -> Option<&wgpu::Buffer> {
+        self.buf.as_ref().map(GpuBuffer::raw)
+    }
+}
+
 pub(super) fn alloc_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<GpuBuffer> {
     ctx.alloc(elem(dt).buffer_bytes(len).core()?.max(4)).core()
 }
@@ -64,7 +77,7 @@ pub(super) fn alloc_opt_min4(
 }
 
 pub(super) fn dense_raw_view<'a>(ctx: &GpuContext, v: &View<'a>, op: &'static str) -> Result<Dense<'a>> {
-    let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+    let src = raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
     check_layout_fits(v.layout, v.storage.len(), op)?;
     if (v.layout.is_contiguous() && v.layout.offset() == 0) || v.layout.numel() == 0 {
         return Ok(Dense::Borrowed(src));
@@ -73,6 +86,10 @@ pub(super) fn dense_raw_view<'a>(ctx: &GpuContext, v: &View<'a>, op: &'static st
     let out = alloc_min4(ctx, dt, v.layout.numel())?;
     strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
     Ok(Dense::Owned(out))
+}
+
+pub(super) fn require_dense_buf(t: &Tensor, op: &'static str) -> Result<wgpu::Buffer> {
+    dense_buffer(t).ok_or_else(|| not_supported(op))
 }
 
 pub(super) fn owned_dense_tensor(ctx: &GpuContext, t: &Tensor, op: &'static str) -> Result<OwnedDense> {
@@ -97,7 +114,7 @@ pub(super) fn detached_dense_tensor(
     }
     let dt = t.dtype();
     let buf = t.with_view(|v| -> Result<GpuBuffer> {
-        let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+        let src = raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
         check_layout_fits(v.layout, v.storage.len(), op)?;
         let n = v.layout.numel();
         let dense = alloc_min4(ctx, dt, n)?;
@@ -107,8 +124,7 @@ pub(super) fn detached_dense_tensor(
         Ok(dense)
     })?;
     let raw = buf.raw().clone();
-    let dense_t = tensor_from_buffer(dev, dt, t.shape().clone(), buf)?;
-    Ok((dense_t, raw))
+    Ok((tensor_from_buffer(dev, dt, t.shape().clone(), buf)?, raw))
 }
 
 /// Returns `(offset, row_stride)` when `v` can be read zero-copy as `[batch, width]` rows with
@@ -183,6 +199,36 @@ impl GpuBackend {
         self.alloc_wrap(dtype, len, |b| if len > 0 { f(b) } else { Ok(()) })
     }
 
+    pub(super) fn alloc_opt(&self, cond: bool, dtype: CoreDType, len: usize) -> Result<Option<GpuBuffer>> {
+        cond.then(|| self.alloc(dtype, len)).transpose()
+    }
+
+    pub(super) fn alloc_outs<const N: usize>(
+        &self,
+        specs: [(bool, CoreDType, usize); N],
+    ) -> Result<[OptBuf; N]> {
+        let mut out = [const { OptBuf::NONE }; N];
+        for (slot, (need, dt, len)) in out.iter_mut().zip(specs) {
+            *slot = OptBuf { buf: self.alloc_opt(need, dt, len)?, dt, len };
+        }
+        Ok(out)
+    }
+
+    pub(super) fn wrap_outs<const N: usize>(&self, outs: [OptBuf; N]) -> [Option<Storage>; N] {
+        outs.map(|o| o.buf.map(|b| self.wrap(o.dt, o.len, b)))
+    }
+
+    pub(super) fn zero_opt_bufs(&self, outs: &[&OptBuf]) -> Result<()> {
+        for o in outs {
+            if o.len > 0
+                && let Some(b) = &o.buf
+            {
+                self.zero_buf(b.raw(), o.dt, o.len)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn dense<'a>(&self, v: &View<'a>) -> Result<Dense<'a>> {
         let b = self.buf(v)?;
         if v.layout.is_contiguous() && v.layout.offset() == 0 {
@@ -224,10 +270,6 @@ impl GpuBackend {
         ))
     }
 
-    pub(super) fn alloc_opt(&self, cond: bool, dtype: CoreDType, len: usize) -> Result<Option<GpuBuffer>> {
-        cond.then(|| self.alloc(dtype, len)).transpose()
-    }
-
     pub(super) fn zero_buf(&self, buf: &wgpu::Buffer, dtype: CoreDType, elems: usize) -> Result<()> {
         strided::fill_words(&self.ctx, buf, (elems * elem(dtype).bytes()).div_ceil(4), 0, 0).core()
     }
@@ -249,6 +291,23 @@ impl GpuBackend {
             return Ok((Dense::Borrowed(self.buf(v)?), off, rs));
         }
         Ok((self.dense(v)?, 0, width))
+    }
+
+    pub(super) fn strided_row_opt<'a>(
+        &self,
+        v: &'a Option<View<'a>>,
+        batch: usize,
+        width: usize,
+        last_stride: bool,
+        vec4: bool,
+    ) -> Result<Option<(Dense<'a>, usize, usize)>> {
+        v.as_ref()
+            .map(|v| {
+                let st =
+                    if last_stride { *v.layout.strides().last().unwrap() } else { v.layout.strides()[1] };
+                self.strided_row_view(v, batch, width, st, vec4)
+            })
+            .transpose()
     }
 
     pub(super) fn check_views<'a, 'b: 'a>(
