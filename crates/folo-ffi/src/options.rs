@@ -1,18 +1,19 @@
 //! Strict JSON option parsers for detector loading, prediction, profiling, tracking, and export.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use folo_api::{InferencePreset, InferenceTask};
 use folo_vision::TrackConfig;
 use folo_vision::eval::validate_per_class_conf;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
-use folo_vision::nms::{DEFAULT_SOFT_NMS_SIGMA, NmsKind};
+use folo_vision::nms::NmsKind;
+pub(crate) use folo_vision::preset::bindings::MAX_MATRIX_NMS_CANDIDATES;
+use folo_vision::preset::bindings::{SnakeCase, deserialize_name};
 use folo_vision::preset::{
     CheckpointProfile, MultiViewMode, PresetOverrides, ProfileConfig, ResolvedInference, resolve_inference,
 };
-use serde::de::{self, MapAccess, Visitor};
+use serde::de;
 use serde::{Deserialize, Deserializer};
 
 use crate::device::RequestedPrecision;
@@ -24,36 +25,12 @@ fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &
         .map_err(|e| FfiError::invalid_config(format!("invalid {kind} options JSON: {e}")))
 }
 
-/// Matrix-NMS candidate cap matching `folo-server` and `folo-wasm`.
-pub(crate) const MAX_MATRIX_NMS_CANDIDATES: usize = 1024;
-
 /// Deserialize a boolean flag accepting JSON `null` as `false` (consistent with all optional fields).
 fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
-}
-
-/// Parse a canonical base-10 non-negative `u32` class ID string (`"0"` or `[1-9][0-9]*`).
-fn parse_class_id_key(key: &str) -> Option<u32> {
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if key.len() > 1 && key.starts_with('0') {
-        return None;
-    }
-    key.parse::<u32>().ok()
-}
-
-fn deserialize_opt_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: std::str::FromStr,
-    T::Err: fmt::Display,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else { return Ok(None) };
-    s.parse().map(Some).map_err(de::Error::custom)
 }
 
 fn deserialize_opt_fusion<'de, D>(deserializer: D) -> Result<Option<BoxFusion>, D::Error>
@@ -102,80 +79,6 @@ where
     Ok(Some(parsed))
 }
 
-fn parse_nms_kind_str(s: &str, sigma_opt: Option<f32>) -> Result<NmsKind, String> {
-    let sigma = sigma_opt.unwrap_or(DEFAULT_SOFT_NMS_SIGMA);
-    match s.trim().to_ascii_lowercase().as_str() {
-        "standard" | "hard" | "nms" => Ok(NmsKind::Standard),
-        "diou" => Ok(NmsKind::Diou),
-        "soft_linear" | "soft-linear" | "softlinear" => Ok(NmsKind::SoftLinear),
-        "soft_gaussian" | "soft-gaussian" | "softgaussian" => Ok(NmsKind::SoftGaussian { sigma }),
-        "matrix_linear" | "matrix-linear" | "matrixlinear" => Ok(NmsKind::MatrixLinear),
-        "matrix_gaussian" | "matrix-gaussian" | "matrixgaussian" => Ok(NmsKind::MatrixGaussian { sigma }),
-        other => Err(format!(
-            "unknown nms_kind `{other}` (expected standard, diou, soft_linear, soft_gaussian, matrix_linear, or matrix_gaussian)"
-        )),
-    }
-}
-
-fn deserialize_opt_nms_kind<'de, D>(deserializer: D) -> Result<Option<NmsKind>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(val) = Option::<serde_json::Value>::deserialize(deserializer)? else { return Ok(None) };
-    let kind = match val {
-        serde_json::Value::Null => return Ok(None),
-        serde_json::Value::String(s) => parse_nms_kind_str(&s, None).map_err(de::Error::custom)?,
-        other => serde_json::from_value::<NmsKind>(other).map_err(de::Error::custom)?,
-    };
-    if let NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } = kind
-        && (!sigma.is_finite() || sigma <= 0.0)
-    {
-        return Err(de::Error::custom(format!("nms_kind sigma must be finite and > 0, got {sigma}")));
-    }
-    Ok(Some(kind))
-}
-
-fn deserialize_per_class_conf<'de, D>(deserializer: D) -> Result<Option<BTreeMap<u32, f32>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct PerClassMap(BTreeMap<u32, f32>);
-
-    impl<'de> Deserialize<'de> for PerClassMap {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct MapVisitor;
-            impl<'de> Visitor<'de> for MapVisitor {
-                type Value = PerClassMap;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("an object mapping non-negative integer class IDs to thresholds in [0, 1]")
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                    let mut map = BTreeMap::new();
-                    while let Some((k, v)) = access.next_entry::<String, f64>()? {
-                        let id = parse_class_id_key(&k).ok_or_else(|| {
-                            de::Error::custom(format!(
-                                "per_class_conf key `{k}` must be a non-negative integer class ID"
-                            ))
-                        })?;
-                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                            return Err(de::Error::custom(format!(
-                                "per_class_conf[{k}] must be finite and in [0, 1], got {v}"
-                            )));
-                        }
-                        map.insert(id, v as f32);
-                    }
-                    Ok(PerClassMap(map))
-                }
-            }
-            deserializer.deserialize_map(MapVisitor)
-        }
-    }
-
-    Ok(Option::<PerClassMap>::deserialize(deserializer)?.map(|m| m.0))
-}
-
 /// Options accepted by `folo_detector_load`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -212,28 +115,28 @@ impl LoadOptions {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PredictOptions {
-    #[serde(default, deserialize_with = "deserialize_opt_enum")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub(crate) preset: Option<InferencePreset>,
     pub(crate) conf: Option<f32>,
     pub(crate) iou: Option<f32>,
     pub(crate) imgsz: Option<u32>,
     pub(crate) max_det: Option<usize>,
     pub(crate) rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_opt_enum")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub(crate) head: Option<HeadMode>,
     #[serde(default, deserialize_with = "deserialize_opt_fusion")]
     pub(crate) fusion: Option<BoxFusion>,
     pub(crate) fusion_iou: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_opt_score")]
     pub(crate) score: Option<ScoreRule>,
-    #[serde(default, deserialize_with = "deserialize_opt_nms_kind")]
+    #[serde(default, deserialize_with = "SnakeCase::nms_kind")]
     pub(crate) nms_kind: Option<NmsKind>,
     pub(crate) nms_sigma: Option<f32>,
     pub(crate) iou_alpha: Option<f32>,
     pub(crate) iou_rank_blend: Option<f32>,
     pub(crate) refine_edges: Option<bool>,
     pub(crate) multi_label: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_per_class_conf")]
+    #[serde(default, deserialize_with = "SnakeCase::per_class_conf")]
     pub(crate) per_class_conf: Option<BTreeMap<u32, f32>>,
     #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) conf_inclusive: bool,
@@ -307,15 +210,15 @@ impl PredictOptions {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProfileOptions {
     pub(crate) budget_ms: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_opt_enum")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub(crate) override_preset: Option<InferencePreset>,
-    #[serde(default, deserialize_with = "deserialize_opt_enum")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub(crate) task: Option<InferenceTask>,
     pub(crate) imgsz: Option<u32>,
     pub(crate) rect: Option<bool>,
     pub(crate) conf: Option<f32>,
     pub(crate) max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_opt_enum")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub(crate) head: Option<HeadMode>,
     pub(crate) warmup: Option<usize>,
     pub(crate) repeats: Option<usize>,
@@ -407,7 +310,7 @@ pub(crate) struct ExportOptions {
     #[serde(default, deserialize_with = "deserialize_bool_or_null")]
     pub(crate) decode: bool,
     pub(crate) max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_opt_enum")]
+    #[serde(default, deserialize_with = "deserialize_name")]
     pub(crate) head: Option<HeadMode>,
 }
 

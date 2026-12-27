@@ -1,17 +1,18 @@
 //! Configuration, preset resolution, and result types for [`super::Detector`].
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use folo_api::{InferencePreset, InferenceProfileReport, InferenceTask};
 use folo_vision::eval::validate_per_class_conf;
 use folo_vision::model::HeadMode;
-use folo_vision::nms::{NmsConfig, NmsKind};
+use folo_vision::nms::NmsConfig;
+pub use folo_vision::preset::bindings::MAX_MATRIX_NMS_CANDIDATES;
+pub(crate) use folo_vision::preset::bindings::parse_class_id_key;
+pub(super) use folo_vision::preset::bindings::{CamelCase, deserialize_name};
 use folo_vision::preset::{
     CheckpointProfile, DEFAULT_MAX_DET, FAST_IOU, MultiViewMode, PREDICT_CONF, PresetOverrides,
     ResolvedInference, resolve_inference,
 };
-use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::err;
@@ -75,109 +76,6 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<FrameFitMode>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-/// Parse a canonical base-10 non-negative `u32` class ID string (`"0"` or `[1-9][0-9]*` fitting in `u32`).
-/// Rejects signs (`"+0"`, `"-1"`), leading zeros (`"00"`, `"01"`), whitespace, decimals, and overflows.
-pub(crate) fn parse_class_id_key(key: &str) -> Option<u32> {
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if key.len() > 1 && key.starts_with('0') {
-        return None;
-    }
-    key.parse::<u32>().ok()
-}
-
-/// Parse a wire `nmsKind` string into [`NmsKind`], matching `folo-server` and `folo-cli`.
-pub(crate) fn parse_nms_kind(s: &str) -> Result<NmsKind, String> {
-    let sigma = folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA;
-    match s.trim().to_ascii_lowercase().as_str() {
-        "standard" | "hard" | "nms" => Ok(NmsKind::Standard),
-        "diou" => Ok(NmsKind::Diou),
-        "soft_linear" | "soft-linear" | "softlinear" => Ok(NmsKind::SoftLinear),
-        "soft_gaussian" | "soft-gaussian" | "softgaussian" => Ok(NmsKind::SoftGaussian { sigma }),
-        "matrix_linear" | "matrix-linear" | "matrixlinear" => Ok(NmsKind::MatrixLinear),
-        "matrix_gaussian" | "matrix-gaussian" | "matrixgaussian" => Ok(NmsKind::MatrixGaussian { sigma }),
-        other => Err(format!(
-            "unknown nmsKind `{other}` (expected standard, diou, soft_linear, soft_gaussian, matrix_linear, or matrix_gaussian)"
-        )),
-    }
-}
-
-/// Use the strict wire-name parser for optional presets, tasks and heads (including aliases).
-pub(super) fn deserialize_name<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: std::str::FromStr,
-    T::Err: fmt::Display,
-{
-    Option::<String>::deserialize(deserializer)?.map(|s| s.parse()).transpose().map_err(de::Error::custom)
-}
-
-/// Pre-NMS candidate cap for O(m²) Matrix-NMS in browser inference (matching `folo-server`).
-pub const MAX_MATRIX_NMS_CANDIDATES: usize = 1024;
-
-/// Deserialize an optional [`NmsKind`] from its wire name (`standard`, `diou`, `soft_linear`, ...)
-/// or tagged object (`{ kind: "soft_gaussian" | "matrix_gaussian", sigma?: number }`).
-pub(super) fn deserialize_opt_nms_kind<'de, D>(deserializer: D) -> Result<Option<NmsKind>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(val) = Option::<serde_json::Value>::deserialize(deserializer)? else { return Ok(None) };
-    let kind = match val {
-        serde_json::Value::Null => return Ok(None),
-        serde_json::Value::String(s) => parse_nms_kind(&s).map_err(de::Error::custom)?,
-        other => serde_json::from_value::<NmsKind>(other).map_err(de::Error::custom)?,
-    };
-    if let NmsKind::SoftGaussian { sigma } | NmsKind::MatrixGaussian { sigma } = kind
-        && (!sigma.is_finite() || sigma <= 0.0)
-    {
-        return Err(de::Error::custom(format!("nmsKind sigma must be finite and > 0, got {sigma}")));
-    }
-    Ok(Some(kind))
-}
-
-/// Strict `serde` deserializer for `per_class_conf`: accepts `null` as `None`, and validates every entry's
-/// canonical `u32` key and finite `[0, 1]` `f64` value as it is read (before insertion into the `BTreeMap`, so
-/// duplicate keys cannot hide an earlier invalid value) before narrowing to `f32`.
-pub(super) fn deserialize_per_class_conf<'de, D>(
-    deserializer: D,
-) -> Result<Option<BTreeMap<u32, f32>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct PerClassConfMap(BTreeMap<u32, f32>);
-    impl<'de> Deserialize<'de> for PerClassConfMap {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = PerClassConfMap;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("an object mapping non-negative integer class IDs to thresholds in [0, 1]")
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                    let mut map = BTreeMap::new();
-                    while let Some((k, v)) = access.next_entry::<String, f64>()? {
-                        let id = parse_class_id_key(&k).ok_or_else(|| {
-                            de::Error::custom(format!(
-                                "perClassConf key `{k}` must be a non-negative integer class ID"
-                            ))
-                        })?;
-                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                            return Err(de::Error::custom(format!(
-                                "perClassConf[{k}] must be finite and in [0, 1], got {v}"
-                            )));
-                        }
-                        map.insert(id, v as f32);
-                    }
-                    Ok(PerClassConfMap(map))
-                }
-            }
-            deserializer.deserialize_map(V)
-        }
-    }
-    Ok(Option::<PerClassConfMap>::deserialize(deserializer)?.map(|m| m.0))
 }
 
 /// Attach optional `per_class_conf` and `conf_inclusive` to a resolved [`NmsConfig`].
@@ -320,7 +218,7 @@ macro_rules! define_detect_options {
             conf: Option<f32>,
             iou: Option<f32>,
             max_det: Option<usize>,
-            #[serde(default, deserialize_with = "crate::detector::options::deserialize_per_class_conf")]
+            #[serde(default, deserialize_with = "crate::detector::options::CamelCase::per_class_conf")]
             per_class_conf: Option<::std::collections::BTreeMap<u32, f32>>,
             conf_inclusive: bool,
             #[serde(default, deserialize_with = "crate::detector::options::deserialize_name")]
@@ -331,7 +229,7 @@ macro_rules! define_detect_options {
             fusion: Option<::folo_vision::fusion::BoxFusion>,
             fusion_iou: Option<f32>,
             score: Option<::folo_vision::fusion::ScoreRule>,
-            #[serde(default, deserialize_with = "crate::detector::options::deserialize_opt_nms_kind")]
+            #[serde(default, deserialize_with = "crate::detector::options::CamelCase::nms_kind")]
             nms_kind: Option<::folo_vision::nms::NmsKind>,
             iou_alpha: Option<f32>,
             iou_rank_blend: Option<f32>,
