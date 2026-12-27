@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse, json, os, platform, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
-sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 import common, datasets, scorer  # noqa: E402
 
@@ -15,16 +17,18 @@ os.environ["YOLO_AUTOINSTALL"] = "false"
 
 
 def isolate_ultralytics(work_dir: Path, weights: Path) -> None:
+    """Confine Ultralytics to `work_dir` and pre-stage `yolo26n.pt` in its weights dir when used."""
     assert "ultralytics" not in sys.modules, "isolate_ultralytics() must run before ultralytics is imported"
-    os.environ["YOLO_CONFIG_DIR"] = str(work_dir / "ultralytics-config")
     (work_dir / "weights").mkdir(parents=True, exist_ok=True)
     if weights.name == "yolo26n.pt" and not (work_dir / "weights" / "yolo26n.pt").is_file():
         shutil.copyfile(weights, work_dir / "weights" / "yolo26n.pt")
+    os.environ["YOLO_CONFIG_DIR"] = str(work_dir / "ultralytics-config")
     import ultralytics.utils as uu
     from ultralytics.utils import SETTINGS
 
     for k, v in {
-        "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"), "datasets_dir": str(work_dir / "datasets"),
+        "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"),
+        "datasets_dir": str(work_dir / "datasets"),
         **dict.fromkeys(("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb"), False),
     }.items():
         dict.__setitem__(SETTINGS, k, v)
@@ -49,8 +53,7 @@ def ensure_weights(path: Path, download: bool) -> str:
     return digest
 
 
-def model_name(weights: Path) -> str:
-    return weights.stem
+def model_name(weights: Path) -> str: return weights.stem
 
 
 def epochs_in(results_csv: Path) -> int | None:
@@ -59,7 +62,6 @@ def epochs_in(results_csv: Path) -> int | None:
 
 def val_ultralytics(weights: Path, yaml: Path, split: str, imgsz: int, batch: int, project: Path, name: str, device, gt: dict):
     from ultralytics import YOLO
-
     captured, ev = [], YOLO(str(weights))
     ev.add_callback("on_val_end", lambda v: captured.append(v))
     m = ev.val(data=str(yaml), split=split, imgsz=imgsz, batch=batch, conf=0.001, max_det=300,
@@ -145,8 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     for seed, name in run_order(seeds, names, args.order):
         key = common.RunKey("ultralytics", model_name(weights), name, "pretrained", seed)
         if key.result_path(Path(args.results)).is_file():
-            print(f"{key.stem}: done already, skipped", flush=True)
-            continue
+            print(f"{key.stem}: done already, skipped", flush=True); continue
         cmd = [sys.executable, str(Path(__file__).resolve()), "--one", "--dataset", name, "--seed", str(seed), "--weights", str(weights)]
         for opt in ("data_root", "work_dir", "results", "epochs", "imgsz", "batch", "device", "workers", "compute_label", "jobs"):
             if (val := getattr(args, opt)) is not None:

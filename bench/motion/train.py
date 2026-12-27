@@ -1,13 +1,16 @@
 """Fit a 3×3 temporal RGB readout from pre-recorded frozen trajectories."""
 
-import argparse
-import hashlib
-import os
+import argparse, hashlib, sys
 from pathlib import Path
 
-for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ[k] = "1"
-import numpy as np
+_BENCH = str(Path(__file__).resolve().parents[1])
+if _BENCH not in sys.path:
+    sys.path.insert(0, _BENCH)
+
+from _common import set_single_thread_blas  # noqa: E402
+
+set_single_thread_blas()
+import numpy as np  # noqa: E402
 
 GAMES = ("arena", "breakout", "pong", "shooter")
 

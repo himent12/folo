@@ -1,16 +1,9 @@
-"""Unit and integration tests for JSONL WBF (`wbf_jsonl.py`, `wbf_ensemble.py`)
-and `pseudo_label.py` `--rank-table` / `--edge-max-area-frac` forwarding.
-"""
+"""Unit and integration tests for JSONL WBF (`wbf_jsonl.py`, `wbf_ensemble.py`) and `pseudo_label.py` flags."""
 
 from __future__ import annotations
 
-import contextlib
-import io
-import json
+import contextlib, io, json, random, sys, unittest
 from pathlib import Path
-import random
-import sys
-import unittest
 
 DISTILL_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(DISTILL_DIR), str(DISTILL_DIR.parent)]
@@ -19,410 +12,189 @@ import pseudo_label as pl  # noqa: E402
 import wbf_ensemble as wbf  # noqa: E402
 import wbf_jsonl  # noqa: E402
 from pseudo_fixtures import (  # noqa: E402
-    WbfCase, _pred_rec, _write_dummy_jpg, _write_json, _write_jsonl, teacher_detections,
+    WbfCase, _pred_rec, _write_dummy_jpg, _write_json, _write_jsonl, coco_det, jbox, teacher_detections,
 )
 
 
 class TestPseudoLabelFlags(unittest.TestCase):
+    BASE = ["--model", "folo2-l.folo", "--source", "unlabeled2017", "--out-jsonl", "preds.jsonl"]
+
     def test_backward_compatible_dry_run_and_new_flag_forwarding(self) -> None:
-        base_argv = [
-            "--model", "folo2-l.folo",
-            "--source", "unlabeled2017",
-            "--out-jsonl", "preds.jsonl",
-        ]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = pl.main([*base_argv, "--dry-run"])
-        self.assertEqual(rc, 0)
+            self.assertEqual(pl.main([*self.BASE, "--dry-run"]), 0)
         doc = json.loads(buf.getvalue())
-        self.assertEqual(set(doc.keys()), {"command"})
+        self.assertEqual(set(doc), {"command"})
         self.assertNotIn("--rank-table", doc["command"])
         self.assertNotIn("--edge-max-area-frac", doc["command"])
 
-        # Forward --rank-table with default --score dfl-rank
-        args_rt = pl.parse_args([*base_argv, "--rank-table", "tables/rank_27.json"])
-        cmd_rt = pl.build_predict_command(args_rt)
-        idx_rt = cmd_rt.index("--rank-table")
-        self.assertEqual(cmd_rt[idx_rt + 1], str(Path("tables/rank_27.json")))
+        cmd_rt = pl.build_predict_command(pl.parse_args([*self.BASE, "--rank-table", "tables/rank_27.json"]))
+        self.assertEqual(cmd_rt[cmd_rt.index("--rank-table") + 1], str(Path("tables/rank_27.json")))
 
-        # Forward --edge-max-area-frac with single-scale --refine-edges (including 1.0 boundary)
         for frac_str in ("0.25", "1.0"):
-            args_edge = pl.parse_args(
-                [
-                    *base_argv,
-                    "--refine-edges",
-                    "--edge-max-area-frac", frac_str,
-                    "--rank-table", "rank.json",
-                ]
-            )
-            cmd_edge = pl.build_predict_command(args_edge)
-            self.assertIn("--refine-edges", cmd_edge)
-            idx_em = cmd_edge.index("--edge-max-area-frac")
-            self.assertEqual(cmd_edge[idx_em + 1], str(float(frac_str)))
-            self.assertIn("--rank-table", cmd_edge)
+            cmd = pl.build_predict_command(pl.parse_args([*self.BASE, "--refine-edges", "--edge-max-area-frac", frac_str, "--rank-table", "rank.json"]))
+            self.assertIn("--refine-edges", cmd)
+            self.assertIn("--rank-table", cmd)
+            self.assertEqual(cmd[cmd.index("--edge-max-area-frac") + 1], str(float(frac_str)))
 
     def test_rank_table_and_edge_max_area_frac_validation_errors(self) -> None:
-        base_argv = [
-            "--model", "m.folo",
-            "--source", "imgs",
-            "--out-jsonl", "o.jsonl",
-        ]
-        # --rank-table requires --score dfl-rank
+        base = ["--model", "m.folo", "--source", "imgs", "--out-jsonl", "o.jsonl"]
         for bad_score in ("none", "elc", "dfl-cgr", "dfl-loop"):
-            args = pl.parse_args(
-                [
-                    *base_argv,
-                    "--score", bad_score,
-                    "--rank-table", "rank.json",
-                ]
-            )
             with self.assertRaisesRegex(ValueError, "--rank-table requires --score dfl-rank"):
-                pl.build_predict_command(args)
+                pl.build_predict_command(pl.parse_args([*base, "--score", bad_score, "--rank-table", "rank.json"]))
 
-        # CLI subprocess exits cleanly with non-zero code on validation mismatch
-        proc = run_script(
-            DISTILL_DIR / "pseudo_label.py",
-            *base_argv,
-            "--score", "none",
-            "--rank-table", "rank.json",
-            "--dry-run",
-        )
+        proc = run_script(DISTILL_DIR / "pseudo_label.py", *base, "--score", "none", "--rank-table", "rank.json", "--dry-run")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("--rank-table requires --score dfl-rank", proc.stderr)
 
-        # Empty --rank-table rejected
-        with self.assertRaises(SystemExit):
-            with contextlib.redirect_stderr(io.StringIO()):
-                pl.parse_args([*base_argv, "--rank-table", ""])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            pl.parse_args([*base, "--rank-table", ""])
 
-        # --edge-max-area-frac requires --refine-edges
-        args_no_edges = pl.parse_args([*base_argv, "--edge-max-area-frac", "0.25"])
-        with self.assertRaisesRegex(ValueError, "--edge-max-area-frac requires --refine-edges"):
-            pl.build_predict_command(args_no_edges)
+        for extra, pat in (
+            (["--edge-max-area-frac", "0.25"], "--edge-max-area-frac requires --refine-edges"),
+            (["--refine-edges", "--pyramid-sizes", "576,640,832,1152", "--edge-max-area-frac", "0.25"], "conflicts with --pyramid-sizes"),
+        ):
+            with self.assertRaisesRegex(ValueError, pat):
+                pl.build_predict_command(pl.parse_args([*base, *extra]))
 
-        # --edge-max-area-frac conflicts with --pyramid-sizes
-        args_pyr = pl.parse_args(
-            [
-                *base_argv,
-                "--refine-edges",
-                "--pyramid-sizes", "576,640,832,1152",
-                "--edge-max-area-frac", "0.25",
-            ]
-        )
-        with self.assertRaisesRegex(ValueError, "conflicts with --pyramid-sizes"):
-            pl.build_predict_command(args_pyr)
-
-        # Out-of-range / non-finite --edge-max-area-frac values
         for bad_frac in (0.0, -0.1, 1.0001, float("nan"), float("inf"), float("-inf"), True):
-            args_bad = pl.parse_args([*base_argv, "--refine-edges"])
+            args_bad = pl.parse_args([*base, "--refine-edges"])
             args_bad.edge_max_area_frac = bad_frac
-            with self.subTest(bad_frac=bad_frac):
-                with self.assertRaisesRegex(ValueError, "--edge-max-area-frac must be finite"):
-                    pl.build_predict_command(args_bad)
+            with self.subTest(bad_frac=bad_frac), self.assertRaisesRegex(ValueError, "--edge-max-area-frac must be finite"):
+                pl.build_predict_command(args_bad)
 
 
 class TestWbfJsonl(WbfCase):
     prefix = "folo-wbf-jsonl-"
 
     def test_format_auto_detection_explicit_modes_and_mixed_rejection(self) -> None:
-        coco_p = _write_json(
-            self.root / "m0.json",
-            [{"image_id": 1, "category_id": 1, "bbox": [10.0, 20.0, 40.0, 40.0], "score": 0.9}],
-        )
-        jsonl_p = _write_jsonl(
-            self.root / "m1.jsonl",
-            [
-                {"event": "profile", "profile": {}},
-                _pred_rec(
-                    "/data/000000000001.jpg",
-                    [{"class": 0, "name": "person", "x1": 10.0, "y1": 20.0, "x2": 50.0, "y2": 60.0, "score": 0.9}],
-                ),
-                {"event": "done", "images": 1},
-            ],
-        )
-        # JSONL content with a `.json` suffix must still auto-detect as jsonl
-        jsonl_dot_json = _write_jsonl(
-            self.root / "m2.json",
-            [
-                _pred_rec(
-                    "/data/000000000001.jpg",
-                    [{"class": 0, "name": "person", "x1": 12.0, "y1": 22.0, "x2": 52.0, "y2": 62.0, "score": 0.8}],
-                )
-            ],
-        )
-        empty_jsonl = self.root / "empty.jsonl"
-        empty_jsonl.write_text("", encoding="utf-8")
-        empty_json = self.root / "empty.json"
-        empty_json.write_text("", encoding="utf-8")
+        coco_p = _write_json(self.root / "m0.json", [coco_det(1, 1, [10.0, 20.0, 40.0, 40.0], 0.9)])
+        jsonl_p = _write_jsonl(self.root / "m1.jsonl", [
+            {"event": "profile", "profile": {}},
+            _pred_rec("/data/000000000001.jpg", [jbox(0, 10.0, 20.0, 50.0, 60.0, 0.9, "person")]),
+            {"event": "done", "images": 1},
+        ])
+        jsonl_dot_json = _write_jsonl(self.root / "m2.json", [_pred_rec("/data/000000000001.jpg", [jbox(0, 12.0, 22.0, 52.0, 62.0, 0.8, "person")])])
+        empty_jsonl, empty_json = self.root / "empty.jsonl", self.root / "empty.json"
+        empty_jsonl.write_text("", encoding="utf-8"); empty_json.write_text("", encoding="utf-8")
         bad_dict = _write_json(self.root / "annotations.json", {"images": [], "annotations": []})
 
-        self.assertEqual(wbf.detect_input_format(coco_p), "coco")
-        self.assertEqual(wbf.detect_input_format(jsonl_p), "jsonl")
-        self.assertEqual(wbf.detect_input_format(jsonl_dot_json), "jsonl")
-        self.assertEqual(wbf.detect_input_format(empty_jsonl), "jsonl")
+        self.assertEqual((wbf.detect_input_format(coco_p), wbf.detect_input_format(jsonl_p),
+                          wbf.detect_input_format(jsonl_dot_json), wbf.detect_input_format(empty_jsonl)),
+                         ("coco", "jsonl", "jsonl", "jsonl"))
         self.assertEqual(wbf.resolve_input_format([jsonl_p, jsonl_dot_json], "auto"), "jsonl")
         self.assertEqual(wbf.resolve_input_format([coco_p], "auto"), "coco")
 
-        # Mixed COCO + JSONL must fail closed
         with self.assertRaisesRegex(ValueError, "Mixed input formats"):
             wbf.fuse_files([coco_p, jsonl_p], self.root / "mixed.out")
-
-        # Unrecognized dict & empty `.json` rejected in auto mode
         with self.assertRaisesRegex(ValueError, "Unrecognized prediction file format"):
             wbf.detect_input_format(bad_dict)
         with self.assertRaisesRegex(ValueError, "Cannot auto-detect format of empty file"):
             wbf.detect_input_format(empty_json)
-
-        # Explicit format mismatches rejected
-        with self.assertRaises(ValueError):
-            wbf.fuse_files([jsonl_p], self.root / "bad_coco.json", input_format="coco")
-        with self.assertRaises(ValueError):
-            wbf.fuse_files([coco_p], self.root / "bad_jsonl.jsonl", input_format="jsonl")
+        for inp, fmt, out_n in (([jsonl_p], "coco", "bad_coco.json"), ([coco_p], "jsonl", "bad_jsonl.jsonl")):
+            with self.assertRaises(ValueError):
+                wbf.fuse_files(inp, self.root / out_n, input_format=fmt)
         with self.assertRaisesRegex(ValueError, "--input-format"):
             wbf.fuse_files([coco_p], self.root / "bad_fmt.json", input_format="xml")
 
-        # Auto COCO emits "format": "coco"; Auto JSONL emits "format": "jsonl"
-        coco_sum = wbf.fuse_files([coco_p], self.root / "out_coco.json")
-        self.assertEqual(coco_sum["format"], "coco")
-        jsonl_sum = wbf.fuse_files([jsonl_p, jsonl_dot_json], self.root / "out_jsonl.jsonl")
-        self.assertEqual(jsonl_sum["format"], "jsonl")
-        self.assertEqual(jsonl_sum["fused_boxes"], 1)
-
-        # Explicit --input-format jsonl works on empty `.jsonl`
-        empty_sum = wbf.fuse_files([empty_jsonl], self.root / "out_empty.jsonl", input_format="jsonl")
-        self.assertEqual(empty_sum["format"], "jsonl")
-        self.assertEqual(empty_sum["images"], 0)
-        self.assertEqual((self.root / "out_empty.jsonl").read_text(encoding="utf-8"), "")
+        self.assertEqual(wbf.fuse_files([coco_p], self.root / "out_coco.json")["format"], "coco")
+        jsum = wbf.fuse_files([jsonl_p, jsonl_dot_json], self.root / "out_jsonl.jsonl")
+        self.assertEqual((jsum["format"], jsum["fused_boxes"]), ("jsonl", 1))
+        esum = wbf.fuse_files([empty_jsonl], self.root / "out_empty.jsonl", input_format="jsonl")
+        self.assertEqual((esum["format"], esum["images"], (self.root / "out_empty.jsonl").read_text(encoding="utf-8")), ("jsonl", 0, ""))
 
     def test_exact_numerical_parity_between_coco_and_jsonl_across_backends_and_conf_types(self) -> None:
         rng = random.Random(2026)
         coco_models: list[list[dict[str, object]]] = [[], [], []]
         jsonl_boxes: list[dict[int, list[dict[str, object]]]] = [{}, {}, {}]
         class_names = {0: "person", 1: "car", 2: "dog"}
-
         for img_id in (10, 25):
-            for m_idx in range(3):
-                jsonl_boxes[m_idx][img_id] = []
-            # Dense crowded cluster group (>= 24 candidates for class 0) to trigger NumPy auto fast path
-            n_objs = 14 if img_id == 10 else 5
-            for obj_i in range(n_objs):
+            for m in range(3):
+                jsonl_boxes[m][img_id] = []
+            for obj_i in range(14 if img_id == 10 else 5):
                 cls_id = 0 if img_id == 10 and obj_i < 12 else (obj_i % 3)
-                x = round(rng.uniform(20.0, 480.0), 3)
-                y = round(rng.uniform(20.0, 340.0), 3)
-                bw = round(rng.uniform(25.0, 90.0), 3)
-                bh = round(rng.uniform(25.0, 90.0), 3)
-                for m_idx in range(3):
+                x, y, bw, bh = round(rng.uniform(20, 480), 3), round(rng.uniform(20, 340), 3), round(rng.uniform(25, 90), 3), round(rng.uniform(25, 90), 3)
+                for m in range(3):
                     if rng.random() < 0.85:
-                        dx, dy = round(rng.uniform(-5.0, 5.0), 3), round(rng.uniform(-5.0, 5.0), 3)
-                        dw, dh = round(rng.uniform(-3.0, 3.0), 3), round(rng.uniform(-3.0, 3.0), 3)
-                        x1 = x + dx
-                        y1 = y + dy
-                        w = max(5.0, bw + dw)
-                        h = max(5.0, bh + dh)
-                        x2 = x1 + w
-                        y2 = y1 + h
+                        x1, y1 = x + round(rng.uniform(-5, 5), 3), y + round(rng.uniform(-5, 5), 3)
+                        w, h = max(5.0, bw + round(rng.uniform(-3, 3), 3)), max(5.0, bh + round(rng.uniform(-3, 3), 3))
                         score = round(rng.uniform(0.01, 0.99), 4)
-                        coco_models[m_idx].append(
-                            {"image_id": img_id, "category_id": cls_id, "bbox": [x1, y1, w, h], "score": score}
-                        )
-                        box: dict[str, object] = {
-                            "class": cls_id, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "score": score,
-                        }
-                        if m_idx == 0:
-                            box["name"] = class_names[cls_id]
-                        jsonl_boxes[m_idx][img_id].append(box)
+                        coco_models[m].append(coco_det(img_id, cls_id, [x1, y1, w, h], score))
+                        jsonl_boxes[m][img_id].append(jbox(cls_id, x1, y1, x1 + w, y1 + h, score, class_names[cls_id] if m == 0 else None))
+        jsonl_models = [[_pred_rec(f"/mnt/t{m}/{i:012d}.jpg", jsonl_boxes[m][i]) for i in (10, 25)] for m in range(3)]
 
-        jsonl_models = [
-            [
-                _pred_rec(f"/mnt/t{m_idx}/{img_id:012d}.jpg", jsonl_boxes[m_idx][img_id], width=640, height=480)
-                for img_id in (10, 25)
-            ]
-            for m_idx in range(3)
-        ]
-
-        weights = [1.5, 1.2, 1.0]
-        backends: list[bool | None] = [False, None] + ([True] if wbf._np is not None else [])
-        for use_numpy in backends:
+        keys = ("input_boxes_per_model", "kept_boxes_per_model", "skipped_low_score_boxes", "total_clusters",
+                "multi_model_clusters", "dropped_min_models", "fused_boxes", "consensus_boxes",
+                "full_consensus_boxes", "consensus_rate", "fused_consensus_rate", "mean_models_per_box")
+        for use_numpy in ([False, None] + ([True] if wbf._np is not None else [])):
             for conf_type in wbf.CONF_TYPES:
                 for min_models in (1, 2):
-                    options = dict(
-                        weights=weights,
-                        iou_thr=0.55,
-                        skip_box_thr=0.05,
-                        conf_type=conf_type,
-                        min_models=min_models,
-                        use_numpy=use_numpy,
-                    )
-                    coco_fused, coco_sum = wbf.fuse_detections(coco_models, **options)
-                    jsonl_fused, jsonl_sum = wbf.fuse_jsonl_records(jsonl_models, **options)
-                    self.assertEqual(coco_sum["format"], "coco")
-                    self.assertEqual(jsonl_sum["format"], "jsonl")
-                    self.assertEqual(coco_sum["backend"], jsonl_sum["backend"])
-                    for key in (
-                        "input_boxes_per_model",
-                        "kept_boxes_per_model",
-                        "skipped_low_score_boxes",
-                        "total_clusters",
-                        "multi_model_clusters",
-                        "dropped_min_models",
-                        "fused_boxes",
-                        "consensus_boxes",
-                        "full_consensus_boxes",
-                        "consensus_rate",
-                        "fused_consensus_rate",
-                        "mean_models_per_box",
-                    ):
-                        self.assertEqual(coco_sum[key], jsonl_sum[key], f"mismatch on {key}")
-
-                    # Flatten JSONL boxes into COCO coordinates and compare box-by-box
-                    flat_jsonl: list[tuple[int, int, float, float, float, float, float]] = []
-                    for rec in jsonl_fused:
-                        img_id = int(Path(rec["file"]).stem)
-                        for b in rec["boxes"]:
+                    opts = dict(weights=[1.5, 1.2, 1.0], iou_thr=0.55, skip_box_thr=0.05, conf_type=conf_type, min_models=min_models, use_numpy=use_numpy)
+                    cf, cs = wbf.fuse_detections(coco_models, **opts)
+                    jf, js = wbf.fuse_jsonl_records(jsonl_models, **opts)
+                    self.assertEqual((cs["format"], js["format"], cs["backend"]), ("coco", "jsonl", js["backend"]))
+                    for k in keys:
+                        self.assertEqual(cs[k], js[k], f"mismatch on {k}")
+                    flat = [(int(Path(r["file"]).stem), b["class"], b["x1"], b["y1"], b["x2"] - b["x1"], b["y2"] - b["y1"], b["score"])
+                            for r in jf for b in r["boxes"]]
+                    for r in jf:
+                        for b in r["boxes"]:
                             self.assertEqual(b["name"], class_names[b["class"]])
-                            flat_jsonl.append(
-                                (
-                                    img_id,
-                                    b["class"],
-                                    b["x1"],
-                                    b["y1"],
-                                    b["x2"] - b["x1"],
-                                    b["y2"] - b["y1"],
-                                    b["score"],
-                                )
-                            )
-                    self.assertEqual(len(flat_jsonl), len(coco_fused))
-                    for c_det, j_tup in zip(coco_fused, flat_jsonl):
-                        self.assertEqual(c_det["image_id"], j_tup[0])
-                        self.assertEqual(c_det["category_id"], j_tup[1])
-                        self.assertAlmostEqual(c_det["bbox"][0], j_tup[2], places=12)
-                        self.assertAlmostEqual(c_det["bbox"][1], j_tup[3], places=12)
-                        self.assertAlmostEqual(c_det["bbox"][2], j_tup[4], places=12)
-                        self.assertAlmostEqual(c_det["bbox"][3], j_tup[5], places=12)
-                        self.assertAlmostEqual(c_det["score"], j_tup[6], places=12)
+                    self.assertEqual(len(flat), len(cf))
+                    for c_det, jt in zip(cf, flat):
+                        self.assertEqual((c_det["image_id"], c_det["category_id"]), jt[:2])
+                        self._assert_box_close([*c_det["bbox"], c_det["score"]], list(jt[2:]))
 
     def test_mount_prefix_reconciliation_class_names_empty_images_and_conflict_rejection(self) -> None:
-        # Different mount prefixes (POSIX + Windows) fuse by unique basename; identical path preserved;
-        # class name omitted when absent everywhere, preserved when present on at least one teacher;
-        # empty-box image preserved in deterministic sorted order.
-        t0 = [
-            _pred_rec(
-                "/mnt/colab/unlabeled2017/000000000200.jpg",
-                [
-                    {"class": 0, "name": "person", "x1": 10, "y1": 10, "x2": 110, "y2": 110, "score": 0.9},
-                    {"class": 5, "x1": 200, "y1": 10, "x2": 260, "y2": 70, "score": 0.8},
-                ],
-                width=640,
-                height=480,
-            ),
-            _pred_rec(
-                "/shared/000000000100.jpg",
-                [{"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.85}],
-                width=320,
-                height=240,
-            ),
-        ]
-        t1 = [
-            _pred_rec(
-                r"D:\datasets\unlabeled2017\000000000200.jpg",
-                [
-                    {"class": 0, "x1": 14, "y1": 12, "x2": 114, "y2": 112, "score": 0.7},
-                    {"class": 5, "x1": 202, "y1": 12, "x2": 262, "y2": 72, "score": 0.6},
-                ],
-                width=640,
-                height=480,
-            ),
-            _pred_rec("/shared/000000000100.jpg", [], width=320, height=240),
-        ]
-
+        t0 = [_pred_rec("/mnt/colab/unlabeled2017/000000000200.jpg", [jbox(0, 10, 10, 110, 110, 0.9, "person"), jbox(5, 200, 10, 260, 70, 0.8)]),
+              _pred_rec("/shared/000000000100.jpg", [jbox(0, 10, 10, 50, 50, 0.85)], width=320, height=240)]
+        t1 = [_pred_rec(r"D:\datasets\unlabeled2017\000000000200.jpg", [jbox(0, 14, 12, 114, 112, 0.7), jbox(5, 202, 12, 262, 72, 0.6)]),
+              _pred_rec("/shared/000000000100.jpg", [], width=320, height=240)]
         fused, summary = wbf_jsonl.fuse_jsonl_records([t0, t1], min_models=2, conf_type="avg")
         self.assertEqual([r["file"] for r in fused], ["/shared/000000000100.jpg", "000000000200.jpg"])
-        self.assertEqual(summary["images"], 2)
-        self.assertEqual(summary["images_with_boxes"], 1)
-        self.assertEqual(summary["empty_images"], 1)
-        self.assertEqual(fused[0]["boxes"], [])
-        self.assertEqual(len(fused[1]["boxes"]), 2)
+        self.assertEqual((summary["images"], summary["images_with_boxes"], summary["empty_images"], fused[0]["boxes"]), (2, 1, 1, []))
         by_cls = {b["class"]: b for b in fused[1]["boxes"]}
-        self.assertEqual(by_cls[0]["name"], "person")
+        self.assertEqual((len(by_cls), by_cls[0]["name"]), (2, "person"))
         self.assertNotIn("name", by_cls[5])
 
-        # Duplicate / conflicting basename within one teacher file rejected
-        dup_t0 = [
-            _pred_rec("/a/000000000500.jpg", []),
-            _pred_rec("/b/000000000500.jpg", []),
-        ]
-        with self.assertRaisesRegex(ValueError, "conflicting/duplicate image basename"):
-            wbf.fuse_jsonl_records([dup_t0])
-
-        # Case-colliding basename within one teacher rejected
-        dup_case = [
-            _pred_rec("/a/Scene01.JPG", []),
-            _pred_rec("/b/scene01.jpg", []),
-        ]
-        with self.assertRaisesRegex(ValueError, "conflicting/duplicate image basename"):
-            wbf.fuse_jsonl_records([dup_case])
-
-        # Mismatched (width, height) across teachers rejected (even with 0 boxes)
-        dim_t0 = [_pred_rec("/a/000000000500.jpg", [], width=640, height=480)]
-        dim_t1 = [_pred_rec("/b/000000000500.jpg", [], width=800, height=600)]
-        with self.assertRaisesRegex(ValueError, "Mismatched image dimensions"):
-            wbf.fuse_jsonl_records([dim_t0, dim_t1])
-
-        # Conflicting class name for same class ID rejected
-        cname_t0 = [
-            _pred_rec("/a/1.jpg", [{"class": 0, "name": "person", "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9}])
-        ]
-        cname_t1 = [
-            _pred_rec("/a/1.jpg", [{"class": 0, "name": "car", "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9}])
-        ]
-        with self.assertRaisesRegex(ValueError, "Conflicting class name"):
-            wbf.fuse_jsonl_records([cname_t0, cname_t1])
+        for recs, pat in (
+            ([[_pred_rec("/a/000000000500.jpg", []), _pred_rec("/b/000000000500.jpg", [])]], "conflicting/duplicate image basename"),
+            ([[_pred_rec("/a/Scene01.JPG", []), _pred_rec("/b/scene01.jpg", [])]], "conflicting/duplicate image basename"),
+            ([[_pred_rec("/a/000000000500.jpg", [], width=640, height=480)], [_pred_rec("/b/000000000500.jpg", [], width=800, height=600)]], "Mismatched image dimensions"),
+            ([[_pred_rec("/a/1.jpg", [jbox(0, 0, 0, 10, 10, 0.9, "person")])], [_pred_rec("/a/1.jpg", [jbox(0, 0, 0, 10, 10, 0.9, "car")])]], "Conflicting class name"),
+        ):
+            with self.assertRaisesRegex(ValueError, pat):
+                wbf.fuse_jsonl_records(recs)
 
     def test_strict_validation_rejects_malformed_records_and_boxes(self) -> None:
         bad_boxes = [
-            {"class": -1, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": True, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": 0.0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": 0, "x1": 180.0, "y1": 0.0, "x2": 100.0, "y2": 10.0, "score": 0.9},
-            {"class": 0, "x1": 180.0, "y1": 0.0, "x2": 100.0, "y2": 0.0, "score": 0.9},
-            {"class": 0, "x1": 20, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": 0, "x1": 0, "y1": 10, "x2": 10, "y2": 5, "score": 0.01},  # below skip_box_thr!
-            {"class": 0, "x1": float("nan"), "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": 0, "x1": 0, "y1": 0, "x2": float("inf"), "y2": 10, "score": 0.9},
-            {"class": 0, "x1": 0, "y1": 0, "x2": 1e200, "y2": 1e200, "score": 0.9},
-            {"class": 0, "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 1.5},  # zero-area + bad score
-            {"class": -1, "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 0.5},  # zero-area + bad class
-            {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": -0.01},
-            {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 1.01},
-            {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": float("nan")},
-            {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": True},
-            {"class": 0, "name": "", "x1": 0, "y1": 0, "x2": 10, "y2": 10, "score": 0.9},
-            {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10},  # missing score
+            jbox(-1, 0, 0, 10, 10, 0.9), jbox(True, 0, 0, 10, 10, 0.9), jbox(0.0, 0, 0, 10, 10, 0.9),
+            jbox(0, 180.0, 0.0, 100.0, 10.0, 0.9), jbox(0, 180.0, 0.0, 100.0, 0.0, 0.9), jbox(0, 20, 0, 10, 10, 0.9),
+            jbox(0, 0, 10, 10, 5, 0.01), jbox(0, float("nan"), 0, 10, 10, 0.9), jbox(0, 0, 0, float("inf"), 10, 0.9),
+            jbox(0, 0, 0, 1e200, 1e200, 0.9), jbox(0, 100.0, 0.0, 180.0, 0.0, 1.5), jbox(-1, 100.0, 0.0, 180.0, 0.0, 0.5),
+            jbox(0, 0, 0, 10, 10, -0.01), jbox(0, 0, 0, 10, 10, 1.01), jbox(0, 0, 0, 10, 10, float("nan")),
+            jbox(0, 0, 0, 10, 10, True), jbox(0, 0, 0, 10, 10, 0.9, ""), {"class": 0, "x1": 0, "y1": 0, "x2": 10, "y2": 10},
         ]
         for box in bad_boxes:
-            with self.subTest(box=box):
-                with self.assertRaises(ValueError):
-                    wbf.fuse_jsonl_records([[_pred_rec("/a/1.jpg", [box])]])
+            with self.subTest(box=box), self.assertRaises(ValueError):
+                wbf.fuse_jsonl_records([[_pred_rec("/a/1.jpg", [box])]])
 
+        im100 = {"width": 100, "height": 100}
         bad_records: list[object] = [
-            {"event": "unknown", "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": []},
-            {"event": ["prediction"], "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": []},
-            {"event": {"k": "v"}, "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": []},
-            {"event": "prediction", "file": "", "image": {"width": 100, "height": 100}, "boxes": []},
-            {"event": "prediction", "file": "/a/dir/", "image": {"width": 100, "height": 100}, "boxes": []},
-            {"event": "prediction", "file": "/data/   ", "image": {"width": 100, "height": 100}, "boxes": []},
-            {"event": "prediction", "file": "/a/1.jpg", "image": {"width": 0, "height": 100}, "boxes": []},
-            {"event": "prediction", "file": "/a/1.jpg", "image": {"width": 100, "height": -5}, "boxes": []},
-            {"event": "prediction", "file": "/a/1.jpg", "image": {"width": True, "height": 100}, "boxes": []},
-            {"event": "prediction", "file": "/a/1.jpg", "image": {"width": 100, "height": 100}, "boxes": "bad"},
+            {"event": ev, "file": "/a/1.jpg", "image": im100, "boxes": []} for ev in ("unknown", ["prediction"], {"k": "v"})
+        ] + [
+            {"event": "prediction", "file": fn, "image": im100, "boxes": []} for fn in ("", "/a/dir/", "/data/   ")
+        ] + [
+            {"event": "prediction", "file": "/a/1.jpg", "image": im, "boxes": []}
+            for im in ({"width": 0, "height": 100}, {"width": 100, "height": -5}, {"width": True, "height": 100})
+        ] + [
+            {"event": "prediction", "file": "/a/1.jpg", "image": im100, "boxes": "bad"},
             {"event": "prediction", "file": "/a/1.jpg", "boxes": []},
         ]
         for rec in bad_records:
-            with self.subTest(rec=rec):
-                with self.assertRaises(ValueError):
-                    wbf.fuse_jsonl_records([[rec]])  # type: ignore[list-item]
+            with self.subTest(rec=rec), self.assertRaises(ValueError):
+                wbf.fuse_jsonl_records([[rec]])  # type: ignore[list-item]
 
-        # Unhashable event in JSONL file fails with ValueError (not TypeError) in detect & load
         bad_ev_file = _write_jsonl(self.root / "bad_ev.jsonl", [{"event": ["prediction"], "file": "/a/1.jpg"}])
         with self.assertRaises(ValueError):
             wbf.detect_input_format(bad_ev_file)
@@ -430,248 +202,107 @@ class TestWbfJsonl(WbfCase):
             wbf.load_jsonl_predictions(bad_ev_file)
 
     def test_zero_area_clipped_boxes_bom_and_unicode_digit_stems(self) -> None:
-        # 1) Finite zero-area letterbox-clipped boxes (x1==x2 or y1==y2, above or below skip_box_thr)
-        #    are dropped cleanly while valid boxes fuse normally and image records stay preserved.
-        t0 = [
-            _pred_rec(
-                "/data/000000000010.jpg",
-                [
-                    {"class": 0, "name": "person", "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 0.85},
-                    {"class": 0, "name": "person", "x1": 10.0, "y1": 20.0, "x2": 110.0, "y2": 120.0, "score": 0.8},
-                ],
-            ),
-            _pred_rec(
-                "/data/000000000011.jpg",
-                [{"class": 0, "name": "person", "x1": 0.0, "y1": 10.0, "x2": 0.0, "y2": 50.0, "score": 0.01}],
-            ),
-        ]
-        t1 = [
-            _pred_rec(
-                "/data/000000000010.jpg",
-                [{"class": 0, "name": "person", "x1": 20.0, "y1": 30.0, "x2": 120.0, "y2": 130.0, "score": 0.6}],
-            ),
-            _pred_rec("/data/000000000011.jpg", []),
-        ]
+        t0 = [_pred_rec("/data/000000000010.jpg", [jbox(0, 100.0, 0.0, 180.0, 0.0, 0.85, "person"), jbox(0, 10.0, 20.0, 110.0, 120.0, 0.8, "person")]),
+              _pred_rec("/data/000000000011.jpg", [jbox(0, 0.0, 10.0, 0.0, 50.0, 0.01, "person")])]
+        t1 = [_pred_rec("/data/000000000010.jpg", [jbox(0, 20.0, 30.0, 120.0, 130.0, 0.6, "person")]),
+              _pred_rec("/data/000000000011.jpg", [])]
         fused, summary = wbf.fuse_jsonl_records([t0, t1], conf_type="avg")
-        self.assertEqual(summary["skipped_zero_area_boxes"], 2)
-        self.assertEqual(summary["skipped_low_score_boxes"], 0)
-        self.assertEqual(summary["images"], 2)
-        self.assertEqual(summary["images_with_boxes"], 1)
-        self.assertEqual(summary["empty_images"], 1)
-        self.assertEqual(summary["fused_boxes"], 1)
-        self.assertEqual(len(fused[0]["boxes"]), 1)
-        self.assertEqual(fused[1]["boxes"], [])
+        self.assertEqual((summary["skipped_zero_area_boxes"], summary["skipped_low_score_boxes"], summary["images"],
+                          summary["images_with_boxes"], summary["empty_images"], summary["fused_boxes"],
+                          len(fused[0]["boxes"]), fused[1]["boxes"]), (2, 0, 2, 1, 1, 1, 1, []))
 
-        # Zero-area box on a leaked val2017 image still fails closed under the val guard
-        val_ann = _write_json(
-            self.root / "val_zero.json",
-            {"images": [{"id": 999, "file_name": "000000000999.jpg", "width": 640, "height": 480}], "annotations": []},
-        )
-        leaked_zero = [
-            _pred_rec(
-                "/data/000000000999.jpg",
-                [{"class": 0, "x1": 100.0, "y1": 0.0, "x2": 180.0, "y2": 0.0, "score": 0.5}],
-            )
-        ]
+        val_ann = _write_json(self.root / "val_zero.json", {"images": [{"id": 999, "file_name": "000000000999.jpg", "width": 640, "height": 480}], "annotations": []})
         with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_jsonl_records([leaked_zero], val_annotations=val_ann)
+            wbf.fuse_jsonl_records([[_pred_rec("/data/000000000999.jpg", [jbox(0, 100.0, 0.0, 180.0, 0.0, 0.5)])]], val_annotations=val_ann)
 
-        # 2) Non-ASCII digit stems (e.g. Unicode superscript `².jpg`) never crash int() under val guard
-        uni_rec = [
-            _pred_rec(
-                "/data/\u00b2.jpg",
-                [{"class": 0, "x1": 10.0, "y1": 10.0, "x2": 50.0, "y2": 50.0, "score": 0.9}],
-            )
-        ]
-        uni_fused, uni_sum = wbf.fuse_jsonl_records([uni_rec], val_annotations=val_ann)
-        self.assertEqual(uni_sum["val_overlap_images"], 0)
-        self.assertEqual(len(uni_fused), 1)
-        self.assertEqual(uni_fused[0]["file"], "/data/\u00b2.jpg")
+        records = [[_pred_rec("/data/\u00b2.jpg", [jbox(0, 10.0, 10.0, 50.0, 50.0, 0.9)])]]
+        uni_fused, uni_sum = wbf.fuse_jsonl_records(records, val_annotations=val_ann)
+        self.assertEqual((uni_sum["val_overlap_images"], len(uni_fused), uni_fused[0]["file"]), (0, 1, "/data/\u00b2.jpg"))
+        blocklist = self.root / "forbidden.txt"
+        blocklist.write_text("\u00b2.jpg\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
+            wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist)
+        filtered, summary = wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist, exclude_val=True)
+        self.assertEqual((filtered, summary["val_overlap_images"]), ([], 1))
 
-        # 3) UTF-8 BOM + leading whitespace in both JSONL and COCO JSON files
-        bom_jsonl = self.root / "bom.jsonl"
-        bom_jsonl.write_bytes(
-            ("\ufeff   " + json.dumps(_pred_rec("/data/1.jpg", [{"class": 0, "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.9}])) + "\n").encode("utf-8")
-        )
-        bom_coco = self.root / "bom.json"
-        bom_coco.write_bytes(
-            ('\ufeff   [{"image_id": 1, "category_id": 1, "bbox": [10, 10, 40, 40], "score": 0.9}]\n').encode("utf-8")
-        )
-        self.assertEqual(wbf.detect_input_format(bom_jsonl), "jsonl")
-        self.assertEqual(wbf.detect_input_format(bom_coco), "coco")
-        bom_j_sum = wbf.fuse_files([bom_jsonl], self.root / "bom_out.jsonl")
-        bom_c_sum = wbf.fuse_files([bom_coco], self.root / "bom_out.json")
-        self.assertEqual(bom_j_sum["format"], "jsonl")
-        self.assertEqual(bom_j_sum["fused_boxes"], 1)
-        self.assertEqual(bom_c_sum["format"], "coco")
-        self.assertEqual(bom_c_sum["fused_boxes"], 1)
+        bom_jsonl, bom_coco = self.root / "bom.jsonl", self.root / "bom.json"
+        bom_jsonl.write_bytes(("\ufeff   " + json.dumps(_pred_rec("/data/1.jpg", [jbox(0, 10, 10, 50, 50, 0.9)])) + "\n").encode("utf-8"))
+        bom_coco.write_bytes('\ufeff   [{"image_id": 1, "category_id": 1, "bbox": [10, 10, 40, 40], "score": 0.9}]\n'.encode("utf-8"))
+        self.assertEqual((wbf.detect_input_format(bom_jsonl), wbf.detect_input_format(bom_coco)), ("jsonl", "coco"))
+        bj, bc = wbf.fuse_files([bom_jsonl], self.root / "bom_out.jsonl"), wbf.fuse_files([bom_coco], self.root / "bom_out.json")
+        self.assertEqual((bj["format"], bj["fused_boxes"], bc["format"], bc["fused_boxes"]), ("jsonl", 1, "coco", 1))
 
     def test_val2017_leakage_guard_fail_closed_and_exclude_val(self) -> None:
-        val_ann = _write_json(
-            self.root / "instances_val2017.json",
-            {
-                "images": [
-                    {"id": 999, "file_name": "000000000999.jpg", "width": 200, "height": 200},
-                    {"id": 42, "file_name": "custom_val_scene.jpg", "width": 200, "height": 200},
-                ],
-                "annotations": [],
-                "categories": [{"id": 1, "name": "person"}],
-            },
-        )
+        val_ann = _write_json(self.root / "instances_val2017.json", {
+            "images": [{"id": 999, "file_name": "000000000999.jpg", "width": 200, "height": 200},
+                       {"id": 42, "file_name": "custom_val_scene.jpg", "width": 200, "height": 200}],
+            "annotations": [], "categories": [{"id": 1, "name": "person"}],
+        })
         val_dir = self.root / "val2017"
         _write_dummy_jpg(val_dir / "000000000888.jpg")
         forb_txt = self.root / "forbidden.txt"
         forb_txt.write_text("777\nblocked_frame.png\n", encoding="utf-8")
 
-        box_ok = {"class": 0, "name": "person", "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.9}
-        box_low = {"class": 0, "name": "person", "x1": 10, "y1": 10, "x2": 50, "y2": 50, "score": 0.01}
-
-        m0_path = _write_jsonl(
-            self.root / "m0.jsonl",
-            [
-                _pred_rec("/data/999.jpg", [box_ok]),  # unpadded numeric COCO ID match!
-                _pred_rec("/data/custom_val_scene.jpg", []),  # empty-box val filename match!
-                _pred_rec("/data/000000000500.jpg", [box_ok]),
-            ],
-        )
-        m1_path = _write_jsonl(
-            self.root / "m1.jsonl",
-            [
-                _pred_rec("/data/000000000888.jpg", [box_low]),  # val_dir match even below skip_box_thr!
-                _pred_rec("/data/000000000777.jpg", [box_ok]),  # forbidden_ids numeric match!
-                _pred_rec("/data/blocked_frame.jpg", [box_ok]),  # forbidden_ids stem match!
-                _pred_rec("/data/000000000500.jpg", [box_ok]),
-            ],
-        )
+        box_ok, box_low = jbox(0, 10, 10, 50, 50, 0.9, "person"), jbox(0, 10, 10, 50, 50, 0.01, "person")
+        m0_path = _write_jsonl(self.root / "m0.jsonl", [_pred_rec("/data/999.jpg", [box_ok]), _pred_rec("/data/custom_val_scene.jpg", []), _pred_rec("/data/000000000500.jpg", [box_ok])])
+        m1_path = _write_jsonl(self.root / "m1.jsonl", [_pred_rec("/data/000000000888.jpg", [box_low]), _pred_rec("/data/000000000777.jpg", [box_ok]), _pred_rec("/data/blocked_frame.jpg", [box_ok]), _pred_rec("/data/000000000500.jpg", [box_ok])])
         out_fail = self.root / "should_not_exist.jsonl"
 
-        self._check_leakage(
-            [m0_path, m1_path], out_fail,
-            val_annotations=val_ann, val_images_dir=val_dir, forbidden_ids_path=forb_txt,
-        )
+        self._check_leakage([m0_path, m1_path], out_fail, val_annotations=val_ann, val_images_dir=val_dir, forbidden_ids_path=forb_txt)
 
-        # Path containing val2017 component caught across teachers even when only teacher 1 has it
         vp0 = _write_jsonl(self.root / "vp0.jsonl", [_pred_rec("/unlabeled/000000000333.jpg", [box_ok])])
         vp1 = _write_jsonl(self.root / "vp1.jsonl", [_pred_rec("/coco/val2017/000000000333.jpg", [box_ok])])
         with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
             wbf.fuse_files([vp0, vp1], out_fail, val_annotations=val_ann)
 
-        # Opt-in --exclude-val drops all 5 leaked images and atomically replaces existing output
         out_clean = self.root / "clean.jsonl"
         out_clean.write_text('{"stale":true}\n', encoding="utf-8")
-        summary = wbf.fuse_files(
-            [m0_path, m1_path],
-            out_clean,
-            val_annotations=val_ann,
-            val_images_dir=val_dir,
-            forbidden_ids_path=forb_txt,
-            exclude_val=True,
-        )
-        self.assertEqual(summary["format"], "jsonl")
-        self.assertEqual(summary["val_overlap_images"], 5)
-        self.assertEqual(summary["val_overlap_boxes"], 4)
-        self.assertEqual(summary["images"], 1)
-        self.assertEqual(summary["fused_boxes"], 1)
-        loaded = wbf.load_jsonl_predictions(out_clean)
-        self.assertEqual([r["file"] for r in loaded], ["/data/000000000500.jpg"])
-        leftovers = [p.name for p in out_clean.parent.iterdir() if p.name.startswith(".clean.jsonl.")]
-        self.assertEqual(leftovers, [])
+        summary = wbf.fuse_files([m0_path, m1_path], out_clean, val_annotations=val_ann, val_images_dir=val_dir, forbidden_ids_path=forb_txt, exclude_val=True)
+        self.assertEqual((summary["format"], summary["val_overlap_images"], summary["val_overlap_boxes"], summary["images"], summary["fused_boxes"]), ("jsonl", 5, 4, 1, 1))
+        self.assertEqual([r["file"] for r in wbf.load_jsonl_predictions(out_clean)], ["/data/000000000500.jpg"])
+        self.assertEqual([p.name for p in out_clean.parent.iterdir() if p.name.startswith(".clean.jsonl.")], [])
 
     def test_end_to_end_cli_jsonl_wbf_to_make_pseudo_dataset_soft_scores(self) -> None:
-        inputs = []
-        classes = {1: (0, "person"), 3: (1, "car")}
-        for node, (name, detections) in enumerate(teacher_detections().items()):
-            mount = f"/mnt/node{node}/unlabeled2017"
-            # Image 501 only has a detection from teacher 0. Keep both empty predictions.
-            boxes = {500: [], 501: []}
-            for det in detections:
-                cls, label = classes[det["category_id"]]
-                x, y, w, h = det["bbox"]
-                boxes[det["image_id"]].append({
-                    "class": cls,
-                    "name": label,
-                    "x1": x,
-                    "y1": y,
-                    "x2": x + w,
-                    "y2": y + h,
-                    "score": det["score"],
-                })
-            records = [
-                _pred_rec(f"{mount}/{img:012d}.jpg", preds, width=320, height=240)
-                for img, preds in boxes.items()
-            ]
+        inputs, classes = [], {1: (0, "person"), 3: (1, "car")}
+        for node, (name, dets) in enumerate(teacher_detections().items()):
+            mount, boxes = f"/mnt/node{node}/unlabeled2017", {500: [], 501: []}
+            for d in dets:
+                cls, label = classes[d["category_id"]]
+                x, y, w, h = d["bbox"]
+                boxes[d["image_id"]].append(jbox(cls, x, y, x + w, y + h, d["score"], label))
+            recs = [_pred_rec(f"{mount}/{img:012d}.jpg", preds, width=320, height=240) for img, preds in boxes.items()]
             if node == 0:
-                records.append({
-                    "event": "error",
-                    "file": f"{mount}/corrupt.jpg",
-                    "error": {"code": "image_decode_failed"},
-                })
-            records.append({"event": "done", "images": 2, "failed": int(node == 0), "boxes": len(detections)})
-            inputs.append(_write_jsonl(self.root / f"{name}.jsonl", records))
+                recs.append({"event": "error", "file": f"{mount}/corrupt.jpg", "error": {"code": "image_decode_failed"}})
+            recs.append({"event": "done", "images": 2, "failed": int(node == 0), "boxes": len(dets)})
+            inputs.append(_write_jsonl(self.root / f"{name}.jsonl", recs))
 
-        output = self.root / "fused_jsonl" / "unlabeled2017_wbf.jsonl"
-        summary, coco_doc, yolo_out = self._check_round_trip(inputs, output)
-        self.assertEqual(summary["format"], "jsonl")
-        self.assertEqual(summary["images"], 2)
-        self.assertEqual(summary["images_with_boxes"], 1)
-        self.assertEqual(summary["empty_images"], 1)
-
-        sidecar_rows = [
-            json.loads(line)
-            for line in (yolo_out / "soft_scores.jsonl").read_text(encoding="utf-8").splitlines()
-        ]
-        self.assertEqual(len(sidecar_rows), 2)
-        self.assertEqual(sidecar_rows[1]["file"], "000000000500.jpg")
-        self.assertEqual(len(sidecar_rows[1]["scores"]), 2)
+        summary, coco_doc, yolo_out = self._check_round_trip(inputs, self.root / "fused_jsonl" / "unlabeled2017_wbf.jsonl")
+        self.assertEqual((summary["format"], summary["images"], summary["images_with_boxes"], summary["empty_images"]), ("jsonl", 2, 1, 1))
+        sidecar_rows = [json.loads(ln) for ln in (yolo_out / "soft_scores.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((len(sidecar_rows), sidecar_rows[1]["file"], len(sidecar_rows[1]["scores"])), (2, "000000000500.jpg", 2))
         self.assertTrue(all(0.50 <= s <= 1.0 for s in sidecar_rows[1]["scores"]))
-
         pseudo_anns = [a for a in coco_doc["annotations"] if a["is_pseudo"]]
         self.assertEqual(len(pseudo_anns), 2)
         self.assertTrue(all("score" in a and 0.50 <= a["score"] <= 1.0 for a in pseudo_anns))
 
     def test_subprocess_cli_jsonl_direct_api_zero_score_and_done_only(self) -> None:
-        # 1) Direct subprocess invocation of wbf_ensemble.py (__main__ import safety)
-        j0 = _write_jsonl(
-            self.root / "sub0.jsonl",
-            [_pred_rec("/a/000000000001.jpg", [{"class": 0, "x1": 10.0, "y1": 10.0, "x2": 50.0, "y2": 50.0, "score": 0.0}])],
-        )
-        j1 = _write_jsonl(
-            self.root / "sub1.jsonl",
-            [_pred_rec("/b/000000000001.jpg", [{"class": 0, "x1": 12.0, "y1": 12.0, "x2": 52.0, "y2": 52.0, "score": 0.0}])],
-        )
+        j0 = _write_jsonl(self.root / "sub0.jsonl", [_pred_rec("/a/000000000001.jpg", [jbox(0, 10.0, 10.0, 50.0, 50.0, 0.0)])])
+        j1 = _write_jsonl(self.root / "sub1.jsonl", [_pred_rec("/b/000000000001.jpg", [jbox(0, 12.0, 12.0, 52.0, 52.0, 0.0)])])
         sub_out = self.root / "sub_fused.jsonl"
-        proc = run_script(
-            DISTILL_DIR / "wbf_ensemble.py",
-            "--inputs", str(j0), str(j1),
-            "--weights", "3.0,1.0",
-            "--skip-box-thr", "0.0",
-            "--output", str(sub_out),
-        )
+        proc = run_script(DISTILL_DIR / "wbf_ensemble.py", "--inputs", str(j0), str(j1), "--weights", "3.0,1.0", "--skip-box-thr", "0.0", "--output", str(sub_out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         sub_sum = json.loads(proc.stdout)
-        self.assertEqual(sub_sum["format"], "jsonl")
-        self.assertEqual(sub_sum["fused_boxes"], 1)
+        self.assertEqual((sub_sum["format"], sub_sum["fused_boxes"]), ("jsonl", 1))
         recs = wbf.load_jsonl_predictions(sub_out)
-        self.assertEqual(recs[0]["file"], "000000000001.jpg")
-        self.assertEqual(recs[0]["boxes"][0]["score"], 0.0)
+        self.assertEqual((recs[0]["file"], recs[0]["boxes"][0]["score"]), ("000000000001.jpg", 0.0))
         self.assertAlmostEqual(recs[0]["boxes"][0]["x1"], 10.5, places=12)
 
-        # 2) Direct wbf_jsonl.fuse_jsonl_files on done-only JSONL
-        done_only = _write_jsonl(self.root / "done_only.jsonl", [{"event": "done", "images": 0}])
-        done_out = self.root / "done_fused.jsonl"
+        done_only, done_out = _write_jsonl(self.root / "done_only.jsonl", [{"event": "done", "images": 0}]), self.root / "done_fused.jsonl"
         done_sum = wbf_jsonl.fuse_jsonl_files([done_only], done_out)
-        self.assertEqual(done_sum["format"], "jsonl")
-        self.assertEqual(done_sum["images"], 0)
-        self.assertEqual(done_sum["fused_boxes"], 0)
-        self.assertEqual(done_out.read_text(encoding="utf-8"), "")
+        self.assertEqual((done_sum["format"], done_sum["images"], done_sum["fused_boxes"], done_out.read_text(encoding="utf-8")), ("jsonl", 0, 0, ""))
 
-        # 3) Mixed COCO + JSONL fails non-zero in CLI subprocess
         coco_p = _write_json(self.root / "sub_coco.json", [])
-        bad_proc = run_script(
-            DISTILL_DIR / "wbf_ensemble.py",
-            "--inputs", str(j0), str(coco_p),
-            "--output", str(self.root / "should_fail.jsonl"),
-        )
+        bad_proc = run_script(DISTILL_DIR / "wbf_ensemble.py", "--inputs", str(j0), str(coco_p), "--output", str(self.root / "should_fail.jsonl"))
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("Mixed input formats", bad_proc.stderr)
 

@@ -5,17 +5,19 @@ Pool only sources from the same experiment, e.g. several clips of the same horiz
 resolution, model and solver settings.
 """
 
-import argparse
-import csv
+import argparse, csv, sys
 from pathlib import Path
-
 import numpy as np
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from _common import read_text_auto  # noqa: E402
 
 
 def read(path):
-    data = path.read_bytes()
-    text = data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-    rows = csv.DictReader(text.splitlines())
+    rows = csv.DictReader(read_text_auto(path).splitlines())
     camera = "j" in (rows.fieldnames or [])
     by_seed = {}
     for row in rows:

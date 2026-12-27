@@ -7,6 +7,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 IMAGE_EXTS, SPLITS, USER_AGENT = (".jpg", ".jpeg", ".png", ".bmp", ".webp"), ("train", "val", "test"), "folo-bench-finetune/1"
+
+
+def sha256_file(path: str | Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of a file using streaming reads (Python 3.10+, standalone pod safe)."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 ULTRALYTICS_ASSETS = "https://github.com/ultralytics/assets/releases/download/v0.0.0"
 BCCD_COMMIT = "d272fb14cdff6e473fafeeeba32aba5f560e9e43"
 _UL_NOTES = "hosted by Ultralytics; train / val only, so scores are on val"
@@ -109,14 +120,6 @@ def layout_digest(root: Path) -> str:
     )
     for p in files:
         h.update(f"{p.relative_to(root).as_posix()}\0{sha256_file(p)}\n".encode())
-    return h.hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
     return h.hexdigest()
 
 

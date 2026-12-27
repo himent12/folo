@@ -1,32 +1,24 @@
 """Evaluate one official YOLO26 head on square COCO val2017 inputs. See README.md."""
 
-import argparse
+from __future__ import annotations
+
+import importlib.metadata, json, os, platform, shutil, sys, time
 from collections import Counter, defaultdict
-import hashlib
-import importlib.metadata
-import json
-import os
 from pathlib import Path
-import platform
-import shutil
 from tempfile import TemporaryDirectory
-import time
 
-METRICS = "AP AP50 AP75 AP_S AP_M AP_L AR1 AR10 AR100 AR_S AR_M AR_L".split()
+_BENCH = str(Path(__file__).resolve().parents[1])
+if _BENCH not in sys.path:
+    sys.path.insert(0, _BENCH)
 
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+from _common import STAT_NAMES as METRICS, cli, coco_categories_map, sha256_file as sha256  # noqa: E402
 
 
-def square(coco, annotations, folder):
+def square(coco: Path, annotations: Path, folder: Path):
     """Preserve the JPEGs. Use a private dataset so the validator skips automatic COCO scoring."""
     gt = json.loads(annotations.read_bytes())
-    categories = sorted(gt["categories"], key=lambda c: c["id"])
-    ids = [c["id"] for c in categories]
-    names = [c["name"] for c in categories]
-    index = {category: i for i, category in enumerate(ids)}
+    categories, index, _ = coco_categories_map(gt["categories"])
+    ids, names = [c["id"] for c in categories], [c["name"] for c in categories]
     labels = defaultdict(list)
     for obj in gt["annotations"]:
         if not obj["iscrowd"]:
@@ -37,22 +29,19 @@ def square(coco, annotations, folder):
         stem = f"{img['id']:012}"
         name = stem + ".jpg"
         shutil.copyfile(coco / "val2017" / name, folder / "images/val" / name)
-        w, h = img["width"], img["height"]
-        lines = []
+        w, h, lines = img["width"], img["height"], []
         for obj in labels[img["id"]]:
             x, y, bw, bh = obj["bbox"]
             if bw > 0 and bh > 0:
                 row = index[obj["category_id"]], (x + bw / 2) / w, (y + bh / 2) / h, bw / w, bh / h
                 lines.append(" ".join(map(str, row)))
         (folder / "labels/val" / (stem + ".txt")).write_text("\n".join(lines), encoding="utf-8")
-    # JSON is valid YAML. Preserve Unicode paths without depending on the host code page.
     path = folder / "square.yaml"
-    config = dict(path=str(folder), train="images/val", val="images/val", names=names)
-    path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(dict(path=str(folder), train="images/val", val="images/val", names=names), ensure_ascii=False), encoding="utf-8")
     return path, ids, names
 
 
-def opencv_version(cv2):
+def opencv_version(cv2) -> str:
     """Keep the wheel build when available, also supporting headless and custom builds."""
     try:
         return importlib.metadata.version("opencv-python")
@@ -60,7 +49,7 @@ def opencv_version(cv2):
         return cv2.__version__
 
 
-def write_predictions(rows, ids, out):
+def write_predictions(rows, ids, out: Path) -> None:
     """Map one-based validator classes back to sparse COCO category IDs without rounding."""
     with out.open("x", encoding="utf-8") as stream:
         stream.write("[")
@@ -76,8 +65,7 @@ def write_predictions(rows, ids, out):
 
 
 def predict(weights, dataset, ids, names, nms, out):
-    import cv2
-    import torch
+    import cv2, torch
     from ultralytics import YOLO, __version__, settings
     from ultralytics.models.yolo.detect.val import DetectionValidator
     from ultralytics.utils.events import events
@@ -87,10 +75,8 @@ def predict(weights, dataset, ids, names, nms, out):
         if key in settings:
             dict.__setitem__(settings, key, False)
     cv_version = opencv_version(cv2)
-    cv2.setNumThreads(1)
-    torch.set_num_threads(2)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    cv2.setNumThreads(1); torch.set_num_threads(2)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     detector = YOLO(str(weights), verbose=False)
     if [detector.names[i] for i in range(80)] != names:
         raise ValueError("The model and COCO category names differ")
@@ -98,22 +84,18 @@ def predict(weights, dataset, ids, names, nms, out):
 
     def observe(module, inputs):
         x = inputs[0]
-        key = f"{x.shape[-2]}x{x.shape[-1]}/{x.dtype}/{bool(module.end2end)}/{module.training}"
-        counts[key] += x.shape[0]
+        counts[f"{x.shape[-2]}x{x.shape[-1]}/{x.dtype}/{bool(module.end2end)}/{module.training}"] += x.shape[0]
 
     class Unrounded(DetectionValidator):
         def preprocess(self, batch):
             if self.batch_i == 0:
-                counts.clear()  # Drop warmup and shape probes.
+                counts.clear()
             return super().preprocess(batch)
 
         def pred_to_json(self, predn, pbatch):
             start = len(self.jdict)
             super().pred_to_json(predn, pbatch)
-            # Keep the validator's original-image coordinates and scores at full precision.
-            for item, box, score in zip(
-                self.jdict[start:], predn["bboxes"].tolist(), predn["conf"].tolist(), strict=True
-            ):
+            for item, box, score in zip(self.jdict[start:], predn["bboxes"].tolist(), predn["conf"].tolist(), strict=True):
                 x, y, x2, y2 = box
                 item.update(bbox=[x, y, x2 - x, y2 - y], score=score)
 
@@ -131,11 +113,9 @@ def predict(weights, dataset, ids, names, nms, out):
     write_predictions(rows, ids, out)
     if not rows:
         raise ValueError("No predictions to score on COCO val2017")
-    return dict(
-        tag=out.stem, version=__version__, torch=str(torch.__version__), nms=nms, sha256=sha256(weights),
-        bytes=weights.stat().st_size, observed=counts, boxes=len(rows), wall=time.monotonic() - start,
-        output_sha256=sha256(out), cv2=cv_version,
-    )
+    return dict(tag=out.stem, version=__version__, torch=str(torch.__version__), nms=nms, sha256=sha256(weights),
+                bytes=weights.stat().st_size, observed=counts, boxes=len(rows), wall=time.monotonic() - start,
+                output_sha256=sha256(out), cv2=cv_version)
 
 
 def evaluate(annotations, path):
@@ -148,26 +128,19 @@ def evaluate(annotations, path):
     if len(truth.imgs) != 5000 or any(len(items) > 300 for items in predictions.imgToAnns.values()):
         raise ValueError("Expected all 5,000 COCO images and at most 300 detections per image")
     scores = COCOeval(truth, predictions, "bbox")
-    scores.evaluate()
-    scores.accumulate()
-    scores.summarize()
-    return dict(
-        inst_sha256=sha256(annotations),
-        python=platform.python_version(), numpy=np.__version__, **dict(zip(METRICS, scores.stats * 100, strict=True)),
-    )
+    scores.evaluate(); scores.accumulate(); scores.summarize()
+    return dict(inst_sha256=sha256(annotations), python=platform.python_version(), numpy=np.__version__,
+                **dict(zip(METRICS, scores.stats * 100, strict=True)))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coco", required=True, type=Path)
-    parser.add_argument("--weights", required=True, type=Path)
-    parser.add_argument("--work-dir", required=True, type=Path)
-    parser.add_argument("--model", required=True, choices=("yolo26n", "yolo26s"))
-    parser.add_argument("--head", required=True, choices=("e2e", "nms"))
-    args = parser.parse_args()
+    args = cli((
+        ("--coco", {"required": True, "type": Path}), ("--weights", {"required": True, "type": Path}),
+        ("--work-dir", {"required": True, "type": Path}), ("--model", {"required": True, "choices": ("yolo26n", "yolo26s")}),
+        ("--head", {"required": True, "choices": ("e2e", "nms")}),
+    ), __doc__)
     tag = f"{args.model}-640-{args.head}-f32"
-    model = (args.weights / (args.model + ".pt")).resolve()
-    coco = args.coco.resolve()
+    model, coco = (args.weights / (args.model + ".pt")).resolve(), args.coco.resolve()
     annotations = coco / "annotations/instances_val2017.json"
     bench = json.loads(Path(__file__).with_name("results-matched-cpu1.json").read_bytes())
     if sha256(model) != bench["sha256"][model.name]:
@@ -177,10 +150,8 @@ def main():
     evaluator = importlib.metadata.version("pycocotools")
     work = args.work_dir.resolve() / tag
     work.mkdir(parents=True)
-    os.environ.update(
-        YOLO_CONFIG_DIR=str(work / "settings"), MPLCONFIGDIR=str(work / "mpl"), YOLO_OFFLINE="true",
-        YOLO_AUTOINSTALL="false", YOLO_VERBOSE="false", YOLO_TRACKING="false",
-    )
+    os.environ.update(YOLO_CONFIG_DIR=str(work / "settings"), MPLCONFIGDIR=str(work / "mpl"), YOLO_OFFLINE="true",
+                      YOLO_AUTOINSTALL="false", YOLO_VERBOSE="false", YOLO_TRACKING="false")
     path = work / (tag + ".json")
     with TemporaryDirectory(dir=work) as temp:
         dataset, ids, names = square(coco, annotations, Path(temp))

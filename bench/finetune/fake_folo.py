@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import sys, tempfile, threading, time, unittest
+import json, sys, threading, time
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
+_HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
+from _test_support import TempDirCase  # noqa: E402
 import common, datasets, run_folo, run_state  # noqa: E402
 from folo_api import ApiError, TransportError  # noqa: E402
 
@@ -27,6 +29,21 @@ def make_toy_src(root: Path, splits=(("train", 2), ("val", 1))) -> None:
             Image.new("RGB", (40, 20), (i * 50, 0, 0)).save(root / "images" / split / f"{i:04d}.jpg")
             if i == 0:
                 (root / "labels" / split / f"{i:04d}.txt").write_text("0 0.5 0.5 0.5 0.5\n0 0.5 0.5 0.5 0.5\n")
+
+
+def make_toy_layout(root: Path, spec: datasets.Spec, train: int = 5, test_box=(0, 0.25, 0.25, 0.5, 0.5)) -> None:
+    """Create a laid-out toy dataset with train/val/test splits, data.yaml, and COCO test GT."""
+    from PIL import Image
+    for split, names in (("train", [f"{i:03d}.jpg" for i in range(train)]), ("val", ["v00.jpg"]), ("test", ["t00.jpg"])):
+        (root / "images" / split).mkdir(parents=True); (root / "labels" / split).mkdir(parents=True)
+        for i, name in enumerate(names):
+            Image.new("RGB", (40, 20), (i * 40, 0, 0)).save(root / "images" / split / name)
+            if not (split == "train" and i == 1):
+                row = test_box if split == "test" else (0, 0.5, 0.5, 0.5, 0.5)
+                (root / "labels" / split / (name[:-4] + ".txt")).write_text(" ".join(str(v) for v in row) + "\n")
+    (root / "data.yaml").write_text(datasets.data_yaml(list(spec.classes), ["train", "val", "test"]))
+    (root / "annotations").mkdir()
+    (root / "annotations" / "instances_test.json").write_text(json.dumps(datasets.coco_ground_truth([("t00.jpg", 40, 20, [test_box])], list(spec.classes))))
 
 
 class FakeServer:
@@ -70,8 +87,7 @@ class FakeServer:
                     self.fail_create_5xx -= 1; raise ApiError(502, "bad gateway")
                 if self.late:
                     self.late -= 1; self.pending.append(body); raise TransportError("POST /api/runs: no answer: read timed out")
-                lose = self.lose > 0
-                self.lose -= lose
+                lose = self.lose > 0; self.lose -= lose
             run = self.add_run(body["name"])
             if lose:
                 raise TransportError("POST /api/runs: no answer: read timed out")
@@ -131,11 +147,12 @@ def identity(m: run_folo.Matrix, key=KEY):
     return run_state.run_name(key.stem, m.state.owner, fp), fp, spec
 
 
-class Case(unittest.TestCase):
+class Case(TempDirCase):
+    prefix = "folo-ft-"
+
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root, self.server = Path(tmp.name), FakeServer()
+        super().setUp()
+        self.server = FakeServer()
 
     def matrix(self, work: Path | str = "a", server: FakeServer | None = None, **over) -> run_folo.Matrix:
         m = run_folo.Matrix(args(self.root / work, **over), api=server or self.server)

@@ -6,6 +6,7 @@ import contextlib, importlib, io, json, sys
 from pathlib import Path
 
 NEEDS = ("numpy", "pycocotools.coco", "pycocotools.cocoeval")
+_METRIC_KEYS = ("ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large", "ar1", "ar10", "ar100", "ar_small", "ar_medium", "ar_large")
 
 
 def missing() -> str | None:
@@ -19,10 +20,7 @@ def missing() -> str | None:
 
 def require() -> None:
     if why := missing():
-        raise SystemExit(
-            f"the scorer needs numpy and pycocotools, which this Python ({sys.executable}) cannot import ({why}): "
-            "pip install numpy pycocotools, or run with a Python that has them. Nothing was started."
-        )
+        raise SystemExit(f"the scorer needs numpy and pycocotools, which this Python ({sys.executable}) cannot import ({why}): pip install numpy pycocotools, or run with a Python that has them. Nothing was started.")
 
 
 def check_detections(gt: dict, dets: list[dict]) -> None:
@@ -61,22 +59,23 @@ def ultralytics_to_gt(records: list[dict], gt: dict, class_map: list[int]) -> li
 
 
 def score(gt: dict, dets: list[dict]) -> dict:
-    from pycocotools.coco import COCO
-    from pycocotools.cocoeval import COCOeval
-
     check_detections(gt, dets)
     dets, inverted = degenerate_to_empty(dets)
     gt = {"info": {}, "licenses": [], **gt}
-    keys = ["ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large", "ar1", "ar10", "ar100", "ar_small", "ar_medium", "ar_large"]
     base = {"images": len(gt["images"]), "truths": len(gt["annotations"]), "detections": len(dets),
             "images_without_detections": len({im["id"] for im in gt["images"]} - {d["image_id"] for d in dets}), "inverted_boxes": inverted}
     if not dets:
-        return {**dict.fromkeys(keys, 0.0), **base}
+        return {**dict.fromkeys(_METRIC_KEYS, 0.0), **base}
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+
     with contextlib.redirect_stdout(io.StringIO()):
-        coco_gt = COCO(); coco_gt.dataset = gt; coco_gt.createIndex()
+        coco_gt = COCO()
+        coco_gt.dataset = gt
+        coco_gt.createIndex()
         ev = COCOeval(coco_gt, coco_gt.loadRes([dict(d) for d in dets]), "bbox")
         ev.evaluate(); ev.accumulate(); ev.summarize()
-    return {**{k: (float(v) if v >= 0 else None) for k, v in zip(keys, ev.stats)}, **base}
+    return {**{k: (float(v) if v >= 0 else None) for k, v in zip(_METRIC_KEYS, ev.stats)}, **base}
 
 
 if __name__ == "__main__":

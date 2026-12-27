@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import importlib.util
-import json
+import importlib.util, json, sys, unittest
 from pathlib import Path
-import sys
-import tempfile
-import unittest
 from unittest import mock
 
-sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
+_HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-import common  # noqa: E402
-import datasets  # noqa: E402
-import fake_folo  # noqa: E402
+from _test_support import TempDirCase  # noqa: E402
+import common, datasets, fake_folo, holdout, render_table, run_folo, run_state  # noqa: E402
 from folo_api import ApiError  # noqa: E402
-import holdout  # noqa: E402
-import render_table  # noqa: E402
-import run_folo  # noqa: E402
-import run_state  # noqa: E402
 
 HAS_PIL = importlib.util.find_spec("PIL") is not None
 TOY = fake_folo.toy_spec(classes=("signature",), eval_split="test")
@@ -27,19 +19,7 @@ TEST_BOX = (0, 0.25, 0.25, 0.5, 0.5)
 
 
 def make_toy(root: Path, train: int = 5) -> None:
-    from PIL import Image
-
-    for split, names in (("train", [f"{i:03d}.jpg" for i in range(train)]), ("val", ["v00.jpg"]), ("test", ["t00.jpg"])):
-        (root / "images" / split).mkdir(parents=True)
-        (root / "labels" / split).mkdir(parents=True)
-        for i, name in enumerate(names):
-            Image.new("RGB", (40, 20), (i * 40, 0, 0)).save(root / "images" / split / name)
-            if not (split == "train" and i == 1):
-                row = TEST_BOX if split == "test" else (0, 0.5, 0.5, 0.5, 0.5)
-                (root / "labels" / split / (name[:-4] + ".txt")).write_text(" ".join(str(v) for v in row) + "\n")
-    (root / "data.yaml").write_text(datasets.data_yaml(list(TOY.classes), ["train", "val", "test"]))
-    (root / "annotations").mkdir()
-    (root / "annotations" / "instances_test.json").write_text(json.dumps(datasets.coco_ground_truth([("t00.jpg", 40, 20, [TEST_BOX])], list(TOY.classes))))
+    fake_folo.make_toy_layout(root, TOY, train=train, test_box=TEST_BOX)
 
 
 class Names(unittest.TestCase):
@@ -55,11 +35,12 @@ class Names(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_PIL, "needs Pillow")
-class Carve(unittest.TestCase):
+class Carve(TempDirCase):
+    prefix = "folo-ho-"
+
     def setUp(self):
-        t = tempfile.TemporaryDirectory()
-        self.addCleanup(t.cleanup)
-        self.t = Path(t.name)
+        super().setUp()
+        self.t = self.root
         self.src, self.dest = self.t / "toy", self.t / "ho"
         make_toy(self.src)
 

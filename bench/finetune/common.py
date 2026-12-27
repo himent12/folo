@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
-import argparse, json, os, shutil, statistics, subprocess, tempfile, time
+import argparse, contextlib, json, os, shutil, statistics, subprocess, tempfile, time
 from dataclasses import dataclass
 from pathlib import Path
 
 TOOLS, VARIANTS, RESULT_VERSION = ("folo", "ultralytics"), ("pretrained", "scratch", "holdout"), 1
 
 
-def cli(spec, desc: str | None = None, argv: list[str] | None = None):
-    ap = argparse.ArgumentParser(description=desc)
+def cli(spec, desc: str | None = None, argv: list[str] | None = None, *, raw: bool = False):
+    """Build an ArgumentParser from `spec` and parse `argv` (standalone pod safe)."""
+    kw = {"formatter_class": argparse.RawDescriptionHelpFormatter} if raw else {}
+    ap = argparse.ArgumentParser(description=desc, **kw)
     for item in spec:
-        flag, kw = (item, {}) if isinstance(item, str) else item
-        ap.add_argument(flag, **kw)
+        flags, opt = (item, {}) if isinstance(item, str) else item
+        ap.add_argument(*(flags if isinstance(flags, tuple) else (flags,)), **opt)
     return ap.parse_args(argv)
+
+
+def link_or_copy(src: Path, dst: Path, *, copy_meta: bool = False) -> None:
+    """Hardlink a missing destination, preserving the copy error on fallback."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        try:
+            os.link(src, dst)
+        except OSError:
+            (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
 
 
 @dataclass(frozen=True)
@@ -39,12 +51,8 @@ class RunKey:
         return Path(results_dir) / f"{self.stem}.json"
 
 
-def from_weights(variant: str) -> bool:
-    return variant != "scratch"
-
-
-def size_of(model: str) -> str:
-    return model[-1] if model and model[-1] in "nsmlx" else model
+def from_weights(variant: str) -> bool: return variant != "scratch"
+def size_of(model: str) -> str: return model[-1] if model and model[-1] in "nsmlx" else model
 
 
 def parse_seeds(text: str) -> list[int]:
@@ -63,26 +71,23 @@ def parse_seeds(text: str) -> list[int]:
 
 
 def write_json_atomic(path: Path, obj) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    handle = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(obj, indent=2) + "\n")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        with handle:
+            handle.write(json.dumps(obj, indent=2) + "\n")
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, p)
     except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+        if handle is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            Path(tmp_name).unlink(missing_ok=True)
         raise
-
-
-def link_or_copy(src: Path, dst: Path, *, copy_meta: bool = False) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if not dst.exists():
-        try:
-            os.link(src, dst)
-        except OSError:
-            (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
 
 
 def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_path: Path, device: str, extra: tuple[str, ...] = ()) -> dict:
@@ -93,8 +98,7 @@ def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_p
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
-def now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def now_iso() -> str: return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 _RESULT_DEFAULTS = dict.fromkeys((
@@ -130,8 +134,7 @@ def _stat(values: list[float]) -> dict | None:
             "n": len(values), "stdev": statistics.stdev(values) if len(values) > 1 else None}
 
 
-def shared(r: dict) -> bool:
-    return ((r.get("compute") or {}).get("concurrent_jobs") or 1) > 1
+def shared(r: dict) -> bool: return ((r.get("compute") or {}).get("concurrent_jobs") or 1) > 1
 
 
 def selection_of(r: dict) -> tuple | None:
