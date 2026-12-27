@@ -27,12 +27,11 @@ fn prepare_cross_kd(
     cfg: &DistillConfig,
     check_zero: impl FnOnce(usize, usize, usize, usize) -> bool,
 ) -> Result<(Tensor, Tensor, Option<DistillConfig>)> {
-    if !(0.0..=MAX_GAIN).contains(&cfg.cross_kd_gain) {
-        return Err(invalid(format!(
-            "cross_kd_loss: cross_kd_gain must be in 0..={MAX_GAIN}, got {}",
-            cfg.cross_kd_gain
-        )));
-    }
+    loss_error_if!(
+        !(0.0..=MAX_GAIN).contains(&cfg.cross_kd_gain),
+        "cross_kd_loss: cross_kd_gain must be in 0..={MAX_GAIN}, got {}",
+        cfg.cross_kd_gain
+    );
     let (bx, cx) =
         (as_f32_or_f16("cross_kd_loss", student_box)?, as_f32_or_f16("cross_kd_loss", student_cls)?);
     if cfg.cross_kd_gain == 0.0 {
@@ -43,15 +42,14 @@ fn prepare_cross_kd(
             "teacher/targets"
         };
         let ((b, nc, a), (b2, ch, a2)) = (cx.dims3()?, bx.dims3()?);
-        if (b2, a2) != (b, a) || ch == 0 || !ch.is_multiple_of(4) || !check_zero(b, nc, ch, a) {
-            return Err(invalid(format!(
-                "{op}: student box {} / cls {} do not match {target} {} / {}",
-                bx.shape(),
-                cx.shape(),
-                ref_box.shape(),
-                ref_cls.shape()
-            )));
-        }
+        loss_error_if!(
+            (b2, a2) != (b, a) || ch == 0 || !ch.is_multiple_of(4) || !check_zero(b, nc, ch, a),
+            "{op}: student box {} / cls {} do not match {target} {} / {}",
+            bx.shape(),
+            cx.shape(),
+            ref_box.shape(),
+            ref_cls.shape()
+        );
         return Ok((bx, cx, None));
     }
     let eff = DistillConfig {

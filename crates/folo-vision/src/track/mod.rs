@@ -78,22 +78,23 @@ impl TrackConfig {
             ("second_match_iou", self.second_match_iou),
             ("tentative_match_iou", self.tentative_match_iou),
         ] {
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err(Error::Config(format!("track {name} must be finite and in [0, 1], got {v}")));
-            }
+            config_error_if!(
+                !v.is_finite() || !(0.0..=1.0).contains(&v),
+                "track {name} must be finite and in [0, 1], got {v}"
+            );
         }
-        if self.low_thresh > self.high_thresh {
-            return Err(Error::Config(format!(
-                "track low_thresh ({}) must not exceed high_thresh ({})",
-                self.low_thresh, self.high_thresh
-            )));
-        }
-        if self.new_track_thresh < self.high_thresh {
-            return Err(Error::Config(format!(
-                "track new_track_thresh ({}) must be >= high_thresh ({})",
-                self.new_track_thresh, self.high_thresh
-            )));
-        }
+        config_error_if!(
+            self.low_thresh > self.high_thresh,
+            "track low_thresh ({}) must not exceed high_thresh ({})",
+            self.low_thresh,
+            self.high_thresh
+        );
+        config_error_if!(
+            self.new_track_thresh < self.high_thresh,
+            "track new_track_thresh ({}) must be >= high_thresh ({})",
+            self.new_track_thresh,
+            self.high_thresh
+        );
         if self.min_hits == 0 {
             return Err(Error::Config("track min_hits must be at least 1".into()));
         }

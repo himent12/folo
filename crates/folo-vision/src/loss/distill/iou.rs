@@ -30,33 +30,28 @@ fn iou_distill_unnorm(
     anchor_weights: &Tensor,
     gain: f32,
 ) -> Result<(Tensor, Option<usize>)> {
-    if !(0.0..=MAX_GAIN).contains(&gain) {
-        return Err(invalid(format!("{OP}: gain must be in 0..={MAX_GAIN}, got {gain}")));
-    }
+    loss_error_if!(!(0.0..=MAX_GAIN).contains(&gain), "{OP}: gain must be in 0..={MAX_GAIN}, got {gain}");
     let dev = student_iou_raw.device();
-    if teacher_iou_prob.device() != dev || anchor_weights.device() != dev {
-        return Err(invalid(format!(
-            "{OP}: student_iou_raw ({dev:?}), teacher_iou_prob ({:?}), and anchor_weights ({:?}) must share a device",
-            teacher_iou_prob.device(),
-            anchor_weights.device()
-        )));
-    }
+    loss_error_if!(
+        teacher_iou_prob.device() != dev || anchor_weights.device() != dev,
+        "{OP}: student_iou_raw ({dev:?}), teacher_iou_prob ({:?}), and anchor_weights ({:?}) must share a device",
+        teacher_iou_prob.device(),
+        anchor_weights.device()
+    );
     let (b, c, a) = student_iou_raw.dims3().map_err(|_| {
         invalid(format!("{OP}: student_iou_raw {:?} must be [B, 1, A]", student_iou_raw.dims()))
     })?;
-    if c != 1 || b == 0 || a == 0 {
-        return Err(invalid(format!(
-            "{OP}: student_iou_raw {:?} must be [B > 0, 1, A > 0]",
-            student_iou_raw.dims()
-        )));
-    }
-    if teacher_iou_prob.dims() != [b, 1, a] || anchor_weights.dims() != [b, 1, a] {
-        return Err(invalid(format!(
-            "{OP}: teacher_iou_prob {:?} and anchor_weights {:?} must match student_iou_raw [{b}, 1, {a}]",
-            teacher_iou_prob.dims(),
-            anchor_weights.dims()
-        )));
-    }
+    loss_error_if!(
+        c != 1 || b == 0 || a == 0,
+        "{OP}: student_iou_raw {:?} must be [B > 0, 1, A > 0]",
+        student_iou_raw.dims()
+    );
+    loss_error_if!(
+        teacher_iou_prob.dims() != [b, 1, a] || anchor_weights.dims() != [b, 1, a],
+        "{OP}: teacher_iou_prob {:?} and anchor_weights {:?} must match student_iou_raw [{b}, 1, {a}]",
+        teacher_iou_prob.dims(),
+        anchor_weights.dims()
+    );
 
     let s_f32 = as_f32_or_f16(OP, student_iou_raw)?;
     if gain == 0.0 {

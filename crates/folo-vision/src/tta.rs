@@ -78,9 +78,7 @@ impl TtaConfig {
             return Err(Error::Config("tta scales must not be empty".into()));
         }
         for &s in &self.scales {
-            if !s.is_finite() || s <= 0.0 {
-                return Err(Error::Config(format!("tta scales must be finite and positive, got {s}")));
-            }
+            config_error_if!(!s.is_finite() || s <= 0.0, "tta scales must be finite and positive, got {s}");
         }
         if let Some(iou) = self.merge_iou {
             check_unit("tta merge_iou", iou, true)?;
@@ -94,19 +92,17 @@ impl TtaConfig {
     /// Resolve `self.scales` against `base_imgsz` into unique stride-32 inference sizes in `32..=8192`.
     pub fn resolve_imgszs(&self, base_imgsz: u32) -> Result<Vec<u32>> {
         self.validate()?;
-        if !(MIN_IMGSZ..=MAX_IMGSZ).contains(&base_imgsz) || !base_imgsz.is_multiple_of(32) {
-            return Err(Error::Config(format!(
-                "base imgsz must be a multiple of 32 in {MIN_IMGSZ}..={MAX_IMGSZ}, got {base_imgsz}"
-            )));
-        }
+        config_error_if!(
+            !(MIN_IMGSZ..=MAX_IMGSZ).contains(&base_imgsz) || !base_imgsz.is_multiple_of(32),
+            "base imgsz must be a multiple of 32 in {MIN_IMGSZ}..={MAX_IMGSZ}, got {base_imgsz}"
+        );
         let mut sizes = Vec::with_capacity(self.scales.len());
         for &scale in &self.scales {
             let rounded = ((base_imgsz as f64) * (scale as f64) / 32.0).round() * 32.0;
-            if !rounded.is_finite() || rounded < MIN_IMGSZ as f64 || rounded > MAX_IMGSZ as f64 {
-                return Err(Error::Config(format!(
-                    "tta scale {scale} on imgsz {base_imgsz} resolves outside {MIN_IMGSZ}..={MAX_IMGSZ} ({rounded})"
-                )));
-            }
+            config_error_if!(
+                !rounded.is_finite() || rounded < MIN_IMGSZ as f64 || rounded > MAX_IMGSZ as f64,
+                "tta scale {scale} on imgsz {base_imgsz} resolves outside {MIN_IMGSZ}..={MAX_IMGSZ} ({rounded})"
+            );
             let sz = rounded as u32;
             if !sizes.contains(&sz) {
                 sizes.push(sz);

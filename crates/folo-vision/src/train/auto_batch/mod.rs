@@ -191,9 +191,7 @@ impl AutoBatchRequest {
             (self.distill_vfm_p4_channels != Some(0), "distill_vfm_p4_channels must be at least 1 when set"),
             (self.val_batch <= MAX_VAL_BATCH, "val_batch out of range"),
         ] {
-            if !ok {
-                return Err(Error::Config(format!("auto_batch: {msg}")));
-            }
+            config_error_if!(!ok, "auto_batch: {msg}");
         }
         if let Some(t) = &self.teacher_arch {
             parse_scale(t)?;

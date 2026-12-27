@@ -36,9 +36,7 @@ struct RawRankTable {
 fn to_array<const N: usize>(field: &str, values: &[f64], non_zero: bool) -> Result<[f32; N]> {
     readout::vector("rank", field, values, |i, v| {
         let f = readout::finite("rank", field, i, v)?;
-        if non_zero && f == 0.0 {
-            return Err(Error::Config(format!("rank table `{field}[{i}]` must be non-zero, got {v}")));
-        }
+        config_error_if!(non_zero && f == 0.0, "rank table `{field}[{i}]` must be non-zero, got {v}");
         Ok(f)
     })
 }

@@ -137,13 +137,12 @@ pub(super) fn sample_uploaded(
     mirror: bool,
 ) -> Result<Option<Tensor>> {
     let [w, h] = check_letterbox(imgs, boxes)?;
-    if dev_imgs.len() != imgs.len() {
-        return Err(Error::Config(format!(
-            "letterbox: {} device images but {} host images",
-            dev_imgs.len(),
-            imgs.len()
-        )));
-    }
+    config_error_if!(
+        dev_imgs.len() != imgs.len(),
+        "letterbox: {} device images but {} host images",
+        dev_imgs.len(),
+        imgs.len()
+    );
     let refs: Vec<&Tensor> = dev_imgs.iter().collect();
     if !mirror
         && imgs.iter().zip(boxes).all(|(&img, lb)| {
@@ -262,20 +261,20 @@ fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[&Image], device: Device) -> Re
 
 fn check_letterbox(imgs: &[&Image], boxes: &[Letterbox]) -> Result<[u32; 2]> {
     let first = boxes.first().ok_or_else(|| Error::Config("letterbox: no images".into()))?;
-    if imgs.len() != boxes.len() {
-        return Err(Error::Config(format!(
-            "letterbox: {} images but {} geometries",
-            imgs.len(),
-            boxes.len()
-        )));
-    }
+    config_error_if!(
+        imgs.len() != boxes.len(),
+        "letterbox: {} images but {} geometries",
+        imgs.len(),
+        boxes.len()
+    );
     for (&img, lb) in imgs.iter().zip(boxes) {
-        if lb.orig != [img.width, img.height] || lb.out != first.out {
-            return Err(Error::Config(format!(
-                "letterbox: geometry {lb:?} does not fit a {}x{} image on a {:?} canvas",
-                img.width, img.height, first.out
-            )));
-        }
+        config_error_if!(
+            lb.orig != [img.width, img.height] || lb.out != first.out,
+            "letterbox: geometry {lb:?} does not fit a {}x{} image on a {:?} canvas",
+            img.width,
+            img.height,
+            first.out
+        );
     }
     Ok(first.out)
 }

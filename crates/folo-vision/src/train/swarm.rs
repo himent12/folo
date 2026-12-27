@@ -89,9 +89,10 @@ fn shard_len(n: usize, rank: usize, size: usize) -> usize {
 impl Swarm {
     /// Validates group membership before starting a data loader or allocating a model.
     pub fn new(rank: usize, size: usize, exchange: Arc<dyn Exchange>) -> Result<Self> {
-        if !(2..=folo_api::MAX_SWARM_SIZE as usize).contains(&size) || rank >= size {
-            return Err(Error::Config(format!("invalid swarm rank {rank} or size {size}")));
-        }
+        config_error_if!(
+            !(2..=folo_api::MAX_SWARM_SIZE as usize).contains(&size) || rank >= size,
+            "invalid swarm rank {rank} or size {size}"
+        );
         Ok(Self { rank, size, exchange })
     }
 
@@ -125,11 +126,10 @@ pub fn check_resume(train: &serde_json::Value, size: usize) -> Result<()> {
         Some(v) => v.as_u64().ok_or_else(|| Error::Config("invalid checkpoint swarm_size".into()))?,
         None => 1,
     };
-    if saved != size as u64 {
-        return Err(Error::Config(format!(
-            "this checkpoint needs {saved} worker(s), got {size}. Use the original swarm size or start a new run with its weights"
-        )));
-    }
+    config_error_if!(
+        saved != size as u64,
+        "this checkpoint needs {saved} worker(s), got {size}. Use the original swarm size or start a new run with its weights"
+    );
     Ok(())
 }
 

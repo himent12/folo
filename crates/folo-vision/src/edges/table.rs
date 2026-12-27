@@ -126,9 +126,7 @@ enum FloatRule {
 }
 
 fn check_f32_value(field: &str, idx: usize, f: f32, rule: FloatRule) -> Result<f32> {
-    if !f.is_finite() {
-        return Err(Error::Config(format!("edge table `{field}[{idx}]` must be finite, got {f}")));
-    }
+    config_error_if!(!f.is_finite(), "edge table `{field}[{idx}]` must be finite, got {f}");
     match rule {
         FloatRule::Finite => Ok(f),
         FloatRule::NonZero if f == 0.0 => {
@@ -152,11 +150,10 @@ fn to_f32_array<const N: usize>(field: &str, values: &[f64], rule: FloatRule) ->
 
 fn to_i8_matrix<const R: usize, const C: usize>(field: &str, rows: &[Vec<i64>]) -> Result<[[i8; C]; R]> {
     readout::matrix("edge", field, rows, |r, c, v| {
-        if !(-127..=127).contains(&v) {
-            return Err(Error::Config(format!(
-                "edge table `{field}[{r}][{c}]` must be an integer in -127..=127, got {v}"
-            )));
-        }
+        config_error_if!(
+            !(-127..=127).contains(&v),
+            "edge table `{field}[{r}][{c}]` must be an integer in -127..=127, got {v}"
+        );
         Ok(v as i8)
     })
 }
@@ -218,13 +215,12 @@ impl LoadedEdgeTable {
     pub fn from_json_str(json: &str) -> Result<Self> {
         let raw: RawEdgeTable = serde_json::from_str(json)
             .map_err(|e| Error::Config(format!("invalid Box-Edges table JSON: {e}")))?;
-        if raw.version != Self::VERSION {
-            return Err(Error::Config(format!(
-                "unsupported Box-Edges table `version`: expected {}, got {}",
-                Self::VERSION,
-                raw.version
-            )));
-        }
+        config_error_if!(
+            raw.version != Self::VERSION,
+            "unsupported Box-Edges table `version`: expected {}, got {}",
+            Self::VERSION,
+            raw.version
+        );
         let center = to_f32_array::<EDGE_FEATURES>("center", &raw.center, FloatRule::Finite)?;
         let gain = to_f32_array::<EDGE_FEATURES>("gain", &raw.gain, FloatRule::NonZero)?;
         let side = to_i8_matrix::<EDGE_FEATURES, EDGE_SIDE_HIDDEN>("side", &raw.side)?;

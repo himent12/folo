@@ -106,12 +106,12 @@ impl TileConfig {
 
     /// Validate all fields before slicing or merging.
     pub fn validate(&self) -> Result<()> {
-        if self.tile_width == 0 || self.tile_height == 0 {
-            return Err(Error::Config(format!(
-                "tile dimensions must be positive, got {}x{}",
-                self.tile_width, self.tile_height
-            )));
-        }
+        config_error_if!(
+            self.tile_width == 0 || self.tile_height == 0,
+            "tile dimensions must be positive, got {}x{}",
+            self.tile_width,
+            self.tile_height
+        );
         check_unit("tile overlap_x", self.overlap_x, false)?;
         check_unit("tile overlap_y", self.overlap_y, false)?;
         if self.tile_batch == 0 {
@@ -150,9 +150,7 @@ fn axis_starts(img_len: u32, tile_len: u32, overlap: f32) -> (u32, Vec<u32>) {
 /// Compute the uniform overlapping tile grid covering an `img_w × img_h` image.
 pub fn compute_tiles(img_w: u32, img_h: u32, cfg: &TileConfig) -> Result<Vec<TileRect>> {
     cfg.validate()?;
-    if img_w == 0 || img_h == 0 {
-        return Err(Error::Config(format!("cannot tile an empty image ({img_w}x{img_h})")));
-    }
+    config_error_if!(img_w == 0 || img_h == 0, "cannot tile an empty image ({img_w}x{img_h})");
     let (tw, xs) = axis_starts(img_w, cfg.tile_width, cfg.overlap_x);
     let (th, ys) = axis_starts(img_h, cfg.tile_height, cfg.overlap_y);
     let count = xs
@@ -169,21 +167,23 @@ pub fn compute_tiles(img_w: u32, img_h: u32, cfg: &TileConfig) -> Result<Vec<Til
 }
 
 pub(crate) fn check_image(img: &Image) -> Result<()> {
-    if img.width == 0 || img.height == 0 {
-        return Err(Error::Config(format!("cannot predict an empty image ({}x{})", img.width, img.height)));
-    }
+    config_error_if!(
+        img.width == 0 || img.height == 0,
+        "cannot predict an empty image ({}x{})",
+        img.width,
+        img.height
+    );
     let expected = (img.width as usize)
         .checked_mul(img.height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| Error::Config("image dimensions overflow".into()))?;
-    if img.data.len() != expected {
-        return Err(Error::Config(format!(
-            "image buffer has {} bytes, expected {}x{}x3 ({expected})",
-            img.data.len(),
-            img.width,
-            img.height
-        )));
-    }
+    config_error_if!(
+        img.data.len() != expected,
+        "image buffer has {} bytes, expected {}x{}x3 ({expected})",
+        img.data.len(),
+        img.width,
+        img.height
+    );
     Ok(())
 }
 
@@ -205,16 +205,15 @@ fn copy_tile_rows(img: &Image, rect: TileRect, dst: &mut Image) {
 /// Crop `rect` from `img` into `dst`, reusing `dst`'s backing pixel buffer when already sized.
 pub fn crop_tile_into(img: &Image, rect: TileRect, dst: &mut Image) -> Result<()> {
     check_image(img)?;
-    if rect.width == 0
-        || rect.height == 0
-        || rect.x.checked_add(rect.width).is_none_or(|e| e > img.width)
-        || rect.y.checked_add(rect.height).is_none_or(|e| e > img.height)
-    {
-        return Err(Error::Config(format!(
-            "tile {rect:?} is out of bounds for {}x{} image",
-            img.width, img.height
-        )));
-    }
+    config_error_if!(
+        rect.width == 0
+            || rect.height == 0
+            || rect.x.checked_add(rect.width).is_none_or(|e| e > img.width)
+            || rect.y.checked_add(rect.height).is_none_or(|e| e > img.height),
+        "tile {rect:?} is out of bounds for {}x{} image",
+        img.width,
+        img.height
+    );
     copy_tile_rows(img, rect, dst);
     Ok(())
 }
@@ -289,9 +288,7 @@ pub(crate) fn merge_detections(
     img_h: u32,
     opts: MergeOptions,
 ) -> Result<Vec<Detection>> {
-    if img_w == 0 || img_h == 0 {
-        return Err(Error::Config(format!("cannot merge detections for empty image ({img_w}x{img_h})")));
-    }
+    config_error_if!(img_w == 0 || img_h == 0, "cannot merge detections for empty image ({img_w}x{img_h})");
     check_unit("merge threshold", opts.threshold, true)?;
     if opts.max_det == 0 {
         return Err(Error::Config("merge max_det must be at least 1".into()));

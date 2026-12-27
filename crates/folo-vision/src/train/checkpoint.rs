@@ -24,12 +24,11 @@ impl Trainer {
     }
 
     pub(super) fn checkpoint_snapshot(&self) -> Result<FileContents> {
-        if !self.at_boundary {
-            return Err(Error::Config(format!(
-                "a checkpoint can only be written at an epoch boundary; this run stopped inside epoch {}",
-                self.epoch + 1
-            )));
-        }
+        config_error_if!(
+            !self.at_boundary,
+            "a checkpoint can only be written at an epoch boundary; this run stopped inside epoch {}",
+            self.epoch + 1
+        );
         let mut meta = self.model.metadata()?;
         meta.metrics = self.best_metrics.as_ref().map(|m| Metrics {
             map50: m.map50 as f64,
