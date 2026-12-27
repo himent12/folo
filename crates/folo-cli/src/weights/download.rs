@@ -62,6 +62,7 @@ pub(crate) fn http_agent(connect: Duration, read: Duration) -> ureq::Agent {
         .timeout_per_write(Some(read))
         .timeout_recv_response(Some(read))
         .timeout_per_read(Some(read))
+        .tls_config(folo_client::ureq_tls_config())
         .build()
         .into()
 }
@@ -594,5 +595,24 @@ mod tests {
             (short.chars().count(), w1, format!("\r{short}{}", " ".repeat(w1 - w2)))
         );
         assert_eq!(render_progress_clear(w2, max_w), format!("\r{}\r", " ".repeat(w2)));
+    }
+
+    #[test]
+    fn http_agent_initiates_tls_client_hello_with_configured_provider() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).unwrap();
+            hdr
+        });
+        let agent = http_agent(Duration::from_secs(2), Duration::from_secs(2));
+        assert!(agent.get(&format!("https://{addr}/weights")).call().is_err());
+        assert_eq!(srv.join().unwrap(), [0x16, 0x03]);
     }
 }

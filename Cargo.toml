@@ -67,16 +67,17 @@ glob = "0.3"
 http = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "http1", "server-graceful", "service"] }
-# Native TLS for `folo serve --tls-cert / --tls-key` (pure Rust via ring, no OpenSSL / aws-lc-rs).
+# Cryptographic primitives for Google service-account RS256 JWT signing and RFC 6455 WebSocket SHA-1 in `folo-cloud`.
 ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+# Native TLS for `folo serve --tls-cert / --tls-key` and outbound HTTPS (`aws-lc-rs` with hybrid `X25519MLKEM768`).
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 # Test-only: generates deterministic self-signed / CA certificates for TLS integration tests (pure Rust via ring).
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
-# Blocking HTTP client: folo-client (`folo mcp --server`, cloud workers) and folo-cloud (provider APIs) turn on
-# `rustls` for https.
+# Blocking HTTP client: folo-client (`folo mcp --server`, cloud workers), folo-cloud (provider APIs), and folo-cli
+# turn on `rustls-no-provider` + `rustls-webpki-roots` and pass `rustls`'s `aws-lc-rs` provider for https.
 ureq = { version = "3", default-features = false }
 # Cloud runs (docs/CLOUD.md): datasets travel as tar streams, worker tokens and instance nonces are random bytes.
 tar = { version = "0.4", default-features = false }

@@ -101,7 +101,7 @@ jobs:
     name: desktop (linux)
     # The winit + softbuffer backend and cosmic-text are plain dependencies here, and every test is headless (no
     # display). No system package is needed to build: wayland and Xlib are loaded at run time (their `dlopen`
-    # features), and the one C dependency (ring) needs only the C compiler the runner has.
+    # features), and the C crypto code (aws-lc-sys / ring) needs only the C compiler the runner has.
     runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
     timeout-minutes: 30
     defaults:
@@ -151,7 +151,7 @@ jobs:
           EOF
       # macOS: folo-ui type-checked and linted for both macOS targets (tools/cross-check.sh; Linux is covered
       # above). Nothing is linked or run on macOS. The app itself is not checked for macOS: its HTTP client's TLS
-      # (ring) compiles C for the target in its build script, which needs a macOS C toolchain (docs/CI.md).
+      # (aws-lc-sys) compiles C for the target in its build script, which needs a macOS C toolchain (docs/CI.md).
       - name: macOS check (folo-ui)
         env:
           CROSS_TARGETS: aarch64-apple-darwin x86_64-apple-darwin

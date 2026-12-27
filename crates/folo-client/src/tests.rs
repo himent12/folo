@@ -291,3 +291,18 @@ fn tls_ca_rejects_missing_empty_and_malformed_pem() {
     .unwrap_err();
     assert!(!err.contains(sentinel) && !err.contains("83, 69, 67"));
 }
+
+#[test]
+fn tls_provider_prefers_hybrid_x25519_mlkem768_and_reuses_singleton() {
+    let p1 = tls_crypto_provider();
+    let p2 = tls_crypto_provider();
+    assert!(Arc::ptr_eq(&p1, &p2));
+    assert_eq!(
+        p1.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "default crypto provider must prefer hybrid X25519MLKEM768"
+    );
+    let cfg = ureq_tls_config();
+    let attached = cfg.unversioned_rustls_crypto_provider().as_ref().expect("provider attached");
+    assert!(Arc::ptr_eq(&p1, attached));
+}

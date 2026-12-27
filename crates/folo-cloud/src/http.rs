@@ -90,6 +90,7 @@ impl Api {
             .max_redirects_will_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(timeout))
+            .tls_config(folo_client::ureq_tls_config())
             .build()
             .into();
         Api { agent, service }
@@ -271,6 +272,7 @@ fn status_agent() -> &'static ureq::Agent {
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(STATUS_TIMEOUT))
+            .tls_config(folo_client::ureq_tls_config())
             .build()
             .into()
     })
@@ -513,5 +515,31 @@ mod tests {
         );
         srv.join().unwrap();
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn https_agents_initiate_tls_client_hello_with_configured_provider() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut headers = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut hdr = [0u8; 2];
+                let _ = s.read_exact(&mut hdr);
+                headers.push(hdr);
+            }
+            headers
+        });
+        let url = format!("https://{addr}/probe");
+        assert!(Api::with_timeout("test", Duration::from_secs(2)).get(&url, "").is_err());
+        assert!(status_of(&url).is_err());
+        for hdr in srv.join().unwrap() {
+            assert_eq!(hdr, [0x16, 0x03], "expected TLS handshake record from aws-lc-rs provider");
+        }
     }
 }

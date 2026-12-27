@@ -938,3 +938,34 @@ fn forget_model_arch_evicts_cached_header_for_reprobe() {
     assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo-n"));
     assert!(requests.recv().unwrap().starts_with("GET /api/models/m_1 "));
 }
+
+#[test]
+fn tls_config_prefers_hybrid_x25519_mlkem768_and_initiates_tls_handshake() {
+    let cfg1 = super::tls_config();
+    let cfg2 = super::tls_config();
+    let p1 = cfg1.unversioned_rustls_crypto_provider().as_ref().expect("provider attached");
+    let p2 = cfg2.unversioned_rustls_crypto_provider().as_ref().expect("provider attached");
+    assert!(std::sync::Arc::ptr_eq(p1, p2));
+    assert_eq!(p1.kx_groups.first().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        let mut headers = Vec::new();
+        for _ in 0..3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).unwrap();
+            headers.push(hdr);
+        }
+        headers
+    });
+    let url = format!("https://{addr}");
+    assert!(HttpBackend::new(&url).health().is_err());
+    assert!(runs_now(&url).is_none());
+    assert_eq!(super::server::probe_through(&url, None), Probe::Nothing);
+    for hdr in srv.join().unwrap() {
+        assert_eq!(hdr, [0x16, 0x03], "expected TLS handshake record from aws-lc-rs provider");
+    }
+}

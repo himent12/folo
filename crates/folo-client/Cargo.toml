@@ -18,7 +18,7 @@ serde_json.workspace = true
 http.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
-ureq = { workspace = true, features = ["rustls"] }
+ureq = { workspace = true, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 folo-test-support.workspace = true

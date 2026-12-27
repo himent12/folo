@@ -521,7 +521,7 @@ and `crates/folo-server/tests/api/runs.rs`), and its mock offers into `MockStore
 except `GET /api/health`; anything else is `401 unauthorized`. Use it whenever the server listens beyond loopback.
 To encrypt traffic natively without an external proxy, pass `--tls-cert <cert.pem>` (`FOLO_TLS_CERT`) and
 `--tls-key <key.pem>` (`FOLO_TLS_KEY`): `folo serve` validates the PEM certificate chain and matching private key
-upfront (never falling back to plaintext HTTP) and serves HTTPS + SSE directly via pure-Rust `rustls`.
+upfront (never falling back to plaintext HTTP) and serves HTTPS + SSE directly via `rustls` (`aws-lc-rs`).
 A server on loopback answers only loopback `Host` names (docs/API.md, Conventions); one reached through a tunnel
 that keeps its own `Host` needs `--allow-host <name>`, and `--token` too.
 The comparison is constant-time and the token is never logged. `folo mcp --server <url> --token <secret>` (plus

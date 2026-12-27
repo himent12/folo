@@ -626,15 +626,21 @@ async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdow
     for cert in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let mut tls_stream = tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(ServerName::from(addr.ip()), tokio::net::TcpStream::connect(addr).await.unwrap())
         .await
         .unwrap();
+    assert_eq!(
+        tls_stream.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "serve_tls must negotiate hybrid X25519MLKEM768"
+    );
     let req = format!(
         "GET /api/runs/run_1a01/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TLS_SECRET}\r\nAccept: text/event-stream\r\n\r\n"
     );

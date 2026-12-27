@@ -36,15 +36,7 @@ pub(crate) fn send_terminal_command(
     let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
     if parsed.tls {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| ws_err(format!("TLS config error: {e}"), proxy_token))?
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let cfg = tls_client_config().map_err(|e| ws_err(format!("TLS config error: {e}"), proxy_token))?;
         let server_name = ServerName::try_from(parsed.host.clone())
             .map_err(|_| ws_err(format!("invalid TLS host `{}`", parsed.host), proxy_token))?;
         let conn = ClientConnection::new(cfg, server_name)
@@ -55,6 +47,16 @@ pub(crate) fn send_terminal_command(
         let mut stream = tcp;
         run_ws_session(&mut stream, &parsed, proxy_token, command)
     }
+}
+
+fn tls_client_config() -> std::result::Result<Arc<ClientConfig>, rustls::Error> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
 }
 
 struct WsTarget {
@@ -285,5 +287,14 @@ mod tests {
         assert!(parse_ws_target("http://evil.example:8080", "1", true).is_err());
         assert!(parse_ws_target("http://127.0.0.1:8080", "1", true).is_ok());
         assert!(parse_ws_target("https://rt.prod.colab.dev", "1", false).is_ok());
+    }
+
+    #[test]
+    fn tls_client_config_prefers_hybrid_x25519_mlkem768() {
+        let cfg = tls_client_config().unwrap();
+        assert_eq!(
+            cfg.crypto_provider().kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }
