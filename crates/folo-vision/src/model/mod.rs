@@ -394,30 +394,36 @@ impl FoloModel {
         Ok(())
     }
 
+    /// Run the configured head, falling back to the one-to-many branch if the optional head was removed.
+    pub fn forward(&self, x: &Tensor) -> Result<HeadOutput> {
+        Ok(self.forward_head_inner(x, None, false)?.0)
+    }
+
     /// [`FoloModel::forward`] in eval mode with the `mode` branch (`o2o` needs a model that has it).
     pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutput> {
-        Ok(self.forward_head_inner(x, mode, false)?.0)
+        Ok(self.forward_head_inner(x, Some(mode), false)?.0)
     }
 
     /// [`FoloModel::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
     pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutput, [Tensor; 3])> {
-        let (out, pyr) = self.forward_head_inner(x, mode, true)?;
+        let (out, pyr) = self.forward_head_inner(x, Some(mode), true)?;
         Ok((out, pyr.expect("pyramid requested")))
     }
 
     fn forward_head_inner(
         &self,
         x: &Tensor,
-        mode: HeadMode,
+        requested: Option<HeadMode>,
         with_pyramid: bool,
     ) -> Result<(HeadOutput, Option<[Tensor; 3]>)> {
-        if mode == HeadMode::O2o && !self.has_o2o() {
+        if requested == Some(HeadMode::O2o) && !self.has_o2o() {
             return Err(Error::Invalid(format!(
                 "{} has no one-to-one (NMS-free) head (folo.config head is `{}`)",
                 self.arch(),
                 self.config.head
             )));
         }
+        let mode = requested.unwrap_or(self.head_mode);
         if !x.device().is_cpu() && self.fused && !self.is_training() {
             return self.forward_planned_inner(x, mode, with_pyramid);
         }

@@ -71,33 +71,30 @@ fn download_pairs(
         PairsOverflow::Decoded(_) => None,
         PairsOverflow::DeviceIou { iou_raw, iou_alpha, .. } => Some((iou_raw, *iou_alpha)),
     };
-    let box_views: Vec<Tensor> = if b > 1 && !boxes.is_contiguous() {
-        (0..b).map(|i| Ok(boxes.narrow(0, i, 1)?)).collect::<Result<_>>()?
-    } else {
-        Vec::new()
-    };
-    let mut primary: Vec<&Tensor> = Vec::with_capacity(2 + box_views.len() + usize::from(iou_ref.is_some()));
-    primary.push(pairs);
-    if box_views.is_empty() {
-        primary.push(boxes);
-    } else {
+    if b > 1 && !boxes.is_contiguous() {
+        let box_views: Vec<Tensor> = (0..b).map(|i| Ok(boxes.narrow(0, i, 1)?)).collect::<Result<_>>()?;
+        let mut primary: Vec<&Tensor> = Vec::with_capacity(1 + b + usize::from(iou_ref.is_some()));
+        primary.push(pairs);
         primary.extend(box_views.iter());
-    }
-    if let Some((iou_raw, _)) = iou_ref {
-        primary.push(iou_raw);
-    }
-    let (host, aux) = download_with_aux(&primary, aux)?;
-    let words = host[0].to_vec::<u32>()?;
-    let (boxes_host, iou_idx) = if box_views.is_empty() {
-        (host[1].to_vec::<f32>()?, 2)
-    } else {
-        let mut out = Vec::with_capacity(boxes.numel());
-        for t in &host[1..=b] {
-            t.with_f32_slice(|s| out.extend_from_slice(s))?;
+        if let Some((iou_raw, _)) = iou_ref {
+            primary.push(iou_raw);
         }
-        (out, 1 + b)
+        let (host, aux) = download_with_aux(&primary, aux)?;
+        let words = host[0].to_vec::<u32>()?;
+        let mut boxes_host = Vec::with_capacity(boxes.numel());
+        for t in &host[1..=b] {
+            t.with_f32_slice(|s| boxes_host.extend_from_slice(s))?;
+        }
+        let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[1 + b])?, al))).transpose()?;
+        return Ok(HostPairs { words, boxes: boxes_host, iou, aux });
+    }
+    let (host, aux) = match iou_ref {
+        None => download_with_aux(&[pairs, boxes], aux)?,
+        Some((iou_raw, _)) => download_with_aux(&[pairs, boxes, iou_raw], aux)?,
     };
-    let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[iou_idx])?, al))).transpose()?;
+    let words = host[0].to_vec::<u32>()?;
+    let boxes_host = host[1].to_vec::<f32>()?;
+    let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[2])?, al))).transpose()?;
     Ok(HostPairs { words, boxes: boxes_host, iou, aux })
 }
 

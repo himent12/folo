@@ -605,15 +605,7 @@ mod tests {
         make_v2_test_model(cfg, seed, -1.0, None, true)
     }
 
-    fn check_gpu_plan_parity(
-        m: &FoloV2Model,
-        x: &Tensor,
-        nms: &NmsConfig,
-        alpha: f32,
-        score_tol: f32,
-        box_tol: f32,
-        tag: &str,
-    ) {
+    fn check_gpu_plan_parity(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig, alpha: f32, tol: f32, tag: &str) {
         let _g = no_grad();
         let dense = m.forward(x).unwrap().detections(nms, alpha).unwrap();
         let before = m.plan_replays();
@@ -625,7 +617,7 @@ mod tests {
         assert!(m.plan_replays() - before >= 2, "{tag} plan refused: {:?}", m.plan_refusal());
         assert!(m.plan_refusal().is_none(), "{tag} unexpected plan refusal: {:?}", m.plan_refusal());
         for (bi, (d, l)) in dense.iter().zip(&first).enumerate() {
-            assert_dets_close(l, d, score_tol, box_tol, &format!("{tag} img={bi}"));
+            assert_dets_close(l, d, tol, tol * 20.0, &format!("{tag} img={bi}"));
         }
     }
 
@@ -648,7 +640,13 @@ mod tests {
                         run_lazy_v2(&m, &x_cpu, &nms),
                     );
                     for (bi, (d, l)) in dense.iter().zip(&lazy).enumerate() {
-                        assert_dets_close(l, d, 1e-4, 2e-3, &format!("cpu {mode:?} iou={iou_head} img={bi}"));
+                        assert_dets_close(
+                            l,
+                            d,
+                            1e-4,
+                            1e-4 * 20.0,
+                            &format!("cpu {mode:?} iou={iou_head} img={bi}"),
+                        );
                     }
                 }
                 if let (Some((dev, _)), Some(xg)) = (&gpu, x_gpu.as_ref()) {
@@ -662,7 +660,6 @@ mod tests {
                         &nms,
                         alpha,
                         1e-4,
-                        2e-3,
                         &format!("gpu f32 {mode:?} iou={iou_head}"),
                     );
                 }
@@ -681,7 +678,6 @@ mod tests {
                 &nms,
                 DEFAULT_IOU_FUSION_ALPHA,
                 2e-3,
-                4e-2,
                 "gpu f16 o2m iou",
             );
         }

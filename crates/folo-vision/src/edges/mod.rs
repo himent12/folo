@@ -189,7 +189,7 @@ fn refine_batch_chunks<T: Sync>(
     label: &str,
     make_canvas: impl for<'a> Fn(&'a [T], &'a Letterbox) -> Canvas<'a> + Sync,
 ) {
-    assert_eq!(buf.len(), boxes.len() * img_len, "{label}: buffer length mismatch");
+    assert_eq!(buf.len(), boxes.len() * img_len, "{label} buffer length mismatch");
     let params = EdgeParams::from_option(opts.table);
     if let ([lb], [ds]) = (boxes, &mut *dets) {
         refine(&make_canvas(buf, lb), ds, true, opts.max_area_frac, params);
@@ -217,7 +217,7 @@ pub(super) fn refine_batch_planar_f32(
         boxes,
         dets,
         EdgeRefineOptions { max_area_frac, table: edge_table },
-        "refine_batch_planar_f32",
+        "refine_batch_planar_f32: pixel",
         |px, lb| Canvas::planar_f32(px, height, width, lb),
     );
 }
@@ -239,7 +239,7 @@ pub(super) fn refine_batch_rgb0(
         boxes,
         dets,
         EdgeRefineOptions { max_area_frac, table: edge_table },
-        "refine_batch_rgb0",
+        "refine_batch_rgb0: word",
         |w, lb| Canvas::rgb0(w, width, lb),
     );
 }

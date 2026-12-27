@@ -384,6 +384,22 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
 }
 
 #[test]
+fn nwd_zero_seed_preserves_opposite_gradient_signs() {
+    let input = || Tensor::from_slice(&[0.0f32, 0.0, 2.0, 2.0], [1, 4]).unwrap().requires_grad_();
+    let (a, b) = (input(), input());
+    let scale = Tensor::from_slice(&[12.8f32], [1]).unwrap();
+    let loss = nwd_loss(&a, &b, &scale).unwrap();
+    for seed in [0.0f32, -0.0] {
+        let grads = loss.backward_with(&Tensor::from_slice(&[seed], [1]).unwrap()).unwrap();
+        for (t, want) in [(&a, seed), (&b, -seed)] {
+            let values = grads.get(t).unwrap().to_vec::<f32>().unwrap();
+            assert_eq!(values.len(), 4);
+            assert!(values.iter().all(|v| v.to_bits() == want.to_bits()), "{values:?} vs {want}");
+        }
+    }
+}
+
+#[test]
 fn inner_ciou_wiou_v3_and_ciou_parity_grad_and_validation() {
     let b1 = boxes(&[
         2.0, 3.0, 14.0, 17.0, 10.0, 10.0, 30.0, 26.0, 1.0, 2.0, 6.0, 9.0, 100.0, 0.0, 100.00001, 1.0,

@@ -112,6 +112,21 @@ fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
 }
 
 #[test]
+fn default_forward_keeps_the_o2m_fallback_when_o2o_was_removed() {
+    let mut cfg = ModelConfig::new("n", 3).unwrap();
+    cfg.head = "o2o".into();
+    let mut m = FoloModel::with_rng(cfg, &mut CoreRng::seed(441)).unwrap();
+    m.set_head_mode(HeadMode::O2o).unwrap();
+    m.eval();
+    m.head.o2o = None;
+    let _guard = no_grad();
+    let x = Tensor::zeros([1, 3, 32, 32]);
+    assert_eq!(m.forward(&x).unwrap().mode, HeadMode::O2m);
+    assert!(m.forward_head(&x, HeadMode::O2o).is_err());
+    assert!(m.forward_with_pyramid(&x).is_err());
+}
+
+#[test]
 fn cpu_decode_rejects_scalar_box_logits() {
     let head = folo_vision::model::HeadOutput {
         box_raw: Tensor::zeros([]),

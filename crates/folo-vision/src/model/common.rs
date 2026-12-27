@@ -341,11 +341,6 @@ macro_rules! impl_detector_common {
                 )
             }
 
-            /// Run the detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
-            pub fn forward(&self, x: &folo_core::Tensor) -> folo_nn::Result<$out> {
-                self.forward_head(x, self.head_mode)
-            }
-
             /// [`Self::forward`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
             pub fn forward_with_pyramid(
                 &self,

@@ -48,9 +48,6 @@ pub struct LazyAlignHead {
 /// Combined raw outputs returned by [`LazyAlignHead::forward_with_cross_features_and_aux`].
 pub type CrossHeadAuxOutputs = (Tensor, Tensor, Option<Tensor>, Vec<Tensor>, CrossKdFeatures);
 
-// Keep box and IoU logits paired for cat_box_iou, followed by class and auxiliary logits.
-type FlatLevel = ((Tensor, Option<Tensor>), Tensor, Vec<Tensor>);
-
 impl LazyAlignHead {
     /// Construct a `LazyAlignHead` for P3/P4/P5 input channels `in_channels`.
     #[allow(clippy::too_many_arguments)]
@@ -258,44 +255,6 @@ impl LazyAlignHead {
         Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw))
     }
 
-    fn flatten_level(
-        &self,
-        [b, h, w]: [usize; 3],
-        bx: Tensor,
-        cx: Tensor,
-        ix: Option<Tensor>,
-        aux_lv: Vec<Tensor>,
-    ) -> Result<FlatLevel> {
-        let bx = Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?;
-        let cx = Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?;
-        let ix = ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?;
-        let aux = aux_lv
-            .into_iter()
-            .map(|t| Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits"))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(((bx, ix), cx, aux))
-    }
-
-    fn assemble_fdr_outputs(
-        &self,
-        per_level: Vec<FlatLevel>,
-        n_aux: usize,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
-        let (mut box_outs, mut cls_outs) = (Vec::with_capacity(3), Vec::with_capacity(3));
-        let mut aux_per_step: Vec<Vec<Tensor>> = (0..n_aux).map(|_| Vec::with_capacity(3)).collect();
-        for (bi, cx, aux_lv) in per_level {
-            box_outs.push(bi);
-            cls_outs.push(cx);
-            for (k, t) in aux_lv.into_iter().enumerate() {
-                aux_per_step[k].push(t);
-            }
-        }
-        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
-        let aux_box_raw =
-            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
-        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw, aux_box_raw))
-    }
-
     /// One-to-many raw outputs plus optional intermediate Looped-FDR box logits (`aux_box_raw`, length
     /// `fdr.loops` when `record_aux && self.fdr.is_some()`, else empty).
     pub fn forward_with_aux(
@@ -312,11 +271,19 @@ impl LazyAlignHead {
         let (box_res, cls_res) = Self::run_box_cls_levels(
             cpu_eval,
             |i| self.levels[i].box_branch.forward_box_iou_with_feat(feats[i]),
-            |i| self.forward_cls_level_opt_feat(i, feats[i], false, want_cls_feat),
+            |i| {
+                if want_cls_feat {
+                    let (cx0, fc) = self.levels[i].cls_branch.forward_with_feat(feats[i])?;
+                    Ok((cx0, Some(fc)))
+                } else {
+                    Ok((self.levels[i].cls_branch.forward(feats[i])?, None))
+                }
+            },
         )?;
         let per_level = Self::run_levels(cpu_eval, |i| {
             let (b, _, h, w) = feats[i].dims4()?;
-            let ((bx0, iou0, feat_box), (cx0, feat_cls)) = (&box_res[i], &cls_res[i]);
+            let (bx0, iou0, feat_box) = &box_res[i];
+            let (cx0, feat_cls) = &cls_res[i];
             let (bx, cx, ix, aux_lv) = fdr.refine_level_with_cls_feat(
                 feat_box,
                 feat_cls.as_ref(),
@@ -325,9 +292,31 @@ impl LazyAlignHead {
                 iou0.clone(),
                 record_aux,
             )?;
-            self.flatten_level([b, h, w], bx, cx, ix, aux_lv)
+            let bx = Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?;
+            let cx = Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?;
+            let ix = ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?;
+            let aux_flat = aux_lv
+                .into_iter()
+                .map(|t| Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits"))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(((bx, ix), cx, aux_flat))
         })?;
-        self.assemble_fdr_outputs(per_level, if record_aux { fdr.loops } else { 0 })
+        let mut box_outs = Vec::with_capacity(3);
+        let mut cls_outs = Vec::with_capacity(3);
+        let mut aux_per_step: Vec<Vec<Tensor>> =
+            (0..if record_aux { fdr.loops } else { 0 }).map(|_| Vec::with_capacity(3)).collect();
+        for (bi, cx, aux_lv) in per_level {
+            box_outs.push(bi);
+            cls_outs.push(cx);
+            for (k, t) in aux_lv.into_iter().enumerate() {
+                aux_per_step[k].push(t);
+            }
+        }
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        let cls_raw = Tensor::cat(&cls_outs, 2)?;
+        let aux_box_raw =
+            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
+        Ok((box_raw, cls_raw, iou_raw, aux_box_raw))
     }
 
     /// One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)
@@ -353,8 +342,12 @@ impl LazyAlignHead {
             |i| self.levels[i].box_branch.forward_with_cross_and_box_feat(feats[i]),
             |i| self.levels[i].cls_branch.forward_with_cross_and_cls_feat(feats[i]),
         )?;
-        let (mut per_level, mut box_mids, mut cls_aligned) =
-            (Vec::with_capacity(3), Vec::with_capacity(3), Vec::with_capacity(3));
+        let mut box_outs = Vec::with_capacity(3);
+        let mut cls_outs = Vec::with_capacity(3);
+        let mut box_mids = Vec::with_capacity(3);
+        let mut cls_aligned = Vec::with_capacity(3);
+        let n_aux = if record_aux { self.fdr.as_ref().map_or(0, |f| f.loops) } else { 0 };
+        let mut aux_per_step: Vec<Vec<Tensor>> = (0..n_aux).map(|_| Vec::with_capacity(3)).collect();
         for (i, ((bx0, iou0, mid, feat_box), (cx0, aligned, feat_cls))) in
             box_res.into_iter().zip(cls_res).enumerate()
         {
@@ -365,17 +358,25 @@ impl LazyAlignHead {
                 }
                 None => (bx0, cx0, iou0, Vec::new()),
             };
-            per_level.push(self.flatten_level([b, h, w], bx, cx, ix, aux_lv)?);
+            box_outs.push((
+                Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?,
+                ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?,
+            ));
+            cls_outs.push(Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?);
             box_mids.push(mid);
             cls_aligned.push(aligned);
+            for (k, t) in aux_lv.into_iter().enumerate() {
+                aux_per_step[k].push(Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits")?);
+            }
         }
-        let n_aux = if record_aux { self.fdr.as_ref().map_or(0, |f| f.loops) } else { 0 };
-        let (box_raw, cls_raw, iou_raw, aux_box_raw) = self.assemble_fdr_outputs(per_level, n_aux)?;
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        let aux_box_raw =
+            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
         let cross = CrossKdFeatures {
             box_feats: box_mids.try_into().expect("3 box levels"),
             cls_feats: cls_aligned.try_into().expect("3 cls levels"),
         };
-        Ok((box_raw, cls_raw, iou_raw, aux_box_raw, cross))
+        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw, aux_box_raw, cross))
     }
 
     /// Run this head's frozen `o2m` tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`) on a student's

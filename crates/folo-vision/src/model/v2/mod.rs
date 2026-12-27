@@ -626,6 +626,11 @@ impl FoloV2Model {
         if feats.box_feats[0].device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
+    /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
+    pub fn forward(&self, x: &Tensor) -> Result<HeadOutputV2> {
+        self.forward_head(x, self.head_mode)
+    }
+
     /// Run the detector forward pass selecting `mode` in eval mode (in training mode, `o2m` and optional
     /// `o2o` both run). A fused eval-mode model on a GPU goes through its recorded plans
     /// ([`FoloV2Model::set_forward_plans`]).
