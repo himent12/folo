@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -115,27 +116,35 @@ class Tracker(_NativeHandle):
             handle = self._require_handle_unlocked()
             self._known_names.update(frame_names)
             count = len(c_dets)
+            tracks_ptr = ctypes.POINTER(CFoloTrackList)()
             arr = (CFoloDetection * count)(*c_dets) if count else None
-            with self._lib._call_ptr(
-                self._lib.folo_tracker_update, CFoloTrackList, self._lib.folo_track_list_free,
-                "tracker update", handle, arr, count,
-            ) as tl:
-                parsed: Dict[str, Any] = json.loads(tl.json.decode("utf-8")) if tl.json else {}
-                boxes = tuple(
-                    DetectionBox(
-                        t.x1, t.y1, t.x2, t.y2, t.score, t.class_id,
-                        self._resolve_class_name(t.class_id, class_names),
-                        track_id=t.track_id, age=t.age, hits=t.hits,
+            rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
+            try:
+                tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
+                raw = tl.json
+                parsed: Dict[str, Any] = json.loads(raw.decode("utf-8")) if raw else {}
+                boxes: List[DetectionBox] = []
+                tracks = tl.tracks
+                for i in range(tl.count):
+                    t = tracks[i]
+                    cid = t.class_id
+                    name = self._resolve_class_name(cid, class_names)
+                    boxes.append(
+                        DetectionBox(
+                            t.x1, t.y1, t.x2, t.y2, t.score, cid, name,
+                            track_id=t.track_id, age=t.age, hits=t.hits,
+                        )
                     )
-                    for t in (tl.tracks[i] for i in range(tl.count))
-                )
                 return TrackResult(
                     frame_id=tl.frame_id,
                     active_count=int(parsed.get("active_count", tl.count)),
                     lost_count=int(parsed.get("lost_count", 0)),
-                    tracks=boxes,
+                    tracks=tuple(boxes),
                     raw_json=parsed,
                 )
+            finally:
+                if tracks_ptr:
+                    self._lib.folo_track_list_free(tracks_ptr)
 
     def _resolve_class_name(
         self,

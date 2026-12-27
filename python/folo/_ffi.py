@@ -8,9 +8,8 @@ import json
 import os
 import sys
 import threading
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 from .errors import (
     FoloAbiMismatchError,
@@ -315,24 +314,6 @@ class FoloLib:
         if not ptr:
             raise _status_error(FoloStatus.INTERNAL, f"native {operation} returned NULL pointer")
         return ptr.contents
-
-    @contextmanager
-    def _call_ptr(
-        self,
-        fn: Callable[..., int],
-        struct_type: Any,
-        free_fn: Callable[[Any], None],
-        operation: str,
-        *args: Any,
-    ) -> Iterator[Any]:
-        """Invokes a native call returning a heap struct pointer and always frees it."""
-        ptr = ctypes.POINTER(struct_type)()
-        rc = fn(*args, ctypes.byref(ptr))
-        try:
-            yield self._checked_result(rc, ptr, operation)
-        finally:
-            if ptr:
-                free_fn(ptr)
 
     def _call_json(self, fn: Callable[..., int], *args: Any) -> Dict[str, Any]:
         out = ctypes.c_void_p()

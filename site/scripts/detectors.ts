@@ -1,5 +1,4 @@
 // Keep the browser payload small. Load the raw records only while building the documentation.
-import { deepStrictEqual } from 'node:assert';
 import { readRepoJson } from './config.ts';
 
 export const detectorSources = ['tools/charts/data.json', 'bench/baselines/results-matched-cpu1.json'];
@@ -19,15 +18,23 @@ interface TimingRecord {
 export function detectorComparison() {
   const { metrics, rows } = readRepoJson<{ detectors: { metrics: string[]; rows: Model[] } }>(detectorSources[0]).detectors;
   const run = readRepoJson<TimingRecord>(detectorSources[1]);
-  try {
-    deepStrictEqual(
-      [
-        run.device, run.cpu.includes('i7-14700KF'), run.precision, run.rayon_threads, run.torch_threads,
-        run.imgsz, run.rect, run.batch, run.conf, run.max_det, run.folo, run.yolo_nms_iou, run.val2017.length,
-      ],
-      ['cpu', true, 'FP32', 1, 1, 640, false, 1, 0.25, 300, { fusion: 'sebf', score: 'dfl-rank', iou: 0.78 }, 0.7, 64],
-    );
-  } catch {
+  if (
+    run.device !== 'cpu' ||
+    !run.cpu.includes('i7-14700KF') ||
+    run.precision !== 'FP32' ||
+    run.rayon_threads !== 1 ||
+    run.torch_threads !== 1 ||
+    run.imgsz !== 640 ||
+    run.rect ||
+    run.batch !== 1 ||
+    run.conf !== 0.25 ||
+    run.max_det !== 300 ||
+    run.folo.fusion !== 'sebf' ||
+    run.folo.score !== 'dfl-rank' ||
+    run.folo.iou !== 0.78 ||
+    run.yolo_nms_iou !== 0.7 ||
+    run.val2017.length !== 64
+  ) {
     throw new Error('CPU measurements do not match the published comparison settings');
   }
 

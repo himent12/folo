@@ -208,24 +208,39 @@ class Detector(_NativeHandle):
         normalized = normalize_source(source, bgr=bgr)
         with self._lock:
             handle = self._require_handle_unlocked()
+            classes = self._info.classes
+            pred_ptr = ctypes.POINTER(CFoloPrediction)()
             if isinstance(normalized, FileImageSource):
-                fn = self._lib.folo_detector_predict_file
-                call_args: Tuple[Any, ...] = (handle, encode_cstr(normalized.path, name="source"), opts_bytes)
+                path_bytes = encode_cstr(normalized.path, name="source")
+                rc = self._lib.folo_detector_predict_file(
+                    handle, path_bytes, opts_bytes, ctypes.byref(pred_ptr)
+                )
             elif normalized.stride_bytes == 0:
-                fn = (
+                predict = (
                     self._lib.folo_detector_predict_rgb
                     if normalized.channels == 3
                     else self._lib.folo_detector_predict_rgba
                 )
-                call_args = (handle, normalized.ptr, normalized.data_len, normalized.width, normalized.height, opts_bytes)
+                rc = predict(
+                    handle,
+                    normalized.ptr,
+                    normalized.data_len,
+                    normalized.width,
+                    normalized.height,
+                    opts_bytes,
+                    ctypes.byref(pred_ptr),
+                )
             else:
                 view = normalized.to_c_view()
-                fn = self._lib.folo_detector_predict_image
-                call_args = (handle, ctypes.byref(view), opts_bytes)
-            with self._lib._call_ptr(
-                fn, CFoloPrediction, self._lib.folo_prediction_free, "prediction", *call_args
-            ) as pred:
-                return _prediction_from_c(pred, self._info.classes)
+                rc = self._lib.folo_detector_predict_image(
+                    handle, ctypes.byref(view), opts_bytes, ctypes.byref(pred_ptr)
+                )
+            try:
+                pred = self._lib._checked_result(rc, pred_ptr, "prediction")
+                return _prediction_from_c(pred, classes)
+            finally:
+                if pred_ptr:
+                    self._lib.folo_prediction_free(pred_ptr)
 
     def _run_batch_unlocked(
         self,
@@ -242,15 +257,20 @@ class Detector(_NativeHandle):
             inputs = (ctypes.c_char_p * count)(*encoded)
             predict = self._lib.folo_detector_predict_batch_files
         else:
-            images = cast(Sequence[MemoryImageSource], items)
-            inputs = (CFoloImageView * count)(*(item.to_c_view() for item in images)) if count else None
+            inputs = None
+            if count:
+                images = cast(Sequence[MemoryImageSource], items)
+                inputs = (CFoloImageView * count)(*(item.to_c_view() for item in images))
             predict = self._lib.folo_detector_predict_batch_rgb
-        with self._lib._call_ptr(
-            predict, CFoloBatchPrediction, self._lib.folo_batch_prediction_free, "batch prediction",
-            handle, inputs, count, opts_bytes,
-        ) as batch:
+        batch_ptr = ctypes.POINTER(CFoloBatchPrediction)()
+        rc = predict(handle, inputs, count, opts_bytes, ctypes.byref(batch_ptr))
+        try:
+            batch = self._lib._checked_result(rc, batch_ptr, "batch prediction")
             classes = self._info.classes
             return [_prediction_from_c(batch.items[i], classes) for i in range(batch.count)]
+        finally:
+            if batch_ptr:
+                self._lib.folo_batch_prediction_free(batch_ptr)
 
     def predict_batch(
         self,
