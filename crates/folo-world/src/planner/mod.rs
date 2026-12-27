@@ -45,16 +45,17 @@ use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
 use self::beam::{BeamWarmStart, plan_beam};
-#[doc(hidden)]
-pub use self::beam::{branch_factor, expand_beam_actions};
-use self::cem::{DistWarmStart, plan_cem};
+use self::cem::plan_sampling;
 use self::exhaustive::plan_exhaustive;
-#[doc(hidden)]
-pub use self::exhaustive::{best_branch, exhaustive_sequences};
-use self::mppi::plan_mppi;
 
 pub use self::scoring::{BranchScoreContext, BranchScorer, StepScore, TrajectoryAccumulator};
 pub use self::value_bootstrap::ValueBootstrappedScorer;
+#[doc(hidden)]
+pub use self::{
+    beam::{branch_factor, expand_beam_actions},
+    cem::{DistWarmStart, SamplingResult, SamplingSearch},
+    exhaustive::{best_branch, exhaustive_sequences},
+};
 
 /// Planning algorithm executed by [`WorldPlanner`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -633,8 +634,7 @@ impl<W: WorldModel> WorldPlanner<W> {
                     Some(WarmStartState::Dist(d)) => Some(d),
                     _ => None,
                 };
-                let plan_fn = if self.config.kind == PlannerKind::Cem { plan_cem } else { plan_mppi };
-                let (res, new_ws) = plan_fn(
+                let (res, new_ws) = plan_sampling(
                     &mut self.engine,
                     root_state,
                     &self.action_space,

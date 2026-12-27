@@ -12,7 +12,7 @@ use folo_core::{Tensor, no_grad};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_gpu::GpuContext;
-use folo_world::planner::{best_branch, exhaustive_sequences};
+use folo_world::planner::{DistWarmStart, best_branch, exhaustive_sequences};
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutState, BatchedRolloutStep, PlanResult, PlannerConfig, PlannerKind,
     RolloutState, SampleConfig, symexp_f32,
@@ -27,32 +27,19 @@ use crate::runtime::ensure_f32;
 #[derive(Debug, Clone)]
 pub(super) enum AsyncWarmStart {
     Beam { nominal: Vec<Action> },
-    CemDiscrete { probs: Vec<Vec<f32>> },
-    CemContinuous { means: Vec<Vec<f32>> },
-    MppiDiscrete { probs: Vec<Vec<f32>> },
-    MppiContinuous { nominal: Vec<Vec<f32>> },
-}
-
-fn shift_tail<T>(seq: &mut [T], tail: impl FnOnce() -> T) {
-    if let Some((last, _)) = seq.split_last_mut() {
-        let _ = last;
-        seq.rotate_left(1);
-        *seq.last_mut().expect("non-empty") = tail();
-    }
+    Cem(DistWarmStart),
+    Mppi(DistWarmStart),
 }
 
 impl AsyncWarmStart {
     fn shift(&mut self, action_space: &ActionSpace) {
-        match (self, action_space) {
-            (Self::Beam { nominal }, _) => shift_tail(nominal, || midpoint_action(action_space)),
-            (Self::CemDiscrete { probs } | Self::MppiDiscrete { probs }, ActionSpace::Discrete { names }) => {
-                shift_tail(probs, || vec![1.0 / names.len() as f32; names.len()]);
+        match self {
+            Self::Beam { nominal } if !nominal.is_empty() => {
+                nominal.rotate_left(1);
+                *nominal.last_mut().expect("non-empty") = midpoint_action(action_space);
             }
-            (
-                Self::CemContinuous { means: seq } | Self::MppiContinuous { nominal: seq },
-                ActionSpace::Continuous { dim, low, high, .. },
-            ) => shift_tail(seq, || midpoint_vec(*dim, low, high)),
-            _ => {}
+            Self::Beam { .. } => {}
+            Self::Cem(prior) | Self::Mppi(prior) => prior.shift(action_space),
         }
     }
 }
@@ -297,7 +284,6 @@ impl GpuAsyncPlanner {
             }
             PlannerKind::Cem | PlannerKind::Mppi => {
                 plan_sampling_async(
-                    self.config.kind == PlannerKind::Mppi,
                     &mut self.engine,
                     &root_state,
                     &self.action_space,
