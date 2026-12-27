@@ -6,12 +6,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { availableParallelism } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { isMain, onlyFilter, opt, positionalArgs, rootFrom, serveVite } from './entries.mjs';
+import { defaultOut, isMain, onlyFilter, opt, positionalArgs, rootFrom, serveVite } from './entries.mjs';
 
-const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
-
 /** @typedef {{ width: number, height: number, data: Uint8Array }} Image */
 
 /** Decodes an 8-bit non-interlaced PNG buffer into RGBA pixels. @param {Buffer} buf @returns {Image} */
@@ -23,10 +21,7 @@ export function decodePng(buf) {
   for (let p = 8; p < buf.length; ) {
     const len = buf.readUInt32BE(p), kind = buf.toString('latin1', p + 4, p + 8), body = buf.subarray(p + 8, p + 8 + len);
     if (kind === 'IHDR') ((width = body.readUInt32BE(0)), (height = body.readUInt32BE(4)), (depth = body[8]), (type = body[9]), (interlace = body[12]));
-    else if (kind === 'PLTE') palette = body;
-    else if (kind === 'tRNS') trns = body;
-    else if (kind === 'IDAT') idat.push(body);
-    else if (kind === 'IEND') break;
+    else if (kind === 'PLTE') palette = body; else if (kind === 'tRNS') trns = body; else if (kind === 'IDAT') idat.push(body); else if (kind === 'IEND') break;
     p += 12 + len;
   }
   if (depth !== 8 || interlace !== 0) throw new Error(`PNG with bit depth ${depth}, interlace ${interlace}: not supported`);
@@ -36,25 +31,18 @@ export function decodePng(buf) {
   for (let y = 0; y < height; y++) {
     const filter = raw[y * (stride + 1)], src = y * (stride + 1) + 1, dst = y * stride, up = dst - stride;
     for (let x = 0; x < stride; x++) {
-      const v = raw[src + x], a = x >= ch ? px[dst + x - ch] : 0, b = y > 0 ? px[up + x] : 0, c = x >= ch && y > 0 ? px[up + x - ch] : 0;
-      let pred = 0;
-      if (filter === 1) pred = a;
-      else if (filter === 2) pred = b;
-      else if (filter === 3) pred = (a + b) >> 1;
-      else if (filter === 4) {
-        const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c);
-        pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      } else if (filter !== 0) throw new Error(`PNG row filter ${filter}`);
-      px[dst + x] = (v + pred) & 0xff;
+      const a = x >= ch ? px[dst + x - ch] : 0, b = y > 0 ? px[up + x] : 0, c = x >= ch && y > 0 ? px[up + x - ch] : 0;
+      const pred = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >> 1 : filter === 4 ? (() => { const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c); return pa <= pb && pa <= pc ? a : pb <= pc ? b : c; })() : (() => { throw new Error(`PNG row filter ${filter}`); })();
+      px[dst + x] = (raw[src + x] + pred) & 0xff;
     }
   }
   if (type === 6) return { width, height, data: px };
   if (type === 3 && !palette) throw new Error('PNG palette missing');
   const data = new Uint8Array(width * height * 4);
   for (let i = 0, j = 0; i < px.length; i += ch, j += 4) {
-    if (type === 2) { data[j] = px[i]; data[j + 1] = px[i + 1]; data[j + 2] = px[i + 2]; data[j + 3] = 255; }
-    else if (type === 0 || type === 4) { const g = px[i]; data[j] = g; data[j + 1] = g; data[j + 2] = g; data[j + 3] = type === 4 ? px[i + 1] : 255; }
-    else { const k = px[i], p = /** @type {Buffer} */ (palette); data[j] = p[k * 3]; data[j + 1] = p[k * 3 + 1]; data[j + 2] = p[k * 3 + 2]; data[j + 3] = trns && k < trns.length ? trns[k] : 255; }
+    if (type === 2) data.set([px[i], px[i + 1], px[i + 2], 255], j);
+    else if (type === 0 || type === 4) data.set([px[i], px[i], px[i], type === 4 ? px[i + 1] : 255], j);
+    else { const k = px[i], p = /** @type {Buffer} */ (palette); data.set([p[k * 3], p[k * 3 + 1], p[k * 3 + 2], trns && k < trns.length ? trns[k] : 255], j); }
   }
   return { width, height, data };
 }
@@ -82,9 +70,9 @@ if (isMain(import.meta.url)) {
   const started = Date.now(), MAX_RETRY = 150, run = args.includes('--run'), self = args.includes('--self');
   const jobsArg = opt(args, '--jobs'), retries = run ? Number(opt(args, '--retries') ?? 1) : 0;
 
-  /** @type {string} */ let dirA, /** @type {string} */ dirB, /** @type {string} */ outDir;
+  let dirA = '', dirB = '', outDir = '';
   if (run) {
-    outDir = resolve(opt(args, '--out') ?? (existsSync('D:/') ? 'D:/folo-build/ui-fast-runtime/parity' : resolve(root, 'shots/parity')));
+    outDir = resolve(opt(args, '--out') ?? defaultOut(root, 'parity'));
     dirA = self ? resolve(outDir, 'app-a') : resolve(opt(args, '--baseline') ?? 'D:/folo-build/ui-fast-runtime/baseline');
     dirB = resolve(outDir, 'app');
     if (!self && !existsSync(dirA)) (console.error(`no baseline shoot in ${dirA}: pass --baseline <dir> (a folder of shoot.mjs --exact shots), or --self`), process.exit(2));
@@ -98,15 +86,10 @@ if (isMain(import.meta.url)) {
 
   /** @param {{ app: string, dir: string }[]} jobs @param {string | undefined} filter @param {string} label */
   async function shootAll(jobs, filter, label) {
-    if (!served) {
-      const t0 = Date.now(), dev = args.includes('--dev');
-      served = await serveVite({ root, port: 5198, prod: !dev, outDir: resolve(outDir, '.dist') });
-      if (!dev) console.log(`built in ${Math.round((Date.now() - t0) / 1000)} s`);
-    }
+    if (!served) { const t0 = Date.now(), dev = args.includes('--dev'); served = await serveVite({ root, port: 5198, prod: !dev, outDir: resolve(outDir, '.dist') }); if (!dev) console.log(`built in ${Math.round((Date.now() - t0) / 1000)} s`); }
     const each = Math.max(1, Math.floor((Number(jobsArg) || Math.max(2, Math.min(16, availableParallelism() - 4))) / jobs.length));
     await Promise.all(jobs.map(async ({ app, dir }) => {
-      rmSync(dir, { recursive: true, force: true });
-      const t = Date.now();
+      rmSync(dir, { recursive: true, force: true }); const t = Date.now();
       const code = await new Promise((done) => {
         const child = spawn(process.execPath, [resolve(root, 'scripts/shoot.mjs'), '--exact', '--base', /** @type {{ base: string }} */ (served).base, '--out', dir, '--jobs', String(each), ...(filter ? ['--only', filter] : [])], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
         const tag = (/** @type {Buffer} */ b) => b.toString().split(/\r?\n/).filter(Boolean).map((l) => `[${label} ${app}] ${l}`).join('\n');
@@ -118,15 +101,13 @@ if (isMain(import.meta.url)) {
   }
 
   const listShots = (/** @type {string} */ dir) => {
-    const names = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.png')).map((f) => f.slice(0, -4)) : [];
-    const file = resolve(dir, 'shoot.json');
+    const names = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.png')).map((f) => f.slice(0, -4)) : [], file = resolve(dir, 'shoot.json');
     /** @type {{ failed?: Record<string, string>, missing?: string | null }} */ const meta = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
     return { names: new Set(names), failed: meta.failed ?? {}, missing: meta.missing ?? null };
   };
 
   function comparePngs(/** @type {Buffer} */ a, /** @type {Buffer} */ b, wantDiff = true) {
-    const A = decodePng(a), B = decodePng(b), w = Math.max(A.width, B.width), h = Math.max(A.height, B.height);
-    const out = wantDiff ? new Uint8Array(w * h * 4) : null;
+    const A = decodePng(a), B = decodePng(b), w = Math.max(A.width, B.width), h = Math.max(A.height, B.height), out = wantDiff ? new Uint8Array(w * h * 4) : null;
     const a32 = new Uint32Array(A.data.buffer, A.data.byteOffset, A.width * A.height), b32 = new Uint32Array(B.data.buffer, B.data.byteOffset, B.width * B.height);
     let pixels = 0, x0 = w, y0 = h, x1 = -1, y1 = -1;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -135,8 +116,7 @@ if (isMain(import.meta.url)) {
         if (out) { const p = ia * 4; out[o] = out[o + 1] = out[o + 2] = (A.data[p] * 0.299 + A.data[p + 1] * 0.587 + A.data[p + 2] * 0.114) * 0.25 + 24; out[o + 3] = 255; }
         continue;
       }
-      pixels++;
-      if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y;
+      pixels++; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
       if (out) (out[o] = 255, out[o + 1] = 0, out[o + 2] = 255, out[o + 3] = 255);
     }
     return { pixels, total: w * h, bbox: pixels ? [x0, y0, x1 - x0 + 1, y1 - y0 + 1] : null, sizeA: `${A.width}x${A.height}`, sizeB: `${B.width}x${B.height}`, diff: pixels && out ? encodePng({ width: w, height: h, data: out }) : null };
@@ -151,8 +131,7 @@ if (isMain(import.meta.url)) {
 
   function domDiff(/** @type {string} */ a, /** @type {string} */ b) {
     if (a === b) return null;
-    const la = a.split('\n'), lb = b.split('\n');
-    let i = 0;
+    const la = a.split('\n'), lb = b.split('\n'); let i = 0;
     while (i < la.length && i < lb.length && la[i] === lb[i]) i++;
     const depth = (/** @type {string} */ l) => l.length - l.trimStart().length;
     const short = (/** @type {string} */ line) => {
@@ -209,8 +188,7 @@ if (isMain(import.meta.url)) {
       for (const r of rows) {
         if (!again.includes(r.name)) continue;
         const matched = legacyDirs.some((da) => nextDirs.some((db) => samePixels(da, db, r.name)));
-        r.retried = matched ? 'matched' : 'still differs';
-        r.legacyFlaky = self && !samePixels(dirA, la, r.name);
+        r.retried = matched ? 'matched' : 'still differs'; r.legacyFlaky = self && !samePixels(dirA, la, r.name);
         if (matched) ((r.result = 'identical'), rmSync(resolve(diffDir, `${r.name}.png`), { force: true }));
       }
     }
@@ -225,30 +203,26 @@ if (isMain(import.meta.url)) {
   const fmtBox = (/** @type {number[] | null | undefined} */ b) => (b ? `${b[2]}x${b[3]} at ${b[0]},${b[1]}` : '');
   const cell = (/** @type {string} */ s) => s.replace(/\|/g, '\\|').replace(/\n/g, ' ');
   const domText = (/** @type {Row} */ r) => r.result.startsWith('missing') ? '' : !r.dom ? 'same' : r.dom === 'missing' ? '(no dump)' : `line ${r.dom.line} in \`${r.dom.path || 'body'}\`: A \`${r.dom.a}\` / B \`${r.dom.b}\``;
-  const retryTag = summary.matchedOnRetry ? ` (${summary.matchedOnRetry} on a second shot)` : '';
+  const retryTag = summary.matchedOnRetry ? ` (${summary.matchedOnRetry} on a second shot)` : '', flakyNote = (/** @type {Row} */ r) => (r.legacyFlaky ? ' (A differs from itself too)' : '');
+  const listed = bad.filter((r) => !(r.result === 'missing-a' && A.missing) && !(r.result === 'missing-b' && B.missing));
   const md = [
     '# Parity', '', `A: \`${dirA}\`  `, `B: \`${dirB}\`${only ? `  \nonly: \`${only}\`` : ''}`, '',
     `**${summary.identical} / ${summary.shots} identical**${retryTag}; ${summary.differs} differ, ${summary.size} differ in size, ${summary.missingA} missing in A, ${summary.missingB} missing in B. DOM differs in ${domDiffers}. ${secs} s${Object.keys(shootSecs).length ? ` (shoots: ${Object.entries(shootSecs).map(([k, v]) => `${k} ${v} s`).join(', ')})` : ''}.`, '',
     ...(A.missing ? [`Every state missing in A: ${A.missing}`, ''] : []), ...(B.missing ? [`Every state missing in B: ${B.missing}`, ''] : []),
+    ...(listed.length ? ['| shot | result | pixels | box | first DOM difference |', '|---|---|---:|---|---|', ...listed.map((r) => {
+      const res = (r.result === 'size' ? `size ${r.sizeA} vs ${r.sizeB}` : r.result.startsWith('missing') ? `${r.result}: ${r.why}` : 'differs') + flakyNote(r);
+      return `| ${r.pixels ? `[${r.name}](diff/${r.name}.png)` : r.name} | ${cell(res)} | ${r.pixels ? `${r.pixels} (${((r.share ?? 0) * 100).toFixed(2)}%)` : ''} | ${fmtBox(r.bbox)} | ${cell(domText(r))} |`;
+    }), ''] : []),
+    ...(flaky.length ? [`A's shots that differ between two shoots (timing residue): ${flaky.map((r) => r.name).join(', ')}`, ''] : []),
+    ...(() => { const d = rows.filter((r) => r.result === 'identical' && r.dom && r.dom !== 'missing'); return d.length ? ['Identical pixels, different DOM:', '', ...d.map((r) => `- ${r.name}: ${cell(domText(r))}`), ''] : []; })(),
   ];
-  const listed = bad.filter((r) => !(r.result === 'missing-a' && A.missing) && !(r.result === 'missing-b' && B.missing));
-  if (listed.length) {
-    md.push('| shot | result | pixels | box | first DOM difference |', '|---|---|---:|---|---|',
-      ...listed.map((r) => {
-        const res = (r.result === 'size' ? `size ${r.sizeA} vs ${r.sizeB}` : r.result.startsWith('missing') ? `${r.result}: ${r.why}` : 'differs') + (r.legacyFlaky ? ' (A differs from itself too)' : '');
-        return `| ${r.pixels ? `[${r.name}](diff/${r.name}.png)` : r.name} | ${cell(res)} | ${r.pixels ? `${r.pixels} (${((r.share ?? 0) * 100).toFixed(2)}%)` : ''} | ${fmtBox(r.bbox)} | ${cell(domText(r))} |`;
-      }), '');
-  }
-  if (flaky.length) md.push(`A's shots that differ between two shoots (timing residue): ${flaky.map((r) => r.name).join(', ')}`, '');
-  const domOnly = rows.filter((r) => r.result === 'identical' && r.dom && r.dom !== 'missing');
-  if (domOnly.length) md.push('Identical pixels, different DOM:', '', ...domOnly.map((r) => `- ${r.name}: ${cell(domText(r))}`), '');
   writeFileSync(resolve(outDir, 'parity.md'), md.join('\n'));
 
   if (A.missing) console.log(`  every state missing in ${basename(dirA)}: ${A.missing}`);
   if (B.missing) console.log(`  every state missing in ${basename(dirB)}: ${B.missing}`);
   for (const r of listed.slice(0, 40)) {
     const what = r.result.startsWith('missing') ? `${r.result} (${r.why})` : r.result === 'size' ? `size ${r.sizeA} vs ${r.sizeB}, ${r.pixels} px` : `${r.pixels} px in ${fmtBox(r.bbox)}`;
-    console.log(`  ${r.name}: ${what}${r.legacyFlaky ? ' (A differs from itself too)' : ''}${r.dom && r.dom !== 'missing' ? `\n    DOM line ${r.dom.line} ${r.dom.path}\n      A ${r.dom.a}\n      B ${r.dom.b}` : ''}`);
+    console.log(`  ${r.name}: ${what}${flakyNote(r)}${r.dom && r.dom !== 'missing' ? `\n    DOM line ${r.dom.line} ${r.dom.path}\n      A ${r.dom.a}\n      B ${r.dom.b}` : ''}`);
   }
   if (listed.length > 40) console.log(`  … and ${listed.length - 40} more`);
   console.log(`parity: ${summary.identical}/${summary.shots} identical${retryTag}, ${summary.differs} differ, ${summary.size} size, ${summary.missingA} missing in ${basename(dirA)}, ${summary.missingB} missing in ${basename(dirB)}; DOM differs in ${domDiffers} (${secs} s) -> ${resolve(outDir, 'parity.md')}`);

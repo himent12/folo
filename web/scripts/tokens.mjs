@@ -4,15 +4,12 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { isMain, rootFrom } from './entries.mjs';
 
-export const HEX = /^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
-export const THEME_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
-export const MODES = /** @type {const} */ (['dark', 'light']);
+export const HEX = /^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/, THEME_ID = /^[a-z0-9][a-z0-9-]{0,39}$/, MODES = /** @type {const} */ (['dark', 'light']);
 export const isMeta = (/** @type {string} */ k) => k.startsWith('$');
 const isObj = (/** @type {unknown} */ v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const assertHex = (/** @type {unknown} */ v, /** @type {string} */ where) => {
-  if (typeof v !== 'string' || !HEX.test(v)) throw new Error(`${where}: expected #RRGGBB or #RRGGBBAA, got ${JSON.stringify(v)}`);
-  return v;
-};
+const check = (/** @type {unknown} */ ok, /** @type {string} */ msg) => { if (!ok) throw new Error(msg); };
+const assertHex = (/** @type {unknown} */ v, /** @type {string} */ where) => (check(typeof v === 'string' && HEX.test(v), `${where}: expected #RRGGBB or #RRGGBBAA, got ${JSON.stringify(v)}`), /** @type {string} */ (v));
+const entriesOf = (/** @type {Record<string, any>} */ o) => Object.entries(o).filter(([k]) => !isMeta(k));
 
 /** Maps a colour token path to its CSS custom property (`chart.series.0` -> `--chart-1`, `bg.app` -> `--bg-app`). */
 export function cssVar(/** @type {string} */ path) {
@@ -23,8 +20,7 @@ export function cssVar(/** @type {string} */ path) {
 /** Every leaf of a palette in key order, as [token path, value]: arrays by index (`chart.series.0`). @param {Record<string, unknown>} color @returns {[string, string | number][]} */
 export function leaves(color, prefix = '') {
   /** @type {[string, string | number][]} */ const out = [];
-  for (const [k, v] of Object.entries(color)) {
-    if (isMeta(k)) continue;
+  for (const [k, v] of entriesOf(color)) {
     const path = prefix ? `${prefix}.${k}` : k;
     if (Array.isArray(v)) v.forEach((x, i) => out.push([`${path}.${i}`, x]));
     else if (isObj(v)) out.push(...leaves(/** @type {Record<string, unknown>} */ (v), path));
@@ -36,15 +32,14 @@ export function leaves(color, prefix = '') {
 /** Merges `over` into a copy of `base` key by key (arrays replaced whole), throwing with `where` on any schema mismatch. @param {Record<string, unknown>} base @param {Record<string, unknown>} over @param {string} where @returns {Record<string, unknown>} */
 export function mergePalette(base, over, where) {
   /** @type {Record<string, unknown>} */ const out = {};
-  for (const [k, v] of Object.entries(base)) if (!isMeta(k)) out[k] = Array.isArray(v) ? [...v] : isObj(v) ? mergePalette(/** @type {any} */ (v), {}, '') : v;
-  for (const [k, v] of Object.entries(over)) {
-    if (isMeta(k)) continue;
+  for (const [k, v] of entriesOf(base)) out[k] = Array.isArray(v) ? [...v] : isObj(v) ? mergePalette(/** @type {any} */ (v), {}, '') : v;
+  for (const [k, v] of entriesOf(over)) {
     const path = `${where}.${k}`;
-    if (!(k in out)) throw new Error(`${path}: not a colour token`);
+    check(k in out, `${path}: not a colour token`);
     const b = out[k];
-    if (isObj(b)) { if (!isObj(v)) throw new Error(`${path}: expected a group of colour tokens`); out[k] = mergePalette(/** @type {any} */ (b), /** @type {any} */ (v), path); }
-    else if (Array.isArray(b)) { if (!Array.isArray(v) || v.length !== b.length) throw new Error(`${path}: expected an array of ${b.length} colours`); v.forEach((x, i) => assertHex(x, `${path}[${i}]`)); out[k] = [...v]; }
-    else if (typeof b === 'number') { if (typeof v !== 'number' || !(v >= 0 && v <= 1)) throw new Error(`${path}: expected a number from 0 to 1, got ${JSON.stringify(v)}`); out[k] = v; }
+    if (isObj(b)) { check(isObj(v), `${path}: expected a group of colour tokens`); out[k] = mergePalette(/** @type {any} */ (b), /** @type {any} */ (v), path); }
+    else if (Array.isArray(b)) { check(Array.isArray(v) && v.length === b.length, `${path}: expected an array of ${b.length} colours`); v.forEach((x, i) => assertHex(x, `${path}[${i}]`)); out[k] = [...v]; }
+    else if (typeof b === 'number') { check(typeof v === 'number' && v >= 0 && v <= 1, `${path}: expected a number from 0 to 1, got ${JSON.stringify(v)}`); out[k] = v; }
     else out[k] = assertHex(v, path);
   }
   return out;
@@ -52,33 +47,31 @@ export function mergePalette(base, over, where) {
 
 /** Resolves built-in themes of `tokens` in listed order, validating ids, modes, names, and overrides. @param {any} tokens @returns {{ id: string, name: string, mode: 'dark' | 'light', description: string, color: Record<string, unknown>, over: Record<string, unknown> }[]} */
 export function builtinThemes(tokens) {
-  if (!isObj(tokens.themes)) throw new Error('themes: expected an object of themes');
+  check(isObj(tokens.themes), 'themes: expected an object of themes');
   /** @type {{ id: string, name: string, mode: 'dark' | 'light', description: string, color: Record<string, unknown>, over: Record<string, unknown> }[]} */ const out = [];
   /** @type {Set<string>} */ const seen = new Set();
-  const stripMeta = (/** @type {any} */ v) => Array.isArray(v) ? [...v] : isObj(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => !isMeta(k)).map(([k, x]) => [k, stripMeta(x)])) : v;
-  for (const [id, th] of Object.entries(tokens.themes)) {
-    if (isMeta(id)) continue;
+  const stripMeta = (/** @type {any} */ v) => Array.isArray(v) ? [...v] : isObj(v) ? Object.fromEntries(entriesOf(v).map(([k, x]) => [k, stripMeta(x)])) : v;
+  for (const [id, th] of entriesOf(tokens.themes)) {
     const where = `themes.${id}`;
-    if (!THEME_ID.test(id)) throw new Error(`${where}: an id is 1-40 of a-z, 0-9 and -, starting with a letter or digit`);
-    if (id === 'system') throw new Error(`${where}: "system" is reserved (Desktop's --theme system is the mode)`);
-    if (!isObj(th)) throw new Error(`${where}: expected an object`);
+    check(THEME_ID.test(id), `${where}: an id is 1-40 of a-z, 0-9 and -, starting with a letter or digit`);
+    check(id !== 'system', `${where}: "system" is reserved (Desktop's --theme system is the mode)`);
+    check(isObj(th), `${where}: expected an object`);
     const t = /** @type {Record<string, unknown>} */ (th);
-    for (const k of Object.keys(t)) if (!isMeta(k) && !['name', 'mode', 'description', 'color'].includes(k)) throw new Error(`${where}.${k}: unknown key`);
+    for (const [k] of entriesOf(t)) check(['name', 'mode', 'description', 'color'].includes(k), `${where}.${k}: unknown key`);
     const mode = t.mode;
-    if (mode !== 'dark' && mode !== 'light') throw new Error(`${where}.mode: expected "dark" or "light", got ${JSON.stringify(mode)}`);
-    if (typeof t.name !== 'string' || !t.name.trim()) throw new Error(`${where}.name: expected a name`);
-    if (t.description !== undefined && typeof t.description !== 'string') throw new Error(`${where}.description: expected a string`);
+    check(mode === 'dark' || mode === 'light', `${where}.mode: expected "dark" or "light", got ${JSON.stringify(mode)}`);
+    check(typeof t.name === 'string' && t.name.trim(), `${where}.name: expected a name`);
+    check(t.description === undefined || typeof t.description === 'string', `${where}.description: expected a string`);
     const over = t.color ?? {};
-    if (!isObj(over)) throw new Error(`${where}.color: expected an object`);
-    const first = !seen.has(mode);
-    seen.add(mode);
-    if (first && id !== mode) throw new Error(`${where}: the first ${mode} theme must be "${mode}", the mode's default`);
-    if (first && leaves(/** @type {any} */ (over)).length) throw new Error(`${where}.color: the default ${mode} theme has no overrides`);
-    const base = tokens.color?.[mode];
-    if (!isObj(base)) throw new Error(`color.${mode}: missing`);
-    out.push({ id, name: t.name.trim(), mode, description: typeof t.description === 'string' ? t.description : '', color: mergePalette(base, /** @type {any} */ (over), `${where}.color`), over: stripMeta(over) });
+    check(isObj(over), `${where}.color: expected an object`);
+    const first = !seen.has(/** @type {string} */ (mode)); seen.add(/** @type {string} */ (mode));
+    check(!first || id === mode, `${where}: the first ${mode} theme must be "${mode}", the mode's default`);
+    check(!first || !leaves(/** @type {any} */ (over)).length, `${where}.color: the default ${mode} theme has no overrides`);
+    const base = tokens.color?.[/** @type {string} */ (mode)];
+    check(isObj(base), `color.${mode}: missing`);
+    out.push({ id, name: /** @type {string} */ (t.name).trim(), mode: /** @type {'dark' | 'light'} */ (mode), description: typeof t.description === 'string' ? t.description : '', color: mergePalette(base, /** @type {any} */ (over), `${where}.color`), over: stripMeta(over) });
   }
-  for (const m of MODES) if (!seen.has(m)) throw new Error(`themes: no ${m} theme`);
+  for (const m of MODES) check(seen.has(m), `themes: no ${m} theme`);
   return out;
 }
 
@@ -90,12 +83,8 @@ if (isMain(import.meta.url)) {
   const shadow = (/** @type {any[]} */ ls, /** @type {string} */ w) => ls.map((l) => `${px(l.x)} ${px(l.y)} ${px(l.blur)} ${px(l.spread)} ${css(l.color, w)}`).join(', ');
   const colorVars = (/** @type {Record<string, unknown>} */ c, /** @type {string} */ w) => leaves(c).map(([p, v]) => [cssVar(p), typeof v === 'number' ? String(v) : css(v, `${w}.${p}`)]);
   const wrap = (/** @type {string[]} */ items, sep = '  ', max = 140) => {
-    /** @type {string[]} */ const lines = [];
-    let cur = '';
-    for (const it of items) {
-      if (cur && cur.length + sep.length + it.length > max) (lines.push(`  ${cur}`), (cur = it));
-      else cur = cur ? `${cur}${sep}${it}` : it;
-    }
+    /** @type {string[]} */ const lines = []; let cur = '';
+    for (const it of items) { if (cur && cur.length + sep.length + it.length > max) (lines.push(`  ${cur}`), (cur = it)); else cur = cur ? `${cur}${sep}${it}` : it; }
     if (cur) lines.push(`  ${cur}`);
     return lines.join('\n');
   };
@@ -103,24 +92,19 @@ if (isMain(import.meta.url)) {
 
   const themeVars = (/** @type {'dark' | 'light'} */ name) => {
     const out = colorVars(t.color[name], `color.${name}`), area = t.color[name].chart?.area_opacity;
-    if (typeof area !== 'number' || !(area > 0)) throw new Error(`color.${name}.chart.area_opacity: expected a number above 0`);
-    out.push(['--chart-area-opacity-default', String(area)]);
-    for (const [k, ls] of Object.entries(t.shadow[name])) if (!isMeta(k)) out.push([`--shadow-${k}`, shadow(ls, `shadow.${name}.${k}`)]);
+    check(typeof area === 'number' && area > 0, `color.${name}.chart.area_opacity: expected a number above 0`);
+    out.push(['--chart-area-opacity-default', String(area)], ...entriesOf(t.shadow[name]).map(([k, ls]) => [`--shadow-${k}`, shadow(ls, `shadow.${name}.${k}`)]));
     return out;
   };
 
   const staticVars = () => {
     const fam = (/** @type {{ family: string, fallback: string[] }} */ f) => [`"${f.family}"`, ...f.fallback.map((x) => (/\s/.test(x) ? `"${x}"` : x))].join(', ');
     const out = [['--font-sans', fam(t.font.sans)], ['--font-mono', fam(t.font.mono)]];
-    const push = (/** @type {Record<string, any>} */ o, /** @type {(k: string, v: any) => string[]} */ fn) => { for (const [k, v] of Object.entries(o)) if (!isMeta(k)) out.push(fn(k, v)); };
+    const push = (/** @type {Record<string, any>} */ o, /** @type {(k: string, v: any) => string[]} */ fn) => { for (const [k, v] of entriesOf(o)) out.push(fn(k, v)); };
     push(t.font.weight, (k, v) => [`--weight-${k}`, String(v)]);
-    for (const [k, s] of Object.entries(t.type)) if (!isMeta(k)) out.push([`--type-${k}-size`, px(s.size)], [`--type-${k}-line`, px(s.line)], [`--type-${k}-tracking`, s.tracking === 0 ? '0' : `${s.tracking}em`], [`--type-${k}-weight`, String(s.weight)]);
-    push(t.space, (k, v) => [`--space-${kebab(k)}`, px(v)]);
-    push(t.radius, (k, v) => [`--radius-${k}`, px(v)]);
-    for (const [k, v] of Object.entries(t.size)) if (!isMeta(k)) {
-      if (typeof v === 'object') push(v, (k2, v2) => [`--${kebab(k)}-${k2}`, px(v2)]);
-      else out.push([`--size-${kebab(k)}`, px(v)]);
-    }
+    for (const [k, s] of entriesOf(t.type)) out.push([`--type-${k}-size`, px(s.size)], [`--type-${k}-line`, px(s.line)], [`--type-${k}-tracking`, s.tracking === 0 ? '0' : `${s.tracking}em`], [`--type-${k}-weight`, String(s.weight)]);
+    push(t.space, (k, v) => [`--space-${kebab(k)}`, px(v)]); push(t.radius, (k, v) => [`--radius-${k}`, px(v)]);
+    for (const [k, v] of entriesOf(t.size)) { if (typeof v === 'object') push(v, (k2, v2) => [`--${kebab(k)}-${k2}`, px(v2)]); else out.push([`--size-${kebab(k)}`, px(v)]); }
     push(t.motion.duration, (k, v) => [`--dur-${k}`, `${v}ms`]);
     push(t.motion.easing, (k, v) => [`--ease-${k}`, `cubic-bezier(${v.join(', ')})`]);
     push(t.z, (k, v) => [`--z-${k}`, String(v)]);
@@ -133,8 +117,8 @@ if (isMain(import.meta.url)) {
     const rel = relative(outDir, designDir).replace(/\\/g, '/');
     return [t.font.sans, t.font.mono].flatMap((f) => f.weights.map((/** @type {number} */ w) => {
       const file = f.files[String(w)];
-      if (!file) throw new Error(`font ${f.family}: no file for weight ${w}`);
-      if (!existsSync(resolve(designDir, `${file}.woff2`))) throw new Error(`missing ${file}.woff2`);
+      check(file, `font ${f.family}: no file for weight ${w}`);
+      check(existsSync(resolve(designDir, `${file}.woff2`)), `missing ${file}.woff2`);
       return `@font-face { font-family: "${f.family}"; font-style: normal; font-weight: ${w}; font-display: swap; src: url("${rel}/${file}.woff2") format("woff2"); }\n`;
     })).join('');
   };
@@ -148,34 +132,22 @@ if (isMain(import.meta.url)) {
     `@media (prefers-reduced-motion: reduce) { :root { ${Object.keys(t.motion.duration).map((k) => `--dur-${k}: 0ms;`).join(' ')} } }\n`,
   ].join('\n');
 
-  const paletteType = (/** @type {Record<string, unknown>} */ c) =>
-    Object.entries(c).filter(([k]) => !isMeta(k)).map(([k, v]) =>
-      Array.isArray(v) ? `readonly ${k}: readonly string[];`
-        : isObj(v) ? `readonly ${k}: { ${paletteType(/** @type {Record<string, unknown>} */ (v))} };`
-          : `readonly ${k}: ${typeof v === 'number' ? 'number' : 'string'};`).join(' ');
+  const typeField = (/** @type {string} */ k, /** @type {unknown} */ v) =>
+    `readonly ${k}: ${Array.isArray(v) ? 'readonly string[]' : isObj(v) ? `{ ${entriesOf(/** @type {any} */ (v)).map(([k2, v2]) => typeField(k2, v2)).join(' ')} }` : typeof v === 'number' ? 'number' : 'string'};`;
 
   const buildTs = () => {
-    const bp = t.breakpoint, tiers = Object.entries(bp).filter(([k]) => !isMeta(k));
-    if (tiers.map(([k]) => k).join() !== 'tablet,laptop,desktop' || !tiers.every(([, v], i) => i === 0 || v > tiers[i - 1][1]))
-      throw new Error('breakpoint: expected ascending tablet, laptop, desktop');
+    const bp = t.breakpoint, tiers = entriesOf(bp);
+    check(tiers.map(([k]) => k).join() === 'tablet,laptop,desktop' && tiers.every(([, v], i) => i === 0 || v > tiers[i - 1][1]), 'breakpoint: expected ascending tablet, laptop, desktop');
     const data = {
       classPalette: t.classes.palette.map((/** @type {string} */ c) => hex(c, 'palette')), classChipText: hex(t.classes.chip_text, 'chip_text'),
       classHalo: hex(t.classes.halo, 'halo'), classFillOpacity: t.classes.fill_opacity,
       duration: t.motion.duration, easing: t.motion.easing,
-      size: Object.fromEntries(Object.entries(t.size).filter(([k]) => !isMeta(k))), breakpoint: Object.fromEntries(tiers),
-      media: {
-        phone: `(max-width: ${bp.tablet - 1}px)`, tabletUp: `(min-width: ${bp.tablet}px)`,
-        upToLaptop: `(max-width: ${bp.laptop - 1}px)`, laptopUp: `(min-width: ${bp.laptop}px)`,
-        upToDesktop: `(max-width: ${bp.desktop - 1}px)`, desktop: `(min-width: ${bp.desktop}px)`,
-      },
+      size: Object.fromEntries(entriesOf(t.size)), breakpoint: Object.fromEntries(tiers),
+      media: { phone: `(max-width: ${bp.tablet - 1}px)`, tabletUp: `(min-width: ${bp.tablet}px)`, upToLaptop: `(max-width: ${bp.laptop - 1}px)`, laptopUp: `(min-width: ${bp.laptop}px)`, upToDesktop: `(max-width: ${bp.desktop - 1}px)`, desktop: `(min-width: ${bp.desktop}px)` },
     };
     const body = Object.entries(data).map(([k, v]) => `export const ${k} = ${JSON.stringify(v)} as const;`).join('\n');
-    const pFields = Object.entries(t.color.dark).filter(([k]) => !isMeta(k)).map(([k, v]) =>
-      `  ${Array.isArray(v) ? `readonly ${k}: readonly string[];` : isObj(v) ? `readonly ${k}: { ${paletteType(/** @type {Record<string, unknown>} */ (v))} };` : `readonly ${k}: ${typeof v === 'number' ? 'number' : 'string'};`}`).join('\n');
-    const entries = themes.map((th) => {
-      const col = th.id === th.mode ? `BASE.${th.mode}` : `ov(BASE.${th.mode}, ${JSON.stringify(th.over)})`;
-      return `  ${JSON.stringify(th.id)}: { id: ${JSON.stringify(th.id)}, name: ${JSON.stringify(th.name)}, mode: ${JSON.stringify(th.mode)}, description: ${JSON.stringify(th.description)}, color: ${col} },`;
-    }).join('\n');
+    const pFields = entriesOf(t.color.dark).map(([k, v]) => `  ${typeField(k, v)}`).join('\n');
+    const entries = themes.map((th) => `  ${JSON.stringify(th.id)}: { id: ${JSON.stringify(th.id)}, name: ${JSON.stringify(th.name)}, mode: ${JSON.stringify(th.mode)}, description: ${JSON.stringify(th.description)}, color: ${th.id === th.mode ? `BASE.${th.mode}` : `ov(BASE.${th.mode}, ${JSON.stringify(th.over)})`} },`).join('\n');
     const vars = wrap(leaves(t.color.dark).map(([p]) => `[${JSON.stringify(p)}, ${JSON.stringify(cssVar(p))}],`), ' ');
     return `// Generated by web/scripts/tokens.mjs from design/tokens.json. Do not edit by hand.\n\n${body}\n
 /** Colour for detection class \`i\` (wraps around the 16-colour palette). */
@@ -210,7 +182,7 @@ export const colorVars: readonly (readonly [string, string])[] = [\n${vars}\n];\
     /** @type {string[]} */ const number = [];
     /** @returns {Record<string, unknown>} */
     const shape = (/** @type {Record<string, unknown>} */ c, /** @type {string} */ pre) =>
-      Object.fromEntries(Object.entries(c).filter(([k]) => !isMeta(k)).map(([k, v]) => {
+      Object.fromEntries(entriesOf(c).map(([k, v]) => {
         const path = pre ? `${pre}.${k}` : k;
         if (Array.isArray(v)) return [k, v.map((_, i) => cssVar(`${path}.${i}`))];
         if (isObj(v)) return [k, shape(/** @type {Record<string, unknown>} */ (v), path)];
@@ -219,9 +191,8 @@ export const colorVars: readonly (readonly [string, string])[] = [\n${vars}\n];\
       }));
     const ids = (/** @type {string} */ mode) => themes.filter((th) => th.mode === mode).map((th) => th.id);
     const data = { dark: ids('dark'), light: ids('light'), id: THEME_ID.source, color: shape(t.color.dark, ''), number };
-    const html = readFileSync(resolve(root, 'index.html'), 'utf8');
-    const line = /(<script id="first-paint">[\s\S]*?\n[ \t]*const T = )[^\n]*;\n/;
-    if (!line.test(html)) throw new Error('index.html: the first-paint script has no `const T = ...;` line');
+    const html = readFileSync(resolve(root, 'index.html'), 'utf8'), line = /(<script id="first-paint">[\s\S]*?\n[ \t]*const T = )[^\n]*;\n/;
+    check(line.test(html), 'index.html: the first-paint script has no `const T = ...;` line');
     return html.replace(line, (_, head) => `${head}${JSON.stringify(data)};\n`);
   };
 
@@ -230,8 +201,5 @@ export const colorVars: readonly (readonly [string, string])[] = [\n${vars}\n];\
     const stale = files.filter(([p, s]) => !existsSync(p) || readFileSync(p, 'utf8') !== s);
     if (stale.length) (console.error(`stale generated tokens: ${stale.map(([p]) => relative(root, p)).join(', ')}; run npm run tokens`), process.exit(1));
     console.log('tokens up to date');
-  } else {
-    for (const [p, s] of files) writeFileSync(p, s);
-    console.log(`wrote ${files.map(([p]) => relative(root, p)).join(', ')}`);
-  }
+  } else { for (const [p, s] of files) writeFileSync(p, s); console.log(`wrote ${files.map(([p]) => relative(root, p)).join(', ')}`); }
 }

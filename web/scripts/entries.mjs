@@ -1,11 +1,13 @@
 // Shared helpers for web/scripts/: builds, Vite/FOLO servers, Playwright launch/contexts, CLI args, page watchers, stats.
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Returns the `web/` root folder from a `web/scripts/*.mjs` module's `import.meta.url`. */
 export const rootFrom = (/** @type {string} */ metaUrl) => resolve(dirname(fileURLToPath(metaUrl)), '..');
+export const timeStamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+export const defaultOut = (/** @type {string} */ root, /** @type {string} */ sub) => resolve(existsSync('D:/') ? `D:/folo-build/ui-fast-runtime/${sub}` : resolve(root, 'shots', sub));
 const stripWinPrefix = (/** @type {string} */ p) => p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
 function canonicalPath(/** @type {string} */ p) {
   const s = stripWinPrefix(p);
@@ -19,8 +21,7 @@ export const isMain = (/** @type {string} */ metaUrl, /** @type {string | undefi
 
 /** Builds the app into `outDir` (no source maps). @param {string} root @param {string} outDir @returns {Promise<{ input: Record<string, string> }>} */
 export async function buildApps(root, outDir) {
-  const { build } = await import('vite');
-  const input = { index: resolve(root, 'index.html') };
+  const { build } = await import('vite'), input = { index: resolve(root, 'index.html') };
   const plugin = { name: 'folo-script-entries', enforce: /** @type {const} */ ('post'), config(/** @type {any} */ c) { ((c.build ??= {}).rollupOptions ??= {}).input = input; } };
   await build({ root, logLevel: 'silent', plugins: [plugin], build: { outDir, emptyOutDir: true, sourcemap: false, reportCompressedSize: false } });
   return { input };
@@ -48,10 +49,7 @@ export function onlyFilter(/** @type {string[]} */ args) {
 export async function launchBrowser({ args = [], fallback = true, logFallback = false, respectEnv = true } = {}) {
   const { chromium } = await import('playwright-core'), want = respectEnv ? process.env.FOLO_SHOOT_BROWSER : undefined;
   if (!fallback) return chromium.launch({ channel: 'chrome', headless: true, args });
-  if (want !== 'chromium') {
-    try { return await chromium.launch({ channel: 'chrome', headless: true, args }); }
-    catch (e) { if (want === 'chrome') throw e; }
-  }
+  if (want !== 'chromium') { try { return await chromium.launch({ channel: 'chrome', headless: true, args }); } catch (e) { if (want === 'chrome') throw e; } }
   try {
     const b = await chromium.launch({ headless: true, args });
     if (logFallback) console.log(`Using Playwright's Chromium ${b.version()} (no Chrome, or FOLO_SHOOT_BROWSER=chromium).`);
@@ -79,41 +77,30 @@ export function spawnFolo(binary, foloArgs, { stderr = 'inherit', timeoutMs = 60
   const child = spawn(binary, foloArgs, { stdio: ['ignore', 'pipe', stderr] });
   let listening = false, stopping = false, settled = false;
   const alive = () => child.exitCode === null && child.signalCode === null && child.pid !== undefined;
-  const stopChild = () => { stopping = true; if (alive()) try { child.kill(); } catch {} };
+  const kill = () => { stopping = true; if (alive()) try { child.kill(); } catch {} };
   const close = () => new Promise((done) => {
     if (!alive()) return done(undefined);
-    stopping = true;
-    let finished = false;
-    const finish = () => { if (finished) return; finished = true; clearTimeout(t); child.off('exit', finish); done(undefined); };
-    const t = setTimeout(finish, 5000);
-    t.unref?.();
-    child.once('exit', finish);
+    stopping = true; let finished = false;
+    const finish = () => { if (!finished) ((finished = true), clearTimeout(t), child.off('exit', finish), done(undefined)); };
+    const t = setTimeout(finish, 5000); t.unref?.(); child.once('exit', finish);
     try { child.kill(); } catch { finish(); }
   });
   return new Promise((ok, fail) => {
     let out = '';
-    const timer = timeoutMs ? setTimeout(() => { if (!settled) (settled = true, stopChild(), fail(new Error(`${binary} serve did not say it listens within ${timeoutMs / 1000} s`))); }, timeoutMs) : null;
+    const timer = timeoutMs ? setTimeout(() => { if (!settled) ((settled = true), kill(), fail(new Error(`${binary} serve did not say it listens within ${timeoutMs / 1000} s`))); }, timeoutMs) : null;
     const clear = () => { if (timer) clearTimeout(timer); };
-    child.on('error', (e) => { clear(); if (!settled) (settled = true, stopChild(), fail(new Error(`${binary}: ${e.message}`))); });
-    child.on('exit', (code, signal) => {
-      clear();
-      if (!settled) (settled = true, fail(new Error(`${binary} serve exited (${code ?? signal}) before listening`)));
-      else if (listening && !stopping) onExit?.(`${code ?? signal}`);
-    });
+    child.on('error', (e) => { clear(); if (!settled) ((settled = true), kill(), fail(new Error(`${binary}: ${e.message}`))); });
+    child.on('exit', (code, signal) => { clear(); if (!settled) ((settled = true), fail(new Error(`${binary} serve exited (${code ?? signal}) before listening`))); else if (listening && !stopping) onExit?.(`${code ?? signal}`); });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       if (settled) return;
       out += chunk;
       for (let nl; (nl = out.indexOf('\n')) !== -1; ) {
-        const line = out.slice(0, nl).trim();
-        out = out.slice(nl + 1);
+        const line = out.slice(0, nl).trim(); out = out.slice(nl + 1);
         if (!line) continue;
         try {
           const rec = JSON.parse(line);
-          if (rec && typeof rec === 'object' && rec.event === 'listening' && typeof rec.url === 'string') {
-            listening = settled = true; clear();
-            return ok({ listening: rec, base: rec.url.replace(/\/$/, ''), close });
-          }
+          if (rec?.event === 'listening' && typeof rec.url === 'string') return ((listening = settled = true), clear(), ok({ listening: rec, base: rec.url.replace(/\/$/, ''), close }));
         } catch {}
       }
     });
@@ -127,6 +114,21 @@ export function watchPage(page, problems, { base, prefix = '', apiOnly = true, i
   page.on('console', (m) => { if (m.type() === 'error' && !(ignore404Console && m.text().includes('404 (Not Found)'))) tag(`console: ${m.text()}`); });
   if (watchFailed) page.on('requestfailed', (r) => { const why = r.failure()?.errorText ?? ''; if (!why.includes('ERR_ABORTED')) tag(`failed: ${r.method()} ${r.url().replace(base, '')} (${why})`); });
   page.on('response', (r) => { if (r.status() >= 400 && (!apiOnly || r.url().includes('/api/')) && !(ignoreWeights404 && /\/weights$/.test(r.url()))) tag(`${r.status()} ${r.request().method()} ${r.url().replace(base, '')}`); });
+}
+
+/** Fetches JSON from `url`, throwing on non-OK status. @param {string} url @param {RequestInit} [init] */
+export async function fetchJson(url, init) {
+  const r = await fetch(url, init);
+  if (!r.ok) throw new Error(`${init?.method ?? 'GET'} ${url}: ${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+/** Reports collected smoke problems or `okMsg`, setting exit code on failure. @param {string[]} problems @param {string} okMsg @param {{ exit?: boolean, dedupe?: boolean }} [opts] */
+export function reportProblems(problems, okMsg, { exit = false, dedupe = false } = {}) {
+  const list = dedupe ? [...new Set(problems)] : problems;
+  if (!list.length) return void console.log(okMsg);
+  console.log(`${list.length} problem(s):\n  ${list.join('\n  ')}`);
+  if (exit) process.exit(1); else process.exitCode = 1;
 }
 
 /** Median of a numeric sample (NaN when empty). */

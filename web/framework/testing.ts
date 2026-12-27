@@ -2,12 +2,7 @@
 import { createRoot, effect, flush, render as mountRoot, tick } from 'fw';
 import { afterEach, expect, vi } from 'vitest';
 
-export interface Rendered {
-  /** The element the component rendered into (appended to `document.body`). */
-  container: HTMLElement;
-  /** Disposes everything the component created and removes `container`. */
-  unmount(): void;
-}
+export interface Rendered { container: HTMLElement; unmount(): void }
 export { flush, tick };
 
 /** Renders `code()` into a fresh `<div>` in `document.body` (or into `target`); render effects have run. */
@@ -18,17 +13,15 @@ export function render(code: () => JSX.Element, target?: HTMLElement): Rendered 
 }
 
 /** Renders an HTML string's first child node (port of `createRawSnippet`). */
-export function fromHTML(html: string): Node {
-  const t = document.createElement('template');
-  t.innerHTML = html.trim();
-  return t.content.firstChild!;
+export function fromHTML(htmlStr: string): Node {
+  const t = document.createElement('template'); t.innerHTML = htmlStr.trim(); return t.content.firstChild!;
 }
 
 export const html = (el: Element): string => el.innerHTML.replace(/<!---->/g, '');
 export const attrs = (el: Element, keys: string[]): Record<string, string | null> => Object.fromEntries(keys.map((k) => [k, el.getAttribute(k)]));
 export const expectSameNodes = (actual: readonly Node[], expected: readonly Node[]): void => {
   expect(actual).toHaveLength(expected.length);
-  for (let i = 0; i < expected.length; i++) expect(actual[i]).toBe(expected[i]);
+  expected.forEach((n, i) => expect(actual[i]).toBe(n));
 };
 
 export function deferred<T>() {
@@ -81,26 +74,21 @@ export function createTestScope(opts: ScopeOptions = {}) {
     let firstErr: unknown, hasErr = false;
     const run = (fn: () => void) => { try { fn(); } catch (e) { if (!hasErr) { hasErr = true; firstErr = e; } } };
     while (cleanups.length) run(cleanups.pop()!);
-    if (opts.restoreMocks) { run(() => vi.restoreAllMocks()); run(() => vi.unstubAllGlobals()); run(() => vi.useRealTimers()); }
+    if (opts.restoreMocks) [vi.restoreAllMocks, vi.unstubAllGlobals, vi.useRealTimers].forEach(run);
     while (stateCleanups.length) run(stateCleanups.pop()!);
     if (opts.afterMocks) run(opts.afterMocks);
     if (hasErr) throw firstErr;
   };
   if (opts.autoAfterEach) afterEach(reset);
 
-  const defer = (fn: () => void): (() => void) => {
-    let done = false;
-    const run = () => { if (!done) { done = true; fn(); } };
-    cleanups.push(run);
-    return run;
-  };
+  const defer = (fn: () => void): (() => void) => { let done = false; const run = () => { if (!done) { done = true; fn(); } }; cleanups.push(run); return run; };
   const deferState = (fn: () => void) => { stateCleanups.push(fn); };
   const subcase = <T,>(fn: () => T): T => {
-    let result!: T, bodyErr: unknown, hasBodyErr = false, teardownErr: unknown, hasTeardownErr = false;
-    try { result = fn(); } catch (e) { hasBodyErr = true; bodyErr = e; }
-    try { reset(); } catch (e) { hasTeardownErr = true; teardownErr = e; }
-    if (hasBodyErr) throw hasTeardownErr ? new AggregateError([bodyErr, teardownErr], 'subcase body and teardown both threw') : bodyErr;
-    if (hasTeardownErr) throw teardownErr;
+    let result!: T, bodyErr: unknown, hasBody = false, tdErr: unknown, hasTd = false;
+    try { result = fn(); } catch (e) { hasBody = true; bodyErr = e; }
+    try { reset(); } catch (e) { hasTd = true; tdErr = e; }
+    if (hasBody) throw hasTd ? new AggregateError([bodyErr, tdErr], 'subcase body and teardown both threw') : bodyErr;
+    if (hasTd) throw tdErr;
     return result;
   };
   const stubProp = <T extends object>(obj: T, key: PropertyKey, desc: PropertyDescriptor) => {
@@ -109,13 +97,11 @@ export function createTestScope(opts: ScopeOptions = {}) {
     defer(() => (prev ? Object.defineProperty(obj, key, prev) : Reflect.deleteProperty(obj, key)));
   };
   const hostEl = <K extends keyof HTMLElementTagNameMap>(tag: K, parent: Node = document.body): HTMLElementTagNameMap[K] => {
-    const el = parent.appendChild(document.createElement(tag));
-    return (defer(() => el.remove()), el);
+    const el = parent.appendChild(document.createElement(tag)); return (defer(() => el.remove()), el);
   };
   const bodyDiv = (text?: string): HTMLDivElement => { const el = hostEl('div'); if (text !== undefined) el.append(text); return el; };
   const mount = (code: () => JSX.Element, target?: HTMLElement): { target: HTMLElement; container: HTMLElement; view: Rendered; unmount(): void } => {
-    const host = target ?? document.body.appendChild(document.createElement('div'));
-    const removeHost = target === undefined ? defer(() => host.remove()) : undefined;
+    const host = target ?? document.body.appendChild(document.createElement('div')), removeHost = target === undefined ? defer(() => host.remove()) : undefined;
     const view = render(code, host), dispose = defer(view.unmount);
     if (opts.autoFlush) flush();
     return { target: host, container: view.container, view, unmount() { try { dispose(); } finally { removeHost?.(); } } };
@@ -126,29 +112,24 @@ export function createTestScope(opts: ScopeOptions = {}) {
     Object.defineProperty(seen, 'dispose', { value: root(() => effect(() => void seen.push(fn()))) });
     return (flush(), seen);
   };
-  const spyOn = ((obj: object, key: PropertyKey) => {
-    const spy = (vi.spyOn as (o: object, k: PropertyKey) => { mockRestore(): void })(obj, key);
-    return (defer(() => spy.mockRestore()), spy);
-  }) as typeof vi.spyOn;
+  const spyOn = ((obj: object, key: PropertyKey) => { const spy = (vi.spyOn as (o: object, k: PropertyKey) => { mockRestore(): void })(obj, key); return (defer(() => spy.mockRestore()), spy); }) as typeof vi.spyOn;
   const stubMatchMedia = (match: boolean | ((query: string) => boolean) = false) => {
     let flag = typeof match === 'boolean' ? match : false;
     const listeners = new Set<(e: Event) => void>();
     const notify = (doFlush = typeof match === 'function') => { for (const fn of [...listeners]) fn(new Event('change')); if (doFlush) flush(); };
-    stubProp(window, 'matchMedia', {
-      value: (media: string) => ({ media, get matches() { return typeof match === 'function' ? match(media) : flag; }, addEventListener: (_: string, fn: (e: Event) => void) => listeners.add(fn), removeEventListener: (_: string, fn: (e: Event) => void) => listeners.delete(fn) }) as unknown as MediaQueryList,
-      writable: true,
-    });
+    stubProp(window, 'matchMedia', { writable: true, value: (media: string) => ({ media, get matches() { return typeof match === 'function' ? match(media) : flag; }, addEventListener: (_: string, fn: (e: Event) => void) => listeners.add(fn), removeEventListener: (_: string, fn: (e: Event) => void) => listeners.delete(fn) }) as unknown as MediaQueryList });
     return { listeners, set(next: boolean, fire = false) { flag = next; if (fire) notify(false); }, notify };
   };
   const stubResizeObserver = () => {
     const callbacks: ResizeObserverCallback[] = [], disconnect = vi.fn();
-    stubProp(globalThis, 'ResizeObserver', { value: class { constructor(cb: ResizeObserverCallback) { callbacks.push(cb); } observe() {} unobserve() {} disconnect = disconnect; }, writable: true });
+    stubProp(globalThis, 'ResizeObserver', { writable: true, value: class { constructor(cb: ResizeObserverCallback) { callbacks.push(cb); } observe() {} unobserve() {} disconnect = disconnect; } });
     return { callbacks, disconnect, trigger: (i = 0) => callbacks[i]?.([], {} as ResizeObserver) };
   };
   const stubDialog = (d: { dispatchClose?: boolean; scrollIntoView?: boolean } = {}) => {
-    if (!HTMLDialogElement.prototype.showModal) stubProp(HTMLDialogElement.prototype, 'showModal', { value(this: HTMLDialogElement) { this.open = true; }, writable: true });
-    if (!HTMLDialogElement.prototype.close) stubProp(HTMLDialogElement.prototype, 'close', { value(this: HTMLDialogElement) { this.open = false; if (d.dispatchClose) this.dispatchEvent(new Event('close')); }, writable: true });
-    if (d.scrollIntoView && !Element.prototype.scrollIntoView) stubProp(Element.prototype, 'scrollIntoView', { value() {}, writable: true });
+    const proto = HTMLDialogElement.prototype;
+    if (!proto.showModal) stubProp(proto, 'showModal', { writable: true, value(this: HTMLDialogElement) { this.open = true; } });
+    if (!proto.close) stubProp(proto, 'close', { writable: true, value(this: HTMLDialogElement) { this.open = false; if (d.dispatchClose) this.dispatchEvent(new Event('close')); } });
+    if (d.scrollIntoView && !Element.prototype.scrollIntoView) stubProp(Element.prototype, 'scrollIntoView', { writable: true, value() {} });
   };
   const setViewportWidth = (width: number) => {
     const prev = window.innerWidth, set = (w: number) => (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM.setViewport({ width: w });
@@ -156,11 +137,10 @@ export function createTestScope(opts: ScopeOptions = {}) {
   };
   const stubRaf = (startNow = 1000) => {
     const queue = new Map<number, FrameRequestCallback>(); let nextId = 1, fakeNow = startNow;
-    const origRaf = globalThis.requestAnimationFrame, origCancel = globalThis.cancelAnimationFrame;
-    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow), cancel = vi.fn((id: number) => { queue.delete(id); });
-    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => { const id = nextId++; queue.set(id, cb); return id; }) as typeof requestAnimationFrame;
-    globalThis.cancelAnimationFrame = cancel as typeof cancelAnimationFrame;
-    defer(() => { nowSpy.mockRestore(); globalThis.requestAnimationFrame = origRaf; globalThis.cancelAnimationFrame = origCancel; });
+    spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    const cancel = vi.fn((id: number) => { queue.delete(id); });
+    stubProp(globalThis, 'requestAnimationFrame', { writable: true, value: (cb: FrameRequestCallback) => { const id = nextId++; queue.set(id, cb); return id; } });
+    stubProp(globalThis, 'cancelAnimationFrame', { writable: true, value: cancel });
     const runAll = () => { const batch = [...queue.values()]; queue.clear(); for (const cb of batch) cb(fakeNow); };
     return { queue, cancel, step(ms: number) { fakeNow += ms; runAll(); }, flush() { runAll(); flush(); } };
   };
@@ -174,8 +154,7 @@ export function createTestScope(opts: ScopeOptions = {}) {
   };
   const spyPropWrites = (target: object, prop: string, proto: object = target) => {
     const desc = Object.getOwnPropertyDescriptor(proto, prop)!, values: unknown[] = [];
-    Object.defineProperty(target, prop, { configurable: true, get() { return desc.get!.call(this); }, set(v: unknown) { values.push(v); desc.set!.call(this, v); } });
-    defer(() => { if (target === proto) Object.defineProperty(proto, prop, desc); else delete (target as Record<string, unknown>)[prop]; });
+    stubProp(target, prop, { get() { return desc.get!.call(this); }, set(v: unknown) { values.push(v); desc.set!.call(this, v); } });
     return values;
   };
   const mountChart = (fn: () => JSX.Element, o: { width?: number; plotSelector?: string; protoWidth?: boolean } = {}) => {

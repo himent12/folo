@@ -1,11 +1,10 @@
-// Visits Studio's core routes against a running FOLO server and reports page/console/API errors.
-//   FOLO_API=http://127.0.0.1:7979 npm run smoke
+// Visits Studio's core routes against a running FOLO server and reports page/console/API errors (`FOLO_API=... npm run smoke`).
 import { resolve } from 'node:path';
-import { launchBrowser, rootFrom, serveVite, watchPage } from './entries.mjs';
+import { fetchJson, launchBrowser, reportProblems, rootFrom, serveVite, watchPage } from './entries.mjs';
 
 const api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', shots = process.env.SMOKE_SHOTS;
 const server = await serveVite({ root: rootFrom(import.meta.url), port: 5197 });
-const [res, ds, models] = await Promise.all(['/api/runs', '/api/datasets', '/api/models'].map((p) => fetch(`${api}${p}`).then((r) => r.json())));
+const [res, ds, models] = await Promise.all(['/api/runs', '/api/datasets', '/api/models'].map((p) => fetchJson(`${api}${p}`)));
 const runIds = res.runs.map((/** @type {{ id: string }} */ r) => r.id), dsId = ds.datasets[0]?.id, modelId = models.models[0]?.id;
 const paths = [
   '/', '/datasets', ...ds.datasets.map((/** @type {{ id: string }} */ d) => `/datasets/${d.id}?tab=stats`), ...(dsId ? [`/datasets/${dsId}?tab=images`] : []),
@@ -33,5 +32,4 @@ try {
 } finally { await browser.close(); await server.close(); }
 
 console.log(`${paths.length} routes checked against ${api}`);
-if (problems.length) (console.log(`${problems.length} problem(s):\n  ${[...new Set(problems)].join('\n  ')}`), (process.exitCode = 1));
-else console.log('no problems');
+reportProblems(problems, 'no problems', { dedupe: true });

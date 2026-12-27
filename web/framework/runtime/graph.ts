@@ -96,11 +96,10 @@ export function needsToRecompute(target: Target): boolean {
 }
 
 export function subscribeLink(source: Source, node: Link): void {
-  if (source._targets !== node && node._pt === undefined) {
-    node._nt = source._targets;
-    if (source._targets !== undefined) source._targets._pt = node;
-    source._targets = node;
-  }
+  if (source._targets === node || node._pt !== undefined) return;
+  node._nt = source._targets;
+  if (source._targets !== undefined) source._targets._pt = node;
+  source._targets = node;
 }
 
 export function unsubscribeLink(source: Source, node: Link): void {
@@ -119,9 +118,8 @@ export function compareJobs(a: TreeNode, b: TreeNode): number {
   while (db > da) { pb = pb._parent!; db--; }
   while (pa !== pb) {
     if (pa._id !== pb._id) diff = pa._id - pb._id;
-    const ap = pa._parent, bp = pb._parent;
-    if (ap === bp) break;
-    pa = ap!; pb = bp!;
+    if (pa._parent === pb._parent) break;
+    pa = pa._parent!; pb = pb._parent!;
   }
   return diff !== 0 ? diff : a._depth - b._depth;
 }
@@ -130,13 +128,6 @@ export function compareJobs(a: TreeNode, b: TreeNode): number {
 export function sortJobs<T extends TreeNode>(q: T[]): void {
   const len = q.length;
   if (len <= 1) return;
-  if (len === 2) {
-    const a = q[0]!, b = q[1]!;
-    if ((a._parent === b._parent ? a._id - b._id : compareJobs(a, b)) > 0) { q[0] = b; q[1] = a; }
-    return;
-  }
-  for (let i = 1; i < len; i++) {
-    const prev = q[i - 1]!, cur = q[i]!;
-    if ((prev._parent === cur._parent ? prev._id - cur._id : compareJobs(prev, cur)) > 0) { q.sort(compareJobs); return; }
-  }
+  if (len === 2) { if (compareJobs(q[0]!, q[1]!) > 0) [q[0], q[1]] = [q[1]!, q[0]!]; return; }
+  for (let i = 1; i < len; i++) if (compareJobs(q[i - 1]!, q[i]!) > 0) { q.sort(compareJobs); return; }
 }

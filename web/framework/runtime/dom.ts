@@ -10,8 +10,7 @@ export function template(html: string, svg?: 1): () => Node {
     if (node === undefined) {
       const t = document.createElement('template');
       t.innerHTML = svg ? `<svg>${html}</svg>` : html;
-      const first = t.content.firstChild!;
-      node = svg ? first.firstChild! : first;
+      node = svg ? t.content.firstChild!.firstChild! : t.content.firstChild!;
     }
     return node.cloneNode(true);
   };
@@ -23,23 +22,21 @@ export type PortalMarker = Node & { $$owned?: Set<Node>; $$dead?: boolean };
 
 let leaving = 0;
 const activeLeaves = new Set<Leaving>();
-const ownedOf = (marker: Node | null | undefined): Set<Node> | undefined => (marker != null ? (marker as PortalMarker).$$owned : undefined);
-const anchorRef = (parent: Node, marker: Node | null | undefined) => (marker != null && marker.parentNode === parent ? marker : null);
+const isDead = (m: Node | null | undefined) => !!(m != null && (m as PortalMarker).$$dead);
+const isDomNode = (x: unknown): x is Node => x !== null && typeof x === 'object' && (x as Node).nodeType !== undefined;
+const ownedOf = (m: Node | null | undefined): Set<Node> | undefined => (m != null ? (m as PortalMarker).$$owned : undefined);
+const anchorRef = (parent: Node, m: Node | null | undefined) => (m != null && m.parentNode === parent ? m : null);
 const insertOwned = (parent: Node, n: Node, ref: Node | null, owned?: Set<Node>) => { parent.insertBefore(n, ref); owned?.add(n); };
 
 export function setLeave(node: Node, fn: LeaveFn | undefined): void {
   const n = node as Leaving;
-  if (!fn) {
-    if (n.$$leave !== undefined) { n.$$leave = undefined; activeLeaves.delete(n); leaving--; }
-    n.$$cancelLeave?.(); return;
-  }
+  if (!fn) { if (n.$$leave !== undefined) { n.$$leave = undefined; activeLeaves.delete(n); leaving--; } n.$$cancelLeave?.(); return; }
   n.$$cancelLeave?.();
   if (n.$$leave === undefined) { leaving++; activeLeaves.add(n); }
   n.$$leave = fn;
 }
 export function clearLeaves(root: Node): void {
-  if (leaving === 0) return;
-  for (const n of activeLeaves) if (n === root || root.contains(n)) setLeave(n, undefined);
+  if (leaving > 0) for (const n of activeLeaves) if (n === root || root.contains(n)) setLeave(n, undefined);
 }
 
 function removeNode(node: Node, owned?: Set<Node>): void {
@@ -59,16 +56,13 @@ type Current = unknown;
 /** Internal: renders `value` into `parent` before `marker` (`null`: end, `undefined`: sole content). */
 export function insert(parent: Node, value: unknown, marker?: Node | null, initial?: Current): void {
   if (marker !== undefined && initial === undefined) initial = [];
-  if (typeof value !== 'function' || isReader(value)) {
-    if (typeof value === 'function') renderEffect<Current>((c) => insertExpression(parent, value, c, marker), initial);
-    else insertExpression(parent, value, initial, marker);
-    return;
-  }
-  renderEffect<Current>((c) => insertExpression(parent, (value as () => unknown)(), c, marker, false, true), initial);
+  if (typeof value !== 'function') return void insertExpression(parent, value, initial, marker);
+  if (isReader(value)) renderEffect<Current>((c) => insertExpression(parent, value, c, marker), initial);
+  else renderEffect<Current>((c) => insertExpression(parent, (value as () => unknown)(), c, marker, false, true), initial);
 }
 
 function insertExpression(parent: Node, value: unknown, current: Current, marker?: Node | null, unwrap?: boolean, expression?: boolean): Current {
-  if (marker != null && (marker as PortalMarker).$$dead) return [];
+  if (isDead(marker)) return [];
   while (typeof current === 'function') current = current();
   if (value === current) return current;
   const t = typeof value, multi = marker !== undefined;
@@ -93,7 +87,7 @@ function insertExpression(parent: Node, value: unknown, current: Current, marker
   if (t === 'function') {
     if (isReader(value) && !expression) return insertExpression(parent, value(), current, marker, unwrap);
     const read = isReader(value) ? value : memo(value as () => unknown);
-    if (marker != null && (marker as PortalMarker).$$dead) return [];
+    if (isDead(marker)) return [];
     let cur: Current = current;
     renderEffect<Current>((c) => (cur = insertExpression(parent, read(), c, marker)), current);
     return () => cur;
@@ -103,13 +97,12 @@ function insertExpression(parent: Node, value: unknown, current: Current, marker
     let nonNodeAt = -1, nonNodeItem: unknown;
     for (let i = 0; i < len; i++) {
       const item = value[i];
-      if (item !== null && typeof item === 'object' && (item as Node).nodeType !== undefined) array[i] = item as Node;
-      else { nonNodeAt = i; nonNodeItem = item; break; }
+      if (isDomNode(item)) array[i] = item; else { nonNodeAt = i; nonNodeItem = item; break; }
     }
     if (nonNodeAt !== -1) {
       array.length = nonNodeAt;
       const dynamic = normalize(array, value, currentArray, unwrap, nonNodeAt, nonNodeItem);
-      if (marker != null && (marker as PortalMarker).$$dead) return [];
+      if (isDead(marker)) return [];
       if (dynamic) { let cur: Current = current; renderEffect<Current>((c) => (cur = insertExpression(parent, array, c, marker, true)), current); return () => cur; }
     }
     if (array.length === 0) { const r = cleanChildren(parent, current, marker); if (multi) return r; }
@@ -134,10 +127,9 @@ function normalize(out: Node[], value: unknown[], current: Node[] | null, unwrap
     let item = i === start && first !== UNSET ? first : value[i];
     const prev = current?.[out.length];
     if (item == null || typeof item === 'boolean') continue;
-    const t = typeof item;
-    if (t === 'object' && (item as Node).nodeType !== undefined) out.push(item as Node);
+    if (isDomNode(item)) out.push(item);
     else if (Array.isArray(item)) dynamic = normalize(out, item, current, unwrap) || dynamic;
-    else if (t === 'function') {
+    else if (typeof item === 'function') {
       if (!isReader(item)) item = memo(item as () => unknown);
       if (unwrap) {
         while (typeof item === 'function') item = isReader(item) ? item() : memo(item as () => unknown)();
@@ -153,7 +145,7 @@ function normalize(out: Node[], value: unknown[], current: Node[] | null, unwrap
 
 function appendNodes(parent: Node, array: Node[], marker: Node | null | undefined): void {
   const m = anchorRef(parent, marker), owned = ownedOf(marker);
-  for (let i = 0, len = array.length; i < len; i++) insertOwned(parent, array[i]!, m, owned);
+  for (let i = 0; i < array.length; i++) insertOwned(parent, array[i]!, m, owned);
 }
 
 function cleanChildren(parent: Node, current: Current, marker: Node | null | undefined, replacement?: Node): Current {
@@ -166,21 +158,20 @@ function cleanChildren(parent: Node, current: Current, marker: Node | null | und
   }
   const owned = ownedOf(marker), ref = anchorRef(parent, marker), node = replacement ?? document.createTextNode('');
   const cur = Array.isArray(current) ? (current as Node[]) : current instanceof Node ? [current] : [];
-  if (cur.length > 0) {
-    let inserted = false;
-    for (let i = cur.length - 1; i >= 0; i--) {
-      const el = cur[i]!;
-      if (node === el) { inserted = true; continue; }
-      const isParent = el.parentNode === parent;
-      if (!inserted && i === 0) {
-        if (isParent) {
-          if ((el as Leaving).$$leave !== undefined) { parent.insertBefore(node, el); removeNode(el, owned); }
-          else { parent.replaceChild(node, el); owned?.delete(el); }
-        } else parent.insertBefore(node, ref);
-        owned?.add(node);
-      } else if (isParent) removeNode(el, owned); else owned?.delete(el);
-    }
-  } else insertOwned(parent, node, ref, owned);
+  if (cur.length === 0) { insertOwned(parent, node, ref, owned); return [node]; }
+  let inserted = false;
+  for (let i = cur.length - 1; i >= 0; i--) {
+    const el = cur[i]!;
+    if (node === el) { inserted = true; continue; }
+    const isParent = el.parentNode === parent;
+    if (!inserted && i === 0) {
+      if (isParent) {
+        if ((el as Leaving).$$leave !== undefined) { parent.insertBefore(node, el); removeNode(el, owned); }
+        else { parent.replaceChild(node, el); owned?.delete(el); }
+      } else parent.insertBefore(node, ref);
+      owned?.add(node);
+    } else if (isParent) removeNode(el, owned); else owned?.delete(el);
+  }
   return [node];
 }
 
@@ -203,13 +194,13 @@ function move(parent: Node, node: Node, ref: Node | null, active: Focusable | nu
 
 function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null | undefined): void {
   let aStart = 0, bStart = 0, aEnd = a.length, bEnd = b.length, active: Focusable | null | undefined;
-  const tail = a[aEnd - 1]!, after = tail.parentNode === parent ? tail.nextSibling : anchorRef(parent, marker);
+  const tail = a[aEnd - 1]!, after = tail.parentNode === parent ? tail.nextSibling : anchorRef(parent, marker), owned = ownedOf(marker);
   const anchor = (idx: number): Node | null => { for (let j = idx; j < b.length; j++) if (b[j]!.parentNode === parent) return b[j]!; return after; };
   for (;;) {
     while (aStart < aEnd && bStart < bEnd && a[aStart] === b[bStart]) { aStart++; bStart++; }
     while (aEnd > aStart && bEnd > bStart && a[aEnd - 1] === b[bEnd - 1]) { aEnd--; bEnd--; }
     if (aEnd - aStart > 1 && bEnd - bStart > 1 && a[aStart] === b[bEnd - 1] && a[aEnd - 1] === b[bStart] && a[aStart]!.parentNode === parent && a[aEnd - 1]!.parentNode === parent) {
-      if (active === undefined) active = findFocused(parent);
+      active ??= findFocused(parent);
       if (aEnd - aStart === 2 && bEnd - bStart === 2) { move(parent, b[bStart]!, a[aStart]!, active); return; }
       const next = a[aEnd - 1]!.nextSibling;
       active = move(parent, b[bStart]!, a[aStart]!.nextSibling, active);
@@ -218,34 +209,23 @@ function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null
     }
     break;
   }
-  const owned = ownedOf(marker);
   if (aStart === aEnd) { const ref = anchor(bEnd); while (bStart < bEnd) insertOwned(parent, b[bStart++]!, ref, owned); return; }
   if (bStart === bEnd) { while (aStart < aEnd) removeNode(a[aStart++]!, owned); return; }
   const aLen = aEnd - aStart, n = bEnd - bStart;
-  if (aLen === 1 && n === 1) {
-    const oldNode = a[aStart]!;
-    if (oldNode.parentNode === parent && (oldNode as Leaving).$$leave === undefined) {
-      const nextNode = b[bStart]!; parent.replaceChild(nextNode, oldNode); owned?.delete(oldNode); owned?.add(nextNode); return;
-    }
+  if (aLen === 1 && n === 1 && a[aStart]!.parentNode === parent && (a[aStart] as Leaving).$$leave === undefined) {
+    parent.replaceChild(b[bStart]!, a[aStart]!); owned?.delete(a[aStart]!); owned?.add(b[bStart]!); return;
   }
   if (aLen === n && n >= 3) {
-    if (a[aEnd - 1] === b[bStart] && a[aStart]!.parentNode === parent && matchesNodes(a, aStart, b, bStart + 1, n - 1)) {
-      move(parent, b[bStart]!, a[aStart]!, active === undefined ? findFocused(parent) : active); return;
-    }
+    if (a[aEnd - 1] === b[bStart] && a[aStart]!.parentNode === parent && matchesNodes(a, aStart, b, bStart + 1, n - 1))
+      return void move(parent, b[bStart]!, a[aStart]!, active ?? findFocused(parent));
     if (a[aStart] === b[bEnd - 1]) {
       const ref = bEnd < b.length ? b[bEnd]! : after;
-      if ((ref === null || ref.parentNode === parent) && matchesNodes(a, aStart + 1, b, bStart, n - 1)) {
-        move(parent, b[bEnd - 1]!, ref, active === undefined ? findFocused(parent) : active); return;
-      }
+      if ((ref === null || ref.parentNode === parent) && matchesNodes(a, aStart + 1, b, bStart, n - 1))
+        return void move(parent, b[bEnd - 1]!, ref, active ?? findFocused(parent));
     }
   }
   const ownsParent = marker === undefined && aStart === 0 && aEnd === a.length && leaving === 0;
-  if (ownsParent) {
-    let disjoint = true;
-    for (let i = bStart; i < bEnd; i++) if (b[i]!.parentNode !== null) { disjoint = false; break; }
-    if (disjoint) for (let i = aStart; i < aEnd; i++) if (a[i]!.parentNode !== parent) { disjoint = false; break; }
-    if (disjoint) { parent.textContent = ''; appendNodes(parent, b, null); return; }
-  }
+  if (ownsParent && b.every((x) => x.parentNode === null) && a.every((x) => x.parentNode === parent)) { parent.textContent = ''; appendNodes(parent, b, null); return; }
   const index = new Map<Node, number>();
   for (let i = bStart; i < bEnd; i++) index.set(b[i]!, i);
   const sources = new Int32Array(n).fill(-1);
@@ -264,7 +244,7 @@ function reconcileArrays(parent: Node, a: Node[], b: Node[], marker: Node | null
     for (let i = n - 1; i >= 0; i--) {
       const node = b[bStart + i]!, ref = anchor(bStart + i + 1);
       if (sources[i] === -1) { insertOwned(parent, node, ref, owned); active = undefined; }
-      else if (k < 0 || seq[k] !== i) { if (active === undefined) active = findFocused(parent); active = move(parent, node, ref, active); }
+      else if (k < 0 || seq[k] !== i) active = move(parent, node, ref, active === undefined ? findFocused(parent) : active);
       else k--;
     }
   } else if (reused !== n) for (let i = n - 1; i >= 0; i--) if (sources[i] === -1) insertOwned(parent, b[bStart + i]!, anchor(bStart + i + 1), owned);
@@ -279,7 +259,7 @@ function lis(arr: Int32Array): number[] {
     while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[tails[mid]!]! < v) lo = mid + 1; else hi = mid; }
     prev[i] = lo > 0 ? tails[lo - 1]! : -1; tails[lo] = i;
   }
-  const out: number[] = new Array(tails.length);
+  const out = new Array<number>(tails.length);
   for (let i = tails.length - 1, k = tails.length > 0 ? tails[tails.length - 1]! : -1; i >= 0; i--) { out[i] = k; k = prev[k]!; }
   return out;
 }
@@ -290,10 +270,9 @@ export function render(code: () => JSX.Element, container: Element | DocumentFra
   const removeNodes = () => {
     for (let n: Node | null = start; n !== null; ) { const next: Node | null = n === end ? null : n.nextSibling; clearLeaves(n); n.parentNode?.removeChild(n); n = next; }
   };
-  let dispose!: () => void;
+  let dispose!: () => void, unmounted = false;
   try { createRoot((d) => { dispose = d; insert(container, untrack(code), end); }); }
   catch (e) { try { dispose?.(); } catch { /* keep the original render error */ } finally { undo(); removeNodes(); } throw e; }
-  let unmounted = false;
   return () => { if (unmounted) return; unmounted = true; try { dispose(); } finally { undo(); removeNodes(); } };
 }
 
@@ -302,7 +281,7 @@ interface Nodes { list: JSX.Element[]; sig: Signal<JSX.Element> | null }
 const isText = (v: unknown) => v == null || typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint' || typeof v === 'boolean';
 const unwrap = (v: unknown) => { while (isReader(v)) v = v(); return v; };
 const settle = (v: unknown): unknown => typeof v === 'function' ? memo(() => settle((v as () => unknown)())) : Array.isArray(v) ? v.map(settle) : v;
-function staticText(parts: Part[]): string | null { let s = ''; for (const p of parts) { if (typeof p !== 'string') return null; s += p; } return s; }
+const staticText = (parts: Part[]) => parts.every((p): p is string => typeof p === 'string') ? parts.join('') : null;
 
 function bind(node: Text, parts: Part[], owner: Owner | null, nodes: Nodes | null): void {
   const fixed = staticText(parts);
@@ -315,8 +294,7 @@ function bind(node: Text, parts: Part[], owner: Owner | null, nodes: Nodes | nul
       const p = parts[i]!;
       if (typeof p === 'string') { s += p; continue; }
       const mark = sourceMark();
-      let raw: unknown, kept: unknown[] | undefined;
-      if (mark !== undefined) [raw, kept] = trackPartReads(p); else raw = p();
+      const [raw, kept] = mark !== undefined ? trackPartReads(p) : [p(), undefined];
       let v = raw;
       if (isReader(raw)) { v = untrack(() => unwrap(raw)); if (isText(v)) unwrap(raw); }
       if (isText(v)) { if (v != null && typeof v !== 'boolean') s += v as string; continue; }
@@ -328,8 +306,8 @@ function bind(node: Text, parts: Part[], owner: Owner | null, nodes: Nodes | nul
         const rendered = memo(() => settle(content!.get()));
         if (nodes !== null) {
           const rest = after.length > 0 ? document.createTextNode('') : null;
-          nodes.list.splice(nodes.list.indexOf(node) + 1, 0, ...(rest !== null ? [rendered as JSX.Element, rest] : [rendered as JSX.Element]));
-          if (rest !== null) bind(rest, after, owner, nodes);
+          nodes.list.splice(nodes.list.indexOf(node) + 1, 0, ...(rest ? [rendered as JSX.Element, rest] : [rendered as JSX.Element]));
+          if (rest) bind(rest, after, owner, nodes);
           nodes.sig?.set(nodes.list.slice());
         } else {
           const rest = document.createTextNode(''), parent = node.parentNode!;
@@ -350,7 +328,5 @@ export function runNode(parts: Part[]): JSX.Element {
   const nodes: Nodes = { list: [node], sig: null };
   bind(node, parts, getOwner(), nodes);
   const sig = (nodes.sig = signal<JSX.Element>(nodes.list.length === 1 ? node : (nodes.list.slice() as JSX.Element)));
-  const read = reader(() => sig.get()) as Reader<JSX.Element> & { $$run?: 1 };
-  read.$$run = 1;
-  return read as unknown as JSX.Element;
+  return Object.assign(reader(() => sig.get()), { $$run: 1 as const }) as unknown as JSX.Element;
 }

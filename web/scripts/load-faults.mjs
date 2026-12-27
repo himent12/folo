@@ -52,11 +52,7 @@ if (isMain(import.meta.url)) {
   /** @param {import('playwright-core').Page} page @param {(s: Awaited<ReturnType<typeof state>>) => boolean} ok @param {string} [orError] */
   async function until(page, ok, orError, ms = 15_000) {
     let s = await state(page);
-    for (const end = Date.now() + ms; Date.now() < end; ) {
-      s = await state(page);
-      if (ok(s) || (orError !== undefined && s.failed && s.title === orError)) return s;
-      await page.waitForTimeout(100);
-    }
+    for (const end = Date.now() + ms; Date.now() < end; ) { if (ok((s = await state(page))) || (orError !== undefined && s.failed && s.title === orError)) return s; await page.waitForTimeout(100); }
     return s;
   }
   const showing = (/** @type {string} */ title) => (/** @type {Awaited<ReturnType<typeof state>>} */ s) => s.title === title && !s.failed && s.conn === 'Demo data';
@@ -83,38 +79,24 @@ if (isMain(import.meta.url)) {
   let made = '';
 
   /** @param {import('playwright-core').Browser} b @param {(ctx: import('playwright-core').BrowserContext, page: import('playwright-core').Page) => Promise<void>} fn */
-  async function withWatched(b, fn) {
-    const ctx = await b.newContext();
-    try { await ctx.addInitScript(watchSheets); await fn(ctx, await ctx.newPage()); } finally { await ctx.close(); }
-  }
+  async function withWatched(b, fn) { const ctx = await b.newContext(); try { await ctx.addInitScript(watchSheets); await fn(ctx, await ctx.newPage()); } finally { await ctx.close(); } }
 
   try {
     let base = given?.replace(/\/$/, '');
-    if (!base) {
-      if (!dist) made = mkdtempSync(join(tmpdir(), 'folo-load-faults-'));
-      server = await serveVite({ root, port: 5197, prod: true, outDir: dist ? resolve(dist) : made, build: !dist });
-      base = server.base;
-    }
+    if (!base) { if (!dist) made = mkdtempSync(join(tmpdir(), 'folo-load-faults-')); server = await serveVite({ root, port: 5197, prod: true, outDir: dist ? resolve(dist) : made, build: !dist }); base = server.base; }
     browser = await launchBrowser();
 
     if (!only || only.includes('tool-chunks')) {
-      // Give each route a cold cache and exclude intentional idle preloads.
-      for (const [hash, title, expected] of [
-        ['#/', 'Overview', ''], ['#/playground', 'Playground', 'video-tools'],
-        ['#/benchmarks', 'Benchmarks', 'bench-dialogs'],
-      ]) await withWatched(browser, async (ctx, page) => {
-        await ctx.addInitScript(() => Object.defineProperty(navigator, 'connection', { value: { saveData: true } }));
-        const tools = new Set();
-        page.on('request', (request) => {
-          const match = /\/assets\/(video-tools|bench-dialogs)-[^/]+\.js$/.exec(new URL(request.url()).pathname);
-          if (match) tools.add(match[1]);
+      for (const [hash, title, expected] of [['#/', 'Overview', ''], ['#/playground', 'Playground', 'video-tools'], ['#/benchmarks', 'Benchmarks', 'bench-dialogs']])
+        await withWatched(browser, async (ctx, page) => {
+          await ctx.addInitScript(() => Object.defineProperty(navigator, 'connection', { value: { saveData: true } }));
+          const tools = new Set();
+          page.on('request', (r) => { const m = /\/assets\/(video-tools|bench-dialogs)-[^/]+\.js$/.exec(new URL(r.url()).pathname); if (m) tools.add(m[1]); });
+          await page.goto(`${base}/?mock=1${hash}`);
+          if (!showing(title)(await until(page, showing(title)))) throw new Error(`Tool chunks: ${title} did not open`);
+          const got = [...tools].sort().join(',');
+          if (got !== expected) problems.push(`${title}: expected tool chunks [${expected}], got [${got}]`);
         });
-        await page.goto(`${base}/?mock=1${hash}`);
-        const ready = showing(title);
-        if (!ready(await until(page, ready))) throw new Error(`Tool chunks: ${title} did not open`);
-        const got = [...tools].sort().join(',');
-        if (got !== expected) problems.push(`${title}: expected tool chunks [${expected}], got [${got}]`);
-      });
     }
 
     /** @type {Record<string, string[]>} */ const clean = {}, cleanOrder = {};
@@ -142,10 +124,9 @@ if (isMain(import.meta.url)) {
       if (only && !only.includes(c.name)) continue;
       await withWatched(browser, async (ctx, page) => {
         /** @type {string[]} */ const errors = [];
-        page.on('pageerror', (e) => errors.push(e.message));
-        const outcomes = { finished: 0, failed: 0 };
-        let failed = '', asked = 0;
+        const outcomes = { finished: 0, failed: 0 }; let failed = '', asked = 0;
         const ofFailed = (/** @type {import('playwright-core').Request} */ r) => failed !== '' && new URL(r.url()).pathname === failed;
+        page.on('pageerror', (e) => errors.push(e.message));
         page.on('requestfinished', (r) => ofFailed(r) && outcomes.finished++);
         page.on('requestfailed', (r) => ofFailed(r) && outcomes.failed++);
         if (args.includes('--verbose')) {

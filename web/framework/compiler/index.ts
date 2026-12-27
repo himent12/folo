@@ -6,13 +6,12 @@ import type { Plugin } from 'vite';
 import { scopeCss } from './css.ts';
 import { transformJsx } from './jsx.ts';
 
-export { scopeCss, specificity } from './css.ts';
+export { scopeCss } from './css.ts';
 export { transformJsx } from './jsx.ts';
 
 /** Prefix of every scope class (`fw-1x2y3z`). */
 export const SCOPE_PREFIX = 'fw-';
-const CSS_QUERY = '.fw.css', ICON = '\0fw-icon:';
-const realCache = new Map<string, string | null>();
+const CSS_QUERY = '.fw.css', ICON = '\0fw-icon:', realCache = new Map<string, string | null>();
 const realCase = (file: string): string | null => {
   if (!realCache.has(file)) { try { realCache.set(file, basename(realpathSync.native(file))); } catch { realCache.set(file, null); } }
   return realCache.get(file)!;
@@ -32,7 +31,7 @@ export function fw(options: FwOptions = {}): Plugin {
   let root = process.cwd(), icons: Record<string, unknown> | undefined;
   const css = new Map<string, string>();
   const include = options.include ?? ((id: string) => id.endsWith('.tsx') && !id.includes('/node_modules/'));
-  const cssFile = (id: string) => { const f = id.slice(0, -CSS_QUERY.length); return isAbsolute(f) && existsSync(f) ? f : resolve(root, '.' + f).split('\\').join('/'); };
+  const cssFile = (id: string) => { const f = id.slice(0, -CSS_QUERY.length); return isAbsolute(f) && existsSync(f) ? f : resolve(root, '.' + f).replace(/\\/g, '/'); };
   const compile = (code: string, file: string) => {
     const scope = scopeClass(file, root), out = transformJsx(code, file, { scope });
     if (out.css !== undefined) css.set(file, scopeCss(out.css, scope)); else css.delete(file);
@@ -68,15 +67,13 @@ export function fw(options: FwOptions = {}): Plugin {
       return css.get(file) ?? '';
     },
     handleHotUpdate(ctx) {
-      if (!include(ctx.file)) return undefined;
-      const mod = ctx.server.moduleGraph.getModuleById(ctx.file + CSS_QUERY);
+      const mod = include(ctx.file) ? ctx.server.moduleGraph.getModuleById(ctx.file + CSS_QUERY) : null;
       return mod ? [...ctx.modules, mod] : undefined;
     },
     transform(code, id) {
-      const file = id.split('?')[0]!;
-      if (file !== id || !include(file)) return undefined;
-      const out = compile(code, file);
-      return out.css === undefined ? { code: out.code, map: out.map } : { code: `${out.code}\nimport ${JSON.stringify(file + CSS_QUERY)};\n`, map: out.map };
+      if (id.includes('?') || !include(id)) return undefined;
+      const out = compile(code, id);
+      return { code: out.css === undefined ? out.code : `${out.code}\nimport ${JSON.stringify(id + CSS_QUERY)};\n`, map: out.map };
     },
   };
 }

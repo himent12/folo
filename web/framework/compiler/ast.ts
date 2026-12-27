@@ -20,8 +20,7 @@ export function eachChild(n: Node, fn: (c: Node) => void): void {
   for (const key in n) {
     if (SKIP_KEYS.has(key)) continue;
     const v = n[key];
-    if (Array.isArray(v)) { for (const x of v) if (isNode(x)) fn(x); }
-    else if (isNode(v)) fn(v);
+    if (Array.isArray(v)) { for (const x of v) if (isNode(x)) fn(x); } else if (isNode(v)) fn(v);
   }
 }
 
@@ -35,8 +34,7 @@ function someNode(n: Node, match: (x: Node) => boolean, stop: (x: Node) => boole
 }
 
 export function jsxWithin(n: Node): Node[] {
-  const out: Node[] = [];
-  const visit = (c: Node) => (isJsx(c) ? out.push(c) : eachChild(c, visit));
+  const out: Node[] = [], visit = (c: Node) => (isJsx(c) ? out.push(c) : eachChild(c, visit));
   eachChild(n, visit);
   return out.sort((a, b) => a.start - b.start);
 }
@@ -60,7 +58,7 @@ function patternNames(p: Node, out: string[]): void {
 function isJsxType(t: Node): boolean {
   if (!t) return false;
   if (t.type === 'TSTypeAnnotation' || t.type === 'TSParenthesizedType') return isJsxType(t.typeAnnotation);
-  if (t.type === 'TSTypeReference') { const n = t.typeName; return n.type === 'TSQualifiedName' && n.left.type === 'Identifier' && n.left.name === 'JSX' && n.right.name === 'Element'; }
+  if (t.type === 'TSTypeReference') return t.typeName.type === 'TSQualifiedName' && t.typeName.left.type === 'Identifier' && t.typeName.left.name === 'JSX' && t.typeName.right.name === 'Element';
   if (t.type === 'TSFunctionType') return isJsxType(t.returnType);
   if (t.type === 'TSUnionType') { const r = t.types.filter((x: Node) => x.type !== 'TSUndefinedKeyword' && x.type !== 'TSNullKeyword'); return r.length > 0 && r.every(isJsxType); }
   return false;
@@ -72,15 +70,12 @@ export function analyze(program: Node): Knowledge {
   const bindPat = (p: Node, s: boolean) => { const ns: string[] = []; patternNames(p, ns); for (const n of ns) bind(n, s); };
   const isSnippet = (init: Node) => { const b = bare(init); return !!b && (isJsx(b) || (isFunctionExpr(b) && containsJsx(b.body))); };
   const visit = (n: Node) => {
-    switch (n.type) {
-      case 'VariableDeclarator': bindPat(n.id, n.id.type === 'Identifier' && n.init != null && isSnippet(n.init)); break;
-      case 'FunctionDeclaration': if (n.id) bind(n.id.name, jsxWithin(n.body).length > 0); break;
-      case 'ClassDeclaration': if (n.id) bind(n.id.name, false); break;
-      case 'ImportSpecifier': case 'ImportDefaultSpecifier': case 'ImportNamespaceSpecifier': bind(n.local.name, false); break;
-      case 'CatchClause': if (n.param) bindPat(n.param, false); break;
-      case 'TSPropertySignature': if (n.key?.type === 'Identifier' && isJsxType(n.typeAnnotation)) snippetProps.add(n.key.name); break;
-      case 'TSMethodSignature': if (n.key?.type === 'Identifier' && isJsxType(n.returnType)) snippetProps.add(n.key.name); break;
-    }
+    if (n.type === 'VariableDeclarator') bindPat(n.id, n.id.type === 'Identifier' && n.init != null && isSnippet(n.init));
+    else if (n.type === 'FunctionDeclaration' && n.id) bind(n.id.name, jsxWithin(n.body).length > 0);
+    else if (n.type === 'ClassDeclaration' && n.id) bind(n.id.name, false);
+    else if (n.type === 'ImportSpecifier' || n.type === 'ImportDefaultSpecifier' || n.type === 'ImportNamespaceSpecifier') bind(n.local.name, false);
+    else if (n.type === 'CatchClause' && n.param) bindPat(n.param, false);
+    else if ((n.type === 'TSPropertySignature' || n.type === 'TSMethodSignature') && n.key?.type === 'Identifier' && isJsxType(n.type === 'TSPropertySignature' ? n.typeAnnotation : n.returnType)) snippetProps.add(n.key.name);
     if (FUNCTION_TYPES.has(n.type) && Array.isArray(n.params)) for (const p of n.params) bindPat(p, false);
     eachChild(n, visit);
   };
@@ -106,10 +101,7 @@ export function literal(n: Node): { value: unknown } | null {
   if (LITERAL_TYPES.has(n.type)) return { value: n.value };
   if (n.type === 'TemplateLiteral' && n.expressions.length === 0) return { value: n.quasis[0].value.cooked };
   if (n.type === 'Identifier' && n.name === 'undefined') return { value: undefined };
-  if (n.type === 'UnaryExpression' && n.operator === '-') {
-    const arg = literal(n.argument);
-    if (arg && typeof arg.value === 'number') return { value: -arg.value };
-  }
+  if (n.type === 'UnaryExpression' && n.operator === '-') { const arg = literal(n.argument); if (arg && typeof arg.value === 'number') return { value: -arg.value }; }
   return null;
 }
 
@@ -123,12 +115,9 @@ export const attrName = (a: Node): { ns: string | null; name: string } =>
 export const IDENT = /^[A-Za-z_$][\w$]*$/;
 export const propKey = (k: string) => (IDENT.test(k) ? k : JSON.stringify(k));
 
-// HTML/SVG facts, whitespace, entities, escaping
 export const VOID = set('area base br col embed hr img input link meta param source track wbr');
 export const RAW_TEXT = set('script style textarea title');
-export const SVG = set(
-  'svg animate animateMotion animateTransform circle clipPath defs desc ellipse feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence filter foreignObject g image line linearGradient marker mask metadata mpath path pattern polygon polyline radialGradient rect set stop switch symbol text textPath tspan use view',
-);
+export const SVG = set('svg animate animateMotion animateTransform circle clipPath defs desc ellipse feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence filter foreignObject g image line linearGradient marker mask metadata mpath path pattern polygon polyline radialGradient rect set stop switch symbol text textPath tspan use view');
 
 export function cleanJsxText(raw: string): string {
   const lines = raw.split(/\r\n|\n|\r/);
@@ -136,8 +125,8 @@ export function cleanJsxText(raw: string): string {
   for (let i = 0; i < lines.length; i++) if (/[^ \t]/.test(lines[i]!)) lastNonEmpty = i;
   for (let i = 0; i < lines.length; i++) {
     let line = lines[i]!.replace(/\t/g, ' ');
-    if (i !== 0) line = line.replace(/^[ ]+/, '');
-    if (i !== lines.length - 1) line = line.replace(/[ ]+$/, '');
+    if (i !== 0) line = line.replace(/^ +/, '');
+    if (i !== lines.length - 1) line = line.replace(/ +$/, '');
     if (line) out += i !== lastNonEmpty ? `${line} ` : line;
   }
   return out;
@@ -154,8 +143,7 @@ const ENTITIES: Record<string, string> = {
 };
 
 export function decodeEntities(s: string): string {
-  if (!s.includes('&')) return s;
-  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {
+  return !s.includes('&') ? s : s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {
     if (e[0] !== '#') return Object.hasOwn(ENTITIES, e) ? ENTITIES[e]! : m;
     const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
     return Number.isFinite(code) ? String.fromCodePoint(code) : m;
