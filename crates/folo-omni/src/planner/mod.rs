@@ -38,7 +38,7 @@ use crate::error::{
 };
 use crate::rl::OmniActorCritic;
 
-use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
+use self::sampling::{OmniWarmStart, plan_sampling};
 use self::scoring::{validate_actor_critic, validate_value_head};
 use self::tree::{plan_beam, plan_exhaustive};
 
@@ -649,8 +649,7 @@ fn dispatch_plan<M: OmniModel>(
             };
             plan_beam(ctx, rng, ws_slice)?
         }
-        PlannerKind::Cem => plan_cem(ctx, rng, shifted_ws)?,
-        PlannerKind::Mppi => plan_mppi(ctx, rng, shifted_ws)?,
+        PlannerKind::Cem | PlannerKind::Mppi => plan_sampling(ctx, rng, shifted_ws)?,
         PlannerKind::Exhaustive => unreachable!(),
     };
     Ok((res, Some(new_ws)))
