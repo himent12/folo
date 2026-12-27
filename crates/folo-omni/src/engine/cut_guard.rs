@@ -6,10 +6,12 @@
 //! transactional [`StreamCutGuard::evaluate`] / [`StreamCutGuard::commit`] split so failed model
 //! forward passes never leave the guard or engine in a half-mutated state.
 
+use std::hash::Hasher;
+
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
-use super::helpers::validate_rgb24_image;
+use super::helpers::{Fnv1a64, validate_rgb24_image};
 use crate::error::{Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni};
 
 /// Number of uniform bins per RGB channel (`256 / 16 = 16` values per bin).
@@ -402,7 +404,7 @@ impl StreamCutGuard {
             frame.data.len()
         );
         assert_eq!(
-            fnv1a_bytes(&frame.data),
+            Fnv1a64::bytes(&frame.data),
             eval.frame_hash,
             "StreamCutGuard::commit: frame RGB payload does not match the evaluated frame"
         );
@@ -453,7 +455,7 @@ impl StreamCutGuard {
         Ok(PreparedGuardReset {
             active: true,
             dims: (initial_frame.width, initial_frame.height),
-            hist: compute_rgb_hist(&initial_frame.data),
+            hist: compute_rgb_hist_and_hash(&initial_frame.data).0,
         })
     }
 
@@ -472,31 +474,16 @@ impl StreamCutGuard {
 }
 
 #[inline]
-fn fnv1a_step(hash: u64, b: u8) -> u64 {
-    (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-}
-
-#[inline]
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    bytes.iter().copied().fold(0xcbf2_9ce4_8422_2325u64, fnv1a_step)
-}
-
-#[inline]
 fn compute_rgb_hist_and_hash(rgb: &[u8]) -> ([u64; HIST_TOTAL], u64) {
     let mut hist = [0u64; HIST_TOTAL];
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = Fnv1a64::new();
     for px in rgb.as_chunks::<3>().0 {
         hist[(px[0] >> 4) as usize] += 1;
         hist[HIST_BINS + (px[1] >> 4) as usize] += 1;
         hist[2 * HIST_BINS + (px[2] >> 4) as usize] += 1;
-        hash = px.iter().copied().fold(hash, fnv1a_step);
+        h.write(px);
     }
-    (hist, hash)
-}
-
-#[inline]
-fn compute_rgb_hist(rgb: &[u8]) -> [u64; HIST_TOTAL] {
-    compute_rgb_hist_and_hash(rgb).0
+    (hist, h.finish())
 }
 
 #[inline]
@@ -505,9 +492,8 @@ fn rgb_l1_delta(prev: &[u8], curr: &[u8]) -> f32 {
     if curr.is_empty() {
         return 0.0;
     }
-    let sum_abs: u128 = prev.iter().zip(curr.iter()).map(|(&a, &b)| u128::from(a.abs_diff(b))).sum();
-    let l1 = (sum_abs as f64) / ((curr.len() as f64) * 255.0);
-    (l1 as f32).clamp(0.0, 1.0)
+    let sum_abs: u128 = prev.iter().zip(curr).map(|(&a, &b)| u128::from(a.abs_diff(b))).sum();
+    (((sum_abs as f64) / ((curr.len() as f64) * 255.0)) as f32).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -521,20 +507,18 @@ fn hist_tv_distance(
         return 0.0;
     }
     let tv = if prev_pixels == curr_pixels {
-        let mut sum_abs: u64 = 0;
-        for i in 0..HIST_TOTAL {
-            sum_abs = sum_abs.saturating_add(prev[i].abs_diff(curr[i]));
-        }
+        let sum_abs: u64 = prev.iter().zip(curr).fold(0, |acc, (&a, &b)| acc.saturating_add(a.abs_diff(b)));
         (sum_abs as f64) / (6.0 * (curr_pixels as f64))
     } else {
-        let inv_prev = 1.0 / (prev_pixels as f64);
-        let inv_curr = 1.0 / (curr_pixels as f64);
-        let mut sum_abs = 0.0f64;
-        for i in 0..HIST_TOTAL {
-            let p = (prev[i] as f64) * inv_prev;
-            let q = (curr[i] as f64) * inv_curr;
-            sum_abs += if p >= q { p - q } else { q - p };
-        }
+        let (inv_p, inv_c) = (1.0 / (prev_pixels as f64), 1.0 / (curr_pixels as f64));
+        let sum_abs: f64 = prev
+            .iter()
+            .zip(curr)
+            .map(|(&p, &q)| {
+                let (pf, qf) = (p as f64 * inv_p, q as f64 * inv_c);
+                if pf >= qf { pf - qf } else { qf - pf }
+            })
+            .sum();
         sum_abs / 6.0
     };
     (tv as f32).clamp(0.0, 1.0)
@@ -572,25 +556,16 @@ mod tests {
             rec
         );
 
-        let d = |f: fn(SceneCutGuardConfig) -> SceneCutGuardConfig| f(def.clone());
-        for bad in [
-            d(|c| c.with_l1_threshold(0.0)),
-            d(|c| c.with_l1_threshold(-0.1)),
-            d(|c| c.with_l1_threshold(1.01)),
-            d(|c| c.with_l1_threshold(f32::NAN)),
-            d(|c| c.with_l1_threshold(f32::INFINITY)),
-            d(|c| c.with_hist_threshold(0.0)),
-            d(|c| c.with_hist_threshold(-0.5)),
-            d(|c| c.with_hist_threshold(1.5)),
-            d(|c| c.with_hist_threshold(f32::NAN)),
-            d(|c| c.with_hist_threshold(f32::NEG_INFINITY)),
-            d(|c| c.with_adaptive_ratio(0.99)),
-            d(|c| c.with_adaptive_ratio(f32::NAN)),
-            d(|c| c.with_adaptive_ratio(f32::INFINITY)),
-            d(|c| c.with_min_shot_len(0)),
-        ] {
-            assert!(bad.validate().is_err(), "expected invalid config to fail: {bad:?}");
+        for v in [0.0, -0.1, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(def.clone().with_l1_threshold(v).validate().is_err());
         }
+        for v in [0.0, -0.5, 1.5, f32::NAN, f32::NEG_INFINITY] {
+            assert!(def.clone().with_hist_threshold(v).validate().is_err());
+        }
+        for v in [0.99, f32::NAN, f32::INFINITY] {
+            assert!(def.clone().with_adaptive_ratio(v).validate().is_err());
+        }
+        assert!(def.clone().with_min_shot_len(0).validate().is_err());
     }
 
     #[test]
@@ -603,8 +578,8 @@ mod tests {
         );
         assert!((rgb_l1_delta(&black.data, &mid.data) - 0.2).abs() < 1e-6);
 
-        let (hb, hw, hm) =
-            (compute_rgb_hist(&black.data), compute_rgb_hist(&white.data), compute_rgb_hist(&mid.data));
+        let hist = |img: &Image| compute_rgb_hist_and_hash(&img.data).0;
+        let (hb, hw, hm) = (hist(&black), hist(&white), hist(&mid));
         assert_eq!(
             (
                 hist_tv_distance(&hb, 128, &hb, 128),
@@ -613,10 +588,7 @@ mod tests {
             ),
             (0.0, 1.0, 1.0)
         );
-        assert_eq!(
-            hist_tv_distance(&hb, 128, &compute_rgb_hist(&solid(64, 32, [0, 0, 0]).data), 64 * 32),
-            0.0
-        );
+        assert_eq!(hist_tv_distance(&hb, 128, &hist(&solid(64, 32, [0, 0, 0])), 64 * 32), 0.0);
 
         let mut g = StreamCutGuard::new(SceneCutGuardConfig::recommended().with_min_shot_len(100)).unwrap();
         for v in [0u8, 10, 30, 30, 50, 60, 60, 70, 90, 95] {

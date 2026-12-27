@@ -173,20 +173,14 @@ impl OmniActorCritic {
     /// onto the same device and dtype.
     pub fn clone_weights(&self) -> Result<Self> {
         let mut copy = Self::new(self.config.clone(), &mut Rng::seed(0))?;
-        let dt = self.weight_dtype();
-        let dev = self.device();
+        let (dt, dev) = (self.weight_dtype(), self.device());
         if dt != DType::F32 {
             copy.to_dtype(dt)?;
         }
         if !dev.is_cpu() {
             copy.to_device(dev)?;
         }
-        {
-            let _ng = no_grad();
-            for (dst, src) in copy.named_tensors().iter().zip(self.named_tensors()) {
-                dst.tensor.copy_from(&src.tensor)?;
-            }
-        }
+        copy_module_tensors(&copy, self)?;
         copy.return_normalizer = self.return_normalizer.clone();
         copy.freeze_target_critics();
         if !self.is_training() {
@@ -255,25 +249,25 @@ impl OmniActorCritic {
         self.target_critics.forward_logits(features, self.config.feature_dim)
     }
 
+    fn q_critics_for(&self, target: bool, op: &str) -> Result<&OmniQCriticEnsemble> {
+        let opt = if target { &self.target_q_critics } else { &self.q_critics };
+        opt.as_ref()
+            .ok_or_else(|| OmniError::Invalid(format!("OmniActorCritic::{op} requires use_q_critic = true")))
+    }
+
     /// Evaluate all live action-value `Q(s, a)` critics on `[B, feature_dim]`, returning
     /// `num_critics` `[B, num_actions, num_bins]` logit tensors (requires `use_q_critic == true`).
     pub fn forward_q_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> {
-        let qc = self.q_critics.as_ref().ok_or_else(|| {
-            OmniError::Invalid("OmniActorCritic::forward_q_critic_logits requires use_q_critic = true".into())
-        })?;
-        qc.forward_q_logits(features, self.config.feature_dim)
+        self.q_critics_for(false, "forward_q_critic_logits")?
+            .forward_q_logits(features, self.config.feature_dim)
     }
 
     /// Evaluate all slow-EMA target `Q(s, a)` critics on `[B, feature_dim]` under `no_grad`,
     /// returning `num_critics` `[B, num_actions, num_bins]` logit tensors (requires `use_q_critic == true`).
     pub fn forward_target_q_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> {
         let _ng = no_grad();
-        let tqc = self.target_q_critics.as_ref().ok_or_else(|| {
-            OmniError::Invalid(
-                "OmniActorCritic::forward_target_q_critic_logits requires use_q_critic = true".into(),
-            )
-        })?;
-        tqc.forward_q_logits(features, self.config.feature_dim)
+        self.q_critics_for(true, "forward_target_q_critic_logits")?
+            .forward_q_logits(features, self.config.feature_dim)
     }
 
     /// Decode a single critic's `[B, num_bins]` logits into scalar values `[B]` in strict `F32`
@@ -679,13 +673,16 @@ fn freeze_module(m: &dyn Module) {
     }
 }
 
-fn copy_and_freeze_module(dst: &dyn Module, src: &dyn Module) -> Result<()> {
-    {
-        let _ng = no_grad();
-        for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-            d.tensor.copy_from(&s.tensor)?;
-        }
+fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) -> Result<()> {
+    let _ng = no_grad();
+    for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
+        d.tensor.copy_from(&s.tensor)?;
     }
+    Ok(())
+}
+
+fn copy_and_freeze_module(dst: &dyn Module, src: &dyn Module) -> Result<()> {
+    copy_module_tensors(dst, src)?;
     freeze_module(dst);
     Ok(())
 }

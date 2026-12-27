@@ -17,13 +17,7 @@ fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection 
 }
 
 fn paint_rect(img: &mut Image, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) {
-    let x1 = x0.saturating_add(w).min(img.width);
-    let y1 = y0.saturating_add(h).min(img.height);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            img.set_pixel(x, y, rgb);
-        }
-    }
+    img.fill_rect(x0 as i64, y0 as i64, x0.saturating_add(w) as i64, y0.saturating_add(h) as i64, rgb);
 }
 
 fn frame_with_rect(base: &Image, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) -> Image {
@@ -262,12 +256,10 @@ fn merge_protects_full_frame_large_object_and_filters_interior_edges() {
     let cropped_torso = det(110.0, 130.0, 260.0, 370.0, 0.98, 0);
     let novel_ball = det(140.0, 220.0, 156.0, 236.0, 0.85, 1);
     let interior_crop = TileRect { x: 80, y: 80, width: 320, height: 320 };
-    let merged = merge_full_and_crop_detections(
-        &[full_person],
-        &[(interior_crop, &[cropped_torso, novel_ball])],
-        [1280, 720],
-        &cfg,
-    );
+    let merge = |full: &[Detection], crops: &[(TileRect, &[Detection])], c: &AdaptiveCropConfig| {
+        merge_full_and_crop_detections(full, crops, [1280, 720], c)
+    };
+    let merged = merge(&[full_person], &[(interior_crop, &[cropped_torso, novel_ball])], &cfg);
     assert_eq!(merged.len(), 2);
     let p_out = merged.iter().find(|d| d.class == 0).unwrap();
     assert_eq!((p_out.bbox, p_out.score), (full_person.bbox, full_person.score));
@@ -277,20 +269,18 @@ fn merge_protects_full_frame_large_object_and_filters_interior_edges() {
     let tiny_at_interior_edge = det(80.5, 200.0, 96.0, 216.0, 0.80, 1);
     let outer_crop = TileRect { x: 0, y: 0, width: 320, height: 320 };
     let large_at_outer_border = det(0.0, 0.0, 120.0, 180.0, 0.90, 0);
-    let edge_merged = merge_full_and_crop_detections(
+    let edge_merged = merge(
         &[],
         &[(interior_crop, &[truncated_large, tiny_at_interior_edge]), (outer_crop, &[large_at_outer_border])],
-        [1280, 720],
         &cfg,
     );
     assert_eq!(edge_merged.len(), 2);
     assert!(edge_merged.iter().any(|d| d.bbox == large_at_outer_border.bbox));
     assert!(edge_merged.iter().any(|d| d.bbox == tiny_at_interior_edge.bbox));
 
-    let class_filtered = merge_full_and_crop_detections(
+    let class_filtered = merge(
         &[full_person],
         &[(outer_crop, &[large_at_outer_border, novel_ball])],
-        [1280, 720],
         &cfg.clone().with_crop_classes(Some(vec![1])),
     );
     assert_eq!(class_filtered.len(), 2);
@@ -299,13 +289,12 @@ fn merge_protects_full_frame_large_object_and_filters_interior_edges() {
 
     let crop_same_scale = det(104.0, 102.0, 304.0, 502.0, 0.90, 0);
     let ball_dup = det(141.0, 221.0, 157.0, 237.0, 0.72, 1);
-    let dedup_merged = merge_full_and_crop_detections(
+    let dedup_merged = merge(
         &[full_person],
         &[
             (TileRect { x: 60, y: 60, width: 480, height: 480 }, &[crop_same_scale, novel_ball]),
             (TileRect { x: 100, y: 100, width: 320, height: 320 }, &[ball_dup]),
         ],
-        [1280, 720],
         &cfg,
     );
     assert_eq!(dedup_merged.len(), 2);

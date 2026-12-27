@@ -307,15 +307,15 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
     // 1. Resolve perception context for `ctx_for_temporal` (corrupted subset only!).
     let pctx_in = if !mcfg.object_prior {
         None
-    } else if !temporal_prior_grad || prior_grad_scale == 0.0 {
-        let _ng = no_grad();
+    } else {
+        let detached = !temporal_prior_grad || prior_grad_scale == 0.0;
+        let _ng = detached.then(no_grad);
         if ctx_corrupted {
             let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
             let corr_lanes: Vec<u32> =
                 sel_mask.iter().enumerate().filter_map(|(bi, &s)| s.then_some(bi as u32)).collect();
-            let k_ctx = corr_lanes.len();
-            if k_ctx == batch {
-                Some(model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?)
+            let raw = if corr_lanes.len() == batch {
+                model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?
             } else {
                 let idx_dev = u32_idx_on(&corr_lanes, device)?;
                 let ctx_sub = ctx_for_temporal.index_select(0, &idx_dev)?;
@@ -323,29 +323,18 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
                 let corr_pctx =
                     model.extract_perception_context_with_prev_n3(&ctx_sub, prev_n3_sub.as_ref())?;
                 let clean_full = perception_ctx.expect("perception_ctx extracted when object_prior");
-                Some(merge_perception_ctx_no_grad(clean_full, &corr_pctx, &corr_lanes, batch, device)?)
-            }
-        } else {
+                if detached {
+                    merge_perception_ctx_no_grad(clean_full, &corr_pctx, &corr_lanes, batch, device)?
+                } else {
+                    merge_perception_ctx_live(clean_full, &corr_pctx, &corr_lanes, batch, device)?
+                }
+            };
+            Some(if detached { raw } else { scale_perception_ctx_grad(&raw, prior_grad_scale)? })
+        } else if detached {
             perception_ctx.map(detach_perception_ctx)
-        }
-    } else if ctx_corrupted {
-        let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
-        let corr_lanes: Vec<u32> =
-            sel_mask.iter().enumerate().filter_map(|(bi, &s)| s.then_some(bi as u32)).collect();
-        let k_ctx = corr_lanes.len();
-        let raw_pctx = if k_ctx == batch {
-            model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?
         } else {
-            let idx_dev = u32_idx_on(&corr_lanes, device)?;
-            let ctx_sub = ctx_for_temporal.index_select(0, &idx_dev)?;
-            let prev_n3_sub = prev_n3_det.map(|p| p.index_select(0, &idx_dev)).transpose()?;
-            let corr_pctx = model.extract_perception_context_with_prev_n3(&ctx_sub, prev_n3_sub.as_ref())?;
-            let clean_full = perception_ctx.expect("perception_ctx extracted when object_prior");
-            merge_perception_ctx_live(clean_full, &corr_pctx, &corr_lanes, batch, device)?
-        };
-        Some(scale_perception_ctx_grad(&raw_pctx, prior_grad_scale)?)
-    } else {
-        perception_ctx.map(|p| scale_perception_ctx_grad(p, prior_grad_scale)).transpose()?
+            perception_ctx.map(|p| scale_perception_ctx_grad(p, prior_grad_scale)).transpose()?
+        }
     };
 
     // 2. Partition `high_t_idx` into clean vs context-corrupted lanes for zero-waste decoding.

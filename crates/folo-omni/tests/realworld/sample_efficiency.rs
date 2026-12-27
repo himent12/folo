@@ -73,11 +73,8 @@ fn pseudo_label_v2_omni_temporal_filter_and_joint_smoke() {
     let cls3 = vec!["agent".into(), "target".into(), "wall".into()];
     v2.set_classes(cls3.clone()).unwrap();
     v2.set_imgsz(64);
-    {
-        let _ng = no_grad();
-        let b = v2.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
-        b.copy_from(&Tensor::from_vec(vec![0.8f32; b.numel()], b.dims()).unwrap()).unwrap();
-    }
+    let b = v2.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
+    copy_no_grad(b, &Tensor::full(b.dims(), 0.8));
     let pl_cfg = PseudoLabelConfig {
         conf_threshold: 0.35,
         iou_threshold: 0.55,
@@ -111,11 +108,8 @@ fn pseudo_label_v2_omni_temporal_filter_and_joint_smoke() {
         tiny_disc_cfg([32, 32], 2, 2, 9).with_class_names(vec!["player".into(), "star".into()]),
         705,
     );
-    {
-        let _ng = no_grad();
-        let b = teacher_omni.detect_head.levels[0].cls_branch.out.bias.as_ref().unwrap();
-        b.copy_from(&Tensor::from_vec(vec![0.8f32; b.numel()], b.dims()).unwrap()).unwrap();
-    }
+    let b = teacher_omni.detect_head.levels[0].cls_branch.out.bias.as_ref().unwrap();
+    copy_no_grad(b, &Tensor::full(b.dims(), 0.8));
     let rep_omni = pseudo_label_world_dataset(
         omni_ds_dir.path(),
         PseudoLabelTeacher::Omni(Box::new(teacher_omni)),
@@ -270,7 +264,7 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
     .unwrap();
     folo_nn::io::save_weights(&v2_named_p, &v2_named_meta, &v2_named).unwrap();
     let o_swapped = new_model(
-        OmniModelConfig::new(OmniScale::Nano, [64, 64], 2, 2, WorldActionConfig::Discrete { num_actions: 4 })
+        OmniModelConfig::new(OmniScale::Nano, [64, 64], 2, 2, disc_act(4))
             .with_iou_head(true)
             .with_class_names(vec!["wall".into(), "player".into()]),
         811,
@@ -278,19 +272,13 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
     let rep_swapped = transfer_from_world_or_vision(&o_swapped, &v2_named_p).unwrap();
     assert!(
         !rep_swapped.loaded_names.iter().any(|n| n.starts_with("detect_head.cls.") && n.contains(".out."))
+            && rep_swapped.loaded_names.iter().any(|n| n == "detect_head.box.p3.out.weight")
     );
-    assert!(rep_swapped.loaded_names.iter().any(|n| n == "detect_head.box.p3.out.weight"));
 
     let o_latent = new_model(
-        OmniModelConfig::new(
-            OmniScale::Nano,
-            [128, 128],
-            4,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_latent(4, 4)
-        .with_iou_head(true),
+        OmniModelConfig::new(OmniScale::Nano, [128, 128], 4, 2, disc_act(4))
+            .with_latent(4, 4)
+            .with_iou_head(true),
         812,
     );
     if let Ok(rep_lat) = transfer_from_world_or_vision(&o_latent, &v2_up) {

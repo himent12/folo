@@ -21,7 +21,10 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni};
+use crate::error::{
+    OmniError, Result, builder_setters, check_ge1, check_mul_usize, check_prob_f32, check_range_usize,
+    check_unit_open_lo_f32, ensure_omni,
+};
 
 use super::OmniModel;
 use super::helpers::{check_wasm_gpu_readback, validate_omni_model_codec, validate_rgb24_image};
@@ -104,12 +107,7 @@ impl OmniTtaConfig {
         check_unit_open_lo_f32("OmniTtaConfig", "fusion_iou", self.fusion_iou)?;
         check_ge1("OmniTtaConfig", "min_view_votes", self.min_view_votes)?;
         let orient_mult = if self.flip_lr { 2usize } else { 1usize };
-        let max_views = self.crop_scales.len().checked_mul(orient_mult).ok_or_else(|| {
-            OmniError::Invalid(format!(
-                "OmniTtaConfig: view count overflows usize ({} * {orient_mult})",
-                self.crop_scales.len()
-            ))
-        })?;
+        let max_views = check_mul_usize("OmniTtaConfig", "view count", self.crop_scales.len(), orient_mult)?;
         ensure_omni!(
             self.min_view_votes <= max_views,
             "OmniTtaConfig: min_view_votes ({}) exceeds total configured views ({max_views})",
@@ -214,22 +212,12 @@ pub fn centered_crop_rect(img_w: u32, img_h: u32, scale: f32) -> Result<TtaCropR
     Ok(TtaCropRect { x, y, width: cw, height: ch })
 }
 
-#[inline]
-fn bbox_is_finite(b: &Xyxy) -> bool {
-    b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
-}
-
 fn validate_detection_finite(det: &Detection, caller: &str) -> Result<()> {
     ensure_omni!(
-        det.score.is_finite() && bbox_is_finite(&det.bbox),
+        det.bbox.to_array().into_iter().all(f32::is_finite),
         "{caller}: non-finite detection ({det:?})"
     );
-    ensure_omni!(
-        (0.0..=1.0).contains(&det.score),
-        "{caller}: detection score must be in [0.0, 1.0], got {}",
-        det.score
-    );
-    Ok(())
+    check_prob_f32(caller, "detection score", det.score)
 }
 
 fn check_crop_in_bounds(crop: TtaCropRect, img_w: u32, img_h: u32, label: &str) -> Result<()> {
@@ -312,7 +300,7 @@ pub fn unmap_view_detection(
 }
 
 #[inline]
-fn box_iou_f64(a: [f64; 4], b: [f64; 4]) -> f64 {
+pub(crate) fn box_iou_f64(a: [f64; 4], b: [f64; 4]) -> f64 {
     let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
     let inter = iw * ih;
@@ -411,10 +399,7 @@ pub fn fuse_tta_views_with_crops(
         check_crop_in_bounds(crop, img_w, img_h, &format!("fuse_tta_views_with_crops: view_crops[{vi}]"))?;
     }
     check_unit_open_lo_f32("fuse_tta_views_with_crops", "fusion_iou", fusion_iou)?;
-    ensure_omni!(
-        min_view_votes >= 1 && min_view_votes <= num_views,
-        "fuse_tta_views_with_crops: min_view_votes ({min_view_votes}) must be in 1..={num_views}"
-    );
+    check_range_usize("fuse_tta_views_with_crops", "min_view_votes", min_view_votes, 1, num_views)?;
 
     let (fw, fh) = (f64::from(img_w), f64::from(img_h));
     let clip_box = |b: [f64; 4]| -> Option<Xyxy> {
@@ -615,12 +600,7 @@ pub fn detect_image_tta<M: OmniModel>(
         }
     }
     let orient_mult = if cfg.flip_lr { 2usize } else { 1usize };
-    let num_views = crop_rects.len().checked_mul(orient_mult).ok_or_else(|| {
-        OmniError::Invalid(format!(
-            "detect_image_tta: view count overflows usize ({} * {orient_mult})",
-            crop_rects.len()
-        ))
-    })?;
+    let num_views = check_mul_usize("detect_image_tta", "view count", crop_rects.len(), orient_mult)?;
     ensure_omni!(
         cfg.min_view_votes <= num_views,
         "detect_image_tta: min_view_votes ({}) exceeds resolved unique view count ({num_views})",

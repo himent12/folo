@@ -34,7 +34,7 @@ use super::super::helpers::{
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
-    OmniModel, cast_dtype, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
+    OmniModel, cast_dtype, pack_flags, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
     upload_or_encode_frame_gpu, validate_memory_out,
 };
 use super::anticipate::sample_prior_z0;
@@ -43,8 +43,19 @@ use super::{
     can_use_one_step_prior_shortcut, encode_neck_and_scene,
 };
 
-fn pack_flags(bits: &[bool]) -> u64 {
-    bits.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << i))
+fn make_t0_tau(context_noise_level: f32, dtype: DType, device: Device) -> Result<(Tensor, Tensor)> {
+    let t0 = Tensor::zeros_with([1], dtype, device)?;
+    let tau_v = if context_noise_level == 0.0 { 0.0 } else { context_noise_level };
+    let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
+    Ok((t0, tau))
+}
+
+#[inline]
+fn push_slot(out: &mut Vec<Tensor>, mask: &mut u16, bit: u16, val: Option<Tensor>) {
+    if let Some(t) = val {
+        out.push(t);
+        *mask |= bit;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -61,9 +72,7 @@ pub(super) fn eval_prior_step<M: OmniModel>(
     device: Device,
 ) -> Result<PriorEvalTuple> {
     if can_use_one_step_prior_shortcut(cfg) {
-        let t0 = Tensor::zeros_with([1], dtype, device)?;
-        let tau_v = if cfg.context_noise_level == 0.0 { 0.0 } else { cfg.context_noise_level };
-        let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
+        let (t0, tau) = make_t0_tau(cfg.context_noise_level, dtype, device)?;
         let po = model.omni_model().predict_prior_and_reward_only(
             DynamicsInput { x_t: z0, context, t: &t0, tau: &tau, action: full_action, memory },
             prepared_prior,
@@ -230,16 +239,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let emit_no_prior_obs = self.reliability_policy.enabled && !use_reliability_gate;
 
             let externals = self.rollout.externals();
-            let list_model_ext = |f: &mut dyn FnMut(&Tensor)| {
+            let list_ext = |extra: Option<&Tensor>, f: &mut dyn FnMut(&Tensor)| {
                 externals.iter().for_each(&mut *f);
-            };
-            let list_det_ext = |f: &mut dyn FnMut(&Tensor)| {
-                externals.iter().for_each(&mut *f);
-                f(&det.anchors);
-            };
-            let list_ant_ext = |f: &mut dyn FnMut(&Tensor)| {
-                externals.iter().for_each(&mut *f);
-                f(&ant.anchors);
+                if let Some(t) = extra {
+                    f(t);
+                }
             };
 
             // Stage 1: Optional action/null dynamics transition in `self.dynamics_plans`.
@@ -280,18 +284,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let t_outs = self.dynamics_plans.run_many::<OmniError>(
                     &trans_key,
                     &t_inputs,
-                    &list_model_ext,
+                    &|f| list_ext(None, f),
                     |ins| {
-                        let prev_ctx = ins[0];
-                        let full_act = ins[1];
+                        let (prev_ctx, full_act) = (ins[0], ins[1]);
                         let z0 = Tensor::zeros_with([1, c_z, h_op, w_op], dtype, device)?;
-                        let t0 = Tensor::zeros_with([1], dtype, device)?;
-                        let tau_v = if sample_cfg.context_noise_level == 0.0 {
-                            0.0
-                        } else {
-                            sample_cfg.context_noise_level
-                        };
-                        let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
+                        let (t0, tau) = make_t0_tau(sample_cfg.context_noise_level, dtype, device)?;
                         let prev_mem = prev_mem_idx.map(|mi| ins[mi]);
                         let (fp, mem_out) = if transition_emit_future {
                             let prev_pp = prev_prior_idxs.map(|(si, ci)| PreparedObjectPrior {
@@ -333,16 +330,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             false,
                             "TemporalDetectEngine::detect_next: stateful model omitted memory_out",
                         )?;
-                        let mut mask = 0u16;
-                        let mut out = Vec::with_capacity(4);
+                        let (mut mask, mut out) = (0u16, Vec::with_capacity(4));
                         if let Some(fp) = fp {
                             out.extend([fp.f3, fp.f4, fp.f5]);
                             mask |= SLOT_TRANS_FUTURE;
                         }
-                        if let Some(m) = mem_cast {
-                            out.push(m);
-                            mask |= SLOT_TRANS_LIVE_MEM;
-                        }
+                        push_slot(&mut out, &mut mask, SLOT_TRANS_LIVE_MEM, mem_cast);
                         recorded_mask.set(Some(mask));
                         Ok(out)
                     },
@@ -407,8 +400,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 w_op as u64,
             ];
             let recorded_det_mask = Cell::new(None::<u16>);
-            let d_outs =
-                self.detect_plans.run_many::<OmniError>(&detect_key, &d_inputs, &list_det_ext, |ins| {
+            let d_outs = self.detect_plans.run_many::<OmniError>(
+                &detect_key,
+                &d_inputs,
+                &|f| list_ext(Some(&det.anchors), f),
+                |ins| {
                     let frame_latent = if is_pixel_identity {
                         rgb8_u8_to_neg_one_gpu(ins[0], device, dtype)?
                     } else {
@@ -454,32 +450,25 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         frame_latent
                     };
 
-                    let mut mask = 0u16;
-                    let mut out = Vec::with_capacity(7);
+                    let (mut mask, mut out) = (0u16, Vec::with_capacity(7));
                     out.push(det_cands);
-                    if next_ctx_emitted {
-                        out.push(next_context);
-                        mask |= SLOT_DET_NEXT_CTX;
-                    }
-                    if let Some(pn3) = next_prev_n3_t {
-                        out.push(pn3);
-                        mask |= SLOT_DET_NEXT_PREV_N3;
-                    }
+                    push_slot(
+                        &mut out,
+                        &mut mask,
+                        SLOT_DET_NEXT_CTX,
+                        next_ctx_emitted.then_some(next_context),
+                    );
+                    push_slot(&mut out, &mut mask, SLOT_DET_NEXT_PREV_N3, next_prev_n3_t);
                     if let Some(pp) = prepared_prior {
                         out.extend([pp.spatial, pp.cond]);
                         mask |= SLOT_DET_PRIOR_SPATIAL | SLOT_DET_PRIOR_COND;
-                        if let Some(g) = pp.grounding {
-                            out.push(g);
-                            mask |= SLOT_DET_PRIOR_GROUNDING;
-                        }
+                        push_slot(&mut out, &mut mask, SLOT_DET_PRIOR_GROUNDING, pp.grounding);
                     }
-                    if let Some(tele) = telemetry_t {
-                        out.push(tele);
-                        mask |= SLOT_DET_TELEMETRY;
-                    }
+                    push_slot(&mut out, &mut mask, SLOT_DET_TELEMETRY, telemetry_t);
                     recorded_det_mask.set(Some(mask));
                     Ok(out)
-                })?;
+                },
+            )?;
 
             if d_outs.is_empty() {
                 return Ok(None);
@@ -565,8 +554,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     w_op as u64,
                 ];
                 let recorded_ant_mask = Cell::new(None::<u16>);
-                let a_outs =
-                    self.dynamics_plans.run_many::<OmniError>(&ant_key, &a_inputs, &list_ant_ext, |ins| {
+                let a_outs = self.dynamics_plans.run_many::<OmniError>(
+                    &ant_key,
+                    &a_inputs,
+                    &|f| list_ext(Some(&ant.anchors), f),
+                    |ins| {
                         let ctx_in = ins[0];
                         let null_tok = ins[1].clone();
                         let full_null_act = if let Some(hi) = hist_idx {
@@ -596,8 +588,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             dtype,
                             device,
                         )?;
-                        let mut mask = 0u16;
-                        let mut out = Vec::with_capacity(6);
+                        let (mut mask, mut out) = (0u16, Vec::with_capacity(6));
                         if let Some(fp) = fp_opt {
                             let (ant_head, _) = omni.detect_head.forward_with_cls_maps_mode(
                                 &fp.as_neck_features(),
@@ -610,33 +601,29 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             drop(ant_head);
                             out.extend([fp.f3, fp.f4, fp.f5]);
                             mask |= SLOT_ANT_FUTURE;
-                            if let Some(nm) = validate_memory_out(
+                            let nm = validate_memory_out(
                                 has_memory,
                                 null_mem_out,
                                 mem_dt,
                                 false,
                                 "TemporalDetectEngine: stateful model omitted memory_out during prior step",
-                            )? {
-                                out.push(nm);
-                                mask |= SLOT_ANT_NULL_MEM;
-                            }
-                            out.push(ant_cands);
-                            mask |= SLOT_ANT_CANDS;
+                            )?;
+                            push_slot(&mut out, &mut mask, SLOT_ANT_NULL_MEM, nm);
+                            push_slot(&mut out, &mut mask, SLOT_ANT_CANDS, Some(ant_cands));
                         }
                         if let (Some(r), Some(d)) = (rew_t, done_t) {
                             let packed = if r.dtype() == d.dtype() {
                                 Tensor::cat(&[r.reshape([1])?, d.reshape([2])?], 0)?
                             } else {
-                                let rf = cast_dtype(r, DType::F32)?;
-                                let df = cast_dtype(d, DType::F32)?;
+                                let (rf, df) = (cast_dtype(r, DType::F32)?, cast_dtype(d, DType::F32)?);
                                 Tensor::cat(&[rf.reshape([1])?, df.reshape([2])?], 0)?
                             };
-                            out.push(packed);
-                            mask |= SLOT_ANT_REWARD_DONE;
+                            push_slot(&mut out, &mut mask, SLOT_ANT_REWARD_DONE, Some(packed));
                         }
                         recorded_ant_mask.set(Some(mask));
                         Ok(out)
-                    })?;
+                    },
+                )?;
                 if a_outs.is_empty() {
                     return Ok(None);
                 }
@@ -658,27 +645,20 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
-            let (det_cands_slice, det_cap, det_row_words) =
-                slice_candidate_prefix(&det_cands, det.num_anchors)?;
-            let (ant_cands_slice, ant_cap, ant_row_words) = match ant_cands.as_ref() {
-                Some(t) => {
-                    let (s, c, rw) = slice_candidate_prefix(t, ant.num_anchors)?;
-                    (Some(s), c, rw)
-                }
-                None => (None, 0, 0),
-            };
+            let (det_slice, det_cap, det_rw) = slice_candidate_prefix(&det_cands, det.num_anchors)?;
+            let ant_prep =
+                ant_cands.as_ref().map(|t| slice_candidate_prefix(t, ant.num_anchors)).transpose()?;
 
             let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
-            dl.push(&det_cands_slice);
-            for opt in [ant_cands_slice.as_ref(), reward_done_f32.as_ref(), telemetry_t.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                dl.push(opt);
-            }
+            dl.push(&det_slice);
+            dl.extend(
+                [ant_prep.as_ref().map(|p| &p.0), reward_done_f32.as_ref(), telemetry_t.as_ref()]
+                    .into_iter()
+                    .flatten(),
+            );
             let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
-            let det_cands_h = host.next().expect("det_cands host").to_vec::<u32>()?;
-            let ant_cands_h = ant_cands_slice
+            let det_h = host.next().expect("det_cands host").to_vec::<u32>()?;
+            let ant_h = ant_prep
                 .as_ref()
                 .map(|_| host.next().expect("ant_cands host").to_vec::<u32>())
                 .transpose()?;
@@ -691,17 +671,18 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
                 .transpose()?;
 
-            let det_n = checked_candidate_count(&det_cands_h, det.num_anchors, "detect_candidates")?;
-            let ant_n = ant_cands_h
+            let det_n = checked_candidate_count(&det_h, det.num_anchors, "detect_candidates")?;
+            let ant_n = ant_h
                 .as_ref()
                 .map(|v| checked_candidate_count(v, ant.num_anchors, "detect_candidates"))
                 .transpose()?;
 
-            let det_tail_t = candidate_tail_slice(&det_cands, det_n, det_cap, det_row_words)?;
+            let det_tail_t = candidate_tail_slice(&det_cands, det_n, det_cap, det_rw)?;
             let ant_tail_t = ant_cands
                 .as_ref()
+                .zip(ant_prep.as_ref())
                 .zip(ant_n)
-                .map(|(ac, n)| candidate_tail_slice(ac, n, ant_cap, ant_row_words))
+                .map(|((ac, &(_, cap, rw)), n)| candidate_tail_slice(ac, n, cap, rw))
                 .transpose()?
                 .flatten();
             let (det_tail_h, ant_tail_h) = if det_tail_t.is_some() || ant_tail_t.is_some() {
@@ -718,7 +699,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
             let dfl_margin = omni.detect_head.dfl_margin;
             let detections = decode_cands_with_tail(
-                &det_cands_h,
+                &det_h,
                 det_tail_h.as_deref(),
                 det_n,
                 det_cap,
@@ -726,12 +707,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 &self.nms,
                 dfl_margin,
             );
-            let anticipated_detections = match (&ant_cands_h, ant_n) {
-                (Some(ac_h), Some(n)) => decode_cands_with_tail(
-                    ac_h,
+            let anticipated_detections = match (&ant_h, ant_n, &ant_prep) {
+                (Some(h), Some(n), Some((_, cap, _))) => decode_cands_with_tail(
+                    h,
                     ant_tail_h.as_deref(),
                     n,
-                    ant_cap,
+                    *cap,
                     ant.head_mode,
                     &self.nms,
                     dfl_margin,

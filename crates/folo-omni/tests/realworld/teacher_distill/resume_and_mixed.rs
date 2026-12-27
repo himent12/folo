@@ -81,22 +81,11 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
     let ckpt = run_dir.join("weights/last.folo");
     assert!(ckpt.is_file());
 
-    assert!(
-        OmniTrainer::resume_with_config(&ckpt, cfg_full.clone(), raw_ds.clone(), None, None)
-            .unwrap()
-            .run(None, None)
-            .is_err()
-    );
-    assert!(
-        OmniTrainer::resume_with_config(&ckpt, cfg_full.clone(), raw_ds.clone(), None, None)
-            .unwrap()
-            .with_vision_teacher(mk_teacher(999))
-            .is_err()
-    );
-    let mut res_ok = OmniTrainer::resume_with_config(&ckpt, cfg_full, raw_ds.clone(), None, None)
-        .unwrap()
-        .with_vision_teacher(mk_teacher(512))
-        .unwrap();
+    let resume =
+        || OmniTrainer::resume_with_config(&ckpt, cfg_full.clone(), raw_ds.clone(), None, None).unwrap();
+    assert!(resume().run(None, None).is_err());
+    assert!(resume().with_vision_teacher(mk_teacher(999)).is_err());
+    let mut res_ok = resume().with_vision_teacher(mk_teacher(512)).unwrap();
     let sum_resumed = res_ok.run(None, None).unwrap();
     assert_eq!(sum_full.final_train_loss.total.to_bits(), sum_resumed.final_train_loss.total.to_bits());
     assert_named_bits_eq(

@@ -8,7 +8,7 @@ use folo_core::{Device, Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace};
 use folo_nn::Module;
 use folo_test_support::TestDir;
-use folo_world::{SymlogTwoHot, WorldActionConfig};
+use folo_world::SymlogTwoHot;
 
 use folo_omni::rl::{
     OmniRlFeatureMode, expected_q_actor_loss, extract_rl_features_from_ctx_mode,
@@ -24,16 +24,38 @@ use folo_omni::{
 };
 
 use super::{
-    assert_close, batched_eng, check_param_grads, disc_space, gpu, make_tiny_model, map_err, new_ac,
-    new_model, perturb_critic_out_weights, rollout_reset, small_sota_ac_cfg, synthetic_ctx, test_images,
-    tiny_disc_cfg,
+    assert_close, assert_pairs_close, batched_eng, check_param_grads, cont_act, disc_act, disc_space, gpu,
+    make_tiny_model, map_err, new_ac, new_model, perturb_critic_out_weights, rollout_reset,
+    small_sota_ac_cfg, synthetic_ctx, test_images, tiny_disc_cfg,
 };
+
+fn base_ac_cfg(
+    feature_dim: usize,
+    action: folo_world::WorldActionConfig,
+    hidden_dim: usize,
+    num_layers: usize,
+    num_critics: usize,
+    twohot: Option<(usize, f32)>,
+) -> OmniActorCriticConfig {
+    let mut c = OmniActorCriticConfig {
+        feature_dim,
+        action,
+        hidden_dim,
+        num_layers,
+        num_critics,
+        ..Default::default()
+    };
+    if let Some((bins, bound)) = twohot {
+        c.twohot = SymlogTwoHot::new(bins, bound).unwrap();
+    }
+    c
+}
 
 #[test]
 fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
     // 1. LegacyPool layouts, state/ctx/future/batched parity, zero-init invariants.
     for mem_ch in [0usize, 8] {
-        let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, mem_ch, 11);
+        let model = make_tiny_model(disc_act(4), 2, mem_ch, 11);
         let ac_cfg = OmniActorCriticConfig::for_model(model.config())
             .with_hidden_dim(32)
             .with_num_layers(2)
@@ -62,13 +84,7 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
             &[1, expected_dim]
         );
 
-        let mut bat = batched_eng(
-            make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, mem_ch, 11),
-            4,
-            1,
-            true,
-            7,
-        );
+        let mut bat = batched_eng(make_tiny_model(disc_act(4), 2, mem_ch, 11), 4, 1, true, 7);
         bat.reset_from_rollout_state(st).unwrap();
         let f_bat = extract_rl_features_from_batched_state(bat.omni_model(), bat.state(), Some(2)).unwrap();
         assert_close(&f_bat.as_tensor().narrow(0, 0, 1).unwrap(), f_st.as_tensor(), 1e-5, 1e-5, "batched[0]");
@@ -200,33 +216,30 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
     let twohot = SymlogTwoHot::new(31, 12.0).unwrap();
     let ac = OmniActorCritic::new(
         OmniActorCriticConfig {
-            feature_dim: 8,
-            action: WorldActionConfig::Discrete { num_actions: 3 },
-            hidden_dim: 16,
-            num_layers: 1,
-            num_critics: 2,
             critic_agg: OmniCriticAgg::Min,
             twohot,
-            ..Default::default()
+            ..base_ac_cfg(8, disc_act(3), 16, 1, 2, None)
         },
         &mut rng,
     )
     .unwrap();
     let logits = Tensor::randn([5, 31], 0.0, 0.8, &mut rng);
     let targets = Tensor::from_vec(vec![-50.0f32, -1.5, 0.0, 3.25, 120.0], [5]).unwrap();
-    assert_close(
-        &ac.decode_critic_logits(&logits).unwrap(),
-        &twohot.decode_expectation(&logits).unwrap(),
+    assert_pairs_close(
+        &[
+            (
+                &ac.decode_critic_logits(&logits).unwrap(),
+                &twohot.decode_expectation(&logits).unwrap(),
+                "twohot decode",
+            ),
+            (
+                &ac.twohot_loss_from_logits(&logits, &targets, None).unwrap(),
+                &twohot.loss(&logits, &targets).unwrap(),
+                "twohot loss",
+            ),
+        ],
         1e-5,
         1e-5,
-        "twohot decode",
-    );
-    assert_close(
-        &ac.twohot_loss_from_logits(&logits, &targets, None).unwrap(),
-        &twohot.loss(&logits, &targets).unwrap(),
-        1e-5,
-        1e-5,
-        "twohot loss",
     );
 }
 
@@ -237,16 +250,7 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
     // 1. Discrete & continuous actors + twin V-critics.
     let mut rng = Rng::seed(1001);
     let ac_d = OmniActorCritic::new(
-        OmniActorCriticConfig {
-            feature_dim: 6,
-            action: WorldActionConfig::Discrete { num_actions: 4 },
-            hidden_dim: 8,
-            num_layers: 2,
-            num_critics: 2,
-            unimix: 0.05,
-            twohot: SymlogTwoHot::new(15, 8.0).unwrap(),
-            ..Default::default()
-        },
+        OmniActorCriticConfig { unimix: 0.05, ..base_ac_cfg(6, disc_act(4), 8, 2, 2, Some((15, 8.0))) },
         &mut rng,
     )
     .unwrap();
@@ -269,15 +273,18 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
     let weights = Tensor::from_vec(vec![1.0f32, 0.8, 0.6], [3]).unwrap();
     let c_loss = |f: &Tensor| {
         let ls = ac_d.forward_critic_logits(f).map_err(|e| map_err("crit", e))?;
-        let l0 =
-            ac_d.twohot_loss_from_logits(&ls[0], &targets, Some(&weights)).map_err(|e| map_err("c0", e))?;
-        let r0 =
-            ac_d.twohot_loss_from_logits(&ls[0], &slow_v, Some(&weights)).map_err(|e| map_err("r0", e))?;
-        let l1 =
-            ac_d.twohot_loss_from_logits(&ls[1], &targets, Some(&weights)).map_err(|e| map_err("c1", e))?;
-        let r1 =
-            ac_d.twohot_loss_from_logits(&ls[1], &slow_v, Some(&weights)).map_err(|e| map_err("r1", e))?;
-        l0.add(&r0)?.add(&l1)?.add(&r1)?.mul_scalar(0.5)
+        let mut acc: Option<Tensor> = None;
+        for l in &ls {
+            for tgt in [&targets, &slow_v] {
+                let term =
+                    ac_d.twohot_loss_from_logits(l, tgt, Some(&weights)).map_err(|e| map_err("twohot", e))?;
+                acc = Some(match acc {
+                    Some(prev) => prev.add(&term)?,
+                    None => term,
+                });
+            }
+        }
+        acc.unwrap().mul_scalar(0.5)
     };
     grad_check_with(|ins| c_loss(&ins[0]), std::slice::from_ref(&feats6), &gc).unwrap();
     check_param_grads(&ac_d.critics.parameters(), || c_loss(&feats6).unwrap(), 1e-3, 3e-3, 2e-2);
@@ -289,18 +296,7 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
         high: vec![2.0, 3.0],
         names: vec!["x".into(), "y".into()],
     };
-    let ac_c = OmniActorCritic::new(
-        OmniActorCriticConfig {
-            feature_dim: 6,
-            action: WorldActionConfig::Continuous { dim: 2 },
-            hidden_dim: 8,
-            num_layers: 2,
-            num_critics: 2,
-            ..Default::default()
-        },
-        &mut rng,
-    )
-    .unwrap();
+    let ac_c = OmniActorCritic::new(base_ac_cfg(6, cont_act(2), 8, 2, 2, None), &mut rng).unwrap();
     let raw_u = Tensor::randn([3, 2], 0.0, 0.6, &mut rng);
     let cont_loss = |f: &Tensor| {
         let dist = ac_c.forward_actor(f).map_err(|e| map_err("c_act", e))?;
@@ -374,16 +370,10 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
 
     let ac_q = OmniActorCritic::new(
         OmniActorCriticConfig {
-            feature_dim: 8,
-            action: WorldActionConfig::Discrete { num_actions: 4 },
-            hidden_dim: 16,
-            num_layers: 2,
-            num_critics: 2,
-            twohot: SymlogTwoHot::new(15, 8.0).unwrap(),
             simnorm_groups: 4,
             use_q_critic: true,
             unimix: 0.02,
-            ..Default::default()
+            ..base_ac_cfg(8, disc_act(4), 16, 2, 2, Some((15, 8.0)))
         },
         &mut rng,
     )
@@ -408,66 +398,29 @@ fn finite_difference_grad_checks_actors_critics_geospatial_simnorm_and_expected_
         let _ng = no_grad();
         ac_q.forward_actor(&feats8).unwrap().discrete_probs().unwrap().detach()
     };
-    grad_check_with(
-        |ins| {
-            Ok(expected_q_actor_loss(
-                &ac_q.forward_actor(&ins[0]).map_err(|e| map_err("eq", e))?,
-                &q_vals,
-                Some(&pi_fixed),
-                2.0,
-                0.05,
-                0.0,
-                true,
-                Some(&weights),
-            )
+    let eq_loss = |f: &Tensor, pi: &Tensor, scale: f32, ent: f32, clip: f32, norm: bool| {
+        let dist = ac_q.forward_actor(f).map_err(|e| map_err("eq", e))?;
+        Ok(expected_q_actor_loss(&dist, &q_vals, Some(pi), scale, ent, clip, norm, Some(&weights))
             .map_err(|e| map_err("eql", e))?
             .0)
-        },
+    };
+    grad_check_with(
+        |ins| eq_loss(&ins[0], &pi_fixed, 2.0, 0.05, 0.0, true),
         std::slice::from_ref(&feats8),
         &gc,
     )
     .unwrap();
-    check_param_grads(
-        &ac_q.actor.parameters(),
-        || {
-            expected_q_actor_loss(
-                &ac_q.forward_actor(&feats8).unwrap(),
-                &q_vals,
-                Some(&pi_fixed),
-                2.0,
-                0.05,
-                0.0,
-                true,
-                Some(&weights),
-            )
-            .unwrap()
-            .0
-        },
-        1e-3,
-        3e-3,
-        2e-2,
-    );
     let pi_old = Tensor::full([3, 4], 0.25);
-    check_param_grads(
-        &ac_q.actor.parameters(),
-        || {
-            expected_q_actor_loss(
-                &ac_q.forward_actor(&feats8).unwrap(),
-                &q_vals,
-                Some(&pi_old),
-                1.5,
-                0.02,
-                0.2,
-                false,
-                Some(&weights),
-            )
-            .unwrap()
-            .0
-        },
-        1e-3,
-        3e-3,
-        2e-2,
-    );
+    for (pi, scale, ent, clip, norm) in [(&pi_fixed, 2.0, 0.05, 0.0, true), (&pi_old, 1.5, 0.02, 0.2, false)]
+    {
+        check_param_grads(
+            &ac_q.actor.parameters(),
+            || eq_loss(&feats8, pi, scale, ent, clip, norm).unwrap(),
+            1e-3,
+            3e-3,
+            2e-2,
+        );
+    }
 }
 
 #[test]
@@ -476,9 +429,9 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
     let frames = test_images(32, 32, &[2, 5]);
 
     for (act_cfg, space, sota) in [
-        (WorldActionConfig::Discrete { num_actions: 4 }, disc_space(4), false),
+        (disc_act(4), disc_space(4), false),
         (
-            WorldActionConfig::Continuous { dim: 2 },
+            cont_act(2),
             ActionSpace::Continuous {
                 dim: 2,
                 low: vec![-1.0, -2.0],
@@ -487,7 +440,7 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
             },
             false,
         ),
-        (WorldActionConfig::Discrete { num_actions: 4 }, disc_space(4), true),
+        (disc_act(4), disc_space(4), true),
     ] {
         let m_cpu = make_tiny_model(act_cfg, 2, 8, 55);
         let mut m_gpu = m_cpu.clone_weights().unwrap();
@@ -621,14 +574,8 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
     let cases = [
         (
             OmniActorCriticConfig {
-                feature_dim: 24,
-                action: WorldActionConfig::Discrete { num_actions: 5 },
-                hidden_dim: 32,
-                num_layers: 2,
-                num_critics: 3,
                 critic_agg: OmniCriticAgg::Min,
-                twohot: SymlogTwoHot::new(21, 10.0).unwrap(),
-                ..Default::default()
+                ..base_ac_cfg(24, disc_act(5), 32, 2, 3, Some((21, 10.0)))
             },
             d_space.clone(),
             1u32,
@@ -636,14 +583,8 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
         ),
         (
             OmniActorCriticConfig {
-                feature_dim: 24,
-                action: WorldActionConfig::Continuous { dim: 3 },
-                hidden_dim: 32,
-                num_layers: 2,
-                num_critics: 3,
                 critic_agg: OmniCriticAgg::Mean,
-                twohot: SymlogTwoHot::new(21, 10.0).unwrap(),
-                ..Default::default()
+                ..base_ac_cfg(24, cont_act(3), 32, 2, 3, Some((21, 10.0)))
             },
             c_space,
             1,
@@ -651,16 +592,10 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
         ),
         (
             OmniActorCriticConfig {
-                feature_dim: 40,
-                action: WorldActionConfig::Discrete { num_actions: 5 },
-                hidden_dim: 32,
-                num_layers: 2,
-                num_critics: 2,
-                twohot: SymlogTwoHot::new(21, 10.0).unwrap(),
                 feature_mode: OmniRlFeatureMode::GeoSpatial,
                 simnorm_groups: 8,
                 use_q_critic: true,
-                ..Default::default()
+                ..base_ac_cfg(40, disc_act(5), 32, 2, 2, Some((21, 10.0)))
             },
             d_space.clone(),
             2,
@@ -692,41 +627,24 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
         let (ld, _) = load_omni_actor_critic(&path, Device::Cpu).unwrap();
         let feats = Tensor::randn([4, cfg.feature_dim], 0.0, 1.0, &mut rng);
         for loaded in [&lb, &ld] {
-            assert_close(
-                &loaded.predict_value(&feats).unwrap(),
-                &model.predict_value(&feats).unwrap(),
-                0.0,
-                0.0,
-                "val",
-            );
-            assert_close(
+            let eq0 = |a: &Tensor, b: &Tensor, lbl: &str| assert_close(a, b, 0.0, 0.0, lbl);
+            eq0(&loaded.predict_value(&feats).unwrap(), &model.predict_value(&feats).unwrap(), "val");
+            eq0(
                 &loaded.forward_actor(&feats).unwrap().entropy().unwrap(),
                 &model.forward_actor(&feats).unwrap().entropy().unwrap(),
-                0.0,
-                0.0,
                 "ent",
             );
             if cfg.use_q_critic {
-                assert_close(
-                    &loaded.predict_q_values(&feats).unwrap(),
-                    &model.predict_q_values(&feats).unwrap(),
-                    0.0,
-                    0.0,
-                    "q",
-                );
-                assert_close(
+                eq0(&loaded.predict_q_values(&feats).unwrap(), &model.predict_q_values(&feats).unwrap(), "q");
+                eq0(
                     &loaded.predict_target_q_values(&feats).unwrap(),
                     &model.predict_target_q_values(&feats).unwrap(),
-                    0.0,
-                    0.0,
                     "tq",
                 );
             } else {
-                assert_close(
+                eq0(
                     &loaded.predict_target_value(&feats).unwrap(),
                     &model.predict_target_value(&feats).unwrap(),
-                    0.0,
-                    0.0,
                     "tv",
                 );
             }
@@ -766,7 +684,7 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
     }
     assert!(mk_meta(3, v1).validate().is_err());
 
-    let om = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 1, 0, 5);
+    let om = make_tiny_model(disc_act(4), 1, 0, 5);
     let ometa =
         folo_omni::OmniWeightsMeta::new(om.config().clone(), folo_world::OdeSolver::Euler, 1, None).unwrap();
     assert!(

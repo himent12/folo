@@ -119,12 +119,16 @@ fn splice_gap_memory(
         merge[lane as usize] = (batch + pos) as u32;
     }
     let m_idx = u32_idx_on(&merge, device)?;
-    if device.is_cpu() && base.dtype() == DType::F16 && base.requires_grad() && folo_core::is_grad_enabled() {
-        Ok(Tensor::cat(&[match_dtype(&base, DType::F32)?, match_dtype(&updates, DType::F32)?], 0)?
-            .index_select(0, &m_idx)?)
+    let dt = if device.is_cpu()
+        && base.dtype() == DType::F16
+        && base.requires_grad()
+        && folo_core::is_grad_enabled()
+    {
+        DType::F32
     } else {
-        Ok(Tensor::cat(&[base.clone(), match_dtype(&updates, base.dtype())?], 0)?.index_select(0, &m_idx)?)
-    }
+        base.dtype()
+    };
+    Ok(Tensor::cat(&[match_dtype(&base, dt)?, match_dtype(&updates, dt)?], 0)?.index_select(0, &m_idx)?)
 }
 
 impl SustainedOcclusionState {
@@ -164,23 +168,25 @@ impl SustainedOcclusionState {
         let mut gap_lanes = Vec::new();
         let mut gap_rects = Vec::new();
 
-        if want_occ {
+        if want_occ || sampled_gap > 0 {
+            let prob = if want_occ { ocfg.sustained_occlusion_prob } else { 0.5 };
             for (bi, slot) in lanes.iter_mut().enumerate() {
-                if ocfg.sustained_occlusion_prob >= 1.0 || rng.next_f32() < ocfg.sustained_occlusion_prob {
+                if (want_occ && prob >= 1.0) || rng.next_f32() < prob {
                     let rect =
                         pick_lane_target_rect(batch, bi, l - 1, span_end_t, [h, w], pad, use_boxes, rng);
-                    let occ_start_t = l;
-                    let occ_end_t = if bptt_steps >= 3 {
-                        l.saturating_add(sampled_gap).saturating_add(bptt_steps - 1)
+                    let extra = if !want_occ {
+                        bptt_steps
+                    } else if bptt_steps >= 3 {
+                        bptt_steps - 1
                     } else if rng.next_f32() < 0.5 {
-                        l.saturating_add(sampled_gap).saturating_add(1)
+                        1
                     } else {
-                        l.saturating_add(sampled_gap).saturating_add(2)
+                        2
                     };
                     *slot = Some(LaneOcclusionSpan {
                         rect,
-                        occ_start_t,
-                        occ_end_t,
+                        occ_start_t: l,
+                        occ_end_t: l.saturating_add(sampled_gap).saturating_add(extra),
                         gap_steps: sampled_gap,
                         active: true,
                     });
@@ -188,27 +194,6 @@ impl SustainedOcclusionState {
                         gap_lanes.push(bi as u32);
                         gap_rects.push(rect);
                     }
-                }
-            }
-        } else if sampled_gap > 0 {
-            // Gap-only mode (`sustained_occlusion_prob == 0`, `memory_gap_steps_max > 0`):
-            // populate `lanes` so post-gap context slots `k >= 1` are masked consistently with the
-            // detached memory gap instead of leaking the visible target in `ctx`.
-            for (bi, slot) in lanes.iter_mut().enumerate() {
-                if rng.next_f32() < 0.5 {
-                    let rect =
-                        pick_lane_target_rect(batch, bi, l - 1, span_end_t, [h, w], pad, use_boxes, rng);
-                    let occ_start_t = l;
-                    let occ_end_t = l.saturating_add(sampled_gap).saturating_add(bptt_steps);
-                    *slot = Some(LaneOcclusionSpan {
-                        rect,
-                        occ_start_t,
-                        occ_end_t,
-                        gap_steps: sampled_gap,
-                        active: true,
-                    });
-                    gap_lanes.push(bi as u32);
-                    gap_rects.push(rect);
                 }
             }
         }
@@ -346,7 +331,7 @@ impl SustainedOcclusionState {
         let b = self.lanes.len();
         let k_gap = active_lanes.len();
         let all_lanes = k_gap == b && active_lanes.iter().enumerate().all(|(i, &l)| l as usize == i);
-        let (h_gap_out, _) = {
+        let h_gap_out = {
             let _ng = no_grad();
             let (ctx_sub, h_sub) = if all_lanes {
                 (cue_ctx.detach(), h_after_cue.detach())
@@ -365,18 +350,14 @@ impl SustainedOcclusionState {
                 self.pixel_fill,
             )?;
             let prior_cond = match &model.object_prior {
-                Some(injector) => {
-                    let pctx = model.extract_perception_context(&occ_ctx)?;
-                    let (_, cond) = injector.forward(&pctx)?;
-                    Some(cond)
-                }
+                Some(injector) => Some(injector.forward(&model.extract_perception_context(&occ_ctx)?)?.1),
                 None => None,
             };
             let z0 = Tensor::zeros_with([k_gap, self.c_z, h, w], DType::F32, device)?;
             let t0 = Tensor::zeros_with([k_gap], DType::F32, device)?;
             let tau0 = Tensor::zeros_with([k_gap], DType::F32, device)?;
             let null_act = null_action_window(&model.config().action, k_gap, self.context_len, device)?;
-            let h_carried = model.dynamics.roll_memory_gap_no_grad(
+            model.dynamics.roll_memory_gap_no_grad(
                 &z0,
                 &occ_ctx,
                 &t0,
@@ -385,8 +366,7 @@ impl SustainedOcclusionState {
                 &h_sub,
                 prior_cond.as_ref(),
                 self.gap_steps,
-            )?;
-            (h_carried, ())
+            )?
         };
 
         if all_lanes {

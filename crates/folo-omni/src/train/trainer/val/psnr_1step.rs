@@ -17,7 +17,8 @@ use folo_world::WorldActionConfig;
 use super::super::OmniTrainer;
 use super::{U8_TO_NEG_ONE_ONE, append_image_planar_lut, fit_frame};
 use crate::engine::sampler::sample_next_frame_omni_opts;
-use crate::error::{OmniError, Result, bail_omni, ensure_omni};
+use crate::engine::to_cpu_f32_vec;
+use crate::error::{Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::FoloOmniModel;
 
 #[inline]
@@ -86,11 +87,8 @@ impl OmniTrainer {
                 }
                 ActionSpace::Continuous { dim, .. } => {
                     let acts = &trans.actions_continuous;
-                    let expected_vals = expected_trans.checked_mul(*dim).ok_or_else(|| {
-                        OmniError::Invalid(format!(
-                            "val episode {ep}: continuous actions length {expected_trans} * {dim} overflows usize"
-                        ))
-                    })?;
+                    let expected_vals =
+                        check_mul_usize("val_psnr_1step", "expected_trans * dim", expected_trans, *dim)?;
                     ensure_omni!(
                         acts.len() == expected_vals,
                         "val episode {ep}: continuous actions len {} != expected {expected_vals}",
@@ -197,18 +195,12 @@ impl OmniTrainer {
                     false,
                 )?;
 
-                // Check the unmodified endpoint even when conversion to RGB
-                // would hide an infinity. Without feedback the byte converter
-                // already clamps the raw values, so one readback suffices.
-                let read = |t: &Tensor| -> Result<Vec<f32>> {
-                    Ok(t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
-                };
-                let mut values = read(&sampled.raw_frame)?;
+                let mut values = to_cpu_f32_vec(&sampled.raw_frame)?;
                 if !values.iter().all(|v| v.is_finite()) {
                     return Ok(None);
                 }
                 if self.cfg.sample.uses_rgb_feedback() {
-                    values = read(&sampled.frame)?;
+                    values = to_cpu_f32_vec(&sampled.frame)?;
                     if !values.iter().all(|v| v.is_finite()) {
                         return Ok(None);
                     }
@@ -291,7 +283,9 @@ mod tests {
     use folo_api::OmniTrainMode;
     use folo_core::Device;
     use folo_core::rng::Rng;
-    use folo_data::world::{ActionSpace, DoneFlag, EpisodeTransitions, WorldDataset};
+    use folo_data::world::{
+        ActionSpace, DoneFlag, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, WorldDataset,
+    };
     use folo_data::{Image, Split};
     use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
@@ -300,77 +294,38 @@ mod tests {
     use crate::model::FoloOmniModel;
     use crate::train::{OmniTrainConfig, OmniTrainer};
 
-    struct ContValDs {
-        space: ActionSpace,
-        frames: Vec<Image>,
-        trans: EpisodeTransitions,
-    }
-    impl ContValDs {
-        fn new(
-            n: usize,
-            actions_continuous: Vec<f32>,
-            rewards: Option<Vec<f32>>,
-            dones: Option<Vec<DoneFlag>>,
-        ) -> Self {
-            Self {
-                space: ActionSpace::Continuous {
-                    dim: 2,
-                    names: vec!["dx".into(), "dy".into()],
-                    low: vec![-1.0; 2],
-                    high: vec![1.0; 2],
-                },
+    fn cont_val_ds(
+        n: usize,
+        actions_continuous: Vec<f32>,
+        rewards: Option<Vec<f32>>,
+        dones: Option<Vec<DoneFlag>>,
+    ) -> Arc<dyn WorldDataset> {
+        Arc::new(InMemoryWorldDataset {
+            split: Split::Val,
+            action_space: ActionSpace::Continuous {
+                dim: 2,
+                names: vec!["dx".into(), "dy".into()],
+                low: vec![-1.0; 2],
+                high: vec![1.0; 2],
+            },
+            fps: 10.0,
+            resolution: [32, 32],
+            has_rewards: rewards.is_some(),
+            has_dones: dones.is_some(),
+            episodes: vec![InMemoryEpisode {
+                id: "ep_cont_0".into(),
                 frames: (0..n)
                     .map(|i| Image { width: 32, height: 32, data: vec![(32 + i * 20) as u8; 32 * 32 * 3] })
                     .collect(),
-                trans: EpisodeTransitions {
+                transitions: EpisodeTransitions {
                     actions_discrete: Vec::new(),
                     actions_continuous,
                     rewards,
                     dones,
                 },
-            }
-        }
-    }
-    impl WorldDataset for ContValDs {
-        fn split(&self) -> Split {
-            Split::Val
-        }
-        fn len(&self) -> usize {
-            1
-        }
-        fn episode_len(&self, _: usize) -> usize {
-            self.frames.len()
-        }
-        fn episode_id(&self, _: usize) -> &str {
-            "ep_cont_0"
-        }
-        fn action_space(&self) -> &ActionSpace {
-            &self.space
-        }
-        fn fps(&self) -> f32 {
-            10.0
-        }
-        fn resolution(&self) -> [u32; 2] {
-            [32, 32]
-        }
-        fn episode_resolution(&self, _: usize) -> [u32; 2] {
-            [32, 32]
-        }
-        fn has_rewards(&self) -> bool {
-            self.trans.rewards.is_some()
-        }
-        fn has_dones(&self) -> bool {
-            self.trans.dones.is_some()
-        }
-        fn get_frame(&self, _: usize, f: usize) -> folo_data::Result<Image> {
-            Ok(self.frames[f].clone())
-        }
-        fn get_transitions(&self, _: usize) -> folo_data::Result<EpisodeTransitions> {
-            Ok(self.trans.clone())
-        }
-        fn get_meta_json(&self, _: usize) -> folo_data::Result<Option<String>> {
-            Ok(None)
-        }
+                meta_json: None,
+            }],
+        })
     }
 
     #[test]
@@ -383,8 +338,7 @@ mod tests {
             WorldActionConfig::Continuous { dim: 2 },
         )
         .with_reward_done(false);
-        let valid_ds: Arc<dyn WorldDataset> =
-            Arc::new(ContValDs::new(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, None));
+        let valid_ds = cont_val_ds(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, None);
         let run = |val_ds: Arc<dyn WorldDataset>, val_horizon: usize| {
             let cfg = OmniTrainConfig {
                 mode: OmniTrainMode::WorldSelfSupervised,
@@ -409,25 +363,21 @@ mod tests {
             .run_validation()
         };
         for (ds, h, needle) in [
-            (ContValDs::new(4, vec![0.1, f32::NAN, 0.3, 0.4, -0.5, 0.2], None, None), 1, "transition 0"),
+            (cont_val_ds(4, vec![0.1, f32::NAN, 0.3, 0.4, -0.5, 0.2], None, None), 1, "transition 0"),
+            (cont_val_ds(4, vec![0.1, -0.2, f32::INFINITY, 0.4, -0.5, 0.2], None, None), 1, "transition 1"),
             (
-                ContValDs::new(4, vec![0.1, -0.2, f32::INFINITY, 0.4, -0.5, 0.2], None, None),
-                1,
-                "transition 1",
-            ),
-            (
-                ContValDs::new(5, vec![0.1, -0.2, 0.3, 0.4, f32::NAN, 0.2, -0.1, 0.5], None, None),
+                cont_val_ds(5, vec![0.1, -0.2, 0.3, 0.4, f32::NAN, 0.2, -0.1, 0.5], None, None),
                 3,
                 "transition 2",
             ),
-            (ContValDs::new(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], Some(vec![0.0]), None), 1, "rewards"),
+            (cont_val_ds(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], Some(vec![0.0]), None), 1, "rewards"),
             (
-                ContValDs::new(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, Some(vec![DoneFlag::Running])),
+                cont_val_ds(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, Some(vec![DoneFlag::Running])),
                 1,
                 "dones",
             ),
         ] {
-            let err = run(Arc::new(ds), h).unwrap_err();
+            let err = run(ds, h).unwrap_err();
             assert!(
                 matches!(err, OmniError::Invalid(ref s) if s.contains(needle)),
                 "expected `{needle}`, got {err:?}"

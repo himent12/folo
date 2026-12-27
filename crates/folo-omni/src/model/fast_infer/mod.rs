@@ -13,7 +13,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig};
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, check_mul_usize, ensure_omni};
 use crate::model::dynamics::{DynamicsInput, EncoderMidOutput, ObjGrounding, TrunkPath};
 use crate::model::ops::{match_dtype, spatial_max_safe};
 use crate::model::{
@@ -125,16 +125,12 @@ pub(crate) fn validated_total_anchors_for_hw(pixel_hw: [usize; 2], strides: &[u3
             "OmniDetectHead: pixel_hw {pixel_hw:?} is not divisible by level {i} stride {s}"
         );
         let (h, w) = ((ih_u32 / s) as usize, (iw_u32 / s) as usize);
-        let hw = h.checked_mul(w).ok_or_else(|| {
-            OmniError::Invalid(format!("OmniDetectHead: level {i} anchor count {h} * {w} overflows usize"))
-        })?;
+        let hw = check_mul_usize("OmniDetectHead", "level anchor count", h, w)?;
         total = total
             .checked_add(hw)
             .ok_or_else(|| OmniError::Invalid("OmniDetectHead: total anchor count overflows usize".into()))?;
     }
-    let _ = 3usize
-        .checked_mul(total)
-        .ok_or_else(|| OmniError::Invalid("OmniDetectHead: anchor table size overflows usize".into()))?;
+    let _ = check_mul_usize("OmniDetectHead", "anchor table size", 3, total)?;
     Ok(total)
 }
 
@@ -213,10 +209,12 @@ pub(crate) fn upload_rgb8_image_gpu(img: &Image, device: Device) -> Result<Optio
         return Ok(None);
     };
     let (w, h) = (img.width as usize, img.height as usize);
-    let expected = w
-        .checked_mul(h)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| OmniError::Invalid(format!("image dimensions {w}x{h} overflow")))?;
+    let expected = check_mul_usize(
+        "upload_rgb8_image_gpu",
+        "image bytes",
+        check_mul_usize("upload_rgb8_image_gpu", "w*h", w, h)?,
+        3,
+    )?;
     ensure_omni!(
         img.data.len() == expected,
         "image buffer length {} does not match {w}x{h}x3",
@@ -247,24 +245,15 @@ pub(crate) fn rgb8_u8_to_neg_one_gpu(u8_img: &Tensor, device: Device, dtype: DTy
     let ctx = folo_gpu::context_for(device).ok_or_else(|| {
         OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: missing GpuContext for {device:?}"))
     })?;
-    if let Some(out) =
-        folo_gpu::rgb8_hwc_to_chw_affine_batch(&ctx, device, &[u8_img], h, w, 2.0 / 255.0, -1.0, dtype)?
-    {
-        return Ok(out);
-    }
-    if dtype != DType::F32
-        && let Some(out_f32) = folo_gpu::rgb8_hwc_to_chw_affine_batch(
-            &ctx,
-            device,
-            &[u8_img],
-            h,
-            w,
-            2.0 / 255.0,
-            -1.0,
-            DType::F32,
-        )?
-    {
-        return Ok(out_f32.to_dtype(dtype)?);
+    for try_dt in [dtype, DType::F32] {
+        if let Some(out) =
+            folo_gpu::rgb8_hwc_to_chw_affine_batch(&ctx, device, &[u8_img], h, w, 2.0 / 255.0, -1.0, try_dt)?
+        {
+            return Ok(if try_dt == dtype { out } else { out.to_dtype(dtype)? });
+        }
+        if try_dt == DType::F32 {
+            break;
+        }
     }
     Err(OmniError::Invalid("rgb8_u8_to_neg_one_gpu: rgb8_hwc_to_chw_affine_batch rejected layout".into()))
 }
@@ -672,25 +661,7 @@ mod tests {
     use folo_data::Image;
 
     use super::{rgb8_u8_to_neg_one_gpu, upload_rgb8_image_gpu};
-
-    fn private_gpu_with(ord: usize, enable_f16: bool) -> Option<(Device, folo_gpu::GpuContext)> {
-        let mut opts = folo_gpu::GpuOptions::from_env();
-        opts.enable_f16 = enable_f16;
-        let ctx = match folo_gpu::GpuContext::with_options(&opts) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("note: skipping GPU test, no adapter: {e}");
-                return None;
-            }
-        };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-            return None;
-        }
-        let dev = Device::Gpu(ord);
-        folo_gpu::register(ctx.clone(), dev).ok()?;
-        Some((dev, ctx))
-    }
+    use crate::test_util::{private_gpu_with, to_cpu_f32};
 
     fn make_rgb_image(w: u32, h: u32) -> Image {
         let mut data: Vec<u8> =
@@ -701,12 +672,6 @@ mod tests {
             }
         }
         Image::from_raw(w, h, data).unwrap()
-    }
-
-    fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
-        let cpu = t.to_device(Device::Cpu).unwrap();
-        let f32_t = if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32).unwrap() };
-        f32_t.to_vec::<f32>().unwrap()
     }
 
     fn legacy_rgb8_to_neg_one(
@@ -726,7 +691,7 @@ mod tests {
 
     #[test]
     fn rgb8_u8_to_neg_one_gpu_matches_legacy_three_op_path_in_single_dispatch() {
-        let Some((dev, ctx)) = private_gpu_with(252, true) else { return };
+        let Some((dev, ctx)) = private_gpu_with(252, Some(true)) else { return };
         let mut dtypes = vec![DType::F32];
         if ctx.caps().shader_f16 {
             dtypes.push(DType::F16);
@@ -756,7 +721,7 @@ mod tests {
 
     #[test]
     fn rgb8_u8_to_neg_one_gpu_f16_falls_back_cleanly_without_shader_f16() {
-        let Some((dev, ctx)) = private_gpu_with(253, false) else { return };
+        let Some((dev, ctx)) = private_gpu_with(253, Some(false)) else { return };
         assert!(!ctx.caps().shader_f16);
         let img = make_rgb_image(8, 8);
         let u8_img = upload_rgb8_image_gpu(&img, dev).unwrap().unwrap();

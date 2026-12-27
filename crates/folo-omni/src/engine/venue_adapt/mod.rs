@@ -36,20 +36,15 @@ use super::{OmniModel, cast_dtype_device, check_tensor_spec, to_cpu_f32_vec};
 use crate::error::{
     OmniError, Result, builder_setters, check_nonneg_f32, check_pos_f32, check_range_usize, ensure_omni,
 };
+use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniNeckFeatures};
 
 /// Probability clamp epsilon used when computing binary Shannon entropy `-p ln p - (1 - p) ln(1 - p)`.
 const ENTROPY_PROB_EPS: f32 = 1e-6;
-
 /// Maximum validated adaptation steps per [`adapt_group_norm_affine`] call.
 const MAX_ADAPT_STEPS: usize = 32;
-
 /// Maximum validated batch size per [`adapt_group_norm_affine`] step.
 const MAX_ADAPT_BATCH_SIZE: usize = 32;
-
-fn as_f32(t: &Tensor) -> Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t.clone()) } else { Ok(t.to_dtype(DType::F32)?) }
-}
 
 fn acc_add(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> {
     *acc = Some(match acc.take() {
@@ -333,20 +328,16 @@ fn encode_unlabeled_frames<M: OmniModel>(
     ensure_omni!(!frames.is_empty(), "adapt_group_norm_affine: unlabeled_frames must not be empty");
     let (c_z, ds, _, _) = helpers::validate_omni_model_codec(model, "adapt_group_norm_affine")?;
 
-    let mut expected_wh: Option<(u32, u32)> = None;
+    let (px_w_u32, px_h_u32) = (frames[0].width, frames[0].height);
     for (idx, frame) in frames.iter().enumerate() {
         validate_rgb_image(frame, &format!("adapt_group_norm_affine: frame[{idx}]"))?;
-        match expected_wh {
-            Some((ew, eh)) => ensure_omni!(
-                frame.width == ew && frame.height == eh,
-                "adapt_group_norm_affine: frame[{idx}] resolution {}x{} != frame[0] resolution {ew}x{eh}",
-                frame.width,
-                frame.height
-            ),
-            None => expected_wh = Some((frame.width, frame.height)),
-        }
+        ensure_omni!(
+            frame.width == px_w_u32 && frame.height == px_h_u32,
+            "adapt_group_norm_affine: frame[{idx}] resolution {}x{} != frame[0] resolution {px_w_u32}x{px_h_u32}",
+            frame.width,
+            frame.height
+        );
     }
-    let (px_w_u32, px_h_u32) = expected_wh.expect("non-empty frames checked");
     let (px_w, px_h) = (px_w_u32 as usize, px_h_u32 as usize);
     ensure_omni!(
         px_w.is_multiple_of(ds) && px_h.is_multiple_of(ds),
@@ -393,16 +384,16 @@ fn extract_cls_logits_from_neck(
     if omni.detect_head.head_mode() == HeadMode::O2o {
         Ok(omni.detect_head.forward_with_cls_maps_mode(neck, pixel_hw, true)?.0.cls_raw)
     } else {
-        let maps = omni.detect_head.forward_cls_maps_only(neck)?;
+        let flatten = |m: Tensor| -> Result<Tensor> {
+            let (b, nc, h, w) = m.dims4()?;
+            Ok(m.reshape([b, nc, h * w])?)
+        };
         let mut flat = Vec::with_capacity(4);
         if let (Some(n2), Some(p2)) = (&neck.n2, &omni.detect_head.p2_level) {
-            let m2 = p2.cls_branch.forward_with_feat(n2)?.0;
-            let (b, nc, h, w) = m2.dims4()?;
-            flat.push(m2.reshape([b, nc, h * w])?);
+            flat.push(flatten(p2.cls_branch.forward_with_feat(n2)?.0)?);
         }
-        for m in maps {
-            let (b, nc, h, w) = m.dims4()?;
-            flat.push(m.reshape([b, nc, h * w])?);
+        for m in omni.detect_head.forward_cls_maps_only(neck)? {
+            flat.push(flatten(m)?);
         }
         Ok(Tensor::cat(&flat, 2)?)
     }
@@ -415,7 +406,7 @@ fn extract_cls_logits_from_neck(
 /// `[1e-6, 1 - 1e-6]`, plus a detached `logits - logits` guard so `NaN` or `±Inf` logits poison
 /// the returned numerator with `NaN` rather than being silently saturated by `sigmoid`/`clamp`.
 fn weighted_binary_entropy_parts(cls_logits: &Tensor, min_conf_margin: f32) -> Result<(Tensor, Tensor)> {
-    let logits_f32 = as_f32(cls_logits)?;
+    let logits_f32 = match_dtype(cls_logits, DType::F32)?;
     let det_logits = logits_f32.detach();
     let finite_guard = det_logits.sub(&det_logits)?;
     let p = logits_f32.sigmoid()?.clamp(ENTROPY_PROB_EPS, 1.0 - ENTROPY_PROB_EPS)?;
@@ -589,7 +580,7 @@ fn measure_param_shift_and_check_finite(
     let mut param_check_sq: Option<Tensor> = None;
 
     for ((_, p), (_, p0)) in target_params.iter().zip(&snapshot.entries) {
-        let (p_f32, p0_f32) = (as_f32(p)?, as_f32(p0)?);
+        let (p_f32, p0_f32) = (match_dtype(p, DType::F32)?, match_dtype(p0, DType::F32)?);
         acc_add(&mut param_check_sq, p_f32.square()?.sum_all()?)?;
         sq_parts.push(p_f32.sub(&p0_f32)?.square()?.sum_all()?.reshape([1])?);
     }
@@ -673,7 +664,7 @@ pub fn adapt_group_norm_affine<M: OmniModel>(
                 let _ng = no_grad();
                 target_params
                     .iter()
-                    .map(|(_, p)| deep_clone_detached(&as_f32(p)?))
+                    .map(|(_, p)| deep_clone_detached(&match_dtype(p, DType::F32)?))
                     .collect::<Result<Vec<_>>>()
             })
             .transpose()?;
@@ -692,7 +683,13 @@ pub fn adapt_group_norm_affine<M: OmniModel>(
                     if cfg.anchor_l2 > 0.0 {
                         let mut l2_acc: Option<Tensor> = None;
                         for ((_, p), (_, p0)) in target_params.iter().zip(&guard.snapshot.entries) {
-                            acc_add(&mut l2_acc, as_f32(p)?.sub(&as_f32(p0)?)?.square()?.sum_all()?)?;
+                            acc_add(
+                                &mut l2_acc,
+                                match_dtype(p, DType::F32)?
+                                    .sub(&match_dtype(p0, DType::F32)?)?
+                                    .square()?
+                                    .sum_all()?,
+                            )?;
                         }
                         if let Some(l2) = l2_acc {
                             total = total.add(&l2.mul_scalar(cfg.anchor_l2)?)?;
@@ -714,7 +711,7 @@ pub fn adapt_group_norm_affine<M: OmniModel>(
             let mut step_grads: Vec<(usize, Tensor)> = Vec::with_capacity(target_params.len());
             for (idx, (_, p)) in target_params.iter().enumerate() {
                 if let Some(g) = grads.get(p) {
-                    let g_f32 = as_f32(g)?;
+                    let g_f32 = match_dtype(g, DType::F32)?;
                     acc_add(&mut norm_sq_t, g_f32.square()?.sum_all()?)?;
                     step_grads.push((idx, g_f32));
                 }

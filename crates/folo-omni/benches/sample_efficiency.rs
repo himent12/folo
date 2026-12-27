@@ -8,20 +8,19 @@
 //! Quick verification: `cargo bench -p folo-omni --bench sample_efficiency -- --fast-smoke`
 //! Full benchmark:     `cargo bench -p folo-omni --bench sample_efficiency`
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Instant;
 
+use common::{make_arena_omni, make_synth_arena, sync};
 use folo_api::OmniTrainMode;
 use folo_core::Device;
-use folo_core::rng::Rng;
-use folo_data::world::{
-    SequenceAugmentConfig, WorldDataset, WorldSynthConfig, env_entity_classes, infer_flip_action_map,
-    open_world, write_world_synth,
-};
+use folo_data::world::{SequenceAugmentConfig, WorldDataset, infer_flip_action_map};
 use folo_nn::Module;
-use folo_omni::{FoloOmniModel, OmniAdaptScope, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer};
+use folo_omni::{FoloOmniModel, OmniAdaptScope, OmniScale, OmniTrainConfig, OmniTrainer};
 use folo_test_support::TestDir;
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+use folo_world::{OdeSolver, SampleConfig};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -39,12 +38,6 @@ struct CurveRow {
     wall_clock_s: f64,
 }
 
-fn sync(dev: Device) {
-    if let Some(ctx) = folo_gpu::context_for(dev) {
-        ctx.sync().expect("GPU sync");
-    }
-}
-
 fn count_scope_params(model: &FoloOmniModel, scope: OmniAdaptScope) -> (u64, u64) {
     let mut trainable = 0u64;
     let mut total = 0u64;
@@ -56,45 +49,6 @@ fn count_scope_params(model: &FoloOmniModel, scope: OmniAdaptScope) -> (u64, u64
         }
     }
     (trainable, total)
-}
-
-fn make_synth_split(
-    dir: &TestDir,
-    size: u32,
-    episodes: usize,
-    max_steps: u32,
-    seed: u64,
-) -> Arc<dyn WorldDataset> {
-    let cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes,
-        val_fraction: 0.0,
-        resolution: [size, size],
-        max_steps,
-        seed,
-        include_boxes: true,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&cfg, dir.path()).expect("write_world_synth");
-    let loaded = open_world(dir.path()).expect("open_world");
-    Arc::new(loaded.train)
-}
-
-fn make_model(scale: OmniScale, size: usize, seed: u64) -> FoloOmniModel {
-    let classes: Vec<String> =
-        env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect();
-    let cfg = OmniModelConfig::new(
-        scale,
-        [size, size],
-        classes.len(),
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(classes)
-    .with_reward_done(true)
-    .with_iou_head(true)
-    .with_predictive_fusion(true);
-    FoloOmniModel::new(cfg, &mut Rng::seed(seed)).expect("FoloOmniModel::new")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -112,7 +66,7 @@ fn run_point(
     val_ds: Arc<dyn WorldDataset>,
     dev: Device,
 ) -> CurveRow {
-    let model = make_model(scale, size, 42);
+    let model = make_arena_omni(scale, size, 2, 9, 0, true, 42);
     let (trainable_params, total_params) = count_scope_params(&model, scope);
     let trainable_pct =
         if total_params > 0 { 100.0 * (trainable_params as f64) / (total_params as f64) } else { 0.0 };
@@ -196,41 +150,37 @@ fn main() {
     };
 
     let val_dir = TestDir::new("omni-sample-eff-val");
-    let val_ds = make_synth_split(&val_dir, size as u32, val_eps, max_steps, 9001);
+    let (val_ds, _) = make_synth_arena(&val_dir, size as u32, val_eps, 0.0, max_steps, 9001);
 
     let mut rows = Vec::new();
     for &eps in &ep_counts {
         let tr_dir = TestDir::new(&format!("omni-sample-eff-tr-{eps}"));
-        let tr_ds = make_synth_split(&tr_dir, size as u32, eps, max_steps, 1000 + eps as u64);
+        let (tr_ds, _) = make_synth_arena(&tr_dir, size as u32, eps, 0.0, max_steps, 1000 + eps as u64);
 
-        rows.push(run_point(
-            eps,
-            "full",
-            OmniAdaptScope::Full,
-            "full",
-            false,
-            scale,
-            size,
-            epochs,
-            batch_size,
-            tr_ds.clone(),
-            val_ds.clone(),
-            dev,
-        ));
-        rows.push(run_point(
-            eps,
-            "peft_norm_bridges_aug_frozen_init_map",
-            OmniAdaptScope::DynamicsNormAndBridges,
-            "dynamics_norm_and_bridges",
-            true,
-            scale,
-            size,
-            epochs,
-            batch_size,
-            tr_ds,
-            val_ds.clone(),
-            dev,
-        ));
+        for (strat, scope, scope_name, aug) in [
+            ("full", OmniAdaptScope::Full, "full", false),
+            (
+                "peft_norm_bridges_aug_frozen_init_map",
+                OmniAdaptScope::DynamicsNormAndBridges,
+                "dynamics_norm_and_bridges",
+                true,
+            ),
+        ] {
+            rows.push(run_point(
+                eps,
+                strat,
+                scope,
+                scope_name,
+                aug,
+                scale,
+                size,
+                epochs,
+                batch_size,
+                tr_ds.clone(),
+                val_ds.clone(),
+                dev,
+            ));
+        }
     }
 
     println!(

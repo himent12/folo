@@ -893,10 +893,9 @@ impl WorldModel for FoloOmniModel {
 mod tests {
     use folo_core::Tensor;
     use folo_core::rng::Rng;
-    use folo_nn::Module;
 
     use super::FoloOmniModel;
-    use crate::test_util::tiny_disc_cfg;
+    use crate::test_util::{perturb_zero_inits, tensor_bits, tiny_disc_cfg};
 
     #[test]
     fn predict_future_pyramid_only_matches_full_velocity_pass_bit_identically() {
@@ -904,13 +903,7 @@ mod tests {
             let mut rng = Rng::seed(101 + memory_channels as u64);
             let cfg = tiny_disc_cfg(3).with_object_prior(object_prior).with_memory_channels(memory_channels);
             let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-            folo_core::with_no_grad(|| {
-                for (name, p) in model.named_parameters() {
-                    if name.contains("spatial_proj.") || name.contains("cond_fc2.") {
-                        p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
-                    }
-                }
-            });
+            perturb_zero_inits(&model, 0.2, false, &mut rng);
             let (x_t, ctx) = (
                 Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
                 Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng),
@@ -931,10 +924,8 @@ mod tests {
             let fast = model
                 .predict_future_pyramid_only(&x_t, &ctx, &t, &tau, &act, mem.as_ref(), pctx.as_ref())
                 .unwrap();
-            let bits =
-                |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
             for (a, b) in [(&full.f3, &fast.f3), (&full.f4, &fast.f4), (&full.f5, &fast.f5)] {
-                assert_eq!(bits(a), bits(b));
+                assert_eq!(tensor_bits(a), tensor_bits(b));
             }
         }
     }

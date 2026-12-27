@@ -24,7 +24,7 @@ use super::checkpoint::{
 };
 use super::config::OmniTrainConfig;
 use super::trainer::{
-    OmniTrainer, TrainDataSource, WorldWindows, validate_dataset_classes, validate_val_boxes,
+    OmniTrainer, TrainDataSource, WorldLoader, WorldWindows, validate_dataset_classes, validate_val_boxes,
     validate_world_actions,
 };
 use crate::config::OmniModelConfig;
@@ -252,8 +252,8 @@ impl OmniTrainer {
         let loader =
             LatentSequenceLoader::new(cache, params, train_boxes.as_ref(), "OmniLatentSequenceLoader")
                 .map_err(loader_error)?;
-        let source = TrainDataSource::LatentWorld {
-            loader,
+        let source = TrainDataSource::World {
+            loader: WorldLoader::Latent(Box::new(loader)),
             loader_prefix_offset: windows.prefix,
             has_rewards,
             has_dones,
@@ -317,7 +317,7 @@ impl OmniTrainer {
     /// Borrow the pre-encoded [`LatentEpisodeCache`] when training in latent space.
     pub fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> {
         match &self.source {
-            TrainDataSource::LatentWorld { loader, .. } => Some(loader.cache()),
+            TrainDataSource::World { loader: WorldLoader::Latent(loader), .. } => Some(loader.cache()),
             _ => None,
         }
     }

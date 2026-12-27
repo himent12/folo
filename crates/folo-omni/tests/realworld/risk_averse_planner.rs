@@ -247,6 +247,12 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let space = disc_space(3);
     let obj = neural_obj();
 
+    let run_rep = |m: &FoloOmniModel, scfg, cfg: OmniPlannerConfig| {
+        OmniPlanner::new(m.clone_weights().unwrap(), scfg, space.clone(), cfg)
+            .unwrap()
+            .plan_from_context_frames_report(&frames)
+            .unwrap()
+    };
     let det_sample = sample_euler(1, true);
     for pcfg in [
         PlannerConfig::exhaustive(2).with_seed(13),
@@ -258,14 +264,7 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
         let cfg_r2 = OmniPlannerConfig::new(pcfg, obj.clone())
             .with_uncertainty_replicas(2)
             .with_flow_uncertainty_beta(0.0);
-        let r1 = OmniPlanner::new(model.clone_weights().unwrap(), det_sample, space.clone(), cfg_r1)
-            .unwrap()
-            .plan_from_context_frames_report(&frames)
-            .unwrap();
-        let r2 = OmniPlanner::new(model.clone_weights().unwrap(), det_sample, space.clone(), cfg_r2)
-            .unwrap()
-            .plan_from_context_frames_report(&frames)
-            .unwrap();
+        let (r1, r2) = (run_rep(&model, det_sample, cfg_r1), run_rep(&model, det_sample, cfg_r2));
         let fstd = r2.flow_return_std.unwrap();
         assert!(r1.flow_return_std.is_none() && fstd.is_finite() && fstd.abs() < 1e-6);
         assert!(
@@ -276,29 +275,21 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
 
     let stoch_sample = sample_euler(1, false);
     let base_pcfg = PlannerConfig::exhaustive(1).with_seed(29).with_survival_weighting(false);
-    let rb0 = OmniPlanner::new(
-        model.clone_weights().unwrap(),
+    let rb0 = run_rep(
+        &model,
         stoch_sample,
-        space.clone(),
         OmniPlannerConfig::new(base_pcfg.clone(), obj.clone())
             .with_uncertainty_replicas(3)
             .with_flow_uncertainty_beta(0.0),
-    )
-    .unwrap()
-    .plan_from_context_frames_report(&frames)
-    .unwrap();
-    let rb2 = OmniPlanner::new(
-        model,
+    );
+    let rb2 = run_rep(
+        &model,
         stoch_sample,
-        space.clone(),
         OmniPlannerConfig::new(base_pcfg, obj.clone())
             .with_uncertainty_replicas(3)
             .with_flow_uncertainty_beta(2.0)
             .with_max_plan_uncertainty(Some(0.0)),
-    )
-    .unwrap()
-    .plan_from_context_frames_report(&frames)
-    .unwrap();
+    );
     let (s0, s2) = (rb0.flow_return_std.unwrap(), rb2.flow_return_std.unwrap());
     assert!(
         s0.is_finite()
@@ -339,10 +330,7 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     )
     .with_uncertainty_replicas(3)
     .with_flow_uncertainty_beta(4.0);
-    let r_exh = OmniPlanner::new(m_beam.clone_weights().unwrap(), stoch_sample, space.clone(), exh_cfg)
-        .unwrap()
-        .plan_from_context_frames_report(&frames)
-        .unwrap();
+    let r_exh = run_rep(&m_beam, stoch_sample, exh_cfg);
     for bs in [4usize, 2] {
         let rb =
             planner_eng(m_beam.clone_weights().unwrap(), bs, 1, false, 77, space.clone(), beam_cfg.clone())
@@ -354,20 +342,16 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
         );
     }
 
-    let r_49 = OmniPlanner::new(
-        m_beam.clone_weights().unwrap(),
+    let r_49 = run_rep(
+        &m_beam,
         det_sample,
-        space.clone(),
         OmniPlannerConfig::new(
             PlannerConfig::exhaustive(1).with_seed(5).with_survival_weighting(false),
             obj.clone(),
         )
         .with_uncertainty_replicas(49)
         .with_max_plan_uncertainty(Some(0.0)),
-    )
-    .unwrap()
-    .plan_from_context_frames_report(&frames)
-    .unwrap();
+    );
     assert!(r_49.flow_return_std == Some(0.0) && r_49.reliable);
 
     let ac_q = new_ac(
@@ -418,15 +402,14 @@ fn config_serde_backward_compat_and_validation() {
         (0.0, 0.0, 1, 0.0, false, None)
     );
 
-    let space = disc_space(2);
-    let classes = vec!["actor".into()];
+    let (space, classes, d) = (disc_space(2), vec!["actor".into()], OmniPlannerConfig::default());
     for bad in [
-        OmniPlannerConfig::default().with_critic_uncertainty_beta(-0.1),
-        OmniPlannerConfig::default().with_flow_uncertainty_beta(f32::NAN),
-        OmniPlannerConfig::default().with_uncertainty_replicas(0),
-        OmniPlannerConfig::default().with_horizon_reliability_decay(-1.0),
-        OmniPlannerConfig::default().with_max_plan_uncertainty(Some(-0.01)),
-        OmniPlannerConfig::default().with_max_plan_uncertainty(Some(f32::INFINITY)),
+        d.clone().with_critic_uncertainty_beta(-0.1),
+        d.clone().with_flow_uncertainty_beta(f32::NAN),
+        d.clone().with_uncertainty_replicas(0),
+        d.clone().with_horizon_reliability_decay(-1.0),
+        d.clone().with_max_plan_uncertainty(Some(-0.01)),
+        d.with_max_plan_uncertainty(Some(f32::INFINITY)),
     ] {
         assert!(bad.validate(&space, &classes, 1).is_err());
     }

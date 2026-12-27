@@ -5,21 +5,20 @@ use folo_nn::Module;
 use folo_omni::{OmniDiagnoseConfig, diagnose_omni_vision_dataset, diagnose_omni_world_split};
 use folo_test_support::TestDir;
 
-use super::{ImbalancedWorldDs, make_tiny_vision_ds, mk_box, new_model, tiny_disc_cfg};
+use super::{imbalanced_world_ds, make_tiny_vision_ds, mk_box, new_model, tiny_disc_cfg};
 
 #[test]
 fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     // 1. World dataset with one large player + one sub-stride tiny ball (3x3 px on 32x32).
-    let ds =
-        ImbalancedWorldDs::new(Split::Val, 2, 4, vec!["player".into(), "ball".into()], false, |_ep, fi| {
-            let mut boxes = vec![mk_box(0, 0.35, 0.45, 0.35, 0.55)];
-            if fi % 2 == 0 {
-                // 2.0 x 2.0 px ball centered at (6, 6) -> [5, 5, 7, 7]: contains zero [8, 16, 32] anchors
-                // (nearest anchors are stride-8 (4,4) and stride-16 (8,8), both capping DFL IoU at 4/9 = 0.444).
-                boxes.push(mk_box(1, 6.0 / 32.0, 6.0 / 32.0, 2.0 / 32.0, 2.0 / 32.0));
-            }
-            boxes
-        });
+    let ds = imbalanced_world_ds(Split::Val, 2, 4, vec!["player".into(), "ball".into()], false, |_ep, fi| {
+        let mut boxes = vec![mk_box(0, 0.35, 0.45, 0.35, 0.55)];
+        if fi % 2 == 0 {
+            // 2.0 x 2.0 px ball centered at (6, 6) -> [5, 5, 7, 7]: contains zero [8, 16, 32] anchors
+            // (nearest anchors are stride-8 (4,4) and stride-16 (8,8), both capping DFL IoU at 4/9 = 0.444).
+            boxes.push(mk_box(1, 6.0 / 32.0, 6.0 / 32.0, 2.0 / 32.0, 2.0 / 32.0));
+        }
+        boxes
+    });
     let mcfg = tiny_disc_cfg([32, 32], 2, 2, 4)
         .with_class_names(vec!["player".into(), "ball".into()])
         .with_o2o_head(true);
@@ -28,32 +27,34 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     assert!(!model.is_training());
 
     let mut cfg = OmniDiagnoseConfig { batch_size: 3, ..OmniDiagnoseConfig::default() };
-    let rep = diagnose_omni_world_split(&model, None, &ds, &ds.sidecar, "val", &cfg).unwrap();
+    let sidecar = ds.sidecar.as_ref().unwrap();
+    let rep = diagnose_omni_world_split(&model, None, &ds, sidecar, "val", &cfg).unwrap();
     assert!(!model.is_training(), "diagnose must never mutate model train/eval mode");
     assert_eq!(rep.source, "world");
     assert_eq!(rep.split, "val");
     assert_eq!(rep.num_images, 8);
     assert_eq!(rep.strides, vec![8, 16, 32]);
     assert_eq!(rep.tiny.num_images, 8);
-    assert_eq!(rep.tiny.num_truths, 12); // 8 players + 4 balls
+    assert_eq!(rep.tiny.num_truths, 12);
     assert_eq!(rep.o2m_assign.num_images, 8);
     assert_eq!(rep.o2m_assign.overall.gt_count, 12);
-    assert!(rep.o2o_assign.is_some(), "o2o_head=true should populate o2o_assign");
+    assert!(rep.o2o_assign.is_some());
 
     // The 4 tiny 2.0x2.0 balls centered at (6,6) have no [8, 16, 32] anchor inside and ceiling IoU < 0.5.
     let ball_o2m = &rep.o2m_assign.per_class[1].assign;
-    assert_eq!(ball_o2m.gt_count, 4);
-    assert_eq!(ball_o2m.gt_without_inside_anchor, 4);
-    assert!(ball_o2m.dfl_ceiling_iou.max < 0.5, "got {}", ball_o2m.dfl_ceiling_iou.max);
+    assert!(
+        ball_o2m.gt_count == 4
+            && ball_o2m.gt_without_inside_anchor == 4
+            && ball_o2m.dfl_ceiling_iou.max < 0.5
+    );
 
     // Enabling STAL guarantees zero starved balls; max_images caps evaluated frames cleanly.
-    cfg.tal.stal_min_px = 16.0;
-    cfg.max_images = Some(5);
-    cfg.iou_alpha = Some(0.0);
-    let rep_stal = diagnose_omni_world_split(&model, None, &ds, &ds.sidecar, "val", &cfg).unwrap();
-    assert_eq!(rep_stal.num_images, 5);
-    assert_eq!(rep_stal.iou_alpha, 0.0);
-    assert_eq!(rep_stal.o2m_assign.per_class[1].assign.gt_starved, 0);
+    (cfg.tal.stal_min_px, cfg.max_images, cfg.iou_alpha) = (16.0, Some(5), Some(0.0));
+    let rep_stal = diagnose_omni_world_split(&model, None, &ds, sidecar, "val", &cfg).unwrap();
+    assert_eq!(
+        (rep_stal.num_images, rep_stal.iou_alpha, rep_stal.o2m_assign.per_class[1].assign.gt_starved),
+        (5, 0.0, 0)
+    );
 
     // 2. Vision dataset path (YOLO) with rectangular/square loader + max_images cap.
     let dir = TestDir::new("omni-diagnose-vision");
@@ -70,7 +71,7 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     assert_eq!(vrep.max_det, vcfg.nms.max_det);
 
     // 3. Swapped class order with equal class count must be rejected on BOTH world and vision paths.
-    let mut swapped_sidecar = ds.sidecar.clone();
+    let mut swapped_sidecar = sidecar.clone();
     swapped_sidecar.classes = vec!["ball".into(), "player".into()];
     let err_world = diagnose_omni_world_split(&model, None, &ds, &swapped_sidecar, "val", &cfg).unwrap_err();
     assert!(err_world.to_string().contains("class order"), "unexpected world error: {err_world}");
@@ -87,14 +88,14 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     let mut stripped = new_model(model.config().clone(), 42);
     stripped.detect_head.o2o_cls = None;
     stripped.eval();
-    let rep_stripped = diagnose_omni_world_split(&stripped, None, &ds, &ds.sidecar, "val", &cfg).unwrap();
+    let rep_stripped = diagnose_omni_world_split(&stripped, None, &ds, sidecar, "val", &cfg).unwrap();
     assert!(!rep_stripped.o2o_head);
     assert!(rep_stripped.o2o_assign.is_none());
 
     // 5. Invalid TAL parameters (e.g. negative eps) must be rejected by Omni entry points.
     let mut bad_tal = cfg.clone();
     bad_tal.tal.eps = -1.0;
-    let err_tal = diagnose_omni_world_split(&model, None, &ds, &ds.sidecar, "val", &bad_tal).unwrap_err();
+    let err_tal = diagnose_omni_world_split(&model, None, &ds, sidecar, "val", &bad_tal).unwrap_err();
     assert!(err_tal.to_string().contains("tal.eps"), "unexpected tal error: {err_tal}");
 
     // 6. Corrupt vision image: fails when inside `--max-images` prefix, succeeds when strictly after prefix.

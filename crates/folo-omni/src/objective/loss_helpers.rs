@@ -29,14 +29,18 @@ pub(super) fn detach_f32(t: &Tensor) -> Result<Tensor> {
     if d.dtype() == DType::F32 { Ok(d) } else { Ok(d.to_dtype(DType::F32)?) }
 }
 
+#[inline]
+pub(super) fn to_device_if_needed(t: &Tensor, device: Device) -> Result<Tensor> {
+    Ok(if t.device() == device { t.clone() } else { t.to_device(device)? })
+}
+
 /// Upload an `f32` host slice to `device` as a tensor of shape `shape`.
 pub(super) fn to_device_f32(
     vals: &[f32],
     shape: impl Into<folo_core::Shape>,
     device: Device,
 ) -> Result<Tensor> {
-    let t = Tensor::from_slice(vals, shape)?;
-    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+    to_device_if_needed(&Tensor::from_slice(vals, shape)?, device)
 }
 
 /// Convert per-sample normalized [`FrameBox`]es to pixel-space [`ImageTargets`].
@@ -88,16 +92,31 @@ pub(super) fn apply_cfg_dropout(
     rng: &mut Rng,
 ) -> Result<Tensor> {
     ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
+    let action_dev = to_device_if_needed(action, device)?;
     if drop_prob <= 0.0 {
-        return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
+        return Ok(action_dev);
     }
     let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
-    let action_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
     if !dropped.iter().any(|&d| d) {
         return Ok(action_dev);
     }
     folo_world::flow::mask_cfg_actions(&action_dev, cfg, context_len, &dropped, device)
         .map_err(objective_error)
+}
+
+fn gather_drop_mask(
+    cur: Tensor,
+    null_t: Tensor,
+    drop_u32: Vec<u32>,
+    idx_shape: &[usize],
+    bcast_shape: Option<&[usize]>,
+    device: Device,
+) -> Result<Tensor> {
+    let mut drop_idx = to_device_if_needed(&Tensor::from_vec(drop_u32, idx_shape)?, device)?;
+    if let Some(bs) = bcast_shape {
+        drop_idx = drop_idx.broadcast_to(bs)?;
+    }
+    Ok(Tensor::stack(&[cur, null_t], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
 }
 
 /// Apply suffix-only action dropout to discrete or continuous action tensors: drops ONLY the
@@ -116,98 +135,78 @@ pub fn apply_current_action_dropout(
     rng: &mut Rng,
 ) -> Result<Tensor> {
     ensure_omni!(context_len >= 1, "apply_current_action_dropout: context_len must be >= 1");
+    let action_dev = to_device_if_needed(action, device)?;
     if drop_prob <= 0.0 {
-        return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
+        return Ok(action_dev);
     }
     let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
-    let action_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
     if !dropped.iter().any(|&d| d) {
         return Ok(action_dev);
     }
+    let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
+    let dt = action_dev.dtype();
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
-            if !matches!(action_dev.dtype(), DType::U32 | DType::I64) {
-                return Err(OmniError::Invalid(format!(
-                    "discrete action must be U32 or I64, got {}",
-                    action_dev.dtype()
-                )));
-            }
-            let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
-            let to_dev =
-                |t: Tensor| -> Result<Tensor> { Ok(if device.is_cpu() { t } else { t.to_device(device)? }) };
-            match action_dev.dims() {
-                [b] if *b == batch => {
-                    let drop_idx = to_dev(Tensor::from_vec(drop_u32, [1, batch])?)?;
-                    let null_act =
-                        Tensor::full_with([batch], num_actions as f64, action_dev.dtype(), device)?;
-                    Ok(Tensor::stack(&[action_dev, null_act], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
-                }
-                [b, l] if *b == batch && *l >= 1 && (*l == context_len || *l == 1) => {
-                    let drop_idx = to_dev(Tensor::from_vec(drop_u32, [1, batch, 1])?)?;
-                    let last = action_dev.narrow(1, l - 1, 1)?;
-                    let null_last =
-                        Tensor::full_with([batch, 1], num_actions as f64, action_dev.dtype(), device)?;
-                    let masked_last =
-                        Tensor::stack(&[last, null_last], 0)?.gather(0, &drop_idx)?.squeeze(0)?;
-                    if *l == 1 {
-                        Ok(masked_last)
-                    } else {
-                        Ok(Tensor::cat(&[action_dev.narrow(1, 0, l - 1)?, masked_last], 1)?)
-                    }
-                }
-                dims => Err(OmniError::Invalid(format!(
-                    "discrete action shape {dims:?} incompatible with batch={batch}, context_len={context_len}"
-                ))),
-            }
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let dt = action_dev.dtype();
-            let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
-            let to_dev_u32 =
-                |t: Tensor| -> Result<Tensor> { Ok(if device.is_cpu() { t } else { t.to_device(device)? }) };
+            ensure_omni!(
+                matches!(dt, DType::U32 | DType::I64),
+                "discrete action must be U32 or I64, got {dt}"
+            );
             match *action_dev.dims() {
-                [b, d] if b == batch && (d == dim || d == dim + 1) => {
-                    let full = if d == dim {
-                        let ones = Tensor::full_with([batch, 1], 1.0, dt, device)?;
-                        Tensor::cat(&[action_dev, ones], 1)?
-                    } else {
-                        action_dev
-                    };
-                    let zeros = Tensor::zeros_with([batch, dim + 1], dt, device)?;
-                    let drop_idx = to_dev_u32(Tensor::from_vec(drop_u32, [1, batch, 1])?)?.broadcast_to([
-                        1,
-                        batch,
-                        dim + 1,
-                    ])?;
-                    Ok(Tensor::stack(&[full, zeros], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
+                [b] if b == batch => {
+                    let null_act = Tensor::full_with([batch], num_actions as f64, dt, device)?;
+                    gather_drop_mask(action_dev, null_act, drop_u32, &[1, batch], None, device)
                 }
-                [b, l, d]
-                    if b == batch && l >= 1 && (l == context_len || l == 1) && (d == dim || d == dim + 1) =>
-                {
-                    let full = if d == dim {
-                        let ones = Tensor::full_with([batch, l, 1], 1.0, dt, device)?;
-                        Tensor::cat(&[action_dev, ones], 2)?
+                [b, l] if b == batch && l >= 1 && (l == context_len || l == 1) => {
+                    let last = action_dev.narrow(1, l - 1, 1)?;
+                    let null_last = Tensor::full_with([batch, 1], num_actions as f64, dt, device)?;
+                    let masked = gather_drop_mask(last, null_last, drop_u32, &[1, batch, 1], None, device)?;
+                    Ok(if l == 1 {
+                        masked
                     } else {
-                        action_dev
-                    };
-                    let last = full.narrow(1, l - 1, 1)?;
-                    let zeros = Tensor::zeros_with([batch, 1, dim + 1], dt, device)?;
-                    let drop_idx = to_dev_u32(Tensor::from_vec(drop_u32, [1, batch, 1, 1])?)?
-                        .broadcast_to([1, batch, 1, dim + 1])?;
-                    let masked_last = Tensor::stack(&[last, zeros], 0)?.gather(0, &drop_idx)?.squeeze(0)?;
-                    if l == 1 {
-                        Ok(masked_last)
-                    } else {
-                        Ok(Tensor::cat(&[full.narrow(1, 0, l - 1)?, masked_last], 1)?)
-                    }
+                        Tensor::cat(&[action_dev.narrow(1, 0, l - 1)?, masked], 1)?
+                    })
                 }
-                ref dims => Err(OmniError::Invalid(format!(
-                    "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
-                    dim + 1,
-                    dim + 1
-                ))),
+                ref dims => bail_omni!(
+                    "discrete action shape {dims:?} incompatible with batch={batch}, context_len={context_len}"
+                ),
             }
         }
+        WorldActionConfig::Continuous { dim } => match *action_dev.dims() {
+            [b, d] if b == batch && (d == dim || d == dim + 1) => {
+                let full = if d == dim {
+                    Tensor::cat(&[action_dev, Tensor::full_with([batch, 1], 1.0, dt, device)?], 1)?
+                } else {
+                    action_dev
+                };
+                let zeros = Tensor::zeros_with([batch, dim + 1], dt, device)?;
+                gather_drop_mask(full, zeros, drop_u32, &[1, batch, 1], Some(&[1, batch, dim + 1]), device)
+            }
+            [b, l, d]
+                if b == batch && l >= 1 && (l == context_len || l == 1) && (d == dim || d == dim + 1) =>
+            {
+                let full = if d == dim {
+                    Tensor::cat(&[action_dev, Tensor::full_with([batch, l, 1], 1.0, dt, device)?], 2)?
+                } else {
+                    action_dev
+                };
+                let last = full.narrow(1, l - 1, 1)?;
+                let zeros = Tensor::zeros_with([batch, 1, dim + 1], dt, device)?;
+                let masked = gather_drop_mask(
+                    last,
+                    zeros,
+                    drop_u32,
+                    &[1, batch, 1, 1],
+                    Some(&[1, batch, 1, dim + 1]),
+                    device,
+                )?;
+                Ok(if l == 1 { masked } else { Tensor::cat(&[full.narrow(1, 0, l - 1)?, masked], 1)? })
+            }
+            ref dims => bail_omni!(
+                "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
+                dim + 1,
+                dim + 1
+            ),
+        },
     }
 }
 
@@ -253,7 +252,7 @@ pub(super) fn compute_action_prior_loss(
     context_len: usize,
     device: Device,
 ) -> Result<Tensor> {
-    let act_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
+    let act_dev = to_device_if_needed(action, device)?;
     match (pred, action_cfg) {
         (ActionPriorOutput::Discrete { logits }, WorldActionConfig::Discrete { num_actions }) => {
             if !matches!(act_dev.dtype(), DType::U32 | DType::I64) {
@@ -283,27 +282,21 @@ pub(super) fn compute_action_prior_loss(
         }
         (ActionPriorOutput::Continuous { mean, log_std }, WorldActionConfig::Continuous { dim }) => {
             let act_f32 = match_dtype(&act_dev, DType::F32)?;
-            let (target, valid_opt) = match *act_f32.dims() {
-                [b, d] if b == batch && d == *dim => (act_f32, None),
-                [b, d] if b == batch && d == dim + 1 => {
-                    let tgt = act_f32.narrow(1, 0, *dim)?;
-                    let flag = act_f32.narrow(1, *dim, 1)?.reshape([batch])?;
-                    let valid = flag.gt(&Tensor::zeros_with([batch], DType::F32, device)?)?;
-                    (tgt, Some(valid))
-                }
-                [b, l, d] if b == batch && (l == context_len || l == 1) && d == *dim => {
-                    (act_f32.narrow(1, l - 1, 1)?.reshape([batch, *dim])?, None)
-                }
-                [b, l, d] if b == batch && (l == context_len || l == 1) && d == dim + 1 => {
-                    let last = act_f32.narrow(1, l - 1, 1)?.reshape([batch, dim + 1])?;
-                    let tgt = last.narrow(1, 0, *dim)?;
-                    let flag = last.narrow(1, *dim, 1)?.reshape([batch])?;
-                    let valid = flag.gt(&Tensor::zeros_with([batch], DType::F32, device)?)?;
-                    (tgt, Some(valid))
+            let last = match *act_f32.dims() {
+                [b, d] if b == batch && (d == *dim || d == dim + 1) => act_f32,
+                [b, l, d] if b == batch && (l == context_len || l == 1) && (d == *dim || d == dim + 1) => {
+                    act_f32.narrow(1, l - 1, 1)?.reshape([batch, d])?
                 }
                 ref dims => bail_omni!(
                     "action_prior loss: continuous action shape {dims:?} incompatible with batch={batch}, context_len={context_len}, dim={dim}"
                 ),
+            };
+            let (target, valid_opt) = if last.dims()[1] == dim + 1 {
+                let flag = last.narrow(1, *dim, 1)?.reshape([batch])?;
+                let valid = flag.gt(&Tensor::zeros_with([batch], DType::F32, device)?)?;
+                (last.narrow(1, 0, *dim)?, Some(valid))
+            } else {
+                (last, None)
             };
             let mean_f32 = match_dtype(mean, DType::F32)?;
             let log_std_c = match_dtype(log_std, DType::F32)?

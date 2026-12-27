@@ -6,7 +6,6 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_nn::Module;
 use folo_nn::amp::{GradScaler, ScaleUpdate, unscale_};
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, space_to_depth_2x2};
-use folo_world::WorldActionConfig;
 
 use folo_omni::{OmniNeck, OmniNeckFeatures, OmniScale, PerceptionPyramid};
 
@@ -27,71 +26,38 @@ fn ref_up(x: &Tensor, [th, tw]: [usize; 2]) -> Tensor {
     }
 }
 
+fn ref_cat(first: Tensor, rest: &[&Tensor]) -> Tensor {
+    let dt = first.dtype();
+    let mut parts = Vec::with_capacity(1 + rest.len());
+    parts.push(first);
+    parts.extend(rest.iter().map(|t| ref_cast(t, dt)));
+    Tensor::cat(&parts, 1).unwrap()
+}
+
 fn ref_neck_forward(neck: &OmniNeck, pyr: &PerceptionPyramid) -> OmniNeckFeatures {
     let (_, _, h4, w4) = pyr.p4.dims4().unwrap();
     let (_, _, h3, w3) = pyr.p3.dims4().unwrap();
-    let up5 = ref_up(&pyr.p5, [h4, w4]);
     let td4 = neck
         .td4_res
-        .forward(
-            &neck
-                .td4_proj
-                .forward(&Tensor::cat(&[up5.clone(), ref_cast(&pyr.p4, up5.dtype())], 1).unwrap())
-                .unwrap(),
-        )
+        .forward(&neck.td4_proj.forward(&ref_cat(ref_up(&pyr.p5, [h4, w4]), &[&pyr.p4])).unwrap())
         .unwrap();
     let p2_spd = neck.p2_proj.forward(&space_to_depth_2x2(&pyr.s2).unwrap()).unwrap();
-    let up4 = ref_up(&td4, [h3, w3]);
     let n3 = neck
         .out3_res
-        .forward(
-            &neck
-                .out3_proj
-                .forward(
-                    &Tensor::cat(
-                        &[up4.clone(), ref_cast(&pyr.p3, up4.dtype()), ref_cast(&p2_spd, up4.dtype())],
-                        1,
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-        )
+        .forward(&neck.out3_proj.forward(&ref_cat(ref_up(&td4, [h3, w3]), &[&pyr.p3, &p2_spd])).unwrap())
         .unwrap();
-    let d3 = neck.down3.forward(&n3).unwrap();
     let n4 = neck
         .out4_res
-        .forward(
-            &neck
-                .out4_proj
-                .forward(&Tensor::cat(&[d3.clone(), ref_cast(&td4, d3.dtype())], 1).unwrap())
-                .unwrap(),
-        )
+        .forward(&neck.out4_proj.forward(&ref_cat(neck.down3.forward(&n3).unwrap(), &[&td4])).unwrap())
         .unwrap();
-    let d4 = neck.down4.forward(&n4).unwrap();
     let n5 = neck
         .out5_res
-        .forward(
-            &neck
-                .out5_proj
-                .forward(&Tensor::cat(&[d4.clone(), ref_cast(&pyr.p5, d4.dtype())], 1).unwrap())
-                .unwrap(),
-        )
+        .forward(&neck.out5_proj.forward(&ref_cat(neck.down4.forward(&n4).unwrap(), &[&pyr.p5])).unwrap())
         .unwrap();
-    let n2 = match (&neck.out2_proj, &neck.out2_res) {
-        (Some(proj), Some(res)) => {
-            let (_, _, h2, w2) = pyr.s2.dims4().unwrap();
-            let up3 = ref_up(&n3, [h2, w2]);
-            Some(
-                res.forward(
-                    &proj
-                        .forward(&Tensor::cat(&[up3.clone(), ref_cast(&pyr.s2, up3.dtype())], 1).unwrap())
-                        .unwrap(),
-                )
-                .unwrap(),
-            )
-        }
-        _ => None,
-    };
+    let n2 = neck.out2_proj.as_ref().zip(neck.out2_res.as_ref()).map(|(proj, res)| {
+        let (_, _, h2, w2) = pyr.s2.dims4().unwrap();
+        res.forward(&proj.forward(&ref_cat(ref_up(&n3, [h2, w2]), &[&pyr.s2])).unwrap()).unwrap()
+    });
     OmniNeckFeatures { n2, n3, n4, n5 }
 }
 
@@ -152,6 +118,28 @@ fn check_finite_difference(target: &Tensor, gradient: &[f32], loss: impl Fn() ->
             "fd[{idx}]: {} vs {num}",
             gradient[idx]
         );
+    }
+}
+
+fn neck_on(cfg: &folo_omni::OmniModelConfig, seed: u64, dev: Device, dt: DType) -> OmniNeck {
+    let mut n = OmniNeck::new(cfg, &mut Rng::seed(seed)).unwrap();
+    if dt != DType::F32 {
+        n.to_dtype(dt).unwrap();
+    }
+    n.to_device(dev).unwrap();
+    n.eval();
+    n
+}
+
+fn check_vision_replays(base_m: &folo_omni::FoloOmniModel, dev: Device, sz: u32, phase: u8) {
+    let nms = nms_conf_iou(0.25, 0.45);
+    let img = make_test_image(sz, sz, phase);
+    for dt in gpu_dtypes(dev) {
+        let dm = clone_eval_on(base_m, dev, dt);
+        for _ in 0..5 {
+            let _ = dm.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        }
+        assert_eq!((dm.vision_plan_replays(), dm.vision_plan_refusal()), (3, None));
     }
 }
 
@@ -241,12 +229,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     for dt in gpu_dtypes(dev) {
-        let mut gn = OmniNeck::new(&cfg, &mut Rng::seed(2010)).unwrap();
-        if dt != DType::F32 {
-            gn.to_dtype(dt).unwrap();
-        }
-        gn.to_device(dev).unwrap();
-        gn.eval();
+        let gn = neck_on(&cfg, 2010, dev, dt);
         let _ng = no_grad();
         for (_, pyr) in &grids {
             let gp = pyr_to(pyr, dev, dt, false);
@@ -318,17 +301,9 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         }
     }
 
-    let base_m = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2030);
-    let nms = nms_conf_iou(0.25, 0.45);
-    for dt in gpu_dtypes(dev) {
-        for sz in [64u32, 256] {
-            let dm = clone_eval_on(&base_m, dev, dt);
-            let img = make_test_image(sz, sz, 7);
-            for _ in 0..5 {
-                let _ = dm.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-            }
-            assert_eq!((dm.vision_plan_replays(), dm.vision_plan_refusal()), (3, None));
-        }
+    let base_m = make_tiny_model(disc_act(4), 2, 8, false, 2030);
+    for sz in [64u32, 256] {
+        check_vision_replays(&base_m, dev, sz, 7);
     }
 }
 
@@ -384,12 +359,7 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     for dt in gpu_dtypes(dev) {
-        let mut gn = OmniNeck::new(&cfg, &mut Rng::seed(2110)).unwrap();
-        if dt != DType::F32 {
-            gn.to_dtype(dt).unwrap();
-        }
-        gn.to_device(dev).unwrap();
-        gn.eval();
+        let gn = neck_on(&cfg, 2110, dev, dt);
         let _ng = no_grad();
         for (_, p) in &grids {
             let gp = pyr_to(p, dev, dt, false);
@@ -399,13 +369,5 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
         }
     }
     let base_m = new_model(tiny_disc_cfg([64, 64], 3, 2, 4).with_p2_head(true).with_o2o_head(true), 2130);
-    let nms = nms_conf_iou(0.25, 0.45);
-    for dt in gpu_dtypes(dev) {
-        let dm = clone_eval_on(&base_m, dev, dt);
-        let img = make_test_image(64, 64, 9);
-        for _ in 0..5 {
-            let _ = dm.detect_image(&img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-        }
-        assert_eq!((dm.vision_plan_replays(), dm.vision_plan_refusal()), (3, None));
-    }
+    check_vision_replays(&base_m, dev, 64, 9);
 }

@@ -137,29 +137,23 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
     assert_eq!(serde_json::from_str::<VisionTeacherConfig>("{}").unwrap(), def);
     assert_eq!(serde_json::from_str::<OmniTrainConfig>("{}").unwrap(), OmniTrainConfig::default());
 
+    type F32Set = fn(&mut VisionTeacherConfig, f32);
+    let bad_f32: &[(F32Set, &[f32])] = &[
+        (|c, v| c.conf_threshold = v, &[0.0, -0.1, 1.0, 1.2, f32::NAN, f32::INFINITY]),
+        (|c, v| c.nms_iou = v, &[0.0, -0.1, 1.01, f32::NAN, f32::INFINITY]),
+        (|c, v| c.iou_alpha = v, &[-0.01, 1.01, f32::NAN]),
+        (|c, v| c.min_box_side_norm = v, &[-0.01, 1.0, 1.5, f32::NAN]),
+        (|c, v| c.pseudo_label_weight = v, &[-0.01, f32::NAN, f32::INFINITY]),
+    ];
+    for &(set, vals) in bad_f32 {
+        for &v in vals {
+            let mut c = def.clone();
+            set(&mut c, v);
+            assert!(c.validate().is_err());
+        }
+    }
     for bad in [
-        VisionTeacherConfig { conf_threshold: 0.0, ..def.clone() },
-        VisionTeacherConfig { conf_threshold: -0.1, ..def.clone() },
-        VisionTeacherConfig { conf_threshold: 1.0, ..def.clone() },
-        VisionTeacherConfig { conf_threshold: 1.2, ..def.clone() },
-        VisionTeacherConfig { conf_threshold: f32::NAN, ..def.clone() },
-        VisionTeacherConfig { conf_threshold: f32::INFINITY, ..def.clone() },
-        VisionTeacherConfig { nms_iou: 0.0, ..def.clone() },
-        VisionTeacherConfig { nms_iou: -0.1, ..def.clone() },
-        VisionTeacherConfig { nms_iou: 1.01, ..def.clone() },
-        VisionTeacherConfig { nms_iou: f32::NAN, ..def.clone() },
-        VisionTeacherConfig { nms_iou: f32::INFINITY, ..def.clone() },
         VisionTeacherConfig { max_detections: 0, ..def.clone() },
-        VisionTeacherConfig { iou_alpha: -0.01, ..def.clone() },
-        VisionTeacherConfig { iou_alpha: 1.01, ..def.clone() },
-        VisionTeacherConfig { iou_alpha: f32::NAN, ..def.clone() },
-        VisionTeacherConfig { min_box_side_norm: -0.01, ..def.clone() },
-        VisionTeacherConfig { min_box_side_norm: 1.0, ..def.clone() },
-        VisionTeacherConfig { min_box_side_norm: 1.5, ..def.clone() },
-        VisionTeacherConfig { min_box_side_norm: f32::NAN, ..def.clone() },
-        VisionTeacherConfig { pseudo_label_weight: -0.01, ..def.clone() },
-        VisionTeacherConfig { pseudo_label_weight: f32::NAN, ..def.clone() },
-        VisionTeacherConfig { pseudo_label_weight: f32::INFINITY, ..def.clone() },
         VisionTeacherConfig { class_map: Some(Vec::new()), ..def.clone() },
         VisionTeacherConfig { class_map: Some(vec![None, None]), ..def.clone() },
     ] {
@@ -204,34 +198,25 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
     let frames = Tensor::rand_uniform([2, 3, 32, 32], -1.0, 1.0, &mut Rng::seed(15));
     let t_cls = vec!["ignore_me".into(), "target".into(), "actor".into()];
 
-    let teacher_keep = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(3, &[-6.0, -6.0, 3.0], 14),
-        t_cls.clone(),
-        &student_classes,
-        remap_cfg.clone(),
-    )
-    .unwrap();
+    let mk_remap = |biases: &[f32], cfg: VisionTeacherConfig| {
+        FrozenVisionTeacher::new(make_biased_v2_teacher(3, biases, 14), t_cls.clone(), &student_classes, cfg)
+            .unwrap()
+    };
+    let teacher_keep = mk_remap(&[-6.0, -6.0, 3.0], remap_cfg.clone());
     let remapped = teacher_keep.pseudo_label_batch(&frames, 2).unwrap();
-    assert_eq!(remapped.len(), 2);
-    assert!(remapped.iter().map(Vec::len).sum::<usize>() > 0);
-    assert!(remapped.iter().flatten().all(|bx| bx.class_id == 0));
-
-    let teacher_drop = FrozenVisionTeacher::new(
-        make_biased_v2_teacher(3, &[3.0, -6.0, -6.0], 14),
-        t_cls.clone(),
-        &student_classes,
-        remap_cfg,
-    )
-    .unwrap();
+    assert!(
+        remapped.len() == 2
+            && remapped.iter().map(Vec::len).sum::<usize>() > 0
+            && remapped.iter().flatten().all(|bx| bx.class_id == 0)
+    );
+    let teacher_drop = mk_remap(&[3.0, -6.0, -6.0], remap_cfg);
     assert_eq!(teacher_drop.pseudo_label_batch(&frames, 2).unwrap().iter().map(Vec::len).sum::<usize>(), 0);
 
     let starve_model = make_biased_v2_teacher(3, &[-6.0, -6.0, 2.5], 14);
-    {
-        let _ng = no_grad();
-        find_param(&starve_model, "head.cls.p3.out.bias")
-            .copy_from(&Tensor::from_slice(&[6.0f32, -6.0, -6.0], [3]).unwrap())
-            .unwrap();
-    }
+    copy_no_grad(
+        &find_param(&starve_model, "head.cls.p3.out.bias"),
+        &Tensor::from_slice(&[6.0f32, -6.0, -6.0], [3]).unwrap(),
+    );
     let teacher_starve = FrozenVisionTeacher::new(
         starve_model,
         t_cls,
@@ -245,8 +230,13 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
         },
     )
     .unwrap();
-    let kept_one = teacher_starve.pseudo_label_batch(&frames, 2).unwrap();
-    assert!(kept_one.iter().all(|fb| fb.len() == 1 && fb[0].class_id == 0));
+    assert!(
+        teacher_starve
+            .pseudo_label_batch(&frames, 2)
+            .unwrap()
+            .iter()
+            .all(|fb| fb.len() == 1 && fb[0].class_id == 0)
+    );
 
     let u8_frames = Tensor::from_vec(vec![128u8; 3 * 32 * 32], [1, 3, 32, 32]).unwrap();
     assert!(teacher_keep.pseudo_label_batch(&u8_frames, 2).is_err());
@@ -502,26 +492,20 @@ fn override_ground_truth_false_preserves_gt_and_disabled_is_bit_identical() {
     let sum_base = tr_base.run(None, None).unwrap();
     let snap_base = snapshot_tensor_bits(tr_base.model());
 
+    let vt_keep_gt = VisionTeacherConfig {
+        enabled: true,
+        override_ground_truth: false,
+        pseudo_label_weight: 0.25,
+        ..Default::default()
+    };
     for (label, mut tr) in [
         (
             "disabled teacher parity",
             trainer(VisionTeacherConfig::default())
-                .with_vision_teacher(arena_teacher(
-                    &classes,
-                    404,
-                    VisionTeacherConfig { enabled: false, ..Default::default() },
-                ))
+                .with_vision_teacher(arena_teacher(&classes, 404, VisionTeacherConfig::default()))
                 .unwrap(),
         ),
-        (
-            "override_ground_truth=false",
-            with_teacher(VisionTeacherConfig {
-                enabled: true,
-                override_ground_truth: false,
-                pseudo_label_weight: 0.25,
-                ..Default::default()
-            }),
-        ),
+        ("override_ground_truth=false", with_teacher(vt_keep_gt.clone())),
     ] {
         let sum = tr.run(None, None).unwrap();
         assert_eq!(tr.teacher_pseudo_boxes_generated(), 0);
@@ -531,21 +515,11 @@ fn override_ground_truth_false_preserves_gt_and_disabled_is_bit_identical() {
 
     let partial_batch = mixed_batch(&boxed_ds, 405);
     assert!(partial_batch.frame_boxes.as_ref().unwrap()[0].iter().any(|f| !f.is_empty()));
-    let mut tr_partial = with_teacher(VisionTeacherConfig {
-        enabled: true,
-        override_ground_truth: false,
-        pseudo_label_weight: 0.25,
-        ..Default::default()
-    });
+    let mut tr_partial = with_teacher(vt_keep_gt.clone());
     assert!(tr_partial.step_world_batch(&partial_batch).unwrap().is_finite());
     assert!(tr_partial.teacher_pseudo_boxes_generated() > 0);
 
-    let mut tr_override = with_teacher(VisionTeacherConfig {
-        enabled: true,
-        override_ground_truth: true,
-        pseudo_label_weight: 0.25,
-        ..Default::default()
-    });
+    let mut tr_override = with_teacher(VisionTeacherConfig { override_ground_truth: true, ..vt_keep_gt });
     let sum_override = tr_override.run(None, None).unwrap();
     assert!(sum_override.final_train_loss.is_finite() && sum_override.teacher_pseudo_boxes_generated > 0);
     assert_ne!(sum_base.final_train_loss.total.to_bits(), sum_override.final_train_loss.total.to_bits());

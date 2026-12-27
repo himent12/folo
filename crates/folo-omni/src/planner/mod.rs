@@ -24,18 +24,14 @@ use folo_data::world::{Action, ActionSpace};
 use folo_data::{Image, mix_seed};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
-use folo_world::{
-    BatchedNoiseMode, PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig, WorldValueHead,
-};
+use folo_world::{BatchedNoiseMode, PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldValueHead};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{
-    OmniError, Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni,
-};
+use crate::error::{Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_sampling};
@@ -209,13 +205,17 @@ impl OmniPlannerConfig {
         const C: &str = "OmniPlannerConfig";
         self.planner.validate(action_space)?;
         check_prob_f32(C, "iou_alpha", self.iou_alpha)?;
-        check_nonneg_f32(C, "value_weight", self.value_weight)?;
         check_prob_f32(C, "policy_prior_fraction", self.policy_prior_fraction)?;
-        check_nonneg_f32(C, "policy_prior_weight", self.policy_prior_weight)?;
-        check_nonneg_f32(C, "critic_uncertainty_beta", self.critic_uncertainty_beta)?;
-        check_nonneg_f32(C, "flow_uncertainty_beta", self.flow_uncertainty_beta)?;
+        for (name, v) in [
+            ("value_weight", self.value_weight),
+            ("policy_prior_weight", self.policy_prior_weight),
+            ("critic_uncertainty_beta", self.critic_uncertainty_beta),
+            ("flow_uncertainty_beta", self.flow_uncertainty_beta),
+            ("horizon_reliability_decay", self.horizon_reliability_decay),
+        ] {
+            check_nonneg_f32(C, name, v)?;
+        }
         check_ge1(C, "uncertainty_replicas", self.uncertainty_replicas)?;
-        check_nonneg_f32(C, "horizon_reliability_decay", self.horizon_reliability_decay)?;
         if let Some(max_u) = self.max_plan_uncertainty {
             check_nonneg_f32(C, "max_plan_uncertainty", max_u)?;
         }
@@ -273,7 +273,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         action_space: ActionSpace,
         config: OmniPlannerConfig,
     ) -> Result<Self> {
-        validate_action_space_matches_model(&action_space, &model.config().action)?;
+        crate::rl::model::validate_action_space_compat(&model.config().action, &action_space, "OmniPlanner")?;
         let mcfg = model.omni_model().config();
         let _ = config.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
         let batch_size = Self::recommended_batch_size(&config.planner, &action_space)?;
@@ -287,7 +287,11 @@ impl<M: OmniModel> OmniPlanner<M> {
         action_space: ActionSpace,
         config: OmniPlannerConfig,
     ) -> Result<Self> {
-        validate_action_space_matches_model(&action_space, &engine.model().config().action)?;
+        crate::rl::model::validate_action_space_compat(
+            &engine.model().config().action,
+            &action_space,
+            "OmniPlanner",
+        )?;
         let mcfg = engine.omni_model().config();
         let scorer = config.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
         engine.set_noise_mode(config.planner.noise_mode);
@@ -667,7 +671,11 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
     actor_critic: Option<&OmniActorCritic>,
     seed: u64,
 ) -> Result<PlanResult> {
-    validate_action_space_matches_model(action_space, &engine.model().config().action)?;
+    crate::rl::model::validate_action_space_compat(
+        &engine.model().config().action,
+        action_space,
+        "OmniPlanner",
+    )?;
     let mcfg = engine.omni_model().config();
     let scorer = config.validate(action_space, &mcfg.class_names, mcfg.num_classes)?;
     if let Some(ac) = actor_critic {
@@ -699,24 +707,6 @@ pub(crate) fn plan_with_borrowed_engine<M: OmniModel>(
     engine.set_prior_mode(prev_prior_mode);
     let _ = engine.restore_state(&prev_state);
     res
-}
-
-fn validate_action_space_matches_model(space: &ActionSpace, model_action: &WorldActionConfig) -> Result<()> {
-    match (space, model_action) {
-        (ActionSpace::Discrete { names }, WorldActionConfig::Discrete { num_actions })
-            if names.len() == *num_actions =>
-        {
-            Ok(())
-        }
-        (ActionSpace::Continuous { dim, .. }, WorldActionConfig::Continuous { dim: model_dim })
-            if *dim == *model_dim =>
-        {
-            Ok(())
-        }
-        _ => Err(OmniError::Invalid(format!(
-            "OmniPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
-        ))),
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

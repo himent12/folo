@@ -47,32 +47,26 @@ fn twolane_gpu_antithetic_matches_sequential_reference_f32_and_f16() {
         }
         for (kind, base, act_cpu) in [("disc", &disc, &act_d_cpu), ("cont", &cont, &act_c_cpu)] {
             let m = clone_eval_on(base, dev, dt);
-            let ctx = ctx_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let z0 = z0_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
+            let (ctx, z0, mem, act) = (
+                to_dev_dt(&ctx_cpu, dev, dt),
+                to_dev_dt(&z0_cpu, dev, dt),
+                to_dev_dt(&mem_cpu, dev, dt),
+                to_dev_dt(act_cpu, dev, dt),
+            );
             let z0_neg = z0.mul_scalar(-1.0).unwrap();
-            let mem = mem_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let act = if act_cpu.dtype().is_float() {
-                act_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap()
-            } else {
-                act_cpu.to_device(dev).unwrap()
-            };
             let pctx = m.extract_perception_context(&ctx).unwrap();
+            let run = |z: &Tensor, c: &SampleConfig| {
+                sample_next_frame_omni(&m, &ctx, &act, z, Some(&mem), Some(&pctx), c, true).unwrap()
+            };
+            let mid = |a: &Tensor, b: &Tensor| trajectory_midpoint(a, b).unwrap();
 
             for (name, base_cfg) in &solvers {
                 if kind == "cont" && *name == "euler1_color" {
                     continue;
                 }
                 let pair_cfg = base_cfg.with_antithetic_mean(true);
-                let paired =
-                    sample_next_frame_omni(&m, &ctx, &act, &z0, Some(&mem), Some(&pctx), &pair_cfg, true)
-                        .unwrap();
-                let pos =
-                    sample_next_frame_omni(&m, &ctx, &act, &z0, Some(&mem), Some(&pctx), base_cfg, true)
-                        .unwrap();
-                let neg =
-                    sample_next_frame_omni(&m, &ctx, &act, &z0_neg, Some(&mem), Some(&pctx), base_cfg, true)
-                        .unwrap();
-                let raw_ref = trajectory_midpoint(&pos.raw_frame, &neg.raw_frame).unwrap();
+                let (paired, pos, neg) = (run(&z0, &pair_cfg), run(&z0, base_cfg), run(&z0_neg, base_cfg));
+                let raw_ref = mid(&pos.raw_frame, &neg.raw_frame);
                 let frame_ref = pair_cfg.finish_frame(raw_ref.clone(), &ctx, true).unwrap().0;
                 let (fp_p, fp_n, fp_got) = (
                     pos.future_pyramid.unwrap(),
@@ -85,27 +79,21 @@ fn twolane_gpu_antithetic_matches_sequential_reference_f32_and_f16() {
                     (
                         "reward",
                         paired.reward.as_ref().unwrap(),
-                        &trajectory_midpoint(pos.reward.as_ref().unwrap(), neg.reward.as_ref().unwrap())
-                            .unwrap(),
+                        &mid(pos.reward.as_ref().unwrap(), neg.reward.as_ref().unwrap()),
                     ),
                     (
                         "done",
                         paired.done_logits.as_ref().unwrap(),
-                        &trajectory_midpoint(
-                            pos.done_logits.as_ref().unwrap(),
-                            neg.done_logits.as_ref().unwrap(),
-                        )
-                        .unwrap(),
+                        &mid(pos.done_logits.as_ref().unwrap(), neg.done_logits.as_ref().unwrap()),
                     ),
                     (
                         "mem",
                         paired.memory.as_ref().unwrap(),
-                        &trajectory_midpoint(pos.memory.as_ref().unwrap(), neg.memory.as_ref().unwrap())
-                            .unwrap(),
+                        &mid(pos.memory.as_ref().unwrap(), neg.memory.as_ref().unwrap()),
                     ),
-                    ("f3", &fp_got.f3, &trajectory_midpoint(&fp_p.f3, &fp_n.f3).unwrap()),
-                    ("f4", &fp_got.f4, &trajectory_midpoint(&fp_p.f4, &fp_n.f4).unwrap()),
-                    ("f5", &fp_got.f5, &trajectory_midpoint(&fp_p.f5, &fp_n.f5).unwrap()),
+                    ("f3", &fp_got.f3, &mid(&fp_p.f3, &fp_n.f3)),
+                    ("f4", &fp_got.f4, &mid(&fp_p.f4, &fp_n.f4)),
+                    ("f5", &fp_got.f5, &mid(&fp_p.f5, &fp_n.f5)),
                 ] {
                     assert!(max_and_mean_abs_diff(got, want).0 <= tol, "{dt_lbl}_{kind}_{name} {lbl}");
                 }
@@ -175,14 +163,12 @@ fn bridge_loops_config_serde_folo_io_zero_extra_params_and_step0_identity() {
     let eq1 = m1.refine_bridge_equilibrium(&pctx, &x_t, &ctx, &t0, &tau, &act, Some(&mem)).unwrap();
     let eq3 = m3.refine_bridge_equilibrium(&pctx, &x_t, &ctx, &t0, &tau, &act, Some(&mem)).unwrap();
     assert_eq!((eq1.loops_executed, eq3.loops_executed), (1, 3));
-    for (a, b, lbl) in [
+    assert_pairs_bits_eq(&[
         (&eq3.neck.n3, &pctx.n3, "n3"),
         (&eq3.neck.n4, &pctx.n4, "n4"),
         (&eq3.neck.n5, &pctx.n5, "n5"),
         (&eq3.future_pyramid.f3, &eq1.future_pyramid.f3, "f3"),
-    ] {
-        assert_bits_eq(a, b, lbl);
-    }
+    ]);
 }
 
 #[test]

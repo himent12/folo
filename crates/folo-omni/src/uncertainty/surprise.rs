@@ -36,46 +36,49 @@ pub fn image_frame_energy(frame: &Image) -> f32 {
     (sum as f64 / (frame.data.len() as f64 * 255.0)) as f32
 }
 
-/// Construct a [`PredictiveUncertainty`] snapshot for a frame where no prior was active
-/// (for example frame 0 after `reset()` or reflex steps before the first `set_world_prior`).
-pub fn no_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty {
-    let ratio = if obs_energy_ratio.is_finite() { obs_energy_ratio.max(0.0) } else { 0.0 };
+fn clean_nonneg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn mean_ratio3(num: [f32; 3], den: [f32; 3]) -> f32 {
+    (0..3).map(|i| num[i] / (den[i] + SURPRISE_EPS)).sum::<f32>() / 3.0
+}
+
+pub(super) fn base_uncertainty(
+    obs_energy_ratio: f32,
+    gate_mean: [f32; 3],
+    reliability: f32,
+    abstained_prior: bool,
+    ood_flagged: bool,
+) -> PredictiveUncertainty {
     PredictiveUncertainty {
         surprise_l1: 0.0,
         surprise_rel: 0.0,
         level_surprise: [0.0; 3],
-        obs_energy_ratio: ratio,
-        gate_mean: [0.0; 3],
+        obs_energy_ratio,
+        gate_mean,
         flow_dispersion: None,
         future_feat_dispersion: None,
         reward_std: None,
         done_entropy: None,
         done_bald_mi: None,
-        reliability: ratio.clamp(0.0, 1.0),
-        abstained_prior: false,
-        ood_flagged: false,
+        reliability,
+        abstained_prior,
+        ood_flagged,
     }
+}
+
+/// Construct a [`PredictiveUncertainty`] snapshot for a frame where no prior was active
+/// (for example frame 0 after `reset()` or reflex steps before the first `set_world_prior`).
+pub fn no_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty {
+    let ratio = clean_nonneg(obs_energy_ratio);
+    base_uncertainty(ratio, [0.0; 3], ratio.clamp(0.0, 1.0), false, false)
 }
 
 /// Construct a [`PredictiveUncertainty`] snapshot for a reflex step whose cached prior was
 /// auto-abstained because `prior_age_frames > policy.max_prior_age`.
 pub fn stale_prior_uncertainty(obs_energy_ratio: f32) -> PredictiveUncertainty {
-    let ratio = if obs_energy_ratio.is_finite() { obs_energy_ratio.max(0.0) } else { 0.0 };
-    PredictiveUncertainty {
-        surprise_l1: 0.0,
-        surprise_rel: 0.0,
-        level_surprise: [0.0; 3],
-        obs_energy_ratio: ratio,
-        gate_mean: [0.0; 3],
-        flow_dispersion: None,
-        future_feat_dispersion: None,
-        reward_std: None,
-        done_entropy: None,
-        done_bald_mi: None,
-        reliability: 0.0,
-        abstained_prior: true,
-        ood_flagged: false,
-    }
+    base_uncertainty(clean_nonneg(obs_energy_ratio), [0.0; 3], 0.0, true, false)
 }
 
 /// Pure evaluation of surprise, observation energy ratio, OOD/blackout classification, and
@@ -97,30 +100,9 @@ pub fn compute_surprise_and_gating(
 ) -> (PredictiveUncertainty, f32) {
     let obs_all_finite = obs_l1.iter().all(|v| v.is_finite() && *v >= 0.0);
     let diff_all_finite = diff_l1.iter().all(|v| v.is_finite() && *v >= 0.0);
-    let gate_clean = [
-        if gate_mean[0].is_finite() { gate_mean[0].clamp(0.0, 1.0) } else { 0.0 },
-        if gate_mean[1].is_finite() { gate_mean[1].clamp(0.0, 1.0) } else { 0.0 },
-        if gate_mean[2].is_finite() { gate_mean[2].clamp(0.0, 1.0) } else { 0.0 },
-    ];
-
-    let neck_energy_ratio = if !obs_all_finite {
-        0.0
-    } else {
-        match ema_obs_norm {
-            Some(ema) => {
-                ((obs_l1[0] / (ema[0] + SURPRISE_EPS))
-                    + (obs_l1[1] / (ema[1] + SURPRISE_EPS))
-                    + (obs_l1[2] / (ema[2] + SURPRISE_EPS)))
-                    / 3.0
-            }
-            None => {
-                ((obs_l1[0] / (obs_l1[0] + SURPRISE_EPS))
-                    + (obs_l1[1] / (obs_l1[1] + SURPRISE_EPS))
-                    + (obs_l1[2] / (obs_l1[2] + SURPRISE_EPS)))
-                    / 3.0
-            }
-        }
-    };
+    let gate_clean = gate_mean.map(|g| if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 });
+    let neck_energy_ratio =
+        if !obs_all_finite { 0.0 } else { mean_ratio3(obs_l1, ema_obs_norm.unwrap_or(obs_l1)) };
     let obs_energy_ratio = if !neck_energy_ratio.is_finite() {
         0.0
     } else {
@@ -135,31 +117,12 @@ pub fn compute_surprise_and_gating(
 
     if !obs_all_finite || !diff_all_finite {
         // Fail closed on any non-finite telemetry: abstain from prior fusion and emit finite metrics.
-        let uncertainty = PredictiveUncertainty {
-            surprise_l1: 0.0,
-            surprise_rel: 0.0,
-            level_surprise: [0.0; 3],
-            obs_energy_ratio,
-            gate_mean: gate_clean,
-            flow_dispersion: None,
-            future_feat_dispersion: None,
-            reward_std: None,
-            done_entropy: None,
-            done_bald_mi: None,
-            reliability: 0.0,
-            abstained_prior: true,
-            ood_flagged: true,
-        };
-        return (uncertainty, 0.0);
+        return (base_uncertainty(obs_energy_ratio, gate_clean, 0.0, true, true), 0.0);
     }
 
-    let level_surprise = [
-        diff_l1[0] / (obs_l1[0] + SURPRISE_EPS),
-        diff_l1[1] / (obs_l1[1] + SURPRISE_EPS),
-        diff_l1[2] / (obs_l1[2] + SURPRISE_EPS),
-    ];
-    let surprise_rel = (level_surprise[0] + level_surprise[1] + level_surprise[2]) / 3.0;
-    let surprise_l1 = (diff_l1[0] + diff_l1[1] + diff_l1[2]) / 3.0;
+    let level_surprise = std::array::from_fn(|i| diff_l1[i] / (obs_l1[i] + SURPRISE_EPS));
+    let surprise_rel = level_surprise.iter().sum::<f32>() / 3.0;
+    let surprise_l1 = diff_l1.iter().sum::<f32>() / 3.0;
     let ood_flagged = is_healthy && (!surprise_rel.is_finite() || surprise_rel > policy.max_surprise_rel);
 
     let scale = if !is_healthy {
@@ -182,25 +145,11 @@ pub fn compute_surprise_and_gating(
         (1.0 - 0.5 * (surprise_rel / max_s)).clamp(0.5, 1.0)
     };
 
-    let uncertainty = PredictiveUncertainty {
-        surprise_l1: if surprise_l1.is_finite() { surprise_l1 } else { 0.0 },
-        surprise_rel: if surprise_rel.is_finite() { surprise_rel } else { 0.0 },
-        level_surprise: [
-            if level_surprise[0].is_finite() { level_surprise[0] } else { 0.0 },
-            if level_surprise[1].is_finite() { level_surprise[1] } else { 0.0 },
-            if level_surprise[2].is_finite() { level_surprise[2] } else { 0.0 },
-        ],
-        obs_energy_ratio,
-        gate_mean: gate_clean,
-        flow_dispersion: None,
-        future_feat_dispersion: None,
-        reward_std: None,
-        done_entropy: None,
-        done_bald_mi: None,
-        reliability,
-        abstained_prior: ood_flagged || scale <= 0.0,
-        ood_flagged,
-    };
+    let mut uncertainty =
+        base_uncertainty(obs_energy_ratio, gate_clean, reliability, ood_flagged || scale <= 0.0, ood_flagged);
+    uncertainty.surprise_l1 = if surprise_l1.is_finite() { surprise_l1 } else { 0.0 };
+    uncertainty.surprise_rel = if surprise_rel.is_finite() { surprise_rel } else { 0.0 };
+    uncertainty.level_surprise = level_surprise.map(|v| if v.is_finite() { v } else { 0.0 });
     (uncertainty, scale)
 }
 
@@ -324,21 +273,12 @@ impl SurpriseTracker {
         min_obs_energy_ratio: f32,
     ) -> f32 {
         let min_r = if min_obs_energy_ratio.is_finite() { min_obs_energy_ratio.max(0.0) } else { 0.25 };
-        let neck_ratio = match (obs_l1, self.ema_obs_norm) {
-            (Some(o), Some(ema)) if o.iter().all(|v| v.is_finite() && *v >= 0.0) => {
-                ((o[0] / (ema[0] + SURPRISE_EPS))
-                    + (o[1] / (ema[1] + SURPRISE_EPS))
-                    + (o[2] / (ema[2] + SURPRISE_EPS)))
-                    / 3.0
+        let neck_ratio = match obs_l1 {
+            Some(o) if o.iter().all(|v| v.is_finite() && *v >= 0.0) => {
+                mean_ratio3(o, self.ema_obs_norm.unwrap_or(o))
             }
-            (Some(o), None) if o.iter().all(|v| v.is_finite() && *v >= 0.0) => {
-                ((o[0] / (o[0] + SURPRISE_EPS))
-                    + (o[1] / (o[1] + SURPRISE_EPS))
-                    + (o[2] / (o[2] + SURPRISE_EPS)))
-                    / 3.0
-            }
-            (Some(_), _) => 0.0,
-            (None, _) => 1.0,
+            Some(_) => 0.0,
+            None => 1.0,
         };
         let ratio = match frame_energy {
             Some(fe) => neck_ratio.min(self.frame_energy_ratio(fe)),
@@ -464,28 +404,32 @@ pub(crate) fn compute_device_reliability_scale(
         params.dims(),
         params.dtype()
     );
-    let ema0 = params.narrow(0, 0, 1)?;
-    let ema1 = params.narrow(0, 1, 1)?;
-    let ema2 = params.narrow(0, 2, 1)?;
-    let has_ema = params.narrow(0, 3, 1)?;
+    let p = |i| params.narrow(0, i, 1);
+    let (has_ema, frame_ratio, max_surp, min_obs, soft_flag) = (p(3)?, p(4)?, p(5)?, p(6)?, p(7)?);
     let no_ema = has_ema.rsub_scalar(1.0)?;
-    let frame_ratio = params.narrow(0, 4, 1)?;
-    let max_surp = params.narrow(0, 5, 1)?;
-    let min_obs = params.narrow(0, 6, 1)?;
-    let soft_flag = params.narrow(0, 7, 1)?;
 
-    let s0 = diff_l1[0].reshape([1])?.div(&obs_l1[0].reshape([1])?.add_scalar(SURPRISE_EPS)?)?;
-    let s1 = diff_l1[1].reshape([1])?.div(&obs_l1[1].reshape([1])?.add_scalar(SURPRISE_EPS)?)?;
-    let s2 = diff_l1[2].reshape([1])?.div(&obs_l1[2].reshape([1])?.add_scalar(SURPRISE_EPS)?)?;
-    let surprise_rel = s0.add(&s1)?.add(&s2)?.mul_scalar(1.0 / 3.0)?;
-
-    let o0 = obs_l1[0].reshape([1])?;
-    let o1 = obs_l1[1].reshape([1])?;
-    let o2 = obs_l1[2].reshape([1])?;
-    let r0 = o0.div(&ema0.mul(&has_ema)?.add(&o0.mul(&no_ema)?)?.add_scalar(SURPRISE_EPS)?)?;
-    let r1 = o1.div(&ema1.mul(&has_ema)?.add(&o1.mul(&no_ema)?)?.add_scalar(SURPRISE_EPS)?)?;
-    let r2 = o2.div(&ema2.mul(&has_ema)?.add(&o2.mul(&no_ema)?)?.add_scalar(SURPRISE_EPS)?)?;
-    let neck_ratio = r0.add(&r1)?.add(&r2)?.mul_scalar(1.0 / 3.0)?;
+    let mut surprise_sum: Option<Tensor> = None;
+    let mut neck_sum: Option<Tensor> = None;
+    let mut diff_sum_acc: Option<Tensor> = None;
+    for i in 0..3 {
+        let (di, oi, ei) = (diff_l1[i].reshape([1])?, obs_l1[i].reshape([1])?, p(i)?);
+        let si = di.div(&oi.add_scalar(SURPRISE_EPS)?)?;
+        let ri = oi.div(&ei.mul(&has_ema)?.add(&oi.mul(&no_ema)?)?.add_scalar(SURPRISE_EPS)?)?;
+        surprise_sum = Some(match surprise_sum {
+            Some(a) => a.add(&si)?,
+            None => si,
+        });
+        neck_sum = Some(match neck_sum {
+            Some(a) => a.add(&ri)?,
+            None => ri,
+        });
+        diff_sum_acc = Some(match diff_sum_acc {
+            Some(a) => a.add(&di)?,
+            None => di,
+        });
+    }
+    let surprise_rel = surprise_sum.unwrap().mul_scalar(1.0 / 3.0)?;
+    let neck_ratio = neck_sum.unwrap().mul_scalar(1.0 / 3.0)?;
     let obs_ratio = neck_ratio.minimum(&frame_ratio)?;
 
     let zero = surprise_rel.zeros_like()?;
@@ -493,7 +437,7 @@ pub(crate) fn compute_device_reliability_scale(
 
     // `ge`/`le` evaluate to 0.0 on NaN, so `obs_valid` and `surprise_ok` fail closed cleanly.
     let obs_valid = neck_ratio.ge(&zero)?;
-    let diff_sum = diff_l1[0].reshape([1])?.add(&diff_l1[1].reshape([1])?)?.add(&diff_l1[2].reshape([1])?)?;
+    let diff_sum = diff_sum_acc.unwrap();
     let diff_finite = diff_sum.ge(&zero)?.mul(&diff_sum.lt_scalar(f32::INFINITY)?)?;
     let is_healthy = obs_ratio.ge(&min_obs)?;
     let surprise_ok = surprise_rel.le(&max_surp)?.mul(&diff_finite)?;
@@ -528,37 +472,25 @@ pub(crate) fn fuse_neck_with_reliability_eager(
         });
     }
     policy.validate()?;
-    if stale_prior {
-        let obs_l1 = neck_obs_l1_host(neck_raw)?;
-        let ratio = tracker.observe_no_prior_frame_with_min_ratio(
-            Some(obs_l1),
-            frame_energy,
-            policy.min_obs_energy_ratio,
-        );
-        return Ok((neck_raw.clone(), false, Some(stale_prior_uncertainty(ratio))));
+    if !stale_prior && let (Some(g), Some(p)) = (gate, prior) {
+        let device = neck_raw.n3.device();
+        let frame_ratio = frame_energy.map(|fe| tracker.frame_energy_ratio(fe));
+        let params = tracker.pack_device_params(policy, frame_ratio, device)?;
+        let (fused, telemetry_t) = g.forward_gated_with_telemetry(neck_raw, p, &params)?;
+        let tele_vec = telemetry_t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+        let (unc, _scale) = tracker.evaluate_and_update(&tele_vec, policy, frame_energy)?;
+        let used = !unc.abstained_prior;
+        let neck_out = if unc.abstained_prior { neck_raw.clone() } else { fused };
+        return Ok((neck_out, used, Some(unc)));
     }
-    match (gate, prior) {
-        (Some(g), Some(p)) => {
-            let device = neck_raw.n3.device();
-            let frame_ratio = frame_energy.map(|fe| tracker.frame_energy_ratio(fe));
-            let params = tracker.pack_device_params(policy, frame_ratio, device)?;
-            let (fused, telemetry_t) = g.forward_gated_with_telemetry(neck_raw, p, &params)?;
-            let tele_vec = telemetry_t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-            let (unc, _scale) = tracker.evaluate_and_update(&tele_vec, policy, frame_energy)?;
-            let used = !unc.abstained_prior;
-            let neck_out = if unc.abstained_prior { neck_raw.clone() } else { fused };
-            Ok((neck_out, used, Some(unc)))
-        }
-        _ => {
-            let obs_l1 = neck_obs_l1_host(neck_raw)?;
-            let ratio = tracker.observe_no_prior_frame_with_min_ratio(
-                Some(obs_l1),
-                frame_energy,
-                policy.min_obs_energy_ratio,
-            );
-            Ok((neck_raw.clone(), false, Some(no_prior_uncertainty(ratio))))
-        }
-    }
+    let obs_l1 = neck_obs_l1_host(neck_raw)?;
+    let ratio = tracker.observe_no_prior_frame_with_min_ratio(
+        Some(obs_l1),
+        frame_energy,
+        policy.min_obs_energy_ratio,
+    );
+    let unc = if stale_prior { stale_prior_uncertainty(ratio) } else { no_prior_uncertainty(ratio) };
+    Ok((neck_raw.clone(), false, Some(unc)))
 }
 
 /// Seed `tracker` on frame 0 (`reset`) when `policy.enabled`, returning the initial uncertainty snapshot.
@@ -610,40 +542,23 @@ pub(crate) fn resolve_planned_telemetry(
     tracker: &mut SurpriseTracker,
     frame_energy: Option<f32>,
 ) -> Result<(Option<PredictiveUncertainty>, bool)> {
-    match tele_h {
-        Some(tv) if tv.len() == 3 && policy.enabled => {
-            let ratio = tracker.observe_no_prior_frame_with_min_ratio(
-                Some([tv[0], tv[1], tv[2]]),
-                frame_energy,
-                policy.min_obs_energy_ratio,
-            );
-            if stale_prior {
-                Ok((Some(stale_prior_uncertainty(ratio)), false))
-            } else {
-                Ok((Some(no_prior_uncertainty(ratio)), has_prior_candidate))
-            }
+    let no_prior = |obs_l1: Option<[f32; 3]>, tracker: &mut SurpriseTracker| {
+        let ratio =
+            tracker.observe_no_prior_frame_with_min_ratio(obs_l1, frame_energy, policy.min_obs_energy_ratio);
+        if stale_prior {
+            (Some(stale_prior_uncertainty(ratio)), false)
+        } else {
+            (Some(no_prior_uncertainty(ratio)), has_prior_candidate)
         }
+    };
+    match tele_h {
+        Some(tv) if tv.len() == 3 && policy.enabled => Ok(no_prior(Some([tv[0], tv[1], tv[2]]), tracker)),
         Some(tv) => {
             let (unc, _scale) = tracker.evaluate_and_update(&tv, policy, frame_energy)?;
             let used = has_prior_candidate && !unc.abstained_prior;
             Ok((Some(unc), used))
         }
-        None if stale_prior && policy.enabled => {
-            let ratio = tracker.observe_no_prior_frame_with_min_ratio(
-                None,
-                frame_energy,
-                policy.min_obs_energy_ratio,
-            );
-            Ok((Some(stale_prior_uncertainty(ratio)), false))
-        }
-        None if policy.enabled => {
-            let ratio = tracker.observe_no_prior_frame_with_min_ratio(
-                None,
-                frame_energy,
-                policy.min_obs_energy_ratio,
-            );
-            Ok((Some(no_prior_uncertainty(ratio)), has_prior_candidate))
-        }
+        None if policy.enabled => Ok(no_prior(None, tracker)),
         None => Ok((None, has_prior_candidate)),
     }
 }

@@ -255,31 +255,33 @@ impl OmniLossTensors {
 }
 
 impl OmniLossTensors {
+    fn components_ref(&self) -> [&Option<Tensor>; NUM_LOSS_SLOTS - 1] {
+        [
+            &self.flow,
+            &self.perceptual,
+            &self.straightness,
+            &self.det,
+            &self.future_feat,
+            &self.future_det,
+            &self.temporal_det,
+            &self.shortcut,
+            &self.reward,
+            &self.done,
+            &self.action_prior,
+        ]
+    }
+
     pub(crate) fn pack_12(&self, device: Device) -> Result<Tensor> {
         with_autocast(false, || -> Result<Tensor> {
-            let opt = |t: &Option<Tensor>| -> Result<Tensor> {
-                match t {
-                    Some(v) => Ok(v.detach().reshape([1])?),
-                    None => Ok(Tensor::zeros_with([1], DType::F32, device)?),
-                }
-            };
-            Ok(Tensor::cat(
-                &[
-                    self.total.detach().reshape([1])?,
-                    opt(&self.flow)?,
-                    opt(&self.perceptual)?,
-                    opt(&self.straightness)?,
-                    opt(&self.det)?,
-                    opt(&self.future_feat)?,
-                    opt(&self.future_det)?,
-                    opt(&self.temporal_det)?,
-                    opt(&self.shortcut)?,
-                    opt(&self.reward)?,
-                    opt(&self.done)?,
-                    opt(&self.action_prior)?,
-                ],
-                0,
-            )?)
+            let mut slots = Vec::with_capacity(NUM_LOSS_SLOTS);
+            slots.push(self.total.detach().reshape([1])?);
+            for t in self.components_ref() {
+                slots.push(match t {
+                    Some(v) => v.detach().reshape([1])?,
+                    None => Tensor::zeros_with([1], DType::F32, device)?,
+                });
+            }
+            Ok(Tensor::cat(&slots, 0)?)
         })
     }
 

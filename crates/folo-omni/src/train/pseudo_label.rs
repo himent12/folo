@@ -212,15 +212,21 @@ enum PreparedTeacher {
     Omni { model: Box<FoloOmniModel>, nms: NmsConfig, num_classes: usize },
 }
 
-fn validate_unique_classes(classes: &[String]) -> Result<()> {
+fn resolve_teacher_classes(raw: &[String], num_classes: usize, label: &str) -> Result<Vec<String>> {
+    ensure_omni!(num_classes > 0, "pseudo_label_world_dataset: {label} teacher has 0 classes");
+    let classes: Vec<String> = if raw.len() == num_classes && raw.iter().all(|c| !c.trim().is_empty()) {
+        raw.to_vec()
+    } else {
+        (0..num_classes).map(|i| format!("class{i}")).collect()
+    };
     let mut seen = std::collections::HashSet::with_capacity(classes.len());
-    for c in classes {
+    for c in &classes {
         ensure_omni!(
             seen.insert(c.as_str()),
             "pseudo_label_world_dataset: teacher declares duplicate class name `{c}`"
         );
     }
-    Ok(())
+    Ok(classes)
 }
 
 impl PreparedTeacher {
@@ -232,15 +238,7 @@ impl PreparedTeacher {
         match teacher {
             PseudoLabelTeacher::Vision(mut det) => {
                 let num_classes = det.num_classes();
-                ensure_omni!(num_classes > 0, "pseudo_label_world_dataset: vision teacher has 0 classes");
-                let classes: Vec<String> = if det.classes().len() == num_classes
-                    && det.classes().iter().all(|c| !c.trim().is_empty())
-                {
-                    det.classes().to_vec()
-                } else {
-                    (0..num_classes).map(|i| format!("class{i}")).collect()
-                };
-                validate_unique_classes(&classes)?;
+                let classes = resolve_teacher_classes(det.classes(), num_classes, "vision")?;
                 if det.device() != cfg.device {
                     det.to_device(cfg.device)?;
                 }
@@ -258,8 +256,7 @@ impl PreparedTeacher {
                     max_det: cfg.max_boxes_per_frame,
                     ..PredictConfig::default()
                 };
-                let predictor = Predictor::from_detector(det, pcfg)?;
-                Ok((Self::Vision { predictor, num_classes }, classes))
+                Ok((Self::Vision { predictor: Predictor::from_detector(det, pcfg)?, num_classes }, classes))
             }
             PseudoLabelTeacher::Omni(mut model) => {
                 ensure_omni!(
@@ -267,15 +264,7 @@ impl PreparedTeacher {
                     "pseudo_label_world_dataset: Omni teacher must be a pixel-space FoloOmniModel (latent_space = false)"
                 );
                 let num_classes = model.config().num_classes;
-                ensure_omni!(num_classes > 0, "pseudo_label_world_dataset: Omni teacher has 0 classes");
-                let classes: Vec<String> = if model.config().class_names.len() == num_classes
-                    && model.config().class_names.iter().all(|c| !c.trim().is_empty())
-                {
-                    model.config().class_names.clone()
-                } else {
-                    (0..num_classes).map(|i| format!("class{i}")).collect()
-                };
-                validate_unique_classes(&classes)?;
+                let classes = resolve_teacher_classes(&model.config().class_names, num_classes, "Omni")?;
                 if model.device() != cfg.device {
                     model.to_device(cfg.device)?;
                 }
@@ -298,21 +287,21 @@ impl PreparedTeacher {
                 Ok(detections_to_frame_boxes(&pred.detections, img.width, img.height, *num_classes, cfg))
             }
             Self::Omni { model, nms, num_classes } => {
-                let max_grid = model.config().max_grid_hw;
                 let direct_ok = img.width >= 32
                     && img.height >= 32
                     && img.width.is_multiple_of(32)
                     && img.height.is_multiple_of(32)
-                    && ((img.width.max(img.height) as usize) / 8) <= max_grid;
-                if direct_ok {
-                    let dets = model.detect_image(img, nms, DEFAULT_IOU_FUSION_ALPHA)?;
-                    Ok(detections_to_frame_boxes(&dets, img.width, img.height, *num_classes, cfg))
+                    && ((img.width.max(img.height) as usize) / 8) <= model.config().max_grid_hw;
+                let resized;
+                let target_img = if direct_ok {
+                    img
                 } else {
                     let target = [model.config().image_size[0] as u32, model.config().image_size[1] as u32];
-                    let resized = resize_frame(img, target, ResizeMode::Stretch);
-                    let dets = model.detect_image(&resized, nms, DEFAULT_IOU_FUSION_ALPHA)?;
-                    Ok(detections_to_frame_boxes(&dets, target[0], target[1], *num_classes, cfg))
-                }
+                    resized = resize_frame(img, target, ResizeMode::Stretch);
+                    &resized
+                };
+                let dets = model.detect_image(target_img, nms, DEFAULT_IOU_FUSION_ALPHA)?;
+                Ok(detections_to_frame_boxes(&dets, target_img.width, target_img.height, *num_classes, cfg))
             }
         }
     }

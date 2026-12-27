@@ -20,21 +20,12 @@ use folo_vision::tile::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{OmniModel, cast_dtype_device, helpers};
+use super::{
+    OmniModel, cast_dtype_device,
+    helpers::{self, U8_TO_NEG_ONE_LUT as U8_TO_NEG_ONE_ONE},
+};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
-
-/// Exact `u8 -> [-1.0, 1.0]` lookup table matching `folo_world::image_to_neg_one_tensor`.
-const U8_TO_NEG_ONE_ONE: [f32; 256] = {
-    let mut table = [0.0f32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        table[i] = i as f32 * (2.0 / 255.0) - 1.0;
-        i += 1;
-    }
-    table[255] = 1.0;
-    table
-};
 
 /// Configuration for SAHI-style tiled high-resolution detection ([`detect_image_tiled`]).
 ///
@@ -176,10 +167,14 @@ pub(super) fn validate_image_for(image: &Image, caller: &str) -> Result<()> {
 }
 
 pub(super) fn validate_nms_and_alpha_for(nms: &NmsConfig, iou_alpha: f32, caller: &str) -> Result<()> {
-    check_prob_f32(caller, "iou_alpha", iou_alpha)?;
-    check_prob_f32(caller, "nms.conf", nms.conf)?;
-    check_prob_f32(caller, "nms.iou", nms.iou)?;
-    check_prob_f32(caller, "nms.fusion_iou", nms.fusion_iou)?;
+    for (name, v) in [
+        ("iou_alpha", iou_alpha),
+        ("nms.conf", nms.conf),
+        ("nms.iou", nms.iou),
+        ("nms.fusion_iou", nms.fusion_iou),
+    ] {
+        check_prob_f32(caller, name, v)?;
+    }
     check_ge1(caller, "nms.max_det", nms.max_det)?;
     if let Some(map) = &nms.per_class_conf {
         for (&cls, &thr) in map {
@@ -249,13 +244,7 @@ pub fn unmap_tile_detections(
             (0.0, 0.0)
         }
     };
-    let mut out = Vec::with_capacity(dets.len());
-    for &d in dets {
-        if let Some(mapped) = unmap_one_detection(d, letterbox, ox, oy, img_w, img_h) {
-            out.push(mapped);
-        }
-    }
-    Ok(out)
+    Ok(dets.iter().filter_map(|&d| unmap_one_detection(d, letterbox, ox, oy, img_w, img_h)).collect())
 }
 
 #[inline]
@@ -267,24 +256,20 @@ fn unmap_one_detection(
     img_w: u32,
     img_h: u32,
 ) -> Option<Detection> {
-    if !det.score.is_finite()
-        || !det.bbox.x1.is_finite()
-        || !det.bbox.y1.is_finite()
-        || !det.bbox.x2.is_finite()
-        || !det.bbox.y2.is_finite()
-    {
+    let b = det.bbox;
+    if ![det.score, b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
         return None;
     }
-    let [lx1, ly1, lx2, ly2] = lb.unmap_xyxy([det.bbox.x1, det.bbox.y1, det.bbox.x2, det.bbox.y2]);
+    let [lx1, ly1, lx2, ly2] = lb.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
     let (fw, fh) = (img_w as f32, img_h as f32);
-    let x1 = (lx1 + offset_x).clamp(0.0, fw);
-    let y1 = (ly1 + offset_y).clamp(0.0, fh);
-    let x2 = (lx2 + offset_x).clamp(0.0, fw);
-    let y2 = (ly2 + offset_y).clamp(0.0, fh);
-    if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1) {
-        return None;
-    }
-    Some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: det.score, class: det.class })
+    let [x1, y1, x2, y2] = [
+        (lx1 + offset_x).clamp(0.0, fw),
+        (ly1 + offset_y).clamp(0.0, fh),
+        (lx2 + offset_x).clamp(0.0, fw),
+        (ly2 + offset_y).clamp(0.0, fh),
+    ];
+    ([x1, y1, x2, y2].iter().all(|v| v.is_finite()) && x2 > x1 && y2 > y1)
+        .then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..det })
 }
 
 /// Pack interleaved RGB24 bytes of a full `[W, H]` image directly into planar `[-1.0, 1.0]` `[3, H, W]`.
@@ -339,46 +324,27 @@ pub(super) fn pack_view_chunk(
     planar_buf: &mut Vec<f32>,
     caller: &str,
 ) -> Result<Tensor> {
-    let k = chunk.len();
-    let (tw, th) = (target_w as usize, target_h as usize);
+    let (k, tw, th) = (chunk.len(), target_w as usize, target_h as usize);
     helpers::checked_shape_bytes(&[k, 3, th, tw], DType::F32, caller)?;
-    let plane = tw
-        .checked_mul(th)
-        .ok_or_else(|| OmniError::Invalid(format!("{caller}: tile plane {tw}x{th} overflows usize")))?;
-    let view_elems = plane.checked_mul(3).ok_or_else(|| {
-        OmniError::Invalid(format!("{caller}: view buffer [3, {th}, {tw}] overflows usize"))
-    })?;
-    let total_elems = k.checked_mul(view_elems).ok_or_else(|| {
-        OmniError::Invalid(format!("{caller}: batch buffer [{k}, 3, {th}, {tw}] overflows usize"))
-    })?;
+    let (plane, view_elems) = (tw * th, 3 * tw * th);
+    let total_elems = k * view_elems;
     planar_buf.resize(total_elems, 0.0);
 
     for (i, view) in chunk.iter().enumerate() {
         let dst = &mut planar_buf[i * view_elems..(i + 1) * view_elems];
+        let direct_fit = view.letterbox.resized == [target_w, target_h] && view.letterbox.pad == [0.0, 0.0];
         match view.crop {
+            Some(rect) if direct_fit && rect.width == target_w && rect.height == target_h => {
+                pack_tile_direct_neg_one(image, rect, dst);
+            }
             Some(rect) => {
-                if rect.width == target_w
-                    && rect.height == target_h
-                    && view.letterbox.resized == [target_w, target_h]
-                    && view.letterbox.pad == [0.0, 0.0]
-                {
-                    pack_tile_direct_neg_one(image, rect, dst);
-                } else {
-                    crop_tile_into(image, rect, crop_scratch)?;
-                    pack_letterboxed_neg_one(crop_scratch, &view.letterbox, pad_value, dst);
-                }
+                crop_tile_into(image, rect, crop_scratch)?;
+                pack_letterboxed_neg_one(crop_scratch, &view.letterbox, pad_value, dst);
             }
-            None => {
-                if image.width == target_w
-                    && image.height == target_h
-                    && view.letterbox.resized == [target_w, target_h]
-                    && view.letterbox.pad == [0.0, 0.0]
-                {
-                    pack_rgb24_neg_one(&image.data, dst, plane);
-                } else {
-                    pack_letterboxed_neg_one(image, &view.letterbox, pad_value, dst);
-                }
+            None if direct_fit && image.width == target_w && image.height == target_h => {
+                pack_rgb24_neg_one(&image.data, dst, plane);
             }
+            None => pack_letterboxed_neg_one(image, &view.letterbox, pad_value, dst),
         }
     }
     Ok(Tensor::from_slice(&planar_buf[..total_elems], [k, 3, th, tw])?)

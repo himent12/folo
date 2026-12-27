@@ -16,8 +16,6 @@ use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Forward, GroupNorm, MultiHeadAttention, RmsNorm, RoPE2d};
 use folo_world::AdaGnResBlock;
 
-#[cfg(test)]
-use super::ops::match_dtype;
 use super::ops::match_dtype_into;
 use crate::error::Result;
 
@@ -226,21 +224,7 @@ fn try_fused_group_norm_film_act_with_subgroups(
 /// `block.forward(x, cond)` on CPU, training/autograd, or when `FOLO_NO_FUSED_OMNI_OPS=1`.
 #[cfg(test)]
 pub(crate) fn adagn_res_block_infer(block: &AdaGnResBlock, x: &Tensor, cond: &Tensor) -> Result<Tensor> {
-    if !fused_omni_ops_enabled() || x.device().is_cpu() || is_grad_enabled() {
-        return Ok(block.forward(x, cond)?);
-    }
-    let mut h = group_norm_film_act_infer(&block.norm1, x, None, None, NormAct::Gelu)?;
-    h = block.conv1.forward(&h)?;
-    {
-        let (scale, shift) = block.film.project(cond)?;
-        h = group_norm_film_act_infer(&block.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
-    }
-    let res = match &block.skip {
-        Some(proj) => match_dtype_into(proj.forward(x)?, h.dtype())?,
-        None => match_dtype(x, h.dtype())?,
-    };
-    let p = block.conv2.config().params();
-    Ok(h.conv2d_add(&block.conv2.weight, block.conv2.bias.as_ref(), &res, &p)?)
+    adagn_res_block_infer_owned(block, x.clone(), cond)
 }
 
 /// Run [`folo_world::AdaGnResBlock`] using fused [`group_norm_film_act_infer`] on GPU inference
@@ -477,7 +461,7 @@ pub(crate) fn try_mha_2d_portable_fused(
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;
-    use folo_core::{Device, NormAct, Tensor, with_no_grad};
+    use folo_core::{NormAct, Tensor, with_no_grad};
     use folo_nn::{Forward, GroupNorm};
 
     use super::{
@@ -486,34 +470,10 @@ mod tests {
     };
 
     struct FusedOpsGuard(bool);
-
-    impl FusedOpsGuard {
-        fn set(on: bool) -> Self {
-            Self(set_fused_omni_ops_enabled(on))
-        }
-    }
-
     impl Drop for FusedOpsGuard {
         fn drop(&mut self) {
             set_fused_omni_ops_enabled(self.0);
         }
-    }
-
-    fn private_gpu_for_test(ord: usize) -> Option<(Device, folo_gpu::GpuContext)> {
-        let ctx = match folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("note: skipping GPU test, no adapter: {e}");
-                return None;
-            }
-        };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-            return None;
-        }
-        let dev = Device::Gpu(ord);
-        folo_gpu::register(ctx.clone(), dev).ok()?;
-        Some((dev, ctx))
     }
 
     fn trace_names<R>(ctx: &folo_gpu::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
@@ -545,17 +505,17 @@ mod tests {
 
     #[test]
     fn try_fused_group_norm_film_act_subgroup_gate_and_zero_input_large_gamma_gpu() {
-        let Some((dev, ctx)) = private_gpu_for_test(251) else { return };
+        let Some((dev, ctx)) = crate::test_util::private_gpu_with(251, None) else { return };
         let caps = ctx.caps();
         if caps.max_storage_buffers < 6 {
             return;
         }
-        let _guard = FusedOpsGuard::set(true);
+        let _guard = FusedOpsGuard(set_fused_omni_ops_enabled(true));
         let mut norm = GroupNorm::new(1, 1).unwrap().eps(1e-5).unwrap();
         (norm.weight, norm.bias) = (Some(Tensor::full([1], 3e38).to_device(dev).unwrap()), None);
         let x_zero = Tensor::zeros([1, 1, 1, 8192]).to_device(dev).unwrap();
         let assert_all_zero = |t: &Tensor, tag: &str| {
-            let vals = t.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            let vals = crate::test_util::to_cpu_f32(t);
             assert!(vals.len() == 8192 && vals.iter().all(|&v| v == 0.0), "{tag} non-zero/NaN");
         };
 

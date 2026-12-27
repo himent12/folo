@@ -25,6 +25,23 @@ fn make_test_model(seed: u64, object_prior: bool, o2o_head: bool) -> FoloOmniMod
     m
 }
 
+fn make_box(class_id: u32, cx: f32, cy: f32) -> Vec<FrameBox> {
+    vec![FrameBox { class_id, cx, cy, w: 0.25, h: 0.25 }]
+}
+
+fn minimal_sf_cfg(det_loss_weight: f32) -> OmniObjectiveConfig {
+    OmniObjectiveConfig {
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
+        det_loss_weight,
+        future_feat_weight: 0.0,
+        future_det_weight: 0.0,
+        temporal_det_weight: 0.0,
+        flow_straightness_weight: 0.25,
+        ..OmniObjectiveConfig::default()
+    }
+}
+
 fn assert_grads_match(model: &FoloOmniModel, ga: &folo_core::Grads, gb: &folo_core::Grads, label: &str) {
     for (name, p) in model.named_parameters() {
         match (ga.get(&p), gb.get(&p)) {
@@ -180,16 +197,9 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     let mk_sf = |det_w: f32| {
         OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 1.0,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
             obj_flow_weight: 0.0,
-            det_loss_weight: det_w,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
-            temporal_det_weight: 0.0,
-            flow_straightness_weight: 0.25,
             straightness_batch_fraction: 1.0,
-            ..OmniObjectiveConfig::default()
+            ..minimal_sf_cfg(det_w)
         })
         .unwrap()
     };
@@ -249,10 +259,7 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
 
     let o2o_m = make_test_model(8227, true, true);
     o2o_m.eval();
-    let boxes = vec![
-        vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }],
-        vec![FrameBox { class_id: 1, cx: 0.4, cy: 0.6, w: 0.25, h: 0.25 }],
-    ];
+    let boxes = vec![make_box(0, 0.5, 0.5), make_box(1, 0.4, 0.6)];
     let (ol_ev, _) = mk_sf(1.0)
         .compute_joint_step(
             &o2o_m,
@@ -328,12 +335,8 @@ fn teacher_perception_cache_guard_parity_and_self_distillation_o2o_cleanup() {
     let x1 = Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
     let ctx = Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
     let act = Tensor::from_vec(vec![0u32, 1, 2, 3, 1, 0, 3, 2], [4, 2]).unwrap();
-    let boxes = vec![
-        vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 }],
-        vec![FrameBox { class_id: 1, cx: 0.4, cy: 0.6, w: 0.25, h: 0.25 }],
-        vec![FrameBox { class_id: 2, cx: 0.6, cy: 0.4, w: 0.25, h: 0.25 }],
-        vec![FrameBox { class_id: 0, cx: 0.3, cy: 0.7, w: 0.25, h: 0.25 }],
-    ];
+    let boxes =
+        vec![make_box(0, 0.5, 0.5), make_box(1, 0.4, 0.6), make_box(2, 0.6, 0.4), make_box(0, 0.3, 0.7)];
 
     let check = |s: &FoloOmniModel,
                  t: Option<&FoloOmniModel>,
@@ -344,17 +347,10 @@ fn teacher_perception_cache_guard_parity_and_self_distillation_o2o_cleanup() {
                  lbl: &str| {
         let obj = OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 0.0,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
-            det_loss_weight: det_w,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
-            temporal_det_weight: 0.0,
             shortcut_consistency_weight: 0.5,
             shortcut_batch_fraction: sc,
-            flow_straightness_weight: 0.25,
             straightness_batch_fraction: sf,
-            ..OmniObjectiveConfig::default()
+            ..minimal_sf_cfg(det_w)
         })
         .unwrap();
         let run = || {

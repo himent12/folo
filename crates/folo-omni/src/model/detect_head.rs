@@ -12,7 +12,7 @@ use folo_vision::model::v2::{HeadOutputV2, MAL_CLS_BIAS_PRIOR, PeakSuppress};
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, check_mul_usize, ensure_omni};
 
 const LEVEL_NAMES: [&str; 3] = ["p3", "p4", "p5"];
 
@@ -321,13 +321,12 @@ impl OmniDetectHead {
             ih > 0 && iw > 0,
             "OmniDetectHead: input_hw must be positive in both dimensions, got {input_hw:?}"
         );
-        let ih_u32 = u32::try_from(ih)
-            .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: input height {ih} exceeds u32::MAX")))?;
-        let iw_u32 = u32::try_from(iw)
-            .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: input width {iw} exceeds u32::MAX")))?;
-        let box_ch = 4usize.checked_mul(self.reg_max).ok_or_else(|| {
-            OmniError::Invalid(format!("OmniDetectHead: 4 * reg_max ({}) overflows usize", self.reg_max))
-        })?;
+        let to_u32 = |v: usize, dim: &str| {
+            u32::try_from(v)
+                .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: input {dim} {v} exceeds u32::MAX")))
+        };
+        let (ih_u32, iw_u32) = (to_u32(ih, "height")?, to_u32(iw, "width")?);
+        let box_ch = check_mul_usize("OmniDetectHead", "4 * reg_max", 4, self.reg_max)?;
 
         ensure_omni!(
             !(self.p2_level.is_none() && feats.n2.is_some()),
@@ -378,9 +377,7 @@ impl OmniDetectHead {
                 (h, w) == (want_h, want_w),
                 "OmniDetectHead: {label} feature map [{h}, {w}] does not match expected [{want_h}, {want_w}] for input_hw={input_hw:?} and stride={s}"
             );
-            let hw = h.checked_mul(w).ok_or_else(|| {
-                OmniError::Invalid(format!("OmniDetectHead: {label} anchor count {h} * {w} overflows usize"))
-            })?;
+            let hw = check_mul_usize("OmniDetectHead", "anchor count", h, w)?;
             total_anchors = total_anchors.checked_add(hw).ok_or_else(|| {
                 OmniError::Invalid("OmniDetectHead: total anchor count overflows usize".into())
             })?;
@@ -420,12 +417,9 @@ impl OmniDetectHead {
             }
         }
 
-        let box_raw = Tensor::cat(&box_parts, 2)?;
-        drop(box_parts);
-        let cls_raw = Tensor::cat(&cls_flat, 2)?;
-        drop(cls_flat);
+        let (box_raw, cls_raw) = (Tensor::cat(&box_parts, 2)?, Tensor::cat(&cls_flat, 2)?);
         let iou_raw = self.has_iou_head.then(|| Tensor::cat(&iou_parts, 2)).transpose()?;
-        drop(iou_parts);
+        drop((box_parts, cls_flat, iou_parts));
         let cls_maps: [Tensor; 3] = cls_maps_vec.try_into().expect("3 pyramid levels");
 
         let (active_mode, o2o) = if training {
@@ -442,23 +436,16 @@ impl OmniDetectHead {
                         let ol = o2o_lvl.ok_or_else(|| {
                             OmniError::Invalid(format!("OmniDetectHead: o2o_cls requires o2o for {label}"))
                         })?;
-                        let det;
-                        let f = if detach_feats {
-                            det = feat.detach();
-                            &det
-                        } else {
-                            feat
-                        };
+                        let det = detach_feats.then(|| feat.detach());
+                        let f = det.as_ref().unwrap_or(feat);
                         o2o_cls_parts.push(ol.forward_logits(f)?.reshape([b, self.num_classes, hw])?);
                         if let Some(parts) = o2o_box_parts.as_mut() {
                             parts.push(lvl.box_branch.forward(f, false)?.0.reshape([b, box_ch, hw])?);
                         }
                     }
                     let o2o_cls_raw = Tensor::cat(&o2o_cls_parts, 2)?;
-                    let o2o_box_raw = match o2o_box_parts {
-                        Some(parts) => Tensor::cat(&parts, 2)?,
-                        None => box_raw.clone(),
-                    };
+                    let o2o_box_raw =
+                        o2o_box_parts.map_or_else(|| Ok(box_raw.clone()), |parts| Tensor::cat(&parts, 2))?;
                     Ok((o2o_box_raw, o2o_cls_raw))
                 })
                 .transpose()?;

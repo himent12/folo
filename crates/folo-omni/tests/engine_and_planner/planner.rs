@@ -16,10 +16,9 @@ use super::*;
 fn object_aware_branch_scorer_analytical_and_validation() {
     let classes: Vec<String> = ["actor", "target", "hazard"].iter().map(|s| (*s).into()).collect();
     let hw = [100usize, 100usize];
+    let mk_s = |objs| ObjectAwareBranchScorer::new(objs, &classes, 3).unwrap();
 
-    let s_nr =
-        ObjectAwareBranchScorer::new(vec![OmniPlanObjective::NeuralReward { weight: 2.5 }], &classes, 3)
-            .unwrap();
+    let s_nr = mk_s(vec![OmniPlanObjective::NeuralReward { weight: 2.5 }]);
     assert!(
         !s_nr.needs_detections()
             && s_nr.uses_neural_reward()
@@ -32,16 +31,11 @@ fn object_aware_branch_scorer_analytical_and_validation() {
         det_center(1, 0.8, 80.0, 80.0, 2.0),
         det_center(1, 0.7, 50.0, 60.0, 2.0),
     ];
-    let s_app = ObjectAwareBranchScorer::new(
-        vec![OmniPlanObjective::Approach {
-            actor_class: "actor".into(),
-            target_class: "target".into(),
-            weight: 4.0,
-        }],
-        &classes,
-        3,
-    )
-    .unwrap();
+    let s_app = mk_s(vec![OmniPlanObjective::Approach {
+        actor_class: "actor".into(),
+        target_class: "target".into(),
+        weight: 4.0,
+    }]);
     assert!(s_app.needs_detections() && !s_app.uses_neural_reward());
     assert!(
         (s_app.score_branch(&dets, hw, 0.0).unwrap() - 4.0 * (1.0 - 0.5 / std::f64::consts::SQRT_2)).abs()
@@ -55,47 +49,32 @@ fn object_aware_branch_scorer_analytical_and_validation() {
         det_center(2, 0.7, 50.0, 75.0, 2.0),
         det_center(2, 0.9, 95.0, 95.0, 2.0),
     ];
-    let s_avoid = ObjectAwareBranchScorer::new(
-        vec![OmniPlanObjective::Avoid {
-            actor_class: "actor".into(),
-            hazard_class: "hazard".into(),
-            min_dist_norm: 0.5,
-            penalty: -5.0,
-        }],
-        &classes,
-        3,
-    )
-    .unwrap();
+    let s_avoid = mk_s(vec![OmniPlanObjective::Avoid {
+        actor_class: "actor".into(),
+        hazard_class: "hazard".into(),
+        min_dist_norm: 0.5,
+        penalty: -5.0,
+    }]);
     assert!((s_avoid.score_branch(&dets_avoid, hw, 0.0).unwrap() - (-6.5)).abs() < 1e-12);
 
     let dets_align = vec![det_center(0, 0.9, 20.0, 80.0, 2.0), det_center(1, 0.9, 50.0, 70.0, 2.0)];
-    let s_ax = ObjectAwareBranchScorer::new(
-        vec![
-            OmniPlanObjective::AlignAxis {
-                actor_class: "actor".into(),
-                target_class: "target".into(),
-                axis: OmniAxis::X,
-                weight: 2.0,
-            },
-            OmniPlanObjective::AlignAxis {
-                actor_class: "actor".into(),
-                target_class: "target".into(),
-                axis: OmniAxis::Y,
-                weight: 3.0,
-            },
-        ],
-        &classes,
-        3,
-    )
-    .unwrap();
+    let s_ax = mk_s(vec![
+        OmniPlanObjective::AlignAxis {
+            actor_class: "actor".into(),
+            target_class: "target".into(),
+            axis: OmniAxis::X,
+            weight: 2.0,
+        },
+        OmniPlanObjective::AlignAxis {
+            actor_class: "actor".into(),
+            target_class: "target".into(),
+            axis: OmniAxis::Y,
+            weight: 3.0,
+        },
+    ]);
     assert!((s_ax.score_branch(&dets_align, hw, 0.0).unwrap() - (2.0 * 0.7 + 3.0 * 0.9)).abs() < 1e-12);
 
-    let s_vis = ObjectAwareBranchScorer::new(
-        vec![OmniPlanObjective::KeepVisible { class_name: "target".into(), bonus: 1.75 }],
-        &classes,
-        3,
-    )
-    .unwrap();
+    let s_vis = mk_s(vec![OmniPlanObjective::KeepVisible { class_name: "target".into(), bonus: 1.75 }]);
     assert!((s_vis.score_branch(&dets_align, hw, 0.0).unwrap() - 1.75).abs() < 1e-12);
     assert_eq!(s_vis.score_branch(&[det_center(0, 0.9, 20.0, 20.0, 2.0)], hw, 0.0).unwrap(), 0.0);
 
@@ -207,6 +186,9 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         OmniPlanObjective::KeepVisible { class_name: "actor".into(), bonus: 0.25 },
     ];
 
+    let mk_pl = |cfg: OmniPlannerConfig| {
+        OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), cfg).unwrap()
+    };
     let mut exhaustive_ret = 0.0f32;
     for (idx, pcfg) in [
         PlannerConfig::exhaustive(2).with_seed(11),
@@ -217,13 +199,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
     .into_iter()
     .enumerate()
     {
-        let mut pl = OmniPlanner::new(
-            model.clone_weights().unwrap(),
-            sample_cfg,
-            space.clone(),
-            OmniPlannerConfig::new(pcfg, objectives.clone()).with_nms(nms.clone()),
-        )
-        .unwrap();
+        let mut pl = mk_pl(OmniPlannerConfig::new(pcfg, objectives.clone()).with_nms(nms.clone()));
         let res1 = pl.plan_from_context_frames(&frames).unwrap();
         assert!(
             res1.action_sequence.len() == 2
@@ -243,10 +219,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
 
     let beam_cfg = OmniPlannerConfig::new(PlannerConfig::beam_search(2, 2).with_seed(19), objectives.clone())
         .with_nms(nms.clone());
-    let rf = OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), beam_cfg.clone())
-        .unwrap()
-        .plan_from_context_frames(&frames)
-        .unwrap();
+    let rf = mk_pl(beam_cfg.clone()).plan_from_context_frames(&frames).unwrap();
     let rc = planner_eng(model.clone_weights().unwrap(), 2, 1, true, 19, space.clone(), beam_cfg)
         .plan_from_context_frames(&frames)
         .unwrap();
@@ -254,7 +227,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         rf.action_sequence == rc.action_sequence && (rf.expected_return - rc.expected_return).abs() < 1e-5
     );
 
-    let cont_model = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 0, false, 805);
+    let cont_model = make_tiny_model(cont_act(2), 2, 0, false, 805);
     let cont_sp = cont_space(2, -1.0, 1.0);
     for pcfg in [PlannerConfig::cem(2, 6, 3, 2).with_seed(23), PlannerConfig::mppi(2, 6, 1.0).with_seed(23)] {
         let mut pl = OmniPlanner::new(
@@ -280,15 +253,8 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
     .with_value_weight(vw);
     let mut single = rollout_reset(model.clone_weights().unwrap(), &frames, 1, true, 41);
     let root_state = single.fork_state();
-    let res_plain =
-        OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), base_cfg.clone())
-            .unwrap()
-            .plan_from_state(&root_state)
-            .unwrap();
-    let res_vh = OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), base_cfg)
-        .unwrap()
-        .plan_from_state_with_value_head(&root_state, &vh)
-        .unwrap();
+    let res_plain = mk_pl(base_cfg.clone()).plan_from_state(&root_state).unwrap();
+    let res_vh = mk_pl(base_cfg).plan_from_state_with_value_head(&root_state, &vh).unwrap();
     single.restore_state(&root_state).unwrap();
     let st = single.step(&res_vh.best_action).unwrap();
     let v_h = {

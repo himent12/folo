@@ -7,65 +7,21 @@
 //!
 //! Run on GPU in release mode: `cargo bench -p folo-omni --bench omni_train_speed`
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Instant;
 
+use common::{init_bench_device, make_arena_omni, make_synth_arena, sync};
 use folo_api::OmniTrainMode;
-use folo_core::Device;
-use folo_core::rng::Rng;
-use folo_data::world::{WorldDataset, WorldSynthConfig, env_entity_classes, open_world, write_world_synth};
-use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniObjectiveConfig, OmniScale, OmniTrainConfig, OmniTrainer,
-};
+use folo_core::{DType, Device};
+use folo_data::world::WorldDataset;
+use folo_omni::{FoloOmniModel, OmniObjectiveConfig, OmniScale, OmniTrainConfig, OmniTrainer};
 use folo_test_support::TestDir;
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
-
-fn sync(dev: Device) {
-    if let Some(ctx) = folo_gpu::context_for(dev) {
-        ctx.sync().expect("GPU sync");
-    }
-}
-
-fn make_synth_ds(
-    dir: &TestDir,
-    size: u32,
-    episodes: usize,
-    val_fraction: f32,
-    max_steps: u32,
-    seed: u64,
-) -> (Arc<dyn WorldDataset>, Option<Arc<dyn WorldDataset>>) {
-    let cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes,
-        val_fraction,
-        resolution: [size, size],
-        max_steps,
-        seed,
-        include_boxes: true,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&cfg, dir.path()).expect("write_world_synth");
-    let loaded = open_world(dir.path()).expect("open_world");
-    let val = (!loaded.val.is_empty()).then(|| Arc::new(loaded.val) as Arc<dyn WorldDataset>);
-    (Arc::new(loaded.train), val)
-}
+use folo_world::{OdeSolver, SampleConfig};
 
 fn make_model(size: usize, memory_channels: usize, seed: u64) -> FoloOmniModel {
-    let classes: Vec<String> =
-        env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect();
-    let cfg = OmniModelConfig::new(
-        OmniScale::Nano,
-        [size, size],
-        classes.len(),
-        4,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(classes)
-    .with_memory_channels(memory_channels)
-    .with_reward_done(true)
-    .with_iou_head(true)
-    .with_predictive_fusion(true);
-    FoloOmniModel::new(cfg, &mut Rng::seed(seed)).expect("FoloOmniModel::new")
+    make_arena_omni(OmniScale::Nano, size, 4, 9, memory_channels, true, seed)
 }
 
 struct TrainCase {
@@ -189,26 +145,14 @@ fn bench_validation(
     };
 
     let (mut t_noval, mut t_val) = (make_trainer(0), make_trainer(1));
-    let _ = t_noval.train_epoch(0, None).expect("warmup noval");
-    let _ = t_val.train_epoch(0, None).expect("warmup val");
-    sync(dev);
-
-    let iters = 3u32;
-    let t0 = Instant::now();
-    for ep in 1..=iters {
-        let _ = t_noval.train_epoch(ep, None).expect("noval");
-    }
-    sync(dev);
-    let noval_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-
-    let t1 = Instant::now();
+    let noval_ms = common::measure_ms(dev, 1, 3, |ep| {
+        let _ = t_noval.train_epoch(ep as u32, None).expect("noval");
+    });
     let (mut last_psnr, mut last_det) = (None, None);
-    for ep in 1..=iters {
-        let rep = t_val.train_epoch(ep, None).expect("val").expect("report");
+    let val_epoch_ms = common::measure_ms(dev, 1, 3, |ep| {
+        let rep = t_val.train_epoch(ep as u32, None).expect("val").expect("report");
         (last_psnr, last_det) = (rep.val_psnr_1step, rep.val_det_loss);
-    }
-    sync(dev);
-    let val_epoch_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    });
     println!(
         "{:<46} | {:7.2} ms/val  | (epoch={:6.2}ms, train={:6.2}ms) | psnr={:?} det={:?}",
         label,
@@ -221,38 +165,18 @@ fn bench_validation(
 }
 
 fn main() {
-    let force_cpu = std::env::args().any(|a| a == "--cpu");
-    if std::env::args().any(|a| a == "--tensor-cores") {
-        let _ = folo_gpu::request_tensor_cores();
-    }
-    let (dev, has_f16) = if force_cpu {
-        println!("=== FOLO-Omni Training Speed Microbenchmarks (CPU mode) ===");
-        (Device::Cpu, false)
-    } else if let Ok(ctx) = folo_gpu::GpuContext::shared() {
-        let dev = folo_gpu::init().expect("init folo-gpu");
-        let sum = ctx.summary();
-        println!("=== FOLO-Omni Training Speed Microbenchmarks (GPU mode) ===");
-        println!(
-            "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
-            sum.name,
-            sum.backend,
-            ctx.caps().shader_f16,
-            ctx.tensor_cores_status(),
-        );
-        (dev, ctx.caps().shader_f16)
-    } else {
-        eprintln!("No GPU adapter available; falling back to CPU.");
-        (Device::Cpu, false)
-    };
+    let args: Vec<String> = std::env::args().collect();
+    let (dev, dtypes) = init_bench_device(&args, Some("FOLO-Omni Training Speed Microbenchmarks"), false);
+    let has_f16 = dtypes.iter().any(|(_, dt)| *dt == DType::F16);
 
     let (dir64, dir128, dir_val) = (
         TestDir::new("omni-train-bench-64"),
         TestDir::new("omni-train-bench-128"),
         TestDir::new("omni-train-bench-val"),
     );
-    let (ds64, _) = make_synth_ds(&dir64, 64, 16, 0.0, 20, 123);
-    let (ds128, _) = make_synth_ds(&dir128, 128, 8, 0.0, 14, 124);
-    let (val_train_ds, val_ds_opt) = make_synth_ds(&dir_val, 64, 8, 0.5, 16, 125);
+    let (ds64, _) = make_synth_arena(&dir64, 64, 16, 0.0, 20, 123);
+    let (ds128, _) = make_synth_arena(&dir128, 128, 8, 0.0, 14, 124);
+    let (val_train_ds, val_ds_opt) = make_synth_arena(&dir_val, 64, 8, 0.5, 16, 125);
     let val_ds = val_ds_opt.expect("val split");
 
     println!("\n=== 1. Joint Training Step Throughput (folo-omni-n / Nano) ===");

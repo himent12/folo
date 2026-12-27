@@ -131,36 +131,38 @@ fn save_omni_checkpoint_with_extra(
         "save_omni_checkpoint: OmniWeightsMeta model config does not match actual FoloOmniModel"
     );
     let mut cm = parts.meta.to_custom_metadata(FileKind::Checkpoint, parts.metrics.clone())?;
-    if let Some(scaler) = parts.scaler {
-        cm.extra.insert("folo.amp".into(), scaler.to_json());
-    }
-    cm.extra
-        .insert("folo.omni.best_from_val".into(), if parts.best_from_val { "true" } else { "false" }.into());
-    cm.extra.insert("folo.omni.objective_rev".into(), OMNI_OBJECTIVE_REV.to_string());
-    if let Some(step) = extra.best_step {
-        cm.extra.insert("folo.omni.best_step".into(), step.to_string());
-    }
-    if let Some(hash) = extra.best_hash {
-        cm.extra.insert("folo.omni.best_hash".into(), hash.to_string());
-    }
-    if let Some(fp) = extra.vae_fingerprint {
-        cm.extra.insert("folo.omni.vae_fingerprint".into(), fp.to_string());
-    }
-    if let Some(scale) = extra.vae_latent_scale {
-        cm.extra.insert("folo.omni.vae_latent_scale".into(), scale.to_string());
-    }
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            cm.extra.insert(k.into(), v);
+        }
+    };
+    put("folo.amp", parts.scaler.map(GradScaler::to_json));
+    put("folo.omni.best_from_val", Some(parts.best_from_val.to_string()));
+    put("folo.omni.objective_rev", Some(OMNI_OBJECTIVE_REV.to_string()));
+    put("folo.omni.best_step", extra.best_step.map(|v| v.to_string()));
+    put("folo.omni.best_hash", extra.best_hash.map(str::to_string));
+    put("folo.omni.vae_fingerprint", extra.vae_fingerprint.map(|v| v.to_string()));
+    put("folo.omni.vae_latent_scale", extra.vae_latent_scale.map(|v| v.to_string()));
+    put("folo.omni.teacher_fingerprint", extra.teacher_fingerprint.map(|v| v.to_string()));
     if let Some(aux_state) = extra.aux_vision_state {
-        let json = serde_json::to_string(&aux_state)
-            .map_err(|e| OmniError::Invalid(format!("serialising folo.omni.aux_vision_state: {e}")))?;
-        cm.extra.insert("folo.omni.aux_vision_state".into(), json);
+        put(
+            "folo.omni.aux_vision_state",
+            Some(
+                serde_json::to_string(&aux_state).map_err(|e| {
+                    OmniError::Invalid(format!("serialising folo.omni.aux_vision_state: {e}"))
+                })?,
+            ),
+        );
     }
     if let Some(tb_state) = extra.task_balance_state {
-        let json = serde_json::to_string(&tb_state)
-            .map_err(|e| OmniError::Invalid(format!("serialising folo.omni.task_balance_state: {e}")))?;
-        cm.extra.insert("folo.omni.task_balance_state".into(), json);
-    }
-    if let Some(fp) = extra.teacher_fingerprint {
-        cm.extra.insert("folo.omni.teacher_fingerprint".into(), fp.to_string());
+        put(
+            "folo.omni.task_balance_state",
+            Some(
+                serde_json::to_string(&tb_state).map_err(|e| {
+                    OmniError::Invalid(format!("serialising folo.omni.task_balance_state: {e}"))
+                })?,
+            ),
+        );
     }
     let nn_parts = CheckpointParts {
         model: parts.model,
@@ -225,17 +227,19 @@ pub(super) fn inspect_omni_checkpoint_vae_meta(
         .ok_or_else(|| OmniError::Invalid("omni file is weights-only (not a checkpoint)".into()))?;
     let train_cfg: OmniTrainConfig = serde_json::from_value(ckpt.train.clone())
         .map_err(|e| OmniError::Invalid(format!("invalid `folo.train` config in omni checkpoint: {e}")))?;
-    let vae_fp = parse_opt_u64(&cm.extra, "folo.omni.vae_fingerprint")?;
+    let vae_fp = parse_opt_str::<u64>(&cm.extra, "folo.omni.vae_fingerprint")?;
     let vae_scale = parse_opt_finite_f32(&cm.extra, "folo.omni.vae_latent_scale")?;
     Ok((meta, train_cfg, vae_fp, vae_scale))
 }
 
-fn parse_opt_u64(extra: &std::collections::BTreeMap<String, String>, key: &str) -> Result<Option<u64>> {
+fn parse_opt_str<T: std::str::FromStr>(
+    extra: &std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<T>> {
     extra
         .get(key)
         .map(|raw| {
-            raw.parse::<u64>()
-                .map_err(|_| OmniError::Invalid(format!("invalid {key} metadata value {raw:?}")))
+            raw.parse::<T>().map_err(|_| OmniError::Invalid(format!("invalid {key} metadata value {raw:?}")))
         })
         .transpose()
 }
@@ -244,16 +248,22 @@ fn parse_opt_finite_f32(
     extra: &std::collections::BTreeMap<String, String>,
     key: &str,
 ) -> Result<Option<f32>> {
+    let val = parse_opt_str::<f32>(extra, key)?;
+    if let Some(v) = val {
+        ensure_omni!(v.is_finite(), "non-finite {key} metadata value {:?}", extra.get(key));
+    }
+    Ok(val)
+}
+
+fn parse_opt_json<T: serde::de::DeserializeOwned>(
+    extra: &std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<T>> {
     extra
         .get(key)
         .map(|raw| {
-            let v = raw
-                .parse::<f32>()
-                .map_err(|_| OmniError::Invalid(format!("invalid {key} metadata value {raw:?}")))?;
-            if !v.is_finite() {
-                return Err(OmniError::Invalid(format!("non-finite {key} metadata value {raw:?}")));
-            }
-            Ok(v)
+            serde_json::from_str::<T>(raw)
+                .map_err(|e| OmniError::Invalid(format!("invalid {key} metadata value: {e}")))
         })
         .transpose()
 }
@@ -282,51 +292,18 @@ pub fn resume_omni_checkpoint(
         model.config()
     );
     let scaler = cm.extra.get("folo.amp").map(|s| GradScaler::from_json(s)).transpose()?;
-    let best_from_val = match cm.extra.get("folo.omni.best_from_val").map(String::as_str) {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(other) => {
-            return Err(OmniError::Invalid(format!(
-                "invalid folo.omni.best_from_val metadata value {other:?}"
-            )));
-        }
-        None => None,
-    };
-    let objective_rev = match cm.extra.get("folo.omni.objective_rev").map(String::as_str) {
-        Some(raw) => raw.parse::<u32>().map_err(|_| {
-            OmniError::Invalid(format!("invalid folo.omni.objective_rev metadata value {raw:?}"))
-        })?,
-        None => 1,
-    };
-    let best_step = parse_opt_u64(&cm.extra, "folo.omni.best_step")?;
+    let best_from_val = parse_opt_str::<bool>(&cm.extra, "folo.omni.best_from_val")?;
+    let objective_rev = parse_opt_str::<u32>(&cm.extra, "folo.omni.objective_rev")?.unwrap_or(1);
+    let best_step = parse_opt_str::<u64>(&cm.extra, "folo.omni.best_step")?;
     let best_hash = cm.extra.get("folo.omni.best_hash").cloned();
-    let vae_fingerprint = parse_opt_u64(&cm.extra, "folo.omni.vae_fingerprint")?;
+    let vae_fingerprint = parse_opt_str::<u64>(&cm.extra, "folo.omni.vae_fingerprint")?;
     let vae_latent_scale = parse_opt_finite_f32(&cm.extra, "folo.omni.vae_latent_scale")?;
-    let teacher_fingerprint = parse_opt_u64(&cm.extra, "folo.omni.teacher_fingerprint")?;
-    let aux_vision_state = cm
-        .extra
-        .get("folo.omni.aux_vision_state")
-        .map(|raw| {
-            serde_json::from_str::<AuxVisionResumeState>(raw).map_err(|e| {
-                OmniError::Invalid(format!("invalid folo.omni.aux_vision_state metadata value: {e}"))
-            })
-        })
-        .transpose()?;
-    let task_balance_state = cm
-        .extra
-        .get("folo.omni.task_balance_state")
-        .map(|raw| {
-            let st = serde_json::from_str::<TaskBalanceState>(raw).map_err(|e| {
-                OmniError::Invalid(format!("invalid folo.omni.task_balance_state metadata value: {e}"))
-            })?;
-            if !st.is_valid() {
-                return Err(OmniError::Invalid(format!(
-                    "out-of-range folo.omni.task_balance_state metadata value: {st:?}"
-                )));
-            }
-            Ok(st)
-        })
-        .transpose()?;
+    let teacher_fingerprint = parse_opt_str::<u64>(&cm.extra, "folo.omni.teacher_fingerprint")?;
+    let aux_vision_state = parse_opt_json::<AuxVisionResumeState>(&cm.extra, "folo.omni.aux_vision_state")?;
+    let task_balance_state = parse_opt_json::<TaskBalanceState>(&cm.extra, "folo.omni.task_balance_state")?;
+    if let Some(ref st) = task_balance_state {
+        ensure_omni!(st.is_valid(), "out-of-range folo.omni.task_balance_state metadata value: {st:?}");
+    }
     let metrics = cm.metrics.clone();
     let resumed = file.resume(model, optimizer, ema)?;
     Ok(OmniResumed {
@@ -482,6 +459,15 @@ pub fn transfer_from_world_or_vision(
     Ok(super::vision_transfer::build_transfer_report(source_task, loaded_names, skipped_names))
 }
 
+fn build_non_latent_resume_model(checkpoint_path: &Path) -> Result<FoloOmniModel> {
+    let (ckpt_meta, _) = inspect_omni_checkpoint(checkpoint_path)?;
+    ensure_omni!(
+        !ckpt_meta.model.latent_space,
+        "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
+    );
+    FoloOmniModel::new(ckpt_meta.model, &mut Rng::seed(0))
+}
+
 impl OmniTrainer {
     /// Resume a saved `Joint` or `WorldSelfSupervised` checkpoint bit-exactly on CPU using the
     /// [`OmniTrainConfig`] embedded inside the checkpoint.
@@ -505,12 +491,7 @@ impl OmniTrainer {
         val_ds: Option<Arc<dyn WorldDataset>>,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        ensure_omni!(
-            !ckpt_meta.model.latent_space,
-            "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
-        );
-        let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
+        let model = build_non_latent_resume_model(checkpoint_path.as_ref())?;
         let train_space = train_ds.action_space().clone();
         let mut trainer = Self::new_world(model, train_ds, val_ds, cfg, run_dir)?;
         trainer.restore_from_checkpoint(&checkpoint_path, Some(&train_space))?;
@@ -538,12 +519,7 @@ impl OmniTrainer {
         val_ds: Option<Arc<dyn Dataset>>,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let (ckpt_meta, _saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        ensure_omni!(
-            !ckpt_meta.model.latent_space,
-            "checkpoint is a latent-space omni model; use OmniTrainer::resume_latent with a WorldVae"
-        );
-        let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
+        let model = build_non_latent_resume_model(checkpoint_path.as_ref())?;
         let mut trainer = Self::new_vision(model, train_ds, val_ds, cfg, run_dir)?;
         trainer.restore_from_checkpoint(&checkpoint_path, None)?;
         Ok(trainer)

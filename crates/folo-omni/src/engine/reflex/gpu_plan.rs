@@ -14,7 +14,7 @@ use crate::rl::{OmniActorCritic, OmniCriticAgg, OmniRlFeatureMode};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{ensure_tight_dense, fuse_neck_in_plan};
-use super::super::{OmniModel, push_opt_input, upload_or_encode_frame_gpu};
+use super::super::{OmniModel, pack_flags, push_opt_input, upload_or_encode_frame_gpu};
 use super::{OmniReflexRunner, ReflexOutput, eval_reflex_ac};
 
 type ReflexPlanKey = [u64; 16];
@@ -106,23 +106,25 @@ impl OmniReflexRunner {
         let mem_idx = push_opt_input(&mut active_inputs, mem_in.as_ref());
         let rel_params_idx = push_opt_input(&mut active_inputs, rel_params.as_ref());
 
-        let flags: u64 = u64::from(use_rgb_input)
-            | (u64::from(used_prior) << 1)
-            | (u64::from(prev_n3_idx.is_some()) << 2)
-            | (u64::from(mem_idx.is_some()) << 3)
-            | (u64::from(has_ac) << 4)
-            | (u64::from(ac_is_q) << 5)
-            | (u64::from(feature_mode == OmniRlFeatureMode::GeoSpatial) << 6)
-            | (u64::from(det.eval_o2o) << 7)
-            | (u64::from(det.use_iou) << 8)
-            | (u64::from(track_prev_n3) << 9)
-            | (u64::from(ac_is_cont) << 10)
-            | (u64::from(feature_mode == OmniRlFeatureMode::ObjectRelations) << 11)
-            | (u64::from(actor_only) << 12)
-            | (u64::from(use_reliability_gate) << 13)
-            | (u64::from(emit_no_prior_obs) << 14)
-            | (u64::from(crate::model::fused_omni_ops_enabled()) << 15)
-            | (u64::from(det.strides.len() == 4) << 16);
+        let flags = pack_flags(&[
+            use_rgb_input,
+            used_prior,
+            prev_n3_idx.is_some(),
+            mem_idx.is_some(),
+            has_ac,
+            ac_is_q,
+            feature_mode == OmniRlFeatureMode::GeoSpatial,
+            det.eval_o2o,
+            det.use_iou,
+            track_prev_n3,
+            ac_is_cont,
+            feature_mode == OmniRlFeatureMode::ObjectRelations,
+            actor_only,
+            use_reliability_gate,
+            emit_no_prior_obs,
+            crate::model::fused_omni_ops_enabled(),
+            det.strides.len() == 4,
+        ]);
         let dt_tag = u64::from(dtype == DType::F16);
         let ac_dt_tag = match ac.map(OmniActorCritic::weight_dtype) {
             Some(DType::F16) => 1u64,

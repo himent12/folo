@@ -21,10 +21,11 @@ use folo_omni::{
 };
 
 use super::{
-    batched_eng, cont_space, disc_space, gpu, make_arena_world_ds, make_drive_ds, make_test_image,
-    make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, planner_eng, rl_cfg, rl_sota_cfg,
-    rollout_reset, sample_1_det, set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg, test_images,
-    tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, with_named_params, zero_params,
+    batched_eng, cont_act, cont_space, disc_act, disc_space, gpu, make_arena_world_ds, make_drive_ds,
+    make_test_image, make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, planner_eng,
+    rl_cfg, rl_sota_cfg, rollout_reset, sample_1_det, set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg,
+    test_images, tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, with_named_params,
+    zero_params,
 };
 
 #[test]
@@ -160,15 +161,47 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         (PlannerKind::BeamSearch, 8),
         (PlannerKind::BeamSearch, 2),
     ];
+    let sota_ac_32 = |m: &folo_omni::FoloOmniModel, layers: usize| {
+        OmniActorCriticConfig::sota_for_model(m.config())
+            .with_hidden_dim(32)
+            .with_num_layers(layers)
+            .with_num_critics(2)
+    };
+    let guided_pcfg = |kind: PlannerKind,
+                       samples: usize,
+                       iters: usize,
+                       cbf: usize,
+                       seed: u64,
+                       objs: Vec<OmniPlanObjective>,
+                       pw: f32,
+                       fast_p: bool,
+                       fast_rl: bool| {
+        OmniPlannerConfig::new(
+            PlannerConfig {
+                kind,
+                horizon: 2,
+                num_samples: samples,
+                num_elites: 2,
+                iterations: iters,
+                beam_width: 2,
+                continuous_branch_factor: cbf,
+                seed,
+                ..Default::default()
+            },
+            objs,
+        )
+        .with_policy_prior_fraction(0.5)
+        .with_policy_prior_weight(pw)
+        .with_value_weight(1.0)
+        .with_fast_future_prior(fast_p)
+        .with_fast_future_rl_features(fast_rl)
+    };
     // 1. GeoSpatial + SimNorm + Q-Critic across CEM, MPPI, BeamSearch (in-place + chunked), Exhaustive on CPU & GPU.
     for dev in super::devices() {
-        let mut model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 2101);
+        let mut model = make_tiny_model(disc_act(4), 2, 8, 2101);
         model.to_device(dev).unwrap();
         model.eval();
-        let ac_cfg = OmniActorCriticConfig::sota_for_model(model.config())
-            .with_hidden_dim(32)
-            .with_num_layers(2)
-            .with_num_critics(2);
+        let ac_cfg = sota_ac_32(&model, 2);
         let mut ac = new_ac(ac_cfg.clone(), 2102);
         set_critic_bias_ends(ac.active_critics_module(), ac.config().twohot.num_bins, 5.0, false);
         ac.to_device(dev).unwrap();
@@ -176,24 +209,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
 
         for fast_rl in [false, true] {
             for (kind, bs) in planner_batches {
-                let pcfg = OmniPlannerConfig::new(
-                    PlannerConfig {
-                        kind,
-                        horizon: 2,
-                        num_samples: 6,
-                        num_elites: 2,
-                        iterations: 2,
-                        beam_width: 2,
-                        seed: 17,
-                        ..Default::default()
-                    },
-                    objs.clone(),
-                )
-                .with_policy_prior_fraction(0.5)
-                .with_policy_prior_weight(0.3)
-                .with_value_weight(1.0)
-                .with_fast_future_prior(fast_rl)
-                .with_fast_future_rl_features(fast_rl);
+                let pcfg = guided_pcfg(kind, 6, 2, 2, 17, objs.clone(), 0.3, fast_rl, fast_rl);
                 let mut pl =
                     planner_eng(model.clone_weights().unwrap(), bs, 1, true, 37, space4.clone(), pcfg)
                         .with_actor_critic(ac.clone_weights().unwrap())
@@ -245,30 +261,12 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
 
     // 2. Continuous GeoSpatial + SimNorm + V-critic across CEM/MPPI/Beam + WorldValueHead override precedence + chunked tie-breaking.
     let cont_sp = cont_space(2, -1.0, 1.0);
-    let cont_m = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 2201);
+    let cont_m = make_tiny_model(cont_act(2), 2, 4, 2201);
     let cont_ac = new_ac(small_sota_ac_cfg(cont_m.config(), 32, 2, 2, 21), 2202);
     assert!(!cont_ac.config().use_q_critic && cont_ac.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
     let single_c = rollout_reset(cont_m.clone_weights().unwrap(), &frames, 1, true, 1);
     for (kind, bs) in planner_batches {
-        let pcfg = OmniPlannerConfig::new(
-            PlannerConfig {
-                kind,
-                horizon: 2,
-                num_samples: 6,
-                num_elites: 2,
-                iterations: 1,
-                beam_width: 2,
-                continuous_branch_factor: 3,
-                seed: 51,
-                ..Default::default()
-            },
-            vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-        )
-        .with_policy_prior_fraction(0.5)
-        .with_policy_prior_weight(0.2)
-        .with_value_weight(1.0)
-        .with_fast_future_prior(true)
-        .with_fast_future_rl_features(true);
+        let pcfg = guided_pcfg(kind, 6, 1, 3, 51, neural_obj(), 0.2, true, true);
         let mut pl = planner_eng(cont_m.clone_weights().unwrap(), bs, 1, true, 53, cont_sp.clone(), pcfg);
         let res = pl.plan_from_state_with_actor_critic(single_c.state(), &cont_ac).unwrap();
         assert!(
@@ -428,18 +426,8 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     if let Some(dev) = gpu()
         && folo_core::backend::computes_f16(dev)
     {
-        let mut fm = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 2501);
-        fm.to_device(dev).unwrap();
-        fm.to_dtype(DType::F16).unwrap();
-        fm.eval();
-        let mut fac = OmniActorCritic::new(
-            OmniActorCriticConfig::sota_for_model(fm.config())
-                .with_hidden_dim(32)
-                .with_num_layers(2)
-                .with_num_critics(2),
-            &mut Rng::seed(2502),
-        )
-        .unwrap();
+        let fm = super::clone_eval_on(&make_tiny_model(disc_act(4), 2, 8, 2501), dev, DType::F16);
+        let mut fac = new_ac(sota_ac_32(&fm, 2), 2502);
         fac.to_device(dev).unwrap();
         fac.eval();
         let ro = rollout_reset(fm.clone_weights().unwrap(), &frames, 1, true, 19);
@@ -448,24 +436,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         );
         for fast_rl in [false, true] {
             for kind in [PlannerKind::Cem, PlannerKind::BeamSearch] {
-                let pcfg = OmniPlannerConfig::new(
-                    PlannerConfig {
-                        kind,
-                        horizon: 2,
-                        num_samples: 4,
-                        num_elites: 2,
-                        iterations: 1,
-                        beam_width: 2,
-                        seed: 23,
-                        ..Default::default()
-                    },
-                    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-                )
-                .with_policy_prior_fraction(0.5)
-                .with_policy_prior_weight(0.15)
-                .with_value_weight(1.0)
-                .with_fast_future_prior(true)
-                .with_fast_future_rl_features(fast_rl);
+                let pcfg = guided_pcfg(kind, 4, 1, 2, 23, neural_obj(), 0.15, true, fast_rl);
                 let mut pl = OmniPlanner::new(fm.clone_weights().unwrap(), sample_1, space4.clone(), pcfg)
                     .unwrap()
                     .with_actor_critic(fac.clone_weights().unwrap())
@@ -561,24 +532,11 @@ fn sota_65bin_twohot_roundtrip_and_faster_critic_convergence() {
         let (mut first, mut last) = (0.0f32, 0.0f32);
         for s in 0..(60 * tcfg.ppo_epochs) {
             let qls = ac.forward_q_critic_logits(&feats).unwrap();
-            let loss = ac
-                .twohot_loss_from_logits(
-                    &ac.gather_action_q_logits(&qls[0], &act_idx).unwrap(),
-                    &targets,
-                    None,
-                )
-                .unwrap()
-                .add(
-                    &ac.twohot_loss_from_logits(
-                        &ac.gather_action_q_logits(&qls[1], &act_idx).unwrap(),
-                        &targets,
-                        None,
-                    )
-                    .unwrap(),
-                )
-                .unwrap()
-                .mul_scalar(0.5)
-                .unwrap();
+            let q_loss = |q: &Tensor| {
+                ac.twohot_loss_from_logits(&ac.gather_action_q_logits(q, &act_idx).unwrap(), &targets, None)
+                    .unwrap()
+            };
+            let loss = q_loss(&qls[0]).add(&q_loss(&qls[1])).unwrap().mul_scalar(0.5).unwrap();
             last = loss.item::<f32>().unwrap();
             if s == 0 {
                 first = last;

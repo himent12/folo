@@ -22,7 +22,11 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, builder_setters, ensure_omni};
+use crate::engine::tta::{box_iou_f64, cmp_detection_desc};
+use crate::error::{
+    Result, builder_setters, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_lo_f32,
+    ensure_omni,
+};
 
 use super::CalibratedDetection;
 
@@ -48,29 +52,12 @@ fn validate_detection(det: &Detection, caller: &str) -> Result<()> {
         "{caller}: detection box {:?} must have finite coordinates with x1 < x2 and y1 < y2",
         det.bbox
     );
-    ensure_omni!(
-        det.score.is_finite() && (0.0..=1.0).contains(&det.score),
-        "{caller}: detection score must be finite in [0.0, 1.0], got {}",
-        det.score
-    );
-    Ok(())
+    check_prob_f32(caller, "detection score", det.score)
 }
 
-fn box_iou_f64(a: Xyxy, b: Xyxy) -> f64 {
-    let ix1 = f64::from(a.x1).max(f64::from(b.x1));
-    let iy1 = f64::from(a.y1).max(f64::from(b.y1));
-    let ix2 = f64::from(a.x2).min(f64::from(b.x2));
-    let iy2 = f64::from(a.y2).min(f64::from(b.y2));
-    let iw = (ix2 - ix1).max(0.0);
-    let ih = (iy2 - iy1).max(0.0);
-    let inter = iw * ih;
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let area_a = (f64::from(a.x2) - f64::from(a.x1)) * (f64::from(a.y2) - f64::from(a.y1));
-    let area_b = (f64::from(b.x2) - f64::from(b.x1)) * (f64::from(b.y2) - f64::from(b.y1));
-    let union = area_a + area_b - inter;
-    if union > 0.0 { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
+#[inline]
+fn xyxy_iou_f64(a: Xyxy, b: Xyxy) -> f64 {
+    box_iou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from))
 }
 
 /// Detection bounding box paired with diagonal per-side Gaussian coordinate variance
@@ -87,35 +74,23 @@ impl GaussianBox {
     /// Construct and validate a [`GaussianBox`] from a [`Detection`] and positive per-side variances.
     pub fn new(det: Detection, var_px2: [f32; 4]) -> Result<Self> {
         validate_detection(&det, "GaussianBox::new")?;
-        for (i, &v) in var_px2.iter().enumerate() {
-            ensure_omni!(
-                v.is_finite() && v > 0.0,
-                "GaussianBox::new: var_px2[{i}] must be finite and > 0.0, got {v}"
-            );
+        for v in var_px2 {
+            check_pos_f32("GaussianBox::new", "var_px2", v)?;
         }
         Ok(Self { det, var_px2 })
     }
 
     /// Construct a [`GaussianBox`] from per-side standard deviations `std_px` (floored by `min_std_px`).
     pub fn from_std(det: Detection, std_px: [f32; 4], min_std_px: f32) -> Result<Self> {
-        validate_detection(&det, "GaussianBox::from_std")?;
-        ensure_omni!(
-            min_std_px.is_finite() && min_std_px > 0.0,
-            "GaussianBox::from_std: min_std_px must be finite and > 0.0, got {min_std_px}"
-        );
+        const C: &str = "GaussianBox::from_std";
+        validate_detection(&det, C)?;
+        check_pos_f32(C, "min_std_px", min_std_px)?;
         let mut var_px2 = [0.0f32; 4];
-        for (i, &s) in std_px.iter().enumerate() {
-            ensure_omni!(
-                s.is_finite() && s >= 0.0,
-                "GaussianBox::from_std: std_px[{i}] must be finite and >= 0.0, got {s}"
-            );
-            let eff = f64::from(s).max(f64::from(min_std_px));
-            let v = eff * eff;
-            ensure_omni!(
-                v.is_finite() && v <= f64::from(f32::MAX),
-                "GaussianBox::from_std: variance overflow"
-            );
-            var_px2[i] = v as f32;
+        for (dst, s) in var_px2.iter_mut().zip(std_px) {
+            check_nonneg_f32(C, "std_px", s)?;
+            let v = f64::from(s).max(f64::from(min_std_px)).powi(2);
+            ensure_omni!(v.is_finite() && v <= f64::from(f32::MAX), "{C}: variance overflow");
+            *dst = v as f32;
         }
         Ok(Self { det, var_px2 })
     }
@@ -124,23 +99,14 @@ impl GaussianBox {
     /// 4-side DFL spread (`box_std_px`) with inverse-confidence inflation so uncertain / occluded
     /// detections naturally carry lower precision.
     pub fn from_calibrated(cal: &CalibratedDetection, min_std_px: f32) -> Result<Self> {
-        ensure_omni!(
-            cal.calibrated_score.is_finite() && (0.0..=1.0).contains(&cal.calibrated_score),
-            "GaussianBox::from_calibrated: calibrated_score must be finite in [0.0, 1.0], got {}",
-            cal.calibrated_score
-        );
-        ensure_omni!(
-            min_std_px.is_finite() && min_std_px > 0.0,
-            "GaussianBox::from_calibrated: min_std_px must be finite and > 0.0, got {min_std_px}"
-        );
+        const C: &str = "GaussianBox::from_calibrated";
+        check_prob_f32(C, "calibrated_score", cal.calibrated_score)?;
+        check_pos_f32(C, "min_std_px", min_std_px)?;
         let conf_scale = 1.0 / f64::from(cal.calibrated_score).clamp(CONF_EPS, 1.0).sqrt();
         let mut std_px = [0.0f32; 4];
-        for (i, &s) in cal.box_std_px.iter().enumerate() {
-            ensure_omni!(
-                s.is_finite() && s >= 0.0,
-                "GaussianBox::from_calibrated: box_std_px[{i}] must be finite and >= 0.0, got {s}"
-            );
-            std_px[i] = (f64::from(s).max(f64::from(min_std_px)) * conf_scale) as f32;
+        for (dst, s) in std_px.iter_mut().zip(cal.box_std_px) {
+            check_nonneg_f32(C, "box_std_px", s)?;
+            *dst = (f64::from(s).max(f64::from(min_std_px)) * conf_scale) as f32;
         }
         Self::from_std(cal.det, std_px, min_std_px)
     }
@@ -149,15 +115,10 @@ impl GaussianBox {
     /// `sigma_x = max(min_std_px, base_rel_std * width / sqrt(score))`,
     /// `sigma_y = max(min_std_px, base_rel_std * height / sqrt(score))`.
     pub fn from_detection_confidence(det: Detection, base_rel_std: f32, min_std_px: f32) -> Result<Self> {
-        validate_detection(&det, "GaussianBox::from_detection_confidence")?;
-        ensure_omni!(
-            base_rel_std.is_finite() && base_rel_std > 0.0,
-            "GaussianBox::from_detection_confidence: base_rel_std must be finite and > 0.0, got {base_rel_std}"
-        );
-        ensure_omni!(
-            min_std_px.is_finite() && min_std_px > 0.0,
-            "GaussianBox::from_detection_confidence: min_std_px must be finite and > 0.0, got {min_std_px}"
-        );
+        const C: &str = "GaussianBox::from_detection_confidence";
+        validate_detection(&det, C)?;
+        check_pos_f32(C, "base_rel_std", base_rel_std)?;
+        check_pos_f32(C, "min_std_px", min_std_px)?;
         let w = (f64::from(det.bbox.x2) - f64::from(det.bbox.x1)).max(1e-6);
         let h = (f64::from(det.bbox.y2) - f64::from(det.bbox.y1)).max(1e-6);
         let inv_sqrt_s = 1.0 / f64::from(det.score).clamp(CONF_EPS, 1.0).sqrt();
@@ -175,29 +136,19 @@ impl GaussianBox {
         base_rel_std: f32,
         min_std_px: f32,
     ) -> Result<Self> {
+        const C: &str = "GaussianBox::from_predicted_detection";
         let mut g = Self::from_detection_confidence(det, base_rel_std, min_std_px)?;
         if let Some(disp) = dynamics_dispersion {
-            ensure_omni!(
-                disp.is_finite() && disp >= 0.0,
-                "GaussianBox::from_predicted_detection: dynamics_dispersion must be finite and >= 0.0, got {disp}"
-            );
+            check_nonneg_f32(C, "dynamics_dispersion", disp)?;
             if disp > 0.0 {
                 let w = (f64::from(det.bbox.x2) - f64::from(det.bbox.x1)).max(1e-6);
                 let h = (f64::from(det.bbox.y2) - f64::from(det.bbox.y1)).max(1e-6);
-                let dx_var = (f64::from(disp) * w).powi(2);
-                let dy_var = (f64::from(disp) * h).powi(2);
-                let add_var = |v: f32, extra: f64| -> Result<f32> {
-                    let sum = f64::from(v) + extra;
-                    ensure_omni!(
-                        sum.is_finite() && sum <= f64::from(f32::MAX),
-                        "GaussianBox::from_predicted_detection: variance overflow"
-                    );
-                    Ok(sum as f32)
-                };
-                g.var_px2[0] = add_var(g.var_px2[0], dx_var)?;
-                g.var_px2[1] = add_var(g.var_px2[1], dy_var)?;
-                g.var_px2[2] = add_var(g.var_px2[2], dx_var)?;
-                g.var_px2[3] = add_var(g.var_px2[3], dy_var)?;
+                let (dx_var, dy_var) = ((f64::from(disp) * w).powi(2), (f64::from(disp) * h).powi(2));
+                for (v, extra) in g.var_px2.iter_mut().zip([dx_var, dy_var, dx_var, dy_var]) {
+                    let sum = f64::from(*v) + extra;
+                    ensure_omni!(sum.is_finite() && sum <= f64::from(f32::MAX), "{C}: variance overflow");
+                    *v = sum as f32;
+                }
             }
         }
         Ok(g)
@@ -206,7 +157,7 @@ impl GaussianBox {
     /// Per-side standard deviations `[sigma_x1, sigma_y1, sigma_x2, sigma_y2]` in pixels.
     #[inline]
     pub fn std_px(&self) -> [f32; 4] {
-        [self.var_px2[0].sqrt(), self.var_px2[1].sqrt(), self.var_px2[2].sqrt(), self.var_px2[3].sqrt()]
+        self.var_px2.map(f32::sqrt)
     }
 }
 
@@ -272,44 +223,18 @@ impl KalmanBoxFusionConfig {
     /// Validate all fusion thresholds and scale parameters.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "KalmanBoxFusionConfig";
-        ensure_omni!(
-            self.tau_gate.is_finite() && self.tau_gate > 0.0,
-            "{C}: tau_gate must be finite and > 0.0, got {}",
-            self.tau_gate
-        );
-        ensure_omni!(
-            self.min_iou.is_finite() && (0.0..=1.0).contains(&self.min_iou),
-            "{C}: min_iou must be finite in [0.0, 1.0], got {}",
-            self.min_iou
-        );
-        ensure_omni!(
-            self.min_std_px.is_finite() && self.min_std_px > 0.0,
-            "{C}: min_std_px must be finite and > 0.0, got {}",
-            self.min_std_px
-        );
-        ensure_omni!(
-            self.obs_base_rel_std.is_finite() && self.obs_base_rel_std > 0.0,
-            "{C}: obs_base_rel_std must be finite and > 0.0, got {}",
-            self.obs_base_rel_std
-        );
-        ensure_omni!(
-            self.pred_base_rel_std.is_finite() && self.pred_base_rel_std > 0.0,
-            "{C}: pred_base_rel_std must be finite and > 0.0, got {}",
-            self.pred_base_rel_std
-        );
-        ensure_omni!(
-            self.occlusion_coast_score_decay.is_finite()
-                && self.occlusion_coast_score_decay > 0.0
-                && self.occlusion_coast_score_decay <= 1.0,
-            "{C}: occlusion_coast_score_decay must be finite in (0.0, 1.0], got {}",
-            self.occlusion_coast_score_decay
-        );
-        ensure_omni!(
-            self.min_coast_score.is_finite() && (0.0..=1.0).contains(&self.min_coast_score),
-            "{C}: min_coast_score must be finite in [0.0, 1.0], got {}",
-            self.min_coast_score
-        );
-        Ok(())
+        for (name, v) in [
+            ("tau_gate", self.tau_gate),
+            ("min_std_px", self.min_std_px),
+            ("obs_base_rel_std", self.obs_base_rel_std),
+            ("pred_base_rel_std", self.pred_base_rel_std),
+        ] {
+            check_pos_f32(C, name, v)?;
+        }
+        for (name, v) in [("min_iou", self.min_iou), ("min_coast_score", self.min_coast_score)] {
+            check_prob_f32(C, name, v)?;
+        }
+        check_unit_open_lo_f32(C, "occlusion_coast_score_decay", self.occlusion_coast_score_decay)
     }
 }
 
@@ -368,15 +293,9 @@ pub struct FusedBoxPair {
 pub fn fuse_gaussian_box_pair(obs: &GaussianBox, pred: &GaussianBox, tau_gate: f32) -> Result<FusedBoxPair> {
     validate_detection(&obs.det, "fuse_gaussian_box_pair(obs)")?;
     validate_detection(&pred.det, "fuse_gaussian_box_pair(pred)")?;
-    ensure_omni!(
-        tau_gate.is_finite() && tau_gate > 0.0,
-        "fuse_gaussian_box_pair: tau_gate must be finite and > 0.0, got {tau_gate}"
-    );
-    for (i, (&vo, &vp)) in obs.var_px2.iter().zip(&pred.var_px2).enumerate() {
-        ensure_omni!(
-            vo.is_finite() && vo > 0.0 && vp.is_finite() && vp > 0.0,
-            "fuse_gaussian_box_pair: variances at side {i} must be finite and > 0.0 (obs={vo}, pred={vp})"
-        );
+    check_pos_f32("fuse_gaussian_box_pair", "tau_gate", tau_gate)?;
+    for v in obs.var_px2.into_iter().chain(pred.var_px2) {
+        check_pos_f32("fuse_gaussian_box_pair", "variance", v)?;
     }
 
     let dm2 = gaussian_box_mahalanobis_sq(obs, pred);
@@ -429,12 +348,7 @@ pub fn fuse_gaussian_box_pair(obs: &GaussianBox, pred: &GaussianBox, tau_gate: f
         .clamp(0.0, 1.0) as f32;
 
     let bbox = Xyxy::new(b_post[0] as f32, b_post[1] as f32, b_post[2] as f32, b_post[3] as f32);
-    let var_f32 = [
-        (var_post[0] as f32).max(f32::MIN_POSITIVE),
-        (var_post[1] as f32).max(f32::MIN_POSITIVE),
-        (var_post[2] as f32).max(f32::MIN_POSITIVE),
-        (var_post[3] as f32).max(f32::MIN_POSITIVE),
-    ];
+    let var_f32 = var_post.map(|v| (v as f32).max(f32::MIN_POSITIVE));
     let final_box = if valid_box(bbox) { bbox } else { obs.det.bbox };
     Ok(FusedBoxPair {
         fused: GaussianBox {
@@ -518,27 +432,16 @@ pub fn fuse_temporal_gaussian_boxes(
     cfg: &KalmanBoxFusionConfig,
 ) -> Result<KalmanBoxFusionOutput> {
     cfg.validate()?;
-    for (i, g) in observed.iter().enumerate() {
-        validate_detection(&g.det, &format!("fuse_temporal_gaussian_boxes(observed[{i}])"))?;
-        for &v in &g.var_px2 {
-            ensure_omni!(
-                v.is_finite() && v > 0.0,
-                "fuse_temporal_gaussian_boxes: observed[{i}] has invalid variance {v}"
-            );
-        }
-    }
-    for (i, g) in anticipated.iter().enumerate() {
-        validate_detection(&g.det, &format!("fuse_temporal_gaussian_boxes(anticipated[{i}])"))?;
-        for &v in &g.var_px2 {
-            ensure_omni!(
-                v.is_finite() && v > 0.0,
-                "fuse_temporal_gaussian_boxes: anticipated[{i}] has invalid variance {v}"
-            );
+    for (label, slice) in [("observed", observed), ("anticipated", anticipated)] {
+        for (i, g) in slice.iter().enumerate() {
+            validate_detection(&g.det, &format!("fuse_temporal_gaussian_boxes({label}[{i}])"))?;
+            for v in g.var_px2 {
+                check_pos_f32("fuse_temporal_gaussian_boxes", label, v)?;
+            }
         }
     }
 
-    let tau_f64 = f64::from(cfg.tau_gate);
-    let min_iou_f64 = f64::from(cfg.min_iou);
+    let (tau_f64, min_iou_f64) = (f64::from(cfg.tau_gate), f64::from(cfg.min_iou));
 
     let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
     for (oi, obs) in observed.iter().enumerate() {
@@ -548,7 +451,7 @@ pub fn fuse_temporal_gaussian_boxes(
             }
             let dm2 = gaussian_box_mahalanobis_sq(obs, pred);
             if dm2 <= tau_f64
-                && (min_iou_f64 == 0.0 || box_iou_f64(obs.det.bbox, pred.det.bbox) >= min_iou_f64)
+                && (min_iou_f64 == 0.0 || xyxy_iou_f64(obs.det.bbox, pred.det.bbox) >= min_iou_f64)
             {
                 candidates.push((dm2, oi, pi));
             }
@@ -624,15 +527,7 @@ pub fn fuse_temporal_gaussian_boxes(
         }
     }
 
-    boxes.sort_by(|a, b| {
-        b.gaussian
-            .det
-            .score
-            .total_cmp(&a.gaussian.det.score)
-            .then_with(|| a.gaussian.det.class.cmp(&b.gaussian.det.class))
-            .then_with(|| a.gaussian.det.bbox.x1.total_cmp(&b.gaussian.det.bbox.x1))
-            .then_with(|| a.gaussian.det.bbox.y1.total_cmp(&b.gaussian.det.bbox.y1))
-    });
+    boxes.sort_by(|a, b| cmp_detection_desc(&a.gaussian.det, &b.gaussian.det));
 
     Ok(KalmanBoxFusionOutput { boxes, matched_count, gated_out_count, coasted_count })
 }
@@ -804,7 +699,7 @@ mod tests {
                 assert_eq!(out.coasted_count, 1);
                 assert_eq!(out.boxes.len(), 1);
                 assert!(matches!(out.boxes[0].source, TemporalFusionSource::PriorCoasted { pred_index: 0 }));
-                assert!(box_iou_f64(out.boxes[0].gaussian.det.bbox, gt) > 0.75);
+                assert!(xyxy_iou_f64(out.boxes[0].gaussian.det.bbox, gt) > 0.75);
                 full_occ_recovered += 1;
             } else if frame == 30 {
                 // Sudden teleport: crisp observed detection must NOT be smeared toward stale prior.

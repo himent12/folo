@@ -273,6 +273,7 @@ fn sample_continuous_exp(
     seqs
 }
 
+#[derive(Default)]
 struct SamplingRun {
     best_seq: Vec<Action>,
     best_return: f64,
@@ -319,20 +320,8 @@ fn sample_trajectories<M: OmniModel>(
         None
     };
 
-    let mut run = SamplingRun {
-        best_seq: Vec::new(),
-        best_return: f64::NEG_INFINITY,
-        best_survival: 1.0,
-        best_critic_std: None,
-        best_flow_return_std: None,
-        last_sequences: Vec::new(),
-        last_returns: Vec::new(),
-        last_survivals: Vec::new(),
-        last_critic_stds: None,
-        last_flow_return_stds: None,
-        imagined_steps: 0,
-        branches_evaluated: 0,
-    };
+    let mut run =
+        SamplingRun { best_return: f64::NEG_INFINITY, best_survival: 1.0, ..SamplingRun::default() };
 
     for iter in 0..pcfg.iterations {
         let n_pol = policy_proposal_count(

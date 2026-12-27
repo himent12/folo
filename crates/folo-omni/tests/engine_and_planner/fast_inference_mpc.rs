@@ -236,11 +236,13 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     let frames = test_images(32, 32, &[5, 17]);
     let acts = [disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 1, 0]), disc_acts(&[1, 3, 0, 2])];
 
-    let mut eng_sw = batched_eng(model.clone_weights().unwrap(), B, 1, true, 41)
-        .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-    let mut eng_full = batched_eng(model.clone_weights().unwrap(), B, 1, true, 41);
-    eng_sw.reset_broadcast(&frames, &[], Some(41)).unwrap();
-    eng_full.reset_broadcast(&frames, &[], Some(41)).unwrap();
+    let mk_bat = |m: &folo_omni::FoloOmniModel, mode, f: &[folo_data::Image], seed| {
+        let mut e = batched_eng(m.clone_weights().unwrap(), B, 1, true, seed).with_prior_mode(mode);
+        e.reset_broadcast(f, &[], Some(seed)).unwrap();
+        e
+    };
+    let mut eng_sw = mk_bat(&model, BatchedPriorMode::FuturePyramidReuse, &frames, 41);
+    let mut eng_full = mk_bat(&model, BatchedPriorMode::FullEncode, &frames, 41);
     assert_close(
         &eng_sw.step_batch_latents(&acts[0]).unwrap().raw_latents,
         &eng_full.step_batch_latents(&acts[0]).unwrap().raw_latents,
@@ -281,9 +283,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     );
 
     for (kind, mode) in [("replace_f3", 0), ("replace_f5", 1), ("inplace_f4", 2), ("inplace_ctx", 3)] {
-        let mut e = batched_eng(model.clone_weights().unwrap(), B, 1, true, 41)
-            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        e.reset_broadcast(&frames, &[], Some(41)).unwrap();
+        let mut e = mk_bat(&model, BatchedPriorMode::FuturePyramidReuse, &frames, 41);
         let _ = e.step_batch_latents(&acts[0]).unwrap();
         let mut rng = Rng::seed(2202);
         let mut expected = s1_full.raw_latents.clone();
@@ -300,31 +300,24 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
                 e.restore_state(&sn).unwrap();
             }
             2 => {
-                let _ng = no_grad();
                 let fp = e.state().last_future.as_ref().unwrap();
-                fp.f4.copy_from(&Tensor::randn(fp.f4.dims(), 0.0, 3.0, &mut rng)).unwrap();
+                copy_no_grad(&fp.f4, &Tensor::randn(fp.f4.dims(), 0.0, 3.0, &mut rng));
             }
             _ => {
                 let mut ref_e = batched_eng(model.clone_weights().unwrap(), B, 1, true, 41);
                 ref_e.restore_state(&e.fork_state()).unwrap();
                 let alt = Tensor::randn([B, 6, 32, 32], -0.2, 0.5, &mut rng);
-                {
-                    let _ng = no_grad();
-                    e.fork_state().context.copy_from(&alt).unwrap();
-                    ref_e.fork_state().context.copy_from(&alt).unwrap();
-                }
+                copy_no_grad(&e.fork_state().context, &alt);
+                copy_no_grad(&ref_e.fork_state().context, &alt);
                 expected = ref_e.step_batch_latents(&acts[1]).unwrap().raw_latents;
             }
         }
         assert_close(&e.step_batch_latents(&acts[1]).unwrap().raw_latents, &expected, 1e-5, 1e-5, kind);
     }
 
-    let m_c1 = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 1, 0, false, 2205);
-    let mut e1_fp = batched_eng(m_c1.clone_weights().unwrap(), B, 1, true, 61)
-        .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-    let mut e1_full = batched_eng(m_c1, B, 1, true, 61);
-    e1_fp.reset_broadcast(&frames[..1], &[], Some(61)).unwrap();
-    e1_full.reset_broadcast(&frames[..1], &[], Some(61)).unwrap();
+    let m_c1 = make_tiny_model(disc_act(4), 1, 0, false, 2205);
+    let mut e1_fp = mk_bat(&m_c1, BatchedPriorMode::FuturePyramidReuse, &frames[..1], 61);
+    let mut e1_full = mk_bat(&m_c1, BatchedPriorMode::FullEncode, &frames[..1], 61);
     let _ = (e1_fp.step_batch_latents(&acts[0]).unwrap(), e1_full.step_batch_latents(&acts[0]).unwrap());
     {
         let _ng = no_grad();
@@ -387,23 +380,18 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
         [sample_euler(1, true), SampleConfig::new(OdeSolver::Midpoint, 1).with_deterministic_init(true)]
     {
         for fusion in [true, false] {
-            let mut on = TemporalDetectEngine::with_sample_config(
-                base.clone_weights().unwrap(),
-                scfg,
-                nms.clone(),
-                DEFAULT_IOU_FUSION_ALPHA,
-            )
-            .unwrap()
-            .with_predictive_fusion(fusion);
-            let mut off = TemporalDetectEngine::with_sample_config(
-                base.clone_weights().unwrap(),
-                scfg,
-                nms.clone(),
-                DEFAULT_IOU_FUSION_ALPHA,
-            )
-            .unwrap()
-            .with_predictive_fusion(fusion)
-            .with_emit_reward_done(false);
+            let mk_td = |emit_rd: bool| {
+                TemporalDetectEngine::with_sample_config(
+                    base.clone_weights().unwrap(),
+                    scfg,
+                    nms.clone(),
+                    DEFAULT_IOU_FUSION_ALPHA,
+                )
+                .unwrap()
+                .with_predictive_fusion(fusion)
+                .with_emit_reward_done(emit_rd)
+            };
+            let (mut on, mut off) = (mk_td(true), mk_td(false));
             let (ro, rf) = (on.reset(&frames[0], 17).unwrap(), off.reset(&frames[0], 17).unwrap());
             assert!(ro.reward.is_some() && rf.reward.is_none() && rf.done_prob.is_none());
             assert_dets_close(&rf.detections, &ro.detections, 0.0, 0.0, "reset dets");
@@ -419,19 +407,17 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
                         && of.used_prior == oo.used_prior
                 );
                 assert_temporal_dets(&of, &oo, 0.0, 0.0, "step");
-                assert_close(
-                    &off.pending_prior().unwrap().f3,
-                    &on.pending_prior().unwrap().f3,
+                assert_pairs_close(
+                    &[
+                        (&off.pending_prior().unwrap().f3, &on.pending_prior().unwrap().f3, "prior"),
+                        (
+                            off.rollout_state().memory.as_ref().unwrap(),
+                            on.rollout_state().memory.as_ref().unwrap(),
+                            "mem",
+                        ),
+                    ],
                     0.0,
                     0.0,
-                    "prior",
-                );
-                assert_close(
-                    off.rollout_state().memory.as_ref().unwrap(),
-                    on.rollout_state().memory.as_ref().unwrap(),
-                    0.0,
-                    0.0,
-                    "mem",
                 );
             }
         }

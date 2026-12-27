@@ -17,8 +17,11 @@ use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::nms::{Detection, NmsConfig};
 use serde::{Deserialize, Serialize};
 
+use std::hash::Hasher;
+
 use super::batch::BatchFrameBoxes;
 use crate::config::OmniModelConfig;
+use crate::engine::helpers::Fnv1a64;
 use crate::error::{
     OmniError, Result, check_ge1, check_nonneg_f32, check_prob_f32, check_unit_open_hi_f32,
     check_unit_open_lo_f32, ensure_omni,
@@ -98,16 +101,20 @@ impl VisionTeacherConfig {
     }
 
     /// Exact bitwise equality across all fields (used by checkpoint resume compatibility checks).
-    pub(crate) fn eq_exact(&self, other: &Self) -> bool {
-        self.enabled == other.enabled
-            && self.conf_threshold.to_bits() == other.conf_threshold.to_bits()
-            && self.nms_iou.to_bits() == other.nms_iou.to_bits()
-            && self.max_detections == other.max_detections
-            && self.iou_alpha.to_bits() == other.iou_alpha.to_bits()
-            && self.min_box_side_norm.to_bits() == other.min_box_side_norm.to_bits()
-            && self.pseudo_label_weight.to_bits() == other.pseudo_label_weight.to_bits()
-            && self.override_ground_truth == other.override_ground_truth
-            && self.class_map == other.class_map
+    pub(crate) fn eq_exact(&self, o: &Self) -> bool {
+        (self.enabled, self.max_detections, self.override_ground_truth)
+            == (o.enabled, o.max_detections, o.override_ground_truth)
+            && [
+                self.conf_threshold,
+                self.nms_iou,
+                self.iou_alpha,
+                self.min_box_side_norm,
+                self.pseudo_label_weight,
+            ]
+            .map(f32::to_bits)
+                == [o.conf_threshold, o.nms_iou, o.iou_alpha, o.min_box_side_norm, o.pseudo_label_weight]
+                    .map(f32::to_bits)
+            && self.class_map == o.class_map
     }
 }
 
@@ -268,83 +275,60 @@ impl FrozenVisionTeacher {
     /// active head mode, fused state, dtype, class order/mapping, and every parameter & buffer
     /// tensor value (used to enforce bit-exact teacher identity on checkpoint resume).
     pub fn fingerprint(&self) -> Result<u64> {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mix = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(0x1000_0000_01b3);
-            }
+        let mut h = Fnv1a64::with_prime(0x1000_0000_01b3);
+        let mix_u64 = |h: &mut Fnv1a64, v: u64| h.write(&v.to_le_bytes());
+        let mix_str = |h: &mut Fnv1a64, s: &str| {
+            mix_u64(h, s.len() as u64);
+            h.write(s.as_bytes());
         };
         let cfg_json = serde_json::to_string(self.model.config())
             .map_err(|e| OmniError::Invalid(format!("serialising FoloV2Config: {e}")))?;
-        mix(&mut h, cfg_json.as_bytes());
-        mix(
-            &mut h,
-            &[match self.model.head_mode() {
-                HeadMode::O2m => 1,
-                HeadMode::O2o => 2,
-            }],
-        );
-        mix(&mut h, &[u8::from(self.model.is_fused())]);
-        mix(
-            &mut h,
-            &[match self.model.dtype() {
+        h.write(cfg_json.as_bytes());
+        h.write(&[
+            if matches!(self.model.head_mode(), HeadMode::O2m) { 1 } else { 2 },
+            u8::from(self.model.is_fused()),
+            match self.model.dtype() {
                 DType::F32 => 1,
                 DType::F16 => 2,
                 _ => 0,
-            }],
-        );
+            },
+        ]);
         for list in [&self.teacher_classes, &self.student_classes] {
-            mix(&mut h, &(list.len() as u64).to_le_bytes());
-            for name in list {
-                mix(&mut h, &(name.len() as u64).to_le_bytes());
-                mix(&mut h, name.as_bytes());
-            }
+            mix_u64(&mut h, list.len() as u64);
+            list.iter().for_each(|name| mix_str(&mut h, name));
         }
-        mix(&mut h, &(self.resolved_class_map.len() as u64).to_le_bytes());
+        mix_u64(&mut h, self.resolved_class_map.len() as u64);
         for slot in &self.resolved_class_map {
             match slot {
                 Some(id) => {
-                    mix(&mut h, &[1]);
-                    mix(&mut h, &id.to_le_bytes());
+                    h.write(&[1]);
+                    h.write(&id.to_le_bytes());
                 }
-                None => mix(&mut h, &[0]),
+                None => h.write(&[0]),
             }
         }
         let _ng = no_grad();
         with_autocast(false, || -> Result<()> {
             for nt in self.model.named_tensors() {
-                mix(&mut h, &(nt.name.len() as u64).to_le_bytes());
-                mix(&mut h, nt.name.as_bytes());
-                mix(&mut h, &(nt.tensor.dims().len() as u64).to_le_bytes());
-                for &d in nt.tensor.dims() {
-                    mix(&mut h, &(d as u64).to_le_bytes());
-                }
-                let cpu = if nt.tensor.device().is_cpu() {
-                    nt.tensor.detach()
-                } else {
-                    nt.tensor.detach().to_device(Device::Cpu)?
-                };
-                if cpu.dtype().is_float() {
-                    let f32_t = if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32)? };
-                    for v in f32_t.to_vec::<f32>()? {
-                        mix(&mut h, &v.to_bits().to_le_bytes());
-                    }
-                } else if cpu.dtype() == DType::I64 {
-                    for v in cpu.to_vec::<i64>()? {
-                        mix(&mut h, &v.to_le_bytes());
-                    }
-                } else if cpu.dtype() == DType::U32 {
-                    for v in cpu.to_vec::<u32>()? {
-                        mix(&mut h, &v.to_le_bytes());
-                    }
-                } else if cpu.dtype() == DType::U8 {
-                    mix(&mut h, &cpu.to_vec::<u8>()?);
+                mix_str(&mut h, &nt.name);
+                mix_u64(&mut h, nt.tensor.dims().len() as u64);
+                nt.tensor.dims().iter().for_each(|&d| mix_u64(&mut h, d as u64));
+                let cpu = nt.tensor.detach();
+                let cpu = if cpu.device().is_cpu() { cpu } else { cpu.to_device(Device::Cpu)? };
+                match cpu.dtype() {
+                    dt if dt.is_float() => crate::model::ops::match_dtype(&cpu, DType::F32)?
+                        .to_vec::<f32>()?
+                        .into_iter()
+                        .for_each(|v| h.write(&v.to_bits().to_le_bytes())),
+                    DType::I64 => cpu.to_vec::<i64>()?.into_iter().for_each(|v| h.write(&v.to_le_bytes())),
+                    DType::U32 => cpu.to_vec::<u32>()?.into_iter().for_each(|v| h.write(&v.to_le_bytes())),
+                    DType::U8 => h.write(&cpu.to_vec::<u8>()?),
+                    _ => {}
                 }
             }
             Ok(())
         })?;
-        Ok(h)
+        Ok(h.finish())
     }
 
     /// Borrow the teacher's [`VisionTeacherConfig`].
@@ -492,15 +476,10 @@ impl FrozenVisionTeacher {
         let _ng = no_grad();
         self.model.eval();
         let dets_batch = with_autocast(false, || -> Result<Vec<Vec<Detection>>> {
-            let f32_neg1 = if frames_neg1.dtype() == DType::F32 {
-                frames_neg1.detach()
-            } else {
-                frames_neg1.detach().to_dtype(DType::F32)?
-            };
+            let f32_neg1 = crate::model::ops::match_dtype(&frames_neg1.detach(), DType::F32)?;
             // Convert Omni [-1, 1] RGB frames to [0, 1] expected by `FoloV2Model::forward`.
             let rgb01 = f32_neg1.add_scalar(1.0)?.mul_scalar(0.5)?.clamp(0.0, 1.0)?;
-            let teacher_in =
-                if self.model.dtype() == DType::F32 { rgb01 } else { rgb01.to_dtype(self.model.dtype())? };
+            let teacher_in = crate::model::ops::match_dtype(&rgb01, self.model.dtype())?;
             let head = self.model.forward(&teacher_in)?;
             let kept_classes: Vec<u32> = self
                 .resolved_class_map
@@ -687,35 +666,32 @@ pub(crate) fn detections_to_frame_boxes(
     let (fw, fh) = (img_w as f32, img_h as f32);
     let mut scored: Vec<(f32, FrameBox)> = Vec::with_capacity(dets.len().min(max_detections));
     for d in dets {
-        if !d.score.is_finite()
-            || !(d.bbox.x1.is_finite()
-                && d.bbox.y1.is_finite()
-                && d.bbox.x2.is_finite()
-                && d.bbox.y2.is_finite())
-        {
+        let b = d.bbox;
+        if ![d.score, b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
             continue;
         }
         let Some(student_class) = class_map.get(d.class as usize).copied().flatten() else {
             continue;
         };
-        let x1 = d.bbox.x1.clamp(0.0, fw);
-        let y1 = d.bbox.y1.clamp(0.0, fh);
-        let x2 = d.bbox.x2.clamp(0.0, fw);
-        let y2 = d.bbox.y2.clamp(0.0, fh);
+        let [x1, y1, x2, y2] =
+            [b.x1.clamp(0.0, fw), b.y1.clamp(0.0, fh), b.x2.clamp(0.0, fw), b.y2.clamp(0.0, fh)];
         if !(x2 > x1 && y2 > y1) {
             continue;
         }
-        let bw = ((x2 - x1) / fw).clamp(0.0, 1.0);
-        let bh = ((y2 - y1) / fh).clamp(0.0, 1.0);
-        let cx = (((x1 + x2) * 0.5) / fw).clamp(0.0, 1.0);
-        let cy = (((y1 + y2) * 0.5) / fh).clamp(0.0, 1.0);
-        if !(cx.is_finite() && cy.is_finite() && bw.is_finite() && bh.is_finite()) {
-            continue;
+        let [bw, bh, cx, cy] = [
+            ((x2 - x1) / fw).clamp(0.0, 1.0),
+            ((y2 - y1) / fh).clamp(0.0, 1.0),
+            (((x1 + x2) * 0.5) / fw).clamp(0.0, 1.0),
+            (((y1 + y2) * 0.5) / fh).clamp(0.0, 1.0),
+        ];
+        if [cx, cy, bw, bh].iter().all(|v| v.is_finite())
+            && bw > 0.0
+            && bh > 0.0
+            && bw >= min_box_side_norm
+            && bh >= min_box_side_norm
+        {
+            scored.push((d.score, FrameBox { class_id: student_class, cx, cy, w: bw, h: bh }));
         }
-        if bw <= 0.0 || bh <= 0.0 || bw < min_box_side_norm || bh < min_box_side_norm {
-            continue;
-        }
-        scored.push((d.score, FrameBox { class_id: student_class, cx, cy, w: bw, h: bh }));
     }
 
     scored.sort_by(|(sa, a), (sb, b)| {
@@ -758,21 +734,17 @@ mod tests {
         // Teacher class 0 -> student 1, teacher class 1 -> student 0, teacher class 2 -> None.
         let cmap = [Some(1), Some(0), None];
         let boxes = detections_to_frame_boxes(&dets, 64, 32, &cmap, 0.05, 10);
-        assert_eq!(boxes.len(), 3);
-
-        // Slot 0: score 0.9, teacher class 1 -> student class 0, [32..64]x[0..16] on 64x32 -> cx=0.75, cy=0.25, w=0.5, h=0.5
-        assert_eq!(boxes[0].class_id, 0);
-        assert!((boxes[0].cx - 0.75).abs() < 1e-6 && (boxes[0].cy - 0.25).abs() < 1e-6);
-        assert!((boxes[0].w - 0.5).abs() < 1e-6 && (boxes[0].h - 0.5).abs() < 1e-6);
-
-        // Slot 1: score 0.8, teacher class 1 -> student class 0 (beats student class 1 on tie-break), clamped [0..32]x[8..32]
-        assert_eq!(boxes[1].class_id, 0);
-        assert!((boxes[1].cx - 0.25).abs() < 1e-6 && (boxes[1].cy - 0.625).abs() < 1e-6);
-        assert!((boxes[1].w - 0.5).abs() < 1e-6 && (boxes[1].h - 0.75).abs() < 1e-6);
-
-        // Slot 2: score 0.8, teacher class 0 -> student class 1, [16..48]x[8..24] -> cx=0.5, cy=0.5, w=0.5, h=0.5
-        assert_eq!(boxes[2].class_id, 1);
-        assert!((boxes[2].cx - 0.5).abs() < 1e-6 && (boxes[2].cy - 0.5).abs() < 1e-6);
-        assert!((boxes[2].w - 0.5).abs() < 1e-6 && (boxes[2].h - 0.5).abs() < 1e-6);
+        let expected =
+            [(0u32, 0.75f32, 0.25f32, 0.5f32, 0.5f32), (0, 0.25, 0.625, 0.5, 0.75), (1, 0.5, 0.5, 0.5, 0.5)];
+        assert_eq!(boxes.len(), expected.len());
+        for (b, (cls, cx, cy, w, h)) in boxes.iter().zip(expected) {
+            assert_eq!(b.class_id, cls);
+            assert!(
+                (b.cx - cx).abs() < 1e-6
+                    && (b.cy - cy).abs() < 1e-6
+                    && (b.w - w).abs() < 1e-6
+                    && (b.h - h).abs() < 1e-6
+            );
+        }
     }
 }

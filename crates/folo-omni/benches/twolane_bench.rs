@@ -5,8 +5,9 @@
 //! 3. Precision-weighted Kalman temporal box fusion occlusion-recovery MAE & teleportation gating.
 //! 4. Quasi-Monte-Carlo (Halton) vs pseudo-random continuous `OmniPlanner` (CEM & MPPI) variance & return.
 
-use std::time::Instant;
+mod common;
 
+use common::{max_diff, measure_ms, paired_medians, place_eval, sync as sync_gpu};
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -24,20 +25,6 @@ use folo_omni::{
     fuse_temporal_gaussian_boxes, sample_next_frame_omni, set_fused_omni_ops_enabled,
 };
 
-fn sync_gpu(dev: Device) {
-    if let Some(ctx) = folo_gpu::context_for(dev) {
-        ctx.sync().unwrap();
-    }
-}
-
-fn to_f32_vec(t: &Tensor) -> Vec<f32> {
-    t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
-}
-
-fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
-    to_f32_vec(a).into_iter().zip(to_f32_vec(b)).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-}
-
 fn make_image(w: u32, h: u32, phase: u8) -> Image {
     let mut data = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -50,17 +37,7 @@ fn make_image(w: u32, h: u32, phase: u8) -> Image {
     Image { width: w, height: h, data }
 }
 
-fn build_nano_model(size: [usize; 2], dev: Device, dt: DType, seed: u64) -> FoloOmniModel {
-    build_nano_model_opts(size, dev, dt, seed, false)
-}
-
-fn build_nano_model_opts(
-    size: [usize; 2],
-    dev: Device,
-    dt: DType,
-    seed: u64,
-    diff_attn: bool,
-) -> FoloOmniModel {
+fn build_nano_model(size: [usize; 2], dev: Device, dt: DType, seed: u64, diff_attn: bool) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
     let cfg =
         OmniModelConfig::new(OmniScale::Nano, size, 4, 3, WorldActionConfig::Discrete { num_actions: 4 })
@@ -69,7 +46,7 @@ fn build_nano_model_opts(
             .with_object_prior(true)
             .with_predictive_fusion(true)
             .with_diff_attn(diff_attn);
-    let mut m = FoloOmniModel::new(cfg, &mut rng).unwrap();
+    let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
     {
         let _ng = no_grad();
         for (name, p) in m.named_parameters() {
@@ -83,19 +60,7 @@ fn build_nano_model_opts(
             }
         }
     }
-    if dt != DType::F32 {
-        m.to_dtype(dt).unwrap();
-    }
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
-}
-
-fn median_ms(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
+    place_eval(m, dt, dev)
 }
 
 const RESOLUTIONS: [(&str, [usize; 2]); 3] =
@@ -144,40 +109,10 @@ impl RolloutInputs {
     }
 }
 
-fn time_gpu_ms(dev: Device, reps: u32, mut step: impl FnMut(u32)) -> f64 {
-    sync_gpu(dev);
-    let start = Instant::now();
-    for i in 0..reps {
-        step(i);
-    }
-    sync_gpu(dev);
-    start.elapsed().as_secs_f64() * 1e3 / f64::from(reps)
-}
-
 fn measure_plan_ms(dev: Device, engine: &mut OmniRolloutEngine<FoloOmniModel>, reps: u32) -> f64 {
-    let mut step = |i: u32| {
-        let _ = engine.step(&Action::Discrete(i % 4)).unwrap();
-    };
-    for i in 0..4 {
-        step(i);
-    }
-    time_gpu_ms(dev, reps, step)
-}
-
-// Alternate the first measurement of each pair to balance ordering effects.
-fn paired_medians(pairs: usize, mut run: impl FnMut(bool) -> f64) -> (f64, f64) {
-    let mut base = Vec::with_capacity(pairs);
-    let mut candidate = Vec::with_capacity(pairs);
-    for i in 0..pairs {
-        if i % 2 == 0 {
-            base.push(run(false));
-            candidate.push(run(true));
-        } else {
-            candidate.push(run(true));
-            base.push(run(false));
-        }
-    }
-    (median_ms(&mut base), median_ms(&mut candidate))
+    measure_ms(dev, 4, reps as usize, |i| {
+        let _ = engine.step(&Action::Discrete((i % 4) as u32)).unwrap();
+    })
 }
 
 fn bench_twolane_gpu(dev: Device) {
@@ -195,7 +130,7 @@ fn bench_twolane_gpu(dev: Device) {
             if dt == DType::F16 && !f16_ok {
                 continue;
             }
-            let model = build_nano_model(hw, dev, dt, 2316);
+            let model = build_nano_model(hw, dev, dt, 2316, false);
             let inputs = RolloutInputs::new(hw, dev, dt, 42);
             let pctx = model.extract_perception_context(&inputs.context).unwrap();
 
@@ -235,27 +170,24 @@ fn bench_twolane_gpu(dev: Device) {
 
                 let (m_seq, m_two) = paired_medians(9, |two_lane| {
                     if two_lane {
-                        return time_gpu_ms(dev, 4, |_| {
+                        return measure_ms(dev, 0, 4, |_| {
                             let _ = paired();
                         });
                     }
-                    time_gpu_ms(dev, 4, |_| {
+                    measure_ms(dev, 0, 4, |_| {
                         let (a, b) = sequential();
-                        let _ = trajectory_midpoint(&a.raw_frame, &b.raw_frame).unwrap();
-                        let _ = trajectory_midpoint(a.reward.as_ref().unwrap(), b.reward.as_ref().unwrap())
-                            .unwrap();
-                        let _ = trajectory_midpoint(
-                            a.done_logits.as_ref().unwrap(),
-                            b.done_logits.as_ref().unwrap(),
-                        )
-                        .unwrap();
-                        let _ = trajectory_midpoint(a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap())
-                            .unwrap();
-                        let fa = a.future_pyramid.unwrap();
-                        let fb = b.future_pyramid.unwrap();
-                        let _ = trajectory_midpoint(&fa.f3, &fb.f3).unwrap();
-                        let _ = trajectory_midpoint(&fa.f4, &fb.f4).unwrap();
-                        let _ = trajectory_midpoint(&fa.f5, &fb.f5).unwrap();
+                        let (fa, fb) = (a.future_pyramid.unwrap(), b.future_pyramid.unwrap());
+                        for (x, y) in [
+                            (&a.raw_frame, &b.raw_frame),
+                            (a.reward.as_ref().unwrap(), b.reward.as_ref().unwrap()),
+                            (a.done_logits.as_ref().unwrap(), b.done_logits.as_ref().unwrap()),
+                            (a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap()),
+                            (&fa.f3, &fb.f3),
+                            (&fa.f4, &fb.f4),
+                            (&fa.f5, &fb.f5),
+                        ] {
+                            let _ = trajectory_midpoint(x, y).unwrap();
+                        }
                     })
                 });
                 let speedup = m_seq / m_two;
@@ -282,7 +214,7 @@ fn bench_twolane_gpu(dev: Device) {
 fn bench_bridge_loops(dev: Device) {
     println!("\n=== 2. Looped Bidirectional Equilibrium Bridge (Nano 64x64, GPU F32) ===");
     let _ng = no_grad();
-    let model = build_nano_model([64, 64], dev, DType::F32, 2317);
+    let model = build_nano_model([64, 64], dev, DType::F32, 2317, false);
     let mut rng = Rng::seed(77);
     let ctx =
         Tensor::randn([1, 9, 64, 64], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
@@ -299,16 +231,11 @@ fn bench_bridge_loops(dev: Device) {
         let out = model
             .refine_bridge_equilibrium_with_loops(&pctx, &z0, &ctx, &t0, &tau, &act, Some(&mem), loops)
             .unwrap();
-        sync_gpu(dev);
-        let t_start = Instant::now();
-        let reps = 10usize;
-        for _ in 0..reps {
+        let ms = measure_ms(dev, 0, 10, |_| {
             let _ = model
                 .refine_bridge_equilibrium_with_loops(&pctx, &z0, &ctx, &t0, &tau, &act, Some(&mem), loops)
                 .unwrap();
-        }
-        sync_gpu(dev);
-        let ms = t_start.elapsed().as_secs_f64() * 1e3 / reps as f64;
+        });
         let delta_prev = prev_n3.as_ref().map_or(0.0, |p| max_diff(&out.neck.n3, p));
         let delta_raw = max_diff(&out.neck.n3, &pctx.n3);
         println!(
@@ -327,6 +254,22 @@ fn bench_kalman_occlusion() {
         (0.0f64, 0.0f64, 0usize, 0usize, 0usize);
     let mut x = 30.0f32;
     let mut y = 40.0f32;
+    let noisy_box = |bx: f32, by: f32, std: f32, rng: &mut Rng| {
+        Xyxy::new(
+            bx + rng.normal() * std,
+            by + rng.normal() * std,
+            bx + 28.0 + rng.normal() * std,
+            by + 28.0 + rng.normal() * std,
+        )
+    };
+    let l1 = |a: Xyxy, b: Xyxy| -> f64 {
+        a.to_array()
+            .into_iter()
+            .zip(b.to_array())
+            .map(|(u, v)| (f64::from(u) - f64::from(v)).abs())
+            .sum::<f64>()
+            * 0.25
+    };
     for f in 0..100usize {
         let teleport = f == 50 || f == 80;
         if teleport {
@@ -337,19 +280,12 @@ fn bench_kalman_occlusion() {
         }
         let gt = Xyxy::new(x, y, x + 28.0, y + 28.0);
         let px = if teleport { x - 110.0 + 2.0 } else { x };
-        let pred_box = Xyxy::new(
-            px + rng.normal() * 1.3,
-            y + rng.normal() * 1.3,
-            px + 28.0 + rng.normal() * 1.3,
-            y + 28.0 + rng.normal() * 1.3,
-        );
+        let pred_box = noisy_box(px, y, 1.3, &mut rng);
         let pred =
             GaussianBox::from_std(Detection { bbox: pred_box, score: 0.9, class: 0 }, [1.5; 4], 1.0).unwrap();
         if (30..40).contains(&f) {
-            let out = fuse_temporal_gaussian_boxes(&[], &[pred], &cfg).unwrap();
-            if out.coasted_count == 1 {
-                n_full_rec += 1;
-            }
+            n_full_rec +=
+                usize::from(fuse_temporal_gaussian_boxes(&[], &[pred], &cfg).unwrap().coasted_count == 1);
         } else if teleport {
             let obs =
                 GaussianBox::from_std(Detection { bbox: gt, score: 0.95, class: 0 }, [1.2; 4], 1.0).unwrap();
@@ -363,25 +299,12 @@ fn bench_kalman_occlusion() {
                 n_teleport_clean += 1;
             }
         } else if (10..30).contains(&f) || (60..75).contains(&f) {
-            let ob = Xyxy::new(
-                x + rng.normal() * 6.5,
-                y + rng.normal() * 6.5,
-                x + 28.0 + rng.normal() * 6.5,
-                y + 28.0 + rng.normal() * 6.5,
-            );
+            let ob = noisy_box(x, y, 6.5, &mut rng);
             if ob.x1 < ob.x2 && ob.y1 < ob.y2 {
                 let obs = GaussianBox::from_std(Detection { bbox: ob, score: 0.2, class: 0 }, [6.5; 4], 1.0)
                     .unwrap();
-                let out = fuse_temporal_gaussian_boxes(&[obs], &[pred], &cfg).unwrap();
-                let fb = out.boxes[0].gaussian.det.bbox;
-                let l1 = |a: Xyxy, b: Xyxy| -> f64 {
-                    a.to_array()
-                        .into_iter()
-                        .zip(b.to_array())
-                        .map(|(u, v)| (f64::from(u) - f64::from(v)).abs())
-                        .sum::<f64>()
-                        * 0.25
-                };
+                let fb =
+                    fuse_temporal_gaussian_boxes(&[obs], &[pred], &cfg).unwrap().boxes[0].gaussian.det.bbox;
                 obs_l1 += l1(ob, gt);
                 fused_l1 += l1(fb, gt);
                 n_partial += 1;
@@ -499,7 +422,7 @@ fn bench_fused_wgsl_ab(dev: Device) {
                 if dt == DType::F16 && !f16_ok {
                     continue;
                 }
-                let model = build_nano_model_opts(hw, dev, dt, 2320, diff_attn);
+                let model = build_nano_model(hw, dev, dt, 2320, diff_attn);
                 let inputs = RolloutInputs::new(hw, dev, dt, 55);
 
                 let lanes = [
@@ -537,7 +460,7 @@ fn bench_fused_wgsl_ab(dev: Device) {
                     let reps = if hw[0] * hw[1] <= 64 * 64 { 6 } else { 3 };
                     let (mb, mf) = paired_medians(9, |on| {
                         set_fused_omni_ops_enabled(on);
-                        time_gpu_ms(dev, reps, |_| run())
+                        measure_ms(dev, 0, reps, |_| run())
                     });
                     let dstr = format!("{disp_b}->{disp_f}");
                     println!(

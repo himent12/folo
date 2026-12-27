@@ -10,8 +10,9 @@
 //!   `cargo bench -p folo-omni --bench omni_res_scaling -- --smoke`
 //!   `cargo bench -p folo-omni --bench omni_res_scaling -- --cpu --smoke`
 
-use std::time::Instant;
+mod common;
 
+use common::{default_nms, init_bench_device, measure_ms, measure_replays, place_eval};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device};
 use folo_data::Image;
@@ -22,7 +23,6 @@ use folo_omni::{
     TemporalDetectEngine,
 };
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig};
 
 const RESOLUTIONS: [[usize; 2]; 5] = [[64, 64], [256, 256], [512, 256], [512, 288], [640, 384]];
@@ -65,36 +65,6 @@ impl Mode {
         let (lw, lh) = (w / ds, h / ds);
         (lw >= 32 && lh >= 32 && lw.is_multiple_of(32) && lh.is_multiple_of(32)).then_some([lw, lh])
     }
-}
-
-fn sync(dev: Device) {
-    if let Some(ctx) = folo_gpu::context_for(dev) {
-        ctx.sync().expect("GPU sync");
-    }
-}
-
-fn measure_ms(dev: Device, warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> f64 {
-    for i in 0..warmup {
-        f(i);
-    }
-    sync(dev);
-    let t0 = Instant::now();
-    for i in 0..iters {
-        f(warmup + i);
-    }
-    sync(dev);
-    t0.elapsed().as_secs_f64() * 1000.0 / (iters.max(1) as f64)
-}
-
-fn place_eval<M: Module>(mut m: M, dtype: DType, dev: Device) -> M {
-    if dtype != DType::F32 {
-        m.to_dtype(dtype).expect("to_dtype");
-    }
-    if !dev.is_cpu() {
-        m.to_device(dev).expect("to_device");
-    }
-    m.eval();
-    m
 }
 
 fn make_frames([w, h]: [usize; 2], count: usize) -> Vec<Image> {
@@ -140,16 +110,19 @@ fn param_bytes<M: Module>(m: &M, dtype: DType) -> u64 {
     (m.num_parameters() as u64) * elem_bytes
 }
 
-fn make_pixel_model(scale: OmniScale, size: [usize; 2], dtype: DType, dev: Device) -> FoloOmniModel {
-    let cfg = OmniModelConfig::new(
+fn base_omni_cfg(scale: OmniScale, size: [usize; 2]) -> OmniModelConfig {
+    OmniModelConfig::new(
         scale,
         size,
         NUM_CLASSES,
         CONTEXT_LEN,
         WorldActionConfig::Discrete { num_actions: NUM_ACTIONS },
     )
-    .with_reward_done(true);
-    place_eval(FoloOmniModel::new(cfg, &mut Rng::seed(42)).expect("FoloOmniModel::new"), dtype, dev)
+    .with_reward_done(true)
+}
+
+fn make_pixel_model(scale: OmniScale, size: [usize; 2], dtype: DType, dev: Device) -> FoloOmniModel {
+    place_eval(FoloOmniModel::new(base_omni_cfg(scale, size), &mut Rng::seed(42)).expect("omni"), dtype, dev)
 }
 
 fn make_latent_model(
@@ -159,15 +132,7 @@ fn make_latent_model(
     dtype: DType,
     dev: Device,
 ) -> LatentOmniModel {
-    let cfg = OmniModelConfig::new(
-        scale,
-        size,
-        NUM_CLASSES,
-        CONTEXT_LEN,
-        WorldActionConfig::Discrete { num_actions: NUM_ACTIONS },
-    )
-    .with_latent(LATENT_CHANNELS, downsample)
-    .with_reward_done(true);
+    let cfg = base_omni_cfg(scale, size).with_latent(LATENT_CHANNELS, downsample);
     let omni = place_eval(FoloOmniModel::new(cfg, &mut Rng::seed(42)).expect("latent omni"), dtype, dev);
     let (base_ch, groups) = if scale == OmniScale::TinyTest { (16, 4) } else { (32, 8) };
     let vae_cfg =
@@ -195,7 +160,7 @@ fn bench_pair<M: OmniModel>(
     warmup: usize,
     iters: usize,
 ) -> RowStats {
-    let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
+    let nms = default_nms();
     let sample = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
 
     let (det_ms, det_rep, dyn_rep, det_refusal, det_mem) = {
@@ -230,14 +195,11 @@ fn bench_pair<M: OmniModel>(
         let wt_bytes = param_bytes(&model, dtype);
         let mut eng = OmniRolloutEngine::new(model, sample, 42).expect("OmniRolloutEngine");
         eng.reset_frames(&frames[..2], Some(42)).expect("reset_frames");
-        for i in 0..warmup {
-            let _ = eng.step(&Action::Discrete((i % NUM_ACTIONS) as u32)).expect("warmup step");
-        }
-        let r0 = eng.plan_replays();
-        let ms = measure_ms(dev, 0, iters, |i| {
-            let _ = eng.step(&Action::Discrete(((warmup + i) % NUM_ACTIONS) as u32)).expect("step");
-        });
-        (ms, eng.plan_replays() - r0, eng.plan_refusal(), mem_report(dev, wt_bytes))
+        let (ms, rep) =
+            measure_replays(dev, warmup, iters, &mut eng, OmniRolloutEngine::plan_replays, |e, i| {
+                let _ = e.step(&Action::Discrete((i % NUM_ACTIONS) as u32)).expect("step");
+            });
+        (ms, rep, eng.plan_refusal(), mem_report(dev, wt_bytes))
     };
 
     RowStats {
@@ -263,38 +225,8 @@ fn parse_scale(args: &[String], smoke: bool, is_cpu: bool) -> OmniScale {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let force_cpu = args.iter().any(|a| a == "--cpu");
     let smoke = args.iter().any(|a| a == "--smoke");
-    if args.iter().any(|a| a == "--tensor-cores") && !force_cpu {
-        println!("Requested tensor cores (coop_f16): accepted={}", folo_gpu::request_tensor_cores());
-    }
-
-    let (dev, dtypes): (Device, Vec<(&str, DType)>) = if force_cpu {
-        (Device::Cpu, vec![("F32", DType::F32)])
-    } else if let Ok(ctx) = folo_gpu::GpuContext::shared() {
-        let dev = folo_gpu::init().expect("init folo-gpu");
-        let sum = ctx.summary();
-        println!(
-            "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
-            sum.name,
-            sum.backend,
-            ctx.caps().shader_f16,
-            ctx.tensor_cores()
-        );
-        if smoke {
-            let dt = if ctx.caps().shader_f16 { ("F16", DType::F16) } else { ("F32", DType::F32) };
-            (dev, vec![dt])
-        } else {
-            let mut list = vec![("F32", DType::F32)];
-            if ctx.caps().shader_f16 {
-                list.push(("F16", DType::F16));
-            }
-            (dev, list)
-        }
-    } else {
-        eprintln!("No GPU adapter available; falling back to CPU (F32).");
-        (Device::Cpu, vec![("F32", DType::F32)])
-    };
+    let (dev, dtypes) = init_bench_device(&args, None, smoke);
 
     let scale = parse_scale(&args, smoke, dev.is_cpu());
     let (warmup, iters) = if smoke {
@@ -335,16 +267,8 @@ fn main() {
             for mode in Mode::ALL {
                 let Some([lw, lh]) = mode.op_size(res) else {
                     println!(
-                        "{res_s:<9} | {:<9} | {:<7} | {:>10} | {:>7} | {:>9} | {:>10} | {:>7} | {:>6} | {:<18} | latent W/H must be >=32 & %32",
-                        mode.label(),
-                        "n/a",
-                        "-",
-                        "-",
-                        "-",
-                        "-",
-                        "-",
-                        "-",
-                        "-"
+                        "{res_s:<9} | {:<9} | n/a     |          - |       - |         - |          - |       - |      - | -                  | latent W/H must be >=32 & %32",
+                        mode.label()
                     );
                     continue;
                 };

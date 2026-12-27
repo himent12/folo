@@ -49,14 +49,9 @@ fn gpu_rollout_replays_color_feedback_and_keeps_the_raw_endpoint() {
 #[test]
 fn omni_rollout_parity_fork_restore_validation_and_latent() {
     let cases = [
+        (disc_act(4), 0, SampleConfig::new(OdeSolver::Euler, 1), disc_acts(&[1, 3, 0])),
         (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            0,
-            SampleConfig::new(OdeSolver::Euler, 1),
-            disc_acts(&[1, 3, 0]),
-        ),
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
+            disc_act(4),
             8,
             SampleConfig::new(OdeSolver::Euler, 3)
                 .with_schedule(TimeSchedule::Cosine)
@@ -65,25 +60,15 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
             disc_acts(&[2, 0]),
         ),
         (
-            WorldActionConfig::Continuous { dim: 2 },
+            cont_act(2),
             8,
             SampleConfig::new(OdeSolver::Midpoint, 2)
                 .with_schedule(TimeSchedule::Shifted(1.5))
                 .with_cfg_scale(1.5),
             vec![Action::Continuous(vec![0.4, -0.7]), Action::Continuous(vec![-0.2, 0.9])],
         ),
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            8,
-            SampleConfig::new(OdeSolver::Heun, 1),
-            disc_acts(&[1, 2]),
-        ),
-        (
-            WorldActionConfig::Discrete { num_actions: 4 },
-            8,
-            SampleConfig::new(OdeSolver::Heun, 2).with_cfg_scale(1.6),
-            disc_acts(&[3, 0]),
-        ),
+        (disc_act(4), 8, SampleConfig::new(OdeSolver::Heun, 1), disc_acts(&[1, 2])),
+        (disc_act(4), 8, SampleConfig::new(OdeSolver::Heun, 2).with_cfg_scale(1.6), disc_acts(&[3, 0])),
     ];
     let frames = test_images(32, 32, &[1, 2]);
     for (idx, (act_cfg, mem_ch, scfg, actions)) in cases.into_iter().enumerate() {
@@ -302,15 +287,9 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
     let _ = (er.reset(&f0, 55).unwrap(), et.reset(&f0, 55).unwrap());
     let saved_state = er.rollout_state().clone();
     let set_done_bias = |m: &FoloOmniModel, vals: [f32; 2]| -> [f32; 2] {
-        let _g = no_grad();
-        let p = m
-            .named_parameters()
-            .into_iter()
-            .find(|(n, _)| n.ends_with("reward_done_head.done_out.bias"))
-            .unwrap()
-            .1;
+        let p = find_param(m, "dynamics.reward_done_head.done_out.bias");
         let old = p.to_vec::<f32>().unwrap();
-        p.copy_from(&Tensor::from_slice(&vals, [2]).unwrap()).unwrap();
+        copy_no_grad(&p, &Tensor::from_slice(&vals, [2]).unwrap());
         [old[0], old[1]]
     };
     let saved_bias = set_done_bias(er.model(), [f32::NAN, 0.0]);
@@ -354,10 +333,15 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
         "prev_n3 delta_n3",
     );
 
-    let mut eng_a = rollout_eng(m_a.clone_weights().unwrap(), 1, true, 19);
-    let mut fresh_a = rollout_eng(m_a.clone_weights().unwrap(), 1, true, 19);
-    fresh_a.reset_tensor(ctx_alt.clone(), Some(19)).unwrap();
-    let step_fresh_a = fresh_a.step(&Action::Discrete(2)).unwrap();
+    let mk_ro = |m: &FoloOmniModel, ctx: Option<&Tensor>| {
+        let mut e = rollout_eng(m.clone_weights().unwrap(), 1, true, 19);
+        if let Some(c) = ctx {
+            e.reset_tensor(c.clone(), Some(19)).unwrap();
+        }
+        e
+    };
+    let mut eng_a = mk_ro(&m_a, None);
+    let step_fresh_a = mk_ro(&m_a, Some(&ctx_alt)).step(&Action::Discrete(2)).unwrap();
 
     eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
     let mut mut_snap = eng_a.fork_state();
@@ -373,10 +357,7 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
 
     eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
     let ip_snap = eng_a.fork_state();
-    {
-        let _ng = no_grad();
-        ip_snap.context.copy_from(&ctx_alt).unwrap();
-    }
+    copy_no_grad(&ip_snap.context, &ctx_alt);
     eng_a.restore_state(&ip_snap).unwrap();
     assert_close(
         &eng_a.step(&Action::Discrete(2)).unwrap().frame,
@@ -388,11 +369,9 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
 
     eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
     let snap_a = eng_a.fork_state();
-    let mut eng_b = rollout_eng(m_b.clone_weights().unwrap(), 1, true, 19);
+    let mut eng_b = mk_ro(&m_b, None);
     eng_b.restore_state(&snap_a).unwrap();
-    let mut fresh_b = rollout_eng(m_b.clone_weights().unwrap(), 1, true, 19);
-    fresh_b.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
-    let step_bf = fresh_b.step(&Action::Discrete(1)).unwrap();
+    let step_bf = mk_ro(&m_b, Some(&ctx_orig)).step(&Action::Discrete(1)).unwrap();
     assert_close(
         &eng_b.step(&Action::Discrete(1)).unwrap().frame,
         &step_bf.frame,
@@ -411,12 +390,8 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
         "cross-engine bat",
     );
 
-    let (mut e_ac, mut e_no) = (
-        rollout_eng(m_a.clone_weights().unwrap(), 1, true, 19),
-        rollout_eng(m_a.clone_weights().unwrap(), 1, true, 19),
-    );
+    let (mut e_ac, mut e_no) = (mk_ro(&m_a, None), mk_ro(&m_a, Some(&ctx_orig)));
     with_autocast(true, || e_ac.reset_tensor(ctx_orig.clone(), Some(19))).unwrap();
-    e_no.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
     let (s_ac, s_no) = (e_ac.step(&Action::Discrete(3)).unwrap(), e_no.step(&Action::Discrete(3)).unwrap());
     assert_eq!(s_ac.frame.dtype(), DType::F32);
     assert_close(&s_ac.frame, &s_no.frame, 0.0, 0.0, "autocast reset");
@@ -478,13 +453,13 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     g_eng.reset_frames(&rframes, Some(555)).unwrap();
     for a in disc_acts(&[0, 2, 1, 3]) {
         let (sc, sg) = (c_eng.step(&a).unwrap(), g_eng.step(&a).unwrap());
-        assert_close(&sg.frame, &sc.frame, 6e-3, 6e-3, "gpu rollout frame");
-        assert_close(
-            &sg.future_pyramid.as_ref().unwrap().f3,
-            &sc.future_pyramid.as_ref().unwrap().f3,
+        assert_pairs_close(
+            &[
+                (&sg.frame, &sc.frame, "gpu rollout frame"),
+                (&sg.future_pyramid.as_ref().unwrap().f3, &sc.future_pyramid.as_ref().unwrap().f3, "gpu f3"),
+            ],
             6e-3,
             6e-3,
-            "gpu f3",
         );
         assert!((sg.reward().unwrap().unwrap() - sc.reward().unwrap().unwrap()).abs() < 2e-2);
     }

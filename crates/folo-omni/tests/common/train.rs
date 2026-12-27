@@ -360,98 +360,57 @@ impl Dataset for RenamedVisionDs {
     }
 }
 
-/// Synthetic in-memory `WorldDataset` with controllable per-(episode, frame) boxes and optional terminal flag.
-pub struct ImbalancedWorldDs {
-    pub split: Split,
-    pub episodes: Vec<(String, usize)>,
-    pub sidecar: WorldBoxSidecar,
-    pub action_space: ActionSpace,
-    pub terminate_ep0: bool,
-}
-
-impl ImbalancedWorldDs {
-    pub fn new(
-        split: Split,
-        num_episodes: usize,
-        ep_len: usize,
-        classes: Vec<String>,
-        terminate_ep0: bool,
-        boxes_fn: impl Fn(usize, usize) -> Vec<FrameBox>,
-    ) -> Self {
-        let mut episodes = Vec::with_capacity(num_episodes);
-        let mut ep_map = BTreeMap::new();
-        for ep in 0..num_episodes {
-            let id = format!("ep_{ep:03}");
-            let frames: Vec<Vec<FrameBox>> = (0..ep_len).map(|fi| boxes_fn(ep, fi)).collect();
-            episodes.push((id.clone(), ep_len));
-            ep_map.insert(id, frames);
-        }
-        Self {
-            split,
-            episodes,
-            sidecar: WorldBoxSidecar { classes, episodes: ep_map },
-            action_space: ActionSpace::Discrete { names: (0..4).map(|i| format!("act_{i}")).collect() },
-            terminate_ep0,
-        }
-    }
-}
-
-impl WorldDataset for ImbalancedWorldDs {
-    fn split(&self) -> Split {
-        self.split
-    }
-    fn len(&self) -> usize {
-        self.episodes.len()
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        &self.episodes[ep].0
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.episodes[ep].1
-    }
-    fn resolution(&self) -> [u32; 2] {
-        [32, 32]
-    }
-    fn fps(&self) -> f32 {
-        4.0
-    }
-    fn episode_resolution(&self, _ep: usize) -> [u32; 2] {
-        [32, 32]
-    }
-    fn action_space(&self) -> &ActionSpace {
-        &self.action_space
-    }
-    fn has_rewards(&self) -> bool {
-        false
-    }
-    fn has_dones(&self) -> bool {
-        self.terminate_ep0
-    }
-    fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image> {
-        let v = ((ep * 17 + frame * 31) % 251) as u8;
-        Image::from_raw(32, 32, vec![v; 32 * 32 * 3])
-    }
-    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
-        let steps = self.episodes[ep].1.saturating_sub(1);
+/// Build a synthetic in-memory `WorldDataset` wrapped with controllable per-(episode, frame) boxes.
+pub fn imbalanced_world_ds(
+    split: Split,
+    num_episodes: usize,
+    ep_len: usize,
+    classes: Vec<String>,
+    terminate_ep0: bool,
+    boxes_fn: impl Fn(usize, usize) -> Vec<FrameBox>,
+) -> WrapWorldDs {
+    let mut episodes = Vec::with_capacity(num_episodes);
+    let mut ep_map = BTreeMap::new();
+    let steps = ep_len.saturating_sub(1);
+    for ep in 0..num_episodes {
+        let id = format!("ep_{ep:03}");
+        ep_map.insert(id.clone(), (0..ep_len).map(|fi| boxes_fn(ep, fi)).collect());
         let mut dones = vec![DoneFlag::Running; steps];
-        if self.terminate_ep0
+        if terminate_ep0
             && ep == 0
             && let Some(last) = dones.last_mut()
         {
             *last = DoneFlag::Terminated;
         }
-        Ok(EpisodeTransitions {
-            actions_discrete: vec![0u32; steps],
-            actions_continuous: Vec::new(),
-            rewards: None,
-            dones: Some(dones),
-        })
+        episodes.push(folo_data::world::InMemoryEpisode {
+            id,
+            frames: (0..ep_len)
+                .map(|fi| {
+                    Image::from_raw(32, 32, vec![((ep * 17 + fi * 31) % 251) as u8; 32 * 32 * 3]).unwrap()
+                })
+                .collect(),
+            transitions: EpisodeTransitions {
+                actions_discrete: vec![0u32; steps],
+                actions_continuous: Vec::new(),
+                rewards: None,
+                dones: Some(dones),
+            },
+            meta_json: None,
+        });
     }
-    fn get_meta_json(&self, _ep: usize) -> folo_data::Result<Option<String>> {
-        Ok(None)
-    }
-    fn load_boxes(&self) -> folo_data::Result<Option<WorldBoxSidecar>> {
-        Ok(Some(self.sidecar.clone()))
+    WrapWorldDs {
+        inner: Arc::new(folo_data::world::InMemoryWorldDataset {
+            split,
+            action_space: ActionSpace::Discrete { names: (0..4).map(|i| format!("act_{i}")).collect() },
+            fps: 4.0,
+            resolution: [32, 32],
+            has_rewards: false,
+            has_dones: terminate_ep0,
+            episodes,
+        }),
+        episode_ids: None,
+        sidecar: Some(WorldBoxSidecar { classes, episodes: ep_map }),
+        action_space_override: None,
     }
 }
 

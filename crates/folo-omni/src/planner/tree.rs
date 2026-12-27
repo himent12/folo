@@ -166,12 +166,20 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
     fn eval_extra_replicas(
         &mut self,
         cand_seqs: &[Vec<Action>],
-        rep0: BatchEvalOutput,
+        returns: Vec<f64>,
+        survivals: Vec<f64>,
+        critic_stds: Option<Vec<f64>>,
         imagined_steps: &mut usize,
     ) -> Result<BatchEvalOutput> {
         let replicas = self.plan.config.uncertainty_replicas.max(1);
         let mut outputs = Vec::with_capacity(replicas);
-        outputs.push(rep0);
+        outputs.push(BatchEvalOutput {
+            returns,
+            survivals,
+            critic_stds,
+            flow_return_stds: None,
+            imagined_steps: 0,
+        });
         let root_state = self.plan.root_state;
         for rep in 1..replicas {
             let mut rep_root = root_state.clone();
@@ -311,13 +319,9 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
                     .collect();
                 let agg = self.eval_extra_replicas(
                     &cand_seqs,
-                    BatchEvalOutput {
-                        returns: rep0_rets.clone(),
-                        survivals: rep0_survs.clone(),
-                        critic_stds: rep0_cstds.clone(),
-                        flow_return_stds: None,
-                        imagined_steps: 0,
-                    },
+                    rep0_rets.clone(),
+                    rep0_survs.clone(),
+                    rep0_cstds.clone(),
                     &mut imagined_steps,
                 )?;
                 if let Some(ref st) = saved_rep0 {
@@ -491,15 +495,10 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
                 let has_critic = multi_rep_cands.iter().all(|c| c.critic_std.is_some());
                 let agg = self.eval_extra_replicas(
                     &cand_seqs,
-                    BatchEvalOutput {
-                        returns: multi_rep_cands.iter().map(|c| c.rep0_ret).collect(),
-                        survivals: multi_rep_cands.iter().map(|c| c.rep0_surv).collect(),
-                        critic_stds: has_critic.then(|| {
-                            multi_rep_cands.iter().map(|c| c.critic_std.expect("checked")).collect()
-                        }),
-                        flow_return_stds: None,
-                        imagined_steps: 0,
-                    },
+                    multi_rep_cands.iter().map(|c| c.rep0_ret).collect(),
+                    multi_rep_cands.iter().map(|c| c.rep0_surv).collect(),
+                    has_critic
+                        .then(|| multi_rep_cands.iter().map(|c| c.critic_std.expect("checked")).collect()),
                     &mut imagined_steps,
                 )?;
                 for (i, c) in multi_rep_cands.iter_mut().enumerate() {

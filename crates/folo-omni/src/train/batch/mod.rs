@@ -12,22 +12,13 @@ use folo_world::train::{SelfForcingChain, TrainingWindow};
 
 use super::teacher::SlotLabels;
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, check_mul_usize, ensure_omni};
 use crate::model::{FoloOmniModel, OmniPerceptionContext, OmniVelocityOpts};
 use crate::objective::apply_current_action_dropout;
 
 pub(super) use bptt::{OmniBpttOptions, compute_omni_bptt_microbatch};
 
-pub(in crate::train) const U8_TO_NEG_ONE_LUT: [f32; 256] = {
-    let mut t = [0.0f32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        t[i] = i as f32 * (2.0 / 255.0) - 1.0;
-        i += 1;
-    }
-    t[255] = 1.0;
-    t
-};
+pub(in crate::train) use crate::engine::helpers::U8_TO_NEG_ONE_LUT;
 
 #[inline]
 pub(super) fn move_to(t: Tensor, device: Device) -> Result<Tensor> {
@@ -70,8 +61,7 @@ pub(super) fn merge_rows_at_lanes(
 }
 
 fn step_x_self(z0: &Tensor, vel: Tensor, latent_space: bool) -> Result<Tensor> {
-    let v_f32 = if vel.dtype() == DType::F32 { vel } else { vel.to_dtype(DType::F32)? };
-    let x = z0.add(&v_f32)?;
+    let x = z0.add(&crate::model::ops::match_dtype(&vel, DType::F32)?)?;
     Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? })
 }
 
@@ -119,12 +109,7 @@ pub(super) fn integrate_self_forcing_euler(
             model.predict_velocity_omni_opts(&x, ctx, &t_cur, &tau_zero, action, memory, active_pctx, no_aux)
         })?;
         x = with_autocast(false, || -> Result<Tensor> {
-            let v_f32 = if pred.velocity.dtype() == DType::F32 {
-                pred.velocity
-            } else {
-                pred.velocity.to_dtype(DType::F32)?
-            };
-            Ok(x.add(&v_f32.mul_scalar(dt)?)?)
+            Ok(x.add(&crate::model::ops::match_dtype(&pred.velocity, DType::F32)?.mul_scalar(dt)?)?)
         })?;
     }
     with_autocast(false, || Ok(if latent_space { x } else { x.clamp(-1.0, 1.0)? }))
@@ -179,7 +164,7 @@ impl PrevN3Cache {
         if k == self.buf.dims()[0] && rows.iter().enumerate().all(|(i, &r)| r as usize == i) {
             return Ok(Some(self.buf.clone()));
         }
-        let idx_dev = move_to(Tensor::from_slice(&rows, [k])?, device)?;
+        let idx_dev = u32_idx_on(&rows, device)?;
         Ok(Some(self.buf.index_select(0, &idx_dev)?))
     }
 
@@ -261,17 +246,19 @@ pub(super) fn unpack_omni_batch(
     );
 
     let offset = prefix_offset;
-    let frame_elems = c_z
-        .checked_mul(h)
-        .and_then(|v| v.checked_mul(w))
-        .ok_or_else(|| OmniError::Invalid("SequenceBatch frame size overflow".into()))?;
-    let ctx_elems = l
-        .checked_mul(frame_elems)
-        .ok_or_else(|| OmniError::Invalid("SequenceBatch context size overflow".into()))?;
-    let expected_total = b
-        .checked_mul(t)
-        .and_then(|v| v.checked_mul(frame_elems))
-        .ok_or_else(|| OmniError::Invalid("SequenceBatch total frame count overflow".into()))?;
+    let frame_elems = check_mul_usize(
+        "SequenceBatch",
+        "frame size",
+        check_mul_usize("SequenceBatch", "frame size", c_z, h)?,
+        w,
+    )?;
+    let ctx_elems = check_mul_usize("SequenceBatch", "context size", l, frame_elems)?;
+    let expected_total = check_mul_usize(
+        "SequenceBatch",
+        "total frame count",
+        check_mul_usize("SequenceBatch", "total frame count", b, t)?,
+        frame_elems,
+    )?;
     let actual_total = if use_u8 { batch.frames_u8.len() } else { batch.frames.len() };
     ensure_omni!(
         actual_total == expected_total,
@@ -410,7 +397,7 @@ pub(super) fn apply_self_forcing(
             let (in_ctx, in_act) = if all_selected {
                 (cur_ctx.clone(), step_act_full.clone())
             } else {
-                let sel_idx = move_to(Tensor::from_slice(&selected_lanes, [k_sel])?, device)?;
+                let sel_idx = u32_idx_on(&selected_lanes, device)?;
                 (cur_ctx.index_select(0, &sel_idx)?, step_act_full.index_select(0, &sel_idx)?)
             };
             let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
@@ -456,16 +443,16 @@ pub(super) fn apply_self_forcing(
             } else {
                 merge_rows_at_lanes(gt_f32, x_self, &selected_lanes, b, device)?
             };
-            let used_full = if step + 1 < k_steps && sf_action_drop_prob > 0.0 && l >= 2 {
-                if all_selected {
-                    in_act
-                } else {
-                    let base = align_action_flag_width(step_act_full, &in_act, &cfg.action, device)?;
-                    merge_rows_at_lanes(base, in_act, &selected_lanes, b, device)?
-                }
-            } else {
-                step_act_full.clone()
-            };
+            let used_full = merge_selected_actions(
+                step_act_full,
+                in_act,
+                &selected_lanes,
+                all_selected,
+                step + 1 < k_steps && sf_action_drop_prob > 0.0 && l >= 2,
+                &cfg.action,
+                b,
+                device,
+            )?;
             (frame, next_cache, used_full)
         };
 
@@ -488,13 +475,34 @@ pub(super) fn apply_self_forcing(
         } else if rst.len() == b {
             Tensor::cat(&vec![next_frame; l], 1)?
         } else {
-            let rst_idx = move_to(Tensor::from_slice(rst, [rst.len()])?, device)?;
+            let rst_idx = u32_idx_on(rst, device)?;
             let rst_rows = Tensor::cat(&vec![next_frame.index_select(0, &rst_idx)?; l], 1)?;
             merge_rows_at_lanes(shifted, rst_rows, rst, b, device)?
         };
     }
 
     Ok(cur_ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn merge_selected_actions(
+    base_act: &Tensor,
+    selected_act: Tensor,
+    selected_lanes: &[u32],
+    all_selected: bool,
+    carry_drop: bool,
+    action_cfg: &WorldActionConfig,
+    batch: usize,
+    device: Device,
+) -> Result<Tensor> {
+    if !carry_drop {
+        Ok(base_act.clone())
+    } else if all_selected {
+        Ok(selected_act)
+    } else {
+        let base = align_action_flag_width(base_act, &selected_act, action_cfg, device)?;
+        merge_rows_at_lanes(base, selected_act, selected_lanes, batch, device)
+    }
 }
 
 pub(super) fn align_action_flag_width(
@@ -529,21 +537,16 @@ pub(super) fn advance_carried_action_window(
     if l <= 1 {
         return Ok(next_gt.clone());
     }
-    let prev_dev =
-        if prev_used.device() == device { prev_used.clone() } else { prev_used.to_device(device)? };
-    let next_dev = if next_gt.device() == device { next_gt.clone() } else { next_gt.to_device(device)? };
+    let (prev_dev, next_dev) = (move_to(prev_used.clone(), device)?, move_to(next_gt.clone(), device)?);
     let prev_aligned = align_action_flag_width(&prev_dev, &next_dev, action_cfg, device)?;
     let next_aligned = align_action_flag_width(&next_dev, &prev_aligned, action_cfg, device)?;
-    let past = prev_aligned.narrow(1, 1, l - 1)?;
-    let cur = next_aligned.narrow(1, l - 1, 1)?;
-    let shifted = Tensor::cat(&[past, cur], 1)?;
+    let shifted = Tensor::cat(&[prev_aligned.narrow(1, 1, l - 1)?, next_aligned.narrow(1, l - 1, 1)?], 1)?;
     if reset_lanes.is_empty() {
         Ok(shifted)
     } else if reset_lanes.len() == b {
         Ok(next_aligned)
     } else {
-        let rst_idx = move_to(Tensor::from_slice(reset_lanes, [reset_lanes.len()])?, device)?;
-        let rst_rows = next_aligned.index_select(0, &rst_idx)?;
+        let rst_rows = next_aligned.index_select(0, &u32_idx_on(reset_lanes, device)?)?;
         merge_rows_at_lanes(shifted, rst_rows, reset_lanes, b, device)
     }
 }

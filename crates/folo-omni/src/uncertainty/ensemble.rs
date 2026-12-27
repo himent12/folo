@@ -51,21 +51,13 @@ impl OmniEnsembleOutput {
     pub fn to_uncertainty(&self) -> PredictiveUncertainty {
         let disp = self.flow_dispersion + self.future_feat_dispersion.unwrap_or(0.0);
         let reliability = if disp.is_finite() { (1.0 / (1.0 + disp.max(0.0))).clamp(0.0, 1.0) } else { 0.0 };
-        PredictiveUncertainty {
-            surprise_l1: 0.0,
-            surprise_rel: 0.0,
-            level_surprise: [0.0; 3],
-            obs_energy_ratio: 1.0,
-            gate_mean: [0.0; 3],
-            flow_dispersion: Some(self.flow_dispersion),
-            future_feat_dispersion: self.future_feat_dispersion,
-            reward_std: self.reward_std,
-            done_entropy: self.done_entropy,
-            done_bald_mi: self.done_bald_mi,
-            reliability,
-            abstained_prior: false,
-            ood_flagged: false,
-        }
+        let mut unc = super::surprise::base_uncertainty(1.0, [0.0; 3], reliability, false, false);
+        unc.flow_dispersion = Some(self.flow_dispersion);
+        unc.future_feat_dispersion = self.future_feat_dispersion;
+        unc.reward_std = self.reward_std;
+        unc.done_entropy = self.done_entropy;
+        unc.done_bald_mi = self.done_bald_mi;
+        unc
     }
 }
 

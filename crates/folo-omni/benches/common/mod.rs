@@ -1,0 +1,224 @@
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Device, Tensor};
+use folo_data::Image;
+use folo_data::world::{
+    Action, ActionSpace, EnvConfig, WorldDataset, WorldSynthConfig, create_env, env_entity_classes,
+    open_world, write_world_synth,
+};
+use folo_nn::Module;
+use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale};
+use folo_test_support::TestDir;
+use folo_vision::nms::NmsConfig;
+use folo_world::WorldActionConfig;
+
+pub fn sync(dev: Device) {
+    if let Some(ctx) = folo_gpu::context_for(dev) {
+        ctx.sync().expect("GPU sync");
+    }
+}
+
+pub fn measure_ms(dev: Device, warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> f64 {
+    for i in 0..warmup {
+        f(i);
+    }
+    sync(dev);
+    let t0 = Instant::now();
+    for i in 0..iters {
+        f(warmup + i);
+    }
+    sync(dev);
+    t0.elapsed().as_secs_f64() * 1000.0 / (iters.max(1) as f64)
+}
+
+pub fn measure_replays<T>(
+    dev: Device,
+    warmup: usize,
+    iters: usize,
+    state: &mut T,
+    replays: impl Fn(&T) -> u64,
+    mut step: impl FnMut(&mut T, usize),
+) -> (f64, u64) {
+    for i in 0..warmup {
+        step(state, i);
+    }
+    let r0 = replays(state);
+    let ms = measure_ms(dev, 0, iters, |i| step(state, warmup + i));
+    (ms, replays(state) - r0)
+}
+
+pub fn median_ms(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+/// Alternate the first measurement of each pair to balance ordering effects.
+pub fn paired_medians(pairs: usize, mut run: impl FnMut(bool) -> f64) -> (f64, f64) {
+    let mut base = Vec::with_capacity(pairs);
+    let mut cand = Vec::with_capacity(pairs);
+    for i in 0..pairs {
+        if i % 2 == 0 {
+            base.push(run(false));
+            cand.push(run(true));
+        } else {
+            cand.push(run(true));
+            base.push(run(false));
+        }
+    }
+    (median_ms(&mut base), median_ms(&mut cand))
+}
+
+pub fn place_eval<M: Module>(mut m: M, dtype: DType, dev: Device) -> M {
+    if dtype != DType::F32 {
+        m.to_dtype(dtype).expect("to_dtype");
+    }
+    if !dev.is_cpu() {
+        m.to_device(dev).expect("to_device");
+    }
+    m.eval();
+    m
+}
+
+pub fn to_f32_vec(t: &Tensor) -> Vec<f32> {
+    t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
+}
+
+pub fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+    to_f32_vec(a).into_iter().zip(to_f32_vec(b)).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+pub fn arena_classes() -> Vec<String> {
+    env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn discrete_space(n: usize) -> ActionSpace {
+    ActionSpace::Discrete { names: (0..n).map(|i| format!("a{i}")).collect() }
+}
+
+pub fn default_nms() -> NmsConfig {
+    NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() }
+}
+
+pub fn opt_refusal(label: &str, r: Option<String>) -> String {
+    r.map_or_else(String::new, |s| format!(" | {label}={s}"))
+}
+
+pub fn zero_action(cfg: &WorldActionConfig) -> Action {
+    match *cfg {
+        WorldActionConfig::Discrete { .. } => Action::Discrete(0),
+        WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.0; dim]),
+    }
+}
+
+pub fn make_arena_frames(size: u32, count: usize) -> Vec<Image> {
+    let env_cfg = EnvConfig {
+        resolution: [size, size],
+        fps: 15.0,
+        max_steps: (count + 8) as u32,
+        continuous: Some(false),
+    };
+    let mut env = create_env("arena", env_cfg).expect("create arena");
+    let mut frames = Vec::with_capacity(count);
+    frames.push(env.reset(42).frame);
+    for i in 1..count {
+        frames.push(env.step(&Action::Discrete((i % 9) as u32)).frame);
+    }
+    frames
+}
+
+pub fn make_synth_arena(
+    dir: &TestDir,
+    size: u32,
+    episodes: usize,
+    val_fraction: f32,
+    max_steps: u32,
+    seed: u64,
+) -> (Arc<dyn WorldDataset>, Option<Arc<dyn WorldDataset>>) {
+    let cfg = WorldSynthConfig {
+        environment: "arena".into(),
+        episodes,
+        val_fraction,
+        resolution: [size, size],
+        max_steps,
+        seed,
+        include_boxes: true,
+        ..WorldSynthConfig::default()
+    };
+    write_world_synth(&cfg, dir.path()).expect("write_world_synth");
+    let loaded = open_world(dir.path()).expect("open_world");
+    let val = (!loaded.val.is_empty()).then(|| Arc::new(loaded.val) as Arc<dyn WorldDataset>);
+    (Arc::new(loaded.train), val)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_arena_omni(
+    scale: OmniScale,
+    size: usize,
+    context_len: usize,
+    num_actions: usize,
+    memory_channels: usize,
+    iou_head: bool,
+    seed: u64,
+) -> FoloOmniModel {
+    let classes = arena_classes();
+    let cfg = OmniModelConfig::new(
+        scale,
+        [size, size],
+        classes.len(),
+        context_len,
+        WorldActionConfig::Discrete { num_actions },
+    )
+    .with_class_names(classes)
+    .with_memory_channels(memory_channels)
+    .with_reward_done(true)
+    .with_iou_head(iou_head)
+    .with_predictive_fusion(true);
+    FoloOmniModel::new(cfg, &mut Rng::seed(seed)).expect("FoloOmniModel::new")
+}
+
+/// Parse `--cpu` / `--tensor-cores` and return `(Device, dtypes)`.
+pub fn init_bench_device(
+    args: &[String],
+    title: Option<&str>,
+    prefer_single_f16: bool,
+) -> (Device, Vec<(&'static str, DType)>) {
+    let force_cpu = args.iter().any(|a| a == "--cpu");
+    if args.iter().any(|a| a == "--tensor-cores") && !force_cpu {
+        println!("Requested tensor cores (coop_f16): accepted={}", folo_gpu::request_tensor_cores());
+    }
+    if force_cpu {
+        if let Some(t) = title {
+            println!("=== {t} (CPU mode) ===");
+        }
+        return (Device::Cpu, vec![("F32", DType::F32)]);
+    }
+    if let Ok(ctx) = folo_gpu::GpuContext::shared() {
+        let dev = folo_gpu::init().expect("init folo-gpu");
+        let sum = ctx.summary();
+        if let Some(t) = title {
+            println!("=== {t} (GPU mode) ===");
+        }
+        println!(
+            "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
+            sum.name,
+            sum.backend,
+            ctx.caps().shader_f16,
+            ctx.tensor_cores_status(),
+        );
+        let dtypes = if prefer_single_f16 {
+            vec![if ctx.caps().shader_f16 { ("F16", DType::F16) } else { ("F32", DType::F32) }]
+        } else if ctx.caps().shader_f16 {
+            vec![("F32", DType::F32), ("F16", DType::F16)]
+        } else {
+            vec![("F32", DType::F32)]
+        };
+        (dev, dtypes)
+    } else {
+        eprintln!("No GPU adapter available; falling back to CPU (F32).");
+        (Device::Cpu, vec![("F32", DType::F32)])
+    }
+}

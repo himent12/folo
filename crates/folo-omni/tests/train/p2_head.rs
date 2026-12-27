@@ -13,13 +13,13 @@ use folo_core::rng::Rng;
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_world::WorldActionConfig;
 
 use folo_omni::{
     OmniDiagnoseConfig, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainer,
     diagnose_omni_vision_dataset, inspect_omni_checkpoint, transfer_from_world_or_vision,
 };
 
+use super::common::disc_act;
 use super::{
     assert_grad_nonzero, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, new_model, new_vision_tr,
     new_world_tr, save_omni_euler, tensor_bits_map, tiny_arena_model_cfg, vision_cfg,
@@ -90,32 +90,24 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
     let v2_path = dir.path().join("folo_v2_n.folo");
     v2.save(&v2_path).unwrap();
 
-    let nano_p2_cfg =
-        OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, WorldActionConfig::Discrete { num_actions: 4 })
-            .with_p2_head(true);
+    let assert_p2_untouched =
+        |before: &std::collections::BTreeMap<String, Vec<u32>>,
+         after: &std::collections::BTreeMap<String, Vec<u32>>| {
+            for (name, b) in before {
+                if is_p2_only_tensor(name) {
+                    assert_eq!(&after[name], b, "P2 tensor `{name}` must stay untouched");
+                }
+            }
+        };
+    let nano_p2_cfg = OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, disc_act(4)).with_p2_head(true);
     let nano_p2 = new_model(nano_p2_cfg, 4111);
     let nano_before = tensor_bits_map(&nano_p2);
     let v2_rep = transfer_from_world_or_vision(&nano_p2, &v2_path).unwrap();
     assert_eq!(v2_rep.source_task, "detect");
-    assert!(
-        v2_rep.loaded_names.iter().any(|n| n.starts_with("detect_head.box.p3.")),
-        "expected p3 box head transfer from v2 into p2_head=true Nano: {:?}",
-        v2_rep.loaded_names
-    );
-    assert!(
-        v2_rep.loaded_names.iter().any(|n| n.starts_with("detect_head.cls.p5.")),
-        "expected p5 cls head transfer from v2 into p2_head=true Nano"
-    );
-    assert!(
-        !v2_rep.loaded_names.iter().any(|n| is_p2_only_tensor(n)),
-        "v2 transfer must never write into P2-only tensors"
-    );
-    let nano_after = tensor_bits_map(&nano_p2);
-    for (name, before) in &nano_before {
-        if is_p2_only_tensor(name) {
-            assert_eq!(&nano_after[name], before, "P2 tensor `{name}` must stay untouched after v2 transfer");
-        }
-    }
+    assert!(v2_rep.loaded_names.iter().any(|n| n.starts_with("detect_head.box.p3.")));
+    assert!(v2_rep.loaded_names.iter().any(|n| n.starts_with("detect_head.cls.p5.")));
+    assert!(!v2_rep.loaded_names.iter().any(|n| is_p2_only_tensor(n)));
+    assert_p2_untouched(&nano_before, &tensor_bits_map(&nano_p2));
 
     // 1c. `omni(p2_head = true, dfl_margin = 0)` -> `omni(p2_head = true, dfl_margin = 2)`:
     //     MUST skip all 16 `detect_head.box.{p2,p3,p4,p5}.{out,iou_out}.{weight,bias}` tensors
@@ -175,12 +167,7 @@ fn p2_head_transfer_from_omni_and_vision_v2() {
         }),
         "v2 dfl_margin=0 must not overwrite box.*.{{out,iou_out}} on dfl_margin=2 omni"
     );
-    let nano_p2_m2_after = tensor_bits_map(&nano_p2_m2);
-    for (name, before) in &nano_p2_m2_before {
-        if is_p2_only_tensor(name) {
-            assert_eq!(&nano_p2_m2_after[name], before, "P2 tensor `{name}` must stay untouched");
-        }
-    }
+    assert_p2_untouched(&nano_p2_m2_before, &tensor_bits_map(&nano_p2_m2));
 }
 
 #[test]
@@ -210,31 +197,16 @@ fn p2_head_training_grads_joint_vision_only_and_resume() {
     let loss_out = obj.compute_vision_only_step_with_rng(&model, &x, &targets, 0.5, Some(&mut rng)).unwrap();
     assert!(loss_out.total.item::<f32>().unwrap().is_finite());
     let grads = loss_out.total.backward().unwrap();
-    assert_grad_nonzero(&grads, &model.neck.out2_proj.as_ref().unwrap().conv.weight, 1e-7, "neck.out2_proj");
-    assert_grad_nonzero(
-        &grads,
-        &model.neck.out2_res.as_ref().unwrap().conv1.weight,
-        1e-7,
-        "neck.out2_res.conv1",
-    );
-    assert_grad_nonzero(
-        &grads,
-        &model.detect_head.p2_level.as_ref().unwrap().box_branch.out.weight,
-        1e-7,
-        "detect_head.box.p2.out",
-    );
-    assert_grad_nonzero(
-        &grads,
-        &model.detect_head.p2_level.as_ref().unwrap().cls_branch.out.weight,
-        1e-7,
-        "detect_head.cls.p2.out",
-    );
-    assert_grad_nonzero(
-        &grads,
-        &model.detect_head.o2o_p2.as_ref().unwrap().cls.out.weight,
-        1e-7,
-        "detect_head.o2o.p2.cls.out",
-    );
+    let p2l = model.detect_head.p2_level.as_ref().unwrap();
+    for (p, lbl) in [
+        (&model.neck.out2_proj.as_ref().unwrap().conv.weight, "neck.out2_proj"),
+        (&model.neck.out2_res.as_ref().unwrap().conv1.weight, "neck.out2_res.conv1"),
+        (&p2l.box_branch.out.weight, "detect_head.box.p2.out"),
+        (&p2l.cls_branch.out.weight, "detect_head.cls.p2.out"),
+        (&model.detect_head.o2o_p2.as_ref().unwrap().cls.out.weight, "detect_head.o2o.p2.cls.out"),
+    ] {
+        assert_grad_nonzero(&grads, p, 1e-7, lbl);
+    }
 
     // 2. Joint OmniTrainer run + checkpoint save/resume verifying `p2_head = true` roundtrips cleanly.
     let run_joint = TestDir::new("omni-p2-joint-run");

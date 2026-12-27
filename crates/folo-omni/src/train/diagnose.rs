@@ -26,7 +26,7 @@ use super::trainer::step::{validate_dataset_classes, vision_batch_to_neg_one_ten
 use super::trainer::val::{
     U8_TO_ZERO_ONE, append_image_planar_lut, clip_detections_to_image, fit_frame, val_det_chunk_size,
 };
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniObjectiveConfig, frame_boxes_to_image_targets};
 
@@ -66,43 +66,30 @@ impl Default for OmniDiagnoseConfig {
 impl OmniDiagnoseConfig {
     /// Validate configuration parameters against `model`.
     pub fn validate(&self, model: &FoloOmniModel) -> Result<()> {
+        const C: &str = "OmniDiagnoseConfig";
         self.tiny.validate().map_err(OmniError::Invalid)?;
-        ensure_omni!(
-            self.batch_size >= 1,
-            "OmniDiagnoseConfig: batch_size must be >= 1, got {}",
-            self.batch_size
-        );
+        check_ge1(C, "batch_size", self.batch_size)?;
         if let Some(m) = self.max_images {
-            ensure_omni!(m >= 1, "OmniDiagnoseConfig: max_images must be >= 1 when set");
+            check_ge1(C, "max_images", m)?;
         }
         if let Some(a) = self.iou_alpha {
-            ensure_omni!(
-                a.is_finite() && (0.0..=1.0).contains(&a),
-                "OmniDiagnoseConfig: iou_alpha must be in [0, 1], got {a}"
-            );
+            check_prob_f32(C, "iou_alpha", a)?;
         }
-        ensure_omni!(
-            self.nms.conf.is_finite() && (0.0..=1.0).contains(&self.nms.conf),
-            "OmniDiagnoseConfig: nms.conf must be in [0, 1], got {}",
-            self.nms.conf
-        );
-        ensure_omni!(
-            self.nms.iou.is_finite() && (0.0..=1.0).contains(&self.nms.iou),
-            "OmniDiagnoseConfig: nms.iou must be in [0, 1], got {}",
-            self.nms.iou
-        );
-        ensure_omni!(self.nms.max_det >= 1, "OmniDiagnoseConfig: nms.max_det must be >= 1");
-        let assign_cfg = AssignDiagConfig {
+        check_prob_f32(C, "nms.conf", self.nms.conf)?;
+        check_prob_f32(C, "nms.iou", self.nms.iou)?;
+        check_ge1(C, "nms.max_det", self.nms.max_det)?;
+        AssignDiagConfig {
             tal: self.tal,
             reg_max: model.config().reg_max,
             iou_alpha: self.effective_iou_alpha(model),
             conf_thresh: self.tiny.conf_thresh,
             size_edges_px: self.tiny.size_edges_px,
-        };
-        assign_cfg.validate().map_err(OmniError::Invalid)?;
+        }
+        .validate()
+        .map_err(OmniError::Invalid)?;
         ensure_omni!(
             model.device() == self.device,
-            "OmniDiagnoseConfig: device {:?} does not match model device {:?}",
+            "{C}: device {:?} does not match model device {:?}",
             self.device,
             model.device()
         );
@@ -110,16 +97,7 @@ impl OmniDiagnoseConfig {
     }
 
     fn effective_iou_alpha(&self, model: &FoloOmniModel) -> f32 {
-        match self.iou_alpha {
-            Some(a) => a,
-            None => {
-                if model.config().iou_head {
-                    DEFAULT_IOU_FUSION_ALPHA
-                } else {
-                    0.0
-                }
-            }
-        }
+        self.iou_alpha.unwrap_or(if model.config().iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 })
     }
 }
 
@@ -220,32 +198,20 @@ impl DiagState {
         let _ng = no_grad();
         let t0 = Instant::now();
         let head = model.forward_vision_both_heads(model_in)?;
-        let eval_head = if self.active_mode == HeadMode::O2o
-            && let Some((o2o_box, o2o_cls)) = &head.o2o
-        {
-            HeadOutputV2 {
-                box_raw: o2o_box.clone(),
-                cls_raw: o2o_cls.clone(),
-                iou_raw: head.iou_raw.clone(),
-                aux_box_raw: Vec::new(),
-                mode: HeadMode::O2o,
-                o2o: None,
-                anchors: head.anchors.clone(),
-                reg_max: head.reg_max,
-                num_classes: head.num_classes,
-            }
-        } else {
-            HeadOutputV2 {
-                box_raw: head.box_raw.clone(),
-                cls_raw: head.cls_raw.clone(),
-                iou_raw: head.iou_raw.clone(),
-                aux_box_raw: Vec::new(),
-                mode: HeadMode::O2m,
-                o2o: None,
-                anchors: head.anchors.clone(),
-                reg_max: head.reg_max,
-                num_classes: head.num_classes,
-            }
+        let (box_raw, cls_raw, mode) = match (self.active_mode, &head.o2o) {
+            (HeadMode::O2o, Some((b, c))) => (b.clone(), c.clone(), HeadMode::O2o),
+            _ => (head.box_raw.clone(), head.cls_raw.clone(), HeadMode::O2m),
+        };
+        let eval_head = HeadOutputV2 {
+            box_raw,
+            cls_raw,
+            iou_raw: head.iou_raw.clone(),
+            aux_box_raw: Vec::new(),
+            mode,
+            o2o: None,
+            anchors: head.anchors.clone(),
+            reg_max: head.reg_max,
+            num_classes: head.num_classes,
         };
         let dets_batch = eval_head.detections(&self.nms, self.iou_alpha)?;
         self.infer_secs += t0.elapsed().as_secs_f64();

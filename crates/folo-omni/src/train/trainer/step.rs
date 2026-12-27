@@ -241,8 +241,7 @@ impl OmniTrainer {
         o2m_w: f32,
     ) -> Result<PendingMicrobatchLoss> {
         let (prefix_offset, has_rewards, has_dones) = match &self.source {
-            TrainDataSource::World { loader_prefix_offset, has_rewards, has_dones, .. }
-            | TrainDataSource::LatentWorld { loader_prefix_offset, has_rewards, has_dones, .. } => {
+            TrainDataSource::World { loader_prefix_offset, has_rewards, has_dones, .. } => {
                 (prefix_override.unwrap_or(*loader_prefix_offset), *has_rewards, *has_dones)
             }
             TrainDataSource::Vision { .. } => {
@@ -374,20 +373,33 @@ impl OmniTrainer {
                 self.self_forcing_replacements.saturating_add(step_sf_replacements);
         }
 
-        if self.cfg.device.is_cpu() {
-            let vals = tensors.download_values(Device::Cpu)?;
-            let total = tensors.total.clone();
-            let ok = tensors.known_finite && vals.is_finite() && total.requires_grad();
-            drop(tensors);
+        let (total, known_finite, dev) = (tensors.total.clone(), tensors.known_finite, self.cfg.device);
+        let (cpu_vals, gpu_packed) = if dev.is_cpu() {
+            (Some(tensors.download_values(Device::Cpu)?), None)
+        } else {
+            (None, Some(tensors.pack_12(dev)?))
+        };
+        drop(tensors);
+        self.finalize_microbatch(total, known_finite, loss_scale_factor, cpu_vals, gpu_packed)
+    }
+
+    fn finalize_microbatch(
+        &mut self,
+        total: Tensor,
+        known_finite: bool,
+        loss_scale_factor: f32,
+        cpu_vals: Option<OmniLossValues>,
+        gpu_packed: Option<Tensor>,
+    ) -> Result<PendingMicrobatchLoss> {
+        if let Some(vals) = cpu_vals {
+            let ok = known_finite && vals.is_finite() && total.requires_grad();
             if ok {
                 self.backward_and_accumulate(total, loss_scale_factor)?;
             }
             Ok(PendingMicrobatchLoss::Immediate(vals, ok))
         } else {
-            let packed = tensors.pack_12(self.cfg.device)?;
-            let total = tensors.total.clone();
-            let can_backward = tensors.known_finite && total.requires_grad();
-            drop(tensors);
+            let packed = gpu_packed.expect("gpu_packed set for non-CPU microbatch");
+            let can_backward = known_finite && total.requires_grad();
             if can_backward {
                 self.backward_and_accumulate(total, loss_scale_factor)?;
             }
@@ -425,26 +437,19 @@ impl OmniTrainer {
             )?
         };
         drop(model_in);
-        if self.cfg.device.is_cpu() {
-            let vals = OmniLossValues::vision_only(&det_t)?;
-            let ok = det_known_finite && vals.is_finite() && det_t.requires_grad();
-            if ok {
-                self.backward_and_accumulate(det_t, loss_scale_factor)?;
-            }
-            Ok(PendingMicrobatchLoss::Immediate(vals, ok))
+        let dev = self.cfg.device;
+        let (cpu_vals, gpu_packed) = if dev.is_cpu() {
+            (Some(OmniLossValues::vision_only(&det_t)?), None)
         } else {
             let packed = with_autocast(false, || -> Result<Tensor> {
                 let d1 = det_t.detach().reshape([1])?;
-                let z3 = Tensor::zeros_with([3], DType::F32, self.cfg.device)?;
-                let z7 = Tensor::zeros_with([7], DType::F32, self.cfg.device)?;
+                let z3 = Tensor::zeros_with([3], DType::F32, dev)?;
+                let z7 = Tensor::zeros_with([7], DType::F32, dev)?;
                 Ok(Tensor::cat(&[d1.clone(), z3, d1, z7], 0)?)
             })?;
-            let can_backward = det_known_finite && det_t.requires_grad();
-            if can_backward {
-                self.backward_and_accumulate(det_t, loss_scale_factor)?;
-            }
-            Ok(PendingMicrobatchLoss::Deferred { packed, known_finite: can_backward })
-        }
+            (None, Some(packed))
+        };
+        self.finalize_microbatch(det_t, det_known_finite, loss_scale_factor, cpu_vals, gpu_packed)
     }
 
     fn backward_and_accumulate(&mut self, total: Tensor, loss_scale_factor: f32) -> Result<()> {
@@ -671,55 +676,52 @@ pub(crate) fn restore_model_from_cpu_snapshot(
             "into_best_model: CPU snapshot tensor `{name}` does not match model tensor `{}`",
             dst.name
         );
-        let mut src = if src_cpu.dtype() == dst.tensor.dtype() {
-            src_cpu
-        } else {
-            src_cpu.to_dtype(dst.tensor.dtype())?
-        };
-        if src.device() != dst.tensor.device() {
-            src = src.to_device(dst.tensor.device())?;
-        }
+        let src = crate::engine::cast_dtype_device(src_cpu, dst.tensor.dtype(), dst.tensor.device())?;
         dst.tensor.copy_from(&src)?;
     }
     Ok(())
 }
 
-pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
+fn validate_vision_batch(batch: &Batch, label: &str) -> Result<(bool, usize)> {
     let [b, c, h, w] = batch.shape;
-    let expected = b
-        .checked_mul(c)
-        .and_then(|v| v.checked_mul(h))
+    let use_u8 = batch.images.is_empty() && !batch.images_u8.is_empty();
+    ensure_omni!(
+        b > 0 && (!batch.images.is_empty() || !batch.images_u8.is_empty()),
+        "{label} requires non-empty float or u8 images"
+    );
+    let frame_elems = c
+        .checked_mul(h)
         .and_then(|v| v.checked_mul(w))
-        .ok_or_else(|| OmniError::Invalid("OmniTrainer VisionOnly batch shape overflow".into()))?;
-    if !batch.images.is_empty() {
-        ensure_omni!(
-            batch.images.len() == expected,
-            "OmniTrainer VisionOnly batch has {} floats, expected {expected} for shape {:?}",
-            batch.images.len(),
-            batch.shape
-        );
+        .ok_or_else(|| OmniError::Invalid(format!("{label} batch shape overflow")))?;
+    let expected = b
+        .checked_mul(frame_elems)
+        .ok_or_else(|| OmniError::Invalid(format!("{label} batch length overflow")))?;
+    let actual = if use_u8 { batch.images_u8.len() } else { batch.images.len() };
+    ensure_omni!(
+        actual == expected,
+        "{label} batch has {actual} {}, expected {expected} for shape {:?}",
+        if use_u8 { "u8 pixels" } else { "floats" },
+        batch.shape
+    );
+    Ok((use_u8, frame_elems))
+}
+
+pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> Result<Tensor> {
+    let (use_u8, _) = validate_vision_batch(batch, "OmniTrainer VisionOnly")?;
+    if !use_u8 {
         let scaled: Vec<f32> = batch.images.iter().map(|&v| v * 2.0 - 1.0).collect();
         let t = Tensor::from_vec(scaled, batch.shape)?;
         return Ok(if device.is_cpu() { t } else { t.to_device(device)? });
     }
-    if !batch.images_u8.is_empty() {
-        ensure_omni!(
-            batch.images_u8.len() == expected,
-            "OmniTrainer VisionOnly batch has {} u8 pixels, expected {expected} for shape {:?}",
-            batch.images_u8.len(),
-            batch.shape
-        );
-        if device.is_cpu() {
-            let scaled: Vec<f32> = batch.images_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
-            return Ok(Tensor::from_vec(scaled, batch.shape)?);
-        }
-        let _ng = no_grad();
-        return with_autocast(false, || -> Result<Tensor> {
-            let u8_dev = Tensor::from_slice(&batch.images_u8, batch.shape)?.to_device(device)?;
-            Ok(u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?)
-        });
+    if device.is_cpu() {
+        let scaled: Vec<f32> = batch.images_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
+        return Ok(Tensor::from_vec(scaled, batch.shape)?);
     }
-    Err(OmniError::Invalid("OmniTrainer VisionOnly requires non-empty float or u8 images".into()))
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let u8_dev = Tensor::from_slice(&batch.images_u8, batch.shape)?.to_device(device)?;
+        Ok(u8_dev.u8_to_float_scale(2.0 / 255.0, DType::F32)?.sub_scalar(1.0)?)
+    })
 }
 
 /// Slice a host RGB `[B, C, H, W]` (`[0, 1]` float or `0..=255` `u8`) [`Batch`] into chunks of at
@@ -734,33 +736,17 @@ pub(super) fn encode_vision_batch_chunked(
     let _ng = no_grad();
     let max_enc = max_enc.max(1);
     let [b, c, h, w] = batch.shape;
-    let use_u8 = batch.images.is_empty() && !batch.images_u8.is_empty();
-    ensure_omni!(
-        b > 0 && (!batch.images.is_empty() || !batch.images_u8.is_empty()),
-        "OmniTrainer auxiliary vision co-training requires non-empty float or u8 images"
-    );
-    let frame_elems = c
-        .checked_mul(h)
-        .and_then(|v| v.checked_mul(w))
-        .ok_or_else(|| OmniError::Invalid("OmniTrainer auxiliary vision batch shape overflow".into()))?;
-    let expected = b
-        .checked_mul(frame_elems)
-        .ok_or_else(|| OmniError::Invalid("OmniTrainer auxiliary vision batch length overflow".into()))?;
-    let actual = if use_u8 { batch.images_u8.len() } else { batch.images.len() };
-    ensure_omni!(
-        actual == expected,
-        "OmniTrainer auxiliary vision batch has {actual} {}, expected {expected} for shape {:?}",
-        if use_u8 { "u8 pixels" } else { "floats" },
-        batch.shape
-    );
+    let (use_u8, frame_elems) = validate_vision_batch(batch, "OmniTrainer auxiliary vision")?;
     let mut chunks = Vec::with_capacity(b.div_ceil(max_enc));
     let mut start = 0usize;
     while start < b {
         let len = (b - start).min(max_enc);
+        let range = start * frame_elems..(start + len) * frame_elems;
         let sub = if use_u8 {
-            let slice = &batch.images_u8[start * frame_elems..(start + len) * frame_elems];
+            let slice = &batch.images_u8[range];
             if device.is_cpu() {
-                let scaled: Vec<f32> = slice.iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
+                let scaled: Vec<f32> =
+                    slice.iter().map(|&v| crate::engine::helpers::U8_TO_ZERO_ONE_LUT[v as usize]).collect();
                 Tensor::from_vec(scaled, [len, c, h, w])?
             } else {
                 with_autocast(false, || -> Result<Tensor> {
@@ -769,12 +755,8 @@ pub(super) fn encode_vision_batch_chunked(
                 })?
             }
         } else {
-            let slice = &batch.images[start * frame_elems..(start + len) * frame_elems];
-            let mut s = Tensor::from_slice(slice, [len, c, h, w])?;
-            if !device.is_cpu() {
-                s = s.to_device(device)?;
-            }
-            s
+            let t = Tensor::from_slice(&batch.images[range], [len, c, h, w])?;
+            if device.is_cpu() { t } else { t.to_device(device)? }
         };
         chunks.push(vae.encode(&sub)?);
         start += len;

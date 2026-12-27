@@ -473,13 +473,7 @@ mod tests {
     fn prepared_ode_hoist_validation_and_parity_cpu_gpu_f32_amp_f16() {
         let mut rng = Rng::seed(901);
         let model = FoloOmniModel::new(tiny_disc_cfg(3).with_memory_channels(8), &mut rng).unwrap();
-        folo_core::with_no_grad(|| {
-            for (n, p) in model.named_parameters() {
-                if ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj."].iter().any(|k| n.contains(k)) {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.015, &mut rng)).unwrap();
-                }
-            }
-        });
+        crate::test_util::perturb_zero_inits(&model, 0.015, false, &mut rng);
         model.eval();
 
         let (ctx1, act1) = (Tensor::zeros([1, 6, 32, 32]), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());

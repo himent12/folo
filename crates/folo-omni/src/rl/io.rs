@@ -168,11 +168,14 @@ fn parse_meta_from_file(file: &FoloFile) -> Result<OmniActorCriticMeta> {
 fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Result<()> {
     cfg.validate()?;
     let mut expected: Vec<(String, Vec<usize>)> = Vec::new();
+    let push_lin = |out: &mut Vec<(String, Vec<usize>)>, p: &str, out_d: usize, in_d: usize| {
+        out.push((format!("{p}.weight"), vec![out_d, in_d]));
+        out.push((format!("{p}.bias"), vec![out_d]));
+    };
     let push_mlp = |out: &mut Vec<(String, Vec<usize>)>, prefix: &str| {
         let mut in_dim = cfg.feature_dim;
         for i in 0..cfg.num_layers {
-            out.push((format!("{prefix}.layers.{i}.linear.weight"), vec![cfg.hidden_dim, in_dim]));
-            out.push((format!("{prefix}.layers.{i}.linear.bias"), vec![cfg.hidden_dim]));
+            push_lin(out, &format!("{prefix}.layers.{i}.linear"), cfg.hidden_dim, in_dim);
             out.push((format!("{prefix}.layers.{i}.norm.weight"), vec![cfg.hidden_dim]));
             out.push((format!("{prefix}.layers.{i}.norm.bias"), vec![cfg.hidden_dim]));
             in_dim = cfg.hidden_dim;
@@ -182,14 +185,11 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
     push_mlp(&mut expected, "actor");
     match cfg.action {
         WorldActionConfig::Discrete { num_actions } => {
-            expected.push(("actor.out.weight".into(), vec![num_actions, cfg.hidden_dim]));
-            expected.push(("actor.out.bias".into(), vec![num_actions]));
+            push_lin(&mut expected, "actor.out", num_actions, cfg.hidden_dim);
         }
         WorldActionConfig::Continuous { dim } => {
-            expected.push(("actor.mean_out.weight".into(), vec![dim, cfg.hidden_dim]));
-            expected.push(("actor.mean_out.bias".into(), vec![dim]));
-            expected.push(("actor.log_std_out.weight".into(), vec![dim, cfg.hidden_dim]));
-            expected.push(("actor.log_std_out.bias".into(), vec![dim]));
+            push_lin(&mut expected, "actor.mean_out", dim, cfg.hidden_dim);
+            push_lin(&mut expected, "actor.log_std_out", dim, cfg.hidden_dim);
         }
     }
     let (prefixes, out_dim) = if cfg.use_q_critic {
@@ -204,8 +204,7 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
         for k in 0..cfg.num_critics {
             let p = format!("{prefix}.{k}");
             push_mlp(&mut expected, &p);
-            expected.push((format!("{p}.out.weight"), vec![out_dim, cfg.hidden_dim]));
-            expected.push((format!("{p}.out.bias"), vec![out_dim]));
+            push_lin(&mut expected, &format!("{p}.out"), out_dim, cfg.hidden_dim);
         }
     }
 
@@ -215,12 +214,11 @@ fn validate_header_shapes(file: &FoloFile, cfg: &OmniActorCriticConfig) -> Resul
         let info = file.info(&key).ok_or_else(|| {
             OmniError::Invalid(format!("omni-rl .folo file is missing required tensor `{key}`"))
         })?;
-        if info.shape != want_shape {
-            return Err(OmniError::Invalid(format!(
-                "omni-rl tensor `{key}` has shape {:?}, expected {want_shape:?}",
-                info.shape
-            )));
-        }
+        ensure_omni!(
+            info.shape == want_shape,
+            "omni-rl tensor `{key}` has shape {:?}, expected {want_shape:?}",
+            info.shape
+        );
     }
     Ok(())
 }

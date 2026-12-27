@@ -15,7 +15,7 @@ use folo_test_support::TestDir;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvaluator};
 
 use crate::{
-    ImbalancedWorldDs, assert_param_grads_nonzero, clean_obj_cfg, common, corrupt_tensor_nan, joint_cfg,
+    assert_param_grads_nonzero, clean_obj_cfg, common, corrupt_tensor_nan, imbalanced_world_ds, joint_cfg,
     joint_step_opt, make_arena_train_val_ds, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model,
     new_vision_tr, new_world_tr, perturb_zero_inits, run_until_epoch, seq_loader_cfg, tensor_bits_map,
     tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg,
@@ -339,15 +339,16 @@ fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
     })
     .unwrap();
     let lc = joint_step_opt(&obj, &model_cpu, None, &x1, &cx, &act, Some(&boxes), Some(&mem), 554).unwrap();
+    let mv = |t: &Tensor| t.to_device(gpu_dev).unwrap();
     let lg = joint_step_opt(
         &obj,
         &model_gpu,
         None,
-        &x1.to_device(gpu_dev).unwrap(),
-        &cx.to_device(gpu_dev).unwrap(),
-        &act.to_device(gpu_dev).unwrap(),
+        &mv(&x1),
+        &mv(&cx),
+        &mv(&act),
         Some(&boxes),
-        Some(&mem.to_device(gpu_dev).unwrap()),
+        Some(&mv(&mem)),
         554,
     )
     .unwrap();
@@ -387,47 +388,49 @@ fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
     );
 }
 
+fn make_imb_ds(
+    split: Split,
+    eps: usize,
+    frames: usize,
+    classes: &[&str],
+    dones: bool,
+    f: impl Fn(usize, usize) -> Vec<FrameBox> + 'static,
+) -> Arc<dyn WorldDataset> {
+    Arc::new(imbalanced_world_ds(split, eps, frames, classes.iter().map(|&s| s.into()).collect(), dones, f))
+}
+
 #[test]
 fn rare_class_oversample_loader_windows_and_worker_determinism() {
     let bx = |class_id: u32| mk_box(class_id, 0.5, 0.5, 0.25, 0.25);
 
     // Minority boost, worker determinism, non-Train guard, strided gap-frame
     // exclusion, balanced no-op, and max(term, rare) cap.
-    let ds: Arc<dyn WorldDataset> = Arc::new(ImbalancedWorldDs::new(
-        Split::Train,
-        10,
-        8,
-        vec!["vehicle".into(), "cyclist".into(), "pedestrian".into()],
-        false,
-        |ep, fi| {
-            let mut out = vec![bx(0)];
-            if (2..7).contains(&ep) && fi < 6 {
-                out.push(bx(1));
-            }
-            if (ep == 0 || ep == 1) && fi == 4 {
-                out.push(bx(2));
-            }
-            out
-        },
-    ));
+    let ds = make_imb_ds(Split::Train, 10, 8, &["vehicle", "cyclist", "pedestrian"], false, move |ep, fi| {
+        let mut out = vec![bx(0)];
+        if (2..7).contains(&ep) && fi < 6 {
+            out.push(bx(1));
+        }
+        if (ep == 0 || ep == 1) && fi == 4 {
+            out.push(bx(2));
+        }
+        out
+    });
     for bad in [0usize, 17, usize::MAX] {
-        assert!(
-            SequenceLoader::new(
-                ds.clone(),
-                SequenceLoaderConfig {
-                    size: [32, 32],
-                    load_boxes: true,
-                    rare_class_oversample: bad,
-                    ..SequenceLoaderConfig::default()
-                }
-            )
-            .is_err()
-        );
+        let bad_cfg = SequenceLoaderConfig {
+            size: [32, 32],
+            load_boxes: true,
+            rare_class_oversample: bad,
+            ..SequenceLoaderConfig::default()
+        };
+        assert!(SequenceLoader::new(ds.clone(), bad_cfg).is_err());
     }
     let base_cfg = SequenceLoaderConfig {
         terminal_oversample: 1,
         rare_class_oversample: 1,
         ..seq_loader_cfg(4, true, 77)
+    };
+    let loader_wins = |d: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig| {
+        SequenceLoader::new(d, cfg).unwrap().windows_per_epoch()
     };
     let l1 = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
     let l4a = SequenceLoader::new(
@@ -460,28 +463,20 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
     let col = |l: &SequenceLoader| l.epoch(2).map(|r| r.unwrap()).collect::<Vec<_>>();
     assert_eq!(col(&l4a), col(&l4p));
 
+    let cfg8 = SequenceLoaderConfig { rare_class_oversample: 8, ..base_cfg.clone() };
     for split in [Split::Val, Split::Test] {
-        let sds: Arc<dyn WorldDataset> =
-            Arc::new(ImbalancedWorldDs::new(split, 4, 6, vec!["v".into(), "p".into()], false, |e, f| {
-                if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
-            }));
-        assert_eq!(
-            SequenceLoader::new(sds.clone(), base_cfg.clone()).unwrap().windows_per_epoch(),
-            SequenceLoader::new(sds, SequenceLoaderConfig { rare_class_oversample: 8, ..base_cfg.clone() })
-                .unwrap()
-                .windows_per_epoch()
-        );
+        let sds = make_imb_ds(split, 4, 6, &["v", "p"], false, move |e, f| {
+            if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
+        });
+        assert_eq!(loader_wins(sds.clone(), base_cfg.clone()), loader_wins(sds, cfg8.clone()));
     }
-    let str_ds: Arc<dyn WorldDataset> =
-        Arc::new(ImbalancedWorldDs::new(Split::Train, 1, 5, vec!["v".into(), "p".into()], false, |_, fi| {
-            match fi {
-                0 | 2 | 4 => vec![bx(0), bx(1)],
-                1 | 3 => vec![bx(0); 10],
-                _ => vec![],
-            }
-        }));
+    let str_ds = make_imb_ds(Split::Train, 1, 5, &["v", "p"], false, move |_, fi| match fi {
+        0 | 2 | 4 => vec![bx(0), bx(1)],
+        1 | 3 => vec![bx(0); 10],
+        _ => vec![],
+    });
     assert_eq!(
-        SequenceLoader::new(
+        loader_wins(
             str_ds,
             SequenceLoaderConfig {
                 context_len: 1,
@@ -490,36 +485,20 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
                 rare_class_oversample: 4,
                 ..base_cfg.clone()
             }
-        )
-        .unwrap()
-        .windows_per_epoch(),
+        ),
         1
     );
-    let bal_ds: Arc<dyn WorldDataset> = Arc::new(ImbalancedWorldDs::new(
-        Split::Train,
-        4,
-        6,
-        vec!["a".into(), "b".into(), "c".into()],
-        false,
-        |_, _| vec![bx(0), bx(1), bx(2)],
-    ));
+    let bal_ds =
+        make_imb_ds(Split::Train, 4, 6, &["a", "b", "c"], false, move |_, _| vec![bx(0), bx(1), bx(2)]);
+    assert_eq!(loader_wins(bal_ds.clone(), base_cfg.clone()), loader_wins(bal_ds, cfg8));
+    let tr_ds = make_imb_ds(Split::Train, 2, 5, &["v", "p"], true, move |e, f| {
+        if e == 0 && f == 4 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
+    });
     assert_eq!(
-        SequenceLoader::new(bal_ds.clone(), base_cfg.clone()).unwrap().windows_per_epoch(),
-        SequenceLoader::new(bal_ds, SequenceLoaderConfig { rare_class_oversample: 8, ..base_cfg.clone() })
-            .unwrap()
-            .windows_per_epoch()
-    );
-    let tr_ds: Arc<dyn WorldDataset> =
-        Arc::new(ImbalancedWorldDs::new(Split::Train, 2, 5, vec!["v".into(), "p".into()], true, |e, f| {
-            if e == 0 && f == 4 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
-        }));
-    assert_eq!(
-        SequenceLoader::new(
+        loader_wins(
             tr_ds,
             SequenceLoaderConfig { terminal_oversample: 3, rare_class_oversample: 5, ..base_cfg }
-        )
-        .unwrap()
-        .windows_per_epoch(),
+        ),
         12
     );
 }
@@ -528,14 +507,9 @@ fn rare_class_fixture() -> (Arc<dyn WorldDataset>, folo_omni::OmniModelConfig) {
     // The rare box is both a current and a future target. Repeating those
     // two windows four times takes 10 samples to 16, with a partial last batch.
     let bx = |class_id: u32| mk_box(class_id, 0.5, 0.5, 0.25, 0.25);
-    let tds: Arc<dyn WorldDataset> = Arc::new(ImbalancedWorldDs::new(
-        Split::Train,
-        2,
-        6,
-        vec!["veh".into(), "ped".into()],
-        false,
-        |e, f| if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] },
-    ));
+    let tds = make_imb_ds(Split::Train, 2, 6, &["veh", "ped"], false, move |e, f| {
+        if e == 0 && f == 2 { vec![bx(0), bx(1)] } else { vec![bx(0)] }
+    });
     let mcfg = tiny_disc_cfg([32, 32], 2, 2, 4)
         .with_class_names(vec!["veh".into(), "ped".into()])
         .with_reward_done(false);

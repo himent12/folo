@@ -194,31 +194,22 @@ impl ObjectAwareBranchScorer {
                     total += weight * f64::from(reward);
                 }
                 CompiledObjective::Approach { actor_id, target_id, weight } => {
-                    let Some((actor_idx, ax, ay, actor_conf)) =
-                        best_actor_center(detections, actor_id, inv_w, inv_h)
+                    let Some((_, _, _, _, dist, conf)) =
+                        actor_and_nearest(detections, actor_id, target_id, inv_w, inv_h)
                     else {
                         continue;
                     };
-                    let Some((_, _, dist, target_conf)) = nearest_class_center(
-                        detections, target_id, actor_idx, actor_id, ax, ay, inv_w, inv_h,
-                    ) else {
-                        continue;
-                    };
                     let closeness = (1.0 - dist / std::f64::consts::SQRT_2).clamp(0.0, 1.0);
-                    total += scale_opt(weight * closeness, actor_conf * target_conf);
+                    total += scale_opt(weight * closeness, conf);
                 }
                 CompiledObjective::Avoid { actor_id, hazard_id, min_dist_norm, penalty_abs } => {
                     let Some((actor_idx, ax, ay, _)) = best_actor_center(detections, actor_id, inv_w, inv_h)
                     else {
                         continue;
                     };
-                    for (idx, det) in detections.iter().enumerate() {
-                        if det.class != hazard_id || (hazard_id == actor_id && idx == actor_idx) {
-                            continue;
-                        }
-                        let Some((hx, hy)) = normalized_center(det, inv_w, inv_h) else {
-                            continue;
-                        };
+                    for (hx, hy, _) in
+                        matching_centers(detections, hazard_id, Some((actor_id, actor_idx)), inv_w, inv_h)
+                    {
                         let dist = dist_2d(ax, ay, hx, hy);
                         if dist < min_dist_norm {
                             total += -penalty_abs * ((min_dist_norm - dist) / min_dist_norm);
@@ -226,21 +217,16 @@ impl ObjectAwareBranchScorer {
                     }
                 }
                 CompiledObjective::AlignAxis { actor_id, target_id, axis, weight } => {
-                    let Some((actor_idx, ax, ay, actor_conf)) =
-                        best_actor_center(detections, actor_id, inv_w, inv_h)
+                    let Some((ax, ay, tx, ty, _, conf)) =
+                        actor_and_nearest(detections, actor_id, target_id, inv_w, inv_h)
                     else {
-                        continue;
-                    };
-                    let Some((tx, ty, _, target_conf)) = nearest_class_center(
-                        detections, target_id, actor_idx, actor_id, ax, ay, inv_w, inv_h,
-                    ) else {
                         continue;
                     };
                     let delta = match axis {
                         OmniAxis::X => (ax - tx).abs(),
                         OmniAxis::Y => (ay - ty).abs(),
                     };
-                    total += scale_opt(weight * (1.0 - delta).clamp(0.0, 1.0), actor_conf * target_conf);
+                    total += scale_opt(weight * (1.0 - delta).clamp(0.0, 1.0), conf);
                 }
                 CompiledObjective::KeepVisible { class_id, bonus } => {
                     let best_conf = detections
@@ -354,6 +340,23 @@ fn normalized_center(det: &Detection, inv_w: f64, inv_h: f64) -> Option<(f64, f6
     Some((cx, cy))
 }
 
+fn matching_centers(
+    detections: &[Detection],
+    class_id: u32,
+    skip_same_class: Option<(u32, usize)>,
+    inv_w: f64,
+    inv_h: f64,
+) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+    detections.iter().enumerate().filter_map(move |(idx, det)| {
+        if det.class != class_id || skip_same_class.is_some_and(|(aid, aidx)| class_id == aid && idx == aidx)
+        {
+            return None;
+        }
+        let (cx, cy) = normalized_center(det, inv_w, inv_h)?;
+        Some((cx, cy, f64::from(det.score).clamp(0.0, 1.0)))
+    })
+}
+
 fn best_actor_center(
     detections: &[Detection],
     actor_id: u32,
@@ -368,9 +371,8 @@ fn best_actor_center(
         let Some((cx, cy)) = normalized_center(det, inv_w, inv_h) else {
             continue;
         };
-        match best {
-            Some((_, best_score, _, _)) if det.score <= best_score => {}
-            _ => best = Some((idx, det.score, cx, cy)),
+        if best.is_none_or(|(_, best_score, _, _)| det.score > best_score) {
+            best = Some((idx, det.score, cx, cy));
         }
     }
     best.map(|(idx, score, cx, cy)| (idx, cx, cy, f64::from(score).clamp(0.0, 1.0)))
@@ -382,32 +384,21 @@ fn dist_2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Find the nearest detection of `target_id` to `(ax, ay)` by Euclidean distance in normalized
-/// `[0, 1]` frame coordinates (skipping `actor_idx` when `target_id == actor_id`).
-#[allow(clippy::too_many_arguments)]
-fn nearest_class_center(
+/// Find the best actor and nearest target detection in normalized `[0, 1]` coordinates.
+fn actor_and_nearest(
     detections: &[Detection],
-    target_id: u32,
-    actor_idx: usize,
     actor_id: u32,
-    ax: f64,
-    ay: f64,
+    target_id: u32,
     inv_w: f64,
     inv_h: f64,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let (actor_idx, ax, ay, actor_conf) = best_actor_center(detections, actor_id, inv_w, inv_h)?;
     let mut nearest: Option<(f64, f64, f64, f64)> = None;
-    for (idx, det) in detections.iter().enumerate() {
-        if det.class != target_id || (target_id == actor_id && idx == actor_idx) {
-            continue;
-        }
-        let Some((tx, ty)) = normalized_center(det, inv_w, inv_h) else {
-            continue;
-        };
+    for (tx, ty, conf) in matching_centers(detections, target_id, Some((actor_id, actor_idx)), inv_w, inv_h) {
         let dist = dist_2d(ax, ay, tx, ty);
-        match nearest {
-            Some((_, _, best_d, _)) if dist >= best_d => {}
-            _ => nearest = Some((tx, ty, dist, f64::from(det.score).clamp(0.0, 1.0))),
+        if nearest.is_none_or(|(_, _, best_d, _)| dist < best_d) {
+            nearest = Some((tx, ty, dist, conf));
         }
     }
-    nearest
+    nearest.map(|(tx, ty, dist, tconf)| (ax, ay, tx, ty, dist, actor_conf * tconf))
 }

@@ -201,10 +201,9 @@ mod tests {
 
         // Validation guards.
         let mut dummy = Rng::seed(1);
-        assert!(mix_feature_style(&feat, -0.1, 0.3, &mut dummy).is_err());
-        assert!(mix_feature_style(&feat, 1.1, 0.3, &mut dummy).is_err());
-        assert!(mix_feature_style(&feat, 0.5, 0.0, &mut dummy).is_err());
-        assert!(mix_feature_style(&feat, 0.5, 1.2, &mut dummy).is_err());
+        for (p, a) in [(-0.1, 0.3), (1.1, 0.3), (0.5, 0.0), (0.5, 1.2)] {
+            assert!(mix_feature_style(&feat, p, a, &mut dummy).is_err());
+        }
         assert!(mix_feature_style(&Tensor::zeros([2, 4]), 0.5, 0.3, &mut dummy).is_err());
     }
 
@@ -212,51 +211,25 @@ mod tests {
     fn mix_feature_style_finite_diff_grad_flow_and_1x1_safety() {
         let mut rng = Rng::seed(2201);
         let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 3e-2, max_checks: 24, seed: 88 };
-
-        // Standard 4x4 feature map with B=3.
-        let x = Tensor::rand_uniform([3, 4, 4, 4], -0.9, 0.9, &mut rng);
-        let w = Tensor::randn([3, 4, 4, 4], 0.0, 0.3, &mut rng);
-        grad_check_with(
-            |ins| {
-                let y = mix_feature_style(&ins[0], 1.0, 0.5, &mut Rng::seed(555)).map_err(|e| {
-                    folo_core::Error::InvalidArgument { op: "mix_feature_style", msg: e.to_string() }
-                })?;
-                y.mul(&w)?.mean_all()
-            },
-            &[x],
-            &opts,
-        )
-        .unwrap();
-
-        // Partial selection (prob = 0.5) also passes exact finite-diff grad check.
-        let x_part = Tensor::rand_uniform([4, 3, 2, 2], -0.8, 0.8, &mut rng);
-        let w_part = Tensor::randn([4, 3, 2, 2], 0.0, 0.3, &mut rng);
-        grad_check_with(
-            |ins| {
-                let y = mix_feature_style(&ins[0], 0.5, 0.4, &mut Rng::seed(556)).map_err(|e| {
-                    folo_core::Error::InvalidArgument { op: "mix_feature_style", msg: e.to_string() }
-                })?;
-                y.mul(&w_part)?.mean_all()
-            },
-            &[x_part],
-            &opts,
-        )
-        .unwrap();
-
-        // 1x1 spatial map (e.g. n5 at 32x32) has zero variance; gradients must remain finite & exact.
-        let x_1x1 = Tensor::rand_uniform([2, 4, 1, 1], -0.8, 0.8, &mut rng);
-        let w_1x1 = Tensor::randn([2, 4, 1, 1], 0.0, 0.3, &mut rng);
-        grad_check_with(
-            |ins| {
-                let y = mix_feature_style(&ins[0], 1.0, 0.5, &mut Rng::seed(557)).map_err(|e| {
-                    folo_core::Error::InvalidArgument { op: "mix_feature_style", msg: e.to_string() }
-                })?;
-                y.mul(&w_1x1)?.mean_all()
-            },
-            std::slice::from_ref(&x_1x1),
-            &opts,
-        )
-        .unwrap();
+        let mut check_case = |shape: [usize; 4], bound: f32, prob: f32, alpha: f32, seed: u64| {
+            let x = Tensor::rand_uniform(shape, -bound, bound, &mut rng);
+            let w = Tensor::randn(shape, 0.0, 0.3, &mut rng);
+            grad_check_with(
+                |ins| {
+                    let y = mix_feature_style(&ins[0], prob, alpha, &mut Rng::seed(seed)).map_err(|e| {
+                        folo_core::Error::InvalidArgument { op: "mix_feature_style", msg: e.to_string() }
+                    })?;
+                    y.mul(&w)?.mean_all()
+                },
+                std::slice::from_ref(&x),
+                &opts,
+            )
+            .unwrap();
+            x
+        };
+        let _ = check_case([3, 4, 4, 4], 0.9, 1.0, 0.5, 555);
+        let _ = check_case([4, 3, 2, 2], 0.8, 0.5, 0.4, 556);
+        let x_1x1 = check_case([2, 4, 1, 1], 0.8, 1.0, 0.5, 557);
 
         // Autocast-safe F32 output on CPU.
         let y_ac = with_autocast(true, || mix_feature_style(&x_1x1, 1.0, 0.3, &mut Rng::seed(558)).unwrap());

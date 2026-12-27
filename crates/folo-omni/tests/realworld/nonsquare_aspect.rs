@@ -79,9 +79,12 @@ fn nonsquare_model_forward_backward_and_folo_roundtrip() {
         }
 
         let (head, neck, cls_maps) = model.forward_vision(&x).unwrap();
-        assert_eq!(neck.n3.dims(), &[2, spec.neck[0], h / 8, w / 8]);
-        assert_eq!(neck.n4.dims(), &[2, spec.neck[1], h / 16, w / 16]);
-        assert_eq!(neck.n5.dims(), &[2, spec.neck[2], h / 32, w / 32]);
+        let check_pyr3 = |a: &Tensor, b: &Tensor, c: &Tensor| {
+            for (t, ch, s) in [(a, spec.neck[0], 8), (b, spec.neck[1], 16), (c, spec.neck[2], 32)] {
+                assert_eq!(t.dims(), &[2, ch, h / s, w / s]);
+            }
+        };
+        check_pyr3(&neck.n3, &neck.n4, &neck.n5);
         for (lvl, s) in [8, 16, 32].into_iter().enumerate() {
             assert_eq!(cls_maps[lvl].dims(), &[2, 3, h / s, w / s]);
         }
@@ -94,19 +97,24 @@ fn nonsquare_model_forward_backward_and_folo_roundtrip() {
 
         // 2. Dynamics core + SpatialMemoryCell + ObjectPriorInjector + FuturePyramidAdapter.
         let pctx = model.extract_perception_context(&ctx).unwrap();
-        assert_eq!(pctx.n3.dims(), &[2, spec.neck[0], h / 8, w / 8]);
-        assert_eq!(pctx.delta_n3.dims(), &[2, spec.neck[0], h / 8, w / 8]);
+        assert_eq!(
+            (pctx.n3.dims(), pctx.delta_n3.dims()),
+            (&[2, spec.neck[0], h / 8, w / 8][..], &[2, spec.neck[0], h / 8, w / 8][..])
+        );
 
         let dyn_out =
             model.predict_velocity_omni(&x, &ctx, &t, &tau, &act, Some(&mem), Some(&pctx), true).unwrap();
-        assert_eq!(dyn_out.velocity.dims(), &[2, 3, h, w]);
-        assert_eq!(dyn_out.memory_out.as_ref().unwrap().dims(), &[2, 8, h / 8, w / 8]);
-        assert_eq!(dyn_out.reward.as_ref().unwrap().dims(), &[2, 1]);
-        assert_eq!(dyn_out.done_logits.as_ref().unwrap().dims(), &[2, 2]);
+        assert_eq!(
+            (
+                dyn_out.velocity.dims(),
+                dyn_out.memory_out.as_ref().unwrap().dims(),
+                dyn_out.reward.as_ref().unwrap().dims(),
+                dyn_out.done_logits.as_ref().unwrap().dims(),
+            ),
+            (&[2, 3, h, w][..], &[2, 8, h / 8, w / 8][..], &[2, 1][..], &[2, 2][..])
+        );
         let fp = dyn_out.future_pyramid.as_ref().unwrap();
-        assert_eq!(fp.f3.dims(), &[2, spec.neck[0], h / 8, w / 8]);
-        assert_eq!(fp.f4.dims(), &[2, spec.neck[1], h / 16, w / 16]);
-        assert_eq!(fp.f5.dims(), &[2, spec.neck[2], h / 32, w / 32]);
+        check_pyr3(&fp.f3, &fp.f4, &fp.f5);
 
         // 3. Backward pass across all active sub-modules.
         let loss = sq_mean_sum(&[
@@ -150,14 +158,17 @@ fn nonsquare_model_forward_backward_and_folo_roundtrip() {
 
         let _ng = no_grad();
         let x_eval = x.detach();
-        let (h0, _, _) = model.forward_vision(&x_eval).unwrap();
-        let (h1, _, _) = reloaded.forward_vision(&x_eval).unwrap();
-        assert_bits_eq(&h0.box_raw, &h1.box_raw, &format!("roundtrip box {w}x{h}"));
-        assert_bits_eq(&h0.cls_raw, &h1.cls_raw, &format!("roundtrip cls {w}x{h}"));
-        let d0 = model.predict_velocity_omni(&x_eval, &ctx, &t, &tau, &act, Some(&mem), None, true).unwrap();
-        let d1 =
-            reloaded.predict_velocity_omni(&x_eval, &ctx, &t, &tau, &act, Some(&mem), None, true).unwrap();
-        assert_bits_eq(&d0.velocity, &d1.velocity, &format!("roundtrip vel {w}x{h}"));
+        let ((h0, _, _), (h1, _, _)) =
+            (model.forward_vision(&x_eval).unwrap(), reloaded.forward_vision(&x_eval).unwrap());
+        let run_dyn = |m: &folo_omni::FoloOmniModel| {
+            m.predict_velocity_omni(&x_eval, &ctx, &t, &tau, &act, Some(&mem), None, true).unwrap()
+        };
+        let (d0, d1) = (run_dyn(&model), run_dyn(&reloaded));
+        assert_pairs_bits_eq(&[
+            (&h0.box_raw, &h1.box_raw, &format!("roundtrip box {w}x{h}")),
+            (&h0.cls_raw, &h1.cls_raw, &format!("roundtrip cls {w}x{h}")),
+            (&d0.velocity, &d1.velocity, &format!("roundtrip vel {w}x{h}")),
+        ]);
     }
 }
 
@@ -216,31 +227,15 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
             (b_step.frames.as_ref().unwrap().dims(), b_step.raw_latents.dims()),
             (&[3, 3, h, w][..], &[3, 3, h, w][..])
         );
-        assert_eq!(
-            batched
-                .decode_branch_detections(
-                    b_step.future_pyramid.as_ref().unwrap(),
-                    &nms,
-                    DEFAULT_IOU_FUSION_ALPHA
-                )
-                .unwrap()
-                .len(),
-            3
-        );
+        let dec_len = |b: &folo_omni::BatchedOmniRolloutEngine<folo_omni::FoloOmniModel>,
+                       fp: Option<&folo_omni::FuturePyramid>| {
+            b.decode_branch_detections(fp.unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap().len()
+        };
+        assert_eq!(dec_len(&batched, b_step.future_pyramid.as_ref()), 3);
         batched.set_prior_mode(BatchedPriorMode::FuturePyramidReuse);
         let b_lat = batched.step_batch_latents(&actions).unwrap();
         assert!(b_lat.frames.is_none() && b_lat.raw_latents.dims() == [3, 3, h, w]);
-        assert_eq!(
-            batched
-                .decode_branch_detections(
-                    b_lat.future_pyramid.as_ref().unwrap(),
-                    &nms,
-                    DEFAULT_IOU_FUSION_ALPHA
-                )
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(dec_len(&batched, b_lat.future_pyramid.as_ref()), 3);
 
         // 4. TemporalDetectEngine.
         let mut temporal = td_eng(model.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
@@ -324,18 +319,11 @@ fn nonsquare_engines_box_axes_and_reflex_runner() {
             delta_n3: Tensor::zeros([1, spec.neck[0], h3, w3]),
             scene_vec: Tensor::zeros([1, 2 * spec.encoder[5]]),
         };
-        let rf = to_cpu_f32(
-            extract_rl_features_from_ctx_mode(&fake_ctx, None, OmniRlFeatureMode::ObjectRelations)
-                .unwrap()
-                .as_tensor(),
-        );
-        let g = 1.0f32 / 1.1;
+        let ext =
+            |mode| to_cpu_f32(extract_rl_features_from_ctx_mode(&fake_ctx, None, mode).unwrap().as_tensor());
+        let (rf, gf, g) =
+            (ext(OmniRlFeatureMode::ObjectRelations), ext(OmniRlFeatureMode::GeoSpatial), 1.0f32 / 1.1);
         assert!((rf[0] - g).abs() < 1e-3 && (rf[3] + g).abs() < 1e-3);
-        let gf = to_cpu_f32(
-            extract_rl_features_from_ctx_mode(&fake_ctx, None, OmniRlFeatureMode::GeoSpatial)
-                .unwrap()
-                .as_tensor(),
-        );
         assert!(
             gf.iter().all(|v| v.is_finite()) && gf.iter().any(|&v| v > 0.5) && gf.iter().any(|&v| v < -0.5)
         );
@@ -372,13 +360,10 @@ fn nonsquare_latent_omni_256x128_and_128x256_forward_rollout_and_temporal() {
     for (idx, [w, h]) in [[256usize, 128usize], [128usize, 256usize]].into_iter().enumerate() {
         let mut rng = Rng::seed(3200 + idx as u64 * 17);
         let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
-        let cfg = tiny_disc_cfg([w, h], 3, 2, 4)
+        let cfg = nonsquare_model_cfg(w, h, 3, 2, 4)
             .with_class_names(vec!["a".into(), "b".into(), "c".into()])
             .with_latent(4, 4)
-            .with_memory_channels(8)
-            .with_reward_done(true)
-            .with_object_prior(true)
-            .with_predictive_fusion(true);
+            .with_o2o_head(false);
         assert_eq!((cfg.operating_size(), cfg.detection_strides()), ([w / 4, h / 4], [32, 64, 128]));
 
         let latent = LatentOmniModel::new(new_perturbed_model(cfg, 3210 + idx as u64), vae).unwrap();
@@ -460,13 +445,9 @@ fn nonsquare_objective_corner_boxes_and_trainer() {
         assert!(saw_true_knockout, "{w}x{h}: expected box-targeted corruption at true corner");
 
         // 3. OmniObjective::compute_joint_step + pixel-space det grad orientation.
-        let mcfg = tiny_disc_cfg([w, h], arena_cls.len(), 2, 9)
+        let mcfg = nonsquare_model_cfg(w, h, arena_cls.len(), 2, 9)
             .with_class_names(arena_cls.clone())
-            .with_memory_channels(8)
-            .with_reward_done(true)
-            .with_iou_head(true)
-            .with_object_prior(true)
-            .with_predictive_fusion(true);
+            .with_o2o_head(false);
         let model = new_perturbed_model(mcfg, 4200 + idx as u64);
 
         let obj = OmniObjective::new(OmniObjectiveConfig {
@@ -583,22 +564,21 @@ fn gpu_nonsquare_96x64_parity_and_forward_plans() {
         cpu_model.eval();
         let gpu_model = clone_eval_on(&cpu_model, dev, DType::F32);
 
-        let x_c = Tensor::randn([1, 3, h, w], 0.0, 0.5, &mut rng);
-        let ctx_c = Tensor::randn([1, 6, h, w], 0.0, 0.5, &mut rng);
-        let t_c = Tensor::from_slice(&[0.3f32], [1]).unwrap();
-        let tau_c = Tensor::from_slice(&[0.05f32], [1]).unwrap();
-        let act_c = Tensor::from_vec(vec![1u32, 2], [1, 2]).unwrap();
-        let mem_c = Tensor::randn([1, 8, h / 8, w / 8], 0.0, 0.3, &mut rng);
-        let prior_c = make_future_pyramid(1, h, w, 0.4, &mut rng);
+        let (x_c, ctx_c, t_c, tau_c, act_c, mem_c, prior_c) = (
+            Tensor::randn([1, 3, h, w], 0.0, 0.5, &mut rng),
+            Tensor::randn([1, 6, h, w], 0.0, 0.5, &mut rng),
+            Tensor::from_slice(&[0.3f32], [1]).unwrap(),
+            Tensor::from_slice(&[0.05f32], [1]).unwrap(),
+            Tensor::from_vec(vec![1u32, 2], [1, 2]).unwrap(),
+            Tensor::randn([1, 8, h / 8, w / 8], 0.0, 0.3, &mut rng),
+            make_future_pyramid(1, h, w, 0.4, &mut rng),
+        );
 
         let _ng = no_grad();
         let mv = |t: &Tensor| t.to_device(dev).unwrap();
         let (hv_c, _, _) = cpu_model.forward_vision_with_prior(&x_c, &prior_c).unwrap();
         let (hv_g, _, _) =
             gpu_model.forward_vision_with_prior(&mv(&x_c), &fp_to_device(&prior_c, dev, DType::F32)).unwrap();
-        assert_close(&hv_g.box_raw, &hv_c.box_raw, 4e-3, 4e-3, &format!("gpu vision box {w}x{h}"));
-        assert_close(&hv_g.cls_raw, &hv_c.cls_raw, 4e-3, 4e-3, &format!("gpu vision cls {w}x{h}"));
-
         let dyn_c = cpu_model
             .predict_velocity_omni(&x_c, &ctx_c, &t_c, &tau_c, &act_c, Some(&mem_c), None, true)
             .unwrap();
@@ -614,13 +594,19 @@ fn gpu_nonsquare_96x64_parity_and_forward_plans() {
                 true,
             )
             .unwrap();
-        assert_close(&dyn_g.velocity, &dyn_c.velocity, 4e-3, 4e-3, &format!("gpu vel {w}x{h}"));
-        assert_close(
-            &dyn_g.future_pyramid.as_ref().unwrap().f3,
-            &dyn_c.future_pyramid.as_ref().unwrap().f3,
+        assert_pairs_close(
+            &[
+                (&hv_g.box_raw, &hv_c.box_raw, "gpu vision box"),
+                (&hv_g.cls_raw, &hv_c.cls_raw, "gpu vision cls"),
+                (&dyn_g.velocity, &dyn_c.velocity, "gpu vel"),
+                (
+                    &dyn_g.future_pyramid.as_ref().unwrap().f3,
+                    &dyn_c.future_pyramid.as_ref().unwrap().f3,
+                    "gpu f3",
+                ),
+            ],
             4e-3,
             4e-3,
-            &format!("gpu f3 {w}x{h}"),
         );
     }
 

@@ -48,6 +48,14 @@ pub fn tiny_latent_arena_cfg() -> OmniModelConfig {
         .with_reward_done(true)
 }
 
+pub fn disc_act(num_actions: usize) -> WorldActionConfig {
+    WorldActionConfig::Discrete { num_actions }
+}
+
+pub fn cont_act(dim: usize) -> WorldActionConfig {
+    WorldActionConfig::Continuous { dim }
+}
+
 pub fn disc_space(n: usize) -> ActionSpace {
     ActionSpace::Discrete { names: (0..n).map(|i| format!("a{i}")).collect() }
 }

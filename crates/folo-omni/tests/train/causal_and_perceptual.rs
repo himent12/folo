@@ -7,7 +7,7 @@ use folo_nn::{EmaPowerConfig, ModelEma, Module};
 use folo_omni::objective::{scale_grad, scale_perception_ctx_grad};
 use folo_omni::{OmniObjective, OmniObjectiveConfig};
 
-use crate::common::{assert_bits_eq, tiny_disc_cfg};
+use crate::common::{assert_bits_eq, max_abs_diff, tiny_disc_cfg, to_cpu_f32};
 use crate::{
     assert_grad_nonzero, assert_param_grads_nonzero, clean_obj_cfg, find_param, joint_step_opt, mk_box,
     new_model, perturb_zero_inits, tiny_arena_model_cfg, zero_aux_obj_cfg,
@@ -129,8 +129,10 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     let mcfg = tiny_arena_model_cfg(2, 0).with_object_prior(false).with_reward_done(false);
     let student = new_model(mcfg.clone(), 711);
     perturb_zero_inits(&student, 712);
-    let ema =
-        ModelEma::with_power(student.clone_weights().unwrap(), &student, EmaPowerConfig::new(0.0)).unwrap();
+    let mk_ema = |s: &folo_omni::FoloOmniModel| {
+        ModelEma::with_power(s.clone_weights().unwrap(), s, EmaPowerConfig::new(0.0)).unwrap()
+    };
+    let ema = mk_ema(&student);
 
     let mk_p = |det_w: f32, perc_w: f32| {
         OmniObjective::new(OmniObjectiveConfig {
@@ -167,21 +169,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     }
 
     let step_det = |obj: &OmniObjective| {
-        obj.compute_joint_step(
-            &student,
-            Some(ema.module()),
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(715),
-        )
-        .unwrap()
-        .0
+        joint_step_opt(obj, &student, Some(ema.module()), &x1, &ctx, &act, Some(&boxes), None, 715).unwrap()
     };
     let (g0, g1) = (
         step_det(&mk_p(0.25, 0.0)).total.backward().unwrap(),
@@ -193,12 +181,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
         }
     }
     let out_w = find_param(&student, "dynamics.out_conv.weight");
-    assert!(
-        crate::common::max_abs_diff(
-            &crate::common::to_cpu_f32(g0.get(&out_w).unwrap()),
-            &crate::common::to_cpu_f32(g1.get(&out_w).unwrap())
-        ) > 1e-5
-    );
+    assert!(max_abs_diff(&to_cpu_f32(g0.get(&out_w).unwrap()), &to_cpu_f32(g1.get(&out_w).unwrap())) > 1e-5);
 
     for t_opt in [None, Some(&student)] {
         assert_eq!(
@@ -231,8 +214,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     // grad_checkpoint = true with EMA teacher.
     let ckpt_s = new_model(mcfg.with_grad_checkpoint(true), 722);
     perturb_zero_inits(&ckpt_s, 724);
-    let ckpt_ema =
-        ModelEma::with_power(ckpt_s.clone_weights().unwrap(), &ckpt_s, EmaPowerConfig::new(0.0)).unwrap();
+    let ckpt_ema = mk_ema(&ckpt_s);
     let lc = joint_step_opt(&perc_only, &ckpt_s, Some(ckpt_ema.module()), &x1, &ctx, &act, None, None, 726)
         .unwrap();
     assert!(lc.is_finite() && lc.perceptual > 0.0);

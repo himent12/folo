@@ -22,11 +22,7 @@ const PRIORITY_EPS: f32 = 1e-3;
 const PRIORITY_EMA_ALPHA: f32 = 0.5;
 
 fn upload_f32(buf: Vec<f32>, shape: impl Into<Shape>, dtype: DType, dev: Device) -> Result<Tensor> {
-    let mut t = Tensor::from_vec(buf, shape)?;
-    if dtype != DType::F32 {
-        t = t.to_dtype(dtype)?;
-    }
-    move_to(t, dev)
+    crate::engine::cast_dtype_device(Tensor::from_vec(buf, shape)?, dtype, dev)
 }
 
 /// One pre-encoded episode in model operating space (`[-1, 1]` pixels or VAE latents).
@@ -58,11 +54,9 @@ impl OmniRlEpisode {
             "OmniRlEpisode: frame_shape {:?} must be non-zero",
             self.frame_shape
         );
-        let expected_elems = self
-            .num_frames
-            .checked_mul(c)
-            .and_then(|v| v.checked_mul(h))
-            .and_then(|v| v.checked_mul(w))
+        let expected_elems = [self.num_frames, c, h, w]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
             .ok_or_else(|| OmniError::Invalid("OmniRlEpisode: frame buffer size overflow".into()))?;
         ensure_omni!(
             self.frames.len() == expected_elems,
@@ -389,13 +383,8 @@ fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
         .enumerate()
         .map(|(i, &v)| {
             let f = v as f32;
-            if !f.is_finite() {
-                Err(OmniError::Invalid(format!(
-                    "build_cached_episode: scored transition[{i}] ({v}) overflowed f32"
-                )))
-            } else {
-                Ok(f)
-            }
+            ensure_omni!(f.is_finite(), "build_cached_episode: scored transition[{i}] ({v}) overflowed f32");
+            Ok(f)
         })
         .collect()
 }
@@ -622,14 +611,10 @@ pub(crate) fn pack_context_tensors(
     let mut buf = Vec::with_capacity(b * context_len * c_z * hz * wz);
     for &(ep_idx, t) in coords {
         let ep = episodes[ep_idx];
-        if context_len == 1 {
-            buf.extend_from_slice(ep.frame_slice(t));
-        } else {
-            let ep_start = reset_clamped_start(ep, t, context_len);
-            for slot in 0..context_len {
-                let fi = t.saturating_sub((context_len - 1) - slot).max(ep_start);
-                buf.extend_from_slice(ep.frame_slice(fi));
-            }
+        let ep_start = reset_clamped_start(ep, t, context_len);
+        for slot in 0..context_len {
+            let fi = t.saturating_sub((context_len - 1) - slot).max(ep_start);
+            buf.extend_from_slice(ep.frame_slice(fi));
         }
     }
     upload_f32(buf, [b, c_z * context_len, hz, wz], dtype, device)
@@ -706,14 +691,14 @@ fn encode_rgb_chunk(
 
 #[inline]
 fn pack_rgb_01(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
+    let lut = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
     let plane = w * h;
     let (r, rest) = dst.split_at_mut(plane);
     let (g, b) = rest.split_at_mut(plane);
-    let inv = 1.0f32 / 255.0;
     for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = f32::from(px[0]) * inv;
-        g[idx] = f32::from(px[1]) * inv;
-        b[idx] = f32::from(px[2]) * inv;
+        r[idx] = lut[px[0] as usize];
+        g[idx] = lut[px[1] as usize];
+        b[idx] = lut[px[2] as usize];
     }
 }
 
