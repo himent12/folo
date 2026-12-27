@@ -694,6 +694,14 @@ impl Tensor {
         crate::with_no_grad(|| self.to_dtype(DType::F16))
     }
 
+    /// Compare this generation across read-locked views to detect intervening writes.
+    /// Every writer advances it under the exclusive lock, including unversioned writes.
+    /// [`Self::storage_version`] can advance while a writer is still waiting.
+    #[inline]
+    pub fn storage_write_generation(&self) -> u64 {
+        self.0.storage.write_generation()
+    }
+
     /// Run `f` with a backend [`View`] of this tensor (read-locked for the duration).
     pub fn with_view<R>(&self, f: impl FnOnce(View<'_>) -> R) -> R {
         let s = self.0.storage.read();
@@ -790,6 +798,17 @@ impl std::fmt::Debug for Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_generation_includes_unversioned_writes_through_views() -> Result<()> {
+        let t = Tensor::zeros([2]);
+        let view = t.narrow(0, 1, 1)?;
+        let generation = t.storage_write_generation();
+        drop(view.cell().write_unversioned());
+        assert_eq!(t.storage_version(), 0);
+        assert_ne!(t.storage_write_generation(), generation);
+        Ok(())
+    }
 
     #[test]
     fn to_f16_cached_reuses_shadow_across_views_and_invalidates_on_write() -> Result<()> {

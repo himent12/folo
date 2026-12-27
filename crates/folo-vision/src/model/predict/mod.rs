@@ -2,11 +2,14 @@
 //! [`crate::decode`], or as tensor ops on the outputs' device), then NMS on the host.
 //!
 //! Files: `dfl_aux.rs` (per-anchor DFL side/bin precisions and Shannon entropy, host and device),
-//! `multi_label.rs` (CPU multi-label candidate extraction and decode). This file
-//! holds [`HeadOutput`] decode/candidate extraction and [`FoloModel::predict_raw`] / `predict_detections`.
+//! `multi_label.rs` (CPU multi-label candidate extraction and decode), `tests.rs` (CPU candidate
+//! borrowing and anchor-transpose unit tests). This file holds [`HeadOutput`] decode/candidate
+//! extraction and [`FoloModel::predict_raw`] / `predict_detections`.
 
 mod dfl_aux;
 mod multi_label;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use multi_label::MultiLabelRows;
 
@@ -16,11 +19,12 @@ pub(super) use dfl_aux::{
     precision_from_moments,
 };
 
-use folo_core::backend::DETECT_RECORD_WORDS;
+use folo_core::backend::{DETECT_RECORD_WORDS, View};
 use folo_core::{CpuStorage, DType, DetectDecode, Device, Tensor, no_grad};
 use folo_nn::{Error, Module, Result};
 use rayon::prelude::*;
 
+use super::attn_simd::with_stack_or_heap;
 use super::lazy_gpu::{device_anchors_tensor, device_bins, device_decode_consts};
 use super::{FoloModel, HeadMode, HeadOutput, ImageCandidates};
 use crate::boxes::Xyxy;
@@ -60,7 +64,9 @@ pub(super) fn single_label_block(
     best.copy_from_slice(&cl[j0..j1]);
     for row in cl.chunks_exact(a).skip(1) {
         for (m, &v) in best.iter_mut().zip(&row[j0..j1]) {
-            *m = m.max(v);
+            // The first NaN suppresses this anchor, subsequent NaNs never win.
+            // Use the same ordered comparison as the exact score pass.
+            *m = if v > *m { v } else { *m };
         }
     }
     // Precompute a conservative logit lower bound for `0 < conf < 1` so we skip `sigmoid(m)` (`exp`) for almost
@@ -92,7 +98,7 @@ pub(super) fn single_label_block(
         let (mut bc, mut bs) = (0usize, sigmoid(bl));
         for c in 1..nc {
             let v = cl[c * a + j];
-            if v.total_cmp(&(bl - 1e-3)).is_gt() {
+            if v > bl - 1e-3 {
                 let s = sigmoid(v);
                 if s > bs {
                     (bc, bl, bs) = (c, v, s);
@@ -139,11 +145,11 @@ pub struct RawPrediction {
     pub images: Vec<ImagePrediction>,
 }
 
-/// `[B, C, A]` → host `[B, A, C]` (anchor-major, the layout [`crate::decode`] takes). `to_vec` walks the
-/// transposed view in logical order, so this is one copy.
+/// `[B, C, A]` → host `[B, A, C]` (anchor-major, the layout [`crate::decode`] takes).
+/// The tiled snapshot makes one copy without a Rayon join under the tensor read lock.
 fn anchor_major(t: &Tensor) -> Result<Vec<f32>> {
     let t = if t.device() == Device::Cpu { t.clone() } else { t.to_device(Device::Cpu)? };
-    Ok(t.to_dtype(DType::F32)?.transpose(1, 2)?.to_vec::<f32>()?)
+    Ok(folo_core::cpu::snapshot_f32(&t.to_dtype(DType::F32)?.transpose(1, 2)?)?)
 }
 
 /// Validate a finite probability or blend weight in the closed unit interval.
@@ -325,11 +331,12 @@ impl HeadOutput {
             .collect())
     }
 
-    /// Single-label CPU candidate extraction straight from channel-major `F32` outputs (borrowed, not copied),
-    /// matching [`HeadOutput::candidates_on_device`] and [`HeadOutput::decode_images`]. `None` when shapes or
-    /// dtypes require the full path.
+    /// Single-label CPU candidate extraction from `F32` outputs, matching [`HeadOutput::candidates_on_device`]
+    /// and [`HeadOutput::decode_images`]. Borrows channel-major images and gathers only strided class blocks.
+    /// Returns `None` when shapes or dtypes require the full path.
     pub(crate) fn candidates_on_cpu(&self, nms: &NmsConfig) -> Result<Option<Vec<ImageCandidates>>> {
-        let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
+        let (b, _, _) = self.box_raw.dims3()?;
+        let (a, nc, rm) = (self.num_anchors(), self.num_classes, self.reg_max);
         if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] || a == 0 || nc == 0 {
             return Ok(None);
         }
@@ -340,48 +347,50 @@ impl HeadOutput {
         let wants = self.dfl_wants(nms);
         let want_strides = self.wants_strides(nms);
         let cand_conf = nms.candidate_conf_for(self.mode);
-        let block = |cl: &[f32], rg: &[f32], j0: usize, j1: usize| {
-            let mut found = Vec::new();
-            single_label_block(cl, a, j0, j1, cand_conf, &mut found);
-            let mut bins = vec![0f32; rm];
-            let mut out = ImageCandidates::with_capacity(found.len(), wants, want_strides);
-            for (j, class, score) in found {
-                let j = j as usize;
-                let (point, st) = (anchors.points[j], anchors.strides[j]);
-                let (bbox, p, bp, ent) = dfl_box(&mut bins, |i| rg[i * a + j], point, st, wants);
-                let bbox = bbox.remove_dfl_margin(anchors.dfl_margin);
-                out.push_cand(Candidate { anchor: j as u32, class, score, bbox }, p, bp, ent, st);
-            }
-            out
-        };
         let blocks = a.div_ceil(CPU_DECODE_BLOCK);
-        let images = |reg: &[f32], cls: &[f32]| -> Vec<ImageCandidates> {
-            (0..b)
-                .into_par_iter()
-                .map(|i| {
-                    let cl = &cls[i * nc * a..(i + 1) * nc * a];
-                    let rg = &reg[i * 4 * rm * a..(i + 1) * 4 * rm * a];
-                    let parts: Vec<_> = (0..blocks)
-                        .into_par_iter()
-                        .map(|t| block(cl, rg, t * CPU_DECODE_BLOCK, ((t + 1) * CPU_DECODE_BLOCK).min(a)))
-                        .collect();
-                    let mut out = ImageCandidates::empty(wants, want_strides);
-                    for p in parts {
-                        out.extend_from(p);
-                    }
-                    out
-                })
-                .collect()
+        let tasks = b * blocks;
+        let heads = [&self.cls_raw, &self.box_raw];
+        let block = |views: &[View<'_>], k: usize| -> Result<ImageCandidates> {
+            let (i, j0) = (k / blocks, k % blocks * CPU_DECODE_BLOCK);
+            let found = scan_class_view(views[0], i, j0, (j0 + CPU_DECODE_BLOCK).min(a), cand_conf)?;
+            let rg = views[1].storage.as_cpu("candidates_on_cpu")?.as_f32("candidates_on_cpu")?;
+            let s = views[1].layout.strides();
+            let base = views[1].layout.offset() + i * s[0];
+            with_stack_or_heap::<f32, 16, _>(rm, 0., |bins| {
+                let mut out = ImageCandidates::with_capacity(found.len(), wants, want_strides);
+                for (anchor, class, score) in found {
+                    let j = anchor as usize;
+                    let (point, st) = (anchors.points[j], anchors.strides[j]);
+                    let column = base + j * s[2];
+                    let (bbox, p, bp, ent) = dfl_box(bins, |c| rg[column + c * s[1]], point, st, wants);
+                    let bbox = bbox.remove_dfl_margin(anchors.dfl_margin);
+                    out.push_cand(Candidate { anchor, class, score, bbox }, p, bp, ent, st);
+                }
+                Ok(out)
+            })
         };
-        // Views of one storage (e.g. channel slices of one `[B, 4·reg_max + nc, A]` tensor) are not borrowed
-        // twice: a second read lock on a storage while a writer queues for it could deadlock. Copy one instead.
-        let imgs = if self.box_raw.same_storage(&self.cls_raw) {
-            let cls = self.cls_raw.to_vec::<f32>()?;
-            self.box_raw.with_f32_slice(|reg| images(reg, &cls))?
-        } else {
-            self.box_raw.with_f32_slice(|reg| self.cls_raw.with_f32_slice(|cls| images(reg, cls)))??
-        };
-        Ok(Some(imgs))
+        // A Rayon join can run a pending writer on this worker. Borrow both heads only inside
+        // a leaf, deduplicating aliases. A write between leaves invalidates the entire batch.
+        if tasks > 1 {
+            let before = heads.map(Tensor::storage_write_generation);
+            let parts: Vec<_> =
+                (0..tasks).into_par_iter().map(|k| Tensor::try_with_views(&heads, |v| block(v, k))).collect();
+            if before == heads.map(Tensor::storage_write_generation) && parts.iter().all(Option::is_some) {
+                return merge_candidate_blocks(parts.into_iter().flatten(), b, blocks).map(Some);
+            }
+        }
+        // One block or a racing writer: read a single snapshot serially. Wait for a busy
+        // storage without holding the other head's lock, then retry the pair.
+        loop {
+            if let Some(images) = Tensor::try_with_views(&heads, |v| {
+                merge_candidate_blocks((0..tasks).map(|k| block(v, k)), b, blocks)
+            }) {
+                return images.map(Some);
+            }
+            for head in heads {
+                head.with_view(|_| ());
+            }
+        }
     }
 
     /// The anchors as `[3, A]` on `dev`: point x, point y (grid units), stride.
@@ -624,6 +633,55 @@ impl HeadOutput {
         }
         Ok(Tensor::from_vec(out, [images.len(), a, 4 + nc])?)
     }
+}
+
+// One [C, A] image can be contiguous even if the batch is a slice of a joint head.
+// For other layouts gather just this block, without invoking Rayon under the read lock.
+fn scan_class_view(view: View<'_>, i: usize, j0: usize, j1: usize, conf: f32) -> Result<Vec<Found>> {
+    let data = view.storage.as_cpu("candidates_on_cpu")?.as_f32("candidates_on_cpu")?;
+    let s = view.layout.strides();
+    let base = view.layout.offset() + i * s[0];
+    let (nc, a) = (view.layout.dims()[1], view.layout.dims()[2]);
+    let mut found = Vec::new();
+    if s[2] == 1 && (s[1] == a || nc == 1) {
+        single_label_block(&data[base..base + nc * a], a, j0, j1, conf, &mut found);
+    } else {
+        let len = j1 - j0;
+        let mut packed = Vec::with_capacity(nc * len);
+        for c in 0..nc {
+            let row = base + c * s[1];
+            if s[2] == 1 {
+                packed.extend_from_slice(&data[row + j0..row + j1]);
+            } else {
+                packed.extend((j0..j1).map(|j| data[row + j * s[2]]));
+            }
+        }
+        single_label_block(&packed, len, 0, len, conf, &mut found);
+        for (j, ..) in &mut found {
+            *j += j0 as u32;
+        }
+    }
+    Ok(found)
+}
+
+fn merge_candidate_blocks(
+    mut parts: impl Iterator<Item = Result<ImageCandidates>>,
+    batch: usize,
+    blocks: usize,
+) -> Result<Vec<ImageCandidates>> {
+    let mut images = Vec::with_capacity(batch);
+    while let Some(first) = parts.next() {
+        let mut image = first?;
+        for part in parts.by_ref().take(blocks - 1) {
+            if image.cands.is_empty() {
+                image = part?;
+            } else {
+                image.extend_from(part?);
+            }
+        }
+        images.push(image);
+    }
+    Ok(images)
 }
 
 fn read_candidate_records(

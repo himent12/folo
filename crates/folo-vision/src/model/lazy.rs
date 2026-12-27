@@ -130,33 +130,29 @@ impl ImageCandidates {
         finish_candidates(mode, &self.cands, dfl, nms)
     }
 
-    pub(crate) fn merge_levels(
-        boxed: &[Vec<ImageCandidates>],
-        b: usize,
-        wants: DflWants,
-        want_strides: bool,
-        margin: u32,
-    ) -> Vec<ImageCandidates> {
-        (0..b)
-            .map(|i| ImageCandidates {
-                cands: boxed
-                    .iter()
-                    .flat_map(|lv| lv[i].cands.iter())
-                    .map(|c| Candidate { bbox: c.bbox.remove_dfl_margin(margin), ..*c })
-                    .collect(),
-                precisions: wants.side.then(|| {
-                    boxed.iter().flat_map(|lv| lv[i].precisions.iter().flatten().copied()).collect()
-                }),
-                bin_precisions: wants.bin.then(|| {
-                    boxed.iter().flat_map(|lv| lv[i].bin_precisions.iter().flatten().copied()).collect()
-                }),
-                entropies: wants
-                    .ent
-                    .then(|| boxed.iter().flat_map(|lv| lv[i].entropies.iter().flatten().copied()).collect()),
-                strides: want_strides
-                    .then(|| boxed.iter().flat_map(|lv| lv[i].strides.iter().flatten().copied()).collect()),
-            })
-            .collect()
+    /// The levels all carry the same requested fields, including for empty images.
+    /// Keep their anchor order and move each image's first nonempty buffers into the result.
+    pub(crate) fn merge_levels(boxed: Vec<Vec<ImageCandidates>>, margin: u32) -> Vec<ImageCandidates> {
+        let mut levels = boxed.into_iter();
+        let mut out = levels.next().unwrap_or_default();
+        for level in levels {
+            debug_assert_eq!(level.len(), out.len());
+            for (dst, src) in out.iter_mut().zip(level) {
+                if dst.cands.is_empty() {
+                    *dst = src;
+                } else {
+                    dst.extend_from(src);
+                }
+            }
+        }
+        if margin != 0 {
+            for img in &mut out {
+                for c in &mut img.cands {
+                    c.bbox = c.bbox.remove_dfl_margin(margin);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -196,6 +192,23 @@ pub(crate) fn predict_candidates_cpu_levels(
         feats[2].dims()[2] * feats[2].dims()[3],
     ];
     let offsets = [0, hw[0], hw[0] + hw[1]];
+    // Only o2o needs a global top-k. On o2m start the box branch as soon as its
+    // level's scores are ready, without transposing candidate lists between stages.
+    if mode == HeadMode::O2m {
+        let boxed = (0..3)
+            .into_par_iter()
+            .map(|l| {
+                with_no_grad(|| {
+                    let mut found = class_level(l, &feats[l], cand_conf)?;
+                    for img in &mut found {
+                        filter_o2m(img, nms);
+                    }
+                    box_level(l, &feats[l], &found, offsets[l], wants, want_strides)
+                })
+            })
+            .collect::<Result<_>>()?;
+        return Ok(ImageCandidates::merge_levels(boxed, margin));
+    }
     let found: Vec<Vec<Vec<Found>>> = (0..3)
         .into_par_iter()
         .map(|l| with_no_grad(|| class_level(l, &feats[l], cand_conf)))
@@ -215,7 +228,7 @@ pub(crate) fn predict_candidates_cpu_levels(
         .into_par_iter()
         .map(|l| with_no_grad(|| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides)))
         .collect::<Result<_>>()?;
-    Ok(ImageCandidates::merge_levels(&boxed, b, wants, want_strides, margin))
+    Ok(ImageCandidates::merge_levels(boxed, margin))
 }
 
 /// Build sparse `(sites, field)` index tensors for one level's box branch, returning `Ok(None)` when
@@ -313,6 +326,11 @@ fn conv_at(c: &ConvBnAct, x: &Tensor, at: &Tensor) -> Result<Tensor> {
 /// The single-label candidates of one image's level map `cl` (`[nc, a]`), in anchor order, in blocks of
 /// [`CPU_DECODE_BLOCK`] anchors on the rayon pool (the dense path's split, so the same result).
 pub(super) fn level_candidates(cl: &[f32], a: usize, conf: f32) -> Vec<Found> {
+    if a != 0 && a <= CPU_DECODE_BLOCK {
+        let mut found = Vec::new();
+        single_label_block(cl, a, 0, a, conf, &mut found);
+        return found;
+    }
     let blocks = a.div_ceil(CPU_DECODE_BLOCK);
     let parts: Vec<Vec<Found>> = (0..blocks)
         .into_par_iter()
@@ -332,6 +350,10 @@ pub(super) fn level_candidates(cl: &[f32], a: usize, conf: f32) -> Vec<Found> {
     parts.concat()
 }
 
+fn filter_o2m(img: &mut Vec<Found>, nms: &NmsConfig) {
+    img.retain(|f| nms.score_passes(f.2, nms.candidate_conf_for_class(f.1)) && class_allowed(nms, f.1));
+}
+
 /// Of one image's candidates `found[level]` (in anchor order), the ones that need a box, in anchor order: those
 /// [`finish_candidates`] can keep. `o2m`: every candidate of an allowed class (NMS drops the others first).
 /// `o2o`: of the `max_det` best by score, then anchor (§6.6, ties by anchor), those of an allowed class (the
@@ -344,10 +366,9 @@ pub(super) fn needing_boxes(
 ) -> [Vec<Found>; 3] {
     let allowed = |f: &Found| class_allowed(nms, f.1);
     match mode {
-        HeadMode::O2m => found.map(|v| {
-            v.into_iter()
-                .filter(|f| nms.score_passes(f.2, nms.candidate_conf_for_class(f.1)) && allowed(f))
-                .collect()
+        HeadMode::O2m => found.map(|mut v| {
+            filter_o2m(&mut v, nms);
+            v
         }),
         HeadMode::O2o => {
             // MODEL.md §6.6: rank the top `max_det` raw anchors first (every anchor passing `min_conf`), then
@@ -471,6 +492,68 @@ mod tests {
     use crate::model::ModelConfig;
     use folo_core::no_grad;
     use folo_core::rng::Rng;
+
+    #[test]
+    fn single_label_keeps_first_sigmoid_winner_and_nan_rules() {
+        let a = CPU_DECODE_BLOCK + 7;
+        let mut cl = vec![-10.; 3 * a];
+        for (j, logits) in [
+            [f32::NAN, 4., 9.],
+            [0., f32::NAN, 3.],
+            [-0., 0., -0.],
+            [-1., 2., 2.],
+            [20., 30., f32::INFINITY],
+            [f32::NEG_INFINITY, f32::NAN, 0.],
+            [2., 4., 3.],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (c, &v) in logits.iter().enumerate() {
+                cl[c * a + j] = v;
+                cl[c * a + CPU_DECODE_BLOCK + j] = v;
+            }
+        }
+        for conf in [-1., 0., 0.49, 0.5, 0.9, 1.] {
+            let expected: Vec<_> = (0..a)
+                .filter_map(|j| {
+                    let score = |c: usize| crate::decode::sigmoid(cl[c * a + j]);
+                    let best = (1..3).fold(0, |best, c| if score(c) > score(best) { c } else { best });
+                    (score(best) > conf).then(|| (j as u32, best as u32, score(best)))
+                })
+                .collect();
+            assert_eq!(level_candidates(&cl, a, conf), expected);
+        }
+    }
+
+    #[test]
+    fn merging_sparse_levels_keeps_per_image_side_data_in_anchor_order() {
+        let wants = DflWants { side: true, bin: true, ent: true };
+        let empty = || ImageCandidates::empty(wants, true);
+        let bbox = crate::boxes::Xyxy::new(0., 0., 9., 20.);
+        let at = |anchor: u32| {
+            let mut img = empty();
+            let v = anchor as f32;
+            img.push_cand(
+                Candidate { anchor, bbox, class: 0, score: 0.9 },
+                Some([v; 4]),
+                Some([v + 1.; 4]),
+                Some(v + 2.),
+                v + 3.,
+            );
+            img
+        };
+        let levels =
+            vec![vec![empty(), at(1), empty()], vec![at(8), empty(), empty()], vec![at(12), at(13), empty()]];
+        let mut want = vec![at(8), at(1), empty()];
+        want[0].extend_from(at(12));
+        want[1].extend_from(at(13));
+        assert_eq!(ImageCandidates::merge_levels(levels.clone(), 0), want);
+        for c in want.iter_mut().flat_map(|img| &mut img.cands) {
+            c.bbox = bbox.remove_dfl_margin(2);
+        }
+        assert_eq!(ImageCandidates::merge_levels(levels, 2), want);
+    }
 
     /// The box branch at isolated anchors (every corner, every border, even and odd coordinates, neighbours
     /// across a Winograd tile edge) of a rectangular input whose P5 map has odd sides, in two images with

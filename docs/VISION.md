@@ -54,6 +54,10 @@ differentiable, so it works on folo-core tensors.
   decode + NMS; decode runs on the outputs' device, NMS on the CPU), `predict_detections` / `HeadOutput::detections`
   (on a GPU the decode runs in one kernel that keeps only the candidates above `conf`, and only those are
   downloaded), `to_device()`, and `.folo` save / load (`open_on(path, device)`) / transfer through folo-nn.
+- For single-label F32 heads on the CPU, `HeadOutput::detections` borrows the box and class maps together
+  for each block of 1024 anchors. Channel slices of one storage share a read lock, even with gaps between
+  images. Other layouts need at most one block of class logits copied per task. A write between tasks
+  triggers a serial read of the whole batch so every candidate comes from the same snapshot.
 
 ### FOLO v2-Iso (`model/v2/`)
 Clean-sheet, hardware-co-designed detector family (`folo2-n/s/m/l/x`) built on standard CPU/GPU autograd primitives and
@@ -476,7 +480,9 @@ measurements and the calibration procedure.
 - The neck's Concat layers are never written (`C3k2::forward_cat`).
 - The head is evaluated candidate-first (MODEL.md §9.5, `FoloModel::predict_candidates`, `model/lazy.rs`): the three
   class branches run side by side, each level's candidates come straight from its class map (blocks of 1024 anchors
-  in parallel), and the three box branches then run only at the candidates (`conv2d_act_at_tiles` for the 3x3 convs
+  in parallel). In the plain `o2m` head each level can begin its box work independently. The `o2o` head first
+  ranks candidates across levels for global top-k. The box branches run only at the candidates
+  (`conv2d_act_at_tiles` for the 3x3 convs
   and `conv2d_act_at` for 1x1 `out`; `conv0` on the input patches `conv1` reads — their 3x3 receptive fields, or the
   6x6 input patches of their 4x4 tiles when `conv1` may take Winograd F(4x4); with DFL box fusion also the candidates'
   side precisions), so the dense box outputs and the

@@ -58,7 +58,9 @@ rng/, testing.rs                 Rng (xoshiro256++) + Philox-4x32-10 PRNG, grad_
 
 ## CPU kernels
 Contiguous fast paths run with rayon above ~32K elements; strided inputs are walked row by row after merging
-dimensions, or made contiguous once.
+dimensions, or made contiguous once. `cpu::snapshot_f32` copies a CPU F32 view into row-major
+storage without scheduling Rayon work under the read lock. The full detector decoder uses it to
+transpose each batch of logits from channel-major to anchor-major order with the tiled SIMD kernel.
 
 Kernels fan out through `cpu::par_chunks` / `cpu::par_for`, which take the per-task work as a `&dyn Fn`, rather than
 through rayon's iterators with their own closure: rayon's splitting and joining is then compiled once instead of once
@@ -1154,6 +1156,10 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
 In-place updates for optimizers (`sub_assign`, `add_scaled_assign`, `copy_from`, `fill_assign`, `update_f32`, ...)
 refuse to touch a tensor that requires grad unless `no_grad` is active, and bump the storage version: backward
 through a graph that saved the old values fails with `Error::ModifiedInPlace` instead of using stale data.
+
+`Tensor::storage_write_generation()` advances under the exclusive lock, including for unversioned writes.
+CPU readers can compare the generation before and after a set of read-locked tasks to detect writes between
+them. The autograd version can advance while a writer is still waiting for the lock.
 
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,
