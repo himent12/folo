@@ -584,7 +584,9 @@ impl FoloModel {
         let reuse = !traced
             && self.fused
             && !self.is_training()
-            && (self.config.scale == "n" || (self.config.scale == "s" && x.device().is_gpu()));
+            && (self.config.scale == "n"
+                || (self.config.scale == "s" && x.device().is_gpu())
+                || (x.device().is_cpu() && !cfg!(target_arch = "wasm32")));
         let mut upcat = |l, block: &C3k2, low: &Tensor, skip: &Tensor| {
             if reuse {
                 block.forward_upcat(low, skip)

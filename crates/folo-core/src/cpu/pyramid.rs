@@ -2,9 +2,10 @@
 //! A full K block contributes a separately rounded sum. A partial block must
 //! seed the registers before the first product on the finer grid.
 
-use super::gemm::{self, BiasAct, KC, Strided};
-use super::{PooledSlice, alloc_uninit, contiguous_f32, f32s, pool, recycle, snapshot_into};
-use crate::ops::with_views_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::gemm::{self, BiasAct, KC, Operand, Strided};
+use super::{PooledSlice, alloc_uninit, f32s, pool, recycle, snapshot_into};
 use crate::{DType, Result, Tensor, UnaryOp};
 
 // Splitting a parallel GEMM introduces an extra synchronization. Require at
@@ -62,42 +63,143 @@ pub fn try_project_upcat2x(
     if !worth_splitting(out, n, lo, cin, threads) {
         return Ok(None);
     }
-    with_views_of(ts, |[x, y, wt, b]| {
-        let x = contiguous_f32(&x, "project_upcat2x")?;
-        let y = contiguous_f32(&y, "project_upcat2x")?;
-        let wt = contiguous_f32(&wt, "project_upcat2x")?;
-        let b = contiguous_f32(&b, "project_upcat2x")?;
-        let mut prefix = alloc_uninit(out * h * w);
-        let a = Strided::lhs(&wt, 0, cin, 1);
-        let rhs = Strided::rhs(&x, 0, h * w, 1);
-        gemm::gemm_ex(out, h * w, lo, &a, &rhs, &mut prefix, h * w, false, threads, None);
-        let mut dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
-        recycle(prefix);
-        let a = Strided::lhs(&wt, lo, cin, 1);
-        let rhs = Strided::rhs(&y, 0, n, 1);
-        let epi = BiasAct { bias: Some(&b), act };
-        // A complete block is normally rounded separately, then added to the
-        // preceding partial sum. Inside a block the suffix must instead start
-        // with the partial sum in the accumulator, before its first FMA.
-        if lo == KC {
-            gemm::gemm_ex(out, n, hi, &a, &rhs, &mut dst, n, true, threads, Some(epi));
-        } else {
-            gemm::gemm_continue(out, n, hi, &a, &rhs, &mut dst, threads, epi);
-        }
-        Tensor::from_vec(dst, [1, out, fh, fw]).map(Some)
-    })
+    let Some(ProjectionInputs { x, y, wt, b, .. }) = projection_inputs(coarse, fine, None, weight, bias)?
+    else {
+        return Ok(None);
+    };
+    let failed = AtomicBool::new(false);
+    let mut prefix = alloc_uninit(out * h * w);
+    let a = Strided::lhs(&wt, 0, cin, 1);
+    let rhs = x.rhs(0, h * w, &failed);
+    gemm::gemm_ex(out, h * w, lo, &a, &rhs, &mut prefix, h * w, false, threads, None);
+    let mut dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
+    recycle(prefix);
+    let a = Strided::lhs(&wt, lo, cin, 1);
+    let rhs = y.rhs(0, n, &failed);
+    let epi = BiasAct { bias: Some(&b), act };
+    // A complete block is normally rounded separately, then added to the
+    // preceding partial sum. Inside a block the suffix must instead start
+    // with the partial sum in the accumulator, before its first FMA.
+    if lo == KC {
+        gemm::gemm_ex(out, n, hi, &a, &rhs, &mut dst, n, true, threads, Some(epi));
+    } else {
+        gemm::gemm_continue(out, n, hi, &a, &rhs, &mut dst, threads, epi);
+    }
+    if failed.into_inner() {
+        recycle(dst);
+        return Ok(None);
+    }
+    Tensor::from_vec(dst, [1, out, fh, fw]).map(Some)
 }
 
-// The skip and detail views can share storage. Hold one deduplicated set
-// of guards for the whole gather, without waiting on a second storage or
-// entering Rayon under a guard. Even pool allocation can invoke Rayon.
-fn projection_inputs<const N: usize>(ts: [&Tensor; N]) -> Result<Option<[PooledSlice<'static>; N]>> {
-    let mut inputs = ts.map(|t| alloc_uninit(t.numel()));
-    crate::ops::try_with_views_dyn(&ts, |views| {
-        for (view, dst) in views.iter().zip(&mut inputs) {
-            snapshot_into(f32s(view, "project_upcat2x_silu")?, view.layout, dst);
+// Keep contiguous feature maps in place. Each GEMM packing task takes a
+// short, non-blocking read and checks the generation captured with the
+// weights. No guard crosses a Rayon dispatch, even on a view of the skip.
+enum Grid<'a> {
+    Direct(&'a Tensor, u64),
+    Copy(PooledSlice<'static>),
+}
+
+impl Grid<'_> {
+    fn read(&self, f: impl FnOnce(&[f32])) -> Option<()> {
+        match self {
+            Self::Copy(buf) => f(buf),
+            Self::Direct(t, generation) => {
+                let guard = t.cell().try_read()?;
+                if t.cell().write_generation() != *generation {
+                    return None;
+                }
+                let data = guard.as_cpu(OP).ok()?.as_f32(OP).ok()?;
+                f(data.get(t.layout().contiguous_range()?)?);
+            }
         }
-        Ok(inputs.map(PooledSlice::Owned))
+        Some(())
+    }
+
+    fn rhs<'a>(&'a self, start: usize, stride: usize, failed: &'a AtomicBool) -> GridRhs<'a> {
+        GridRhs { grid: self, start, stride, failed }
+    }
+}
+
+struct GridRhs<'a> {
+    grid: &'a Grid<'a>,
+    start: usize,
+    stride: usize,
+    failed: &'a AtomicBool,
+}
+
+impl GridRhs<'_> {
+    fn with_panel(&self, dst: &mut [f32], pack: impl FnOnce(Strided<'_>, &mut [f32])) {
+        let ok = self.grid.read(|xs| pack(Strided::rhs(xs, self.start * self.stride, self.stride, 1), dst));
+        if ok.is_none() {
+            // The GEMM will finish the tile. Do not feed it stale scratch
+            // data, and discard the whole projection when workers join.
+            dst.fill(0.);
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Operand for GridRhs<'_> {
+    fn pack(&self, o0: usize, w: usize, k0: usize, kc: usize, width: usize, dst: &mut [f32]) {
+        self.with_panel(dst, |b, dst| b.pack(o0, w, k0, kc, width, dst));
+    }
+
+    fn pack_panels_strided(
+        &self,
+        o0: usize,
+        w: usize,
+        k0: usize,
+        kc: usize,
+        pstride: usize,
+        dst: &mut [f32],
+    ) {
+        self.with_panel(dst, |b, dst| b.pack_panels_strided(o0, w, k0, kc, pstride, dst));
+    }
+}
+
+const OP: &str = "project_upcat2x";
+
+struct ProjectionInputs<'a> {
+    x: Grid<'a>,
+    y: Grid<'a>,
+    tail: Option<Grid<'a>>,
+    wt: PooledSlice<'static>,
+    b: PooledSlice<'static>,
+}
+
+fn projection_inputs<'a>(
+    coarse: &'a Tensor,
+    fine: &'a Tensor,
+    detail: Option<&'a Tensor>,
+    weight: &'a Tensor,
+    bias: &'a Tensor,
+) -> Result<Option<ProjectionInputs<'a>>> {
+    // Allocate before locking. Even pool allocation can invoke Rayon.
+    let mut scratch = [Some(coarse), Some(fine), detail]
+        .map(|t| t.filter(|x| !x.is_contiguous()).map(|x| alloc_uninit(x.numel())));
+    let mut wt = alloc_uninit(weight.numel());
+    let mut b = alloc_uninit(bias.numel());
+    let ts = [coarse, fine, detail.unwrap_or(fine), weight, bias];
+    crate::ops::try_with_views_dyn(&ts, |views| {
+        let mut grid = |i: usize| -> Result<Grid<'a>> {
+            let data = f32s(&views[i], OP)?;
+            if let Some(mut buf) = scratch[i].take() {
+                snapshot_into(data, views[i].layout, &mut buf);
+                Ok(Grid::Copy(PooledSlice::Owned(buf)))
+            } else {
+                Ok(Grid::Direct(ts[i], ts[i].cell().write_generation()))
+            }
+        };
+        snapshot_into(f32s(&views[3], OP)?, views[3].layout, &mut wt);
+        snapshot_into(f32s(&views[4], OP)?, views[4].layout, &mut b);
+        Ok(ProjectionInputs {
+            x: grid(0)?,
+            y: grid(1)?,
+            tail: detail.map(|_| grid(2)).transpose()?,
+            wt: PooledSlice::Owned(wt),
+            b: PooledSlice::Owned(b),
+        })
     })
     .transpose()
 }
@@ -165,7 +267,7 @@ fn upsample_add2x(prefix: &[f32], dst: &mut [f32], w: usize, par: bool) {
     });
 }
 
-/// Batch-one CPU projection with bias, SiLU and an optional third, full-resolution
+/// CPU projection of one or two images with bias, SiLU and an optional full-resolution
 /// detail input. The logical input order is `[nearest 2× coarse, fine, detail]`.
 /// Returns `None` when the caller should expand and project as usual.
 pub fn try_project_upcat2x_silu(
@@ -175,7 +277,19 @@ pub fn try_project_upcat2x_silu(
     weight: &Tensor,
     bias: &Tensor,
 ) -> Result<Option<Tensor>> {
-    if detail.is_none() && coarse.dims().get(1) != Some(&384) {
+    let ([batch, lo, h, w], [f_batch, hi, fh, fw], [out, cin, 1, 1]) =
+        (coarse.dims(), fine.dims(), weight.dims())
+    else {
+        return Ok(None);
+    };
+    if batch != f_batch || !(1..=2).contains(batch) {
+        return Ok(None);
+    }
+    let batch = *batch;
+    let (lo, hi, h, w, fh, fw, out, cin) = (*lo, *hi, *h, *w, *fh, *fw, *out, *cin);
+    // Retain the short two-input kernel, including its browser coverage.
+    if batch == 1 && detail.is_none() && (cfg!(target_arch = "wasm32") || cin <= KC || (lo == KC && hi < KC))
+    {
         return try_project_upcat2x(coarse, fine, weight, bias, Some(UnaryOp::Silu));
     }
     if cfg!(target_arch = "wasm32")
@@ -187,71 +301,114 @@ pub fn try_project_upcat2x_silu(
     {
         return Ok(None);
     }
-    let [1, lo, h, w] = coarse.dims() else { return Ok(None) };
-    let (lo, h, w) = (*lo, *h, *w);
     let Some(area) = h.checked_mul(w) else { return Ok(None) };
-    if !(64..=6400).contains(&area) || !(4 * area).is_multiple_of(gemm::NR) {
-        return Ok(None);
-    }
-    let (out, cin) = match (lo, detail) {
-        (384, None) if KC == 256 => (256, 640),
-        (256, Some(t)) if KC == 256 && t.dims() == [1, 64, 2 * h, 2 * w] => (128, 576),
-        _ => return Ok(None),
-    };
-    let n = area * 4;
-    let threads = rayon::current_num_threads();
-    if fine.dims() != [1, KC, 2 * h, 2 * w]
-        || weight.dims() != [out, cin, 1, 1]
+    if !(64..=6400).contains(&area)
+        || fh != 2 * h
+        || fw != 2 * w
+        || !(4 * area).is_multiple_of(gemm::NR)
+        || out == 0
+        || out > lo
+        || hi == 0
+        || lo > cin
+        || hi > cin - lo
+        || cin >= gemm::MIN_SPLIT_K
         || bias.dims() != [out]
-        || !worth_splitting(out, n, lo, cin, threads)
     {
         return Ok(None);
     }
-    let (x, y, wt, b, tail) = if let Some(t) = detail {
-        let Some([x, y, wt, b, z]) = projection_inputs([coarse, fine, weight, bias, t])? else {
-            return Ok(None);
-        };
-        (x, y, wt, b, Some(z))
-    } else {
-        let Some([x, y, wt, b]) = projection_inputs([coarse, fine, weight, bias])? else {
-            return Ok(None);
-        };
-        (x, y, wt, b, None)
+    let extra = cin - lo - hi;
+    // A separate detail projection must start on a K block boundary.
+    match detail {
+        Some(t) if extra > 0 && (lo + hi).is_multiple_of(KC) && t.dims() == [batch, extra, fh, fw] => {}
+        None if extra == 0 => {}
+        _ => return Ok(None),
+    }
+    let n = area * 4;
+    // Parallelize by image first, sharing the weight snapshot. Bound the
+    // worker budget of each nested GEMM as in a batched pointwise convolution.
+    let workers = rayon::current_num_threads();
+    let threads = workers.div_ceil(batch);
+    let full = lo / KC * KC;
+    let partial = lo - full;
+    let shared = if partial == 0 { 0 } else { (KC - partial).min(hi) };
+    if full != 0 && shared == hi && extra == 0 || !worth_splitting(out, n, lo, cin, threads) {
+        return Ok(None);
+    }
+    // Packing and expanding compete with the saved products on small grids.
+    // A full-width output can cost more to snapshot than its coarse feature
+    // map. An unfinished dot also needs a separate pass on the fine grid.
+    if (out == lo && area < out) || (batch == 1 && threads > 4 && full == 0) {
+        return Ok(None);
+    }
+    let Some(ProjectionInputs { x, y, wt, b, tail }) = projection_inputs(coarse, fine, detail, weight, bias)?
+    else {
+        return Ok(None);
     };
+    let failed = AtomicBool::new(false);
     let lhs = |k| Strided::lhs(&wt, k, cin, 1);
     let project = |k, count| {
         let a = lhs(k);
-        let rhs = Strided::rhs(&x, k * area, area, 1);
-        let mut v = alloc_uninit(out * area);
-        gemm::gemm_ex(out, area, count, &a, &rhs, &mut v, area, false, threads, None);
+        let mut v = alloc_uninit(batch * out * area);
+        super::run_par_chunks(&mut v, out * area, workers > 1, |i, dst| {
+            let rhs = x.rhs(i * lo + k, area, &failed);
+            gemm::gemm_ex(out, area, count, &a, &rhs, dst, area, false, threads, None);
+        });
         v
     };
-    let prefix = project(0, KC);
-    let fine_grid = Strided::rhs(&y, 0, n, 1);
     let epi = BiasAct { bias: Some(&b), act: Some(UnaryOp::Silu) };
-    let mut dst;
-    if let Some(t) = tail {
-        // P3 has three separately rounded blocks of 256, 256 and 64 channels.
-        dst = pool::upsample_nearest2d(&prefix, (out, h, w), [2, 2]);
-        recycle(prefix);
-        gemm::gemm_ex(out, n, KC, &lhs(KC), &fine_grid, &mut dst, n, true, threads, None);
-        let rhs = Strided::rhs(&t, 0, n, 1);
-        gemm::gemm_ex(out, n, 64, &lhs(2 * KC), &rhs, &mut dst, n, true, threads, Some(epi));
+    let expand = |values: Vec<f32>| {
+        let result = pool::upsample_nearest2d(&values, (batch * out, h, w), [2, 2]);
+        recycle(values);
+        result
+    };
+    // Each complete K block is rounded before adding it to the running sum.
+    // When one block straddles the resize, seed its accumulators with the
+    // last coarse products, then add the earlier blocks only after that dot.
+    let mut dst = if partial == 0 {
+        expand(project(0, full))
     } else {
-        // P4's middle block straddles the resize. Carry its first half
-        // into the fine-grid products before adding the first block.
-        let half = KC / 2;
-        let seed = project(KC, half);
-        dst = pool::upsample_nearest2d(&seed, (out, h, w), [2, 2]);
-        recycle(seed);
-        let plain = BiasAct { bias: None, act: None };
-        gemm::gemm_continue(out, n, half, &lhs(lo), &fine_grid, &mut dst, threads, plain);
-        upsample_add2x(&prefix, &mut dst, w, threads > 1);
-        recycle(prefix);
-        let last = Strided::rhs(&y, half * n, n, 1);
-        gemm::gemm_ex(out, n, half, &lhs(2 * KC), &last, &mut dst, n, true, threads, Some(epi));
+        let mut dst = expand(project(full, partial));
+        let finish = if shared == hi && extra == 0 { epi } else { BiasAct { bias: None, act: None } };
+        super::run_par_chunks(&mut dst, out * n, workers > 1, |i, dst| {
+            let fine_grid = y.rhs(i * hi, n, &failed);
+            gemm::gemm_continue(out, n, shared, &lhs(lo), &fine_grid, dst, threads, finish);
+        });
+        if full != 0 {
+            let prefix = project(0, full);
+            upsample_add2x(&prefix, &mut dst, w, workers > 1);
+            recycle(prefix);
+        }
+        dst
+    };
+    if hi > shared || tail.is_some() {
+        super::run_par_chunks(&mut dst, out * n, workers > 1, |i, dst| {
+            if hi > shared {
+                let fine_grid = y.rhs(i * hi + shared, n, &failed);
+                let last = tail.is_none().then_some(epi);
+                gemm::gemm_ex(
+                    out,
+                    n,
+                    hi - shared,
+                    &lhs(lo + shared),
+                    &fine_grid,
+                    dst,
+                    n,
+                    true,
+                    threads,
+                    last,
+                );
+            }
+            if let Some(t) = &tail {
+                let rhs = t.rhs(i * extra, n, &failed);
+                gemm::gemm_ex(out, n, extra, &lhs(lo + hi), &rhs, dst, n, true, threads, Some(epi));
+            }
+        });
     }
-    Tensor::from_vec(dst, [1, out, 2 * h, 2 * w]).map(Some)
+    if failed.into_inner() {
+        recycle(dst);
+        return Ok(None);
+    }
+    Tensor::from_vec(dst, [batch, out, 2 * h, 2 * w]).map(Some)
 }
 
 #[cfg(test)]
@@ -266,28 +423,94 @@ mod tests {
     fn projection_views_share_one_read_and_decline_a_busy_storage() -> Result<()> {
         let x = Tensor::from_vec(vec![1., 2., 3., 4., 5., 6.], [3, 2])?;
         let (a, b, bias) = (x.narrow(1, 0, 1)?, x.narrow(1, 1, 1)?, Tensor::zeros([3]));
-        let read = || projection_inputs([&a, &bias, &b]);
-        let [left, _, right] = read()?.unwrap();
+        let read = || projection_inputs(&a, &b, Some(&x), &bias, &bias);
+        let maps = read()?.unwrap();
         {
             let _writer = bias.cell().write();
             assert!(read()?.is_none());
         }
         x.fill_assign(0.)?;
-        assert_eq!((&*left, &*right), (&[1., 3., 5.][..], &[2., 4., 6.][..]));
+        maps.x.read(|v| assert_eq!(v, [1., 3., 5.])).unwrap();
+        maps.y.read(|v| assert_eq!(v, [2., 4., 6.])).unwrap();
+        assert!(maps.tail.unwrap().read(|_| panic!("stale activation")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn packing_declines_busy_and_unversioned_writes() -> Result<()> {
+        let t = Tensor::from_vec((0..48).map(|x| x as f32).collect(), [3, 16])?;
+        let view = t.narrow(0, 1, 2)?;
+        let maps = projection_inputs(&view, &t, None, &view, &view)?.unwrap();
+        let failed = AtomicBool::new(false);
+        let rhs = maps.x.rhs(1, 16, &failed);
+        let mut panel = [0.; 16];
+        rhs.pack_panels(0, 16, 0, 1, &mut panel);
+        assert_eq!(panel, std::array::from_fn(|i| (32 + i) as f32));
+        assert!(!failed.load(Ordering::Relaxed));
+        let version = t.storage_version();
+        {
+            let _writer = t.cell().write_unversioned();
+            rhs.pack(0, 16, 0, 1, 16, &mut panel);
+            assert!(failed.swap(false, Ordering::Relaxed));
+            assert_eq!(panel, [0.; 16]);
+        }
+        assert_eq!(version, t.storage_version());
+        rhs.pack_panels(0, 16, 0, 1, &mut panel);
+        assert!(failed.into_inner());
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn three_k_blocks_preserve_the_two_internal_boundaries() -> Result<()> {
+        check_projections(&[(384, 256, 0, 256), (256, 256, 64, 128)])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wide_projections_preserve_each_rounded_block() -> Result<()> {
+        check_projections(&[(512, 256, 0, 256), (384, 384, 96, 192), (800, 640, 0, 640)])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn partial_first_block_continues_through_the_skip() -> Result<()> {
+        check_projections(&[(192, 128, 0, 128), (128, 128, 32, 64)])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn two_images_keep_separate_prefixes_and_skip_planes() -> Result<()> {
+        check_projections_for(
+            2,
+            &[(128, 128, 0, 64), (256, 128, 0, 128), (384, 256, 0, 256), (256, 256, 64, 128)],
+        )?;
+        let _guard = no_grad();
+        let low = Tensor::zeros([2, 128, 8, 8]);
+        let skip = Tensor::zeros([1, 128, 16, 16]);
+        let bias = Tensor::zeros([64]);
+        let wt = Tensor::zeros([64, 256, 1, 1]);
+        assert!(try_project_upcat2x_silu(&low, &skip, None, &wt, &bias)?.is_none());
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_projections(shapes: &[(usize, usize, usize, usize)]) -> Result<()> {
+        check_projections_for(1, shapes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_projections_for(batch: usize, shapes: &[(usize, usize, usize, usize)]) -> Result<()> {
         let mut rng = Rng::seed(7113);
-        for (lo, extra, out) in [(384, 0, 256), (256, 64, 128)] {
-            let low = Tensor::randn([1, lo, 12, 8], 0., 0.35, &mut rng).transpose(2, 3)?;
-            let fine = Tensor::randn([1, 256 + extra, 16, 24], 0., 0.45, &mut rng);
-            let skip = fine.narrow(1, 0, 256)?;
-            let detail = (extra > 0).then(|| fine.narrow(1, 256, extra)).transpose()?;
+        for &(lo, hi, extra, out) in shapes {
+            // Enough saved products for the four-worker path, even for Nano P3.
+            let w = if out < 128 { 24 } else { 12 };
+            let low = Tensor::randn([batch, lo, w, 8], 0., 0.35, &mut rng).transpose(2, 3)?;
+            let fine = Tensor::randn([batch, hi + extra, 16, 2 * w], 0., 0.45, &mut rng);
+            let skip = fine.narrow(1, 0, hi)?;
+            let detail = (extra > 0).then(|| fine.narrow(1, hi, extra)).transpose()?;
             let (wt, b) = (
-                Tensor::randn([out, lo + 256 + extra, 1, 1], 0., 0.15, &mut rng),
+                Tensor::randn([out, lo + hi + extra, 1, 1], 0., 0.15, &mut rng),
                 Tensor::randn([out], 0., 0.35, &mut rng),
             );
             let op = || try_project_upcat2x_silu(&low, &skip, detail.as_ref(), &wt, &b);
@@ -304,8 +527,12 @@ mod tests {
             )?);
             for threads in [1, 4] {
                 let actual = with_threads_no_grad(threads, || op().unwrap().unwrap());
-                assert_eq!(actual.dims(), &[1, out, 16, 24]);
-                assert_bits_eq(&to_f32(&actual), &expected, "three_k_blocks");
+                assert_eq!(actual.dims(), &[batch, out, 16, 2 * w]);
+                assert_bits_eq(
+                    &to_f32(&actual),
+                    &expected,
+                    &format!("batch={batch} {lo}+{hi}+{extra}->{out} threads={threads}"),
+                );
             }
             assert!(try_project_upcat2x_silu(&low, &skip, Some(&skip), &wt, &b)?.is_none());
             assert!(
@@ -314,6 +541,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decline_unsupported_reduction_boundaries_and_busy_storage() {
+        with_threads_no_grad(1, || {
+            let low = Tensor::zeros([1, 384, 8, 8]);
+            let bias = Tensor::zeros([32]);
+            let skip = |hi| Tensor::zeros([1, hi, 16, 16]);
+            let try_join = |hi, extra| {
+                let weight = Tensor::zeros([32, 384 + hi + extra, 1, 1]);
+                let detail = (extra > 0).then(|| skip(extra));
+                try_project_upcat2x_silu(&low, &skip(hi), detail.as_ref(), &weight, &bias).unwrap()
+            };
+            assert!(try_join(64, 0).is_none()); // Skip ends inside the shared block.
+            assert!(try_join(256, 64).is_none()); // Detail would share a skip block.
+            assert!(try_join(gemm::MIN_SPLIT_K - 384, 0).is_none());
+            assert!(try_join(256, 0).is_some());
+            let narrow = low.narrow(1, 0, KC).unwrap();
+            let weight = Tensor::zeros([32, KC + 128, 1, 1]);
+            let fine = skip(128);
+            let short = || try_project_upcat2x_silu(&narrow, &fine, None, &weight, &bias).unwrap();
+            assert!(short().is_some());
+            let _writer = bias.cell().write();
+            assert!(try_join(256, 0).is_none());
+            assert!(short().is_none());
+        });
     }
 
     #[test]

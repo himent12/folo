@@ -291,7 +291,7 @@ pub(crate) fn gemm_continue(
     n: usize,
     k: usize,
     a: &super::Strided<'_>,
-    b: &super::Strided<'_>,
+    b: &dyn Operand,
     c: &mut [f32],
     threads: usize,
     epi: BiasAct<'_>,

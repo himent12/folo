@@ -91,9 +91,25 @@ fn nano_downsampling_uses_the_same_kernel_when_traced() {
 
 #[test]
 fn fused_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
+    check_pyramid("n", 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fused_small_pyramid_matches_explicit_resize_concat_bit_for_bit() {
+    check_pyramid("s", 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn batched_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
+    check_pyramid("n", 2);
+}
+
+fn check_pyramid(scale: &str, batch: usize) {
     // Warm up BatchNorm so the folded convolutions include nonzero biases.
-    let m = fused_v1("n", 3, HeadMode::O2m, 2316, true);
-    let x = rand_img_tensor(1, 256, 320, 2317);
+    let m = fused_v1(scale, 3, HeadMode::O2m, 2316, true);
+    let x = rand_img_tensor(batch, 256, 320, 2317);
     // Both projections clear the dispatch threshold in a four-worker pool.
     let y = run_cpu_pool(4, || m.forward(&x)).unwrap();
     let _guard = no_grad();

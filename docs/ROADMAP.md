@@ -43,6 +43,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] [Paired and four-view GPU prediction](VISION.md#one-gpu-upload-for-two-or-four-views) shares the original image across scales and samples mirrored columns during letterboxing.
 - [x] inference round 2: pack-free CPU conv, GPU letterbox and candidate decode (#55)
 - [x] [FOLO-n CPU feature pyramid](CORE.md#concatenated-inputs-and-fused-convs) reuses coarse channel products in both top-down projections, saving 78.6 million multiply-accumulates per 640×640 image.
+- [x] [Wider v1 and v2 CPU projections](CORE.md#reusing-projections-across-detector-widths) reuse whole and partial reduction blocks on the coarse grid while preserving the fine-grid result bit for bit.
 - [x] [FOLO-n stride-two CPU convolutions](CORE.md#stride-two-inference-on-folo-n) share spatial products in three backbone layers, saving up to 180.2 million multiply-accumulates before transforms and numerical fallbacks at 640×640.
 - [x] [Small 1×1 GPU projections](GPU.md#smaller-workgroups-for-single-image-projections) in FOLO-n use more workgroups on NVIDIA Vulkan for batch-one inference.
 - [x] [Smaller 3×3 convolution tiles](GPU.md#fewer-rows-per-spatial-tile) keep the original reduction order on small NVIDIA Vulkan inference grids.
