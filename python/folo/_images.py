@@ -85,24 +85,19 @@ def _validate_dims(width: Any, height: Any, channels: Any, stride_bytes: Any) ->
     return (width, height, channels, stride_bytes)
 
 
-def _check_buffer_len(actual_len: int, width: int, height: int, channels: int, stride_bytes: int) -> Tuple[int, int]:
+def _check_buffer_len(
+    actual_len: int, width: int, height: int, channels: int, stride_bytes: int, *, bgr: bool = False
+) -> Tuple[int, int]:
     row_bytes = width * channels
     stride = stride_bytes or row_bytes
     required = (height - 1) * stride + row_bytes
     if stride_bytes == 0 and actual_len != height * row_bytes:
         raise _invalid_image(f"tight image buffer length mismatch: expected {height * row_bytes} bytes, got {actual_len}")
     if actual_len < required:
+        if not bgr:
+            raise _invalid_image(f"strided image buffer too short: expected >= {required} bytes, got {actual_len}")
         raise _invalid_image(f"image buffer length ({actual_len}) is smaller than required ({required} bytes)")
     return row_bytes, stride
-
-
-def _copy_bgr_region(dst: bytearray, dst_off: int, src: memoryview, channels: int) -> None:
-    end = dst_off + len(src)
-    dst[dst_off:end:channels] = src[2::channels]
-    dst[dst_off + 1 : end : channels] = src[1::channels]
-    dst[dst_off + 2 : end : channels] = src[0::channels]
-    if channels == 4:
-        dst[dst_off + 3 : end : 4] = src[3::4]
 
 
 def _swap_bgr_bytes(
@@ -114,13 +109,16 @@ def _swap_bgr_bytes(
 ) -> bytes:
     """Swaps channel 0 and channel 2 (BGR/BGRA -> RGB/RGBA) into a tightly packed ``bytes`` buffer."""
     mv = memoryview(raw).cast("B")
-    row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes)
-    out = bytearray(height * row_bytes)
+    row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes, bgr=True)
     if stride == row_bytes:
-        _copy_bgr_region(out, 0, mv[: height * row_bytes], channels)
+        out = bytearray(mv[:height * row_bytes])
     else:
+        out = bytearray(height * row_bytes)
         for y in range(height):
-            _copy_bgr_region(out, y * row_bytes, mv[y * stride : y * stride + row_bytes], channels)
+            start = y * row_bytes
+            out[start:start + row_bytes] = mv[y * stride:y * stride + row_bytes]
+    # Once packed, swap red and blue across the whole image. Green and alpha stay in place.
+    out[::channels], out[2::channels] = out[2::channels], out[::channels]
     return bytes(out)
 
 
@@ -153,11 +151,12 @@ def _buffer_to_memory_source(
     if bgr:
         buf = _swap_bgr_bytes(buf, width, height, channels, stride_bytes)
         stride_bytes = 0
-    elif isinstance(buf, memoryview):
-        buf = buf.cast("B")
+    else:
+        if isinstance(buf, memoryview):
+            buf = buf.cast("B")
+        _check_buffer_len(len(buf), width, height, channels, stride_bytes)
 
     actual_len = len(buf)
-    _check_buffer_len(actual_len, width, height, channels, stride_bytes)
 
     # A read-only slice may have a non-zero offset. Materialize it once, after length checks.
     if isinstance(buf, memoryview) and buf.readonly:

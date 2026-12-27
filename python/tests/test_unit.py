@@ -183,6 +183,11 @@ class TestImageNormalization(unittest.TestCase):
             bytes([3, 2, 1, 255, 6, 5, 4, 128]),
         )
 
+        padded_bgra = bytearray(bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
+        swapped = _memory(folo.ImageInput(padded_bgra, 1, 2, 4, stride_bytes=6, bgr=True))
+        self.assertEqual(_pixels(swapped), _pixels(norm_bgra))
+        self.assertEqual(padded_bgra, bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
+
         # Duck-typed __array_interface__ zero-copy (contiguous, offset, row-strided, and bgr=True without tobytes)
         buf = bytearray(rgb)
         fake_arr = _FakeArray(buf, (2, 2, 3), "|u1", strides=None)
@@ -273,6 +278,15 @@ class TestImageNormalization(unittest.TestCase):
                 data.append(1)
             del norm
             data.append(1)
+
+    def test_short_strided_buffer_diagnostics(self) -> None:
+        for bgr, expected in (
+            (False, "strided image buffer too short: expected >= 14 bytes, got 12"),
+            (True, "image buffer length (12) is smaller than required (14 bytes)"),
+        ):
+            with self.subTest(bgr=bgr), self.assertRaises(FoloInvalidImageError) as ctx:
+                normalize_source(folo.ImageInput(bytes(12), 2, 2, stride_bytes=8, bgr=bgr))
+            self.assertEqual(ctx.exception.message, expected)
 
     def test_invalid_image_inputs_rejected(self) -> None:
         for bad in (
@@ -394,6 +408,7 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
                 },
             }],
         }
+        self.assertIs(type(folo.ProfileReport.from_dict({"budget_ms": 50}).budget_ms), int)
         rep = folo.ProfileReport.from_dict(raw)
         self.assertEqual((rep.arch, rep.probe_width, rep.probe_height, rep.checkpoint_profile), ("folo-n", 640, 426, "coco_o2m"))
         self.assertEqual(len(rep.presets), 1)

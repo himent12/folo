@@ -2,70 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
-from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Type, TypeVar, Union, overload
-
-_T = TypeVar("_T")
-_SCALARS: Dict[str, Tuple[type, Any]] = {
-    "str": (str, ""),
-    "int": (int, 0),
-    "float": (float, 0.0),
-    "bool": (bool, False),
-}
-
-
-def _from_dict(
-    cls: Type[_T],
-    data: Mapping[str, Any],
-    *,
-    required: Iterable[str] = (),
-    defaults: Optional[Mapping[str, Any]] = None,
-    overrides: Optional[Mapping[str, Any]] = None,
-) -> _T:
-    req = set(required)
-    defs = defaults or {}
-    ovr = overrides or {}
-    kwargs: Dict[str, Any] = {}
-    for f in fields(cls):  # type: ignore[arg-type]
-        name = f.name
-        if name in ovr:
-            kwargs[name] = ovr[name]
-        elif name == "raw_json":
-            kwargs[name] = dict(data) if not isinstance(data, dict) else data
-        elif f.type in _SCALARS:
-            conv, fallback = _SCALARS[f.type]
-            kwargs[name] = conv(data[name]) if name in req else conv(data.get(name, defs.get(name, fallback)))
-        elif f.type == "Optional[float]":
-            val = data.get(name)
-            kwargs[name] = float(val) if val is not None else None
-        elif f.type == "Tuple[str, ...]":
-            kwargs[name] = tuple(str(x) for x in data.get(name, ()))
-        else:
-            kwargs[name] = data.get(name)
-    return cls(**kwargs)
-
-
-class _BoxSequence:
-    """Shared read-only sequence interface for results carrying ``DetectionBox`` tuples."""
-
-    @property
-    def _items(self) -> Tuple[DetectionBox, ...]:
-        raise NotImplementedError
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __iter__(self) -> Iterator[DetectionBox]:
-        return iter(self._items)
-
-    @overload
-    def __getitem__(self, index: int) -> DetectionBox: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> Tuple[DetectionBox, ...]: ...
-
-    def __getitem__(self, index: Union[int, slice]) -> Union[DetectionBox, Tuple[DetectionBox, ...]]:
-        return self._items[index]
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterator, Optional, Tuple, Union, overload
 
 
 @dataclass(frozen=True)
@@ -143,7 +81,12 @@ class Timing:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> Timing:
-        return _from_dict(cls, data)
+        return cls(
+            preprocess_ms=float(data.get("preprocess_ms", 0.0)),
+            inference_ms=float(data.get("inference_ms", 0.0)),
+            postprocess_ms=float(data.get("postprocess_ms", 0.0)),
+            total_ms=float(data.get("total_ms", 0.0)),
+        )
 
 
 @dataclass(frozen=True)
@@ -172,11 +115,32 @@ class EffectiveInference:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
-        return _from_dict(cls, data, defaults={"task": "predict"})
+        raw_sigma = data.get("nms_sigma")
+        return cls(
+            preset=data.get("preset"),
+            task=str(data.get("task", "predict")),
+            checkpoint_profile=str(data.get("checkpoint_profile", "")),
+            imgsz=int(data.get("imgsz", 0)),
+            rect=bool(data.get("rect", False)),
+            conf=float(data.get("conf", 0.0)),
+            iou=float(data.get("iou", 0.0)),
+            max_det=int(data.get("max_det", 0)),
+            multi_label=bool(data.get("multi_label", False)),
+            head=str(data.get("head", "")),
+            fusion=str(data.get("fusion", "")),
+            fusion_iou=float(data.get("fusion_iou", 0.0)),
+            score=str(data.get("score", "")),
+            nms_kind=str(data.get("nms_kind", "")),
+            nms_sigma=float(raw_sigma) if raw_sigma is not None else None,
+            iou_alpha=float(data.get("iou_alpha", 0.0)),
+            refine_edges=bool(data.get("refine_edges", False)),
+            overrides=tuple(str(x) for x in data.get("overrides", ())),
+            notes=tuple(str(x) for x in data.get("notes", ())),
+        )
 
 
 @dataclass(frozen=True)
-class PredictionResult(_BoxSequence):
+class PredictionResult:
     """Single-image detection result returned by :meth:`folo.Detector.predict`."""
 
     width: int
@@ -189,13 +153,24 @@ class PredictionResult(_BoxSequence):
     iou_rank_blend: Optional[float] = None
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
 
-    @property
-    def _items(self) -> Tuple[DetectionBox, ...]:
-        return self.boxes
+    def __len__(self) -> int:
+        return len(self.boxes)
+
+    def __iter__(self) -> Iterator[DetectionBox]:
+        return iter(self.boxes)
+
+    @overload
+    def __getitem__(self, index: int) -> DetectionBox: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Tuple[DetectionBox, ...]: ...
+
+    def __getitem__(self, index: Union[int, slice]) -> Union[DetectionBox, Tuple[DetectionBox, ...]]:
+        return self.boxes[index]
 
 
 @dataclass(frozen=True)
-class TrackResult(_BoxSequence):
+class TrackResult:
     """Active tracked objects returned by :meth:`folo.Tracker.update`."""
 
     frame_id: int
@@ -204,9 +179,20 @@ class TrackResult(_BoxSequence):
     tracks: Tuple[DetectionBox, ...]
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
 
-    @property
-    def _items(self) -> Tuple[DetectionBox, ...]:
-        return self.tracks
+    def __len__(self) -> int:
+        return len(self.tracks)
+
+    def __iter__(self) -> Iterator[DetectionBox]:
+        return iter(self.tracks)
+
+    @overload
+    def __getitem__(self, index: int) -> DetectionBox: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Tuple[DetectionBox, ...]: ...
+
+    def __getitem__(self, index: Union[int, slice]) -> Union[DetectionBox, Tuple[DetectionBox, ...]]:
+        return self.tracks[index]
 
 
 @dataclass(frozen=True)
@@ -227,7 +213,19 @@ class DeviceInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DeviceInfo:
-        return _from_dict(cls, data, required=("id", "kind", "name", "backend"))
+        return cls(
+            id=str(data["id"]),
+            kind=str(data["kind"]),
+            name=str(data["name"]),
+            backend=str(data["backend"]),
+            ordinal=data.get("ordinal"),
+            device_type=data.get("device_type"),
+            memory_bytes=data.get("memory_bytes"),
+            shader_f16=bool(data.get("shader_f16", False)),
+            tensor_cores=bool(data.get("tensor_cores", False)),
+            int8_kernel=data.get("int8_kernel"),
+            int8_fast=data.get("int8_fast"),
+        )
 
 
 @dataclass(frozen=True)
@@ -240,11 +238,10 @@ class DevicesReport:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DevicesReport:
-        return _from_dict(
-            cls,
-            data,
-            defaults={"default_device": "cpu"},
-            overrides={"devices": tuple(DeviceInfo.from_dict(d) for d in data.get("devices", ()))},
+        return cls(
+            default_device=str(data.get("default_device", "cpu")),
+            devices=tuple(DeviceInfo.from_dict(d) for d in data.get("devices", ())),
+            raw_json=data,
         )
 
 
@@ -277,7 +274,30 @@ class DetectorInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
-        return _from_dict(cls, data, defaults={"in_channels": 3})
+        return cls(
+            arch=str(data.get("arch", "")),
+            family=str(data.get("family", "")),
+            scale=str(data.get("scale", "")),
+            task=str(data.get("task", "")),
+            device=str(data.get("device", "")),
+            adapter=data.get("adapter"),
+            precision=str(data.get("precision", "")),
+            precision_fallback=data.get("precision_fallback"),
+            tensor_cores=bool(data.get("tensor_cores", False)),
+            tensor_cores_status=data.get("tensor_cores_status"),
+            imgsz=int(data.get("imgsz", 0)),
+            model_imgsz=int(data.get("model_imgsz", 0)),
+            in_channels=int(data.get("in_channels", 3)),
+            num_classes=int(data.get("num_classes", 0)),
+            classes=tuple(str(c) for c in data.get("classes", ())),
+            head_mode=str(data.get("head_mode", "")),
+            has_o2o=bool(data.get("has_o2o", False)),
+            has_iou_head=bool(data.get("has_iou_head", False)),
+            coco_fit=bool(data.get("coco_fit", False)),
+            checkpoint_profile=str(data.get("checkpoint_profile", "")),
+            is_int8=bool(data.get("is_int8", False)),
+            raw_json=data,
+        )
 
 
 @dataclass(frozen=True)
@@ -304,10 +324,19 @@ class PresetProfileEntry:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> PresetProfileEntry:
-        return _from_dict(
-            cls,
-            data,
-            overrides={"effective": EffectiveInference.from_dict(data.get("effective") or {})},
+        return cls(
+            preset=str(data.get("preset", "")),
+            median_ms=float(data.get("median_ms", 0.0)),
+            p90_ms=float(data.get("p90_ms", 0.0)),
+            p95_ms=float(data.get("p95_ms", 0.0)),
+            min_ms=float(data.get("min_ms", 0.0)),
+            max_ms=float(data.get("max_ms", 0.0)),
+            preprocess_ms=float(data.get("preprocess_ms", 0.0)),
+            inference_ms=float(data.get("inference_ms", 0.0)),
+            postprocess_ms=float(data.get("postprocess_ms", 0.0)),
+            mean_detections=float(data.get("mean_detections", 0.0)),
+            meets_budget=data.get("meets_budget"),
+            effective=EffectiveInference.from_dict(data.get("effective") or {}),
         )
 
 
@@ -340,16 +369,26 @@ class ProfileReport:
         probe = data.get("probe_size") or {}
         presets = tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ()))
         cp = str(data.get("checkpoint_profile") or (presets[0].effective.checkpoint_profile if presets else ""))
-        return _from_dict(
-            cls,
-            data,
-            defaults={"task": "predict"},
-            overrides={
-                "checkpoint_profile": cp,
-                "probe_width": int(probe.get("width", 0)),
-                "probe_height": int(probe.get("height", 0)),
-                "presets": presets,
-            },
+        return cls(
+            arch=str(data.get("arch", "")),
+            model_id=data.get("model_id"),
+            device=str(data.get("device", "")),
+            precision=str(data.get("precision", "")),
+            task=str(data.get("task", "predict")),
+            checkpoint_profile=cp,
+            probe_source=str(data.get("probe_source", "")),
+            probe_width=int(probe.get("width", 0)),
+            probe_height=int(probe.get("height", 0)),
+            warmup=int(data.get("warmup", 0)),
+            repeats=int(data.get("repeats", 0)),
+            recommended=str(data.get("recommended", "")),
+            selected=str(data.get("selected", "")),
+            overridden=bool(data.get("overridden", False)),
+            meets_budget=data.get("meets_budget"),
+            budget_ms=data.get("budget_ms"),
+            reason=str(data.get("reason", "")),
+            presets=presets,
+            raw_json=data,
         )
 
 
@@ -373,4 +412,18 @@ class ExportResult:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
-        return _from_dict(cls, data)
+        return cls(
+            path=str(data.get("path", "")),
+            bytes=int(data.get("bytes", 0)),
+            format=str(data.get("format", "")),
+            dtype=str(data.get("dtype", "")),
+            fused=bool(data.get("fused", False)),
+            source=str(data.get("source", "")),
+            arch=str(data.get("arch", "")),
+            classes=tuple(str(c) for c in data.get("classes", ())),
+            coco_fit=bool(data.get("coco_fit", False)),
+            seconds=float(data.get("seconds", 0.0)),
+            opset=data.get("opset"),
+            imgsz=data.get("imgsz"),
+            raw_json=data,
+        )
