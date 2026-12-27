@@ -151,6 +151,27 @@ impl Window {
             .is_some_and(|tm| tm.cached.is_some())
     }
 
+    /// Records prepaint bounds on a measured text layout node so inline text leaves carry only `LayoutId`.
+    pub(crate) fn prepaint_text_node(&mut self, id: LayoutId, bounds: Bounds<Pixels>) {
+        let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing");
+        let cached = tm.cached.as_mut().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text));
+        cached.bounds = Some(bounds);
+    }
+
+    /// Paints an inline plain text node using the bounds recorded during [`Self::prepaint_text_node`].
+    pub(crate) fn paint_inline_text_node(&mut self, id: LayoutId, cx: &mut App) {
+        let (state, bounds) = {
+            let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing");
+            let state = tm.cached.take().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text));
+            let bounds = state.bounds.unwrap_or_else(|| panic!("text {:?} was not prepainted", tm.text));
+            (state, bounds)
+        };
+        paint_text_lines(&state, bounds, self, cx);
+        if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) {
+            tm.cached = Some(state);
+        }
+    }
+
     /// Paints a plain text layout node directly from `LayoutTree`'s inline cache (zero `Rc`/`RefCell`).
     pub(crate) fn paint_text_node(
         &mut self,

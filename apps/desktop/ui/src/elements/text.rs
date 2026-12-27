@@ -247,7 +247,8 @@ impl_simple_element!(
         assert!(w.has_measured_text(s.layout_id), "text {this:?} was not measured");
         s.bounds = Some(bounds);
     },
-    paint(this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, this, cx)
+    paint(this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, this, cx),
+    into_any_element(this) => crate::AnyElement::text(SharedString::from(this))
 );
 impl_simple_element!(
     for () SharedString,
@@ -260,7 +261,8 @@ impl_simple_element!(
         assert!(w.has_measured_text(s.layout_id), "text {this:?} was not measured");
         s.bounds = Some(bounds);
     },
-    paint(this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, this, cx)
+    paint(this, _, _, s, _, w, cx) => w.paint_text_node(s.layout_id, s.bounds, this, cx),
+    into_any_element(this) => crate::AnyElement::text(this)
 );
 impl_simple_element!(
     for () StyledText,

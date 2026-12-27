@@ -55,12 +55,12 @@ impl_simple_element!(
         (layout_id, DivFrameState { child_layout_ids })
     },
     prepaint(this, gid, bounds, req, window, cx) => {
-        let needs_content = this.interactivity.scroll_offset.is_some()
-            || this.interactivity.tracked_scroll_handle.is_some();
+        let needs_content = this.interactivity.scroll_offset().is_some()
+            || this.interactivity.tracked_scroll_handle().is_some();
         let content_size = if !needs_content {
             bounds.size
         } else {
-            let mut handle_state = this.interactivity.tracked_scroll_handle.as_ref().map(|h| h.0.borrow_mut());
+            let mut handle_state = this.interactivity.tracked_scroll_handle().map(|h| h.0.borrow_mut());
             children_bounds_size(&req.child_layout_ids, window, handle_state.as_deref_mut().map(|s| &mut s.child_bounds))
         };
         let children = &mut this.children;
@@ -81,7 +81,8 @@ impl_simple_element!(
                 for child in children.iter_mut() { child.paint(window, cx); }
             }
         });
-    }
+    },
+    into_any_element(this) => crate::AnyElement::div(this)
 );
 
 /// An element with an id (`div().id("x")`): enables the stateful listeners.

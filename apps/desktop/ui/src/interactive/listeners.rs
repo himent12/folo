@@ -85,25 +85,32 @@ impl Interactivity {
         element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
     ) {
-        let is_focused = self.tracked_focus_handle.as_ref().is_some_and(|handle| handle.is_focused(window));
+        let base_cursor = self.base_style.mouse_cursor.is_some();
+        let Some(extras) = self.extras.as_deref_mut() else {
+            if base_cursor {
+                window.on_hover_refresh(hitbox.id, hitbox.is_hovered(window));
+            }
+            return;
+        };
+        let is_focused = extras.tracked_focus_handle.as_ref().is_some_and(|handle| handle.is_focused(window));
 
-        if let Some(focus_handle) = self.tracked_focus_handle.clone() {
+        if let Some(focus_handle) = extras.tracked_focus_handle.clone() {
             window.on_mouse_down_focus(hitbox.id, focus_handle);
         }
 
         forward_mouse_listeners!(
             window, hitbox,
-            self.mouse_down_listeners => MouseDownEvent,
-            self.mouse_up_listeners => MouseUpEvent,
-            self.mouse_move_listeners => MouseMoveEvent,
-            self.scroll_wheel_listeners => ScrollWheelEvent,
+            extras.mouse_down_listeners => MouseDownEvent,
+            extras.mouse_up_listeners => MouseUpEvent,
+            extras.mouse_move_listeners => MouseMoveEvent,
+            extras.scroll_wheel_listeners => ScrollWheelEvent,
         );
 
-        if self.hover_style.is_some() || self.base_style.mouse_cursor.is_some() {
+        if extras.hover_style.is_some() || base_cursor {
             window.on_hover_refresh(hitbox.id, hitbox.is_hovered(window));
         }
 
-        let drop_listeners = std::mem::take(&mut self.drop_listeners);
+        let drop_listeners = std::mem::take(&mut extras.drop_listeners);
         if !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
@@ -124,12 +131,12 @@ impl Interactivity {
         }
 
         let Some(element_state) = element_state else { return };
-        let click_listeners = std::mem::take(&mut self.click_listeners);
+        let click_listeners = std::mem::take(&mut extras.click_listeners);
         if !click_listeners.is_empty() {
-            self.paint_click_listeners(hitbox, element_state, click_listeners, is_focused, window);
+            Self::paint_click_listeners(hitbox, element_state, click_listeners, is_focused, window);
         }
 
-        if let Some(hover_listener) = self.hover_listener.take() {
+        if let Some(hover_listener) = extras.hover_listener.take() {
             let hitbox = hitbox.clone();
             let was_hovered = element_state.hover_state.get_or_insert_with(Default::default).clone();
             let has_mouse_down =
@@ -147,13 +154,13 @@ impl Interactivity {
             });
         }
 
-        if let Some(build_tooltip) = self.tooltip_builder.take() {
-            self.paint_tooltip_listeners(hitbox, element_state, build_tooltip, window);
+        if let Some(build_tooltip) = extras.tooltip_builder.take() {
+            Self::paint_tooltip_listeners(extras.tooltip_id, hitbox, element_state, build_tooltip, window);
         }
 
         let is_currently_clicked =
             element_state.clicked_state.as_ref().is_some_and(|s| s.borrow().is_clicked());
-        if self.active_style.is_some() || self.group_active_style.is_some() || is_currently_clicked {
+        if extras.active_style.is_some() || extras.group_active_style.is_some() || is_currently_clicked {
             let active_state = element_state.clicked_state.get_or_insert_with(Default::default).clone();
             let active_up = active_state.clone();
             window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
@@ -163,7 +170,7 @@ impl Interactivity {
                 }
             });
             if !is_currently_clicked {
-                let group_hitbox = self
+                let group_hitbox = extras
                     .group_active_style
                     .as_ref()
                     .and_then(|group| window.group_hitboxes.get(&group.group));
@@ -183,7 +190,6 @@ impl Interactivity {
     }
 
     fn paint_click_listeners(
-        &mut self,
         hitbox: &Hitbox,
         element_state: &mut InteractiveElementState,
         click_listeners: Vec<ClickListener>,
@@ -246,7 +252,7 @@ impl Interactivity {
     }
 
     fn paint_tooltip_listeners(
-        &self,
+        tooltip_id: Option<TooltipId>,
         hitbox: &Hitbox,
         element_state: &mut InteractiveElementState,
         build_tooltip: TooltipBuilder,
@@ -273,7 +279,7 @@ impl Interactivity {
                 tooltip_input_idle(&pending_mouse_down, window) && hitbox.is_hovered(window)
             }
         });
-        let (source_hitbox, tooltip_id) = (hitbox.id, self.tooltip_id);
+        let source_hitbox = hitbox.id;
 
         let tt_move = active_tooltip.clone();
         window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -302,30 +308,34 @@ impl Interactivity {
     }
 
     pub(crate) fn paint_keyboard_listeners(&mut self, window: &mut Window) {
-        if let Some(context) = self.key_context.clone() {
+        let Some(extras) = self.extras.as_deref_mut() else { return };
+        if let Some(context) = extras.key_context.clone() {
             window.set_key_context(context);
         }
-        for listener in self.key_down_listeners.drain(..) {
+        for listener in extras.key_down_listeners.drain(..) {
             window.on_key_event(move |event: &crate::KeyDownEvent, phase, window, cx| {
                 listener(event, phase, window, cx)
             });
         }
-        for (action_type, listener) in self.action_listeners.drain(..) {
+        for (action_type, listener) in extras.action_listeners.drain(..) {
             window.on_action(action_type, listener);
         }
     }
 
     pub(crate) fn paint_hover_group_handler(&self, window: &mut Window) {
-        if let Some(group_hitbox) =
-            self.group_hover_style.as_ref().and_then(|g| window.group_hitboxes.get(&g.group))
+        if let Some(group_hitbox) = self
+            .extras()
+            .and_then(|e| e.group_hover_style.as_ref())
+            .and_then(|g| window.group_hitboxes.get(&g.group))
         {
             window.on_hover_refresh(group_hitbox, group_hitbox.is_hovered(window));
         }
     }
 
     pub(crate) fn paint_scroll_listener(&self, hitbox: &Hitbox, style: &Style, window: &mut Window) {
-        let Some(scroll_offset) = self.scroll_offset.clone() else { return };
-        let (scroll_max, overflow) = (self.scroll_max, style.overflow);
+        let Some(extras) = self.extras() else { return };
+        let Some(scroll_offset) = extras.scroll_offset.clone() else { return };
+        let (scroll_max, overflow) = (extras.scroll_max, style.overflow);
         let (allow_concurrent, restrict_axis) =
             (style.allow_concurrent_scroll, style.restrict_scroll_to_axis);
         let line_height = window.line_height();

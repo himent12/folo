@@ -425,6 +425,9 @@ impl LayoutTree {
                 tm.cached = None;
                 tm.cache_keys.clear();
             }
+            if let Some(cached) = tm.cached.as_mut() {
+                cached.bounds = None;
+            }
             tm.external_layout = external_layout;
             tm
         } else {
