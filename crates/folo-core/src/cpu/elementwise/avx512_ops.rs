@@ -10,7 +10,7 @@
 use std::arch::x86_64::*;
 use std::sync::OnceLock;
 
-use super::simd::define_exp_silu;
+use super::simd::{define_exp_silu, x86_loop};
 use super::simd_log_tanh::define_log_tanh;
 use super::{hardswish_scalar, map1_with, map2_with, mask, max_num, min_num, sign};
 use crate::Layout;
@@ -24,124 +24,6 @@ pub(crate) fn has_avx512f() -> bool {
         std::is_x86_feature_detected!("avx512f") && std::env::var_os("FOLO_NO_AVX512").is_none()
     })
 }
-
-// ---------------------------------------------------------------------------
-// Shared AVX-512F 2x16-unrolled + 16-wide chunk loops (returning remaining tails)
-// ---------------------------------------------------------------------------
-
-macro_rules! avx512_step32_16 {
-    ($n:expr, $dp:expr, |$off:ident| $vexpr:expr) => {{
-        let (n, dp, mut i) = ($n, $dp, 0usize);
-        // SAFETY: caller asserted every input/output slice has length `>= n`; `off + 16 <= n`.
-        unsafe {
-            while i + 32 <= n {
-                let r0 = {
-                    let $off = i;
-                    $vexpr
-                };
-                let r1 = {
-                    let $off = i + 16;
-                    $vexpr
-                };
-                std::arch::x86_64::_mm512_storeu_ps(dp.add(i), r0);
-                std::arch::x86_64::_mm512_storeu_ps(dp.add(i + 16), r1);
-                i += 32;
-            }
-            if i + 16 <= n {
-                let r0 = {
-                    let $off = i;
-                    $vexpr
-                };
-                std::arch::x86_64::_mm512_storeu_ps(dp.add(i), r0);
-                i += 16;
-            }
-        }
-        i
-    }};
-}
-pub(super) use avx512_step32_16;
-
-macro_rules! avx512_loop_1 {
-    ($src:expr, $dst:expr, $vx:ident => $vexpr:expr) => {{
-        let (src, dst) = ($src, $dst);
-        let n = dst.len();
-        assert_eq!(src.len(), n);
-        let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
-        let i = crate::cpu::elementwise::avx512_ops::avx512_step32_16!(n, dp, |off| {
-            let $vx = std::arch::x86_64::_mm512_loadu_ps(sp.add(off));
-            $vexpr
-        });
-        (&src[i..], &mut dst[i..])
-    }};
-}
-pub(super) use avx512_loop_1;
-
-macro_rules! avx512_loop_2 {
-    ($a:expr, $b:expr, $dst:expr, $va:ident, $vb:ident => $vexpr:expr) => {{
-        let (a, b, dst) = ($a, $b, $dst);
-        let n = dst.len();
-        assert!(a.len() == b.len() && a.len() == n);
-        let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
-        let i = crate::cpu::elementwise::avx512_ops::avx512_step32_16!(n, dp, |off| {
-            let ($va, $vb) = (
-                std::arch::x86_64::_mm512_loadu_ps(ap.add(off)),
-                std::arch::x86_64::_mm512_loadu_ps(bp.add(off)),
-            );
-            $vexpr
-        });
-        (&a[i..], &b[i..], &mut dst[i..])
-    }};
-}
-pub(super) use avx512_loop_2;
-
-macro_rules! avx512_loop_inplace {
-    ($dst:expr, $vd:ident => $vexpr:expr) => {{
-        let dst = $dst;
-        let n = dst.len();
-        let dp = dst.as_mut_ptr();
-        let i = crate::cpu::elementwise::avx512_ops::avx512_step32_16!(n, dp, |off| {
-            let $vd = std::arch::x86_64::_mm512_loadu_ps(dp.add(off));
-            $vexpr
-        });
-        &mut dst[i..]
-    }};
-}
-pub(super) use avx512_loop_inplace;
-
-macro_rules! avx512_loop_inplace_2 {
-    ($dst:expr, $src:expr, $vd:ident, $vs:ident => $vexpr:expr) => {{
-        let (dst, src) = ($dst, $src);
-        let n = dst.len();
-        assert_eq!(n, src.len());
-        let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
-        let i = crate::cpu::elementwise::avx512_ops::avx512_step32_16!(n, dp, |off| {
-            let ($vd, $vs) = (
-                std::arch::x86_64::_mm512_loadu_ps(dp.add(off)),
-                std::arch::x86_64::_mm512_loadu_ps(sp.add(off)),
-            );
-            $vexpr
-        });
-        (&mut dst[i..], &src[i..])
-    }};
-}
-pub(super) use avx512_loop_inplace_2;
-
-macro_rules! avx512_pad_tail {
-    ($src:expr, $dst:expr, $vx:ident => $vexpr:expr) => {
-        if !$src.is_empty() {
-            let mut pad = [0f32; 16];
-            let n = $src.len();
-            pad[..n].copy_from_slice($src);
-            // SAFETY: 16-float stack pad; load completes before store.
-            unsafe {
-                let $vx = std::arch::x86_64::_mm512_loadu_ps(pad.as_ptr());
-                std::arch::x86_64::_mm512_storeu_ps(pad.as_mut_ptr(), $vexpr);
-            }
-            $dst.copy_from_slice(&pad[..n]);
-        }
-    };
-}
-pub(super) use avx512_pad_tail;
 
 // ---------------------------------------------------------------------------
 // Pure AVX-512F op table for shared transcendental macros
@@ -314,7 +196,7 @@ macro_rules! avx512_go1 {
         #[target_feature(enable = "avx512f")]
         unsafe fn slice(src: &[f32], dst: &mut [f32] $(, $($p: f32),+)?) {
             $($(let $vp = _mm512_set1_ps($p);)+)?
-            let (xt, ot) = avx512_loop_1!(src, dst, $v => $ve);
+            let (xt, ot) = x86_loop!(avx512, unary; src, dst, $v => $ve);
             ot.iter_mut().zip(xt).for_each(|(o, &$s)| *o = $se);
         }
         // SAFETY: `has_avx512f()` checked by caller.
@@ -328,7 +210,7 @@ macro_rules! avx512_go_bias {
         unsafe fn go(v: &mut [f32], bias: f32 $(, $($p: f32),+)?) {
             let b = _mm512_set1_ps(bias);
             $($(let $vp = _mm512_set1_ps($p);)+)?
-            let tail = avx512_loop_inplace!(v, raw => { let $vx = _mm512_add_ps(raw, b); $ve });
+            let tail = x86_loop!(avx512, inplace; v, raw => { let $vx = _mm512_add_ps(raw, b); $ve });
             tail.iter_mut().for_each(|slot| { let $sx = *slot + bias; *slot = $se; });
         }
         // SAFETY: `has_avx512f()` checked by caller.
@@ -436,19 +318,19 @@ macro_rules! avx512_bin_loops {
     ($va:ident, $vb:ident => $vexpr:expr; $sa:ident, $sb:ident => $sexpr:expr) => {{
         #[target_feature(enable = "avx512f")]
         unsafe fn vv(a: &[f32], b: &[f32], out: &mut [f32]) {
-            let (at, bt, ot) = avx512_loop_2!(a, b, out, $va, $vb => $vexpr);
+            let (at, bt, ot) = x86_loop!(avx512, binary; a, b, out, $va, $vb => $vexpr);
             ot.iter_mut().zip(at).zip(bt).for_each(|((o, &$sa), &$sb)| *o = $sexpr);
         }
         #[target_feature(enable = "avx512f")]
         unsafe fn vs(a: &[f32], $sb: f32, out: &mut [f32]) {
             let $vb = _mm512_set1_ps($sb);
-            let (at, ot) = avx512_loop_1!(a, out, $va => $vexpr);
+            let (at, ot) = x86_loop!(avx512, unary; a, out, $va => $vexpr);
             ot.iter_mut().zip(at).for_each(|(o, &$sa)| *o = $sexpr);
         }
         #[target_feature(enable = "avx512f")]
         unsafe fn sv($sa: f32, b: &[f32], out: &mut [f32]) {
             let $va = _mm512_set1_ps($sa);
-            let (bt, ot) = avx512_loop_1!(b, out, $vb => $vexpr);
+            let (bt, ot) = x86_loop!(avx512, unary; b, out, $vb => $vexpr);
             ot.iter_mut().zip(bt).for_each(|(o, &$sb)| *o = $sexpr);
         }
         (vv, vs, sv)

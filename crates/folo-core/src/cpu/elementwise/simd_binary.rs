@@ -4,7 +4,7 @@
 
 use std::arch::x86_64::*;
 
-use super::simd::{avx2_step16_8, has_avx2};
+use super::simd::{has_avx2, x86_loop};
 use super::where_cond::where3_with;
 use super::{map2_with, mask, max_num, min_num, where3};
 use crate::Layout;
@@ -32,21 +32,23 @@ macro_rules! avx2_bin_loops {
         #[target_feature(enable = "avx2")]
         unsafe fn vv(a: &[f32], b: &[f32], out: &mut [f32] $(, $($p: f32),+)?) {
             $($(let $vp = _mm256_set1_ps($p);)+)?
-            let (at, bt, ot) = crate::cpu::elementwise::simd::avx2_loop_2!(a, b, out, $va, $vb => $vexpr);
+            let (at, bt, ot) = crate::cpu::elementwise::simd::x86_loop!(
+                avx2, binary; a, b, out, $va, $vb => $vexpr
+            );
             ot.iter_mut().zip(at).zip(bt).for_each(|((o, &$sa), &$sb)| *o = $sexpr);
         }
         #[target_feature(enable = "avx2")]
         unsafe fn vs(a: &[f32], $sb: f32, out: &mut [f32] $(, $($p: f32),+)?) {
             $($(let $vp = _mm256_set1_ps($p);)+)?
             let $vb = _mm256_set1_ps($sb);
-            let (at, ot) = crate::cpu::elementwise::simd::avx2_loop_1!(a, out, $va => $vexpr);
+            let (at, ot) = crate::cpu::elementwise::simd::x86_loop!(avx2, unary; a, out, $va => $vexpr);
             ot.iter_mut().zip(at).for_each(|(o, &$sa)| *o = $sexpr);
         }
         #[target_feature(enable = "avx2")]
         unsafe fn sv($sa: f32, b: &[f32], out: &mut [f32] $(, $($p: f32),+)?) {
             $($(let $vp = _mm256_set1_ps($p);)+)?
             let $va = _mm256_set1_ps($sa);
-            let (bt, ot) = crate::cpu::elementwise::simd::avx2_loop_1!(b, out, $vb => $vexpr);
+            let (bt, ot) = crate::cpu::elementwise::simd::x86_loop!(avx2, unary; b, out, $vb => $vexpr);
             ot.iter_mut().zip(bt).for_each(|(o, &$sb)| *o = $sexpr);
         }
         (vv, vs, sv)
@@ -137,7 +139,7 @@ macro_rules! define_where_avx2 {
             unsafe fn k111(c: &[$c_ty], a: &[f32], b: &[f32], out: &mut [f32]) {
                 assert!(c.len() == out.len() && a.len() == out.len() && b.len() == out.len());
                 let (cp, ap, bp) = (c.as_ptr(), a.as_ptr(), b.as_ptr());
-                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
                     _mm256_loadu_ps(bp.add(off)),
                     _mm256_loadu_ps(ap.add(off)),
                     $mask8(cp.add(off)),
@@ -153,7 +155,7 @@ macro_rules! define_where_avx2 {
             unsafe fn k110(c: &[$c_ty], a: &[f32], b: f32, out: &mut [f32]) {
                 assert!(c.len() == out.len() && a.len() == out.len());
                 let (cp, ap, bv) = (c.as_ptr(), a.as_ptr(), _mm256_set1_ps(b));
-                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
                     bv,
                     _mm256_loadu_ps(ap.add(off)),
                     $mask8(cp.add(off)),
@@ -168,7 +170,7 @@ macro_rules! define_where_avx2 {
             unsafe fn k101(c: &[$c_ty], a: f32, b: &[f32], out: &mut [f32]) {
                 assert!(c.len() == out.len() && b.len() == out.len());
                 let (cp, bp, av) = (c.as_ptr(), b.as_ptr(), _mm256_set1_ps(a));
-                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
                     _mm256_loadu_ps(bp.add(off)),
                     av,
                     $mask8(cp.add(off)),
@@ -183,7 +185,7 @@ macro_rules! define_where_avx2 {
             unsafe fn k100(c: &[$c_ty], a: f32, b: f32, out: &mut [f32]) {
                 assert_eq!(c.len(), out.len());
                 let (cp, av, bv) = (c.as_ptr(), _mm256_set1_ps(a), _mm256_set1_ps(b));
-                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
                     bv,
                     av,
                     $mask8(cp.add(off)),

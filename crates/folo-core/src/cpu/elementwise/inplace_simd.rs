@@ -65,20 +65,22 @@ fn update_slice_vs_scalar(op: InplaceOp, dst: &mut [f32], s: f32) {
 mod avx512 {
     use std::arch::x86_64::*;
 
-    use super::super::avx512_ops::{avx512_loop_inplace, avx512_loop_inplace_2};
+    use super::super::simd::x86_loop;
     use super::{InplaceOp, update_slice_vs_scalar, update_slice_vv_scalar};
 
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn update_vv_avx512(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
         debug_assert_eq!(dst.len(), src.len());
         let (dt, st) = match op {
-            InplaceOp::Add => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_add_ps(vd, vs)),
-            InplaceOp::Sub => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_sub_ps(vd, vs)),
-            InplaceOp::Mul => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_mul_ps(vd, vs)),
-            InplaceOp::Div => avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_div_ps(vd, vs)),
+            InplaceOp::Add => x86_loop!(avx512, inplace_binary; dst, src, vd, vs => _mm512_add_ps(vd, vs)),
+            InplaceOp::Sub => x86_loop!(avx512, inplace_binary; dst, src, vd, vs => _mm512_sub_ps(vd, vs)),
+            InplaceOp::Mul => x86_loop!(avx512, inplace_binary; dst, src, vd, vs => _mm512_mul_ps(vd, vs)),
+            InplaceOp::Div => x86_loop!(avx512, inplace_binary; dst, src, vd, vs => _mm512_div_ps(vd, vs)),
             InplaceOp::AddScaled(alpha) => {
                 let va = _mm512_set1_ps(alpha);
-                avx512_loop_inplace_2!(dst, src, vd, vs => _mm512_add_ps(vd, _mm512_mul_ps(va, vs)))
+                x86_loop!(
+                    avx512, inplace_binary; dst, src, vd, vs => _mm512_add_ps(vd, _mm512_mul_ps(va, vs))
+                )
             }
         };
         if !dt.is_empty() {
@@ -94,11 +96,11 @@ mod avx512 {
         });
         let dt = match op {
             InplaceOp::Add | InplaceOp::AddScaled(_) => {
-                avx512_loop_inplace!(dst, vd => _mm512_add_ps(vd, vs))
+                x86_loop!(avx512, inplace; dst, vd => _mm512_add_ps(vd, vs))
             }
-            InplaceOp::Sub => avx512_loop_inplace!(dst, vd => _mm512_sub_ps(vd, vs)),
-            InplaceOp::Mul => avx512_loop_inplace!(dst, vd => _mm512_mul_ps(vd, vs)),
-            InplaceOp::Div => avx512_loop_inplace!(dst, vd => _mm512_div_ps(vd, vs)),
+            InplaceOp::Sub => x86_loop!(avx512, inplace; dst, vd => _mm512_sub_ps(vd, vs)),
+            InplaceOp::Mul => x86_loop!(avx512, inplace; dst, vd => _mm512_mul_ps(vd, vs)),
+            InplaceOp::Div => x86_loop!(avx512, inplace; dst, vd => _mm512_div_ps(vd, vs)),
         };
         if !dt.is_empty() {
             update_slice_vs_scalar(op, dt, s);
@@ -110,20 +112,20 @@ mod avx512 {
 mod avx2 {
     use std::arch::x86_64::*;
 
-    use super::super::simd::{avx2_loop_inplace, avx2_loop_inplace_2};
+    use super::super::simd::x86_loop;
     use super::{InplaceOp, update_slice_vs_scalar, update_slice_vv_scalar};
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn update_vv_avx2(op: InplaceOp, dst: &mut [f32], src: &[f32]) {
         debug_assert_eq!(dst.len(), src.len());
         let (dt, st) = match op {
-            InplaceOp::Add => avx2_loop_inplace_2!(dst, src, vd, vs => _mm256_add_ps(vd, vs)),
-            InplaceOp::Sub => avx2_loop_inplace_2!(dst, src, vd, vs => _mm256_sub_ps(vd, vs)),
-            InplaceOp::Mul => avx2_loop_inplace_2!(dst, src, vd, vs => _mm256_mul_ps(vd, vs)),
-            InplaceOp::Div => avx2_loop_inplace_2!(dst, src, vd, vs => _mm256_div_ps(vd, vs)),
+            InplaceOp::Add => x86_loop!(avx2, inplace_binary; dst, src, vd, vs => _mm256_add_ps(vd, vs)),
+            InplaceOp::Sub => x86_loop!(avx2, inplace_binary; dst, src, vd, vs => _mm256_sub_ps(vd, vs)),
+            InplaceOp::Mul => x86_loop!(avx2, inplace_binary; dst, src, vd, vs => _mm256_mul_ps(vd, vs)),
+            InplaceOp::Div => x86_loop!(avx2, inplace_binary; dst, src, vd, vs => _mm256_div_ps(vd, vs)),
             InplaceOp::AddScaled(alpha) => {
                 let va = _mm256_set1_ps(alpha);
-                avx2_loop_inplace_2!(dst, src, vd, vs => _mm256_add_ps(vd, _mm256_mul_ps(va, vs)))
+                x86_loop!(avx2, inplace_binary; dst, src, vd, vs => _mm256_add_ps(vd, _mm256_mul_ps(va, vs)))
             }
         };
         if !dt.is_empty() {
@@ -138,10 +140,12 @@ mod avx2 {
             _ => s,
         });
         let dt = match op {
-            InplaceOp::Add | InplaceOp::AddScaled(_) => avx2_loop_inplace!(dst, vd => _mm256_add_ps(vd, vs)),
-            InplaceOp::Sub => avx2_loop_inplace!(dst, vd => _mm256_sub_ps(vd, vs)),
-            InplaceOp::Mul => avx2_loop_inplace!(dst, vd => _mm256_mul_ps(vd, vs)),
-            InplaceOp::Div => avx2_loop_inplace!(dst, vd => _mm256_div_ps(vd, vs)),
+            InplaceOp::Add | InplaceOp::AddScaled(_) => {
+                x86_loop!(avx2, inplace; dst, vd => _mm256_add_ps(vd, vs))
+            }
+            InplaceOp::Sub => x86_loop!(avx2, inplace; dst, vd => _mm256_sub_ps(vd, vs)),
+            InplaceOp::Mul => x86_loop!(avx2, inplace; dst, vd => _mm256_mul_ps(vd, vs)),
+            InplaceOp::Div => x86_loop!(avx2, inplace; dst, vd => _mm256_div_ps(vd, vs)),
         };
         if !dt.is_empty() {
             update_slice_vs_scalar(op, dt, s);
