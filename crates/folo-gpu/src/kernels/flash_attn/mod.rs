@@ -532,21 +532,8 @@ fn max_nan(a: f32, b: f32) -> f32 { if (isnan1(a) || isnan1(b)) { return qnan_f(
 fn lse_valid(l: f32) -> bool { return isnan1(l) || !(l <= -1e37); }\n";
 
 /// All fixed kernel definitions in this module, registered in `kernels::all_defs`.
-pub(crate) static DEFS: &[&KernelDef] = &[
-    fwd_coop::FLASH_FWD_COOP_DEFS[0],
-    fwd_coop::FLASH_FWD_COOP_DEFS[1],
-    fwd_scalar::DEFS[0],
-    fwd_scalar::DEFS[1],
-    fwd_scalar::DEFS[2],
-    fwd_scalar::DEFS[3],
-    bwd::BWD_D_DEF,
-    bwd_coop::DEFS[0],
-    bwd_coop::DEFS[1],
-    bwd_scalar::DEFS[0],
-    bwd_scalar::DEFS[1],
-    bwd_scalar::DEFS[2],
-    bwd_scalar::DEFS[3],
-];
+pub(super) static DEFS: &[super::KernelGroup] =
+    &[fwd_coop::FLASH_FWD_COOP_DEFS, fwd_scalar::DEFS, &[bwd::BWD_D_DEF], bwd_coop::DEFS, bwd_scalar::DEFS];
 
 pub(super) fn scalar_x_prelude(f16: bool) -> String {
     scalar_io("XE", "XL", Some("XOUT"), f16)
@@ -772,7 +759,7 @@ mod tests {
     fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
         use crate::pipeline::{Source, Spec};
 
-        for def in DEFS {
+        for def in DEFS.iter().copied().flatten() {
             let Source::Generated(gen_fn) = def.source else { continue };
             for (sg, causal, x_f16) in [(false, false, false), (true, true, false), (true, false, true)] {
                 let spec = Spec::new()

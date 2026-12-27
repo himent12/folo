@@ -55,18 +55,8 @@ static NORM_BWD_PARAM: KernelDef = KernelDef::generated("norm_bwd_param", &[R, R
 });
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[
-    &NORM_FWD,
-    &NORM_BWD_DX,
-    &NORM_BWD_DWB,
-    &NORM_BWD_PARAM,
-    adaln::ADALN_DEFS[0],
-    adaln::ADALN_DEFS[1],
-    adaln::ADALN_DEFS[2],
-    adaln::ADALN_DEFS[3],
-    adaln::ADALN_DEFS[4],
-    adaln::ADALN_DEFS[5],
-];
+pub(super) static DEFS: &[super::KernelGroup] =
+    &[&[&NORM_FWD, &NORM_BWD_DX, &NORM_BWD_DWB, &NORM_BWD_PARAM], adaln::ADALN_DEFS];
 
 pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
     if !eps.is_finite() || eps < 0.0 {

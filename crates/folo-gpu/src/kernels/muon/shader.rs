@@ -1,14 +1,13 @@
 //! WGSL shader definitions and generators for [`super`] (`kernels::muon`): multi-tensor gather / apply /
 //! depthwise LMO, Frobenius norm & divide, step-0 Schatten-4 / Schatten-8 norms, and the grouped `vec4` GEMM.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock};
 
 use super::post;
 use super::{MANY, STRIDE};
+use crate::kernels::{LayoutCache, cached_layout};
 use crate::kernels::{WGSL_MAIN_1D, wgsl_tree256_sum};
-use crate::pipeline::{Access, KernelDef, Source, Spec};
+use crate::pipeline::{Access, KernelDef, Spec};
 
 /// Emit Muon storage bindings beginning at the supplied binding number.
 pub(super) fn mbinds_at(start: usize, bs: &[(&str, bool, &str)]) -> String {
@@ -52,9 +51,8 @@ fn find_matrix(field: usize) -> String {
 }
 
 pub(super) fn many_def(name: &'static str, j: usize) -> &'static KernelDef {
-    static DEFS: OnceLock<Mutex<HashMap<(&'static str, usize), &'static KernelDef>>> = OnceLock::new();
-    let mut defs = DEFS.get_or_init(Default::default).lock().expect("muon defs lock");
-    defs.entry((name, j)).or_insert_with(|| {
+    static DEFS: LayoutCache<(&'static str, usize)> = LayoutCache::new();
+    cached_layout(&DEFS, (name, j), "muon defs lock", || {
         let (r, rw) = (Access::Read, Access::ReadWrite);
         let (storage, source): (Vec<Access>, fn(&Spec) -> String) = match name {
             "muon_gather" => (std::iter::repeat_n(r, 2 * j).chain([rw, rw, r]).collect(), gen_gather),
@@ -62,11 +60,7 @@ pub(super) fn many_def(name: &'static str, j: usize) -> &'static KernelDef {
             "muon_apply" => (std::iter::repeat_n(rw, j).chain([r, r]).collect(), gen_apply),
             _ => post::many_spec(name, j),
         };
-        Box::leak(Box::new(KernelDef {
-            name,
-            storage: Box::leak(storage.into_boxed_slice()),
-            source: Source::Generated(source),
-        }))
+        (name, storage, source)
     })
 }
 

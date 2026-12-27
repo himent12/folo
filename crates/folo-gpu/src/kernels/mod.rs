@@ -79,15 +79,34 @@ pub mod vision;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
-use crate::pipeline::{KernelDef, Params, Spec};
+use crate::pipeline::{Access, KernelDef, Params, Spec};
+
+type LayoutCache<K> = OnceLock<Mutex<HashMap<K, &'static KernelDef>>>;
+type Generator = fn(&Spec) -> String;
+
+/// A cached layout must outlive the pipelines that use it. Each caller keeps its
+/// own bounded key space and builds storage descriptors only on the first use.
+fn cached_layout<K: Eq + std::hash::Hash>(
+    cache: &LayoutCache<K>,
+    key: K,
+    lock_error: &'static str,
+    make: impl FnOnce() -> (&'static str, Vec<Access>, Generator),
+) -> &'static KernelDef {
+    let mut defs = cache.get_or_init(Default::default).lock().expect(lock_error);
+    defs.entry(key).or_insert_with(|| {
+        let (name, storage, generate) = make();
+        let bindings = Box::leak(storage.into_boxed_slice());
+        Box::leak(Box::new(KernelDef::generated(name, bindings, generate)))
+    })
+}
 
 /// The kernel named `name` as compiled with `spec`, for [`crate::precompile`], which records kernels by name and
-/// compiles them again in a later process: every fixed definition (each module's `DEFS`), and the multi-tensor
+/// compiles them again in a later process: each module's fixed definition slices, and the multi-tensor
 /// optimizer and Muon kernels built per layout. `None` for a name this build does not have (a list from another
 /// build). What a list may ask a found kernel for is [`bounds::precompilable`].
 pub(crate) fn find_def(name: &str, spec: &Spec) -> Option<&'static KernelDef> {
@@ -101,40 +120,42 @@ pub(crate) fn find_def(name: &str, spec: &Spec) -> Option<&'static KernelDef> {
         .or_else(|| cast_many::many_def_for(name, spec))
 }
 
-/// Every fixed kernel definition.
+/// A complete set of related definitions, kept in dispatch order.
+type KernelGroup = &'static [&'static KernelDef];
+
+/// Every fixed kernel definition. Modules with several shader files register their
+/// groups as a unit so that adding a shader never requires updating a list of indices.
 pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
-    [
-        conv::DEFS,
-        coop::DEFS,
-        detect::DEFS,
-        detect_aux::DEFS,
-        detect_sites::DEFS,
-        distill::DEFS,
-        distill_feat::DEFS,
-        elementwise::DEFS,
-        ew::DEFS,
+    static MODULES: &[&[KernelGroup]] = &[
+        &[conv::DEFS],
+        &[coop::DEFS],
+        &[detect::DEFS],
+        &[detect_aux::DEFS],
+        &[detect_sites::DEFS],
+        &[distill::DEFS],
+        &[distill_feat::DEFS],
+        &[elementwise::DEFS],
+        &[ew::DEFS],
         flash_attn::DEFS,
-        gemm::DEFS,
+        &[gemm::DEFS],
         group_norm::DEFS,
         layer_norm::DEFS,
-        layout::DEFS,
-        muon::DEFS,
-        norm::DEFS,
-        optim::DEFS,
-        peak_suppress::DEFS,
-        pool_grad::DEFS,
-        pooling::DEFS,
-        reduce::DEFS,
-        rng::DEFS,
+        &[layout::DEFS],
+        &[muon::DEFS],
+        &[norm::DEFS],
+        &[optim::DEFS],
+        &[peak_suppress::DEFS],
+        &[pool_grad::DEFS],
+        &[pooling::DEFS],
+        &[reduce::DEFS],
+        &[rng::DEFS],
         rope::DEFS,
-        softmax_bwd::DEFS,
+        &[softmax_bwd::DEFS],
         strided::DEFS,
-        swiglu::DEFS,
-        vision::DEFS,
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
+        &[swiglu::DEFS],
+        &[vision::DEFS],
+    ];
+    MODULES.iter().flat_map(|&groups| groups).flat_map(|&defs| defs).copied()
 }
 
 // Tests set this thread-locally to exercise the portable shared-memory fallback even on hardware with 32-wide
