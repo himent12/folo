@@ -24,6 +24,9 @@ use crate::error::{
     Result, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64, check_half_open_01_f64,
 };
 
+// Both native trainers consume the same padded sequence format.
+#[doc(hidden)]
+pub use batch::{SelfForcingChain, TrainingWindow};
 pub use config::{WorldOptimizerChoice, WorldTrainConfig};
 pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache};
 // Shared with folo-omni's native trainer.
