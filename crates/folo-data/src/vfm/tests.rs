@@ -2,34 +2,9 @@
 //! disambiguation, oversized/truncated binary guards, and concurrent positional reads.
 
 use super::*;
+use crate::test_util::write_vfm_bank as write_bank;
 use folo_test_support::TestDir;
 use std::sync::Arc;
-
-fn write_bank(dir: &Path, grid_h: usize, grid_w: usize, channels: usize, records: &[(&str, f32, Vec<i8>)]) {
-    std::fs::create_dir_all(dir).unwrap();
-    let record_bytes = 4 + grid_h * grid_w * channels;
-    let meta = VfmMeta {
-        version: 1,
-        model: "vit_large_patch14_reg4_dinov2.lvd142m".into(),
-        license: "Apache-2.0".into(),
-        grid_h,
-        grid_w,
-        channels,
-        dtype: "i8".into(),
-        layout: "hwc".into(),
-        count: records.len(),
-        record_bytes,
-        files: records.iter().map(|(f, _, _)| (*f).to_string()).collect(),
-    };
-    std::fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
-    let mut bin = Vec::with_capacity(records.len() * record_bytes);
-    for (_, scale, q) in records {
-        assert_eq!(q.len(), grid_h * grid_w * channels);
-        bin.extend_from_slice(&scale.to_le_bytes());
-        bin.extend(q.iter().map(|&v| v as u8));
-    }
-    std::fs::write(dir.join("features.bin"), bin).unwrap();
-}
 
 #[test]
 fn store_validation_lookup_multi_dir_and_concurrent_reads() {

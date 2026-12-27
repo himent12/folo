@@ -3,7 +3,10 @@
 
 mod common;
 
-use common::{TempDir, assert_ds, save_img, voc_xml, write, write_json, write_png, write_yolo_ds};
+use common::{
+    TempDir, assert_ds, assert_err_uncreated, cimg, save_img, with_train_box, write, write_coco, write_png,
+    write_voc_item, write_yolo_ds, write_yolo_encoded,
+};
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
     AuditOptions, AuditReport, BBox, ClassNormalize, CollisionPolicy, CrossSplitPolicy, Dataset,
@@ -58,29 +61,25 @@ fn build_dedup_fixture(root: &Path) {
     let exact = encode(&patterned_image(40, 32, 1), ImageFormat::Png).unwrap();
     let ut = encode(&patterned_image(40, 32, 2), ImageFormat::Png).unwrap();
     let uv = encode(&patterned_image(40, 32, 2).oriented(2), ImageFormat::Png).unwrap();
-    write(
-        &root.join("data.yaml"),
+    write_yolo_encoded(
+        root,
         "train: images/train\nval: images/val\ntest: images/test\nnames:\n  0: circle\n  1: square\n",
+        &[
+            ("train", "a_hi.png", &a_hi, Some("0 0.5 0.5 0.2 0.2\n")),
+            ("train", "a_lo.jpg", &a_lo, Some("0 0.2 0.2 0.1 0.1\n0 0.5 0.5 0.2 0.2\n1 0.8 0.8 0.1 0.1\n")),
+            ("train", "exact_1.png", &exact, Some("1 0.5 0.5 0.3 0.3\n")),
+            ("train", "unique_t.png", &ut, Some("0 0.4 0.4 0.2 0.2\n")),
+            ("val", "a_leak.jpg", &a_leak, Some("0 0.5 0.5 0.2 0.2\n1 0.3 0.3 0.1 0.1\n")),
+            (
+                "val",
+                "exact_2.png",
+                &exact,
+                Some("0 0.2 0.2 0.1 0.1\n0 0.4 0.4 0.1 0.1\n1 0.6 0.6 0.1 0.1\n1 0.8 0.8 0.1 0.1\n"),
+            ),
+            ("val", "unique_v.png", &uv, Some("1 0.5 0.5 0.2 0.2\n")),
+            ("test", "exact_3.png", &exact, Some("1 0.5 0.5 0.3 0.3\n0 0.2 0.2 0.1 0.1\n")),
+        ],
     );
-    for (split, name, bytes, lbl) in [
-        ("train", "a_hi.png", &a_hi, "0 0.5 0.5 0.2 0.2\n"),
-        ("train", "a_lo.jpg", &a_lo, "0 0.2 0.2 0.1 0.1\n0 0.5 0.5 0.2 0.2\n1 0.8 0.8 0.1 0.1\n"),
-        ("train", "exact_1.png", &exact, "1 0.5 0.5 0.3 0.3\n"),
-        ("train", "unique_t.png", &ut, "0 0.4 0.4 0.2 0.2\n"),
-        ("val", "a_leak.jpg", &a_leak, "0 0.5 0.5 0.2 0.2\n1 0.3 0.3 0.1 0.1\n"),
-        (
-            "val",
-            "exact_2.png",
-            &exact,
-            "0 0.2 0.2 0.1 0.1\n0 0.4 0.4 0.1 0.1\n1 0.6 0.6 0.1 0.1\n1 0.8 0.8 0.1 0.1\n",
-        ),
-        ("val", "unique_v.png", &uv, "1 0.5 0.5 0.2 0.2\n"),
-        ("test", "exact_3.png", &exact, "1 0.5 0.5 0.3 0.3\n0 0.2 0.2 0.1 0.1\n"),
-    ] {
-        write(&root.join(format!("images/{split}/{name}")), bytes);
-        let stem = Path::new(name).file_stem().unwrap().to_string_lossy();
-        write(&root.join(format!("labels/{split}/{stem}.txt")), lbl);
-    }
 }
 
 #[test]
@@ -101,30 +100,27 @@ fn merge_remap_filter_and_curation_edge_cases() {
     write_png(&coco_d.join("images/train/0001.png"), 100, 100, [10, 200, 10]);
     write_png(&coco_d.join("images/val/v2.png"), 100, 100, [20, 180, 30]);
     let cats = json!([{"id": 1, "name": "person"}, {"id": 2, "name": "Truck"}]);
-    write_json(
+    write_coco(
         &coco_d.join("annotations/instances_train.json"),
-        &json!({
-            "images": [{"id": 1, "file_name": "0001.png", "width": 100, "height": 100}],
-            "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0}, {"id": 2, "image_id": 1, "category_id": 2, "bbox": [50, 50, 30, 30], "area": 900, "iscrowd": 0}],
-            "categories": cats
-        }),
+        json!([cimg(1, "0001.png", 100, 100)]),
+        json!([
+            {"id": 1, "image_id": 1, "category_id": 1, "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0},
+            {"id": 2, "image_id": 1, "category_id": 2, "bbox": [50, 50, 30, 30], "area": 900, "iscrowd": 0},
+        ]),
+        cats.clone(),
     );
-    write_json(
+    write_coco(
         &coco_d.join("annotations/instances_val.json"),
-        &json!({
-            "images": [{"id": 2, "file_name": "v2.png", "width": 100, "height": 100}],
-            "annotations": [{"id": 3, "image_id": 2, "category_id": 2, "bbox": [20, 20, 40, 40], "area": 1600, "iscrowd": 0}],
-            "categories": cats
-        }),
+        json!([cimg(2, "v2.png", 100, 100)]),
+        json!([{"id": 3, "image_id": 2, "category_id": 2, "bbox": [20, 20, 40, 40], "area": 1600, "iscrowd": 0}]),
+        cats,
     );
-    write_png(&voc_d.join("JPEGImages/0001.png"), 80, 80, [10, 10, 200]);
-    write(
-        &voc_d.join("Annotations/0001.xml"),
-        voc_xml(
-            "0001.png",
-            Some((80, 80)),
-            &[("  PERSON ", [1.0, 1.0, 40.0, 40.0], false), ("Bicycle", [41.0, 41.0, 80.0, 80.0], false)],
-        ),
+    write_voc_item(
+        &voc_d,
+        "0001",
+        (80, 80),
+        [10, 10, 200],
+        &[("  PERSON ", [1.0, 1.0, 40.0, 40.0], false), ("Bicycle", [41.0, 41.0, 80.0, 80.0], false)],
     );
     write(&voc_d.join("ImageSets/Main/train.txt"), "0001\n");
 
@@ -301,13 +297,10 @@ fn merge_remap_filter_and_curation_edge_cases() {
     assert_eq!(reopened.train.boxes(0).len(), 1);
     assert!(reopened.train.boxes(0)[0].w > 0.0);
     for bad_box in [BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), BBox::new(0, 0.75, 0.5, 2.0f32.powi(-24), 0.2)] {
-        let mut bd = dst.clone();
-        let mut e = bd.train.entries()[0].clone();
-        e.boxes = vec![bad_box];
-        bd.train = FileDataset::new(Split::Train, vec!["dot".into()], vec![e]);
-        assert!(
-            write_merged(&[&bd], &t.join("bad_o"), &MergeConfig::default()).is_err()
-                && !t.join("bad_o").exists()
+        let bd = with_train_box(&dst, vec![bad_box]);
+        assert_err_uncreated(
+            write_merged(&[&bd], &t.join("bad_o"), &MergeConfig::default()),
+            &t.join("bad_o"),
         );
     }
     let mut ne = dst.train.entries()[0].clone();
@@ -335,9 +328,11 @@ fn merge_remap_filter_and_curation_edge_cases() {
 
     let sc = t.join("stale_coco");
     write_png(&sc.join("images/train/a.png"), 40, 40, [10; 3]);
-    write_json(
+    write_coco(
         &sc.join("annotations/instances_train.json"),
-        &json!({"images": [{"id": 1, "file_name": "a.png", "width": 1280, "height": 720}], "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": [100, 100, 200, 200], "area": 40000, "iscrowd": 0}], "categories": [{"id": 1, "name": "obj"}]}),
+        json!([cimg(1, "a.png", 1280, 720)]),
+        json!([{"id": 1, "image_id": 1, "category_id": 1, "bbox": [100, 100, 200, 200], "area": 40000, "iscrowd": 0}]),
+        json!([{"id": 1, "name": "obj"}]),
     );
     let uc = open_with(&sc, &OpenOptions { format: Format::Coco, verify_images: false }).unwrap();
     assert!(
@@ -413,8 +408,9 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
     write(&ar.join("images/val/s4_u.png"), "corrupt");
     assert_eq!(ads.audit_with(&AuditOptions::perceptual(6)).unreadable.len(), 1);
     let mut leg = serde_json::to_value(&ex).unwrap();
-    leg.as_object_mut().unwrap().remove("near_duplicate_groups");
-    leg.as_object_mut().unwrap().remove("near_duplicate_leakage");
+    for k in ["near_duplicate_groups", "near_duplicate_leakage"] {
+        leg.as_object_mut().unwrap().remove(k);
+    }
     assert!(serde_json::from_value::<AuditReport>(leg).unwrap().near_duplicate_groups.is_empty());
 
     // 2. Deduplication dry_run, materialization, keep & cross-split policies, unreadable & collision handling.
@@ -473,11 +469,13 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
     let (cs, co) = (t.join("c_src"), t.join("c_out"));
     let img_a = encode(&patterned_image(40, 32, 0), ImageFormat::Png).unwrap();
     let img_b = encode(&patterned_image(40, 32, 1), ImageFormat::Jpeg(90)).unwrap();
-    write(&cs.join("data.yaml"), "train: images/train\nnames:\n  0: circle\n");
-    write(&cs.join("images/train/good.png"), &img_a);
-    write(&cs.join("labels/train/good.txt"), "0 0.5 0.5 0.2 0.2\n");
-    write(&cs.join("images/train/broken.png"), "bad");
-    write(&cs.join("labels/train/broken.txt"), "0 0.5 0.5 0.2 0.2\n");
+    let yaml_1 = "train: images/train\nnames:\n  0: circle\n";
+    let b0 = Some("0 0.5 0.5 0.2 0.2\n");
+    write_yolo_encoded(
+        &cs,
+        yaml_1,
+        &[("train", "good.png", &img_a, b0), ("train", "broken.png", b"bad", b0)],
+    );
     let unv_c = open_with(&cs, &OpenOptions { verify_images: false, ..Default::default() }).unwrap();
     assert_eq!(
         write_deduplicated(&unv_c, &co, &DedupOptions { dry_run: true, ..Default::default() })
@@ -487,27 +485,27 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
         1
     );
     for perceptual in [true, false] {
-        assert!(
-            write_deduplicated(&unv_c, &co, &DedupOptions { perceptual, ..Default::default() }).is_err()
-                && !co.exists()
+        assert_err_uncreated(
+            write_deduplicated(&unv_c, &co, &DedupOptions { perceptual, ..Default::default() }),
+            &co,
         );
     }
 
     let (cols, colo) = (t.join("col_s"), t.join("col_o"));
-    write(&cols.join("data.yaml"), "train: images/train\nnames:\n  0: circle\n");
-    write(&cols.join("images/train/same.png"), &img_a);
-    write(&cols.join("labels/train/same.txt"), "0 0.5 0.5 0.2 0.2\n");
-    write(&cols.join("images/train/sub/same.jpg"), &img_b);
-    write(&cols.join("labels/train/sub/same.txt"), "0 0.4 0.4 0.2 0.2\n");
+    write_yolo_encoded(
+        &cols,
+        yaml_1,
+        &[("train", "same.png", &img_a, b0), ("train", "sub/same.jpg", &img_b, Some("0 0.4 0.4 0.2 0.2\n"))],
+    );
     let cr = write_deduplicated(&open(&cols).unwrap(), &colo, &DedupOptions::default()).unwrap();
     assert_eq!((cr.output_splits, cr.renamed_collisions), ([2, 0, 0], 2));
 
     let (tos, too) = (t.join("to_s"), t.join("to_o"));
-    write(&tos.join("data.yaml"), "train: images/train\ntest: images/test\nnames:\n  0: circle\n");
-    for sp in ["train", "test"] {
-        write(&tos.join(format!("images/{sp}/dup.png")), &img_a);
-        write(&tos.join(format!("labels/{sp}/dup.txt")), "0 0.5 0.5 0.2 0.2\n");
-    }
+    write_yolo_encoded(
+        &tos,
+        "train: images/train\ntest: images/test\nnames:\n  0: circle\n",
+        &[("train", "dup.png", &img_a, b0), ("test", "dup.png", &img_a, b0)],
+    );
     assert!(
         write_deduplicated(
             &open(&tos).unwrap(),

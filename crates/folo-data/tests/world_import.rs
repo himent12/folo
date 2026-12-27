@@ -1,42 +1,16 @@
+mod common;
+
+use common::world::{assert_world_clean as assert_clean, make_ep, synth_frame, write_frames};
+use common::{save_img, write};
 use folo_data::world::{
     ActionLogMapping, ActionSpace, DoneFlag, EnvConfig, FlipActionMap, FrameCodec, ResizeMode,
-    SequenceAugmentConfig, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldCheckOptions,
-    WorldDataset, WorldImportConfig, WorldStorage, check_world, chunk_episode_ranges, create_env,
-    import_episodes_jsonl, import_frames_with_log, import_video_passive, import_video_with_log,
-    infer_flip_action_map, open_world,
+    SequenceAugmentConfig, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldDataset,
+    WorldImportConfig, WorldStorage, chunk_episode_ranges, create_env, import_episodes_jsonl,
+    import_frames_with_log, import_video_passive, import_video_with_log, infer_flip_action_map, open_world,
 };
-use folo_data::{DataError, Image, ImageFormat, write_image};
+use folo_data::{DataError, ImageFormat};
 use folo_test_support::TestDir;
 use std::path::{Path, PathBuf};
-
-fn synth_frame(w: u32, h: u32, tag: u8) -> Image {
-    let mut img = Image::new(w, h, [tag.wrapping_mul(19), tag.wrapping_mul(41), 255 - tag.wrapping_mul(13)]);
-    img.fill_rect(3, 3, (w as i64 - 3).max(4), (h as i64 - 3).max(4), [tag, 120, 255 - tag]);
-    img
-}
-
-fn write_frames(dir: &Path, count: usize, w: u32, h: u32, base: u8) {
-    std::fs::create_dir_all(dir).unwrap();
-    for i in 0..count {
-        write_image(
-            &synth_frame(w, h, base.wrapping_add((i as u8).wrapping_mul(7))),
-            &dir.join(format!("{i:06}.png")),
-            ImageFormat::Png,
-        )
-        .unwrap();
-    }
-}
-
-fn make_ep(dir: &Path, n: usize, w: u32, h: u32, base: u8, log_name: &str, log_body: &str) {
-    write_frames(&dir.join("frames"), n, w, h, base);
-    std::fs::write(dir.join(log_name), log_body).unwrap();
-}
-
-fn assert_clean(out: &Path) {
-    assert!(!out.join(folo_data::unfinished::MARKER).exists());
-    let chk = check_world(out, &WorldCheckOptions::default()).unwrap();
-    assert!(chk.is_clean(), "issues: {:?}", chk.issues);
-}
 
 #[cfg(windows)]
 fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
@@ -49,7 +23,7 @@ fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
          copy /Y \"{}\\*.png\" \"!OUTDIR!\" >nul\r\n",
         pre_frames.display()
     );
-    std::fs::write(&stub, script).unwrap();
+    write(&stub, script);
     stub
 }
 
@@ -63,7 +37,7 @@ fn create_ffmpeg_stub(tmp: &TestDir, pre_frames: &Path) -> PathBuf {
          last=\"$arg\"\ndone\ncp \"{}\"/*.png \"$(dirname \"$last\")/\"\n",
         pre_frames.display()
     );
-    std::fs::write(&stub, script).unwrap();
+    write(&stub, script);
     let mut p = std::fs::metadata(&stub).unwrap().permissions();
     p.set_mode(0o755);
     std::fs::set_permissions(&stub, p).unwrap();
@@ -100,8 +74,7 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     );
     assert_eq!(r1.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![1, 0, 2] }));
     assert_clean(&o1);
-    let ds1 = open_world(&o1).unwrap();
-    let tr1 = ds1.train.get_transitions(0).unwrap();
+    let tr1 = open_world(&o1).unwrap().train.get_transitions(0).unwrap();
     assert_eq!(
         (tr1.actions_discrete, tr1.rewards, tr1.dones),
         (
@@ -114,7 +87,7 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     // 2. CSV discrete ints -> loose JPEG frames + Letterbox resize + meta.json.
     let s2 = tmp.join("ep_ints");
     make_ep(&s2, 4, 32, 20, 40, "actions.csv", "action,reward,done\n0,0.0,0\n2,1.5,false\n1,-0.5,2\n");
-    std::fs::write(s2.join("meta.json"), r#"{"source":"unit"}"#).unwrap();
+    write(&s2.join("meta.json"), r#"{"source":"unit"}"#);
     let o2 = tmp.join("o2");
     let r2 = import_frames_with_log(
         &s2,
@@ -134,10 +107,15 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     assert_clean(&o2);
     let ds2 = open_world(&o2).unwrap();
     let tr2 = ds2.train.get_transitions(0).unwrap();
-    assert_eq!(tr2.actions_discrete, vec![0, 2, 1]);
-    assert_eq!(tr2.rewards, Some(vec![0.0, 1.5, -0.5]));
-    assert_eq!(tr2.dones, Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Truncated]));
-    assert_eq!(ds2.train.get_meta_json(0).unwrap().as_deref(), Some(r#"{"source":"unit"}"#));
+    assert_eq!(
+        (tr2.actions_discrete, tr2.rewards, tr2.dones, ds2.train.get_meta_json(0).unwrap().as_deref()),
+        (
+            vec![0, 2, 1],
+            Some(vec![0.0, 1.5, -0.5]),
+            Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Truncated]),
+            Some(r#"{"source":"unit"}"#)
+        )
+    );
 
     // 3. JSONL continuous arrays (RawRgb24 + CenterCrop) & CSV multi-col continuous (`steer,throttle`).
     let s3 = tmp.join("ep_jsonl");
@@ -258,10 +236,13 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
     let gym = tmp.join("gym");
     write_frames(&gym.join("frames/ep0"), 4, 20, 20, 11);
     write_frames(&gym.join("frames/ep1"), 4, 20, 20, 91);
-    std::fs::write(gym.join("episodes.jsonl"), concat!(
-        "{\"episode_id\":\"gym_0\",\"frames_dir\":\"frames/ep0\",\"actions\":[\"left\",\"right\",\"left\"],\"rewards\":[0.0,1.0,0.0],\"terminated\":[false,false,true],\"truncated\":[false,false,false]}\n",
-        "{\"episode_id\":\"gym_1\",\"frames\":[\"frames/ep1/000000.png\",\"frames/ep1/000001.png\",\"frames/ep1/000002.png\",\"frames/ep1/000003.png\"],\"actions\":[\"right\",\"stay\",\"right\"],\"rewards\":[0.5,0.5,0.5],\"terminated\":[false,false,false],\"truncated\":[false,false,true]}\n"
-    )).unwrap();
+    write(
+        &gym.join("episodes.jsonl"),
+        concat!(
+            "{\"episode_id\":\"gym_0\",\"frames_dir\":\"frames/ep0\",\"actions\":[\"left\",\"right\",\"left\"],\"rewards\":[0.0,1.0,0.0],\"terminated\":[false,false,true],\"truncated\":[false,false,false]}\n",
+            "{\"episode_id\":\"gym_1\",\"frames\":[\"frames/ep1/000000.png\",\"frames/ep1/000001.png\",\"frames/ep1/000002.png\",\"frames/ep1/000003.png\"],\"actions\":[\"right\",\"stay\",\"right\"],\"rewards\":[0.5,0.5,0.5],\"terminated\":[false,false,false],\"truncated\":[false,false,true]}\n"
+        ),
+    );
     let og = tmp.join("og");
     assert_eq!(
         import_episodes_jsonl(&gym, &og, &WorldImportConfig { val_fraction: 0.0, ..Default::default() })
@@ -273,13 +254,14 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
 
     let lr = tmp.join("lr");
     write_frames(&lr.join("frames"), 8, 16, 16, 5);
-    std::fs::create_dir_all(lr.join("meta")).unwrap();
-    std::fs::write(
-        lr.join("meta/episodes.jsonl"),
+    write(
+        &lr.join("meta/episodes.jsonl"),
         "{\"episode_index\":0,\"length\":4}\n{\"episode_index\":1,\"length\":4}\n",
-    )
-    .unwrap();
-    std::fs::write(lr.join("actions.csv"), "episode_index,frame_path,steer_cmd,gas_cmd,rew,is_done\n0,frames/000000.png,-0.5,0.8,0.1,0\n0,frames/000001.png,0.0,0.9,0.2,0\n0,frames/000002.png,0.6,0.7,0.3,1\n0,frames/000003.png,0.0,0.0,0.0,1\n1,frames/000004.png,0.4,0.6,0.0,0\n1,frames/000005.png,-0.2,0.5,0.5,0\n1,frames/000006.png,-0.6,0.4,1.0,2\n1,frames/000007.png,0.0,0.0,0.0,2\n").unwrap();
+    );
+    write(
+        &lr.join("actions.csv"),
+        "episode_index,frame_path,steer_cmd,gas_cmd,rew,is_done\n0,frames/000000.png,-0.5,0.8,0.1,0\n0,frames/000001.png,0.0,0.9,0.2,0\n0,frames/000002.png,0.6,0.7,0.3,1\n0,frames/000003.png,0.0,0.0,0.0,1\n1,frames/000004.png,0.4,0.6,0.0,0\n1,frames/000005.png,-0.2,0.5,0.5,0\n1,frames/000006.png,-0.6,0.4,1.0,2\n1,frames/000007.png,0.0,0.0,0.0,2\n",
+    );
     let ol = tmp.join("ol");
     let rl = import_episodes_jsonl(
         &lr,
@@ -311,10 +293,12 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
             && chunk_episode_ranges(10, 4, 3).is_err()
     );
 
-    let vid = tmp.join("rec.mp4");
-    let vlog = tmp.join("vlog.csv");
-    std::fs::write(&vid, b"stub").unwrap();
-    std::fs::write(&vlog, "action,reward,done\nleft,0,0\nright,1,0\nstay,0.5,0\nleft,0,0\nright,1,0\nstay,0.5,0\nleft,0,0\nright,1,0\nleft,2,1\n").unwrap();
+    let (vid, vlog) = (tmp.join("rec.mp4"), tmp.join("vlog.csv"));
+    write(&vid, b"stub");
+    write(
+        &vlog,
+        "action,reward,done\nleft,0,0\nright,1,0\nstay,0.5,0\nleft,0,0\nright,1,0\nstay,0.5,0\nleft,0,0\nright,1,0\nleft,2,1\n",
+    );
     let err = import_video_with_log(
         &vid,
         &vlog,
@@ -343,9 +327,8 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
         chunk_overlap: 0,
         episode_prefix: Some("rec".into()),
     };
-    let ov = tmp.join("ov");
+    let (ov, ov_passive) = (tmp.join("ov"), tmp.join("ov_passive"));
     let logged = import_video_with_log(&vid, &vlog, &ov, &config).unwrap();
-    let ov_passive = tmp.join("ov_passive");
     config.episode_prefix = Some("passive_rec".into());
     let passive = import_video_passive(&vid, &ov_passive, &config).unwrap();
     for (dir, report) in [(&ov, &logged), (&ov_passive, &passive)] {
@@ -359,14 +342,14 @@ fn multi_episode_split_episodes_jsonl_lerobot_and_video_import() {
 
     let dl = open_world(&ov).unwrap();
     assert!(dl.train.has_rewards() && dl.train.has_dones());
-    let logged_meta = dl.train.get_meta_json(0).unwrap().unwrap();
-    assert!(!logged_meta.contains("\"passive\""));
+    assert!(!dl.train.get_meta_json(0).unwrap().unwrap().contains("\"passive\""));
     assert_eq!(passive.inferred_flip_action_map, Some(FlipActionMap::Discrete { perm: vec![0] }));
     let dp = open_world(&ov_passive).unwrap();
     assert_eq!(dp.manifest.action_space, ActionSpace::Discrete { names: vec!["noop".into()] });
     assert!(!dp.train.has_rewards() && !dp.train.has_dones());
-    let ep_meta = dp.train.get_meta_json(0).unwrap().expect("passive episode metadata");
-    assert!(ep_meta.contains("\"passive\":true"));
+    assert!(
+        dp.train.get_meta_json(0).unwrap().expect("passive episode metadata").contains("\"passive\":true")
+    );
 }
 
 #[test]
@@ -415,14 +398,14 @@ fn infer_flip_action_map_and_import_validation_regressions() {
         infer_flip_action_map(&cd),
         Some(FlipActionMap::Discrete { perm: vec![0, 2, 1, 4, 3, 6, 5, 8, 7] })
     );
-    assert_eq!(
-        infer_flip_action_map(&ActionSpace::Discrete { names: vec!["noop".into(), "left".into()] }),
-        None
-    );
-    assert_eq!(
-        infer_flip_action_map(&ActionSpace::Discrete { names: vec!["noop".into(), "fire".into()] }),
-        None
-    );
+    for names in [vec!["noop", "left"], vec!["noop", "fire"]] {
+        assert_eq!(
+            infer_flip_action_map(&ActionSpace::Discrete {
+                names: names.into_iter().map(Into::into).collect()
+            }),
+            None
+        );
+    }
     let cc = ActionSpace::Continuous {
         dim: 9,
         names: ["Steering", "throttle", "dx", "vx", "yaw", "turn", "pan", "x", "pitch"]
@@ -460,7 +443,10 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     let sd = tmp.join("inline_steps");
     write_frames(&sd.join("imgs"), 3, 20, 20, 22);
     let mf = sd.join("episodes.jsonl");
-    std::fs::write(&mf, "{\"id\":\"step_ep\",\"steps\":[{\"frame\":\"imgs/000000.png\",\"cmd\":[0.2,-0.1],\"reward\":1.0,\"done\":0},{\"frame\":\"imgs/000001.png\",\"next_frame\":\"imgs/000002.png\",\"cmd\":[-0.4,0.5],\"reward\":2.0,\"done\":1}]}\n").unwrap();
+    write(
+        &mf,
+        "{\"id\":\"step_ep\",\"steps\":[{\"frame\":\"imgs/000000.png\",\"cmd\":[0.2,-0.1],\"reward\":1.0,\"done\":0},{\"frame\":\"imgs/000001.png\",\"next_frame\":\"imgs/000002.png\",\"cmd\":[-0.4,0.5],\"reward\":2.0,\"done\":1}]}\n",
+    );
     let os = tmp.join("os");
     assert_eq!(
         import_episodes_jsonl(
@@ -478,16 +464,10 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     assert_clean(&os);
 
     let mx = tmp.join("mixed_res");
-    std::fs::create_dir_all(mx.join("frames")).unwrap();
     for (i, w) in [(0, 16), (1, 24), (2, 16)] {
-        write_image(
-            &synth_frame(w, 16, i as u8 + 1),
-            &mx.join(format!("frames/{i:06}.png")),
-            ImageFormat::Png,
-        )
-        .unwrap();
+        save_img(&synth_frame(w, 16, i as u8 + 1), &mx.join(format!("frames/{i:06}.png")), ImageFormat::Png);
     }
-    std::fs::write(mx.join("actions.csv"), "action\n0\n1\n").unwrap();
+    write(&mx.join("actions.csv"), "action\n0\n1\n");
     assert!(
         import_frames_with_log(&mx, &tmp.join("om_err"), &cfg0)
             .unwrap_err()
@@ -509,12 +489,13 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     // 3. Path traversal rejection & grouped flat CSV timestamp sorting with 1:1 frame_path.
     write_frames(&tmp.join("outside"), 2, 16, 16, 50);
     let tj = tmp.join("tj");
-    std::fs::create_dir_all(&tj).unwrap();
-    std::fs::write(tj.join("episodes.jsonl"), "{\"episode_id\":\"e0\",\"frames\":[\"../outside/000000.png\",\"../outside/000001.png\"],\"actions\":[0]}\n").unwrap();
+    write(
+        &tj.join("episodes.jsonl"),
+        "{\"episode_id\":\"e0\",\"frames\":[\"../outside/000000.png\",\"../outside/000001.png\"],\"actions\":[0]}\n",
+    );
     assert!(import_episodes_jsonl(&tj, &tmp.join("otj"), &cfg0).unwrap_err().to_string().contains("escapes"));
     let tf = tmp.join("tf");
-    std::fs::create_dir_all(&tf).unwrap();
-    std::fs::write(tf.join("actions.csv"), "episode_id,action\n../outside,0\n../outside,1\n").unwrap();
+    write(&tf.join("actions.csv"), "episode_id,action\n../outside,0\n../outside,1\n");
     assert!(
         import_episodes_jsonl(&tf, &tmp.join("otf"), &cfg0)
             .unwrap_err()
@@ -660,8 +641,7 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     let onf = tmp.join("onf");
     import_episodes_jsonl(&nf, &onf, &cfg0).unwrap();
     let dsnf = open_world(&onf).unwrap();
-    assert_eq!(dsnf.train.get_meta_json(0).unwrap(), None);
-    assert_eq!(dsnf.train.episode_len(0), 2);
+    assert_eq!((dsnf.train.get_meta_json(0).unwrap(), dsnf.train.episode_len(0)), (None, 2));
     assert_eq!(
         dsnf.train.get_frame(0, 1).unwrap().data,
         folo_data::decode(&std::fs::read(nf.join("frames/000001.png")).unwrap()).unwrap().data

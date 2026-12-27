@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 #[test]
 fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
@@ -71,21 +71,18 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
         "path: ../x\ntrain: images/train\nnames: [paddle, ball]\n",
     ] {
         let d = TestDir::new("wb-bad-yaml");
-        std::fs::write(d.path().join("data.yaml"), yaml).unwrap();
+        common::write(&d.path().join("data.yaml"), yaml);
         assert!(
             export_world_split_to_yolo(lw.path(), "val", d.path(), 1).is_err()
                 && !d.path().join("images").exists()
         );
     }
     let d_et = TestDir::new("wb-empty-train");
-    std::fs::write(d_et.path().join("data.yaml"), "train: images/train\nnames:\n  0: paddle\n  1: ball\n")
-        .unwrap();
+    common::write(&d_et.path().join("data.yaml"), "train: images/train\nnames:\n  0: paddle\n  1: ball\n");
     assert!(export_world_split_to_yolo(lw.path(), "test", d_et.path(), 1).is_err());
-    std::fs::create_dir_all(d_et.path().join("images/train")).unwrap();
-    std::fs::write(d_et.path().join("images/train/README.txt"), "x").unwrap();
+    common::write(&d_et.path().join("images/train/README.txt"), "x");
     assert!(export_world_split_to_yolo(lw.path(), "test", d_et.path(), 1).is_err());
-    write_image(&Image::new(16, 16, [80; 3]), &d_et.path().join("images/train/a.png"), ImageFormat::Png)
-        .unwrap();
+    common::save_img(&Image::new(16, 16, [80; 3]), &d_et.path().join("images/train/a.png"), ImageFormat::Png);
     assert_eq!(export_world_split_to_yolo(lw.path(), "test", d_et.path(), 1).unwrap(), 2);
 
     // Lockfile enforcement & multi-thread race.
@@ -93,7 +90,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     export_world_split_to_yolo(lw.path(), "train", d_lk.path(), 1).unwrap();
     let lock = d_lk.path().join(".folo-export.lock");
     assert!(!lock.exists());
-    std::fs::write(&lock, "pid=999\n").unwrap();
+    common::write(&lock, "pid=999\n");
     assert!(
         export_world_split_to_yolo(lw.path(), "val", d_lk.path(), 1)
             .unwrap_err()
@@ -118,24 +115,31 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     // Duplicate episode IDs rejected in export.
     let (d_dup, d_dup_out) = (TestDir::new("wb-dup"), TestDir::new("wb-dup-out"));
     for sub in ["a", "b"] {
-        let ep = d_dup.path().join("episodes").join(sub).join("dup_ep");
-        std::fs::create_dir_all(ep.join("frames")).unwrap();
-        for f in 0..2 {
-            write_image(
-                &Image::new(16, 16, [42; 3]),
-                &ep.join(format!("frames/{f:06}.png")),
-                ImageFormat::Png,
-            )
-            .unwrap();
-        }
-        std::fs::write(ep.join("steps.jsonl"), "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n")
-            .unwrap();
+        write_loose_ep(
+            &d_dup.path().join(format!("episodes/{sub}/dup_ep")),
+            &[Some(Image::new(16, 16, [42; 3])), Some(Image::new(16, 16, [42; 3]))],
+            "{\"action\":0,\"reward\":0.0,\"done\":\"running\"}\n",
+            None,
+        );
     }
-    std::fs::write(d_dup.path().join("world.yaml"), "format_version: 1\nstorage: frames\ncodec: png\nfps: 15.0\nresolution: [16, 16]\naction_space:\n  kind: discrete\n  names: [noop]\nhas_rewards: true\nhas_dones: true\nsplits:\n  train:\n    - episodes/a\n    - episodes/b\n").unwrap();
-    let mut deps = BTreeMap::new();
-    deps.insert("dup_ep".into(), vec![vec![], vec![]]);
-    save_world_boxes(d_dup.path(), "train", &WorldBoxSidecar { classes: vec!["obj".into()], episodes: deps })
-        .unwrap();
+    write_discrete_world_manifest(
+        d_dup.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [16, 16],
+        &["noop"],
+        true,
+        WorldSplits { train: vec!["episodes/a".into(), "episodes/b".into()], val: vec![], test: vec![] },
+    );
+    save_world_boxes(
+        d_dup.path(),
+        "train",
+        &WorldBoxSidecar {
+            classes: vec!["obj".into()],
+            episodes: BTreeMap::from([("dup_ep".into(), vec![vec![], vec![]])]),
+        },
+    )
+    .unwrap();
     assert!(
         export_world_split_to_yolo(d_dup.path(), "train", d_dup_out.path(), 1)
             .unwrap_err()
@@ -151,7 +155,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     assert_eq!(pds.train.load_boxes().unwrap(), load_world_boxes(lw.path(), "train").unwrap());
     let mut tar_bytes = Vec::new();
     assert_eq!(pack_world(&pds, &mut tar_bytes).unwrap(), packed_world_len(&pds).unwrap());
-    tar::Archive::new(tar_bytes.as_slice()).unpack(unp_d.path()).unwrap();
+    common::unpack_tar(&tar_bytes, unp_d.path());
     assert_eq!(open_world(unp_d.path()).unwrap().val.load_boxes().unwrap(), pds.val.load_boxes().unwrap());
 
     let src_ds = open_world(w_dir.path()).unwrap();
@@ -190,12 +194,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     #[cfg(windows)]
     assert!(
         std::os::windows::fs::symlink_file(&out_f, &sc_p).is_ok()
-            || std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&sc_p)
-                .arg(outside.path())
-                .output()
-                .is_ok_and(|o| o.status.success())
+            || common::link_folder(&sc_p, outside.path()).is_ok()
     );
     let sds = open_world(sym_w.path()).unwrap();
     assert!(packed_world_len(&sds).unwrap_err().to_string().contains("outside"));

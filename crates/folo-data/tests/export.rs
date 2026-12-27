@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_boxes_close, assert_ds, assert_no_tmp_files, try_symlink_file, with_exif_orientation,
-    write, write_png, write_yolo_ds,
+    TempDir, assert_boxes_close, assert_ds, assert_err_uncreated, assert_no_tmp_files, try_symlink_file,
+    with_exif_orientation, with_train_box, write, write_png, write_yolo_ds, write_yolo_encoded,
 };
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
@@ -17,12 +17,11 @@ use folo_data::{
 use std::path::Path;
 
 fn make_yolo_fixture(root: &Path, tricky: bool) {
-    if tricky {
-        write_yolo_ds(
-            root,
+    let (yaml, items) = if tricky {
+        (
             "train: images/train\nval: images/val\ntest: images/test\n\
              names:\n  0: \"cat & dog\"\n  1: \"A<B>\"\n  2: \"bird's \\\"nest\\\"\"\n  3: \"unused_class\"\n",
-            &[
+            [
                 (
                     "train",
                     "a&b'c.png",
@@ -35,12 +34,11 @@ fn make_yolo_fixture(root: &Path, tricky: bool) {
                 ("val", "A&B'C.png", (20, 30), [100, 100, 10], Some("1 0.5 0.5 0.4 0.4\n")),
                 ("test", "t0.png", (24, 24), [10, 100, 100], Some("2 0.5 0.5 0.5 0.25\n")),
             ],
-        );
+        )
     } else {
-        write_yolo_ds(
-            root,
+        (
             "train: images/train\nval: images/val\ntest: images/test\nnames: [cat, dog, bird]\n",
-            &[
+            [
                 (
                     "train",
                     "a/Frame.png",
@@ -53,8 +51,9 @@ fn make_yolo_fixture(root: &Path, tricky: bool) {
                 ("val", "v0.png", (20, 30), [100, 100, 10], Some("1 0.5 0.5 0.4 0.4\n")),
                 ("test", "t0.png", (24, 24), [10, 100, 100], Some("2 0.5 0.5 0.5 0.25\n")),
             ],
-        );
-    }
+        )
+    };
+    write_yolo_ds(root, yaml, &items);
 }
 
 #[test]
@@ -167,27 +166,27 @@ fn export_coco_modes_determinism_validation_decoy_and_symlink() {
     // Invalid inputs rejected before writing.
     let mut ds_1 = open(&src).unwrap();
     ds_1.val = FileDataset::new(Split::Val, ds_1.classes.clone(), vec![]);
-    let no_val = t.join("no-val");
-    assert!(
-        export_coco(&ds_1, &no_val, &CocoExportOptions { splits: vec![Split::Val], ..Default::default() })
-            .is_err()
-            && !no_val.exists()
+    assert_err_uncreated(
+        export_coco(
+            &ds_1,
+            &t.join("no-val"),
+            &CocoExportOptions { splits: vec![Split::Val], ..Default::default() },
+        ),
+        &t.join("no-val"),
     );
     let occ = t.join("occ");
     write(&occ.join("keep.txt"), "hi");
     assert!(export_coco(&ds_1, &occ, &CocoExportOptions::default()).is_err());
     let mut bad_cls = ds_1.clone();
     bad_cls.classes.clear();
-    assert!(
-        export_coco(&bad_cls, &t.join("bad-cls"), &CocoExportOptions::default()).is_err()
-            && !t.join("bad-cls").exists()
+    assert_err_uncreated(
+        export_coco(&bad_cls, &t.join("bad-cls"), &CocoExportOptions::default()),
+        &t.join("bad-cls"),
     );
-    let mut e = ds_1.train.entries()[0].clone();
-    e.boxes = vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)];
-    ds_1.train = FileDataset::new(Split::Train, ds_1.classes.clone(), vec![e]);
-    assert!(
-        export_coco(&ds_1, &t.join("bad-nan"), &CocoExportOptions::default()).is_err()
-            && !t.join("bad-nan").exists()
+    let ds_nan = with_train_box(&ds_1, vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)]);
+    assert_err_uncreated(
+        export_coco(&ds_nan, &t.join("bad-nan"), &CocoExportOptions::default()),
+        &t.join("bad-nan"),
     );
 
     // Reference mode decoy disambiguation & missing source error.
@@ -347,56 +346,42 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     );
     let ds1 = open(&s1).unwrap();
     let occ = t.join("v-occ");
-    std::fs::create_dir_all(&occ).unwrap();
-    std::fs::write(occ.join("keep.txt"), "x").unwrap();
+    write(&occ.join("keep.txt"), "x");
     assert!(export_voc(&ds1, &occ, &VocExportOptions::default()).is_err());
-    assert!(
+    assert_err_uncreated(
         export_voc(
             &ds1,
             &t.join("v-no-val"),
-            &VocExportOptions { splits: vec![Split::Val], ..Default::default() }
-        )
-        .is_err()
-            && !t.join("v-no-val").exists()
+            &VocExportOptions { splits: vec![Split::Val], ..Default::default() },
+        ),
+        &t.join("v-no-val"),
     );
     for bad in ["", " lead", "a\nb", "bad\x01c", "\u{feff}dog"] {
         let mut bd = ds1.clone();
         bd.classes = vec![bad.into()];
-        assert!(
-            export_voc(&bd, &t.join("v-bad-cls"), &VocExportOptions::default()).is_err()
-                && !t.join("v-bad-cls").exists()
+        assert_err_uncreated(
+            export_voc(&bd, &t.join("v-bad-cls"), &VocExportOptions::default()),
+            &t.join("v-bad-cls"),
         );
     }
     let mut dup = ds1.clone();
     dup.classes = vec!["car".into(), "car".into()];
-    assert!(
-        export_voc(&dup, &t.join("v-dup"), &VocExportOptions::default()).is_err()
-            && !t.join("v-dup").exists()
-    );
+    assert_err_uncreated(export_voc(&dup, &t.join("v-dup"), &VocExportOptions::default()), &t.join("v-dup"));
     for bf in ["", " pad", "a\nb", "bad\x07"] {
-        assert!(
+        assert_err_uncreated(
             export_voc(
                 &ds1,
                 &t.join("v-bf"),
-                &VocExportOptions { folder: Some(bf.into()), ..Default::default() }
-            )
-            .is_err()
-                && !t.join("v-bf").exists()
+                &VocExportOptions { folder: Some(bf.into()), ..Default::default() },
+            ),
+            &t.join("v-bf"),
         );
     }
     let mut oob = ds1.clone();
     oob.classes.clear();
-    assert!(
-        export_voc(&oob, &t.join("v-oob"), &VocExportOptions::default()).is_err()
-            && !t.join("v-oob").exists()
-    );
-    let mut nd = ds1.clone();
-    let mut e = nd.train.entries()[0].clone();
-    e.boxes = vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)];
-    nd.train = FileDataset::new(Split::Train, ds1.classes.clone(), vec![e]);
-    assert!(
-        export_voc(&nd, &t.join("v-nan"), &VocExportOptions::default()).is_err() && !t.join("v-nan").exists()
-    );
+    assert_err_uncreated(export_voc(&oob, &t.join("v-oob"), &VocExportOptions::default()), &t.join("v-oob"));
+    let nd = with_train_box(&ds1, vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)]);
+    assert_err_uncreated(export_voc(&nd, &t.join("v-nan"), &VocExportOptions::default()), &t.join("v-nan"));
 
     // Long colliding stems + leading BOM filename.
     let lb = t.join("long_bom");
@@ -418,7 +403,6 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
 
     // Perceptual dHash brightness / EXIF / VOC round-trip audit.
     let dy = t.join("dhash-y");
-    write(&dy.join("data.yaml"), "train: images/train\nval: images/val\nnames: [obj]\n");
     let synth = SyntheticDataset::new(
         SyntheticConfig { images: 8, imgsz: 160, seed: 2026, ..Default::default() },
         Split::Train,
@@ -427,8 +411,6 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     let (sa, sb, sd) =
         (synth.get(0).unwrap().image, synth.get(1).unwrap().image, synth.get(3).unwrap().image);
     let a_png = encode(&sa, ImageFormat::Png).unwrap();
-    write(&dy.join("images/train/a.png"), &a_png);
-    write(&dy.join("images/train/a_copy.png"), &a_png);
     let a_br = encode(
         &Image {
             width: sa.width,
@@ -438,15 +420,25 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
         ImageFormat::Jpeg(82),
     )
     .unwrap();
-    write(&dy.join("images/val/a_bright.jpg"), &a_br);
+    let b_png = encode(&sb, ImageFormat::Png).unwrap();
+    let b_exif = with_exif_orientation(&encode(&sb.oriented(3), ImageFormat::Jpeg(85)).unwrap(), 3, false);
+    let d_png = encode(&sd, ImageFormat::Png).unwrap();
+    write_yolo_encoded(
+        &dy,
+        "train: images/train\nval: images/val\nnames: [obj]\n",
+        &[
+            ("train", "a.png", &a_png, None),
+            ("train", "a_copy.png", &a_png, None),
+            ("val", "a_bright.jpg", &a_br, None),
+            ("train", "b.png", &b_png, None),
+            ("val", "b_exif.jpg", &b_exif, None),
+            ("val", "distinct.png", &d_png, None),
+        ],
+    );
     let ha = dhash_image(&sa);
     assert_eq!((dhash_bytes(&a_png).unwrap(), dhash_file(&dy.join("images/train/a.png")).unwrap()), (ha, ha));
     assert!(hamming_distance(ha, dhash_bytes(&a_br).unwrap()) <= 6);
-    write(&dy.join("images/train/b.png"), encode(&sb, ImageFormat::Png).unwrap());
-    let b_exif = with_exif_orientation(&encode(&sb.oriented(3), ImageFormat::Jpeg(85)).unwrap(), 3, false);
-    write(&dy.join("images/val/b_exif.jpg"), &b_exif);
     assert!(hamming_distance(dhash_image(&sb), dhash_bytes(&b_exif).unwrap()) <= 4);
-    write(&dy.join("images/val/distinct.png"), encode(&sd, ImageFormat::Png).unwrap());
     assert!(hamming_distance(ha, dhash_image(&sd)) > 10);
     let dv = t.join("dhash-v");
     export_voc(&open(&dy).unwrap(), &dv, &VocExportOptions::default()).unwrap();

@@ -1,13 +1,13 @@
-#[path = "common/sequence.rs"]
-mod sequence;
+mod common;
 
+use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
+use common::world::{discrete_episode, discrete_world_ds};
 use folo_data::world::{
     ActionSpace, DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode,
     InMemoryWorldDataset, ResizeMode, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig,
     StartPadding, WindowSampling,
 };
 use folo_data::{CacheMode, Image, Split};
-use sequence::{assert_batches_bit_exact, collect_epoch, load_epoch};
 use std::sync::Arc;
 
 fn make_dataset(lengths: &[usize]) -> Arc<InMemoryWorldDataset> {
@@ -23,32 +23,21 @@ fn make_dataset(lengths: &[usize]) -> Arc<InMemoryWorldDataset> {
                     img
                 })
                 .collect();
-            InMemoryEpisode {
-                id: format!("ep-{e:02}"),
+            discrete_episode(
+                format!("ep-{e:02}"),
                 frames,
-                transitions: EpisodeTransitions {
-                    actions_discrete: (0..n - 1).map(|t| ((e + t) % 3) as u32).collect(),
-                    actions_continuous: Vec::new(),
-                    rewards: Some((0..n - 1).map(|t| (e as f32) * 10.0 + t as f32).collect()),
-                    dones: Some(
-                        (0..n - 1)
-                            .map(|t| if t + 2 == n { DoneFlag::Terminated } else { DoneFlag::Running })
-                            .collect(),
-                    ),
-                },
-                meta_json: None,
-            }
+                (0..n - 1).map(|t| ((e + t) % 3) as u32).collect(),
+                Some((0..n - 1).map(|t| (e as f32) * 10.0 + t as f32).collect()),
+                Some(
+                    (0..n - 1)
+                        .map(|t| if t + 2 == n { DoneFlag::Terminated } else { DoneFlag::Running })
+                        .collect(),
+                ),
+                None,
+            )
         })
         .collect();
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] },
-        fps: 15.0,
-        resolution: [24, 16],
-        has_rewards: true,
-        has_dones: true,
-        episodes,
-    })
+    discrete_world_ds([24, 16], &["stay", "left", "right"], true, true, episodes)
 }
 
 #[test]
@@ -290,27 +279,22 @@ fn terminal_oversample_repeats_only_terminated_and_is_worker_deterministic() {
     let make_ep = |id: &str, last_done: DoneFlag| {
         let mut dones = vec![DoneFlag::Running; 5];
         dones[4] = last_done;
-        InMemoryEpisode {
-            id: id.into(),
-            frames: (0..6).map(|t| Image::new(16, 16, [(t * 30) as u8, 50, 100])).collect(),
-            transitions: EpisodeTransitions {
-                actions_discrete: vec![0, 1, 2, 1, 0],
-                actions_continuous: Vec::new(),
-                rewards: Some(vec![0.0, 0.0, 0.0, 0.0, -1.0]),
-                dones: Some(dones),
-            },
-            meta_json: None,
-        }
+        discrete_episode(
+            id,
+            (0..6).map(|t| Image::new(16, 16, [(t * 30) as u8, 50, 100])).collect(),
+            vec![0, 1, 2, 1, 0],
+            Some(vec![0.0, 0.0, 0.0, 0.0, -1.0]),
+            Some(dones),
+            None,
+        )
     };
-    let ds = Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] },
-        fps: 15.0,
-        resolution: [16, 16],
-        has_rewards: true,
-        has_dones: true,
-        episodes: vec![make_ep("ep_term", DoneFlag::Terminated), make_ep("ep_trunc", DoneFlag::Truncated)],
-    });
+    let ds = discrete_world_ds(
+        [16, 16],
+        &["stay", "left", "right"],
+        true,
+        true,
+        vec![make_ep("ep_term", DoneFlag::Terminated), make_ep("ep_trunc", DoneFlag::Truncated)],
+    );
 
     for bad_os in [0usize, 65, usize::MAX] {
         assert!(

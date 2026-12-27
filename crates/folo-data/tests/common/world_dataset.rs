@@ -1,4 +1,6 @@
 //! In-memory world dataset with frame read counts and an optional box sidecar override.
+#![allow(dead_code)]
+
 use folo_data::world::{
     ActionSpace, EpisodeTransitions, InMemoryWorldDataset, WorldBoxSidecar, WorldDataset,
 };
@@ -9,16 +11,16 @@ use std::sync::{
 };
 
 /// Delegate to the in-memory dataset while recording frame reads.
-pub(super) struct TestWorld {
+pub struct TestWorld {
     inner: Arc<InMemoryWorldDataset>,
     sidecar: Option<WorldBoxSidecar>,
     /// Number of frame reads across all epochs and workers.
-    pub(super) get_frame_calls: AtomicUsize,
+    pub get_frame_calls: AtomicUsize,
 }
 
 impl TestWorld {
     /// Optionally supply a sidecar to exercise loader validation.
-    pub(super) fn new(inner: Arc<InMemoryWorldDataset>, sidecar: Option<WorldBoxSidecar>) -> Arc<Self> {
+    pub fn new(inner: Arc<InMemoryWorldDataset>, sidecar: Option<WorldBoxSidecar>) -> Arc<Self> {
         Arc::new(Self { inner, sidecar, get_frame_calls: AtomicUsize::new(0) })
     }
 }

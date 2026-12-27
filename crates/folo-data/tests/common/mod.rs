@@ -1,7 +1,14 @@
 //! Shared test helpers: temporary directories, dataset/image/XML/JSON fixtures, and consistency/box assertions.
 #![allow(dead_code)]
 
-use folo_data::{BBox, Image, ImageFormat, Sample, encode, write_image};
+pub mod loader;
+pub mod sequence;
+pub mod world;
+pub mod world_dataset;
+
+use folo_data::{
+    BBox, Dataset, FileDataset, Image, ImageFormat, LoadedDataset, Sample, Split, encode, write_image,
+};
 use folo_test_support::TestDir;
 use std::path::{Path, PathBuf};
 
@@ -77,10 +84,126 @@ pub fn write_yolo_ds(root: &Path, yaml: &str, items: &[YoloItem<'_>]) {
     }
 }
 
+/// Writes `data.yaml` (if non-empty) plus pre-encoded image byte blobs and optional label text.
+pub fn write_yolo_encoded(root: &Path, yaml: &str, items: &[(&str, &str, &[u8], Option<&str>)]) {
+    if !yaml.is_empty() {
+        write(&root.join("data.yaml"), yaml);
+    }
+    for &(split, name, bytes, lbl) in items {
+        write(&root.join(format!("images/{split}/{name}")), bytes);
+        if let Some(txt) = lbl {
+            let rel = Path::new(name);
+            let stem = rel.file_stem().unwrap().to_string_lossy();
+            let dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(p) => root.join(format!("labels/{split}")).join(p),
+                None => root.join(format!("labels/{split}")),
+            };
+            write(&dir.join(format!("{stem}.txt")), txt);
+        }
+    }
+}
+
+/// Builds a COCO image JSON object.
+pub fn cimg(id: impl Into<serde_json::Value>, f: &str, w: u32, h: u32) -> serde_json::Value {
+    serde_json::json!({"id": id.into(), "file_name": f, "width": w, "height": h})
+}
+
+/// Writes a COCO instances JSON document.
+pub fn write_coco(p: &Path, imgs: serde_json::Value, anns: serde_json::Value, cats: serde_json::Value) {
+    write_json(p, &serde_json::json!({"images": imgs, "annotations": anns, "categories": cats}));
+}
+
+/// Writes a Pascal VOC PNG image under `JPEGImages/` and its XML under `Annotations/`.
+pub fn write_voc_item(r: &Path, stem: &str, sz: (u32, u32), rgb: [u8; 3], objs: &[(&str, [f32; 4], bool)]) {
+    let img = format!("{stem}.png");
+    write_png(&r.join("JPEGImages").join(&img), sz.0, sz.1, rgb);
+    write(&r.join(format!("Annotations/{stem}.xml")), voc_xml(&img, Some(sz), objs));
+}
+
+/// Returns `(box_count, weights)` for the entry in `split` whose normalized path ends with `suffix`.
+#[track_caller]
+pub fn find_entry_weights(split: &FileDataset, suffix: &str) -> (usize, Option<Vec<f32>>) {
+    let idx = split
+        .entries()
+        .iter()
+        .position(|e| e.image.to_string_lossy().replace('\\', "/").ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing image matching {suffix}"));
+    (split.boxes(idx).len(), split.weights(idx).map(|w| w.to_vec()))
+}
+
+/// Clones `ds` with its train split's first entry boxes replaced by `boxes`.
+pub fn with_train_box(ds: &LoadedDataset, boxes: Vec<BBox>) -> LoadedDataset {
+    let mut out = ds.clone();
+    let mut e = out.train.entries()[0].clone();
+    e.boxes = boxes;
+    out.train = FileDataset::new(Split::Train, out.classes.clone(), vec![e]);
+    out
+}
+
 /// Asserts a [`LoadedDataset`]'s classes and split sizes match.
-pub fn assert_ds(ds: &folo_data::LoadedDataset, classes: &[&str], splits: [usize; 3]) {
+#[track_caller]
+pub fn assert_ds(ds: &LoadedDataset, classes: &[&str], splits: [usize; 3]) {
     assert_eq!(ds.classes, classes);
     assert_eq!(ds.split_sizes(), splits, "{:#?}", ds.report);
+}
+
+/// Asserts `res` is `Err` and `out_dir` was never created.
+#[track_caller]
+pub fn assert_err_uncreated<T, E>(res: Result<T, E>, out_dir: &Path) {
+    assert!(res.is_err(), "expected error for {}", out_dir.display());
+    assert!(!out_dir.exists(), "failed operation must not create {}", out_dir.display());
+}
+
+/// Asserts two `f32` slices match bit-for-bit (NaN-safe).
+#[track_caller]
+pub fn assert_f32_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+    assert!(got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()), "{ctx}: bit mismatch");
+}
+
+/// Asserts every box across `splits` matches between `a` and `b` within `tol`.
+#[track_caller]
+pub fn assert_splits_boxes_close(a: &LoadedDataset, b: &LoadedDataset, splits: &[Split], tol: f32) {
+    for &split in splits {
+        let (sa, sb) = (a.split(split), b.split(split));
+        assert_eq!(sa.len(), sb.len(), "split {split} len");
+        for i in 0..sa.len() {
+            assert_boxes_close(sa.boxes(i), sb.boxes(i), tol);
+        }
+    }
+}
+
+/// Unpacks an in-memory tar archive into `dir`.
+pub fn unpack_tar(bytes: &[u8], dir: &Path) {
+    tar::Archive::new(bytes).unpack(dir).unwrap();
+}
+
+/// 64-bit FNV-1a update helper.
+pub fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+    }
+    h
+}
+
+/// Creates a directory symlink (Unix) or NTFS junction (Windows).
+#[cfg(windows)]
+pub fn link_folder(link: &Path, target: &Path) -> Result<(), String> {
+    let o = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target].map(|p| p.to_string_lossy().replace('/', "\\")))
+        .output()
+        .map_err(|e| e.to_string())?;
+    o.status.success().then_some(()).ok_or_else(|| {
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+            .trim()
+            .to_string()
+    })
+}
+
+#[cfg(unix)]
+pub fn link_folder(link: &Path, target: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
 }
 
 /// Writes a minimal Pascal VOC `<annotation>` XML document.
@@ -132,6 +255,7 @@ pub fn with_exif_orientation(jpeg: &[u8], orientation: u16, big_endian: bool) ->
 }
 
 /// Asserts two box slices match in length, class, and coordinates within `tol`.
+#[track_caller]
 pub fn assert_boxes_close(a: &[BBox], b: &[BBox], tol: f32) {
     assert_eq!(a.len(), b.len(), "box count mismatch: {a:?} vs {b:?}");
     for (x, y) in a.iter().zip(b) {
@@ -143,6 +267,7 @@ pub fn assert_boxes_close(a: &[BBox], b: &[BBox], tol: f32) {
 }
 
 /// Asserts `dir` contains no leftover `.tmp` files.
+#[track_caller]
 pub fn assert_no_tmp_files(dir: &Path) {
     let leftover: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -225,6 +350,7 @@ pub fn random_rect_sample(seed: u64, w: u32, h: u32, n: usize) -> Sample {
 /// Checks that boxes and pixels agree:
 /// - every pixel that clearly has class `c`'s colour lies inside (within `tol` px of) a box of class `c`;
 /// - every box of reasonable size contains a decent share of its class colour (at least `min_fill`).
+#[track_caller]
 pub fn assert_consistent(s: &Sample, tol: f32, min_fill: f32, what: &str) {
     let (w, h) = (s.image.width, s.image.height);
     let px_boxes: Vec<(usize, [f32; 4])> =

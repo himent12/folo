@@ -2,8 +2,8 @@
 //! split policies, and deterministic collision-safe YOLO materialisation.
 
 use super::{ClassNormalize, build_normalized_map, remap_entry_boxes, unify_classes};
-use crate::convert::{format_yolo_labels, format_yolo_yaml, image_extension, mkdir};
-use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
+use crate::convert::{append_sidecar_row, format_yolo_labels, format_yolo_yaml, image_extension, mkdir};
+use crate::dataset::soft_scores::{SOFT_SCORES_FILE, validate_entry_weights};
 use crate::dataset::{ImageEntry, LoadReport, LoadedDataset, open};
 use crate::error::{DataError, Result};
 use crate::split::{SplitConfig, stratified_indices};
@@ -319,7 +319,7 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
     let claim = crate::unfinished::claim(out)?;
     let (mut split_counts, mut boxes, mut renamed_collisions) = ([0usize; 3], 0usize, 0usize);
     let mut yaml_splits = String::new();
-    let mut sidecar_rows: Vec<String> = Vec::new();
+    let mut sidecar = String::new();
 
     for split in Split::ALL {
         let items = splits[split as usize];
@@ -341,9 +341,11 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
                 if os_renamed && !already_renamed {
                     renamed_collisions += 1;
                 }
-                if let Some(ws) = item.entry().weights.as_deref().filter(|w| !w.is_empty()) {
-                    sidecar_rows.push(format_sidecar_row(&format!("images/{split}/{final_stem}{ext}"), ws)?);
-                }
+                append_sidecar_row(
+                    &mut sidecar,
+                    &format!("images/{split}/{final_stem}{ext}"),
+                    item.entry().weights.as_deref(),
+                )?;
             }
         } else {
             items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
@@ -356,9 +358,11 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
                 )
             })?;
             for (item, (stem, ext, _)) in items.iter().zip(&resolved) {
-                if let Some(ws) = item.entry().weights.as_deref().filter(|w| !w.is_empty()) {
-                    sidecar_rows.push(format_sidecar_row(&format!("images/{split}/{stem}{ext}"), ws)?);
-                }
+                append_sidecar_row(
+                    &mut sidecar,
+                    &format!("images/{split}/{stem}{ext}"),
+                    item.entry().weights.as_deref(),
+                )?;
             }
         }
 
@@ -370,13 +374,8 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
     let yaml = format_yolo_yaml(yaml_header, &yaml_splits, classes);
     mkdir(out)?;
     write_exclusive(&out.join("data.yaml"), yaml.as_bytes())?;
-    if !sidecar_rows.is_empty() {
-        let mut text = String::new();
-        for row in &sidecar_rows {
-            text.push_str(row);
-            text.push('\n');
-        }
-        write_exclusive(&out.join(SOFT_SCORES_FILE), text.as_bytes())?;
+    if !sidecar.is_empty() {
+        write_exclusive(&out.join(SOFT_SCORES_FILE), sidecar.as_bytes())?;
     }
     claim.finish()?;
     Ok((split_counts, boxes, renamed_collisions))

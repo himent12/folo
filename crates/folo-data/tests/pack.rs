@@ -28,7 +28,7 @@ fn round_trip(ds: &LoadedDataset, out: &std::path::Path) -> LoadedDataset {
     assert_eq!((written, packed_len(ds).unwrap()), (bytes.len() as u64, written));
     pack(ds, &mut again).unwrap();
     assert_eq!(again, bytes);
-    tar::Archive::new(bytes.as_slice()).unpack(out).unwrap();
+    common::unpack_tar(&bytes, out);
     let back = open(out).unwrap();
     assert!(back.format == Format::Yolo && back.report.issues.is_empty(), "{:?}", back.report.issues);
     back

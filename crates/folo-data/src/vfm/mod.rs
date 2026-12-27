@@ -291,30 +291,10 @@ impl VfmStore {
             if items.is_empty() {
                 return Err(DataError::Config("vfm_dir must not be empty".into()));
             }
-            let mut dirs = Vec::with_capacity(items.len());
-            for item in items {
-                let p = item.trim();
-                if p.is_empty() {
-                    return Err(DataError::Config(format!(
-                        "vfm_dir `{spec}` contains an empty entry in its directory list"
-                    )));
-                }
-                dirs.push(PathBuf::from(p));
-            }
-            return Ok(dirs);
+            return parse_dir_list(items.iter().map(String::as_str), spec, "directory list");
         }
         if trimmed.contains(',') {
-            let mut dirs = Vec::new();
-            for part in trimmed.split(',') {
-                let p = part.trim();
-                if p.is_empty() {
-                    return Err(DataError::Config(format!(
-                        "vfm_dir `{spec}` contains an empty entry in its comma-separated directory list"
-                    )));
-                }
-                dirs.push(PathBuf::from(p));
-            }
-            return Ok(dirs);
+            return parse_dir_list(trimmed.split(','), spec, "comma-separated directory list");
         }
         Ok(vec![PathBuf::from(trimmed)])
     }
@@ -381,23 +361,9 @@ impl VfmStore {
             for (slot, raw) in bank.meta.files.iter().enumerate() {
                 let loc = VfmLoc { bank: bank_idx, slot };
                 let norm = normalize_slashes(raw);
-                exact_map
-                    .entry(norm.clone())
-                    .and_modify(|existing| {
-                        if *existing != Some(loc) {
-                            *existing = None;
-                        }
-                    })
-                    .or_insert(Some(loc));
+                insert_unique_loc(&mut exact_map, norm.clone(), loc);
                 if let Some(fname) = basename_of(&norm) {
-                    basename_map
-                        .entry(fname.to_string())
-                        .and_modify(|existing| {
-                            if *existing != Some(loc) {
-                                *existing = None;
-                            }
-                        })
-                        .or_insert(Some(loc));
+                    insert_unique_loc(&mut basename_map, fname.to_string(), loc);
                 }
             }
         }
@@ -494,6 +460,35 @@ impl VfmStore {
             b.reads.store(0, Ordering::Relaxed);
         }
     }
+}
+
+fn parse_dir_list<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    spec: &str,
+    kind: &str,
+) -> Result<Vec<PathBuf>> {
+    items
+        .into_iter()
+        .map(|item| {
+            let p = item.trim();
+            if p.is_empty() {
+                return Err(DataError::Config(format!(
+                    "vfm_dir `{spec}` contains an empty entry in its {kind}"
+                )));
+            }
+            Ok(PathBuf::from(p))
+        })
+        .collect()
+}
+
+fn insert_unique_loc(map: &mut HashMap<String, Option<VfmLoc>>, key: String, loc: VfmLoc) {
+    map.entry(key)
+        .and_modify(|existing| {
+            if *existing != Some(loc) {
+                *existing = None;
+            }
+        })
+        .or_insert(Some(loc));
 }
 
 fn normalize_slashes(s: &str) -> String {

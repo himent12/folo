@@ -267,11 +267,34 @@ impl<'a> BoxTransform<'a> {
     }
 }
 
+/// Filters and transforms `boxes` (and optional aligned `weights`) in place with zero allocations.
+#[inline]
+pub(crate) fn compact_boxes_and_weights(
+    boxes: &mut Vec<BBox>,
+    mut weights: Option<&mut Vec<f32>>,
+    mut map: impl FnMut(usize, BBox) -> Option<BBox>,
+) {
+    let mut write = 0usize;
+    for read in 0..boxes.len() {
+        if let Some(kept) = map(read, boxes[read]) {
+            boxes[write] = kept;
+            if let Some(ws) = weights.as_deref_mut() {
+                ws[write] = ws[read];
+            }
+            write += 1;
+        }
+    }
+    boxes.truncate(write);
+    if let Some(ws) = weights {
+        ws.truncate(write);
+    }
+}
+
 /// Transforms `boxes` (and optional aligned `weights`) in place without allocating a second `Vec<BBox>`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transform_boxes_in_place(
     boxes: &mut Vec<BBox>,
-    mut weights: Option<&mut Vec<f32>>,
+    weights: Option<&mut Vec<f32>>,
     orig_areas: Option<&[f32]>,
     src_w: u32,
     src_h: u32,
@@ -296,20 +319,7 @@ pub(crate) fn transform_boxes_in_place(
         }
         return;
     };
-    let mut write = 0usize;
-    for read in 0..boxes.len() {
-        if let Some(t) = xf.map(&boxes[read], orig_areas.map(|a| a[read])) {
-            boxes[write] = t;
-            if let Some(ws) = weights.as_deref_mut() {
-                ws[write] = ws[read];
-            }
-            write += 1;
-        }
-    }
-    boxes.truncate(write);
-    if let Some(ws) = weights {
-        ws.truncate(write);
-    }
+    compact_boxes_and_weights(boxes, weights, |read, b| xf.map(&b, orig_areas.map(|a| a[read])));
 }
 
 /// Builds the YOLO-style random affine for a `src_w x src_h` input rendered into `out_w x out_h`: centre, rotate and
@@ -461,18 +471,7 @@ pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample {
 mod tests {
     use super::*;
     use crate::image::Image;
-
-    fn assert_boxes_bit_exact(got: &[BBox], want: &[BBox], ctx: &str) {
-        assert_eq!(got.len(), want.len(), "{ctx}");
-        for (g, w) in got.iter().zip(want) {
-            assert_eq!(g.class, w.class, "{ctx}");
-            assert_eq!(
-                [g.cx.to_bits(), g.cy.to_bits(), g.w.to_bits(), g.h.to_bits()],
-                [w.cx.to_bits(), w.cy.to_bits(), w.w.to_bits(), w.h.to_bits()],
-                "{ctx}"
-            );
-        }
-    }
+    use crate::test_util::assert_boxes_bit_exact;
 
     fn transform_boxes_ref(
         boxes: &[BBox],

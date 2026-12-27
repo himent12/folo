@@ -80,7 +80,7 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
 
     let claim = crate::unfinished::claim(out)?;
     let (mut splits, mut boxes, mut yaml_splits) = ([0usize; 3], 0usize, String::new());
-    let mut sidecar_rows: Vec<String> = Vec::new();
+    let mut sidecar = String::new();
     for split in Split::ALL {
         let d = ds.split(split);
         if d.is_empty() {
@@ -97,9 +97,7 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
             std::fs::write(&p, format_yolo_labels(&e.boxes)).map_err(|err| DataError::io(&p, err))
         })?;
         for (e, name) in d.entries().iter().zip(&names) {
-            if let Some(ws) = e.weights.as_deref().filter(|w| !w.is_empty()) {
-                sidecar_rows.push(format_sidecar_row(&format!("images/{split}/{name}"), ws)?);
-            }
+            append_sidecar_row(&mut sidecar, &format!("images/{split}/{name}"), e.weights.as_deref())?;
         }
         let _ = writeln!(yaml_splits, "{split}: images/{split}");
         splits[split as usize] = d.len();
@@ -113,17 +111,20 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
     mkdir(out)?;
     let p = out.join("data.yaml");
     std::fs::write(&p, yaml).map_err(|e| DataError::io(&p, e))?;
-    if !sidecar_rows.is_empty() {
-        let mut text = String::new();
-        for row in &sidecar_rows {
-            text.push_str(row);
-            text.push('\n');
-        }
+    if !sidecar.is_empty() {
         let sp = out.join(SOFT_SCORES_FILE);
-        std::fs::write(&sp, text).map_err(|e| DataError::io(&sp, e))?;
+        std::fs::write(&sp, sidecar).map_err(|e| DataError::io(&sp, e))?;
     }
     claim.finish()?;
     Ok(Converted { root: out.to_path_buf(), format: to, splits, boxes })
+}
+
+pub(crate) fn append_sidecar_row(out: &mut String, img_rel: &str, weights: Option<&[f32]>) -> Result<()> {
+    if let Some(ws) = weights.filter(|w| !w.is_empty()) {
+        out.push_str(&format_sidecar_row(img_rel, ws)?);
+        out.push('\n');
+    }
+    Ok(())
 }
 
 pub(crate) fn format_yolo_labels(boxes: &[BBox]) -> String {

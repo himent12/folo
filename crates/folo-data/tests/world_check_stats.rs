@@ -1,12 +1,12 @@
 mod common;
 
-use common::{fep_header, world_manifest};
+use common::fep_header;
+use common::world::write_discrete_world_manifest;
 use folo_data::Image;
 use folo_data::world::{
-    ActionStats, DoneFlag, EpisodeWrite, FepWriter, FrameCodec, PolicyKind, WORLD_MANIFEST_FILE,
-    WorldCheckKind, WorldCheckOptions, WorldSplitConfig, WorldSplits, WorldStorage, WorldSynthConfig,
-    check_world, encode_frame, normalized_discrete_entropy, open_world, split_world_dataset,
-    write_world_synth,
+    ActionStats, DoneFlag, EpisodeWrite, FepWriter, FrameCodec, PolicyKind, WorldCheckKind,
+    WorldCheckOptions, WorldSplitConfig, WorldSplits, WorldStorage, WorldSynthConfig, check_world,
+    encode_frame, normalized_discrete_entropy, open_world, split_world_dataset, write_world_synth,
 };
 use folo_test_support::TestDir;
 
@@ -28,8 +28,7 @@ fn synth_world_passes_check_and_computes_stats_and_resplits() {
     assert_eq!(written.episodes, [4, 2]);
 
     let report = check_world(dir.path(), &WorldCheckOptions::default()).unwrap();
-    assert!(report.is_clean(), "expected clean report, got {:?}", report.issues);
-    assert_eq!(report.episodes_checked, 6);
+    assert!(report.is_clean() && report.episodes_checked == 6, "{:?}", report.issues);
 
     let ds = open_world(dir.path()).unwrap();
     let stats = ds.stats().unwrap();
@@ -74,8 +73,7 @@ fn synth_world_passes_check_and_computes_stats_and_resplits() {
     let split_cfg = WorldSplitConfig { train_ratio: 0.5, val_ratio: 0.25, test_ratio: 0.25, seed: 13 };
     split_world_dataset(&ds, split_dir.path(), &split_cfg, FrameCodec::Png, 90, None).unwrap();
     assert_eq!(open_world(split_dir.path()).unwrap().split_sizes().iter().sum::<usize>(), 6);
-    let r_rep = check_world(split_dir.path(), &WorldCheckOptions::default()).unwrap();
-    assert!(!r_rep.has_errors(), "{:?}", r_rep.issues);
+    assert!(!check_world(split_dir.path(), &WorldCheckOptions::default()).unwrap().has_errors());
 }
 
 #[test]
@@ -118,10 +116,11 @@ fn check_world_detects_corruptions_leakage_and_degeneracy() {
         w.finish().unwrap();
     }
     let raw_val = std::fs::read(&val_shard).unwrap();
-    std::fs::write(dir.join("shards/val-0001.fep"), &raw_val[..raw_val.len() - 10]).unwrap();
-    std::fs::write(dir.join(folo_data::unfinished::MARKER), "wip").unwrap();
+    common::write(&dir.join("shards/val-0001.fep"), &raw_val[..raw_val.len() - 10]);
+    common::write(&dir.join(folo_data::unfinished::MARKER), "wip");
 
-    world_manifest(
+    write_discrete_world_manifest(
+        dir.path(),
         WorldStorage::Packed,
         FrameCodec::RawRgb24,
         [16, 16],
@@ -132,9 +131,7 @@ fn check_world_detects_corruptions_leakage_and_degeneracy() {
             val: vec!["shards/val-0000.fep".into(), "shards/val-0001.fep".into()],
             test: Vec::new(),
         },
-    )
-    .write_to(&dir.join(WORLD_MANIFEST_FILE))
-    .unwrap();
+    );
 
     let report = check_world(dir.path(), &WorldCheckOptions::default()).unwrap();
     for kind in [
@@ -153,11 +150,7 @@ fn check_world_detects_corruptions_leakage_and_degeneracy() {
     bytes[120] ^= 0xFF;
     std::fs::write(&train_shard, &bytes).unwrap();
     let rep2 = check_world(dir.path(), &WorldCheckOptions::default()).unwrap();
-    assert!(
-        rep2.issues.iter().any(|i| i.kind == WorldCheckKind::CorruptShard),
-        "missing CorruptShard on digest tamper: {:?}",
-        rep2.issues
-    );
+    assert!(rep2.issues.iter().any(|i| i.kind == WorldCheckKind::CorruptShard), "{:?}", rep2.issues);
 
     assert_eq!(normalized_discrete_entropy(&[100, 0, 0]), 0.0);
     assert!((normalized_discrete_entropy(&[25, 25, 25, 25]) - 1.0).abs() < 1e-12);

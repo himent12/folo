@@ -3,7 +3,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_boxes_close, assert_ds, voc_xml, write, write_png, write_yolo_ds, write_yolo_item,
+    TempDir, assert_ds, assert_err_uncreated, assert_splits_boxes_close, voc_xml, write, write_png,
+    write_voc_item, write_yolo_ds, write_yolo_item,
 };
 use folo_data::check::{CheckKind, CheckOptions, check};
 use folo_data::convert::convert;
@@ -15,18 +16,6 @@ use folo_data::{
 
 fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-4
-}
-
-fn write_voc_item(
-    r: &std::path::Path,
-    stem: &str,
-    sz: (u32, u32),
-    rgb: [u8; 3],
-    objs: &[(&str, [f32; 4], bool)],
-) {
-    let img = format!("{stem}.png");
-    write_png(&r.join("JPEGImages").join(&img), sz.0, sz.1, rgb);
-    write(&r.join(format!("Annotations/{stem}.xml")), voc_xml(&img, Some(sz), objs));
 }
 
 #[test]
@@ -70,10 +59,8 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
 
     assert_eq!(detect_format(r, Format::Auto).unwrap(), Format::Voc);
     let ds = open(r).unwrap();
-    assert_eq!(
-        (ds.format, &ds.classes, ds.split_sizes()),
-        (Format::Voc, &vec!["cat & kitten".into(), "dog".into()], [2, 1, 1])
-    );
+    assert_eq!(ds.format, Format::Voc);
+    assert_ds(&ds, &["cat & kitten", "dog"], [2, 1, 1]);
     assert!(ds.report.issues.is_empty(), "{:#?}", ds.report);
 
     let b0 = ds.train.boxes(0);
@@ -137,28 +124,23 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
     assert!(!raw_xml.contains(".0000"), "{raw_xml}");
     let from_voc2 = open(&voc2_dir).unwrap();
     assert_eq!((&from_voc2.classes, from_voc2.split_sizes()), (&ds.classes, ds.split_sizes()));
-    for split in Split::ALL {
-        let (a_ds, b_ds) = (ds.split(split), from_voc2.split(split));
-        assert_eq!(a_ds.len(), b_ds.len(), "split {split}");
-        for i in 0..a_ds.len() {
-            assert_boxes_close(a_ds.boxes(i), b_ds.boxes(i), 1e-4);
-        }
-    }
+    assert_splits_boxes_close(&ds, &from_voc2, &Split::ALL, 1e-4);
 }
 
 #[test]
 fn voc_convert_roundtrip_handles_spaces_dots_and_hash_filenames() {
     let t = TempDir::new("voc-tricky-names");
     let src = t.join("yolo");
+    let b0 = Some("0 0.5 0.5 0.5 0.5\n");
     write_yolo_ds(
         &src,
         "train: images/train\nval: images/val\nnames: [zebra, apple]\n",
         &[
-            ("train", "street scene.png", (40, 40), [10, 20, 30], Some("0 0.5 0.5 0.5 0.5\n")),
-            ("train", "frame.jpg.png", (40, 40), [40, 50, 60], Some("0 0.5 0.5 0.5 0.5\n")),
-            ("train", "#1.png", (40, 40), [70, 80, 90], Some("0 0.5 0.5 0.5 0.5\n")),
-            ("val", "foo 1.png", (40, 40), [100, 110, 120], Some("0 0.5 0.5 0.5 0.5\n")),
-            ("val", "street scene.png", (40, 40), [130, 140, 150], Some("0 0.5 0.5 0.5 0.5\n")),
+            ("train", "street scene.png", (40, 40), [10, 20, 30], b0),
+            ("train", "frame.jpg.png", (40, 40), [40, 50, 60], b0),
+            ("train", "#1.png", (40, 40), [70, 80, 90], b0),
+            ("val", "foo 1.png", (40, 40), [100, 110, 120], b0),
+            ("val", "street scene.png", (40, 40), [130, 140, 150], b0),
         ],
     );
     let ds = open(&src).unwrap();
@@ -176,12 +158,8 @@ fn voc_convert_roundtrip_handles_spaces_dots_and_hash_filenames() {
 fn voc_trainval_fallback_colocated_split_dirs_stem_only_and_unfinished_marker() {
     let t = TempDir::new("voc-layouts");
     let tv = t.join("trainval");
-    write_png(&tv.join("JPEGImages/a.png"), 32, 32, [1, 2, 3]);
+    write_voc_item(&tv, "a", (32, 32), [1, 2, 3], &[("bird", [2.0, 2.0, 16.0, 16.0], false)]);
     write_png(&tv.join("JPEGImages/bg_only.png"), 32, 32, [4, 5, 6]);
-    write(
-        &tv.join("Annotations/a.xml"),
-        voc_xml("a.png", Some((32, 32)), &[("bird", [2.0, 2.0, 16.0, 16.0], false)]),
-    );
     write(&tv.join("ImageSets/Main/trainval.txt"), "a\nbg_only\nmissing_id\n");
     let ds = open(&tv).unwrap();
     assert_eq!(
@@ -201,7 +179,8 @@ fn voc_trainval_fallback_colocated_split_dirs_stem_only_and_unfinished_marker() 
             voc_xml(&format!("{stem}.png"), Some((20, 20)), &[("car", bx, false)]),
         );
     }
-    assert_eq!((open(&rf).unwrap().format, open(&rf).unwrap().split_sizes()), (Format::Voc, [1, 1, 0]));
+    let rf_ds = open(&rf).unwrap();
+    assert_eq!((rf_ds.format, rf_ds.split_sizes()), (Format::Voc, [1, 1, 0]));
 
     let flat = t.join("flat");
     write_png(&flat.join("img.png"), 16, 16, [5; 3]);
@@ -230,7 +209,7 @@ fn voc_trainval_fallback_colocated_split_dirs_stem_only_and_unfinished_marker() 
     let mut bad_cls = ds.clone();
     bad_cls.classes = vec!["line1\nline2".into()];
     let bad_out = t.join("bad-classes");
-    assert!(convert(&bad_cls, &bad_out, Format::Voc).is_err() && !bad_out.exists());
+    assert_err_uncreated(convert(&bad_cls, &bad_out, Format::Voc), &bad_out);
 
     write(&tv.join(folo_data::unfinished::MARKER), "wip");
     for p in [tv.clone(), tv.join("Annotations"), tv.join("Annotations/a.xml")] {
@@ -245,11 +224,7 @@ fn voc_rejects_path_traversal_and_drive_prefix_escape() {
     let t = TempDir::new("voc-traversal");
     write_png(&t.join("outside.png"), 16, 16, [255, 0, 0]);
     let r = t.join("ds");
-    write_png(&r.join("JPEGImages/legit.png"), 16, 16, [0, 255, 0]);
-    write(
-        &r.join("Annotations/legit.xml"),
-        voc_xml("legit.png", Some((16, 16)), &[("ok", [1.0, 1.0, 10.0, 10.0], false)]),
-    );
+    write_voc_item(&r, "legit", (16, 16), [0, 255, 0], &[("ok", [1.0, 1.0, 10.0, 10.0], false)]);
     let obj = "<object><name>bad</name><bndbox><xmin>1</xmin><ymin>1</ymin><xmax>5</xmax><ymax>5</ymax></bndbox></object>";
     for (name, hdr) in [
         ("evil_rel.xml", "<folder>..</folder><filename>../outside.png</filename>"),

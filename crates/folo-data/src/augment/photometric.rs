@@ -158,7 +158,7 @@ fn rect_area(r: [f32; 4]) -> f32 {
 /// Drops any box (and aligned weight) whose remaining visible area after masking `plan`'s cutout rectangles is `< 20%` of its area.
 pub(crate) fn filter_erased_boxes(
     boxes: &mut Vec<BBox>,
-    mut weights: Option<&mut Vec<f32>>,
+    weights: Option<&mut Vec<f32>>,
     w: u32,
     h: u32,
     plan: &ErasePlan,
@@ -172,34 +172,19 @@ pub(crate) fn filter_erased_boxes(
     }
     let rf = |r: [u32; 4]| r.map(|v| v as f32);
     let (r0, r1) = (rf(rects[0]), (rects.len() == 2).then(|| rf(rects[1])));
-    let mut write = 0usize;
-    for read in 0..boxes.len() {
-        let bx = boxes[read].pixel_xyxy(w, h);
+    super::geometry::compact_boxes_and_weights(boxes, weights, |_, b| {
+        let bx = b.pixel_xyxy(w, h);
         let area = rect_area(bx);
-        let keep = if !(area.is_finite() && area > 0.0) {
-            false
-        } else {
-            let b0 = intersect_rect(bx, r0);
-            let occluded = match r1 {
-                None => rect_area(b0),
-                Some(r1) => {
-                    rect_area(b0) + rect_area(intersect_rect(bx, r1)) - rect_area(intersect_rect(b0, r1))
-                }
-            };
-            (area - occluded).max(0.0) >= MIN_VISIBLE_AREA_RATIO * area
-        };
-        if keep {
-            boxes[write] = boxes[read];
-            if let Some(ws) = weights.as_deref_mut() {
-                ws[write] = ws[read];
-            }
-            write += 1;
+        if !(area.is_finite() && area > 0.0) {
+            return None;
         }
-    }
-    boxes.truncate(write);
-    if let Some(ws) = weights {
-        ws.truncate(write);
-    }
+        let b0 = intersect_rect(bx, r0);
+        let occluded = match r1 {
+            None => rect_area(b0),
+            Some(r1) => rect_area(b0) + rect_area(intersect_rect(bx, r1)) - rect_area(intersect_rect(b0, r1)),
+        };
+        ((area - occluded).max(0.0) >= MIN_VISIBLE_AREA_RATIO * area).then_some(b)
+    });
 }
 
 /// Paints `plan`'s gray-114 cutout rectangles onto an interleaved `Image`.
