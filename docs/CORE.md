@@ -1177,11 +1177,13 @@ non-NaN values — including signed zeros and infinities — when model call sit
 buffer in place via the serial SIMD CPU kernel (`cpu::elementwise::inplace_simd`: AVX-512F / AVX2 / Wasm SIMD128 /
 scalar, holding no storage locks across Rayon joins and acquiring `self`'s write lock to clear caches before reading
 `rhs`) whenever `no_grad` is active, neither operand requires gradients, both are non-aliasing contiguous CPU `F32`
-tensors of identical shape (non-zero `rhs` storage offsets are supported), and `self` has `offset() == 0`, tight
+tensors of identical shape (non-zero `rhs` storage offsets are supported), `self` has `offset() == 0`, tight
 backing storage (`storage.len() == numel()`), and exclusive ownership of its handle and storage cell (bumping the
-storage version and write generation and invalidating derived and `F16` caches); all other cases (training, GPU,
-`F16`, shared/aliased, strided, non-zero `self` offset, oversized/prefix-narrowed `self` storage, or broadcast
-tensors) fall back directly to `Tensor::add` without mutating `self`.
+storage version and write generation and invalidating derived and `F16` caches), and either `numel() <= 131_072` or
+`rayon::current_num_threads() <= 1` (so larger L3/DRAM feature maps on multi-threaded pools retain parallel
+`Tensor::add` bandwidth); all other cases (training, GPU, `F16`, shared/aliased, strided, non-zero `self` offset,
+oversized/prefix-narrowed `self` storage, large multi-threaded tensors, or broadcast tensors) fall back directly to
+`Tensor::add` without mutating `self`.
 
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,

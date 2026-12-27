@@ -133,6 +133,11 @@ impl Tensor {
         Ok(f(&mut dst.as_cpu_mut("update_f32")?.as_f32_mut("update_f32")?[range]))
     }
 
+    /// Maximum element count for serial in-place `add_into_unique` on multi-threaded Rayon pools.
+    /// Above this threshold, multi-threaded `Tensor::add` outpaces single-threaded in-place SIMD
+    /// on L3/DRAM-resident feature maps; single-threaded pools and Wasm always run in place.
+    const INPLACE_UNIQUE_SERIAL_MAX: usize = 131_072;
+
     fn try_add_into_unique_in_place(&mut self, rhs: &Tensor) -> bool {
         if !crate::is_grad_enabled()
             && !self.requires_grad()
@@ -146,6 +151,7 @@ impl Tensor {
             && !self.same_storage(rhs)
             && let (Some(dst_range), Some(src_range)) =
                 (self.layout().contiguous_range(), rhs.layout().contiguous_range())
+            && (dst_range.len() <= Self::INPLACE_UNIQUE_SERIAL_MAX || rayon::current_num_threads() <= 1)
             && self.is_uniquely_owned()
         {
             // Verify tight CPU F32 storage before taking `write()`, so a uniquely owned
@@ -182,9 +188,11 @@ impl Tensor {
     /// recording is disabled (`!is_grad_enabled()`), neither operand requires gradients, both
     /// tensors are contiguous CPU `F32` tensors of the exact same shape (`rhs` may have a non-zero
     /// storage offset), `self` has storage offset `0` and tight backing storage
-    /// (`storage.len() == self.numel()`), `self` and `rhs` do not alias the same storage, and
-    /// `self` holds exclusive ownership of both its tensor handle and storage cell. Otherwise
-    /// falls back to [`Tensor::add`] without mutating `self`.
+    /// (`storage.len() == self.numel()`), `self` and `rhs` do not alias the same storage,
+    /// `self` holds exclusive ownership of both its tensor handle and storage cell, and either
+    /// `self.numel() <= 131_072` or `rayon::current_num_threads() <= 1` (so larger feature maps on
+    /// multi-threaded pools keep parallel `Tensor::add` bandwidth). Otherwise falls back to
+    /// [`Tensor::add`] without mutating `self`.
     ///
     /// Note: IEEE-754 addition is bitwise commutative for all non-NaN operands (including signed
     /// zeros and infinities), so call sites that reorder `residual + conv_out` into
@@ -623,6 +631,35 @@ mod tests {
         assert_eq!(ptr_after, ptr_before);
         assert_eq!(x_after, vec![5.0; 16]);
         assert_eq!(got, vec![7.0; 16]);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_into_unique_respects_multithread_serial_cutoff() -> Result<()> {
+        let n = Tensor::INPLACE_UNIQUE_SERIAL_MAX + 64;
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let multi = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+
+        let (ptr_before_1, out_1) = single.install(|| {
+            let _ng = no_grad();
+            let lhs = Tensor::full([n], 2.0);
+            let rhs = Tensor::full([n], 3.0);
+            let ptr = lhs.storage_ptr_id();
+            (ptr, lhs.add_into_unique(&rhs).unwrap())
+        });
+        assert_eq!(out_1.storage_ptr_id(), ptr_before_1);
+        assert_eq!(out_1.to_vec::<f32>()?[n - 1], 5.0);
+
+        let (ptr_before_2, out_2) = multi.install(|| {
+            let _ng = no_grad();
+            let lhs = Tensor::full([n], 2.0);
+            let rhs = Tensor::full([n], 3.0);
+            let ptr = lhs.storage_ptr_id();
+            (ptr, lhs.add_into_unique(&rhs).unwrap())
+        });
+        assert_ne!(out_2.storage_ptr_id(), ptr_before_2);
+        assert_eq!(out_2.to_vec::<f32>()?[n - 1], 5.0);
         Ok(())
     }
 }
