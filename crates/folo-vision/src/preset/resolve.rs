@@ -464,12 +464,11 @@ pub fn resolve_inference(
     let max_det = pick!(max_det).unwrap_or(DEFAULT_MAX_DET);
     let multi_label = pick!(multi_label).unwrap_or(default_multi_label);
     let head = pick!(head).unwrap_or(profile.default_head);
-    if head == HeadMode::O2o && !profile.has_o2o {
-        return Err(Error::Config(format!(
-            "head `o2o` requires a model with a one-to-one head; {} only has `o2m`",
-            profile.arch
-        )));
-    }
+    config_error_if!(
+        head == HeadMode::O2o && !profile.has_o2o,
+        "head `o2o` requires a model with a one-to-one head; {} only has `o2m`",
+        profile.arch
+    );
 
     let tier = profile.tier_for(head);
     let mut notes = Vec::new();
@@ -605,12 +604,11 @@ pub fn resolve_inference(
 
     // Explicit `refine_edges = true` validation and compatibility notices.
     if ov.refine_edges == Some(true) {
-        if !ov.multi_view.supports_refine_edges() {
-            return Err(Error::Config(format!(
-                "refine_edges cannot be combined with {}; RGB edge refinement only applies to single-pass inference",
-                ov.multi_view.as_str()
-            )));
-        }
+        config_error_if!(
+            !ov.multi_view.supports_refine_edges(),
+            "refine_edges cannot be combined with {}; RGB edge refinement only applies to single-pass inference",
+            ov.multi_view.as_str()
+        );
         crate::predict::check_refinement(true, profile.in_channels)?;
         if tier != CheckpointTier::CocoO2m && ov.edge_table.is_none() {
             notes.push(format!(
@@ -676,12 +674,8 @@ impl ResolvedInference {
             return Err(Error::Config(format!("imgsz must be a multiple of 32 {range}, got {imgsz}")));
         }
         let unit = |x: f32| x.is_finite() && (0.0..=1.0).contains(&x);
-        if !unit(conf) {
-            return Err(Error::Config(format!("conf must be in 0..=1, got {conf}")));
-        }
-        if !unit(iou) {
-            return Err(Error::Config(format!("iou must be in 0..=1, got {iou}")));
-        }
+        config_error_if!(!unit(conf), "conf must be in 0..=1, got {conf}");
+        config_error_if!(!unit(iou), "iou must be in 0..=1, got {iou}");
         validate_ranking(
             self.fusion_iou,
             self.iou_alpha,

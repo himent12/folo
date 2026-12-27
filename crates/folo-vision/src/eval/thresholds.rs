@@ -80,12 +80,11 @@ impl ThresholdCalibration {
         check_conf("calibrated global best_conf", self.global.best_conf)?;
         let mut seen = BTreeSet::new();
         for c in &self.per_class {
-            if !seen.insert(c.class) {
-                return Err(Error::Config(format!(
-                    "calibrated per_class contains duplicate entry for class {}",
-                    c.class
-                )));
-            }
+            config_error_if!(
+                !seen.insert(c.class),
+                "calibrated per_class contains duplicate entry for class {}",
+                c.class
+            );
             check_conf(format_args!("calibrated per-class best_conf for class {}", c.class), c.best_conf)?;
         }
         Ok(())

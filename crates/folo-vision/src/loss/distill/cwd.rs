@@ -38,46 +38,40 @@ pub fn cwd_loss(
     temp: f32,
     gain: f32,
 ) -> Result<Tensor> {
-    if !TEMPERATURE.contains(&temp) {
-        return Err(invalid(format!(
-            "cwd_loss: temperature must be in {}..={}, got {temp}",
-            TEMPERATURE.start(),
-            TEMPERATURE.end()
-        )));
-    }
-    if !(0.0..=MAX_GAIN).contains(&gain) {
-        return Err(invalid(format!("cwd_loss: gain must be in 0..={MAX_GAIN}, got {gain}")));
-    }
+    loss_error_if!(
+        !TEMPERATURE.contains(&temp),
+        "cwd_loss: temperature must be in {}..={}, got {temp}",
+        TEMPERATURE.start(),
+        TEMPERATURE.end()
+    );
+    loss_error_if!(!(0.0..=MAX_GAIN).contains(&gain), "cwd_loss: gain must be in 0..={MAX_GAIN}, got {gain}");
     let dev = student_feats[0].device();
     let mut batch: Option<usize> = None;
     let mut dims = [[0usize; 4]; 3];
     for l in 0..3 {
         let (sf, tf) = (&student_feats[l], &teacher_feats[l]);
-        if sf.device() != dev || tf.device() != dev {
-            return Err(invalid(format!(
-                "cwd_loss: level {l} tensors must share device {dev:?} (got {:?} and {:?})",
-                sf.device(),
-                tf.device()
-            )));
-        }
+        loss_error_if!(
+            sf.device() != dev || tf.device() != dev,
+            "cwd_loss: level {l} tensors must share device {dev:?} (got {:?} and {:?})",
+            sf.device(),
+            tf.device()
+        );
         let (sb, sc, sh, sw) = sf.dims4().map_err(|_| {
             invalid(format!("cwd_loss: student_feats[{l}] {:?} must be [B, C, H, W]", sf.dims()))
         })?;
         let t_dims = tf.dims4().map_err(|_| {
             invalid(format!("cwd_loss: teacher_feats[{l}] {:?} must be [B, C, H, W]", tf.dims()))
         })?;
-        if (sb, sc, sh, sw) != t_dims {
-            return Err(invalid(format!(
-                "cwd_loss: level {l} student shape {:?} != teacher shape {:?}",
-                sf.dims(),
-                tf.dims()
-            )));
-        }
-        if sb == 0 || sc == 0 || sh == 0 || sw == 0 {
-            return Err(invalid(format!(
-                "cwd_loss: level {l} shape [{sb}, {sc}, {sh}, {sw}] must be non-empty"
-            )));
-        }
+        loss_error_if!(
+            (sb, sc, sh, sw) != t_dims,
+            "cwd_loss: level {l} student shape {:?} != teacher shape {:?}",
+            sf.dims(),
+            tf.dims()
+        );
+        loss_error_if!(
+            sb == 0 || sc == 0 || sh == 0 || sw == 0,
+            "cwd_loss: level {l} shape [{sb}, {sc}, {sh}, {sw}] must be non-empty"
+        );
         if let Some(b0) = batch
             && b0 != sb
         {

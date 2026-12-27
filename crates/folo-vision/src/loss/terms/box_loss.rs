@@ -55,13 +55,12 @@ pub(super) fn check_box_pair(b1: &Tensor, b2: &Tensor, op: &'static str) -> Resu
     check_f32_dev(b2, b1.device(), op)?;
     let (n1, c1) = b1.dims2().map_err(|_| invalid(format!("{op}: b1 must be [N, 4], got {}", b1.shape())))?;
     let (n2, c2) = b2.dims2().map_err(|_| invalid(format!("{op}: b2 must be [N, 4], got {}", b2.shape())))?;
-    if c1 != 4 || c2 != 4 || n1 != n2 {
-        return Err(invalid(format!(
-            "{op}: b1 {} and b2 {} must be matching [N, 4]",
-            b1.shape(),
-            b2.shape()
-        )));
-    }
+    loss_error_if!(
+        c1 != 4 || c2 != 4 || n1 != n2,
+        "{op}: b1 {} and b2 {} must be matching [N, 4]",
+        b1.shape(),
+        b2.shape()
+    );
     Ok(n1)
 }
 
@@ -111,9 +110,7 @@ pub(super) fn nwd_blend_loss_eps(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result
 pub fn nwd_loss(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
     let (n, dev) = (check_box_pair(b1, b2, "nwd_loss")?, b1.device());
     check_f32_dev(c, dev, "nwd_loss")?;
-    if c.dims() != [n] {
-        return Err(invalid(format!("nwd_loss: c must have shape [{n}], got {}", c.shape())));
-    }
+    loss_error_if!(c.dims() != [n], "nwd_loss: c must have shape [{n}], got {}", c.shape());
     if n == 0 {
         return Tensor::zeros_with([0], DType::F32, dev);
     }
@@ -191,9 +188,7 @@ pub fn ciou(b1: &Tensor, b2: &Tensor) -> Result<Tensor> {
 
 /// Differentiable Inner-CIoU loss (Zhang et al. 2023) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`).
 pub fn inner_ciou_loss(b1: &Tensor, b2: &Tensor, ratio: f32) -> Result<Tensor> {
-    if !(ratio.is_finite() && ratio > 0.0) {
-        return Err(invalid(format!("inner_ratio must be finite and > 0, got {ratio}")));
-    }
+    loss_error_if!(!(ratio.is_finite() && ratio > 0.0), "inner_ratio must be finite and > 0, got {ratio}");
     if check_box_pair(b1, b2, "inner_ciou_loss")? == 0 {
         return Tensor::zeros_with([0], DType::F32, b1.device());
     }
@@ -231,17 +226,15 @@ pub(super) fn wiou_v3_loss_and_mean(
     delta: f32,
     iou_mean: f32,
 ) -> Result<(Tensor, Option<f32>)> {
-    if !(alpha.is_finite()
-        && alpha > 1.0
-        && delta.is_finite()
-        && delta > 0.0
-        && iou_mean.is_finite()
-        && iou_mean > 0.0)
-    {
-        return Err(invalid(format!(
-            "wiou params out of range: alpha={alpha}, delta={delta}, iou_mean={iou_mean}"
-        )));
-    }
+    loss_error_if!(
+        !(alpha.is_finite()
+            && alpha > 1.0
+            && delta.is_finite()
+            && delta > 0.0
+            && iou_mean.is_finite()
+            && iou_mean > 0.0),
+        "wiou params out of range: alpha={alpha}, delta={delta}, iou_mean={iou_mean}"
+    );
     let n = check_box_pair(b1, b2, "wiou_v3_loss")?;
     if n == 0 {
         return Ok((Tensor::zeros_with([0], DType::F32, b1.device())?, None));
@@ -409,12 +402,14 @@ fn algebraic_box_loss(
     delta0: f32,
     box_fn: BoxLossF64Fn,
 ) -> Result<Tensor> {
-    if !(beta.is_finite() && (0.0..=1.0).contains(&beta)) {
-        return Err(invalid(format!("{op}: beta must be finite and in 0..=1, got {beta}")));
-    }
-    if !(kappa.is_finite() && kappa > 0.0) || !(delta0.is_finite() && delta0 > 0.0) {
-        return Err(invalid(format!("{op}: kappa ({kappa}) and delta0 ({delta0}) must be finite and > 0")));
-    }
+    loss_error_if!(
+        !(beta.is_finite() && (0.0..=1.0).contains(&beta)),
+        "{op}: beta must be finite and in 0..=1, got {beta}"
+    );
+    loss_error_if!(
+        !(kappa.is_finite() && kappa > 0.0) || !(delta0.is_finite() && delta0 > 0.0),
+        "{op}: kappa ({kappa}) and delta0 ({delta0}) must be finite and > 0"
+    );
     let (n, dev) = (check_box_pair(b1, b2, op)?, b1.device());
     if n == 0 {
         return Tensor::zeros_with([0], DType::F32, dev);

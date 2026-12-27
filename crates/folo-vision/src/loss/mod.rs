@@ -3,6 +3,14 @@
 //! and DFL/OT-DFL/CRPS-DFL terms ([`loss_with_assignment`], [`detection_loss`], [`dual_loss`], [`step_loss`]),
 //! plus opt-in distillation ([`distill`]).
 
+macro_rules! loss_error_if {
+    ($condition:expr, $($message:tt)+) => {
+        if $condition {
+            return Err($crate::loss::invalid(format!($($message)+)));
+        }
+    };
+}
+
 pub(crate) mod assignment;
 mod device;
 pub mod distill;
@@ -330,26 +338,22 @@ pub fn targets_from_normalized_with_weights(
     let mut out = vec![ImageTargets::default(); batch];
     let is_index = |v: f32| v >= 0.0 && v.fract() == 0.0 && v < u32::MAX as f32;
     for (r, &[bi, cls, cx, cy, w, h]) in rows.iter().enumerate() {
-        if !is_index(bi) || bi as usize >= batch {
-            return Err(invalid(format!(
-                "target row {r}: batch_idx {bi} is not an image index below {batch}"
-            )));
-        }
-        if !is_index(cls) {
-            return Err(invalid(format!("target row {r}: class {cls} is not a class id")));
-        }
-        if ![cx, cy, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
-            return Err(invalid(format!("target row {r}: degenerate box cx {cx} cy {cy} w {w} h {h}")));
-        }
+        loss_error_if!(
+            !is_index(bi) || bi as usize >= batch,
+            "target row {r}: batch_idx {bi} is not an image index below {batch}"
+        );
+        loss_error_if!(!is_index(cls), "target row {r}: class {cls} is not a class id");
+        loss_error_if!(
+            ![cx, cy, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0,
+            "target row {r}: degenerate box cx {cx} cy {cy} w {w} h {h}"
+        );
         let img = &mut out[bi as usize];
         let (cx, cy, hw, hh) = (cx * fw, cy * fh, w * fw * 0.5, h * fh * 0.5);
         img.boxes.push(Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh));
         img.labels.push(cls as u32);
         if let Some(ws) = weights {
             let wt = ws[r];
-            if !wt.is_finite() {
-                return Err(invalid(format!("target row {r}: non-finite target weight {wt}")));
-            }
+            loss_error_if!(!wt.is_finite(), "target row {r}: non-finite target weight {wt}");
             img.weights.get_or_insert_with(Vec::new).push(wt);
         }
     }
@@ -357,20 +361,24 @@ pub fn targets_from_normalized_with_weights(
 }
 
 pub(crate) fn check_targets(targets: &[ImageTargets], batch: usize, nc: usize) -> Result<()> {
-    if targets.len() != batch {
-        return Err(invalid(format!("{} target images for a batch of {batch}", targets.len())));
-    }
+    loss_error_if!(targets.len() != batch, "{} target images for a batch of {batch}", targets.len());
     for (i, t) in targets.iter().enumerate() {
-        if t.labels.len() != t.boxes.len() {
-            return Err(invalid(format!("image {i}: {} boxes but {} labels", t.boxes.len(), t.labels.len())));
-        }
+        loss_error_if!(
+            t.labels.len() != t.boxes.len(),
+            "image {i}: {} boxes but {} labels",
+            t.boxes.len(),
+            t.labels.len()
+        );
         if let Some(&l) = t.labels.iter().find(|&&l| l as usize >= nc) {
             return Err(invalid(format!("image {i}: class {l} >= nc {nc}")));
         }
         if let Some(ws) = &t.weights {
-            if ws.len() != t.boxes.len() {
-                return Err(invalid(format!("image {i}: {} boxes but {} weights", t.boxes.len(), ws.len())));
-            }
+            loss_error_if!(
+                ws.len() != t.boxes.len(),
+                "image {i}: {} boxes but {} weights",
+                t.boxes.len(),
+                ws.len()
+            );
             if let Some(&w) = ws.iter().find(|&&w| !w.is_finite()) {
                 return Err(invalid(format!("image {i}: non-finite target weight {w}")));
             }
@@ -478,23 +486,20 @@ fn check_inputs(
     if box_raw.device() != cls_raw.device() {
         return Err(Error::DeviceMismatch { op: OP, lhs: box_raw.device(), rhs: cls_raw.device() });
     }
-    if cfg.reg_max < 2 {
-        return Err(invalid(format!("reg_max must be >= 2, got {}", cfg.reg_max)));
-    }
+    loss_error_if!(cfg.reg_max < 2, "reg_max must be >= 2, got {}", cfg.reg_max);
     cfg.validate_params().map_err(invalid)?;
     let shapes = || format!("box_raw {}, cls_raw {}", box_raw.shape(), cls_raw.shape());
     let ((b, ch, a), (b2, nc, a2)) = (
         box_raw.dims3().map_err(|_| invalid(format!("{}: both must be rank 3", shapes())))?,
         cls_raw.dims3().map_err(|_| invalid(format!("{}: both must be rank 3", shapes())))?,
     );
-    if ch != 4 * cfg.reg_max || b2 != b || a2 != a || a != anchors.len() || nc == 0 || a == 0 {
-        return Err(invalid(format!(
-            "{} must be [B, {}, A] and [B, nc >= 1, A] with A = {} anchors (> 0)",
-            shapes(),
-            4 * cfg.reg_max,
-            anchors.len()
-        )));
-    }
+    loss_error_if!(
+        ch != 4 * cfg.reg_max || b2 != b || a2 != a || a != anchors.len() || nc == 0 || a == 0,
+        "{} must be [B, {}, A] and [B, nc >= 1, A] with A = {} anchors (> 0)",
+        shapes(),
+        4 * cfg.reg_max,
+        anchors.len()
+    );
     Ok((b, nc, a))
 }
 

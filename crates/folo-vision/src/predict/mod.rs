@@ -207,11 +207,10 @@ fn resolve_precision(device: Device, precision: Precision) -> (DType, Option<Str
 }
 
 pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> {
-    if enabled && in_channels != 3 {
-        return Err(Error::Config(format!(
-            "refine_edges requires a 3-channel RGB model, got in_channels = {in_channels}"
-        )));
-    }
+    config_error_if!(
+        enabled && in_channels != 3,
+        "refine_edges requires a 3-channel RGB model, got in_channels = {in_channels}"
+    );
     Ok(())
 }
 
@@ -224,12 +223,11 @@ fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()
             "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
         ));
     }
-    if cfg.edge_table.is_some() && model.in_channels() != 3 {
-        return Err(Error::Config(format!(
-            "edge_table requires a 3-channel RGB model, got in_channels = {}",
-            model.in_channels()
-        )));
-    }
+    config_error_if!(
+        cfg.edge_table.is_some() && model.in_channels() != 3,
+        "edge_table requires a 3-channel RGB model, got in_channels = {}",
+        model.in_channels()
+    );
     Ok(())
 }
 
@@ -659,13 +657,12 @@ impl Predictor {
         mirrored: bool,
     ) -> Result<Vec<Prediction>> {
         self.check_edge_table(false)?;
-        if dev_imgs.len() != imgs.len() {
-            return Err(Error::Config(format!(
-                "run_uploaded_with_canvas: {} device images for {} host images",
-                dev_imgs.len(),
-                imgs.len()
-            )));
-        }
+        config_error_if!(
+            dev_imgs.len() != imgs.len(),
+            "run_uploaded_with_canvas: {} device images for {} host images",
+            dev_imgs.len(),
+            imgs.len()
+        );
         let t0 = Instant::now();
         let letterboxes = compute_letterboxes(imgs, rect, target)?;
         let (device, dtype) = (self.model.device(), self.model.dtype());

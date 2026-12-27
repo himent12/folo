@@ -2,19 +2,13 @@
 
 use std::fmt::Display;
 
-use crate::{Error, Result};
+use crate::Result;
 
 /// Narrow a JSON number only after checking both its source and destination range.
 pub(crate) fn finite(table: &str, field: impl Display, i: usize, v: f64) -> Result<f32> {
-    if !v.is_finite() {
-        return Err(Error::Config(format!("{table} table `{field}[{i}]` must be finite, got {v}")));
-    }
+    config_error_if!(!v.is_finite(), "{table} table `{field}[{i}]` must be finite, got {v}");
     let f = v as f32;
-    if !f.is_finite() {
-        return Err(Error::Config(format!(
-            "{table} table `{field}[{i}]` overflows f32 (must be finite), got {v}"
-        )));
-    }
+    config_error_if!(!f.is_finite(), "{table} table `{field}[{i}]` overflows f32 (must be finite), got {v}");
     Ok(f)
 }
 
@@ -25,12 +19,11 @@ pub(crate) fn vector<const N: usize>(
     values: &[f64],
     convert: impl Fn(usize, f64) -> Result<f32>,
 ) -> Result<[f32; N]> {
-    if values.len() != N {
-        return Err(Error::Config(format!(
-            "{table} table `{field}` length mismatch: expected {N}, got {}",
-            values.len()
-        )));
-    }
+    config_error_if!(
+        values.len() != N,
+        "{table} table `{field}` length mismatch: expected {N}, got {}",
+        values.len()
+    );
     let mut out = [0.; N];
     for (i, &v) in values.iter().enumerate() {
         out[i] = convert(i, v)?;
@@ -45,20 +38,18 @@ pub(crate) fn matrix<const R: usize, const C: usize, T: Copy, U: Default + Copy>
     rows: &[Vec<T>],
     convert: impl Fn(usize, usize, T) -> Result<U>,
 ) -> Result<[[U; C]; R]> {
-    if rows.len() != R {
-        return Err(Error::Config(format!(
-            "{table} table `{field}` row count mismatch: expected {R}, got {}",
-            rows.len()
-        )));
-    }
+    config_error_if!(
+        rows.len() != R,
+        "{table} table `{field}` row count mismatch: expected {R}, got {}",
+        rows.len()
+    );
     let mut out = [[U::default(); C]; R];
     for (r, row) in rows.iter().enumerate() {
-        if row.len() != C {
-            return Err(Error::Config(format!(
-                "{table} table `{field}[{r}]` width mismatch: expected {C}, got {}",
-                row.len()
-            )));
-        }
+        config_error_if!(
+            row.len() != C,
+            "{table} table `{field}[{r}]` width mismatch: expected {C}, got {}",
+            row.len()
+        );
         for (c, &v) in row.iter().enumerate() {
             out[r][c] = convert(r, c, v)?;
         }

@@ -701,48 +701,44 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
     }
     let n = &cfg.nms;
     let unit = |x: f32| (0.0..=1.0).contains(&x);
-    if !unit(n.conf)
-        || !unit(n.iou)
-        || !unit(n.fusion_iou)
-        || !unit(n.iou_rank_blend)
-        || !unit(cfg.sample_conf)
-        || !(0.0..1.0).contains(&cfg.iou_alpha)
-        || n.max_det == 0
-        || n.max_candidates == 0
-    {
-        return Err(Error::Config(format!(
-            "validation needs conf, iou, fusion_iou, iou_rank_blend and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
+    config_error_if!(
+        !unit(n.conf)
+            || !unit(n.iou)
+            || !unit(n.fusion_iou)
+            || !unit(n.iou_rank_blend)
+            || !unit(cfg.sample_conf)
+            || !(0.0..1.0).contains(&cfg.iou_alpha)
+            || n.max_det == 0
+            || n.max_candidates == 0,
+        "validation needs conf, iou, fusion_iou, iou_rank_blend and sample_conf in 0..=1, iou_alpha in [0, 1) and max_det, max_candidates >= 1; got \
              conf {} iou {} fusion_iou {} iou_rank_blend {} sample_conf {} iou_alpha {} max_det {} max_candidates {}",
-            n.conf,
-            n.iou,
-            n.fusion_iou,
-            n.iou_rank_blend,
-            cfg.sample_conf,
-            cfg.iou_alpha,
-            n.max_det,
-            n.max_candidates
-        )));
-    }
-    if n.iou_rank_blend > 0.0 && cfg.iou_alpha > 0.0 {
-        return Err(Error::Config(format!(
-            "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
-            n.iou_rank_blend, cfg.iou_alpha
-        )));
-    }
+        n.conf,
+        n.iou,
+        n.fusion_iou,
+        n.iou_rank_blend,
+        cfg.sample_conf,
+        cfg.iou_alpha,
+        n.max_det,
+        n.max_candidates
+    );
+    config_error_if!(
+        n.iou_rank_blend > 0.0 && cfg.iou_alpha > 0.0,
+        "iou_rank_blend ({}) requires iou_alpha == 0.0, got iou_alpha = {}",
+        n.iou_rank_blend,
+        cfg.iou_alpha
+    );
     if let Some(table) = &n.rank_table {
-        if n.score != crate::fusion::ScoreRule::DflRank {
-            return Err(Error::Config(format!(
-                "rank_table requires score == ScoreRule::DflRank, got {}",
-                n.score.as_str()
-            )));
-        }
+        config_error_if!(
+            n.score != crate::fusion::ScoreRule::DflRank,
+            "rank_table requires score == ScoreRule::DflRank, got {}",
+            n.score.as_str()
+        );
         if table.is_iou_aware() {
-            if cfg.iou_alpha > 0.0 {
-                return Err(Error::Config(format!(
-                    "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
-                    cfg.iou_alpha
-                )));
-            }
+            config_error_if!(
+                cfg.iou_alpha > 0.0,
+                "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {}",
+                cfg.iou_alpha
+            );
             if !model.has_iou_head() {
                 return Err(Error::Config(
                     "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
@@ -758,23 +754,22 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
         validate_per_class_conf(map)?;
     }
     crate::predict::validate_nms_rules(n.nms_kind, n.score, n.fusion)?;
-    if cfg.head.unwrap_or(model.head_mode()) == HeadMode::O2o && !model.has_o2o() {
-        return Err(Error::Config(format!(
-            "validation with head o2o needs a model with the one-to-one head; {} has head `{}`",
-            model.arch(),
-            model.head_name()
-        )));
-    }
+    config_error_if!(
+        cfg.head.unwrap_or(model.head_mode()) == HeadMode::O2o && !model.has_o2o(),
+        "validation with head o2o needs a model with the one-to-one head; {} has head `{}`",
+        model.arch(),
+        model.head_name()
+    );
     let nc = model.num_classes();
     if classes > nc {
         return Err(Error::Dataset(format!("the dataset has {classes} classes but the model only {nc}")));
     }
-    if !cfg.imgsz.is_multiple_of(32) || cfg.imgsz == 0 || cfg.batch == 0 {
-        return Err(Error::Config(format!(
-            "validation needs imgsz a positive multiple of 32 and batch >= 1, got imgsz {} batch {}",
-            cfg.imgsz, cfg.batch
-        )));
-    }
+    config_error_if!(
+        !cfg.imgsz.is_multiple_of(32) || cfg.imgsz == 0 || cfg.batch == 0,
+        "validation needs imgsz a positive multiple of 32 and batch >= 1, got imgsz {} batch {}",
+        cfg.imgsz,
+        cfg.batch
+    );
     Ok(())
 }
 

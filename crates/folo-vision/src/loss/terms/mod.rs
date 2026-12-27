@@ -110,12 +110,13 @@ fn loss_impl_wiou(
     wiou_iou_mean: f32,
 ) -> Result<LossOutput> {
     let (b, nc, n_a) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
-    if (asg.batch, asg.num_classes, asg.num_anchors) != (b, nc, n_a) {
-        return Err(invalid(format!(
-            "assignment is for B {} nc {} A {}, outputs are B {b} nc {nc} A {n_a}",
-            asg.batch, asg.num_classes, asg.num_anchors
-        )));
-    }
+    loss_error_if!(
+        (asg.batch, asg.num_classes, asg.num_anchors) != (b, nc, n_a),
+        "assignment is for B {} nc {} A {}, outputs are B {b} nc {nc} A {n_a}",
+        asg.batch,
+        asg.num_classes,
+        asg.num_anchors
+    );
     let n = asg.num_fg();
     if [asg.image.len(), asg.label.len(), asg.score.len(), asg.target.len()] != [n; 4] {
         return Err(invalid("assignment vectors differ in length"));
@@ -139,11 +140,10 @@ fn loss_impl_wiou(
     );
     for k in 0..n {
         let (i, a, c) = (asg.image[k] as usize, asg.anchor[k] as usize, asg.label[k] as usize);
-        if i >= b || a >= n_a || c >= nc {
-            return Err(invalid(format!(
-                "assignment entry {k} (image {i}, anchor {a}, class {c}) is out of range"
-            )));
-        }
+        loss_error_if!(
+            i >= b || a >= n_a || c >= nc,
+            "assignment entry {k} (image {i}, anchor {a}, class {c}) is out of range"
+        );
         idx_cls.push((i * nc + c) * n_a + a);
         let base = i * 4 * r * n_a + a;
         idx_box.extend((0..4 * r).map(|ch| base + ch * n_a));

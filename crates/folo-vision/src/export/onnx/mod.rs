@@ -119,11 +119,10 @@ impl OnnxOptions {
 
     pub(super) fn validate(&self, stride: u32) -> Result<()> {
         for (what, v) in [("height", self.height), ("width", self.width)] {
-            if v == 0 || !v.is_multiple_of(stride) {
-                return Err(Error::Config(format!(
-                    "ONNX export: {what} {v} must be a positive multiple of {stride}"
-                )));
-            }
+            config_error_if!(
+                v == 0 || !v.is_multiple_of(stride),
+                "ONNX export: {what} {v} must be a positive multiple of {stride}"
+            );
         }
         if self.batch == 0 {
             return Err(Error::Config("ONNX export: batch must be at least 1".into()));
@@ -335,12 +334,11 @@ fn build_export(
                     "ONNX export needs a fused model (WS-QARepConv3x3 and Conv+BN folded): call FoloV2Model::fuse first".into(),
                 ));
             }
-            if m.head_mode() == HeadMode::O2o && !m.has_o2o() {
-                return Err(Error::Config(format!(
-                    "ONNX export: {} has no one-to-one head branch",
-                    m.arch()
-                )));
-            }
+            config_error_if!(
+                m.head_mode() == HeadMode::O2o && !m.has_o2o(),
+                "ONNX export: {} has no one-to-one head branch",
+                m.arch()
+            );
             (m.metadata()?, m.head_mode(), m.head.reg_max, m.named_tensors())
         }
     };

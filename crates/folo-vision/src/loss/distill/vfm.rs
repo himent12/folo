@@ -37,17 +37,17 @@ const NORM_EPS_SQ: f32 = 1e-12;
 /// [`super::distill_loss`], and [`super::cwd_loss`]). When `gain == 0.0` or `sum(mask) == 0`,
 /// returns a graph-connected zero scalar with exact zero gradients.
 pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32) -> Result<Tensor> {
-    if !(0.0..=MAX_GAIN).contains(&gain) {
-        return Err(invalid(format!("vfm_cosine_loss: gain must be in 0..={MAX_GAIN}, got {gain}")));
-    }
+    loss_error_if!(
+        !(0.0..=MAX_GAIN).contains(&gain),
+        "vfm_cosine_loss: gain must be in 0..={MAX_GAIN}, got {gain}"
+    );
     let dev = pred.device();
-    if target.device() != dev || mask.device() != dev {
-        return Err(invalid(format!(
-            "vfm_cosine_loss: pred ({dev:?}), target ({:?}), and mask ({:?}) must share a device",
-            target.device(),
-            mask.device()
-        )));
-    }
+    loss_error_if!(
+        target.device() != dev || mask.device() != dev,
+        "vfm_cosine_loss: pred ({dev:?}), target ({:?}), and mask ({:?}) must share a device",
+        target.device(),
+        mask.device()
+    );
     let (b, c, h, w) = pred
         .dims4()
         .map_err(|_| invalid(format!("vfm_cosine_loss: pred {:?} must be [B, C, H, W]", pred.dims())))?;
@@ -57,22 +57,21 @@ pub fn vfm_cosine_loss(pred: &Tensor, target: &Tensor, mask: &Tensor, gain: f32)
     let m_dims = mask
         .dims4()
         .map_err(|_| invalid(format!("vfm_cosine_loss: mask {:?} must be [B, 1, H, W]", mask.dims())))?;
-    if t_dims != (b, c, h, w) {
-        return Err(invalid(format!(
-            "vfm_cosine_loss: target shape {:?} != pred shape {:?}",
-            target.dims(),
-            pred.dims()
-        )));
-    }
-    if m_dims != (b, 1, h, w) {
-        return Err(invalid(format!(
-            "vfm_cosine_loss: mask shape {:?} != expected [{b}, 1, {h}, {w}]",
-            mask.dims()
-        )));
-    }
-    if b == 0 || c == 0 || h == 0 || w == 0 {
-        return Err(invalid(format!("vfm_cosine_loss: shape [{b}, {c}, {h}, {w}] must be non-empty")));
-    }
+    loss_error_if!(
+        t_dims != (b, c, h, w),
+        "vfm_cosine_loss: target shape {:?} != pred shape {:?}",
+        target.dims(),
+        pred.dims()
+    );
+    loss_error_if!(
+        m_dims != (b, 1, h, w),
+        "vfm_cosine_loss: mask shape {:?} != expected [{b}, 1, {h}, {w}]",
+        mask.dims()
+    );
+    loss_error_if!(
+        b == 0 || c == 0 || h == 0 || w == 0,
+        "vfm_cosine_loss: shape [{b}, {c}, {h}, {w}] must be non-empty"
+    );
 
     check_f32_or_f16(OP, pred)?;
     check_f32_or_f16(OP, target)?;

@@ -106,32 +106,26 @@ pub(crate) fn validate_ranking(
     score: ScoreRule,
     rank_table: Option<&LoadedRankTable>,
 ) -> Result<()> {
-    if !(0.0..=1.0).contains(&fusion_iou) {
-        return Err(Error::Config(format!("fusion_iou must be in 0..=1, got {fusion_iou}")));
-    }
-    if !(0.0..1.0).contains(&iou_alpha) {
-        return Err(Error::Config(format!("iou_alpha must be in [0, 1), got {iou_alpha}")));
-    }
-    if !(0.0..=1.0).contains(&iou_rank_blend) {
-        return Err(Error::Config(format!("iou_rank_blend must be in 0..=1, got {iou_rank_blend}")));
-    }
-    if iou_rank_blend > 0.0 && iou_alpha > 0.0 {
-        return Err(Error::Config(format!(
-            "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
-        )));
-    }
+    config_error_if!(!(0.0..=1.0).contains(&fusion_iou), "fusion_iou must be in 0..=1, got {fusion_iou}");
+    config_error_if!(!(0.0..1.0).contains(&iou_alpha), "iou_alpha must be in [0, 1), got {iou_alpha}");
+    config_error_if!(
+        !(0.0..=1.0).contains(&iou_rank_blend),
+        "iou_rank_blend must be in 0..=1, got {iou_rank_blend}"
+    );
+    config_error_if!(
+        iou_rank_blend > 0.0 && iou_alpha > 0.0,
+        "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+    );
     if let Some(table) = rank_table {
-        if score != ScoreRule::DflRank {
-            return Err(Error::Config(format!(
-                "rank_table requires score == ScoreRule::DflRank, got {}",
-                score.as_str()
-            )));
-        }
-        if table.is_iou_aware() && iou_alpha > 0.0 {
-            return Err(Error::Config(format!(
-                "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
-            )));
-        }
+        config_error_if!(
+            score != ScoreRule::DflRank,
+            "rank_table requires score == ScoreRule::DflRank, got {}",
+            score.as_str()
+        );
+        config_error_if!(
+            table.is_iou_aware() && iou_alpha > 0.0,
+            "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+        );
     }
     Ok(())
 }
@@ -144,18 +138,17 @@ impl PredictConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.imgsz == 0 || !self.imgsz.is_multiple_of(32) || self.imgsz > 8192 {
-            return Err(Error::Config(format!(
-                "imgsz must be a multiple of 32 in 32..=8192, got {}",
-                self.imgsz
-            )));
-        }
-        if !(0.0..=1.0).contains(&self.conf) || !(0.0..=1.0).contains(&self.iou) {
-            return Err(Error::Config(format!(
-                "conf and iou must be in 0..=1, got {} and {}",
-                self.conf, self.iou
-            )));
-        }
+        config_error_if!(
+            self.imgsz == 0 || !self.imgsz.is_multiple_of(32) || self.imgsz > 8192,
+            "imgsz must be a multiple of 32 in 32..=8192, got {}",
+            self.imgsz
+        );
+        config_error_if!(
+            !(0.0..=1.0).contains(&self.conf) || !(0.0..=1.0).contains(&self.iou),
+            "conf and iou must be in 0..=1, got {} and {}",
+            self.conf,
+            self.iou
+        );
         validate_ranking(
             self.fusion_iou,
             self.iou_alpha,

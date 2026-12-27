@@ -43,11 +43,10 @@ fn resolve_teachers_in(teacher: &str, cache: &Path) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         for part in teacher.split(',') {
             let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return Err(Error::Config(format!(
-                    "distill.teacher `{teacher}` contains an empty entry in its comma-separated teacher list"
-                )));
-            }
+            config_error_if!(
+                trimmed.is_empty(),
+                "distill.teacher `{teacher}` contains an empty entry in its comma-separated teacher list"
+            );
             paths.push(resolve_teacher_in(trimmed, cache)?);
         }
         return Ok(paths);
@@ -102,12 +101,11 @@ fn resolve_teacher_in(teacher: &str, cache: &Path) -> Result<PathBuf> {
 fn refuse_own_checkpoint(teacher: &Path, run_dir: &Path) -> Result<()> {
     let Ok(t) = teacher.canonicalize() else { return Ok(()) };
     for name in ["last.folo", "best.folo"] {
-        if run_dir.join("weights").join(name).canonicalize().is_ok_and(|c| c == t) {
-            return Err(Error::Config(format!(
-                "the teacher {} (distill.teacher) is this run's own checkpoint, which training overwrites; copy it first and pass the copy",
-                folo_api::json::path(teacher)
-            )));
-        }
+        config_error_if!(
+            run_dir.join("weights").join(name).canonicalize().is_ok_and(|c| c == t),
+            "the teacher {} (distill.teacher) is this run's own checkpoint, which training overwrites; copy it first and pass the copy",
+            folo_api::json::path(teacher)
+        );
     }
     Ok(())
 }
@@ -164,11 +162,10 @@ impl Teacher {
                 ("dfl_margin", model.dfl_margin().to_string(), student.dfl_margin().to_string()),
                 ("strides", format!("{:?}", model.strides()), format!("{:?}", student.strides())),
             ] {
-                if t != s {
-                    return Err(Error::Config(format!(
-                        "the teacher {shown} has {what} {t}, the student {s}: distillation needs a teacher with the student's number of classes, reg_max, dfl_margin and strides (distill.teacher)"
-                    )));
-                }
+                config_error_if!(
+                    t != s,
+                    "the teacher {shown} has {what} {t}, the student {s}: distillation needs a teacher with the student's number of classes, reg_max, dfl_margin and strides (distill.teacher)"
+                );
             }
             model.set_forward_plans(true);
             if multi_scale {
@@ -206,19 +203,18 @@ impl Teacher {
         }
         let iou_teachers = models.iter().filter(|m| m.has_iou_head()).count();
         if cfg.iou_gain > 0.0 {
-            if !student.has_iou_head() {
-                return Err(Error::Config(format!(
-                    "distill.iou_gain ({}) requires a FOLO v2 student with iou_head enabled (student {}, set v2_iou_head=true)",
-                    cfg.iou_gain,
-                    student.arch()
-                )));
-            }
-            if iou_teachers == 0 {
-                return Err(Error::Config(format!(
-                    "distill.iou_gain ({}) requires at least one FOLO v2 teacher with iou_head enabled (distill.teacher `{}` has none)",
-                    cfg.iou_gain, cfg.teacher
-                )));
-            }
+            config_error_if!(
+                !student.has_iou_head(),
+                "distill.iou_gain ({}) requires a FOLO v2 student with iou_head enabled (student {}, set v2_iou_head=true)",
+                cfg.iou_gain,
+                student.arch()
+            );
+            config_error_if!(
+                iou_teachers == 0,
+                "distill.iou_gain ({}) requires at least one FOLO v2 teacher with iou_head enabled (distill.teacher `{}` has none)",
+                cfg.iou_gain,
+                cfg.teacher
+            );
         }
         let iou_weights = if cfg.iou_gain > 0.0
             && let Some(raw_ws) = &cfg.teacher_weights
@@ -237,11 +233,7 @@ impl Teacher {
                         return Ok(None);
                     }
                     let norm = (f64::from(w) / iou_sum) as f32;
-                    if !(norm.is_normal() && norm > 0.0) {
-                        return Err(Error::Config(format!(
-                            "distill.teacher_weights[{i}] ({w}) underflows after IoU-subset normalization (sum {iou_sum})"
-                        )));
-                    }
+                    config_error_if!(!(norm.is_normal() && norm > 0.0), "distill.teacher_weights[{i}] ({w}) underflows after IoU-subset normalization (sum {iou_sum})");
                     Ok(Some(norm))
                 })
                 .collect::<Result<Vec<_>>>()?

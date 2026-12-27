@@ -39,6 +39,14 @@
 //!
 //! See `docs/ARCHITECTURE.md` for how this crate fits into FOLO.
 
+macro_rules! config_error_if {
+    ($condition:expr, $($message:tt)+) => {
+        if $condition {
+            return Err($crate::Error::Config(format!($($message)+)));
+        }
+    };
+}
+
 pub mod assign;
 pub mod boxes;
 pub mod cocoeval;

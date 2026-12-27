@@ -87,12 +87,11 @@ impl ProfileConfig {
         {
             return Err(Error::Config(format!("repeats must be in 1..={MAX_PROFILE_REPEATS}, got {r}")));
         }
-        if self.overrides.multi_view != MultiViewMode::SinglePass {
-            return Err(Error::Config(format!(
-                "preset profiling supports single-pass inference, not {}",
-                self.overrides.multi_view.as_str()
-            )));
-        }
+        config_error_if!(
+            self.overrides.multi_view != MultiViewMode::SinglePass,
+            "preset profiling supports single-pass inference, not {}",
+            self.overrides.multi_view.as_str()
+        );
         Ok(())
     }
 
@@ -310,17 +309,15 @@ fn validate_timing_slice(
     values: &[f64],
     require_non_empty: bool,
 ) -> Result<()> {
-    if require_non_empty && values.is_empty() {
-        return Err(Error::Config(format!(
-            "recommend_profile: preset `{preset}` has no `{field}` timing samples"
-        )));
-    }
+    config_error_if!(
+        require_non_empty && values.is_empty(),
+        "recommend_profile: preset `{preset}` has no `{field}` timing samples"
+    );
     for &v in values {
-        if !v.is_finite() || v < 0.0 {
-            return Err(Error::Config(format!(
-                "recommend_profile: preset `{preset}` `{field}` contains invalid timing sample {v} (must be finite and >= 0)"
-            )));
-        }
+        config_error_if!(
+            !v.is_finite() || v < 0.0,
+            "recommend_profile: preset `{preset}` `{field}` contains invalid timing sample {v} (must be finite and >= 0)"
+        );
     }
     Ok(())
 }
@@ -349,24 +346,22 @@ pub fn recommend_profile(
 ) -> Result<InferenceProfileReport> {
     validate_selection(budget_ms, override_preset, meta.task)?;
     for (idx, &want) in InferencePreset::ALL.iter().enumerate() {
-        if samples[idx].preset != want {
-            return Err(Error::Config(format!(
-                "recommend_profile: samples[{idx}] preset must be `{want}`, got `{}`",
-                samples[idx].preset
-            )));
-        }
-        if resolved[idx].preset != Some(want) {
-            return Err(Error::Config(format!(
-                "recommend_profile: resolved[{idx}] preset must be `{want}`, got {:?}",
-                resolved[idx].preset
-            )));
-        }
-        if resolved[idx].task != meta.task {
-            return Err(Error::Config(format!(
-                "recommend_profile: resolved[{idx}] task `{}` does not match report task `{}`",
-                resolved[idx].task, meta.task
-            )));
-        }
+        config_error_if!(
+            samples[idx].preset != want,
+            "recommend_profile: samples[{idx}] preset must be `{want}`, got `{}`",
+            samples[idx].preset
+        );
+        config_error_if!(
+            resolved[idx].preset != Some(want),
+            "recommend_profile: resolved[{idx}] preset must be `{want}`, got {:?}",
+            resolved[idx].preset
+        );
+        config_error_if!(
+            resolved[idx].task != meta.task,
+            "recommend_profile: resolved[{idx}] task `{}` does not match report task `{}`",
+            resolved[idx].task,
+            meta.task
+        );
         validate_timing_slice(want, "total_ms", &samples[idx].total_ms, true)?;
         validate_timing_slice(want, "preprocess_ms", &samples[idx].preprocess_ms, false)?;
         validate_timing_slice(want, "inference_ms", &samples[idx].inference_ms, false)?;
@@ -541,15 +536,14 @@ pub fn profile_predictor_while(
             }
             let expected =
                 (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(3));
-            if expected != Some(img.data.len()) {
-                return Err(Error::Config(format!(
-                    "profile_predictor: probe image {}x{} expects {:?} RGB bytes, got {}",
-                    img.width,
-                    img.height,
-                    expected,
-                    img.data.len()
-                )));
-            }
+            config_error_if!(
+                expected != Some(img.data.len()),
+                "profile_predictor: probe image {}x{} expects {:?} RGB bytes, got {}",
+                img.width,
+                img.height,
+                expected,
+                img.data.len()
+            );
         }
     }
 

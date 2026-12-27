@@ -235,12 +235,11 @@ impl DistillConfig {
         if ws.is_empty() {
             return Err(crate::error::Error::Config("distill.teacher_weights must not be empty".into()));
         }
-        if ws.len() != count {
-            return Err(crate::error::Error::Config(format!(
-                "distill.teacher_weights has {} weight(s), expected {count} to match distill.teacher",
-                ws.len()
-            )));
-        }
+        config_error_if!(
+            ws.len() != count,
+            "distill.teacher_weights has {} weight(s), expected {count} to match distill.teacher",
+            ws.len()
+        );
         normalize_weights(ws).map_err(crate::error::Error::Config)
     }
 }
@@ -286,9 +285,11 @@ impl TeacherView {
     pub fn new(box_raw: &Tensor, cls_raw: &Tensor, reg_max: usize, temperature: f32) -> Result<Self> {
         let _g = no_grad();
         let (b, ch, a) = box_raw.dims3()?;
-        if reg_max == 0 || ch != 4 * reg_max {
-            return Err(invalid(format!("teacher box_raw {} is not [B, 4 · {reg_max}, A]", box_raw.shape())));
-        }
+        loss_error_if!(
+            reg_max == 0 || ch != 4 * reg_max,
+            "teacher box_raw {} is not [B, 4 · {reg_max}, A]",
+            box_raw.shape()
+        );
         let z = box_raw.to_dtype(DType::F32)?.reshape([b, 4, reg_max, a])?;
         let z = if temperature == 1.0 { z } else { z.div_scalar(temperature)? };
         Ok(Self { cls_prob: cls_raw.to_dtype(DType::F32)?.sigmoid()?, box_prob: z.softmax(2)? })
@@ -343,12 +344,11 @@ pub(super) fn check_inv_normaliser(
             got: inv_normaliser.dtype(),
         });
     }
-    if !inv_normaliser.dims().is_empty() {
-        return Err(invalid(format!(
-            "{op}: inv_normaliser {:?} must be a rank-0 scalar",
-            inv_normaliser.dims()
-        )));
-    }
+    loss_error_if!(
+        !inv_normaliser.dims().is_empty(),
+        "{op}: inv_normaliser {:?} must be a rank-0 scalar",
+        inv_normaliser.dims()
+    );
     Ok(())
 }
 
@@ -469,21 +469,19 @@ pub fn distill_loss_with_context(
     }
     let ((b, nc, a), (b2, ch, a2)) = (cls_raw.dims3()?, box_raw.dims3()?);
     let r = ch / 4;
-    if (b2, a2) != (b, a)
-        || ch != 4 * r
-        || targets.cls_prob.dims() != [b, nc, a]
-        || targets.cls_entropy.dims() != [b, nc, a]
-        || targets.box_weight.dims() != [b, 4, r, a]
-        || targets.box_log_prob.dims() != [b, 4, r, a]
-    {
-        return Err(invalid(format!(
-            "student box_raw {} and cls_raw {} do not match teacher targets {} and {}",
-            box_raw.shape(),
-            cls_raw.shape(),
-            targets.box_weight.shape(),
-            targets.cls_prob.shape()
-        )));
-    }
+    loss_error_if!(
+        (b2, a2) != (b, a)
+            || ch != 4 * r
+            || targets.cls_prob.dims() != [b, nc, a]
+            || targets.cls_entropy.dims() != [b, nc, a]
+            || targets.box_weight.dims() != [b, 4, r, a]
+            || targets.box_log_prob.dims() != [b, 4, r, a],
+        "student box_raw {} and cls_raw {} do not match teacher targets {} and {}",
+        box_raw.shape(),
+        cls_raw.shape(),
+        targets.box_weight.shape(),
+        targets.cls_prob.shape()
+    );
     let (n, temp) = (target_score_sum.max(1.0), cfg.temperature);
     let (cls_prob, cls_entropy) = if cfg.bckd_gamma > 0.0
         && let Some(asg) = gt_asg

@@ -288,11 +288,10 @@ fn links_all(a: &[Detection], b: &[Detection]) -> (Vec<Link>, Vec<Link>) {
 impl ViewPair {
     pub(crate) fn new(base: u32, mirrored: u32) -> Result<Self> {
         for side in [base, mirrored] {
-            if !(super::MIN_IMGSZ..=super::MAX_IMGSZ).contains(&side) || !side.is_multiple_of(32) {
-                return Err(Error::Config(format!(
-                    "image views need sizes that are multiples of 32 in 32..=8192, got {side}"
-                )));
-            }
+            config_error_if!(
+                !(super::MIN_IMGSZ..=super::MAX_IMGSZ).contains(&side) || !side.is_multiple_of(32),
+                "image views need sizes that are multiples of 32 in 32..=8192, got {side}"
+            );
         }
         let (a, b) = (base as f32, mirrored as f32);
         Ok(Self {

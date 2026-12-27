@@ -34,12 +34,11 @@ pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) ->
 impl Trainer {
     /// Run to the end (all epochs, early stopping, or the stop flag).
     pub fn run(&mut self) -> Result<TrainSummary> {
-        if !self.at_boundary {
-            return Err(Error::Config(format!(
-                "this run stopped inside epoch {}; continue it with Trainer::resume from its last checkpoint",
-                self.epoch + 1
-            )));
-        }
+        config_error_if!(
+            !self.at_boundary,
+            "this run stopped inside epoch {}; continue it with Trainer::resume from its last checkpoint",
+            self.epoch + 1
+        );
         self.emitter.status(RunStatus::Running, None);
         let r = self.run_inner();
         let written = self.settle_write();
