@@ -961,7 +961,11 @@ For standardized data `z`, the operations
 before GELU are `((z * gamma + beta) * (1 + scale)) + shift`. The first normalization in an AdaGN
 block omits the two modulation terms. Keeping the affine and sample-specific steps in that order
 preserves the intermediate rounding. Non-affine AdaLN uses `z * (1 + scale) + shift` per feature.
-The reduction keeps the F64 retry for extreme magnitudes.
+On `x86_64`, the update pass runs non-FMA 16-wide AVX-512F (`plane`/`d >= 16`, respecting
+`FOLO_NO_AVX512`) or 8-wide AVX2 (`plane`/`d >= 8`, tiling AdaGN+GELU in 256-float L1-resident
+chunks over `elementwise::gelu8` to avoid YMM spills, and 4×8-unrolled AdaLN), staying bitwise
+identical to the scalar and composite paths. The reduction keeps the F64 retry for extreme
+magnitudes.
 
 The [implementation](../crates/folo-core/src/cpu/norm/conditioned.rs) applies under `no_grad`
 from 4,096 elements. Large single-group inputs and single-token AdaLN inputs retain the composite
