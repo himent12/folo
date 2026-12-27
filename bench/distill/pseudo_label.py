@@ -125,6 +125,15 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--min-active-conf requires --dataset-out")
     if args.dataset_out is not None:
         validate_active_conf(args.min_conf, args.min_active_conf, args.soft_scores)
+        if args.min_active_conf is not None and (
+            isinstance(args.predict_conf, bool)
+            or not math.isfinite(args.predict_conf)
+            or args.predict_conf > args.min_conf
+        ):
+            raise ValueError(
+                f"--predict-conf ({args.predict_conf}) must be <= --min-conf ({args.min_conf}) "
+                "when --min-active-conf is set so teacher predictions cover the full ignore band"
+            )
     if content_sources(args.forbidden_content_dir, args.forbidden_content_mode):
         if not args.source.is_dir(): raise FileNotFoundError(f"Missing --source directory: {args.source}")
         if args.train_annotations is not None: require_train_images(args.train_images_dir)

@@ -320,7 +320,14 @@ class TestMakePseudoDataset(DatasetCase):
                     pl.main(pl_base + extra + ["--dataset-out", str(self.root / "d"), "--min-conf", "0.10", "--min-active-conf", "0.30"])
                 with self.assertRaisesRegex(ValueError, "must be >= --min-conf"):
                     pl.main(pl_base + extra + ["--dataset-out", str(self.root / "d"), "--min-conf", "0.45", "--min-active-conf", "0.30", "--soft-scores"])
+                with self.assertRaisesRegex(ValueError, "--predict-conf .* must be <= --min-conf"):
+                    pl.main(pl_base + extra + ["--dataset-out", str(self.root / "d"), "--min-conf", "0.10", "--min-active-conf", "0.30", "--soft-scores"])
             predict.assert_not_called()
+            # Valid dual-threshold CLI parsing and forwarding (with --predict-conf <= --min-conf).
+            parsed = pl.parse_args(pl_base + ["--dataset-out", str(self.root / "d"), "--predict-conf", "0.10", "--min-conf", "0.10", "--min-active-conf", "0.30", "--soft-scores", "--dry-run"])
+            self.assertEqual(mpd.dataset_options(parsed)["min_active_conf"], 0.30)
+            self.assertEqual(pl.main(pl_base + ["--dataset-out", str(self.root / "d"), "--predict-conf", "0.10", "--min-conf", "0.10", "--min-active-conf", "0.30", "--soft-scores", "--dry-run"]), 0)
+            self.assertEqual(mpd.dataset_options(mpd.parse_args(["--predictions", str(preds), "--output", str(self.root / "d"), "--min-conf", "0.10", "--min-active-conf", "0.30", "--soft-scores"]))["min_active_conf"], 0.30)
 
 
 class TestFusionRefitters(unittest.TestCase):
