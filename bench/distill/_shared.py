@@ -224,26 +224,25 @@ def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) ->
     )
 
 
-VAL_GUARD_ARGS = (
-    ("--val-annotations", {"type": Path, "default": None, "help": "COCO instances_val2017.json for validation leakage guard"}),
-    ("--val-images-dir", {"type": Path, "default": None, "help": "folder of validation images for leakage guard"}),
-    ("--forbidden-ids", {"type": Path, "default": None, "help": "optional text/JSON blocklist of forbidden image IDs or filenames"}),
-    ("--exclude-val", {"action": "store_true", "help": "drop items overlapping with validation set instead of aborting"}),
-)
+# Commands use the same defaults and constraints but describe their output paths differently.
+_EXPORT_OPTIONS = {
+    "--format": {"choices": ('yolo', 'coco'), "default": 'yolo'},
+    "--min-conf": {"type": float, "default": 0.45},
+    "--per-class-conf": {"type": Path, "default": None},
+    "--class-topk": {"type": int, "default": None},
+    "--max-det-per-image": {"type": int, "default": 100},
+    "--soft-scores": {"action": 'store_true'},
+    "--train-annotations": {"type": Path, "default": None},
+    "--train-images-dir": {"type": Path, "default": None},
+    "--val-annotations": {"type": Path, "default": None},
+    "--val-images-dir": {"type": Path, "default": None},
+    "--exclude-val": {"action": 'store_true'},
+    "--allow-no-val-guard": {"action": 'store_true'},
+    "--overwrite": {"action": 'store_true'},
+    "--link-mode": {"choices": ('auto', 'hardlink', 'symlink', 'copy', 'none'), "default": 'auto'},
+}
 
-DATASET_EXPORT_ARGS = (
-    ("--format", {"choices": ("yolo", "coco"), "default": "yolo", "help": "output dataset format"}),
-    ("--min-conf", {"type": float, "default": 0.45, "help": "minimum box confidence in [0, 1]"}),
-    ("--per-class-conf", {"type": Path, "default": None, "help": "optional per-class threshold JSON (`folo val --save-thresholds` or `{class: conf}`)"}),
-    ("--class-topk", {"type": int, "default": None, "help": "keep at most top-K boxes per class per image after confidence filtering"}),
-    ("--max-det-per-image", {"type": int, "default": 100, "help": "maximum total boxes per pseudo-labeled image (default: 100)"}),
-    ("--soft-scores", {"action": "store_true", "help": "write YOLO confidence scores to soft_scores.jsonl sidecar (keeping 5-col .txt) or COCO `score` field"}),
-    ("--train-annotations", {"type": Path, "default": None, "help": "optional COCO instances_train2017.json to merge with pseudo-labeled images"}),
-    ("--train-images-dir", {"type": Path, "default": None, "help": "folder containing real train2017 JPEGs (paired with --train-annotations)"}),
-    ("--val-annotations", {"type": Path, "default": None, "help": "COCO instances_val2017.json for mandatory zero-leakage validation check"}),
-    ("--val-images-dir", {"type": Path, "default": None, "help": "folder of validation images for zero-leakage check"}),
-    ("--exclude-val", {"action": "store_true", "help": "drop any unlabeled images overlapping with val instead of aborting"}),
-    ("--allow-no-val-guard", {"action": "store_true", "help": "explicitly bypass the requirement for at least one non-empty validation leakage reference"}),
-    ("--overwrite", {"action": "store_true", "help": "clear and replace generated output inside a non-empty output directory"}),
-    ("--link-mode", {"choices": ("auto", "hardlink", "symlink", "copy", "none"), "default": "auto", "help": "how to place images into output/images/train (default: auto = hardlink -> symlink -> copy)"}),
-)
+
+def export_arg(flag: str, help_text: str) -> tuple[str, dict[str, Any]]:
+    """Pair an export option's shared constraints with command-specific help."""
+    return flag, {**_EXPORT_OPTIONS[flag], "help": help_text}

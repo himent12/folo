@@ -1,10 +1,13 @@
 """Build a clean YOLO or COCO semi-supervised training split from teacher pseudo-labels + real train2017.
 
-Supports both `folo predict --json` JSONL streams and COCO results JSON (paired with
-`--unlabeled-info` and `--train-annotations` or `--categories`). Guarantees zero
-`val2017` leakage via `--val-annotations`, `--val-images-dir`, and/or `--forbidden-ids`
-(fail-closed by default unless `--allow-no-val-guard` is passed; pass `--exclude-val`
-to drop overlapping unlabeled images instead of aborting).
+Supports both:
+- `folo predict --json` JSONL streams (`{"event": "prediction", "file": ..., "image": ..., "boxes": [...]}`)
+- COCO results JSON (`[{"image_id": ..., "category_id": ..., "bbox": [x,y,w,h], "score": ...}]`), paired with
+  `--unlabeled-info` (e.g. `image_info_unlabeled2017.json`) and `--train-annotations` or `--categories`.
+
+Guarantees zero `val2017` leakage via `--val-annotations`, `--val-images-dir`, and/or `--forbidden-ids`
+(fail-closed by default, requiring at least one non-empty validation reference unless `--allow-no-val-guard`
+is explicitly passed; pass `--exclude-val` to drop overlapping unlabeled images instead of aborting).
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from _common import (  # noqa: E402
     IMAGE_EXTS, cli, coco_categories_map, format_yolo_line, link_or_copy, read_json, write_json,
 )
 from _shared import (  # noqa: E402,F401
-    DATASET_EXPORT_ARGS, has_val2017_component as _has_val2017_component,
+    export_arg, has_val2017_component as _has_val2017_component,
     load_forbidden_set, norm_stem as _norm_stem, raise_val_leakage, stem_int as _stem_int,
 )
 
@@ -388,10 +391,17 @@ def build_dataset(
                                encoding="utf-8", newline="\n")
             soft_scores_path = str(sidecar)
     else:
-        write_json(output_dir / "annotations" / "instances_train.json",
-                   {"info": {"description": "FOLO semi-supervised pseudo-label dataset"},
-                    "categories": prelim_cats, "images": coco_images, "annotations": coco_annotations},
-                   separators=(",", ":"))
+        coco_doc = {
+            "info": {"description": "FOLO semi-supervised pseudo-label dataset"},
+            "categories": prelim_cats,
+            "images": coco_images,
+            "annotations": coco_annotations,
+        }
+        (output_dir / "annotations" / "instances_train.json").write_text(
+            json.dumps(coco_doc, separators=(",", ":")),
+            encoding="utf-8",
+            newline="\n",
+        )
 
     summary = {
         "format": fmt, "output": str(output_dir), "min_conf": min_conf, "class_topk": class_topk,
@@ -409,17 +419,26 @@ def build_dataset(
 _CLI_SPEC = (
     ("--predictions", {"type": Path, "nargs": "+", "required": True, "help": "one or more `folo predict --json` JSONL files or COCO results JSON files"}),
     ("--output", {"type": Path, "required": True, "help": "destination dataset root directory"}),
-    *DATASET_EXPORT_ARGS[:5],
+    export_arg("--format", 'output dataset format'),
+    export_arg("--min-conf", 'minimum box confidence in [0, 1]'),
+    export_arg("--per-class-conf", 'optional per-class threshold JSON (`folo val --save-thresholds` or `{class: conf}`)'),
+    export_arg("--class-topk", 'keep at most top-K boxes per class per image after confidence filtering'),
+    export_arg("--max-det-per-image", 'maximum total boxes per pseudo-labeled image (default: 100)'),
     ("--min-box-px", {"type": float, "default": 2.0, "help": "minimum box width and height in pixels (> 0, default: 2.0)"}),
     ("--keep-empty", {"action": "store_true", "help": "keep unlabeled images with zero surviving boxes as negative samples"}),
-    DATASET_EXPORT_ARGS[5],
+    export_arg("--soft-scores", 'write YOLO confidence scores to soft_scores.jsonl sidecar (keeping 5-col .txt) or COCO `score` field'),
     ("--unlabeled-info", {"type": Path, "default": None, "help": "COCO image_info JSON (e.g. image_info_unlabeled2017.json) for COCO results input"}),
     ("--unlabeled-dir", {"type": Path, "default": None, "help": "folder containing unlabeled JPEGs (e.g. COCO unlabeled2017/)"}),
-    *DATASET_EXPORT_ARGS[6:8],
+    export_arg("--train-annotations", 'optional COCO instances_train2017.json to merge with pseudo-labeled images'),
+    export_arg("--train-images-dir", 'folder containing real train2017 JPEGs (paired with --train-annotations)'),
     ("--categories", {"type": Path, "default": None, "help": "optional JSON with COCO categories list when --train-annotations is omitted"}),
-    *DATASET_EXPORT_ARGS[8:10],
+    export_arg("--val-annotations", 'COCO instances_val2017.json for mandatory zero-leakage validation check'),
+    export_arg("--val-images-dir", 'folder of validation images for zero-leakage check'),
     ("--forbidden-ids", {"type": Path, "default": None, "help": "optional text/JSON file of forbidden image IDs or filenames"}),
-    *DATASET_EXPORT_ARGS[10:],
+    export_arg("--exclude-val", 'drop any unlabeled images overlapping with val instead of aborting'),
+    export_arg("--allow-no-val-guard", 'explicitly bypass the requirement for at least one non-empty validation leakage reference'),
+    export_arg("--overwrite", 'clear and replace generated output inside a non-empty --output directory'),
+    export_arg("--link-mode", 'how to place images into output/images/train (default: auto = hardlink -> symlink -> copy)'),
 )
 
 

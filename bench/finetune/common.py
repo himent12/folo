@@ -78,8 +78,7 @@ def write_json_atomic(path: Path, obj) -> None:
     try:
         handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         with handle:
-            json.dump(obj, handle, indent=2)
-            handle.write("\n")
+            handle.write(json.dumps(obj, indent=2) + "\n")
         os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, p)
     except BaseException:

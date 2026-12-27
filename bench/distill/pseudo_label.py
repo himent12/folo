@@ -1,11 +1,12 @@
 """Run high-AP batched `folo predict` over an unlabeled image folder and export a pseudo-label dataset.
 
 Designed for large unlabeled corpora such as COCO `unlabeled2017` (123,403 JPEGs):
-drives `folo predict --json --batch <N>` with full support for `--pyramid-sizes`,
-`--refine-pyramid`, `--tta-hflip`, `--refine-edges`, `--edge-max-area-frac`,
-`--fusion sebf`, `--score dfl-rank`, `--rank-table`, `--iou 0.78`, `--iou-alpha 0.0`,
-and `--iou-rank-blend`, streaming JSONL directly to disk and optionally converting to
-a clean YOLO or COCO dataset via `make_pseudo_dataset.py`.
+- Drives `folo predict --json --batch <N>` with full support for `--pyramid-sizes`, `--refine-pyramid`,
+  `--tta-hflip`, `--refine-edges`, `--edge-max-area-frac`, `--fusion sebf`, `--score dfl-rank`, `--rank-table`,
+  `--iou 0.78`, `--iou-alpha 0.0`, and `--iou-rank-blend`.
+- Streams JSONL directly to disk with constant memory and periodic progress reporting.
+- Optionally converts the resulting JSONL + real `train2017` into a clean YOLO or COCO dataset via
+  `make_pseudo_dataset.py` with zero `val2017` leakage enforcement.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli  # noqa: E402
-from _shared import DATASET_EXPORT_ARGS  # noqa: E402
+from _shared import export_arg  # noqa: E402
 from make_pseudo_dataset import build_dataset, dataset_options  # noqa: E402
 
 
@@ -126,7 +127,20 @@ _CLI_SPEC = (
     ("--log-every", {"type": int, "default": 1000, "help": "progress log interval in images"}),
     ("--dry-run", {"action": "store_true", "help": "print the `folo predict` command and exit"}),
     ("--dataset-out", {"type": Path, "default": None, "help": "if set, build a merged dataset here"}),
-    *DATASET_EXPORT_ARGS,
+    export_arg("--format", 'dataset export format'),
+    export_arg("--min-conf", 'pseudo-label confidence threshold'),
+    export_arg("--per-class-conf", 'optional per-class threshold JSON'),
+    export_arg("--class-topk", 'optional per-class top-K cap'),
+    export_arg("--max-det-per-image", 'max boxes per pseudo-labeled image'),
+    export_arg("--soft-scores", 'emit soft confidence scores in labels'),
+    export_arg("--train-annotations", 'COCO instances_train2017.json'),
+    export_arg("--train-images-dir", 'real train2017 images dir'),
+    export_arg("--val-annotations", 'COCO instances_val2017.json'),
+    export_arg("--val-images-dir", 'val2017 images dir'),
+    export_arg("--exclude-val", 'drop val overlaps instead of aborting'),
+    export_arg("--allow-no-val-guard", 'explicitly bypass the requirement for a validation leakage reference'),
+    export_arg("--overwrite", 'replace generated files in a non-empty --dataset-out'),
+    export_arg("--link-mode", 'image placement mode for --dataset-out'),
 )
 
 

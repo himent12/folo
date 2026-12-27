@@ -1,9 +1,18 @@
 """Extract precomputed Apache-2.0 DINOv2-Large dense spatial features into FOLO's `.fvfm` v1 bank format.
 
 Produces `<output>/meta.json` and `<output>/features.bin` for augmentation-aligned P5 dense feature
-distillation (`folo train --vfm-dir <output> --set distill.vfm_gain=1.0`). Each source image is resized
-directly to `(input_size, input_size)` without center-cropping or letterbox padding, and any path
-touching `val2017` or an optional val blocklist is refused unless `--allow-val` is passed explicitly.
+distillation (`folo train --vfm-dir <output> --set distill.vfm_gain=1.0`).
+
+Geometry convention:
+  Each source image `(W_orig, H_orig)` is resized directly to `(input_size, input_size)` without
+  center-cropping or letterbox padding so normalized coordinates `(u, v) in [0, 1]^2` on the
+  extracted `[grid_h, grid_w, channels]` patch grid align 1:1 with `(u, v)` on the original image
+  expected by `folo-data`'s augmentation-aligned bilinear warper (`crates/folo-data/src/vfm/mod.rs`).
+
+Zero-`val2017` leakage guard:
+  Refuses any `--images-dir`, resolved symlink target, or discovered image path containing
+  `val2017` (case-insensitive), plus optional `--val-annotations` / `--val-images-dir` stem
+  blocklists, unless `--allow-val` is passed explicitly for non-COCO datasets.
 """
 
 from __future__ import annotations

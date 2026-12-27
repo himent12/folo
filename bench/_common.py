@@ -111,12 +111,12 @@ def load_json_arg(arg: str):
     return read_json(arg) if os.path.exists(arg) else json.loads(arg)
 
 
-def write_json(path: str | Path, obj, *, indent: int | None = None, separators=None, allow_nan: bool = True, trailing_nl: bool = False) -> None:
+def write_json(path: str | Path, obj, *, indent: int | None = None, separators=None, trailing_nl: bool = False) -> None:
     """Write a JSON document to `path`, creating parent directories as needed."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8", newline="\n") as f:
-        json.dump(obj, f, indent=indent, separators=separators, allow_nan=allow_nan)
+        json.dump(obj, f, indent=indent, separators=separators)
         if trailing_nl:
             f.write("\n")
 

@@ -11,7 +11,7 @@ _BENCH = str(Path(__file__).resolve().parents[1])
 if _BENCH not in sys.path:
     sys.path.insert(0, _BENCH)
 
-from _common import STAT_NAMES as METRICS, cli, coco_categories_map, sha256_file as sha256, write_json  # noqa: E402
+from _common import STAT_NAMES as METRICS, cli, coco_categories_map, sha256_file as sha256  # noqa: E402
 
 
 def square(coco: Path, annotations: Path, folder: Path):
@@ -157,7 +157,7 @@ def main():
         dataset, ids, names = square(coco, annotations, Path(temp))
         run = predict(model, dataset, ids, names, args.head == "nms", path)
     run.update(evaluate(annotations, path), evaluator=evaluator)
-    write_json(work / "metrics.json", run, indent=2, allow_nan=False, trailing_nl=True)
+    (work / "metrics.json").write_text(json.dumps(run, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,22 @@
 """Multi-model Weighted Boxes Fusion (WBF) ensemble for COCO JSON and `folo predict` JSONL.
 
 Implements exact Weighted Boxes Fusion (Solovyev et al., 2021) across `M >= 1`
-teacher prediction files in either COCO results JSON or `folo predict --json` JSONL.
-Features pure-Python core + optional NumPy vectorized IoU fast path, per-model
-positive weights, IoU clustering, confidence aggregation (`avg`, `max`,
-`box_and_model_avg`), `--min-models` consensus filtering, strict validation,
-fail-closed `val2017` leakage guard, and atomic deterministic output.
+teacher prediction files in either:
+- COCO results JSON (`[{"image_id": int, "category_id": int, "bbox": [x, y, w, h],
+  "score": float}, ...]`), or
+- `folo predict --json` JSONL (`{"event": "prediction", "file": ..., "image": {"width": W,
+  "height": H}, "boxes": [{"class": c, "name": ..., "x1": ..., "y1": ..., "x2": ...,
+  "y2": ..., "score": ...}]}`).
+
+Features:
+- Pure Python core + optional NumPy vectorized IoU fast path (zero ML library deps).
+- Configurable per-model positive weights, IoU clustering threshold, low-score box
+  skip threshold, confidence aggregation (`avg`, `max`, `box_and_model_avg`), and
+  minimum distinct participating model count (`--min-models`).
+- Strict input validation rejecting non-finite coordinates/scores, non-positive
+  box widths/heights, and out-of-range scores.
+- Optional fail-closed `val2017` leakage guard reusing `make_pseudo_dataset.py`.
+- Deterministic sorted COCO JSON or JSONL output written atomically.
 """
 
 from __future__ import annotations
@@ -21,7 +32,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli, is_strict_int as _is_strict_int, to_finite_float as _to_finite_float, write_jsonl_atomic  # noqa: E402
 from _shared import (  # noqa: E402
-    INPUT_FORMATS, VAL_GUARD_ARGS, detect_input_format, is_forbidden_coco_id, load_forbidden_set,
+    INPUT_FORMATS, detect_input_format, is_forbidden_coco_id, load_forbidden_set,
     load_jsonl_predictions, raise_val_leakage, require_dict_keys, resolve_input_format, box_number,
 )
 import wbf_jsonl as _wbf_jsonl  # noqa: E402
@@ -402,7 +413,10 @@ _CLI_SPEC = (
     ("--conf-type", {"choices": CONF_TYPES, "default": "avg", "help": "cluster confidence rule: avg, max, or box_and_model_avg (default: avg)"}),
     ("--min-models", {"type": int, "default": 1, "help": "minimum distinct models required per fused box (default: 1; >=2 drops single-model hallucinations)"}),
     ("--output", {"type": Path, "required": True, "help": "destination path for atomically written fused COCO JSON or JSONL output"}),
-    *VAL_GUARD_ARGS,
+    ("--val-annotations", {"type": Path, "default": None, "help": 'optional COCO instances_val2017.json for fail-closed validation leakage guard'}),
+    ("--val-images-dir", {"type": Path, "default": None, "help": 'optional val2017 images directory for fail-closed validation leakage guard'}),
+    ("--forbidden-ids", {"type": Path, "default": None, "help": 'optional text/JSON blocklist of forbidden image IDs or filenames'}),
+    ("--exclude-val", {"action": 'store_true', "help": 'drop detections overlapping with the validation guard instead of failing closed'}),
 )
 
 
