@@ -422,6 +422,9 @@ fn flip_sample_in_place(vfm: &mut VfmSample, flip_ud: bool, flip_lr: bool) {
 
 /// Flip aligned P5 (and optional P4) VFM samples vertically and/or horizontally in place.
 pub(crate) fn flip_vfm_in_place(vfm: &mut VfmSamples, flip_ud: bool, flip_lr: bool) {
+    if !flip_ud && !flip_lr {
+        return;
+    }
     flip_sample_in_place(&mut vfm.p5, flip_ud, flip_lr);
     if let Some(p4) = vfm.p4.as_mut() {
         flip_sample_in_place(p4, flip_ud, flip_lr);
