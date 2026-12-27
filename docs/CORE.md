@@ -925,7 +925,7 @@ The counts include all eligible layers before calibration selects which ones to 
 
 ### The buffer cache
 `f32` buffers from 16 KiB (`MIN_POOLED = 4096` floats) are recycled through a two-level cache (`cpu/pool_alloc/`;
-`cpu::set_buffer_cache_limit`, default 1 GiB; `cpu::take_buffer` hands one to custom ops) so training and inference
+`cpu::set_buffer_cache_limit`, default 1 GiB; `cpu::take_buffer` / `cpu::recycle_buffer` lend and return buffers for custom ops) so training and inference
 loops do not pay page faults every step: a cache-line-isolated per-thread TLS magazine (guarded by an uncontended
 per-thread mutex so `clear_buffer_cache` and limit changes can drain live slots immediately; at most 8 buffers, each
 ≤ 4 MiB, ≤ 16 MiB per thread) sits in front of the shared size-keyed pool. Each thread reserves byte-budget credit

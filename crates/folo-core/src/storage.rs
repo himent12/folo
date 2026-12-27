@@ -243,6 +243,16 @@ impl StorageCell {
         }
     }
 
+    /// Take the backing CPU `F32` buffer when exclusively owned (`&mut self`) and its length
+    /// matches `expected_len`, leaving an empty `Vec` behind without touching version or caches.
+    pub(crate) fn try_take_cpu_f32(&mut self, expected_len: usize) -> Option<Vec<f32>> {
+        let storage = self.data.get_mut().unwrap_or_else(|e| e.into_inner());
+        match storage {
+            Storage::Cpu(CpuStorage::F32(v)) if v.len() == expected_len => Some(std::mem::take(v)),
+            _ => None,
+        }
+    }
+
     pub fn replace(&self, guard: &mut RwLockWriteGuard<'_, Storage>, new: Storage) {
         let (device, dtype) = (new.device(), new.dtype());
         let old = std::mem::replace(&mut **guard, new);

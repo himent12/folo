@@ -27,12 +27,21 @@ thread_local! {
     pub(super) static AREA_ATTN_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Compute fused NCHW Area Self-Attention from contiguous `qkv` (`[B, 3C, H, W]`) and add it to `pe`
-/// (`[B, C, H, W]`), mutating `pe` in place when `pe_exclusive` is true and storage is uniquely owned
-/// (zero `attn` or `combined` allocations).
+/// Result of attempting the direct NCHW CPU `F32` `no_grad` Area Self-Attention + PE fast path.
+pub(super) enum AreaAttnOutcome {
+    /// Computed directly on CPU `F32` `no_grad` without 5-D permutes.
+    Computed(Tensor),
+    /// Inputs were ineligible (grad enabled, non-CPU, non-`F32`, empty, or mismatched shapes).
+    Fallback { qkv: Tensor, pe: Tensor },
+}
+
+/// Compute fused NCHW Area Self-Attention from `qkv` (`[B, 3C, H, W]`) and add it to `pe`
+/// (`[B, C, H, W]`), reusing uniquely owned tight `pe` storage in place with zero locks held across
+/// Rayon and falling back to non-mutating owned snapshots when either input is shared, offset,
+/// prefix-narrowed, or non-contiguous.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn area_attn_plus_pe_cpu(
-    qkv: &Tensor,
+    qkv: Tensor,
     pe: Tensor,
     b: usize,
     heads: usize,
@@ -42,35 +51,52 @@ pub(super) fn area_attn_plus_pe_cpu(
     h: usize,
     w: usize,
     scale: f32,
-    pe_exclusive: bool,
-) -> folo_core::Result<Tensor> {
-    let c = heads * hd;
-    let n = a * l;
-    debug_assert_eq!(n, h * w);
-
-    let can_inplace_pe = pe_exclusive
-        && is_cpu_f32(&pe, &[b, c, h, w])
-        && pe.is_contiguous()
-        && pe.storage_ref_count() == 1
-        && !pe.requires_grad()
-        && pe.layout().is_non_overlapping()
-        && !pe.same_storage(qkv);
-
-    if can_inplace_pe {
-        qkv.with_f32_slice(|qkv_s| {
-            pe.update_f32(|pe_s| {
-                area_attn_nchw_slices(qkv_s, pe_s, b, heads, hd, a, l, scale, true);
-            })
-        })??;
-        return Ok(pe);
+) -> folo_core::Result<AreaAttnOutcome> {
+    let Some(c) = heads.checked_mul(hd) else {
+        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
+    };
+    let Some(c3) = c.checked_mul(3) else {
+        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
+    };
+    let Some(n) = a.checked_mul(l) else {
+        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
+    };
+    let Some(hw) = h.checked_mul(w) else {
+        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
+    };
+    let Some(total_out) = b.checked_mul(c).and_then(|v| v.checked_mul(n)) else {
+        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
+    };
+    if folo_core::is_grad_enabled()
+        || total_out == 0
+        || n != hw
+        || !is_cpu_f32(&qkv, &[b, c3, h, w])
+        || !is_cpu_f32(&pe, &[b, c, h, w])
+    {
+        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
     }
 
-    let mut out = folo_core::cpu::take_buffer(b * c * n);
-    qkv.with_f32_slice(|qkv_s| {
-        area_attn_nchw_slices(qkv_s, &mut out, b, heads, hd, a, l, scale, false);
-    })?;
-    let attn = Tensor::from_vec(out, [b, c, h, w])?;
-    folo_core::with_autocast(false, || attn.add(&pe))
+    // Extract uniquely owned tight buffers (zero copy, zero locks) or snapshot serially before
+    // entering Rayon so NO `StorageCell` lock is ever held across parallel joins and shared,
+    // offset, or oversized `pe` storage is never mutated.
+    let qkv_vec = match qkv.try_into_unique_cpu_f32() {
+        Ok(v) => v,
+        Err(qkv) => folo_core::cpu::snapshot_f32(&qkv)?,
+    };
+    let mut pe_vec = match pe.try_into_unique_cpu_f32() {
+        Ok(v) => v,
+        Err(pe) => match folo_core::cpu::snapshot_f32(&pe) {
+            Ok(v) => v,
+            Err(err) => {
+                folo_core::cpu::recycle_buffer(qkv_vec);
+                return Err(err);
+            }
+        },
+    };
+
+    area_attn_nchw_slices(&qkv_vec, &mut pe_vec, b, heads, hd, a, l, scale, true);
+    folo_core::cpu::recycle_buffer(qkv_vec);
+    Ok(AreaAttnOutcome::Computed(Tensor::from_vec(pe_vec, [b, c, h, w])?))
 }
 
 /// Direct NCHW multi-head Area Self-Attention over contiguous `qkv_s` (`[B, 3C, H, W]`) into `out_s`
@@ -378,33 +404,42 @@ fn area_attn_task_scalar(
 
             for q in 0..qm {
                 let out_q = q_macro_off + q;
-                if non_finite[q] {
-                    exact_ieee_query_fallback(
-                        qkv_s,
-                        q_base,
-                        k_base,
-                        v_base,
-                        hd,
-                        n,
-                        l,
-                        q_start + out_q,
-                        out_q,
-                        scale,
-                        accumulate,
-                        out_rows,
-                    );
-                    continue;
-                }
-                let inv = 1.0 / sum_run[q];
-                let o_q = &o_run[q * hd..(q + 1) * hd];
-                for (out_row, &oq) in out_rows.iter_mut().zip(o_q).take(hd) {
-                    let v = oq * inv;
-                    if accumulate {
-                        out_row[out_q] += v;
-                    } else {
-                        out_row[out_q] = v;
+                if !non_finite[q] {
+                    let inv = 1.0 / sum_run[q];
+                    let o_q = &mut o_run[q * hd..(q + 1) * hd];
+                    let mut out_non_finite = !inv.is_finite();
+                    for oq in o_q.iter_mut() {
+                        let v = *oq * inv;
+                        *oq = v;
+                        if !v.is_finite() {
+                            out_non_finite = true;
+                        }
+                    }
+                    if !out_non_finite {
+                        for (out_row, &v) in out_rows.iter_mut().zip(o_q.iter()).take(hd) {
+                            if accumulate {
+                                out_row[out_q] += v;
+                            } else {
+                                out_row[out_q] = v;
+                            }
+                        }
+                        continue;
                     }
                 }
+                exact_ieee_query_fallback(
+                    qkv_s,
+                    q_base,
+                    k_base,
+                    v_base,
+                    hd,
+                    n,
+                    l,
+                    q_start + out_q,
+                    out_q,
+                    scale,
+                    accumulate,
+                    out_rows,
+                );
             }
             q_macro_off += qm;
         }

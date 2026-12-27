@@ -306,12 +306,11 @@ unsafe fn pv_panel_avx2<const R: usize>(
     }
 }
 
-/// Normalize `o_run[0..qm, 0..hd]` by `inv_sum[0..qm]` and transpose-store (or accumulate) into `out_rows`.
+/// Transpose-store (or accumulate) already-normalized `o_run[0..qm, 0..hd]` into `out_rows`.
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn writeback_o_avx2(
     o_run: &[f32],
-    inv_sum: &[f32],
     qm: usize,
     hd: usize,
     hd_pad16: usize,
@@ -328,8 +327,7 @@ unsafe fn writeback_o_avx2(
             unsafe {
                 let mut rows = [_mm256_setzero_ps(); 8];
                 for (r, slot) in rows.iter_mut().enumerate() {
-                    let vinv = _mm256_set1_ps(inv_sum[q0 + r]);
-                    *slot = _mm256_mul_ps(_mm256_loadu_ps(op_src.add((q0 + r) * hd_pad16 + d0)), vinv);
+                    *slot = _mm256_loadu_ps(op_src.add((q0 + r) * hd_pad16 + d0));
                 }
                 let cols = transpose8x8_ps(rows);
                 for (i, col) in cols.into_iter().enumerate() {
@@ -346,7 +344,7 @@ unsafe fn writeback_o_avx2(
         for d in d0..d0 + 8 {
             let row = &mut out_rows[d][q_macro_off..q_macro_off + qm];
             for q in q0..qm {
-                let v = o_run[q * hd_pad16 + d] * inv_sum[q];
+                let v = o_run[q * hd_pad16 + d];
                 if accumulate {
                     row[q] += v;
                 } else {
@@ -359,7 +357,7 @@ unsafe fn writeback_o_avx2(
     for d in d0..hd {
         let row = &mut out_rows[d][q_macro_off..q_macro_off + qm];
         for q in 0..qm {
-            let v = o_run[q * hd_pad16 + d] * inv_sum[q];
+            let v = o_run[q * hd_pad16 + d];
             if accumulate {
                 row[q] += v;
             } else {
@@ -594,15 +592,48 @@ unsafe fn area_attn_task_avx2_inner(
             k0 += kb;
         }
 
-        if !any_non_finite {
-            for s in &mut sum_run[..qm] {
-                *s = 1.0 / *s;
+        // Normalize `o_run` in place (L1/L2-hot) and detect any non-finite output (e.g., large
+        // finite `V` overflowing unnormalized `sum(exp * V)` before dividing by `sum_w`) BEFORE
+        // touching `out_rows`, so `accumulate == true` never double-adds earlier channels.
+        let exp_mask = _mm256_set1_epi32(0x7f80_0000u32 as i32);
+        let o_ptr = o_run.as_mut_ptr();
+        for q in 0..qm {
+            if non_finite[q] {
+                continue;
             }
-            // SAFETY: AVX2 enabled; `o_run` has `qm * hd_pad16`, `sum_run` has `qm`.
+            let inv = 1.0 / sum_run[q];
+            if !inv.is_finite() {
+                non_finite[q] = true;
+                any_non_finite = true;
+                continue;
+            }
+            let vinv = _mm256_set1_ps(inv);
+            let mut nf = _mm256_setzero_si256();
+            // SAFETY: AVX2 enabled; `hd_pad16` is a multiple of 16 (hence 8) and `o_run` has
+            // `>= qm * hd_pad16` elements. Padding lanes `hd..hd_pad16` are `0.0` whenever
+            // `!non_finite[q]`, so `0.0 * finite_inv == 0.0` never causes false positives.
+            let nf_mask = unsafe {
+                let row_ptr = o_ptr.add(q * hd_pad16);
+                let mut d = 0usize;
+                while d < hd_pad16 {
+                    let v = _mm256_mul_ps(_mm256_loadu_ps(row_ptr.add(d)), vinv);
+                    _mm256_storeu_ps(row_ptr.add(d), v);
+                    nf = _mm256_or_si256(nf, is_non_finite_avx2(v, exp_mask));
+                    d += 8;
+                }
+                _mm256_movemask_epi8(nf)
+            };
+            if nf_mask != 0 {
+                non_finite[q] = true;
+                any_non_finite = true;
+            }
+        }
+
+        if !any_non_finite {
+            // SAFETY: AVX2 enabled; `o_run` has `qm * hd_pad16` already-normalized floats.
             unsafe {
                 writeback_o_avx2(
                     &o_run[..qm * hd_pad16],
-                    &sum_run[..qm],
                     qm,
                     hd,
                     hd_pad16,
@@ -631,10 +662,8 @@ unsafe fn area_attn_task_avx2_inner(
                     );
                     continue;
                 }
-                let inv = 1.0 / sum_run[q];
                 let o_q = &o_run[q * hd_pad16..q * hd_pad16 + hd];
-                for (out_row, &oq) in out_rows.iter_mut().zip(o_q).take(hd) {
-                    let v = oq * inv;
+                for (out_row, &v) in out_rows.iter_mut().zip(o_q).take(hd) {
                     if accumulate {
                         out_row[out_q] += v;
                     } else {

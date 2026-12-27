@@ -40,17 +40,25 @@ fn add_layerscale_residual_reference(
     Ok(if out.dtype() == out_dtype { out } else { out.to_dtype(out_dtype)? })
 }
 
-fn add_layerscale_residual(
-    x: &Tensor,
-    delta: Tensor,
-    gamma: &Tensor,
-    out_dtype: DType,
-    delta_exclusive: bool,
-) -> Result<Tensor> {
-    match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype, delta_exclusive)? {
+fn add_layerscale_residual(x: &Tensor, delta: Tensor, gamma: &Tensor, out_dtype: DType) -> Result<Tensor> {
+    match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype)? {
         layerscale::ResidualOutcome::Computed(out) => Ok(out),
         layerscale::ResidualOutcome::Fallback(delta) => {
             add_layerscale_residual_reference(x, &delta, gamma, out_dtype)
+        }
+    }
+}
+
+fn add_layerscale_residual_owned(
+    x: Tensor,
+    delta: Tensor,
+    gamma: &Tensor,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    match layerscale::try_layerscale_residual_cpu_owned(x, delta, gamma, out_dtype)? {
+        layerscale::OwnedResidualOutcome::Computed(out) => Ok(out),
+        layerscale::OwnedResidualOutcome::Fallback { x, delta } => {
+            add_layerscale_residual_reference(&x, &delta, gamma, out_dtype)
         }
     }
 }
@@ -252,7 +260,14 @@ impl Forward for AreaAttentionBlock {
                 DType::F32,
             )?;
             drop(v_sp);
-            cpu::area_attn_plus_pe_cpu(&qkv, pe, b, self.heads, hd, a, l, h, w, scale, true)?
+            match cpu::area_attn_plus_pe_cpu(qkv, pe, b, self.heads, hd, a, l, h, w, scale)? {
+                cpu::AreaAttnOutcome::Computed(out) => out,
+                cpu::AreaAttnOutcome::Fallback { qkv, pe } => {
+                    let v_sp = qkv.narrow(1, 2 * c, c)?;
+                    let attn = self.area_attn_reference(&qkv, &v_sp, b, c, h, w, a, l, hd, scale, attn_dt)?;
+                    folo_core::with_autocast(false, || attn.add(&pe))?
+                }
+            }
         } else {
             let attn = self.area_attn_reference(&qkv, &v_sp, b, c, h, w, a, l, hd, scale, attn_dt)?;
             let pe = to_dtype_if_needed(
@@ -263,10 +278,10 @@ impl Forward for AreaAttentionBlock {
         };
 
         let proj = self.proj.forward(&cast_if_no_autocast(&combined, self.proj.conv.weight.dtype())?)?;
-        let mid = add_layerscale_residual(x, proj, &self.gamma1, out_dtype, true)?;
+        let mid = add_layerscale_residual(x, proj, &self.gamma1, out_dtype)?;
 
         let ffn_out = self.ffn2.forward(&self.ffn1.forward(&mid)?)?;
-        add_layerscale_residual(&mid, ffn_out, &self.gamma2, out_dtype, true)
+        add_layerscale_residual_owned(mid, ffn_out, &self.gamma2, out_dtype)
     }
 }
 
@@ -393,8 +408,7 @@ mod tests {
                 let (got_f16, want_f16) = {
                     let _g = no_grad();
                     (
-                        add_layerscale_residual(&x, delta_f32.clone(), &blk.gamma1, DType::F16, true)
-                            .unwrap(),
+                        add_layerscale_residual(&x, delta_f32.clone(), &blk.gamma1, DType::F16).unwrap(),
                         add_layerscale_residual_reference(&x, &delta_f32, &blk.gamma1, DType::F16).unwrap(),
                     )
                 };
@@ -466,26 +480,53 @@ mod tests {
             }
         }
 
-        // 2. LayerScale in-place reuse when uniquely owned vs non-mutating out-of-place when shared.
+        // 2. LayerScale in-place reuse when uniquely owned vs non-mutating when cloned/narrowed/offset.
         let x = init::uniform([2, 16, 8, 9], 0.5, &mut rng);
         let delta = init::uniform([2, 16, 8, 9], 0.5, &mut rng);
         let gamma = init::uniform([16], 0.4, &mut rng);
         let want = add_layerscale_residual_reference(&x, &delta, &gamma, DType::F32).unwrap();
         {
             let _g = no_grad();
-            // Shared `delta` (`delta_exclusive = false`): must not mutate original `delta`.
+            // Cloned `delta` (no boolean flag!): must not mutate original `delta`.
             let delta_shared = delta.clone();
             let delta_before = f32v(&delta);
-            let out_shared = add_layerscale_residual(&x, delta_shared, &gamma, DType::F32, false).unwrap();
-            assert_eq!(f32v(&delta), delta_before, "shared delta must not be mutated");
+            let out_shared = add_layerscale_residual(&x, delta_shared, &gamma, DType::F32).unwrap();
+            assert_eq!(f32v(&delta), delta_before, "cloned delta must not be mutated");
             assert!(max_abs_diff(&f32v(&out_shared), &f32v(&want)) <= 1e-6);
 
-            // Uniquely owned `delta` (`delta_exclusive = true`): mutates in place (same storage, zero allocation).
-            let delta_unique = Tensor::from_vec(delta_before, [2, 16, 8, 9]).unwrap();
-            let ptr_id = delta_unique.storage_ptr_id();
-            let out_inplace = add_layerscale_residual(&x, delta_unique, &gamma, DType::F32, true).unwrap();
-            assert_eq!(out_inplace.storage_ptr_id(), ptr_id, "unique delta should reuse storage in place");
+            // Cloned `delta` with owned `x`: must not mutate original `delta` either.
+            let out_owned_shared =
+                add_layerscale_residual_owned(x.contiguous().unwrap(), delta.clone(), &gamma, DType::F32)
+                    .unwrap();
+            assert_eq!(f32v(&delta), delta_before, "cloned delta must not be mutated (owned x)");
+            assert!(max_abs_diff(&f32v(&out_owned_shared), &f32v(&want)) <= 1e-6);
+
+            // Uniquely owned `delta`: reuses backing buffer in place with zero copy.
+            let delta_unique = Tensor::from_vec(delta_before.clone(), [2, 16, 8, 9]).unwrap();
+            let data_ptr = delta_unique.with_f32_slice(|s| s.as_ptr() as usize).unwrap();
+            let out_inplace = add_layerscale_residual(&x, delta_unique, &gamma, DType::F32).unwrap();
+            assert_eq!(
+                out_inplace.with_f32_slice(|s| s.as_ptr() as usize).unwrap(),
+                data_ptr,
+                "unique delta should reuse backing Vec in place"
+            );
             assert!(max_abs_diff(&f32v(&out_inplace), &f32v(&want)) <= 1e-6);
+
+            // Uniquely owned `x` + `delta` above parallel threshold: reuses `delta` buffer in parallel.
+            let big_shape = [1, 64, 48, 48];
+            let big_total = 64 * 48 * 48;
+            assert!(big_total > layerscale::LAYERSCALE_PAR_MIN);
+            let big_x = Tensor::from_vec(vec![0.25f32; big_total], big_shape).unwrap();
+            let big_d = Tensor::from_vec(vec![2.0f32; big_total], big_shape).unwrap();
+            let big_g = Tensor::from_vec(vec![0.5f32; 64], [64]).unwrap();
+            let big_ptr = big_d.with_f32_slice(|s| s.as_ptr() as usize).unwrap();
+            let big_out = add_layerscale_residual_owned(big_x, big_d, &big_g, DType::F32).unwrap();
+            assert_eq!(
+                big_out.with_f32_slice(|s| s.as_ptr() as usize).unwrap(),
+                big_ptr,
+                "owned x + owned delta must reuse delta buffer in place even above LAYERSCALE_PAR_MIN"
+            );
+            assert!(f32v(&big_out).iter().all(|&v| (v - 1.25).abs() <= 1e-6));
         }
 
         // 3. Non-finite scores (NaN / +Inf) match exact IEEE semantics without corrupting sibling queries.
@@ -524,6 +565,193 @@ mod tests {
                     assert!(
                         g.is_finite() && (g - w).abs() <= 1e-5,
                         "force_scalar={force_scalar} idx={i}: got {g}, want {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn area_attn_finite_v_overflow_matches_normalized_reference() {
+        let mut rng = Rng::seed(314);
+        // Large finite V values whose unnormalized `sum(exp * V)` overflows `f32::MAX` before
+        // dividing by `sum_w`: both scalar and AVX2 paths must replay exact normalized attention
+        // and stay finite in both overwrite and accumulate modes (including mixed channels).
+        for &(hd, v_val, mixed_ch0) in &[(1usize, 1e38f32, false), (8, 2e38, false), (8, 2e38, true)] {
+            let (b, heads, a, l) = (1, 1, 1, 4);
+            let (c, n) = (heads * hd, a * l);
+            let scale = (hd as f64).powf(-0.5) as f32;
+            let mut qkv = vec![0.0f32; 3 * c * n];
+            for d in 0..c {
+                let val = if mixed_ch0 && d == 0 { 1.0 } else { v_val };
+                for j in 0..n {
+                    qkv[(2 * c + d) * n + j] = val;
+                }
+            }
+            let pe_vals: Vec<f32> = (0..c * n).map(|i| (i as f32) * 0.25 - 0.5).collect();
+            let qkv_t = Tensor::from_vec(qkv.clone(), [b, 3 * c, 1, n]).unwrap();
+            let pe_t = Tensor::from_vec(pe_vals.clone(), [b, c, 1, n]).unwrap();
+            let blk = AreaAttentionBlock::new(c, heads, a, &mut Init::new(&mut rng)).unwrap();
+
+            for accumulate in [false, true] {
+                let want = {
+                    let _g = no_grad();
+                    let v_sp = qkv_t.narrow(1, 2 * c, c).unwrap();
+                    let attn = blk
+                        .area_attn_reference(&qkv_t, &v_sp, b, c, 1, n, a, l, hd, scale, DType::F32)
+                        .unwrap();
+                    f32v(&if accumulate { attn.add(&pe_t).unwrap() } else { attn })
+                };
+                assert!(want.iter().all(|v| v.is_finite()), "reference itself must be finite");
+
+                for force_scalar in [true, false] {
+                    let mut got = if accumulate { pe_vals.clone() } else { vec![0.0; c * n] };
+                    if force_scalar {
+                        cpu::area_attn_nchw_slices_impl(
+                            &qkv, &mut got, b, heads, hd, a, l, scale, accumulate, false,
+                        );
+                    } else {
+                        cpu::area_attn_nchw_slices(&qkv, &mut got, b, heads, hd, a, l, scale, accumulate);
+                    }
+                    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                        assert!(
+                            g.is_finite() && (g - w).abs() <= w.abs() * 1e-6 + 1e-6,
+                            "hd={hd} v={v_val:e} mixed={mixed_ch0} acc={accumulate} scalar={force_scalar} idx={i}: got {g:e}, want {w:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn area_attn_and_layerscale_reject_cloned_prefix_and_offset_storage_reuse() {
+        let mut rng = Rng::seed(512);
+        let (b, c, h, w, heads, areas) = (1, 8, 4, 4, 2, 4);
+        let (hd, a, l) = (c / heads, effective_areas(h, w, areas), (h * w) / effective_areas(h, w, areas));
+        let scale = (hd as f64).powf(-0.5) as f32;
+        let expected_numel = b * c * h * w;
+
+        let blk = AreaAttentionBlock::new(c, heads, areas, &mut Init::new(&mut rng)).unwrap();
+        let qkv = init::uniform([b, 3 * c, h, w], 0.4, &mut rng);
+        let pe = init::uniform([b, c, h, w], 0.4, &mut rng);
+        let pe_before = f32v(&pe);
+        let want_attn_pe = {
+            let _g = no_grad();
+            let v_sp = qkv.narrow(1, 2 * c, c).unwrap();
+            blk.area_attn_reference(&qkv, &v_sp, b, c, h, w, a, l, hd, scale, DType::F32)
+                .unwrap()
+                .add(&pe)
+                .unwrap()
+        };
+
+        let _g = no_grad();
+        // 1. Unique `pe` reuses backing Vec in place; cloned `pe` refuses in-place mutation.
+        let pe_unique = Tensor::from_vec(pe_before.clone(), [b, c, h, w]).unwrap();
+        let pe_ptr = pe_unique.with_f32_slice(|s| s.as_ptr() as usize).unwrap();
+        let cpu::AreaAttnOutcome::Computed(out_unique) =
+            cpu::area_attn_plus_pe_cpu(qkv.clone(), pe_unique, b, heads, hd, a, l, h, w, scale).unwrap()
+        else {
+            panic!("expected Computed for unique pe");
+        };
+        assert_eq!(out_unique.with_f32_slice(|s| s.as_ptr() as usize).unwrap(), pe_ptr);
+        assert!(max_abs_diff(&f32v(&out_unique), &f32v(&want_attn_pe)) <= 1e-6);
+
+        let cpu::AreaAttnOutcome::Computed(out_cloned) =
+            cpu::area_attn_plus_pe_cpu(qkv.clone(), pe.clone(), b, heads, hd, a, l, h, w, scale).unwrap()
+        else {
+            panic!("expected Computed for cloned pe");
+        };
+        assert_eq!(f32v(&pe), pe_before, "cloned pe must not be mutated");
+        assert!(max_abs_diff(&f32v(&out_cloned), &f32v(&want_attn_pe)) <= 1e-6);
+
+        // 2. Prefix-narrowed (offset == 0, oversized) and offset (offset > 0) `pe` fall back to tight storage.
+        let pe_parent = Tensor::cat(&[&pe, &Tensor::full([b, c, h, w], 9.0)], 0).unwrap();
+        let pe_prefix = pe_parent.narrow(0, 0, b).unwrap();
+        let pe_offset_parent = Tensor::cat(&[&Tensor::full([b, c, h, w], -9.0), &pe], 0).unwrap();
+        let pe_offset = pe_offset_parent.narrow(0, b, b).unwrap();
+        drop(pe_parent);
+        drop(pe_offset_parent);
+        assert!(pe_prefix.layout().offset() == 0 && pe_prefix.is_contiguous());
+        assert!(pe_offset.layout().offset() > 0 && pe_offset.is_contiguous());
+
+        for (label, view) in [("prefix pe", pe_prefix), ("offset pe", pe_offset)] {
+            let cpu::AreaAttnOutcome::Computed(out) =
+                cpu::area_attn_plus_pe_cpu(qkv.clone(), view, b, heads, hd, a, l, h, w, scale).unwrap()
+            else {
+                panic!("expected Computed for {label}");
+            };
+            assert!(max_abs_diff(&f32v(&out), &f32v(&want_attn_pe)) <= 1e-6, "{label} value mismatch");
+            assert_eq!(out.layout().offset(), 0, "{label} output must have zero offset");
+            let tight = out.try_into_unique_cpu_f32().expect("output must have tight backing storage");
+            assert_eq!(tight.len(), expected_numel, "{label} output storage must be tight");
+        }
+
+        // 3. Prefix-narrowed and offset `delta` fall back to tight output storage in LayerScale.
+        let x = init::uniform([b, c, h, w], 0.4, &mut rng);
+        let delta = init::uniform([b, c, h, w], 0.4, &mut rng);
+        let gamma = init::uniform([c], 0.4, &mut rng);
+        let want_ls = add_layerscale_residual_reference(&x, &delta, &gamma, DType::F32).unwrap();
+
+        let d_prefix_parent = Tensor::cat(&[&delta, &Tensor::full([b, c, h, w], 7.0)], 0).unwrap();
+        let d_prefix = d_prefix_parent.narrow(0, 0, b).unwrap();
+        let d_offset_parent = Tensor::cat(&[&Tensor::full([b, c, h, w], -7.0), &delta], 0).unwrap();
+        let d_offset = d_offset_parent.narrow(0, b, b).unwrap();
+        drop(d_prefix_parent);
+        drop(d_offset_parent);
+
+        for (label, view) in [("prefix delta", d_prefix), ("offset delta", d_offset)] {
+            let out = add_layerscale_residual(&x, view, &gamma, DType::F32).unwrap();
+            assert!(max_abs_diff(&f32v(&out), &f32v(&want_ls)) <= 1e-6, "{label} value mismatch");
+            assert_eq!(out.layout().offset(), 0, "{label} output must have zero offset");
+            let tight = out.try_into_unique_cpu_f32().expect("output must have tight backing storage");
+            assert_eq!(tight.len(), expected_numel, "{label} output storage must be tight");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn layerscale_fifo_concurrent_writer_never_deadlocks_or_tears() {
+        let (c, h, w) = (64, 48, 48);
+        let elem_count = c * h * w;
+        assert!(elem_count > layerscale::LAYERSCALE_PAR_MIN);
+
+        for threads in [1usize, 2] {
+            #[allow(deprecated)]
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).breadth_first().build().unwrap();
+            for disjoint in [true, false] {
+                let storage = Tensor::zeros([2, c, h, w]);
+                let x = storage.narrow(0, 0, 1).unwrap();
+                let dst = if disjoint { storage.narrow(0, 1, 1).unwrap() } else { x.clone() };
+                let delta = Tensor::ones([1, c, h, w]);
+                let gamma = Tensor::full([c], 0.5);
+                let (tx, rx) = std::sync::mpsc::channel();
+                pool.spawn(move || {
+                    let (out, ()) = rayon::join(
+                        || {
+                            let _g = no_grad();
+                            add_layerscale_residual(&x, delta, &gamma, DType::F32).unwrap()
+                        },
+                        || {
+                            let _g = no_grad();
+                            dst.update_f32(|v| v.fill(2.0)).unwrap()
+                        },
+                    );
+                    tx.send(out).unwrap();
+                });
+                let out = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("LayerScale deadlocked with concurrent writer on FIFO Rayon pool");
+                let vals = f32v(&out);
+                if disjoint {
+                    assert!(
+                        vals.iter().all(|&v| v == 0.5),
+                        "threads={threads} disjoint: unexpected output value"
+                    );
+                } else {
+                    assert!(
+                        vals.iter().all(|&v| v == 0.5) || vals.iter().all(|&v| v == 2.5),
+                        "threads={threads} non-disjoint: torn read across concurrent write"
                     );
                 }
             }

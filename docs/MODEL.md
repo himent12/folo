@@ -2210,7 +2210,9 @@ adapters in `DistillAdapters`, §8.9). Every
   (`40×40` at 640 px, `areas = 4` → 4 horizontal strips of 400 tokens, falling back to the largest divisor of `H·W`
   `≤ areas` for arbitrary spatial sizes; `heads` targets `head_dim = 32` with `head_dim % 16 == 0`). Computes
   `qkv: Conv(c → 3·c, 1×1, none)` → single-permute multi-head FlashAttention (`O(N)` memory; runs in `F16` Tensor
-  Cores under AMP or `F16` inference with online `F32` softmax/LSE, `F32` otherwise) → residual
+  Cores under AMP or `F16` inference with online `F32` softmax/LSE, or a direct NCHW CPU `F32` `no_grad`
+  online-softmax and fused LayerScale fast path documented in [VISION.md](VISION.md#folo-v2-iso-modelv2), `F32`
+  `flash_attn` otherwise) → residual
   `pe: DWConv7×7(c, none)` on spatial `V` → `proj: Conv(c → c, 1×1, none)` → zero-initialized 1-D LayerScale `gamma1`
   in `F32` (`x + gamma1 · attn`), followed by `ffn: Conv(c → 2·c, 1×1, SiLU) → Conv(2·c → c, 1×1, none)` with
   zero-initialized 1-D LayerScale `gamma2` in `F32`. Both `gamma1` and `gamma2` are excluded from weight decay and
