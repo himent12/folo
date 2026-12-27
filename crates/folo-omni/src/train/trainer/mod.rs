@@ -24,10 +24,10 @@ use folo_nn::io::{BestState, RngState};
 use folo_nn::optim::{GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use folo_world::WorldVae;
+use folo_world::train::LatentSequenceLoader;
 
 use super::co_train::{AuxVisionResumeState, AuxVisionState};
 use super::config::{OmniTrainConfig, is_augment_active, validate_dataset_action_compat};
-use super::latent::OmniLatentSequenceLoader;
 use super::teacher::FrozenVisionTeacher;
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -59,7 +59,7 @@ pub(super) enum TrainDataSource {
         val_boxes: Option<WorldBoxSidecar>,
     },
     LatentWorld {
-        loader: OmniLatentSequenceLoader,
+        loader: LatentSequenceLoader,
         loader_prefix_offset: usize,
         has_rewards: bool,
         has_dones: bool,

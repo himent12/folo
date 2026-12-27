@@ -6,18 +6,17 @@
 //! compact host `f32` latent tensors + synchronized per-frame `FrameBox`es directly without
 //! re-running the VAE encoder.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, no_grad};
-use folo_data::world::{
-    FlipActionMap, FrameBox, SequenceAugmentConfig, SequenceBatch, WindowMeta, WorldBoxSidecar, WorldDataset,
-};
+use folo_data::world::{WorldBoxSidecar, WorldDataset};
 use folo_nn::Module;
-use folo_world::{DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache, SpatialCodec, WorldVae};
+pub(super) use folo_world::train::auto_latent_encode_batch;
+use folo_world::train::{LatentLoaderConfig, LatentSequenceLoader, validate_sidecar_episodes};
+use folo_world::{LatentEpisodeCache, SpatialCodec, WorldError, WorldVae};
 
 use super::checkpoint::{
     inspect_omni_checkpoint, inspect_omni_checkpoint_vae_meta, validate_resume_vae_meta,
@@ -31,426 +30,11 @@ use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, LatentOmniModel, validate_latent_omni_vae_compat};
 
-const MAX_ALL_WINDOWS: usize = 16_000_000;
-const GPU_ENCODE_BINDING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Clone, Copy, Debug)]
-struct LatentWindowSpec {
-    ep: usize,
-    c_last: usize,
-}
-
-/// Deterministic sequence batch loader slicing latent windows directly out of a
-/// [`LatentEpisodeCache`] with optional synchronized [`WorldBoxSidecar`] bounding boxes
-/// (supporting `terminal_oversample`, `rare_class_oversample`, and `flip_lr` action + box mirroring).
-pub(super) struct OmniLatentSequenceLoader {
-    cache: Arc<LatentEpisodeCache>,
-    /// Per-episode frame boxes aligned 1-to-1 with `cache.episode(ep)` (`None` in `WorldSelfSupervised`).
-    episode_boxes: Option<Arc<Vec<Vec<Vec<FrameBox>>>>>,
-    /// Semantic class names from the training [`WorldBoxSidecar`] (`None` in `WorldSelfSupervised`).
-    box_classes: Option<Vec<String>>,
-    all_windows: Vec<LatentWindowSpec>,
-    batch_size: usize,
-    context_len: usize,
-    rollout_len: usize,
-    seed: u64,
-    augment: SequenceAugmentConfig,
-    continuous: bool,
-    action_dim: usize,
-}
-
-pub(super) fn validate_sidecar_episodes<'a, I>(
-    sidecar: &'a WorldBoxSidecar,
-    episodes: I,
-    dup_label: &str,
-) -> Result<Vec<&'a Vec<Vec<FrameBox>>>>
-where
-    I: IntoIterator<Item = (&'a str, usize)>,
-{
-    let mut seen_ids = HashSet::new();
-    let mut aligned = Vec::new();
-    for (ep_id, ep_len) in episodes {
-        ensure_omni!(seen_ids.insert(ep_id), "{dup_label} contains duplicate episode id {ep_id:?}");
-        let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
-            OmniError::Invalid(format!("latent training box sidecar is missing episode {ep_id:?}"))
-        })?;
-        ensure_omni!(
-            frames.len() == ep_len,
-            "latent training box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-            frames.len()
-        );
-        aligned.push(frames);
-    }
-    Ok(aligned)
-}
-
-impl OmniLatentSequenceLoader {
-    fn new(
-        cache: Arc<LatentEpisodeCache>,
-        box_sidecar: Option<&WorldBoxSidecar>,
-        cfg: &OmniTrainConfig,
-        windows: &WorldWindows,
-    ) -> Result<Self> {
-        let WorldWindows { context_len, terminal_oversample, rare_class_oversample, .. } = *windows;
-        let batch_size = cfg.batch_size;
-        let rollout_len = cfg.bptt_steps;
-        ensure_omni!(
-            batch_size > 0 && context_len > 0 && rollout_len > 0,
-            "OmniLatentSequenceLoader: batch_size, context_len, and rollout_len must be >= 1"
-        );
-        let t_len = context_len.checked_add(rollout_len).ok_or_else(|| {
-            OmniError::Invalid("OmniLatentSequenceLoader: context_len + rollout_len overflow".into())
-        })?;
-        let batch_bytes = batch_size
-            .checked_mul(t_len)
-            .and_then(|n| n.checked_mul(cache.frame_elems()))
-            .and_then(|n| n.checked_mul(size_of::<f32>()))
-            .ok_or_else(|| {
-                OmniError::Invalid("OmniLatentSequenceLoader: batch frame allocation overflow".into())
-            })?;
-        ensure_omni!(
-            batch_bytes <= isize::MAX as usize,
-            "OmniLatentSequenceLoader: batch frame allocation exceeds isize::MAX"
-        );
-
-        let (episode_boxes, box_classes) = if let Some(sidecar) = box_sidecar {
-            let aligned = validate_sidecar_episodes(
-                sidecar,
-                (0..cache.len()).map(|i| {
-                    let ep = cache.episode(i).expect("in bounds");
-                    (ep.id.as_str(), ep.num_frames)
-                }),
-                "latent training cache",
-            )?;
-            let per_ep: Vec<_> = aligned.into_iter().cloned().collect();
-            (Some(Arc::new(per_ep)), Some(sidecar.classes.clone()))
-        } else {
-            (None, None)
-        };
-
-        // Precompute minority-class repeat multipliers when `rare_class_oversample > 1`,
-        // matching pixel `SequenceLoader::compute_rare_class_repeats`: count each unique
-        // supervised frame once (stride = 1 => 0..ep.num_frames for valid episodes) and use exact
-        // integer floor division `max_count / count` clamped to `1..=rare_class_oversample`.
-        let class_repeats: Vec<usize> = if rare_class_oversample > 1
-            && let (Some(ep_boxes), Some(classes)) = (&episode_boxes, &box_classes)
-            && classes.len() > 1
-        {
-            let nc = classes.len();
-            let mut counts = vec![0u64; nc];
-            for (ep_idx, frames) in ep_boxes.iter().enumerate() {
-                let ep = cache.episode(ep_idx).expect("in bounds");
-                if ep.num_frames <= rollout_len {
-                    continue;
-                }
-                for frame_boxes in frames {
-                    for b in frame_boxes {
-                        if let Some(slot) = counts.get_mut(b.class_id as usize) {
-                            *slot = slot.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            let max_count = counts.iter().copied().max().unwrap_or(0);
-            if max_count == 0 {
-                Vec::new()
-            } else {
-                let cap = rare_class_oversample as u64;
-                let repeats: Vec<usize> = counts
-                    .into_iter()
-                    .map(|c| max_count.checked_div(c).map_or(1, |q| q.clamp(1, cap) as usize))
-                    .collect();
-                if repeats.iter().any(|&r| r > 1) { repeats } else { Vec::new() }
-            }
-        } else {
-            Vec::new()
-        };
-
-        let mut all_windows = Vec::new();
-        for ep_idx in 0..cache.len() {
-            let ep = cache.episode(ep_idx).expect("in bounds");
-            let n = ep.num_frames;
-            if n <= rollout_len {
-                continue;
-            }
-            let c_max = n - 1 - rollout_len;
-            let dones = if terminal_oversample > 1 && cache.has_dones() {
-                ep.transitions.dones.as_deref()
-            } else {
-                None
-            };
-            for c_last in 0..=c_max {
-                let is_term = dones.is_some_and(|d| {
-                    (0..rollout_len).any(|s| d.get(c_last + s).is_some_and(|f| f.as_u8() == 1))
-                });
-                let term_rep = if is_term { terminal_oversample } else { 1 };
-                let rare_rep = if !class_repeats.is_empty()
-                    && let Some(ref ep_boxes) = episode_boxes
-                {
-                    let frames = &ep_boxes[ep_idx];
-                    let mut best = 1usize;
-                    for frame_boxes in &frames[c_last..=(c_last + rollout_len)] {
-                        for b in frame_boxes {
-                            if let Some(&r) = class_repeats.get(b.class_id as usize) {
-                                best = best.max(r);
-                            }
-                        }
-                    }
-                    best
-                } else {
-                    1
-                };
-                let repeat = term_rep.max(rare_rep);
-                ensure_omni!(
-                    all_windows.len().checked_add(repeat).is_some_and(|tot| tot <= MAX_ALL_WINDOWS),
-                    "OmniLatentSequenceLoader: expanded window count exceeds maximum {MAX_ALL_WINDOWS}"
-                );
-                for _ in 0..repeat {
-                    all_windows.push(LatentWindowSpec { ep: ep_idx, c_last });
-                }
-            }
-        }
-        ensure_omni!(
-            !all_windows.is_empty(),
-            "no episodes are long enough to produce any latent sequence window with the requested context/rollout"
-        );
-
-        let continuous = cache.action_space().is_continuous();
-        let action_dim = if continuous { cache.action_space().size() } else { 0 };
-        Ok(Self {
-            cache,
-            episode_boxes,
-            box_classes,
-            all_windows,
-            batch_size,
-            context_len,
-            rollout_len,
-            seed: cfg.seed,
-            augment: cfg.augment.clone(),
-            continuous,
-            action_dim,
-        })
-    }
-
-    pub(super) fn cache(&self) -> &Arc<LatentEpisodeCache> {
-        &self.cache
-    }
-
-    pub(super) fn box_classes(&self) -> Option<&[String]> {
-        self.box_classes.as_deref()
-    }
-
-    pub(super) fn batches_per_epoch(&self) -> usize {
-        self.all_windows.len().div_ceil(self.batch_size)
-    }
-
-    pub(super) fn epoch(&self, epoch: u32) -> OmniLatentEpochIter {
-        let mut specs = self.all_windows.clone();
-        folo_data::Rng::derive(&[self.seed, epoch as u64, u64::MAX]).shuffle(&mut specs);
-        OmniLatentEpochIter {
-            cache: Arc::clone(&self.cache),
-            episode_boxes: self.episode_boxes.as_ref().map(Arc::clone),
-            specs,
-            batch_size: self.batch_size,
-            context_len: self.context_len,
-            rollout_len: self.rollout_len,
-            seed: self.seed,
-            epoch,
-            augment: self.augment.clone(),
-            continuous: self.continuous,
-            action_dim: self.action_dim,
-            cursor: 0,
-        }
-    }
-}
-
-/// Deterministic iterator yielding collated latent [`SequenceBatch`]es (with optional per-frame
-/// bounding boxes) for one epoch.
-pub(super) struct OmniLatentEpochIter {
-    cache: Arc<LatentEpisodeCache>,
-    episode_boxes: Option<Arc<Vec<Vec<Vec<FrameBox>>>>>,
-    specs: Vec<LatentWindowSpec>,
-    batch_size: usize,
-    context_len: usize,
-    rollout_len: usize,
-    seed: u64,
-    epoch: u32,
-    augment: SequenceAugmentConfig,
-    continuous: bool,
-    action_dim: usize,
-    cursor: usize,
-}
-
-impl Iterator for OmniLatentEpochIter {
-    type Item = Result<SequenceBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor >= self.specs.len() {
-            return None;
-        }
-        let start = self.cursor;
-        let end = (start + self.batch_size).min(self.specs.len());
-        self.cursor = end;
-        Some(self.build_batch(start, &self.specs[start..end]))
-    }
-}
-
-impl OmniLatentEpochIter {
-    fn build_batch(&self, batch_start: usize, specs: &[LatentWindowSpec]) -> Result<SequenceBatch> {
-        let b = specs.len();
-        let t_len = self.context_len + self.rollout_len;
-        let steps = t_len - 1;
-        let c_z = self.cache.latent_channels();
-        let [hz, wz] = self.cache.latent_hw();
-        let frame_elems = self.cache.frame_elems();
-        let ctx_off = self.context_len - 1;
-        let flip_map = self.augment.flip_action_map.as_ref();
-
-        let mut frames = Vec::with_capacity(b * t_len * frame_elems);
-        let mut actions_discrete = if self.continuous { Vec::new() } else { vec![0u32; b * steps] };
-        let mut actions_continuous =
-            if self.continuous { vec![0.0f32; b * steps * self.action_dim] } else { Vec::new() };
-        let mut rewards = vec![0.0f32; b * steps];
-        let mut dones = vec![0u8; b * steps];
-        let mut frame_mask = vec![0u8; b * t_len];
-        let mut step_mask = vec![0u8; b * steps];
-        let mut meta = Vec::with_capacity(b);
-        let mut frame_boxes = self.episode_boxes.as_ref().map(|_| Vec::with_capacity(b));
-        let mut slot_indices = Vec::with_capacity(t_len);
-
-        for (bi, &spec) in specs.iter().enumerate() {
-            let pos = batch_start + bi;
-            let flip_lr = if self.augment.flip_lr > 0.0 {
-                let mut rng = folo_data::Rng::derive(&[self.seed, self.epoch as u64, pos as u64]);
-                rng.chance(self.augment.flip_lr)
-            } else {
-                false
-            };
-
-            let ep = self.cache.episode(spec.ep).expect("in bounds");
-            let src_latents: &[f32] = if flip_lr {
-                ep.latents_flipped
-                    .as_deref()
-                    .ok_or_else(|| OmniError::Invalid("missing pre-encoded flipped latents".into()))?
-            } else {
-                &ep.latents
-            };
-
-            slot_indices.clear();
-            let mut padded_prefix = 0usize;
-            let mut first_real_frame = None;
-            let fm_base = bi * t_len;
-            for k in 0..t_len {
-                let maybe_idx = if k < ctx_off {
-                    spec.c_last.checked_sub(ctx_off - k)
-                } else {
-                    Some(spec.c_last + (k - ctx_off))
-                };
-                match maybe_idx {
-                    None => {
-                        padded_prefix += 1;
-                        slot_indices.push(None);
-                    }
-                    Some(idx) => {
-                        if first_real_frame.is_none() {
-                            first_real_frame = Some(idx);
-                        }
-                        frame_mask[fm_base + k] = 1;
-                        slot_indices.push(Some(idx));
-                    }
-                }
-            }
-
-            // Copy pre-encoded latents with StartPadding::RepeatFirst semantics.
-            for &maybe_idx in &slot_indices {
-                let fi = maybe_idx.unwrap_or(0);
-                let off = fi * frame_elems;
-                frames.extend_from_slice(&src_latents[off..off + frame_elems]);
-            }
-
-            // Collect synchronized per-frame bounding boxes (mirroring cx when flipped).
-            if let (Some(ep_boxes), Some(out_fb)) = (&self.episode_boxes, &mut frame_boxes) {
-                let ep_b = &ep_boxes[spec.ep];
-                let mut sample_slots = Vec::with_capacity(t_len);
-                for &maybe_idx in &slot_indices {
-                    let fi = maybe_idx.unwrap_or(0);
-                    let mut boxes = ep_b[fi].clone();
-                    if flip_lr {
-                        for bx in &mut boxes {
-                            bx.cx = (1.0 - bx.cx).clamp(0.0, 1.0);
-                        }
-                    }
-                    sample_slots.push(boxes);
-                }
-                out_fb.push(sample_slots);
-            }
-
-            let step_base = bi * steps;
-            for k in 0..steps {
-                if let (Some(f_src), Some(_)) = (slot_indices[k], slot_indices[k + 1]) {
-                    let out_idx = step_base + k;
-                    step_mask[out_idx] = 1;
-                    if self.continuous {
-                        let a_src = f_src * self.action_dim;
-                        let a_dst = out_idx * self.action_dim;
-                        let dst = &mut actions_continuous[a_dst..a_dst + self.action_dim];
-                        dst.copy_from_slice(
-                            &ep.transitions.actions_continuous[a_src..a_src + self.action_dim],
-                        );
-                        if flip_lr && let Some(FlipActionMap::ContinuousNegate { dims }) = flip_map {
-                            for &d in dims {
-                                if let Some(v) = dst.get_mut(d) {
-                                    *v = -*v;
-                                }
-                            }
-                        }
-                    } else {
-                        let raw_a = ep.transitions.actions_discrete[f_src];
-                        actions_discrete[out_idx] = if flip_lr {
-                            match flip_map {
-                                Some(FlipActionMap::Discrete { perm }) => {
-                                    perm.get(raw_a as usize).copied().unwrap_or(raw_a)
-                                }
-                                _ => raw_a,
-                            }
-                        } else {
-                            raw_a
-                        };
-                    }
-                    if let Some(ref r) = ep.transitions.rewards {
-                        rewards[out_idx] = r[f_src];
-                    }
-                    if let Some(ref d) = ep.transitions.dones {
-                        dones[out_idx] = d[f_src].as_u8();
-                    }
-                }
-            }
-
-            meta.push(WindowMeta {
-                episode_index: spec.ep,
-                episode_id: ep.id.clone(),
-                start_frame: first_real_frame.unwrap_or(0),
-                frame_stride: 1,
-                padded_prefix,
-                valid_frames: t_len - padded_prefix,
-                orig_size: ep.orig_size,
-            });
-        }
-
-        Ok(SequenceBatch {
-            frames,
-            frames_u8: Vec::new(),
-            shape: [b, t_len, c_z, hz, wz],
-            actions_discrete,
-            actions_continuous,
-            action_dim: self.action_dim,
-            rewards,
-            dones,
-            frame_mask,
-            step_mask,
-            meta,
-            frame_boxes,
-        })
+// Keep loader validation errors local to Omni, including their original messages.
+pub(super) fn loader_error(error: WorldError) -> OmniError {
+    match error {
+        WorldError::Invalid(message) => OmniError::Invalid(message),
+        other => other.into(),
     }
 }
 
@@ -492,20 +76,6 @@ pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
         }
     }
     Ok(h)
-}
-
-pub(super) fn auto_latent_encode_batch(vae: &WorldVae, image_size: [u32; 2]) -> usize {
-    let per_frame_bytes = vae
-        .config()
-        .base_channels
-        .max(1)
-        .saturating_mul(image_size[0].max(1) as usize)
-        .saturating_mul(image_size[1].max(1) as usize)
-        .saturating_mul(size_of::<f32>());
-    if per_frame_bytes == 0 {
-        return DEFAULT_LATENT_ENCODE_BATCH;
-    }
-    (GPU_ENCODE_BINDING_BUDGET_BYTES / per_frame_bytes).clamp(1, DEFAULT_LATENT_ENCODE_BATCH)
 }
 
 fn prepare_frozen_vae(mut vae: WorldVae, device: Device) -> Result<WorldVae> {
@@ -632,7 +202,8 @@ impl OmniTrainer {
                 &sidecar,
                 (0..train_ds.len()).map(|ep| (train_ds.episode_id(ep), train_ds.episode_len(ep))),
                 "training world dataset",
-            )?;
+            )
+            .map_err(loader_error)?;
             Some(sidecar)
         } else {
             None
@@ -708,7 +279,18 @@ impl OmniTrainer {
         let action_space = cache.action_space().clone();
 
         let windows = WorldWindows::new(&cfg, &mcfg, has_dones)?;
-        let loader = OmniLatentSequenceLoader::new(cache, train_boxes.as_ref(), &cfg, &windows)?;
+        let params = LatentLoaderConfig {
+            batch_size: cfg.batch_size,
+            context_len: windows.context_len,
+            rollout_len: cfg.bptt_steps,
+            terminal_oversample: windows.terminal_oversample,
+            rare_class_oversample: windows.rare_class_oversample,
+            augment: cfg.augment.clone(),
+            seed: cfg.seed,
+        };
+        let loader =
+            LatentSequenceLoader::new(cache, params, train_boxes.as_ref(), "OmniLatentSequenceLoader")
+                .map_err(loader_error)?;
         let source = TrainDataSource::LatentWorld {
             loader,
             loader_prefix_offset: windows.prefix,

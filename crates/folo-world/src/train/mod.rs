@@ -26,6 +26,12 @@ use crate::error::{
 
 pub use config::{WorldOptimizerChoice, WorldTrainConfig};
 pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisodeCache};
+// Shared with folo-omni's native trainer.
+#[doc(hidden)]
+pub use latent::{
+    LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader, auto_latent_encode_batch,
+    validate_sidecar_episodes,
+};
 pub use trainer::{WorldTrainSummary, WorldTrainer};
 pub use value::{
     DEFAULT_VALUE_TARGET_EMA_DECAY, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
