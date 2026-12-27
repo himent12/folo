@@ -20,6 +20,7 @@ API.
 | `src/backend/` | `mod.rs` (the `Backend` trait — memory methods required; compute, fused and detector methods optional — and the registry `register_backend`, `backend`) and `types.rs` (`View` and the op descriptions `UnaryOp`, `BinaryOp`, `ReduceOp`, `Conv2dParams`, `Pool2dParams`, ...). |
 | `src/cpu/conv/polyphase/` | `mod.rs`, `kernel.rs`, and `tests.rs`: AVX2/FMA stride-two 3×3 CPU inference (`c, o <= 512`, `w >= 40`) with 16 cached filter planes, 25 transformed channel dot products per 2×2 output tile, 2D `(blocks × oparts)` splitting, `KC`-blocked direct recovery, automatic dispatch in `conv2d_act` / `conv2d_act_cat`, and a bias + SiLU epilogue. |
 | `src/cpu/conv/stem_spd.rs` | Fused single-pass CPU FP32 `StemV2` (`space_to_depth_2x2` + `Conv1×1(12 → O)` + bias + SiLU, AVX2+FMA + scalar/Wasm fallback) avoiding intermediate SPD tensor materialization. |
+| `src/cpu/conv/project_spd.rs` | [FOLO v2 P2 projection](../../docs/CORE.md#folo-v2-p2-projection) with AVX2 packing directly from NCHW into the 1×1 GEMM. |
 | `src/cpu/conv/up2x.rs` | [Native nearest-neighbor decoder](../../docs/CORE.md#nearest-neighbor-decoder-products) with filter reuse and output panels. |
 | `src/cpu/snapshot.rs` | Serial gathers for CPU kernels that release their input locks before parallel work. |
 | `src/cpu/norm/conditioned.rs` | [Conditioned normalization](../../docs/CORE.md#conditioned-normalization-on-cpu) for native F32 inference with AdaGN and AdaLN. |
@@ -43,7 +44,7 @@ API.
 | `tests/avx512_ops.rs` | 16-wide AVX-512F activations, binary ops, and conditioned GroupNorm+FiLM+GELU: odd lengths, extremes, thread determinism, and bit-exact parity against `FOLO_NO_AVX512=1`. |
 | `tests/q8_fast/` | CPU int8 kernel tests: fast SiLU, direct `u8` stem, per-channel C4 grids, and decoupled multi-part convs. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
-| `benches/` | `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
+| `benches/` | `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `p2_projection.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
 
 The split to keep in mind: an op's public surface, argument checks and autograd recording are in `src/ops/`; the
 computation is a `Backend` method, declared in `src/backend/mod.rs` and implemented for the CPU in `src/cpu/mod.rs`,

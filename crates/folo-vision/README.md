@@ -59,6 +59,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | §3 Scaling and model config | `ModelConfig` and `scale_row` in folo-nn `src/io/meta.rs` |
 | §4 Layer tables | `FoloModel` in `src/model/mod.rs`; mirrored for ONNX in `src/export/onnx/blocks.rs` |
 | Top-down 2× projection | `project_neck` in `src/model/blocks.rs` selects the [CPU](../../docs/CORE.md#reusing-the-small-detectors-coarse-maps-on-cpu) or [GPU](../../docs/GPU.md#projecting-coarse-detector-features) implementation for eligible fused stages. V2 passes its P2 detail features separately. |
+| FOLO v2 P2 injection | `FoloV2Model::project_p2` in `src/model/v2/mod.rs` selects [direct CPU packing](../../docs/CORE.md#folo-v2-p2-projection) for eligible Small inference calls. |
 | §5 Parameter names | `src/model/blocks.rs`, `head.rs`; pinned by `tests/golden/folo-n-names.txt` |
 | §6.1, §6.3 Head branches and raw outputs | `src/model/head.rs`, `HeadOutput` in `src/model/mod.rs` |
 | §6.2 Anchors, §6.4 Decode | `src/decode.rs`; `src/model/predict/` |

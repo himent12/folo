@@ -437,6 +437,24 @@ impl FoloV2Model {
         Ok(self.forward_features_inner(x, false)?.0)
     }
 
+    fn project_p2(&self, p2: &Tensor) -> Result<Tensor> {
+        let layer = &self.neck.p2_proj;
+        let conv = &layer.conv;
+        if self.fused
+            && self.config.scale == "s"
+            && p2.device().is_cpu()
+            && !self.is_training()
+            && layer.is_fused()
+            && layer.act == folo_nn::Activation::Silu
+            && conv.config().params() == folo_core::Conv2dParams::default()
+            && let Some(bias) = &conv.bias
+            && let Some(y) = folo_core::cpu::try_project_spd2x_silu(p2, &conv.weight, bias)?
+        {
+            return Ok(y);
+        }
+        layer.forward(&space_to_depth_2x2(p2)?)
+    }
+
     fn forward_features_inner(
         &self,
         x: &Tensor,
@@ -488,7 +506,7 @@ impl FoloV2Model {
 
         // Preserve the order of the unfused graph during training.
         let up14 = (!reuse).then(|| td4.upsample_nearest2d(2)).transpose()?;
-        let p2_spd = n.p2_proj.forward(&space_to_depth_2x2(&p2)?)?;
+        let p2_spd = self.project_p2(&p2)?;
         drop(p2);
         let out3_raw = if let Some(up) = up14 {
             n.out3.forward_cat(&[&up, &p3, &p2_spd])?

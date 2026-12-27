@@ -48,7 +48,16 @@ pub(crate) use snapshot::snapshots_f32;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use conv::try_conv2d_act_cat_polyphase;
 #[cfg(target_arch = "x86_64")]
-pub use conv::try_downsample_silu;
+pub use conv::{try_downsample_silu, try_project_spd2x_silu};
+/// The fused P2 projection requires AVX2 and FMA.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn try_project_spd2x_silu(
+    _: &crate::Tensor,
+    _: &crate::Tensor,
+    _: &crate::Tensor,
+) -> Result<Option<crate::Tensor>> {
+    Ok(None)
+}
 /// The stride-two SiLU fast path requires AVX2 and FMA. Use the ordinary convolution here.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn try_downsample_silu(

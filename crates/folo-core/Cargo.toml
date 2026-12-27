@@ -72,3 +72,7 @@ harness = false
 [[bench]]
 name = "avx512_ops"
 harness = false
+
+[[bench]]
+name = "p2_projection"
+harness = false
