@@ -33,7 +33,7 @@ use super::stress::{OmniStressCondition, apply_stress, validate_stress_condition
 use super::{OmniBenchError, OmniEntry, OmniStepOut, Result};
 use crate::world::eval::{
     EntityStepCounts, EpisodeSpec, OptionConsistency, RewardDoneAccum, Targets, env_domain_tag,
-    finalize_entity_tracking, finite_psnr, score_step_entities_impl, validate_frame_and_reward,
+    finalize_entity_tracking, report_psnr, score_step_entities_impl, validate_frame_and_reward,
 };
 use crate::world::report::clean_f64;
 use crate::world::{DEFAULT_ENTITY_COLOR_TOL, WorldRolloutContext};
@@ -344,7 +344,7 @@ fn accumulate_rollout_frame_metrics(
             let pred_frame = preds[h].frame.as_ref().expect("frame presence validated");
             let gt = &ep.steps[h];
             let (s_psnr, s_ssim) = frame_quality(pred_frame, &gt.frame)?;
-            let cl_psnr = finite_psnr(ctx_last, &gt.frame).map_err(env_err)?;
+            let cl_psnr = report_psnr(mse(ctx_last, &gt.frame).map_err(env_err)?);
             let ent = score_step_entities_impl(env_name, pred_frame, gt, DEFAULT_ENTITY_COLOR_TOL, true);
             Ok(([s_psnr, s_ssim, s_psnr - cl_psnr], ent))
         })
@@ -754,7 +754,7 @@ pub(super) fn eval_map50(ev: &Evaluator) -> f64 {
 
 pub(super) fn frame_quality(pred: &Image, gt: &Image) -> Result<(f64, f64)> {
     let error = mse(pred, gt).map_err(env_err)?;
-    let psnr = finite_psnr(pred, gt).map_err(env_err)?;
+    let psnr = report_psnr(error);
     let similarity = if error == 0.0 { 1.0 } else { ssim(pred, gt).map_err(env_err)? };
     Ok((psnr, similarity))
 }

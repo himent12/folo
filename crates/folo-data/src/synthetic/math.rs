@@ -178,6 +178,11 @@ mod tests {
             let scale = want.abs().max(1.0);
             assert!(err / scale < 1e-12, "ln({x}): got={got} want={want} rel_err={}", err / scale);
         }
+        for &mse in &[1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 0.0625, 0.25, 1.0] {
+            let got_ln = ln(mse);
+            let want_ln = mse.ln();
+            assert!((got_ln - want_ln).abs() < 1e-13, "ln({mse}): got={got_ln}, want={want_ln}");
+        }
         for i in 1..=2000 {
             let x = i as f64 * 0.005;
             let got = ln(x);

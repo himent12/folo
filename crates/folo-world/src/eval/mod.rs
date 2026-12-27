@@ -16,7 +16,7 @@ use crate::rollout::RolloutEngine;
 use crate::sampler::SampleConfig;
 
 /// Finite upper cap (dB) applied to exact-match PSNR (matching `folo_bench::world::MAX_PSNR_DB`).
-pub const MAX_EVAL_PSNR_DB: f64 = 100.0;
+pub const MAX_EVAL_PSNR_DB: f64 = folo_data::world::metrics::MAX_PSNR_DB;
 
 /// Default number of episodes/windows evaluated in parallel via [`crate::BatchedRolloutEngine`].
 pub const DEFAULT_EVAL_BATCH_SIZE: usize = 4;

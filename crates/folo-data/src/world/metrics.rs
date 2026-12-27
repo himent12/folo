@@ -43,8 +43,22 @@ pub fn l1(a: &Image, b: &Image) -> Result<f64> {
 
 /// Peak Signal-to-Noise Ratio in dB using IEEE-exact `synthetic::math::ln`.
 pub fn psnr(a: &Image, b: &Image) -> Result<f64> {
-    let m = mse(a, b)?;
-    Ok(if m == 0.0 { f64::INFINITY } else { -10.0 * math::ln(m) / std::f64::consts::LN_10 })
+    Ok(psnr_db(mse(a, b)?))
+}
+
+fn psnr_db(mse: f64) -> f64 {
+    if mse == 0.0 { f64::INFINITY } else { -10.0 * math::ln(mse) / std::f64::consts::LN_10 }
+}
+
+/// Upper bound in dB for finite evaluation and benchmark reports.
+#[doc(hidden)]
+pub const MAX_PSNR_DB: f64 = 100.0;
+
+/// Convert the already computed normalised frame MSE to finite PSNR without another pixel pass.
+#[doc(hidden)]
+pub fn capped_psnr(mse: f64) -> f64 {
+    let raw = psnr_db(mse);
+    if raw.is_finite() { raw.clamp(0.0, MAX_PSNR_DB) } else { MAX_PSNR_DB }
 }
 
 /// Windowed 7×7 Structural Similarity Index (`SSIM`) averaged across valid windows and all 3 RGB channels.

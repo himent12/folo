@@ -10,7 +10,8 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
-use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset, psnr};
+use folo_data::world::metrics::capped_psnr;
+use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset, mse};
 use folo_world::WorldActionConfig;
 
 use super::super::OmniTrainer;
@@ -18,9 +19,6 @@ use super::{U8_TO_NEG_ONE_ONE, append_image_planar_lut, fit_frame};
 use crate::engine::sampler::sample_next_frame_omni_opts;
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
-
-/// Finite upper cap (dB) applied to exact-match PSNR (matching `folo_world::eval::MAX_EVAL_PSNR_DB`).
-const MAX_EVAL_PSNR_DB: f64 = 100.0;
 
 #[inline]
 fn neg_one_to_u8(v: f32) -> u8 {
@@ -226,11 +224,8 @@ impl OmniTrainer {
                         rgb[px * 3 + 2] = neg_one_to_u8(b[px]);
                     }
                     let pred_img = Image { width: target_w, height: target_h, data: rgb };
-                    let raw_p = psnr(&pred_img, gt_img)?;
+                    psnr_sum += capped_psnr(mse(&pred_img, gt_img)?);
                     rgb = pred_img.data;
-                    let p =
-                        if raw_p.is_finite() { raw_p.clamp(0.0, MAX_EVAL_PSNR_DB) } else { MAX_EVAL_PSNR_DB };
-                    psnr_sum += p;
                 }
             }
             Ok(Some((psnr_sum / qualifying.len() as f64) as f32))

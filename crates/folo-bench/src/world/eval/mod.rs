@@ -12,7 +12,7 @@ mod tracking;
 use super::WorldRolloutContext;
 use folo_data::world::{
     Action, DoneFlag, EnvConfig, Environment, FrameBox, Policy, PolicyKind, ScriptedPolicy, StepInfo,
-    StepOut, create_env, psnr,
+    StepOut, create_env,
 };
 use folo_data::{DataError, Image, Rng, mix_seed};
 
@@ -46,7 +46,7 @@ impl OptionConsistency {
 
 use super::config::WorldBenchConfig;
 use super::report::{WorldBenchReport, WorldEnvReport, clean_f64};
-use super::{MAX_PSNR_DB, Result, WorldBenchError, WorldEntry, WorldStepPrediction};
+use super::{Result, WorldBenchError, WorldEntry, WorldStepPrediction};
 
 impl WorldBenchConfig {
     fn episode_spec<'a>(&'a self, env_name: &'a str, env_tag: u64) -> EpisodeSpec<'a> {
@@ -330,9 +330,8 @@ pub(super) fn validate_prediction(pred: &WorldStepPrediction, resolution: [u32; 
     validate_frame_and_reward(Some(&pred.frame), pred.reward, resolution).map_err(WorldBenchError::Entry)
 }
 
-pub(crate) fn finite_psnr(a: &Image, b: &Image) -> std::result::Result<f64, folo_data::DataError> {
-    let raw = psnr(a, b)?;
-    Ok(if raw.is_finite() { clean_f64(raw.clamp(0.0, MAX_PSNR_DB)) } else { MAX_PSNR_DB })
+pub(crate) fn report_psnr(mse: f64) -> f64 {
+    clean_f64(folo_data::world::metrics::capped_psnr(mse))
 }
 
 pub(crate) fn env_domain_tag(env_name: &str) -> u64 {
