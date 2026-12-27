@@ -1,4 +1,5 @@
-//! Batched GPU rollout evaluation helpers over [`BatchedRolloutCore`] for [`super::WorldEvaluator`].
+//! Unified single-stream ([`RolloutEngine`]) and batched ([`BatchedRolloutCore`]) rollout
+//! evaluation helpers for [`super::WorldEvaluator`].
 //!
 //! Batches multi-episode environment rollouts, counterfactual ACS pairs (preserving exact Common
 //! Random Numbers per pair), held-out dataset rollouts, 1-step dataset ACS probes, and latent-only
@@ -9,8 +10,8 @@ use std::collections::HashMap;
 
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::{
-    Action, DoneFlag, EnvConfig, Environment, Policy, PolicyKind, ScriptedPolicy, WorldDataset, create_env,
-    l1, mean_tracking_error, track_entities_by_color, visibility_recall,
+    Action, ActionSpace, DoneFlag, EnvConfig, Environment, Policy, PolicyKind, ScriptedPolicy, StepInfo,
+    StepOut, WorldDataset, create_env, l1, mean_tracking_error, track_entities_by_color, visibility_recall,
 };
 use folo_data::{Image, Rng, mix_seed};
 
@@ -20,10 +21,12 @@ use super::dataset::{
     QualifiedEpisode, extract_action, fit_frame, prefix_already_terminated, record_dataset_rd,
     terminal_probe_window,
 };
+use crate::batched_rollout::helpers::select_state_rows;
 use crate::batched_rollout::{BatchedRolloutCore, BatchedRolloutState};
 use crate::config::WorldActionConfig;
 use crate::error::Result;
 use crate::model::WorldModel;
+use crate::rollout::{RolloutEngine, RolloutState};
 use crate::sampler::SampleConfig;
 
 /// Reusable pool of [`BatchedRolloutCore`] instances keyed by batch size `B` so GPU
@@ -55,8 +58,132 @@ impl BatchedCorePool {
     }
 }
 
-/// Shared metric accumulators updated in deterministic episode order by
-/// [`evaluate_env_episodes_batched`].
+enum EvalRunner<'a, W: WorldModel> {
+    Single(&'a mut RolloutEngine<W>),
+    Batched { model: &'a W, pool: &'a mut BatchedCorePool },
+}
+
+enum ChunkSnapshot {
+    Single(RolloutState),
+    Batched(BatchedRolloutState),
+}
+
+// Keep a single stream inline. Larger batches can adopt the engine's existing vectors.
+type Batch<T> = smallvec::SmallVec<[T; 1]>;
+
+struct ChunkStepOut {
+    frames: Option<Batch<(bool, Image)>>,
+    rewards: Option<Batch<f32>>,
+    dones: Option<Batch<Option<DoneFlag>>>,
+    z0: Option<Tensor>,
+}
+
+struct StepSpec<'a> {
+    actions: &'a mut Batch<Action>,
+    seeds: &'a [u64],
+    rng_counter: u64,
+    sample: &'a SampleConfig,
+    decode_frames: bool,
+    need_rew: bool,
+    need_done: bool,
+    keep_z0: bool,
+    padded_b: usize,
+}
+
+impl<'a, W: WorldModel> EvalRunner<'a, W> {
+    fn model(&self) -> &W {
+        match self {
+            Self::Single(eng) => eng.model(),
+            Self::Batched { model, .. } => model,
+        }
+    }
+
+    fn needs_padding(&self) -> bool {
+        // Querying the device may walk the model. A single stream is never padded.
+        matches!(self, Self::Batched { model, .. } if !model.device().is_cpu())
+    }
+
+    fn reset_chunk(
+        &mut self,
+        mut specs: Batch<(&[Image], &[Action])>,
+        mut seeds: Batch<u64>,
+        padded_b: usize,
+    ) -> Result<Batch<u64>> {
+        let seed = seeds[0];
+        match self {
+            Self::Single(eng) => eng.reset_frames_with_actions(specs[0].0, specs[0].1, Some(seed))?,
+            Self::Batched { model, pool } => {
+                if specs.len() < padded_b {
+                    let first = specs[0];
+                    specs.resize(padded_b, first);
+                    seeds.resize(padded_b, seed);
+                }
+                pool.get_or_create(*model, padded_b, seed)?.reset_batch_frames_with_actions(
+                    *model,
+                    &specs,
+                    Some(seed),
+                )?;
+            }
+        }
+        Ok(seeds)
+    }
+
+    fn fork_chunk(&mut self, padded_b: usize, seed0: u64) -> Result<ChunkSnapshot> {
+        match self {
+            Self::Single(eng) => Ok(ChunkSnapshot::Single(eng.fork_state())),
+            Self::Batched { model, pool } => {
+                Ok(ChunkSnapshot::Batched(pool.get_or_create(*model, padded_b, seed0)?.fork_state()))
+            }
+        }
+    }
+
+    fn step_chunk(&mut self, s: StepSpec<'_>, timer: Option<&mut StepTimer>) -> Result<ChunkStepOut> {
+        match self {
+            Self::Single(eng) => {
+                let t0 = timer.as_ref().map(|t| t.mark());
+                let pred = eng.step_with_config(&s.actions[0], s.sample)?;
+                let checked = if s.decode_frames { pred.frame_image_checked()? } else { None };
+                if let (Some(tm), Some(mark)) = (timer, t0) {
+                    tm.record(mark);
+                }
+                // The single-stream timer excludes fallback decoding and result packing.
+                let frames = match checked {
+                    Some(img) => Some(Batch::from_buf([(true, img)])),
+                    None if s.decode_frames => Some(Batch::from_buf([(false, pred.frame_image()?)])),
+                    None => None,
+                };
+                let rewards = if s.need_rew { pred.reward()?.map(|r| Batch::from_buf([r])) } else { None };
+                let dones =
+                    if s.need_done { pred.done_checked()?.map(|d| Batch::from_buf([d])) } else { None };
+                Ok(ChunkStepOut { frames, rewards, dones, z0: None })
+            }
+            Self::Batched { model, pool } => {
+                let active_len = s.actions.len();
+                s.actions.resize_with(s.padded_b, || default_valid_action(&model.config().action));
+                let core = pool.get_or_create(*model, s.padded_b, s.seeds[0])?;
+                let (device, dtype) = (core.device(), core.dtype());
+                let t0 = timer.as_ref().map(|t| t.mark());
+                let z0 = build_per_branch_z0(*model, s.seeds, s.rng_counter, s.sample, device, dtype)?;
+                let z0_saved = s.keep_z0.then(|| z0.clone());
+                let pred = core.step_batch_inner(*model, s.actions, Some(z0), s.sample, s.decode_frames)?;
+                let frames = s.decode_frames.then(|| pred.frame_images_checked()).transpose()?;
+                if let (Some(tm), Some(mark)) = (timer, t0) {
+                    tm.record_batch(mark, active_len as u64);
+                }
+                let rewards = if s.need_rew { pred.rewards_raw()? } else { None };
+                let dones = if s.need_done { pred.dones_checked()? } else { None };
+                Ok(ChunkStepOut {
+                    frames: frames.map(Batch::from_vec),
+                    rewards: rewards.map(Batch::from_vec),
+                    dones: dones.map(Batch::from_vec),
+                    z0: z0_saved,
+                })
+            }
+        }
+    }
+}
+
+/// Shared metric accumulators updated in deterministic episode order by [`evaluate_env_episodes`].
 pub(super) struct EnvBatchAccum<'a> {
     pub acc: &'a mut HorizonAccum,
     pub reward_acc: &'a mut RewardDoneAccum,
@@ -74,34 +201,9 @@ fn default_valid_action(cfg: &WorldActionConfig) -> Action {
     }
 }
 
-fn pad_actions(actions: &mut Vec<Action>, target: usize, dummy: &Action) {
-    while actions.len() < target {
-        actions.push(dummy.clone());
-    }
-}
-
-/// Pad `(ep_specs, seeds)` up to `padded_b` by repeating slot 0, fetch/create the pooled
-/// [`BatchedRolloutCore`], and reset it with the padded batch.
-fn reset_padded_chunk<'a, W: WorldModel>(
-    pool: &'a mut BatchedCorePool,
-    model: &W,
-    ep_specs: &mut Vec<(&[Image], &[Action])>,
-    seeds: &mut Vec<u64>,
-    padded_b: usize,
-) -> Result<(&'a mut BatchedRolloutCore, Device, DType)> {
-    while ep_specs.len() < padded_b {
-        ep_specs.push(ep_specs[0]);
-        seeds.push(seeds[0]);
-    }
-    let core = pool.get_or_create(model, padded_b, seeds[0])?;
-    core.reset_batch_frames_with_actions(model, ep_specs, Some(seeds[0]))?;
-    let (device, dtype) = (core.device(), core.dtype());
-    Ok((core, device, dtype))
-}
-
 impl EnvBatchAccum<'_> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_step(
+    fn record_step(
         &mut self,
         step_i: usize,
         ctx_last: &Image,
@@ -110,7 +212,7 @@ impl EnvBatchAccum<'_> {
         gt_already_terminated: &mut bool,
         is_finite: bool,
         pred_img: Image,
-        gt: folo_data::world::StepOut,
+        gt: StepOut,
         pred_r: Option<f32>,
         pred_d: Option<Option<DoneFlag>>,
         entity_color_tol: u8,
@@ -139,24 +241,22 @@ impl EnvBatchAccum<'_> {
     }
 }
 
-pub(super) fn rollout_gt_counterfactual_pair(
+fn rollout_gt_counterfactual_pair(
     env: &dyn Environment,
     a1: &Action,
     a2: &Action,
     cf_h: usize,
 ) -> (Vec<Image>, Vec<Image>) {
-    let mut gt_env1 = env.clone_box();
-    let mut gt_env2 = env.clone_box();
-    let mut gt1 = Vec::with_capacity(cf_h);
-    let mut gt2 = Vec::with_capacity(cf_h);
+    let (mut e1, mut e2) = (env.clone_box(), env.clone_box());
+    let (mut gt1, mut gt2) = (Vec::with_capacity(cf_h), Vec::with_capacity(cf_h));
     for _ in 0..cf_h {
-        gt1.push(gt_env1.step(a1).frame);
-        gt2.push(gt_env2.step(a2).frame);
+        gt1.push(e1.step(a1).frame);
+        gt2.push(e2.step(a2).frame);
     }
     (gt1, gt2)
 }
 
-pub(super) fn score_counterfactual_pair(
+fn score_counterfactual_pair(
     gt1: &[Image],
     gt2: &[Image],
     preds: Option<(&[Image], &[Image])>,
@@ -189,25 +289,24 @@ pub(super) fn score_counterfactual_pair(
     Ok(())
 }
 
-pub(super) type EnvPrefix = (
-    Box<dyn Environment>,
-    folo_data::world::ActionSpace,
-    Rng,
-    ScriptedPolicy,
-    folo_data::world::StepInfo,
-    Vec<Image>,
-    Vec<Action>,
-    bool,
-);
+struct EnvWarmup {
+    env: Box<dyn Environment>,
+    space: ActionSpace,
+    pol_rng: Rng,
+    policy: ScriptedPolicy,
+    cur_info: StepInfo,
+    ctx_frames: Vec<Image>,
+    ctx_actions: Vec<Action>,
+    prefix_terminated: bool,
+}
 
-/// Reset a built-in environment and roll out `ctx_len - 1` scripted prefix steps.
-pub(super) fn warmup_env_prefix(
+fn warmup_env_prefix(
     env_name: &str,
     env_cfg: &EnvConfig,
     ep_seed: u64,
     pol_seed_parts: &[u64],
     ctx_len: usize,
-) -> Result<EnvPrefix> {
+) -> Result<EnvWarmup> {
     let mut env = create_env(env_name, env_cfg.clone())?;
     let space = env.action_space();
     let mut pol_rng = Rng::derive(pol_seed_parts);
@@ -222,20 +321,18 @@ pub(super) fn warmup_env_prefix(
     for _ in 0..ctx_len.saturating_sub(1) {
         let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
         let step_out = env.step(&a);
-        if matches!(step_out.done, DoneFlag::Terminated) {
-            prefix_terminated = true;
-        }
+        prefix_terminated |= matches!(step_out.done, DoneFlag::Terminated);
         ctx_actions.push(a);
         ctx_frames.push(step_out.frame);
         cur_info = step_out.info;
     }
-    Ok((env, space, pol_rng, policy, cur_info, ctx_frames, ctx_actions, prefix_terminated))
+    Ok(EnvWarmup { env, space, pol_rng, policy, cur_info, ctx_frames, ctx_actions, prefix_terminated })
 }
 
-pub(super) fn load_dataset_context(
+fn load_dataset_context(
     ds: &dyn WorldDataset,
     q: &QualifiedEpisode,
-    space: &folo_data::world::ActionSpace,
+    space: &ActionSpace,
     start: usize,
     ctx_len: usize,
     target_size: [u32; 2],
@@ -251,11 +348,6 @@ pub(super) fn load_dataset_context(
     Ok((ctx_frames, ctx_actions))
 }
 
-/// Construct a `[B, C_z, H_z, W_z]` device-resident Philox noise batch whose `i`-th slice matches
-/// `RolloutEngine` seeded with `seeds[i]` at `rng_counter`.
-///
-/// Deduplicates repeated seeds (such as Common Random Numbers counterfactual pairs `[s0, s0, s1, s1]`
-/// or inactive GPU padding slots) so each unique seed runs only one on-device Philox dispatch.
 fn build_per_branch_z0<W: WorldModel>(
     model: &W,
     seeds: &[u64],
@@ -266,8 +358,7 @@ fn build_per_branch_z0<W: WorldModel>(
 ) -> Result<Tensor> {
     let b = seeds.len();
     let codec = model.codec();
-    let c_z = codec.latent_channels();
-    let ds = codec.spatial_downsample();
+    let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
     let [w, h] = model.config().image_size;
     let (lh, lw) = ((h as usize) / ds, (w as usize) / ds);
     if cfg.deterministic_init {
@@ -290,148 +381,120 @@ fn build_per_branch_z0<W: WorldModel>(
 }
 
 fn gather_state_subset(state: &BatchedRolloutState, slots: &[usize]) -> Result<BatchedRolloutState> {
-    let _ng = no_grad();
-    let ids: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
-    let mut idx = Tensor::from_vec(ids, [slots.len()])?;
-    let dev = state.context.device();
-    if !dev.is_cpu() {
-        idx = idx.to_device(dev)?;
-    }
-    let context = state.context.index_select(0, &idx)?;
-    let action_history = state.action_history.index_select(0, &idx)?;
-    let memory = state.memory.as_ref().map(|m| m.index_select(0, &idx)).transpose()?;
-    Ok(BatchedRolloutState {
-        context,
-        action_history,
-        memory,
-        batch_size: slots.len(),
-        step: state.step,
-        seed: state.seed,
-        rng_counter: state.rng_counter,
-    })
+    let (context, action_history, memory) = select_state_rows(
+        &state.context,
+        &state.action_history,
+        state.memory.as_ref(),
+        slots,
+        state.context.device(),
+        false,
+    )?;
+    Ok(BatchedRolloutState { context, action_history, memory, batch_size: slots.len(), ..*state })
 }
 
-/// Evaluate `cfg.max_episodes` built-in environment rollouts in parallel batches of up to
-/// `cfg.eval_batch_size`, preserving per-episode RNG/noise parity and deterministic metric order.
-pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
-    model: &W,
-    pool: &mut BatchedCorePool,
+/// Evaluate `cfg.max_episodes` built-in environment rollouts using either single-stream
+/// [`RolloutEngine`] (`pool = None` or `max_episodes == 1`) or batched [`BatchedCorePool`].
+pub(super) fn evaluate_env_episodes<W: WorldModel>(
+    engine: &mut RolloutEngine<W>,
+    pool: Option<&mut BatchedCorePool>,
     env_name: &str,
     env_cfg: &EnvConfig,
     cfg: &WorldEvalConfig,
     out: &mut EnvBatchAccum<'_>,
 ) -> Result<()> {
-    let ctx_len = model.config().context_len;
-    let h_steps = cfg.horizon;
     let total_eps = cfg.max_episodes;
-    let batch_size = cfg.eval_batch_size.min(total_eps);
-    let is_gpu = !model.device().is_cpu();
-    let dummy_action = default_valid_action(&model.config().action);
+    let use_batched = pool.is_some() && total_eps > 1;
+    let batch_size = if use_batched { cfg.eval_batch_size.min(total_eps) } else { 1 };
+    let mut runner = match pool {
+        Some(p) if use_batched => EvalRunner::Batched { model: engine.model(), pool: p },
+        _ => EvalRunner::Single(engine),
+    };
+    let ctx_len = runner.model().config().context_len;
+    let is_gpu = runner.needs_padding();
 
     struct EnvSlot {
-        env: Box<dyn Environment>,
-        space: folo_data::world::ActionSpace,
-        pol_rng: Rng,
-        policy: ScriptedPolicy,
-        cur_info: folo_data::world::StepInfo,
-        ctx_frames: Vec<Image>,
-        ctx_actions: Vec<Action>,
+        w: EnvWarmup,
         ctx_last: Image,
         pred_prev: Image,
         gt_prev: Image,
-        gt_already_terminated: bool,
-        rollout_seed: u64,
     }
 
-    let mut ep_start = 0usize;
-    while ep_start < total_eps {
+    for ep_start in (0..total_eps).step_by(batch_size) {
         let ep_end = (ep_start + batch_size).min(total_eps);
         let active_len = ep_end - ep_start;
         let padded_b = if is_gpu { batch_size } else { active_len };
 
-        let mut slots = Vec::with_capacity(active_len);
+        let mut slots = Batch::with_capacity(active_len);
+        let mut raw_seeds = Batch::with_capacity(padded_b);
         for ep_idx in ep_start..ep_end {
             let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
-            let (env, space, pol_rng, policy, cur_info, ctx_frames, ctx_actions, prefix_terminated) =
-                warmup_env_prefix(
-                    env_name,
-                    env_cfg,
-                    ep_seed,
-                    &[cfg.seed, 0xE7A1_0002, ep_idx as u64],
-                    ctx_len,
-                )?;
-            let ctx_last = ctx_frames.last().expect("non-empty").clone();
-            slots.push(EnvSlot {
-                env,
-                space,
-                pol_rng,
-                policy,
-                cur_info,
-                ctx_frames,
-                ctx_actions,
-                pred_prev: ctx_last.clone(),
-                gt_prev: ctx_last.clone(),
-                ctx_last,
-                gt_already_terminated: prefix_terminated,
-                rollout_seed: mix_seed(&[cfg.seed, ep_idx as u64]),
-            });
+            let w = warmup_env_prefix(
+                env_name,
+                env_cfg,
+                ep_seed,
+                &[cfg.seed, 0xE7A1_0002, ep_idx as u64],
+                ctx_len,
+            )?;
+            let ctx_last = w.ctx_frames.last().expect("non-empty").clone();
+            slots.push(EnvSlot { w, pred_prev: ctx_last.clone(), gt_prev: ctx_last.clone(), ctx_last });
+            raw_seeds.push(mix_seed(&[cfg.seed, ep_idx as u64]));
         }
 
-        let mut ep_specs: Vec<(&[Image], &[Action])> =
-            slots.iter().map(|s| (s.ctx_frames.as_slice(), s.ctx_actions.as_slice())).collect();
-        let mut seeds: Vec<u64> = slots.iter().map(|s| s.rollout_seed).collect();
-        let (core, device, dtype) = reset_padded_chunk(pool, model, &mut ep_specs, &mut seeds, padded_b)?;
+        let ep_specs: Batch<(&[Image], &[Action])> =
+            slots.iter().map(|s| (s.w.ctx_frames.as_slice(), s.w.ctx_actions.as_slice())).collect();
+        let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
 
-        for step_i in 0..h_steps {
-            let mut step_actions = Vec::with_capacity(padded_b);
-            let mut gts = Vec::with_capacity(active_len);
+        for step_i in 0..cfg.horizon {
+            let mut step_actions = Batch::with_capacity(padded_b);
+            let mut gts = Batch::with_capacity(active_len);
             for slot in &mut slots {
-                let a = slot.policy.act(env_name, &slot.space, &slot.cur_info, &mut slot.pol_rng);
-                let gt = slot.env.step(&a);
-                slot.cur_info = gt.info.clone();
+                let a = slot.w.policy.act(env_name, &slot.w.space, &slot.w.cur_info, &mut slot.w.pol_rng);
+                let gt = slot.w.env.step(&a);
+                slot.w.cur_info = gt.info.clone();
                 step_actions.push(a);
                 gts.push(gt);
             }
-            pad_actions(&mut step_actions, padded_b, &dummy_action);
-
-            let t0 = out.timer.mark();
-            let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
-            let pred = core.step_batch_inner(model, &step_actions, Some(z0), &cfg.sample, true)?;
-            let checked_frames = pred.frame_images_checked()?;
-            out.timer.record_batch(t0, active_len as u64);
-
-            let rewards_opt = pred.rewards_raw()?;
-            let dones_opt = pred.dones_checked()?;
-
+            let step = runner.step_chunk(
+                StepSpec {
+                    actions: &mut step_actions,
+                    seeds: &seeds,
+                    rng_counter: step_i as u64,
+                    sample: &cfg.sample,
+                    decode_frames: true,
+                    need_rew: true,
+                    need_done: true,
+                    keep_z0: false,
+                    padded_b,
+                },
+                Some(out.timer),
+            )?;
             for ((slot_idx, slot), (gt, (is_finite, pred_img))) in
-                slots.iter_mut().enumerate().zip(gts.into_iter().zip(checked_frames))
+                slots.iter_mut().enumerate().zip(gts.into_iter().zip(step.frames.expect("env frames")))
             {
                 out.record_step(
                     step_i,
                     &slot.ctx_last,
                     &mut slot.pred_prev,
                     &mut slot.gt_prev,
-                    &mut slot.gt_already_terminated,
+                    &mut slot.w.prefix_terminated,
                     is_finite,
                     pred_img,
                     gt,
-                    rewards_opt.as_ref().map(|v| v[slot_idx]),
-                    dones_opt.as_ref().map(|v| v[slot_idx]),
+                    step.rewards.as_ref().map(|v| v[slot_idx]),
+                    step.dones.as_ref().map(|v| v[slot_idx]),
                     cfg.entity_color_tol,
                 )?;
             }
         }
-
-        ep_start = ep_end;
     }
     Ok(())
 }
 
-/// Evaluate `cfg.counterfactual_pairs` built-in environment ACS pairs in parallel batches of
-/// `[pair_0_A, pair_0_B, pair_1_A, pair_1_B, ...]` with exact per-pair Common Random Numbers.
-pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
-    model: &W,
-    pool: &mut BatchedCorePool,
+/// Evaluate `cfg.counterfactual_pairs` built-in environment ACS pairs with exact per-pair Common
+/// Random Numbers, either single-stream (`pool = None`) or batched (`pool = Some`).
+pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
+    engine: &mut RolloutEngine<W>,
+    pool: Option<&mut BatchedCorePool>,
     env_name: &str,
     env_cfg: &EnvConfig,
     cfg: &WorldEvalConfig,
@@ -440,125 +503,120 @@ pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
     if total_pairs == 0 {
         return Ok((0.0, 0.0));
     }
-    let ctx_len = model.config().context_len;
+    let ctx_len = engine.model().config().context_len;
     let cf_h = cfg.counterfactual_horizon;
-    let pairs_per_chunk = (cfg.eval_batch_size / 2).max(1).min(total_pairs);
-    let is_gpu = !model.device().is_cpu();
-    let dummy_action = default_valid_action(&model.config().action);
+    let dummy = pool.as_ref().map(|_| default_valid_action(&engine.model().config().action));
+    let is_gpu = pool.is_some() && !engine.model().device().is_cpu();
+    let pairs_per_chunk = if pool.is_some() { (cfg.eval_batch_size / 2).max(1).min(total_pairs) } else { 1 };
+    let mut runner = match pool {
+        Some(p) => EvalRunner::Batched { model: engine.model(), pool: p },
+        None => EvalRunner::Single(engine),
+    };
+    let (mut eligible, mut matched, mut div_sum) = (0u64, 0u64, 0.0f64);
 
-    let mut eligible = 0u64;
-    let mut matched = 0u64;
-    let mut div_sum = 0.0f64;
-
-    struct CfPair {
-        ctx_frames: Vec<Image>,
-        ctx_actions: Vec<Action>,
-        a1: Action,
-        a2: Action,
-        gt1: Vec<Image>,
-        gt2: Vec<Image>,
-        p1: Vec<Image>,
-        p2: Vec<Image>,
-        seed: u64,
-        finite: bool,
-    }
-
-    let mut pair_start = 0usize;
-    while pair_start < total_pairs {
+    for pair_start in (0..total_pairs).step_by(pairs_per_chunk) {
         let pair_end = (pair_start + pairs_per_chunk).min(total_pairs);
         let active_pairs = pair_end - pair_start;
-        let padded_pairs = if is_gpu { pairs_per_chunk } else { active_pairs };
-        let padded_branches = padded_pairs * 2;
 
-        let mut pairs = Vec::with_capacity(active_pairs);
+        let mut warmups = Batch::with_capacity(active_pairs);
+        let mut pairs = Batch::with_capacity(active_pairs);
         for pair_idx in pair_start..pair_end {
-            let ep_seed = mix_seed(&[cfg.seed, 0xCF01_0001, pair_idx as u64]);
-            let (env, space, _, _, _, ctx_frames, ctx_actions, _) = warmup_env_prefix(
+            let w = warmup_env_prefix(
                 env_name,
                 env_cfg,
-                ep_seed,
+                mix_seed(&[cfg.seed, 0xCF01_0001, pair_idx as u64]),
                 &[cfg.seed, 0xCF01_0002, pair_idx as u64],
                 ctx_len,
             )?;
+            let (a1, a2) = pair_actions(&w.space, pair_idx);
+            let (gt1, gt2) = rollout_gt_counterfactual_pair(w.env.as_ref(), &a1, &a2, cf_h);
+            let seed = mix_seed(&[cfg.seed, 0xCF02, pair_idx as u64]);
+            warmups.push((w.ctx_frames, w.ctx_actions, seed));
+            pairs.push((a1, a2, gt1, gt2, Vec::with_capacity(cf_h), Vec::with_capacity(cf_h), true));
+        }
 
-            let (a1, a2) = pair_actions(&space, pair_idx);
-            let (gt1, gt2) = rollout_gt_counterfactual_pair(env.as_ref(), &a1, &a2, cf_h);
+        match &mut runner {
+            EvalRunner::Single(eng) => {
+                let (ref f, ref a, seed) = warmups[0];
+                let (ref a1, ref a2, _, _, ref mut p1, ref mut p2, ref mut fin) = pairs[0];
+                eng.reset_frames_with_actions(f, a, Some(seed))?;
+                let branch = eng.fork_state();
+                let advance =
+                    |eng: &mut RolloutEngine<W>, act: &Action, dst: &mut Vec<Image>| -> Result<bool> {
+                        for _ in 0..cf_h {
+                            let Some(frame) =
+                                eng.step_with_config(act, &cfg.sample)?.frame_image_checked()?
+                            else {
+                                return Ok(false);
+                            };
+                            dst.push(frame);
+                        }
+                        Ok(true)
+                    };
+                let first = advance(eng, a1, p1)?;
+                eng.restore_state(branch)?;
+                *fin = first && advance(eng, a2, p2)?;
+            }
+            EvalRunner::Batched { .. } => {
+                let dummy = dummy.as_ref().expect("batched rollout");
+                let padded_branches = (if is_gpu { pairs_per_chunk } else { active_pairs }) * 2;
+                let mut ep_specs = Batch::with_capacity(padded_branches);
+                let mut raw_seeds = Batch::with_capacity(padded_branches);
+                for (f, a, seed) in &warmups {
+                    for _ in 0..2 {
+                        ep_specs.push((f.as_slice(), a.as_slice()));
+                        raw_seeds.push(*seed);
+                    }
+                }
+                let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_branches)?;
+                for t in 0..cf_h {
+                    if !pairs.iter().any(|p| p.6) {
+                        break;
+                    }
+                    let mut acts = Batch::with_capacity(padded_branches);
+                    for (a1, a2, _, _, _, _, fin) in &pairs {
+                        let (b1, b2) = if *fin { (a1, a2) } else { (dummy, dummy) };
+                        acts.push(b1.clone());
+                        acts.push(b2.clone());
+                    }
+                    let step = runner.step_chunk(
+                        StepSpec {
+                            actions: &mut acts,
+                            seeds: &seeds,
+                            rng_counter: t as u64,
+                            sample: &cfg.sample,
+                            decode_frames: true,
+                            need_rew: false,
+                            need_done: false,
+                            keep_z0: false,
+                            padded_b: padded_branches,
+                        },
+                        None,
+                    )?;
+                    let mut iter = step.frames.expect("cf frames").into_iter();
+                    for (_, _, _, _, p1, p2, fin) in &mut pairs {
+                        let ((f1, i1), (f2, i2)) = (iter.next().unwrap(), iter.next().unwrap());
+                        if *fin && f1 && f2 {
+                            p1.push(i1);
+                            p2.push(i2);
+                        } else {
+                            *fin = false;
+                        }
+                    }
+                }
+            }
+        }
 
-            pairs.push(CfPair {
-                ctx_frames,
-                ctx_actions,
-                a1,
-                a2,
+        for (_, _, gt1, gt2, p1, p2, fin) in &pairs {
+            score_counterfactual_pair(
                 gt1,
                 gt2,
-                p1: Vec::with_capacity(cf_h),
-                p2: Vec::with_capacity(cf_h),
-                seed: mix_seed(&[cfg.seed, 0xCF02, pair_idx as u64]),
-                finite: true,
-            });
-        }
-
-        let mut ep_specs: Vec<(&[Image], &[Action])> = Vec::with_capacity(padded_branches);
-        let mut seeds = Vec::with_capacity(padded_branches);
-        for pair in &pairs {
-            ep_specs.push((&pair.ctx_frames, &pair.ctx_actions));
-            ep_specs.push((&pair.ctx_frames, &pair.ctx_actions));
-            seeds.push(pair.seed);
-            seeds.push(pair.seed);
-        }
-        let (core, device, dtype) =
-            reset_padded_chunk(pool, model, &mut ep_specs, &mut seeds, padded_branches)?;
-
-        for t in 0..cf_h {
-            if !pairs.iter().any(|p| p.finite) {
-                break;
-            }
-            let mut step_actions = Vec::with_capacity(padded_branches);
-            for pair in &pairs {
-                if pair.finite {
-                    step_actions.push(pair.a1.clone());
-                    step_actions.push(pair.a2.clone());
-                } else {
-                    step_actions.push(dummy_action.clone());
-                    step_actions.push(dummy_action.clone());
-                }
-            }
-            while step_actions.len() < padded_branches {
-                step_actions.push(dummy_action.clone());
-            }
-
-            let z0 = build_per_branch_z0(model, &seeds, t as u64, &cfg.sample, device, dtype)?;
-            let step = core.step_batch_inner(model, &step_actions, Some(z0), &cfg.sample, true)?;
-            let checked = step.frame_images_checked()?;
-            let mut iter = checked.into_iter();
-            for pair in &mut pairs {
-                let (fin1, img1) = iter.next().expect("branch A");
-                let (fin2, img2) = iter.next().expect("branch B");
-                if !pair.finite {
-                    continue;
-                }
-                if fin1 && fin2 {
-                    pair.p1.push(img1);
-                    pair.p2.push(img2);
-                } else {
-                    pair.finite = false;
-                }
-            }
-        }
-
-        for pair in &pairs {
-            let preds = pair.finite.then_some((pair.p1.as_slice(), pair.p2.as_slice()));
-            score_counterfactual_pair(
-                &pair.gt1,
-                &pair.gt2,
-                preds,
+                fin.then_some((p1.as_slice(), p2.as_slice())),
                 &mut eligible,
                 &mut matched,
                 &mut div_sum,
             )?;
         }
-
-        pair_start = pair_end;
     }
 
     let acc = if eligible > 0 { (matched as f64 / eligible as f64) as f32 } else { 0.0 };
@@ -566,8 +624,8 @@ pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
     Ok((acc, div))
 }
 
-/// Result accumulators produced by [`evaluate_dataset_batched`].
-pub(super) struct DatasetBatchOutput {
+/// Metrics shared across calls to [`evaluate_dataset_episodes`].
+pub(super) struct DatasetAccum {
     pub acc: HorizonAccum,
     pub reward_acc: RewardDoneAccum,
     pub timer: StepTimer,
@@ -576,42 +634,32 @@ pub(super) struct DatasetBatchOutput {
     pub acs_pairs: u64,
 }
 
-/// Evaluate `qualifying` held-out dataset episodes in parallel batches of up to
-/// `cfg.eval_batch_size`, including batched 1-step ACS probes and latent-only batched
-/// terminal-aligned reward/done probes.
-pub(super) fn evaluate_dataset_batched<W: WorldModel>(
-    model: &W,
-    plans_enabled: bool,
+/// Evaluate `qualifying` held-out dataset episodes using either single-stream [`RolloutEngine`]
+/// (`cfg.eval_batch_size == 1 || qualifying.len() == 1`) or batched [`BatchedCorePool`], including
+/// 1-step ACS probes and terminal-aligned reward/done probes.
+pub(super) fn evaluate_dataset_episodes<W: WorldModel>(
+    engine: &mut RolloutEngine<W>,
     ds: &dyn WorldDataset,
     qualifying: &[QualifiedEpisode],
     cfg: &WorldEvalConfig,
-) -> Result<DatasetBatchOutput> {
-    let ctx_len = model.config().context_len;
-    let target_size = model.config().image_size;
+    out: &mut DatasetAccum,
+) -> Result<()> {
+    let use_batched = cfg.eval_batch_size > 1 && qualifying.len() > 1;
+    let batch_size = if use_batched { cfg.eval_batch_size.min(qualifying.len()) } else { 1 };
+    let mut pool = use_batched.then(|| BatchedCorePool::new(cfg.sample, engine.plans_enabled()));
+    let mut runner = match pool.as_mut() {
+        Some(p) => EvalRunner::Batched { model: engine.model(), pool: p },
+        None => EvalRunner::Single(engine),
+    };
+
+    let ctx_len = runner.model().config().context_len;
+    let target_size = runner.model().config().image_size;
     let h_steps = cfg.horizon;
     let space = ds.action_space();
-    let batch_size = cfg.eval_batch_size.min(qualifying.len());
-    let is_gpu = !model.device().is_cpu();
-    let dummy_action = default_valid_action(&model.config().action);
+    let is_gpu = runner.needs_padding();
     let initial_end_t = ctx_len - 1 + h_steps;
 
-    let mut acc = HorizonAccum::new(h_steps);
-    let mut reward_acc = RewardDoneAccum::default();
-    let mut timer = StepTimer::new();
-    let mut acs_div_sum = 0.0f64;
-    let mut acs_acc_hits = 0u64;
-    let mut acs_pairs = 0u64;
-
-    let mut pool = BatchedCorePool::new(cfg.sample, plans_enabled);
-
-    struct TerminalProbeSpec {
-        qual_idx: usize,
-        ep: usize,
-        probe_first_t: usize,
-        probe_ctx_start: usize,
-        has_rew: bool,
-    }
-    let mut terminal_probes: Vec<TerminalProbeSpec> = Vec::new();
+    let mut terminal_probes: Batch<(usize, usize, usize, usize, bool)> = Batch::new();
 
     struct DatasetSlot {
         qual_idx: usize,
@@ -620,25 +668,21 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
         ctx_last: Image,
         pred_prev: Image,
         gt_prev: Image,
-        first_gt: Option<Image>,
-        first_pred: Option<Image>,
-        first_act: Option<Action>,
+        first_step: Option<(Image, Image, Action)>,
         has_rew: bool,
         has_done: bool,
         gt_already_terminated: bool,
         initial_saw_done: bool,
-        rollout_seed: u64,
     }
 
-    let mut chunk_start = 0usize;
-    while chunk_start < qualifying.len() {
+    for chunk_start in (0..qualifying.len()).step_by(batch_size) {
         let chunk_end = (chunk_start + batch_size).min(qualifying.len());
         let active_len = chunk_end - chunk_start;
         let padded_b = if is_gpu { batch_size } else { active_len };
 
-        let mut slots = Vec::with_capacity(active_len);
-        let mut any_has_rew = false;
-        let mut any_has_done = false;
+        let mut slots = Batch::with_capacity(active_len);
+        let mut raw_seeds = Batch::with_capacity(padded_b);
+        let (mut any_has_rew, mut any_has_done) = (false, false);
         for (offset, q) in qualifying[chunk_start..chunk_end].iter().enumerate() {
             let (ctx_frames, ctx_actions) = load_dataset_context(ds, q, space, 0, ctx_len, target_size)?;
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
@@ -646,69 +690,64 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
             let has_done = ds.has_dones() && q.trans.dones.is_some();
             any_has_rew |= has_rew;
             any_has_done |= has_done;
-            let gt_already_terminated = prefix_already_terminated(&q.trans, ctx_len, has_done);
-            let pred_prev = ctx_last.clone();
-            let gt_prev = ctx_last.clone();
             slots.push(DatasetSlot {
                 qual_idx: chunk_start + offset,
                 ctx_frames,
                 ctx_actions,
+                pred_prev: ctx_last.clone(),
+                gt_prev: ctx_last.clone(),
                 ctx_last,
-                pred_prev,
-                gt_prev,
-                first_gt: None,
-                first_pred: None,
-                first_act: None,
+                first_step: None,
                 has_rew,
                 has_done,
-                gt_already_terminated,
+                gt_already_terminated: prefix_already_terminated(&q.trans, ctx_len, has_done),
                 initial_saw_done: false,
-                rollout_seed: mix_seed(&[cfg.seed, q.ep as u64]),
             });
+            raw_seeds.push(mix_seed(&[cfg.seed, q.ep as u64]));
         }
 
-        let mut ep_specs: Vec<(&[Image], &[Action])> =
+        let ep_specs: Batch<(&[Image], &[Action])> =
             slots.iter().map(|s| (s.ctx_frames.as_slice(), s.ctx_actions.as_slice())).collect();
-        let mut seeds: Vec<u64> = slots.iter().map(|s| s.rollout_seed).collect();
-        let (core, device, dtype) =
-            reset_padded_chunk(&mut pool, model, &mut ep_specs, &mut seeds, padded_b)?;
-        let need_acs_budget = acs_pairs < cfg.counterfactual_pairs as u64;
-        let initial_state = need_acs_budget.then(|| core.fork_state());
+        let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
+        let need_acs_budget = out.acs_pairs < cfg.counterfactual_pairs as u64;
+        let initial_state = need_acs_budget.then(|| runner.fork_chunk(padded_b, seeds[0])).transpose()?;
         let mut step0_z0: Option<Tensor> = None;
 
         for step_i in 0..h_steps {
             let t_idx = ctx_len - 1 + step_i;
-            let mut step_actions = Vec::with_capacity(padded_b);
-            let mut gt_frames = Vec::with_capacity(active_len);
+            let mut step_actions = Batch::with_capacity(padded_b);
+            let mut gt_frames = Batch::with_capacity(active_len);
             for slot in &slots {
                 let q = &qualifying[slot.qual_idx];
                 step_actions.push(extract_action(&q.trans, space, t_idx));
                 gt_frames.push(fit_frame(ds.get_frame(q.ep, ctx_len + step_i)?, target_size));
             }
-            pad_actions(&mut step_actions, padded_b, &dummy_action);
-
-            let t0 = timer.mark();
-            let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
+            let step = runner.step_chunk(
+                StepSpec {
+                    actions: &mut step_actions,
+                    seeds: &seeds,
+                    rng_counter: step_i as u64,
+                    sample: &cfg.sample,
+                    decode_frames: true,
+                    need_rew: any_has_rew,
+                    need_done: any_has_done,
+                    keep_z0: step_i == 0 && need_acs_budget,
+                    padded_b,
+                },
+                Some(&mut out.timer),
+            )?;
             if step_i == 0 && need_acs_budget {
-                step0_z0 = Some(z0.clone());
+                step0_z0 = step.z0;
             }
-            let pred = core.step_batch_inner(model, &step_actions, Some(z0), &cfg.sample, true)?;
-            let checked_frames = pred.frame_images_checked()?;
-            timer.record_batch(t0, active_len as u64);
-
-            let rewards_opt = if any_has_rew { pred.rewards_raw()? } else { None };
-            let dones_opt = if any_has_done { pred.dones_checked()? } else { None };
-
             for ((slot_idx, slot), (gt_frame, (is_finite, pred_img))) in
-                slots.iter_mut().enumerate().zip(gt_frames.into_iter().zip(checked_frames))
+                slots.iter_mut().enumerate().zip(gt_frames.into_iter().zip(step.frames.expect("ds frames")))
             {
                 if is_finite {
                     if step_i == 0 {
-                        slot.first_gt = Some(gt_frame.clone());
-                        slot.first_pred = Some(pred_img.clone());
-                        slot.first_act = Some(step_actions[slot_idx].clone());
+                        slot.first_step =
+                            Some((gt_frame.clone(), pred_img.clone(), step_actions[slot_idx].clone()));
                     }
-                    acc.add_step(
+                    out.acc.add_step(
                         step_i,
                         &slot.ctx_last,
                         &slot.pred_prev,
@@ -716,23 +755,20 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                         &slot.gt_prev,
                         &gt_frame,
                     )?;
-                    slot.pred_prev = pred_img;
                 } else {
-                    acc.mark_non_finite(step_i);
-                    slot.pred_prev = pred_img;
+                    out.acc.mark_non_finite(step_i);
                 }
+                slot.pred_prev = pred_img;
                 if slot.has_rew || slot.has_done {
                     let q = &qualifying[slot.qual_idx];
-                    let pred_r = if slot.has_rew { rewards_opt.as_ref().map(|v| v[slot_idx]) } else { None };
-                    let pred_d = if slot.has_done { dones_opt.as_ref().map(|v| v[slot_idx]) } else { None };
                     record_dataset_rd(
-                        &mut reward_acc,
+                        &mut out.reward_acc,
                         &q.trans,
                         t_idx,
                         slot.has_rew,
                         slot.has_done,
-                        pred_r,
-                        pred_d,
+                        slot.has_rew.then(|| step.rewards.as_ref().map(|v| v[slot_idx])).flatten(),
+                        slot.has_done.then(|| step.dones.as_ref().map(|v| v[slot_idx])).flatten(),
                         &mut slot.gt_already_terminated,
                         Some(&mut slot.initial_saw_done),
                     );
@@ -741,16 +777,15 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
             }
         }
 
-        // Batched 1-step counterfactual divergence & accuracy probe against contrasting actions.
-        if let (Some(init_state), Some(z0_first)) = (initial_state, step0_z0) {
-            let mut eligible_acs: Vec<(usize, Image, Image, Action)> = Vec::new();
-            let mut remaining = (cfg.counterfactual_pairs as u64).saturating_sub(acs_pairs);
+        // 1-step counterfactual divergence & accuracy probe against contrasting actions.
+        if let Some(init_snap) = initial_state {
+            let mut eligible_acs = Batch::new();
+            let mut remaining = (cfg.counterfactual_pairs as u64).saturating_sub(out.acs_pairs);
             for (slot_idx, slot) in slots.iter_mut().enumerate() {
                 if remaining == 0 {
                     break;
                 }
-                if let (Some(gt1), Some(pred1), Some(act1)) =
-                    (slot.first_gt.take(), slot.first_pred.take(), slot.first_act.take())
+                if let Some((gt1, pred1, act1)) = slot.first_step.take()
                     && let Some(alt) = contrasting_action(space, &act1)
                 {
                     eligible_acs.push((slot_idx, gt1, pred1, alt));
@@ -758,145 +793,145 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 }
             }
             if !eligible_acs.is_empty() {
-                let (alt_frames, indexed_by_slot): (Vec<(bool, Image)>, bool) =
-                    if is_gpu || eligible_acs.len() == padded_b {
-                        let core = pool.get_or_create(model, padded_b, seeds[0])?;
-                        core.restore_state(model, init_state)?;
-                        let mut alt_actions = vec![dummy_action.clone(); padded_b];
-                        for (slot_idx, _, _, alt) in &eligible_acs {
-                            alt_actions[*slot_idx] = alt.clone();
-                        }
-                        let all_frames = core
-                            .step_batch_inner(model, &alt_actions, Some(z0_first), &cfg.sample, true)?
-                            .frame_images_checked()?;
-                        (all_frames, true)
-                    } else {
-                        let sub_slots: Vec<usize> = eligible_acs.iter().map(|(idx, _, _, _)| *idx).collect();
-                        let sub_state = gather_state_subset(&init_state, &sub_slots)?;
-                        let sub_z0 = {
-                            let _ng = no_grad();
-                            let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
-                            let idx = Tensor::from_vec(ids, [sub_slots.len()])?;
-                            z0_first.index_select(0, &idx)?
-                        };
-                        let alt_actions: Vec<Action> =
-                            eligible_acs.iter().map(|(_, _, _, alt)| alt.clone()).collect();
-                        let sub_core = pool.get_or_create(model, sub_slots.len(), seeds[sub_slots[0]])?;
-                        sub_core.restore_state(model, sub_state)?;
-                        let sub_frames = sub_core
-                            .step_batch_inner(model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
-                            .frame_images_checked()?;
-                        (sub_frames, false)
-                    };
-                for (i, (slot_idx, gt1, pred1, _)) in eligible_acs.iter().enumerate() {
-                    let (is_finite, pred_alt) = &alt_frames[if indexed_by_slot { *slot_idx } else { i }];
-                    if *is_finite {
-                        acs_div_sum += l1(pred1, pred_alt)?;
-                        if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
-                            acs_acc_hits += 1;
+                let (alt_frames, indexed_by_slot) = match (&mut runner, init_snap) {
+                    (EvalRunner::Single(eng), ChunkSnapshot::Single(st)) => {
+                        eng.restore_state(st)?;
+                        let step = eng.step_with_config(&eligible_acs[0].3, &cfg.sample)?;
+                        // A non-finite counterfactual counts as a miss without a second download.
+                        let alt = step.frame_image_checked()?.map(|img| (true, img));
+                        (alt.into_iter().collect(), false)
+                    }
+                    (EvalRunner::Batched { model, pool }, ChunkSnapshot::Batched(init_state)) => {
+                        let z0_first = step0_z0.expect("saved step-0 z0");
+                        if is_gpu || eligible_acs.len() == padded_b {
+                            let core = pool.get_or_create(*model, padded_b, seeds[0])?;
+                            core.restore_state(*model, init_state)?;
+                            let mut alt_actions =
+                                vec![default_valid_action(&model.config().action); padded_b];
+                            for (slot_idx, _, _, alt) in &eligible_acs {
+                                alt_actions[*slot_idx] = alt.clone();
+                            }
+                            let all = core
+                                .step_batch_inner(*model, &alt_actions, Some(z0_first), &cfg.sample, true)?
+                                .frame_images_checked()?;
+                            (Batch::from_vec(all), true)
+                        } else {
+                            let sub_slots: Vec<usize> = eligible_acs.iter().map(|(i, ..)| *i).collect();
+                            let sub_state = gather_state_subset(&init_state, &sub_slots)?;
+                            let sub_z0 = {
+                                let _ng = no_grad();
+                                let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
+                                z0_first.index_select(0, &Tensor::from_vec(ids, [sub_slots.len()])?)?
+                            };
+                            let alt_actions: Vec<Action> =
+                                eligible_acs.iter().map(|(_, _, _, a)| a.clone()).collect();
+                            let sub_core =
+                                pool.get_or_create(*model, sub_slots.len(), seeds[sub_slots[0]])?;
+                            sub_core.restore_state(*model, sub_state)?;
+                            let sub = sub_core
+                                .step_batch_inner(*model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
+                                .frame_images_checked()?;
+                            (Batch::from_vec(sub), false)
                         }
                     }
-                    acs_pairs += 1;
+                    _ => unreachable!(),
+                };
+                for (i, (slot_idx, gt1, pred1, _)) in eligible_acs.iter().enumerate() {
+                    let idx = if indexed_by_slot { *slot_idx } else { i };
+                    if let Some((true, pred_alt)) = alt_frames.get(idx) {
+                        out.acs_div_sum += l1(pred1, pred_alt)?;
+                        if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
+                            out.acs_acc_hits += 1;
+                        }
+                    }
+                    out.acs_pairs += 1;
                 }
             }
         }
 
-        // Queue qualifying terminal-aligned reward/done probes in deterministic episode order.
+        let model_predicts_rd = runner.model().config().predict_reward_done;
         for slot in &slots {
             let q = &qualifying[slot.qual_idx];
             if let Some((probe_first_t, probe_ctx_start)) = terminal_probe_window(
                 &q.trans,
                 slot.has_done,
-                model.config().predict_reward_done || slot.initial_saw_done,
+                model_predicts_rd || slot.initial_saw_done,
                 ctx_len,
                 h_steps,
                 initial_end_t,
                 q.expected_trans,
             ) {
-                terminal_probes.push(TerminalProbeSpec {
-                    qual_idx: slot.qual_idx,
-                    ep: q.ep,
-                    probe_first_t,
-                    probe_ctx_start,
-                    has_rew: slot.has_rew,
-                });
+                terminal_probes.push((slot.qual_idx, q.ep, probe_first_t, probe_ctx_start, slot.has_rew));
             }
         }
-
-        chunk_start = chunk_end;
     }
 
-    // Batched latent-only (`decode_frames = false`) terminal-aligned reward/done probes.
+    // Latent-only (`decode_frames = false`) terminal-aligned reward/done probes.
     if !terminal_probes.is_empty() {
-        let term_batch = cfg.eval_batch_size.min(terminal_probes.len());
-        let mut p_start = 0usize;
-        while p_start < terminal_probes.len() {
-            let p_end = (p_start + term_batch).min(terminal_probes.len());
-            let active_len = p_end - p_start;
+        let term_batch = if use_batched { cfg.eval_batch_size.min(terminal_probes.len()) } else { 1 };
+        for probe_chunk in terminal_probes.chunks(term_batch) {
+            let active_len = probe_chunk.len();
             let padded_b = if is_gpu { term_batch } else { active_len };
-            let probe_chunk = &terminal_probes[p_start..p_end];
-
-            let mut ctx_frames_all = Vec::with_capacity(active_len);
-            let mut ctx_actions_all = Vec::with_capacity(active_len);
-            let mut seeds = Vec::with_capacity(padded_b);
+            let mut ctx_data = Batch::with_capacity(active_len);
+            let mut raw_seeds = Batch::with_capacity(padded_b);
             let mut any_has_rew = false;
-            for probe in probe_chunk {
-                let q = &qualifying[probe.qual_idx];
-                any_has_rew |= probe.has_rew;
-                let (probe_ctx_frames, probe_ctx_actions) =
-                    load_dataset_context(ds, q, space, probe.probe_ctx_start, ctx_len, target_size)?;
-                ctx_frames_all.push(probe_ctx_frames);
-                ctx_actions_all.push(probe_ctx_actions);
-                seeds.push(mix_seed(&[cfg.seed, 0x7E43_0001, probe.ep as u64]));
+            for &(qual_idx, ep, _, probe_ctx_start, has_rew) in probe_chunk {
+                any_has_rew |= has_rew;
+                ctx_data.push(load_dataset_context(
+                    ds,
+                    &qualifying[qual_idx],
+                    space,
+                    probe_ctx_start,
+                    ctx_len,
+                    target_size,
+                )?);
+                raw_seeds.push(mix_seed(&[cfg.seed, 0x7E43_0001, ep as u64]));
             }
-            let mut ep_specs: Vec<(&[Image], &[Action])> = ctx_frames_all
-                .iter()
-                .zip(ctx_actions_all.iter())
-                .map(|(f, a)| (f.as_slice(), a.as_slice()))
-                .collect();
-            let (core, device, dtype) =
-                reset_padded_chunk(&mut pool, model, &mut ep_specs, &mut seeds, padded_b)?;
+            let ep_specs: Batch<(&[Image], &[Action])> =
+                ctx_data.iter().map(|(f, a)| (f.as_slice(), a.as_slice())).collect();
+            let seeds = runner.reset_chunk(ep_specs, raw_seeds, padded_b)?;
 
+            // The single-stream probe advances through the overlap without reading its heads.
+            let skip = if use_batched { 0 } else { initial_end_t.saturating_sub(probe_chunk[0].2) };
             for step_i in 0..h_steps {
-                let mut step_actions: Vec<Action> = probe_chunk
-                    .iter()
-                    .map(|p| extract_action(&qualifying[p.qual_idx].trans, space, p.probe_first_t + step_i))
-                    .collect();
-                pad_actions(&mut step_actions, padded_b, &dummy_action);
-
-                let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
-                // Terminal-aligned probes only score reward/done heads; skipping RGB decode saves
-                // full VAE decode work on latent-space models while preserving identical dynamics.
-                let pred = core.step_batch_inner(model, &step_actions, Some(z0), &cfg.sample, false)?;
-                let rewards_opt = if any_has_rew { pred.rewards_raw()? } else { None };
-                let dones_opt = pred.dones_checked()?;
-
-                for (slot_idx, probe) in probe_chunk.iter().enumerate() {
-                    let t_idx = probe.probe_first_t + step_i;
+                let mut step_actions = Batch::with_capacity(padded_b);
+                for &(qi, _, pft, ..) in probe_chunk {
+                    step_actions.push(extract_action(&qualifying[qi].trans, space, pft + step_i));
+                }
+                let step = runner.step_chunk(
+                    StepSpec {
+                        actions: &mut step_actions,
+                        seeds: &seeds,
+                        rng_counter: step_i as u64,
+                        sample: &cfg.sample,
+                        decode_frames: false,
+                        need_rew: step_i >= skip && any_has_rew,
+                        need_done: step_i >= skip,
+                        keep_z0: false,
+                        padded_b,
+                    },
+                    None,
+                )?;
+                for (slot_idx, &(qual_idx, _, probe_first_t, _, has_rew)) in probe_chunk.iter().enumerate() {
+                    let t_idx = probe_first_t + step_i;
                     if t_idx >= initial_end_t {
-                        let q = &qualifying[probe.qual_idx];
-                        let pred_r =
-                            if probe.has_rew { rewards_opt.as_ref().map(|v| v[slot_idx]) } else { None };
-                        let pred_d = dones_opt.as_ref().map(|v| v[slot_idx]);
                         let mut dummy_term = false;
                         record_dataset_rd(
-                            &mut reward_acc,
-                            &q.trans,
+                            &mut out.reward_acc,
+                            &qualifying[qual_idx].trans,
                             t_idx,
-                            probe.has_rew,
+                            has_rew,
                             true,
-                            pred_r,
-                            pred_d,
+                            has_rew.then(|| step.rewards.as_ref().map(|v| v[slot_idx])).flatten(),
+                            step.dones.as_ref().map(|v| v[slot_idx]),
                             &mut dummy_term,
                             None,
                         );
                     }
                 }
             }
-
-            p_start = p_end;
         }
     }
 
-    Ok(DatasetBatchOutput { acc, reward_acc, timer, acs_div_sum, acs_acc_hits, acs_pairs })
+    Ok(())
 }

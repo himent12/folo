@@ -1,12 +1,9 @@
 //! Scale presets ([`DiTScale`]) and validated configuration ([`DiTWorldConfig`]) for
 //! [`super::DiTWorldModel`].
 
-use std::fmt;
-use std::str::FromStr;
-
 use serde::{Deserialize, Serialize};
 
-use crate::config::{MemoryKind, WorldActionConfig, WorldModelConfig, WorldScale};
+use crate::config::{MemoryKind, WorldActionConfig, WorldModelConfig, WorldScale, is_false, is_zero_usize};
 use crate::error::{Result, WorldError, check_divisible_hw, check_half_open_f32, check_range_usize};
 
 /// Default SwiGLU FFN expansion ratio (`8 / 3 ≈ 2.6667`, rounded to a multiple of 8), matching a
@@ -40,14 +37,6 @@ const MAX_DIT_MHC_STREAMS: usize = 8;
 
 /// Maximum `loop_steps` permitted for [`folo_nn::LoopedStepModulator`] in [`DiTWorldConfig`].
 const MAX_DIT_LOOP_STEPS: usize = 8;
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
 
 fn default_loop_steps() -> usize {
     1
@@ -167,19 +156,7 @@ impl DiTScale {
     }
 }
 
-impl fmt::Display for DiTScale {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for DiTScale {
-    type Err = WorldError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse(s)
-    }
-}
+impl_display_from_str!(DiTScale);
 
 /// Complete serialisable configuration of [`super::DiTWorldModel`].
 ///
@@ -272,80 +249,11 @@ impl DiTWorldConfig {
         self
     }
 
-    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
-    pub fn with_latent_space(mut self, on: bool) -> Self {
-        self.base = self.base.with_latent_space(on);
-        self
-    }
-
-    /// Enable or disable the auxiliary token-pooled symlog reward & done head.
-    pub fn with_reward_done(mut self, on: bool) -> Self {
-        self.base = self.base.with_reward_done(on);
-        self
-    }
-
-    /// Enable or disable activation checkpointing across [`super::DiTBlock`] layers during training.
-    pub fn with_grad_checkpoint(mut self, on: bool) -> Self {
-        self.base = self.base.with_grad_checkpoint(on);
-        self
-    }
-
-    /// Set the recurrent spatial memory channel count on the patch grid (`0` disables memory).
-    pub fn with_memory_channels(mut self, channels: usize) -> Self {
-        self.base = self.base.with_memory_channels(channels);
-        self
-    }
-
-    /// Select the recurrent memory architecture ([`MemoryKind::ConvGru`] or [`MemoryKind::DeltaNet`]).
-    pub fn with_memory_kind(mut self, kind: MemoryKind) -> Self {
-        self.base = self.base.with_memory_kind(kind);
-        self
-    }
-
-    /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
-    pub fn with_max_context_noise(mut self, tau_max: f32) -> Self {
-        self.base = self.base.with_max_context_noise(tau_max);
-        self
-    }
-
-    /// Set the precomputed 2-D RoPE maximum patch-grid side (must also satisfy
-    /// [`WorldModelConfig`]'s `>= max(W, H) / 8` invariant).
-    pub fn with_max_grid_hw(mut self, max_grid_hw: usize) -> Self {
-        self.base = self.base.with_max_grid_hw(max_grid_hw);
-        self
-    }
-
-    /// Set the SwiGLU FFN expansion ratio relative to `embed_dim`.
-    pub fn with_mlp_ratio(mut self, mlp_ratio: f32) -> Self {
-        self.mlp_ratio = mlp_ratio;
-        self
-    }
-
     /// Override transformer dimensions (`embed_dim`, `depth`, `num_heads`).
     pub fn with_dims(mut self, embed_dim: usize, depth: usize, num_heads: usize) -> Self {
         self.embed_dim = embed_dim;
         self.depth = depth;
         self.num_heads = num_heads;
-        self
-    }
-
-    /// Enable or disable Differential Multi-Head Attention ([`folo_nn::DiffMultiHeadAttention`]).
-    pub fn with_diff_attn(mut self, on: bool) -> Self {
-        self.diff_attn = on;
-        self
-    }
-
-    /// Set the number of Birkhoff-constrained [`folo_nn::ManifoldHyperConnect`] residual streams
-    /// (`0` disables mHC; valid values: `0` or `2..=8`).
-    pub fn with_mhc_streams(mut self, streams: usize) -> Self {
-        self.mhc_streams = streams;
-        self
-    }
-
-    /// Set the weight-shared recurrent loop depth over the DiT transformer stack (`1..=8`,
-    /// `1` disables looping and adds zero extra parameters).
-    pub fn with_loop_steps(mut self, steps: usize) -> Self {
-        self.loop_steps = steps;
         self
     }
 
@@ -554,3 +462,31 @@ impl DiTWorldConfig {
             .checked_add(mem_elems)
     }
 }
+
+impl_with_setters!(DiTWorldConfig {
+    /// Explicitly mark whether this model operates in a [`crate::SpatialCodec`] latent space.
+    with_latent_space(on: bool) => base.latent_space,
+    /// Enable or disable the auxiliary token-pooled symlog reward & done head.
+    with_reward_done(on: bool) => base.predict_reward_done,
+    /// Enable or disable activation checkpointing across [`super::DiTBlock`] layers during training.
+    with_grad_checkpoint(on: bool) => base.grad_checkpoint,
+    /// Set the recurrent spatial memory channel count on the patch grid (`0` disables memory).
+    with_memory_channels(channels: usize) => base.memory_channels,
+    /// Select the recurrent memory architecture ([`MemoryKind::ConvGru`] or [`MemoryKind::DeltaNet`]).
+    with_memory_kind(kind: MemoryKind) => base.memory_kind,
+    /// Set the maximum context noise level `tau_max` in `[0.0, 1.0]`.
+    with_max_context_noise(tau_max: f32) => base.max_context_noise,
+    /// Set the precomputed 2-D RoPE maximum patch-grid side (must also satisfy
+    /// [`WorldModelConfig`]'s `>= max(W, H) / 8` invariant).
+    with_max_grid_hw(max_grid_hw: usize) => base.max_grid_hw,
+    /// Set the SwiGLU FFN expansion ratio relative to `embed_dim`.
+    with_mlp_ratio(mlp_ratio: f32) => mlp_ratio,
+    /// Enable or disable Differential Multi-Head Attention ([`folo_nn::DiffMultiHeadAttention`]).
+    with_diff_attn(on: bool) => diff_attn,
+    /// Set the number of Birkhoff-constrained [`folo_nn::ManifoldHyperConnect`] residual streams
+    /// (`0` disables mHC; valid values: `0` or `2..=8`).
+    with_mhc_streams(streams: usize) => mhc_streams,
+    /// Set the weight-shared recurrent loop depth over the DiT transformer stack (`1..=8`,
+    /// `1` disables looping and adds zero extra parameters).
+    with_loop_steps(steps: usize) => loop_steps,
+});

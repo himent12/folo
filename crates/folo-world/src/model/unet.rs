@@ -8,10 +8,10 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, ch
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::{
-    BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, fused_ops, match_dtype,
-    prepare_spatial_memory_input, validate_xt_and_context, world_to_nn_err, zero_conv2d,
+    BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope, fused_ops,
+    match_dtype, step_bottleneck_memory, validate_xt_and_context, world_to_nn_err, zero_conv2d,
 };
-use crate::codec::move_module_to;
+use crate::codec::clone_module_structure;
 use crate::config::WorldModelConfig;
 use crate::error::Result;
 
@@ -96,10 +96,7 @@ fn run_attn_block(
     ckpt: bool,
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
-        let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
-        let b = Arc::clone(block);
-        let r = Arc::clone(rope);
-        Ok(checkpoint_module(&pair, &[x], move |xs| b.forward(&xs[0], r.as_ref()).map_err(world_to_nn_err))?)
+        checkpoint_block_rope(block, rope, &[x], |b, r, xs| b.forward(&xs[0], r))
     } else {
         block.forward(x, rope.as_ref())
     }
@@ -251,9 +248,11 @@ impl FlowWorldModel {
     /// Create a new independent [`FlowWorldModel`] with the same config, device, and dtype as `self`,
     /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        let mut copy = Self::new_for_spec(self.config.clone(), self.format_spec, &mut Rng::seed(seed))?;
-        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
-        Ok(copy)
+        clone_module_structure(
+            || Self::new_for_spec(self.config.clone(), self.format_spec, &mut Rng::seed(seed)),
+            self.weight_dtype(),
+            self.device(),
+        )
     }
 }
 
@@ -364,14 +363,8 @@ impl FlowWorldModel {
         let mid1 = run_res_block(&mut req, &self.mid_res1, &feat, &cond, ckpt)?;
         let (mid1, memory_out) = match &self.spatial_memory {
             Some(cell) => {
-                let h_in = prepare_spatial_memory_input(
-                    memory,
-                    cell.state_shape(b, h / 8, w / 8),
-                    cell.init_dtype(mid1.dtype()),
-                    mid1.device(),
-                    "FlowWorldModel",
-                )?;
-                let (fused, h_next) = req.memory_step(cell, &mid1, &h_in)?;
+                let (fused, h_next) =
+                    step_bottleneck_memory(cell, &req, &mid1, memory, b, [h / 8, w / 8], "FlowWorldModel")?;
                 (fused, Some(h_next))
             }
             None => (mid1, None),

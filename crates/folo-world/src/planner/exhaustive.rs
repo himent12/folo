@@ -9,7 +9,8 @@ use crate::batched_rollout::{BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
-use super::scoring::{BranchScorer, checked_f64_to_f32, evaluate_trajectories};
+use super::cem::finalize_plan_result;
+use super::scoring::{BranchScorer, evaluate_trajectories};
 use super::{PlanResult, PlannerConfig, checked_pow_usize};
 
 /// Evaluate all `A^H` discrete action sequences in parallel GPU batches and return the exact
@@ -59,17 +60,12 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
         }
     }
 
-    let expected_return = checked_f64_to_f32(best_return, "Exhaustive expected_return")?;
-    let survival_prob =
-        checked_f64_to_f32(eval.survivals[best_idx].clamp(0.0, 1.0), "Exhaustive survival_prob")?;
-    let best_seq = sequences[best_idx].clone();
-    let best_action = best_seq[0].clone();
-    Ok(PlanResult {
-        best_action,
-        action_sequence: best_seq,
-        expected_return,
-        survival_prob,
-        branches_evaluated: total_branches,
-        imagined_steps: eval.imagined_steps,
-    })
+    finalize_plan_result(
+        sequences[best_idx].clone(),
+        best_return,
+        eval.survivals[best_idx],
+        total_branches,
+        eval.imagined_steps,
+        "Exhaustive",
+    )
 }

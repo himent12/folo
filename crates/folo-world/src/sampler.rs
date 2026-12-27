@@ -210,54 +210,6 @@ impl SampleConfig {
         Self { solver, num_steps, ..Self::default() }
     }
 
-    /// Set the CFG scale (`1.0` disables CFG).
-    pub fn with_cfg_scale(mut self, cfg_scale: f32) -> Self {
-        self.cfg_scale = cfg_scale;
-        self
-    }
-
-    /// Set the inference context noise conditioning level `tau`.
-    pub fn with_context_noise_level(mut self, tau: f32) -> Self {
-        self.context_noise_level = tau;
-        self
-    }
-
-    /// Set the flow-time discretization [`TimeSchedule`].
-    pub fn with_schedule(mut self, schedule: TimeSchedule) -> Self {
-        self.schedule = schedule;
-        self
-    }
-
-    /// Set the CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (`0.0` disables rescaling).
-    pub fn with_cfg_rescale(mut self, cfg_rescale: f32) -> Self {
-        self.cfg_rescale = cfg_rescale;
-        self
-    }
-
-    /// Enable or disable deterministic zero-noise initialization (`z0 = 0` at `t = 0`).
-    pub fn with_deterministic_init(mut self, deterministic_init: bool) -> Self {
-        self.deterministic_init = deterministic_init;
-        self
-    }
-
-    /// Average opposite trajectories to make one point forecast per step.
-    pub fn with_antithetic_mean(mut self, enabled: bool) -> Self {
-        self.antithetic_mean = enabled;
-        self
-    }
-
-    /// Enable or disable bounded local RGB color feedback after the last solver stage.
-    pub fn with_color_feedback(mut self, enabled: bool) -> Self {
-        self.color_feedback = enabled;
-        self
-    }
-
-    /// Enable the local motion correction for clamped RGB pixel models.
-    pub fn with_motion_feedback(mut self, enabled: bool) -> Self {
-        self.motion_feedback = enabled;
-        self
-    }
-
     /// Whether the state update includes a correction after the ODE solve.
     pub fn uses_rgb_feedback(&self) -> bool {
         self.color_feedback || self.motion_feedback
@@ -283,6 +235,25 @@ impl SampleConfig {
         (self.cfg_scale - 1.0).abs() > 1e-6
     }
 }
+
+impl_with_setters!(SampleConfig {
+    /// Set the CFG scale (`1.0` disables CFG).
+    with_cfg_scale(cfg_scale: f32) => cfg_scale,
+    /// Set the inference context noise conditioning level `tau`.
+    with_context_noise_level(tau: f32) => context_noise_level,
+    /// Set the flow-time discretization [`TimeSchedule`].
+    with_schedule(schedule: TimeSchedule) => schedule,
+    /// Set the CFG variance-rescaling strength `phi` in `[0.0, 1.0]` (`0.0` disables rescaling).
+    with_cfg_rescale(cfg_rescale: f32) => cfg_rescale,
+    /// Enable or disable deterministic zero-noise initialization (`z0 = 0` at `t = 0`).
+    with_deterministic_init(deterministic_init: bool) => deterministic_init,
+    /// Average opposite trajectories to make one point forecast per step.
+    with_antithetic_mean(enabled: bool) => antithetic_mean,
+    /// Enable or disable bounded local RGB color feedback after the last solver stage.
+    with_color_feedback(enabled: bool) => color_feedback,
+    /// Enable the local motion correction for clamped RGB pixel models.
+    with_motion_feedback(enabled: bool) => motion_feedback,
+});
 
 /// Device-resident result for one environment step. With antithetic averaging,
 /// the raw endpoint, heads and next memory are means over both trajectories.
@@ -616,12 +587,12 @@ fn guide_velocity(
         let cond_f32 = match_dtype(&cond.velocity, DType::F32)?;
         let uncond_f32 = match_dtype(&uncond, DType::F32)?;
         let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
-        let anchor_cond = cond_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
-        let anchor_cfg = guided_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
-        let std_cond =
-            cond_f32.sub(&anchor_cond)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
-        let std_cfg =
-            guided_f32.sub(&anchor_cfg)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
+        let anchored_std = |t: &Tensor| -> Result<Tensor> {
+            let anchor = t.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
+            Ok(t.sub(&anchor)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?)
+        };
+        let std_cond = anchored_std(&cond_f32)?;
+        let std_cfg = anchored_std(&guided_f32)?;
         let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
         let one = Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, x.device())?;
         let factor = std_cfg.gt(&eps)?.where_cond(&std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?, &one)?;

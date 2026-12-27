@@ -22,6 +22,22 @@ fn base_pixel_cfg(context_len: usize, action: WorldActionConfig) -> WorldTrainCo
 }
 
 #[test]
+fn accumulation_and_bptt_errors_precede_invalid_ema_settings() {
+    let mut config =
+        WorldTrainConfig { grad_accum_steps: 0, bptt_steps: 0, use_ema: true, ..WorldTrainConfig::default() };
+    config.ema_power.t_0 = -1.0;
+    for field in ["grad_accum_steps", "bptt_steps"] {
+        assert!(matches!(
+            config.validate(),
+            Err(folo_world::WorldError::Invalid(msg)) if msg == format!("{field} must be >= 1")
+        ));
+        config.grad_accum_steps = 1;
+    }
+    config.bptt_steps = 1;
+    assert!(matches!(config.validate(), Err(folo_world::WorldError::Nn(_))));
+}
+
+#[test]
 fn config_validation_warmup_gate_and_legacy_checkpoint_compat() {
     let def = WorldTrainConfig::default();
     assert!((def.self_forcing_ramp_epochs, def.self_forcing_steps) == (0, 1) && def.validate().is_ok());

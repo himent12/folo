@@ -367,6 +367,18 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     };
     assert!(ValueBootstrappedScorer::new(&cv_h, 1, 0.99).unwrap().score_step(&bad).is_err());
 
+    // A unit terminal value nearly cancels this immediate reward. The public f32
+    // scorer applies continuation before value_weight, unlike the f64 scorer.
+    let unit = make_peaked_bias_value_head(3, 2, 3, std::f32::consts::LN_2);
+    let ctx = BranchScoreContext {
+        model_rewards: &[-0.692_999_96; 2],
+        model_done_probs: &[5.441_600_6e-8; 2],
+        ..bad
+    };
+    let mut scorer = ValueBootstrappedScorer::new(&unit, 1, 0.99).unwrap().with_value_weight(0.7).unwrap();
+    let (rewards, _) = scorer.score_step(&ctx).unwrap();
+    assert_eq!(rewards[0].to_bits(), 0xb0fb_4771);
+
     let cfg_n = PlannerConfig::exhaustive(1).with_discount(1.0).with_survival_weighting(true);
     let mut pn = mk_p(precision_world(1, 0.0, vec![[0.0, 0.0]], false), cfg_n.clone());
     for (w_in, s_in, w_out, s_out) in [(2.0, false, 10.0, true), (10.0, true, 2.0, false)] {
@@ -403,6 +415,26 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
     let mut tiny_sc = ValueBootstrappedScorer::new(&cv_h, 1, 9e-7).unwrap();
     pn.set_config(PlannerConfig::exhaustive(1).with_discount(1e-8)).unwrap();
     assert!(pn.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut tiny_sc).is_err());
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn rgb_size_overflow_is_reported_before_reserving_latents() {
+    let mut ds = build_synthetic_value_dataset();
+    ds.episodes.truncate(1);
+    ds.episodes[0].frames.truncate(2);
+    let vae = tiny_vae_eval(4, 4, 1.0, 77);
+    // The latent element count fits usize, but width * height * 3 does not.
+    let size = [3 << 30; 2];
+    let cfg = ValueHeadTrainConfig::new(tiny_value_cfg(4, vec![8], 16, 11, 5.0), size).with_context_len(1);
+    let cache = LatentEpisodeCache::build(&ds, &vae, size, 1).expect_err("RGB overflow");
+    let value = ValueHeadTrainer::new(cfg, &ds, Some(&vae)).err().expect("RGB overflow");
+    for (err, op) in [(cache, "LatentEpisodeCache"), (value, "ValueHeadTrainer")] {
+        assert!(
+            matches!(err, folo_world::WorldError::Invalid(ref msg) if msg == &format!("{op}: RGB frame size overflow")),
+            "{err}"
+        );
+    }
 }
 
 #[test]

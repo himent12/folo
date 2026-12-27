@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_nn::{Conv2d, Conv2dConfig, Linear, Module, RoPE2d};
+use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module, RoPE2d, checkpoint_module};
 
 use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec};
 use crate::config::{MemoryKind, WorldModelConfig};
@@ -239,6 +239,26 @@ impl Module for BottleneckMemory {
     }
 }
 
+/// Validate/zero-init recurrent memory and run `req.memory_step(cell, feat, &h_in)`.
+pub(crate) fn step_bottleneck_memory(
+    cell: &BottleneckMemory,
+    req: &VelocityRequest<'_>,
+    feat: &Tensor,
+    memory: Option<&Tensor>,
+    batch: usize,
+    [h_b, w_b]: [usize; 2],
+    caller: &str,
+) -> Result<(Tensor, Tensor)> {
+    let h_in = prepare_spatial_memory_input(
+        memory,
+        cell.state_shape(batch, h_b, w_b),
+        cell.init_dtype(feat.dtype()),
+        feat.device(),
+        caller,
+    )?;
+    req.memory_step(cell, feat, &h_in)
+}
+
 /// Validate or zero-initialize incoming recurrent spatial memory for a stateful backbone.
 pub(crate) fn prepare_spatial_memory_input(
     memory: Option<&Tensor>,
@@ -317,6 +337,42 @@ impl<B: Module> Module for BlockRopePair<B> {
         f("block", self.block.as_ref());
         f("rope", self.rope.as_ref());
     }
+}
+
+/// Execute `fwd` under [`checkpoint_module`] tracking both `block` and `rope` storage versions.
+pub(crate) fn checkpoint_block_rope<B: Module + Send + Sync + 'static>(
+    block: &Arc<B>,
+    rope: &Arc<RoPE2d>,
+    inputs: &[&Tensor],
+    fwd: impl Fn(&B, &RoPE2d, &[Tensor]) -> Result<Tensor> + Send + Sync + 'static,
+) -> Result<Tensor> {
+    let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
+    let (b, r) = (Arc::clone(block), Arc::clone(rope));
+    Ok(checkpoint_module(&pair, inputs, move |xs| fwd(b.as_ref(), r.as_ref(), xs).map_err(world_to_nn_err))?)
+}
+
+/// Shared residual memory readout fusion: `feat + fuse_out(out_norm(h_norm_in))`.
+pub(crate) fn residual_fuse_out(
+    out_norm: &GroupNorm,
+    fuse_out: &Conv2d,
+    h_norm_in: &Tensor,
+    feat: &Tensor,
+) -> Result<Tensor> {
+    let h_norm = out_norm.forward(h_norm_in)?;
+    let feat_c = match_dtype(feat, h_norm.dtype())?;
+    let fuse_p = fuse_out.config().params();
+    Ok(h_norm.conv2d_add(&fuse_out.weight, fuse_out.bias.as_ref(), &feat_c, &fuse_p)?)
+}
+
+/// Shared auxiliary head projection: `h = gelu(fc1(joined)) -> (reward_out(h), done_out(h))`.
+pub(crate) fn project_reward_done(
+    fc1: &Linear,
+    reward_out: &Linear,
+    done_out: &Linear,
+    joined: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let h = fc1.forward(joined)?.gelu()?;
+    Ok((reward_out.forward(&h)?, done_out.forward(&h)?))
 }
 
 /// Construct a zero-initialised [`Linear`] (`in_dim -> out_dim`) with bias and `requires_grad`.

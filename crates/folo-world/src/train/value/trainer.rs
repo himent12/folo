@@ -4,18 +4,19 @@ use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{DoneFlag, WorldDataset};
 use folo_nn::amp::GradScaler;
-use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
+use folo_nn::optim::{AdamW, GradAccumulator, Optimizer};
 use folo_nn::{DecayKind, LrSchedule, Module};
 
 use super::encode::encode_dataset_episodes;
 use super::{
     ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainReport, compute_lambda_returns,
+    extract_value_transitions,
 };
 use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec, tensor_to_cpu_f32, to_device_if_needed};
 use crate::error::{Result, WorldError, check_divisible_hw};
 use crate::model::WorldValueHead;
 use crate::train::latent::LatentEpisodeCache;
-use crate::train::{backward_and_step, shuffle_slice};
+use crate::train::{backward_and_step, init_adamw, prepare_train_model, shuffle_slice};
 
 fn check_in_channels(cfg: &ValueHeadTrainConfig, frame_ch: usize, label: &str) -> Result<()> {
     let expected = frame_ch.checked_mul(cfg.context_len).ok_or_else(|| {
@@ -76,17 +77,14 @@ impl ValueHeadTrainer {
 
         let mut episodes = Vec::with_capacity(cache.len());
         for i in 0..cache.len() {
-            let Some(ep) = cache.episode(i) else {
-                continue;
-            };
-            let t_len = ep.num_frames.saturating_sub(1);
-            let rewards = ep.transitions.rewards.clone().ok_or_else(|| {
-                WorldError::Invalid(format!(
-                    "ValueHeadTrainer: cached episode `{}` is missing rewards",
-                    ep.id
-                ))
-            })?;
-            let dones = ep.transitions.dones.clone().unwrap_or_else(|| vec![DoneFlag::Running; t_len]);
+            let Some(ep) = cache.episode(i) else { continue };
+            let (rewards, dones) = extract_value_transitions(
+                &ep.id,
+                ep.num_frames,
+                ep.transitions.rewards.clone(),
+                ep.transitions.dones.clone(),
+                "cached episode",
+            )?;
             episodes.push(ValueEpisode {
                 num_frames: ep.num_frames,
                 frame_shape: [c_z, hz, wz],
@@ -121,10 +119,7 @@ impl ValueHeadTrainer {
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4C01]));
         let mut model = WorldValueHead::new(cfg.model.clone(), &mut init_rng)?;
-        if !cfg.device.is_cpu() {
-            model.to_device(cfg.device)?;
-        }
-        model.train();
+        prepare_train_model(&mut model, cfg.device)?;
 
         let target_model = model.clone_weights()?;
         target_model.eval();
@@ -133,12 +128,7 @@ impl ValueHeadTrainer {
         }
 
         let steps_per_epoch = total_transitions.div_ceil(cfg.batch_size).max(1) as u64;
-        let groups = StandardGroups::from_module(&model).into_groups(
-            f64::from(cfg.lr),
-            0.9,
-            f64::from(cfg.weight_decay),
-        );
-        let optimizer = AdamW::new(groups)?;
+        let optimizer = init_adamw(&model, f64::from(cfg.lr), f64::from(cfg.weight_decay))?;
         let (decay_kind, lrf) = match cfg.lr_schedule {
             ValueHeadLrSchedule::Cosine => (DecayKind::Cosine, f64::from(cfg.lrf)),
             ValueHeadLrSchedule::Constant => (DecayKind::Linear, 1.0),

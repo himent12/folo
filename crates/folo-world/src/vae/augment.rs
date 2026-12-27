@@ -177,24 +177,18 @@ pub fn augment_vae_pair(x: &Tensor, cfg: &VaeAugmentConfig, rng: &mut Rng) -> Re
 
         // 1. Per-sample horizontal flip along width (dim 3).
         if cfg.flip_lr_prob > 0.0 {
-            let mut flip_mask = Vec::with_capacity(b);
-            let mut flip_count = 0usize;
-            for _ in 0..b {
-                let do_flip = rng.next_f32() < cfg.flip_lr_prob;
-                if do_flip {
-                    flip_count += 1;
-                }
-                flip_mask.push(if do_flip { 1.0f32 } else { 0.0f32 });
-            }
+            let flip_mask: Vec<f32> =
+                (0..b).map(|_| if rng.next_f32() < cfg.flip_lr_prob { 1.0 } else { 0.0 }).collect();
+            let flip_count = flip_mask.iter().filter(|&&v| v > 0.0).count();
             if flip_count > 0 && w > 1 {
-                let rev_cols: Vec<u32> = (0..w as u32).rev().collect();
-                let rev_idx = to_device_if_needed(Tensor::from_vec(rev_cols, [w])?, device)?;
+                let rev_idx =
+                    to_device_if_needed(Tensor::from_vec((0..w as u32).rev().collect(), [w])?, device)?;
                 let flipped = cur.index_select(3, &rev_idx)?;
                 cur = if flip_count == b {
                     flipped
                 } else {
-                    let mask_t = to_device_if_needed(Tensor::from_vec(flip_mask, [b, 1, 1, 1])?, device)?;
-                    mask_t.where_cond(&flipped, &cur)?
+                    to_device_if_needed(Tensor::from_vec(flip_mask, [b, 1, 1, 1])?, device)?
+                        .where_cond(&flipped, &cur)?
                 };
             }
         }
@@ -203,24 +197,14 @@ pub fn augment_vae_pair(x: &Tensor, cfg: &VaeAugmentConfig, rng: &mut Rng) -> Re
         let photometric_active =
             cfg.contrast_jitter > 0.0 || cfg.brightness_jitter > 0.0 || cfg.color_temp_jitter > 0.0;
         let target_f32 = if photometric_active {
-            let mut scales = Vec::with_capacity(b * 3);
-            let mut biases = Vec::with_capacity(b * 3);
+            let (mut scales, mut biases) = (Vec::with_capacity(b * 3), Vec::with_capacity(b * 3));
+            let mut draw = |bound: f32| if bound > 0.0 { rng.uniform(-bound, bound) } else { 0.0 };
             for _ in 0..b {
-                let c_gain = if cfg.contrast_jitter > 0.0 {
-                    1.0 + rng.uniform(-cfg.contrast_jitter, cfg.contrast_jitter)
-                } else {
-                    1.0
-                };
-                let b_shift = if cfg.brightness_jitter > 0.0 {
-                    rng.uniform(-cfg.brightness_jitter, cfg.brightness_jitter)
-                } else {
-                    0.0
-                };
-                let dt = if cfg.color_temp_jitter > 0.0 {
-                    rng.uniform(-cfg.color_temp_jitter, cfg.color_temp_jitter)
-                } else {
-                    0.0
-                };
+                let (c_gain, b_shift, dt) = (
+                    1.0 + draw(cfg.contrast_jitter),
+                    draw(cfg.brightness_jitter),
+                    draw(cfg.color_temp_jitter),
+                );
                 push_affine_rgb_01(c_gain, b_shift, dt, &mut scales, &mut biases);
             }
             apply_affine_rgb_01(&cur, scales, biases, b, device)?
@@ -305,13 +289,18 @@ pub async fn evaluate_vae_domain_shift_async(
     finish_domain_shift_metrics(&vals)
 }
 
-fn build_domain_shift_stats_tensor(vae: &WorldVae, clean_frames: &Tensor) -> Result<Tensor> {
-    let (_b, h, w) = validate_rgb_batch(clean_frames, "evaluate_vae_domain_shift")?;
-    let ds = vae.spatial_downsample();
+/// Require positive spatial dimensions divisible by the VAE downsampling factor.
+pub(super) fn check_vae_spatial_divisible(h: usize, w: usize, ds: usize, op: &str) -> Result<()> {
     invalid_if!(
         h < ds || w < ds || !h.is_multiple_of(ds) || !w.is_multiple_of(ds),
-        "evaluate_vae_domain_shift: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
+        "{op}: spatial size {h}x{w} must be >= {ds} and divisible by {ds}"
     );
+    Ok(())
+}
+
+fn build_domain_shift_stats_tensor(vae: &WorldVae, clean_frames: &Tensor) -> Result<Tensor> {
+    let (_b, h, w) = validate_rgb_batch(clean_frames, "evaluate_vae_domain_shift")?;
+    check_vae_spatial_divisible(h, w, vae.spatial_downsample(), "evaluate_vae_domain_shift")?;
 
     let device = vae.device();
     invalid_if!(

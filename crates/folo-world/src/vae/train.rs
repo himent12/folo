@@ -5,14 +5,14 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{ResizeMode, WorldDataset, WorldRamCache};
 use folo_nn::amp::GradScaler;
-use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
+use folo_nn::optim::{AdamW, GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +25,10 @@ use crate::codec::{
     SpatialCodec, tensor_to_cpu_f32, to_device_if_needed, unpack_rgb24_to_chw_01, with_dataset_rgb24,
 };
 use crate::error::Result;
-use crate::train::{backward_and_step, build_wsd_schedule, is_better_fitness, shuffle_slice};
+use crate::train::{
+    backward_and_step, build_wsd_schedule, init_adamw, is_better_fitness, is_stop_requested,
+    prepare_train_model, should_run_eval, shuffle_slice,
+};
 
 /// Lower clamp on calibrated `latent_scale = 1.0 / std(mu)`.
 const LATENT_SCALE_MIN: f64 = 0.05;
@@ -34,6 +37,55 @@ const LATENT_SCALE_MAX: f64 = 20.0;
 /// Minimum global `std(mu)` required to calibrate `latent_scale` (guards against degenerate constant
 /// encoders where `1.0 / std(mu)` would be undefined).
 const LATENT_SCALE_MIN_STD: f64 = 1e-12;
+
+#[derive(Default)]
+struct LatentStats {
+    n: f64,
+    mean: f64,
+    m2: f64,
+}
+
+impl LatentStats {
+    fn add(&mut self, vals: &[f32]) -> bool {
+        if vals.is_empty() {
+            return true;
+        }
+        let mut sum = 0.0;
+        for &v in vals {
+            if !v.is_finite() {
+                return false;
+            }
+            sum += f64::from(v);
+        }
+        let nb = vals.len() as f64;
+        let mean = sum / nb;
+        let batch_m2: f64 = vals.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum();
+        let total = self.n + nb;
+        let delta = mean - self.mean;
+        self.mean += delta * (nb / total);
+        // Merge the batch and its correction before adding to the running M2.
+        // The calibrated scale's exact f32 bits are part of the latent cache key.
+        self.m2 += batch_m2 + delta * delta * (self.n * nb / total);
+        self.n = total;
+        true
+    }
+
+    fn estimate(&self) -> ScaleEstimate {
+        let std = if self.n > 0.0 { (self.m2 / self.n).sqrt() } else { 0.0 };
+        if !std.is_finite() || std <= LATENT_SCALE_MIN_STD {
+            return ScaleEstimate::Unchanged;
+        }
+        ScaleEstimate::Calibrated((1.0 / std).clamp(LATENT_SCALE_MIN, LATENT_SCALE_MAX) as f32)
+    }
+}
+
+#[test]
+fn calibration_merges_batch_moments_before_rounding_the_scale() {
+    let mut stats = LatentStats::default();
+    assert!(stats.add(&[-0.75, 0.4375]));
+    assert!(stats.add(&[1.986_653_1, 9.934_521e-8]));
+    assert_eq!(stats.estimate(), ScaleEstimate::Calibrated(1.0));
+}
 
 /// Per-epoch progress summary emitted by [`WorldVaeTrainer`] when an event callback is registered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,10 +183,7 @@ impl WorldVaeTrainer {
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4501]));
         let mut model = WorldVae::new(cfg.vae.clone(), &mut init_rng)?;
-        if !cfg.device.is_cpu() {
-            model.to_device(cfg.device)?;
-        }
-        model.train();
+        prepare_train_model(&mut model, cfg.device)?;
 
         let ema = if cfg.use_ema {
             let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
@@ -143,8 +192,7 @@ impl WorldVaeTrainer {
             None
         };
 
-        let groups = StandardGroups::from_module(&model).into_groups(cfg.lr0, 0.9, cfg.weight_decay);
-        let optimizer = AdamW::new(groups)?;
+        let optimizer = init_adamw(&model, cfg.lr0, cfg.weight_decay)?;
         let schedule = build_wsd_schedule(
             cfg.epochs,
             steps_per_epoch,
@@ -278,11 +326,9 @@ impl WorldVaeTrainer {
         let mut order: Vec<usize> = (0..self.train_frames.len()).collect();
         shuffle_slice(&mut order, &mut Rng::seed(folo_data::mix_seed(&[self.cfg.seed, 0x5641_4504])));
 
+        let mut stats = LatentStats::default();
         let _g = no_grad();
         with_autocast(false, || -> Result<ScaleEstimate> {
-            let mut n = 0.0f64;
-            let mut mean = 0.0f64;
-            let mut m2 = 0.0f64;
             for (idx, chunk_idx) in order.chunks(self.cfg.batch_size).enumerate() {
                 if self.cfg.calibrate_max_batches > 0 && idx >= self.cfg.calibrate_max_batches {
                     break;
@@ -298,46 +344,12 @@ impl WorldVaeTrainer {
                     self.cfg.image_size,
                     self.cfg.device,
                 )?;
-                let (mu, _logvar) = model.encode_dist(&frames)?;
-                let vals = tensor_to_cpu_f32(&mu)?;
-                if vals.is_empty() {
-                    continue;
-                }
-                let nb = vals.len() as f64;
-                let mut batch_sum = 0.0f64;
-                for &v in &vals {
-                    if !v.is_finite() {
-                        return Ok(ScaleEstimate::Unchanged);
-                    }
-                    batch_sum += v as f64;
-                }
-                let batch_mean = batch_sum / nb;
-                let mut batch_m2 = 0.0f64;
-                for &v in &vals {
-                    let d = (v as f64) - batch_mean;
-                    batch_m2 += d * d;
-                }
-                if n == 0.0 {
-                    n = nb;
-                    mean = batch_mean;
-                    m2 = batch_m2;
-                } else {
-                    let total_n = n + nb;
-                    let delta = batch_mean - mean;
-                    mean += delta * (nb / total_n);
-                    m2 += batch_m2 + delta * delta * (n * nb / total_n);
-                    n = total_n;
+                let vals = tensor_to_cpu_f32(&model.encode_dist(&frames)?.0)?;
+                if !stats.add(&vals) {
+                    return Ok(ScaleEstimate::Unchanged);
                 }
             }
-            if n == 0.0 {
-                return Ok(ScaleEstimate::Unchanged);
-            }
-            let std = (m2 / n).sqrt();
-            if !std.is_finite() || std <= LATENT_SCALE_MIN_STD {
-                return Ok(ScaleEstimate::Unchanged);
-            }
-            let scale = (1.0 / std).clamp(LATENT_SCALE_MIN, LATENT_SCALE_MAX) as f32;
-            Ok(ScaleEstimate::Calibrated(scale))
+            Ok(stats.estimate())
         })
     }
 
@@ -454,9 +466,8 @@ impl WorldVaeTrainer {
             }
             epochs_done = epoch + 1;
 
-            let should_eval = self.val_ds.is_some()
-                && self.cfg.eval_every > 0
-                && (epochs_done.is_multiple_of(self.cfg.eval_every) || epochs_done == self.cfg.epochs);
+            let should_eval =
+                should_run_eval(self.val_ds.is_some(), self.cfg.eval_every, epochs_done, self.cfg.epochs);
             let val_psnr = if should_eval {
                 let vds = self.val_ds.as_ref().expect("checked").clone();
                 let p = self.evaluate(&vds)?;
@@ -647,7 +658,7 @@ impl WorldVaeTrainer {
     }
 
     fn is_stopped(&self) -> bool {
-        self.stop.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+        is_stop_requested(&self.stop)
     }
 }
 

@@ -289,7 +289,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
             let total = f64::from(r) + gamma * cont * weight * f64::from(vals[b]);
             rewards[b] = checked_f64_to_f32(
                 total,
-                &format!("ValueBootstrappedScorer branch {b} bootstrapped reward"),
+                format_args!("ValueBootstrappedScorer branch {b} bootstrapped reward"),
             )?;
         }
 

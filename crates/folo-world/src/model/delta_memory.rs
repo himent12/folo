@@ -12,7 +12,7 @@ use folo_core::{DType, Tensor, with_autocast};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 
 use super::memory::{check_memory_channels, check_memory_features, safe_gn_groups};
-use super::{match_dtype, zero_conv2d};
+use super::{match_dtype, residual_fuse_out, zero_conv2d};
 use crate::error::{Result, WorldError};
 
 /// Fast-head chrono timescale for retention decay `alpha = 1 - 1 / tau`.
@@ -320,11 +320,7 @@ impl DeltaMemoryCell {
         })?;
 
         let o_comp = match_dtype(&o_f32, comp_dt)?;
-        let o_norm = self.out_norm.forward(&o_comp)?;
-        let feat_c = match_dtype(feat, o_norm.dtype())?;
-        let fuse_p = self.fuse_out.config().params();
-        let feat_out =
-            o_norm.conv2d_add(&self.fuse_out.weight, self.fuse_out.bias.as_ref(), &feat_c, &fuse_p)?;
+        let feat_out = residual_fuse_out(&self.out_norm, &self.fuse_out, &o_comp, feat)?;
         Ok((feat_out, s_next_4d))
     }
 }

@@ -9,7 +9,7 @@
 use std::cell::Cell;
 
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
-use folo_nn::{DiffMultiHeadAttention, Forward, GroupNorm, MultiHeadAttention, RoPE2d};
+use folo_nn::{DiffMultiHeadAttention, Forward, GroupNorm, Linear, MultiHeadAttention, RmsNorm, RoPE2d};
 
 use super::match_dtype;
 use crate::error::{Result, WorldError};
@@ -229,6 +229,104 @@ pub(crate) fn mha_rope2d_tokens(
     Ok(attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None, None)?)
 }
 
+fn apply_qk_rope2d(
+    raw: &Tensor,
+    norm: &RmsNorm,
+    rope2d: &RoPE2d,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<Option<Tensor>> {
+    match folo_gpu::qk_rmsnorm_rope2d(
+        raw,
+        norm.weight.as_ref(),
+        &rope2d.cos_h,
+        &rope2d.sin_h,
+        &rope2d.cos_w,
+        &rope2d.sin_w,
+        grid_h,
+        grid_w,
+        norm.epsilon() as f32,
+    ) {
+        Ok(t) => Ok(Some(t)),
+        Err(folo_core::Error::NotSupported { .. }) => Ok(None),
+        Err(e) => Err(WorldError::Core(e)),
+    }
+}
+
+struct GpuQkvRope {
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    b: usize,
+    n: usize,
+    d: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_gpu_qk_rope2d_qkv(
+    x: &Tensor,
+    qkv: &Linear,
+    q_norm: Option<&RmsNorm>,
+    k_norm: Option<&RmsNorm>,
+    cfg_dim: usize,
+    qk_heads: usize,
+    qk_hd: usize,
+    v_heads: usize,
+    v_hd: usize,
+    skip_if_packed_qkv: bool,
+    rope2d: &RoPE2d,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<Option<GpuQkvRope>> {
+    let dev = x.device();
+    let Some(ctx) = folo_gpu::context_for(dev) else {
+        return Ok(None);
+    };
+    let max_bufs = ctx.caps().max_storage_buffers;
+    if max_bufs < 7 || (skip_if_packed_qkv && max_bufs >= 10 && !force_mha_qk_rope()) {
+        return Ok(None);
+    }
+    let (Some(qn), Some(kn)) = (q_norm, k_norm) else {
+        return Ok(None);
+    };
+    let Ok((b, n, d)) = x.dims3() else {
+        return Ok(None);
+    };
+    if d != cfg_dim || b == 0 || n == 0 || grid_h.checked_mul(grid_w) != Some(n) {
+        return Ok(None);
+    }
+    if qk_hd < 4 || !qk_hd.is_multiple_of(4) || qk_hd > FLASH_ATTN_MAX_HEAD_DIM {
+        return Ok(None);
+    }
+    if rope2d.head_dim() != qk_hd || grid_h > rope2d.max_h() || grid_w > rope2d.max_w() {
+        return Ok(None);
+    }
+    let has_f16 = ctx.caps().shader_f16;
+    if !gpu_float_ok(x.dtype(), has_f16)
+        || qkv.weight.device() != dev
+        || !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
+        || !opt_weight_gpu_ok(qn.weight.as_ref(), dev, has_f16)
+        || !opt_weight_gpu_ok(kn.weight.as_ref(), dev, has_f16)
+    {
+        return Ok(None);
+    }
+    let proj = qkv.forward(x)?;
+    if !gpu_float_ok(proj.dtype(), has_f16) {
+        return Ok(None);
+    }
+    let qd = qk_heads * qk_hd;
+    let q_raw = proj.narrow(2, 0, qd)?.reshape([b, n, qk_heads, qk_hd])?.transpose(1, 2)?;
+    let k_raw = proj.narrow(2, qd, qd)?.reshape([b, n, qk_heads, qk_hd])?.transpose(1, 2)?;
+    let v = proj.narrow(2, 2 * qd, d)?.reshape([b, n, v_heads, v_hd])?.transpose(1, 2)?;
+    let Some(q) = apply_qk_rope2d(&q_raw, qn, rope2d, grid_h, grid_w)? else {
+        return Ok(None);
+    };
+    let Some(k) = apply_qk_rope2d(&k_raw, kn, rope2d, grid_h, grid_w)? else {
+        return Ok(None);
+    };
+    Ok(Some(GpuQkvRope { q, k, v, b, n, d }))
+}
+
 fn try_gpu_mha_qk_rope2d(
     attn: &MultiHeadAttention,
     x: &Tensor,
@@ -236,81 +334,28 @@ fn try_gpu_mha_qk_rope2d(
     grid_h: usize,
     grid_w: usize,
 ) -> Result<Option<Tensor>> {
-    let dev = x.device();
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        return Ok(None);
-    };
-    let max_bufs = ctx.caps().max_storage_buffers;
-    let force = force_mha_qk_rope();
+    let cfg = attn.config();
+    let h = cfg.num_heads;
+    let hd = cfg.dim / h;
     // Prefer 1-dispatch packed `qkv_qk_norm_rope2d` when `max_storage_buffers >= 10` unless forced;
     // use 7-buffer WebGPU-portable `folo_gpu::qk_rmsnorm_rope2d` on 7..=9 buffer adapters.
-    if max_bufs < 7 || (max_bufs >= 10 && !force) {
-        return Ok(None);
-    }
-    let (Some(qn), Some(kn)) = (&attn.q_norm, &attn.k_norm) else {
-        return Ok(None);
-    };
-    let Ok((b, n, d)) = x.dims3() else {
-        return Ok(None);
-    };
-    let cfg = attn.config();
-    if d != cfg.dim || b == 0 || n == 0 || grid_h.checked_mul(grid_w) != Some(n) {
-        return Ok(None);
-    }
-    let h = cfg.num_heads;
-    let hd = d / h;
-    if hd < 4 || !hd.is_multiple_of(4) || hd > FLASH_ATTN_MAX_HEAD_DIM {
-        return Ok(None);
-    }
-    if rope2d.head_dim() != hd || grid_h > rope2d.max_h() || grid_w > rope2d.max_w() {
-        return Ok(None);
-    }
-    let has_f16 = ctx.caps().shader_f16;
-    if !gpu_float_ok(x.dtype(), has_f16)
-        || attn.qkv.weight.device() != dev
-        || !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
-        || !opt_weight_gpu_ok(qn.weight.as_ref(), dev, has_f16)
-        || !opt_weight_gpu_ok(kn.weight.as_ref(), dev, has_f16)
-    {
-        return Ok(None);
-    }
-    let qkv = attn.qkv.forward(x)?;
-    if !gpu_float_ok(qkv.dtype(), has_f16) {
-        return Ok(None);
-    }
-    let q_raw = qkv.narrow(2, 0, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-    let k_raw = qkv.narrow(2, d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-    let v = qkv.narrow(2, 2 * d, d)?.reshape([b, n, h, hd])?.transpose(1, 2)?;
-
-    let q = match folo_gpu::qk_rmsnorm_rope2d(
-        &q_raw,
-        qn.weight.as_ref(),
-        &rope2d.cos_h,
-        &rope2d.sin_h,
-        &rope2d.cos_w,
-        &rope2d.sin_w,
+    let Some(GpuQkvRope { q, k, v, b, n, d }) = try_gpu_qk_rope2d_qkv(
+        x,
+        &attn.qkv,
+        attn.q_norm.as_ref(),
+        attn.k_norm.as_ref(),
+        cfg.dim,
+        h,
+        hd,
+        h,
+        hd,
+        true,
+        rope2d,
         grid_h,
         grid_w,
-        qn.epsilon() as f32,
-    ) {
-        Ok(t) => t,
-        Err(folo_core::Error::NotSupported { .. }) => return Ok(None),
-        Err(e) => return Err(WorldError::Core(e)),
-    };
-    let k = match folo_gpu::qk_rmsnorm_rope2d(
-        &k_raw,
-        kn.weight.as_ref(),
-        &rope2d.cos_h,
-        &rope2d.sin_h,
-        &rope2d.cos_w,
-        &rope2d.sin_w,
-        grid_h,
-        grid_w,
-        kn.epsilon() as f32,
-    ) {
-        Ok(t) => t,
-        Err(folo_core::Error::NotSupported { .. }) => return Ok(None),
-        Err(e) => return Err(WorldError::Core(e)),
+    )?
+    else {
+        return Ok(None);
     };
     let scale = (hd as f64).powf(-0.5) as f32;
     let out = Tensor::flash_attn_with(&q, &k, &v, scale, cfg.causal, 0, true)?.reshape([b, n, d])?;
@@ -347,80 +392,28 @@ fn try_gpu_diff_attn_qk_rope2d(
     grid_h: usize,
     grid_w: usize,
 ) -> Result<Option<Tensor>> {
-    let dev = x.device();
-    let Some(ctx) = folo_gpu::context_for(dev) else {
-        return Ok(None);
-    };
-    if ctx.caps().max_storage_buffers < 7 {
-        return Ok(None);
-    }
-    let (Some(qn), Some(kn)) = (&attn.q_norm, &attn.k_norm) else {
-        return Ok(None);
-    };
-    let Ok((b, n, d)) = x.dims3() else {
-        return Ok(None);
-    };
     let cfg = attn.config();
-    if d != cfg.dim || b == 0 || n == 0 || grid_h.checked_mul(grid_w) != Some(n) {
+    let (h, dk, vd) = (cfg.num_heads, attn.qk_head_dim(), attn.v_head_dim());
+    if !vd.is_multiple_of(dk) {
         return Ok(None);
     }
-    let h = cfg.num_heads;
-    let dk = attn.qk_head_dim();
-    let vd = attn.v_head_dim();
-    if dk < 4 || !dk.is_multiple_of(4) || dk > FLASH_ATTN_MAX_HEAD_DIM || !vd.is_multiple_of(dk) {
-        return Ok(None);
-    }
-    if rope2d.head_dim() != dk || grid_h > rope2d.max_h() || grid_w > rope2d.max_w() {
-        return Ok(None);
-    }
-    let has_f16 = ctx.caps().shader_f16;
-    if !gpu_float_ok(x.dtype(), has_f16)
-        || attn.qkv.weight.device() != dev
-        || !rope2d_tables_gpu_ok(rope2d, dev, has_f16)
-        || !opt_weight_gpu_ok(qn.weight.as_ref(), dev, has_f16)
-        || !opt_weight_gpu_ok(kn.weight.as_ref(), dev, has_f16)
-    {
-        return Ok(None);
-    }
-
-    let qkv = attn.qkv.forward(x)?;
-    if !gpu_float_ok(qkv.dtype(), has_f16) {
-        return Ok(None);
-    }
-    let qd = 2 * h * dk;
-    let q_raw = qkv.narrow(2, 0, qd)?.reshape([b, n, 2 * h, dk])?.transpose(1, 2)?;
-    let k_raw = qkv.narrow(2, qd, qd)?.reshape([b, n, 2 * h, dk])?.transpose(1, 2)?;
-    let v = qkv.narrow(2, 2 * qd, d)?.reshape([b, n, h, vd])?.transpose(1, 2)?;
-
-    let q = match folo_gpu::qk_rmsnorm_rope2d(
-        &q_raw,
-        qn.weight.as_ref(),
-        &rope2d.cos_h,
-        &rope2d.sin_h,
-        &rope2d.cos_w,
-        &rope2d.sin_w,
+    let Some(GpuQkvRope { q, k, v, b, n, d }) = try_gpu_qk_rope2d_qkv(
+        x,
+        &attn.qkv,
+        attn.q_norm.as_ref(),
+        attn.k_norm.as_ref(),
+        cfg.dim,
+        2 * h,
+        dk,
+        h,
+        vd,
+        false,
+        rope2d,
         grid_h,
         grid_w,
-        qn.epsilon() as f32,
-    ) {
-        Ok(t) => t,
-        Err(folo_core::Error::NotSupported { .. }) => return Ok(None),
-        Err(e) => return Err(WorldError::Core(e)),
-    };
-    let k = match folo_gpu::qk_rmsnorm_rope2d(
-        &k_raw,
-        kn.weight.as_ref(),
-        &rope2d.cos_h,
-        &rope2d.sin_h,
-        &rope2d.cos_w,
-        &rope2d.sin_w,
-        grid_h,
-        grid_w,
-        kn.epsilon() as f32,
-    ) {
-        Ok(t) => t,
-        Err(folo_core::Error::NotSupported { .. }) => return Ok(None),
-        Err(e) => return Err(WorldError::Core(e)),
+    )?
+    else {
+        return Ok(None);
     };
 
     let scale = (dk as f64).powf(-0.5) as f32;

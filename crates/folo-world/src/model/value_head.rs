@@ -6,16 +6,16 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, NormAct, Tensor, with_autocast};
-use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind};
+use folo_nn::io::{FileKind, FileMetadata, FoloFile, TaskKind};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
 use serde::{Deserialize, Serialize};
 
 use super::blocks::max_reduce_safe;
 use super::{match_dtype, symexp, symexp_f32, symlog, zero_linear};
-use crate::codec::{copy_module_weights, move_module_to, to_device_if_needed};
+use crate::codec::{clone_module_structure, copy_module_weights, to_device_if_needed};
 use crate::error::{Result, WorldError, check_finite_pos_f32, check_pos_usize, check_range_usize};
 use crate::io::{
-    build_custom_metadata, check_required_folo_tensor, parse_folo_meta, validate_family_and_spec,
+    check_required_folo_tensor, impl_simple_folo_meta, load_folo_module, parse_folo_meta,
     write_module_to_bytes,
 };
 
@@ -122,24 +122,23 @@ impl SymlogTwoHot {
         }
         let mid = k / 2;
         let max = f64::from(self.max_symlog);
-        let half_span = mid as f64;
-        let mut centers = Vec::with_capacity(k);
-        for i in 0..k {
-            if i == 0 {
-                centers.push(-self.max_symlog);
-            } else if i + 1 == k {
-                centers.push(self.max_symlog);
-            } else if k % 2 == 1 && i == mid {
-                centers.push(0.0);
-            } else if k % 2 == 1 {
-                let offset = (i as isize) - (mid as isize);
-                centers.push(((offset as f64) * max / half_span) as f32);
-            } else {
-                let frac = (i as f64) / ((k - 1) as f64);
-                centers.push((-max + 2.0 * max * frac) as f32);
-            }
-        }
-        centers
+        (0..k)
+            .map(|i| {
+                if i == 0 {
+                    -self.max_symlog
+                } else if i + 1 == k {
+                    self.max_symlog
+                } else if k % 2 == 1 {
+                    if i == mid {
+                        0.0
+                    } else {
+                        (((i as isize - mid as isize) as f64) * max / mid as f64) as f32
+                    }
+                } else {
+                    (-max + 2.0 * max * (i as f64 / (k - 1) as f64)) as f32
+                }
+            })
+            .collect()
     }
 
     /// Encode scalar targets `[B]` or `[B, 1]` into sparse two-hot probability weights `[B, num_bins]`
@@ -335,42 +334,6 @@ impl WorldValueHeadConfig {
         Self { in_channels, ..Self::default() }
     }
 
-    /// Override the conv trunk stage channels (e.g. `vec![32, 64]` or `vec![64, 128, 256]`).
-    pub fn with_channels(mut self, channels: Vec<usize>) -> Self {
-        self.channels = channels;
-        self
-    }
-
-    /// Override the post-pooling MLP hidden dimension.
-    pub fn with_hidden_dim(mut self, hidden_dim: usize) -> Self {
-        self.hidden_dim = hidden_dim;
-        self
-    }
-
-    /// Override the maximum `GroupNorm` groups per conv stage.
-    pub fn with_groups(mut self, groups: usize) -> Self {
-        self.groups = groups;
-        self
-    }
-
-    /// Override the [`SymlogTwoHot`] bin configuration.
-    pub fn with_dist(mut self, dist: SymlogTwoHot) -> Self {
-        self.dist = dist;
-        self
-    }
-
-    /// Override `dist.num_bins`.
-    pub fn with_num_bins(mut self, num_bins: usize) -> Self {
-        self.dist.num_bins = num_bins;
-        self
-    }
-
-    /// Override `dist.max_symlog`.
-    pub fn with_max_symlog(mut self, max_symlog: f32) -> Self {
-        self.dist.max_symlog = max_symlog;
-        self
-    }
-
     /// Short canonical architecture label written to `folo.arch` in `.folo` files.
     pub fn arch_name(&self) -> String {
         format!("folo-world-value-c{}b{}", self.in_channels, self.dist.num_bins)
@@ -405,6 +368,21 @@ impl WorldValueHeadConfig {
         Ok(())
     }
 }
+
+impl_with_setters!(WorldValueHeadConfig {
+    /// Override the conv trunk stage channels (e.g. `vec![32, 64]` or `vec![64, 128, 256]`).
+    with_channels(channels: Vec<usize>) => channels,
+    /// Override the post-pooling MLP hidden dimension.
+    with_hidden_dim(hidden_dim: usize) => hidden_dim,
+    /// Override the maximum `GroupNorm` groups per conv stage.
+    with_groups(groups: usize) => groups,
+    /// Override the [`SymlogTwoHot`] bin configuration.
+    with_dist(dist: SymlogTwoHot) => dist,
+    /// Override `dist.num_bins`.
+    with_num_bins(num_bins: usize) => dist.num_bins,
+    /// Override `dist.max_symlog`.
+    with_max_symlog(max_symlog: f32) => dist.max_symlog,
+});
 
 #[inline]
 fn effective_groups(max_groups: usize, channels: usize) -> usize {
@@ -500,9 +478,11 @@ impl WorldValueHead {
 
     /// Allocate a fresh [`WorldValueHead`] with the exact same architecture, device, and dtype.
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
-        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
-        Ok(copy)
+        clone_module_structure(
+            || Self::new(self.config.clone(), &mut Rng::seed(seed)),
+            self.weight_dtype(),
+            self.device(),
+        )
     }
 
     /// Deep-copy this value head's structure and parameter weights onto the same device and dtype.
@@ -630,41 +610,16 @@ pub struct WorldValueHeadMeta {
     pub value_head: WorldValueHeadConfig,
 }
 
-impl WorldValueHeadMeta {
-    /// Construct validated metadata for `value_head`.
-    pub fn new(value_head: WorldValueHeadConfig) -> Result<Self> {
-        let meta = Self { family: WORLD_VALUE_FAMILY.to_string(), spec: WORLD_VALUE_FORMAT_SPEC, value_head };
-        meta.validate()?;
-        Ok(meta)
-    }
-
-    /// Construct validated metadata directly from a live [`WorldValueHead`].
-    pub fn from_model(model: &WorldValueHead) -> Result<Self> {
-        Self::new(model.config().clone())
-    }
-
-    /// Validate family, spec version, and value-head config.
-    pub fn validate(&self) -> Result<()> {
-        validate_family_and_spec(
-            &self.family,
-            WORLD_VALUE_FAMILY,
-            self.spec,
-            WORLD_VALUE_FORMAT_SPEC,
-            "world value-head",
-        )?;
-        self.value_head.validate()
-    }
-
-    /// Build a validated `folo-nn` [`CustomMetadata`] header.
-    pub fn to_custom_metadata(
-        &self,
-        kind: FileKind,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<CustomMetadata> {
-        self.validate()?;
-        build_custom_metadata(world_value_task_kind(), kind, self.value_head.arch_name(), self, metrics)
-    }
-}
+impl_simple_folo_meta!(
+    WorldValueHeadMeta,
+    WorldValueHead,
+    WorldValueHeadConfig,
+    value_head,
+    WORLD_VALUE_FAMILY,
+    WORLD_VALUE_FORMAT_SPEC,
+    world_value_task_kind,
+    "world value-head"
+);
 
 fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig) -> Result<()> {
     cfg.validate()?;
@@ -697,15 +652,13 @@ fn load_value_head_from_file(
     file: &FoloFile,
     device: Device,
 ) -> Result<(WorldValueHead, WorldValueHeadMeta)> {
-    let meta = parse_value_head_meta(file)?;
-    validate_value_head_header_shapes(file, &meta.value_head)?;
-
-    let mut model = WorldValueHead::new(meta.value_head.clone(), &mut Rng::seed(0))?;
-    file.load_for_inference(&model)?;
+    let (mut model, meta) = load_folo_module(file, parse_value_head_meta, |f, meta| {
+        validate_value_head_header_shapes(f, &meta.value_head)?;
+        WorldValueHead::new(meta.value_head.clone(), &mut Rng::seed(0))
+    })?;
     if !device.is_cpu() {
         model.to_device(device)?;
     }
-    model.eval();
     Ok((model, meta))
 }
 

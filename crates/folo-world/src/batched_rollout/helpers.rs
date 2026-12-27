@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_gpu::ForwardPlans;
@@ -183,6 +184,47 @@ pub(crate) fn validate_step_memory(
     }
 }
 
+/// Generate initial noise for one rollout step from its seed and counter.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_step_z0(
+    batch: usize,
+    c_z: usize,
+    h: usize,
+    w: usize,
+    seed: u64,
+    rng_counter: u64,
+    deterministic_init: bool,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    if deterministic_init {
+        Ok(Tensor::zeros_with([batch, c_z, h, w], dtype, device)?)
+    } else {
+        let mut step_rng = Rng::seed(folo_data::mix_seed(&[seed, rng_counter, 0x574F_524C]));
+        Ok(Tensor::randn_on([batch, c_z, h, w], 0.0, 1.0, dtype, device, &mut step_rng)?)
+    }
+}
+
+/// Gather rows `slots` along dim 0 from `(context, action_history, memory)`, optionally ensuring
+/// tight zero-offset dense storage.
+pub(crate) fn select_state_rows(
+    context: &Tensor,
+    action_history: &Tensor,
+    memory: Option<&Tensor>,
+    slots: &[usize],
+    device: Device,
+    tight: bool,
+) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+    let _ng = no_grad();
+    let ids: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
+    let idx = to_device_if_needed(Tensor::from_vec(ids, [slots.len()])?, device)?;
+    let gather = |t: &Tensor| -> Result<Tensor> {
+        let sel = t.index_select(0, &idx)?;
+        if tight { ensure_tight_dense(&sel) } else { Ok(sel) }
+    };
+    Ok((gather(context)?, gather(action_history)?, memory.map(gather).transpose()?))
+}
+
 /// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
 /// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or `B×` VRAM retention when a
 /// tensor originates from a `narrow()` slice).
@@ -359,7 +401,8 @@ pub(super) fn build_batched_action_history(
     }
 }
 
-pub(super) fn prepare_action_batch_tensor(
+/// Validate and pack the actions for one step on the rollout device.
+pub(crate) fn prepare_action_batch_tensor(
     action_cfg: &WorldActionConfig,
     actions: &[Action],
     batch_size: usize,
@@ -510,105 +553,138 @@ pub(crate) struct PlannedStepOutput {
     pub done_logits: Option<Tensor>,
 }
 
-/// Shared [`ForwardPlans::run_many`] ODE integration, output slot-mask verification, and state
-/// advancement core used by both [`crate::RolloutEngine`] (`batch_size = 1`) and
-/// [`super::BatchedRolloutCore`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_planned_rollout_step<W: WorldModel>(
-    model: &W,
-    plans: &ForwardPlans,
-    slot_masks: &mut HashMap<PlanSlotKey, u8>,
-    externals: &[Tensor],
-    state_context: &Tensor,
-    state_action_history: &Tensor,
-    state_memory: Option<&Tensor>,
-    z0_input: &Tensor,
-    action_tensor: &Tensor,
-    cfg: &SampleConfig,
-    batch_size: usize,
-    h: usize,
-    w: usize,
-    device: Device,
-    dtype: DType,
-    use_history: bool,
-    decode_frames: bool,
-    tile_z0: bool,
-    check_schema_stability: bool,
-    caller: &str,
-) -> Result<PlannedStepOutput> {
-    let codec = model.codec();
-    let c_z = codec.latent_channels();
-    let is_pixel_identity = codec.is_pixel_identity();
-    let model_cfg = model.config();
-    let context_len = model_cfg.context_len;
-    let has_rd = model_cfg.predict_reward_done;
-    let expected_mem_shape = model.memory_shape(batch_size, [h, w]);
-    let has_memory = expected_mem_shape.is_some();
-    invalid_if!(
-        has_memory != state_memory.is_some(),
-        "{caller}: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
-        state_memory.is_some()
-    );
+/// Manage cached ODE plans, model tensors and output slots shared by both rollout engines.
+pub(crate) struct RolloutPlanRunner {
+    plans: ForwardPlans,
+    slot_masks: HashMap<PlanSlotKey, u8>,
+    externals: Vec<Tensor>,
+    pub(crate) device: Device,
+    pub(crate) dtype: DType,
+}
 
-    let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
-    let plan_key = [
-        cfg.solver.plan_tag(),
-        cfg.num_steps as u64,
-        canonical_f32_bits(cfg.cfg_scale) as u64,
-        canonical_f32_bits(cfg.context_noise_level) as u64,
-        u64::from(cfg.clamp_output)
-            | (u64::from(cfg.color_feedback) << 1)
-            | (u64::from(cfg.motion_feedback) << 2),
-        sched_tag,
-        sched_param_bits,
-        canonical_f32_bits(cfg.cfg_rescale) as u64,
-        u64::from(cfg.deterministic_init)
-            | (u64::from(cfg.antithetic_mean) << 1)
-            | (crate::model::fused_ops::plan_key_bits() << 2),
-        context_len as u64,
-        u64::from(has_rd),
-        u64::from(use_history),
-        u64::from(has_memory),
-        u64::from(decode_frames),
-        u64::from(tile_z0),
-    ];
-    let slot_key = (plan_key, batch_size, h, w);
-
-    let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-        for t in externals {
-            f(t);
+impl RolloutPlanRunner {
+    /// Create an empty plan cache with the model tensors available to each replay.
+    pub(crate) fn new<W: WorldModel>(model: &W) -> Self {
+        Self {
+            plans: ForwardPlans::new(),
+            slot_masks: HashMap::new(),
+            externals: model.named_tensors().into_iter().map(|nt| nt.tensor).collect(),
+            device: model.device(),
+            dtype: model.weight_dtype(),
         }
-    };
+    }
 
-    const SLOT_RGB_FRAME: u8 = 1 << 0;
-    const SLOT_NEXT_CTX: u8 = 1 << 1;
-    const SLOT_RAW_LATENT: u8 = 1 << 2;
-    const SLOT_REWARD: u8 = 1 << 3;
-    const SLOT_DONE: u8 = 1 << 4;
-    const SLOT_NEXT_ACT_HIST: u8 = 1 << 5;
-    const SLOT_NEXT_MEMORY: u8 = 1 << 6;
-    let recorded_mask = Cell::new(None::<u8>);
+    /// Enable or disable replay of captured forward plans.
+    pub(crate) fn set_plans_enabled(&self, on: bool) {
+        self.plans.set_enabled(on);
+    }
 
-    // Omit `state_action_history` from plan inputs when `!use_history` (`context_len == 1` or a
-    // single-action `WorldModel`), avoiding GPU buffer-aliasing rejections on repeated discrete
-    // actions and preserving the `[B]` / `[B, A]` action contract for custom models.
-    let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(5);
-    active_inputs.push(state_context);
-    active_inputs.push(z0_input);
-    active_inputs.push(action_tensor);
-    let hist_idx = use_history.then(|| {
-        let idx = active_inputs.len();
-        active_inputs.push(state_action_history);
-        idx
-    });
-    let mem_idx = state_memory.map(|mem| {
-        let idx = active_inputs.len();
-        active_inputs.push(mem);
-        idx
-    });
+    /// Count completed forward plan replays.
+    pub(crate) fn plan_replays(&self) -> u64 {
+        self.plans.replays()
+    }
 
-    let expected_mask = slot_masks.get(&slot_key).copied();
-    let outs = plans.run_many::<WorldError>(&plan_key, &active_inputs, &list_ext, |ins| {
+    /// Return the reason plan capture or replay was refused, if available.
+    pub(crate) fn plan_refusal(&self) -> Option<String> {
+        self.plans.refusal()
+    }
+
+    /// Shared [`ForwardPlans::run_many`] ODE integration, output slot-mask verification, and state
+    /// advancement core used by both [`crate::RolloutEngine`] (`batch_size = 1`) and
+    /// [`super::BatchedRolloutCore`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step<W: WorldModel>(
+        &mut self,
+        model: &W,
+        state_context: &Tensor,
+        state_action_history: &Tensor,
+        state_memory: Option<&Tensor>,
+        z0_input: &Tensor,
+        action_tensor: &Tensor,
+        cfg: &SampleConfig,
+        batch_size: usize,
+        [h, w]: [usize; 2],
+        use_history: bool,
+        decode_frames: bool,
+        tile_z0: bool,
+        check_schema_stability: bool,
+        caller: &str,
+    ) -> Result<PlannedStepOutput> {
+        let (plans, slot_masks, externals, device, dtype) =
+            (&self.plans, &mut self.slot_masks, &self.externals, self.device, self.dtype);
+        let codec = model.codec();
+        let c_z = codec.latent_channels();
+        let is_pixel_identity = codec.is_pixel_identity();
+        let model_cfg = model.config();
+        let context_len = model_cfg.context_len;
+        let has_rd = model_cfg.predict_reward_done;
+        let expected_mem_shape = model.memory_shape(batch_size, [h, w]);
+        let has_memory = expected_mem_shape.is_some();
+        invalid_if!(
+            has_memory != state_memory.is_some(),
+            "{caller}: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
+            state_memory.is_some()
+        );
+
+        let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
+        let plan_key = [
+            cfg.solver.plan_tag(),
+            cfg.num_steps as u64,
+            canonical_f32_bits(cfg.cfg_scale) as u64,
+            canonical_f32_bits(cfg.context_noise_level) as u64,
+            u64::from(cfg.clamp_output)
+                | (u64::from(cfg.color_feedback) << 1)
+                | (u64::from(cfg.motion_feedback) << 2),
+            sched_tag,
+            sched_param_bits,
+            canonical_f32_bits(cfg.cfg_rescale) as u64,
+            u64::from(cfg.deterministic_init)
+                | (u64::from(cfg.antithetic_mean) << 1)
+                | (crate::model::fused_ops::plan_key_bits() << 2),
+            context_len as u64,
+            u64::from(has_rd),
+            u64::from(use_history),
+            u64::from(has_memory),
+            u64::from(decode_frames),
+            u64::from(tile_z0),
+        ];
+        let slot_key = (plan_key, batch_size, h, w);
+
+        let list_ext = |f: &mut dyn FnMut(&Tensor)| {
+            for t in externals {
+                f(t);
+            }
+        };
+
+        const SLOT_RGB_FRAME: u8 = 1 << 0;
+        const SLOT_NEXT_CTX: u8 = 1 << 1;
+        const SLOT_RAW_LATENT: u8 = 1 << 2;
+        const SLOT_REWARD: u8 = 1 << 3;
+        const SLOT_DONE: u8 = 1 << 4;
+        const SLOT_NEXT_ACT_HIST: u8 = 1 << 5;
+        const SLOT_NEXT_MEMORY: u8 = 1 << 6;
+        let recorded_mask = Cell::new(None::<u8>);
+
+        // Omit `state_action_history` from plan inputs when `!use_history` (`context_len == 1` or a
+        // single-action `WorldModel`), avoiding GPU buffer-aliasing rejections on repeated discrete
+        // actions and preserving the `[B]` / `[B, A]` action contract for custom models.
+        let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(5);
+        active_inputs.push(state_context);
+        active_inputs.push(z0_input);
+        active_inputs.push(action_tensor);
+        let hist_idx = use_history.then(|| {
+            let idx = active_inputs.len();
+            active_inputs.push(state_action_history);
+            idx
+        });
+        let mem_idx = state_memory.map(|mem| {
+            let idx = active_inputs.len();
+            active_inputs.push(mem);
+            idx
+        });
+
+        let expected_mask = slot_masks.get(&slot_key).copied();
+        let outs = plans.run_many::<WorldError>(&plan_key, &active_inputs, &list_ext, |ins| {
         let z0_tiled;
         let z0_ref = if tile_z0 {
             z0_tiled = tile_batch(ins[1], batch_size)?;
@@ -693,49 +769,51 @@ pub(crate) fn run_planned_rollout_step<W: WorldModel>(
         Ok(out)
     })?;
 
-    let slot_mask = match recorded_mask.get() {
-        Some(m) => {
-            slot_masks.insert(slot_key, m);
-            m
-        }
-        None => expected_mask.ok_or_else(|| {
-            WorldError::Invalid(format!("{caller}: missing cached output slot mask for replayed plan"))
-        })?,
-    };
-    invalid_if!(
-        outs.len() != slot_mask.count_ones() as usize,
-        "{caller}: output count {} does not match slot mask {slot_mask:#x} ({} slots)",
-        outs.len(),
-        slot_mask.count_ones()
-    );
+        let slot_mask = match recorded_mask.get() {
+            Some(m) => {
+                slot_masks.insert(slot_key, m);
+                m
+            }
+            None => expected_mask.ok_or_else(|| {
+                WorldError::Invalid(format!("{caller}: missing cached output slot mask for replayed plan"))
+            })?,
+        };
+        invalid_if!(
+            outs.len() != slot_mask.count_ones() as usize,
+            "{caller}: output count {} does not match slot mask {slot_mask:#x} ({} slots)",
+            outs.len(),
+            slot_mask.count_ones()
+        );
 
-    let mut iter = outs.into_iter();
-    let frames = ((slot_mask & SLOT_RGB_FRAME) != 0).then(|| iter.next().expect("frames output"));
-    let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
-        iter.next().expect("shifted context output")
-    } else {
-        frames.as_ref().expect("frames output when next_context aliases frames").clone()
-    };
-    let raw_latents = if (slot_mask & SLOT_RAW_LATENT) != 0 {
-        iter.next().expect("raw latents output")
-    } else if decode_frames && is_pixel_identity {
-        frames.as_ref().expect("frames output when raw_latents aliases frames").clone()
-    } else {
-        next_context.clone()
-    };
-    let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
-    let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
-    let next_action_history =
-        ((slot_mask & SLOT_NEXT_ACT_HIST) != 0).then(|| iter.next().expect("shifted action history output"));
-    let next_memory = ((slot_mask & SLOT_NEXT_MEMORY) != 0).then(|| iter.next().expect("next memory output"));
+        let mut iter = outs.into_iter();
+        let frames = ((slot_mask & SLOT_RGB_FRAME) != 0).then(|| iter.next().expect("frames output"));
+        let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
+            iter.next().expect("shifted context output")
+        } else {
+            frames.as_ref().expect("frames output when next_context aliases frames").clone()
+        };
+        let raw_latents = if (slot_mask & SLOT_RAW_LATENT) != 0 {
+            iter.next().expect("raw latents output")
+        } else if decode_frames && is_pixel_identity {
+            frames.as_ref().expect("frames output when raw_latents aliases frames").clone()
+        } else {
+            next_context.clone()
+        };
+        let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
+        let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
+        let next_action_history = ((slot_mask & SLOT_NEXT_ACT_HIST) != 0)
+            .then(|| iter.next().expect("shifted action history output"));
+        let next_memory =
+            ((slot_mask & SLOT_NEXT_MEMORY) != 0).then(|| iter.next().expect("next memory output"));
 
-    Ok(PlannedStepOutput {
-        frames,
-        raw_latents,
-        next_context,
-        next_action_history,
-        next_memory,
-        reward_tensor,
-        done_logits,
-    })
+        Ok(PlannedStepOutput {
+            frames,
+            raw_latents,
+            next_context,
+            next_action_history,
+            next_memory,
+            reward_tensor,
+            done_logits,
+        })
+    }
 }

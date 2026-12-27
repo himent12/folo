@@ -356,7 +356,7 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
             save_dir: Some(dir.join("fp")),
             augment: SequenceAugmentConfig {
                 flip_lr: 0.5,
-                flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm }),
+                flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm.clone() }),
                 ..SequenceAugmentConfig::default()
             },
             ..tiny_train_cfg(32, 2, 9, 1)
@@ -389,6 +389,14 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
         )
         .is_err()
     );
+    let mut flipped = fcfg.clone();
+    flipped.augment.flip_lr = 0.5;
+    flipped.augment.flip_action_map = Some(FlipActionMap::Discrete { perm: flip_perm });
+    let err =
+        WorldTrainer::new_latent_from_cache(flipped, vae_other.clone_weights().unwrap(), cache.clone(), None)
+            .err()
+            .expect("incompatible VAE and missing flipped latents");
+    assert!(err.to_string().contains("fingerprint mismatch"), "{err}");
     assert!(
         WorldTrainer::new_latent_from_cache(fcfg.clone(), vae_other.clone_weights().unwrap(), cache, None)
             .is_err()

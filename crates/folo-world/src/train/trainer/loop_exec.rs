@@ -17,7 +17,7 @@ use crate::model::LatentFlowWorldModel;
 use crate::rollout::RolloutEngine;
 use crate::train::batch::{apply_self_forcing, unpack_batch};
 use crate::train::memory::{BpttOptions, compute_bptt_microbatch};
-use crate::train::{is_better_fitness, unscale_and_step};
+use crate::train::{is_better_fitness, should_run_eval, unscale_and_step};
 
 #[derive(Default)]
 struct LossAccum {
@@ -204,9 +204,8 @@ impl WorldTrainer {
             epochs_done = epoch + 1;
 
             // Optional validation pass (always on raw un-augmented RGB `val_ds`).
-            let should_eval = self.val_ds.is_some()
-                && self.cfg.eval_every > 0
-                && (epochs_done.is_multiple_of(self.cfg.eval_every) || epochs_done == total_epochs);
+            let should_eval =
+                should_run_eval(self.val_ds.is_some(), self.cfg.eval_every, epochs_done, total_epochs);
 
             let (val_psnr, val_ssim, copy_last_delta, acs_acc, acs_div, rollout_metrics) = if should_eval {
                 let r = self.run_validation()?.report;
@@ -406,14 +405,34 @@ impl WorldTrainer {
         if let Some(ref vae) = self.vae {
             let eval_vae = vae.clone_weights()?;
             eval_vae.eval();
-            let latent_model = LatentFlowWorldModel::new(eval_model, eval_vae)?;
-            let mut engine = RolloutEngine::new(latent_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
-            WorldEvaluator::evaluate_dataset(&mut engine, val_ds.as_ref(), &eval_cfg)
+            eval_dataset_with_model(
+                LatentFlowWorldModel::new(eval_model, eval_vae)?,
+                self.cfg.sample,
+                self.cfg.seed ^ 0xE7A1,
+                val_ds.as_ref(),
+                &eval_cfg,
+            )
         } else {
-            let mut engine = RolloutEngine::new(eval_model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
-            WorldEvaluator::evaluate_dataset(&mut engine, val_ds.as_ref(), &eval_cfg)
+            eval_dataset_with_model(
+                eval_model,
+                self.cfg.sample,
+                self.cfg.seed ^ 0xE7A1,
+                val_ds.as_ref(),
+                &eval_cfg,
+            )
         }
     }
+}
+
+fn eval_dataset_with_model<W: crate::model::WorldModel>(
+    model: W,
+    sample: crate::sampler::SampleConfig,
+    seed: u64,
+    val_ds: &dyn folo_data::world::WorldDataset,
+    eval_cfg: &WorldEvalConfig,
+) -> Result<crate::eval::WorldEvalResult> {
+    let mut engine = RolloutEngine::new(model, sample, seed)?;
+    WorldEvaluator::evaluate_dataset(&mut engine, val_ds, eval_cfg)
 }
 
 #[cfg(test)]

@@ -21,16 +21,16 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, is_grad_enabled};
 use folo_nn::{
     Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, LoopedStepModulator, ManifoldHyperConnect,
-    Module, RoPE2d, checkpoint_module,
+    Module, RoPE2d,
 };
 
 use super::blocks::CondEmbed;
 use super::{
-    BlockRopePair, BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, impl_latent_world_model,
-    match_dtype, prepare_spatial_memory_input, validate_latent_vae_pair, validate_xt_and_context,
-    world_to_nn_err, zero_linear,
+    BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope,
+    impl_latent_world_model, match_dtype, step_bottleneck_memory, validate_latent_vae_pair,
+    validate_xt_and_context, zero_linear,
 };
-use crate::codec::move_module_to;
+use crate::codec::clone_module_structure;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
@@ -39,6 +39,7 @@ pub use blocks::{DiTAttention, DiTBlock, DiTRewardDoneHead, SwiGluFfn};
 use config::validate_attention_score_budget;
 pub use config::{DEFAULT_DIT_MLP_RATIO, DiTScale, DiTWorldConfig};
 
+#[allow(clippy::too_many_arguments)]
 fn run_dit_block(
     block: &Arc<DiTBlock>,
     rope: &Arc<RoPE2d>,
@@ -46,38 +47,24 @@ fn run_dit_block(
     cond: &Tensor,
     [grid_h, grid_w]: [usize; 2],
     ckpt: bool,
+    streams: bool,
     req: &mut VelocityRequest<'_>,
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
-        let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
-        let b = Arc::clone(block);
-        let r = Arc::clone(rope);
-        Ok(checkpoint_module(&pair, &[x, cond], move |xs| {
-            b.forward(&xs[0], &xs[1], r.as_ref(), grid_h, grid_w).map_err(world_to_nn_err)
-        })?)
+        checkpoint_block_rope(block, rope, &[x, cond], move |b, r, xs| {
+            if streams {
+                b.forward_streams(&xs[0], &xs[1], r, grid_h, grid_w)
+            } else {
+                b.forward(&xs[0], &xs[1], r, grid_h, grid_w)
+            }
+        })
     } else {
-        block.forward_projected(x, req.norm(&block.adaln, cond)?, rope, grid_h, grid_w)
-    }
-}
-
-fn run_dit_block_streams(
-    block: &Arc<DiTBlock>,
-    rope: &Arc<RoPE2d>,
-    streams: &Tensor,
-    cond: &Tensor,
-    [grid_h, grid_w]: [usize; 2],
-    ckpt: bool,
-    req: &mut VelocityRequest<'_>,
-) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
-        let b = Arc::clone(block);
-        let r = Arc::clone(rope);
-        Ok(checkpoint_module(&pair, &[streams, cond], move |xs| {
-            b.forward_streams(&xs[0], &xs[1], r.as_ref(), grid_h, grid_w).map_err(world_to_nn_err)
-        })?)
-    } else {
-        block.forward_streams_projected(streams, req.norm(&block.adaln, cond)?, rope, grid_h, grid_w)
+        let m = req.norm(&block.adaln, cond)?;
+        if streams {
+            block.forward_streams_projected(x, m, rope, grid_h, grid_w)
+        } else {
+            block.forward_projected(x, m, rope, grid_h, grid_w)
+        }
     }
 }
 
@@ -214,9 +201,11 @@ impl DiTWorldModel {
     /// Create a new independent [`DiTWorldModel`] with the same config, device, and dtype as `self`,
     /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
-        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
-        Ok(copy)
+        clone_module_structure(
+            || Self::new(self.config.clone(), &mut Rng::seed(seed)),
+            self.weight_dtype(),
+            self.device(),
+        )
     }
 }
 
@@ -340,93 +329,51 @@ impl DiTWorldModel {
         let cond = req.condition(&self.cond_embed, b)?;
 
         // Patchify `[B, C_z * (1 + L), H, W] -> [B, D, H_p, W_p] -> [B, N, D]`.
-        let mut tokens = req.stem(&self.patch_embed, |grid| {
+        let tokens = req.stem(&self.patch_embed, |grid| {
             Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
         })?;
         let lanes = tokens.dims()[0];
-
         let mid_idx = self.blocks.len().div_ceil(2);
+        let mhc = self.config.mhc_streams >= 2;
+        let s = self.config.mhc_streams;
+        let mut state = if mhc { ManifoldHyperConnect::expand_streams(&tokens, s)? } else { tokens };
         let mut memory_out = None;
-        if self.config.mhc_streams >= 2 {
-            let s = self.config.mhc_streams;
-            let mut streams = ManifoldHyperConnect::expand_streams(&tokens, s)?;
-            for loop_step in 0..self.config.loop_steps {
-                if let Some(lm) = &self.loop_mod {
-                    streams = lm
-                        .modulate_3d(&streams.reshape([lanes * s, n_tokens, d])?, loop_step)?
-                        .reshape([lanes, s, n_tokens, d])?;
-                }
-                for blk in &self.blocks[..mid_idx] {
-                    streams = run_dit_block_streams(
-                        blk,
-                        &self.rope2d,
-                        &streams,
-                        &cond,
-                        [h_p, w_p],
-                        ckpt,
-                        &mut req,
-                    )?;
-                }
-                if loop_step == 0
-                    && let Some(cell) = &self.spatial_memory
-                {
-                    let mean_tok = ManifoldHyperConnect::collapse_streams(&streams)?;
-                    let h_in = prepare_spatial_memory_input(
-                        memory,
-                        cell.state_shape(b, h_p, w_p),
-                        cell.init_dtype(mean_tok.dtype()),
-                        mean_tok.device(),
-                        "DiTWorldModel",
-                    )?;
-                    let feat_grid = mean_tok.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                    let (fused, h_next) = req.memory_step(cell, &feat_grid, &h_in)?;
-                    let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
-                    let delta = match_dtype(&fused_tok, streams.dtype())?
-                        .sub(&match_dtype(&mean_tok, streams.dtype())?)?;
-                    streams = streams.add(&delta.unsqueeze(1)?)?;
-                    memory_out = Some(h_next);
-                }
-                for blk in &self.blocks[mid_idx..] {
-                    streams = run_dit_block_streams(
-                        blk,
-                        &self.rope2d,
-                        &streams,
-                        &cond,
-                        [h_p, w_p],
-                        ckpt,
-                        &mut req,
-                    )?;
-                }
+
+        for loop_step in 0..self.config.loop_steps {
+            if let Some(lm) = &self.loop_mod {
+                state = if mhc {
+                    lm.modulate_3d(&state.reshape([lanes * s, n_tokens, d])?, loop_step)?
+                        .reshape([lanes, s, n_tokens, d])?
+                } else {
+                    lm.modulate_3d(&state, loop_step)?
+                };
             }
-            tokens = ManifoldHyperConnect::collapse_streams(&streams)?;
-        } else {
-            for loop_step in 0..self.config.loop_steps {
-                if let Some(lm) = &self.loop_mod {
-                    tokens = lm.modulate_3d(&tokens, loop_step)?;
-                }
-                for blk in &self.blocks[..mid_idx] {
-                    tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
-                }
-                if loop_step == 0
-                    && let Some(cell) = &self.spatial_memory
-                {
-                    let h_in = prepare_spatial_memory_input(
-                        memory,
-                        cell.state_shape(b, h_p, w_p),
-                        cell.init_dtype(tokens.dtype()),
-                        tokens.device(),
-                        "DiTWorldModel",
-                    )?;
-                    let feat_grid = tokens.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                    let (fused, h_next) = req.memory_step(cell, &feat_grid, &h_in)?;
-                    tokens = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
-                    memory_out = Some(h_next);
-                }
-                for blk in &self.blocks[mid_idx..] {
-                    tokens = run_dit_block(blk, &self.rope2d, &tokens, &cond, [h_p, w_p], ckpt, &mut req)?;
-                }
+            for blk in &self.blocks[..mid_idx] {
+                state = run_dit_block(blk, &self.rope2d, &state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+            }
+            if loop_step == 0
+                && let Some(cell) = &self.spatial_memory
+            {
+                let mem_tok =
+                    if mhc { ManifoldHyperConnect::collapse_streams(&state)? } else { state.clone() };
+                let feat_grid = mem_tok.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                let (fused, h_next) =
+                    step_bottleneck_memory(cell, &req, &feat_grid, memory, b, [h_p, w_p], "DiTWorldModel")?;
+                let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                state = if mhc {
+                    let delta = match_dtype(&fused_tok, state.dtype())?
+                        .sub(&match_dtype(&mem_tok, state.dtype())?)?;
+                    state.add(&delta.unsqueeze(1)?)?
+                } else {
+                    fused_tok
+                };
+                memory_out = Some(h_next);
+            }
+            for blk in &self.blocks[mid_idx..] {
+                state = run_dit_block(blk, &self.rope2d, &state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
             }
         }
+        let tokens = if mhc { ManifoldHyperConnect::collapse_streams(&state)? } else { state };
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
         let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;

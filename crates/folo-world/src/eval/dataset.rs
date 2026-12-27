@@ -1,13 +1,13 @@
 //! Evaluation, transition validation, and terminal-aligned reward/done probes on held-out
 //! [`WorldDataset`] splits.
 
+use folo_data::Image;
 use folo_data::world::{
-    Action, ActionSpace, DoneFlag, EpisodeTransitions, ResizeMode, WorldDataset, l1, resize_frame,
+    Action, ActionSpace, DoneFlag, EpisodeTransitions, ResizeMode, WorldDataset, resize_frame,
 };
-use folo_data::{Image, mix_seed};
 
-use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, contrasting_action};
-use super::batched::{evaluate_dataset_batched, load_dataset_context};
+use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer};
+use super::batched::{DatasetAccum, evaluate_dataset_episodes};
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
@@ -53,7 +53,6 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     cfg.validate()?;
     invalid_if!(ds.is_empty(), "cannot evaluate on an empty WorldDataset");
     let ctx_len = engine.model().config().context_len;
-    let target_size = engine.model().config().image_size;
     let h_steps = cfg.horizon;
     let space = ds.action_space();
     let ds_act = WorldActionConfig::from_action_space(space)?;
@@ -63,219 +62,49 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         engine.model().config().action
     );
 
-    let mut preloaded = Vec::new();
-    if cfg.eval_batch_size > 1 {
-        for ep in 0..ds.len() {
-            if preloaded.len() >= cfg.max_episodes {
-                break;
-            }
-            if let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? {
-                preloaded.push(q);
-            }
+    let mut out = DatasetAccum {
+        acc: HorizonAccum::new(h_steps),
+        reward_acc: RewardDoneAccum::default(),
+        timer: StepTimer::new(),
+        acs_div_sum: 0.0,
+        acs_acc_hits: 0,
+        acs_pairs: 0,
+    };
+    let mut episodes_evaluated = 0;
+    let mut batched = Vec::new();
+    for ep in 0..ds.len() {
+        if episodes_evaluated == cfg.max_episodes {
+            break;
         }
-        if preloaded.len() > 1 {
-            let out = evaluate_dataset_batched(engine.model(), engine.plans_enabled(), ds, &preloaded, cfg)?;
-            return Ok(finish_dataset_eval(
-                &out.acc,
-                &out.reward_acc,
-                &out.timer,
-                out.acs_acc_hits,
-                out.acs_div_sum,
-                out.acs_pairs,
-                preloaded.len(),
-            ));
-        }
-    }
-
-    let mut acc = HorizonAccum::new(h_steps);
-    let mut reward_acc = RewardDoneAccum::default();
-    let mut timer = StepTimer::new();
-    let mut acs_div_sum = 0.0f64;
-    let mut acs_acc_hits = 0u64;
-    let mut acs_pairs = 0u64;
-    let mut episodes_evaluated = 0usize;
-
-    let mut ep_cursor = 0usize;
-    let mut pre_iter = preloaded.into_iter();
-    while episodes_evaluated < cfg.max_episodes {
-        let q = if cfg.eval_batch_size > 1 {
-            match pre_iter.next() {
-                Some(q) => q,
-                None => break,
-            }
+        let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? else { continue };
+        if cfg.eval_batch_size == 1 {
+            // Score the terminal probe before loading the next episode. This keeps
+            // only one transition array live and preserves reward accumulation order.
+            evaluate_dataset_episodes(engine, ds, std::slice::from_ref(&q), cfg, &mut out)?;
         } else {
-            let mut found = None;
-            while ep_cursor < ds.len() {
-                let ep = ep_cursor;
-                ep_cursor += 1;
-                if let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? {
-                    found = Some(q);
-                    break;
-                }
-            }
-            match found {
-                Some(q) => q,
-                None => break,
-            }
-        };
+            batched.push(q);
+        }
         episodes_evaluated += 1;
-        let q = &q;
-        let (ep, expected_trans, trans) = (q.ep, q.expected_trans, &q.trans);
-        let (ctx_frames, ctx_actions) = load_dataset_context(ds, q, space, 0, ctx_len, target_size)?;
-        let ctx_last = ctx_frames.last().expect("non-empty").clone();
-        engine.reset_frames_with_actions(
-            &ctx_frames,
-            &ctx_actions,
-            Some(mix_seed(&[cfg.seed, ep as u64])),
-        )?;
-
-        let branch_state = engine.fork_state();
-        let mut pred_prev = ctx_last.clone();
-        let mut gt_prev = ctx_last.clone();
-        let mut first_gt = None;
-        let mut first_pred = None;
-        let mut first_act = None;
-        let has_rew = ds.has_rewards() && trans.rewards.is_some();
-        let has_done = ds.has_dones() && trans.dones.is_some();
-        let mut gt_already_terminated = prefix_already_terminated(trans, ctx_len, has_done);
-        let mut initial_saw_done = false;
-
-        for step_i in 0..h_steps {
-            let t_idx = ctx_len - 1 + step_i;
-            let a = extract_action(trans, space, t_idx);
-            let gt_frame = fit_frame(ds.get_frame(ep, ctx_len + step_i)?, target_size);
-
-            let t0 = timer.mark();
-            let pred = engine.step_with_config(&a, &cfg.sample)?;
-            let pred_checked = pred.frame_image_checked()?;
-            timer.record(t0);
-
-            if let Some(pred_img) = pred_checked {
-                if step_i == 0 {
-                    first_gt = Some(gt_frame.clone());
-                    first_pred = Some(pred_img.clone());
-                    first_act = Some(a.clone());
-                }
-                acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt_frame)?;
-                pred_prev = pred_img;
-            } else {
-                acc.mark_non_finite(step_i);
-                pred_prev = pred.frame_image()?;
-            }
-            if has_rew || has_done {
-                let pred_r = has_rew.then(|| pred.reward()).transpose()?.flatten();
-                let pred_d = has_done.then(|| pred.done_checked()).transpose()?.flatten();
-                record_dataset_rd(
-                    &mut reward_acc,
-                    trans,
-                    t_idx,
-                    has_rew,
-                    has_done,
-                    pred_r,
-                    pred_d,
-                    &mut gt_already_terminated,
-                    Some(&mut initial_saw_done),
-                );
-            }
-
-            gt_prev = gt_frame;
-        }
-
-        // 1-step counterfactual divergence & accuracy probe against an alternative action.
-        if acs_pairs < cfg.counterfactual_pairs as u64
-            && let (Some(gt1), Some(pred1), Some(act1)) = (first_gt, first_pred, first_act)
-            && let Some(alt) = contrasting_action(space, &act1)
-        {
-            engine.restore_state(branch_state)?;
-            if let Some(pred_alt) = engine.step_with_config(&alt, &cfg.sample)?.frame_image_checked()? {
-                let div = l1(&pred1, &pred_alt)?;
-                acs_div_sum += div;
-                if l1(&pred1, &gt1)? < l1(&pred_alt, &gt1)? {
-                    acs_acc_hits += 1;
-                }
-            }
-            acs_pairs += 1;
-        }
-
-        // Terminal-aligned reward/done probe for episodes whose first natural termination occurs
-        // past the initial `0..ctx_len + horizon` rollout window.
-        let initial_end_t = ctx_len - 1 + h_steps;
-        if let Some((probe_first_t, probe_ctx_start)) = terminal_probe_window(
-            trans,
-            has_done,
-            engine.model().config().predict_reward_done || initial_saw_done,
-            ctx_len,
-            h_steps,
-            initial_end_t,
-            expected_trans,
-        ) {
-            let (probe_ctx_frames, probe_ctx_actions) =
-                load_dataset_context(ds, q, space, probe_ctx_start, ctx_len, target_size)?;
-            engine.reset_frames_with_actions(
-                &probe_ctx_frames,
-                &probe_ctx_actions,
-                Some(mix_seed(&[cfg.seed, 0x7E43_0001, ep as u64])),
-            )?;
-            for step_i in 0..h_steps {
-                let t_idx = probe_first_t + step_i;
-                let a = extract_action(trans, space, t_idx);
-                let pred = engine.step_with_config(&a, &cfg.sample)?;
-                if t_idx >= initial_end_t {
-                    let pred_r = has_rew.then(|| pred.reward()).transpose()?.flatten();
-                    let pred_d = pred.done_checked()?;
-                    let mut dummy_term = false;
-                    record_dataset_rd(
-                        &mut reward_acc,
-                        trans,
-                        t_idx,
-                        has_rew,
-                        true,
-                        pred_r,
-                        pred_d,
-                        &mut dummy_term,
-                        None,
-                    );
-                }
-            }
-        }
     }
-
     invalid_if!(
         episodes_evaluated == 0,
         "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
     );
-
-    Ok(finish_dataset_eval(
-        &acc,
-        &reward_acc,
-        &timer,
-        acs_acc_hits,
-        acs_div_sum,
-        acs_pairs,
-        episodes_evaluated,
-    ))
-}
-
-fn finish_dataset_eval(
-    acc: &HorizonAccum,
-    reward_acc: &RewardDoneAccum,
-    timer: &StepTimer,
-    acs_acc_hits: u64,
-    acs_div_sum: f64,
-    acs_pairs: u64,
-    episodes_evaluated: usize,
-) -> WorldEvalResult {
-    let acs_acc = if acs_pairs > 0 { (acs_acc_hits as f64 / acs_pairs as f64) as f32 } else { 0.0 };
-    let acs_div = if acs_pairs > 0 { (acs_div_sum / acs_pairs as f64) as f32 } else { 0.0 };
-    let (step_ms, fps) = timer.summary();
-    let report = acc.finish_report(acs_acc, acs_div, step_ms, fps, reward_acc);
-    WorldEvalResult {
+    if !batched.is_empty() {
+        evaluate_dataset_episodes(engine, ds, &batched, cfg, &mut out)?;
+    }
+    let acs_acc =
+        if out.acs_pairs > 0 { (out.acs_acc_hits as f64 / out.acs_pairs as f64) as f32 } else { 0.0 };
+    let acs_div = if out.acs_pairs > 0 { (out.acs_div_sum / out.acs_pairs as f64) as f32 } else { 0.0 };
+    let (step_ms, fps) = out.timer.summary();
+    let report = out.acc.finish_report(acs_acc, acs_div, step_ms, fps, &out.reward_acc);
+    Ok(WorldEvalResult {
         report,
         episodes_evaluated,
         mean_centroid_err_px: None,
         entity_presence_recall: None,
-        mean_motion_delta_error: acc.mean_motion_delta_error() as f32,
-    }
+        mean_motion_delta_error: out.acc.mean_motion_delta_error() as f32,
+    })
 }
 
 pub(super) fn prefix_already_terminated(trans: &EpisodeTransitions, ctx_len: usize, has_done: bool) -> bool {

@@ -195,76 +195,10 @@ impl PlannerConfig {
         }
     }
 
-    /// Set the discount factor `gamma` in `(0.0, 1.0]`.
-    pub fn with_discount(mut self, discount: f32) -> Self {
-        self.discount = discount;
-        self
-    }
-
-    /// Set the non-negative terminal penalty subtracted on predicted terminations.
-    pub fn with_terminal_penalty(mut self, penalty: f32) -> Self {
-        self.terminal_penalty = penalty;
-        self
-    }
-
-    /// Enable or disable survival-probability weighting across future steps.
-    pub fn with_survival_weighting(mut self, on: bool) -> Self {
-        self.survival_weighting = on;
-        self
-    }
-
-    /// Enable or disable receding-horizon warm-start shifting between planning calls.
-    pub fn with_warm_start(mut self, on: bool) -> Self {
-        self.warm_start = on;
-        self
-    }
-
-    /// Set the deterministic planner seed.
-    pub fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
-        self
-    }
-
-    /// Set the number of consecutive transitions per planned macro-action (`>= 1`).
-    pub fn with_action_repeat(mut self, action_repeat: usize) -> Self {
-        self.action_repeat = action_repeat;
-        self
-    }
-
-    /// Set the batched noise sharing mode (`Shared` CRN vs `Independent`).
-    pub fn with_noise_mode(mut self, noise_mode: BatchedNoiseMode) -> Self {
-        self.noise_mode = noise_mode;
-        self
-    }
-
     /// Set the continuous exploration standard deviation bounds `(init_std, min_std)`.
     pub fn with_std(mut self, init_std: f32, min_std: f32) -> Self {
         self.init_std = init_std;
         self.min_std = min_std;
-        self
-    }
-
-    /// Set the CEM momentum factor in `[0.0, 1.0)`.
-    pub fn with_momentum(mut self, momentum: f32) -> Self {
-        self.momentum = momentum;
-        self
-    }
-
-    /// Set the number of optimization iterations (CEM / iterative MPPI).
-    pub fn with_iterations(mut self, iterations: usize) -> Self {
-        self.iterations = iterations;
-        self
-    }
-
-    /// Set the continuous candidate branch factor per beam for [`PlannerKind::BeamSearch`].
-    pub fn with_continuous_branch_factor(mut self, factor: usize) -> Self {
-        self.continuous_branch_factor = factor;
-        self
-    }
-
-    /// Set the maximum allowed `A^H` branch count for [`PlannerKind::Exhaustive`].
-    pub fn with_max_branches(mut self, max_branches: usize) -> Self {
-        self.max_branches = max_branches;
         self
     }
 
@@ -347,6 +281,31 @@ impl PlannerConfig {
     }
 }
 
+impl_with_setters!(PlannerConfig {
+    /// Set the discount factor `gamma` in `(0.0, 1.0]`.
+    with_discount(discount: f32) => discount,
+    /// Set the non-negative terminal penalty subtracted on predicted terminations.
+    with_terminal_penalty(penalty: f32) => terminal_penalty,
+    /// Enable or disable survival-probability weighting across future steps.
+    with_survival_weighting(on: bool) => survival_weighting,
+    /// Enable or disable receding-horizon warm-start shifting between planning calls.
+    with_warm_start(on: bool) => warm_start,
+    /// Set the deterministic planner seed.
+    with_seed(seed: u64) => seed,
+    /// Set the number of consecutive transitions per planned macro-action (`>= 1`).
+    with_action_repeat(action_repeat: usize) => action_repeat,
+    /// Set the batched noise sharing mode (`Shared` CRN vs `Independent`).
+    with_noise_mode(noise_mode: BatchedNoiseMode) => noise_mode,
+    /// Set the CEM momentum factor in `[0.0, 1.0)`.
+    with_momentum(momentum: f32) => momentum,
+    /// Set the number of optimization iterations (CEM / iterative MPPI).
+    with_iterations(iterations: usize) => iterations,
+    /// Set the continuous candidate branch factor per beam for [`PlannerKind::BeamSearch`].
+    with_continuous_branch_factor(factor: usize) => continuous_branch_factor,
+    /// Set the maximum allowed `A^H` branch count for [`PlannerKind::Exhaustive`].
+    with_max_branches(max_branches: usize) => max_branches,
+});
+
 /// Output of one MPC planning call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanResult {
@@ -367,22 +326,21 @@ pub struct PlanResult {
 #[derive(Debug, Clone)]
 enum WarmStartState {
     Beam(BeamWarmStart),
-    Cem(DistWarmStart),
-    Mppi(DistWarmStart),
+    Dist(DistWarmStart),
 }
 
 impl WarmStartState {
     fn shift(&mut self, action_space: &ActionSpace) {
         match self {
             Self::Beam(b) => b.shift(action_space),
-            Self::Cem(d) | Self::Mppi(d) => d.shift(action_space),
+            Self::Dist(d) => d.shift(action_space),
         }
     }
 
     fn nominal_sequence(&self) -> Vec<Action> {
         match self {
             Self::Beam(b) => b.nominal.clone(),
-            Self::Cem(d) | Self::Mppi(d) => d.nominal_sequence(),
+            Self::Dist(d) => d.nominal_sequence(),
         }
     }
 }
@@ -434,9 +392,8 @@ impl<W: WorldModel> WorldPlanner<W> {
         action_space: ActionSpace,
         config: PlannerConfig,
     ) -> Result<Self> {
-        config.validate(&action_space)?;
-        validate_action_space_matches_model(&action_space, &model.config().action)?;
         let batch_size = Self::recommended_batch_size(&config, &action_space)?;
+        validate_action_space_matches_model(&action_space, &model.config().action)?;
         let engine = BatchedRolloutEngine::new(model, sample_cfg, batch_size, config.seed)?;
         Self::from_engine(engine, action_space, config)
     }
@@ -661,12 +618,13 @@ impl<W: WorldModel> WorldPlanner<W> {
                 )?;
                 (res, Some(WarmStartState::Beam(new_ws)))
             }
-            PlannerKind::Cem => {
+            PlannerKind::Cem | PlannerKind::Mppi => {
                 let ws = match &shifted_ws {
-                    Some(WarmStartState::Cem(c)) => Some(c),
+                    Some(WarmStartState::Dist(d)) => Some(d),
                     _ => None,
                 };
-                let (res, new_ws) = plan_cem(
+                let plan_fn = if self.config.kind == PlannerKind::Cem { plan_cem } else { plan_mppi };
+                let (res, new_ws) = plan_fn(
                     &mut self.engine,
                     root_state,
                     &self.action_space,
@@ -675,23 +633,7 @@ impl<W: WorldModel> WorldPlanner<W> {
                     ws,
                     scorer,
                 )?;
-                (res, Some(WarmStartState::Cem(new_ws)))
-            }
-            PlannerKind::Mppi => {
-                let ws = match &shifted_ws {
-                    Some(WarmStartState::Mppi(m)) => Some(m),
-                    _ => None,
-                };
-                let (res, new_ws) = plan_mppi(
-                    &mut self.engine,
-                    root_state,
-                    &self.action_space,
-                    &self.config,
-                    &mut rng,
-                    ws,
-                    scorer,
-                )?;
-                (res, Some(WarmStartState::Mppi(new_ws)))
+                (res, Some(WarmStartState::Dist(new_ws)))
             }
         };
 
@@ -711,21 +653,12 @@ pub(crate) fn validate_action_space_matches_model(
     space: &ActionSpace,
     model_action: &WorldActionConfig,
 ) -> Result<()> {
-    match (space, model_action) {
-        (ActionSpace::Discrete { names }, WorldActionConfig::Discrete { num_actions })
-            if names.len() == *num_actions =>
-        {
-            Ok(())
-        }
-        (ActionSpace::Continuous { dim, .. }, WorldActionConfig::Continuous { dim: model_dim })
-            if *dim == *model_dim =>
-        {
-            Ok(())
-        }
-        _ => Err(WorldError::Invalid(format!(
-            "WorldPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
-        ))),
-    }
+    let space_cfg = WorldActionConfig::from_action_space(space)?;
+    invalid_if!(
+        space_cfg != *model_action,
+        "WorldPlanner: ActionSpace {space:?} does not match model WorldActionConfig {model_action:?}"
+    );
+    Ok(())
 }
 
 pub(crate) fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {

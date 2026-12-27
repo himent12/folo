@@ -119,6 +119,8 @@ fn eval_config_validation_and_cpu_batched_parity() {
     let ecfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(false) };
     let ev = test_eval_cfg(sc, 3, 5, 3, 2, 77);
     let r1 = WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev).unwrap();
+    // Single-stream evaluation leaves the caller at the end of the second branch.
+    assert_eq!((eng.state().step, eng.state().rng_counter), (2, 2));
     let r4 =
         WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev.clone().with_eval_batch_size(4))
             .unwrap();

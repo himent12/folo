@@ -13,7 +13,7 @@ use folo_nn::Module;
 
 use crate::codec::{SpatialCodec, tensor_to_cpu_f32};
 use crate::config::WorldModelConfig;
-use crate::error::{Result, WorldError};
+use crate::error::Result;
 use crate::vae::WorldVae;
 
 pub use cache::{CachedLatentEpisode, LatentEpisodeCache};
@@ -120,31 +120,32 @@ pub(super) fn validate_latent_cache_compat(
     cache: &LatentEpisodeCache,
     need_flipped: bool,
 ) -> Result<()> {
-    let check = |ok: bool, msg: &str| -> Result<()> {
-        if ok { Ok(()) } else { Err(WorldError::Invalid(msg.into())) }
-    };
-    check(!cache.is_empty(), "LatentEpisodeCache has zero episodes")?;
-    check(cache.image_size() == model_cfg.image_size, "LatentEpisodeCache image_size != model.image_size")?;
-    check(
-        cache.latent_channels() == vae.latent_channels(),
-        "LatentEpisodeCache latent_channels != WorldVae latent_channels",
-    )?;
-    check(
-        cache.downsample() == vae.spatial_downsample(),
-        "LatentEpisodeCache downsample != WorldVae downsample",
-    )?;
-    check(
-        cache.latent_scale().to_bits() == vae.config().latent_scale.to_bits(),
-        "LatentEpisodeCache latent_scale != WorldVae latent_scale",
-    )?;
-    check(
-        cache.vae_fingerprint() == vae_fingerprint(vae)?,
-        "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)",
-    )?;
-    check(
-        !need_flipped || cache.has_flipped(),
-        "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0",
-    )
+    invalid_if!(cache.is_empty(), "LatentEpisodeCache has zero episodes");
+    invalid_if!(
+        cache.image_size() != model_cfg.image_size,
+        "LatentEpisodeCache image_size != model.image_size"
+    );
+    invalid_if!(
+        cache.latent_channels() != vae.latent_channels(),
+        "LatentEpisodeCache latent_channels != WorldVae latent_channels"
+    );
+    invalid_if!(
+        cache.downsample() != vae.spatial_downsample(),
+        "LatentEpisodeCache downsample != WorldVae downsample"
+    );
+    invalid_if!(
+        cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits(),
+        "LatentEpisodeCache latent_scale != WorldVae latent_scale"
+    );
+    invalid_if!(
+        cache.vae_fingerprint() != vae_fingerprint(vae)?,
+        "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
+    );
+    invalid_if!(
+        need_flipped && !cache.has_flipped(),
+        "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
