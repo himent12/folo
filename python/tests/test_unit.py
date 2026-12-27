@@ -183,12 +183,15 @@ class TestImageNormalization(unittest.TestCase):
         shape = (2, 3, 4)
         # A duck array without a buffer must still use its array-interface pointer.
         # The buffer protocol can describe a flat byte stream while the array
-        # interface describes the same storage as an HWC image.
+        # interface describes an image starting after a leading sentinel byte.
         class FlatArray(bytearray):
             pass
 
-        flat = FlatArray(raw)
-        flat.__array_interface__ = _FakeArray(flat, shape).__array_interface__
+        flat_storage = bytearray(b"\xff") + raw
+        flat = FlatArray(flat_storage)
+        flat_iface = dict(_FakeArray(flat_storage, shape).__array_interface__)
+        flat_iface["data"] = (flat_iface["data"][0] + 1, False)
+        flat.__array_interface__ = flat_iface
         sources = [_FakeArray(raw, shape, "|u1"), flat]
         try:
             import numpy as np  # type: ignore[import-not-found]
@@ -199,6 +202,24 @@ class TestImageNormalization(unittest.TestCase):
             sliced = np.frombuffer(b"!" + bytes(raw), dtype=np.uint8)[1:].reshape(shape)
             padded = np.pad(packed, ((0, 0), (0, 1), (0, 0)))[:, :3, :]
             sources.extend([packed, sliced, padded])
+
+            # Masked BGRA arrays must preserve fill_value consistently across packed and strided layouts.
+            mask = np.zeros(shape, dtype=bool)
+            mask[0, 0, 0] = True
+            packed_ma = np.ma.masked_array(packed.copy(), mask=mask, fill_value=99)
+            strided_ma = np.ma.masked_array(
+                np.pad(packed, ((0, 0), (0, 1), (0, 0))),
+                mask=np.pad(mask, ((0, 0), (0, 1), (0, 0))),
+                fill_value=99,
+            )[:, :3, :]
+            packed_ma_norm = normalize_source(packed_ma, bgr=True)
+            strided_ma_norm = normalize_source(strided_ma, bgr=True)
+            assert isinstance(packed_ma_norm, MemoryImageSource)
+            assert isinstance(strided_ma_norm, MemoryImageSource)
+            packed_ma_bytes = ctypes.string_at(packed_ma_norm.ptr, packed_ma_norm.data_len)
+            strided_ma_bytes = ctypes.string_at(strided_ma_norm.ptr, strided_ma_norm.data_len)
+            self.assertEqual(packed_ma_bytes, strided_ma_bytes)
+            self.assertEqual(list(packed_ma_bytes[:4]), [2, 1, 99, 3])
         expected = bytes(raw[i + c] for i in range(0, len(raw), 4) for c in (2, 1, 0, 3))
         for source in sources:
             norm = normalize_source(source, bgr=True)

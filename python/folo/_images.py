@@ -219,8 +219,17 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
             row_stride = strides[0]
 
     # A packed BGRA array can use the same swap as raw buffers, avoiding an
-    # advanced-indexing copy followed by another copy into C order.
-    if bgr and channels == 4 and valid_ptr is not None and strides is None and offset == 0:
+    # advanced-indexing copy followed by another copy into C order. Skip masked
+    # arrays so fill-value semantics match strided layouts.
+    if (
+        bgr
+        and channels == 4
+        and valid_ptr is not None
+        and strides is None
+        and offset == 0
+        and not hasattr(source, "mask")
+        and not hasattr(source, "_mask")
+    ):
         try:
             pixels = memoryview(source)
         except (TypeError, ValueError, BufferError):
