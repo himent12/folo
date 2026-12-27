@@ -242,7 +242,10 @@ fn label_through_a_folo_serve() {
     let seen = vstr(&env_s.ok(&format!("images {job} --limit 1 --boxes"))["items"][0]["revision"]);
     let set = env_s.ok(&format!("set {job} {a} --clear --expect {seen}"));
     assert_match(&set, json!({"num_boxes": 0, "reviewed": true}));
-    env_d.ok(&format!("review {job} {a} --undo --expect {a}={}", s(&set["revision"])));
+    assert_eq!(
+        env_d.ok(&format!("review {job} {a} --undo --expect {a}={}", s(&set["revision"])))["updated"],
+        1
+    );
     env_s.fails(3, "label_job_not_found", "status lb_nope");
 
     let st = env_s.ok(&format!("start {job} --agent claude --images {a} --note again"));

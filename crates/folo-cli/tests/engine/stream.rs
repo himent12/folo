@@ -183,7 +183,8 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
 
 #[test]
 fn predict_stream_errors_closed_reader_and_describe() {
-    let best = &tiny_run().best;
+    let tiny = tiny_run();
+    let best = &tiny.best;
 
     // 1. Truncated untagged RGB24 frame fails after emitting the complete preceding frame.
     let mut pipe = stream(best, &["--stdin-rgb24", "2x1"]);

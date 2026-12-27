@@ -74,8 +74,10 @@ fn save_quadrant_trio(dir: &Path, seeds: [u64; 3]) {
 #[test]
 fn weights_soup_greedy_describe_and_cli_constraints() {
     let t = Cli::new("weights-greedy-cli-err");
-    let desc = t.ok("describe weights soup");
-    let chk = |n: &str, w: serde_json::Value| assert_match(described_arg(&desc, n), w);
+    let lines = t.lines("describe weights soup");
+    assert_eq!(lines.len(), 1);
+    let desc = &lines[0];
+    let chk = |n: &str, w: serde_json::Value| assert_match(described_arg(desc, n), w);
     chk(
         "greedy_data",
         json!({"long": "--greedy-data", "type": "path", "conflicts_with": ["--weights"], "requires": []}),
@@ -91,11 +93,11 @@ fn weights_soup_greedy_describe_and_cli_constraints() {
         json!({"bounds": {"minimum": 32, "maximum": 8192, "multiple_of": 32}, "when_present": {"--recalibrate-data": {"bounds": {"minimum": 64, "maximum": 8192, "multiple_of": 32}}}}),
     );
     for r in ["recalibrate_batches", "seed"] {
-        assert_eq!(described_arg(&desc, r)["requires"], json!(["--recalibrate-data"]));
+        assert_eq!(described_arg(desc, r)["requires"], json!(["--recalibrate-data"]));
     }
     let shared = json!({"requires": [], "requires_any": ["--greedy-data", "--recalibrate-data"]});
     for sh in ["format", "batch", "imgsz", "device", "workers"] {
-        assert_match(described_arg(&desc, sh), shared.clone());
+        assert_match(described_arg(desc, sh), shared.clone());
     }
 
     for extra in [

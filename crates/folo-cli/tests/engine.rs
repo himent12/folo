@@ -112,11 +112,11 @@ struct TinyRun {
 }
 
 impl TinyRun {
-    fn cli(&self, tag: &str) -> Cli {
-        Cli::new(tag).cpu().with(&[&self.best, &self.data, &self.images])
+    fn cli(self: &Arc<Self>, tag: &str) -> Cli {
+        Cli::new(tag).cpu().with(&[&self.best, &self.data, &self.images]).keep(Arc::clone(self))
     }
-    fn bare(&self) -> Cli {
-        Cli::bare().cpu().with(&[&self.best, &self.data, &self.images])
+    fn bare(self: &Arc<Self>) -> Cli {
+        Cli::bare().cpu().with(&[&self.best, &self.data, &self.images]).keep(Arc::clone(self))
     }
     fn validation_pair(&self) -> (Vec<PathBuf>, folo_data::Image, folo_data::Image) {
         use folo_data::read_image;

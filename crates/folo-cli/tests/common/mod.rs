@@ -18,7 +18,9 @@ use folo_test_support::{ChildGuard, TestDir};
 use folo_world::{OdeSolver, WorldActionConfig};
 use serde_json::Value;
 
+/// Default timeout for bounded subprocess probes and JSON-line pipes.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Common flags for one tiny joint CPU training step with EMA disabled.
 pub const TINY_JOINT_STEP: &str =
     "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema";
 
@@ -47,14 +49,17 @@ pub fn vmap_str<'a>(v: &'a Value, key: &str) -> Vec<&'a str> {
     varr(v).iter().map(|e| vs(&e[key])).collect()
 }
 
+/// Collect all records for the named event in emission order.
 pub fn events_of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
     lines.iter().filter(|v| v["event"] == event).collect()
 }
 
+/// Return the first named event or fail with the complete output for diagnosis.
 pub fn first_event<'a>(lines: &'a [Value], event: &str) -> &'a Value {
     lines.iter().find(|v| v["event"] == event).unwrap_or_else(|| panic!("missing `{event}` in {lines:?}"))
 }
 
+/// Read a JSON fixture or command output as the expected type.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -89,6 +94,7 @@ pub fn write_frames(
     }
 }
 
+/// Check that no temporary weight files remain in the output directory.
 #[track_caller]
 pub fn assert_no_temp_files(dir: &Path) {
     let left: Vec<_> = std::fs::read_dir(dir)
@@ -98,27 +104,31 @@ pub fn assert_no_temp_files(dir: &Path) {
         .collect();
     assert!(left.is_empty(), "leftover temp files in {}: {left:?}", dir.display());
 }
+/// Assert that none of the given keys are present in `v`.
 #[track_caller]
 pub fn assert_omits(v: &Value, keys: &[&str]) {
     for &k in keys {
         assert!(v.get(k).is_none(), "unexpected key `{k}` in {v}");
     }
 }
+/// Assert that `text` contains every substring in `needles`.
 #[track_caller]
 pub fn assert_contains_all(text: &str, needles: &[&str]) {
     for &n in needles {
         assert!(text.contains(n), "missing {n:?} in {text}");
     }
 }
+/// Assert that every relative path in `rels` exists as a regular file under `dir`.
 #[track_caller]
 pub fn assert_files(dir: &Path, rels: &[&str]) {
     for &f in rels {
         assert!(dir.join(f).is_file(), "missing {f} in {}", dir.display());
     }
 }
+/// Assert that detections have finite numeric scores sorted in non-increasing order.
 #[track_caller]
 pub fn assert_scores_desc(dets: &[Value]) {
-    assert!(dets.windows(2).all(|w| w[0]["score"].as_f64() >= w[1]["score"].as_f64()));
+    assert!(dets.windows(2).all(|w| vf(&w[0]["score"]) >= vf(&w[1]["score"])));
 }
 
 #[cfg(unix)]
@@ -133,6 +143,7 @@ pub struct Cli {
     paths: Vec<PathBuf>,
     envs: Vec<(String, String)>,
     auto_cpu: bool,
+    _guard: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::ops::Deref for Cli {
@@ -144,10 +155,10 @@ impl std::ops::Deref for Cli {
 
 impl Cli {
     pub fn new(tag: &str) -> Self {
-        Self { dir: Some(TestDir::new(tag)), paths: vec![], envs: vec![], auto_cpu: false }
+        Self { dir: Some(TestDir::new(tag)), paths: vec![], envs: vec![], auto_cpu: false, _guard: None }
     }
     pub fn bare() -> Self {
-        Self { dir: None, paths: vec![], envs: vec![], auto_cpu: false }
+        Self { dir: None, paths: vec![], envs: vec![], auto_cpu: false, _guard: None }
     }
     pub fn omni(tag: &str, file: &str, env: &str) -> Self {
         let t = Self::new(tag);
@@ -156,6 +167,11 @@ impl Cli {
     }
     pub fn with(mut self, paths: &[&Path]) -> Self {
         self.paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        self
+    }
+    /// Retain a shared fixture guard (e.g. `Arc<TinyRun>`) for the lifetime of this runner.
+    pub fn keep<T: Send + Sync + 'static>(mut self, guard: std::sync::Arc<T>) -> Self {
+        self._guard = Some(guard);
         self
     }
     pub fn cpu(mut self) -> Self {
@@ -191,7 +207,7 @@ impl Cli {
         let mut args = self.args(spec);
         if self.auto_cpu
             && matches!(args.first().map(String::as_str), Some("train" | "val" | "predict" | "profile"))
-            && !args.iter().any(|a| a == "--device")
+            && !args.iter().any(|a| a == "--device" || a.starts_with("--device="))
         {
             args.extend(["--device".into(), "cpu".into()]);
         }
@@ -267,10 +283,12 @@ impl Cli {
     }
 }
 
+/// Concatenates `prefix` (which may contain paths with spaces) with whitespace-separated `flags`.
 pub fn argv<'a>(prefix: &[&'a str], flags: &'a str) -> Vec<&'a str> {
     prefix.iter().copied().chain(flags.split_whitespace()).collect()
 }
 
+/// Recursively asserts that every key/value in `expected` matches `actual`.
 #[track_caller]
 pub fn assert_match(actual: &Value, expected: Value) {
     match (actual, &expected) {
@@ -679,6 +697,7 @@ pub fn edit_folo_meta(path: &Path, f: impl FnOnce(&mut serde_json::Map<String, V
     out.extend_from_slice(&bytes[end..]);
     std::fs::write(path, out).unwrap();
 }
+/// Insert or replace string metadata entries in a test checkpoint.
 pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
     edit_folo_meta(path, |m| {
         for &(k, v) in pairs {
@@ -686,6 +705,7 @@ pub fn insert_meta_keys(path: &Path, pairs: &[(&str, &str)]) {
         }
     });
 }
+/// Read all string entries from a `.folo` file's `__metadata__` header.
 pub fn read_folo_meta(path: &Path) -> BTreeMap<String, String> {
     let (_, header) = parse_folo_header(&std::fs::read(path).unwrap());
     header["__metadata__"]
@@ -695,6 +715,7 @@ pub fn read_folo_meta(path: &Path) -> BTreeMap<String, String> {
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
         .collect()
 }
+/// Serve one response on loopback and return the request URL and worker handle.
 pub fn spawn_http_once(path: &str, response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -707,18 +728,21 @@ pub fn spawn_http_once(path: &str, response: Vec<u8>) -> (String, std::thread::J
     });
     (format!("http://{addr}{path}"), handle)
 }
+/// Look up a named argument in a command description.
 pub fn described_arg<'a>(doc: &'a Value, name: &str) -> &'a Value {
     varr(&doc["args"])
         .iter()
         .find(|a| vs(&a["name"]) == name)
         .unwrap_or_else(|| panic!("missing {name} in {doc}"))
 }
+/// Match the named arguments in a command description against their expected fields.
 #[track_caller]
 pub fn assert_described_args(doc: &Value, checks: &[(&str, Value)]) {
     for (name, expected) in checks {
         assert_match(described_arg(doc, name), expected.clone());
     }
 }
+/// Check each name in a description field and return the document for further assertions.
 #[track_caller]
 pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value {
     let desc = Cli::bare().ok(&format!("describe {}", path.join(" ")));
@@ -732,10 +756,12 @@ pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value 
     }
     desc
 }
+/// Check each word in a description field and return the document for further assertions.
 #[track_caller]
 pub fn assert_describe_words(path: &[&str], field: &str, words: &str) -> Value {
     assert_describe_has(path, field, &words.split_whitespace().collect::<Vec<_>>())
 }
+/// The preset with the smallest measured median latency.
 pub fn fastest_preset(report: &Value) -> Option<&str> {
     varr(&report["presets"])
         .iter()
@@ -743,6 +769,7 @@ pub fn fastest_preset(report: &Value) -> Option<&str> {
         .unwrap()["preset"]
         .as_str()
 }
+/// Assert that a numeric JSON value is finite and within `tol` of `want`.
 #[track_caller]
 pub fn assert_near(v: &Value, want: f64, tol: f64) {
     let got = vf(v);
@@ -752,6 +779,7 @@ pub fn assert_near(v: &Value, want: f64, tol: f64) {
     );
 }
 
+/// Save a two-frame, discrete-action Omni checkpoint with the environment's class names.
 pub fn tiny_omni(path: &Path, env: &str, seed: u64) -> (OmniModelConfig, ActionSpace) {
     save_tiny_omni(path, env, seed, OmniOptions::default())
 }
@@ -779,6 +807,7 @@ fn environment(
     (space, action, classes)
 }
 
+/// Save a seeded Omni fixture with a custom class count and optional names.
 pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usize, seed: u64) {
     let action = WorldActionConfig::Discrete { num_actions: 4 };
     let mut cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], num_classes, 2, action);
@@ -788,6 +817,7 @@ pub fn save_custom_tiny_omni(path: &Path, class_names: &[&str], num_classes: usi
     write_omni(path, cfg, None, seed);
 }
 
+/// Save a seeded V2 nano detector with the supplied classes and canvas size.
 pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) {
     let cfg = folo_vision::FoloV2Config::new("n", classes.len()).unwrap();
     let mut m = folo_vision::FoloV2Model::with_rng(cfg, &mut folo_core::rng::Rng::seed(seed)).unwrap();
@@ -796,6 +826,7 @@ pub fn save_tiny_v2_model(path: &Path, classes: &[&str], imgsz: u32, seed: u64) 
     m.save(path).unwrap();
 }
 
+/// Save matching 128px latent Omni and four-channel VAE checkpoints.
 pub fn save_tiny_latent_omni_and_vae(
     omni_path: &Path,
     vae_path: &Path,
@@ -824,6 +855,7 @@ pub fn save_tiny_latent_omni_and_vae(
     insert_meta_keys(omni_path, &[("folo.omni.vae_latent_scale", "0.5"), ("folo.omni.vae_fingerprint", &fp)]);
 }
 
+/// Differences from the default seeded Omni checkpoint.
 #[derive(Default)]
 pub struct OmniOptions {
     pub continuous: bool,
@@ -832,6 +864,7 @@ pub struct OmniOptions {
     pub classes: Option<Vec<String>>,
 }
 
+/// Save a two-frame Omni checkpoint, returning the actual action space even for legacy metadata.
 pub fn save_tiny_omni(
     path: &Path,
     env: &str,
@@ -849,6 +882,7 @@ pub fn save_tiny_omni(
     (cfg, space)
 }
 
+/// Save a seeded tiny Omni actor-critic policy matching `mcfg` and `space`.
 pub fn save_tiny_policy(path: &Path, mcfg: &OmniModelConfig, space: &ActionSpace, seed: u64) {
     let ac_cfg = folo_omni::OmniActorCriticConfig::for_model(mcfg).with_hidden_dim(16).with_num_critics(1);
     let ac =
@@ -856,10 +890,12 @@ pub fn save_tiny_policy(path: &Path, mcfg: &OmniModelConfig, space: &ActionSpace
     folo_omni::save_omni_actor_critic(path, &ac, space, None).expect("save tiny policy");
 }
 
+/// Save the standard four-channel VAE for latent tests.
 pub fn save_tiny_vae(path: &Path, seed: u64, latent_scale: f32) -> folo_world::WorldVae {
     save_vae(path, seed, latent_scale, 4, 4)
 }
 
+/// Save a deterministic VAE, retaining the model for fingerprint checks.
 pub fn save_vae(
     path: &Path,
     seed: u64,
