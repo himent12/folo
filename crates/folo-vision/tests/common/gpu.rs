@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use super::detections::det_bits;
 use folo_api::{RunEvent, RunStatus};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -14,7 +15,7 @@ use folo_nn::io::ModelFile;
 use folo_nn::{GradScaler, Module};
 use folo_test_support::TestFile;
 use folo_vision::model::{FoloModel, ModelConfig};
-use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::nms::NmsConfig;
 use folo_vision::predict::{PredictConfig, Predictor, f16_unavailable};
 use folo_vision::train::ResumeOverrides;
 use folo_vision::{Precision, TrainConfig, TrainData, TrainOptions, Trainer};
@@ -147,15 +148,6 @@ pub fn close_scale(got: &[f32], want: &[f32], atol: f32, rel: f32, nonzero: bool
     assert!(!nonzero || scale > 0.0, "{what}: content");
     let worst = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
     assert!(worst <= atol + rel * scale, "{what}: diff {worst} vs scale {scale}");
-}
-
-pub fn det_bits(d: &[Detection]) -> Vec<[u32; 6]> {
-    d.iter()
-        .map(|d| {
-            let [x1, y1, x2, y2] = d.bbox.to_array().map(f32::to_bits);
-            [d.class, d.score.to_bits(), x1, y1, x2, y2]
-        })
-        .collect()
 }
 
 fn randomize_bn(m: &dyn Module, seed: u64, cls_bias: Option<f32>) {

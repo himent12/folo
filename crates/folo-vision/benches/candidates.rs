@@ -9,8 +9,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use common::{
-    cand_bits, det_bits, env, env_opt, env_weights_images, list_image_paths, median, ms, quantile_usize,
-    time_ms,
+    cand_bits, detections::det_bits, env, env_opt, env_weights_images, list_image_paths, median, ms,
+    quantile_usize, time_ms,
 };
 use folo_core::{Device, Tensor, no_grad};
 use folo_vision::fusion::BoxFusion;

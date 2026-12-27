@@ -122,7 +122,7 @@ fn views(
                     wall.push(ms);
                     pre.push(out[0].timing.preprocess_ms);
                     for p in out {
-                        let bits = common::det_bits(&p.detections);
+                        let bits = common::detections::det_bits(&p.detections);
                         boxes += bits.len();
                         for word in std::iter::once(bits.len() as u32).chain(bits.into_iter().flatten()) {
                             hash = (hash ^ u64::from(word)).wrapping_mul(0x100000001b3);

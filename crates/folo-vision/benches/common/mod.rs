@@ -11,69 +11,13 @@ use folo_core::rng::Rng as CoreRng;
 use folo_core::{Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_gpu::GpuContext;
-use folo_vision::Xyxy;
-use folo_vision::loss::ImageTargets;
 use folo_vision::model::quant::{self, Calibration, Method, SensitivityPolicy};
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::model::{FoloModel, ImageCandidates, LAYER_NAMES, ModelConfig};
-use folo_vision::nms::Detection;
 use folo_vision::predict::{Precision, f16_unavailable};
 
-/// SplitMix64 RNG for deterministic synthetic benchmark inputs.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    pub fn f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.f32()
-    }
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
-    }
-    pub fn bbox(&mut self, size: f32, min_side: f32, max_side: f32) -> Xyxy {
-        let (w, h) = (self.range(min_side, max_side), self.range(min_side, max_side));
-        let (x, y) = (self.range(0.0, size - w), self.range(0.0, size - h));
-        Xyxy::new(x, y, x + w, y + h)
-    }
-    pub fn jitter(&mut self, b: &Xyxy, frac: f32) -> Xyxy {
-        let (w, h) = (b.width(), b.height());
-        Xyxy::new(
-            b.x1 + self.range(-frac, frac) * w,
-            b.y1 + self.range(-frac, frac) * h,
-            b.x2 + self.range(-frac, frac) * w,
-            b.y2 + self.range(-frac, frac) * h,
-        )
-    }
-    pub fn targets(
-        &mut self,
-        b: usize,
-        gts: usize,
-        nc: usize,
-        size: f32,
-        min_side: f32,
-        max_side: f32,
-    ) -> Vec<ImageTargets> {
-        (0..b)
-            .map(|_| ImageTargets {
-                boxes: (0..gts).map(|_| self.bbox(size, min_side, max_side)).collect(),
-                labels: (0..gts).map(|_| self.below(nc) as u32).collect(),
-                weights: None,
-            })
-            .collect()
-    }
-}
+#[path = "../../tests/common/detections.rs"]
+pub mod detections;
 
 pub fn env<T: FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
@@ -364,15 +308,6 @@ pub fn load_images(dir: impl AsRef<Path>, cap: usize) -> Vec<Image> {
 
 pub fn resize_all(imgs: &[Image], w: u32, h: u32) -> Vec<Image> {
     imgs.iter().map(|i| folo_data::resize::resize(i, w, h)).collect()
-}
-
-pub fn det_bits(d: &[Detection]) -> Vec<[u32; 6]> {
-    d.iter()
-        .map(|d| {
-            let b = d.bbox;
-            [d.class, d.score.to_bits(), b.x1.to_bits(), b.y1.to_bits(), b.x2.to_bits(), b.y2.to_bits()]
-        })
-        .collect()
 }
 
 pub fn cand_bits(c: &ImageCandidates) -> (Vec<[u32; 7]>, Option<Vec<[u32; 4]>>) {

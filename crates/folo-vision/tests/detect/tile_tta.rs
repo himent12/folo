@@ -10,7 +10,7 @@ use folo_test_support::TestDir;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::{
-    Detection, PredictConfig, PredictOptions, Predictor, TileConfig, TileMergeMetric, TtaConfig,
+    Detection, PredictConfig, PredictOptions, Prediction, Predictor, TileConfig, TileMergeMetric, TtaConfig,
 };
 
 fn tile_cfg(sz: u32, ov: f32, full: bool, tb: usize, max_det: usize) -> TileConfig {
@@ -396,6 +396,34 @@ fn fitting_one_view_uses_real_pixels_and_falls_back_for_mixed_targets() {
     }
 }
 
+#[track_caller]
+fn assert_view_batches(
+    pred: &Predictor,
+    label: &str,
+    batch: impl Fn(&Predictor, &[Image]) -> folo_vision::Result<Vec<Prediction>>,
+    one: impl Fn(&Predictor, &Image) -> folo_vision::Result<Prediction>,
+) {
+    let images = [(37, 81), (127, 41), (64, 64)].map(|(w, h)| rect_pattern_image(w, h));
+    let results = batch(pred, &images).unwrap();
+    assert_eq!(results.len(), images.len());
+    for (img, output) in images.iter().zip(results) {
+        assert_eq!((img.width, img.height), (output.width, output.height));
+        assert_timing_sum(&output.timing);
+        let single = one(pred, img).unwrap();
+        assert!(!output.detections.is_empty() && output.detections.len() <= 20);
+        assert_sorted_scores(&output.detections);
+        assert_in_bounds(&output.detections, img.width, img.height, 0.);
+        assert_dets_close(&output.detections, &single.detections, 1e-5, 1e-3, label);
+    }
+
+    let q8 = q8_v1_pred(13, 21, false, pcfg(64, 0., 12));
+    let img = &images[0];
+    let out = one(&q8, img).unwrap();
+    assert!(!out.detections.is_empty());
+    assert_eq!(out.detections, batch(&q8, &images).unwrap()[0].detections);
+    assert_in_bounds(&out.detections, img.width, img.height, 0.);
+}
+
 #[test]
 fn paired_batch_matches_single_images_across_aspect_ratios() {
     let cfg = PredictConfig { score: ScoreRule::DflRank, fusion: BoxFusion::Sebf, ..pcfg(64, 0., 20) };
@@ -403,25 +431,12 @@ fn paired_batch_matches_single_images_across_aspect_ratios() {
     assert!(pred.predict_batch_paired(&[], 64).unwrap().is_empty());
     assert!(pred.predict_batch_paired(&[], 63).is_err());
 
-    let images = [(37, 81), (127, 41), (64, 64)].map(|(w, h)| rect_pattern_image(w, h));
-    let results = pred.predict_batch_paired(&images, 96).unwrap();
-    assert_eq!(results.len(), images.len());
-    for (img, output) in images.iter().zip(results) {
-        assert_eq!((img.width, img.height), (output.width, output.height));
-        assert_timing_sum(&output.timing);
-        let single = pred.predict_paired(img, 96).unwrap();
-        assert!(!output.detections.is_empty() && output.detections.len() <= 20);
-        assert_sorted_scores(&output.detections);
-        assert_in_bounds(&output.detections, img.width, img.height, 0.);
-        assert_dets_close(&output.detections, &single.detections, 1e-5, 1e-3, "paired views");
-    }
-
-    let q8 = q8_v1_pred(13, 21, false, pcfg(64, 0., 12));
-    let img = &images[0];
-    let out = q8.predict_paired(img, 96).unwrap();
-    assert!(!out.detections.is_empty());
-    assert_eq!(out.detections, q8.predict_batch_paired(&images, 96).unwrap()[0].detections);
-    assert_in_bounds(&out.detections, img.width, img.height, 0.);
+    assert_view_batches(
+        &pred,
+        "paired views",
+        |p, images| p.predict_batch_paired(images, 96),
+        |p, image| p.predict_paired(image, 96),
+    );
 }
 
 #[test]
@@ -434,25 +449,12 @@ fn pyramid_batch_matches_single_images_across_aspect_ratios() {
         assert!(pred.predict_batch_pyramid(&[], bad).is_err());
     }
 
-    let images = [(37, 81), (127, 41), (64, 64)].map(|(w, h)| rect_pattern_image(w, h));
-    let results = pred.predict_batch_pyramid(&images, sizes).unwrap();
-    assert_eq!(results.len(), images.len());
-    for (img, output) in images.iter().zip(results) {
-        assert_eq!((img.width, img.height), (output.width, output.height));
-        assert_timing_sum(&output.timing);
-        let single = pred.predict_pyramid(img, sizes).unwrap();
-        assert!(!output.detections.is_empty() && output.detections.len() <= 20);
-        assert_sorted_scores(&output.detections);
-        assert_in_bounds(&output.detections, img.width, img.height, 0.);
-        assert_dets_close(&output.detections, &single.detections, 1e-5, 1e-3, "four views");
-    }
-
-    let q8 = q8_v1_pred(13, 21, false, pcfg(64, 0., 12));
-    let img = &images[0];
-    let out = q8.predict_pyramid(img, sizes).unwrap();
-    assert!(!out.detections.is_empty());
-    assert_eq!(out.detections, q8.predict_batch_pyramid(&images, sizes).unwrap()[0].detections);
-    assert_in_bounds(&out.detections, img.width, img.height, 0.);
+    assert_view_batches(
+        &pred,
+        "four views",
+        |p, images| p.predict_batch_pyramid(images, sizes),
+        |p, image| p.predict_pyramid(image, sizes),
+    );
 }
 
 #[test]

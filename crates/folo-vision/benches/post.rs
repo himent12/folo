@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Rng, bench_med_min as bench};
+use common::{bench_med_min as bench, detections::Rng};
 use folo_vision::assign::{TalConfig, assign};
 use folo_vision::cocoeval::{CocoEval, CocoTruth};
 use folo_vision::decode::{decode_head, make_anchors, sigmoid};
@@ -136,7 +136,7 @@ fn main() {
 fn dense_cpu() {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
-    use common::{det_bits, env, env_weights_images, load_images, time_ms};
+    use common::{detections::det_bits, env, env_weights_images, load_images, time_ms};
     use folo_vision::fusion::{BoxFusion, ScoreRule};
     use folo_vision::predict::{PredictConfig, Predictor};
 
