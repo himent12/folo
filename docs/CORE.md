@@ -942,7 +942,8 @@ cache-sized part.
 `cpu::in_pool` runs a forward or prediction in a dedicated Rayon pool so its kernels can reuse the same workers.
 The closure inherits the caller's grad mode, autocast state and BatchNorm update policy. A worker can pause a
 recomputation under `folo_nn::no_bn_stats_update()` to run another training job. That job still updates its own
-running statistics, and the worker restores the paused job's guards on return or panic.
+running statistics, and the worker restores the paused job's guards on return or panic. The v1 and v2 detection
+heads also capture these modes before splitting box and class work across workers and feature levels.
 
 ### Conditioned normalization on CPU
 

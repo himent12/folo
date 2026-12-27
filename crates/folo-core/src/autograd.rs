@@ -96,20 +96,36 @@ pub fn no_bn_stats_update() -> NoBnStatsGuard {
     NoBnStatsGuard { _not_send: PhantomData }
 }
 
-/// A worker waiting on parallel kernels can run a second forward inside the first one's guards.
-/// Capture the caller's modes now and restore the suspended worker's modes even if the job unwinds.
-pub(crate) fn for_cpu_worker<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
-    let (grad, cast, bn) = (is_grad_enabled(), crate::autocast_dtype(), BN_SUPPRESSIONS.get());
-    move || {
+/// Thread-local forward modes captured before handing work to the CPU pool or splitting a head.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ForwardModes {
+    grad: bool,
+    cast: Option<DType>,
+    bn_suppressions: usize,
+}
+
+impl ForwardModes {
+    /// Capture on the caller before Rayon can move the work to another thread.
+    pub fn capture() -> Self {
+        Self {
+            grad: is_grad_enabled(),
+            cast: crate::autocast_dtype(),
+            bn_suppressions: BN_SUPPRESSIONS.get(),
+        }
+    }
+
+    /// A worker may be partway through a different forward. Restore its modes even on unwind.
+    pub fn run<R: Send>(self, f: impl FnOnce() -> R + Send) -> R {
         struct RestoreBn(usize);
         impl Drop for RestoreBn {
             fn drop(&mut self) {
                 BN_SUPPRESSIONS.set(self.0);
             }
         }
-        let _g = grad_mode(grad);
-        let _c = crate::autocast::autocast_as(cast);
-        let _bn = RestoreBn(BN_SUPPRESSIONS.replace(bn));
+        let _g = grad_mode(self.grad);
+        let _c = crate::autocast::autocast_as(self.cast);
+        let _bn = RestoreBn(BN_SUPPRESSIONS.replace(self.bn_suppressions));
         f()
     }
 }
@@ -117,18 +133,17 @@ pub(crate) fn for_cpu_worker<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
 #[test]
 fn worker_keeps_suspended_batch_norm_guards_separate() {
     // Simulate a worker picking up an independent forward while two replay guards are alive.
-    let forward = for_cpu_worker(is_bn_stats_update_enabled);
-    let panic_job = for_cpu_worker(|| panic!("interrupted forward"));
+    let forward = ForwardModes::capture();
     let first = no_bn_stats_update();
     let second = no_bn_stats_update();
-    assert!(forward());
-    assert!(std::panic::catch_unwind(panic_job).is_err());
+    assert!(forward.run(is_bn_stats_update_enabled));
+    assert!(std::panic::catch_unwind(|| forward.run(|| panic!("interrupted forward"))).is_err());
     drop(first);
     assert!(!is_bn_stats_update_enabled());
-    let replay = for_cpu_worker(is_bn_stats_update_enabled);
+    let replay = ForwardModes::capture();
     drop(second);
     assert!(is_bn_stats_update_enabled());
-    assert!(!replay());
+    assert!(!replay.run(is_bn_stats_update_enabled));
     assert!(is_bn_stats_update_enabled());
 }
 

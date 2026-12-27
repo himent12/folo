@@ -274,7 +274,8 @@ pub fn in_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         return f();
     }
     let Some(pool) = cpu_pool() else { return f() };
-    pool.install(crate::autograd::for_cpu_worker(f))
+    let modes = crate::autograd::ForwardModes::capture();
+    pool.install(move || modes.run(f))
 }
 
 fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
