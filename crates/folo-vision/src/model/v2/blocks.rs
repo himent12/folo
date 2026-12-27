@@ -717,7 +717,7 @@ impl HyperContext {
         } else {
             let proj = self.out_proj.forward(&inp)?;
             let proj = if proj.dtype() != x.dtype() { proj.to_dtype(x.dtype())? } else { proj };
-            x.add(&proj)?
+            proj.add_into_unique(x)?
         };
         Ok((out, g_scene))
     }

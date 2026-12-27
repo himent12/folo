@@ -292,6 +292,11 @@ impl Tensor {
         pub(crate) fn saved_cell(&self) -> (Arc<StorageCell>, u64) { (self.0.storage.clone(), self.storage_version()) }
     }
 
+    #[inline]
+    pub(crate) fn is_uniquely_owned(&mut self) -> bool {
+        Arc::get_mut(&mut self.0).is_some_and(|inner| Arc::get_mut(&mut inner.storage).is_some())
+    }
+
     dims_n! {
         "Two dims of a rank-2 tensor." dims2 -> (usize, usize) : [a, b] rank "2";
         "Three dims of a rank-3 tensor." dims3 -> (usize, usize, usize) : [a, b, c] rank "3";
