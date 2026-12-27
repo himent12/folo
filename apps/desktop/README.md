@@ -128,8 +128,10 @@ Each recipe names an existing example to copy.
   in `src/lib.rs`. Add a scenario to `ALL` and `apply` in `src/scenario.rs`. See `Route::Benches` and `screens/bench/`.
 - **An API call.** Check the endpoint in docs/API.md and the types in `crates/folo-api`. Re-export new wire types
   in `src/api/mod.rs`. For an optional endpoint, add the signature and HTTP operation to the appropriate error group
-  in `optional_routes!` in `src/api/http/mod.rs`. Use `manual()` there for a custom HTTP method. For a required
-  endpoint, add a `Backend` method and its `HttpBackend` implementation. Implement the demo response on `MockBackend`
+  in `optional_routes!` in `src/api/http/mod.rs`. If the request needs custom handling, mark it `manual()` and
+  write its method in `impl Backend for HttpBackend`. The marker alone leaves the unsupported default in place.
+  For a required endpoint, declare the method on `Backend` and implement it on `HttpBackend`.
+  Implement the demo response on `MockBackend`
   (`src/api/mock/backend.rs`). A page calls it on the background executor with `FoloApp::fetch` (`src/app/data.rs`)
   and keeps the answer in a `Load<T>` (`src/store/mod.rs`).
   See `world_episodes` in the World section of `optional_routes!` and `src/world/episodes.rs`.
