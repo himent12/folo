@@ -120,31 +120,30 @@ pub(super) fn validate_latent_cache_compat(
     cache: &LatentEpisodeCache,
     need_flipped: bool,
 ) -> Result<()> {
-    for (ok, msg) in [
-        (!cache.is_empty(), "LatentEpisodeCache has zero episodes"),
-        (cache.image_size() == model_cfg.image_size, "LatentEpisodeCache image_size != model.image_size"),
-        (
-            cache.latent_channels() == vae.latent_channels(),
-            "LatentEpisodeCache latent_channels != WorldVae latent_channels",
-        ),
-        (
-            cache.downsample() == vae.spatial_downsample(),
-            "LatentEpisodeCache downsample != WorldVae downsample",
-        ),
-        (
-            cache.latent_scale().to_bits() == vae.config().latent_scale.to_bits(),
-            "LatentEpisodeCache latent_scale != WorldVae latent_scale",
-        ),
-        (
-            !need_flipped || cache.has_flipped(),
-            "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0",
-        ),
-    ] {
-        invalid_if!(!ok, "{msg}");
-    }
+    invalid_if!(cache.is_empty(), "LatentEpisodeCache has zero episodes");
+    invalid_if!(
+        cache.image_size() != model_cfg.image_size,
+        "LatentEpisodeCache image_size != model.image_size"
+    );
+    invalid_if!(
+        cache.latent_channels() != vae.latent_channels(),
+        "LatentEpisodeCache latent_channels != WorldVae latent_channels"
+    );
+    invalid_if!(
+        cache.downsample() != vae.spatial_downsample(),
+        "LatentEpisodeCache downsample != WorldVae downsample"
+    );
+    invalid_if!(
+        cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits(),
+        "LatentEpisodeCache latent_scale != WorldVae latent_scale"
+    );
     invalid_if!(
         cache.vae_fingerprint() != vae_fingerprint(vae)?,
         "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
+    );
+    invalid_if!(
+        need_flipped && !cache.has_flipped(),
+        "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0"
     );
     Ok(())
 }

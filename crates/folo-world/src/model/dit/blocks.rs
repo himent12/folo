@@ -227,7 +227,7 @@ impl DiTBlock {
             self.mhc_attn.is_some() || self.mhc_mlp.is_some(),
             "DiTBlock::forward called on mHC-enabled block; use forward_streams on [B, S, N, D]"
         );
-        validate_batch_cond(x, cond, 3, "[B, N, D] tokens", "DiTBlock")?;
+        validate_batch_cond(x, cond, 3, "DiTBlock")?;
         self.forward_projected(x, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
     }
 
@@ -241,7 +241,7 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        validate_batch_cond(streams, cond, 4, "[B, S, N, D] streams", "DiTBlock::forward_streams")?;
+        validate_batch_cond(streams, cond, 4, "DiTBlock::forward_streams")?;
         self.forward_streams_projected(streams, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
     }
 
@@ -351,7 +351,7 @@ impl DiTRewardDoneHead {
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `tokens [B, N, D]` and `cond [B, cond_dim]`.
     pub fn forward(&self, tokens: &Tensor, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        validate_batch_cond(tokens, cond, 3, "[B, N, D] tokens", "DiTRewardDoneHead")?;
+        validate_batch_cond(tokens, cond, 3, "DiTRewardDoneHead")?;
         let tok_mean = tokens.mean([1], false)?;
         let target_dt = tok_mean.dtype();
         let tok_max = max_reduce_safe(tokens, [1], target_dt)?;
@@ -361,13 +361,14 @@ impl DiTRewardDoneHead {
     }
 }
 
-fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, desc: &str, op: &str) -> Result<()> {
-    invalid_if!(x.rank() != rank, "{op}: expected {desc}, got {:?}", x.dims());
+fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, op: &str) -> Result<()> {
+    let (shape, kind) = if rank == 3 { ("[B, N, D]", "tokens") } else { ("[B, S, N, D]", "streams") };
+    invalid_if!(x.rank() != rank, "{op}: expected {shape} {kind}, got {:?}", x.dims());
     let bx = x.dims()[0];
     let (bc, _) = cond.dims2().map_err(|_| {
         WorldError::Invalid(format!("{op}: expected [B, cond_dim] cond, got {:?}", cond.dims()))
     })?;
-    invalid_if!(bx != bc, "{op}: batch mismatch ({desc} {bx}, cond {bc})");
+    invalid_if!(bx != bc, "{op}: batch mismatch ({kind} {bx}, cond {bc})");
     Ok(())
 }
 

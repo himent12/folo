@@ -162,18 +162,15 @@ impl BatchedRolloutStep {
         let Some(vals) = self.download_done_logits(caller)? else {
             return Ok(None);
         };
-        vals.as_chunks::<2>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(branch, &[l0, l1])| {
-                if require_finite {
-                    Self::check_done_pair(caller, branch, l0, l1)?;
-                }
-                f(l0, l1)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+        let pairs = vals.as_chunks::<2>().0;
+        let mut out = Vec::with_capacity(pairs.len());
+        for (branch, &[l0, l1]) in pairs.iter().enumerate() {
+            if require_finite {
+                Self::check_done_pair(caller, branch, l0, l1)?;
+            }
+            out.push(f(l0, l1)?);
+        }
+        Ok(Some(out))
     }
 
     /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].
