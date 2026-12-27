@@ -166,7 +166,10 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
         let json = serde_json::to_string(&orig.contract()).unwrap();
         let parsed: OptimContract = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, orig.contract());
-        assert_eq!(json.contains("\"muon_norm\"") && json.contains("\"normuon\""), !norm.is_none());
+        assert_eq!(json.contains("muon_norm"), !norm.is_none());
+        if !norm.is_none() {
+            assert!(json.contains("\"normuon\""));
+        }
         let st_vec = orig.state_tensors().unwrap();
         assert_eq!(st_vec.iter().any(|(n, _)| n.ends_with(".normuon_v")), !norm.is_none());
         let st_map: HashMap<String, Tensor> = st_vec.into_iter().collect();

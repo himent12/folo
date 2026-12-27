@@ -317,7 +317,11 @@ fn qkv_cpu_f32(
     save_rstd: bool,
 ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
     let (b, n, h, hd, d, m) = (c.b, c.n, c.h, c.hd, c.h * c.hd, c.b * c.h * c.n);
-    let snap_f32 = |x: &Tensor| crate::with_no_grad(|| crate::cpu::snapshot_f32(&to_f32_detached(x)?));
+    let snap = |x: &Tensor| -> Result<_> {
+        let [s] = crate::cpu::snapshots_f32([x], "qkv_qk_norm_rope2d")?;
+        Ok(s)
+    };
+    let snap_f32 = |x: &Tensor| crate::with_no_grad(|| snap(&to_f32_detached(x)?));
     let (wq, wk) = (c.w_q.map(snap_f32).transpose()?, c.w_k.map(snap_f32).transpose()?);
     let rtabs = c
         .rope2d
@@ -325,7 +329,7 @@ fn qkv_cpu_f32(
             Ok::<_, Error>((snap_f32(ch)?, snap_f32(sh)?, snap_f32(cw)?, snap_f32(sw)?, gw))
         })
         .transpose()?;
-    let (total, q_dim, xs) = (m * hd, hd / 4, crate::cpu::snapshot_f32(qkv)?);
+    let (total, q_dim, xs) = (m * hd, hd / 4, snap(qkv)?);
     let (mut qo, mut ko, mut vo) =
         (crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total));
     let mut rstd = if c.qk_norm && save_rstd { crate::cpu::alloc_uninit(2 * m) } else { Vec::new() };

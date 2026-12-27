@@ -330,8 +330,12 @@ unsafe fn transpose_c3_interleave_avx2(src: &[f32], src_rs: usize, dst_ptr: *mut
         // SAFETY: `2 * src_rs + j0 + j + 8 <= src.len()` and `j * 3 + 24 <= bh * 3`.
         unsafe {
             let sptr = src.as_ptr().add(j0 + j);
-            let [r, g, b] =
-                [0, 1, 2].map(|c| _mm256_permutevar8x32_ps(_mm256_loadu_ps(sptr.add(c * src_rs)), idx[c]));
+            macro_rules! perm {
+                ($c:literal) => {
+                    _mm256_permutevar8x32_ps(_mm256_loadu_ps(sptr.add($c * src_rs)), idx[$c])
+                };
+            }
+            let (r, g, b) = (perm!(0), perm!(1), perm!(2));
             let dptr = dst_ptr.add(j * 3);
             _mm256_storeu_ps(dptr, blend3!(r, g, b));
             _mm256_storeu_ps(dptr.add(8), blend3!(b, r, g));
@@ -376,7 +380,12 @@ unsafe fn transpose_c4_deinterleave_avx2(
         unsafe {
             let sptr = src.as_ptr().add(i * src_rs + j0);
             let (p0, p1, p2, p3) = if src_rs == 4 && j0 == 0 {
-                let [v0, v1, v2, v3] = [0, 8, 16, 24].map(|o| _mm256_loadu_ps(sptr.add(o)));
+                let (v0, v1, v2, v3) = (
+                    _mm256_loadu_ps(sptr),
+                    _mm256_loadu_ps(sptr.add(8)),
+                    _mm256_loadu_ps(sptr.add(16)),
+                    _mm256_loadu_ps(sptr.add(24)),
+                );
                 (
                     _mm256_permute2f128_ps::<0x20>(v0, v2),
                     _mm256_permute2f128_ps::<0x31>(v0, v2),
@@ -384,13 +393,15 @@ unsafe fn transpose_c4_deinterleave_avx2(
                     _mm256_permute2f128_ps::<0x31>(v1, v3),
                 )
             } else {
-                let pair = |r: usize| {
-                    _mm256_insertf128_ps::<1>(
-                        _mm256_castps128_ps256(_mm_loadu_ps(sptr.add(r * src_rs))),
-                        _mm_loadu_ps(sptr.add((r + 4) * src_rs)),
-                    )
-                };
-                (pair(0), pair(1), pair(2), pair(3))
+                macro_rules! pair {
+                    ($r:literal) => {
+                        _mm256_insertf128_ps::<1>(
+                            _mm256_castps128_ps256(_mm_loadu_ps(sptr.add($r * src_rs))),
+                            _mm_loadu_ps(sptr.add(($r + 4) * src_rs)),
+                        )
+                    };
+                }
+                (pair!(0), pair!(1), pair!(2), pair!(3))
             };
             let (o0, o1, o2, o3) = transpose_4x4_ps!(p0, p1, p2, p3);
             for (c, o) in [o0, o1, o2, o3].into_iter().enumerate() {
@@ -433,7 +444,12 @@ unsafe fn transpose_c4_interleave_avx2(
         // SAFETY: `3 * src_rs + j0 + j + 8 <= src.len()` and `(j + 7) * dst_rs + 4` is owned by caller.
         unsafe {
             let sptr = src.as_ptr().add(j0 + j);
-            let [r, g, b, a] = [0, 1, 2, 3].map(|c| _mm256_loadu_ps(sptr.add(c * src_rs)));
+            let (r, g, b, a) = (
+                _mm256_loadu_ps(sptr),
+                _mm256_loadu_ps(sptr.add(src_rs)),
+                _mm256_loadu_ps(sptr.add(2 * src_rs)),
+                _mm256_loadu_ps(sptr.add(3 * src_rs)),
+            );
             let (p0, p1, p2, p3) = transpose_4x4_ps!(r, g, b, a);
             let dptr = dst_ptr.add(j * dst_rs);
             if dst_rs == 4 {
@@ -491,9 +507,13 @@ unsafe fn transpose_band_avx2(
                 // SAFETY: `i + 7 < src_rows`, `j0 + j + 7 < j0 + bh`, and `j + 7 < bh`.
                 unsafe {
                     let sptr = src.as_ptr().add(i * src_rs + j0 + j);
-                    let r: [__m256; 8] = std::array::from_fn(|k| _mm256_loadu_ps(sptr.add(k * src_rs)));
-                    let (u0, u1, u2, u3) = transpose_4x4_ps!(r[0], r[1], r[2], r[3]);
-                    let (u4, u5, u6, u7) = transpose_4x4_ps!(r[4], r[5], r[6], r[7]);
+                    macro_rules! ld {
+                        ($k:literal) => {
+                            _mm256_loadu_ps(sptr.add($k * src_rs))
+                        };
+                    }
+                    let (u0, u1, u2, u3) = transpose_4x4_ps!(ld!(0), ld!(1), ld!(2), ld!(3));
+                    let (u4, u5, u6, u7) = transpose_4x4_ps!(ld!(4), ld!(5), ld!(6), ld!(7));
                     let u = [u0, u1, u2, u3, u4, u5, u6, u7];
                     let dptr = dst_ptr.add(j * dst_rs + i);
                     for k in 0..4 {

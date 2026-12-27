@@ -129,8 +129,11 @@ pub(super) fn sgd_scalar<const DECOUPLED: bool, const HAS_MOM: bool>(
     c: SgdParams,
     has_wd: bool,
 ) {
+    let n = p.len();
+    let g = &g[..n];
+    let b = if HAS_MOM { &mut b[..n] } else { b };
     let neg_lr = -c.lr;
-    for i in 0..p.len() {
+    for i in 0..n {
         let (pi, gi) = (p[i], g[i]);
         let d = if !DECOUPLED && has_wd { gi + c.wd * pi } else { gi };
         let u = if HAS_MOM {

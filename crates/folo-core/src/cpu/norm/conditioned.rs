@@ -89,28 +89,26 @@ macro_rules! norm_affine_vec {
 /// Shared strictly non-FMA AdaLN row update for AVX-512F (`16` lanes) and AVX2 (`8` lanes).
 #[cfg(target_arch = "x86_64")]
 macro_rules! adaln_row_simd {
-    ($out:expr, $s:expr, $t:expr, $mean:expr, $inv:expr; lanes: $L:literal, unroll: $U:literal, splat: $splat:ident, load: $load:ident, store: $store:ident, add: $add:ident, sub: $sub:ident, mul: $mul:ident) => {{
+    ($out:expr, $s:expr, $t:expr, $mean:expr, $inv:expr; lanes: $L:literal, unroll: [$(($r:ident, $off:literal)),+], splat: $splat:ident, load: $load:ident, store: $store:ident, add: $add:ident, sub: $sub:ident, mul: $mul:ident) => {{
         let n = $out.len();
         assert!($s.len() == n && $t.len() == n);
         let (vm, vi, one) = ($splat($mean), $splat($inv), $splat(1.0));
         let (dp, sp, tp) = ($out.as_mut_ptr(), $s.as_ptr(), $t.as_ptr());
         macro_rules! eval {
-            ($off:expr) => {
+            ($o:expr) => {
                 $add(
-                    $mul($mul($sub($load(dp.add($off)), vm), vi), $add(one, $load(sp.add($off)))),
-                    $load(tp.add($off)),
+                    $mul($mul($sub($load(dp.add($o)), vm), vi), $add(one, $load(sp.add($o)))),
+                    $load(tp.add($o)),
                 )
             };
         }
         let mut i = 0usize;
         // SAFETY: lengths asserted equal above; loop checks bounds.
         unsafe {
-            while i + $L * $U <= n {
-                let rs: [_; $U] = std::array::from_fn(|k| eval!(i + k * $L));
-                for (k, r) in rs.into_iter().enumerate() {
-                    $store(dp.add(i + k * $L), r);
-                }
-                i += $L * $U;
+            while i + 32 <= n {
+                let ($($r,)+) = ($(eval!(i + $off),)+);
+                $($store(dp.add(i + $off), $r);)+
+                i += 32;
             }
             while i + $L <= n {
                 let r = eval!(i);
@@ -180,7 +178,7 @@ unsafe fn group_gelu_plane_avx512<const HAS_FILM: bool>(
 #[target_feature(enable = "avx512f")]
 unsafe fn adaln_row_avx512(out: &mut [f32], s: &[f32], t: &[f32], mean: f32, inv: f32) {
     use std::arch::x86_64::*;
-    adaln_row_simd!(out, s, t, mean, inv; lanes: 16, unroll: 2, splat: _mm512_set1_ps, load: _mm512_loadu_ps, store: _mm512_storeu_ps, add: _mm512_add_ps, sub: _mm512_sub_ps, mul: _mm512_mul_ps);
+    adaln_row_simd!(out, s, t, mean, inv; lanes: 16, unroll: [(r0, 0), (r1, 16)], splat: _mm512_set1_ps, load: _mm512_loadu_ps, store: _mm512_storeu_ps, add: _mm512_add_ps, sub: _mm512_sub_ps, mul: _mm512_mul_ps);
 }
 
 /// Dedicated 2×8 AVX2 in-place GELU kernel (`#[inline(never)]`) called from [`group_gelu_plane_avx2`]
@@ -310,7 +308,7 @@ unsafe fn group_gelu_group_avx2<const HAS_FILM: bool>(
 #[target_feature(enable = "avx2")]
 unsafe fn adaln_row_avx2(out: &mut [f32], s: &[f32], t: &[f32], mean: f32, inv: f32) {
     use std::arch::x86_64::*;
-    adaln_row_simd!(out, s, t, mean, inv; lanes: 8, unroll: 4, splat: _mm256_set1_ps, load: _mm256_loadu_ps, store: _mm256_storeu_ps, add: _mm256_add_ps, sub: _mm256_sub_ps, mul: _mm256_mul_ps);
+    adaln_row_simd!(out, s, t, mean, inv; lanes: 8, unroll: [(r0, 0), (r1, 8), (r2, 16), (r3, 24)], splat: _mm256_set1_ps, load: _mm256_loadu_ps, store: _mm256_storeu_ps, add: _mm256_add_ps, sub: _mm256_sub_ps, mul: _mm256_mul_ps);
 }
 
 /// Affine GroupNorm with either both FiLM arguments or neither, then GELU.

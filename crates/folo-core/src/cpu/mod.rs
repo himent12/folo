@@ -44,7 +44,6 @@ pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_
 pub use pyramid::{try_project_upcat2x, try_project_upcat2x_silu};
 pub use snapshot::snapshot_f32;
 use snapshot::snapshot_into;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use snapshot::snapshots_f32;
 
 #[cfg(target_arch = "x86_64")]

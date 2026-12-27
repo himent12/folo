@@ -734,28 +734,38 @@ unsafe fn finish_pair_256<const SILU: bool, const HAS_RES: bool, const OUT_U8: b
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn apply_epi_256_loop<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool, const VECS: usize>(
-    ge: &GroupEpi,
-    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
-    mut row: impl FnMut(usize, usize) -> __m256,
-) {
-    let z0 = _mm256_setzero_si256();
-    // SAFETY: caller guarantees `VECS <= 3` and valid pointers for `VECS * 8` lanes.
-    unsafe {
-        for k in 0..VECS {
+macro_rules! apply_epi_256_loop {
+    ($silu:expr, $has_res:expr, $out_u8:expr, $vecs:expr, $ge:expr, $dst:expr, |$r:ident, $k:ident| $row:expr) => {{
+        let (res_ptr, q_dst, f_dst, f_stride) = $dst;
+        let z0 = _mm256_setzero_si256();
+        macro_rules! eval_row {
+            ($rr:expr, $kk:expr) => {{
+                let ($r, $k) = ($rr, $kk);
+                $row
+            }};
+        }
+        for k in 0..$vecs {
             let off = 8 * k;
             let dst = (
-                if HAS_RES { res_ptr.add(off) } else { std::ptr::null() },
-                if OUT_U8 { q_dst.add(off) } else { std::ptr::null_mut() },
-                if !OUT_U8 { f_dst.add(off) } else { std::ptr::null_mut() },
+                if $has_res { res_ptr.add(off) } else { std::ptr::null() },
+                if $out_u8 { q_dst.add(off) } else { std::ptr::null_mut() },
+                if !$out_u8 { f_dst.add(off) } else { std::ptr::null_mut() },
                 f_stride,
             );
-            let p01 = finish_pair_256::<SILU, HAS_RES, OUT_U8, false>([row(0, k), row(1, k)], ge, dst, z0);
-            finish_pair_256::<SILU, HAS_RES, OUT_U8, true>([row(2, k), row(3, k)], ge, dst, p01);
+            let p01 = finish_pair_256::<$silu, $has_res, $out_u8, false>(
+                [eval_row!(0, k), eval_row!(1, k)],
+                $ge,
+                dst,
+                z0,
+            );
+            finish_pair_256::<$silu, $has_res, $out_u8, true>(
+                [eval_row!(2, k), eval_row!(3, k)],
+                $ge,
+                dst,
+                p01,
+            );
         }
-    }
+    }};
 }
 
 /// Apply the split-pair AVX2+FMA epilogue directly from register-resident `i32` accumulators
@@ -774,7 +784,7 @@ pub(super) unsafe fn apply_epi_256_regs<
 ) {
     // SAFETY: forwarded from caller.
     unsafe {
-        apply_epi_256_loop::<SILU, HAS_RES, OUT_U8, VECS>(ge, dst, |r, k| {
+        apply_epi_256_loop!(SILU, HAS_RES, OUT_U8, VECS, ge, dst, |r, k| {
             _mm256_fmadd_ps(
                 _mm256_cvtepi32_ps(_mm256_sub_epi32(c[r][k], _mm256_set1_epi32(ge.corr[r]))),
                 _mm256_set1_ps(ge.scale[r]),
@@ -803,7 +813,7 @@ pub(super) unsafe fn apply_epi_256_raw<
 ) {
     // SAFETY: caller guarantees `acc_ptr`/`tile_ptr` valid for `MR * NR` elements and `VECS <= 3`.
     unsafe {
-        apply_epi_256_loop::<SILU, HAS_RES, OUT_U8, VECS>(ge, dst, |r, k| {
+        apply_epi_256_loop!(SILU, HAS_RES, OUT_U8, VECS, ge, dst, |r, k| {
             let off = 8 * k;
             if FROM_F32 {
                 let p = tile_ptr.add(r * NR + off);

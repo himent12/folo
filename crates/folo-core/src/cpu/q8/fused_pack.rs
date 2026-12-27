@@ -103,6 +103,9 @@ unsafe fn pack_chunks_24(
     // SAFETY: pointer bounds and 32-byte alignment of `dst` guaranteed by caller.
     unsafe {
         for (base, g_cnt) in parts {
+            if g_cnt == 0 {
+                continue;
+            }
             let mut src_p = base.add(col0);
             for _ in 0..g_cnt {
                 let (mut sp, mut dp) = (src_p, dst.add(pg * NR));
@@ -133,6 +136,9 @@ unsafe fn pack_tail_vecs<const VECS: usize>(
     // SAFETY: pointer bounds and 32-byte alignment of `dp` guaranteed by caller.
     unsafe {
         for (base, g_cnt) in parts {
+            if g_cnt == 0 {
+                continue;
+            }
             let mut sp = base.add(col);
             for _ in 0..g_cnt {
                 for v in 0..VECS {

@@ -519,7 +519,10 @@ fn muon_step_cpu(
     };
 
     let (mut mat_ps, mut mat_us) = (Vec::with_capacity(ps.len()), Vec::with_capacity(ps.len()));
-    let (mut mat_vs, mut mat_gs) = (Vec::new(), Vec::new());
+    let (mut mat_vs, mut mat_gs) = (
+        Vec::with_capacity(if c.normuon.is_some() { ps.len() } else { 0 }),
+        Vec::with_capacity(if c.cautious { ps.len() } else { 0 }),
+    );
     macro_rules! push_mat {
         ($m:expr) => {{
             let m = $m;
