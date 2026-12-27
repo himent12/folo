@@ -160,7 +160,7 @@ impl_fuse!(Bottleneck => cv1, cv2);
 impl Forward for Bottleneck {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let y = self.cv2.forward(&self.cv1.forward(x)?)?;
-        Ok(if self.residual { x.add(&y)? } else { y })
+        Ok(if self.residual { y.add_into_unique(x)? } else { y })
     }
 }
 
@@ -862,9 +862,11 @@ impl PsaBlock {
 impl_module_children!(PsaBlock => attn, ffn1, ffn2);
 impl_fuse!(PsaBlock => attn, ffn1, ffn2);
 
-/// Fuse the residual addition when the convolution and tensor layout permit it.
+/// Fuse the residual addition on non-CPU backends with a fused `conv2d_add` kernel when the
+/// convolution and tensor layout permit it; CPU uses `ConvBnAct::forward` + [`Tensor::add_into_unique`].
 pub(super) fn try_fused_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Option<Tensor>> {
     if !folo_core::is_grad_enabled()
+        && !inp.device().is_cpu()
         && folo_core::autocast_dtype().is_none()
         && cba.is_fused()
         && cba.act == Activation::Identity
@@ -882,7 +884,7 @@ pub(super) fn try_fused_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tenso
 fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
     match try_fused_conv_add(cba, inp, residual)? {
         Some(out) => Ok(out),
-        None => Ok(residual.add(&cba.forward(inp)?)?),
+        None => Ok(cba.forward(inp)?.add_into_unique(residual)?),
     }
 }
 
@@ -933,5 +935,57 @@ impl Forward for C2Psa {
         let ab = y.split_sizes(&[self.c, self.c], 1)?;
         let b = self.blocks.forward(&ab[1])?;
         self.cv2.forward_cat(&[&ab[0], &b])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_core::no_grad;
+
+    fn assert_bits_eq(got: &Tensor, want: &Tensor, tag: &str) {
+        let (g, w) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
+        assert_eq!(g.len(), w.len(), "{tag}: len mismatch");
+        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{tag}[{i}]: {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn bottleneck_and_psa_inplace_residual_bit_exact_and_non_mutating() {
+        let mut rng = Rng::seed(9012);
+        let mut bt = Bottleneck::new(16, 16, 0.5, &mut Init::new(&mut rng));
+        bt.eval();
+        bt.fuse_().unwrap();
+        let x_parent = Tensor::rand_uniform([1, 32, 8, 8], -1.0, 1.0, &mut rng);
+        let x_off = x_parent.narrow(1, 16, 16).unwrap();
+        let x_snapshot = x_parent.to_vec::<f32>().unwrap();
+        let bt_ref = bt.forward(&x_off).unwrap();
+        let bt_fast = {
+            let _ng = no_grad();
+            bt.forward(&x_off).unwrap()
+        };
+        assert_bits_eq(&bt_fast, &bt_ref, "Bottleneck narrow offset");
+        assert_eq!(x_parent.to_vec::<f32>().unwrap(), x_snapshot);
+
+        // Training backward still flows through both residual and conv branches.
+        let xl = Tensor::rand_uniform([1, 16, 4, 4], -1.0, 1.0, &mut rng).requires_grad_();
+        assert!(bt.forward(&xl).unwrap().sum_all().unwrap().backward().unwrap().get(&xl).is_some());
+
+        let mut psa = PsaBlock::new(16, &mut Init::new(&mut rng)).unwrap();
+        psa.eval();
+        psa.fuse_().unwrap();
+        let (psa_fast, psa_ref) = {
+            let _ng = no_grad();
+            let fast = psa.forward(&x_off).unwrap();
+            let (b, _, h, w) = x_off.dims4().unwrap();
+            let qkv = psa.attn.qkv.forward(&x_off).unwrap();
+            let pin = psa.attn.attend_and_pe(&qkv, b, h, w).unwrap();
+            let mid = psa.attn.proj.forward(&pin).unwrap().add(&x_off).unwrap();
+            let ffn = psa.ffn2.forward(&psa.ffn1.forward(&mid).unwrap()).unwrap();
+            (fast, ffn.add(&mid).unwrap())
+        };
+        assert_bits_eq(&psa_fast, &psa_ref, "PsaBlock narrow offset");
+        assert_eq!(x_parent.to_vec::<f32>().unwrap(), x_snapshot);
     }
 }

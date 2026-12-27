@@ -228,6 +228,19 @@ fn update_slice_vs(op: InplaceOp, dst: &mut [f32], s: f32) {
     update_slice_vs_scalar(op, dst, s);
 }
 
+/// SIMD-accelerated `dst[i] += src[i]` over equal-length contiguous slices (parallel above `PAR_MIN`).
+#[inline]
+pub(crate) fn add_slices_inplace(dst: &mut [f32], src: &[f32]) {
+    assert_eq!(dst.len(), src.len(), "add_slices_inplace: length mismatch");
+    if dst.is_empty() {
+        return;
+    }
+    par_or_serial(dst, |c, chunk| {
+        let start = c * super::CHUNK;
+        update_slice_vv(InplaceOp::Add, chunk, &src[start..start + chunk.len()]);
+    });
+}
+
 /// SIMD-accelerated `dst[i] = op(dst[i], src[i])` through two layouts of the same shape.
 pub(crate) fn binary_inplace(op: InplaceOp, dst: &mut [f32], dl: &Layout, src: &[f32], sl: &Layout) {
     strided_write_with(

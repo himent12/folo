@@ -407,10 +407,10 @@ fn residual_conv(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> Result<Ten
         } else {
             conv.forward(x)?
         };
-        if let Some(skip) = skip {
-            y.add_assign(skip)?;
-        }
-        return Ok(y);
+        return Ok(match skip {
+            Some(skip) => y.add_into_unique(skip)?,
+            None => y,
+        });
     }
     match skip {
         Some(r) => Ok(x.conv2d_add(&conv.weight, bias, r, &p)?),
@@ -499,7 +499,7 @@ impl BottleneckAttnBlock {
         let out = fused_ops::mha_rope2d_tokens(&self.attn, &tokens, rope2d, gh, gw)?;
         let out = out.transpose(1, 2)?.contiguous()?.reshape([b, c, gh, gw])?;
         let x_cast = match_dtype(x, out.dtype())?;
-        Ok(x_cast.add(&out)?)
+        Ok(out.add_into_unique(&x_cast)?)
     }
 }
 
@@ -661,5 +661,39 @@ impl Module for RewardDoneHead {
         f("fc1", &self.fc1);
         f("reward_out", &self.reward_out);
         f("done_out", &self.done_out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_core::no_grad;
+
+    #[test]
+    fn adagn_res_block_inplace_residual_bit_exact_and_non_mutating() -> Result<()> {
+        let mut rng = Rng::seed(9013);
+        for (in_ch, out_ch) in [(16, 16), (16, 24)] {
+            let blk = AdaGnResBlock::new(in_ch, out_ch, 32, 8, &mut rng)?;
+            let x = Tensor::randn([2, in_ch, 8, 8], 0.0, 1.0, &mut rng);
+            let cond = Tensor::randn([2, 32], 0.0, 1.0, &mut rng);
+            let x_orig = x.to_vec::<f32>()?;
+
+            let ref_out = blk.forward(&x, &cond)?;
+            let infer_out = {
+                let _ng = no_grad();
+                blk.forward(&x, &cond)?
+            };
+            let (g, w) = (infer_out.to_vec::<f32>()?, ref_out.to_vec::<f32>()?);
+            assert_eq!(g.len(), w.len());
+            for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "AdaGnResBlock({in_ch}->{out_ch})[{i}]: {a:?} vs {b:?}");
+            }
+            assert_eq!(x.to_vec::<f32>()?, x_orig);
+
+            let xl = x.detach().requires_grad_();
+            let gs = blk.forward(&xl, &cond)?.sum_all()?.backward()?;
+            assert!(gs.get(&xl).is_some());
+        }
+        Ok(())
     }
 }

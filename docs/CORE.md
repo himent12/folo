@@ -1171,6 +1171,13 @@ through a graph that saved the old values fails with `Error::ModifiedInPlace` in
 CPU readers can compare the generation before and after a set of read-locked tasks to detect writes between
 them. The autograd version can advance while a writer is still waiting for the lock.
 
+`Tensor::add_into_unique(self, rhs)` computes `self + rhs` bit-for-bit identically to `Tensor::add`, reusing `self`'s
+buffer in place via the SIMD/parallel CPU kernel (`cpu::elementwise::inplace_simd`) whenever `no_grad` is active,
+neither operand requires gradients, both are non-aliasing contiguous CPU `F32` tensors of identical shape with
+`self.layout().offset() == 0`, and `self` holds exclusive ownership of its handle and storage cell (bumping the
+storage version and write generation); all other cases (training, GPU, `F16`, shared/aliased, strided, non-zero
+offset, or broadcast tensors) fall back directly to `Tensor::add`.
+
 ## Custom and fused ops
 - `Tensor::custom_op(name, inputs, output, backward)` lets downstream crates record fused kernels (Conv+BN+SiLU,
   BatchNorm, DFL / CIoU losses) with a hand-written backward; inputs and output are version-checked like built-in ops

@@ -288,9 +288,9 @@ impl Tensor {
         }
         if autocast && !casts(weight) && bias.is_some_and(casts) {
             let b_fb = bias.map(|b| b.to_dtype(DType::F16)).transpose()?;
-            return x.conv2d_with(weight, b_fb.as_ref(), p)?.add(res);
+            return x.conv2d_with(weight, b_fb.as_ref(), p)?.add_into_unique(res);
         }
-        x.conv2d_with(weight, bias, p)?.add(res)
+        x.conv2d_with(weight, bias, p)?.add_into_unique(res)
     }
 }
 

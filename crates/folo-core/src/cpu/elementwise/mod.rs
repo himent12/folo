@@ -31,7 +31,7 @@ use crate::cpu::{par_chunks, par_for};
 use crate::layout::RowPlan;
 
 pub(crate) use cat::cat_contiguous_slices;
-pub(crate) use inplace_simd::{InplaceOp, binary_inplace, mul_scalar_inplace};
+pub(crate) use inplace_simd::{InplaceOp, add_slices_inplace, binary_inplace, mul_scalar_inplace};
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx512_ops::{gelu16, has_avx512f, silu16};
