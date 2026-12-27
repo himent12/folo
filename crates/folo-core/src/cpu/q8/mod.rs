@@ -54,6 +54,8 @@ pub use conv::{
 pub use kernel::{kernel_name, uses_vnni};
 pub use quant::quantize_weights;
 pub use silu::silu_q8;
+#[doc(hidden)]
+pub use stem::pack_rgb0_to_spd12_c4;
 pub use stem::{PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_u8, stem_u8};
 
 /// Monomorphize an 8-way `(SILU, HAS_RES, OUT_U8)` dispatch onto a const-generic function.

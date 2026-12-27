@@ -304,6 +304,19 @@ pub(crate) fn par_chunks<T: Send>(out: &mut [T], chunk: usize, f: &(dyn Fn(usize
     out.par_chunks_mut(chunk).enumerate().for_each(|(i, piece)| f(i, piece));
 }
 
+/// Process matching chunks of three equal-length output planes with one shared Rayon driver.
+pub(crate) fn par_chunks3<T: Send>(
+    [a, b, c]: [&mut [T]; 3],
+    chunk: usize,
+    f: &(dyn Fn(usize, [&mut [T]; 3]) + Sync),
+) {
+    a.par_chunks_mut(chunk)
+        .zip(b.par_chunks_mut(chunk))
+        .zip(c.par_chunks_mut(chunk))
+        .enumerate()
+        .for_each(|(i, ((x, y), z))| f(i, [x, y, z]));
+}
+
 /// Run `f(i, piece)` over `chunk`-long pieces of `out`, in parallel when `par` is true.
 #[inline]
 pub(crate) fn run_par_chunks<T: Send>(

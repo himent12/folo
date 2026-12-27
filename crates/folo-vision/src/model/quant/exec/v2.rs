@@ -19,85 +19,7 @@ use crate::model::quant::{ConvView, int8_able_view, spd_stem_int8_able};
 use crate::model::v2::mhc::{scale_f32_plane, sum_f32_slice};
 use crate::model::v2::{BirkhoffNeckMix, FoloV2Model, FullPadGate, StemV2, WsQARepConv3x3};
 
-type Spd3Row<'a> = (usize, ((&'a mut [u32], &'a mut [u32]), &'a mut [u32]));
 type Spd4Group<'a> = (usize, (((&'a mut [u32], &'a mut [u32]), &'a mut [u32]), &'a mut [u32]));
-
-/// Dispatch per-image / per-row 3-group `SPD(2×2)` packing in parallel when large enough.
-fn par_spd12_rows(
-    n: usize,
-    oh: usize,
-    ow: usize,
-    out: &mut [u32],
-    run_row: impl Fn(usize, Spd3Row<'_>) + Sync,
-) {
-    let ohw = oh * ow;
-    let total = n * 3 * ohw;
-    let run_img = |(img, dst): (usize, &mut [u32])| {
-        let (g0, rest) = dst.split_at_mut(ohw);
-        let (g1, g2) = rest.split_at_mut(ohw);
-        if ohw >= 16_384 {
-            g0.par_chunks_exact_mut(ow)
-                .zip(g1.par_chunks_exact_mut(ow))
-                .zip(g2.par_chunks_exact_mut(ow))
-                .enumerate()
-                .for_each(|row| run_row(img, row));
-        } else {
-            g0.chunks_exact_mut(ow)
-                .zip(g1.chunks_exact_mut(ow))
-                .zip(g2.chunks_exact_mut(ow))
-                .enumerate()
-                .for_each(|row| run_row(img, row));
-        }
-    };
-    if n > 1 && total >= 32_768 {
-        out[..total].par_chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
-    } else {
-        out[..total].chunks_exact_mut(3 * ohw).enumerate().for_each(run_img);
-    }
-}
-
-/// Convert a single `f32` pixel in `[0, 1]` to `u8`, bit-exact with `folo_core::cpu::q8::pack_f32_to_rgb0_u8`.
-#[allow(clippy::manual_clamp)]
-#[inline(always)]
-fn f32_to_pixel_u8(x: f32) -> u8 {
-    let v = (x * 255.0).max(0.0).min(255.0);
-    v.round_ties_even() as i32 as u8
-}
-
-/// Pack planar `[n, 3, h, w]` `f32` pixels in `[0, 1]` directly into `[n, 3, h/2, w/2]` C4 words for
-/// `SPD(2×2)` (`12` channels = 3 C4 groups), avoiding an intermediate `[n, h, w]` `rgb0` buffer.
-fn pack_f32_to_spd12_c4(x: &[f32], n: usize, h: usize, w: usize, out: &mut [u32]) {
-    let (oh, ow, hw) = (h / 2, w / 2, h * w);
-    par_spd12_rows(n, oh, ow, out, |img, (oy, ((o0, o1), o2))| {
-        let base = img * 3 * hw;
-        let (e, o) = ((2 * oy) * w, (2 * oy + 1) * w);
-        let (re, ro) = (&x[base + e..base + e + w], &x[base + o..base + o + w]);
-        let (ge, go) = (&x[base + hw + e..base + hw + e + w], &x[base + hw + o..base + hw + o + w]);
-        let (be, bo) =
-            (&x[base + 2 * hw + e..base + 2 * hw + e + w], &x[base + 2 * hw + o..base + 2 * hw + o + w]);
-        for ox in 0..ow {
-            let (x0, x1) = (2 * ox, 2 * ox + 1);
-            o0[ox] = u32::from_le_bytes([
-                f32_to_pixel_u8(re[x0]),
-                f32_to_pixel_u8(ge[x0]),
-                f32_to_pixel_u8(be[x0]),
-                f32_to_pixel_u8(re[x1]),
-            ]);
-            o1[ox] = u32::from_le_bytes([
-                f32_to_pixel_u8(ge[x1]),
-                f32_to_pixel_u8(be[x1]),
-                f32_to_pixel_u8(ro[x0]),
-                f32_to_pixel_u8(go[x0]),
-            ]);
-            o2[ox] = u32::from_le_bytes([
-                f32_to_pixel_u8(bo[x0]),
-                f32_to_pixel_u8(ro[x1]),
-                f32_to_pixel_u8(go[x1]),
-                f32_to_pixel_u8(bo[x1]),
-            ]);
-        }
-    });
-}
 
 /// Deinterleave 16 adjacent `u32` words `[a0,b0,a1,b1,...,a7,b7]` into `([a0..a7], [b0..b7])` in 4 AVX2 ops.
 #[cfg(target_arch = "x86_64")]
@@ -109,24 +31,6 @@ unsafe fn deinterleave_u32x16_avx2(lo: __m256i, hi: __m256i) -> (__m256i, __m256
     let even_shuf = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(lo_f, hi_f));
     let odd_shuf = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(lo_f, hi_f));
     (_mm256_permute4x64_epi64::<0xD8>(even_shuf), _mm256_permute4x64_epi64::<0xD8>(odd_shuf))
-}
-
-#[inline(always)]
-fn pack_rgb0_to_spd12_tail(
-    r_even: &[u32],
-    r_odd: &[u32],
-    o0: &mut [u32],
-    o1: &mut [u32],
-    o2: &mut [u32],
-    start: usize,
-    ow: usize,
-) {
-    for ox in start..ow {
-        let (p_tl, p_tr, p_bl, p_br) = (r_even[2 * ox], r_even[2 * ox + 1], r_odd[2 * ox], r_odd[2 * ox + 1]);
-        o0[ox] = (p_tl & 0x00FF_FFFF) | (p_tr << 24);
-        o1[ox] = ((p_tr >> 8) & 0x0000_FFFF) | (p_bl << 16);
-        o2[ox] = ((p_bl >> 16) & 0x0000_00FF) | (p_br << 8);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,47 +49,6 @@ fn space_to_depth2_tail(
         (t0[ox], t1[ox], t2[ox], t3[ox]) =
             (r_even[2 * ox], r_even[2 * ox + 1], r_odd[2 * ox], r_odd[2 * ox + 1]);
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn pack_rgb0_to_spd12_row_avx2(
-    r_even: &[u32],
-    r_odd: &[u32],
-    o0: &mut [u32],
-    o1: &mut [u32],
-    o2: &mut [u32],
-    ow: usize,
-) {
-    let m24 = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
-    let m16 = _mm256_set1_epi32(0x0000_FFFFu32 as i32);
-    let m08 = _mm256_set1_epi32(0x0000_00FFu32 as i32);
-    let mut ox = 0usize;
-    // SAFETY: `2 * (ox + 8) <= 2 * ow <= r_even.len(), r_odd.len()` and `ox + 8 <= ow <= o{0,1,2}.len()`.
-    unsafe {
-        while ox + 8 <= ow {
-            let e_ptr = r_even.as_ptr().add(2 * ox) as *const __m256i;
-            let o_ptr = r_odd.as_ptr().add(2 * ox) as *const __m256i;
-            let (p_tl, p_tr) =
-                deinterleave_u32x16_avx2(_mm256_loadu_si256(e_ptr), _mm256_loadu_si256(e_ptr.add(1)));
-            let (p_bl, p_br) =
-                deinterleave_u32x16_avx2(_mm256_loadu_si256(o_ptr), _mm256_loadu_si256(o_ptr.add(1)));
-            let v0 = _mm256_or_si256(_mm256_and_si256(p_tl, m24), _mm256_slli_epi32::<24>(p_tr));
-            let v1 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi32::<8>(p_tr), m16),
-                _mm256_slli_epi32::<16>(p_bl),
-            );
-            let v2 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi32::<16>(p_bl), m08),
-                _mm256_slli_epi32::<8>(p_br),
-            );
-            _mm256_storeu_si256(o0.as_mut_ptr().add(ox) as *mut __m256i, v0);
-            _mm256_storeu_si256(o1.as_mut_ptr().add(ox) as *mut __m256i, v1);
-            _mm256_storeu_si256(o2.as_mut_ptr().add(ox) as *mut __m256i, v2);
-            ox += 8;
-        }
-    }
-    pack_rgb0_to_spd12_tail(r_even, r_odd, o0, o1, o2, ox, ow);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -217,27 +80,6 @@ unsafe fn space_to_depth2_row_avx2(
         }
     }
     space_to_depth2_tail(r_even, r_odd, t0, t1, t2, t3, ox, ow);
-}
-
-/// Pack `[n, h, w]` `u32` `[R, G, B, 0]` pixels directly into `[n, 3, h/2, w/2]` C4 words representing
-/// `space_to_depth_2x2` of the 3-channel RGB image (`12` channels = 3 C4 groups:
-/// `[R_tl, G_tl, B_tl, R_tr]`, `[G_tr, B_tr, R_bl, G_bl]`, `[B_bl, R_br, G_br, B_br]`).
-fn pack_rgb0_to_spd12_c4(rgb0: &[u32], n: usize, h: usize, w: usize, out: &mut [u32]) {
-    let (oh, ow, hw) = (h / 2, w / 2, h * w);
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = attn_simd::has_avx2_fma();
-    par_spd12_rows(n, oh, ow, out, |img, (oy, ((o0, o1), o2))| {
-        let src = &rgb0[img * hw..(img + 1) * hw];
-        let (r_even, r_odd) =
-            (&src[(2 * oy) * w..(2 * oy + 1) * w], &src[(2 * oy + 1) * w..(2 * oy + 2) * w]);
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // SAFETY: AVX2 detected above; row slices cover `2 * ow` and `ow` elements.
-            unsafe { pack_rgb0_to_spd12_row_avx2(r_even, r_odd, o0, o1, o2, ow) };
-            return;
-        }
-        pack_rgb0_to_spd12_tail(r_even, r_odd, o0, o1, o2, 0, ow);
-    });
 }
 
 /// Lossless `2×2` space-to-depth on C4 `u8` codes: maps `[n, c, h, w]` into 4 contiguous channel slices
@@ -341,8 +183,8 @@ impl<'a> Int8<'a> {
         {
             let mut spd_buf = self.pool.borrow_mut().take_buf(n, 12, (h / 2) * (w / 2));
             if let Some((rgb0, _)) = self.rgb0_input {
-                pack_rgb0_to_spd12_c4(rgb0, n, h, w, &mut spd_buf);
-            } else if let Err(e) = x.with_f32_slice(|v| pack_f32_to_spd12_c4(v, n, h, w, &mut spd_buf)) {
+                q8::pack_rgb0_to_spd12_c4(rgb0, n, h, w, &mut spd_buf);
+            } else if let Err(e) = x.with_f32_slice(|v| q8::pack_f32_to_spd12_c4(v, n, h, w, &mut spd_buf)) {
                 self.pool.borrow_mut().return_buf(spd_buf);
                 return Err(e.into());
             }
@@ -638,8 +480,17 @@ mod tests {
     /// SIMD-aligned, and SIMD+tail widths.
     #[test]
     fn spd12_and_space_to_depth2_c4_match_scalar_bit_for_bit() {
-        for &(n, h, w) in &[(1, 2, 2), (1, 4, 6), (1, 4, 14), (1, 6, 16), (2, 4, 18), (1, 10, 34), (2, 8, 64)]
-        {
+        for &(n, h, w) in &[
+            (1, 2, 2),
+            (1, 4, 6),
+            (1, 4, 14),
+            (1, 6, 16),
+            (2, 4, 18),
+            (1, 10, 34),
+            (2, 8, 64),
+            (1, 256, 256),
+            (3, 128, 128),
+        ] {
             let rgb0: Vec<u32> = (0..n * h * w)
                 .map(|i: usize| {
                     let r = (i.wrapping_mul(37) % 251) as u32;
@@ -651,7 +502,7 @@ mod tests {
             let (oh, ow) = (h / 2, w / 2);
             let ohw = oh * ow;
             let mut got = vec![0u32; n * 3 * ohw];
-            pack_rgb0_to_spd12_c4(&rgb0, n, h, w, &mut got);
+            q8::pack_rgb0_to_spd12_c4(&rgb0, n, h, w, &mut got);
 
             let mut want = vec![0u32; n * 3 * ohw];
             for img in 0..n {
