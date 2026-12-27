@@ -3,16 +3,10 @@ use std::fs::{create_dir_all, remove_dir, write};
 use super::*;
 use folo_test_support::TestDir;
 
-fn tmp(tag: &str) -> TestDir {
-    TestDir::new(&format!("index-{tag}"))
-}
-
-fn first_boxes(idx: &Index) -> usize {
-    idx.list_images(&ImageQuery { limit: 1, ..Default::default() }).images[0].boxes.len()
-}
-
-fn build_auto(path: &Path) -> Index {
-    Index::build(path.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap()
+crate::util::delegate_methods! {
+    fn tmp(tag: &str) -> TestDir => TestDir::new(&format!("index-{tag}"));
+    fn first_boxes(idx: &Index) -> usize => idx.list_images(&ImageQuery { limit: 1, ..Default::default() }).images[0].boxes.len();
+    fn build_auto(path: &Path) -> Index => Index::build(path.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap();
 }
 
 fn write_birds_dataset(ds: &Path) {
@@ -54,11 +48,16 @@ fn default_names_come_from_the_folder_and_are_numbered_when_taken() {
         write(bccd.join(f), "{}").unwrap();
     }
     let free = |_: &str| false;
-    assert_eq!(default_name(&bccd, free), "bccd");
-    assert_eq!(default_name(&bccd.join("annotations/instances_test.json"), free), "bccd");
-    assert_eq!(default_name(&bccd.join("data.yaml"), free), "bccd");
-    assert_eq!(default_name(&bccd.join("loose.json"), free), "loose");
-    assert_eq!(default_name(&bccd, |n| ["bccd", "bccd-2"].contains(&n.to_lowercase().as_str())), "bccd-3");
+    assert_eq!(
+        (
+            default_name(&bccd, free).as_str(),
+            default_name(&bccd.join("annotations/instances_test.json"), free).as_str(),
+            default_name(&bccd.join("data.yaml"), free).as_str(),
+            default_name(&bccd.join("loose.json"), free).as_str(),
+            default_name(&bccd, |n| ["bccd", "bccd-2"].contains(&n.to_lowercase().as_str())).as_str(),
+        ),
+        ("bccd", "bccd", "bccd", "loose", "bccd-3")
+    );
 }
 
 #[test]
@@ -70,10 +69,8 @@ fn diagnostics_of_a_non_dataset_read_a_bounded_number_of_entries() {
     }
     create_dir_all(dir.join("sub39/set/images")).unwrap();
     write(dir.join("sub39/set/data.yaml"), "names: [x]\n").unwrap();
-    assert_eq!(images_under(&dir, 1000), 40);
-    assert!(images_under(&dir, 10) < 10);
-    assert!(dataset_below(&dir, 1000).is_some());
-    assert_eq!(dataset_below(&dir, 10), None);
+    assert!(images_under(&dir, 1000) == 40 && images_under(&dir, 10) < 10);
+    assert!(dataset_below(&dir, 1000).is_some() && dataset_below(&dir, 10).is_none());
 }
 
 #[test]
@@ -148,23 +145,30 @@ fn build_list_and_fingerprint() {
     img.save(dir.join("images/val/b.png")).unwrap();
     write(dir.join("labels/train/a.txt"), "1 0.5 0.5 0.5 0.5\n0 0.995 0.5 0.02 0.2\n").unwrap();
     let idx = build_auto(&dir);
-    assert_eq!(idx.classes, vec!["cat", "dog"]);
-    assert_eq!(idx.splits, Splits { train: 1, val: 1, test: 0 });
+    assert_eq!(
+        (idx.classes.as_slice(), idx.splits),
+        (&["cat".into(), "dog".into()][..], Splits { train: 1, val: 1, test: 0 })
+    );
     assert_eq!((idx.stats.class_counts.as_slice(), idx.stats.empty_images), ([1, 1].as_slice(), 1));
     let page = idx.list_images(&ImageQuery { limit: 10, ..Default::default() });
-    assert_eq!((page.total, page.images[0].file.as_str()), (2, "images/train/a.png"));
-    assert_eq!((page.images[0].width, page.images[0].boxes[0].x1), (40, 10.0));
+    assert_eq!(
+        (page.total, page.images[0].file.as_str(), page.images[0].width, page.images[0].boxes[0].x1),
+        (2, "images/train/a.png", 40, 10.0)
+    );
     let edge = page.images[0].boxes[1];
     assert!(edge.x1 < edge.x2 && edge.x2 == 40.0, "{edge:?}");
-    assert_eq!(idx.list_images(&ImageQuery { limit: 10, class: Some(1), ..Default::default() }).total, 1);
-    assert!(idx.is_fresh() && idx.at("01").is_err() && idx.at("2").is_err());
+    assert!(
+        idx.list_images(&ImageQuery { limit: 10, class: Some(1), ..Default::default() }).total == 1
+            && idx.is_fresh()
+            && idx.at("01").is_err()
+            && idx.at("2").is_err()
+    );
 
     let cache = dir.join("cache");
     let path = idx.image_path("0").unwrap();
     let th = read_image(&path, Some(10), Some(&cache)).unwrap();
     let decoded = image::load_from_memory(&th.bytes).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (10, 5));
-    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+    assert_eq!((decoded.width(), decoded.height(), std::fs::read_dir(&cache).unwrap().count()), (10, 5, 1));
     assert_eq!(read_image(&path, Some(10), Some(&cache)).unwrap().bytes, th.bytes);
     assert!(!read_image(&path, Some(4096), None).unwrap().bytes.is_empty());
 
@@ -179,27 +183,22 @@ fn label_mirror_creation_removal_and_dotdot_invalidate_the_index() {
     write_birds_dataset(&ds);
     create_dir_all(dir.join("labels/birds")).unwrap();
     let idx = build_auto(&ds);
-    assert_eq!(first_boxes(&idx), 0);
-    assert!(idx.is_fresh());
+    assert!(first_boxes(&idx) == 0 && idx.is_fresh());
     remove_dir(dir.join("labels/birds")).unwrap();
     assert!(!idx.is_fresh());
 
     let idx2 = build_auto(&ds);
-    assert_eq!(first_boxes(&idx2), 1);
-    assert!(idx2.is_fresh());
+    assert!(first_boxes(&idx2) == 1 && idx2.is_fresh());
     create_dir_all(dir.join("labels/birds")).unwrap();
-    assert!(!idx2.is_fresh());
-    assert_eq!(first_boxes(&build_auto(&ds)), 0);
+    assert!(!idx2.is_fresh() && first_boxes(&build_auto(&ds)) == 0);
 
     remove_dir(dir.join("labels/birds")).unwrap();
     create_dir_all(dir.join("images/images")).unwrap();
     let spelled = dir.join("images").join("images").join("..").join("birds");
     let idx3 = build_auto(&spelled);
-    assert_eq!(first_boxes(&idx3), 1);
-    assert!(idx3.image_path("0").unwrap().is_file() && idx3.is_fresh());
+    assert!(first_boxes(&idx3) == 1 && idx3.image_path("0").unwrap().is_file() && idx3.is_fresh());
     create_dir_all(dir.join("labels/birds")).unwrap();
-    assert!(!idx3.is_fresh());
-    assert_eq!(first_boxes(&build_auto(&spelled)), 0);
+    assert!(!idx3.is_fresh() && first_boxes(&build_auto(&spelled)) == 0);
 }
 
 #[test]
@@ -244,8 +243,7 @@ fn symlinked_yaml_folder_tracks_label_mirror_and_resolves_images() {
 fn errors_map_to_api_codes() {
     let dir = tmp("errors");
     let code = |p: &Path| Index::build(p.to_str().unwrap(), DatasetFormat::Auto, &[]).unwrap_err().body.code;
-    assert_eq!(code(&dir.join("nope")), "path_not_found");
-    assert_eq!(code(&dir), "unknown_format");
+    assert_eq!((code(&dir.join("nope")).as_str(), code(&dir).as_str()), ("path_not_found", "unknown_format"));
     write(dir.join("data.yaml"), "train: images\nnc: 2\nnames: [a]\n").unwrap();
     assert_eq!(code(&dir), "invalid_dataset");
 }

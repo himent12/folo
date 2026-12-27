@@ -312,10 +312,44 @@ impl RealStore {
         }
     }
 
-    /// Sets inference/validation precision (default `F32`).
-    pub fn precision(mut self, precision: folo_vision::Precision) -> RealStore {
-        self.precision = precision;
-        self
+    crate::util::delegate_methods! {
+        /// Sets inference/validation precision (default `F32`).
+        pub fn precision(mut self, precision: folo_vision::Precision) -> RealStore => { self.precision = precision; self };
+        /// Test support: trains world models with `WorldScale::TinyTest` for fast CPU integration tests.
+        #[doc(hidden)]
+        pub fn tiny_world_scale(self, on: bool) -> RealStore => { self.worlds.set_tiny_scale(on); self };
+        /// Enable the private one-job exchange on a provisioned Colab worker.
+        #[doc(hidden)]
+        pub fn colab_swarm_worker(self, enabled: bool) -> RealStore => { if enabled { self.runs.swarm.get_or_init(|| Arc::new(crate::SwarmWorker::new(false))); } self };
+        /// In-process integration tests only, permitting ephemeral IPv4 loopback peers.
+        #[doc(hidden)]
+        pub fn loopback_swarm_worker(self) -> RealStore => { self.runs.swarm.get_or_init(|| Arc::new(crate::SwarmWorker::new(true))); self };
+        /// Overrides GPU pool and predictor idle release timeouts.
+        pub fn gpu_idle_release(self, pool: Duration, predictors: Duration) -> RealStore => { self.idle.release_after_ms.store(pool.as_millis() as u64, Ordering::Relaxed); self.idle.predictors_after_ms.store(predictors.as_millis() as u64, Ordering::Relaxed); self };
+        /// Overrides upload session idle timeout.
+        pub fn upload_idle(self, idle: Duration) -> RealStore => { self.uploads.set_idle(idle); self };
+        /// Test support: pauses training runs after each epoch while `on` is true.
+        #[doc(hidden)]
+        pub fn hold_runs_after_epochs(&self, on: bool) => self.runs.hold_after_epochs(on);
+        /// Overrides the timeout for open external benchmark entries.
+        pub fn bench_open_timeout(self, timeout: Duration) -> RealStore => { if let Some(b) = &self.benches { b.set_open_timeout(timeout); } self };
+        /// Test support: runs one open-benchmark expiry sweep at `now`.
+        #[doc(hidden)]
+        pub fn expire_bench_entries_at(&self, now: Instant) => if let Some(b) = &self.benches { b.expire_open_entries_at(now); };
+        /// Test support: holds benchmark model entries before grading while `on` is true.
+        #[doc(hidden)]
+        pub fn hold_bench_entries(&self, on: bool) => if let Some(b) = &self.benches { b.hold_entries(on); };
+        /// Test support: replaces labeling agents with scripted ones.
+        #[doc(hidden)]
+        pub fn label_agents(mut self, agents: Vec<Arc<dyn crate::label::Agent>>) -> RealStore => { self.labeler.set_agents(agents); self };
+        /// Test support: overrides labeling save interval.
+        #[doc(hidden)]
+        pub fn label_save_every(mut self, every: Duration) -> RealStore => { self.labeler.set_save_every(every); self };
+        /// Test support: overrides labeling transient fault backoff.
+        #[doc(hidden)]
+        pub fn label_transient_backoff(mut self, backoff: Duration) -> RealStore => { self.labeler.set_transient_backoff(backoff); self };
+        /// Overrides the dataset fingerprint re-check interval.
+        pub fn recheck_every(mut self, every: Duration) -> RealStore => { self.recheck_every = every; self };
     }
 
     /// Sets default inference/eval device (`auto`, `cpu`, `gpu:<n>`).
@@ -329,102 +363,9 @@ impl RealStore {
         self
     }
 
-    /// Test support: trains world models with `WorldScale::TinyTest` for fast CPU integration tests.
-    #[doc(hidden)]
-    pub fn tiny_world_scale(self, on: bool) -> RealStore {
-        self.worlds.set_tiny_scale(on);
-        self
-    }
-
     /// Lists downloaded published weights under `dir` as models.
     pub fn published_weights(mut self, dir: impl Into<PathBuf>) -> RealStore {
         self.models.set_published(Some(dir.into()));
-        self
-    }
-
-    /// Enable the private one-job exchange on a provisioned Colab worker.
-    #[doc(hidden)]
-    pub fn colab_swarm_worker(self, enabled: bool) -> RealStore {
-        if enabled {
-            self.runs.swarm.get_or_init(|| Arc::new(crate::SwarmWorker::new(false)));
-        }
-        self
-    }
-
-    /// In-process integration tests only, permitting ephemeral IPv4 loopback peers.
-    #[doc(hidden)]
-    pub fn loopback_swarm_worker(self) -> RealStore {
-        self.runs.swarm.get_or_init(|| Arc::new(crate::SwarmWorker::new(true)));
-        self
-    }
-
-    /// Overrides GPU pool and predictor idle release timeouts.
-    pub fn gpu_idle_release(self, pool: Duration, predictors: Duration) -> RealStore {
-        self.idle.release_after_ms.store(pool.as_millis() as u64, Ordering::Relaxed);
-        self.idle.predictors_after_ms.store(predictors.as_millis() as u64, Ordering::Relaxed);
-        self
-    }
-
-    /// Overrides upload session idle timeout.
-    pub fn upload_idle(self, idle: Duration) -> RealStore {
-        self.uploads.set_idle(idle);
-        self
-    }
-
-    /// Test support: pauses training runs after each epoch while `on` is true.
-    #[doc(hidden)]
-    pub fn hold_runs_after_epochs(&self, on: bool) {
-        self.runs.hold_after_epochs(on);
-    }
-
-    /// Overrides the timeout for open external benchmark entries.
-    pub fn bench_open_timeout(self, timeout: Duration) -> RealStore {
-        if let Some(benches) = &self.benches {
-            benches.set_open_timeout(timeout);
-        }
-        self
-    }
-
-    /// Test support: runs one open-benchmark expiry sweep at `now`.
-    #[doc(hidden)]
-    pub fn expire_bench_entries_at(&self, now: Instant) {
-        if let Some(benches) = &self.benches {
-            benches.expire_open_entries_at(now);
-        }
-    }
-
-    /// Test support: holds benchmark model entries before grading while `on` is true.
-    #[doc(hidden)]
-    pub fn hold_bench_entries(&self, on: bool) {
-        if let Some(benches) = &self.benches {
-            benches.hold_entries(on);
-        }
-    }
-
-    /// Test support: replaces labeling agents with scripted ones.
-    #[doc(hidden)]
-    pub fn label_agents(mut self, agents: Vec<Arc<dyn crate::label::Agent>>) -> RealStore {
-        self.labeler.set_agents(agents);
-        self
-    }
-
-    /// Test support: overrides labeling save interval.
-    #[doc(hidden)]
-    pub fn label_save_every(mut self, every: Duration) -> RealStore {
-        self.labeler.set_save_every(every);
-        self
-    }
-
-    /// Test support: overrides labeling transient fault backoff.
-    #[doc(hidden)]
-    pub fn label_transient_backoff(mut self, backoff: Duration) -> RealStore {
-        self.labeler.set_transient_backoff(backoff);
-        self
-    }
-
-    /// Overrides the dataset fingerprint re-check interval.
-    pub fn recheck_every(mut self, every: Duration) -> RealStore {
-        self.recheck_every = every;
         self
     }
 }

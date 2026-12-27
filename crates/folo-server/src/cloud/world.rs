@@ -76,17 +76,11 @@ struct WorldRelease {
 }
 
 impl WorldRelease {
-    fn new(core: Arc<Core>, entry: Arc<WorldRunEntry>) -> Self {
-        Self { core, entry, instance: None, done: false }
-    }
-    fn arm(&mut self, id: &str) {
-        self.instance = Some(id.to_string());
-    }
-    fn disarm(&mut self) {
-        self.instance = None;
-    }
-    fn finish(mut self) {
-        self.release();
+    crate::util::delegate_methods! {
+        fn new(core: Arc<Core>, entry: Arc<WorldRunEntry>) -> Self => Self { core, entry, instance: None, done: false };
+        fn arm(&mut self, id: &str) => { self.instance = Some(id.to_string()); };
+        fn disarm(&mut self) => { self.instance = None; };
+        fn finish(mut self) => self.release();
     }
 
     fn release(&mut self) {
@@ -150,11 +144,17 @@ impl WorldExec {
         }
     }
 
-    fn info(&self, msg: impl Into<String>) {
-        self.entry.log(LogLevel::Info, msg);
-    }
-    fn warn(&self, msg: impl Into<String>) {
-        self.entry.log(LogLevel::Warn, msg);
+    crate::util::delegate_methods! {
+        fn offer(&self) -> CloudOffer => self.entry.run().cloud.map(|c| c.offer).expect("a cloud world run has its offer");
+        fn limit(&self) -> Duration => run_limit(&self.core, self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours));
+        fn hours(&self) -> String => format_hours(&self.core, self.entry.run().config.compute.map_or(0.0, |c| c.max_hours));
+        fn past_deadline(&self) -> bool => self.deadline.is_some_and(|d| unix_now() >= d);
+        fn is_stopping(&self) -> bool => self.entry.stop_requested() || self.entry.run().status == RunStatus::Stopping;
+        fn instance_ended(&self) -> bool => is_instance_ended(&self.core, self.instance_id.as_deref());
+        fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> => if self.core.halt.pause(d) { Err(WorldHalt::Stopped("stopped because the server is shutting down".into())) } else { Ok(()) };
+        fn arm_deadline(&mut self) => { let dl = unix_now() + self.limit().as_secs_f64(); self.deadline = Some(dl); self.entry.update_cloud(|c| c.deadline = Some(rfc3339(dl))); };
+        fn info(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Info, msg);
+        fn warn(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Warn, msg);
     }
 
     fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
@@ -162,40 +162,6 @@ impl WorldExec {
             self.entry.update_cloud(|c| c.progress = Some(p));
             *shown = Some(Instant::now());
         }
-    }
-
-    fn offer(&self) -> CloudOffer {
-        self.entry.run().cloud.map(|c| c.offer).expect("a cloud world run has its offer")
-    }
-    fn limit(&self) -> Duration {
-        run_limit(
-            &self.core,
-            self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours),
-        )
-    }
-    fn hours(&self) -> String {
-        format_hours(&self.core, self.entry.run().config.compute.map_or(0.0, |c| c.max_hours))
-    }
-    fn arm_deadline(&mut self) {
-        let dl = unix_now() + self.limit().as_secs_f64();
-        self.deadline = Some(dl);
-        self.entry.update_cloud(|c| c.deadline = Some(rfc3339(dl)));
-    }
-    fn past_deadline(&self) -> bool {
-        self.deadline.is_some_and(|d| unix_now() >= d)
-    }
-    fn is_stopping(&self) -> bool {
-        self.entry.stop_requested() || self.entry.run().status == RunStatus::Stopping
-    }
-    fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> {
-        if self.core.halt.pause(d) {
-            Err(WorldHalt::Stopped("stopped because the server is shutting down".into()))
-        } else {
-            Ok(())
-        }
-    }
-    fn instance_ended(&self) -> bool {
-        is_instance_ended(&self.core, self.instance_id.as_deref())
     }
     fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
         let cost = sum_instance_costs(&self.core, &[], self.instance_id.as_deref());
@@ -716,45 +682,20 @@ impl WorldExec {
 
 impl CloudHost for WorldExec {
     type Halt = WorldHalt;
-    fn core(&self) -> &Core {
-        &self.core
-    }
-    fn connected(&self) -> &Connected {
-        &self.c
-    }
-    fn run_id(&self) -> &str {
-        self.entry.id()
-    }
-    fn offer(&self) -> CloudOffer {
-        WorldExec::offer(self)
-    }
-    fn token(&self) -> Option<&str> {
-        self.token.as_deref()
-    }
-    fn info(&self, msg: impl Into<String>) {
-        WorldExec::info(self, msg);
-    }
-    fn warn(&self, msg: impl Into<String>) {
-        WorldExec::warn(self, msg);
-    }
-    fn phase(&self, phase: CloudPhase, msg: impl Into<String>) {
-        WorldExec::phase(self, phase, msg);
-    }
-    fn arm_deadline(&mut self) {
-        WorldExec::arm_deadline(self);
-    }
-    fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), WorldHalt> {
-        WorldExec::arm_deadline(self);
-        Ok((self.deadline, self.limit()))
-    }
-    fn interrupted(&self) -> std::result::Result<(), WorldHalt> {
-        WorldExec::interrupted(self)
-    }
-    fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> {
-        WorldExec::wait(self, d)
-    }
-    fn fail(&self, code: &str, msg: String) -> WorldHalt {
-        failed(code, msg)
+    crate::util::delegate_methods! {
+        fn info(&self, msg: impl Into<String>) => WorldExec::info(self, msg);
+        fn warn(&self, msg: impl Into<String>) => WorldExec::warn(self, msg);
+        fn phase(&self, phase: CloudPhase, msg: impl Into<String>) => WorldExec::phase(self, phase, msg);
+        fn arm_deadline(&mut self) => WorldExec::arm_deadline(self);
+        fn ensure_deadline(&mut self) -> std::result::Result<(Option<f64>, Duration), WorldHalt> => { WorldExec::arm_deadline(self); Ok((self.deadline, self.limit())) };
+        fn core(&self) -> &Core => &self.core;
+        fn connected(&self) -> &Connected => &self.c;
+        fn run_id(&self) -> &str => self.entry.id();
+        fn offer(&self) -> CloudOffer => WorldExec::offer(self);
+        fn token(&self) -> Option<&str> => self.token.as_deref();
+        fn interrupted(&self) -> std::result::Result<(), WorldHalt> => WorldExec::interrupted(self);
+        fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> => WorldExec::wait(self, d);
+        fn fail(&self, code: &str, msg: String) -> WorldHalt => failed(code, msg);
     }
 }
 

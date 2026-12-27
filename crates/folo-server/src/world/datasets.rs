@@ -19,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::error::{Error, Result};
-use crate::index::{data_error, requested_path, write_atomic};
+use crate::index::{data_error, requested_path};
 use crate::store::ImageData;
-use crate::util::{claim_dir, fnv1a, lock_m, read_rw, rfc3339, slug, unique_id, unix_now, write_rw};
+use crate::util::{
+    claim_dir, fnv1a, lock_m, read_rw, rfc3339, slug, trimmed, unique_id, unix_now, write_pretty, write_rw,
+};
 
 use super::{
     WorldEpisodeQuery, action_space_to_api, encode_png, err_dataset_not_found, err_episode_not_found,
@@ -134,10 +136,7 @@ impl WorldDatasets {
     }
 
     fn persist(&self, records: &[DatasetRecord]) -> Result<()> {
-        let path = self.root.join(REGISTRY_FILE);
-        let bytes = serde_json::to_vec_pretty(&RegistryFile { datasets: records.to_vec() })
-            .map_err(|e| Error::internal(format!("serializing world dataset registry: {e}")))?;
-        write_atomic(&path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+        write_pretty(&self.root.join(REGISTRY_FILE), &RegistryFile { datasets: records.to_vec() })
     }
 
     /// Lists all registered world datasets, oldest first, without `stats`.
@@ -154,12 +153,8 @@ impl WorldDatasets {
         }
         let loaded = open_world_checked(Path::new(&requested_path(&req.path)?), req.format)?;
         let stats = build_api_stats(&loaded)?;
-        let name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| loaded.root.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()))
+        let name = trimmed(req.name.as_deref())
+            .or_else(|| trimmed(loaded.root.file_name().and_then(|s| s.to_str())))
             .unwrap_or("world-dataset")
             .to_string();
         self.insert_record(name, &loaded, loaded.manifest.environment.clone(), stats)
@@ -505,7 +500,7 @@ fn build_api_stats(loaded: &LoadedWorldDataset) -> Result<WorldDatasetStats> {
     })
 }
 
-fn find_episode<'a>(
+pub(crate) fn find_episode<'a>(
     loaded: &'a LoadedWorldDataset,
     dataset_id: &str,
     episode_id: &str,

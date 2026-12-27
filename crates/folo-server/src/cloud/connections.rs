@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use axum::http::StatusCode;
 use folo_api::{CloudConnection, CloudConnectionStatus, CloudProvider};
 use folo_cloud::{Account, Values};
 use serde::{Deserialize, Serialize};
@@ -127,7 +126,7 @@ impl Connections {
         let bytes = match std::fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConnectionsFile::default()),
-            Err(e) => return Err(Error::io(format!("reading {}: {e}", self.path.display()))),
+            Err(e) => return Err(Error::io_at("reading", &self.path, e)),
         };
         serde_json::from_slice(&bytes).map_err(|e| {
             Error::internal(format!("{} is malformed: {e}", self.path.display()))
@@ -159,11 +158,7 @@ impl Connections {
     ) -> Result<Stored> {
         let name = name.trim();
         if name.chars().count() > MAX_NAME_CHARS {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_body",
-                format!("name must be at most {MAX_NAME_CHARS} characters"),
-            ));
+            return Err(Error::invalid_body(format!("name must be at most {MAX_NAME_CHARS} characters")));
         }
         self.modify(|file| {
             let taken = |n: &str| file.connections.iter().any(|c| c.name == n);

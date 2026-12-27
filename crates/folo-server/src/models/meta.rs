@@ -37,20 +37,17 @@ pub struct FileMeta {
     pub fused: Option<bool>,
 }
 
-pub(super) fn precision(dtype: Option<&str>) -> Option<ModelPrecision> {
-    match dtype? {
-        "F32" => Some(ModelPrecision::F32),
-        "F16" => Some(ModelPrecision::F16),
-        _ => None,
-    }
-}
-
-pub(super) fn fused(fused: Option<&str>) -> Option<bool> {
-    match fused {
-        None | Some("false") => Some(false),
-        Some("true") => Some(true),
-        Some(_) => None,
-    }
+crate::util::delegate_methods! {
+    pub(super) fn precision(dtype: Option<&str>) -> Option<ModelPrecision> => match dtype? { "F32" => Some(ModelPrecision::F32), "F16" => Some(ModelPrecision::F16), _ => None };
+    pub(super) fn fused(fused: Option<&str>) -> Option<bool> => match fused { None | Some("false") => Some(false), Some("true") => Some(true), Some(_) => None };
+    pub(super) fn trained_with(train: Option<&String>) -> Option<TrainedWith> => { let t: TrainMeta = serde_json::from_str(train?).ok()?; Some(TrainedWith { amp: t.amp, imgsz: t.imgsz, epochs: t.epochs }) };
+    pub(crate) fn gflops_640(arch: Arch) -> f64 => match arch { Arch::N => 6.54, Arch::S => 21.59, Arch::M => 68.10, Arch::L => 87.15, Arch::X => 195.27 };
+    /// GFLOPs per image at `imgsz` for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
+    pub fn flops_g_for(arch_name: &str, spec: u32, fallback: Arch, imgsz: u32) -> f64 => scaled_flops(gflops_640_for(arch_name, spec, fallback), imgsz);
+    fn scaled_flops(at_640: f64, imgsz: u32) -> f64 => (at_640 * (imgsz as f64 / 640.0).powi(2) * 100.0).round() / 100.0;
+    fn is_buffer(name: &str) -> bool => name.ends_with("running_mean") || name.ends_with("running_var") || name.ends_with("num_batches_tracked");
+    /// Stable 8-hex-digit id (`m_xxxxxxxx`) for a `.folo` file under `<data dir>/models`.
+    pub fn file_model_id(path: &Path) -> String => { let h = fnv1a(path.to_string_lossy().as_bytes()); format!("m_{:08x}", (h >> 32) as u32 ^ h as u32) };
 }
 
 #[derive(Deserialize)]
@@ -59,21 +56,6 @@ struct TrainMeta {
     amp: bool,
     imgsz: u32,
     epochs: u32,
-}
-
-pub(super) fn trained_with(train: Option<&String>) -> Option<TrainedWith> {
-    let t: TrainMeta = serde_json::from_str(train?).ok()?;
-    Some(TrainedWith { amp: t.amp, imgsz: t.imgsz, epochs: t.epochs })
-}
-
-pub(crate) fn gflops_640(arch: Arch) -> f64 {
-    match arch {
-        Arch::N => 6.54,
-        Arch::S => 21.59,
-        Arch::M => 68.10,
-        Arch::L => 87.15,
-        Arch::X => 195.27,
-    }
 }
 
 pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 {
@@ -86,20 +68,6 @@ pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 
         _ => return gflops_640(fallback),
     };
     if spec == folo_nn::io::FOLO2_SPEC_LEGACY { legacy } else { compact }
-}
-
-/// GFLOPs per image at `imgsz` for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.
-pub fn flops_g_for(arch_name: &str, spec: u32, fallback: Arch, imgsz: u32) -> f64 {
-    scaled_flops(gflops_640_for(arch_name, spec, fallback), imgsz)
-}
-
-fn scaled_flops(at_640: f64, imgsz: u32) -> f64 {
-    let g = at_640 * (imgsz as f64 / 640.0).powi(2);
-    (g * 100.0).round() / 100.0
-}
-
-fn is_buffer(name: &str) -> bool {
-    name.ends_with("running_mean") || name.ends_with("running_var") || name.ends_with("num_batches_tracked")
 }
 
 pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
@@ -252,12 +220,6 @@ pub fn model_of(
         fused: meta.fused,
         v2: meta.v2,
     }
-}
-
-/// Stable 8-hex-digit id (`m_xxxxxxxx`) for a `.folo` file under `<data dir>/models`.
-pub fn file_model_id(path: &Path) -> String {
-    let h = fnv1a(path.to_string_lossy().as_bytes());
-    format!("m_{:08x}", (h >> 32) as u32 ^ h as u32)
 }
 
 #[cfg(test)]

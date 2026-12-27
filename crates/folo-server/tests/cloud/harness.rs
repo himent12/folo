@@ -207,52 +207,20 @@ impl TestCloud {
         })
     }
 
-    pub(super) fn fail(&self, call: Call, fault: Fault, times: usize) {
-        self.script.lock().unwrap().faults.push((call, fault, times));
-    }
-    pub(super) fn clear(&self, call: Call) {
-        self.script.lock().unwrap().faults.retain(|f| f.0 != call);
-    }
-    pub(super) fn hold(&self, call: Call) {
-        self.hold_after(call, 0);
-    }
-    pub(super) fn hold_after(&self, call: Call, count: usize) {
-        self.script.lock().unwrap().held.insert(call, count);
-    }
-    pub(super) fn release(&self, call: Call) {
-        self.script.lock().unwrap().held.remove(&call);
-        self.released.notify_all();
-    }
-    pub(super) fn calls(&self, call: Call) -> usize {
-        self.script.lock().unwrap().calls.iter().filter(|c| c.0 == call).count()
-    }
-    pub(super) fn calls_with(&self, call: Call, arg: &str) -> usize {
-        self.script.lock().unwrap().calls.iter().filter(|c| c.0 == call && c.1 == arg).count()
-    }
-    pub(super) fn live(&self) -> usize {
-        self.script.lock().unwrap().instances.values().filter(|i| i.live.is_some()).count()
-    }
-    pub(super) fn worker(&self, n: usize) -> Arc<RealStore> {
-        self.script.lock().unwrap().instances.values().nth(n).expect("launched").store.clone()
-    }
-    pub(super) fn hold_epochs(&self, on: bool) {
-        self.hold_epochs.store(on, Ordering::SeqCst);
-        for i in self.script.lock().unwrap().instances.values() {
-            i.store.hold_runs_after_epochs(on);
-        }
-    }
-    pub(super) fn script_find(&self, name: &str, fails: &[usize], hides: &[usize]) {
-        let mut s = self.script.lock().unwrap();
-        s.find_fails.insert(name.into(), fails.to_vec());
-        s.find_hides.insert(name.into(), hides.to_vec());
-    }
-    pub(super) fn hide(&self, name: &str, hidden: bool) {
-        let mut s = self.script.lock().unwrap();
-        if hidden {
-            s.hidden.insert(name.into());
-        } else {
-            s.hidden.remove(name);
-        }
+    crate::test_fns! {
+        pub(super) fn fail(&self, call: Call, fault: Fault, times: usize) => self.script.lock().unwrap().faults.push((call, fault, times));
+        pub(super) fn clear(&self, call: Call) => self.script.lock().unwrap().faults.retain(|f| f.0 != call);
+        pub(super) fn hold(&self, call: Call) => self.hold_after(call, 0);
+        pub(super) fn hold_after(&self, call: Call, count: usize) => { self.script.lock().unwrap().held.insert(call, count); };
+        pub(super) fn release(&self, call: Call) => { self.script.lock().unwrap().held.remove(&call); self.released.notify_all(); };
+        pub(super) fn calls(&self, call: Call) -> usize => self.script.lock().unwrap().calls.iter().filter(|c| c.0 == call).count();
+        pub(super) fn calls_with(&self, call: Call, arg: &str) -> usize => self.script.lock().unwrap().calls.iter().filter(|c| c.0 == call && c.1 == arg).count();
+        pub(super) fn live(&self) -> usize => self.script.lock().unwrap().instances.values().filter(|i| i.live.is_some()).count();
+        pub(super) fn worker(&self, n: usize) -> Arc<RealStore> => self.script.lock().unwrap().instances.values().nth(n).expect("launched").store.clone();
+        pub(super) fn hold_epochs(&self, on: bool) => { self.hold_epochs.store(on, Ordering::SeqCst); for i in self.script.lock().unwrap().instances.values() { i.store.hold_runs_after_epochs(on); } };
+        pub(super) fn script_find(&self, name: &str, fails: &[usize], hides: &[usize]) => { let mut s = self.script.lock().unwrap(); s.find_fails.insert(name.into(), fails.to_vec()); s.find_hides.insert(name.into(), hides.to_vec()); };
+        pub(super) fn hide(&self, name: &str, hidden: bool) => { let mut s = self.script.lock().unwrap(); if hidden { s.hidden.insert(name.into()); } else { s.hidden.remove(name); } };
+        pub(super) fn kill(&self, n: usize) => { let r = self.script.lock().unwrap().instances.keys().nth(n).expect("launched").clone(); self.stop_instance(&r); };
     }
     pub(super) fn launch_raw(&self, name: &str, lifetime_s: u64) -> String {
         let values = Values::from(BTreeMap::from([("api_key".into(), SECRET.into())]));
@@ -297,11 +265,6 @@ impl TestCloud {
             store
         };
         store.shutdown();
-    }
-
-    pub(super) fn kill(&self, n: usize) {
-        let r = self.script.lock().unwrap().instances.keys().nth(n).expect("launched").clone();
-        self.stop_instance(&r);
     }
 }
 
@@ -573,8 +536,20 @@ pub(super) struct Env {
 }
 
 impl Env {
-    pub(super) fn new(tag: &str) -> Self {
-        Self::tuning(tag, |_| {})
+    crate::test_fns! {
+        pub(super) fn new(tag: &str) -> Self => Self::tuning(tag, |_| {});
+        pub(super) fn start(&self, epochs: u32) -> Run => self.store.create_run(cloud_run(&self.ds, &self.conn.id, epochs)).unwrap();
+        pub(super) fn start_opts(&self, epochs: u32, opts: RunOptions) -> Run => self.store.create_run_with_options(cloud_run(&self.ds, &self.conn.id, epochs), opts).unwrap();
+        pub(super) fn run(&self, id: &str) -> Run => run_of(&self.store, id);
+        pub(super) fn finish(&self, id: &str) -> Run => finished(&self.store, id);
+        pub(super) fn metrics(&self, id: &str) -> RunMetrics => self.store.run_metrics(id, &MetricsQuery::default()).unwrap();
+        pub(super) fn logged(&self, id: &str, part: &str) -> bool => logged(&self.store, id, part);
+        pub(super) fn instances(&self) -> Vec<CloudInstance> => self.store.cloud_instances().unwrap();
+        pub(super) fn instance(&self, id: &str) -> Option<CloudInstance> => self.instances().into_iter().find(|i| i.id == id);
+        pub(super) fn wait_synced(&self, id: &str) -> String => until("synced", || self.run(id).cloud.and_then(|c| c.synced));
+        pub(super) fn weights(&self, id: &str) -> PathBuf => self.home.join("runs").join(id).join("weights");
+        pub(super) fn wait_training(&self, id: &str, n: usize) => until(&format!("worker {n} training"), || (self.cloud.calls(Call::Launch) >= n && phase(&self.run(id)) == CloudPhase::Training).then_some(()));
+        pub(super) fn start_synced(&self, epochs: u32) -> Run => { self.cloud.hold_epochs(true); let run = self.start(epochs); self.wait_synced(&run.id); run };
     }
     pub(super) fn tuning(tag: &str, f: impl FnOnce(&mut Tuning)) -> Self {
         no_gpu();
@@ -586,48 +561,6 @@ impl Env {
         let store = plane(&home, &cloud, tuning);
         let (ds, conn) = (dataset(&store), connect(&store));
         Self { store, cloud, ds, conn, home, dir }
-    }
-    pub(super) fn start(&self, epochs: u32) -> Run {
-        self.store.create_run(cloud_run(&self.ds, &self.conn.id, epochs)).unwrap()
-    }
-    pub(super) fn start_opts(&self, epochs: u32, opts: RunOptions) -> Run {
-        self.store.create_run_with_options(cloud_run(&self.ds, &self.conn.id, epochs), opts).unwrap()
-    }
-    pub(super) fn run(&self, id: &str) -> Run {
-        run_of(&self.store, id)
-    }
-    pub(super) fn finish(&self, id: &str) -> Run {
-        finished(&self.store, id)
-    }
-    pub(super) fn metrics(&self, id: &str) -> RunMetrics {
-        self.store.run_metrics(id, &MetricsQuery::default()).unwrap()
-    }
-    pub(super) fn logged(&self, id: &str, part: &str) -> bool {
-        logged(&self.store, id, part)
-    }
-    pub(super) fn instances(&self) -> Vec<CloudInstance> {
-        self.store.cloud_instances().unwrap()
-    }
-    pub(super) fn instance(&self, id: &str) -> Option<CloudInstance> {
-        self.instances().into_iter().find(|i| i.id == id)
-    }
-    pub(super) fn wait_synced(&self, id: &str) -> String {
-        until("synced", || self.run(id).cloud.and_then(|c| c.synced))
-    }
-    pub(super) fn weights(&self, id: &str) -> PathBuf {
-        self.home.join("runs").join(id).join("weights")
-    }
-    pub(super) fn wait_training(&self, id: &str, n: usize) {
-        until(&format!("worker {n} training"), || {
-            (self.cloud.calls(Call::Launch) >= n && phase(&self.run(id)) == CloudPhase::Training)
-                .then_some(())
-        });
-    }
-    pub(super) fn start_synced(&self, epochs: u32) -> Run {
-        self.cloud.hold_epochs(true);
-        let run = self.start(epochs);
-        self.wait_synced(&run.id);
-        run
     }
     pub(super) fn assert_lost(&self, id: &str, launches: usize, needle: &str) -> Run {
         let done = self.finish(id);
@@ -644,30 +577,16 @@ impl Env {
 pub(super) fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
     wait_sync(what, TIMEOUT, f)
 }
-pub(super) fn wait_lock(home: &Path, id: &str) {
-    let l = home.join("runs").join(id).join("cloud.lock");
-    until("run let go", || std::fs::File::open(&l).ok()?.try_lock().ok());
-}
-pub(super) fn run_of(store: &RealStore, id: &str) -> Run {
-    store.get_run(id).unwrap()
-}
-pub(super) fn phase(r: &Run) -> CloudPhase {
-    r.cloud.as_ref().expect("cloud run").phase
-}
-pub(super) fn log_of(store: &RealStore, id: &str) -> Vec<LogLine> {
-    store.run_logs(id, &LogsQuery::last(5000)).unwrap().lines
-}
-pub(super) fn logged(store: &RealStore, id: &str, part: &str) -> bool {
-    log_of(store, id).iter().any(|l| l.message.contains(part))
-}
-pub(super) fn steps(m: &RunMetrics) -> Vec<u64> {
-    m.steps.iter().map(|s| s.step).collect()
-}
-pub(super) fn epochs(m: &RunMetrics) -> Vec<u32> {
-    m.epochs.iter().map(|e| e.epoch).collect()
-}
-pub(super) fn resume(store: &RealStore, id: &str, extra: Value) -> Run {
-    store.resume_run(id, extra.as_object().unwrap()).unwrap()
+crate::test_fns! {
+    pub(super) fn wait_lock(home: &Path, id: &str) => { let l = home.join("runs").join(id).join("cloud.lock"); until("run let go", || std::fs::File::open(&l).ok()?.try_lock().ok()); };
+    pub(super) fn run_of(store: &RealStore, id: &str) -> Run => store.get_run(id).unwrap();
+    pub(super) fn phase(r: &Run) -> CloudPhase => r.cloud.as_ref().expect("cloud run").phase;
+    pub(super) fn log_of(store: &RealStore, id: &str) -> Vec<LogLine> => store.run_logs(id, &LogsQuery::last(5000)).unwrap().lines;
+    pub(super) fn logged(store: &RealStore, id: &str, part: &str) -> bool => log_of(store, id).iter().any(|l| l.message.contains(part));
+    pub(super) fn steps(m: &RunMetrics) -> Vec<u64> => m.steps.iter().map(|s| s.step).collect();
+    pub(super) fn epochs(m: &RunMetrics) -> Vec<u32> => m.epochs.iter().map(|e| e.epoch).collect();
+    pub(super) fn resume(store: &RealStore, id: &str, extra: Value) -> Run => store.resume_run(id, extra.as_object().unwrap()).unwrap();
+    pub(super) fn unix_now() -> f64 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
 }
 
 pub(super) fn finished(store: &RealStore, id: &str) -> Run {
@@ -714,8 +633,4 @@ pub(super) fn rfc3339(secs: f64) -> String {
     let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", tod / 3600, (tod / 60) % 60, tod % 60)
-}
-
-pub(super) fn unix_now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
 }

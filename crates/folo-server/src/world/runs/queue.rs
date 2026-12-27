@@ -13,7 +13,7 @@ use crate::cloud::{self, WorldJob};
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::index::write_atomic;
-use crate::util::{fnv1a, unique_id, unix_now};
+use crate::util::{fnv1a, unique_id, unix_now, write_rw};
 
 use super::super::models::read_model_bytes;
 use super::super::{
@@ -42,33 +42,9 @@ impl WorldRuns {
         let id =
             unique_id("wrun", seed, |cand| list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists());
         let dir = self.dir.join(&id);
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| Error::io(format!("creating {}: {e}", self.dir.display())))?;
-        std::fs::create_dir(&dir).map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
-        let run = WorldRun {
-            id: id.clone(),
-            name: config.name.clone(),
-            status: RunStatus::Queued,
-            epochs: config.epochs,
-            config,
-            created: now(),
-            started: None,
-            finished: None,
-            epoch: 0,
-            step: 0,
-            steps_per_epoch: 0,
-            eta_s: None,
-            best: None,
-            device,
-            model_id: None,
-            error: None,
-            error_code: None,
-            queue_position: None,
-            dataset_name: Some(ds_name),
-            cloud,
-            has_checkpoint: false,
-            has_best: false,
-        };
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_at("creating", &self.dir, e))?;
+        std::fs::create_dir(&dir).map_err(|e| Error::io_at("creating", &dir, e))?;
+        let run = super::queued_world_run(id.clone(), config, device, Some(ds_name), now(), cloud);
         Ok((Arc::new(WorldRunEntry::new(id, dir.clone(), WorldRunFile { run, dataset_path: ds_path })), dir))
     }
 
@@ -110,7 +86,7 @@ impl WorldRuns {
             let run_cloud = cloud::run_cloud(&compute, &connected, offer);
 
             let entry = {
-                let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
+                let mut list = write_rw(&self.list);
                 self.queue.lock().check_open()?;
                 let (entry, dir) =
                     self.allocate_entry(&list, config, ds.name.clone(), ds.path, dev_desc, Some(run_cloud))?;
@@ -147,7 +123,7 @@ impl WorldRuns {
         self.queue.ensure_worker(self, "folo-world-runs", "world", Self::work)?;
 
         let (entry, pos, out) = {
-            let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
+            let mut list = write_rw(&self.list);
             let (entry, dir) = self.allocate_entry(&list, config, ds.name, ds.path, dev_desc, None)?;
             // Canonical lock order: list -> entry.state -> queue.
             let enqueue = (|| -> Result<(u32, WorldRun)> {

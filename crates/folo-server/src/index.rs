@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use axum::http::StatusCode;
 use folo_api::{
@@ -15,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::store::{ImageData, ImageQuery, IssueQuery};
 #[cfg(test)]
 use crate::util::STORE_RETRY;
-use crate::util::fnv1a;
+use crate::util::{delegate_methods, fnv1a, mtime_nanos};
 
 pub mod links;
 
@@ -38,10 +37,6 @@ pub struct Fingerprint {
     pub bytes: u64,
     /// FNV-1a over `(path, size, mtime)` of each file, in sorted path order (hex).
     pub hash: String,
-}
-
-fn mtime_nanos(md: &std::fs::Metadata) -> u128 {
-    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
 impl Fingerprint {
@@ -226,10 +221,10 @@ pub fn data_error(e: folo_data::DataError, path: &str) -> Error {
                 }
             }
         }
-        DataError::Format(m) => Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", m),
+        DataError::Format(m) => Error::invalid_dataset(m),
         DataError::Unfinished(_) => Error::new(StatusCode::BAD_REQUEST, "dataset_unfinished", e.to_string())
             .hint(folo_data::unfinished::HINT),
-        DataError::Config(m) => Error::new(StatusCode::BAD_REQUEST, "invalid_body", m),
+        DataError::Config(m) => Error::invalid_body(m),
         e => Error::internal(e.to_string()),
     }
 }
@@ -405,12 +400,11 @@ pub fn preflight(path: &str, format: DatasetFormat) -> Result<()> {
 pub fn requested_path(raw: &str) -> Result<String> {
     let t = raw.trim();
     let t = ['"', '\''].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t).trim();
-    let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
     if t.is_empty() {
-        return Err(bad("path must not be empty".into()));
+        return Err(Error::invalid_body("path must not be empty"));
     }
     if !Path::new(t).is_absolute() {
-        return Err(bad(format!("'{t}' is not a full path")).hint(
+        return Err(Error::invalid_body(format!("'{t}' is not a full path")).hint(
             "use the folder's full path on the machine running folo serve, such as D:/data/my-dataset",
         ));
     }
@@ -636,14 +630,15 @@ impl Index {
         })
     }
 
-    /// A page of issues.
-    pub fn list_issues(&self, q: &IssueQuery) -> folo_api::IssuePage {
-        q.page(self.issues.iter())
-    }
-
-    /// True when the files under the watched folders match the fingerprint this index was built from.
-    pub fn is_fresh(&self) -> bool {
-        self.version == INDEX_VERSION && Fingerprint::of(&self.watched, &self.excluded) == self.fingerprint
+    delegate_methods! {
+        /// A page of issues.
+        pub fn list_issues(&self, q: &IssueQuery) -> folo_api::IssuePage => q.page(self.issues.iter());
+        /// True when the files under the watched folders match the fingerprint this index was built from.
+        pub fn is_fresh(&self) -> bool => self.version == INDEX_VERSION && Fingerprint::of(&self.watched, &self.excluded) == self.fingerprint;
+        /// The file of an image.
+        pub fn image_path(&self, image_id: &str) -> Result<PathBuf> => { let im = self.at(image_id)?; Ok(if Path::new(&im.file).is_absolute() { PathBuf::from(&im.file) } else { self.root.join(&im.file) }) };
+        /// Size and ground truth of an image.
+        pub fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> => { let im = self.at(image_id)?; Ok((im.width, im.height, im.boxes.clone())) };
     }
 
     fn at(&self, image_id: &str) -> Result<&IndexImage> {
@@ -653,12 +648,6 @@ impl Index {
             .filter(|i| i.to_string() == image_id)
             .and_then(|i| self.images.get(i))
             .ok_or_else(|| Error::not_found("image", image_id))
-    }
-
-    /// The file of an image.
-    pub fn image_path(&self, image_id: &str) -> Result<PathBuf> {
-        let im = self.at(image_id)?;
-        Ok(if Path::new(&im.file).is_absolute() { PathBuf::from(&im.file) } else { self.root.join(&im.file) })
     }
 
     fn split_slice(&self, split: Split) -> Option<(usize, &[IndexImage])> {
@@ -718,12 +707,6 @@ impl Index {
             }
         }
         ImagePage { total, images }
-    }
-
-    /// Size and ground truth of an image.
-    pub fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> {
-        let im = self.at(image_id)?;
-        Ok((im.width, im.height, im.boxes.clone()))
     }
 }
 

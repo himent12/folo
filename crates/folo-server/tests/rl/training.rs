@@ -84,14 +84,11 @@ async fn real_rl_training_from_omni_base_across_two_generated_envs() {
     assert_eq!(events.last().unwrap().1["status"].as_str(), Some("completed"), "events: {events:?}");
 
     let done = wait_rl_run_done(&c, &run.id).await;
-    assert_eq!(done.status, RlRunStatus::Done);
-    assert_eq!(done.iteration, 2);
-    assert_eq!(done.env_scores.len(), 2);
+    assert_eq!((done.status, done.iteration, done.env_scores.len()), (RlRunStatus::Done, 2, 2));
     let policy_id = done.policy_id.expect("saved policy id");
 
     let metrics: RlRunMetrics = c.get(&format!("/api/rl/runs/{}/metrics", run.id)).await;
-    assert_eq!(metrics.iterations.len(), 2);
-    assert_eq!(metrics.env_scores.len(), 2);
+    assert_eq!((metrics.iterations.len(), metrics.env_scores.len()), (2, 2));
 
     let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
     let (_ac, meta) = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
@@ -211,50 +208,22 @@ async fn real_rl_training_from_world_model_transfers_adapts_and_saves_policy() {
 
 async fn discrete_env(c: &Http, name: &str, actions: &[&str], res: u32, max_steps: u32) -> RlEnv {
     let spec = json!({
-        "name": name,
-        "description": "Validation test env",
-        "resolution": [res, res],
-        "fps": 15.0,
-        "max_steps": max_steps,
+        "name": name, "description": "Validation test env",
+        "resolution": [res, res], "fps": 15.0, "max_steps": max_steps,
         "action_space": { "kind": "discrete", "names": actions },
         "theme": { "background": [20, 24, 36], "accent": [60, 88, 124], "wall_color": [96, 108, 132], "style": "grid" },
         "player": { "class_name": "player", "shape": "circle", "color": [40, 220, 245], "radius": 0.05, "speed": 0.05, "start_pos": [0.5, 0.5], "hp": 3 },
         "walls": [],
-        "entities": [{
-            "class_name": "target",
-            "role": "target",
-            "shape": "diamond",
-            "color": [250, 210, 40],
-            "radius": 0.05,
-            "count": 2,
-            "respawn": true,
-            "motion": "static",
-            "speed": 0.0,
-            "spawn_region": "anywhere"
-        }],
-        "rules": {
-            "step_reward": 0.0,
-            "approach_class": "target",
-            "approach_weight": 0.5,
-            "contacts": [{ "with_class": "target", "reward": 1.0, "effect": "collect_respawn" }]
-        }
+        "entities": [{ "class_name": "target", "role": "target", "shape": "diamond", "color": [250, 210, 40], "radius": 0.05, "count": 2, "respawn": true, "motion": "static", "speed": 0.0, "spawn_region": "anywhere" }],
+        "rules": { "step_reward": 0.0, "approach_class": "target", "approach_weight": 0.5, "contacts": [{ "with_class": "target", "reward": 1.0, "effect": "collect_respawn" }] }
     });
     c.created("/api/rl/envs", json!({ "spec": spec })).await
 }
 
 // Validation deliberately omits the preset and horizon to exercise the server defaults.
 async fn invalid_run(c: &Http, base: &RlBaseModel, envs: &[impl serde::Serialize], extra: Value) -> ApiError {
-    let body = common::merge(
-        json!({
-            "base_model_id": base.id,
-            "env_ids": envs,
-            "iterations": 1,
-            "episodes_per_env": 1,
-            "device": "cpu"
-        }),
-        extra,
-    );
-    c.err_post("/api/rl/runs", body, 400, "invalid_config").await
+    let base_body = json!({ "base_model_id": base.id, "env_ids": envs, "iterations": 1, "episodes_per_env": 1, "device": "cpu" });
+    c.err_post("/api/rl/runs", common::merge(base_body, extra), 400, "invalid_config").await
 }
 
 #[tokio::test]

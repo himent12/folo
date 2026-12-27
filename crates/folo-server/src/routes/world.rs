@@ -37,21 +37,12 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WorldJson<T> {
     type Rejection = Error;
 
     async fn from_request(req: Request, state: &S) -> Result<Self> {
-        match axum::Json::<T>::from_request(req, state).await {
-            Ok(axum::Json(v)) => Ok(Self(v)),
-            Err(r) => Err(match r {
-                JsonRejection::MissingJsonContentType(_) => {
-                    Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", r.body_text())
-                }
-                JsonRejection::BytesRejection(_) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-                    Error::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", r.body_text())
-                }
-                JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
-                    Error::new(StatusCode::BAD_REQUEST, "invalid_body", r.body_text())
-                }
-                other => Error::from(other),
-            }),
-        }
+        axum::Json::<T>::from_request(req, state).await.map(|axum::Json(v)| Self(v)).map_err(|r| match r {
+            JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+                Error::invalid_body(r.body_text())
+            }
+            other => Error::from(other),
+        })
     }
 }
 

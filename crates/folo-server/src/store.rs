@@ -233,12 +233,8 @@ impl Weights {
 /// Rejects ONNX switches on a non-ONNX export.
 pub fn check_export(spec: &ExportSpec) -> Result<()> {
     if spec.format != folo_api::ExportFormat::Onnx && spec.onnx.any() {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_body",
-            "decode, dynamic and half only apply to format onnx",
-        )
-        .hint("folo-f16 is already the half-precision .folo export; leave the switches out"));
+        return Err(Error::invalid_body("decode, dynamic and half only apply to format onnx")
+            .hint("folo-f16 is already the half-precision .folo export; leave the switches out"));
     }
     Ok(())
 }
@@ -249,12 +245,8 @@ pub const MAX_RUN_NAME_CHARS: usize = 64;
 /// Rejects run names exceeding [`MAX_RUN_NAME_CHARS`].
 pub fn check_run_name(name: &str) -> Result<()> {
     if name.chars().count() > MAX_RUN_NAME_CHARS {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_config",
-            format!("name: must be at most {MAX_RUN_NAME_CHARS} characters"),
-        )
-        .hint("pick a shorter run name, or leave it empty for <dataset name>-<size>"));
+        return Err(Error::invalid_config(format!("name: must be at most {MAX_RUN_NAME_CHARS} characters"))
+            .hint("pick a shorter run name, or leave it empty for <dataset name>-<size>"));
     }
     Ok(())
 }
@@ -348,7 +340,7 @@ impl QueueMove {
     pub fn parse(req: folo_api::QueueRequest) -> Result<QueueMove> {
         use folo_api::QueueAction as A;
         let bad = |m: &str| {
-            Error::new(StatusCode::BAD_REQUEST, "invalid_body", m)
+            Error::invalid_body(m)
                 .hint(r#"send {"action": "top" | "up" | "down" | "bottom" | "start"} or {"position": 1}"#)
         };
         match (req.action, req.position) {
@@ -416,32 +408,20 @@ pub struct SseFrame {
 }
 
 impl SseFrame {
-    /// Builds a shared frame from an event name and JSON payload.
-    pub fn new(event: &'static str, data: impl Into<Arc<str>>) -> Self {
-        Self { event, data: data.into() }
-    }
-    /// Encodes a [`RunEvent`] for SSE broadcast.
-    pub fn run(ev: &RunEvent) -> Self {
-        Self::new(ev.name(), ev.data_json())
-    }
-    /// Encodes a [`folo_api::LabelEvent`] for SSE broadcast.
-    pub fn label(ev: &folo_api::LabelEvent) -> Self {
-        Self::new(ev.name(), ev.data_json())
-    }
-    /// Encodes a [`folo_api::BenchEvent`] for SSE broadcast.
-    pub fn bench(ev: &folo_api::BenchEvent) -> Self {
-        Self::new(ev.name(), ev.data_json())
-    }
-    /// Encodes a [`folo_api::WorldEvent`] for SSE broadcast.
-    pub fn world(ev: &folo_api::WorldEvent) -> Self {
-        Self::new(ev.name(), ev.data_json())
-    }
-    /// Encodes a [`folo_api::RlEvent`] for SSE broadcast.
-    pub fn rl(ev: &folo_api::RlEvent) -> Self {
-        Self::new(ev.name(), ev.data_json())
-    }
-    pub(crate) fn to_sse(&self) -> axum::response::sse::Event {
-        axum::response::sse::Event::default().event(self.event).data(self.data.as_ref())
+    crate::util::delegate_methods! {
+        /// Builds a shared frame from an event name and JSON payload.
+        pub fn new(event: &'static str, data: impl Into<Arc<str>>) -> Self => Self { event, data: data.into() };
+        /// Encodes a [`RunEvent`] for SSE broadcast.
+        pub fn run(ev: &RunEvent) -> Self => Self::new(ev.name(), ev.data_json());
+        /// Encodes a [`folo_api::LabelEvent`] for SSE broadcast.
+        pub fn label(ev: &folo_api::LabelEvent) -> Self => Self::new(ev.name(), ev.data_json());
+        /// Encodes a [`folo_api::BenchEvent`] for SSE broadcast.
+        pub fn bench(ev: &folo_api::BenchEvent) -> Self => Self::new(ev.name(), ev.data_json());
+        /// Encodes a [`folo_api::WorldEvent`] for SSE broadcast.
+        pub fn world(ev: &folo_api::WorldEvent) -> Self => Self::new(ev.name(), ev.data_json());
+        /// Encodes a [`folo_api::RlEvent`] for SSE broadcast.
+        pub fn rl(ev: &folo_api::RlEvent) -> Self => Self::new(ev.name(), ev.data_json());
+        pub(crate) fn to_sse(&self) -> axum::response::sse::Event => axum::response::sse::Event::default().event(self.event).data(self.data.as_ref());
     }
 }
 
@@ -468,6 +448,16 @@ pub(crate) fn weak_status_resync<T: Send + Sync + 'static>(
     })
 }
 
+/// Live SSE subscription to a status-resyncing run stream (world or RL runs).
+pub struct StatusSseSubscription {
+    /// The run's initial `status` frame (sent first).
+    pub initial: SseFrame,
+    /// Subsequent live pre-serialized frames.
+    pub stream: broadcast::Receiver<SseFrame>,
+    /// Atomic status snapshot and tail-positioned receiver for lag recovery.
+    pub resync: Option<RunSseResync>,
+}
+
 /// Live SSE subscription to a run's events with optional lag-recovery resync callback.
 pub struct RunSseSubscription {
     /// Initial `status` frame.
@@ -484,31 +474,23 @@ pub trait Store: Send + Sync + 'static {
     fn is_mock(&self) -> bool;
     /// GPUs to report in `/api/system`.
     fn gpus(&self) -> Vec<GpuInfo>;
-    /// Pre-enumerates GPU adapters so `/api/system` can overlap work with [`Store::capabilities`].
-    fn prepare_gpus(&self) {}
-    /// Device capabilities reported in `/api/system`.
-    fn capabilities(&self) -> Option<Capabilities> {
-        None
-    }
-    /// GPU buffer pool stats for `/api/system`.
-    fn gpu_pool(&self) -> Option<GpuPool> {
-        None
-    }
-    /// Data directory reported in `/api/system`.
-    fn data_dir(&self) -> Option<&Path> {
-        None
-    }
-    /// Store-dependent capability flags advertised in `/api/system`.
-    fn features(&self) -> &'static [&'static str] {
-        &[]
-    }
-    /// Throughput table (`GET /api/system/throughput`).
-    fn throughput(&self) -> Result<ThroughputTable> {
-        Err(Error::not_implemented("the throughput table"))
-    }
-    /// Estimates run duration (`POST /api/runs/estimate`).
-    fn estimate_run(&self, _config: TrainConfig) -> Result<RunEstimate> {
-        Err(Error::not_implemented("run estimates"))
+    crate::util::delegate_methods! {
+        /// Pre-enumerates GPU adapters so `/api/system` can overlap work with [`Store::capabilities`].
+        fn prepare_gpus(&self) => {};
+        /// Device capabilities reported in `/api/system`.
+        fn capabilities(&self) -> Option<Capabilities> => None;
+        /// GPU buffer pool stats for `/api/system`.
+        fn gpu_pool(&self) -> Option<GpuPool> => None;
+        /// Data directory reported in `/api/system`.
+        fn data_dir(&self) -> Option<&Path> => None;
+        /// Store-dependent capability flags advertised in `/api/system`.
+        fn features(&self) -> &'static [&'static str] => &[];
+        /// Throughput table (`GET /api/system/throughput`).
+        fn throughput(&self) -> Result<ThroughputTable> => Err(Error::not_implemented("the throughput table"));
+        /// Estimates run duration (`POST /api/runs/estimate`).
+        fn estimate_run(&self, _config: TrainConfig) -> Result<RunEstimate> => Err(Error::not_implemented("run estimates"));
+        /// Runs a short training/inference benchmark probe (`POST /api/system/benchmark`).
+        fn benchmark(&self, _req: BenchmarkRequest) -> Result<BenchmarkReport> => Err(Error::not_implemented("benchmark probes"));
     }
     /// Like [`Store::estimate_run`], with optional GPU auto-batch sizing.
     fn estimate_run_with_auto_batch(
@@ -518,9 +500,7 @@ pub trait Store: Send + Sync + 'static {
     ) -> Result<RunEstimate> {
         check_auto_batch_options(&auto_batch)?;
         if auto_batch.enabled && config.compute.is_some() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
+            return Err(Error::invalid_config(
                 "auto_batch is not supported for cloud runs yet (pass an explicit integer `batch` for cloud compute)",
             ));
         }
@@ -539,19 +519,11 @@ pub trait Store: Send + Sync + 'static {
         }
         Err(Error::not_implemented("folo2 architectures"))
     }
-    /// Runs a short training/inference benchmark probe (`POST /api/system/benchmark`).
-    fn benchmark(&self, _req: BenchmarkRequest) -> Result<BenchmarkReport> {
-        Err(Error::not_implemented("benchmark probes"))
-    }
 
     /// All datasets (without stats), oldest first.
     fn list_datasets(&self) -> Result<Vec<Dataset>>;
     /// Registers a dataset folder on disk.
     fn register_dataset(&self, req: RegisterDataset) -> Result<Dataset>;
-    /// Registers a folder and returns an exclusive rollback token when a new registration was created.
-    fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>)> {
-        self.register_dataset(req).map(|ds| (ds, None))
-    }
     /// Generates a synthetic dataset.
     fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset>;
     /// One dataset with stats.
@@ -564,52 +536,67 @@ pub trait Store: Send + Sync + 'static {
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData>;
     /// Unregisters a dataset (never deletes files).
     fn delete_dataset(&self, id: &str) -> Result<()>;
-    /// Unregisters `id` only if its registration still matches `token` and is unused.
-    fn delete_dataset_if_unused(&self, id: &str, _token: &str) -> Result<()> {
-        Err(Error::conflict("dataset_in_use", format!("dataset '{id}' cannot be verified unused")))
-    }
-    /// Unregisters a managed dataset and deletes its folder under `<data dir>/datasets`.
-    fn delete_dataset_files(&self, _id: &str) -> Result<()> {
-        Err(Error::new(StatusCode::BAD_REQUEST, "invalid_query", "this server does not delete dataset files"))
-    }
 
     /// All models, newest first.
     fn list_models(&self) -> Result<Vec<Model>>;
-    /// All models paired with their canonical architecture string, newest first.
-    fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>> {
-        Ok(self
-            .list_models()?
-            .into_iter()
-            .map(|m| {
-                let arch = m.arch.as_str().to_string();
-                (m, arch)
-            })
-            .collect())
-    }
     /// One model.
     fn get_model(&self, id: &str) -> Result<Model>;
-    /// Canonical architecture string of model `id`.
-    fn model_arch(&self, id: &str) -> Result<String> {
-        Ok(self.get_model(id)?.arch.as_str().to_string())
-    }
-    /// One model paired with its canonical architecture string.
-    fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> {
-        Ok((self.get_model(id)?, self.model_arch(id)?))
-    }
     /// Validation results of a model.
     fn model_eval(&self, id: &str) -> Result<ModelEval>;
     /// Exports a model.
     fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult>;
-    /// Model weights stream (`GET /api/models/{id}/weights`).
-    fn model_weights(&self, id: &str, _format: WeightsFormat) -> Result<Weights> {
-        self.get_model(id)?;
-        Err(Error::not_implemented("downloading weights"))
-    }
 
     /// All runs, newest first.
     fn list_runs(&self) -> Result<Vec<Run>>;
     /// Starts a training run.
     fn create_run(&self, config: TrainConfig) -> Result<Run>;
+    /// One run.
+    fn get_run(&self, id: &str) -> Result<Run>;
+    /// Requests a run stop.
+    fn stop_run(&self, id: &str) -> Result<Run>;
+    /// Deletes an inactive run.
+    fn delete_run(&self, id: &str) -> Result<()>;
+    /// Selected run metrics.
+    fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics>;
+    /// Validation samples for an epoch (latest when `None`).
+    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples>;
+    /// Selected run log lines.
+    fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs>;
+    /// Subscribes to a run's live events (must be called inside a tokio runtime).
+    fn subscribe(&self, id: &str) -> Result<Subscription>;
+
+    crate::util::delegate_methods! {
+        /// Registers a folder and returns an exclusive rollback token when a new registration was created.
+        fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>)> => self.register_dataset(req).map(|ds| (ds, None));
+        /// Unregisters `id` only if its registration still matches `token` and is unused.
+        fn delete_dataset_if_unused(&self, id: &str, _token: &str) -> Result<()> => Err(Error::conflict("dataset_in_use", format!("dataset '{id}' cannot be verified unused")));
+        /// Unregisters a managed dataset and deletes its folder under `<data dir>/datasets`.
+        fn delete_dataset_files(&self, _id: &str) -> Result<()> => Err(Error::new(StatusCode::BAD_REQUEST, "invalid_query", "this server does not delete dataset files"));
+        /// All models paired with their canonical architecture string, newest first.
+        fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>> => Ok(self.list_models()?.into_iter().map(|m| { let arch = m.arch.as_str().to_string(); (m, arch) }).collect());
+        /// Canonical architecture string of model `id`.
+        fn model_arch(&self, id: &str) -> Result<String> => Ok(self.get_model(id)?.arch.as_str().to_string());
+        /// One model paired with its canonical architecture string.
+        fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> => Ok((self.get_model(id)?, self.model_arch(id)?));
+        /// Model weights stream (`GET /api/models/{id}/weights`).
+        fn model_weights(&self, id: &str, _format: WeightsFormat) -> Result<Weights> => { self.get_model(id)?; Err(Error::not_implemented("downloading weights")) };
+        /// Resumes a stopped or failed run from its last checkpoint.
+        fn resume_run(&self, id: &str, _fields: &serde_json::Map<String, serde_json::Value>) -> Result<Run> => { self.get_run(id)?; Err(Error::not_implemented("resuming runs")) };
+        /// Starts a new run continuing from a checkpoint model.
+        fn continue_run(&self, _checkpoint: &str, _config: TrainConfig) -> Result<Run> => Err(Error::not_implemented("continuing a checkpoint"));
+        /// One run paired with its cloud spot preemption status if applicable.
+        fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>)> => Ok((self.get_run(id)?, None));
+        /// Equivalent `folo train` CLI command for a run.
+        fn run_cli(&self, _id: &str) -> Result<CliCommand> => Err(Error::not_implemented("the CLI command of a run"));
+        /// Moves a queued run in the training queue.
+        fn move_run(&self, id: &str, _mv: QueueMove) -> Result<Run> => { self.get_run(id)?; Err(Error::not_implemented("moving queued runs")) };
+        /// Subscribes to a run's live events as shared SSE frames.
+        fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> => { let sub = self.subscribe(id)?; Ok(RunSseSubscription { initial: SseFrame::run(&RunEvent::Status(sub.initial)), stream: RunSseStream::Events(sub.events), resync: None }) };
+        /// Evaluates a model on a dataset split (`POST /api/val`).
+        fn val(&self, _req: ValRequest) -> Result<ValReport> => Err(Error::not_implemented("validation"));
+        /// Evaluates a model returning report, optional diagnostics, and calibrated F1 thresholds.
+        fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> => { let (report, diagnostics) = self.val_with_diagnostics(req, diag)?; Ok(ValExtended { report, diagnostics, thresholds: None }) };
+    }
     /// Starts a run with optional GPU auto-batch sizing.
     fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> {
         check_auto_batch_options(&auto_batch)?;
@@ -631,15 +618,6 @@ pub trait Store: Send + Sync + 'static {
         }
         Err(Error::not_implemented("per-run cloud preemption retries"))
     }
-    /// Resumes a stopped or failed run from its last checkpoint.
-    fn resume_run(&self, id: &str, _fields: &serde_json::Map<String, serde_json::Value>) -> Result<Run> {
-        self.get_run(id)?;
-        Err(Error::not_implemented("resuming runs"))
-    }
-    /// Starts a new run continuing from a checkpoint model.
-    fn continue_run(&self, _checkpoint: &str, _config: TrainConfig) -> Result<Run> {
-        Err(Error::not_implemented("continuing a checkpoint"))
-    }
     /// Like [`Store::continue_run`], forwarding per-run [`RunOptions`].
     fn continue_run_with_options(
         &self,
@@ -652,42 +630,6 @@ pub trait Store: Send + Sync + 'static {
             return Err(Error::not_implemented("per-run cloud preemption retries"));
         }
         self.continue_run(checkpoint, config)
-    }
-    /// One run.
-    fn get_run(&self, id: &str) -> Result<Run>;
-    /// One run paired with its cloud spot preemption status if applicable.
-    fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>)> {
-        Ok((self.get_run(id)?, None))
-    }
-    /// Equivalent `folo train` CLI command for a run.
-    fn run_cli(&self, _id: &str) -> Result<CliCommand> {
-        Err(Error::not_implemented("the CLI command of a run"))
-    }
-    /// Requests a run stop.
-    fn stop_run(&self, id: &str) -> Result<Run>;
-    /// Moves a queued run in the training queue.
-    fn move_run(&self, id: &str, _mv: QueueMove) -> Result<Run> {
-        self.get_run(id)?;
-        Err(Error::not_implemented("moving queued runs"))
-    }
-    /// Deletes an inactive run.
-    fn delete_run(&self, id: &str) -> Result<()>;
-    /// Selected run metrics.
-    fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics>;
-    /// Validation samples for an epoch (latest when `None`).
-    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples>;
-    /// Selected run log lines.
-    fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs>;
-    /// Subscribes to a run's live events (must be called inside a tokio runtime).
-    fn subscribe(&self, id: &str) -> Result<Subscription>;
-    /// Subscribes to a run's live events as shared SSE frames.
-    fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> {
-        let sub = self.subscribe(id)?;
-        Ok(RunSseSubscription {
-            initial: SseFrame::run(&RunEvent::Status(sub.initial)),
-            stream: RunSseStream::Events(sub.events),
-            resync: None,
-        })
     }
 
     /// Runs inference on one image.
@@ -736,10 +678,6 @@ pub trait Store: Send + Sync + 'static {
         Err(Error::not_implemented("split ONNX dynamic axes"))
     }
 
-    /// Evaluates a model on a dataset split (`POST /api/val`).
-    fn val(&self, _req: ValRequest) -> Result<ValReport> {
-        Err(Error::not_implemented("validation"))
-    }
     /// Evaluates a model with optional per-image error diagnostics.
     fn val_with_diagnostics(
         &self,
@@ -749,11 +687,6 @@ pub trait Store: Send + Sync + 'static {
         let Some(cfg) = diag else { return self.val(req).map(|r| (r, None)) };
         check_val_diag_config(&cfg)?;
         Err(Error::not_implemented("validation diagnostics"))
-    }
-    /// Evaluates a model returning report, optional diagnostics, and calibrated F1 thresholds.
-    fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
-        let (report, diagnostics) = self.val_with_diagnostics(req, diag)?;
-        Ok(ValExtended { report, diagnostics, thresholds: None })
     }
     /// Evaluates a model with preset/override resolution, optional diagnostics, and calibrated thresholds.
     fn val_with_spec(
@@ -771,70 +704,55 @@ pub trait Store: Send + Sync + 'static {
         Err(Error::not_implemented("inference presets"))
     }
 
-    /// Starts an upload session.
-    fn create_upload(&self, _req: CreateUpload) -> Result<UploadCreated> {
-        Err(not_uploads())
-    }
-    /// Fetches an upload session.
-    fn get_upload(&self, _id: &str) -> Result<Upload> {
-        Err(not_uploads())
-    }
-    /// Uploads one part of an upload session.
-    fn upload_part(&self, _id: &str, _part: u32, _bytes: Bytes) -> Result<Upload> {
-        Err(not_uploads())
-    }
-    /// Completes an upload and registers its dataset/weights.
-    fn complete_upload(&self, _id: &str) -> Result<Uploaded> {
-        Err(not_uploads())
-    }
-    /// Deletes an upload session.
-    fn delete_upload(&self, _id: &str) -> Result<()> {
-        Err(not_uploads())
-    }
-
-    /// An ephemeral, token-protected Colab runtime. Ordinary servers have no worker exchange.
-    #[doc(hidden)]
-    fn swarm_worker(&self) -> Option<&crate::SwarmWorker> {
-        None
-    }
-
-    /// Lists known cloud providers.
-    fn cloud_providers(&self) -> Result<Vec<CloudProvider>> {
-        Err(not_cloud())
-    }
-    /// Lists cloud connections, oldest first.
-    fn cloud_connections(&self) -> Result<Vec<CloudConnection>> {
-        Err(not_cloud())
-    }
-    /// Creates a verified cloud connection.
-    fn connect_cloud(&self, _req: ConnectCloud) -> Result<CloudConnection> {
-        Err(not_cloud())
-    }
-    /// Re-verifies a cloud connection.
-    fn check_cloud(&self, _id: &str) -> Result<CloudConnection> {
-        Err(not_cloud())
-    }
-    /// Removes an unused cloud connection.
-    fn disconnect_cloud(&self, _id: &str) -> Result<()> {
-        Err(not_cloud())
-    }
-    /// Lists GPU offers for a cloud connection.
-    fn cloud_offers(&self, _id: &str, _refresh: bool) -> Result<CloudOfferList> {
-        Err(not_cloud())
-    }
-    /// Lists launched cloud instances.
-    fn cloud_instances(&self) -> Result<Vec<CloudInstance>> {
-        Err(not_cloud())
-    }
-    /// Terminates a cloud instance.
-    fn terminate_instance(&self, _id: &str) -> Result<CloudInstance> {
-        Err(not_cloud())
+    crate::util::delegate_methods! {
+        /// Starts an upload session.
+        fn create_upload(&self, _req: CreateUpload) -> Result<UploadCreated> => Err(not_uploads());
+        /// Fetches an upload session.
+        fn get_upload(&self, _id: &str) -> Result<Upload> => Err(not_uploads());
+        /// Uploads one part of an upload session.
+        fn upload_part(&self, _id: &str, _part: u32, _bytes: Bytes) -> Result<Upload> => Err(not_uploads());
+        /// Completes an upload and registers its dataset/weights.
+        fn complete_upload(&self, _id: &str) -> Result<Uploaded> => Err(not_uploads());
+        /// Deletes an upload session.
+        fn delete_upload(&self, _id: &str) -> Result<()> => Err(not_uploads());
+        /// An ephemeral, token-protected Colab runtime. Ordinary servers have no worker exchange.
+        #[doc(hidden)]
+        fn swarm_worker(&self) -> Option<&crate::SwarmWorker> => None;
+        /// Lists known cloud providers.
+        fn cloud_providers(&self) -> Result<Vec<CloudProvider>> => Err(not_cloud());
+        /// Lists cloud connections, oldest first.
+        fn cloud_connections(&self) -> Result<Vec<CloudConnection>> => Err(not_cloud());
+        /// Creates a verified cloud connection.
+        fn connect_cloud(&self, _req: ConnectCloud) -> Result<CloudConnection> => Err(not_cloud());
+        /// Re-verifies a cloud connection.
+        fn check_cloud(&self, _id: &str) -> Result<CloudConnection> => Err(not_cloud());
+        /// Removes an unused cloud connection.
+        fn disconnect_cloud(&self, _id: &str) -> Result<()> => Err(not_cloud());
+        /// Lists GPU offers for a cloud connection.
+        fn cloud_offers(&self, _id: &str, _refresh: bool) -> Result<CloudOfferList> => Err(not_cloud());
+        /// Lists launched cloud instances.
+        fn cloud_instances(&self) -> Result<Vec<CloudInstance>> => Err(not_cloud());
+        /// Terminates a cloud instance.
+        fn terminate_instance(&self, _id: &str) -> Result<CloudInstance> => Err(not_cloud());
+        /// Agent-labeling service behind `/api/label`.
+        fn labeler(&self) -> Result<&crate::label::Labeler> => Err(Error::not_implemented("agent labeling"));
+        /// Vision-benchmarks service behind `/api/bench`.
+        fn benches(&self) -> Result<&crate::bench::Benches> => Err(Error::not_implemented("vision benchmarks")
+            .hint("vision benchmarks need a real server (`folo serve` without --mock)"));
+        /// World-models service behind `/api/world`.
+        fn worlds(&self) -> Result<&dyn crate::world::WorldStore> => Err(Error::not_implemented("this store does not implement world models"));
+        /// Reinforcement-learning and agent-generated environments service behind `/api/rl`.
+        fn rl(&self) -> Result<&dyn crate::rl::RlStore> => Err(Error::not_implemented("reinforcement learning"));
+        /// Validates a run config without checking its dataset.
+        fn check_run(&self, _config: &TrainConfig) -> Result<()> => Ok(());
+        /// File path of image `image_id` in dataset `id`.
+        fn dataset_image_path(&self, _id: &str, _image_id: &str) -> Result<PathBuf> => Err(Error::not_implemented("reading dataset files"));
+        /// Effective root folder of dataset `id` when local.
+        fn dataset_root(&self, _id: &str) -> Result<Option<PathBuf>> => Ok(None);
+        /// Graceful server shutdown hook.
+        fn shutdown(&self) => {};
     }
 
-    /// Agent-labeling service behind `/api/label`.
-    fn labeler(&self) -> Result<&crate::label::Labeler> {
-        Err(Error::not_implemented("agent labeling"))
-    }
     /// Exports a labeling job as a YOLO dataset and registers it.
     fn label_dataset(&self, id: &str, req: LabelDatasetRequest) -> Result<Dataset> {
         let labeler = self.labeler()?;
@@ -851,34 +769,6 @@ pub trait Store: Send + Sync + 'static {
         labeler.set_dataset(written, &dataset);
         Ok(dataset)
     }
-
-    /// Vision-benchmarks service behind `/api/bench`.
-    fn benches(&self) -> Result<&crate::bench::Benches> {
-        Err(Error::not_implemented("vision benchmarks")
-            .hint("vision benchmarks need a real server (`folo serve` without --mock)"))
-    }
-    /// World-models service behind `/api/world`.
-    fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
-        Err(Error::not_implemented("this store does not implement world models"))
-    }
-    /// Reinforcement-learning and agent-generated environments service behind `/api/rl`.
-    fn rl(&self) -> Result<&dyn crate::rl::RlStore> {
-        Err(Error::not_implemented("reinforcement learning"))
-    }
-    /// Validates a run config without checking its dataset.
-    fn check_run(&self, _config: &TrainConfig) -> Result<()> {
-        Ok(())
-    }
-    /// File path of image `image_id` in dataset `id`.
-    fn dataset_image_path(&self, _id: &str, _image_id: &str) -> Result<PathBuf> {
-        Err(Error::not_implemented("reading dataset files"))
-    }
-    /// Effective root folder of dataset `id` when local.
-    fn dataset_root(&self, _id: &str) -> Result<Option<PathBuf>> {
-        Ok(None)
-    }
-    /// Graceful server shutdown hook.
-    fn shutdown(&self) {}
 }
 
 #[cfg(test)]

@@ -20,21 +20,52 @@ pub struct Error {
 /// Result alias for store and handler code.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+macro_rules! error_ctors {
+    ($($(#[$m:meta])* pub fn $name:ident => $status:ident, $code:literal;)*) => {
+        $(
+            $(#[$m])*
+            pub fn $name(message: impl Into<String>) -> Error {
+                Error::new(StatusCode::$status, $code, message)
+            }
+        )*
+    };
+}
+
 impl Error {
-    /// Creates an error with status, code, and message.
-    pub fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Error {
-        Error { status, body: ApiError { code: code.into(), message: message.into(), hint: None } }
+    crate::util::delegate_methods! {
+        /// Creates an error with status, code, and message.
+        pub fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Error => Error { status, body: ApiError { code: code.into(), message: message.into(), hint: None } };
+        /// Attaches a user-facing hint.
+        pub fn hint(mut self, hint: impl Into<String>) -> Error => { self.body.hint = Some(hint.into()); self };
+        /// `409` conflict with a specific code.
+        pub fn conflict(code: &str, message: impl Into<String>) -> Error => Error::new(StatusCode::CONFLICT, code, message);
+        /// `409 run_not_active`.
+        pub fn run_not_active(id: &str, status: &str) -> Error => Error::conflict("run_not_active", format!("run '{id}' is already {status}")).hint("nothing to stop: the run has finished; run_status (GET /api/runs/{id}) has its result");
+        /// `501 not_implemented`.
+        pub fn not_implemented(what: &str) -> Error => Error::new(StatusCode::NOT_IMPLEMENTED, "not_implemented", format!("{what} is not implemented yet")).hint("this server cannot do that yet; see docs/API.md for what each mode supports");
+        /// `500 io_error` formatted as `"{op} {path}: {err}"`.
+        pub fn io_at(op: &str, path: &std::path::Path, err: impl std::fmt::Display) -> Error => Error::io(format!("{op} {}: {err}", path.display()));
+        /// Maps a multipart field failure.
+        pub fn multipart(field: &str, e: MultipartError) -> Error => multipart_error(e.status(), &format!("field `{field}`"), e.body_text());
     }
 
-    /// Attaches a user-facing hint.
-    pub fn hint(mut self, hint: impl Into<String>) -> Error {
-        self.body.hint = Some(hint.into());
-        self
-    }
-
-    /// `400 bad_request`.
-    pub fn bad_request(message: impl Into<String>) -> Error {
-        Error::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    error_ctors! {
+        /// `400 bad_request`.
+        pub fn bad_request => BAD_REQUEST, "bad_request";
+        /// `400 invalid_body`.
+        pub fn invalid_body => BAD_REQUEST, "invalid_body";
+        /// `400 invalid_config`.
+        pub fn invalid_config => BAD_REQUEST, "invalid_config";
+        /// `400 invalid_query`.
+        pub fn invalid_query => BAD_REQUEST, "invalid_query";
+        /// `400 invalid_dataset`.
+        pub fn invalid_dataset => BAD_REQUEST, "invalid_dataset";
+        /// `413 payload_too_large`.
+        pub fn payload_too_large => PAYLOAD_TOO_LARGE, "payload_too_large";
+        /// `500 internal`.
+        pub fn internal => INTERNAL_SERVER_ERROR, "internal";
+        /// `500 io_error`.
+        pub fn io => INTERNAL_SERVER_ERROR, "io_error";
     }
 
     /// `404 <what>_not_found` with a discovery hint.
@@ -53,38 +84,6 @@ impl Error {
             format!("{} '{id}' does not exist", what.replace('_', " ")),
         )
         .hint(hint)
-    }
-
-    /// `409` conflict with a specific code.
-    pub fn conflict(code: &str, message: impl Into<String>) -> Error {
-        Error::new(StatusCode::CONFLICT, code, message)
-    }
-
-    /// `409 run_not_active`.
-    pub fn run_not_active(id: &str, status: &str) -> Error {
-        Error::conflict("run_not_active", format!("run '{id}' is already {status}"))
-            .hint("nothing to stop: the run has finished; run_status (GET /api/runs/{id}) has its result")
-    }
-
-    /// `501 not_implemented`.
-    pub fn not_implemented(what: &str) -> Error {
-        Error::new(StatusCode::NOT_IMPLEMENTED, "not_implemented", format!("{what} is not implemented yet"))
-            .hint("this server cannot do that yet; see docs/API.md for what each mode supports")
-    }
-
-    /// `500 internal`.
-    pub fn internal(message: impl Into<String>) -> Error {
-        Error::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
-    }
-
-    /// `500 io_error`.
-    pub fn io(message: impl Into<String>) -> Error {
-        Error::new(StatusCode::INTERNAL_SERVER_ERROR, "io_error", message)
-    }
-
-    /// Maps a multipart field failure.
-    pub fn multipart(field: &str, e: MultipartError) -> Error {
-        multipart_error(e.status(), &format!("field `{field}`"), e.body_text())
     }
 }
 
@@ -259,3 +258,16 @@ pub struct ApiPath<T>(pub T);
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(Error))]
 pub struct ApiQuery<T>(pub T);
+
+/// Defines concise typed error constructor functions with status, code, message, and optional hint.
+macro_rules! define_err_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) => $status:ident, $code:literal, $msg:expr, $hint:expr; )*) => {
+        $(
+            $(#[$m])*
+            $vis fn $name($($arg: $ty),*) -> $crate::error::Error {
+                $crate::error::Error::new(axum::http::StatusCode::$status, $code, $msg).hint($hint)
+            }
+        )*
+    };
+}
+pub(crate) use define_err_fns;

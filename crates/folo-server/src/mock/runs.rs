@@ -15,7 +15,7 @@ use crate::store::{
     AutoBatchOptions, QueueMove, RunOptions, RunSseResync, RunSseStream, RunSseSubscription, SseFrame,
     Subscription,
 };
-use crate::util::{noise, rfc3339, unix_now};
+use crate::util::{delegate_methods, lock_m, noise, rfc3339, unix_now};
 
 use super::cloud::{PHASE_S, SimCloud};
 use super::curve::{Curve, arch_spec_name};
@@ -78,14 +78,10 @@ impl LiveClock {
         }
     }
 
-    pub(super) fn with_tail(mut self, tail_s: f64) -> Self {
-        self.tail_s = tail_s;
-        self
-    }
-
-    fn ends_at(&self, curve: &Curve) -> Instant {
-        let end = self.stop_at.map_or(self.queue_s + curve.epochs as f64 * self.epoch_s, |sa| sa + STOP_S);
-        self.origin + Duration::from_secs_f64(end.max(0.0))
+    delegate_methods! {
+        pub(super) fn with_tail(mut self, tail_s: f64) -> Self => { self.tail_s = tail_s; self };
+        fn ends_at(&self, curve: &Curve) -> Instant => self.origin + Duration::from_secs_f64(self.stop_at.map_or(self.queue_s + curve.epochs as f64 * self.epoch_s, |sa| sa + STOP_S).max(0.0));
+        fn advance(&mut self, by: f64) => { self.origin += Duration::from_secs_f64(by); self.origin_wall += by; self.stop_at = None; self.cycle += 1; };
     }
 
     fn pass(&mut self, d: Duration) {
@@ -96,13 +92,6 @@ impl LiveClock {
                 *start -= d;
             }
         }
-    }
-
-    fn advance(&mut self, by: f64) {
-        self.origin += Duration::from_secs_f64(by);
-        self.origin_wall += by;
-        self.stop_at = None;
-        self.cycle += 1;
     }
 
     pub(super) fn snap(&mut self, curve: &Curve, now: Instant) -> Snap {
@@ -279,15 +268,20 @@ impl SimRun {
         }
     }
 
-    pub(super) fn with_v2(mut self, v2: Option<ModelV2Config>) -> Self {
-        if v2.is_some() {
-            self.v2 = v2;
-        }
-        self
-    }
-
-    pub(super) fn cloud(&self) -> Option<&SimCloud> {
-        self.cloud.as_ref()
+    delegate_methods! {
+        pub(super) fn with_v2(mut self, v2: Option<ModelV2Config>) -> Self => { if v2.is_some() { self.v2 = v2; } self };
+        pub(super) fn cloud(&self) -> Option<&SimCloud> => self.cloud.as_ref();
+        #[cfg(test)]
+        pub(super) fn snap_live_at(&self, now: Instant) -> Snap => match &self.timeline { Timeline::Live(c) => c.lock().unwrap().snap(&self.curve, now), _ => unreachable!() };
+        fn status_event(&self, status: RunStatus) -> StatusEvent => StatusEvent::new(status, self.error(status)).with_length(self.config.epochs, self.spe);
+        fn epoch_duration(&self, e: u32) -> f64 => r2(self.epoch_s() * (1.0 + 0.02 * noise(&[self.curve.seed, e as u64, 50]) as f64));
+        pub(super) fn epochs_done(&self, snap: &Snap) -> u32 => (snap.step / self.spe) as u32;
+        pub(super) fn is_active(&self) -> bool => self.snap().status.is_active();
+        pub(super) fn pass_time(&self, d: Duration) => if let Timeline::Live(c) = &self.timeline { c.lock().unwrap().pass(d); };
+        pub(super) fn delete(&self) => { self.deleted.store(true, Ordering::SeqCst); let mut hub = self.hub.lock().unwrap(); (hub.tx, hub.sse_tx) = (None, None); };
+        pub(super) fn hub_state(&self) -> (usize, bool) => { let hub = self.hub.lock().unwrap(); (hub.receiver_count(), hub.ticking) };
+        fn log(msg: (LogLevel, String)) -> RunEvent => RunEvent::Log(LogLine { t: rfc3339(unix_now()), level: msg.0, message: msg.1 });
+        fn msg_stopping() -> (LogLevel, String) => (LogLevel::Warn, "stop requested; finishing the current step".into());
     }
 
     fn epoch_s(&self) -> f64 {
@@ -329,12 +323,6 @@ impl SimRun {
         self.hub.lock().unwrap().broadcast(RunEvent::Log(line));
     }
 
-    #[cfg(test)]
-    pub(super) fn snap_live_at(&self, now: Instant) -> Snap {
-        let Timeline::Live(c) = &self.timeline else { unreachable!() };
-        c.lock().unwrap().snap(&self.curve, now)
-    }
-
     pub(super) fn snap(&self) -> Snap {
         match &self.timeline {
             Timeline::Static { created, status, last_step, .. } => {
@@ -357,10 +345,6 @@ impl SimRun {
         }
     }
 
-    fn status_event(&self, status: RunStatus) -> StatusEvent {
-        StatusEvent::new(status, self.error(status)).with_length(self.config.epochs, self.spe)
-    }
-
     fn error(&self, status: RunStatus) -> Option<String> {
         match &self.timeline {
             Timeline::Static { error, .. } if status == RunStatus::Failed => error.clone(),
@@ -374,14 +358,6 @@ impl SimRun {
             if matches!(self.timeline, Timeline::Live(_)) { "cloud_instance_lost" } else { "training_failed" }
                 .into()
         })
-    }
-
-    fn epoch_duration(&self, e: u32) -> f64 {
-        r2(self.epoch_s() * (1.0 + 0.02 * noise(&[self.curve.seed, e as u64, 50]) as f64))
-    }
-
-    pub(super) fn epochs_done(&self, snap: &Snap) -> u32 {
-        (snap.step / self.spe) as u32
     }
 
     pub(super) fn current_model(&self, snap: &Snap) -> Option<String> {
@@ -473,10 +449,6 @@ impl SimRun {
         }
     }
 
-    pub(super) fn is_active(&self) -> bool {
-        self.snap().status.is_active()
-    }
-
     pub(super) fn stop(&self) -> bool {
         let Timeline::Live(c) = &self.timeline else { return false };
         let (mut c, now) = (c.lock().unwrap(), Instant::now());
@@ -486,18 +458,6 @@ impl SimRun {
         }
         c.stop_at = Some(now.saturating_duration_since(c.origin).as_secs_f64());
         true
-    }
-
-    pub(super) fn pass_time(&self, d: Duration) {
-        if let Timeline::Live(c) = &self.timeline {
-            c.lock().unwrap().pass(d);
-        }
-    }
-
-    pub(super) fn delete(&self) {
-        self.deleted.store(true, Ordering::SeqCst);
-        let mut hub = self.hub.lock().unwrap();
-        (hub.tx, hub.sse_tx) = (None, None);
     }
 
     fn ensure_ticker(self: &Arc<Self>, hub: &mut Hub) -> Snap {
@@ -526,7 +486,7 @@ impl SimRun {
         let weak = Arc::downgrade(self);
         let resync: RunSseResync = Arc::new(move || {
             let run = weak.upgrade()?;
-            let hub = run.hub.lock().unwrap_or_else(|p| p.into_inner());
+            let hub = lock_m(&run.hub);
             (!run.deleted.load(Ordering::SeqCst))
                 .then(|| Some((run.status_event(run.snap().status), hub.sse_tx.as_ref()?.subscribe())))
                 .flatten()
@@ -538,15 +498,6 @@ impl SimRun {
         }
     }
 
-    pub(super) fn hub_state(&self) -> (usize, bool) {
-        let hub = self.hub.lock().unwrap();
-        (hub.receiver_count(), hub.ticking)
-    }
-
-    fn log((level, message): (LogLevel, String)) -> RunEvent {
-        RunEvent::Log(LogLine { t: rfc3339(unix_now()), level, message })
-    }
-
     fn msg_start(&self) -> (LogLevel, String) {
         let c = &self.config;
         let arch = self.arch_override.as_deref().unwrap_or(c.arch.as_str());
@@ -555,10 +506,6 @@ impl SimRun {
             arch, self.device, c.epochs, c.batch, c.imgsz, self.spe
         );
         (LogLevel::Info, m)
-    }
-
-    fn msg_stopping() -> (LogLevel, String) {
-        (LogLevel::Warn, "stop requested; finishing the current step".into())
     }
 
     fn msg_epoch(&self, ep: &Epoch) -> Vec<(LogLevel, String)> {

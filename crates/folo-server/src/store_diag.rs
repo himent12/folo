@@ -70,16 +70,20 @@ pub const MAX_API_PROFILE_PIXEL_PASSES: u64 = 640 * 640 * 256;
 /// Server-side wall-clock deadline (in seconds) for HTTP/MCP `POST /api/models/{id}/profile`.
 pub const MAX_API_PROFILE_WALL_SECS: u64 = 30;
 
-fn bad_body(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
-}
-
-fn bad_field(field: &str, msg: impl std::fmt::Display) -> Error {
-    bad_body(format!("field `{field}`: {msg}"))
-}
-
-fn bad_config(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
+crate::util::delegate_methods! {
+    fn bad_body(msg: impl Into<String>) -> Error => Error::invalid_body(msg);
+    fn bad_field(field: &str, msg: impl std::fmt::Display) -> Error => bad_body(format!("field `{field}`: {msg}"));
+    fn bad_config(msg: impl Into<String>) -> Error => Error::invalid_config(msg);
+    fn check_unit(field: &str, v: Option<f32>) -> Result<()> => match v { Some(x) if !(0.0..=1.0).contains(&x) => Err(bad_field(field, format!("must be in 0..=1, got {x}"))), _ => Ok(()) };
+    fn check_u32_range(field: &str, v: Option<u32>, lo: u32, hi: u32) -> Result<()> => match v { Some(n) if !(lo..=hi).contains(&n) => Err(bad_field(field, format!("must be in {lo}..={hi}, got {n}"))), _ => Ok(()) };
+    /// Multi-view inference mode implied by `options`.
+    pub(crate) fn multi_view_mode(options: &PredictOptions) -> MultiViewMode => if options.tile.is_some() { MultiViewMode::Tile } else if options.tta.is_some() { MultiViewMode::Tta } else { MultiViewMode::SinglePass };
+    /// Validates [`InferenceSpec`] for `POST /api/val`.
+    pub fn check_val_inference_spec(spec: &InferenceSpec) -> Result<()> => { check_inference_spec(spec, &PredictOptions::default())?; check_u32_range("max_det", spec.max_det, 1, MAX_VAL_MAX_DET) };
+    /// Returns `arch_override` when set, else `arch.as_str()`.
+    pub fn effective_arch(arch: folo_api::Arch, arch_override: Option<&str>) -> &str => arch_override.unwrap_or_else(|| arch.as_str());
+    /// Validates an export request with independent ONNX dynamic axes.
+    pub fn check_export_axes(spec: &ExportSpec, axes: DynamicAxes) -> Result<()> => { crate::store::check_export(spec)?; if spec.format != ExportFormat::Onnx && axes.is_any() { return Err(bad_body("dynamic_batch and dynamic_hw only apply to format `onnx`")); } Ok(()) };
 }
 
 /// Optional post-processing overrides for `POST /api/predict`.
@@ -174,41 +178,17 @@ pub struct InferenceSpec {
 }
 
 impl InferenceSpec {
-    /// True when any legacy post-processing field was explicitly supplied.
-    pub fn has_legacy_postproc_override(&self) -> bool {
-        self.iou.is_some()
-            || self.fusion.is_some()
-            || self.fusion_iou.is_some()
-            || self.score.is_some()
-            || self.nms_kind.is_some()
-            || self.iou_alpha.is_some()
-            || self.refine_edges.is_some()
-    }
-
-    /// Preset passed to `folo_vision::preset::resolve_inference` under the backward-compatible rule.
-    pub fn effective_preset(&self) -> Option<InferencePreset> {
-        match self.preset {
-            Some(p) => Some(p),
-            None if self.has_legacy_postproc_override() => None,
-            None => Some(InferencePreset::Balanced),
-        }
-    }
-
-    /// True when forwarding this spec over HTTP/MCP requires `FEATURE_INFERENCE_PRESETS` on a remote server.
-    pub fn needs_preset_feature(&self) -> bool {
-        self.preset.is_some()
-            || self.rect.is_some()
-            || self.refine_edges.is_some()
-            || self.fusion.is_some()
-            || self.fusion_iou.is_some()
-            || self.score.is_some()
-            || self.nms_kind.is_some()
-            || self.iou_alpha.is_some()
-    }
-
-    /// True when forwarding this spec to `POST /api/val` requires `FEATURE_INFERENCE_PRESETS` on a remote server.
-    pub fn needs_val_preset_feature(&self) -> bool {
-        self.needs_preset_feature() || self.max_det.is_some()
+    crate::util::delegate_methods! {
+        /// True when any legacy post-processing field was explicitly supplied.
+        pub fn has_legacy_postproc_override(&self) -> bool => self.iou.is_some() || self.fusion.is_some() || self.fusion_iou.is_some() || self.score.is_some() || self.nms_kind.is_some() || self.iou_alpha.is_some() || self.refine_edges.is_some();
+        /// Preset passed to `folo_vision::preset::resolve_inference` under the backward-compatible rule.
+        pub fn effective_preset(&self) -> Option<InferencePreset> => match self.preset { Some(p) => Some(p), None if self.has_legacy_postproc_override() => None, None => Some(InferencePreset::Balanced) };
+        /// True when forwarding this spec over HTTP/MCP requires `FEATURE_INFERENCE_PRESETS` on a remote server.
+        pub fn needs_preset_feature(&self) -> bool => self.preset.is_some() || self.rect.is_some() || self.refine_edges.is_some() || self.fusion.is_some() || self.fusion_iou.is_some() || self.score.is_some() || self.nms_kind.is_some() || self.iou_alpha.is_some();
+        /// True when forwarding this spec to `POST /api/val` requires `FEATURE_INFERENCE_PRESETS` on a remote server.
+        pub fn needs_val_preset_feature(&self) -> bool => self.needs_preset_feature() || self.max_det.is_some();
+        /// Builds a legacy-raw spec from `ValRequest` (for older Rust `Store::val` callers).
+        pub fn legacy_val(req: &ValRequest) -> Self => Self { conf: Some(req.conf), iou: Some(req.iou), ..Self::default() };
     }
 
     /// Builds a legacy-raw spec from `PredictInput` and `PredictPostproc` (for older Rust `Store::predict` callers).
@@ -226,11 +206,6 @@ impl InferenceSpec {
             iou_alpha: (postproc.iou_alpha != DEFAULT_IOU_FUSION_ALPHA).then_some(postproc.iou_alpha),
             refine_edges: None,
         }
-    }
-
-    /// Builds a legacy-raw spec from `ValRequest` (for older Rust `Store::val` callers).
-    pub fn legacy_val(req: &ValRequest) -> Self {
-        Self { conf: Some(req.conf), iou: Some(req.iou), ..Self::default() }
     }
 
     /// Extracts legacy [`PredictPostproc`] fields for fallback forwarding.
@@ -264,17 +239,6 @@ impl InferenceSpec {
             multi_view,
             ..PresetOverrides::default()
         }
-    }
-}
-
-/// Multi-view inference mode implied by `options`.
-pub(crate) fn multi_view_mode(options: &PredictOptions) -> MultiViewMode {
-    if options.tile.is_some() {
-        MultiViewMode::Tile
-    } else if options.tta.is_some() {
-        MultiViewMode::Tta
-    } else {
-        MultiViewMode::SinglePass
     }
 }
 
@@ -340,19 +304,9 @@ pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> R
     if spec.preset == Some(InferencePreset::Unknown) {
         return Err(bad_field("preset", "expected fast, balanced, or accurate"));
     }
-    if let Some(conf) = spec.conf
-        && !(0.0..=1.0).contains(&conf)
-    {
-        return Err(bad_field("conf", format!("must be in 0..=1, got {conf}")));
-    }
-    if let Some(iou) = spec.iou
-        && !(0.0..=1.0).contains(&iou)
-    {
-        return Err(bad_field("iou", format!("must be in 0..=1, got {iou}")));
-    }
-    if let Some(max_det) = spec.max_det
-        && max_det == 0
-    {
+    check_unit("conf", spec.conf)?;
+    check_unit("iou", spec.iou)?;
+    if spec.max_det == Some(0) {
         return Err(bad_field("max_det", "must be at least 1"));
     }
     check_predict_postproc(&spec.to_legacy_postproc())?;
@@ -361,17 +315,6 @@ pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> R
             "refine_edges",
             "cannot be combined with tile or tta; RGB edge refinement only applies to single-pass inference",
         ));
-    }
-    Ok(())
-}
-
-/// Validates [`InferenceSpec`] for `POST /api/val`.
-pub fn check_val_inference_spec(spec: &InferenceSpec) -> Result<()> {
-    check_inference_spec(spec, &PredictOptions::default())?;
-    if let Some(max_det) = spec.max_det
-        && max_det > MAX_VAL_MAX_DET
-    {
-        return Err(bad_field("max_det", format!("must be in 1..={MAX_VAL_MAX_DET}, got {max_det}")));
     }
     Ok(())
 }
@@ -397,26 +340,14 @@ pub fn check_profile_request(req: &InferenceProfileRequest) -> Result<()> {
             format!("must be a multiple of 32 in 32..={MAX_API_PROFILE_IMGSZ}, got {s}"),
         ));
     }
-    if let Some(c) = req.conf
-        && !(0.0..=1.0).contains(&c)
-    {
-        return Err(bad_field("conf", format!("must be in 0..=1, got {c}")));
-    }
-    if let Some(m) = req.max_det
-        && (m == 0 || m > MAX_VAL_MAX_DET)
-    {
-        return Err(bad_field("max_det", format!("must be in 1..={MAX_VAL_MAX_DET}, got {m}")));
-    }
+    check_unit("conf", req.conf)?;
+    check_u32_range("max_det", req.max_det, 1, MAX_VAL_MAX_DET)?;
     if let Some(w) = req.warmup
         && w > MAX_API_PROFILE_WARMUP
     {
         return Err(bad_field("warmup", format!("must be at most {MAX_API_PROFILE_WARMUP}, got {w}")));
     }
-    if let Some(r) = req.repeats
-        && (r == 0 || r > MAX_API_PROFILE_REPEATS)
-    {
-        return Err(bad_field("repeats", format!("must be in 1..={MAX_API_PROFILE_REPEATS}, got {r}")));
-    }
+    check_u32_range("repeats", req.repeats, 1, MAX_API_PROFILE_REPEATS)?;
     if let Some(s) = req.imgsz {
         check_profile_workload(s, false, req)?;
     }
@@ -659,11 +590,6 @@ pub fn check_arch_override(arch: Option<&str>) -> Result<Option<folo_api::Arch>>
     })
 }
 
-/// Returns `arch_override` when set, else `arch.as_str()`.
-pub fn effective_arch(arch: folo_api::Arch, arch_override: Option<&str>) -> &str {
-    arch_override.unwrap_or_else(|| arch.as_str())
-}
-
 /// Default run name for an explicit architecture string, truncated to [`crate::store::MAX_RUN_NAME_CHARS`].
 pub fn default_run_name_for_arch(dataset: &str, arch: &str) -> String {
     let size = arch.strip_prefix("folo-").unwrap_or(arch);
@@ -807,15 +733,6 @@ pub fn check_val_diag_config(cfg: &ValDiagConfig) -> Result<()> {
             "diag_bg_iou ({}) must not exceed diag_tp_iou ({})",
             cfg.bg_iou, cfg.tp_iou
         )));
-    }
-    Ok(())
-}
-
-/// Validates an export request with independent ONNX dynamic axes.
-pub fn check_export_axes(spec: &ExportSpec, axes: DynamicAxes) -> Result<()> {
-    crate::store::check_export(spec)?;
-    if spec.format != ExportFormat::Onnx && axes.is_any() {
-        return Err(bad_body("dynamic_batch and dynamic_hw only apply to format `onnx`"));
     }
     Ok(())
 }

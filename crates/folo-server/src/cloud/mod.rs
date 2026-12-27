@@ -25,7 +25,7 @@ use folo_api::{
 use folo_cloud::{Provider, Values};
 
 use crate::error::{Error, Result};
-use crate::util::{rfc3339, unix_now};
+use crate::util::{read_json, rfc3339, unix_now};
 use connections::{Connections, Stored};
 use ledger::Ledger;
 
@@ -123,15 +123,10 @@ pub(crate) struct Halt {
 }
 
 impl Halt {
-    pub fn is_on(&self) -> bool {
-        *self.on.lock().unwrap()
-    }
-    pub fn pause(&self, d: Duration) -> bool {
-        *self.wake.wait_timeout_while(self.on.lock().unwrap(), d, |on| !*on).unwrap().0
-    }
-    fn set(&self) {
-        *self.on.lock().unwrap() = true;
-        self.wake.notify_all();
+    crate::util::delegate_methods! {
+        pub fn is_on(&self) -> bool => *self.on.lock().unwrap();
+        pub fn pause(&self, d: Duration) -> bool => *self.wake.wait_timeout_while(self.on.lock().unwrap(), d, |on| !*on).unwrap().0;
+        fn set(&self) => { *self.on.lock().unwrap() = true; self.wake.notify_all(); };
     }
 }
 
@@ -221,8 +216,7 @@ fn active_runs(runs_dir: &Path, id: &str) -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| std::fs::read(e.path().join("run.json")).ok())
-        .filter_map(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter_map(|e| read_json::<serde_json::Value>(&e.path().join("run.json")))
         .filter_map(|v| {
             let run = v.get("run")?;
             let status: RunStatus = serde_json::from_value(run.get("status")?.clone()).ok()?;
@@ -264,24 +258,13 @@ impl Cloud {
         Cloud { core: Arc::new(core), threads: Mutex::default() }
     }
 
-    pub fn providers(&self) -> Vec<CloudProvider> {
-        self.core.providers.iter().map(|p| p.info()).collect()
-    }
-    pub fn connections(&self) -> Result<Vec<CloudConnection>> {
-        Ok(self.core.connections.list()?.iter().map(|c| self.api(c)).collect())
-    }
-    pub fn instances(&self) -> Vec<CloudInstance> {
-        self.core.ledger.list()
-    }
-    pub fn terminate(&self, id: &str) -> Result<CloudInstance> {
-        self.core.terminate_once(id)
-    }
-    pub fn offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> {
-        self.core.offers(&self.core.connected(id)?, refresh)
-    }
-
-    fn api(&self, c: &Stored) -> CloudConnection {
-        c.api(self.core.provider(&c.provider).ok().map(|p| p.info()).as_ref())
+    crate::util::delegate_methods! {
+        pub fn providers(&self) -> Vec<CloudProvider> => self.core.providers.iter().map(|p| p.info()).collect();
+        pub fn connections(&self) -> Result<Vec<CloudConnection>> => Ok(self.core.connections.list()?.iter().map(|c| self.api(c)).collect());
+        pub fn instances(&self) -> Vec<CloudInstance> => self.core.ledger.list();
+        pub fn terminate(&self, id: &str) -> Result<CloudInstance> => self.core.terminate_once(id);
+        pub fn offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> => self.core.offers(&self.core.connected(id)?, refresh);
+        fn api(&self, c: &Stored) -> CloudConnection => c.api(self.core.provider(&c.provider).ok().map(|p| p.info()).as_ref());
     }
 
     fn track_thread(&self, handle: JoinHandle<()>) {
@@ -296,8 +279,7 @@ impl Cloud {
         if let Some(unknown) = req.values.keys().find(|k| !info.fields.iter().any(|f| &f.key == *k)) {
             let fields: Vec<&str> = info.fields.iter().map(|f| f.key.as_str()).collect();
             let msg = format!("{} has no field `{unknown}`", info.name);
-            return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
-                .hint(format!("its fields are {}", fields.join(", "))));
+            return Err(Error::invalid_body(msg).hint(format!("its fields are {}", fields.join(", "))));
         }
         let values = Values::from(req.values);
         let account = provider.check(&values).map_err(provider_error(info.provisions))?;
@@ -343,11 +325,7 @@ impl Cloud {
         check_limits(compute)?;
         let c = self.core.connected(&compute.connection_id)?;
         if compute.swarm_size > 1 && !c.provider.supports_swarm() {
-            return Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                "compute.swarm_size above 1 requires Google Colab",
-            ));
+            return Err(Error::invalid_config("compute.swarm_size above 1 requires Google Colab"));
         }
         let offer = find_offer(self.core.offers(&c, false)?.offers, compute)?;
         Ok((c, offer))
@@ -462,20 +440,24 @@ pub(crate) fn cloud_estimate(
 }
 
 pub(crate) fn check_limits(compute: &Compute) -> Result<()> {
-    let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_config", m);
     if !(1..=folo_api::MAX_SWARM_SIZE).contains(&compute.swarm_size) {
-        return Err(bad(format!("compute.swarm_size must be in 1..={}", folo_api::MAX_SWARM_SIZE)));
+        return Err(Error::invalid_config(format!(
+            "compute.swarm_size must be in 1..={}",
+            folo_api::MAX_SWARM_SIZE
+        )));
     }
     if !(MIN_MAX_HOURS..=MAX_MAX_HOURS).contains(&compute.max_hours) {
-        let msg = format!(
+        return Err(Error::invalid_config(format!(
             "compute.max_hours must be in {MIN_MAX_HOURS}..={MAX_MAX_HOURS}, got {}",
             compute.max_hours
-        );
-        return Err(bad(msg));
+        )));
     }
     if let Some(gb) = compute.disk_gb.filter(|gb| !DISK_GB.contains(gb)) {
-        let msg = format!("compute.disk_gb must be in {}..={}, got {gb}", DISK_GB.start(), DISK_GB.end());
-        return Err(bad(msg));
+        return Err(Error::invalid_config(format!(
+            "compute.disk_gb must be in {}..={}, got {gb}",
+            DISK_GB.start(),
+            DISK_GB.end()
+        )));
     }
     Ok(())
 }
@@ -510,21 +492,20 @@ pub(crate) fn run_cloud(compute: &Compute, connected: &Connected, offer: CloudOf
 
 pub(crate) fn check_device(config: &folo_api::TrainConfig) -> Result<()> {
     if config.device == "hybrid" {
-        if config.compute.as_ref().is_some_and(|c| c.swarm_size == 2) {
-            return Ok(());
-        }
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_config",
-            "hybrid training needs compute.swarm_size = 2",
-        ));
+        return if config.compute.as_ref().is_some_and(|c| c.swarm_size == 2) {
+            Ok(())
+        } else {
+            Err(Error::invalid_config("hybrid training needs compute.swarm_size = 2"))
+        };
     }
     if matches!(config.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {
         return Ok(());
     }
-    let msg = format!("device is `{}`, but a cloud run trains on the device its worker picks", config.device);
-    Err(Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
-        .hint("leave `device` out (or set it to auto) when `compute` is set"))
+    Err(Error::invalid_config(format!(
+        "device is `{}`, but a cloud run trains on the device its worker picks",
+        config.device
+    ))
+    .hint("leave `device` out (or set it to auto) when `compute` is set"))
 }
 
 #[cfg(test)]

@@ -59,12 +59,10 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn new(loopback: bool) -> Self {
-        Self { loopback, group: OnceLock::new(), joined: false.into(), mailbox: Mailbox::default() }
-    }
-
-    pub(crate) fn size(&self) -> Option<usize> {
-        self.group.get().map(|g| g.assignment.size)
+    crate::util::delegate_methods! {
+        pub(crate) fn new(loopback: bool) -> Self => Self { loopback, group: OnceLock::new(), joined: false.into(), mailbox: Mailbox::default() };
+        pub(crate) fn size(&self) -> Option<usize> => self.group.get().map(|g| g.assignment.size);
+        pub(crate) fn close(&self) => self.mailbox.close();
     }
 
     pub(crate) fn configure(&self, assignment: Assignment) -> Result<()> {
@@ -118,10 +116,6 @@ impl Worker {
         }
         Swarm::new(a.rank, a.size, self.clone())
     }
-
-    pub(crate) fn close(&self) {
-        self.mailbox.close();
-    }
 }
 
 impl Exchange for Worker {
@@ -168,11 +162,15 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/swarm", post(configure).layer(DefaultBodyLimit::max(16 << 10)))
         .route(
             "/swarm/blocks/{epoch}/{batch}/{part}/{layout}/{images}",
-            get(read).put(write).layer(DefaultBodyLimit::max(BLOCK_BYTES)),
+            get(|State(st): State<AppState>, ApiPath(b): ApiPath<Block>| read_pending(st, Key::Data(b)))
+                .put(|State(st): State<AppState>, ApiPath(b): ApiPath<Block>, ApiBytes(bytes): ApiBytes| async move { submit(&st, Key::Data(b), bytes) })
+                .layer(DefaultBodyLimit::max(BLOCK_BYTES)),
         )
         .route(
             "/swarm/boundary/{epoch}",
-            get(read_scaler).put(boundary).layer(DefaultBodyLimit::max(256 << 10)),
+            get(|State(st): State<AppState>, ApiPath(e): ApiPath<u32>| read_pending(st, Key::End(e)))
+                .put(|State(st): State<AppState>, ApiPath(e): ApiPath<u32>, ApiBytes(bytes): ApiBytes| async move { submit(&st, Key::End(e), bytes) })
+                .layer(DefaultBodyLimit::max(256 << 10)),
         )
 }
 
@@ -185,40 +183,14 @@ async fn configure(
     Ok(Json(true))
 }
 
-async fn read(
-    State(st): State<AppState>,
-    ApiPath(block): ApiPath<Block>,
-) -> Result<impl axum::response::IntoResponse> {
-    read_pending(st, Key::Data(block)).await
-}
-
-async fn read_scaler(
-    State(st): State<AppState>,
-    ApiPath(epoch): ApiPath<u32>,
-) -> Result<impl axum::response::IntoResponse> {
-    read_pending(st, Key::End(epoch)).await
-}
-
 async fn read_pending(st: AppState, key: Key) -> Result<impl axum::response::IntoResponse> {
     let bytes = crate::routes::blocking(&st, move |s| worker(s)?.mailbox.read(key)).await?;
     let status = if bytes.is_empty() { StatusCode::NO_CONTENT } else { StatusCode::OK };
     Ok((status, [(header::CACHE_CONTROL, "private, no-store")], bytes))
 }
 
-async fn write(
-    State(st): State<AppState>,
-    ApiPath(block): ApiPath<Block>,
-    ApiBytes(bytes): ApiBytes,
-) -> Result<Json<bool>> {
-    Ok(Json(worker(&*st.store)?.mailbox.submit(Key::Data(block), bytes)?))
-}
-
-async fn boundary(
-    State(st): State<AppState>,
-    ApiPath(epoch): ApiPath<u32>,
-    ApiBytes(bytes): ApiBytes,
-) -> Result<Json<bool>> {
-    Ok(Json(worker(&*st.store)?.mailbox.submit(Key::End(epoch), bytes)?))
+fn submit(st: &AppState, key: Key, bytes: axum::body::Bytes) -> Result<Json<bool>> {
+    Ok(Json(worker(&*st.store)?.mailbox.submit(key, bytes)?))
 }
 
 #[cfg(test)]

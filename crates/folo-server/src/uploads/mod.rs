@@ -105,67 +105,37 @@ pub struct Finished {
 }
 
 impl Finished {
-    /// Upload kind.
-    pub fn kind(&self) -> UploadKind {
-        self.session.kind
-    }
-    /// Dataset or model name.
-    pub fn name(&self) -> &str {
-        &self.session.name
-    }
-    /// Dataset format (`kind: dataset`).
-    pub fn format(&self) -> DatasetFormat {
-        self.session.format
-    }
-    /// Fingerprint the upload started with.
-    pub fn fingerprint(&self) -> Option<&str> {
-        self.session.fingerprint.as_deref()
-    }
-    /// Unpacked dataset directory (`kind: dataset`).
-    pub fn root(&self) -> &Path {
-        &self.session.dir
-    }
-    /// Uploaded model weights file (`kind: model`).
-    pub fn file(&self) -> PathBuf {
-        self.session.dir.join(MODEL_FILE)
+    crate::util::delegate_methods! {
+        /// Upload kind.
+        pub fn kind(&self) -> UploadKind => self.session.kind;
+        /// Dataset or model name.
+        pub fn name(&self) -> &str => &self.session.name;
+        /// Dataset format (`kind: dataset`).
+        pub fn format(&self) -> DatasetFormat => self.session.format;
+        /// Fingerprint the upload started with.
+        pub fn fingerprint(&self) -> Option<&str> => self.session.fingerprint.as_deref();
+        /// Unpacked dataset directory (`kind: dataset`).
+        pub fn root(&self) -> &Path => &self.session.dir;
+        /// Uploaded model weights file (`kind: model`).
+        pub fn file(&self) -> PathBuf => self.session.dir.join(MODEL_FILE);
     }
 }
 
-pub(super) fn not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "upload_not_found", format!("upload '{id}' does not exist"))
-        .hint("it may have expired (an hour without a part) or been completed; start a new one with POST /api/uploads")
-}
-
-pub(super) fn invalid(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_upload", message).hint(
-        "a dataset upload is a tar archive of the dataset's folder: regular files and folders with relative paths, \
-         no links or devices",
-    )
-}
-
-pub(super) fn truncated(message: String) -> Error {
-    Error::conflict("upload_conflict", message)
-        .hint("send the rest of the stream (GET /api/uploads/{id} names the next part), then complete it")
-}
-
-pub(super) fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
-    Error::io(format!("{what} {}: {e}", path.display()))
-}
-
-fn bad_body(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", msg)
-}
-
-fn too_large(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", msg)
+crate::util::delegate_methods! {
+    pub(super) fn not_found(id: &str) -> Error => Error::new(StatusCode::NOT_FOUND, "upload_not_found", format!("upload '{id}' does not exist")).hint("it may have expired (an hour without a part) or been completed; start a new one with POST /api/uploads");
+    pub(super) fn invalid(message: impl Into<String>) -> Error => Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_upload", message).hint("a dataset upload is a tar archive of the dataset's folder: regular files and folders with relative paths, no links or devices");
+    pub(super) fn truncated(message: String) -> Error => Error::conflict("upload_conflict", message).hint("send the rest of the stream (GET /api/uploads/{id} names the next part), then complete it");
+    pub(super) fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error => Error::io_at(what, path, e);
 }
 
 fn check_field(label: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(bad_body(format!("{label} must not be empty")));
+        return Err(Error::invalid_body(format!("{label} must not be empty")));
     }
     if value.chars().any(char::is_control) {
-        return Err(bad_body(format!("{label} must not contain line breaks or other control characters")));
+        return Err(Error::invalid_body(format!(
+            "{label} must not contain line breaks or other control characters"
+        )));
     }
     Ok(())
 }
@@ -194,21 +164,23 @@ impl Uploads {
         uploads
     }
 
-    /// Sets the idle expiry duration (default [`UPLOAD_IDLE`]).
-    pub fn set_idle(&self, idle: Duration) {
-        self.idle_ms.store(idle.as_millis() as u64, Ordering::Relaxed);
-        self.sweeper.bump(false);
-    }
-
-    fn idle(&self) -> Duration {
-        Duration::from_millis(self.idle_ms.load(Ordering::Relaxed))
+    crate::util::delegate_methods! {
+        /// Sets the idle expiry duration (default [`UPLOAD_IDLE`]).
+        pub fn set_idle(&self, idle: Duration) => { self.idle_ms.store(idle.as_millis() as u64, Ordering::Relaxed); self.sweeper.bump(false); };
+        fn idle(&self) -> Duration => Duration::from_millis(self.idle_ms.load(Ordering::Relaxed));
+        /// Returns the API view of session `id`.
+        pub fn get(&self, id: &str) -> Result<Upload> => self.live(id, |s, st| Ok(s.upload(st, self.idle())));
+        /// Looks up a previously finished upload by `(kind, fingerprint)`.
+        pub fn known(&self, kind: UploadKind, fingerprint: &str) -> Option<Known> => self.known.find(kind, fingerprint);
+        /// Persists the adopted id and content validator for `(kind, fingerprint)`.
+        pub fn remember(&self, kind: UploadKind, fingerprint: &str, id: &str, content: Option<String>) => self.known.write(Known { kind, fingerprint: fingerprint.to_string(), id: id.to_string(), content });
     }
 
     /// Validates `name` and `kind`/`format` (`400 invalid_body`) before checking persisted fingerprints.
     pub fn check_target(req: &CreateUpload) -> Result<()> {
         check_field("name", req.name.trim())?;
         if req.kind != UploadKind::Dataset && req.format != DatasetFormat::Auto {
-            return Err(bad_body("format only applies to kind dataset"));
+            return Err(Error::invalid_body("format only applies to kind dataset"));
         }
         Ok(())
     }
@@ -219,7 +191,7 @@ impl Uploads {
         if let Some(fp) = req.fingerprint.as_deref() {
             check_field("fingerprint", fp)?;
             if fp.chars().count() > MAX_FINGERPRINT_CHARS {
-                return Err(bad_body(format!(
+                return Err(Error::invalid_body(format!(
                     "fingerprint is longer than {MAX_FINGERPRINT_CHARS} characters"
                 )));
             }
@@ -267,15 +239,10 @@ impl Uploads {
         Ok(upload)
     }
 
-    /// Returns the API view of session `id`.
-    pub fn get(&self, id: &str) -> Result<Upload> {
-        self.live(id, |s, st| Ok(s.upload(st, self.idle())))
-    }
-
     /// Receives part `part` (or an idempotent retry of the previous part with matching length).
     pub fn put(&self, id: &str, part: u32, bytes: Bytes) -> Result<Upload> {
         if bytes.len() > MAX_PART_BYTES {
-            return Err(too_large(format!(
+            return Err(Error::payload_too_large(format!(
                 "a part holds at most {MAX_PART_BYTES} bytes, this one {}",
                 bytes.len()
             ))
@@ -287,11 +254,10 @@ impl Uploads {
                 let next_part = st
                     .part
                     .checked_add(1)
-                    .ok_or_else(|| too_large("upload exceeded the maximum number of parts"))?;
-                let next_received = st
-                    .received
-                    .checked_add(len)
-                    .ok_or_else(|| too_large("upload exceeded the maximum total byte count"))?;
+                    .ok_or_else(|| Error::payload_too_large("upload exceeded the maximum number of parts"))?;
+                let next_received = st.received.checked_add(len).ok_or_else(|| {
+                    Error::payload_too_large("upload exceeded the maximum total byte count")
+                })?;
                 let written = match st.sink.as_mut() {
                     Some(Sink::Archive(u)) => u.pipe().feed(bytes),
                     Some(Sink::File(f)) => {
@@ -408,16 +374,6 @@ impl Uploads {
             .get(&session.id)
             .is_some_and(|s| Arc::ptr_eq(s, session))
             .then(|| sessions.remove(&session.id))?
-    }
-
-    /// Looks up a previously finished upload by `(kind, fingerprint)`.
-    pub fn known(&self, kind: UploadKind, fingerprint: &str) -> Option<Known> {
-        self.known.find(kind, fingerprint)
-    }
-
-    /// Persists the adopted id and content validator for `(kind, fingerprint)`.
-    pub fn remember(&self, kind: UploadKind, fingerprint: &str, id: &str, content: Option<String>) {
-        self.known.write(Known { kind, fingerprint: fingerprint.to_string(), id: id.to_string(), content });
     }
 }
 

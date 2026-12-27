@@ -127,7 +127,7 @@ impl Preparation {
         F: Future<Output = Result<()>> + Send + 'static,
     {
         let mut result = {
-            let mut prepared = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prepared = crate::util::lock_m(&self.state);
             match &*prepared {
                 Prepared::Done => return Ok(()),
                 Prepared::Running(r) if r.has_changed().is_ok() => r.clone(),
@@ -136,7 +136,7 @@ impl Preparation {
                     let (run, this) = (start(), self.clone());
                     tokio::spawn(async move {
                         let outcome = run.await;
-                        *this.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        *crate::util::lock_m(&this.state) =
                             if outcome.is_ok() { Prepared::Done } else { Prepared::Not };
                         tx.send_replace(Some(outcome));
                     });

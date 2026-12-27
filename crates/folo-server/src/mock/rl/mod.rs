@@ -8,7 +8,7 @@
 mod sim;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::SystemTime;
 
 use axum::body::Bytes;
@@ -17,13 +17,14 @@ use folo_api::{
     RegisterRlBaseModel, RlBaseModel, RlBaseModelKind, RlEnv, RlEnvDifficulty, RlEnvGenerator, RlEvent,
     RlPolicy, RlRun, RlRunConfig, RlRunIteration, RlRunMetrics, StatusEvent, WorldActionSpace,
 };
-use folo_data::world::{EnvConfig, ProceduralEnv, ProceduralEnvSpec, create_env};
+use folo_data::world::ProceduralEnv;
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 use crate::rl::base_models::append_store_base_models;
 use crate::rl::envs::{
-    builtin_env_meta, builtin_envs, derive_default_objectives, render_preview_png, validate_custom_env,
+    derive_default_objectives, get_saved_or_builtin, list_saved_and_builtin, preview_env_meta,
+    validate_custom_env,
 };
 use crate::rl::generate::{resolve_target_action_space, resolve_target_resolution};
 use crate::rl::runs::{build_queued_rl_run, validate_rl_run_config, validate_run_envs_and_space};
@@ -35,7 +36,7 @@ use crate::rl::{
 use crate::store::{
     ImageData, SseFrame, Store, Weights, WeightsBody, WeightsFormat, weak_status_resync, weights_file_name,
 };
-use crate::util::{fnv1a, rfc3339, unique_id, unix_now, write_rw};
+use crate::util::{fnv1a, lock_m, read_rw, rfc3339, sort_newest, trimmed, unique_id, unix_now, write_rw};
 
 use sim::{build_mock_generated_spec, mock_agents, simulate_mock_rl_run};
 
@@ -61,6 +62,11 @@ impl MockRlRunEntry {
 
     pub(super) fn broadcast(&self, ev: &RlEvent) {
         let _ = self.sse_tx.send(SseFrame::rl(ev));
+    }
+
+    fn lock_live(&self) -> Result<MutexGuard<'_, MockRlRunState>> {
+        let st = lock_m(&self.state);
+        if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
     }
 }
 
@@ -182,7 +188,7 @@ impl MockRl {
                 });
             }
         }
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        sort_newest(&mut out, |m| (&m.created, &m.id));
         out
     }
 
@@ -194,7 +200,7 @@ impl MockRl {
     }
 
     fn find_run(&self, id: &str) -> Result<Arc<MockRlRunEntry>> {
-        self.runs.read().unwrap().iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id))
+        read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id))
     }
 }
 
@@ -219,8 +225,8 @@ impl RlStore for MockRl {
             return Err(err_invalid_body("path must not be empty"));
         }
         let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("custom-omni");
-        let name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(stem).to_string();
-        let mut guard = self.base_models.write().unwrap();
+        let name = trimmed(req.name.as_deref()).unwrap_or(stem).to_string();
+        let mut guard = write_rw(&self.base_models);
         let source_id = unique_id("om", fnv1a(path.as_bytes()) ^ unix_now().to_bits(), |c| {
             guard.iter().any(|m| m.source_id == c)
         });
@@ -230,18 +236,11 @@ impl RlStore for MockRl {
     }
 
     fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> {
-        let mut out = self.envs.read().unwrap().clone();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
-        out.extend(builtin_envs());
-        out.retain(|e| filter.matches(e));
-        Ok(out)
+        Ok(list_saved_and_builtin(&self.envs, filter))
     }
 
     fn get_env(&self, id: &str) -> Result<RlEnv> {
-        if let Some(name) = id.strip_prefix("builtin:") {
-            return builtin_env_meta(name).ok_or_else(|| err_env_not_found(id));
-        }
-        self.envs.read().unwrap().iter().find(|e| e.id == id).cloned().ok_or_else(|| err_env_not_found(id))
+        get_saved_or_builtin(&self.envs, id)
     }
 
     fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
@@ -338,42 +337,22 @@ impl RlStore for MockRl {
     }
 
     fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        if let Some(name) = id.strip_prefix("builtin:") {
-            let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
-            let mut env = create_env(
-                name,
-                EnvConfig {
-                    resolution: meta.resolution,
-                    fps: meta.fps,
-                    max_steps: meta.max_steps,
-                    continuous: None,
-                },
-            )
-            .map_err(|e| Error::internal(e.to_string()))?;
-            return render_preview_png(env.as_mut(), seed, step);
-        }
-        let meta = self.get_env(id)?;
-        let spec_val = meta.spec.ok_or_else(|| Error::internal(format!("mock env '{id}' missing spec")))?;
-        let spec: ProceduralEnvSpec =
-            serde_json::from_value(spec_val).map_err(|e| Error::internal(e.to_string()))?;
-        let mut env = ProceduralEnv::new(spec).map_err(|e| Error::internal(e.to_string()))?;
-        render_preview_png(&mut env, seed, step)
+        preview_env_meta(self.get_env(id)?, seed, step)
     }
 
     fn delete_env(&self, id: &str) -> Result<()> {
         if id.starts_with("builtin:") {
             return Err(err_invalid_body("built-in environments cannot be deleted"));
         }
-        let mut guard = self.envs.write().unwrap();
+        let mut guard = write_rw(&self.envs);
         let pos = guard.iter().position(|e| e.id == id).ok_or_else(|| err_env_not_found(id))?;
         guard.remove(pos);
         Ok(())
     }
 
     fn list_runs(&self) -> Result<Vec<RlRun>> {
-        let mut out: Vec<RlRun> =
-            self.runs.read().unwrap().iter().map(|r| r.state.lock().unwrap().run.clone()).collect();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        let mut out: Vec<RlRun> = read_rw(&self.runs).iter().map(|r| lock_m(&r.state).run.clone()).collect();
+        sort_newest(&mut out, |r| (&r.created, &r.id));
         Ok(out)
     }
 
@@ -422,20 +401,12 @@ impl RlStore for MockRl {
     }
 
     fn get_run(&self, id: &str) -> Result<RlRun> {
-        let e = self.find_run(id)?;
-        let st = e.state.lock().unwrap();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
-        Ok(st.run.clone())
+        Ok(self.find_run(id)?.lock_live()?.run.clone())
     }
 
     fn stop_run(&self, id: &str) -> Result<RlRun> {
         let e = self.find_run(id)?;
-        let st = e.state.lock().unwrap();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
+        let st = e.lock_live()?;
         if st.run.status.is_terminal() {
             return Err(err_run_not_active(id, st.run.status.as_str()));
         }
@@ -446,25 +417,19 @@ impl RlStore for MockRl {
     fn delete_run(&self, id: &str) -> Result<()> {
         let e = self.find_run(id)?;
         {
-            let mut st = e.state.lock().unwrap();
-            if st.deleted {
-                return Err(err_run_not_found(id));
-            }
+            let mut st = e.lock_live()?;
             if !st.run.status.is_terminal() {
                 return Err(err_run_active(id));
             }
             st.deleted = true;
         }
-        self.runs.write().unwrap().retain(|r| r.id != id);
+        write_rw(&self.runs).retain(|r| r.id != id);
         Ok(())
     }
 
     fn run_metrics(&self, id: &str) -> Result<RlRunMetrics> {
         let e = self.find_run(id)?;
-        let st = e.state.lock().unwrap();
-        if st.deleted {
-            return Err(err_run_not_found(id));
-        }
+        let st = e.lock_live()?;
         Ok(RlRunMetrics {
             run_id: id.to_string(),
             iterations: st.iterations.clone(),
@@ -475,29 +440,24 @@ impl RlStore for MockRl {
     fn subscribe_run_sse(&self, id: &str) -> Result<RlRunSseSubscription> {
         let e = self.find_run(id)?;
         let (initial, stream) = {
-            let st = e.state.lock().unwrap();
-            if st.deleted {
-                return Err(err_run_not_found(id));
-            }
+            let st = e.lock_live()?;
             (SseFrame::rl(&RlEvent::Status(MockRlRunEntry::status_event(&st.run))), e.sse_tx.subscribe())
         };
         let resync = weak_status_resync(&e, |entry| {
-            let st = entry.state.lock().unwrap();
+            let st = lock_m(&entry.state);
             (!st.deleted).then(|| (MockRlRunEntry::status_event(&st.run), entry.sse_tx.subscribe()))
         });
         Ok(RlRunSseSubscription { initial, stream, resync: Some(resync) })
     }
 
     fn list_policies(&self) -> Result<Vec<RlPolicy>> {
-        let mut out: Vec<RlPolicy> = self.policies.read().unwrap().iter().map(|p| p.policy.clone()).collect();
-        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        let mut out: Vec<RlPolicy> = read_rw(&self.policies).iter().map(|p| p.policy.clone()).collect();
+        sort_newest(&mut out, |p| (&p.created, &p.id));
         Ok(out)
     }
 
     fn get_policy(&self, id: &str) -> Result<RlPolicy> {
-        self.policies
-            .read()
-            .unwrap()
+        read_rw(&self.policies)
             .iter()
             .find(|p| p.policy.id == id)
             .map(|p| p.policy.clone())
@@ -505,10 +465,7 @@ impl RlStore for MockRl {
     }
 
     fn policy_weights(&self, id: &str) -> Result<Weights> {
-        let entry = self
-            .policies
-            .read()
-            .unwrap()
+        let entry = read_rw(&self.policies)
             .iter()
             .find(|p| p.policy.id == id)
             .cloned()
@@ -524,11 +481,11 @@ impl RlStore for MockRl {
     }
 
     fn delete_policy(&self, id: &str) -> Result<()> {
-        let mut guard = self.policies.write().unwrap();
+        let mut guard = write_rw(&self.policies);
         let pos = guard.iter().position(|p| p.policy.id == id).ok_or_else(|| err_policy_not_found(id))?;
         let base_id = format!("omni-rl:{id}");
-        let active = self.runs.read().unwrap().iter().any(|r| {
-            let st = r.state.lock().unwrap();
+        let active = read_rw(&self.runs).iter().any(|r| {
+            let st = lock_m(&r.state);
             !st.deleted && !st.run.status.is_terminal() && st.run.base_model_id == base_id
         });
         if active {

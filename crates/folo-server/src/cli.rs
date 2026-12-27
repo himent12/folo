@@ -5,8 +5,31 @@
 
 use folo_api::{CliCommand, DatasetFormat, Head, Optimizer, TrainConfig};
 
-fn default_api_config() -> TrainConfig {
-    serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults")
+crate::util::delegate_methods! {
+    fn default_api_config() -> TrainConfig => serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults");
+    /// The `auto` rule (`TrainConfig.auto_rule`, docs/MODEL.md §8.2) a run trained with.
+    pub fn recorded_auto_rule(run_dir: &std::path::Path) -> Option<u32> => Some(recorded_train(run_dir)?.get("auto_rule").and_then(serde_json::Value::as_u64).map_or(1, |r| r as u32));
+    /// The warmup floor (`TrainConfig.warmup_floor`, docs/MODEL.md §8.4) a run trained with.
+    pub fn recorded_warmup_floor(run_dir: &std::path::Path) -> Option<u64> => Some(recorded_train(run_dir)?.get("warmup_floor").and_then(serde_json::Value::as_u64).unwrap_or(folo_nn::WARMUP_FLOOR));
+    /// The EMA window fraction (`TrainConfig.ema_run_fraction`, docs/MODEL.md §8.5) a run trained with.
+    pub fn recorded_ema_run_fraction(run_dir: &std::path::Path) -> Option<f64> => Some(recorded_train(run_dir)?.get("ema_run_fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0));
+    /// Whether a run started from pretrained weights (`TrainConfig.transfer`, docs/MODEL.md §8.2).
+    pub fn recorded_transfer(run_dir: &std::path::Path) -> Option<bool> => Some(recorded_train(run_dir)?.get("transfer").and_then(serde_json::Value::as_bool).unwrap_or(false));
+    /// The distillation settings a run trained with (`distill`, docs/MODEL.md §8.9).
+    pub fn recorded_distill(run_dir: &std::path::Path) -> Option<folo_vision::DistillConfig> => serde_json::from_value(recorded_train(run_dir)?.get("distill")?.clone()).ok();
+    /// Architecture recorded in a run's `config.json` / checkpoint (`arch`), `None` when unrecorded.
+    pub fn recorded_arch(run_dir: &std::path::Path) -> Option<String> => recorded_train(run_dir)?.get("arch")?.as_str().map(str::to_string);
+    /// Optimizer recorded in a run's `config.json` / checkpoint (`optimizer`), `None` when unrecorded.
+    pub fn recorded_optimizer(run_dir: &std::path::Path) -> Option<Optimizer> => serde_json::from_value(recorded_train(run_dir)?.get("optimizer")?.clone()).ok();
+    /// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
+    pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> => recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32);
+    fn targets_v2_model(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-")) || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"));
+    fn starts_from_weights(cmd: &CliCommand) -> bool => cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="));
+    fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) => cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
+    fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) => cmd.argv.extend([flag.to_string(), v.into()]);
+    fn refresh_cli(cmd: CliCommand) -> CliCommand => CliCommand { cli: shell_join(&cmd.argv), argv: cmd.argv };
+    /// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
+    pub fn shell_join(argv: &[String]) -> String => argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
 }
 
 /// The command that trains `config` on the dataset at `data` (a path on the server's machine) read as `format`
@@ -151,9 +174,7 @@ pub(crate) fn with_swarm_options(
         return Ok(cmd);
     }
     if arch.is_some_and(|a| a.starts_with("folo2-")) {
-        return Err(crate::error::Error::new(
-            axum::http::StatusCode::BAD_REQUEST,
-            "invalid_config",
+        return Err(crate::error::Error::invalid_config(
             "folo train --cloud cannot repeat FOLO v2-Iso runs. Use the run API instead.",
         ));
     }
@@ -163,11 +184,9 @@ pub(crate) fn with_swarm_options(
             "--lrf" | "--warmup-epochs" | "--patience" | "--cos-lr" | "--teacher" | "--vfm-dir" | "--set"
         )
     }) {
-        return Err(crate::error::Error::new(
-            axum::http::StatusCode::BAD_REQUEST,
-            "invalid_config",
-            format!("folo train --cloud cannot repeat this swarm's {flag} setting. Use the run API instead."),
-        ));
+        return Err(crate::error::Error::invalid_config(format!(
+            "folo train --cloud cannot repeat this swarm's {flag} setting. Use the run API instead."
+        )));
     }
     if let Some(n) = retries {
         crate::store::check_max_preempt_retries(Some(n), true)?;
@@ -183,9 +202,7 @@ pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
     if config.optimizer != Optimizer::Unknown {
         return Ok(());
     }
-    Err(crate::error::Error::new(
-        axum::http::StatusCode::BAD_REQUEST,
-        "invalid_config",
+    Err(crate::error::Error::invalid_config(
         "this run's optimizer is unknown to this server (made by a newer FOLO): no folo train command here repeats it",
     )
     .hint("use the CLI of the FOLO version that made the run, or start a new run with --optimizer auto, sgd, adamw or musgd"))
@@ -203,30 +220,6 @@ fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
     })
 }
 
-/// The `auto` rule (`TrainConfig.auto_rule`, docs/MODEL.md §8.2) a run trained with.
-pub fn recorded_auto_rule(run_dir: &std::path::Path) -> Option<u32> {
-    let train = recorded_train(run_dir)?;
-    Some(train.get("auto_rule").and_then(serde_json::Value::as_u64).map_or(1, |r| r as u32))
-}
-
-fn targets_v2_model(cmd: &CliCommand) -> bool {
-    cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-"))
-        || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"))
-}
-
-fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) {
-    cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
-}
-
-fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) {
-    cmd.argv.extend([flag.to_string(), v.into()]);
-}
-
-fn refresh_cli(mut cmd: CliCommand) -> CliCommand {
-    cmd.cli = shell_join(&cmd.argv);
-    cmd
-}
-
 /// `cmd` with `--set auto_rule=N` when `config` asks for `auto` and the run trained under an older rule.
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
@@ -241,16 +234,6 @@ pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u3
     cmd
 }
 
-/// The warmup floor (`TrainConfig.warmup_floor`, docs/MODEL.md §8.4) a run trained with.
-pub fn recorded_warmup_floor(run_dir: &std::path::Path) -> Option<u64> {
-    Some(
-        recorded_train(run_dir)?
-            .get("warmup_floor")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(folo_nn::WARMUP_FLOOR),
-    )
-}
-
 /// `cmd` with `--set warmup_floor=N` when the run trained with another floor than a new run takes.
 pub fn with_warmup_floor(mut cmd: CliCommand, floor: Option<u64>) -> CliCommand {
     if let Some(f) = floor
@@ -260,11 +243,6 @@ pub fn with_warmup_floor(mut cmd: CliCommand, floor: Option<u64>) -> CliCommand 
         return refresh_cli(cmd);
     }
     cmd
-}
-
-/// The EMA window fraction (`TrainConfig.ema_run_fraction`, docs/MODEL.md §8.5) a run trained with.
-pub fn recorded_ema_run_fraction(run_dir: &std::path::Path) -> Option<f64> {
-    Some(recorded_train(run_dir)?.get("ema_run_fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0))
 }
 
 /// `cmd` with `--set ema_run_fraction=F` when the command starts from weights (`--weights`) and differs from default.
@@ -277,15 +255,6 @@ pub fn with_ema_run_fraction(mut cmd: CliCommand, fraction: Option<f64>) -> CliC
         return refresh_cli(cmd);
     }
     cmd
-}
-
-fn starts_from_weights(cmd: &CliCommand) -> bool {
-    cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="))
-}
-
-/// Whether a run started from pretrained weights (`TrainConfig.transfer`, docs/MODEL.md §8.2).
-pub fn recorded_transfer(run_dir: &std::path::Path) -> Option<bool> {
-    Some(recorded_train(run_dir)?.get("transfer").and_then(serde_json::Value::as_bool).unwrap_or(false))
 }
 
 /// The MuSGD step weights a run's config records (`musgd.muon`, `musgd.sgd`).
@@ -328,11 +297,6 @@ pub fn with_transfer(
     cmd
 }
 
-/// The distillation settings a run trained with (`distill`, docs/MODEL.md §8.9).
-pub fn recorded_distill(run_dir: &std::path::Path) -> Option<folo_vision::DistillConfig> {
-    serde_json::from_value(recorded_train(run_dir)?.get("distill")?.clone()).ok()
-}
-
 /// `cmd` with `--teacher`, `--vfm-dir`, and `--set distill.<key>=<value>` for each non-default setting.
 pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillConfig>) -> CliCommand {
     let Some(d) = distill else { return cmd };
@@ -366,21 +330,6 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
         }
     }
     refresh_cli(cmd)
-}
-
-/// Architecture recorded in a run's `config.json` / checkpoint (`arch`), `None` when unrecorded.
-pub fn recorded_arch(run_dir: &std::path::Path) -> Option<String> {
-    recorded_train(run_dir)?.get("arch")?.as_str().map(str::to_string)
-}
-
-/// Optimizer recorded in a run's `config.json` / checkpoint (`optimizer`), `None` when unrecorded.
-pub fn recorded_optimizer(run_dir: &std::path::Path) -> Option<Optimizer> {
-    serde_json::from_value(recorded_train(run_dir)?.get("optimizer")?.clone()).ok()
-}
-
-/// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
-pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> {
-    recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32)
 }
 
 /// `cmd` with `--model <arch>` when `arch` names a `folo2-*` architecture (and no `--weights`).
@@ -423,76 +372,42 @@ pub fn with_recorded_v2_recipe(
     let Ok(d) = folo_vision::TrainConfig::from_api_with_arch(config, Some(arch)) else { return cmd };
     let mut set = |k: &str, v: String| cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
     macro_rules! pin {
-        (eq $k:literal, $a:expr, $b:expr) => {
-            if $a != $b {
-                set($k, $a.to_string());
-            }
-        };
-        (str $k:literal, $a:expr, $b:expr) => {
-            if $a != $b {
-                set($k, $a.as_str().to_string());
-            }
-        };
-        (eps $k:literal, $a:expr, $b:expr, $tol:expr) => {
-            if ($a - $b).abs() > $tol {
-                set($k, $a.to_string());
-            }
-        };
-        (serde $k:literal, $a:expr, $b:expr) => {
-            if $a != $b
-                && let Ok(v) = serde_json::to_value($a)
-                && let Some(s) = v.as_str()
-            {
-                set($k, s.to_string());
-            }
-        };
-        (opt $k:literal, $a:expr, $b:expr) => {
-            if $a != $b
-                && let Some(v) = $a
-            {
-                set($k, v.to_string());
-            }
-        };
+        () => {};
+        (eq $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b { set($k, $a.to_string()); } pin!($($rest)*); };
+        (str $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b { set($k, $a.as_str().to_string()); } pin!($($rest)*); };
+        (eps $k:literal => $a:expr, $b:expr, $tol:expr; $($rest:tt)*) => { if ($a - $b).abs() > $tol { set($k, $a.to_string()); } pin!($($rest)*); };
+        (serde $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b && let Ok(v) = serde_json::to_value($a) && let Some(s) = v.as_str() { set($k, s.to_string()); } pin!($($rest)*); };
+        (opt $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b && let Some(v) = $a { set($k, v.to_string()); } pin!($($rest)*); };
     }
-    pin!(str "musgd.geo", r.musgd.geo, d.musgd.geo);
-    pin!(eq "loss.tal.eps_free", r.loss.tal.eps_free, d.loss.tal.eps_free);
-    pin!(serde "loss.box_loss", r.loss.box_loss, d.loss.box_loss);
-    pin!(eq "loss.box_gain", r.loss.box_gain, d.loss.box_gain);
-    pin!(eps "loss.dfl_ot_weight", r.loss.dfl_ot_weight, d.loss.dfl_ot_weight, 1e-6);
-    pin!(eq "decoupled_wd", r.decoupled_wd, d.decoupled_wd);
-    pin!(eq "cautious_wd", r.cautious_wd, d.cautious_wd);
-    pin!(eps "weight_decay", r.weight_decay, d.weight_decay, 1e-12);
-    pin!(opt "wd_eff", r.wd_eff, d.wd_eff);
-    pin!(str "lr_schedule", r.lr_schedule, d.lr_schedule);
-    pin!(eq "cos_lr", r.cos_lr, d.cos_lr);
-    pin!(eq "patience", r.patience, d.patience);
-    pin!(eps "lrf", r.lrf, d.lrf, 1e-12);
-    pin!(eps "warmup_epochs", r.warmup_epochs, d.warmup_epochs, 1e-12);
-    pin!(eps "wsd_decay_fraction", r.wsd_decay_fraction, d.wsd_decay_fraction, 1e-12);
-    pin!(serde "wsd_tail", r.wsd_tail, d.wsd_tail);
-    pin!(eq "restarts_cycles", r.restarts_cycles, d.restarts_cycles);
-    pin!(eps "multi_scale", r.multi_scale, d.multi_scale, 1e-6);
-    pin!(eq "ema_bn_recalibrate_batches", r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches);
+    pin!(
+        str "musgd.geo" => r.musgd.geo, d.musgd.geo; eq "loss.tal.eps_free" => r.loss.tal.eps_free, d.loss.tal.eps_free;
+        serde "loss.box_loss" => r.loss.box_loss, d.loss.box_loss; eq "loss.box_gain" => r.loss.box_gain, d.loss.box_gain;
+        eps "loss.dfl_ot_weight" => r.loss.dfl_ot_weight, d.loss.dfl_ot_weight, 1e-6; eq "decoupled_wd" => r.decoupled_wd, d.decoupled_wd;
+        eq "cautious_wd" => r.cautious_wd, d.cautious_wd; eps "weight_decay" => r.weight_decay, d.weight_decay, 1e-12;
+        opt "wd_eff" => r.wd_eff, d.wd_eff; str "lr_schedule" => r.lr_schedule, d.lr_schedule;
+        eq "cos_lr" => r.cos_lr, d.cos_lr; eq "patience" => r.patience, d.patience;
+        eps "lrf" => r.lrf, d.lrf, 1e-12; eps "warmup_epochs" => r.warmup_epochs, d.warmup_epochs, 1e-12;
+        eps "wsd_decay_fraction" => r.wsd_decay_fraction, d.wsd_decay_fraction, 1e-12; serde "wsd_tail" => r.wsd_tail, d.wsd_tail;
+        eq "restarts_cycles" => r.restarts_cycles, d.restarts_cycles; eps "multi_scale" => r.multi_scale, d.multi_scale, 1e-6;
+        eq "ema_bn_recalibrate_batches" => r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches;
+    );
     // The swarm API can only obtain compact_box or cls_channels from the registered weights.
     // Reusing those weights reproduces the choice without an unsupported --set.
     let swarm_weights = config.weights.is_some() && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
     if !(r.compact_box == Some(true) && swarm_weights) {
-        pin!(opt "compact_box", r.compact_box, d.compact_box);
+        pin!(opt "compact_box" => r.compact_box, d.compact_box;);
     }
     if !(r.cls_channels.is_some() && swarm_weights) {
-        pin!(opt "cls_channels", r.cls_channels, d.cls_channels);
+        pin!(opt "cls_channels" => r.cls_channels, d.cls_channels;);
     }
-    pin!(opt "v2_plus", r.v2_plus, d.v2_plus);
-    pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
-    pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);
-    pin!(opt "v2_fullpad", r.v2_fullpad, d.v2_fullpad);
-    pin!(opt "v2_fdr_loops", r.v2_fdr_loops, d.v2_fdr_loops);
-    pin!(opt "v2_mhc_neck", r.v2_mhc_neck, d.v2_mhc_neck);
-    pin!(opt "v2_wide_p5", r.v2_wide_p5, d.v2_wide_p5);
-    pin!(opt "v2_spatial_pe", r.v2_spatial_pe, d.v2_spatial_pe);
-    pin!(opt "v2_area_attn", r.v2_area_attn, d.v2_area_attn);
-    pin!(opt "v2_aifi_layers", r.v2_aifi_layers, d.v2_aifi_layers);
-    pin!(opt "v2_fdr_cls_ctx", r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx);
+    pin!(
+        opt "v2_plus" => r.v2_plus, d.v2_plus; opt "v2_iou_head" => r.v2_iou_head, d.v2_iou_head;
+        opt "v2_spd_stem" => r.v2_spd_stem, d.v2_spd_stem; opt "v2_fullpad" => r.v2_fullpad, d.v2_fullpad;
+        opt "v2_fdr_loops" => r.v2_fdr_loops, d.v2_fdr_loops; opt "v2_mhc_neck" => r.v2_mhc_neck, d.v2_mhc_neck;
+        opt "v2_wide_p5" => r.v2_wide_p5, d.v2_wide_p5; opt "v2_spatial_pe" => r.v2_spatial_pe, d.v2_spatial_pe;
+        opt "v2_area_attn" => r.v2_area_attn, d.v2_area_attn; opt "v2_aifi_layers" => r.v2_aifi_layers, d.v2_aifi_layers;
+        opt "v2_fdr_cls_ctx" => r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx;
+    );
     cmd.cli = shell_join(&cmd.argv);
     cmd
 }
@@ -533,11 +448,6 @@ pub fn with_auto_batch(
     }
     cmd.cli = shell_join(&cmd.argv);
     cmd
-}
-
-/// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
-pub fn shell_join(argv: &[String]) -> String {
-    argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
 }
 
 fn quote(a: &str) -> String {

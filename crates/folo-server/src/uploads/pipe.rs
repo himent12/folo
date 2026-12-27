@@ -113,8 +113,12 @@ impl Flow {
 }
 
 impl Pipe {
-    fn lock(&self) -> MutexGuard<'_, Flow> {
-        lock_m(&self.flow)
+    crate::util::delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, Flow> => lock_m(&self.flow);
+        pub(super) fn cancel(&self) => { self.lock().cancelled = true; self.changed.notify_all(); };
+        pub(super) fn reading(&self, name: &str) => self.lock().reading = Some(name.to_string());
+        pub(super) fn read(&self) => { let mut f = self.lock(); f.last = f.reading.take(); };
+        pub(super) fn end(&self) => self.lock().ended = true;
     }
 
     pub(super) fn feed(&self, bytes: Bytes) -> Result<()> {
@@ -151,24 +155,6 @@ impl Pipe {
             Some(Err(e)) => Finish::Failed(e.clone()),
             _ => Finish::Done,
         }
-    }
-
-    pub(super) fn cancel(&self) {
-        self.lock().cancelled = true;
-        self.changed.notify_all();
-    }
-
-    pub(super) fn reading(&self, name: &str) {
-        self.lock().reading = Some(name.to_string());
-    }
-
-    pub(super) fn read(&self) {
-        let mut f = self.lock();
-        f.last = f.reading.take();
-    }
-
-    pub(super) fn end(&self) {
-        self.lock().ended = true;
     }
 }
 

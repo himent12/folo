@@ -247,17 +247,11 @@ pub fn label_threshold(min_confidence: Option<f32>, threshold: Option<f32>, teac
 }
 
 impl LoopJob {
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-    fn store(&self) -> Result<Arc<dyn Store>> {
-        self.store.upgrade().ok_or_else(|| Error::internal(SERVER_STOPPED_LOOP))
-    }
-    fn name(&self) -> &str {
-        self.checked.config.name.as_deref().unwrap_or("loop")
-    }
-    fn phase(&self, p: BenchLoopPhase) {
-        self.slot.update_loop(&self.id, |lp| lp.phase = Some(p));
+    crate::util::delegate_methods! {
+        fn cancelled(&self) -> bool => self.cancel.load(Ordering::Relaxed);
+        fn store(&self) -> Result<Arc<dyn Store>> => self.store.upgrade().ok_or_else(|| Error::internal(SERVER_STOPPED_LOOP));
+        fn name(&self) -> &str => self.checked.config.name.as_deref().unwrap_or("loop");
+        fn phase(&self, p: BenchLoopPhase) => self.slot.update_loop(&self.id, |lp| lp.phase = Some(p));
     }
 
     fn generation(&self, g: u32, change: impl FnOnce(&mut BenchGeneration)) {

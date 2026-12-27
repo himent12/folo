@@ -9,59 +9,19 @@ use serde_json::json;
 use super::history::read_metrics;
 use crate::store::{LogsQuery, MetricsQuery, QueueMove};
 
-pub(super) fn test_runs(tag: &str) -> (TestDir, Arc<Runs>) {
-    let dir = TestDir::new(tag);
-    let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
-    (dir, runs)
-}
-
-pub(super) fn sample_dataset() -> DatasetRef {
-    DatasetRef {
-        id: "ds_1".into(),
-        name: "d".into(),
-        path: "nowhere".into(),
-        format: DatasetFormat::Yolo,
-        classes: vec![],
-    }
-}
-
-pub(super) fn sample_run(runs: &Runs, name: &str) -> Arc<RunEntry> {
-    let config: TrainConfig = serde_json::from_value(json!({ "dataset_id": "ds_1", "name": name })).unwrap();
-    runs.register(config, sample_dataset(), None, None, 0, "cpu".into(), None).unwrap()
-}
-
-pub(super) fn make_step(epoch: u32, step: u64, total: f32) -> Step {
-    serde_json::from_str(&format!(
-        r#"{{"epoch":{epoch},"step":{step},"loss":{{"box":1,"cls":1,"dfl":1,"total":{total}}},"lr":0.01,"imgs_per_s":1,"eta_s":1}}"#
-    ))
-    .unwrap()
-}
-
-pub(super) fn make_epoch_map(epoch: u32, map50_95: f32) -> Epoch {
-    serde_json::from_str(&format!(
-        r#"{{"epoch":{epoch},"train_loss":{{"box":1,"cls":1,"dfl":1,"total":3}},"val":{{"map50":0.1,"map50_95":{map50_95},"precision":0.1,"recall":0.1,"per_class":[]}},"duration_s":1}}"#
-    ))
-    .unwrap()
-}
-
-pub(super) fn make_epoch(epoch: u32) -> Epoch {
-    make_epoch_map(epoch, 0.05)
-}
-
-pub(super) fn record_ev(ev: RunEvent) -> String {
-    folo_vision::train::event_record(&ev).to_string()
-}
-
-pub(super) fn step_ev(epoch: u32, step: u64, total: f32) -> String {
-    record_ev(RunEvent::Step(make_step(epoch, step, total)))
-}
-
-pub(super) fn epoch_ev(epoch: u32) -> String {
-    record_ev(RunEvent::Epoch(make_epoch(epoch)))
-}
-
-pub(super) fn status_ev(status: RunStatus) -> String {
-    record_ev(RunEvent::Status(StatusEvent::new(status, None)))
+crate::util::delegate_methods! {
+    pub(super) fn test_runs(tag: &str) -> (TestDir, Arc<Runs>) => { let dir = TestDir::new(tag); let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default()))); (dir, runs) };
+    pub(super) fn sample_dataset() -> DatasetRef => DatasetRef { id: "ds_1".into(), name: "d".into(), path: "nowhere".into(), format: DatasetFormat::Yolo, classes: vec![] };
+    pub(super) fn sample_run(runs: &Runs, name: &str) -> Arc<RunEntry> => runs.register(serde_json::from_value(json!({ "dataset_id": "ds_1", "name": name })).unwrap(), sample_dataset(), None, None, 0, "cpu".into(), None).unwrap();
+    pub(super) fn make_step(epoch: u32, step: u64, total: f32) -> Step => serde_json::from_str(&format!(r#"{{"epoch":{epoch},"step":{step},"loss":{{"box":1,"cls":1,"dfl":1,"total":{total}}},"lr":0.01,"imgs_per_s":1,"eta_s":1}}"#)).unwrap();
+    pub(super) fn make_epoch_map(epoch: u32, map50_95: f32) -> Epoch => serde_json::from_str(&format!(r#"{{"epoch":{epoch},"train_loss":{{"box":1,"cls":1,"dfl":1,"total":3}},"val":{{"map50":0.1,"map50_95":{map50_95},"precision":0.1,"recall":0.1,"per_class":[]}},"duration_s":1}}"#)).unwrap();
+    pub(super) fn make_epoch(epoch: u32) -> Epoch => make_epoch_map(epoch, 0.05);
+    pub(super) fn record_ev(ev: RunEvent) -> String => folo_vision::train::event_record(&ev).to_string();
+    pub(super) fn step_ev(epoch: u32, step: u64, total: f32) -> String => record_ev(RunEvent::Step(make_step(epoch, step, total)));
+    pub(super) fn epoch_ev(epoch: u32) -> String => record_ev(RunEvent::Epoch(make_epoch(epoch)));
+    pub(super) fn status_ev(status: RunStatus) -> String => record_ev(RunEvent::Status(StatusEvent::new(status, None)));
+    fn queued_file(id: &str, config: TrainConfig) -> RunFile => { let epochs = config.epochs; RunFile::queued(id.into(), config, sample_dataset(), None, false, epochs, None, 0, "cpu".into(), None, Default::default()) };
+    fn step_ids(runs: &Runs, id: &str, q: MetricsQuery) -> Vec<u64> => runs.metrics(id, &q).unwrap().steps.into_iter().map(|s| s.step).collect();
 }
 
 pub(super) fn write_valid_checkpoint(path: &Path, epoch: u64, best_epoch_zero_based: i64, best_fitness: f64) {
@@ -91,27 +51,6 @@ pub(super) fn write_valid_checkpoint(path: &Path, epoch: u64, best_epoch_zero_ba
     };
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     save_checkpoint(path, &meta, &parts).unwrap();
-}
-
-fn queued_file(id: &str, config: TrainConfig) -> RunFile {
-    let epochs = config.epochs;
-    RunFile::queued(
-        id.into(),
-        config,
-        sample_dataset(),
-        None,
-        false,
-        epochs,
-        None,
-        0,
-        "cpu".into(),
-        None,
-        Default::default(),
-    )
-}
-
-fn step_ids(runs: &Runs, id: &str, q: MetricsQuery) -> Vec<u64> {
-    runs.metrics(id, &q).unwrap().steps.into_iter().map(|s| s.step).collect()
 }
 
 fn stop_after_epoch(e: &RunEntry, epochs_done: u32) {

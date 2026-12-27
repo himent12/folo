@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use folo_api::{Bench, BenchCatalog, BenchEvent, BenchLoop, BenchLoopStatus, BenchRemoved, StartBenchLoop};
 use tokio::sync::broadcast;
 
@@ -58,7 +57,7 @@ pub const AGENT_IMAGES: u32 = 48;
 pub const MAX_SEED: u64 = (1 << 53) - 1;
 
 fn bad_query(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_query", message)
+    Error::invalid_query(message)
 }
 
 /// The benchmarks of a data dir, their entries and loops.
@@ -114,24 +113,19 @@ impl Benches {
         }
     }
 
-    pub fn set_device(&self, device: &str) {
-        self.engine.set_device(device.to_string());
-    }
-    pub fn set_open_timeout(&self, timeout: Duration) {
-        self.engine.open_timeout_ms.store(timeout.as_millis() as u64, Ordering::SeqCst);
-        self.engine.wake_sweeper();
-    }
-    #[doc(hidden)]
-    pub fn expire_open_entries_at(&self, now: Instant) {
-        expire(&self.engine, &self.benches, now);
-    }
-    #[doc(hidden)]
-    pub fn hold_entries(&self, on: bool) {
-        self.engine.hold.store(on, Ordering::SeqCst);
-    }
-
-    fn slot(&self, id: &str) -> Result<Arc<Slot>> {
-        self.benches.read().unwrap().iter().find(|b| b.id == id).cloned().ok_or_else(|| bench_not_found(id))
+    crate::util::delegate_methods! {
+        pub fn set_device(&self, device: &str) => self.engine.set_device(device.to_string());
+        pub fn set_open_timeout(&self, timeout: Duration) => { self.engine.open_timeout_ms.store(timeout.as_millis() as u64, Ordering::SeqCst); self.engine.wake_sweeper(); };
+        #[doc(hidden)]
+        pub fn expire_open_entries_at(&self, now: Instant) => expire(&self.engine, &self.benches, now);
+        #[doc(hidden)]
+        pub fn hold_entries(&self, on: bool) => self.engine.hold.store(on, Ordering::SeqCst);
+        fn slot(&self, id: &str) -> Result<Arc<Slot>> => self.benches.read().unwrap().iter().find(|b| b.id == id).cloned().ok_or_else(|| bench_not_found(id));
+        pub fn catalog(&self) -> BenchCatalog => folo_bench::catalog();
+        pub fn list(&self) -> Vec<Bench> => self.benches.read().unwrap().iter().rev().map(|b| b.lock().bench()).collect();
+        pub fn get(&self, id: &str) -> Result<Bench> => Ok(self.slot(id)?.live()?.bench());
+        pub fn loops(&self, id: &str) -> Result<Vec<BenchLoop>> => Ok(self.slot(id)?.live()?.loops.iter().rev().map(|l| l.lp.clone()).collect());
+        pub fn get_loop(&self, id: &str, loop_id: &str) -> Result<BenchLoop> => Ok(self.slot(id)?.live()?.lp(loop_id)?.lp.clone());
     }
 
     fn spawn_tracked(&self, name: String, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
@@ -140,22 +134,6 @@ impl Benches {
         threads.retain(|t| !t.is_finished());
         threads.push(t);
         Ok(())
-    }
-
-    pub fn catalog(&self) -> BenchCatalog {
-        folo_bench::catalog()
-    }
-    pub fn list(&self) -> Vec<Bench> {
-        self.benches.read().unwrap().iter().rev().map(|b| b.lock().bench()).collect()
-    }
-    pub fn get(&self, id: &str) -> Result<Bench> {
-        Ok(self.slot(id)?.live()?.bench())
-    }
-    pub fn loops(&self, id: &str) -> Result<Vec<BenchLoop>> {
-        Ok(self.slot(id)?.live()?.loops.iter().rev().map(|l| l.lp.clone()).collect())
-    }
-    pub fn get_loop(&self, id: &str, loop_id: &str) -> Result<BenchLoop> {
-        Ok(self.slot(id)?.live()?.lp(loop_id)?.lp.clone())
     }
 
     /// `POST /api/bench/benchmarks/{id}/loops`.

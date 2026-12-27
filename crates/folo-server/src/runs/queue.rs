@@ -12,7 +12,7 @@ use folo_api::{
 
 use crate::error::{Error, Result};
 use crate::store::QueueMove;
-use crate::util::{fnv1a, unique_id, unix_now};
+use crate::util::{delegate_methods, fnv1a, lock_m, unique_id, unix_now};
 
 use super::entry::{Ended, INTERRUPTED, status_event};
 use super::train::execute;
@@ -83,52 +83,17 @@ impl Runs {
         Ok(Run { queue_position: self.position(&run.id), ..run })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_cloud(
-        &self,
-        config: TrainConfig,
-        dataset: DatasetRef,
-        weights: Option<PathBuf>,
-        checkpoint: Option<CheckpointSnapshot<'_>>,
-        val_offset: u64,
-        device: String,
-        cloud: RunCloud,
-        options: crate::store::RunOptions,
-    ) -> Result<Arc<RunEntry>> {
-        self.register_with_options(
-            config,
-            dataset,
-            weights,
-            checkpoint,
-            val_offset,
-            device,
-            Some(cloud),
-            options,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn register(
-        &self,
-        config: TrainConfig,
-        dataset: DatasetRef,
-        weights: Option<PathBuf>,
-        checkpoint: Option<CheckpointSnapshot<'_>>,
-        val_offset: u64,
-        device: String,
-        cloud: Option<RunCloud>,
-    ) -> Result<Arc<RunEntry>> {
-        self.register_with_options(
-            config,
-            dataset,
-            weights,
-            checkpoint,
-            val_offset,
-            device,
-            cloud,
-            crate::store::RunOptions::default(),
-        )
+    delegate_methods! {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn create_cloud(&self, config: TrainConfig, dataset: DatasetRef, weights: Option<PathBuf>, checkpoint: Option<CheckpointSnapshot<'_>>, val_offset: u64, device: String, cloud: RunCloud, options: crate::store::RunOptions) -> Result<Arc<RunEntry>> => self.register_with_options(config, dataset, weights, checkpoint, val_offset, device, Some(cloud), options);
+        #[cfg(test)]
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn register(&self, config: TrainConfig, dataset: DatasetRef, weights: Option<PathBuf>, checkpoint: Option<CheckpointSnapshot<'_>>, val_offset: u64, device: String, cloud: Option<RunCloud>) -> Result<Arc<RunEntry>> => self.register_with_options(config, dataset, weights, checkpoint, val_offset, device, cloud, crate::store::RunOptions::default());
+        pub(super) fn check_open(&self) -> Result<()> => if self.queue.lock().unwrap().shutdown { Err(shutting_down()) } else { Ok(()) };
+        /// Test helper: pauses runs after each epoch while `on` is true.
+        pub fn hold_after_epochs(&self, on: bool) => { *lock_m(&self.hold.on) = on; self.hold.lifted.notify_all(); };
+        /// Requests a stop (immediate for queued runs; after the current batch for active runs).
+        pub fn stop(&self, id: &str) -> Result<Run> => self.stop_as(id, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,10 +158,6 @@ impl Runs {
             );
         }
         Ok(entry)
-    }
-
-    pub(super) fn check_open(&self) -> Result<()> {
-        if self.queue.lock().unwrap().shutdown { Err(shutting_down()) } else { Ok(()) }
     }
 
     pub(super) fn enqueue(self: &Arc<Self>, entry: &Arc<RunEntry>, attempt: u64) -> Result<()> {
@@ -270,17 +231,6 @@ impl Runs {
             self.activity.fetch_add(1, Ordering::SeqCst);
             self.idle.notify_all();
         }
-    }
-
-    /// Test helper: pauses runs after each epoch while `on` is true.
-    pub fn hold_after_epochs(&self, on: bool) {
-        *self.hold.on.lock().unwrap_or_else(|p| p.into_inner()) = on;
-        self.hold.lifted.notify_all();
-    }
-
-    /// Requests a stop (immediate for queued runs; after the current batch for active runs).
-    pub fn stop(&self, id: &str) -> Result<Run> {
-        self.stop_as(id, false)
     }
 
     fn stop_as(&self, id: &str, interrupted: bool) -> Result<Run> {

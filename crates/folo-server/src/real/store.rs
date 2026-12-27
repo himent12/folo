@@ -41,23 +41,67 @@ use super::training::{RunTarget, check_run_options, check_trainable, upload_fing
 use super::{MAX_SYNTHETIC_IMAGES, RealStore, SHUTDOWN_WAIT, State, lock_m, read_rw, write_rw};
 
 impl Store for RealStore {
-    fn is_mock(&self) -> bool {
-        false
-    }
-    fn gpus(&self) -> Vec<GpuInfo> {
-        engine::gpus()
-    }
-    fn prepare_gpus(&self) {
-        engine::adapters();
-    }
-    fn capabilities(&self) -> Option<Capabilities> {
-        Some(engine::capabilities())
-    }
-    fn gpu_pool(&self) -> Option<GpuPool> {
-        engine::gpu_pool()
-    }
-    fn data_dir(&self) -> Option<&Path> {
-        Some(&self.data_dir)
+    crate::util::delegate_methods! {
+        fn is_mock(&self) -> bool => false;
+        fn gpus(&self) -> Vec<GpuInfo> => engine::gpus();
+        fn prepare_gpus(&self) => { engine::adapters(); };
+        fn capabilities(&self) -> Option<Capabilities> => Some(engine::capabilities());
+        fn gpu_pool(&self) -> Option<GpuPool> => engine::gpu_pool();
+        fn data_dir(&self) -> Option<&Path> => Some(&self.data_dir);
+        fn swarm_worker(&self) -> Option<&crate::SwarmWorker> => self.runs.swarm.get().map(|w| w.as_ref());
+        fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate> => self.estimate_run_with_options(config, RunOptions::default());
+        fn estimate_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<RunEstimate> => self.estimate_run_with_options(config, RunOptions { auto_batch, ..Default::default() });
+        fn register_dataset(&self, req: RegisterDataset) -> Result<Dataset> => self.register(req.name.map_or(Naming::Default, Naming::Given), requested_path(&req.path)?, req.format);
+        fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>)> => self.register_tracked(req.name.map_or(Naming::Default, Naming::Given), requested_path(&req.path)?, req.format, true);
+        fn get_dataset(&self, id: &str) -> Result<Dataset> => { let e = self.entry(id)?; let idx = self.fresh_index(&e)?; Ok(Self::meta(&e.reg(), Some(&idx))) };
+        fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage> => { let e = self.entry(id)?; Ok(self.fresh_index(&e)?.list_images(q)) };
+        fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<folo_api::IssuePage> => { let e = self.entry(id)?; Ok(self.fresh_index(&e)?.list_issues(q)) };
+        fn delete_dataset(&self, id: &str) -> Result<()> => { let _files = write_rw(&self.files); self.unregister(id) };
+        fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<()> => self.unregister_if_unused(id, token);
+        fn delete_dataset_files(&self, id: &str) -> Result<()> => self.delete_own_dataset(id);
+        fn list_models(&self) -> Result<Vec<Model>> => Ok(self.all_models().into_iter().map(|m| m.model).collect());
+        fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>> => Ok(self.all_models().into_iter().map(|m| (m.model, m.arch_name)).collect());
+        fn get_model(&self, id: &str) -> Result<Model> => Ok(self.model(id)?.model);
+        fn model_arch(&self, id: &str) -> Result<String> => Ok(self.model(id)?.arch_name);
+        fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> => { let m = self.model(id)?; Ok((m.model, m.arch_name)) };
+        fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult> => { check_export(&spec)?; self.models.export(&self.model(id)?, spec) };
+        fn export_model_with_axes(&self, id: &str, spec: ExportSpec, axes: DynamicAxes) -> Result<ExportResult> => { check_export_axes(&spec, axes)?; self.models.export_with_axes(&self.model(id)?, spec, axes) };
+        fn list_runs(&self) -> Result<Vec<Run>> => Ok(self.runs.list());
+        fn create_run(&self, config: TrainConfig) -> Result<Run> => self.start_run_with_options(config, None, RunOptions::default());
+        fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> => self.start_run_with_options(config, None, RunOptions { auto_batch, ..Default::default() });
+        fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run> => self.start_run_with_options(config, None, options);
+        fn continue_run(&self, checkpoint: &str, config: TrainConfig) -> Result<Run> => self.continue_run_with_options(checkpoint, config, RunOptions::default());
+        fn get_run(&self, id: &str) -> Result<Run> => self.runs.snapshot(id);
+        fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>)> => { let e = self.runs.get(id)?; Ok((self.runs.snapshot(id)?, self.cloud.preemption_status(&e))) };
+        fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run> => self.runs.move_queued(id, mv);
+        fn stop_run(&self, id: &str) -> Result<Run> => self.runs.stop(id);
+        fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics> => self.runs.metrics(id, q);
+        fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples> => self.samples(id, epoch);
+        fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs> => self.runs.logs(id, q);
+        fn subscribe(&self, id: &str) -> Result<Subscription> => self.runs.subscribe(id);
+        fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> => self.runs.subscribe_sse(id);
+        fn predict(&self, input: PredictInput) -> Result<PredictResponse> => { let spec = InferenceSpec::legacy_predict(&input, PredictPostproc::default()); self.predict_with_spec(input, spec) };
+        fn predict_with_postproc(&self, input: PredictInput, postproc: PredictPostproc) -> Result<PredictResponse> => { check_predict_postproc(&postproc)?; let spec = InferenceSpec::legacy_predict(&input, postproc); self.predict_with_spec(input, spec) };
+        fn val(&self, req: ValRequest) -> Result<ValReport> => self.val_extended(req, None).map(|v| v.report);
+        fn val_with_diagnostics(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<(ValReport, Option<ValDiagnostics>)> => self.val_extended(req, diag).map(|v| (v.report, v.diagnostics));
+        fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> => { let spec = InferenceSpec::legacy_val(&req); self.val_with_spec(req, diag, spec) };
+        fn labeler(&self) -> Result<&Labeler> => Ok(&self.labeler);
+        fn worlds(&self) -> Result<&dyn crate::world::WorldStore> => Ok(&self.worlds);
+        fn rl(&self) -> Result<&dyn crate::rl::RlStore> => Ok(&self.rl);
+        fn check_run(&self, config: &TrainConfig) -> Result<()> => self.run_settings(&mut config.clone(), &mut None).map(|_| ());
+        fn dataset_image_path(&self, id: &str, image_id: &str) -> Result<PathBuf> => self.entry(id)?.current()?.image_path(image_id);
+        fn dataset_root(&self, id: &str) -> Result<Option<PathBuf>> => Ok(Some(self.entry(id)?.current()?.root.clone()));
+        fn get_upload(&self, id: &str) -> Result<Upload> => self.uploads.get(id);
+        fn upload_part(&self, id: &str, part: u32, bytes: Bytes) -> Result<Upload> => self.uploads.put(id, part, bytes);
+        fn delete_upload(&self, id: &str) -> Result<()> => self.uploads.delete(id);
+        fn cloud_providers(&self) -> Result<Vec<CloudProvider>> => Ok(self.cloud.providers());
+        fn cloud_connections(&self) -> Result<Vec<CloudConnection>> => self.cloud.connections();
+        fn connect_cloud(&self, req: ConnectCloud) -> Result<CloudConnection> => self.cloud.connect(req);
+        fn check_cloud(&self, id: &str) -> Result<CloudConnection> => self.cloud.check(id);
+        fn disconnect_cloud(&self, id: &str) -> Result<()> => self.cloud.disconnect(id);
+        fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> => self.cloud.offers(id, refresh);
+        fn cloud_instances(&self) -> Result<Vec<CloudInstance>> => Ok(self.cloud.instances());
+        fn terminate_instance(&self, id: &str) -> Result<CloudInstance> => self.cloud.terminate(id);
     }
 
     fn features(&self) -> &'static [&'static str] {
@@ -73,10 +117,6 @@ impl Store for RealStore {
         ]
     }
 
-    fn swarm_worker(&self) -> Option<&crate::SwarmWorker> {
-        self.runs.swarm.get().map(|w| w.as_ref())
-    }
-
     fn throughput(&self) -> Result<ThroughputTable> {
         let auto = engine::device_id(engine::resolve("auto")?);
         let mut devices = vec![auto.clone()];
@@ -84,18 +124,6 @@ impl Store for RealStore {
             devices.push(engine::device_id(Device::Cpu));
         }
         Ok(self.throughput.table(&auto, &devices))
-    }
-
-    fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate> {
-        self.estimate_run_with_options(config, RunOptions::default())
-    }
-
-    fn estimate_run_with_auto_batch(
-        &self,
-        config: TrainConfig,
-        auto_batch: AutoBatchOptions,
-    ) -> Result<RunEstimate> {
-        self.estimate_run_with_options(config, RunOptions { auto_batch, ..Default::default() })
     }
 
     fn estimate_run_with_options(
@@ -215,19 +243,6 @@ impl Store for RealStore {
             .collect())
     }
 
-    fn register_dataset(&self, req: RegisterDataset) -> Result<Dataset> {
-        self.register(req.name.map_or(Naming::Default, Naming::Given), requested_path(&req.path)?, req.format)
-    }
-
-    fn register_dataset_tracked(&self, req: RegisterDataset) -> Result<(Dataset, Option<String>)> {
-        self.register_tracked(
-            req.name.map_or(Naming::Default, Naming::Given),
-            requested_path(&req.path)?,
-            req.format,
-            true,
-        )
-    }
-
     fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset> {
         let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
         if req.name.trim().is_empty() {
@@ -274,22 +289,6 @@ impl Store for RealStore {
         )
     }
 
-    fn get_dataset(&self, id: &str) -> Result<Dataset> {
-        let e = self.entry(id)?;
-        let idx = self.fresh_index(&e)?;
-        Ok(Self::meta(&e.reg(), Some(&idx)))
-    }
-
-    fn list_images(&self, id: &str, q: &ImageQuery) -> Result<ImagePage> {
-        let e = self.entry(id)?;
-        Ok(self.fresh_index(&e)?.list_images(q))
-    }
-
-    fn list_issues(&self, id: &str, q: &IssueQuery) -> Result<folo_api::IssuePage> {
-        let e = self.entry(id)?;
-        Ok(self.fresh_index(&e)?.list_issues(q))
-    }
-
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData> {
         let e = self.entry(id)?;
         let path = e.current()?.image_path(image_id)?;
@@ -329,34 +328,6 @@ impl Store for RealStore {
         read_image_with(&path, thumb, cache.as_deref(), write_thumb)
     }
 
-    fn delete_dataset(&self, id: &str) -> Result<()> {
-        let _files = write_rw(&self.files);
-        self.unregister(id)
-    }
-    fn delete_dataset_if_unused(&self, id: &str, token: &str) -> Result<()> {
-        self.unregister_if_unused(id, token)
-    }
-    fn delete_dataset_files(&self, id: &str) -> Result<()> {
-        self.delete_own_dataset(id)
-    }
-
-    fn list_models(&self) -> Result<Vec<Model>> {
-        Ok(self.all_models().into_iter().map(|m| m.model).collect())
-    }
-    fn list_models_with_arch(&self) -> Result<Vec<(Model, String)>> {
-        Ok(self.all_models().into_iter().map(|m| (m.model, m.arch_name)).collect())
-    }
-    fn get_model(&self, id: &str) -> Result<Model> {
-        Ok(self.model(id)?.model)
-    }
-    fn model_arch(&self, id: &str) -> Result<String> {
-        Ok(self.model(id)?.arch_name)
-    }
-    fn get_model_with_arch(&self, id: &str) -> Result<(Model, String)> {
-        let m = self.model(id)?;
-        Ok((m.model, m.arch_name))
-    }
-
     fn model_eval(&self, id: &str) -> Result<ModelEval> {
         let _gpu = self.idle.using();
         let m = self.model(id)?;
@@ -364,16 +335,6 @@ impl Store for RealStore {
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
         self.models.eval(&m, &ds, key.as_deref(), device)
-    }
-
-    fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult> {
-        check_export(&spec)?;
-        self.models.export(&self.model(id)?, spec)
-    }
-
-    fn export_model_with_axes(&self, id: &str, spec: ExportSpec, axes: DynamicAxes) -> Result<ExportResult> {
-        check_export_axes(&spec, axes)?;
-        self.models.export_with_axes(&self.model(id)?, spec, axes)
     }
 
     fn model_weights(&self, id: &str, format: WeightsFormat) -> Result<Weights> {
@@ -386,22 +347,6 @@ impl Store for RealStore {
                 Weights::from_file(file, &path, id, name)
             }
         }
-    }
-
-    fn list_runs(&self) -> Result<Vec<Run>> {
-        Ok(self.runs.list())
-    }
-    fn create_run(&self, config: TrainConfig) -> Result<Run> {
-        self.start_run_with_options(config, None, RunOptions::default())
-    }
-    fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> {
-        self.start_run_with_options(config, None, RunOptions { auto_batch, ..Default::default() })
-    }
-    fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run> {
-        self.start_run_with_options(config, None, options)
-    }
-    fn continue_run(&self, checkpoint: &str, config: TrainConfig) -> Result<Run> {
-        self.continue_run_with_options(checkpoint, config, RunOptions::default())
     }
 
     fn continue_run_with_options(
@@ -469,20 +414,6 @@ impl Store for RealStore {
         self.start_cloud(entry, connected, fingerprint)
     }
 
-    fn get_run(&self, id: &str) -> Result<Run> {
-        self.runs.snapshot(id)
-    }
-    fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>)> {
-        let entry = self.runs.get(id)?;
-        Ok((self.runs.snapshot(id)?, self.cloud.preemption_status(&entry)))
-    }
-    fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run> {
-        self.runs.move_queued(id, mv)
-    }
-    fn stop_run(&self, id: &str) -> Result<Run> {
-        self.runs.stop(id)
-    }
-
     fn delete_run(&self, id: &str) -> Result<()> {
         let dir = self.runs.delete(id)?;
         for (last, f) in [(false, "best.folo"), (true, "last.folo")] {
@@ -492,37 +423,6 @@ impl Store for RealStore {
             self.models.forget_weights(&model);
         }
         Ok(())
-    }
-
-    fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics> {
-        self.runs.metrics(id, q)
-    }
-    fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples> {
-        self.samples(id, epoch)
-    }
-    fn run_logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs> {
-        self.runs.logs(id, q)
-    }
-    fn subscribe(&self, id: &str) -> Result<Subscription> {
-        self.runs.subscribe(id)
-    }
-    fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> {
-        self.runs.subscribe_sse(id)
-    }
-
-    fn predict(&self, input: PredictInput) -> Result<PredictResponse> {
-        let spec = InferenceSpec::legacy_predict(&input, PredictPostproc::default());
-        self.predict_with_spec(input, spec)
-    }
-
-    fn predict_with_postproc(
-        &self,
-        input: PredictInput,
-        postproc: PredictPostproc,
-    ) -> Result<PredictResponse> {
-        check_predict_postproc(&postproc)?;
-        let spec = InferenceSpec::legacy_predict(&input, postproc);
-        self.predict_with_spec(input, spec)
     }
 
     fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
@@ -653,22 +553,6 @@ impl Store for RealStore {
         Ok(report)
     }
 
-    fn val(&self, req: ValRequest) -> Result<ValReport> {
-        self.val_extended(req, None).map(|v| v.report)
-    }
-    fn val_with_diagnostics(
-        &self,
-        req: ValRequest,
-        diag: Option<ValDiagConfig>,
-    ) -> Result<(ValReport, Option<ValDiagnostics>)> {
-        self.val_extended(req, diag).map(|v| (v.report, v.diagnostics))
-    }
-
-    fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
-        let spec = InferenceSpec::legacy_val(&req);
-        self.val_with_spec(req, diag, spec)
-    }
-
     fn val_with_spec(
         &self,
         req: ValRequest,
@@ -694,9 +578,6 @@ impl Store for RealStore {
         crate::models::val_with_spec(&m, &ds, req.split, req.imgsz, spec, device, p, diag)
     }
 
-    fn labeler(&self) -> Result<&Labeler> {
-        Ok(&self.labeler)
-    }
     fn benches(&self) -> Result<&Benches> {
         self.benches.as_ref().ok_or_else(|| {
             Error::new(
@@ -707,21 +588,6 @@ impl Store for RealStore {
             .hint("vision benchmarks were disabled when this store was opened")
         })
     }
-    fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
-        Ok(&self.worlds)
-    }
-    fn rl(&self) -> Result<&dyn crate::rl::RlStore> {
-        Ok(&self.rl)
-    }
-    fn check_run(&self, config: &TrainConfig) -> Result<()> {
-        self.run_settings(&mut config.clone(), &mut None).map(|_| ())
-    }
-    fn dataset_image_path(&self, id: &str, image_id: &str) -> Result<PathBuf> {
-        self.entry(id)?.current()?.image_path(image_id)
-    }
-    fn dataset_root(&self, id: &str) -> Result<Option<PathBuf>> {
-        Ok(Some(self.entry(id)?.current()?.root.clone()))
-    }
 
     fn create_upload(&self, req: CreateUpload) -> Result<UploadCreated> {
         Uploads::check_target(&req)?;
@@ -730,12 +596,6 @@ impl Store for RealStore {
         }
         Uploads::check(&req)?;
         Ok(UploadCreated { upload: Some(self.uploads.create(&req)?), existing: None })
-    }
-    fn get_upload(&self, id: &str) -> Result<Upload> {
-        self.uploads.get(id)
-    }
-    fn upload_part(&self, id: &str, part: u32, bytes: Bytes) -> Result<Upload> {
-        self.uploads.put(id, part, bytes)
     }
     fn complete_upload(&self, id: &str) -> Result<Uploaded> {
         let done = self.uploads.finish(id)?;
@@ -765,34 +625,6 @@ impl Store for RealStore {
         }
         tracing::info!(upload = %id, made = %made, "upload completed");
         Ok(uploaded)
-    }
-    fn delete_upload(&self, id: &str) -> Result<()> {
-        self.uploads.delete(id)
-    }
-
-    fn cloud_providers(&self) -> Result<Vec<CloudProvider>> {
-        Ok(self.cloud.providers())
-    }
-    fn cloud_connections(&self) -> Result<Vec<CloudConnection>> {
-        self.cloud.connections()
-    }
-    fn connect_cloud(&self, req: ConnectCloud) -> Result<CloudConnection> {
-        self.cloud.connect(req)
-    }
-    fn check_cloud(&self, id: &str) -> Result<CloudConnection> {
-        self.cloud.check(id)
-    }
-    fn disconnect_cloud(&self, id: &str) -> Result<()> {
-        self.cloud.disconnect(id)
-    }
-    fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> {
-        self.cloud.offers(id, refresh)
-    }
-    fn cloud_instances(&self) -> Result<Vec<CloudInstance>> {
-        Ok(self.cloud.instances())
-    }
-    fn terminate_instance(&self, id: &str) -> Result<CloudInstance> {
-        self.cloud.terminate(id)
     }
 
     fn shutdown(&self) {

@@ -20,6 +20,31 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[macro_export]
+macro_rules! test_fns {
+    () => {};
+    ($(#[$m:meta])* $v:vis fn $n:ident(&$this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n(&$this $(, $a: $t)*) $(-> $r)? { $b }
+        $crate::test_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis fn $n:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n($($a: $t),*) $(-> $r)? { $b }
+        $crate::test_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis async fn $n:ident<T: DeserializeOwned>(&$this:ident $(, $a:ident: $t:ty)*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v async fn $n<T: DeserializeOwned>(&$this $(, $a: $t)*) -> $r { $b }
+        $crate::test_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis async fn $n:ident(&$this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v async fn $n(&$this $(, $a: $t)*) $(-> $r)? { $b }
+        $crate::test_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis async fn $n:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v async fn $n($($a: $t),*) $(-> $r)? { $b }
+        $crate::test_fns! { $($rest)* }
+    };
+}
+
 #[derive(Clone)]
 pub struct Http(pub Router);
 
@@ -29,25 +54,40 @@ impl Http {
         let server = Server::new(store.clone() as Arc<dyn Store>, Options::default());
         (Self(server.router()), server, store)
     }
-    pub fn mock_app() -> Self {
-        Self::mock().0
-    }
-    pub fn mock_opts(opts: Options) -> Self {
-        Self(Server::new(Arc::new(MockStore::new()), opts).router())
-    }
-    pub fn from_store(store: Arc<dyn Store>) -> Self {
-        Self(Server::new(store, Options::default()).router())
-    }
-    pub fn real(dir: PathBuf) -> (Self, Arc<RealStore>) {
-        let store = Arc::new(RealStore::open(dir));
-        (Self::from_store(store.clone()), store)
-    }
-    pub fn real_recheck(dir: &Path) -> Self {
-        Self::from_store(Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO)))
-    }
-    pub fn real_cpu(dir: &Path) -> (Self, Arc<RealStore>) {
-        let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu"));
-        (Self::from_store(store.clone()), store)
+    test_fns! {
+        pub fn mock_app() -> Self => Self::mock().0;
+        pub fn mock_opts(opts: Options) -> Self => Self(Server::new(Arc::new(MockStore::new()), opts).router());
+        pub fn from_store(store: Arc<dyn Store>) -> Self => Self(Server::new(store, Options::default()).router());
+        pub fn real(dir: PathBuf) -> (Self, Arc<RealStore>) => { let s = Arc::new(RealStore::open(dir)); (Self::from_store(s.clone()), s) };
+        pub fn real_recheck(dir: &Path) -> Self => Self::from_store(Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO)));
+        pub fn real_cpu(dir: &Path) -> (Self, Arc<RealStore>) => { let s = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu")); (Self::from_store(s.clone()), s) };
+        pub async fn ok<T: DeserializeOwned>(&self, req: Request<Body>) -> T => self.json(req, Some(StatusCode::OK)).await;
+        pub async fn created<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T => self.json(post_req(uri, v), Some(StatusCode::CREATED)).await;
+        pub async fn get<T: DeserializeOwned>(&self, uri: &str) -> T => self.ok(get_req(uri)).await;
+        pub async fn post<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T => self.json(post_req(uri, v), None).await;
+        pub async fn post_ok<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T => self.ok(post_req(uri, v)).await;
+        pub async fn post_empty<T: DeserializeOwned>(&self, uri: &str) -> T => self.ok(empty_req("POST", uri)).await;
+        pub async fn post_empty_created<T: DeserializeOwned>(&self, uri: &str) -> T => self.json(empty_req("POST", uri), Some(StatusCode::CREATED)).await;
+        pub async fn put<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T => self.ok(json_req("PUT", uri, v)).await;
+        pub async fn put_bytes<T: DeserializeOwned>(&self, uri: &str, bytes: Vec<u8>) -> T => self.ok(put_bytes_req(uri, bytes)).await;
+        pub async fn send_get_h(&self, uri: &str, hs: &[(HeaderName, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) => self.send(req_h("GET", uri, hs, Body::empty())).await;
+        pub async fn err_get(&self, uri: &str, s: u16, code: &str) -> ApiError => self.err(get_req(uri), s, code).await;
+        pub async fn err_post(&self, uri: &str, v: Value, s: u16, code: &str) -> ApiError => self.err(post_req(uri, v), s, code).await;
+        pub async fn err_put(&self, uri: &str, v: Value, s: u16, code: &str) -> ApiError => self.err(json_req("PUT", uri, v), s, code).await;
+        pub async fn err_del(&self, uri: &str, s: u16, code: &str) -> ApiError => self.err(empty_req("DELETE", uri), s, code).await;
+        pub async fn synth_ds(&self, name: &str, images: u32) -> Dataset => self.post("/api/datasets/synthetic", json!({ "name": name, "images": images, "imgsz": 64, "classes": ["circle", "square"], "seed": 5 })).await;
+        pub async fn reg_ds(&self, path: &Path) -> Dataset => self.post("/api/datasets", json!({ "path": path })).await;
+        pub async fn ds_get(&self, id: &str) -> Dataset => self.get(&format!("/api/datasets/{id}")).await;
+        pub async fn ds_imgs(&self, id: &str, q: &str) -> ImagePage => self.get(&format!("/api/datasets/{id}/images{q}")).await;
+        pub async fn ds_list(&self) -> Vec<Dataset> => self.get::<DatasetList>("/api/datasets").await.datasets;
+        /// Apply a queue operation and return the updated run.
+        pub async fn run_queue(&self, id: &str, body: Value) -> Run => self.post(&format!("/api/runs/{id}/queue"), body).await;
+        pub async fn run_get(&self, id: &str) -> Run => self.get(&format!("/api/runs/{id}")).await;
+        pub async fn run_stop(&self, id: &str) -> Run => self.post_empty(&format!("/api/runs/{id}/stop")).await;
+        pub async fn run_logs(&self, id: &str) -> RunLogs => self.get(&format!("/api/runs/{id}/logs")).await;
+        pub async fn run_metrics(&self, id: &str) -> RunMetrics => self.get(&format!("/api/runs/{id}/metrics")).await;
+        pub async fn run_sse(&self, id: &str) -> SseStream => self.sse(&format!("/api/runs/{id}/events")).await;
+        pub async fn wait_run_status(&self, id: &str, timeout: Duration, statuses: &[&str]) -> String => self.run_sse(id).await.until_status(timeout, statuses).await.last().unwrap().1["status"].as_str().unwrap().to_string();
     }
 
     pub async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -77,34 +117,6 @@ impl Http {
         serde_json::from_slice(&b).unwrap_or_else(|e| panic!("{lbl}: {e}: {}", String::from_utf8_lossy(&b)))
     }
 
-    pub async fn ok<T: DeserializeOwned>(&self, req: Request<Body>) -> T {
-        self.json(req, Some(StatusCode::OK)).await
-    }
-    pub async fn created<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T {
-        self.json(post_req(uri, v), Some(StatusCode::CREATED)).await
-    }
-    pub async fn get<T: DeserializeOwned>(&self, uri: &str) -> T {
-        self.ok(get_req(uri)).await
-    }
-    pub async fn post<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T {
-        self.json(post_req(uri, v), None).await
-    }
-    pub async fn post_ok<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T {
-        self.ok(post_req(uri, v)).await
-    }
-    pub async fn post_empty<T: DeserializeOwned>(&self, uri: &str) -> T {
-        self.ok(empty_req("POST", uri)).await
-    }
-    pub async fn post_empty_created<T: DeserializeOwned>(&self, uri: &str) -> T {
-        self.json(empty_req("POST", uri), Some(StatusCode::CREATED)).await
-    }
-    pub async fn put<T: DeserializeOwned>(&self, uri: &str, v: Value) -> T {
-        self.ok(json_req("PUT", uri, v)).await
-    }
-    pub async fn put_bytes<T: DeserializeOwned>(&self, uri: &str, bytes: Vec<u8>) -> T {
-        self.ok(put_bytes_req(uri, bytes)).await
-    }
-
     pub async fn del(&self, uri: &str) {
         let (st, _, b) = self.send(empty_req("DELETE", uri)).await;
         assert_eq!(st, StatusCode::NO_CONTENT, "DELETE {uri}: {}", String::from_utf8_lossy(&b));
@@ -116,10 +128,6 @@ impl Http {
         (h, b)
     }
 
-    pub async fn send_get_h(&self, uri: &str, hs: &[(HeaderName, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
-        self.send(req_h("GET", uri, hs, Body::empty())).await
-    }
-
     pub async fn err(&self, req: Request<Body>, status: u16, code: &str) -> ApiError {
         let lbl = format!("{} {}", req.method(), req.uri());
         let (got, h, b) = self.send(req).await;
@@ -129,19 +137,6 @@ impl Http {
         assert_eq!(e.error.code, code, "{lbl}: {}", e.error.message);
         assert!(!e.error.message.is_empty(), "{lbl}");
         e.error
-    }
-
-    pub async fn err_get(&self, uri: &str, s: u16, code: &str) -> ApiError {
-        self.err(get_req(uri), s, code).await
-    }
-    pub async fn err_post(&self, uri: &str, v: Value, s: u16, code: &str) -> ApiError {
-        self.err(post_req(uri, v), s, code).await
-    }
-    pub async fn err_put(&self, uri: &str, v: Value, s: u16, code: &str) -> ApiError {
-        self.err(json_req("PUT", uri, v), s, code).await
-    }
-    pub async fn err_del(&self, uri: &str, s: u16, code: &str) -> ApiError {
-        self.err(empty_req("DELETE", uri), s, code).await
     }
 
     pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
@@ -181,22 +176,6 @@ impl Http {
         SseStream { body: res.into_body(), buf: String::new() }
     }
 
-    // Domain shortcuts
-    pub async fn synth_ds(&self, name: &str, images: u32) -> Dataset {
-        self.post("/api/datasets/synthetic", json!({ "name": name, "images": images, "imgsz": 64, "classes": ["circle", "square"], "seed": 5 })).await
-    }
-    pub async fn reg_ds(&self, path: &Path) -> Dataset {
-        self.post("/api/datasets", json!({ "path": path })).await
-    }
-    pub async fn ds_get(&self, id: &str) -> Dataset {
-        self.get(&format!("/api/datasets/{id}")).await
-    }
-    pub async fn ds_imgs(&self, id: &str, q: &str) -> ImagePage {
-        self.get(&format!("/api/datasets/{id}/images{q}")).await
-    }
-    pub async fn ds_list(&self) -> Vec<Dataset> {
-        self.get::<DatasetList>("/api/datasets").await.datasets
-    }
     /// Submit a fresh queue and verify admission order before the worker can start.
     pub async fn enqueue<const N: usize>(&self, configs: [Value; N]) -> [String; N] {
         let mut ids = std::array::from_fn(|_| String::new());
@@ -213,26 +192,6 @@ impl Http {
         ids
     }
 
-    /// Apply a queue operation and return the updated run.
-    pub async fn run_queue(&self, id: &str, body: Value) -> Run {
-        self.post(&format!("/api/runs/{id}/queue"), body).await
-    }
-
-    pub async fn run_get(&self, id: &str) -> Run {
-        self.get(&format!("/api/runs/{id}")).await
-    }
-    pub async fn run_stop(&self, id: &str) -> Run {
-        self.post_empty(&format!("/api/runs/{id}/stop")).await
-    }
-    pub async fn run_logs(&self, id: &str) -> RunLogs {
-        self.get(&format!("/api/runs/{id}/logs")).await
-    }
-    pub async fn run_metrics(&self, id: &str) -> RunMetrics {
-        self.get(&format!("/api/runs/{id}/metrics")).await
-    }
-    pub async fn run_sse(&self, id: &str) -> SseStream {
-        self.sse(&format!("/api/runs/{id}/events")).await
-    }
     pub async fn wait_run(&self, id: &str, timeout: Duration, done: impl Fn(&Run) -> bool) -> Run {
         let uri = format!("/api/runs/{id}");
         wait_async(&format!("run {id}"), timeout, || async {
@@ -240,10 +199,6 @@ impl Http {
             done(&run).then_some(run)
         })
         .await
-    }
-    pub async fn wait_run_status(&self, id: &str, timeout: Duration, statuses: &[&str]) -> String {
-        let mut sse = self.run_sse(id).await;
-        sse.until_status(timeout, statuses).await.last().unwrap().1["status"].as_str().unwrap().to_string()
     }
 }
 
@@ -314,17 +269,10 @@ impl Scripted {
             slow_probe: Mutex::default(),
         })
     }
-    pub fn script(&self, steps: Vec<Step>) {
-        *self.steps.lock().unwrap() = steps.into();
-    }
-    pub fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-    pub async fn wait_calls(&self, n: usize) {
-        wait_async(&format!("{n} calls"), Duration::from_secs(20), || async {
-            (self.calls() == n).then_some(())
-        })
-        .await;
+    test_fns! {
+        pub fn script(&self, steps: Vec<Step>) => *self.steps.lock().unwrap() = steps.into();
+        pub fn calls(&self) -> usize => self.calls.load(Ordering::SeqCst);
+        pub async fn wait_calls(&self, n: usize) => wait_async(&format!("{n} calls"), Duration::from_secs(20), || async { (self.calls() == n).then_some(()) }).await;
     }
 }
 
@@ -429,8 +377,17 @@ impl Agent for Scripted {
     }
 }
 
-pub fn hdr(h: &HeaderMap, name: HeaderName) -> &str {
-    h.get(&name).unwrap_or_else(|| panic!("missing header {name}")).to_str().unwrap()
+test_fns! {
+    pub fn hdr(h: &HeaderMap, name: HeaderName) -> &str => h.get(&name).unwrap_or_else(|| panic!("missing header {name}")).to_str().unwrap();
+    pub fn empty_req(method: &str, uri: &str) -> Request<Body> => req_h(method, uri, &[], Body::empty());
+    pub fn get_req(uri: &str) -> Request<Body> => empty_req("GET", uri);
+    pub fn get_h(uri: &str, k: HeaderName, v: &str) -> Request<Body> => req_h("GET", uri, &[(k, v)], Body::empty());
+    pub fn json_req(method: &str, uri: &str, v: Value) -> Request<Body> => req_h(method, uri, &[(header::CONTENT_TYPE, "application/json")], v.to_string());
+    pub fn post_req(uri: &str, v: Value) -> Request<Body> => json_req("POST", uri, v);
+    pub fn put_bytes_req(uri: &str, bytes: Vec<u8>) -> Request<Body> => req_h("PUT", uri, &[(header::CONTENT_TYPE, "application/octet-stream")], bytes);
+    pub fn read_json(path: &Path) -> Value => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    pub fn dir_names(dir: &Path) -> Vec<String> => read_dir_names(dir, std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())));
+    pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> => folo_data::encode(&folo_data::Image::new(width, height, [n.wrapping_mul(37), 120, 255 - n]), folo_data::ImageFormat::Png).unwrap();
 }
 
 pub fn req_h(
@@ -444,25 +401,6 @@ pub fn req_h(
         b = b.header(k, *v);
     }
     b.body(body.into()).unwrap()
-}
-
-pub fn empty_req(method: &str, uri: &str) -> Request<Body> {
-    req_h(method, uri, &[], Body::empty())
-}
-pub fn get_req(uri: &str) -> Request<Body> {
-    empty_req("GET", uri)
-}
-pub fn get_h(uri: &str, k: HeaderName, v: &str) -> Request<Body> {
-    req_h("GET", uri, &[(k, v)], Body::empty())
-}
-pub fn json_req(method: &str, uri: &str, v: Value) -> Request<Body> {
-    req_h(method, uri, &[(header::CONTENT_TYPE, "application/json")], v.to_string())
-}
-pub fn post_req(uri: &str, v: Value) -> Request<Body> {
-    json_req("POST", uri, v)
-}
-pub fn put_bytes_req(uri: &str, bytes: Vec<u8>) -> Request<Body> {
-    req_h("PUT", uri, &[(header::CONTENT_TYPE, "application/octet-stream")], bytes)
 }
 
 pub fn multipart(
@@ -608,10 +546,6 @@ pub fn merge(mut base: Value, mut extra: Value) -> Value {
     base
 }
 
-pub fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
 pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
     let mut v = read_json(path);
     f(&mut v);
@@ -629,10 +563,6 @@ fn read_dir_names(dir: &Path, rd: std::fs::ReadDir) -> Vec<String> {
         .collect();
     out.sort();
     out
-}
-
-pub fn dir_names(dir: &Path) -> Vec<String> {
-    read_dir_names(dir, std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())))
 }
 
 pub fn dir_names_opt(dir: &Path) -> Vec<String> {
@@ -708,11 +638,6 @@ pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed
 pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
     let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
     folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
-}
-
-pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> {
-    let img = folo_data::Image::new(width, height, [n.wrapping_mul(37), 120, 255 - n]);
-    folo_data::encode(&img, folo_data::ImageFormat::Png).unwrap()
 }
 
 pub fn tar_files(entries: &[(&str, &[u8])]) -> Vec<u8> {

@@ -10,9 +10,8 @@ use folo_api::{
 };
 use tokio::sync::broadcast;
 
-use crate::index::write_atomic;
 use crate::store::SseFrame;
-use crate::util::{parse_rfc3339, unix_now};
+use crate::util::{parse_rfc3339, unix_now, write_pretty_warn};
 
 use super::{
     ALIVE_EVERY, DatasetRef, EVENT_BUFFER, RunEntry, RunFile, RunState, TAIL_STEPS, add_paused, append_line,
@@ -48,53 +47,34 @@ impl RunEntry {
         }
     }
 
-    /// The API record.
-    pub fn run(&self) -> Run {
-        self.state.lock().unwrap().file.shown()
-    }
-    /// The dataset this run trains on.
-    pub fn dataset(&self) -> DatasetRef {
-        self.state.lock().unwrap().file.dataset.clone()
-    }
-    /// Initial weights path resolved when created.
-    pub fn weights(&self) -> Option<PathBuf> {
-        self.state.lock().unwrap().file.weights.clone()
-    }
-    /// The run directory on disk.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-    /// Image id offset of validation samples.
-    pub fn val_offset(&self) -> u64 {
-        self.state.lock().unwrap().file.val_offset
-    }
-    /// Validation metrics of the last validated epoch.
-    pub fn last_metrics(&self) -> Option<ModelMetrics> {
-        self.state.lock().unwrap().file.last_metrics
-    }
-    /// Auto-batch options requested when created.
-    pub fn auto_batch(&self) -> crate::store::AutoBatchOptions {
-        self.state.lock().unwrap().file.auto_batch
-    }
-    /// Optional `folo2-*` architecture override requested when created.
-    pub fn arch_override(&self) -> Option<String> {
-        self.state.lock().unwrap().file.arch_override.clone()
-    }
-    /// Optional per-run cloud spot preemption retry budget.
-    pub fn max_preempt_retries(&self) -> Option<u32> {
-        self.state.lock().unwrap().file.max_preempt_retries
-    }
-    /// Whether this run was created by continuing a full checkpoint from another run.
-    pub fn started_from_checkpoint(&self) -> bool {
-        self.state.lock().unwrap().file.from_checkpoint
-    }
-
-    pub(super) fn persist(&self, st: &RunState) {
-        let bytes = serde_json::to_vec_pretty(&st.file).expect("runs serialize");
-        let path = self.dir.join("run.json");
-        if let Err(e) = write_atomic(&path, &bytes) {
-            tracing::warn!("writing {}: {e}", path.display());
-        }
+    crate::util::delegate_methods! {
+        /// The API record.
+        pub fn run(&self) -> Run => self.state.lock().unwrap().file.shown();
+        /// The dataset this run trains on.
+        pub fn dataset(&self) -> DatasetRef => self.state.lock().unwrap().file.dataset.clone();
+        /// Initial weights path resolved when created.
+        pub fn weights(&self) -> Option<PathBuf> => self.state.lock().unwrap().file.weights.clone();
+        /// The run directory on disk.
+        pub fn dir(&self) -> &Path => &self.dir;
+        /// Image id offset of validation samples.
+        pub fn val_offset(&self) -> u64 => self.state.lock().unwrap().file.val_offset;
+        /// Validation metrics of the last validated epoch.
+        pub fn last_metrics(&self) -> Option<ModelMetrics> => self.state.lock().unwrap().file.last_metrics;
+        /// Auto-batch options requested when created.
+        pub fn auto_batch(&self) -> crate::store::AutoBatchOptions => self.state.lock().unwrap().file.auto_batch;
+        /// Optional `folo2-*` architecture override requested when created.
+        pub fn arch_override(&self) -> Option<String> => self.state.lock().unwrap().file.arch_override.clone();
+        /// Optional per-run cloud spot preemption retry budget.
+        pub fn max_preempt_retries(&self) -> Option<u32> => self.state.lock().unwrap().file.max_preempt_retries;
+        /// Whether this run was created by continuing a full checkpoint from another run.
+        pub fn started_from_checkpoint(&self) -> bool => self.state.lock().unwrap().file.from_checkpoint;
+        pub(super) fn persist(&self, st: &RunState) => write_pretty_warn(&self.dir.join("run.json"), &st.file);
+        fn write_log(&self, line: &LogLine) => append_line(&self.dir.join("log.jsonl"), &serde_json::to_string(line).expect("logs serialize"));
+        pub(super) fn finish(&self, st: &mut RunState, status: RunStatus, error: Option<String>) => self.finish_with_code(st, status, error, None);
+        pub(crate) fn set_outcome(&self, status: RunStatus, error: Option<String>, code: Option<String>) => { self.state.lock().unwrap().outcome = Some((status, error, code)); };
+        pub(crate) fn stop_requested(&self) -> bool => self.stop.load(Ordering::Relaxed);
+        pub(crate) fn id(&self) -> &str => &self.id;
+        pub(crate) fn metrics_path(&self) -> PathBuf => self.dir.join("metrics.jsonl");
     }
 
     pub(super) fn send(&self, ev: RunEvent) {
@@ -106,18 +86,10 @@ impl RunEntry {
         }
     }
 
-    fn write_log(&self, line: &LogLine) {
-        append_line(&self.dir.join("log.jsonl"), &serde_json::to_string(line).expect("logs serialize"));
-    }
-
     pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
         let line = LogLine { t: now(), level, message: message.into() };
         self.write_log(&line);
         self.send(RunEvent::Log(line));
-    }
-
-    pub(super) fn finish(&self, st: &mut RunState, status: RunStatus, error: Option<String>) {
-        self.finish_with_code(st, status, error, None);
     }
 
     pub(super) fn finish_with_code(
@@ -264,14 +236,6 @@ impl RunEntry {
         self.finish_with_code(&mut st, status, error, code);
     }
 
-    pub(crate) fn set_outcome(&self, status: RunStatus, error: Option<String>, code: Option<String>) {
-        self.state.lock().unwrap().outcome = Some((status, error, code));
-    }
-
-    pub(crate) fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn update(&self, change: impl FnOnce(&mut Run)) {
         let mut st = self.state.lock().unwrap();
         change(&mut st.file.run);
@@ -285,14 +249,6 @@ impl RunEntry {
         let event = RunEvent::Cloud(Box::new(cloud.clone()));
         self.persist(&st);
         self.send(event);
-    }
-
-    pub(crate) fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub(crate) fn metrics_path(&self) -> PathBuf {
-        self.dir.join("metrics.jsonl")
     }
 
     pub(super) fn lock_live(&self) -> crate::error::Result<std::sync::MutexGuard<'_, RunState>> {

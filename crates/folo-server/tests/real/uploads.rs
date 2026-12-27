@@ -33,19 +33,19 @@ struct Up {
 }
 
 impl Up {
-    fn open(home: PathBuf) -> Self {
-        Self { http: Http::real_cpu(&home).0, home }
-    }
-    async fn start(&self, body: Value) -> Upload {
-        let c: UploadCreated = self.http.created("/api/uploads", body).await;
-        assert!(c.existing.is_none());
-        c.upload.unwrap()
-    }
-    async fn existing(&self, body: Value) -> UploadCreated {
-        self.http.post_ok("/api/uploads", body).await
-    }
-    async fn part(&self, id: &str, n: u32, data: &[u8]) -> Upload {
-        self.http.put_bytes(&format!("/api/uploads/{id}/parts/{n}"), data.to_vec()).await
+    crate::test_fns! {
+        fn open(home: PathBuf) -> Self => Self { http: Http::real_cpu(&home).0, home };
+        fn staging(&self) -> Vec<String> => dir_names_opt(&self.home.join("uploads"));
+        async fn start(&self, body: Value) -> Upload => { let c: UploadCreated = self.http.created("/api/uploads", body).await; assert!(c.existing.is_none()); c.upload.unwrap() };
+        async fn existing(&self, body: Value) -> UploadCreated => self.http.post_ok("/api/uploads", body).await;
+        async fn part(&self, id: &str, n: u32, data: &[u8]) -> Upload => self.http.put_bytes(&format!("/api/uploads/{id}/parts/{n}"), data.to_vec()).await;
+        async fn get(&self, id: &str) -> Upload => self.http.get(&format!("/api/uploads/{id}")).await;
+        async fn complete(&self, id: &str) -> Uploaded => self.http.post_empty_created(&format!("/api/uploads/{id}/complete")).await;
+        async fn del(&self, id: &str) => self.http.del(&format!("/api/uploads/{id}")).await;
+        async fn err_part(&self, id: &str, n: u32, data: Vec<u8>, st: u16, code: &str) -> ApiError => self.http.err(put_bytes_req(&format!("/api/uploads/{id}/parts/{n}"), data), st, code).await;
+        async fn err_complete(&self, id: &str, st: u16, code: &str) -> ApiError => self.http.err(empty_req("POST", &format!("/api/uploads/{id}/complete")), st, code).await;
+        async fn upload_model(&self, name: &str, bytes: &[u8], part_size: usize) -> Model => self.upload_req(json!({ "kind": "model", "name": name }), bytes, part_size).await.model.unwrap();
+        async fn upload_req(&self, req: Value, bytes: &[u8], part_size: usize) -> Uploaded => { let u = self.start(req).await; self.parts(&u.id, bytes, part_size, 0).await; self.complete(&u.id).await };
     }
     async fn parts(&self, id: &str, bytes: &[u8], size: usize, from: u32) -> Upload {
         let mut last = None;
@@ -54,38 +54,12 @@ impl Up {
         }
         last.unwrap()
     }
-    async fn get(&self, id: &str) -> Upload {
-        self.http.get(&format!("/api/uploads/{id}")).await
-    }
-    async fn complete(&self, id: &str) -> Uploaded {
-        self.http.post_empty_created(&format!("/api/uploads/{id}/complete")).await
-    }
-    async fn del(&self, id: &str) {
-        self.http.del(&format!("/api/uploads/{id}")).await;
-    }
-    async fn err_part(&self, id: &str, n: u32, data: Vec<u8>, st: u16, code: &str) -> ApiError {
-        self.http.err(put_bytes_req(&format!("/api/uploads/{id}/parts/{n}"), data), st, code).await
-    }
-    async fn err_complete(&self, id: &str, st: u16, code: &str) -> ApiError {
-        self.http.err(empty_req("POST", &format!("/api/uploads/{id}/complete")), st, code).await
-    }
-    async fn upload_model(&self, name: &str, bytes: &[u8], part_size: usize) -> Model {
-        self.upload_req(json!({ "kind": "model", "name": name }), bytes, part_size).await.model.unwrap()
-    }
-    async fn upload_req(&self, req: Value, bytes: &[u8], part_size: usize) -> Uploaded {
-        let u = self.start(req).await;
-        self.parts(&u.id, bytes, part_size, 0).await;
-        self.complete(&u.id).await
-    }
     async fn reject_ds_part(&self, name: &str, data: Vec<u8>) -> ApiError {
         let u = self.start(json!({ "kind": "dataset", "name": name })).await;
         let e = self.err_part(&u.id, 0, data, 422, "invalid_upload").await;
         self.http.err_get(&format!("/api/uploads/{}", u.id), 404, "upload_not_found").await;
         assert!(self.staging().is_empty(), "{name}");
         e
-    }
-    fn staging(&self) -> Vec<String> {
-        dir_names_opt(&self.home.join("uploads"))
     }
 }
 
@@ -97,10 +71,10 @@ fn packed_dataset(dir: &Path) -> Vec<u8> {
     bytes
 }
 
-fn model_bytes(dir: &Path) -> Vec<u8> {
-    let p = dir.join("pets.folo");
-    save_model_at(&p, "n", &["cat", "dog"], 320, 3);
-    std::fs::read(p).unwrap()
+crate::test_fns! {
+    fn model_bytes(dir: &Path) -> Vec<u8> => { let p = dir.join("pets.folo"); save_model_at(&p, "n", &["cat", "dog"], 320, 3); std::fs::read(p).unwrap() };
+    fn live_router(home: &Path) -> Router => Server::new(Arc::new(RealStore::open(home.to_path_buf()).recheck_every(Duration::ZERO).device("cpu")), Options { token: Token::new(TOKEN), ..Options::default() }).router();
+    fn never() -> bool => false;
 }
 
 fn hostile(name: &str, kind: tar::EntryType, link: Option<&str>) -> Vec<u8> {
@@ -118,11 +92,6 @@ fn hostile(name: &str, kind: tar::EntryType, link: Option<&str>) -> Vec<u8> {
     out.extend_from_slice(data);
     out.resize(out.len().div_ceil(512) * 512 + 1024, 0);
     out
-}
-
-fn live_router(home: &Path) -> Router {
-    let store = RealStore::open(home.to_path_buf()).recheck_every(Duration::ZERO).device("cpu");
-    Server::new(Arc::new(store), Options { token: Token::new(TOKEN), ..Options::default() }).router()
 }
 
 fn lossy(router: Router, lost: usize, unanswered: usize) -> Router {
@@ -144,10 +113,6 @@ fn lossy(router: Router, lost: usize, unanswered: usize) -> Router {
             res
         }
     }))
-}
-
-fn never() -> bool {
-    false
 }
 
 fn ctl<'a>(progress: &'a mut dyn FnMut(TransferProgress), stop: &'a dyn Fn() -> bool) -> Control<'a> {

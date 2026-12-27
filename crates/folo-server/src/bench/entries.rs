@@ -230,17 +230,23 @@ pub(super) fn add_entry(
 }
 
 impl Benches {
-    /// `GET /api/bench/benchmarks/{id}/entries`.
-    pub fn entries(&self, id: &str) -> Result<Vec<BenchEntry>> {
-        Ok(self.slot(id)?.live()?.leaderboard())
-    }
-    /// `GET /api/bench/benchmarks/{id}/entries/{entry_id}`.
-    pub fn entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> {
-        Ok(self.slot(id)?.live()?.entry(entry_id)?.entry.clone())
-    }
-    /// `POST /api/bench/benchmarks/{id}/entries`.
-    pub fn start_entry(&self, store: &dyn Store, id: &str, req: StartBenchEntry) -> Result<BenchEntry> {
-        self.start_entry_with_id(store, id, req, None)
+    crate::util::delegate_methods! {
+        /// `GET /api/bench/benchmarks/{id}/entries`.
+        pub fn entries(&self, id: &str) -> Result<Vec<BenchEntry>> => Ok(self.slot(id)?.live()?.leaderboard());
+        /// `GET /api/bench/benchmarks/{id}/entries/{entry_id}`.
+        pub fn entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> => Ok(self.slot(id)?.live()?.entry(entry_id)?.entry.clone());
+        /// `POST /api/bench/benchmarks/{id}/entries`.
+        pub fn start_entry(&self, store: &dyn Store, id: &str, req: StartBenchEntry) -> Result<BenchEntry> => self.start_entry_with_id(store, id, req, None);
+        /// `POST …/entries/{entry_id}/predictions`.
+        pub fn add_predictions(&self, id: &str, entry_id: &str, predictions: Vec<folo_api::BenchPrediction>) -> Result<BenchEntry> => external::add(&*self.slot(id)?, entry_id, predictions);
+        /// `POST …/entries/{entry_id}/finish`.
+        pub fn finish_open(&self, id: &str, entry_id: &str) -> Result<BenchEntry> => external::finish(&*self.slot(id)?, entry_id);
+        /// `POST …/entries/{entry_id}/stop`.
+        pub fn stop_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> => stop_entry_in(&self.engine, &*self.slot(id)?, entry_id);
+        /// `POST …/entries/{entry_id}/stop?only_if_open=true`.
+        pub fn stop_open_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> => stop_open_entry_in(&*self.slot(id)?, entry_id, false);
+        /// `POST …/entries/{entry_id}/stop?only_if_open=true&delete=true`.
+        pub fn discard_open_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> => stop_open_entry_in(&*self.slot(id)?, entry_id, true);
     }
 
     /// `POST /api/bench/benchmarks/{id}/entries[?entry_id=<id>]`.
@@ -276,32 +282,6 @@ impl Benches {
                 agent::start(self, store, &slot, agent_id, model, effort, name, req.max_images, conds, req_id)
             }
         }
-    }
-
-    /// `POST …/entries/{entry_id}/predictions`.
-    pub fn add_predictions(
-        &self,
-        id: &str,
-        entry_id: &str,
-        predictions: Vec<folo_api::BenchPrediction>,
-    ) -> Result<BenchEntry> {
-        external::add(&*self.slot(id)?, entry_id, predictions)
-    }
-    /// `POST …/entries/{entry_id}/finish`.
-    pub fn finish_open(&self, id: &str, entry_id: &str) -> Result<BenchEntry> {
-        external::finish(&*self.slot(id)?, entry_id)
-    }
-    /// `POST …/entries/{entry_id}/stop`.
-    pub fn stop_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> {
-        stop_entry_in(&self.engine, &*self.slot(id)?, entry_id)
-    }
-    /// `POST …/entries/{entry_id}/stop?only_if_open=true`.
-    pub fn stop_open_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> {
-        stop_open_entry_in(&*self.slot(id)?, entry_id, false)
-    }
-    /// `POST …/entries/{entry_id}/stop?only_if_open=true&delete=true`.
-    pub fn discard_open_entry(&self, id: &str, entry_id: &str) -> Result<BenchEntry> {
-        stop_open_entry_in(&*self.slot(id)?, entry_id, true)
     }
 
     /// `GET …/entries/{entry_id}/result`.

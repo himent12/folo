@@ -28,7 +28,10 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::index::{requested_path, write_atomic};
 use crate::store::{Weights, WeightsFormat, check_run_name, weights_file_name};
-use crate::util::{fnv1a, lock_m, remove_file_if_exists, rfc3339, short_id, slug};
+use crate::util::{
+    file_stamp, fnv1a, lock_m, mtime_secs, read_json, remove_file_if_exists, rfc3339, slug, unique_id,
+    write_pretty, write_pretty_warn,
+};
 
 use super::datasets::WorldDatasets;
 use super::runs::{WorldRuns, world_run_model_id};
@@ -105,19 +108,18 @@ impl WorldModels {
         let req_vae_id = parse_vae_id_opt(req.vae_id.as_deref())?;
         let mut src_file = open_regular_file(&src)?;
         std::fs::create_dir_all(&self.models_dir)
-            .map_err(|e| Error::io(format!("creating {}: {e}", self.models_dir.display())))?;
+            .map_err(|e| Error::io_at("creating", &self.models_dir, e))?;
         let name = |n: u32| {
             let tag = if n == 1 { String::new() } else { format!("-{n}") };
             self.models_dir.join(format!("{stem}{tag}.folo"))
         };
-        let creating = |e: std::io::Error| Error::io(format!("creating {}: {e}", name(1).display()));
+        let creating = |e: std::io::Error| Error::io_at("creating", &name(1), e);
         let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
 
         type StagedVae = (String, Vec<u8>);
         let (out_path, vae_link) = (|| -> Result<(PathBuf, Option<StagedVae>)> {
             {
-                let mut dst = std::fs::File::create(&tmp)
-                    .map_err(|e| Error::io(format!("creating {}: {e}", tmp.display())))?;
+                let mut dst = std::fs::File::create(&tmp).map_err(|e| Error::io_at("creating", &tmp, e))?;
                 std::io::copy(&mut src_file, &mut dst)
                     .map_err(|e| Error::io(format!("copying {} to {}: {e}", src.display(), tmp.display())))?;
             }
@@ -276,7 +278,7 @@ impl WorldModels {
         }
         let mref = self.resolve(id)?;
         std::fs::create_dir_all(&self.models_dir)
-            .map_err(|e| Error::io(format!("creating {}: {e}", self.models_dir.display())))?;
+            .map_err(|e| Error::io_at("creating", &self.models_dir, e))?;
         let suffix = match spec.format {
             WorldExportFormat::FoloF16 => "f16",
             WorldExportFormat::FoloF32 => "f32",
@@ -292,28 +294,30 @@ impl WorldModels {
         let vae_bytes_for_export = is_latent
             .then(|| self.resolve_model_vae_path(&mref).ok().and_then(|vp| std::fs::read(vp).ok()))
             .flatten();
-        let creating = |e: std::io::Error| Error::io(format!("creating {}: {e}", name(1).display()));
+        let creating = |e: std::io::Error| Error::io_at("creating", &name(1), e);
         let tmp = folo_nn::io::temp_path(&self.models_dir).map_err(creating)?;
         let out_path = (|| -> Result<PathBuf> {
             let bytes = read_model_bytes(&mref.path, id)?;
-            match (&mref.kind, spec.format) {
-                (WorldWeightsKind::Flow(_), WorldExportFormat::FoloF16) => {
+            let f16 = spec.format == WorldExportFormat::FoloF16;
+            match &mref.kind {
+                WorldWeightsKind::Flow(_) => {
                     let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
-                    export_world_f16(&tmp, &m, &meta, None).map_err(world_error)?;
+                    if f16 {
+                        export_world_f16(&tmp, &m, &meta, None)
+                    } else {
+                        save_world_weights(&tmp, &m, &meta, None)
+                    }
+                    .map_err(world_error)?;
                 }
-                (WorldWeightsKind::Flow(_), WorldExportFormat::FoloF32) => {
-                    let (m, meta) = load_world_weights_from_bytes(bytes).map_err(world_error)?;
-                    save_world_weights(&tmp, &m, &meta, None).map_err(world_error)?;
-                }
-                (WorldWeightsKind::Vae, WorldExportFormat::FoloF16) => {
+                WorldWeightsKind::Vae => {
                     let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
-                    export_world_vae_f16(&tmp, &v, &meta, None).map_err(world_error)?;
+                    if f16 {
+                        export_world_vae_f16(&tmp, &v, &meta, None)
+                    } else {
+                        save_world_vae(&tmp, &v, &meta, None)
+                    }
+                    .map_err(world_error)?;
                 }
-                (WorldWeightsKind::Vae, WorldExportFormat::FoloF32) => {
-                    let (v, meta) = load_world_vae_from_bytes(bytes).map_err(world_error)?;
-                    save_world_vae(&tmp, &v, &meta, None).map_err(world_error)?;
-                }
-                (_, WorldExportFormat::Onnx) => unreachable!(),
             }
             folo_nn::io::publish_free(&tmp, name).map_err(creating)
         })()
@@ -328,9 +332,8 @@ impl WorldModels {
             let _ = std::fs::remove_file(&out_path);
             return Err(err);
         }
-        let written_bytes = std::fs::metadata(&out_path)
-            .map_err(|e| Error::io(format!("stat {}: {e}", out_path.display())))?
-            .len();
+        let written_bytes =
+            std::fs::metadata(&out_path).map_err(|e| Error::io_at("stat", &out_path, e))?.len();
         Ok(WorldExportResult {
             path: folo_api::json::path(&out_path),
             bytes: written_bytes,
@@ -435,14 +438,7 @@ impl WorldModels {
             for path in paths {
                 let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("world.folo");
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("world");
-                let mut h = fnv1a(fname.as_bytes());
-                let id = loop {
-                    let cand = short_id("wm", h);
-                    if !used_ids.contains(&cand) {
-                        break cand;
-                    }
-                    h = crate::util::mix64(h);
-                };
+                let id = unique_id("wm", fnv1a(fname.as_bytes()), |c| used_ids.contains(c));
                 let vae_snap = self.vae_dir.join(fname);
                 let vae_path = is_regular_file(&vae_snap).then_some(vae_snap);
                 if let Some(r) = self.inspect_file(
@@ -510,12 +506,7 @@ impl WorldModels {
         let cfg_str = map.get("folo.config")?;
         let fs = std::fs::metadata(path).ok()?;
         let stamp = file_stamp(&fs);
-        let created = rfc3339(
-            fs.modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0.0, |d| d.as_secs_f64()),
-        );
+        let created = rfc3339(mtime_secs(&fs));
         let path_str = Some(folo_api::json::path(path));
 
         if task == WORLD_VAE_TASK {
@@ -560,16 +551,15 @@ impl WorldModels {
     }
 
     fn read_cached_eval(&self, id: &str, stamp: (u64, u128)) -> Option<WorldEvalReport> {
-        let bytes = std::fs::read(self.eval_dir.join(format!("{id}.json"))).ok()?;
-        let cached: CachedEval = serde_json::from_slice(&bytes).ok()?;
+        let cached: CachedEval = read_json(&self.eval_dir.join(format!("{id}.json")))?;
         ((cached.bytes, cached.mtime_ns) == stamp).then_some(cached.report)
     }
 
     fn write_cached_eval(&self, id: &str, stamp: (u64, u128), report: &WorldEvalReport) {
-        let cached = CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&cached) {
-            let _ = write_atomic(&self.eval_dir.join(format!("{id}.json")), &bytes);
-        }
+        write_pretty_warn(
+            &self.eval_dir.join(format!("{id}.json")),
+            &CachedEval { bytes: stamp.0, mtime_ns: stamp.1, report: report.clone() },
+        );
     }
 
     fn vae_links_path(&self) -> PathBuf {
@@ -577,27 +567,21 @@ impl WorldModels {
     }
 
     fn read_vae_links(&self) -> BTreeMap<String, String> {
-        std::fs::read(self.vae_links_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_json(&self.vae_links_path()).unwrap_or_default()
     }
 
     fn set_vae_link(&self, fname: &str, vae_id: &str) -> Result<()> {
         let _guard = lock_m(&self.vae_links_lock);
         let mut links = self.read_vae_links();
         links.insert(fname.to_string(), vae_id.to_string());
-        let path = self.vae_links_path();
-        crate::util::write_pretty(&path, &links)
+        write_pretty(&self.vae_links_path(), &links)
     }
 
     fn remove_vae_link(&self, fname: &str) {
         let _guard = lock_m(&self.vae_links_lock);
         let mut links = self.read_vae_links();
-        if links.remove(fname).is_some()
-            && let Ok(bytes) = serde_json::to_vec_pretty(&links)
-        {
-            let _ = write_atomic(&self.vae_links_path(), &bytes);
+        if links.remove(fname).is_some() {
+            write_pretty_warn(&self.vae_links_path(), &links);
         }
     }
 
@@ -922,26 +906,17 @@ fn eval_with_engine<W: folo_world::WorldModel>(
     }
 }
 
-fn file_stamp(meta: &std::fs::Metadata) -> (u64, u128) {
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    (meta.len(), mtime_ns)
-}
-
 fn read_weights_with_stamp(path: &Path, id: &str) -> Result<(Vec<u8>, (u64, u128))> {
     let mut f = std::fs::File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             err_model_not_found(id)
         } else {
-            Error::io(format!("reading {}: {e}", path.display()))
+            Error::io_at("reading", path, e)
         }
     })?;
-    let meta = f.metadata().map_err(|e| Error::io(format!("stat {}: {e}", path.display())))?;
+    let meta = f.metadata().map_err(|e| Error::io_at("stat", path, e))?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut bytes).map_err(|e| Error::io(format!("reading {}: {e}", path.display())))?;
+    f.read_to_end(&mut bytes).map_err(|e| Error::io_at("reading", path, e))?;
     Ok((bytes, file_stamp(&meta)))
 }
 

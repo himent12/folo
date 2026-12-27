@@ -136,7 +136,7 @@ pub struct Labeler {
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", message)
+    Error::invalid_body(message)
 }
 
 pub(crate) fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
@@ -184,44 +184,24 @@ impl Labeler {
         }
     }
 
-    /// Replaces the agents (tests script their own).
-    pub fn set_agents(&mut self, agents: Vec<Arc<dyn Agent>>) {
-        self.agents = agents;
-    }
-
-    /// Changes how often a run writes `job.json` at most (tests shorten it).
-    pub fn set_save_every(&mut self, every: Duration) {
-        self.save_every = every;
-    }
-
-    /// Changes how long a call that failed on a passing fault waits before it is asked again (tests shorten it).
-    pub fn set_transient_backoff(&mut self, backoff: Duration) {
-        self.backoff = backoff;
-    }
-
-    /// How long a call that failed on a passing fault waits before it is asked again.
-    pub fn transient_backoff(&self) -> Duration {
-        self.backoff
-    }
-
-    fn job(&self, id: &str) -> Result<Arc<Job>> {
-        self.jobs
-            .read()
-            .unwrap()
-            .iter()
-            .find(|j| j.id == id)
-            .cloned()
-            .ok_or_else(|| Error::not_found("label_job", id))
-    }
-
-    /// `GET /api/label/agents`.
-    pub fn agents(&self) -> Vec<LabelAgent> {
-        self.agents.iter().map(|a| a.info()).collect()
-    }
-
-    /// `GET /api/label/jobs`: newest first.
-    pub fn list(&self) -> Vec<LabelJob> {
-        self.jobs.read().unwrap().iter().rev().map(|j| j.lock().job()).collect()
+    crate::util::delegate_methods! {
+        /// Replaces the agents (tests script their own).
+        pub fn set_agents(&mut self, agents: Vec<Arc<dyn Agent>>) => { self.agents = agents; };
+        /// Changes how often a run writes `job.json` at most (tests shorten it).
+        pub fn set_save_every(&mut self, every: Duration) => { self.save_every = every; };
+        /// Changes how long a call that failed on a passing fault waits before it is asked again (tests shorten it).
+        pub fn set_transient_backoff(&mut self, backoff: Duration) => { self.backoff = backoff; };
+        /// How long a call that failed on a passing fault waits before it is asked again.
+        pub fn transient_backoff(&self) -> Duration => self.backoff;
+        fn job(&self, id: &str) -> Result<Arc<Job>> => self.jobs.read().unwrap().iter().find(|j| j.id == id).cloned().ok_or_else(|| Error::not_found("label_job", id));
+        /// `GET /api/label/agents`.
+        pub fn agents(&self) -> Vec<LabelAgent> => self.agents.iter().map(|a| a.info()).collect();
+        /// `GET /api/label/jobs`: newest first.
+        pub fn list(&self) -> Vec<LabelJob> => self.jobs.read().unwrap().iter().rev().map(|j| j.lock().job()).collect();
+        /// `GET /api/label/jobs/{id}`.
+        pub fn get(&self, id: &str) -> Result<LabelJob> => Ok(self.job(id)?.live()?.job());
+        /// `GET /api/label/jobs/{id}/logs`: the last `limit` lines, oldest first.
+        pub fn logs(&self, id: &str, limit: usize) -> Result<Vec<LogLine>> => Ok(self.job(id)?.live()?.logs(limit));
     }
 
     /// `POST /api/label/jobs`.
@@ -249,11 +229,6 @@ impl Labeler {
             Some(folder) => Ok(self.add_folder_to(&job, &folder)?.job),
             None => Ok(job.lock().job()),
         }
-    }
-
-    /// `GET /api/label/jobs/{id}`.
-    pub fn get(&self, id: &str) -> Result<LabelJob> {
-        Ok(self.job(id)?.live()?.job())
     }
 
     /// `PUT /api/label/jobs/{id}`.
@@ -343,11 +318,6 @@ impl Labeler {
         let state = job.lock();
         (!state.deleted)
             .then(|| (SseFrame::label(&LabelEvent::Job(Box::new(state.job()))), job.subscribe_sse()))
-    }
-
-    /// `GET /api/label/jobs/{id}/logs`: the last `limit` lines, oldest first.
-    pub fn logs(&self, id: &str, limit: usize) -> Result<Vec<LogLine>> {
-        Ok(self.job(id)?.live()?.logs(limit))
     }
 
     /// Ends every active run (their agent calls are killed) and waits for them to close.

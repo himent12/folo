@@ -152,6 +152,24 @@ pub(super) fn execute_rl_run(
     };
 
     // Phase 3 (optional): Adapt world dynamics for Detect/World transfers, then run RL + Evaluation.
+    macro_rules! run_eval {
+        ($model:expr, $ac:expr, $parent:expr) => {
+            run_rl_and_eval(
+                entry,
+                base,
+                $model,
+                $ac.map(|b| *b),
+                $parent,
+                &mut envs,
+                &action_space,
+                &dataset,
+                &cfg,
+                device,
+                t0,
+                policies,
+            )?
+        };
+    }
     let result = match prepared {
         PreparedOmni::Pixel { model, resumed_ac, parent_omni_path, needs_adapt, adapt_scope } => {
             let mut model = *model;
@@ -169,35 +187,11 @@ pub(super) fn execute_rl_run(
             if entry.stop_requested() {
                 return Ok(None);
             }
-            run_rl_and_eval(
-                entry,
-                base,
-                model,
-                resumed_ac.map(|b| *b),
-                parent_omni_path,
-                &mut envs,
-                &action_space,
-                &dataset,
-                &cfg,
-                device,
-                t0,
-                policies,
-            )?
+            run_eval!(model, resumed_ac, parent_omni_path)
         }
-        PreparedOmni::Latent { model, resumed_ac, parent_omni_path } => run_rl_and_eval(
-            entry,
-            base,
-            *model,
-            resumed_ac.map(|b| *b),
-            parent_omni_path,
-            &mut envs,
-            &action_space,
-            &dataset,
-            &cfg,
-            device,
-            t0,
-            policies,
-        )?,
+        PreparedOmni::Latent { model, resumed_ac, parent_omni_path } => {
+            run_eval!(*model, resumed_ac, parent_omni_path)
+        }
     };
 
     Ok(result)

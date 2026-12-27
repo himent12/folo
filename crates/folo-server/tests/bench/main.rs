@@ -23,26 +23,18 @@ pub(crate) use common::{
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(300);
 
-pub(crate) fn b_uri(b: &str) -> String {
-    format!("/api/bench/benchmarks/{b}")
-}
-pub(crate) fn e_uri(b: &str, id: &str) -> String {
-    format!("/api/bench/benchmarks/{b}/entries/{id}")
-}
-pub(crate) fn l_uri(b: &str, id: &str) -> String {
-    format!("/api/bench/benchmarks/{b}/loops/{id}")
-}
-pub(crate) fn claude_req() -> Value {
-    json!({ "contestant": { "kind": "agent", "agent": "claude" } })
-}
-pub(crate) fn model_req(id: &str) -> Value {
-    json!({ "contestant": { "kind": "model", "model_id": id } })
-}
-pub(crate) fn ds_src(id: &str, split: Option<&str>) -> Value {
-    match split {
-        Some(s) => json!({ "kind": "dataset", "dataset_id": id, "split": s }),
-        None => json!({ "kind": "dataset", "dataset_id": id }),
-    }
+test_fns! {
+    pub(crate) fn b_uri(b: &str) -> String => format!("/api/bench/benchmarks/{b}");
+    pub(crate) fn e_uri(b: &str, id: &str) -> String => format!("/api/bench/benchmarks/{b}/entries/{id}");
+    pub(crate) fn l_uri(b: &str, id: &str) -> String => format!("/api/bench/benchmarks/{b}/loops/{id}");
+    pub(crate) fn claude_req() -> Value => json!({ "contestant": { "kind": "agent", "agent": "claude" } });
+    pub(crate) fn model_req(id: &str) -> Value => json!({ "contestant": { "kind": "model", "model_id": id } });
+    pub(crate) fn ds_src(id: &str, split: Option<&str>) -> Value => match split { Some(s) => json!({ "kind": "dataset", "dataset_id": id, "split": s }), None => json!({ "kind": "dataset", "dataset_id": id }) };
+    pub(crate) fn small_plan() -> Value => json!({ "conditions": [{ "condition": "haze", "severities": [1, 3] }, { "condition": "distance", "severities": [2], "weight": 2 }] });
+    pub(crate) fn external(name: &str, scored: bool, predictions: Vec<Value>) -> Value => json!({ "name": name, "contestant": { "kind": "external", "scored": scored, "predictions": predictions } });
+    pub(crate) fn open_entry(name: &str, predictions: Vec<Value>) -> Value => json!({ "name": name, "contestant": { "kind": "external", "open": true, "predictions": predictions } });
+    pub(crate) fn parts(predictions: &[Value]) -> Value => json!({ "predictions": predictions });
+    pub(crate) fn axis(score: &BenchScore, axis: BenchAxis) -> Option<f32> => score.axes.iter().find(|a| a.axis == axis).unwrap().value;
 }
 
 pub(crate) struct Fixture {
@@ -52,8 +44,21 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    pub(crate) fn new(home: &Path) -> Self {
-        Self::with(home, |s| s)
+    test_fns! {
+        pub(crate) fn new(home: &Path) -> Self => Self::with(home, |s| s);
+        pub(crate) async fn ds(&self, name: &str, images: u32) -> Dataset => self.c.synth_ds(name, images).await;
+        pub(crate) async fn bench(&self, body: Value) -> Bench => self.c.post("/api/bench/benchmarks", body).await;
+        pub(crate) async fn ended(&self, b: &str, id: &str) -> BenchEntry => wait_async(&format!("entry {id}"), TIMEOUT, || async { let e = self.entry(b, id).await; (!e.status.is_active()).then_some(e) }).await;
+        pub(crate) async fn loop_ended(&self, b: &str, id: &str) -> BenchLoop => wait_async(&format!("loop {id}"), TIMEOUT, || async { let l: BenchLoop = self.c.get(&l_uri(b, id)).await; (!l.status.is_active()).then_some(l) }).await;
+        pub(crate) async fn held(&self, b: &str, id: &str) => wait_async(&format!("entry {id} held"), TIMEOUT, || async { let e = self.entry(b, id).await; (e.status == BenchEntryStatus::Running && e.progress.done == e.progress.total).then_some(()) }).await;
+        pub(crate) async fn page(&self, b: &str, q: &str) -> BenchImagePage => self.c.get(&format!("{}/images?limit=1000{q}", b_uri(b))).await;
+        pub(crate) async fn events(&self, b: &str) -> SseStream => self.c.sse(&format!("{}/events", b_uri(b))).await;
+        pub(crate) async fn entry(&self, b: &str, id: &str) -> BenchEntry => self.c.get(&e_uri(b, id)).await;
+        pub(crate) async fn result(&self, b: &str, id: &str) -> BenchResult => self.c.get(&format!("{}/result", e_uri(b, id))).await;
+        pub(crate) async fn gallery(&self, b: &str, id: &str, q: &str) -> BenchEntryImagePage => self.c.get(&format!("{}/images{q}", e_uri(b, id))).await;
+        pub(crate) async fn stop_entry(&self, b: &str, id: &str) -> BenchEntry => self.c.post(&format!("{}/stop", e_uri(b, id)), json!({})).await;
+        pub(crate) async fn send_parts(&self, b: &str, id: &str, p: &[Value]) -> BenchEntry => self.c.post(&format!("{}/predictions", e_uri(b, id)), parts(p)).await;
+        pub(crate) async fn finish_entry(&self, b: &str, id: &str) -> BenchEntry => self.c.post(&format!("{}/finish", e_uri(b, id)), json!({})).await;
     }
     pub(crate) fn with(home: &Path, change: impl FnOnce(RealStore) -> RealStore) -> Self {
         let agent = Scripted::new(LabelAgentId::Claude, true, vec![]);
@@ -67,12 +72,6 @@ impl Fixture {
         ));
         Self { c: Http::from_store(store.clone()), store, agent }
     }
-    pub(crate) async fn ds(&self, name: &str, images: u32) -> Dataset {
-        self.c.synth_ds(name, images).await
-    }
-    pub(crate) async fn bench(&self, body: Value) -> Bench {
-        self.c.post("/api/bench/benchmarks", body).await
-    }
     pub(crate) async fn model(
         &self,
         home: &Path,
@@ -84,33 +83,6 @@ impl Fixture {
         common::save_model(home, name, classes, 64, seed, conf);
         self.c.get::<ModelList>("/api/models").await.models.into_iter().find(|m| m.name == name).unwrap().id
     }
-    pub(crate) async fn ended(&self, b: &str, id: &str) -> BenchEntry {
-        wait_async(&format!("entry {id}"), TIMEOUT, || async {
-            let e = self.entry(b, id).await;
-            (!e.status.is_active()).then_some(e)
-        })
-        .await
-    }
-    pub(crate) async fn loop_ended(&self, b: &str, id: &str) -> BenchLoop {
-        wait_async(&format!("loop {id}"), TIMEOUT, || async {
-            let l: BenchLoop = self.c.get(&l_uri(b, id)).await;
-            (!l.status.is_active()).then_some(l)
-        })
-        .await
-    }
-    pub(crate) async fn held(&self, b: &str, id: &str) {
-        wait_async(&format!("entry {id} held"), TIMEOUT, || async {
-            let e = self.entry(b, id).await;
-            (e.status == BenchEntryStatus::Running && e.progress.done == e.progress.total).then_some(())
-        })
-        .await;
-    }
-    pub(crate) async fn page(&self, b: &str, q: &str) -> BenchImagePage {
-        self.c.get(&format!("{}/images?limit=1000{q}", b_uri(b))).await
-    }
-    pub(crate) async fn events(&self, b: &str) -> SseStream {
-        self.c.sse(&format!("{}/events", b_uri(b))).await
-    }
     pub(crate) async fn small_plan_truth(&self, b: &str, clean_s: f32, cond_s: f32) -> Vec<Value> {
         let mut out = truth_predictions(&self.page(b, "").await.images, None, clean_s);
         for (c, s) in [("haze", 1), ("haze", 3), ("distance", 2)] {
@@ -118,24 +90,6 @@ impl Fixture {
             out.extend(truth_predictions(&moved.images, Some((c, s)), cond_s));
         }
         out
-    }
-    pub(crate) async fn entry(&self, b: &str, id: &str) -> BenchEntry {
-        self.c.get(&e_uri(b, id)).await
-    }
-    pub(crate) async fn result(&self, b: &str, id: &str) -> BenchResult {
-        self.c.get(&format!("{}/result", e_uri(b, id))).await
-    }
-    pub(crate) async fn gallery(&self, b: &str, id: &str, q: &str) -> BenchEntryImagePage {
-        self.c.get(&format!("{}/images{q}", e_uri(b, id))).await
-    }
-    pub(crate) async fn stop_entry(&self, b: &str, id: &str) -> BenchEntry {
-        self.c.post(&format!("{}/stop", e_uri(b, id)), json!({})).await
-    }
-    pub(crate) async fn send_parts(&self, b: &str, id: &str, p: &[Value]) -> BenchEntry {
-        self.c.post(&format!("{}/predictions", e_uri(b, id)), parts(p)).await
-    }
-    pub(crate) async fn finish_entry(&self, b: &str, id: &str) -> BenchEntry {
-        self.c.post(&format!("{}/finish", e_uri(b, id)), json!({})).await
     }
     pub(crate) async fn run_agent(&self, b: &str, body: Value, steps: Vec<Step>) -> BenchEntry {
         if !steps.is_empty() {
@@ -157,10 +111,6 @@ pub(crate) async fn setup(tag: &str, images: u32, plan: Value) -> (TestDir, Fixt
     (t, f, ds, b, entries)
 }
 
-pub(crate) fn small_plan() -> Value {
-    json!({ "conditions": [{ "condition": "haze", "severities": [1, 3] }, { "condition": "distance", "severities": [2], "weight": 2 }] })
-}
-
 pub(crate) fn truth_predictions(
     images: &[BenchImage],
     variant: Option<(&str, u8)>,
@@ -180,17 +130,4 @@ pub(crate) fn truth_predictions(
             }
         })
         .collect()
-}
-
-pub(crate) fn external(name: &str, scored: bool, predictions: Vec<Value>) -> Value {
-    json!({ "name": name, "contestant": { "kind": "external", "scored": scored, "predictions": predictions } })
-}
-pub(crate) fn open_entry(name: &str, predictions: Vec<Value>) -> Value {
-    json!({ "name": name, "contestant": { "kind": "external", "open": true, "predictions": predictions } })
-}
-pub(crate) fn parts(predictions: &[Value]) -> Value {
-    json!({ "predictions": predictions })
-}
-pub(crate) fn axis(score: &BenchScore, axis: BenchAxis) -> Option<f32> {
-    score.axes.iter().find(|a| a.axis == axis).unwrap().value
 }

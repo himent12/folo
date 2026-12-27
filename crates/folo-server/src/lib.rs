@@ -139,9 +139,10 @@ pub struct Server {
     token: bool,
 }
 
-/// True when `dir` holds an `index.html`.
-pub fn web_dir_ready(dir: &Path) -> bool {
-    dir.join("index.html").is_file()
+crate::util::delegate_methods! {
+    /// True when `dir` holds an `index.html`.
+    pub fn web_dir_ready(dir: &Path) -> bool => dir.join("index.html").is_file();
+    fn request_span(req: &Request) -> tracing::Span => tracing::info_span!("request", method = %req.method(), uri = req.uri().path(), version = ?req.version());
 }
 
 fn is_loopback_origin(origin: &HeaderValue) -> bool {
@@ -204,10 +205,6 @@ async fn guard_host(State(allowed): State<Arc<[String]>>, req: Request, next: Ne
          server with --allow-host <name> (and --token when others can reach that name)",
     )
     .into_response()
-}
-
-fn request_span(req: &Request) -> tracing::Span {
-    tracing::info_span!("request", method = %req.method(), uri = req.uri().path(), version = ?req.version())
 }
 
 async fn log_request(req: Request, next: Next) -> Response {
@@ -305,10 +302,13 @@ async fn web_not_built() -> impl IntoResponse {
 }
 
 impl Server {
-    /// Builds the router around `store`.
-    pub fn new(store: Arc<dyn Store>, opts: Options) -> Server {
-        let embedded = (opts.web == WebSource::Embedded).then(web::embedded).flatten();
-        Server::with_embedded(store, opts, embedded)
+    crate::util::delegate_methods! {
+        /// Builds the router around `store`.
+        pub fn new(store: Arc<dyn Store>, opts: Options) -> Server => { let embedded = (opts.web == WebSource::Embedded).then(web::embedded).flatten(); Server::with_embedded(store, opts, embedded) };
+        /// Cheaply clones the underlying axum router.
+        pub fn router(&self) -> Router => self.router.clone();
+        /// Ends every open SSE stream.
+        pub fn close_streams(&self) => { self.shutdown.send_replace(true); };
     }
 
     fn with_embedded(
@@ -387,16 +387,6 @@ impl Server {
                 .on_response(DefaultOnResponse::new().level(Level::DEBUG)),
         );
         Server { router, shutdown, store, token }
-    }
-
-    /// Cheaply clones the underlying axum router.
-    pub fn router(&self) -> Router {
-        self.router.clone()
-    }
-
-    /// Ends every open SSE stream.
-    pub fn close_streams(&self) {
-        self.shutdown.send_replace(true);
     }
 
     /// Serves over HTTP until `signal` resolves, then drains connections and shuts down the store.

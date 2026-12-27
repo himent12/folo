@@ -190,13 +190,7 @@ pub(super) fn plan_dataset_split(
         match req.split_strategy {
             LabelSplitStrategy::Random => {
                 let (train, val) = partition_random(eligible, req.val_fraction, req.seed);
-                TemporalPartition {
-                    train,
-                    val,
-                    test: Vec::new(),
-                    unmatched_val_clips: Vec::new(),
-                    unmatched_test_clips: Vec::new(),
-                }
+                TemporalPartition::of(train, val, Vec::new(), Vec::new(), Vec::new())
             }
             LabelSplitStrategy::TemporalBlocks => {
                 partition_temporal(eligible, req.val_fraction, &clips, &mut warnings)
@@ -399,6 +393,18 @@ struct TemporalPartition {
     unmatched_test_clips: Vec<String>,
 }
 
+impl TemporalPartition {
+    fn of(
+        train: Vec<SplitCandidate>,
+        val: Vec<SplitCandidate>,
+        test: Vec<SplitCandidate>,
+        unmatched_val_clips: Vec<String>,
+        unmatched_test_clips: Vec<String>,
+    ) -> Self {
+        Self { train, val, test, unmatched_val_clips, unmatched_test_clips }
+    }
+}
+
 fn partition_temporal(
     eligible: Vec<SplitCandidate>,
     val_fraction: f32,
@@ -452,29 +458,18 @@ fn partition_temporal(
         for clip in &clips.val {
             warnings.push(format!("Requested held-out clip '{clip}' has no eligible images."));
         }
-        return TemporalPartition {
-            train: Vec::new(),
-            val: Vec::new(),
-            test,
-            unmatched_val_clips: clips.val.clone(),
-            unmatched_test_clips: unmatched_test,
-        };
+        return TemporalPartition::of(Vec::new(), Vec::new(), test, clips.val.clone(), unmatched_test);
     }
 
     // Step 2: partition the remaining pool into `train` and checkpoint-selection `val`.
     if !clips.val.is_empty() {
         let mut matched_val: HashSet<&str> = HashSet::new();
-        let (mut train, mut val) = (Vec::new(), Vec::new());
-        for c in pool {
-            if let Some(clip) = clip_of(&c)
-                && let Some(&key) = val_wanted.get(clip)
-            {
+        let (val, train): (Vec<_>, Vec<_>) = pool.into_iter().partition(|c| {
+            clip_of(c).and_then(|clip| val_wanted.get(clip)).is_some_and(|&key| {
                 matched_val.insert(key);
-                val.push(c);
-            } else {
-                train.push(c);
-            }
-        }
+                true
+            })
+        });
         let mut unmatched_val = Vec::new();
         for clip in &clips.val {
             if !matched_val.contains(clip.as_str()) {
@@ -487,43 +482,18 @@ fn partition_temporal(
                 "Every eligible non-test image belonged to val_clips, leaving no training images.".into(),
             );
         }
-        return TemporalPartition {
-            train,
-            val,
-            test,
-            unmatched_val_clips: unmatched_val,
-            unmatched_test_clips: unmatched_test,
-        };
+        return TemporalPartition::of(train, val, test, unmatched_val, unmatched_test);
     }
 
     if val_fraction == 0.0 {
-        return TemporalPartition {
-            train: pool,
-            val: Vec::new(),
-            test,
-            unmatched_val_clips: Vec::new(),
-            unmatched_test_clips: unmatched_test,
-        };
+        return TemporalPartition::of(pool, Vec::new(), test, Vec::new(), unmatched_test);
     }
 
     let has_val_hint = pool.iter().any(|c| split_hint_of(c) == Some(Split::Val));
     let has_train_hint = pool.iter().any(|c| split_hint_of(c) != Some(Split::Val));
     if has_val_hint && has_train_hint {
-        let (mut train, mut val) = (Vec::new(), Vec::new());
-        for c in pool {
-            if split_hint_of(&c) == Some(Split::Val) {
-                val.push(c);
-            } else {
-                train.push(c);
-            }
-        }
-        return TemporalPartition {
-            train,
-            val,
-            test,
-            unmatched_val_clips: Vec::new(),
-            unmatched_test_clips: unmatched_test,
-        };
+        let (val, train) = pool.into_iter().partition(|c| split_hint_of(c) == Some(Split::Val));
+        return TemporalPartition::of(train, val, test, Vec::new(), unmatched_test);
     }
 
     let mut clip_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -536,21 +506,9 @@ fn partition_temporal(
     if clip_counts.len() >= 2 && target_val > 0 {
         let chosen = pick_val_clips(&clip_counts, pool.len(), target_val);
         if !chosen.is_empty() {
-            let (mut train, mut val) = (Vec::new(), Vec::new());
-            for c in pool {
-                if clip_of(&c).is_some_and(|clip| chosen.contains(clip)) {
-                    val.push(c);
-                } else {
-                    train.push(c);
-                }
-            }
-            return TemporalPartition {
-                train,
-                val,
-                test,
-                unmatched_val_clips: Vec::new(),
-                unmatched_test_clips: unmatched_test,
-            };
+            let (val, train) =
+                pool.into_iter().partition(|c| clip_of(c).is_some_and(|clip| chosen.contains(clip)));
+            return TemporalPartition::of(train, val, test, Vec::new(), unmatched_test);
         }
     }
 
@@ -577,13 +535,7 @@ fn partition_temporal(
     let mut iter = ordered.into_iter();
     let train: Vec<SplitCandidate> = iter.by_ref().take(split_at).collect();
     let val: Vec<SplitCandidate> = iter.collect();
-    TemporalPartition {
-        train,
-        val,
-        test,
-        unmatched_val_clips: Vec::new(),
-        unmatched_test_clips: unmatched_test,
-    }
+    TemporalPartition::of(train, val, test, Vec::new(), unmatched_test)
 }
 
 /// Picks one or more whole clips for `val` approximating `target_val` while keeping at least 1 train image.
