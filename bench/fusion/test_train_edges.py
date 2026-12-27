@@ -1,4 +1,4 @@
-"""Unit tests for bench/fusion/train_edges.py JSON export schema compatibility with LoadedEdgeTable."""
+"""Box-Edges fitting splits and JSON export compatibility with LoadedEdgeTable."""
 
 import json, math, sys, unittest
 from pathlib import Path
@@ -55,6 +55,42 @@ def assert_matches_loaded_edge_table_schema(test: unittest.TestCase, doc: dict) 
     check_i8_mat("box", BOX_INPUT, BOX_HIDDEN); check_f32_vec("box_scale", BOX_HIDDEN, positive=True); check_f32_vec("box_bias", BOX_HIDDEN)
     check_f32_vec("out", BOX_HIDDEN)
     test.assertTrue(isinstance(doc["offset"], (int, float)) and not isinstance(doc["offset"], bool) and math.isfinite(float(doc["offset"])))
+
+
+class TrainEdgesSplitTest(TempDirCase):
+    prefix = "folo-edge-holdouts-"
+
+    def test_extra_holdouts_refill_from_the_same_order(self):
+        images = [{"id": i, "file_name": f"{i:012}.jpg"} for i in range(1, 8)]
+        order = [5, 3, 4, 2, 6, 1]  # 7 was already held out by the reference split.
+        self.assertEqual(train_edges.select_ids(order, images, [], 3), [3, 4, 5])
+        dev = self.root / "dev.txt"
+        rank = self.root / "rank.txt"
+        dev.write_text("000000000003.jpg\n000000000007.jpg\n", encoding="utf-8-sig")
+        rank.write_text("\n000000000004.jpg\n000000000003.jpg\n", encoding="utf-8")
+        for lists in ([dev, rank], [str(rank), dev]):
+            self.assertEqual(train_edges.select_ids(order, images, lists, 3), [2, 5, 6])
+
+    def test_reject_invalid_or_exhausted_holdouts(self):
+        images = [{"id": 1, "file_name": "000000000001.jpg"}]
+        path = self.root / "exclude.txt"
+        for text, error in [
+            (" \n", "empty exclusion list"),
+            ("000000000001.jpg\nunknown.jpg", "unknown train2017 filename"),
+            ("000000000001.jpg", "only 0 remain"),
+        ]:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
+                path.write_text(text, encoding="utf-8")
+                train_edges.select_ids([1], images, [path], 1)
+
+    def test_short_pool_and_ambiguous_names_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "only 1 remain"):
+            train_edges.select_ids([1], [], [], 2)
+        images = [{"id": i, "file_name": "same.jpg"} for i in (1, 2)]
+        path = self.root / "exclude.txt"
+        path.write_text("same.jpg", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate filename"):
+            train_edges.select_ids([1, 2], images, [path], 1)
 
 
 class TrainEdgesJsonTest(TempDirCase):

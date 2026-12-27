@@ -92,6 +92,22 @@ python bench/fusion/train_edges.py export "$FOLO_EDGE_DIR"
 git diff --no-index crates/folo-vision/src/edges/weights.rs "$FOLO_EDGE_DIR/weights.rs"
 ```
 
+If your development or DFL-Rank images differ from the reference lists,
+pass each extra holdout to the split command. Each file contains one
+COCO `train2017` filename per line, such as `000000000009.jpg`. The lists
+written by `bench/fusion/make_traindev.py` work directly.
+
+```sh
+python bench/fusion/train_edges.py split "$COCO" "$FOLO_EDGE_DIR" \
+  --exclude dev.txt --exclude rankfit.txt
+```
+
+Use this command in place of the original split above. It keeps the
+reference exclusions and fills the 16,384 slots from the same seeded
+order, skipping the union of the extra lists. Empty files, unknown
+filenames and too few remaining images stop the split before it writes
+`truth.json`. Omitting `--exclude` reproduces the published split.
+
 The exporter uses a 640-square F16 forward with explicit division by 255
 and DFL-Rank after SEBF with IoU 0.78 and a cap of 300. A CPU refit is
 available with `fit --cpu`. Different detector weights, array libraries
