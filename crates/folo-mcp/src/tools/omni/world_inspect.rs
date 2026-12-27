@@ -88,20 +88,23 @@ pub(super) fn map_world_data_err(path: &Path, err: DataError) -> Error {
 }
 
 fn read_bounded_bytes(file: &mut std::fs::File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
-    let shown = folo_api::json::path(path);
-    let len = file.metadata().map_err(|e| io_error(format!("cannot stat {shown}: {e}")))?.len();
+    let shown = || folo_api::json::path(path);
+    let len = file.metadata().map_err(|e| io_error(format!("cannot stat {}: {e}", shown())))?.len();
     if len > max_bytes {
         return Err(invalid_dataset_err(
             path,
-            format!("{shown} is too large ({len} bytes, limit {max_bytes})"),
+            format_args!("{} is too large ({len} bytes, limit {max_bytes})", shown()),
         ));
     }
     let mut buf = Vec::with_capacity(len as usize);
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| io_error(format!("cannot read {shown}: {e}")))?;
+        .map_err(|e| io_error(format!("cannot read {}: {e}", shown())))?;
     if buf.len() as u64 > max_bytes {
-        return Err(invalid_dataset_err(path, format!("{shown} exceeds {max_bytes}-byte inspection limit")));
+        return Err(invalid_dataset_err(
+            path,
+            format_args!("{} exceeds {max_bytes}-byte inspection limit", shown()),
+        ));
     }
     Ok(buf)
 }
@@ -144,41 +147,53 @@ fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
 }
 
 fn validate_shard_header(hdr: &FepHeader, manifest: &WorldManifest, path: &Path) -> Result<(), DataError> {
-    let shown = folo_api::json::path(path);
+    let shown = || folo_api::json::path(path);
     if hdr.continuous_actions != manifest.action_space.is_continuous() {
         return Err(DataError::Format(format!(
-            "shard {shown} action kind disagrees with world.yaml action_space"
+            "shard {} action kind disagrees with world.yaml action_space",
+            shown()
         )));
     }
     if hdr.action_dim as usize != manifest.action_space.size() {
         return Err(DataError::Format(format!(
-            "shard {shown} action_dim={} disagrees with world.yaml action_space size {}",
+            "shard {} action_dim={} disagrees with world.yaml action_space size {}",
+            shown(),
             hdr.action_dim,
             manifest.action_space.size()
         )));
     }
     if hdr.codec != manifest.codec {
         return Err(DataError::Format(format!(
-            "shard {shown} codec {:?} disagrees with world.yaml codec {:?}",
-            hdr.codec, manifest.codec
+            "shard {} codec {:?} disagrees with world.yaml codec {:?}",
+            shown(),
+            hdr.codec,
+            manifest.codec
         )));
     }
     if [hdr.width, hdr.height] != manifest.resolution {
         return Err(DataError::Format(format!(
-            "shard {shown} resolution {}x{} disagrees with world.yaml {}x{}",
-            hdr.width, hdr.height, manifest.resolution[0], manifest.resolution[1]
+            "shard {} resolution {}x{} disagrees with world.yaml {}x{}",
+            shown(),
+            hdr.width,
+            hdr.height,
+            manifest.resolution[0],
+            manifest.resolution[1]
         )));
     }
     if hdr.has_rewards != manifest.has_rewards {
         return Err(DataError::Format(format!(
-            "shard {shown} has_rewards={} disagrees with world.yaml has_rewards={}",
-            hdr.has_rewards, manifest.has_rewards
+            "shard {} has_rewards={} disagrees with world.yaml has_rewards={}",
+            shown(),
+            hdr.has_rewards,
+            manifest.has_rewards
         )));
     }
     if hdr.has_dones != manifest.has_dones {
         return Err(DataError::Format(format!(
-            "shard {shown} has_dones={} disagrees with world.yaml has_dones={}",
-            hdr.has_dones, manifest.has_dones
+            "shard {} has_dones={} disagrees with world.yaml has_dones={}",
+            shown(),
+            hdr.has_dones,
+            manifest.has_dones
         )));
     }
     Ok(())
@@ -401,7 +416,8 @@ fn inspect_frames_episode(
     }
 
     let steps_path = ep_dir.join("steps.jsonl");
-    let mut steps_file = open_regular(policy, &steps_path, format!("episode `{id}` missing steps.jsonl"))?;
+    let mut steps_file =
+        open_regular(policy, &steps_path, format_args!("episode `{id}` missing steps.jsonl"))?;
     let raw = read_bounded_bytes(&mut steps_file, &steps_path, MAX_STEPS_JSONL_BYTES)?;
     let text = String::from_utf8(raw)
         .map_err(|e| invalid_dataset_err(&steps_path, format!("steps.jsonl is not UTF-8: {e}")))?;
@@ -514,7 +530,7 @@ fn inspect_split(
                 let mut file = open_regular(
                     policy,
                     &full,
-                    format!("packed split entry `{raw}` is not a regular .fep file"),
+                    format_args!("packed split entry `{raw}` is not a regular .fep file"),
                 )?;
                 inspect_fep_shard_file(&mut file, &full, manifest, &mut episodes, &mut action_errors)?;
             }
