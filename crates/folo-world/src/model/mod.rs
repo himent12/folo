@@ -499,20 +499,14 @@ pub(crate) fn validate_xt_and_context(
     stateless_has_memory: bool,
     caller: &str,
 ) -> Result<(usize, usize, usize)> {
-    let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-        WorldError::Invalid(format!("{caller}: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
-    })?;
+    let (b, cx, h, w) = expect_dims!(x_t, dims4, "{caller}: x_t must be [B, {c_z}, H, W]")?;
     invalid_if!(cx != c_z, "{caller}: x_t must have {c_z} channels, got {cx}");
     invalid_if!(
         h < align || w < align || !h.is_multiple_of(align) || !w.is_multiple_of(align),
         "{caller}: spatial size {h}x{w} must be >= {align_label} and divisible by {align}"
     );
-    let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
-        WorldError::Invalid(format!(
-            "{caller}: context must be [B, {expected_cc}, H, W], got {:?}",
-            context.dims()
-        ))
-    })?;
+    let (bc, cc, hc, wc) =
+        expect_dims!(context, dims4, "{caller}: context must be [B, {expected_cc}, H, W]")?;
     invalid_if!(
         (bc, cc, hc, wc) != (b, expected_cc, h, w),
         "{caller}: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"

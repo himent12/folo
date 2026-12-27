@@ -367,12 +367,7 @@ impl OmniDetectHead {
         let mut active_strides = Vec::with_capacity(n_levels);
         let mut level_shapes = Vec::with_capacity(n_levels);
         for (label, feat, _, _, s, _) in &level_specs {
-            let (b, _, h, w) = feat.dims4().map_err(|_| {
-                OmniError::Invalid(format!(
-                    "OmniDetectHead: {label} expected 4-D NCHW tensor, got {:?}",
-                    feat.dims()
-                ))
-            })?;
+            let (b, _, h, w) = expect_dims!(feat, dims4, "OmniDetectHead: {label} expected 4-D NCHW tensor")?;
             if let Some(eb) = expected_batch {
                 ensure_omni!(eb == b, "OmniDetectHead: {label} batch {b} does not match batch {eb}");
             }

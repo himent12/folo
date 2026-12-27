@@ -279,12 +279,8 @@ impl BatchedRolloutCore {
         let cfg = model.config();
         let b = self.state.batch_size;
         let expected_c = model.codec().latent_channels() * cfg.context_len;
-        let (cb, c, h, w) = context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "{caller}: expected [{expect_b}, {expected_c}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
+        let (cb, c, h, w) =
+            expect_dims!(context, dims4, "{caller}: expected [{expect_b}, {expected_c}, H, W]")?;
         invalid_if!(
             cb != expect_b || c != expected_c || h == 0 || w == 0,
             "{caller}: shape [{cb}, {c}, {h}, {w}] does not match [{expect_b}, {expected_c}, H>0, W>0]"
@@ -399,12 +395,11 @@ impl BatchedRolloutCore {
         let codec = model.codec();
         cfg.validate_for_codec(codec)?;
         let c_z = codec.latent_channels();
-        let (n, c, h, w) = latents.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutEngine::decode_latents: expected [N, {c_z}, H_z, W_z], got {:?}",
-                latents.dims()
-            ))
-        })?;
+        let (n, c, h, w) = expect_dims!(
+            latents,
+            dims4,
+            "BatchedRolloutEngine::decode_latents: expected [N, {c_z}, H_z, W_z]"
+        )?;
         invalid_if!(
             n == 0 || c != c_z || h == 0 || w == 0,
             "BatchedRolloutEngine::decode_latents: shape [{n}, {c}, {h}, {w}] does not match [N>0, {c_z}, H_z>0, W_z>0]"

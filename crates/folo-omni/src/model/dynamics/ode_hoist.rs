@@ -13,7 +13,7 @@ use folo_world::sampler::trajectory_midpoint;
 
 use super::super::ops::match_dtype;
 use super::{EncoderMidOutput, ObjGrounding, OmniDynamicsCore, TrunkPath};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 
 /// Scale factor matching `folo_world::CondEmbed` (`TIME_SCALE = 1000.0`).
 const TIME_SCALE: f32 = 1000.0;
@@ -189,12 +189,7 @@ impl OmniDynamicsCore {
         let is_paired = pair_mode.is_paired();
         let c_z = self.latent_channels;
         let expected_cc = c_z * self.context_len;
-        let (bc, cc, h, w) = context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "{C}: context must be [B, {expected_cc}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
+        let (bc, cc, h, w) = expect_dims!(context, dims4, "{C}: context must be [B, {expected_cc}, H, W]")?;
         ensure_omni!(
             bc == cond_batch && cc == expected_cc,
             "{C}: context shape [{bc}, {cc}, {h}, {w}] != [{cond_batch}, {expected_cc}, {h}, {w}]"
@@ -318,12 +313,11 @@ impl OmniDynamicsCore {
         let is_paired = prepared.pair_mode.is_paired();
         let eff_b = if is_paired { prepared.cond_batch * 2 } else { prepared.cond_batch };
         let [h, w] = prepared.hw;
-        let (bx, cx, hx, wx) = x_in.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniDynamicsCore::forward_prepared: x_in must be [{eff_b}, {c_z}, {h}, {w}], got {:?}",
-                x_in.dims()
-            ))
-        })?;
+        let (bx, cx, hx, wx) = expect_dims!(
+            x_in,
+            dims4,
+            "OmniDynamicsCore::forward_prepared: x_in must be [{eff_b}, {c_z}, {h}, {w}]"
+        )?;
         ensure_omni!(
             (bx, cx, hx, wx) == (eff_b, c_z, h, w),
             "OmniDynamicsCore::forward_prepared: x_in [{bx}, {cx}, {hx}, {wx}] != expected [{eff_b}, {c_z}, {h}, {w}]"

@@ -63,7 +63,7 @@ use temporal::{
     merge_future_pyramids,
 };
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniVelocityOpts};
 
 /// Per-step fixed-rect `x1` occlusion overlay supplied by BPTT sustained-occlusion spans so
@@ -316,12 +316,7 @@ impl OmniObjective {
         } = opts;
         let mcfg = model.config();
         let expected_c = mcfg.latent_channels;
-        let (b, c, h, w) = x1.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniObjective: x1 must be [B, {expected_c}, H, W], got {:?}",
-                x1.dims()
-            ))
-        })?;
+        let (b, c, h, w) = expect_dims!(x1, dims4, "OmniObjective: x1 must be [B, {expected_c}, H, W]")?;
         ensure_omni!(c == expected_c, "OmniObjective: x1 must have {expected_c} channels, got {c}");
         let device = x1.device();
         let cfg = &self.config;

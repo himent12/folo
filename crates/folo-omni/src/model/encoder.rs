@@ -14,7 +14,7 @@ use super::ops::{
     spatial_max_safe,
 };
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 
 /// Compact feature pyramid containing only the levels consumed by [`super::neck::OmniNeck`]
 /// (`s2, p3, p4, p5`) plus `scene_vec`, dropping full-res `s0` and half-res `s1` immediately
@@ -192,13 +192,8 @@ impl OmniPerceptionEncoder {
     }
 
     fn validate_input(&self, x: &Tensor) -> Result<()> {
-        let (_, c, h, w) = x.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniPerceptionEncoder: expected [B, {}, H, W], got {:?}",
-                self.in_channels,
-                x.dims()
-            ))
-        })?;
+        let (_, c, h, w) =
+            expect_dims!(x, dims4, "OmniPerceptionEncoder: expected [B, {}, H, W]", self.in_channels)?;
         ensure_omni!(
             c == self.in_channels,
             "OmniPerceptionEncoder: expected {} input channels, got {c}",

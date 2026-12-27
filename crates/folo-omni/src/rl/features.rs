@@ -10,7 +10,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 
 use crate::engine::helpers::{PrevN3Tag, perception_weights_sig};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
-use crate::error::{OmniError, Result, bail_omni, ensure_omni};
+use crate::error::{Result, bail_omni, ensure_omni};
 use crate::model::fast_infer::device_cache_key;
 use crate::model::ops::{match_dtype, spatial_max_safe, upsample_to};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext};
@@ -70,9 +70,7 @@ pub struct OmniRlFeatures {
 impl OmniRlFeatures {
     /// Wrap a validated 2-D `[B, feature_dim]` feature tensor.
     pub fn new(tensor: Tensor) -> Result<Self> {
-        let (b, f) = tensor.dims2().map_err(|_| {
-            OmniError::Invalid(format!("OmniRlFeatures: expected [B, feature_dim], got {:?}", tensor.dims()))
-        })?;
+        let (b, f) = expect_dims!(tensor, dims2, "OmniRlFeatures: expected [B, feature_dim]")?;
         ensure_omni!(b > 0 && f > 0, "OmniRlFeatures: dims must be non-zero, got [{b}, {f}]");
         Ok(Self { tensor })
     }
@@ -386,7 +384,7 @@ pub(crate) fn policy_class_map(
 }
 
 fn dims4_labeled(t: &Tensor, name: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
-    t.dims4().map_err(|_| OmniError::Invalid(format!("{caller}: {name} must be 4-D, got {:?}", t.dims())))
+    expect_dims!(t, dims4, "{caller}: {name} must be 4-D")
 }
 
 /// Extract compact `[B, feature_dim]` RL state features from [`OmniPerceptionContext`] under `mode`.

@@ -262,12 +262,8 @@ impl FoloOmniModel {
 
     fn check_vision_input(&self, x: &Tensor) -> Result<[usize; 2]> {
         let in_ch = self.config.perception_in_channels();
-        let (_, c, h, w) = x.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "FoloOmniModel::forward_vision: expected [B, {in_ch}, H, W], got {:?}",
-                x.dims()
-            ))
-        })?;
+        let (_, c, h, w) =
+            expect_dims!(x, dims4, "FoloOmniModel::forward_vision: expected [B, {in_ch}, H, W]")?;
         ensure_omni!(c == in_ch, "FoloOmniModel::forward_vision: expected {in_ch} channels, got {c}");
         let space = if self.config.latent_space && !self.config.pixel_perception { " (latent)" } else { "" };
         Self::check_vision_hw(h, w, &format!("FoloOmniModel::forward_vision{space}"))?;
@@ -488,12 +484,11 @@ impl FoloOmniModel {
     ) -> Result<(OmniPerceptionContext, Option<Tensor>)> {
         let (c_in, l) = (self.config.perception_in_channels(), self.config.context_len);
         let expected_cc = c_in * l;
-        let (_, cc, h, w) = context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "FoloOmniModel::extract_perception_context: expected [B, {expected_cc}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
+        let (_, cc, h, w) = expect_dims!(
+            context,
+            dims4,
+            "FoloOmniModel::extract_perception_context: expected [B, {expected_cc}, H, W]"
+        )?;
         ensure_omni!(
             cc == expected_cc,
             "FoloOmniModel::extract_perception_context: context has {cc} channels, expected {expected_cc}"

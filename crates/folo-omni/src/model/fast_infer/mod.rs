@@ -242,9 +242,7 @@ pub(crate) fn upload_rgb8_image_gpu(img: &Image, device: Device) -> Result<Optio
 /// Convert a device-resident `[H, W, 3]` `U8` RGB tensor into `[1, 3, H, W]` `[-1.0, 1.0]`
 /// in a single fused GPU dispatch (`2 / 255 * u8 - 1.0`, directly writing `dtype` when supported).
 pub(crate) fn rgb8_u8_to_neg_one_gpu(u8_img: &Tensor, device: Device, dtype: DType) -> Result<Tensor> {
-    let (h, w, c) = u8_img.dims3().map_err(|_| {
-        OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: expected [H, W, 3], got {:?}", u8_img.dims()))
-    })?;
+    let (h, w, c) = expect_dims!(u8_img, dims3, "rgb8_u8_to_neg_one_gpu: expected [H, W, 3]")?;
     ensure_omni!(c == 3, "rgb8_u8_to_neg_one_gpu: expected 3 channels, got {c}");
     let ctx = folo_gpu::context_for(device).ok_or_else(|| {
         OmniError::Invalid(format!("rgb8_u8_to_neg_one_gpu: missing GpuContext for {device:?}"))

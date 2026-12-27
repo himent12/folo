@@ -36,9 +36,7 @@ pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> V
 
 /// Validate a `[B, 3, H, W]` `[-1.0, 1.0]` tensor, transfer to CPU `F32` once, and decode into RGB [`Image`]s.
 pub(crate) fn tensor_neg_one_batch_to_images(frames: &Tensor, caller: &str) -> Result<Vec<Image>> {
-    let (b, c, h, w) = frames.dims4().map_err(|_| {
-        OmniError::Invalid(format!("{caller}: expected [B, 3, H, W], got {:?}", frames.dims()))
-    })?;
+    let (b, c, h, w) = expect_dims!(frames, dims4, "{caller}: expected [B, 3, H, W]")?;
     ensure_omni!(b > 0 && c == 3 && h > 0 && w > 0, "{caller}: invalid shape [{b}, {c}, {h}, {w}]");
     let vals = frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
     Ok(neg_one_f32_slice_to_images(&vals, h, w))
@@ -522,12 +520,7 @@ pub(crate) fn validate_omni_model_codec<M: OmniModel + ?Sized>(
 
 /// Derive pixel resolution `[height_px, width_px]` corresponding to a [`FuturePyramid`].
 pub(crate) fn future_pyramid_pixel_hw(future: &FuturePyramid, omni: &FoloOmniModel) -> Result<[usize; 2]> {
-    let (_, _, h3, w3) = future.f3.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "FuturePyramid: expected 4-D NCHW tensor for f3, got {:?}",
-            future.f3.dims()
-        ))
-    })?;
+    let (_, _, h3, w3) = expect_dims!(future.f3, dims4, "FuturePyramid: expected 4-D NCHW tensor for f3")?;
     let stride3 = omni.config().p3_to_p5_strides()[0] as usize;
     let px_h = h3.checked_mul(stride3).ok_or_else(|| {
         OmniError::Invalid(format!("FuturePyramid: pixel height {h3} * {stride3} overflows usize"))

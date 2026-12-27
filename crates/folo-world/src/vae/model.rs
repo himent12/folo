@@ -232,12 +232,7 @@ impl WorldVae {
     ///
     /// `logvar` is clamped to `[-20.0, 10.0]` for numerical stability.
     pub fn encode_dist(&self, rgb_01: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (_b, c, h, w) = rgb_01.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "WorldVae::encode_dist: expected [B, 3, H, W], got {:?}",
-                rgb_01.dims()
-            ))
-        })?;
+        let (_b, c, h, w) = expect_dims!(rgb_01, dims4, "WorldVae::encode_dist: expected [B, 3, H, W]")?;
         invalid_if!(c != 3, "WorldVae::encode_dist: expected 3 channels, got {c}");
         check_vae_spatial_divisible(h, w, self.config.downsample, "WorldVae::encode_dist")?;
 
@@ -276,13 +271,12 @@ impl WorldVae {
     /// Decode an unscaled latent tensor `[B, latent_channels, H_z, W_z]` directly to RGB `[B, 3, H, W]`
     /// in `[0, 1]` via smooth differentiable `(tanh(x) + 1) * 0.5`.
     pub fn decode_unscaled(&self, z: &Tensor) -> Result<Tensor> {
-        let (_b, c, _hz, _wz) = z.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "WorldVae::decode: expected [B, {}, H_z, W_z], got {:?}",
-                self.config.latent_channels,
-                z.dims()
-            ))
-        })?;
+        let (_b, c, _hz, _wz) = expect_dims!(
+            z,
+            dims4,
+            "WorldVae::decode: expected [B, {}, H_z, W_z]",
+            self.config.latent_channels
+        )?;
         invalid_if!(
             c != self.config.latent_channels,
             "WorldVae::decode: expected {} latent channels, got {c}",

@@ -435,9 +435,7 @@ fn apply_affine_rgb_01(
 }
 
 fn validate_rgb_batch(x: &Tensor, op: &str) -> Result<(usize, usize, usize)> {
-    let (b, c, h, w) = x
-        .dims4()
-        .map_err(|_| WorldError::Invalid(format!("{op}: expected [B, 3, H, W], got {:?}", x.dims())))?;
+    let (b, c, h, w) = expect_dims!(x, dims4, "{op}: expected [B, 3, H, W]")?;
     invalid_if!(
         b == 0 || c != 3 || h == 0 || w == 0,
         "{op}: expected [B>=1, 3, H>=1, W>=1], got [{b}, {c}, {h}, {w}]"

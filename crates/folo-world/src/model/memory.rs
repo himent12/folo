@@ -83,9 +83,7 @@ pub(super) fn check_memory_features(
     feat: &Tensor,
     expected: usize,
 ) -> Result<(usize, usize, usize)> {
-    let (b, c, h, w) = feat.dims4().map_err(|_| {
-        WorldError::Invalid(format!("{cell}: feat must be [B, {expected}, H_b, W_b], got {:?}", feat.dims()))
-    })?;
+    let (b, c, h, w) = expect_dims!(feat, dims4, "{cell}: feat must be [B, {expected}, H_b, W_b]")?;
     invalid_if!(c != expected, "{cell}: feat channels {c} != expected {expected}");
     Ok((b, h, w))
 }
@@ -233,13 +231,12 @@ impl SpatialMemoryCell {
         let owned_h0;
         let h_prev_ref = match h_prev {
             Some(hp) => {
-                let (bh, c_mem, hh, wh) = hp.dims4().map_err(|_| {
-                    WorldError::Invalid(format!(
-                        "SpatialMemoryCell: h_prev must be [{b}, {}, {h}, {w}], got {:?}",
-                        self.mem_channels,
-                        hp.dims()
-                    ))
-                })?;
+                let (bh, c_mem, hh, wh) = expect_dims!(
+                    hp,
+                    dims4,
+                    "SpatialMemoryCell: h_prev must be [{b}, {}, {h}, {w}]",
+                    self.mem_channels
+                )?;
                 invalid_if!(
                     (bh, c_mem, hh, wh) != (b, self.mem_channels, h, w),
                     "SpatialMemoryCell: h_prev shape [{bh}, {c_mem}, {hh}, {wh}] does not match expected [{b}, {}, {h}, {w}]",
@@ -260,13 +257,12 @@ impl SpatialMemoryCell {
             }
         };
         if let Some(wg) = write_gate {
-            let (bw, cw, hw, ww) = wg.dims4().map_err(|_| {
-                WorldError::Invalid(format!(
-                    "SpatialMemoryCell: write_gate must be [{b}, 1|{}, {h}, {w}], got {:?}",
-                    self.mem_channels,
-                    wg.dims()
-                ))
-            })?;
+            let (bw, cw, hw, ww) = expect_dims!(
+                wg,
+                dims4,
+                "SpatialMemoryCell: write_gate must be [{b}, 1|{}, {h}, {w}]",
+                self.mem_channels
+            )?;
             invalid_if!(
                 (bw, hw, ww) != (b, h, w) || (cw != 1 && cw != self.mem_channels),
                 "SpatialMemoryCell: write_gate shape [{bw}, {cw}, {hw}, {ww}] does not match expected [{b}, 1|{}, {h}, {w}]",

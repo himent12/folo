@@ -326,16 +326,10 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         "sample_next_frame: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
     );
     let expected_ctx_c = c_z * model.config().context_len;
-    let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
-        WorldError::Invalid(format!("sample_next_frame: z0 must be [B, {c_z}, H, W], got {:?}", z0.dims()))
-    })?;
+    let (b, cz, hz, wz) = expect_dims!(z0, dims4, "sample_next_frame: z0 must be [B, {c_z}, H, W]")?;
     invalid_if!(cz != c_z, "sample_next_frame: z0 must have {c_z} latent channels, got {cz}");
-    let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
-        WorldError::Invalid(format!(
-            "sample_next_frame: context must be [B, {expected_ctx_c}, H, W], got {:?}",
-            context.dims()
-        ))
-    })?;
+    let (bc, cc, hc, wc) =
+        expect_dims!(context, dims4, "sample_next_frame: context must be [B, {expected_ctx_c}, H, W]")?;
     invalid_if!(
         (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz),
         "sample_next_frame: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
@@ -568,13 +562,8 @@ pub fn sample_next_frame_with_memory<W: WorldModel + ?Sized>(
 ) -> Result<SampleOutput> {
     cfg.validate_for_codec(model.codec())?;
     let c_z = model.codec().latent_channels();
-    let (b, _, h, w) = context.dims4().map_err(|_| {
-        WorldError::Invalid(format!(
-            "sample_next_frame: context must be [B, {}*L, H, W], got {:?}",
-            c_z,
-            context.dims()
-        ))
-    })?;
+    let (b, _, h, w) =
+        expect_dims!(context, dims4, "sample_next_frame: context must be [B, {}*L, H, W]", c_z)?;
     let z0 = if cfg.deterministic_init {
         Tensor::zeros_with([b, c_z, h, w], context.dtype(), context.device())?
     } else {

@@ -9,7 +9,7 @@ use folo_world::{SampleConfig, symexp_f32};
 use crate::engine::helpers::{check_wasm_gpu_readback, done_prob_from_logits, tile_batch};
 use crate::engine::sampler::sample_next_frame_omni_prepared_opts;
 use crate::engine::{OmniModel, cast_dtype};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 use crate::model::{FuturePyramid, OmniPerceptionContext, PreparedObjectPrior};
 
 use super::PredictiveUncertainty;
@@ -177,12 +177,11 @@ pub fn sample_next_frame_omni_ensemble<M: OmniModel + ?Sized>(
     let world_cfg = model.config();
     let c_z = codec.latent_channels();
     let expected_ctx_c = c_z * world_cfg.context_len;
-    let (b, cc, h, w) = context.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "sample_next_frame_omni_ensemble: context must be [B, {expected_ctx_c}, H, W], got {:?}",
-            context.dims()
-        ))
-    })?;
+    let (b, cc, h, w) = expect_dims!(
+        context,
+        dims4,
+        "sample_next_frame_omni_ensemble: context must be [B, {expected_ctx_c}, H, W]"
+    )?;
     ensure_omni!(
         b >= 1 && cc == expected_ctx_c,
         "sample_next_frame_omni_ensemble: expected [B>=1, {expected_ctx_c}, H, W], got [{b}, {cc}, {h}, {w}]"

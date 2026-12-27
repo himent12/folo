@@ -125,9 +125,7 @@ fn check_nonneg_finite(val: f32, name: &str, caller: &str) -> Result<()> {
 }
 
 fn dims4_pos(t: &Tensor, label: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
-    let (b, c, h, w) = t
-        .dims4()
-        .map_err(|_| OmniError::Invalid(format!("{caller}: expected 4-D {label}, got {:?}", t.dims())))?;
+    let (b, c, h, w) = expect_dims!(t, dims4, "{caller}: expected 4-D {label}")?;
     ensure_omni!(b > 0 && c > 0 && h > 0 && w > 0, "{caller}: non-positive dimensions {:?}", t.dims());
     Ok((b, c, h, w))
 }
@@ -254,9 +252,7 @@ pub fn build_pseudo_saliency_weight_map(
 pub fn build_motion_salience_map(x1: &Tensor, c_last: &Tensor) -> Result<Tensor> {
     const C: &str = "build_motion_salience_map";
     let (b, c, h, w) = dims4_pos(x1, "x1 [B, C, H, W]", C)?;
-    let c_dims = c_last.dims4().map_err(|_| {
-        OmniError::Invalid(format!("{C}: expected 4-D c_last [B, C, H, W], got {:?}", c_last.dims()))
-    })?;
+    let c_dims = expect_dims!(c_last, dims4, "{C}: expected 4-D c_last [B, C, H, W]")?;
     ensure_omni!(c_dims == (b, c, h, w), "{C}: x1 shape {:?} != c_last shape {:?}", x1.dims(), c_last.dims());
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {

@@ -298,12 +298,8 @@ pub(super) fn validate_context_shape(
     min_div: usize,
     caller: &str,
 ) -> Result<(usize, usize)> {
-    let (cb, c, h, w) = context.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "{caller}: expected [{expected_b}, {expected_c}, H, W], got {:?}",
-            context.dims()
-        ))
-    })?;
+    let (cb, c, h, w) =
+        expect_dims!(context, dims4, "{caller}: expected [{expected_b}, {expected_c}, H, W]")?;
     ensure_omni!(
         cb == expected_b
             && c == expected_c

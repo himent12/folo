@@ -33,12 +33,8 @@ pub fn apply_context_noise(
     let expected_cc = context_len
         .checked_mul(latent_channels)
         .ok_or_else(|| WorldError::Invalid("apply_context_noise: channel count overflow".into()))?;
-    let (b, cc, h, w) = context.dims4().map_err(|_| {
-        WorldError::Invalid(format!(
-            "apply_context_noise: context must be [B, {expected_cc}, H, W], got {:?}",
-            context.dims()
-        ))
-    })?;
+    let (b, cc, h, w) =
+        expect_dims!(context, dims4, "apply_context_noise: context must be [B, {expected_cc}, H, W]")?;
     invalid_if!(
         cc != expected_cc,
         "apply_context_noise: context channels {cc} != context_len ({context_len}) * latent_channels ({latent_channels})"

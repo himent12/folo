@@ -79,9 +79,7 @@ impl DiffBottleneckAttnBlock {
     }
 
     fn forward_attn_2d(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4().map_err(|_| {
-            OmniError::Invalid(format!("DiffBottleneckAttnBlock: expected NCHW, got {:?}", x.dims()))
-        })?;
+        let (b, c, h, w) = expect_dims!(x, dims4, "DiffBottleneckAttnBlock: expected NCHW")?;
         let out = {
             let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
             self.forward_tokens(&tokens, rope2d, h, w, None)?

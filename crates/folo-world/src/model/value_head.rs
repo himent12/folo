@@ -292,9 +292,7 @@ fn validate_target_batch(targets: &Tensor, expected_b: Option<usize>, op: &str) 
 
 fn validate_logits(logits: &Tensor, num_bins: usize, op: &str) -> Result<(usize, usize)> {
     invalid_if!(!logits.dtype().is_float(), "{op}: logits must be floating-point, got {}", logits.dtype());
-    let (b, k) = logits.dims2().map_err(|_| {
-        WorldError::Invalid(format!("{op}: expected logits shape [B, {num_bins}], got {:?}", logits.dims()))
-    })?;
+    let (b, k) = expect_dims!(logits, dims2, "{op}: expected logits shape [B, {num_bins}]")?;
     invalid_if!(b == 0, "{op}: batch size must be >= 1");
     invalid_if!(k != num_bins, "{op}: logits last dim ({k}) != configured num_bins ({num_bins})");
     Ok((b, k))
@@ -490,13 +488,12 @@ impl WorldValueHead {
     /// Run the forward pass on `x` (`[B, in_channels, H, W]`), returning raw two-hot logits
     /// `[B, num_bins]`.
     pub fn forward_logits(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "WorldValueHead::forward_logits: expected [B, {}, H, W], got {:?}",
-                self.config.in_channels,
-                x.dims()
-            ))
-        })?;
+        let (b, c, h, w) = expect_dims!(
+            x,
+            dims4,
+            "WorldValueHead::forward_logits: expected [B, {}, H, W]",
+            self.config.in_channels
+        )?;
         invalid_if!(
             b == 0 || h == 0 || w == 0,
             "WorldValueHead::forward_logits: input dims must be non-zero, got {:?}",

@@ -25,7 +25,7 @@ use folo_vision::model::HeadMode;
 use super::loss_helpers::{match_dtype, to_device_f32};
 use super::temporal::detach_perception_ctx;
 use crate::engine::helpers::object_prior_weights_sig;
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,18 +242,10 @@ pub(super) fn normalize_weight_map_f32(w: &Tensor) -> Result<Tensor> {
 /// Evaluated with zero-anchored smooth Charbonnier L1 (`sqrt(d^2 + 1e-4) - 1e-2`), guaranteeing
 /// exact `0.0` loss and `0.0` gradient at zero residual and strictly `C^infty` derivatives everywhere.
 pub fn laplacian_pyramid_flow_loss(x1_err: &Tensor, weight_map: &Tensor) -> Result<Tensor> {
-    let (b, _, h, w) = x1_err.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "laplacian_pyramid_flow_loss: expected 4-D x1_err [B, C, H, W], got {:?}",
-            x1_err.dims()
-        ))
-    })?;
-    let (wb, _, wh, ww) = weight_map.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "laplacian_pyramid_flow_loss: expected 4-D weight_map [B, 1, H, W], got {:?}",
-            weight_map.dims()
-        ))
-    })?;
+    let (b, _, h, w) =
+        expect_dims!(x1_err, dims4, "laplacian_pyramid_flow_loss: expected 4-D x1_err [B, C, H, W]")?;
+    let (wb, _, wh, ww) =
+        expect_dims!(weight_map, dims4, "laplacian_pyramid_flow_loss: expected 4-D weight_map [B, 1, H, W]")?;
     ensure_omni!(
         wb == b && wh == h && ww == w,
         "laplacian_pyramid_flow_loss: x1_err {:?} spatial/batch mismatch with weight_map {:?}",

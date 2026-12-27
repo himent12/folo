@@ -40,9 +40,7 @@ pub struct PixelIdentityCodec;
 pub static PIXEL_IDENTITY_CODEC: PixelIdentityCodec = PixelIdentityCodec;
 
 fn check_rgb_4d(t: &Tensor, op: &str) -> Result<()> {
-    let (_, c, _, _) = t.dims4().map_err(|_| {
-        WorldError::Invalid(format!("PixelIdentityCodec::{op}: expected [B, 3, H, W], got {:?}", t.dims()))
-    })?;
+    let (_, c, _, _) = expect_dims!(t, dims4, "PixelIdentityCodec::{op}: expected [B, 3, H, W]")?;
     invalid_if!(c != 3, "PixelIdentityCodec::{op}: expected 3 channels, got {c}");
     Ok(())
 }

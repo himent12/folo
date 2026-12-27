@@ -8,7 +8,7 @@ use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::world::FrameBox;
 
 use super::loss_helpers::{detach_f32, to_device_f32};
-use crate::error::{OmniError, Result, check_prob_f32, ensure_omni};
+use crate::error::{Result, check_prob_f32, ensure_omni};
 
 /// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`).
 pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(Tensor, bool)> {
@@ -73,9 +73,7 @@ fn validate_corrupt_common(
     small_entity_knockout_prob: f32,
     caller: &str,
 ) -> Result<(usize, usize, usize)> {
-    let (b, _, h, w) = x1.dims4().map_err(|_| {
-        OmniError::Invalid(format!("corrupt_target_frames: expected 4-D [B, C, H, W], got {:?}", x1.dims()))
-    })?;
+    let (b, _, h, w) = expect_dims!(x1, dims4, "corrupt_target_frames: expected 4-D [B, C, H, W]")?;
     check_prob_f32(caller, "small_entity_knockout_prob", small_entity_knockout_prob)?;
     if let Some(bs) = boxes {
         ensure_omni!(
@@ -432,12 +430,8 @@ pub fn corrupt_span_with_fixed_rects(
     pixel_space: bool,
     pixel_fill: f32,
 ) -> Result<(Tensor, bool)> {
-    let (b, c_total, h, w) = frames.dims4().map_err(|_| {
-        OmniError::Invalid(format!(
-            "corrupt_span_with_fixed_rects: expected 4-D [B, C, H, W], got {:?}",
-            frames.dims()
-        ))
-    })?;
+    let (b, c_total, h, w) =
+        expect_dims!(frames, dims4, "corrupt_span_with_fixed_rects: expected 4-D [B, C, H, W]")?;
     ensure_omni!(
         c_z > 0 && c_total.is_multiple_of(c_z),
         "corrupt_span_with_fixed_rects: channel dim ({c_total}) must be a positive multiple of c_z ({c_z})"
