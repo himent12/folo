@@ -546,9 +546,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn decline_unsupported_reduction_boundaries_and_busy_storage() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        pool.install(|| {
-            let _guard = no_grad();
+        with_threads_no_grad(1, || {
             let low = Tensor::zeros([1, 384, 8, 8]);
             let bias = Tensor::zeros([32]);
             let skip = |hi| Tensor::zeros([1, hi, 16, 16]);
