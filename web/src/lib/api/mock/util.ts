@@ -200,21 +200,37 @@ export const encodeJpeg = (canvas: Canvas2D, quality: number): Promise<Blob> =>
   'convertToBlob' in canvas ? canvas.convertToBlob({ type: 'image/jpeg', quality })
     : new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/jpeg', quality));
 
+type CachedUrl = { url: Promise<string>; viewers?: (AbortSignal | undefined)[] };
+
 export class UrlCache {
-  #map = new Map<string, Promise<string>>();
+  #map = new Map<string, CachedUrl>();
   constructor(private readonly max = 0) {}
-  get(key: string, make: () => Promise<Blob>): Promise<string> {
+  /** Share in-flight renders. A queued render is needed while any caller still wants the image. */
+  get(
+    key: string,
+    make: (wanted: () => boolean, drop: () => void) => Promise<Blob>,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
     const hit = this.#map.get(key);
-    if (hit) { if (this.max > 0) { this.#map.delete(key); this.#map.set(key, hit); } return hit; }
-    const p = make().then((b) => URL.createObjectURL(b));
-    this.#map.set(key, p);
-    p.catch(() => { if (this.#map.get(key) === p) this.#map.delete(key); });
-    if (this.max > 0 && this.#map.size > this.max) {
-      const [oldKey, old] = this.#map.entries().next().value as [string, Promise<string>];
-      this.#map.delete(oldKey);
-      void old.then((u) => setTimeout(() => URL.revokeObjectURL(u), 30_000), () => {});
+    if (hit) {
+      hit.viewers?.push(signal);
+      if (this.max > 0) { this.#map.delete(key); this.#map.set(key, hit); }
+      return hit.url;
     }
-    return p;
+    const viewers: CachedUrl['viewers'] = signal ? [signal] : undefined;
+    const entry: CachedUrl = { url: undefined!, viewers };
+    const drop = () => { if (this.#map.get(key) === entry) this.#map.delete(key); };
+    const url = make(() => !viewers || viewers.some((s) => !s?.aborted), drop).then((b) => URL.createObjectURL(b));
+    entry.url = url;
+    this.#map.set(key, entry);
+    url.then(() => { entry.viewers = undefined; }, drop);
+    if (this.max > 0 && this.#map.size > this.max) {
+      const [oldKey, old] = this.#map.entries().next().value as [string, CachedUrl];
+      this.#map.delete(oldKey);
+      void old.url.then((u) => setTimeout(() => URL.revokeObjectURL(u), 30_000), () => {});
+    }
+    return url;
   }
 }
 

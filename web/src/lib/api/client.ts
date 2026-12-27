@@ -315,7 +315,8 @@ export class HttpApi {
   createSyntheticDataset = (body: CreateSyntheticDataset) => this.#post<Dataset>('/datasets/synthetic', body);
   datasetImages = (id: string, q: DatasetImagesQuery, signal?: AbortSignal) => this.#envelope<DatasetImages>(`${this.#p('/datasets', id, '/images')}${qs({ split: q.split, offset: q.offset, limit: q.limit, class: q.class })}`, 'images', true, signal);
   datasetIssues = (id: string, q: DatasetIssuesQuery, signal?: AbortSignal) => this.#get<DatasetIssues>(`${this.#p('/datasets', id, '/issues')}${qs({ kind: q.kind, severity: q.severity, offset: q.offset, limit: q.limit })}`, signal);
-  imageUrl = async (datasetId: string, imageId: string, thumb?: number) => `${this.base}/api${this.#p('/datasets', datasetId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
+  // The mock may have to render a thumbnail. The HTTP transport only constructs a URL.
+  imageUrl = async (datasetId: string, imageId: string, thumb?: number, _signal?: AbortSignal) => `${this.base}/api${this.#p('/datasets', datasetId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
   deleteDataset = (id: string, opts: { files?: boolean } = {}) => this.#del(this.#p('/datasets', id, opts.files ? '?files=true' : ''));
 
   // ---------- Models ----------

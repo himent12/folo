@@ -48,11 +48,16 @@ export default function DatasetImage(props: DatasetImageProps) {
     since = untrack(() => hub.back);
     src.set(null); setPhase('loading');
     const { jobId, imageId, thumb, rev } = props;
-    (jobId ? hub.api.labelImageUrl(jobId, imageId, thumb) : hub.api.imageUrl(props.datasetId ?? '', imageId, thumb)).then(
+    const api = hub.api;
+    const pending = api.mock && !jobId && thumb ? new AbortController() : null;
+    const url = jobId ? api.labelImageUrl(jobId, imageId, thumb)
+      : pending ? api.imageUrl(props.datasetId ?? '', imageId, thumb, pending.signal)
+        : api.imageUrl(props.datasetId ?? '', imageId, thumb);
+    url.then(
       (u: string) => live && src.set(rev && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}rev=${rev}` : u),
       () => live && failed(),
     );
-    return () => { live = false; };
+    return () => { live = false; pending?.abort(); };
   });
 
   effect(() => {

@@ -25,6 +25,7 @@ import { COLAB_OFFERS, GCP_OFFERS, instanceAt, parseRemoteUrl, PROVIDERS, REMOTE
 import { image, imageIndex, indices, issues, specs, splitOffset, stats, synthEvaluation, toDataset, toModelEval, total, type MockDatasetSpec } from './datasets';
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
+import { ThumbnailPool } from './thumbnails';
 import { hash, smoothNoise } from './rng';
 import { badBody, badConfig, byCreatedDesc, checkInt, clamp, conflict, DAY, HOUR, iso, mean, MIN, mustFind, netErr, normPath, notImpl, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
 import { archInfo, bestOf, epochAt, GPU_NAME, profiles, progressAt, toRun, trainEnd, type RunProfile } from './runs';
@@ -290,6 +291,7 @@ export class MockServer {
   readonly mock = true;
   protected readonly state: MockState;
   #images = new UrlCache(900);
+  #thumbnails = new ThumbnailPool();
   #probing = false;
 
   constructor(readonly scenario: Scenario = 'normal', readonly latency = 140) {
@@ -441,8 +443,12 @@ export class MockServer {
     }, 120);
   }
 
-  imageUrl(datasetId: string, imageId: string, thumb?: number): Promise<string> {
-    return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async () => { const s = this.spec(datasetId), i = imageIndex(imageId); return renderImage(s, image(s, i), i, thumb); });
+  imageUrl(datasetId: string, imageId: string, thumb?: number, signal?: AbortSignal): Promise<string> {
+    return this.#images.get(`${datasetId}/${imageId}/${thumb ?? 0}`, async (wanted, drop) => {
+      const spec = this.spec(datasetId), index = imageIndex(imageId);
+      if (thumb) return this.#thumbnails.render({ spec, index, thumb }, wanted, drop);
+      return renderImage(spec, image(spec, index), index);
+    }, signal);
   }
 
   deleteDataset(id: string, opts: { files?: boolean } = {}): Promise<void> {

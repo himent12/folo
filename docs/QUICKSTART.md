@@ -366,6 +366,8 @@ folo serve                      # http://127.0.0.1:7878
   For engine speed measurements, open **Engine benchmarks** below the Models list.
 - **Mock mode.** `folo serve --mock` serves deterministic demo data. If Studio cannot reach the server, choose
   **Use demo data** on Overview to explore the app locally. Return with **Settings → Connection → Leave demo data**.
+  When you scroll through a demo dataset, Studio generates thumbnails locally in the background where the
+  browser supports it. Full-size images use the same renderer.
 - **Ports.** If port 7878 is taken, `folo serve` says so and exits; `--port 0` picks a free one. Its first line
   (`FOLO 0.1.0 … serving the real store on http://127.0.0.1:<port>`), or with `--json` the `listening` record's
   `url`, shows the address.
