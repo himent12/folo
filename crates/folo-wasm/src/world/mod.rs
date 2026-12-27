@@ -11,17 +11,15 @@ mod tests;
 
 use std::cell::RefCell;
 
-use folo_data::world::{ActionSpace, Environment};
-use folo_gpu::GpuContext;
-use folo_world::{OdeSolver, RolloutState};
+use folo_world::RolloutState;
 
 use self::engine::WorldEngine;
 use self::planner::CachedPlanner;
-pub(crate) use self::step::{neg_one_planar_to_rgba, rgb_image_to_rgba};
-use crate::detector::{Backend, err, rgba_to_image};
+pub(crate) use self::step::neg_one_planar_to_rgba;
+use crate::detector::{err, rgba_to_image};
 use crate::runtime::{
-    HasInFlightGen, SnapshotTable, available_threads, create_validated_shadow_env, fit_frame,
-    gpu_adapter_name,
+    HasInFlightGen, RuntimeMeta, RuntimeState, available_threads, create_validated_shadow_env, fit_frame,
+    impl_runtime_accessors, rgb_image_to_rgba,
 };
 
 pub use options::{
@@ -35,47 +33,15 @@ pub use options::{
 /// Maximum number of live counterfactual snapshots retained by a [`WorldRuntime`].
 pub const MAX_WORLD_SNAPSHOTS: usize = 64;
 
-struct WorldSnapshot {
-    state: RolloutState,
-    shadow_env: Option<Box<dyn Environment>>,
-    shadow_env_id: Option<String>,
-}
-
 pub(crate) struct WorldInner {
     engine: WorldEngine,
     planner: Option<CachedPlanner>,
-    planner_reset_epoch: u64,
-    shadow_env: Option<Box<dyn Environment>>,
-    shadow_env_id: Option<String>,
-    snapshots: SnapshotTable<WorldSnapshot>,
-    generation: u64,
-    in_flight_gen: Option<u64>,
+    rt: RuntimeState<RolloutState>,
 }
 
 impl HasInFlightGen for WorldInner {
     fn in_flight_gen_mut(&mut self) -> &mut Option<u64> {
-        &mut self.in_flight_gen
-    }
-}
-
-impl WorldInner {
-    fn finish_state_transition(&mut self, shadow: Option<(Box<dyn Environment>, String)>) {
-        self.planner_reset_epoch = self.planner_reset_epoch.wrapping_add(1);
-        if let Some(p) = self.planner.as_mut() {
-            p.reset_warm_start();
-        }
-        match shadow {
-            Some((env, id)) => {
-                self.shadow_env = Some(env);
-                self.shadow_env_id = Some(id);
-            }
-            None => {
-                self.shadow_env = None;
-                self.shadow_env_id = None;
-            }
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.in_flight_gen = None;
+        &mut self.rt.in_flight_gen
     }
 }
 
@@ -83,72 +49,21 @@ impl WorldInner {
 /// VAE latent-space (`RolloutEngine<LatentFlowWorldModel>`) models.
 pub struct WorldRuntime {
     inner: RefCell<WorldInner>,
-    backend: Backend,
-    precision: WorldPrecision,
-    gpu: Option<GpuContext>,
-    fallback: Option<String>,
-    precision_fallback: Option<String>,
-    action_space: ActionSpace,
-    has_named_action_space: bool,
-    params: usize,
-    default_seed: u64,
+    meta: RuntimeMeta,
 }
 
+impl_runtime_accessors!(WorldRuntime, CachedPlanner::reset_warm_start);
+
 impl WorldRuntime {
-    #[allow(clippy::too_many_arguments)]
-    fn from_parts(
-        engine: WorldEngine,
-        backend: Backend,
-        precision: WorldPrecision,
-        gpu: Option<GpuContext>,
-        fallback: Option<String>,
-        precision_fallback: Option<String>,
-        action_space: ActionSpace,
-        has_named_action_space: bool,
-        params: usize,
-        default_seed: u64,
-    ) -> Self {
+    fn from_parts(engine: WorldEngine, meta: RuntimeMeta) -> Self {
         Self {
             inner: RefCell::new(WorldInner {
                 engine,
                 planner: None,
-                planner_reset_epoch: 0,
-                shadow_env: None,
-                shadow_env_id: None,
-                snapshots: SnapshotTable::new(MAX_WORLD_SNAPSHOTS),
-                generation: 0,
-                in_flight_gen: None,
+                rt: RuntimeState::new(MAX_WORLD_SNAPSHOTS),
             }),
-            backend,
-            precision,
-            gpu,
-            fallback,
-            precision_fallback,
-            action_space,
-            has_named_action_space,
-            params,
-            default_seed,
+            meta,
         }
-    }
-
-    /// The backend in use (`Backend::Webgpu` or `Backend::Cpu`).
-    pub fn backend(&self) -> Backend {
-        self.backend
-    }
-
-    /// Initial seed configured at load time (used as default when JS omits `seed`).
-    pub fn default_seed(&self) -> u64 {
-        self.default_seed
-    }
-
-    /// Number of currently live counterfactual snapshot handles.
-    pub fn snapshot_count(&self) -> usize {
-        self.inner.borrow().snapshots.len()
-    }
-
-    /// Monotonic state generation incremented by every `reset_*` and `restore` call.
-    pub fn generation(&self) -> u64 {
-        self.inner.borrow().generation
     }
 
     /// Model architecture, action space, backend, precision, and runtime diagnostics.
@@ -165,33 +80,20 @@ impl WorldRuntime {
             memory_channels: cfg.memory_channels,
             default_solver: sc.solver,
             default_denoise_steps: sc.num_steps as u32,
-            action_space: self.action_space.clone(),
+            action_space: self.meta.action_space.clone(),
             predict_reward: cfg.predict_reward_done,
             predict_done: cfg.predict_reward_done,
-            params: self.params,
-            backend: self.backend,
-            precision: self.precision,
+            params: self.meta.params,
+            backend: self.meta.backend,
+            precision: self.meta.precision,
             device: inner.engine.device().to_string(),
-            adapter: gpu_adapter_name(self.gpu.as_ref()),
-            fallback: self.fallback.clone(),
-            precision_fallback: self.precision_fallback.clone(),
+            adapter: self.meta.adapter(),
+            fallback: self.meta.fallback.clone(),
+            precision_fallback: self.meta.precision_fallback.clone(),
             simd128: folo_core::cpu::gemm::uses_simd128(),
             threads: available_threads(),
-            shadow_env: inner.shadow_env_id.clone(),
+            shadow_env: inner.rt.shadow_env_id.clone(),
         }
-    }
-
-    /// Update the active default sampling configuration (only `Some` fields are modified).
-    pub fn set_sample_config(
-        &self,
-        solver: Option<OdeSolver>,
-        denoise_steps: Option<u32>,
-        cfg_scale: Option<f32>,
-    ) -> Result<(), String> {
-        let opts = WorldStepOptions { solver, denoise_steps, cfg_scale };
-        let mut inner = self.inner.borrow_mut();
-        let next = opts.apply_to(inner.engine.sample_config())?;
-        inner.engine.set_sample_config(next).map_err(err)
     }
 
     /// Reset the context window from one or more RGBA frames (oldest to newest, `width * height * 4` bytes
@@ -214,8 +116,9 @@ impl WorldRuntime {
             .map(|frame| Ok(fit_frame(rgba_to_image(frame, width, height)?, target_size)))
             .collect::<Result<Vec<_>, String>>()?;
         let mut inner = self.inner.borrow_mut();
-        inner.engine.reset_frames(&images, seed).map_err(err)?;
-        inner.finish_state_transition(None);
+        let inner_ref = &mut *inner;
+        inner_ref.engine.reset_frames(&images, seed).map_err(err)?;
+        inner_ref.rt.finish_transition_with(&mut inner_ref.planner, None, CachedPlanner::reset_warm_start);
         Ok(())
     }
 
@@ -233,14 +136,19 @@ impl WorldRuntime {
             env_id,
             target_size,
             &model_action,
-            self.has_named_action_space.then_some(&self.action_space),
+            self.meta.has_named_action_space.then_some(&self.meta.action_space),
             None,
             seed,
         )?;
         let rgba = rgb_image_to_rgba(&fitted);
         let mut inner = self.inner.borrow_mut();
-        inner.engine.reset_frames(std::slice::from_ref(&fitted), Some(seed)).map_err(err)?;
-        inner.finish_state_transition(Some((env, env_id.to_ascii_lowercase())));
+        let inner_ref = &mut *inner;
+        inner_ref.engine.reset_frames(std::slice::from_ref(&fitted), Some(seed)).map_err(err)?;
+        inner_ref.rt.finish_transition_with(
+            &mut inner_ref.planner,
+            Some((env, env_id.to_ascii_lowercase())),
+            CachedPlanner::reset_warm_start,
+        );
         Ok(rgba)
     }
 
@@ -248,34 +156,17 @@ impl WorldRuntime {
     /// [`Self::restore`] and [`Self::drop_snapshot`].
     pub fn fork(&self) -> u32 {
         let mut inner = self.inner.borrow_mut();
-        let snap = WorldSnapshot {
-            state: inner.engine.fork_state(),
-            shadow_env: inner.shadow_env.as_ref().map(|e| e.clone_box()),
-            shadow_env_id: inner.shadow_env_id.clone(),
-        };
-        inner.snapshots.insert(snap)
+        let state = inner.engine.fork_state();
+        inner.rt.fork(state)
     }
 
     /// Restore a previously forked snapshot handle without consuming it.
     pub fn restore(&self, handle: u32) -> Result<(), String> {
         let mut inner = self.inner.borrow_mut();
-        let (state, shadow) = {
-            let snap =
-                inner.snapshots.get(handle).ok_or_else(|| format!("unknown snapshot handle {handle}"))?;
-            let sh = snap
-                .shadow_env
-                .as_ref()
-                .zip(snap.shadow_env_id.as_ref())
-                .map(|(e, id)| (e.clone_box(), id.clone()));
-            (snap.state.clone(), sh)
-        };
-        inner.engine.restore_state(state).map_err(err)?;
-        inner.finish_state_transition(shadow);
+        let inner_ref = &mut *inner;
+        let (state, shadow) = inner_ref.rt.get_restore(handle, |_| Ok(()))?;
+        inner_ref.engine.restore_state(state).map_err(err)?;
+        inner_ref.rt.finish_transition_with(&mut inner_ref.planner, shadow, CachedPlanner::reset_warm_start);
         Ok(())
-    }
-
-    /// Release a previously forked snapshot handle (no-op if already dropped or unknown).
-    pub fn drop_snapshot(&self, handle: u32) {
-        self.inner.borrow_mut().snapshots.remove(handle);
     }
 }

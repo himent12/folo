@@ -1,12 +1,11 @@
 //! Configuration, metadata, and step-output types for [`super::WorldRuntime`].
 
-use std::fmt;
-
 use folo_data::world::{Action, ActionSpace};
 use folo_world::{BatchedNoiseMode, OdeSolver, PlanResult, PlannerConfig, PlannerKind, SampleConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::detector::{Backend, BackendChoice};
+use crate::runtime::{impl_display_as_str, solver_evals_per_step};
 
 /// Requested precision for [`super::WorldRuntime::load`] (`WorldLoadOptions.precision`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,11 +31,7 @@ impl WorldPrecisionChoice {
     }
 }
 
-impl fmt::Display for WorldPrecisionChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(WorldPrecisionChoice);
 
 /// Active numeric precision reported by [`WorldInfo::precision`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,11 +54,7 @@ impl WorldPrecision {
     }
 }
 
-impl fmt::Display for WorldPrecision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(WorldPrecision);
 
 /// Options of [`super::WorldRuntime::load`] (JS: `WorldLoadOptions`; camelCase, unknown fields ignored).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -269,11 +260,7 @@ impl WorldPlanStrategy {
     }
 }
 
-impl fmt::Display for WorldPlanStrategy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(WorldPlanStrategy);
 
 /// Parallel noise sharing mode for `FoloWorld.plan` (`"shared"` CRN or `"independent"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -388,13 +375,17 @@ impl WorldPlanOptions {
         let defaults = PlannerConfig::default();
 
         let horizon = self.horizon.unwrap_or(defaults.horizon);
-        check_opt_bound(Some(horizon), MAX_WORLD_PLAN_HORIZON, "horizon")?;
         let action_repeat = self.action_repeat.unwrap_or(defaults.action_repeat);
-        check_opt_bound(Some(action_repeat), MAX_WORLD_PLAN_ACTION_REPEAT, "actionRepeat")?;
-        check_opt_bound(self.branches, MAX_WORLD_PLAN_BRANCHES, "branches")?;
-        check_opt_bound(self.beam_width, MAX_WORLD_PLAN_BRANCHES, "beamWidth")?;
-        check_opt_bound(self.iterations, MAX_WORLD_PLAN_ITERATIONS, "iterations")?;
-        check_opt_bound(self.elites, MAX_WORLD_PLAN_BRANCHES, "elites")?;
+        for (val, max, name) in [
+            (Some(horizon), MAX_WORLD_PLAN_HORIZON, "horizon"),
+            (Some(action_repeat), MAX_WORLD_PLAN_ACTION_REPEAT, "actionRepeat"),
+            (self.branches, MAX_WORLD_PLAN_BRANCHES, "branches"),
+            (self.beam_width, MAX_WORLD_PLAN_BRANCHES, "beamWidth"),
+            (self.iterations, MAX_WORLD_PLAN_ITERATIONS, "iterations"),
+            (self.elites, MAX_WORLD_PLAN_BRANCHES, "elites"),
+        ] {
+            check_opt_bound(val, max, name)?;
+        }
 
         let init_std = self.init_std.unwrap_or(defaults.init_std);
         let min_std = self.min_std.unwrap_or_else(|| defaults.min_std.min(init_std));
@@ -409,12 +400,10 @@ impl WorldPlanOptions {
             defaults.num_samples
         };
         let num_elites = self.elites.unwrap_or_else(|| (num_samples / 4).clamp(1, 8).min(num_samples));
-        let iterations = self.iterations.unwrap_or(match kind {
-            PlannerKind::Cem => defaults.iterations,
-            PlannerKind::Mppi | PlannerKind::Exhaustive | PlannerKind::BeamSearch => 1,
-        });
-        let continuous_branch_factor = match (kind, self.branches) {
-            (PlannerKind::BeamSearch, Some(b)) if matches!(action_space, ActionSpace::Continuous { .. }) => b,
+        let iterations =
+            self.iterations.unwrap_or(if kind == PlannerKind::Cem { defaults.iterations } else { 1 });
+        let continuous_branch_factor = match (kind, self.branches, action_space) {
+            (PlannerKind::BeamSearch, Some(b), ActionSpace::Continuous { .. }) => b,
             _ => defaults.continuous_branch_factor,
         };
         let beam_width = self.beam_width.unwrap_or_else(|| match (kind, self.branches, action_space) {
@@ -487,10 +476,7 @@ impl WorldPlanOptions {
                 "plan: combined imagined transitions ({branch_work}) exceeds browser cap ({MAX_WORLD_PLAN_IMAGINED_STEPS}); reduce horizon, branches, iterations, or actionRepeat"
             ));
         }
-        let nfe_per_step = match sample_cfg.solver {
-            OdeSolver::Euler | OdeSolver::UniPc2 => 1,
-            OdeSolver::Midpoint | OdeSolver::Heun => 2,
-        };
+        let nfe_per_step = solver_evals_per_step(sample_cfg.solver);
         let total_nfe = branch_work.saturating_mul(sample_cfg.num_steps).saturating_mul(nfe_per_step);
         if total_nfe > MAX_WORLD_PLAN_NFE_WORK {
             return Err(format!(
@@ -564,7 +550,6 @@ impl WorldPlanResult {
         action_space: &ActionSpace,
         planning_ms: f64,
     ) -> Self {
-        let action = WorldActionValue::from(&res.best_action);
         let (action_index, action_name) = match (&res.best_action, action_space) {
             (Action::Discrete(idx), ActionSpace::Discrete { names }) => {
                 (Some(*idx), names.get(*idx as usize).cloned())
@@ -572,13 +557,12 @@ impl WorldPlanResult {
             (Action::Discrete(idx), _) => (Some(*idx), None),
             (Action::Continuous(_), _) => (None, None),
         };
-        let action_sequence = res.action_sequence.iter().map(WorldActionValue::from).collect();
         Self {
             strategy: WorldPlanStrategy::from_planner_kind(kind),
-            action,
+            action: WorldActionValue::from(&res.best_action),
             action_index,
             action_name,
-            action_sequence,
+            action_sequence: res.action_sequence.iter().map(WorldActionValue::from).collect(),
             expected_return: res.expected_return,
             survival_prob: res.survival_prob,
             branches_evaluated: res.branches_evaluated,

@@ -8,10 +8,10 @@ use wasm_bindgen::prelude::*;
 
 use crate::detector::DetectOptions;
 use crate::js_util::{
-    bytes_of, check_bounded_int, copy_exact_rgba, extract_rgba_source, js_err, js_opt_bool, js_opt_f32,
-    js_opt_u8, parse_load_options_with_vae, parse_optional_seed, parse_options, parse_options_with_policy,
-    parse_required_world_step_options, parse_u32_handle, parse_world_action, reject_omitted_js_field,
-    reject_omitted_omni_plan_field, set_js_props, to_js, validate_option_f64_ranges,
+    bytes_of, check_bounded_int, js_err, js_opt_bool, js_opt_f32, js_opt_u8, js_present, parse_bounded_usize,
+    parse_load_options_with_vae, parse_options, parse_options_with_policy, parse_required_world_step_options,
+    parse_seed_or, parse_u32_handle, parse_world_action, plan_and_step_to_js, prepare_rgba_input,
+    reject_omitted_js_field, reject_omitted_omni_plan_field, set_js_props, to_js, validate_option_f64_ranges,
     validate_world_load_option_ranges, validate_world_plan_option_ranges, validate_world_step_option_ranges,
 };
 use crate::omni::{
@@ -78,8 +78,7 @@ impl FoloOmni {
     /// Reset both rollout and temporal engines from a built-in environment. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(js_name = resetEnv, skip_typescript)]
     pub fn reset_env(&self, env_name: &str, seed: Option<JsValue>) -> Result<JsValue, JsValue> {
-        let seed =
-            parse_optional_seed(seed.as_ref(), "resetEnv")?.unwrap_or_else(|| self.inner.default_seed());
+        let seed = parse_seed_or(seed.as_ref(), "resetEnv", self.inner.default_seed())?;
         reset_output_to_js(self.inner.reset_env(env_name, seed).map_err(js_err)?)
     }
 
@@ -93,8 +92,7 @@ impl FoloOmni {
         seed: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         let (rgba, w, h) = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "resetRgba")?;
-        let seed =
-            parse_optional_seed(seed.as_ref(), "resetRgba")?.unwrap_or_else(|| self.inner.default_seed());
+        let seed = parse_seed_or(seed.as_ref(), "resetRgba", self.inner.default_seed())?;
         reset_output_to_js(self.inner.reset_rgba(&rgba, w, h, seed).map_err(js_err)?)
     }
 
@@ -127,11 +125,8 @@ impl FoloOmni {
         let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
         let prepared = (|| -> Result<_, JsValue> {
             let (rgba, w, h) = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detectNext")?;
-            let prev_act = prev_action
-                .as_ref()
-                .filter(|v| !v.is_undefined() && !v.is_null())
-                .map(|v| parse_world_action(v, "detectNext"))
-                .transpose()?;
+            let prev_act =
+                js_present(prev_action.as_ref()).map(|v| parse_world_action(v, "detectNext")).transpose()?;
             let opts: OmniTemporalOptions = parse_options_with_policy(
                 options_.as_ref(),
                 validate_omni_step_ranges,
@@ -152,7 +147,8 @@ impl FoloOmni {
     pub fn anticipate_passive(&self, horizon: JsValue, options_: Option<JsValue>) -> Promise {
         let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
         let prepared = (|| -> Result<_, JsValue> {
-            let h = parse_horizon(&horizon, "anticipatePassive")?;
+            let h =
+                parse_bounded_usize(&horizon, "anticipatePassive", "horizon", MAX_OMNI_ANTICIPATE_HORIZON)?;
             let opts: OmniAnticipateOptions = parse_options_with_policy(
                 options_.as_ref(),
                 validate_omni_step_ranges,
@@ -196,10 +192,7 @@ impl FoloOmni {
                 reject_omitted_omni_plan_field,
             )?;
             let out = inner.plan_and_step_at(opts, Some(entry_gen)).await.map_err(js_err)?;
-            set_js_props(
-                "planAndStep",
-                &[("plan", to_js(&out.plan)?), ("step", omni_step_output_to_js(out.step)?)],
-            )
+            plan_and_step_to_js(&out.plan, omni_step_output_to_js(out.step)?)
         })
     }
 
@@ -235,14 +228,13 @@ impl FoloOmni {
         deterministic: Option<JsValue>,
         seed: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let greedy = match deterministic.as_ref().filter(|v| !v.is_undefined() && !v.is_null()) {
+        let greedy = match js_present(deterministic.as_ref()) {
             Some(v) => {
                 v.as_bool().ok_or_else(|| js_err("selectPolicyAction: deterministic must be a boolean"))?
             }
             None => true,
         };
-        let seed = parse_optional_seed(seed.as_ref(), "selectPolicyAction")?
-            .unwrap_or_else(|| self.inner.default_seed());
+        let seed = parse_seed_or(seed.as_ref(), "selectPolicyAction", self.inner.default_seed())?;
         to_js(&WorldActionValue::from(&self.inner.select_policy_action(greedy, seed).map_err(js_err)?))
     }
 
@@ -252,28 +244,6 @@ impl FoloOmni {
         let opts = parse_required_world_step_options(&options, "setSampleConfig")?;
         self.inner.set_sample_config(opts.solver, opts.denoise_steps, opts.cfg_scale).map_err(js_err)
     }
-}
-
-fn prepare_rgba_input(
-    image: &JsValue,
-    width: Option<&JsValue>,
-    height: Option<&JsValue>,
-    op: &str,
-) -> Result<(Vec<u8>, u32, u32), JsValue> {
-    let (data, w, h, expected) = extract_rgba_source(image, width, height, op)?;
-    Ok((copy_exact_rgba(&data, expected, w, h, op)?, w, h))
-}
-
-fn parse_horizon(v: &JsValue, op: &str) -> Result<usize, JsValue> {
-    let Some(f) = v.as_f64() else {
-        return Err(js_err(format!("{op}: horizon must be an integer in 1..={MAX_OMNI_ANTICIPATE_HORIZON}")));
-    };
-    if !f.is_finite() || f < 1.0 || f > MAX_OMNI_ANTICIPATE_HORIZON as f64 || f.fract() != 0.0 {
-        return Err(js_err(format!(
-            "{op}: horizon must be an integer in 1..={MAX_OMNI_ANTICIPATE_HORIZON}, got {f}"
-        )));
-    }
-    Ok(f as usize)
 }
 
 fn validate_omni_load_ranges(map: &Map<String, Value>) -> Result<(), String> {

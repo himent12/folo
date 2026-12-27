@@ -18,7 +18,7 @@ use super::WorldRuntime;
 use super::engine::CpuWorldPlanner;
 use super::options::{WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldStepOptions};
 use crate::detector::{Instant, err, ms};
-use crate::runtime::{SharedModel, TxnGuard};
+use crate::runtime::{SharedModel, TxnGuard, finish_planner_txn, take_or_build_planner};
 
 pub(super) enum CachedPlanner {
     Cpu(CpuWorldPlanner),
@@ -30,6 +30,32 @@ impl CachedPlanner {
         match self {
             Self::Cpu(p) => p.reset_warm_start(),
             Self::Gpu(p) => p.reset_warm_start(),
+        }
+    }
+
+    fn matches_batch(&self, is_gpu: bool, want_batch: usize) -> bool {
+        match (is_gpu, self) {
+            (false, Self::Cpu(p)) => p.batch_size() == want_batch,
+            (true, Self::Gpu(p)) => p.batch_size() == want_batch,
+            _ => false,
+        }
+    }
+
+    fn reconfigure(
+        &mut self,
+        sample_cfg: folo_world::SampleConfig,
+        plan_cfg: folo_world::PlannerConfig,
+    ) -> Result<(), String> {
+        match self {
+            Self::Cpu(p) => {
+                let seed_changed = p.seed() != plan_cfg.seed;
+                p.set_sample_config(sample_cfg).and_then(|()| p.set_config(plan_cfg)).map_err(err)?;
+                if seed_changed {
+                    p.reset_warm_start();
+                }
+                Ok(())
+            }
+            Self::Gpu(p) => p.set_sample_config(sample_cfg).and_then(|()| p.set_config(plan_cfg)),
         }
     }
 
@@ -50,18 +76,6 @@ impl CachedPlanner {
 }
 
 impl WorldRuntime {
-    /// Clear any cached MPC warm-start distribution and reset the planner step counter.
-    ///
-    /// Increments `planner_reset_epoch` so an in-flight WebGPU `plan()` call also clears its
-    /// warm-start upon completion rather than overwriting the reset.
-    pub fn reset_planner(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.planner_reset_epoch = inner.planner_reset_epoch.wrapping_add(1);
-        if let Some(p) = inner.planner.as_mut() {
-            p.reset_warm_start();
-        }
-    }
-
     /// Run Model Predictive Control planning from the current rollout state without mutating the
     /// active rollout state or shadow environment.
     pub async fn plan(&self, opts: WorldPlanOptions) -> Result<WorldPlanResult, String> {
@@ -88,6 +102,21 @@ impl WorldRuntime {
         self.plan_internal(opts, expected_gen).await.map(|(res, _, _)| res)
     }
 
+    fn resolve_plan_batch(
+        &self,
+        opts: &WorldPlanOptions,
+        base_sample: &folo_world::SampleConfig,
+    ) -> Result<(folo_world::PlannerConfig, folo_world::SampleConfig, usize), String> {
+        let (plan_cfg, sample_cfg) =
+            opts.resolve(&self.meta.action_space, base_sample, self.meta.default_seed)?;
+        let want_batch = WorldPlanner::<SharedModel<FlowWorldModel>>::recommended_batch_size(
+            &plan_cfg,
+            &self.meta.action_space,
+        )
+        .map_err(err)?;
+        Ok((plan_cfg, sample_cfg, want_batch))
+    }
+
     async fn plan_internal(
         &self,
         opts: WorldPlanOptions,
@@ -96,103 +125,72 @@ impl WorldRuntime {
         let t0 = Instant::now();
         let (plan_gen, reset_epoch, state, plan_cfg, pre_snap, mut planner) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(eg) = expected_gen
-                && inner.generation != eg
-            {
-                return Err("plan cancelled by concurrent reset or restore".into());
-            }
-            if inner.in_flight_gen.is_some() {
-                return Err(
-                    "plan: another step or plan is already in flight; await it before calling plan() again"
-                        .into(),
-                );
-            }
-            let (plan_cfg, sample_cfg) =
-                opts.resolve(&self.action_space, inner.engine.sample_config(), self.default_seed)?;
-            let want_batch = WorldPlanner::<SharedModel<FlowWorldModel>>::recommended_batch_size(
-                &plan_cfg,
-                &self.action_space,
-            )
-            .map_err(err)?;
+            let plan_gen = inner.rt.check_entry(
+                expected_gen,
+                "plan",
+                "plan: another step or plan is already in flight; await it before calling plan() again",
+            )?;
+            let (plan_cfg, sample_cfg, want_batch) =
+                self.resolve_plan_batch(&opts, inner.engine.sample_config())?;
 
-            let existing = inner.planner.take();
-            let planner = match (self.gpu.is_some(), existing) {
-                (false, Some(CachedPlanner::Cpu(mut p))) if p.batch_size() == want_batch => {
-                    let seed_changed = p.seed() != plan_cfg.seed;
-                    if let Err(e) =
-                        p.set_sample_config(sample_cfg).and_then(|()| p.set_config(plan_cfg.clone()))
-                    {
-                        inner.planner = Some(CachedPlanner::Cpu(p));
-                        return Err(err(e));
+            let is_gpu = self.meta.gpu.is_some();
+            let inner_ref = &mut *inner;
+            let planner = take_or_build_planner(
+                &mut inner_ref.planner,
+                |p| p.matches_batch(is_gpu, want_batch),
+                |p| p.reconfigure(sample_cfg, plan_cfg.clone()),
+                || {
+                    if is_gpu {
+                        let b = inner_ref
+                            .engine
+                            .new_batched(sample_cfg, want_batch, plan_cfg.seed)
+                            .map_err(err)?;
+                        Ok(CachedPlanner::Gpu(Box::new(GpuAsyncPlanner::new(
+                            b,
+                            self.meta.action_space.clone(),
+                            plan_cfg.clone(),
+                        ))))
+                    } else {
+                        Ok(CachedPlanner::Cpu(
+                            inner_ref
+                                .engine
+                                .new_cpu_planner(sample_cfg, self.meta.action_space.clone(), plan_cfg.clone())
+                                .map_err(err)?,
+                        ))
                     }
-                    if seed_changed {
-                        p.reset_warm_start();
-                    }
-                    CachedPlanner::Cpu(p)
-                }
-                (false, _) => {
-                    let p = inner
-                        .engine
-                        .new_cpu_planner(sample_cfg, self.action_space.clone(), plan_cfg.clone())
-                        .map_err(err)?;
-                    CachedPlanner::Cpu(p)
-                }
-                (true, Some(CachedPlanner::Gpu(mut p))) if p.batch_size() == want_batch => {
-                    if let Err(e) =
-                        p.set_sample_config(sample_cfg).and_then(|()| p.set_config(plan_cfg.clone()))
-                    {
-                        inner.planner = Some(CachedPlanner::Gpu(p));
-                        return Err(e);
-                    }
-                    CachedPlanner::Gpu(p)
-                }
-                (true, _) => {
-                    let batched =
-                        inner.engine.new_batched(sample_cfg, want_batch, plan_cfg.seed).map_err(err)?;
-                    CachedPlanner::Gpu(Box::new(GpuAsyncPlanner::new(
-                        batched,
-                        self.action_space.clone(),
-                        plan_cfg.clone(),
-                    )))
-                }
-            };
+                },
+            )?;
 
             let pre_snap = planner.snapshot_warm_start();
             let state = inner.engine.fork_state();
-            let plan_gen = inner.generation;
-            let reset_epoch = inner.planner_reset_epoch;
-            inner.in_flight_gen = Some(plan_gen);
+            let reset_epoch = inner.rt.planner_reset_epoch;
+            inner.rt.in_flight_gen = Some(plan_gen);
             (plan_gen, reset_epoch, state, plan_cfg, pre_snap, planner)
         };
         let txn = TxnGuard::new(&self.inner, plan_gen);
 
         let plan_outcome = match &mut planner {
             CachedPlanner::Cpu(p) => p.plan_from_state(&state).map_err(err),
-            CachedPlanner::Gpu(p) => p.plan_from_state(&state, self.gpu.as_ref()).await,
+            CachedPlanner::Gpu(p) => p.plan_from_state(&state, self.meta.gpu.as_ref()).await,
         };
 
         let result = {
             let mut inner = self.inner.borrow_mut();
-            let stale = inner.generation != plan_gen;
-            let reset_during_plan = inner.planner_reset_epoch != reset_epoch;
-            if stale || reset_during_plan {
-                planner.reset_warm_start();
-            }
-            if !stale {
-                inner.planner = Some(planner);
-                inner.in_flight_gen = None;
-            } else if inner.planner.is_none() && inner.in_flight_gen.is_none() {
-                inner.planner = Some(planner);
-            }
-            if stale {
-                return Err("plan cancelled by concurrent reset or restore".into());
-            }
+            let inner_ref = &mut *inner;
+            finish_planner_txn(
+                &mut inner_ref.rt,
+                &mut inner_ref.planner,
+                planner,
+                plan_gen,
+                reset_epoch,
+                CachedPlanner::reset_warm_start,
+            )?;
             plan_outcome?
         };
         drop(txn);
 
         Ok((
-            WorldPlanResult::from_plan_result(plan_cfg.kind, result, &self.action_space, ms(t0)),
+            WorldPlanResult::from_plan_result(plan_cfg.kind, result, &self.meta.action_space, ms(t0)),
             pre_snap,
             reset_epoch,
         ))
@@ -208,13 +206,9 @@ impl WorldRuntime {
     ) -> Result<WorldPlanAndStepOutput, String> {
         let entry_gen = {
             let inner = self.inner.borrow();
-            if let Some(eg) = expected_gen
-                && inner.generation != eg
-            {
-                return Err("planAndStep cancelled by concurrent reset or restore".into());
-            }
+            let g = inner.rt.check_gen(expected_gen, "planAndStep")?;
             step_opts.apply_to(inner.engine.sample_config())?;
-            inner.generation
+            g
         };
         let (plan, pre_snap, reset_epoch) = self.plan_internal(plan_opts, Some(entry_gen)).await?;
         let action = plan.best_action();
@@ -222,8 +216,8 @@ impl WorldRuntime {
             Ok(step) => Ok(WorldPlanAndStepOutput { plan, step }),
             Err(e) => {
                 let mut inner = self.inner.borrow_mut();
-                if inner.generation == entry_gen
-                    && inner.planner_reset_epoch == reset_epoch
+                if inner.rt.generation == entry_gen
+                    && inner.rt.planner_reset_epoch == reset_epoch
                     && let Some(p) = inner.planner.as_mut()
                 {
                     p.restore_warm_start(pre_snap);
@@ -234,7 +228,7 @@ impl WorldRuntime {
     }
 
     /// Test helper: run the WebGPU async planner code path (`GpuAsyncPlanner`) directly on the
-    /// runtime's current state (using `self.gpu.as_ref()`, which is `None` on CPU), enabling
+    /// runtime's current state (using `self.meta.gpu.as_ref()`, which is `None` on CPU), enabling
     /// deterministic bit-for-bit parity checks against [`folo_world::WorldPlanner`] even on CI
     /// runners without a hardware GPU.
     #[cfg(test)]
@@ -245,18 +239,13 @@ impl WorldRuntime {
         let t0 = Instant::now();
         let (plan_cfg, state, mut gpu_planner) = {
             let inner = self.inner.borrow();
-            let (plan_cfg, sample_cfg) =
-                opts.resolve(&self.action_space, inner.engine.sample_config(), self.default_seed)?;
-            let want_batch = WorldPlanner::<SharedModel<FlowWorldModel>>::recommended_batch_size(
-                &plan_cfg,
-                &self.action_space,
-            )
-            .map_err(err)?;
+            let (plan_cfg, sample_cfg, want_batch) =
+                self.resolve_plan_batch(&opts, inner.engine.sample_config())?;
             let batched = inner.engine.new_batched(sample_cfg, want_batch, plan_cfg.seed).map_err(err)?;
-            let p = GpuAsyncPlanner::new(batched, self.action_space.clone(), plan_cfg.clone());
+            let p = GpuAsyncPlanner::new(batched, self.meta.action_space.clone(), plan_cfg.clone());
             (plan_cfg, inner.engine.fork_state(), p)
         };
-        let res = gpu_planner.plan_from_state(&state, self.gpu.as_ref()).await?;
-        Ok(WorldPlanResult::from_plan_result(plan_cfg.kind, res, &self.action_space, ms(t0)))
+        let res = gpu_planner.plan_from_state(&state, self.meta.gpu.as_ref()).await?;
+        Ok(WorldPlanResult::from_plan_result(plan_cfg.kind, res, &self.meta.action_space, ms(t0)))
     }
 }

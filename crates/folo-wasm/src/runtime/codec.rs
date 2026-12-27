@@ -1,0 +1,469 @@
+//! Frame fitting, RGBA packing, GPU/CPU backend loading, shadow environments, and reward/done decoding.
+
+use std::future::Future;
+
+use folo_api::ScoredBox;
+use folo_core::{DType, Tensor, no_grad};
+use folo_data::world::{Action, ActionSpace, EnvConfig, Environment, ResizeMode, create_env, resize_frame};
+use folo_data::{Image, Letterbox, LetterboxOptions, letterbox};
+use folo_gpu::GpuContext;
+use folo_vision::boxes::Xyxy;
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldModel, symexp_f32};
+
+use super::TensorDownloadBatch;
+use crate::detector::{BackendChoice, FrameFitMode, err};
+use crate::world::{WorldPrecision, WorldPrecisionChoice};
+
+/// Number of model velocity evaluations per ODE integration step for `solver`.
+#[inline]
+pub(crate) fn solver_evals_per_step(solver: OdeSolver) -> usize {
+    match solver {
+        OdeSolver::Euler | OdeSolver::UniPc2 => 1,
+        OdeSolver::Midpoint | OdeSolver::Heun => 2,
+    }
+}
+
+/// Pack an interleaved RGB [`Image`] into tight RGBA (`[R, G, B, 255]`) bytes.
+pub(crate) fn rgb_image_to_rgba(img: &Image) -> Vec<u8> {
+    let mut rgba = vec![255u8; img.width as usize * img.height as usize * 4];
+    for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(img.data.as_chunks::<3>().0) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    rgba
+}
+
+/// Ensure `(frame, reward, done)` tensors are `f32` prior to host readback.
+pub(crate) fn prepare_step_triplet(
+    frame: &Tensor,
+    reward: Option<&Tensor>,
+    done: Option<&Tensor>,
+) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), String> {
+    Ok((ensure_f32(frame)?, reward.map(ensure_f32).transpose()?, done.map(ensure_f32).transpose()?))
+}
+
+/// Validate `iou_raw` shape `[batch, 1, anchors]` and ensure `f32` dtype.
+pub(crate) fn ensure_iou_f32(iou: &Tensor, batch: usize, anchors: usize) -> Result<Tensor, String> {
+    if iou.dims() != [batch, 1, anchors] {
+        return Err(format!("iou_raw {:?} does not match [{batch}, 1, {anchors}]", iou.dims()));
+    }
+    ensure_f32(iou)
+}
+
+/// Download `(frame, reward, done)` tensors together in one async WebGPU round trip.
+pub(crate) async fn download_step_triplet_gpu(
+    ctx: &GpuContext,
+    frame: &Tensor,
+    reward: Option<&Tensor>,
+    done: Option<&Tensor>,
+) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), String> {
+    let mut batch = TensorDownloadBatch::with_capacity(3);
+    let fi = batch.push(frame);
+    let ri = batch.push_opt(reward);
+    let di = batch.push_opt(done);
+    let out = batch.download(ctx).await?;
+    Ok((out[fi].clone(), ri.map(|i| out[i].clone()), di.map(|i| out[i].clone())))
+}
+
+/// Construct a rollout engine plus resolved metadata (`action_space`, `params`, `seed`).
+pub(crate) fn build_runtime_engine<M, E, Err: std::fmt::Display>(
+    model: M,
+    params: usize,
+    defaults: (OdeSolver, usize),
+    overrides: (Option<OdeSolver>, Option<u32>, Option<u64>),
+    explicit_space: Option<&ActionSpace>,
+    model_act: &WorldActionConfig,
+    make: impl FnOnce(super::SharedModel<M>, SampleConfig, u64) -> Result<E, Err>,
+) -> Result<super::BuiltEngine<E>, String> {
+    let sample_cfg =
+        SampleConfig::new(overrides.0.unwrap_or(defaults.0), overrides.1.map_or(defaults.1, |s| s as usize));
+    sample_cfg.validate().map_err(err)?;
+    let seed = overrides.2.unwrap_or(0);
+    let action_space = match (explicit_space, model_act) {
+        (Some(space), _) => space.clone(),
+        (None, WorldActionConfig::Discrete { num_actions }) => {
+            ActionSpace::Discrete { names: (0..*num_actions).map(|i| format!("action_{i}")).collect() }
+        }
+        (None, WorldActionConfig::Continuous { dim }) => ActionSpace::Continuous {
+            dim: *dim,
+            names: (0..*dim).map(|i| format!("dim_{i}")).collect(),
+            low: vec![-1.0; *dim],
+            high: vec![1.0; *dim],
+        },
+    };
+    let engine = make(super::SharedModel::new(model), sample_cfg, seed).map_err(err)?;
+    Ok(super::BuiltEngine { engine, action_space, params, seed })
+}
+
+/// Shared WebGPU initialization, optional `f16` cast, engine construction, 1-step Euler async-readback
+/// probe, and [`super::RuntimeMeta`] assembly for [`crate::world::WorldRuntime`] and
+/// [`crate::omni::OmniRuntime`].
+pub(crate) async fn load_gpu_runtime<M, E, S, StepErr>(
+    mut model: M,
+    precision_choice: WorldPrecisionChoice,
+    has_named_action_space: bool,
+    build: impl FnOnce(M) -> Result<super::BuiltEngine<E>, String>,
+    fork: impl FnOnce(&E) -> S,
+    probe: impl FnOnce(
+        &mut E,
+        &Action,
+        &SampleConfig,
+    ) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), StepErr>,
+    restore: impl FnOnce(&mut E, S) -> Result<(), StepErr>,
+) -> Result<(E, super::RuntimeMeta), String>
+where
+    M: WorldModel + 'static,
+    StepErr: std::fmt::Display,
+{
+    let device = folo_gpu::init_async().await.map_err(err)?;
+    let ctx = GpuContext::shared().map_err(err)?;
+    let (precision, precision_fallback) = match precision_choice {
+        WorldPrecisionChoice::F16 if ctx.caps().shader_f16 => {
+            model.to_dtype(DType::F16).map_err(err)?;
+            (WorldPrecision::F16, None)
+        }
+        WorldPrecisionChoice::F16 => {
+            (WorldPrecision::F32, Some("WebGPU adapter lacks shader-f16; running in f32".into()))
+        }
+        WorldPrecisionChoice::Auto | WorldPrecisionChoice::F32 => (WorldPrecision::F32, None),
+    };
+    model.to_device(device).map_err(err)?;
+    model.eval();
+    let probe_action = match model.config().action {
+        WorldActionConfig::Discrete { .. } => Action::Discrete(0),
+        WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.0; dim]),
+    };
+    let mut built = build(model)?;
+    let saved = fork(&built.engine);
+    let (frame, reward, done) =
+        probe(&mut built.engine, &probe_action, &SampleConfig::new(OdeSolver::Euler, 1))
+            .map_err(|e| format!("test pass failed: {e}"))?;
+    let (f, r, d) = prepare_step_triplet(&frame, reward.as_ref(), done.as_ref())
+        .map_err(|e| format!("test pass failed: {e}"))?;
+    download_step_triplet_gpu(&ctx, &f, r.as_ref(), d.as_ref())
+        .await
+        .map_err(|e| format!("test pass failed: {e}"))?;
+    restore(&mut built.engine, saved).map_err(err)?;
+    let rm = super::RuntimeMeta::from_built(
+        Some((ctx, precision, precision_fallback)),
+        precision_choice,
+        None,
+        has_named_action_space,
+        &built,
+    );
+    Ok((built.engine, rm))
+}
+
+/// Load a single-file pixel-space model with owned `bytes`, cloning only if `backend == Auto` needs a CPU fallback.
+pub(crate) async fn load_owned_bytes_with_fallback<M, T, Parse, LoadGpu, Fut, BuildCpu>(
+    bytes: Vec<u8>,
+    backend: BackendChoice,
+    mut parse: Parse,
+    load_gpu: LoadGpu,
+    build_cpu: BuildCpu,
+) -> Result<T, String>
+where
+    Parse: FnMut(Vec<u8>) -> Result<M, String>,
+    LoadGpu: FnOnce(M) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+    BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
+{
+    let mut raw = Some(bytes);
+    load_with_backend_fallback(
+        backend,
+        |keep_source| {
+            let buf = if keep_source {
+                raw.as_ref().expect("bytes available for first load").clone()
+            } else {
+                raw.take().expect("bytes available for final load")
+            };
+            parse(buf)
+        },
+        load_gpu,
+        build_cpu,
+    )
+    .await
+}
+
+pub(crate) fn available_threads() -> usize {
+    if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
+}
+
+pub(crate) fn gpu_adapter_name(gpu: Option<&GpuContext>) -> Option<String> {
+    gpu.map(|g| g.summary().name.clone()).filter(|n| !n.is_empty())
+}
+
+pub(crate) fn ensure_f32(t: &Tensor) -> Result<Tensor, String> {
+    if t.dtype() == DType::F32 {
+        Ok(t.clone())
+    } else {
+        let _ng = no_grad();
+        t.to_dtype(DType::F32).map_err(err)
+    }
+}
+
+pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+    if [img.width, img.height] == target_size {
+        img
+    } else {
+        resize_frame(&img, target_size, ResizeMode::Stretch)
+    }
+}
+
+/// Geometry of how an input RGBA frame was fitted into a model's `[width, height]`, enabling exact
+/// box coordinate unmapping back to the caller's original `(width, height)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FrameFit {
+    Stretch { from: [u32; 2], to: [u32; 2] },
+    Letterbox(Letterbox),
+}
+
+impl FrameFit {
+    /// Original caller `[width, height]` corresponding to the unmapped box coordinates.
+    pub(crate) fn output_size(&self) -> [u32; 2] {
+        match *self {
+            Self::Stretch { to, .. } => to,
+            Self::Letterbox(lb) => lb.orig,
+        }
+    }
+
+    /// Unmap model-space boxes back to caller image coordinates, clamping to `[0..width, 0..height]`
+    /// and dropping any box with non-finite coordinates or score.
+    pub(crate) fn unmap_boxes(&self, boxes: &mut Vec<ScoredBox>) {
+        boxes.retain(is_finite_scored_box);
+        match *self {
+            Self::Stretch { from, to } if from != to && from[0] != 0 && from[1] != 0 => {
+                let (sx, sy) = (to[0] as f32 / from[0] as f32, to[1] as f32 / from[1] as f32);
+                let (max_x, max_y) = (to[0] as f32, to[1] as f32);
+                for b in boxes.iter_mut() {
+                    let c = Xyxy::new(
+                        (b.x1 * sx).clamp(0.0, max_x),
+                        (b.y1 * sy).clamp(0.0, max_y),
+                        (b.x2 * sx).clamp(0.0, max_x),
+                        (b.y2 * sy).clamp(0.0, max_y),
+                    );
+                    (b.x1, b.y1, b.x2, b.y2) = (c.x1, c.y1, c.x2, c.y2);
+                }
+            }
+            Self::Letterbox(lb) => {
+                for b in boxes.iter_mut() {
+                    let [x1, y1, x2, y2] = lb.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
+                    let c = Xyxy::new(x1, y1, x2, y2);
+                    (b.x1, b.y1, b.x2, b.y2) = (c.x1, c.y1, c.x2, c.y2);
+                }
+            }
+            Self::Stretch { .. } => return,
+        }
+        boxes.retain(is_finite_scored_box);
+    }
+}
+
+/// Fit an RGB [`Image`] into `target_size` using [`FrameFitMode::Stretch`] or aspect-preserving
+/// [`FrameFitMode::Letterbox`], returning the fitted image and the inverse [`FrameFit`] mapping.
+pub(crate) fn fit_frame_with_mode(
+    img: Image,
+    target_size: [u32; 2],
+    mode: FrameFitMode,
+) -> (Image, FrameFit) {
+    let orig = [img.width, img.height];
+    match mode {
+        FrameFitMode::Stretch => {
+            let fitted = fit_frame(img, target_size);
+            (fitted, FrameFit::Stretch { from: target_size, to: orig })
+        }
+        FrameFitMode::Letterbox => {
+            if orig == target_size {
+                (img, FrameFit::Letterbox(Letterbox::identity(orig[0], orig[1])))
+            } else {
+                let (fitted, lb) =
+                    letterbox(&img, target_size[0], target_size[1], &LetterboxOptions::default());
+                (fitted, FrameFit::Letterbox(lb))
+            }
+        }
+    }
+}
+
+/// Returns `true` iff every floating-point field of `b` is finite (`!NaN` and `!Infinity`).
+#[inline]
+pub(crate) fn is_finite_scored_box(b: &ScoredBox) -> bool {
+    b.score.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
+}
+
+pub(crate) fn cpu_precision_fallback(precision: WorldPrecisionChoice) -> Option<String> {
+    (precision == WorldPrecisionChoice::F16)
+        .then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string())
+}
+
+/// Try loading onto WebGPU when `backend != Cpu`, falling back to CPU on `BackendChoice::Auto`.
+/// `parse` receives `keep_source`: `true` only when a second CPU fallback parse may still be needed.
+pub(crate) async fn load_with_backend_fallback<M, T, Parse, LoadGpu, Fut, BuildCpu>(
+    backend: BackendChoice,
+    mut parse: Parse,
+    load_gpu: LoadGpu,
+    build_cpu: BuildCpu,
+) -> Result<T, String>
+where
+    Parse: FnMut(bool) -> Result<M, String>,
+    LoadGpu: FnOnce(M) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+    BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
+{
+    let model = parse(backend == BackendChoice::Auto)?;
+    if backend == BackendChoice::Cpu {
+        return build_cpu(model, None);
+    }
+    match load_gpu(model).await {
+        Ok(rt) => Ok(rt),
+        Err(e) if backend == BackendChoice::Auto => build_cpu(parse(false)?, Some(e)),
+        Err(e) => Err(format!("WebGPU backend unavailable: {e}")),
+    }
+}
+
+pub(crate) fn validate_step_action(
+    action: &Action,
+    model_act: &WorldActionConfig,
+    shadow_env: Option<&dyn Environment>,
+) -> Result<(), String> {
+    match (model_act, action) {
+        (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
+            if (*idx as usize) >= *num_actions {
+                return Err(format!("step: discrete action {idx} is out of range 0..{num_actions}"));
+            }
+        }
+        (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
+            if vals.len() != *dim {
+                return Err(format!(
+                    "step: continuous action length {} does not match model dim {dim}",
+                    vals.len()
+                ));
+            }
+            if vals.iter().any(|x| !x.is_finite()) {
+                return Err("step: continuous action contains non-finite value".into());
+            }
+        }
+        _ => return Err(format!("step: action {action:?} does not match model action config {model_act:?}")),
+    }
+    if let Some(env) = shadow_env {
+        let space = env.action_space();
+        if !space.contains(action) {
+            return Err(format!(
+                "step: action {action:?} is outside active shadow environment `{}` action space {space:?}",
+                env.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn create_validated_shadow_env(
+    env_id: &str,
+    target_size: [u32; 2],
+    model_action: &WorldActionConfig,
+    named_space: Option<&ActionSpace>,
+    policy_space: Option<&ActionSpace>,
+    seed: u64,
+) -> Result<(Box<dyn Environment>, Image), String> {
+    let env_cfg = EnvConfig {
+        resolution: [target_size[0].max(32), target_size[1].max(32)],
+        continuous: Some(model_action.is_continuous()),
+        ..EnvConfig::default()
+    };
+    let mut env = create_env(env_id, env_cfg).map_err(err)?;
+    let env_space = env.action_space();
+    if let Some(space) = named_space {
+        if env_space != *space {
+            return Err(format!(
+                "reset_env: environment `{env_id}` action space {env_space:?} does not match model action space {space:?}"
+            ));
+        }
+    } else {
+        let env_act = WorldActionConfig::from_action_space(&env_space).map_err(err)?;
+        if env_act != *model_action {
+            return Err(format!(
+                "reset_env: environment `{env_id}` action config {env_act:?} does not match model {model_action:?}"
+            ));
+        }
+        if let Some(ps) = policy_space
+            && env_space != *ps
+        {
+            return Err(format!(
+                "reset_env: environment `{env_id}` action space {env_space:?} does not match loaded policy action space {ps:?}"
+            ));
+        }
+    }
+    let init = env.reset(seed);
+    Ok((env, fit_frame(init.frame, target_size)))
+}
+
+pub(crate) fn step_shadow_env(
+    env: &mut dyn Environment,
+    action: &Action,
+    target_size: [u32; 2],
+) -> (Vec<u8>, f32, bool) {
+    let out = env.step(action);
+    let fitted = fit_frame(out.frame, target_size);
+    (rgb_image_to_rgba(&fitted), out.reward, out.done.is_done())
+}
+
+fn read_first_f32(t: Option<&Tensor>) -> Result<Option<f32>, String> {
+    t.map(|t| Ok(t.to_vec::<f32>().map_err(err)?.first().copied().unwrap_or(0.0))).transpose()
+}
+
+pub(crate) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
+    Ok(read_first_f32(t)?.map(symexp_f32))
+}
+
+/// Strict Omni reward decoder inverting symlog and rejecting non-finite raw or inverted values.
+pub(crate) fn decode_omni_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
+    let Some(raw) = read_first_f32(t)? else { return Ok(None) };
+    if !raw.is_finite() {
+        return Err(format!("reward contains non-finite symlog value ({raw})"));
+    }
+    validate_finite_opt_f32(Some(symexp_f32(raw)), "reward")
+}
+
+/// Validate an optional scalar float emitted by Omni is finite (`!NaN` and `!Infinity`).
+pub(crate) fn validate_finite_opt_f32(v: Option<f32>, field: &str) -> Result<Option<f32>, String> {
+    if let Some(x) = v
+        && !x.is_finite()
+    {
+        return Err(format!("{field} contains non-finite value ({x})"));
+    }
+    Ok(v)
+}
+
+/// Validate an optional probability scalar emitted by Omni is finite and in `[0.0, 1.0]`.
+pub(crate) fn validate_finite_opt_prob(v: Option<f32>, field: &str) -> Result<Option<f32>, String> {
+    if let Some(x) = v
+        && (!x.is_finite() || !(0.0..=1.0).contains(&x))
+    {
+        return Err(format!("{field} must be finite and in [0, 1], got {x}"));
+    }
+    Ok(v)
+}
+
+fn decode_done_logits_host(t: Option<&Tensor>) -> Result<Option<(f32, f32)>, String> {
+    let Some(t) = t else { return Ok(None) };
+    let v = t.to_vec::<f32>().map_err(err)?;
+    if v.len() < 2 {
+        return Err(format!("done_logits expected 2 values, got {}", v.len()));
+    }
+    Ok(Some((v[0], v[1])))
+}
+
+/// World-model done flag matching native `RolloutStep::done()` (`done_logit > running`).
+pub(crate) fn decode_done_flag_host(t: Option<&Tensor>) -> Result<Option<bool>, String> {
+    Ok(decode_done_logits_host(t)?.map(|(running, done_logit)| done_logit > running))
+}
+
+/// Strict Omni done decoder returning `(done_prob, done_flag)` and rejecting non-finite logits.
+pub(crate) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Option<bool>), String> {
+    let Some((running, done_logit)) = decode_done_logits_host(t)? else { return Ok((None, None)) };
+    if !running.is_finite() || !done_logit.is_finite() {
+        return Err(format!("done_logits contains non-finite values ({running}, {done_logit})"));
+    }
+    let prob = folo_omni::OmniRolloutStep::done_prob_from_logits(running, done_logit).map_err(err)?;
+    validate_finite_opt_prob(Some(prob), "done_prob")?;
+    Ok((Some(prob), Some(done_logit > running)))
+}

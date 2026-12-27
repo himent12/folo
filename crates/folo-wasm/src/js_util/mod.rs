@@ -1,0 +1,745 @@
+//! Safe JS reflection, typed-array copies, action/box parsing, and JS object packing helpers.
+
+mod validate;
+
+use folo_data::world::Action;
+use js_sys::{Float32Array, Object, Reflect, Uint8Array};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use wasm_bindgen::prelude::*;
+
+use crate::tracker::{TrackInputBox, TrackerOptions};
+use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
+
+pub(crate) use validate::*;
+
+pub(crate) fn js_err(msg: impl std::fmt::Display) -> JsValue {
+    js_sys::Error::new(&msg.to_string()).into()
+}
+
+pub(crate) fn js_present(v: Option<&JsValue>) -> Option<&JsValue> {
+    v.filter(|val| !val.is_undefined() && !val.is_null())
+}
+
+fn call_static1(ctor_name: &str, method_name: &str, arg: &JsValue) -> Result<JsValue, JsValue> {
+    let ctor = Reflect::get(&js_sys::global(), &ctor_name.into())
+        .map_err(|_| js_err(format!("missing global `{ctor_name}`")))?;
+    let method = Reflect::get(&ctor, &method_name.into())
+        .map_err(|_| js_err(format!("missing `{ctor_name}.{method_name}`")))?;
+    let func = method
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| js_err(format!("`{ctor_name}.{method_name}` is not a function")))?;
+    Reflect::apply(&func, &ctor, &js_sys::Array::of1(arg)).map_err(|_| js_err("options are not readable"))
+}
+
+pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> {
+    Ok(call_static1("Array", "isArray", v)?.is_truthy())
+}
+
+fn for_each_own_prop(
+    cur: &JsValue,
+    mut f: impl FnMut(String, JsValue) -> Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    let keys = call_static1("Object", "keys", cur)?
+        .dyn_into::<js_sys::Array>()
+        .map_err(|_| js_err("options must be an object"))?;
+    for i in 0..keys.length() {
+        let key = keys.get(i);
+        let Some(name) = key.as_string() else { continue };
+        let prop = Reflect::get(cur, &key)
+            .map_err(|_| js_err(format!("invalid options: cannot read property `{name}`")))?;
+        f(name, prop)?;
+    }
+    Ok(())
+}
+
+fn maybe_to_json(v: &JsValue) -> Result<Option<JsValue>, JsValue> {
+    if !v.is_object() {
+        return Ok(None);
+    }
+    let to_json = Reflect::get(v, &"toJSON".into())
+        .map_err(|_| js_err("invalid options: cannot read property `toJSON`"))?;
+    let Ok(func) = to_json.dyn_into::<js_sys::Function>() else {
+        return Ok(None);
+    };
+    Reflect::apply(&func, v, &js_sys::Array::new())
+        .map(Some)
+        .map_err(|_| js_err("invalid options: `toJSON()` threw"))
+}
+
+fn parse_js_int(
+    v: &JsValue,
+    op: &str,
+    what: &str,
+    min: f64,
+    max: f64,
+    inclusive_max: bool,
+    desc: impl std::fmt::Display,
+) -> Result<f64, JsValue> {
+    let Some(f) = v.as_f64() else {
+        return Err(js_err(format!("{op}: {what} must be {desc}")));
+    };
+    if !is_int_in_range(f, min, max, inclusive_max) {
+        return Err(js_err(format!("{op}: {what} must be {desc}, got {f}")));
+    }
+    Ok(f)
+}
+
+pub(crate) fn read_js_array_len(
+    v: &JsValue,
+    prefix: &str,
+    what: &str,
+    min: f64,
+    max: f64,
+    range_err: &str,
+) -> Result<u32, JsValue> {
+    let len_val = Reflect::get(v, &"length".into())
+        .map_err(|_| js_err(format!("{prefix}: cannot read {what}.length")))?;
+    let Some(len_f) = len_val.as_f64() else {
+        return Err(js_err(format!("{prefix}: {what}.length is not a number")));
+    };
+    if !is_int_in_range(len_f, min, max, true) {
+        return Err(js_err(format!("{prefix}: {range_err}")));
+    }
+    Ok(len_f as u32)
+}
+
+fn try_js_primitive(v: &JsValue, path: &str) -> Result<Option<Value>, JsValue> {
+    if let Some(b) = v.as_bool() {
+        return Ok(Some(Value::Bool(b)));
+    }
+    if let Some(s) = v.as_string() {
+        return Ok(Some(Value::String(s)));
+    }
+    if let Some(f) = v.as_f64() {
+        return json_number_from_f64(f, path).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<Value>, JsValue> {
+    js_to_json_value_with(v, path, depth, reject_omitted_js_field)
+}
+
+pub(crate) fn js_to_json_value_with(
+    v: &JsValue,
+    path: &str,
+    depth: usize,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<Option<Value>, JsValue> {
+    if depth > 8 {
+        return Err(js_err("invalid options: object nesting too deep"));
+    }
+    let owned = maybe_to_json(v)?;
+    let cur = owned.as_ref().unwrap_or(v);
+
+    if cur.is_undefined() || cur.is_function() || cur.is_symbol() {
+        return Ok(None);
+    }
+    if cur.is_null() {
+        return Ok(Some(Value::Null));
+    }
+    if let Some(prim) = try_js_primitive(cur, path)? {
+        return Ok(Some(prim));
+    }
+    if cur.is_bigint() {
+        return Err(js_err(format!("invalid options: {path} cannot be a BigInt")));
+    }
+    if !cur.is_object() {
+        return Err(js_err("invalid options: unsupported JS value"));
+    }
+    if cur.is_instance_of::<js_sys::Number>()
+        || cur.is_instance_of::<js_sys::JsString>()
+        || cur.is_instance_of::<js_sys::Boolean>()
+    {
+        let unwrap_err = |_| js_err(format!("invalid options: cannot unwrap {path}"));
+        let value_of = Reflect::get(cur, &"valueOf".into())
+            .map_err(unwrap_err)?
+            .dyn_into::<js_sys::Function>()
+            .map_err(unwrap_err)?;
+        let prim = Reflect::apply(&value_of, cur, &js_sys::Array::new()).map_err(unwrap_err)?;
+        if let Some(val) = try_js_primitive(&prim, path)? {
+            return Ok(Some(val));
+        }
+    }
+    if is_js_array(cur)? {
+        let len = read_js_array_len(
+            cur,
+            "invalid options",
+            path,
+            0.0,
+            10_000.0,
+            &format!("invalid array length for {path}"),
+        )?;
+        let mut items = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item = Reflect::get_u32(cur, i)
+                .map_err(|_| js_err(format!("invalid options: cannot read {path}[{i}]")))?;
+            let val = js_to_json_value_with(&item, &format!("{path}[{i}]"), depth + 1, reject_omitted)?
+                .unwrap_or(Value::Null);
+            items.push(val);
+        }
+        return Ok(Some(Value::Array(items)));
+    }
+    let mut map = Map::new();
+    for_each_own_prop(cur, |name, prop| {
+        let child = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
+        if let Some(val) = js_to_json_value_with(&prop, &child, depth + 1, reject_omitted)? {
+            map.insert(name, val);
+        } else {
+            reject_omitted(path, &name, prop.is_undefined()).map_err(js_err)?;
+        }
+        Ok(())
+    })?;
+    Ok(Some(Value::Object(map)))
+}
+
+fn json_number_from_f64(f: f64, path: &str) -> Result<Value, JsValue> {
+    if !f.is_finite() {
+        return Err(js_err(format!("invalid options: {path} must be finite, got {f}")));
+    }
+    if f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 && (f as u64) as f64 == f {
+        return Ok(Value::Number(serde_json::Number::from(f as u64)));
+    }
+    serde_json::Number::from_f64(f)
+        .map(Value::Number)
+        .ok_or_else(|| js_err(format!("invalid options: {path} must be finite, got {f}")))
+}
+
+fn require_js_obj<'a>(v: &'a JsValue, msg: &str) -> Result<&'a JsValue, JsValue> {
+    if !v.is_object() || is_js_array(v)? {
+        return Err(js_err(msg));
+    }
+    Ok(v)
+}
+
+pub(crate) fn parse_options_with_policy<T: DeserializeOwned + Default>(
+    v: Option<&JsValue>,
+    validate: fn(&Map<String, Value>) -> Result<(), String>,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<T, JsValue> {
+    let Some(v) = js_present(v) else { return Ok(T::default()) };
+    require_js_obj(v, "options must be an object")?;
+    let Some(Value::Object(map)) = js_to_json_value_with(v, "", 0, reject_omitted)? else {
+        return Err(js_err("options must be an object"));
+    };
+    validate(&map).map_err(js_err)?;
+    serde_json::from_value(Value::Object(map)).map_err(|e| js_err(format!("invalid options: {e}")))
+}
+
+pub(crate) fn parse_options<T: DeserializeOwned + Default>(v: Option<&JsValue>) -> Result<T, JsValue> {
+    parse_options_with_policy(v, validate_option_f64_ranges, reject_omitted_js_field)
+}
+
+pub(crate) fn parse_track_options(v: Option<&JsValue>) -> Result<TrackerOptions, JsValue> {
+    parse_options_with_policy(v, validate_track_option_f64_ranges, reject_omitted_js_field)
+}
+
+/// Parse load options while extracting binary `vaeBytes` without element-by-element JSON traversal.
+pub(crate) fn parse_load_options_with_vae<T: DeserializeOwned + Default>(
+    v: Option<&JsValue>,
+    allow_vae_bytes: bool,
+    vae_op: &str,
+    validate_map: fn(&Map<String, Value>) -> Result<(), String>,
+) -> Result<(T, Option<Vec<u8>>), JsValue> {
+    let Some(v) = js_present(v) else { return Ok((T::default(), None)) };
+    require_js_obj(v, "options must be an object")?;
+    let owned = maybe_to_json(v)?;
+    let cur = match owned.as_ref() {
+        Some(o) => require_js_obj(o, "options must be an object")?,
+        None => v,
+    };
+    let mut map = Map::new();
+    let mut vae_bytes = None;
+    for_each_own_prop(cur, |name, prop| {
+        if name == "vaeBytes" {
+            if js_present(Some(&prop)).is_some() {
+                if !allow_vae_bytes {
+                    return Err(js_err(
+                        "loadWithVae: pass VAE bytes via the vaeBytes argument, not options.vaeBytes",
+                    ));
+                }
+                vae_bytes = Some(bytes_of(&prop, vae_op)?);
+            }
+            return Ok(());
+        }
+        if let Some(val) = js_to_json_value(&prop, &name, 1)? {
+            map.insert(name, val);
+        }
+        Ok(())
+    })?;
+    validate_map(&map).map_err(js_err)?;
+    let opts: T =
+        serde_json::from_value(Value::Object(map)).map_err(|e| js_err(format!("invalid options: {e}")))?;
+    Ok((opts, vae_bytes))
+}
+
+pub(crate) fn parse_world_load_options_with_vae(
+    v: Option<&JsValue>,
+    allow_vae_bytes: bool,
+) -> Result<(WorldLoadOptions, Option<Vec<u8>>), JsValue> {
+    let (opts, vae) = parse_load_options_with_vae::<WorldLoadOptions>(
+        v,
+        allow_vae_bytes,
+        "load(options.vaeBytes)",
+        validate_world_load_option_ranges,
+    )?;
+    opts.validate().map_err(js_err)?;
+    Ok((opts, vae))
+}
+
+pub(crate) fn parse_world_step_options(v: Option<&JsValue>) -> Result<WorldStepOptions, JsValue> {
+    let opts: WorldStepOptions =
+        parse_options_with_policy(v, validate_world_step_option_ranges, reject_omitted_js_field)?;
+    opts.validate().map_err(js_err)?;
+    Ok(opts)
+}
+
+pub(crate) fn parse_world_plan_options(v: Option<&JsValue>) -> Result<WorldPlanOptions, JsValue> {
+    parse_options_with_policy(v, validate_world_plan_option_ranges, reject_omitted_world_plan_field)
+}
+
+pub(crate) fn parse_required_world_step_options(v: &JsValue, op: &str) -> Result<WorldStepOptions, JsValue> {
+    if js_present(Some(v)).is_none() || !v.is_object() || is_js_array(v)? {
+        return Err(js_err(format!("{op}: options must be an object")));
+    }
+    parse_world_step_options(Some(v))
+}
+
+pub(crate) fn parse_optional_seed(v: Option<&JsValue>, op: &str) -> Result<Option<u64>, JsValue> {
+    js_present(v)
+        .map(|val| {
+            parse_js_int(val, op, "seed", 0.0, 18446744073709551616.0, false, "a non-negative integer")
+                .map(|f| f as u64)
+        })
+        .transpose()
+}
+
+pub(crate) fn parse_seed_or(v: Option<&JsValue>, op: &str, default: u64) -> Result<u64, JsValue> {
+    Ok(parse_optional_seed(v, op)?.unwrap_or(default))
+}
+
+pub(crate) fn parse_u32_handle(v: &JsValue, op: &str) -> Result<u32, JsValue> {
+    parse_js_int(v, op, "handle", 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
+}
+
+pub(crate) fn parse_bounded_usize(v: &JsValue, op: &str, name: &str, max: usize) -> Result<usize, JsValue> {
+    parse_js_int(v, op, name, 1.0, max as f64, true, format_args!("an integer in 1..={max}"))
+        .map(|f| f as usize)
+}
+
+pub(crate) fn parse_track_boxes(v: &JsValue) -> Result<Vec<TrackInputBox>, JsValue> {
+    if !v.is_object() || !is_js_array(v)? {
+        return Err(js_err("update: expected an array of detection boxes"));
+    }
+    let Some(Value::Array(items)) = js_to_json_value(v, "boxes", 0)? else {
+        return Err(js_err("update: expected an array of detection boxes"));
+    };
+    parse_track_boxes_json(items).map_err(js_err)
+}
+
+pub(crate) fn to_js(v: &impl Serialize) -> Result<JsValue, JsValue> {
+    let s = serde_json::to_string(v).map_err(js_err)?;
+    js_sys::JSON::parse(&s)
+}
+
+pub(crate) fn set_js_props(op: &str, props: &[(&str, JsValue)]) -> Result<JsValue, JsValue> {
+    let obj = Object::new();
+    for (key, val) in props {
+        Reflect::set(&obj, &(*key).into(), val)
+            .map_err(|_| js_err(format!("{op}: failed to set result field `{key}`")))?;
+    }
+    Ok(obj.into())
+}
+
+pub(crate) fn plan_and_step_to_js(plan: &impl Serialize, step_js: JsValue) -> Result<JsValue, JsValue> {
+    set_js_props("planAndStep", &[("plan", to_js(plan)?), ("step", step_js)])
+}
+
+pub(crate) fn js_opt_f32(v: Option<f32>) -> JsValue {
+    v.filter(|x| x.is_finite()).map_or(JsValue::NULL, |x| JsValue::from_f64(f64::from(x)))
+}
+
+pub(crate) fn js_opt_bool(v: Option<bool>) -> JsValue {
+    v.map_or(JsValue::NULL, JsValue::from_bool)
+}
+
+pub(crate) fn js_opt_u8(v: Option<&Vec<u8>>) -> JsValue {
+    v.map_or(JsValue::NULL, |b| Uint8Array::from(b.as_slice()).into())
+}
+
+fn num(v: &JsValue, key: &str) -> Option<f64> {
+    Reflect::get(v, &key.into()).ok()?.as_f64()
+}
+
+pub(crate) fn parse_dim(v: Option<&JsValue>, op: &str, name: &str) -> Result<Option<u32>, JsValue> {
+    js_present(v)
+        .map(|val| {
+            parse_js_int(val, op, name, 1.0, u32::MAX as f64, true, "a positive integer").map(|f| f as u32)
+        })
+        .transpose()
+}
+
+fn object_dim(v: &JsValue, op: &str, key: &str) -> Result<Option<u32>, JsValue> {
+    let prop = Reflect::get(v, &key.into())
+        .map_err(|_| js_err(format!("{op}: expected ImageData or RGBA bytes")))?;
+    parse_dim(Some(&prop), op, key)
+}
+
+pub(crate) fn checked_rgba_len(w: u32, h: u32, op: &str) -> Result<usize, JsValue> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| js_err(format!("{op}: image is too large ({w}x{h})")))
+}
+
+/// Extract `(rgba_data_js, width, height, expected_bytes)` from `ImageData`, `{ data, width, height }`,
+/// or a raw `Uint8Array` / `Uint8ClampedArray` with explicit dimensions.
+pub(crate) fn extract_rgba_source(
+    image: &JsValue,
+    width: Option<&JsValue>,
+    height: Option<&JsValue>,
+    op: &str,
+) -> Result<(JsValue, u32, u32, usize), JsValue> {
+    let w_arg = parse_dim(width, op, "width")?;
+    let h_arg = parse_dim(height, op, "height")?;
+    let (data, w, h) =
+        if image.is_instance_of::<Uint8Array>() || image.is_instance_of::<js_sys::Uint8ClampedArray>() {
+            (image.clone(), w_arg, h_arg)
+        } else {
+            let data = Reflect::get(image, &"data".into())
+                .map_err(|_| js_err(format!("{op}: expected ImageData or RGBA bytes")))?;
+            let w = if w_arg.is_some() { w_arg } else { object_dim(image, op, "width")? };
+            let h = if h_arg.is_some() { h_arg } else { object_dim(image, op, "height")? };
+            (data, w, h)
+        };
+    let (w, h) = w.zip(h).ok_or_else(|| js_err(format!("{op}: width and height are required")))?;
+    let expected = checked_rgba_len(w, h, op)?;
+    Ok((data, w, h, expected))
+}
+
+pub(crate) fn prepare_rgba_input(
+    image: &JsValue,
+    width: Option<&JsValue>,
+    height: Option<&JsValue>,
+    op: &str,
+) -> Result<(Vec<u8>, u32, u32), JsValue> {
+    let (data, w, h, expected) = extract_rgba_source(image, width, height, op)?;
+    Ok((copy_exact_rgba(&data, expected, w, h, op)?, w, h))
+}
+
+pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, usize), JsValue> {
+    let bad = || js_err(format!("{what}: expected a Uint8Array, Uint8ClampedArray or ArrayBuffer"));
+    let (buf, off, len) = if v.is_instance_of::<js_sys::ArrayBuffer>() {
+        (v.clone(), 0.0, num(v, "byteLength").ok_or_else(bad)?)
+    } else {
+        let buf = Reflect::get(v, &"buffer".into()).map_err(|_| bad())?;
+        if !buf.is_instance_of::<js_sys::ArrayBuffer>() {
+            return Err(bad());
+        }
+        (buf, num(v, "byteOffset").ok_or_else(bad)?, num(v, "byteLength").ok_or_else(bad)?)
+    };
+    if Reflect::get(&buf, &"detached".into()).is_ok_and(|d| d.is_truthy()) {
+        return Err(js_err(format!("{what}: the buffer is detached (it was transferred)")));
+    }
+    if !off.is_finite() || off < 0.0 || !len.is_finite() || len < 0.0 || len > isize::MAX as f64 {
+        return Err(bad());
+    }
+    let byte_len = len as usize;
+    if byte_len == 0 {
+        return Ok((None, 0));
+    }
+    let ctor = Reflect::get(&js_sys::global(), &"Uint8Array".into())?.unchecked_into::<js_sys::Function>();
+    let args = js_sys::Array::of3(&buf, &off.into(), &len.into());
+    let view = Reflect::construct(&ctor, &args)?.unchecked_into::<Uint8Array>();
+    Ok((Some(view), byte_len))
+}
+
+pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
+    let (view, _) = byte_view(v, what)?;
+    Ok(view.map_or_else(Vec::new, |v| v.to_vec()))
+}
+
+/// Allocate `expected` bytes before re-acquiring the view so any wasm memory growth detaching `v` yields
+/// a clean JS Error.
+fn copy_detached_safe_bytes(
+    v: &JsValue,
+    expected: usize,
+    op: &str,
+    empty_err: impl FnOnce() -> String,
+    detach_err: impl FnOnce(usize) -> String,
+) -> Result<Vec<u8>, JsValue> {
+    let mut out = vec![0u8; expected];
+    let (view, post_len) = byte_view(v, op)?;
+    let Some(view) = view else {
+        return Err(js_err(empty_err()));
+    };
+    if post_len != expected || view.length() as usize != expected {
+        return Err(js_err(detach_err(view.length() as usize)));
+    }
+    view.copy_to(&mut out);
+    Ok(out)
+}
+
+pub(crate) fn copy_exact_rgba(
+    v: &JsValue,
+    expected: usize,
+    w: u32,
+    h: u32,
+    op: &str,
+) -> Result<Vec<u8>, JsValue> {
+    let (_, byte_len) = byte_view(v, op)?;
+    if byte_len != expected {
+        return Err(js_err(format!(
+            "{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {byte_len}"
+        )));
+    }
+    copy_detached_safe_bytes(
+        v,
+        expected,
+        op,
+        || format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got 0"),
+        |got| format!("{op}: buffer detached or resized during copy (expected {expected} bytes, got {got})"),
+    )
+}
+
+pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValue> {
+    if let Some(f) = v.as_f64() {
+        if !is_int_in_range(f, 0.0, u32::MAX as f64, true) {
+            return Err(js_err(format!("{op}: discrete action must be a non-negative integer, got {f}")));
+        }
+        return Ok(Action::Discrete(f as u32));
+    }
+    if v.is_instance_of::<Float32Array>() {
+        let (_, byte_len) = byte_view(v, op)?;
+        if byte_len == 0 {
+            return Ok(Action::Continuous(Vec::new()));
+        }
+        if !byte_len.is_multiple_of(4) || byte_len / 4 > 10_000 {
+            return Err(js_err(format!(
+                "{op}: invalid Float32Array action byte length {byte_len} (max 10000 floats)"
+            )));
+        }
+        let detach = || format!("{op}: Float32Array buffer detached or resized during copy");
+        let raw = copy_detached_safe_bytes(v, byte_len, op, detach, |_| detach())?;
+        let vals = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                let x = f32::from_le_bytes(*chunk);
+                x.is_finite()
+                    .then_some(x)
+                    .ok_or_else(|| js_err(format!("{op}: continuous action[{i}] contains non-finite value")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Action::Continuous(vals));
+    }
+    if is_js_array(v)? {
+        let len = read_js_array_len(v, op, "action", 0.0, 10_000.0, "invalid continuous action length")?;
+        let mut vals = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item =
+                Reflect::get_u32(v, i).map_err(|_| js_err(format!("{op}: cannot read action[{i}]")))?;
+            let Some(f) = item.as_f64() else {
+                return Err(js_err(format!("{op}: action[{i}] must be a finite number")));
+            };
+            let f32_val = f as f32;
+            if !f.is_finite() || !f32_val.is_finite() {
+                return Err(js_err(format!("{op}: action[{i}] must be a finite f32, got {f}")));
+            }
+            vals.push(f32_val);
+        }
+        return Ok(Action::Continuous(vals));
+    }
+    Err(js_err(format!("{op}: action must be a non-negative integer, number[], or Float32Array")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracker::Tracker;
+
+    fn map(s: &str) -> Map<String, Value> {
+        serde_json::from_str::<Value>(s).unwrap().as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn plan_validates_branch_count_before_denoise_steps() {
+        let opts = map(r#"{"branches":0,"denoiseSteps":0}"#);
+        assert_eq!(
+            validate_world_plan_option_ranges(&opts).unwrap_err(),
+            format!(
+                "invalid options: branches must be an integer in 1..={}, got 0",
+                crate::world::MAX_WORLD_PLAN_BRANCHES
+            )
+        );
+    }
+
+    #[test]
+    fn option_validators_and_omitted_field_policies() {
+        type Validator = fn(&Map<String, Value>) -> Result<(), String>;
+        let check_pairs = |v: Validator, goods: &[&str], bads: &[&str]| {
+            for ok in goods {
+                assert!(v(&map(ok)).is_ok(), "{ok}");
+            }
+            for bad in bads {
+                assert!(v(&map(bad)).is_err(), "{bad}");
+            }
+        };
+        let check_kv_err = |v: Validator, groups: &[(&str, &str)]| {
+            for &(k, vals) in groups {
+                for val in vals.split_whitespace() {
+                    let s = format!(r#"{{"{k}":{val}}}"#);
+                    assert!(v(&map(&s)).is_err(), "{s}");
+                }
+            }
+        };
+
+        check_pairs(
+            validate_option_f64_ranges,
+            &[
+                r#"{"conf":1.0,"iou":0.0,"overlap":0.9999}"#,
+                r#"{"perClassConf":{"0":0.0,"2":0.65,"4294967295":1.0}}"#,
+                r#"{"perClassConf":{}}"#,
+                r#"{"perClassConf":null}"#,
+            ],
+            &[
+                r#"{"scales":[1e-50]}"#,
+                r#"{"perClassConf":[]}"#,
+                r#"{"perClassConf":0.5}"#,
+                r#"{"nmsKind":{"kind":"soft_gaussian","sigma":0}}"#,
+                r#"{"nmsKind":{"kind":"soft_gaussian","sigma":1e-300}}"#,
+                r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":1e300}}"#,
+            ],
+        );
+        check_kv_err(
+            validate_option_f64_ranges,
+            &[
+                ("conf", "1.00000001"),
+                ("iou", "-1e-12"),
+                ("mergeThreshold", "1.00000001"),
+                ("mergeIou", "1.00000001"),
+                ("overlap", "0.99999999"),
+                ("iouRankBlend", "1.00000001 -1e-12"),
+            ],
+        );
+        for bad_k in "-1 +0 00 01 1.5 abc 4294967296".split_whitespace() {
+            assert!(
+                validate_option_f64_ranges(&map(&format!(r#"{{"perClassConf":{{"{bad_k}":0.5}}}}"#)))
+                    .is_err()
+            );
+        }
+        for bad_v in r#"1.00000001 -1e-12 "0.5" null"#.split_whitespace() {
+            assert!(
+                validate_option_f64_ranges(&map(&format!(r#"{{"perClassConf":{{"0":{bad_v}}}}}"#))).is_err()
+            );
+        }
+        for (v, goods, bads, kvs) in [
+            (
+                validate_track_option_f64_ranges as Validator,
+                &[r#"{"highThresh":0.5,"lowThresh":0.1,"newTrackThresh":0.6,"matchIou":0.2}"#][..],
+                &[
+                    r#"{"highThresh":1.00000001}"#,
+                    r#"{"lowThresh":-1e-12}"#,
+                    r#"{"highThresh":0.5,"lowThresh":0.50000001}"#,
+                    r#"{"highThresh":0.5,"newTrackThresh":0.49999999}"#,
+                ][..],
+                &[][..],
+            ),
+            (
+                validate_world_load_option_ranges,
+                &[
+                    r#"{"backend":"auto","precision":"auto","solver":"euler","denoiseSteps":4,"seed":0}"#,
+                    r#"{"denoiseSteps":1,"seed":9007199254740991}"#,
+                    r#"{"denoiseSteps":null,"seed":null}"#,
+                ],
+                &[],
+                &[("denoiseSteps", "0 -1 1.5 4294967296"), ("seed", "-1 1.25")],
+            ),
+            (
+                validate_world_step_option_ranges,
+                &[
+                    r#"{"solver":"midpoint","denoiseSteps":2,"cfgScale":1.5}"#,
+                    r#"{"cfgScale":0.0}"#,
+                    r#"{"cfgScale":null}"#,
+                ],
+                &[],
+                &[("denoiseSteps", "0 2.5"), ("cfgScale", "-1e-12 1e39")],
+            ),
+            (
+                validate_world_plan_option_ranges,
+                &[
+                    r#"{"strategy":"beam","horizon":4,"branches":16,"beamWidth":4,"discount":0.99,"seed":42}"#,
+                    r#"{"strategy":"cem","iterations":2,"elites":4,"momentum":0.25,"initStd":0.5,"minStd":0.05}"#,
+                    r#"{"strategy":"mppi","temperature":0.5,"terminalPenalty":0.0,"actionRepeat":2,"discount":1.0}"#,
+                    r#"{"valueWeight":1.5,"policyPriorFraction":1.0,"policyPriorWeight":0.25}"#,
+                    r#"{"horizon":null,"valueWeight":null,"policyPriorFraction":null}"#,
+                ],
+                &[r#"{"initStd":0.1,"minStd":0.2}"#],
+                &[
+                    ("horizon", "0 1000000000"),
+                    ("branches", "0"),
+                    ("beamWidth", "1.5 100000"),
+                    ("iterations", "-1 10000"),
+                    ("elites", "0"),
+                    ("actionRepeat", "0 100"),
+                    ("seed", "-1"),
+                    ("discount", "0.0 1.00000001 1e-50"),
+                    ("momentum", "-1e-12 0.99999999"),
+                    ("temperature", "0.0 1e39"),
+                    ("minStd", "0.50000001"),
+                    ("terminalPenalty", "-0.001"),
+                    ("cfgScale", "-1e-12"),
+                    ("valueWeight", "-1e-50 1e39"),
+                    ("policyPriorFraction", "1.00000001 -1e-50"),
+                    ("policyPriorWeight", "-1e-50 1e39"),
+                ],
+            ),
+        ] {
+            check_pairs(v, goods, bads);
+            check_kv_err(v, kvs);
+        }
+        type RejectFn = fn(&str, &str, bool) -> Result<(), String>;
+        for (f, p, k, u, ok) in [
+            (reject_omitted_js_field as RejectFn, "", "perClassConf", true, true),
+            (reject_omitted_js_field, "", "perClassConf", false, false),
+            (reject_omitted_js_field, "perClassConf", "0", true, false),
+            (reject_omitted_js_field, "", "onTrack", false, true),
+            (reject_omitted_world_plan_field, "", "onPlan", false, true),
+            (reject_omitted_world_plan_field, "", "horizon", true, true),
+            (reject_omitted_world_plan_field, "", "horizon", false, false),
+            (reject_omitted_omni_plan_field, "", "onPlan", false, true),
+        ] {
+            assert_eq!(f(p, k, u).is_ok(), ok, "{p}.{k} ({u})");
+        }
+        for key in "horizon objectives conf valueWeight policyPriorFraction policyPriorWeight fastFuturePrior fastFutureRlFeatures".split_whitespace() {
+            assert!(reject_omitted_omni_plan_field("", key, true).is_ok(), "{key}");
+            assert!(reject_omitted_omni_plan_field("", key, false).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn parse_track_boxes_rejects_arrays_and_f32_overflow_without_advancing_tracker() {
+        let mut trk = Tracker::default();
+        let valid: Value = serde_json::from_str(
+            r#"[{"class":0,"name":"person","score":0.9,"x1":10,"y1":10,"x2":50,"y2":60}]"#,
+        )
+        .unwrap();
+        let out = trk.update(&parse_track_boxes_json(valid.as_array().unwrap().clone()).unwrap());
+        assert_eq!((out.len(), trk.frame_id(), trk.active_tracks()), (1, 1, 1));
+
+        for (bad_json, needle) in [
+            (r#"[[0,"person",0.9,10,10,50,60]]"#, "must be an object"),
+            (r#"[{"class":0,"score":1e39,"x1":10,"y1":10,"x2":50,"y2":60}]"#, "overflows f32"),
+            (r#"[{"class":0,"score":0.9,"x1":-1e39,"y1":10,"x2":50,"y2":60}]"#, "overflows f32"),
+        ] {
+            let v: Value = serde_json::from_str(bad_json).unwrap();
+            assert!(parse_track_boxes_json(v.as_array().unwrap().clone()).unwrap_err().contains(needle));
+        }
+        assert_eq!((trk.frame_id(), trk.active_tracks(), trk.lost_tracks()), (1, 1, 0));
+    }
+}

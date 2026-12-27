@@ -5,7 +5,6 @@ use std::fmt;
 
 use folo_api::{InferencePreset, InferenceProfileReport, InferenceTask};
 use folo_vision::eval::validate_per_class_conf;
-use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{NmsConfig, NmsKind};
 use folo_vision::preset::{
@@ -16,6 +15,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::err;
+use crate::runtime::impl_display_as_str;
 
 /// Numeric precision for browser inference (`FoloLoadOptions.precision` and `FoloDetectorInfo.precision`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,11 +43,7 @@ impl Precision {
     }
 }
 
-impl fmt::Display for Precision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(Precision);
 
 /// How an arbitrary-aspect RGBA input frame is fitted into a fixed-size model's `[width, height]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,11 +67,7 @@ impl FrameFitMode {
     }
 }
 
-impl fmt::Display for FrameFitMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(FrameFitMode);
 
 /// Deserialize [`FrameFitMode`], accepting `null` as [`FrameFitMode::Stretch`].
 pub(crate) fn deserialize_fit_mode<'de, D>(deserializer: D) -> Result<FrameFitMode, D::Error>
@@ -156,18 +148,14 @@ where
     D: Deserializer<'de>,
 {
     struct PerClassConfMap(BTreeMap<u32, f32>);
-
     impl<'de> Deserialize<'de> for PerClassConfMap {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct MapVisitor;
-
-            impl<'de> Visitor<'de> for MapVisitor {
+            struct V;
+            impl<'de> Visitor<'de> for V {
                 type Value = PerClassConfMap;
-
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     f.write_str("an object mapping non-negative integer class IDs to thresholds in [0, 1]")
                 }
-
                 fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                     let mut map = BTreeMap::new();
                     while let Some((k, v)) = access.next_entry::<String, f64>()? {
@@ -186,11 +174,9 @@ where
                     Ok(PerClassConfMap(map))
                 }
             }
-
-            deserializer.deserialize_map(MapVisitor)
+            deserializer.deserialize_map(V)
         }
     }
-
     Ok(Option::<PerClassConfMap>::deserialize(deserializer)?.map(|m| m.0))
 }
 
@@ -267,104 +253,132 @@ pub struct LoadOptions {
     pub precision: Option<Precision>,
 }
 
-/// Per-call options (the JS `detect` options object), with docs/API.md's `/api/predict` defaults.
-///
-/// When `preset` is omitted and no explicit post-processing override (`iou`, `fusion`, `fusion_iou`,
-/// `score`, `nms_kind`, `iou_alpha`, `iou_rank_blend`, `refine_edges`) is passed, [`super::Detector::detect`] defaults
-/// to [`InferencePreset::Balanced`]. Supplying an explicit post-processing override without `preset`
-/// preserves legacy plain post-processing for backward compatibility.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DetectOptions {
-    /// Score threshold in `0..=1` (fallback for classes absent from `per_class_conf`).
-    pub conf: f32,
-    /// NMS IoU threshold in `0..=1`.
-    pub iou: f32,
-    /// Detections kept, at least 1.
-    pub max_det: usize,
-    /// Optional per-class confidence thresholds (`class_id -> conf`, each finite in `0..=1`).
-    pub per_class_conf: Option<BTreeMap<u32, f32>>,
-    /// Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
-    /// (default `false`: strict `score > conf`).
-    pub conf_inclusive: bool,
-    /// How non-matching RGBA frames are fitted to the model's `[width, height]` in
-    /// [`crate::omni::OmniRuntime::detect_rgba`] (`"stretch"` default, or `"letterbox"` for
-    /// aspect-preserving webcam/video inputs). Ignored by [`super::Detector`], which always uses native
-    /// stride-32 letterboxing.
-    pub fit_mode: FrameFitMode,
-    /// Inference preset (`fast`, `balanced`, or `accurate`).
-    pub preset: Option<InferencePreset>,
-    /// Rectangular stride-32 letterboxing (`Some(false)` forces square; default `true`).
-    pub rect: Option<bool>,
-    /// Optional evaluation head branch override (`o2m` or `o2o`).
-    pub head: Option<HeadMode>,
-    /// Optional post-NMS box fusion override (`none`, `vote`, `dfl`, `sebf`, `w2`).
-    pub fusion: Option<BoxFusion>,
-    /// Optional box fusion cluster IoU threshold in `0..=1`.
-    pub fusion_iou: Option<f32>,
-    /// Optional post-NMS score rescoring rule override (`none`, `dfl-loop`, `dfl-rank`, ...).
-    pub score: Option<ScoreRule>,
-    /// Optional NMS suppression rule override (`standard`, `diou`, `soft_linear`, ...).
-    pub nms_kind: Option<NmsKind>,
-    /// Optional FOLO v2 localization-quality fusion exponent in `[0, 1)`.
-    pub iou_alpha: Option<f32>,
-    /// Optional post-rank IoU logit calibration blend weight in `0..=1` (requires `iou_alpha == 0.0`).
-    pub iou_rank_blend: Option<f32>,
-    /// Optional single-pass RGB edge refinement override.
-    pub refine_edges: Option<bool>,
-    /// True when `conf` was supplied explicitly (even if equal to `0.25`).
-    pub conf_explicit: bool,
-    /// True when `iou` was supplied explicitly (even if equal to `0.70`), preventing preset IoU defaults.
-    pub iou_explicit: bool,
-    /// True when `max_det` was supplied explicitly (even if equal to `300`).
-    pub max_det_explicit: bool,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct DetectOptionsRaw {
-    conf: Option<f32>,
-    iou: Option<f32>,
-    max_det: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_per_class_conf")]
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-    conf_inclusive: bool,
-    #[serde(default, deserialize_with = "deserialize_fit_mode")]
-    fit_mode: FrameFitMode,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    preset: Option<InferencePreset>,
-    rect: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_name")]
-    head: Option<HeadMode>,
-    fusion: Option<BoxFusion>,
-    fusion_iou: Option<f32>,
-    score: Option<ScoreRule>,
-    #[serde(default, deserialize_with = "deserialize_opt_nms_kind")]
-    nms_kind: Option<NmsKind>,
-    iou_alpha: Option<f32>,
-    iou_rank_blend: Option<f32>,
-    refine_edges: Option<bool>,
-}
-
 // Rust callers construct all three option types with flat struct literals. Keep the wire structs flat too:
 // serde then checks fields in input order, including duplicate keys, without buffering a flattened map.
-// Only the extra fields differ when moving the wire values into each public type.
-macro_rules! impl_detect_options {
-    ($options:ident, $raw:ident, $($extra:ident),+ $(,)?) => {
+// This macro generates the shared fields, flat raw serde struct, Default/Deserialize impls, and builders.
+macro_rules! define_detect_options {
+    (
+        $(#[$meta:meta])*
+        pub struct $options:ident($raw:ident) {
+            $(
+                $(#[$doc:meta])*
+                $(@raw($raw_attr:meta))*
+                pub $field:ident : $ty:ty = $default:expr,
+            )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $options {
+            /// Score threshold in `0..=1` (fallback for classes absent from `per_class_conf`).
+            pub conf: f32,
+            /// NMS IoU threshold in `0..=1`.
+            pub iou: f32,
+            /// Detections kept, at least 1.
+            pub max_det: usize,
+            /// Optional per-class confidence thresholds (`class_id -> conf`, each finite in `0..=1`).
+            pub per_class_conf: Option<::std::collections::BTreeMap<u32, f32>>,
+            /// Use inclusive (`score >= conf`) thresholding matching `folo val`'s calibrated F1 operating points
+            /// (default `false`: strict `score > conf`).
+            pub conf_inclusive: bool,
+            /// Inference preset (`fast`, `balanced`, or `accurate`).
+            pub preset: Option<::folo_api::InferencePreset>,
+            /// Rectangular stride-32 letterboxing (`Some(false)` forces square; default `true`).
+            pub rect: Option<bool>,
+            /// Optional evaluation head branch override (`o2m` or `o2o`).
+            pub head: Option<::folo_vision::model::HeadMode>,
+            /// Optional post-NMS box fusion override (`none`, `vote`, `dfl`, `sebf`, `w2`).
+            pub fusion: Option<::folo_vision::fusion::BoxFusion>,
+            /// Optional box fusion cluster IoU threshold in `0..=1`.
+            pub fusion_iou: Option<f32>,
+            /// Optional post-NMS score rescoring rule override (`none`, `dfl-loop`, `dfl-rank`, ...).
+            pub score: Option<::folo_vision::fusion::ScoreRule>,
+            /// Optional NMS suppression rule override (`standard`, `diou`, `soft_linear`, ...).
+            pub nms_kind: Option<::folo_vision::nms::NmsKind>,
+            /// Optional FOLO v2 localization-quality fusion exponent in `[0, 1)`.
+            pub iou_alpha: Option<f32>,
+            /// Optional post-rank IoU logit calibration blend weight in `0..=1` (requires `iou_alpha == 0.0`).
+            pub iou_rank_blend: Option<f32>,
+            /// Optional single-pass RGB edge refinement override.
+            pub refine_edges: Option<bool>,
+            /// True when `conf` was supplied explicitly (even if equal to `0.25`).
+            pub conf_explicit: bool,
+            /// True when `iou` was supplied explicitly (even if equal to `0.70`), preventing preset IoU defaults.
+            pub iou_explicit: bool,
+            /// True when `max_det` was supplied explicitly (even if equal to `300`).
+            pub max_det_explicit: bool,
+            $(
+                $(#[$doc])*
+                pub $field: $ty,
+            )+
+        }
+
+        #[derive(::serde::Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct $raw {
+            conf: Option<f32>,
+            iou: Option<f32>,
+            max_det: Option<usize>,
+            #[serde(default, deserialize_with = "crate::detector::options::deserialize_per_class_conf")]
+            per_class_conf: Option<::std::collections::BTreeMap<u32, f32>>,
+            conf_inclusive: bool,
+            #[serde(default, deserialize_with = "crate::detector::options::deserialize_name")]
+            preset: Option<::folo_api::InferencePreset>,
+            rect: Option<bool>,
+            #[serde(default, deserialize_with = "crate::detector::options::deserialize_name")]
+            head: Option<::folo_vision::model::HeadMode>,
+            fusion: Option<::folo_vision::fusion::BoxFusion>,
+            fusion_iou: Option<f32>,
+            score: Option<::folo_vision::fusion::ScoreRule>,
+            #[serde(default, deserialize_with = "crate::detector::options::deserialize_opt_nms_kind")]
+            nms_kind: Option<::folo_vision::nms::NmsKind>,
+            iou_alpha: Option<f32>,
+            iou_rank_blend: Option<f32>,
+            refine_edges: Option<bool>,
+            $(
+                $(#[$raw_attr])*
+                $field: $ty,
+            )+
+        }
+
+        impl Default for $raw {
+            fn default() -> Self {
+                Self {
+                    conf: None,
+                    iou: None,
+                    max_det: None,
+                    per_class_conf: None,
+                    conf_inclusive: false,
+                    preset: None,
+                    rect: None,
+                    head: None,
+                    fusion: None,
+                    fusion_iou: None,
+                    score: None,
+                    nms_kind: None,
+                    iou_alpha: None,
+                    iou_rank_blend: None,
+                    refine_edges: None,
+                    $($field: $default,)+
+                }
+            }
+        }
+
         impl Default for $options {
             fn default() -> Self {
                 Self::from_raw($raw::default())
             }
         }
 
-        impl<'de> Deserialize<'de> for $options {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        impl<'de> ::serde::Deserialize<'de> for $options {
+            fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 $raw::deserialize(deserializer).map(Self::from_raw)
             }
         }
 
         impl $options {
             fn from_raw(raw: $raw) -> Self {
-                use folo_vision::preset::{DEFAULT_MAX_DET, FAST_IOU, PREDICT_CONF};
+                use ::folo_vision::preset::{DEFAULT_MAX_DET, FAST_IOU, PREDICT_CONF};
                 Self {
                     conf: raw.conf.unwrap_or(PREDICT_CONF),
                     iou: raw.iou.unwrap_or(FAST_IOU),
@@ -384,12 +398,12 @@ macro_rules! impl_detect_options {
                     iou_alpha: raw.iou_alpha,
                     iou_rank_blend: raw.iou_rank_blend,
                     refine_edges: raw.refine_edges,
-                    $($extra: raw.$extra,)+
+                    $($field: raw.$field,)+
                 }
             }
 
             /// Select an inference preset (`fast`, `balanced`, or `accurate`).
-            pub fn with_preset(mut self, preset: InferencePreset) -> Self {
+            pub fn with_preset(mut self, preset: ::folo_api::InferencePreset) -> Self {
                 self.preset = Some(preset);
                 self
             }
@@ -417,42 +431,47 @@ macro_rules! impl_detect_options {
         }
     };
 }
-pub(super) use impl_detect_options;
+pub(super) use define_detect_options;
 
-impl_detect_options!(DetectOptions, DetectOptionsRaw, fit_mode);
+define_detect_options! {
+    /// Per-call options (the JS `detect` options object), with docs/API.md's `/api/predict` defaults.
+    ///
+    /// When `preset` is omitted and no explicit post-processing override (`iou`, `fusion`, `fusion_iou`,
+    /// `score`, `nms_kind`, `iou_alpha`, `iou_rank_blend`, `refine_edges`) is passed, [`super::Detector::detect`] defaults
+    /// to [`InferencePreset::Balanced`]. Supplying an explicit post-processing override without `preset`
+    /// preserves legacy plain post-processing for backward compatibility.
+    pub struct DetectOptions(DetectOptionsRaw) {
+        /// How non-matching RGBA frames are fitted to the model's `[width, height]` in
+        /// [`crate::omni::OmniRuntime::detect_rgba`] (`"stretch"` default, or `"letterbox"` for
+        /// aspect-preserving webcam/video inputs). Ignored by [`super::Detector`], which always uses native
+        /// stride-32 letterboxing.
+        @raw(serde(default, deserialize_with = "crate::detector::options::deserialize_fit_mode"))
+        pub fit_mode: FrameFitMode = FrameFitMode::Stretch,
+    }
+}
 
 // Multi-view calls use the same inference options after extracting their view-specific config.
 macro_rules! impl_into_call {
-    ($ty:ty) => {
+    ($($ty:ty),+) => {
+        $(
         impl $ty {
             pub(super) fn into_call(self) -> DetectOptions {
+                let Self {
+                    conf, iou, max_det, conf_explicit, iou_explicit, max_det_explicit, per_class_conf,
+                    conf_inclusive, preset, rect, head, fusion, fusion_iou, score, nms_kind, iou_alpha,
+                    iou_rank_blend, refine_edges, ..
+                } = self;
                 DetectOptions {
-                    conf: self.conf,
-                    iou: self.iou,
-                    max_det: self.max_det,
-                    conf_explicit: self.conf_explicit,
-                    iou_explicit: self.iou_explicit,
-                    max_det_explicit: self.max_det_explicit,
-                    per_class_conf: self.per_class_conf,
-                    conf_inclusive: self.conf_inclusive,
-                    preset: self.preset,
-                    rect: self.rect,
-                    head: self.head,
-                    fusion: self.fusion,
-                    fusion_iou: self.fusion_iou,
-                    score: self.score,
-                    nms_kind: self.nms_kind,
-                    iou_alpha: self.iou_alpha,
-                    iou_rank_blend: self.iou_rank_blend,
-                    refine_edges: self.refine_edges,
-                    fit_mode: Default::default(),
+                    conf, iou, max_det, conf_explicit, iou_explicit, max_det_explicit, per_class_conf,
+                    conf_inclusive, preset, rect, head, fusion, fusion_iou, score, nms_kind, iou_alpha,
+                    iou_rank_blend, refine_edges, fit_mode: Default::default(),
                 }
             }
         }
+        )+
     };
 }
-impl_into_call!(super::TileDetectOptions);
-impl_into_call!(super::TtaDetectOptions);
+impl_into_call!(super::TileDetectOptions, super::TtaDetectOptions);
 
 fn threshold(value: f32, explicit: bool, default: f32) -> Option<f32> {
     (explicit || !value.is_finite() || (value - default).abs() > 1e-6).then_some(value)
@@ -640,32 +659,24 @@ mod tests {
             coco_fit: false,
             is_int8: false,
         };
-        let std_opts: DetectOptions = serde_json::from_str(r#"{"nmsKind":"standard"}"#).unwrap();
-        let std_nms =
-            nms_from_resolved(&std_opts.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap(), None, false)
-                .unwrap();
-        assert_eq!(std_nms.max_candidates, 30_000);
-
-        let mat_lin: DetectOptions = serde_json::from_str(r#"{"nmsKind":"matrix_linear"}"#).unwrap();
-        let mat_lin_nms =
-            nms_from_resolved(&mat_lin.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap(), None, false)
-                .unwrap();
-        assert_eq!(mat_lin_nms.max_candidates, MAX_MATRIX_NMS_CANDIDATES);
-
-        let mat_gau: DetectOptions =
-            serde_json::from_str(r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":0.4}}"#).unwrap();
-        let mat_gau_res = mat_gau.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap();
-        assert_eq!(mat_gau_res.to_api().nms_sigma, Some(0.4));
-        let mat_gau_nms = nms_from_resolved(&mat_gau_res, None, false).unwrap();
-        assert_eq!(mat_gau_nms.max_candidates, MAX_MATRIX_NMS_CANDIDATES);
-
-        assert!(
-            serde_json::from_str::<DetectOptions>(r#"{"nmsKind":{"kind":"soft_gaussian","sigma":0.0}}"#)
-                .is_err()
+        let resolve = |j: &str| {
+            let o: DetectOptions = serde_json::from_str(j).unwrap();
+            let r = o.resolve(&cp, 640, MultiViewMode::SinglePass).unwrap();
+            let nms = nms_from_resolved(&r, None, false).unwrap();
+            (r, nms)
+        };
+        assert_eq!(resolve(r#"{"nmsKind":"standard"}"#).1.max_candidates, 30_000);
+        assert_eq!(resolve(r#"{"nmsKind":"matrix_linear"}"#).1.max_candidates, MAX_MATRIX_NMS_CANDIDATES);
+        let (mat_gau_res, mat_gau_nms) = resolve(r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":0.4}}"#);
+        assert_eq!(
+            (mat_gau_res.to_api().nms_sigma, mat_gau_nms.max_candidates),
+            (Some(0.4), MAX_MATRIX_NMS_CANDIDATES)
         );
-        assert!(
-            serde_json::from_str::<DetectOptions>(r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":-0.2}}"#)
-                .is_err()
-        );
+        for bad in [
+            r#"{"nmsKind":{"kind":"soft_gaussian","sigma":0.0}}"#,
+            r#"{"nmsKind":{"kind":"matrix_gaussian","sigma":-0.2}}"#,
+        ] {
+            assert!(serde_json::from_str::<DetectOptions>(bad).is_err(), "{bad}");
+        }
     }
 }

@@ -50,8 +50,8 @@ pub use detector::{
     MAX_BROWSER_TILES, Precision, ProfileOptions, ProfileResult, TileDetectOptions, TtaDetectOptions,
 };
 use js_util::{
-    byte_view, bytes_of, extract_rgba_source, js_err, parse_options, parse_track_boxes, parse_track_options,
-    to_js,
+    byte_view, bytes_of, extract_rgba_source, js_err, js_present, parse_options, parse_track_boxes,
+    parse_track_options, to_js,
 };
 pub use omni::{
     MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP,
@@ -124,10 +124,6 @@ fn is_image_arg(v: &JsValue) -> Result<bool, JsValue> {
 
 type ParsedProfileCall = (Option<(PooledBytes, u32, u32)>, ProfileOptions);
 
-fn is_present_js(v: &Option<JsValue>) -> bool {
-    v.as_ref().is_some_and(|val| !val.is_undefined() && !val.is_null())
-}
-
 /// A FOLO detector (`folo-*` or `folo2-*`) loaded from `.folo` bytes. Create with `FoloDetector.load`; call
 /// `free()` to release it.
 #[wasm_bindgen]
@@ -196,7 +192,7 @@ impl FoloDetector {
         options_: Option<JsValue>,
     ) -> Result<ParsedProfileCall, JsValue> {
         let Some(first) = image_or_opts.filter(|v| !v.is_undefined() && !v.is_null()) else {
-            if is_present_js(&width) || is_present_js(&height) {
+            if js_present(width.as_ref()).is_some() || js_present(height.as_ref()).is_some() {
                 return Err(js_err(
                     "profile: width and height cannot be passed without an image (use profile(options) or profile(null, undefined, undefined, options))",
                 ));
@@ -204,7 +200,9 @@ impl FoloDetector {
             let opts: ProfileOptions = parse_options(options_.as_ref())?;
             return Ok((None, opts));
         };
-        let has_tail = is_present_js(&width) || is_present_js(&height) || is_present_js(&options_);
+        let has_tail = js_present(width.as_ref()).is_some()
+            || js_present(height.as_ref()).is_some()
+            || js_present(options_.as_ref()).is_some();
         if !has_tail && !is_image_arg(&first)? {
             let opts: ProfileOptions = parse_options(Some(&first))?;
             return Ok((None, opts));

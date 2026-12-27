@@ -1,16 +1,14 @@
 //! Native integration tests for `folo-wasm`'s stateful ByteTrack [`Tracker`].
 
-use folo_core::no_grad;
+mod common;
+
 use folo_core::rng::Rng;
-use folo_nn::Module;
-use folo_test_support::TestDir;
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
 use folo_vision::{ByteTracker, FoloV2Config, FoloV2Model, TrackConfig};
-use folo_wasm::{
-    BackendChoice, DetectOptions, Detector, LoadOptions, TrackInputBox, TrackStateLabel, Tracker,
-    TrackerOptions,
-};
+use folo_wasm::{Detector, TrackInputBox, TrackStateLabel, Tracker, TrackerOptions};
+
+use common::{from_json, rgba_gradient, save_to_bytes, zero_cls_biases};
 
 fn ibox(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32, name: Option<&str>) -> TrackInputBox {
     TrackInputBox { class, name: name.map(str::to_string), score, x1, y1, x2, y2 }
@@ -22,12 +20,7 @@ fn det(b: &TrackInputBox) -> Detection {
 
 #[test]
 fn matches_folo_vision_bytetracker_across_motion_occlusion_and_reset() {
-    let mut wasm = Tracker::new(TrackerOptions {
-        track_buffer: 3,
-        classes: vec!["person".into(), "car".into()],
-        ..Default::default()
-    })
-    .unwrap();
+    let mut wasm = Tracker::new(from_json(r#"{"trackBuffer":3,"classes":["person","car"]}"#)).unwrap();
     let mut native = ByteTracker::new(TrackConfig { track_buffer: 3, ..Default::default() }).unwrap();
     assert_eq!((wasm.info().frame_id, wasm.active_tracks(), wasm.config().track_buffer), (0, 0, 3));
 
@@ -45,34 +38,13 @@ fn matches_folo_vision_bytetracker_across_motion_occlusion_and_reset() {
         let want = native.update(&frame.iter().map(det).collect::<Vec<_>>());
         assert_eq!((got.len(), want.len()), (2, 2));
         for (g, w) in got.iter().zip(&want) {
+            let want_name = if w.class_id == 0 { "person" } else { "car" };
             assert_eq!(
-                (
-                    g.track_id,
-                    g.age,
-                    g.hits,
-                    g.state,
-                    g.class,
-                    g.name.as_str(),
-                    g.score,
-                    g.x1,
-                    g.y1,
-                    g.x2,
-                    g.y2
-                ),
-                (
-                    w.track_id,
-                    w.age,
-                    w.hits,
-                    TrackStateLabel::Tracked,
-                    w.class_id,
-                    if w.class_id == 0 { "person" } else { "car" },
-                    w.score,
-                    w.bbox.x1,
-                    w.bbox.y1,
-                    w.bbox.x2,
-                    w.bbox.y2
-                )
+                (g.track_id, g.age, g.hits, g.state),
+                (w.track_id, w.age, w.hits, TrackStateLabel::Tracked)
             );
+            assert_eq!((g.class, g.name.as_str(), g.score), (w.class_id, want_name, w.score));
+            assert_eq!((g.x1, g.y1, g.x2, g.y2), (w.bbox.x1, w.bbox.y1, w.bbox.x2, w.bbox.y2));
         }
         if f == 0 {
             id_a = got.iter().find(|t| t.class == 0).unwrap().track_id;
@@ -142,8 +114,7 @@ fn occlusion_recovery_label_isolation_min_hits_and_json_contract() {
     assert!(out_fwd.iter().all(|t| t.name == "truck"));
 
     // min_hits = 2, JSON contract, and class-agnostic + track_buffer = 0.
-    let mut mh =
-        Tracker::new(TrackerOptions { min_hits: 2, class_aware: true, ..Default::default() }).unwrap();
+    let mut mh = Tracker::new(from_json(r#"{"minHits":2,"classAware":true}"#)).unwrap();
     let good = ibox(20.0, 20.0, 80.0, 80.0, 0.9, 0, Some("dog"));
     assert!(
         mh.update(&[
@@ -165,8 +136,7 @@ fn occlusion_recovery_label_isolation_min_hits_and_json_contract() {
         (&serde_json::json!(2), &serde_json::json!(1), &serde_json::json!(2))
     );
 
-    let mut ag =
-        Tracker::new(TrackerOptions { class_aware: false, track_buffer: 0, ..Default::default() }).unwrap();
+    let mut ag = Tracker::new(from_json(r#"{"classAware":false,"trackBuffer":0}"#)).unwrap();
     ag.update(&[ibox(10.0, 10.0, 60.0, 60.0, 0.9, 0, Some("a"))]);
     let t = ag.update(&[ibox(12.0, 10.0, 62.0, 60.0, 0.25, 2, Some("c"))]);
     assert_eq!((t[0].track_id, t[0].class, t[0].name.as_str()), (1, 2, "c"));
@@ -198,15 +168,19 @@ fn js_json_options_invalid_configs_and_folo2_pipeline() {
     .unwrap();
     assert_eq!((boxes[0].class, boxes[1].class, boxes[2].class), (0, 1, 2));
 
+    for j in [
+        r#"{"highThresh":-0.1}"#,
+        r#"{"highThresh":0.5,"lowThresh":0.6}"#,
+        r#"{"highThresh":0.5,"newTrackThresh":0.4}"#,
+        r#"{"matchIou":1.2}"#,
+        r#"{"tentativeMatchIou":-0.5}"#,
+        r#"{"minHits":0}"#,
+    ] {
+        assert!(Tracker::new(from_json(j)).is_err(), "{j}");
+    }
     for bad in [
-        TrackerOptions { high_thresh: -0.1, ..Default::default() },
         TrackerOptions { high_thresh: f32::NAN, ..Default::default() },
-        TrackerOptions { low_thresh: Some(0.6), high_thresh: 0.5, ..Default::default() },
-        TrackerOptions { new_track_thresh: Some(0.4), high_thresh: 0.5, ..Default::default() },
-        TrackerOptions { match_iou: 1.2, ..Default::default() },
         TrackerOptions { second_match_iou: f32::INFINITY, ..Default::default() },
-        TrackerOptions { tentative_match_iou: -0.5, ..Default::default() },
-        TrackerOptions { min_hits: 0, ..Default::default() },
     ] {
         assert!(Tracker::new(bad).is_err());
     }
@@ -214,42 +188,19 @@ fn js_json_options_invalid_configs_and_folo2_pipeline() {
     // End-to-end folo2 -> Tracker wiring.
     let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(11)).unwrap();
     m.set_classes(vec!["alpha".into(), "beta".into()]).unwrap();
-    {
-        let _g = no_grad();
-        for t in m.named_tensors() {
-            if t.name.starts_with("head.cls.") && t.name.ends_with(".out.bias") {
-                t.tensor.copy_from(&t.tensor.zeros_like().unwrap()).unwrap();
-            }
-        }
-    }
-    let dir = TestDir::new("wasm-v2-track");
-    let path = dir.join("v2.folo");
-    m.save(&path).unwrap();
-    let det = pollster::block_on(Detector::load(
-        std::fs::read(&path).unwrap(),
-        LoadOptions { backend: BackendChoice::Cpu, imgsz: Some(128), ..Default::default() },
-    ))
-    .unwrap();
-    let rgba: Vec<u8> = (0..96u32)
-        .flat_map(|y| {
-            (0..128u32).flat_map(move |x| [(x * 2) as u8, (y * 2) as u8, ((x + y) % 256) as u8, 255])
-        })
-        .collect();
-    let res = pollster::block_on(det.detect(
-        &rgba,
-        128,
-        96,
-        DetectOptions { conf: 0.3, iou: 0.7, max_det: 20, ..Default::default() },
-    ))
-    .unwrap();
+    zero_cls_biases(&m);
+    let bytes = save_to_bytes("wasm-v2-track", "v2.folo", |p| m.save(p).unwrap());
+    let det =
+        pollster::block_on(Detector::load(bytes, from_json(r#"{"backend":"cpu","imgsz":128}"#))).unwrap();
+    let rgba = rgba_gradient(128, 96);
+    let res =
+        pollster::block_on(det.detect(&rgba, 128, 96, from_json(r#"{"conf":0.3,"iou":0.7,"maxDet":20}"#)))
+            .unwrap();
     assert!(!res.response.boxes.is_empty());
 
     let mut trk = Tracker::new(TrackerOptions {
-        high_thresh: 0.35,
-        low_thresh: Some(0.2),
-        new_track_thresh: Some(0.35),
         classes: det.info().classes,
-        ..Default::default()
+        ..from_json(r#"{"highThresh":0.35,"lowThresh":0.2,"newTrackThresh":0.35}"#)
     })
     .unwrap();
     let input: Vec<TrackInputBox> = res.response.boxes.iter().map(TrackInputBox::from).collect();

@@ -198,22 +198,32 @@ pub struct OmniStepOptions {
     pub decode_anticipated: Option<bool>,
 }
 
+/// Generate shared `resolve_nms` and `resolve_sample_config` methods for Omni option structs.
+macro_rules! impl_omni_nms_sample {
+    ($ty:ty, cfg_scale: $cfg:expr) => {
+        impl $ty {
+            /// Validate and build [`NmsConfig`] for decoding detections.
+            pub fn resolve_nms(&self) -> Result<NmsConfig, String> {
+                resolve_simple_nms(self.conf, self.iou, self.max_det)
+            }
+
+            /// Resolve optional ODE sampling override against `base`.
+            pub fn resolve_sample_config(&self, base: &SampleConfig) -> Result<SampleConfig, String> {
+                let cfg_scale: fn(&Self) -> Option<f32> = $cfg;
+                WorldStepOptions {
+                    solver: self.solver,
+                    denoise_steps: self.denoise_steps,
+                    cfg_scale: cfg_scale(self),
+                }
+                .apply_to(base)
+            }
+        }
+    };
+}
+
+impl_omni_nms_sample!(OmniStepOptions, cfg_scale: |s| s.cfg_scale);
+
 impl OmniStepOptions {
-    /// Resolve ODE sampling configuration against `base`.
-    pub fn resolve_sample_config(&self, base: &SampleConfig) -> Result<SampleConfig, String> {
-        let ws = WorldStepOptions {
-            solver: self.solver,
-            denoise_steps: self.denoise_steps,
-            cfg_scale: self.cfg_scale,
-        };
-        ws.apply_to(base)
-    }
-
-    /// Validate and build [`NmsConfig`] for decoding anticipated future detections.
-    pub fn resolve_nms(&self) -> Result<NmsConfig, String> {
-        resolve_simple_nms(self.conf, self.iou, self.max_det)
-    }
-
     /// Whether `FuturePyramid` should be decoded into `anticipated_detections`.
     pub fn decode_anticipated(&self) -> bool {
         self.decode_anticipated.unwrap_or(true)
@@ -276,18 +286,9 @@ pub struct OmniTemporalOptions {
     pub fit_mode: FrameFitMode,
 }
 
+impl_omni_nms_sample!(OmniTemporalOptions, cfg_scale: |_| None);
+
 impl OmniTemporalOptions {
-    /// Validate and build [`NmsConfig`].
-    pub fn resolve_nms(&self) -> Result<NmsConfig, String> {
-        resolve_simple_nms(self.conf, self.iou, self.max_det)
-    }
-
-    /// Resolve optional ODE sampling override against `base`.
-    pub fn resolve_sample_config(&self, base: &SampleConfig) -> Result<SampleConfig, String> {
-        let ws = WorldStepOptions { solver: self.solver, denoise_steps: self.denoise_steps, cfg_scale: None };
-        ws.apply_to(base)
-    }
-
     /// Whether predictive fusion is enabled (default `true`).
     pub fn use_predictive_fusion(&self) -> bool {
         self.use_predictive_fusion.unwrap_or(true)
@@ -336,18 +337,7 @@ pub struct OmniAnticipateOptions {
     pub denoise_steps: Option<u32>,
 }
 
-impl OmniAnticipateOptions {
-    /// Validate and build [`NmsConfig`] for decoding anticipated future detections.
-    pub fn resolve_nms(&self) -> Result<NmsConfig, String> {
-        resolve_simple_nms(self.conf, self.iou, self.max_det)
-    }
-
-    /// Resolve optional ODE sampling override against `base`.
-    pub fn resolve_sample_config(&self, base: &SampleConfig) -> Result<SampleConfig, String> {
-        let ws = WorldStepOptions { solver: self.solver, denoise_steps: self.denoise_steps, cfg_scale: None };
-        ws.apply_to(base)
-    }
-}
+impl_omni_nms_sample!(OmniAnticipateOptions, cfg_scale: |_| None);
 
 /// One future horizon step returned by [`super::OmniRuntime::anticipate_passive_async`]
 /// (JS: `FoloOmniAnticipatedStep`).
@@ -433,18 +423,19 @@ const fn default_one() -> f32 {
 
 impl From<JsOmniPlanObjective> for OmniPlanObjective {
     fn from(v: JsOmniPlanObjective) -> Self {
+        use JsOmniPlanObjective as J;
         match v {
-            JsOmniPlanObjective::NeuralReward { weight } => Self::NeuralReward { weight },
-            JsOmniPlanObjective::Approach { actor_class, target_class, weight } => {
+            J::NeuralReward { weight } => Self::NeuralReward { weight },
+            J::Approach { actor_class, target_class, weight } => {
                 Self::Approach { actor_class, target_class, weight }
             }
-            JsOmniPlanObjective::Avoid { actor_class, hazard_class, min_dist_norm, penalty } => {
+            J::Avoid { actor_class, hazard_class, min_dist_norm, penalty } => {
                 Self::Avoid { actor_class, hazard_class, min_dist_norm, penalty }
             }
-            JsOmniPlanObjective::AlignAxis { actor_class, target_class, axis, weight } => {
+            J::AlignAxis { actor_class, target_class, axis, weight } => {
                 Self::AlignAxis { actor_class, target_class, axis, weight }
             }
-            JsOmniPlanObjective::KeepVisible { class_name, bonus } => Self::KeepVisible { class_name, bonus },
+            J::KeepVisible { class_name, bonus } => Self::KeepVisible { class_name, bonus },
         }
     }
 }
@@ -500,24 +491,18 @@ impl OmniPlanOptions {
         let nms = resolve_simple_nms(self.conf, self.iou, self.max_det)?;
         let objectives =
             self.objectives.clone().unwrap_or_else(|| vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]);
-        let mut cfg = OmniPlannerConfig::new(planner, objectives)
+        let cfg = OmniPlannerConfig::new(planner, objectives)
             .with_nms(nms)
             .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
-        if let Some(vw) = self.value_weight {
-            cfg = cfg.with_value_weight(vw);
-        }
-        if let Some(frac) = self.policy_prior_fraction {
-            cfg = cfg.with_policy_prior_fraction(frac);
-        }
-        if let Some(pw) = self.policy_prior_weight {
-            cfg = cfg.with_policy_prior_weight(pw);
-        }
-        if let Some(ffp) = self.fast_future_prior {
-            cfg = cfg.with_fast_future_prior(ffp);
-        }
-        if let Some(ffrl) = self.fast_future_rl_features {
-            cfg = cfg.with_fast_future_rl_features(ffrl);
-        }
+        let cfg = self.value_weight.into_iter().fold(cfg, OmniPlannerConfig::with_value_weight);
+        let cfg =
+            self.policy_prior_fraction.into_iter().fold(cfg, OmniPlannerConfig::with_policy_prior_fraction);
+        let cfg = self.policy_prior_weight.into_iter().fold(cfg, OmniPlannerConfig::with_policy_prior_weight);
+        let cfg = self.fast_future_prior.into_iter().fold(cfg, OmniPlannerConfig::with_fast_future_prior);
+        let cfg = self
+            .fast_future_rl_features
+            .into_iter()
+            .fold(cfg, OmniPlannerConfig::with_fast_future_rl_features);
         cfg.validate(action_space, class_names, num_classes).map_err(|e| e.to_string())?;
         Ok((cfg, sample_cfg))
     }

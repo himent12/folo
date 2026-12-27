@@ -20,6 +20,7 @@ use folo_vision::nms::{
 use folo_vision::{HeadOutput, PredictConfig, Timing};
 
 use super::{Detector, Instant, TimingAcc, ms};
+use crate::runtime::TensorDownloadBatch;
 
 /// Records per image in the first async GPU candidate download (`folo_vision`'s `CANDIDATE_READBACK`).
 /// Counts plus up to this many candidates return in one readback; a second readback runs only on overflow.
@@ -51,23 +52,19 @@ impl DflWants {
             ent: nms.score.wants_dfl_entropy(),
         }
     }
-
     #[inline]
     fn moments(self) -> bool {
         self.side || self.bin
     }
-
     #[inline]
     fn any_stats(self) -> bool {
         self.side || self.bin || self.ent
     }
-
     #[inline]
     fn stats_mask(self) -> u32 {
         (u32::from(self.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
             | (u32::from(self.ent) * folo_gpu::DETECT_STATS_ENTROPY)
     }
-
     #[inline]
     fn wants_strides(mode: HeadMode, nms: &NmsConfig) -> bool {
         mode == HeadMode::O2m && nms.score.wants_strides()
@@ -170,9 +167,10 @@ impl Detector {
                 (raw_dets, inf, t2)
             }
             None => {
-                let mode = det_out.head.mode;
-                let (nc, b, a, rm) = (
-                    det_out.head.num_classes,
+                let n_classes = det_out.head.num_classes;
+                let (mode, nc, b, a, rm) = (
+                    det_out.head.mode,
+                    n_classes,
                     det_out.head.batch(),
                     det_out.head.num_anchors(),
                     det_out.head.reg_max,
@@ -185,11 +183,9 @@ impl Detector {
                     Vec::new()
                 };
                 let dec = det_out.head.decoded_on_device().map_err(|e| BatchError::from_vision(e.into()))?;
-                let stats_t = if wants.any_stats() && a > 0 {
-                    Some(device_dfl_stats(&det_out.head.box_raw, rm, wants)?)
-                } else {
-                    None
-                };
+                let stats_t = (wants.any_stats() && a > 0)
+                    .then(|| device_dfl_stats(&det_out.head.box_raw, rm, wants))
+                    .transpose()?;
                 let want_iou_logits =
                     mode == HeadMode::O2m && nms.wants_iou_logits() && det_out.iou_raw.is_some();
                 let iou_f32 = det_out
@@ -212,8 +208,16 @@ impl Detector {
                     .transpose()?;
                 drop(det_out.head);
 
-                let (host, iou_host, stats_host) =
-                    download_dense_bundle(ctx, &dec, iou_f32.as_ref(), stats_t.as_ref()).await?;
+                let (host, iou_host, stats_host) = {
+                    let mut dl_batch = TensorDownloadBatch::with_capacity(3);
+                    let (di, ii, si) = (
+                        dl_batch.push(&dec),
+                        dl_batch.push_opt(iou_f32.as_ref()),
+                        dl_batch.push_opt(stats_t.as_ref()),
+                    );
+                    let dl = dl_batch.download_core(ctx).await.map_err(BatchError::from_core)?;
+                    (dl[di].clone(), ii.map(|i| dl[i].clone()), si.map(|i| dl[i].clone()))
+                };
                 let (inf, t2) = (ms(t1), Instant::now());
                 let all = host.to_vec::<f32>().map_err(BatchError::from_core)?;
                 let mut decoded = HeadOutput::split_decoded(&all, a, nc);
@@ -314,23 +318,19 @@ impl Detector {
         let wants = DflWants::for_mode(out.mode, nms);
         let want_strides = DflWants::wants_strides(out.mode, nms);
         let stats_mask = wants.stats_mask();
-        let (cands, rec_words) = if stats_mask != 0 {
-            let Some(c) = folo_gpu::detect_candidates_with_stats(
+        let (cands, rec_words) = match if stats_mask != 0 {
+            folo_gpu::detect_candidates_with_stats(
                 box_ref, cls_ref, iou_opt, &anchors, &params, iou_alpha, stats_mask,
             )
             .map_err(BatchError::from_core)?
-            else {
-                return Ok(None);
-            };
-            (c, folo_gpu::detect_record_words(stats_mask))
+            .map(|c| (c, folo_gpu::detect_record_words(stats_mask)))
         } else {
-            let Some(c) =
-                Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_opt, &anchors, &params, iou_alpha)
-                    .map_err(BatchError::from_core)?
-            else {
-                return Ok(None);
-            };
-            (c, DETECT_RECORD_WORDS)
+            Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_opt, &anchors, &params, iou_alpha)
+                .map_err(BatchError::from_core)?
+                .map(|c| (c, DETECT_RECORD_WORDS))
+        } {
+            Some(pair) => pair,
+            None => return Ok(None),
         };
         let strides = if wants.side || want_strides { out.anchors.strides.clone() } else { Vec::new() };
         Ok(Some(GpuCandidates {
@@ -374,71 +374,63 @@ fn device_dfl_stats(box_raw: &Tensor, rm: usize, wants: DflWants) -> Result<Tens
     {
         return Ok(fused);
     }
-    let (b, a) = (box_raw.dims()[0], box_raw.dims()[2]);
-    let dev = box_raw.device();
+    let (b, a, dev) = (box_raw.dims()[0], box_raw.dims()[2], box_raw.device());
     let p = box_raw
         .to_dtype(DType::F32)
         .and_then(|t| t.reshape([b, 4, rm, a]))
         .and_then(|t| t.softmax(2))
         .map_err(BatchError::from_core)?;
-    let ent = if wants.ent {
-        let e = p
-            .clamp(1e-12, 1.0)
-            .and_then(|c| c.log())
-            .and_then(|l| p.mul(&l))
-            .and_then(|m| m.sum([1, 2], false))
-            .and_then(|s| s.mul_scalar(-0.25))
-            .and_then(|s| s.unsqueeze(1))
-            .map_err(BatchError::from_core)?;
-        Some(e)
-    } else {
-        None
-    };
+    let ent = wants
+        .ent
+        .then(|| {
+            p.clamp(1e-12, 1.0)
+                .and_then(|c| c.log())
+                .and_then(|l| p.mul(&l))
+                .and_then(|m| m.sum([1, 2], false))
+                .and_then(|s| s.mul_scalar(-0.25))
+                .and_then(|s| s.unsqueeze(1))
+                .map_err(BatchError::from_core)
+        })
+        .transpose()?;
     if !wants.moments() {
         return Ok(ent.expect("device_dfl_stats: want_ent"));
     }
-    let bins = Tensor::from_vec((0..rm).map(|i| i as f32).collect::<Vec<_>>(), [1, 1, rm, 1])
-        .and_then(|t| t.to_device(dev))
-        .map_err(BatchError::from_core)?;
-    let bins2 = Tensor::from_vec((0..rm).map(|i| (i * i) as f32).collect::<Vec<_>>(), [1, 1, rm, 1])
-        .and_then(|t| t.to_device(dev))
-        .map_err(BatchError::from_core)?;
-    let mean = p.mul(&bins).and_then(|m| m.sum(2, false)).map_err(BatchError::from_core)?;
-    let m2 = p.mul(&bins2).and_then(|m| m.sum(2, false)).map_err(BatchError::from_core)?;
-    match ent {
-        Some(e) => Tensor::cat(&[&mean, &m2, &e], 1).map_err(BatchError::from_core),
-        None => Tensor::cat(&[&mean, &m2], 1).map_err(BatchError::from_core),
-    }
+    let moment = |f: fn(usize) -> f32| -> Result<Tensor, BatchError> {
+        Tensor::from_vec((0..rm).map(f).collect::<Vec<_>>(), [1, 1, rm, 1])
+            .and_then(|t| t.to_device(dev))
+            .and_then(|b| p.mul(&b))
+            .and_then(|m| m.sum(2, false))
+            .map_err(BatchError::from_core)
+    };
+    let (mean, m2) = (moment(|i| i as f32)?, moment(|i| (i * i) as f32)?);
+    let parts: Vec<&Tensor> = [Some(&mean), Some(&m2), ent.as_ref()].into_iter().flatten().collect();
+    Tensor::cat(&parts, 1).map_err(BatchError::from_core)
 }
 
-/// Download decoded head plus optional `iou_raw` and `dfl_stats` in one async WebGPU round trip.
-async fn download_dense_bundle(
-    ctx: &GpuContext,
-    dec: &Tensor,
-    iou: Option<&Tensor>,
-    stats: Option<&Tensor>,
-) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), BatchError> {
-    if iou.is_none() && stats.is_none() {
-        let host = folo_gpu::download_async(ctx, dec).await.map_err(BatchError::from_core)?;
-        return Ok((host, None, None));
-    }
-    let mut tensors = Vec::with_capacity(3);
-    tensors.push(dec);
-    let iou_idx = iou.map(|t| {
-        let idx = tensors.len();
-        tensors.push(t);
-        idx
-    });
-    let stats_idx = stats.map(|t| {
-        let idx = tensors.len();
-        tensors.push(t);
-        idx
-    });
-    let mut downloaded = folo_gpu::download_many_async(ctx, &tensors).await.map_err(BatchError::from_core)?;
-    let stats_host = stats_idx.map(|i| downloaded[i].clone());
-    let iou_host = iou_idx.map(|i| downloaded[i].clone());
-    let host = downloaded.swap_remove(0);
-    Ok((host, iou_host, stats_host))
+#[inline]
+fn moment_var(mean: f32, m2: f32) -> f32 {
+    (m2 - mean * mean).max(0.0)
+}
+
+#[inline]
+fn sanitize_entropy(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { f32::NAN }
+}
+
+#[inline]
+fn sides_prec_4(mut read: impl FnMut(usize) -> (f32, f32), st: f32) -> [f32; 4] {
+    std::array::from_fn(|s| {
+        let (mean, m2) = read(s);
+        side_precision(mean, moment_var(mean, m2), st)
+    })
+}
+
+#[inline]
+fn bins_prec_4(mut read: impl FnMut(usize) -> (f32, f32)) -> [f32; 4] {
+    std::array::from_fn(|s| {
+        let (mean, m2) = read(s);
+        bin_precision(mean, moment_var(mean, m2))
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -449,37 +441,12 @@ fn unpack_dense_stats(
     strides: &[f32],
 ) -> (Option<Vec<[f32; 4]>>, Option<Vec<[f32; 4]>>, Option<Vec<f32>>) {
     let prec = wants.side.then(|| {
-        (0..a)
-            .map(|j| {
-                let st = strides[j];
-                std::array::from_fn(|s| {
-                    let mean = img[s * a + j];
-                    let var = (img[(4 + s) * a + j] - mean * mean).max(0.0);
-                    side_precision(mean, var, st)
-                })
-            })
-            .collect()
+        (0..a).map(|j| sides_prec_4(|s| (img[s * a + j], img[(4 + s) * a + j]), strides[j])).collect()
     });
-    let bprec = wants.bin.then(|| {
-        (0..a)
-            .map(|j| {
-                std::array::from_fn(|s| {
-                    let mean = img[s * a + j];
-                    let var = (img[(4 + s) * a + j] - mean * mean).max(0.0);
-                    bin_precision(mean, var)
-                })
-            })
-            .collect()
-    });
+    let bprec =
+        wants.bin.then(|| (0..a).map(|j| bins_prec_4(|s| (img[s * a + j], img[(4 + s) * a + j]))).collect());
     let ent_ch = if wants.moments() { 8 } else { 0 };
-    let ent = wants.ent.then(|| {
-        (0..a)
-            .map(|j| {
-                let v = img[ent_ch * a + j];
-                if v.is_finite() { v.max(0.0) } else { f32::NAN }
-            })
-            .collect()
-    });
+    let ent = wants.ent.then(|| (0..a).map(|j| sanitize_entropy(img[ent_ch * a + j])).collect());
     (prec, bprec, ent)
 }
 
@@ -587,45 +554,32 @@ fn finish_inline_records(records: &[u32], gc: &GpuCandidates, nms: &NmsConfig) -
     order.sort_unstable_by_key(|&k| records[k * w]);
 
     let mut cands = Vec::with_capacity(n);
-    let mut prec = gc.wants.side.then(|| Vec::with_capacity(n));
-    let mut bprec = gc.wants.bin.then(|| Vec::with_capacity(n));
-    let mut ent = gc.wants.ent.then(|| Vec::with_capacity(n));
-    let mut strides = gc.want_strides.then(|| Vec::with_capacity(n));
+    let (mut prec, mut bprec, mut ent, mut strides) = (
+        gc.wants.side.then(|| Vec::with_capacity(n)),
+        gc.wants.bin.then(|| Vec::with_capacity(n)),
+        gc.wants.ent.then(|| Vec::with_capacity(n)),
+        gc.want_strides.then(|| Vec::with_capacity(n)),
+    );
     let ent_off = if gc.wants.moments() { 15 } else { 7 };
-
     for k in order {
         let r = &records[k * w..(k + 1) * w];
-        let anchor = r[0];
+        let (anchor, fb) = (r[0], f32::from_bits);
         cands.push(Candidate {
             anchor,
             class: r[1],
-            score: f32::from_bits(r[2]),
-            bbox: Xyxy::new(
-                f32::from_bits(r[3]),
-                f32::from_bits(r[4]),
-                f32::from_bits(r[5]),
-                f32::from_bits(r[6]),
-            )
-            .remove_dfl_margin(gc.margin),
+            score: fb(r[2]),
+            bbox: Xyxy::new(fb(r[3]), fb(r[4]), fb(r[5]), fb(r[6])).remove_dfl_margin(gc.margin),
         });
         let st = if gc.wants.side || gc.want_strides { gc.strides[anchor as usize] } else { 0.0 };
+        let rec_moment = |side| (fb(r[7 + side]), fb(r[11 + side]));
         if let Some(pv) = &mut prec {
-            pv.push(std::array::from_fn(|side| {
-                let mean = f32::from_bits(r[7 + side]);
-                let var = (f32::from_bits(r[11 + side]) - mean * mean).max(0.0);
-                side_precision(mean, var, st)
-            }));
+            pv.push(sides_prec_4(rec_moment, st));
         }
         if let Some(bv) = &mut bprec {
-            bv.push(std::array::from_fn(|side| {
-                let mean = f32::from_bits(r[7 + side]);
-                let var = (f32::from_bits(r[11 + side]) - mean * mean).max(0.0);
-                bin_precision(mean, var)
-            }));
+            bv.push(bins_prec_4(rec_moment));
         }
         if let Some(ev) = &mut ent {
-            let v = f32::from_bits(r[ent_off]);
-            ev.push(if v.is_finite() { v.max(0.0) } else { f32::NAN });
+            ev.push(sanitize_entropy(fb(r[ent_off])));
         }
         if let Some(sv) = &mut strides {
             sv.push(st);

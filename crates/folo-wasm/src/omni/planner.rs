@@ -8,9 +8,10 @@
 use folo_omni::{FoloOmniModel, OmniPlanner};
 
 use super::OmniRuntime;
+use super::engine::CachedOmniPlanner;
 use super::options::{OmniPlanAndStepOutput, OmniPlanOptions};
 use crate::detector::{Instant, err, ms};
-use crate::runtime::{SharedModel, TxnGuard};
+use crate::runtime::{SharedModel, TxnGuard, finish_planner_txn, take_or_build_planner};
 use crate::world::WorldPlanResult;
 
 impl OmniRuntime {
@@ -33,7 +34,7 @@ impl OmniRuntime {
     ) -> Result<WorldPlanResult, String> {
         let t0 = Instant::now();
         #[cfg(target_arch = "wasm32")]
-        if self.gpu.is_some() {
+        if self.meta.gpu.is_some() {
             return Err(
                 "plan: Object-Aware MPC planning on wasm32 WebGPU requires async batched head readback; load with { backend: \"cpu\" } to run OmniPlanner in the browser"
                     .into(),
@@ -42,23 +43,17 @@ impl OmniRuntime {
 
         let (plan_gen, reset_epoch, state, action_space, plan_cfg, mut planner) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(eg) = expected_gen
-                && inner.generation != eg
-            {
-                return Err("plan cancelled by concurrent reset or restore".into());
-            }
-            if inner.in_flight_gen.is_some() {
-                return Err(
-                    "plan: another step or plan is already in flight; await it before calling plan() again"
-                        .into(),
-                );
-            }
+            let plan_gen = inner.rt.check_entry(
+                expected_gen,
+                "plan",
+                "plan: another step or plan is already in flight; await it before calling plan() again",
+            )?;
             let action_space = self.effective_action_space(&inner).clone();
             let omni_cfg = inner.engine.omni_config();
             let (plan_cfg, sample_cfg) = opts.resolve(
                 &action_space,
                 inner.engine.sample_config(),
-                self.default_seed,
+                self.meta.default_seed,
                 &omni_cfg.class_names,
                 omni_cfg.num_classes,
             )?;
@@ -68,33 +63,33 @@ impl OmniRuntime {
             )
             .map_err(err)?;
 
-            let planner = match inner.planner.take() {
-                Some(mut p) if p.batch_size() == want_batch => {
+            let inner_ref = &mut *inner;
+            let planner = take_or_build_planner(
+                &mut inner_ref.planner,
+                |p| p.batch_size() == want_batch,
+                |p| {
                     let seed_changed = p.seed() != plan_cfg.planner.seed;
-                    if let Err(e) =
-                        p.set_sample_config(sample_cfg).and_then(|()| p.set_config(plan_cfg.clone()))
-                    {
-                        inner.planner = Some(p);
-                        return Err(err(e));
-                    }
+                    p.set_sample_config(sample_cfg)
+                        .and_then(|()| p.set_config(plan_cfg.clone()))
+                        .map_err(err)?;
                     if seed_changed {
                         p.reset_warm_start();
                     }
-                    p
-                }
-                _ => {
+                    Ok(())
+                },
+                || {
                     let ac_clone =
-                        inner.policy.as_ref().map(|ac| ac.clone_weights()).transpose().map_err(err)?;
-                    inner
+                        inner_ref.policy.as_ref().map(|ac| ac.clone_weights()).transpose().map_err(err)?;
+                    inner_ref
                         .engine
                         .new_planner(sample_cfg, action_space.clone(), plan_cfg.clone(), ac_clone)
-                        .map_err(err)?
-                }
-            };
+                        .map_err(err)
+                },
+            )?;
 
             let state = inner.engine.fork_rollout_state();
-            let (plan_gen, reset_epoch) = (inner.generation, inner.planner_reset_epoch);
-            inner.in_flight_gen = Some(plan_gen);
+            let reset_epoch = inner.rt.planner_reset_epoch;
+            inner.rt.in_flight_gen = Some(plan_gen);
             (plan_gen, reset_epoch, state, action_space, plan_cfg, planner)
         };
         let txn = TxnGuard::new(&self.inner, plan_gen);
@@ -103,19 +98,15 @@ impl OmniRuntime {
 
         let result = {
             let mut inner = self.inner.borrow_mut();
-            let stale = inner.generation != plan_gen;
-            if stale || inner.planner_reset_epoch != reset_epoch {
-                planner.reset_warm_start();
-            }
-            if !stale {
-                inner.planner = Some(planner);
-                inner.in_flight_gen = None;
-            } else if inner.planner.is_none() && inner.in_flight_gen.is_none() {
-                inner.planner = Some(planner);
-            }
-            if stale {
-                return Err("plan cancelled by concurrent reset or restore".into());
-            }
+            let inner_ref = &mut *inner;
+            finish_planner_txn(
+                &mut inner_ref.rt,
+                &mut inner_ref.planner,
+                planner,
+                plan_gen,
+                reset_epoch,
+                CachedOmniPlanner::reset_warm_start,
+            )?;
             plan_outcome?
         };
         drop(txn);
@@ -128,15 +119,7 @@ impl OmniRuntime {
         opts: OmniPlanOptions,
         expected_gen: Option<u64>,
     ) -> Result<OmniPlanAndStepOutput, String> {
-        let entry_gen = {
-            let inner = self.inner.borrow();
-            if let Some(eg) = expected_gen
-                && inner.generation != eg
-            {
-                return Err("planAndStep cancelled by concurrent reset or restore".into());
-            }
-            inner.generation
-        };
+        let entry_gen = self.inner.borrow().rt.check_gen(expected_gen, "planAndStep")?;
         let step_opts = opts.to_step_options();
         let plan = self.plan_at(opts, Some(entry_gen)).await?;
         let step = self.step_action_at(plan.best_action(), step_opts, Some(entry_gen)).await?;
