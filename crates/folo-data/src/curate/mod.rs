@@ -17,7 +17,7 @@ use crate::convert::{Converted, convert};
 use crate::dataset::labels::BoxDedup;
 use crate::dataset::soft_scores::validate_entry_weights;
 use crate::dataset::{ImageEntry, LoadReport, LoadedDataset};
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, bail_cfg};
 use crate::image::probe_size;
 use crate::{Format, Split};
 use rayon::prelude::*;
@@ -153,7 +153,7 @@ impl FilterConfig {
             if let (Some(lo), Some(hi)) = (min, max)
                 && lo > hi
             {
-                return Err(DataError::Config(format!("min_{field} ({lo}) exceeds max_{field} ({hi})")));
+                bail_cfg!("min_{field} ({lo}) exceeds max_{field} ({hi})");
             }
         }
         Ok(())
@@ -177,15 +177,13 @@ fn validate_opt_range(label: &str, min: Option<f32>, max: Option<f32>, lo: f32, 
         if let Some(v) = val
             && (!v.is_finite() || v < lo || v > hi)
         {
-            return Err(DataError::Config(format!(
-                "{bound} {label} must be finite and in [{lo}, {hi}], got {v}"
-            )));
+            bail_cfg!("{bound} {label} must be finite and in [{lo}, {hi}], got {v}");
         }
     }
     if let (Some(a), Some(b)) = (min, max)
         && a > b
     {
-        return Err(DataError::Config(format!("min {label} ({a}) exceeds max {label} ({b})")));
+        bail_cfg!("min {label} ({a}) exceeds max {label} ({b})");
     }
     Ok(())
 }
@@ -205,9 +203,7 @@ pub(super) fn build_normalized_map(
             Some(name) => {
                 let disp = normalize.display(name);
                 if disp.trim().is_empty() {
-                    return Err(DataError::Config(format!(
-                        "remapped target class name for {src:?} cannot be empty or whitespace-only"
-                    )));
+                    bail_cfg!("remapped target class name for {src:?} cannot be empty or whitespace-only");
                 }
                 Some(disp)
             }
@@ -220,9 +216,9 @@ pub(super) fn build_normalized_map(
                 _ => false,
             };
             if !same {
-                return Err(DataError::Config(format!(
+                bail_cfg!(
                     "conflicting class remap entries normalise to the same key {src_key:?}: {prev:?} vs {resolved:?}"
-                )));
+                );
             }
         } else {
             out.insert(src_key, resolved);
@@ -255,10 +251,10 @@ pub(super) fn unify_classes(
                 None => {
                     let disp = normalize.display(raw_name);
                     if disp.trim().is_empty() {
-                        return Err(DataError::Config(format!(
+                        bail_cfg!(
                             "dataset #{ds_idx} class #{cls_idx} ({raw_name:?}) is empty or whitespace-only; \
                              remap or drop it explicitly via class_map"
-                        )));
+                        );
                     }
                     Some(disp)
                 }
@@ -318,39 +314,47 @@ pub(super) fn remap_entry_boxes(
     Ok((out, out_w.filter(|w| !w.is_empty())))
 }
 
-/// Remaps, unifies, or drops classes on an opened [`LoadedDataset`], compacting surviving class IDs to `0..n`.
-pub fn remap_classes(dataset: &LoadedDataset, config: &RemapConfig) -> Result<LoadedDataset> {
-    let (classes, luts) = unify_classes(&[dataset], config.normalize, &config.map, config.drop_unmapped)?;
-    let lut = &luts[0];
-    let label = crate::paths::shown(&dataset.root);
-
-    let mut splits: [Vec<ImageEntry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for split in Split::ALL {
-        let entries = dataset.split(split).entries();
-        let mut kept = Vec::with_capacity(entries.len());
-        for e in entries {
-            let (boxes, weights) = remap_entry_boxes(e, lut, &label)?;
-            if !(config.drop_empty_images && boxes.is_empty()) {
-                kept.push(ImageEntry {
-                    image: e.image.clone(),
-                    label: e.label.clone(),
-                    size: e.size,
-                    boxes,
-                    weights,
-                });
-            }
-        }
-        splits[split as usize] = kept;
-    }
-
-    Ok(LoadedDataset::from_split_vecs(
+pub(super) fn clone_with_splits(
+    dataset: &LoadedDataset,
+    classes: Vec<String>,
+    splits: [Vec<ImageEntry>; 3],
+) -> LoadedDataset {
+    LoadedDataset::from_split_vecs(
         dataset.format,
         dataset.root.clone(),
         classes,
         splits,
         LoadReport::default(),
         dataset.sources.clone(),
-    ))
+    )
+}
+
+fn clone_entry_with(
+    e: &ImageEntry,
+    size: Option<(u32, u32)>,
+    boxes: Vec<BBox>,
+    weights: Option<Vec<f32>>,
+) -> ImageEntry {
+    ImageEntry { image: e.image.clone(), label: e.label.clone(), size, boxes, weights }
+}
+
+/// Remaps, unifies, or drops classes on an opened [`LoadedDataset`], compacting surviving class IDs to `0..n`.
+pub fn remap_classes(dataset: &LoadedDataset, config: &RemapConfig) -> Result<LoadedDataset> {
+    let (classes, luts) = unify_classes(&[dataset], config.normalize, &config.map, config.drop_unmapped)?;
+    let (lut, label) = (&luts[0], crate::paths::shown(&dataset.root));
+    let mut splits: [Vec<ImageEntry>; 3] = Default::default();
+    for split in Split::ALL {
+        let entries = dataset.split(split).entries();
+        let mut kept = Vec::with_capacity(entries.len());
+        for e in entries {
+            let (boxes, weights) = remap_entry_boxes(e, lut, &label)?;
+            if !(config.drop_empty_images && boxes.is_empty()) {
+                kept.push(clone_entry_with(e, e.size, boxes, weights));
+            }
+        }
+        splits[split as usize] = kept;
+    }
+    Ok(clone_with_splits(dataset, classes, splits))
 }
 
 /// Filters an opened [`LoadedDataset`] into a clean subset by class whitelist/blacklist, split selection,
@@ -436,7 +440,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                             && let Some(d) = e.size
                             && d != actual
                         {
-                            return Err(DataError::Config(format!(
+                            bail_cfg!(
                                 "{}: metadata size {}x{} disagrees with image header {}x{}; reopen with \
                                  verify_images: true before filtering by pixel dimensions",
                                 crate::paths::shown(&e.image),
@@ -444,7 +448,7 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                                 d.1,
                                 actual.0,
                                 actual.1,
-                            )));
+                            );
                         }
                         return Ok(Some(actual));
                     }
@@ -492,26 +496,12 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
                 }
             }
             if !(config.drop_empty_images && boxes.is_empty()) {
-                kept.push(ImageEntry {
-                    image: e.image.clone(),
-                    label: e.label.clone(),
-                    size: sz,
-                    boxes,
-                    weights: weights.filter(|w| !w.is_empty()),
-                });
+                kept.push(clone_entry_with(e, sz, boxes, weights.filter(|w| !w.is_empty())));
             }
         }
         splits[split as usize] = std::mem::take(&mut kept);
     }
-
-    Ok(LoadedDataset::from_split_vecs(
-        dataset.format,
-        dataset.root.clone(),
-        out_classes,
-        splits,
-        LoadReport::default(),
-        dataset.sources.clone(),
-    ))
+    Ok(clone_with_splits(dataset, out_classes, splits))
 }
 
 /// Filters `dataset` via [`filter_dataset`] and materialises the subset on disk in format `to` via [`convert`].

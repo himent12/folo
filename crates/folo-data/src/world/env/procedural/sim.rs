@@ -486,11 +486,13 @@ impl SimState {
         let spd = spec.player.speed;
         match (&spec.action_space, action) {
             (ActionSpace::Discrete { .. }, Action::Discrete(idx)) => {
-                let binding = bindings.get(*idx as usize).unwrap_or(&ProceduralActionBinding::Noop);
-                self.apply_binding(spec, binding);
+                self.apply_binding(
+                    spec,
+                    bindings.get(*idx as usize).unwrap_or(&ProceduralActionBinding::Noop),
+                );
             }
             (ActionSpace::Continuous { dim, low, high, .. }, Action::Continuous(vals)) => {
-                let read_axis = |i: usize| -> f32 {
+                let axis = |i: usize| -> f32 {
                     if i >= *dim {
                         return 0.0;
                     }
@@ -503,23 +505,19 @@ impl SimState {
                 };
                 match spec.continuous_mode {
                     ContinuousControlMode::VelocityXy => {
-                        let mut ax = read_axis(0);
-                        let mut ay = if *dim >= 2 { read_axis(1) } else { 0.0 };
+                        let (mut ax, mut ay) = (axis(0), if *dim >= 2 { axis(1) } else { 0.0 });
                         let mag = (ax * ax + ay * ay).sqrt();
                         if mag > 1.0 {
-                            ax /= mag;
-                            ay /= mag;
+                            (ax, ay) = (ax / mag, ay / mag);
                         }
-                        self.player_vx = ax * spd;
-                        self.player_vy = ay * spd;
+                        (self.player_vx, self.player_vy) = (ax * spd, ay * spd);
                         if mag > 1e-4 {
                             let inv = 1.0 / (ax * ax + ay * ay).sqrt().max(1e-5);
                             self.player_facing = [ax * inv, ay * inv];
                         }
                     }
                     ContinuousControlMode::SteerThrottle => {
-                        let steer = read_axis(0);
-                        let throttle = if *dim >= 2 { read_axis(1) } else { 0.5 };
+                        let (steer, throttle) = (axis(0), if *dim >= 2 { axis(1) } else { 0.5 });
                         rotate_unit(&mut self.player_facing, steer * 0.35);
                         self.player_vx =
                             (self.player_vx + self.player_facing[0] * throttle * spd * 0.5) * 0.85;
@@ -528,14 +526,11 @@ impl SimState {
                         clamp_speed(&mut self.player_vx, &mut self.player_vy, spd * 1.5);
                     }
                 }
-                if *dim >= 3 && spec.has_fire_action() && read_axis(2) > 0.5 {
+                if *dim >= 3 && spec.has_fire_action() && axis(2) > 0.5 {
                     self.spawn_projectile(spec, 0.085);
                 }
             }
-            _ => {
-                self.player_vx *= 0.5;
-                self.player_vy *= 0.5;
-            }
+            _ => (self.player_vx, self.player_vy) = (self.player_vx * 0.5, self.player_vy * 0.5),
         }
     }
 
@@ -543,12 +538,10 @@ impl SimState {
         let spd = spec.player.speed;
         match *binding {
             ProceduralActionBinding::Noop => {
-                self.player_vx *= 0.5;
-                self.player_vy *= 0.5;
+                (self.player_vx, self.player_vy) = (self.player_vx * 0.5, self.player_vy * 0.5)
             }
             ProceduralActionBinding::Move { dx, dy } => {
-                self.player_vx = dx * spd;
-                self.player_vy = dy * spd;
+                (self.player_vx, self.player_vy) = (dx * spd, dy * spd);
                 let mag = (dx * dx + dy * dy).sqrt();
                 if mag > 1e-5 {
                     self.player_facing = [dx / mag, dy / mag];
@@ -561,16 +554,14 @@ impl SimState {
             }
             ProceduralActionBinding::Turn { radians } => {
                 rotate_unit(&mut self.player_facing, radians);
-                self.player_vx *= 0.85;
-                self.player_vy *= 0.85;
+                (self.player_vx, self.player_vy) = (self.player_vx * 0.85, self.player_vy * 0.85);
             }
             ProceduralActionBinding::Dash { speed_mult } => {
-                self.player_vx = self.player_facing[0] * spd * speed_mult;
-                self.player_vy = self.player_facing[1] * spd * speed_mult;
+                (self.player_vx, self.player_vy) =
+                    (self.player_facing[0] * spd * speed_mult, self.player_facing[1] * spd * speed_mult);
             }
             ProceduralActionBinding::Fire { speed } => {
-                self.player_vx *= 0.75;
-                self.player_vy *= 0.75;
+                (self.player_vx, self.player_vy) = (self.player_vx * 0.75, self.player_vy * 0.75);
                 self.spawn_projectile(spec, speed);
             }
         }

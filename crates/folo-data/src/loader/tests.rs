@@ -13,6 +13,20 @@ fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
     Arc::new(InMemoryDataset { samples, classes: vec!["obj".into()], split: Split::Train })
 }
 
+fn lcfg(
+    batch_size: usize,
+    imgsz: u32,
+    workers: usize,
+    seed: u64,
+    augment: Option<crate::augment::AugmentConfig>,
+) -> LoaderConfig {
+    LoaderConfig { batch_size, imgsz, workers, seed, augment, ..Default::default() }
+}
+
+fn collect_epoch(ds: &Arc<dyn Dataset>, cfg: LoaderConfig, epoch: u32) -> Vec<Batch> {
+    DataLoader::new(ds.clone(), cfg).unwrap().epoch(epoch).map(Result::unwrap).collect()
+}
+
 #[test]
 fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
     for b in 0..16 {
@@ -23,18 +37,8 @@ fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
     assert!(
         DataLoader::new(ds.clone(), LoaderConfig { multi_scale_interval: 0, ..Default::default() }).is_err()
     );
-    let base = LoaderConfig {
-        batch_size: 2,
-        imgsz: 128,
-        workers: 0,
-        seed: 42,
-        multi_scale: 0.5,
-        multi_scale_interval: 4,
-        augment: None,
-        ..Default::default()
-    };
-    let sync_batches: Vec<Batch> =
-        DataLoader::new(ds.clone(), base.clone()).unwrap().epoch(0).map(Result::unwrap).collect();
+    let base = LoaderConfig { multi_scale: 0.5, multi_scale_interval: 4, ..lcfg(2, 128, 0, 42, None) };
+    let sync_batches = collect_epoch(&ds, base.clone(), 0);
     assert_eq!(sync_batches.len(), 12);
     for (b_idx, batch) in sync_batches.iter().enumerate() {
         let want = multi_scale_imgsz_at(128, 0.5, 4, 42, 0, b_idx) as usize;
@@ -46,41 +50,33 @@ fn multi_scale_interval_holds_constant_and_is_worker_deterministic() {
     let distinct: std::collections::BTreeSet<_> = sync_batches.iter().map(|b| b.shape[2]).collect();
     assert!(distinct.len() >= 2, "expected multiple scale buckets across blocks, got {distinct:?}");
     for workers in [1, 2, 4] {
-        let got: Vec<Batch> = DataLoader::new(ds.clone(), LoaderConfig { workers, ..base.clone() })
-            .unwrap()
-            .epoch(0)
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(got, sync_batches, "workers={workers}");
+        assert_eq!(
+            collect_epoch(&ds, LoaderConfig { workers, ..base.clone() }, 0),
+            sync_batches,
+            "workers={workers}"
+        );
     }
 }
 
 fn imbalanced_ds() -> Arc<dyn Dataset> {
     use crate::bbox::BBox;
-    // N = 36:
-    // - 0..25: common class 0
-    // - 25..29: rare class 1 (4/36 = 1/9 => at t=0.25, r_1 = 1.5)
-    // - 29: ultra-rare class 2 with 3 boxes of class 2 + 1 box of class 0 (1/36 => r_2 = 3.0)
-    // - 30..36: background (0 boxes => r = 1.0)
-    let mut samples = Vec::with_capacity(36);
-    for k in 0..36usize {
-        let mut data = vec![0u8; 32 * 32 * 3];
-        for (idx, px) in data.iter_mut().enumerate() {
-            *px = ((k * 29 + idx * 7) & 0xff) as u8;
-        }
-        let boxes = match k {
-            0..=24 => vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
-            25..=28 => vec![BBox::new(1, 0.4, 0.6, 0.25, 0.25)],
-            29 => vec![
-                BBox::new(2, 0.3, 0.3, 0.2, 0.2),
-                BBox::new(2, 0.7, 0.7, 0.2, 0.2),
-                BBox::new(2, 0.5, 0.5, 0.2, 0.2),
-                BBox::new(0, 0.2, 0.8, 0.15, 0.15),
-            ],
-            _ => Vec::new(),
-        };
-        samples.push(Sample { image: Image { width: 32, height: 32, data }, boxes, weights: None });
-    }
+    let samples = (0..36usize)
+        .map(|k| {
+            let data = (0..32 * 32 * 3).map(|idx| ((k * 29 + idx * 7) & 0xff) as u8).collect();
+            let boxes = match k {
+                0..=24 => vec![BBox::new(0, 0.5, 0.5, 0.3, 0.3)],
+                25..=28 => vec![BBox::new(1, 0.4, 0.6, 0.25, 0.25)],
+                29 => vec![
+                    BBox::new(2, 0.3, 0.3, 0.2, 0.2),
+                    BBox::new(2, 0.7, 0.7, 0.2, 0.2),
+                    BBox::new(2, 0.5, 0.5, 0.2, 0.2),
+                    BBox::new(0, 0.2, 0.8, 0.15, 0.15),
+                ],
+                _ => Vec::new(),
+            };
+            Sample { image: Image { width: 32, height: 32, data }, boxes, weights: None }
+        })
+        .collect();
     Arc::new(InMemoryDataset {
         samples,
         classes: ["common", "rare", "ultra"].map(String::from).into(),
@@ -91,25 +87,18 @@ fn imbalanced_ds() -> Arc<dyn Dataset> {
 #[test]
 fn rfs_disabled_parity_validation_and_val_canvas_rejection() {
     let ds = imbalanced_ds();
-    let default_cfg = LoaderConfig {
-        batch_size: 4,
-        imgsz: 64,
-        workers: 2,
-        seed: 11,
-        augment: Some(crate::augment::AugmentConfig::default()),
-        ..Default::default()
-    };
+    let default_cfg = lcfg(4, 64, 2, 11, Some(crate::augment::AugmentConfig::default()));
     let a = DataLoader::new(ds.clone(), default_cfg.clone()).unwrap();
     let b =
         DataLoader::new(ds.clone(), LoaderConfig { repeat_factor_t: 0.0, ..default_cfg.clone() }).unwrap();
-    assert_eq!((a.epoch_len(), a.batches_per_epoch()), (36, 9));
-    assert_eq!((b.epoch_len(), b.batches_per_epoch()), (36, 9));
+    assert_eq!((a.epoch_len(), a.batches_per_epoch(), b.epoch_len(), b.batches_per_epoch()), (36, 9, 36, 9));
     for e in 0..3 {
         assert_eq!(a.order(e), b.order(e));
     }
-    let ba: Vec<Batch> = a.epoch(0).map(Result::unwrap).collect();
-    let bb: Vec<Batch> = b.epoch(0).map(Result::unwrap).collect();
-    assert_eq!(ba, bb);
+    assert_eq!(
+        a.epoch(0).map(Result::unwrap).collect::<Vec<_>>(),
+        b.epoch(0).map(Result::unwrap).collect::<Vec<_>>()
+    );
 
     for bad in [-0.001_f32, -1.0, 1.001, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let err = DataLoader::new(ds.clone(), LoaderConfig { repeat_factor_t: bad, ..default_cfg.clone() })
@@ -118,11 +107,11 @@ fn rfs_disabled_parity_validation_and_val_canvas_rejection() {
         assert!(err.to_string().contains("repeat_factor_t"), "bad={bad}: {err}");
     }
 
-    // Validation canvas loaders must stay 1:1 with dataset order and reject repeat_factor_t > 0.
     let val_rfs = LoaderConfig { repeat_factor_t: 0.01, ..LoaderConfig::val(2, 64) };
     assert!(DataLoader::new_val_canvases(ds.clone(), val_rfs.clone(), vec![[64, 64]; ds.len()]).is_err());
-    let val_rfs_b1 = LoaderConfig { batch_size: 1, ..val_rfs };
-    assert!(DataLoader::new_val_by_image(ds, val_rfs_b1, |_| [64, 64]).is_err());
+    assert!(
+        DataLoader::new_val_by_image(ds, LoaderConfig { batch_size: 1, ..val_rfs }, |_| [64, 64]).is_err()
+    );
 }
 
 #[test]
@@ -136,45 +125,30 @@ fn rfs_constant_epoch_distinct_duplicate_aug_worker_and_shard_parity() {
         translate: 0.1,
         ..Default::default()
     };
-    let base = LoaderConfig {
-        batch_size: 6,
-        imgsz: 64,
-        workers: 0,
-        seed: 19,
-        augment: Some(aug),
-        repeat_factor_t: 0.25,
-        ..Default::default()
-    };
+    let base = LoaderConfig { repeat_factor_t: 0.25, ..lcfg(6, 64, 0, 19, Some(aug)) };
     let loader_sync = DataLoader::new(ds.clone(), base.clone()).unwrap();
-    // Exact RFS epoch_len = 25*1 + 4*1 + 1*3 + 6*1 + floor(4*0.5) = 40; ceil(40 / 6) = 7 batches.
     assert_eq!((loader_sync.epoch_len(), loader_sync.batches_per_epoch()), (40, 7));
 
-    // Constant length across 10 epochs and empirical average matches exact Gupta factors.
     let mut counts = vec![0usize; 36];
     for e in 0..200u32 {
         let ord = loader_sync.order(e);
-        assert_eq!(ord.len(), 40, "epoch {e} length must stay constant");
+        assert_eq!(ord.len(), 40);
         if e < 10 {
-            assert_eq!(ord.iter().filter(|&&i| i == 29).count(), 3, "ultra-rare appears 3x every epoch");
+            assert_eq!(ord.iter().filter(|&&i| i == 29).count(), 3);
         }
-        for i in ord {
-            counts[i] += 1;
-        }
+        ord.into_iter().for_each(|i| counts[i] += 1);
     }
     for (i, &cnt) in counts.iter().enumerate() {
-        let avg = cnt as f64 / 200.0;
         match i {
             0..=24 | 30..=35 => assert_eq!(cnt, 200, "image {i}"),
-            25..=28 => assert!((avg - 1.5).abs() < 0.12, "rare image {i}: avg={avg:.3}"),
+            25..=28 => assert!((cnt as f64 / 200.0 - 1.5).abs() < 0.12, "rare image {i}"),
             29 => assert_eq!(cnt, 600, "ultra-rare image 29"),
             _ => unreachable!(),
         }
     }
 
-    // Duplicate copies of image 29 within epoch 0 receive distinct augmentation RNG streams (`pos`).
     let e0_sync: Vec<Batch> = loader_sync.epoch(0).map(Result::unwrap).collect();
-    assert_eq!(e0_sync.len(), 7);
-    assert_eq!(e0_sync.iter().map(Batch::len).sum::<usize>(), 40);
+    assert_eq!((e0_sync.len(), e0_sync.iter().map(Batch::len).sum::<usize>()), (7, 40));
     let mut copy_pixels: Vec<Vec<f32>> = Vec::new();
     for b in &e0_sync {
         let slot_len = 3 * b.shape[2] * b.shape[3];
@@ -188,31 +162,19 @@ fn rfs_constant_epoch_distinct_duplicate_aug_worker_and_shard_parity() {
     assert!(
         copy_pixels[0] != copy_pixels[1]
             && copy_pixels[1] != copy_pixels[2]
-            && copy_pixels[0] != copy_pixels[2],
-        "duplicate copies in the same epoch must receive distinct augmentation RNG streams"
+            && copy_pixels[0] != copy_pixels[2]
     );
 
-    // Bit-identical batches across workers == 0 vs 4, u8_images, CacheMode::Ram, and epoch_shard.
     let loader_par = DataLoader::new(ds.clone(), LoaderConfig { workers: 4, ..base.clone() }).unwrap();
     assert_eq!(loader_par.epoch(0).map(Result::unwrap).collect::<Vec<_>>(), e0_sync);
-
-    let loader_ram =
-        DataLoader::new(ds.clone(), LoaderConfig { workers: 4, cache: CacheMode::Ram, ..base.clone() })
-            .unwrap();
-    assert_eq!(loader_ram.epoch(0).map(Result::unwrap).collect::<Vec<_>>(), e0_sync);
-
-    let u8_sync: Vec<Batch> = DataLoader::new(ds.clone(), LoaderConfig { u8_images: true, ..base.clone() })
-        .unwrap()
-        .epoch(1)
-        .map(Result::unwrap)
-        .collect();
-    let u8_par: Vec<Batch> =
-        DataLoader::new(ds.clone(), LoaderConfig { workers: 4, u8_images: true, ..base.clone() })
-            .unwrap()
-            .epoch(1)
-            .map(Result::unwrap)
-            .collect();
-    assert_eq!(u8_sync, u8_par);
+    assert_eq!(
+        collect_epoch(&ds, LoaderConfig { workers: 4, cache: CacheMode::Ram, ..base.clone() }, 0),
+        e0_sync
+    );
+    assert_eq!(
+        collect_epoch(&ds, LoaderConfig { u8_images: true, ..base.clone() }, 1),
+        collect_epoch(&ds, LoaderConfig { workers: 4, u8_images: true, ..base }, 1)
+    );
 
     let flat = |batches: Vec<Batch>| {
         let (mut px, mut idx) = (Vec::new(), Vec::new());

@@ -56,6 +56,31 @@ impl Reservation {
             }
         }
     }
+
+    /// Reserves `need` bytes from the shared process-wide RAM cache budget, returning a descriptive config error if
+    /// it does not fit in [`RAM_CACHE_SHARE`] of [`available_memory`].
+    pub(crate) fn take_shared(
+        need: u64,
+        prefix: &str,
+        detail: &str,
+        avail_label: &str,
+        hint: &str,
+    ) -> Result<Self> {
+        let free = available_memory();
+        Self::take(&RESERVED, need, free).map_err(|others| {
+            let held = if others > 0 {
+                format!(" (other RAM caches of this process hold {})", gib(others))
+            } else {
+                String::new()
+            };
+            DataError::Config(format!(
+                "{prefix} needs {} {detail}, more than {:.0}% of the {} {avail_label}{held}; {hint}",
+                gib(need),
+                RAM_CACHE_SHARE * 100.0,
+                gib(free)
+            ))
+        })
+    }
 }
 
 impl Drop for Reservation {
@@ -346,27 +371,18 @@ impl RamCache {
 
     fn new_inner(ds: &dyn Dataset, resize: CacheResize, fallback: [u32; 2]) -> Result<Self> {
         let need = ram_cache_bytes_inner(ds, resize, fallback);
-        let free = available_memory();
-        let reserved = Reservation::take(&RESERVED, need, free).map_err(|others| {
-            let held = if others > 0 {
-                format!(" (other RAM caches of this process hold {})", gib(others))
-            } else {
-                String::new()
-            };
-            let size_note = match resize {
-                CacheResize::LongSide(sz) => format!("at imgsz {sz}"),
-                CacheResize::FitRect([ow, oh]) => format!("at size {ow}x{oh}"),
-                CacheResize::None => "at full decoded resolution (multi-scale)".to_string(),
-            };
-            DataError::Config(format!(
-                "--cache ram needs {} for {} images {size_note}, more than {:.0}% of the {} of memory available \
-                 to this process{held}; train without --cache, with a smaller --imgsz, or on fewer images",
-                gib(need),
-                ds.len(),
-                RAM_CACHE_SHARE * 100.0,
-                gib(free)
-            ))
-        })?;
+        let size_note = match resize {
+            CacheResize::LongSide(sz) => format!("at imgsz {sz}"),
+            CacheResize::FitRect([ow, oh]) => format!("at size {ow}x{oh}"),
+            CacheResize::None => "at full decoded resolution (multi-scale)".to_string(),
+        };
+        let reserved = Reservation::take_shared(
+            need,
+            "--cache ram",
+            &format!("for {} images {size_note}", ds.len()),
+            "of memory available to this process",
+            "train without --cache, with a smaller --imgsz, or on fewer images",
+        )?;
         Ok(RamCache { resize, slots: (0..ds.len()).map(|_| OnceLock::new()).collect(), _reserved: reserved })
     }
 

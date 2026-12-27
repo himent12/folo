@@ -129,21 +129,16 @@ impl FrameBox {
                 (mapped.w > 0.0 && mapped.h > 0.0).then_some(FrameBox::from_bbox(mapped))
             }
             ResizeMode::CenterCrop => {
-                let ([ow, oh], [tw, th]) = (orig_size, target_size);
-                let scale = (tw as f64 / ow as f64).max(th as f64 / oh as f64);
-                let (rw, rh) = (
-                    ((ow as f64 * scale).round() as u32).max(tw),
-                    ((oh as f64 * scale).round() as u32).max(th),
-                );
-                let (ox, oy) = (((rw - tw) / 2) as f32, ((rh - th) / 2) as f32);
-                let (rwf, rhf, twf, thf) = (rw as f32, rh as f32, tw as f32, th as f32);
+                let ([rw, rh], [ox, oy]) = crate::world::augment::center_crop_geom(orig_size, target_size);
+                let (rwf, rhf, twf, thf) =
+                    (rw as f32, rh as f32, target_size[0] as f32, target_size[1] as f32);
                 let [nx0, ny0, nx1, ny1] = self.to_bbox().xyxy();
                 Self::from_xyxy(
                     self.class_id,
-                    ((nx0 * rwf - ox) / twf).clamp(0.0, 1.0),
-                    ((ny0 * rhf - oy) / thf).clamp(0.0, 1.0),
-                    ((nx1 * rwf - ox) / twf).clamp(0.0, 1.0),
-                    ((ny1 * rhf - oy) / thf).clamp(0.0, 1.0),
+                    ((nx0 * rwf - ox as f32) / twf).clamp(0.0, 1.0),
+                    ((ny0 * rhf - oy as f32) / thf).clamp(0.0, 1.0),
+                    ((nx1 * rwf - ox as f32) / twf).clamp(0.0, 1.0),
+                    ((ny1 * rhf - oy as f32) / thf).clamp(0.0, 1.0),
                 )
             }
         }

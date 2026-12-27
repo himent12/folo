@@ -5,7 +5,7 @@ use crate::world::bail_fmt;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::WorldImportConfig;
 use crate::world::import::log::{ParsedLog, RawAction, TimestampAlignMode};
-use crate::world::types::{ActionSpace, DoneFlag};
+use crate::world::types::ActionSpace;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Upper bound on inferred discrete action space size when no explicit [`ActionSpace`] is given.
@@ -194,12 +194,7 @@ pub(crate) fn resolve_action_space_and_transitions(
     for (ep_idx, log) in logs.iter().enumerate() {
         let recs = &log.records;
         let ep_perm = perms.get(ep_idx).and_then(|p| p.as_deref());
-        let mut actions_discrete =
-            if space.is_discrete() { Vec::with_capacity(recs.len()) } else { Vec::new() };
-        let mut actions_continuous =
-            if space.is_continuous() { Vec::with_capacity(recs.len() * space.size()) } else { Vec::new() };
-        let mut rewards = has_rewards.then(|| Vec::with_capacity(recs.len()));
-        let mut dones = has_dones.then(|| Vec::with_capacity(recs.len()));
+        let mut tr = EpisodeTransitions::with_capacity(&space, recs.len(), has_rewards, has_dones);
 
         for (step_idx, rec) in recs.iter().enumerate() {
             let serr = |msg: String| DataError::Format(format!("episode #{ep_idx} step {step_idx}: {msg}"));
@@ -235,7 +230,7 @@ pub(crate) fn resolve_action_space_and_transitions(
                             )));
                         }
                     };
-                    actions_discrete.push(idx);
+                    tr.actions_discrete.push(idx);
                 }
                 ActionSpace::Continuous { dim, low, high, .. } => {
                     let mut vals: Vec<f32> = match &rec.action {
@@ -267,17 +262,12 @@ pub(crate) fn resolve_action_space_and_transitions(
                             )));
                         }
                     }
-                    actions_continuous.extend_from_slice(&vals);
+                    tr.actions_continuous.extend_from_slice(&vals);
                 }
             }
-            if let Some(ref mut rvec) = rewards {
-                rvec.push(rec.reward.unwrap_or(0.0));
-            }
-            if let Some(ref mut dvec) = dones {
-                dvec.push(rec.done.unwrap_or(DoneFlag::Running));
-            }
+            tr.push_rd(rec.reward, rec.done);
         }
-        all_transitions.push(EpisodeTransitions { actions_discrete, actions_continuous, rewards, dones });
+        all_transitions.push(tr);
     }
     Ok((space, all_transitions))
 }

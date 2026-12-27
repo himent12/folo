@@ -4,6 +4,7 @@ use super::{
     BatchAlloc, CacheMode, DataError, DataLoader, Dataset, DoneSample, LoaderConfig, Result, Shared, Slot,
 };
 use crate::Image;
+use crate::error::bail_cfg;
 use std::sync::Arc;
 
 type Select = dyn Fn(&Image) -> [u32; 2] + Send + Sync;
@@ -22,10 +23,9 @@ pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> {
         || cfg.vfm.is_some()
         || cfg.vfm_p4
     {
-        return Err(DataError::Config(
+        bail_cfg!(
             "validation canvases require unshuffled data without augmentation, RAM cache, multi-scale, repeat-factor sampling or VFM"
-                .into(),
-        ));
+        );
     }
     Ok(())
 }
@@ -47,7 +47,7 @@ impl DataLoader {
     ) -> Result<Self> {
         check_config(&cfg)?;
         if cfg.batch_size != 1 {
-            return Err(DataError::Config("sizing by image requires batch size 1".into()));
+            bail_cfg!("sizing by image requires batch size 1");
         }
         let side = cfg.imgsz;
         Self::new_inner(ds, cfg, [side; 2], Some(Canvases::ByImage(Box::new(select))))
@@ -62,9 +62,7 @@ impl Shared {
             let size = select(sample.image());
             // The loader checked the largest permitted allocation at construction.
             if !fits(size, self.cfg.imgsz) {
-                return Err(DataError::Config(format!(
-                    "invalid validation canvas {size:?} at index {index}"
-                )));
+                bail_cfg!("invalid validation canvas {size:?} at index {index}");
             }
             let alloc = BatchAlloc::new(1, size, self.cfg.u8_images, self.batch_pool.clone());
             let mut slot = Slot::new(Arc::new(alloc), 0);

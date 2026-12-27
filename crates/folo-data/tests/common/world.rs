@@ -3,13 +3,55 @@
 
 use super::{fep_header, save_img, world_manifest, write};
 use folo_data::world::{
-    ActionSpace, DoneFlag, EpisodeTransitions, EpisodeWrite, FepWriter, FrameBox, FrameCodec,
-    InMemoryEpisode, InMemoryWorldDataset, WORLD_MANIFEST_FILE, WorldCheckOptions, WorldSplits, WorldStorage,
-    check_world, encode_frame,
+    ActionSpace, DoneFlag, EnvConfig, EpisodeTransitions, EpisodeWrite, FepWriter, FrameBox, FrameCodec,
+    InMemoryEpisode, InMemoryWorldDataset, WORLD_MANIFEST_FILE, WorldBoxSidecar, WorldCheckOptions,
+    WorldSplits, WorldStorage, check_world, encode_frame,
 };
 use folo_data::{Image, ImageFormat, Split};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Shorthand constructor for [`FrameBox`].
+pub fn fb(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
+    FrameBox { class_id, cx, cy, w, h }
+}
+
+/// Shorthand constructor for a discrete [`ActionSpace`].
+pub fn disc(names: &[&str]) -> ActionSpace {
+    ActionSpace::Discrete { names: names.iter().map(|&s| s.into()).collect() }
+}
+
+/// Shorthand constructor for a continuous [`ActionSpace`].
+pub fn cont(names: &[&str], low: &[f32], high: &[f32]) -> ActionSpace {
+    ActionSpace::Continuous {
+        dim: names.len(),
+        names: names.iter().map(|&s| s.into()).collect(),
+        low: low.to_vec(),
+        high: high.to_vec(),
+    }
+}
+
+/// Shorthand constructor for [`EnvConfig`].
+pub fn env_cfg(resolution: [u32; 2], max_steps: u32, continuous: Option<bool>) -> EnvConfig {
+    EnvConfig { resolution, max_steps, continuous, ..Default::default() }
+}
+
+/// [`WorldSplits`] with only the `train` list populated.
+pub fn train_splits(paths: &[&str]) -> WorldSplits {
+    WorldSplits { train: paths.iter().map(|&s| s.into()).collect(), ..Default::default() }
+}
+
+/// Shorthand constructor for [`WorldBoxSidecar`].
+pub fn box_sidecar<K: Into<String>>(
+    classes: &[&str],
+    episodes: impl IntoIterator<Item = (K, Vec<Vec<FrameBox>>)>,
+) -> WorldBoxSidecar {
+    WorldBoxSidecar {
+        classes: classes.iter().map(|&s| s.into()).collect(),
+        episodes: episodes.into_iter().map(|(k, v)| (k.into(), v)).collect::<BTreeMap<_, _>>(),
+    }
+}
 
 /// Builds a synthetic tagged test frame with an inner colored rectangle.
 pub fn synth_frame(w: u32, h: u32, tag: u8) -> Image {

@@ -198,14 +198,19 @@ pub(crate) fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// Parses YOLO label text (see [`parse_line`]). Returns `Err((line, message))` for a broken file.
-pub(crate) fn parse_yolo(text: &str, num_classes: Option<usize>) -> Result<ParsedLabels, (usize, String)> {
-    let text = strip_bom(text);
-    let est = if text.is_empty() {
+/// Fast upper-bound estimate of non-empty lines in a YOLO label file.
+pub(crate) fn estimate_label_lines(text: &str) -> usize {
+    if text.is_empty() {
         0
     } else {
         (text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(text.len() / 9 + 1)
-    };
+    }
+}
+
+/// Parses YOLO label text (see [`parse_line`]). Returns `Err((line, message))` for a broken file.
+pub(crate) fn parse_yolo(text: &str, num_classes: Option<usize>) -> Result<ParsedLabels, (usize, String)> {
+    let text = strip_bom(text);
+    let est = estimate_label_lines(text);
     let mut out = ParsedLabels {
         boxes: Vec::with_capacity(est),
         warnings: Vec::new(),

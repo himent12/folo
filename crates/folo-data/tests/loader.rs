@@ -4,26 +4,25 @@ mod common;
 
 use common::loader::{
     assert_unmap_batch_boxes, assert_workers_parity, collect_batches as collect, counting_ds, flaky,
-    flat_batches as flat, in_mem_ds, load_batches, permissive, rect_dataset,
+    flat_batches as flat, in_mem_ds, load_batches, loader_cfg, permissive, rect_dataset,
 };
 use common::*;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
-    AugmentConfig, BBox, Batch, CacheMode, DataLoader, Image, LoaderConfig, PAD_VALUE, Result, Rng, Sample,
-    Split, TrainTransform, multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
+    AugmentConfig, BBox, Batch, CacheMode, DataLoader, Image, LoaderConfig, PAD_VALUE, Result, Rng, Split,
+    TrainTransform, multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 fn cfg(workers: usize) -> LoaderConfig {
-    LoaderConfig {
-        batch_size: 4,
-        imgsz: 64,
+    loader_cfg(
+        4,
+        64,
         workers,
-        seed: 3,
-        augment: Some(AugmentConfig { degrees: 5.0, mixup: 0.3, ..AugmentConfig::default() }),
-        ..LoaderConfig::default()
-    }
+        3,
+        Some(AugmentConfig { degrees: 5.0, mixup: 0.3, ..AugmentConfig::default() }),
+    )
 }
 
 #[test]
@@ -345,14 +344,10 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
         let loader = DataLoader::new(
             ds.clone(),
             LoaderConfig {
-                batch_size: 4,
-                imgsz: 32,
-                workers,
                 u8_images,
                 shuffle: false,
-                augment: None,
                 prefetch_batches: 1,
-                ..Default::default()
+                ..loader_cfg(4, 32, workers, 0, None)
             },
         )
         .unwrap();
@@ -361,36 +356,41 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
             |b: &Batch| if u8_images { b.images_u8.as_ptr() as usize } else { b.images.as_ptr() as usize };
         let epoch0 = loader.epoch(0);
         let recycler = epoch0.recycler();
-        let mut first_epoch = Vec::new();
-        for batch in epoch0 {
-            let mut b = batch.unwrap();
-            reuses += usize::from(!seen.insert(ptr_of(&b)));
-            first_epoch.push(b.clone());
-            recycler.recycle_batch(&mut b);
-            assert!(b.images_u8.is_empty() && b.images.is_empty());
-        }
-        let mut second_epoch = Vec::new();
-        for batch in loader.epoch(1) {
-            let b = batch.unwrap();
-            reuses += usize::from(!seen.insert(ptr_of(&b)));
-            second_epoch.push(b.clone());
-            recycler.recycle_u8(b.images_u8);
-            recycler.recycle_f32(b.images);
-            let _literal = Batch {
-                images: Vec::new(),
-                images_u8: Vec::new(),
-                shape: b.shape,
-                targets: b.targets,
-                target_weights: b.target_weights,
-                meta: b.meta,
-                vfm_target: None,
-                vfm_mask: None,
-                vfm_shape: None,
-                vfm_p4_target: None,
-                vfm_p4_mask: None,
-                vfm_p4_shape: None,
-            };
-        }
+        let first_epoch: Vec<_> = epoch0
+            .map(|batch| {
+                let mut b = batch.unwrap();
+                reuses += usize::from(!seen.insert(ptr_of(&b)));
+                let snap = b.clone();
+                recycler.recycle_batch(&mut b);
+                assert!(b.images_u8.is_empty() && b.images.is_empty());
+                snap
+            })
+            .collect();
+        let second_epoch: Vec<_> = loader
+            .epoch(1)
+            .map(|batch| {
+                let b = batch.unwrap();
+                reuses += usize::from(!seen.insert(ptr_of(&b)));
+                let snap = b.clone();
+                recycler.recycle_u8(b.images_u8);
+                recycler.recycle_f32(b.images);
+                let _literal = Batch {
+                    images: Vec::new(),
+                    images_u8: Vec::new(),
+                    shape: b.shape,
+                    targets: b.targets,
+                    target_weights: b.target_weights,
+                    meta: b.meta,
+                    vfm_target: None,
+                    vfm_mask: None,
+                    vfm_shape: None,
+                    vfm_p4_target: None,
+                    vfm_p4_mask: None,
+                    vfm_p4_shape: None,
+                };
+                snap
+            })
+            .collect();
         assert_eq!(first_epoch, second_epoch, "workers={workers} u8={u8_images}");
         assert!(reuses >= 4, "reuses={reuses}");
     }
@@ -426,23 +426,15 @@ fn multi_scale_bounds_and_determinism() {
 #[test]
 fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
     let ds = rect_dataset(28);
+    let aug = Some(AugmentConfig {
+        copy_paste: 0.3,
+        blur_prob: 0.2,
+        gray_prob: 0.2,
+        erasing_prob: 0.2,
+        ..Default::default()
+    });
     for u8_images in [true, false] {
-        let base = LoaderConfig {
-            batch_size: 4,
-            imgsz: 128,
-            workers: 0,
-            seed: 17,
-            multi_scale: 0.5,
-            u8_images,
-            augment: Some(AugmentConfig {
-                copy_paste: 0.3,
-                blur_prob: 0.2,
-                gray_prob: 0.2,
-                erasing_prob: 0.2,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let base = LoaderConfig { multi_scale: 0.5, u8_images, ..loader_cfg(4, 128, 0, 17, aug) };
         let ref_e0 = assert_workers_parity(&ds, &base, &[1, 2, 4], 0);
         assert_eq!(ref_e0.len(), 7);
         let mut distinct_scales = std::collections::BTreeSet::new();
@@ -475,17 +467,8 @@ fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
     }
 
     for cache in [CacheMode::None, CacheMode::Ram] {
-        let ms_val = LoaderConfig {
-            batch_size: 4,
-            imgsz: 128,
-            workers: 2,
-            shuffle: false,
-            seed: 23,
-            augment: None,
-            multi_scale: 0.5,
-            cache,
-            ..Default::default()
-        };
+        let ms_val =
+            LoaderConfig { shuffle: false, multi_scale: 0.5, cache, ..loader_cfg(4, 128, 2, 23, None) };
         for (b_idx, b) in load_batches(&ds, ms_val, 0).iter().enumerate() {
             let s = multi_scale_imgsz(128, 0.5, 23, 0, b_idx);
             assert_eq!(b.shape[2..], [s as usize, s as usize]);
@@ -495,29 +478,21 @@ fn multi_scale_loader_determinism_boxes_pooling_and_ram_cache() {
 
     let tiny_ds = in_mem_ds(
         (0..4)
-            .map(|k| Sample {
-                image: Image {
-                    width: 13,
-                    height: 6,
-                    data: (0..13 * 6 * 3).map(|i| ((i * 31 + k * 17) & 0xff) as u8).collect(),
-                },
-                boxes: vec![BBox::new((k % 2) as u32, 0.5, 0.5, 0.4, 0.4)],
-                weights: None,
+            .map(|k| {
+                sample(
+                    Image {
+                        width: 13,
+                        height: 6,
+                        data: (0..13 * 6 * 3).map(|i| ((i * 31 + k * 17) & 0xff) as u8).collect(),
+                    },
+                    vec![BBox::new((k % 2) as u32, 0.5, 0.5, 0.4, 0.4)],
+                )
             })
             .collect(),
         &["a", "b"],
         Split::Train,
     );
-    let ms_cfg = LoaderConfig {
-        batch_size: 2,
-        imgsz: 128,
-        workers: 0,
-        shuffle: false,
-        seed: 5,
-        augment: None,
-        multi_scale: 0.5,
-        ..Default::default()
-    };
+    let ms_cfg = LoaderConfig { shuffle: false, multi_scale: 0.5, ..loader_cfg(2, 128, 0, 5, None) };
     assert_eq!(
         load_batches(&tiny_ds, ms_cfg.clone(), 0),
         load_batches(&tiny_ds, LoaderConfig { cache: CacheMode::Ram, ..ms_cfg }, 0)
@@ -560,11 +535,7 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
     assert_unmap_batch_boxes(&vb, ds.as_ref(), 512, 288, 1e-3);
 
     let bar_ds = in_mem_ds(
-        vec![Sample {
-            image: Image::new(640, 640, [20, 200, 40]),
-            boxes: vec![BBox::new(0, 0.5, 0.5, 0.25, 0.25)],
-            weights: None,
-        }],
+        vec![sample(Image::new(640, 640, [20, 200, 40]), vec![BBox::new(0, 0.5, 0.5, 0.25, 0.25)])],
         &["obj"],
         Split::Val,
     );
@@ -648,16 +619,10 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         ..AugmentConfig::default()
     };
     let mk = |workers, u8_images, cache| LoaderConfig {
-        batch_size: 3,
-        imgsz: 640,
-        workers,
-        shuffle: true,
-        seed: 77,
-        augment: Some(full_aug),
         epochs: 10,
         u8_images,
         cache,
-        ..LoaderConfig::default()
+        ..loader_cfg(3, 640, workers, 77, Some(full_aug))
     };
     let rect_epoch = |w, u8_im, cache, ep| {
         collect(&DataLoader::new_rect(ds.clone(), mk(w, u8_im, cache), size).unwrap(), ep)
@@ -682,14 +647,8 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         assert_f32_bits_eq(&bf.images, &want_f32, "u8 vs f32 rect");
     }
 
-    let sq_cfg = LoaderConfig {
-        batch_size: 2,
-        imgsz: 64,
-        workers: 2,
-        seed: 9,
-        multi_scale: 0.25,
-        ..Default::default()
-    };
+    let sq_cfg =
+        LoaderConfig { multi_scale: 0.25, ..loader_cfg(2, 64, 2, 9, Some(AugmentConfig::default())) };
     assert_eq!(
         collect(&DataLoader::new_rect(ds.clone(), sq_cfg.clone(), [64, 64]).unwrap(), 0),
         load_batches(&ds, sq_cfg.clone(), 0)

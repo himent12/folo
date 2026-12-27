@@ -166,28 +166,19 @@ fn export_coco_modes_determinism_validation_decoy_and_symlink() {
     // Invalid inputs rejected before writing.
     let mut ds_1 = open(&src).unwrap();
     ds_1.val = FileDataset::new(Split::Val, ds_1.classes.clone(), vec![]);
-    assert_err_uncreated(
-        export_coco(
-            &ds_1,
-            &t.join("no-val"),
-            &CocoExportOptions { splits: vec![Split::Val], ..Default::default() },
-        ),
-        &t.join("no-val"),
-    );
     let occ = t.join("occ");
     write(&occ.join("keep.txt"), "hi");
     assert!(export_coco(&ds_1, &occ, &CocoExportOptions::default()).is_err());
     let mut bad_cls = ds_1.clone();
     bad_cls.classes.clear();
-    assert_err_uncreated(
-        export_coco(&bad_cls, &t.join("bad-cls"), &CocoExportOptions::default()),
-        &t.join("bad-cls"),
-    );
     let ds_nan = with_train_box(&ds_1, vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)]);
-    assert_err_uncreated(
-        export_coco(&ds_nan, &t.join("bad-nan"), &CocoExportOptions::default()),
-        &t.join("bad-nan"),
-    );
+    for (ds, tag, opts) in [
+        (&ds_1, "no-val", CocoExportOptions { splits: vec![Split::Val], ..Default::default() }),
+        (&bad_cls, "bad-cls", CocoExportOptions::default()),
+        (&ds_nan, "bad-nan", CocoExportOptions::default()),
+    ] {
+        assert_err_uncreated(export_coco(ds, &t.join(tag), &opts), &t.join(tag));
+    }
 
     // Reference mode decoy disambiguation & missing source error.
     let dsrc = t.join("work/pictures");
@@ -348,40 +339,29 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     let occ = t.join("v-occ");
     write(&occ.join("keep.txt"), "x");
     assert!(export_voc(&ds1, &occ, &VocExportOptions::default()).is_err());
-    assert_err_uncreated(
-        export_voc(
-            &ds1,
-            &t.join("v-no-val"),
-            &VocExportOptions { splits: vec![Split::Val], ..Default::default() },
-        ),
-        &t.join("v-no-val"),
-    );
+    let reject_voc = |ds: &folo_data::LoadedDataset, tag: &str, opts: &VocExportOptions| {
+        assert_err_uncreated(export_voc(ds, &t.join(tag), opts), &t.join(tag));
+    };
+    reject_voc(&ds1, "v-no-val", &VocExportOptions { splits: vec![Split::Val], ..Default::default() });
     for bad in ["", " lead", "a\nb", "bad\x01c", "\u{feff}dog"] {
         let mut bd = ds1.clone();
         bd.classes = vec![bad.into()];
-        assert_err_uncreated(
-            export_voc(&bd, &t.join("v-bad-cls"), &VocExportOptions::default()),
-            &t.join("v-bad-cls"),
-        );
+        reject_voc(&bd, "v-bad-cls", &VocExportOptions::default());
     }
     let mut dup = ds1.clone();
     dup.classes = vec!["car".into(), "car".into()];
-    assert_err_uncreated(export_voc(&dup, &t.join("v-dup"), &VocExportOptions::default()), &t.join("v-dup"));
+    reject_voc(&dup, "v-dup", &VocExportOptions::default());
     for bf in ["", " pad", "a\nb", "bad\x07"] {
-        assert_err_uncreated(
-            export_voc(
-                &ds1,
-                &t.join("v-bf"),
-                &VocExportOptions { folder: Some(bf.into()), ..Default::default() },
-            ),
-            &t.join("v-bf"),
-        );
+        reject_voc(&ds1, "v-bf", &VocExportOptions { folder: Some(bf.into()), ..Default::default() });
     }
     let mut oob = ds1.clone();
     oob.classes.clear();
-    assert_err_uncreated(export_voc(&oob, &t.join("v-oob"), &VocExportOptions::default()), &t.join("v-oob"));
-    let nd = with_train_box(&ds1, vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)]);
-    assert_err_uncreated(export_voc(&nd, &t.join("v-nan"), &VocExportOptions::default()), &t.join("v-nan"));
+    reject_voc(&oob, "v-oob", &VocExportOptions::default());
+    reject_voc(
+        &with_train_box(&ds1, vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)]),
+        "v-nan",
+        &VocExportOptions::default(),
+    );
 
     // Long colliding stems + leading BOM filename.
     let lb = t.join("long_bom");

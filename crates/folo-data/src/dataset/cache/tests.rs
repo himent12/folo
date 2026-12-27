@@ -148,9 +148,7 @@ fn coco(root: &Path) {
 fn yolo_cache_invalidation_probes_guard_and_min_files() {
     let e = Env::new("yolo", yolo);
     let plain = e.plain();
-    assert_eq!(e.cached(), plain);
-    assert!(std::fs::read_dir(&*e.cache).unwrap().count() >= 2);
-    assert_eq!(e.cached(), plain);
+    assert!(e.cached() == plain && std::fs::read_dir(&*e.cache).unwrap().count() >= 2 && e.cached() == plain);
 
     let label = e.data.join("labels/train/0.txt");
     rewrite_same_mtime(&label, "1 0.5 0.5 0.2 0.1\n");
@@ -167,9 +165,8 @@ fn yolo_cache_invalidation_probes_guard_and_min_files() {
     let img = e2.data.join("images/train/0.png");
     padded_png(&img, 20, 10, 4096);
     age(&img);
-    let p2 = e2.plain();
+    let (p2, mt) = (e2.plain(), mtime(&img));
     assert_eq!(e2.cached(), p2);
-    let mt = mtime(&img);
     padded_png(&img, 33, 17, 4096);
     set_mtime(&img, mt);
     assert!(e2.plain() != p2 && e2.cached() == p2);
@@ -188,10 +185,10 @@ fn yolo_cache_invalidation_probes_guard_and_min_files() {
         guarded.dir.is_none()
             && !guarded.list
             && Settings::new(Some(e3.cache.to_path_buf()), false).dir.is_some()
+            && open(&e3.data, Settings { min_files: 1, ..guarded }) == e3.plain()
+            && open(&e3.data, Settings { min_files: 1000, ..e3.settings() }) == e3.plain()
+            && std::fs::read_dir(&*e3.cache).unwrap().count() == 0
     );
-    assert_eq!(open(&e3.data, Settings { min_files: 1, ..guarded }), e3.plain());
-    assert_eq!(open(&e3.data, Settings { min_files: 1000, ..e3.settings() }), e3.plain());
-    assert_eq!(std::fs::read_dir(&*e3.cache).unwrap().count(), 0);
 }
 
 #[test]

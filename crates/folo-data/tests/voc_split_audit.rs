@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_ds, assert_err_uncreated, assert_splits_boxes_close, voc_xml, write, write_png,
-    write_voc_item, write_yolo_ds, write_yolo_item,
+    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, assert_splits_boxes_close, voc_xml, write,
+    write_png, write_voc_item, write_yolo_ds, write_yolo_item,
 };
 use folo_data::check::{CheckKind, CheckOptions, check};
 use folo_data::convert::convert;
@@ -65,37 +65,19 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
 
     let b0 = ds.train.boxes(0);
     assert_eq!(b0.len(), 3);
-    assert!(
-        b0[0].class == 0
-            && approx(b0[0].cx, 0.3)
-            && approx(b0[0].cy, 0.3)
-            && approx(b0[0].w, 0.4)
-            && approx(b0[0].h, 0.4)
-    );
-    assert!(
-        b0[1].class == 1
-            && approx(b0[1].cx, 0.5)
-            && approx(b0[1].cy, 0.5)
-            && approx(b0[1].w, 1.0)
-            && approx(b0[1].h, 1.0)
-    );
+    for (bx, cls, [cx, cy, w, h]) in [(b0[0], 0, [0.3, 0.3, 0.4, 0.4]), (b0[1], 1, [0.5, 0.5, 1.0, 1.0])] {
+        assert!(
+            bx.class == cls && approx(bx.cx, cx) && approx(bx.cy, cy) && approx(bx.w, w) && approx(bx.h, h)
+        );
+    }
     assert!(b0[2].class == 1 && approx(b0[2].w, 0.01) && approx(b0[2].h, 0.02));
-    assert_eq!(ds.train.image_size(1), Some((80, 40)));
-    assert!(ds.val.boxes(0).is_empty());
+    assert!(ds.train.image_size(1) == Some((80, 40)) && ds.val.boxes(0).is_empty());
 
-    let zb = open_voc_with(
-        r,
-        &VocOptions { include_difficult: true, verify_images: true, coord_mode: VocCoordMode::ZeroBased },
-    )
-    .unwrap();
-    assert_eq!(zb.train.boxes(0).len(), 2);
-    assert!(approx(zb.train.boxes(0)[0].w, 0.39));
+    let zb =
+        open_voc_with(r, &VocOptions { coord_mode: VocCoordMode::ZeroBased, ..Default::default() }).unwrap();
+    assert!(zb.train.boxes(0).len() == 2 && approx(zb.train.boxes(0)[0].w, 0.39));
 
-    let no_diff = open_voc_with(
-        r,
-        &VocOptions { include_difficult: false, verify_images: true, coord_mode: VocCoordMode::OneBased },
-    )
-    .unwrap();
+    let no_diff = open_voc_with(r, &VocOptions { include_difficult: false, ..Default::default() }).unwrap();
     assert_eq!(
         (no_diff.classes, no_diff.train.boxes(0).len(), no_diff.train.boxes(0)[0].class),
         (ds.classes.clone(), 2, 0)
@@ -189,10 +171,10 @@ fn voc_trainval_fallback_colocated_split_dirs_stem_only_and_unfinished_marker() 
     assert_eq!((ds.format, ds.split_sizes()), (Format::Voc, [1, 0, 0]));
     let single = open(flat.join("img.xml")).unwrap();
     assert_eq!((single.format, single.split_sizes()), (Format::Voc, [1, 0, 0]));
-    let err = open_with(flat.join("img.xml"), &OpenOptions { format: Format::Yolo, verify_images: true })
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("is a Pascal VOC .xml file, not YOLO"), "{err}");
+    assert_err_contains(
+        open_with(flat.join("img.xml"), &OpenOptions { format: Format::Yolo, verify_images: true }),
+        "is a Pascal VOC .xml file, not YOLO",
+    );
 
     let other = t.join("not-voc");
     write(&other.join("pom.xml"), "<project><modelVersion>4.0.0</modelVersion></project>");
@@ -266,8 +248,7 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
             "invalid <difficult>",
         ),
     ] {
-        let err = parse_voc_xml(xml).unwrap_err();
-        assert!(err.contains(needle), "{err}");
+        assert_err_contains(parse_voc_xml(xml), needle);
     }
 
     let t = TempDir::new("voc-check");

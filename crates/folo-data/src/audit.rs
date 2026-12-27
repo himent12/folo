@@ -266,27 +266,20 @@ pub fn audit_dataset(dataset: &LoadedDataset) -> AuditReport {
     audit_dataset_with(dataset, &AuditOptions::default())
 }
 
-pub(crate) struct ScannedImage {
+pub(crate) struct ScannedOk {
     pub(crate) split: Split,
     pub(crate) index: usize,
     pub(crate) path: PathBuf,
-    pub(crate) content: std::result::Result<ScannedContent, String>,
+    pub(crate) byte_key: (u128, u64),
+    pub(crate) dhash: Option<u64>,
+    pub(crate) size: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DecodedDhash {
-    pub(crate) dhash: u64,
-    pub(crate) size: (u32, u32),
-}
-
-pub(crate) struct ScannedContent {
-    pub(crate) digest: u128,
-    pub(crate) bytes: u64,
-    pub(crate) perceptual: Option<std::result::Result<DecodedDhash, String>>,
-}
-
-/// Scans every image in `dataset` in parallel for 128-bit byte hash and optional `dHash` + dimensions.
-pub(crate) fn scan_dataset_images(dataset: &LoadedDataset, perceptual: bool) -> Vec<ScannedImage> {
+/// Scans every image in `dataset` in parallel and partitions results into readable entries and unreadable errors.
+pub(crate) fn collect_scanned_images(
+    dataset: &LoadedDataset,
+    perceptual: bool,
+) -> (Vec<ScannedOk>, Vec<UnreadableImage>) {
     let entries: Vec<(Split, usize, &Path)> = Split::ALL
         .into_iter()
         .flat_map(|s| {
@@ -294,82 +287,92 @@ pub(crate) fn scan_dataset_images(dataset: &LoadedDataset, perceptual: bool) -> 
         })
         .collect();
 
-    if !perceptual {
-        return entries
+    type ByteKey = (u128, u64);
+    type PerceptualInfo = (u64, (u32, u32));
+    type ScanOutcome =
+        std::result::Result<(ByteKey, Option<std::result::Result<PerceptualInfo, String>>), String>;
+
+    let raw: Vec<(Split, usize, PathBuf, ScanOutcome)> = if !perceptual {
+        entries
             .par_iter()
             .map_init(
                 || vec![0u8; 64 * 1024],
                 |buf, &(split, index, path)| {
-                    let content = hash128_file_with_buf(path, buf)
-                        .map(|(digest, bytes)| ScannedContent { digest, bytes, perceptual: None })
-                        .map_err(|e| e.to_string());
-                    ScannedImage { split, index, path: path.to_path_buf(), content }
+                    let content =
+                        hash128_file_with_buf(path, buf).map(|key| (key, None)).map_err(|e| e.to_string());
+                    (split, index, path.to_path_buf(), content)
                 },
             )
-            .collect();
-    }
-
-    // Cache successful `DecodedDhash` by `(digest, len)` so byte-identical copies skip re-decoding.
-    let cache: std::sync::Mutex<HashMap<(u128, u64), DecodedDhash>> = std::sync::Mutex::new(HashMap::new());
-    entries
-        .par_iter()
-        .map(|&(split, index, path)| {
-            let content = crate::guard::check(path)
-                .and_then(|_| std::fs::read(path))
-                .map_err(|e| e.to_string())
-                .map(|raw| {
-                    let key = (hash128(&raw), raw.len() as u64);
-                    let decoded = match cache.lock().ok().and_then(|m| m.get(&key).copied()) {
-                        Some(v) => Ok(v),
-                        None => {
-                            let res = crate::par::serial(|| {
-                                crate::image::decode_with_path(&raw, path)
-                                    .map(|img| DecodedDhash {
-                                        dhash: dhash_image(&img),
-                                        size: (img.width, img.height),
-                                    })
-                                    .map_err(|e| e.to_string())
-                            });
-                            if let Ok(v) = res
-                                && let Ok(mut m) = cache.lock()
-                            {
-                                m.insert(key, v);
+            .collect()
+    } else {
+        let cache: std::sync::Mutex<HashMap<ByteKey, PerceptualInfo>> = std::sync::Mutex::new(HashMap::new());
+        entries
+            .par_iter()
+            .map(|&(split, index, path)| {
+                let content = crate::guard::check(path)
+                    .and_then(|_| std::fs::read(path))
+                    .map_err(|e| e.to_string())
+                    .map(|raw| {
+                        let key = (hash128(&raw), raw.len() as u64);
+                        let decoded = match cache.lock().ok().and_then(|m| m.get(&key).copied()) {
+                            Some(v) => Ok(v),
+                            None => {
+                                let res = crate::par::serial(|| {
+                                    crate::image::decode_with_path(&raw, path)
+                                        .map(|img| (dhash_image(&img), (img.width, img.height)))
+                                        .map_err(|e| e.to_string())
+                                });
+                                if let Ok(v) = res
+                                    && let Ok(mut m) = cache.lock()
+                                {
+                                    m.insert(key, v);
+                                }
+                                res
                             }
-                            res
-                        }
-                    };
-                    ScannedContent { digest: key.0, bytes: key.1, perceptual: Some(decoded) }
-                });
-            ScannedImage { split, index, path: path.to_path_buf(), content }
-        })
-        .collect()
+                        };
+                        (key, Some(decoded))
+                    });
+                (split, index, path.to_path_buf(), content)
+            })
+            .collect()
+    };
+
+    let (mut ok, mut unreadable) = (Vec::with_capacity(raw.len()), Vec::new());
+    for (split, index, path, content) in raw {
+        match content {
+            Ok((byte_key, perceptual)) => {
+                let (dhash, size) = match perceptual {
+                    Some(Ok((d, s))) => (Some(d), Some(s)),
+                    Some(Err(message)) => {
+                        unreadable.push(UnreadableImage { split, index, path: path.clone(), message });
+                        (None, None)
+                    }
+                    None => (None, None),
+                };
+                ok.push(ScannedOk { split, index, path, byte_key, dhash, size });
+            }
+            Err(message) => unreadable.push(UnreadableImage { split, index, path, message }),
+        }
+    }
+    (ok, unreadable)
 }
 
 /// Audits an opened [`LoadedDataset`] with configurable options (exact byte hashing plus optional `dHash` clustering).
 pub fn audit_dataset_with(dataset: &LoadedDataset, opts: &AuditOptions) -> AuditReport {
-    let (mut unreadable, mut group_order, mut perceptual_entries) = (Vec::new(), Vec::new(), Vec::new());
+    let (scanned, unreadable) = collect_scanned_images(dataset, opts.perceptual);
+    let mut group_order = Vec::new();
     let mut groups: HashMap<(u128, u64), Vec<AuditImageRef>> = HashMap::new();
-
-    for ScannedImage { split, index, path, content } in scan_dataset_images(dataset, opts.perceptual) {
-        match content {
-            Ok(ScannedContent { digest, bytes, perceptual }) => {
-                let key = (digest, bytes);
-                groups
-                    .entry(key)
-                    .or_insert_with(|| {
-                        group_order.push(key);
-                        Vec::new()
-                    })
-                    .push(AuditImageRef { split, index, path: path.clone() });
-                match perceptual {
-                    Some(Ok(DecodedDhash { dhash, .. })) => {
-                        perceptual_entries.push(PerceptualEntry { split, index, path, byte_key: key, dhash });
-                    }
-                    Some(Err(message)) => unreadable.push(UnreadableImage { split, index, path, message }),
-                    None => {}
-                }
-            }
-            Err(message) => unreadable.push(UnreadableImage { split, index, path, message }),
+    let mut perceptual_entries = Vec::new();
+    for s in scanned {
+        groups
+            .entry(s.byte_key)
+            .or_insert_with(|| {
+                group_order.push(s.byte_key);
+                Vec::new()
+            })
+            .push(AuditImageRef { split: s.split, index: s.index, path: s.path.clone() });
+        if let Some(dhash) = s.dhash {
+            perceptual_entries.push((s, dhash));
         }
     }
 
@@ -405,14 +408,6 @@ pub fn audit_dataset_with(dataset: &LoadedDataset, opts: &AuditOptions) -> Audit
         stats,
         empty_classes,
     }
-}
-
-struct PerceptualEntry {
-    split: Split,
-    index: usize,
-    path: PathBuf,
-    byte_key: (u128, u64),
-    dhash: u64,
 }
 
 fn distinct_splits_of(splits: impl Iterator<Item = Split>) -> Vec<Split> {
@@ -565,7 +560,7 @@ pub(crate) fn cluster_dhashes<M>(
 }
 
 fn cluster_perceptual(
-    entries: &[PerceptualEntry],
+    entries: &[(ScannedOk, u64)],
     threshold: u32,
 ) -> (Vec<NearDuplicateGroup>, Vec<NearDuplicateLeakage>) {
     if entries.len() < 2 {
@@ -573,7 +568,7 @@ fn cluster_perceptual(
     }
 
     let (unique_hashes, node_entries, mut dsu) =
-        cluster_dhashes(entries.iter().enumerate().map(|(i, e)| (i, e.dhash)), threshold);
+        cluster_dhashes(entries.iter().enumerate().map(|(i, (_, h))| (i, *h)), threshold);
 
     let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
     let mut comps: Vec<(Vec<usize>, Vec<u64>)> = Vec::new();
@@ -590,21 +585,21 @@ fn cluster_perceptual(
 
     let (mut near_groups, mut near_leakage) = (Vec::new(), Vec::new());
     for (member_idxs, hashes) in comps {
-        let first_key = entries[member_idxs[0]].byte_key;
-        if member_idxs.iter().all(|&i| entries[i].byte_key == first_key) {
+        let first_key = entries[member_idxs[0]].0.byte_key;
+        if member_idxs.iter().all(|&i| entries[i].0.byte_key == first_key) {
             continue;
         }
         let max_distance = exact_max_hamming(&hashes);
-        let dhash = format!("{:016x}", entries[member_idxs[0]].dhash);
+        let dhash = format!("{:016x}", entries[member_idxs[0]].1);
         let images: Vec<PerceptualImageRef> = member_idxs
             .iter()
             .map(|&i| {
-                let e = &entries[i];
+                let (e, h) = &entries[i];
                 PerceptualImageRef {
                     split: e.split,
                     index: e.index,
                     path: e.path.clone(),
-                    dhash: format!("{:016x}", e.dhash),
+                    dhash: format!("{h:016x}"),
                 }
             })
             .collect();

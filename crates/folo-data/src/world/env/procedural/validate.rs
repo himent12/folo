@@ -8,8 +8,8 @@ use super::spec::{
     ProceduralSpawnRegion, ProceduralWall,
 };
 use crate::error::Result;
-use crate::world::bail_cfg;
 use crate::world::types::ActionSpace;
+use crate::world::{bail_cfg, check_closed_f32};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 impl ProceduralEnvSpec {
@@ -28,9 +28,7 @@ impl ProceduralEnvSpec {
                 );
             }
         }
-        if !self.fps.is_finite() || self.fps <= 0.0 || self.fps > 120.0 {
-            bail_cfg!("procedural env fps must be finite in (0, 120], got {}", self.fps);
-        }
+        check_pos_max("procedural env fps", self.fps, 120.0)?;
         if !(MIN_PROCEDURAL_STEPS..=MAX_PROCEDURAL_STEPS).contains(&self.max_steps) {
             bail_cfg!(
                 "procedural env max_steps must be in {MIN_PROCEDURAL_STEPS}..={MAX_PROCEDURAL_STEPS}, got {}",
@@ -80,7 +78,7 @@ impl ProceduralEnvSpec {
     /// Returns the deterministic deduplicated ordered semantic class list:
     /// player class first, then entity classes in spec order, plus `"projectile"` if any `Fire` binding exists.
     pub fn class_names(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(1 + self.entities.len() + 1);
+        let mut out = Vec::with_capacity(self.entities.len() + 2);
         out.push(self.player.class_name.clone());
         for ent in &self.entities {
             if !out.contains(&ent.class_name) {
@@ -99,13 +97,10 @@ impl ProceduralEnvSpec {
         if self.effective_bindings().iter().any(|b| matches!(b, ProceduralActionBinding::Fire { .. })) {
             return true;
         }
-        if let ActionSpace::Continuous { dim, names, .. } = &self.action_space
-            && *dim >= 3
-        {
-            let lower = names[2].trim().to_ascii_lowercase();
-            return lower.contains("fire") || lower.contains("shoot") || lower == "action";
-        }
-        false
+        matches!(&self.action_space, ActionSpace::Continuous { dim, names, .. } if *dim >= 3 && {
+            let l = names[2].trim().to_ascii_lowercase();
+            l.contains("fire") || l.contains("shoot") || l == "action"
+        })
     }
 
     /// Returns effective discrete action bindings: explicit [`Self::action_bindings`] when provided,
@@ -119,10 +114,8 @@ impl ProceduralEnvSpec {
         };
         let has_turn = names.iter().any(|n| {
             let k = normalize_action_name(n);
-            matches!(
-                k.as_str(),
-                "steer_left" | "steer_right" | "turn_left" | "turn_right" | "rotate_left" | "rotate_right"
-            ) || k.contains("steer_")
+            matches!(k.as_str(), "rotate_left" | "rotate_right")
+                || k.contains("steer_")
                 || k.contains("turn_")
         });
         names.iter().map(|n| derive_binding(n, has_turn)).collect()
@@ -135,10 +128,9 @@ impl ProceduralEnvSpec {
         action_space: ActionSpace,
         resolution: [u32; 2],
     ) -> Self {
-        let clean_name = if name.trim().is_empty() {
-            "procedural_demo".to_string()
-        } else {
-            name.trim().chars().take(80).collect()
+        let clean_name: String = match name.trim() {
+            "" => "procedural_demo".into(),
+            s => s.chars().take(80).collect(),
         };
         let continuous_mode = match &action_space {
             ActionSpace::Continuous { names, .. }
@@ -155,20 +147,18 @@ impl ProceduralEnvSpec {
             classes.first().map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("player").to_string();
 
         let mut entity_classes: Vec<String> = Vec::new();
-        for c in classes.iter().skip(1) {
-            let trimmed = c.trim();
-            if !trimmed.is_empty()
-                && trimmed != player_class
-                && trimmed != "projectile"
-                && !entity_classes.iter().any(|e| e == trimmed)
+        for c in classes.iter().skip(1).map(|s| s.trim()) {
+            if !c.is_empty()
+                && c != player_class
+                && c != "projectile"
+                && !entity_classes.iter().any(|e| e == c)
                 && entity_classes.len() < MAX_PROCEDURAL_ENTITIES
             {
-                entity_classes.push(trimmed.to_string());
+                entity_classes.push(c.into());
             }
         }
         if entity_classes.is_empty() {
-            entity_classes.push("target".into());
-            entity_classes.push("hazard".into());
+            entity_classes = vec!["target".into(), "hazard".into()];
         }
 
         const PALETTE: [[u8; 3]; 6] =
@@ -182,32 +172,27 @@ impl ProceduralEnvSpec {
             ProceduralShape::Ship,
         ];
 
-        let mut entities = Vec::with_capacity(entity_classes.len());
-        let mut contacts = Vec::new();
-        let mut approach_class = None;
-        let mut avoid_class = None;
+        let (mut entities, mut contacts, mut approach_class, mut avoid_class) =
+            (Vec::with_capacity(entity_classes.len()), Vec::new(), None, None);
 
         for (i, cls) in entity_classes.iter().enumerate() {
-            let lower = cls.to_ascii_lowercase();
-            let role = if lower.contains("hazard") || lower.contains("enemy") || lower.contains("spike") {
+            let l = cls.to_ascii_lowercase();
+            let role = if ["hazard", "enemy", "spike"].iter().any(|k| l.contains(k)) {
                 ProceduralRole::Hazard
-            } else if lower.contains("wall") || lower.contains("obstacle") || lower.contains("rock") {
+            } else if ["wall", "obstacle", "rock"].iter().any(|k| l.contains(k)) {
                 ProceduralRole::Obstacle
-            } else if lower.contains("check") || lower.contains("gate") || lower.contains("ring") {
+            } else if ["check", "gate", "ring"].iter().any(|k| l.contains(k)) {
                 ProceduralRole::Checkpoint
-            } else if i == 0 {
-                ProceduralRole::Target
-            } else if i == 1 {
-                ProceduralRole::Hazard
             } else {
-                ProceduralRole::Obstacle
+                [ProceduralRole::Target, ProceduralRole::Hazard]
+                    .get(i)
+                    .copied()
+                    .unwrap_or(ProceduralRole::Obstacle)
             };
 
             let (motion, speed, count, respawn) = match role {
                 ProceduralRole::Target | ProceduralRole::Checkpoint => {
-                    if approach_class.is_none() {
-                        approach_class = Some(cls.clone());
-                    }
+                    approach_class.get_or_insert_with(|| cls.clone());
                     contacts.push(ProceduralContactRule {
                         with_class: cls.clone(),
                         reward: 1.0,
@@ -216,9 +201,7 @@ impl ProceduralEnvSpec {
                     (ProceduralMotion::Static, 0.0, 2, true)
                 }
                 ProceduralRole::Hazard => {
-                    if avoid_class.is_none() {
-                        avoid_class = Some(cls.clone());
-                    }
+                    avoid_class.get_or_insert_with(|| cls.clone());
                     contacts.push(ProceduralContactRule {
                         with_class: cls.clone(),
                         reward: -1.0,
@@ -253,14 +236,14 @@ impl ProceduralEnvSpec {
 
         let rules = ProceduralRules {
             approach_class,
-            avoid_class: avoid_class.clone(),
             avoid_penalty: if avoid_class.is_some() { 0.25 } else { 0.0 },
+            avoid_class,
             contacts,
             ..Default::default()
         };
         Self {
-            name: clean_name.clone(),
             description: format!("Procedural RL environment: {clean_name}"),
+            name: clean_name,
             resolution,
             action_space,
             continuous_mode,
@@ -302,29 +285,21 @@ fn derive_binding(name: &str, has_turn: bool) -> ProceduralActionBinding {
         "fire" | "shoot" | "action" | "attack" | "laser" | "zap" => return B::Fire { speed: 0.085 },
         _ => {}
     }
-    let contains: [(&[&str], B); 10] = [
-        (&["fire", "shoot"], B::Fire { speed: 0.085 }),
-        (&["dash", "boost"], B::Dash { speed_mult: 2.2 }),
-        (&["turn_left", "steer_left"], B::Turn { radians: -0.35 }),
-        (&["turn_right", "steer_right"], B::Turn { radians: 0.35 }),
-        (&["up", "north"], B::Move { dx: 0.0, dy: -1.0 }),
-        (&["down", "south"], B::Move { dx: 0.0, dy: 1.0 }),
-        (&["left", "west"], B::Move { dx: -1.0, dy: 0.0 }),
-        (&["right", "east"], B::Move { dx: 1.0, dy: 0.0 }),
-        (&["forward", "thrust"], B::Thrust { accel: 1.0 }),
-        (&["back", "reverse"], B::Thrust { accel: -0.75 }),
-    ];
-    contains
-        .into_iter()
-        .find_map(|(needles, b)| needles.iter().any(|n| ks.contains(n)).then_some(b))
-        .unwrap_or(B::Noop)
-}
-
-fn check_range(name: &str, v: f32, lo: f32, hi: f32) -> Result<()> {
-    if !v.is_finite() || v < lo || v > hi {
-        bail_cfg!("{name} must be finite in {lo}..={hi}, got {v}");
-    }
-    Ok(())
+    [
+        (["fire", "shoot"], B::Fire { speed: 0.085 }),
+        (["dash", "boost"], B::Dash { speed_mult: 2.2 }),
+        (["turn_left", "steer_left"], B::Turn { radians: -0.35 }),
+        (["turn_right", "steer_right"], B::Turn { radians: 0.35 }),
+        (["up", "north"], B::Move { dx: 0.0, dy: -1.0 }),
+        (["down", "south"], B::Move { dx: 0.0, dy: 1.0 }),
+        (["left", "west"], B::Move { dx: -1.0, dy: 0.0 }),
+        (["right", "east"], B::Move { dx: 1.0, dy: 0.0 }),
+        (["forward", "thrust"], B::Thrust { accel: 1.0 }),
+        (["back", "reverse"], B::Thrust { accel: -0.75 }),
+    ]
+    .into_iter()
+    .find_map(|(needles, b)| needles.iter().any(|n| ks.contains(n)).then_some(b))
+    .unwrap_or(B::Noop)
 }
 
 fn check_pos_max(name: &str, v: f32, hi: f32) -> Result<()> {
@@ -335,24 +310,21 @@ fn check_pos_max(name: &str, v: f32, hi: f32) -> Result<()> {
 }
 
 fn validate_binding(idx: usize, b: &ProceduralActionBinding) -> Result<()> {
+    use ProceduralActionBinding as B;
     match *b {
-        ProceduralActionBinding::Noop => Ok(()),
-        ProceduralActionBinding::Move { dx, dy } => {
-            check_range(&format!("action_bindings[{idx}].dx"), dx, -10.0, 10.0)?;
-            check_range(&format!("action_bindings[{idx}].dy"), dy, -10.0, 10.0)
+        B::Noop => Ok(()),
+        B::Move { dx, dy } => {
+            check_closed_f32(&format!("action_bindings[{idx}].dx"), dx, -10.0, 10.0)?;
+            check_closed_f32(&format!("action_bindings[{idx}].dy"), dy, -10.0, 10.0)
         }
-        ProceduralActionBinding::Thrust { accel } => {
-            check_range(&format!("action_bindings[{idx}].accel"), accel, -10.0, 10.0)
+        B::Thrust { accel } => check_closed_f32(&format!("action_bindings[{idx}].accel"), accel, -10.0, 10.0),
+        B::Turn { radians } => {
+            check_closed_f32(&format!("action_bindings[{idx}].radians"), radians, -TAU, TAU)
         }
-        ProceduralActionBinding::Turn { radians } => {
-            check_range(&format!("action_bindings[{idx}].radians"), radians, -TAU, TAU)
-        }
-        ProceduralActionBinding::Dash { speed_mult } => {
+        B::Dash { speed_mult } => {
             check_pos_max(&format!("action_bindings[{idx}].speed_mult"), speed_mult, 10.0)
         }
-        ProceduralActionBinding::Fire { speed } => {
-            check_pos_max(&format!("action_bindings[{idx}].speed"), speed, 0.5)
-        }
+        B::Fire { speed } => check_pos_max(&format!("action_bindings[{idx}].speed"), speed, 0.5),
     }
 }
 
@@ -360,10 +332,14 @@ fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> {
     if p.class_name.trim().is_empty() {
         bail_cfg!("player.class_name must be non-empty");
     }
-    check_range("player.radius", p.radius, 0.02, 0.20)?;
-    check_range("player.speed", p.speed, 0.005, 0.25)?;
-    check_range("player.start_pos[0]", p.start_pos[0], 0.05, 0.95)?;
-    check_range("player.start_pos[1]", p.start_pos[1], 0.05, 0.95)?;
+    for (name, v, lo, hi) in [
+        ("player.radius", p.radius, 0.02, 0.20),
+        ("player.speed", p.speed, 0.005, 0.25),
+        ("player.start_pos[0]", p.start_pos[0], 0.05, 0.95),
+        ("player.start_pos[1]", p.start_pos[1], 0.05, 0.95),
+    ] {
+        check_closed_f32(name, v, lo, hi)?;
+    }
     if !(1..=20).contains(&p.hp) {
         bail_cfg!("player.hp must be in 1..=20, got {}", p.hp);
     }
@@ -397,41 +373,42 @@ fn validate_entity(idx: usize, e: &ProceduralEntitySpec) -> Result<()> {
     if e.class_name.trim().is_empty() {
         bail_cfg!("entities[{idx}].class_name must be non-empty");
     }
-    check_range(&format!("entities[{idx}].radius"), e.radius, 0.015, 0.20)?;
+    check_closed_f32(&format!("entities[{idx}].radius"), e.radius, 0.015, 0.20)?;
     if !(1..=16).contains(&e.count) {
         bail_cfg!("entities[{idx}].count must be in 1..=16, got {}", e.count);
     }
-    check_range(&format!("entities[{idx}].speed"), e.speed, 0.0, 0.20)
+    check_closed_f32(&format!("entities[{idx}].speed"), e.speed, 0.0, 0.20)
 }
 
 fn validate_rules(r: &ProceduralRules) -> Result<()> {
-    check_range("rules.step_reward", r.step_reward, -10.0, 10.0)?;
+    for (name, v, lo, hi) in [
+        ("rules.step_reward", r.step_reward, -10.0, 10.0),
+        ("rules.approach_weight", r.approach_weight, -100.0, 100.0),
+        ("rules.avoid_min_dist", r.avoid_min_dist, 0.0, 1.0),
+        ("rules.avoid_penalty", r.avoid_penalty, -100.0, 100.0),
+        ("rules.align_weight", r.align_weight, -100.0, 100.0),
+    ] {
+        check_closed_f32(name, v, lo, hi)?;
+    }
     for (label, opt) in [
         ("rules.approach_class", &r.approach_class),
         ("rules.avoid_class", &r.avoid_class),
         ("rules.align_class", &r.align_class),
     ] {
-        if let Some(cls) = opt
-            && cls.trim().is_empty()
-        {
+        if opt.as_deref().is_some_and(|s| s.trim().is_empty()) {
             bail_cfg!("{label} must be non-empty when set");
         }
     }
-    check_range("rules.approach_weight", r.approach_weight, -100.0, 100.0)?;
-    check_range("rules.avoid_min_dist", r.avoid_min_dist, 0.0, 1.0)?;
-    check_range("rules.avoid_penalty", r.avoid_penalty, -100.0, 100.0)?;
-    if let Some(axis) = &r.align_axis
-        && axis != "x"
-        && axis != "y"
+    if let Some(axis) = r.align_axis.as_deref()
+        && !matches!(axis, "x" | "y")
     {
         bail_cfg!("rules.align_axis must be \"x\" or \"y\", got {axis:?}");
     }
-    check_range("rules.align_weight", r.align_weight, -100.0, 100.0)?;
     for (i, c) in r.contacts.iter().enumerate() {
         if c.with_class.trim().is_empty() {
             bail_cfg!("rules.contacts[{i}].with_class must be non-empty");
         }
-        check_range(&format!("rules.contacts[{i}].reward"), c.reward, -1000.0, 1000.0)?;
+        check_closed_f32(&format!("rules.contacts[{i}].reward"), c.reward, -1000.0, 1000.0)?;
     }
     if let Some(goal) = r.goal_score
         && (!goal.is_finite() || goal <= 0.0)

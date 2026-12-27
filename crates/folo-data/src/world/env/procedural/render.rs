@@ -24,9 +24,20 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 fn fill_vertical_gradient(canvas: &mut Canvas, top: [f32; 3], bot: [f32; 3]) {
     let (w, h) = (canvas.w, canvas.h);
-    for y in 0..h {
-        let t = y as f32 / h.max(1) as f32;
-        canvas.px[y * w..(y + 1) * w].fill(lerp_rgb(top, bot, t));
+    for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() {
+        row.fill(lerp_rgb(top, bot, y as f32 / h.max(1) as f32));
+    }
+}
+
+fn fill_grid(canvas: &mut Canvas, step: usize, bg: [f32; 3], line: [f32; 3]) {
+    for (y, row) in canvas.px.chunks_exact_mut(canvas.w).enumerate() {
+        if y % step == 0 {
+            row.fill(line);
+        } else {
+            for (x, px) in row.iter_mut().enumerate() {
+                *px = if x % step == 0 { line } else { bg };
+            }
+        }
     }
 }
 
@@ -34,79 +45,50 @@ fn fill_vertical_gradient(canvas: &mut Canvas, top: [f32; 3], bot: [f32; 3]) {
 pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
     let (w, h) = (spec.resolution[0] as usize, spec.resolution[1] as usize);
     let mut canvas = Canvas::new(w, h);
-    let bg = rgb_f32(spec.theme.background);
-    let acc = rgb_f32(spec.theme.accent);
-    let wall_rgb = rgb_f32(spec.theme.wall_color);
+    let (bg, acc, wall_rgb) =
+        (rgb_f32(spec.theme.background), rgb_f32(spec.theme.accent), rgb_f32(spec.theme.wall_color));
 
     match spec.theme.style {
         ProceduralBackdrop::Plain => {
-            fill_vertical_gradient(&mut canvas, lerp_rgb(bg, [0.0, 0.0, 0.0], 0.12), lerp_rgb(bg, acc, 0.08));
+            fill_vertical_gradient(&mut canvas, lerp_rgb(bg, [0.0; 3], 0.12), lerp_rgb(bg, acc, 0.08));
         }
         ProceduralBackdrop::Grid => {
-            canvas.px.fill(bg);
-            let step = (w.min(h) / 8).max(6);
-            let line = lerp_rgb(bg, acc, 0.35);
-            for y in 0..h {
-                if y % step == 0 {
-                    canvas.px[y * w..(y + 1) * w].fill(line);
-                } else {
-                    let row = &mut canvas.px[y * w..(y + 1) * w];
-                    let mut x = 0;
-                    while x < w {
-                        row[x] = line;
-                        x += step;
-                    }
-                }
-            }
+            fill_grid(&mut canvas, (w.min(h) / 8).max(6), bg, lerp_rgb(bg, acc, 0.35));
             draw_border_frame(&mut canvas, lerp_rgb(bg, acc, 0.55));
         }
         ProceduralBackdrop::Arena => {
-            let tile = (w.min(h) / 8).max(4);
-            let alt = lerp_rgb(bg, acc, 0.16);
+            let (tile, alt) = ((w.min(h) / 8).max(4), lerp_rgb(bg, acc, 0.16));
             for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() {
                 for (x, px) in row.iter_mut().enumerate() {
                     *px = if ((x / tile) + (y / tile)).is_multiple_of(2) { bg } else { alt };
                 }
             }
-            let ring_r = w.min(h) as f32 * 0.24;
+            let m = w.min(h) as f32;
             canvas.draw(
                 &[Prim::Annulus {
                     c: [w as f32 * 0.5, h as f32 * 0.5],
-                    mid: ring_r,
-                    half: (w.min(h) as f32 * 0.015).max(0.8),
+                    mid: m * 0.24,
+                    half: (m * 0.015).max(0.8),
                 }],
                 &flat_paint(lerp_rgb(bg, acc, 0.35)),
             );
             draw_border_frame(&mut canvas, lerp_rgb(bg, wall_rgb, 0.65));
         }
         ProceduralBackdrop::Road => {
-            let verge = lerp_rgb(bg, [0.12, 0.28, 0.14], 0.45);
-            let asphalt = lerp_rgb(bg, [0.05, 0.06, 0.08], 0.25);
-            canvas.px.fill(verge);
-            let rx0 = (w as f32 * 0.14).round() as usize;
-            let rx1 = (w as f32 * 0.86).round() as usize;
+            let (asphalt, edge_w) = (lerp_rgb(bg, [0.05, 0.06, 0.08], 0.25), (w / 48).max(1));
+            let (rx0, rx1) = ((w as f32 * 0.14).round() as usize, (w as f32 * 0.86).round() as usize);
+            canvas.px.fill(lerp_rgb(bg, [0.12, 0.28, 0.14], 0.45));
             fill_canvas_rect(&mut canvas, rx0, 0, rx1, h, asphalt);
-            let edge_w = (w / 48).max(1);
             let edge_col = lerp_rgb(asphalt, acc, 0.65);
             fill_canvas_rect(&mut canvas, rx0, 0, rx0 + edge_w, h, edge_col);
             fill_canvas_rect(&mut canvas, rx1.saturating_sub(edge_w), 0, rx1, h, edge_col);
-            // Dashed centre lane divider.
-            let dash_h = (h / 10).max(4);
-            let cx0 = w / 2;
-            let cx1 = (cx0 + edge_w).min(w);
-            let mut y = 0;
-            while y < h {
-                fill_canvas_rect(&mut canvas, cx0, y, cx1, (y + dash_h / 2).min(h), acc);
-                y += dash_h;
+            let (dash_h, cx0) = ((h / 10).max(4), w / 2);
+            for y in (0..h).step_by(dash_h) {
+                fill_canvas_rect(&mut canvas, cx0, y, (cx0 + edge_w).min(w), (y + dash_h / 2).min(h), acc);
             }
         }
         ProceduralBackdrop::Corridor => {
-            let (tile_col, panel) = (lerp_rgb(bg, wall_rgb, 0.18), (w.min(h) / 6).max(6));
-            for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() {
-                for (x, px) in row.iter_mut().enumerate() {
-                    *px = if x % panel == 0 || y % panel == 0 { tile_col } else { bg };
-                }
-            }
+            fill_grid(&mut canvas, (w.min(h) / 6).max(6), bg, lerp_rgb(bg, wall_rgb, 0.18));
             let (rail, rail_col, trim) =
                 ((h / 14).max(3), lerp_rgb(bg, wall_rgb, 0.5), lerp_rgb(wall_rgb, acc, 0.6));
             fill_canvas_rect(&mut canvas, 0, 0, w, rail, rail_col);
@@ -120,18 +102,11 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
                 lerp_rgb(bg, [0.01, 0.01, 0.04], 0.55),
                 lerp_rgb(bg, acc, 0.15),
             );
-            let mut star_rng = SmRng::new(0x57A8_F1E1_D000_0001 ^ ((w as u64) << 16) ^ h as u64);
-            let num_stars = ((w * h) / 140).clamp(16, 180);
-            for _ in 0..num_stars {
-                let sx = star_rng.below(w);
-                let sy = star_rng.below(h);
-                let bright = 0.45 + 0.55 * star_rng.f32();
-                let tint = if star_rng.below(4) == 0 {
-                    lerp_rgb([bright, bright, bright], acc, 0.45)
-                } else {
-                    [bright, bright, (bright * 1.05).min(1.0)]
-                };
-                canvas.px[sy * w + sx] = tint;
+            let mut rng = SmRng::new(0x57A8_F1E1_D000_0001 ^ ((w as u64) << 16) ^ h as u64);
+            for _ in 0..((w * h) / 140).clamp(16, 180) {
+                let (sx, sy, b) = (rng.below(w), rng.below(h), 0.45 + 0.55 * rng.f32());
+                canvas.px[sy * w + sx] =
+                    if rng.below(4) == 0 { lerp_rgb([b; 3], acc, 0.45) } else { [b, b, (b * 1.05).min(1.0)] };
             }
         }
     }
@@ -247,23 +222,15 @@ pub(crate) fn render_frame(
 #[inline]
 fn local_pt(cx: f32, cy: f32, facing: [f32; 2], fwd: f32, lat: f32) -> [f32; 2] {
     let (fx, fy) = (facing[0], facing[1]);
-    let (px, py) = (-fy, fx);
-    [cx + fx * fwd + px * lat, cy + fy * fwd + py * lat]
-}
-
-#[inline]
-fn scaled_pt(cx: f32, cy: f32, facing: [f32; 2], r: f32, fwd: f32, lat: f32) -> [f32; 2] {
-    let (fx, fy) = (facing[0], facing[1]);
-    let (px, py) = (-fy, fx);
-    [cx + fx * r * fwd + px * r * lat, cy + fy * r * fwd + py * r * lat]
+    [cx + fx * fwd - fy * lat, cy + fy * fwd + fx * lat]
 }
 
 #[inline]
 fn triangle_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 3] {
     [
         local_pt(cx, cy, facing, r, 0.0),
-        scaled_pt(cx, cy, facing, r, -0.82, 0.82),
-        scaled_pt(cx, cy, facing, r, -0.82, -0.82),
+        local_pt(cx, cy, facing, -0.82 * r, 0.82 * r),
+        local_pt(cx, cy, facing, -0.82 * r, -0.82 * r),
     ]
 }
 
@@ -281,15 +248,15 @@ fn ring_params(r: f32) -> (f32, f32) {
 fn ship_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
     [
         local_pt(cx, cy, facing, r, 0.0),
-        scaled_pt(cx, cy, facing, r, -0.78, 0.90),
-        scaled_pt(cx, cy, facing, r, -0.35, 0.0),
-        scaled_pt(cx, cy, facing, r, -0.78, -0.90),
+        local_pt(cx, cy, facing, -0.78 * r, 0.90 * r),
+        local_pt(cx, cy, facing, -0.35 * r, 0.0),
+        local_pt(cx, cy, facing, -0.78 * r, -0.90 * r),
     ]
 }
 
 #[inline]
 fn ship_cockpit(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
-    ([cx + facing[0] * r * 0.12, cy + facing[1] * r * 0.12], (r * 0.22).max(0.8))
+    (local_pt(cx, cy, facing, r * 0.12, 0.0), (r * 0.22).max(0.8))
 }
 
 #[inline]
@@ -304,13 +271,12 @@ fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> 
 
 #[inline]
 fn car_body_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
-    let (hl, hw) = (r * 0.95, r * 0.62);
-    local_rect(cx, cy, facing, -hl, hl, hw)
+    local_rect(cx, cy, facing, -r * 0.95, r * 0.95, r * 0.62)
 }
 
 #[inline]
 fn car_headlights(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], [f32; 2], f32) {
-    let (h_off, hw_off, hr) = ((r * 0.95) * 0.88, (r * 0.62) * 0.55, (r * 0.16).max(0.7));
+    let (h_off, hw_off, hr) = (r * 0.95 * 0.88, r * 0.62 * 0.55, (r * 0.16).max(0.7));
     (local_pt(cx, cy, facing, h_off, hw_off), local_pt(cx, cy, facing, h_off, -hw_off), hr)
 }
 
@@ -324,7 +290,7 @@ fn has_player_pip(shape: ProceduralShape) -> bool {
 
 #[inline]
 fn player_pip(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
-    ([cx + facing[0] * r * 0.48, cy + facing[1] * r * 0.48], (r * 0.22).max(0.8))
+    (local_pt(cx, cy, facing, r * 0.48, 0.0), (r * 0.22).max(0.8))
 }
 
 #[inline]
@@ -334,14 +300,9 @@ fn disc_bounds(c: [f32; 2], r: f32) -> [f32; 4] {
 
 #[inline]
 fn poly_bounds(pts: &[[f32; 2]]) -> [f32; 4] {
-    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for p in pts {
-        b[0] = b[0].min(p[0]);
-        b[1] = b[1].min(p[1]);
-        b[2] = b[2].max(p[0]);
-        b[3] = b[3].max(p[1]);
-    }
-    b
+    pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
+        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+    })
 }
 
 #[inline]

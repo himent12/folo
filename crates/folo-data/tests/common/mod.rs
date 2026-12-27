@@ -49,6 +49,16 @@ pub fn write_json(path: &Path, val: &serde_json::Value) {
     write(path, serde_json::to_vec(val).unwrap());
 }
 
+fn write_yolo_label(root: &Path, split: &str, name: &str, txt: &str) {
+    let rel = Path::new(name);
+    let stem = rel.file_stem().unwrap().to_string_lossy();
+    let dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => root.join(format!("labels/{split}")).join(p),
+        None => root.join(format!("labels/{split}")),
+    };
+    write(&dir.join(format!("{stem}.txt")), txt);
+}
+
 /// Writes a YOLO image PNG under `root/images/<split>/<name>` and optional label under `root/labels/<split>/<stem>.txt`.
 pub fn write_yolo_item(
     root: &Path,
@@ -61,13 +71,7 @@ pub fn write_yolo_item(
 ) {
     write_png(&root.join(format!("images/{split}/{name}")), w, h, color);
     if let Some(txt) = label {
-        let rel = Path::new(name);
-        let stem = rel.file_stem().unwrap().to_string_lossy();
-        let dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(p) => root.join(format!("labels/{split}")).join(p),
-            None => root.join(format!("labels/{split}")),
-        };
-        write(&dir.join(format!("{stem}.txt")), txt);
+        write_yolo_label(root, split, name, txt);
     }
 }
 
@@ -92,15 +96,21 @@ pub fn write_yolo_encoded(root: &Path, yaml: &str, items: &[(&str, &str, &[u8], 
     for &(split, name, bytes, lbl) in items {
         write(&root.join(format!("images/{split}/{name}")), bytes);
         if let Some(txt) = lbl {
-            let rel = Path::new(name);
-            let stem = rel.file_stem().unwrap().to_string_lossy();
-            let dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-                Some(p) => root.join(format!("labels/{split}")).join(p),
-                None => root.join(format!("labels/{split}")),
-            };
-            write(&dir.join(format!("{stem}.txt")), txt);
+            write_yolo_label(root, split, name, txt);
         }
     }
+}
+
+/// Builds an unweighted [`Sample`].
+pub fn sample(image: Image, boxes: Vec<BBox>) -> Sample {
+    Sample { image, boxes, weights: None }
+}
+
+/// Asserts `res` is `Err` whose `Display` message contains `needle`.
+#[track_caller]
+pub fn assert_err_contains<T: std::fmt::Debug, E: std::fmt::Display>(res: Result<T, E>, needle: &str) {
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains(needle), "expected error containing {needle:?}, got: {msg}");
 }
 
 /// Builds a COCO image JSON object.

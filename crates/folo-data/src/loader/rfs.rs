@@ -232,17 +232,10 @@ mod tests {
         // - 1 image (29) with THREE boxes of sparse class 99 + one box of class 0
         //   (counts ONCE toward img_count[99] = 1 => f_99 = 1/36 => r_99 = sqrt(0.25 * 36) = 3.0)
         // - 6 images (30..36) with no boxes (background => r_i = 1.0)
-        let mut samples = Vec::with_capacity(36);
-        for _ in 0..25 {
-            samples.push(mk_sample(&[0]));
-        }
-        for _ in 0..4 {
-            samples.push(mk_sample(&[1]));
-        }
+        let mut samples = vec![mk_sample(&[0]); 25];
+        samples.extend(std::iter::repeat_n(mk_sample(&[1]), 4));
         samples.push(mk_sample(&[99, 99, 0, 99]));
-        for _ in 0..6 {
-            samples.push(mk_sample(&[]));
-        }
+        samples.extend(std::iter::repeat_n(mk_sample(&[]), 6));
         let ds = CountingDs {
             inner: InMemoryDataset {
                 samples,

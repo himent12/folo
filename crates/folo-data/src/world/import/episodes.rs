@@ -18,14 +18,6 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-fn is_single_normal_segment(s: &str) -> bool {
-    if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains('\0') {
-        return false;
-    }
-    let mut comps = Path::new(s).components();
-    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-}
-
 fn resolve_rel_path(primary_base: &Path, root_dir: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') {
         bail_fmt!("invalid path reference {rel:?} in dataset manifest");
@@ -398,7 +390,7 @@ fn try_import_grouped_flat_log(src_dir: &Path, cfg: &WorldImportConfig) -> Resul
                 crate::paths::shown(&log_path)
             ))
         })?;
-        if !is_single_normal_segment(&ep_key) {
+        if crate::convert::validate_single_component(&ep_key).is_err() {
             bail_fmt!(
                 "{}: invalid episode id {ep_key:?} (must be a single path segment without separators or traversal)",
                 crate::paths::shown(&log_path)

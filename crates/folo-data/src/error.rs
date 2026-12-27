@@ -76,3 +76,19 @@ impl DataError {
         DataError::Image { path: path.into(), message: message.to_string() }
     }
 }
+
+/// Returns `Err(DataError::Config(format!(...)))`.
+macro_rules! bail_cfg {
+    ($($arg:tt)*) => {
+        return Err($crate::error::DataError::Config(format!($($arg)*)))
+    };
+}
+pub(crate) use bail_cfg;
+
+/// Returns `Err(DataError::Format(format!(...)))`.
+macro_rules! bail_fmt {
+    ($($arg:tt)*) => {
+        return Err($crate::error::DataError::Format(format!($($arg)*)))
+    };
+}
+pub(crate) use bail_fmt;

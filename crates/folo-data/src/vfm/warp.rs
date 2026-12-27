@@ -1,7 +1,7 @@
 //! Exact augmentation-aligned bilinear VFM feature warping for stride-32 (`P5`) and opt-in
 //! stride-16 (`P4`) grids, sharing each donor `.fvfm` record read across both scales.
 
-use crate::error::{DataError, Result};
+use crate::error::Result;
 use crate::warp::Affine;
 use std::cell::RefCell;
 
@@ -33,6 +33,22 @@ pub struct VfmSample {
 pub(crate) struct VfmSamples {
     pub p5: VfmSample,
     pub p4: Option<VfmSample>,
+}
+
+impl VfmSamples {
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut VfmSample)) {
+        f(&mut self.p5);
+        if let Some(p4) = self.p4.as_mut() {
+            f(p4);
+        }
+    }
+
+    fn for_both_mut(&mut self, other: &Self, mut f: impl FnMut(&mut VfmSample, &VfmSample)) {
+        f(&mut self.p5, &other.p5);
+        if let (Some(a4), Some(b4)) = (self.p4.as_mut(), other.p4.as_ref()) {
+            f(a4, b4);
+        }
+    }
 }
 
 /// One donor image tile placed on a pre-affine canvas (`LetterboxTile` or `mosaic_plane_rect`).
@@ -90,9 +106,9 @@ pub(crate) fn check_vfm_output_size([ow, oh]: [u32; 2]) -> Result<(usize, usize)
         || !ow.is_multiple_of(VFM_P5_STRIDE)
         || !oh.is_multiple_of(VFM_P5_STRIDE)
     {
-        return Err(DataError::Config(format!(
+        crate::error::bail_cfg!(
             "VFM feature distillation requires output dimensions to be multiples of {VFM_P5_STRIDE} (>= {VFM_P5_STRIDE}), got {ow}x{oh}"
-        )));
+        );
     }
     Ok(((ow / VFM_P5_STRIDE) as usize, (oh / VFM_P5_STRIDE) as usize))
 }
@@ -185,23 +201,18 @@ fn map_tiles_to_grid(
     hits
 }
 
-fn fill_grid_from_donor(
+fn fill_cells(
     q: &[u8],
     scale: f32,
     src_dims: [usize; 3],
-    ti: usize,
-    hits: &[Option<(u8, f64, f64)>],
+    cells: impl IntoIterator<Item = (usize, f64, f64)>,
     tmp: &mut [f32],
     out: &mut VfmSample,
 ) {
     let hw = out.gh * out.gw;
-    for (p, hit) in hits.iter().enumerate() {
-        if let Some((hti, u, v)) = *hit
-            && hti as usize == ti
-        {
-            sample_bilinear_l2_hwc(q, scale, src_dims, [u, v], tmp, &mut out.target, (hw, p));
-            out.mask[p] = 1.0;
-        }
+    for (p, u, v) in cells {
+        sample_bilinear_l2_hwc(q, scale, src_dims, [u, v], tmp, &mut out.target, (hw, p));
+        out.mask[p] = 1.0;
     }
 }
 
@@ -247,9 +258,15 @@ pub(crate) fn warp_vfm_from_tiles(
                 last_loc = Some(loc);
             }
             let q = &rec_buf[4..];
-            fill_grid_from_donor(q, last_scale, [grid_h, grid_w, c], ti, &hits_p5, tmp, &mut p5);
+            let mut fill = |hits: &[Option<(u8, f64, f64)>], out: &mut VfmSample| {
+                let cells = hits.iter().enumerate().filter_map(|(p, h)| {
+                    h.filter(|&(hti, _, _)| hti as usize == ti).map(|(_, u, v)| (p, u, v))
+                });
+                fill_cells(q, last_scale, [grid_h, grid_w, c], cells, tmp, out);
+            };
+            fill(&hits_p5, &mut p5);
             if let (Some(h4), Some(out4)) = (hits_p4.as_deref(), p4.as_mut()) {
-                fill_grid_from_donor(q, last_scale, [grid_h, grid_w, c], ti, h4, tmp, out4);
+                fill(h4, out4);
             }
         }
         Ok(())
@@ -300,21 +317,6 @@ fn clear_cells(dst: &mut VfmSample, cells: &[(usize, f64, f64)]) {
     }
 }
 
-fn fill_paste_cells(
-    q: &[u8],
-    scale: f32,
-    src_dims: [usize; 3],
-    cells: &[(usize, f64, f64)],
-    tmp: &mut [f32],
-    dst: &mut VfmSample,
-) {
-    let hw = dst.gh * dst.gw;
-    for &(p, u, v) in cells {
-        sample_bilinear_l2_hwc(q, scale, src_dims, [u, v], tmp, &mut dst.target, (hw, p));
-        dst.mask[p] = 1.0;
-    }
-}
-
 /// Update `dst` P5 (and optional P4) VFM cells overwritten by `copy_paste` crops from `donor_index`,
 /// sharing a single `.fvfm` record read across both scales.
 pub(crate) fn apply_copy_paste_vfm(
@@ -345,9 +347,9 @@ pub(crate) fn apply_copy_paste_vfm(
     with_vfm_scratch(rec_bytes, c, |rec_buf, tmp| -> Result<()> {
         let scale = ctx.store.read_record_raw(loc, rec_buf)?;
         let q = &rec_buf[4..];
-        fill_paste_cells(q, scale, [grid_h, grid_w, c], &uv_p5, tmp, &mut dst.p5);
-        if let (Some(p4), Some(cells)) = (dst.p4.as_mut(), uv_p4.as_deref()) {
-            fill_paste_cells(q, scale, [grid_h, grid_w, c], cells, tmp, p4);
+        fill_cells(q, scale, [grid_h, grid_w, c], uv_p5, tmp, &mut dst.p5);
+        if let (Some(p4), Some(cells)) = (dst.p4.as_mut(), uv_p4) {
+            fill_cells(q, scale, [grid_h, grid_w, c], cells, tmp, p4);
         }
         Ok(())
     })
@@ -391,10 +393,7 @@ fn blend_mixup_sample(a: &mut VfmSample, b: &VfmSample, wa: u32) {
 
 /// Blend two aligned P5 (and optional P4) VFM samples under mixup (`lam = wa / 256.0`), L2-normalizing valid cells.
 pub(crate) fn blend_mixup_vfm(a: &mut VfmSamples, b: &VfmSamples, wa: u32) {
-    blend_mixup_sample(&mut a.p5, &b.p5, wa);
-    if let (Some(a4), Some(b4)) = (a.p4.as_mut(), b.p4.as_ref()) {
-        blend_mixup_sample(a4, b4, wa);
-    }
+    a.for_both_mut(b, |sa, sb| blend_mixup_sample(sa, sb, wa));
 }
 
 fn flip_plane(plane: &mut [f32], gh: usize, gw: usize, flip_ud: bool, flip_lr: bool) {
@@ -411,24 +410,18 @@ fn flip_plane(plane: &mut [f32], gh: usize, gw: usize, flip_ud: bool, flip_lr: b
     }
 }
 
-fn flip_sample_in_place(vfm: &mut VfmSample, flip_ud: bool, flip_lr: bool) {
-    let (gh, gw) = (vfm.gh, vfm.gw);
-    let hw = gh * gw;
-    for plane in vfm.target.chunks_exact_mut(hw) {
-        flip_plane(plane, gh, gw, flip_ud, flip_lr);
-    }
-    flip_plane(&mut vfm.mask, gh, gw, flip_ud, flip_lr);
-}
-
 /// Flip aligned P5 (and optional P4) VFM samples vertically and/or horizontally in place.
 pub(crate) fn flip_vfm_in_place(vfm: &mut VfmSamples, flip_ud: bool, flip_lr: bool) {
     if !flip_ud && !flip_lr {
         return;
     }
-    flip_sample_in_place(&mut vfm.p5, flip_ud, flip_lr);
-    if let Some(p4) = vfm.p4.as_mut() {
-        flip_sample_in_place(p4, flip_ud, flip_lr);
-    }
+    vfm.for_each_mut(|s| {
+        let (gh, gw, hw) = (s.gh, s.gw, s.gh * s.gw);
+        for plane in s.target.chunks_exact_mut(hw) {
+            flip_plane(plane, gh, gw, flip_ud, flip_lr);
+        }
+        flip_plane(&mut s.mask, gh, gw, flip_ud, flip_lr);
+    });
 }
 
 /// Collated batch VFM buffers for one scale: `(target, mask, shape)`.

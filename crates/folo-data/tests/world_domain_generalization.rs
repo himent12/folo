@@ -8,17 +8,17 @@ mod common;
 use common::assert_f32_bits_eq;
 use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
 use common::world::{
-    discrete_episode, discrete_world_ds, find_planar_color_bbox, write_discrete_world_manifest,
-    write_loose_ep,
+    box_sidecar, cont, disc, discrete_episode, discrete_world_ds, fb, find_planar_color_bbox, train_splits,
+    write_discrete_world_manifest, write_loose_ep,
 };
 use common::world_dataset::TestWorld;
 use folo_data::world::{
-    Action, ActionSpace, DomainBalanceMode, DoneFlag, Environment, FlipActionMap, FrameBox, FrameCodec,
-    FrameNormalize, InMemoryWorldDataset, MultiWorldDataset, ProceduralBackdrop, ProceduralDomainRandConfig,
+    Action, DomainBalanceMode, DoneFlag, Environment, FlipActionMap, FrameCodec, FrameNormalize,
+    InMemoryWorldDataset, MultiWorldDataset, ProceduralBackdrop, ProceduralDomainRandConfig,
     ProceduralEntitySpec, ProceduralEnv, ProceduralEnvSpec, ProceduralMotion, ProceduralRole,
     ProceduralShape, ProceduralTheme, ProceduralWall, ResizeMode, SequenceAugmentConfig, SequenceLoader,
-    SequenceLoaderConfig, StartPadding, WorldBoxSidecar, WorldDataset, WorldSplits, WorldStorage,
-    merge_box_sidecars, open_world, save_world_boxes,
+    SequenceLoaderConfig, StartPadding, WorldBoxSidecar, WorldDataset, WorldStorage, merge_box_sidecars,
+    open_world, save_world_boxes,
 };
 use folo_data::{CacheMode, Image, Split};
 use folo_test_support::TestDir;
@@ -72,10 +72,7 @@ fn make_static_box_dataset(
             [30, 30, 240],
         );
 
-        let frame_boxes = vec![
-            FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.25, h: 0.25 },
-            FrameBox { class_id: 1, cx: 0.03125, cy: 0.03125, w: 0.0625, h: 0.0625 },
-        ];
+        let frame_boxes = vec![fb(0, 0.5, 0.5, 0.25, 0.25), fb(1, 0.03125, 0.03125, 0.0625, 0.0625)];
         let id = format!("ep-{e:02}");
         box_map.insert(id.clone(), vec![frame_boxes; ep_len]);
         episodes.push(discrete_episode(
@@ -88,28 +85,16 @@ fn make_static_box_dataset(
         ));
     }
     let ds = discrete_world_ds([w, h], &["stay", "up", "down", "left", "right"], true, true, episodes);
-    let sidecar = WorldBoxSidecar { classes: vec!["center".into(), "corner".into()], episodes: box_map };
-    (ds, sidecar)
+    (ds, WorldBoxSidecar { classes: vec!["center".into(), "corner".into()], episodes: box_map })
 }
 
 #[test]
 fn sequence_augment_config_validation_serde_and_preset() {
-    let space = ActionSpace::Discrete { names: ["stay", "left", "right"].map(Into::into).to_vec() };
+    let space = disc(&["stay", "left", "right"]);
 
     // Legacy JSON without new fields deserializes to exact default (all no-ops, crop_scale=[1,1]).
     let legacy: SequenceAugmentConfig = serde_json::from_str(r#"{"hsv":[0.01,0.02,0.03]}"#).unwrap();
-    assert_eq!(
-        (
-            legacy.brightness_contrast,
-            legacy.color_temp,
-            legacy.gray_prob,
-            legacy.blur_prob,
-            legacy.noise_std,
-            legacy.crop_scale,
-            legacy.translate_frac,
-        ),
-        ([0.0, 0.0], 0.0, 0.0, 0.0, 0.0, [1.0, 1.0], 0.0)
-    );
+    assert_eq!(legacy, SequenceAugmentConfig { hsv: [0.01, 0.02, 0.03], ..Default::default() });
     legacy.validate(&space).unwrap();
 
     // Preset validates without requiring flip_action_map on any action space.
@@ -121,14 +106,7 @@ fn sequence_augment_config_validation_serde_and_preset() {
             && preset.flip_action_map.is_none()
     );
     preset.validate(&space).unwrap();
-    preset
-        .validate(&ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["x".into(), "y".into()],
-            low: vec![-1.0, -1.0],
-            high: vec![1.0, 1.0],
-        })
-        .unwrap();
+    preset.validate(&cont(&["x", "y"], &[-1.0, -1.0], &[1.0, 1.0])).unwrap();
 
     // Invalid parameter ranges fail validation cleanly.
     for bad in [
@@ -447,38 +425,25 @@ fn record_procedural_room(
 
 #[test]
 fn multi_world_dataset_merges_three_procedural_rooms_equal_per_domain_with_boxes_and_loader() {
+    let theme =
+        |background, accent, wall_color, style| ProceduralTheme { background, accent, wall_color, style };
     let (r0, b0) = record_procedural_room(
         "grid_room",
-        ProceduralTheme {
-            background: [20, 30, 50],
-            accent: [80, 120, 200],
-            wall_color: [100, 100, 120],
-            style: ProceduralBackdrop::Grid,
-        },
+        theme([20, 30, 50], [80, 120, 200], [100, 100, 120], ProceduralBackdrop::Grid),
         1,
         5,
         100,
     );
     let (r1, b1) = record_procedural_room(
         "arena_room",
-        ProceduralTheme {
-            background: [45, 25, 25],
-            accent: [180, 90, 70],
-            wall_color: [140, 110, 90],
-            style: ProceduralBackdrop::Arena,
-        },
+        theme([45, 25, 25], [180, 90, 70], [140, 110, 90], ProceduralBackdrop::Arena),
         3,
         5,
         200,
     );
     let (r2, b2) = record_procedural_room(
         "space_room",
-        ProceduralTheme {
-            background: [12, 18, 28],
-            accent: [60, 200, 150],
-            wall_color: [90, 120, 110],
-            style: ProceduralBackdrop::Space,
-        },
+        theme([12, 18, 28], [60, 200, 150], [90, 120, 110], ProceduralBackdrop::Space),
         2,
         5,
         300,
@@ -558,7 +523,7 @@ fn multi_world_dataset_merges_three_procedural_rooms_equal_per_domain_with_boxes
             MultiWorldDataset::new(vec![r0.clone(), Arc::new(other)], DomainBalanceMode::Concat).is_err()
         );
     };
-    reject(|ds| ds.action_space = ActionSpace::Discrete { names: vec!["a".into(), "b".into()] });
+    reject(|ds| ds.action_space = disc(&["a", "b"]));
     reject(|ds| ds.has_rewards = false);
     reject(|ds| ds.has_dones = false);
     reject(|ds| ds.split = Split::Val);
@@ -660,7 +625,7 @@ fn review_regressions_spawn_clearance_edge_translate_zero_shift_lut_and_crop_ram
     let (ds_tiny, mut sc_tiny) = make_static_box_dataset(64, 64, 1, 4);
     for frames in sc_tiny.episodes.values_mut() {
         for fboxes in frames {
-            fboxes.push(FrameBox { class_id: 1, cx: 0.25, cy: 0.25, w: 1.0 / 64.0, h: 1.0 / 64.0 });
+            fboxes.push(fb(1, 0.25, 0.25, 1.0 / 64.0, 1.0 / 64.0));
         }
     }
     let tiny_batches = load_epoch(with_boxes(ds_tiny, sc_tiny), translate(2, 0.001, 7), 0);
@@ -709,14 +674,14 @@ fn multi_world_dataset_loads_on_disk_world_box_sidecars_automatically() {
             [32, 32],
             &["stay", "go"],
             true,
-            WorldSplits { train: vec!["train".into()], val: vec![], test: vec![] },
+            train_splits(&["train"]),
         );
-        let episodes = BTreeMap::from([(
-            "ep0".into(),
-            vec![vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }]; 4],
-        )]);
-        save_world_boxes(root, "train", &WorldBoxSidecar { classes: vec!["actor".into()], episodes })
-            .unwrap();
+        save_world_boxes(
+            root,
+            "train",
+            &box_sidecar(&["actor"], [("ep0", vec![vec![fb(0, 0.5, 0.5, 0.2, 0.2)]; 4])]),
+        )
+        .unwrap();
     };
 
     write_loose_room(dir_a.path(), [10, 20, 30]);

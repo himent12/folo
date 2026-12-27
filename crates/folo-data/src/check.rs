@@ -1,6 +1,8 @@
 //! Dataset validation (`folo dataset check`): reports every label, image, and duplicate issue without modifying disk.
 
-use crate::dataset::labels::{BoxKey, DEDUP_HASH_THRESHOLD, Line, LineError, box_key, parse_line, strip_bom};
+use crate::dataset::labels::{
+    BoxKey, DEDUP_HASH_THRESHOLD, Line, LineError, box_key, estimate_label_lines, parse_line, strip_bom,
+};
 use crate::dataset::{IssueKind, OpenOptions, Source, detect, open_with, yolo};
 use crate::error::Result;
 use crate::{Format, Split};
@@ -564,11 +566,7 @@ type LineIssue = (CheckKind, usize, String, String);
 
 fn lint_labels(text: &str, nc: Option<usize>) -> (Vec<LineIssue>, usize) {
     let text = strip_bom(text);
-    let est = if text.is_empty() {
-        0
-    } else {
-        (text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(text.len() / 9 + 1)
-    };
+    let est = estimate_label_lines(text);
     let mut out = Vec::new();
     let mut kept: Vec<(crate::BBox, usize)> = Vec::with_capacity(est);
     let mut kept_map: Option<HashMap<BoxKey, usize>> = None;

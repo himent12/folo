@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::loader::{assert_workers_parity, in_mem_ds, load_batches, permissive};
+use common::loader::{assert_workers_parity, in_mem_ds, load_batches, loader_cfg, permissive};
 use common::*;
 use folo_data::augment::{
     BoxFilter, MAX_IOA, affine_sample, box_blur_3x3, box_ioa, copy_paste, flip_lr, flip_ud, mixup, mosaic4,
@@ -236,9 +236,8 @@ fn an_empty_mosaic_is_empty() {
 
 #[test]
 fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
-    let mut parts: Vec<Sample> = (0..4)
-        .map(|k| Sample { image: Image::new(32, 32, [(k * 50) as u8, 20, 40]), boxes: vec![], weights: None })
-        .collect();
+    let mut parts: Vec<Sample> =
+        (0..4).map(|k| sample(Image::new(32, 32, [(k * 50) as u8, 20, 40]), vec![])).collect();
     parts[0].boxes.push(BBox::new(0, 0.9, 0.9, 0.6, 0.6));
     let mut rng_peek = Rng::new(17);
     let (xc, yc) = (rng_peek.uniform(32.0, 96.0) as i64, rng_peek.uniform(32.0, 96.0) as i64);
@@ -250,10 +249,11 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
     let mut odd_samples: Vec<Sample> = [(1u32, 1u32), (1, 3), (3, 1), (17, 19), (33, 65)]
         .into_iter()
         .enumerate()
-        .map(|(k, (w, h))| Sample {
-            image: Image::new(w, h, [(k * 40 + 10) as u8, 80, 160]),
-            boxes: if k % 2 == 0 { vec![] } else { vec![BBox::new(0, 0.5, 0.5, 0.5, 0.5)] },
-            weights: None,
+        .map(|(k, (w, h))| {
+            sample(
+                Image::new(w, h, [(k * 40 + 10) as u8, 80, 160]),
+                if k % 2 == 0 { vec![] } else { vec![BBox::new(0, 0.5, 0.5, 0.5, 0.5)] },
+            )
         })
         .collect();
 
@@ -274,30 +274,17 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
     ))
     .unwrap();
     assert_eq!(rgba_img.pixel(1, 0), [44, 55, 66]);
-    odd_samples.push(Sample { image: luma_img, boxes: vec![], weights: None });
-    odd_samples.push(Sample {
-        image: rgba_img,
-        boxes: vec![BBox::new(0, 0.5, 0.5, 0.6, 0.8)],
-        weights: None,
-    });
+    odd_samples.push(sample(luma_img, vec![]));
+    odd_samples.push(sample(rgba_img, vec![BBox::new(0, 0.5, 0.5, 0.6, 0.8)]));
     for s in &odd_samples {
         let (lb, _) = letterbox_sample(s, 32, 32, &LetterboxOptions::default());
         assert_eq!((lb.image.width, lb.image.height), (32, 32));
     }
 
     let ds = in_mem_ds(odd_samples, &["x"], Split::Train);
-    let aug = AugmentConfig { degrees: 8.0, shear: 2.0, mixup: 0.5, flipud: 0.5, ..Default::default() };
+    let aug = Some(AugmentConfig { degrees: 8.0, shear: 2.0, mixup: 0.5, flipud: 0.5, ..Default::default() });
     for u8_images in [true, false] {
-        let base = LoaderConfig {
-            batch_size: 4,
-            imgsz: 32,
-            workers: 0,
-            seed: 99,
-            augment: Some(aug),
-            u8_images,
-            ..Default::default()
-        };
-        assert_workers_parity(&ds, &base, &[2], 0);
+        assert_workers_parity(&ds, &LoaderConfig { u8_images, ..loader_cfg(4, 32, 0, 99, aug) }, &[2], 0);
     }
 }
 
@@ -369,16 +356,7 @@ fn fused_planar_loader_matches_apply_bit_exact() {
             for u8_images in [true, false] {
                 let loader = DataLoader::new(
                     ds.clone(),
-                    LoaderConfig {
-                        batch_size: 3,
-                        imgsz: 96,
-                        workers: 2,
-                        shuffle: true,
-                        seed,
-                        augment: Some(aug),
-                        u8_images,
-                        ..Default::default()
-                    },
+                    LoaderConfig { u8_images, ..loader_cfg(3, 96, 2, seed, Some(aug)) },
                 )
                 .unwrap();
                 let order = loader.order(0);
@@ -481,13 +459,8 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
     assert_eq!(r1.next_u64(), r2.next_u64());
 
     let base_loader = LoaderConfig {
-        batch_size: 3,
-        imgsz: 96,
-        workers: 2,
-        seed: 51,
-        augment: Some(AugmentConfig { copy_paste: 1.0, ..Default::default() }),
         u8_images: true,
-        ..Default::default()
+        ..loader_cfg(3, 96, 2, 51, Some(AugmentConfig { copy_paste: 1.0, ..Default::default() }))
     };
     assert_eq!(
         load_batches(&ds, base_loader.clone(), 0),
@@ -518,11 +491,7 @@ fn photometric_ops_properties_and_zero_prob_noop() {
     assert_eq!((impulse.pixel(4, 4), impulse.pixel(3, 4)), ([28, 20, 10], [28, 20, 10]));
 
     for seed in 0..10u64 {
-        let mut erased = Sample {
-            image: Image::new(100, 100, [10, 20, 30]),
-            boxes: vec![BBox::new(0, 0.5, 0.5, 0.8, 0.8)],
-            weights: None,
-        };
+        let mut erased = sample(Image::new(100, 100, [10, 20, 30]), vec![BBox::new(0, 0.5, 0.5, 0.8, 0.8)]);
         random_erasing(&mut erased, &mut Rng::new(seed));
         let frac = erased.image.data.as_chunks::<3>().0.iter().filter(|&&p| p == [PAD_VALUE; 3]).count()
             as f32

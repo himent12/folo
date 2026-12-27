@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    TempDir, assert_ds, assert_err_uncreated, cimg, save_img, with_train_box, write, write_coco, write_png,
-    write_voc_item, write_yolo_ds, write_yolo_encoded,
+    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, cimg, save_img, with_train_box, write,
+    write_coco, write_png, write_voc_item, write_yolo_ds, write_yolo_encoded,
 };
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
@@ -335,15 +335,13 @@ fn merge_remap_filter_and_curation_edge_cases() {
         json!([{"id": 1, "name": "obj"}]),
     );
     let uc = open_with(&sc, &OpenOptions { format: Format::Coco, verify_images: false }).unwrap();
-    assert!(
+    assert_err_contains(
         uc.filter(&FilterConfig {
             min_image_width: Some(1000),
             probe_image_sizes: true,
             ..Default::default()
-        })
-        .unwrap_err()
-        .to_string()
-        .contains("verify_images: true")
+        }),
+        "verify_images: true",
     );
     let bp = MergeConfig { source_prefixes: vec!["---".into()], ..Default::default() };
     assert!(
@@ -506,15 +504,13 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
         "train: images/train\ntest: images/test\nnames:\n  0: circle\n",
         &[("train", "dup.png", &img_a, b0), ("test", "dup.png", &img_a, b0)],
     );
-    assert!(
+    assert_err_contains(
         write_deduplicated(
             &open(&tos).unwrap(),
             &too,
-            &DedupOptions { cross_split: CrossSplitPolicy::PreferTest, ..Default::default() }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("only has test images")
-            && !too.exists()
+            &DedupOptions { cross_split: CrossSplitPolicy::PreferTest, ..Default::default() },
+        ),
+        "only has test images",
     );
+    assert!(!too.exists());
 }

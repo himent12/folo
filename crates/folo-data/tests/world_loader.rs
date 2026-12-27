@@ -1,11 +1,10 @@
 mod common;
 
 use common::sequence::{assert_batches_bit_exact, collect_epoch, load_epoch, sequence_config};
-use common::world::{discrete_episode, discrete_world_ds};
+use common::world::{cont, discrete_episode, discrete_world_ds};
 use folo_data::world::{
-    ActionSpace, DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode,
-    InMemoryWorldDataset, ResizeMode, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig,
-    StartPadding, WindowSampling,
+    DoneFlag, EpisodeTransitions, FlipActionMap, FrameNormalize, InMemoryEpisode, InMemoryWorldDataset,
+    ResizeMode, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
 };
 use folo_data::{CacheMode, Image, Split};
 use std::sync::Arc;
@@ -101,12 +100,7 @@ fn stride_padding_continuous_flip_center_crop_and_drop_last() {
         .collect();
     let ds = Arc::new(InMemoryWorldDataset {
         split: Split::Train,
-        action_space: ActionSpace::Continuous {
-            dim: 2,
-            names: vec!["steer".into(), "throttle".into()],
-            low: vec![-2.0, -1.0],
-            high: vec![2.0, 1.0],
-        },
+        action_space: cont(&["steer", "throttle"], &[-2.0, -1.0], &[2.0, 1.0]),
         fps: 15.0,
         resolution: [32, 16],
         has_rewards: true,

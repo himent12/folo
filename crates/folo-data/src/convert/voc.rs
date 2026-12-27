@@ -2,8 +2,8 @@
 
 use crate::Split;
 use crate::dataset::voc::{format_voc_xml_with, xml::valid_xml_char};
-use crate::dataset::{ImageEntry, LoadedDataset, VocCoordMode};
-use crate::error::{DataError, Result};
+use crate::dataset::{LoadedDataset, VocCoordMode};
+use crate::error::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 const MAX_VOC_STEM_BYTES: usize = 200;
 
 use super::{
-    LinkAttempt, clean_ext, copy, deterministic_entries, mkdir, next_unique_stem, probe_entry_sizes,
-    reserve_image, reserve_placeholder, resolve_link_source, select_splits, validate_common_entries,
-    validate_single_component, write_lines_atomic, write_text_atomic,
+    clean_ext, deterministic_entries, mkdir, probe_entry_sizes, reserve_and_materialize_images,
+    select_splits, validate_common_entries, write_lines_atomic, write_text_atomic,
 };
 
 /// How [`export_voc`] handles source images.
@@ -125,16 +124,23 @@ pub fn export_voc(ds: &LoadedDataset, out: &Path, opts: &VocExportOptions) -> Re
     for split in selected {
         let ordered = deterministic_entries(ds.split(split).entries());
         let sizes = probe_entry_sizes(&ordered)?;
-        let (reserved, linked_images, copied_images, skipped_images) =
-            reserve_and_materialize(&ann_dir, &img_dir, &ordered, opts.images, &mut taken)?;
+        let (reserved, linked_images, copied_images) = reserve_and_materialize_images(
+            &ordered,
+            &img_dir,
+            Some(&ann_dir),
+            opts.images == VocImageMode::Link,
+            opts.images != VocImageMode::None,
+            &mut taken,
+            sanitize_voc_stem_and_ext,
+        )?;
+        let skipped_images = if opts.images == VocImageMode::None { ordered.len() } else { 0 };
 
-        ordered.par_iter().zip(&reserved).zip(&sizes).try_for_each(|((e, target), &(w, h))| {
-            let xml =
-                format_voc_xml_with(&target.file_name, folder, w, h, &ds.classes, &e.boxes, opts.coord_mode);
-            write_text_atomic(&ann_dir.join(format!("{}.xml", target.stem)), &xml)
+        ordered.par_iter().zip(&reserved).zip(&sizes).try_for_each(|((e, (stem, file_name)), &(w, h))| {
+            let xml = format_voc_xml_with(file_name, folder, w, h, &ds.classes, &e.boxes, opts.coord_mode);
+            write_text_atomic(&ann_dir.join(format!("{stem}.xml")), &xml)
         })?;
 
-        let stems: Vec<String> = reserved.iter().map(|t| t.stem.clone()).collect();
+        let stems: Vec<String> = reserved.into_iter().map(|(s, _)| s).collect();
         let image_set_file = sets_dir.join(format!("{split}.txt"));
         write_lines_atomic(&image_set_file, stems.iter().map(String::as_str))?;
 
@@ -190,11 +196,6 @@ pub fn export_voc(ds: &LoadedDataset, out: &Path, opts: &VocExportOptions) -> Re
     })
 }
 
-struct ReservedVoc {
-    stem: String,
-    file_name: String,
-}
-
 fn is_valid_voc_text(s: &str, reject_bom: bool) -> bool {
     !s.trim().is_empty()
         && s.trim() == s
@@ -204,35 +205,36 @@ fn is_valid_voc_text(s: &str, reject_bom: bool) -> bool {
 }
 
 fn validate_voc_inputs(ds: &LoadedDataset, splits: &[Split], opts: &VocExportOptions) -> Result<()> {
+    use crate::error::bail_cfg;
     let mut seen_classes: HashMap<&str, usize> = HashMap::with_capacity(ds.classes.len());
     for (i, c) in ds.classes.iter().enumerate() {
         if !is_valid_voc_text(c, true) {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "cannot export class #{i} ({c:?}) to Pascal VOC: class names must be non-empty, trimmed, single-line, BOM-free, valid XML 1.0 text"
-            )));
+            );
         }
         if let Some(&first) = seen_classes.get(c.as_str()) {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "cannot export duplicate class name {c:?} (class #{first} and class #{i}) to Pascal VOC: distinct class IDs would collapse"
-            )));
+            );
         }
         seen_classes.insert(c.as_str(), i);
     }
     if let Some(folder) = opts.folder.as_deref()
         && !is_valid_voc_text(folder, false)
     {
-        return Err(DataError::Config(format!(
+        bail_cfg!(
             "invalid Pascal VOC <folder> value ({folder:?}): must be non-empty, trimmed, single-line, valid XML 1.0 text"
-        )));
+        );
     }
     validate_common_entries(ds, splits)?;
     for &split in splits {
         for e in ds.split(split).entries() {
             if e.weights.as_deref().is_some_and(|w| !w.is_empty()) {
-                return Err(DataError::Config(format!(
+                bail_cfg!(
                     "cannot export dataset with per-box soft weights to Pascal VOC ({} carries soft scores; Pascal VOC XML has no score field — export to YOLO or COCO instead)",
                     crate::paths::shown(&e.image)
-                )));
+                );
             }
         }
     }
@@ -271,62 +273,6 @@ fn sanitize_voc_stem_and_ext(p: &Path) -> (String, String) {
     (stem, clean_ext(p))
 }
 
-fn next_voc_candidate(
-    base_stem: &str,
-    ext: &str,
-    taken: &mut HashSet<String>,
-    n: &mut usize,
-) -> Result<(String, String)> {
-    let stem = next_unique_stem(base_stem, taken, n);
-    let file_name = format!("{stem}.{ext}");
-    validate_single_component(&file_name)?;
-    validate_single_component(&format!("{stem}.xml"))?;
-    Ok((stem, file_name))
-}
-
-fn reserve_and_materialize(
-    ann_dir: &Path,
-    img_dir: &Path,
-    ordered: &[&ImageEntry],
-    mode: VocImageMode,
-    taken: &mut HashSet<String>,
-) -> Result<(Vec<ReservedVoc>, usize, usize, usize)> {
-    let (mut reserved, mut copy_jobs, mut linked) = (Vec::with_capacity(ordered.len()), Vec::new(), 0usize);
-    for e in ordered {
-        let (base_stem, ext) = sanitize_voc_stem_and_ext(&e.image);
-        let link_src = (mode == VocImageMode::Link).then(|| resolve_link_source(&e.image)).transpose()?;
-        let mut n = 0usize;
-        loop {
-            let (stem, file_name) = next_voc_candidate(&base_stem, &ext, taken, &mut n)?;
-            let xml_dest = ann_dir.join(format!("{stem}.xml"));
-            if !reserve_placeholder(&xml_dest)? {
-                continue;
-            }
-            if mode != VocImageMode::None {
-                let img_dest = img_dir.join(&file_name);
-                match reserve_image(link_src.as_deref(), &img_dest) {
-                    Ok(LinkAttempt::Linked) => linked += 1,
-                    Ok(LinkAttempt::CopyReserved) => {
-                        copy_jobs.push((link_src.unwrap_or_else(|| e.image.clone()), img_dest))
-                    }
-                    Ok(LinkAttempt::AlreadyExists) => {
-                        let _ = std::fs::remove_file(&xml_dest);
-                        continue;
-                    }
-                    Err(err) => {
-                        let _ = std::fs::remove_file(&xml_dest);
-                        return Err(err);
-                    }
-                }
-            }
-            reserved.push(ReservedVoc { stem, file_name });
-            break;
-        }
-    }
-    copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
-    Ok((reserved, linked, copy_jobs.len(), if mode == VocImageMode::None { ordered.len() } else { 0 }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,8 +296,12 @@ mod tests {
         ]
         .into_iter()
         .map(|p| {
-            let (stem, ext) = sanitize_voc_stem_and_ext(Path::new(p));
-            next_voc_candidate(&stem, &ext, &mut taken, &mut 0).unwrap()
+            let (base, ext) = sanitize_voc_stem_and_ext(Path::new(p));
+            let stem = super::super::next_unique_stem(&base, &mut taken, &mut 0);
+            let file = format!("{stem}.{ext}");
+            super::super::validate_single_component(&file).unwrap();
+            super::super::validate_single_component(&format!("{stem}.xml")).unwrap();
+            (stem, file)
         })
         .collect();
         assert_eq!(

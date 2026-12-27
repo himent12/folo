@@ -2,7 +2,7 @@
 
 use crate::convert::{Converted, convert};
 use crate::dataset::{Dataset, FileDataset, ImageEntry, LoadReport, LoadedDataset};
-use crate::error::{DataError, Result};
+use crate::error::{Result, bail_cfg};
 use crate::rng::Rng;
 use crate::{Format, Split};
 use serde::{Deserialize, Serialize};
@@ -49,17 +49,17 @@ impl SplitConfig {
         let ratios = self.ratios();
         for (name, r) in [("train", ratios[0]), ("val", ratios[1]), ("test", ratios[2])] {
             if !r.is_finite() || !(0.0..=1.0).contains(&r) {
-                return Err(DataError::Config(format!(
-                    "split ratio `{name}` must be finite and in [0.0, 1.0], got {r}"
-                )));
+                bail_cfg!("split ratio `{name}` must be finite and in [0.0, 1.0], got {r}");
             }
         }
         let sum: f64 = ratios.iter().sum();
         if !sum.is_finite() || (sum - 1.0).abs() > 1e-6 {
-            return Err(DataError::Config(format!(
+            bail_cfg!(
                 "split ratios train ({}) + val ({}) + test ({}) must sum to 1.0, got {sum:.6}",
-                self.train, self.val, self.test
-            )));
+                self.train,
+                self.val,
+                self.test
+            );
         }
         Ok(())
     }
@@ -104,7 +104,7 @@ pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> 
     config.validate()?;
     let n = sample_classes.len();
     if n == 0 {
-        return Err(DataError::Config("cannot split an empty dataset (0 samples)".into()));
+        bail_cfg!("cannot split an empty dataset (0 samples)");
     }
 
     let raw = config.ratios();
