@@ -6,6 +6,10 @@ import { toast } from '$lib/ui/toast';
 export const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
   { value: 'euler', label: 'Euler' }, { value: 'midpoint', label: 'Midpoint' }, { value: 'heun', label: 'Heun' }, { value: 'unipc2', label: 'UniPC-2' },
 ];
+/** Formats an ODE solver identifier using its user-facing label (`unipc2` -> `UniPC-2`). */
+export const solverLabel = (solver: WorldOdeSolver): string => SOLVER_OPTIONS.find((o) => o.value === solver)?.label ?? solver;
+/** Formats a denoise/rollout step count with proper singular/plural grammar. */
+export const formatSteps = (n: number): string => `${n} ${n === 1 ? 'step' : 'steps'}`;
 export const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [{ value: 'best', label: 'best' }, { value: 'last', label: 'last' }];
 export const ROLLOUT_METRIC_OPTIONS: { value: 'psnr' | 'ssim'; label: string }[] = [{ value: 'psnr', label: 'PSNR' }, { value: 'ssim', label: 'SSIM' }];
 

@@ -313,7 +313,7 @@ folo serve                      # http://127.0.0.1:7878
   **Return** adds up rewards for the whole episode. If a page, episode or frame fails to load, retry it in place.
   To train a model on the dataset, choose **New world run**. In Desktop, a red border marks an invalid
   frame size or cloud time limit. **UniPC-2** is available in both the run form and Playground.
-  If a run’s diagnostics fail to load, choose **Retry** to fetch its metrics again without restarting training.
+  In both Studio and Desktop, if a run’s diagnostics fail to load, choose **Retry** to fetch its metrics again without leaving the run or restarting training.
   When a refresh fails, Desktop keeps the charts visible and warns that they may be out of date.
   Retry to see the final metrics even after training ends.
   If Desktop warns that some runs may be missing, choose **Retry** above the run list to reload the history.
