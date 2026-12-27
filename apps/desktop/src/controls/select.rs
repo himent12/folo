@@ -179,6 +179,65 @@ impl FoloApp {
         b.bottom() <= clip.top() || b.top() >= clip.bottom()
     }
 
+    /// Reveal the trigger before anchoring an open select or model export menu to it.
+    pub(crate) fn menu_anchor(&self) -> folo_ui::Canvas<()> {
+        let (cell, scroll_handle) = (self.menu_trigger.clone(), self.menu_scroll_handle());
+        folo_ui::canvas(
+            move |b, window, _| {
+                if cell.get().is_none()
+                    && let Some(h) = &scroll_handle
+                {
+                    let vp = h.bounds();
+                    if vp.size.height > px(0.)
+                        && (b.top() < vp.top() || b.bottom() > vp.bottom())
+                        && crate::app::reveal_bounds_in_scroll(b, h, window)
+                    {
+                        return;
+                    }
+                }
+                if cell.get() != Some(b) {
+                    cell.set(Some(b));
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .inset_fill()
+    }
+
+    pub(crate) fn menu_trigger_visible(&self) -> bool {
+        self.menu_trigger.get().is_some() && !self.menu_trigger_clipped_out()
+    }
+
+    /// Prefer the space below the trigger when the menu fits or both sides have equal room.
+    pub(crate) fn menu_placement(&self, window: &Window, open: bool, want: f32) -> (bool, f32) {
+        let Some(b) = self.menu_trigger.get().filter(|_| open) else {
+            return (false, 288.);
+        };
+        let top_edge =
+            self.menu_clip_bounds().map_or(tsize::TOPBAR, |c| f32::from(c.top()).max(tsize::TOPBAR)) + 12.;
+        let below = (f32::from(window.viewport_size().height) - f32::from(b.bottom()) - 12.).max(0.);
+        let above = (f32::from(b.top()) - top_edge).max(0.);
+        let up = below < want && above > below;
+        (up, if up { above } else { below }.min(288.))
+    }
+
+    /// Advance through enabled choices without wrapping. A disabled current row can sit
+    /// between choices, so arrows use its neighbours and pages use the insertion position.
+    pub(crate) fn menu_step(usable: &[usize], i: usize, delta: isize) -> usize {
+        if usable.is_empty() {
+            return i;
+        }
+        let last = usable.len() - 1;
+        let pos = match usable.binary_search(&i) {
+            Ok(p) => p,
+            Err(p) if delta == 1 => return usable.get(p).copied().unwrap_or(i),
+            Err(p) if delta == -1 => return p.checked_sub(1).map_or(i, |j| usable[j]),
+            Err(p) => p.min(last),
+        };
+        usable[pos.saturating_add_signed(delta).min(last)]
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn select(
         &self,
@@ -215,23 +274,7 @@ impl FoloApp {
         let (off, usable) = resolve_disabled(n, disabled);
         let (first, last) = (usable.first().copied().unwrap_or(0), usable.last().copied().unwrap_or(0));
         let initial_hl = if selected < n && off[selected].is_none() { selected } else { first };
-        let nav_usable = move |i: usize, delta: isize| {
-            if delta == 1 {
-                usable.iter().find(|&&u| u > i).copied().unwrap_or(i)
-            } else if delta == -1 {
-                usable.iter().rev().find(|&&u| u < i).copied().unwrap_or(i)
-            } else if usable.is_empty() {
-                i
-            } else {
-                let pos = usable.binary_search(&i).unwrap_or_else(|p| p.min(usable.len() - 1));
-                let target = if delta > 0 {
-                    (pos + delta as usize).min(usable.len() - 1)
-                } else {
-                    pos.saturating_sub((-delta) as usize)
-                };
-                usable[target]
-            }
-        };
+        let nav_usable = move |i, delta| Self::menu_step(&usable, i, delta);
         let hl = if open { self.menu_hl.min(n.saturating_sub(1)) } else { selected };
         let menu_scroll = self.menu_scroll.clone();
         let dead: Vec<bool> = off.iter().map(Option::is_some).collect();
@@ -256,32 +299,7 @@ impl FoloApp {
             .cursor_pointer()
             .hover(|s| s.border_color(t.text_tertiary))
             .active(|s| s.bg(t.bg_active))
-            .when(open, |d| {
-                let (cell, scroll_handle) = (self.menu_trigger.clone(), self.menu_scroll_handle());
-                d.child(
-                    folo_ui::canvas(
-                        move |b, window, _| {
-                            if cell.get().is_none()
-                                && let Some(h) = &scroll_handle
-                            {
-                                let vp = h.bounds();
-                                if vp.size.height > px(0.)
-                                    && (b.top() < vp.top() || b.bottom() > vp.bottom())
-                                    && crate::app::reveal_bounds_in_scroll(b, h, window)
-                                {
-                                    return;
-                                }
-                            }
-                            if cell.get() != Some(b) {
-                                cell.set(Some(b));
-                                window.request_animation_frame();
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .inset_fill(),
-                )
-            })
+            .when(open, |d| d.child(self.menu_anchor()))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 if ev.is_keyboard() || empty {
                     return;
@@ -299,7 +317,7 @@ impl FoloApp {
                 let cur = this.menu_hl.min(n - 1);
                 let nav = match ev.keystroke.key.as_str() {
                     "enter" | "space" if is_open => {
-                        let visible = this.menu_trigger.get().is_some() && !this.menu_trigger_clipped_out();
+                        let visible = this.menu_trigger_visible();
                         this.close_menus();
                         if visible && cur != selected && !dead[cur] {
                             keys(this, cur, window, cx);
@@ -368,22 +386,8 @@ impl FoloApp {
             );
 
         let want = (n as f32 * 33. + 8.).min(288.);
-        let top_edge =
-            self.menu_clip_bounds().map_or(tsize::TOPBAR, |c| f32::from(c.top()).max(tsize::TOPBAR)) + 12.;
-        let (up, max_h) = match self.menu_trigger.get() {
-            Some(b) if open => {
-                let below = (f32::from(window.viewport_size().height) - f32::from(b.bottom()) - 12.).max(0.);
-                let above = (f32::from(b.top()) - top_edge).max(0.);
-                if below >= want || below >= above {
-                    (false, below.min(288.))
-                } else {
-                    (true, above.min(288.))
-                }
-            }
-            _ => (false, 288.),
-        };
-        let show_menu =
-            open && !empty && self.menu_trigger.get().is_some() && !self.menu_trigger_clipped_out();
+        let (up, max_h) = self.menu_placement(window, open, want);
+        let show_menu = open && !empty && self.menu_trigger_visible();
         let wide = self.menu_trigger.get().filter(|_| show_menu).map(|b| {
             menu_box((f32::from(b.left()), f32::from(b.right())), f32::from(window.viewport_size().width))
         });
