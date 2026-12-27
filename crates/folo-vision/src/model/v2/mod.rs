@@ -68,6 +68,7 @@ pub(super) fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Resul
     }
 }
 
+/// Choose a compatible number of attention heads for the channel count.
 pub(super) fn default_heads(channels: usize, target_hd: usize, min_heads: usize) -> usize {
     let desired = (channels / target_hd).max(min_heads).min(channels.max(1));
     if let Some(h) =
@@ -78,6 +79,7 @@ pub(super) fn default_heads(channels: usize, target_hd: usize, min_heads: usize)
     (1..=desired).rev().find(|&h| channels.is_multiple_of(h)).unwrap_or(1)
 }
 
+/// Validate an NCHW input and the channel count expected by the block.
 pub(super) fn validate_nchw_channels(
     name: &str,
     x: &Tensor,
@@ -91,6 +93,7 @@ pub(super) fn validate_nchw_channels(
     Ok((b, c, h, w))
 }
 
+/// Check whether a convolution is an ungrouped pointwise projection with matching channels.
 pub(super) fn is_plain_1x1(c: &folo_nn::Conv2d, want_in: Option<usize>, want_out: usize) -> bool {
     let g = c.config();
     want_in.is_none_or(|i| g.in_channels == i)
@@ -824,6 +827,7 @@ impl_detector_common!(
     prefix: "folo2",
     stem_name: "backbone.stem.conv",
     fwd_label: "FoloV2Model::forward",
+    candidate_requirements: ("eval-mode model (CPU F32 or GPU)", "CPU F32 eval-mode model"),
     weight: |s| &s.backbone.stem.conv.conv.weight,
     features_fn: |s, x| s.forward_features(x),
     rgb0_features_fn: |s, plan, rgb0, b, h, w| crate::model::quant::exec::features_v2_rgb0_u8(s, plan, rgb0, b, h, w)

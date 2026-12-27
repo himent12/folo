@@ -390,6 +390,7 @@ impl FoloModel {
             && (!device.is_cpu() || self.dtype() == DType::F32)
     }
 
+    /// Select and decode candidates from the three feature pyramid levels.
     pub(super) fn predict_candidates_from_features(
         &self,
         feats: [Tensor; 3],
@@ -509,6 +510,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn check_sites_match_dense(
         m: &FoloModel,
         level: usize,

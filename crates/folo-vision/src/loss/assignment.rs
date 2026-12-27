@@ -144,6 +144,7 @@ pub(crate) struct ImageTalOutcome {
 }
 
 impl ImageTalOutcome {
+    /// Return the predicted box for the requested anchor and regression bins.
     pub(crate) fn pd_box(&self, reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy {
         if a >= self.min_a && a < self.max_a && self.mask[a] != 0 && !self.pd_px.is_empty() {
             self.pd_px[a - self.min_a]

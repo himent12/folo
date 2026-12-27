@@ -27,6 +27,7 @@ pub(crate) fn max_abs_diff(x: &[f32], y: &[f32]) -> f32 {
     x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
+/// Check equal lengths, finite values and the requested absolute tolerance.
 #[track_caller]
 pub(crate) fn assert_slice_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
     assert_eq!(got.len(), want.len(), "{tag}: length mismatch {} != {}", got.len(), want.len());
@@ -35,11 +36,14 @@ pub(crate) fn assert_slice_close(got: &[f32], want: &[f32], tol: f32, tag: &str)
     }
 }
 
+/// Read both tensors as f32 and compare every element within tolerance.
 #[track_caller]
 pub(crate) fn assert_tensors_close(got: &Tensor, want: &Tensor, tol: f32, tag: &str) {
+    assert_eq!(got.dims(), want.dims(), "{tag}: shape mismatch");
     assert_slice_close(&f32v(got), &f32v(want), tol, tag);
 }
 
+/// Require a finite gradient of sufficient magnitude for each parameter.
 #[track_caller]
 pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, min_abs: f32) {
     for (name, p) in m.named_parameters() {
@@ -52,10 +56,12 @@ pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, mi
     }
 }
 
+/// Fill an existing test tensor from the seeded uniform stream.
 pub(crate) fn copy_uniform(t: &Tensor, lo: f32, hi: f32, rng: &mut Rng) {
     init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), lo, hi, rng)).unwrap();
 }
 
+/// Fill the linear weights and bias using their separate bounds.
 pub(crate) fn randomize_linear(lin: &Linear, w_bound: f32, b_bound: f32, rng: &mut Rng) {
     copy_uniform(&lin.weight, -w_bound, w_bound, rng);
     if let Some(b) = &lin.bias {
@@ -63,6 +69,7 @@ pub(crate) fn randomize_linear(lin: &Linear, w_bound: f32, b_bound: f32, rng: &m
     }
 }
 
+/// Copy matching named tensors between test modules.
 pub(crate) fn copy_matching_state(src: &dyn Module, dst: &dyn Module) {
     let _g = no_grad();
     let map: HashMap<String, Tensor> = src.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
@@ -91,6 +98,7 @@ pub(crate) fn test_gpu() -> Option<Device> {
     folo_gpu::init().ok()
 }
 
+/// Set the IoU prediction bias used by the v2 test heads.
 pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) {
     let _g = no_grad();
     for lv in &m.head.levels {
@@ -102,15 +110,18 @@ pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) {
     }
 }
 
+/// Capture exact score and coordinate bits with the class of each detection.
 pub(crate) fn det_bits(d: &[Detection]) -> Vec<(u32, u32, [u32; 4])> {
     d.iter().map(|x| (x.class, x.score.to_bits(), x.bbox.to_array().map(f32::to_bits))).collect()
 }
 
+/// Compare all detections bit for bit, in output order.
 #[track_caller]
 pub(crate) fn assert_det_bits_eq(a: &[Detection], b: &[Detection], tag: &str) {
     assert_eq!(det_bits(a), det_bits(b), "{tag}");
 }
 
+/// Check class identity, scores and coordinates within their separate tolerances.
 #[track_caller]
 pub(crate) fn assert_dets_close(a: &[Detection], b: &[Detection], score_tol: f32, box_tol: f32, tag: &str) {
     assert_eq!(a.len(), b.len(), "{tag}: len {} != {}", a.len(), b.len());
@@ -128,10 +139,12 @@ pub(crate) fn assert_dets_close(a: &[Detection], b: &[Detection], score_tol: f32
     }
 }
 
+/// Exercise candidate-first inference for a v2 test model.
 pub(crate) fn run_lazy_v2(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig) -> Vec<Vec<Detection>> {
     m.predict_candidates(x, nms).unwrap().iter().map(|c| m.finish_candidates(c, nms)).collect()
 }
 
+/// Build a seeded v2 detector with explicit classification and IoU settings.
 pub(crate) fn make_v2_test_model(
     cfg: FoloV2Config,
     seed: u64,
@@ -186,6 +199,7 @@ pub(crate) fn make_v2_test_model(
     m
 }
 
+/// Check the LayerScale identity initialization and its gradients.
 #[track_caller]
 pub(crate) fn check_layerscale_block_identity_and_grad<M: Module + folo_nn::Forward>(
     blk: &M,
@@ -223,6 +237,7 @@ pub(crate) fn check_layerscale_block_identity_and_grad<M: Module + folo_nn::Forw
     x_g
 }
 
+/// Build a small seeded detection dataset for CPU tests.
 pub(crate) fn tiny_synth_dataset(images: usize, classes: &[&str], imgsz: u32, seed: u64) -> Arc<dyn Dataset> {
     Arc::new(
         SyntheticDataset::new(

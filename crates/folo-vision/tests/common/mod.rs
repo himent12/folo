@@ -805,6 +805,7 @@ pub fn gauge_channel_norms(model: &dyn Module) -> (Vec<f32>, Vec<f32>) {
     (cba, rep)
 }
 
+/// Check the expected norm changes after gauge transformation.
 #[track_caller]
 pub fn assert_gauge_norms_lifted(before: &[f32], after: &[f32], tag: &str) {
     assert_eq!(before.len(), after.len(), "{tag}: len mismatch");

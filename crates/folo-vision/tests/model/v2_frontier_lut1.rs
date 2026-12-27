@@ -56,6 +56,7 @@ const F16_AIFI: &[&str] = &[
     "backbone.aifi0.gamma2",
 ];
 
+#[track_caller]
 fn assert_lut1_dtypes(lut1_path: &std::path::Path, label: &str, has_aifi: bool, extra_f16: &[&str]) {
     let raw = std::fs::read(lut1_path).unwrap();
     let container = Container::parse(&raw).unwrap();

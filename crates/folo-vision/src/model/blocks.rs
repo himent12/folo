@@ -864,6 +864,7 @@ impl PsaBlock {
 impl_module_children!(PsaBlock => attn, ffn1, ffn2);
 impl_fuse!(PsaBlock => attn, ffn1, ffn2);
 
+/// Fuse the residual addition when the convolution and tensor layout permit it.
 pub(crate) fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
     if !folo_core::is_grad_enabled()
         && folo_core::autocast_dtype().is_none()

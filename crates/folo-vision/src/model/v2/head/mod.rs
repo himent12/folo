@@ -191,6 +191,7 @@ impl LazyAlignHead {
         }
     }
 
+    /// Compute one classification level and optionally return its features.
     pub(super) fn forward_cls_level_opt_feat(
         &self,
         l: usize,

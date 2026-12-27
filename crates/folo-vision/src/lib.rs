@@ -95,6 +95,7 @@ pub use train::{
 };
 pub use tta::{PredictOptions, TtaConfig};
 
+/// Omit zero-valued optional tuning parameters when serializing configurations.
 pub(crate) fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }

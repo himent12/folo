@@ -497,6 +497,7 @@ impl Module for LoopedFdrHead {
     }
 }
 
+/// Seed the FDR head with nontrivial test weights.
 #[cfg(test)]
 pub(super) fn randomize_fdr(
     fdr: &LoopedFdrHead,

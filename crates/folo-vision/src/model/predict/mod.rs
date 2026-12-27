@@ -146,6 +146,7 @@ fn anchor_major(t: &Tensor) -> Result<Vec<f32>> {
     Ok(t.to_dtype(DType::F32)?.transpose(1, 2)?.to_vec::<f32>()?)
 }
 
+/// Validate a finite probability or blend weight in the closed unit interval.
 pub(super) fn check_unit(ctx: &str, name: &str, val: f32) -> Result<()> {
     if !val.is_finite() || !(0.0..=1.0).contains(&val) {
         return Err(Error::Invalid(format!("{ctx}: {name} must be in 0..=1, got {val}")));
@@ -153,7 +154,13 @@ pub(super) fn check_unit(ctx: &str, name: &str, val: f32) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_rank_table(ctx: &str, nms: &NmsConfig, has_iou_raw: bool, iou_alpha: f32) -> Result<()> {
+fn check_rank_table(
+    ctx: &str,
+    nms: &NmsConfig,
+    has_iou_raw: bool,
+    iou_alpha: f32,
+    required: &str,
+) -> Result<()> {
     let Some(table) = &nms.rank_table else { return Ok(()) };
     if nms.score != crate::fusion::ScoreRule::DflRank {
         return Err(Error::Invalid(format!(
@@ -168,14 +175,13 @@ pub(super) fn check_rank_table(ctx: &str, nms: &NmsConfig, has_iou_raw: bool, io
             )));
         }
         if !has_iou_raw {
-            return Err(Error::Invalid(format!(
-                "{ctx}: 27-feature IoU rank_table requires a model with an iou_head"
-            )));
+            return Err(Error::Invalid(format!("{ctx}: 27-feature IoU rank_table requires {required}")));
         }
     }
     Ok(())
 }
 
+/// Check IoU weighting, rank blending and table compatibility before decoding.
 pub(super) fn check_iou_detections(
     ctx: &str,
     nms: &NmsConfig,
@@ -190,7 +196,7 @@ pub(super) fn check_iou_detections(
             nms.iou_rank_blend
         )));
     }
-    check_rank_table(ctx, nms, has_iou_raw, iou_alpha)
+    check_rank_table(ctx, nms, has_iou_raw, iou_alpha, "iou_raw from a model with iou_head")
 }
 
 impl HeadOutput {
@@ -293,7 +299,7 @@ impl HeadOutput {
     /// [`crate::nms::non_max_suppression`] (or [`crate::nms::topk_detections`]). All paths give the same
     /// detections up to the device's float rounding.
     pub fn detections(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
-        check_rank_table("HeadOutput::detections", nms, false, 0.0)?;
+        check_rank_table("HeadOutput::detections", nms, false, 0.0, "a model with an iou_head")?;
         let _g = no_grad();
         if !nms.multi_label {
             let cands = if self.box_raw.device().is_cpu() {

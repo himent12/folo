@@ -185,20 +185,18 @@ fn refine_batch_chunks<T: Sync>(
     img_len: usize,
     boxes: &[Letterbox],
     dets: &mut [Vec<Detection>],
-    max_area_frac: Option<f32>,
-    edge_table: Option<&LoadedEdgeTable>,
+    opts: EdgeRefineOptions<'_>,
     label: &str,
     make_canvas: impl for<'a> Fn(&'a [T], &'a Letterbox) -> Canvas<'a> + Sync,
 ) {
     assert_eq!(buf.len(), boxes.len() * img_len, "{label}: buffer length mismatch");
-    let params = EdgeParams::from_option(edge_table);
+    let params = EdgeParams::from_option(opts.table);
     if let ([lb], [ds]) = (boxes, &mut *dets) {
-        refine(&make_canvas(buf, lb), ds, true, max_area_frac, params);
+        refine(&make_canvas(buf, lb), ds, true, opts.max_area_frac, params);
     } else {
-        dets.par_iter_mut()
-            .zip_eq(boxes)
-            .zip_eq(buf.par_chunks_exact(img_len))
-            .for_each(|((ds, lb), chunk)| refine(&make_canvas(chunk, lb), ds, false, max_area_frac, params));
+        dets.par_iter_mut().zip_eq(boxes).zip_eq(buf.par_chunks_exact(img_len)).for_each(
+            |((ds, lb), chunk)| refine(&make_canvas(chunk, lb), ds, false, opts.max_area_frac, params),
+        );
     }
 }
 
@@ -218,8 +216,7 @@ pub(super) fn refine_batch_planar_f32(
         3 * height * width,
         boxes,
         dets,
-        max_area_frac,
-        edge_table,
+        EdgeRefineOptions { max_area_frac, table: edge_table },
         "refine_batch_planar_f32",
         |px, lb| Canvas::planar_f32(px, height, width, lb),
     );
@@ -241,8 +238,7 @@ pub(super) fn refine_batch_rgb0(
         height * width,
         boxes,
         dets,
-        max_area_frac,
-        edge_table,
+        EdgeRefineOptions { max_area_frac, table: edge_table },
         "refine_batch_rgb0",
         |w, lb| Canvas::rgb0(w, width, lb),
     );

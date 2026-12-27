@@ -172,6 +172,7 @@ fn diou_pos(b: &Xyxy, ba: f32, c: &Xyxy) -> f64 {
     (o - penalty).max(0.0)
 }
 
+/// Evaluate the sigmoid without exponentiating a large positive argument.
 #[inline]
 pub(crate) fn branch_safe_sigmoid(z: f64) -> f64 {
     if z >= 0.0 {

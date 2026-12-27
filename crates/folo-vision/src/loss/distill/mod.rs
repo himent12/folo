@@ -310,6 +310,7 @@ pub struct DistillTargets {
     pub box_prob: Tensor,
 }
 
+/// Reject tensors outside the two supported floating-point dtypes.
 pub(super) fn check_f32_or_f16(op: &'static str, t: &Tensor) -> Result<()> {
     match t.dtype() {
         DType::F32 | DType::F16 => Ok(()),
@@ -317,6 +318,7 @@ pub(super) fn check_f32_or_f16(op: &'static str, t: &Tensor) -> Result<()> {
     }
 }
 
+/// Return the input in a floating-point format supported by distillation.
 pub(super) fn as_f32_or_f16(op: &'static str, t: &Tensor) -> Result<Tensor> {
     match t.dtype() {
         DType::F32 => Ok(t.clone()),
@@ -325,6 +327,7 @@ pub(super) fn as_f32_or_f16(op: &'static str, t: &Tensor) -> Result<Tensor> {
     }
 }
 
+/// Check the device, dtype and scalar shape of the inverse normalizer.
 pub(super) fn check_inv_normaliser(
     op: &'static str,
     dev: folo_core::Device,
@@ -349,6 +352,7 @@ pub(super) fn check_inv_normaliser(
     Ok(())
 }
 
+/// Compute the per-element Bernoulli entropy in nats, including the endpoints.
 pub(super) fn bernoulli_entropy(p: &Tensor) -> Result<Tensor> {
     let tiny = f32::MIN_POSITIVE;
     let xlogx = |t: &Tensor| t.mul(&t.clamp(tiny, f32::MAX)?.log()?);

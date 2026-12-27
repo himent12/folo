@@ -607,6 +607,7 @@ impl_detector_common!(
     prefix: "folo",
     stem_name: "backbone.stem",
     fwd_label: "FoloModel::forward",
+    candidate_requirements: ("model in eval mode (F32 on the CPU)", "model in eval mode (F32 on the CPU)"),
     weight: |s| &s.backbone.stem.conv.weight,
     features_fn: |s, x| s.features(x, None),
     rgb0_features_fn: |s, plan, rgb0, b, h, w| crate::model::quant::exec::features_rgb0_u8(s, plan, rgb0, b, h, w)

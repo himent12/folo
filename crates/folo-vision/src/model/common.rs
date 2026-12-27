@@ -149,6 +149,7 @@ macro_rules! impl_detector_common {
         prefix: $prefix:literal,
         stem_name: $stem_name:literal,
         fwd_label: $fwd_label:literal,
+        candidate_requirements: ($predict:literal, $packed:literal),
         weight: |$s:ident| $weight:expr,
         features_fn: |$fs:ident, $fx:ident| $features:expr,
         rgb0_features_fn: |$rs:ident, $rp:ident, $rr:ident, $rb:ident, $rh:ident, $rw:ident| $rgb0_features:expr
@@ -360,10 +361,15 @@ macro_rules! impl_detector_common {
                 nms: &crate::nms::NmsConfig,
             ) -> folo_nn::Result<Vec<crate::model::ImageCandidates>> {
                 if !self.candidates_first_applies(x.device(), nms) {
-                    return Err(folo_nn::Error::Invalid(format!(
-                        "{}: predict_candidates needs a fused eval-mode model (CPU F32 or GPU), single-label",
-                        stringify!($ty)
-                    )));
+                    return Err(folo_nn::Error::Invalid(
+                        concat!(
+                            stringify!($ty),
+                            "::predict_candidates needs a fused ",
+                            $predict,
+                            ", single-label"
+                        )
+                        .into(),
+                    ));
                 }
                 if !x.device().is_cpu() {
                     return self.predict_candidates_gpu(x, nms);
@@ -389,10 +395,15 @@ macro_rules! impl_detector_common {
                 nms: &crate::nms::NmsConfig,
             ) -> folo_nn::Result<Vec<crate::model::ImageCandidates>> {
                 if !self.candidates_first_applies(folo_core::Device::Cpu, nms) {
-                    return Err(folo_nn::Error::Invalid(format!(
-                        "{}: predict_candidates needs a fused CPU F32 eval-mode model, single-label",
-                        stringify!($ty)
-                    )));
+                    return Err(folo_nn::Error::Invalid(
+                        concat!(
+                            stringify!($ty),
+                            "::predict_candidates needs a fused ",
+                            $packed,
+                            ", single-label"
+                        )
+                        .into(),
+                    ));
                 }
                 folo_core::cpu::in_pool(|| {
                     let _g = folo_core::no_grad();
@@ -422,11 +433,13 @@ macro_rules! impl_detector_common {
                 crate::model::predict::DflWants::wants_strides(self.head_mode, nms)
             }
 
+            /// Validate the batch and spatial dimensions for the detector backbone.
             pub(super) fn check_hw(&self, b: usize, h: usize, w: usize) -> folo_nn::Result<()> {
                 let s = self.strides()[2] as usize;
                 crate::model::check_model_hw($fwd_label, self.config.in_channels, s, b, h, w)
             }
 
+            /// Check the input shape and channels before the forward pass.
             pub(super) fn check_input(&self, x: &folo_core::Tensor) -> folo_nn::Result<(usize, usize)> {
                 let s = self.strides()[2] as usize;
                 crate::model::check_model_input($fwd_label, self.config.in_channels, s, x)

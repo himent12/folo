@@ -172,6 +172,7 @@ pub fn range_summary(v: &[f64]) -> String {
     format!("{:.3} ({:.3}-{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
 }
 
+/// Return the per-iteration wall time in milliseconds after the warm-up calls.
 pub fn time_ms<T>(warm: usize, iters: usize, f: impl FnMut() -> T) -> Stats {
     time_ms_last(warm, iters, f).0
 }
@@ -335,6 +336,7 @@ pub fn synth_image(w: u32, h: u32, seed: u64) -> Image {
     rand_image(&mut CoreRng::seed(seed), w, h)
 }
 
+/// Choose a repeatable input size from the mixed-aspect benchmark cases.
 pub fn mixed_shape(i: usize) -> (u32, u32) {
     [(1280, 720), (720, 1280), (640, 480), (640, 640)][i % 4]
 }
