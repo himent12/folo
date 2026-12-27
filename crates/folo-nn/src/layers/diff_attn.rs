@@ -351,23 +351,47 @@ impl DiffMultiHeadAttention {
             k = r2.apply(&k, gh, gw)?;
         }
 
+        let lam = self.lambda()?.reshape([1, 1, 1, 1])?;
+        let mask = attn_mask.map(pad_mask_to_4d).transpose()?;
+        let merged = self.merge_projected(q, k, v, lam, mask.as_ref())?;
+        self.out_proj.forward(&merged)
+    }
+
+    /// Whether projected Q/K/V can use the linear-memory inference kernel.
+    #[doc(hidden)]
+    pub fn uses_flash(&self, mask: Option<&Tensor>) -> bool {
+        !folo_core::is_grad_enabled()
+            && mask.is_none()
+            && self.v_head_dim.is_multiple_of(self.qk_head_dim)
+            && self.qk_head_dim <= FLASH_ATTN_MAX_HEAD_DIM
+    }
+
+    /// Merge normalized, position-encoded Q/K and projected V with an optional validated
+    /// four-dimensional attention mask. Omni supplies fused Q/K during GPU inference.
+    #[doc(hidden)]
+    pub fn merge_projected(
+        &self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        lam: Tensor,
+        mask_4d: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b, _, n, _) = q.dims4()?;
+        let (h, d) = (self.config.num_heads, self.config.dim);
+        let (vd, dk) = (self.v_head_dim, self.qk_head_dim);
         let scale = (dk as f64).powf(-0.5) as f32;
         let v_dt = v.dtype();
-        let lam = self.lambda()?.reshape([1, 1, 1, 1])?;
-
         // Keep differential context in F32 through `subln` before casting back to `v_dt` so neither
         // branch rounds to F16 prior to subtraction and large asymmetric `λ` cannot overflow F16
         // before RMSNorm rescales the context.
-        let ctx_f32 = if !folo_core::is_grad_enabled()
-            && attn_mask.is_none()
-            && vd.is_multiple_of(dk)
-            && dk <= FLASH_ATTN_MAX_HEAD_DIM
-        {
+        let ctx_f32 = if self.uses_flash(mask_4d) {
             // O(N)-memory strict-F32 FlashAttention inference path: (A1 - λ A2) V = A1 V - λ (A2 V).
             folo_core::with_autocast(false, || -> Result<Tensor> {
                 let q_c = match_dtype(&q, DType::F32)?.contiguous()?;
                 let k_c = match_dtype(&k, DType::F32)?.contiguous()?;
                 let v_f32 = match_dtype(&v, DType::F32)?;
+                drop((q, k, v));
                 let n_chunks = vd / dk;
                 let mut chunks = Vec::with_capacity(n_chunks);
                 for c in 0..n_chunks {
@@ -378,8 +402,10 @@ impl DiffMultiHeadAttention {
                         n,
                         dk,
                     ])?;
+                    drop(vc);
                     let o_pair = Tensor::flash_attn(&q_c, &k_c, &vc2, scale, self.config.causal)?
                         .reshape([b, h, 2, n, dk])?;
+                    drop(vc2);
                     chunks.push(combine_diff_pair(&o_pair, &lam)?);
                 }
                 if chunks.len() == 1 {
@@ -390,8 +416,9 @@ impl DiffMultiHeadAttention {
             })?
         } else {
             let k_t = k.transpose(-2, -1)?;
+            drop(k);
             let v_f32 = folo_core::with_autocast(false, || match_dtype(&v, DType::F32))?;
-            let mask_4d = attn_mask.map(pad_mask_to_4d).transpose()?;
+            drop(v);
             let use_chunked = !folo_core::is_grad_enabled() && n > DIFF_ATTN_QUERY_CHUNK;
             if use_chunked {
                 let mut outs = Vec::with_capacity(n.div_ceil(DIFF_ATTN_QUERY_CHUNK));
@@ -399,7 +426,7 @@ impl DiffMultiHeadAttention {
                 while qs < n {
                     let qlen = (n - qs).min(DIFF_ATTN_QUERY_CHUNK);
                     let q_blk = q.narrow(2, qs, qlen)?;
-                    let m_blk = match &mask_4d {
+                    let m_blk = match mask_4d {
                         Some(m4) if m4.dims()[2] > 1 => Some(m4.narrow(2, qs, qlen)?),
                         Some(m4) => Some(m4.clone()),
                         None => None,
@@ -419,12 +446,14 @@ impl DiffMultiHeadAttention {
                     )?);
                     qs += qlen;
                 }
+                drop((q, k_t, v_f32));
                 Tensor::cat(&outs, 2)?
             } else {
-                self.diff_attn_batched(&q, &k_t, &v_f32, b, h, n, n, 0, scale, mask_4d.as_ref(), &lam)?
+                self.diff_attn_batched(&q, &k_t, &v_f32, b, h, n, n, 0, scale, mask_4d, &lam)?
             }
         };
 
+        drop(lam);
         let normed = folo_core::with_autocast(false, || -> Result<Tensor> {
             let subln_w = self.subln.weight.as_ref().map(|w| match_dtype(w, DType::F32)).transpose()?;
             let s = ctx_f32
@@ -432,8 +461,8 @@ impl DiffMultiHeadAttention {
                 .mul_scalar(1.0 - self.config.lambda_init)?;
             match_dtype(&s, v_dt)
         })?;
-        let merged = normed.transpose(1, 2)?.reshape([b, n, d])?;
-        self.out_proj.forward(&merged)
+        drop(ctx_f32);
+        Ok(normed.transpose(1, 2)?.reshape([b, n, d])?)
     }
 
     #[allow(clippy::too_many_arguments)]

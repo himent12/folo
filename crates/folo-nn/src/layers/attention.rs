@@ -2,7 +2,7 @@
 //! 2-D spatial attention, and branching [`KvCache`].
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
+use folo_core::{DType, Result as CoreResult, Tensor};
 
 use super::config_setters;
 use crate::layers::match_dtype;
@@ -525,6 +525,31 @@ impl MultiHeadAttention {
             return self.forward_2d(x, Some(rope2d));
         }
 
+        WindowAttention::MultiHead.map(x, [b, c, h, w], window, shift, |tokens, mask| {
+            self.forward_with(tokens, None, Some((rope2d, window, window)), None, mask)
+        })
+    }
+}
+
+/// Spatial attention paths sharing the same coordinate transform.
+#[derive(Clone, Copy)]
+pub enum WindowAttention {
+    /// Multi-head layer with checked window counts.
+    MultiHead,
+    /// Omni differential block with its original mask dispatch order.
+    Differential,
+}
+
+impl WindowAttention {
+    /// Map a validated NCHW grid to local attention windows and restore its original extent.
+    pub fn map<E: From<folo_core::Error> + From<Error>>(
+        self,
+        x: &Tensor,
+        [b, c, h, w]: [usize; 4],
+        window: usize,
+        shift: usize,
+        attend: impl FnOnce(&Tensor, Option<&Tensor>) -> std::result::Result<Tensor, E>,
+    ) -> std::result::Result<Tensor, E> {
         let pad_h = (window - (h % window)) % window;
         let pad_w = (window - (w % window)) % window;
         let hp = h + pad_h;
@@ -539,26 +564,33 @@ impl MultiHeadAttention {
         cur = cyclic_roll(&cur, 3, shift_w, wp, true)?;
 
         // Partition [B, C, nh * W, nw * W] -> [B * nh * nw, W * W, C].
-        let n_win = b.checked_mul(nh).and_then(|v| v.checked_mul(nw)).ok_or_else(|| {
-            Error::Invalid("MultiHeadAttention::forward_2d_windowed: window count overflow".into())
-        })?;
-        let win_tokens = window.checked_mul(window).ok_or_else(|| {
-            Error::Invalid("MultiHeadAttention::forward_2d_windowed: window² overflow".into())
-        })?;
+        let (n_win, win_tokens) = match self {
+            Self::MultiHead => {
+                let n_win = b.checked_mul(nh).and_then(|v| v.checked_mul(nw)).ok_or_else(|| {
+                    Error::Invalid("MultiHeadAttention::forward_2d_windowed: window count overflow".into())
+                })?;
+                let win_tokens = window.checked_mul(window).ok_or_else(|| {
+                    Error::Invalid("MultiHeadAttention::forward_2d_windowed: window² overflow".into())
+                })?;
+                (n_win, win_tokens)
+            }
+            Self::Differential => (b * nh * nw, window * window),
+        };
         let tokens = cur
             .reshape([b, c, nh, window, nw, window])?
             .permute([0, 2, 4, 3, 5, 1])?
             .reshape([n_win, win_tokens, c])?;
 
+        drop(cur);
         // Build an on-device Swin attention mask whenever padding or cyclic shifting is active so
         // real tokens never attend to zero-padded keys and wrapped opposite borders stay isolated.
         let win_mask = if pad_h > 0 || pad_w > 0 || shift_h > 0 || shift_w > 0 {
-            Some(build_window_attn_mask(b, h, w, hp, wp, nh, nw, window, shift_h, shift_w, x.device())?)
+            Some(build_window_attn_mask(self, b, h, w, hp, wp, nh, nw, window, shift_h, shift_w, x.device())?)
         } else {
             None
         };
-        let attn_out =
-            self.forward_with(&tokens, None, Some((rope2d, window, window)), None, win_mask.as_ref())?;
+        let attn_out = attend(&tokens, win_mask.as_ref())?;
+        drop((tokens, win_mask));
 
         // Unpartition [B * nh * nw, W * W, C] -> [B, C, hp, wp].
         let mut out = attn_out
@@ -566,6 +598,7 @@ impl MultiHeadAttention {
             .permute([0, 5, 1, 3, 2, 4])?
             .reshape([b, c, hp, wp])?;
 
+        drop(attn_out);
         out = cyclic_roll(&out, 2, shift_h, hp, false)?;
         out = cyclic_roll(&out, 3, shift_w, wp, false)?;
         if pad_h > 0 {
@@ -578,12 +611,12 @@ impl MultiHeadAttention {
     }
 }
 
-fn cyclic_roll(x: &Tensor, dim: usize, shift: usize, len: usize, neg: bool) -> Result<Tensor> {
+fn cyclic_roll(x: &Tensor, dim: usize, shift: usize, len: usize, neg: bool) -> CoreResult<Tensor> {
     if shift == 0 {
         return Ok(x.clone());
     }
     let split = if neg { shift } else { len - shift };
-    Ok(Tensor::cat(&[x.narrow(dim, split, len - split)?, x.narrow(dim, 0, split)?], dim)?)
+    Tensor::cat(&[x.narrow(dim, split, len - split)?, x.narrow(dim, 0, split)?], dim)
 }
 
 pub(super) fn validate_attn_mask(op: &str, mask: &Tensor, target: [usize; 4]) -> Result<()> {
@@ -615,7 +648,7 @@ pub(super) fn safe_softmax_last(scores: &Tensor) -> Result<Tensor> {
 
 /// Build `[0, 1, ..., len - 1]` in `F32` purely on `device` via `O(log2(len))` doubling `cat`
 /// ops (zero host-to-device uploads, `ForwardPlans`-safe).
-pub(super) fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor> {
+pub(super) fn arange_f32(len: usize, device: folo_core::Device) -> CoreResult<Tensor> {
     let mut pos = Tensor::zeros_with([1], DType::F32, device)?;
     let mut cur = 1usize;
     while cur < len {
@@ -634,6 +667,7 @@ pub(super) fn arange_f32(len: usize, device: folo_core::Device) -> Result<Tensor
 ///   never attend across the wrap boundary.
 #[allow(clippy::too_many_arguments)]
 fn build_window_attn_mask(
+    kind: WindowAttention,
     b: usize,
     h: usize,
     w: usize,
@@ -645,8 +679,8 @@ fn build_window_attn_mask(
     shift_h: usize,
     shift_w: usize,
     device: folo_core::Device,
-) -> Result<Tensor> {
-    folo_core::with_no_grad(|| -> Result<Tensor> {
+) -> CoreResult<Tensor> {
+    folo_core::with_no_grad(|| -> CoreResult<Tensor> {
         let win_tokens = window * window;
         let num_win = nh * nw;
 
@@ -664,8 +698,8 @@ fn build_window_attn_mask(
         let neg_one = Tensor::full_with([1], -1.0, DType::F32, device)?;
         let reg_2d = real_2d.where_cond(&reg_raw, &neg_one)?;
 
-        let win_flat = |t: &Tensor| -> Result<Tensor> {
-            Ok(t.reshape([nh, window, nw, window])?.permute([0, 2, 1, 3])?.reshape([num_win, win_tokens])?)
+        let win_flat = |t: &Tensor| -> CoreResult<Tensor> {
+            t.reshape([nh, window, nw, window])?.permute([0, 2, 1, 3])?.reshape([num_win, win_tokens])
         };
         let (win_reg, win_real) = (win_flat(&reg_2d)?, win_flat(&real_2d)?);
 
@@ -676,16 +710,26 @@ fn build_window_attn_mask(
         let both_real = win_real
             .reshape([num_win, 1, win_tokens, 1])?
             .mul(&win_real.reshape([num_win, 1, 1, win_tokens])?)?;
-        let allowed = same_reg.mul(&both_real)?;
-
-        let zero = Tensor::zeros_with([1], DType::F32, device)?;
-        let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, device)?;
+        // GPU plans record clears and fills as well as arithmetic. Keep their order per path.
+        let fills = || -> CoreResult<_> {
+            Ok((
+                Tensor::zeros_with([1], DType::F32, device)?,
+                Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, device)?,
+            ))
+        };
+        let (allowed, (zero, neg_inf)) = match kind {
+            WindowAttention::MultiHead => (same_reg.mul(&both_real)?, fills()?),
+            WindowAttention::Differential => {
+                let constants = fills()?;
+                (same_reg.mul(&both_real)?, constants)
+            }
+        };
         let mask_1 = allowed.where_cond(&zero, &neg_inf)?;
         if b == 1 {
             Ok(mask_1)
         } else {
             let copies = vec![mask_1; b];
-            Ok(Tensor::cat(&copies, 0)?)
+            Tensor::cat(&copies, 0)
         }
     })
 }

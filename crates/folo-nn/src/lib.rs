@@ -61,6 +61,8 @@ pub use ema::{
     PEMA_GAMMA_0, PEMA_LF_MIN, PEMA_RHO, ema_for_run,
 };
 pub use error::{Error, Result};
+#[doc(hidden)]
+pub use layers::attention::WindowAttention;
 pub use layers::{
     Activation, AdaLNZero, AdaLNZeroMod, BN_EPS, BN_MOMENTUM, BatchNorm2d, Concat, Conv2d, Conv2dConfig,
     ConvBnAct, DEFAULT_MAX_PERIOD, DEFAULT_MHC_DIAG_INIT, DEFAULT_NORM_GRU_UPDATE_BIAS,
