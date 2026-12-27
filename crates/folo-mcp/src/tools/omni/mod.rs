@@ -266,6 +266,7 @@ fn solver_name(solver: OdeSolver) -> &'static str {
     }
 }
 
+/// Report the discrete choices or continuous dimensions of an Omni action space.
 pub(super) fn summarize_action_space(space: &ActionSpace) -> OmniActionSummary {
     match space {
         ActionSpace::Discrete { names } => {

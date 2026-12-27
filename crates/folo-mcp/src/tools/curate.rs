@@ -29,6 +29,7 @@ fn to_class_normalize(m: ClassNormalizeMode) -> ClassNormalize {
     }
 }
 
+/// Map the API dataset format to the dataset reader format.
 pub(crate) fn to_data_format(f: DatasetFormat) -> Format {
     match f {
         DatasetFormat::Auto => Format::Auto,

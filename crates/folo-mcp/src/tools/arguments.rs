@@ -259,10 +259,12 @@ pub(super) fn unknown_argument(tool: &str, schema: &JsonObject, args: &JsonObjec
     )
 }
 
+/// Reject invalid tool arguments with a static message.
 pub(crate) fn ensure(cond: bool, msg: &'static str) -> Result<(), Error> {
     cond.then_some(()).ok_or_else(|| invalid_arguments(msg))
 }
 
+/// Format the validation error only if the argument check fails.
 pub(crate) fn ensure_with(cond: bool, msg: impl FnOnce() -> String) -> Result<(), Error> {
     cond.then_some(()).ok_or_else(|| invalid_arguments(msg()))
 }

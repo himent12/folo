@@ -297,7 +297,9 @@ impl Inner {
         // BEFORE sending `POST /api/datasets` so an unguarded `folo serve` never opens outside files while indexing.
         if self.confinement.active() && self.proxy.is_some() {
             let (c, p, fmt) = (self.confinement.clone(), path.clone(), a.format);
-            run_blocking(move || c.pre_register_local(&p, fmt)).await?;
+            tokio::task::spawn_blocking(move || c.pre_register_local(&p, fmt))
+                .await
+                .map_err(|e| Error::internal(format!("confinement task failed: {e}")))??;
         }
         let req = RegisterDataset { name: a.name, path: folo_api::json::path(&path), format: a.format };
         // Track whether this call created a brand-new exclusive registration (`rollback` token) so a confinement

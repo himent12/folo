@@ -174,11 +174,13 @@ pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
     if id.is_empty() || matches!(id, "." | "..") { Err(Error::not_found(kind, id)) } else { Ok(()) }
 }
 
+/// Validate and encode a single identifier in an API path.
 pub(crate) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
     check_segment(kind, id)?;
     Ok(format!("{prefix}/{}{suffix}", encode(id)))
 }
 
+/// Validate and encode two identifiers in a nested API path.
 pub(crate) fn seg2(
     k1: &str,
     pre: &str,
@@ -193,6 +195,7 @@ pub(crate) fn seg2(
     Ok(format!("{pre}/{}{mid}/{}{suf}", encode(id1), encode(id2)))
 }
 
+/// Build a paged request path for a validated resource identifier.
 pub(crate) fn paged_seg(
     kind: &str,
     prefix: &str,
@@ -204,6 +207,7 @@ pub(crate) fn paged_seg(
     seg(kind, prefix, id, &format!("/{sub}?offset={offset}&limit={}", limit.min(1000)))
 }
 
+/// Append a query parameter only when its value is present.
 pub(crate) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
     if let Some(v) = val {
         let _ = write!(path, "&{key}={v}");

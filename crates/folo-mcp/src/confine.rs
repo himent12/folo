@@ -110,6 +110,7 @@ fn prefix_outside(mut e: Error, prefix: &str) -> Error {
     e
 }
 
+/// Resolve relative paths against the dataset root and retain absolute paths.
 pub(crate) fn resolve_under(base: &Path, file: &str) -> PathBuf {
     let f = Path::new(file);
     if f.is_absolute() { f.to_path_buf() } else { base.join(f) }

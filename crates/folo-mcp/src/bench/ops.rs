@@ -422,6 +422,7 @@ fn check_interrupt(stop: &AtomicBool) -> Result<(), Error> {
     ))
 }
 
+/// Return the stable lower-case name of a benchmark entry state.
 pub(super) fn status_word(status: BenchEntryStatus) -> &'static str {
     match status {
         BenchEntryStatus::Queued => "queued",
