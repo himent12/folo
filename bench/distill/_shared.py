@@ -203,6 +203,7 @@ def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) ->
 _EXPORT_OPTIONS = {
     "--format": {"choices": ("yolo", "coco"), "default": "yolo"},
     "--min-conf": {"type": float, "default": 0.45},
+    "--min-active-conf": {"type": float, "default": None},
     "--per-class-conf": {"type": Path, "default": None},
     "--class-topk": {"type": int, "default": None},
     "--max-det-per-image": {"type": int, "default": 100},

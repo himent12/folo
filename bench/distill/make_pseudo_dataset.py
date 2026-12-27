@@ -264,9 +264,24 @@ def _prepare_output_dir(output_dir: Path, overwrite: bool) -> None:
             (output_dir / fn).unlink(missing_ok=True)
 
 
+def validate_active_conf(min_conf: float, min_active_conf: float | None, soft_scores: bool) -> None:
+    """Validate dual-threshold SSOD `--min-active-conf` before prediction or dataset export."""
+    if min_active_conf is None:
+        return
+    if isinstance(min_conf, bool) or not isinstance(min_conf, (int, float)) or not math.isfinite(min_conf) or not (0.0 <= float(min_conf) <= 1.0):
+        raise ValueError(f"--min-conf must be finite in [0, 1], got {min_conf!r}")
+    if (isinstance(min_active_conf, bool) or not isinstance(min_active_conf, (int, float))
+            or not math.isfinite(min_active_conf) or not (0.0 <= float(min_active_conf) <= 1.0)):
+        raise ValueError(f"--min-active-conf must be finite in [0, 1], got {min_active_conf!r}")
+    if float(min_active_conf) < float(min_conf):
+        raise ValueError(f"--min-active-conf ({min_active_conf}) must be >= --min-conf ({min_conf})")
+    if not soft_scores:
+        raise ValueError("--min-active-conf requires --soft-scores so training can distinguish active and ignore-band boxes")
+
+
 def build_dataset(
     *, predictions: list[Path], output_dir: Path, fmt: str = "yolo", min_conf: float = 0.45,
-    per_class_conf_path: Path | None = None, class_topk: int | None = None,
+    min_active_conf: float | None = None, per_class_conf_path: Path | None = None, class_topk: int | None = None,
     max_det_per_image: int | None = 100, min_box_px: float = 2.0, keep_empty: bool = False,
     soft_scores: bool = False, unlabeled_info: Path | None = None, unlabeled_dir: Path | None = None,
     train_annotations: Path | None = None, train_images_dir: Path | None = None,
@@ -278,7 +293,8 @@ def build_dataset(
 ) -> dict[str, Any]:
     """Convert teacher predictions (+ optional real train2017) into a clean YOLO or COCO split."""
     if fmt not in ("yolo", "coco"): raise ValueError(f"Unsupported format {fmt!r}; expected 'yolo' or 'coco'")
-    if not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0): raise ValueError(f"--min-conf must be finite in [0, 1], got {min_conf}")
+    if isinstance(min_conf, bool) or not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0): raise ValueError(f"--min-conf must be finite in [0, 1], got {min_conf}")
+    validate_active_conf(min_conf, min_active_conf, soft_scores)
     if not math.isfinite(min_box_px) or min_box_px <= 0.0: raise ValueError(f"--min-box-px must be finite and > 0, got {min_box_px}")
     if class_topk is not None and class_topk < 1: raise ValueError(f"--class-topk must be >= 1, got {class_topk}")
     if max_det_per_image is not None and max_det_per_image < 1: raise ValueError(f"--max-det-per-image must be >= 1, got {max_det_per_image}")
@@ -325,7 +341,7 @@ def build_dataset(
             real_ids.add(img_id); real_stems.add(stem); real_image_entries.append((im, src))
 
     val_overlaps, content_overlaps, filtered_records = [], [], []
-    train_overlap_skipped = dropped_empty = 0
+    train_overlap_skipped = dropped_empty = dropped_no_active = 0
     for rec in records:
         stem, img_id = _norm_stem(rec["file_name"]), rec["image_id"]
         if (img_id is not None and img_id in val_ids) or stem in val_stems or rec["val_path"]:
@@ -337,6 +353,9 @@ def build_dataset(
             content_overlaps.append({"file": rec["file_name"], "matched": str(match)}); continue
         kept = filter_boxes(rec["boxes"], rec["width"], rec["height"], min_conf, per_class_conf, class_topk, max_det_per_image, min_box_px)
         if not kept and not keep_empty: dropped_empty += 1; continue
+        if (min_active_conf is not None and kept and not keep_empty
+                and not any(round(b["score"], 6) >= min_active_conf for b in kept)):
+            dropped_no_active += 1; continue
         if fmt == "coco" and any(b["class"] not in idx_to_coco for b in kept):
             bad_cls = next(b["class"] for b in kept if b["class"] not in idx_to_coco)
             raise ValueError(f"Class id {bad_cls} in {rec['file_name']} is missing from COCO categories mapping")
@@ -386,7 +405,7 @@ def build_dataset(
             if fmt == "yolo": write_yolo_labels(fn, yolo_lines, False, real_scores)
 
     used_img_ids = {int(im["id"]) for im in coco_images}
-    pseudo_images = pseudo_boxes = 0
+    pseudo_images = pseudo_boxes = pseudo_active_boxes = pseudo_ignore_boxes = 0
     per_class_pseudo: Counter[int] = Counter()
     for rec, kept in filtered_records:
         w, h, fn = rec["width"], rec["height"], rec["file_name"]
@@ -405,6 +424,10 @@ def build_dataset(
             for b in kept: append_coco_box(img_id, idx_to_coco[b["class"]], b["x1"], b["y1"], b["x2"] - b["x1"], b["y2"] - b["y1"], 0, True, b["score"])
         pseudo_boxes += len(kept)
         per_class_pseudo.update(b["class"] for b in kept)
+        if min_active_conf is not None:
+            active_in_img = sum(1 for b in kept if round(b["score"], 6) >= min_active_conf)
+            pseudo_active_boxes += active_in_img
+            pseudo_ignore_boxes += len(kept) - active_in_img
 
     soft_scores_path: str | None = None
     if fmt == "yolo":
@@ -428,6 +451,8 @@ def build_dataset(
         "dropped_empty": dropped_empty, "train_overlap_skipped": train_overlap_skipped,
         "val_guard_entries": len(val_ids) + len(val_stems) + len(holdouts), "val_overlap_found": len(val_overlaps),
         "per_class_pseudo_boxes": {str(k): int(v) for k, v in sorted(per_class_pseudo.items())},
+        **({"min_active_conf": min_active_conf, "pseudo_active_boxes": pseudo_active_boxes,
+            "pseudo_ignore_boxes": pseudo_ignore_boxes, "dropped_no_active": dropped_no_active} if min_active_conf is not None else {}),
         **({"val_content_guard_mode": forbidden_content_mode or "bytes", "val_content_guard_images": len(sources),
             "val_content_overlap_found": len(content_overlaps), "val_content_overlaps": content_overlaps} if holdouts else {}),
     }
@@ -451,6 +476,7 @@ _CLI_SPEC = (
     ("--output", {"type": Path, "required": True, "help": "destination dataset root directory"}),
     export_arg("--format", "output dataset format"),
     export_arg("--min-conf", "minimum box confidence in [0, 1]"),
+    export_arg("--min-active-conf", "optional active-box confidence threshold >= --min-conf (requires --soft-scores; drops unlabeled images without any active box unless --keep-empty, keeping boxes in [min-conf, min-active-conf) as ignore masks for loss.pseudo_ignore_below)"),
     export_arg("--per-class-conf", "optional per-class threshold JSON (`folo val --save-thresholds` or `{class: conf}`)"),
     export_arg("--class-topk", "keep at most top-K boxes per class per image after confidence filtering"),
     export_arg("--max-det-per-image", "maximum total boxes per pseudo-labeled image (default: 100)"),
@@ -479,7 +505,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def dataset_options(args: argparse.Namespace) -> dict[str, Any]:
     return dict(
-        fmt=args.format, min_conf=args.min_conf, per_class_conf_path=args.per_class_conf,
+        fmt=args.format, min_conf=args.min_conf, min_active_conf=args.min_active_conf,
+        per_class_conf_path=args.per_class_conf,
         class_topk=args.class_topk, max_det_per_image=args.max_det_per_image, soft_scores=args.soft_scores,
         train_annotations=args.train_annotations, train_images_dir=args.train_images_dir,
         val_annotations=args.val_annotations, val_images_dir=args.val_images_dir,

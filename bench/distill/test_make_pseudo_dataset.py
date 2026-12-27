@@ -252,6 +252,76 @@ class TestMakePseudoDataset(DatasetCase):
             self.assertIn(tok, cmd)
         self.assertNotIn("--tta-hflip", pl.build_predict_command(pl.parse_args(["--model", "m.folo", "--source", "s", "--out-jsonl", "o.jsonl"])))
 
+    def test_min_active_conf_dual_threshold_yolo_coco_rounding_and_validation(self) -> None:
+        train_ann, train_imgs, val_ann = self._make_coco_train_and_val()
+        unlab = self.root / "unlabeled"
+        im_mix = _write_dummy_jpg(unlab / "000000000100.jpg")
+        im_ign_only = _write_dummy_jpg(unlab / "000000000101.jpg")
+        im_empty = _write_dummy_jpg(unlab / "000000000102.jpg")
+        im_round = _write_dummy_jpg(unlab / "000000000103.jpg")
+        preds = _write_jsonl(self.root / "dual.jsonl", [
+            _pred_rec(str(im_mix), [jbox(0, 10, 10, 50, 50, 0.80, "person"), jbox(1, 20, 20, 60, 60, 0.22, "car"), jbox(0, 5, 5, 25, 25, 0.05, "person")], width=100, height=100),
+            _pred_rec(str(im_ign_only), [jbox(0, 10, 10, 40, 40, 0.25, "person"), jbox(1, 20, 20, 50, 50, 0.12, "car")], width=100, height=100),
+            _pred_rec(str(im_empty), [jbox(0, 10, 10, 40, 40, 0.05, "person")], width=100, height=100),
+            _pred_rec(str(im_round), [jbox(0, 10, 10, 40, 40, 0.2999999, "person")], width=100, height=100),
+        ])
+        base = dict(predictions=[preds], unlabeled_dir=unlab, val_annotations=val_ann,
+                    train_annotations=train_ann, train_images_dir=train_imgs, link_mode="none")
+
+        # Without min_active_conf, legacy summary keys stay unchanged.
+        legacy = mpd.build_dataset(**base, output_dir=self.root / "legacy", min_conf=0.10, soft_scores=True)
+        for key in ("min_active_conf", "pseudo_active_boxes", "pseudo_ignore_boxes", "dropped_no_active"):
+            self.assertNotIn(key, legacy)
+
+        # Dual-threshold YOLO: im_mix (1 active + 1 ignore) & im_round (0.2999999 -> 0.3 active) kept;
+        # im_ign_only dropped as dropped_no_active; im_empty dropped as dropped_empty.
+        yolo_out = self.root / "dual_yolo"
+        ys = mpd.build_dataset(**base, output_dir=yolo_out, fmt="yolo", min_conf=0.10, min_active_conf=0.30, soft_scores=True)
+        self.assertEqual((ys["pseudo_images"], ys["pseudo_boxes"], ys["pseudo_active_boxes"],
+                          ys["pseudo_ignore_boxes"], ys["dropped_no_active"], ys["dropped_empty"], ys["min_active_conf"]),
+                         (2, 3, 2, 1, 1, 1, 0.30))
+        sidecar = {r["file"]: r["scores"] for r in (json.loads(ln) for ln in (yolo_out / "soft_scores.jsonl").read_text(encoding="utf-8").splitlines())}
+        self.assertEqual(sidecar["000000000100.jpg"], [0.8, 0.22])
+        self.assertEqual(sidecar["000000000103.jpg"], [0.3])
+        self.assertNotIn("000000000101.jpg", sidecar)
+
+        # Dual-threshold COCO matches exact active/ignore/drop counts and preserves ignore-band scores.
+        coco_out = self.root / "dual_coco"
+        cs = mpd.build_dataset(**base, output_dir=coco_out, fmt="coco", min_conf=0.10, min_active_conf=0.30, soft_scores=True)
+        self.assertEqual((cs["pseudo_images"], cs["pseudo_boxes"], cs["pseudo_active_boxes"],
+                          cs["pseudo_ignore_boxes"], cs["dropped_no_active"], cs["dropped_empty"]), (2, 3, 2, 1, 1, 1))
+        coco_doc = json.loads((coco_out / "annotations/instances_train.json").read_text(encoding="utf-8"))
+        pseudo_scores = sorted(a["score"] for a in coco_doc["annotations"] if a["is_pseudo"])
+        self.assertEqual(pseudo_scores, [0.22, 0.3, 0.8])
+
+        # --keep-empty retains both empty and ignore-only images while counting active/ignore boxes accurately.
+        ks = mpd.build_dataset(**base, output_dir=self.root / "dual_keep_empty", min_conf=0.10,
+                               min_active_conf=0.30, soft_scores=True, keep_empty=True)
+        self.assertEqual((ks["pseudo_images"], ks["pseudo_boxes"], ks["pseudo_active_boxes"],
+                          ks["pseudo_ignore_boxes"], ks["dropped_no_active"], ks["dropped_empty"]), (4, 5, 2, 3, 0, 0))
+
+        # Validation failures in build_dataset and pseudo_label.main preflight (before stream_predict).
+        for bad_kw, regex in (
+            (dict(min_conf=0.10, min_active_conf=0.30, soft_scores=False), "requires --soft-scores"),
+            (dict(min_conf=0.45, min_active_conf=0.30, soft_scores=True), "must be >= --min-conf"),
+            (dict(min_conf=0.10, min_active_conf=1.2, soft_scores=True), "finite in \\[0, 1\\]"),
+            (dict(min_conf=0.10, min_active_conf=float("nan"), soft_scores=True), "finite in \\[0, 1\\]"),
+            (dict(min_conf=0.10, min_active_conf=True, soft_scores=True), "finite in \\[0, 1\\]"),
+        ):
+            with self.assertRaisesRegex(ValueError, regex):
+                mpd.build_dataset(**base, output_dir=self.root / "bad", **bad_kw)
+
+        pl_base = ["--model", "m", "--source", str(unlab), "--out-jsonl", str(self.root / "p.jsonl")]
+        with patch.object(pl, "stream_predict") as predict:
+            for extra in ([], ["--dry-run"]):
+                with self.assertRaisesRegex(ValueError, "requires --dataset-out"):
+                    pl.main(pl_base + extra + ["--min-active-conf", "0.30", "--min-conf", "0.10", "--soft-scores"])
+                with self.assertRaisesRegex(ValueError, "requires --soft-scores"):
+                    pl.main(pl_base + extra + ["--dataset-out", str(self.root / "d"), "--min-conf", "0.10", "--min-active-conf", "0.30"])
+                with self.assertRaisesRegex(ValueError, "must be >= --min-conf"):
+                    pl.main(pl_base + extra + ["--dataset-out", str(self.root / "d"), "--min-conf", "0.45", "--min-active-conf", "0.30", "--soft-scores"])
+            predict.assert_not_called()
+
 
 class TestFusionRefitters(unittest.TestCase):
     def test_train_rank_25_constants_27_rank_table_and_json(self) -> None:
