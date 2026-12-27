@@ -1,19 +1,21 @@
 # folo-test-support
 
-folo-test-support holds the test helpers FOLO's crates share: scratch folders that remove themselves and a guard for
-spawned processes. It has no dependencies and is never published (`publish = false`). It is a dev-dependency of
-folo-nn, folo-gpu, folo-data, folo-vision, folo-world, folo-omni, folo-wasm, folo-client, folo-cloud, folo-server, folo-mcp and folo-cli, and of FOLO
-Desktop and folo-ui in `apps/desktop`.
+FOLO's test suites share a seeded generator, temporary files and directories, and a guard for spawned processes.
+This crate has no dependencies and is never published (`publish = false`). It is a dev-dependency of folo-nn,
+folo-gpu, folo-data, folo-vision, folo-world, folo-omni, folo-wasm, folo-client, folo-cloud, folo-server, folo-mcp
+and folo-cli, and of FOLO Desktop and folo-ui in `apps/desktop`.
 
 ## Where things are
 
 | Path | What it holds |
 |---|---|
-| `src/lib.rs` | `root`, `TestDir`, `TestFile`, `ChildGuard`, `ROOT_ENV`, and their own unit tests |
+| `src/lib.rs` | `FixtureRng`, `root`, `TestDir`, `TestFile`, `ChildGuard`, `ROOT_ENV`, and their own unit tests |
 | `tests/hygiene.rs` | The workspace check that no test or test helper uses the system temp dir directly |
 
 ## What it provides
 
+- `FixtureRng::new(seed)` reproduces the SplitMix64 draws used by the GPU, raster and detection fixtures.
+  Integer draws use a remainder so every selection consumes exactly one draw.
 - `root()`: the folder test directories go in: `FOLO_TEST_TMP` when it is set and not empty (created if missing;
   it must be an absolute path), else the system temp dir.
 - `TestDir::new(tag)`: a fresh `folo-<tag>-<pid>-<n>` directory under `root()`, removed with everything in it when

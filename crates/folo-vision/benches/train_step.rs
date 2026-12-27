@@ -5,7 +5,10 @@ mod common;
 
 use std::time::Instant;
 
-use common::{detections::Rng, env, median, ms};
+use common::{
+    detections::{Rng, targets},
+    env, median, ms,
+};
 use folo_core::Tensor;
 use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
@@ -22,7 +25,7 @@ fn main() {
     let mut acc = GradAccumulator::new(&model.parameters());
     let mut rng = Rng::new(7);
     let x = Tensor::from_vec((0..b * 3 * s * s).map(|_| rng.f32()).collect(), [b, 3, s, s]).expect("input");
-    let targets = rng.targets(std::iter::repeat_n(4, b), nc, s as f32, 20.0, 110.0);
+    let targets = targets(&mut rng, std::iter::repeat_n(4, b), nc, s as f32, 20.0, 110.0);
     let cfg = LossConfig::default();
     let (mut fwd, mut bwd, mut stp) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..8 {

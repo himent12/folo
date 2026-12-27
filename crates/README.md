@@ -30,7 +30,7 @@ left out).
 | [folo-server](folo-server/README.md) | `folo serve`: the axum HTTP + SSE API behind Studio and Desktop; serves the built Studio | core, nn, gpu, data, vision, world, omni, bench, cloud, client, api |
 | [folo-mcp](folo-mcp/README.md) | `folo mcp`: the MCP server (stdio) over folo-server's Store, in process or proxying `folo serve` | server, data, nn, world, omni, client, api |
 | [folo-cli](folo-cli/README.md) | The `folo` binary: every command, `--json` output, exit codes | server, mcp, bench, vision, world, omni, nn, gpu, data, core, client, api |
-| [folo-test-support](folo-test-support/README.md) | Test helpers: `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | none (a dev-dependency only) |
+| [folo-test-support](folo-test-support/README.md) | `FixtureRng`, `TestDir`, `TestFile`, `ChildGuard`, `FOLO_TEST_TMP` | none (a dev-dependency only) |
 
 FOLO Desktop (`apps/desktop/`) uses folo-api, folo-bench and the engine crates (folo-core, folo-data, folo-gpu,
 folo-nn, folo-vision) by path, the last of them to run models in its Playground.

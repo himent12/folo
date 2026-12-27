@@ -47,9 +47,9 @@ fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Re
 #[test]
 fn incremental_equals_fresh_for_every_thread_count() {
     for seed in 0..12u64 {
-        let mut rng = Rng(seed * 7919 + 1);
+        let mut rng = Rng::new(seed * 7919 + 1);
         let assets = Assets::new(&mut rng);
-        let n = 60 + rng.i(0, 60) as usize;
+        let n = 60 + rng.int(0, 60) as usize;
         let mut s = scene(&mut rng, &assets, n, W as f32, H as f32);
         let (mut incr, mut fbs, first) = (
             [Renderer::with_threads(1), Renderer::with_threads(4)],
@@ -90,7 +90,7 @@ fn incremental_equals_fresh_for_every_thread_count() {
 
 #[test]
 fn parallel_front_end_and_concurrent_multi_render_match_reference() {
-    let mut rng = Rng(2024);
+    let mut rng = Rng::new(2024);
     let assets = Assets::new(&mut rng);
     let mut s = scene(&mut rng, &assets, 6500, W as f32, H as f32);
     let (mut one, mut many) = (Renderer::with_threads(1), Renderer::with_threads(6));
@@ -131,7 +131,7 @@ fn parallel_front_end_and_concurrent_multi_render_match_reference() {
 
 #[test]
 fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
-    let mut rng = Rng(99);
+    let mut rng = Rng::new(99);
     let assets = Assets::new(&mut rng);
     let s = scene(&mut rng, &assets, 80, W as f32, H as f32);
     let (mut r, mut fb) = (Renderer::with_threads(2), Framebuffer::new(W, H));

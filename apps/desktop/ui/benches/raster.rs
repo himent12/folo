@@ -10,21 +10,7 @@ const SCALE: f32 = 1.5;
 const WARMUP: usize = 3;
 const BLEND: GlyphBlend = GlyphBlend::new([0.149_355_4, -0.226_006_7, 0.026_559_83, -0.034_591_47], 1.0);
 
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn i(&mut self, lo: i32, hi: i32) -> i32 {
-        lo + (self.next() % (hi - lo) as u64) as i32
-    }
-    fn f(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-}
+use folo_test_support::FixtureRng as Rng;
 
 fn sp(v: f32) -> ScaledPixels {
     ScaledPixels::from(v)
@@ -43,16 +29,16 @@ struct Assets {
 
 impl Assets {
     fn generate(random_walk_paths: bool) -> Self {
-        let mut rng = Rng(7);
+        let mut rng = Rng::new(7);
         let paths = (0..32)
             .map(|_| {
                 let mut y = 0.5f32;
                 (0..500)
                     .map(|i| {
                         y = if random_walk_paths {
-                            (y + (rng.f() - 0.5) * 0.08).clamp(0., 1.)
+                            (y + (rng.f32() - 0.5) * 0.08).clamp(0., 1.)
                         } else {
-                            rng.f()
+                            rng.f32()
                         };
                         (i as f32 / 499., y)
                     })
@@ -61,10 +47,10 @@ impl Assets {
             .collect();
         let glyphs = (0..120)
             .map(|_| {
-                let (w, h) = (rng.i(5, 13), rng.i(11, 19));
+                let (w, h) = (rng.int(5, 13), rng.int(11, 19));
                 let mut d = vec![0f32; (w * h) as usize];
-                for _ in 0..rng.i(1, 4) {
-                    let (kind, at, width) = (rng.i(0, 3), rng.f(), 1.2 + rng.f() * 1.3);
+                for _ in 0..rng.int(1, 4) {
+                    let (kind, at, width) = (rng.int(0, 3), rng.f32(), 1.2 + rng.f32() * 1.3);
                     for y in 0..h {
                         for x in 0..w {
                             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -84,15 +70,16 @@ impl Assets {
             .collect();
         let icons = (0..8)
             .map(|_| {
-                let d: Vec<u8> =
-                    (0..48 * 48).map(|_| if rng.i(0, 3) == 0 { 0 } else { rng.i(0, 256) as u8 }).collect();
+                let d: Vec<u8> = (0..48 * 48)
+                    .map(|_| if rng.int(0, 3) == 0 { 0 } else { rng.int(0, 256) as u8 })
+                    .collect();
                 Arc::new(AlphaMask::new(size(DevicePixels(48), DevicePixels(48)), d))
             })
             .collect();
         let images = (0..96)
             .map(|_| {
                 let mut buf = ::image::RgbaImage::new(320, 240);
-                let base = [rng.i(0, 256) as u8, rng.i(0, 256) as u8, rng.i(0, 256) as u8];
+                let base = [rng.int(0, 256) as u8, rng.int(0, 256) as u8, rng.int(0, 256) as u8];
                 for (x, y, p) in buf.enumerate_pixels_mut() {
                     *p = ::image::Rgba([base[0] ^ (x as u8), base[1] ^ (y as u8), base[2], 255]);
                 }
@@ -125,7 +112,7 @@ impl<'a> SceneGen<'a> {
     fn glyphs(&mut self, rng: &mut Rng, x: f32, y: f32, n: usize, color: Hsla) {
         let mut gx = x.round();
         for _ in 0..n {
-            let m = self.a.glyphs[rng.i(0, self.a.glyphs.len() as i32) as usize].clone();
+            let m = self.a.glyphs[rng.int(0, self.a.glyphs.len() as i32) as usize].clone();
             let (mw, mh) = (m.size.width.0 as f32, m.size.height.0 as f32);
             self.s.push_mono_sprite(MonoSprite {
                 bounds: rect(gx, (y - mh).round(), mw, mh),
@@ -141,7 +128,7 @@ impl<'a> SceneGen<'a> {
 
 fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
     let frame = rect(0., 0., w, h);
-    let (mut g, mut rng) = (SceneGen { s: Scene::new(), a, clip: frame }, Rng(1234));
+    let (mut g, mut rng) = (SceneGen { s: Scene::new(), a, clip: frame }, Rng::new(1234));
     let text =
         [hsla(0., 0., 0.92, 1.), hsla(0., 0., 0.62, 1.), hsla(0.58, 0.8, 0.65, 1.), hsla(0., 0., 0.45, 1.)];
     let (panel, border) = (hsla(0.62, 0.1, 0.12, 1.), hsla(0., 0., 1., 0.08));
@@ -191,7 +178,7 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
     let (first_row, rows) = ((scroll / (ch + gap)) as i32, ((h - title_h) / (ch + gap)).ceil() as i32 + 1);
     for row in first_row..first_row + rows {
         for col in 0..cols {
-            let mut crng = Rng((row * 1000 + col) as u64);
+            let mut crng = Rng::new((row * 1000 + col) as u64);
             let (x, y) =
                 (side_w + gap + col as f32 * (cw + gap), title_h + gap + row as f32 * (ch + gap) - scroll);
             g.q(rect(x, y, cw, ch), panel, Some(border), 8. * SCALE);
@@ -205,9 +192,9 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
                 opacity: 1.,
             });
             for _ in 0..12 {
-                let (bx, by) = (x + 4. + crng.f() * 180., y + 18. + crng.f() * 120.);
-                let (bw, bh) = (20. + crng.f() * 50., 20. + crng.f() * 40.);
-                let color = hsla(crng.f(), 0.8, 0.55, 1.);
+                let (bx, by) = (x + 4. + crng.f32() * 180., y + 18. + crng.f32() * 120.);
+                let (bw, bh) = (20. + crng.f32() * 50., 20. + crng.f32() * 40.);
+                let color = hsla(crng.f32(), 0.8, 0.55, 1.);
                 g.q(rect(bx, by, bw, bh), transparent_black(), Some(color), 2.);
                 g.q(rect(bx, by - 14., 40., 14.), color, None, 0.);
                 g.glyphs(&mut crng, bx + 2., by - 1., 6, hsla(0., 0., 0.05, 1.));
@@ -262,7 +249,7 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
             );
         }
         for bar in 0..60 {
-            let bh = 4. + rng.f() * 24.;
+            let bh = 4. + rng.f32() * 24.;
             g.q(
                 rect(cx + 8. + bar as f32 * (chart_w - 16.) / 60., cy + chart_h - 8. - bh, 2., bh),
                 hsla(0.55, 0.6, 0.45, 0.8),
