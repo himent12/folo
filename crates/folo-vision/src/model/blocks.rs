@@ -932,7 +932,7 @@ impl Forward for C2Psa {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use folo_core::no_grad;
+    use folo_core::{no_grad, rng::Rng};
 
     fn assert_bits_eq(got: &Tensor, want: &Tensor, tag: &str) {
         let (g, w) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
