@@ -427,3 +427,15 @@ fn upsample_2x2_strided_channel_slice_backward_parity_and_trace() {
     }
     f.assert_registered();
 }
+
+#[test]
+fn pooling_rejects_plane_count_overflow_before_dispatch() {
+    let device = dev!();
+    let backend = crate::backend::GpuBackend::new(crate::GpuContext::shared().unwrap(), device);
+    let x = Tensor::zeros_with([1], DType::F32, device).unwrap();
+    let shape = Shape::new(&[usize::MAX / 2 + 1, 2, 1, 1]);
+    let broadcast = Layout::new(shape, folo_core::DimVec::from_slice(&[0; 4]), 0);
+    let result =
+        x.with_view(|v| backend.avg_pool2d(View::new(v.storage, &broadcast), &p2d([1; 2], [1; 2], [0; 2])));
+    assert!(matches!(result, Err(folo_core::Error::Backend { .. })));
+}

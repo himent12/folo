@@ -158,7 +158,8 @@ impl GpuBackend {
     ) -> Result<((usize, usize, usize), pool_grad::Pool2d, usize)> {
         let ((n, c, h, w), win) = (nchw(x.shape()), pool2d(p));
         let (oh, ow) = win.output(h, w).core()?;
-        Ok(((n * c, h, w), win, crate::kernels::prod(&[n, c, oh, ow]).core()?))
+        let len = crate::kernels::prod(&[n, c, oh, ow]).core()?;
+        Ok(((n * c, h, w), win, len))
     }
 
     pub(super) fn ew<const N: usize>(

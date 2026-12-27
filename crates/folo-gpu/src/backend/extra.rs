@@ -274,10 +274,11 @@ impl GpuBackend {
         }
         let _p = profile::scope(|| format!("cast_many_f16 n={}", srcs.len()));
         let dense = srcs.iter().map(|v| self.dense(v)).collect::<Result<Vec<_>>>()?;
-        let dsts = srcs
-            .iter()
-            .map(|v| Ok((v.layout.numel(), self.alloc(CoreDType::F16, v.layout.numel())?)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut dsts = Vec::with_capacity(srcs.len());
+        for v in srcs {
+            let len = v.layout.numel();
+            dsts.push((len, self.alloc(CoreDType::F16, len)?));
+        }
         let pairs: Vec<_> = dense
             .iter()
             .zip(&dsts)

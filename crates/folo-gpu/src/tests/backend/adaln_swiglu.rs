@@ -340,3 +340,18 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
     );
     assert_registered(&ctx);
 }
+
+#[test]
+fn swiglu_split_rejects_dtype_before_layout() {
+    use folo_core::backend::{Backend, View};
+
+    let device = dev!();
+    let backend = crate::backend::GpuBackend::new(crate::GpuContext::shared().unwrap(), device);
+    let gate = Tensor::zeros_with([1], DType::U32, device).unwrap();
+    let layout = folo_core::Layout::contiguous([2]);
+    let result = gate.with_view(|v| backend.swiglu_split(View::new(v.storage, &layout)));
+    assert!(matches!(
+        result,
+        Err(folo_core::Error::UnsupportedDType { op: "swiglu_split", dtype: DType::U32 })
+    ));
+}

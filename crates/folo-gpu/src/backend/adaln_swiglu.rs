@@ -303,8 +303,9 @@ impl GpuBackend {
 
     pub(super) fn run_swiglu_split_fwd(&self, gate_up: View<'_>) -> Result<Storage> {
         const OP: &str = "swiglu_split";
-        self.check_views([&gate_up], OP)?;
+        self.buf(&gate_up)?;
         let dtype = self.check_float(&gate_up, OP)?;
+        self.check_fits(&gate_up, OP)?;
         let (outer, h) = parse_swiglu_split_dims(gate_up.shape(), OP)?;
         let _p = profile::scope(|| format!("swiglu_split_fwd {outer}x{h} {dtype:?}"));
         self.alloc_wrap_nonempty(dtype, outer * h, |out| {
