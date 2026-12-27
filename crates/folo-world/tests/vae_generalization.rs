@@ -192,7 +192,11 @@ fn vae_augment_isolated_photometric_and_mixed_flip_analytical_formulas() {
         }
     }
     let (_, got) = augment_vae_pair(&mixed_in, &full, &mut Rng::seed(808)).unwrap();
-    assert_slice_close(&f32s(&got), &expected, 1e-6, 0.0, "mixed flip+affine");
+    let actual = f32s(&got);
+    assert_eq!(actual.len(), expected.len());
+    for (&g, &w) in actual.iter().zip(&expected) {
+        assert_abs_lt(g, w, 1e-6, "mixed flip+affine");
+    }
 }
 
 #[test]

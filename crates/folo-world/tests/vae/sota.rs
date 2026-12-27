@@ -96,7 +96,7 @@ fn check_ssim_flat_and_nan(dev: Device, label: &str) {
     for (vals, ltol) in [(vec![219.0 / 255.0; 75], 2e-7f32), (near_v, 1e-5)] {
         let r = to_dev(&Tensor::from_vec(vals.clone(), [1, 3, 5, 5]).unwrap(), dev).requires_grad_();
         let l = VaeLoss::compute(&ssim_only, &r, &t220, &mu, &lv).unwrap();
-        assert_close_f32(l.ssim_loss, ref_flat_ssim_loss(&vals[..25], &t220_v[..25]), ltol, 0.0, label);
+        assert_abs_lt(l.ssim_loss, ref_flat_ssim_loss(&vals[..25], &t220_v[..25]), ltol, label);
         let g0 = f32s(l.total.backward().unwrap().get(&r).unwrap())[0];
         let (mut p, mut m) = (vals.clone(), vals);
         (p[0], m[0]) = (p[0] + 5e-4, m[0] - 5e-4);

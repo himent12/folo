@@ -49,9 +49,9 @@ pub(crate) fn check_vae_cpu_gpu_parity(
         VaeLoss::compute(&VaeLossConfig::default(), &rc, &rgb_c, &mc, &lvc).unwrap(),
         VaeLoss::compute(&VaeLossConfig::default(), &rg, &rgb_g, &mg, &lvg).unwrap(),
     );
-    assert_close_f32(lg.ssim_loss, lc.ssim_loss, 3e-3, 0.0, "ssim");
-    assert_close_f32(lg.laplacian, lc.laplacian, 3e-3, 0.0, "laplacian");
-    assert_close_f32(lg.total_value, lc.total_value, total_tol, 0.0, "total");
+    assert_abs_lt(lg.ssim_loss, lc.ssim_loss, 3e-3, "ssim");
+    assert_abs_lt(lg.laplacian, lc.laplacian, 3e-3, "laplacian");
+    assert_abs_lt(lg.total_value, lc.total_value, total_tol, "total");
     let (gc, gg) = (lc.total.backward().unwrap(), lg.total.backward().unwrap());
     assert_param_grads_close(&cpu_v, &gpu_v, &gc, &gg, grad_tol, true, "vae");
     (cpu_v, gpu_v)
@@ -398,7 +398,14 @@ fn cpu_vae_trainer_converges_and_latent_flow_model_contracts() {
                 && s1.reward().unwrap().is_some()
                 && s1.done().unwrap().is_some()
         );
-        assert_fork_restore_exact(&mut eng, &disc_acts(&[3, 4]), false);
+        let snap = eng.fork_state();
+        let (a2, a3) = (eng.step(&Action::Discrete(3)).unwrap(), eng.step(&Action::Discrete(4)).unwrap());
+        eng.restore_state(snap).unwrap();
+        let (b2, b3) = (eng.step(&Action::Discrete(3)).unwrap(), eng.step(&Action::Discrete(4)).unwrap());
+        assert_eq!(
+            (bits(&a2.frame), bits(&a3.frame), bits(&a3.raw_latent)),
+            (bits(&b2.frame), bits(&b3.frame), bits(&b3.raw_latent))
+        );
     }
 }
 

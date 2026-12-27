@@ -355,11 +355,15 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         logit_normal_mean: 2.2,
         logit_normal_std: 0.1,
         t_zero_prob: 0.0,
+        l1_loss_weight: 0.0,
+        edge_loss_weight: 0.0,
+        context_noise_prob: 0.0,
+        cfg_drop_prob: 0.0,
         reward_loss_weight: 1.0,
         done_loss_weight: 1.0,
         done_pos_weight: 1.0,
         aux_low_t_weighting: false,
-        ..clean_flow_cfg()
+        ..Default::default()
     };
     let loss_of = |c: FlowObjectiveConfig, r: Option<&Tensor>, d: Option<&Tensor>, seed: u64| {
         FlowObjective::new(c)
@@ -494,8 +498,10 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         let snap = eng.fork_state();
         let s1 = eng.step(&a3).unwrap();
         assert_ne!(bits(&null_out.frame), bits(&s1.frame));
+        let s2 = eng.step(&a2).unwrap();
         eng.restore_state(snap).unwrap();
-        assert_fork_restore_exact(&mut eng, &[a3, a2], false);
+        assert_eq!(bits(&s1.frame), bits(&eng.step(&a3).unwrap().frame));
+        assert_eq!(bits(&s2.frame), bits(&eng.step(&a2).unwrap().frame));
         let mut bad = eng.fork_state();
         bad.action_history = Tensor::zeros([1, 1]);
         assert!(eng.restore_state(bad).is_err());

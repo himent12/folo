@@ -7,7 +7,7 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldModel};
 
-use super::asserts::{assert_all_finite, assert_close, assert_close_f32, assert_param_grads_close};
+use super::asserts::{assert_abs_lt, assert_all_finite, assert_close, assert_param_grads_close};
 use super::builders::{disc_acts, flow_without_cfg_dropout, t_f32, t_u8};
 
 /// Returns the shared hardware GPU device, or `None` (printing a skip note) if unavailable.
@@ -129,7 +129,7 @@ pub fn assert_gpu_world_model_parity<W: WorldModel>(
     let lg = obj
         .compute_loss(gpu_model, &xg.detach(), &ctxg, &actg, Some(&rewg), Some(&doneg), &mut Rng::seed(33))
         .unwrap();
-    assert_close_f32(lg.total_value, lc.total_value, tol, 0.0, "gpu loss");
+    assert_abs_lt(lg.total_value, lc.total_value, tol, "gpu loss");
     let (gc, gg) = (lc.total.backward().unwrap(), lg.total.backward().unwrap());
     assert_param_grads_close(cpu_model, gpu_model, &gc, &gg, grad_tol, true, "gpu grad");
 }

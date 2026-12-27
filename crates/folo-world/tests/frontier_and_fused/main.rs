@@ -279,7 +279,13 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
 
     let y_plain = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
     let g_plain = all_head_loss(&y_plain).backward().unwrap();
-    assert_all_grads_finite(&model, &g_plain, true, "frontier plain");
+    for (name, p) in model.named_parameters() {
+        let g = g_plain.get(&p).unwrap_or_else(|| panic!("missing grad for `{name}`"));
+        let gv = g.to_vec::<f32>().unwrap();
+        assert!(gv.iter().all(|v| v.is_finite()), "non-finite grad for `{name}`");
+        let norm: f32 = gv.iter().map(|v| v * v).sum();
+        assert!(norm > 0.0, "zero grad for `{name}`");
+    }
 
     model.set_grad_checkpoint(true);
     let y_ckpt = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();

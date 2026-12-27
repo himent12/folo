@@ -88,21 +88,6 @@ pub fn assert_max_diff_le(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
     assert!(err.is_finite() && err <= tol, "{label}: max_err={err} > {tol}");
 }
 
-/// Asserts two `Option<f32>` values match in presence and (when `Some`) are finite and within `tol`.
-#[track_caller]
-pub fn assert_opt_close(label: &str, a: Option<f32>, b: Option<f32>, tol: f32) {
-    match (a, b) {
-        (Some(va), Some(vb)) => {
-            assert!(
-                va.is_finite() && vb.is_finite() && (va - vb).abs() <= tol,
-                "{label}: {va} vs {vb} (tol={tol})"
-            );
-        }
-        (None, None) => {}
-        _ => panic!("{label}: {a:?} vs {b:?}"),
-    }
-}
-
 /// Asserts every element of `t` is finite.
 #[track_caller]
 pub fn assert_all_finite(t: &Tensor, label: &str) {
@@ -215,34 +200,6 @@ pub fn zero_init_expected_velocity(x_t: &Tensor, ctx: &Tensor, t: &Tensor, tau: 
         .unwrap()
         .div(&t.reshape([b, 1, 1, 1]).unwrap().rsub_scalar(1.0).unwrap().maximum_scalar(0.05).unwrap())
         .unwrap()
-}
-
-/// Asserts that forking a `RolloutEngine`, stepping `actions`, restoring, and re-stepping produces bit-identical frames (and memory if `check_mem`).
-#[track_caller]
-pub fn assert_fork_restore_exact<W: WorldModel>(
-    eng: &mut RolloutEngine<W>,
-    actions: &[Action],
-    check_mem: bool,
-) {
-    let snap = eng.fork_state();
-    let a: Vec<_> = actions
-        .iter()
-        .map(|act| {
-            let s = eng.step(act).unwrap();
-            (bits(&s.frame), bits(&s.raw_latent))
-        })
-        .collect();
-    let ma = check_mem.then(|| bits(eng.state().memory.as_ref().unwrap()));
-    eng.restore_state(snap).unwrap();
-    let b: Vec<_> = actions
-        .iter()
-        .map(|act| {
-            let s = eng.step(act).unwrap();
-            (bits(&s.frame), bits(&s.raw_latent))
-        })
-        .collect();
-    let mb = check_mem.then(|| bits(eng.state().memory.as_ref().unwrap()));
-    assert_eq!((a, ma), (b, mb));
 }
 
 /// Steps a `BatchedRolloutEngine` alongside `B` independent `RolloutEngine`s and checks frame, raw_latent, and optional reward/done parity.

@@ -254,18 +254,6 @@ pub fn flow_without_cfg_dropout(context_noise_prob: f32) -> FlowObjective {
         .unwrap()
 }
 
-/// Builds a pure velocity-MSE `FlowObjectiveConfig` (no context noise, CFG dropout, x1 weighting, L1, or edge loss).
-pub fn clean_flow_cfg() -> FlowObjectiveConfig {
-    FlowObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        x1_loss_weighting: false,
-        l1_loss_weight: 0.0,
-        edge_loss_weight: 0.0,
-        ..Default::default()
-    }
-}
-
 /// Sum of `F32` mean-squared norms across a non-empty slice of tensors.
 pub fn sq_mean_sum(tensors: &[&Tensor]) -> Tensor {
     let mut iter =

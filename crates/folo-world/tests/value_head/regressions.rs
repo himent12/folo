@@ -19,7 +19,7 @@ use folo_world::{
 };
 
 use super::common::*;
-use super::{build_synthetic_value_dataset, build_trained_mock_value_head};
+use super::{build_synthetic_value_dataset, build_trained_mock_value_head, output_f32};
 
 #[test]
 fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
@@ -37,7 +37,7 @@ fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
 
     let check = |dev: Device, label: &str| {
         let codec = SymlogTwoHot::new(11, 6.0).unwrap();
-        let w = f32s(
+        let w = output_f32(
             &codec
                 .encode_twohot(&to_dev(&t_f32(&[f32::NAN, f32::NEG_INFINITY, 0.0, f32::INFINITY], [4]), dev))
                 .unwrap(),
@@ -55,8 +55,9 @@ fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
         let mut bad = vec![0.0f32; 44];
         (bad[3], bad[13]) = (f32::NAN, f32::INFINITY);
         bad[22..33].fill(f32::NEG_INFINITY);
-        let dec =
-            f32s(&codec.decode_expectation(&to_dev(&Tensor::from_vec(bad, [4, 11]).unwrap(), dev)).unwrap());
+        let dec = output_f32(
+            &codec.decode_expectation(&to_dev(&Tensor::from_vec(bad, [4, 11]).unwrap(), dev)).unwrap(),
+        );
         assert!(dec[0].is_nan() && dec[1].is_nan() && dec[2].is_nan());
         assert_close_f32(dec[3], 0.0, 1e-5, 0.0, label);
 
@@ -64,14 +65,23 @@ fn symlog_twohot_nan_inf_scale_and_antisymmetry_cpu_and_gpu() {
         mask[0] = f32::NEG_INFINITY;
         let ml = to_dev(&Tensor::from_vec(mask, [1, 11]).unwrap(), dev).requires_grad_();
         let ce = codec.loss(&ml, &to_dev(&t_f32(&[0.0], [1]), dev)).unwrap();
-        assert_close_f32(f32s(&ce)[0], 10.0f32.ln(), 1e-4, 0.0, label);
-        assert_all_finite(ce.backward().unwrap().get(&ml).unwrap(), label);
+        assert_close_f32(
+            ce.to_device(Device::Cpu).unwrap().item::<f32>().unwrap(),
+            10.0f32.ln(),
+            1e-4,
+            0.0,
+            label,
+        );
+        assert!(
+            output_f32(ce.backward().unwrap().get(&ml).unwrap()).iter().all(|v| v.is_finite()),
+            "{label}"
+        );
 
         let ok_l = to_dev(&Tensor::zeros([2, 11]), dev).requires_grad_();
         let nce = codec.loss(&ok_l, &to_dev(&t_f32(&[f32::NAN, 0.0], [2]), dev)).unwrap();
         assert!(
-            f32s(&nce)[0].is_nan()
-                && f32s(nce.backward().unwrap().get(&ok_l).unwrap())[0..11].iter().all(|v| v.is_nan())
+            nce.to_device(Device::Cpu).unwrap().item::<f32>().unwrap().is_nan()
+                && output_f32(nce.backward().unwrap().get(&ok_l).unwrap())[0..11].iter().all(|v| v.is_nan())
         );
     };
     check(Device::Cpu, "cpu");
@@ -165,7 +175,7 @@ fn precision_world(
     FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
         let (b, ctx_c, h, w) = context.dims4()?;
         let (c, plane, last_off) = (channels, h * w, ctx_c - channels);
-        let (ctx_vals, acts) = (f32s(context), action.to_vec::<u32>()?);
+        let (ctx_vals, acts) = (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?);
         let (mut next, mut rew, mut dones) =
             (vec![0.0f32; b * c * plane], Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for (bi, &act) in acts.iter().enumerate().take(b) {
@@ -247,7 +257,7 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         .with_terminal_penalty(0.5)
         .with_survival_weighting(false);
     let cv_h = make_peaked_bias_value_head(3, 8, 11, 5.0);
-    let v_const = f32s(&cv_h.predict_value(&Tensor::zeros([1, 3, 8, 8])).unwrap())[0];
+    let v_const = output_f32(&cv_h.predict_value(&Tensor::zeros([1, 3, 8, 8])).unwrap())[0];
     let mut p_ns = mk_p(precision_world(1, 0.0, vec![[0.0, 0.0]], false), cfg_ns.clone());
     let mk_in = || {
         |ctx: &BranchScoreContext<'_>| {
@@ -300,13 +310,13 @@ fn value_bootstrapped_scorer_f64_precision_survival_flags_multiframe_and_nesting
         .plan_from_context_frames_with_scorer(&[init.clone(), prev_f.clone()], &[], &mut sc6)
         .unwrap();
     let prev_t = folo_world::image_to_neg_one_tensor(&prev_f, Device::Cpu, DType::F32).unwrap();
-    let ns_e = (((f32s(&prev_t)[0] * 10.0).round().max(0.0) as usize + 1).min(9) as f32) * 0.1;
+    let ns_e = (((output_f32(&prev_t)[0] * 10.0).round().max(0.0) as usize + 1).min(9) as f32) * 0.1;
     let eval_nf = |v: f32| {
         let mut b = vec![0.0f32; 192];
         b[..64].fill(ns_e);
         b[64..192].fill(v);
         folo_core::with_no_grad(|| {
-            f32s(
+            output_f32(
                 &h6.predict_value(
                     &Tensor::cat(&[prev_t.clone(), Tensor::from_vec(b, [1, 3, 8, 8]).unwrap()], 1).unwrap(),
                 )
@@ -441,7 +451,7 @@ fn value_head_trainer_reset_boundary_latent_cache_amp_and_cross_device() {
     rt.train().unwrap();
     let rh = rt.into_model();
     let pv = |f: &[f32]| {
-        f32s(&rh.predict_value(&Tensor::from_vec([f, f].concat(), [1, 6, 8, 8]).unwrap()).unwrap())[0]
+        output_f32(&rh.predict_value(&Tensor::from_vec([f, f].concat(), [1, 6, 8, 8]).unwrap()).unwrap())[0]
     };
     let (v_post, v_pre) = (pv(&f1), pv(&f0));
     assert!(v_post > 2.5 && v_pre < -2.5, "v_post={v_post}, v_pre={v_pre}");
