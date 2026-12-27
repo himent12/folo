@@ -32,7 +32,8 @@ const LOG_PAGE: usize = 5000;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const COST_EVERY: Duration = Duration::from_secs(60);
 const TRANSFER_LOG_EVERY: Duration = Duration::from_secs(60);
-const ATTEMPTS: u32 = 5;
+/// Maximum attempts for one transient worker operation.
+pub(super) const ATTEMPTS: u32 = 5;
 const GONE_POLLS: u32 = 10;
 const STATE_POLLS: u32 = 5;
 const COPY_RETRY_EVERY: Duration = Duration::from_secs(60);
@@ -112,7 +113,7 @@ struct Synced {
 }
 
 pub(crate) use launch::{boot_worker, mark_instance_running, provision_instance};
-pub(crate) use sync::{start_dedup_run, worker_run_name};
+pub(crate) use sync::worker_run_name;
 
 /// Shared worker lifecycle and interruption hooks for cloud executors.
 pub(crate) trait CloudHost {

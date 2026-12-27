@@ -35,8 +35,14 @@ fn default_val_split() -> Split {
     Split::Val
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct InferenceSpecFields {
+#[derive(Deserialize)]
+struct ValBody {
+    model_id: String,
+    dataset_id: String,
+    #[serde(default = "default_val_split")]
+    split: Split,
+    #[serde(default)]
+    imgsz: Option<u32>,
     conf: Option<f32>,
     iou: Option<f32>,
     max_det: Option<u32>,
@@ -48,36 +54,6 @@ struct InferenceSpecFields {
     nms_kind: Option<serde_json::Value>,
     iou_alpha: Option<f32>,
     refine_edges: Option<bool>,
-}
-
-impl InferenceSpecFields {
-    fn into_spec(self) -> Result<InferenceSpec> {
-        Ok(InferenceSpec {
-            preset: self.preset,
-            conf: self.conf,
-            iou: self.iou,
-            max_det: self.max_det,
-            rect: self.rect,
-            fusion: self.fusion,
-            fusion_iou: self.fusion_iou,
-            score: self.score,
-            nms_kind: parse_nms_kind_value(self.nms_kind)?,
-            iou_alpha: self.iou_alpha,
-            refine_edges: self.refine_edges,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-struct ValBody {
-    model_id: String,
-    dataset_id: String,
-    #[serde(default = "default_val_split")]
-    split: Split,
-    #[serde(default)]
-    imgsz: Option<u32>,
-    #[serde(flatten)]
-    spec: InferenceSpecFields,
     #[serde(default)]
     diagnostics: bool,
     worst: Option<usize>,
@@ -109,15 +85,27 @@ fn val(s: &dyn Store, body: ValBody) -> Result<ValResponse> {
         tp_iou: body.diag_tp_iou.unwrap_or(DEFAULT_VAL_DIAG_TP_IOU),
         bg_iou: body.diag_bg_iou.unwrap_or(DEFAULT_VAL_DIAG_BG_IOU),
     });
-    let spec = body.spec.into_spec()?;
+    let spec = InferenceSpec {
+        preset: body.preset,
+        conf: body.conf,
+        iou: body.iou,
+        max_det: body.max_det,
+        rect: body.rect,
+        fusion: body.fusion,
+        fusion_iou: body.fusion_iou,
+        score: body.score,
+        nms_kind: parse_nms_kind_value(body.nms_kind)?,
+        iou_alpha: body.iou_alpha,
+        refine_edges: body.refine_edges,
+    };
     check_val_inference_spec(&spec)?;
     let base = ValRequest {
         model_id: body.model_id,
         dataset_id: body.dataset_id,
         split: body.split,
         imgsz: body.imgsz,
-        conf: spec.conf.unwrap_or_else(folo_api::default_val_conf),
-        iou: spec.iou.unwrap_or_else(folo_api::default_iou),
+        conf: body.conf.unwrap_or_else(folo_api::default_val_conf),
+        iou: body.iou.unwrap_or_else(folo_api::default_iou),
     };
     let out = s.val_with_spec(base, diag, spec)?;
     Ok(ValResponse { report: out.report, diagnostics: out.diagnostics, thresholds: out.thresholds })
@@ -128,13 +116,22 @@ struct PredictJsonBody {
     model_id: String,
     dataset_id: String,
     image_id: String,
-    #[serde(flatten)]
-    spec: InferenceSpecFields,
+    conf: Option<f32>,
+    iou: Option<f32>,
+    max_det: Option<u32>,
+    rect: Option<bool>,
+    preset: Option<InferencePreset>,
     tile: Option<serde_json::Value>,
     tta: Option<TtaConfig>,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     #[serde(default)]
     conf_inclusive: bool,
+    fusion: Option<BoxFusion>,
+    fusion_iou: Option<f32>,
+    score: Option<ScoreRule>,
+    nms_kind: Option<serde_json::Value>,
+    iou_alpha: Option<f32>,
+    refine_edges: Option<bool>,
 }
 
 fn parse_enum_str<T: DeserializeOwned>(name: &str, s: &str) -> Result<T> {
@@ -202,18 +199,6 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
     let model_id =
         model_id.filter(|m| !m.is_empty()).ok_or_else(|| field_err("model_id", "missing or empty"))?;
     let source = resolve_predict_source(image, dataset_id, image_id)?;
-    build_predict_input(model_id, source, spec, tile_raw, tta, per_class_conf, conf_inclusive)
-}
-
-fn build_predict_input(
-    model_id: String,
-    source: PredictSource,
-    spec: InferenceSpec,
-    tile_raw: Option<serde_json::Value>,
-    tta: Option<TtaConfig>,
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-    conf_inclusive: bool,
-) -> Result<(PredictInput, InferenceSpec)> {
     let max_det = spec.max_det.unwrap_or_else(folo_api::default_max_det);
     let tile = parse_tile_value(tile_raw, max_det)?;
     Ok((
@@ -266,16 +251,34 @@ fn parse_json_predict(body: PredictJsonBody) -> Result<(PredictInput, InferenceS
             "dataset_id and image_id must both be non-empty when predicting on a dataset image",
         ));
     }
-    let spec = body.spec.into_spec()?;
-    build_predict_input(
-        body.model_id,
-        PredictSource::Dataset { dataset_id: body.dataset_id, image_id: body.image_id },
+    let max_det = body.max_det.unwrap_or_else(folo_api::default_max_det);
+    let tile = parse_tile_value(body.tile, max_det)?;
+    let spec = InferenceSpec {
+        preset: body.preset,
+        conf: body.conf,
+        iou: body.iou,
+        max_det: body.max_det,
+        rect: body.rect,
+        fusion: body.fusion,
+        fusion_iou: body.fusion_iou,
+        score: body.score,
+        nms_kind: parse_nms_kind_value(body.nms_kind)?,
+        iou_alpha: body.iou_alpha,
+        refine_edges: body.refine_edges,
+    };
+    Ok((
+        PredictInput {
+            model_id: body.model_id,
+            source: PredictSource::Dataset { dataset_id: body.dataset_id, image_id: body.image_id },
+            conf: body.conf.unwrap_or_else(folo_api::default_conf),
+            iou: body.iou.unwrap_or_else(folo_api::default_iou),
+            max_det,
+            options: PredictOptions { tta: body.tta, tile },
+            per_class_conf: body.per_class_conf,
+            conf_inclusive: body.conf_inclusive,
+        },
         spec,
-        body.tile,
-        body.tta,
-        body.per_class_conf,
-        body.conf_inclusive,
-    )
+    ))
 }
 
 fn check_thresholds(p: &PredictInput) -> Result<()> {
@@ -318,16 +321,45 @@ mod tests {
     use crate::store::{NmsKind, PredictPostproc, check_predict_postproc};
 
     #[test]
+    fn json_inference_keeps_field_error_precedence() {
+        // Validate each typed field as it arrives, before reporting missing IDs.
+        let bad = r#"{"conf":"bad"}"#;
+        for err in [
+            serde_json::from_str::<PredictJsonBody>(bad).err().unwrap(),
+            serde_json::from_str::<ValBody>(bad).err().unwrap(),
+        ] {
+            assert!(err.to_string().contains("invalid type"), "{err}");
+        }
+
+        let body = serde_json::from_value(serde_json::json!({
+            "model_id": "m", "dataset_id": "d", "image_id": "0", "tile": false, "nms_kind": "bogus"
+        }))
+        .unwrap();
+        let err = parse_json_predict(body).unwrap_err();
+        assert!(err.body.message.contains("tile"), "{err}");
+    }
+
+    #[test]
     fn multipart_and_json_predict_reject_blank_conflicting_empty_and_partial_sources() {
         let json_body = |m: &str, d: &str, i: &str| PredictJsonBody {
             model_id: m.into(),
             dataset_id: d.into(),
             image_id: i.into(),
-            spec: InferenceSpecFields { conf: Some(0.25), max_det: Some(100), ..Default::default() },
+            conf: Some(0.25),
+            iou: None,
+            max_det: Some(100),
+            rect: None,
+            preset: None,
             tile: None,
             tta: None,
             per_class_conf: None,
             conf_inclusive: false,
+            fusion: None,
+            fusion_iou: None,
+            score: None,
+            nms_kind: None,
+            iou_alpha: None,
+            refine_edges: None,
         };
         assert!(
             matches!(resolve_predict_source(Some(vec![1, 2, 3]), None, None).unwrap(), PredictSource::Upload(b) if b == [1, 2, 3])

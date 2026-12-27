@@ -19,9 +19,9 @@ use folo_client::transfer::{self, Control, TransferError};
 use folo_data::world::{LoadedWorldDataset, WorldDataset as _, pack_world, packed_world_len};
 
 use super::executor::{
-    CloudHost, Endpoint, boot_worker, disk_for, ended_in, format_hours, is_instance_ended,
+    ATTEMPTS, CloudHost, Endpoint, boot_worker, disk_for, ended_in, format_hours, is_instance_ended,
     mark_instance_running, provision_instance, publish_staged, run_limit, should_emit_progress, size,
-    start_dedup_run, sum_instance_costs, terminate_and_log, track_worker_unreachable, worker_run_name,
+    sum_instance_costs, terminate_and_log, track_worker_unreachable, worker_run_name,
 };
 use super::files::RunLock;
 use super::state::Outcome;
@@ -372,20 +372,51 @@ impl WorldExec {
         (cfg.compute, cfg.device, cfg.dataset_id, cfg.name) =
             (None, "auto".into(), remote_dataset_id, name.clone());
 
-        let created = start_dedup_run(
-            self,
-            &name,
-            "listing worker world runs",
+        self.interrupted()?;
+        let earlier: Vec<String> = self
+            .retry_worker("listing worker world runs", || client.list_world_runs(), || Ok(None))?
+            .runs
+            .into_iter()
+            .filter(|r| r.name == name)
+            .map(|r| r.id)
+            .collect();
+        let created = self.retry_worker(
             "starting the world run on the worker",
-            |msg| failed("cloud_sync_failed", msg),
-            || client.list_world_runs().map(|l| l.runs),
             || client.create_world_run(&cfg),
-            |r| &r.id,
-            |r| &r.name,
+            || {
+                let list = client.list_world_runs().map_err(|e| failed(e.code(), e.to_string()))?;
+                Ok(list.runs.into_iter().find(|r| r.name == name && !earlier.contains(&r.id)))
+            },
         )?;
         self.phase(CloudPhase::Training, format!("the worker took the world run as {}", created.id));
         self.entry.mark_running(Some(created.device.clone()), created.steps_per_epoch);
         Ok(created.id)
+    }
+
+    fn retry_worker<T>(
+        &self,
+        what: &str,
+        mut call: impl FnMut() -> folo_client::Result<T>,
+        mut recover: impl FnMut() -> std::result::Result<Option<T>, WorldHalt>,
+    ) -> std::result::Result<T, WorldHalt> {
+        let mut attempt = 1;
+        loop {
+            self.interrupted()?;
+            match call() {
+                Ok(v) => return Ok(v),
+                Err(e) if e.is_transient() => {
+                    if let Some(v) = recover()? {
+                        return Ok(v);
+                    }
+                    if attempt >= ATTEMPTS {
+                        return Err(failed("cloud_sync_failed", format!("{what}: {e}")));
+                    }
+                    attempt += 1;
+                    self.wait(self.core.tuning.poll)?;
+                }
+                Err(e) => return Err(failed(e.code(), format!("{what}: {e}"))),
+            }
+        }
     }
 
     fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {
