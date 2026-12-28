@@ -46,11 +46,11 @@ impl Window {
         /// The opacity colours are painted at now.
         pub fn element_opacity(&self) -> f32 => self.element_opacity;
         /// Runs `f` with `offset` added to the element offset (scroll containers).
-        pub fn with_element_offset[R, F: FnOnce(&mut Self) -> R](&mut self, offset: Point<Pixels>, f: F) -> R => if offset.x == Pixels::ZERO && offset.y == Pixels::ZERO { f(self) } else { self.with_absolute_element_offset(self.element_offset() + offset, f) };
+        pub fn with_element_offset<R>(&mut self, offset: Point<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R => if offset.x == Pixels::ZERO && offset.y == Pixels::ZERO { f(self) } else { self.with_absolute_element_offset(self.element_offset() + offset, f) };
         /// Runs `f` with the element offset set to `offset`.
-        pub fn with_absolute_element_offset[R, F: FnOnce(&mut Self) -> R](&mut self, offset: Point<Pixels>, f: F) -> R => with_stack!(self.element_offset_stack, offset, f);
+        pub fn with_absolute_element_offset<R>(&mut self, offset: Point<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R => with_stack!(self.element_offset_stack, offset, f);
         /// Runs `f` with `id` pushed on the id path.
-        pub fn with_id[R, I: Into<ElementId>, F: FnOnce(&mut Self) -> R](&mut self, id: I, f: F) -> R => with_stack!(self.element_id_stack, id.into(), f);
+        pub fn with_id<R>(&mut self, id: impl Into<ElementId>, f: impl FnOnce(&mut Self) -> R) -> R => with_stack!(self.element_id_stack, id.into(), f);
     }
 
     /// Runs `f` with a borrowed `TextStyleRefinement` refining the current resolved text style.

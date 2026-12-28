@@ -43,23 +43,50 @@ macro_rules! impl_hilo {
 impl_hilo!(WPARAM, LPARAM);
 
 crate::impl_fns! {
-    // SAFETY: reading a window long has no memory-safety preconditions; an invalid window gives 0.
-    pub(crate) fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize => unsafe { GetWindowLongPtrW(hwnd, index) };
-    // SAFETY: callers own the meaning and lifetime of the stored window-long value.
-    pub(crate) fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize => unsafe { SetWindowLongPtrW(hwnd, index, value) };
-    // SAFETY: valid out pointer.
-    pub(crate) fn window_rect(hwnd: HWND) -> RECT => { let mut r = RECT::default(); let _ = unsafe { GetWindowRect(hwnd, &mut r) }; r };
-    // SAFETY: valid out pointer.
-    pub(crate) fn client_rect(hwnd: HWND) -> RECT => { let mut r = RECT::default(); let _ = unsafe { GetClientRect(hwnd, &mut r) }; r };
-    // SAFETY: repositioning our own window without activating or changing z-order.
-    pub(crate) fn set_pos_noactivate(hwnd: HWND, x: i32, y: i32, cx: i32, cy: i32, extra: SET_WINDOW_POS_FLAGS) -> bool => unsafe { SetWindowPos(hwnd, None, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOZORDER | extra) }.is_ok();
+    pub(crate) fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize => unsafe {
+        // SAFETY: reading a window long has no memory-safety preconditions; an invalid window gives 0.
+        GetWindowLongPtrW(hwnd, index)
+    };
+    pub(crate) fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize => unsafe {
+        // SAFETY: callers own the meaning and lifetime of the stored window-long value.
+        SetWindowLongPtrW(hwnd, index, value)
+    };
+    pub(crate) fn window_rect(hwnd: HWND) -> RECT => {
+        let mut r = RECT::default();
+        let _ = unsafe {
+            // SAFETY: valid out pointer.
+            GetWindowRect(hwnd, &mut r)
+        };
+        r
+    };
+    pub(crate) fn client_rect(hwnd: HWND) -> RECT => {
+        let mut r = RECT::default();
+        let _ = unsafe {
+            // SAFETY: valid out pointer.
+            GetClientRect(hwnd, &mut r)
+        };
+        r
+    };
+    pub(crate) fn set_pos_noactivate(hwnd: HWND, x: i32, y: i32, cx: i32, cy: i32, extra: SET_WINDOW_POS_FLAGS) -> bool => unsafe {
+        // SAFETY: repositioning our own window without activating or changing z-order.
+        SetWindowPos(hwnd, None, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOZORDER | extra)
+    }.is_ok();
     #[inline] pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> => Point { x: px(x / scale_factor), y: px(y / scale_factor) };
     #[inline] pub(crate) fn lparam_logical(lparam: LPARAM, scale_factor: f32) -> Point<Pixels> => logical_point(lparam.signed_loword() as f32, lparam.signed_hiword() as f32, scale_factor);
-    // SAFETY: valid in/out pointer.
-    pub(crate) fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> POINT => { let mut p = POINT { x: lparam.signed_loword() as i32, y: lparam.signed_hiword() as i32 }; let _ = unsafe { ScreenToClient(hwnd, &mut p) }; p };
+    pub(crate) fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> POINT => {
+        let mut p = POINT { x: lparam.signed_loword() as i32, y: lparam.signed_hiword() as i32 };
+        let _ = unsafe {
+            // SAFETY: valid in/out pointer.
+            ScreenToClient(hwnd, &mut p)
+        };
+        p
+    };
     pub(crate) fn screen_to_logical(hwnd: HWND, lparam: LPARAM, scale_factor: f32) -> Point<Pixels> => { let p = screen_to_client(hwnd, lparam); logical_point(p.x as f32, p.y as f32, scale_factor) };
-    // SAFETY: plain DPI metric queries.
-    pub(super) fn resize_frame_px(hwnd: HWND) -> (u32, i32) => unsafe { let dpi = GetDpiForWindow(hwnd); (dpi, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)) };
+    pub(super) fn resize_frame_px(hwnd: HWND) -> (u32, i32) => unsafe {
+        // SAFETY: plain DPI metric queries.
+        let dpi = GetDpiForWindow(hwnd);
+        (dpi, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi))
+    };
     pub(super) fn nul_wide_to_string(units: &[u16]) -> String => String::from_utf16_lossy(&units[..units.iter().position(|&u| u == 0).unwrap_or(units.len())]);
     /// `FOLO_UI_OFFSCREEN=1`: windows open outside every display, are never activated and take no focus.
     pub fn offscreen() -> bool => { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1")) };

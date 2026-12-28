@@ -360,7 +360,7 @@ impl FoloApp {
         pub(super) fn nav_shortcut(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) => if !self.modal_open() { self.palette = None; self.navigate(route, window, cx); };
         /// Returns a stable focus handle for `key`; tab order follows paint order.
         pub fn fh(&self, key: impl Into<SharedString>, cx: &mut Cx<'_>) -> FocusHandle => self.focus.borrow_mut().entry(key.into()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
-        pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> => (shown || self.focus.borrow().contains_key(key)).then(|| self.fh(key.to_string(), cx).tab_stop(shown));
+        pub fn passing_stop(&self, key: &str, shown: bool, cx: &mut Cx<'_>) -> Option<FocusHandle> => { let exists = shown || self.focus.borrow().contains_key(key); exists.then(|| self.fh(key.to_string(), cx).tab_stop(shown)) };
         pub fn hint_keys(&self, keys: impl Into<SharedString>) => *self.key_hint.borrow_mut() = Some(keys.into());
         pub fn ring(&self, fh: &FocusHandle, window: &Window) -> bool => self.kb && fh.is_focused(window);
         pub fn focus_key(&mut self, key: &str, window: &mut Window, cx: &mut Cx<'_>) => window.focus(&self.fh(key.to_string(), cx));

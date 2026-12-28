@@ -374,6 +374,9 @@ impl VirtualList {
         /// Exact total content height for `total` rows (including inter-row `gap` and top/bottom `pad`).
         pub(crate) fn total_height(&self, total: usize) -> f32 => if total == 0 { self.pad * 2.0 } else { total as f32 * self.row_h + (total - 1) as f32 * self.gap + self.pad * 2.0 };
         /// Spacer height replacing `skipped` hidden rows inside a `col(gap)` container.
+        ///
+        /// Replacing `k` rows and their `k` adjacent gaps with one spacer element (which itself gets one
+        /// flex `gap` from its neighbour) requires `k * (row_h + gap) - gap` pixels.
         pub(crate) fn spacer_height(&self, skipped: usize) -> Option<f32> => (skipped > 0).then(|| (skipped as f32 * self.stride() - self.gap).max(0.0));
     }
 

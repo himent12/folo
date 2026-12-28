@@ -309,11 +309,11 @@ impl Window {
         /// Keeps drawing: the window is dirty again right after this frame (animations).
         pub fn request_animation_frame(&mut self) => { self.animation_frame_requested = true; if !self.drawing { self.refresh(); } };
         /// Runs `callback` at the start of the next frame (and requests one).
-        pub fn on_next_frame[F: FnOnce(&mut Window, &mut App) + 'static](&mut self, callback: F) => { self.next_frame_callbacks.borrow_mut().push(Box::new(callback)); self.platform_window.request_frame(); };
+        pub fn on_next_frame(&mut self, callback: impl FnOnce(&mut Window, &mut App) + 'static) => { self.next_frame_callbacks.borrow_mut().push(Box::new(callback)); self.platform_window.request_frame(); };
         /// Registers the handler asked when the user closes the window; `false` keeps it open.
-        pub fn on_window_should_close[F: FnMut(&mut Window, &mut App) -> bool + 'static](&mut self, _cx: &App, f: F) => { self.should_close_handler = Some(Box::new(f)); };
+        pub fn on_window_should_close(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) -> bool + 'static) => { self.should_close_handler = Some(Box::new(f)); };
         /// Registers the handler called after the system's appearance changes. The window redraws either way.
-        pub fn on_appearance_changed[F: FnMut(&mut Window, &mut App) + 'static](&mut self, _cx: &App, f: F) => { self.appearance_handler = Some(Box::new(f)); };
+        pub fn on_appearance_changed(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) + 'static) => { self.appearance_handler = Some(Box::new(f)); };
         /// The display the window is on.
         pub fn display(&self, _cx: &App) -> Option<Rc<dyn PlatformDisplay>> => self.platform_window.display();
         /// Closes the window after the current update.

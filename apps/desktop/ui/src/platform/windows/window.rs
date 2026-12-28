@@ -478,11 +478,17 @@ impl PlatformWindow for WindowsWindow {
         fn capslock(&self) -> Capslock => super::keyboard::current_capslock();
         fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) => { let prev = self.0.state.borrow_mut().input_handler.replace(h); drop(prev); };
         fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> => self.0.state.borrow_mut().input_handler.take();
-        // SAFETY: plain query.
-        fn is_active(&self) -> bool => self.0.hwnd == unsafe { GetActiveWindow() };
+        fn is_active(&self) -> bool => self.0.hwnd == unsafe {
+            // SAFETY: plain query.
+            GetActiveWindow()
+        };
         fn is_hovered(&self) -> bool => self.0.state.borrow().hovered;
-        // SAFETY: HSTRING outlives SetWindowTextW.
-        fn set_title(&mut self, title: &str) => { let _ = unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) }; };
+        fn set_title(&mut self, title: &str) => {
+            let _ = unsafe {
+                // SAFETY: HSTRING outlives SetWindowTextW.
+                SetWindowTextW(self.0.hwnd, &HSTRING::from(title))
+            };
+        };
         fn is_fullscreen(&self) -> bool => self.0.state.borrow().is_fullscreen();
         fn request_frame(&self) => self.0.shared.pacer.request(&self.0.frame);
         fn update_ime_position(&self, bounds: Bounds<Pixels>) => { self.0.state.borrow_mut().ime_position = Some(bounds); super::keyboard::position_ime(&self.0); };

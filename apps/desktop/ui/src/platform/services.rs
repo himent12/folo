@@ -300,7 +300,7 @@ impl MainTaskQueue {
     }
 
     crate::impl_fns! {
-        pub(crate) fn clear(&self) => drop(std::mem::take(&mut self.0.lock().tasks));
+        pub(crate) fn clear(&self) => { let tasks = std::mem::take(&mut self.0.lock().tasks); drop(tasks); };
         #[cfg(all(test, windows))]
         pub(crate) fn is_empty(&self) -> bool => self.0.lock().tasks.is_empty();
         pub(crate) fn shut_down(&self) => { let tasks = { let mut s = self.0.lock(); s.shut_down = true; std::mem::take(&mut s.tasks) }; drop(tasks); };
