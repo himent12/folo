@@ -465,18 +465,32 @@ impl PredictSession {
     }
 }
 
-pub(super) fn format_boxes_json(
+fn box_summary(
     p: &folo_vision::Prediction,
     tracks: Option<&[TrackedDetection]>,
     classes: &[String],
-) -> (Value, usize, Vec<String>) {
+) -> Vec<String> {
     if let Some(active) = tracks {
-        let summary = active
+        active
             .iter()
             .take(6)
             .map(|tr| format!("#{} {} {:.2}", tr.track_id, class_name(classes, tr.class_id), tr.score))
-            .collect::<Vec<_>>();
-        let arr: Vec<_> = active
+            .collect()
+    } else {
+        p.detections
+            .iter()
+            .take(6)
+            .map(|d| match classes.get(d.class as usize) {
+                Some(name) => format!("{name} {:.2}", d.score),
+                None => format!("class{} {:.2}", d.class, d.score),
+            })
+            .collect()
+    }
+}
+
+fn boxes_json(p: &folo_vision::Prediction, tracks: Option<&[TrackedDetection]>, classes: &[String]) -> Value {
+    if let Some(active) = tracks {
+        let arr = active
             .iter()
             .map(|tr| {
                 json!({
@@ -486,11 +500,9 @@ pub(super) fn format_boxes_json(
                 })
             })
             .collect();
-        (json!(arr), active.len(), summary)
+        Value::Array(arr)
     } else {
-        let scored = p.scored_boxes(classes);
-        let summary = scored.iter().take(6).map(|b| format!("{} {:.2}", b.name, b.score)).collect();
-        (json!(scored), p.detections.len(), summary)
+        json!(p.scored_boxes(classes))
     }
 }
 
@@ -805,6 +817,33 @@ mod tests {
         assert_eq!(image_line("a.jpg", 1, &two[..1], 9.0), "a.jpg: 1 box (cat 0.91) 9.0 ms");
         assert_eq!(image_line("a.jpg", 0, &[], 14.7), "a.jpg: 0 boxes 14.7 ms");
         assert_eq!(image_line("a.jpg", 9, &two, 1.0), "a.jpg: 9 boxes (cat 0.91, dog 0.40, +7 more) 1.0 ms");
+    }
+
+    #[test]
+    fn summaries_stop_at_six_while_records_keep_every_detection_or_active_track() {
+        let classes = ["cat".to_string()];
+        let bbox = folo_vision::Xyxy { x1: 1., y1: 2., x2: 4., y2: 8. };
+        let p = folo_vision::Prediction {
+            width: 32,
+            height: 32,
+            detections: (0..8).map(|class| Detection { bbox, class, score: 0.75 }).collect(),
+            timing: folo_vision::Timing::new(1., 2., 3.),
+        };
+        let summary = box_summary(&p, None, &classes);
+        assert_eq!(summary.len(), 6);
+        assert_eq!(summary[0], "cat 0.75");
+        assert_eq!(summary[5], "class5 0.75");
+        assert_eq!(boxes_json(&p, None, &classes), json!(p.scored_boxes(&classes)));
+
+        let tracks = [TrackedDetection { track_id: 9, age: 4, hits: 3, class_id: 2, score: 0.5, bbox }];
+        assert_eq!(box_summary(&p, Some(&tracks), &classes), ["#9 2 0.50"]);
+        assert_eq!(
+            boxes_json(&p, Some(&tracks), &classes),
+            json!([{"x1":1.0,"y1":2.0,"x2":4.0,"y2":8.0,"score":0.5,"class":2,"name":"2",
+                    "track_id":9,"age":4,"hits":3}])
+        );
+        assert!(box_summary(&p, Some(&[]), &classes).is_empty());
+        assert_eq!(boxes_json(&p, Some(&[]), &classes), json!([]));
     }
 
     #[test]

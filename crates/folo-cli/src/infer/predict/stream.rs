@@ -18,7 +18,7 @@ use super::super::profile::print_effective_human;
 use super::mjpeg::is_truncated_jpeg;
 use super::video::CancelSlot;
 use super::video_writer::VideoWriter;
-use super::{PredictSession, format_boxes_json, image_line, save_frame};
+use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
 
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
@@ -280,12 +280,8 @@ pub(super) fn run_stream_with_stop(
     stop: Arc<AtomicBool>,
 ) -> Result<(), CliError> {
     let eng = |e| crate::engine::engine_error("predict", e);
-    let emit = |value: &serde_json::Value| -> Result<(), CliError> {
-        if out.json {
-            out.try_record(value).map_err(|e| rt_err("io_error", format!("writing stream output: {e}")))
-        } else {
-            Ok(())
-        }
+    let emit = |value: serde_json::Value| -> Result<(), CliError> {
+        out.try_record_value(value).map_err(|e| rt_err("io_error", format!("writing stream output: {e}")))
     };
     let source_labels: Vec<String> = sources.iter().map(|(label, _)| label.clone()).collect();
     let multi_source = source_labels.len() > 1;
@@ -421,7 +417,8 @@ pub(super) fn run_stream_with_stop(
                     track_counter.record(trk.frame_id(), trk.config().track_buffer, active);
                 });
                 let ti = p.timing;
-                boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
+                let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
+                boxes += count;
 
                 let frame_num = frames_processed;
                 frames_processed += 1;
@@ -438,24 +435,26 @@ pub(super) fn run_stream_with_stop(
                     recycled.push(img.data);
                 }
 
-                let (boxes_json, count, summary) =
-                    format_boxes_json(&p, tracks.as_deref(), session.predictor.classes());
-                let mut rec = json!({
-                    "event": "prediction", "frame": frame_num, "source_frame": meta.source_frame,
-                    "timestamp_ms": json::round_ms(meta.timestamp_ms), "source": meta.source,
-                    "width": p.width, "height": p.height, "image": { "width": p.width, "height": p.height },
-                    "boxes": boxes_json, "timing": ti.to_api(), "device": session.device,
-                    "dtype": session.precision, "saved": saved.map(record_path),
-                });
-                view.record(&mut rec);
-                if tracks.is_some() {
-                    rec["frame_index"] = json!(frame_num);
-                    if args.reset_tags || multi_source {
-                        rec["clip_index"] = json!(clip_index);
+                let classes = session.predictor.classes();
+                if out.json {
+                    let mut rec = json!({
+                        "event": "prediction", "frame": frame_num, "source_frame": meta.source_frame,
+                        "timestamp_ms": json::round_ms(meta.timestamp_ms), "source": meta.source,
+                        "width": p.width, "height": p.height, "image": { "width": p.width, "height": p.height },
+                        "boxes": null, "timing": ti.to_api(), "device": session.device,
+                        "dtype": session.precision, "saved": saved.map(record_path),
+                    });
+                    rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
+                    view.record(&mut rec);
+                    if tracks.is_some() {
+                        rec["frame_index"] = json!(frame_num);
+                        if args.reset_tags || multi_source {
+                            rec["clip_index"] = json!(clip_index);
+                        }
                     }
-                }
-                emit(&rec)?;
-                if !out.json {
+                    emit(rec)?;
+                } else {
+                    let summary = box_summary(&p, tracks.as_deref(), classes);
                     let label = format!("{}#{}", meta.source, meta.source_frame);
                     out.human(image_line(&label, count, &summary, ti.total_ms));
                 }
@@ -463,7 +462,7 @@ pub(super) fn run_stream_with_stop(
 
             if let Some((err_src, err_frame, msg)) = pending_decode_err.take() {
                 failed += 1;
-                emit(&json!({
+                emit(json!({
                     "event": "error", "source": err_src, "source_frame": err_frame,
                     "error": { "code": "image_decode_failed", "message": msg },
                 }))?;
@@ -526,7 +525,7 @@ pub(super) fn run_stream_with_stop(
         (!out.json).then_some(out),
         track_counter.total(),
     );
-    emit(&done_rec)?;
+    emit(done_rec)?;
     if !out.json {
         print_effective_human(out, &session.effective);
         let (track_note, tail) =

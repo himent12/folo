@@ -14,7 +14,7 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::video_writer::VideoWriter;
-use super::{PredictSession, format_boxes_json, image_line, save_frame};
+use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
 pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
@@ -180,23 +180,28 @@ pub(super) fn run_images(
                 unique_tracks.extend(active.iter().map(|tr| tr.track_id));
             });
             let ti = p.timing;
-            boxes += tracks.as_ref().map_or(p.detections.len(), Vec::len);
+            let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
+            boxes += count;
             let destination = dests.as_ref().map(|d| (d[i].0.as_path(), d[i].1));
             let saved =
                 save_frame(&mut img, tracks.as_deref(), &p.detections, destination, video_writer.as_mut())?;
-            let (boxes_json, count, summary) =
-                format_boxes_json(&p, tracks.as_deref(), session.predictor.classes());
-            let mut rec = json!({
-                "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
-                "boxes": boxes_json, "timing": ti.to_api(), "device": session.device, "dtype": session.precision,
-                "saved": saved.map(record_path),
-            });
-            view.record(&mut rec);
-            if tracks.is_some() {
-                rec["frame_index"] = json!(frame_index);
-                frame_index += 1;
+            let classes = session.predictor.classes();
+            if out.json {
+                let mut rec = json!({
+                    "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
+                    "boxes": null, "timing": ti.to_api(), "device": session.device, "dtype": session.precision,
+                    "saved": saved.map(record_path),
+                });
+                // Move the array into its original field position. json! would serialize it again.
+                rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
+                view.record(&mut rec);
+                if tracks.is_some() {
+                    rec["frame_index"] = json!(frame_index);
+                    frame_index += 1;
+                }
+                let _ = out.try_record_value(rec);
             }
-            out.record(&rec);
+            let summary = box_summary(&p, tracks.as_deref(), classes);
             out.human(image_line(&json::path(path), count, &summary, ti.total_ms));
         }
     }
