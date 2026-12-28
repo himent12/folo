@@ -753,7 +753,8 @@ of the multi-workgroup spatial-split baseline while still collapsing 6 dispatche
   with the stride; when the kernel is smaller than the stride, the input gradient is cleared first and the other
   phases' pixels stay zero. Both the regular and the tensor-core generator have it.
 - **Pointwise 1×1 weight gradient** (`CONV_MODE = 0`, `TRANS_B = true`, both generators): for 1×1 stride-1
-  unpadded non-depthwise convs with `H·W ≥ BK`, each image's spatial plane is contiguous, so `dW = ∑_n dY_n · X_nᵀ`
+  unpadded non-depthwise convs with `H·W ≥ BK`, `N·groups ≤ 65535` and `N·weight_elements ≤ 16,777,216`,
+  each image's spatial plane is contiguous, so `dW = ∑_n dY_n · X_nᵀ`
   runs as a division-free batched per-image split-K `A·Bᵀ` GEMM over `K = H·W` with `vec4` loads on both `dY` and
   `X` when `H·W % 4 == 0` (using narrow `PW32`/`PW32X64`/`PW64X32` tiles on the regular generator and
   `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C64X128` on tensor cores). When `splits > 1`,
@@ -762,6 +763,12 @@ of the multi-workgroup spatial-split baseline while still collapsing 6 dispatche
   and an 8-column coalesced 256-thread reducer for smaller weights (1-barrier 32-wide `subgroupShuffleDown` in
   1 KiB shared memory when subgroups are available, or a portable 5-barrier `@workgroup_size(8, 32)` tree otherwise;
   falling back to `reduce_cols` when `wn % 4 != 0`).
+- **Wide pointwise weight gradients** keep the batch folded into K when per-image slabs exceed the cap.
+  For ungrouped FOLO2-X projections at batch 32 (20×20 with 960, 1600 or 1920 inputs and 960 outputs,
+  or 40×40 with 1280 inputs and 640 outputs), the cooperative `C64X128` kernel uses `CONV_MODE = 3` with
+  `VEC_B`. Each lane reads four contiguous pixels per input channel and stages them in the same shared tile
+  as the scalar window loader. The image index is computed per vector because a 32-pixel tile can span two
+  400-pixel planes. The split boundaries, f32 partials and reduction order stay the same.
 - `CONV_MODE = 3` is the windowed weight gradient: when the target split count already reaches `N` (`PER_IMG =
   true`, both generators), `b1` indexes the image and `K = OH·OW`, eliminating `/ OHOW` and `% OHOW` from both `A`
   and `B` loads while hoisting column `(ci, kh, kw)` decoding (`wgrad_b_setup`) before the K loop when a thread
@@ -1412,9 +1419,9 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   weight-transpose dispatch (on tensor cores when enabled and accepted, falling back to the regular `TRANS_A` GEMM if
   cooperative encoding declines); other input gradients use
   `CONV_MODE = 2` (tap-masked for stride-1 and stride-phase windows up to 32 taps). For weight gradients, 1×1
-  stride-1 unpadded convs run as the division-free `vec4` per-image split-K `A·Bᵀ` GEMM (`CONV_MODE = 0`, `TRANS_B`
+  stride-1 unpadded convs that fit the per-image plan run as the division-free `vec4` per-image split-K `A·Bᵀ` GEMM (`CONV_MODE = 0`, `TRANS_B`
   with `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C64X128` tiles, falling back to `C128X128` only when
-  64-row tiles exceed the 65,535 grid limit), and windowed convs run `CONV_MODE = 3` (with `PER_IMG` per-image
+  64-row tiles exceed the 65,535 grid limit), and other convs run `CONV_MODE = 3` (with `PER_IMG` per-image
   split-K + hoisted column decoding up to 8 columns when `want ≥ N`, `C16X32` for `M ≤ 16, N ≤ 32` stems, `C16X64` /
   `C32X32` / `C32X64` for other narrow weights, and `B_COL` column-major tiles), reducing f32 partial slabs through
   `conv2d_wgrad_reduce`. The loop bounds derive from `workgroup_id` and uniforms, so they stay uniform. The weight
