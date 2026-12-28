@@ -12,6 +12,7 @@ import { scoresTitle } from '$lib/evaluated';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import ErrorState from '$lib/ui/ErrorState';
+import { observeResize } from '$lib/ui/internal';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select.tsx';
@@ -113,9 +114,7 @@ export default function Samples(props: SamplesProps) {
     if (!el) return;
     const measure = () => cols.set(Math.max(1, getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean).length));
     measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
+    return observeResize(el, measure);
   });
 
   const phone = usePhone(), wide = new MediaQuery(media.desktop, false);

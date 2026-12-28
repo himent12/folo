@@ -10,7 +10,7 @@ import { pricePerHour, sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
-import Dialog from '$lib/ui/Dialog';
+import Dialog, { DialogFooter } from '$lib/ui/Dialog';
 import Field from '$lib/ui/Field';
 import { DialogStatus } from '$lib/ui/feedback';
 import Input from '$lib/ui/Input';
@@ -163,9 +163,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   }
 
   return (
-    <Dialog size="lg" open={props.open} onclose={() => props.onOpenChange(false)} title="New world run" status={status} footer={() => (
-      <><Button variant="ghost" onclick={() => props.onOpenChange(false)}>Cancel</Button><Button variant="primary" type="submit" form="world-run-form" loading={createBusy.get()}>Start training</Button></>
-    )}>
+    <Dialog size="lg" open={props.open} onclose={() => props.onOpenChange(false)} title="New world run" status={status} footer={() => <DialogFooter onCancel={() => props.onOpenChange(false)} form="world-run-form" busy={createBusy.get()} submitLabel="Start training" />}>
       <form id="world-run-form" class="dialog-form" onsubmit={(e) => void submitCreate(e)}>
         <div class="two-col source">
           <Field label="World dataset" for="wrun-ds"><Select id="wrun-ds" label="World dataset" value={formDatasetId.get()} options={datasetOptions.get()} onchange={(v) => formDatasetId.set(v)} /></Field>

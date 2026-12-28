@@ -83,25 +83,12 @@ export class BrowserWorldEngine {
   get memoryChannels(): number { return this.#info.get()?.memoryChannels ?? 0; }
 
   #isHandleLive = (h: FoloWorldHandle) => this.#handle === h && !this.#pendingFree.has(h);
-  #requireHandle(): FoloWorldHandle { if (!this.#handle) throw new Error('No browser world model loaded.'); return this.#handle; }
-  #requireIdleHandle(): FoloWorldHandle {
-    const h = this.#requireHandle();
-    if (this.#activeOps.has(h)) throw new Error('Browser world model operation already in progress.');
-    return h;
-  }
-  #beginOp(h: FoloWorldHandle): void {
-    if (this.#activeOps.has(h) || this.#pendingFree.has(h)) throw new Error('Browser world model operation already in progress.');
-    this.#activeOps.add(h);
-  }
-  #endOp(h: FoloWorldHandle): void {
-    this.#activeOps.delete(h);
-    if (this.#pendingFree.delete(h)) tryFree(() => h.free());
-  }
-  #releaseHandle(h: FoloWorldHandle): void {
-    if (this.#activeOps.has(h)) this.#pendingFree.add(h);
-    else tryFree(() => h.free());
-  }
-  #assertLive(h: FoloWorldHandle): void { if (!this.#isHandleLive(h)) throw abort('Disposed'); }
+  #requireHandle = (): FoloWorldHandle => { if (!this.#handle) throw new Error('No browser world model loaded.'); return this.#handle; };
+  #requireIdleHandle = (): FoloWorldHandle => { const h = this.#requireHandle(); if (this.#activeOps.has(h)) throw new Error('Browser world model operation already in progress.'); return h; };
+  #beginOp = (h: FoloWorldHandle) => { if (this.#activeOps.has(h) || this.#pendingFree.has(h)) throw new Error('Browser world model operation already in progress.'); this.#activeOps.add(h); };
+  #endOp = (h: FoloWorldHandle) => { this.#activeOps.delete(h); if (this.#pendingFree.delete(h)) tryFree(() => h.free()); };
+  #releaseHandle = (h: FoloWorldHandle) => { if (this.#activeOps.has(h)) this.#pendingFree.add(h); else tryFree(() => h.free()); };
+  #assertLive = (h: FoloWorldHandle) => { if (!this.#isHandleLive(h)) throw abort('Disposed'); };
 
   async load(req: LoadWorldRequest): Promise<FoloWorldHandle> {
     const seq = ++this.#loadSeq;
@@ -139,11 +126,8 @@ export class BrowserWorldEngine {
         : await mod.FoloWorld.load(modelBytes, loadOpts);
       if (seq !== this.#loadSeq) { world.free(); throw abort('Superseded'); }
       this.#freeCurrent();
-      this.#handle = world;
-      this.#key = vaeCacheable ? key : null;
-      this.#vaeBytesRef = vaeCacheable ? vaeRef : null;
-      this.#info.set(world.info());
-      this.#phase.set('ready');
+      this.#handle = world; this.#key = vaeCacheable ? key : null; this.#vaeBytesRef = vaeCacheable ? vaeRef : null;
+      this.#info.set(world.info()); this.#phase.set('ready');
       return world;
     } catch (err) {
       if (seq === this.#loadSeq) { this.#freeCurrent(); this.#info.set(null); this.#phase.set('idle'); }
@@ -151,28 +135,13 @@ export class BrowserWorldEngine {
     } finally { if (this.#loadCtrl === ctrl) this.#loadCtrl = null; }
   }
 
-  resetEnv(envId: string, seed = 0): Uint8Array {
-    const h = this.#requireIdleHandle(), rgba = h.resetEnv(envId, seed);
-    this.#info.set(h.info());
-    return rgba;
-  }
-  resetRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, seed = 0): void {
-    const h = this.#requireIdleHandle();
-    h.resetRgba(rgba, width, height, seed);
-    this.#info.set(h.info());
-  }
+  resetEnv(envId: string, seed = 0): Uint8Array { const h = this.#requireIdleHandle(), rgba = h.resetEnv(envId, seed); this.#info.set(h.info()); return rgba; }
+  resetRgba(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number, seed = 0): void { const h = this.#requireIdleHandle(); h.resetRgba(rgba, width, height, seed); this.#info.set(h.info()); }
   async step(action: WorldAction, options?: WorldStepOptions): Promise<WorldStepJsResult> {
-    const h = this.#requireHandle();
-    this.#beginOp(h);
-    try { const res = await h.step(action, options); this.#assertLive(h); return res; }
-    finally { this.#endOp(h); }
+    const h = this.#requireHandle(); this.#beginOp(h);
+    try { const res = await h.step(action, options); this.#assertLive(h); return res; } finally { this.#endOp(h); }
   }
-  setSampleConfig(options: WorldStepOptions): void {
-    const h = this.#handle;
-    if (!h || this.#activeOps.has(h)) return;
-    h.setSampleConfig(options);
-    this.#info.set(h.info());
-  }
+  setSampleConfig(options: WorldStepOptions): void { const h = this.#handle; if (h && !this.#activeOps.has(h)) { h.setSampleConfig(options); this.#info.set(h.info()); } }
   fork(): number { return this.#requireIdleHandle().fork(); }
   restore(snap: number): void { this.#requireIdleHandle().restore(snap); }
   dropSnapshot(snap: number): void { this.#handle?.dropSnapshot(snap); }

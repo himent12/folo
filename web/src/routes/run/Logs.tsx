@@ -11,6 +11,7 @@ import { clock } from '$lib/format';
 import Button from '$lib/ui/Button';
 import { feedback } from '$lib/ui/feedback';
 import Input from '$lib/ui/Input';
+import { copyWithFeedback, observeResize } from '$lib/ui/internal';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import { tooltip } from '$lib/ui/tooltip';
@@ -141,11 +142,9 @@ export default function Logs(props: LogsProps) {
     });
   });
 
-  async function copyVisible() {
+  function copyVisible() {
     const lines = shown.peek();
-    if (!lines.length) return;
-    try { await navigator.clipboard.writeText(lines.map((l) => `${clock(l.t)} ${l.level} ${l.message}`).join('\n')); notify.success('Logs copied', lineCount(lines.length)); }
-    catch (e) { notify.error(e, 'Could not copy the log lines'); }
+    if (lines.length) void copyWithFeedback(notify, lines.map((l) => `${clock(l.t)} ${l.level} ${l.message}`).join('\n'), 'Logs copied', 'Could not copy the log lines', lineCount(lines.length));
   }
 
   let pad = 0, pinEl: HTMLDivElement | undefined;
@@ -181,9 +180,8 @@ export default function Logs(props: LogsProps) {
     const el = box.get(), content = inner.get();
     if (!el || !content) return;
     let frame = 0;
-    const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => follow.peek() && pin()); });
-    ro.observe(el); ro.observe(content);
-    return () => (cancelAnimationFrame(frame), ro.disconnect());
+    const off = observeResize([el, content], () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => follow.peek() && pin()); });
+    return () => (cancelAnimationFrame(frame), off());
   });
 
   const onscroll = () => { const el = box.peek(); if (el) follow.set(el.scrollHeight - el.scrollTop - el.clientHeight < 24); };

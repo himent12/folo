@@ -213,37 +213,22 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
 
   async function exportReviewedDataset(): Promise<void> {
     if (exporting.peek() || !deps.videoSplitsConfirmed.get()) return;
-    if (blockedByRandomHoldout.peek()) {
-      exportError.set(new Error('Confirm retiring the untouched test holdout or switch back to Temporal blocks before exporting.'));
-      return;
-    }
+    if (blockedByRandomHoldout.peek()) return void exportError.set(new Error('Confirm retiring the untouched test holdout or switch back to Temporal blocks before exporting.'));
     const jobId = activeJobId.peek().trim();
     if (!jobId) return;
-    const tok = deps.captureToken(), request = datasetExports.start(tok);
-    const currentJob = () => request.current() && activeJobId.peek().trim() === jobId;
+    const tok = deps.captureToken(), request = datasetExports.start(tok), currentJob = () => request.current() && activeJobId.peek().trim() === jobId;
     try {
       const strategy = exportSplitStrategy.peek();
       if (strategy === 'random' && !allowRandomDiscardHoldout.peek()) {
         let liveReserved = 0;
-        const ok = await forEachLabelImagePage(tok.api, jobId, (images) => {
-          for (const im of images) if (im.provenance?.split_hint === 'test') liveReserved++;
-        }, { signal: request.signal, shouldContinue: currentJob });
+        const ok = await forEachLabelImagePage(tok.api, jobId, (images) => { for (const im of images) if (im.provenance?.split_hint === 'test') liveReserved++; }, { signal: request.signal, shouldContinue: currentJob });
         if (!ok) return;
         reservedTestTotal.set(liveReserved);
-        if (liveReserved > 0) {
-          exportError.set(new Error(`Cannot export with Random split: this job has ${liveReserved} reserved untouched test ${liveReserved === 1 ? 'frame' : 'frames'}. Confirm retiring the untouched test holdout or switch back to Temporal blocks.`));
-          return;
-        }
+        if (liveReserved > 0) return void exportError.set(new Error(`Cannot export with Random split: this job has ${liveReserved} reserved untouched test ${liveReserved === 1 ? 'frame' : 'frames'}. Confirm retiring the untouched test holdout or switch back to Temporal blocks.`));
       }
-      const req = buildVideoDatasetRequest({
-        name: exportDatasetName.peek().trim() || undefined,
-        ...untrack(() => splitOptions(strategy)),
-        refuseDiscardingTestHoldout: strategy === 'random' && !allowRandomDiscardHoldout.peek(),
-      });
-      const out = await exportReviewedVideoDataset(tok.api, jobId, req, request.signal);
+      const out = await exportReviewedVideoDataset(tok.api, jobId, buildVideoDatasetRequest({ name: exportDatasetName.peek().trim() || undefined, ...untrack(() => splitOptions(strategy)), refuseDiscardingTestHoldout: strategy === 'random' && !allowRandomDiscardHoldout.peek() }), request.signal);
       if (!currentJob()) return;
-      exportSeq++; exportedDataset.set(out.dataset); exportedForJobId.set(jobId); splitPreview.set(out.preview);
-      fineTuneRunName.set(`${out.dataset.name}-ft`);
+      exportSeq++; exportedDataset.set(out.dataset); exportedForJobId.set(jobId); splitPreview.set(out.preview); fineTuneRunName.set(`${out.dataset.name}-ft`);
       if (canAutoPrefillEval()) evalDatasetId.set(out.dataset.id);
       datasetsChanged(); void deps.datasets.refresh();
       toast.success('Reviewed dataset exported', `${out.dataset.name} (${out.preview.train_images} train · ${out.preview.val_images} val · ${out.preview.test_images} test)`);
@@ -260,43 +245,24 @@ export function createReviewAndEvalState(deps: ReviewGateDeps) {
     if (!ds || !base || !jobId) return;
     const name = fineTuneRunName.peek().trim() || `${ds.name}-ft`;
     fineTuneRunName.set(name); startRunError.set(null);
-    const cfg = buildFineTuneTrainConfig({
-      name, datasetId: ds.id, baseModel: base,
-      epochs: clampInt(fineTuneEpochs.peek(), 1, 500, 20), batch: clampInt(fineTuneBatch.peek(), 1, 256, 16),
-      imgsz: clampInt(fineTuneImgsz.peek(), 32, 2048, base.imgsz), lr0: clampFloat(fineTuneLr0.peek(), 1e-6, 1, 0.001),
-      device: fineTuneDevice.peek(),
-    });
+    const cfg = buildFineTuneTrainConfig({ name, datasetId: ds.id, baseModel: base, epochs: clampInt(fineTuneEpochs.peek(), 1, 500, 20), batch: clampInt(fineTuneBatch.peek(), 1, 256, 16), imgsz: clampInt(fineTuneImgsz.peek(), 32, 2048, base.imgsz), lr0: clampFloat(fineTuneLr0.peek(), 1e-6, 1, 0.001), device: fineTuneDevice.peek() });
     pendingTrainConfig.set(cfg);
-    pendingLaunchContext.set({
-      jobId, datasetId: ds.id, datasetName: ds.name, datasetSplits: { ...ds.splits },
-      baseModelId: base.id, baseModelName: base.name, baseModelArch: base.arch, imgsz: cfg.imgsz,
-    });
+    pendingLaunchContext.set({ jobId, datasetId: ds.id, datasetName: ds.name, datasetSplits: { ...ds.splits }, baseModelId: base.id, baseModelName: base.name, baseModelArch: base.arch, imgsz: cfg.imgsz });
     confirmFineTuneOpen.set(true);
   }
 
   function watchTrainingRun(runId: string, launchCtx: LaunchedRunContext, tok: WorkflowToken): void {
     const request = runWatches.start(tok);
-    void waitForTrainingRun(tok.api, runId, {
-      signal: request.signal, pollIntervalMs: 400, onUpdate: (r) => { if (request.current()) activeRun.set(r); },
-    }).then((finalRun) => {
+    void waitForTrainingRun(tok.api, runId, { signal: request.signal, pollIntervalMs: 400, onUpdate: (r) => { if (request.current()) activeRun.set(r); } }).then((finalRun) => {
       if (!request.current()) return;
       request.finish(); runWatchError.set(null); activeRun.set(finalRun); runsChanged();
       if (finalRun.status === 'completed') {
         modelsChanged(); void deps.models.refresh();
-        if (canAutoPrefillEval()) {
-          if (finalRun.model_id) evalAfterModelId.set(finalRun.model_id);
-          evalBeforeModelId.set(launchCtx.baseModelId); evalDatasetId.set(launchCtx.datasetId); evalImgsz.set(launchCtx.imgsz);
-        }
+        if (canAutoPrefillEval()) { if (finalRun.model_id) evalAfterModelId.set(finalRun.model_id); evalBeforeModelId.set(launchCtx.baseModelId); evalDatasetId.set(launchCtx.datasetId); evalImgsz.set(launchCtx.imgsz); }
       }
     }, (err) => { if (request.current() && !isAbort(err)) { request.finish(); runWatchError.set(err); } });
   }
-
-  function retryRunWatch(): void {
-    const cur = activeRun.peek(), ctx = launchedRunContext.peek();
-    if (!cur || !ctx) return;
-    if (TERMINAL_STATUS.has(cur.status)) return void runWatchError.set(null);
-    watchTrainingRun(cur.id, ctx, deps.captureToken());
-  }
+  function retryRunWatch(): void { const cur = activeRun.peek(), ctx = launchedRunContext.peek(); if (cur && ctx) { if (TERMINAL_STATUS.has(cur.status)) runWatchError.set(null); else watchTrainingRun(cur.id, ctx, deps.captureToken()); } }
 
   async function confirmAndStartFineTune(): Promise<void> {
     const cfg = pendingTrainConfig.peek(), launchCtx = pendingLaunchContext.peek();

@@ -19,47 +19,28 @@ async function openRl(api: MockApi | 'normal', ready: string) {
   await until(() => qa('[data-base-model]', target).length >= 3, ready);
   return target;
 }
-
 function stubRunEvents(api: MockApi) {
-  const closeSpy = vi.fn();
-  let handlers: RlEventHandlers | null = null;
+  const closeSpy = vi.fn(); let handlers: RlEventHandlers | null = null;
   const eventsSpy = vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => ((handlers = h), closeSpy));
   return { eventsSpy, closeSpy, events: () => handlers!, subscribed: () => handlers !== null };
 }
-
 async function monitor(api: MockApi, run: RlRun, ready: string) {
-  const onRefresh = vi.fn();
-  const runSig = signal(run);
-  const stream = stubRunEvents(api);
+  const onRefresh = vi.fn(), runSig = signal(run), stream = stubRunEvents(api);
   const { target } = openRoute('/rl', () => <LiveRunMonitor run={runSig.get()} onRefresh={onRefresh} />, { api, features: [RL_FEATURE] });
   await until(stream.subscribed, ready);
-  const setRun = (next: RlRun) => { runSig.set(next); flush(); };
-  return { target, ...stream, onRefresh, setRun };
+  return { target, ...stream, onRefresh, setRun: (next: RlRun) => (runSig.set(next), flush()) };
 }
-
-const statusText = (root: ParentNode) => textOf(q('.badge', root));
-const hasStopButton = (root: ParentNode) => qa('button', root).some((b) => textOf(b) === 'Stop');
-
-// Polls must deliver fresh snapshots, even when a terminal result is repeated.
+const statusText = (root: ParentNode) => textOf(q('.badge', root)), hasStopButton = (root: ParentNode) => qa('button', root).some((b) => textOf(b) === 'Stop');
 const stoppedRun = (run: RlRun): RlRun => ({ ...run, status: 'stopped', phase: 'stopped', phase_detail: null });
-const completedRun = (run: RlRun, iteration: number, score: number, policy_id: string): RlRun => ({
-  ...run, status: 'done', phase: 'done', phase_detail: null, iteration, mean_return: score, best_return: score, policy_id,
-});
-const arenaResult = (run: RlRun, score: number, policy: string): RlRun => ({
-  ...completedRun(run, 3, score, policy),
-  env_scores: [{ env_id: 'builtin_arena_chase', env_name: 'Arena Chase', mean_return: score, episodes: 4 }],
-});
-
-const stubEmptyMetrics = (api: MockApi, run: RlRun) =>
-  vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: run.id, iterations: [], env_scores: [] });
-
-const runFixture = (seed: RlRun, over: Partial<RlRun>): RlRun => ({
-  ...seed, iteration: 0, total_iterations: 3, mean_return: null, best_return: null,
-  env_scores: [], policy_id: null, error: null, finished: null, ...over,
-});
-const mkIter = (i: number, ret: number): RlRunIteration => ({
-  iteration: i, total_iterations: 3, actor_loss: 0.25 / i, critic_loss: 0.35 / i, entropy: 0.9, mean_return: ret, elapsed_s: i * 1.1,
-});
+const completedRun = (run: RlRun, iteration: number, score: number, policy_id: string): RlRun =>
+  ({ ...run, status: 'done', phase: 'done', phase_detail: null, iteration, mean_return: score, best_return: score, policy_id });
+const arenaResult = (run: RlRun, score: number, policy: string): RlRun =>
+  ({ ...completedRun(run, 3, score, policy), env_scores: [{ env_id: 'builtin_arena_chase', env_name: 'Arena Chase', mean_return: score, episodes: 4 }] });
+const stubEmptyMetrics = (api: MockApi, run: RlRun) => vi.spyOn(api, 'rlRunMetrics').mockResolvedValue({ run_id: run.id, iterations: [], env_scores: [] });
+const runFixture = (seed: RlRun, over: Partial<RlRun>): RlRun =>
+  ({ ...seed, iteration: 0, total_iterations: 3, mean_return: null, best_return: null, env_scores: [], policy_id: null, error: null, finished: null, ...over });
+const mkIter = (i: number, ret: number): RlRunIteration =>
+  ({ iteration: i, total_iterations: 3, actor_loss: 0.25 / i, critic_loss: 0.35 / i, entropy: 0.9, mean_return: ret, elapsed_s: i * 1.1 });
 
 describe('FOLO Studio RL (#/rl)', () => {
   const envCheck = (root: ParentNode, id: string) => q<HTMLButtonElement>(`[data-rl-env-id="${id}"] [role="checkbox"]`, root);
@@ -272,26 +253,17 @@ describe('FOLO Studio RL (#/rl)', () => {
     rows()[1]!.focus(); fireKey(rows()[1]!, 'Enter');
     await until(() => monitorId() === 'rlrun_seed_1', 'Enter selects second run');
     expect(rows()[1]!.getAttribute('aria-selected')).toBe('true');
-
     rows()[0]!.focus();
     expect([fireKey(rows()[0]!, 'Enter', { ctrlKey: true }).defaultPrevented, monitorId()]).toEqual([false, 'rlrun_seed_1']);
-
-    rows()[0]!.focus();
     expect(fireKey(rows()[0]!, ' ').defaultPrevented).toBe(true);
     await until(() => monitorId() === created.id, 'Space selects first run');
     expect(rows()[0]!.getAttribute('aria-selected')).toBe('true');
-
     rows()[1]!.focus(); fireKey(rows()[1]!, 'Enter');
     await until(() => monitorId() === 'rlrun_seed_1', 'switched back to seed run');
     const stopBtn = btn(rows()[0]!, 'Stop'); stopBtn.focus();
     expect([fireKey(stopBtn, 'Enter').defaultPrevented, fireKey(stopBtn, ' ').defaultPrevented]).toEqual([false, false]);
     await flushMicro();
-    expect([
-      monitorId(),
-      qa('[data-rl-tab="runs"] thead th.hide-sm', target).some((th) => textOf(th) === 'Status'),
-      rows()[0]!.children[1]!.classList.contains('hide-sm'),
-      q('.phone-status', rows()[0]!) !== null,
-    ]).toEqual(['rlrun_seed_1', true, true, true]);
+    expect([monitorId(), qa('[data-rl-tab="runs"] thead th.hide-sm', target).some((th) => textOf(th) === 'Status'), rows()[0]!.children[1]!.classList.contains('hide-sm'), q('.phone-status', rows()[0]!) !== null]).toEqual(['rlrun_seed_1', true, true, true]);
   });
 
   it('reconciles external props.run updates without resetting SSE/iterations and closes SSE on terminal transitions', async () => {

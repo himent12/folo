@@ -37,7 +37,7 @@ const startsAre = (t: HTMLElement, disabled: boolean) => { const bs = qa<HTMLBut
 const asked = (spy: { mock: { calls: unknown[][] } }, id: string) => spy.mock.calls.filter((c) => c[0] === id || (c[0] as { dataset_id?: string })?.dataset_id === id).length;
 
 describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, and a11y', () => {
-  it('reports unavailable/draft/501 GPU devices at Device field, normalizes copied spelling, and lets Use Auto recover', async () => {
+  it('reports unavailable/draft GPU devices at Device field and lets Use Auto recover', async () => {
     const { api, target } = await open();
     await until(() => q('select#device option[value="gpu:1"]', target));
     const name = val(target, 'name'); chooseOpt(sel(target, 'device'), 'gpu:1');
@@ -64,7 +64,9 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     expect([q('.dev-detail', t2), startsAre(t2, true), q('#start-why', t2)?.textContent]).toEqual([null, true, 'Device: GPU 1 (gpu:1) is not available.']);
     await submitForm(t2); expect(c2).not.toHaveBeenCalled();
     chooseOpt(sel(t2, 'device'), 'gpu:0'); expect([q('#device-error', t2), q('#start-why', t2)]).toEqual([null, null]);
+  });
 
+  it('normalizes copied device spelling and reports 501 GPU refusal', async () => {
     const api3 = mkApi(), realRun = api3.run.bind(api3);
     vi.spyOn(api3, 'run').mockImplementation(async (id: string) => ({ ...(await realRun(id)), config: { ...(await realRun(id)).config, device: ' GPU:00' as 'gpu:0' } }));
     const { target: t3 } = await open('?from=run_a2f0', { api: api3 });
@@ -77,7 +79,7 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     expect(q('.dev-detail p', t3)?.textContent).toBe('Device gpu:0 cannot be used by this build. Use device cpu (or auto, which falls back to the CPU).');
   });
 
-  it('shows OOM diff notes, handles memory_bytes 0, promotes fitting fix to primary, and recovers fit across A->B->A revert', async () => {
+  it('shows OOM diff notes and handles memory_bytes 0', async () => {
     const { target } = await open('?from=run_a2f0&batch=16'), note = await until(() => q('.oom-note', target));
     expect(textOf(note)).toMatch(/shapes-hard-m ran out of GPU memory at batch 32\. Batch 16 still won't fit: ~26\.\d GiB of 16\.0 GiB\./);
     expect([segVal(target, 'batch'), q('#batch', target)!.closest('.field')!.querySelector('.with-was .was')?.textContent, segVal(target, 'imgsz'), q('#imgsz', target)!.closest('.field')!.querySelector('.was')]).toEqual(['16', 'was 32', '960', null]);
@@ -93,7 +95,9 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     const { target: tZ } = await openNormal('?from=run_a2f0&batch=16', 'normal', zApi);
     const zNote = textOf(await until(() => (q('.oom-note', tZ)?.textContent?.includes('Now') ? q('.oom-note', tZ) : null), 'the note'));
     expect(zNote).toMatch(/at batch 32\. Now batch 16 · ~[\d.]+ GiB · this GPU doesn't report its memory, so the fit can't be checked\./); expect(zNote).not.toContain("won't fit");
+  });
 
+  it('promotes fitting OOM fix to primary and recovers fit across A->B->A revert', async () => {
     const { target: tFix } = await openNormal('?from=run_a2f0&batch=16');
     const fix = await until(() => qa('.start .btn.primary', tFix).find((b) => b.textContent?.includes('Use batch 8')), 'the fix');
     expect(fix.textContent).toMatch(/Use batch 8 · ~13\.\d GiB/);
@@ -116,7 +120,7 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     expect((await until(() => qa('.start .btn.primary', tRev).find((b) => b.textContent?.includes('Use batch 8')), 'the fit')).textContent).toMatch(/Use batch 8 · ~13\.\d GiB/);
   });
 
-  it('explains optimizer steps, warns on short runs, caps close mosaic, checks chrome/a11y/phone/small-dataset imgsz', async () => {
+  it('explains optimizer steps, warns on short runs, and caps close mosaic', async () => {
     const { target } = await open(), est = q('.summary .est', target)!, steps = q<HTMLButtonElement>('dd button.steps', est)!;
     expect([q('.short', target), q('dt', est)?.textContent, steps.textContent, q('dd.sched-acc', est)?.textContent, steps.getAttribute('aria-expanded')]).toEqual([
       null, 'Schedule', '30 optimizer steps / epoch. How the steps are counted', '4 batches per optimizer step · effective batch 64', 'false',
@@ -147,7 +151,9 @@ describe('New run: unavailable devices, OOM recovery, schedule, chrome, phone, a
     const { target: t3 } = await open('?dataset=ds_shapes'); click(q<HTMLButtonElement>('#batch button[role="radio"]:nth-child(3)', t3)!); typeIn(inp(t3, 'epochs'), 5);
     const w3 = await until(() => q('.summary .short', t3)); expect(q('p.callout span', w3)?.textContent?.trim()).toBe('Too short to learn: 65 optimizer steps.');
     click(q<HTMLButtonElement>('button.more', w3)!); expect(q('button.fix', w3)?.textContent).toBe('Train 16 epochs');
+  });
 
+  it('checks chrome/a11y, phone arch picker, and small-dataset imgsz', async () => {
     unmountViews(); const before = page.creators, { target: tA, unmount } = await open(), aug = q<HTMLButtonElement>('.aug-toggle', tA)!;
     expect([page.ownsCreate, document.documentElement.hasAttribute('data-dock'), aug.getAttribute('aria-expanded'), q('#aug-body', tA)?.classList.contains('shut')]).toEqual([true, true, 'false', true]);
     click(aug); expect([aug.getAttribute('aria-expanded'), q('#aug-body', tA)?.classList.contains('shut')]).toEqual(['true', false]);
@@ -189,7 +195,7 @@ describe('New run: Run on cloud', () => {
     const create = vi.spyOn(api, 'createRun'); await submitForm(t); await until(() => create.mock.calls.length, 'the request'); return create.mock.calls[0]![0];
   }
 
-  it('gates Run on, validates hours, sends compute config, routes refusals, and copies cloud runs with vanished-GPU fallback', async () => {
+  it('gates Run on and sends compute config', async () => {
     const { api: aOff, target: tOff } = await openCloud('cloud-off'); await until(() => q('select#device', tOff), 'the device');
     expect([q('select#runon', tOff), 'compute' in (await start(aOff, tOff))]).toEqual([null, false]);
 
@@ -208,7 +214,9 @@ describe('New run: Run on cloud', () => {
     expect(summary(target, 'Est. cost')).toMatch(/^\$\d+\.\d\d–\$\d+\.\d\d$/);
     const config = await start(api, target);
     expect([config.compute, config.device]).toEqual([{ connection_id: 'cc_4d2a', offer_id: 'NVIDIA RTX A4000@community', max_hours: Number(hours.value) }, 'auto']);
+  });
 
+  it('validates hours, routes cloud refusals, and copies cloud runs with vanished-GPU fallback', async () => {
     const { api: aVal, target: tVal } = await openCloud('normal'); await onRunPod(tVal); const hEl = inp(tVal, 'hours');
     typeIn(hEl, '1000'); expect(textOf(await until(() => q('#hours-error', tVal), 'the error'))).toBe('From 0.25 to 720 hours.');
     expect(q<HTMLButtonElement>('.start button[type="submit"]', tVal)!.disabled).toBe(true);
@@ -244,7 +252,7 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     return { ...res, el: inp(res.target, 'seed') };
   }
 
-  it('honors ?epochs=/seed bounds, persists/overlays/clears drafts, and guards missing/removed/zero-train/empty datasets', async () => {
+  it('honors ?epochs=/seed bounds and rejects unsafe copied seeds', async () => {
     const { target: tEp } = await open('?from=run_a2f0&epochs=40'); await until(() => val(tEp, 'epochs') === '40', 'epochs 40');
     const { target: tBig, el: bigEl } = await fromSeed(4294967296);
     expect([bigEl.value, q('#seed-error', tBig), (q('#start-why', tBig)?.textContent ?? '').includes('Seed')]).toEqual(['4294967296', null, false]);
@@ -257,12 +265,17 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     expect([el2.value, q('#seed-error', t2)?.textContent]).toEqual(['', why]);
     typeIn(el2, '12'); expect([q('#seed-error', t2), Boolean(q('details.cli button[aria-label="Copy command"]', t2)), q('details.cli code', t2)?.textContent?.includes('--seed 12')]).toEqual([null, true, true]);
     typeIn(el2, ''); expect(q('#seed-error', t2)?.textContent).toBe('A whole number from 0 to 9,007,199,254,740,991.');
+  });
 
+  it('persists and clears session drafts on submit', async () => {
     const { api: dApi, target: tD } = await open(); typeIn(inp(tD, 'name'), 'my-draft'); typeIn(inp(tD, 'epochs'), '7');
     const { target: tD2 } = await open('', { api: dApi, clearSession: false }); expect([val(tD2, 'name'), val(tD2, 'epochs')]).toEqual(['my-draft', '7']);
     vi.spyOn(dApi, 'createRun'); await submitForm(tD2); await until(() => router.route.path.startsWith('/runs/run_'), 'the new run');
     const { target: tD3 } = await open('', { api: dApi, clearSession: false }); expect([val(tD3, 'name') !== 'my-draft', val(tD3, 'epochs')]).toEqual([true, '100']);
+  });
 
+  it('overlays dataset query links on session drafts and resets corrupt draft fields', async () => {
+    const dApi = mkApi();
     const { target: t4 } = await open('', { api: dApi }); typeIn(inp(t4, 'epochs'), '7'); const first = dsVal(t4)!; expect(first).not.toBe('ds_shapes');
     const { target: t5 } = await open('?dataset=ds_shapes', { api: dApi, clearSession: false }); expect([dsVal(t5), val(t5, 'epochs')]).toEqual(['ds_shapes', '7']);
     click(inp(t5, `input[name="dataset"][value="${first}"]`)); expect(dsVal((await open('?dataset=ds_shapes', { api: dApi, clearSession: false })).target)).toBe(first);
@@ -278,7 +291,9 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     sessionStorage.setItem('folo.runNew.draft', JSON.stringify({ ...kept, augment: { ...kept.augment, hsv: null } }));
     const { target: t8 } = await open('', { api: dApi, clearSession: false });
     expect([val(t8, 'epochs'), JSON.parse(sessionStorage.getItem('folo.runNew.draft')!).augment.hsv]).toEqual(['100', [0.015, 0.7, 0.4]]);
+  });
 
+  it('guards missing and removed datasets', async () => {
     const mApi = mkApi();
     const read = vi.spyOn(mApi, 'dataset').mockImplementation(async (id) => id === 'ds_shapes_hard' ? Promise.reject(new ApiError(404, 'path_not_found', 'the folder of dataset shapes-hard is gone')) : MockApi.prototype.dataset.call(mApi, id));
     const images = vi.spyOn(mApi, 'datasetImages'), estimate = vi.spyOn(mApi, 'estimateRun');
@@ -296,7 +311,7 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     click(inp(tGone, 'input[name="dataset"][value="ds_shapes"]')); await until(() => startsAre(tGone, false), 'Start'); expect(q('#dataset-error', tGone)).toBeNull();
   });
 
-  it('handles keyboard/Seed stepping, run naming, queue states, cross-size weights, empty/missing ?from=, and remote removal', async () => {
+  it('handles keyboard/Seed stepping, run naming, and queue states', async () => {
     const { api, target } = await open(), create = vi.spyOn(api, 'createRun');
     expect([fireKey(inp(target, 'epochs'), 'Enter').defaultPrevented, fireKey(inp(target, 'name'), 'Enter').defaultPrevented]).toEqual([true, true]); await tick(); expect(create).not.toHaveBeenCalled();
     const seed = inp(target, 'seed'), step = (from: string, key: string) => { typeIn(seed, from); const e = fireKey(seed, key); flush(); return [seed.value, e.defaultPrevented]; };
@@ -329,7 +344,9 @@ describe('New run: URL links, session draft, unavailable datasets, keyboard, nam
     vi.spyOn(qApi, 'runs').mockResolvedValue(runs.filter((r) => !['queued', 'running', 'stopping'].includes(r.status)));
     const { target: tFree } = await open('', { api: qApi }); expect([q('.summary .ahead', tFree), q('.start button[type="submit"]', tFree)?.textContent?.trim()]).toEqual([null, 'Start training']);
     await submitForm(tFree); await until(() => said.mock.calls.length, 'the toast'); expect(said.mock.calls[0]![0]).toBe('Started q-two');
+  });
 
+  it('handles zero-train/empty datasets, cross-size weights, missing ?from=, and remote removal', async () => {
     const zApi = mkApi('gpu-unplugged', (a) => { const realDs = a.dataset.bind(a); vi.spyOn(a, 'dataset').mockImplementation(async (id) => (id === 'ds_shapes' ? { ...(await realDs(id)), splits: { train: 0, val: 0, test: 72 } } : realDs(id))); });
     const zAsk = vi.spyOn(zApi, 'estimateRun'), { target: tZ } = await open('?dataset=ds_shapes', { api: zApi }); await until(() => q('#dataset-error', tZ), 'the dataset error');
     expect([q('#dataset-error', tZ)!.textContent, q('#start-why', tZ)?.textContent, startsAre(tZ, true), qa('.summary .est dd', tZ).map((d) => d.textContent), zAsk.mock.calls.filter(([c]) => c.dataset_id === 'ds_shapes').length]).toEqual([
@@ -368,7 +385,7 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
   const time = (t: HTMLElement) => estDd(t, 'Est. time')?.textContent ?? '';
   const rough = (t: HTMLElement) => estDd(t, 'Est. time')?.classList.contains('rough');
 
-  it('handles mixed precision toggles/remedies and end-to-end (o2o) head defaults, CLI, logs, and ?from=', async () => {
+  it('handles mixed precision toggles, remedies, and capability fallback', async () => {
     const { api, target } = await openNormal(), s = await until(() => q<HTMLInputElement>('input#amp', target), 'the switch');
     expect([s.checked, s.disabled, s.getAttribute('role'), s.getAttribute('aria-describedby'), rvVal(target, 'Mixed precision'), cli(target).includes('--amp')]).toEqual([false, false, 'switch', 'amp-hint', 'Off', false]);
     await until(() => basis(target).startsWith('Measured'), "the server's estimate"); const f32 = estDd(target, 'Est. time')!.textContent;
@@ -398,7 +415,9 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     const oldApi = mkApi(), oldSys = oldApi.system.bind(oldApi); oldApi.system = async () => ({ ...(await oldSys()), capabilities: undefined });
     const { target: tOld } = await open('', { api: oldApi }); expect([q('input#amp', tOld), rvRow(tOld, 'Mixed precision')]).toEqual([null, undefined]);
     const cOld = vi.spyOn(oldApi, 'createRun'); await submitForm(tOld); expect('amp' in cOld.mock.calls[0]![0]).toBe(false);
+  });
 
+  it('handles end-to-end (o2o) head defaults, CLI, logs, and ?from=', async () => {
     const { api: aH, target: tH } = await openNormal(), hSw = inp(tH, 'head');
     expect([Boolean(hSw.closest('details.advanced')), hSw.checked, hSw.getAttribute('aria-describedby'), rvRow(tH, 'Head'), cli(tH).includes('--head')]).toEqual([true, false, 'head-hint', undefined, false]);
     const cDef = vi.spyOn(aH, 'createRun'); await submitForm(tH); expect('head' in cDef.mock.calls[0]![0]).toBe(false);
@@ -420,7 +439,7 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     await expect(a3.createRun({ ...base, name: 'bad-head', head: 'nms' as 'o2o' })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
   });
 
-  it('shows measured estimates, stale markers, seed omission, fallback, CLI weights, published weights, and MuSGD', async () => {
+  it('shows measured estimates, stale markers, seed omission, and fallback', async () => {
     const api = mkApi('normal'), real = api.estimateRun.bind(api), held = deferred(); let hold = false;
     const ask = vi.spyOn(api, 'estimateRun').mockImplementation(async (b) => (hold && (await held.promise), real(b)));
     const { target } = await openNormal('', 'normal', api); await until(() => basis(target).startsWith('Measured'), "the server's estimate");
@@ -451,7 +470,9 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
       'Reference benchmarks · not run here yet', true, null, true, 0, ['reference', 'reference'],
     ]);
     expect(time(tNt)).toMatch(/^\d+–\d+ min$/);
+  });
 
+  it('formats CLI weights, loading states, and zero GPU memory', async () => {
     const fineTune = async (t: HTMLElement) => { click(inp(t, 'input[name="arch"][value="folo-n"]')); const s = sel(t, 'weights'); await until(() => q('option[value="m_fast_n"]', s), 'fasteners-n-best'); chooseOpt(s, 'm_fast_n'); };
     const { target: tFt } = await openNormal(); await fineTune(tFt);
     expect([cli(tFt).includes('--model'), cli(tFt).includes('m_fast_n'), cli(tFt).includes('--weights <path to fasteners-n-best.folo>'), Boolean(q('.summary .cli-note', tFt)), q('.summary .cli code', tFt)?.getAttribute('aria-describedby')]).toEqual([false, false, true, true, 'cli-note']);
@@ -475,7 +496,9 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     vi.spyOn(zeroApi, 'system').mockImplementation(async () => ({ ...(await zSys()), gpus: (await zSys()).gpus.map((g) => ({ ...g, memory_bytes: 0 })) }));
     const { target: tZero } = await openNormal('', 'normal', zeroApi), zSum = q('.summary', tZero)!.textContent!;
     expect([/^~[\d.]+ GiB$/.test(estDd(tZero, 'Est. GPU memory')!.textContent ?? ''), zSum.includes('unknown'), zSum.includes('reported'), q('.summary .vram', tZero)]).toEqual([true, false, false, null]);
+  });
 
+  it('supports published weights and MuSGD optimizer', async () => {
     const { api: aPub, target: tPub } = await openNormal(); expect(archVal(tPub)).toBe('folo-s');
     const group = await until(() => q('optgroup[label="Published weights"]', sel(tPub, 'weights')), 'the published group');
     expect([Boolean(q('option[value="folo-n"]', group)), (await until(() => q('option[value="m_shapes_s"]', sel(tPub, 'weights')), 'the run models')).parentElement !== group]).toEqual([true, true]);
@@ -508,7 +531,7 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     await tickFake(1); expect([ask.mock.calls.length, ask.mock.calls[1]![0].epochs]).toEqual([2, 120]);
   });
 
-  it('handles close_mosaic, amp 501 refusals, ?weights= catalog/retry/fused/override, name-only skip, and Escape guardrails', async () => {
+  it('handles close_mosaic and amp 501 refusals', async () => {
     const cmApi = mkApi('normal'), realCm = cmApi.estimateRun.bind(cmApi);
     vi.spyOn(cmApi, 'estimateRun').mockImplementation(async (b) => ({ ...(await realCm(b)), close_mosaic: 3 }));
     const { target: tCm } = await openNormal('', 'normal', cmApi); await until(() => q('#close-hint', tCm)?.textContent?.includes('last 3 epochs'), "the server's count");
@@ -535,7 +558,9 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     click(swCr); await submitForm(tCr); await until(() => q('#amp-error', tCr), 'the refusal');
     expect([/^Mixed precision: /.test(q('#start-why', tCr)?.textContent ?? ''), qa('.amp button', tCr).some((b) => /full precision/i.test(b.textContent ?? ''))]).toEqual([true, false]);
     click(swCr); expect([q('#amp-error', tCr), q('.amp [role="alert"]', tCr), q('#start-why', tCr)]).toEqual([null, null, null]);
+  });
 
+  it('handles ?weights= catalog, retry, fused, and override links', async () => {
     const { target: tW } = await openNormal('?weights=m_fast_n'); await until(() => sel(tW, 'weights').value === 'm_fast_n', 'weights prefilled'); expect(archVal(tW)).toBe('folo-n');
     const { target: tMiss } = await openNormal('?weights=m_missing'); await until(() => toast.items.some((t) => t.title === 'Linked weights not found'), 'missing weights toast'); expect(sel(tMiss, 'weights').value).toBe('none');
 
@@ -552,7 +577,9 @@ describe('New run: server capabilities (amp, o2o head, estimates, weights, CLI, 
     const fApi = mkApi('normal'), made = await fApi.createRun({ ...(await fApi.run('run_a2f0')).config, name: 'shapes-ft', arch: 'folo-n', weights: 'm_fast_n', device: 'cpu' });
     const { target: tNone } = await openNormal(`?from=${made.id}&weights=none`, 'normal', fApi);
     await until(() => val(tNone, 'name').includes('shapes-ft'), 'copied run'); expect(sel(tNone, 'weights').value).toBe('none');
+  });
 
+  it('skips estimate on name-only edits and enforces Escape guardrails', async () => {
     const nApi = mkApi('normal'), realN = nApi.estimateRun.bind(nApi), askN = vi.spyOn(nApi, 'estimateRun').mockImplementation(async (b) => ({ ...(await realN(b)), cli: `folo train --data D:/x --name ${b.name}` }));
     const { target: tN } = await openNormal('', 'normal', nApi); await until(() => cli(tN).includes('D:/x'), "the server's command"); const callsBefore = askN.mock.calls.length;
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); typeIn(inp(tN, 'name'), 'renamed-only'); await tickFake(400);

@@ -27,6 +27,16 @@ const STACKED_MODES = VIEW_MODES.map((m) => (m.value === 'side-by-side' ? { ...m
 
 export function Swatch(props: { color: string }) { return <span class="sw" style:background={props.color} aria-hidden="true"></span>; }
 
+export function DisclosureToggle(props: { open: boolean; title: string; onToggle: () => void; toggleClass: string; titleClass: string; badge?: () => JSX.Element }) {
+  return (
+    <button type="button" class={`disc-toggle ${props.toggleClass}`} aria-expanded={props.open} onclick={props.onToggle}>
+      <ChevronRight size={14} class={props.open ? 'chev open' : 'chev'} aria-hidden="true" />
+      <span class={props.titleClass}>{props.title}</span>
+      {props.badge?.()}
+    </button>
+  );
+}
+
 const noNms = (inline?: boolean) => <p class="no-nms" class:inline={!!inline}><span>Overlap (IoU)</span><span class="faint">Not used · end-to-end model</span></p>;
 
 interface SliderValues { conf?: number; iou?: number; onIouEdit?: () => void; maxDet?: number }
@@ -260,6 +270,9 @@ export function PhoneDetails(props: {
 
 css`
   :global([data-theme='light']) .sw { box-shadow: inset 0 0 0 1px #0a0e1433; }
+  :global(.disc-toggle) { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: var(--control-sm); padding: 0; color: var(--text-primary); text-align: left; }
+  :global(.disc-toggle svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
+  :global(.disc-toggle svg.chev.open) { transform: rotate(90deg); }
   .r-sliders, .pg-rail, .ab-rail { display: grid; gap: var(--space-4); }
   .r-sliders > span { display: block; }
   .r-sliders :global(output.val), .sliders :global(output.val) { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }

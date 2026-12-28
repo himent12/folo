@@ -113,7 +113,7 @@ describe('Overview page', () => {
     expect([Boolean(foot()), runsSpy.mock.calls.length, sysSpy.mock.calls.length]).toEqual([true, 1, 1]);
   });
 
-  it('handles empty/singular datasets, onboarding, activity strip, Best models refresh/layout, live cards, focus, and --token refusal', async () => {
+  it('handles empty/singular datasets and onboarding', async () => {
     watched.runs = await idleRuns();
     const emptyDs = new MockApi('normal', 0); emptyDs.datasets = async () => []; const { target: t0 } = open(emptyDs);
     const links = await until(() => { const f = qa<HTMLAnchorElement>('.live a, #datasets a', t0).filter((a) => a.textContent?.includes('Add dataset')); return f.length >= 2 ? f : null; }, 'empty dataset links');
@@ -133,7 +133,9 @@ describe('Overview page', () => {
     pubApi.models = async () => [{ ...m!, id: 'folo-n', name: 'folo-n', run_id: null, source: 'published' }];
     const { target: tPub } = open(pubApi);
     await until(() => q('.onboard', tPub), 'onboarding with published weights');
+  });
 
+  it('shows activity strip for labeling, benchmarks, loops, and terminating cloud instances', async () => {
     watched.runs = await idleRuns(); const actApi = new MockApi('normal', 0), [[job], [bench]] = await Promise.all([actApi.labelJobs(), actApi.benches()]), [entry] = await actApi.benchEntries(bench!.id);
     actApi.labelJobs = async () => [{ ...job!, status: 'running', run: { ...job!.run!, finished: null, total: 40, done: 12 } }];
     actApi.benches = async () => [{ ...bench!, active: true }]; actApi.benchEntries = async () => [{ ...entry!, name: 'folo-n-best', status: 'running', progress: { done: 1479, total: 3219, condition: null, severity: null } }];
@@ -154,7 +156,9 @@ describe('Overview page', () => {
     cApi.cloudInstances = async () => [stuck, { ...stuck, id: 'ci_gone', name: 'gone', status: 'terminated' as const, error: null }];
     const { target: tC } = open(cApi), cStrip = await until(() => (txt('.activity', tC).includes(stuck.name) ? q('.activity', tC) : null), 'cloud strip');
     expect([cStrip.textContent?.includes('Termination not confirmed: it may still be billed'), cStrip.textContent?.includes('gone'), q('a', cStrip)!.getAttribute('href')]).toEqual([true, false, '#/settings?section=cloud']);
+  });
 
+  it('refreshes Best models on run lifecycle and formats summary table/footnote', async () => {
     const runs = await idleRuns(), run = runs.find((r) => r.status === 'completed')!, mApi = new MockApi('normal', 0), models = vi.spyOn(mApi, 'models');
     const list = runs.map((r) => (r.id === run.id ? { ...r, status: 'running' as const } : r)); watched.runs = list; const { target: tM } = open(mApi);
     await training(tM, (t) => t.includes(run.name), 'the run'); await until(() => models.mock.calls.length === 1, 'initial models');
@@ -178,7 +182,9 @@ describe('Overview page', () => {
     api9.models = async () => [...runs9.map((r, i) => ({ ...m0!, id: `m_t${i}`, name: `${r.name}-best`, run_id: r.id, source: 'run' as const })), { ...m0!, id: 'folo-n', name: 'folo-n', run_id: null, source: 'published' as const }];
     watched.runs = runs9; const { target: t9 } = open(api9);
     expect(await until(() => q('#best-models .unranked', t9)?.textContent, 'Best models footnote')).toBe('3 more datasets in All models. 1 model trained elsewhere (imported or downloaded) is not ranked.');
+  });
 
+  it('renders local, cloud, and CPU live cards', async () => {
     watched.runs = undefined; const locApi = new MockApi('normal', 0), [locRuns, sys] = await Promise.all([locApi.runs(), locApi.system()]), running = locRuns.find((r) => r.status === 'running')!;
     const { target: tLoc } = open(locApi), card = await until(() => (q('.live .card .foot', tLoc) && q('.live .card .legend', tLoc) ? q('.live .card', tLoc) : null), 'local live panel');
     expect([q('header h2', card)?.textContent, Boolean(q('header .rail[role=progressbar]', card)), qa('.kpis .tile .label', card).map((l) => l.textContent), q('header .meta', card)?.textContent?.includes(deviceName(running.device)), q('.foot', card)?.textContent?.includes(`CPU · ${sys.cpu.threads} threads`), q('.foot', card)?.textContent?.includes('Memory'), qa('.legend li .name', card).map((n) => n.textContent)]).toEqual([running.name, true, ['Epoch', 'mAP50-95 · latest', 'Throughput', 'Time left'], true, true, true, ['mAP50-95', 'mAP50', 'best']]);
@@ -196,8 +202,10 @@ describe('Overview page', () => {
     cpuApi.run = (id, ...rest) => (id === cpu.id ? Promise.resolve(cpu) : getRun(id, ...rest)); cpuApi.system = () => Promise.reject(new Error('down')); watched.runs = nRuns.map((r) => (r.id === cpu.id ? cpu : r));
     const { target: tCpu } = open(cpuApi), cpuCard = await until(() => (q('.live .card .legend', tCpu) ? q('.live .card', tCpu) : null), 'CPU live panel');
     expect([q('header .meta', cpuCard)?.textContent?.includes('Ryzen 9 7950X'), q('.foot', cpuCard)]).toEqual([true, null]);
+  });
 
-    const [first, second] = runs; watched.runs = runs.map((r) => (r.id === first!.id ? { ...r, status: 'running' as const } : r));
+  it('preserves focus across live run transitions and handles --token refusal recovery', async () => {
+    const runs = await idleRuns(), [first, second] = runs; watched.runs = runs.map((r) => (r.id === first!.id ? { ...r, status: 'running' as const } : r));
     const { target: tFoc } = open('normal'); await training(tFoc, (t) => t.includes(first!.name), 'first live run');
     const cta = () => q<HTMLAnchorElement>('.live .cta a', tFoc)!; cta().focus(); cta().dispatchEvent(new FocusEvent('focusin', { bubbles: true })); expect(document.activeElement).toBe(cta());
     cta().dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null })); watched.runs = runs.map((r) => (r.id === second!.id ? { ...r, status: 'running' as const } : r)); flush();
@@ -241,7 +249,7 @@ describe('Overview & shell live reconciliation (R15 + R1/R2)', () => {
     };
   }
 
-  it('withholds ETA on stream loss/cloud offline and reconciles SSE completion, queue advance, aborts, Run detail SSE, and fallback poll', async () => {
+  it('withholds ETA on stream loss/cloud offline and reconciles SSE completion, queue advance, and failed refresh', async () => {
     vi.useFakeTimers();
     try {
       stubDescriptor(HTMLElement.prototype, 'clientWidth', { get: () => 800 });
@@ -280,7 +288,9 @@ describe('Overview & shell live reconciliation (R15 + R1/R2)', () => {
     const fCtx = await setupLiveCase({ runsImpl: (call, list) => (call === 1 ? Promise.resolve(list) : Promise.reject(new ApiError(0, 'offline', 'down'))) });
     await fCtx.waitLive(); fCtx.emitStatus('completed'); await until(() => fCtx.runsCalls >= 2, 'refresh attempt'); await Promise.resolve(); flush(); expect(isIdle(fCtx.target)).toEqual([true, true]);
     hub.epoch++; flush(); watched.runs = fCtx.initialList; flush(); expect(activeRuns().training).toBe(1);
+  });
 
+  it('reconciles resumed runs, aborts, Run detail SSE, and fallback poll', async () => {
     const rCtx = await setupLiveCase({ runsImpl: (call, list) => (call === 2 ? Promise.reject(new ApiError(0, 'offline', 'down')) : Promise.resolve(list)) });
     await rCtx.waitLive(); rCtx.emitStatus('stopped'); await until(() => rCtx.runsCalls === 2, 'failed refresh'); await Promise.resolve(); flush();
     expect([txt('.facts', rCtx.target).includes('nothing training'), q('a.live-run', rCtx.target)]).toEqual([true, null]);

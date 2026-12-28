@@ -59,77 +59,40 @@ const keep = (b: Bench, f: Filter) =>
   f === 'all' || (f === 'active' ? b.active : f === 'generated' ? isGeneratedBenchSource(b.source) : f === 'dataset' ? b.source.kind === 'dataset' && !isGeneratedBenchSource(b.source) : b.source.kind === f);
 
 export default function Benchmarks() {
-  const clock = tickingNow();
-  setCrumbs({ label: 'Benchmarks' });
-  ownCreateAction();
-
-  const system = useSystem();
-  const noBench = computed(() => hub.lacks(BENCH_FEATURE) || cannotBench(system.data));
+  const clock = tickingNow(); setCrumbs({ label: 'Benchmarks' }); ownCreateAction();
+  const system = useSystem(), noBench = computed(() => hub.lacks(BENCH_FEATURE) || cannotBench(system.data));
   const benches = new Resource((s) => (noBench.get() ? Promise.resolve<Bench[]>([]) : hub.api.benches(s)), { poll: 10_000 });
-  const unsupported = computed(() => noBench.get() || cannotBench(system.data, benches.error));
-
-  const creating = signal(false);
+  const unsupported = computed(() => noBench.get() || cannotBench(system.data, benches.error)), creating = signal(false);
   useNewQuery('benchmarks', '/benchmarks', unsupported, creating);
-
-  const { sort: sortKey, dir: sortDir, q: query, filter } = useSyncedList({
-    routeName: 'benchmarks', path: '/benchmarks', childRoute: 'benchmark', read: readState, write: writeState, leave: leftForBench, restore: returnQuery,
-  });
+  const { sort: sortKey, dir: sortDir, q: query, filter } = useSyncedList({ routeName: 'benchmarks', path: '/benchmarks', childRoute: 'benchmark', read: readState, write: writeState, leave: leftForBench, restore: returnQuery });
 
   const defaultDir = (c: Col) => (c.num || c.key === 'leader' ? 'desc' : 'asc');
   const sortBy = (c: Col) => (sortKey.peek() === c.key ? sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc')) : (sortKey.set(c.key), sortDir.set(defaultDir(c))));
   const pickSortKey = (key: Key) => { const c = cols.find((x) => x.key === key); if (c && sortKey.peek() !== key) { sortKey.set(key); sortDir.set(defaultDir(c)); } };
-
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
   const counts = computed(() => {
     const c = { all: 0, dataset: 0, label_job: 0, generated: 0, active: 0 };
-    for (const b of benches.data ?? []) {
-      c.all++;
-      if (isGeneratedBenchSource(b.source)) c.generated++;
-      else if (b.source.kind === 'dataset') c.dataset++;
-      else if (b.source.kind === 'label_job') c.label_job++;
-      if (b.active) c.active++;
-    }
+    for (const b of benches.data ?? []) { c.all++; if (isGeneratedBenchSource(b.source)) c.generated++; else if (b.source.kind === 'dataset') c.dataset++; else if (b.source.kind === 'label_job') c.label_job++; if (b.active) c.active++; }
     return c;
   }, { equals: shallowEqual });
   const count = (f: Filter) => counts.get()[f];
-  const filtered = computed(() => {
-    const [q, f] = [query.get().trim().toLowerCase(), filter.get()];
-    return (benches.data ?? []).filter((b) => keep(b, f) && (!q || `${b.name} ${b.source_name} ${b.classes.join(' ')} ${b.best?.name ?? ''}`.toLowerCase().includes(q)));
-  });
-  const shown = computed(() => {
-    const col = cols.find((c) => c.key === sortKey.get()) ?? cols[0]!;
-    return sortByKey(filtered.get(), col.get, sortDir.get(), (a, b) => a.name.localeCompare(b.name));
-  });
-
+  const filtered = computed(() => { const [q, f] = [query.get().trim().toLowerCase(), filter.get()]; return (benches.data ?? []).filter((b) => keep(b, f) && (!q || `${b.name} ${b.source_name} ${b.classes.join(' ')} ${b.best?.name ?? ''}`.toLowerCase().includes(q))); });
+  const shown = computed(() => sortByKey(filtered.get(), (cols.find((c) => c.key === sortKey.get()) ?? cols[0]!).get, sortDir.get(), (a, b) => a.name.localeCompare(b.name)));
   const facts = computed<string[] | null>(() => {
     const all = benches.data;
     if (!all?.length) return null;
     const active = count('active');
     return [`${num(all.length)} ${all.length === 1 ? 'benchmark' : 'benchmarks'}`, imagesText(all.reduce((a, b) => a + b.images, 0)), entriesText(all.reduce((a, b) => a + b.entries, 0)), active ? `${active} running` : ''].filter(Boolean);
   });
-
   const [offline, hasData, hasRows, canExport] = [
-    computed(() => !benches.data && isDisconnected(benches.error)),
-    computed(() => (benches.data ? benches.data.length > 0 : !benches.error)),
-    computed(() => (benches.data ? shown.get().length > 0 : !benches.error)),
-    computed(() => !unsupported.get() && !!benches.data && shown.get().length > 0),
+    computed(() => !benches.data && isDisconnected(benches.error)), computed(() => (benches.data ? benches.data.length > 0 : !benches.error)),
+    computed(() => (benches.data ? shown.get().length > 0 : !benches.error)), computed(() => !unsupported.get() && !!benches.data && shown.get().length > 0),
   ];
-  const phone = usePhone();
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
-  const { liveNote, announce, isAlive } = useAnnounce();
-  const filterStatus = useFilterStatus({
-    isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0,
-    total: () => benches.data?.length, shown: () => shown.get().length, one: 'benchmark', many: 'benchmarks',
-  });
-
-  function exportList(format: 'csv' | 'json') {
-    const list = shown.peek();
-    if (!list.length) return;
-    if (exportTable(format, benchmarksExport(list))) announce(`Exported ${list.length} ${list.length === 1 ? 'benchmark' : 'benchmarks'} as ${format.toUpperCase()}.`);
-  }
-  const exportItems = exportMenuItems(Download, exportList);
-  function clearFilters() { query.set(''); filter.set('all'); announce('Cleared benchmark filters.'); focusInput(searchEl, isAlive); }
-  const filterMeta = (f: Filter) => (benches.data?.length ? String(count(f)) : undefined);
+  const phone = usePhone(), searchEl = signal<HTMLInputElement | undefined>(undefined), { liveNote, announce, isAlive } = useAnnounce();
+  const filterStatus = useFilterStatus({ isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0, total: () => benches.data?.length, shown: () => shown.get().length, one: 'benchmark', many: 'benchmarks' });
+  const exportList = (format: 'csv' | 'json') => { const list = shown.peek(); if (list.length && exportTable(format, benchmarksExport(list))) announce(`Exported ${list.length} ${list.length === 1 ? 'benchmark' : 'benchmarks'} as ${format.toUpperCase()}.`); };
+  const exportItems = exportMenuItems(Download, exportList), filterMeta = (f: Filter) => (benches.data?.length ? String(count(f)) : undefined);
+  const clearFilters = () => { query.set(''); filter.set('all'); announce('Cleared benchmark filters.'); focusInput(searchEl, isAlive); };
 
   return (
     <>
@@ -153,29 +116,20 @@ export default function Benchmarks() {
           <>
             <div class="list-toolbar" hidden={benches.data?.length === 0}>
               <div class="lt-filter">
-                <Segmented
-                  label="Filter benchmarks by where their images came from, or by what runs now"
-                  bind:value={filter}
-                  disabled={!hasData.get()}
-                  options={[
-                    { value: 'all', label: 'All', meta: filterMeta('all') },
-                    { value: 'dataset', label: 'Datasets', meta: filterMeta('dataset') },
-                    { value: 'label_job', label: 'Labeling jobs', meta: filterMeta('label_job') },
-                    ...(count('generated') > 0 || filter.get() === 'generated' ? [{ value: 'generated' as const, label: 'Generated', meta: filterMeta('generated') }] : []),
-                    { value: 'active', label: 'Running', meta: filterMeta('active') },
-                  ]}
-                />
+                <Segmented label="Filter benchmarks by where their images came from, or by what runs now" bind:value={filter} disabled={!hasData.get()} options={[
+                  { value: 'all', label: 'All', meta: filterMeta('all') }, { value: 'dataset', label: 'Datasets', meta: filterMeta('dataset') },
+                  { value: 'label_job', label: 'Labeling jobs', meta: filterMeta('label_job') },
+                  ...(count('generated') > 0 || filter.get() === 'generated' ? [{ value: 'generated' as const, label: 'Generated', meta: filterMeta('generated') }] : []),
+                  { value: 'active', label: 'Running', meta: filterMeta('active') },
+                ]} />
               </div>{' '}
               {phone.current ? (
                 <div class="lt-sort">
-                  <label for="benches-sort">Sort</label>
-                  <Select id="benches-sort" label="Sort benchmarks" value={sortKey.get()} onchange={pickSortKey} disabled={!hasData.get()} options={SORT_OPTIONS} />
+                  <label for="benches-sort">Sort</label><Select id="benches-sort" label="Sort benchmarks" value={sortKey.get()} onchange={pickSortKey} disabled={!hasData.get()} options={SORT_OPTIONS} />
                   <Button variant="secondary" icon={sortDir.get() === 'asc' ? ChevronUp : ChevronDown} aria-label={sortDir.get() === 'asc' ? 'Sort ascending; click for descending' : 'Sort descending; click for ascending'} disabled={!hasData.get()} onclick={() => sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc'))} />
                 </div>
               ) : null}{' '}
-              <div class="lt-search">
-                <Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by name, source or class" aria-label="Filter benchmarks" type="search" disabled={!hasData.get()} />
-              </div>
+              <div class="lt-search"><Input bind:el={searchEl} bind:value={query} icon={Search} placeholder="Filter by name, source or class" aria-label="Filter benchmarks" type="search" disabled={!hasData.get()} /></div>
             </div>{' '}
             <Panel pad="none">
               {phone.current && hasRows.get() ? (
@@ -294,7 +248,6 @@ css`
   @media (max-width: 767px) {
     .scroll:not(.state) { display: none; }
     .rows { display: block; }
-    .rows li + li { border-top: 1px solid var(--line-subtle); }
     .rows .name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
     .rows li > a, .row-sk { display: flex; align-items: baseline; gap: var(--space-3); min-height: 64px; padding: var(--space-3) var(--space-4); }
     .rows li > a:active { background: var(--bg-hover); }

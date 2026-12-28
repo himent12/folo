@@ -1,7 +1,7 @@
 // Shared bench support, dialog form lifecycle, confirm/action guards, live bench shell/loaders, query sync, and interval plot.
 import ArrowLeft from '$icons/arrow-left';
 import Target from '$icons/target';
-import { computed, css, defaults, onCleanup, signal } from 'fw';
+import { computed, css, defaults, effect, onCleanup, signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveBench } from '$lib/api/liveBench';
 import { hasFeature } from '$lib/api/queue';
@@ -11,12 +11,11 @@ import { BENCH_FEATURE } from '$lib/bench/rules';
 import { metric } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
-import Button, { type ButtonProps } from '$lib/ui/Button';
-import Dialog, { DialogFooter } from '$lib/ui/Dialog';
+import Button from '$lib/ui/Button';
+import { ConfirmDialog, DialogFooter } from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
-import Gate from '$lib/ui/Gate';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 import { labelUnavailable } from '../label/Dialogs';
@@ -24,7 +23,7 @@ import { isEscapeBlocked, isNotImplemented, useAddParamDialog, useAnnounce, useS
 import type { EntryKind } from './AddEntryDialog';
 import { along } from './charts';
 
-export { DialogFooter, isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
+export { ConfirmDialog, DialogFooter, isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
 
 /** True when `system` or a 501 error indicates the server lacks vision benchmarks. */
 export const cannotBench = (system: SystemInfo | undefined, error?: unknown): boolean =>
@@ -109,6 +108,16 @@ export function useConfirmAction<T = boolean>(initial: T, contextKey: () => stri
   return { open, busy, status, reset, run, isAlive: () => alive };
 }
 
+/** Shared stop + delete confirmation guards for bench entry/loop detail routes. */
+export function useBenchRouteActions<T>(benchId: { get(): string; peek(): string }, subId: { get(): string; peek(): string }, getItem: () => T | undefined) {
+  const ctx = () => `${benchId.peek()}:${subId.peek()}`, stopAct = useConfirmAction(false, ctx), removeAct = useConfirmAction(false, ctx);
+  effect(() => { void [benchId.get(), subId.get(), hub.epoch]; stopAct.reset(); removeAct.reset(); });
+  const runAct = (act: typeof stopAct, errTitle: string, fn: (bid: string, item: T) => Promise<(same: boolean, startPath: string) => void>) => {
+    const item = getItem(); if (item) void act.run({ errTitle, checkPath: true, isOpen: () => act.open.peek(), task: () => fn(benchId.peek(), item) });
+  };
+  return { stopAct, removeAct, runAct };
+}
+
 const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
   if (a.size !== b.size) return false;
   for (const x of a) if (!b.has(x)) return false;
@@ -180,32 +189,6 @@ export function BenchPageShell(props: {
           <div class="sk-page" aria-busy="true" aria-label={props.loadingLabel}>{props.skeleton()}</div>
         ) : props.children()}
     </>
-  );
-}
-
-/** Destructive confirmation dialog with optional gate reason and busy-close guard. */
-export function ConfirmDialog(props: {
-  open: boolean; busy: boolean; title: string; description: string; status: DialogStatus; cancelLabel?: string;
-  confirmLabel: string; icon?: ButtonProps['icon']; reason?: string | null; onClose: () => void; onConfirm: () => void;
-}) {
-  return (
-    <Dialog
-      open={props.open} onclose={props.onClose} onbeforeclose={() => !props.busy} title={props.title}
-      description={props.description} size="sm" status={props.status}
-      footer={() => (
-        <>
-          {props.reason ? <p class="why" data-gate-why>{props.reason}</p> : null}
-          <Button disabled={props.busy} onclick={() => !props.busy && props.onClose()}>{props.cancelLabel ?? 'Cancel'}</Button>
-          {props.reason !== undefined ? (
-            <Gate reason={props.reason}>
-              {(why) => <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onConfirm}>{props.confirmLabel}</Button>}
-            </Gate>
-          ) : (
-            <Button variant="destructive" icon={props.icon} loading={props.busy} onclick={props.onConfirm}>{props.confirmLabel}</Button>
-          )}
-        </>
-      )}
-    />
   );
 }
 

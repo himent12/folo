@@ -58,37 +58,21 @@ export async function looksLikeFolo(file: Blob): Promise<boolean> {
 
 export function buildWasmDetectOptions(o: { preset?: InferencePreset; conf: number; iou?: number; maxDet: number; perClassConf?: PCC; confInclusive?: boolean }): WasmDetectOptions {
   const perClassConf = sanitizeWasmPerClassConf(o.perClassConf);
-  return {
-    ...(o.preset !== undefined ? { preset: o.preset } : {}),
-    conf: o.conf,
-    ...(o.iou !== undefined ? { iou: o.iou } : {}),
-    maxDet: o.maxDet,
-    ...(perClassConf ? { perClassConf } : {}),
-    ...(perClassConf || o.confInclusive !== undefined ? { confInclusive: o.confInclusive ?? true } : {}),
-  };
+  return { ...(o.preset !== undefined ? { preset: o.preset } : {}), conf: o.conf, ...(o.iou !== undefined ? { iou: o.iou } : {}), maxDet: o.maxDet, ...(perClassConf ? { perClassConf } : {}), ...(perClassConf || o.confInclusive !== undefined ? { confInclusive: o.confInclusive ?? true } : {}) };
 }
-
 /** True when the engine already ran preset NMS so client-side greedy NMS must not re-run. */
-export const isEngineSuppressed = (p: Prediction | null | undefined): boolean =>
-  !!p?.effective?.preset && p.effective.iou < 0.999;
-
+export const isEngineSuppressed = (p: Prediction | null | undefined): boolean => !!p?.effective?.preset && p.effective.iou < 0.999;
 /** Effective IoU threshold to pass to client-side `filterDetections`. */
-export const filterIouFor = (p: Prediction | null | undefined, iou: number, o2o: boolean): number =>
-  o2o || isEngineSuppressed(p) ? 1 : iou;
-
-/** Describe the displayed boxes without modifying the cached engine response.
- * Fast fetches loose candidates with IoU 1 for interactive, client-side NMS. */
+export const filterIouFor = (p: Prediction | null | undefined, iou: number, o2o: boolean): number => (o2o || isEngineSuppressed(p) ? 1 : iou);
+/** Describe the displayed boxes without modifying the cached engine response. Fast fetches loose candidates with IoU 1 for interactive, client-side NMS. */
 export function playgroundEffective(pred: Prediction | null | undefined, sliderIou?: number, o2o = false) {
   const effective = pred?.effective;
-  if (effective?.preset !== 'fast' || effective.head === 'o2o' || o2o || sliderIou == null || isEngineSuppressed(pred)) return effective;
-  return { ...effective, iou: sliderIou };
+  return effective?.preset !== 'fast' || effective.head === 'o2o' || o2o || sliderIou == null || isEngineSuppressed(pred) ? effective : { ...effective, iou: sliderIou };
 }
-
 /** Cache key suffix for preset + optional explicit IoU override (`balanced` default -> `'balanced'`). */
 export function presetCacheKey(preset: InferencePreset | null | undefined, iouOverride: number | null | undefined, enhanced = false): string {
   const p = preset ?? DEFAULT_INFERENCE_PRESET;
-  if (p === 'fast' && !enhanced) return 'fast';
-  return iouOverride != null ? `${p}:iou=${iouOverride}` : p;
+  return p === 'fast' && !enhanced ? 'fast' : iouOverride != null ? `${p}:iou=${iouOverride}` : p;
 }
 
 // Fast single-pass and legacy targets keep loose candidates for immediate slider filtering.
@@ -236,15 +220,10 @@ export async function askWithFloors(r: PredictTarget & { conf: number; perClassC
   const reqConf = r.plan ? r.plan.fetchConf : browser ? Math.min(FETCH.conf, r.conf) : serverFetchConf(effectiveMinConf(r.conf, r.perClassConf));
   const { preset, engineNms, iouOv, pKey } = presetPlan(r.on, r.inference ?? DEFAULT_INFERENCE_CONFIG, r.serverPresets !== false, r.engine, () => (r.o2o ? null : (r.iouOverride ?? null)));
   const options: { conf: number; iou?: number; max_det: number; preset?: InferencePreset } = {
-    conf: reqConf,
-    max_det: base.max_det,
-    ...(preset !== undefined ? { preset } : {}),
+    conf: reqConf, max_det: base.max_det, ...(preset !== undefined ? { preset } : {}),
     ...(preset !== undefined && r.o2o ? {} : engineNms ? (iouOv != null ? { iou: iouOv } : {}) : { iou: base.iou }),
   };
-  const p = await ask({
-    ...r, api: hub.api, options, perClassConf: lowMap,
-    ...(lowMap || (browser && reqConf < FETCH.conf) ? { confInclusive: true } : {}),
-  });
+  const p = await ask({ ...r, api: hub.api, options, perClassConf: lowMap, ...(lowMap || (browser && reqConf < FETCH.conf) ? { confInclusive: true } : {}) });
   if (!r.signal.aborted) {
     recordFetchedFloors(p, options.conf, lowMap, browser && (!!lowMap || reqConf < FETCH.conf));
     recordPredPresetKey(p, browser && !hub.api.mock && r.engine.capabilities.profile === false ? 'fast' : pKey);
@@ -384,13 +363,8 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
     const retry = o.retryTick.get(), explicitRetry = retry !== lastRetry;
     lastRetry = retry;
     if (o.isBatchRunningAll?.()) return;
-    // A target change can clear an error, but the previous JPEG is no longer a valid input.
-    // Read without subscribing so a pause retains its failure and Retry action.
-    if (s && untrack(() => o.isUnsyncedVideoPreview?.())) {
-      o.predicting.set(false); o.error.set(null); o.weightsMissing.set(false);
-      return;
-    }
-
+    // A target change can clear an error, but the previous JPEG is no longer a valid input. Read without subscribing so a pause retains its failure and Retry action.
+    if (s && untrack(() => o.isUnsyncedVideoPreview?.())) return void (o.predicting.set(false), o.error.set(null), o.weightsMissing.set(false));
     if (!id || !s || untrack(() => o.restored(id, s, on, infKey, pKey) || !!o.consumeReuse?.(id, s, on))) {
       return untrack(() => {
         const curPred = o.pred.peek();
@@ -399,13 +373,7 @@ export function useSinglePredict(o: SinglePredictInput): () => boolean {
       });
     }
     const cached = !explicitRetry ? untrack(() => o.getCachedBatchPred?.(id, s, on, infKey, pKey) ?? null) : null;
-    if (cached) {
-      return untrack(() => {
-        const same = o.pred.peek() === cached;
-        o.pred.set(cached); o.predSourceKey.set(sourceImageKey(s)); o.predicting.set(false);
-        if (!same) { o.error.set(null); o.weightsMissing.set(false); }
-      });
-    }
+    if (cached) return untrack(() => { const same = o.pred.peek() === cached; o.pred.set(cached); o.predSourceKey.set(sourceImageKey(s)); o.predicting.set(false); if (!same) { o.error.set(null); o.weightsMissing.set(false); } });
     if (!explicitRetry && untrack(() => !!o.wasBatchStopped?.(s))) return untrack(() => o.predicting.set(false));
 
     const ctrl = (activeCtrl = new AbortController());

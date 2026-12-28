@@ -21,6 +21,7 @@ import { hasFeature } from '$lib/throughput';
 import { cliServerUrl, serverCommand, splitCliFlags, trainCommand } from '$lib/trainCli';
 import { errorDetail, toast } from '$lib/ui/toast';
 import { queueToastKey } from '../run/queueState';
+import { useSystem } from '../routeUi';
 import {
   ampBlockOf, canonicalDevice, clipName, copiedSeed, DEFAULT_AUGMENT, deviceLabelOf, deviceMessage, errorCount,
   firstError, formErrors, initialDraftState, isInt, landOn, MAX_RUN_NAME, missingDevice, parseInitialQuery,
@@ -207,7 +208,7 @@ export function runNewState() {
     augment.set(deep({ ...structuredClone(DEFAULT_AUGMENT), close_mosaic: untrack(() => defaultCloseMosaic.get()) }));
   };
 
-  const datasets = followedDatasets(), system = new Resource((s) => hub.api.system(s)), folo2Supported = computed(() => supportsFolo2(system.data));
+  const datasets = followedDatasets(), system = useSystem(), folo2Supported = computed(() => supportsFolo2(system.data));
   effect(() => { if (system.data && !folo2Supported.get() && isFolo2Arch(arch.get())) arch.set(archWithFamily(arch.get(), 'folo')); });
 
   const cloudPick = new CloudPick(() => system.data);

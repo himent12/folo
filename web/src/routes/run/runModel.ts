@@ -290,33 +290,19 @@ const sameObj = <T extends object>(a: T | undefined, b: T | undefined) => {
 
 /** Derived metric series, y-domain fits, cursor, and status copy for a run's KPIs and charts. */
 export class RunModel {
-  readonly run: () => Run;
-  private readonly server: () => Run;
-  private readonly shortAnswers: () => number;
-  readonly held: () => boolean;
+  readonly run: () => Run; private readonly server: () => Run; private readonly shortAnswers: () => number; readonly held: () => boolean;
   readonly live = computed(() => ACTIVE.includes(this.run().status));
   readonly progress = computed(() => runProgress(this.run()));
   readonly elapsed = computed(() => trainingSeconds(this.run()));
-  private readonly stepData: StepSeries;
-  private readonly epochData: EpochSeries;
-  readonly stepsRev: () => number;
-  readonly epochsRev: () => number;
+  private readonly stepData: StepSeries; private readonly epochData: EpochSeries;
+  readonly stepsRev: () => number; readonly epochsRev: () => number;
   readonly lastStep = computed(() => (this.stepsRev(), this.stepData.steps.at(-1)));
   readonly lastEpoch = computed(() => (this.epochsRev(), this.epochData.epochs.at(-1)));
   readonly prevEpoch = computed(() => (this.epochsRev(), this.epochData.epochs.at(-2)));
-  readonly observed = computed(() => {
-    this.stepsRev();
-    const ls = this.lastStep.get(), le = this.lastEpoch.get();
-    return Math.max(ls ? ls.step / this.stepData.spe : 0, le ? le.epoch : 0);
-  });
-
-  readonly smoothing: Signal<Smoothing> = prefSignal('lossSmoothing');
-  readonly scale: Signal<Scale> = prefSignal('lossScale');
-  readonly cursor = signal<number | null>(null);
-  readonly horizon = signal<'observed' | 'full'>('full');
-  readonly lrView = signal<'lr' | 'ips'>('lr');
-  private readonly pulse = signal(0);
-  private readonly focus = signal(0);
+  readonly observed = computed(() => { this.stepsRev(); const ls = this.lastStep.get(), le = this.lastEpoch.get(); return Math.max(ls ? ls.step / this.stepData.spe : 0, le ? le.epoch : 0); });
+  readonly smoothing: Signal<Smoothing> = prefSignal('lossSmoothing'); readonly scale: Signal<Scale> = prefSignal('lossScale');
+  readonly cursor = signal<number | null>(null); readonly horizon = signal<'observed' | 'full'>('full'); readonly lrView = signal<'lr' | 'ips'>('lr');
+  private readonly pulse = signal(0); private readonly focus = signal(0);
 
   constructor(src: RunSource) {
     this.run = () => src.run!;
@@ -375,8 +361,7 @@ export class RunModel {
     ];
   });
   readonly lossSeries = computed((): Series[] => {
-    const rev = this.stepsRev(), a = this.alpha(), d = this.stepData;
-    const [total, box, cls, dfl] = LOSS_FIELDS.map((f) => d.smoothed(f, a)) as [Track, Track, Track, Track];
+    const rev = this.stepsRev(), a = this.alpha(), d = this.stepData, [total, box, cls, dfl] = LOSS_FIELDS.map((f) => d.smoothed(f, a)) as [Track, Track, Track, Track];
     return [
       { id: 'raw', label: 'total (raw)', color: 'var(--text-primary)', ghost: true, points: a > 0 ? d.raw('total').pts : [], rev },
       { id: 'total', label: 'total', color: 'var(--text-primary)', emphasis: true, end: this.endMark.get(), points: total.pts, bounds: total.ext, rev },
@@ -392,19 +377,13 @@ export class RunModel {
     if (all.length && points.at(-1) !== all.at(-1)) points.push(all.at(-1)!);
     return [{ id: 'lr', label: 'lr', color: 'var(--text-secondary)', end: this.endMark.get(), points }];
   });
-  readonly ipsSeries = computed((): Series[] => {
-    const rev = this.stepsRev(), ips = this.stepData.smoothed('ips', 0.9);
-    return [{ id: 'ips', label: 'img/s', color: 'var(--text-secondary)', end: this.endMark.get(), points: ips.pts, bounds: ips.ext, rev }];
-  });
+  readonly ipsSeries = computed((): Series[] => { const rev = this.stepsRev(), ips = this.stepData.smoothed('ips', 0.9); return [{ id: 'ips', label: 'img/s', color: 'var(--text-secondary)', end: this.endMark.get(), points: ips.pts, bounds: ips.ext, rev }]; });
   readonly ips = computed(() => {
     this.stepsRev();
-    const pts = this.stepData.smoothed('ips', 0.9).pts, raw = this.stepData.raw('ips').pts;
-    const rawStart = Math.max(0, raw.length - IPS_WINDOW), n = raw.length - rawStart;
+    const pts = this.stepData.smoothed('ips', 0.9).pts, raw = this.stepData.raw('ips').pts, rawStart = Math.max(0, raw.length - IPS_WINDOW), n = raw.length - rawStart;
     let sum = 0;
     for (let i = rawStart; i < raw.length; i++) sum += raw[i]!.y;
-    const ptsStart = Math.max(0, pts.length - IPS_WINDOW), trend = new Array<number>(pts.length - ptsStart);
-    for (let i = 0; i < trend.length; i++) trend[i] = pts[ptsStart + i]!.y;
-    return { trend, avg: n > 0 ? sum / n : null, n };
+    return { trend: pts.slice(Math.max(0, pts.length - IPS_WINDOW)).map((p) => p.y), avg: n > 0 ? sum / n : null, n };
   });
   readonly smoothedLast = computed(() => (this.stepsRev(), this.smoothing.get() !== '0' ? this.stepData.smoothed('total', this.alpha()).pts.at(-1)?.y : undefined));
   readonly lrExp = computed(() => { this.stepsRev(); const m = this.stepData.lrMax(); return m > 0 ? Math.floor(Math.log10(m)) : 0; });

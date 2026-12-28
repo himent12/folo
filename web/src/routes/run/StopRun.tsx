@@ -10,8 +10,7 @@ import type { Model, Run } from '$lib/api/types';
 import { bytes } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { router } from '$lib/router';
-import Button from '$lib/ui/Button';
-import Dialog from '$lib/ui/Dialog';
+import { ConfirmDialog } from '$lib/ui/Dialog';
 import { DialogStatus } from '$lib/ui/feedback';
 import { toast } from '$lib/ui/toast';
 import type { IconType } from '$lib/ui/types';
@@ -83,15 +82,10 @@ function RunConfirmDialog<T extends Pick<Run, 'id' | 'name'>>(props: {
   }
 
   return (
-    <Dialog
-      open={!!props.run} onclose={props.onclose} onbeforeclose={() => !busy.peek()} size="sm" status={status}
+    <ConfirmDialog
+      open={!!props.run} onClose={props.onclose} busy={busy.get()} status={status}
       title={props.run ? props.title(props.run) : ''} description={props.run ? props.description(props.run) : undefined}
-      footer={() => (
-        <>
-          <Button disabled={busy.get()} onclick={() => !busy.peek() && props.onclose()}>{props.cancelLabel}</Button>{' '}
-          <Button variant="destructive" icon={props.icon} loading={busy.get()} onclick={confirm}>{props.run ? props.confirmLabel(props.run) : ''}</Button>
-        </>
-      )}
+      cancelLabel={props.cancelLabel} confirmLabel={props.run ? props.confirmLabel(props.run) : ''} icon={props.icon} onConfirm={confirm}
     />
   );
 }

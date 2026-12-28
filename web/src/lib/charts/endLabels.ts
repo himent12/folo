@@ -54,17 +54,13 @@ function segmentsCross(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
 }
 
 class Obstacles {
-  private readonly n: number;
-  private readonly segs: (number[] | undefined)[][];
-  private readonly lo: Float64Array[];
-  private readonly hi: Float64Array[];
+  private readonly n: number; private readonly segs: (number[] | undefined)[][];
+  private readonly lo: Float64Array[]; private readonly hi: Float64Array[];
   private sat?: { x0: number; y0: number; w: number; h: number; sum: Uint32Array };
 
   constructor(private readonly curves: readonly (readonly Pt[])[], private readonly x0: number, x1: number) {
     this.n = Math.max(1, Math.ceil((x1 - x0) / COL) + 1);
-    this.segs = curves.map(() => []);
-    this.lo = curves.map(() => new Float64Array(this.n).fill(Infinity));
-    this.hi = curves.map(() => new Float64Array(this.n).fill(-Infinity));
+    this.segs = curves.map(() => []); this.lo = curves.map(() => new Float64Array(this.n).fill(Infinity)); this.hi = curves.map(() => new Float64Array(this.n).fill(-Infinity));
     curves.forEach((c, k) => {
       const segs = this.segs[k]!, lo = this.lo[k]!, hi = this.hi[k]!;
       for (let i = 1; i < c.length; i++) {
@@ -73,9 +69,7 @@ class Obstacles {
         const yAt = (x: number) => (b.x === a.x ? NaN : a.y + ((x - a.x) / (b.x - a.x)) * (b.y - a.y));
         for (let j = this.col(ax); j <= this.col(bx); j++) {
           (segs[j] ??= []).push(i);
-          const edge = j === 0 || j === this.n - 1;
-          const y0 = edge ? NaN : yAt(Math.max(ax, this.x0 + j * COL)), y1 = edge ? NaN : yAt(Math.min(bx, this.x0 + (j + 1) * COL));
-          const nan = Number.isNaN(y0 + y1);
+          const edge = j === 0 || j === this.n - 1, y0 = edge ? NaN : yAt(Math.max(ax, this.x0 + j * COL)), y1 = edge ? NaN : yAt(Math.min(bx, this.x0 + (j + 1) * COL)), nan = Number.isNaN(y0 + y1);
           lo[j] = Math.min(lo[j]!, (nan ? Math.min(a.y, b.y) : Math.min(y0, y1)) - 1e-6);
           hi[j] = Math.max(hi[j]!, (nan ? Math.max(a.y, b.y) : Math.max(y0, y1)) + 1e-6);
         }
@@ -83,48 +77,33 @@ class Obstacles {
     });
   }
 
-  private col(x: number): number { return Math.min(this.n - 1, Math.max(0, Math.floor((x - this.x0) / COL))); }
-
+  private col = (x: number): number => Math.min(this.n - 1, Math.max(0, Math.floor((x - this.x0) / COL)));
   surelyHit(g: Box, area: Box): boolean {
-    const t = (this.sat ??= this.table(area));
-    const cx0 = Math.max(0, Math.ceil((g.x0 + 1e-6 - t.x0) / CELL)), cy0 = Math.max(0, Math.ceil((g.y0 + 1e-6 - t.y0) / CELL));
-    const cx1 = Math.min(t.w, Math.floor((g.x1 - 1e-6 - t.x0) / CELL)), cy1 = Math.min(t.h, Math.floor((g.y1 - 1e-6 - t.y0) / CELL));
+    const t = (this.sat ??= this.table(area)), cx0 = Math.max(0, Math.ceil((g.x0 + 1e-6 - t.x0) / CELL)), cy0 = Math.max(0, Math.ceil((g.y0 + 1e-6 - t.y0) / CELL)), cx1 = Math.min(t.w, Math.floor((g.x1 - 1e-6 - t.x0) / CELL)), cy1 = Math.min(t.h, Math.floor((g.y1 - 1e-6 - t.y0) / CELL));
     if (cx1 <= cx0 || cy1 <= cy0) return false;
     const W = t.w + 1;
     return t.sum[cy1 * W + cx1]! - t.sum[cy0 * W + cx1]! - t.sum[cy1 * W + cx0]! + t.sum[cy0 * W + cx0]! > 0;
   }
-
   private table(area: Box) {
-    const w = Math.max(1, Math.ceil((area.x1 - area.x0) / CELL)), h = Math.max(1, Math.ceil((area.y1 - area.y0) / CELL)), W = w + 1;
-    const sum = new Uint32Array(W * (h + 1));
-    for (const c of this.curves)
-      for (let i = 1; i < c.length; i++) {
-        if (c[i]!.move) continue;
-        const a = c[i - 1]!, b = c[i]!, steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y));
-        for (let s = 0; s <= steps; s++) {
-          const f = steps ? s / steps : 0;
-          const cx = Math.floor((a.x + (b.x - a.x) * f - area.x0) / CELL), cy = Math.floor((a.y + (b.y - a.y) * f - area.y0) / CELL);
-          if (cx >= 0 && cx < w && cy >= 0 && cy < h) sum[(cy + 1) * W + cx + 1]!++;
-        }
+    const w = Math.max(1, Math.ceil((area.x1 - area.x0) / CELL)), h = Math.max(1, Math.ceil((area.y1 - area.y0) / CELL)), W = w + 1, sum = new Uint32Array(W * (h + 1));
+    for (const c of this.curves) for (let i = 1; i < c.length; i++) {
+      if (c[i]!.move) continue;
+      const a = c[i - 1]!, b = c[i]!, steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y));
+      for (let s = 0; s <= steps; s++) {
+        const f = steps ? s / steps : 0, cx = Math.floor((a.x + (b.x - a.x) * f - area.x0) / CELL), cy = Math.floor((a.y + (b.y - a.y) * f - area.y0) / CELL);
+        if (cx >= 0 && cx < w && cy >= 0 && cy < h) sum[(cy + 1) * W + cx + 1]!++;
       }
-    for (let y = 1; y <= h; y++)
-      for (let x = 1; x <= w; x++) sum[y * W + x]! += sum[(y - 1) * W + x]! + sum[y * W + x - 1]! - sum[(y - 1) * W + x - 1]!;
+    }
+    for (let y = 1; y <= h; y++) for (let x = 1; x <= w; x++) sum[y * W + x]! += sum[(y - 1) * W + x]! + sum[y * W + x - 1]! - sum[(y - 1) * W + x - 1]!;
     return { x0: area.x0, y0: area.y0, w, h, sum };
   }
-
   private scan(k: number, x0: number, x1: number, y0: number, y1: number, test: (a: Pt, b: Pt) => boolean): boolean {
     const c = this.curves[k]!, segs = this.segs[k]!, lo = this.lo[k]!, hi = this.hi[k]!;
-    for (let j = this.col(x0), z = this.col(x1); j <= z; j++) {
-      if (hi[j]! < y0 || lo[j]! > y1) continue;
-      for (const i of segs[j]!) if (test(c[i - 1]!, c[i]!)) return true;
-    }
+    for (let j = this.col(x0), z = this.col(x1); j <= z; j++) if (hi[j]! >= y0 && lo[j]! <= y1) for (const i of segs[j]!) if (test(c[i - 1]!, c[i]!)) return true;
     return false;
   }
-
-  hitsBox(k: number, g: Box): boolean { return this.scan(k, g.x0, g.x1, g.y0, g.y1, (a, b) => segmentHits(a, b, g)); }
-  crosses(k: number, a: Pt, b: Pt): boolean {
-    return this.scan(k, Math.min(a.x, b.x), Math.max(a.x, b.x), Math.min(a.y, b.y), Math.max(a.y, b.y), (u, v) => segmentsCross(u, v, a, b));
-  }
+  hitsBox = (k: number, g: Box) => this.scan(k, g.x0, g.x1, g.y0, g.y1, (a, b) => segmentHits(a, b, g));
+  crosses = (k: number, a: Pt, b: Pt) => this.scan(k, Math.min(a.x, b.x), Math.max(a.x, b.x), Math.min(a.y, b.y), Math.max(a.y, b.y), (u, v) => segmentsCross(u, v, a, b));
 }
 
 /** Places direct end labels in priority rounds (near ends, gutter column, or bounded obstacle search). */

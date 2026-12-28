@@ -1,5 +1,4 @@
 // Collapsible Inference Options controller & UI for Playground (Standard, SAHI, TTA, browser precision).
-import ChevronRight from '$icons/chevron-right';
 import { computed, createUniqueId, css, signal, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { InferencePreset, Prediction } from '$lib/api/types';
@@ -13,6 +12,7 @@ import Segmented from '$lib/ui/Segmented';
 import Switch from '$lib/ui/Switch';
 import type { RunOn } from './predict';
 import PresetProfile, { type PresetProfilerController } from './PresetProfile';
+import { DisclosureToggle } from './Rail';
 
 interface InferenceAvailability { sahi: boolean; tta: boolean; sahiReason: string | null; ttaReason: string | null; note: string | null }
 interface UseInferenceOptionsInput {
@@ -164,20 +164,12 @@ export default function InferenceOptions(props: {
 
   return (
     <div class="inf-opt" class:inline={!!props.inline} data-inference-options>
-      {props.profiler ? (
-        <PresetProfile
-          preset={props.ctrl.preset}
-          setPreset={props.profiler.selectPreset}
-          effective={props.effective}
-          profiler={props.profiler}
-          disabled={props.profileDisabled}
-        />
-      ) : null}
-      <button type="button" class="inf-toggle" aria-expanded={open.get()} onclick={() => open.set(!open.peek())}>
-        <ChevronRight size={14} class={open.get() ? 'chev open' : 'chev'} aria-hidden="true" />
-        <span class="inf-title">Inference options</span>
-        <span class="inf-badge num" class:active={!!activeBadge.get()}>{activeBadge.get() ?? 'Standard'}</span>
-      </button>
+      {props.profiler ? <PresetProfile preset={props.ctrl.preset} setPreset={props.profiler.selectPreset} effective={props.effective} profiler={props.profiler} disabled={props.profileDisabled} /> : null}
+      <DisclosureToggle
+        open={open.get()} toggleClass="inf-toggle" titleClass="inf-title" title="Inference options"
+        onToggle={() => open.set(!open.peek())}
+        badge={() => <span class="inf-badge num" class:active={!!activeBadge.get()}>{activeBadge.get() ?? 'Standard'}</span>}
+      />
       {open.get() ? (
         <div class="inf-body">
           <div class="inf-row"><span class="inf-label">Mode</span><Segmented label="Inference mode" size="sm" describedby={availNote.get() ? noteId : undefined} bind:value={modeValue} options={modeOptions.get()} /></div>
@@ -210,9 +202,6 @@ export default function InferenceOptions(props: {
 css`
   .inf-opt { display: grid; gap: var(--space-2); min-width: 0; }
   .inf-opt.inline { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
-  .inf-toggle { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: var(--control-sm); padding: 0; color: var(--text-primary); text-align: left; }
-  .inf-toggle :global(svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
-  .inf-toggle :global(svg.chev.open) { transform: rotate(90deg); }
   .inf-title { font-size: var(--type-base-size); line-height: var(--type-base-line); font-weight: var(--weight-medium); color: var(--text-primary); }
   .inf-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); text-align: right; white-space: normal; }
   .inf-badge.active { padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-medium); }

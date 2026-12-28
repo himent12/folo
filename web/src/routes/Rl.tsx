@@ -2,7 +2,6 @@
 import ArrowLeft from '$icons/arrow-left';
 import Sparkles from '$icons/sparkles';
 import { computed, css, effect, signal, untrack } from 'fw';
-import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
@@ -16,6 +15,7 @@ import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import Panel from '$lib/ui/Panel';
 import Tabs, { type Tab } from '$lib/ui/Tabs';
+import { isFeatureUnsupported, readEnum, useSystem } from './routeUi';
 import AgentEnvGenerator from './rl/AgentEnvGenerator';
 import BaseModelSection from './rl/BaseModelSection';
 import EnvGallery from './rl/EnvGallery';
@@ -24,8 +24,7 @@ import RunPanel from './rl/RunPanel';
 import { isRlTerminal, type RlTab } from './rl/state';
 
 const VALID_TABS: readonly RlTab[] = ['studio', 'runs', 'policies'];
-const parseTab = (raw: string | null): RlTab => (raw && VALID_TABS.includes(raw as RlTab) ? (raw as RlTab) : 'studio');
-const isRlUnsupported = (err: unknown) => err instanceof ApiError && ((err.status === 501 && err.code === 'not_implemented') || err.status === 404);
+const parseTab = (raw: string | null): RlTab => readEnum(raw, VALID_TABS, 'studio');
 
 export default function Rl() {
   setCrumbs({ label: 'RL' });
@@ -54,7 +53,7 @@ export default function Rl() {
     router.go(`/rl${qs ? `?${qs}` : ''}`, { replace: true });
   }
 
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const lacksFeature = computed(() => hub.lacks(RL_FEATURE) || (!!system.data && !hasFeature(system.data, RL_FEATURE)));
   const list = <T,>(fetch: (s: AbortSignal) => Promise<T[]>, poll?: number) =>
     new Resource((s) => (lacksFeature.get() ? Promise.resolve<T[]>([]) : fetch(s)), { poll });
@@ -70,7 +69,7 @@ export default function Rl() {
     if (!cur || !items.some((m) => m.id === cur)) selectedBaseId.set(items[0]!.id);
   });
 
-  const unsupported = computed(() => lacksFeature.get() || [agents.error, baseModels.error, envs.error, runs.error, policies.error].some(isRlUnsupported));
+  const unsupported = computed(() => lacksFeature.get() || [agents.error, baseModels.error, envs.error, runs.error, policies.error].some(isFeatureUnsupported));
   const selectedBase = computed(() => (baseModels.data ?? []).find((m) => m.id === selectedBaseId.get()) ?? null);
   const selectedEnvs = computed(() => { const set = new Set(selectedEnvIds.get()); return (envs.data ?? []).filter((e) => set.has(e.id)); });
   const activeRun = computed(() => {

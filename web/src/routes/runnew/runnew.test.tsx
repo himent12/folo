@@ -38,6 +38,8 @@ beforeEach(saveRouteState);
 afterEach(teardownRoute);
 
 const SERVER = 'http://127.0.0.1:7878', GiB = 2 ** 30;
+const inp = (s: string, root: ParentNode) => q<HTMLInputElement>(s, root)!;
+const sel = (s: string, root: ParentNode) => q<HTMLSelectElement>(s, root)!;
 const cleanErrors = (): FormErrors => Object.fromEntries(Object.keys(FIELD).map((k) => [k, null])) as FormErrors;
 const open = (query = '', api?: MockApi, waitFor: 'dataset' | 'none' = 'dataset') =>
   openRunNew({ query, api, stubRouterGo: true, waitFor, clearSession: true });
@@ -185,70 +187,54 @@ describe('New run components: DatasetSection, ModelSection, WhyLine, EstimateFig
   });
 
   it('keeps a copied swarm from starting on one GPU if the server lacks support', async () => {
-    const api = new MockApi('normal', 0);
-    const colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
-    const system = await api.system();
-    const older = { ...system, features: system.features?.filter((f) => f !== 'colab_swarm') };
-    hub.api = api;
-    hub.mode = 'mock';
+    const api = new MockApi('normal', 0), colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
+    const system = await api.system(), older = { ...system, features: system.features?.filter((f) => f !== 'colab_swarm') };
+    hub.api = api; hub.mode = 'mock';
     let cp!: CloudPick;
-    mountView(() => { cp = new CloudPick(() => older); return <div />; });
+    mountView(() => ((cp = new CloudPick(() => older)), <div />));
     const offer = (await api.cloudOffers(colab.id)).offers[0]!;
     cp.prefill({ connection_id: colab.id, offer_id: offer.id, swarm_size: 2 }, offer.gpu);
     await until(() => cp.offer.get(), 'restored offer');
     expect(cp.errors.get().runon).toContain('Colab swarm support');
-    cp.choose('local');
-    cp.choose(colab.id);
+    cp.choose('local'); cp.choose(colab.id);
     expect(cp.errors.get().runon).toBeNull();
   });
 
   it('offers paid Colab swarms, validates the count, resets on connection changes and previews the exact request', async () => {
-    const api = new MockApi('normal', 0);
-    const colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
-    const { target } = await open('', api);
-    const pick = (id: string) => chooseOpt(q<HTMLSelectElement>('select#runon', target)!, id);
+    const api = new MockApi('normal', 0), colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
+    const { target } = await open('', api), pick = (id: string) => chooseOpt(sel('select#runon', target), id);
     await until(() => q(`select#runon option[value="${colab.id}"]`, target), 'Colab connection');
     pick(colab.id);
     const swarm = await until(() => q<HTMLInputElement>('#swarm', target), 'GPU count');
     await until(() => q('.cli code', target)?.textContent?.includes('--cloud'), 'Colab command');
-    expect(swarm.value).toBe('1');
-    expect(q('.cli code', target)?.textContent).not.toContain('--swarm-size');
+    expect([swarm.value, q('.cli code', target)?.textContent?.includes('--swarm-size')]).toEqual(['1', false]);
     for (const wrong of ['0', '1.5', '9']) {
       typeIn(swarm, wrong);
-      expect(swarm.getAttribute('aria-invalid')).toBe('true');
-      expect(q('.cli code', target)).toBeNull();
+      expect([swarm.getAttribute('aria-invalid'), q('.cli code', target)]).toEqual(['true', null]);
     }
     typeIn(swarm, '3');
-    expect(q('.cli code', target)?.textContent).toContain('--swarm-size 3');
-    expect(target.textContent).toContain('Start on 3 GPUs');
-    expect(target.textContent).toContain('1 GPU reference');
-    expect(target.textContent).not.toContain('Not billed');
-    pick('cc_4d2a');
-    expect(q('#swarm', target)).toBeNull();
-    pick(colab.id);
-    expect(q<HTMLInputElement>('#swarm', target)!.value).toBe('1');
-    typeIn(q<HTMLInputElement>('#swarm', target)!, '2');
+    expect([q('.cli code', target)?.textContent?.includes('--swarm-size 3'), target.textContent?.includes('Start on 3 GPUs'), target.textContent?.includes('1 GPU reference'), target.textContent?.includes('Not billed')]).toEqual([true, true, true, false]);
+    pick('cc_4d2a'); expect(q('#swarm', target)).toBeNull();
+    pick(colab.id); expect(inp('#swarm', target).value).toBe('1');
+    typeIn(inp('#swarm', target), '2');
     await until(() => q('.cli code', target)?.textContent?.includes('--swarm-size 2'), 'swarm command');
     expect((await start(api, target)).compute).toMatchObject({ connection_id: colab.id, swarm_size: 2 });
   });
 
   it('syncs cloud --cloud/--offer/--max-preempt-retries CLI preview and sends max_preempt_retries only to createRun', async () => {
-    const { api, target } = await open();
-    const [estimateSpy, createSpy] = [vi.spyOn(api, 'estimateRun'), vi.spyOn(api, 'createRun')];
+    const { api, target } = await open(), [estimateSpy, createSpy] = [vi.spyOn(api, 'estimateRun'), vi.spyOn(api, 'createRun')];
     await until(() => q('select#runon option[value="cc_4d2a"]', target), 'cloud connection');
-    chooseOpt(q<HTMLSelectElement>('select#runon', target)!, 'cc_4d2a');
+    chooseOpt(sel('select#runon', target), 'cc_4d2a');
     await until(() => q('input#preempt', target) && q('.cli code', target)?.textContent?.includes('--cloud cc_4d2a'), 'cloud CLI');
-    expect([q<HTMLInputElement>('[data-auto-batch-toggle]', target)!.disabled, q('.cli code', target)?.textContent?.includes('--set auto_batch=true'), q('.cli code', target)?.textContent?.includes('--max-preempt-retries')]).toEqual([true, false, false]);
+    expect([inp('[data-auto-batch-toggle]', target).disabled, q('.cli code', target)?.textContent?.includes('--set auto_batch=true'), q('.cli code', target)?.textContent?.includes('--max-preempt-retries')]).toEqual([true, false, false]);
 
-    typeIn(q<HTMLInputElement>('input#preempt', target)!, '21');
+    typeIn(inp('input#preempt', target), '21');
     expect([q('.cli code', target), /0.*20/.test(q('.cli .cli-note', target)?.textContent ?? '')]).toEqual([null, true]);
-    typeIn(q<HTMLInputElement>('input#preempt', target)!, '3');
-    typeIn(q<HTMLInputElement>('input#hours', target)!, '0');
+    typeIn(inp('input#preempt', target), '3'); typeIn(inp('input#hours', target), '0');
     expect(q('.cli code', target)).toBeNull();
-    typeIn(q<HTMLInputElement>('input#hours', target)!, '12');
+    typeIn(inp('input#hours', target), '12');
 
-    prefs.serverUrl = 'http://gpu-box:7878';
-    typeIn(q<HTMLInputElement>('input#preempt', target)!, '0');
+    prefs.serverUrl = 'http://gpu-box:7878'; typeIn(inp('input#preempt', target), '0');
     const cloudCode = q('.cli code', target)?.textContent ?? '';
     expect([cloudCode.includes('--max-preempt-retries 0'), cloudCode.includes('--server http://gpu-box:7878'), /--data ds_\w+/.test(cloudCode), q('.cli', target)?.textContent?.includes('FOLO_TOKEN')]).toEqual([true, true, true, true]);
 
@@ -262,27 +248,24 @@ describe('New run components: DatasetSection, ModelSection, WhyLine, EstimateFig
 describe('New run form bindings, validation, and Summary sheet', () => {
   it('preserves typed run name, syncs dataset select/cards, and drives phone arch picker via keyboard', async () => {
     const { api: a1, target: t1 } = await open();
-    typeIn(q<HTMLInputElement>('input#name', t1)!, 'my-run');
-    click(q<HTMLInputElement>('input[name="dataset"]:not(:checked)', t1)!);
-    click(q<HTMLInputElement>('input[name="arch"][value="folo-m"]', t1)!);
-    expect([q<HTMLInputElement>('input#name', t1)!.value, (await start(a1, t1)).name]).toEqual(['my-run', 'my-run']);
+    typeIn(inp('input#name', t1), 'my-run');
+    click(inp('input[name="dataset"]:not(:checked)', t1));
+    click(inp('input[name="arch"][value="folo-m"]', t1));
+    expect([inp('input#name', t1).value, (await start(a1, t1)).name]).toEqual(['my-run', 'my-run']);
     resetSubcase();
 
-    const { api: a2, target: t2 } = await open();
-    const other = q<HTMLInputElement>('input[name="dataset"]:not(:checked)', t2)!.value;
-    chooseOpt(q<HTMLSelectElement>('select#dataset-pick', t2)!, other);
-    const otherRadio = q<HTMLInputElement>(`input[name="dataset"][value="${other}"]`, t2)!;
+    const { api: a2, target: t2 } = await open(), other = inp('input[name="dataset"]:not(:checked)', t2).value;
+    chooseOpt(sel('select#dataset-pick', t2), other);
+    const otherRadio = inp(`input[name="dataset"][value="${other}"]`, t2);
     expect([otherRadio.checked, otherRadio.closest('.card')!.classList.contains('on')]).toEqual([true, true]);
-    const back = q<HTMLInputElement>('input[name="dataset"]:not(:checked)', t2)!;
-    click(back);
-    expect([q<HTMLSelectElement>('select#dataset-pick', t2)!.value, (await start(a2, t2)).dataset_id]).toEqual([back.value, back.value]);
+    const back = inp('input[name="dataset"]:not(:checked)', t2); click(back);
+    expect([sel('select#dataset-pick', t2).value, (await start(a2, t2)).dataset_id]).toEqual([back.value, back.value]);
     resetSubcase();
 
-    setViewportWidth(390);
-    const { api: a3, target: t3 } = await open();
+    setViewportWidth(390); const { api: a3, target: t3 } = await open();
     expect(checked(t3, 'arch-pick')).toBe('S');
     pressKey(q('#arch-pick', t3)!, 'ArrowRight');
-    expect([checked(t3, 'arch-pick'), q<HTMLInputElement>('input[name="arch"]:checked', t3)!.value]).toEqual(['M', 'folo-m']);
+    expect([checked(t3, 'arch-pick'), inp('input[name="arch"]:checked', t3).value]).toEqual(['M', 'folo-m']);
     pressKey(q('#arch-pick', t3)!, 'Home');
     expect([checked(t3, 'arch-pick'), rowVal(t3, 'Model'), (await start(a3, t3)).arch]).toEqual(['N', 'folo-n', 'folo-n']);
   });
@@ -296,49 +279,39 @@ describe('New run form bindings, validation, and Summary sheet', () => {
     expect([checked(target, 'batch'), rowVal(target, 'Batch')]).toEqual(['8', '8']);
     click(qa<HTMLElement>('#imgsz [role="radio"]', target).find((b) => textOf(b) === '480')!);
     expect(rowVal(target, 'Image size')).toBe('480 px');
-    click(q<HTMLInputElement>('input[name="dataset"]:not([value="ds_shapes"])', target)!);
+    click(inp('input[name="dataset"]:not([value="ds_shapes"])', target));
     await new Promise((r) => setTimeout(r, 50)); flush();
     expect(checked(target, 'imgsz')).toBe('480');
     const c1 = await start(api, target);
     expect([c1.batch, c1.imgsz]).toEqual([8, 480]);
     resetSubcase();
 
-    const { api: a2, target: t2 } = await open();
-    openAdvanced(t2);
-    const lrHint = () => { const id = q<HTMLInputElement>('input#lr0', t2)!.getAttribute('aria-describedby'); return id ? q(`#${id}`, t2)?.textContent?.trim() : undefined; };
+    const { api: a2, target: t2 } = await open(); openAdvanced(t2);
+    const lrHint = () => { const id = inp('input#lr0', t2).getAttribute('aria-describedby'); return id ? q(`#${id}`, t2)?.textContent?.trim() : undefined; };
     expect(lrHint()).toBe('Not used with Auto, which picks 0.01. Choose an optimizer to set it.');
     click(qa<HTMLButtonElement>('#sec-model .seg button', t2).find((b) => b.textContent?.includes('FOLO v2'))!);
     expect(lrHint()).toBe('Not used with Auto, which picks 0.012. Choose an optimizer to set it.');
-    chooseOpt(q<HTMLSelectElement>('select#weights', t2)!, [...q<HTMLSelectElement>('select#weights', t2)!.options].find((o) => o.value !== 'none')!.value);
+    chooseOpt(sel('select#weights', t2), [...sel('select#weights', t2).options].find((o) => o.value !== 'none')!.value);
     expect(lrHint()).toBe('Not used with Auto, which picks 0.01. Choose an optimizer to set it.');
-    chooseOpt(q<HTMLSelectElement>('select#opt', t2)!, 'adamw');
+    chooseOpt(sel('select#opt', t2), 'adamw');
     expect(lrHint()).toBe('Warmup 3 epochs, then linear to 1%.');
     for (const [v, bad] of [['1e-46', true], ['9.9999999999', true], ['1e-30', false], ['0.01', false]] as const) {
-      typeIn(q<HTMLInputElement>('input#lr0', t2)!, v);
-      expect(q<HTMLInputElement>('input#lr0', t2)!.getAttribute('aria-invalid'), v).toBe(bad ? 'true' : null);
+      typeIn(inp('input#lr0', t2), v); expect(inp('input#lr0', t2).getAttribute('aria-invalid'), v).toBe(bad ? 'true' : null);
     }
-    chooseOpt(q<HTMLSelectElement>('select#opt', t2)!, 'sgd');
-    typeIn(q<HTMLInputElement>('input#lr0', t2)!, '0.02');
-    typeIn(q<HTMLInputElement>('input#seed', t2)!, '7');
+    chooseOpt(sel('select#opt', t2), 'sgd'); typeIn(inp('input#lr0', t2), '0.02'); typeIn(inp('input#seed', t2), '7');
     expect(rowVal(t2, 'Optimizer')).toBe('SGD');
     const c2 = await start(a2, t2);
     expect([c2.optimizer, c2.lr0, c2.seed]).toEqual(['sgd', 0.02, 7]);
     resetSubcase();
 
-    const { api: a3, target: t3 } = await open();
-    openAdvanced(t3);
+    const { api: a3, target: t3 } = await open(); openAdvanced(t3);
     const create = vi.spyOn(a3, 'createRun');
     for (const bad of ['9007199254740992', '-1', '9007199254740990.5', '1e3', '5.0', '+5', '1,000', '']) {
-      typeIn(q<HTMLInputElement>('input#seed', t3)!, bad);
-      expect(q('#seed-error', t3)!.textContent).toBe('A whole number from 0 to 9,007,199,254,740,991.');
+      typeIn(inp('input#seed', t3), bad); expect(q('#seed-error', t3)!.textContent).toBe('A whole number from 0 to 9,007,199,254,740,991.');
     }
-    typeIn(q<HTMLInputElement>('input#seed', t3)!, '9007199254740990.5');
-    await submitForm(t3);
-    expect(create).not.toHaveBeenCalled();
+    typeIn(inp('input#seed', t3), '9007199254740990.5'); await submitForm(t3); expect(create).not.toHaveBeenCalled();
     for (const [raw, want] of [['9007199254740991', 9007199254740991], [' 007 ', 7], ['4294967296', 4294967296]] as const) {
-      typeIn(q<HTMLInputElement>('input#seed', t3)!, raw);
-      expect(q('#seed-error', t3)).toBeNull();
-      create.mockClear();
+      typeIn(inp('input#seed', t3), raw); expect(q('#seed-error', t3)).toBeNull(); create.mockClear();
       expect((await start(a3, t3)).seed).toBe(want);
       await until(() => !q<HTMLButtonElement>('button[type="submit"]', t3)?.disabled, 'submit idle');
     }
@@ -348,53 +321,40 @@ describe('New run form bindings, validation, and Summary sheet', () => {
     const { api, target } = await open();
     click(q<HTMLButtonElement>('.aug-toggle', target)!);
     const slider = (label: string) => qa('#sec-aug .slider', target).find((s) => q('label', s)?.textContent === label)!;
-    const slide = (label: string, v: string) => { const inp = q<HTMLInputElement>('input[type="range"]', slider(label))!; inp.value = v; inp.dispatchEvent(new Event('input', { bubbles: true })); flush(); };
+    const slide = (label: string, v: string) => { const el = inp('input[type="range"]', slider(label)); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); flush(); };
     slide('Mosaic', '0.5'); slide('Colour jitter (saturation)', '0.3');
     expect([q('output', slider('Mosaic'))?.textContent, qa('.aug-line.wide-only .changed', target).map((s) => s.textContent)]).toEqual(['0.50', ['mosaic 0.5', 'colour 0.3']]);
-    typeIn(q<HTMLInputElement>('input#close', target)!, '3');
+    typeIn(inp('input#close', target), '3');
     const sent = (await start(api, target)).augment;
     expect([sent.mosaic, sent.hsv[1], sent.close_mosaic]).toEqual([0.5, 0.3, 3]);
     click(btn(q('#sec-aug .aug-actions', target)!, 'Defaults'));
-    expect([q<HTMLInputElement>('input', slider('Mosaic'))!.value, q<HTMLInputElement>('input', slider('Colour jitter (saturation)'))!.value, qa('.aug-line.wide-only .changed', target).length]).toEqual(['1', '0.7', 0]);
-    typeIn(q<HTMLInputElement>('input#epochs', target)!, '8');
-    expect(q<HTMLInputElement>('input#close', target)!.value).toBe('4');
-    expect([qa('.aug-line.wide-only .changed', target).length, q('.aug-line.phone-only', target)?.textContent?.trim()]).toEqual([0, 'All 7 settings at their defaults']);
+    expect([inp('input', slider('Mosaic')).value, inp('input', slider('Colour jitter (saturation)')).value, qa('.aug-line.wide-only .changed', target).length]).toEqual(['1', '0.7', 0]);
+    typeIn(inp('input#epochs', target), '8');
+    expect([inp('input#close', target).value, qa('.aug-line.wide-only .changed', target).length, q('.aug-line.phone-only', target)?.textContent?.trim()]).toEqual(['4', 0, 'All 7 settings at their defaults']);
 
     // Restored short-epoch draft: clicking Defaults must keep autoCloseMosaic(epochs), not jump to 10 and break validation.
     resetSubcase();
     saveDraft(makeDraft({ server: 'mock', query: '', datasetId: 'ds_shapes', epochs: 5, augment: { ...DEFAULT_AUGMENT, mosaic: 0.5, hsv: [...DEFAULT_AUGMENT.hsv], close_mosaic: 2 }, closeEdited: false, augOpen: true }));
-    const restored = await openRunNew({ stubRouterGo: true, clearSession: false });
-    expect([q<HTMLInputElement>('input#epochs', restored.target)!.value, q<HTMLInputElement>('input#close', restored.target)!.value]).toEqual(['5', '2']);
-    click(btn(q('#sec-aug .aug-actions', restored.target)!, 'Defaults'));
-    expect([
-      q<HTMLInputElement>('input#close', restored.target)!.value,
-      q('#close-error', restored.target),
-      q<HTMLButtonElement>('.summary button[type="submit"]', restored.target)!.disabled,
-      qa('.aug-line.wide-only .changed', restored.target).length,
-      q('.aug-line.phone-only', restored.target)?.textContent?.trim(),
-    ]).toEqual(['2', null, false, 0, 'All 7 settings at their defaults']);
-    const restoredSent = (await start(restored.api, restored.target)).augment;
+    const { api: rApi, target: rt } = await openRunNew({ stubRouterGo: true, clearSession: false });
+    expect([inp('input#epochs', rt).value, inp('input#close', rt).value]).toEqual(['5', '2']);
+    click(btn(q('#sec-aug .aug-actions', rt)!, 'Defaults'));
+    expect([inp('input#close', rt).value, q('#close-error', rt), q<HTMLButtonElement>('.summary button[type="submit"]', rt)!.disabled, qa('.aug-line.wide-only .changed', rt).length, q('.aug-line.phone-only', rt)?.textContent?.trim()]).toEqual(['2', null, false, 0, 'All 7 settings at their defaults']);
+    const restoredSent = (await start(rApi, rt)).augment;
     expect([restoredSent.mosaic, restoredSent.close_mosaic]).toEqual([1, 2]);
-    await until(() => !q<HTMLButtonElement>('.summary button[type="submit"]', restored.target)?.disabled, 'restored submit idle');
-    typeIn(q<HTMLInputElement>('input#epochs', restored.target)!, '100');
-    expect([q<HTMLInputElement>('input#close', restored.target)!.value, qa('.aug-line.wide-only .changed', restored.target).length]).toEqual(['10', 0]);
-    typeIn(q<HTMLInputElement>('input#epochs', restored.target)!, '0');
-    click(btn(q('#sec-aug .aug-actions', restored.target)!, 'Defaults'));
-    typeIn(q<HTMLInputElement>('input#epochs', restored.target)!, '5');
-    expect([q<HTMLInputElement>('input#close', restored.target)!.value, q('#close-error', restored.target)]).toEqual(['2', null]);
+    await until(() => !q<HTMLButtonElement>('.summary button[type="submit"]', rt)?.disabled, 'restored submit idle');
+    typeIn(inp('input#epochs', rt), '100');
+    expect([inp('input#close', rt).value, qa('.aug-line.wide-only .changed', rt).length]).toEqual(['10', 0]);
+    typeIn(inp('input#epochs', rt), '0'); click(btn(q('#sec-aug .aug-actions', rt)!, 'Defaults')); typeIn(inp('input#epochs', rt), '5');
+    expect([inp('input#close', rt).value, q('#close-error', rt)]).toEqual(['2', null]);
     resetSubcase();
-    const { target: tSheet } = await open();
-
-    const dlg = q<HTMLDialogElement>('dialog', tSheet)!;
+    const { target: tSheet } = await open(), dlg = q<HTMLDialogElement>('dialog', tSheet)!;
     expect(dlg.open).toBe(false);
     click(q<HTMLButtonElement>('.dock-est', tSheet)!); expect(dlg.open).toBe(true);
     click(btn(dlg, 'Keep editing')); expect(dlg.open).toBe(false);
     click(q<HTMLButtonElement>('.dock-est', tSheet)!);
-    click(qa<HTMLButtonElement>('.rv', dlg).find((b) => q('.rv-k', b)?.textContent === 'Epochs')!);
-    expect(dlg.open).toBe(false);
+    click(qa<HTMLButtonElement>('.rv', dlg).find((b) => q('.rv-k', b)?.textContent === 'Epochs')!); expect(dlg.open).toBe(false);
 
-    const rail = q<HTMLButtonElement>('.summary button.steps', tSheet)!;
-    click(rail);
+    const rail = q<HTMLButtonElement>('.summary button.steps', tSheet)!; click(rail);
     expect([!!document.getElementById('rail-steps-why'), !!document.getElementById('sheet-steps-why')]).toEqual([true, true]);
     click(q<HTMLButtonElement>('dialog button.steps', tSheet)!);
     expect([document.getElementById('rail-steps-why'), rail.getAttribute('aria-expanded')]).toEqual([null, 'false']);

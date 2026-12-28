@@ -12,8 +12,8 @@ import {
 } from '$lib/inference/browser';
 import { toast } from '$lib/ui/toast';
 import {
-  captureDownloads, click, deferred, mountRoot, mountView as baseMountView, onTeardown, openRoute, saveRouteState, setViewportWidth,
-  stubClipboard, stubDescriptor, teardownRoute, textOf, until,
+  captureDownloads, click, deferred, mountRoot, mountView as baseMountView, onTeardown, openRoute, saveRouteState, selectFiles,
+  setViewportWidth, stubClipboard, stubDescriptor, teardownRoute, textOf, until,
 } from '../routeTestHarness.testing';
 import type { Det, SinglePredictInput, Source } from './predict';
 import { consumeThresholdHandoff, session, URL_DELAY_MS } from './session';
@@ -22,7 +22,7 @@ import type { CompareControllerInput } from './useCompare';
 import type { MediaMode, MediaSession } from './media';
 import type { UseTrackingInput } from './tracking';
 
-export { click, deferred as makeDeferred, onTeardown as onTestCleanup, setViewportWidth, stubClipboard as mockClipboard, textOf, until };
+export { click, deferred as makeDeferred, onTeardown as onTestCleanup, selectFiles, setViewportWidth, stubClipboard as mockClipboard, textOf, until };
 
 export const PNG_1X1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 export const PNG_HEAD = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -47,10 +47,6 @@ export function btn(root: ParentNode, match: string | RegExp, selector = 'button
 }
 export function setInput(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string, event: 'input' | 'change' = 'input'): void {
   el.value = value; el.dispatchEvent(new Event(event, { bubbles: true })); flushSync();
-}
-export function selectFiles(input: HTMLInputElement, files: File[]): void {
-  Object.defineProperty(input, 'files', { value: files, configurable: true });
-  input.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
 }
 export const clickTab = (root: ParentNode, name: string) => click(btn(root, name, '[role="tab"]'));
 export async function chooseRunOn(root: ParentNode, label: string): Promise<void> {

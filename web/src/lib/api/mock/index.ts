@@ -81,13 +81,8 @@ export class MockApi extends MockServer implements Api {
 
   #checkGpu(device: string) {
     const gpu = /^gpu:(\d+)$/.exec(device), gpus = gpu ? this.gpus() : null;
-    if (gpu && !gpus!.some((g) => g.ordinal === Number(gpu[1]))) {
-      throw new ApiError(
-        404, 'device_not_found',
-        `device ${device} is not available: this machine has no such GPU; FOLO can use ${['cpu', ...gpus!.map((g) => `gpu:${g.ordinal}`)].join(', ')}`,
-        `this machine has ${gpus!.map((g) => `gpu:${g.ordinal} (${g.name}, ${g.backend})`).join(', ')}, cpu; use device \`auto\` (the GPU when there is one) or \`cpu\``,
-      );
-    }
+    if (gpu && !gpus!.some((g) => g.ordinal === Number(gpu[1])))
+      throw new ApiError(404, 'device_not_found', `device ${device} is not available: this machine has no such GPU; FOLO can use ${['cpu', ...gpus!.map((g) => `gpu:${g.ordinal}`)].join(', ')}`, `this machine has ${gpus!.map((g) => `gpu:${g.ordinal} (${g.name}, ${g.backend})`).join(', ')}, cpu; use device \`auto\` (the GPU when there is one) or \`cpu\``);
   }
 
   #cli(c: TrainConfig): CliCommand {
@@ -109,46 +104,36 @@ export class MockApi extends MockServer implements Api {
   }
 
   #cloudTarget(want: { connection_id: string; offer_id: string; max_hours?: number | null; swarm_size?: number | null }, device: string, refuse = true, kind = 'run'): { conn: CloudConnection; offer: CloudOffer; hours: number } {
-    const conn = this.cloudConnection(want.connection_id);
-    const width = want.swarm_size ?? 1;
-    if (!validSwarmSize(width) || (width > 1 && conn.provider !== 'colab'))
-      throw new ApiError(400, 'invalid_config', 'Choose between 1 and 8 GPUs on Google Colab, or one on other providers.');
+    const conn = this.cloudConnection(want.connection_id), width = want.swarm_size ?? 1;
+    if (!validSwarmSize(width) || (width > 1 && conn.provider !== 'colab')) throw badConfig('Choose between 1 and 8 GPUs on Google Colab, or one on other providers.');
     if (conn.status === 'error') throw new ApiError(422, 'cloud_auth_failed', conn.error ?? `${conn.name} rejected the credentials`, 'Check the connection in Settings › Cloud.');
-    const offer = this.cloudOffersOf(conn).find((o) => o.id === want.offer_id);
-    if (!offer) throw new ApiError(404, 'offer_not_found', `${conn.name} has no offer '${want.offer_id}' (any more)`, 'List its offers again: GET /api/cloud/connections/{id}/offers.');
+    const offer = mustFind(this.cloudOffersOf(conn), (o) => o.id === want.offer_id, 'offer_not_found', `${conn.name} has no offer '${want.offer_id}' (any more)`, 'List its offers again: GET /api/cloud/connections/{id}/offers.');
     const hours = want.max_hours ?? 12;
-    if (!(hours >= 0.25 && hours <= 720)) throw new ApiError(400, 'invalid_config', `\`compute.max_hours\` must be from 0.25 to 720 hours, not ${hours}`);
-    if (device !== 'auto') throw new ApiError(400, 'invalid_config', `\`device\` must be \`auto\` for a cloud ${kind} (the worker picks its GPU), not \`${device}\``);
-    if (refuse && offer.availability === 'none')
-      throw new ApiError(409, 'cloud_refused', `${conn.name} has no ${offer.gpu} (${offer.detail ?? offer.id}) available right now`, 'Pick another GPU, or try again later.');
+    if (!(hours >= 0.25 && hours <= 720)) throw badConfig(`\`compute.max_hours\` must be from 0.25 to 720 hours, not ${hours}`);
+    if (device !== 'auto') throw badConfig(`\`device\` must be \`auto\` for a cloud ${kind} (the worker picks its GPU), not \`${device}\``);
+    if (refuse && offer.availability === 'none') throw conflict('cloud_refused', `${conn.name} has no ${offer.gpu} (${offer.detail ?? offer.id}) available right now`, 'Pick another GPU, or try again later.');
     return { conn, offer, hours };
   }
 
   #compute(c: TrainConfig, refuse = true) {
     if (!c.compute || !this.state.cloudOn) return null;
-    if (isFolo2Arch(c.arch))
-      throw new ApiError(400, 'invalid_config', 'folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)');
+    if (isFolo2Arch(c.arch)) throw badConfig('folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)');
     return this.#cloudTarget(c.compute, c.device, refuse);
   }
 
   #createCloudRun(c: TrainConfig, ds: MockDatasetSpec, cloud: { conn: CloudConnection; offer: CloudOffer; hours: number }, maxPreemptRetries?: number): Run {
-    const now = Date.now();
-    const id = shortId('run', c.name + now + this.state.nextId++);
-    const nonce = hex(hash(`${id}:nonce`));
+    const now = Date.now(), id = shortId('run', c.name + now + this.state.nextId++), nonce = hex(hash(`${id}:nonce`));
     const provisions = PROVIDERS.find((x) => x.id === cloud.conn.provider)?.provisions ?? false;
     const timeline: CloudTimeline = {
       connectionId: cloud.conn.id, provider: cloud.conn.provider, offer: cloud.offer, maxHours: cloud.hours,
-      instanceId: provisions ? `ci_${nonce}` : null, instanceName: `folo-${id}-${nonce}`,
-      providerRef: (hash(`${id}:pod`) >>> 0).toString(36).padStart(7, '0'),
-      launchedAt: now, provisionMs: provisions ? 2000 : 0, bootMs: 2000, syncMs: 2000,
-      uploadBytes: total(ds) * 90_000, weightsBytes: archInfo[c.arch].params * 32,
+      instanceId: provisions ? `ci_${nonce}` : null, instanceName: `folo-${id}-${nonce}`, providerRef: (hash(`${id}:pod`) >>> 0).toString(36).padStart(7, '0'),
+      launchedAt: now, provisionMs: provisions ? 2000 : 0, bootMs: 2000, syncMs: 2000, uploadBytes: total(ds) * 90_000, weightsBytes: archInfo[c.arch].params * 32,
     };
     const p = this.#makeProfile({ ...c, compute: { ...c.compute!, max_hours: cloud.hours } }, ds, id, now, {
       startedAt: trainAt(timeline), device: `NVIDIA GeForce ${cloud.offer.gpu} (vulkan)`, cloud: timeline,
       ...(maxPreemptRetries !== undefined ? { maxPreemptRetries } : {}),
     });
-    this.state.runs.unshift(p);
-    this.state.created.add(p.id);
+    this.state.runs.unshift(p); this.state.created.add(p.id);
     return this.#toRun(p, now);
   }
 
@@ -236,58 +221,43 @@ export class MockApi extends MockServer implements Api {
 
   moveRun(id: string, req: QueueRequest): Promise<Run> {
     return this.call(() => {
-      const p = this.#profile(id);
-      const action = 'action' in req, position = 'position' in req;
+      const p = this.#profile(id), action = 'action' in req, position = 'position' in req;
       if (action === position || (position && !(Number.isInteger(req.position) && req.position >= 1)))
-        throw new ApiError(400, 'invalid_body', 'give exactly one of `action` and `position` (a place from 1)');
-      const now = Date.now();
-      const from = this.state.queue.indexOf(id);
-      const order = applyQueueMove(this.state.queue, id, req);
+        throw badBody('give exactly one of `action` and `position` (a place from 1)');
+      const now = Date.now(), from = this.state.queue.indexOf(id), order = applyQueueMove(this.state.queue, id, req);
       if (!order) {
         const status = progressAt(p, now).status;
-        throw new ApiError(409, 'run_not_queued', `run '${id}' ${status === 'queued' ? 'is starting' : `is ${status}`}, not waiting in the queue`, 'only runs waiting in the queue (with a queue_position) can be moved');
+        throw conflict('run_not_queued', `run '${id}' ${status === 'queued' ? 'is starting' : `is ${status}`}, not waiting in the queue`, 'only runs waiting in the queue (with a queue_position) can be moved');
       }
       this.state.queue = order;
       const start = action && req.action === 'start';
       if (start) this.schedule(now);
-      const to = this.state.queue.indexOf(id);
-      const place = `${to + 1} of ${this.state.queue.length}`;
-      this.#note(
-        id,
-        start
-          ? to < 0 ? 'start requested: starting now' : `start requested: moved to the front (${place}); it starts when the active run ends`
-          : from === to ? `queue position unchanged (${place})` : `moved in the queue to position ${place}`,
-      );
+      const to = this.state.queue.indexOf(id), place = `${to + 1} of ${this.state.queue.length}`;
+      this.#note(id, start ? (to < 0 ? 'start requested: starting now' : `start requested: moved to the front (${place}); it starts when the active run ends`)
+        : from === to ? `queue position unchanged (${place})` : `moved in the queue to position ${place}`);
       return this.#toRun(p, now);
     }, 160);
   }
 
   runMetrics(id: string, _signal?: AbortSignal, every = 4): Promise<RunMetrics> {
     return this.call(() => {
-      const p = this.#profile(id);
-      const now = Date.now();
+      const p = this.#profile(id), now = Date.now();
       return history(p.loop && p.startedAt !== null ? { ...p, startedAt: loopStart(p, now), loop: false } : p, now, every);
     }, 220);
   }
 
   runSamples(id: string, epoch?: number): Promise<RunSamples> {
     return this.call(() => {
-      const p = this.#profile(id);
-      const done = Math.floor(progressAt(p, Date.now()).done);
-      const e = Math.max(0, Math.min(done - 1, (epoch ?? done) - 1));
+      const p = this.#profile(id), done = Math.floor(progressAt(p, Date.now()).done), e = Math.max(0, Math.min(done - 1, (epoch ?? done) - 1));
       const ds = this.state.datasets.find((d) => d.id === p.config.dataset_id) ?? specs.find((d) => d.id === p.config.dataset_id) ?? this.spec(p.config.dataset_id);
-      const quality = done > 0 ? epochAt(p, e).val.map50_95 : 0;
-      const fromTrain = ds.splits.val === 0;
-      const pool = fromTrain ? ds.splits.train : ds.splits.val;
-      const first = fromTrain ? 0 : ds.splits.train;
-      const n = Math.min(16, pool);
+      const quality = done > 0 ? epochAt(p, e).val.map50_95 : 0, fromTrain = ds.splits.val === 0;
+      const pool = fromTrain ? ds.splits.train : ds.splits.val, first = fromTrain ? 0 : ds.splits.train, n = Math.min(16, pool);
       const samples: Sample[] = Array.from({ length: n }, (_, i) => {
         const img = image(ds, first + Math.floor((i * pool) / n));
         return {
           image_id: img.id, dataset_id: ds.id, width: img.width, height: img.height, truth: img.boxes,
           pred: predictBoxes(img.boxes, img.width, img.height, quality, hash(p.id) + i * 977 + e * 13, ds.classes.length)
-            .filter((b) => b.score >= 0.25)
-            .map((b) => ({ ...b, name: ds.classes[b.class] ?? `class ${b.class}` })),
+            .filter((b) => b.score >= 0.25).map((b) => ({ ...b, name: ds.classes[b.class] ?? `class ${b.class}` })),
         };
       });
       return { epoch: e + 1, samples };
@@ -296,15 +266,10 @@ export class MockApi extends MockServer implements Api {
 
   runLogs(id: string, limit = 500): Promise<RunLogs> {
     return this.call(() => {
-      const p = this.#profile(id);
-      const notes = this.#notes.get(id) ?? [];
-      const now = Date.now();
-      const ds = specs.find((s) => s.id === p.config.dataset_id);
+      const p = this.#profile(id), notes = this.#notes.get(id) ?? [], now = Date.now(), ds = specs.find((s) => s.id === p.config.dataset_id);
       const cloud = p.cloud ? cloudLog(p.cloud, trainEnd(p), now, ds?.name ?? p.config.dataset_id) : [];
       if (p.startedAt === null || now < p.startedAt) return { lines: sliceLogs([...cloud, ...notes].sort((a, b) => a.t.localeCompare(b.t)), limit) };
-      const start = loopStart(p, now);
-      const lines = startLogs(p, start, ds?.name ?? '', ds?.splits.train ?? 0);
-      const done = Math.floor(progressAt(p, now).done);
+      const start = loopStart(p, now), lines = startLogs(p, start, ds?.name ?? '', ds?.splits.train ?? 0), done = Math.floor(progressAt(p, now).done);
       for (let e = 0; e < done; e++) lines.push(...epochLog(p, epochAt(p, e), start));
       if (p.terminal?.status === 'failed') lines.push({ t: iso(start + done * p.epochSeconds * 1000), level: 'error', message: p.terminal.error ?? 'failed' });
       return { lines: sliceLogs([...cloud, ...lines, ...notes].sort((a, b) => a.t.localeCompare(b.t)), limit) };
@@ -628,47 +593,28 @@ export class MockApi extends MockServer implements Api {
   }
 
   async #predict(input: PredictInput, opts: PredictOptions, server: boolean): Promise<Prediction> {
-    const m = (await this.models()).find((x) => x.id === opts.model_id);
-    if (!m) throw new ApiError(404, 'model_not_found', `No model with id ${opts.model_id}.`);
+    const m = mustFind(await this.models(), (x) => x.id === opts.model_id, 'model_not_found', `No model with id ${opts.model_id}.`);
     if (server && this.scenario === 'oom' && m.arch !== 'folo-n')
       throw new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (wgpu backend: Out of Memory)', 'lower `batch` or `imgsz`, or use a smaller `arch` (folo-n, folo-s)');
     let width: number, height: number, boxes: Scored[];
     const quality = (m.metrics?.map50_95 ?? 0.5) + 0.12;
     if (input.kind === 'dataset') {
-      const s = this.spec(input.dataset_id);
-      const img = image(s, imageIndex(input.image_id));
-      width = img.width;
-      height = img.height;
-      const toModel = s.classes.map((n, i) => {
-        const j = m.classes.indexOf(n);
-        return j >= 0 ? j : hash(`${n}:${i}`) % Math.max(1, m.classes.length);
-      });
+      const s = this.spec(input.dataset_id), img = image(s, imageIndex(input.image_id));
+      ({ width, height } = img);
+      const toModel = s.classes.map((n, i) => { const j = m.classes.indexOf(n); return j >= 0 ? j : hash(`${n}:${i}`) % Math.max(1, m.classes.length); });
       boxes = predictBoxes(img.boxes.map((b) => ({ ...b, class: toModel[b.class] ?? 0 })), width, height, quality, hash(input.image_id + m.id), m.classes.length);
     } else {
       ({ width, height } = await imageSize(input.file));
       boxes = inventBoxes(width, height, hash(`${input.file.size}:${width}x${height}`), m.classes.length);
     }
     if ((opts.iou ?? 0.7) > 0.8) boxes = withDuplicates(boxes, width, height, hash(m.id) ^ (width * 31 + height));
-    const r = rng(hash(m.id) + width + height);
-    const scale = (m.imgsz / 640) ** 2;
-    const cold = server && !this.#warm.has(m.id);
+    const r = rng(hash(m.id) + width + height), scale = (m.imgsz / 640) ** 2, cold = server && !this.#warm.has(m.id);
     if (server) this.#warm.add(m.id);
-    const inference = archInfo[m.arch].ms * scale * (1 + (r() - 0.5) * 0.08) + (cold ? 180 * scale : 0);
-    const pre = 0.55 + r() * 0.35;
-    const baseMaxDet = opts.max_det ?? 300;
-    const finalMaxDet = opts.tile ? Math.min(baseMaxDet, opts.tile.max_det) : opts.tta ? Math.min(baseMaxDet, opts.tta.max_det ?? baseMaxDet) : baseMaxDet;
-    const effective = mockEffectiveInference(m, 'predict', {
-      preset: opts.preset, conf: opts.conf, iou: opts.iou, max_det: finalMaxDet, rect: opts.rect,
-      fusion: opts.fusion, fusion_iou: opts.fusion_iou, score: opts.score,
-      nms_kind: opts.nms_kind, iou_alpha: opts.iou_alpha, refine_edges: opts.refine_edges,
-      multi_view: opts.tile ? 'sahi' : opts.tta ? 'tta' : null,
-    });
-    const postExtra = effective.refine_edges ? 0.72 : effective.fusion === 'sebf' ? 0.24 : 0;
-    const post = 0.12 + postExtra + boxes.length * 0.004 + r() * 0.05;
-    const out: PredictBox[] = boxes
-      .filter((b) => b.score >= (opts.conf ?? 0.25))
-      .slice(0, finalMaxDet)
-      .map((b) => ({ ...b, name: m.classes[b.class] ?? `class ${b.class}` }));
+    const inference = archInfo[m.arch].ms * scale * (1 + (r() - 0.5) * 0.08) + (cold ? 180 * scale : 0), pre = 0.55 + r() * 0.35;
+    const baseMaxDet = opts.max_det ?? 300, finalMaxDet = opts.tile ? Math.min(baseMaxDet, opts.tile.max_det) : opts.tta ? Math.min(baseMaxDet, opts.tta.max_det ?? baseMaxDet) : baseMaxDet;
+    const effective = mockEffectiveInference(m, 'predict', { ...opts, max_det: finalMaxDet, multi_view: opts.tile ? 'sahi' : opts.tta ? 'tta' : null });
+    const post = 0.12 + (effective.refine_edges ? 0.72 : effective.fusion === 'sebf' ? 0.24 : 0) + boxes.length * 0.004 + r() * 0.05;
+    const out: PredictBox[] = boxes.filter((b) => b.score >= (opts.conf ?? 0.25)).slice(0, finalMaxDet).map((b) => ({ ...b, name: m.classes[b.class] ?? `class ${b.class}` }));
     return {
       model_id: m.id, image: { width, height }, boxes: out,
       timing: { preprocess_ms: round(pre, 2), inference_ms: round(inference, 2), postprocess_ms: round(post, 2), total_ms: round(pre + inference + post, 2) },

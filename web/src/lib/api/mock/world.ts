@@ -109,18 +109,10 @@ function runStepsUpTo(r: MockWorldRun, doneEpochs: number, currentStepInEpoch: n
 }
 
 export class MockWorld {
-  #t0: number;
-  #nextId = 1;
-  #datasets: MockWorldDataset[] = [];
-  #runs: MockWorldRun[] = [];
-  #models: WorldModel[] = [];
-  #sessions = new Map<string, MockWorldSession>();
-  #hub = new EventHub<WorldEventHandlers>();
+  #t0: number; #nextId = 1; #datasets: MockWorldDataset[] = []; #runs: MockWorldRun[] = []; #models: WorldModel[] = [];
+  #sessions = new Map<string, MockWorldSession>(); #hub = new EventHub<WorldEventHandlers>();
 
-  constructor(t0: number, empty = false) {
-    this.#t0 = t0;
-    if (!empty) this.#seed();
-  }
+  constructor(t0: number, empty = false) { this.#t0 = t0; if (!empty) this.#seed(); }
 
   #seed() {
     this.#datasets = [
@@ -200,13 +192,11 @@ export class MockWorld {
     r.modelPublished = true;
     if (!this.#models.some((m) => m.id === r.modelId)) this.#models.unshift(this.#modelFromRun(r, now));
   }
-
   #syncCompletion(r: MockWorldRun, now: number) {
     const p = this.#progress(r, now);
     if (p.status === 'completed') { if (!r.terminal) r.terminal = { status: 'completed', atEpoch: r.config.epochs, at: now }; this.#publishRunModel(r, now); }
     return p;
   }
-
   #toRun(r: MockWorldRun, now: number): WorldRun {
     const p = this.#syncCompletion(r, now), doneEpochs = p.status === 'completed' ? r.config.epochs : Math.max(0, p.epoch - (p.status === 'running' ? 1 : 0));
     const bestEpoch = doneEpochs > 0 ? runEpochAt(r, doneEpochs) : null, hasBest = bestEpoch !== null;
@@ -220,7 +210,6 @@ export class MockWorld {
       ...(r.cloud ? { cloud: structuredClone(r.cloud) } : {}), has_checkpoint: hasBest || p.status === 'completed' || (p.status === 'stopped' && p.epoch > 0), has_best: hasBest,
     };
   }
-
   #findDataset = (id: string) => mustFind(this.#datasets, (d) => d.record.id === id, 'world_dataset_not_found', `No world dataset '${id}'.`);
   #findRun = (id: string) => mustFind(this.#runs, (x) => x.id === id, 'world_run_not_found', `No world run '${id}'.`);
   #findModel = (id: string) => mustFind(this.#models, (x) => x.id === id, 'world_model_not_found', `No world model '${id}'.`);
@@ -230,7 +219,6 @@ export class MockWorld {
   envs = (): WorldEnvInfo[] => structuredClone([...WORLD_ENVS]);
   datasets = (): WorldDataset[] => this.#datasets.map(({ record: { stats: _s, ...rest } }) => structuredClone(rest));
   dataset = (id: string): WorldDataset => structuredClone(this.#findDataset(id).record);
-
   registerDataset(body: RegisterWorldDataset): WorldDataset {
     const path = body.path.trim();
     if (!path) throw badBody('Dataset path is required.');
@@ -238,7 +226,6 @@ export class MockWorld {
     if (existing) return structuredClone(existing.record);
     throw new ApiError(400, 'world_dataset_not_found_on_disk', `No world dataset found at ${path}.`, 'In demo mode, generate a synthetic world dataset instead.');
   }
-
   createSyntheticDataset(body: SyntheticWorldDataset): WorldDataset {
     const name = body.name.trim();
     if (!name) throw badBody('Dataset name is required.');
@@ -342,18 +329,15 @@ export class MockWorld {
     this.#hub.emit(id, (h) => h.status?.({ status: 'stopped', error: null }));
     return this.#toRun(r, now);
   }
-
   deleteRun(id: string, now: number): void {
     const r = this.#findRun(id), st = this.#progress(r, now).status;
     if (isActiveRunStatus(st)) throw conflict('world_run_active', `World run '${r.name}' is ${st}.`, 'Stop it first.');
     this.#runs = this.#runs.filter((x) => x.id !== id);
   }
-
   runMetrics(id: string, now: number): WorldRunMetrics {
     const r = this.#findRun(id), p = this.#progress(r, now), done = p.status === 'completed' ? r.config.epochs : Math.max(1, p.epoch - (p.status === 'running' ? 1 : 0));
     return { steps: runStepsUpTo(r, done, p.stepInEpoch), epochs: Array.from({ length: done }, (_, i) => runEpochAt(r, i + 1)) };
   }
-
   runSamples(id: string, now: number): WorldRunSamples {
     const r = this.#findRun(id), p = this.#progress(r, now), ep = Math.max(1, p.status === 'completed' ? r.config.epochs : p.epoch);
     const basePsnr = runEpochAt(r, ep).val_psnr_1step ?? 25, horizon = Math.min(6, r.config.rollout_horizon);
@@ -366,9 +350,7 @@ export class MockWorld {
       })),
     };
   }
-
   subscribeRun = (id: string, h: WorldEventHandlers): (() => void) => this.#hub.subscribe(id, h);
-
   tickRun(id: string, now: number): void {
     const r = this.#runs.find((x) => x.id === id);
     if (!r) return;
@@ -390,18 +372,15 @@ export class MockWorld {
 
   models = (now = Date.now()): WorldModel[] => (this.#syncAll(now), structuredClone(this.#models).sort(byCreatedDesc));
   model = (id: string, now = Date.now()): WorldModel => (this.#syncAll(now), structuredClone(this.#findModel(id)));
-
   evalModel(id: string, body: WorldEvalRequest = {}): WorldEvalReport {
     const m = this.#findModel(id);
     return structuredClone((m.eval = makeEvalReport(m.arch, body.solver ?? m.solver, body.denoise_steps ?? m.denoise_steps, m.predict_reward, m.predict_done, body.seed ?? 0, body.rollout_horizon ?? 16)));
   }
-
   exportModel(id: string, body: WorldExportSpec): WorldExportResult {
     const m = this.#findModel(id), format = body.format ?? 'folo-f16';
     if (format === 'onnx') throw notImpl('ONNX export for world models is not implemented yet.', 'Use folo-f16 or folo-f32.');
     return { path: `D:/folo/exports/${m.name}-${format}.folo`, bytes: modelBytes(m.params, format === 'folo-f16'), format };
   }
-
   deleteModel(id: string, now: number): void {
     const m = this.#findModel(id), r = m.run_id ? this.#runs.find((x) => x.id === m.run_id) : undefined;
     if (r) { const st = this.#progress(r, now).status; if (isActiveRunStatus(st)) throw conflict('world_run_active', `Owning world run '${r.name}' is still ${st}.`, 'Stop the run before deleting its model.'); }

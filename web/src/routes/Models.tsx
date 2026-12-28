@@ -333,7 +333,6 @@ css`
     .m-group .faint { font-weight: var(--weight-regular); }
     .g-head { min-width: 0; overflow-wrap: anywhere; }
     .g-head .faint { margin-left: var(--space-2); }
-    li + li { border-top: 1px solid var(--line-subtle); }
     li a, .row-sk { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
     li a:active { background: var(--bg-hover); }
     .l-name, .l-meta { display: flex; align-items: center; height: 20px; }

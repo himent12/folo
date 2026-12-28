@@ -1,6 +1,5 @@
 // Collapsible per-class confidence threshold controls for Playground (inline overrides, Reset all, JSON import/export).
 import ArrowDownToLine from '$icons/arrow-down-to-line';
-import ChevronRight from '$icons/chevron-right';
 import RotateCcw from '$icons/rotate-ccw';
 import Upload from '$icons/upload';
 import X from '$icons/x';
@@ -13,7 +12,7 @@ import {
   exportThresholdsJson, formatConfThreshold, parseThresholdsJson, perClassConfCount, perClassConfKey, roundConf,
   type PerClassConfMap,
 } from './perClassConf';
-import { Swatch } from './Rail';
+import { DisclosureToggle, Swatch } from './Rail';
 
 export default function PerClassThresholds(props: {
   classes: string[]; globalConf: number; perClassConf: PerClassConfMap; modelId?: string | null; modelName?: string | null;
@@ -101,13 +100,11 @@ export default function PerClassThresholds(props: {
   return (
     <div class="pc-root" class:inline={!!props.inline} data-per-class-thresholds>
       <input ref={(el) => (fileInput = el)} type="file" accept=".json,application/json" class="sr-only" tabindex={-1} aria-hidden="true" onchange={(e) => void onPickFile(e)} />
-      <button type="button" class="pc-toggle" aria-expanded={open.get()} onclick={() => open.set(!open.peek())}>
-        <ChevronRight size={14} class={open.get() ? 'chev open' : 'chev'} aria-hidden="true" />
-        <span class="pc-title">Per-class thresholds</span>
-        <span class="pc-badge num" class:active={overrideCount.get() > 0} data-per-class-badge>
-          {overrideCount.get() > 0 ? `${overrideCount.get()} ${overrideCount.get() === 1 ? 'override' : 'overrides'}` : 'Default'}
-        </span>
-      </button>
+      <DisclosureToggle
+        open={open.get()} toggleClass="pc-toggle" titleClass="pc-title" title="Per-class thresholds"
+        onToggle={() => open.set(!open.peek())}
+        badge={() => <span class="pc-badge num" class:active={overrideCount.get() > 0} data-per-class-badge>{overrideCount.get() > 0 ? `${overrideCount.get()} ${overrideCount.get() === 1 ? 'override' : 'overrides'}` : 'Default'}</span>}
+      />
 
       {open.get() ? (
         <div class="pc-body">
@@ -160,9 +157,6 @@ export default function PerClassThresholds(props: {
 
 css`
   .pc-root { display: grid; gap: var(--space-2); margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); min-width: 0; }
-  .pc-toggle { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: var(--control-sm); padding: 0; color: var(--text-primary); text-align: left; }
-  .pc-toggle :global(svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
-  .pc-toggle :global(svg.chev.open) { transform: rotate(90deg); }
   .pc-title { font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); color: var(--text-secondary); }
   .pc-toggle:hover .pc-title { color: var(--text-primary); }
   .pc-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; }

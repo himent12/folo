@@ -199,7 +199,6 @@ css`
   @media (max-width: 767px) {
     .scroll:not(.state) { display: none; }
     .rows { display: block; }
-    .rows li + li { border-top: 1px solid var(--line-subtle); }
     .rows .name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
     .m-row > a, .row-sk { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2) var(--space-3); min-height: 72px; padding: var(--space-3) var(--space-4); }
     .m-row :global([role="progressbar"]) { grid-column: 1 / -1; }

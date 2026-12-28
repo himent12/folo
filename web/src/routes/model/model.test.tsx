@@ -20,8 +20,8 @@ import Playground from '../Playground';
 import { parseThresholdsJson } from '../playground/perClassConf';
 import { consumeThresholdHandoff, HANDOFF_TTL_MS, perClassFromUrl, playgroundPath, serializePerClassParam, session, stageThresholdHandoff } from '../playground/session';
 import {
-  btn, click, deferred, findByText, mountView, onTeardown, openRoute, q, qa, readSource, resetSubcase,
-  setupHub, setViewportWidth, stubClipboard, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, tickFake, unmountViews, until,
+  btn, captureDownloads as baseCaptureDownloads, click, deferred, findByText, mountView, openRoute, q, qa, radio as findRadio,
+  readSource, resetSubcase, setupHub, setViewportWidth, stubClipboard, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, tickFake, unmountViews, until,
 } from '../routeTestHarness.testing';
 import { CheckpointCli } from '../run/ConfigPanel';
 import { buildCheckpointCli } from '../run/runExport';
@@ -40,26 +40,13 @@ const makeModel = (over: Partial<Model> = {}): Model => ({
 });
 const asServer = (api: MockApi) => Object.defineProperty(api, 'mock', { value: false }) as MockApi;
 const mkApi = (patch?: (a: MockApi) => void) => { const a = new MockApi('normal', 0); patch?.(a); return a; };
-const radio = (label: string, root: ParentNode = document) => qa<HTMLButtonElement>('[role="radio"]', root).find((b) => textOf(b) === label)!;
+const radio = (label: string, root: ParentNode = document) => findRadio(label, root)!;
 const button = (text: string, root: ParentNode = document) => findByText(root, new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
 const fakeFile = (name: string, size = 1024) => new File([new Uint8Array(size)], name);
 const kv = (t: HTMLElement, label: string) => qa('dt', t).find((d) => textOf(d) === label)?.nextElementSibling ?? null;
 const dsHref = (t: HTMLElement, label: string) => q<HTMLAnchorElement>('a[href^="#/datasets/"]', kv(t, label)!);
 const reset = () => { resetSubcase(); stubDialogEnv(); session.set(null); consumeThresholdHandoff(null); };
-
-function captureDownloads() {
-  const [blobs, files, revoked] = [new Map<string, Blob>(), [] as Array<{ filename: string; blob: Blob }>, [] as string[]];
-  const createSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => { const u = `blob:test/${blobs.size + 1}`; blobs.set(u, b as Blob); return u; });
-  const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => void revoked.push(u));
-  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    if (!this.hasAttribute('download')) return;
-    const blob = blobs.get(this.getAttribute('href') ?? '');
-    if (!blob) throw new Error(`Missing blob for download href: ${this.getAttribute('href')}`);
-    files.push({ filename: this.download, blob });
-  });
-  onTeardown(() => { try { revokePendingBlobUrls(); } finally { createSpy.mockRestore(); revokeSpy.mockRestore(); clickSpy.mockRestore(); } });
-  return { files, revoked, clickSpy };
-}
+const captureDownloads = () => { const d = baseCaptureDownloads('blob:test/', { strictDownload: true, start: 1 }); return { files: d.raw, revoked: d.revokedUrls, clickSpy: d.clickSpy }; };
 
 let api: MockApi;
 beforeEach(() => { stubDialogEnv(); session.set(null); consumeThresholdHandoff(null); api = setupHub('normal'); });
@@ -72,7 +59,7 @@ async function openModel(id: string, customApi?: MockApi, waitEval = true) {
 }
 
 describe('Model page: provenance, confusion matrix, live dataset links, layout, errors, and focus', () => {
-  it('handles zero-detection threshold, wide/phone confusion pinning, and evaluation split provenance', async () => {
+  it('handles zero-detection threshold and wide/phone confusion pinning', async () => {
     const sample = await api.modelEval('m_fast_n'), model = await api.model('m_fast_n');
     api.model = async () => ({ ...model, metrics: { ...model.metrics!, precision: 0, recall: 0, best_f1_conf: 1 } });
     api.modelEval = async () => ({ ...sample, best_f1_conf: 1, pr: sample.pr.map((c) => ({ ...c, ap50: 0, precision: c.precision.map(() => 0) })), per_class: sample.per_class.map((c) => ({ ...c, precision: 0, recall: 0, map50: 0, map50_95: 0 })) });
@@ -95,7 +82,9 @@ describe('Model page: provenance, confusion matrix, live dataset links, layout, 
     click(q<HTMLButtonElement>('#cm .to-list', tPh)!); await until(() => mouse() === document.activeElement, 'focus returned to ranked miss');
     click(q<HTMLButtonElement>('#cm .explore', tPh)!); await until(() => q('#cm .to-list', tPh) === document.activeElement, 'matrix controls'); expect(q('#cm .cell.pin', tPh)).toBeNull();
     click(q<HTMLButtonElement>('#cm .to-list', tPh)!); await until(() => q('#cm .explore', tPh) === document.activeElement, 'focus returned to Explore');
+  });
 
+  it('shows evaluation split provenance and fallback/missing dataset states', async () => {
     setViewportWidth(1440, 900);
     const { target } = await openModel('m_fast_n'); await until(() => textOf(q('#pr-title', target)).includes('fasteners'), "run's dataset");
     const runDs = (await api.run((await api.model('m_fast_n')).run_id!)).config.dataset_id, cmNotes = textOf(q('#cm .cm-notes', target));
@@ -120,7 +109,7 @@ describe('Model page: provenance, confusion matrix, live dataset links, layout, 
     expect(q('a', await until(() => (kv(tGone, 'Evaluated on')?.textContent?.includes('fasteners-old') ? kv(tGone, 'Evaluated on') : null), 'Evaluated on'))).toBeNull();
   });
 
-  it('unlinks removed datasets live, survives 503 polls, handles errors/layout/provenance/Fine-tune, and preserves focus on refresh', async () => {
+  it('unlinks removed datasets live, survives 503 polls, and handles missing/COCO errors', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { target } = await openModel('m_fast_n'), name = (await until(() => dsHref(target, 'Evaluated on'), 'eval link')).textContent;
     await until(() => dsHref(target, 'Source'), 'source link');
@@ -157,7 +146,9 @@ describe('Model page: provenance, confusion matrix, live dataset links, layout, 
     expect([panel.includes('Not evaluated'), panel.includes('80 classes'), panel.includes('person'), qa('button', tCoco).some((b) => b.textContent?.trim() === 'Retry'), tCoco.textContent?.includes('Not evaluated: no registered dataset has its classes'), tCoco.textContent?.includes('split not reported'), qa('#model-classes .chip', tCoco).length, moreBtn.textContent?.trim(), moreBtn.getAttribute('aria-expanded'), moreBtn.getAttribute('aria-controls')]).toEqual([true, true, false, false, true, false, 10, '+70 more', 'false', 'model-classes-more']);
     click(moreBtn); expect([qa('#model-classes .chip', tCoco).length, qa('#model-classes-more .chip', tCoco).length, moreBtn.textContent?.trim(), moreBtn.getAttribute('aria-expanded')]).toEqual([80, 70, 'Show fewer', 'true']);
     click(moreBtn); expect([qa('#model-classes .chip', tCoco).length, q('#model-classes-more', tCoco), moreBtn.textContent?.trim(), moreBtn.getAttribute('aria-expanded')]).toEqual([10, null, '+70 more', 'false']);
+  });
 
+  it('renders phone/wide KPI layout, confusion modes, and parallel provenance', async () => {
     setViewportWidth(390); const { target: tP } = await openModel('m_fast_n', api, false); await until(() => q('.phone-pick [role="tab"]', tP), 'section picker');
     const secPanel = q('#model-sec-panel', tP)!, kpi = q('section.kpi-grid', tP)!;
     expect([secPanel.contains(kpi), q('section.kpis', tP), qa('.kg-cell', kpi).length, Boolean(q('.kpi-line', kpi)), secPanel.firstElementChild]).toEqual([true, null, 0, true, kpi]);
@@ -190,7 +181,9 @@ describe('Model page: provenance, confusion matrix, live dataset links, layout, 
     const { target: tPar } = await openModel('m_fast_n', pApi, false); await until(() => started.length === 3, 'parallel provenance');
     expect(new Set(started)).toEqual(new Set(['metrics', 'dataset', 'parent'])); hM.resolve(); hD.resolve(); hP.resolve();
     await until(() => dsHref(tPar, 'Source'), 'source dataset link'); expect(textOf(q('#details', tPar))).toContain('fasteners-mini-n');
+  });
 
+  it('handles provenance errors, Fine-tune gating, and focus preservation on refresh', async () => {
     const { target: t404 } = await openModel('m_fast_n', mkApi((a) => { a.dataset = async () => { throw new ApiError(404, 'dataset_not_found', 'deleted'); }; }));
     await until(() => kv(t404, 'Source')?.textContent?.includes('fasteners-n'), 'source run'); expect([dsHref(t404, 'Source'), q('[data-provenance-error]', t404)]).toEqual([null, null]);
 

@@ -1,16 +1,15 @@
 /** Help disclosure button (ⓘ): top-layer popover by default, inline region via `controls`, or in-place chart region on phones. */
 import Info from '$icons/info';
-import { bindable, computed, createUniqueId, css, defaults, effect, Key, MediaQuery, signal, untrack } from 'fw';
-import { media } from '$lib/design/tokens';
+import { bindable, computed, createUniqueId, css, defaults, effect, Key, signal, untrack } from 'fw';
 import { infoSlot } from './infoSlot';
-import { isOccludedByDialog, on } from './internal';
+import { isOccludedByDialog, on, usePhone } from './internal';
 import { boundsFor, placeTip, popovers, type Side } from './tooltip';
 
 export interface InfoButtonProps { label: string; text?: string; children?: JSX.Element; trigger?: JSX.Element; decorativeTrigger?: boolean; controls?: string; chart?: boolean; open?: boolean; side?: Side; class?: string; how?: string | (() => JSX.Element); howLabel?: string; }
 
 export default function InfoButton(props: InfoButtonProps) {
   const p = defaults(props, { chart: false, side: 'bottom', class: '', howLabel: "How it's computed" });
-  const open = bindable(props, 'open', false), popId = `${createUniqueId()}-info`, slot = infoSlot(), phone = new MediaQuery(media.phone, false);
+  const open = bindable(props, 'open', false), popId = `${createUniqueId()}-info`, slot = infoSlot(), phone = usePhone();
   const inPlace = computed(() => p.chart && !!slot && phone.current), controls = computed(() => (inPlace.get() ? slot!.id : p.controls));
   const me = {}, pop = signal<HTMLElement | undefined>(undefined), native = popovers();
   let btn!: HTMLButtonElement, pressedOpen: boolean | null = null;
@@ -70,32 +69,19 @@ export default function InfoButton(props: InfoButtonProps) {
     return () => off.forEach((f) => f());
   });
 
-  function help() {
-    return (
-      <>
-        <span class="info-text">{props.children ? props.children : props.text}</span>{' '}
-        {props.how ? (
-          <Key when={open.get()}>
-            <details class="info-how" ontoggle={place}>
-              <summary>{p.howLabel}</summary>
-              <span class="info-how-body">{typeof props.how === 'string' ? props.how : props.how}</span>
-            </details>
-          </Key>
-        ) : null}
-      </>
-    );
-  }
+  const help = () => (
+    <>
+      <span class="info-text">{props.children ? props.children : props.text}</span>{' '}
+      {props.how ? <Key when={open.get()}><details class="info-how" ontoggle={place}><summary>{p.howLabel}</summary><span class="info-how-body">{typeof props.how === 'string' ? props.how : props.how}</span></details></Key> : null}
+    </>
+  );
 
   return (
     <>
       <button ref={(el) => (btn = el)} type="button" class={`info-btn ${p.class}`} class:words={!!props.trigger} aria-label={props.trigger && !p.decorativeTrigger ? undefined : p.label} aria-expanded={open.get()} aria-controls={controls.get() ?? popId} onpointerdown={() => (pressedOpen = open.peek())} onclick={onclick}>
         {props.trigger ? <>{props.trigger}{!p.decorativeTrigger ? <span class="sr-only">{`. ${p.label}`}</span> : null}</> : <Info size={14} aria-hidden="true" />}
       </button>{' '}
-      {!controls.get() ? (
-        <span ref={pop} id={popId} class="info-pop" class:open={open.get() && !native} popover={native ? 'auto' : undefined} ontoggle={(e: Event) => open.set((e as ToggleEvent).newState === 'open')}>
-          {help()}
-        </span>
-      ) : null}
+      {!controls.get() ? <span ref={pop} id={popId} class="info-pop" class:open={open.get() && !native} popover={native ? 'auto' : undefined} ontoggle={(e: Event) => open.set((e as ToggleEvent).newState === 'open')}>{help()}</span> : null}
     </>
   );
 }

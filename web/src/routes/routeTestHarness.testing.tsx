@@ -322,14 +322,22 @@ export const nextFrame = async () => { await new Promise((r) => requestAnimation
 export const textOf = (el: Element | null | undefined): string => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 export const qa = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => [...root.querySelectorAll<T>(sel)];
+export const dlg = (root: ParentNode = document) => root.querySelector<HTMLDialogElement>('dialog[open]')!;
+export const submitBtn = (root: ParentNode = document) => root.querySelector<HTMLButtonElement>('dialog[open] button[type="submit"]')!;
+export const why = (el: HTMLElement) => document.getElementById(el.getAttribute('aria-describedby') ?? '')?.textContent;
 export const findByText = <T extends HTMLElement = HTMLButtonElement>(root: ParentNode, match: string | RegExp, sel = 'button'): T | undefined =>
   qa<T>(sel, root).find((el) => (typeof match === 'string' ? textOf(el) === match : match.test(textOf(el))));
+export const radio = (match: string | RegExp, root: ParentNode = document) => findByText<HTMLButtonElement>(root, match, '[role="radio"]');
 export function btn<T extends HTMLElement = HTMLButtonElement>(root: ParentNode, match: string | RegExp, sel = 'button'): T {
   const found = findByText<T>(root, match, sel);
   if (!found) throw new Error(`Control ${String(match)} not found (${sel}) among [${qa(sel, root).map(textOf).join(', ')}]`);
   return found;
 }
 export const click = (el: HTMLElement): void => { el.click(); flush(); };
+export function selectFiles(input: HTMLInputElement, files: File[]): void {
+  Object.defineProperty(input, 'files', { value: files, configurable: true });
+  input.dispatchEvent(new Event('change', { bubbles: true })); flush();
+}
 export function typeIn<T extends HTMLInputElement | HTMLTextAreaElement>(el: T, value: string | number): T {
   el.value = String(value); el.dispatchEvent(new Event('input', { bubbles: true })); flush(); return el;
 }

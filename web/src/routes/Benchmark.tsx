@@ -55,7 +55,7 @@ import NewLoopDialog from './bench/NewLoopDialog';
 import PlanTab, { DesignDialog } from './bench/PlanTab';
 import { classesText, entriesText, entryStatus, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
 import { AgentChoice } from './label/agentChoice';
-import { tickingNow, usePhone, useRouteParam } from './routeUi';
+import { copyWithToast, tickingNow, usePhone, useRouteParam } from './routeUi';
 
 type Tab = 'leaderboard' | 'conditions' | 'loops';
 
@@ -308,13 +308,10 @@ export default function Benchmark() {
     // page-level: NewLoopDialog has already closed.
     toast.success(`Loop ${l.name} started`, 'Its first generation is under way.', { label: 'Open loop', run: () => router.go(`/benchmarks/${encodeURIComponent(id.peek())}/loops/${encodeURIComponent(l.id)}`) });
   }
-  async function copyFingerprint() {
+  const copyFingerprint = () => {
     const b = bench.peek();
-    if (!b) return;
-    // page-level: header menu / fingerprint button outside any dialog.
-    try { await navigator.clipboard.writeText(b.fingerprint); toast.success('Fingerprint copied', b.fingerprint); }
-    catch { toast.error(new Error('The browser blocked clipboard access.'), 'Could not copy the fingerprint'); }
-  }
+    if (b) void copyWithToast(b.fingerprint, 'Fingerprint copied', 'Could not copy the fingerprint', b.fingerprint, { failDetail: 'The browser blocked clipboard access.' });
+  };
 
   const phone = usePhone(), now = new Now(() => live.lost !== null);
   const offline = computed(() => isDisconnected(live.error) || isDisconnected(live.resyncError));
@@ -471,7 +468,7 @@ export default function Benchmark() {
 css`
   .count { font-weight: var(--weight-regular); margin-left: var(--space-1); }
   .cmp-hint { align-self: center; white-space: nowrap; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  a.link, .inline { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  .inline { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .about { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3) var(--space-8); margin-top: calc(-1 * var(--space-2)); }
   .desc { max-inline-size: var(--measure-dialog); color: var(--text-secondary); }
   .desc.none { color: var(--text-tertiary); }
@@ -500,7 +497,6 @@ css`
     .sk-row { grid-template-columns: minmax(0, 1fr) 40px; height: 56px; }
     .sk-row > :global(:nth-child(3)), .sk-plot, .scroll { display: none; }
     .rows { display: block; }
-    .rows li + li { border-top: 1px solid var(--line-subtle); }
     .m-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 56px; padding: var(--space-2) var(--space-4); text-align: left; }
     .m-row:active { background: var(--bg-hover); }
     .rows .name { font-weight: var(--weight-medium); }

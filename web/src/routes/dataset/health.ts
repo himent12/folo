@@ -97,121 +97,48 @@ export function noTraining(d: Pick<Dataset, 'splits'>): { reason: string; where:
 export function healthChecks(d: Dataset, s: DatasetStats, counts?: IssueCounts): HealthItem[] {
   const out: HealthItem[] = [], images = imageCount(d), id = encodeURIComponent(d.id);
   const showClass = (i: number) => ({ label: `Show ${d.classes[i] ?? `class ${i}`} images`, path: `/datasets/${id}?class=${i}` });
+  const add = (itemId: string, severity: Severity, title: string, short: string, tiny: string, detail: string, extra?: Partial<HealthItem>) =>
+    out.push({ id: itemId, severity, title, short, tiny, detail, ...extra });
 
   if (s.broken_labels > 0) {
     const lbl = count(s.broken_labels, 'broken label');
-    out.push({
-      id: 'broken', severity: 'danger', title: lbl, short: lbl, tiny: `${num(s.broken_labels)} broken`,
-      detail: 'These labels could not be parsed, so training leaves them out (a broken label file leaves out its whole image). Fix or delete them: this page updates by itself when the files change.',
-      issues: 'error', kinds: ['broken_label', 'class_overflow', 'out_of_range_box'], files: s.broken_labels,
-    });
+    add('broken', 'danger', lbl, lbl, `${num(s.broken_labels)} broken`, 'These labels could not be parsed, so training leaves them out (a broken label file leaves out its whole image). Fix or delete them: this page updates by itself when the files change.', { issues: 'error', kinds: ['broken_label', 'class_overflow', 'out_of_range_box'], files: s.broken_labels });
     const other = counts ? (counts.by_kind.corrupt_image ?? 0) + (counts.by_kind.missing_image ?? 0) : 0;
-    if (other > 0) {
-      out.push({
-        id: 'check-errors', severity: 'danger',
-        title: `${num(other)} unreadable or missing ${other === 1 ? 'image' : 'images'}`,
-        short: count(other, 'unreadable image'), tiny: `${num(other)} unreadable`,
-        detail: 'Images that cannot be read are left out of training. Fix or remove them: this page updates by itself.',
-        issues: 'error', kinds: ['corrupt_image', 'missing_image'], files: other,
-      });
-    }
+    if (other > 0) add('check-errors', 'danger', `${num(other)} unreadable or missing ${other === 1 ? 'image' : 'images'}`, count(other, 'unreadable image'), `${num(other)} unreadable`, 'Images that cannot be read are left out of training. Fix or remove them: this page updates by itself.', { issues: 'error', kinds: ['corrupt_image', 'missing_image'], files: other });
   } else if (counts && counts.error > 0) {
-    out.push({
-      id: 'check-errors', severity: 'danger',
-      title: `${count(counts.error, 'file error')} from the dataset check`, short: count(counts.error, 'file error'), tiny: count(counts.error, 'error'),
-      detail: 'Images that cannot be read and labels that cannot be parsed are left out of training. Fix or remove them.',
-      issues: 'error', files: counts.error,
-    });
+    add('check-errors', 'danger', `${count(counts.error, 'file error')} from the dataset check`, count(counts.error, 'file error'), count(counts.error, 'error'), 'Images that cannot be read and labels that cannot be parsed are left out of training. Fix or remove them.', { issues: 'error', files: counts.error });
   }
-  if (counts && counts.warning > 0) {
-    out.push({
-      id: 'check-warnings', severity: 'warning',
-      title: `${count(counts.warning, 'warning')} from the dataset check`, short: count(counts.warning, 'check warning'), tiny: count(counts.warning, 'warning'),
-      detail: 'Training still uses these files: boxes past the image edge, duplicate labels or images. Each says what a cleanup would do.',
-      issues: 'warning', files: counts.warning,
-    });
-  }
+  if (counts && counts.warning > 0) add('check-warnings', 'warning', `${count(counts.warning, 'warning')} from the dataset check`, count(counts.warning, 'check warning'), count(counts.warning, 'warning'), 'Training still uses these files: boxes past the image edge, duplicate labels or images. Each says what a cleanup would do.', { issues: 'warning', files: counts.warning });
 
   const missing = d.classes.filter((_, i) => (s.class_counts[i] ?? 0) === 0);
   if (missing.length) {
-    const clsWord = missing.length === 1 ? 'class' : 'classes';
-    out.push({
-      id: 'missing', severity: 'danger', title: `${missing.length === 1 ? 'Class' : 'Classes'} without boxes: ${missing.join(', ')}`,
-      short: `${missing.length} ${clsWord} without boxes`, tiny: `${missing.length} ${clsWord} unboxed`,
-      detail: 'The model can never learn a class it has not seen. Label some examples or remove the class.',
-    });
+    const w = missing.length === 1 ? 'class' : 'classes';
+    add('missing', 'danger', `${missing.length === 1 ? 'Class' : 'Classes'} without boxes: ${missing.join(', ')}`, `${missing.length} ${w} without boxes`, `${missing.length} ${w} unboxed`, 'The model can never learn a class it has not seen. Label some examples or remove the class.');
   }
 
   const present = s.class_counts.map((c, i) => ({ c, i })).filter((x) => x.c > 0);
   if (present.length >= 2) {
-    const hi = present.reduce((a, b) => (b.c > a.c ? b : a)), lo = present.reduce((a, b) => (b.c < a.c ? b : a));
-    const ratio = round1(hi.c / lo.c);
-    if (ratio > IMBALANCE_WARN) {
-      out.push({
-        id: 'imbalance', severity: 'warning',
-        title: `Class imbalance ${ratio.toFixed(1)}×`, short: `${ratio.toFixed(1)}× class imbalance`, tiny: `${ratio.toFixed(1)}× imbalance`,
-        detail: `${d.classes[hi.i]} has ${num(hi.c)} boxes, ${d.classes[lo.i]} only ${num(lo.c)}. Rare classes usually score lower; add examples or oversample them.`,
-        action: showClass(lo.i),
-      });
-    }
+    const hi = present.reduce((a, b) => (b.c > a.c ? b : a)), lo = present.reduce((a, b) => (b.c < a.c ? b : a)), ratio = round1(hi.c / lo.c);
+    if (ratio > IMBALANCE_WARN) add('imbalance', 'warning', `Class imbalance ${ratio.toFixed(1)}×`, `${ratio.toFixed(1)}× class imbalance`, `${ratio.toFixed(1)}× imbalance`, `${d.classes[hi.i]} has ${num(hi.c)} boxes, ${d.classes[lo.i]} only ${num(lo.c)}. Rare classes usually score lower; add examples or oversample them.`, { action: showClass(lo.i) });
   }
 
   const few = present.filter((x) => x.c < FEW_BOXES);
   if (few.length) {
-    const clsWord = few.length === 1 ? 'class' : 'classes';
-    out.push({
-      id: 'few', severity: 'warning',
-      title: `${few.length === 1 ? 'A class has' : `${few.length} classes have`} fewer than ${FEW_BOXES} boxes`,
-      short: `${few.length} ${clsWord} under ${FEW_BOXES} boxes`, tiny: `${few.length} rare ${clsWord}`,
-      detail: `${few.map((x) => `${d.classes[x.i]} (${num(x.c)})`).join(', ')}. Aim for a few hundred boxes per class or more.`,
-      ...(few.length === 1 ? { action: showClass(few[0]!.i) } : {}),
-    });
+    const w = few.length === 1 ? 'class' : 'classes';
+    add('few', 'warning', `${few.length === 1 ? 'A class has' : `${few.length} classes have`} fewer than ${FEW_BOXES} boxes`, `${few.length} ${w} under ${FEW_BOXES} boxes`, `${few.length} rare ${w}`, `${few.map((x) => `${d.classes[x.i]} (${num(x.c)})`).join(', ')}. Aim for a few hundred boxes per class or more.`, few.length === 1 ? { action: showClass(few[0]!.i) } : undefined);
   }
 
   const tiny = shareBelow(s.box_size_hist, TINY_SIZE);
-  if (tiny > TINY_WARN) {
-    out.push({
-      id: 'tiny', severity: 'warning',
-      title: `${share(tiny)} of boxes are tiny`, short: `${share(tiny)} tiny boxes`, tiny: `${share(tiny)} tiny`,
-      detail: 'They are under 5% of the image side (about 32 px at 640). Train at a larger image size or tile large images.',
-      action: { label: `Train at ${TINY_IMGSZ} px`, path: `/runs/new?dataset=${id}&imgsz=${TINY_IMGSZ}` },
-    });
-  }
-  if (d.splits.val === 0) {
-    out.push({
-      id: 'no-val', severity: 'warning', title: 'No validation split', short: 'no validation split', tiny: 'no val split',
-      detail: `Training and evaluation use the training split instead, so mAP is measured ${TRAINED_ON}. Move 10–20% of the images into a val split.`,
-    });
-  }
+  if (tiny > TINY_WARN) add('tiny', 'warning', `${share(tiny)} of boxes are tiny`, `${share(tiny)} tiny boxes`, `${share(tiny)} tiny`, 'They are under 5% of the image side (about 32 px at 640). Train at a larger image size or tile large images.', { action: { label: `Train at ${TINY_IMGSZ} px`, path: `/runs/new?dataset=${id}&imgsz=${TINY_IMGSZ}` } });
+  if (d.splits.val === 0) add('no-val', 'warning', 'No validation split', 'no validation split', 'no val split', `Training and evaluation use the training split instead, so mAP is measured ${TRAINED_ON}. Move 10–20% of the images into a val split.`);
 
   const notes = counts?.info ?? 0;
   if (images > 0 && s.empty_images > 0) {
     const e = s.empty_images / images, emptyText = `${count(s.empty_images, 'empty image')} (${share(e)})`;
-    out.push({
-      id: 'empty', severity: e > EMPTY_WARN ? 'warning' : 'info', title: emptyText, short: emptyText, tiny: `${num(s.empty_images)} empty`,
-      detail: e > EMPTY_WARN
-        ? 'Background images reduce false positives, but above ~10% they slow learning. Check that labels were not lost.'
-        : 'Images without boxes act as background examples and reduce false positives. Up to ~10% is healthy.',
-      ...(notes > 0 ? { issues: 'info' as const, files: notes } : {}),
-    });
-  } else if (notes > 0) {
-    out.push({
-      id: 'check-notes', severity: 'info', title: `${count(notes, 'note')} from the dataset check`, short: count(notes, 'check note'), tiny: count(notes, 'note'),
-      detail: 'Images without boxes. Nothing to fix: they act as background examples.', issues: 'info', files: notes,
-    });
-  }
-  if (images > 0 && images < 200) {
-    out.push({
-      id: 'small', severity: 'info', title: `Small dataset (${count(images, 'image')})`, short: `only ${count(images, 'image')}`, tiny: count(images, 'image'),
-      detail: 'Expect overfitting; keep augmentation on and start from pretrained weights.',
-    });
-  }
-  if (!out.some((x) => x.severity === 'danger' || x.severity === 'warning')) {
-    out.unshift({
-      id: 'ok', severity: 'ok', title: 'No problems found', short: 'no problems found', tiny: 'no problems',
-      detail: 'Labels parse, every class is represented and the class balance is within 5×.',
-    });
-  }
+    add('empty', e > EMPTY_WARN ? 'warning' : 'info', emptyText, emptyText, `${num(s.empty_images)} empty`, e > EMPTY_WARN ? 'Background images reduce false positives, but above ~10% they slow learning. Check that labels were not lost.' : 'Images without boxes act as background examples and reduce false positives. Up to ~10% is healthy.', notes > 0 ? { issues: 'info', files: notes } : undefined);
+  } else if (notes > 0) add('check-notes', 'info', `${count(notes, 'note')} from the dataset check`, count(notes, 'check note'), count(notes, 'note'), 'Images without boxes. Nothing to fix: they act as background examples.', { issues: 'info', files: notes });
+  if (images > 0 && images < 200) add('small', 'info', `Small dataset (${count(images, 'image')})`, `only ${count(images, 'image')}`, count(images, 'image'), 'Expect overfitting; keep augmentation on and start from pretrained weights.');
+  if (!out.some((x) => x.severity === 'danger' || x.severity === 'warning')) out.unshift({ id: 'ok', severity: 'ok', title: 'No problems found', short: 'no problems found', tiny: 'no problems', detail: 'Labels parse, every class is represented and the class balance is within 5×.' });
   return out.sort((a, b) => RANK[a.severity] - RANK[b.severity]);
 }
 
@@ -324,16 +251,13 @@ export function buildDatasetHealthReportCsvRows(dataset: Dataset, stats: Dataset
 
 /** Downloads the dataset health & class-balance report as RFC-4180 CSV with toast feedback. */
 export function exportDatasetReportCsv(dataset: Dataset, stats: DatasetStats, counts?: IssueCounts): boolean {
-  const rows = buildDatasetHealthReportCsvRows(dataset, stats, counts);
-  const ok = exportTableCsv(reportFilenameBase(dataset), DATASET_REPORT_CSV_HEADERS, rows, 'dataset-report-export');
+  const rows = buildDatasetHealthReportCsvRows(dataset, stats, counts), ok = exportTableCsv(reportFilenameBase(dataset), DATASET_REPORT_CSV_HEADERS, rows, 'dataset-report-export');
   if (ok) toast.success('Health report CSV exported', `${dataset.name} · ${count(dataset.classes.length, 'class')}, ${rows.length} rows.`, undefined, { key: 'dataset-report-export' });
   return ok;
 }
-
 /** Downloads the dataset health & class-balance report as pretty-printed JSON with toast feedback. */
 export function exportDatasetReportJson(dataset: Dataset, stats: DatasetStats, counts?: IssueCounts): boolean {
-  const payload = buildDatasetHealthReportJson(dataset, stats, counts);
-  const ok = exportTableJson(reportFilenameBase(dataset), payload, 'dataset-report-export');
+  const payload = buildDatasetHealthReportJson(dataset, stats, counts), ok = exportTableJson(reportFilenameBase(dataset), payload, 'dataset-report-export');
   if (ok) toast.success('Health report JSON exported', `${dataset.name} · ${count(payload.summary.class_count, 'class')}, ${count(payload.summary.finding_count, 'finding')}.`, undefined, { key: 'dataset-report-export' });
   return ok;
 }

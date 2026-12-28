@@ -70,24 +70,16 @@ export class TrackHistoryRecorder {
     this.#framesRecorded++; this.#activeTracks = boxes.length;
     for (const b of boxes) {
       const className = classes[b.class] ?? b.name ?? `class ${b.class}`;
-      this.#observations.push({
-        frame: safeFrame, timestamp_ms: safeTs, track_id: b.track_id, class_id: b.class, class_name: className,
-        confidence: fix(b.score, 4), x1: fix(b.x1, 2), y1: fix(b.y1, 2), x2: fix(b.x2, 2), y2: fix(b.y2, 2),
-      });
+      this.#observations.push({ frame: safeFrame, timestamp_ms: safeTs, track_id: b.track_id, class_id: b.class, class_name: className, confidence: fix(b.score, 4), x1: fix(b.x1, 2), y1: fix(b.y1, 2), x2: fix(b.x2, 2), y2: fix(b.y2, 2) });
       const prev = this.#seenTracks.get(b.track_id);
       if (prev) { prev.class_id = b.class; prev.class_name = className; prev.observations++; }
       else if (this.#seenTracks.size < this.maxTrackSummaries) this.#seenTracks.set(b.track_id, { class_id: b.class, class_name: className, observations: 1 });
       else this.#trackSummaryCapped = true;
     }
-    if (this.#observations.length > this.maxObservations) {
-      const excess = this.#observations.length - this.maxObservations;
-      this.#observations.splice(0, excess); this.#droppedObservations += excess;
-    }
+    if (this.#observations.length > this.maxObservations) { const excess = this.#observations.length - this.maxObservations; this.#observations.splice(0, excess); this.#droppedObservations += excess; }
     return this.summary();
   }
-
   observations(): TrackObservation[] { return this.#observations.slice(); }
-
   summary(): TrackSessionSummary {
     const byClass = new Map<number, TrackClassCount>();
     for (const e of this.#seenTracks.values()) {
@@ -102,7 +94,6 @@ export class TrackHistoryRecorder {
       by_class: [...byClass.values()].sort((a, b) => b.unique_tracks - a.unique_tracks || b.observations - a.observations || a.class_id - b.class_id),
     };
   }
-
   clear(): void { this.#observations = []; this.#seenTracks.clear(); this.#framesRecorded = this.#activeTracks = this.#droppedObservations = 0; this.#trackSummaryCapped = false; }
 }
 

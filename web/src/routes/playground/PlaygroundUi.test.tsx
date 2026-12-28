@@ -343,23 +343,14 @@ function mountVideoTrackHarness(opts: { onToBlob?: (cb: BlobCallback) => void } 
 it.each(['success', 'failure'])('keeps the replacement encoder in flight after a stale %s', async (outcome) => {
   const callbacks: BlobCallback[] = [], jpeg = new Blob(['jpg'], { type: 'image/jpeg' });
   const { media, videoEv, getFrames } = mountVideoTrackHarness({ onToBlob: (cb) => callbacks.push(cb) });
-  media.loadVideo(new File(['v'], 'clip.mp4', { type: 'video/mp4' }));
-  media.videoEvents.onloadeddata(videoEv);
-  const stale = callbacks.shift()!;
-  const replacement = media.detectCurrentFrame();
-  const current = callbacks.shift()!;
-  stale(outcome === 'success' ? jpeg : null);
-  await tick(); flush();
+  media.loadVideo(new File(['v'], 'clip.mp4', { type: 'video/mp4' })); media.videoEvents.onloadeddata(videoEv);
+  const stale = callbacks.shift()!, replacement = media.detectCurrentFrame(), current = callbacks.shift()!;
+  stale(outcome === 'success' ? jpeg : null); await tick(); flush();
   media.seekTo(0, true); // Request the same frame again while the replacement is encoding.
-  expect(callbacks).toHaveLength(0);
-  expect(media.awaitingCapture.get()).toBe(true);
-  expect(media.videoErr.get()).toBeNull();
-  current(jpeg);
-  expect(await replacement).toBe(true);
-  await until(() => callbacks.length === 1, 'queued same-frame capture');
-  expect(getFrames()).toBe(1);
-  callbacks.shift()!(jpeg);
-  await until(() => getFrames() === 2, 'last capture');
+  expect([callbacks.length, media.awaitingCapture.get(), media.videoErr.get()]).toEqual([0, true, null]);
+  current(jpeg); expect(await replacement).toBe(true);
+  await until(() => callbacks.length === 1, 'queued same-frame capture'); expect(getFrames()).toBe(1);
+  callbacks.shift()!(jpeg); await until(() => getFrames() === 2, 'last capture');
 });
 
 describe('Playtest R26-R28 regressions', () => {

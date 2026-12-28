@@ -4,6 +4,7 @@ import Minus from '$icons/minus';
 import Plus from '$icons/plus';
 import { computed, css, effect, onCleanup, onWindow, signal, untrack, type Signal } from 'fw';
 import Button from '$lib/ui/Button';
+import { observeResize } from '$lib/ui/internal';
 import { tooltip } from '$lib/ui/tooltip';
 
 const MIN_ZOOM = 1, DBLCLICK_ZOOM = 2, CLICK_SLOP = 4, CLIP_FALLBACK_MS = 220;
@@ -212,9 +213,7 @@ export default function ZoomStage(props: { resetKey: string | null; imageWidth?:
       if (r.height > 0) { vh.set(r.height); state.viewportH.set(r.height); }
     };
     sync();
-    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
-    ro?.observe(el);
-    return () => ro?.disconnect();
+    return observeResize(el, sync);
   });
 
   let lastResetKey = untrack(() => props.resetKey);

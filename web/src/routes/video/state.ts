@@ -5,7 +5,7 @@ import { modelsResource } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { LabelJob, Model } from '$lib/api/types';
 import { UploadIncomplete, type UploadProgress } from '$lib/api/upload';
-import { BrowserEngine, hasWebGpu, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem } from '$lib/inference/browser';
+import { BrowserEngine, hasWebGpu, NO_WASM } from '$lib/inference/browser';
 import { CLASSES_MAX } from '$lib/label';
 import { router } from '$lib/router';
 import { addClasses } from '$lib/ui/ClassChips';
@@ -21,7 +21,7 @@ import {
   createHtmlVideoFrameSource, createServerFrameDetector, createWasmFrameDetector, scanVideoClips, uniqueClipName,
   type FrameDetector, type ScanProgress, type ScanVideoResult, type SelectedVideoFrame, type VideoFrameSource,
 } from '$lib/video/scanner';
-import { isNotImplemented, useSystem } from '../routeUi';
+import { isNotImplemented, useSystem, useWasmProbe } from '../routeUi';
 import { labelUnavailable } from '../label/Dialogs';
 import { probeVideoFrameStep } from '../playground/media';
 import { alignCompareBoxesToPrimary, classesMatchExactOrder, countSharedClassNames, resolveUploadClassMapping, type UploadClassMappingResult } from './classMap';
@@ -68,15 +68,7 @@ export function createVideoActiveLearningState() {
   const videoSplitsPending = computed(() => !unsupported.get() && videoFeatureStatus.get() === 'pending');
   const hasRandomHoldoutGuard = computed(() => videoSplitsConfirmed.get() && hasVideoFeature(system.data, hub.features, VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE));
 
-  const probedWasm = signal<boolean | null>(null);
-  const servedHere = computed(() => hub.api.mock || servedBy(hub.serverUrl));
-  const wasmFromServer = computed(() => wasmFromSystem(system.data, servedHere.get()) ?? (hub.api.mock ? null : wasmFromFeatures(hub.features, servedHere.get())));
-  effect(() => {
-    if (hub.mode === 'connecting' || hub.api.mock || wasmFromServer.get() !== null || (servedHere.get() && system.loading)) return;
-    let active = true;
-    void probeWasm().then((v) => { if (active && alive) probedWasm.set(v); });
-    return () => { active = false; };
-  });
+  const { probed: probedWasm, fromServer: wasmFromServer } = useWasmProbe(system);
   const wasmSupported = computed(() => (wasmFromServer.get() ?? (hub.api.mock ? false : probedWasm.get())) === true);
   const wasmDisabledReason = computed(() => (wasmSupported.get() ? null : NO_WASM));
 

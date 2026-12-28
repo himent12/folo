@@ -1,14 +1,14 @@
 /** Page-level toast stack: live-region announcements without stealing focus, pause-on-hover/focus, and `--toast-h` sync. */
 import X from '$icons/x';
 import { css, cubicOut, Dynamic, effect, fly, For, onCleanup } from 'fw';
-import { TONE_ICONS } from './internal';
+import { observeResize, TONE_ICONS } from './internal';
 import Meta from './Meta';
 import { motion } from './motion';
 import { toast } from './toast';
 
 export default function Toaster() {
   let el!: HTMLElement, hovered = false, focused = false, from: HTMLElement | null = null;
-  let ro: ResizeObserver | null = null, mo: MutationObserver | null = null, mounted = true;
+  let offResize = () => {}, mo: MutationObserver | null = null, mounted = true;
   const hold = () => toast.hold(hovered || focused);
   const restoreFocus = (allow: boolean) => {
     focused = false; hold();
@@ -33,16 +33,15 @@ export default function Toaster() {
   effect(() => { void toast.items.length; syncToastHeight(); queueMicrotask(syncToastHeight); });
 
   const bindHost = (node: HTMLElement) => {
-    el = node; ro?.disconnect(); mo?.disconnect();
-    ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(syncToastHeight);
-    ro?.observe(node);
+    el = node; offResize(); mo?.disconnect();
+    offResize = observeResize(node, syncToastHeight);
     mo = typeof MutationObserver === 'undefined' ? null : new MutationObserver(syncToastHeight);
     mo?.observe(node, { childList: true, subtree: true });
     syncToastHeight();
   };
 
   onCleanup(() => {
-    mounted = false; ro?.disconnect(); mo?.disconnect(); ro = mo = null; from = null;
+    mounted = false; offResize(); mo?.disconnect(); offResize = () => {}; mo = null; from = null;
     if (typeof document !== 'undefined') document.documentElement.style.removeProperty('--toast-h');
     if (hovered || focused) (hovered = focused = false, hold());
   });

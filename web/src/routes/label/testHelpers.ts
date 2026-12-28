@@ -8,11 +8,11 @@ import type { LabelImage } from '$lib/api/types';
 import { parse, router } from '$lib/router';
 import {
   click as baseClick, deferred, findByText, pressKey as basePressKey, qa,
-  stubClientSize as baseStubClientSize, stubMatchMedia, typeIn, until, useRouteDom,
+  stubClientSize as baseStubClientSize, stubMatchMedia, submitBtn, typeIn, until, useRouteDom, why,
 } from '../routeTestHarness.testing';
 import LabelJobPage from '../LabelJob';
 
-export { deferred, qa, until };
+export { deferred, qa, submitBtn, until, why };
 export const typeInput = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => typeIn(el, value);
 
 export type LabelDomEnv = ReturnType<typeof useLabelDom>;

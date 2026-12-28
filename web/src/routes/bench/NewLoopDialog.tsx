@@ -57,58 +57,31 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
     const e = teacherEligibility(m, props.bench);
     return { value: m.id, label: e.ok ? m.name : `${m.name} · ${e.why}`, short: m.name, group: e.ok ? 'The benchmark’s classes, in its order' : 'Not eligible', disabled: !e.ok };
   }));
-  const teacherId = computed(() => teacherChoice.get() ?? props.teacher ?? ranked.get().find(eligible)?.id ?? '');
-  const teacher = computed(() => props.models?.find((m) => m.id === teacherId.get()));
-
+  const teacherId = computed(() => teacherChoice.get() ?? props.teacher ?? ranked.get().find(eligible)?.id ?? ''), teacher = computed(() => props.models?.find((m) => m.id === teacherId.get()));
   effect(() => {
     if (!open.get()) return;
-    untrack(() => {
-      form.reset(); teacherChoice.set(null); datasetChoice.set(null); jobChoice.set(null);
-      archChoice.set(null); sizeChoice.set(null); weightsChoice.set('none'); generations.set('1');
-      epochs.set('30'); ownThreshold.set(true); minConf.set(''); unproposed.set(false); name.set('');
-      poolKind.set('dataset'); split.set('train');
-    });
+    untrack(() => { form.reset(); teacherChoice.set(null); datasetChoice.set(null); jobChoice.set(null); archChoice.set(null); sizeChoice.set(null); weightsChoice.set('none'); generations.set('1'); epochs.set('30'); ownThreshold.set(true); minConf.set(''); unproposed.set(false); name.set(''); poolKind.set('dataset'); split.set('train'); });
   });
 
   const teacherStudentArch = computed<Arch | ''>(() => { const ta = teacher.get()?.arch; return !ta ? '' : isFolo2Arch(ta) ? archWithFamily(ta, 'folo') : ta; });
-  const arch = computed(() => archChoice.get() ?? teacherStudentArch.get());
-  const imgsz = computed(() => sizeChoice.get() ?? (teacher.get() ? String(teacher.get()!.imgsz) : ''));
+  const arch = computed(() => archChoice.get() ?? teacherStudentArch.get()), imgsz = computed(() => sizeChoice.get() ?? (teacher.get() ? String(teacher.get()!.imgsz) : ''));
   const sameClasses = (classes: readonly string[]) => classes.length === props.bench.classes.length && classes.every((c, i) => c.toLowerCase() === props.bench.classes[i]!.toLowerCase());
-  const datasetOptions = computed(() =>
-    [...(props.datasets ?? [])]
-      .sort((a, b) => Number(sameClasses(b.classes)) - Number(sameClasses(a.classes)) || a.name.localeCompare(b.name))
-      .map((d) => ({ value: d.id, label: d.name, group: sameClasses(d.classes) ? 'The benchmark’s classes' : 'Other datasets (their labels are not read anyway)' })),
-  );
-  const datasetId = computed(() => {
-    const src = props.bench.source, opts = datasetOptions.get();
-    return datasetChoice.get() ?? (opts.find((o) => src.kind === 'dataset' && o.value === src.dataset_id) ?? opts[0])?.value ?? '';
-  });
-  const jobId = computed(() => jobChoice.get() ?? props.jobs?.[0]?.id ?? '');
-  const dataset = computed(() => props.datasets?.find((d) => d.id === datasetId.get()));
-  const job = computed(() => props.jobs?.find((j) => j.id === jobId.get()));
+  const datasetOptions = computed(() => [...(props.datasets ?? [])].sort((a, b) => Number(sameClasses(b.classes)) - Number(sameClasses(a.classes)) || a.name.localeCompare(b.name)).map((d) => ({ value: d.id, label: d.name, group: sameClasses(d.classes) ? 'The benchmark’s classes' : 'Other datasets (their labels are not read anyway)' })));
+  const datasetId = computed(() => { const src = props.bench.source, opts = datasetOptions.get(); return datasetChoice.get() ?? (opts.find((o) => src.kind === 'dataset' && o.value === src.dataset_id) ?? opts[0])?.value ?? ''; });
+  const jobId = computed(() => jobChoice.get() ?? props.jobs?.[0]?.id ?? ''), dataset = computed(() => props.datasets?.find((d) => d.id === datasetId.get())), job = computed(() => props.jobs?.find((j) => j.id === jobId.get()));
   const poolImages = computed(() => (poolKind.get() === 'dataset' ? (dataset.get()?.splits[split.get()] ?? null) : (job.get()?.counts.images ?? null)));
-  const overlaps = computed(() => {
-    const src = props.bench.source;
-    return poolKind.get() === 'dataset' ? src.kind === 'dataset' && src.dataset_id === datasetId.get() && (src.split ?? 'val') === split.get() : src.kind === 'label_job' && src.job_id === jobId.get();
-  });
+  const overlaps = computed(() => { const src = props.bench.source; return poolKind.get() === 'dataset' ? src.kind === 'dataset' && src.dataset_id === datasetId.get() && (src.split ?? 'val') === split.get() : src.kind === 'label_job' && src.job_id === jobId.get(); });
 
   const ofTeacher = (e: BenchEntry) => e.contestant.kind === 'model' && e.contestant.model_id === teacherId.get() && e.status === 'done' && e.fingerprint === props.bench.fingerprint;
-  const teacherEntry = computed(() => props.entries.find((e) => ofTeacher(e) && !e.score?.partial));
-  const readEntry = computed(() => teacherEntry.get() ?? props.entries.find(ofTeacher));
-  const found = signal<{ entry: string; images: number; self: BenchSelfLabeling; bestConf: number | null } | null>(null);
-  const entryReadFailed = signal(false), readAttempt = signal(0);
+  const teacherEntry = computed(() => props.entries.find((e) => ofTeacher(e) && !e.score?.partial)), readEntry = computed(() => teacherEntry.get() ?? props.entries.find(ofTeacher));
+  const found = signal<{ entry: string; images: number; self: BenchSelfLabeling; bestConf: number | null } | null>(null), entryReadFailed = signal(false), readAttempt = signal(0);
   const benchId = computed(() => props.bench.id), readId = computed(() => readEntry.get()?.id ?? null);
-
   effect(() => {
     void hub.epoch; void readAttempt.get();
-    const id = readId.get();
-    found.set(null); entryReadFailed.set(false);
+    const id = readId.get(); found.set(null); entryReadFailed.set(false);
     if (!open.get() || !id) return;
     let gone = false;
-    hub.api.benchResult(benchId.get(), id).then(
-      (r) => !gone && found.set({ entry: id, images: r.entry.images, self: r.self_labeling, bestConf: bestF1Conf(r.accuracy) }),
-      () => !gone && entryReadFailed.set(true),
-    );
+    hub.api.benchResult(benchId.get(), id).then((r) => !gone && found.set({ entry: id, images: r.entry.images, self: r.self_labeling, bestConf: bestF1Conf(r.accuracy) }), () => !gone && entryReadFailed.set(true));
     return () => (gone = true);
   });
 
@@ -128,8 +101,7 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
   const forecastWords = computed(() => (forecast.get() ? forecastText(forecast.get()!, poolImages.get()) : null));
 
   async function retryEntry() {
-    readAttempt.set(readAttempt.peek() + 1);
-    await tick();
+    readAttempt.set(readAttempt.peek() + 1); await tick();
     if (form.isAlive() && open.peek() && (!document.activeElement || document.activeElement === document.body))
       document.getElementById(`${uid}-form`)?.querySelector<HTMLElement>('.conf button, .conf input')?.focus({ preventScroll: true });
   }
@@ -142,24 +114,16 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
     });
   });
   async function lower() {
-    const f = found.peek();
-    if (!f) return;
+    const f = found.peek(); if (!f) return;
     const from = forecast.peek()?.threshold ?? null;
     unproposed.set(f.bestConf === null);
     if (f.bestConf !== null) minConf.set((from !== null ? lowerConfidence(from, f.bestConf) : Math.max(0.05, Math.round(f.bestConf * 100) / 100)).toFixed(2));
-    ownThreshold.set(false);
-    await tick();
+    ownThreshold.set(false); await tick();
     if (form.isAlive() && open.peek()) document.getElementById(`${uid}-conf`)?.focus();
   }
 
-  const archOptions = computed(() => {
-    const ta = teacherStudentArch.get(), big = ta ? biggerArchInFamily(ta) : undefined;
-    return V1_ARCHES.map((a) => ({ value: a, label: a === ta ? `${a} · the teacher’s size` : a === big ? `${a} · the next bigger model` : a }));
-  });
-  const weightOptions = computed(() => [
-    { value: 'none', label: FROM_SCRATCH },
-    ...(props.models ?? []).filter((m) => m.arch === arch.get() && sameClasses(m.classes)).map((m) => ({ value: m.id, label: m.id === teacherId.get() ? `${m.name} · the teacher’s weights` : m.name })),
-  ]);
+  const archOptions = computed(() => { const ta = teacherStudentArch.get(), big = ta ? biggerArchInFamily(ta) : undefined; return V1_ARCHES.map((a) => ({ value: a, label: a === ta ? `${a} · the teacher’s size` : a === big ? `${a} · the next bigger model` : a })); });
+  const weightOptions = computed(() => [{ value: 'none', label: FROM_SCRATCH }, ...(props.models ?? []).filter((m) => m.arch === arch.get() && sameClasses(m.classes)).map((m) => ({ value: m.id, label: m.id === teacherId.get() ? `${m.name} · the teacher’s weights` : m.name }))]);
   const weights = computed(() => (weightOptions.get().some((o) => o.value === weightsChoice.get()) ? weightsChoice.get() : 'none'));
 
   const errs = computed(() => {

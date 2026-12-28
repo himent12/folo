@@ -11,6 +11,7 @@ import DetectionView from '$lib/detect/DetectionView';
 import { ms } from '$lib/format';
 import { PHASE_TEXT, type BrowserEngine } from '$lib/inference/browser';
 import Button from '$lib/ui/Button';
+import { on, offAll } from '$lib/ui/internal';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import { errorDetail } from '$lib/ui/toast';
@@ -68,19 +69,16 @@ export default function CompareStage(props: CompareStageProps) {
       splitPct.set(clampPct(start + (dx / Math.max(1, reach)) * (dx < 0 ? start : 100 - start)));
     };
     const onUp = (ev: PointerEvent) => { if (ev.pointerId === dragPointer) stopSplitDrag(); };
-    window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onUp); window.addEventListener('pointercancel', onUp);
-    windowMoveCleanup = () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); window.removeEventListener('pointercancel', onUp); };
+    windowMoveCleanup = offAll([on(window, 'pointermove', onMove), on(window, 'pointerup', onUp), on(window, 'pointercancel', onUp)]);
   }
 
   function onDividerKey(e: KeyboardEvent) {
-    const step = e.shiftKey ? 10 : 2;
-    const next = e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? splitPct.peek() - step : e.key === 'ArrowRight' || e.key === 'ArrowUp' ? splitPct.peek() + step : e.key === 'PageDown' ? splitPct.peek() - 10 : e.key === 'PageUp' ? splitPct.peek() + 10 : e.key === 'Home' ? 0 : e.key === 'End' ? 100 : null;
-    if (next !== null) { e.preventDefault(); splitPct.set(clampPct(next)); }
+    const step = e.shiftKey ? 10 : 2, cur = splitPct.peek();
+    const map: Record<string, number> = { ArrowLeft: cur - step, ArrowDown: cur - step, ArrowRight: cur + step, ArrowUp: cur + step, PageDown: cur - 10, PageUp: cur + 10, Home: 0, End: 100 };
+    if (e.key in map) { e.preventDefault(); splitPct.set(clampPct(map[e.key]!)); }
   }
 
-  const resetKey = () => props.zoomResetKey ?? sourceImageKey(props.source);
-  const dataOf = (side: 'A' | 'B') => (side === 'B' ? props.sideB : props.sideA);
-
+  const resetKey = () => props.zoomResetKey ?? sourceImageKey(props.source), dataOf = (side: 'A' | 'B') => (side === 'B' ? props.sideB : props.sideA);
   const paneCaption = (side: 'A' | 'B') => {
     const isB = side === 'B', d = () => dataOf(side);
     return (
@@ -91,25 +89,20 @@ export default function CompareStage(props: CompareStageProps) {
       </div>
     );
   };
-
   const renderPane = (side: 'A' | 'B') => {
     const isB = side === 'B', d = () => dataOf(side);
     return (
       <ZoomStage resetKey={resetKey()} imageWidth={props.dims.width} imageHeight={props.dims.height} zoom={props.zoom} hideHud panLabel={props.view === 'split' ? false : `Pan linked images from Model ${side}`}>
         <DetectionView
-          src={props.src} width={props.dims.width} height={props.dims.height} boxes={d().pred ? d().kept : []}
-          truth={props.truthBoxes} truthOnly={props.truthOnly} classes={d().classes} labels={props.labels} scores={props.scores}
-          only={d().only} active={d().activeIdx} selected={d().selectedIdx}
-          labelSlice={visibleLabelSlice(props.zoom, props.dims.width, props.dims.height,
-            props.view !== 'split' ? undefined : isB ? [split.get().imagePct, split.get().end] : [split.get().start, split.get().imagePct])}
-          onhover={(i) => d().onHover(i === null ? null : (d().kept[i] ?? null))} onselect={d().onSelect}
-          onload={isB ? undefined : props.onImageLoad} keepPrevious={props.keepPrevious}
-          alt={`${props.sourceName} — Model ${side} (${d().model?.name ?? side})`}
+          src={props.src} width={props.dims.width} height={props.dims.height} boxes={d().pred ? d().kept : []} truth={props.truthBoxes} truthOnly={props.truthOnly}
+          classes={d().classes} labels={props.labels} scores={props.scores} only={d().only} active={d().activeIdx} selected={d().selectedIdx}
+          labelSlice={visibleLabelSlice(props.zoom, props.dims.width, props.dims.height, props.view !== 'split' ? undefined : isB ? [split.get().imagePct, split.get().end] : [split.get().start, split.get().imagePct])}
+          onhover={(i) => d().onHover(i === null ? null : (d().kept[i] ?? null))} onselect={d().onSelect} onload={isB ? undefined : props.onImageLoad}
+          keepPrevious={props.keepPrevious} alt={`${props.sourceName} — Model ${side} (${d().model?.name ?? side})`}
         />
       </ZoomStage>
     );
   };
-
   const bStatusOverlay = (floating: boolean) => {
     const cls = floating ? 'b-banner' : 'b-veil', b = () => props.sideB;
     return (
@@ -117,33 +110,17 @@ export default function CompareStage(props: CompareStageProps) {
         {b().predicting ? (
           <span class="busy b" role="status">{props.runOnB === 'server' || hub.api.mock ? `Detecting with ${b().model?.name}…` : PHASE_TEXT[props.engine.phase] || 'Starting…'}</span>
         ) : b().error && !b().pred ? (
-          <div class={cls} role="alert">
-            <span>Model B failed: {errorDetail(b().error)}</span>
-            <div class="b-veil-actions"><Button size="sm" variant="secondary" onclick={props.onRetryB}>Retry B</Button></div>
-          </div>
+          <div class={cls} role="alert"><span>Model B failed: {errorDetail(b().error)}</span><div class="b-veil-actions"><Button size="sm" variant="secondary" onclick={props.onRetryB}>Retry B</Button></div></div>
         ) : !b().pred && (props.weightsMissingB || props.badFileB) ? (
           <div class={cls} role="alert">
-            <span>
-              {props.badFileB
-                ? props.badFileB.why ? `${props.badFileB.name} could not be loaded: ${props.badFileB.why}` : `${props.badFileB.name} is not a .folo weights file.`
-                : `Model B (${b().model?.name ?? 'B'}) needs its .folo weights file.`}
-            </span>
-            <div class="b-veil-actions">
-              <Button size="sm" variant="primary" icon={FileUp} onclick={props.onChooseWeightsB}>Choose .folo</Button>
-              <Button size="sm" onclick={props.onServerB}>Run on server</Button>
-            </div>
+            <span>{props.badFileB ? (props.badFileB.why ? `${props.badFileB.name} could not be loaded: ${props.badFileB.why}` : `${props.badFileB.name} is not a .folo weights file.`) : `Model B (${b().model?.name ?? 'B'}) needs its .folo weights file.`}</span>
+            <div class="b-veil-actions"><Button size="sm" variant="primary" icon={FileUp} onclick={props.onChooseWeightsB}>Choose .folo</Button><Button size="sm" onclick={props.onServerB}>Run on server</Button></div>
           </div>
         ) : null}
       </>
     );
   };
-
-  const tools = () => (
-    <div class="compare-tools">
-      <span class="zoom-label num">{props.view === 'split' ? `A ${Math.round(splitPct.get())}% · B ${100 - Math.round(splitPct.get())}%` : 'Linked zoom'}</span>
-      <ZoomHud zoom={props.zoom} elevated />
-    </div>
-  );
+  const tools = () => <div class="compare-tools"><span class="zoom-label num">{props.view === 'split' ? `A ${Math.round(splitPct.get())}% · B ${100 - Math.round(splitPct.get())}%` : 'Linked zoom'}</span><ZoomHud zoom={props.zoom} elevated /></div>;
 
   return (
     <>

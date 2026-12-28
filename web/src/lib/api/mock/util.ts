@@ -87,30 +87,18 @@ export interface DecodedBmp24 { width: number; height: number; rgb: Uint8Array; 
 /** Decodes an uncompressed 24-bit BMP buffer (`image/bmp`) into interleaved RGB pixels, returning `null` for non-BMP bytes. */
 export function decodeBmp24(bytes: Uint8Array): DecodedBmp24 | null {
   if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const pixelOffset = view.getUint32(10, true);
-  const headerSize = view.getUint32(14, true);
-  const width = view.getInt32(18, true);
-  const heightSigned = view.getInt32(22, true);
-  const planes = view.getUint16(26, true);
-  const bpp = view.getUint16(28, true);
-  const compression = view.getUint32(30, true);
-  const height = Math.abs(heightSigned);
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const [pixelOffset, headerSize, width, heightSigned] = [v.getUint32(10, true), v.getUint32(14, true), v.getInt32(18, true), v.getInt32(22, true)];
+  const [planes, bpp, compression, height] = [v.getUint16(26, true), v.getUint16(28, true), v.getUint32(30, true), Math.abs(heightSigned)];
   if (headerSize < 40 || width <= 0 || height <= 0 || planes !== 1 || bpp !== 24 || compression !== 0) return null;
   const rowStride = Math.ceil((width * 3) / 4) * 4;
   if (pixelOffset < 54 || bytes.length < pixelOffset + rowStride * height) return null;
-  const rgb = new Uint8Array(width * height * 3);
-  const topDown = heightSigned < 0;
+  const rgb = new Uint8Array(width * height * 3), topDown = heightSigned < 0;
   for (let y = 0; y < height; y++) {
-    const srcY = topDown ? y : height - 1 - y;
-    const srcRow = pixelOffset + srcY * rowStride;
-    const dstRow = y * width * 3;
+    const srcRow = pixelOffset + (topDown ? y : height - 1 - y) * rowStride, dstRow = y * width * 3;
     for (let x = 0; x < width; x++) {
-      const s = srcRow + x * 3;
-      const d = dstRow + x * 3;
-      rgb[d] = bytes[s + 2]!;
-      rgb[d + 1] = bytes[s + 1]!;
-      rgb[d + 2] = bytes[s]!;
+      const s = srcRow + x * 3, d = dstRow + x * 3;
+      rgb[d] = bytes[s + 2]!; rgb[d + 1] = bytes[s + 1]!; rgb[d + 2] = bytes[s]!;
     }
   }
   return { width, height, rgb };
@@ -118,8 +106,7 @@ export function decodeBmp24(bytes: Uint8Array): DecodedBmp24 | null {
 
 export async function imageSize(file: Blob): Promise<{ width: number; height: number }> {
   try {
-    const bmp = await createImageBitmap(file);
-    const out = { width: bmp.width, height: bmp.height };
+    const bmp = await createImageBitmap(file), out = { width: bmp.width, height: bmp.height };
     bmp.close();
     return out;
   } catch {
@@ -131,8 +118,7 @@ export async function imageSize(file: Blob): Promise<{ width: number; height: nu
 
 /** Best-effort RGBA pixel decode for browser mock uploads (returns `null` when 2D canvas / bitmap decoding is unavailable). */
 export async function tryDecodeRgba(file: Blob): Promise<{ width: number; height: number; rgba: Uint8ClampedArray } | null> {
-  if (typeof createImageBitmap !== 'function') return null;
-  if (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined') return null;
+  if (typeof createImageBitmap !== 'function' || (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined')) return null;
   try {
     const bmp = await createImageBitmap(file);
     try {
@@ -142,9 +128,7 @@ export async function tryDecodeRgba(file: Blob): Promise<{ width: number; height
       ctx.drawImage(bmp, 0, 0);
       return { width, height, rgba: ctx.getImageData(0, 0, width, height).data };
     } finally { bmp.close(); }
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function clampBox<T extends Scored>(b: T, W: number, H: number): T {
@@ -206,11 +190,7 @@ export class UrlCache {
   #map = new Map<string, CachedUrl>();
   constructor(private readonly max = 0) {}
   /** Share in-flight renders. A queued render is needed while any caller still wants the image. */
-  get(
-    key: string,
-    make: (wanted: () => boolean, drop: () => void) => Promise<Blob>,
-    signal?: AbortSignal,
-  ): Promise<string> {
+  get(key: string, make: (wanted: () => boolean, drop: () => void) => Promise<Blob>, signal?: AbortSignal): Promise<string> {
     if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
     const hit = this.#map.get(key);
     if (hit) {
@@ -218,12 +198,10 @@ export class UrlCache {
       if (this.max > 0) { this.#map.delete(key); this.#map.set(key, hit); }
       return hit.url;
     }
-    const viewers: CachedUrl['viewers'] = signal ? [signal] : undefined;
-    const entry: CachedUrl = { url: undefined!, viewers };
+    const viewers: CachedUrl['viewers'] = signal ? [signal] : undefined, entry: CachedUrl = { url: undefined!, viewers };
     const drop = () => { if (this.#map.get(key) === entry) this.#map.delete(key); };
     const url = make(() => !viewers || viewers.some((s) => !s?.aborted), drop).then((b) => URL.createObjectURL(b));
-    entry.url = url;
-    this.#map.set(key, entry);
+    entry.url = url; this.#map.set(key, entry);
     url.then(() => { entry.viewers = undefined; }, drop);
     if (this.max > 0 && this.#map.size > this.max) {
       const [oldKey, old] = this.#map.entries().next().value as [string, CachedUrl];

@@ -17,12 +17,13 @@ import { pageKeys } from '$lib/shell/pageCommands';
 import { exportTableCsv, type CsvCell } from '$lib/tableExport';
 import Button from '$lib/ui/Button';
 import Ident from '$lib/ui/Ident';
+import { observeResize } from '$lib/ui/internal';
 import Meta from '$lib/ui/Meta';
 import Note from '$lib/ui/Note';
 import Panel from '$lib/ui/Panel';
 import StatusBadge, { statusWord } from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
-import { escMd, finite } from '../routeUi';
+import { copyWithToast, escMd, finite } from '../routeUi';
 import {
   batchSetting, closeMosaicSetting, effectiveBatchSetting, emaSetting, headSetting,
   lrSetting, optimizerSetting, precisionSetting, settingText, warmupSetting, type Setting,
@@ -172,14 +173,12 @@ export function exportRunCompareCsv(input: RunCompareExportInput): string | null
 /** Copies Compare runs as GitHub-Flavored Markdown to the clipboard with toast feedback. */
 export async function copyRunCompareMarkdown(input: RunCompareExportInput): Promise<string | null> {
   if (input.chosen.length < 2) return null;
-  try {
-    await navigator.clipboard.writeText(buildRunCompareMarkdown(input));
-    toast.success('Markdown copied', `Comparison of ${input.chosen.length} runs copied to clipboard.`, undefined, { key: EXPORT_KEY });
-    return `Copied comparison of ${input.chosen.length} runs as Markdown.`;
-  } catch {
-    toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: EXPORT_KEY });
-    return null;
-  }
+  const ok = await copyWithToast(
+    buildRunCompareMarkdown(input), 'Markdown copied', 'Could not copy Markdown',
+    `Comparison of ${input.chosen.length} runs copied to clipboard.`,
+    { key: EXPORT_KEY, failDetail: 'Your browser blocked clipboard access.' },
+  );
+  return ok ? `Copied comparison of ${input.chosen.length} runs as Markdown.` : null;
 }
 
 /** Side-by-side comparison table panel for Compare runs. */
@@ -216,9 +215,7 @@ export default function CompareTable(props: {
     if (!el) return;
     void props.chosen.length;
     measureTable();
-    const ro = new ResizeObserver(measureTable);
-    ro.observe(el);
-    return () => ro.disconnect();
+    return observeResize(el, measureTable);
   });
 
   const laptopUp = new MediaQuery(media.laptopUp, true);
@@ -324,7 +321,7 @@ css`
   .pair-what { text-align: center; } .pair .more { margin-left: auto; }
   .pair .pg { flex-shrink: 0; display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--radius-md); color: var(--text-secondary); }
   .pair .pg:hover { color: var(--text-primary); background: var(--bg-hover); }
-  .scroll { overflow-x: auto; } .scroll.pairing { overflow: visible; }
+  .scroll.pairing { overflow: visible; }
   .scroll.pairing :global(thead th) { position: sticky; top: calc(var(--size-topbar) + var(--pair-h, 0px)); z-index: var(--z-sticky); background: var(--bg-panel); box-shadow: inset 0 -1px 0 var(--line-subtle); }
   table.fixed { table-layout: fixed; width: 100%; }
   .fixed th, .fixed td { overflow: hidden; text-overflow: ellipsis; }

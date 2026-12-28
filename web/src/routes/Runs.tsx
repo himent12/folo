@@ -77,130 +77,73 @@ const fetchRuns = (signal: AbortSignal) =>
   readWithin(signal, 10_000, (s) => hub.api.runs(s), () => new ApiError(0, 'timeout', 'The run list took too long to load.', null, 'GET /api/runs'));
 
 export default function Runs() {
-  setCrumbs({ label: 'Runs' });
-  ownCreateAction();
-
-  const runs = new Resource(fetchRuns, { poll: 3000, startFrom: () => watched.source });
-  const datasets = new Resource((s) => hub.api.datasets(s));
-  const noDatasets = computed(() => noDatasetsYet(datasets.data));
-  refreshOnDatasetChange(datasets);
-  const dsName = computed(() => new Map((datasets.data ?? []).map((d) => [d.id, d])));
-  const lookingUp = followNewDatasets(datasets, () => runs.data);
-  const datasetName = (r: Run) =>
-    (lookingUp(r.config.dataset_id) ? r.dataset?.name : runDatasetLabel(r, datasets.data ? dsName.get() : undefined, !!datasets.error)) ?? r.dataset?.name ?? '';
-
-  const models = modelsResource();
-  const modelById = computed(() => new Map<string, Model>((models.data ?? []).map((m) => [m.id, m])));
-  const system = useSystem();
-  const queueCtl = computed(() => hasFeature(system.data, 'queue_control'));
+  setCrumbs({ label: 'Runs' }); ownCreateAction();
+  const runs = new Resource(fetchRuns, { poll: 3000, startFrom: () => watched.source }), datasets = new Resource((s) => hub.api.datasets(s));
+  const noDatasets = computed(() => noDatasetsYet(datasets.data)); refreshOnDatasetChange(datasets);
+  const dsName = computed(() => new Map((datasets.data ?? []).map((d) => [d.id, d]))), lookingUp = followNewDatasets(datasets, () => runs.data);
+  const datasetName = (r: Run) => (lookingUp(r.config.dataset_id) ? r.dataset?.name : runDatasetLabel(r, datasets.data ? dsName.get() : undefined, !!datasets.error)) ?? r.dataset?.name ?? '';
+  const models = modelsResource(), modelById = computed(() => new Map<string, Model>((models.data ?? []).map((m) => [m.id, m])));
+  const system = useSystem(), queueCtl = computed(() => hasFeature(system.data, 'queue_control'));
   const waiting = computed(() => (runs.data ?? []).filter((r) => r.status === 'queued' && r.queue_position != null).length);
   const training = computed(() => runs.data?.find((r) => r.status === 'running' || r.status === 'stopping') ?? null);
-
-  let mounted = true;
-  onCleanup(() => (mounted = false));
+  let mounted = true; onCleanup(() => (mounted = false));
 
   const placeOf = (r: Run) => (queueCtl.get() && r.status === 'queued' && !r.cloud ? (r.queue_position ?? null) : null);
   function move(r: Run, req: QueueRequest) {
     const epoch = hub.epoch;
-    void moveQueued(
-      r, req,
-      () => {
-        const list = runs.data, optimistic = list ? withQueueMove(list, r.id, req) : null;
-        if (optimistic) runs.set(optimistic);
-        return () => { if (mounted && hub.epoch === epoch) list && runs.data === optimistic ? runs.set(list) : void runs.refresh(); };
-      },
-      () => mounted && hub.epoch === epoch && void runs.refresh(),
-      training.get(),
-    ).then((done) => done && mounted && hub.epoch === epoch && void runs.refresh());
+    void moveQueued(r, req, () => {
+      const list = runs.data, optimistic = list ? withQueueMove(list, r.id, req) : null;
+      if (optimistic) runs.set(optimistic);
+      return () => { if (mounted && hub.epoch === epoch) list && runs.data === optimistic ? runs.set(list) : void runs.refresh(); };
+    }, () => mounted && hub.epoch === epoch && void runs.refresh(), training.get()).then((done) => done && mounted && hub.epoch === epoch && void runs.refresh());
   }
 
   const deleting = signal<Run | null>(null), stopping = signal<Run | null>(null), removing = signal<Run | null>(null);
   const rowItems = (r: Run): MenuItem[] => {
     const at = placeOf(r);
     if (at !== null) return queueItems(at, waiting.get(), training.get(), (req) => move(r, req), () => removing.set(r));
-    if (ACTIVE.includes(r.status)) {
-      const out: MenuItem[] = [{ label: 'Open run', icon: Activity, href: href(`/runs/${r.id}`) }];
-      if (r.status === 'running' || (r.cloud && r.status === 'queued')) out.push({ label: 'Stop', icon: CircleStop, danger: true, onclick: () => stopping.set(r) });
-      else if (r.status === 'queued') out.push({ label: REMOVE_LABEL, icon: X, danger: true, onclick: () => removing.set(r) });
-      return out;
-    }
-    const out: MenuItem[] = r.model_id
-      ? [{ label: 'Open model', icon: Box, href: href(`/models/${r.model_id}`) }, { label: 'Try in Playground', icon: ScanSearch, href: href(`/playground?model=${r.model_id}`) }]
-      : [];
-    out.push({ label: 'Delete run', icon: Trash, danger: true, onclick: () => deleting.set(r) });
-    return out;
+    if (ACTIVE.includes(r.status)) return [
+      { label: 'Open run', icon: Activity, href: href(`/runs/${r.id}`) },
+      ...(r.status === 'running' || (r.cloud && r.status === 'queued') ? [{ label: 'Stop', icon: CircleStop, danger: true, onclick: () => stopping.set(r) }] : r.status === 'queued' ? [{ label: REMOVE_LABEL, icon: X, danger: true, onclick: () => removing.set(r) }] : []),
+    ];
+    return [
+      ...(r.model_id ? [{ label: 'Open model', icon: Box, href: href(`/models/${r.model_id}`) }, { label: 'Try in Playground', icon: ScanSearch, href: href(`/playground?model=${r.model_id}`) }] : []),
+      { label: 'Delete run', icon: Trash, danger: true, onclick: () => deleting.set(r) },
+    ];
   };
 
   // URL-synced filter, search, sort, and Compare selection state.
-  const { filter, q: query, sort: sortKey, dir: sortDir, sel: selected } = useSyncedList({
-    routeName: 'runs', path: '/runs', childRoute: 'run', read: readState, write: writeState, leave: leftForRun, restore: returnQuery,
-  });
-  effect(() => {
-    const ids = runs.data?.map((r) => r.id);
-    if (!ids) return;
-    const sel = untrack(() => selected.get());
-    if (sel.some((id) => !ids.includes(id))) selected.set(sel.filter((id) => ids.includes(id)));
-  });
+  const { filter, q: query, sort: sortKey, dir: sortDir, sel: selected } = useSyncedList({ routeName: 'runs', path: '/runs', childRoute: 'run', read: readState, write: writeState, leave: leftForRun, restore: returnQuery });
+  effect(() => { const ids = runs.data?.map((r) => r.id); if (!ids) return; const sel = untrack(() => selected.get()); if (sel.some((id) => !ids.includes(id))) selected.set(sel.filter((id) => ids.includes(id))); });
 
   const sortBy = (k: SortKey) => (sortKey.peek() === k ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(k), sortDir.set('desc')));
-  const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null);
-  const now = tickingNow();
-  // A health probe can restore connectivity while the replacement list is still pending.
-  // Only a successful Runs read advances committedSeq, even when the rows are unchanged.
+  const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null), now = tickingNow();
+  // Only a successful Runs read advances committedSeq; creation ages keep ticking while training time advances only on a fresh list.
   const offlineCommit = signal<number | null>(null);
   effect(() => { if (hub.offline) offlineCommit.set(runs.committedSeq); });
-  const heldSince = computed(() => runs.stale !== undefined || offlineCommit.get() === runs.committedSeq ? runs.updated : null);
-  // Creation and snapshot ages keep ticking. Training time advances only on a fresh list.
+  const heldSince = computed(() => (runs.stale !== undefined || offlineCommit.get() === runs.committedSeq ? runs.updated : null));
   const trainingNow = computed(() => heldSince.get() ?? Math.max(now.get(), runs.updated ?? 0));
-  const heldLabel = (r: Run) => heldSince.get() !== null && ACTIVE.includes(r.status) ? `Last known: ${statusWord(r)}` : undefined;
-  const phoneStatus = (r: Run) => {
-    const place = placeOf(r);
-    if (place === null) return heldLabel(r) ?? statusWord(r);
-    return heldSince.get() !== null ? `Last known: ${queuePlace(place)}` : queuePlace(place);
-  };
+  const heldLabel = (r: Run) => (heldSince.get() !== null && ACTIVE.includes(r.status) ? `Last known: ${statusWord(r)}` : undefined);
+  const phoneStatus = (r: Run) => { const p = placeOf(r); return p === null ? (heldLabel(r) ?? statusWord(r)) : heldSince.get() !== null ? `Last known: ${queuePlace(p)}` : queuePlace(p); };
   const progressHeld = (r: Run) => heldSince.get() !== null || workerSilent(r);
   const picking = signal(false), choosing = computed(() => picking.get() || selected.get().length > 0);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
-  const { liveNote, announce } = useAnnounce();
-  function clearFilters() { filter.set('all'); query.set(''); announce('Cleared run filters.'); focusInput(searchEl, () => mounted); }
-  function clearSelection() {
-    picking.set(false); selected.set([]);
-    const input = searchEl.peek();
-    if (input && !input.disabled) input.focus();
-  }
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), { liveNote, announce } = useAnnounce();
+  const clearFilters = () => { filter.set('all'); query.set(''); announce('Cleared run filters.'); focusInput(searchEl, () => mounted); };
+  const clearSelection = () => { picking.set(false); selected.set([]); const input = searchEl.peek(); if (input && !input.disabled) input.focus(); };
 
   const counts = computed(() => {
     const c = { all: 0, active: 0, completed: 0, failed: 0 };
-    for (const r of runs.data ?? []) {
-      c.all++;
-      if (ACTIVE.includes(r.status)) c.active++;
-      else if (r.status === 'completed' || r.status === 'stopped') c.completed++;
-      else if (r.status === 'failed') c.failed++;
-    }
+    for (const r of runs.data ?? []) { c.all++; if (ACTIVE.includes(r.status)) c.active++; else if (r.status === 'completed' || r.status === 'stopped') c.completed++; else if (r.status === 'failed') c.failed++; }
     return c;
   }, { equals: shallowEqual });
-  const count = (f: Filter) => counts.get()[f];
-  const liveDurationRuns = computed(() => (runs.data ?? []).filter((r) => !!r.started && !r.finished));
-  const filtered = computed(() => {
-    const allowed = groups[filter.get()], q = query.get().trim().toLowerCase();
-    return (runs.data ?? []).filter((r) => allowed.includes(r.status) && (!q || `${r.name} ${r.config.arch} ${datasetName(r)} ${r.id}`.toLowerCase().includes(q)));
-  });
-  const shown = computed(() => {
-    const list = filtered.get(), key = sortKey.get();
-    return sortRuns(list, key, sortDir.get(), key === 'duration' && list.some((r) => !!r.started && !r.finished) ? trainingNow.get() : 0);
-  });
+  const count = (f: Filter) => counts.get()[f], liveDurationRuns = computed(() => (runs.data ?? []).filter((r) => !!r.started && !r.finished));
+  const filtered = computed(() => { const allowed = groups[filter.get()], q = query.get().trim().toLowerCase(); return (runs.data ?? []).filter((r) => allowed.includes(r.status) && (!q || `${r.name} ${r.config.arch} ${datasetName(r)} ${r.id}`.toLowerCase().includes(q))); });
+  const shown = computed(() => { const list = filtered.get(), key = sortKey.get(); return sortRuns(list, key, sortDir.get(), key === 'duration' && list.some((r) => !!r.started && !r.finished) ? trainingNow.get() : 0); });
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
-  const filterStatus = useFilterStatus({
-    isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0,
-    total: () => runs.data?.length, shown: () => shown.get().length, one: 'run', many: 'runs', requireNonEmpty: true,
-  });
-  const comparing = computed(() => selected.get().length >= 2);
-  const menuSlot = computed(() => shown.get().some((r) => rowItems(r).length > 0));
+  const filterStatus = useFilterStatus({ isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0, total: () => runs.data?.length, shown: () => shown.get().length, one: 'run', many: 'runs', requireNonEmpty: true });
+  const comparing = computed(() => selected.get().length >= 2), menuSlot = computed(() => shown.get().some((r) => rowItems(r).length > 0));
   const staticTrained = computed(() => (runs.data ?? []).reduce((s, r) => s + (r.started && r.finished ? (trainingSeconds(r, 0) ?? 0) : 0), 0));
-  const trained = computed(() => {
-    const live = liveDurationRuns.get();
-    return live.length ? live.reduce((s, r) => s + (trainingSeconds(r, trainingNow.get()) ?? 0), staticTrained.get()) : staticTrained.get();
-  });
+  const trained = computed(() => { const live = liveDurationRuns.get(); return live.length ? live.reduce((s, r) => s + (trainingSeconds(r, trainingNow.get()) ?? 0), staticTrained.get()) : staticTrained.get(); });
   const facts = computed<string[] | null>(() => {
     const all = runs.data;
     if (!all?.length) return null;
@@ -208,24 +151,14 @@ export default function Runs() {
     return [n(all.length, 'run'), count('active') ? `${count('active')} active` : '', count('failed') ? `${count('failed')} failed` : '', trained.get() > 0 ? `${duration(trained.get())} of training` : ''].filter(Boolean);
   });
 
-  const toggle = (id: string) => {
-    if (!id) return;
-    const cur = selected.get();
-    selected.set(cur.includes(id) ? cur.filter((x) => x !== id) : cur.length >= COMPARE_MAX ? cur : [...cur, id]);
-  };
+  const toggle = (id: string) => { if (!id) return; const cur = selected.get(); selected.set(cur.includes(id) ? cur.filter((x) => x !== id) : cur.length >= COMPARE_MAX ? cur : [...cur, id]); };
   const startedFrom = (f: Origin) => (f.kind === 'scratch' ? FROM_SCRATCH : `From ${f.kind === 'file' ? f.path : f.label}`);
-  const offline = computed(() => !runs.data && isDisconnected(runs.error));
-  const filterable = computed(() => (runs.data ? runs.data.length > 0 : !runs.error));
-  const rowsOrLoading = computed(() => (runs.data ? shown.get().length > 0 : !runs.error));
-  const phone = usePhone();
+  const offline = computed(() => !runs.data && isDisconnected(runs.error)), filterable = computed(() => (runs.data ? runs.data.length > 0 : !runs.error));
+  const rowsOrLoading = computed(() => (runs.data ? shown.get().length > 0 : !runs.error)), phone = usePhone();
   const menuLabel = (r: Run) => `${placeOf(r) !== null ? 'Queue actions' : 'Actions'} for ${r.name}`;
   const rowCheck = (r: () => Run, cls: string) => {
     const on = () => selected.get().includes(r().id), capped = () => !on() && selected.get().length >= COMPARE_MAX;
-    return (
-      <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}>
-        <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${r().name} for comparison`} onchange={() => toggle(r().id)} />
-      </label>
-    );
+    return <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}><input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${r().name} for comparison`} onchange={() => toggle(r().id)} /></label>;
   };
   const compareGate = () => (
     <Gate reason={offline.get() ? OFFLINE_REASON : compareReason(selected.get().length)}>

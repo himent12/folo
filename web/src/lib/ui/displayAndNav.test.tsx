@@ -159,82 +159,56 @@ describe('TileGrid', () => {
     };
   };
 
-  it('keeps keyboard focus on the same image when a resize reuses or removes its cell', async () => {
-    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ onopen });
-    const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
-    cell(4).focus();
-    await g.resizeWidth(360); // Four columns to two. The old cell now shows image 2.
+  it('keeps keyboard focus on the same image across resize reuse, column removal, height resize, and overscan changes', async () => {
+    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ onopen }), cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
+    cell(4).focus(); await g.resizeWidth(360); // Four columns to two. The old cell now shows image 2.
     expect([document.activeElement === cell(4), cell(4).tabIndex]).toEqual([true, 0]);
     fireKey(cell(4), 'Enter'); expect(onopen).toHaveBeenCalledWith(4);
 
-    await g.resizeWidth(800);
-    cell(3).focus();
-    await g.resizeWidth(360); // The fourth column disappears.
+    await g.resizeWidth(800); cell(3).focus(); await g.resizeWidth(360); // The fourth column disappears.
     expect(document.activeElement).toBe(cell(3));
-    fireKey(cell(3), 'ArrowDown'); await tick();
-    expect(document.activeElement).toBe(cell(5));
+    fireKey(cell(3), 'ArrowDown'); await tick(); expect(document.activeElement).toBe(cell(5));
+    const outside = hostEl('button'); outside.focus(); await g.resizeWidth(800); expect(document.activeElement).toBe(outside);
+    teardownUi();
 
-    const outside = hostEl('button'); outside.focus();
-    await g.resizeWidth(800);
-    expect(document.activeElement).toBe(outside);
-  });
-
-  it('reveals a focused row on height-only resize but lets the user scroll away or change focus', async () => {
-    const g = setupGridEnv(), onopen = vi.fn(); g.setHeight(1200);
-    const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!;
-    const { position, scroll } = trackScroll(grid, false), cell = () => grid.querySelector<HTMLElement>('[data-i="20"]');
-    cell()!.focus(); g.setHeight(375); await g.fire(['resize']);
-    expect([grid.getAttribute('aria-colcount'), position.y > 0, document.activeElement === cell()]).toEqual(['4', true, true]);
-    fireKey(cell()!, 'Enter'); expect(onopen).toHaveBeenCalledWith(20);
-
-    scroll.mockClear(); position.y = 3000; await g.fire(['scroll']);
-    expect([cell(), scroll.mock.calls.length]).toEqual([null, 0]);
-
-    grid.querySelector<HTMLElement>('[tabindex="0"]')!.focus(); g.setHeight(600);
-    window.dispatchEvent(new Event('resize'));
-    const outside = hostEl('button'); outside.focus();
-    await vi.advanceTimersByTimeAsync(20);
-    expect([document.activeElement === outside, scroll.mock.calls.length]).toEqual([true, 0]);
+    const gh = setupGridEnv(), onopenH = vi.fn(); gh.setHeight(1200);
+    const { target: th } = gh.mountGrid({ onopen: onopenH }), gridH = th.querySelector<HTMLElement>('.grid')!;
+    const { position: posH, scroll: scrollH } = trackScroll(gridH, false), cell20 = () => gridH.querySelector<HTMLElement>('[data-i="20"]');
+    cell20()!.focus(); gh.setHeight(375); await gh.fire(['resize']);
+    expect([gridH.getAttribute('aria-colcount'), posH.y > 0, document.activeElement === cell20()]).toEqual(['4', true, true]);
+    fireKey(cell20()!, 'Enter'); expect(onopenH).toHaveBeenCalledWith(20);
+    scrollH.mockClear(); posH.y = 3000; await gh.fire(['scroll']); expect([cell20(), scrollH.mock.calls.length]).toEqual([null, 0]);
+    gridH.querySelector<HTMLElement>('[tabindex="0"]')!.focus(); gh.setHeight(600); window.dispatchEvent(new Event('resize'));
+    const outH = hostEl('button'); outH.focus(); await vi.advanceTimersByTimeAsync(20);
+    expect([document.activeElement === outH, scrollH.mock.calls.length]).toEqual([true, 0]);
   });
 
   it.each([['above', 4, 0, -340], ['in the gap above', 4, 0, -304], ['below', 24, -600, -280]] as const)(
-    'does not scroll back to a focused tile in overscan %s the viewport on resize',
-    async (_side, i, from, to) => {
-      const g = setupGridEnv(), { target } = g.mountGrid({ directional: true });
-      const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-      await g.scrollToTop(from);
-      const cell = target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
-      cell.focus(); await g.scrollToTop(to);
-      expect(document.activeElement).toBe(cell);
-      await g.resizeWidth(780);
-      expect(scroll).not.toHaveBeenCalled();
-    },
-  );
+    'does not scroll back to a focused tile in overscan %s the viewport on resize', async (_side, i, from, to) => {
+      const g = setupGridEnv(), { target } = g.mountGrid({ directional: true }), scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+      await g.scrollToTop(from); const cell = target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
+      cell.focus(); await g.scrollToTop(to); expect(document.activeElement).toBe(cell);
+      await g.resizeWidth(780); expect(scroll).not.toHaveBeenCalled();
+    });
 
   it('keeps focus on reused overscan cells, drops focus when unmounted, and respects same-frame scroll past row', async () => {
-    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ directional: true, onopen });
-    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-    const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
-    const original = cell(4); original.focus();
-    await g.scrollToTop(-304); expect(document.activeElement).toBe(original);
+    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ directional: true, onopen }), scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!, original = cell(4);
+    original.focus(); await g.scrollToTop(-304); expect(document.activeElement).toBe(original);
     await g.resizeWidth(500);
     expect([original === cell(2), document.activeElement === cell(4), cell(4).tabIndex, scroll.mock.calls.length]).toEqual([true, true, 0, 0]);
     fireKey(document.activeElement!, 'Enter'); expect(onopen).toHaveBeenCalledWith(4);
     teardownUi();
 
-    const g2 = setupGridEnv(), onopen2 = vi.fn(), { target: t2 } = g2.mountGrid({ directional: true, onopen: onopen2 });
-    const scroll2 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-    await g2.scrollToTop(-300);
-    const orig2 = t2.querySelector<HTMLElement>('[data-i="16"]')!; orig2.focus();
+    const g2 = setupGridEnv(), onopen2 = vi.fn(), { target: t2 } = g2.mountGrid({ directional: true, onopen: onopen2 }), scroll2 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    await g2.scrollToTop(-300); const orig2 = t2.querySelector<HTMLElement>('[data-i="16"]')!; orig2.focus();
     await g2.scrollToTop(0); expect(document.activeElement).toBe(orig2);
     await g2.resizeWidth(500);
     expect([orig2.dataset.i, t2.querySelector('[data-i="16"]'), document.activeElement === document.body]).toEqual(['8', null, true]);
-    fireKey(document.activeElement!, 'Enter');
-    expect([onopen2.mock.calls.length, scroll2.mock.calls.length]).toEqual([0, 0]);
+    fireKey(document.activeElement!, 'Enter'); expect([onopen2.mock.calls.length, scroll2.mock.calls.length]).toEqual([0, 0]);
     teardownUi();
 
-    const g3 = setupGridEnv(), { target: t3 } = g3.mountGrid({ directional: true });
-    const scroll3 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const g3 = setupGridEnv(), { target: t3 } = g3.mountGrid({ directional: true }), scroll3 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     const c3 = t3.querySelector<HTMLElement>('[data-i="4"]')!; c3.focus();
     g3.setHeight(560); window.dispatchEvent(new Event('resize')); await g3.scrollToTop(-304);
     expect([document.activeElement === c3, scroll3.mock.calls.length]).toEqual([true, 0]);
@@ -242,10 +216,8 @@ describe('TileGrid', () => {
 
   it('keeps focus across coalesced width-resize clamping scroll, moveTo async scroll, and clears scrolledDuringResize before aspect/density changes', async () => {
     const g = setupGridEnv(), onopen = vi.fn(); g.setWidth(360);
-    const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!;
-    const { position } = trackScroll(grid), cell = (i: number) => grid.querySelector<HTMLElement>(`[data-i="${i}"]`);
-    cell(0)!.focus(); fireKey(cell(0)!, 'End'); await tick();
-    expect(document.activeElement).toBe(cell(399));
+    const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!, { position } = trackScroll(grid), cell = (i: number) => grid.querySelector<HTMLElement>(`[data-i="${i}"]`);
+    cell(0)!.focus(); fireKey(cell(0)!, 'End'); await tick(); expect(document.activeElement).toBe(cell(399));
 
     // Dragging wider shrinks .grid height and emits a clamping scroll in the same frame as resize.
     g.setWidth(800); position.y = 12000; await g.fire(['resize', 'scroll']);
@@ -254,28 +226,22 @@ describe('TileGrid', () => {
 
     // An async scroll event from moveTo coalesced with a height-only resize still reveals the tile.
     g.setHeight(1200); position.y = 0; await g.fire(['resize', 'scroll']);
-    cell(8)!.focus(); position.defer = true; g.setHeight(375); await g.fire(['resize']);
-    expect(position.pending).toBeGreaterThan(0);
-
+    cell(8)!.focus(); position.defer = true; g.setHeight(375); await g.fire(['resize']); expect(position.pending).toBeGreaterThan(0);
     const movedY = position.pending!; position.defer = false; position.y = movedY;
-    g.setHeight(220); await g.fire(['resize', 'scroll']);
-    expect([position.y > movedY, document.activeElement === cell(8)]).toEqual([true, true]);
+    g.setHeight(220); await g.fire(['resize', 'scroll']); expect([position.y > movedY, document.activeElement === cell(8)]).toEqual([true, true]);
     teardownUi();
 
     const g2 = setupGridEnv(), aspect = signal(4 / 3), density = signal<Density>('m');
     const { target: t2 } = mountUi(() => <TileGrid total={400} density={density.get()} aspect={aspect.get()} label={(i) => `tile ${i}`} onopen={() => {}} toolbar=".toolbar" directional tile={(i) => <span>{i()}</span>} />);
-    const grid2 = t2.querySelector<HTMLElement>('.grid')!, { position: pos2, scroll: scroll2 } = trackScroll(grid2);
-    const cell2 = (i: number) => grid2.querySelector<HTMLElement>(`[data-i="${i}"]`);
-    cell2(4)!.focus(); g2.setHeight(560); pos2.y = 304; await g2.fire(['resize', 'scroll']);
-    expect(scroll2).not.toHaveBeenCalled();
+    const grid2 = t2.querySelector<HTMLElement>('.grid')!, { position: pos2, scroll: scroll2 } = trackScroll(grid2), cell2 = (i: number) => grid2.querySelector<HTMLElement>(`[data-i="${i}"]`);
+    cell2(4)!.focus(); g2.setHeight(560); pos2.y = 304; await g2.fire(['resize', 'scroll']); expect(scroll2).not.toHaveBeenCalled();
 
     // Aspect changes without an intervening measure() must still reveal the focused tile.
     cell2(20)!.focus(); aspect.set(0.5); flush(); await tick();
     expect([scroll2.mock.calls.length > 0, pos2.y > 304, document.activeElement === cell2(20)]).toEqual([true, true, true]);
 
     // Even when focus is outside the grid during height-resize+scroll, the flag must clear before a density change.
-    hostEl('button').focus(); aspect.set(4 / 3); flush();
-    g2.setHeight(520); pos2.y = 0; await g2.fire(['resize', 'scroll']);
+    hostEl('button').focus(); aspect.set(4 / 3); flush(); g2.setHeight(520); pos2.y = 0; await g2.fire(['resize', 'scroll']);
     scroll2.mockClear(); cell2(11)!.focus(); density.set('l'); flush(); await tick();
     expect([scroll2.mock.calls.length > 0, pos2.y > 0, document.activeElement === cell2(11)]).toEqual([true, true, true]);
   });

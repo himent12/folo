@@ -1,9 +1,9 @@
 // Loss chart options control: EMA smoothing and linear/log y-scale in a desktop popover or phone modal sheet.
 import ChevronDown from '$icons/chevron-down';
 import Check from '$icons/check';
-import { bindable, createUniqueId, css, effect, For, MediaQuery, signal, tick } from 'fw';
+import { bindable, createUniqueId, css, effect, For, signal, tick } from 'fw';
 import Dialog from '$lib/ui/Dialog';
-import { media } from '$lib/design/tokens';
+import { usePhone } from '$lib/ui/internal';
 
 export type Smoothing = '0' | '0.6' | '0.9' | '0.98';
 export type Scale = 'lin' | 'log';
@@ -20,18 +20,13 @@ const SCALE: { value: Scale; label: string }[] = [{ value: 'log', label: 'Log' }
 /** Compact trigger button opening smoothing and y-scale radio groups (popover on desktop, modal Dialog on phones). */
 export default function LossOptions(props: LossOptionsProps) {
   const smoothing = bindable(props, 'smoothing'), scale = bindable(props, 'scale');
-  const uid = createUniqueId(), open = signal(false), sheetBody = signal<HTMLElement>();
-  const phone = new MediaQuery(media.phone, false);
+  const uid = createUniqueId(), open = signal(false), sheetBody = signal<HTMLElement>(), phone = usePhone();
   let root!: HTMLElement, trigger!: HTMLButtonElement;
 
-  async function show() {
-    open.set(true);
-    await tick();
-    (phone.current ? sheetBody.peek() : root)?.querySelector<HTMLInputElement>('input:checked')?.focus();
-  }
-  function hide(refocus = true) { open.set(false); if (refocus) trigger?.focus(); }
-  function onkeydown(e: KeyboardEvent) { if (open.peek() && e.key === 'Escape') (e.preventDefault(), e.stopPropagation(), hide()); }
-  function onfocusout(e: FocusEvent) { if (open.peek() && !phone.current && root && !root.contains(e.relatedTarget as Node | null)) hide(false); }
+  async function show() { open.set(true); await tick(); (phone.current ? sheetBody.peek() : root)?.querySelector<HTMLInputElement>('input:checked')?.focus(); }
+  const hide = (refocus = true) => { open.set(false); if (refocus) trigger?.focus(); };
+  const onkeydown = (e: KeyboardEvent) => { if (open.peek() && e.key === 'Escape') (e.preventDefault(), e.stopPropagation(), hide()); };
+  const onfocusout = (e: FocusEvent) => { if (open.peek() && !phone.current && root && !root.contains(e.relatedTarget as Node | null)) hide(false); };
   effect(() => {
     if (!open.get() || phone.current) return;
     const away = (e: PointerEvent) => { if (root && !root.contains(e.target as Node)) hide(false); };
@@ -70,26 +65,12 @@ export default function LossOptions(props: LossOptionsProps) {
   return (
     <>
       <div class="lo" ref={(e) => (root = e)} onfocusout={onfocusout} onkeydown={onkeydown}>
-        <button
-          ref={(e) => (trigger = e)}
-          type="button"
-          class="trigger num"
-          aria-haspopup="dialog"
-          aria-expanded={open.get()}
-          aria-controls={`${uid}-panel`}
-          aria-label={`Loss view: ${lossSummary(smoothing.get(), effectiveScale())}`}
-          onclick={() => (open.peek() ? hide() : show())}
-        >
-          <span>{lossSummary(smoothing.get(), effectiveScale())}</span>
-          <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+        <button ref={(e) => (trigger = e)} type="button" class="trigger num" aria-haspopup="dialog" aria-expanded={open.get()} aria-controls={`${uid}-panel`} aria-label={`Loss view: ${lossSummary(smoothing.get(), effectiveScale())}`} onclick={() => (open.peek() ? hide() : show())}>
+          <span>{lossSummary(smoothing.get(), effectiveScale())}</span><ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
         {open.get() && !phone.current ? <div class="panel" id={`${uid}-panel`} role="dialog" aria-label="Loss view" tabindex={-1}>{groups()}</div> : null}
       </div>
-      {phone.current ? (
-        <Dialog bind:open={open} title="Loss view" size="sm">
-          <div class="sheet" id={`${uid}-panel`} ref={sheetBody}>{groups()}</div>
-        </Dialog>
-      ) : null}
+      {phone.current ? <Dialog bind:open={open} title="Loss view" size="sm"><div class="sheet" id={`${uid}-panel`} ref={sheetBody}>{groups()}</div></Dialog> : null}
     </>
   );
 }

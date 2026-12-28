@@ -18,6 +18,7 @@ import Stat from '$lib/ui/Stat';
 import { tooltip } from '$lib/ui/tooltip';
 import { failedEpoch, LOSS_TERMS, scoreDelta } from './runModel';
 import type { RunModel } from './runModel';
+import { usePhone } from '../routeUi';
 
 /** Toggle the live epoch axis between the measured range and the full training schedule. */
 export function ChartRange(props: { model: RunModel }) {
@@ -77,11 +78,7 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
       <div class="tile">
         <Stat label="Epoch" value={num(status() === 'failed' ? (failedEpoch(run()) ?? 0) : run().epoch)} unit={`/ ${run().epochs}`} sub={epochCap.get()} />
         <div class="bar">
-          <div
-            class="track" role="progressbar" aria-label="Training progress" aria-valuemin={0} aria-valuemax={100}
-            aria-valuenow={completed() ? 100 : Math.floor(m.progress.get() * 100 + 1e-9)}
-            aria-describedby={m.mosaicOff.get() ? closeId : undefined}
-          >
+          <div class="track" role="progressbar" aria-label="Training progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed() ? 100 : Math.floor(m.progress.get() * 100 + 1e-9)} aria-describedby={m.mosaicOff.get() ? closeId : undefined}>
             <div class="fill" class:live={running() && !m.held()} style:transform={`scaleX(${completed() ? 1 : m.progress.get()})`} />
             {m.mosaicOff.get() ? <div class="close" class:over={completed() || m.progress.get() >= m.closeFrom.get()} style:left={`${m.closeFrom.get() * 100}%`} use:tooltip={m.closeText.get().full} /> : null}
           </div>
@@ -106,7 +103,7 @@ export function RunChart(props: RunChartProps) {
   const lrFits = kind === 'lr' ? { lr: m.lrFit(height), ips: m.ipsFit(height) } : null;
   const fit = kind === 'loss' ? m.lossFit(height) : lrFits ? computed(() => (ips() ? lrFits.ips : lrFits.lr).get()) : m.unitFit(() => series.get(), height);
   const zoomed = computed(() => unit && unitZoomed(fit.get())), live = computed(() => m.live.get() && m.run().status !== 'queued');
-  const phone = new MediaQuery(media.phone, false), laptopUp = new MediaQuery(media.laptopUp, false), desktop = new MediaQuery(media.desktop, false);
+  const phone = usePhone(), laptopUp = new MediaQuery(media.laptopUp, false), desktop = new MediaQuery(media.desktop, false);
   const tight = () => laptopUp.current && !desktop.current;
 
   const title = computed(() => (kind === 'map' ? `${scoresTitle(props.evalOn ?? null)} mAP` : kind === 'loss' ? 'Training loss' : kind === 'pr' ? 'Precision / Recall' : ips() ? 'Throughput' : 'Learning rate'));
@@ -172,25 +169,15 @@ export default function RunCharts(props: RunChartsProps) {
   const m = props.model;
   return (
     <section class="metrics" aria-label="Run metrics" data-tip-bounds>
-      {props.error !== undefined ? (
-        <div class="failed"><ErrorState error={props.error} title="Could not load this run's metrics" retry={props.retry} compact /></div>
-      ) : props.never ? (
-        <p class="never">No metrics: it ended before its first training step.</p>
-      ) : (
-        <>
-          <RunKpis model={m} loading={props.loading} />
-          <div class="row wide">
-            <RunChart kind="map" model={m} height={props.phone ? PHONE : TALL} loading={props.loading} evalOn={props.evalOn} />
-            <RunChart kind="loss" model={m} height={props.phone ? PHONE : TALL} loading={props.loading} />
-          </div>
-          {!props.phone ? (
-            <div class="row wide">
-              <RunChart kind="pr" model={m} height={SHORT} loading={props.loading} />
-              <RunChart kind="lr" model={m} height={SHORT} loading={props.loading} />
-            </div>
-          ) : null}
-        </>
-      )}
+      {props.error !== undefined ? <div class="failed"><ErrorState error={props.error} title="Could not load this run's metrics" retry={props.retry} compact /></div>
+        : props.never ? <p class="never">No metrics: it ended before its first training step.</p>
+        : (
+          <>
+            <RunKpis model={m} loading={props.loading} />
+            <div class="row wide"><RunChart kind="map" model={m} height={props.phone ? PHONE : TALL} loading={props.loading} evalOn={props.evalOn} /><RunChart kind="loss" model={m} height={props.phone ? PHONE : TALL} loading={props.loading} /></div>
+            {!props.phone ? <div class="row wide"><RunChart kind="pr" model={m} height={SHORT} loading={props.loading} /><RunChart kind="lr" model={m} height={SHORT} loading={props.loading} /></div> : null}
+          </>
+        )}
     </section>
   );
 }

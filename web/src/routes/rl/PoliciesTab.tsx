@@ -17,18 +17,13 @@ import Panel from '$lib/ui/Panel';
 import StatusBadge from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
+import { onRowSelectKey } from '../routeUi';
 import { ContinuePolicy, DownloadPolicy } from './Controls';
 import LiveRunMonitor from './LiveRunMonitor';
 import { BASE_KIND_LABEL, BASE_KIND_TONE, formatActionSpace, isRlTerminal, rlRunBadgeState } from './state';
 
 interface HistoryProps<T> {
   source: Resource<T[]>; onRefresh: () => void; onGoStudio: () => void; onContinuePolicy: (policyId: string) => void;
-}
-
-function onRowKey(e: KeyboardEvent, select: () => void) {
-  if (!e.defaultPrevented && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-    e.preventDefault(); select();
-  }
 }
 
 function historyTable<T extends RlRun | RlPolicy>(props: HistoryProps<T>, tab: 'runs' | 'policies', renderRow: (item: () => T) => JSX.Element) {
@@ -93,14 +88,7 @@ export function RlRunsTab(props: HistoryProps<RlRun> & { selectedRunId: string |
       {historyTable(props, 'runs', (r) => {
         const isSel = () => selected.get()?.id === r().id;
         return (
-          <tr
-            class="link"
-            class:on={isSel()}
-            tabindex={0}
-            aria-selected={isSel()}
-            onclick={() => props.onSelectRun(r().id)}
-            onkeydown={(e) => onRowKey(e, () => props.onSelectRun(r().id))}
-          >
+          <tr class="link" class:on={isSel()} tabindex={0} aria-selected={isSel()} onclick={() => props.onSelectRun(r().id)} onkeydown={(e) => onRowSelectKey(e, () => props.onSelectRun(r().id))}>
             {nameCell(r, <span class="phone-status"><StatusBadge plain state={rlRunBadgeState(r())} /></span>)}
             <td class="hide-sm"><StatusBadge state={rlRunBadgeState(r())} /></td>
             {baseCell(r)}

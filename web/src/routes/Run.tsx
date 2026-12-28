@@ -353,8 +353,6 @@ css`
   .status-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
   .when-phone { display: none; font-size: var(--type-sm-size); white-space: nowrap; }
   .phone-only, .phone-pick { display: none; }
-  .link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
-  .link:hover { text-decoration-color: var(--text-secondary); }
   .dev { max-width: 320px; }
   .start { display: inline-flex; }
   .waiting { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--space-4); align-items: start; }

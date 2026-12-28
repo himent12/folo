@@ -114,47 +114,32 @@ export default function LiveRunMonitor(props: { run: RlRun; onRefresh: () => voi
       else if (r.error === null && r.status !== 'failed' && !staleProgress) errorMsg.set(null);
     };
 
-    const fetchMetrics = (allowReturnFill: boolean) =>
-      void hub.api.rlRunMetrics(id, ac.signal).then((m) => isCurrent() && applyMetricsSnapshot(m, allowReturnFill)).catch(() => {});
-
+    const fetchMetrics = (allowReturnFill: boolean) => void hub.api.rlRunMetrics(id, ac.signal).then((m) => isCurrent() && applyMetricsSnapshot(m, allowReturnFill)).catch(() => {});
     const reconcile = (notifyOnTerminal: boolean) => {
       if (hub.mode === 'connecting') return;
       void Promise.all([hub.api.rlRun(id, ac.signal).catch(() => null), hub.api.rlRunMetrics(id, ac.signal).catch(() => null)]).then(([runSnap, metricsSnap]) => {
         if (!isCurrent()) return;
         if (metricsSnap) applyMetricsSnapshot(metricsSnap, true);
-        if (runSnap) {
-          applyRunSnapshot(runSnap);
-          if (isRlTerminal(runSnap.status)) { stopStream(); if (notifyOnTerminal) notifyTerminalRefresh(); }
-        }
+        if (runSnap) { applyRunSnapshot(runSnap); if (isRlTerminal(runSnap.status)) { stopStream(); if (notifyOnTerminal) notifyTerminalRefresh(); } }
       });
     };
-
     const applyExternal = (incoming: RlRun, notifyOnTerminal = true) => {
       if (!isCurrent()) return;
       const wasTerminal = isRlTerminal(status.peek());
       applyRunSnapshot(incoming);
       if (!isRlTerminal(incoming.status)) return;
       stopStream();
-      if (notifyOnTerminal && !wasTerminal && isRlTerminal(status.peek())) notifyTerminalRefresh();
-      else terminalNotified = true;
+      if (notifyOnTerminal && !wasTerminal && isRlTerminal(status.peek())) notifyTerminalRefresh(); else terminalNotified = true;
       stopping.set(false);
-      const latestIter = iterations.peek().at(-1)?.iteration ?? 0;
-      const missingMetrics = incoming.iteration > latestIter || iterations.peek().length < incoming.iteration;
-      if (!connecting && hub.mode !== 'connecting' && incoming.iteration > backfilledIter && missingMetrics) {
-        backfilledIter = incoming.iteration;
-        fetchMetrics(true);
-      }
+      const missingMetrics = incoming.iteration > (iterations.peek().at(-1)?.iteration ?? 0) || iterations.peek().length < incoming.iteration;
+      if (!connecting && hub.mode !== 'connecting' && incoming.iteration > backfilledIter && missingMetrics) { backfilledIter = incoming.iteration; fetchMetrics(true); }
     };
-
     const session = (activeSession = { id, lastInitial: initial as RlRun | null, applyExternal });
     if (!connecting) fetchMetrics(false);
-
     if (!connecting && !isRlTerminal(initial.status)) {
-      // Dedicated terminal events carry their result. A status-only event still needs reconciliation.
       const finish = (next: 'done' | 'failed' | 'stopped', apply?: () => void) => {
         if (!isLive()) return;
-        status.set(next); phase.set(next); recordPhase(next); phaseDetail.set(null);
-        apply?.(); stopStream(); notifyTerminalRefresh();
+        status.set(next); phase.set(next); recordPhase(next); phaseDetail.set(null); apply?.(); stopStream(); notifyTerminalRefresh();
       };
       const unsub = hub.api.rlRunEvents(id, {
         status: (ev) => {
@@ -178,17 +163,12 @@ export default function LiveRunMonitor(props: { run: RlRun; onRefresh: () => voi
         iteration: (it) => {
           if (!isLive()) return;
           const prevIter = currentIteration();
-          iterations.set((prev) => mergeRlIterations(prev, [it]));
-          runIteration.set((prev) => Math.max(prev, it.iteration));
+          iterations.set((prev) => mergeRlIterations(prev, [it])); runIteration.set((prev) => Math.max(prev, it.iteration));
           if (it.iteration >= prevIter) meanReturn.set(it.mean_return);
           raiseBest(it.mean_return);
         },
         env_eval: (ev) => { if (isLive()) scores.set(ev.scores); },
-        done: (ev: RlRunDone) => finish('done', () => {
-          if (ev.mean_return !== null) meanReturn.set(ev.mean_return);
-          if (ev.best_return !== null) raiseBest(ev.best_return);
-          if (ev.policy_id) policyId.set(ev.policy_id);
-        }),
+        done: (ev: RlRunDone) => finish('done', () => { if (ev.mean_return !== null) meanReturn.set(ev.mean_return); if (ev.best_return !== null) raiseBest(ev.best_return); if (ev.policy_id) policyId.set(ev.policy_id); }),
         failed: (ev) => finish('failed', () => errorMsg.set(ev.error)),
         stopped: () => finish('stopped'),
         reconnect: () => { if (isLive()) reconcile(true); },

@@ -22,6 +22,7 @@ import Button from '$lib/ui/Button';
 import DriverReport from '$lib/ui/DriverReport';
 import ErrorState from '$lib/ui/ErrorState';
 import { fadeScroll } from '$lib/ui/fadeScroll';
+import { observeResize } from '$lib/ui/internal';
 import Kbd from '$lib/ui/Kbd';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import Meta from '$lib/ui/Meta';
@@ -91,10 +92,9 @@ export default function Settings() {
     unhold();
     const el = document.getElementById(id), col = el?.parentElement;
     if (!el || !col || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => (isChosen(id) ? el.scrollIntoView({ block: 'start' }) : unhold()));
-    ro.observe(col);
+    const off = observeResize(col, () => (isChosen(id) ? el.scrollIntoView({ block: 'start' }) : unhold()));
     const t = setTimeout(() => unhold(), HOLD_MS);
-    unhold = () => { ro.disconnect(); clearTimeout(t); unhold = () => {}; };
+    unhold = () => { off(); clearTimeout(t); unhold = () => {}; };
   }
   const scheduleJump = (id: string) => { cancelAnimationFrame(jumping); unhold(); opened = id; jumping = requestAnimationFrame(() => (goTo(id), hold(id))); };
   effect(() => {

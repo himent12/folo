@@ -49,23 +49,18 @@ export interface StreamWatch { reach?: Reachability; access?: AccessWatch; onRec
 
 /** Incremental SSE text parser: invokes `emit(eventName, data)` on each complete event, ignoring comments. */
 export function sseParser(emit: (name: string, data: string) => void): (chunk: string) => void {
-  let buf = '';
-  let name = '';
-  let data: string[] = [];
+  let buf = '', name = '', data: string[] = [];
   const line = (l: string) => {
     if (l === '') { if (data.length) emit(name || 'message', data.join('\n')); name = ''; data = []; return; }
     if (l.startsWith(':')) return;
-    const colon = l.indexOf(':');
-    const field = colon < 0 ? l : l.slice(0, colon);
+    const colon = l.indexOf(':'), field = colon < 0 ? l : l.slice(0, colon);
     let value = colon < 0 ? '' : l.slice(colon + 1);
     if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'event') name = value;
-    else if (field === 'data') data.push(value);
+    if (field === 'event') name = value; else if (field === 'data') data.push(value);
   };
   return (chunk) => {
     buf += chunk;
-    const end = buf.endsWith('\r') ? buf.length - 1 : buf.length;
-    const lines = buf.slice(0, end).split(/\r\n|\r|\n/);
+    const end = buf.endsWith('\r') ? buf.length - 1 : buf.length, lines = buf.slice(0, end).split(/\r\n|\r|\n/);
     buf = (lines.pop() ?? '') + buf.slice(end);
     for (const l of lines) line(l);
   };
@@ -73,17 +68,12 @@ export function sseParser(emit: (name: string, data: string) => void): (chunk: s
 
 /** Opens a fetch-backed SSE stream at `url` with silence watchdog, backoff reconnect, and wake hooks; returns close(). */
 export function openEventStream<M>(
-  url: string,
-  events: readonly (keyof M & string)[],
-  handlers: EventHandlers<M>,
-  backoff: Backoff = defaultBackoff,
-  silence: number = STREAM_SILENCE_MS,
-  watch?: StreamWatch,
+  url: string, events: readonly (keyof M & string)[], handlers: EventHandlers<M>,
+  backoff: Backoff = defaultBackoff, silence: number = STREAM_SILENCE_MS, watch?: StreamWatch,
 ): () => void {
   const wanted = new Set<string>(events);
   let [closed, attempt, hadError, heard] = [false, 0, false, 0];
-  let timer: ReturnType<typeof setTimeout> | undefined, watchdog: ReturnType<typeof setTimeout> | undefined;
-  let ctrl: AbortController | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined, watchdog: ReturnType<typeof setTimeout> | undefined, ctrl: AbortController | null = null;
   const clearTimers = () => { clearTimeout(timer); clearTimeout(watchdog); timer = watchdog = undefined; };
   const dropBody = (res: Response) => void res.body?.cancel().catch(() => {});
   const emit = (name: string, data: string) => {
@@ -91,63 +81,40 @@ export function openEventStream<M>(
     if (!handler) return;
     try { handler(JSON.parse(data)); } catch (e) { console.warn(`bad SSE '${name}' payload`, e); }
   };
-
   const drop = (notifyReachFailed = true, immediate = false) => {
     if (closed) return;
-    const old = ctrl; ctrl = null; old?.abort();
-    clearTimers();
-    hadError = true;
+    const old = ctrl; ctrl = null; old?.abort(); clearTimers(); hadError = true;
     if (notifyReachFailed) watch?.reach?.failed();
     handlers.connection?.('reconnecting');
     if (immediate) { attempt = 0; void connect(); return; }
     timer = setTimeout(() => { timer = undefined; void connect(); }, backoff.delay(attempt++));
   };
-
-  const checkSilence = () => {
-    if (closed || !ctrl) return;
-    const idle = Date.now() - heard;
-    if (idle >= silence) drop();
-    else watchdog = setTimeout(checkSilence, silence - idle);
-  };
+  const checkSilence = () => { if (!closed && ctrl) { const idle = Date.now() - heard; if (idle >= silence) drop(); else watchdog = setTimeout(checkSilence, silence - idle); } };
   const wake = () => {
     if (closed) return;
     if (!ctrl && timer !== undefined) { clearTimeout(timer); timer = undefined; attempt = 0; void connect(); }
     else if (ctrl && Date.now() - heard >= silence) drop(true, true);
   };
-  const onVisible = () => { if (typeof document !== 'undefined' && document.visibilityState === 'visible') wake(); };
   const bind = (t: EventTarget | undefined, ev: string, fn: () => void) => {
     if (typeof t?.addEventListener !== 'function') return () => {};
-    t.addEventListener(ev, fn);
-    return () => t.removeEventListener(ev, fn);
+    t.addEventListener(ev, fn); return () => t.removeEventListener(ev, fn);
   };
   const offs = [
     bind(typeof window !== 'undefined' ? window : undefined, 'online', wake),
-    bind(typeof document !== 'undefined' ? document : undefined, 'visibilitychange', onVisible),
+    bind(typeof document !== 'undefined' ? document : undefined, 'visibilitychange', () => { if (typeof document !== 'undefined' && document.visibilityState === 'visible') wake(); }),
     watch?.onRecover?.(wake),
   ];
-
   const connect = async () => {
     if (closed) return;
-    const my = (ctrl = new AbortController());
-    heard = Date.now();
-    clearTimeout(watchdog);
-    watchdog = setTimeout(checkSilence, silence);
+    const my = (ctrl = new AbortController()); heard = Date.now(); clearTimeout(watchdog); watchdog = setTimeout(checkSilence, silence);
     const seen = watch?.access?.checks ?? 0;
     let res: Response;
-    try { res = await fetch(url, { headers: { accept: 'text/event-stream' }, cache: 'no-store', signal: my.signal }); }
-    catch { if (ctrl === my) drop(); return; }
+    try { res = await fetch(url, { headers: { accept: 'text/event-stream' }, cache: 'no-store', signal: my.signal }); } catch { if (ctrl === my) drop(); return; }
     if (ctrl !== my) return dropBody(res);
     if (res.status === 401 || res.status === 403) { dropBody(res); watch?.reach?.ok(); watch?.access?.refused(seen); return drop(false); }
-    if (!res.ok) {
-      dropBody(res);
-      const outage = res.status === 500 || (res.status >= 502 && res.status <= 504);
-      if (!outage) watch?.reach?.ok();
-      return drop(outage);
-    }
+    if (!res.ok) { dropBody(res); const outage = res.status === 500 || (res.status >= 502 && res.status <= 504); if (!outage) watch?.reach?.ok(); return drop(outage); }
     if (!res.body || !(res.headers.get('content-type') ?? '').includes('text/event-stream')) { dropBody(res); return drop(); }
-    heard = Date.now(); attempt = 0;
-    watch?.reach?.ok();
-    handlers.connection?.('open');
+    heard = Date.now(); attempt = 0; watch?.reach?.ok(); handlers.connection?.('open');
     if (hadError) { hadError = false; handlers.reconnect?.(); }
     const [feed, decoder, reader] = [sseParser(emit), new TextDecoder(), res.body.getReader()];
     try {
@@ -155,52 +122,30 @@ export function openEventStream<M>(
         const { done, value } = await reader.read();
         if (ctrl !== my) return;
         if (done) { const tail = decoder.decode(); if (tail) feed(tail); break; }
-        heard = Date.now();
-        feed(decoder.decode(value, { stream: true }));
+        heard = Date.now(); feed(decoder.decode(value, { stream: true }));
       }
     } catch { /* Aborted or broken stream: `ctrl === my` below decides whether to reconnect. */ }
     if (ctrl === my) drop();
   };
-
   void connect();
-  return () => {
-    closed = true;
-    clearTimers();
-    for (const off of offs) off?.();
-    const old = ctrl; ctrl = null; old?.abort();
-  };
+  return () => { closed = true; clearTimers(); for (const off of offs) off?.(); const old = ctrl; ctrl = null; old?.abort(); };
 }
 
 // ---------- API errors, interface & helpers ----------
 
 /** Typed HTTP/network error from the Studio API client (`request` is `METHOD /api/path` without query when known). */
 export class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-    readonly hint?: string | null,
-    readonly request?: string,
-  ) {
-    super(message);
-    this.name = 'ApiError';
-  }
+  constructor(readonly status: number, readonly code: string, message: string, readonly hint?: string | null, readonly request?: string) { super(message); this.name = 'ApiError'; }
 }
 
 export type WeightsFormat = 'f16' | 'stored';
-
 // Keep method parameter variance even for endpoints implemented as arrow fields.
 // The base URL and stream hooks belong only to the HTTP transport.
 type Endpoint = Exclude<keyof HttpApi, 'base' | keyof StreamWatch | 'mock'>;
-type ApiMethods = {
-  [K in Endpoint]: { method(...args: Parameters<HttpApi[K]>): ReturnType<HttpApi[K]> }['method'];
-};
+type ApiMethods = { [K in Endpoint]: { method(...args: Parameters<HttpApi[K]>): ReturnType<HttpApi[K]> }['method'] };
 type OptionalEndpoints = 'profileModel' | 'valModel';
-
 /** Shared API implemented by the HTTP client and Studio's in-browser mock. */
-export interface Api extends Omit<ApiMethods, OptionalEndpoints>, Partial<Pick<ApiMethods, OptionalEndpoints>> {
-  readonly mock: boolean;
-}
+export interface Api extends Omit<ApiMethods, OptionalEndpoints>, Partial<Pick<ApiMethods, OptionalEndpoints>> { readonly mock: boolean; }
 
 const enc = encodeURIComponent;
 const sanitizeFile = (name: string) => name.replace(/[^A-Za-z0-9._-]/g, '_');

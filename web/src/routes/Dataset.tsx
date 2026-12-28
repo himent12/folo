@@ -40,7 +40,7 @@ import StatsTab, { DatasetInsights } from './dataset/StatsTab';
 import { ClassFilterStrip, ClassPicker, DisplayMenu } from './dataset/ToolbarControls';
 import { datasetProblem, missingError, readDataset } from './datasets/problem';
 import { useQueryPatch } from './firstStep';
-import { useVisibilityRefresh, usePhone, useRouteParam } from './routeUi';
+import { copyWithToast, useVisibilityRefresh, usePhone, useRouteParam } from './routeUi';
 
 type Tab = 'images' | 'stats';
 type SplitFilter = 'all' | Split;
@@ -99,12 +99,7 @@ export default function Dataset() {
   const setBoxes = (on: boolean) => (gridView.boxes = on), setDensity = (v: Density) => (gridView.density = v);
   const phoneQuery = usePhone(), phone = () => phoneQuery.current;
 
-  async function copyPath() {
-    const dd = target();
-    if (!dd) return;
-    try { await navigator.clipboard.writeText(dd.path); toast.success('Path copied', dd.path); }
-    catch { toast.error(new Error('The browser blocked clipboard access.'), 'Could not copy the path'); }
-  }
+  const copyPath = () => { const dd = target(); if (dd) void copyWithToast(dd.path, 'Path copied', 'Could not copy the path', dd.path, { failDetail: 'The browser blocked clipboard access.' }); };
 
   const confirmDelete = signal(false);
   const total = computed(() => (d() ? imageCount(d()!) : 0));
@@ -157,13 +152,9 @@ export default function Dataset() {
   return (
     <>
       {failure.get() ? (
-        <Page
-          title={listed.data?.name ?? 'Dataset'}
-          actions={() => (<><Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>{listed.data ? <Menu label="More dataset actions" items={moreItems} /> : null}</>)}
-        >
+        <Page title={listed.data?.name ?? 'Dataset'} actions={() => (<><Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>{listed.data ? <Menu label="More dataset actions" items={moreItems} /> : null}</>)}>
           <ErrorState
-            error={failure.get()}
-            title={gone.get() ? 'Folder missing' : isNotFound.get() ? 'Dataset not found' : 'Could not load this dataset'}
+            error={failure.get()} title={gone.get() ? 'Folder missing' : isNotFound.get() ? 'Dataset not found' : 'Could not load this dataset'}
             hint={gone.get() ? 'It was moved, renamed or deleted. Put it back and press Retry, or remove the dataset from FOLO: its files are never deleted.' : undefined}
             retry={isNotFound.get() ? undefined : retry}
             actions={!isNotFound.get() && listed.data ? <Button size="sm" icon={Trash} onclick={() => confirmDelete.set(true)}>Remove from FOLO</Button> : undefined}
@@ -178,68 +169,39 @@ export default function Dataset() {
       ) : (
         <>
           <Page
-            title={dd().name}
-            badge={phone() ? undefined : () => <Badge>{dd()?.format}</Badge>}
-            sub={() => phone() ? (
-              <span class="meta-sm num"><Meta line><span class="faint">{dd().format}</span><span>{count(total.get(), 'image')}</span><span>{count(dd().classes.length, 'class')}</span></Meta></span>
-            ) : (
-              <Meta>
-                <PathText class="ds-path" path={dd().path} />
-                <span class="num">{num(dd().splits.train)} train</span>
-                <span class="num">{num(dd().splits.val)} val</span>
-                <span class="num">{num(dd().splits.test)} test</span>
-                <span class="num">{count(dd().classes.length, 'class')}</span>
-                <span class="faint">added {ago(dd().created)}</span>
-              </Meta>
+            title={dd().name} badge={phone() ? undefined : () => <Badge>{dd()?.format}</Badge>}
+            sub={() => (
+              <>{phone()
+                ? <span class="meta-sm num"><Meta line><span class="faint">{dd().format}</span><span>{count(total.get(), 'image')}</span><span>{count(dd().classes.length, 'class')}</span></Meta></span>
+                : <Meta><PathText class="ds-path" path={dd().path} /><span class="num">{num(dd().splits.train)} train</span><span class="num">{num(dd().splits.val)} val</span><span class="num">{num(dd().splits.test)} test</span><span class="num">{count(dd().classes.length, 'class')}</span><span class="faint">added {ago(dd().created)}</span></Meta>}</>
             )}
             actions={() => (
               <>
                 <Gate reason={untrainable.get()?.reason}>
-                  {(why) => (
-                    <Button variant="primary" icon={Play} aria-label={phone() ? 'Train on this dataset' : undefined} disabled={!!why()} aria-describedby={why()} href={href(`/runs/new?dataset=${encodeURIComponent(dd().id)}`)}>
-                      {phone() ? 'Train' : 'Train on this dataset'}
-                    </Button>
-                  )}
+                  {(why) => <Button variant="primary" icon={Play} aria-label={phone() ? 'Train on this dataset' : undefined} disabled={!!why()} aria-describedby={why()} href={href(`/runs/new?dataset=${encodeURIComponent(dd().id)}`)}>{phone() ? 'Train' : 'Train on this dataset'}</Button>}
                 </Gate>
                 <Menu label="More dataset actions" items={moreItems} />
               </>
             )}
           >
             <div class="tabs">
-              <Tabs
-                label="Dataset views" idPrefix="ds-tab" value={tab.get()}
-                tabs={[
-                  { value: 'images', label: 'Images', meta: phone() ? compact(total.get()) : num(total.get()) },
-                  { value: 'stats', label: 'Statistics', meta: findings.get() ? `· ${findingLabel(findings.get())}` : undefined },
-                ]}
-                onchange={(t) => setQuery({ tab: t === 'images' ? null : t, image: null })}
-              />
+              <Tabs label="Dataset views" idPrefix="ds-tab" value={tab.get()} onchange={(t) => setQuery({ tab: t === 'images' ? null : t, image: null })} tabs={[
+                { value: 'images', label: 'Images', meta: phone() ? compact(total.get()) : num(total.get()) },
+                { value: 'stats', label: 'Statistics', meta: findings.get() ? `· ${findingLabel(findings.get())}` : undefined },
+              ]} />
             </div>
-
             <div id="ds-tab-panel" role="tabpanel" aria-labelledby={`ds-tab-${tab.get()}`} class="panel">
-              {untrainable.get() ? (
-                <p class="no-train">
-                  <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-                  <span>No training images: {untrainable.get()!.where}. Training needs a train split, such as <span class="mono">images/train/</span> in a YOLO folder or a COCO <span class="mono">instances_train.json</span>.</span>
-                </p>
-              ) : null}
+              {untrainable.get() ? <p class="no-train"><TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>No training images: {untrainable.get()!.where}. Training needs a train split, such as <span class="mono">images/train/</span> in a YOLO folder or a COCO <span class="mono">instances_train.json</span>.</span></p> : null}
               {tab.get() === 'stats' ? (
-                dd().stats ? (
-                  <StatsTab
-                    dataset={dd()} stats={dd().stats!} counts={counts.get()} version={changed.get()}
-                    activeClass={cls.get()} activeSplit={split.get()}
-                    onclass={(c) => setQuery({ tab: null, class: String(c), image: null }, !filtered.peek())}
-                    onclearclass={() => setFilter({ class: null })}
-                  />
-                ) : <Panel><EmptyState icon={ImageOff} title="No statistics" description="The server did not return statistics for this dataset." /></Panel>
+                dd().stats
+                  ? <StatsTab dataset={dd()} stats={dd().stats!} counts={counts.get()} version={changed.get()} activeClass={cls.get()} activeSplit={split.get()} onclass={(c) => setQuery({ tab: null, class: String(c), image: null }, !filtered.peek())} onclearclass={() => setFilter({ class: null })} />
+                  : <Panel><EmptyState icon={ImageOff} title="No statistics" description="The server did not return statistics for this dataset." /></Panel>
               ) : (
                 <>
                   <div class="ds-toolbar" class:phone={phone()} ref={toolbarEl}>
-                    {phone() ? (
-                      <span class="split-pick">
-                        <Select label="Split" size="sm" value={split.get()} onchange={setSplit} options={splitOptions.get().map((o) => ({ value: o.value, label: o.value === 'all' ? o.label : `${o.label} · ${o.meta}` }))} />
-                      </span>
-                    ) : <Segmented label="Split" size="sm" options={splitOptions.get()} value={split.get()} onchange={setSplit} />}
+                    {phone()
+                      ? <span class="split-pick"><Select label="Split" size="sm" value={split.get()} onchange={setSplit} options={splitOptions.get().map((o) => ({ value: o.value, label: o.value === 'all' ? o.label : `${o.label} · ${o.meta}` }))} /></span>
+                      : <Segmented label="Split" size="sm" options={splitOptions.get()} value={split.get()} onchange={setSplit} />}
                     <ClassPicker block={phone()} classes={dd().classes} counts={dd().stats?.class_counts} value={cls.get()} onchange={setClass} />
                     {phone() && filtered.get() ? <span class="break" aria-hidden="true"></span> : null}
                     <span class="count num" class:none={phone() && !filtered.get()} aria-live="polite">
@@ -252,52 +214,30 @@ export default function Dataset() {
                       <><ToggleButton pressed={boxes()} label="Boxes" icon={Scan} onchange={setBoxes} /><Segmented label="Thumbnail size" size="sm" options={DENSITIES} value={density()} onchange={setDensity} /></>
                     )}
                   </div>
-
                   {dd().stats?.class_counts?.length ? <ClassFilterStrip classes={dd().classes} counts={dd().stats!.class_counts} value={cls.get()} onchange={setClass} /> : null}
                   {dd().stats ? (
-                    <DatasetInsights
-                      dataset={dd()} stats={dd().stats!} counts={counts.get()} activeClass={cls.get()} activeSplit={split.get()}
-                      onSelectClass={setClass} onSelectSplit={setSplit}
-                      onOpenStats={() => { setQuery({ tab: 'stats', image: null }); queueMicrotask(() => document.getElementById('ds-tab-stats')?.focus({ preventScroll: true })); }}
-                    />
+                    <DatasetInsights dataset={dd()} stats={dd().stats!} counts={counts.get()} activeClass={cls.get()} activeSplit={split.get()} onSelectClass={setClass} onSelectSplit={setSplit}
+                      onOpenStats={() => { setQuery({ tab: 'stats', image: null }); queueMicrotask(() => document.getElementById('ds-tab-stats')?.focus({ preventScroll: true })); }} />
                   ) : null}
-
                   {pager.get()?.error && pager.get()!.total !== null ? <ErrorState error={pg().error} title="Some images could not be loaded" retry={() => pager.get()?.retry()} compact /> : null}
                   {pager.get()?.error && pager.get()!.total === null ? (
                     <Panel><ErrorState error={pg().error} title="Could not load images" retry={() => pager.get()?.retry()} /></Panel>
                   ) : pager.get() && pager.get()!.total === 0 ? (
                     <Panel>
-                      <EmptyState
-                        icon={ImageOff} title="No images match"
+                      <EmptyState icon={ImageOff} title="No images match"
                         description={cls.get() !== undefined ? `No ${split.get() === 'all' ? '' : `${split.get()} `}image contains a ${dd().classes[cls.get()!]}.` : `The ${split.get()} split is empty.`}
-                        actions={() => (
-                          <>
-                            <Button onclick={() => clearFilters({ split: null, class: null })}>Clear filters</Button>
-                            {cls.get() !== undefined && split.get() !== 'all' ? <Button onclick={() => clearFilters({ class: null })}>All classes in {split.get()}</Button> : null}
-                          </>
-                        )}
-                      />
+                        actions={() => (<><Button onclick={() => clearFilters({ split: null, class: null })}>Clear filters</Button>{cls.get() !== undefined && split.get() !== 'all' ? <Button onclick={() => clearFilters({ class: null })}>All classes in {split.get()}</Button> : null}</>)} />
                     </Panel>
                   ) : pager.get() ? (
-                    <Key when={pager.get()}>
-                      <ImageGrid pager={pg()} classes={dd().classes} density={density()} boxes={boxes()} only={only.get()} reveal={reveal.get()} onopen={(_i, im) => setQuery({ image: im }, true)} />
-                    </Key>
+                    <Key when={pager.get()}><ImageGrid pager={pg()} classes={dd().classes} density={density()} boxes={boxes()} only={only.get()} reveal={reveal.get()} onopen={(_i, im) => setQuery({ image: im }, true)} /></Key>
                   ) : null}
                 </>
               )}
             </div>
           </Page>
-
           {pager.get() ? (
-            <Inspector
-              pager={pg()} classes={dd().classes} imageId={imageParam.get()} only={only.get()}
-              onnavigate={(im) => setQuery({ image: im })} onclose={() => setQuery({ image: null })}
-              onmissing={(im) => {
-                if (router.location.name !== 'dataset' || router.location.params.id !== id.peek()) return;
-                toast.info('Image not in this view', `${im} does not match the current filters, or is no longer in the folder.`);
-                setQuery({ image: null });
-              }}
-            />
+            <Inspector pager={pg()} classes={dd().classes} imageId={imageParam.get()} only={only.get()} onnavigate={(im) => setQuery({ image: im })} onclose={() => setQuery({ image: null })}
+              onmissing={(im) => { if (router.location.name !== 'dataset' || router.location.params.id !== id.peek()) return; toast.info('Image not in this view', `${im} does not match the current filters, or is no longer in the folder.`); setQuery({ image: null }); }} />
           ) : null}
         </>
       )}
@@ -326,9 +266,7 @@ css`
   @media (pointer: coarse) { .clear { height: 44px; } }
   .no-train { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
   .no-train :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }
-  .sk-page { max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6); display: grid; gap: var(--space-5); }
-  .sk-head { display: grid; gap: var(--space-2); }
   .sk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: var(--space-2); }
   .sk-grid :global(.sk-cell) { aspect-ratio: 4 / 3; }
-  @media (max-width: 767px) { .ds-toolbar { margin-inline: calc(var(--space-4) * -1); padding-inline: var(--space-4); } .meta-sm { display: flex; align-items: center; min-width: 0; min-height: var(--control-md); } .sk-page { padding: var(--space-4); } .sk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 767px) { .ds-toolbar { margin-inline: calc(var(--space-4) * -1); padding-inline: var(--space-4); } .meta-sm { display: flex; align-items: center; min-width: 0; min-height: var(--control-md); } .sk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 `;

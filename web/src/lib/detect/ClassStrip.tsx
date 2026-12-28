@@ -74,7 +74,7 @@ css`
   .bd-rows { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 40px; column-gap: var(--space-2); }
   .bd-row { display: contents; }
   .bd-row > span { display: flex; align-items: center; min-height: 24px; }
-  .bd-row .sw { width: 8px; height: 8px; min-height: 0; align-self: center; border-radius: 2px; box-shadow: inset 0 0 0 1px var(--chart-swatch-edge); }
+  .bd-row .sw { min-height: 0; align-self: center; }
   .bd-rest .sw { box-shadow: inset 0 0 0 1px var(--line-strong); }
   .bd-name { color: var(--text-primary); overflow-wrap: anywhere; }
   .bd-n, .bd-p { justify-content: flex-end; }

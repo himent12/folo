@@ -9,7 +9,6 @@ import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, deep, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Resource } from '$lib/api/resource';
-import type { BenchLoop as BenchLoopT } from '$lib/api/types';
 import { isLoopActive } from '$lib/bench/rules';
 import { fitFloorNote } from '$lib/charts/domain';
 import XYChart from '$lib/charts/XYChart';
@@ -32,7 +31,7 @@ import Skeleton from '$lib/ui/Skeleton';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import { generationDomain, generationPoints } from './bench/charts';
-import { BenchPageShell, ConfirmDialog, useBenchLive, useConfirmAction } from './bench/dialogForm';
+import { BenchPageShell, ConfirmDialog, useBenchLive, useBenchRouteActions } from './bench/dialogForm';
 import { hintText, intervalText, labelsLine, LOOP_CAVEAT, loopQuestion, loopStatus, loopSteps, loopVerdictText, progressFacts, scoreText, VERDICT } from './bench/words';
 import Callout from './run/Callout';
 import { tickingNow, usePhone, useRouteParam } from './routeUi';
@@ -46,32 +45,22 @@ export default function BenchLoop() {
   const clock = tickingNow(), phone = usePhone();
   const id = useRouteParam(), loopId = computed(() => router.route.params.loopId ?? '');
   const { live, unsupported, whenBench } = useBenchLive(() => id.get());
-  const models = whenBench((s) => hub.api.models(s));
-  const datasets = whenBench((s) => hub.api.datasets(s), { empty: [] });
-  const jobs = whenBench((s) => hub.api.labelJobs(s), { labelOnly: true });
-  const runs = whenBench((s) => hub.api.runs(s), { empty: [], startFrom: () => watched.source });
-  const catalog = whenBench((s) => hub.api.benchCatalog(s));
-  const bench = () => live.bench;
-  const loop = computed(() => live.loops.find((l) => l.id === loopId.get()));
-
+  const models = whenBench((s) => hub.api.models(s)), datasets = whenBench((s) => hub.api.datasets(s), { empty: [] });
+  const jobs = whenBench((s) => hub.api.labelJobs(s), { labelOnly: true }), runs = whenBench((s) => hub.api.runs(s), { empty: [], startFrom: () => watched.source });
+  const catalog = whenBench((s) => hub.api.benchCatalog(s)), bench = () => live.bench, loop = computed(() => live.loops.find((l) => l.id === loopId.get()));
   effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench()?.name ?? id.get(), path: `/benchmarks/${id.get()}?tab=loops` }, { label: loop.get()?.name ?? loopId.get() }));
 
-  const planned = computed(() => loop.get()?.config.generations ?? 1);
+  const planned = computed(() => loop.get()?.config.generations ?? 1), student = computed(() => loop.get()?.config.student?.arch ?? null);
   const teacherName = computed(() => loop.get()?.generations[0]?.model_name ?? models.data?.find((m) => m.id === loop.get()?.config.teacher)?.name ?? loop.get()?.config.teacher ?? '');
   const poolName = computed(() => {
     const p = loop.get()?.config.pool;
-    if (!p) return '';
-    return p.kind === 'dataset' ? `the ${SPLIT_NAME[p.split ?? 'train']} split of ${datasets.data?.find((x) => x.id === p.dataset_id)?.name ?? p.dataset_id}` : `the images of ${jobs.data?.find((j) => j.id === p.job_id)?.name ?? 'a labeling job'}`;
+    return !p ? '' : p.kind === 'dataset' ? `the ${SPLIT_NAME[p.split ?? 'train']} split of ${datasets.data?.find((x) => x.id === p.dataset_id)?.name ?? p.dataset_id}` : `the images of ${jobs.data?.find((j) => j.id === p.job_id)?.name ?? 'a labeling job'}`;
   });
-  const student = computed(() => loop.get()?.config.student?.arch ?? null);
 
   const asked = deep<Record<string, true>>({});
   effect(() => {
-    const l = loop.get();
-    if (!l) return;
-    for (const g of l.generations) {
-      const pairs: [{ data?: readonly { id: string }[]; refresh(): Promise<void> }, string | null][] = [[datasets, g.labels?.dataset_id ?? null], [runs, g.run_id], [models, g.model_id]];
-      for (const [r, x] of pairs) {
+    for (const g of loop.get()?.generations ?? []) {
+      for (const [r, x] of [[datasets, g.labels?.dataset_id ?? null], [runs, g.run_id], [models, g.model_id]] as [{ data?: readonly { id: string }[]; refresh(): Promise<void> }, string | null][]) {
         if (x && r.data && !untrack(() => asked[x]) && !known(r.data, x)) { asked[x] = true; void r.refresh(); }
       }
     }
@@ -79,28 +68,16 @@ export default function BenchLoop() {
   const gone = <T extends { id: string }>(r: Resource<T[]>, x: string | null) => !!x && !!r.data && !r.loading && !r.refreshing && !!asked[x] && !known(r.data, x);
   const entryKnown = (x: string | null) => !!x && live.entries.some((e) => e.id === x);
 
-  const fit = computed(() => (loop.get() ? generationDomain(loop.get()!.generations, PLOT) : null));
-  const first = computed(() => loop.get()?.generations[0]), cursor = signal<number | null>(null);
-  const genAt = (g: number) => loop.get()?.generations.find((x) => x.generation === g);
+  const fit = computed(() => (loop.get() ? generationDomain(loop.get()!.generations, PLOT) : null)), first = computed(() => loop.get()?.generations[0]);
+  const cursor = signal<number | null>(null), genAt = (g: number) => loop.get()?.generations.find((x) => x.generation === g);
   const current = computed(() => (loop.get() && isLoopActive(loop.get()!) ? loop.get()!.generations.at(-1) : undefined));
-  const now = computed(() => (loop.get() ? loopSteps(loop.get()!) : null));
-  const nowPhase = computed(() => now.get()?.steps.find((s) => s.state === 'now')?.phase ?? null);
+  const now = computed(() => (loop.get() ? loopSteps(loop.get()!) : null)), nowPhase = computed(() => now.get()?.steps.find((s) => s.state === 'now')?.phase ?? null);
   const graded = computed(() => !!loop.get()?.generations.some((g) => g.map50_95 !== null));
   const nowEntry = computed(() => (current.get()?.entry_id ? live.entries.find((e) => e.id === current.get()!.entry_id) : undefined));
   const ended = computed(() => (loop.get()?.status === 'failed' ? 'failed' : loop.get()?.status === 'stopped' ? 'stopped' : null));
 
-  const ctx = () => `${id.peek()}:${loopId.peek()}`;
-  const stopAct = useConfirmAction(false, ctx), removeAct = useConfirmAction(false, ctx);
-  effect(() => { void [id.get(), loopId.get(), hub.epoch]; stopAct.reset(); removeAct.reset(); });
-
-  const runAct = (act: typeof stopAct, errTitle: string, fn: (bid: string, l: BenchLoopT) => Promise<(same: boolean, startPath: string) => void>) => {
-    const l = loop.peek();
-    if (l) void act.run({ errTitle, checkPath: true, isOpen: () => act.open.peek(), task: () => fn(id.peek(), l) });
-  };
-  const stopLoop = () => runAct(stopAct, 'Could not stop the loop', async (bid, l) => {
-    const mark = live.mark(), stopped = await hub.api.stopBenchLoop(bid, l.id);
-    return (same) => { if (same) { live.putLoop(stopped, mark); stopAct.open.set(false); } };
-  });
+  const { stopAct, removeAct, runAct } = useBenchRouteActions(id, loopId, () => loop.peek());
+  const stopLoop = () => runAct(stopAct, 'Could not stop the loop', async (bid, l) => { const mark = live.mark(), s = await hub.api.stopBenchLoop(bid, l.id); return (same) => same && (live.putLoop(s, mark), stopAct.open.set(false)); });
   const removeLoop = () => runAct(removeAct, 'Could not delete the loop', async (bid, l) => {
     await hub.api.deleteBenchLoop(bid, l.id);
     return (same, startPath) => {
@@ -113,8 +90,7 @@ export default function BenchLoop() {
   const menu = computed<MenuItem[]>(() => (loop.get() && !isLoopActive(loop.get()!) ? [{ label: 'Delete loop', icon: Trash, danger: true, onclick: () => removeAct.open.set(true) }] : []));
   pageCommands((): PageCommand[] => {
     const l = loop.get();
-    if (!l) return [];
-    return [
+    return !l ? [] : [
       { id: 'bench-loop-back', label: 'Back to the loops', icon: ArrowLeft, run: () => router.go(`/benchmarks/${id.get()}?tab=loops`) },
       ...(isLoopActive(l) && l.status !== 'stopping' ? [{ id: 'bench-loop-stop', label: `Stop loop ${l.name}`, icon: Square, run: () => stopAct.open.set(true) }] : []),
     ];
@@ -301,7 +277,6 @@ export default function BenchLoop() {
 
 css`
   .question { margin-top: calc(-1 * var(--space-2)); font-size: var(--type-md-size); line-height: var(--type-md-line); color: var(--text-secondary); max-inline-size: var(--measure-dialog); }
-  .link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .quiet { color: var(--text-tertiary); text-decoration: underline; text-decoration-color: var(--line-default); text-underline-offset: 3px; }
   .top { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4); align-items: start; }
   .side { display: grid; gap: var(--space-4); min-width: 0; }
@@ -337,7 +312,6 @@ css`
   .w-score { width: 72px; }
   .w-map { width: 184px; }
   .ci { margin-left: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .sk-head { display: grid; gap: var(--space-2); }
   .sk-grid { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4); }
   .ph-lbl { display: none; }
   @media (max-width: 1023px) { .top, .sk-grid { grid-template-columns: minmax(0, 1fr); } .top.running .side { order: -1; } }

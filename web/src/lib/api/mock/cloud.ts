@@ -101,10 +101,8 @@ export interface CloudTimeline {
   uploadBytes: number; weightsBytes: number; endAt?: number; lost?: boolean; stuck?: string;
 }
 
-export const COLLECT_MS = 2000;
-export const RELEASE_MS = 2000;
-const CONFIRM_MS = 1500;
-const KEEP_MS = 7 * DAY;
+export const COLLECT_MS = 2000, RELEASE_MS = 2000;
+const CONFIRM_MS = 1500, KEEP_MS = 7 * DAY;
 
 export const trainAt = (c: CloudTimeline) => c.launchedAt + c.provisionMs + c.bootMs + c.syncMs;
 const stopAt = (c: CloudTimeline, trainEnd: number) => Math.min(trainEnd, c.endAt ?? Infinity);
@@ -117,17 +115,15 @@ function phaseAt(c: CloudTimeline, trainEnd: number, now: number): { phase: Clou
   const end = stopAt(c, trainEnd);
   const progress = (from: number, ms: number, total: number) => ({ done_bytes: Math.round(total * clamp((now - from) / ms)), total_bytes: total });
   if (now < end) {
-    const booted = c.launchedAt + c.provisionMs;
-    const synced = booted + c.bootMs;
+    const booted = c.launchedAt + c.provisionMs, synced = booted + c.bootMs;
     if (now < booted) return { phase: 'provisioning', progress: null };
     if (now < synced) return { phase: 'booting', progress: null };
-    if (now < synced + c.syncMs) return { phase: 'syncing', progress: progress(synced, c.syncMs, c.uploadBytes) };
-    return { phase: 'training', progress: null };
+    return now < synced + c.syncMs ? { phase: 'syncing', progress: progress(synced, c.syncMs, c.uploadBytes) } : { phase: 'training', progress: null };
   }
   const released = releasedAt(c, trainEnd);
-  if (now >= released) return { phase: 'released', progress: null };
-  if (now < released - RELEASE_MS) return { phase: 'collecting', progress: progress(end, COLLECT_MS, c.weightsBytes) };
-  return { phase: 'releasing', progress: null };
+  return now >= released ? { phase: 'released', progress: null }
+    : now < released - RELEASE_MS ? { phase: 'collecting', progress: progress(end, COLLECT_MS, c.weightsBytes) }
+    : { phase: 'releasing', progress: null };
 }
 
 function syncedAt(c: CloudTimeline, trainEnd: number, epochMs: number, now: number): number | null {
@@ -196,14 +192,11 @@ export function cloudLog(c: CloudTimeline, trainEnd: number, now: number, datase
     lines.push([collecting ? end + 1 : end, 'error', `instance ${c.instanceName} was terminated before the run ended`]);
     if (c.instanceId) lines.push([end + 1, 'info', 'terminating the instance']);
   } else {
-    if (end > start) {
-      lines.push([end + 1, 'info', 'the run ended on the worker; copying its weights']);
-      lines.push([end + COLLECT_MS, 'info', `copied best.folo and last.folo (${bytes(c.weightsBytes)})`]);
-    }
-    if (c.instanceId) {
-      lines.push([released - RELEASE_MS, 'info', 'terminating the instance']);
-      lines.push([released, c.stuck ? 'warn' : 'info', c.stuck ? `could not confirm that ${c.instanceName} is terminated: ${c.stuck}; retrying every 30 s` : `terminated ${c.instanceName}`]);
-    }
+    if (end > start) lines.push([end + 1, 'info', 'the run ended on the worker; copying its weights'], [end + COLLECT_MS, 'info', `copied best.folo and last.folo (${bytes(c.weightsBytes)})`]);
+    if (c.instanceId) lines.push(
+      [released - RELEASE_MS, 'info', 'terminating the instance'],
+      [released, c.stuck ? 'warn' : 'info', c.stuck ? `could not confirm that ${c.instanceName} is terminated: ${c.stuck}; retrying every 30 s` : `terminated ${c.instanceName}`],
+    );
   }
   return lines.filter(([t]) => t <= now).map(([t, level, message]) => ({ t: iso(t), level, message }));
 }
@@ -216,20 +209,17 @@ export function parseRemoteUrl(raw: string): { host: string; local: boolean; htt
   if (!/^[\x21-\x7e]+$/.test(raw)) throw invalid('must not contain spaces or control characters');
   if (!/^https?:\/\//i.test(raw)) throw invalid('must start with https:// or http://');
   if (raw.includes('?') || raw.includes('#')) throw invalid('must not have a query or a fragment');
-  if (raw.includes('\\')) throw invalid('is not a valid URL');
   const authority = raw.slice(raw.indexOf('://') + 3).split('/')[0] ?? '';
   if (!authority) throw invalid('has no host');
   if (authority.includes('@')) throw invalid('must not contain a user name or password');
-  if (authority.endsWith(':') || authority.includes('%')) throw invalid('is not a valid URL');
+  if (raw.includes('\\') || authority.endsWith(':') || authority.includes('%')) throw invalid('is not a valid URL');
   let parsed: URL;
   try { parsed = new URL(raw); } catch { throw invalid('is not a valid URL'); }
   if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.port === '0') throw invalid('is not a valid URL');
   if (parsed.username || parsed.password) throw invalid('must not contain a user name or password');
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  const mapped6 = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  const local =
-    host === 'localhost' || host === '::1' ||
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host), mapped6 = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  const local = host === 'localhost' || host === '::1' ||
     (ipv4 !== null && isLocalIpv4(+ipv4[1]!, +ipv4[2]!, +ipv4[3]!, +ipv4[4]!)) ||
     (mapped6 !== null && isLocalIpv4(parseInt(mapped6[1]!, 16) >> 8, parseInt(mapped6[1]!, 16) & 0xff, parseInt(mapped6[2]!, 16) >> 8, parseInt(mapped6[2]!, 16) & 0xff)) ||
     /^f[cd][0-9a-f]{2}:|^fe[89ab][0-9a-f]:/.test(host);

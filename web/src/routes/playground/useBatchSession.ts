@@ -147,21 +147,18 @@ export function buildBatchSummaryCsvRows(input: Pick<BatchExportInput, 'items' |
 
 const finishExport = (ok: boolean, title: string, detail: string) => (ok && toast.success(title, detail, undefined, { key: EXPORT_KEY }), ok);
 const detExportDetail = (n: number, done: number, trunc: number) => `${plural(n, 'detection')} across ${plural(done, 'image')}${trunc ? ` (${trunc} capped at the candidate limit)` : ''}.`;
-
 export function exportBatchJson(input: BatchExportInput): boolean {
   const s = summarizeBatch(input.items, input.filter, input.hidden);
   if (!s.done) return false;
   const payload = buildBatchJson(input);
   return finishExport(exportTableJson(batchFilenameBase(input), payload, EXPORT_KEY), 'Batch JSON exported', detExportDetail(s.totalDetections, s.done, payload.summary.truncated_images ?? 0));
 }
-
 export function exportBatchCsv(input: BatchExportInput): boolean {
   const s = summarizeBatch(input.items, input.filter, input.hidden);
   if (!s.done) return false;
   const rows = buildBatchCsvRows(input);
   return finishExport(exportTableCsv(batchFilenameBase(input), BATCH_CSV_HEADERS, rows, EXPORT_KEY), 'Batch CSV exported', detExportDetail(rows.length, s.done, s.truncated));
 }
-
 export function exportBatchSummaryCsv(input: BatchExportInput): boolean {
   const s = summarizeBatch(input.items, input.filter, input.hidden);
   if (!s.done && !s.failed) return false;
@@ -239,23 +236,19 @@ export function useBatchSession(o: UseBatchSessionInput) {
     runningAll.set(false); runningIndex.set(null); clearRunningItems();
     if (wasRunning && markStopped) { const s = o.source.peek(); stoppedKey = s ? sourceImageKey(s) : null; o.predicting.set(false); }
   }
-
   function clear() {
     stoppedKey = null; stopRunAll(false); qaFilter.set({ kind: 'all' });
     const prev = items.peek();
     if (prev.length) { items.set([]); activeIndex.set(0); revokeAll(prev); }
   }
-
   function invalidatePredictions() {
     stoppedKey = null; stopRunAll(false); qaFilter.set({ kind: 'all' });
     items.set((cur) => (cur.length ? cur.map((it) => ({ ...it, pred: null, predKey: null, status: 'idle', error: null })) : cur));
   }
-
   const currentKey = () => {
     const id = o.modelId(), on = o.runOn.peek(), inf = untrack(currentInference);
     return id ? batchPredKey(id, on, inferenceConfigKey(inf), currentPrecision(on), currentPresetKey(on, inf, false)) : null;
   };
-
   function selectIndex(index: number) {
     const list = items.peek();
     if (list.length < 2) return;
@@ -265,22 +258,16 @@ export function useBatchSession(o: UseBatchSessionInput) {
     const item = list[clamped]!, key = currentKey();
     o.onActivateFrame(batchItemSource(item), item.pred && key && item.predKey === key ? item.pred : null);
   }
-
   function setQaFilter(next: BatchQaFilter) {
     exportCtrl?.abort(); exportCtrl = null; qaFilter.set(next);
     if (next.kind === 'all') return;
     const vis = visibleEntries.peek();
     if (vis.length && !vis.some((e) => e.index === activeIndex.peek())) selectIndex(vis[0]!.index);
   }
-
   function step(delta: -1 | 1) {
     const list = items.peek();
     if (list.length < 2) return;
-    if (qaFilter.peek().kind === 'all') {
-      const next = Math.max(0, Math.min(list.length - 1, activeIndex.peek() + delta));
-      if (next !== activeIndex.peek()) selectIndex(next);
-      return;
-    }
+    if (qaFilter.peek().kind === 'all') { const next = Math.max(0, Math.min(list.length - 1, activeIndex.peek() + delta)); if (next !== activeIndex.peek()) selectIndex(next); return; }
     const vis = visibleEntries.peek();
     if (!vis.length) return;
     const pos = vis.findIndex((e) => e.index === activeIndex.peek());
@@ -356,8 +343,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
         if (i === activeIndex.peek()) { o.predicting.set(true); o.error.set(null); o.weightsMissing.set(false); }
         const itemSource = batchItemSource(item), frameKey = sourceImageKey(itemSource);
         try {
-          const basePred = item.status === 'done' && item.pred && item.predKey === key
-            ? item.pred
+          const basePred = item.status === 'done' && item.pred && item.predKey === key ? item.pred
             : await askWithFloors({ engine: o.engine, model: id, source: itemSource, on, file: ctx.localFile, conf: ctx.conf, perClassConf: ctx.pcc, precision: prec, inference: inf, iouOverride: ctx.iouOverride, o2o: ctx.o2o, serverPresets: ctx.serverPresets, signal: ctrl.signal });
           if (aborted()) break;
           const { pred: p, haltError } = await completeIfCut(itemSource, basePred, ctx, ctrl.signal);
@@ -365,10 +351,7 @@ export function useBatchSession(o: UseBatchSessionInput) {
           // The first detector load can discover a legacy runtime and fall back to Fast.
           key = batchPredKey(id, on, inferenceConfigKey(inf), prec, predPresetKey(p));
           updateItem(i, { pred: p, predKey: key, status: 'done', error: null });
-          if (i === activeIndex.peek()) {
-            o.pred.set(p); o.predSourceKey.set(frameKey); o.hover.set(null); o.picked.set(null);
-            o.error.set(null); o.weightsMissing.set(false); o.predicting.set(false);
-          }
+          if (i === activeIndex.peek()) { o.pred.set(p); o.predSourceKey.set(frameKey); o.hover.set(null); o.picked.set(null); o.error.set(null); o.weightsMissing.set(false); o.predicting.set(false); }
           if (haltError) {
             haltedOnNotice = true;
             const kind = await classifyPredictError(haltError, on, ctx.localFile, prec);
@@ -384,18 +367,10 @@ export function useBatchSession(o: UseBatchSessionInput) {
           if (aborted()) break;
           const isActive = i === activeIndex.peek();
           if (isActive) { o.predicting.set(false); o.pred.set(null); o.predSourceKey.set(null); }
-          if (kind === 'drop-local' || kind === 'weights-missing') {
-            updateItem(i, { status: 'idle', error: null }); haltedOnNotice = true;
-            if (kind === 'drop-local') o.dropLocal(id, ctx.localFile!, e); else o.weightsMissing.set(true);
-            break;
-          }
+          if (kind === 'drop-local' || kind === 'weights-missing') { updateItem(i, { status: 'idle', error: null }); haltedOnNotice = true; if (kind === 'drop-local') o.dropLocal(id, ctx.localFile!, e); else o.weightsMissing.set(true); break; }
           updateItem(i, { pred: null, predKey: null, status: 'error', error: errorText(e) });
           if (isActive) o.error.set(e);
-          if (isOom(e) || (ctx.localFile && on !== 'server' && isDetectorLoadError(e))) {
-            haltedOnNotice = true; o.error.set(e);
-            if (isOom(e) && !isActive) toast.error(e, 'Batch stopped: out of GPU memory');
-            break;
-          }
+          if (isOom(e) || (ctx.localFile && on !== 'server' && isDetectorLoadError(e))) { haltedOnNotice = true; o.error.set(e); if (isOom(e) && !isActive) toast.error(e, 'Batch stopped: out of GPU memory'); break; }
         }
       }
     } finally {

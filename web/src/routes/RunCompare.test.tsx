@@ -143,18 +143,8 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
   });
 });
 
-async function openPollingPair(first: string, second: string) {
-  vi.useFakeTimers();
-  const { target } = openCompare([first, second]);
-  await tickFake();
-  return target;
-}
-
-async function expectPollingStopped(spy: { mock: { calls: unknown[] } }) {
-  const before = spy.mock.calls.length;
-  await tickFake(COMPARE_POLL_MS * 4);
-  expect(spy.mock.calls.length).toBe(before);
-}
+const openPollingPair = async (first: string, second: string) => { vi.useFakeTimers(); const { target } = openCompare([first, second]); await tickFake(); return target; };
+const expectPollingStopped = async (spy: { mock: { calls: unknown[] } }) => { const before = spy.mock.calls.length; await tickFake(COMPARE_POLL_MS * 4); expect(spy.mock.calls.length).toBe(before); };
 
 describe('Compare: live polling, recovery, and partial failure', () => {
   it('bounds the initial wait without cancelling the shell’s shared run list read', async () => {
@@ -189,28 +179,19 @@ describe('Compare: live polling, recovery, and partial failure', () => {
 
   it('holds only the affected curve during metrics failures or worker silence', async () => {
     stubClientSize(960);
-    const [a, b] = await completedRuns(2);
-    const cloud = makeCloud({ phase: 'training', unanswered_since: new Date().toISOString() });
+    const [a, b] = await completedRuns(2), cloud = makeCloud({ phase: 'training', unanswered_since: new Date().toISOString() });
     let epoch = 2, silent = false;
     vi.spyOn(api, 'runs').mockImplementation(async () => [{ ...a!, status: 'running', epoch }, { ...b!, status: 'running', epoch: 2, cloud: silent ? cloud : undefined }]);
     const metrics = api.runMetrics.bind(api);
-    const read = vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
-      const m = await metrics(id, ...rest);
-      return { ...m, epochs: m.epochs.slice(0, id === a!.id ? epoch - 1 : 1) };
-    });
-    const target = await openPollingPair(a!.id, b!.id);
-    const pulses = () => qa('.end-live', target).length;
+    const read = vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => { const m = await metrics(id, ...rest); return { ...m, epochs: m.epochs.slice(0, id === a!.id ? epoch - 1 : 1) }; });
+    const target = await openPollingPair(a!.id, b!.id), pulses = () => qa('.end-live', target).length;
     expect(pulses()).toBe(2);
-    epoch++;
-    read.mockRejectedValueOnce(new ApiError(503, 'unavailable', 'metrics unavailable'));
+    epoch++; read.mockRejectedValueOnce(new ApiError(503, 'unavailable', 'metrics unavailable'));
     await tickFake(COMPARE_POLL_MS);
     expect([chipText(target, a!.name).includes('metrics failed'), chipText(target, b!.name).includes('live'), pulses(), qa('.end-beat', target).length]).toEqual([true, true, 1, 1]);
-    await tickFake(COMPARE_POLL_MS);
-    expect([chipText(target, a!.name).includes('live'), pulses()]).toEqual([true, 2]);
-    silent = true; await tickFake(COMPARE_POLL_MS);
-    expect([chipText(target, b!.name).includes('live'), pulses()]).toEqual([false, 1]);
-    silent = false; await tickFake(COMPARE_POLL_MS);
-    expect(pulses()).toBe(2);
+    await tickFake(COMPARE_POLL_MS); expect([chipText(target, a!.name).includes('live'), pulses()]).toEqual([true, 2]);
+    silent = true; await tickFake(COMPARE_POLL_MS); expect([chipText(target, b!.name).includes('live'), pulses()]).toEqual([false, 1]);
+    silent = false; await tickFake(COMPARE_POLL_MS); expect(pulses()).toBe(2);
   });
 
   it('holds the last run snapshot in the chart, table and exports until run list polling recovers', async () => {
@@ -228,33 +209,26 @@ describe('Compare: live polling, recovery, and partial failure', () => {
       .toEqual([true, false, initial, true, true, true, [0, 0, 0]]);
     click(btn(target, 'Copy Markdown')); click(btn(target, 'Download CSV')); await tickFake();
     const md = copy.mock.calls[0]![0] as string, csv = await downloads.raw[0]!.blob.text();
-    expect([md.includes(`| Duration | ${initial} |`), md.includes(`Run list stale. Last refreshed ${updated}`), csv.includes(`result,Duration,yes,${initial},`), csv.includes('metadata,Run list stale,no,yes,yes'), csv.includes(`metadata,Run list last refreshed,no,${updated},${updated}`)])
-      .toEqual([true, true, true, true, true]);
+    expect([md.includes(`| Duration | ${initial} |`), md.includes(`Run list stale. Last refreshed ${updated}`), csv.includes(`result,Duration,yes,${initial},`), csv.includes('metadata,Run list stale,no,yes,yes'), csv.includes(`metadata,Run list last refreshed,no,${updated},${updated}`)]).toEqual([true, true, true, true, true]);
 
     click(btn(target, 'Retry')); await tickFake();
-    expect([target.textContent?.includes('Run updates paused'), live(), elapsed() !== initial, markers(), qa('#cmp-table td.k', target).some((td) => td.textContent === 'Status')])
-      .toEqual([false, true, true, [1, 1, 1], true]);
-    click(btn(target, 'Download CSV'));
-    expect(await downloads.raw[1]!.blob.text()).not.toContain('metadata,');
+    expect([target.textContent?.includes('Run updates paused'), live(), elapsed() !== initial, markers(), qa('#cmp-table td.k', target).some((td) => td.textContent === 'Status')]).toEqual([false, true, true, [1, 1, 1], true]);
+    click(btn(target, 'Download CSV')); expect(await downloads.raw[1]!.blob.text()).not.toContain('metadata,');
     list.mockRejectedValueOnce(failure);
     await tickFake(COMPARE_POLL_MS); expect(live()).toBe(false);
     await tickFake(COMPARE_POLL_MS); expect(live()).toBe(true);
   });
 
   async function watchPair(done: Run, other: Run, { training = true, gate = null, failSibling = false }: { training?: boolean; gate?: Promise<void> | null; failSibling?: boolean }) {
-    const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
-    const state = { training, gate, fail: 0, epoch: 2, deleted: false, failSibling };
+    const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)], state = { training, gate, fail: 0, epoch: 2, deleted: false, failSibling };
     const runsSpy = vi.spyOn(api, 'runs').mockImplementation(async (...a) =>
-      (await listRuns(...a)).filter((r) => !(state.deleted && r.id === other.id))
-        .map((r) => (state.training && r.id === done.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r)),
-    );
+      (await listRuns(...a)).filter((r) => !(state.deleted && r.id === other.id)).map((r) => (state.training && r.id === done.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r)));
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
       const [tr, ep, held] = [state.training, state.epoch, id === done.id ? state.gate : null];
       if (id === done.id && state.fail > 0) { state.fail--; throw new ApiError(500, 'internal', 'the metrics could not be read'); }
       if (id === other.id && state.failSibling) throw new ApiError(500, 'internal', 'broken');
       if (id === other.id && state.deleted) throw new ApiError(404, 'run_not_found', 'no such run');
-      const m = await readMetrics(id, ...rest);
-      if (held) await held;
+      const m = await readMetrics(id, ...rest); if (held) await held;
       return tr && id === done.id ? { ...m, epochs: m.epochs.slice(0, ep - 1) } : m;
     });
     const target = await openPollingPair(done.id, other.id);
@@ -262,9 +236,8 @@ describe('Compare: live polling, recovery, and partial failure', () => {
   }
 
   async function trainingCompare(gate: Promise<void> | null = null, training = true) {
-    const [done, other] = await completedRuns(2);
-    const full = (await api.runMetrics(done!.id)).epochs, pair = await watchPair(done!, other!, { training, gate });
-    const last = metric(full.at(-1)!.val.map50_95);
+    const [done, other] = await completedRuns(2), full = (await api.runMetrics(done!.id)).epochs;
+    const pair = await watchPair(done!, other!, { training, gate }), last = metric(full.at(-1)!.val.map50_95);
     expect(metric(full[0]!.val.map50_95)).not.toBe(last);
     return { ...pair, first: metric(full[0]!.val.map50_95), second: metric(full[1]!.val.map50_95), last };
   }

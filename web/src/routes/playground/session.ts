@@ -31,27 +31,19 @@ export const session = {
   get: (): Session | null => (kept?.server === hub.server ? kept.session : null),
   set: (s: Session | null) => void (kept = s && { server: hub.server, session: s }),
 };
-
 export function stageThresholdHandoff(h: ThresholdHandoff): void {
-  stagedHandoff = {
-    server: hub.server, stagedAt: Date.now(),
-    handoff: { ...h, globalConf: roundConf(h.globalConf), perClassConf: normalizePerClassConf(h.perClassConf), classes: [...h.classes] },
-  };
+  stagedHandoff = { server: hub.server, stagedAt: Date.now(), handoff: { ...h, globalConf: roundConf(h.globalConf), perClassConf: normalizePerClassConf(h.perClassConf), classes: [...h.classes] } };
 }
-
 export function consumeThresholdHandoff(modelId: string | null): ThresholdHandoff | null {
-  const pending = stagedHandoff;
-  stagedHandoff = null;
+  const pending = stagedHandoff; stagedHandoff = null;
   return pending && pending.server === hub.server && Date.now() - pending.stagedAt <= HANDOFF_TTL_MS && modelId && pending.handoff.modelId === modelId ? pending.handoff : null;
 }
-
 export function serializePerClassParam(map: Readonly<Record<number, number>> | null | undefined): string | null {
   const norm = normalizePerClassConf(map), ids = sortedClassIds(norm);
   if (!ids.length) return null;
   const encoded = ids.map((id) => `${id}:${norm[id]!}`).join(',');
   return encoded.length <= MAX_PCC_URL_LEN ? encoded : null;
 }
-
 export function perClassFromUrl(q: URLSearchParams): PerClassConfMap | null {
   if (!q.has('pcc')) return null;
   const raw = q.get('pcc') ?? '';
@@ -65,32 +57,15 @@ export function perClassFromUrl(q: URLSearchParams): PerClassConfMap | null {
   }
   return Object.keys(out).length ? out : null;
 }
-
 const keep = (s: Source | null): KeptSource | null => (!s ? null : s.kind === 'file' ? { kind: 'file', file: s.file, name: s.name, width: s.width, height: s.height } : s);
 const restore = (s: KeptSource): Source => (s.kind === 'file' ? { ...s, url: URL.createObjectURL(s.file) } : s);
-const numberParam = (q: URLSearchParams, key: string, min: number, max: number): number | null => {
-  const raw = q.get(key), v = raw === null || !raw.trim() ? NaN : Number(raw);
-  return Number.isFinite(v) && v >= min && v <= max ? v : null;
-};
-
+const numberParam = (q: URLSearchParams, key: string, min: number, max: number): number | null => { const raw = q.get(key), v = raw === null || !raw.trim() ? NaN : Number(raw); return Number.isFinite(v) && v >= min && v <= max ? v : null; };
 export function fromUrl(q: URLSearchParams): FromUrl {
   const dataset = q.get('dataset'), image = q.get('image'), split = q.get('split') ?? 'val', at = numberParam(q, 'at', 0, Number.MAX_SAFE_INTEGER);
-  return {
-    model: q.get('model') || null,
-    image: dataset && image && SPLITS.includes(split) ? { dataset, image, split: split as Split, at: at === null ? null : Math.floor(at) } : null,
-    conf: numberParam(q, 'conf', 0, 1), iou: numberParam(q, 'iou', 0.05, 0.95), maxDet: numberParam(q, 'max', 1, 300),
-  };
+  return { model: q.get('model') || null, image: dataset && image && SPLITS.includes(split) ? { dataset, image, split: split as Split, at: at === null ? null : Math.floor(at) } : null, conf: numberParam(q, 'conf', 0, 1), iou: numberParam(q, 'iou', 0.05, 0.95), maxDet: numberParam(q, 'max', 1, 300) };
 }
-
-export function presetFromUrl(q: URLSearchParams): InferencePreset | null {
-  const raw = q.get('preset')?.trim().toLowerCase();
-  return raw === 'fast' || raw === 'balanced' || raw === 'accurate' ? raw : null;
-}
-
-const compareFromUrl = (q: URLSearchParams) => {
-  const rawView = q.get('view');
-  return { compare: q.get('compare') === '1' || q.get('compare') === 'true', modelB: q.get('modelB') || null, view: rawView === 'split' || rawView === 'side-by-side' ? (rawView as CompareViewMode) : null };
-};
+export const presetFromUrl = (q: URLSearchParams): InferencePreset | null => { const raw = q.get('preset')?.trim().toLowerCase(); return raw === 'fast' || raw === 'balanced' || raw === 'accurate' ? raw : null; };
+const compareFromUrl = (q: URLSearchParams) => { const rawView = q.get('view'); return { compare: q.get('compare') === '1' || q.get('compare') === 'true', modelB: q.get('modelB') || null, view: rawView === 'split' || rawView === 'side-by-side' ? (rawView as CompareViewMode) : null }; };
 
 export function playgroundPath(s: {
   model: string | null; source: Source | null; imageRef?: ImageRef | null;

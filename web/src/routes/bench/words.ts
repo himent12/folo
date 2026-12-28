@@ -378,46 +378,28 @@ export function labelForecast(s: Pick<BenchSelfLabeling, 'threshold' | 'readines
 }
 
 export function forecastText(f: LabelForecast, poolImages: number | null): { title: string | null; text: string; remedy: string | null } {
-  if (f.threshold === null)
-    return {
-      title: 'Its entry found no threshold: choose a confidence',
-      text: `No confidence keeps ${MIN_LABELS} labels or more of which ${pct(TARGET_PRECISION, 0)} are right, so there is no threshold to keep its labels from, and a loop never guesses one: without a confidence set here it stops before labeling.`,
-      remedy: 'What the one you type keeps, and how many of those are right, shows here.',
-    };
+  if (f.threshold === null) return { title: 'Its entry found no threshold: choose a confidence', text: `No confidence keeps ${MIN_LABELS} labels or more of which ${pct(TARGET_PRECISION, 0)} are right, so there is no threshold to keep its labels from, and a loop never guesses one: without a confidence set here it stops before labeling.`, remedy: 'What the one you type keeps, and how many of those are right, shows here.' };
   const right = (x: number) => (f.from === 'chosen' ? shareApart(x, TARGET_PRECISION) : share(x));
   const what = f.precision === null ? 'it keeps no detection there' : `${right(f.precision)} of its labels are right ${f.starved ? 'but' : 'and'} they cover ${share(f.recall)} of all objects`;
   const pool = f.images !== null && poolImages !== null ? `: about ${num(f.images)} of the pool’s ${num(poolImages)} images would get a box` : '';
   const at = f.from === 'entry' ? `At its own threshold, ${conf(f.threshold)}, ${what} (${READINESS[f.readiness].toLowerCase()})${pool}.` : `From ${conf(f.threshold)}, ${what}${pool}.`;
   const cost = f.from === 'chosen' && f.precision !== null && f.precision < TARGET_PRECISION ? ` That is under the ${pct(TARGET_PRECISION, 0)} right a label set to train on needs: the student learns from its wrong labels too.` : '';
   if (!f.starved) return { title: null, text: at + cost, remedy: null };
-  return {
-    title: f.stops ? 'Too few labels: the loop would stop at labeling' : 'Too few labels to train a student on',
-    text: `${at}${cost} ${f.stops ? `A loop stops when fewer than ${MIN_LABELED_IMAGES} pool images get a box.` : 'A student learns little from so few.'}`,
-    remedy: `${f.from === 'chosen' ? 'A still lower' : 'A lower'} confidence keeps more of its detections, fewer of them right.`,
-  };
+  return { title: f.stops ? 'Too few labels: the loop would stop at labeling' : 'Too few labels to train a student on', text: `${at}${cost} ${f.stops ? `A loop stops when fewer than ${MIN_LABELED_IMAGES} pool images get a box.` : 'A student learns little from so few.'}`, remedy: `${f.from === 'chosen' ? 'A still lower' : 'A lower'} confidence keeps more of its detections, fewer of them right.` };
 }
-
 export const bestF1Conf = (a: Pick<BenchAccuracy, 'f1' | 'best_conf'>) => (a.f1 > 0 ? a.best_conf : null);
-
 export function imagesShownText(at: number, bestConf: number | null, noneMade: boolean): string {
   if (bestConf !== null && at === bestConf) return `Its detections from confidence ${conf(at)} up (its best F1), on the unchanged images.`;
   if (at <= 0) return noneMade ? 'It made no detections on the unchanged images.' : 'Its detections at every confidence (there is no best-F1 confidence), on the unchanged images.';
   return `Its detections from confidence ${conf(at)} up, on the unchanged images${bestConf !== null ? '.' : ': an older FOLO graded it, and running the benchmark again shows every detection.'}`;
 }
-
-export const lowerConfidence = (threshold: number, bestConf: number | null) =>
-  Math.max(0.05, Math.round((bestConf !== null && bestConf < threshold ? bestConf : threshold - 0.2) * 100) / 100);
-
+export const lowerConfidence = (threshold: number, bestConf: number | null) => Math.max(0.05, Math.round((bestConf !== null && bestConf < threshold ? bestConf : threshold - 0.2) * 100) / 100);
 export function roundToTotal(values: readonly (number | null)[], total: number, decimals = 1): (number | null)[] {
   const k = 10 ** decimals, raw = values.map((v) => (v === null ? null : v * k)), out = raw.map((v) => (v === null ? null : Math.floor(v)));
   let left = Math.round(total * k) - out.reduce<number>((s, v) => s + (v ?? 0), 0);
-  for (const { i } of raw.map((v, i) => ({ i, rem: v === null ? -1 : v - Math.floor(v) })).filter((x) => x.rem >= 0).sort((a, b) => b.rem - a.rem)) {
-    if (left-- <= 0) break;
-    out[i] = out[i]! + 1;
-  }
+  for (const { i } of raw.map((v, i) => ({ i, rem: v === null ? -1 : v - Math.floor(v) })).filter((x) => x.rem >= 0).sort((a, b) => b.rem - a.rem)) { if (left-- <= 0) break; out[i] = out[i]! + 1; }
   return out.map((v) => (v === null ? null : v / k));
 }
-
 export function loopErrorField(e: { code?: string; message?: string } | null | undefined, hasWeights: boolean): 'epochs' | 'imgsz' | 'weights' | 'arch' | null {
   if (!e?.code) return null;
   const m = (e.message ?? '').toLowerCase();

@@ -91,23 +91,16 @@ export const toDataset = (s: MockDatasetSpec, now: number, withStats: boolean): 
 
 export function indices(s: MockDatasetSpec, split: Split | undefined, cls: number | undefined): number[] | null {
   if (split === undefined && cls === undefined) return null;
-  const key = `${split ?? ''}|${cls ?? ''}`;
-  const byKey = filterCache(s);
-  const hit = byKey.get(key);
+  const key = `${split ?? ''}|${cls ?? ''}`, byKey = filterCache(s), hit = byKey.get(key);
   if (hit) return hit;
-  const out: number[] = [];
-  const lo = split ? splitOffset(s, split) : 0;
-  const hi = split ? lo + s.splits[split] : total(s);
+  const out: number[] = [], lo = split ? splitOffset(s, split) : 0, hi = split ? lo + s.splits[split] : total(s);
   for (let i = lo; i < hi; i++) if (cls === undefined || image(s, i).boxes.some((b) => b.class === cls)) out.push(i);
-  byKey.set(key, out);
-  return out;
+  return byKey.set(key, out), out;
 }
 
 export const issues: (s: MockDatasetSpec) => DatasetIssue[] = memoWeak((s) => {
-  const r = rng(seedOf(s) ^ 0x51ed);
-  const n = total(s);
+  const r = rng(seedOf(s) ^ 0x51ed), n = total(s), out: { i: number; issue: DatasetIssue }[] = [];
   const labelOf = (file: string) => file.replace(/^images\//, 'labels/').replace(/\.[a-z]+$/, '.txt');
-  const out: { i: number; issue: DatasetIssue }[] = [];
   const BROKEN: [DatasetIssue['kind'], (l: number) => string][] = [
     ['broken_label', (l) => `line ${l}: expected 5 values (class cx cy w h), found 4`],
     ['class_overflow', () => `class id ${s.classes.length + 2} is out of range (${s.classes.length} classes)`],
@@ -122,14 +115,10 @@ export const issues: (s: MockDatasetSpec) => DatasetIssue[] = memoWeak((s) => {
     out.push({ i, issue: { kind: 'clipped_box', severity: 'warning', file: labelOf(image(s, i).file), line, message: 'box extends 0.004 past the right edge; clipped on load', fix: `clip the box on line ${line} to the image` } });
   }
   if (n > 2) {
-    const a = Math.floor(r() * (n - 1));
-    const b = Math.min(n - 1, a + 1 + Math.floor(r() * (n - a - 1)));
+    const a = Math.floor(r() * (n - 1)), b = Math.min(n - 1, a + 1 + Math.floor(r() * (n - a - 1)));
     out.push({ i: b, issue: { kind: 'duplicate_image', severity: 'warning', file: image(s, b).file, line: null, message: `same bytes as ${image(s, a).file}`, fix: `remove this copy (and its label file); keep ${image(s, a).file}` } });
   }
-  for (let i = 0; i < n; i++) {
-    const img = image(s, i);
-    if (img.boxes.length === 0) out.push({ i, issue: { kind: 'empty_image', severity: 'info', file: img.file, line: null, message: 'no boxes (a background image)' } });
-  }
+  for (let i = 0; i < n; i++) { const img = image(s, i); if (!img.boxes.length) out.push({ i, issue: { kind: 'empty_image', severity: 'info', file: img.file, line: null, message: 'no boxes (a background image)' } }); }
   return out.sort((x, y) => x.i - y.i).map((o) => o.issue);
 });
 
@@ -207,16 +196,13 @@ export function synthEvaluation(input: EvaluationInput): Evaluation {
   });
   const curves = perClass.map((c, i) => prCurve(c.ap50, c.recall, rng(seed + 101 + i * 7919)).map((y, j) => ({ x: j / GRID, y })));
   const meanCurve = Array.from({ length: GRID + 1 }, (_, i) => ({ x: i / GRID, y: r4(mean(curves.map((cv) => cv[i]!.y))) }));
-  const confusion = Array.from({ length: n + 1 }, () => new Array<number>(n + 1).fill(0));
-  const r = rng(seed + 43);
+  const confusion = Array.from({ length: n + 1 }, () => new Array<number>(n + 1).fill(0)), r = rng(seed + 43);
   const groups = input.classes.map((name) => LOOKALIKES.findIndex((g) => g.includes(name)));
   for (let t = 0; t < n; t++) {
-    const tp = Math.round(instances[t]! * perClass[t]!.recall);
+    const tp = Math.round(instances[t]! * perClass[t]!.recall), missed = instances[t]! - tp;
     confusion[t]![t] = tp;
-    const missed = instances[t]! - tp;
     const weights = input.classes.map((_, p) => (p === t ? 0 : groups[t]! >= 0 && groups[t] === groups[p] ? 1 + r() : r() < 2.5 / Math.max(2, n) ? 0.25 * r() : 0));
-    const wsum = weights.reduce((a, b) => a + b, 0);
-    const share = wsum > 0 ? (groups[t]! >= 0 ? 0.42 : 0.18) : 0;
+    const wsum = weights.reduce((a, b) => a + b, 0), share = wsum > 0 ? (groups[t]! >= 0 ? 0.42 : 0.18) : 0;
     let confused = 0;
     if (wsum > 0) for (let p = 0; p < n; p++) if (p !== t) { const k = Math.round((missed * share * weights[p]!) / wsum); confusion[t]![p] = k; confused += k; }
     confusion[t]![n] = Math.max(0, missed - confused);
@@ -224,8 +210,7 @@ export function synthEvaluation(input: EvaluationInput): Evaluation {
   for (let p = 0; p < n; p++) {
     let [predicted, wrongClass] = [0, 0];
     for (let t = 0; t < n; t++) { predicted += confusion[t]![p]!; if (t !== p) wrongClass += confusion[t]![p]!; }
-    const prec = perClass[p]!.precision;
-    confusion[n]![p] = Math.max(0, Math.round((predicted * (1 - prec)) / Math.max(0.05, prec)) - wrongClass);
+    confusion[n]![p] = Math.max(0, Math.round((predicted * (1 - perClass[p]!.precision)) / Math.max(0.05, perClass[p]!.precision)) - wrongClass);
   }
   return { perClass: perClass.map((c, i) => ({ ...c, instances: instances[i]! })), curves, mean: meanCurve, confusion };
 }

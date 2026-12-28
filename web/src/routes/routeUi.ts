@@ -1,33 +1,46 @@
 // Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, and URL list sync.
-import { computed, effect, MediaQuery, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
+import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
-import { media } from '$lib/design/tokens';
+import type { SystemInfo } from '$lib/api/types';
+import { probeWasm, servedBy, wasmFromFeatures, wasmFromSystem } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
+import { usePhone } from '$lib/ui/internal';
 import type { MenuItem } from '$lib/ui/Menu';
 import { toast } from '$lib/ui/toast';
 
-/** Reactive phone-breakpoint media query (`media.phone`, defaulting false). */
-export const usePhone = () => new MediaQuery(media.phone, false);
-/** Reactive system-info resource from the active hub API. */
+export { usePhone };
 export const useSystem = () => new Resource((s) => hub.api.system(s));
-/** Computed string route parameter (default `id`). */
 export const useRouteParam = (key = 'id') => computed(() => router.route.params[key] ?? '');
 
-/** Shallow equality check for flat records (e.g. filter count maps). */
+/** Probes in-browser WASM runtime availability from server features or static HEAD probe. */
+export function useWasmProbe(system: Resource<SystemInfo>, opts?: { listenOnline?: boolean; needRealWasm?: () => boolean }) {
+  const probed = signal<boolean | null>(null);
+  const servedHere = computed(() => hub.api.mock || servedBy(hub.serverUrl));
+  const fromServer = computed(() => wasmFromSystem(system.data, servedHere.get()) ?? (hub.api.mock ? null : wasmFromFeatures(hub.features, servedHere.get())));
+  effect(() => {
+    if (hub.mode === 'connecting') return;
+    if (hub.api.mock ? !opts?.needRealWasm?.() : fromServer.get() !== null || (servedHere.get() && system.loading)) return;
+    let live = true;
+    const ask = () => void probeWasm().then((v) => live && probed.set(v));
+    ask();
+    if (opts?.listenOnline) window.addEventListener('online', ask);
+    return () => { live = false; if (opts?.listenOnline) window.removeEventListener('online', ask); };
+  });
+  return { probed, fromServer };
+}
+
 export function shallowEqual<T extends Record<string, unknown>>(a: T, b: T): boolean {
   const ka = Object.keys(a), kb = Object.keys(b);
   return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && Object.is(a[k], b[k]));
 }
 
-/** Standard Export CSV / Export JSON menu item pair. */
 export const exportMenuItems = (icon: MenuItem['icon'], onExport: (format: 'csv' | 'json') => void): MenuItem[] => [
   { label: 'Export CSV', icon, onclick: () => onExport('csv') },
   { label: 'Export JSON', icon, onclick: () => onExport('json') },
 ];
 
-/** Runs `onVisible` whenever the document returns to visible while connected (and optionally on window focus). */
 export function useVisibilityRefresh(onVisible: () => void, opts?: { focus?: boolean }): void {
   effect(() => {
     const run = () => { if (document.visibilityState === 'visible' && hub.mode !== 'connecting') onVisible(); };
@@ -37,48 +50,40 @@ export function useVisibilityRefresh(onVisible: () => void, opts?: { focus?: boo
   });
 }
 
-/** Copies `text` to the clipboard and shows a success or error toast. */
-export async function copyWithToast(text: string, okTitle: string, failTitle = 'Could not copy', detail?: string): Promise<boolean> {
+export async function copyWithToast(text: string, okTitle: string, failTitle = 'Could not copy', detail?: string, opts?: { key?: string; failDetail?: string; isAlive?: () => boolean }): Promise<boolean> {
+  const toastOpts = opts?.key ? { key: opts.key } : undefined;
   try {
     await navigator.clipboard.writeText(text);
-    if (detail !== undefined) toast.success(okTitle, detail);
+    if (opts?.isAlive && !opts.isAlive()) return true;
+    if (toastOpts) toast.success(okTitle, detail, undefined, toastOpts);
+    else if (detail !== undefined) toast.success(okTitle, detail);
     else toast.success(okTitle);
     return true;
   } catch (err) {
-    toast.error(err, failTitle);
+    if (!opts?.isAlive || opts.isAlive()) {
+      const cause = opts?.failDetail ? new Error(opts.failDetail) : err;
+      if (toastOpts) toast.error(cause, failTitle, toastOpts);
+      else toast.error(cause, failTitle);
+    }
     return false;
   }
 }
 
-/** Returns `v` when it is a finite number, else `null`. */
 export const finite = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-
-/** Escapes Markdown table cell / heading characters and collapses newlines. */
 export const escMd = (s: string): string => s.replace(/[\r\n]+/g, ' ').replace(/[\\|`*_~[\]<>&]/g, '\\$&');
-
-/** Strips line breaks from a URL `q` search param. */
 export const cleanQuery = (q: URLSearchParams): string => (q.get('q') ?? '').replace(/[\r\n]+/g, '');
-
-/** Reads an enum query param against `valid`, falling back to `fallback`. */
 export const readEnum = <T extends string>(raw: string | null, valid: readonly T[], fallback: T): T =>
   raw && valid.includes(raw as T) ? (raw as T) : fallback;
 
-/** Copies query params from `preserve`, omitting keys in `own`. */
 export function copyParams(preserve: URLSearchParams | undefined, own: readonly string[]): URLSearchParams {
   const q = new URLSearchParams();
   if (preserve) for (const [k, v] of preserve.entries()) if (!own.includes(k)) q.append(k, v);
   return q;
 }
 
-/** Formats a standard 0-match filter summary for list routes. */
-export function emptySummaryText(kind: string | null, term: string, noun: string, noneSuffix: string, fallback: string): string {
-  return kind && term ? `No ${kind} ${noun} match "${term}".`
-    : kind ? `No ${kind} ${noun} ${noneSuffix}`
-    : term ? `No ${noun} match "${term}".`
-    : fallback;
-}
+export const emptySummaryText = (kind: string | null, term: string, noun: string, noneSuffix: string, fallback: string): string =>
+  kind && term ? `No ${kind} ${noun} match "${term}".` : kind ? `No ${kind} ${noun} ${noneSuffix}` : term ? `No ${noun} match "${term}".` : fallback;
 
-/** Stable sort placing null keys last in either direction, tie-breaking by `tie(a, b)`. */
 export function sortByKey<T>(items: readonly T[], keyOf: (item: T) => number | string | null, dir: 'asc' | 'desc', tie: (a: T, b: T) => number): T[] {
   const sign = dir === 'asc' ? 1 : -1;
   return items.map((item, i) => ({ item, i, k: keyOf(item) })).sort((a, b) => {
@@ -87,24 +92,20 @@ export function sortByKey<T>(items: readonly T[], keyOf: (item: T) => number | s
   }).map((x) => x.item);
 }
 
-/** Formats an ISO timestamp in local 24h time for tooltips, or undefined if invalid. */
 export function exactTime(iso: string | null | undefined): string | undefined {
   if (!iso) return undefined;
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? undefined : d.toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
-/** Reactive epoch-ms clock ticking every `every` ms while mounted. */
 export function tickingNow(every = 30_000) {
   const now = signal(Date.now());
   effect(() => { const t = setInterval(() => now.set(Date.now()), every); return () => clearInterval(t); });
   return now;
 }
 
-/** Live check for `hub.mode === 'connecting'` (avoids TypeScript narrowing across `await`). */
 export const isHubConnecting = () => hub.mode === 'connecting';
 
-/** Calls `onReset` whenever `hub.epoch` or `hub.mode === 'connecting'` changes after initial mount. */
 export function watchHubReset(onReset: (epoch: number, connecting: boolean) => void) {
   let prevEpoch = untrack(() => hub.epoch), prevConnecting = untrack(() => hub.mode === 'connecting');
   effect(() => {
@@ -115,53 +116,47 @@ export function watchHubReset(onReset: (epoch: number, connecting: boolean) => v
   });
 }
 
-/** Input handler wiring an `<input>`/`<textarea>` value into a string signal. */
 export const onInput = (s: Signal<string>) => (e: Event) => s.set((e.currentTarget as HTMLInputElement).value);
 
-/** True when an open popover, modal, menu, tooltip, or G-chord should own Escape. */
 export function isEscapeBlocked(): boolean {
   let popoverOpen = false;
   try { popoverOpen = !!document.querySelector('[popover]:popover-open'); } catch { /* happy-dom */ }
   return gChord.peek() || popoverOpen || !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open');
 }
 
-/** Polite live-region announcement helper that re-triggers repeated messages cleanly. */
 export function useAnnounce() {
   const liveNote = signal('');
   let alive = true, seq = 0;
   onCleanup(() => { alive = false; seq++; });
   function announce(message: string) {
     const mySeq = ++seq;
-    if (liveNote.peek() === message) {
-      liveNote.set('');
-      queueMicrotask(() => alive && mySeq === seq && liveNote.set(message));
-    } else liveNote.set(message);
+    if (liveNote.peek() === message) { liveNote.set(''); queueMicrotask(() => alive && mySeq === seq && liveNote.set(message)); }
+    else liveNote.set(message);
   }
   return { liveNote, announce, isAlive: () => alive };
 }
 
-/** Auto-resetting boolean flag (e.g. "Copied") with automatic unmount cleanup. */
 export function useTimedFlag(ms = 1600) {
   const flag = signal(false);
   let timer: ReturnType<typeof setTimeout> | undefined, alive = true;
   onCleanup(() => { alive = false; clearTimeout(timer); timer = undefined; });
   const trigger = () => {
     if (!alive) return;
-    flag.set(true);
-    clearTimeout(timer);
+    flag.set(true); clearTimeout(timer);
     timer = setTimeout(() => { timer = undefined; if (alive) flag.set(false); }, ms);
   };
   return { flag, trigger, isAlive: () => alive };
 }
 
-/** Focuses a bound input element on the next microtask if still connected and enabled. */
 export function focusInput(el: Signal<HTMLInputElement | undefined>, isAlive: () => boolean = () => true): void {
   queueMicrotask(() => { const input = isAlive() ? el.peek() : undefined; if (input?.isConnected && !input.disabled) input.focus(); });
 }
 
-/** True when `err` is a 501 `not_implemented` API error from a server lacking an optional feature. */
-export const isNotImplemented = (err: unknown): boolean =>
-  err instanceof ApiError && err.status === 501 && err.code === 'not_implemented';
+export const isNotImplemented = (err: unknown): boolean => err instanceof ApiError && err.status === 501 && err.code === 'not_implemented';
+export const isFeatureUnsupported = (err: unknown): boolean => err instanceof ApiError && (err.status === 404 || (err.status === 501 && err.code === 'not_implemented'));
+export function onRowSelectKey(e: KeyboardEvent, select: () => void): void {
+  if (!e.defaultPrevented && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); select(); }
+}
 
 /** Syncs a route's `?add=<kind>` query parameter with a creation dialog's open state and active mode/kind. */
 export function useAddParamDialog<T extends string>(opts: {

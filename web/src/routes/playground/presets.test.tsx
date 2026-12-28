@@ -108,43 +108,35 @@ describe('Playground inference presets & latency-budget profiling', () => {
 
   it('discards old recommendations on edits, invalid budgets and cancelled re-profiles', async () => {
     const { api, target } = await openPlaygroundSample(pg, { path: '#/playground?model=folo-n' });
-    const controls = q(target, '[data-preset-profiler]');
-    click(btn(controls, /Auto-profile/));
+    const controls = q(target, '[data-preset-profiler]'); click(btn(controls, /Auto-profile/));
     const budget = q<HTMLInputElement>(controls, 'input[aria-label="Latency budget (ms)"]');
     const run = () => click(btn(controls, /Profile device/)), report = () => controls.querySelector('[data-profile-report]');
     setInput(budget, '100'); run(); await until(report, 'first report');
-    setInput(budget, '0.01');
-    expect([report(), controls.querySelector('.prof-pill')]).toEqual([null, null]);
+    setInput(budget, '0.01'); expect([report(), controls.querySelector('.prof-pill')]).toEqual([null, null]);
     run(); await until(() => controls.querySelector('.prof-tag.warn'), 'over budget');
-    setInput(budget, '0'); run();
-    expect([controls.querySelector('[role="alert"]')?.textContent, report()]).toEqual([expect.stringContaining('positive'), null]);
-    setInput(budget, '100');
-    expect(controls.querySelector('[role="alert"]')).toBeNull();
+    setInput(budget, '0'); run(); expect([controls.querySelector('[role="alert"]')?.textContent, report()]).toEqual([expect.stringContaining('positive'), null]);
+    setInput(budget, '100'); expect(controls.querySelector('[role="alert"]')).toBeNull();
     run(); await until(report, 'new report');
     const gate = makeDeferred<Awaited<ReturnType<typeof api.profileModel>>>(), late = await api.profileModel('folo-n', { budget_ms: 100 });
     vi.spyOn(api, 'profileModel').mockImplementationOnce(() => gate.promise);
     run(); expect(report()).toBeNull();
-    click(btn(controls, /^Cancel$/));
-    gate.resolve(late); await gate.promise; flush();
+    click(btn(controls, /^Cancel$/)); gate.resolve(late); await gate.promise; flush();
     expect([report(), controls.querySelector('.prof-pill')]).toEqual([null, null]);
   });
 
   it('uses legacy capabilities in the no-throughput mock', async () => {
-    const { target, predictSpy } = await openPlaygroundSample(pg, { scenario: 'no-throughput', features: null });
-    const controls = q(target, '[data-preset-controls]');
+    const { target, predictSpy } = await openPlaygroundSample(pg, { scenario: 'no-throughput', features: null }), controls = q(target, '[data-preset-controls]');
     expect(btn(controls, /^Balanced$/).disabled).toBe(true);
     click(btn(controls, /Auto-profile/));
     expect([btn(controls, /Profile device/).disabled, predictSpy.mock.calls.at(-1)?.[1].preset]).toEqual([true, undefined]);
   });
 
   it('resolves mock tiers and sends checkpoint defaults or overrides through SAHI and TTA', async () => {
-    const api = makeLiveApi(['inference_presets', 'predict_options']);
-    hub.api = api;
+    const api = makeLiveApi(['inference_presets', 'predict_options']); hub.api = api;
     const model = (await api.models()).find((m) => m.id === 'm_shapes_n')!;
     expect(mockEffectiveInference(model, 'predict', { preset: 'accurate' })).toMatchObject({ checkpoint_profile: 'custom_o2m', score: 'dfl-loop', iou: 0.78 });
     expect(mockEffectiveInference({ ...model, arch: 'folo2-n' }, 'predict', { preset: 'accurate' })).toMatchObject({ checkpoint_profile: 'iou_head', score: 'none', iou: 0.7 });
-    const spy = vi.spyOn(api, 'predict').mockImplementation(async (_, opts) => makePred([], { effective: mockEffectiveInference(model, 'predict', opts) }));
-    const engine = new BrowserEngine();
+    const spy = vi.spyOn(api, 'predict').mockImplementation(async (_, opts) => makePred([], { effective: mockEffectiveInference(model, 'predict', opts) })), engine = new BrowserEngine();
     for (const mode of ['sahi', 'tta'] as const) for (const iouOverride of [null, 0.7]) {
       const p = await askWithFloors({ engine, model: model.id, source: makeFileSource('test.png'), on: 'server', file: null, conf: 0.25, iouOverride,
         inference: { ...DEFAULT_INFERENCE_CONFIG, preset: 'accurate', mode }, signal: new AbortController().signal });
@@ -157,24 +149,17 @@ describe('Playground inference presets & latency-budget profiling', () => {
   });
 
   it('clears Standard profiles and blocks profiling for SAHI and TTA while retaining the preset IoU hint', async () => {
-    const features = ['predict_options', 'inference_presets', 'inference_profile'], api = makeLiveApi(features);
-    api.imageUrl = async () => PNG_1X1;
-    const spy = vi.spyOn(api, 'profileModel');
-    const { target } = await openPlaygroundSample(pg, { api, mode: 'live', features, path: '#/playground?model=folo-n' });
-    const controls = q(target, '[data-preset-controls]');
-    click(btn(controls, /Auto-profile/));
-    click(q<HTMLButtonElement>(target, 'button.inf-toggle'));
+    const features = ['predict_options', 'inference_presets', 'inference_profile'], api = makeLiveApi(features); api.imageUrl = async () => PNG_1X1;
+    const spy = vi.spyOn(api, 'profileModel'), { target } = await openPlaygroundSample(pg, { api, mode: 'live', features, path: '#/playground?model=folo-n' });
+    const controls = q(target, '[data-preset-controls]'); click(btn(controls, /Auto-profile/)); click(q<HTMLButtonElement>(target, 'button.inf-toggle'));
     const modes = q(target, '[role="radiogroup"][aria-label="Inference mode"]');
     for (const mode of ['SAHI', 'TTA']) {
-      click(btn(controls, /Profile device/));
-      await until(() => controls.querySelector('[data-profile-report]'), 'Standard profile');
+      click(btn(controls, /Profile device/)); await until(() => controls.querySelector('[data-profile-report]'), 'Standard profile');
       click(btn(modes, mode));
-      expect([btn(controls, /Profile device/).disabled, controls.textContent?.includes('Switch Inference to Standard'), controls.querySelector('[data-profile-report]'), controls.querySelector('.prof-pill')])
-        .toEqual([true, true, null, null]);
+      expect([btn(controls, /Profile device/).disabled, controls.textContent?.includes('Switch Inference to Standard'), controls.querySelector('[data-profile-report]'), controls.querySelector('.prof-pill')]).toEqual([true, true, null, null]);
       await until(() => controls.textContent?.includes('Preset uses IoU 0.78'), 'enhanced IoU hint');
       expect(controls.textContent).not.toContain('Preset uses IoU 1.00');
-      click(btn(modes, 'Standard'));
-      expect([controls.querySelector('[data-profile-report]'), btn(controls, /Profile device/).disabled]).toEqual([null, false]);
+      click(btn(modes, 'Standard')); expect([controls.querySelector('[data-profile-report]'), btn(controls, /Profile device/).disabled]).toEqual([null, false]);
     }
     expect(spy).toHaveBeenCalledTimes(2);
   });

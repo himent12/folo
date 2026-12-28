@@ -5,12 +5,12 @@ import type { Scenario } from '$lib/api/mock';
 import type { Dataset, DatasetImage, DatasetImagesQuery, DatasetStats } from '$lib/api/types';
 import { toast } from '$lib/ui/toast';
 import {
-  captureDownloads as baseCaptureDownloads, click, deferred, findByText, pressKey, qa,
+  captureDownloads as baseCaptureDownloads, click, deferred, findByText, pressKey, qa, radio,
   stubClientSize, stubClipboard as stubClip, stubMatchMedia, typeIn, until, useRouteDom,
 } from '../routeTestHarness.testing';
 import { PAGE } from './ImageGrid';
 
-export { click, deferred, pressKey, qa, stubClientSize, typeIn as typeInput, until };
+export { click, deferred, pressKey, qa, radio, stubClientSize, typeIn as typeInput, until };
 
 export type DatasetDomEnv = ReturnType<typeof useDatasetDom>;
 
@@ -26,7 +26,6 @@ export function useDatasetDom(opts: { scenario?: Scenario; latency?: number } = 
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
 export const submitForm = (form: HTMLFormElement = q<HTMLFormElement>('form')) => { form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); flushSync(); };
 export const button = (match: string | RegExp, root: ParentNode = document) => findByText(root, match, 'button');
-export const radio = (match: string | RegExp, root: ParentNode = document) => findByText(root, match, '[role="radio"]');
 export const captureDownloads = (_env?: DatasetDomEnv) => baseCaptureDownloads('blob:test/', { strictDownload: true });
 export const stubClipboard = (_env?: DatasetDomEnv) => stubClip();
 

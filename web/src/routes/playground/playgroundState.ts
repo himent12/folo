@@ -9,12 +9,13 @@ import {
 } from '$lib/api/types';
 import { archFamily, archScaleRank } from '$lib/arch';
 import { sentence } from '$lib/format';
-import { hasWebGpu, inferenceShortTag, NO_WASM, probeWasm, servedBy, wasmFromFeatures, wasmFromSystem, type BrowserEngine } from '$lib/inference/browser';
+import { hasWebGpu, inferenceShortTag, NO_WASM, type BrowserEngine } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { betterModel, modelChoices, scoreContext } from '$lib/scoreSummary';
 import { watched } from '$lib/shell/runList';
 import { toast } from '$lib/ui/toast';
 import { noDatasetsYet, refreshOnDatasetChange } from '../firstStep';
+import { useSystem, useWasmProbe } from '../routeUi';
 import { isVideoFile } from './media';
 import { hasPerClassConf, perClassConfForExport } from './perClassConf';
 import { BACKEND_NAME, DEFAULTS, isEngineSuppressed, looksLikeFolo, playgroundEffective, sourceImageKey, type Det, type RunOn, type Source } from './predict';
@@ -252,19 +253,8 @@ export function useModelCatalog(onSyncUrl: (id: string) => void) {
 // --- Browser WASM probing & local `.folo` weights picker ---
 
 export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => boolean) {
-  const webgpu = hasWebGpu(), system = new Resource((s) => hub.api.system(s)), probed = signal<boolean | null>(null);
-  const servedHere = computed(() => hub.api.mock || servedBy(hub.serverUrl));
-  const fromServer = computed(() => wasmFromSystem(system.data, servedHere.get()) ?? (hub.api.mock ? null : wasmFromFeatures(hub.features, servedHere.get())));
-
-  effect(() => {
-    if (hub.mode === 'connecting') return;
-    if (hub.api.mock ? !needRealWasm?.() : fromServer.get() !== null || (servedHere.get() && system.loading)) return;
-    let live = true;
-    const askProbe = () => void probeWasm().then((v) => live && probed.set(v));
-    askProbe(); window.addEventListener('online', askProbe);
-    return () => { live = false; window.removeEventListener('online', askProbe); };
-  });
-
+  const webgpu = hasWebGpu(), system = useSystem();
+  const { probed, fromServer } = useWasmProbe(system, { listenOnline: true, needRealWasm });
   const wasm = computed(() => fromServer.get() ?? (hub.api.mock ? (system.data ? false : null) : probed.get()));
   const browserOff = computed(() => (wasm.get() === false ? NO_WASM : null));
   const trackerBrowserOff = computed(() => browserOff.get() ?? (hub.api.mock && needRealWasm?.() && probed.get() !== true ? NO_WASM : null));
@@ -273,11 +263,7 @@ export function useWasmAvailability(runOn: Signal<RunOn>, needRealWasm?: () => b
   const runOnNote = computed(() => (!browserOff.get() && !webgpu ? 'No WebGPU in this browser' : null));
   const serverPredictOptions = computed(() =>
     hub.api.mock || hub.serverMock === true || hub.offline ? false : (hub.features !== null ? hub.features.includes('predict_options') : !!system.data?.features?.includes('predict_options')));
-  const hasServerFeature = (feat: string) => computed(() => {
-    if (hub.offline) return false;
-    const feats = hub.features ?? system.data?.features ?? null;
-    return feats === null || feats.includes(feat);
-  });
+  const hasServerFeature = (feat: string) => computed(() => !hub.offline && ((hub.features ?? system.data?.features ?? null)?.includes(feat) ?? true));
   return {
     system, webgpu, browserOff, trackerBrowserOff, runOnNote, serverPredictOptions,
     serverPresets: hasServerFeature(FEATURE_INFERENCE_PRESETS), serverProfile: hasServerFeature(FEATURE_INFERENCE_PROFILE),

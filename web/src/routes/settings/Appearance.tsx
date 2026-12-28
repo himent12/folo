@@ -11,6 +11,7 @@ import { themes as builtins } from '$lib/design/tokens';
 import { prefs, type ThemePref } from '$lib/prefs';
 import Button from '$lib/ui/Button';
 import Ident from '$lib/ui/Ident';
+import { observeResize } from '$lib/ui/internal';
 import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
@@ -89,11 +90,11 @@ export default function Appearance() {
         const cs = getComputedStyle(s), pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
         room.set({ px: s.clientWidth - pad, font: `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}` });
       };
-      const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
-      ro?.observe(node); if (!ro) measure();
+      const off = observeResize(node, measure);
+      if (typeof ResizeObserver === 'undefined') measure();
       const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
       fonts?.addEventListener?.('loadingdone', measure);
-      return { destroy: () => { ro?.disconnect(); fonts?.removeEventListener?.('loadingdone', measure); } };
+      return { destroy: () => { off(); fonts?.removeEventListener?.('loadingdone', measure); } };
     };
     const whole = computed(() => { const r = room.get(), name = options.get().find((o) => o.value === value.get())?.label; return r && name && textWidth(name, r.font) > r.px + 1 ? name : null; });
     return (

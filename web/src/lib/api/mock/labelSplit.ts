@@ -31,23 +31,14 @@ const valCount = (n: number, frac: number): number => (n <= 1 || frac <= 0 ? 0 :
 
 function validateClipList(raw: readonly string[] | undefined, field: string): Set<string> {
   const clips = new Set<string>();
-  for (const item of raw ?? []) {
-    const trimmed = item.trim();
-    if (!trimmed) throw badBody(`field \`${field}\`: clip names must not be empty`);
-    clips.add(trimmed);
-  }
+  for (const item of raw ?? []) { const t = item.trim(); if (!t) throw badBody(`field \`${field}\`: clip names must not be empty`); clips.add(t); }
   return clips;
 }
-
 function clipsOf(items: readonly SplitCandidateImage[], untimedOnly = false): Set<string> {
   const clips = new Set<string>();
-  for (const im of items) {
-    const clip = clipOf(im);
-    if (clip !== null && (!untimedOnly || timestampOf(im) === null)) clips.add(clip);
-  }
+  for (const im of items) { const clip = clipOf(im); if (clip !== null && (!untimedOnly || timestampOf(im) === null)) clips.add(clip); }
   return clips;
 }
-
 function retainInPlace<T>(arr: T[], pred: (item: T) => boolean): number {
   let write = 0;
   for (const item of arr) if (pred(item)) arr[write++] = item;
@@ -55,10 +46,8 @@ function retainInPlace<T>(arr: T[], pred: (item: T) => boolean): number {
   arr.length = write;
   return dropped;
 }
-
 function pickValClips(clipCounts: ReadonlyMap<string, number>, total: number, targetVal: number): Set<string> {
-  const remaining = [...clipCounts.entries()].sort((a, b) => cmpAscii(a[0], b[0]));
-  const chosen = new Set<string>();
+  const remaining = [...clipCounts.entries()].sort((a, b) => cmpAscii(a[0], b[0])), chosen = new Set<string>();
   let valTotal = 0;
   while (true) {
     let bestIdx = -1, bestDiff = Infinity, bestName = '';
@@ -71,20 +60,13 @@ function pickValClips(clipCounts: ReadonlyMap<string, number>, total: number, ta
     if (bestIdx < 0) break;
     const [name, count] = remaining[bestIdx]!, nextTotal = valTotal + count;
     if (chosen.size > 0 && Math.abs(nextTotal - targetVal) >= Math.abs(valTotal - targetVal)) break;
-    remaining.splice(bestIdx, 1);
-    chosen.add(name);
-    valTotal = nextTotal;
+    remaining.splice(bestIdx, 1); chosen.add(name); valTotal = nextTotal;
     if (valTotal >= targetVal) break;
   }
   return chosen;
 }
-
 // Move selected frames out of the training pool, preserving order on both sides.
-function takeValidation<T>(pool: T[], selected: (item: T) => boolean): T[] {
-  const val: T[] = [];
-  retainInPlace(pool, (item) => (!selected(item) ? true : (val.push(item), false)));
-  return val;
-}
+function takeValidation<T>(pool: T[], selected: (item: T) => boolean): T[] { const val: T[] = []; retainInPlace(pool, (item) => (!selected(item) ? true : (val.push(item), false))); return val; }
 
 function temporalValidation<T extends SplitCandidateImage>(pool: T[], fraction: number, warnings: string[]): T[] {
   if (fraction === 0) return [];
@@ -186,53 +168,34 @@ function isNearDuplicate(a: SplitCandidateImage, b: SplitCandidateImage, maxDhas
   if (maxDhash === null) return false;
   const [ha, hb] = [dhashOf(a), dhashOf(b)];
   if (ha === null || hb === null || hammingDistance(ha, hb) > maxDhash) return false;
-  return useLocalLuma && a.lumaGrid?.length === LUMA_GRID_LEN && b.lumaGrid?.length === LUMA_GRID_LEN
-    ? lumaGridsNearDuplicate(a.lumaGrid, b.lumaGrid)
-    : true;
+  return useLocalLuma && a.lumaGrid?.length === LUMA_GRID_LEN && b.lumaGrid?.length === LUMA_GRID_LEN ? lumaGridsNearDuplicate(a.lumaGrid, b.lumaGrid) : true;
 }
-
 function deduplicateSplits<T extends SplitCandidateImage>(train: T[], val: T[], test: T[], maxDhash: number | null, useLocalLuma: boolean): number {
   // Match Rust `splits/luma.rs`: protect untouched `test` first, then `train`, then `val`.
   const kept: T[] = [];
   let dropped = 0;
-  for (const slice of [test, train, val]) {
-    dropped += retainInPlace(slice, (im) => (kept.some((k) => isNearDuplicate(im, k, maxDhash, useLocalLuma)) ? false : (kept.push(im), true)));
-  }
+  for (const slice of [test, train, val]) dropped += retainInPlace(slice, (im) => (kept.some((k) => isNearDuplicate(im, k, maxDhash, useLocalLuma)) ? false : (kept.push(im), true)));
   return dropped;
 }
-
 function minCrossSplit<T>(train: readonly T[], val: readonly T[], test: readonly T[], measure: (a: T, b: T) => number | null): number | null {
   let best: number | null = null;
-  for (const [left, right] of [[train, val], [train, test], [val, test]] as const) {
-    for (const a of left) {
-      for (const b of right) {
-        const d = measure(a, b);
-        if (d !== null && (best === null || d < best)) best = d;
-      }
-    }
-  }
+  for (const [left, right] of [[train, val], [train, test], [val, test]] as const)
+    for (const a of left) for (const b of right) { const d = measure(a, b); if (d !== null && (best === null || d < best)) best = d; }
   return best;
 }
 
 /** Evaluates a labeling job's images under `LabelDatasetRequest` rules without mutating job state. */
 export function planMockLabelSplit<T extends SplitCandidateImage>(images: readonly T[], body: LabelDatasetRequest): PlannedMockSplit<T> {
-  const valFraction = body.val_fraction ?? 0.2;
+  const valFraction = body.val_fraction ?? 0.2, strategy: LabelSplitStrategy = body.split_strategy ?? 'random';
   if (!Number.isFinite(valFraction) || valFraction < 0 || valFraction > 0.5) throw badBody('field `val_fraction`: between 0 and 0.5');
-  const strategy: LabelSplitStrategy = body.split_strategy ?? 'random';
-  if (strategy !== 'random' && strategy !== 'temporal_blocks') {
-    throw badBody(`field \`split_strategy\`: unknown variant \`${String(strategy)}\`, expected \`random\` or \`temporal_blocks\``);
-  }
-  const guardGapS = body.guard_gap_s ?? null;
+  if (strategy !== 'random' && strategy !== 'temporal_blocks') throw badBody(`field \`split_strategy\`: unknown variant \`${String(strategy)}\`, expected \`random\` or \`temporal_blocks\``);
+  const guardGapS = body.guard_gap_s ?? null, dedupDhash = body.dedup_dhash_distance ?? null, temporal = strategy === 'temporal_blocks';
   if (guardGapS !== null) {
     if (!Number.isFinite(guardGapS) || guardGapS < 0 || guardGapS > 86_400) throw badBody('field `guard_gap_s`: must be a finite number in 0..=86400');
-    if (strategy !== 'temporal_blocks') throw badBody('guard_gap_s requires split_strategy "temporal_blocks"');
+    if (!temporal) throw badBody('guard_gap_s requires split_strategy "temporal_blocks"');
   }
-  const dedupDhash = body.dedup_dhash_distance ?? null;
-  if (dedupDhash !== null && (!Number.isInteger(dedupDhash) || dedupDhash < 0 || dedupDhash > 64)) {
-    throw badBody('field `dedup_dhash_distance`: integer between 0 and 64');
-  }
+  if (dedupDhash !== null && (!Number.isInteger(dedupDhash) || dedupDhash < 0 || dedupDhash > 64)) throw badBody('field `dedup_dhash_distance`: integer between 0 and 64');
   const valClips = validateClipList(body.val_clips, 'val_clips'), testClips = validateClipList(body.test_clips, 'test_clips');
-  const temporal = strategy === 'temporal_blocks';
   if ((valClips.size || testClips.size) && !temporal) throw badBody('val_clips and test_clips require split_strategy "temporal_blocks"');
   for (const clip of testClips) if (valClips.has(clip)) throw badBody(`clip '${clip}' cannot be listed in both val_clips and test_clips`);
 

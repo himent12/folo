@@ -63,19 +63,16 @@ export function capabilities(scenario: Scenario): Capabilities {
 
 // ---------- throughput & run estimation ----------
 
-const CPU_NAME = 'AMD Ryzen 9 7950X 16-Core Processor';
-const ARCHES: Arch[] = ['folo-n', 'folo-s', 'folo-m', 'folo-l', 'folo-x'];
+const CPU_NAME = 'AMD Ryzen 9 7950X 16-Core Processor', ARCHES: Arch[] = ['folo-n', 'folo-s', 'folo-m', 'folo-l', 'folo-x'];
+const refNote = (what: string, cpu: boolean) => `docs/BENCHMARKS.md: ${what} on ${cpu ? 'an i7-14700KF, scaled by compute; not measured on this device' : 'an RTX 4080 SUPER, scaled by compute to other sizes'}`;
 const REF_NOTES = {
-  trainGpu: 'docs/BENCHMARKS.md: FOLO trainer, COCO train2017 (50 epochs, batch 16) on an RTX 4080 SUPER, scaled by compute to other sizes',
-  trainCpu: 'docs/BENCHMARKS.md: FOLO trainer on an i7-14700KF, scaled by compute; not measured on this device',
-  inferGpu: 'docs/BENCHMARKS.md: end to end, batch 1, on an RTX 4080 SUPER, scaled by compute to other sizes',
-  inferCpu: 'docs/BENCHMARKS.md: end to end, batch 1, on an i7-14700KF, scaled by compute; not measured on this device',
+  trainGpu: refNote('FOLO trainer, COCO train2017 (50 epochs, batch 16)', false), trainCpu: refNote('FOLO trainer', true),
+  inferGpu: refNote('end to end, batch 1', false), inferCpu: refNote('end to end, batch 1', true),
 };
 const REF_E2E_640: Record<Arch, number> = {
   'folo-n': 5.18, 'folo-s': 7.87, 'folo-m': 11.4, 'folo-l': 12.4, 'folo-x': 16.0,
   'folo2-n': 4.85, 'folo2-s': 7.42, 'folo2-m': 10.15, 'folo2-l': 12.2, 'folo2-x': 14.1,
 };
-
 const refTrainRate = (arch: Arch, imgsz: number, amp: boolean, cpu: boolean) => referenceRates(arch, imgsz, amp, cpu).mosaic;
 const refLatency = (arch: Arch, imgsz: number, f16: boolean, cpu: boolean): number =>
   cpu ? 26.9 * (compute(arch, imgsz) / compute('folo-n', 640)) ** 0.9 : REF_E2E_640[arch] * ((imgsz / 640) ** 2) ** 0.35 * (f16 ? 0.8 : 1);
@@ -100,7 +97,6 @@ function refInferRow(device: string, arch: Arch, imgsz: number, f16: boolean): I
     imgs_per_s: r1(1000 / ms), source: 'reference', samples: 0, updated: null, note: cpu ? REF_NOTES.inferCpu : REF_NOTES.inferGpu,
   };
 }
-
 const sameBase = (a: { device: string; measured_on: string; arch: Arch; imgsz: number }, b: { device: string; measured_on: string; arch: Arch; imgsz: number }) =>
   a.device === b.device && a.measured_on === b.measured_on && a.arch === b.arch && a.imgsz === b.imgsz;
 const sameTrain = (a: TrainThroughput, b: Pick<TrainThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'batch' | 'amp'>) => sameBase(a, b) && a.batch === b.batch && a.amp === b.amp;
@@ -147,11 +143,9 @@ class MockThroughput {
     const here = cloudGpu ?? (cpu ? CPU_NAME : GPU_NAME), amp = !!c.amp && !cpu;
     const rows = this.#training.filter((r) => r.source === 'measured' && r.device === device && r.measured_on === here && r.mosaic);
     const exact = rows.find((r) => r.arch === c.arch && r.imgsz === c.imgsz && r.batch === c.batch && r.amp === amp);
-
     let row: TrainThroughput, factor = 1, confidence: Confidence, spread: [number, number], source: ThroughputSource = 'measured', note: string;
     if (exact) {
-      row = exact;
-      const m = exact.mosaic!;
+      row = exact; const m = exact.mosaic!;
       confidence = exact.samples >= 3 ? 'high' : 'medium';
       spread = exact.samples >= 3 ? [Math.min(-0.1, m.imgs_per_s / m.high - 1), Math.max(0.1, m.imgs_per_s / m.low - 1)] : [-0.2, 0.3];
       note = `measured on this device with these settings: ${exact.samples} ${exact.probes === exact.samples ? 'probes' : 'epochs of runs'}`;
@@ -160,19 +154,16 @@ class MockThroughput {
       const dist = (r: TrainThroughput) => Math.abs(Math.log(compute(r.arch, r.imgsz) / target)) + (r.amp === amp ? 0 : 10) + Math.abs(Math.log(r.batch / c.batch)) * 0.01;
       const near = [...rows].sort((a, b) => dist(a) - dist(b))[0];
       if (near) {
-        row = near;
-        factor = refTrainRate(c.arch, c.imgsz, amp, cpu) / refTrainRate(near.arch, near.imgsz, near.amp, cpu);
+        row = near; factor = refTrainRate(c.arch, c.imgsz, amp, cpu) / refTrainRate(near.arch, near.imgsz, near.amp, cpu);
         const close = Math.max(target / compute(near.arch, near.imgsz), compute(near.arch, near.imgsz) / target) <= 4 && near.amp === amp;
         [confidence, spread] = close ? ['medium', [-0.25, 0.4]] : ['low', [-0.4, 0.8]];
         note = `carried over from ${near.arch} at ${near.imgsz} px, batch ${near.batch}${near.amp ? ', amp' : ''}, measured on this device, by the reference's ratio`;
       } else {
-        row = refTrainRow(device, c.arch, c.imgsz, amp);
-        [source, confidence, spread] = ['reference', 'low', referenceSpread(!cpu && !cloudGpu)];
+        row = refTrainRow(device, c.arch, c.imgsz, amp); [source, confidence, spread] = ['reference', 'low', referenceSpread(!cpu && !cloudGpu)];
         note = cloudGpu ? `FOLO's reference benchmarks (RTX 4080 SUPER), scaled to these settings; the ${cloudGpu} may be faster or slower`
           : cpu ? 'reference figures, not measured on this device' : 'reference figures (docs/BENCHMARKS.md) for this GPU model';
       }
     }
-
     const ref = referenceRates(c.arch, c.imgsz, amp, cpu);
     const [mosaicRate, closeRate, valRate, startup] = [row.mosaic!.imgs_per_s * factor, row.close_mosaic ? row.close_mosaic.imgs_per_s * factor : ref.close, row.val ? row.val.imgs_per_s * factor : ref.val, row.startup_s ?? REF_STARTUP_S];
     const cappedClose = closeMosaicEpochs(c.augment.close_mosaic, c.epochs), closeN = c.augment.mosaic <= 0 ? c.epochs : cappedClose, val = valImages > 0 ? valImages : trainImages;
@@ -181,13 +172,11 @@ class MockThroughput {
     const totalS = startup + phases.reduce((s, p) => s + p.epochs * p.epoch_s, 0);
     const vramRow = cpu ? undefined : rows.filter((r) => r.arch === c.arch && r.imgsz === c.imgsz && r.amp === amp && r.peak_vram_bytes).sort((a, b) => Math.abs(a.batch - c.batch) - Math.abs(b.batch - c.batch))[0];
     const vram = cpu ? null : vramRow ? vramRow.peak_vram_bytes! * (referenceVram(c.arch, c.imgsz, c.batch, amp) / referenceVram(c.arch, c.imgsz, vramRow.batch, amp)) : referenceVram(c.arch, c.imgsz, c.batch, amp);
-
     return {
       device, device_name: here, train_images: trainImages, val_images: val, batches_per_epoch: Math.ceil(trainImages / c.batch),
       epochs: c.epochs, phases, val_imgs_per_s: r1(valRate), startup_s: startup, est_epoch_s: r2((totalS - startup) / c.epochs),
       est_total_s: r1(totalS), est_total_s_low: r1(totalS * (1 + spread[0])), est_total_s_high: r1(totalS * (1 + spread[1])),
-      source, confidence,
-      basis: { source, arch: row.arch, imgsz: row.imgsz, batch: row.batch, amp: row.amp, measured_on: row.measured_on, samples: row.samples, updated: row.updated, exact: !!exact, note },
+      source, confidence, basis: { source, arch: row.arch, imgsz: row.imgsz, batch: row.batch, amp: row.amp, measured_on: row.measured_on, samples: row.samples, updated: row.updated, exact: !!exact, note },
       val_source: row.val && row.val.samples > 0 ? 'measured' : 'reference',
       est_peak_vram_bytes: vram === null ? null : Math.round(vram), vram_source: cpu ? null : vramRow ? 'measured' : 'reference', close_mosaic: cappedClose,
     };
@@ -341,30 +330,24 @@ export class MockServer {
   protected rlOn = () => this.scenario !== 'no-rl' && this.scenario !== 'no-throughput';
 
   // ---------- system ----------
-
   health(): Promise<Health> { return this.call(() => ({ status: 'ok' as const, version: '0.1.0', api: 'v1', mock: true }), 20); }
   #trainingHere = () => this.state.runs.some((p) => !p.cloud && progressAt(p, Date.now()).status === 'running');
-
   protected gpus(): SystemInfo['gpus'] {
-    const t = Date.now() / 1000;
-    const gpus: SystemInfo['gpus'] = [{ ordinal: 0, name: GPU_NAME, backend: this.scenario === 'no-tensor-cores' ? 'dx12' : 'vulkan', memory_bytes: 16 * 2 ** 30, util: this.#trainingHere() ? round(0.91 + 0.04 * smoothNoise(5, t / 2), 3) : 0.02 }];
+    const t = Date.now() / 1000, gpus: SystemInfo['gpus'] = [{ ordinal: 0, name: GPU_NAME, backend: this.scenario === 'no-tensor-cores' ? 'dx12' : 'vulkan', memory_bytes: 16 * 2 ** 30, util: this.#trainingHere() ? round(0.91 + 0.04 * smoothNoise(5, t / 2), 3) : 0.02 }];
     if (this.scenario === 'gpu-unplugged' && !this.state.unplugged) gpus.push({ ordinal: 1, name: 'NVIDIA GeForce RTX 3060', backend: 'vulkan', memory_bytes: 12 * 2 ** 30, util: 0 });
     return gpus;
   }
-
   #gpuPool(): GpuPool | undefined {
     if (this.scenario === 'empty' || this.scenario === 'no-throughput') return undefined;
     const peak = Math.round(5.31 * 2 ** 30);
     return this.#trainingHere() ? { device: 'gpu:0', live_bytes: Math.round(4.62 * 2 ** 30), cached_bytes: Math.round(0.88 * 2 ** 30), peak_live_bytes: peak } : { device: 'gpu:0', live_bytes: 0, cached_bytes: 0, peak_live_bytes: peak };
   }
-
   system(): Promise<SystemInfo> {
     return this.call(() => {
       const t = Date.now() / 1000, pool = this.#gpuPool();
       return {
         cpu: { name: CPU_NAME, threads: 32, util: round(0.27 + 0.08 * smoothNoise(3, t / 4), 3) },
-        memory: { used_bytes: Math.round((21.4 + 0.3 * smoothNoise(4, t / 9)) * 2 ** 30), total_bytes: 64 * 2 ** 30 },
-        gpus: this.gpus(),
+        memory: { used_bytes: Math.round((21.4 + 0.3 * smoothNoise(4, t / 9)) * 2 ** 30), total_bytes: 64 * 2 ** 30 }, gpus: this.gpus(),
         features: [
           ...(this.scenario === 'no-throughput' ? ['export_onnx_switches', 'queue_control', 'weights_onnx'] : ['export_onnx_switches', 'export_dynamic_axes', 'queue_control', 'weights_onnx', 'throughput', 'run_estimate', 'benchmark', 'run_cli', 'threshold_calibration', FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FOLO2_FEATURE]),
           ...(this.scenario === 'no-wasm' ? [] : ['web_wasm']),
@@ -378,7 +361,6 @@ export class MockServer {
       };
     }, 60);
   }
-
   throughput(): Promise<ThroughputTable> { return this.call(() => { if (this.scenario === 'no-throughput') throw this.noRoute('GET /api/system/throughput'); return this.state.throughput.table(); }, 80); }
 
   async benchmark(body: BenchmarkRequest = {}): Promise<BenchmarkReport> {

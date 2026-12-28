@@ -1,6 +1,6 @@
 /** Virtualised grid of image tiles over window scroll with roving focus and directional overscan. */
 import { batch, computed, css, effect, For, Index, signal, tick, untrack } from 'fw';
-import { offAll, on } from './internal';
+import { observeResize, offAll, on } from './internal';
 
 export type Density = 's' | 'm' | 'l';
 
@@ -85,14 +85,15 @@ export default function TileGrid(props: TileGridProps) {
       if (!raf) raf = requestAnimationFrame(() => { const s = sawScroll; raf = 0; sawScroll = false; if (!disposed) measure(s); });
       if (firstScrollInFrame) scrollSeq.set((n) => n + 1);
     };
-    const ro = typeof ResizeObserver === 'undefined' || !el ? null : new ResizeObserver(() => el && el.clientWidth !== width.peek() && schedule(false));
     measure(false);
-    if (el) ro?.observe(el);
-    const off = offAll([on(window, 'scroll', () => schedule(true), { passive: true }), on(window, 'resize', () => schedule(false))]);
+    const off = offAll([
+      ...(el ? [observeResize(el, () => el && el.clientWidth !== width.peek() && schedule(false))] : []),
+      on(window, 'scroll', () => schedule(true), { passive: true }), on(window, 'resize', () => schedule(false)),
+    ]);
     return () => {
       disposed = true;
       if (raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
-      raf = 0; ro?.disconnect(); off();
+      raf = 0; off();
     };
   });
 

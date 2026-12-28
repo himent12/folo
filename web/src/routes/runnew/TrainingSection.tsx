@@ -311,7 +311,6 @@ css`
   .dev-line :global(.btn) { flex-shrink: 0; }
   .dev-detail summary, .advanced summary { align-items: center; cursor: pointer; list-style: none; border-radius: var(--radius-sm); }
   .dev-detail summary { display: inline-flex; gap: var(--space-1); font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .dev-detail summary::-webkit-details-marker, .advanced summary::-webkit-details-marker { display: none; }
   .dev-detail summary:hover, .advanced summary:hover { color: var(--text-primary); }
   .dev-detail summary :global(svg), .advanced summary :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .dev-detail[open] summary :global(svg), .advanced[open] summary :global(svg) { transform: rotate(90deg); }

@@ -38,25 +38,17 @@ export { COMPARE_POLL_MS, startFrom } from './compare/state';
 export default function RunCompare() {
   setCrumbs({ label: 'Runs', path: '/runs' }, { label: 'Compare' });
 
-  const s = compareState();
-  const now = new Now(() => s.runsStale.get());
-  const axisInfo = provideInfoSlot('cmp-axis-info');
+  const s = compareState(), now = new Now(() => s.runsStale.get()), axisInfo = provideInfoSlot('cmp-axis-info');
+  const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag(), { liveNote, announce, isAlive } = useAnnounce();
   const datasetNotice = () => (
     <>{!s.sameData.get() && s.chosen.get().length > 1 ? <Callout icon={TriangleAlert} tone="warning" runIn title="Different datasets" label="Run comparison">{DATA_CAVEAT}</Callout> : null}</>
   );
-
-  const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag();
-  const { liveNote, announce, isAlive } = useAnnounce();
   const exportInput = () => ({
     chosen: s.chosen.peek(), baselineId: s.baselineId.peek(), datasets: s.datasets.data,
-    runsUpdated: s.runs.updated ?? undefined, runsStale: s.runsStale.peek(),
-    metrics: s.metrics.data, sameData: s.sameData.peek(), startOf: s.startOf,
+    runsUpdated: s.runs.updated ?? undefined, runsStale: s.runsStale.peek(), metrics: s.metrics.data, sameData: s.sameData.peek(), startOf: s.startOf,
   });
   const onDownloadCsv = () => { const msg = exportRunCompareCsv(exportInput()); if (msg) announce(msg); };
-  const onCopyMarkdown = async () => {
-    const msg = await copyRunCompareMarkdown(exportInput());
-    if (msg && isAlive()) { markCopiedMd(); announce(msg); }
-  };
+  const onCopyMarkdown = async () => { const msg = await copyRunCompareMarkdown(exportInput()); if (msg && isAlive()) { markCopiedMd(); announce(msg); } };
   const canExport = computed(() => s.chosen.get().length >= 2);
   const exportItems: MenuItem[] = [
     { label: 'Copy Markdown', icon: Copy, onclick: () => void onCopyMarkdown() },
@@ -65,11 +57,9 @@ export default function RunCompare() {
 
   pageKeys((k) => {
     if (document.querySelector('[aria-expanded="true"][aria-haspopup], [role="menu"]')) return false;
-    const list = s.chosen.peek();
-    const target = list.length >= 2 && k >= '1' && k <= '4' ? list[Number(k) - 1] : undefined;
+    const list = s.chosen.peek(), target = list.length >= 2 && k >= '1' && k <= '4' ? list[Number(k) - 1] : undefined;
     if (!target) return false;
-    s.hovered.set(null);
-    s.pinned.set((p) => (p === target.id ? null : target.id));
+    s.hovered.set(null); s.pinned.set((p) => (p === target.id ? null : target.id));
     return true;
   });
 

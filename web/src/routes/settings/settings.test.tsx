@@ -334,44 +334,30 @@ describe('Settings panels: ConnectionPanel, DiagnosticsPanel, Throughput, and Ap
   });
 
   it('keeps a keyboard retry focused and busy through a slow first load and a second failure', async () => {
-    const api = setupHub();
-    const pending = deferred<never>(), failure = new Error('offline');
+    const api = setupHub(), pending = deferred<never>(), failure = new Error('offline');
     const reads = vi.spyOn(api, 'throughput').mockRejectedValueOnce(failure).mockReturnValueOnce(pending.promise);
-    const { target } = mountView(() => <Throughput />);
-    const retry = await until(() => findByText(target, 'Reload measurements'), 'retry');
-    retry.focus();
-    click(retry);
+    const { target } = mountView(() => <Throughput />), retry = await until(() => findByText(target, 'Reload measurements'), 'retry');
+    retry.focus(); click(retry);
+    expect([document.activeElement === retry, retry.getAttribute('aria-busy'), textOf(q('[role="status"]', target)).includes('Reloading measurements')]).toEqual([true, 'true', true]);
+    click(retry); expect(reads).toHaveBeenCalledTimes(2);
+    pending.reject(failure); await until(() => !retry.hasAttribute('aria-busy'), 'retry ready again');
     expect(document.activeElement).toBe(retry);
-    expect(retry.getAttribute('aria-busy')).toBe('true');
-    expect(textOf(q('[role="status"]', target))).toContain('Reloading measurements');
-    click(retry);
-    expect(reads).toHaveBeenCalledTimes(2);
-    pending.reject(failure);
-    await until(() => !retry.hasAttribute('aria-busy'), 'retry ready again');
-    expect(document.activeElement).toBe(retry);
-    click(retry);
-    await until(() => q('.tp-row', target), 'measurements');
-    expect(document.activeElement).toBe(q('#throughput-title', target));
-    expect(q('.tp-reload', target)).toBeNull();
+    click(retry); await until(() => q('.tp-row', target), 'measurements');
+    expect([document.activeElement === q('#throughput-title', target), q('.tp-reload', target)]).toEqual([true, null]);
   });
 
   it('reports only the probe when automatic recovery supersedes the throughput read', async () => {
-    const api = setupHub(), back = signal(0);
-    vi.spyOn(hub, 'back', 'get').mockImplementation(() => back.get());
+    const api = setupHub(), back = signal(0); vi.spyOn(hub, 'back', 'get').mockImplementation(() => back.get());
     const reads = vi.spyOn(api, 'throughput'), first = deferred<never>(), replacement = deferred<never>();
     const { target } = mountView(() => <Throughput benchmark />);
     await until(() => q('.tp-row', target), 'initial measurements');
     reads.mockReturnValueOnce(first.promise).mockReturnValueOnce(replacement.promise);
-    click(btn(target, 'Measure now'));
-    await until(() => reads.mock.calls.length === 2, 'post-probe read');
-    back.set(1); flush();
-    expect(reads).toHaveBeenCalledTimes(3);
+    click(btn(target, 'Measure now')); await until(() => reads.mock.calls.length === 2, 'post-probe read');
+    back.set(1); flush(); expect(reads).toHaveBeenCalledTimes(3);
     await until(() => toast.items.length, 'probe notification');
     expect(toast.items[0]).toMatchObject({ tone: 'info', title: 'Probe complete', detail: expect.stringContaining('320 px') });
-    replacement.reject(new Error('offline'));
-    await until(() => q('.tp-reload', target), 'stale warning');
-    expect(qa('.tp-row', target)).toHaveLength(3);
-    expect(toast.items).toHaveLength(1);
+    replacement.reject(new Error('offline')); await until(() => q('.tp-reload', target), 'stale warning');
+    expect([qa('.tp-row', target).length, toast.items.length]).toEqual([3, 1]);
   });
 
   it('marks old throughput results after a successful probe and retries only the read', async () => {

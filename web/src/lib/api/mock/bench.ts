@@ -55,13 +55,8 @@ function externalSkill(b: MBench, predictions: readonly BenchPrediction[], score
 
 export class MockBench {
   #state: { benches: MBench[]; entries: MEntry[]; loops: MLoop[] } = { benches: [], entries: [], loops: [] };
-  #hub = new EventHub<BenchEventHandlers>();
-  #urls = new UrlCache(600);
-  #next = 1;
-  designFails = false;
-
+  #hub = new EventHub<BenchEventHandlers>(); #urls = new UrlCache(600); #next = 1; designFails = false;
   constructor(readonly t0: number, readonly host: BenchHost) {}
-
   addBench(b: MBench) { this.#state.benches.unshift(b); this.#state.benches.sort((x, y) => y.createdAt - x.createdAt); }
   addEntry(e: MEntry) { this.#state.entries.push(e); }
   addLoop(l: MLoop) { this.#state.loops.unshift(l); }
@@ -145,18 +140,15 @@ export class MockBench {
   #emitBench(b: MBench): Bench { const out = this.#toBench(b); this.#hub.emit(b.id, (h) => h.bench?.(out)); return out; }
   #emitLoop(b: MBench, l: MLoop): BenchLoop { const out = this.#toLoop(l); this.#hub.emit(b.id, (h) => h.loop?.(out)); return out; }
   #emitEntry(b: MBench, e: MEntry, now: number, withBench = false): BenchEntry {
-    const out = this.#toEntry(e, now);
-    this.#hub.emit(b.id, (h) => h.entry?.(out));
+    const out = this.#toEntry(e, now); this.#hub.emit(b.id, (h) => h.entry?.(out));
     if (withBench) this.#emitBench(b);
     return out;
   }
-
   #finish(e: MEntry, at: number) {
     const b = this.#bench(e.benchId);
     e.result = generateResult({ benchId: b.id, entryId: e.id, classes: b.classes.length, plan: b.plan, benchImages: b.images.length, images: b.images.slice(0, e.images), conditions: e.conditions, conditionsRun: e.conditionsRun, scored: e.scored, missing: new Set(e.missing), skill: e.skill });
     e.end = { status: 'done', at, error: null, hint: null };
   }
-
   advance(now: number) {
     for (const e of this.#state.entries) {
       if (!e.open || now - e.open.lastPart < 30 * MIN) continue;
@@ -500,53 +492,41 @@ export class MockBench {
   }
 
   finishEntry(id: string, entryId: string, now: number): BenchEntry {
-    const b = this.#ready(id, now);
-    const e = this.#open(b, entryId, now);
+    const b = this.#ready(id, now), e = this.#open(b, entryId, now);
     return this.#gradeExternal(b, e.open.records, e.scored, now, () => e, false);
   }
-
   #doneEntry(b: MBench, entryId: string, now: number) {
     const e = this.#entryOf(b, entryId);
     if (e.end?.status !== 'done' || !e.result) throw conflict('bench_entry_not_done', `${e.name} is ${this.#status(e, now)}, not done.`, 'Results are there once the entry is done.');
     return e as MEntry & { result: NonNullable<MEntry['result']> };
   }
-
   result(id: string, entryId: string, now: number): BenchResult {
-    const e = this.#doneEntry(this.#ready(id, now), entryId, now);
-    const r = e.result;
+    const e = this.#doneEntry(this.#ready(id, now), entryId, now), r = e.result;
     return { entry: this.#toEntry(e, now), accuracy: structuredClone(r.accuracy), robustness: r.robustness ? structuredClone(r.robustness) : null, calibration: r.calibration ? structuredClone(r.calibration) : null, localization: structuredClone(r.localization), self_labeling: structuredClone(r.self_labeling) };
   }
-
   entryImages(id: string, entryId: string, q: BenchEntryImagesQuery, now: number): BenchEntryImagePage {
-    const b = this.#ready(id, now);
-    const e = this.#doneEntry(b, entryId, now);
+    const b = this.#ready(id, now), e = this.#doneEntry(b, entryId, now);
     if (q.sort && q.sort !== 'order' && q.sort !== 'worst') throw new ApiError(400, 'invalid_query', `unknown sort \`${q.sort}\`: order or worst`);
     const missing = new Set(e.missing);
     const all = b.images.slice(0, e.images).map((im, k) => ({ k, page: { image: this.#toImage(im), ...imageDetections(im, { quality: Math.min(0.97, e.skill.map + 0.24), seed: hash(`${e.id}:${im.id}`), classes: b.classes.length, missing, bestConf: e.result.accuracy.best_conf, scored: e.scored }) } }));
     if (q.sort === 'worst') all.sort((x, y) => y.page.missed + y.page.wrong - (x.page.missed + x.page.wrong) || x.k - y.k);
     return { total: all.length, conf: e.result.accuracy.best_conf, images: pageSlice(all, q.offset, q.limit, IMAGES_PAGE_MAX).map((x) => x.page) };
   }
-
   stopEntry(id: string, entryId: string, now: number): BenchEntry {
-    const b = this.#ready(id, now);
-    const e = this.#entryOf(b, entryId);
-    const status = this.#status(e, now);
+    const b = this.#ready(id, now), e = this.#entryOf(b, entryId), status = this.#status(e, now);
     if (!isEntryActive({ status })) throw conflict('bench_entry_not_active', `${e.name} is ${status}: nothing to stop.`);
     if (e.open) { e.end = { status: 'stopped', at: now, error: null, hint: null }; e.open = null; return this.#emitEntry(b, e, now, true); }
     if (status === 'queued') e.end = { status: 'stopped', at: now, error: null, hint: null };
     else if (e.stopAt === null) e.stopAt = now + STOP_MS;
     return this.#emitEntry(b, e, now);
   }
-
   deleteEntry(id: string, entryId: string, now: number) {
-    const b = this.#ready(id, now);
-    const e = this.#entryOf(b, entryId);
+    const b = this.#ready(id, now), e = this.#entryOf(b, entryId);
     if (isEntryActive({ status: this.#status(e, now) })) throw conflict('bench_entry_active', `${e.name} is running.`, 'Stop it first.');
     const loop = this.#state.loops.find((l) => !l.end && l.generations.some((g) => g.entry_id === e.id));
     if (loop) throw conflict('bench_entry_in_loop', `The loop ${loop.name} uses ${e.name}.`, 'Wait for the loop to end, or stop it.');
     this.#state.entries = this.#state.entries.filter((x) => x !== e);
-    this.#hub.emit(b.id, (h) => h.removed?.({ id: e.id }));
-    this.#emitBench(b);
+    this.#hub.emit(b.id, (h) => h.removed?.({ id: e.id })); this.#emitBench(b);
   }
 
   // ---------- Loops ----------

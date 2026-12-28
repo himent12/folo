@@ -139,56 +139,34 @@ export function Outcome(props: OutcomeProps) {
   return (
     <>
       {status() === 'failed' && oom.get() ? (
-        <Callout
-          tone="danger" icon={TriangleAlert} title="Ran out of GPU memory" role="alert" stack moreLabel="More fixes" also={short.get()}
-          actions={() => (
-            <>
-              {fixes.get() === null ? <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button>
-                : fixes.get()![0] ? retryBtn(() => fixLabel(fixes.get()![0]!), () => retryPath(props.run.id, fixes.get()![0]), true)
-                  : retryBtn(() => 'New run like this')}
-            </>
-          )}
+        <Callout tone="danger" icon={TriangleAlert} title="Ran out of GPU memory" role="alert" stack moreLabel="More fixes" also={short.get()}
+          actions={() => (<>{fixes.get() === null ? <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button> : fixes.get()![0] ? retryBtn(() => fixLabel(fixes.get()![0]!), () => retryPath(props.run.id, fixes.get()![0]), true) : retryBtn(() => 'New run like this')}</>)}
           more={() => (
             <>
-              {others.get().length > 0 || short.get() ? (
-                <div class="alts cta-row">
-                  <For each={others.get()} key={(f) => f.kind}>{(f) => <Button size="sm" href={href(retryPath(props.run.id, f()))}>{fixLabel(f())}</Button>}</For>
-                  {short.get() ? scheduleFix() : null}
-                </div>
-              ) : null}
+              {others.get().length > 0 || short.get() ? <div class="alts cta-row"><For each={others.get()} key={(f) => f.kind}>{(f) => <Button size="sm" href={href(retryPath(props.run.id, f()))}>{fixLabel(f())}</Button>}</For>{short.get() ? scheduleFix() : null}</div> : null}
               {driver.get() ? <><p class="d-head">Driver report</p><code class="mono">{driver.get()}</code></> : null}
               {short.get() ? why() : null}
             </>
-          )}
-        >
+          )}>
           Batch {props.run.config.batch} at {props.run.config.imgsz} px with <Ident value={props.run.config.arch} /> did not fit{failedEpoch(props.run) === null ? ' before its first step' : `, at epoch ${failedEpoch(props.run)}`}.
         </Callout>
       ) : status() === 'failed' ? (
-        <Callout
-          tone="danger" icon={TriangleAlert} title={failedTitle(props.run)} role="alert" moreLabel="Details" also={short.get()}
-          actions={() => (
-            <>
-              {props.run.error_code === 'data_error' && !props.datasetRemoved ? <Button size="sm" icon={Database} href={href(`/datasets/${props.run.config.dataset_id}`)}>Check dataset</Button> : null}
-              {resumeAction()}
-            </>
-          )}
+        <Callout tone="danger" icon={TriangleAlert} title={failedTitle(props.run)} role="alert" moreLabel="Details" also={short.get()}
+          actions={() => (<>{props.run.error_code === 'data_error' && !props.datasetRemoved ? <Button size="sm" icon={Database} href={href(`/datasets/${props.run.config.dataset_id}`)}>Check dataset</Button> : null}{resumeAction()}</>)}
           more={() => (
             <>
               {summary.get() && props.run.error ? <><p class="d-head first">Error message</p><code class="mono raw">{props.run.error}</code></> : null}
               <div class="alts cta-row">{retryBtn(() => 'New run like this')}</div>
               {short.get() ? <><p class="d-head">{short.get()!.title.replace(/:$/, '')}</p>{why()}<div class="alts cta-row">{scheduleFix()}</div></> : null}
             </>
-          )}
-        >
+          )}>
           {summary.get() ?? props.run.error}
         </Callout>
       ) : status() === 'completed' && short.get() ? (
         <Callout tone="success" icon={CircleCheck} title={`Completed in ${duration(props.elapsed)}`} moreLabel="Why?" also={short.get()} facts={() => <>{bestFact()}{earlyFact()}</>} actions={scheduleFix} more={why} />
       ) : status() === 'stopped' ? (
-        <Callout
-          tone="neutral" icon={CircleStop} title={stoppedTitle(props.run)} moreLabel="Why?" also={short.get()} more={short.get() ? why : undefined}
-          actions={() => <>{short.get() ? scheduleFix() : null}{resumeAction()}{handOff()}</>}
-        >
+        <Callout tone="neutral" icon={CircleStop} title={stoppedTitle(props.run)} moreLabel="Why?" also={short.get()} more={short.get() ? why : undefined}
+          actions={() => <>{short.get() ? scheduleFix() : null}{resumeAction()}{handOff()}</>}>
           {canContinue(props.run) ? `The last checkpoint was kept${props.run.model_id ? ' and saved as a model' : ''}.` : props.run.started ? 'No epoch had finished, so nothing was saved.' : 'It never trained, so nothing was saved.'}
         </Callout>
       ) : status() === 'queued' && props.waiting ? (
