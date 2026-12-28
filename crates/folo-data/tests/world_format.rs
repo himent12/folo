@@ -1,7 +1,7 @@
 mod common;
 
 use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_fep_ep, write_loose_ep};
-use common::{fep_header, try_symlink_file, unpack_tar, world_manifest, write, write_png};
+use common::{fep_header, unpack_tar, world_manifest, write, write_png};
 use folo_data::world::{
     DoneFlag, EpisodeWrite, FepShard, FepWriter, FrameCodec, WORLD_MANIFEST_FILE, WorldCheckKind,
     WorldCheckOptions, WorldDataset, WorldSplits, WorldStorage, check_world, encode_frame, open_world,
@@ -178,15 +178,25 @@ fn loose_frame_scan_preserves_order_and_counts_only_episode_files() {
 
 #[test]
 fn loose_frame_links_use_target_sizes_and_ignore_dangling_links() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file;
+
     let root = TestDir::new("world-frame-links");
     let ep = root.join("episode");
     let frames = ep.join("frames");
     write_png(&ep.join("target.png"), 16, 16, [1, 2, 3]);
-    if !try_symlink_file("../target.png", &frames.join("2.png")) {
-        assert!(cfg!(windows), "failed to create a symlink");
-        return;
+    std::fs::create_dir_all(&frames).unwrap();
+    let target = std::path::Path::new("..").join("target.png");
+    if let Err(err) = symlink_file(target, frames.join("2.png")) {
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) {
+            return;
+        }
+        panic!("failed to create a frame symlink: {err}");
     }
-    assert!(try_symlink_file("missing.png", &frames.join("0.png")));
+    symlink_file("missing.png", frames.join("0.png")).unwrap();
     write_png(&frames.join("1.png"), 16, 16, [4, 5, 6]);
     write(&ep.join("steps.jsonl"), r#"{"action":0}"#);
     write_discrete_world_manifest(
