@@ -307,13 +307,18 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
             ("cls_gain", d.cls_gain, start.cls_gain),
             ("dfl_gain", d.dfl_gain, start.dfl_gain),
             ("temperature", d.temperature, start.temperature),
+            ("bckd_gamma", d.bckd_gamma, start.bckd_gamma),
             ("cross_kd_gain", d.cross_kd_gain, start.cross_kd_gain),
             ("cwd_gain", d.cwd_gain, start.cwd_gain),
             ("cwd_temperature", d.cwd_temperature, start.cwd_temperature),
+            ("iou_gain", d.iou_gain, start.iou_gain),
         ] {
             if v != s {
                 push_set(&mut cmd, &format!("distill.{k}"), v);
             }
+        }
+        if d.gt_verify != start.gt_verify {
+            push_set(&mut cmd, "distill.gt_verify", d.gt_verify);
         }
         if let Some(ws) = &d.teacher_weights {
             let formatted = ws.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
@@ -328,6 +333,9 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
         if d.vfm_p4_gain != start.vfm_p4_gain {
             push_set(&mut cmd, "distill.vfm_p4_gain", d.vfm_p4_gain);
         }
+    }
+    if d.has_any_active_term() && d.close_scale != start.close_scale {
+        push_set(&mut cmd, "distill.close_scale", d.close_scale);
     }
     refresh_cli(cmd)
 }

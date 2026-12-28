@@ -559,6 +559,43 @@ fn stop_server_runs_and_marker_preservation() {
 }
 
 #[test]
+fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
+    use folo_server::cli::{recorded_distill, train_command, with_distill};
+    use folo_vision::DistillConfig;
+
+    let dir = TestDir::new("copy-distillation");
+    let vfm = dir.join("features");
+    std::fs::create_dir(&vfm).unwrap();
+    let bank = folo_api::json::path(&vfm);
+    let api: folo_api::TrainConfig = serde_json::from_value(json!({"dataset_id": "ds_1"})).unwrap();
+    let teacher = DistillConfig {
+        bckd_gamma: 1.5,
+        gt_verify: true,
+        iou_gain: 0.125,
+        close_scale: 0.25,
+        ..DistillConfig::new("folo-s")
+    };
+    for expected in [
+        DistillConfig::new("folo-s"),
+        teacher.clone(),
+        DistillConfig { close_scale: 0.0, ..DistillConfig::new_vfm(&bank, 1.0) },
+        DistillConfig { vfm_dir: Some(bank.clone()), vfm_gain: 0.5, ..teacher },
+    ] {
+        wr(dir.join("config.json"), json!({"train":{"distill":expected}}).to_string());
+        let cmd = with_distill(
+            train_command(&api, "data", folo_api::DatasetFormat::Coco, None),
+            recorded_distill(&dir),
+        );
+        let args = parse_train(&cmd.argv.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut base = TrainConfig::default();
+        super::apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref()).unwrap();
+        let actual = apply_sets(base, &args.set).unwrap().distill.unwrap();
+        assert_eq!(actual, expected, "{}", cmd.cli);
+        assert_eq!(cmd.cli.matches("distill.close_scale=").count(), usize::from(expected.close_scale != 1.0));
+    }
+}
+
+#[test]
 fn server_cli_commands_train_the_servers_config() {
     use folo_vision::model::HeadMode;
     let base: folo_api::TrainConfig =
