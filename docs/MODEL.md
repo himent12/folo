@@ -782,7 +782,9 @@ margin `tal.eps`) is excluded from classification loss and gradient (`0` loss, `
 (or for all classes when two or more distinct ignore classes cover the same anchor); active TAL positives always
 take precedence and receive normal supervision. This applies identically across BCE, MAL, VFL, and QFL on both
 CPU and GPU (using the existing `DENSE` target buffer with negative sentinel values and zero extra GPU buffers),
-and combines cleanly with `loss.pseudo_weight_gamma` for boxes with `score_g >= τ`. Startup and resume report how
+and combines cleanly with `loss.pseudo_weight_gamma` for boxes with `score_g >= τ` (and with
+`augment.copy_paste_min_weight`, which prevents `augment.copy_paste` from pasting uncertain low-confidence donor
+crops onto clean images). Startup and resume report how
 many training boxes fall below `loss.pseudo_ignore_below` and warn if none do. When `loss.pseudo_ignore_below == 0.0`,
 both CPU and GPU execute the unchanged zero-overhead fast path.
 

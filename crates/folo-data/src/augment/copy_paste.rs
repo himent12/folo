@@ -121,17 +121,32 @@ fn blit_crop(
 /// any valid box), applying mild random scaling, enforcing `filter`, and skipping any candidate whose [`box_ioa`]
 /// with an existing box in `dst` exceeds [`MAX_IOA`] (`0.5`).
 pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mut Rng) {
-    copy_paste_recording(dst, donor, filter, rng, None);
+    copy_paste_recording(dst, donor, filter, 0.0, rng, None);
 }
 
-/// [`copy_paste`], optionally recording each accepted paste rectangle for VFM feature alignment.
+/// [`copy_paste`], restricting donor candidates to boxes whose soft confidence weight is at least `min_weight`
+/// (in `[0, 1]`). Boxes from unweighted donors (`donor.weights.is_none()`) have implicit weight `1.0` and always
+/// qualify; `min_weight == 0.0` is bit-identical to [`copy_paste`].
+pub fn copy_paste_with_min_weight(
+    dst: &mut Sample,
+    donor: &Sample,
+    filter: &BoxFilter,
+    min_weight: f32,
+    rng: &mut Rng,
+) {
+    copy_paste_recording(dst, donor, filter, min_weight, rng, None);
+}
+
+/// [`copy_paste_with_min_weight`], optionally recording each accepted paste rectangle for VFM feature alignment.
 pub(crate) fn copy_paste_recording(
     dst: &mut Sample,
     donor: &Sample,
     filter: &BoxFilter,
+    min_weight: f32,
     rng: &mut Rng,
     mut ops: Option<&mut Vec<PasteOp>>,
 ) {
+    assert!((0.0..=1.0).contains(&min_weight), "copy_paste min_weight must be in [0, 1], got {min_weight}");
     if let Some(dw) = &dst.weights {
         assert_eq!(dw.len(), dst.boxes.len(), "copy_paste dst weights length must match boxes length");
     }
@@ -148,8 +163,10 @@ pub(crate) fn copy_paste_recording(
 
     let mut stack_buf = [0usize; 64];
     let mut heap_buf = Vec::new();
-    let valid_iter =
-        donor.boxes.iter().enumerate().filter_map(|(i, b)| donor_crop_rect(b, sw, sh).map(|_| i));
+    let valid_iter = donor.boxes.iter().enumerate().filter_map(|(i, b)| {
+        let weight_ok = min_weight <= 0.0 || donor.weights.as_ref().is_none_or(|ws| ws[i] >= min_weight);
+        (weight_ok && donor_crop_rect(b, sw, sh).is_some()).then_some(i)
+    });
     let valid: &mut [usize] = if donor.boxes.len() <= stack_buf.len() {
         let mut n = 0;
         for i in valid_iter {
@@ -256,5 +273,73 @@ mod tests {
         assert!(x1 >= 0.0 && y1 >= 0.0 && x2 <= 100.0 && y2 <= 100.0 && pb.class == 3);
         let (cx, cy) = (((x1 + x2) * 0.5) as u32, ((y1 + y2) * 0.5) as u32);
         assert_eq!(empty_dst.image.pixel(cx, cy), [200, 50, 10]);
+    }
+
+    #[test]
+    fn min_weight_filters_low_confidence_donor_boxes() {
+        let mut donor = Sample { image: Image::new(100, 100, [0, 0, 0]), boxes: vec![], weights: None };
+        let specs = [
+            (0u32, [5.0, 5.0, 25.0, 25.0], [200u8, 10, 10], 0.15f32),
+            (1, [30.0, 5.0, 50.0, 25.0], [10, 200, 10], 0.29),
+            (2, [55.0, 5.0, 75.0, 25.0], [10, 10, 200], 0.70),
+            (3, [75.0, 55.0, 95.0, 75.0], [200, 200, 10], 0.95),
+        ];
+        let mut weights = Vec::new();
+        for (cls, [x1, y1, x2, y2], rgb, w) in specs {
+            donor.image.fill_rect(x1 as i64, y1 as i64, x2 as i64, y2 as i64, rgb);
+            donor.boxes.push(BBox::from_pixel_xyxy(cls, [x1, y1, x2, y2], 100, 100));
+            weights.push(w);
+        }
+        donor.weights = Some(weights);
+
+        // Threshold 0.70 allows only classes 2 (0.70) and 3 (0.95) across many seeds.
+        let mut seen = [false; 4];
+        for seed in 0..32u64 {
+            let mut dst = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![], weights: None };
+            copy_paste_with_min_weight(&mut dst, &donor, &BoxFilter::default(), 0.70, &mut Rng::new(seed));
+            assert_eq!(dst.boxes.len(), 1, "seed {seed} should paste div_ceil(2, 2) = 1 high-conf box");
+            let class = dst.boxes[0].class as usize;
+            assert!(matches!(class, 2 | 3), "seed {seed} pasted low-confidence class {class}");
+            assert_eq!(dst.weights.as_deref(), Some(&[specs[class].3][..]), "seed {seed}");
+            seen[class] = true;
+        }
+        assert_eq!(seen, [false, false, true, true]);
+
+        // Threshold 1.0 excludes all < 1.0 pseudo boxes -> no-op with zero PasteOps and untouched dst.
+        let mut untouched = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![], weights: None };
+        let mut ops = Vec::new();
+        copy_paste_recording(
+            &mut untouched,
+            &donor,
+            &BoxFilter::default(),
+            1.0,
+            &mut Rng::new(11),
+            Some(&mut ops),
+        );
+        assert!(untouched.boxes.is_empty() && untouched.weights.is_none() && ops.is_empty());
+        assert!(untouched.image.data.iter().all(|&b| b == 5));
+
+        // Unweighted donor (`weights: None`) has implicit weight 1.0 -> still pastes when min_weight == 1.0.
+        let unweighted_donor = Sample { weights: None, ..donor.clone() };
+        let mut from_real = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![], weights: None };
+        copy_paste_with_min_weight(
+            &mut from_real,
+            &unweighted_donor,
+            &BoxFilter::default(),
+            1.0,
+            &mut Rng::new(11),
+        );
+        assert!(!from_real.boxes.is_empty());
+        assert!(from_real.weights.is_none());
+
+        // min_weight == 0.0 is bit-identical to copy_paste.
+        let (mut a, mut b) = (
+            Sample { image: Image::new(100, 100, [7, 7, 7]), boxes: vec![], weights: None },
+            Sample { image: Image::new(100, 100, [7, 7, 7]), boxes: vec![], weights: None },
+        );
+        let (mut ra, mut rb) = (Rng::new(99), Rng::new(99));
+        copy_paste(&mut a, &donor, &BoxFilter::default(), &mut ra);
+        copy_paste_with_min_weight(&mut b, &donor, &BoxFilter::default(), 0.0, &mut rb);
+        assert_eq!((a, ra.next_u64()), (b, rb.next_u64()));
     }
 }

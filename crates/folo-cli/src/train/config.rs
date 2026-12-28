@@ -128,6 +128,9 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
                 serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
             });
         }
+        if let Some(augment) = root.get_mut("augment").and_then(serde_json::Value::as_object_mut) {
+            seed(augment, &[("copy_paste_min_weight", json!(0.0))]);
+        }
         if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
             seed(
                 loss,

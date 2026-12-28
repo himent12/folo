@@ -788,9 +788,20 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
     assert!(
         Cli::try_parse_from(["folo", "train", "--data", "d", "--cos-lr", "--lr-schedule", "wsd"]).is_err()
     );
-    let compact = to_cfg("folo train --data d --model folo-n --set compact_box=true --set cls_channels=80");
+    let compact = to_cfg(
+        "folo train --data d --model folo-n --set compact_box=true --set cls_channels=80 \
+         --set augment.copy_paste=0.25 --set augment.copy_paste_min_weight=0.7",
+    );
     assert_eq!(compact.compact_box, Some(true));
     assert_eq!(compact.cls_channels, Some(80));
+    assert!((compact.augment.copy_paste - 0.25).abs() < 1e-6);
+    assert!((compact.augment.copy_paste_min_weight - 0.7).abs() < 1e-6);
+    compact.validate().unwrap();
+    let aug_obj = to_cfg("folo train --data d --set augment={\"copy_paste_min_weight\":0.85}");
+    assert!((aug_obj.augment.copy_paste_min_weight - 0.85).abs() < 1e-6);
+    aug_obj.validate().unwrap();
+    let bad_cp_w = to_cfg("folo train --data d --set augment.copy_paste_min_weight=1.5");
+    assert!(bad_cp_w.validate().is_err());
     let reset = to_cfg("folo train --data d --cos-lr --set lr_schedule=linear");
     assert_eq!((reset.cos_lr, reset.effective_lr_schedule()), (false, LrScheduleKind::Linear));
 

@@ -954,7 +954,14 @@ fn apply_copy_paste_step<F: Fn(usize) -> Result<FetchedSample>>(
     let donor = fetch(rng.below(len))?.into_fit_rect(size);
     let (donor_idx, donor_sz) = (donor.index(), [donor.image().width, donor.image().height]);
     let mut paste_ops: Option<Vec<PasteOp>> = vfm.is_some().then(Vec::new);
-    copy_paste_recording(sample, donor.sample(), &cfg.box_filter(), rng, paste_ops.as_mut());
+    copy_paste_recording(
+        sample,
+        donor.sample(),
+        &cfg.box_filter(),
+        cfg.copy_paste_min_weight,
+        rng,
+        paste_ops.as_mut(),
+    );
     donor.recycle();
     if let (Some(ctx), Some(v), Some(p)) = (vfm, vfm_out, paste_ops.as_deref()) {
         apply_copy_paste_vfm(ctx, v, donor_idx, donor_sz, p)?;

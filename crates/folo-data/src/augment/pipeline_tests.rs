@@ -80,6 +80,7 @@ fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
             AugmentConfig { mixup: 1.0, degrees: 8.0, fliplr: 0.5, ..cfg },
             AugmentConfig { mosaic: 0.0, degrees: 10.0, shear: 3.0, ..cfg },
             AugmentConfig { copy_paste: 1.0, degrees: 8.0, fliplr: 0.5, flipud: 0.5, ..cfg },
+            AugmentConfig { copy_paste: 1.0, copy_paste_min_weight: 0.5, fliplr: 0.5, ..cfg },
             AugmentConfig { copy_paste: 1.0, mixup: 1.0, fliplr: 0.5, ..cfg },
             AugmentConfig { blur_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
             AugmentConfig { gray_prob: 1.0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, ..cfg },
