@@ -8,25 +8,24 @@ machine with build output on `D:`, and the four subagent roles below); an extern
 
 Call `orchestrator_capabilities` once per parent thread before the first `delegate_task`.
 
-**Prefer GPT-6.3 Astra over Gemini 4 Neon for every task except extreme performance optimization.** Astra is
+**Use only GPT-6.3 Astra and Gemini 4 Neon.** Astra is
 the default for orchestration, research, architecture, engine and UI implementation, routine optimization, testing,
 design review and writing. Choose Neon when the goal is to push a measured limit, such as squeezing the last
 few percent of throughput from a kernel. Keep the two independent PR reviews regardless of who implements the change.
 
 | Model | Assignment | T3 Code `delegate_task` target |
 |---|---|---|
-| GPT-6.3 Astra | Default, including deep play-testing | `{ providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }` |
+| GPT-6.3 Astra | Default, including play-testing and required independent PR review | `{ providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }` |
 | Gemini 4 Neon | Extreme performance changes and required independent PR review | `{ providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }` |
-| GPT-6.2 Sol | Required independent PR review and fast checks | `{ providerInstanceId: "codex", model: "gpt-6.2-sol", options: { reasoningEffort: "high", serviceTier: "priority" } }` |
-| Claude Opus 5.5 | Alternative orchestrator or implementer | `{ providerInstanceId: "claudeAgent", model: "claude-opus-5-5", options: { effort: "high" } }` |
-| Claude Fable 5.2 | Alternative orchestrator | `{ providerInstanceId: "claudeAgent", model: "claude-fable-5-2", options: { effort: "high" } }` |
+
+For complex implementation work, Astra can use `reasoningEffort: "xhigh"` on the same standard service.
 
 ## 1. Main orchestrator
 
 - Plans the wave, breaks work into focused, independent PRs against `main`, and dispatches subagents with disjoint
   worktrees (`isolation: "worktree"` for independent work).
 - Assigns work using the roster above. The implementer verifies any work it delegates.
-- Dispatches fresh independent Sol and Neon reviewers on every PR, plus an independent Astra play-tester
+- Dispatches fresh independent Astra and Neon reviewers on every PR, plus a separate Astra play-tester
   for app changes (Studio, Desktop, CLI, MCP).
 - Makes the final merge-readiness decision after both reviews, checks the evidence for material findings and
   requires green CI. When authorized, squash-merges the PR and updates `docs/ROADMAP.md`.
@@ -50,8 +49,8 @@ few percent of throughput from a kernel. Keep the two independent PR reviews reg
    and any follow-ups.
 5. **Independent code review and play-testing**
    - In every review round, launch **two fresh, independent read-only reviewers** against the PR diff (`origin/main..HEAD`):
-     1. **GPT-6.2 Sol (`high`, fast)** via `delegate_task`:
-        `target = { providerInstanceId: "codex", model: "gpt-6.2-sol", options: { reasoningEffort: "high", serviceTier: "priority" } }`
+     1. **GPT-6.3 Astra (`high`, standard)** via `delegate_task`:
+        `target = { providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }`
      2. **Gemini 4 Neon (`high`)** via a fresh `delegate_task` (`target = { providerInstanceId: "antigravity", model:
         "gemini-4-neon", options: { thought_level: "high" } }`) or, when orchestrating inside Antigravity, a fresh
         independent read-only Neon reviewer sub-agent. Never let the implementing agent grade its own PR.
@@ -65,24 +64,21 @@ few percent of throughput from a kernel. Keep the two independent PR reviews reg
      useful set of checks for the changes. Request another independent review if material risk remains.
      Leave optional improvements for later when they would expand the scope of the PR.
 6. Post the final review summary as a PR comment (`pull_request_respond` or `gh pr comment`), noting which findings from
-   Sol and Neon were fixed or declined and why.
+   Astra and Neon were fixed or declined and why.
 7. Do **not** merge unless your task says so. Finish with one line: `PR <full URL>, head <SHA>, checks and reviews <state>`.
 
 ## 3. PR reviewers & app play-testers
 
 Used in two complementary ways, always as independent subagents that do not silently patch over bugs they find:
 
-- **Dual PR code review (every PR to `main`):** Both **GPT-6.2 Sol (`reasoningEffort: "high"`, `serviceTier: "priority"`)**
+- **Dual PR code review (every PR to `main`):** Both **GPT-6.3 Astra (`reasoningEffort: "high"`, `serviceTier: "default"`)**
   and **Gemini 4 Neon (`thought_level: "high"`)** inspect diffs against `origin/main` read-only and report blocking,
   should-fix, and nit findings with exact `file:line` references and concrete failure scenarios. The orchestrator makes the final readiness call.
 - **App play-testing:** Exercise FOLO Studio (`web/`), FOLO Desktop (`apps/desktop/`), `folo` CLI, and `folo mcp` like
   a real, demanding user — starting servers, running real and `--mock` flows, testing bad inputs, empty/error states,
   disconnects, keyboard navigation, and cross-app parity. Return concrete, reproducible findings (steps, observed vs
   expected, screenshots/logs, severity) for the implementer to fix with regression tests.
-  - Use **GPT-6.2 Sol (`reasoningEffort: "high"`, `serviceTier: "priority"`)** for fast play-testing passes and tight PR
-    review loops.
-  - Use **GPT-6.3 Astra (`reasoningEffort: "high"`, `serviceTier: "default"`, standard — not fast)** for deeper,
-    thorough play-testing sweeps, tricky multi-step user journeys, and careful architectural reviews.
+  - Use a fresh **GPT-6.3 Astra** agent from the roster for both focused checks and multi-step user journeys.
 
 ## 4. Writer & creative writer
 
@@ -97,6 +93,6 @@ Use the GPT-6.3 Astra target in the roster.
 
 ## UI threads
 For Studio (`web/`) and Desktop (`apps/desktop/`), use captures and play-testing to check the affected workflows.
-Independent reviewers GPT-6.3 Astra (high, standard) and GPT-6.2 Sol (high, fast) score the same rubric from 1 to 10.
+Independent reviewers GPT-6.3 Astra (high, standard) and Gemini 4 Neon (high) score the same rubric from 1 to 10.
 Aim for 9 or better on every line. Use the scores to prioritize concrete issues. The orchestrator decides when
 the work is ready based on the evidence and the requested scope.
