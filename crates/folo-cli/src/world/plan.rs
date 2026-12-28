@@ -44,21 +44,20 @@ pub(crate) fn build_planner_config_common(
     seed: u64,
 ) -> PlannerConfig {
     let defaults = PlannerConfig::default();
-    let max_branches = match (kind, branches) {
-        (PlannerKind::Exhaustive, Some(b)) => b,
-        _ => defaults.max_branches,
+    let max_branches = if kind == PlannerKind::Exhaustive {
+        branches.unwrap_or(defaults.max_branches)
+    } else {
+        defaults.max_branches
     };
-    let num_samples = match (kind, branches) {
-        (PlannerKind::Cem | PlannerKind::Mppi, Some(b)) => b,
-        _ => defaults.num_samples,
+    let num_samples = if matches!(kind, PlannerKind::Cem | PlannerKind::Mppi) {
+        branches.unwrap_or(defaults.num_samples)
+    } else {
+        defaults.num_samples
     };
     let num_elites = elites.unwrap_or_else(|| (num_samples / 4).clamp(1, 8).min(num_samples));
-    let iterations = iterations.unwrap_or(match kind {
-        PlannerKind::Cem => defaults.iterations,
-        PlannerKind::Exhaustive | PlannerKind::BeamSearch | PlannerKind::Mppi => 1,
-    });
-    let continuous_branch_factor = match (kind, branches) {
-        (PlannerKind::BeamSearch, Some(b)) if matches!(action_space, ActionSpace::Continuous { .. }) => b,
+    let iterations = iterations.unwrap_or(if kind == PlannerKind::Cem { defaults.iterations } else { 1 });
+    let continuous_branch_factor = match (kind, branches, action_space) {
+        (PlannerKind::BeamSearch, Some(b), ActionSpace::Continuous { .. }) => b,
         _ => defaults.continuous_branch_factor,
     };
     let beam_width = beam_width.unwrap_or(match (kind, branches, action_space) {
@@ -83,16 +82,46 @@ pub(crate) fn build_planner_config_common(
     }
 }
 
+/// Running totals accumulated across MPC planning decisions, shared by `world plan` and `omni plan`.
+#[derive(Default)]
+pub(crate) struct PlanMetrics {
+    pub(crate) decisions: usize,
+    pub(crate) planning_ms: f64,
+    pub(crate) expected_return: f64,
+    pub(crate) survival_prob: f64,
+    pub(crate) branches: usize,
+    pub(crate) imagined_steps: usize,
+}
+
+impl PlanMetrics {
+    pub(crate) fn record(&mut self, res: &folo_world::PlanResult, plan_ms: f64) {
+        self.decisions += 1;
+        self.planning_ms += plan_ms;
+        self.expected_return += f64::from(res.expected_return);
+        self.survival_prob += f64::from(res.survival_prob);
+        self.branches = self.branches.saturating_add(res.branches_evaluated);
+        self.imagined_steps = self.imagined_steps.saturating_add(res.imagined_steps);
+    }
+
+    pub(crate) fn denom(&self) -> f64 {
+        self.decisions.max(1) as f64
+    }
+
+    pub(crate) fn mean_planning_ms(&self) -> f64 {
+        self.planning_ms / self.denom()
+    }
+
+    pub(crate) fn hz(&self) -> f64 {
+        let ms = self.mean_planning_ms();
+        if ms > 0.0 { 1000.0 / ms } else { 0.0 }
+    }
+}
+
 struct PlanSummary {
     planner_name: &'static str,
     episode_returns: Vec<f64>,
     episode_steps: Vec<usize>,
-    total_decisions: usize,
-    total_planning_ms: f64,
-    total_expected_return: f64,
-    total_survival_prob: f64,
-    total_branches: usize,
-    total_imagined_steps: usize,
+    metrics: PlanMetrics,
     random_episode_returns: Option<Vec<f64>>,
 }
 
@@ -199,8 +228,10 @@ fn load_seed_frames(
     context_len: usize,
     target_size: [u32; 2],
 ) -> Result<Vec<Image>, CliError> {
-    let start = paths.len().saturating_sub(context_len.max(1));
-    paths[start..].iter().map(|p| Ok(fit_frame(load_rgb_image(p)?, target_size))).collect()
+    paths[paths.len().saturating_sub(context_len.max(1))..]
+        .iter()
+        .map(|p| Ok(fit_frame(load_rgb_image(p)?, target_size)))
+        .collect()
 }
 
 fn synthetic_seed_frame(target_size: [u32; 2], seed: u64) -> Image {
@@ -411,9 +442,7 @@ fn run_plan_workload<W: WorldModel + 'static>(
     let (mut episode_returns, mut episode_steps) =
         (Vec::with_capacity(args.episodes), Vec::with_capacity(args.episodes));
     let mut random_returns = args.compare_random.then(|| Vec::with_capacity(args.episodes));
-    let (mut total_decisions, mut total_branches, mut total_imagined_steps) = (0usize, 0usize, 0usize);
-    let (mut total_planning_ms, mut total_expected_return, mut total_survival_prob) =
-        (0.0f64, 0.0f64, 0.0f64);
+    let mut metrics = PlanMetrics::default();
 
     for ep in 0..args.episodes {
         let ep_seed = mix_seed(&[args.seed, ep as u64, 0x504C_414E]);
@@ -428,14 +457,9 @@ fn run_plan_workload<W: WorldModel + 'static>(
             let t0 = Instant::now();
             let res = plan_env.plan(&mut planner)?;
             let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            total_decisions += 1;
+            metrics.record(&res, plan_ms);
             ep_decisions += 1;
-            total_planning_ms += plan_ms;
             ep_plan_ms += plan_ms;
-            total_expected_return += f64::from(res.expected_return);
-            total_survival_prob += f64::from(res.survival_prob);
-            total_branches = total_branches.saturating_add(res.branches_evaluated);
-            total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
 
             let mut terminated = false;
             for _ in 0..args.action_repeat.min(args.steps - ep_steps) {
@@ -480,12 +504,7 @@ fn run_plan_workload<W: WorldModel + 'static>(
         planner_name: planner_arg.as_str(),
         episode_returns,
         episode_steps,
-        total_decisions,
-        total_planning_ms,
-        total_expected_return,
-        total_survival_prob,
-        total_branches,
-        total_imagined_steps,
+        metrics,
         random_episode_returns: random_returns,
     })
 }
@@ -504,13 +523,14 @@ fn emit_summary(
     s: &PlanSummary,
     out: Out,
 ) {
-    let (ep_n, dec_n) = (s.episode_returns.len().max(1) as f64, s.total_decisions.max(1) as f64);
+    let m = &s.metrics;
+    let (ep_n, dec_n) = (s.episode_returns.len().max(1) as f64, m.denom());
     let mean_return = s.episode_returns.iter().sum::<f64>() / ep_n;
     let min_return = s.episode_returns.iter().copied().fold(f64::INFINITY, f64::min);
     let max_return = s.episode_returns.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mean_planning_ms = s.total_planning_ms / dec_n;
-    let decisions_per_sec = if mean_planning_ms > 0.0 { 1000.0 / mean_planning_ms } else { 0.0 };
-    let mean_branches = s.total_branches as f64 / dec_n;
+    let mean_planning_ms = m.mean_planning_ms();
+    let decisions_per_sec = m.hz();
+    let mean_branches = m.branches as f64 / dec_n;
     let random_mean_return =
         s.random_episode_returns.as_ref().map(|v| v.iter().sum::<f64>() / v.len().max(1) as f64);
     let return_gain = random_mean_return.map(|r| mean_return - r);
@@ -535,14 +555,14 @@ fn emit_summary(
         },
         "beam_width": planner_cfg.beam_width, "iterations": planner_cfg.iterations,
         "discount": planner_cfg.discount, "warm_start": planner_cfg.warm_start,
-        "episodes": s.episode_returns.len(), "steps": args.steps, "total_decisions": s.total_decisions,
+        "episodes": s.episode_returns.len(), "steps": args.steps, "total_decisions": m.decisions,
         "mean_steps": s.episode_steps.iter().sum::<usize>() as f64 / ep_n, "mean_return": mean_return,
         "min_return": if min_return.is_finite() { min_return } else { 0.0 },
         "max_return": if max_return.is_finite() { max_return } else { 0.0 },
-        "mean_expected_return": s.total_expected_return / dec_n,
-        "mean_survival_prob": s.total_survival_prob / dec_n,
+        "mean_expected_return": m.expected_return / dec_n,
+        "mean_survival_prob": m.survival_prob / dec_n,
         "mean_branches_evaluated": mean_branches,
-        "mean_imagined_steps": s.total_imagined_steps as f64 / dec_n,
+        "mean_imagined_steps": m.imagined_steps as f64 / dec_n,
         "mean_planning_ms": mean_planning_ms, "decisions_per_sec": decisions_per_sec,
         "episode_returns": s.episode_returns,
     });
@@ -556,30 +576,34 @@ fn emit_summary(
     }
     out.record(&rec);
 
-    out.human(format!(
-        "folo world plan  planner={}  source={}  device={}  horizon={}  episodes={}  steps={}",
-        s.planner_name,
-        env_name.unwrap_or(source_kind),
-        device_label(device),
-        planner_cfg.horizon,
-        s.episode_returns.len(),
-        args.steps,
-    ));
-    out.human(format!(
-        "{:<18} {:>12} {:>12} {:>12} {:>12}",
-        "policy", "mean_return", "plan_ms", "dec/sec", "branches/dec"
-    ));
-    out.human(format!(
-        "{:<18} {:>12.3} {:>12.2} {:>12.1} {:>12.1}",
-        format!("mpc ({})", s.planner_name),
-        mean_return,
-        mean_planning_ms,
-        decisions_per_sec,
-        mean_branches,
-    ));
+    out.human_lines([
+        format!(
+            "folo world plan  planner={}  source={}  device={}  horizon={}  episodes={}  steps={}",
+            s.planner_name,
+            env_name.unwrap_or(source_kind),
+            device_label(device),
+            planner_cfg.horizon,
+            s.episode_returns.len(),
+            args.steps,
+        ),
+        format!(
+            "{:<18} {:>12} {:>12} {:>12} {:>12}",
+            "policy", "mean_return", "plan_ms", "dec/sec", "branches/dec"
+        ),
+        format!(
+            "{:<18} {:>12.3} {:>12.2} {:>12.1} {:>12.1}",
+            format!("mpc ({})", s.planner_name),
+            mean_return,
+            mean_planning_ms,
+            decisions_per_sec,
+            mean_branches,
+        ),
+    ]);
     if let (Some(rm), Some(gain)) = (random_mean_return, return_gain) {
-        out.human(format!("{:<18} {:>12.3} {:>12} {:>12} {:>12}", "random", rm, "-", "-", "-"));
-        out.human(format!("{:<18} {:>+12.3}", "return_gain", gain));
+        out.human_lines([
+            format!("{:<18} {:>12.3} {:>12} {:>12} {:>12}", "random", rm, "-", "-", "-"),
+            format!("{:<18} {:>+12.3}", "return_gain", gain),
+        ]);
     }
 }
 

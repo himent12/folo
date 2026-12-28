@@ -373,32 +373,26 @@ pub(super) fn synth(args: SynthArgs, out: Out) -> Result<(), CliError> {
     let secs = t0.elapsed().as_secs_f64();
     let [train, val] = written.splits;
     out.record(&json!({
-        "event": "done",
-        "path": json::path(&written.root),
-        "yaml": json::path(&written.yaml),
-        "images": cfg.images,
-        "splits": splits_json([train, val, 0]),
-        "boxes": written.boxes,
-        "classes": names,
-        "shapes": classes,
-        "imgsz": cfg.imgsz,
-        "seed": cfg.seed,
-        "seconds": secs,
+        "event": "done", "path": json::path(&written.root), "yaml": json::path(&written.yaml),
+        "images": cfg.images, "splits": splits_json([train, val, 0]), "boxes": written.boxes,
+        "classes": names, "shapes": classes, "imgsz": cfg.imgsz, "seed": cfg.seed, "seconds": secs,
     }));
-    out.human(format!(
-        "wrote {} images ({train} train / {val} val, {} boxes) to {} in {secs:.1}s",
-        cfg.images,
-        written.boxes,
-        json::path(&written.root)
-    ));
     let mapping: Vec<String> = names
         .iter()
         .zip(&classes)
         .map(|(n, s)| if n.eq_ignore_ascii_case(s) { n.clone() } else { format!("{n} ({s})") })
         .collect();
-    out.human(format!("  classes  {}", mapping.join(", ")));
-    out.human(format!("  yaml     {}", json::path(&written.yaml)));
-    out.human(json::cli_command("next: folo dataset stats {dataset}", &[("dataset", &args.out_dir)]));
+    out.human_lines([
+        format!(
+            "wrote {} images ({train} train / {val} val, {} boxes) to {} in {secs:.1}s",
+            cfg.images,
+            written.boxes,
+            json::path(&written.root)
+        ),
+        format!("  classes  {}", mapping.join(", ")),
+        format!("  yaml     {}", json::path(&written.yaml)),
+        json::cli_command("next: folo dataset stats {dataset}", &[("dataset", &args.out_dir)]),
+    ]);
     Ok(())
 }
 
@@ -407,15 +401,7 @@ mod tests {
     use folo_test_support::TestDir;
 
     use super::*;
-
-    fn dir_entries(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
+    use crate::output_file::dir_names as dir_entries;
 
     fn sim_fail(claim: folo_data::unfinished::Claim, extra: bool) -> Result<WrittenDataset, DataError> {
         std::fs::create_dir_all(claim.dir().join("images/train")).unwrap();

@@ -116,10 +116,7 @@ fn bench_with_model<M: OmniModel + 'static>(
     if args.baseline == OmniBenchBaselineArg::None {
         let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
         let secs = t0.elapsed().as_secs_f64();
-        if let Some(ref p) = args.out {
-            write_pretty_json_atomic("omni bench", p, &report, "report JSON", false)?;
-        }
-        out.record(&report);
+        emit_report_json(out, args.out.as_deref(), &report)?;
         emit_eval(&report, secs);
         return Ok(());
     }
@@ -154,12 +151,17 @@ fn bench_with_model<M: OmniModel + 'static>(
         }
     };
     let secs = t0.elapsed().as_secs_f64();
-    if let Some(ref p) = args.out {
-        write_pretty_json_atomic("omni bench", p, &comparison, "report JSON", false)?;
-    }
-    out.record(&comparison);
+    emit_report_json(out, args.out.as_deref(), &comparison)?;
     emit_eval(&comparison.omni.report, secs);
     print_comparison_table(out, &comparison);
+    Ok(())
+}
+
+fn emit_report_json(out: Out, path: Option<&Path>, report: &impl serde::Serialize) -> Result<(), CliError> {
+    if let Some(path) = path {
+        write_pretty_json_atomic("omni bench", path, report, "report JSON", false)?;
+    }
+    out.record(report);
     Ok(())
 }
 
@@ -177,9 +179,9 @@ pub(super) fn resolve_bench_env(
     meta: &OmniWeightsMeta,
 ) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
     match explicit_env {
-        Some(env_id) => {
-            let (space, remap) = verify_env_compat(&env_id, meta)?;
-            Ok((env_id, space, remap))
+        Some(id) => {
+            let (sp, rm) = verify_env_compat(&id, meta)?;
+            Ok((id, sp, rm))
         }
         None => infer_compatible_env(meta),
     }
@@ -217,6 +219,15 @@ fn load_external_detector(
     }
     let stem = path.file_stem().map_or_else(|| "detector".into(), |s| s.to_string_lossy().into_owned());
     Ok((format!("{stem}+bytetrack"), adapter))
+}
+
+fn probe_env_cfg(want_continuous: bool) -> EnvConfig {
+    EnvConfig {
+        resolution: [64, 64],
+        max_steps: 32,
+        continuous: want_continuous.then_some(true),
+        ..EnvConfig::default()
+    }
 }
 
 enum ClassSource {
@@ -441,15 +452,6 @@ fn print_comparison_table(out: Out, cmp: &TrackerComparisonReport) {
         ),
     ] {
         out.human(format!("  {label:<24} {ov:>8} {bv:>8} {dv:>8}"));
-    }
-}
-
-fn probe_env_cfg(want_continuous: bool) -> EnvConfig {
-    EnvConfig {
-        resolution: [64, 64],
-        max_steps: 32,
-        continuous: want_continuous.then_some(true),
-        ..EnvConfig::default()
     }
 }
 

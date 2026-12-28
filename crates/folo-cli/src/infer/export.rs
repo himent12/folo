@@ -85,16 +85,17 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         ExportFormatArg::FoloF16 => ("folo-f16", FloatDType::F16, "-f16", "folo"),
         ExportFormatArg::Folo => ("folo", FloatDType::F32, "-fused", "folo"),
         ExportFormatArg::Weights => ("weights", FloatDType::F32, "-weights", "folo"),
-        ExportFormatArg::Onnx if args.half && args.decode => {
-            ("onnx", FloatDType::F16, "-decoded-f16", "onnx")
+        ExportFormatArg::Onnx => {
+            let (dt, suf) = match (args.half, args.project_neck, args.decode) {
+                (true, _, true) => (FloatDType::F16, "-decoded-f16"),
+                (true, _, false) => (FloatDType::F16, "-f16"),
+                (false, true, true) => (FloatDType::F32, "-decoded-projected"),
+                (false, true, false) => (FloatDType::F32, "-projected"),
+                (false, false, true) => (FloatDType::F32, "-decoded"),
+                (false, false, false) => (FloatDType::F32, ""),
+            };
+            ("onnx", dt, suf, "onnx")
         }
-        ExportFormatArg::Onnx if args.half => ("onnx", FloatDType::F16, "-f16", "onnx"),
-        ExportFormatArg::Onnx if args.project_neck && args.decode => {
-            ("onnx", FloatDType::F32, "-decoded-projected", "onnx")
-        }
-        ExportFormatArg::Onnx if args.project_neck => ("onnx", FloatDType::F32, "-projected", "onnx"),
-        ExportFormatArg::Onnx if args.decode => ("onnx", FloatDType::F32, "-decoded", "onnx"),
-        ExportFormatArg::Onnx => ("onnx", FloatDType::F32, "", "onnx"),
     };
     let dtype_name = dtype.as_str().to_ascii_lowercase();
 
@@ -217,18 +218,19 @@ mod tests {
     fn save_unfused_keyless(path: &std::path::Path, v2: bool) {
         let classes: Vec<String> = COCO_CLASSES.iter().map(|s| (*s).to_string()).collect();
         let mut rng = folo_core::rng::Rng::seed(11);
+        macro_rules! save_model {
+            ($m:expr) => {{
+                let mut m = $m;
+                m.set_classes(classes).unwrap();
+                m.set_imgsz(64);
+                m.eval();
+                m.save(path).unwrap();
+            }};
+        }
         if v2 {
-            let mut m = FoloV2Model::with_rng(FoloV2Config::new("n", 80).unwrap(), &mut rng).unwrap();
-            m.set_classes(classes).unwrap();
-            m.set_imgsz(64);
-            m.eval();
-            m.save(path).unwrap();
+            save_model!(FoloV2Model::with_rng(FoloV2Config::new("n", 80).unwrap(), &mut rng).unwrap());
         } else {
-            let mut m = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut rng).unwrap();
-            m.set_classes(classes).unwrap();
-            m.set_imgsz(64);
-            m.eval();
-            m.save(path).unwrap();
+            save_model!(FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut rng).unwrap());
         }
     }
 
@@ -249,28 +251,21 @@ mod tests {
                 (ExportFormatArg::Folo, FloatDType::F32, "fused"),
                 (ExportFormatArg::Weights, FloatDType::F32, "weights"),
             ] {
-                let stamped_dst = dir.join(format!("{tag}-{ext_tag}-stamped.folo"));
-                let mut out_stamped =
-                    OutputFile::new("export", &src, Some(stamped_dst.clone()), "", "folo").unwrap();
-                write_folo_export_with(&file, fmt, dtype, &mut out_stamped, stamp_true).unwrap();
-                out_stamped.publish().unwrap();
-                let reopened = ModelFile::open(&stamped_dst).unwrap();
-                assert_eq!(metadata_coco_fit(reopened.metadata()), Some(true), "{tag} {ext_tag} stamped");
-
-                let unmarked_dst = dir.join(format!("{tag}-{ext_tag}-unmarked.folo"));
-                let mut out_unmarked =
-                    OutputFile::new("export", &src, Some(unmarked_dst.clone()), "", "folo").unwrap();
-                write_folo_export_with(
-                    &file,
-                    fmt,
-                    dtype,
-                    &mut out_unmarked,
-                    folo_vision::preset::propagate_coco_fit,
-                )
-                .unwrap();
-                out_unmarked.publish().unwrap();
-                let reopened_unmarked = ModelFile::open(&unmarked_dst).unwrap();
-                assert_eq!(metadata_coco_fit(reopened_unmarked.metadata()), None, "{tag} {ext_tag} unmarked");
+                for (kind, prop, want) in [
+                    ("stamped", stamp_true as fn(&ModelFile, &mut Metadata), Some(true)),
+                    (
+                        "unmarked",
+                        folo_vision::preset::propagate_coco_fit as fn(&ModelFile, &mut Metadata),
+                        None,
+                    ),
+                ] {
+                    let dst = dir.join(format!("{tag}-{ext_tag}-{kind}.folo"));
+                    let mut out = OutputFile::new("export", &src, Some(dst.clone()), "", "folo").unwrap();
+                    write_folo_export_with(&file, fmt, dtype, &mut out, prop).unwrap();
+                    out.publish().unwrap();
+                    let reopened = ModelFile::open(&dst).unwrap();
+                    assert_eq!(metadata_coco_fit(reopened.metadata()), want, "{tag} {ext_tag} {kind}");
+                }
             }
         }
     }

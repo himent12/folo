@@ -109,12 +109,17 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "stopping omni training after the current batch (interrupt again to abort)…",
     );
 
-    if let Some(ref tr) = transfer_report {
-        out.record(&json!({
-            "event": "transfer", "path": args.transfer_from.as_deref().map(json::path),
+    let transfer_summary = |tr: &TransferReport| {
+        json!({
             "source_task": tr.source_task, "loaded": tr.loaded, "skipped": tr.skipped_names.len(),
             "coverage": tr.coverage(), "low_coverage_warning": tr.low_coverage_warning,
-        }));
+        })
+    };
+    if let Some(ref tr) = transfer_report {
+        out.record(&crate::world::rollout::merge_json(
+            json!({ "event": "transfer", "path": args.transfer_from.as_deref().map(json::path) }),
+            transfer_summary(tr),
+        ));
         out.human(format!(
             "transferred {} of {} tensors ({:.1}%) from {} (task `{}`)",
             tr.loaded,
@@ -173,12 +178,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         .as_deref()
         .map(|dir| run_weights_json(dir, trainer.materialized_best_path().is_some() || run_out.best_valid));
 
-    let transfer_json = transfer_report.as_ref().map(|tr| {
-        json!({
-            "source_task": tr.source_task, "loaded": tr.loaded, "skipped": tr.skipped_names.len(),
-            "coverage": tr.coverage(), "low_coverage_warning": tr.low_coverage_warning,
-        })
-    });
+    let transfer_json = transfer_report.as_ref().map(transfer_summary);
 
     out.record(&crate::world::rollout::merge_json(
         json!({
@@ -460,10 +460,9 @@ fn init_model(
     args: &OmniTrainArgs,
     cfg: OmniModelConfig,
 ) -> Result<(FoloOmniModel, Option<TransferReport>), CliError> {
-    let model =
-        FoloOmniModel::new(cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?;
-    let transfer = args.transfer_from.as_deref().map(|path| run_transfer(&model, path)).transpose()?;
-    Ok((model, transfer))
+    let m = FoloOmniModel::new(cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?;
+    let tr = args.transfer_from.as_deref().map(|p| run_transfer(&m, p)).transpose()?;
+    Ok((m, tr))
 }
 
 fn run_transfer(model: &FoloOmniModel, path: &Path) -> Result<TransferReport, CliError> {
@@ -483,16 +482,14 @@ fn run_epochs(
 ) -> Result<TrainRunOutcome, CliError> {
     let mut on_epoch = |ep: &OmniEpochReport| {
         record_event(ep, "epoch", out);
-        let mut val_parts = Vec::new();
-        if let Some(p) = ep.val_psnr_1step {
-            val_parts.push(format!("val_psnr={p:.2}dB"));
-        }
-        if let Some(dl) = ep.val_det_loss {
-            val_parts.push(format!("val_det={dl:.4}"));
-        }
-        if let Some(m) = ep.val_map50 {
-            val_parts.push(format!("val_map50={m:.4}"));
-        }
+        let val_parts: Vec<String> = [
+            ep.val_psnr_1step.map(|p| format!("val_psnr={p:.2}dB")),
+            ep.val_det_loss.map(|dl| format!("val_det={dl:.4}")),
+            ep.val_map50.map(|m| format!("val_map50={m:.4}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let val_s = if val_parts.is_empty() { String::new() } else { format!("  {}", val_parts.join("  ")) };
         out.human(format!(
             "epoch {:>4}/{total_epochs}  step={}  loss={:.4} (flow={:.4} det={:.4}){val_s}  {:.2}s",
@@ -585,12 +582,8 @@ fn emit_step(
     out: Out,
 ) {
     out.record(&json!({
-        "event": "step",
-        "step": step_in_run,
-        "target_steps": target_steps,
-        "total_step": total_step,
-        "skipped": skipped,
-        "loss": loss,
+        "event": "step", "step": step_in_run, "target_steps": target_steps,
+        "total_step": total_step, "skipped": skipped, "loss": loss,
     }));
     let skip_tag = if skipped { " [skipped]" } else { "" };
     out.human(format!(

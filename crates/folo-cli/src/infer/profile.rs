@@ -17,20 +17,14 @@ use super::{check_pos, check_unit, invalid_config, open_model};
 
 /// A positive flag, its explicit negative counterpart, or no override.
 pub(super) fn toggle(on: bool, off: bool) -> Option<bool> {
-    if on {
-        Some(true)
-    } else if off {
-        Some(false)
-    } else {
-        None
-    }
+    on.then_some(true).or_else(|| off.then_some(false))
 }
 
 pub(super) fn check_budget_ms(command: &str, v: f64) -> Result<(), CliError> {
-    if bounds::POSITIVE_FLOAT.contains_f64(v) {
-        return Ok(());
-    }
-    Err(invalid_config(command, format!("--budget-ms must be finite and > 0, got {v}")))
+    bounds::POSITIVE_FLOAT
+        .contains_f64(v)
+        .then_some(())
+        .ok_or_else(|| invalid_config(command, format!("--budget-ms must be finite and > 0, got {v}")))
 }
 
 fn check_profile_args(args: &ProfileArgs) -> Result<(), CliError> {
@@ -44,21 +38,15 @@ fn check_profile_args(args: &ProfileArgs) -> Result<(), CliError> {
         check_pos("profile", "--max-det", u64::from(m))?;
     }
     super::check_imgsz("profile", args.imgsz, bounds::INFER_IMGSZ)?;
-    if let Some(w) = args.warmup
-        && !bounds::PROFILE_WARMUP.contains_u64(w as u64)
-    {
-        return Err(invalid_config(
-            "profile",
-            format!("--warmup must be in 0..={}, got {w}", folo_vision::preset::MAX_PROFILE_WARMUP),
-        ));
-    }
-    if let Some(r) = args.repeats
-        && !bounds::PROFILE_REPEATS.contains_u64(r as u64)
-    {
-        return Err(invalid_config(
-            "profile",
-            format!("--repeats must be in 1..={}, got {r}", folo_vision::preset::MAX_PROFILE_REPEATS),
-        ));
+    for (val, b, flag, lo, hi) in [
+        (args.warmup, bounds::PROFILE_WARMUP, "--warmup", 0, folo_vision::preset::MAX_PROFILE_WARMUP),
+        (args.repeats, bounds::PROFILE_REPEATS, "--repeats", 1, folo_vision::preset::MAX_PROFILE_REPEATS),
+    ] {
+        if let Some(v) = val
+            && !b.contains_u64(v as u64)
+        {
+            return Err(invalid_config("profile", format!("{flag} must be in {lo}..={hi}, got {v}")));
+        }
     }
     for path in &args.images {
         check_probe_path(path)?;
@@ -97,19 +85,12 @@ pub(super) fn format_effective_line(eff: &EffectiveInference) -> String {
 
 pub(super) fn print_effective_human(out: Out, eff: &EffectiveInference) {
     out.human(format_effective_line(eff));
-    for note in &eff.notes {
-        out.human(format!("note: {note}"));
-    }
+    out.human_lines(eff.notes.iter().map(|n| format!("note: {n}")));
 }
 
 fn format_budget_ms(budget: f64) -> String {
-    if budget >= 1.0 {
-        let s = format!("{budget:.1}");
-        if s.parse::<f64>() == Ok(budget) {
-            return format!("{s} ms");
-        }
-    } else if budget >= 0.05 {
-        let s = format!("{budget:.2}");
+    if budget >= 0.05 {
+        let s = if budget >= 1.0 { format!("{budget:.1}") } else { format!("{budget:.2}") };
         if s.parse::<f64>() == Ok(budget) {
             return format!("{s} ms");
         }
@@ -189,9 +170,7 @@ pub(super) fn print_profile_human(out: Out, report: &InferenceProfileReport) {
         out.human(format!("recommended: {} — {}", report.recommended, report.reason));
     }
     if let Some(selected) = report.presets.iter().find(|e| e.preset == report.selected) {
-        for note in &selected.effective.notes {
-            out.human(format!("note: {note}"));
-        }
+        out.human_lines(selected.effective.notes.iter().map(|n| format!("note: {n}")));
     }
 }
 
@@ -211,18 +190,21 @@ pub fn profile(args: ProfileArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("profile", e);
     check_profile_args(&args)?;
 
-    let probe_images = if args.images.is_empty() {
-        None
-    } else {
-        let mut imgs = Vec::with_capacity(args.images.len());
-        for path in &args.images {
-            let img = folo_data::read_image(path).map_err(|e| {
-                rt_err("image_decode_failed", format!("cannot decode {}: {e}", folo_api::json::path(path)))
-            })?;
-            imgs.push(img);
-        }
-        Some(imgs)
-    };
+    let probe_images = (!args.images.is_empty())
+        .then(|| {
+            args.images
+                .iter()
+                .map(|path| {
+                    folo_data::read_image(path).map_err(|e| {
+                        rt_err(
+                            "image_decode_failed",
+                            format!("cannot decode {}: {e}", folo_api::json::path(path)),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
 
     let shape = format!("profile imgsz {:?} head {:?} task {:?}", args.imgsz, args.head, args.task);
     let model = open_model("profile", &args.model, &args.runtime, &shape)?;

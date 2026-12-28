@@ -7,7 +7,7 @@ use crate::test_support::{
     CountingListener, LoopbackServer, call_code, call_ok, json_merge, mock_mcp, opts, png_bytes, proxy_mcp,
     proxy_mcp_features,
 };
-use folo_api::{ClassMetrics, Split, ValMetrics, ValReport, ValTiming};
+use folo_api::ValReport;
 use folo_server::Store;
 
 /// Tools validate paging and argument ranges before hitting the store or proxy server.
@@ -311,32 +311,18 @@ fn read_image_thresholds_errors_and_fit_val_omits_oversized_thresholds_whole() {
     );
     assert!(thr_err.body.message.starts_with(&format!("reading {}:", folo_api::json::path(invalid))));
 
+    let report: ValReport = serde_json::from_value(json!({
+        "model_id": "m_big", "dataset_id": "ds_big", "dataset_name": "big",
+        "split": "val", "imgsz": 640, "images": 100,
+        "val": { "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7, "best_f1_conf": 0.35,
+                 "per_class": [
+                     { "class": 0, "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7 }
+                 ] },
+        "timing": { "total_s": 1.0, "per_image_ms": 10.0 }
+    }))
+    .unwrap();
     let mut result = ValToolResult {
-        report: ValReport {
-            model_id: "m_big".into(),
-            dataset_id: "ds_big".into(),
-            dataset_name: Some("big".into()),
-            dataset_revision: None,
-            split: Split::Val,
-            imgsz: 640,
-            images: 100,
-            val: ValMetrics {
-                map50: 0.7,
-                map50_95: 0.5,
-                precision: 0.8,
-                recall: 0.7,
-                best_f1_conf: Some(0.35),
-                per_class: vec![ClassMetrics {
-                    class: 0,
-                    map50: 0.7,
-                    map50_95: 0.5,
-                    precision: 0.8,
-                    recall: 0.7,
-                }],
-            },
-            timing: ValTiming { total_s: 1.0, per_image_ms: 10.0 },
-            effective: None,
-        },
+        report,
         diagnostics: Some(ValDiagnosticsOut {
             conf: 0.25,
             tp_iou: 0.5,

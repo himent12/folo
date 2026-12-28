@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::cli::{OmniPlanArgs, OmniStrategyArg};
 use crate::output::{CliError, Out};
-use crate::world::plan::{SharedWorldModel, build_planner_config_common};
+use crate::world::plan::{PlanMetrics, SharedWorldModel, build_planner_config_common};
 use crate::world::rollout::{
     check_discount_and_penalty, check_opt_paths, check_pos_all, check_unit_all, fit_frame,
     push_context_window,
@@ -71,7 +71,7 @@ fn check_policy_space(
         "policy {} action space ({}) does not match {label} action space ({})",
         json::path(policy_path),
         describe_action_space(policy_space),
-        describe_action_space(expected),
+        describe_action_space(expected)
     );
     Ok(())
 }
@@ -180,9 +180,8 @@ fn plan_with_model<M: OmniModel + 'static>(
         OmniPlanEnv::Image { engine: Box::new(engine) }
     };
 
-    let (mut total_planning_ms, mut total_return, mut total_expected_return, mut total_survival_prob) =
-        (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    let (mut total_branches, mut total_imagined_steps) = (0usize, 0usize);
+    let mut total_return = 0.0f64;
+    let mut metrics = PlanMetrics::default();
     let mut decisions = Vec::with_capacity(args.steps);
 
     for step_idx in 0..args.steps {
@@ -195,11 +194,7 @@ fn plan_with_model<M: OmniModel + 'static>(
         }
         .map_err(|e| omni_error("omni plan", e))?;
         let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        total_planning_ms += plan_ms;
-        total_expected_return += f64::from(res.expected_return);
-        total_survival_prob += f64::from(res.survival_prob);
-        total_branches = total_branches.saturating_add(res.branches_evaluated);
-        total_imagined_steps = total_imagined_steps.saturating_add(res.imagined_steps);
+        metrics.record(&res, plan_ms);
 
         let action_desc = describe_action(&res.best_action, Some(&action_space));
         let (reward_field, reward_val, terminated, human_rew) = match &mut plan_env {
@@ -247,9 +242,8 @@ fn plan_with_model<M: OmniModel + 'static>(
         }
     }
 
-    let n = decisions.len().max(1) as f64;
-    let mean_plan_ms = total_planning_ms / n;
-    let plan_hz = if mean_plan_ms > 0.0 { 1000.0 / mean_plan_ms } else { 0.0 };
+    let n = metrics.denom();
+    let (mean_plan_ms, plan_hz) = (metrics.mean_planning_ms(), metrics.hz());
     let secs = t_all.elapsed().as_secs_f64();
     let best_action = decisions.first().and_then(|d| d.get("best_action")).cloned();
     let best_action_desc = decisions.first().and_then(|d| d.get("action_desc")).cloned();
@@ -266,9 +260,9 @@ fn plan_with_model<M: OmniModel + 'static>(
         "fast_future_rl": args.fast_future_rl, "tensor_cores": args.tensor_cores,
         "objectives": parsed_objs.wire_specs, "steps_executed": decisions.len(),
         "best_action": best_action, "best_action_desc": best_action_desc, "total_return": total_return,
-        "mean_expected_return": total_expected_return / n, "mean_survival_prob": total_survival_prob / n,
-        "mean_branches_evaluated": total_branches as f64 / n,
-        "mean_imagined_steps": total_imagined_steps as f64 / n, "mean_planning_ms": mean_plan_ms,
+        "mean_expected_return": metrics.expected_return / n, "mean_survival_prob": metrics.survival_prob / n,
+        "mean_branches_evaluated": metrics.branches as f64 / n,
+        "mean_imagined_steps": metrics.imagined_steps as f64 / n, "mean_planning_ms": mean_plan_ms,
         "plan_hz": plan_hz, "seconds": secs,
     }));
     out.human(format!(

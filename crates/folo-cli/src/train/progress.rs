@@ -66,13 +66,11 @@ impl Progress {
                     return;
                 }
                 let filled = (((k as f64 / nb as f64) * BAR as f64).round() as usize).min(BAR);
-                let eta = {
-                    let secs = s.eta_s.max(0.0).round() as u64;
-                    if secs >= 3600 {
-                        format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
-                    } else {
-                        format!("{}m{:02}s", secs / 60, secs % 60)
-                    }
+                let secs = s.eta_s.max(0.0).round() as u64;
+                let eta = if secs >= 3600 {
+                    format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
+                } else {
+                    format!("{}m{:02}s", secs / 60, secs % 60)
                 };
                 let line = format!(
                     "epoch {:>3}/{} [{}{}] {:>4}/{nb}  box {:.3}  cls {:.3}  dfl {:.3}  {:>6.1} img/s  ETA {eta}",
@@ -87,22 +85,21 @@ impl Progress {
                     s.imgs_per_s
                 );
                 let mut stdout = std::io::stdout().lock();
-                if self.tty {
-                    let _ = write!(stdout, "\r\x1b[2K{line}");
+                let _ = if self.tty {
                     self.live = true;
+                    write!(stdout, "\r\x1b[2K{line}")
                 } else {
-                    let _ = writeln!(stdout, "{line}");
-                }
+                    writeln!(stdout, "{line}")
+                };
                 let _ = stdout.flush();
             }
             RunEvent::Epoch(ep) => {
                 self.end_line();
-                if !self.header {
+                if !std::mem::replace(&mut self.header, true) {
                     println!(
                         "{:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9} {:>7}",
                         "epoch", "box", "cls", "dfl", "P", "R", "mAP50", "mAP50-95", "time"
                     );
-                    self.header = true;
                 }
                 let (l, v) = (&ep.train_loss, &ep.val);
                 println!(
@@ -151,23 +148,14 @@ pub(super) fn auto_batch_json(
     }
     if let Some(plan) = plan {
         let mut v = serde_json::to_value(plan).expect("AutoBatchPlan serializes");
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("probed".into(), json!(true));
-        }
+        v["probed"] = json!(true);
         return Some(v);
     }
     let mut v = json!({
-        "probed": false,
-        "chosen_batch": cfg.batch,
-        "grad_accum": accumulate,
-        "effective_batch": cfg.batch.saturating_mul(accumulate),
-        "target_utilization": cfg.auto_batch_target,
+        "probed": false, "chosen_batch": cfg.batch, "grad_accum": accumulate,
+        "effective_batch": cfg.batch.saturating_mul(accumulate), "target_utilization": cfg.auto_batch_target,
     });
-    if resumed {
-        v["resumed"] = json!(true);
-    } else {
-        v["fallback"] = json!("cpu");
-    }
+    v[if resumed { "resumed" } else { "fallback" }] = if resumed { json!(true) } else { json!("cpu") };
     Some(v)
 }
 
@@ -182,19 +170,15 @@ pub(super) fn finish(
     let best_metrics = recover_best_metrics(s, run_dir);
     let path = |p: &Option<PathBuf>| p.as_ref().map(json::path);
     let mut done = json!({
-        "event": "done",
-        "status": s.status,
-        "run_dir": json::path(run_dir),
-        "epochs_completed": s.epochs_completed,
-        "epochs": cfg.epochs,
-        "early_stopped": s.early_stopped,
+        "event": "done", "status": s.status, "run_dir": json::path(run_dir),
+        "epochs_completed": s.epochs_completed, "epochs": cfg.epochs, "early_stopped": s.early_stopped,
         "best": s.best.map(|(epoch, fitness)| json!({ "epoch": epoch, "map50_95": fitness })),
         "best_metrics": best_metrics,
         "weights": { "best": path(&s.best_weights), "last": path(&s.last) },
         "resolved": resolved,
     });
-    if let (Some(ab), Some(obj)) = (auto_batch, done.as_object_mut()) {
-        obj.insert("auto_batch".into(), ab.clone());
+    if let Some(ab) = auto_batch {
+        done["auto_batch"] = ab.clone();
     }
     out.record(&done);
     let verb = match s.status {

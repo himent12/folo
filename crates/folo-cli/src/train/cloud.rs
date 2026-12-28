@@ -9,14 +9,13 @@ use folo_api::{
     Augment, CloudAvailability, CloudOffer, Compute, DatasetFormat, Head, RegisterDataset, Run, RunStatus,
     TrainConfig,
 };
-use folo_server::RealStore;
 use folo_server::store::{
-    AutoBatchOptions, CloudPreemptionStatus, DEFAULT_MAX_PREEMPT_RETRIES, RunOptions, Store,
+    AutoBatchOptions, CloudPreemptionStatus, DEFAULT_MAX_PREEMPT_RETRIES, RunOptions,
     check_max_preempt_retries, parse_arch_override,
 };
 use serde_json::json;
 
-use crate::bench::{StoreTarget, connect_store, not_found_err, usage_err};
+use crate::bench::{StoreSession, not_found_err, usage_err};
 use crate::cli::bounds::{
     CLOUD_DISK_GB, CLOUD_MAX_HOURS, CLOUD_MAX_PREEMPT_RETRIES, CLOUD_SWARM_SIZE, NON_NEGATIVE_FLOAT,
     TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
@@ -24,7 +23,6 @@ use crate::cli::bounds::{
 use crate::cli::{FormatArg, HeadArg, JsonEvents, TrainArgs};
 use crate::cloud::api_error;
 use crate::output::{CliError, ExitCode, Out};
-use crate::serve_lock::ServeLock;
 
 use super::invalid_config;
 
@@ -154,33 +152,17 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
     Ok((arch, None))
 }
 
-struct CloudSession {
-    store: Arc<dyn Store>,
-    local: Option<ServeLock>,
-}
-
-impl Drop for CloudSession {
-    fn drop(&mut self) {
-        if self.local.is_some() {
-            self.store.shutdown();
-        }
-    }
-}
-
-fn open_session(args: &TrainArgs) -> Result<CloudSession, CliError> {
-    match connect_store(
+fn open_session(args: &TrainArgs) -> Result<StoreSession, CliError> {
+    StoreSession::open(
         args.server.as_deref(),
         args.data_dir.clone(),
         args.token.as_deref(),
         args.tls_ca.as_deref(),
         None,
-    )? {
-        StoreTarget::Http { store, .. } => Ok(CloudSession { store, local: None }),
-        StoreTarget::Local { data_dir, lock } => Ok(CloudSession {
-            store: Arc::new(RealStore::open(data_dir).published_weights(folo_api::weights::cache_dir())),
-            local: Some(lock),
-        }),
-    }
+        false,
+        None,
+    )
+    .map(|(s, _)| s)
 }
 
 pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError> {
@@ -329,6 +311,13 @@ fn failed_run_error(run: &Run) -> CliError {
     )
 }
 
+fn emit_record(mut rec: serde_json::Value, preemption: Option<&CloudPreemptionStatus>, out: Out) {
+    if let Some(p) = preemption {
+        rec["cloud_preemption"] = json!(p);
+    }
+    out.record(&rec);
+}
+
 #[derive(PartialEq, Eq)]
 struct ProgressSig {
     status: RunStatus,
@@ -339,7 +328,7 @@ struct ProgressSig {
 }
 
 fn follow_cloud_run_with_poll(
-    session: &CloudSession,
+    session: &StoreSession,
     run_id: &str,
     stop: &AtomicBool,
     json_events: JsonEvents,
@@ -404,13 +393,6 @@ fn follow_cloud_run_with_poll(
             RunStatus::Queued | RunStatus::Running | RunStatus::Stopping => std::thread::sleep(poll),
         }
     }
-}
-
-fn emit_record(mut rec: serde_json::Value, preemption: Option<&CloudPreemptionStatus>, out: Out) {
-    if let Some(p) = preemption {
-        rec["cloud_preemption"] = json!(p);
-    }
-    out.record(&rec);
 }
 
 fn emit_progress(run: &Run, preemption: Option<&CloudPreemptionStatus>, out: Out) {
@@ -526,6 +508,8 @@ mod tests {
             ("--hybrid --server http://localhost:7878", "--hybrid"),
             ("--swarm-size 0", "--swarm-size"),
             ("--swarm-size 9", "--swarm-size"),
+            ("--max-hours 0 --disk-gb 1", "--max-hours"),
+            ("--format voc --imgsz 1", "--format voc"),
             ("--format voc", "--format voc"),
             ("--batch auto", "--batch auto"),
             ("--model folo2-n", "folo2-n"),
@@ -593,6 +577,7 @@ mod tests {
     #[test]
     fn follow_retries_transient_stop_error_and_reports_persistent_stop_failure() {
         use folo_server::error::{Error as ServerError, Result as SRes};
+        use folo_server::store::Store;
         use std::sync::atomic::AtomicU32;
 
         struct StopStore {
@@ -668,7 +653,7 @@ mod tests {
         };
         let run = |store: Arc<StopStore>, id, stop: &AtomicBool, ev| {
             follow_cloud_run_with_poll(
-                &CloudSession { store, local: None },
+                &StoreSession { store, local: None },
                 id,
                 stop,
                 ev,

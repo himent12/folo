@@ -30,6 +30,25 @@ pub(crate) fn create_temp_file_with(
     }
 }
 
+/// Creates `path`'s parent directory when non-empty.
+pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => std::fs::create_dir_all(parent),
+        None => Ok(()),
+    }
+}
+
+/// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
+#[cfg(test)]
+pub(crate) fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> {
     create_temp_file_with(dir, skip_name, &NEXT_TEMP)
 }
@@ -164,17 +183,16 @@ fn check_target(command: &str, o: &Path, has_model: bool) -> Result<(), CliError
 }
 
 fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
-    let hint = if has_model {
-        "pass another --output, or leave it out for a free name next to --model"
-    } else {
-        "pass another --out path, or remove the existing file first"
-    };
     CliError::new(
         ExitCode::Runtime,
         "output_exists",
         format!("{} exists; {command} never overwrites", folo_api::json::path(o)),
     )
-    .hint(hint)
+    .hint(if has_model {
+        "pass another --output, or leave it out for a free name next to --model"
+    } else {
+        "pass another --out path, or remove the existing file first"
+    })
 }
 
 fn io_error(o: &Path, e: std::io::Error) -> CliError {
@@ -243,8 +261,13 @@ pub(crate) fn write_exported_folo(
     model: &dyn folo_nn::Module,
     dtype: folo_nn::io::FloatDType,
 ) -> Result<(PathBuf, u64), CliError> {
-    let output = OutputFile::new(command, model_path, output_path, suffix, "folo")?;
-    write_folo_to_output(output, command, fm, model, dtype)
+    write_folo_to_output(
+        OutputFile::new(command, model_path, output_path, suffix, "folo")?,
+        command,
+        fm,
+        model,
+        dtype,
+    )
 }
 
 /// Move a loaded module to `device` (when non-CPU) and switch it to eval mode.
@@ -292,10 +315,14 @@ pub(crate) fn read_inspect_summary(
         .clone();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let params = crate::world::count_model_params(&file, skip_buffer);
-    let kind = cm.kind.as_str();
-    let precision = cm.dtype.as_str().to_ascii_lowercase();
-    let has_ema = file.has_ema();
-    Ok(InspectSummary { kind, precision, has_ema, bytes, params, cm })
+    Ok(InspectSummary {
+        kind: cm.kind.as_str(),
+        precision: cm.dtype.as_str().to_ascii_lowercase(),
+        has_ema: file.has_ema(),
+        bytes,
+        params,
+        cm,
+    })
 }
 
 /// Checks that a `.folo` model path exists, returning `NotFound` (`world_model_not_found` or `model_not_found`).
@@ -342,7 +369,7 @@ mod tests {
 
     use folo_test_support::TestDir;
 
-    use super::{NEXT_TEMP, OutputFile};
+    use super::{NEXT_TEMP, OutputFile, dir_names};
     use crate::output::{CliError, ExitCode};
 
     fn fixture(tag: &str) -> (TestDir, PathBuf) {
@@ -353,32 +380,29 @@ mod tests {
     }
 
     fn names(dir: &TestDir) -> Vec<String> {
-        let mut n: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        n.sort();
-        n
+        dir_names(dir.path())
     }
 
     #[test]
     fn a_killed_export_leaves_its_output_absent_or_complete_never_empty() {
         let (dir, model) = fixture("cli-output-killed");
         let out = dir.join("new.onnx");
-        for step in 0..4 {
-            let mut killed = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
-            if step == 1 {
-                killed.write_bytes(b"ha").unwrap();
-            } else if step >= 2 {
-                killed.write_bytes(b"done").unwrap();
+        for (step, data) in
+            [(0, None), (1, Some(&b"ha"[..])), (2, Some(&b"done"[..])), (3, Some(&b"done"[..]))]
+        {
+            let mut f = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
+            if let Some(b) = data {
+                f.write_bytes(b).unwrap();
             }
             if step == 3 {
-                assert_eq!(killed.publish().unwrap(), out);
-                assert_eq!(std::fs::read(&out).unwrap(), b"done");
+                assert_eq!(
+                    (f.publish().unwrap(), std::fs::read(&out).unwrap()),
+                    (out.clone(), b"done".to_vec())
+                );
                 continue;
             }
-            killed.file.take();
-            std::mem::forget(killed);
+            f.file.take();
+            std::mem::forget(f);
             assert!(!out.exists(), "step {step}: the output exists before the export finished");
             assert!(
                 names(&dir)
@@ -390,8 +414,7 @@ mod tests {
         std::fs::remove_file(&out).unwrap();
         let mut retry = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
         retry.write_bytes(b"again").unwrap();
-        assert_eq!(retry.publish().unwrap(), out);
-        assert_eq!(std::fs::read(&out).unwrap(), b"again");
+        assert_eq!((retry.publish().unwrap(), std::fs::read(&out).unwrap()), (out, b"again".to_vec()));
     }
 
     #[test]

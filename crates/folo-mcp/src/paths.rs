@@ -61,18 +61,12 @@ impl PathPolicy {
     /// Opens a regular file at `path` while verifying confinement inside `--data-dir` (when `confine` is set)
     /// and optional `extra_root` directly against the opened [`std::fs::File`] handle, avoiding pathname re-opens.
     pub fn open_confined_file(&self, path: &Path, extra_root: Option<&Path>) -> Result<ConfinedFile, Error> {
-        let data_root = if self.confine { Some(self.canonical_root()?) } else { None };
-        let extra_canon = match extra_root {
-            Some(r) => Some(std::fs::canonicalize(r).map_err(|_| path_not_found(r))?),
-            None => None,
-        };
-        let open_path = if let Some(ref root) = data_root {
-            match check_confined(root, path)? {
-                Some(canon) => canon,
-                None => return Err(path_not_found(path)),
-            }
-        } else {
-            path.to_path_buf()
+        let data_root = self.confine.then(|| self.canonical_root()).transpose()?;
+        let extra_canon =
+            extra_root.map(|r| std::fs::canonicalize(r).map_err(|_| path_not_found(r))).transpose()?;
+        let open_path = match &data_root {
+            Some(root) => check_confined(root, path)?.ok_or_else(|| path_not_found(path))?,
+            None => path.to_path_buf(),
         };
         if let Some(ref eroot) = extra_canon {
             let canon = std::fs::canonicalize(&open_path).map_err(|e| {
@@ -102,11 +96,8 @@ impl PathPolicy {
         if !md.is_file() {
             return Ok(ConfinedFile::NotRegularFile(open_path));
         }
-        if let Some(ref root) = data_root {
+        for root in data_root.iter().chain(&extra_canon) {
             verify_opened_handle_inside(root, &file, &open_path, &md)?;
-        }
-        if let Some(ref eroot) = extra_canon {
-            verify_opened_handle_inside(eroot, &file, &open_path, &md)?;
         }
         Ok(ConfinedFile::File(file, open_path))
     }
@@ -153,10 +144,7 @@ impl PathPolicy {
     /// With `confine`, fails closed unless `path` canonicalizes locally inside the canonical data dir.
     pub fn check_existing_inside(&self, path: &Path) -> Result<PathBuf, Error> {
         let root = self.canonical_root()?;
-        if !self.confine {
-            return Ok(path.to_path_buf());
-        }
-        canonical_inside(&root, path)
+        if !self.confine { Ok(path.to_path_buf()) } else { canonical_inside(&root, path) }
     }
 
     /// With `confine`, checks `path` whenever an entry exists (including dangling symlinks); skips `NotFound`
@@ -265,12 +253,6 @@ fn verify_opened_handle_inside(
         }
         Ok(())
     }
-}
-
-fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> {
-    let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?;
-    outside_error(root, &canon)?;
-    Ok(canon)
 }
 
 /// Checks `path` against `root`: returns `Ok(Some(canon))` if it canonicalizes inside `root`, `Ok(None)` if it
@@ -467,6 +449,12 @@ struct StaticBase {
     crossed_missing_dir: bool,
 }
 
+fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?;
+    outside_error(root, &canon)?;
+    Ok(canon)
+}
+
 fn resolve_static_prefix(
     parsed: &ParsedGlob,
     static_segs: &[Seg],
@@ -547,6 +535,24 @@ fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> {
         std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
     names.sort();
     Some(names)
+}
+
+fn path_outside_error(root: &Path, path: &Path) -> Error {
+    forbidden_outside(format!(
+        "{} is outside the data dir {}",
+        folo_api::json::path(path),
+        folo_api::json::path(root)
+    ))
+}
+
+fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> {
+    if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) }
+}
+
+/// `too_many_inputs`.
+pub fn too_many_inputs(message: impl Into<String>) -> Error {
+    Error::new(StatusCode::BAD_REQUEST, "too_many_inputs", message)
+        .hint(format!("split the images into batches of at most {MAX_BATCH}"))
 }
 
 struct Frame {
@@ -725,24 +731,6 @@ impl GlobWalker<'_> {
         }
         Ok(())
     }
-}
-
-fn path_outside_error(root: &Path, path: &Path) -> Error {
-    forbidden_outside(format!(
-        "{} is outside the data dir {}",
-        folo_api::json::path(path),
-        folo_api::json::path(root)
-    ))
-}
-
-fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> {
-    if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) }
-}
-
-/// `too_many_inputs`.
-pub fn too_many_inputs(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "too_many_inputs", message)
-        .hint(format!("split the images into batches of at most {MAX_BATCH}"))
 }
 
 #[cfg(test)]

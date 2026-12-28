@@ -57,19 +57,18 @@ pub(super) fn resolve_ffprobe_candidates(ffmpeg_bin: &Path) -> Vec<PathBuf> {
             out.push(parent.join(replaced));
         }
     }
-    if let Some(ext) = ffmpeg_bin.extension().and_then(|e| e.to_str()) {
-        let candidate = parent.join(format!("ffprobe.{ext}"));
-        if !out.contains(&candidate) {
-            out.push(candidate);
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
         }
+    };
+    if let Some(ext) = ffmpeg_bin.extension().and_then(|e| e.to_str()) {
+        push_unique(parent.join(format!("ffprobe.{ext}")));
     }
     for fallback in
         if cfg!(windows) { &["ffprobe.exe", "ffprobe.cmd", "ffprobe"][..] } else { &["ffprobe"][..] }
     {
-        let p = parent.join(fallback);
-        if !out.contains(&p) {
-            out.push(p);
-        }
+        push_unique(parent.join(fallback));
     }
     out
 }
@@ -148,31 +147,29 @@ pub(super) struct VideoProbe {
     pub(super) fps: f64,
 }
 
+fn valid_fps(fps: f64) -> Option<f64> {
+    (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps)
+}
+
 fn parse_fps_str(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
-    if let Some((num_s, den_s)) = trimmed.split_once('/') {
-        let num: f64 = num_s.trim().parse().ok()?;
-        let den: f64 = den_s.trim().parse().ok()?;
-        if num > 0.0 && den > 0.0 {
-            let fps = num / den;
-            if fps.is_finite() && (0.05..=1000.0).contains(&fps) {
-                return Some(fps);
-            }
+    let fps = match trimmed.split_once('/') {
+        Some((n, d)) => {
+            let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
+            (n > 0.0 && d > 0.0).then_some(n / d)?
         }
-        return None;
-    }
-    let fps: f64 = trimmed.parse().ok()?;
-    (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps)
+        None => trimmed.parse::<f64>().ok()?,
+    };
+    valid_fps(fps)
 }
 
 /// Returns true when a `displaymatrix` / `rotate` tag angle is a ±90° or ±270° quarter turn that FFmpeg's
 /// default `-autorotate` transposes to `(height, width)`.
 fn is_quarter_turn(deg: f64) -> bool {
-    if !deg.is_finite() {
-        return false;
+    deg.is_finite() && {
+        let norm = deg.abs() % 360.0;
+        (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0
     }
-    let norm = deg.abs() % 360.0;
-    (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0
 }
 
 fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> {
@@ -370,10 +367,7 @@ fn probe_video(
     cancel_slot: CancelSlot,
 ) -> Result<VideoProbe, CliError> {
     let timeout = stream_timeout();
-    let raw_url = match target {
-        StreamTarget::VideoFile(_) => None,
-        StreamTarget::Http(url) | StreamTarget::Rtsp(url) => Some(url.as_str()),
-    };
+    let raw_url = target.raw_url();
     let failed = |detail: &str| {
         rt_err("stream_error", format!("could not probe video {safe_label}: {detail}"))
             .hint("verify that the file or URL contains a valid video stream readable by ffmpeg")
@@ -555,10 +549,7 @@ impl FfmpegVideoSource {
         })?;
         let stdout = child.stdout.take();
         let guard = ChildProcessGuard::new(child, Some(cancel_slot));
-        let raw_url = match target {
-            StreamTarget::VideoFile(_) => None,
-            StreamTarget::Http(url) | StreamTarget::Rtsp(url) => Some(url),
-        };
+        let raw_url = target.raw_url().map(str::to_string);
 
         Ok(Self {
             safe_label,
@@ -575,6 +566,10 @@ impl FfmpegVideoSource {
         })
     }
 
+    fn stderr_suffix(&self, stderr: &str) -> String {
+        non_empty_suffix(&sanitize_ffmpeg_stderr(stderr, self.raw_url.as_deref(), &self.safe_label))
+    }
+
     fn finish_eof(&mut self) -> Result<Option<RawFrame>, CliError> {
         self.finished = true;
         drop(self.stdout.take());
@@ -588,8 +583,7 @@ impl FfmpegVideoSource {
         if status.success() {
             return Ok(None);
         }
-        let suffix =
-            non_empty_suffix(&sanitize_ffmpeg_stderr(&stderr, self.raw_url.as_deref(), &self.safe_label));
+        let suffix = self.stderr_suffix(&stderr);
         Err(rt_err(
             "stream_error",
             format!("ffmpeg exited with {status} while decoding {}{suffix}", self.safe_label),
@@ -636,15 +630,8 @@ impl FrameSource for FfmpegVideoSource {
         if read_total < self.frame_bytes {
             self.finished = true;
             drop(self.stdout.take());
-            let stderr_note = match self.guard.wait_and_collect() {
-                Ok((_, stderr)) if !stderr.is_empty() => {
-                    format!(
-                        ": {}",
-                        sanitize_ffmpeg_stderr(&stderr, self.raw_url.as_deref(), &self.safe_label)
-                    )
-                }
-                _ => String::new(),
-            };
+            let stderr_note =
+                self.guard.wait_and_collect().ok().map(|(_, s)| self.stderr_suffix(&s)).unwrap_or_default();
             return Err(rt_err(
                 "stream_error",
                 format!(

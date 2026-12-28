@@ -71,26 +71,45 @@ fn redact_url_strips_userinfo_and_sensitive_query_tokens() {
 
 #[test]
 fn parse_content_type_handles_quoted_prefixed_and_invalid_headers() {
-    assert_eq!(
-        parse_content_type("multipart/x-mixed-replace; boundary=frame").unwrap(),
-        HttpStreamKind::Multipart { boundary: "frame".into() }
-    );
-    assert_eq!(
-        parse_content_type(
-            "Multipart/X-Mixed-Replace; comment=\"a;boundary=wrong\"; Boundary=\"--my;bound\""
-        )
-        .unwrap(),
-        HttpStreamKind::Multipart { boundary: "--my;bound".into() }
-    );
-    assert_eq!(parse_content_type("image/jpeg").unwrap(), HttpStreamKind::SingleImage);
-    assert_eq!(parse_content_type("video/mp4").unwrap(), HttpStreamKind::Video);
-    assert_eq!(parse_content_type("application/vnd.apple.mpegurl").unwrap(), HttpStreamKind::Video);
-    assert!(parse_content_type("image/").is_err());
-    assert!(parse_content_type("video/").is_err());
-    assert!(parse_content_type("multipart/x-mixed-replace; boundary=\"unterminated").is_err());
-    assert!(parse_content_type("multipart/x-mixed-replace").is_err());
-    assert!(parse_content_type("text/html; charset=utf-8").is_err());
-    assert!(parse_content_type("").is_err());
+    for (raw, want) in [
+        ("multipart/x-mixed-replace; boundary=frame", HttpStreamKind::Multipart { boundary: "frame".into() }),
+        (
+            "Multipart/X-Mixed-Replace; comment=\"a;boundary=wrong\"; Boundary=\"--my;bound\"",
+            HttpStreamKind::Multipart { boundary: "--my;bound".into() },
+        ),
+        ("image/jpeg", HttpStreamKind::SingleImage),
+        ("video/mp4", HttpStreamKind::Video),
+        ("application/vnd.apple.mpegurl", HttpStreamKind::Video),
+    ] {
+        assert_eq!(parse_content_type(raw).unwrap(), want, "{raw}");
+    }
+    for bad in [
+        "image/",
+        "video/",
+        "multipart/x-mixed-replace; boundary=\"unterminated",
+        "multipart/x-mixed-replace",
+        "text/html; charset=utf-8",
+        "",
+    ] {
+        assert!(parse_content_type(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn snapshot_with_maximum_limit_still_reads_the_image() {
+    use super::{FrameSource, MjpegInner, RawFrameData};
+    let mut src = MjpegSource {
+        safe_url: "http://cam/snapshot".into(),
+        inner: MjpegInner::SingleImage {
+            reader: Some(Box::new(Cursor::new(b"image"))),
+            max_frame_bytes: usize::MAX,
+        },
+        source_frame: 0,
+        started: std::time::Instant::now(),
+    };
+    let frame = src.next_frame(Vec::new()).unwrap().unwrap();
+    assert!(matches!(frame.data, RawFrameData::Encoded(bytes) if bytes == b"image"));
+    assert!(src.next_frame(Vec::new()).unwrap().is_none());
 }
 
 #[test]
@@ -121,38 +140,46 @@ fn parser_decodes_content_length_and_boundary_delimited_streams_across_tiny_chun
 #[test]
 fn parser_handles_prefixed_boundary_header_limits_lwsp_and_errors() {
     let j1 = sample_jpeg([40, 80, 120]);
-    let mut wire = Vec::new();
-    wire.extend_from_slice(b"--cam\r\nContent-Type: image/jpeg\r\n\r\n");
+    let mk_cur = |bytes: &[u8], b: &str, max| {
+        MjpegParser::new(Cursor::new(bytes.to_vec()), b, max, "http://cam/mjpeg".into())
+    };
+    let mut wire = b"--cam\r\nContent-Type: image/jpeg\r\n\r\n".to_vec();
     wire.extend_from_slice(&j1);
     wire.extend_from_slice(b"\r\n--cam--\r\n");
 
     // Header declared `boundary=--cam`, body sends `--cam`.
-    let mut p = MjpegParser::new(Cursor::new(wire.clone()), "--cam", 1024 * 1024, "http://cam/mjpeg".into());
-    assert_eq!(p.next_frame_bytes().unwrap(), Some(j1.clone()));
-    assert_eq!(p.next_frame_bytes().unwrap(), None);
+    let mut p = mk_cur(&wire, "--cam", 1024 * 1024);
+    assert_eq!((p.next_frame_bytes().unwrap(), p.next_frame_bytes().unwrap()), (Some(j1.clone()), None));
 
-    // Enforce tight frame size limit (boundary-delimited).
-    let mut p_small = MjpegParser::new(Cursor::new(wire), "--cam", 32, "http://cam/mjpeg".into());
-    let err = p_small.next_frame_bytes().unwrap_err();
-    assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, "payload_too_large"));
-
-    // Enforce tight frame size limit via Content-Length before reading body.
-    let cl_wire = b"--cam\r\nContent-Length: 999999\r\n\r\nabc";
-    let mut p_cl = MjpegParser::new(Cursor::new(cl_wire), "cam", 64, "http://cam/mjpeg".into());
-    let err = p_cl.next_frame_bytes().unwrap_err();
-    assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, "payload_too_large"));
-
-    // Truncated Content-Length frame before EOF.
-    let trunc = b"--cam\r\nContent-Length: 100\r\n\r\nshort";
-    let mut p_tr = MjpegParser::new(Cursor::new(trunc), "cam", 1024, "http://cam/mjpeg".into());
-    let err = p_tr.next_frame_bytes().unwrap_err();
-    assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, "stream_error"));
-    assert!(err.message.contains("truncated"), "{}", err.message);
+    // Exercise limits, truncation, the wrong boundary and invalid Content-Length values.
+    for (input, boundary, max, code, needle) in [
+        (wire.as_slice(), "--cam", 32, "payload_too_large", ""),
+        (b"--cam\r\nContent-Length: 999999\r\n\r\nabc".as_slice(), "cam", 64, "payload_too_large", ""),
+        (b"--cam\r\nContent-Length: 100\r\n\r\nshort".as_slice(), "cam", 1024, "stream_error", "truncated"),
+        (
+            b"--other\r\nContent-Type: image/jpeg\r\n\r\nabc\r\n--other--\r\n".as_slice(),
+            "frame",
+            1024,
+            "stream_error",
+            "",
+        ),
+        (b"--cam\r\nContent-Length: +10\r\n\r\n0123456789".as_slice(), "cam", 1024, "stream_error", ""),
+        (
+            b"--cam\r\nContent-Length: 999999999999999999999999999\r\n\r\nabc".as_slice(),
+            "cam",
+            1024,
+            "payload_too_large",
+            "",
+        ),
+    ] {
+        let err = mk_cur(input, boundary, max).next_frame_bytes().unwrap_err();
+        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, code));
+        assert!(err.message.contains(needle), "{}", err.message);
+    }
 
     // False-positive boundary prefix inside binary data does not terminate the frame or loop.
-    let mut tricky = Vec::new();
-    tricky.extend_from_slice(b"--cam\r\n\r\n");
-    let fake_payload = b"hello\n--camNOTABOUNDARY\nworld";
+    let fake_payload = b"hello\n--camNOTABOUNDARY\n--cam\x0c\n--cam--\r\r\nworld";
+    let mut tricky = b"--cam\r\n\r\n".to_vec();
     tricky.extend_from_slice(fake_payload);
     tricky.extend_from_slice(b"\r\n--cam--");
     let mut p_fp = MjpegParser::new(
@@ -161,14 +188,15 @@ fn parser_handles_prefixed_boundary_header_limits_lwsp_and_errors() {
         1024,
         "http://cam/mjpeg".into(),
     );
-    assert_eq!(p_fp.next_frame_bytes().unwrap(), Some(fake_payload.to_vec()));
-    assert_eq!(p_fp.next_frame_bytes().unwrap(), None);
+    assert_eq!(
+        (p_fp.next_frame_bytes().unwrap(), p_fp.next_frame_bytes().unwrap()),
+        (Some(fake_payload.to_vec()), None)
+    );
 
     // Long trailing LWSP split before `\n` (64+ bytes) must neither split payloads nor desync next part headers.
     let spaces = " ".repeat(64);
-    let mut long_fp = Vec::new();
-    long_fp.extend_from_slice(b"--cam\r\n\r\n");
     let fp_body = format!("head\n--cam{spaces}NOTBOUNDARY\ntail");
+    let mut long_fp = b"--cam\r\n\r\n".to_vec();
     long_fp.extend_from_slice(fp_body.as_bytes());
     long_fp.extend_from_slice(format!("\r\n--cam{spaces}\r\nContent-Type: image/jpeg\r\n\r\n").as_bytes());
     long_fp.extend_from_slice(&j1);
@@ -179,37 +207,22 @@ fn parser_handles_prefixed_boundary_header_limits_lwsp_and_errors() {
         1024 * 1024,
         "http://cam/mjpeg".into(),
     );
-    assert_eq!(p_lwsp.next_frame_bytes().unwrap(), Some(fp_body.into_bytes()));
-    assert_eq!(p_lwsp.next_frame_bytes().unwrap(), Some(j1.clone()));
-    assert_eq!(p_lwsp.next_frame_bytes().unwrap(), None);
+    assert_eq!(
+        (
+            p_lwsp.next_frame_bytes().unwrap(),
+            p_lwsp.next_frame_bytes().unwrap(),
+            p_lwsp.next_frame_bytes().unwrap()
+        ),
+        (Some(fp_body.into_bytes()), Some(j1.clone()), None)
+    );
 
-    // Wrong boundary in a non-empty multipart body fails with `stream_error` instead of clean EOF.
-    let wrong_bound = b"--other\r\nContent-Type: image/jpeg\r\n\r\nabc\r\n--other--\r\n";
-    let mut p_wrong = MjpegParser::new(Cursor::new(wrong_bound), "frame", 1024, "http://cam/mjpeg".into());
-    let err = p_wrong.next_frame_bytes().unwrap_err();
-    assert_eq!((err.exit, err.code.as_str()), (ExitCode::Runtime, "stream_error"));
-
-    // Non-image keepalive parts are skipped cleanly; conflicting or `+` Content-Length fails with `stream_error`.
-    let mut mixed = Vec::new();
-    mixed.extend_from_slice(b"--cam\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nping\r\n");
+    // Non-image keepalive parts are skipped cleanly.
+    let mut mixed = b"--cam\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nping\r\n".to_vec();
     mixed.extend_from_slice(
         format!("--cam\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", j1.len()).as_bytes(),
     );
     mixed.extend_from_slice(&j1);
     mixed.extend_from_slice(b"\r\n--cam--\r\n");
-    let mut p_mix = MjpegParser::new(Cursor::new(mixed), "cam", 1024 * 1024, "http://cam/mjpeg".into());
-    assert_eq!(p_mix.next_frame_bytes().unwrap(), Some(j1));
-    assert_eq!(p_mix.next_frame_bytes().unwrap(), None);
-
-    let plus_cl = b"--cam\r\nContent-Length: +10\r\n\r\n0123456789";
-    let err = MjpegParser::new(Cursor::new(plus_cl), "cam", 1024, "http://cam/mjpeg".into())
-        .next_frame_bytes()
-        .unwrap_err();
-    assert_eq!(err.code.as_str(), "stream_error");
-
-    let huge_cl = b"--cam\r\nContent-Length: 999999999999999999999999999\r\n\r\nabc";
-    let err = MjpegParser::new(Cursor::new(huge_cl), "cam", 1024, "http://cam/mjpeg".into())
-        .next_frame_bytes()
-        .unwrap_err();
-    assert_eq!(err.code.as_str(), "payload_too_large");
+    let mut p_mix = mk_cur(&mixed, "cam", 1024 * 1024);
+    assert_eq!((p_mix.next_frame_bytes().unwrap(), p_mix.next_frame_bytes().unwrap()), (Some(j1), None));
 }

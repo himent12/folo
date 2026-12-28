@@ -23,6 +23,26 @@ pub(super) const MAX_FRAME_BYTES_ENV: &str = "FOLO_MJPEG_MAX_FRAME_BYTES";
 const MAX_BOUNDARY_LEN: usize = 256;
 pub(super) const READ_CHUNK_BYTES: usize = 16 * 1024;
 
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "token",
+    "access_token",
+    "auth",
+    "auth_token",
+    "authorization",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "sig",
+    "signature",
+    "credential",
+    "credentials",
+];
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -52,28 +72,7 @@ fn percent_decode_key(key: &str) -> String {
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {
-    let decoded = percent_decode_key(key);
-    let lower = decoded.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "password"
-            | "passwd"
-            | "pwd"
-            | "pass"
-            | "token"
-            | "access_token"
-            | "auth"
-            | "auth_token"
-            | "authorization"
-            | "api_key"
-            | "apikey"
-            | "key"
-            | "secret"
-            | "sig"
-            | "signature"
-            | "credential"
-            | "credentials"
-    )
+    SENSITIVE_QUERY_KEYS.contains(&percent_decode_key(key).trim().to_ascii_lowercase().as_str())
 }
 
 fn url_authority_at(without_frag: &str) -> Option<(usize, usize)> {
@@ -209,22 +208,28 @@ pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
     matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
         || err
             .get_ref()
-            .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+            .and_then(|i| i.downcast_ref::<ureq::Error>())
             .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
 }
 
 /// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
 pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
-    let msg = if is_timeout_io(&e) {
-        format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}")
-    } else {
-        format!("{prefix} {safe_url} read error: {e}")
-    };
-    rt_err("stream_error", msg)
+    rt_err(
+        "stream_error",
+        if is_timeout_io(&e) {
+            format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}")
+        } else {
+            format!("{prefix} {safe_url} read error: {e}")
+        },
+    )
 }
 
 pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8]) && (bytes.len() < 4 || folo_data::jpeg_truncated(bytes))
+}
+
+fn url_has_userinfo(url: &str) -> bool {
+    url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,10 +256,6 @@ fn url_has_video_ext(url: &str) -> bool {
     let last_seg = path_part.rsplit('/').next().unwrap_or("");
     let Some((_, ext)) = last_seg.rsplit_once('.') else { return false };
     HTTP_VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v))
-}
-
-fn url_has_userinfo(url: &str) -> bool {
-    url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some()
 }
 
 fn split_ct_params(raw: &str) -> Result<Vec<String>, String> {
@@ -447,29 +448,16 @@ impl FrameSource for MjpegSource {
                 None => return Ok(None),
             },
             MjpegInner::SingleImage { reader, max_frame_bytes } => {
-                let Some(mut r) = reader.take() else {
-                    return Ok(None);
-                };
+                let Some(r) = reader.take() else { return Ok(None) };
                 let mut buf = Vec::new();
-                let mut chunk = [0u8; READ_CHUNK_BYTES];
-                loop {
-                    match r.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if buf.len() + n > *max_frame_bytes {
-                                return Err(rt_err(
-                                    "payload_too_large",
-                                    format!(
-                                        "HTTP image from {} exceeds the {max_frame_bytes} byte limit",
-                                        self.safe_url
-                                    ),
-                                ));
-                            }
-                            buf.extend_from_slice(&chunk[..n]);
-                        }
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(read_io_err("stream", &self.safe_url, "image", e)),
-                    }
+                r.take((*max_frame_bytes as u64).saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| read_io_err("stream", &self.safe_url, "image", e))?;
+                if buf.len() > *max_frame_bytes {
+                    return Err(rt_err(
+                        "payload_too_large",
+                        format!("HTTP image from {} exceeds the {max_frame_bytes} byte limit", self.safe_url),
+                    ));
                 }
                 if buf.is_empty() {
                     return Ok(None);

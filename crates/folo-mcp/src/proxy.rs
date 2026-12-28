@@ -396,22 +396,26 @@ impl HttpStore {
         wire::get_with_additive(&self.client, "/system", "cpu_simd")
     }
 
-    fn need(&self, (feature, what, hint): Feat) -> Result<(), Error> {
-        if self.has_feature(feature)? { Ok(()) } else { Err(not_implemented_on(self.base(), what, hint)) }
+    fn need(&self, f: Feat) -> Result<(), Error> {
+        if self.has_feature(f.0)? { Ok(()) } else { Err(not_implemented_on(self.base(), f.1, f.2)) }
     }
 
     pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.client.get(path).map_err(store_error)
     }
+
     pub(crate) fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> {
         self.client.post(path, body).map_err(store_error)
     }
+
     pub(crate) fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.client.post_empty(path).map_err(store_error)
     }
+
     pub(crate) fn delete_req(&self, path: &str) -> Result<(), Error> {
         self.client.delete(path).map_err(store_error)
     }
+
     pub(crate) fn put_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -497,8 +501,8 @@ impl Store for HttpStore {
     }
 
     fn is_mock(&self) -> bool {
-        let cached = self.probe.lock().mock;
-        cached.unwrap_or_else(|| self.probe_health().map(|h| h.mock).unwrap_or(false))
+        let mock = self.probe.lock().mock;
+        mock.unwrap_or_else(|| self.probe_health().map(|h| h.mock).unwrap_or(false))
     }
 
     fn gpus(&self) -> Vec<GpuInfo> {
@@ -667,15 +671,15 @@ impl Store for HttpStore {
     }
 
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run, Error> {
-        let (action, position) = match mv {
-            QueueMove::To(p) => (None, Some(p)),
-            QueueMove::Top => (Some(QueueAction::Top), None),
-            QueueMove::Up => (Some(QueueAction::Up), None),
-            QueueMove::Down => (Some(QueueAction::Down), None),
-            QueueMove::Bottom => (Some(QueueAction::Bottom), None),
-            QueueMove::Start => (Some(QueueAction::Start), None),
+        let req = match mv {
+            QueueMove::To(p) => QueueRequest { action: None, position: Some(p) },
+            QueueMove::Top => QueueRequest { action: Some(QueueAction::Top), position: None },
+            QueueMove::Up => QueueRequest { action: Some(QueueAction::Up), position: None },
+            QueueMove::Down => QueueRequest { action: Some(QueueAction::Down), position: None },
+            QueueMove::Bottom => QueueRequest { action: Some(QueueAction::Bottom), position: None },
+            QueueMove::Start => QueueRequest { action: Some(QueueAction::Start), position: None },
         };
-        self.post(&seg("run", "/runs", id, "/queue")?, &QueueRequest { action, position })
+        self.post(&seg("run", "/runs", id, "/queue")?, &req)
     }
 
     fn run_metrics(&self, id: &str, q: &MetricsQuery) -> Result<RunMetrics, Error> {
@@ -737,23 +741,11 @@ impl Store for HttpStore {
         if input.conf_inclusive {
             extras.push(("conf_inclusive", json!(true)));
         }
-        push_spec_fields(&spec, false, |key, value| extras.push((key, value)))?;
         match input.source {
             PredictSource::Dataset { dataset_id, image_id } => {
-                let mut m = serde_json::Map::new();
-                m.insert("model_id".into(), json!(input.model_id));
-                m.insert("dataset_id".into(), json!(dataset_id));
-                m.insert("image_id".into(), json!(image_id));
-                if let Some(c) = spec.conf {
-                    m.insert("conf".into(), json!(c));
-                }
-                if let Some(i) = spec.iou {
-                    m.insert("iou".into(), json!(i));
-                }
-                if let Some(md) = spec.max_det {
-                    m.insert("max_det".into(), json!(md));
-                }
-                let mut body = Value::Object(m);
+                let mut body =
+                    json!({ "model_id": input.model_id, "dataset_id": dataset_id, "image_id": image_id });
+                push_spec_fields(&spec, true, |key, value| extras.push((key, value)))?;
                 for (k, v) in extras {
                     body[k] = v;
                 }
@@ -767,9 +759,10 @@ impl Store for HttpStore {
                 if let Some(i) = spec.iou {
                     fields.push(("iou", i.to_string()));
                 }
-                if let Some(md) = spec.max_det {
-                    fields.push(("max_det", md.to_string()));
+                if let Some(m) = spec.max_det {
+                    fields.push(("max_det", m.to_string()));
                 }
+                push_spec_fields(&spec, false, |key, value| extras.push((key, value)))?;
                 for (k, v) in extras {
                     let encoded = match v {
                         Value::String(s) => s,

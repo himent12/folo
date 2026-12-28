@@ -15,20 +15,19 @@ use serde_json::{Value, json};
 
 use crate::bench::rt_err;
 use crate::cli::{CheckArgs, SeverityArg, bounds};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, Out};
 
-use super::{data_error, format_name, format_of, rel, splits_json};
+use super::{data_error, format_name, format_of, invalid_ds, rel, splits_json};
 
 pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
     let perceptual_threshold = if args.perceptual || args.dhash_threshold.is_some() {
         let thr = args.dhash_threshold.unwrap_or(DEFAULT_DHASH_THRESHOLD);
         if !bounds::DHASH_THRESHOLD.contains_u64(u64::from(thr)) {
-            return Err(CliError::new(
-                ExitCode::Usage,
-                "invalid_config",
+            return Err(invalid_ds(
+                "check",
                 format!("--dhash-threshold must be in 0..=64, got {thr}"),
-            )
-            .hint("see `folo describe dataset check --json` for the accepted ranges"));
+                false,
+            ));
         }
         Some(thr)
     } else {
@@ -67,30 +66,22 @@ pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
         })
         .collect();
     let mut record = json!({
-        "path": json::path(&args.path),
-        "root": json::path(&report.root),
+        "path": json::path(&args.path), "root": json::path(&report.root),
         "format": format_name(report.format),
-        "classes": report.classes,
-        "images": report.images(),
-        "splits": splits_json(report.splits),
-        "clean": report.is_clean(),
-        "min_severity": severity_arg_name(json_min),
+        "classes": report.classes, "images": report.images(), "splits": splits_json(report.splits),
+        "clean": report.is_clean(), "min_severity": severity_arg_name(json_min),
         "counts": {
             "error": errors, "warning": warnings, "info": infos, "total": errors + warnings + infos,
             "split_leakage": report.issues.iter().filter(|i| is_split_leakage(i, true) || is_split_leakage(i, false)).count(),
             "by_kind": by_kind,
         },
-        "filtered_out": report.issues.len().saturating_sub(issues.len()),
-        "issues": issues,
-        "seconds": secs,
+        "filtered_out": report.issues.len().saturating_sub(issues.len()), "issues": issues, "seconds": secs,
     });
     if let Some(p) = perceptual {
         record["perceptual"] = p;
     }
     out.record(&record);
-    for line in check_lines(&report, args.fix_dry_run, human_min, secs) {
-        out.human(line);
-    }
+    out.human_lines(check_lines(&report, args.fix_dry_run, human_min, secs));
     if report.is_clean() {
         return Ok(());
     }
@@ -158,8 +149,8 @@ fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32
 }
 
 fn is_split_leakage(i: &CheckIssue, perceptual: bool) -> bool {
-    let prefix = if perceptual { "perceptual split leakage (" } else { "split leakage (" };
-    i.kind == CheckKind::DuplicateImage && i.message.starts_with(prefix)
+    i.kind == CheckKind::DuplicateImage
+        && i.message.starts_with(if perceptual { "perceptual split leakage (" } else { "split leakage (" })
 }
 
 fn is_coco_size_mismatch(i: &CheckIssue) -> bool {

@@ -183,6 +183,13 @@ enum PredictInput {
 }
 
 impl StreamTarget {
+    pub(super) fn raw_url(&self) -> Option<&str> {
+        match self {
+            Self::VideoFile(_) => None,
+            Self::Http(u) | Self::Rtsp(u) => Some(u.as_str()),
+        }
+    }
+
     fn check_path(&self) -> Result<(), CliError> {
         if let Self::VideoFile(path) = self
             && !path.exists()
@@ -788,15 +795,7 @@ mod tests {
 
     use super::*;
     use crate::output::ExitCode;
-
-    fn dir_names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
+    use crate::output_file::dir_names;
 
     #[test]
     fn an_image_line_counts_its_boxes_and_lists_none_for_none() {
@@ -809,12 +808,16 @@ mod tests {
 
     #[test]
     fn url_scheme_distinguishes_urls_from_windows_paths() {
-        assert_eq!(url_scheme("http://127.0.0.1:8080/mjpeg"), Some("http"));
-        assert_eq!(url_scheme("HTTPS://example.com/cam"), Some("HTTPS"));
-        assert_eq!(url_scheme("rtsp://cam/stream"), Some("rtsp"));
-        assert_eq!(url_scheme(r"C:\images\a.jpg"), None);
-        assert_eq!(url_scheme("/tmp/a.jpg"), None);
-        assert_eq!(url_scheme("relative/a.jpg"), None);
+        for (raw, want) in [
+            ("http://127.0.0.1:8080/mjpeg", Some("http")),
+            ("HTTPS://example.com/cam", Some("HTTPS")),
+            ("rtsp://cam/stream", Some("rtsp")),
+            (r"C:\images\a.jpg", None),
+            ("/tmp/a.jpg", None),
+            ("relative/a.jpg", None),
+        ] {
+            assert_eq!(url_scheme(raw), want, "{raw}");
+        }
     }
 
     #[test]

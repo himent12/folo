@@ -10,12 +10,12 @@ use crate::cli::{SplitArgs, bounds};
 use crate::output::{CliError, ExitCode, Out};
 
 use super::{
-    format_name, open_for_write, target_format_of, warn_skipped, write_dataset_error, write_dataset_record,
+    format_name, invalid_ds, open_for_write, target_format_of, warn_skipped, write_dataset_error,
+    write_dataset_record,
 };
 
 fn invalid_split(message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint("see `folo describe dataset split --json` for the accepted ranges")
+    invalid_ds("split", message, false)
 }
 
 /// Validates `--val` and `--test` ratios upfront before opening the input dataset.

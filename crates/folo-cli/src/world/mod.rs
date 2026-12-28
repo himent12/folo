@@ -401,27 +401,32 @@ pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliE
     open_world(path).map_err(|e| world_data_error(e, path))
 }
 
+pub(super) fn display_data_path(err_path: &Path, fallback: &Path) -> String {
+    if !err_path.as_os_str().is_empty() {
+        json::path(err_path)
+    } else if !fallback.as_os_str().is_empty() {
+        json::path(fallback)
+    } else {
+        "<unknown path>".into()
+    }
+}
+
 pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
     use std::io::ErrorKind;
-    let display_path = |err_path: &Path| {
-        if !err_path.as_os_str().is_empty() {
-            json::path(err_path)
-        } else if !path.as_os_str().is_empty() {
-            json::path(path)
-        } else {
-            "<unknown path>".to_string()
-        }
-    };
     match e {
-        DataError::Io { path: err_path, source } if source.kind() == ErrorKind::NotFound => {
-            not_found_err("world_dataset_not_found", format!("{} does not exist", display_path(&err_path)))
-                .hint("pass a world dataset folder or `world.yaml` path")
-        }
+        DataError::Io { path: err_path, source } if source.kind() == ErrorKind::NotFound => not_found_err(
+            "world_dataset_not_found",
+            format!("{} does not exist", display_data_path(&err_path, path)),
+        )
+        .hint("pass a world dataset folder or `world.yaml` path"),
         DataError::Io { path: err_path, source }
             if matches!(source.kind(), ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty) =>
         {
-            rt_err("output_exists", format!("{} exists and is not an empty folder", display_path(&err_path)))
-                .hint("pick a new folder, or delete this one first")
+            rt_err(
+                "output_exists",
+                format!("{} exists and is not an empty folder", display_data_path(&err_path, path)),
+            )
+            .hint("pick a new folder, or delete this one first")
         }
         e @ DataError::Unfinished(_) => {
             rt_err("dataset_unfinished", e.to_string()).hint(folo_data::unfinished::HINT)

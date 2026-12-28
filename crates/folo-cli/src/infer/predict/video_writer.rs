@@ -12,8 +12,8 @@ use folo_data::Image;
 
 use crate::bench::{io_err, rt_err, usage_err};
 use crate::output::CliError;
+use crate::output_file::ensure_parent;
 
-use super::super::ensure_parent;
 use super::mjpeg::redact_url;
 use super::video::{
     ChildProcessGuard, isolate_subprocess, map_ffmpeg_spawn_err, non_empty_suffix, resolve_existing_path,
@@ -190,14 +190,17 @@ pub(super) struct VideoWriter {
 
 impl VideoWriter {
     pub(super) fn from_args(args: &crate::cli::PredictArgs) -> Option<Self> {
-        let dst = args.save_video.as_ref()?;
-        let bin = super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref());
-        Some(Self::new(dst.clone(), bin, 30.0 / args.vid_stride.max(1) as f64))
+        args.save_video.as_ref().map(|dst| {
+            Self::new(
+                dst.clone(),
+                super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref()),
+                30.0 / args.vid_stride.max(1) as f64,
+            )
+        })
     }
 
     pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self {
-        let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
-        Self { dst, ffmpeg_bin, fps, active: None }
+        Self { dst, ffmpeg_bin, fps: if fps.is_finite() && fps > 0.0 { fps } else { 30.0 }, active: None }
     }
 
     /// Sets the target output frame rate before encoding starts, or rejects mismatched rates across multiple
@@ -379,6 +382,13 @@ mod tests {
             check_save_video_path(p, &model, None, None, None, None, std::slice::from_ref(&input))
         };
         assert!(chk(None).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let src = dir.join(std::ffi::OsStr::from_bytes(b"\xfe.mp4"));
+            let dst = dir.join(std::ffi::OsStr::from_bytes(b"\xff.mp4"));
+            check_save_video_path(Some(&dst), &model, None, None, None, None, &[src]).unwrap();
+        }
         for ext in ["out.mp4", "out.MKV", "out.webm"] {
             assert!(chk(Some(&dir.join(ext))).is_ok(), "{ext}");
         }

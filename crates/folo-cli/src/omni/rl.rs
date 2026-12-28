@@ -16,7 +16,6 @@ use folo_omni::{
 use folo_world::SampleConfig;
 use serde_json::json;
 
-use crate::bench::usage_err;
 use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
@@ -286,9 +285,9 @@ fn load_rl_world(
     vae: Option<&Path>,
     device: folo_core::Device,
 ) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> {
-    let (model, meta, extra) = load_omni_model_any_with_extra(weights, device)?;
+    let (m, meta, extra) = load_omni_model_any_with_extra(weights, device)?;
     check_omni_vae_presence(weights, &meta, vae)?;
-    Ok((model, meta, extra))
+    Ok((m, meta, extra))
 }
 
 fn run_rl_trainer<M: OmniModel>(
@@ -387,27 +386,24 @@ fn check_policy_paths(
         "--output {} is an existing directory; pass a `.folo` file path",
         json::path(output)
     );
-    usage_if!(same_target_path(weights, output), "--output must not overwrite --weights");
-    if let Some(vae) = vae
-        && same_target_path(vae, output)
-    {
-        return Err(usage_err("--output must not overwrite --vae"));
+    let check_not_overwrite = |p: &Path, label: &str| {
+        usage_if!(same_target_path(p, output), "--output must not overwrite {label}");
+        Ok(())
+    };
+    check_not_overwrite(weights, "--weights")?;
+    if let Some(vae) = vae {
+        check_not_overwrite(vae, "--vae")?;
     }
-    usage_if!(same_target_path(dataset, output), "--output must not overwrite --dataset");
+    check_not_overwrite(dataset, "--dataset")?;
     // Like locate_world, resolve sidecars beside the supplied manifest, even
     // when that manifest is a symlink to a file in another directory.
-    let ds_root = if dataset.is_dir() { Some(dataset) } else { dataset.parent() };
-    if let Some(root) = ds_root {
-        usage_if!(
-            same_target_path(&root.join("world.yaml"), output),
-            "--output must not overwrite --dataset manifest `world.yaml`"
-        );
+    if let Some(root) = if dataset.is_dir() { Some(dataset) } else { dataset.parent() } {
+        check_not_overwrite(&root.join("world.yaml"), "--dataset manifest `world.yaml`")?;
         for sidecar in ["train_boxes.json", "val_boxes.json", "test_boxes.json"] {
             let p = root.join(sidecar);
-            usage_if!(
-                p.exists() && same_target_path(&p, output),
-                "--output must not overwrite --dataset sidecar `{sidecar}`"
-            );
+            if p.exists() {
+                check_not_overwrite(&p, &format!("--dataset sidecar `{sidecar}`"))?;
+            }
         }
     }
     Ok(())
@@ -418,14 +414,7 @@ fn same_target_path(existing_input: &Path, output: &Path) -> bool {
 }
 
 fn same_resolved_path(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    a == b || (cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 
 #[cfg(test)]
@@ -445,6 +434,10 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::ffi::OsStrExt;
+            let a = dir.join(std::ffi::OsStr::from_bytes(b"\xfe.folo"));
+            let b = dir.join(std::ffi::OsStr::from_bytes(b"\xff.folo"));
+            assert!(!same_target_path(&a, &b));
             let models_sub = dir.join("models").join("sub");
             let work = dir.join("work");
             std::fs::create_dir_all(&models_sub).unwrap();

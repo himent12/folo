@@ -64,6 +64,33 @@ const FLAG_ONLY_KEYS: [(&str, &str); 6] = [
     ("amp", "--amp"),
 ];
 
+pub(super) fn sets_vfm_dir(sets: &[String]) -> bool {
+    sets.iter().any(|s| {
+        s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
+            "distill.vfm_dir" => true,
+            "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
+                .ok()
+                .and_then(|val| val.as_object().map(|obj| obj.contains_key("vfm_dir")))
+                .unwrap_or(false),
+            _ => false,
+        })
+    })
+}
+
+fn seed_defaults(dst: &mut serde_json::Value, src: serde_json::Value) {
+    if let (serde_json::Value::Object(d), serde_json::Value::Object(s)) = (dst, src) {
+        for (k, val) in s {
+            match d.get_mut(&k) {
+                Some(existing) if existing.is_object() && val.is_object() => seed_defaults(existing, val),
+                None => {
+                    d.insert(k, val);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Applies `--set KEY=VALUE` dotted overrides onto `cfg` (JSON if parseable, else string; objects merge).
 pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfig, CliError> {
     if sets.is_empty() {
@@ -76,94 +103,47 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     let prev_optimizer = cfg.optimizer;
     let mut explicit_keys = std::collections::HashSet::new();
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
-    let sets_vfm_dir = sets.iter().any(|s| {
-        s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
-            "distill.vfm_dir" => true,
-            "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
-                .ok()
-                .and_then(|val| val.as_object().map(|obj| obj.contains_key("vfm_dir")))
-                .unwrap_or(false),
-            _ => false,
-        })
-    });
-    let seed = |obj: &mut serde_json::Map<String, serde_json::Value>,
-                entries: &[(&str, serde_json::Value)]| {
-        for (k, val) in entries {
-            obj.entry(*k).or_insert_with(|| val.clone());
-        }
-    };
+    // Keep insertion order stable for unknown-key lists and the first deserialization error.
     // Seed skip-if-none keys so `--set` can address them while keeping default checkpoint JSON clean.
-    if let Some(root) = v.as_object_mut() {
-        for key in [
-            "wd_eff",
-            "compact_box",
-            "cls_channels",
-            "v2_plus",
-            "v2_iou_head",
-            "v2_spd_stem",
-            "v2_fullpad",
-            "v2_fdr_loops",
-            "v2_mhc_neck",
-            "v2_wide_p5",
-            "v2_spatial_pe",
-            "v2_area_attn",
-            "v2_aifi_layers",
-            "v2_fdr_cls_ctx",
-            "transfer_bias_lr_cap",
+    seed_defaults(
+        &mut v,
+        json!({
+            "wd_eff": null, "compact_box": null, "cls_channels": null, "v2_plus": null, "v2_iou_head": null,
+            "v2_spd_stem": null, "v2_fullpad": null, "v2_fdr_loops": null,
+            "v2_mhc_neck": null, "v2_wide_p5": null,
+            "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_fdr_cls_ctx": null,
+            "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
+            "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "aux_head_gain": 0.0,
+            "augment": { "copy_paste_min_weight": 0.0 },
+            "loss": {
+                "golsd_weight": 0.0, "golsd_temp": 2.0,
+                "pseudo_weight_gamma": 0.0, "pseudo_ignore_below": 0.0,
+                "tal": { "stal_min_px": 0.0 },
+            },
+            "musgd": { "normuon_beta2": null, "cautious": false },
+        }),
+    );
+    if sets_vfm_dir(sets)
+        && let Some(root) = v.as_object_mut()
+    {
+        root.entry("distill").or_insert_with(|| {
+            serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
+        });
+    }
+    if let Some(distill) = v.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
+        for (key, value) in [
+            ("teacher_weights", json!(null)),
+            ("bckd_gamma", json!(0.0)),
+            ("gt_verify", json!(false)),
+            ("cross_kd_gain", json!(0.0)),
+            ("cwd_gain", json!(0.0)),
+            ("cwd_temperature", json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE)),
+            ("vfm_dir", json!(null)),
+            ("vfm_gain", json!(0.0)),
+            ("vfm_p4_gain", json!(0.0)),
+            ("iou_gain", json!(0.0)),
         ] {
-            root.entry(key).or_insert(serde_json::Value::Null);
-        }
-        seed(
-            root,
-            &[
-                ("save_every_steps", json!(0u64)),
-                ("keep_last_epochs", json!(0u32)),
-                ("repeat_factor_t", json!(0.0f32)),
-                ("transfer_match_classes", json!(false)),
-                ("aux_head_gain", json!(0.0)),
-            ],
-        );
-        if sets_vfm_dir {
-            root.entry("distill").or_insert_with(|| {
-                serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
-            });
-        }
-        if let Some(augment) = root.get_mut("augment").and_then(serde_json::Value::as_object_mut) {
-            seed(augment, &[("copy_paste_min_weight", json!(0.0))]);
-        }
-        if let Some(loss) = root.get_mut("loss").and_then(serde_json::Value::as_object_mut) {
-            seed(
-                loss,
-                &[
-                    ("golsd_weight", json!(0.0)),
-                    ("golsd_temp", json!(2.0)),
-                    ("pseudo_weight_gamma", json!(0.0)),
-                    ("pseudo_ignore_below", json!(0.0)),
-                ],
-            );
-            if let Some(tal) = loss.get_mut("tal").and_then(serde_json::Value::as_object_mut) {
-                tal.entry("stal_min_px").or_insert_with(|| json!(0.0));
-            }
-        }
-        if let Some(musgd) = root.get_mut("musgd").and_then(serde_json::Value::as_object_mut) {
-            seed(musgd, &[("normuon_beta2", serde_json::Value::Null), ("cautious", json!(false))]);
-        }
-        if let Some(distill) = root.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
-            seed(
-                distill,
-                &[
-                    ("teacher_weights", serde_json::Value::Null),
-                    ("bckd_gamma", json!(0.0)),
-                    ("gt_verify", json!(false)),
-                    ("cross_kd_gain", json!(0.0)),
-                    ("cwd_gain", json!(0.0)),
-                    ("cwd_temperature", json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE)),
-                    ("vfm_dir", serde_json::Value::Null),
-                    ("vfm_gain", json!(0.0)),
-                    ("vfm_p4_gain", json!(0.0)),
-                    ("iou_gain", json!(0.0)),
-                ],
-            );
+            distill.entry(key).or_insert(value);
         }
     }
     for s in sets {
@@ -234,6 +214,18 @@ fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_sets_keeps_distill_error_order() {
+        let error = |sets: &[&str]| {
+            let sets: Vec<_> = sets.iter().map(|s| s.to_string()).collect();
+            apply_sets(TrainConfig::for_arch("folo-n"), &sets).unwrap_err().message
+        };
+        let dir = "distill.vfm_dir=123";
+        assert_eq!(error(&[dir, "distill.vfm_gain=bad"]), error(&[dir]));
+        let keys = error(&[dir, "unknown=1"]);
+        assert!(keys.contains("aux_head_gain, distill"), "{keys}");
+    }
 
     #[test]
     fn apply_sets_supports_v2_fdr_mhc_stal_and_golsd_keys() {

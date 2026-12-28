@@ -121,29 +121,37 @@ pub(super) fn check_run_name(raw: &str) -> Result<String, CliError> {
         invalid_config(msg)
             .hint("pass a single folder name for --name (e.g. --name shapes-n); use --project for the parent folder")
     };
-    if raw.chars().any(char::is_control) {
-        return Err(bad("--name must not contain line breaks or other control characters".into()));
-    }
-    if raw.trim().is_empty() {
-        return Err(bad("--name must not be empty".into()));
-    }
     let mut comps = Path::new(raw).components();
     let single = matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
-    if !single || raw.contains('/') {
-        return Err(bad(format!(
-            "--name `{raw}` must be a single folder name without path separators, `.`, or `..`"
-        )));
+    for (bad_cond, msg) in [
+        (
+            raw.chars().any(char::is_control),
+            "--name must not contain line breaks or other control characters".into(),
+        ),
+        (raw.trim().is_empty(), "--name must not be empty".into()),
+        (
+            !single || raw.contains('/'),
+            format!("--name `{raw}` must be a single folder name without path separators, `.`, or `..`"),
+        ),
+    ] {
+        if bad_cond {
+            return Err(bad(msg));
+        }
     }
     #[cfg(windows)]
-    {
-        if raw.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) {
-            return Err(bad(format!("--name `{raw}` contains characters Windows forbids in folder names")));
-        }
-        if raw.ends_with(['.', ' ']) {
-            return Err(bad(format!("--name `{raw}` must not end with a dot or space on Windows")));
-        }
-        if raw.eq_ignore_ascii_case("nul") {
-            return Err(bad(format!("--name `{raw}` uses the reserved Windows device name NUL")));
+    for (bad_cond, msg) in [
+        (
+            raw.contains(['\\', ':', '<', '>', '"', '|', '?', '*']),
+            format!("--name `{raw}` contains characters Windows forbids in folder names"),
+        ),
+        (raw.ends_with(['.', ' ']), format!("--name `{raw}` must not end with a dot or space on Windows")),
+        (
+            raw.eq_ignore_ascii_case("nul"),
+            format!("--name `{raw}` uses the reserved Windows device name NUL"),
+        ),
+    ] {
+        if bad_cond {
+            return Err(bad(msg));
         }
     }
     Ok(raw.to_string())
@@ -224,10 +232,9 @@ pub(super) fn apply_distill_cli_flags(
     if let Some(t) = teacher {
         let (resolved, count) = resolve_teacher_setting_with_count(t)?;
         teacher_count = Some(count);
-        base.distill = Some(match base.distill.take() {
-            Some(d) => folo_vision::DistillConfig { teacher: resolved, ..d },
-            None => folo_vision::DistillConfig::new(resolved),
-        });
+        let mut d = base.distill.take().unwrap_or_else(|| folo_vision::DistillConfig::new(String::new()));
+        d.teacher = resolved;
+        base.distill = Some(d);
     }
     if let Some(v) = vfm_dir {
         let resolved = resolve_vfm_dir_setting(v)?;
@@ -294,26 +301,23 @@ pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
 }
 
 pub(super) fn resolve_teacher_setting_with_count(t: &str) -> Result<(String, usize), CliError> {
-    if Path::new(t).is_file() {
+    if Path::new(t).is_file() || !t.contains(',') {
         crate::weights::resolve(Path::new(t))?;
-        return Ok((absolute(t), 1));
+        return Ok((teacher_setting(t), 1));
     }
-    if t.contains(',') {
-        let mut out = Vec::new();
-        for part in t.split(',') {
+    let out = t
+        .split(',')
+        .map(|part| {
             let trimmed = part.trim();
             invalid_if!(
                 trimmed.is_empty(),
                 "--teacher `{t}` contains an empty entry in its comma-separated teacher list"
             );
             crate::weights::resolve(Path::new(trimmed))?;
-            out.push(teacher_setting(trimmed));
-        }
-        let count = out.len();
-        return Ok((out.join(","), count));
-    }
-    crate::weights::resolve(Path::new(t))?;
-    Ok((teacher_setting(t), 1))
+            Ok(teacher_setting(trimmed))
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    Ok((out.join(","), out.len()))
 }
 
 /// Validates and normalizes `--vfm-dir` (or `--set distill.vfm_dir=...`) into absolute directory paths.

@@ -132,17 +132,7 @@ pub(super) fn resume_distill(
     }
     let mut base = TrainConfig { distill: stored.distill.clone(), ..TrainConfig::default() };
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
-    let sets_vfm = args.set.iter().any(|s| {
-        s.split_once('=').is_some_and(|(k, raw)| match k.trim() {
-            "distill.vfm_dir" => true,
-            "distill" => serde_json::from_str::<serde_json::Value>(raw.trim())
-                .ok()
-                .and_then(|val| val.as_object().map(|obj| obj.contains_key("vfm_dir")))
-                .unwrap_or(false),
-            _ => false,
-        })
-    });
-    if base.distill.is_none() && !sets_vfm {
+    if base.distill.is_none() && !super::config::sets_vfm_dir(&args.set) {
         return Err(invalid_config(
             "--set distill.* on a resumed run that does not distil needs --teacher or --vfm-dir",
         )
@@ -171,19 +161,43 @@ const RESUME_MAY_CHANGE: &[&str] = &[
 /// Verifies every explicit non-changeable flag repeats the run's stored setting.
 pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Result<(), CliError> {
     let have = serde_json::to_value(stored).expect("configs serialize");
+    let check_pair = |k: &str, stored_value: Value, given: Value| -> Result<(), CliError> {
+        let f32_setting = !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target");
+        if same(&stored_value, &given, f32_setting) {
+            return Ok(());
+        }
+        let flag = format!("--{}", k.replace('_', "-"));
+        Err(invalid_config(format!(
+            "{flag} {} differs from the run's {} (a resumed run keeps its settings)",
+            show(&given),
+            show(&stored_value)
+        ))
+        .hint(format!(
+            "leave {flag} out to resume the run as it was started (only --workers, --device, --data, \
+             --format, --cache, --project and --json-events may change), or start a new run from its weights \
+             with --model <run>/weights/best.folo"
+        )))
+    };
+    macro_rules! fields {
+        ($source:expr, $key:expr; $($k:ident),*) => {
+            match $key {
+                $(stringify!($k) => Some(($source[$key].clone(), json!(args.$k))),)*
+                _ => None,
+            }
+        };
+    }
     for id in args.explicit.iter().filter(|id| !RESUME_MAY_CHANGE.contains(&id.as_str())) {
         let k = id.as_str();
+        if let Some((sv, g)) =
+            fields!(have, k; name, epochs, imgsz, lrf, cos_lr, amp, warmup_epochs, patience, seed).or_else(
+                || fields!(have["augment"], k; mosaic, mixup, fliplr, scale, translate, close_mosaic, hsv),
+            )
+        {
+            check_pair(k, sv, g)?;
+            continue;
+        }
         let (stored_value, given) = match k {
             "model" => (have["arch"].clone(), json!(args.model)),
-            "name" => (have[k].clone(), json!(args.name)),
-            "epochs" => (have[k].clone(), json!(args.epochs)),
-            "imgsz" => (have[k].clone(), json!(args.imgsz)),
-            "lrf" => (have[k].clone(), json!(args.lrf)),
-            "cos_lr" => (have[k].clone(), json!(args.cos_lr)),
-            "amp" => (have[k].clone(), json!(args.amp)),
-            "warmup_epochs" => (have[k].clone(), json!(args.warmup_epochs)),
-            "patience" => (have[k].clone(), json!(args.patience)),
-            "seed" => (have[k].clone(), json!(args.seed)),
             "lr0" => (have[k].clone(), json!(folo_vision::train::f32_decimal(args.lr0))),
             "optimizer" => (have[k].clone(), json!(format!("{:?}", args.optimizer).to_lowercase())),
             "head" => (have[k].clone(), json!(args.head.map(folo_vision::model::HeadMode::from))),
@@ -202,33 +216,13 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
                 }
                 (if stored.auto_batch { have[k].clone() } else { Value::Null }, json!(args.auto_batch_target))
             }
-            "mosaic" => (have["augment"][k].clone(), json!(args.mosaic)),
-            "mixup" => (have["augment"][k].clone(), json!(args.mixup)),
-            "fliplr" => (have["augment"][k].clone(), json!(args.fliplr)),
-            "scale" => (have["augment"][k].clone(), json!(args.scale)),
-            "translate" => (have["augment"][k].clone(), json!(args.translate)),
-            "close_mosaic" => (have["augment"][k].clone(), json!(args.close_mosaic)),
-            "hsv" => (have["augment"][k].clone(), json!(args.hsv)),
             "weights" => {
                 return Err(invalid_config("--weights cannot change a resumed run (it continues from its checkpoint)")
                     .hint("leave --weights out to resume the run, or start a new run from those weights without --resume"));
             }
             _ => continue,
         };
-        let f32_setting = !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target");
-        if !same(&stored_value, &given, f32_setting) {
-            let flag = format!("--{}", id.replace('_', "-"));
-            return Err(invalid_config(format!(
-                "{flag} {} differs from the run's {} (a resumed run keeps its settings)",
-                show(&given),
-                show(&stored_value)
-            ))
-            .hint(format!(
-                "leave {flag} out to resume the run as it was started (only --workers, --device, --data, \
-                 --format, --cache, --project and --json-events may change), or start a new run from its weights \
-                 with --model <run>/weights/best.folo"
-            )));
-        }
+        check_pair(k, stored_value, given)?;
     }
     Ok(())
 }

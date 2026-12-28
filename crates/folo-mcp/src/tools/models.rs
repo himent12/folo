@@ -67,14 +67,20 @@ const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 /// At most this many `predict_batch` failures are listed inline.
 const MAX_FAILURES: usize = 50;
 
-macro_rules! predict_common {
-    ($a:expr, $max_det:expr, $max_det_ov:expr) => {
-        crate::map_fields!($a => PredictCommon {
-            preset, conf, iou, rect, fusion, fusion_iou, score, nms_kind, iou_alpha, refine_edges,
-            tile, tile_overlap, tile_full_image, tta, tta_scales, tta_hflip, thresholds_path, per_class_conf;
-            max_det: $max_det, max_det_ov: $max_det_ov
-        })
-    };
+macro_rules! prepare_predict_args {
+    ($self:expr, $a:ident, $max_det:expr, $max_det_ov:expr) => {{
+        let spec = build_spec!($a, $max_det_ov, None);
+        let options = build_predict_options(
+            $a.tile,
+            $a.tile_overlap,
+            $a.tile_full_image,
+            $a.tta,
+            $a.tta_scales.as_deref(),
+            $a.tta_hflip,
+            $max_det,
+        )?;
+        $self.finalize_predict(spec, options, $a.conf, $a.thresholds_path, $a.per_class_conf).await?
+    }};
 }
 
 fn make_predict_input(
@@ -126,21 +132,23 @@ impl Inner {
             diag_enabled || (a.diag_conf.is_none() && a.diag_tp_iou.is_none() && a.diag_bg_iou.is_none()),
             "diag_conf, diag_tp_iou and diag_bg_iou require `diagnostics: true` or `worst`",
         )?;
-        let diag = if diag_enabled {
-            let cfg = ValDiagConfig {
-                worst: a.worst.unwrap_or(DEFAULT_VAL_DIAG_WORST),
-                conf: a.diag_conf.unwrap_or(DEFAULT_VAL_DIAG_CONF),
-                tp_iou: a.diag_tp_iou.unwrap_or(DEFAULT_VAL_DIAG_TP_IOU),
-                bg_iou: a.diag_bg_iou.unwrap_or(DEFAULT_VAL_DIAG_BG_IOU),
-            };
-            check_val_diag_config(&cfg).map_err(|e| {
-                invalid_arguments(e.body.message)
-                    .hint(format!("worst must be in 1..={MAX_VAL_DIAG_WORST}, thresholds in 0..=1 with diag_bg_iou <= diag_tp_iou"))
-            })?;
-            Some(cfg)
-        } else {
-            None
-        };
+        let diag = diag_enabled
+            .then(|| {
+                let cfg = ValDiagConfig {
+                    worst: a.worst.unwrap_or(DEFAULT_VAL_DIAG_WORST),
+                    conf: a.diag_conf.unwrap_or(DEFAULT_VAL_DIAG_CONF),
+                    tp_iou: a.diag_tp_iou.unwrap_or(DEFAULT_VAL_DIAG_TP_IOU),
+                    bg_iou: a.diag_bg_iou.unwrap_or(DEFAULT_VAL_DIAG_BG_IOU),
+                };
+                check_val_diag_config(&cfg).map_err(|e| {
+                    invalid_arguments(e.body.message).hint(format!(
+                        "worst must be in 1..={MAX_VAL_DIAG_WORST}, thresholds in 0..=1 with diag_bg_iou \
+                         <= diag_tp_iou"
+                    ))
+                })?;
+                Ok::<_, Error>(cfg)
+            })
+            .transpose()?;
         self.ensure_dataset(&a.dataset_id).await?;
         progress.report(0.0, Some(1.0), false).await;
         let req = ValRequest {
@@ -153,14 +161,12 @@ impl Inner {
         };
         let out_val = self.blocking(move |s| s.val_with_spec(req, diag, spec)).await?;
         let r = out_val.report;
-        let diagnostics = out_val.diagnostics;
-        let thresholds = out_val.thresholds;
         progress.report(1.0, Some(1.0), true).await;
         // The dataset's name when the server reports it (older servers send only the id).
-        let dataset = match &r.dataset_name {
-            Some(name) => format!("{name} ({})", r.dataset_id),
-            None => r.dataset_id.clone(),
-        };
+        let dataset = r
+            .dataset_name
+            .as_ref()
+            .map_or_else(|| r.dataset_id.clone(), |n| format!("{n} ({})", r.dataset_id));
         let at = r.val.best_f1_conf.map_or(String::new(), |c| format!(" at conf {c:.3}"));
         let preset_tag =
             r.effective.as_ref().and_then(|e| e.preset).map_or(String::new(), |p| format!(" [{p}]"));
@@ -176,11 +182,10 @@ impl Inner {
         );
         let mut result = ValToolResult {
             report: r,
-            diagnostics: diagnostics.map(val_diagnostics_out),
-            thresholds: thresholds.map(threshold_calibration_out),
+            diagnostics: out_val.diagnostics.map(val_diagnostics_out),
+            thresholds: out_val.thresholds.map(threshold_calibration_out),
         };
-        let thresholds_omitted = fit_val_result(&mut result);
-        if thresholds_omitted {
+        if fit_val_result(&mut result) {
             summary.push_str(
                 "; calibrated thresholds omitted to stay under 32 KB (use `folo val --save-thresholds` to export full per-class thresholds)",
             );
@@ -243,14 +248,16 @@ impl Inner {
         }
     }
 
-    async fn prepare_predict(
+    async fn finalize_predict(
         &self,
-        p: PredictCommon,
+        mut spec: InferenceSpec,
+        options: PredictOptions,
+        conf: Option<f32>,
+        thresholds_path: Option<String>,
+        per_class_conf: Option<BTreeMap<u32, f32>>,
     ) -> Result<(PredictOptions, InferenceSpec, Option<BTreeMap<u32, f32>>, bool), Error> {
-        let mut spec = build_spec!(p, p.max_det_ov, None);
-        let options = build_predict_options(&p)?;
         let (eff_conf_ov, per_class_conf, conf_inclusive) =
-            self.resolve_predict_thresholds(p.conf, p.thresholds_path, p.per_class_conf).await?;
+            self.resolve_predict_thresholds(conf, thresholds_path, per_class_conf).await?;
         spec.conf = eff_conf_ov;
         check_inference_spec(&spec, &options).map_err(to_invalid_args)?;
         Ok((options, spec, per_class_conf, conf_inclusive))
@@ -261,7 +268,7 @@ impl Inner {
         let max_det = a.max_det.unwrap_or_else(folo_api::default_max_det);
         check_range("max_det", max_det, 1, 300)?;
         let (options, spec, per_class_conf, conf_inclusive) =
-            self.prepare_predict(predict_common!(a, max_det as usize, a.max_det)).await?;
+            prepare_predict_args!(self, a, max_det as usize, a.max_det);
         // The file an `image_path` names, for a decode error (the server only sees the uploaded bytes).
         let mut file = None;
         let source = match (a.image_path, a.image_base64, a.dataset_id, a.image_id) {
@@ -323,7 +330,7 @@ impl Inner {
         progress: &mut Progress,
     ) -> Result<Output, Error> {
         let (options, spec, per_class_conf, conf_inclusive) =
-            self.prepare_predict(predict_common!(a, folo_api::default_max_det() as usize, None)).await?;
+            prepare_predict_args!(self, a, folo_api::default_max_det() as usize, None);
         // Validate input source shape and bounds before hitting the store or proxy server.
         let batch_input = match (a.paths, a.glob) {
             (Some(paths), None) => {
@@ -523,29 +530,6 @@ impl Inner {
     }
 }
 
-struct PredictCommon {
-    preset: Option<InferencePreset>,
-    conf: Option<f32>,
-    iou: Option<f32>,
-    rect: Option<bool>,
-    fusion: Option<BoxFusionArg>,
-    fusion_iou: Option<f32>,
-    score: Option<ScoreRuleArg>,
-    nms_kind: Option<String>,
-    iou_alpha: Option<f32>,
-    refine_edges: Option<bool>,
-    tile: Option<u32>,
-    tile_overlap: Option<f32>,
-    tile_full_image: Option<bool>,
-    tta: bool,
-    tta_scales: Option<Vec<f32>>,
-    tta_hflip: Option<bool>,
-    max_det: usize,
-    max_det_ov: Option<u32>,
-    thresholds_path: Option<String>,
-    per_class_conf: Option<BTreeMap<u32, f32>>,
-}
-
 fn threshold_calibration_out(c: ThresholdCalibration) -> ThresholdCalibrationOut {
     ThresholdCalibrationOut {
         global: map_fields!(c.global => OperatingPointOut { best_conf, best_f1, precision, recall }),
@@ -644,40 +628,48 @@ fn val_diagnostics_out(d: ValDiagnostics) -> ValDiagnosticsOut {
 }
 
 /// Builds and validates optional SAHI tiling or TTA settings upfront before touching the store or proxy.
-fn build_predict_options(p: &PredictCommon) -> Result<PredictOptions, Error> {
+fn build_predict_options(
+    tile: Option<u32>,
+    tile_overlap: Option<f32>,
+    tile_full_image: Option<bool>,
+    tta: bool,
+    tta_scales: Option<&[f32]>,
+    tta_hflip: Option<bool>,
+    max_det: usize,
+) -> Result<PredictOptions, Error> {
     ensure(
-        p.tile.is_some() || (p.tile_overlap.is_none() && p.tile_full_image.is_none()),
+        tile.is_some() || (tile_overlap.is_none() && tile_full_image.is_none()),
         "tile_overlap and tile_full_image require `tile` to be set",
     )?;
     ensure(
-        p.tta || (p.tta_scales.is_none() && p.tta_hflip.is_none()),
+        tta || (tta_scales.is_none() && tta_hflip.is_none()),
         "tta_scales and tta_hflip require `tta: true`",
     )?;
-    ensure(!(p.tile.is_some() && p.tta), "`tile` and `tta` cannot be combined in the same prediction call")?;
-    let tile_cfg = if let Some(size) = p.tile {
-        let overlap = p.tile_overlap.unwrap_or(0.2);
-        let cfg = TileConfig {
-            tile_width: size,
-            tile_height: size,
-            overlap_x: overlap,
-            overlap_y: overlap,
-            full_image: p.tile_full_image.unwrap_or(true),
-            max_det: p.max_det,
-            ..TileConfig::default()
-        };
-        cfg.validate().map_err(|e| invalid_arguments(e.to_string()))?;
-        Some(cfg)
-    } else {
-        None
-    };
-    let tta_cfg = if p.tta {
-        let scales = p.tta_scales.clone().unwrap_or_else(|| DEFAULT_TTA_SCALES.to_vec());
-        let cfg = TtaConfig { hflip: p.tta_hflip.unwrap_or(true), scales, ..TtaConfig::default() };
-        cfg.validate().map_err(|e| invalid_arguments(e.to_string()))?;
-        Some(cfg)
-    } else {
-        None
-    };
+    ensure(!(tile.is_some() && tta), "`tile` and `tta` cannot be combined in the same prediction call")?;
+    let tile_cfg = tile
+        .map(|size| {
+            let overlap = tile_overlap.unwrap_or(0.2);
+            let cfg = TileConfig {
+                tile_width: size,
+                tile_height: size,
+                overlap_x: overlap,
+                overlap_y: overlap,
+                full_image: tile_full_image.unwrap_or(true),
+                max_det,
+                ..TileConfig::default()
+            };
+            cfg.validate().map_err(|e| invalid_arguments(e.to_string()))?;
+            Ok::<_, Error>(cfg)
+        })
+        .transpose()?;
+    let tta_cfg = tta
+        .then(|| {
+            let scales = tta_scales.map_or_else(|| DEFAULT_TTA_SCALES.to_vec(), |s| s.to_vec());
+            let cfg = TtaConfig { hflip: tta_hflip.unwrap_or(true), scales, ..TtaConfig::default() };
+            cfg.validate().map_err(|e| invalid_arguments(e.to_string()))?;
+            Ok::<_, Error>(cfg)
+        })
+        .transpose()?;
     let opts = PredictOptions { tta: tta_cfg, tile: tile_cfg };
     check_predict_options(&opts).map_err(to_invalid_args)?;
     Ok(opts)

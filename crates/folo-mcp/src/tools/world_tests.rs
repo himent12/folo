@@ -34,19 +34,12 @@ fn env_init(env: &str, seed: u64) -> Value {
 }
 
 async fn train_tiny(s: &FoloMcp, ds_id: &str, name: &str, extra: Value) -> Value {
-    call_ok(
-        s,
-        "world_train",
-        json_merge(
-            json!({
-                "dataset_id": ds_id, "name": name, "epochs": 1, "batch": 4, "imgsz": 32,
-                "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu",
-                "wait": true, "wait_seconds": 50
-            }),
-            extra,
-        ),
-    )
-    .await
+    let args = json!({
+        "dataset_id": ds_id, "name": name, "epochs": 1, "batch": 4, "imgsz": 32,
+        "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1,
+        "device": "cpu", "wait": true, "wait_seconds": 50,
+    });
+    call_ok(s, "world_train", json_merge(args, extra)).await
 }
 
 async fn check_checkpoint(s: &FoloMcp, run_id: &str, checkpoint: &str, seed: u64, latent: bool) {
@@ -68,17 +61,20 @@ async fn check_checkpoint(s: &FoloMcp, run_id: &str, checkpoint: &str, seed: u64
 }
 
 fn write_tiny_world_ds(dir: &std::path::Path, seed: u64) {
-    let cfg = WorldSynthConfig {
-        environment: "arena".into(),
-        episodes: 3,
-        val_fraction: 0.34,
-        resolution: [32, 32],
-        max_steps: 6,
-        codec: FrameCodec::RawRgb24,
-        seed,
-        ..WorldSynthConfig::default()
-    };
-    write_world_synth(&cfg, dir).unwrap();
+    write_world_synth(
+        &WorldSynthConfig {
+            environment: "arena".into(),
+            episodes: 3,
+            val_fraction: 0.34,
+            resolution: [32, 32],
+            max_steps: 6,
+            codec: FrameCodec::RawRgb24,
+            seed,
+            ..WorldSynthConfig::default()
+        },
+        dir,
+    )
+    .unwrap();
 }
 
 /// Shared 9-tool journey on `MockStore` (run both in-process and through loopback `HttpStore`).
@@ -366,24 +362,14 @@ async fn read_only_enforces_visibility_and_rollout_side_effect_invariance() {
 
     let w = store.worlds().unwrap();
     let sess = w
-        .create_session(folo_api::CreateWorldSession {
-            model_id: "wm_arena".into(),
-            run_id: None,
-            checkpoint: None,
-            init: folo_api::WorldSessionInit::EnvSeed { env: "arena".into(), seed: 3 },
-            denoise_steps: None,
-            solver: None,
-            seed: 0,
-            format: folo_api::WorldStepFormat::Url,
-        })
+        .create_session(
+            serde_json::from_value(
+                json!({ "model_id": "wm_arena", "init": env_init("arena", 3), "format": "url" }),
+            )
+            .unwrap(),
+        )
         .unwrap();
-    let step_req = |a| folo_api::WorldStepRequest {
-        action: folo_api::WorldAction::Discrete(a),
-        steps: 1,
-        denoise_steps: None,
-        solver: None,
-        format: folo_api::WorldStepFormat::Url,
-    };
+    let step_req = |a| serde_json::from_value(json!({ "action": a, "format": "url" })).unwrap();
     assert!(
         w.step_session(&sess.id, step_req(0)).unwrap().frame.url.as_deref().unwrap().ends_with("/frames/1")
     );
@@ -563,6 +549,35 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
 
     srv.shutdown().await;
     store.shutdown();
+}
+
+#[test]
+fn shutdown_stops_world_run_registered_during_vision_cleanup() {
+    use folo_api::RunStatus;
+
+    let home = TestDir::new("mcp-world-shutdown");
+    let (store, server) = with_mock_store(opts(home.path(), false));
+    server.inner.created_runs.lock().unwrap().push("run_3c02".into());
+    let worlds = store.worlds().unwrap();
+    let cfg = serde_json::from_value(json!({ "dataset_id": "wds_arena", "epochs": 1000 })).unwrap();
+    let id = worlds.create_run(cfg).unwrap().id;
+
+    // Occupy the only blocking worker so shutdown must yield before it can finish the vision stop.
+    let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).build().unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let gate = rt.spawn_blocking(move || wait.blocking_recv());
+    rt.block_on(async {
+        tokio::join!(biased; server.stop_session_runs(), async {
+            server.inner.track_world_run(&id);
+            release.send(()).unwrap();
+        });
+        gate.await.unwrap().unwrap();
+    });
+    let status = worlds.get_run(&id).unwrap().status;
+    if !matches!(status, RunStatus::Stopping | RunStatus::Stopped) {
+        let _ = worlds.stop_run(&id);
+        panic!("late world run left {status:?} after disconnect");
+    }
 }
 
 #[tokio::test]

@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::output::{CliError, ExitCode, record_path};
+use crate::output_file::ensure_parent;
 
-use super::{class_name, ensure_parent, write_atomic};
+use super::{class_name, write_atomic};
 
 const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 const SAVE_HINT: &str = "pass a JSON file path, e.g. --save-thresholds thresholds.json";
@@ -100,9 +101,12 @@ fn bad_cfg(msg: impl Into<String>, hint: &str) -> CliError {
 }
 
 pub(super) fn create_parent(path: &Path) -> Result<(), CliError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    ensure_parent(path)
-        .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent.unwrap_or(path)))))
+    ensure_parent(path).map_err(|e| {
+        io_err(format!(
+            "cannot create {}: {e}",
+            json::path(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path))
+        ))
+    })
 }
 
 /// Rejects `--save-thresholds` or `--save-json` paths that resolve to a loaded input table file.
@@ -424,11 +428,7 @@ mod tests {
         updated.per_class[0].best_conf = 0.42;
         save_thresholds(&path, &updated, &classes, &settings).unwrap();
         assert_eq!(load_thresholds(&path).unwrap().calibration, updated);
-        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["thresholds.json"]);
+        assert_eq!(crate::output_file::dir_names(path.parent().unwrap()), ["thresholds.json"]);
     }
 
     #[test]
@@ -490,28 +490,16 @@ mod tests {
         assert_eq!((oob.exit, oob.code.as_str()), (ExitCode::Usage, "invalid_config"));
         assert!(oob.message.contains("class 1"), "{}", oob.message);
 
-        let rt = dir.join("rank.json");
-        std::fs::write(&rt, b"{}").unwrap();
-        let et = dir.join("edges.json");
-        std::fs::write(&et, b"{}").unwrap();
-        let other = dir.join("other.json");
-        check_table_output_collisions("--rank-table", Some(&rt), Some(&other), None).unwrap();
-        assert_eq!(
-            check_table_output_collisions("--rank-table", Some(&rt), Some(&rt), None).unwrap_err().code,
-            "usage"
-        );
-        assert_eq!(
-            check_table_output_collisions("--rank-table", Some(&rt), None, Some(&rt)).unwrap_err().code,
-            "usage"
-        );
-        check_table_output_collisions("--edge-table", Some(&et), Some(&other), None).unwrap();
-        assert_eq!(
-            check_table_output_collisions("--edge-table", Some(&et), Some(&et), None).unwrap_err().code,
-            "usage"
-        );
-        assert_eq!(
-            check_table_output_collisions("--edge-table", Some(&et), None, Some(&et)).unwrap_err().code,
-            "usage"
-        );
+        let (rt, et, other) = (dir.join("rank.json"), dir.join("edges.json"), dir.join("other.json"));
+        for (flag, file) in [("--rank-table", &rt), ("--edge-table", &et)] {
+            std::fs::write(file, b"{}").unwrap();
+            check_table_output_collisions(flag, Some(file), Some(&other), None).unwrap();
+            for (save_th, save_js) in [(Some(file.as_path()), None), (None, Some(file.as_path()))] {
+                assert_eq!(
+                    check_table_output_collisions(flag, Some(file), save_th, save_js).unwrap_err().code,
+                    "usage"
+                );
+            }
+        }
     }
 }

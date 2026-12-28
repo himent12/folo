@@ -9,16 +9,15 @@ use serde_json::json;
 
 use crate::bench::rt_err;
 use crate::cli::{MergeArgs, MergeSplitArg};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, Out};
 
 use super::{
-    check_convert_output_outside, check_split_manifests, ensure_empty_output, open, output_data_error,
-    split::split_config, splits_json,
+    check_convert_output_outside, check_split_manifests, ensure_empty_output, invalid_ds, open,
+    output_data_error, split::split_config, splits_json,
 };
 
 fn invalid_merge(message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint("see `folo describe dataset merge --json` for the accepted flags and ranges")
+    invalid_ds("merge", message, true)
 }
 
 fn parse_class_map(
@@ -181,6 +180,7 @@ pub(super) fn merge(args: MergeArgs, out: Out) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::ExitCode;
     use clap::Parser;
 
     #[test]

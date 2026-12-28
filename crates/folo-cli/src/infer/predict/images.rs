@@ -105,17 +105,13 @@ fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> (Vec<Result<folo_data::Image, S
     }
     let workers = std::thread::available_parallelism().map_or(4, usize::from).min(8).min(chunk.len());
     let slot_len = chunk.len().div_ceil(workers);
-    let mut parts: Vec<Vec<Result<folo_data::Image, String>>> = Vec::new();
-    std::thread::scope(|scope| {
+    let out = std::thread::scope(|scope| {
         let handles: Vec<_> = chunk
             .chunks(slot_len)
-            .map(|slice| scope.spawn(move || slice.iter().map(decode).collect()))
+            .map(|slice| scope.spawn(move || slice.iter().map(decode).collect::<Vec<_>>()))
             .collect();
-        for h in handles {
-            parts.push(h.join().expect("image decode worker panicked"));
-        }
+        handles.into_iter().flat_map(|h| h.join().expect("image decode worker panicked")).collect()
     });
-    let out = parts.into_iter().flatten().collect();
     (out, t.elapsed().as_secs_f64() * 1e3)
 }
 

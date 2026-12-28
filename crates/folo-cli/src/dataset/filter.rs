@@ -9,16 +9,15 @@ use serde_json::json;
 
 use crate::bench::rt_err;
 use crate::cli::{FilterArgs, bounds};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, Out};
 
 use super::{
-    format_name, open_for_write, output_data_error, target_format_of, warn_skipped, write_dataset_error,
-    write_dataset_record,
+    format_name, invalid_ds, open_for_write, output_data_error, target_format_of, warn_skipped,
+    write_dataset_error, write_dataset_record,
 };
 
 fn invalid_filter(message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint("see `folo describe dataset filter --json` for the accepted flags and ranges")
+    invalid_ds("filter", message, true)
 }
 
 fn check_opt_f32(
@@ -166,6 +165,7 @@ pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::ExitCode;
     use clap::Parser;
 
     #[test]

@@ -107,6 +107,23 @@ fn json_metric(v: f64) -> Value {
     if v.is_finite() { json!(v) } else { Value::Null }
 }
 
+fn sort_key(ap: f64) -> f64 {
+    if ap.is_finite() { ap } else { f64::NEG_INFINITY }
+}
+
+/// Rank by descending mAP50-95, treating non-finite scores as negative infinity.
+/// Break ties by ascending input index.
+fn rank_candidates(scores: &[f64]) -> Vec<usize> {
+    let mut r: Vec<usize> = (0..scores.len()).collect();
+    r.sort_by(|&a, &b| sort_key(scores[b]).total_cmp(&sort_key(scores[a])).then_with(|| a.cmp(&b)));
+    r
+}
+
+/// Strict improvement gate: `trial_ap` must be finite and strictly exceed `best_ap + min_delta`.
+fn should_accept_trial(trial_ap: f64, best_ap: f64, min_delta: f64) -> bool {
+    trial_ap.is_finite() && best_ap.is_finite() && trial_ap > best_ap + min_delta
+}
+
 impl GreedyReport {
     /// Structured JSON for `--json` stdout output (normalized forward-slash paths).
     pub(super) fn to_json(&self) -> Value {
@@ -172,74 +189,59 @@ struct BuiltWinner {
     recal_report: Option<BnRecalReport>,
 }
 
-fn sort_key(ap: f64) -> f64 {
-    if ap.is_finite() { ap } else { f64::NEG_INFINITY }
-}
-
-/// Deterministic ranking: descending `mAP50-95` (`total_cmp`, non-finite treated as `-inf`),
-/// breaking ties by ascending original CLI input index.
-fn rank_candidates(scores: &[f64]) -> Vec<usize> {
-    let mut ranked: Vec<usize> = (0..scores.len()).collect();
-    ranked.sort_by(|&a, &b| sort_key(scores[b]).total_cmp(&sort_key(scores[a])).then_with(|| a.cmp(&b)));
-    ranked
-}
-
-/// Strict improvement gate: `trial_ap` must be finite and strictly exceed `best_ap + min_delta`.
-fn should_accept_trial(trial_ap: f64, best_ap: f64, min_delta: f64) -> bool {
-    trial_ap.is_finite() && best_ap.is_finite() && trial_ap > best_ap + min_delta
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_and_score_subset(
-    resolved: &[PathBuf],
-    indices: &[usize],
+struct EvalCtx<'a> {
+    resolved: &'a [PathBuf],
     use_ema: bool,
     device: Device,
     eval_dtype: DType,
     eval_imgsz: u32,
     batch: u32,
     workers: usize,
-    val_ds: &Arc<dyn Dataset>,
-    val_cfg: &ValConfig,
-    recal: Option<&RecalRuntime>,
-) -> Result<(BuiltWinner, f64, f64), CliError> {
-    let subset: Vec<(PathBuf, f32)> = indices.iter().map(|&i| (resolved[i].clone(), 1.0)).collect();
-    let (mut detector, meta, summary) = soup_to_detector(&subset, use_ema, true, false)?;
+    val_ds: Arc<dyn Dataset>,
+    val_cfg: ValConfig,
+    recal: Option<RecalRuntime>,
+}
 
-    let recal_report = match recal {
-        Some(rc) => Some(recalibrate_on_device(
-            &mut detector,
-            device,
-            Arc::clone(&rc.train_ds),
-            eval_imgsz,
-            batch,
-            workers,
-            rc.seed,
-            rc.batches,
-            true,
-        )?),
-        None => None,
-    };
+impl EvalCtx<'_> {
+    fn score_subset(&self, indices: &[usize]) -> Result<(BuiltWinner, f64, f64), CliError> {
+        let subset: Vec<(PathBuf, f32)> = indices.iter().map(|&i| (self.resolved[i].clone(), 1.0)).collect();
+        let (mut detector, meta, summary) = soup_to_detector(&subset, self.use_ema, true, false)?;
 
-    // Fuse and cast on a detached CPU F32 clone before uploading so the cached winning detector keeps
-    // pristine F32 weights (and original unfused form when `--fuse-bn` is not requested).
-    let mut eval_det = detector.fused_eval_clone().map_err(soup_nn_err)?;
-    if eval_dtype != DType::F32 {
-        eval_det.to_dtype(eval_dtype).map_err(soup_nn_err)?;
+        let recal_report = match &self.recal {
+            Some(rc) => Some(recalibrate_on_device(
+                &mut detector,
+                self.device,
+                Arc::clone(&rc.train_ds),
+                self.eval_imgsz,
+                self.batch,
+                self.workers,
+                rc.seed,
+                rc.batches,
+                true,
+            )?),
+            None => None,
+        };
+
+        // Fuse and cast on a detached CPU F32 clone before uploading so the cached winning detector keeps
+        // pristine F32 weights (and original unfused form when `--fuse-bn` is not requested).
+        let mut eval_det = detector.fused_eval_clone().map_err(soup_nn_err)?;
+        if self.eval_dtype != DType::F32 {
+            eval_det.to_dtype(self.eval_dtype).map_err(soup_nn_err)?;
+        }
+        if !self.device.is_cpu() {
+            eval_det.to_device(self.device).map_err(|e| engine_error("weights soup", e.into()))?;
+        }
+
+        let val_res = validate_detector(&eval_det, Arc::clone(&self.val_ds), &self.val_cfg)
+            .map_err(|e| engine_error("weights soup", e))?;
+        drop(eval_det);
+
+        Ok((
+            BuiltWinner { detector, meta, summary, recal_report },
+            f64::from(val_res.report.map50_95),
+            f64::from(val_res.report.map50),
+        ))
     }
-    if !device.is_cpu() {
-        eval_det.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
-    }
-
-    let val_res = validate_detector(&eval_det, Arc::clone(val_ds), val_cfg)
-        .map_err(|e| engine_error("weights soup", e))?;
-    drop(eval_det);
-
-    Ok((
-        BuiltWinner { detector, meta, summary, recal_report },
-        f64::from(val_res.report.map50_95),
-        f64::from(val_res.report.map50),
-    ))
 }
 
 pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result<GreedyOutcome, CliError> {
@@ -299,16 +301,6 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     }
 
     let val_images = val_part.len();
-    let val_ds: Arc<dyn Dataset> = Arc::new(val_part);
-    let recal_runtime = match (cfg.recal, train_part) {
-        (Some(rc), Some(train)) => {
-            Some(RecalRuntime { train_ds: Arc::new(train), batches: rc.batches, seed: rc.seed })
-        }
-        _ => None,
-    };
-
-    // 3. Initialize device and evaluation precision (`--half` applies only to GPU validation; recalibration
-    //    and saved weights always stay F32).
     let device = resolve_soup_device(cfg.device_spec)?;
     let half_fallback = cfg.half.then(|| f16_unavailable(device)).flatten();
     if let Some(why) = &half_fallback {
@@ -317,47 +309,44 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     let eval_dtype = if cfg.half && half_fallback.is_none() { DType::F16 } else { DType::F32 };
     let eval_dtype_str = if eval_dtype == DType::F16 { "f16" } else { "f32" };
     let workers = cfg.workers.unwrap_or_else(default_workers);
-    let val_cfg = ValConfig { samples: 0, workers, ..ValConfig::new(eval_imgsz, cfg.batch as usize) };
+    let ctx = EvalCtx {
+        resolved,
+        use_ema: cfg.use_ema,
+        device,
+        eval_dtype,
+        eval_imgsz,
+        batch: cfg.batch,
+        workers,
+        val_ds: Arc::new(val_part),
+        val_cfg: ValConfig { samples: 0, workers, ..ValConfig::new(eval_imgsz, cfg.batch as usize) },
+        recal: match (cfg.recal, train_part) {
+            (Some(rc), Some(train)) => {
+                Some(RecalRuntime { train_ds: Arc::new(train), batches: rc.batches, seed: rc.seed })
+            }
+            _ => None,
+        },
+    };
 
     let started = Instant::now();
 
     // 4. Stage A — Score each candidate individually and cache only the single highest-ranked winner.
-    let mut raw_scores = Vec::with_capacity(resolved.len());
-    let mut raw_map50 = Vec::with_capacity(resolved.len());
-    let mut raw_sources = Vec::with_capacity(resolved.len());
+    let mut raw = Vec::with_capacity(resolved.len());
     let mut best_stage_a: Option<(usize, f64, BuiltWinner)> = None;
 
     for i in 0..resolved.len() {
-        let (built, map50_95, map50) = build_and_score_subset(
-            resolved,
-            &[i],
-            cfg.use_ema,
-            device,
-            eval_dtype,
-            eval_imgsz,
-            cfg.batch,
-            workers,
-            &val_ds,
-            &val_cfg,
-            recal_runtime.as_ref(),
-        )?;
-        let src = built.summary.sources[0];
-        raw_scores.push(map50_95);
-        raw_map50.push(map50);
-        raw_sources.push(src);
+        let (built, map50_95, map50) = ctx.score_subset(&[i])?;
+        raw.push((built.summary.sources[0], map50_95, map50));
 
-        let take = match &best_stage_a {
-            None => true,
-            Some((best_idx, best_ap, _)) => {
-                sort_key(map50_95).total_cmp(&sort_key(*best_ap)).then_with(|| best_idx.cmp(&i)).is_gt()
-            }
-        };
+        let take = best_stage_a.as_ref().is_none_or(|(best_idx, best_ap, _)| {
+            sort_key(map50_95).total_cmp(&sort_key(*best_ap)).then_with(|| best_idx.cmp(&i)).is_gt()
+        });
         if take {
             best_stage_a = Some((i, map50_95, built));
         }
     }
 
-    let ranked = rank_candidates(&raw_scores);
+    let scores: Vec<f64> = raw.iter().map(|r| r.1).collect();
+    let ranked = rank_candidates(&scores);
     let (best_idx, best_single_ap, mut winner) = best_stage_a.expect("resolved has >= 2 inputs");
     debug_assert_eq!(best_idx, ranked[0]);
     if !best_single_ap.is_finite() {
@@ -373,9 +362,9 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
         .map(|(pos, &idx)| GreedyCandidate {
             index: idx,
             path: resolved[idx].clone(),
-            source: raw_sources[idx],
-            map50_95: raw_scores[idx],
-            map50: raw_map50[idx],
+            source: raw[idx].0,
+            map50_95: raw[idx].1,
+            map50: raw[idx].2,
             rank: pos + 1,
         })
         .collect();
@@ -388,19 +377,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     for (step_idx, &cand_idx) in ranked.iter().skip(1).enumerate() {
         let mut trial_indices = selected.clone();
         trial_indices.push(cand_idx);
-        let (trial_winner, trial_ap, trial_map50) = build_and_score_subset(
-            resolved,
-            &trial_indices,
-            cfg.use_ema,
-            device,
-            eval_dtype,
-            eval_imgsz,
-            cfg.batch,
-            workers,
-            &val_ds,
-            &val_cfg,
-            recal_runtime.as_ref(),
-        )?;
+        let (trial_winner, trial_ap, trial_map50) = ctx.score_subset(&trial_indices)?;
         let delta = trial_ap - best_ap;
         let accepted = should_accept_trial(trial_ap, best_ap, cfg.min_delta);
         trials.push(GreedyTrial {
@@ -459,13 +436,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     )?;
 
     let elapsed = started.elapsed().as_secs_f64();
-    let recal_info = winner.recal_report.map(|r| RecalInfo {
-        layers: r.layers,
-        batches: r.batches,
-        images: r.images,
-        imgsz: eval_imgsz,
-        device: device.to_string(),
-    });
+    let recal_info = winner.recal_report.map(|r| RecalInfo::from_report(r, eval_imgsz, device));
     Ok(GreedyOutcome {
         selected_paths,
         summary: winner.summary,

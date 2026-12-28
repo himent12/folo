@@ -70,14 +70,13 @@ fn world_run_summary(r: &WorldTrainResult) -> String {
 }
 
 fn is_wait_deadline_timeout(e: &Error, deadline: Instant) -> bool {
-    if e.body.code != "server_unreachable" {
-        return false;
+    e.body.code == "server_unreachable" && {
+        let m = e.body.message.to_ascii_lowercase();
+        Instant::now() + Duration::from_millis(100) >= deadline
+            || m.contains("deadline")
+            || m.contains("timed out")
+            || m.contains("timeout")
     }
-    let msg = e.body.message.to_ascii_lowercase();
-    Instant::now() + Duration::from_millis(100) >= deadline
-        || msg.contains("deadline")
-        || msg.contains("timed out")
-        || msg.contains("timeout")
 }
 
 impl Inner {

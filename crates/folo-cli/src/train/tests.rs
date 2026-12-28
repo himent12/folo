@@ -12,12 +12,11 @@ use crate::cli::{Cli, Command, TrainArgs};
 use crate::output::{ExitCode, Out};
 
 fn apply(cfg: TrainConfig, s: &[&str]) -> Result<TrainConfig, crate::output::CliError> {
-    let owned: Vec<String> = s.iter().map(|s| (*s).to_string()).collect();
-    apply_sets(cfg, &owned)
+    apply_sets(cfg, &s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
 }
 
 fn wr(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) {
-    std::fs::write(p, data).unwrap();
+    std::fs::write(p, data).unwrap()
 }
 
 pub(super) fn parse_train(argv: &[&str]) -> TrainArgs {
@@ -33,8 +32,7 @@ pub(super) fn parse_train(argv: &[&str]) -> TrainArgs {
 }
 
 pub(super) fn parse_train_cmd(cmd: &str) -> TrainArgs {
-    let argv: Vec<&str> = cmd.split_whitespace().collect();
-    parse_train(&argv)
+    parse_train(&cmd.split_whitespace().collect::<Vec<_>>())
 }
 
 #[test]
@@ -325,6 +323,9 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
     }
 
     let plain = TrainConfig::default();
+    let distill_cfg = |d| TrainConfig { distill: Some(d), ..Default::default() };
+    let vfm_cfg = |dir: &str, p5, p4| distill_cfg(folo_vision::DistillConfig::new_vfm_dual(dir, p5, p4));
+
     assert!(
         resume_distill(
             &resume_args(&["--vfm-dir", &v1_s, "--set", "distill.teacher=no/such/teacher.folo"]),
@@ -335,13 +336,14 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
     let d_set_t = res_distill(&["--vfm-dir", &v1_s, "--set", &format!("distill.teacher={t_s}")], &plain);
     assert_eq!((d_set_t.teacher.as_str(), d_set_t.vfm_dir.as_deref()), (t_s.as_str(), Some(v1_s.as_str())));
 
-    let a_vfm = resume_args(&["--vfm-dir", &format!("{v1_s},{v2_s}")]);
+    let v12 = format!("{v1_s},{v2_s}");
+    let a_vfm = resume_args(&["--vfm-dir", &v12]);
     assert!(check_resume_flags(&a_vfm, &plain).is_ok());
     let d_vfm = resume_distill(&a_vfm, &plain).unwrap().unwrap();
     assert!(!d_vfm.has_teacher() && d_vfm.has_vfm());
     assert_eq!(
         (d_vfm.vfm_dir.as_deref(), d_vfm.vfm_gain),
-        (Some(format!("{v1_s},{v2_s}").as_str()), folo_vision::loss::DEFAULT_VFM_GAIN)
+        (Some(v12.as_str()), folo_vision::loss::DEFAULT_VFM_GAIN)
     );
 
     let d_both =
@@ -354,44 +356,27 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
 
     let d_set =
         res_distill(&["--set", &format!("distill.vfm_dir={v1_s}"), "--set", "distill.vfm_gain=1.25"], &plain);
-    assert!(
-        !d_set.has_teacher()
-            && d_set.has_vfm()
-            && (d_set.vfm_dir.as_deref(), d_set.vfm_gain) == (Some(v1_s.as_str()), 1.25)
-    );
-
-    let vfm_stored = TrainConfig {
-        distill: Some(folo_vision::DistillConfig::new_vfm(v1_s.clone(), 1.0)),
-        ..Default::default()
-    };
-    let d_tuned = res_distill(&["--set", "distill.vfm_gain=0.25"], &vfm_stored);
-    assert_eq!((d_tuned.vfm_dir.as_deref(), d_tuned.vfm_gain), (Some(v1_s.as_str()), 0.25));
+    assert!(!d_set.has_teacher() && d_set.has_vfm());
+    assert_eq!((d_set.vfm_dir.as_deref(), d_set.vfm_gain), (Some(v1_s.as_str()), 1.25));
 
     let fresh_dual = apply(
-        TrainConfig {
-            distill: Some(folo_vision::DistillConfig::new_vfm(
-                v1_s.clone(),
-                folo_vision::loss::DEFAULT_VFM_GAIN,
-            )),
-            ..Default::default()
-        },
+        distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), folo_vision::loss::DEFAULT_VFM_GAIN)),
         &["distill.vfm_p4_gain=0.5"],
     )
     .unwrap();
     let d_dual = fresh_dual.distill.as_ref().unwrap();
-    assert_eq!((d_dual.vfm_gain, d_dual.vfm_p4_gain), (1.0, 0.5));
-    assert!(fresh_dual.validate().is_ok());
+    assert_eq!((d_dual.vfm_gain, d_dual.vfm_p4_gain, fresh_dual.validate().is_ok()), (1.0, 0.5, true));
 
-    let fresh_p4_only =
+    let fresh_p4 =
         apply(TrainConfig::default(), &[&format!("distill.vfm_dir={v1_s}"), "distill.vfm_p4_gain=0.5"])
             .unwrap();
-    let d_p4 = fresh_p4_only.distill.as_ref().unwrap();
+    let d_p4 = fresh_p4.distill.as_ref().unwrap();
     assert!(
         !d_p4.has_teacher()
             && d_p4.has_vfm()
             && !d_p4.has_vfm_p5()
             && d_p4.has_vfm_p4()
-            && fresh_p4_only.validate().is_ok()
+            && fresh_p4.validate().is_ok()
     );
     assert_eq!((d_p4.vfm_gain, d_p4.vfm_p4_gain), (0.0, 0.5));
     assert!(
@@ -399,33 +384,24 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
             .is_err()
     );
 
-    let d_res_dual = res_distill(&["--vfm-dir", &v1_s, "--set", "distill.vfm_p4_gain=0.5"], &plain);
-    assert_eq!(
-        (d_res_dual.vfm_dir.as_deref(), d_res_dual.vfm_gain, d_res_dual.vfm_p4_gain),
-        (Some(v1_s.as_str()), 1.0, 0.5)
-    );
-    let d_res_p4_only = res_distill(
-        &["--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0", "--set", "distill.vfm_p4_gain=0.5"],
-        &plain,
-    );
-    assert_eq!((d_res_p4_only.vfm_gain, d_res_p4_only.vfm_p4_gain), (0.0, 0.5));
-
-    let p4_stored = TrainConfig {
-        distill: Some(folo_vision::DistillConfig::new_vfm_dual(v1_s.clone(), 0.0, 0.5)),
-        ..Default::default()
-    };
-    let d_repoint = res_distill(&["--vfm-dir", &v2_s], &p4_stored);
-    assert_eq!(
-        (d_repoint.vfm_dir.as_deref(), d_repoint.vfm_gain, d_repoint.vfm_p4_gain),
-        (Some(v2_s.as_str()), 0.0, 0.5)
-    );
-
-    let dual_stored = TrainConfig {
-        distill: Some(folo_vision::DistillConfig::new_vfm_dual(v1_s.clone(), 1.0, 0.5)),
-        ..Default::default()
-    };
-    let d_drop_p4 = res_distill(&["--set", "distill.vfm_p4_gain=0"], &dual_stored);
-    assert_eq!((d_drop_p4.vfm_gain, d_drop_p4.vfm_p4_gain), (1.0, 0.0));
+    let vfm_stored = distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), 1.0));
+    let (p4_stored, dual_stored) = (vfm_cfg(&v1_s, 0.0, 0.5), vfm_cfg(&v1_s, 1.0, 0.5));
+    for (extra, cfg, want_dir, want_p5, want_p4) in [
+        (&["--set", "distill.vfm_gain=0.25"][..], &vfm_stored, v1_s.as_str(), 0.25, 0.0),
+        (&["--vfm-dir", &v1_s, "--set", "distill.vfm_p4_gain=0.5"], &plain, v1_s.as_str(), 1.0, 0.5),
+        (
+            &["--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0", "--set", "distill.vfm_p4_gain=0.5"],
+            &plain,
+            v1_s.as_str(),
+            0.0,
+            0.5,
+        ),
+        (&["--vfm-dir", &v2_s], &p4_stored, v2_s.as_str(), 0.0, 0.5),
+        (&["--set", "distill.vfm_p4_gain=0"], &dual_stored, v1_s.as_str(), 1.0, 0.0),
+    ] {
+        let d = res_distill(extra, cfg);
+        assert_eq!((d.vfm_dir.as_deref(), d.vfm_gain, d.vfm_p4_gain), (Some(want_dir), want_p5, want_p4));
+    }
 }
 
 #[test]
@@ -455,6 +431,18 @@ fn run_folder(root: &TestDir, name: &str, lines: &str) -> (std::path::PathBuf, R
     std::fs::create_dir(dir.join("weights")).unwrap();
     wr(dir.join("metrics.jsonl"), lines);
     (dir, claim)
+}
+
+fn to_cfg_args(args: TrainArgs) -> TrainConfig {
+    apply_sets(
+        config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m),
+        &args.set,
+    )
+    .unwrap()
+}
+
+fn to_cfg(cmd: &str) -> TrainConfig {
+    to_cfg_args(parse_train_cmd(cmd))
 }
 
 const STEP: &str = "{\"event\":\"step\",\"step\":1,\"loss\":0.5}\n";
@@ -629,18 +617,6 @@ fn server_cli_commands_train_the_servers_config() {
         (want.dataset, want.data_format, want.workers) = (data.into(), want_format, got.workers);
         assert_eq!(got, want, "{}", cmd.cli);
     }
-}
-
-fn to_cfg_args(args: TrainArgs) -> TrainConfig {
-    apply_sets(
-        config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m),
-        &args.set,
-    )
-    .unwrap()
-}
-
-fn to_cfg(cmd: &str) -> TrainConfig {
-    to_cfg_args(parse_train_cmd(cmd))
 }
 
 #[test]
@@ -839,22 +815,16 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
 #[test]
 fn discard_if_empty_preserves_step_and_last_snapshots_only() {
     let root = TestDir::new("discard-if-empty");
-
-    let empty = root.join("empty-run");
-    std::fs::create_dir_all(empty.join("weights")).unwrap();
-    wr(empty.join("metrics.jsonl"), STEP);
-    super::discard_if_empty(&empty, Out { json: true });
-    assert!(!empty.exists(), "empty run dir should be removed");
-
-    let with_step = root.join("step-run");
-    std::fs::create_dir_all(with_step.join("weights")).unwrap();
-    wr(with_step.join("weights/step.folo"), b"snapshot");
-    super::discard_if_empty(&with_step, Out { json: true });
-    assert!(with_step.join("weights/step.folo").is_file(), "weights/step.folo must be preserved");
-
-    let with_last = root.join("last-run");
-    std::fs::create_dir_all(with_last.join("weights")).unwrap();
-    wr(with_last.join("weights/last.folo"), b"checkpoint");
-    super::discard_if_empty(&with_last, Out { json: true });
-    assert!(with_last.join("weights/last.folo").is_file(), "weights/last.folo must be preserved");
+    for (name, rel, data, kept) in [
+        ("empty-run", "metrics.jsonl", STEP.as_bytes(), false),
+        ("step-run", "weights/step.folo", b"snapshot", true),
+        ("last-run", "weights/last.folo", b"checkpoint", true),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("weights")).unwrap();
+        wr(dir.join(rel), data);
+        super::discard_if_empty(&dir, Out { json: true });
+        assert_eq!(dir.join(rel).is_file(), kept, "{name}");
+        assert_eq!(dir.exists(), kept, "{name}");
+    }
 }

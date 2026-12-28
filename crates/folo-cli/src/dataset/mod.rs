@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::{ConvertArgs, DatasetCommand, FormatArg, StatsArgs, TargetFormatArg};
-use crate::output::{CliError, Out};
+use crate::output::{CliError, ExitCode, Out, truncate_chars};
 
 pub fn run(cmd: DatasetCommand, out: Out) -> Result<(), CliError> {
     match cmd {
@@ -84,6 +84,13 @@ pub(super) fn output_data_error(e: DataError, out_dir: &Path) -> CliError {
         }
         other => data_error(other, out_dir),
     }
+}
+
+pub(super) fn invalid_ds(cmd: &str, msg: impl Into<String>, flags_and: bool) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_config", msg).hint(format!(
+        "see `folo describe dataset {cmd} --json` for the accepted {}",
+        if flags_and { "flags and ranges" } else { "ranges" }
+    ))
 }
 
 pub(super) fn write_dataset_error(e: DataError, out_dir: &Path) -> CliError {
@@ -246,15 +253,9 @@ pub(super) fn write_dataset_record(
     secs: f64,
 ) -> Value {
     json!({
-        "input": json::path(input),
-        "output": json::path(output),
-        "from": format_name(from),
-        "to": format_name(to),
-        "classes": classes,
-        "splits": splits_json(splits),
-        "boxes": boxes,
-        "skipped_images": skipped,
-        "seconds": secs,
+        "input": json::path(input), "output": json::path(output), "from": format_name(from),
+        "to": format_name(to), "classes": classes, "splits": splits_json(splits),
+        "boxes": boxes, "skipped_images": skipped, "seconds": secs,
     })
 }
 
@@ -269,9 +270,7 @@ fn stats(args: StatsArgs, out: Out) -> Result<(), CliError> {
         "format": format_name(ds.format), "classes": ds.classes, "splits": splits_json(ds.split_sizes()),
         "skipped_images": ds.report.skipped_images(), "stats": stats,
     }));
-    for line in stats_table(&name, &ds, &stats) {
-        out.human(line);
-    }
+    out.human_lines(stats_table(&name, &ds, &stats));
     Ok(())
 }
 
@@ -317,16 +316,6 @@ fn hist_rows(h: &Histogram, label: impl Fn(f64, f64, bool) -> String) -> Vec<Str
 
 const MAX_CLASS_NAME_CHARS: usize = 24;
 
-fn truncate_class_name(name: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if name.chars().count() <= max_chars {
-        return name.to_string();
-    }
-    format!("{}…", name.chars().take(max_chars - 1).collect::<String>())
-}
-
 fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> {
     let [train, val, test] = ds.split_sizes();
     let skipped = match ds.report.skipped_images() {
@@ -356,8 +345,8 @@ fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> 
         .take(SHOWN)
         .map(|&i| {
             let label = ds.classes.get(i).map_or_else(
-                || truncate_class_name(&format!("class{i}"), MAX_CLASS_NAME_CHARS),
-                |name| truncate_class_name(name, MAX_CLASS_NAME_CHARS),
+                || truncate_chars(&format!("class{i}"), MAX_CLASS_NAME_CHARS),
+                |name| truncate_chars(name, MAX_CLASS_NAME_CHARS),
             );
             (i, label)
         })
@@ -457,17 +446,13 @@ mod tests {
     #[test]
     fn truncate_class_name_marks_long_labels_with_ellipsis() {
         assert_eq!(
-            (truncate_class_name("circle", 24), truncate_class_name(&"a".repeat(24), 24)),
+            (truncate_chars("circle", 24), truncate_chars(&"a".repeat(24), 24)),
             ("circle".into(), "a".repeat(24))
         );
-        let t = truncate_class_name("industrial_safety_helmet_yellow", 24);
+        let t = truncate_chars("industrial_safety_helmet_yellow", 24);
         assert_eq!((t.chars().count(), t.as_str()), (24, "industrial_safety_helme…"));
         assert_eq!(
-            (
-                truncate_class_name("héllo_wörld", 5),
-                truncate_class_name("abc", 1),
-                truncate_class_name("abc", 0)
-            ),
+            (truncate_chars("héllo_wörld", 5), truncate_chars("abc", 1), truncate_chars("abc", 0)),
             ("héll…".into(), "…".into(), "".into())
         );
     }

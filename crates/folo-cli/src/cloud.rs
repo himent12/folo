@@ -11,8 +11,9 @@ use folo_server::cloud::Cloud;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::bench::{io_err, usage_err};
 use crate::cli::{CloudCommand, CloudConnectArgs, CloudDirArgs};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, ExitCode, Out, fmt_gib};
 
 fn emit<T: Serialize>(items: &[T], out: Out, render: impl FnOnce(&[T], Out)) {
     for item in items {
@@ -63,7 +64,7 @@ pub(crate) fn api_error(e: folo_server::error::Error) -> CliError {
 }
 
 fn usage(message: impl Into<String>) -> CliError {
-    crate::bench::usage_err(message).hint("see `folo cloud connect --help`")
+    usage_err(message).hint("see `folo cloud connect --help`")
 }
 
 fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
@@ -78,9 +79,10 @@ fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
 
 fn check_secret_size(key: &str, label: &str, len: usize, exceed_verb: &str) -> Result<(), CliError> {
     if len as u64 > MAX_SECRET_BYTES {
-        return Err(usage(format!("--secret {key}: {label} {exceed_verb} the 1 MiB secret size limit")));
+        Err(usage(format!("--secret {key}: {label} {exceed_verb} the 1 MiB secret size limit")))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn finalize_secret(key: &str, label: &str, raw: String, exceed_verb: &str) -> Result<String, CliError> {
@@ -103,24 +105,17 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
         if path.trim().is_empty() {
             return Err(usage(format!("--secret {key}: file:PATH requires a file path")));
         }
-        let io_err = |e| {
-            CliError::new(ExitCode::Runtime, "io_error", format!("reading --secret {key} file '{path}': {e}"))
-        };
+        let read_err = |e| io_err(format!("reading --secret {key} file '{path}': {e}"));
         let mut buf = Vec::new();
         std::fs::File::open(path)
-            .map_err(io_err)?
+            .map_err(read_err)?
             .take(MAX_SECRET_BYTES + 1)
             .read_to_end(&mut buf)
-            .map_err(io_err)?;
+            .map_err(read_err)?;
         let label = format!("file '{path}'");
         check_secret_size(key, &label, buf.len(), "exceeds")?;
-        let raw = String::from_utf8(buf).map_err(|e| {
-            CliError::new(
-                ExitCode::Runtime,
-                "io_error",
-                format!("--secret {key} file '{path}' is not UTF-8: {e}"),
-            )
-        })?;
+        let raw = String::from_utf8(buf)
+            .map_err(|e| io_err(format!("--secret {key} file '{path}' is not UTF-8: {e}")))?;
         return finalize_secret(key, &label, raw, "exceeds");
     }
     if source == "-" {
@@ -132,7 +127,7 @@ fn secret(key: &str, source: &str, stdin_used: &mut bool) -> Result<String, CliE
             .lock()
             .take(MAX_SECRET_BYTES + 1)
             .read_line(&mut line)
-            .map_err(|e| CliError::new(ExitCode::Runtime, "io_error", format!("reading stdin: {e}")))?;
+            .map_err(|e| io_err(format!("reading stdin: {e}")))?;
         return finalize_secret(key, "stdin", line, "exceeded");
     }
     Err(usage(format!(
@@ -211,7 +206,7 @@ fn field_word(f: &folo_api::CloudField) -> String {
 }
 
 fn memory(bytes: u64) -> String {
-    if bytes == 0 { "-".into() } else { format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64) }
+    if bytes == 0 { "-".into() } else { fmt_gib(bytes) }
 }
 
 fn providers_table(providers: &[CloudProvider], out: Out) {
@@ -225,7 +220,7 @@ fn providers_table(providers: &[CloudProvider], out: Out) {
 }
 
 fn connections_table(list: &[CloudConnection], out: Out) {
-    out.human(connections_text(list));
+    out.human(connections_text(list))
 }
 
 fn connections_text(list: &[CloudConnection]) -> String {
@@ -235,10 +230,8 @@ fn connections_text(list: &[CloudConnection]) -> String {
     let rows = list
         .iter()
         .map(|c| {
-            let status = match &c.error {
-                Some(e) => format!("{}: {e}", word(c.status)),
-                None => word(c.status),
-            };
+            let status =
+                c.error.as_ref().map_or_else(|| word(c.status), |e| format!("{}: {e}", word(c.status)));
             vec![
                 c.id.clone(),
                 c.provider.clone(),
@@ -252,11 +245,8 @@ fn connections_text(list: &[CloudConnection]) -> String {
     let mut text = table(&["ID", "PROVIDER", "NAME", "ACCOUNT", "BALANCE", "STATUS"], rows);
     for c in list {
         if let Some(note) = &c.note {
-            if list.len() == 1 {
-                text.push_str(&format!("\nnote: {note}"));
-            } else {
-                text.push_str(&format!("\nnote ({}): {note}", c.id));
-            }
+            let tag = if list.len() == 1 { String::new() } else { format!(" ({})", c.id) };
+            text.push_str(&format!("\nnote{tag}: {note}"));
         }
     }
     text
@@ -280,16 +270,13 @@ fn offers_table(offers: &[CloudOffer], out: Out) {
 
 fn instances_table(list: &[CloudInstance], out: Out) {
     if list.is_empty() {
-        out.human("no instances");
-        return;
+        return out.human("no instances");
     }
     let rows = list
         .iter()
         .map(|i| {
-            let status = match &i.error {
-                Some(e) => format!("{} ({e})", word(i.status)),
-                None => word(i.status),
-            };
+            let status =
+                i.error.as_ref().map_or_else(|| word(i.status), |e| format!("{} ({e})", word(i.status)));
             vec![
                 i.id.clone(),
                 or_dash(i.run_id.clone()),
