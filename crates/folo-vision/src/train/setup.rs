@@ -763,15 +763,20 @@ fn apply_auto_batch(
         ));
         return Ok(None);
     };
+    let mut cross_kd_teacher_config = None;
     let (t_arch, t_head, t_params, t_cfg) = match &cfg.distill {
         Some(d) if d.has_teacher() => {
             let paths = super::resolve_teachers(&d.teacher)?;
             d.normalized_teacher_weights(paths.len())?;
             let mut best: Option<(usize, ModelConfig)> = None;
             let mut total_params = 0usize;
-            for p in &paths {
+            for (index, p) in paths.iter().enumerate() {
                 let file = ModelFile::open(p)?;
                 let tc = file.metadata().config.clone();
+                // The ordinary forward uses the largest teacher as a proxy. CrossKD always uses teacher 0.
+                if index == 0 && paths.len() > 1 && d.cross_kd_gain > 0.0 {
+                    cross_kd_teacher_config = Some(tc.clone());
+                }
                 let params: usize = file
                     .names(folo_nn::io::Namespace::Model)
                     .into_iter()
@@ -800,6 +805,7 @@ fn apply_auto_batch(
     if let Some(tc) = t_cfg {
         req = req.with_teacher_config(tc);
     }
+    req.cross_kd_teacher_config = cross_kd_teacher_config;
     let plan = super::auto_batch_plan(&req, &ctx.memory_budget())?;
     config_error_if!(
         !plan.fits,

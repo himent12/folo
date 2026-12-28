@@ -386,6 +386,13 @@ Resuming requires the saved group size. Using the model as starting weights perm
   effective batch size and LR schedule stay invariant, and caps `val_batch` (`chosen_val_batch`) against `F32` eval
   limits. Standalone `probe_batch_size` / `auto_batch_plan` return a serializable `AutoBatchPlan` diagnostic (also
   exposed via `Trainer::auto_batch_plan()` and `config.json`'s `auto_batch`).
+  With `--batch auto` and `distill.cross_kd_gain > 0`, the planner budgets the extra gradients at the student
+  head taps, the frozen primary teacher's box and class tail activations, and the cross logits and loss in F32.
+  The tail reuses teacher weights and targets and skips FDR (including classification context), IoU and `o2o`.
+  If either tap width differs, both branches get a trainable 1×1 projection at P3, P4 and P5. The estimate
+  includes these six projections, their gradients, optimizer state and convolution scratch. Matching widths
+  need only the extra graph. Standalone probes should supply the resolved student and teacher configs, including
+  the primary teacher in `cross_kd_teacher_config` if a different ensemble member sets the forward budget.
 - **Mixed precision** (`amp`, MODEL.md §8.8; GPU tensor cores only, else `not_supported`): the forward under
   `autocast` (f16 convs and products on tensor cores), the loss in f32 on f32 copies of the head, backward of the loss
   times folo-nn's `GradScaler` scale, and at the end of a window two-phase unscale, clip and overflow checking

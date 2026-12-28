@@ -9,7 +9,8 @@ use folo_gpu::{MemoryBudget, MemoryLimits, MemoryUsage, PoolStats};
 use folo_nn::Module;
 use folo_nn::optim::OptimKind;
 use folo_test_support::TestDir;
-use folo_vision::loss::DistillConfig;
+use folo_vision::FoloV2Config;
+use folo_vision::loss::{DistillAdapters, DistillConfig};
 use folo_vision::model::{FoloModel, HeadMode, ModelConfig};
 use folo_vision::train::{
     AutoBatchRequest, BatchLimitFactor, DEFAULT_AUTO_BATCH_UTILIZATION, MAX_AUTO_BATCH_CLASSES,
@@ -249,6 +250,100 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
             .iter()
             .all(|&t| TrainConfig { auto_batch_target: t, ..Default::default() }.validate().is_err())
     );
+}
+
+#[test]
+fn cross_kd_matching_widths_only_add_tail_work_and_can_reduce_batch() {
+    // Spec 3 Nano and Small share (32, 64), including their Plus variants.
+    let mut cfg =
+        TrainConfig { distill: Some(DistillConfig::new("teacher.folo")), ..TrainConfig::for_arch("folo2-n") };
+    let request = |cfg: &TrainConfig| {
+        AutoBatchRequest::from_train_config(cfg, 80, 8, Some("folo2-s".into()), None, None).unwrap()
+    };
+    let off = request(&cfg);
+    let legacy = serde_json::to_value(&off).unwrap();
+    assert!(legacy.get("distill_cross_kd").is_none() && legacy.get("cross_kd_teacher_config").is_none());
+    assert_eq!(serde_json::from_value::<AutoBatchRequest>(legacy).unwrap(), off);
+    cfg.distill.as_mut().unwrap().cross_kd_gain = 0.5;
+    let on = request(&cfg);
+    assert_eq!(on, off.clone().with_distill_cross_kd(true));
+    let base = estimate_training_footprint(&off).unwrap();
+    let cross = estimate_training_footprint(&on).unwrap();
+    assert_eq!(base.fixed_bytes, cross.fixed_bytes);
+    assert_eq!(base.model_params, cross.model_params);
+    assert!(cross.per_sample_bytes > base.per_sample_bytes);
+
+    let peak =
+        auto_batch_plan(&off, &mem_budget(Some(32 * GIB), 4 * GIB, 2 * GIB)).unwrap().estimated_peak_bytes;
+    let tight = mem_budget(Some(peak * 5 / 4 + 1), 4 * GIB, 2 * GIB);
+    assert_eq!(auto_batch_plan(&off, &tight).unwrap().chosen_batch, 8);
+    let plan = auto_batch_plan(&on, &tight).unwrap();
+    assert!(plan.fits && plan.chosen_batch < 8);
+    assert_eq!(plan.limiting_factor, BatchLimitFactor::VramBudget);
+    assert_eq!(plan.effective_batch, cfg.nbs);
+}
+
+#[test]
+fn cross_kd_adapters_follow_student_taps_and_only_replay_the_frozen_tail() {
+    let teacher = FoloV2Config::new("x", 80)
+        .unwrap()
+        .with_spec(3)
+        .with_fdr_loops(2)
+        .with_fdr_cls_ctx(true)
+        .with_iou_head(true)
+        .with_head(HeadMode::O2o)
+        .to_model_config()
+        .unwrap();
+    for (arch, widths) in [("folo-n", (24, 80)), ("folo2-s", (32, 64)), ("folo2-l", (64, 128))] {
+        let mut cfg = TrainConfig::for_arch(arch);
+        cfg.compact_box = (arch == "folo-n").then_some(true);
+        let mut req =
+            AutoBatchRequest::from_train_config(&cfg, 80, 1000, Some("folo2-x".into()), None, None).unwrap();
+        if cfg.is_v2() {
+            req = req.with_model_config(
+                FoloV2Config::new(cfg.scale().unwrap(), 80)
+                    .unwrap()
+                    .with_plus(true)
+                    .to_model_config()
+                    .unwrap(),
+            );
+        }
+        // Large differs in class width alone. Both triples must still be trainable.
+        let adapters = DistillAdapters::from_seed(None, Some((widths, (64, 160))), 42).unwrap().unwrap();
+        let params = adapters.num_parameters() as u64;
+        let delta = |r: &AutoBatchRequest| {
+            let base = estimate_training_footprint(r).unwrap();
+            let cross = estimate_training_footprint(&r.clone().with_distill_cross_kd(true)).unwrap();
+            assert_eq!(cross.model_params, base.model_params);
+            (cross.fixed_bytes - base.fixed_bytes, cross.per_sample_bytes - base.per_sample_bytes)
+        };
+        req.optimizer = OptimKind::AdamW;
+        let plain = delta(&req);
+        req = req.with_teacher_config(teacher.clone()).with_distill_cwd(true);
+        assert_eq!(delta(&req), plain);
+        assert_eq!(plain.0, params * 16 * 5 / 4); // weights, gradients, two moments, pool overhead
+        req.amp = true;
+        let amp = delta(&req);
+        assert!(amp.1 > 0 && amp.1 < plain.1);
+        req.imgsz /= 2;
+        assert_eq!(delta(&req), (amp.0, amp.1 / 4));
+        req.optimizer = OptimKind::Sgd;
+        assert_eq!(delta(&req).0, params * (12 + 2) * 5 / 4); // SGD plus cached F16 parameters
+    }
+}
+
+#[test]
+fn cross_kd_uses_primary_teacher_even_when_the_largest_is_v1() {
+    let mut req = base_auto_batch_req("folo2-n").with_distill_cross_kd(true);
+    req.teacher_params = Some(50_000_000);
+    assert!(estimate_training_footprint(&req).is_err());
+    req.teacher_arch = Some("folo-x".into());
+    assert!(estimate_training_footprint(&req).is_err());
+    req.cross_kd_teacher_config = Some(ModelConfig::new_v2("s", 80).unwrap());
+    let on = estimate_training_footprint(&req).unwrap();
+    let off = estimate_training_footprint(&req.with_distill_cross_kd(false)).unwrap();
+    assert_eq!(on.fixed_bytes, off.fixed_bytes);
+    assert!(on.per_sample_bytes > off.per_sample_bytes);
 }
 
 #[test]
