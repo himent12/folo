@@ -10,6 +10,12 @@ use folo_world::{PlannerConfig, SymlogTwoHot, WorldVae, WorldVaeConfig, symlog_f
 use super::*;
 
 #[test]
+fn invalid_action_precedes_invalid_unimix() {
+    let config = OmniActorCriticConfig { action: disc_act(0), unimix: 1.0, ..Default::default() };
+    assert!(matches!(config.validate(), Err(folo_omni::OmniError::World(_))));
+}
+
+#[test]
 fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     // 1. LatentOmniModel moved to device + eval before dataset encoding (CPU & GPU).
     let dir = TestDir::new("omni-rl-latent-device");

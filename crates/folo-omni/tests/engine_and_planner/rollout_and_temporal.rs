@@ -98,10 +98,14 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
     let run_a = eng.rollout(&disc_acts(&[2, 3])).unwrap();
     eng.restore_state(&snap).unwrap();
     for (a, b) in run_a.iter().zip(&eng.rollout(&disc_acts(&[2, 3])).unwrap()) {
-        assert_pairs_bits_eq(&[
-            (&a.frame, &b.frame, "restore frame"),
-            (&a.future_pyramid.as_ref().unwrap().f3, &b.future_pyramid.as_ref().unwrap().f3, "restore f3"),
-        ]);
+        assert_close(&a.frame, &b.frame, 0.0, 0.0, "restore frame");
+        assert_close(
+            &a.future_pyramid.as_ref().unwrap().f3,
+            &b.future_pyramid.as_ref().unwrap().f3,
+            0.0,
+            0.0,
+            "restore f3",
+        );
     }
     let fp = snap.last_future.as_ref().unwrap();
     check_bad_cases(
@@ -191,10 +195,14 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
         (eng_f.rollout_state().step, eng_f.rollout_state().philox_counter),
         (pre.step, pre.philox_counter)
     );
-    assert_pairs_bits_eq(&[
-        (&eng_f.rollout_state().context, &pre.context, "ant ctx"),
-        (eng_f.rollout_state().memory.as_ref().unwrap(), pre.memory.as_ref().unwrap(), "ant mem"),
-    ]);
+    assert_close(&eng_f.rollout_state().context, &pre.context, 0.0, 0.0, "ant ctx");
+    assert_close(
+        eng_f.rollout_state().memory.as_ref().unwrap(),
+        pre.memory.as_ref().unwrap(),
+        0.0,
+        0.0,
+        "ant mem",
+    );
 
     let (o2, o2_t) = (eng_f.detect_next(&f2, None).unwrap(), eng_t.detect_next(&f2, None).unwrap());
     assert!(

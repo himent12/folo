@@ -26,7 +26,7 @@ pub const DEFAULT_RL_HIDDEN_DIM: usize = 256;
 /// Default MLP hidden layer count for [`OmniActorCriticConfig`].
 pub const DEFAULT_RL_NUM_LAYERS: usize = 2;
 
-/// Default critic ensemble size (`2` — Twin distributional critics).
+/// Default critic ensemble size (`2` â€” Twin distributional critics).
 pub const DEFAULT_RL_NUM_CRITICS: usize = 2;
 
 /// Default DreamerV3 uniform exploration mixture for discrete policies (`1%`).
@@ -45,9 +45,9 @@ pub const DEFAULT_RL_SIMNORM_GROUPS: usize = 8;
 /// over `[-20, 20]`).
 ///
 /// Compared to DreamerV3's legacy 255-bin default (kept intact on [`OmniActorCriticConfig::for_model`]
-/// and [`Default`]), 65 bins concentrates gradient mass ~4× tighter per bin (`ln(65) = 4.17` vs
-/// `ln(255) = 5.54`), giving dramatically faster critic convergence in short 100–200 iteration
-/// imagination RL runs while preserving the full `±4.85e8` symlog return range.
+/// and [`Default`]), 65 bins concentrates gradient mass ~4Ã— tighter per bin (`ln(65) = 4.17` vs
+/// `ln(255) = 5.54`), giving dramatically faster critic convergence in short 100â€“200 iteration
+/// imagination RL runs while preserving the full `Â±4.85e8` symlog return range.
 pub const DEFAULT_RL_SOTA_TWOHOT_BINS: usize = 65;
 
 /// Maximum number of leading detection classes used for pairwise geometry by
@@ -70,8 +70,8 @@ pub enum OmniRlFeatureMode {
     ///   over normalized `[-1, 1]` `(u, v)` coordinate grids (`4 * num_classes`),
     /// - signed spatial motion dipole moments `[GAP(delta_n3), mean(u * delta_n3), mean(v * delta_n3)]`
     ///   (`3 * neck_c3`),
-    /// - 2×2 spatial quadrant pooling (`TL, TR, BL, BR`) on `s3` (`4 * num_classes`) and `n5`
-    ///   (`4 * neck_c5`), with single-cell broadcast on `1×1` grids,
+    /// - 2Ã—2 spatial quadrant pooling (`TL, TR, BL, BR`) on `s3` (`4 * num_classes`) and `n5`
+    ///   (`4 * neck_c5`), with single-cell broadcast on `1Ã—1` grids,
     /// - mass-gated pairwise relational geometry `(m_i * m_j * dx, m_i * m_j * dy, m_i * m_j * dist)`
     ///   for every class pair `0 <= i < j < min(num_classes, 12)` (`3 * K * (K - 1) / 2`).
     GeoSpatial,
@@ -111,7 +111,7 @@ pub struct OmniActorCriticConfig {
     pub num_critics: usize,
     /// Ensemble value aggregation strategy (`Min` [default] or `Mean`).
     pub critic_agg: OmniCriticAgg,
-    /// DreamerV3 symlog two-hot distributional codec for every critic (default 255 bins, `±20.0`).
+    /// DreamerV3 symlog two-hot distributional codec for every critic (default 255 bins, `Â±20.0`).
     pub twohot: SymlogTwoHot,
     /// DreamerV3 uniform exploration floor in `[0.0, 1.0)` mixed into discrete softmax probabilities
     /// (`(1 - unimix) * softmax(logits) + unimix / A`, default `0.01`).
@@ -221,8 +221,8 @@ impl OmniActorCriticConfig {
     /// Construct the SOTA [`OmniActorCriticConfig`] preset for `model_cfg`:
     /// - [`OmniRlFeatureMode::GeoSpatial`] coordinate-moment + dipole + quadrant + pairwise pooling,
     /// - TD-MPC2 SimNorm (`simnorm_groups = 8`) on penultimate MLP hidden layers,
-    /// - Sharper 65-bin [`SymlogTwoHot`] (`DEFAULT_RL_SOTA_TWOHOT_BINS`) over `±20.0` for rapid
-    ///   critic convergence in short 100–200 iteration imagination runs (while legacy
+    /// - Sharper 65-bin [`SymlogTwoHot`] (`DEFAULT_RL_SOTA_TWOHOT_BINS`) over `Â±20.0` for rapid
+    ///   critic convergence in short 100â€“200 iteration imagination runs (while legacy
     ///   [`Self::for_model`] keeps 255 bins untouched),
     /// - Distributional `Q(s, a)` action-value critic ensemble (`use_q_critic = true`) whenever
     ///   `model_cfg.action` is discrete (automatically `false` for continuous action spaces).
@@ -309,7 +309,7 @@ impl OmniActorCriticConfig {
     /// Validate all architecture, action, SimNorm, Q-critic, and distributional hyperparameters.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "OmniActorCriticConfig";
-        check_fields!(self, C, ge1: [feature_dim, hidden_dim], unit_open_hi: [unimix]);
+        check_fields!(self, C, ge1: [feature_dim, hidden_dim]);
         check_range_usize(C, "num_layers", self.num_layers, 1, MAX_RL_LAYERS)?;
         check_range_usize(C, "num_critics", self.num_critics, 1, MAX_RL_CRITICS)?;
         self.action.validate()?;
@@ -319,6 +319,7 @@ impl OmniActorCriticConfig {
             self.action.size()
         );
         self.twohot.validate()?;
+        check_fields!(self, C, unit_open_hi: [unimix]);
         ensure_omni!(
             self.log_std_min.is_finite()
                 && self.log_std_max.is_finite()
