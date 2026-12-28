@@ -166,7 +166,7 @@ struct BatchPredictionJson<'a> {
     count: usize,
     #[serde(flatten)]
     metadata: &'a PredictionMetadata,
-    results: Vec<PredictionJson<'a>>,
+    results: Vec<Box<serde_json::value::RawValue>>,
 }
 
 /// Keep the lock and head restoration guard alive until all results have been staged.
@@ -264,17 +264,22 @@ pub(crate) fn predict_batch_owned(
         };
         let metadata = PredictionMetadata::new(predictor, resolved);
 
-        // Borrow shared metadata until serialization. Stage all owned items before publishing pointers.
+        // Each result appears twice on the wire. Encode it once, splice it into the batch,
+        // then transfer its string to the individual prediction before publishing any pointers.
         let mut results = Vec::with_capacity(preds.len());
-        let mut staged_items = Vec::with_capacity(preds.len());
         for pred in &mut preds {
             add_decode_time(pred, per_image_decode_ms);
             let obj = prediction_json_object(pred, predictor.classes(), &metadata);
-            staged_items.push(StagedPrediction::new(pred, to_json(&obj)?)?);
-            results.push(obj);
+            results.push(serde_json::value::to_raw_value(&obj).map_err(crate::error::json_error)?);
         }
         let batch = BatchPredictionJson { count: results.len(), metadata: &metadata, results };
-        alloc_batch_prediction(staged_items, to_json(&batch)?)
+        let json = to_json(&batch)?;
+        let staged_items = preds
+            .iter()
+            .zip(batch.results)
+            .map(|(pred, raw)| StagedPrediction::new(pred, Box::<str>::from(raw).into_string()))
+            .collect::<FfiResult<_>>()?;
+        alloc_batch_prediction(staged_items, json)
     })
 }
 

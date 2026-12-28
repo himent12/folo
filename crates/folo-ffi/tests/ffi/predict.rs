@@ -88,6 +88,7 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
         );
         let empty = predict_batch_rgb(det.as_ptr(), None, None);
         assert_eq!((empty.get().count, empty.get().items.is_null()), (0, true));
+        assert_eq!(borrow_json(empty.get().json)["results"], serde_json::json!([]));
     }
 }
 
@@ -229,4 +230,11 @@ fn o2o_head_override_does_not_leak_and_advanced_v2_options_and_mixed_batches_mat
     let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };
     assert_pred_matches_rust(&items[0], &ref_preds[0]);
     assert_pred_matches_rust(&items[1], &ref_preds[1]);
+    let batch_json = borrow_json(b.json);
+    let results = batch_json["results"].as_array().unwrap();
+    assert_eq!(results.len(), items.len());
+    for (row, item) in results.iter().zip(items) {
+        assert_eq!(*row, borrow_json(item.json));
+        assert_eq!(row["effective"], batch_json["effective"]);
+    }
 }

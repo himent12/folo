@@ -256,7 +256,11 @@ pub(crate) unsafe fn ffi_out<T>(
 }
 
 pub(crate) fn to_json(value: &impl serde::Serialize) -> FfiResult<String> {
-    serde_json::to_string(value).map_err(|e| FfiError::internal(format!("JSON serialization failed: {e}")))
+    serde_json::to_string(value).map_err(json_error)
+}
+
+pub(crate) fn json_error(e: serde_json::Error) -> FfiError {
+    FfiError::internal(format!("JSON serialization failed: {e}"))
 }
 
 /// Converts `s` into a [`CString`], failing cleanly on unexpected interior NUL bytes.
