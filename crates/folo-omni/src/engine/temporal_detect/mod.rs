@@ -140,9 +140,11 @@ pub struct TemporalDetectEngine<M: OmniModel> {
     pub(super) detect_plans: ForwardPlans,
     pub(super) dynamics_plans: ForwardPlans,
     pub(super) plans_enabled: AtomicBool,
-    pub(super) transition_slot_masks: HashMap<gpu_plan::TransitionPlanKey, u16>,
-    pub(super) detect_slot_masks: HashMap<gpu_plan::DetectPlanKey, u16>,
-    pub(super) anticipate_slot_masks: HashMap<gpu_plan::AnticipatePlanKey, u16>,
+    // For a fixed model only the stage flags affect the output layout. Keep confidence and
+    // sampling values in the GPU keys without growing these maps on every threshold change.
+    transition_slot_masks: HashMap<u64, u16>,
+    detect_slot_masks: HashMap<u64, u16>,
+    anticipate_slot_masks: HashMap<u64, u16>,
     pub(super) pending_prior: Option<FuturePyramid>,
     pub(super) pending_null_memory: Option<Tensor>,
     pub(super) prev_n3: Option<Tensor>,

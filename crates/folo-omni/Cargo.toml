@@ -54,6 +54,10 @@ name = "omni_res_scaling"
 harness = false
 
 [[bench]]
+name = "temporal_stream"
+harness = false
+
+[[bench]]
 name = "future_pyramid"
 harness = false
 

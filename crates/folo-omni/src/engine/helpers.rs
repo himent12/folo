@@ -883,6 +883,21 @@ pub(crate) fn encode_single_frame<M: OmniModel + ?Sized>(
     dtype: DType,
     caller: &str,
 ) -> Result<Tensor> {
+    let neg1 = normalize_single_frame(model, frame, device, dtype, caller)?;
+    if model.codec().is_pixel_identity() {
+        return Ok(neg1);
+    }
+    encode_neg_one_batch_via_codec(model, &neg1, 1, device, dtype, caller)
+}
+
+/// Validate and normalize once when both RGB perception and the codec need the frame.
+pub(super) fn normalize_single_frame<M: OmniModel + ?Sized>(
+    model: &M,
+    frame: &Image,
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<Tensor> {
     let [ew, eh] = model.config().image_size;
     ensure_omni!(
         frame.width == ew && frame.height == eh,
@@ -890,11 +905,7 @@ pub(crate) fn encode_single_frame<M: OmniModel + ?Sized>(
         frame.width,
         frame.height
     );
-    let neg1 = image_to_neg_one_tensor(frame, device, dtype)?;
-    if model.codec().is_pixel_identity() {
-        return Ok(neg1);
-    }
-    encode_neg_one_batch_via_codec(model, &neg1, 1, device, dtype, caller)
+    Ok(image_to_neg_one_tensor(frame, device, dtype)?)
 }
 
 /// Sample step noise with the rollout stream, independent of the action prior.

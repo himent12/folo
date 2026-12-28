@@ -396,7 +396,7 @@ pub(super) fn download_reward_and_done_scalar(
     let reward = rv
         .map(|v| -> Result<f32> {
             ensure_omni!(v.len() == 1, "{caller}: reward expected 1 value, got {}", v.len());
-            Ok(decode_symlog_rewards(&v, caller)?[0])
+            decode_symlog_reward(v[0], caller, 0)
         })
         .transpose()?;
     let done_prob = dv
@@ -408,14 +408,18 @@ pub(super) fn download_reward_and_done_scalar(
     Ok((reward, done_prob))
 }
 
+fn decode_symlog_reward(raw: f32, caller: &str, branch: usize) -> Result<f32> {
+    ensure_omni!(raw.is_finite(), "{caller}: branch {branch} contains non-finite symlog reward ({raw})");
+    let decoded = symexp_f32(raw);
+    ensure_omni!(decoded.is_finite(), "{caller}: branch {branch} symexp({raw}) overflowed");
+    Ok(decoded)
+}
+
 /// Decode a batch of symlog rewards with finiteness + overflow checks.
 pub(crate) fn decode_symlog_rewards(vals: &[f32], caller: &str) -> Result<Vec<f32>> {
     let mut out = Vec::with_capacity(vals.len());
     for (branch, &raw) in vals.iter().enumerate() {
-        ensure_omni!(raw.is_finite(), "{caller}: branch {branch} contains non-finite symlog reward ({raw})");
-        let decoded = symexp_f32(raw);
-        ensure_omni!(decoded.is_finite(), "{caller}: branch {branch} symexp({raw}) overflowed");
-        out.push(decoded);
+        out.push(decode_symlog_reward(raw, caller, branch)?);
     }
     Ok(out)
 }

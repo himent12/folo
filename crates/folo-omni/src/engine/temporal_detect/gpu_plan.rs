@@ -18,7 +18,7 @@ use std::cell::Cell;
 
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
-use folo_world::{SampleConfig, symexp_f32};
+use folo_world::SampleConfig;
 
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::dynamics::DynamicsInput;
@@ -30,12 +30,13 @@ use crate::model::{FuturePyramid, PreparedObjectPrior};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
-    canonical_f32_bits, done_prob_from_logits, ensure_tight_dense, fuse_neck_in_plan, memory_dtype,
+    canonical_f32_bits, done_prob_from_logits, encode_neg_one_batch_via_codec, ensure_tight_dense,
+    fuse_neck_in_plan, memory_dtype, normalize_single_frame,
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
-    OmniModel, cast_dtype, pack_flags, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
-    upload_or_encode_frame_gpu, validate_memory_out,
+    OmniModel, cast_dtype, decode_symlog_reward, pack_flags, push_opt_input, resolve_slot_mask,
+    take_future_pyramid, take_slot, upload_or_encode_frame_gpu, validate_memory_out,
 };
 use super::anticipate::sample_prior_z0;
 use super::{
@@ -96,9 +97,9 @@ pub(super) fn eval_prior_step<M: OmniModel>(
     }
 }
 
-pub(super) type TransitionPlanKey = [u64; 7];
-pub(super) type DetectPlanKey = [u64; 11];
-pub(super) type AnticipatePlanKey = [u64; 18];
+type TransitionPlanKey = [u64; 7];
+type DetectPlanKey = [u64; 11];
+type AnticipatePlanKey = [u64; 18];
 
 const STAGE_TRANSITION: u64 = 0;
 const STAGE_ANTICIPATE: u64 = 1;
@@ -124,28 +125,40 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action_tensor: Option<&Tensor>,
     ) -> Result<Option<TemporalDetectOutput>> {
-        // `pixel_perception` takes both full-res RGB and VAE latents; route through the eager
-        // codec-aware path (plan caching for dual RGB+latent inputs is left as a follow-up).
-        if self.rollout.omni_model().config().pixel_perception {
-            return Ok(None);
-        }
+        const CALLER: &str = "TemporalDetectEngine::detect_next";
         let device = self.rollout.device();
         let dtype = self.rollout.dtype();
         let Some(gpu_ctx) = folo_gpu::context_for(device) else {
             return Ok(None);
         };
-
-        let is_pixel_identity = self.rollout.model().codec().is_pixel_identity();
-        let Some(frame_input) = upload_or_encode_frame_gpu(
-            self.rollout.model(),
-            frame,
-            is_pixel_identity,
-            device,
-            dtype,
-            "TemporalDetectEngine::detect_next",
-        )?
-        else {
+        // Sparse candidate decoding requires five storage buffers. Bail out before running
+        // the codec and detector on adapters that would need to repeat both in eager mode.
+        if gpu_ctx.caps().max_storage_buffers < 5 {
             return Ok(None);
+        }
+
+        let model = self.rollout.model();
+        let is_pixel_identity = model.codec().is_pixel_identity();
+        let (frame_input, perception_rgb) = if model.omni_model().config().pixel_perception {
+            // Keep head validation for ranking options and eager abstention/feedback ordering.
+            if self.nms.iou_rank_blend != 0.0
+                || self.nms.rank_table.is_some()
+                || self.reliability_policy.enabled
+            {
+                return Ok(None);
+            }
+            // The codec runs once outside the replay, just as for latent-only detection. Keep
+            // its exact normalized input for the RGB encoder instead of uploading it again.
+            let rgb = normalize_single_frame(model, frame, device, dtype, CALLER)?;
+            let latent = encode_neg_one_batch_via_codec(model, &rgb, 1, device, dtype, CALLER)?;
+            (latent, Some(rgb))
+        } else {
+            let Some(input) =
+                upload_or_encode_frame_gpu(model, frame, is_pixel_identity, device, dtype, CALLER)?
+            else {
+                return Ok(None);
+            };
+            (input, None)
         };
 
         let _ng = no_grad();
@@ -343,7 +356,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let t_mask = resolve_slot_mask(
                     recorded_mask.get(),
                     &mut self.transition_slot_masks,
-                    trans_key,
+                    trans_flags,
                     "TemporalDetectEngine::transition",
                 )?;
                 let mut iter = t_outs.into_iter();
@@ -359,8 +372,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let active_prior_ref = action_prior
                 .as_ref()
                 .or_else(|| use_pending_prior_in.then_some(self.pending_prior.as_ref()).flatten());
-            let mut d_inputs: Vec<&Tensor> = Vec::with_capacity(7);
+            let mut d_inputs: Vec<&Tensor> = Vec::with_capacity(8);
             d_inputs.extend([&frame_input, &prev_state.context]);
+            let rgb_idx = push_opt_input(&mut d_inputs, perception_rgb.as_ref());
             let active_prior_idxs = active_prior_ref.map(|pp| {
                 (
                     push_opt_input(&mut d_inputs, Some(&pp.f3)).expect("f3"),
@@ -385,6 +399,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 emit_no_prior_obs,
                 crate::model::fused_omni_ops_enabled(),
                 det.strides.len() == 4,
+                rgb_idx.is_some(),
             ]);
             let detect_key: DetectPlanKey = [
                 detect_flags,
@@ -411,7 +426,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         ins[0].clone()
                     };
                     let prev_ctx = ins[1];
-                    let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_latent)?;
+                    let perception = rgb_idx.map_or(&frame_latent, |i| ins[i]);
+                    let (neck_raw, scene_vec) = encode_neck_and_scene(omni, perception)?;
                     let prior_fp = active_prior_idxs.map(|(i3, i4, i5)| FuturePyramid {
                         f3: ins[i3].clone(),
                         f4: ins[i4].clone(),
@@ -477,7 +493,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let d_mask = resolve_slot_mask(
                 recorded_det_mask.get(),
                 &mut self.detect_slot_masks,
-                detect_key,
+                detect_flags,
                 "TemporalDetectEngine::detect",
             )?;
             let mut d_iter = d_outs.into_iter();
@@ -495,8 +511,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     grounding: take_slot(d_mask, SLOT_DET_PRIOR_GROUNDING, &mut d_iter),
                 });
             let telemetry_t = take_slot(d_mask, SLOT_DET_TELEMETRY, &mut d_iter);
-            let next_live_memory = computed_live_mem
-                .or_else(|| if has_memory { self.pending_null_memory.clone() } else { None });
+            // Replacing a cleared prior uses zero noise. A passive frame must still commit the
+            // cached null-action memory from the original (possibly stochastic) prediction.
+            let next_live_memory = if !has_prev_action && has_memory && has_pending_null_mem {
+                self.pending_null_memory.clone()
+            } else {
+                computed_live_mem
+            };
 
             // Stage 3: Optional speculative next-frame dynamics + anticipated DetectHead in
             // `self.dynamics_plans`.
@@ -630,7 +651,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let a_mask = resolve_slot_mask(
                     recorded_ant_mask.get(),
                     &mut self.anticipate_slot_masks,
-                    ant_key,
+                    ant_flags,
                     "TemporalDetectEngine::anticipate",
                 )?;
                 let mut a_iter = a_outs.into_iter();
@@ -726,7 +747,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         "TemporalDetectEngine: packed reward/done expected 3 values, got {}",
                         v.len()
                     );
-                    (Some(symexp_f32(v[0])), Some(done_prob_from_logits(v[1], v[2])?))
+                    (
+                        Some(decode_symlog_reward(v[0], "TemporalDetectEngine", 0)?),
+                        Some(done_prob_from_logits(v[1], v[2])?),
+                    )
                 }
                 None => (None, None),
             };
