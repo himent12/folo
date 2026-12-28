@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar, Dict, Iterator, Optional, Tuple, Type, TypeVar, Union, overload
 
 _T = TypeVar("_T")
@@ -16,26 +16,17 @@ def _str_tuple(val: Any) -> Tuple[str, ...]:
     return tuple(str(x) for x in (val or ()))
 
 
-_FIELD_CONVS: Dict[str, Tuple[Callable[[Any], Any], Any]] = {
-    "str": (str, ""), "int": (int, 0), "float": (float, 0.0), "bool": (bool, False), "Tuple[str, ...]": (_str_tuple, ()),
-}
-
-
-def _from_fields(
-    cls: Type[_T], data: Dict[str, Any], *,
-    defaults: Optional[Dict[str, Any]] = None,
-    convs: Optional[Dict[str, Callable[[Any], Any]]] = None,
-    required: Tuple[str, ...] = (), **extra: Any,
+def _from_spec(
+    cls: Type[_T],
+    data: Dict[str, Any],
+    spec: Dict[str, Tuple[Optional[Callable[[Any], Any]], Any]],
+    **extra: Any,
 ) -> _T:
-    kw: Dict[str, Any] = dict(extra)
-    defs, ov = defaults or {}, convs or {}
-    for f in fields(cls):
-        if f.name in kw:
-            continue
-        conv, default = _FIELD_CONVS.get(f.type, (None, None))
-        conv = ov.get(f.name, conv)
-        raw = data[f.name] if f.name in required else data.get(f.name, defs.get(f.name, default))
-        kw[f.name] = conv(raw) if conv is not None else raw
+    kw: Dict[str, Any] = {}
+    for key, (conv, default) in spec.items():
+        raw = data[key] if default is ... else data.get(key, default)
+        kw[key] = conv(raw) if conv is not None else raw
+    kw.update(extra)
     return cls(**kw)
 
 
@@ -124,7 +115,7 @@ class Timing:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> Timing:
-        return _from_fields(cls, data)
+        return cls(*(float(data.get(k, 0.0)) for k in ("preprocess_ms", "inference_ms", "postprocess_ms", "total_ms")))
 
 
 @dataclass(frozen=True)
@@ -153,7 +144,14 @@ class EffectiveInference:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> EffectiveInference:
-        return _from_fields(cls, data, defaults={"task": "predict"}, convs={"nms_sigma": _opt_float})
+        return _from_spec(cls, data, {
+            "preset": (None, None), "task": (str, "predict"), "checkpoint_profile": (str, ""),
+            "imgsz": (int, 0), "rect": (bool, False), "conf": (float, 0.0), "iou": (float, 0.0),
+            "max_det": (int, 0), "multi_label": (bool, False), "head": (str, ""), "fusion": (str, ""),
+            "fusion_iou": (float, 0.0), "score": (str, ""), "nms_kind": (str, ""),
+            "nms_sigma": (_opt_float, None), "iou_alpha": (float, 0.0), "refine_edges": (bool, False),
+            "overrides": (_str_tuple, ()), "notes": (_str_tuple, ()),
+        })
 
 
 @dataclass(frozen=True)
@@ -202,7 +200,12 @@ class DeviceInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DeviceInfo:
-        return _from_fields(cls, data, required=("id", "kind", "name", "backend"))
+        return _from_spec(cls, data, {
+            "id": (str, ...), "kind": (str, ...), "name": (str, ...), "backend": (str, ...),
+            "ordinal": (None, None), "device_type": (None, None), "memory_bytes": (None, None),
+            "shader_f16": (bool, False), "tensor_cores": (bool, False),
+            "int8_kernel": (None, None), "int8_fast": (None, None),
+        })
 
 
 @dataclass(frozen=True)
@@ -251,7 +254,15 @@ class DetectorInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> DetectorInfo:
-        return _from_fields(cls, data, defaults={"in_channels": 3}, raw_json=data)
+        return _from_spec(cls, data, {
+            "arch": (str, ""), "family": (str, ""), "scale": (str, ""), "task": (str, ""),
+            "device": (str, ""), "adapter": (None, None), "precision": (str, ""),
+            "precision_fallback": (None, None), "tensor_cores": (bool, False),
+            "tensor_cores_status": (None, None), "imgsz": (int, 0), "model_imgsz": (int, 0),
+            "in_channels": (int, 3), "num_classes": (int, 0), "classes": (_str_tuple, ()),
+            "head_mode": (str, ""), "has_o2o": (bool, False), "has_iou_head": (bool, False),
+            "coco_fit": (bool, False), "checkpoint_profile": (str, ""), "is_int8": (bool, False),
+        }, raw_json=data)
 
 
 @dataclass(frozen=True)
@@ -278,7 +289,15 @@ class PresetProfileEntry:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> PresetProfileEntry:
-        return _from_fields(cls, data, effective=EffectiveInference.from_dict(data.get("effective") or {}))
+        floats = (
+            "median_ms", "p90_ms", "p95_ms", "min_ms", "max_ms",
+            "preprocess_ms", "inference_ms", "postprocess_ms", "mean_detections",
+        )
+        return _from_spec(
+            cls, data,
+            {"preset": (str, ""), **{k: (float, 0.0) for k in floats}, "meets_budget": (None, None)},
+            effective=EffectiveInference.from_dict(data.get("effective") or {}),
+        )
 
 
 @dataclass(frozen=True)
@@ -310,11 +329,13 @@ class ProfileReport:
         probe = data.get("probe_size") or {}
         presets = tuple(PresetProfileEntry.from_dict(p) for p in data.get("presets", ()))
         cp = str(data.get("checkpoint_profile") or (presets[0].effective.checkpoint_profile if presets else ""))
-        return _from_fields(
-            cls, data, defaults={"task": "predict"}, checkpoint_profile=cp,
-            probe_width=int(probe.get("width", 0)), probe_height=int(probe.get("height", 0)),
-            presets=presets, raw_json=data,
-        )
+        return _from_spec(cls, data, {
+            "arch": (str, ""), "model_id": (None, None), "device": (str, ""), "precision": (str, ""),
+            "task": (str, "predict"), "probe_source": (str, ""), "warmup": (int, 0), "repeats": (int, 0),
+            "recommended": (str, ""), "selected": (str, ""), "overridden": (bool, False),
+            "meets_budget": (None, None), "budget_ms": (None, None), "reason": (str, ""),
+        }, checkpoint_profile=cp, probe_width=int(probe.get("width", 0)),
+           probe_height=int(probe.get("height", 0)), presets=presets, raw_json=data)
 
 
 @dataclass(frozen=True)
@@ -337,4 +358,8 @@ class ExportResult:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
-        return _from_fields(cls, data, raw_json=data)
+        return _from_spec(cls, data, {
+            "path": (str, ""), "bytes": (int, 0), "format": (str, ""), "dtype": (str, ""),
+            "fused": (bool, False), "source": (str, ""), "arch": (str, ""), "classes": (_str_tuple, ()),
+            "coco_fit": (bool, False), "seconds": (float, 0.0), "opset": (None, None), "imgsz": (None, None),
+        }, raw_json=data)

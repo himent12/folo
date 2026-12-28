@@ -155,7 +155,7 @@ def load_predictions(
                     for b in obj.get("boxes", []):
                         cls_id = int(b["class"])
                         if "name" in b: seen_classes[cls_id] = str(b["name"])
-                        boxes.append({"class": cls_id, **{k: float(b[k]) for k in ("x1", "y1", "x2", "y2", "score")}})
+                        boxes.append({"class": cls_id, "x1": float(b["x1"]), "y1": float(b["y1"]), "x2": float(b["x2"]), "y2": float(b["y2"]), "score": float(b["score"])})
                     _register(file_str, file_path, _stem_int(file_path.name), w, h, boxes)
         else:
             saw_coco_file = True
@@ -181,16 +181,20 @@ def filter_boxes(
     boxes: list[dict[str, Any]], width: int, height: int, min_conf: float, per_class_conf: dict[int, float],
     class_topk: int | None, max_det_per_image: int | None, min_box_px: float,
 ) -> list[dict[str, Any]]:
-    if width <= 0 or height <= 0: raise ValueError(f"Image dimensions must be positive, got {width}x{height}")
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Image dimensions must be positive, got {width}x{height}")
     by_class: dict[int, list[dict[str, Any]]] = defaultdict(list)
     fw, fh = float(width), float(height)
     for b in boxes:
-        cls_id, score, rx1, ry1, rx2, ry2 = int(b["class"]), *(float(b[k]) for k in ("score", "x1", "y1", "x2", "y2"))
+        cls_id, score = int(b["class"]), float(b["score"])
+        rx1, ry1, rx2, ry2 = float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"])
         if not all(math.isfinite(v) for v in (score, rx1, ry1, rx2, ry2)) or not (0.0 <= score <= 1.0) or score < per_class_conf.get(cls_id, min_conf):
             continue
         x1, y1, x2, y2 = max(0.0, min(fw, rx1)), max(0.0, min(fh, ry1)), max(0.0, min(fw, rx2)), max(0.0, min(fh, ry2))
-        if (x2 - x1) < min_box_px or (y2 - y1) < min_box_px or x2 <= x1 or y2 <= y1: continue
+        if (x2 - x1) < min_box_px or (y2 - y1) < min_box_px or x2 <= x1 or y2 <= y1:
+            continue
         by_class[cls_id].append({"class": cls_id, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "score": score})
+
     kept = [b for c in sorted(by_class) for b in sorted(by_class[c], key=lambda item: item["score"], reverse=True)[:class_topk]]
     kept.sort(key=lambda item: (-item["score"], item["class"]))
     return kept[:max_det_per_image]
