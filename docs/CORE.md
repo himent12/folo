@@ -137,9 +137,14 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   partial sums. This runs on AVX2 with FMA under `no_grad` at batch one for square 8×8
   and 16×16 grids, stride and dilation one, padding one, one group, 128–384 input channels
   and 128–192 output channels. Winograd and the AVX-512 pair kernel retain their usual paths.
+  Recording is also off during a checkpoint's first forward and during backward. The
+  stride-one input gradient can use these panels for its flipped convolution when the
+  swapped channel counts qualify. The gradient formula and accumulation order stay the same.
   `cargo bench -p folo-core --bench conv_infer -- flow` compares output bits and alternates
   timings against the original shifted rows. It weights each layer median by its call count
-  in one full Nano velocity evaluation.
+  in one full Nano velocity evaluation. The benchmark skips the comparison when compact
+  panels are unavailable. On AVX-512 hosts with AVX2 and FMA, set `FOLO_GEMM_NO_AVX512=1`
+  to exercise this path.
 - Pointwise convs pack B as a plain copy.
 - Depthwise convs have a direct kernel (`cpu/conv/depthwise/`; at stride 1, the AVX2/FMA path pads the plane once,
   accumulates every output vector's taps in registers, and fuses bias / SiLU in registers — applying other activations

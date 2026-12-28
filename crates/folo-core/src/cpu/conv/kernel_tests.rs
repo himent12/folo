@@ -415,6 +415,34 @@ fn narrow_direct_panels_match_shifted_rows() {
 }
 
 #[test]
+fn narrow_input_gradient_preserves_row_boundaries_and_nonfinite_values() {
+    // Autograd runs backward under no_grad. Its flipped stride-one convolution
+    // uses the same direct panels, with the channel counts swapped and no bias.
+    for side in [8, 16] {
+        let g = geom(1, 131, [side; 2], 129, [3; 2], iso(1, 1, 1, 1));
+        let wt = hash_data(g.o * g.kdim(), 72);
+        let mut gy = hash_data(g.o * g.ohw(), 73);
+        gy[..2].copy_from_slice(&[-0., 0.]);
+        gy[side - 1] = f32::INFINITY;
+        gy[side] = f32::NEG_INFINITY;
+        *gy.last_mut().unwrap() = f32::NAN;
+        let run = || {
+            let mut gx = vec![f32::NAN; g.c * g.ohw()];
+            conv2d_backward_input(&gy, &wt, &mut gx, &g);
+            gx
+        };
+        let expected = crate::with_grad(run);
+        assert!(expected.iter().any(|x| x.is_finite()));
+        assert!(expected.iter().any(|x| x.is_infinite()));
+        assert!(expected.iter().any(|x| x.is_nan()));
+        for workers in [1, 4] {
+            let got = with_threads(workers, || crate::with_no_grad(run));
+            assert_same_slice(&got, &expected, "narrow input gradient");
+        }
+    }
+}
+
+#[test]
 fn stride_two_panels_match_shifted_rows_across_workers() {
     for (c, w) in [(33, 27), (64, 30)] {
         let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));

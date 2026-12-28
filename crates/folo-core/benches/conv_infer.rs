@@ -223,6 +223,13 @@ fn run() {
 // A full 64×64 Nano velocity evaluation visits four blocks at 8×8 and two at 16×16.
 // Only the first decoder convolution at each level doubles the input channels.
 fn flow() -> folo_core::Result<()> {
+    let avx2 = folo_core::cpu::gemm::uses_avx2();
+    let pairs = folo_core::cpu::gemm::uses_avx512();
+    println!("AVX2/FMA: {avx2}, AVX-512 pairs: {pairs}");
+    if !avx2 || pairs {
+        println!("Compact panels unavailable. Skipping the comparison.");
+        return Ok(());
+    }
     let mut rng = Rng::seed(2316);
     let p = Conv2dParams { stride: [1; 2], padding: [1; 2], dilation: [1; 2], groups: 1 };
     let mut totals = [0.; 2];
