@@ -129,6 +129,17 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   channels, 144 or more output sites and a tile covering at least 30 output channels. Shorter
   tiles keep reading through pointers. Both paths zero-pad the final partial panel, use the
   same K blocks and apply the bias and activation once.
+- The 64×64 World and Omni Nano U-Nets use direct 3×3 convolutions on their two smallest grids.
+  With padding one, a shifted input row spans ten floats at 8×8 and eighteen at 16×16.
+  A 16-column GEMM panel can take two spans of eight or one span of sixteen, skipping the
+  two extra columns per row. The kernel writes straight to the output plane. It keeps the
+  zero halo for the edge taps, the original channel and tap order, and the same 256-term
+  partial sums. This runs on AVX2 with FMA under `no_grad` at batch one for square 8×8
+  and 16×16 grids, stride and dilation one, padding one, one group, 128–384 input channels
+  and 128–192 output channels. Winograd and the AVX-512 pair kernel retain their usual paths.
+  `cargo bench -p folo-core --bench conv_infer -- flow` compares output bits and alternates
+  timings against the original shifted rows. It weights each layer median by its call count
+  in one full Nano velocity evaluation.
 - Pointwise convs pack B as a plain copy.
 - Depthwise convs have a direct kernel (`cpu/conv/depthwise/`; at stride 1, the AVX2/FMA path pads the plane once,
   accumulates every output vector's taps in registers, and fuses bias / SiLU in registers — applying other activations

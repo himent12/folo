@@ -378,6 +378,43 @@ fn packed_pointwise_matches_unpacked_across_parts_groups_and_workers() {
 }
 
 #[test]
+fn narrow_direct_panels_match_shifted_rows() {
+    // Both sizes cross KC boundaries. Include a partial six-row strip,
+    // and an expanded decoder input large enough to split K in general GEMM.
+    for (side, c, o, act) in [
+        (8, 192, 187, Some(UnaryOp::Silu)),
+        (8, 384, 192, None),
+        (16, 128, 128, None),
+        (16, 256, 128, Some(UnaryOp::Gelu)),
+    ] {
+        let g = geom(1, c, [side; 2], o, [3; 2], iso(1, 1, 1, 1));
+        let ((x, wt), bias) = (case_data(6, &g), hash_data(o, 7));
+        let run = || {
+            let mut out = vec![f32::NAN; o * g.ohw()];
+            conv2d_forward(&x, &wt, &mut out, &g, false, epi(Some(&bias), act));
+            assert!(out.iter().all(|v| v.is_finite()));
+            out
+        };
+        let reference = crate::with_grad(|| {
+            assert!(!g.pack_shifted_panels());
+            run()
+        });
+        for threads in [1, 4] {
+            let got = with_threads(threads, || {
+                let _guard = crate::no_grad();
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    g.pack_shifted_panels(),
+                    crate::cpu::has_avx2_fma() && !crate::cpu::gemm::uses_avx512()
+                );
+                run()
+            });
+            assert_bits_eq(&got, &reference, &format!("side={side} c={c} threads={threads}"));
+        }
+    }
+}
+
+#[test]
 fn stride_two_panels_match_shifted_rows_across_workers() {
     for (c, w) in [(33, 27), (64, 30)] {
         let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));

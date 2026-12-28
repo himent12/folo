@@ -96,19 +96,26 @@ impl ConvGeom {
         self.p.groups == self.c && self.p.groups > 1
     }
 
-    /// Stride two spreads adjacent taps across four phase planes. Gather a small panel once
-    /// instead of chasing those pointers again for every six output channels.
+    /// Gather stride-two phase planes or compact the narrow direct convolutions in flow blocks.
     fn pack_shifted_panels(&self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            self.p.stride == [2, 2]
-                && self.p.padding == [1, 1]
+            self.p.padding == [1, 1]
                 && self.p.dilation == [1, 1]
                 && self.p.groups == 1
                 && (self.kh, self.kw) == (3, 3)
-                && self.c >= 32
-                && self.o >= 64
-                && self.ohw() >= 144
+                && match self.p.stride {
+                    [2, 2] => self.c >= 32 && self.o >= 64 && self.ohw() >= 144,
+                    [1, 1] => {
+                        self.n == 1
+                            && matches!(self.w, 8 | 16)
+                            && self.h == self.w
+                            && (128..=384).contains(&self.c)
+                            && (128..=192).contains(&self.o)
+                            && !super::gemm::uses_avx512()
+                    }
+                    _ => false,
+                }
                 && super::has_avx2_fma()
                 && !crate::is_grad_enabled()
         }
@@ -318,7 +325,7 @@ pub(crate) fn conv2d_forward_parts_with_packed(
             let planes = &planes[grp * cg..(grp + 1) * cg];
             let rows = epi.map(|e| e.rows_from(grp * og));
             if !accumulate && !g.is_pointwise() {
-                let sr = ShiftedRows::new(planes, g, threads > 1);
+                let sr = ShiftedRows::build(planes, g, threads > 1, pack && g.p.stride == [1, 1]);
                 let b = RowPtrs { rows: &sr.rows, n: sr.n, pack };
                 gemm_rows(og, kdim, &a, &b, c, sr.map, threads, rows);
                 super::recycle(sr.buf);
