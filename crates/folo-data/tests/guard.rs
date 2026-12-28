@@ -1,5 +1,5 @@
 //! The process-wide read guard (`folo_data::guard`). A separate test binary, because a guard stays installed for the
-//! whole process: here it refuses any path with a `forbidden` component and any `classes.txt`.
+//! whole process: here it refuses any path with a `forbidden` component and any `classes.txt` or `denied.png`.
 
 mod common;
 
@@ -11,7 +11,7 @@ use std::path::Path;
 fn refused_reads_are_reported_and_not_descended() {
     assert!(folo_data::guard::install(|p: &Path| {
         !p.components().any(|c| c.as_os_str() == "forbidden")
-            && p.file_name().is_none_or(|n| n != "classes.txt")
+            && p.file_name().is_none_or(|n| n != "classes.txt" && n != "denied.png")
     }));
     assert!(folo_data::guard::installed());
     let root = TempDir::new("guard-walk");
@@ -89,4 +89,38 @@ fn refused_reads_are_reported_and_not_descended() {
     let out = TempDir::new("guard-voc-out");
     let err = folo_data::convert::convert(&forbidden_ds, out.path(), Format::Yolo).unwrap_err();
     assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+
+    check_denied_world_frame();
+}
+
+fn check_denied_world_frame() {
+    use common::world::{train_splits, write_discrete_world_manifest};
+    use folo_data::world::{FrameCodec, WorldCheckKind, WorldStorage, check_world, open_world};
+
+    let root = TempDir::new("guard-world");
+    write_discrete_world_manifest(
+        root.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [16, 16],
+        &["noop"],
+        false,
+        train_splits(&["episode"]),
+    );
+    let denied = root.join("episode/frames/denied.png");
+    write_png(&root.join("episode/frames/a.png"), 16, 16, [1, 2, 3]);
+    write_png(&denied, 16, 16, [4, 5, 6]);
+    let steps = root.join("episode/steps.jsonl");
+    write(&steps, "");
+    let err = open_world(root.path()).err().unwrap();
+    assert!(err.to_string().contains("expected 1 transitions for 2 frames"), "{err}");
+
+    write(&steps, r#"{"action":0}"#);
+    let err = open_world(root.path()).err().unwrap();
+    assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+    let report = check_world(root.path(), &Default::default()).unwrap();
+    assert_eq!((report.frames_checked, report.error_count()), (2, 1));
+    let issue = &report.issues[0];
+    assert_eq!((issue.kind, &issue.file), (WorldCheckKind::CorruptFrame, &denied));
+    assert!(issue.message.contains(folo_data::guard::DENIED), "{issue:?}");
 }

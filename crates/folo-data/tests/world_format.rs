@@ -1,7 +1,7 @@
 mod common;
 
 use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_fep_ep, write_loose_ep};
-use common::{fep_header, unpack_tar, world_manifest};
+use common::{fep_header, try_symlink_file, unpack_tar, world_manifest, write, write_png};
 use folo_data::world::{
     DoneFlag, EpisodeWrite, FepShard, FepWriter, FrameCodec, WORLD_MANIFEST_FILE, WorldCheckKind,
     WorldCheckOptions, WorldDataset, WorldSplits, WorldStorage, check_world, encode_frame, open_world,
@@ -130,6 +130,85 @@ fn loose_frames_layout_pack_to_fep_and_tar_stream() {
     let after_tar = open_world(unpacked.path()).unwrap();
     assert_eq!(after_tar.split_sizes(), [2, 1, 0]);
     assert_eq!(after_tar.val.get_frame(0, 2).unwrap().data, reopened.val.get_frame(0, 2).unwrap().data);
+}
+
+#[test]
+fn loose_frame_scan_preserves_order_and_counts_only_episode_files() {
+    let root = TestDir::new("world-frame-scan");
+    let split = root.join("episodes/train");
+    write_discrete_world_manifest(
+        root.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [16, 16],
+        &["noop", "move"],
+        false,
+        train_splits(&["episodes/train"]),
+    );
+    write(&split.join("notes.txt"), "not an episode");
+    for (name, action) in [("b", 1), ("a", 0)] {
+        let ep = split.join(name);
+        let frames = ep.join("frames");
+        write_png(&frames.join("2.png"), 16, 16, [2, 0, 0]);
+        write_png(&frames.join("10.PNG"), 16, 16, [10, 0, 0]);
+        write(&frames.join("0.png.txt"), "not an image");
+        write(&frames.join("1.jpg/nested.png"), "not a frame");
+        write(&ep.join("steps.jsonl"), format!("{{\"action\":{action}}}\n"));
+    }
+    write(&split.join("a/meta.json"), "{}");
+    let expected = [
+        "a/steps.jsonl",
+        "a/meta.json",
+        "a/frames/10.PNG",
+        "a/frames/2.png",
+        "b/steps.jsonl",
+        "b/frames/10.PNG",
+        "b/frames/2.png",
+    ]
+    .map(|name| split.join(name));
+    let ds = open_world(root.path()).unwrap();
+    assert_eq!(ds.split_sizes(), [2, 0, 0]);
+    assert!(ds.loose_episode_files().eq(expected.iter().map(|p| p.as_path())));
+    let bytes: u64 = expected.iter().map(|p| p.metadata().unwrap().len()).sum();
+    assert_eq!(ds.train.storage_bytes(), bytes);
+    let report = check_world(root.path(), &WorldCheckOptions::default()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    assert_eq!((report.episodes_checked, report.frames_checked, report.transitions_checked), (2, 4, 2));
+}
+
+#[test]
+fn loose_frame_links_use_target_sizes_and_ignore_dangling_links() {
+    let root = TestDir::new("world-frame-links");
+    let ep = root.join("episode");
+    let frames = ep.join("frames");
+    write_png(&ep.join("target.png"), 16, 16, [1, 2, 3]);
+    if !try_symlink_file("../target.png", &frames.join("2.png")) {
+        assert!(cfg!(windows), "failed to create a symlink");
+        return;
+    }
+    assert!(try_symlink_file("missing.png", &frames.join("0.png")));
+    write_png(&frames.join("1.png"), 16, 16, [4, 5, 6]);
+    write(&ep.join("steps.jsonl"), r#"{"action":0}"#);
+    write_discrete_world_manifest(
+        root.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [16, 16],
+        &["noop"],
+        false,
+        train_splits(&["episode"]),
+    );
+    let ds = open_world(root.path()).unwrap();
+    assert_eq!(ds.train.episode_len(0), 2);
+    assert_eq!(ds.loose_episode_files().last().unwrap(), frames.join("2.png"));
+    let bytes: u64 = ["steps.jsonl", "frames/1.png", "target.png"]
+        .map(|name| ep.join(name).metadata().unwrap().len())
+        .iter()
+        .sum();
+    assert_eq!(ds.train.storage_bytes(), bytes);
+    let report = check_world(root.path(), &WorldCheckOptions::default()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    assert_eq!(report.frames_checked, 2);
 }
 
 #[test]

@@ -473,14 +473,33 @@ fn load_packed_split(
     ))
 }
 
-pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(frames_dir)
-        .map_err(|e| DataError::io(frames_dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && is_image_path(p))
-        .collect();
+/// Sorted frame paths and their combined size. Directory entries already carry the
+/// size on Windows. Elsewhere one metadata lookup covers both type and length.
+pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<(Vec<PathBuf>, u64)> {
+    let entries = std::fs::read_dir(frames_dir).map_err(|e| DataError::io(frames_dir, e))?;
+    let mut paths = Vec::new();
+    let mut bytes = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_image_path(&path) {
+            continue;
+        }
+        // DirEntry metadata doesn't follow links. Fall back to the path for those
+        // and for failed lookups, skipping unreadable targets as Path::is_file does.
+        let metadata = match entry.metadata() {
+            Ok(m) if !m.is_symlink() => m,
+            _ => match path.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
+        };
+        if metadata.is_file() {
+            bytes += metadata.len();
+            paths.push(path);
+        }
+    }
     paths.sort();
-    Ok(paths)
+    Ok((paths, bytes))
 }
 
 fn discover_episode_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -540,7 +559,7 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
     if !frames_dir.is_dir() {
         bail_fmt!("episode {id} is missing frames/ directory at {}", crate::paths::shown(&frames_dir));
     }
-    let frame_paths = sorted_frame_images(&frames_dir)?;
+    let (frame_paths, frame_bytes) = sorted_frame_images(&frames_dir)?;
     if frame_paths.len() < 2 {
         bail_fmt!("episode {id} has {} frames (need at least 2)", frame_paths.len());
     }
@@ -561,7 +580,7 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
     }
     let (w, h) = probe_size(&frame_paths[0])?;
     let file_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-    let mut total_bytes = file_len(&steps_path) + frame_paths.iter().map(|f| file_len(f)).sum::<u64>();
+    let mut total_bytes = file_len(&steps_path) + frame_bytes;
     let meta_candidate = ep_dir.join("meta.json");
     let meta_path = if meta_candidate.is_file() {
         guard_io(&meta_candidate)?;
