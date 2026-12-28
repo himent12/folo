@@ -531,7 +531,8 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
 fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
     let Some(dev) = gpu() else { return };
     let _guard = gpu_plan_lock();
-    let frames = test_frames(96, 64, 8);
+    let can_decode = folo_gpu::context_for(dev).unwrap().caps().max_storage_buffers >= 5;
+    let frames = test_frames(96, 64, 11);
     let nms = nms_conf_iou(0.25, 0.45);
     for context_len in [3, 1] {
         let cfg = tiny_disc_cfg([96, 64], 3, context_len, 4)
@@ -539,7 +540,7 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
             .with_pixel_perception(true)
             .with_spd_stem(true)
             .with_memory_channels(8);
-        let base = new_model(cfg, 983);
+        let base = new_perturbed_model(cfg, 983);
         boost_cls_bias(&base, 1.2);
         let make = || {
             let vae = WorldVae::new(
@@ -553,24 +554,46 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
         };
         let (mut planned, mut eager) = (make(), make());
         eager.set_plans_enabled(false);
+        let sample = sample_euler(1, context_len == 1);
         for eng in [&mut planned, &mut eager] {
-            eng.set_sample_config(sample_euler(1, context_len == 1)).unwrap();
+            eng.set_sample_config(sample).unwrap();
             eng.reset(&frames[0], 19).unwrap();
         }
-        for (i, frame) in frames.iter().enumerate().skip(1) {
+        let steps = if context_len == 1 { 3 } else { 10 };
+        for (i, frame) in frames.iter().enumerate().skip(1).take(steps) {
             let action = (i % 2 == 1).then_some(Action::Discrete((i % 4) as u32));
-            // Rebuild only the missing prior. The sampled null-action memory is still valid.
-            if i == 4 {
-                planned.set_pending_prior(None);
-                eager.set_pending_prior(None);
+            // Warm two plans with the same output layout but different captured constants,
+            // then return to the first. Only the cleared prior needs a new null transition.
+            let high_cutoff = (4..=6).contains(&i);
+            for eng in [&mut planned, &mut eager] {
+                if i == 4 {
+                    eng.set_pending_prior(None);
+                    eng.set_nms_config(nms_conf_iou(0.99999, 0.45));
+                    eng.set_sample_config(sample.with_context_noise_level(0.1)).unwrap();
+                } else if i == 7 {
+                    eng.set_nms_config(nms.clone());
+                    eng.set_sample_config(sample).unwrap();
+                }
+                eng.set_emit_reward_done(i != 8);
+                // Skip one speculation to force a full null transition on frame 10.
+                eng.set_emit_anticipated(i != 9);
             }
-            // Skip one speculative pass, forcing a null transition on the next observation.
-            planned.set_emit_anticipated(i != 5);
-            eager.set_emit_anticipated(i != 5);
+            let before = (planned.plan_replays(), planned.dynamics_plan_replays());
             let a = planned.detect_next(frame, action.as_ref()).unwrap();
             let b = eager.detect_next(frame, action.as_ref()).unwrap();
-            assert!(!a.detections.is_empty() && a.used_prior);
-            assert_eq!(a.anticipated_detections.is_empty(), i == 5);
+            if !can_decode {
+                assert_eq!((planned.plan_replays(), planned.dynamics_plan_replays()), (0, 0));
+            } else if matches!(i, 3 | 6 | 7) {
+                assert!(
+                    planned.plan_replays() > before.0 && planned.dynamics_plan_replays() > before.1,
+                    "frame {i} expected split replays, refusal={:?}",
+                    planned.plan_refusal()
+                );
+            }
+            assert!(a.used_prior);
+            assert_eq!(a.detections.is_empty(), high_cutoff);
+            assert_eq!(a.anticipated_detections.is_empty(), high_cutoff || i == 9);
+            assert_eq!(a.reward.is_some(), i != 8 && i != 9);
             assert_temporal_dets(&a, &b, 1e-4, 1e-3, "pixel perception");
             assert_eq!((a.frame_index, a.used_prior), (b.frame_index, b.used_prior));
             assert_eq!((a.reward, a.done_prob), (b.reward, b.done_prob));
@@ -587,11 +610,6 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
                 assert_bits_eq(planned.latest_prev_n3().unwrap(), eager.latest_prev_n3().unwrap(), "RGB n3");
             }
         }
-        assert!(
-            planned.plan_replays() > 0 && planned.dynamics_plan_replays() > 0,
-            "expected split replays, refusal={:?}",
-            planned.plan_refusal()
-        );
 
         // A bad scoring configuration must still go through head validation and leave state intact.
         let step = planned.rollout_state().step;

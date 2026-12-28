@@ -131,6 +131,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         let Some(gpu_ctx) = folo_gpu::context_for(device) else {
             return Ok(None);
         };
+        // Sparse candidate decoding requires five storage buffers. Bail out before running
+        // the codec and detector on adapters that would need to repeat both in eager mode.
+        if gpu_ctx.caps().max_storage_buffers < 5 {
+            return Ok(None);
+        }
 
         let model = self.rollout.model();
         let is_pixel_identity = model.codec().is_pixel_identity();
