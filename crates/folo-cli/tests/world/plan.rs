@@ -1,9 +1,7 @@
 //! End-to-end integration tests for `folo world plan` (discrete, continuous, latent VAE, `--env`,
 //! `--frames`, synthetic initial state, `--compare-random`, `--json` schema, `describe`, and error codes).
 
-mod common;
-
-use common::{
+use crate::common::{
     Cli, assert_contains_all, assert_describe_words, assert_match, events_of, folo_cmd, run_cmd,
     save_tiny_vae, save_tiny_world, varr, vf, write_frames,
 };

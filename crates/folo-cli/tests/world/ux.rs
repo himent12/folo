@@ -2,9 +2,7 @@
 //! `vae` (`train`/`inspect`/`export`), latent+memory+BPTT pipeline, `--cache ram`, `--flip-augment`,
 //! `pack`/`split`/`import`, and SOTA ODE/self-forcing/shortcut/context-noise flags.
 
-mod common;
-
-use common::{
+use crate::common::{
     Cli, assert_contains_all, assert_describe_has, assert_match, assert_near, events_of, folo_cmd, run_cmd,
     run_cmd_json, s, save_tiny_model, varr, vf, vs, vu, write_frames,
 };

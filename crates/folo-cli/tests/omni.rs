@@ -8,6 +8,12 @@ mod common;
 mod diagnose;
 #[path = "omni/latent.rs"]
 mod latent;
+#[path = "omni/rl_sota.rs"]
+mod omni_rl_sota;
+#[path = "omni/track.rs"]
+mod omni_track;
+#[path = "omni/wave2.rs"]
+mod omni_wave2;
 #[path = "omni/p2_head.rs"]
 mod p2_head;
 #[path = "omni/stream.rs"]

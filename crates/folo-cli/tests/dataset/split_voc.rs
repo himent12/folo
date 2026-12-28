@@ -1,9 +1,7 @@
 //! Integration tests for `folo dataset split`, Pascal VOC support across dataset commands,
 //! and duplicate / train-val split-leakage reporting in `folo dataset check`.
 
-mod common;
-
-use common::{Cli, assert_match, folo, s, try_file_symlink, varr, vu};
+use crate::common::{Cli, assert_match, folo, s, try_file_symlink, varr, vu};
 use serde_json::json;
 
 #[test]

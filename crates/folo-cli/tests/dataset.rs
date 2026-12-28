@@ -1,6 +1,10 @@
 //! `folo dataset synth | stats | check | convert` end to end, on small synthetic datasets in temp folders.
 
 mod common;
+#[path = "dataset/curate.rs"]
+mod dataset_curate;
+#[path = "dataset/split_voc.rs"]
+mod dataset_split_voc;
 
 use std::path::{Path, PathBuf};
 

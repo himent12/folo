@@ -2,6 +2,10 @@
 //! `bench`, `rollout`, `export`, `inspect`) on deterministic CPU fixtures.
 
 mod common;
+#[path = "world/plan.rs"]
+mod world_plan;
+#[path = "world/ux.rs"]
+mod world_ux;
 
 use common::{
     Cli, assert_describe_words, assert_match, events_of, save_tiny_model, varr, vf, vmap_str, vs, vu,

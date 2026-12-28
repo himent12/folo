@@ -1,8 +1,6 @@
 //! Integration tests for `folo omni detect --track` / `--track-buffer`, `folo omni bench --baseline`,
 //! and `folo describe omni` coverage of the new tracking & baseline flags.
 
-mod common;
-
 use crate::common::{
     Cli, assert_describe_has, assert_match, described_arg, events_of, read_json, varr, vf, vmap_str, vu,
     write_rgb,
