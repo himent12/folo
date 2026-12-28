@@ -28,46 +28,30 @@ const BLACKOUT_COLOR: [u8; 3] = [0, 0, 0];
 /// and class labels cannot shortcut cross-occlusion identity re-identification.
 const SPRITE_COLOR: [u8; 3] = [235, 64, 52];
 
-/// Ground-truth target state for one object on one frame of a [`LongMemoryEpisode`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LongMemoryTarget {
-    /// Stable ground-truth object index within the episode (`0..num_objects` for persistent tracked
-    /// targets; `>= num_objects` for newly-appearing post-occlusion distractors).
-    pub object_id: u32,
-    /// Object class index (`0` for all shared-class instances).
-    pub class_id: u32,
-    /// Ground-truth bounding box in pixel coordinates.
-    pub bbox: Xyxy,
-    /// `true` iff this target's bounding box is 100% covered by the static occluder.
-    pub fully_occluded: bool,
-}
-
-/// Rendered frame paired with its ground-truth targets.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LongMemoryFrame {
-    /// Rendered RGB24 frame.
-    pub image: Image,
-    /// Ground-truth target states on this frame.
-    pub targets: Vec<LongMemoryTarget>,
-}
-
-/// Complete deterministic long-horizon occlusion episode for one duration `D`.
-///
-/// All `D` fully-occluded frames share a single pre-rendered [`Self::occluded_frame`] so evaluation
-/// stays fast and memory-light even at `D = 900` frames (30 seconds at 30 FPS) while guaranteeing
-/// zero pixel leakage from hidden target positions.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LongMemoryEpisode {
-    /// Visible warmup frames (`len() == cfg.warmup_frames`).
-    pub warmup: Vec<LongMemoryFrame>,
-    /// Single static, target-independent occluded RGB24 image replayed for all `D` occlusion frames.
-    pub occluded_frame: Image,
-    /// Per-frame ground-truth targets during the `D`-frame occlusion window (`len() == duration_frames`).
-    pub occluded_targets: Vec<Vec<LongMemoryTarget>>,
-    /// Visible post-occlusion reappearance frames (`len() == cfg.reappear_frames`).
-    pub reappear: Vec<LongMemoryFrame>,
-    /// Static target-independent occluder rectangle active during the occlusion window.
-    pub occluder_rect: Xyxy,
+crate::bench_structs! {
+    /// Ground-truth target state for one object on one frame of a [`LongMemoryEpisode`].
+    @plain [Copy] LongMemoryTarget {
+        pub object_id: u32 => "Stable ground-truth object index within the episode (`0..num_objects` for persistent tracked targets; `>= num_objects` for newly-appearing post-occlusion distractors).",
+        pub class_id: u32 => "Object class index (`0` for all shared-class instances).",
+        pub bbox: Xyxy => "Ground-truth bounding box in pixel coordinates.",
+        pub fully_occluded: bool => "`true` iff this target's bounding box is 100% covered by the static occluder.",
+    }
+    /// Rendered frame paired with its ground-truth targets.
+    @plain LongMemoryFrame {
+        pub image: Image => "Rendered RGB24 frame.", pub targets: Vec<LongMemoryTarget> => "Ground-truth target states on this frame.",
+    }
+    /// Complete deterministic long-horizon occlusion episode for one duration `D`.
+    ///
+    /// All `D` fully-occluded frames share a single pre-rendered [`Self::occluded_frame`] so evaluation
+    /// stays fast and memory-light even at `D = 900` frames (30 seconds at 30 FPS) while guaranteeing
+    /// zero pixel leakage from hidden target positions.
+    @plain LongMemoryEpisode {
+        pub warmup: Vec<LongMemoryFrame> => "Visible warmup frames (`len() == cfg.warmup_frames`).",
+        pub occluded_frame: Image => "Single static, target-independent occluded RGB24 image replayed for all `D` occlusion frames.",
+        pub occluded_targets: Vec<Vec<LongMemoryTarget>> => "Per-frame ground-truth targets during the `D`-frame occlusion window (`len() == duration_frames`).",
+        pub reappear: Vec<LongMemoryFrame> => "Visible post-occlusion reappearance frames (`len() == cfg.reappear_frames`).",
+        pub occluder_rect: Xyxy => "Static target-independent occluder rectangle active during the occlusion window.",
+    }
 }
 
 /// Generates one deterministic, anti-shortcut [`LongMemoryEpisode`] for `(duration_frames, episode_idx)`.
@@ -137,24 +121,17 @@ fn pick_reappearance_distractor(
     distractor_object_id: u32,
 ) -> Option<LongMemoryTarget> {
     let sf = s as f32;
-    let max_x = w.saturating_sub(s);
-    let max_y = h.saturating_sub(s);
-    let mut candidates = vec![(0usize, 0usize), (1, 0), (1, 1), (0, max_y), (max_x, 0), (max_x, max_y)];
-    for x in (0..=max_x).step_by(2) {
-        candidates.push((x, 0));
-    }
-    for x in (0..=max_x).step_by(2) {
-        candidates.push((x, max_y));
-    }
-    for (cx, cy) in candidates {
-        if cx > max_x || cy > max_y {
-            continue;
-        }
+    let (max_x, max_y) = (w.saturating_sub(s), h.saturating_sub(s));
+    let candidates = [(0usize, 0usize), (1, 0), (1, 1), (0, max_y), (max_x, 0), (max_x, max_y)]
+        .into_iter()
+        .chain((0..=max_x).step_by(2).map(|x| (x, 0)))
+        .chain((0..=max_x).step_by(2).map(|x| (x, max_y)));
+    for (cx, cy) in candidates.filter(|&(cx, cy)| cx <= max_x && cy <= max_y) {
         let cand = Xyxy::new(cx as f32, cy as f32, cx as f32 + sf, cy as f32 + sf);
-        let clear = reappear_target_sets
+        if reappear_target_sets
             .iter()
-            .all(|frame_ts| frame_ts.iter().all(|t| boxes_disjoint_with_margin(&cand, &t.bbox, 2.0)));
-        if clear {
+            .all(|ts| ts.iter().all(|t| boxes_disjoint_with_margin(&cand, &t.bbox, 2.0)))
+        {
             return Some(LongMemoryTarget {
                 object_id: distractor_object_id,
                 class_id: 0,
@@ -335,9 +312,7 @@ pub(super) fn detect_visible_sprites(frame: &Image) -> Vec<Detection> {
         return Vec::new();
     }
     let pixels = frame.data.as_chunks::<3>().0;
-    let mut visited = vec![false; w * h];
-    let mut stack = Vec::new();
-    let mut dets = Vec::new();
+    let (mut visited, mut stack, mut dets) = (vec![false; w * h], Vec::new(), Vec::new());
 
     for sy in 0..h {
         for sx in 0..w {
@@ -349,17 +324,16 @@ pub(super) fn detect_visible_sprites(frame: &Image) -> Vec<Detection> {
             stack.push((sx, sy));
             let (mut min_x, mut min_y, mut max_x, mut max_y) = (sx, sy, sx, sy);
             while let Some((x, y)) = stack.pop() {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-                let neighbors = [
+                (min_x, min_y, max_x, max_y) = (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y));
+                for (nx, ny) in [
                     (x > 0).then(|| (x - 1, y)),
                     (x + 1 < w).then(|| (x + 1, y)),
                     (y > 0).then(|| (x, y - 1)),
                     (y + 1 < h).then(|| (x, y + 1)),
-                ];
-                for (nx, ny) in neighbors.into_iter().flatten() {
+                ]
+                .into_iter()
+                .flatten()
+                {
                     let ni = ny * w + nx;
                     if !visited[ni] && pixels[ni] == SPRITE_COLOR {
                         visited[ni] = true;

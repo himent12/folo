@@ -2,7 +2,7 @@
 //! (`folo_bench::omni::multimodal`): strict properness proof, thread-count determinism,
 //! scenario invariants, and untouched `OMNI_BENCH_ENGINE_VERSION == 1`.
 
-use super::common::{assert_close_f64, assert_thread_deterministic};
+use super::common::{assert_close_f64, assert_thread_deterministic, det};
 use folo_bench::omni::{
     AmbiguousPrefixContext, AmbiguousScenario, CopyLastMultimodalEntry, ModeAverageBaselineEntry,
     MultimodalFutureBranch, MultimodalOmniEntry, MultimodalPrediction, OMNI_BENCH_ENGINE_VERSION,
@@ -92,6 +92,19 @@ fn strict_properness_oracle_beats_mode_average_collapse_and_copy_last() {
     assert!(oracle.crps_centroid < copy_last.crps_centroid - 0.1);
     assert!(oracle.min_fde_k < copy_last.min_fde_k - 0.1);
     assert!(oracle.oracle_k_map50 > copy_last.oracle_k_map50 + 0.1);
+}
+
+#[test]
+fn copy_last_brier_preserves_fingerprint_bits() {
+    let cfg = OmniMultimodalBenchConfig {
+        scenarios: vec![AmbiguousScenario::OccludedEmergence { p_left: 0.65 }],
+        num_prefixes: 1,
+        num_futures: 1,
+        ..Default::default()
+    };
+    let report = evaluate_omni_multimodal(&cfg, &mut CopyLastMultimodalEntry::new()).unwrap();
+    let expected = 1.0_f64 + 0.65_f64.powi(2) + 0.35_f64.powi(2);
+    assert_eq!(report.mode_prob_brier.to_bits(), expected.to_bits());
 }
 
 #[test]
@@ -187,13 +200,14 @@ impl MultimodalOmniEntry for Regression {
         assert_eq!(num_futures, 2);
         let exact = mode_detections(prefix, 0)?;
         let (first, second, weights) = match *self {
-            Self::NanBranch => {
-                let bad = vec![
-                    Detection { bbox: Xyxy::new(f32::NAN, 10.0, 20.0, 20.0), score: 0.99, class: 0 },
-                    Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: f32::NAN, class: 0 },
-                ];
-                (vec![bad; prefix.horizon], exact, Some(vec![0.5, 0.5]))
-            }
+            Self::NanBranch => (
+                vec![
+                    vec![det(0, 0.99, f32::NAN, 10.0, 20.0, 20.0), det(0, f32::NAN, 10.0, 10.0, 20.0, 20.0)];
+                    prefix.horizon
+                ],
+                exact,
+                Some(vec![0.5, 0.5]),
+            ),
             Self::ZeroWeightMode => (exact, mode_detections(prefix, 1)?, Some(vec![1.0, 0.0])),
             Self::UndersizedTie => {
                 let mut tiny = exact.clone();

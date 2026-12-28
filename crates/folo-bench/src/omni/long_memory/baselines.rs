@@ -43,10 +43,8 @@ impl LongMemoryEntry for StatelessMemoryBaseline {
 
 #[inline]
 fn center_dist2(a: &Xyxy, b: &Xyxy) -> f64 {
-    let (ax, ay) = a.center();
-    let (bx, by) = b.center();
-    let dx = (ax as f64) - (bx as f64);
-    let dy = (ay as f64) - (by as f64);
+    let ((ax, ay), (bx, by)) = (a.center(), b.center());
+    let (dx, dy) = (ax as f64 - bx as f64, ay as f64 - by as f64);
     dx * dx + dy * dy
 }
 
@@ -121,16 +119,12 @@ impl Slots {
                         slot.vx = dx;
                     }
                 }
-                slot.track.bbox = d.bbox;
-                slot.track.score = d.score;
-                slot.track.hits = slot.track.hits.saturating_add(1);
-                slot.missed = 0;
+                (slot.track.bbox, slot.track.score, slot.track.hits, slot.missed) =
+                    (d.bbox, d.score, slot.track.hits.saturating_add(1), 0);
             },
         );
         for (slot, hit) in self.tracks.iter_mut().zip(matched) {
-            if !hit {
-                slot.missed = slot.missed.saturating_add(1);
-            }
+            slot.missed = slot.missed.saturating_add(u32::from(!hit));
         }
         self.tracks.retain(|s| s.missed <= max_age);
         // Retention preserves order and IDs are allocated monotonically.
@@ -286,23 +280,20 @@ impl<E: OmniEntry> OmniEntryLongMemoryAdapter<E> {
     pub fn inner(&self) -> &E {
         &self.entry
     }
-
     /// Mutable reference to the inner [`OmniEntry`].
     pub fn inner_mut(&mut self) -> &mut E {
         &mut self.entry
     }
-
     /// Unwraps and returns the inner [`OmniEntry`].
     pub fn into_inner(self) -> E {
         self.entry
     }
 
-    fn detect_frame(&mut self, frame: &Image) -> Result<Vec<Detection>> {
-        if self.temporal_ctx.is_some() {
+    fn detect_frame(&mut self, frame: &Image, use_temporal: bool) -> Result<Vec<Detection>> {
+        if use_temporal {
             self.entry.step_observe(frame, None)
         } else {
-            let (dets, _ms) = self.entry.detect_static(frame)?;
-            Ok(dets)
+            Ok(self.entry.detect_static(frame)?.0)
         }
     }
 }
@@ -318,33 +309,21 @@ impl<E: OmniEntry> LongMemoryEntry for OmniEntryLongMemoryAdapter<E> {
             let mut ctx = base.clone();
             ctx.context_actions.clear();
             ctx.prefix_actions.clear();
-            if let Some(first) = warmup_frames.first() {
+            ctx.context_frames = warmup_frames.first().map_or_else(Vec::new, |first| {
                 ctx.env_config.resolution = [first.width, first.height];
-                ctx.context_frames = vec![first.clone()];
-            } else {
-                ctx.context_frames.clear();
-            }
+                vec![first.clone()]
+            });
             self.entry.reset(&ctx)?;
-            if let Some(first) = warmup_frames.first() {
-                // Prime tracker on frame 0 without re-feeding frame 0 into temporal state.
-                let (dets, _ms) = self.entry.detect_static(first)?;
-                let _ = self.tracker.update(&dets);
-                for frame in &warmup_frames[1..] {
-                    let dets = self.entry.step_observe(frame, None)?;
-                    let _ = self.tracker.update(&dets);
-                }
-            }
-        } else {
-            for frame in warmup_frames {
-                let (dets, _ms) = self.entry.detect_static(frame)?;
-                let _ = self.tracker.update(&dets);
-            }
+        }
+        for (i, frame) in warmup_frames.iter().enumerate() {
+            let dets = self.detect_frame(frame, i > 0 && self.temporal_ctx.is_some())?;
+            let _ = self.tracker.update(&dets);
         }
         Ok(())
     }
 
     fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        let dets = self.detect_frame(frame)?;
+        let dets = self.detect_frame(frame, self.temporal_ctx.is_some())?;
         Ok(self.tracker.update(&dets))
     }
 }

@@ -22,50 +22,44 @@ crate::bench_structs! {
     /// Configuration for running [`crate::world::evaluate_world_suite`] or [`crate::world::evaluate_world_entry`].
     #[serde(default)]
     WorldBenchConfig {
-        pub envs: Vec<String> => "Environments to evaluate (subset of `[\"arena\", \"breakout\", \"drive\"]`, no duplicates).",
-        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side).",
-        pub context_len: u32 => "Number of ground-truth context frames provided before autoregressive rollout starts (`>= 1`).",
-        pub horizon: u32 => "Autoregressive rollout horizon `H` in steps (`>= 1`).",
-        pub episodes_per_env: u32 => "Number of episodes evaluated per environment (`>= 1`).",
-        pub counterfactual_pairs: u32 => "Number of counterfactual action-sensitivity branch pairs per environment (`0` skips Axis 2).",
+        pub envs: Vec<String> => "Environments to evaluate (subset of `[\"arena\", \"breakout\", \"drive\"]`, no duplicates).", pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side).",
+        pub context_len: u32 => "Number of ground-truth context frames provided before autoregressive rollout starts (`>= 1`).", pub horizon: u32 => "Autoregressive rollout horizon `H` in steps (`>= 1`).",
+        pub episodes_per_env: u32 => "Number of episodes evaluated per environment (`>= 1`).", pub counterfactual_pairs: u32 => "Number of counterfactual action-sensitivity branch pairs per environment (`0` skips Axis 2).",
         pub counterfactual_horizon: u32 => "Rollout length in steps for each counterfactual branch (`>= 1` when `counterfactual_pairs > 0`).",
-        pub seed: u64 => "Deterministic master seed.",
-        pub policy: PolicyKind => "Scripted policy driving ground-truth episodes and rollout actions.",
+        pub seed: u64 => "Deterministic master seed.", pub policy: PolicyKind => "Scripted policy driving ground-truth episodes and rollout actions.",
         pub entity_color_tol: u8 => "Per-channel RGB tolerance used by [`folo_data::world::track_entities_by_color`] (Axis 3).",
         @opt pub continuous: Option<bool> => "Optional action-space override (`Some(true)` continuous, `Some(false)` discrete, `None` env default).",
     }
 }
 
-impl Default for WorldBenchConfig {
-    fn default() -> Self {
-        Self {
-            envs: ENV_NAMES.iter().map(|s| (*s).to_string()).collect(),
-            resolution: [64, 64],
-            context_len: 4,
-            horizon: 16,
-            episodes_per_env: 4,
-            counterfactual_pairs: 4,
-            counterfactual_horizon: 8,
-            seed: 42,
-            policy: PolicyKind::default(),
-            entity_color_tol: DEFAULT_ENTITY_COLOR_TOL,
-            continuous: None,
-        }
-    }
-}
+crate::impl_default!(WorldBenchConfig {
+    envs: ENV_NAMES.iter().map(|s| (*s).to_string()).collect(),
+    resolution: [64, 64],
+    context_len: 4,
+    horizon: 16,
+    episodes_per_env: 4,
+    counterfactual_pairs: 4,
+    counterfactual_horizon: 8,
+    seed: 42,
+    policy: PolicyKind::default(),
+    entity_color_tol: DEFAULT_ENTITY_COLOR_TOL,
+    continuous: None,
+});
 
 impl WorldBenchConfig {
     /// Validates every field of the configuration and returns a descriptive [`WorldBenchError::Config`] on failure.
     pub fn validate(&self) -> Result<()> {
-        if self.envs.is_empty() {
-            return Err(WorldBenchError::Config("envs must contain at least one environment".into()));
-        }
+        crate::ensure!(
+            !self.envs.is_empty(),
+            WorldBenchError::Config("envs must contain at least one environment".into()),
+        );
         let mut seen = HashSet::with_capacity(self.envs.len());
         for name in &self.envs {
             let canonical = Self::validate_env_name(name)?;
-            if !seen.insert(canonical.clone()) {
-                return Err(WorldBenchError::Config(format!("duplicate world environment {canonical:?}")));
-            }
+            crate::ensure!(
+                seen.insert(canonical.clone()),
+                WorldBenchError::Config(format!("duplicate world environment {canonical:?}")),
+            );
         }
         self.validate_common()
     }
@@ -89,16 +83,10 @@ impl WorldBenchConfig {
 
     fn validate_common(&self) -> Result<()> {
         validate_resolution(self.resolution).map_err(WorldBenchError::Config)?;
-        if self.context_len == 0 || self.horizon == 0 || self.episodes_per_env == 0 {
-            return Err(WorldBenchError::Config(
-                "context_len, horizon, and episodes_per_env must each be at least 1".into(),
-            ));
-        }
-        if self.counterfactual_pairs > 0 && self.counterfactual_horizon == 0 {
-            return Err(WorldBenchError::Config(
-                "counterfactual_horizon must be at least 1 when counterfactual_pairs > 0".into(),
-            ));
-        }
+        crate::check_all!(WorldBenchError::Config;
+            self.context_len > 0 && self.horizon > 0 && self.episodes_per_env > 0 => "context_len, horizon, and episodes_per_env must each be at least 1";
+            self.counterfactual_pairs == 0 || self.counterfactual_horizon > 0 => "counterfactual_horizon must be at least 1 when counterfactual_pairs > 0";
+        );
         check_context_horizon_u32(self.context_len as usize, self.horizon as usize, "horizon")
             .map_err(WorldBenchError::Config)?;
         if self.counterfactual_pairs > 0 {
@@ -136,14 +124,10 @@ pub(crate) fn check_frame_buf(frame: &Image) -> std::result::Result<(usize, usiz
         .checked_mul(h)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| format!("frame size {}x{} overflows RGB buffer", frame.width, frame.height))?;
-    if frame.data.len() != expected {
-        return Err(format!(
-            "frame buffer length {} does not match {}x{}x3 ({expected})",
-            frame.data.len(),
-            w,
-            h
-        ));
-    }
+    crate::ensure!(
+        frame.data.len() == expected,
+        format!("frame buffer length {} does not match {w}x{h}x3 ({expected})", frame.data.len()),
+    );
     Ok((w, h, expected))
 }
 
@@ -153,9 +137,10 @@ pub(crate) fn validate_env_in(
     label: &str,
 ) -> std::result::Result<String, String> {
     let canonical = env_name.trim().to_ascii_lowercase();
-    if !allowed.contains(&canonical.as_str()) {
-        return Err(format!("unknown {label} {env_name:?}; available: {}", allowed.join(", ")));
-    }
+    crate::ensure!(
+        allowed.contains(&canonical.as_str()),
+        format!("unknown {label} {env_name:?}; available: {}", allowed.join(", ")),
+    );
     Ok(canonical)
 }
 
@@ -166,9 +151,10 @@ pub(crate) fn check_context_horizon_u32(
 ) -> std::result::Result<(), String> {
     let ctx_u32 = u32::try_from(context_len).map_err(|_| "context_len exceeds u32::MAX".to_string())?;
     let hor_u32 = u32::try_from(horizon).map_err(|_| format!("{horizon_label} exceeds u32::MAX"))?;
-    if ctx_u32.checked_sub(1).and_then(|c| c.checked_add(hor_u32)).and_then(|s| s.checked_add(64)).is_none() {
-        return Err(format!("context_len + {horizon_label} overflows u32"));
-    }
+    crate::ensure!(
+        ctx_u32.checked_sub(1).and_then(|c| c.checked_add(hor_u32)).and_then(|s| s.checked_add(64)).is_some(),
+        format!("context_len + {horizon_label} overflows u32"),
+    );
     Ok(())
 }
 
@@ -180,33 +166,33 @@ pub(crate) fn check_unique<T: Eq + Hash + Debug>(
     let mut seen = HashSet::with_capacity(items.len());
     for item in items {
         validate_item(item)?;
-        if !seen.insert(item) {
-            return Err(format!("duplicate {label} {item:?}"));
-        }
+        crate::ensure!(seen.insert(item), format!("duplicate {label} {item:?}"));
     }
     Ok(())
 }
 
 #[inline]
 pub(crate) fn validate_unit_prob(name: &str, p: f64) -> std::result::Result<(), String> {
-    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-        return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
-    }
+    crate::ensure!(
+        p.is_finite() && (0.0..=1.0).contains(&p),
+        format!("{name} must be finite and in [0.0, 1.0], got {p}")
+    );
     Ok(())
 }
 
 pub(crate) fn validate_resolution(res: [u32; 2]) -> std::result::Result<(), String> {
     let [w, h] = res;
-    if !(MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&w)
-        || !(MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&h)
-    {
-        return Err(format!(
+    crate::ensure!(
+        (MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&w)
+            && (MIN_WORLD_RESOLUTION..=MAX_WORLD_RESOLUTION).contains(&h),
+        format!(
             "resolution must be in {MIN_WORLD_RESOLUTION}..={MAX_WORLD_RESOLUTION} per side, got {res:?}"
-        ));
-    }
-    if (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3)).is_none() {
-        return Err(format!("resolution {res:?} overflows RGB buffer length"));
-    }
+        ),
+    );
+    crate::ensure!(
+        (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3)).is_some(),
+        format!("resolution {res:?} overflows RGB buffer length"),
+    );
     Ok(())
 }
 
@@ -234,10 +220,11 @@ pub(crate) fn validate_frame_budget_counts(
     };
     let peak_bytes =
         ep_frames.zip(cf_frames).map(|(e, c)| e.max(c)).and_then(|frames| frames.checked_mul(frame_bytes));
-    match peak_bytes {
-        Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
-        _ => Err(format!("configured peak frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap")),
-    }
+    crate::ensure!(
+        peak_bytes.is_some_and(|b| b <= MAX_BENCH_FRAME_BYTES),
+        format!("configured peak frame working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"),
+    );
+    Ok(())
 }
 
 /// Returns `true` if every floating-point probability in `policy` is finite.
@@ -252,20 +239,14 @@ pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
 }
 
 pub(crate) fn validate_policy(policy: &PolicyKind) -> std::result::Result<(), String> {
-    let check = |name: &str, p: f32| {
-        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-            Err(format!("policy probability {name} must be finite and in [0.0, 1.0], got {p}"))
-        } else {
-            Ok(())
-        }
-    };
-    match policy {
-        PolicyKind::Random { sticky_prob } => check("sticky_prob", *sticky_prob),
+    let check = |name: &str, p: f32| validate_unit_prob(&format!("policy probability {name}"), p as f64);
+    match *policy {
+        PolicyKind::Random { sticky_prob } => check("sticky_prob", sticky_prob),
         PolicyKind::Expert | PolicyKind::Paired => Ok(()),
         PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-            check("expert_prob", *expert_prob)?;
-            check("sticky_prob", *sticky_prob)?;
-            check("edge_probe_prob", *edge_probe_prob)
+            check("expert_prob", expert_prob)?;
+            check("sticky_prob", sticky_prob)?;
+            check("edge_probe_prob", edge_probe_prob)
         }
     }
 }

@@ -35,36 +35,19 @@ pub enum AmbiguousScenario {
     },
 }
 
-/// Shared observed prefix context emitted by [`AmbiguousScenario::prefix_context`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct AmbiguousPrefixContext {
-    /// Scenario generating this prefix.
-    pub scenario: AmbiguousScenario,
-    /// Frame resolution `[width, height]`.
-    pub resolution: [u32; 2],
-    /// Number of observed prefix frames.
-    pub context_len: usize,
-    /// Number of future steps to forecast.
-    pub horizon: usize,
-    /// Deterministic seed identifying this prefix instance.
-    pub prefix_seed: u64,
-    /// Chronological observed prefix RGB frames (`len == context_len`).
-    pub context_frames: Vec<Image>,
-    /// Exact normalized ground-truth boxes per prefix frame (`len == context_len`).
-    pub context_boxes: Vec<Vec<FrameBox>>,
-    /// Neutral action sequence across the forecast horizon (`len == horizon`).
-    pub actions: Vec<Action>,
-}
-
-/// One stochastic ground-truth future realization sampled after an ambiguous prefix.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GroundTruthFuture {
-    /// Realized mode index in `0..scenario.true_mode_probs().len()`.
-    pub mode_index: usize,
-    /// Future RGB frames for steps `1..=horizon`.
-    pub frames: Vec<Image>,
-    /// Exact normalized ground-truth boxes for steps `1..=horizon`.
-    pub boxes: Vec<Vec<FrameBox>>,
+crate::bench_structs! {
+    /// Shared observed prefix context emitted by [`AmbiguousScenario::prefix_context`].
+    @plain AmbiguousPrefixContext {
+        pub scenario: AmbiguousScenario => "Scenario generating this prefix.", pub resolution: [u32; 2] => "Frame resolution `[width, height]`.",
+        pub context_len: usize => "Number of observed prefix frames.", pub horizon: usize => "Number of future steps to forecast.",
+        pub prefix_seed: u64 => "Deterministic seed identifying this prefix instance.", pub context_frames: Vec<Image> => "Chronological observed prefix RGB frames (`len == context_len`).",
+        pub context_boxes: Vec<Vec<FrameBox>> => "Exact normalized ground-truth boxes per prefix frame (`len == context_len`).", pub actions: Vec<Action> => "Neutral action sequence across the forecast horizon (`len == horizon`).",
+    }
+    /// One stochastic ground-truth future realization sampled after an ambiguous prefix.
+    @plain GroundTruthFuture {
+        pub mode_index: usize => "Realized mode index in `0..scenario.true_mode_probs().len()`.",
+        pub frames: Vec<Image> => "Future RGB frames for steps `1..=horizon`.", pub boxes: Vec<Vec<FrameBox>> => "Exact normalized ground-truth boxes for steps `1..=horizon`.",
+    }
 }
 
 #[inline]
@@ -73,16 +56,24 @@ fn rng_unit_f64(rng: &mut Rng) -> f64 {
 }
 
 impl AmbiguousScenario {
+    fn meta(&self) -> (&'static str, u64, &'static str, f64) {
+        match *self {
+            Self::IntersectionFork { p_left } => {
+                ("intersection_fork", 0xA1B2_0001, "IntersectionFork::p_left", p_left)
+            }
+            Self::OccludedEmergence { p_left } => {
+                ("occluded_emergence", 0xA1B2_0002, "OccludedEmergence::p_left", p_left)
+            }
+            Self::StochasticOpponent { turn_prob } => {
+                ("stochastic_opponent", 0xA1B2_0003, "StochasticOpponent::turn_prob", turn_prob)
+            }
+        }
+    }
     /// Validate scenario probabilities.
     pub fn validate(&self) -> Result<()> {
-        let (name, p) = match *self {
-            Self::IntersectionFork { p_left } => ("IntersectionFork::p_left", p_left),
-            Self::OccludedEmergence { p_left } => ("OccludedEmergence::p_left", p_left),
-            Self::StochasticOpponent { turn_prob } => ("StochasticOpponent::turn_prob", turn_prob),
-        };
-        validate_unit_prob(name, p).map_err(OmniBenchError::Config)
+        let (_, _, field, p) = self.meta();
+        validate_unit_prob(field, p).map_err(OmniBenchError::Config)
     }
-
     /// Canonical snake_case scenario identifier.
     pub const fn name(&self) -> &'static str {
         match self {
@@ -91,14 +82,9 @@ impl AmbiguousScenario {
             Self::StochasticOpponent { .. } => "stochastic_opponent",
         }
     }
-
     /// Stable 64-bit domain tag for deterministic seed mixing.
-    pub(crate) const fn domain_tag(&self) -> u64 {
-        match self {
-            Self::IntersectionFork { .. } => 0xA1B2_0001,
-            Self::OccludedEmergence { .. } => 0xA1B2_0002,
-            Self::StochasticOpponent { .. } => 0xA1B2_0003,
-        }
+    pub(crate) fn domain_tag(&self) -> u64 {
+        self.meta().1
     }
 
     /// Exact ground-truth discrete mode probabilities summing to `1.0`.
@@ -122,9 +108,10 @@ impl AmbiguousScenario {
     fn validate_geometry(&self, resolution: [u32; 2], context_len: usize, horizon: usize) -> Result<()> {
         self.validate()?;
         validate_resolution(resolution).map_err(OmniBenchError::Config)?;
-        if context_len == 0 || horizon == 0 {
-            return Err(OmniBenchError::Config("context_len and horizon must be >= 1".into()));
-        }
+        crate::ensure!(
+            context_len > 0 && horizon > 0,
+            OmniBenchError::Config("context_len and horizon must be >= 1".into())
+        );
         Ok(())
     }
 
@@ -234,23 +221,19 @@ impl AmbiguousScenario {
         horizon: usize,
     ) -> Result<Vec<Vec<FrameBox>>> {
         self.validate()?;
-        if horizon == 0 {
-            return Err(OmniBenchError::Config("horizon must be >= 1".into()));
-        }
+        crate::ensure!(horizon > 0, OmniBenchError::Config("horizon must be >= 1".into()));
         let n_modes = self.true_mode_probs().len();
-        if mode_index >= n_modes {
-            return Err(OmniBenchError::Config(format!(
+        crate::ensure!(
+            mode_index < n_modes,
+            OmniBenchError::Config(format!(
                 "mode_index {mode_index} out of range 0..{n_modes} for {}",
                 self.name()
-            )));
-        }
+            )),
+        );
         let jitter = prefix_jitter(*self, prefix_seed);
-        let mut boxes = Vec::with_capacity(horizon);
-        for h in 1..=horizon {
-            let frac = (h as f64) / (horizon as f64);
-            boxes.push(future_mode_boxes(*self, jitter, mode_index, frac));
-        }
-        Ok(boxes)
+        Ok((1..=horizon)
+            .map(|h| future_mode_boxes(*self, jitter, mode_index, h as f64 / horizon as f64))
+            .collect())
     }
 
     /// Sample a box-only ground-truth realization without allocating RGB frames (used by scoring).
@@ -282,50 +265,36 @@ fn make_box(class_id: u32, cx: f64, cy: f64, w: f64, h: f64) -> FrameBox {
     }
 }
 
-fn prefix_boxes(scenario: AmbiguousScenario, jitter: [f64; 2], frac: f64) -> Vec<FrameBox> {
-    let [jx, jy] = jitter;
+fn prefix_boxes(scenario: AmbiguousScenario, [jx, jy]: [f64; 2], frac: f64) -> Vec<FrameBox> {
     match scenario {
         AmbiguousScenario::IntersectionFork { .. } => {
-            let cx = 0.50 + jx;
-            let cy = 0.84 - 0.32 * frac + jy * 0.5;
-            vec![make_box(0, cx, cy, 0.12, 0.12)]
+            vec![make_box(0, 0.50 + jx, 0.84 - 0.32 * frac + jy * 0.5, 0.12, 0.12)]
         }
-        AmbiguousScenario::OccludedEmergence { .. } => {
-            vec![make_box(1, 0.50 + jx * 0.5, 0.84, 0.12, 0.10)]
-        }
-        AmbiguousScenario::StochasticOpponent { .. } => {
-            let cx = 0.50 + jx;
-            let cy = 0.16 + 0.20 * frac + jy * 0.5;
-            vec![make_box(0, cx, cy, 0.12, 0.12), make_box(1, 0.50, 0.88, 0.12, 0.08)]
-        }
+        AmbiguousScenario::OccludedEmergence { .. } => vec![make_box(1, 0.50 + jx * 0.5, 0.84, 0.12, 0.10)],
+        AmbiguousScenario::StochasticOpponent { .. } => vec![
+            make_box(0, 0.50 + jx, 0.16 + 0.20 * frac + jy * 0.5, 0.12, 0.12),
+            make_box(1, 0.50, 0.88, 0.12, 0.08),
+        ],
     }
 }
 
 fn future_mode_boxes(
     scenario: AmbiguousScenario,
-    jitter: [f64; 2],
+    [jx, jy]: [f64; 2],
     mode_index: usize,
     frac: f64,
 ) -> Vec<FrameBox> {
-    let [jx, jy] = jitter;
+    let dir = if mode_index == 0 { -1.0 } else { 1.0 };
     match scenario {
         AmbiguousScenario::IntersectionFork { .. } => {
-            let x0 = 0.50 + jx;
-            let y0 = 0.52 + jy * 0.5;
-            let dir = if mode_index == 0 { -1.0 } else { 1.0 };
-            let cx = x0 + dir * 0.34 * frac;
-            let cy = y0 - 0.06 * frac;
-            vec![make_box(0, cx, cy, 0.12, 0.12)]
+            vec![make_box(0, 0.50 + jx + dir * 0.34 * frac, 0.52 + jy * 0.5 - 0.06 * frac, 0.12, 0.12)]
         }
-        AmbiguousScenario::OccludedEmergence { .. } => {
-            let dir = if mode_index == 0 { -1.0 } else { 1.0 };
-            let cx = 0.50 + dir * (0.14 + 0.24 * frac);
-            let cy = 0.48 + jy;
-            vec![make_box(0, cx, cy, 0.12, 0.12), make_box(1, 0.50 + jx * 0.5, 0.84, 0.12, 0.10)]
-        }
+        AmbiguousScenario::OccludedEmergence { .. } => vec![
+            make_box(0, 0.50 + dir * (0.14 + 0.24 * frac), 0.48 + jy, 0.12, 0.12),
+            make_box(1, 0.50 + jx * 0.5, 0.84, 0.12, 0.10),
+        ],
         AmbiguousScenario::StochasticOpponent { .. } => {
-            let x0 = 0.50 + jx;
-            let y0 = 0.36 + jy * 0.5;
+            let (x0, y0) = (0.50 + jx, 0.36 + jy * 0.5);
             let (cx, cy) = match mode_index {
                 0 => (x0, y0 + 0.40 * frac),
                 1 => (x0 - 0.34 * frac, y0 + 0.18 * frac),

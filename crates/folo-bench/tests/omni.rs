@@ -7,8 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::{
-    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
-    assert_omni_entry_err, assert_thread_deterministic, fnv64, in_pool,
+    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_omni_entry_err,
+    assert_thread_deterministic, bad_cfgs, det, fnv64, in_pool,
 };
 use folo_bench::omni::{
     CopyLastOmniEntry, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig, OmniEntry, OmniOracleEntry,
@@ -18,7 +18,6 @@ use folo_bench::omni::{
 use folo_bench::world::{MAX_PSNR_DB, WorldRolloutContext};
 use folo_data::Image;
 use folo_data::world::{Action, DoneFlag, EnvConfig, PolicyKind, create_env};
-use folo_vision::{Detection, Xyxy};
 
 fn fast_config(env_name: &str) -> OmniBenchConfig {
     OmniBenchConfig {
@@ -169,22 +168,11 @@ fn determinism_fingerprint_thread_independence_and_serde_roundtrip() {
 fn config_validation_fork_parity_mpc_extended_env_and_continuous() {
     let base = fast_config("arena");
     let mut oracle = OmniOracleEntry::new();
-    assert_bad_cfgs(
-        &base,
-        &[
-            |c| c.env_name = "unknown_world".into(),
-            |c| c.resolution = [16, 64],
-            |c| c.episodes = 0,
-            |c| c.context_len = 0,
-            |c| c.horizon = 0,
-            |c| c.forecast_horizons = vec![0, 1],
-            |c| c.stress_conditions = vec![("fog_unknown".into(), 3)],
-            |c| c.stress_conditions = vec![("occlusion".into(), 0)],
-            |c| c.stress_conditions = vec![("noise".into(), 6)],
-            |c| c.policy = PolicyKind::Random { sticky_prob: 1.5 },
-        ],
-        |bad| evaluate_omni_entry(bad, &mut oracle),
-        assert_omni_config_err,
+    bad_cfgs!(&base, |bad| evaluate_omni_entry(bad, &mut oracle), assert_omni_config_err;
+        |c| c.env_name = "unknown_world".into(), |c| c.resolution = [16, 64], |c| c.episodes = 0, |c| c.context_len = 0, |c| c.horizon = 0;
+        |c| c.forecast_horizons = vec![0, 1], |c| c.stress_conditions = vec![("fog_unknown".into(), 3)];
+        |c| c.stress_conditions = vec![("occlusion".into(), 0)], |c| c.stress_conditions = vec![("noise".into(), 6)];
+        |c| c.policy = PolicyKind::Random { sticky_prob: 1.5 };
     );
 
     let short = evaluate_omni_entry(
@@ -294,9 +282,9 @@ fn stress_entry_validation_mpc_guards_and_isolation() {
         assert_omni_entry_err(evaluate_omni_entry(&tiny, &mut bad), &format!("mode={mode}"));
     }
     let bad_dets = vec![
-        Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: f32::NAN, class: 0 },
-        Detection { bbox: Xyxy::new(20.0, 10.0, 10.0, 20.0), score: 0.9, class: 0 },
-        Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: 0.9, class: 999 },
+        det(0, f32::NAN, 10.0, 10.0, 20.0, 20.0),
+        det(0, 0.9, 20.0, 10.0, 10.0, 20.0),
+        det(999, 0.9, 10.0, 10.0, 20.0, 20.0),
     ];
     let mut malformed = with_mode(3).on_detect(move |_, _| Ok((bad_dets.clone(), 0.1)));
     assert_eq!(evaluate_omni_entry(&tiny, &mut malformed).unwrap().detection.map50, 0.0);
@@ -366,9 +354,7 @@ fn stress_entry_validation_mpc_guards_and_isolation() {
             });
         assert_omni_entry_err(evaluate_omni_entry(&cf_cfg, &mut drop_frames), "drop_frames");
     }
-    for dets in
-        [vec![], vec![Detection { bbox: Xyxy::new(100.0, 100.0, 120.0, 120.0), score: 0.99, class: 0 }]]
-    {
+    for dets in [vec![], vec![det(0, 0.99, 100.0, 100.0, 120.0, 120.0)]] {
         let step = Rc::new(Cell::new(0usize));
         let (s_rst, s_step) = (step.clone(), step.clone());
         let mut sup = WrapOmni::new(OmniOracleEntry::new())

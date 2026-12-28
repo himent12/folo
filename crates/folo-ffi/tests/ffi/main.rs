@@ -121,11 +121,34 @@ fn profile_file_json(det: *const FoloDetector, path: Option<&CStr>, opts: &CStr)
     }))
 }
 
+pub(crate) const PRESETS: [(&str, InferencePreset); 3] = [
+    ("fast", InferencePreset::Fast),
+    ("balanced", InferencePreset::Balanced),
+    ("accurate", InferencePreset::Accurate),
+];
+
+macro_rules! assert_fields {
+    ($val:expr; $($k:literal => $v:expr),+ $(,)?) => {{
+        let val = &$val;
+        $(assert_eq!(val[$k], serde_json::json!($v), "field `{}` in {val}", $k);)+
+    }};
+}
+pub(crate) use assert_fields;
+
+pub(crate) fn rust_predictor(
+    weights: &Path,
+    preset: InferencePreset,
+    ov: &PresetOverrides,
+    int8: bool,
+) -> Predictor {
+    let det = if int8 { Detector::open_int8(weights) } else { Detector::open(weights) }.unwrap();
+    let resolved =
+        resolve_inference(&det.checkpoint_profile(), Some(preset), InferenceTask::Predict, ov).unwrap();
+    Predictor::from_resolved(det, &resolved).unwrap()
+}
+
 fn rust_ref_pred(weights: &Path, img: &Image, preset: InferencePreset, ov: &PresetOverrides) -> Prediction {
-    let det = Detector::open(weights).unwrap();
-    let cp = det.checkpoint_profile();
-    let resolved = resolve_inference(&cp, Some(preset), InferenceTask::Predict, ov).unwrap();
-    Predictor::from_resolved(det, &resolved).unwrap().predict(img).unwrap()
+    rust_predictor(weights, preset, ov, false).predict(img).unwrap()
 }
 
 fn rgb_view(img: &Image) -> FoloImageView {

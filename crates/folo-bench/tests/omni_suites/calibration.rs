@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::common::{
     WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_entry_err, assert_thread_deterministic,
+    det,
 };
 use folo_bench::omni::{
     CopyLastOmniEntry, DEFAULT_CALIBRATION_BINS, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig, OmniOracleEntry,
@@ -38,7 +39,7 @@ fn uncertainty_probe_entry(abstain_on_mismatch: bool, emit_nan_uncertainty: bool
         .on_detect(move |inner, frame| {
             let (mut dets, ms) = inner.detect_static(frame)?;
             if !abstain_on_mismatch {
-                dets.push(Detection { bbox: Xyxy::new(0.0, 0.0, 2.0, 2.0), score: 0.95, class: 0 });
+                dets.push(det(0, 0.95, 0.0, 0.0, 2.0, 2.0));
             }
             Ok((dets, ms))
         })
@@ -228,8 +229,7 @@ fn prior_mismatch_ood_probe_abstention_and_validation() {
             h_step.set(h_step.get() + 1);
             let mut out = inner.step_rollout(action)?;
             if h_step.get() == 1 {
-                out.anticipated_detections =
-                    vec![Detection { bbox: Xyxy::new(0.0, 0.0, 1.0, 1.0), score: 0.6, class: 0 }];
+                out.anticipated_detections = vec![det(0, 0.6, 0.0, 0.0, 1.0, 1.0)];
             } else {
                 out.anticipated_detections.clear();
             }

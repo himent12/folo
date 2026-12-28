@@ -6,9 +6,9 @@ use image::RgbImage;
 
 use crate::Error;
 use crate::pixels::{
-    area_taps, bilinear_taps, convolve_separable_haze_u8, convolve_separable_u8, convolve_taps_u8, for_rows,
-    gauss, gaussian_kernel, mean_rgb, mix, resample_plane_to_u8, resample_u8_to_plane, resample_u8_to_u8,
-    row_rng, srgb,
+    area_taps, bilinear_taps, convolve_separable_haze_u8, convolve_separable_u8, convolve_taps_u8,
+    fill_rect_rgb, fill_rgb, for_rows, gauss, gaussian_kernel, mean_rgb, mix, resample_plane_to_u8,
+    resample_u8_to_plane, resample_u8_to_u8, row_rng, srgb,
 };
 
 use super::encoding::encode_jpeg_quality;
@@ -107,19 +107,18 @@ pub fn apply(
             if (w2, h2) == (w, h) {
                 raw.to_vec()
             } else {
-                let small = resample_u8_to_plane(raw, w, h, w2, h2, &area_taps(w, w2), &area_taps(h, h2));
-                resample_plane_to_u8(&small, w, h, &bilinear_taps(w2, w), &bilinear_taps(h2, h))
+                let small = resample_u8_to_plane(raw, (w, h), (w2, h2), &area_taps(w, w2), &area_taps(h, h2));
+                resample_plane_to_u8(&small, (w, h), &bilinear_taps(w2, w), &bilinear_taps(h2, h))
             }
         }
         Condition::Distance => {
             let s = DISTANCE_SCALE[i];
             let (w2, h2) = (shrink(w, s), shrink(h, s));
             let (ox, oy) = ((w - w2) / 2, (h - h2) / 2);
-            let small = resample_u8_to_u8(raw, w, h, w2, h2, &area_taps(w, w2), &area_taps(h, h2));
+            let small = resample_u8_to_u8(raw, (w, h), (w2, h2), &area_taps(w, w2), &area_taps(h, h2));
             let fill = mean_rgb(raw);
             let mut out = vec![0u8; raw.len()];
-            let (x0, x1) = (ox * 3, (ox + w2) * 3);
-            let small_stride = w2 * 3;
+            let (x0, x1, small_stride) = (ox * 3, (ox + w2) * 3, w2 * 3);
             for_rows(&mut out, w * 3, |y, row| {
                 if (oy..oy + h2).contains(&y) {
                     fill_rgb(&mut row[..x0], fill);
@@ -170,17 +169,6 @@ fn distance_boxes(boxes: &mut [BBox], w: usize, h: usize, s: f32) {
 /// `n · s` rounded, at least 1 and at most `n`.
 fn shrink(n: usize, s: f32) -> usize {
     ((n as f64 * s as f64).round() as usize).clamp(1, n)
-}
-
-#[inline]
-fn fill_rgb(slice: &mut [u8], fill: [u8; 3]) {
-    if fill[0] == fill[1] && fill[1] == fill[2] {
-        slice.fill(fill[0]);
-    } else {
-        for p in slice.as_chunks_mut::<3>().0 {
-            *p = fill;
-        }
-    }
 }
 
 /// Allocate an output RGB buffer matching `raw` and run `f(y, src_row, dst_row)` over every row.
@@ -311,12 +299,17 @@ fn occlusion(raw: &[u8], w: usize, h: usize, boxes: &[BBox], area: f32, seed: u6
         let px0 = x1 + rng.next_f32() * (bw - pw);
         let py0 = y1 + rng.next_f32() * (bh - ph);
         let grey = 40 + rng.below(176) as u8;
-        let cx = |v: f32| (v.round().max(0.0) as usize).min(w);
-        let cy = |v: f32| (v.round().max(0.0) as usize).min(h);
-        let (xa, xb, ya, yb) = (cx(px0), cx(px0 + pw), cy(py0), cy(py0 + ph));
-        for y in ya..yb {
-            out[(y * w + xa) * 3..(y * w + xb) * 3].fill(grey);
-        }
+        let clamp = |v: f32, lim: usize| (v.round().max(0.0) as usize).min(lim);
+        fill_rect_rgb(
+            &mut out,
+            w,
+            h,
+            clamp(px0, w),
+            clamp(py0, h),
+            clamp(px0 + pw, w),
+            clamp(py0 + ph, h),
+            [grey; 3],
+        );
     }
     out
 }

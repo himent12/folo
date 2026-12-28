@@ -107,10 +107,9 @@ fn copy_last_autonomous_forecast_and_passive_stress() {
 
     assert_eq!(report.passive_stress_detection.len(), cfg.stress_conditions.len());
     for (p, a) in report.passive_stress_detection.iter().zip(&report.stress_detection) {
-        assert_eq!((&p.condition, p.severity), (&a.condition, a.severity));
         assert_eq!(
-            (p.temporal_map50, p.stateless_map50, p.recovery_delta_map50),
-            (0.0, Some(0.0), Some(0.0))
+            (&p.condition, p.severity, p.temporal_map50, p.stateless_map50, p.recovery_delta_map50),
+            (&a.condition, a.severity, 0.0, Some(0.0), Some(0.0))
         );
     }
 
@@ -121,26 +120,24 @@ fn copy_last_autonomous_forecast_and_passive_stress() {
         (&report.fingerprint, &report.autonomous_forecast, &report.passive_stress_detection)
     );
     let back_aw = back.autonomous_world.expect("round-tripped autonomous_world");
-    assert_close_f64(back_aw.psnr_1.unwrap(), aw.psnr_1.unwrap(), 1e-12, "psnr_1");
-    assert_close_f64(back_aw.psnr_mean.unwrap(), aw.psnr_mean.unwrap(), 1e-12, "psnr_mean");
-    assert_close_f64(back_aw.ssim_1, aw.ssim_1, 1e-12, "ssim_1");
-    assert_close_f64(back_aw.ssim_mean, aw.ssim_mean, 1e-12, "ssim_mean");
-    assert_eq!(
+    for (lbl, a, b) in [
+        ("psnr_1", back_aw.psnr_1.unwrap(), aw.psnr_1.unwrap()),
+        ("psnr_mean", back_aw.psnr_mean.unwrap(), aw.psnr_mean.unwrap()),
+        ("ssim_1", back_aw.ssim_1, aw.ssim_1),
+        ("ssim_mean", back_aw.ssim_mean, aw.ssim_mean),
+    ] {
+        assert_close_f64(a, b, 1e-12, lbl);
+    }
+    let aw_opts = |x: &folo_api::OmniAutonomousWorldAxis| {
         (
-            back_aw.copy_last_delta_psnr,
-            back_aw.action_forecast_accuracy,
-            back_aw.action_forecast_mae,
-            back_aw.oracle_gap_map50_h1,
-            back_aw.oracle_gap_map50_mean,
-        ),
-        (
-            aw.copy_last_delta_psnr,
-            aw.action_forecast_accuracy,
-            aw.action_forecast_mae,
-            aw.oracle_gap_map50_h1,
-            aw.oracle_gap_map50_mean,
+            x.copy_last_delta_psnr,
+            x.action_forecast_accuracy,
+            x.action_forecast_mae,
+            x.oracle_gap_map50_h1,
+            x.oracle_gap_map50_mean,
         )
-    );
+    };
+    assert_eq!(aw_opts(&back_aw), aw_opts(&aw));
 }
 
 #[test]

@@ -20,61 +20,53 @@ crate::bench_structs! {
     /// Configuration for running [`crate::omni::evaluate_omni_entry`].
     #[serde(default)]
     OmniBenchConfig {
-        pub env_name: String => "Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).",
-        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
-        pub episodes: usize => "Number of ground-truth evaluation episodes (`>= 1`; default `4`).",
-        pub context_len: usize => "Number of clean warm-up context frames before rollout / live stress begins (`>= 1`; default `4`).",
-        pub horizon: usize => "Autoregressive rollout and live stress horizon in steps (`>= 1`; default `8`).",
-        pub forecast_horizons: Vec<u32> => "1-based future horizons scored on Axis 3 (filtered to `<= horizon`; default `[1, 2, 4, 8]`).",
+        pub env_name: String => "Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).", pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
+        pub episodes: usize => "Number of ground-truth evaluation episodes (`>= 1`; default `4`).", pub context_len: usize => "Number of clean warm-up context frames before rollout / live stress begins (`>= 1`; default `4`).",
+        pub horizon: usize => "Autoregressive rollout and live stress horizon in steps (`>= 1`; default `8`).", pub forecast_horizons: Vec<u32> => "1-based future horizons scored on Axis 3 (filtered to `<= horizon`; default `[1, 2, 4, 8]`).",
         pub stress_conditions: Vec<(String, u8)> => "`(condition_name, severity)` pairs evaluated on Axis 2 (default occlusion/noise/low_light at severity 3).",
-        pub counterfactual_pairs: usize => "Number of counterfactual action-sensitivity branch pairs (`0` skips ACS; default `4`).",
-        pub policy: PolicyKind => "Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).",
-        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
-        pub eval_mpc_episodes: usize => "Optional closed-loop MPC evaluation episode count (`0` skips Axis 6; default `0`).",
+        pub counterfactual_pairs: usize => "Number of counterfactual action-sensitivity branch pairs (`0` skips ACS; default `4`).", pub policy: PolicyKind => "Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`).", pub eval_mpc_episodes: usize => "Optional closed-loop MPC evaluation episode count (`0` skips Axis 6; default `0`).",
         @flag pub continuous: bool => "Force continuous action space for environments that support continuous controls (default `false`, preserving each environment's default action space).",
         @flag pub eval_autonomous_forecast: bool => "Evaluate unprivileged action-free autonomous rollouts (`Axis 3b`) using [`crate::omni::OmniEntry::reset_passive`] and [`crate::omni::OmniEntry::step_rollout_autonomous`] (default `false`).",
         @flag pub eval_passive_stress: bool => "Evaluate passive (action-free) stress detection (`Axis 2b`), passing `prev_action = None` into [`crate::omni::OmniEntry::step_observe`] (default `false`).",
     }
 }
 
-impl Default for OmniBenchConfig {
-    fn default() -> Self {
-        Self {
-            env_name: "arena".into(),
-            resolution: [64, 64],
-            episodes: 4,
-            context_len: 4,
-            horizon: 8,
-            forecast_horizons: vec![1, 2, 4, 8],
-            stress_conditions: vec![("occlusion".into(), 3), ("noise".into(), 3), ("low_light".into(), 3)],
-            counterfactual_pairs: 4,
-            policy: PolicyKind::default(),
-            seed: 0,
-            eval_mpc_episodes: 0,
-            continuous: false,
-            eval_autonomous_forecast: false,
-            eval_passive_stress: false,
-        }
-    }
-}
+crate::impl_default!(OmniBenchConfig {
+    env_name: "arena".into(),
+    resolution: [64, 64],
+    episodes: 4,
+    context_len: 4,
+    horizon: 8,
+    forecast_horizons: vec![1, 2, 4, 8],
+    stress_conditions: vec![("occlusion".into(), 3), ("noise".into(), 3), ("low_light".into(), 3)],
+    counterfactual_pairs: 4,
+    policy: PolicyKind::default(),
+    seed: 0,
+    eval_mpc_episodes: 0,
+    continuous: false,
+    eval_autonomous_forecast: false,
+    eval_passive_stress: false,
+});
 
 pub(super) fn validate_action_mode(canonical: &str, continuous: bool) -> Result<()> {
     if continuous {
         let probe = create_env(
             canonical,
             EnvConfig {
-                resolution: [MIN_WORLD_RESOLUTION, MIN_WORLD_RESOLUTION],
+                resolution: [MIN_WORLD_RESOLUTION; 2],
                 max_steps: 1,
                 continuous: Some(true),
                 ..EnvConfig::default()
             },
         )
         .map_err(|e| OmniBenchError::Config(e.to_string()))?;
-        if !probe.action_space().is_continuous() {
-            return Err(OmniBenchError::Config(format!(
+        crate::ensure!(
+            probe.action_space().is_continuous(),
+            OmniBenchError::Config(format!(
                 "environment `{canonical}` only supports discrete actions and does not support continuous mode"
-            )));
-        }
+            )),
+        );
     }
     Ok(())
 }
@@ -85,18 +77,12 @@ impl OmniBenchConfig {
         let canonical = self.canonical_env_name()?;
         validate_action_mode(&canonical, self.continuous)?;
         validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
-        if self.episodes == 0 || self.context_len == 0 || self.horizon == 0 {
-            return Err(OmniBenchError::Config(
-                "episodes, context_len, and horizon must each be at least 1".into(),
-            ));
-        }
+        crate::check_all!(OmniBenchError::Config;
+            self.episodes > 0 && self.context_len > 0 && self.horizon > 0 => "episodes, context_len, and horizon must each be at least 1";
+            !self.forecast_horizons.contains(&0) => "forecast_horizons must contain only 1-based horizons (>= 1)";
+        );
         check_context_horizon_u32(self.context_len, self.horizon, "horizon")
             .map_err(OmniBenchError::Config)?;
-        if self.forecast_horizons.contains(&0) {
-            return Err(OmniBenchError::Config(
-                "forecast_horizons must contain only 1-based horizons (>= 1)".into(),
-            ));
-        }
         for (name, severity) in &self.stress_conditions {
             let _ = validate_stress_condition(name, *severity)?;
         }

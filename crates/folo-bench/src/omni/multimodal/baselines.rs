@@ -11,20 +11,30 @@ use super::{
 use crate::omni::Result;
 use crate::omni::entries::frame_boxes_to_detections;
 
-/// Exact oracle reference contestant returning the scenario's true modes with exact calibrated
-/// mode probabilities.
-#[derive(Clone, Debug)]
-pub struct OracleMultimodalEntry {
-    name: String,
+macro_rules! mm_entry {
+    ($name:ident, $def:literal, $sdoc:literal, $ndoc:literal, $nmd:literal; |$self:ident, $prefix:ident, $nf:ident| $body:block) => {
+        #[doc = $sdoc]
+        #[derive(Clone, Debug)]
+        pub struct $name {
+            name: String,
+        }
+        crate::impl_named_default!($name, $def, $ndoc, $nmd, |name| Self { name: name.into() });
+        impl MultimodalOmniEntry for $name {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn forecast_futures(
+                &mut self,
+                $prefix: &AmbiguousPrefixContext,
+                $nf: usize,
+                _sample_seed: u64,
+            ) -> Result<MultimodalPrediction> {
+                let $self = self;
+                $body
+            }
+        }
+    };
 }
-
-crate::impl_named_default!(
-    OracleMultimodalEntry,
-    "oracle-multimodal",
-    "Create an oracle contestant named `\"oracle-multimodal\"`.",
-    "Create an oracle contestant with a custom display name.",
-    |name| Self { name: name.into() }
-);
 
 fn uniform_prediction(step_detections: Vec<Vec<Detection>>, num_futures: usize) -> MultimodalPrediction {
     let branches = (0..num_futures)
@@ -33,17 +43,12 @@ fn uniform_prediction(step_detections: Vec<Vec<Detection>>, num_futures: usize) 
     MultimodalPrediction { branches, weights: None }
 }
 
-impl MultimodalOmniEntry for OracleMultimodalEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn forecast_futures(
-        &mut self,
-        prefix: &AmbiguousPrefixContext,
-        num_futures: usize,
-        _sample_seed: u64,
-    ) -> Result<MultimodalPrediction> {
+mm_entry! {
+    OracleMultimodalEntry, "oracle-multimodal",
+    "Exact oracle reference contestant returning the scenario's true modes with exact calibrated mode probabilities.",
+    "Create an oracle contestant named `\"oracle-multimodal\"`.",
+    "Create an oracle contestant with a custom display name.";
+    |_this, prefix, num_futures| {
         let probs = prefix.scenario.true_mode_probs();
         let active_modes: Vec<(usize, f64)> =
             probs.iter().copied().enumerate().filter(|&(_, p)| p > 0.0).collect();
@@ -84,17 +89,12 @@ impl MultimodalOmniEntry for OracleMultimodalEntry {
             .max(1e-12);
 
         for (&(mode_idx, p), &count) in active_modes.iter().zip(&counts) {
-            if count == 0 {
-                continue;
-            }
-            let gt_boxes =
-                prefix.scenario.realize_mode_boxes_with(prefix.prefix_seed, mode_idx, prefix.horizon)?;
-            let step_dets: Vec<Vec<Detection>> =
-                gt_boxes.iter().map(|b| frame_boxes_to_detections(b, prefix.resolution)).collect();
+            if count == 0 { continue; }
+            let gt_boxes = prefix.scenario.realize_mode_boxes_with(prefix.prefix_seed, mode_idx, prefix.horizon)?;
+            let step_dets: Vec<Vec<Detection>> = gt_boxes.iter().map(|b| frame_boxes_to_detections(b, prefix.resolution)).collect();
             let branch_w = (p / covered_prob) / (count as f64);
             for _ in 0..count {
-                branches
-                    .push(MultimodalFutureBranch { step_detections: step_dets.clone(), step_frames: None });
+                branches.push(MultimodalFutureBranch { step_detections: step_dets.clone(), step_frames: None });
                 weights.push(branch_w);
             }
         }
@@ -102,32 +102,12 @@ impl MultimodalOmniEntry for OracleMultimodalEntry {
     }
 }
 
-/// Deterministic conditional-expectation baseline averaging box centroids across all modes
-/// (simulating deterministic `t = 0, z0 = 0` mode collapse).
-#[derive(Clone, Debug)]
-pub struct ModeAverageBaselineEntry {
-    name: String,
-}
-
-crate::impl_named_default!(
-    ModeAverageBaselineEntry,
-    "mode-average-baseline",
+mm_entry! {
+    ModeAverageBaselineEntry, "mode-average-baseline",
+    "Deterministic conditional-expectation baseline averaging box centroids across all modes (simulating deterministic `t = 0, z0 = 0` mode collapse).",
     "Create a mode-averaging baseline named `\"mode-average-baseline\"`.",
-    "Create a mode-averaging baseline with a custom display name.",
-    |name| Self { name: name.into() }
-);
-
-impl MultimodalOmniEntry for ModeAverageBaselineEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn forecast_futures(
-        &mut self,
-        prefix: &AmbiguousPrefixContext,
-        num_futures: usize,
-        _sample_seed: u64,
-    ) -> Result<MultimodalPrediction> {
+    "Create a mode-averaging baseline with a custom display name.";
+    |_this, prefix, num_futures| {
         let probs = prefix.scenario.true_mode_probs();
         let modes: Vec<Vec<Vec<FrameBox>>> = (0..probs.len())
             .map(|m| prefix.scenario.realize_mode_boxes_with(prefix.prefix_seed, m, prefix.horizon))
@@ -141,9 +121,7 @@ impl MultimodalOmniEntry for ModeAverageBaselineEntry {
                 for (mode_boxes, &p) in modes.iter().zip(&probs).filter(|&(_, &p)| p > 0.0) {
                     if let Some(b) = mode_boxes[h].iter().find(|b| b.class_id == cls) {
                         w_sum += p;
-                        for (a, v) in acc.iter_mut().zip([b.cx, b.cy, b.w, b.h]) {
-                            *a += p * v as f64;
-                        }
+                        for (a, v) in acc.iter_mut().zip([b.cx, b.cy, b.w, b.h]) { *a += p * v as f64; }
                     }
                 }
                 if w_sum > 0.0 {
@@ -153,38 +131,17 @@ impl MultimodalOmniEntry for ModeAverageBaselineEntry {
             }
             avg_steps.push(frame_boxes_to_detections(&step_boxes, prefix.resolution));
         }
-
         Ok(uniform_prediction(avg_steps, num_futures))
     }
 }
 
-/// Naive persistence baseline repeating the final observed prefix boxes across all horizons and branches.
-#[derive(Clone, Debug)]
-pub struct CopyLastMultimodalEntry {
-    name: String,
-}
-
-crate::impl_named_default!(
-    CopyLastMultimodalEntry,
-    "copy-last-multimodal",
+mm_entry! {
+    CopyLastMultimodalEntry, "copy-last-multimodal",
+    "Naive persistence baseline repeating the final observed prefix boxes across all horizons and branches.",
     "Create a copy-last baseline named `\"copy-last-multimodal\"`.",
-    "Create a copy-last baseline with a custom display name.",
-    |name| Self { name: name.into() }
-);
-
-impl MultimodalOmniEntry for CopyLastMultimodalEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn forecast_futures(
-        &mut self,
-        prefix: &AmbiguousPrefixContext,
-        num_futures: usize,
-        _sample_seed: u64,
-    ) -> Result<MultimodalPrediction> {
+    "Create a copy-last baseline with a custom display name.";
+    |_this, prefix, num_futures| {
         let last_boxes = prefix.context_boxes.last().map(Vec::as_slice).unwrap_or(&[]);
-        let last_dets = frame_boxes_to_detections(last_boxes, prefix.resolution);
-        Ok(uniform_prediction(vec![last_dets; prefix.horizon], num_futures))
+        Ok(uniform_prediction(vec![frame_boxes_to_detections(last_boxes, prefix.resolution); prefix.horizon], num_futures))
     }
 }

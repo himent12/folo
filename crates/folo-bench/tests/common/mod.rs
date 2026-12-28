@@ -11,7 +11,7 @@ use folo_bench::omni::{OmniBenchError, OmniEntry, OmniStepOut, Result as OmniRes
 use folo_bench::world::WorldRolloutContext;
 use folo_data::Image;
 use folo_data::world::Action;
-use folo_vision::{Detection, TrackedDetection};
+use folo_vision::{Detection, TrackedDetection, Xyxy};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -64,6 +64,11 @@ pub fn assert_omni_entry_err<T>(res: OmniResult<T>, ctx: &str) {
     assert!(matches!(res, Err(OmniBenchError::Entry(_))), "{ctx}: expected Entry error, got {:?}", res.err());
 }
 
+/// Shorthand constructor for a pixel-space [`Detection`].
+pub fn det(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> Detection {
+    Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
+}
+
 /// Applies each mutator to a clone of `base`, runs `eval`, and verifies via `check`.
 #[track_caller]
 pub fn assert_bad_cfgs<C: Clone + Debug, R>(
@@ -78,6 +83,16 @@ pub fn assert_bad_cfgs<C: Clone + Debug, R>(
         check(eval(&bad), &format!("case {i}: {bad:?}"));
     }
 }
+
+/// Compact table-driven invalid-config checker backed by [`assert_bad_cfgs`].
+#[allow(unused_macros)]
+macro_rules! bad_cfgs {
+    ($base:expr, $eval:expr, $check:expr; $($(|$c:ident| $body:expr),+ $(,)?;)+) => {
+        $crate::common::assert_bad_cfgs($base, &[$( $(|$c| { $body; }),+ ),+], $eval, $check)
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use bad_cfgs;
 
 /// Stable 64-bit FNV-1a digest over raw bytes.
 pub fn fnv64(bytes: &[u8]) -> u64 {

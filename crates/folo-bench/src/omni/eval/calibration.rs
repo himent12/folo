@@ -22,7 +22,7 @@ use crate::omni::config::{OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig};
 use crate::omni::entries::frame_boxes_to_truths;
 use crate::omni::{OmniBenchError, OmniEntry, Result};
 use crate::score::match_image_canonical;
-use crate::world::report::{Digest128, all_finite, all_opt_finite, clean_f64};
+use crate::world::report::{Digest128, clean_f64, digest_write, is_finite_all};
 
 /// Default number of equal-width confidence bins used for ECE in [`evaluate_omni_calibration`].
 pub const DEFAULT_CALIBRATION_BINS: usize = 15;
@@ -31,19 +31,14 @@ crate::bench_structs! {
     /// Deterministic calibration, selective-prediction, and OOD / prior-mismatch report produced by
     /// [`evaluate_omni_calibration`].
     OmniCalibrationReport {
-        pub entry_name: String => "Name of the evaluated entry ([`OmniEntry::name`]).",
-        pub env_name: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, `\"drive\"`, ...).",
-        pub engine_version: u32 => "Benchmark engine version ([`OMNI_BENCH_ENGINE_VERSION`]).",
-        pub fingerprint: String => "Deterministic 128-bit lowercase hexadecimal fingerprint covering config and all metrics.",
-        pub num_bins: usize => "Number of equal-width confidence bins used for ECE ([`DEFAULT_CALIBRATION_BINS`]).",
-        pub detect_ece: f64 => "Clean single-frame detection Expected Calibration Error in `[0.0, 1.0]` (lower is better).",
-        pub detect_brier: f64 => "Clean single-frame detection Brier score in `[0.0, 1.0]` (lower is better).",
-        pub detect_aurc: f64 => "Clean single-frame detection Area Under Risk-Coverage curve in `[0.0, 1.0]` (lower is better).",
+        pub entry_name: String => "Name of the evaluated entry ([`OmniEntry::name`]).", pub env_name: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, `\"drive\"`, ...).",
+        pub engine_version: u32 => "Benchmark engine version ([`OMNI_BENCH_ENGINE_VERSION`]).", pub fingerprint: String => "Deterministic 128-bit lowercase hexadecimal fingerprint covering config and all metrics.",
+        pub num_bins: usize => "Number of equal-width confidence bins used for ECE ([`DEFAULT_CALIBRATION_BINS`]).", pub detect_ece: f64 => "Clean single-frame detection Expected Calibration Error in `[0.0, 1.0]` (lower is better).",
+        pub detect_brier: f64 => "Clean single-frame detection Brier score in `[0.0, 1.0]` (lower is better).", pub detect_aurc: f64 => "Clean single-frame detection Area Under Risk-Coverage curve in `[0.0, 1.0]` (lower is better).",
         pub detect_samples: u64 => "Total clean single-frame detections scored in `detect_*`.",
         @opt pub forecast_ece_mean: Option<f64> => "Mean anticipatory future-detection ECE across populated `forecast_horizons` (`None` when no forecast detections were emitted).",
         @opt pub forecast_brier_mean: Option<f64> => "Mean anticipatory future-detection Brier score across populated `forecast_horizons` (`None` when no forecast detections were emitted).",
-        @def pub forecast_horizon_coverage: f64 => "Fraction of active `forecast_horizons` that received at least one scored detection in `[0.0, 1.0]`.",
-        pub forecast_samples: u64 => "Total anticipatory future detections scored across active `forecast_horizons`.",
+        @def pub forecast_horizon_coverage: f64 => "Fraction of active `forecast_horizons` that received at least one scored detection in `[0.0, 1.0]`.", pub forecast_samples: u64 => "Total anticipatory future detections scored across active `forecast_horizons`.",
         @opt pub ood_auroc: Option<f64> => "Area Under ROC curve separating in-distribution frames vs prior-mismatch / scene-cut OOD frames using [`OmniEntry::last_uncertainty`] (`None` when the entry does not emit uncertainty scores on both sets).",
         pub prior_mismatch_temporal_map50: f64 => "Temporal `step_observe` `mAP@0.50` on clean frames immediately after a sudden scene cut (episode swap / prior mismatch).",
         pub prior_mismatch_stateless_map50: f64 => "Stateless `detect_static` `mAP@0.50` on the exact same clean scene-cut frames.",
@@ -58,34 +53,25 @@ crate::bench_structs! {
 /// - `num_bins == 0` is clamped to `1`.
 pub fn compute_ece_brier(scores_and_correct: &[(f64, bool)], num_bins: usize) -> (f64, f64) {
     let bins = num_bins.max(1);
-    let bins_f64 = bins as f64;
-    let mut bin_conf_sum = vec![0.0f64; bins];
-    let mut bin_acc_sum = vec![0.0f64; bins];
-    let mut brier_sum = 0.0f64;
-    let mut count = 0u64;
+    let (mut bin_conf, mut bin_acc, mut brier_sum, mut count) =
+        (vec![0.0f64; bins], vec![0.0f64; bins], 0.0f64, 0u64);
 
     for &(raw_score, correct) in scores_and_correct {
         if !raw_score.is_finite() {
             continue;
         }
-        let p = clean_f64(raw_score.clamp(0.0, 1.0));
-        let y = if correct { 1.0 } else { 0.0 };
+        let (p, y) = (clean_f64(raw_score.clamp(0.0, 1.0)), f64::from(u8::from(correct)));
         let diff = p - y;
         brier_sum += diff * diff;
-        let idx = ((p * bins_f64) as usize).min(bins - 1);
-        bin_conf_sum[idx] += p;
-        bin_acc_sum[idx] += y;
-        count += 1;
+        let idx = ((p * bins as f64) as usize).min(bins - 1);
+        (bin_conf[idx], bin_acc[idx], count) = (bin_conf[idx] + p, bin_acc[idx] + y, count + 1);
     }
 
     if count == 0 {
         return (0.0, 0.0);
     }
     let inv_n = 1.0 / (count as f64);
-    let mut ece_num = 0.0f64;
-    for b in 0..bins {
-        ece_num += (bin_acc_sum[b] - bin_conf_sum[b]).abs();
-    }
+    let ece_num: f64 = bin_acc.iter().zip(&bin_conf).map(|(a, c)| (a - c).abs()).sum();
     (clean_f64(ece_num * inv_n), clean_f64(brier_sum * inv_n))
 }
 
@@ -104,29 +90,23 @@ pub fn compute_aurc(scores_and_correct: &[(f64, bool)]) -> f64 {
     }
     items.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let n = items.len();
-    let mut cum_err = 0.0f64;
-    let mut risk_sum = 0.0f64;
-    let mut k = 0usize;
-    let mut start = 0usize;
+    let (n, mut cum_err, mut risk_sum, mut k, mut start) = (items.len(), 0.0f64, 0.0f64, 0usize, 0usize);
     while start < n {
-        let score = items[start].0;
-        let mut end = start + 1;
-        let mut group_err = u64::from(!items[start].1);
-        while end < n && items[end].0.to_bits() == score.to_bits() {
+        let (score_bits, mut end, mut group_err) =
+            (items[start].0.to_bits(), start + 1, u64::from(!items[start].1));
+        while end < n && items[end].0.to_bits() == score_bits {
             group_err += u64::from(!items[end].1);
             end += 1;
         }
-        let group_len = end - start;
-        let avg_err = (group_err as f64) / (group_len as f64);
-        for _ in 0..group_len {
+        let avg_err = group_err as f64 / (end - start) as f64;
+        for _ in start..end {
             k += 1;
             cum_err += avg_err;
-            risk_sum += cum_err / (k as f64);
+            risk_sum += cum_err / k as f64;
         }
         start = end;
     }
-    clean_f64(risk_sum / (n as f64))
+    clean_f64(risk_sum / n as f64)
 }
 
 /// Computes the exact Area Under the ROC Curve (AUROC) separating in-distribution uncertainties
@@ -136,41 +116,30 @@ pub fn compute_aurc(scores_and_correct: &[(f64, bool)]) -> f64 {
 /// Uses an exact `u128` Mann-Whitney U rank-sum with mid-rank tie handling (zero `libm`, zero
 /// floating-point cancellation across ties). Returns `None` if either slice has no finite entries.
 pub fn compute_auroc(id_uncertainty: &[f64], ood_uncertainty: &[f64]) -> Option<f64> {
-    let mut samples: Vec<(f64, bool)> = Vec::with_capacity(id_uncertainty.len() + ood_uncertainty.len());
-    let mut n_id = 0u64;
-    let mut n_ood = 0u64;
-
-    for &v in id_uncertainty {
-        if v.is_finite() {
-            samples.push((clean_f64(v), false));
-            n_id += 1;
-        }
-    }
-    for &v in ood_uncertainty {
-        if v.is_finite() {
-            samples.push((clean_f64(v), true));
-            n_ood += 1;
-        }
-    }
+    let mut samples: Vec<(f64, bool)> = id_uncertainty
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| (clean_f64(v), false))
+        .chain(ood_uncertainty.iter().copied().filter(|v| v.is_finite()).map(|v| (clean_f64(v), true)))
+        .collect();
+    let n_ood = samples.iter().filter(|s| s.1).count() as u64;
+    let n_id = samples.len() as u64 - n_ood;
     if n_id == 0 || n_ood == 0 {
         return None;
     }
 
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut two_u: u128 = 0;
-    let mut id_less: u64 = 0;
-    let mut start = 0usize;
+    let (mut two_u, mut id_less, mut start) = (0u128, 0u64, 0usize);
     while start < samples.len() {
         let val_bits = samples[start].0.to_bits();
-        let mut end = start;
-        let mut group_id = 0u64;
-        let mut group_ood = 0u64;
+        let (mut end, mut group_id, mut group_ood) = (start, 0u64, 0u64);
         while end < samples.len() && samples[end].0.to_bits() == val_bits {
             if samples[end].1 {
-                group_ood += 1;
+                group_ood += 1
             } else {
-                group_id += 1;
+                group_id += 1
             }
             end += 1;
         }
@@ -179,8 +148,7 @@ pub fn compute_auroc(id_uncertainty: &[f64], ood_uncertainty: &[f64]) -> Option<
         start = end;
     }
 
-    let denom = 2.0 * (n_id as f64) * (n_ood as f64);
-    Some(clean_f64((two_u as f64) / denom))
+    Some(clean_f64((two_u as f64) / (2.0 * (n_id as f64) * (n_ood as f64))))
 }
 
 /// Evaluates `entry`'s confidence calibration (ECE, Brier), selective-prediction quality (AURC),
@@ -225,27 +193,20 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
     let detect_aurc = compute_aurc(&detect_pairs);
     let detect_samples = detect_pairs.len() as u64;
 
-    let mut populated_horizons = 0usize;
-    let mut ece_sum = 0.0f64;
-    let mut brier_sum = 0.0f64;
-    for pairs in &forecast_pairs {
-        if pairs.is_empty() {
-            continue;
-        }
+    let (mut populated_horizons, mut ece_sum, mut brier_sum) = (0usize, 0.0f64, 0.0f64);
+    for pairs in forecast_pairs.iter().filter(|p| !p.is_empty()) {
         let (ece, brier) = compute_ece_brier(pairs, DEFAULT_CALIBRATION_BINS);
-        ece_sum += ece;
-        brier_sum += brier;
-        populated_horizons += 1;
+        (ece_sum, brier_sum, populated_horizons) = (ece_sum + ece, brier_sum + brier, populated_horizons + 1);
     }
     let forecast_horizon_coverage = if active_horizons.is_empty() {
         0.0
     } else {
-        clean_f64((populated_horizons as f64) / (active_horizons.len() as f64))
+        clean_f64(populated_horizons as f64 / active_horizons.len() as f64)
     };
     let (forecast_ece_mean, forecast_brier_mean) = if populated_horizons == 0 {
         (None, None)
     } else {
-        let inv_h = 1.0 / (populated_horizons as f64);
+        let inv_h = 1.0 / populated_horizons as f64;
         (Some(clean_f64(ece_sum * inv_h)), Some(clean_f64(brier_sum * inv_h)))
     };
 
@@ -254,10 +215,9 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
     //    `donor.actions[0]` under matched prior (`donor.ctx`) vs mismatched prior (`ep.ctx`), so
     //    an entry that spikes on the scene cut and cleanly recovers on later frames is never
     //    penalized by post-recovery steps or mismatched source actions.
-    let mut id_uncertainties: Vec<f64> = Vec::new();
-    let mut ood_uncertainties: Vec<f64> = Vec::new();
-    let mut mismatch_temporal_eval = Evaluator::new(num_classes);
-    let mut mismatch_stateless_eval = Evaluator::new(num_classes);
+    let (mut id_uncertainties, mut ood_uncertainties) = (Vec::new(), Vec::new());
+    let (mut mismatch_temporal_eval, mut mismatch_stateless_eval) =
+        (Evaluator::new(num_classes), Evaluator::new(num_classes));
 
     for (ep_idx, ep) in gt_episodes.iter().enumerate() {
         let donor = if gt_episodes.len() >= 2 {
@@ -265,8 +225,7 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
         } else {
             fallback_donor.as_ref().expect("fallback donor created when episodes == 1")
         };
-        let cut_frame = &donor.steps[0].frame;
-        let cut_action = &donor.actions[0];
+        let (cut_frame, cut_action) = (&donor.steps[0].frame, &donor.actions[0]);
 
         // 3a. Matched-prior (in-distribution) observation on the donor's first horizon frame.
         entry.reset(&donor.ctx)?;
@@ -282,10 +241,11 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
         validate_latency("detect_static", ms)?;
 
         let truths = frame_boxes_to_truths(&donor.step_boxes[0], cfg.resolution);
-        mismatch_temporal_eval
-            .add_image(&sanitize_detections(&temporal_dets, num_classes, cfg.resolution), &truths);
-        mismatch_stateless_eval
-            .add_image(&sanitize_detections(&stateless_dets, num_classes, cfg.resolution), &truths);
+        for (ev, dets) in
+            [(&mut mismatch_temporal_eval, &temporal_dets), (&mut mismatch_stateless_eval, &stateless_dets)]
+        {
+            ev.add_image(&sanitize_detections(dets, num_classes, cfg.resolution), &truths);
+        }
     }
 
     let ood_auroc = compute_auroc(&id_uncertainties, &ood_uncertainties);
@@ -320,11 +280,12 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
 
 fn record_uncertainty(unc: Option<f64>, context: &str, out: &mut Vec<f64>) -> Result<()> {
     if let Some(u) = unc {
-        if !u.is_finite() {
-            return Err(OmniBenchError::Entry(format!(
+        crate::ensure!(
+            u.is_finite(),
+            OmniBenchError::Entry(format!(
                 "last_uncertainty returned non-finite value ({u}) during {context} probe"
-            )));
-        }
+            )),
+        );
         out.push(clean_f64(u));
     }
     Ok(())
@@ -337,27 +298,19 @@ fn match_detections_into_pairs(dets: &[Detection], truths: &[Truth], out: &mut V
         return;
     }
     let matched = match_image_canonical(dets, truths);
-    out.reserve(dets.len());
-    for (d, iou) in dets.iter().zip(matched) {
-        out.push((clean_f64((d.score as f64).clamp(0.0, 1.0)), iou.is_some()));
-    }
+    out.extend(
+        dets.iter().zip(matched).map(|(d, iou)| (clean_f64((d.score as f64).clamp(0.0, 1.0)), iou.is_some())),
+    );
 }
 
 fn check_calibration_report_finite(r: &OmniCalibrationReport) -> Result<()> {
-    let ok = all_finite(&[
-        r.detect_ece,
-        r.detect_brier,
-        r.detect_aurc,
-        r.forecast_horizon_coverage,
-        r.prior_mismatch_temporal_map50,
-        r.prior_mismatch_stateless_map50,
-        r.prior_mismatch_delta_map50,
-    ]) && all_opt_finite(&[r.forecast_ece_mean, r.forecast_brier_mean, r.ood_auroc]);
-    if !ok {
-        return Err(OmniBenchError::Entry(
-            "omni calibration report contains a non-finite floating-point value".into(),
-        ));
-    }
+    crate::ensure!(
+        is_finite_all!(
+            r.detect_ece, r.detect_brier, r.detect_aurc, r.forecast_horizon_coverage, r.prior_mismatch_temporal_map50, r.prior_mismatch_stateless_map50, r.prior_mismatch_delta_map50;
+            r.forecast_ece_mean, r.forecast_brier_mean, r.ood_auroc
+        ),
+        OmniBenchError::Entry("omni calibration report contains a non-finite floating-point value".into()),
+    );
     Ok(())
 }
 
@@ -368,23 +321,16 @@ fn compute_calibration_fingerprint(
 ) -> String {
     let mut h = Digest128::new(0x0A1C_A11B_5017_0001);
     write_omni_cfg_prefix(&mut h, r.engine_version, &r.env_name, cfg, active_horizons);
-    h.write_policy(&cfg.policy);
-    h.write_u64(cfg.seed);
+    digest_write!(h; policy: &cfg.policy, u64: cfg.seed);
     if cfg.continuous {
         h.write_u8(1);
     }
-    h.write_str(&r.entry_name);
-    h.write_u64(r.num_bins as u64);
-    h.write_f64s(&[r.detect_ece, r.detect_brier, r.detect_aurc]);
-    h.write_u64(r.detect_samples);
-    h.write_opt_f64s(&[r.forecast_ece_mean, r.forecast_brier_mean]);
-    h.write_f64(r.forecast_horizon_coverage);
-    h.write_u64(r.forecast_samples);
-    h.write_opt_f64(r.ood_auroc);
-    h.write_f64s(&[
-        r.prior_mismatch_temporal_map50,
-        r.prior_mismatch_stateless_map50,
-        r.prior_mismatch_delta_map50,
-    ]);
+    digest_write!(h;
+        str: &r.entry_name, u64: r.num_bins as u64,
+        f64s: &[r.detect_ece, r.detect_brier, r.detect_aurc], u64: r.detect_samples,
+        opt_f64s: &[r.forecast_ece_mean, r.forecast_brier_mean], f64: r.forecast_horizon_coverage,
+        u64: r.forecast_samples, opt_f64: r.ood_auroc,
+        f64s: &[r.prior_mismatch_temporal_map50, r.prior_mismatch_stateless_map50, r.prior_mismatch_delta_map50]
+    );
     h.finish_hex()
 }

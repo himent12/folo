@@ -11,6 +11,10 @@ fn d(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetecti
     BenchDetection { class, score, x1, y1, x2, y2 }
 }
 
+fn sample(truths: Vec<BBox>, detections: Vec<BenchDetection>) -> Sample {
+    Sample { truths, detections }
+}
+
 fn close(a: f32, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a as f64 - b).abs() < 1e-6
 }
@@ -18,38 +22,34 @@ fn close(a: f32, b: f64) -> bool {
 fn row_truths(n: usize) -> Vec<BBox> {
     (0..n).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect()
 }
-
-fn row_dets(n: usize, score: f32, offset: f32) -> Vec<BenchDetection> {
+fn row_dets(n: usize, score: f32, off: f32) -> Vec<BenchDetection> {
     (0..n)
-        .map(|i| {
-            d(0, score, offset + i as f32 * 20.0, offset, offset + i as f32 * 20.0 + 10.0, offset + 10.0)
-        })
+        .map(|i| d(0, score, off + i as f32 * 20.0, off, off + i as f32 * 20.0 + 10.0, off + 10.0))
         .collect()
 }
-
 fn three_images() -> Vec<Sample> {
     vec![
-        Sample {
-            truths: vec![t(0, 0.0, 0.0, 10.0, 10.0), t(0, 20.0, 0.0, 30.0, 10.0)],
-            detections: vec![
+        sample(
+            vec![t(0, 0.0, 0.0, 10.0, 10.0), t(0, 20.0, 0.0, 30.0, 10.0)],
+            vec![
                 d(0, 0.95, 0.0, 0.0, 10.0, 9.0),
                 d(0, 0.85, 20.0, 0.0, 30.0, 7.0),
                 d(0, 0.55, 0.0, 0.0, 10.0, 10.0),
             ],
-        },
-        Sample {
-            truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-            detections: vec![d(0, 0.75, 50.0, 50.0, 60.0, 60.0), d(0, 0.65, 0.0, 0.0, 10.0, 6.0)],
-        },
-        Sample {
-            truths: vec![t(0, 0.0, 0.0, 10.0, 10.0), t(0, 20.0, 0.0, 30.0, 10.0)],
-            detections: vec![d(0, 0.35, 0.0, 0.0, 10.0, 8.0), d(0, 0.05, 20.0, 0.0, 30.0, 10.0)],
-        },
+        ),
+        sample(
+            vec![t(0, 0.0, 0.0, 10.0, 10.0)],
+            vec![d(0, 0.75, 50.0, 50.0, 60.0, 60.0), d(0, 0.65, 0.0, 0.0, 10.0, 6.0)],
+        ),
+        sample(
+            vec![t(0, 0.0, 0.0, 10.0, 10.0), t(0, 20.0, 0.0, 30.0, 10.0)],
+            vec![d(0, 0.35, 0.0, 0.0, 10.0, 8.0), d(0, 0.05, 20.0, 0.0, 30.0, 10.0)],
+        ),
     ]
 }
 
 fn all_right(n: usize) -> Vec<Sample> {
-    vec![Sample { truths: row_truths(n), detections: row_dets(n, 0.8, 0.0) }]
+    vec![sample(row_truths(n), row_dets(n, 0.8, 0.0))]
 }
 
 fn plan(conditions: &[(&str, &[u8], f32)]) -> BenchPlan {
@@ -226,28 +226,25 @@ fn empty_bad_inputs_matching_outcome_and_labels() {
         d(0, 0.9, 0.0, 0.0, 0.0, 0.0),
         d(3, 0.9, 0.0, 0.0, 10.0, 10.0),
     ]);
-    assert_eq!(evaluate(&bad, 1, true, 0), evaluate(&good, 1, true, 0));
-    assert_eq!(map(&bad, 1, true), map(&good, 1, true));
-    assert_eq!(outcome(&bad[1], 1, true, 0.0), outcome(&good[1], 1, true, 0.0));
-    assert_eq!(evaluate(&good, 0, true, 0).accuracy.map50_95, 0.0);
+    assert_eq!(
+        (evaluate(&bad, 1, true, 0), map(&bad, 1, true)),
+        (evaluate(&good, 1, true, 0), map(&good, 1, true))
+    );
+    assert_eq!(
+        (outcome(&bad[1], 1, true, 0.0), evaluate(&good, 0, true, 0).accuracy.map50_95),
+        (outcome(&good[1], 1, true, 0.0), 0.0)
+    );
 
     // Per-class matching & IoU 0.5 boundary.
-    let cls = Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0), t(1, 20.0, 0.0, 30.0, 10.0)],
-        detections: vec![d(1, 0.9, 0.0, 0.0, 10.0, 10.0), d(1, 0.8, 20.0, 0.0, 30.0, 10.0)],
-    };
-    assert_eq!((outcome(&cls, 2, true, 0.0).missed, outcome(&cls, 2, true, 0.0).wrong), (1, 1));
+    let cls = sample(
+        vec![t(0, 0.0, 0.0, 10.0, 10.0), t(1, 20.0, 0.0, 30.0, 10.0)],
+        vec![d(1, 0.9, 0.0, 0.0, 10.0, 10.0), d(1, 0.8, 20.0, 0.0, 30.0, 10.0)],
+    );
+    let oc = outcome(&cls, 2, true, 0.0);
+    assert_eq!((oc.missed, oc.wrong), (1, 1));
     let at_h = |h| {
-        outcome(
-            &Sample {
-                truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-                detections: vec![d(0, 1.0, 0.0, 0.0, 10.0, h)],
-            },
-            1,
-            true,
-            0.0,
-        )
-        .wrong
+        outcome(&sample(vec![t(0, 0.0, 0.0, 10.0, 10.0)], vec![d(0, 1.0, 0.0, 0.0, 10.0, h)]), 1, true, 0.0)
+            .wrong
     };
     assert_eq!((at_h(5.0), at_h(4.0)), (0, 1));
 
@@ -255,22 +252,21 @@ fn empty_bad_inputs_matching_outcome_and_labels() {
     let s0 = &good[0];
     let o = outcome(s0, 1, true, 0.5);
     assert_eq!((o.missed, o.wrong, o.detections.len()), (0, 1, 3));
-    assert_eq!(outcome(s0, 1, true, 0.9).missed, 1);
-    assert_eq!(outcome(s0, 1, false, 1.0).detections.len(), 3);
+    assert_eq!((outcome(s0, 1, true, 0.9).missed, outcome(s0, 1, false, 1.0).detections.len()), (1, 3));
     assert_eq!(
         labels(&s0.detections, 1, true, 0.8),
         vec![t(0, 0.0, 0.0, 10.0, 9.0), t(0, 20.0, 0.0, 30.0, 7.0)]
     );
     assert_eq!(labels(&s0.detections, 1, false, 0.99).len(), 3);
 
-    let ties = Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-        detections: vec![
+    let ties = sample(
+        vec![t(0, 0.0, 0.0, 10.0, 10.0)],
+        vec![
             d(0, 0.5, 0.0, 0.0, 10.0, 10.0),
             d(0, 0.5, 20.0, 0.0, 30.0, 10.0),
             d(0, 0.5, 40.0, 0.0, 50.0, 10.0),
         ],
-    };
+    );
     assert_eq!(
         outcome(&ties, 1, true, 0.5).detections.iter().map(|b| b.x1).collect::<Vec<_>>(),
         [0.0, 20.0, 40.0]
@@ -278,23 +274,18 @@ fn empty_bad_inputs_matching_outcome_and_labels() {
     assert_eq!(outcome(&ties, 1, true, f32::NAN).detections.len(), 0);
     assert!(labels(&ties.detections, 1, true, 1.01).is_empty());
     assert_eq!(outcome(&ties, 0, true, 0.0), Outcome { detections: vec![], missed: 0, wrong: 0 });
-    let clamp_s = Sample {
-        truths: vec![],
-        detections: vec![d(0, 7.0, 0.0, 0.0, 1.0, 1.0), d(0, -2.0, 0.0, 0.0, 1.0, 1.0)],
-    };
+    let clamp_s = sample(vec![], vec![d(0, 7.0, 0.0, 0.0, 1.0, 1.0), d(0, -2.0, 0.0, 0.0, 1.0, 1.0)]);
     assert_eq!(
         outcome(&clamp_s, 1, true, 0.0).detections.iter().map(|d| d.score).collect::<Vec<_>>(),
         [1.0, 0.0]
     );
 
-    let neg0 = Sample {
-        truths: vec![t(0, 0.0, 0.0, 10.0, 10.0)],
-        detections: vec![d(0, -0.0, 0.0, 0.0, 10.0, 10.0), d(0, 0.0, 20.0, 0.0, 30.0, 10.0)],
-    };
-    let pos0 = Sample {
-        truths: neg0.truths.clone(),
-        detections: vec![d(0, 0.0, 0.0, 0.0, 10.0, 10.0), d(0, 0.0, 20.0, 0.0, 30.0, 10.0)],
-    };
+    let neg0 = sample(
+        vec![t(0, 0.0, 0.0, 10.0, 10.0)],
+        vec![d(0, -0.0, 0.0, 0.0, 10.0, 10.0), d(0, 0.0, 20.0, 0.0, 30.0, 10.0)],
+    );
+    let pos0 =
+        sample(neg0.truths.clone(), vec![d(0, 0.0, 0.0, 0.0, 10.0, 10.0), d(0, 0.0, 20.0, 0.0, 30.0, 10.0)]);
     assert!(outcome(&neg0, 1, true, 0.0).detections.iter().all(|b| b.score.to_bits() == 0.0f32.to_bits()));
     assert_eq!(evaluate(&[neg0], 1, true, 7), evaluate(&[pos0], 1, true, 7));
 }
@@ -424,51 +415,31 @@ fn random_samples(n: usize, classes: u64, seed: u64) -> Vec<Sample> {
     let mut rng = folo_core::rng::Rng::seed(seed);
     (0..n)
         .map(|i| {
-            let truths: Vec<BBox> = if i % 7 == 0 {
-                vec![]
-            } else {
-                (0..4)
-                    .map(|_| {
-                        let (x, y) = (rng.uniform(0.0, 200.0), rng.uniform(0.0, 200.0));
-                        t(
-                            rng.below(classes) as u32,
-                            x,
-                            y,
-                            x + rng.uniform(10.0, 40.0),
-                            y + rng.uniform(10.0, 40.0),
-                        )
-                    })
-                    .collect()
-            };
-            let mut detections: Vec<BenchDetection> = truths
-                .iter()
-                .filter_map(|gt| {
-                    if rng.bernoulli(0.75) {
-                        Some(d(
-                            gt.class,
-                            rng.uniform(0.15, 0.99),
-                            gt.x1 + rng.uniform(-3.0, 3.0),
-                            gt.y1 + rng.uniform(-3.0, 3.0),
-                            gt.x2 + rng.uniform(-3.0, 3.0),
-                            gt.y2 + rng.uniform(-3.0, 3.0),
-                        ))
-                    } else {
-                        None
-                    }
+            let truths: Vec<BBox> = (0..if i % 7 == 0 { 0 } else { 4 })
+                .map(|_| {
+                    let (x, y) = (rng.uniform(0.0, 200.0), rng.uniform(0.0, 200.0));
+                    t(
+                        rng.below(classes) as u32,
+                        x,
+                        y,
+                        x + rng.uniform(10.0, 40.0),
+                        y + rng.uniform(10.0, 40.0),
+                    )
                 })
                 .collect();
-            for _ in 0..8 {
-                let (x, y) = (rng.uniform(0.0, 200.0), rng.uniform(0.0, 200.0));
-                detections.push(d(
-                    rng.below(classes) as u32,
-                    rng.uniform(0.01, 0.8),
-                    x,
-                    y,
-                    x + 20.0,
-                    y + 20.0,
-                ));
+            let mut detections = Vec::new();
+            for gt in &truths {
+                if rng.bernoulli(0.75) {
+                    let score = rng.uniform(0.15, 0.99);
+                    let mut j = |v: f32| v + rng.uniform(-3.0, 3.0);
+                    detections.push(d(gt.class, score, j(gt.x1), j(gt.y1), j(gt.x2), j(gt.y2)));
+                }
             }
-            Sample { truths, detections }
+            detections.extend((0..8).map(|_| {
+                let (x, y) = (rng.uniform(0.0, 200.0), rng.uniform(0.0, 200.0));
+                d(rng.below(classes) as u32, rng.uniform(0.01, 0.8), x, y, x + 20.0, y + 20.0)
+            }));
+            sample(truths, detections)
         })
         .collect()
 }

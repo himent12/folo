@@ -13,7 +13,9 @@ use folo_vision::model::v2::FoloV2Model;
 use folo_vision::preset::{file_has_coco_fit, propagate_coco_fit};
 use serde_json::json;
 
-use crate::error::{FfiError, FfiResult, check_non_empty_path, read_model_file, to_json, validate_imgsz};
+use crate::error::{
+    FfiError, FfiResult, check_non_empty_path, ensure_ffi, read_model_file, to_json, validate_imgsz,
+};
 use crate::options::ExportOptions;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,11 +124,8 @@ pub(crate) fn export_model(
 ) -> FfiResult<String> {
     check_non_empty_path(model_path, "model_path")?;
     check_non_empty_path(output_path, "output_path")?;
-    if std::fs::metadata(output_path).is_ok_and(|m| m.is_dir()) {
-        return Err(FfiError::invalid_config(format!(
-            "output_path {} is a directory, not a file",
-            output_path.display()
-        )));
+    ensure_ffi! {
+        !std::fs::metadata(output_path).is_ok_and(|m| m.is_dir()) => FfiError::invalid_config(format!("output_path {} is a directory, not a file", output_path.display()));
     }
 
     let format = ExportFormat::parse(format_str)?;
@@ -154,16 +153,10 @@ pub(crate) fn export_model(
         }
     }
 
-    if axes.batch && opts.batch.is_some() {
-        return Err(FfiError::invalid_config(
-            "options `batch` and `dynamic` / `dynamic_batch` are mutually exclusive",
-        ));
-    }
-    if opts.batch == Some(0) {
-        return Err(FfiError::invalid_config("option `batch` must be at least 1"));
-    }
-    if opts.max_det == Some(0) {
-        return Err(FfiError::invalid_config("option `max_det` must be at least 1"));
+    ensure_ffi! {
+        !(axes.batch && opts.batch.is_some()) => FfiError::invalid_config("options `batch` and `dynamic` / `dynamic_batch` are mutually exclusive");
+        opts.batch != Some(0) => FfiError::invalid_config("option `batch` must be at least 1");
+        opts.max_det != Some(0) => FfiError::invalid_config("option `max_det` must be at least 1");
     }
     if let Some(sz) = opts.imgsz
         && onnx
@@ -246,12 +239,13 @@ pub(crate) fn export_model(
         return to_json(&out);
     }
 
-    if format == ExportFormat::Weights && meta.fused {
-        return Err(FfiError::invalid_config(format!(
+    ensure_ffi!(
+        !(format == ExportFormat::Weights && meta.fused),
+        FfiError::invalid_config(format!(
             "{} is already fused (Conv+BN folded) and cannot be exported as unfused `weights`",
             model_path.display()
-        )));
-    }
+        )),
+    );
     let dtype = if format == ExportFormat::FoloF16 { FloatDType::F16 } else { FloatDType::F32 };
     let fused = format != ExportFormat::Weights;
     let mut out_meta = meta.clone();

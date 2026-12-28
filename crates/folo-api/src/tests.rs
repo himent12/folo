@@ -29,18 +29,11 @@ fn unknown_enums_additive_fields_and_events() {
 
     let m: Model = serde_json::from_str(OLD_MODEL).unwrap();
     assert_eq!((m.head, m.trained_with, m.precision, m.fused, m.v2), (Head::O2m, None, None, None, None));
-    let mv = serde_json::to_value(&m).unwrap();
-    assert!(
-        mv["head"] == "o2m"
-            && mv["trained_with"].is_null()
-            && mv.get("precision").is_none()
-            && mv.get("fused").is_none()
-            && mv.get("v2").is_none()
-    );
+    let mv = test_util::assert_omits_keys(&m, &["precision", "fused", "v2"]);
+    assert!(mv["head"] == "o2m" && mv["trained_with"].is_null());
     let compact_v2 = ModelV2Config::compact_default();
-    let cv2 = serde_json::to_value(compact_v2).unwrap();
     assert_eq!(
-        cv2,
+        serde_json::to_value(compact_v2).unwrap(),
         json!({ "spec": 3, "plus": false, "iou_head": false, "spd_stem": true, "fullpad": true })
     );
     let frontier_v2 = ModelV2Config {
@@ -68,10 +61,7 @@ fn unknown_enums_additive_fields_and_events() {
 
     let c: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
     assert_eq!((c.epochs, c.arch, c.device.as_str()), (100, Arch::N, "auto"));
-    let cv = serde_json::to_value(&c).unwrap();
-    for k in ["cos_lr", "patience", "lrf", "warmup_epochs"] {
-        assert!(cv.get(k).is_none(), "optional `{k}` must be omitted");
-    }
+    test_util::assert_omits_keys(&c, &["cos_lr", "patience", "lrf", "warmup_epochs"]);
 
     let eb = ErrorBody { error: ApiError { code: "x".into(), message: "y".into(), hint: None } };
     assert_eq!(serde_json::to_string(&eb).unwrap(), r#"{"error":{"code":"x","message":"y","hint":null}}"#);
@@ -149,29 +139,15 @@ fn inference_preset_and_profile_wire_compatibility() {
     }))
     .unwrap();
     assert_eq!(
-        (
-            eff.preset,
-            eff.task,
-            eff.multi_label,
-            eff.nms_kind.as_str(),
-            eff.nms_sigma,
-            eff.refine_edges,
-            eff.fusion_iou,
-            eff.iou_alpha
-        ),
-        (None, InferenceTask::Predict, false, "standard", None, false, 0.75, 0.5)
+        (eff.preset, eff.task, eff.multi_label, eff.nms_kind.as_str()),
+        (None, InferenceTask::Predict, false, "standard")
     );
-    let eff_v = serde_json::to_value(&eff).unwrap();
-    for k in ["preset", "nms_sigma", "overrides", "notes"] {
-        assert!(eff_v.get(k).is_none(), "optional `{k}` should be omitted when empty");
-    }
+    assert_eq!((eff.nms_sigma, eff.refine_edges, eff.fusion_iou, eff.iou_alpha), (None, false, 0.75, 0.5));
+    test_util::assert_omits_keys(&eff, &["preset", "nms_sigma", "overrides", "notes"]);
 
     let mut eff_gauss = eff.clone();
-    eff_gauss.nms_kind = "soft_gaussian".into();
-    eff_gauss.nms_sigma = Some(0.4);
-    let eff_gauss_rt: EffectiveInference =
-        serde_json::from_str(&serde_json::to_string(&eff_gauss).unwrap()).unwrap();
-    assert_eq!(eff_gauss_rt.nms_sigma, Some(0.4));
+    (eff_gauss.nms_kind, eff_gauss.nms_sigma) = ("soft_gaussian".into(), Some(0.4));
+    assert_eq!(test_util::assert_roundtrip(&eff_gauss).nms_sigma, Some(0.4));
 
     // Sub-0.05 ms profile latencies must preserve comparison precision so wire `median_ms` never contradicts `meets_budget`.
     let sub_ms_entry = PresetProfileEntry {
@@ -189,23 +165,19 @@ fn inference_preset_and_profile_wire_compatibility() {
         meets_budget: Some(false),
     };
     let entry_v = serde_json::to_value(&sub_ms_entry).unwrap();
-    assert!(
-        entry_v["median_ms"].as_f64().unwrap() > 0.01002,
-        "serialized median_ms must not round down below budget 0.01002: {entry_v}"
-    );
-    assert_eq!(entry_v["meets_budget"], json!(false));
+    assert!(entry_v["median_ms"].as_f64().unwrap() > 0.01002 && entry_v["meets_budget"] == json!(false));
 
     let req: InferenceProfileRequest = serde_json::from_str("{}").unwrap();
-    assert_eq!(req, InferenceProfileRequest::default());
-    assert_eq!(serde_json::to_string(&req).unwrap(), "{}");
+    assert_eq!(
+        (req, serde_json::to_string(&InferenceProfileRequest::default()).unwrap().as_str()),
+        (InferenceProfileRequest::default(), "{}")
+    );
 
     let rep: InferenceProfileReport = serde_json::from_value(json!({
         "arch": "folo-n", "device": "cpu", "precision": "f32",
         "probe_size": { "width": 640, "height": 480 }, "probe_source": "synthetic",
-        "warmup": 3, "repeats": 10, "presets": [],
-        "recommended": "balanced", "selected": "balanced", "reason": "ok"
-    }))
-    .unwrap();
+        "warmup": 3, "repeats": 10, "presets": [], "recommended": "balanced", "selected": "balanced", "reason": "ok"
+    })).unwrap();
     assert_eq!(
         (rep.model_id, rep.task, rep.overridden, rep.meets_budget),
         (None, InferenceTask::Predict, false, None)
@@ -214,12 +186,10 @@ fn inference_preset_and_profile_wire_compatibility() {
     // Legacy PredictResponse and ValReport without `effective` deserialize cleanly and omit `effective` when None.
     let old_pred: PredictResponse = serde_json::from_value(json!({
         "model_id": "m_1", "image": { "width": 640, "height": 480 }, "boxes": [],
-        "timing": { "preprocess_ms": 0.5, "inference_ms": 2.0, "postprocess_ms": 0.2, "total_ms": 2.7 },
-        "device": "cpu"
-    }))
-    .unwrap();
+        "timing": { "preprocess_ms": 0.5, "inference_ms": 2.0, "postprocess_ms": 0.2, "total_ms": 2.7 }, "device": "cpu"
+    })).unwrap();
     assert!(old_pred.effective.is_none());
-    assert!(serde_json::to_value(&old_pred).unwrap().get("effective").is_none());
+    test_util::assert_omits_keys(&old_pred, &["effective"]);
 
     let old_val: ValReport = serde_json::from_value(json!({
         "model_id": "m_1", "dataset_id": "ds_1", "split": "val", "imgsz": 640, "images": 10,
@@ -228,7 +198,7 @@ fn inference_preset_and_profile_wire_compatibility() {
     }))
     .unwrap();
     assert!(old_val.effective.is_none());
-    assert!(serde_json::to_value(&old_val).unwrap().get("effective").is_none());
+    test_util::assert_omits_keys(&old_val, &["effective"]);
 }
 
 #[cfg(feature = "schema")]

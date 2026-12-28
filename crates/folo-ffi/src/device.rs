@@ -8,7 +8,7 @@ use folo_gpu::{AdapterSummary, GpuContext, GpuOptions};
 use folo_vision::predict::{Precision, f16_unavailable};
 use serde::Serialize;
 
-use crate::error::{FfiError, FfiResult, lock_unpoisoned};
+use crate::error::{FfiError, FfiResult, ensure_ffi, lock_unpoisoned};
 
 /// Requested compute precision (`f32`, `f16`, or `int8`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,7 +33,7 @@ impl RequestedPrecision {
 }
 
 /// One device entry returned by `folo_devices_json`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct DeviceEntry {
     pub(crate) id: String,
     pub(crate) kind: &'static str,
@@ -93,37 +93,33 @@ pub(crate) fn rank_and_dedup_gpus(
     let mut physical: Vec<AdapterSummary> =
         raw.into_iter().filter(|a| a.device_type != "Cpu" && api_backend_supported(&a.backend)).collect();
 
+    let model_key = |a: &AdapterSummary| (a.vendor, a.device, a.name.clone());
     // Find the best backend available for each (vendor, device, name) hardware model.
     // If an active gpu:0 or numeric adapter filter explicitly picks a specific backend for that model,
     // prefer that backend so it stays representable without duplicate backend views.
     let mut best_backend: HashMap<(u32, u32, String), String> = HashMap::new();
     for a in &physical {
-        let key = (a.vendor, a.device, a.name.clone());
-        match best_backend.get(&key) {
-            Some(cur) if backend_rank(cur) <= backend_rank(&a.backend) => {}
-            _ => {
-                best_backend.insert(key, a.backend.clone());
-            }
+        let key = model_key(a);
+        if best_backend.get(&key).is_none_or(|cur| backend_rank(&a.backend) < backend_rank(cur)) {
+            best_backend.insert(key, a.backend.clone());
         }
     }
 
     // If an active gpu:0 context already exists or numeric filter points to a specific adapter index,
     // ensure its backend is chosen for its hardware model.
-    if let Some(active) = active_gpu0
-        && active.device_type != "Cpu"
-        && api_backend_supported(&active.backend)
-    {
-        best_backend.insert((active.vendor, active.device, active.name.clone()), active.backend.clone());
-    } else if let Some(filter) = adapter_filter.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(idx) = filter.parse::<usize>()
-        && let Some(target) = physical.iter().find(|a| a.index == idx)
-    {
-        best_backend.insert((target.vendor, target.device, target.name.clone()), target.backend.clone());
+    let filter = adapter_filter.map(str::trim).filter(|s| !s.is_empty());
+    let forced =
+        active_gpu0.filter(|a| a.device_type != "Cpu" && api_backend_supported(&a.backend)).or_else(|| {
+            filter
+                .and_then(|f| f.parse::<usize>().ok())
+                .and_then(|idx| physical.iter().find(|a| a.index == idx))
+        });
+    if let Some(target) = forced {
+        best_backend.insert(model_key(target), target.backend.clone());
     }
 
     // Keep ALL physical cards that match their model's chosen backend (preserving identical multi-GPUs!).
-    physical
-        .retain(|a| best_backend.get(&(a.vendor, a.device, a.name.clone())).is_some_and(|b| b == &a.backend));
+    physical.retain(|a| best_backend.get(&model_key(a)).is_some_and(|b| b == &a.backend));
     physical.sort_by_key(adapter_rank);
 
     // Move the active gpu:0 (or FOLO_GPU_ADAPTER match) to ordinal 0 so gpu:0 matches folo_gpu::init().
@@ -132,7 +128,7 @@ pub(crate) fn rank_and_dedup_gpus(
             .iter()
             .position(|a| a.index == active.index)
             .or_else(|| physical.iter().position(|a| a.name == active.name && a.backend == active.backend))
-    } else if let Some(filter) = adapter_filter.map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(filter) = filter {
         if let Ok(idx) = filter.parse::<usize>() {
             physical.iter().position(|a| a.index == idx)
         } else {
@@ -153,9 +149,7 @@ pub(crate) fn rank_and_dedup_gpus(
         None
     };
 
-    if let Some(pos) = primary_pos
-        && pos > 0
-    {
+    if let Some(pos) = primary_pos.filter(|&p| p > 0) {
         let chosen = physical.remove(pos);
         physical.insert(0, chosen);
     }
@@ -184,15 +178,11 @@ pub(crate) fn devices_report() -> DevicesReport {
     devices.push(DeviceEntry {
         id: "cpu".into(),
         kind: "cpu",
-        ordinal: None,
         name: "CPU".into(),
         backend: "cpu".into(),
-        device_type: None,
-        memory_bytes: None,
-        shader_f16: false,
-        tensor_cores: false,
         int8_kernel: Some(folo_core::cpu::q8::kernel_name().into()),
         int8_fast: Some(folo_core::cpu::q8::uses_vnni()),
+        ..Default::default()
     });
     for (ordinal, a) in gpus.iter().enumerate() {
         devices.push(DeviceEntry {
@@ -205,8 +195,7 @@ pub(crate) fn devices_report() -> DevicesReport {
             memory_bytes: (a.memory_bytes > 0).then_some(a.memory_bytes),
             shader_f16: a.shader_f16,
             tensor_cores: a.tensor_cores,
-            int8_kernel: None,
-            int8_fast: None,
+            ..Default::default()
         });
     }
     let default_device = if !gpus.is_empty() { "gpu:0".into() } else { "cpu".into() };
@@ -274,11 +263,12 @@ pub(crate) fn resolve_target(
 ) -> FfiResult<ResolvedTarget> {
     let norm = device_spec.trim().to_ascii_lowercase();
     if precision == RequestedPrecision::Int8 {
-        if !matches!(norm.as_str(), "" | "auto" | "cpu") {
-            return Err(FfiError::invalid_config(format!(
+        ensure_ffi!(
+            matches!(norm.as_str(), "" | "auto" | "cpu"),
+            FfiError::invalid_config(format!(
                 "precision `int8` runs on the CPU, not device `{device_spec}`; pass device `cpu` or `auto`"
-            )));
-        }
+            )),
+        );
         return Ok(ResolvedTarget {
             device: Device::Cpu,
             precision: Precision::F32,

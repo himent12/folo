@@ -21,8 +21,12 @@ macro_rules! rc {
     ($call:expr, $st:ident) => {
         assert_eq!(unsafe { $call }, FoloStatus::$st.code());
     };
+    ($call:expr, $st:ident, null $out:expr) => {
+        rc!($call, $st);
+        assert!($out.is_null());
+    };
     ($call:expr, $st:ident, $code:literal) => {
-        assert_eq!(unsafe { $call }, FoloStatus::$st.code());
+        rc!($call, $st);
         assert_eq!(last_err().1.as_deref(), Some($code));
     };
 }
@@ -97,27 +101,21 @@ fn null_pointers_invalid_utf8_and_invalid_handles() {
     rc!(folo_tracker_reset(det.cast::<FoloTracker>()), InvalidHandle);
     rc!(folo_tracker_update(det.cast::<FoloTracker>(), ptr::null(), 0, &mut list), InvalidHandle);
 
-    // Freeing detector and tracker twice and using after free
+    // Freeing detector and tracker twice and using after free, plus NULL frees on all result/string types.
     unsafe {
         folo_detector_free(det);
         folo_detector_free(det); // double-free safe
         folo_detector_free(ptr::null_mut());
-    }
-    rc!(folo_detector_info_json(det, &mut json_ptr), InvalidHandle);
-    unsafe {
         folo_tracker_free(trk);
         folo_tracker_free(trk);
         folo_tracker_free(ptr::null_mut());
-    }
-    rc!(folo_tracker_reset(trk), InvalidHandle);
-
-    // NULL frees on all result/string types are safe no-ops
-    unsafe {
         folo_prediction_free(ptr::null_mut());
         folo_batch_prediction_free(ptr::null_mut());
         folo_track_list_free(ptr::null_mut());
         folo_string_free(ptr::null_mut());
     }
+    rc!(folo_detector_info_json(det, &mut json_ptr), InvalidHandle);
+    rc!(folo_tracker_reset(trk), InvalidHandle);
     folo_clear_error();
     assert_eq!(last_err(), (None, None));
 }
@@ -139,19 +137,7 @@ fn buffer_overflow_bad_options_and_export_null_validation() {
     let mut pred: *mut FoloPrediction = ptr::null_mut();
 
     // Overflowing dimensions & mismatched RGB / RGBA byte length
-    rc!(
-        folo_detector_predict_rgb(
-            d,
-            sample.as_ptr(),
-            sample.len(),
-            u32::MAX,
-            u32::MAX,
-            ptr::null(),
-            &mut pred
-        ),
-        InvalidImage
-    );
-    assert!(pred.is_null());
+    rc!(folo_detector_predict_rgb(d, sample.as_ptr(), sample.len(), u32::MAX, u32::MAX, ptr::null(), &mut pred), InvalidImage, null pred);
     rc!(folo_detector_predict_rgb(d, sample.as_ptr(), 10, 2, 2, ptr::null(), &mut pred), InvalidImage);
     rc!(folo_detector_predict_rgba(d, sample.as_ptr(), 12, 2, 2, ptr::null(), &mut pred), InvalidImage);
 
@@ -163,7 +149,7 @@ fn buffer_overflow_bad_options_and_export_null_validation() {
         width: 2,
         height: 2,
         channels: 3,
-        stride_bytes: 4, // smaller than 2 * 3 = 6
+        stride_bytes: 4,
     };
     rc!(folo_detector_predict_image(d, &bad_view, ptr::null(), &mut pred), InvalidImage);
 
@@ -188,27 +174,19 @@ fn buffer_overflow_bad_options_and_export_null_validation() {
     let huge_counts: &[usize] =
         if usize::BITS >= 64 { &[1, 1usize << 40, usize::MAX] } else { &[1, usize::MAX] };
     for &cnt in huge_counts {
-        rc!(folo_detector_predict_batch_files(d, ptr::null(), cnt, ptr::null(), &mut batch), NullPointer);
-        assert!(batch.is_null());
-        rc!(folo_detector_predict_batch_rgb(d, ptr::null(), cnt, ptr::null(), &mut batch), NullPointer);
-        assert!(batch.is_null());
+        rc!(folo_detector_predict_batch_files(d, ptr::null(), cnt, ptr::null(), &mut batch), NullPointer, null batch);
+        rc!(folo_detector_predict_batch_rgb(d, ptr::null(), cnt, ptr::null(), &mut batch), NullPointer, null batch);
     }
     // Non-NULL array with overflowing count must return InvalidConfig (never panic or abort).
     let dummy_path_ptr: *const c_char = model_c.as_ptr();
-    rc!(
-        folo_detector_predict_batch_files(d, &dummy_path_ptr, usize::MAX, ptr::null(), &mut batch),
-        InvalidConfig
-    );
-    assert!(batch.is_null());
-    rc!(folo_detector_predict_batch_rgb(d, &bad_view, usize::MAX, ptr::null(), &mut batch), InvalidConfig);
-    assert!(batch.is_null());
+    rc!(folo_detector_predict_batch_files(d, &dummy_path_ptr, usize::MAX, ptr::null(), &mut batch), InvalidConfig, null batch);
+    rc!(folo_detector_predict_batch_rgb(d, &bad_view, usize::MAX, ptr::null(), &mut batch), InvalidConfig, null batch);
 
     // Profile bad options must fail BEFORE touching disk (even when image_path does not exist).
     let mut prof: *mut c_char = ptr::null_mut();
     let bad_budget = cstr(r#"{"budget_ms":-1.0}"#);
     let missing_path = path_cstr(&dir.join("does-not-exist.png"));
-    rc!(folo_detector_profile_file(d, missing_path.as_ptr(), bad_budget.as_ptr(), &mut prof), InvalidConfig);
-    assert!(prof.is_null());
+    rc!(folo_detector_profile_file(d, missing_path.as_ptr(), bad_budget.as_ptr(), &mut prof), InvalidConfig, null prof);
     rc!(folo_detector_profile_rgb(d, ptr::null(), 3, 1, 1, ptr::null(), &mut prof), NullPointer);
 
     // Tracker update NULL with num > 0

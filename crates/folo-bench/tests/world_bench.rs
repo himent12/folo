@@ -6,7 +6,7 @@ mod common;
 use std::cell::Cell;
 use std::fmt::Debug;
 
-use common::{assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, in_pool};
+use common::{assert_close_f64, assert_json_roundtrip, bad_cfgs, in_pool};
 use folo_bench::world::{
     ConstantActionEntry, CopyLastEntry, HORIZON_ANCHORS, MAX_PSNR_DB, NoForkEntry, NoisyOracleEntry,
     OracleEnvEntry, WORLD_BENCH_ENGINE_VERSION, WorldBenchConfig, WorldBenchError, WorldBenchReport,
@@ -23,7 +23,7 @@ fn fast_suite_config() -> WorldBenchConfig {
         counterfactual_pairs: 4,
         counterfactual_horizon: 6,
         seed: 2026,
-        ..WorldBenchConfig::default()
+        ..Default::default()
     }
 }
 
@@ -38,7 +38,7 @@ fn tiny_env_cfg(env: &str) -> WorldBenchConfig {
         counterfactual_horizon: 0,
         seed: 5,
         policy: PolicyKind::Expert,
-        ..WorldBenchConfig::default()
+        ..Default::default()
     }
 }
 
@@ -247,41 +247,14 @@ fn config_validation_and_static_json_safety() {
     assert_json_roundtrip(&base);
 
     let mut oracle = OracleEnvEntry::new();
-    assert_bad_cfgs(
-        &base,
-        &[
-            |c| c.envs.clear(),
-            |c| c.envs = vec!["pong".into()],
-            |c| c.envs = vec!["arena".into(), "Arena".into()],
-            |c| c.resolution = [31, 64],
-            |c| c.resolution = [64, 16],
-            |c| c.resolution = [1025, 64],
-            |c| {
-                c.resolution = [1024, 1024];
-                c.episodes_per_env = 50;
-                c.horizon = 100;
-            },
-            |c| {
-                c.resolution = [1024, 1024];
-                c.context_len = 1;
-                c.horizon = 1;
-                c.episodes_per_env = 1;
-                c.counterfactual_pairs = 1;
-                c.counterfactual_horizon = 80;
-            },
-            |c| c.context_len = 0,
-            |c| c.horizon = 0,
-            |c| c.episodes_per_env = 0,
-            |c| {
-                c.counterfactual_pairs = 2;
-                c.counterfactual_horizon = 0;
-            },
-            |c| c.policy = PolicyKind::Random { sticky_prob: -0.1 },
-            |c| c.policy = PolicyKind::Random { sticky_prob: f32::NAN },
-            |c| c.policy = PolicyKind::Mixed { expert_prob: 1.5, sticky_prob: 0.5, edge_probe_prob: 0.1 },
-        ],
-        |bad| evaluate_world_suite(bad, &mut oracle),
-        assert_world_config_err,
+    bad_cfgs!(&base, |bad| evaluate_world_suite(bad, &mut oracle), assert_world_config_err;
+        |c| c.envs.clear(), |c| c.envs = vec!["pong".into()], |c| c.envs = vec!["arena".into(), "Arena".into()];
+        |c| c.resolution = [31, 64], |c| c.resolution = [64, 16], |c| c.resolution = [1025, 64];
+        |c| { c.resolution = [1024, 1024]; c.episodes_per_env = 50; c.horizon = 100; };
+        |c| { c.resolution = [1024, 1024]; c.context_len = 1; c.horizon = 1; c.episodes_per_env = 1; c.counterfactual_pairs = 1; c.counterfactual_horizon = 80; };
+        |c| c.context_len = 0, |c| c.horizon = 0, |c| c.episodes_per_env = 0, |c| { c.counterfactual_pairs = 2; c.counterfactual_horizon = 0; };
+        |c| c.policy = PolicyKind::Random { sticky_prob: -0.1 }, |c| c.policy = PolicyKind::Random { sticky_prob: f32::NAN };
+        |c| c.policy = PolicyKind::Mixed { expert_prob: 1.5, sticky_prob: 0.5, edge_probe_prob: 0.1 };
     );
 
     let tiny = WorldBenchConfig {

@@ -12,18 +12,19 @@ use super::{
     ScenarioMultimodalMetrics,
 };
 use crate::omni::entries::frame_boxes_to_truths;
-use crate::omni::eval::{bbox_cmp, box_iou_f32, clip_box, eval_map50};
+use crate::omni::eval::{box_iou_f32, clip_box, eval_map50, match_dets_sorted};
 use crate::omni::{OmniBenchError, Result};
-use crate::world::report::{Digest128, all_finite, clean_f64, mean_opt_f64};
+use crate::world::report::{Digest128, all_finite, clean_f64, digest_write, mean_opt_f64};
+
+#[inline]
+fn sq(x: f64) -> f64 {
+    x * x
+}
 
 #[inline]
 fn opt_point_dist(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> f64 {
     match (a, b) {
-        (Some(pa), Some(pb)) => {
-            let dx = pa[0] - pb[0];
-            let dy = pa[1] - pb[1];
-            (dx * dx + dy * dy).sqrt()
-        }
+        (Some(pa), Some(pb)) => (sq(pa[0] - pb[0]) + sq(pa[1] - pb[1])).sqrt(),
         (None, None) => 0.0,
         _ => 1.0,
     }
@@ -42,10 +43,7 @@ fn embed_opt_centroid(c: Option<[f64; 2]>) -> [f64; 3] {
 
 #[inline]
 fn dist_sq_3d(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
+    sq(a[0] - b[0]) + sq(a[1] - b[1]) + sq(a[2] - b[2])
 }
 
 fn best_class0_centroid(clean_dets: &[Detection], resolution: [u32; 2]) -> Option<[f64; 2]> {
@@ -74,9 +72,7 @@ fn gt_class0_centroid(boxes: &[FrameBox]) -> Option<[f64; 2]> {
 }
 
 fn check_len(got: usize, want: usize, what: impl std::fmt::Display) -> Result<()> {
-    if got != want {
-        return Err(OmniBenchError::Entry(format!("{what}: got {got}, expected {want}")));
-    }
+    crate::ensure!(got == want, OmniBenchError::Entry(format!("{what}: got {got}, expected {want}")));
     Ok(())
 }
 
@@ -92,12 +88,13 @@ fn validate_prediction(
         if let Some(ref frames) = branch.step_frames {
             check_len(frames.len(), horizon, format_args!("branch {k} frames"))?;
             for (h, img) in frames.iter().enumerate() {
-                if [img.width, img.height] != resolution {
-                    return Err(OmniBenchError::Entry(format!(
+                crate::ensure!(
+                    [img.width, img.height] == resolution,
+                    OmniBenchError::Entry(format!(
                         "branch {k} step {h} frame resolution {:?} != expected {resolution:?}",
                         [img.width, img.height]
-                    )));
-                }
+                    )),
+                );
             }
         }
     }
@@ -105,16 +102,16 @@ fn validate_prediction(
         check_len(ws.len(), num_futures, "weights len")?;
         let mut sum = 0.0f64;
         for (k, &w) in ws.iter().enumerate() {
-            if !w.is_finite() || w < 0.0 {
-                return Err(OmniBenchError::Entry(format!(
-                    "weights[{k}] must be finite and >= 0.0, got {w}"
-                )));
-            }
+            crate::ensure!(
+                w.is_finite() && w >= 0.0,
+                OmniBenchError::Entry(format!("weights[{k}] must be finite and >= 0.0, got {w}")),
+            );
             sum += w;
         }
-        if (sum - 1.0).abs() > 1e-6 {
-            return Err(OmniBenchError::Entry(format!("weights must sum to 1.0 (within 1e-6), got {sum}")));
-        }
+        crate::ensure!(
+            sum.is_finite() && (sum - 1.0).abs() <= 1e-6,
+            OmniBenchError::Entry(format!("weights must sum to 1.0 (within 1e-6), got {sum}")),
+        );
         Ok(ws.iter().map(|&w| w / sum).collect())
     } else {
         Ok(vec![1.0 / (num_futures as f64); num_futures])
@@ -135,48 +132,25 @@ fn branch_box_match_score(branch_dets: &[Vec<Detection>], gt_truths: &[Vec<Truth
     if h == 0 {
         return (0.0, 0.0);
     }
-    let mut f1_sum = 0.0f64;
-    let mut iou_sum = 0.0f64;
-    for step in 0..h {
-        let dets = &branch_dets[step];
-        let truths = &gt_truths[step];
+    let (mut f1_sum, mut iou_sum) = (0.0f64, 0.0f64);
+    for (dets, truths) in branch_dets[..h].iter().zip(&gt_truths[..h]) {
         if dets.is_empty() && truths.is_empty() {
-            f1_sum += 1.0;
-            iou_sum += 1.0;
+            (f1_sum, iou_sum) = (f1_sum + 1.0, iou_sum + 1.0);
             continue;
         }
         if dets.is_empty() || truths.is_empty() {
             continue;
         }
-        let mut order: Vec<usize> = (0..dets.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (da, db) = (&dets[a], &dets[b]);
-            db.score
-                .total_cmp(&da.score)
-                .then_with(|| da.class.cmp(&db.class))
-                .then_with(|| bbox_cmp(&da.bbox, &db.bbox))
-        });
-        let mut used = vec![false; truths.len()];
-        let mut tp = 0usize;
         let mut step_iou = 0.0f64;
-        for &di in &order {
-            let det = &dets[di];
-            let mut best_t: Option<(usize, f32)> = None;
-            for (ti, tr) in truths.iter().enumerate() {
-                if used[ti] || tr.class != det.class {
-                    continue;
-                }
-                let iou = box_iou_f32(det.bbox, tr.bbox);
-                if iou >= 0.50 && best_t.is_none_or(|(_, bi)| iou > bi) {
-                    best_t = Some((ti, iou));
-                }
-            }
-            if let Some((ti, iou)) = best_t {
-                used[ti] = true;
-                tp += 1;
-                step_iou += iou as f64;
-            }
-        }
+        let tp = match_dets_sorted(
+            dets,
+            truths,
+            None,
+            0.50f32,
+            |a, b| box_iou_f32(*a, *b),
+            |_, _, iou| step_iou += iou as f64,
+            |_| {},
+        );
         f1_sum += (2.0 * tp as f64) / ((dets.len() + truths.len()) as f64);
         iou_sum += step_iou / (truths.len() as f64);
     }
@@ -204,21 +178,18 @@ fn prepare_scenario_cases(
             let sample_seed = mix_seed(&[prefix_seed, 0x5341_4D50]);
             let prefix =
                 scenario.prefix_context_with(prefix_seed, cfg.resolution, cfg.context_len, cfg.horizon)?;
-            let n_modes = scenario.true_mode_probs().len();
-            let mut mode_final_centroids = Vec::with_capacity(n_modes);
-            for m in 0..n_modes {
-                let mb = scenario.realize_mode_boxes_with(prefix_seed, m, cfg.horizon)?;
-                mode_final_centroids.push(gt_class0_centroid(mb.last().expect("horizon >= 1")));
-            }
-            let mut realization_boxes = Vec::with_capacity(cfg.realizations_per_prefix);
-            for r_idx in 0..cfg.realizations_per_prefix {
-                let r_seed = mix_seed(&[prefix_seed, 0x5245_414C, r_idx as u64]);
-                realization_boxes.push(scenario.sample_ground_truth_boxes_with(
-                    prefix_seed,
-                    r_seed,
-                    cfg.horizon,
-                )?);
-            }
+            let mode_final_centroids = (0..scenario.true_mode_probs().len())
+                .map(|m| {
+                    let mb = scenario.realize_mode_boxes_with(prefix_seed, m, cfg.horizon)?;
+                    Ok(gt_class0_centroid(mb.last().expect("horizon >= 1")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let realization_boxes = (0..cfg.realizations_per_prefix)
+                .map(|r_idx| {
+                    let r_seed = mix_seed(&[prefix_seed, 0x5245_414C, r_idx as u64]);
+                    scenario.sample_ground_truth_boxes_with(prefix_seed, r_seed, cfg.horizon)
+                })
+                .collect::<Result<Vec<_>>>()?;
             Ok(PreparedPrefixCase { prefix, sample_seed, mode_final_centroids, realization_boxes })
         })
         .collect()
@@ -234,17 +205,10 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
     let true_probs = scenario.true_mode_probs();
     let active_mode_count = true_probs.iter().filter(|&&p| p > 0.0).count().max(1);
 
-    let mut min_ade_sum = 0.0f64;
-    let mut min_fde_sum = 0.0f64;
-    let mut crps_sum = 0.0f64;
-    let mut total_realizations = 0u64;
-
-    let mut coverage_sum = 0.0f64;
-    let mut brier_sum = 0.0f64;
-    let mut spread_sq_sum = 0.0f64;
-    let mut skill_sq_sum = 0.0f64;
-    let mut prefix_count = 0u64;
-
+    let (mut min_ade_sum, mut min_fde_sum, mut crps_sum, mut total_realizations) =
+        (0.0f64, 0.0f64, 0.0f64, 0u64);
+    let (mut coverage_sum, mut brier_sum, mut spread_sq_sum, mut skill_sq_sum, mut prefix_count) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64);
     let mut oracle_eval = Evaluator::new(NUM_SCENARIO_CLASSES);
 
     for case in &cases {
@@ -279,53 +243,40 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
 
         // Ensemble mean & spread in consistent 3-D presence embedding (missing branches are weighted
         // identically in both spread and ensemble-mean RMSE).
+        let phis: Vec<[f64; 3]> = final_centroids.iter().copied().map(embed_opt_centroid).collect();
         let mut ens_phi = [0.0f64; 3];
-        for (i, &c) in final_centroids.iter().enumerate() {
-            let phi = embed_opt_centroid(c);
-            ens_phi[0] += weights[i] * phi[0];
-            ens_phi[1] += weights[i] * phi[1];
-            ens_phi[2] += weights[i] * phi[2];
+        for (&w, &phi) in weights.iter().zip(&phis) {
+            for d in 0..3 {
+                ens_phi[d] += w * phi[d];
+            }
         }
-        let mut prefix_spread_sq = 0.0f64;
-        for (i, &c) in final_centroids.iter().enumerate() {
-            prefix_spread_sq += weights[i] * dist_sq_3d(embed_opt_centroid(c), ens_phi);
-        }
-        spread_sq_sum += prefix_spread_sq;
+        spread_sq_sum +=
+            weights.iter().zip(&phis).map(|(&w, &phi)| w * dist_sq_3d(phi, ens_phi)).sum::<f64>();
 
         // Mode coverage (positive-probability branches only) and multiclass Brier score.
-        let mut covered = vec![false; true_probs.len()];
-        let mut pred_mode_mass = vec![0.0f64; true_probs.len()];
-        let mut off_manifold_mass = 0.0f64;
-        for (i, &fc) in final_centroids.iter().enumerate() {
-            let mut best_mode: Option<(usize, f64)> = None;
-            for (m, &mc) in case.mode_final_centroids.iter().enumerate() {
-                if true_probs[m] <= 0.0 {
-                    continue;
-                }
-                let d = opt_point_dist(fc, mc);
-                if d <= cfg.mode_match_radius && best_mode.is_none_or(|(_, bd)| d < bd) {
-                    best_mode = Some((m, d));
-                }
-            }
+        let (mut covered, mut pred_mode_mass, mut off_manifold_mass) =
+            (vec![false; true_probs.len()], vec![0.0f64; true_probs.len()], 0.0f64);
+        for (&w, &fc) in weights.iter().zip(&final_centroids) {
+            let best_mode = case
+                .mode_final_centroids
+                .iter()
+                .enumerate()
+                .filter(|&(m, _)| true_probs[m] > 0.0)
+                .map(|(m, &mc)| (m, opt_point_dist(fc, mc)))
+                .filter(|&(_, d)| d <= cfg.mode_match_radius)
+                .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             if let Some((m, _)) = best_mode {
-                if weights[i] > 0.0 {
-                    covered[m] = true;
-                }
-                pred_mode_mass[m] += weights[i];
+                covered[m] |= w > 0.0;
+                pred_mode_mass[m] += w;
             } else {
-                off_manifold_mass += weights[i];
+                off_manifold_mass += w;
             }
         }
-        let covered_active =
-            covered.iter().zip(&true_probs).filter(|&(&is_cov, &p)| is_cov && p > 0.0).count();
-        coverage_sum += (covered_active as f64) / (active_mode_count as f64);
-
-        let mut brier = off_manifold_mass * off_manifold_mass;
-        for (q, p) in pred_mode_mass.iter().zip(&true_probs) {
-            let diff = q - p;
-            brier += diff * diff;
-        }
-        brier_sum += brier;
+        let covered_active = covered.iter().zip(&true_probs).filter(|&(&c, &p)| c && p > 0.0).count();
+        coverage_sum += covered_active as f64 / active_mode_count as f64;
+        // The fingerprint includes the exact score bits. Accumulate the off-manifold term first.
+        brier_sum +=
+            pred_mode_mass.iter().zip(&true_probs).fold(sq(off_manifold_mass), |sum, (q, p)| sum + sq(q - p));
 
         // Score every stochastic ground-truth realization against the K predicted futures.
         let mut prefix_skill_sq = 0.0f64;
@@ -335,53 +286,40 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
             let gt_truths: Vec<Vec<Truth>> =
                 gt_boxes.iter().map(|b| frame_boxes_to_truths(b, cfg.resolution)).collect();
 
-            let mut best_ade = f64::INFINITY;
-            let mut best_fde = f64::INFINITY;
-            let mut best_map_branch = 0usize;
+            let (mut best_ade, mut best_fde, mut best_map_branch, mut linear_term) =
+                (f64::INFINITY, f64::INFINITY, 0usize, 0.0f64);
             let mut best_map_key: Option<(f64, f64, f64)> = None;
-            let mut linear_term = 0.0f64;
 
             for i in 0..k {
-                let mut ade = 0.0f64;
-                for h in 0..cfg.horizon {
-                    ade += opt_point_dist(branch_centroids[i][h], gt_traj[h]);
-                }
-                ade /= cfg.horizon as f64;
-                if ade < best_ade {
-                    best_ade = ade;
-                }
+                let ade =
+                    (0..cfg.horizon).map(|h| opt_point_dist(branch_centroids[i][h], gt_traj[h])).sum::<f64>()
+                        / cfg.horizon as f64;
                 let fde = opt_point_dist(final_centroids[i], gt_final);
-                if fde < best_fde {
-                    best_fde = fde;
-                }
-                linear_term += weights[i] * fde;
+                (best_ade, best_fde, linear_term) =
+                    (best_ade.min(ade), best_fde.min(fde), linear_term + weights[i] * fde);
 
                 let (f1_50, avg_iou) = branch_box_match_score(&clean_dets[i], &gt_truths);
-                let better_map = best_map_key.is_none_or(|(bf1, biou, bade)| {
+                if best_map_key.is_none_or(|(bf1, biou, bade)| {
                     f1_50
                         .total_cmp(&bf1)
                         .then_with(|| avg_iou.total_cmp(&biou))
                         .then_with(|| bade.total_cmp(&ade))
                         .is_gt()
-                });
-                if better_map {
-                    best_map_key = Some((f1_50, avg_iou, ade));
-                    best_map_branch = i;
+                }) {
+                    (best_map_key, best_map_branch) = (Some((f1_50, avg_iou, ade)), i);
                 }
             }
 
             let raw_crps = linear_term - half_pair_term;
-            if !raw_crps.is_finite() {
-                return Err(OmniBenchError::Entry(
-                    "multimodal omni benchmark encountered non-finite CRPS energy score".into(),
-                ));
-            }
-            min_ade_sum += best_ade;
-            min_fde_sum += best_fde;
-            crps_sum += raw_crps.max(0.0);
-
+            crate::ensure!(
+                raw_crps.is_finite(),
+                OmniBenchError::Entry(
+                    "multimodal omni benchmark encountered non-finite CRPS energy score".into()
+                ),
+            );
+            (min_ade_sum, min_fde_sum, crps_sum) =
+                (min_ade_sum + best_ade, min_fde_sum + best_fde, crps_sum + raw_crps.max(0.0));
             prefix_skill_sq += dist_sq_3d(ens_phi, embed_opt_centroid(gt_final));
-
             for h in 0..cfg.horizon {
                 oracle_eval.add_image(&clean_dets[best_map_branch][h], &gt_truths[h]);
             }
@@ -421,30 +359,17 @@ macro_rules! impl_mm_fields {
 }
 impl_mm_fields!(ScenarioMultimodalMetrics, OmniMultimodalReport);
 
-fn compute_multimodal_fingerprint(cfg: &OmniMultimodalBenchConfig, report: &OmniMultimodalReport) -> String {
+fn compute_multimodal_fingerprint(cfg: &OmniMultimodalBenchConfig, r: &OmniMultimodalReport) -> String {
     let mut h = Digest128::new(0x0A1B_E4C4_5017_0909);
-    h.write_u32(OMNI_MULTIMODAL_BENCH_VERSION);
-    h.write_str(&report.entry_name);
-    h.write_u32s(&cfg.resolution);
-    h.write_u64s(&[
-        cfg.context_len as u64,
-        cfg.horizon as u64,
-        cfg.num_prefixes as u64,
-        cfg.realizations_per_prefix as u64,
-        cfg.num_futures as u64,
-        cfg.seed,
-    ]);
-    h.write_f64(cfg.mode_match_radius);
-    h.write_list(&cfg.scenarios, |h, s| {
-        h.write_str(s.name());
-        h.write_f64s(&s.true_mode_probs());
-    });
-    h.write_f64s(&report.fields());
-    h.write_opt_f64_u32tag(report.spread_skill_ratio);
-    for sc in &report.scenarios {
-        h.write_str(&sc.scenario);
-        h.write_f64s(&sc.fields());
-        h.write_opt_f64_u32tag(sc.spread_skill_ratio);
+    digest_write!(h;
+        u32: OMNI_MULTIMODAL_BENCH_VERSION, str: &r.entry_name, u32s: &cfg.resolution,
+        u64s: &[cfg.context_len as u64, cfg.horizon as u64, cfg.num_prefixes as u64, cfg.realizations_per_prefix as u64, cfg.num_futures as u64, cfg.seed],
+        f64: cfg.mode_match_radius,
+        list: &cfg.scenarios => |h, s| { h.write_str(s.name()); h.write_f64s(&s.true_mode_probs()); },
+        f64s: &r.fields(), opt_f64_u32: r.spread_skill_ratio
+    );
+    for sc in &r.scenarios {
+        digest_write!(h; str: &sc.scenario, f64s: &sc.fields(), opt_f64_u32: sc.spread_skill_ratio);
     }
     h.finish_hex()
 }
@@ -483,11 +408,12 @@ pub fn evaluate_omni_multimodal<E: MultimodalOmniEntry + ?Sized>(
             .scenarios
             .iter()
             .all(|s| all_finite(&s.fields()) && s.spread_skill_ratio.is_none_or(f64::is_finite));
-    if !all_ok {
-        return Err(OmniBenchError::Entry(
-            "multimodal omni benchmark report contains a non-finite floating-point value".into(),
-        ));
-    }
+    crate::ensure!(
+        all_ok,
+        OmniBenchError::Entry(
+            "multimodal omni benchmark report contains a non-finite floating-point value".into()
+        ),
+    );
     report.fingerprint = compute_multimodal_fingerprint(cfg, &report);
     Ok(report)
 }

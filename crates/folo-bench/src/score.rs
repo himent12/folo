@@ -70,46 +70,25 @@ const CHUNK: usize = 64;
 /// The stream of the benchmark's seed the bootstrap draws from.
 const BOOTSTRAP_STREAM: u64 = 0xB007_5742;
 
-/// One image of a run: its true boxes and what the contestant found, in the same pixel coordinates.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Sample {
-    /// The true boxes (under a condition: as [`crate::conditions::apply`] returns them).
-    pub truths: Vec<BBox>,
-    /// The contestant's detections.
-    pub detections: Vec<BenchDetection>,
-}
-
-/// The mAP pair of a set of images.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Map {
-    /// mAP@0.5.
-    pub map50: f32,
-    /// mAP@0.5:0.95.
-    pub map50_95: f32,
-}
-
-/// Everything measured on the unchanged images.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Evaluation {
-    /// mAP and the rest, with the bootstrap interval.
-    pub accuracy: BenchAccuracy,
-    /// `None` for an unscored contestant and when no detection reaches [`CALIBRATION_FLOOR`].
-    pub calibration: Option<BenchCalibration>,
-    /// Box quality of the right detections.
-    pub localization: BenchLocalization,
-    /// What its own labels would be worth.
-    pub self_labeling: BenchSelfLabeling,
-}
-
-/// One image of the failure gallery ([`folo_api::BenchEntryImage`] without the image).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Outcome {
-    /// The detections at or above the confidence, highest first (cleaned: see the module docs).
-    pub detections: Vec<BenchDetection>,
-    /// True boxes none of them matches.
-    pub missed: u32,
-    /// Detections that match no true box.
-    pub wrong: u32,
+crate::bench_structs! {
+    /// One image of a run: its true boxes and what the contestant found, in the same pixel coordinates.
+    @plain [Default] Sample {
+        pub truths: Vec<BBox> => "The true boxes (under a condition: as [`crate::conditions::apply`] returns them).",
+        pub detections: Vec<BenchDetection> => "The contestant's detections.",
+    }
+    /// The mAP pair of a set of images.
+    @plain [Copy, Default] Map { pub map50: f32 => "mAP@0.5.", pub map50_95: f32 => "mAP@0.5:0.95." }
+    /// Everything measured on the unchanged images.
+    @plain Evaluation {
+        pub accuracy: BenchAccuracy => "mAP and the rest, with the bootstrap interval.",
+        pub calibration: Option<BenchCalibration> => "`None` for an unscored contestant and when no detection reaches [`CALIBRATION_FLOOR`].",
+        pub localization: BenchLocalization => "Box quality of the right detections.", pub self_labeling: BenchSelfLabeling => "What its own labels would be worth.",
+    }
+    /// One image of the failure gallery ([`folo_api::BenchEntryImage`] without the image).
+    @plain Outcome {
+        pub detections: Vec<BenchDetection> => "The detections at or above the confidence, highest first (cleaned: see the module docs).",
+        pub missed: u32 => "True boxes none of them matches.", pub wrong: u32 => "Detections that match no true box.",
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -144,8 +123,9 @@ fn valid_det_score(d: &BenchDetection, num_classes: usize, scored: bool) -> Opti
     clean_score(d.score, scored)
 }
 
-/// The usable detections of a list at or above `min_score`, scores clamped (all 1 when unscored), in input order.
-fn clean_detections_above(
+/// The usable detections of a list at or above `min_score`, scores clamped (all 1 when unscored), sorted by
+/// descending score (preserving input order on ties).
+fn sorted_detections_above(
     dets: &[BenchDetection],
     num_classes: usize,
     scored: bool,
@@ -154,14 +134,15 @@ fn clean_detections_above(
     if num_classes == 0 || dets.is_empty() || min_score.is_nan() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(dets.len());
-    for d in dets {
-        if let Some(score) = valid_det_score(d, num_classes, scored)
-            && score >= min_score
-        {
-            out.push(BenchDetection { score, ..*d });
-        }
-    }
+    let mut out: Vec<BenchDetection> = dets
+        .iter()
+        .filter_map(|d| {
+            valid_det_score(d, num_classes, scored)
+                .filter(|&s| s >= min_score)
+                .map(|score| BenchDetection { score, ..*d })
+        })
+        .collect();
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
     out
 }
 
@@ -180,25 +161,28 @@ fn clean_truths(truths: &[BBox], num_classes: usize) -> Vec<Truth> {
     if num_classes == 0 || truths.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(truths.len());
-    for b in truths {
-        if valid_box(b.x1, b.y1, b.x2, b.y2) && (b.class as usize) < num_classes {
-            out.push(Truth { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), class: b.class });
-        }
-    }
-    out
+    truths
+        .iter()
+        .filter(|b| valid_box(b.x1, b.y1, b.x2, b.y2) && (b.class as usize) < num_classes)
+        .map(|b| Truth { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), class: b.class })
+        .collect()
 }
 
 fn prepare(s: &Sample, num_classes: usize, scored: bool) -> Prepared {
     if num_classes == 0 {
         return Prepared { truths: Vec::new(), dets: Vec::new() };
     }
-    let mut dets = Vec::with_capacity(s.detections.len());
-    for d in &s.detections {
-        if let Some(score) = valid_det_score(d, num_classes, scored) {
-            dets.push(Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score, class: d.class });
-        }
-    }
+    let dets = s
+        .detections
+        .iter()
+        .filter_map(|d| {
+            valid_det_score(d, num_classes, scored).map(|score| Detection {
+                bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2),
+                score,
+                class: d.class,
+            })
+        })
+        .collect();
     Prepared { truths: clean_truths(&s.truths, num_classes), dets }
 }
 
@@ -361,16 +345,12 @@ fn report<'a>(images: impl IndexedParallelIterator<Item = &'a Prepared>, num_cla
         .chunks(CHUNK)
         .map(|chunk| {
             let mut ev = Evaluator::new(num_classes);
-            for p in chunk {
-                ev.add_image(&p.dets, &p.truths);
-            }
+            chunk.into_iter().for_each(|p| ev.add_image(&p.dets, &p.truths));
             ev
         })
         .collect();
     let mut ev = Evaluator::new(num_classes);
-    for p in parts {
-        ev.merge(p);
-    }
+    parts.into_iter().for_each(|p| ev.merge(p));
     ev.compute()
 }
 
@@ -380,9 +360,7 @@ fn coco_report(images: &[Prepared], num_classes: usize) -> CocoStats {
         .par_chunks(CHUNK)
         .enumerate()
         .map(|(chunk_idx, chunk)| {
-            let base = chunk_idx * CHUNK;
-            let mut coco = CocoEval::new(num_classes);
-            let mut truths = Vec::new();
+            let (base, mut coco, mut truths) = (chunk_idx * CHUNK, CocoEval::new(num_classes), Vec::new());
             for (k, p) in chunk.iter().enumerate() {
                 truths.clear();
                 truths.extend(p.truths.iter().map(|t| CocoTruth::from_box(t.bbox, t.class)));
@@ -392,9 +370,7 @@ fn coco_report(images: &[Prepared], num_classes: usize) -> CocoStats {
         })
         .collect();
     let mut coco = CocoEval::new(num_classes);
-    for p in parts {
-        coco.merge(p);
-    }
+    parts.into_iter().for_each(|p| coco.merge(p));
     coco.compute()
 }
 
@@ -440,8 +416,7 @@ pub fn evaluate(samples: &[Sample], num_classes: usize, scored: bool, seed: u64)
     let rec_chunks: Vec<Vec<Rec>> = images
         .par_chunks(CHUNK)
         .map_init(MatchScratch::default, |sc, chunk| {
-            let chunk_dets: usize = chunk.iter().map(|p| p.dets.len()).sum();
-            let mut out = Vec::with_capacity(chunk_dets);
+            let mut out = Vec::with_capacity(chunk.iter().map(|p| p.dets.len()).sum());
             for p in chunk {
                 match_image_into(&p.dets, &p.truths, sc);
                 out.extend(p.dets.iter().zip(&sc.out).map(|(d, &iou)| Rec { score: d.score, iou }));
@@ -449,8 +424,7 @@ pub fn evaluate(samples: &[Sample], num_classes: usize, scored: bool, seed: u64)
             out
         })
         .collect();
-    let total_dets: usize = rec_chunks.iter().map(Vec::len).sum();
-    let mut recs = Vec::with_capacity(total_dets);
+    let mut recs = Vec::with_capacity(rec_chunks.iter().map(Vec::len).sum());
     for chunk in rec_chunks {
         recs.extend(chunk);
     }
@@ -494,14 +468,11 @@ fn conf_bin(score: f32) -> usize {
 
 /// ECE over the detections from [`CALIBRATION_FLOOR`] up; `None` when there are none.
 fn calibration(recs: &[Rec]) -> Option<BenchCalibration> {
-    let mut count = [0u64; BINS];
-    let mut conf = [0.0f64; BINS];
-    let mut right = [0u64; BINS];
+    let (mut count, mut conf, mut right) = ([0u64; BINS], [0.0f64; BINS], [0u64; BINS]);
     for r in recs.iter().filter(|r| r.score >= CALIBRATION_FLOOR) {
         let b = conf_bin(r.score);
-        count[b] += 1;
-        conf[b] += r.score as f64;
-        right[b] += r.iou.is_some() as u64;
+        (count[b], conf[b], right[b]) =
+            (count[b] + 1, conf[b] + r.score as f64, right[b] + r.iou.is_some() as u64);
     }
     let n: u64 = count.iter().sum();
     if n == 0 {
@@ -627,28 +598,20 @@ fn self_labeling(recs: &[Rec], truths: u64, images: u64, scored: bool) -> BenchS
     } else {
         vec![point(0.0, &kept[0])]
     };
-    // The lowest threshold with the target precision; without one, the numbers describe every detection.
-    let t_star = if scored { kept.iter().position(Kept::precise) } else { None };
-    let reached = match t_star {
-        Some(_) => true,
-        None => !scored && kept[0].precise(),
-    };
+    let t_star = scored.then(|| kept.iter().position(Kept::precise)).flatten();
+    let reached = t_star.is_some() || (!scored && kept[0].precise());
     let at = kept[t_star.unwrap_or(0)];
-    let axis = if reached { recall(&at) } else { 0.0 };
-    let readiness = if !reached || truths == 0 {
-        BenchReadiness::NotReady
-    } else if 2 * at.right >= truths {
-        BenchReadiness::Ready
-    } else if 4 * at.right >= truths {
-        BenchReadiness::Partial
-    } else {
-        BenchReadiness::NotReady
+    let readiness = match (reached, truths) {
+        (false, _) | (_, 0) => BenchReadiness::NotReady,
+        _ if 2 * at.right >= truths => BenchReadiness::Ready,
+        _ if 4 * at.right >= truths => BenchReadiness::Partial,
+        _ => BenchReadiness::NotReady,
     };
     BenchSelfLabeling {
         target_precision: TARGET_PRECISION,
         threshold: t_star.map(grid),
         precision: at.precision().unwrap_or(0.0),
-        recall: axis,
+        recall: if reached { recall(&at) } else { 0.0 },
         mean_iou: (at.right > 0).then_some((at.iou_sum / at.right as f64) as f32),
         labels_per_image: if images == 0 { 0.0 } else { (at.labels as f64 / images as f64) as f32 },
         labels: at.labels,
@@ -701,8 +664,8 @@ pub fn robustness(
             .iter()
             .map(|&s| {
                 let &m = by_pair.get(&(c, s))?;
-                let map50_95 = if m.map50_95.is_finite() { m.map50_95 } else { 0.0 };
-                let map50 = if m.map50.is_finite() { m.map50 } else { 0.0 };
+                let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+                let (map50_95, map50) = (fin(m.map50_95), fin(m.map50));
                 Some(BenchSeverityPoint {
                     severity: s,
                     map50_95,
@@ -777,8 +740,7 @@ pub fn score(evaluation: &Evaluation, robustness: Option<&BenchRobustness>, comp
 /// [`BenchAccuracy::best_conf`]), highest first, how many true boxes they miss and how many of them match nothing.
 pub fn outcome(sample: &Sample, num_classes: usize, scored: bool, confidence: f32) -> Outcome {
     let truths = clean_truths(&sample.truths, num_classes);
-    let mut detections = clean_detections_above(&sample.detections, num_classes, scored, confidence);
-    detections.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let detections = sorted_detections_above(&sample.detections, num_classes, scored, confidence);
     if detections.is_empty() || truths.is_empty() {
         return Outcome { missed: truths.len() as u32, wrong: detections.len() as u32, detections };
     }
@@ -794,9 +756,10 @@ pub fn outcome(sample: &Sample, num_classes: usize, scored: bool, confidence: f3
 /// The labels a contestant gives an image: its detections at or above `threshold` as boxes (cleaned: see the
 /// module docs), highest confidence first.
 pub fn labels(detections: &[BenchDetection], num_classes: usize, scored: bool, threshold: f32) -> Vec<BBox> {
-    let mut kept = clean_detections_above(detections, num_classes, scored, threshold);
-    kept.sort_by(|a, b| b.score.total_cmp(&a.score));
-    kept.into_iter().map(|d| BBox { class: d.class, x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 }).collect()
+    sorted_detections_above(detections, num_classes, scored, threshold)
+        .into_iter()
+        .map(|d| BBox { class: d.class, x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 })
+        .collect()
 }
 
 #[cfg(test)]

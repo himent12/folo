@@ -5,14 +5,13 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use super::common::{WrapOmni, assert_thread_deterministic};
+use super::common::{WrapOmni, assert_thread_deterministic, det};
 use folo_bench::omni::{
     ClosureFrameDetector, DetectorTrackerOmniEntry, OMNI_BENCH_ENGINE_VERSION, OmniBenchConfig,
     OmniOracleEntry, OmniStressCondition, OracleDetectorTrackerEntry, StatelessOracleVisionEntry,
     apply_stress, evaluate_omni_entry, evaluate_tracker_comparison,
 };
 use folo_data::world::{EnvConfig, create_env};
-use folo_vision::{Detection, Xyxy};
 
 fn h2h_config(env_name: &str) -> OmniBenchConfig {
     OmniBenchConfig {
@@ -133,9 +132,7 @@ fn detector_tracker_beats_stateless_on_alternating_occlusion_and_omni_beats_trac
     });
 
     // 4. ClosureFrameDetector + DetectorTrackerOmniEntry supports clean evaluation without panic.
-    let det = ClosureFrameDetector::new(|_frame| {
-        Ok((vec![Detection { bbox: Xyxy::new(10.0, 10.0, 24.0, 24.0), score: 0.9, class: 0 }], 0.1))
-    });
+    let det = ClosureFrameDetector::new(|_frame| Ok((vec![det(0, 0.9, 10.0, 10.0, 24.0, 24.0)], 0.1)));
     let mut closure_entry = DetectorTrackerOmniEntry::new("closure+bytetrack", det).with_coast_max_age(4);
     let tiny = OmniBenchConfig {
         env_name: "arena".into(),

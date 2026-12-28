@@ -36,7 +36,7 @@ use super::eval::{box_iou_f64, eval_map50, greedy_match_1to1};
 use super::tracker_entry::as_detection;
 use super::{OmniBenchError, Result};
 use crate::world::config::{MAX_BENCH_FRAME_BYTES, check_unique, rgb_frame_bytes, validate_resolution};
-use crate::world::report::{Digest128, all_finite, clean_f64};
+use crate::world::report::{Digest128, clean_f64, digest_write, is_finite_all};
 
 pub use baselines::{
     OmniEntryLongMemoryAdapter, PersistentSlotOracleBaseline, ShortBufferMemoryBaseline,
@@ -105,74 +105,52 @@ crate::bench_structs! {
     /// Configuration for [`evaluate_long_memory`].
     #[serde(default)]
     LongMemoryConfig {
-        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
-        pub fps: f64 => "Nominal frame rate in frames per second (`> 0.0`, finite; default `30.0`).",
-        pub durations: Vec<u32> => "Unique positive occlusion durations in frames (default `[30, 150, 300, 900]` = `1s/5s/10s/30s`).",
-        pub warmup_frames: usize => "Number of visible warmup frames before occlusion (`>= 4`; default `4`).",
-        pub reappear_frames: usize => "Number of visible reappearance frames after occlusion (`>= 3`; default `3`).",
-        pub num_objects: usize => "Number of tracked shared-class objects per episode (`1..=8`; default `3`).",
-        pub episodes: usize => "Number of independent deterministic episodes evaluated per duration (`>= 1`; default `2`).",
-        pub regime: LongMemoryRegime => "Object dynamics regime (default [`LongMemoryRegime::StationaryHidden`]).",
-        pub occluder: LongMemoryOccluder => "Static target-independent occluder kind (default [`LongMemoryOccluder::FixedCurtain`]).",
-        pub seed: u64 => "Master deterministic RNG seed (default `0`). Use evaluator-owned seeds for held-out grading.",
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).", pub fps: f64 => "Nominal frame rate in frames per second (`> 0.0`, finite; default `30.0`).",
+        pub durations: Vec<u32> => "Unique positive occlusion durations in frames (default `[30, 150, 300, 900]` = `1s/5s/10s/30s`).", pub warmup_frames: usize => "Number of visible warmup frames before occlusion (`>= 4`; default `4`).",
+        pub reappear_frames: usize => "Number of visible reappearance frames after occlusion (`>= 3`; default `3`).", pub num_objects: usize => "Number of tracked shared-class objects per episode (`1..=8`; default `3`).",
+        pub episodes: usize => "Number of independent deterministic episodes evaluated per duration (`>= 1`; default `2`).", pub regime: LongMemoryRegime => "Object dynamics regime (default [`LongMemoryRegime::StationaryHidden`]).",
+        pub occluder: LongMemoryOccluder => "Static target-independent occluder kind (default [`LongMemoryOccluder::FixedCurtain`]).", pub seed: u64 => "Master deterministic RNG seed (default `0`). Use evaluator-owned seeds for held-out grading.",
     }
     /// Per-duration evaluation metrics in [`LongMemoryReport::horizons`].
     LongMemoryHorizonScore {
-        pub duration_frames: u32 => "Occlusion duration in frames (`D`).",
-        pub duration_secs: f64 => "Occlusion duration in seconds (`duration_frames as f64 / fps`).",
+        pub duration_frames: u32 => "Occlusion duration in frames (`D`).", pub duration_secs: f64 => "Occlusion duration in seconds (`duration_frames as f64 / fps`).",
         pub in_occlusion_recall_iou50: f64 => "Fraction of fully-occluded ground-truth boxes recalled at IoU >= 0.50 **while retaining their exact pre-occlusion native `track_id`** during occlusion.",
         @def pub in_occlusion_map50: f64 => "Detection `mAP@0.50` across fully-occluded frames via [`folo_vision::Evaluator`], penalizing hallucinated false-positive box spam during invisibility.",
         pub reappearance_reid_rate: f64 => "Fraction of persistent pre-occlusion target observations retaining their exact pre-occlusion native `track_id` upon reappearance after `D` frames of invisibility.",
         pub reappearance_map50: f64 => "Detection `mAP@0.50` on the post-occlusion reappearance frames via [`folo_vision::Evaluator`].",
         @opt pub mean_occlusion_center_err_norm: Option<f64> => "Mean normalized centroid error (`sqrt((dx/W)^2 + (dy/H)^2)`) for identity-matched occluded predictions, or `None` when no occluded targets were matched at IoU >= 0.50 with valid ID.",
-        pub occluded_target_samples: u64 => "Total fully-occluded target-frame observations scored across episodes.",
-        pub reappear_target_samples: u64 => "Total persistent post-occlusion reappearance target-frame observations scored across episodes.",
+        pub occluded_target_samples: u64 => "Total fully-occluded target-frame observations scored across episodes.", pub reappear_target_samples: u64 => "Total persistent post-occlusion reappearance target-frame observations scored across episodes.",
     }
     /// Complete deterministic report returned by [`evaluate_long_memory`].
     LongMemoryReport {
-        pub engine_version: u32 => "Engine version ([`LONG_MEMORY_BENCH_VERSION`]) that produced this report.",
-        pub entry_name: String => "Display name of the evaluated [`LongMemoryEntry`].",
-        pub config: LongMemoryConfig => "Configuration under which this benchmark was executed.",
-        pub horizons: Vec<LongMemoryHorizonScore> => "Per-duration retention curve ordered by ascending `duration_frames`.",
+        pub engine_version: u32 => "Engine version ([`LONG_MEMORY_BENCH_VERSION`]) that produced this report.", pub entry_name: String => "Display name of the evaluated [`LongMemoryEntry`].",
+        pub config: LongMemoryConfig => "Configuration under which this benchmark was executed.", pub horizons: Vec<LongMemoryHorizonScore> => "Per-duration retention curve ordered by ascending `duration_frames`.",
         @opt pub half_life_frames: Option<f64> => "Linearly interpolated horizon (in frames) where `reappearance_reid_rate` first drops below `0.50` starting from `>= 0.50` at the shortest horizon, or `None` if it stays always `>= 0.50` or already starts `< 0.50`.",
         pub fingerprint: String => "Deterministic 128-bit lowercase hexadecimal FNV-1a fingerprint covering engine version, entry name, config, all horizon metrics, and `half_life_frames`.",
     }
 }
 
-impl Default for LongMemoryConfig {
-    fn default() -> Self {
-        Self {
-            resolution: [64, 64],
-            fps: 30.0,
-            durations: DEFAULT_LONG_MEMORY_DURATIONS.to_vec(),
-            warmup_frames: 4,
-            reappear_frames: 3,
-            num_objects: 3,
-            episodes: 2,
-            regime: LongMemoryRegime::StationaryHidden,
-            occluder: LongMemoryOccluder::FixedCurtain,
-            seed: 0,
-        }
-    }
-}
+crate::impl_default!(LongMemoryConfig {
+    resolution: [64, 64],
+    fps: 30.0,
+    durations: DEFAULT_LONG_MEMORY_DURATIONS.to_vec(),
+    warmup_frames: 4,
+    reappear_frames: 3,
+    num_objects: 3,
+    episodes: 2,
+    regime: LongMemoryRegime::StationaryHidden,
+    occluder: LongMemoryOccluder::FixedCurtain,
+    seed: 0,
+});
 
 pub(super) fn validate_duration_budget(cfg: &LongMemoryConfig, duration_frames: u32) -> Result<()> {
-    let secs = duration_frames as f64 / cfg.fps;
-    if !secs.is_finite() {
-        return Err(OmniBenchError::Config(format!(
-            "long_memory duration {duration_frames} / fps {} overflows finite seconds",
-            cfg.fps
-        )));
-    }
     let target_entries = (cfg.episodes as u64)
         .checked_mul(duration_frames as u64)
         .and_then(|n| n.checked_mul(cfg.num_objects as u64));
-    if target_entries.is_none_or(|n| n > MAX_LONG_MEMORY_TARGET_HISTORY) {
-        return Err(OmniBenchError::Config(format!(
-            "long_memory target history (episodes={} * duration={} * num_objects={}) exceeds cap {MAX_LONG_MEMORY_TARGET_HISTORY}",
-            cfg.episodes, duration_frames, cfg.num_objects
-        )));
-    }
+    crate::check_all!(OmniBenchError::Config;
+        (duration_frames as f64 / cfg.fps).is_finite() => format!("long_memory duration {duration_frames} / fps {} overflows finite seconds", cfg.fps);
+        target_entries.is_some_and(|n| n <= MAX_LONG_MEMORY_TARGET_HISTORY) => format!("long_memory target history (episodes={} * duration={} * num_objects={}) exceeds cap {MAX_LONG_MEMORY_TARGET_HISTORY}", cfg.episodes, duration_frames, cfg.num_objects);
+    );
     Ok(())
 }
 
@@ -181,50 +159,7 @@ impl LongMemoryConfig {
     /// and returns [`OmniBenchError::Config`] on failure.
     pub fn validate(&self) -> Result<()> {
         validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
-        if !self.fps.is_finite() || self.fps <= 0.0 {
-            return Err(OmniBenchError::Config(format!(
-                "long_memory fps must be finite and > 0.0, got {}",
-                self.fps
-            )));
-        }
-        if self.durations.is_empty() {
-            return Err(OmniBenchError::Config(
-                "long_memory durations must contain at least one occlusion duration".into(),
-            ));
-        }
-        check_unique(&self.durations, "long_memory occlusion duration", |&d| {
-            if d == 0 { Err("long_memory durations must all be >= 1 frame".into()) } else { Ok(()) }
-        })
-        .map_err(OmniBenchError::Config)?;
-        if self.warmup_frames < 4 {
-            return Err(OmniBenchError::Config(format!(
-                "long_memory warmup_frames must be >= 4, got {}",
-                self.warmup_frames
-            )));
-        }
-        if self.reappear_frames < 3 {
-            return Err(OmniBenchError::Config(format!(
-                "long_memory reappear_frames must be >= 3, got {}",
-                self.reappear_frames
-            )));
-        }
-        if self.num_objects == 0 || self.num_objects > MAX_LONG_MEMORY_OBJECTS {
-            return Err(OmniBenchError::Config(format!(
-                "long_memory num_objects must be in 1..={MAX_LONG_MEMORY_OBJECTS}, got {}",
-                self.num_objects
-            )));
-        }
         let sprite = sprite_side(self.resolution);
-        let needed_h = self.num_objects * (sprite + 2);
-        if needed_h > self.resolution[1] as usize {
-            return Err(OmniBenchError::Config(format!(
-                "long_memory num_objects ({}) does not fit in frame height {} with sprite size {sprite}",
-                self.num_objects, self.resolution[1]
-            )));
-        }
-        if self.episodes == 0 {
-            return Err(OmniBenchError::Config("long_memory episodes must be >= 1".into()));
-        }
         let total_frame_bytes = rgb_frame_bytes(self.resolution)
             .and_then(|fb| {
                 (self.warmup_frames as u64)
@@ -233,11 +168,21 @@ impl LongMemoryConfig {
                     .and_then(|fpe| fb.checked_mul(fpe))
             })
             .and_then(|ep_b| ep_b.checked_mul(self.episodes as u64));
-        if total_frame_bytes.is_none_or(|b| b > MAX_BENCH_FRAME_BYTES) {
-            return Err(OmniBenchError::Config(format!(
-                "long_memory rendered frame buffer exceeds MAX_BENCH_FRAME_BYTES ({MAX_BENCH_FRAME_BYTES})"
-            )));
-        }
+        crate::check_all!(OmniBenchError::Config;
+            self.fps.is_finite() && self.fps > 0.0 => format!("long_memory fps must be finite and > 0.0, got {}", self.fps);
+            !self.durations.is_empty() => "long_memory durations must contain at least one occlusion duration";
+            self.warmup_frames >= 4 => format!("long_memory warmup_frames must be >= 4, got {}", self.warmup_frames);
+            self.reappear_frames >= 3 => format!("long_memory reappear_frames must be >= 3, got {}", self.reappear_frames);
+            (1..=MAX_LONG_MEMORY_OBJECTS).contains(&self.num_objects) => format!("long_memory num_objects must be in 1..={MAX_LONG_MEMORY_OBJECTS}, got {}", self.num_objects);
+            self.num_objects * (sprite + 2) <= self.resolution[1] as usize => format!("long_memory num_objects ({}) does not fit in frame height {} with sprite size {sprite}", self.num_objects, self.resolution[1]);
+            self.episodes > 0 => "long_memory episodes must be >= 1";
+            total_frame_bytes.is_some_and(|b| b <= MAX_BENCH_FRAME_BYTES) => format!("long_memory rendered frame buffer exceeds MAX_BENCH_FRAME_BYTES ({MAX_BENCH_FRAME_BYTES})");
+        );
+        check_unique(&self.durations, "long_memory occlusion duration", |&d| {
+            crate::ensure!(d > 0, "long_memory durations must all be >= 1 frame".into());
+            Ok(())
+        })
+        .map_err(OmniBenchError::Config)?;
         for &d in &self.durations {
             validate_duration_budget(self, d)?;
         }
@@ -287,10 +232,16 @@ pub fn evaluate_long_memory<E: LongMemoryEntry + ?Sized>(
             .map(|ep_idx| build_episode(cfg, duration_frames, ep_idx))
             .collect();
 
-        let (mut occ_matched, mut occ_total, mut occ_err_sum) = (0u64, 0u64, 0.0f64);
-        let (mut reid_hits, mut reappear_total) = (0u64, 0u64);
-        let mut occ_eval = Evaluator::new(NUM_SHARED_CLASSES);
-        let mut reappear_eval = Evaluator::new(NUM_SHARED_CLASSES);
+        let (mut occ_matched, mut occ_total, mut occ_err_sum, mut reid_hits, mut reappear_total) =
+            (0u64, 0u64, 0.0f64, 0u64, 0u64);
+        let (mut occ_eval, mut reappear_eval) =
+            (Evaluator::new(NUM_SHARED_CLASSES), Evaluator::new(NUM_SHARED_CLASSES));
+        let score_eval = |ev: &mut Evaluator, preds: &[TrackedDetection], targets: &[LongMemoryTarget]| {
+            let dets: Vec<Detection> = preds.iter().copied().map(as_detection).collect();
+            let truths: Vec<Truth> =
+                targets.iter().map(|t| Truth { bbox: t.bbox, class: t.class_id }).collect();
+            ev.add_image(&dets, &truths);
+        };
 
         for ep in &episodes {
             let split = ep.warmup.len() - 1;
@@ -299,20 +250,18 @@ pub fn evaluate_long_memory<E: LongMemoryEntry + ?Sized>(
 
             // Final visible pre-occlusion frame establishes each object's native pre-occlusion track_id.
             let pre_frame = &ep.warmup[split];
-            let pre_raw = entry.step(&pre_frame.image)?;
-            let pre_dets = sanitize_tracked(&pre_raw, NUM_SHARED_CLASSES, cfg.resolution);
-            let pre_matches = match_targets(&pre_dets, &pre_frame.targets);
-            let mut pre_ids: HashMap<u32, u64> = HashMap::with_capacity(pre_frame.targets.len());
-            for (obj_idx, det_opt) in pre_matches.into_iter().enumerate() {
-                if let Some((det_idx, _)) = det_opt {
-                    pre_ids.insert(pre_frame.targets[obj_idx].object_id, pre_dets[det_idx].track_id);
-                }
-            }
+            let pre_dets =
+                sanitize_tracked(&entry.step(&pre_frame.image)?, NUM_SHARED_CLASSES, cfg.resolution);
+            let pre_ids: HashMap<u32, u64> = match_targets(&pre_dets, &pre_frame.targets)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.map(|(di, _)| (pre_frame.targets[i].object_id, pre_dets[di].track_id)))
+                .collect();
 
             // Score D fully-occluded frames using the single static anti-shortcut occluded image.
             for gt_targets in &ep.occluded_targets {
-                let raw = entry.step(&ep.occluded_frame)?;
-                let preds = sanitize_tracked(&raw, NUM_SHARED_CLASSES, cfg.resolution);
+                let preds =
+                    sanitize_tracked(&entry.step(&ep.occluded_frame)?, NUM_SHARED_CLASSES, cfg.resolution);
                 let eligible: Vec<LongMemoryTarget> = gt_targets
                     .iter()
                     .copied()
@@ -331,27 +280,21 @@ pub fn evaluate_long_memory<E: LongMemoryEntry + ?Sized>(
                         && box_iou_f64(&pred.bbox, &target.bbox) >= IOU_MATCH_THRESHOLD
                     {
                         occ_matched += 1;
-                        let (pcx, pcy) = pred.bbox.center();
-                        let (gcx, gcy) = target.bbox.center();
-                        let dx = ((pcx as f64) - (gcx as f64)) / wf;
-                        let dy = ((pcy as f64) - (gcy as f64)) / hf;
+                        let ((pcx, pcy), (gcx, gcy)) = (pred.bbox.center(), target.bbox.center());
+                        let (dx, dy) = ((pcx as f64 - gcx as f64) / wf, (pcy as f64 - gcy as f64) / hf);
                         occ_err_sum += (dx * dx + dy * dy).sqrt();
                     }
                 }
-
-                let occ_dets: Vec<Detection> = preds.iter().copied().map(as_detection).collect();
-                let occ_truths: Vec<Truth> =
-                    eligible.iter().map(|t| Truth { bbox: t.bbox, class: t.class_id }).collect();
-                occ_eval.add_image(&occ_dets, &occ_truths);
+                score_eval(&mut occ_eval, &preds, &eligible);
             }
 
             // Score post-occlusion reappearance frames (re-ID rate on persistent targets + mAP@0.50).
             for reap_frame in &ep.reappear {
-                let raw = entry.step(&reap_frame.image)?;
-                let preds = sanitize_tracked(&raw, NUM_SHARED_CLASSES, cfg.resolution);
-                let matches = match_targets(&preds, &reap_frame.targets);
-                for (t_idx, det_opt) in matches.into_iter().enumerate() {
-                    let target = &reap_frame.targets[t_idx];
+                let preds =
+                    sanitize_tracked(&entry.step(&reap_frame.image)?, NUM_SHARED_CLASSES, cfg.resolution);
+                for (target, det_opt) in
+                    reap_frame.targets.iter().zip(match_targets(&preds, &reap_frame.targets))
+                {
                     if target.object_id >= persistent_limit {
                         continue;
                     }
@@ -363,11 +306,7 @@ pub fn evaluate_long_memory<E: LongMemoryEntry + ?Sized>(
                         reid_hits += 1;
                     }
                 }
-
-                let dets: Vec<Detection> = preds.iter().copied().map(as_detection).collect();
-                let truths: Vec<Truth> =
-                    reap_frame.targets.iter().map(|t| Truth { bbox: t.bbox, class: t.class_id }).collect();
-                reappear_eval.add_image(&dets, &truths);
+                score_eval(&mut reappear_eval, &preds, &reap_frame.targets);
             }
         }
 
@@ -485,10 +424,8 @@ fn compute_half_life_frames(horizons: &[LongMemoryHorizonScore]) -> Option<f64> 
         let (a, b) = (&pair[0], &pair[1]);
         let (ya, yb) = (a.reappearance_reid_rate, b.reappearance_reid_rate);
         if ya >= 0.5 && yb < 0.5 {
-            let denom = ya - yb;
-            let frac = if denom > 0.0 { (ya - 0.5) / denom } else { 0.0 };
-            let d0 = a.duration_frames as f64;
-            let d1 = b.duration_frames as f64;
+            let frac = if ya > yb { (ya - 0.5) / (ya - yb) } else { 0.0 };
+            let (d0, d1) = (a.duration_frames as f64, b.duration_frames as f64);
             return Some(clean_f64(d0 + frac * (d1 - d0)));
         }
     }
@@ -496,55 +433,32 @@ fn compute_half_life_frames(horizons: &[LongMemoryHorizonScore]) -> Option<f64> 
 }
 
 fn check_report_finite(report: &LongMemoryReport) -> Result<()> {
-    let ok = report.config.fps.is_finite()
-        && report.half_life_frames.is_none_or(f64::is_finite)
-        && report.horizons.iter().all(|h| {
-            all_finite(&[
-                h.duration_secs,
-                h.in_occlusion_recall_iou50,
-                h.in_occlusion_map50,
-                h.reappearance_reid_rate,
-                h.reappearance_map50,
-            ]) && h.mean_occlusion_center_err_norm.is_none_or(f64::is_finite)
-        });
-    if !ok {
-        return Err(OmniBenchError::Entry(
-            "long-memory benchmark report contains a non-finite floating-point value".into(),
-        ));
-    }
+    let ok = is_finite_all!(report.config.fps; report.half_life_frames)
+        && report.horizons.iter().all(|h| is_finite_all!(h.duration_secs, h.in_occlusion_recall_iou50, h.in_occlusion_map50, h.reappearance_reid_rate, h.reappearance_map50; h.mean_occlusion_center_err_norm));
+    crate::ensure!(
+        ok,
+        OmniBenchError::Entry(
+            "long-memory benchmark report contains a non-finite floating-point value".into()
+        )
+    );
     Ok(())
 }
 
-fn compute_fingerprint(report: &LongMemoryReport) -> String {
+fn compute_fingerprint(r: &LongMemoryReport) -> String {
     let mut h = Digest128::new(0x4C4F_4E47_4D45_4D52);
-    h.write_u32(report.engine_version);
-    h.write_str(&report.entry_name);
-    let c = &report.config;
-    h.write_u32s(&c.resolution);
-    h.write_f64(c.fps);
-    h.write_u64(c.durations.len() as u64);
-    h.write_u32s(&c.sorted_durations());
-    h.write_u64s(&[
-        c.warmup_frames as u64,
-        c.reappear_frames as u64,
-        c.num_objects as u64,
-        c.episodes as u64,
-        c.seed,
-    ]);
-    h.write_u8s(&[c.regime.tag(), c.occluder.tag()]);
-    h.write_list(&report.horizons, |h, s| {
-        h.write_u32(s.duration_frames);
-        h.write_f64s(&[
-            s.duration_secs,
-            s.in_occlusion_recall_iou50,
-            s.in_occlusion_map50,
-            s.reappearance_reid_rate,
-            s.reappearance_map50,
-        ]);
-        h.write_opt_f64(s.mean_occlusion_center_err_norm);
-        h.write_u64s(&[s.occluded_target_samples, s.reappear_target_samples]);
-    });
-    h.write_opt_f64(report.half_life_frames);
+    let c = &r.config;
+    digest_write!(h;
+        u32: r.engine_version, str: &r.entry_name, u32s: &c.resolution, f64: c.fps,
+        u64: c.durations.len() as u64, u32s: &c.sorted_durations(),
+        u64s: &[c.warmup_frames as u64, c.reappear_frames as u64, c.num_objects as u64, c.episodes as u64, c.seed],
+        u8s: &[c.regime.tag(), c.occluder.tag()],
+        list: &r.horizons => |h, s| {
+            digest_write!(*h; u32: s.duration_frames,
+                f64s: &[s.duration_secs, s.in_occlusion_recall_iou50, s.in_occlusion_map50, s.reappearance_reid_rate, s.reappearance_map50],
+                opt_f64: s.mean_occlusion_center_err_norm, u64s: &[s.occluded_target_samples, s.reappear_target_samples]);
+        },
+        opt_f64: r.half_life_frames
+    );
     h.finish_hex()
 }
 

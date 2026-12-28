@@ -48,26 +48,19 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
         let (pred_1, pred_2) = run_cf_pair(
             entry,
             &case.ctx,
-            |e, ctx| e.reset(ctx),
-            |e| e.fork(),
-            |e| rollout_cf_branch(e, &case.action_1, cf_horizon, cfg.resolution),
-            |e| rollout_cf_branch(e, &case.action_2, cf_horizon, cfg.resolution),
-            |e| rollout_cf_branch(e, &case.action_2, cf_horizon, cfg.resolution),
+            OmniEntry::reset,
+            OmniEntry::fork,
+            |e, a| rollout_cf_branch(e, a, cf_horizon, cfg.resolution),
+            |e, a| rollout_cf_branch(e, a, cf_horizon, cfg.resolution),
+            &case.action_1,
+            &case.action_2,
         )?;
-
         let all_some = pred_1.iter().chain(&pred_2).all(|p| p.frame.is_some());
         let all_none = pred_1.iter().chain(&pred_2).all(|p| p.frame.is_none());
-        if !all_some && !all_none {
-            return Err(OmniBenchError::Entry(
-                "inconsistent frame output during counterfactual rollout".into(),
-            ));
-        }
-        if all_some != expected_frames {
-            return Err(OmniBenchError::Entry(
-                "inconsistent frame output: counterfactual step_rollout frame presence must match rollout"
-                    .into(),
-            ));
-        }
+        crate::check_all!(OmniBenchError::Entry;
+            all_some || all_none => "inconsistent frame output during counterfactual rollout";
+            all_some == expected_frames => "inconsistent frame output: counterfactual step_rollout frame presence must match rollout";
+        );
         if all_some {
             pixel_pairs_scored += 1;
             let p1_refs: Vec<&Image> = pred_1.iter().map(|p| p.frame.as_ref().unwrap()).collect();

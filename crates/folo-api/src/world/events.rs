@@ -4,7 +4,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{finite_opt_f32, finite_opt_f32_vec};
 use crate::{LogLine, RunCloud, StatusEvent};
 
 api_structs! {
@@ -44,7 +43,7 @@ api_structs! {
         pub epoch: u32 => "Epoch the rollout sample was generated at.", pub sample_id: String => "Opaque sample id.",
         pub episode_id: String => "Source validation episode id.", pub start_frame: u32 => "0-based starting frame index within the episode.",
         pub horizon: u32 => "Number of rolled-out future frames.",
-        @def_ser("finite_opt_f32_vec::serialize", "finite_opt_f32_vec::deserialize") pub psnr_per_step: Vec<Option<f32>> => "Per-step PSNR (dB) across the rollout horizon (`null` entries denote exact zero-MSE / non-finite steps).",
+        @def_ser("crate::serde_finite::lenient_opt_f32_vec::serialize", "crate::serde_finite::lenient_opt_f32_vec::deserialize") pub psnr_per_step: Vec<Option<f32>> => "Per-step PSNR (dB) across the rollout horizon (`null` entries denote exact zero-MSE / non-finite steps).",
         pub filmstrip_url: String => "Relative URL to the rendered ground-truth vs prediction filmstrip image.",
     }
     /// `GET /api/world/runs/{id}/metrics`.
@@ -53,25 +52,15 @@ api_structs! {
     WorldRunSamples { pub epoch: u32 => "Epoch the samples come from.", pub samples: Vec<WorldSample> => "Rollout filmstrip samples for this epoch." }
 }
 
-/// One event of `GET /api/world/runs/{id}/events`. On the wire the SSE `event:` field is [`WorldEvent::name`]
-/// and `data:` is the JSON of the payload alone.
-#[derive(Clone, Debug, PartialEq)]
-pub enum WorldEvent {
-    /// `status`.
-    Status(StatusEvent),
-    /// `step`.
-    Step(WorldStep),
-    /// `epoch`.
-    Epoch(WorldEpoch),
-    /// `sample`.
-    Sample(WorldSample),
-    /// `log`.
-    Log(LogLine),
-    /// `cloud`: the world run's [`RunCloud`] after a phase, transfer progress, or cost change.
-    Cloud(Box<RunCloud>),
+api_sse_enum! {
+    /// One event of `GET /api/world/runs/{id}/events`. On the wire the SSE `event:` field is [`WorldEvent::name`]
+    /// and `data:` is the JSON of the payload alone.
+    pub enum WorldEvent {
+        Status(StatusEvent) = "status" => "`status`.",
+        Step(WorldStep) = "step" => "`step`.",
+        Epoch(WorldEpoch) = "epoch" => "`epoch`.",
+        Sample(WorldSample) = "sample" => "`sample`.",
+        Log(LogLine) = "log" => "`log`.",
+        Cloud(Box<RunCloud>) = "cloud" => "`cloud`: the world run's [`RunCloud`] after a phase, transfer progress, or cost change.",
+    }
 }
-
-sse_event!(WorldEvent {
-    Status(p) => "status", Step(p) => "step", Epoch(p) => "epoch",
-    Sample(p) => "sample", Log(p) => "log", Cloud(p) => "cloud",
-});

@@ -7,64 +7,47 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-/// Status codes returned by every `folo_*` C ABI entrypoint (`include/folo.h`).
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FoloStatus {
-    /// Operation succeeded.
-    Ok = 0,
-    /// A required pointer argument was NULL.
-    NullPointer = 1,
-    /// A C string argument was not valid UTF-8.
-    InvalidUtf8 = 2,
-    /// Configuration, JSON option, enum, or numeric range was invalid.
-    InvalidConfig = 3,
-    /// Opaque handle was NULL, unknown, freed, or of the wrong type.
-    InvalidHandle = 4,
-    /// Image buffer, dimensions, channel count, stride, or encoded image file was invalid.
-    InvalidImage = 5,
-    /// `.folo` checkpoint file format, metadata, or calibration was invalid.
-    InvalidWeights = 6,
-    /// Filesystem read or write failed.
-    Io = 7,
-    /// Requested compute device is unavailable on this machine.
-    DeviceNotFound = 8,
-    /// GPU ran out of memory or exceeded device buffer limits.
-    GpuOom = 9,
-    /// Feature or operation is not supported on this machine or configuration.
-    NotSupported = 10,
-    /// Unexpected internal engine failure.
-    Internal = 11,
-    /// A Rust panic was caught at the FFI boundary.
-    Panic = 12,
-}
+macro_rules! ffi_status {
+    ($($v:ident = $n:literal => $c:literal => $doc:literal,)*) => {
+        /// Status codes returned by every `folo_*` C ABI entrypoint (`include/folo.h`).
+        #[repr(i32)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum FoloStatus { $(#[doc = $doc] $v = $n,)* }
 
-impl FoloStatus {
-    /// Raw C `int32_t` representation.
-    #[inline]
-    pub const fn code(self) -> i32 {
-        self as i32
-    }
+        impl FoloStatus {
+            /// Raw C `int32_t` representation.
+            #[inline]
+            pub const fn code(self) -> i32 { self as i32 }
 
-    /// Stable snake_case error code string for `folo_last_error_code()`.
-    pub const fn as_code_cstr(self) -> &'static CStr {
-        match self {
-            FoloStatus::Ok => c"ok",
-            FoloStatus::NullPointer => c"null_pointer",
-            FoloStatus::InvalidUtf8 => c"invalid_utf8",
-            FoloStatus::InvalidConfig => c"invalid_config",
-            FoloStatus::InvalidHandle => c"invalid_handle",
-            FoloStatus::InvalidImage => c"invalid_image",
-            FoloStatus::InvalidWeights => c"invalid_weights",
-            FoloStatus::Io => c"io_error",
-            FoloStatus::DeviceNotFound => c"device_not_found",
-            FoloStatus::GpuOom => c"gpu_out_of_memory",
-            FoloStatus::NotSupported => c"not_supported",
-            FoloStatus::Internal => c"internal",
-            FoloStatus::Panic => c"panic",
+            /// Stable snake_case error code string for `folo_last_error_code()`.
+            pub const fn as_code_cstr(self) -> &'static CStr {
+                match self { $(Self::$v => $c,)* }
+            }
         }
-    }
+    };
 }
+
+ffi_status! {
+    Ok = 0 => c"ok" => "Operation succeeded.",
+    NullPointer = 1 => c"null_pointer" => "A required pointer argument was NULL.",
+    InvalidUtf8 = 2 => c"invalid_utf8" => "A C string argument was not valid UTF-8.",
+    InvalidConfig = 3 => c"invalid_config" => "Configuration, JSON option, enum, or numeric range was invalid.",
+    InvalidHandle = 4 => c"invalid_handle" => "Opaque handle was NULL, unknown, freed, or of the wrong type.",
+    InvalidImage = 5 => c"invalid_image" => "Image buffer, dimensions, channel count, stride, or encoded image file was invalid.",
+    InvalidWeights = 6 => c"invalid_weights" => "`.folo` checkpoint file format, metadata, or calibration was invalid.",
+    Io = 7 => c"io_error" => "Filesystem read or write failed.",
+    DeviceNotFound = 8 => c"device_not_found" => "Requested compute device is unavailable on this machine.",
+    GpuOom = 9 => c"gpu_out_of_memory" => "GPU ran out of memory or exceeded device buffer limits.",
+    NotSupported = 10 => c"not_supported" => "Feature or operation is not supported on this machine or configuration.",
+    Internal = 11 => c"internal" => "Unexpected internal engine failure.",
+    Panic = 12 => c"panic" => "A Rust panic was caught at the FFI boundary.",
+}
+
+macro_rules! ensure_ffi {
+    ($cond:expr, $err:expr $(,)?) => { if !($cond) { return Err($err); } };
+    ($($cond:expr => $err:expr;)+) => { $(if !($cond) { return Err($err); })+ };
+}
+pub(crate) use ensure_ffi;
 
 /// Structured internal FFI error mapped to [`FoloStatus`] and thread-local diagnostics.
 #[derive(Debug, Clone)]
@@ -222,12 +205,9 @@ pub(crate) unsafe fn read_cstr_lazy<'a, N: AsRef<str>>(
     ptr: *const c_char,
     name: impl FnOnce() -> N,
 ) -> FfiResult<&'a str> {
-    if ptr.is_null() {
-        return Err(FfiError::null_ptr(name().as_ref()));
-    }
+    ensure_ffi!(!ptr.is_null(), FfiError::null_ptr(name().as_ref()));
     // SAFETY: Caller guarantees `ptr` points to a readable NUL-terminated C string.
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    cstr.to_str().map_err(|e| FfiError::invalid_utf8(name().as_ref(), e))
+    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| FfiError::invalid_utf8(name().as_ref(), e))
 }
 
 /// Validates and borrows a required NUL-terminated UTF-8 C string.
@@ -265,9 +245,7 @@ pub(crate) unsafe fn ffi_out<T>(
     operation: impl FnOnce() -> FfiResult<*mut T>,
 ) -> i32 {
     ffi_guard(|| {
-        if out.is_null() {
-            return Err(FfiError::null_ptr(name));
-        }
+        ensure_ffi!(!out.is_null(), FfiError::null_ptr(name));
         // SAFETY: The caller guarantees a valid output slot when non-null.
         unsafe { *out = std::ptr::null_mut() };
         let result = operation()?;
@@ -311,9 +289,7 @@ pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(crate) fn check_non_empty_path(path: &Path, name: &str) -> FfiResult<()> {
-    if path.as_os_str().is_empty() {
-        return Err(FfiError::invalid_config(format!("{name} must not be empty")));
-    }
+    ensure_ffi!(!path.as_os_str().is_empty(), FfiError::invalid_config(format!("{name} must not be empty")));
     Ok(())
 }
 
@@ -325,11 +301,10 @@ pub(crate) fn read_model_file(path: &Path) -> FfiResult<folo_nn::io::ModelFile> 
 }
 
 pub(crate) fn validate_imgsz(sz: u32, label: &str) -> FfiResult<()> {
-    if sz == 0 || !sz.is_multiple_of(32) || sz > 8192 {
-        return Err(FfiError::invalid_config(format!(
-            "{label} must be a multiple of 32 in 32..=8192, got {sz}"
-        )));
-    }
+    ensure_ffi!(
+        sz > 0 && sz.is_multiple_of(32) && sz <= 8192,
+        FfiError::invalid_config(format!("{label} must be a multiple of 32 in 32..=8192, got {sz}")),
+    );
     Ok(())
 }
 

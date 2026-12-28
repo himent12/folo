@@ -6,59 +6,24 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
+use crate::serde_finite::canonical_finite;
+
 /// Engine version of the Omni real-world readiness evaluator (`folo-bench::omni::readiness`).
 ///
 /// Embedded in [`OmniRealWorldScorecard::engine_version`] and its deterministic 128-bit fingerprint.
 /// Bump whenever probe definitions, lighting shifts, occlusion spans, or grading thresholds change.
 pub const OMNI_READINESS_ENGINE_VERSION: u32 = 1;
 
-#[inline]
-fn canonical_finite(v: f64, label: &str) -> Result<f64, String> {
-    if v.is_finite() {
-        Ok(if v == 0.0 { 0.0 } else { v })
-    } else {
-        Err(format!("{label} must be finite, got {v}"))
-    }
-}
-
-mod finite_f64 {
-    use super::*;
-    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_f64(canonical_finite(*v, "readiness metric").map_err(ser::Error::custom)?)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-        canonical_finite(f64::deserialize(d)?, "readiness metric").map_err(de::Error::custom)
-    }
-}
-
-mod finite_opt_f64 {
-    use super::*;
-    pub fn serialize<S: Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
-        match v {
-            Some(x) => s.serialize_some(
-                &canonical_finite(*x, "optional readiness metric").map_err(ser::Error::custom)?,
-            ),
-            None => s.serialize_none(),
-        }
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-        Option::<f64>::deserialize(d)?
-            .map(|x| canonical_finite(x, "optional readiness metric").map_err(de::Error::custom))
-            .transpose()
-    }
-}
-
 fn check_gap((gap, map50): (u32, f64)) -> Result<(u32, f64), String> {
     Ok((gap, canonical_finite(map50, &format!("sustained occlusion metric for gap {gap}"))?))
 }
 
 fn check_res((res, map50, detect_ms): ([u32; 2], f64, f64)) -> Result<([u32; 2], f64, f64), String> {
-    if !map50.is_finite() || !detect_ms.is_finite() {
-        return Err(format!(
-            "resolution scaling metrics for {res:?} must be finite, got map50={map50}, detect_ms={detect_ms}"
-        ));
-    }
-    Ok((res, canonical_finite(map50, "")?, canonical_finite(detect_ms, "")?))
+    Ok((
+        res,
+        canonical_finite(map50, &format!("resolution {res:?} map50"))?,
+        canonical_finite(detect_ms, &format!("resolution {res:?} detect_ms"))?,
+    ))
 }
 
 macro_rules! finite_vec_serde {
@@ -87,32 +52,26 @@ finite_vec_serde!(finite_res_vec, ([u32; 2], f64, f64), check_res);
 
 api_enums! {
     /// Qualitative readiness tier assigned to each evaluated real-world capability.
-    #[serde(rename_all = "snake_case")]
-    [Default, Hash]
-    ReadinessGrade(ALL, parse) {
+    #[serde(rename_all = "snake_case")] [Default, Hash] ReadinessGrade(ALL, parse) {
         Ready = "ready" => "Meets the configured synthetic probe threshold for this capability.",
         Partial = "partial" => "Shows usable signal on the synthetic probe but falls short of the Ready threshold.",
         Weak = "weak" => "Fails the synthetic capability probe or underperforms the reference baseline.",
-        #[default]
-        NotEvaluated = "not_evaluated" => "Capability was skipped or had insufficient samples/resolutions to grade.",
+        #[default] NotEvaluated = "not_evaluated" => "Capability was skipped or had insufficient samples/resolutions to grade.",
     }
 }
 
 api_structs! {
     /// Score and readiness verdict for one real-world capability question.
     CapabilityScore {
-        pub capability: String => "Stable snake_case capability identifier.",
-        pub question: String => "Human-readable real-world readiness question answered by this probe.",
-        pub grade: ReadinessGrade => "Assigned readiness tier (`ready`, `partial`, `weak`, or `not_evaluated`).",
-        @fin pub primary_metric: f64 => "Primary deterministic metric for this capability.",
-        @fin_opt pub baseline_metric: Option<f64> => "Reference baseline metric when a paired baseline was measured.",
-        @fin_opt pub delta: Option<f64> => "Signed difference relative to the baseline (`primary - baseline`), when defined.",
+        pub capability: String => "Stable snake_case capability identifier.", pub question: String => "Human-readable real-world readiness question answered by this probe.",
+        pub grade: ReadinessGrade => "Assigned readiness tier (`ready`, `partial`, `weak`, or `not_evaluated`).", @fin pub primary_metric: f64 => "Primary deterministic metric for this capability.",
+        @fin_opt_strict pub baseline_metric: Option<f64> => "Reference baseline metric when a paired baseline was measured.",
+        @fin_opt_strict pub delta: Option<f64> => "Signed difference relative to the baseline (`primary - baseline`), when defined.",
         @def pub notes: String => "Short deterministic summary of how this capability performed.",
     }
     /// Unified 8-capability real-world readiness scorecard produced by `folo-bench::omni::readiness`.
     OmniRealWorldScorecard {
-        pub engine_version: u32 => "Readiness evaluator engine version (`OMNI_READINESS_ENGINE_VERSION`).",
-        pub entry_name: String => "Name of the evaluated model or baseline entry.",
+        pub engine_version: u32 => "Readiness evaluator engine version (`OMNI_READINESS_ENGINE_VERSION`).", pub entry_name: String => "Name of the evaluated model or baseline entry.",
         @def pub capabilities: Vec<CapabilityScore> => "Graded capability verdicts across the real-world readiness probes.",
         @fin pub unseen_lighting_retention: f64 => "Shifted-vs-clean `mAP@0.50` retention ratio under unseen lighting and palette shifts.",
         @def_ser("finite_gap_vec::serialize", "finite_gap_vec::deserialize") pub sustained_occlusion_map50: Vec<(u32, f64)> => "Sustained blackout occlusion `mAP@0.50` keyed by consecutive blackout gap length (e.g. `[1, 4, 8, 16]`).",

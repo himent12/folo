@@ -18,15 +18,21 @@ fn features_enums_and_forward_compat() {
         .is_err()
     );
     for game in WorldRlEnvironment::ALL {
-        assert_eq!(WorldRlEnvironment::parse(game.as_str()), Some(game));
-        assert_eq!(serde_json::to_value(game).unwrap(), json!(game.as_str()));
+        assert_eq!(
+            (WorldRlEnvironment::parse(game.as_str()), serde_json::to_value(game).unwrap()),
+            (Some(game), json!(game.as_str()))
+        );
     }
     for arch in WorldArch::ALL {
-        assert_eq!(WorldArch::parse(arch.as_str()), Some(arch));
-        assert_eq!(serde_json::to_value(arch).unwrap(), json!(arch.as_str()));
+        assert_eq!(
+            (WorldArch::parse(arch.as_str()), serde_json::to_value(arch).unwrap()),
+            (Some(arch), json!(arch.as_str()))
+        );
     }
-    assert_eq!(serde_json::from_value::<WorldArch>(json!("folo-world-xl")).unwrap(), WorldArch::Unknown);
-    assert_eq!(WorldArch::Unknown.as_str(), "unknown");
+    assert_eq!(
+        (serde_json::from_value::<WorldArch>(json!("folo-world-xl")).unwrap(), WorldArch::Unknown.as_str()),
+        (WorldArch::Unknown, "unknown")
+    );
     assert_eq!(serde_json::from_value::<WorldOdeSolver>(json!("rk4")).unwrap(), WorldOdeSolver::Unknown);
     assert_eq!(
         serde_json::from_value::<WorldDatasetFormat>(json!("shards")).unwrap(),
@@ -66,21 +72,21 @@ fn world_action_and_train_config_custom_serde() {
         (WorldArch::FoloWorldN, 50, 16, 64, WorldOdeSolver::Euler, Optimizer::Auto)
     );
     assert_eq!((cfg.resolved_size(), cfg.memory_channels, cfg.bptt_steps), ([64, 64], 0, 1));
-    let default_json = serde_json::to_string(&cfg).unwrap();
-    for omitted in [
-        "\"width\"",
-        "\"height\"",
-        "\"memory_channels\"",
-        "\"bptt_steps\"",
-        "\"self_forcing_prob\"",
-        "\"terminal_oversample\"",
-        "\"cache_ram\"",
-        "\"flip_augment\"",
-        "\"vae_id\"",
-        "\"compute\"",
-    ] {
-        assert!(!default_json.contains(omitted), "should omit {omitted}");
-    }
+    crate::test_util::assert_omits_keys(
+        &cfg,
+        &[
+            "width",
+            "height",
+            "memory_channels",
+            "bptt_steps",
+            "self_forcing_prob",
+            "terminal_oversample",
+            "cache_ram",
+            "flip_augment",
+            "vae_id",
+            "compute",
+        ],
+    );
     let rich: WorldTrainConfig = serde_json::from_value(json!({
         "dataset_id": "wds_1", "width": 96, "height": 64, "memory_channels": 16, "bptt_steps": 4,
         "cache_ram": true, "flip_augment": true, "vae_id": "wvae_1",
@@ -95,36 +101,37 @@ fn world_action_and_train_config_custom_serde() {
 
 #[test]
 fn sse_events_non_finite_psnr_and_error_codes() {
-    for (name, data) in [
-        ("status", r#"{"status":"running","error":null,"steps_per_epoch":50,"epochs":50}"#),
-        (
-            "step",
-            r#"{"epoch":1,"step":10,"lr":0.0003,"loss":{"flow":0.12,"total":0.15},"samples_per_s":256.0,"eta_s":42.0}"#,
-        ),
-        (
-            "epoch",
-            r#"{"epoch":1,"train_loss":{"flow":0.12,"total":0.15},"val_psnr_1step":28.5,"val_ssim_1step":0.9,"copy_last_delta_psnr":3.2,"acs_acc":0.92,"acs_div":0.08,"rollout":[{"horizon":8,"psnr":24.1,"ssim":0.84,"mse":0.0039,"delta_l1":0.04}],"duration_s":14.3}"#,
-        ),
-        (
-            "sample",
-            r#"{"epoch":1,"sample_id":"ws_1","episode_id":"ep_0","start_frame":4,"horizon":8,"psnr_per_step":[29.0,null],"filmstrip_url":"/a.png"}"#,
-        ),
-        ("log", r#"{"t":"2026-12-01T00:00:06Z","level":"info","message":"done"}"#),
-        (
-            "cloud",
-            r#"{"connection_id":"cc_1","provider":"remote","offer":{"id":"gpu","gpu":"RTX 4090"},"phase":"training","max_hours":12.0}"#,
-        ),
-    ] {
-        let ev = WorldEvent::from_sse(name, data).unwrap().unwrap();
-        assert_eq!(ev.name(), name);
-        assert_eq!(WorldEvent::from_sse(name, &ev.data_json()).unwrap().unwrap(), ev);
-    }
-    assert!(WorldEvent::from_sse("future_event", "{}").is_none());
-    assert!(WorldEvent::from_sse("step", "{").unwrap().is_err());
+    crate::test_util::assert_sse_events(
+        WorldEvent::from_sse,
+        WorldEvent::name,
+        WorldEvent::data_json,
+        &[
+            ("status", r#"{"status":"running","error":null,"steps_per_epoch":50,"epochs":50}"#),
+            (
+                "step",
+                r#"{"epoch":1,"step":10,"lr":0.0003,"loss":{"flow":0.12,"total":0.15},"samples_per_s":256.0,"eta_s":42.0}"#,
+            ),
+            (
+                "epoch",
+                r#"{"epoch":1,"train_loss":{"flow":0.12,"total":0.15},"val_psnr_1step":28.5,"val_ssim_1step":0.9,"copy_last_delta_psnr":3.2,"acs_acc":0.92,"acs_div":0.08,"rollout":[{"horizon":8,"psnr":24.1,"ssim":0.84,"mse":0.0039,"delta_l1":0.04}],"duration_s":14.3}"#,
+            ),
+            (
+                "sample",
+                r#"{"epoch":1,"sample_id":"ws_1","episode_id":"ep_0","start_frame":4,"horizon":8,"psnr_per_step":[29.0,null],"filmstrip_url":"/a.png"}"#,
+            ),
+            ("log", r#"{"t":"2026-12-01T00:00:06Z","level":"info","message":"done"}"#),
+            (
+                "cloud",
+                r#"{"connection_id":"cc_1","provider":"remote","offer":{"id":"gpu","gpu":"RTX 4090"},"phase":"training","max_hours":12.0}"#,
+            ),
+        ],
+        "step",
+    );
 
     let loss = WorldLoss { flow: 0.0, reward: 0.0, done: 0.0, total: 0.0 };
     let h = |psnr| WorldHorizonMetric { horizon: 1, psnr, ssim: 1.0, mse: 0.0, delta_l1: 0.0 };
-    let ev = WorldEvent::Epoch(WorldEpoch {
+    let rt_sse = |ev: WorldEvent| WorldEvent::from_sse(ev.name(), &ev.data_json()).unwrap().unwrap();
+    let WorldEvent::Epoch(ep) = rt_sse(WorldEvent::Epoch(WorldEpoch {
         epoch: 1,
         train_loss: loss,
         val_psnr_1step: Some(f32::INFINITY),
@@ -134,13 +141,12 @@ fn sse_events_non_finite_psnr_and_error_codes() {
         acs_div: 0.0,
         rollout: vec![h(Some(f32::NAN))],
         duration_s: 1.2,
-    });
-    let WorldEvent::Epoch(ep) = WorldEvent::from_sse("epoch", &ev.data_json()).unwrap().unwrap() else {
+    })) else {
         unreachable!()
     };
     assert_eq!((ep.val_psnr_1step, ep.copy_last_delta_psnr, ep.rollout[0].psnr), (None, None, None));
 
-    let sev = WorldEvent::Sample(WorldSample {
+    let WorldEvent::Sample(sb) = rt_sse(WorldEvent::Sample(WorldSample {
         epoch: 1,
         sample_id: "s".into(),
         episode_id: "e".into(),
@@ -148,8 +154,7 @@ fn sse_events_non_finite_psnr_and_error_codes() {
         horizon: 2,
         psnr_per_step: vec![Some(f32::INFINITY), Some(31.5)],
         filmstrip_url: "/s.png".into(),
-    });
-    let WorldEvent::Sample(sb) = WorldEvent::from_sse("sample", &sev.data_json()).unwrap().unwrap() else {
+    })) else {
         unreachable!()
     };
     assert_eq!(sb.psnr_per_step, vec![None, Some(31.5)]);
@@ -205,12 +210,5 @@ fn world_schemas_generate_and_leave_unknown_out() {
     assert!(s::<WorldAction>().contains("4294967295"));
     let splits = s::<WorldSplits>();
     assert!(splits.contains("Training episodes") && !splits.contains("Training images"));
-    check_schemas!(
-        WorldEnvList,
-        WorldDatasetList,
-        WorldRunList,
-        WorldModelList,
-        WorldSession,
-        WorldRolloutResponse
-    );
+    check_schemas! { WorldEnvList, WorldDatasetList, WorldRunList, WorldModelList, WorldSession, WorldRolloutResponse; }
 }

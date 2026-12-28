@@ -37,14 +37,12 @@ impl RewardDoneAccum {
         self.reward_cons.record(pred_reward.is_some());
         if let Some(pr) = pred_reward {
             let err = pr as f64 - gt.reward as f64;
-            self.reward_samples += 1;
-            self.reward_abs_sum += err.abs();
-            self.reward_sq_sum += err * err;
+            (self.reward_samples, self.reward_abs_sum, self.reward_sq_sum) =
+                (self.reward_samples + 1, self.reward_abs_sum + err.abs(), self.reward_sq_sum + err * err);
             if gt.reward != 0.0 {
                 self.nonzero_reward_samples += 1;
-                if (pr > 0.0 && gt.reward > 0.0) || (pr < 0.0 && gt.reward < 0.0) {
-                    self.nonzero_reward_sign_hits += 1;
-                }
+                self.nonzero_reward_sign_hits +=
+                    u64::from((pr > 0.0 && gt.reward > 0.0) || (pr < 0.0 && gt.reward < 0.0));
             }
         }
         let gt_term = matches!(gt.done, DoneFlag::Terminated);
@@ -60,9 +58,7 @@ impl RewardDoneAccum {
                 (false, false) => {}
             }
         }
-        if gt_term {
-            *gt_already_terminated = true;
-        }
+        *gt_already_terminated |= gt_term;
     }
 
     pub(crate) fn check_consistent(&self) -> std::result::Result<(), String> {
@@ -88,17 +84,15 @@ impl RewardDoneAccum {
             (None, None, None)
         };
         let (tp, fp, fn_c) = (self.done_tp, self.done_fp, self.done_fn);
-        let (done_precision, done_recall, done_f1) =
-            if self.done_samples == 0 || (tp == 0 && fp == 0 && fn_c == 0) {
-                (None, None, None)
-            } else if tp == 0 && fn_c == 0 {
-                (Some(0.0), None, Some(0.0))
-            } else {
-                let p = if tp + fp > 0 { tp as f64 / (tp + fp) as f64 } else { 0.0 };
-                let r = tp as f64 / (tp + fn_c) as f64;
-                let f1 = (2 * tp) as f64 / (2 * tp + fp + fn_c) as f64;
-                (Some(clean_f64(p)), Some(clean_f64(r)), Some(clean_f64(f1)))
-            };
+        let (done_precision, done_recall, done_f1) = match (self.done_samples, tp, fp, fn_c) {
+            (0, _, _, _) | (_, 0, 0, 0) => (None, None, None),
+            (_, 0, _, 0) => (Some(0.0), None, Some(0.0)),
+            _ => (
+                Some(clean_f64(if tp + fp > 0 { tp as f64 / (tp + fp) as f64 } else { 0.0 })),
+                Some(clean_f64(tp as f64 / (tp + fn_c) as f64)),
+                Some(clean_f64((2 * tp) as f64 / (2 * tp + fp + fn_c) as f64)),
+            ),
+        };
         Some(RewardDoneMetrics {
             reward_samples: self.reward_samples,
             nonzero_reward_samples: self.nonzero_reward_samples,
@@ -212,15 +206,17 @@ fn score_horizon_step(
     color_tol: u8,
 ) -> Result<([f64; 8], EntityStepCounts)> {
     let step_mse = mse(pred_frame, &gt.frame).map_err(env_err)?;
-    let step_l1 = l1(pred_frame, &gt.frame).map_err(env_err)?;
     let step_psnr = report_psnr(step_mse);
-    let step_ssim = if step_mse == 0.0 { 1.0 } else { ssim(pred_frame, &gt.frame).map_err(env_err)? };
-    let step_m_l1 = motion_delta_l1(pred_prev, pred_frame).map_err(env_err)?;
-    let step_m_err = motion_delta_error(pred_prev, pred_frame, gt_prev, &gt.frame).map_err(env_err)?;
     let cl_psnr = report_psnr(mse(ctx_last, &gt.frame).map_err(env_err)?);
-    let entities = score_step_entities(env_name, pred_frame, gt, color_tol);
-    Ok((
-        [step_psnr, step_ssim, step_l1, step_mse, step_m_l1, step_m_err, cl_psnr, step_psnr - cl_psnr],
-        entities,
-    ))
+    let vals = [
+        step_psnr,
+        if step_mse == 0.0 { 1.0 } else { ssim(pred_frame, &gt.frame).map_err(env_err)? },
+        l1(pred_frame, &gt.frame).map_err(env_err)?,
+        step_mse,
+        motion_delta_l1(pred_prev, pred_frame).map_err(env_err)?,
+        motion_delta_error(pred_prev, pred_frame, gt_prev, &gt.frame).map_err(env_err)?,
+        cl_psnr,
+        step_psnr - cl_psnr,
+    ];
+    Ok((vals, score_step_entities(env_name, pred_frame, gt, color_tol)))
 }

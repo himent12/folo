@@ -97,37 +97,23 @@ pub fn check_plan(plan: &BenchPlan) -> Result<BenchPlan, String> {
     let mut conditions = Vec::with_capacity(plan.conditions.len());
     for (i, pc) in plan.conditions.iter().enumerate() {
         let Some(c) = Condition::parse(&pc.condition) else {
-            let known: Vec<&str> = Condition::ALL.iter().map(|c| c.id()).collect();
+            let known = Condition::ALL.map(Condition::id).join(", ");
             return Err(format!(
-                "plan condition {} is `{}`, which is not a condition of the catalog (one of {})",
+                "plan condition {} is `{}`, which is not a condition of the catalog (one of {known})",
                 i + 1,
-                pc.condition,
-                known.join(", ")
+                pc.condition
             ));
         };
-        if seen.contains(&c) {
-            return Err(format!(
-                "plan names the condition `{}` twice; name each condition at most once",
-                c.id()
-            ));
-        }
-        seen.push(c);
         let s = &pc.severities;
-        let ascending = s.windows(2).all(|p| p[0] < p[1]);
-        if s.is_empty() || !ascending || s.iter().any(|v| !(1..=BENCH_SEVERITIES).contains(v)) {
-            return Err(format!(
-                "the severities of `{}` are {s:?}; they must be 1 to {BENCH_SEVERITIES} distinct values from 1 to \
-                 {BENCH_SEVERITIES}, in ascending order, e.g. [1, 3, 5]",
+        crate::check_all!(std::convert::identity;
+            !seen.contains(&c) => format!("plan names the condition `{}` twice; name each condition at most once", c.id());
+            !s.is_empty() && s.windows(2).all(|p| p[0] < p[1]) && s.iter().all(|v| (1..=BENCH_SEVERITIES).contains(v)) => format!(
+                "the severities of `{}` are {s:?}; they must be 1 to {BENCH_SEVERITIES} distinct values from 1 to {BENCH_SEVERITIES}, in ascending order, e.g. [1, 3, 5]",
                 c.id()
-            ));
-        }
-        if !(pc.weight > 0.0 && pc.weight <= MAX_WEIGHT) {
-            return Err(format!(
-                "the weight of `{}` is {}; it must be above 0 and at most {MAX_WEIGHT}",
-                c.id(),
-                pc.weight
-            ));
-        }
+            );
+            pc.weight > 0.0 && pc.weight <= MAX_WEIGHT => format!("the weight of `{}` is {}; it must be above 0 and at most {MAX_WEIGHT}", c.id(), pc.weight);
+        );
+        seen.push(c);
         conditions.push(BenchPlanCondition {
             condition: pc.condition.clone(),
             severities: s.clone(),
@@ -182,24 +168,25 @@ mod tests {
 
     #[test]
     fn check_plan_validation_and_normalization() {
-        let bad_cases = [
-            (vec![pc("haze", &[1], 1.0), pc("fog", &[1], 1.0)], "plan condition 2 is `fog`"),
-            (vec![pc("Haze", &[1], 1.0)], "plan condition 1 is `Haze`"),
-            (vec![pc("jpeg", &[1], 1.0), pc("jpeg", &[3], 1.0)], "`jpeg` twice"),
-            (vec![pc("defocus", &[], 1.0)], "severities of `defocus`"),
-            (vec![pc("defocus", &[0], 1.0)], "severities of `defocus`"),
-            (vec![pc("defocus", &[6], 1.0)], "severities of `defocus`"),
-            (vec![pc("defocus", &[3, 1], 1.0)], "severities of `defocus`"),
-            (vec![pc("defocus", &[1, 1], 1.0)], "severities of `defocus`"),
-            (vec![pc("defocus", &[1, 2, 3, 4, 5, 5], 1.0)], "severities of `defocus`"),
-            (vec![pc("haze", &[1], 0.0)], "weight of `haze`"),
-            (vec![pc("haze", &[1], -1.0)], "weight of `haze`"),
-            (vec![pc("haze", &[1], 10.001)], "weight of `haze`"),
-            (vec![pc("haze", &[1], f32::NAN)], "weight of `haze`"),
-            (vec![pc("haze", &[1], f32::INFINITY)], "weight of `haze`"),
+        type Spec<'a> = (&'a str, &'a [u8], f32);
+        let bad_cases: &[(&[Spec<'_>], &str)] = &[
+            (&[("haze", &[1], 1.0), ("fog", &[1], 1.0)], "plan condition 2 is `fog`"),
+            (&[("Haze", &[1], 1.0)], "plan condition 1 is `Haze`"),
+            (&[("jpeg", &[1], 1.0), ("jpeg", &[3], 1.0)], "`jpeg` twice"),
+            (&[("defocus", &[], 1.0)], "severities of `defocus`"),
+            (&[("defocus", &[0], 1.0)], "severities of `defocus`"),
+            (&[("defocus", &[6], 1.0)], "severities of `defocus`"),
+            (&[("defocus", &[3, 1], 1.0)], "severities of `defocus`"),
+            (&[("defocus", &[1, 1], 1.0)], "severities of `defocus`"),
+            (&[("defocus", &[1, 2, 3, 4, 5, 5], 1.0)], "severities of `defocus`"),
+            (&[("haze", &[1], 0.0)], "weight of `haze`"),
+            (&[("haze", &[1], -1.0)], "weight of `haze`"),
+            (&[("haze", &[1], 10.001)], "weight of `haze`"),
+            (&[("haze", &[1], f32::NAN)], "weight of `haze`"),
+            (&[("haze", &[1], f32::INFINITY)], "weight of `haze`"),
         ];
-        for (conds, needle) in bad_cases {
-            let err = check_plan(&plan(conds)).unwrap_err();
+        for &(specs, needle) in bad_cases {
+            let err = check_plan(&plan(specs.iter().map(|&(c, s, w)| pc(c, s, w)).collect())).unwrap_err();
             assert!(err.contains(needle), "expected {needle:?} in {err:?}");
         }
         for good in [
@@ -210,16 +197,14 @@ mod tests {
         }
 
         let mut p = plan(vec![pc("haze", &[1, 3], 2.0), pc("jpeg", &[5], 1.0)]);
-        p.conditions[0].why = Some("  murky pond  ".into());
-        p.conditions[1].why = Some("   ".into());
-        p.rationale = Some("\n".into());
+        (p.conditions[0].why, p.conditions[1].why, p.rationale) =
+            (Some("  murky pond  ".into()), Some("   ".into()), Some("\n".into()));
         p.designed_by = Some(BenchDesigner { agent: LabelAgentId::Codex, model: None });
         let n = check_plan(&p).unwrap();
         assert_eq!(
-            (n.conditions[0].why.as_deref(), &n.conditions[1].why, &n.rationale),
-            (Some("murky pond"), &None, &None)
+            (n.conditions[0].why.as_deref(), &n.conditions[1].why, &n.rationale, &n.designed_by),
+            (Some("murky pond"), &None, &None, &p.designed_by)
         );
-        assert_eq!(n.designed_by, p.designed_by);
         assert_eq!(variants(&n), vec![(Condition::Haze, 1), (Condition::Haze, 3), (Condition::Jpeg, 5)]);
     }
 }

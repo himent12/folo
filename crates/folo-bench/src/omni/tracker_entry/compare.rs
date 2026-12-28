@@ -28,48 +28,36 @@ crate::bench_structs! {
     /// Forecast accuracy split between linear free-flight steps and steps at/after nonlinear events
     /// (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).
     ForecastSplitMetrics {
-        pub overall_map50: f64 => "Overall forecast `mAP@0.50` across all scored rollout steps.",
-        pub linear_map50: f64 => "Forecast `mAP@0.50` on linear free-flight steps (before any nonlinear event in the rollout).",
+        pub overall_map50: f64 => "Overall forecast `mAP@0.50` across all scored rollout steps.", pub linear_map50: f64 => "Forecast `mAP@0.50` on linear free-flight steps (before any nonlinear event in the rollout).",
         pub nonlinear_map50: f64 => "Forecast `mAP@0.50` on steps at or after a nonlinear event (`WALL_BOUNCE | COLLISION | COLLECT | BRICK_BREAK`).",
-        pub linear_frames: u64 => "Number of linear free-flight rollout frames scored.",
-        pub nonlinear_frames: u64 => "Number of nonlinear-event rollout frames scored.",
+        pub linear_frames: u64 => "Number of linear free-flight rollout frames scored.", pub nonlinear_frames: u64 => "Number of nonlinear-event rollout frames scored.",
     }
     /// Box-level multi-object tracking identity metrics scored over the `sustained_occlusion` stream.
     TrackingIdentityMetrics {
-        pub id_switches: u64 => "Total identity switches across ground-truth entity trajectories.",
-        pub idf1: f64 => "Identification F1 (`2 * IDTP / (2 * IDTP + IDFP + IDFN)`) in `[0.0, 1.0]`.",
-        pub post_occlusion_reid: Option<f64> => "Fraction of occluded entity reappearances retaining their pre-occlusion track ID (`None` if none occurred).",
-        pub occlusion_reappearances: u64 => "Total occluded entity reappearances observed.",
+        pub id_switches: u64 => "Total identity switches across ground-truth entity trajectories.", pub idf1: f64 => "Identification F1 (`2 * IDTP / (2 * IDTP + IDFP + IDFN)`) in `[0.0, 1.0]`.",
+        pub post_occlusion_reid: Option<f64> => "Fraction of occluded entity reappearances retaining their pre-occlusion track ID (`None` if none occurred).", pub occlusion_reappearances: u64 => "Total occluded entity reappearances observed.",
     }
     /// Per-contestant summary inside [`TrackerComparisonReport`].
     TrackerComparisonSide {
-        pub entry_name: String => "Display name of the evaluated entry.",
-        pub report: OmniEvalReport => "Full 6-axis [`OmniEvalReport`] computed on the configured benchmark spec.",
-        pub clean_map50: f64 => "Clean single-frame detection `mAP@0.50`.",
-        pub alternating_occlusion_map50: f64 => "Alternating `occlusion` (severity 3) temporal `mAP@0.50`.",
-        pub sustained_occlusion_map50: f64 => "`sustained_occlusion` (severity 3) temporal `mAP@0.50`.",
-        pub forecast_split: ForecastSplitMetrics => "Linear free-flight vs nonlinear event forecast `mAP@0.50` split.",
+        pub entry_name: String => "Display name of the evaluated entry.", pub report: OmniEvalReport => "Full 6-axis [`OmniEvalReport`] computed on the configured benchmark spec.",
+        pub clean_map50: f64 => "Clean single-frame detection `mAP@0.50`.", pub alternating_occlusion_map50: f64 => "Alternating `occlusion` (severity 3) temporal `mAP@0.50`.",
+        pub sustained_occlusion_map50: f64 => "`sustained_occlusion` (severity 3) temporal `mAP@0.50`.", pub forecast_split: ForecastSplitMetrics => "Linear free-flight vs nonlinear event forecast `mAP@0.50` split.",
         pub object_acs_accuracy: Option<f64> => "Object-level counterfactual Action Control Sensitivity (`[0.0, 1.0]`).",
         pub tracking_identity: Option<TrackingIdentityMetrics> => "Native multi-object tracking identity metrics over `sustained_occlusion`, or `None` when the contestant emits only boxes (`step_observe_tracked -> None`) or the environment lacks screen-space 2-D ground-truth entity coordinates (e.g. `fps3d` / `flight3d` / `racer3d`).",
     }
     /// Head-to-head comparison deltas (`omni - baseline`).
     TrackerComparisonDelta {
-        pub clean_map50: f64 => "`omni.clean_map50 - baseline.clean_map50`.",
-        pub alternating_occlusion_map50: f64 => "`omni.alternating_occlusion_map50 - baseline.alternating_occlusion_map50`.",
-        pub sustained_occlusion_map50: f64 => "`omni.sustained_occlusion_map50 - baseline.sustained_occlusion_map50`.",
-        pub linear_forecast_map50: f64 => "`omni.forecast_split.linear_map50 - baseline.forecast_split.linear_map50`.",
-        pub nonlinear_forecast_map50: f64 => "`omni.forecast_split.nonlinear_map50 - baseline.forecast_split.nonlinear_map50`.",
-        pub object_acs_accuracy: Option<f64> => "`omni.object_acs_accuracy - baseline.object_acs_accuracy`, when both are defined.",
+        pub clean_map50: f64 => "`omni.clean_map50 - baseline.clean_map50`.", pub alternating_occlusion_map50: f64 => "`omni.alternating_occlusion_map50 - baseline.alternating_occlusion_map50`.",
+        pub sustained_occlusion_map50: f64 => "`omni.sustained_occlusion_map50 - baseline.sustained_occlusion_map50`.", pub linear_forecast_map50: f64 => "`omni.forecast_split.linear_map50 - baseline.forecast_split.linear_map50`.",
+        pub nonlinear_forecast_map50: f64 => "`omni.forecast_split.nonlinear_map50 - baseline.forecast_split.nonlinear_map50`.", pub object_acs_accuracy: Option<f64> => "`omni.object_acs_accuracy - baseline.object_acs_accuracy`, when both are defined.",
         pub idf1: Option<f64> => "`omni.tracking_identity.idf1 - baseline.tracking_identity.idf1`, when both emit native tracks.",
         pub id_switches: Option<i64> => "`omni.tracking_identity.id_switches - baseline.tracking_identity.id_switches` (negative favors omni), when both emit native tracks.",
         pub post_occlusion_reid: Option<f64> => "`omni.tracking_identity.post_occlusion_reid - baseline.tracking_identity.post_occlusion_reid`.",
     }
     /// Honest head-to-head comparison between an Omni entry and a Detector+Tracker (or other) baseline.
     TrackerComparisonReport {
-        pub env_name: String => "Canonical evaluated environment name.",
-        pub omni: TrackerComparisonSide => "Unified Vision-World (Omni) contestant metrics.",
-        pub baseline: TrackerComparisonSide => "Baseline (e.g. `DetectorTrackerOmniEntry` or `CopyLastOmniEntry`) metrics.",
-        pub delta: TrackerComparisonDelta => "Direct metric deltas (`omni - baseline`).",
+        pub env_name: String => "Canonical evaluated environment name.", pub omni: TrackerComparisonSide => "Unified Vision-World (Omni) contestant metrics.",
+        pub baseline: TrackerComparisonSide => "Baseline (e.g. `DetectorTrackerOmniEntry` or `CopyLastOmniEntry`) metrics.", pub delta: TrackerComparisonDelta => "Direct metric deltas (`omni - baseline`).",
     }
 }
 
@@ -93,11 +81,12 @@ where
     let baseline = evaluate_side(tracker_entry, &suite, &episodes)?;
     let env_name = suite.env_name;
 
-    let opt_diff = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(x, y)| clean_f64(x - y));
+    let diff = |a: f64, b: f64| clean_f64(a - b);
+    let opt_diff = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(x, y)| diff(x, y));
     let (idf1, id_switches, post_occlusion_reid) =
         match (&omni.tracking_identity, &baseline.tracking_identity) {
             (Some(oi), Some(bi)) => (
-                Some(clean_f64(oi.idf1 - bi.idf1)),
+                Some(diff(oi.idf1, bi.idf1)),
                 Some(oi.id_switches as i64 - bi.id_switches as i64),
                 opt_diff(oi.post_occlusion_reid, bi.post_occlusion_reid),
             ),
@@ -105,18 +94,16 @@ where
         };
 
     let delta = TrackerComparisonDelta {
-        clean_map50: clean_f64(omni.clean_map50 - baseline.clean_map50),
-        alternating_occlusion_map50: clean_f64(
-            omni.alternating_occlusion_map50 - baseline.alternating_occlusion_map50,
+        clean_map50: diff(omni.clean_map50, baseline.clean_map50),
+        alternating_occlusion_map50: diff(
+            omni.alternating_occlusion_map50,
+            baseline.alternating_occlusion_map50,
         ),
-        sustained_occlusion_map50: clean_f64(
-            omni.sustained_occlusion_map50 - baseline.sustained_occlusion_map50,
-        ),
-        linear_forecast_map50: clean_f64(
-            omni.forecast_split.linear_map50 - baseline.forecast_split.linear_map50,
-        ),
-        nonlinear_forecast_map50: clean_f64(
-            omni.forecast_split.nonlinear_map50 - baseline.forecast_split.nonlinear_map50,
+        sustained_occlusion_map50: diff(omni.sustained_occlusion_map50, baseline.sustained_occlusion_map50),
+        linear_forecast_map50: diff(omni.forecast_split.linear_map50, baseline.forecast_split.linear_map50),
+        nonlinear_forecast_map50: diff(
+            omni.forecast_split.nonlinear_map50,
+            baseline.forecast_split.nonlinear_map50,
         ),
         object_acs_accuracy: opt_diff(omni.object_acs_accuracy, baseline.object_acs_accuracy),
         idf1,
@@ -160,9 +147,8 @@ fn score_forecast_linear_nonlinear<E: OmniEntry + ?Sized>(
     num_classes: usize,
     gt_episodes: &[GroundTruthEpisode],
 ) -> Result<ForecastSplitMetrics> {
-    let mut overall_eval = Evaluator::new(num_classes);
-    let mut linear_eval = Evaluator::new(num_classes);
-    let mut nonlinear_eval = Evaluator::new(num_classes);
+    let (mut overall_eval, mut linear_eval, mut nonlinear_eval) =
+        (Evaluator::new(num_classes), Evaluator::new(num_classes), Evaluator::new(num_classes));
     let (mut linear_frames, mut nonlinear_frames) = (0u64, 0u64);
 
     for ep in gt_episodes {
@@ -170,19 +156,17 @@ fn score_forecast_linear_nonlinear<E: OmniEntry + ?Sized>(
         let mut seen_nonlinear = false;
         for ((action, gt), gt_boxes) in ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes) {
             let out = entry.step_rollout(action)?;
-            if (gt.info.events & NONLINEAR_EVENT_MASK) != 0 {
-                seen_nonlinear = true;
-            }
+            seen_nonlinear |= (gt.info.events & NONLINEAR_EVENT_MASK) != 0;
             let preds = sanitize_detections(&out.anticipated_detections, num_classes, cfg.resolution);
             let truths = frame_boxes_to_truths(gt_boxes, cfg.resolution);
             overall_eval.add_image(&preds, &truths);
-            if seen_nonlinear {
-                nonlinear_eval.add_image(&preds, &truths);
-                nonlinear_frames += 1;
+            let (ev, cnt) = if seen_nonlinear {
+                (&mut nonlinear_eval, &mut nonlinear_frames)
             } else {
-                linear_eval.add_image(&preds, &truths);
-                linear_frames += 1;
-            }
+                (&mut linear_eval, &mut linear_frames)
+            };
+            ev.add_image(&preds, &truths);
+            *cnt += 1;
         }
     }
 
@@ -223,23 +207,15 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
     let num_classes = classes.len();
     let mut map_eval = Evaluator::new(num_classes);
     let score_gt_ids = env_supports_2d_entity_gt_ids(env_name);
-    let mut id_switches = 0u64;
-    let mut total_idtp = 0u64;
-    let mut total_gt = 0u64;
-    let mut total_pred = 0u64;
-    let mut occlusion_reappearances = 0u64;
-    let mut occlusion_reidentified = 0u64;
+    let (mut id_switches, mut total_idtp, mut total_gt, mut total_pred) = (0u64, 0u64, 0u64, 0u64);
+    let (mut occlusion_reappearances, mut occlusion_reidentified) = (0u64, 0u64);
     let mut tracked_cons = OptionConsistency::default();
 
     for (ep_idx, ep) in gt_episodes.iter().enumerate() {
         entry.reset(&ep.ctx)?;
-        let mut prev_unmatched_gt: Vec<(u64, u32, Xyxy)> = Vec::new();
-        let mut next_synth_gt_id = 1_000_000u64;
-
-        let mut last_pred_for_gt: HashMap<u64, u64> = HashMap::new();
-        let mut last_visible_pred_for_gt: HashMap<u64, u64> = HashMap::new();
-        let mut pre_occ_pred_for_gt: HashMap<u64, Option<u64>> = HashMap::new();
-        let mut currently_occluded: HashMap<u64, bool> = HashMap::new();
+        let (mut prev_unmatched_gt, mut next_synth_gt_id) = (Vec::new(), 1_000_000u64);
+        let (mut last_pred_for_gt, mut last_visible_pred_for_gt) = (HashMap::new(), HashMap::new());
+        let (mut pre_occ_pred_for_gt, mut currently_occluded) = (HashMap::new(), HashMap::new());
         let mut pair_counts: BTreeMap<(u64, u64), u64> = BTreeMap::new();
 
         for (t, ((action, step), boxes)) in ep.actions.iter().zip(&ep.steps).zip(&ep.step_boxes).enumerate() {
@@ -262,13 +238,7 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
                 None
             };
 
-            let Some(clean_tracks) = native_tracks else {
-                continue;
-            };
-            if !score_gt_ids {
-                continue;
-            }
-
+            let Some(clean_tracks) = native_tracks.filter(|_| score_gt_ids) else { continue };
             let gt_tracked = assign_gt_ids(
                 boxes,
                 &step.info.entities,
@@ -277,25 +247,21 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
                 &mut prev_unmatched_gt,
                 &mut next_synth_gt_id,
             );
-
             // Determine which GT boxes are currently hidden under a blackout patch in `corrupted`.
             let gt_as_dets: Vec<Detection> =
                 gt_tracked.iter().map(|&(_, cls, bbox)| Detection { bbox, score: 1.0, class: cls }).collect();
             let visible_gt = visible_under_occlusion(&corrupted, &step.frame, &gt_as_dets);
-
-            total_gt += gt_tracked.len() as u64;
-            total_pred += clean_tracks.len() as u64;
+            (total_gt, total_pred) =
+                (total_gt + gt_tracked.len() as u64, total_pred + clean_tracks.len() as u64);
 
             // 1. Accumulate all eligible per-frame (gt_id, pred_id) trajectory overlaps for exact
             //    global IDF1 assignment, kept strictly separate from frame-level switch matching.
             let mut frame_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
             for &(gt_id, gcls, gbox) in &gt_tracked {
-                for tr in &clean_tracks {
-                    if tr.class_id == gcls {
-                        let iou = box_iou(&gbox, &tr.bbox, IouKind::Iou);
-                        if iou.is_finite() && iou >= 0.5 && frame_pairs.insert((gt_id, tr.track_id)) {
-                            *pair_counts.entry((gt_id, tr.track_id)).or_insert(0) += 1;
-                        }
+                for tr in clean_tracks.iter().filter(|tr| tr.class_id == gcls) {
+                    let iou = box_iou(&gbox, &tr.bbox, IouKind::Iou);
+                    if iou.is_finite() && iou >= 0.5 && frame_pairs.insert((gt_id, tr.track_id)) {
+                        *pair_counts.entry((gt_id, tr.track_id)).or_insert(0) += 1;
                     }
                 }
             }
@@ -304,12 +270,9 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
             let matches = match_gt_to_tracks(&gt_tracked, &clean_tracks, 0.5);
             let mut matched_gt_map: HashMap<u64, u64> = HashMap::with_capacity(matches.len());
             for (gi, pi) in matches {
-                let gt_id = gt_tracked[gi].0;
-                let pred_id = clean_tracks[pi].track_id;
+                let (gt_id, pred_id) = (gt_tracked[gi].0, clean_tracks[pi].track_id);
                 matched_gt_map.insert(gt_id, pred_id);
-                if let Some(prev_pid) = last_pred_for_gt.insert(gt_id, pred_id)
-                    && prev_pid != pred_id
-                {
+                if last_pred_for_gt.insert(gt_id, pred_id).is_some_and(|prev| prev != pred_id) {
                     id_switches += 1;
                 }
             }
@@ -319,13 +282,10 @@ fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
             for &(gt_id, cls, bbox) in &gt_tracked {
                 let is_visible =
                     visible_gt.iter().any(|v| v.class == cls && box_iou(&v.bbox, &bbox, IouKind::Iou) > 0.99);
-                if !is_visible {
-                    let was_occluded = currently_occluded.insert(gt_id, true).unwrap_or(false);
-                    if !was_occluded {
-                        pre_occ_pred_for_gt.insert(gt_id, last_visible_pred_for_gt.get(&gt_id).copied());
-                    }
-                } else {
-                    let was_occluded = currently_occluded.insert(gt_id, false).unwrap_or(false);
+                let was_occluded = currently_occluded.insert(gt_id, !is_visible).unwrap_or(false);
+                if !is_visible && !was_occluded {
+                    pre_occ_pred_for_gt.insert(gt_id, last_visible_pred_for_gt.get(&gt_id).copied());
+                } else if is_visible {
                     if was_occluded {
                         occlusion_reappearances += 1;
                         if let Some(Some(pre_pid)) = pre_occ_pred_for_gt.remove(&gt_id)
@@ -499,37 +459,28 @@ fn optimal_max_bipartite_matches(pair_counts: &BTreeMap<(u64, u64), u64>) -> u64
     }
 
     let mut u = vec![0i64; n + 1];
-    let mut v = vec![0i64; m + 1];
-    let mut p = vec![0usize; m + 1];
-    let mut way = vec![0usize; m + 1];
+    let (mut v, mut p, mut way) = (vec![0i64; m + 1], vec![0usize; m + 1], vec![0usize; m + 1]);
 
     for i in 1..=n {
         p[0] = i;
-        let mut j0 = 0usize;
-        let mut minv = vec![i64::MAX; m + 1];
-        let mut used = vec![false; m + 1];
+        let (mut j0, mut minv, mut used) = (0usize, vec![i64::MAX; m + 1], vec![false; m + 1]);
         loop {
             used[j0] = true;
-            let i0 = p[j0];
-            let mut delta = i64::MAX;
-            let mut j1 = 0usize;
+            let (i0, mut delta, mut j1) = (p[j0], i64::MAX, 0usize);
             for j in 1..=m {
                 if !used[j] {
                     let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
                     if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
+                        (minv[j], way[j]) = (cur, j0);
                     }
                     if minv[j] < delta {
-                        delta = minv[j];
-                        j1 = j;
+                        (delta, j1) = (minv[j], j);
                     }
                 }
             }
             for j in 0..=m {
                 if used[j] {
-                    u[p[j]] += delta;
-                    v[j] -= delta;
+                    (u[p[j]], v[j]) = (u[p[j]] + delta, v[j] - delta);
                 } else {
                     minv[j] -= delta;
                 }
@@ -549,16 +500,7 @@ fn optimal_max_bipartite_matches(pair_counts: &BTreeMap<(u64, u64), u64>) -> u64
         }
     }
 
-    let mut total_w = 0u64;
-    for j in 1..=m {
-        if p[j] != 0 {
-            let w = max_w - cost[p[j] - 1][j - 1];
-            if w > 0 {
-                total_w += w as u64;
-            }
-        }
-    }
-    total_w
+    (1..=m).filter(|&j| p[j] != 0).map(|j| (max_w - cost[p[j] - 1][j - 1]).max(0) as u64).sum()
 }
 
 #[cfg(test)]
@@ -568,18 +510,19 @@ mod tests {
     #[test]
     fn optimal_max_bipartite_matches_beats_greedy_on_id_swap_matrix() {
         // Greedy selects (1,1)=9, blocking (1,2)=8 and (2,1)=8; optimal selects 8 + 8 = 16.
-        let mut pairs = BTreeMap::new();
-        pairs.insert((1, 1), 9);
-        pairs.insert((1, 2), 8);
-        pairs.insert((2, 1), 8);
-        assert_eq!(optimal_max_bipartite_matches(&pairs), 16);
-
+        assert_eq!(
+            optimal_max_bipartite_matches(&BTreeMap::from([((1, 1), 9), ((1, 2), 8), ((2, 1), 8)])),
+            16
+        );
         // Rectangular transpose case (more GT trajectories than predicted trajectories).
-        let mut rect = BTreeMap::new();
-        rect.insert((1, 10), 7);
-        rect.insert((2, 10), 6);
-        rect.insert((2, 20), 6);
-        rect.insert((3, 20), 5);
-        assert_eq!(optimal_max_bipartite_matches(&rect), 13);
+        assert_eq!(
+            optimal_max_bipartite_matches(&BTreeMap::from([
+                ((1, 10), 7),
+                ((2, 10), 6),
+                ((2, 20), 6),
+                ((3, 20), 5)
+            ])),
+            13
+        );
     }
 }

@@ -31,11 +31,7 @@ pub(crate) struct OptionConsistency {
 impl OptionConsistency {
     #[inline]
     pub(crate) fn record(&mut self, is_some: bool) {
-        if is_some {
-            self.seen_some = true;
-        } else {
-            self.seen_none = true;
-        }
+        *(if is_some { &mut self.seen_some } else { &mut self.seen_none }) = true;
     }
 
     #[inline]
@@ -132,13 +128,19 @@ impl EpisodeSpec<'_> {
 
         let mut out = env.reset(episode_seed);
         let mut terminated = out.done == DoneFlag::Terminated;
-        let mut frames = Vec::with_capacity(warmup + 1);
-        let mut boxes = Vec::with_capacity(if render_boxes { self.context_len } else { 0 });
-        let mut prefix_actions = Vec::with_capacity(warmup);
-        frames.push(out.frame);
-        if render_boxes {
-            boxes.push(env.render_boxes());
-        }
+        let (mut frames, mut boxes, mut prefix_actions) = (
+            Vec::with_capacity(warmup + 1),
+            Vec::with_capacity(if render_boxes { self.context_len } else { 0 }),
+            Vec::with_capacity(warmup),
+        );
+        let push_obs =
+            |frames: &mut Vec<Image>, boxes: &mut Vec<Vec<FrameBox>>, frame: Image, env: &dyn Environment| {
+                frames.push(frame);
+                if render_boxes {
+                    boxes.push(env.render_boxes());
+                }
+            };
+        push_obs(&mut frames, &mut boxes, out.frame, env.as_ref());
         for step in 0..warmup {
             if step >= required && out.done.is_done() {
                 break;
@@ -147,10 +149,7 @@ impl EpisodeSpec<'_> {
             out = env.step(&action);
             terminated |= out.done == DoneFlag::Terminated;
             prefix_actions.push(action);
-            frames.push(out.frame);
-            if render_boxes {
-                boxes.push(env.render_boxes());
-            }
+            push_obs(&mut frames, &mut boxes, out.frame, env.as_ref());
         }
         // The replay prefix retains every action. Only the most recent window is observable.
         let start = frames.len() - self.context_len;
@@ -230,21 +229,11 @@ pub fn evaluate_world_suite<E: WorldEntry + ?Sized>(
     let mut expected_heads: Option<(bool, bool)> = None;
     for env_name in &canonical_envs {
         let (report, has_reward, has_done) = evaluate_world_entry_inner(env_name, cfg, entry)?;
-        match expected_heads {
-            None => expected_heads = Some((has_reward, has_done)),
-            Some((exp_r, exp_d)) => {
-                if has_reward != exp_r {
-                    return Err(WorldBenchError::Entry(
-                        "inconsistent reward head across environments: entry must emit Some(reward) or None consistently across the suite".into(),
-                    ));
-                }
-                if has_done != exp_d {
-                    return Err(WorldBenchError::Entry(
-                        "inconsistent done head across environments: entry must emit Some(done) or None consistently across the suite".into(),
-                    ));
-                }
-            }
-        }
+        let (exp_r, exp_d) = *expected_heads.get_or_insert((has_reward, has_done));
+        crate::check_all!(WorldBenchError::Entry;
+            has_reward == exp_r => "inconsistent reward head across environments: entry must emit Some(reward) or None consistently across the suite";
+            has_done == exp_d => "inconsistent done head across environments: entry must emit Some(done) or None consistently across the suite";
+        );
         env_reports.push(report);
     }
     let mut normalized_cfg = cfg.clone();
@@ -260,11 +249,12 @@ pub fn evaluate_world_entry<E: WorldEntry + ?Sized>(
 ) -> Result<WorldEnvReport> {
     let canonical = cfg.validate_for_single_env(env_name)?;
     let (report, _, _) = evaluate_world_entry_inner(&canonical, cfg, entry)?;
-    if !report.is_finite() {
-        return Err(WorldBenchError::Entry(format!(
+    crate::ensure!(
+        report.is_finite(),
+        WorldBenchError::Entry(format!(
             "world environment report for {canonical:?} contains a non-finite float"
-        )));
-    }
+        )),
+    );
     Ok(report)
 }
 
@@ -306,22 +296,14 @@ pub(crate) fn validate_frame_and_reward(
     resolution: [u32; 2],
 ) -> std::result::Result<(), String> {
     if let Some(frame) = frame {
-        let [w, h] = resolution;
-        if frame.width != w || frame.height != h {
-            return Err(format!(
-                "predicted frame size {}x{} does not match environment resolution {w}x{h}",
-                frame.width, frame.height
-            ));
-        }
-        let need = w as usize * h as usize * 3;
-        if frame.data.len() != need {
-            return Err(format!("predicted frame buffer has {} bytes, expected {need}", frame.data.len()));
-        }
+        let ([w, h], need) = (resolution, resolution[0] as usize * resolution[1] as usize * 3);
+        crate::check_all!(std::convert::identity;
+            frame.width == w && frame.height == h => format!("predicted frame size {}x{} does not match environment resolution {w}x{h}", frame.width, frame.height);
+            frame.data.len() == need => format!("predicted frame buffer has {} bytes, expected {need}", frame.data.len());
+        );
     }
-    if let Some(r) = reward
-        && !r.is_finite()
-    {
-        return Err(format!("predicted reward must be finite, got {r}"));
+    if let Some(r) = reward {
+        crate::ensure!(r.is_finite(), format!("predicted reward must be finite, got {r}"));
     }
     Ok(())
 }

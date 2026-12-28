@@ -49,35 +49,28 @@ crate::bench_structs! {
     /// Configuration for running [`evaluate_omni_readiness`].
     #[serde(default)]
     OmniReadinessConfig {
-        pub env_name: String => "Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).",
-        pub resolution: [u32; 2] => "Primary frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
-        pub resolutions: Vec<[u32; 2]> => "Resolutions evaluated in Probe 5 (default `[[64, 64], [128, 128]]`).",
-        pub episodes: usize => "Number of unseen evaluation episodes per probe (`>= 1`; default `2`).",
+        pub env_name: String => "Target environment name (any entry in [`folo_data::world::ALL_ENV_NAMES`]).", pub resolution: [u32; 2] => "Primary frame `[width, height]` in pixels (`32..=1024` per side; default `[64, 64]`).",
+        pub resolutions: Vec<[u32; 2]> => "Resolutions evaluated in Probe 5 (default `[[64, 64], [128, 128]]`).", pub episodes: usize => "Number of unseen evaluation episodes per probe (`>= 1`; default `2`).",
         pub context_len: usize => "Number of clean warm-up context frames before streaming/blackout begins (`>= 1`; default `4`).",
         pub eval_steps: usize => "Number of scored frames per episode for lighting, passive, scene-cut, and resolution probes (`>= 1`; default `6`).",
         pub occlusion_gaps: Vec<u32> => "Consecutive full-frame blackout lengths scored in Probe 2 (default `[1, 4, 8, 16]`).",
         pub policy: PolicyKind => "Deterministic scripted policy driving ground-truth trajectories (default [`PolicyKind::Mixed`]).",
-        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
-        @flag pub continuous: bool => "Force continuous action space for environments that support continuous controls (default `false`).",
+        pub seed: u64 => "Master deterministic RNG seed (default `0`).", @flag pub continuous: bool => "Force continuous action space for environments that support continuous controls (default `false`).",
     }
 }
 
-impl Default for OmniReadinessConfig {
-    fn default() -> Self {
-        Self {
-            env_name: "arena".into(),
-            resolution: [64, 64],
-            resolutions: DEFAULT_READINESS_RESOLUTIONS.to_vec(),
-            episodes: 2,
-            context_len: 4,
-            eval_steps: 6,
-            occlusion_gaps: DEFAULT_OCCLUSION_GAPS.to_vec(),
-            policy: PolicyKind::default(),
-            seed: 0,
-            continuous: false,
-        }
-    }
-}
+crate::impl_default!(OmniReadinessConfig {
+    env_name: "arena".into(),
+    resolution: [64, 64],
+    resolutions: DEFAULT_READINESS_RESOLUTIONS.to_vec(),
+    episodes: 2,
+    context_len: 4,
+    eval_steps: 6,
+    occlusion_gaps: DEFAULT_OCCLUSION_GAPS.to_vec(),
+    policy: PolicyKind::default(),
+    seed: 0,
+    continuous: false,
+});
 
 impl OmniReadinessConfig {
     /// Validates every field of this readiness configuration and enforces bounded RGB memory usage.
@@ -85,29 +78,19 @@ impl OmniReadinessConfig {
         let canonical = self.canonical_env_name()?;
         super::config::validate_action_mode(&canonical, self.continuous)?;
         validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
-        if self.resolutions.is_empty() {
-            return Err(OmniBenchError::Config(
-                "resolutions must contain at least one [width, height] pair".into(),
-            ));
-        }
+        crate::check_all!(OmniBenchError::Config;
+            !self.resolutions.is_empty() => "resolutions must contain at least one [width, height] pair";
+            self.episodes > 0 && self.context_len > 0 && self.eval_steps > 0 => "episodes, context_len, and eval_steps must each be at least 1";
+            !self.occlusion_gaps.is_empty() => "occlusion_gaps must contain at least one positive gap length";
+        );
         check_unique(&self.resolutions, "resolution in readiness config", |&res| validate_resolution(res))
             .map_err(OmniBenchError::Config)?;
-        if self.episodes == 0 || self.context_len == 0 || self.eval_steps == 0 {
-            return Err(OmniBenchError::Config(
-                "episodes, context_len, and eval_steps must each be at least 1".into(),
-            ));
-        }
-        if self.occlusion_gaps.is_empty() {
-            return Err(OmniBenchError::Config(
-                "occlusion_gaps must contain at least one positive gap length".into(),
-            ));
-        }
         check_unique(&self.occlusion_gaps, "occlusion gap in readiness config", |&gap| {
-            if gap == 0 || gap > MAX_OCCLUSION_GAP {
-                Err(format!("occlusion gap {gap} must be in 1..={MAX_OCCLUSION_GAP}"))
-            } else {
-                Ok(())
-            }
+            crate::ensure!(
+                gap > 0 && gap <= MAX_OCCLUSION_GAP,
+                format!("occlusion gap {gap} must be in 1..={MAX_OCCLUSION_GAP}"),
+            );
+            Ok(())
         })
         .map_err(OmniBenchError::Config)?;
         validate_policy(&self.policy).map_err(OmniBenchError::Config)?;
@@ -135,12 +118,13 @@ impl OmniReadinessConfig {
             .zip(ep_bytes(self.eval_steps, 2, primary_bytes))
             .zip(ep_bytes(self.eval_steps, 1, max_res_bytes))
             .map(|((a, b), c)| a.max(b).max(c));
-        match peak {
-            Some(bytes) if bytes <= MAX_BENCH_FRAME_BYTES => Ok(()),
-            _ => Err(OmniBenchError::Config(format!(
+        crate::ensure!(
+            peak.is_some_and(|bytes| bytes <= MAX_BENCH_FRAME_BYTES),
+            OmniBenchError::Config(format!(
                 "configured readiness RGB working set exceeds {MAX_BENCH_FRAME_BYTES} byte cap"
-            ))),
-        }
+            )),
+        );
+        Ok(())
     }
 
     /// Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].

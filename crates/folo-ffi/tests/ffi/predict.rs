@@ -2,18 +2,16 @@
 
 use std::ptr;
 
+use crate::{
+    PRESETS, assert_fields, assert_pred_matches_rust, borrow_json, cstr, export, info_json, load, path_cstr,
+    predict_batch_files, predict_batch_rgb, predict_file, predict_image, predict_rgb, predict_rgba,
+    profile_file_json, profile_rgb_json, rgb_view, rust_predictor, rust_ref_pred, save_tiny, save_tiny_v1,
+    save_tiny_v2_o2o_iou, synthetic_rgb_image,
+};
 use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{FoloDetector, FoloImageView, FoloStatus, folo_detector_load};
 use folo_test_support::TestDir;
-use folo_vision::preset::{InferencePreset, InferenceTask, PresetOverrides, resolve_inference};
-use folo_vision::{Detector, Predictor};
-
-use crate::{
-    assert_pred_matches_rust, borrow_json, cstr, export, info_json, load, path_cstr, predict_batch_files,
-    predict_batch_rgb, predict_file, predict_image, predict_rgb, predict_rgba, profile_file_json,
-    profile_rgb_json, rgb_view, rust_ref_pred, save_tiny, save_tiny_v1, save_tiny_v2_o2o_iou,
-    synthetic_rgb_image,
-};
+use folo_vision::preset::{InferencePreset, PresetOverrides};
 
 #[test]
 fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
@@ -29,27 +27,14 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
 
         let det = load(&weights, cr#"{"device":"cpu","precision":"f32"}"#);
         let info = info_json(det.as_ptr());
-        assert_eq!(info["family"], if is_v2 { "folo2" } else { "folo" });
-        assert_eq!(
-            (&info["task"], &info["device"], &info["precision"], &info["checkpoint_profile"]),
-            (
-                &serde_json::json!("detect"),
-                &serde_json::json!("cpu"),
-                &serde_json::json!("f32"),
-                &serde_json::json!("custom_o2m")
-            )
-        );
+        assert_fields!(info; "family" => if is_v2 { "folo2" } else { "folo" }, "task" => "detect", "device" => "cpu", "precision" => "f32", "checkpoint_profile" => "custom_o2m");
         assert_eq!(info["classes"].as_array().unwrap().len(), 3);
 
         let (pa_c, pb_c) = (path_cstr(&path_a), path_cstr(&path_b));
         let rgba: Vec<u8> =
             img_a.data.as_chunks::<3>().0.iter().flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 123]).collect();
 
-        for (preset_name, preset_enum) in [
-            ("fast", InferencePreset::Fast),
-            ("balanced", InferencePreset::Balanced),
-            ("accurate", InferencePreset::Accurate),
-        ] {
+        for (preset_name, preset_enum) in PRESETS {
             let ov = PresetOverrides { conf: Some(0.01), max_det: Some(10), ..Default::default() };
             let ref_pred = rust_ref_pred(&weights, &img_a, preset_enum, &ov);
             let opts = cstr(&format!(r#"{{"preset":"{preset_name}","conf":0.01,"max_det":10}}"#));
@@ -139,19 +124,14 @@ fn per_call_overrides_do_not_leak_and_profile_reports_presets() {
         None,
         &cstr(r#"{"budget_ms":500.0,"warmup":1,"repeats":2,"imgsz":64}"#),
     );
-    assert_eq!(
-        (&rep["probe_source"], &rep["meets_budget"], rep["presets"].as_array().unwrap().len()),
-        (&serde_json::json!("synthetic"), &serde_json::json!(true), 3)
-    );
+    assert_fields!(rep; "probe_source" => "synthetic", "meets_budget" => true);
+    assert_eq!(rep["presets"].as_array().unwrap().len(), 3);
     assert!(matches!(rep["recommended"].as_str(), Some("fast" | "balanced" | "accurate")));
 
     let prof_ov = cstr(r#"{"override_preset":"fast","warmup":0,"repeats":2,"imgsz":64}"#);
     let p_c = path_cstr(&img_path);
     let rep2 = profile_file_json(det.as_ptr(), Some(&p_c), &prof_ov);
-    assert_eq!(
-        (&rep2["probe_source"], &rep2["selected"], &rep2["overridden"]),
-        (&serde_json::json!("image"), &serde_json::json!("fast"), &serde_json::json!(true))
-    );
+    assert_fields!(rep2; "probe_source" => "image", "selected" => "fast", "overridden" => true);
     assert_eq!(profile_rgb_json(det.as_ptr(), Some(&img), &prof_ov)["probe_source"], "image");
     assert_eq!(profile_rgb_json(det.as_ptr(), None, &prof_ov)["probe_source"], "synthetic");
 
@@ -184,21 +164,11 @@ fn int8_quantized_checkpoint_loads_and_matches_rust_open_int8() {
     m.save(&qpath).unwrap();
 
     let img = synthetic_rgb_image(64, 64);
-    let ref_det = Detector::open_int8(&qpath).unwrap();
     let ov = PresetOverrides { conf: Some(0.01), max_det: Some(10), ..Default::default() };
-    let resolved = resolve_inference(
-        &ref_det.checkpoint_profile(),
-        Some(InferencePreset::Fast),
-        InferenceTask::Predict,
-        &ov,
-    )
-    .unwrap();
-    let ref_pred = Predictor::from_resolved(ref_det, &resolved).unwrap().predict(&img).unwrap();
+    let ref_pred = rust_predictor(&qpath, InferencePreset::Fast, &ov, true).predict(&img).unwrap();
 
     let det = load(&qpath, cr#"{"device":"cpu","precision":"int8"}"#);
-    let info = info_json(det.as_ptr());
-    assert_eq!(info["precision"], "int8");
-    assert_eq!(info["is_int8"], true);
+    assert_fields!(info_json(det.as_ptr()); "precision" => "int8", "is_int8" => true);
 
     let pred_opts = cstr(r#"{"preset":"fast","conf":0.01,"max_det":10}"#);
     assert_pred_matches_rust(predict_rgb(det.as_ptr(), &img, Some(&pred_opts)).get(), &ref_pred);
@@ -221,17 +191,8 @@ fn o2o_head_override_does_not_leak_and_advanced_v2_options_and_mixed_batches_mat
 
     let (wide, tall) = (synthetic_rgb_image(96, 64), synthetic_rgb_image(64, 96));
 
-    // Load with an explicit default imgsz override (96 vs model's 64) and null tensor_cores.
-    let load_opts = cstr(r#"{"device":"cpu","precision":"f32","imgsz":96,"tensor_cores":null}"#);
-    let det = load(&weights, &load_opts);
-    let info = info_json(det.as_ptr());
-    assert_eq!(info["head_mode"], "o2o");
-    assert_eq!(info["has_o2o"], true);
-    assert_eq!(info["has_iou_head"], true);
-    assert_eq!(info["imgsz"], 96);
-    assert_eq!(info["model_imgsz"], 64);
-    assert_eq!(info["checkpoint_profile"], "o2o");
-    assert_eq!(info["tensor_cores"], false);
+    let det = load(&weights, &cstr(r#"{"device":"cpu","precision":"f32","imgsz":96,"tensor_cores":null}"#));
+    assert_fields!(info_json(det.as_ptr()); "head_mode" => "o2o", "has_o2o" => true, "has_iou_head" => true, "imgsz" => 96, "model_imgsz" => 64, "checkpoint_profile" => "o2o", "tensor_cores" => false);
 
     // 1. Call predict with head="o2m" and imgsz=64 overrides (plus null booleans & advanced NMS/fusion/IoU options).
     let o2m_opts = cstr(
@@ -239,16 +200,7 @@ fn o2o_head_override_does_not_leak_and_advanced_v2_options_and_mixed_batches_mat
     );
     let p_o2m = predict_rgb(det.as_ptr(), &wide, Some(&o2m_opts));
     let j_o2m = borrow_json(p_o2m.get().json);
-    for (k, want) in [
-        ("head", serde_json::json!("o2m")),
-        ("imgsz", serde_json::json!(64)),
-        ("fusion", serde_json::json!("vote")),
-        ("score", serde_json::json!("consensus")),
-        ("nms_kind", serde_json::json!("diou")),
-        ("multi_label", serde_json::json!(true)),
-    ] {
-        assert_eq!(j_o2m["effective"][k], want, "{k}");
-    }
+    assert_fields!(j_o2m["effective"]; "head" => "o2m", "imgsz" => 64, "fusion" => "vote", "score" => "consensus", "nms_kind" => "diou", "multi_label" => true);
     assert!((j_o2m["iou_rank_blend"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 
     // Also verify tagged-object nms_kind + iou_alpha on v2 iou_head checkpoint.
@@ -261,33 +213,17 @@ fn o2o_head_override_does_not_leak_and_advanced_v2_options_and_mixed_batches_mat
     );
 
     // 2. Subsequent info_json(), default predict(NULL), and profile_file(NULL) MUST see restored o2o head and default imgsz=96!
-    let info_after = info_json(det.as_ptr());
-    assert_eq!(info_after["head_mode"], "o2o", "head_mode must be restored after o2m override");
-    assert_eq!(info_after["checkpoint_profile"], "o2o");
-
-    let j_def = borrow_json(predict_rgb(det.as_ptr(), &wide, None).get().json);
-    assert_eq!(j_def["effective"]["head"], "o2o", "NULL options must not inherit previous head=o2m");
-    assert_eq!(j_def["effective"]["imgsz"], 96, "NULL options must honor load-time imgsz=96");
-
-    // Profile after imgsz=64 predict must use default_imgsz=96 (not leaked 64) and o2o head.
+    assert_fields!(info_json(det.as_ptr()); "head_mode" => "o2o", "checkpoint_profile" => "o2o");
+    assert_fields!(borrow_json(predict_rgb(det.as_ptr(), &wide, None).get().json)["effective"]; "head" => "o2o", "imgsz" => 96);
     let prof = profile_file_json(det.as_ptr(), None, &cstr(r#"{"warmup":0,"repeats":1}"#));
-    assert_eq!(prof["presets"][0]["effective"]["imgsz"], 96);
-    assert_eq!(prof["presets"][0]["effective"]["head"], "o2o");
+    assert_fields!(prof["presets"][0]["effective"]; "imgsz" => 96, "head" => "o2o");
 
     // 3. Mixed-aspect-ratio batch parity vs Predictor::predict_batch.
     let batch_opts = cstr(r#"{"preset":"fast","conf":0.01,"max_det":8,"imgsz":64}"#);
     let batch = predict_batch_rgb(det.as_ptr(), Some(&[rgb_view(&wide), rgb_view(&tall)]), Some(&batch_opts));
-    let ref_det = Detector::open(&weights).unwrap();
     let ov = PresetOverrides { conf: Some(0.01), max_det: Some(8), imgsz: Some(64), ..Default::default() };
-    let resolved = resolve_inference(
-        &ref_det.checkpoint_profile(),
-        Some(InferencePreset::Fast),
-        InferenceTask::Predict,
-        &ov,
-    )
-    .unwrap();
     let ref_preds =
-        Predictor::from_resolved(ref_det, &resolved).unwrap().predict_batch(&[wide, tall]).unwrap();
+        rust_predictor(&weights, InferencePreset::Fast, &ov, false).predict_batch(&[wide, tall]).unwrap();
     let b = batch.get();
     assert_eq!(b.count, 2);
     let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };

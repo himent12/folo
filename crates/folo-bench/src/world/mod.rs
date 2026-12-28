@@ -55,35 +55,20 @@ crate::define_bench_error! {
 /// Convenience result alias for `folo_bench::world`.
 pub type Result<T> = std::result::Result<T, WorldBenchError>;
 
-/// Single-step prediction returned by [`WorldEntry::step`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorldStepPrediction {
-    /// Predicted next RGB frame (must match the environment resolution).
-    pub frame: Image,
-    /// Optional predicted scalar reward for this transition.
-    pub reward: Option<f32>,
-    /// Optional predicted termination flag for this transition.
-    pub done: Option<DoneFlag>,
-}
-
-/// Ground-truth rollout prefix passed to [`WorldEntry::reset`] at the start of an episode rollout or
-/// counterfactual branch.
-#[derive(Clone, Debug)]
-pub struct WorldRolloutContext {
-    /// Canonical environment name (`"arena"`, `"breakout"`, or `"drive"`).
-    pub env_name: String,
-    /// Environment configuration used to build the ground-truth trajectory.
-    pub env_config: EnvConfig,
-    /// Action space accepted by the environment.
-    pub action_space: ActionSpace,
-    /// Deterministic seed passed to `Environment::reset` for this episode.
-    pub episode_seed: u64,
-    /// Complete sequence of actions taken from episode reset (`step = 0`) up to this rollout/branch point.
-    pub prefix_actions: Vec<Action>,
-    /// Chronological context frames ending at the rollout start (`len == context_len`).
-    pub context_frames: Vec<Image>,
-    /// Actions transitioning between consecutive `context_frames` (`len == context_len - 1`).
-    pub context_actions: Vec<Action>,
+crate::bench_structs! {
+    /// Single-step prediction returned by [`WorldEntry::step`].
+    @plain WorldStepPrediction {
+        pub frame: Image => "Predicted next RGB frame (must match the environment resolution).",
+        pub reward: Option<f32> => "Optional predicted scalar reward for this transition.", pub done: Option<DoneFlag> => "Optional predicted termination flag for this transition.",
+    }
+    /// Ground-truth rollout prefix passed to [`WorldEntry::reset`] at the start of an episode rollout or
+    /// counterfactual branch.
+    @plain_dbg WorldRolloutContext {
+        pub env_name: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, or `\"drive\"`).", pub env_config: EnvConfig => "Environment configuration used to build the ground-truth trajectory.",
+        pub action_space: ActionSpace => "Action space accepted by the environment.", pub episode_seed: u64 => "Deterministic seed passed to `Environment::reset` for this episode.",
+        pub prefix_actions: Vec<Action> => "Complete sequence of actions taken from episode reset (`step = 0`) up to this rollout/branch point.",
+        pub context_frames: Vec<Image> => "Chronological context frames ending at the rollout start (`len == context_len`).", pub context_actions: Vec<Action> => "Actions transitioning between consecutive `context_frames` (`len == context_len - 1`).",
+    }
 }
 
 /// Contestant evaluated by [`evaluate_world_entry`] and [`evaluate_world_suite`].
@@ -117,12 +102,30 @@ pub(crate) fn replay_env(ctx: &WorldRolloutContext) -> std::result::Result<Box<d
     Ok(env)
 }
 
+macro_rules! impl_sim_world_entry {
+    ($ty:ident, reset: |$rs:ident, $ctx:ident| $rbody:block, step: |$ss:ident, $act:ident| $sbody:block, fork: |$fs:ident, $env:ident| $fbody:expr) => {
+        impl WorldEntry for $ty {
+            fn name(&self) -> &str { &self.name }
+            fn reset(&mut self, $ctx: &WorldRolloutContext) -> Result<()> {
+                let $rs = self;
+                $rs.env = Some(replay_env($ctx).map_err(WorldBenchError::Env)?);
+                $rbody
+                Ok(())
+            }
+            fn step(&mut self, $act: &Action) -> Result<WorldStepPrediction> { let $ss = self; $sbody }
+            fn fork(&self) -> Option<Box<dyn WorldEntry>> {
+                let $fs = self;
+                $fs.env.as_ref().map(|$env| Box::new($fbody) as _)
+            }
+        }
+    };
+}
+
 /// Built-in reference entry backed by the exact ground-truth simulator.
 pub struct OracleEnvEntry {
     name: String,
     env: Option<Box<dyn Environment>>,
 }
-
 crate::impl_named_default!(
     OracleEnvEntry,
     "oracle",
@@ -137,26 +140,15 @@ fn require_env<'a>(
 ) -> Result<&'a mut (dyn Environment + 'static)> {
     env.as_deref_mut().ok_or_else(|| WorldBenchError::Entry(format!("{label}::step called before reset")))
 }
-
 fn step_pred(out: folo_data::world::StepOut) -> WorldStepPrediction {
     WorldStepPrediction { frame: out.frame, reward: Some(out.reward), done: Some(out.done) }
 }
 
-impl WorldEntry for OracleEnvEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
-        Ok(())
-    }
-    fn step(&mut self, action: &Action) -> Result<WorldStepPrediction> {
-        Ok(step_pred(require_env(&mut self.env, "OracleEnvEntry")?.step(action)))
-    }
-    fn fork(&self) -> Option<Box<dyn WorldEntry>> {
-        self.env.as_ref().map(|e| Box::new(Self { name: self.name.clone(), env: Some(e.clone_box()) }) as _)
-    }
-}
+impl_sim_world_entry!(OracleEnvEntry,
+    reset: |_this, _ctx| {},
+    step: |this, action| { Ok(step_pred(require_env(&mut this.env, "OracleEnvEntry")?.step(action))) },
+    fork: |this, e| Self { name: this.name.clone(), env: Some(e.clone_box()) }
+);
 
 /// Naive copy-last-frame baseline entry.
 #[derive(Clone, Debug)]
@@ -164,7 +156,6 @@ pub struct CopyLastEntry {
     name: String,
     last_frame: Option<Image>,
 }
-
 crate::impl_named_default!(
     CopyLastEntry,
     "copy-last",
@@ -177,14 +168,12 @@ impl WorldEntry for CopyLastEntry {
     fn name(&self) -> &str {
         &self.name
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| {
             WorldBenchError::Entry("CopyLastEntry::reset received empty context_frames".into())
         })?);
         Ok(())
     }
-
     fn step(&mut self, _action: &Action) -> Result<WorldStepPrediction> {
         let frame = self
             .last_frame
@@ -192,7 +181,6 @@ impl WorldEntry for CopyLastEntry {
             .ok_or_else(|| WorldBenchError::Entry("CopyLastEntry::step called before reset".into()))?;
         Ok(WorldStepPrediction { frame, reward: Some(0.0), done: Some(DoneFlag::Running) })
     }
-
     fn fork(&self) -> Option<Box<dyn WorldEntry>> {
         Some(Box::new(self.clone()))
     }
@@ -205,47 +193,22 @@ pub struct ConstantActionEntry {
     env: Option<Box<dyn Environment>>,
     fixed_action: Option<Action>,
 }
-
-impl Default for ConstantActionEntry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+crate::impl_default!(ConstantActionEntry { name: "constant-action".into(), env: None, fixed_action: None });
 impl ConstantActionEntry {
     /// Creates a constant-action baseline named `"constant-action"`.
     pub fn new() -> Self {
-        Self { name: "constant-action".into(), env: None, fixed_action: None }
+        Self::default()
     }
 }
-
-impl WorldEntry for ConstantActionEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
-        self.fixed_action = Some(ctx.action_space.default_action());
-        Ok(())
-    }
-    fn step(&mut self, _action: &Action) -> Result<WorldStepPrediction> {
-        let env = require_env(&mut self.env, "ConstantActionEntry")?;
-        let fixed = self
-            .fixed_action
-            .as_ref()
-            .ok_or_else(|| WorldBenchError::Entry("ConstantActionEntry::step missing fixed action".into()))?;
+impl_sim_world_entry!(ConstantActionEntry,
+    reset: |this, ctx| { this.fixed_action = Some(ctx.action_space.default_action()); },
+    step: |this, _action| {
+        let env = require_env(&mut this.env, "ConstantActionEntry")?;
+        let fixed = this.fixed_action.as_ref().ok_or_else(|| WorldBenchError::Entry("ConstantActionEntry::step missing fixed action".into()))?;
         Ok(step_pred(env.step(fixed)))
-    }
-    fn fork(&self) -> Option<Box<dyn WorldEntry>> {
-        self.env.as_ref().map(|e| {
-            Box::new(Self {
-                name: self.name.clone(),
-                env: Some(e.clone_box()),
-                fixed_action: self.fixed_action.clone(),
-            }) as _
-        })
-    }
-}
+    },
+    fork: |this, e| Self { name: this.name.clone(), env: Some(e.clone_box()), fixed_action: this.fixed_action.clone() }
+);
 
 /// Configurable perturbed oracle entry that adds deterministic integer RGB noise `[-pixel_noise, +pixel_noise]`
 /// to each oracle frame (and optionally suppresses reward/done outputs).
@@ -258,7 +221,6 @@ pub struct NoisyOracleEntry {
     env: Option<Box<dyn Environment>>,
     rng: Rng,
 }
-
 impl NoisyOracleEntry {
     /// Creates a perturbed oracle entry with symmetric integer RGB noise in `[-pixel_noise, +pixel_noise]`.
     pub fn new(seed: u64, pixel_noise: u8) -> Self {
@@ -272,75 +234,38 @@ impl NoisyOracleEntry {
             rng: Rng::new(seed),
         }
     }
-
     /// Configures whether reward and done predictions are emitted (`false` tests optional Axis 4 omission).
     pub fn with_heads(mut self, emit_reward: bool, emit_done: bool) -> Self {
-        self.emit_reward = emit_reward;
-        self.emit_done = emit_done;
+        (self.emit_reward, self.emit_done) = (emit_reward, emit_done);
         self
     }
 }
-
-impl WorldEntry for NoisyOracleEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.env = Some(replay_env(ctx).map_err(WorldBenchError::Env)?);
-        self.rng = Rng::derive(&[self.seed, ctx.episode_seed, ctx.prefix_actions.len() as u64]);
-        Ok(())
-    }
-
-    fn step(&mut self, action: &Action) -> Result<WorldStepPrediction> {
-        let mut out = require_env(&mut self.env, "NoisyOracleEntry")?.step(action);
-        if self.pixel_noise > 0 {
-            let amp = self.pixel_noise as i32;
-            let span = (2 * amp + 1) as usize;
-            for ch in &mut out.frame.data {
-                let delta = self.rng.below(span) as i32 - amp;
-                *ch = (*ch as i32 + delta).clamp(0, 255) as u8;
-            }
+impl_sim_world_entry!(NoisyOracleEntry,
+    reset: |this, ctx| { this.rng = Rng::derive(&[this.seed, ctx.episode_seed, ctx.prefix_actions.len() as u64]); },
+    step: |this, action| {
+        let mut out = require_env(&mut this.env, "NoisyOracleEntry")?.step(action);
+        if this.pixel_noise > 0 {
+            let (amp, span) = (this.pixel_noise as i32, (2 * this.pixel_noise as i32 + 1) as usize);
+            for ch in &mut out.frame.data { *ch = (*ch as i32 + this.rng.below(span) as i32 - amp).clamp(0, 255) as u8; }
         }
-        Ok(WorldStepPrediction {
-            frame: out.frame,
-            reward: self.emit_reward.then_some(out.reward),
-            done: self.emit_done.then_some(out.done),
-        })
-    }
-
-    fn fork(&self) -> Option<Box<dyn WorldEntry>> {
-        self.env.as_ref().map(|env| {
-            Box::new(Self {
-                name: self.name.clone(),
-                seed: self.seed,
-                pixel_noise: self.pixel_noise,
-                emit_reward: self.emit_reward,
-                emit_done: self.emit_done,
-                env: Some(env.clone_box()),
-                rng: self.rng.clone(),
-            }) as Box<dyn WorldEntry>
-        })
-    }
-}
+        Ok(WorldStepPrediction { frame: out.frame, reward: this.emit_reward.then_some(out.reward), done: this.emit_done.then_some(out.done) })
+    },
+    fork: |this, env| Self { name: this.name.clone(), env: Some(env.clone_box()), rng: this.rng.clone(), ..*this }
+);
 
 /// Adapter that disables [`WorldEntry::fork`] on any wrapped entry (`fork()` always returns `None`),
 /// forcing the counterfactual harness onto its reset-from-context fallback path.
 pub struct NoForkEntry<E>(pub E);
-
 impl<E: WorldEntry> WorldEntry for NoForkEntry<E> {
     fn name(&self) -> &str {
         self.0.name()
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.0.reset(ctx)
     }
-
     fn step(&mut self, action: &Action) -> Result<WorldStepPrediction> {
         self.0.step(action)
     }
-
     fn fork(&self) -> Option<Box<dyn WorldEntry>> {
         None
     }

@@ -7,73 +7,29 @@ use serde::{Deserialize, Serialize};
 use crate::BenchImage;
 use crate::{BenchAxis, LabelAgentId, LabelEffort, LabelUsage};
 
-/// Who a new entry is ([`StartBenchEntry::contestant`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BenchContestantSpec {
-    /// A model of this server (`GET /api/models`), run by FOLO.
-    Model {
-        /// The model.
-        model_id: String,
-    },
-    /// A coding agent on the server's machine (`GET /api/label/agents`), asked for boxes as agent labeling asks.
-    Agent {
-        /// The agent.
-        agent: LabelAgentId,
-        /// Its model; absent or `null` uses the agent's default.
-        #[serde(default)]
-        model: Option<String>,
-        /// Reasoning effort; absent or `null` uses the agent's default.
-        #[serde(default)]
-        effort: Option<LabelEffort>,
-    },
-    /// Any other vision model: its predictions on the benchmark's images, made wherever it runs.
-    External {
-        /// False when the model gives no confidences (every `score` is then taken as 1 and the axes that need
-        /// confidences are not measured). Default true.
-        #[serde(default = "crate::default_true")]
-        scored: bool,
-        /// False (the default): `predictions` is the whole entry, scored in the request. True: the entry is
-        /// created `running` to be filled in parts (`POST …/entries/{entry_id}/predictions`) and scored by
-        /// `POST …/entries/{entry_id}/finish`; `predictions` here, if any, is its first part.
-        #[serde(default)]
-        open: bool,
-        /// One record per image and condition it ran (at most 1000 boxes each). Every unchanged image must be
-        /// answered for (an image with nothing found has an empty `boxes`); a condition of the plan is either
-        /// answered for every image at every planned severity or left out entirely.
-        #[serde(default)]
-        predictions: Vec<BenchPrediction>,
-    },
-}
-
-/// Who an entry is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BenchContestant {
-    /// A model of this server.
-    Model {
-        /// The model (it may have been deleted since).
-        model_id: String,
-        /// Its architecture, e.g. `folo-n`.
-        arch: String,
-        /// Its parameter count.
-        params: u64,
-        /// Its inference size in pixels.
-        imgsz: u32,
-    },
-    /// A coding agent.
-    Agent {
-        /// The agent.
-        agent: LabelAgentId,
-        /// The model it was asked for; `null` means the CLI's default.
-        model: Option<String>,
-        /// Reasoning effort.
-        effort: LabelEffort,
-    },
-    /// Predictions made elsewhere.
-    External,
+api_tagged_enums! {
+    /// Who a new entry is ([`StartBenchEntry::contestant`]).
+    BenchContestantSpec {
+        Model { model_id: String => "The model." } => "A model of this server (`GET /api/models`), run by FOLO.",
+        Agent {
+            agent: LabelAgentId => "The agent.",
+            @def model: Option<String> => "Its model; absent or `null` uses the agent's default.",
+            @def effort: Option<LabelEffort> => "Reasoning effort; absent or `null` uses the agent's default.",
+        } => "A coding agent on the server's machine (`GET /api/label/agents`), asked for boxes as agent labeling asks.",
+        External {
+            @def("crate::default_true") scored: bool => "False when the model gives no confidences (every `score` is then taken as 1 and the axes that need confidences are not measured). Default true.",
+            @def open: bool => "False (the default): `predictions` is the whole entry, scored in the request. True: the entry is created `running` to be filled in parts (`POST …/entries/{entry_id}/predictions`) and scored by `POST …/entries/{entry_id}/finish`; `predictions` here, if any, is its first part.",
+            @def predictions: Vec<BenchPrediction> => "One record per image and condition it ran (at most 1000 boxes each). Every unchanged image must be answered for (an image with nothing found has an empty `boxes`); a condition of the plan is either answered for every image at every planned severity or left out entirely.",
+        } => "Any other vision model: its predictions on the benchmark's images, made wherever it runs.",
+    }
+    /// Who an entry is.
+    BenchContestant {
+        Model { model_id: String => "The model (it may have been deleted since).", arch: String => "Its architecture, e.g. `folo-n`.", params: u64 => "Its parameter count.", imgsz: u32 => "Its inference size in pixels." }
+            => "A model of this server.",
+        Agent { agent: LabelAgentId => "The agent.", model: Option<String> => "The model it was asked for; `null` means the CLI's default.", effort: LabelEffort => "Reasoning effort." }
+            => "A coding agent.",
+        External => "Predictions made elsewhere.",
+    }
 }
 
 api_enums! {

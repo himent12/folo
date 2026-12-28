@@ -36,6 +36,18 @@ fn math_srgb_gauss_and_taps() {
     assert!((k.iter().sum::<f32>() - 1.0).abs() < 1e-6);
 }
 
+fn map_rgb<T>(w: usize, h: usize, mut f: impl FnMut(usize, usize, usize) -> T) -> Vec<T> {
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                out.push(f(x, y, c));
+            }
+        }
+    }
+    out
+}
+
 fn ref_separable(
     raw: &[u8],
     w: usize,
@@ -45,55 +57,34 @@ fn ref_separable(
     haze: Option<(f32, [f32; 3])>,
 ) -> Vec<u8> {
     let (rx, ry) = (kx.len() / 2, ky.len() / 2);
-    let mut tmp = vec![0.0f32; raw.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                tmp[(y * w + x) * 3 + c] = kx
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &wk)| wk * raw[(y * w + (x + k).saturating_sub(rx).min(w - 1)) * 3 + c] as f32)
-                    .sum();
-            }
-        }
-    }
-    let mut out = vec![0u8; raw.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                let mut acc: f32 = ky
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &wk)| wk * tmp[((y + k).saturating_sub(ry).min(h - 1) * w + x) * 3 + c])
-                    .sum();
-                if let Some((t, veil)) = haze {
-                    acc = acc * t + veil[c];
-                }
-                out[(y * w + x) * 3 + c] = to_u8(acc);
-            }
-        }
-    }
-    out
+    let tmp = map_rgb(w, h, |x, y, c| {
+        kx.iter()
+            .enumerate()
+            .map(|(k, &wk)| wk * raw[(y * w + (x + k).saturating_sub(rx).min(w - 1)) * 3 + c] as f32)
+            .sum::<f32>()
+    });
+    map_rgb(w, h, |x, y, c| {
+        let acc: f32 = ky
+            .iter()
+            .enumerate()
+            .map(|(k, &wk)| wk * tmp[((y + k).saturating_sub(ry).min(h - 1) * w + x) * 3 + c])
+            .sum();
+        to_u8(haze.map_or(acc, |(t, veil)| acc * t + veil[c]))
+    })
 }
 
 fn ref_taps(raw: &[u8], w: usize, h: usize, taps: &[(isize, isize, f32)]) -> Vec<u8> {
-    let mut out = vec![0u8; raw.len()];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                let acc: f32 = taps
-                    .iter()
-                    .map(|&(dx, dy, wk)| {
-                        let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                        let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-                        wk * raw[(sy * w + sx) * 3 + c] as f32
-                    })
-                    .sum();
-                out[(y * w + x) * 3 + c] = to_u8(acc);
-            }
-        }
-    }
-    out
+    map_rgb(w, h, |x, y, c| {
+        to_u8(
+            taps.iter()
+                .map(|&(dx, dy, wk)| {
+                    let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    wk * raw[(sy * w + sx) * 3 + c] as f32
+                })
+                .sum(),
+        )
+    })
 }
 
 fn ref_resample<S: AsF32>(
@@ -103,28 +94,14 @@ fn ref_resample<S: AsF32>(
     xt: &Taps,
     yt: &Taps,
 ) -> Vec<u8> {
-    let mut tmp = vec![0.0f32; h * w2 * 3];
-    for y in 0..h {
-        for x in 0..w2 {
-            let (s, ws) = xt.get(x);
-            for c in 0..3 {
-                tmp[(y * w2 + x) * 3 + c] =
-                    ws.iter().enumerate().map(|(j, &wj)| wj * raw[(y * w + s + j) * 3 + c].as_f32()).sum();
-            }
-        }
-    }
-    let mut out = vec![0u8; h2 * w2 * 3];
-    for y in 0..h2 {
+    let tmp = map_rgb(w2, h, |x, y, c| {
+        let (s, ws) = xt.get(x);
+        ws.iter().enumerate().map(|(j, &wj)| wj * raw[(y * w + s + j) * 3 + c].as_f32()).sum::<f32>()
+    });
+    map_rgb(w2, h2, |x, y, c| {
         let (s, ws) = yt.get(y);
-        for x in 0..w2 {
-            for c in 0..3 {
-                let acc: f32 =
-                    ws.iter().enumerate().map(|(j, &wj)| wj * tmp[((s + j) * w2 + x) * 3 + c]).sum();
-                out[(y * w2 + x) * 3 + c] = to_u8(acc);
-            }
-        }
-    }
-    out
+        to_u8(ws.iter().enumerate().map(|(j, &wj)| wj * tmp[((s + j) * w2 + x) * 3 + c]).sum())
+    })
 }
 
 #[test]
@@ -155,13 +132,13 @@ fn register_tiled_convolutions_and_resample_match_reference_bit_exact() {
         let (w2, h2) = ((w / 2).max(1), (h / 2).max(1));
         let (xt, yt) = (area_taps(w, w2), area_taps(h, h2));
         assert_eq!(
-            resample_u8_to_u8(&raw, w, h, w2, h2, &xt, &yt),
+            resample_u8_to_u8(&raw, (w, h), (w2, h2), &xt, &yt),
             ref_resample(&raw, (w, h), (w2, h2), &xt, &yt)
         );
-        let small = resample_u8_to_plane(&raw, w, h, w2, h2, &xt, &yt);
+        let small = resample_u8_to_plane(&raw, (w, h), (w2, h2), &xt, &yt);
         let (bx, by) = (bilinear_taps(w2, w), bilinear_taps(h2, h));
         assert_eq!(
-            resample_plane_to_u8(&small, w, h, &bx, &by),
+            resample_plane_to_u8(&small, (w, h), &bx, &by),
             ref_resample(&small.data, (w2, h2), (w, h), &bx, &by)
         );
     }

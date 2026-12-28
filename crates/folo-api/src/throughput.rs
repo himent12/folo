@@ -118,8 +118,4 @@ api_structs! {
     }
 }
 
-impl Default for BenchmarkRequest {
-    fn default() -> Self {
-        BenchmarkRequest { arch: Arch::N, imgsz: 320, batch: 16, amp: false, budget_s: 4.0 }
-    }
-}
+impl_default!(BenchmarkRequest { arch: Arch::N, imgsz: 320, batch: 16, amp: false, budget_s: 4.0 });

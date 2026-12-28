@@ -35,69 +35,45 @@ const OCCLUSION_RECT_FRAC: [f32; 5] = [0.10, 0.14, 0.18, 0.23, 0.28];
 const OCCLUSION_TARGET_STREAM: u64 = 0x0CC1_7A86;
 const OCCLUSION_BG_STREAM: u64 = 0x0CC1_B6D0;
 
-/// Stress condition applied to live frames during Axis 2 evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OmniStressCondition {
-    /// Deterministic blackout rectangles including targeted entity-occluding patches on alternating frames.
-    Occlusion,
-    /// Multi-frame sustained occlusion bursts (3 consecutive occluded frames, 2 visible frames).
-    SustainedOcclusion,
-    /// Seeded zero-`libm` additive noise scaled by severity `1..=5`.
-    Noise,
-    /// Deterministic linear-light exposure attenuation + shot/read sensor noise.
-    LowLight,
-    /// Deterministic separable horizontal motion blur.
-    MotionBlur,
+macro_rules! stress_conditions {
+    ($($var:ident => ($str:literal $(| $alias:literal)*, $tag:expr, $doc:literal)),* $(,)?) => {
+        /// Stress condition applied to live frames during Axis 2 evaluation.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum OmniStressCondition { $(#[doc = $doc] $var),* }
+        impl OmniStressCondition {
+            /// Parses a stress condition name (case-insensitive, trimmed), rejecting unknown names cleanly.
+            pub fn parse(name: &str) -> Result<Self> {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    $($str $(| $alias)* => Ok(Self::$var),)*
+                    _ => Err(OmniBenchError::Config(format!("unknown omni stress condition {name:?}; supported: {}", ALL_STRESS_CONDITIONS.join(", ")))),
+                }
+            }
+            /// Canonical wire string for this stress condition.
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str),* } }
+            /// Stable domain tag for deterministic seed mixing.
+            pub(crate) const fn domain_tag(self) -> u64 { match self { $(Self::$var => $tag),* } }
+        }
+    };
 }
 
-impl OmniStressCondition {
-    /// Parses a stress condition name (case-insensitive, trimmed), rejecting unknown names cleanly.
-    pub fn parse(name: &str) -> Result<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "occlusion" => Ok(Self::Occlusion),
-            "sustained_occlusion" | "sustained-occlusion" => Ok(Self::SustainedOcclusion),
-            "noise" => Ok(Self::Noise),
-            "low_light" => Ok(Self::LowLight),
-            "motion_blur" => Ok(Self::MotionBlur),
-            _ => Err(OmniBenchError::Config(format!(
-                "unknown omni stress condition {name:?}; supported: {}",
-                ALL_STRESS_CONDITIONS.join(", ")
-            ))),
-        }
-    }
-
-    /// Canonical wire string for this stress condition.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Occlusion => "occlusion",
-            Self::SustainedOcclusion => "sustained_occlusion",
-            Self::Noise => "noise",
-            Self::LowLight => "low_light",
-            Self::MotionBlur => "motion_blur",
-        }
-    }
-
-    /// Stable domain tag for deterministic seed mixing.
-    pub(crate) const fn domain_tag(self) -> u64 {
-        match self {
-            Self::Occlusion => 0x0CC1_0001,
-            Self::SustainedOcclusion => 0x0CC1_0005,
-            Self::Noise => 0x0015_E002,
-            Self::LowLight => 0x1011_6703,
-            Self::MotionBlur => 0xB108_0004,
-        }
-    }
+stress_conditions! {
+    Occlusion => ("occlusion", 0x0CC1_0001, "Deterministic blackout rectangles including targeted entity-occluding patches on alternating frames."),
+    SustainedOcclusion => ("sustained_occlusion" | "sustained-occlusion", 0x0CC1_0005, "Multi-frame sustained occlusion bursts (3 consecutive occluded frames, 2 visible frames)."),
+    Noise => ("noise", 0x0015_E002, "Seeded zero-`libm` additive noise scaled by severity `1..=5`."),
+    LowLight => ("low_light", 0x1011_6703, "Deterministic linear-light exposure attenuation + shot/read sensor noise."),
+    MotionBlur => ("motion_blur", 0xB108_0004, "Deterministic separable horizontal motion blur."),
 }
 
 /// Validates a `(condition_name, severity)` pair, returning the parsed condition and validated severity.
 pub fn validate_stress_condition(name: &str, severity: u8) -> Result<(OmniStressCondition, u8)> {
     let cond = OmniStressCondition::parse(name)?;
-    if !(1..=BENCH_SEVERITIES).contains(&severity) {
-        return Err(OmniBenchError::Config(format!(
+    crate::ensure!(
+        (1..=BENCH_SEVERITIES).contains(&severity),
+        OmniBenchError::Config(format!(
             "stress condition {:?} severity {severity} is outside 1..={BENCH_SEVERITIES}",
             cond.as_str()
-        )));
-    }
+        )),
+    );
     Ok((cond, severity))
 }
 
@@ -113,11 +89,10 @@ pub fn apply_stress(
     frame_idx: usize,
     seed: u64,
 ) -> Result<Image> {
-    if !(1..=BENCH_SEVERITIES).contains(&severity) {
-        return Err(OmniBenchError::Config(format!(
-            "stress severity {severity} is outside 1..={BENCH_SEVERITIES}"
-        )));
-    }
+    crate::ensure!(
+        (1..=BENCH_SEVERITIES).contains(&severity),
+        OmniBenchError::Config(format!("stress severity {severity} is outside 1..={BENCH_SEVERITIES}")),
+    );
     let (w, h, _) = check_frame_buf(frame).map_err(OmniBenchError::Env)?;
     if w == 0 || h == 0 {
         return Ok(frame.clone());
@@ -136,10 +111,6 @@ pub fn apply_stress(
         ),
         OmniStressCondition::SustainedOcclusion => {
             // 5-frame cycle: frame 0 visible, frames 1..=3 occluded (3-frame burst), frame 4 visible.
-            // Target selection rotates deterministically by burst index (`frame_idx / 5`) so the
-            // exact same subset of entities remains occluded across all 3 frames of each burst.
-            let phase = frame_idx % 5;
-            let burst_occluded = (1..=3).contains(&phase);
             apply_occlusion(
                 &frame.data,
                 (w, h),
@@ -147,7 +118,7 @@ pub fn apply_stress(
                 severity,
                 frame_idx,
                 seed,
-                burst_occluded,
+                (1..=3).contains(&(frame_idx % 5)),
                 Some(frame_idx / 5),
             )
         }

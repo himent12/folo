@@ -21,19 +21,6 @@ mod finite_f64 {
     }
 }
 
-mod finite_opt_f64 {
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
-        match v.filter(|x| x.is_finite()) {
-            Some(x) => s.serialize_f64(x),
-            None => s.serialize_none(),
-        }
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-        Ok(Option::<f64>::deserialize(d)?.filter(|x| x.is_finite()))
-    }
-}
-
 api_enums! {
     /// Unified Vision-World (`FoloOmniModel`) architecture scale.
     #[serde(rename_all = "snake_case")] [Default, Hash] OmniScale(ALL, parse) {
@@ -194,83 +181,37 @@ api_structs! {
     }
 }
 
-impl Default for OmniTrainConfig {
-    fn default() -> Self {
-        Self {
-            dataset: String::new(),
-            mode: OmniTrainMode::Joint,
-            scale: OmniScale::N,
-            epochs: 50,
-            batch_size: 16,
-            lr0: 3e-4,
-            amp: false,
-            use_ema: true,
-            bptt_steps: 1,
-            self_forcing_prob: 0.2,
-            self_forcing_steps: 1,
-            self_forcing_ramp_epochs: 0,
-            context_noise_std: 0.0,
-            shortcut_consistency_weight: 0.0,
-            det_loss_weight: 1.0,
-            obj_flow_weight: 1.0,
-            future_det_weight: 0.5,
-            temporal_corrupt_prob: 0.15,
-            seed: 0,
-        }
-    }
-}
+impl_default!(OmniTrainConfig {
+    dataset: String::new(),
+    mode: OmniTrainMode::Joint,
+    scale: OmniScale::N,
+    epochs: 50,
+    batch_size: 16,
+    lr0: 3e-4,
+    amp: false,
+    use_ema: true,
+    bptt_steps: 1,
+    self_forcing_prob: 0.2,
+    self_forcing_steps: 1,
+    self_forcing_ramp_epochs: 0,
+    context_noise_std: 0.0,
+    shortcut_consistency_weight: 0.0,
+    det_loss_weight: 1.0,
+    obj_flow_weight: 1.0,
+    future_det_weight: 0.5,
+    temporal_corrupt_prob: 0.15,
+    seed: 0,
+});
 
-/// Object-aware MPC planning objective evaluated over imagined future detections and neural rewards.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum OmniPlanObjective {
-    /// Weight the world model's predicted scalar neural reward head.
-    NeuralReward {
-        /// Weight applied to predicted scalar rewards.
-        #[serde(default = "crate::default_one_f32")]
-        weight: f32,
-    },
-    /// Encourage an actor object class to move closer to a target object class.
-    Approach {
-        /// Class name of the controlled actor object.
-        actor_class: String,
-        /// Class name of the target object to approach.
-        target_class: String,
-        /// Positive weight on distance reduction.
-        #[serde(default = "crate::default_one_f32")]
-        weight: f32,
-    },
-    /// Penalize an actor object class coming within `min_dist_norm` of a hazard object class.
-    Avoid {
-        /// Class name of the controlled actor object.
-        actor_class: String,
-        /// Class name of the hazard object to avoid.
-        hazard_class: String,
-        /// Normalized minimum safe distance in `[0, 1]` frame coordinates.
-        min_dist_norm: f32,
-        /// Penalty applied when the actor enters the hazard margin.
-        penalty: f32,
-    },
-    /// Encourage an actor object class to align with a target object class along `"x"` or `"y"`.
-    AlignAxis {
-        /// Class name of the controlled actor object.
-        actor_class: String,
-        /// Class name of the target object to align with.
-        target_class: String,
-        /// Image axis to align along (`"x"` or `"y"`).
-        axis: OmniAxis,
-        /// Weight on axis alignment error reduction.
-        #[serde(default = "crate::default_one_f32")]
-        weight: f32,
-    },
-    /// Reward keeping at least one instance of `class_name` visible across the imagined rollout.
-    KeepVisible {
-        /// Class name that should remain detected.
-        class_name: String,
-        /// Reward bonus per step where the class is detected.
-        bonus: f32,
-    },
+api_tagged_enums! {
+    /// Object-aware MPC planning objective evaluated over imagined future detections and neural rewards.
+    OmniPlanObjective {
+        NeuralReward { @def("crate::default_one_f32") weight: f32 => "Weight applied to predicted scalar rewards." } => "Weight the world model's predicted scalar neural reward head.",
+        Approach { actor_class: String => "Class name of the controlled actor object.", target_class: String => "Class name of the target object to approach.", @def("crate::default_one_f32") weight: f32 => "Positive weight on distance reduction." } => "Encourage an actor object class to move closer to a target object class.",
+        Avoid { actor_class: String => "Class name of the controlled actor object.", hazard_class: String => "Class name of the hazard object to avoid.", min_dist_norm: f32 => "Normalized minimum safe distance in `[0, 1]` frame coordinates.", penalty: f32 => "Penalty applied when the actor enters the hazard margin." } => "Penalize an actor object class coming within `min_dist_norm` of a hazard object class.",
+        AlignAxis { actor_class: String => "Class name of the controlled actor object.", target_class: String => "Class name of the target object to align with.", axis: OmniAxis => "Image axis to align along (`\"x\"` or `\"y\"`).", @def("crate::default_one_f32") weight: f32 => "Weight on axis alignment error reduction." } => "Encourage an actor object class to align with a target object class along `\"x\"` or `\"y\"`.",
+        KeepVisible { class_name: String => "Class name that should remain detected.", bonus: f32 => "Reward bonus per step where the class is detected." } => "Reward keeping at least one instance of `class_name` visible across the imagined rollout.",
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +277,11 @@ mod tests {
         let back: OmniWorldAxis = serde_json::from_str(&serde_json::to_string(&nf).unwrap()).unwrap();
         assert_eq!((back.psnr_1, back.psnr_mean, back.copy_last_delta_psnr), (None, None, None));
 
+        let signed = OmniAutonomousWorldAxis { ssim_1: -0.0, ssim_mean: -0.0, ..Default::default() };
+        let wire = serde_json::to_string(&signed).unwrap();
+        let decoded: OmniAutonomousWorldAxis = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.ssim_1.is_sign_negative() && decoded.ssim_mean.is_sign_negative());
+
         let aw_nf = OmniAutonomousWorldAxis {
             psnr_1: Some(f64::INFINITY),
             psnr_mean: Some(f64::NEG_INFINITY),
@@ -365,11 +311,10 @@ mod tests {
             "entry_name": "e", "env_name": "arena", "engine_version": 1, "fingerprint": "0".repeat(32),
             "detection": OmniDetectionAxis::default(), "world": OmniWorldAxis::default(), "speed": OmniSpeedAxis::default()
         })).unwrap();
-        let rep_v = serde_json::to_value(&rep_min).unwrap();
-        let obj = rep_v.as_object().unwrap();
-        for k in ["autonomous_forecast", "autonomous_world", "passive_stress_detection"] {
-            assert!(!obj.contains_key(k));
-        }
+        let rep_v = crate::test_util::assert_omits_keys(
+            &rep_min,
+            &["autonomous_forecast", "autonomous_world", "passive_stress_detection"],
+        );
         assert_eq!(serde_json::from_value::<OmniEvalReport>(rep_v).unwrap(), rep_min);
     }
 
@@ -387,12 +332,8 @@ mod tests {
                 && report.contains("\"autonomous_world\"")
                 && report.contains("\"passive_stress_detection\"")
         );
-        check_schemas!(
-            OmniModelSummary,
-            OmniTrainConfig,
-            OmniUncertaintySummary,
-            OmniStepReport,
-            OmniForecastStep
-        );
+        check_schemas! {
+            OmniModelSummary, OmniTrainConfig, OmniUncertaintySummary, OmniStepReport, OmniForecastStep;
+        }
     }
 }

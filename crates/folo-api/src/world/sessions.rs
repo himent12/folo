@@ -5,34 +5,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{WorldAction, WorldActionSpace, WorldArch, WorldOdeSolver, is_zero_u32};
 
-/// How a world session's initial context frames are seeded.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorldSessionInit {
-    /// Seed from a built-in environment reset with `seed`.
-    EnvSeed {
-        /// Built-in environment id (`WorldEnvInfo::id`).
-        env: String,
-        /// Environment reset seed.
-        #[serde(default)]
-        seed: u64,
-    },
-    /// Seed from a frame (and its preceding context) in a registered world dataset.
-    DatasetFrame {
-        /// World dataset id.
-        dataset_id: String,
-        /// Episode id within the dataset.
-        episode_id: String,
-        /// 0-based frame index within the episode.
-        #[serde(default)]
-        frame: u32,
-    },
-    /// Seed from a client-supplied base64-encoded PNG frame.
-    FrameBase64 {
-        /// Base64-encoded PNG image bytes.
-        png_base64: String,
-    },
+api_tagged_enums! {
+    /// How a world session's initial context frames are seeded.
+    [Eq] WorldSessionInit {
+        EnvSeed { env: String => "Built-in environment id (`WorldEnvInfo::id`).", @def seed: u64 => "Environment reset seed." }
+            => "Seed from a built-in environment reset with `seed`.",
+        DatasetFrame { dataset_id: String => "World dataset id.", episode_id: String => "Episode id within the dataset.", @def frame: u32 => "0-based frame index within the episode." }
+            => "Seed from a frame (and its preceding context) in a registered world dataset.",
+        FrameBase64 { png_base64: String => "Base64-encoded PNG image bytes." }
+            => "Seed from a client-supplied base64-encoded PNG frame.",
+    }
 }
 
 api_enums! {

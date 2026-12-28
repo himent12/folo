@@ -142,6 +142,18 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
 }
 
+/// Fills an interleaved RGB byte slice with `color` (fast `fill` for greyscale).
+#[inline]
+pub(crate) fn fill_rgb(slice: &mut [u8], color: [u8; 3]) {
+    if color[0] == color[1] && color[1] == color[2] {
+        slice.fill(color[0]);
+    } else {
+        for px in slice.as_chunks_mut::<3>().0 {
+            *px = color;
+        }
+    }
+}
+
 /// Fills an axis-aligned rectangle `[x0, x1) x [y0, y1)` in an interleaved RGB24 buffer with `color`,
 /// clamping coordinates to `[0, w]` / `[0, h]`.
 #[allow(clippy::too_many_arguments)]
@@ -155,21 +167,12 @@ pub(crate) fn fill_rect_rgb(
     y1: usize,
     color: [u8; 3],
 ) {
-    let (x0, x1) = (x0.min(w), x1.min(w));
-    let (y0, y1) = (y0.min(h), y1.min(h));
+    let (x0, x1, y0, y1) = (x0.min(w), x1.min(w), y0.min(h), y1.min(h));
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let solid = color[0] == color[1] && color[1] == color[2];
     for y in y0..y1 {
-        let row = &mut data[(y * w + x0) * 3..(y * w + x1) * 3];
-        if solid {
-            row.fill(color[0]);
-        } else {
-            for px in row.as_chunks_mut::<3>().0 {
-                *px = color;
-            }
-        }
+        fill_rgb(&mut data[(y * w + x0) * 3..(y * w + x1) * 3], color);
     }
 }
 
@@ -373,29 +376,35 @@ pub(crate) fn gaussian_kernel(sigma: f32) -> Vec<f32> {
     w.iter().map(|&v| (v / sum) as f32).collect()
 }
 
+/// Clamps and rounds `vals` into `out_row[x..x + vals.len()]`.
+#[inline(always)]
+fn store_u8(out_row: &mut [u8], x: usize, vals: &[f32]) {
+    for (o, &v) in out_row[x..x + vals.len()].iter_mut().zip(vals) {
+        *o = to_u8(v);
+    }
+}
+
+/// Copies `src` (`w * 3` RGB bytes) into `pad` (`(w + 2 * r) * 3`) with `r` clamped edge pixels on each side.
+#[inline]
+fn pad_rgb_row<T: Copy>(src: &[u8], w: usize, r: usize, pad: &mut [T], cvt: impl Fn(u8) -> T) {
+    let stride = w * 3;
+    let l = [cvt(src[0]), cvt(src[1]), cvt(src[2])];
+    let rr = [cvt(src[stride - 3]), cvt(src[stride - 2]), cvt(src[stride - 1])];
+    for i in 0..r {
+        pad[i * 3..i * 3 + 3].copy_from_slice(&l);
+        pad[(r + w + i) * 3..(r + w + i) * 3 + 3].copy_from_slice(&rr);
+    }
+    for (dst, &v) in pad[r * 3..(r + w) * 3].iter_mut().zip(src) {
+        *dst = cvt(v);
+    }
+}
+
 /// Horizontally convolves one 8-bit RGB source row (`stride = w * 3`) with `kx` into `out` (`stride` floats),
 /// using `pad` (`(w + 2 * rx) * 3` floats) as clamped scratch, register-tiled in exact `k` order.
 #[inline]
 fn convolve_h_row_u8(src: &[u8], w: usize, kx: &[f32], rx: usize, pad: &mut [f32], out: &mut [f32]) {
-    let stride = w * 3;
-    let l = [src[0] as f32, src[1] as f32, src[2] as f32];
-    let r = [src[stride - 3] as f32, src[stride - 2] as f32, src[stride - 1] as f32];
-    for i in 0..rx {
-        pad[i * 3..i * 3 + 3].copy_from_slice(&l);
-        pad[(rx + w + i) * 3..(rx + w + i) * 3 + 3].copy_from_slice(&r);
-    }
-    for (dst, &v) in pad[rx * 3..(rx + w) * 3].iter_mut().zip(src) {
-        *dst = v as f32;
-    }
-    tiled_sum_row(
-        pad,
-        stride,
-        kx.len(),
-        |k| (k * 3, kx[k]),
-        |x, vals| {
-            out[x..x + vals.len()].copy_from_slice(vals);
-        },
-    );
+    pad_rgb_row(src, w, rx, pad, |v| v as f32);
+    tiled_sum_row(pad, w * 3, kx.len(), |k| (k * 3, kx[k]), |x, v| out[x..x + v.len()].copy_from_slice(v));
 }
 
 /// Vertically convolves one output row from `ring` (indexed by `(base, wk)` pairs) straight into `out_row`,
@@ -409,17 +418,7 @@ fn convolve_v_row_to_u8(
     out_row: &mut [u8],
 ) {
     match haze {
-        None => tiled_sum_row(
-            ring,
-            stride,
-            rows.len(),
-            |k| rows[k],
-            |x, vals| {
-                for (o, &v) in out_row[x..x + vals.len()].iter_mut().zip(vals) {
-                    *o = to_u8(v);
-                }
-            },
-        ),
+        None => tiled_sum_row(ring, stride, rows.len(), |k| rows[k], |x, v| store_u8(out_row, x, v)),
         Some((t, veil)) => {
             let veil_tile: [f32; CONV_TILE] = std::array::from_fn(|i| veil[i % 3]);
             tiled_sum_row(
@@ -434,6 +433,24 @@ fn convolve_v_row_to_u8(
                 },
             );
         }
+    }
+}
+
+#[inline]
+fn fill_v_rows(
+    rows: &mut Vec<(usize, f32)>,
+    ky: &[f32],
+    y: usize,
+    ry: usize,
+    h: usize,
+    stride: usize,
+    ring_len: Option<usize>,
+) {
+    rows.clear();
+    for (k, &wk) in ky.iter().enumerate() {
+        let sy = (y + k).saturating_sub(ry).min(h - 1);
+        let slot = ring_len.map_or(sy, |m| sy % m);
+        rows.push((slot * stride, wk));
     }
 }
 
@@ -457,25 +474,19 @@ fn convolve_separable_impl(
     let stride = w * 3;
     assert_eq!(raw.len(), h * stride);
     assert!(kx.len() % 2 == 1 && ky.len() % 2 == 1, "separable kernels must have odd length");
-    let (rx, ry) = (kx.len() / 2, ky.len() / 2);
-    let klen = ky.len();
+    let (rx, ry, klen) = (kx.len() / 2, ky.len() / 2, ky.len());
     let mut out = vec![0u8; raw.len()];
     if klen <= RING_MAX_KLEN {
         let band_rows = (klen * 2).max(24);
-        struct Scratch {
-            pad: Vec<f32>,
-            ring: Vec<f32>,
-            rows: Vec<(usize, f32)>,
-        }
-        let load_h = |sy: usize, sc: &mut Scratch| {
+        let load_h = |sy: usize, pad: &mut [f32], ring: &mut [f32]| {
             let slot = (sy % klen) * stride;
             convolve_h_row_u8(
                 &raw[sy * stride..(sy + 1) * stride],
                 w,
                 kx,
                 rx,
-                &mut sc.pad,
-                &mut sc.ring[slot..slot + stride],
+                pad,
+                &mut ring[slot..slot + stride],
             );
         };
         for_row_bands_with(
@@ -483,16 +494,11 @@ fn convolve_separable_impl(
             stride,
             band_rows,
             raw.len() / 3 >= PAR_PIXELS,
-            || Scratch {
-                pad: vec![0.0f32; (w + 2 * rx) * 3],
-                ring: vec![0.0f32; klen * stride],
-                rows: Vec::with_capacity(klen),
-            },
-            |sc, y_start, band| {
-                let first_lo = y_start.saturating_sub(ry);
+            || (vec![0.0f32; (w + 2 * rx) * 3], vec![0.0f32; klen * stride], Vec::with_capacity(klen)),
+            |(pad, ring, rows), y_start, band| {
                 let first_hi = (y_start + ry).min(h - 1);
-                for sy in first_lo..=first_hi {
-                    load_h(sy, sc);
+                for sy in y_start.saturating_sub(ry)..=first_hi {
+                    load_h(sy, pad, ring);
                 }
                 let mut last_loaded = first_hi;
                 for (dy, out_row) in band.chunks_exact_mut(stride).enumerate() {
@@ -500,14 +506,10 @@ fn convolve_separable_impl(
                     let need_hi = (y + ry).min(h - 1);
                     while last_loaded < need_hi {
                         last_loaded += 1;
-                        load_h(last_loaded, sc);
+                        load_h(last_loaded, pad, ring);
                     }
-                    sc.rows.clear();
-                    for (k, &wk) in ky.iter().enumerate() {
-                        let sy = (y + k).saturating_sub(ry).min(h - 1);
-                        sc.rows.push(((sy % klen) * stride, wk));
-                    }
-                    convolve_v_row_to_u8(&sc.ring, &sc.rows, stride, haze, out_row);
+                    fill_v_rows(rows, ky, y, ry, h, stride, Some(klen));
+                    convolve_v_row_to_u8(ring, rows, stride, haze, out_row);
                 }
             },
         );
@@ -517,20 +519,14 @@ fn convolve_separable_impl(
             &mut tmp,
             stride,
             || vec![0.0f32; (w + 2 * rx) * 3],
-            |pad, y, dst| {
-                convolve_h_row_u8(&raw[y * stride..(y + 1) * stride], w, kx, rx, pad, dst);
-            },
+            |pad, y, dst| convolve_h_row_u8(&raw[y * stride..(y + 1) * stride], w, kx, rx, pad, dst),
         );
         for_rows_with(
             &mut out,
             stride,
-            || Vec::<(usize, f32)>::with_capacity(klen),
+            || Vec::with_capacity(klen),
             |rows, y, out_row| {
-                rows.clear();
-                for (k, &wk) in ky.iter().enumerate() {
-                    let sy = (y + k).saturating_sub(ry).min(h - 1);
-                    rows.push((sy * stride, wk));
-                }
+                fill_v_rows(rows, ky, y, ry, h, stride, None);
                 convolve_v_row_to_u8(&tmp, rows, stride, haze, out_row);
             },
         );
@@ -571,13 +567,7 @@ pub(crate) fn convolve_taps_u8(raw: &[u8], w: usize, h: usize, taps: &[(isize, i
     let pstride = (w + 2 * r) * 3;
     let mut padded = vec![0u8; h * pstride];
     for_rows(&mut padded, pstride, |y, pad| {
-        let src = &raw[y * stride..(y + 1) * stride];
-        let (l, rr) = (&src[..3], &src[stride - 3..]);
-        for i in 0..r {
-            pad[i * 3..i * 3 + 3].copy_from_slice(l);
-            pad[(r + w + i) * 3..(r + w + i) * 3 + 3].copy_from_slice(rr);
-        }
-        pad[r * 3..(r + w) * 3].copy_from_slice(src);
+        pad_rgb_row(&raw[y * stride..(y + 1) * stride], w, r, pad, |v| v);
     });
     let mut out = vec![0u8; raw.len()];
     for_rows_with(
@@ -591,17 +581,7 @@ pub(crate) fn convolve_taps_u8(raw: &[u8], w: usize, h: usize, taps: &[(isize, i
                 let x0 = r.checked_add_signed(dx).expect("tap offset within padded row") * 3;
                 tap_offs.push((sy * pstride + x0, wk));
             }
-            tiled_sum_row(
-                &padded,
-                stride,
-                tap_offs.len(),
-                |k| tap_offs[k],
-                |x, vals| {
-                    for (o, &v) in out_row[x..x + vals.len()].iter_mut().zip(vals) {
-                        *o = to_u8(v);
-                    }
-                },
-            );
+            tiled_sum_row(&padded, stride, tap_offs.len(), |k| tap_offs[k], |x, v| store_u8(out_row, x, v));
         },
     );
     out
@@ -620,50 +600,49 @@ impl Taps {
     fn get(&self, i: usize) -> (usize, &[f32]) {
         (self.start[i], &self.w[self.off[i]..self.off[i + 1]])
     }
+
+    fn build(n_in: usize, n_out: usize, mut fill: impl FnMut(usize, f64, &mut Vec<f32>) -> usize) -> Self {
+        if n_in == 0 || n_out == 0 {
+            return Taps { start: Vec::new(), off: vec![0], w: Vec::new() };
+        }
+        let scale = n_in as f64 / n_out as f64;
+        let mut t = Taps { start: Vec::with_capacity(n_out), off: vec![0], w: Vec::new() };
+        for i in 0..n_out {
+            t.start.push(fill(i, scale, &mut t.w));
+            t.off.push(t.w.len());
+        }
+        t
+    }
 }
 
 /// Area averaging from `n_in` to `n_out` pixels: output pixel `i` is the mean of the input over
 /// `[i, i + 1) · n_in / n_out`, partial pixels weighted by their coverage. Input coordinate `x` lands on output
 /// coordinate `x · n_out / n_in` exactly.
 pub(crate) fn area_taps(n_in: usize, n_out: usize) -> Taps {
-    if n_in == 0 || n_out == 0 {
-        return Taps { start: Vec::new(), off: vec![0], w: Vec::new() };
-    }
-    let scale = n_in as f64 / n_out as f64;
-    let mut t = Taps { start: Vec::with_capacity(n_out), off: vec![0], w: Vec::new() };
-    for i in 0..n_out {
+    Taps::build(n_in, n_out, |i, scale, w| {
         let (a, b) = (i as f64 * scale, ((i + 1) as f64 * scale).min(n_in as f64));
         let j0 = (a.floor() as usize).min(n_in - 1);
         let j1 = (b.ceil() as usize).clamp(j0 + 1, n_in);
-        t.start.push(j0);
         for j in j0..j1 {
             let cover = b.min((j + 1) as f64) - a.max(j as f64);
-            t.w.push((cover.max(0.0) / scale) as f32);
+            w.push((cover.max(0.0) / scale) as f32);
         }
-        t.off.push(t.w.len());
-    }
-    t
+        j0
+    })
 }
 
 /// Bilinear interpolation from `n_in` to `n_out` pixels (pixel centres aligned, edges clamped).
 pub(crate) fn bilinear_taps(n_in: usize, n_out: usize) -> Taps {
-    if n_in == 0 || n_out == 0 {
-        return Taps { start: Vec::new(), off: vec![0], w: Vec::new() };
-    }
-    let scale = n_in as f64 / n_out as f64;
-    let mut t = Taps { start: Vec::with_capacity(n_out), off: vec![0], w: Vec::new() };
-    for i in 0..n_out {
+    Taps::build(n_in, n_out, |i, scale, w| {
         let x = ((i as f64 + 0.5) * scale - 0.5).clamp(0.0, (n_in - 1) as f64);
         let j0 = x.floor() as usize;
         let f = x - j0 as f64;
-        t.start.push(j0);
-        t.w.push((1.0 - f) as f32);
+        w.push((1.0 - f) as f32);
         if j0 + 1 < n_in {
-            t.w.push(f as f32);
+            w.push(f as f32);
         }
-        t.off.push(t.w.len());
-    }
-    t
+        j0
+    })
 }
 
 /// Horizontally resamples one interleaved RGB row (`u8` or `f32`) into `out` (`w2 * 3` floats).
@@ -713,8 +692,8 @@ fn resample_v_row_to_f32(tmp: &[f32], src_lo: usize, stride2: usize, s: usize, w
         stride2,
         ws.len(),
         |j| ((base_s + j) * stride2, ws[j]),
-        |x, vals| {
-            out[x..x + vals.len()].copy_from_slice(vals);
+        |x, v| {
+            out[x..x + v.len()].copy_from_slice(v);
         },
     );
 }
@@ -744,22 +723,15 @@ fn resample_v_row_to_u8(
         stride2,
         ws.len(),
         |j| ((base_s + j) * stride2, ws[j]),
-        |x, vals| {
-            for (o, &v) in out_row[x..x + vals.len()].iter_mut().zip(vals) {
-                *o = to_u8(v);
-            }
-        },
+        |x, v| store_u8(out_row, x, v),
     );
 }
 
 /// Band-streamed 2D resampling (zero full-frame intermediate buffer) shared by all three resampling entry points.
-#[allow(clippy::too_many_arguments)]
 fn resample_banded<S: AsF32 + Sync, D: Copy + Default + Send>(
     src: &[S],
-    w: usize,
-    h: usize,
-    w2: usize,
-    h2: usize,
+    (w, h): (usize, usize),
+    (w2, h2): (usize, usize),
     xt: &Taps,
     yt: &Taps,
     v_row: impl Fn(&[f32], usize, usize, usize, &[f32], &mut [D]) + Sync + Send,
@@ -791,32 +763,28 @@ fn resample_banded<S: AsF32 + Sync, D: Copy + Default + Send>(
 /// 8-bit interleaved RGB `raw` (`w x h`) resampled to a `w2 x h2` float [`Plane`] via band-streamed passes.
 pub(crate) fn resample_u8_to_plane(
     raw: &[u8],
-    w: usize,
-    h: usize,
-    w2: usize,
-    h2: usize,
+    src: (usize, usize),
+    dst: (usize, usize),
     xt: &Taps,
     yt: &Taps,
 ) -> Plane {
-    Plane { w: w2, h: h2, data: resample_banded(raw, w, h, w2, h2, xt, yt, resample_v_row_to_f32) }
+    Plane { w: dst.0, h: dst.1, data: resample_banded(raw, src, dst, xt, yt, resample_v_row_to_f32) }
 }
 
-/// Float [`Plane`] `p` resampled to `w2 x h2` and rounded directly to 8-bit interleaved RGB.
-pub(crate) fn resample_plane_to_u8(p: &Plane, w2: usize, h2: usize, xt: &Taps, yt: &Taps) -> Vec<u8> {
-    resample_banded(&p.data, p.w, p.h, w2, h2, xt, yt, resample_v_row_to_u8)
+/// Float [`Plane`] `p` resampled to `dst` and rounded directly to 8-bit interleaved RGB.
+pub(crate) fn resample_plane_to_u8(p: &Plane, dst: (usize, usize), xt: &Taps, yt: &Taps) -> Vec<u8> {
+    resample_banded(&p.data, (p.w, p.h), dst, xt, yt, resample_v_row_to_u8)
 }
 
-/// 8-bit interleaved RGB `raw` (`w x h`) resampled to `w2 x h2` and rounded directly to 8-bit interleaved RGB.
+/// 8-bit interleaved RGB `raw` (`src`) resampled to `dst` and rounded directly to 8-bit interleaved RGB.
 pub(crate) fn resample_u8_to_u8(
     raw: &[u8],
-    w: usize,
-    h: usize,
-    w2: usize,
-    h2: usize,
+    src: (usize, usize),
+    dst: (usize, usize),
     xt: &Taps,
     yt: &Taps,
 ) -> Vec<u8> {
-    resample_banded(raw, w, h, w2, h2, xt, yt, resample_v_row_to_u8)
+    resample_banded(raw, src, dst, xt, yt, resample_v_row_to_u8)
 }
 
 #[cfg(test)]

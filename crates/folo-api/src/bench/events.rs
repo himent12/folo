@@ -10,18 +10,13 @@ api_structs! {
     BenchRemoved { pub id: String => "The deleted entry's or loop's id." }
 }
 
-/// One event of `GET /api/bench/benchmarks/{id}/events`. On the wire the SSE `event:` field is
-/// [`BenchEvent::name`] and `data:` is the JSON of the payload alone.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BenchEvent {
-    /// `bench`: the benchmark after a change (name, plan, entry count, best entry).
-    Bench(Box<Bench>),
-    /// `entry`: an entry after a change (created, progress, done, failed).
-    Entry(Box<BenchEntry>),
-    /// `loop`: a loop after a change.
-    Loop(Box<BenchLoop>),
-    /// `removed`: an entry or a loop was deleted.
-    Removed(BenchRemoved),
+api_sse_enum! {
+    /// One event of `GET /api/bench/benchmarks/{id}/events`. On the wire the SSE `event:` field is
+    /// [`BenchEvent::name`] and `data:` is the JSON of the payload alone.
+    pub enum BenchEvent {
+        Bench(Box<Bench>) = "bench" => "`bench`: the benchmark after a change (name, plan, entry count, best entry).",
+        Entry(Box<BenchEntry>) = "entry" => "`entry`: an entry after a change (created, progress, done, failed).",
+        Loop(Box<BenchLoop>) = "loop" => "`loop`: a loop after a change.",
+        Removed(BenchRemoved) = "removed" => "`removed`: an entry or a loop was deleted.",
+    }
 }
-
-sse_event!(BenchEvent { Bench(p) => "bench", Entry(p) => "entry", Loop(p) => "loop", Removed(p) => "removed" });

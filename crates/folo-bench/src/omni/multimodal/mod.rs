@@ -46,22 +46,17 @@ pub(crate) const NUM_SCENARIO_CLASSES: usize = 2;
 /// guarding against runaway allocations at high resolutions and large prefix counts.
 pub const MAX_PREFIX_RGB_BYTES: usize = 256 * 1024 * 1024;
 
-/// One predicted future branch returned inside [`MultimodalPrediction`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct MultimodalFutureBranch {
-    /// Predicted pixel-space detections at every future step `1..=horizon`.
-    pub step_detections: Vec<Vec<Detection>>,
-    /// Optional predicted RGB frames at every future step `1..=horizon`.
-    pub step_frames: Option<Vec<Image>>,
-}
-
-/// Multimodal prediction over `K` plausible futures for a single [`AmbiguousPrefixContext`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct MultimodalPrediction {
-    /// Candidate future trajectories (`len == num_futures`).
-    pub branches: Vec<MultimodalFutureBranch>,
-    /// Optional non-negative probability weights summing to `1.0` (uniform `1/K` when `None`).
-    pub weights: Option<Vec<f64>>,
+crate::bench_structs! {
+    /// One predicted future branch returned inside [`MultimodalPrediction`].
+    @plain MultimodalFutureBranch {
+        pub step_detections: Vec<Vec<Detection>> => "Predicted pixel-space detections at every future step `1..=horizon`.",
+        pub step_frames: Option<Vec<Image>> => "Optional predicted RGB frames at every future step `1..=horizon`.",
+    }
+    /// Multimodal prediction over `K` plausible futures for a single [`AmbiguousPrefixContext`].
+    @plain MultimodalPrediction {
+        pub branches: Vec<MultimodalFutureBranch> => "Candidate future trajectories (`len == num_futures`).",
+        pub weights: Option<Vec<f64>> => "Optional non-negative probability weights summing to `1.0` (uniform `1/K` when `None`).",
+    }
 }
 
 /// Contestant trait evaluated by [`evaluate_omni_multimodal`].
@@ -82,14 +77,10 @@ crate::bench_structs! {
     /// Configuration for [`evaluate_omni_multimodal`].
     #[serde(default)]
     OmniMultimodalBenchConfig {
-        pub scenarios: Vec<AmbiguousScenario> => "Ambiguous scenarios evaluated (default: all 3 canonical scenarios).",
-        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024`; default `[64, 64]`).",
-        pub context_len: usize => "Number of observed prefix frames (`>= 1`; default `4`).",
-        pub horizon: usize => "Forecast horizon in steps (`>= 1`; default `6`).",
-        pub num_prefixes: usize => "Distinct prefixes evaluated per scenario (`>= 1`; default `8`).",
-        pub realizations_per_prefix: usize => "Ground-truth stochastic realizations sampled per prefix (`>= 1`; default `16`).",
-        pub num_futures: usize => "Number of predicted futures `K` requested per prefix (`>= 1`; default `8`).",
-        pub mode_match_radius: f64 => "Normalized final-centroid radius for attributing branches to true modes (default `0.15`).",
+        pub scenarios: Vec<AmbiguousScenario> => "Ambiguous scenarios evaluated (default: all 3 canonical scenarios).", pub resolution: [u32; 2] => "Frame `[width, height]` in pixels (`32..=1024`; default `[64, 64]`).",
+        pub context_len: usize => "Number of observed prefix frames (`>= 1`; default `4`).", pub horizon: usize => "Forecast horizon in steps (`>= 1`; default `6`).",
+        pub num_prefixes: usize => "Distinct prefixes evaluated per scenario (`>= 1`; default `8`).", pub realizations_per_prefix: usize => "Ground-truth stochastic realizations sampled per prefix (`>= 1`; default `16`).",
+        pub num_futures: usize => "Number of predicted futures `K` requested per prefix (`>= 1`; default `8`).", pub mode_match_radius: f64 => "Normalized final-centroid radius for attributing branches to true modes (default `0.15`).",
         pub seed: u64 => "Master deterministic RNG seed (default `0`).",
     }
     /// Per-scenario multimodal metrics aggregated inside [`OmniMultimodalReport`].
@@ -105,82 +96,51 @@ crate::bench_structs! {
     }
     /// Deterministic, 128-bit fingerprinted multimodal ambiguity benchmark report.
     OmniMultimodalReport {
-        pub engine_version: u32 => "Multimodal benchmark engine version ([`OMNI_MULTIMODAL_BENCH_VERSION`]).",
-        pub entry_name: String => "Contestant display name.",
-        pub num_futures: usize => "Number of predicted futures `K`.",
-        pub min_ade_k: f64 => "Macro-averaged `min_ade_k` across all configured scenarios.",
-        pub min_fde_k: f64 => "Macro-averaged `min_fde_k` across all configured scenarios.",
-        pub oracle_k_map50: f64 => "Macro-averaged `oracle_k_map50` across all configured scenarios.",
-        pub mode_coverage: f64 => "Macro-averaged `mode_coverage` across all configured scenarios.",
-        pub mode_prob_brier: f64 => "Macro-averaged `mode_prob_brier` across all configured scenarios.",
+        pub engine_version: u32 => "Multimodal benchmark engine version ([`OMNI_MULTIMODAL_BENCH_VERSION`]).", pub entry_name: String => "Contestant display name.",
+        pub num_futures: usize => "Number of predicted futures `K`.", pub min_ade_k: f64 => "Macro-averaged `min_ade_k` across all configured scenarios.",
+        pub min_fde_k: f64 => "Macro-averaged `min_fde_k` across all configured scenarios.", pub oracle_k_map50: f64 => "Macro-averaged `oracle_k_map50` across all configured scenarios.",
+        pub mode_coverage: f64 => "Macro-averaged `mode_coverage` across all configured scenarios.", pub mode_prob_brier: f64 => "Macro-averaged `mode_prob_brier` across all configured scenarios.",
         pub crps_centroid: f64 => "Macro-averaged `crps_centroid` across all configured scenarios.",
         pub spread_skill_ratio: Option<f64> => "Macro-averaged `spread_skill_ratio` across scenarios with a defined (non-zero RMSE) ratio, or `None` if every scenario had zero ensemble-mean RMSE.",
-        pub scenarios: Vec<ScenarioMultimodalMetrics> => "Individual scenario breakdowns in config order.",
-        pub fingerprint: String => "Canonical 128-bit hex fingerprint over config, entry name, and all metrics.",
+        pub scenarios: Vec<ScenarioMultimodalMetrics> => "Individual scenario breakdowns in config order.", pub fingerprint: String => "Canonical 128-bit hex fingerprint over config, entry name, and all metrics.",
     }
 }
 
-impl Default for OmniMultimodalBenchConfig {
-    fn default() -> Self {
-        Self {
-            scenarios: vec![
-                AmbiguousScenario::IntersectionFork { p_left: 0.5 },
-                AmbiguousScenario::OccludedEmergence { p_left: 0.5 },
-                AmbiguousScenario::StochasticOpponent { turn_prob: 0.6 },
-            ],
-            resolution: DEFAULT_RES,
-            context_len: DEFAULT_CONTEXT_LEN,
-            horizon: DEFAULT_HORIZON,
-            num_prefixes: 8,
-            realizations_per_prefix: 16,
-            num_futures: 8,
-            mode_match_radius: 0.15,
-            seed: 0,
-        }
-    }
-}
+crate::impl_default!(OmniMultimodalBenchConfig {
+    scenarios: vec![
+        AmbiguousScenario::IntersectionFork { p_left: 0.5 },
+        AmbiguousScenario::OccludedEmergence { p_left: 0.5 },
+        AmbiguousScenario::StochasticOpponent { turn_prob: 0.6 },
+    ],
+    resolution: DEFAULT_RES,
+    context_len: DEFAULT_CONTEXT_LEN,
+    horizon: DEFAULT_HORIZON,
+    num_prefixes: 8,
+    realizations_per_prefix: 16,
+    num_futures: 8,
+    mode_match_radius: 0.15,
+    seed: 0,
+});
 
 impl OmniMultimodalBenchConfig {
     /// Validate every configuration parameter, scenario probability, and prefix frame memory budget.
     pub fn validate(&self) -> Result<()> {
-        if self.scenarios.is_empty() {
-            return Err(OmniBenchError::Config("scenarios must not be empty".into()));
-        }
+        let bytes = rgb_frame_bytes(self.resolution)
+            .and_then(|fb| fb.checked_mul(self.context_len as u64))
+            .and_then(|b| b.checked_mul(self.num_prefixes as u64))
+            .ok_or_else(|| OmniBenchError::Config("prefix RGB buffer size overflow".into()))?;
+        crate::check_all!(OmniBenchError::Config;
+            !self.scenarios.is_empty() => "scenarios must not be empty";
+            self.context_len > 0 && self.horizon > 0 && self.num_prefixes > 0 && self.realizations_per_prefix > 0 && self.num_futures > 0 =>
+                "context_len, horizon, num_prefixes, realizations_per_prefix, and num_futures must be >= 1";
+            self.mode_match_radius.is_finite() && self.mode_match_radius > 0.0 =>
+                format!("mode_match_radius must be finite and > 0.0, got {}", self.mode_match_radius);
+            bytes <= MAX_PREFIX_RGB_BYTES as u64 =>
+                format!("prefix RGB buffer budget exceeded: {bytes} bytes > MAX_PREFIX_RGB_BYTES ({MAX_PREFIX_RGB_BYTES})");
+        );
         for s in &self.scenarios {
             s.validate()?;
         }
-        validate_resolution(self.resolution).map_err(OmniBenchError::Config)?;
-        if self.context_len == 0
-            || self.horizon == 0
-            || self.num_prefixes == 0
-            || self.realizations_per_prefix == 0
-            || self.num_futures == 0
-        {
-            return Err(OmniBenchError::Config(
-                "context_len, horizon, num_prefixes, realizations_per_prefix, and num_futures must be >= 1"
-                    .into(),
-            ));
-        }
-        if !self.mode_match_radius.is_finite() || self.mode_match_radius <= 0.0 {
-            return Err(OmniBenchError::Config(format!(
-                "mode_match_radius must be finite and > 0.0, got {}",
-                self.mode_match_radius
-            )));
-        }
-        let prefix_bytes = rgb_frame_bytes(self.resolution)
-            .and_then(|fb| fb.checked_mul(self.context_len as u64))
-            .and_then(|b| b.checked_mul(self.num_prefixes as u64));
-        match prefix_bytes {
-            Some(bytes) if bytes <= MAX_PREFIX_RGB_BYTES as u64 => {}
-            Some(bytes) => {
-                return Err(OmniBenchError::Config(format!(
-                    "prefix RGB buffer budget exceeded: {bytes} bytes > MAX_PREFIX_RGB_BYTES ({MAX_PREFIX_RGB_BYTES})"
-                )));
-            }
-            None => {
-                return Err(OmniBenchError::Config("prefix RGB buffer size overflow".into()));
-            }
-        }
-        Ok(())
+        validate_resolution(self.resolution).map_err(OmniBenchError::Config)
     }
 }

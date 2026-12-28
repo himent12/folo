@@ -28,6 +28,15 @@ pub(crate) fn all_opt_finite(xs: &[Option<f64>]) -> bool {
     xs.iter().flatten().all(|v| v.is_finite())
 }
 
+/// Checks that all `f64` values (and optional `Option<f64>` values after `;`) are finite.
+macro_rules! is_finite_all {
+    ($($f:expr),* $(,)?) => { $crate::world::report::all_finite(&[$($f),*]) };
+    ($($f:expr),* ; $($o:expr),* $(,)?) => {
+        $crate::world::report::all_finite(&[$($f),*]) && $crate::world::report::all_opt_finite(&[$($o),*])
+    };
+}
+pub(crate) use is_finite_all;
+
 /// Canonical macro-mean across `xs` (returns `0.0` when `xs` is empty).
 #[inline]
 pub(crate) fn mean_f64<T>(xs: &[T], f: impl Fn(&T) -> f64) -> f64 {
@@ -57,10 +66,8 @@ bench_structs! {
     HorizonMetrics {
         pub steps: Vec<HorizonStepMetrics> => "Per-step metrics for every rollout step `h = 1..=H`.",
         pub anchors: Vec<HorizonStepMetrics> => "Summary anchor steps (`h` in `[1, 4, 8, 16, 32]` with `h <= H`).",
-        pub mean_psnr: f64 => "Mean PSNR (dB) across all horizon steps `1..=H`.",
-        pub mean_ssim: f64 => "Mean SSIM across all horizon steps `1..=H`.",
-        pub mean_l1: f64 => "Mean pixel L1 error across all horizon steps `1..=H`.",
-        pub mean_mse: f64 => "Mean pixel MSE across all horizon steps `1..=H`.",
+        pub mean_psnr: f64 => "Mean PSNR (dB) across all horizon steps `1..=H`.", pub mean_ssim: f64 => "Mean SSIM across all horizon steps `1..=H`.",
+        pub mean_l1: f64 => "Mean pixel L1 error across all horizon steps `1..=H`.", pub mean_mse: f64 => "Mean pixel MSE across all horizon steps `1..=H`.",
         pub mean_motion_delta_l1: f64 => "Mean predicted temporal delta L1 across all horizon steps `1..=H`.",
         pub mean_motion_delta_error: f64 => "Mean temporal delta error against ground truth across all horizon steps `1..=H`.",
         pub mean_copy_last_psnr: f64 => "Mean copy-last baseline PSNR (dB) across all horizon steps `1..=H`.",
@@ -90,8 +97,7 @@ bench_structs! {
         pub reward_samples: u64 => "Number of rollout steps on which the entry emitted a reward prediction.",
         pub nonzero_reward_samples: u64 => "Number of reward-predicted steps whose ground-truth reward was non-zero.",
         pub done_samples: u64 => "Number of rollout steps on which the entry emitted a done prediction.",
-        @opt pub reward_mae: Option<f64> => "Mean absolute reward error.",
-        @opt pub reward_rmse: Option<f64> => "Root mean squared reward error.",
+        @opt pub reward_mae: Option<f64> => "Mean absolute reward error.", @opt pub reward_rmse: Option<f64> => "Root mean squared reward error.",
         @opt pub nonzero_reward_sign_acc: Option<f64> => "Sign agreement accuracy on steps with non-zero ground-truth reward.",
         @opt pub done_precision: Option<f64> => "Precision of natural terminal (`DoneFlag::Terminated`) predictions.",
         @opt pub done_recall: Option<f64> => "Recall of natural terminal (`DoneFlag::Terminated`) predictions.",
@@ -99,34 +105,24 @@ bench_structs! {
     }
     /// Complete 4-axis benchmark report for one environment (`arena`, `breakout`, or `drive`).
     WorldEnvReport {
-        pub env: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, or `\"drive\"`).",
-        pub entry_name: String => "Name of the evaluated entry.",
-        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels.",
-        pub episodes: u32 => "Number of episodes evaluated.",
-        pub horizon: HorizonMetrics => "Axis 1 — horizon decay and motion fidelity.",
-        pub counterfactual: CounterfactualMetrics => "Axis 2 — counterfactual action sensitivity.",
+        pub env: String => "Canonical environment name (`\"arena\"`, `\"breakout\"`, or `\"drive\"`).", pub entry_name: String => "Name of the evaluated entry.",
+        pub resolution: [u32; 2] => "Frame `[width, height]` in pixels.", pub episodes: u32 => "Number of episodes evaluated.",
+        pub horizon: HorizonMetrics => "Axis 1 — horizon decay and motion fidelity.", pub counterfactual: CounterfactualMetrics => "Axis 2 — counterfactual action sensitivity.",
         pub entity_tracking: EntityTrackingMetrics => "Axis 3 — colour-signature entity tracking and object permanence.",
         @opt pub reward_done: Option<RewardDoneMetrics> => "Axis 4 — reward and done calibration (absent when entry emits neither rewards nor dones).",
     }
     /// Aggregate summary across all environments evaluated in a [`WorldBenchReport`].
     WorldBenchSummary {
-        pub mean_psnr: f64 => "Macro-average horizon mean PSNR (dB) across environments.",
-        pub mean_ssim: f64 => "Macro-average horizon mean SSIM across environments.",
-        pub mean_l1: f64 => "Macro-average horizon mean L1 error across environments.",
-        pub mean_mse: f64 => "Macro-average horizon mean MSE across environments.",
-        pub mean_motion_delta_l1: f64 => "Macro-average predicted temporal delta L1 across environments.",
-        pub mean_motion_delta_error: f64 => "Macro-average temporal delta error across environments.",
-        pub mean_copy_last_psnr: f64 => "Macro-average copy-last baseline PSNR (dB) across environments.",
-        pub mean_copy_last_delta_psnr: f64 => "Macro-average PSNR gain over copy-last across environments.",
+        pub mean_psnr: f64 => "Macro-average horizon mean PSNR (dB) across environments.", pub mean_ssim: f64 => "Macro-average horizon mean SSIM across environments.",
+        pub mean_l1: f64 => "Macro-average horizon mean L1 error across environments.", pub mean_mse: f64 => "Macro-average horizon mean MSE across environments.",
+        pub mean_motion_delta_l1: f64 => "Macro-average predicted temporal delta L1 across environments.", pub mean_motion_delta_error: f64 => "Macro-average temporal delta error across environments.",
+        pub mean_copy_last_psnr: f64 => "Macro-average copy-last baseline PSNR (dB) across environments.", pub mean_copy_last_delta_psnr: f64 => "Macro-average PSNR gain over copy-last across environments.",
         @opt pub acs_accuracy: Option<f64> => "Macro-average counterfactual action-sensitivity accuracy across environments with eligible pairs.",
-        pub acs_divergence: f64 => "Macro-average counterfactual rollout divergence across environments.",
-        pub gt_divergence: f64 => "Macro-average ground-truth counterfactual divergence across environments.",
+        pub acs_divergence: f64 => "Macro-average counterfactual rollout divergence across environments.", pub gt_divergence: f64 => "Macro-average ground-truth counterfactual divergence across environments.",
         pub divergence_ratio: f64 => "Aggregate ratio `acs_divergence / gt_divergence` (`0.0` when `gt_divergence == 0.0`).",
         @opt pub mean_centroid_err_px: Option<f64> => "Macro-average entity centroid error (pixels) across environments with at least one matched entity.",
-        pub presence_accuracy: f64 => "Macro-average entity presence F1 across environments.",
-        pub tracked_samples: u64 => "Total active entity-step observations evaluated across all environments.",
-        @opt pub reward_mae: Option<f64> => "Macro-average reward MAE across environments reporting rewards.",
-        @opt pub reward_rmse: Option<f64> => "Macro-average reward RMSE across environments reporting rewards.",
+        pub presence_accuracy: f64 => "Macro-average entity presence F1 across environments.", pub tracked_samples: u64 => "Total active entity-step observations evaluated across all environments.",
+        @opt pub reward_mae: Option<f64> => "Macro-average reward MAE across environments reporting rewards.", @opt pub reward_rmse: Option<f64> => "Macro-average reward RMSE across environments reporting rewards.",
         @opt pub nonzero_reward_sign_acc: Option<f64> => "Macro-average non-zero reward sign accuracy across environments with non-zero ground-truth rewards.",
         @opt pub done_precision: Option<f64> => "Macro-average natural terminal (`DoneFlag::Terminated`) precision across environments reporting done flags.",
         @opt pub done_recall: Option<f64> => "Macro-average natural terminal (`DoneFlag::Terminated`) recall across environments reporting done flags.",
@@ -135,63 +131,55 @@ bench_structs! {
     /// Complete multi-environment 4-axis world-model benchmark report.
     WorldBenchReport {
         pub engine_version: u32 => "Engine version ([`WORLD_BENCH_ENGINE_VERSION`]) that produced this report.",
-        pub entry_name: String => "Name of the evaluated entry.",
-        pub config: WorldBenchConfig => "Configuration under which the suite was executed.",
-        pub envs: Vec<WorldEnvReport> => "Per-environment benchmark reports in configured order.",
-        pub summary: WorldBenchSummary => "Macro-averaged summary across all evaluated environments.",
+        pub entry_name: String => "Name of the evaluated entry.", pub config: WorldBenchConfig => "Configuration under which the suite was executed.",
+        pub envs: Vec<WorldEnvReport> => "Per-environment benchmark reports in configured order.", pub summary: WorldBenchSummary => "Macro-averaged summary across all evaluated environments.",
     }
+}
+
+macro_rules! impl_field_arrays {
+    ($($ty:ident { $(fn $name:ident(&self) -> [$et:ty; $n:literal] = [$($f:ident),+];)+ })*) => {$(
+        impl $ty { $(fn $name(&self) -> [$et; $n] { [$(self.$f),+] })+ }
+    )*};
+}
+impl_field_arrays! {
+    HorizonStepMetrics { fn as_f64s(&self) -> [f64; 8] = [psnr, ssim, l1, mse, motion_delta_l1, motion_delta_error, copy_last_psnr, copy_last_delta_psnr]; }
+    HorizonMetrics { fn means(&self) -> [f64; 8] = [mean_psnr, mean_ssim, mean_l1, mean_mse, mean_motion_delta_l1, mean_motion_delta_error, mean_copy_last_psnr, mean_copy_last_delta_psnr]; }
+    RewardDoneMetrics { fn as_opt_f64s(&self) -> [Option<f64>; 6] = [reward_mae, reward_rmse, nonzero_reward_sign_acc, done_precision, done_recall, done_f1]; }
+    WorldBenchSummary {
+        fn horizon_means(&self) -> [f64; 8] = [mean_psnr, mean_ssim, mean_l1, mean_mse, mean_motion_delta_l1, mean_motion_delta_error, mean_copy_last_psnr, mean_copy_last_delta_psnr];
+        fn reward_done_opts(&self) -> [Option<f64>; 6] = [reward_mae, reward_rmse, nonzero_reward_sign_acc, done_precision, done_recall, done_f1];
+    }
+}
+
+macro_rules! impl_is_finite {
+    ($($ty:ident => $doc:literal, |$s:ident| $body:expr;)*) => {$(
+        impl $ty { #[doc = $doc] pub fn is_finite(&$s) -> bool { $body } }
+    )*};
+}
+impl_is_finite! {
+    HorizonStepMetrics => "Returns `true` if every floating-point field is finite.", |self| all_finite(&self.as_f64s());
+    HorizonMetrics => "Returns `true` if every floating-point field is finite.", |self| self.steps.iter().all(HorizonStepMetrics::is_finite) && self.anchors.iter().all(HorizonStepMetrics::is_finite) && all_finite(&self.means());
+    CounterfactualMetrics => "Returns `true` if every floating-point field is finite.", |self| self.acs_accuracy.is_none_or(f64::is_finite) && all_finite(&[self.acs_divergence, self.gt_divergence, self.divergence_ratio]);
+    EntityTrackingMetrics => "Returns `true` if every floating-point field is finite.", |self| self.mean_centroid_err_px.is_none_or(f64::is_finite) && all_finite(&[self.presence_precision, self.presence_recall, self.presence_accuracy]);
+    RewardDoneMetrics => "Returns `true` if every present floating-point field is finite.", |self| all_opt_finite(&self.as_opt_f64s());
+    WorldEnvReport => "Returns `true` if every floating-point field in this environment report is finite.", |self| self.horizon.is_finite() && self.counterfactual.is_finite() && self.entity_tracking.is_finite() && self.reward_done.as_ref().is_none_or(RewardDoneMetrics::is_finite);
+    WorldBenchSummary => "Returns `true` if every floating-point field is finite.", |self| all_finite(&self.horizon_means()) && all_finite(&[self.acs_divergence, self.gt_divergence, self.divergence_ratio, self.presence_accuracy]) && all_opt_finite(&[self.acs_accuracy, self.mean_centroid_err_px]) && all_opt_finite(&self.reward_done_opts());
+}
+
+macro_rules! unpack_struct {
+    ($ty:ident, $arr:expr => [$($f:ident),+], { $($rest:tt)* }) => {{
+        let [$($f),+] = $arr;
+        $ty { $($f,)+ $($rest)* }
+    }};
 }
 
 impl HorizonStepMetrics {
     pub(crate) fn from_values(step: u32, v: [f64; 8]) -> Self {
-        let [psnr, ssim, l1, mse, motion_delta_l1, motion_delta_error, copy_last_psnr, copy_last_delta_psnr] =
-            v.map(clean_f64);
-        Self {
-            step,
-            psnr,
-            ssim,
-            l1,
-            mse,
-            motion_delta_l1,
-            motion_delta_error,
-            copy_last_psnr,
-            copy_last_delta_psnr,
-        }
-    }
-
-    fn as_f64s(&self) -> [f64; 8] {
-        [
-            self.psnr,
-            self.ssim,
-            self.l1,
-            self.mse,
-            self.motion_delta_l1,
-            self.motion_delta_error,
-            self.copy_last_psnr,
-            self.copy_last_delta_psnr,
-        ]
-    }
-
-    /// Returns `true` if every floating-point field is finite.
-    pub fn is_finite(&self) -> bool {
-        self.as_f64s().into_iter().all(f64::is_finite)
+        unpack_struct!(Self, v.map(clean_f64) => [psnr, ssim, l1, mse, motion_delta_l1, motion_delta_error, copy_last_psnr, copy_last_delta_psnr], { step })
     }
 }
 
 impl HorizonMetrics {
-    fn means(&self) -> [f64; 8] {
-        [
-            self.mean_psnr,
-            self.mean_ssim,
-            self.mean_l1,
-            self.mean_mse,
-            self.mean_motion_delta_l1,
-            self.mean_motion_delta_error,
-            self.mean_copy_last_psnr,
-            self.mean_copy_last_delta_psnr,
-        ]
-    }
-
     /// Builds [`HorizonMetrics`] from a non-empty list of per-step metrics in step order `1..=H`.
     pub(crate) fn from_steps(steps: Vec<HorizonStepMetrics>) -> Self {
         let n = steps.len().max(1) as f64;
@@ -202,154 +190,31 @@ impl HorizonMetrics {
                 *acc += v;
             }
         }
-        let [
-            mean_psnr,
-            mean_ssim,
-            mean_l1,
-            mean_mse,
-            mean_motion_delta_l1,
-            mean_motion_delta_error,
-            mean_copy_last_psnr,
-            mean_copy_last_delta_psnr,
-        ] = sums.map(|v| clean_f64(v / n));
-        Self {
-            steps,
-            anchors,
-            mean_psnr,
-            mean_ssim,
-            mean_l1,
-            mean_mse,
-            mean_motion_delta_l1,
-            mean_motion_delta_error,
-            mean_copy_last_psnr,
-            mean_copy_last_delta_psnr,
-        }
-    }
-
-    /// Returns `true` if every floating-point field is finite.
-    pub fn is_finite(&self) -> bool {
-        self.steps.iter().all(HorizonStepMetrics::is_finite)
-            && self.anchors.iter().all(HorizonStepMetrics::is_finite)
-            && self.means().into_iter().all(f64::is_finite)
-    }
-}
-
-impl CounterfactualMetrics {
-    /// Returns `true` if every floating-point field is finite.
-    pub fn is_finite(&self) -> bool {
-        self.acs_accuracy.is_none_or(f64::is_finite)
-            && all_finite(&[self.acs_divergence, self.gt_divergence, self.divergence_ratio])
-    }
-}
-
-impl EntityTrackingMetrics {
-    /// Returns `true` if every floating-point field is finite.
-    pub fn is_finite(&self) -> bool {
-        self.mean_centroid_err_px.is_none_or(f64::is_finite)
-            && all_finite(&[self.presence_precision, self.presence_recall, self.presence_accuracy])
-    }
-}
-
-impl RewardDoneMetrics {
-    fn as_opt_f64s(&self) -> [Option<f64>; 6] {
-        [
-            self.reward_mae,
-            self.reward_rmse,
-            self.nonzero_reward_sign_acc,
-            self.done_precision,
-            self.done_recall,
-            self.done_f1,
-        ]
-    }
-
-    /// Returns `true` if every present floating-point field is finite.
-    pub fn is_finite(&self) -> bool {
-        all_opt_finite(&self.as_opt_f64s())
-    }
-}
-
-impl WorldEnvReport {
-    /// Returns `true` if every floating-point field in this environment report is finite.
-    pub fn is_finite(&self) -> bool {
-        self.horizon.is_finite()
-            && self.counterfactual.is_finite()
-            && self.entity_tracking.is_finite()
-            && self.reward_done.as_ref().is_none_or(RewardDoneMetrics::is_finite)
+        unpack_struct!(Self, sums.map(|v| clean_f64(v / n)) => [mean_psnr, mean_ssim, mean_l1, mean_mse, mean_motion_delta_l1, mean_motion_delta_error, mean_copy_last_psnr, mean_copy_last_delta_psnr], { steps, anchors })
     }
 }
 
 impl WorldBenchSummary {
     /// Computes the macro-average summary from per-environment reports.
     pub(crate) fn from_envs(envs: &[WorldEnvReport]) -> Self {
-        let avg = |f: fn(&WorldEnvReport) -> f64| mean_f64(envs, f);
-        let avg_opt = |f: fn(&WorldEnvReport) -> Option<f64>| mean_opt_f64(envs, f);
-        let acs_divergence = avg(|e| e.counterfactual.acs_divergence);
-        let gt_divergence = avg(|e| e.counterfactual.gt_divergence);
-        let divergence_ratio =
-            if gt_divergence > 0.0 { clean_f64(acs_divergence / gt_divergence) } else { 0.0 };
-
-        Self {
-            mean_psnr: avg(|e| e.horizon.mean_psnr),
-            mean_ssim: avg(|e| e.horizon.mean_ssim),
-            mean_l1: avg(|e| e.horizon.mean_l1),
-            mean_mse: avg(|e| e.horizon.mean_mse),
-            mean_motion_delta_l1: avg(|e| e.horizon.mean_motion_delta_l1),
-            mean_motion_delta_error: avg(|e| e.horizon.mean_motion_delta_error),
-            mean_copy_last_psnr: avg(|e| e.horizon.mean_copy_last_psnr),
-            mean_copy_last_delta_psnr: avg(|e| e.horizon.mean_copy_last_delta_psnr),
-            acs_accuracy: avg_opt(|e| e.counterfactual.acs_accuracy),
-            acs_divergence,
-            gt_divergence,
-            divergence_ratio,
-            mean_centroid_err_px: avg_opt(|e| e.entity_tracking.mean_centroid_err_px),
-            presence_accuracy: avg(|e| e.entity_tracking.presence_accuracy),
+        let hm = std::array::from_fn(|i| mean_f64(envs, |e| e.horizon.means()[i]));
+        let rd = std::array::from_fn(|i| {
+            mean_opt_f64(envs, |e| e.reward_done.as_ref().and_then(|r| r.as_opt_f64s()[i]))
+        });
+        let (acs_divergence, gt_divergence) = (
+            mean_f64(envs, |e| e.counterfactual.acs_divergence),
+            mean_f64(envs, |e| e.counterfactual.gt_divergence),
+        );
+        let [reward_mae, reward_rmse, nonzero_reward_sign_acc, done_precision, done_recall, done_f1] = rd;
+        unpack_struct!(Self, hm => [mean_psnr, mean_ssim, mean_l1, mean_mse, mean_motion_delta_l1, mean_motion_delta_error, mean_copy_last_psnr, mean_copy_last_delta_psnr], {
+            acs_accuracy: mean_opt_f64(envs, |e| e.counterfactual.acs_accuracy),
+            acs_divergence, gt_divergence,
+            divergence_ratio: if gt_divergence > 0.0 { clean_f64(acs_divergence / gt_divergence) } else { 0.0 },
+            mean_centroid_err_px: mean_opt_f64(envs, |e| e.entity_tracking.mean_centroid_err_px),
+            presence_accuracy: mean_f64(envs, |e| e.entity_tracking.presence_accuracy),
             tracked_samples: envs.iter().map(|e| e.entity_tracking.tracked_samples).sum(),
-            reward_mae: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.reward_mae)),
-            reward_rmse: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.reward_rmse)),
-            nonzero_reward_sign_acc: avg_opt(|e| {
-                e.reward_done.as_ref().and_then(|rd| rd.nonzero_reward_sign_acc)
-            }),
-            done_precision: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.done_precision)),
-            done_recall: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.done_recall)),
-            done_f1: avg_opt(|e| e.reward_done.as_ref().and_then(|rd| rd.done_f1)),
-        }
-    }
-
-    fn horizon_means(&self) -> [f64; 8] {
-        [
-            self.mean_psnr,
-            self.mean_ssim,
-            self.mean_l1,
-            self.mean_mse,
-            self.mean_motion_delta_l1,
-            self.mean_motion_delta_error,
-            self.mean_copy_last_psnr,
-            self.mean_copy_last_delta_psnr,
-        ]
-    }
-
-    fn reward_done_opts(&self) -> [Option<f64>; 6] {
-        [
-            self.reward_mae,
-            self.reward_rmse,
-            self.nonzero_reward_sign_acc,
-            self.done_precision,
-            self.done_recall,
-            self.done_f1,
-        ]
-    }
-
-    /// Returns `true` if every floating-point field is finite.
-    pub fn is_finite(&self) -> bool {
-        all_finite(&self.horizon_means())
-            && all_finite(&[
-                self.acs_divergence,
-                self.gt_divergence,
-                self.divergence_ratio,
-                self.presence_accuracy,
-            ])
-            && all_opt_finite(&[self.acs_accuracy, self.mean_centroid_err_px])
-            && all_opt_finite(&self.reward_done_opts())
+            reward_mae, reward_rmse, nonzero_reward_sign_acc, done_precision, done_recall, done_f1,
+        })
     }
 }
 
@@ -375,11 +240,12 @@ impl WorldBenchReport {
 
     /// Returns an error if any floating-point field in the report is `NaN` or infinite.
     pub fn check_finite(&self) -> Result<()> {
-        if !self.is_finite() {
-            return Err(WorldBenchError::Entry(
-                "world benchmark report contains a non-finite floating-point value".into(),
-            ));
-        }
+        crate::ensure!(
+            self.is_finite(),
+            WorldBenchError::Entry(
+                "world benchmark report contains a non-finite floating-point value".into()
+            ),
+        );
         Ok(())
     }
 
@@ -389,8 +255,7 @@ impl WorldBenchReport {
     /// `config_fingerprint()`.
     pub fn config_fingerprint(&self) -> String {
         let mut h = Digest128::new(0x574F_524C_4443_4647);
-        h.write_u32(self.engine_version);
-        hash_config(&mut h, &self.config);
+        digest_write!(h; u32: self.engine_version, call: hash_config(&self.config));
         h.finish_hex()
     }
 
@@ -400,14 +265,10 @@ impl WorldBenchReport {
     /// Bit-identical across Linux/Windows, debug/release builds, and rayon thread counts.
     pub fn fingerprint(&self) -> String {
         let mut h = Digest128::new(0x574F_524C_4452_5054);
-        h.write_u32(self.engine_version);
-        h.write_str(&self.entry_name);
-        hash_config(&mut h, &self.config);
-        h.write_u64(self.envs.len() as u64);
-        for env in &self.envs {
-            hash_env_report(&mut h, env);
-        }
-        hash_summary(&mut h, &self.summary);
+        digest_write!(h;
+            u32: self.engine_version, str: &self.entry_name, call: hash_config(&self.config),
+            list: &self.envs => hash_env_report, call: hash_summary(&self.summary)
+        );
         h.finish_hex()
     }
 }
@@ -432,13 +293,10 @@ impl Digest128 {
         }
     }
 
-    fn write_opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
-        match v {
-            Some(x) => {
-                self.write_u8(1);
-                f(self, x);
-            }
-            None => self.write_u8(0),
+    pub(crate) fn write_opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
+        self.write_u8(u8::from(v.is_some()));
+        if let Some(x) = v {
+            f(self, x);
         }
     }
 
@@ -451,81 +309,46 @@ impl Digest128 {
     pub(crate) fn write_u32(&mut self, v: u32) {
         self.write_bytes(&v.to_le_bytes());
     }
-    pub(crate) fn write_u32s(&mut self, vs: &[u32]) {
-        vs.iter().for_each(|&v| self.write_u32(v));
-    }
     pub(crate) fn write_u64(&mut self, v: u64) {
         self.write_bytes(&v.to_le_bytes());
     }
-    pub(crate) fn write_u64s(&mut self, vs: &[u64]) {
-        vs.iter().for_each(|&v| self.write_u64(v));
-    }
     pub(crate) fn write_f32(&mut self, v: f32) {
-        let canonical = if v == 0.0 { 0.0f32 } else { v };
-        self.write_bytes(&canonical.to_bits().to_le_bytes());
-    }
-    pub(crate) fn write_f32s(&mut self, vs: &[f32]) {
-        vs.iter().for_each(|&v| self.write_f32(v));
-    }
-    pub(crate) fn write_opt_f32(&mut self, v: Option<f32>) {
-        self.write_opt(v, Self::write_f32);
+        self.write_bytes(&(if v == 0.0 { 0.0f32 } else { v }).to_bits().to_le_bytes());
     }
     pub(crate) fn write_f64(&mut self, v: f64) {
         self.write_bytes(&clean_f64(v).to_bits().to_le_bytes());
-    }
-    pub(crate) fn write_f64s(&mut self, vs: &[f64]) {
-        vs.iter().for_each(|&v| self.write_f64(v));
-    }
-    pub(crate) fn write_opt_f64(&mut self, v: Option<f64>) {
-        self.write_opt(v, Self::write_f64);
-    }
-    pub(crate) fn write_opt_f64_u32tag(&mut self, v: Option<f64>) {
-        match v {
-            Some(x) => {
-                self.write_u32(1);
-                self.write_f64(x);
-            }
-            None => self.write_u32(0),
-        }
-    }
-    pub(crate) fn write_opt_f64s(&mut self, vs: &[Option<f64>]) {
-        vs.iter().for_each(|&v| self.write_opt_f64(v));
     }
     pub(crate) fn write_str(&mut self, s: &str) {
         self.write_u64(s.len() as u64);
         self.write_bytes(s.as_bytes());
     }
-    pub(crate) fn write_opt_str(&mut self, s: Option<&str>) {
-        self.write_opt(s, Self::write_str);
+    pub(crate) fn write_opt_f64_u32tag(&mut self, v: Option<f64>) {
+        self.write_u32(u32::from(v.is_some()));
+        if let Some(x) = v {
+            self.write_f64(x);
+        }
+    }
+    pub(crate) fn write_list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        self.write_u64(items.len() as u64);
+        items.iter().for_each(|i| f(self, i));
     }
     pub(crate) fn write_strs<S: AsRef<str>>(&mut self, ss: &[S]) {
         self.write_list(ss, |h, s| h.write_str(s.as_ref()));
     }
-
-    pub(crate) fn write_list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
-        self.write_u64(items.len() as u64);
-        for item in items {
-            f(self, item);
-        }
-    }
-
     pub(crate) fn write_policy(&mut self, policy: &PolicyKind) {
-        match policy {
+        match *policy {
             PolicyKind::Random { sticky_prob } => {
                 self.write_u8(0);
-                self.write_f32(*sticky_prob);
+                self.write_f32(sticky_prob);
             }
             PolicyKind::Expert => self.write_u8(1),
             PolicyKind::Paired => self.write_u8(3),
             PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
                 self.write_u8(2);
-                self.write_f32(*expert_prob);
-                self.write_f32(*sticky_prob);
-                self.write_f32(*edge_probe_prob);
+                self.write_f32s(&[expert_prob, sticky_prob, edge_probe_prob]);
             }
         }
     }
-
     pub(crate) fn finish_hex(self) -> String {
         let hi = crate::pixels::fmix(self.hi ^ self.lo.rotate_left(17));
         let lo = crate::pixels::fmix(self.lo ^ hi.rotate_left(31));
@@ -533,61 +356,77 @@ impl Digest128 {
     }
 }
 
-fn hash_config(h: &mut Digest128, cfg: &WorldBenchConfig) {
-    h.write_strs(&cfg.envs);
-    h.write_u32s(&[
-        cfg.resolution[0],
-        cfg.resolution[1],
-        cfg.context_len,
-        cfg.horizon,
-        cfg.episodes_per_env,
-        cfg.counterfactual_pairs,
-        cfg.counterfactual_horizon,
-    ]);
-    h.write_u64(cfg.seed);
-    h.write_policy(&cfg.policy);
-    h.write_u8(cfg.entity_color_tol);
-    h.write_u8(match cfg.continuous {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    });
+macro_rules! digest_fwd {
+    (slice: $($fn:ident($ty:ty) => $one:ident),* ; opt: $($ofn:ident($oty:ty) => $oone:ident),*) => {
+        impl Digest128 {
+            $(pub(crate) fn $fn(&mut self, vs: &[$ty]) { vs.iter().for_each(|&v| self.$one(v)); })*
+            $(pub(crate) fn $ofn(&mut self, v: Option<$oty>) { self.write_opt(v, Self::$oone); })*
+        }
+    };
+}
+digest_fwd!(
+    slice: write_u32s(u32) => write_u32, write_u64s(u64) => write_u64,
+           write_f32s(f32) => write_f32, write_f64s(f64) => write_f64,
+           write_opt_f64s(Option<f64>) => write_opt_f64;
+    opt: write_opt_f32(f32) => write_f32, write_opt_f64(f64) => write_f64,
+         write_opt_str(&str) => write_str
+);
+
+macro_rules! digest_write {
+    ($h:expr;) => {};
+    ($h:expr; u8: $e:expr $(, $($r:tt)*)?) => { $h.write_u8($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; u8s: $e:expr $(, $($r:tt)*)?) => { $h.write_u8s($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; u32: $e:expr $(, $($r:tt)*)?) => { $h.write_u32($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; u32s: $e:expr $(, $($r:tt)*)?) => { $h.write_u32s($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; u64: $e:expr $(, $($r:tt)*)?) => { $h.write_u64($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; u64s: $e:expr $(, $($r:tt)*)?) => { $h.write_u64s($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; f32: $e:expr $(, $($r:tt)*)?) => { $h.write_f32($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; f32s: $e:expr $(, $($r:tt)*)?) => { $h.write_f32s($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; f64: $e:expr $(, $($r:tt)*)?) => { $h.write_f64($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; f64s: $e:expr $(, $($r:tt)*)?) => { $h.write_f64s($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; opt_f32: $e:expr $(, $($r:tt)*)?) => { $h.write_opt_f32($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; opt_f64: $e:expr $(, $($r:tt)*)?) => { $h.write_opt_f64($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; opt_f64s: $e:expr $(, $($r:tt)*)?) => { $h.write_opt_f64s($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; opt_f64_u32: $e:expr $(, $($r:tt)*)?) => { $h.write_opt_f64_u32tag($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; opt_str: $e:expr $(, $($r:tt)*)?) => { $h.write_opt_str($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; str: $e:expr $(, $($r:tt)*)?) => { $h.write_str($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; strs: $e:expr $(, $($r:tt)*)?) => { $h.write_strs($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; policy: $e:expr $(, $($r:tt)*)?) => { $h.write_policy($e); digest_write!($h; $($($r)*)?); };
+    ($h:expr; list: $e:expr => $f:expr $(, $($r:tt)*)?) => { $h.write_list($e, $f); digest_write!($h; $($($r)*)?); };
+    ($h:expr; opt: $e:expr => $f:expr $(, $($r:tt)*)?) => { $h.write_opt($e, $f); digest_write!($h; $($($r)*)?); };
+    ($h:expr; call: $f:ident($($a:expr),*) $(, $($r:tt)*)?) => { $f(&mut $h, $($a),*); digest_write!($h; $($($r)*)?); };
+}
+pub(crate) use digest_write;
+
+fn hash_config(h: &mut Digest128, c: &WorldBenchConfig) {
+    digest_write!(*h;
+        strs: &c.envs,
+        u32s: &[c.resolution[0], c.resolution[1], c.context_len, c.horizon, c.episodes_per_env, c.counterfactual_pairs, c.counterfactual_horizon],
+        u64: c.seed, policy: &c.policy, u8: c.entity_color_tol,
+        u8: match c.continuous { None => 0, Some(false) => 1, Some(true) => 2 }
+    );
 }
 
-fn hash_env_report(h: &mut Digest128, env: &WorldEnvReport) {
-    h.write_str(&env.env);
-    h.write_str(&env.entry_name);
-    h.write_u32s(&[env.resolution[0], env.resolution[1], env.episodes]);
-    for list in [&env.horizon.steps, &env.horizon.anchors] {
-        h.write_list(list, |h, s| {
-            h.write_u32(s.step);
-            h.write_f64s(&s.as_f64s());
-        });
-    }
-    h.write_f64s(&env.horizon.means());
-
-    let cf = &env.counterfactual;
-    h.write_u32s(&[cf.pairs, cf.eligible_pairs, cf.horizon]);
-    h.write_opt_f64(cf.acs_accuracy);
-    h.write_f64s(&[cf.acs_divergence, cf.gt_divergence, cf.divergence_ratio]);
-
-    let et = &env.entity_tracking;
-    h.write_opt_f64(et.mean_centroid_err_px);
-    h.write_f64s(&[et.presence_precision, et.presence_recall, et.presence_accuracy]);
-    h.write_u64s(&[et.tracked_samples, et.matched_samples]);
-
-    h.write_opt(env.reward_done.as_ref(), |h, rd| {
-        h.write_u64s(&[rd.reward_samples, rd.nonzero_reward_samples, rd.done_samples]);
-        h.write_opt_f64s(&rd.as_opt_f64s());
-    });
+fn hash_env_report(h: &mut Digest128, e: &WorldEnvReport) {
+    let (cf, et) = (&e.counterfactual, &e.entity_tracking);
+    digest_write!(*h;
+        str: &e.env, str: &e.entry_name, u32s: &[e.resolution[0], e.resolution[1], e.episodes],
+        list: &e.horizon.steps => |h, s| { h.write_u32(s.step); h.write_f64s(&s.as_f64s()); },
+        list: &e.horizon.anchors => |h, s| { h.write_u32(s.step); h.write_f64s(&s.as_f64s()); },
+        f64s: &e.horizon.means(),
+        u32s: &[cf.pairs, cf.eligible_pairs, cf.horizon], opt_f64: cf.acs_accuracy,
+        f64s: &[cf.acs_divergence, cf.gt_divergence, cf.divergence_ratio],
+        opt_f64: et.mean_centroid_err_px, f64s: &[et.presence_precision, et.presence_recall, et.presence_accuracy],
+        u64s: &[et.tracked_samples, et.matched_samples],
+        opt: e.reward_done.as_ref() => |h, rd| { h.write_u64s(&[rd.reward_samples, rd.nonzero_reward_samples, rd.done_samples]); h.write_opt_f64s(&rd.as_opt_f64s()); }
+    );
 }
 
 fn hash_summary(h: &mut Digest128, s: &WorldBenchSummary) {
-    h.write_f64s(&s.horizon_means());
-    h.write_opt_f64(s.acs_accuracy);
-    h.write_f64s(&[s.acs_divergence, s.gt_divergence, s.divergence_ratio]);
-    h.write_opt_f64(s.mean_centroid_err_px);
-    h.write_f64(s.presence_accuracy);
-    h.write_u64(s.tracked_samples);
-    h.write_opt_f64s(&s.reward_done_opts());
+    digest_write!(*h;
+        f64s: &s.horizon_means(), opt_f64: s.acs_accuracy,
+        f64s: &[s.acs_divergence, s.gt_divergence, s.divergence_ratio],
+        opt_f64: s.mean_centroid_err_px, f64: s.presence_accuracy,
+        u64: s.tracked_samples, opt_f64s: &s.reward_done_opts()
+    );
 }

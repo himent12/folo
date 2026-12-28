@@ -17,21 +17,14 @@ use crate::omni::{OmniBenchError, Result};
 use crate::pixels::{bilinear_taps, resample_u8_to_u8, srgb};
 use crate::world::config::{check_frame_buf, validate_resolution};
 
-/// Deterministic, zero-`libm` photometric exposure gain and colour-temperature shift.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LightingShift {
-    /// Linear-light exposure multiplier in `(0.0, 8.0]` (`1.0` = unchanged).
-    pub exposure_gain: f32,
-    /// Colour temperature shift in `[-1.0, 1.0]` (`< 0.0` cool blue, `0.0` neutral, `> 0.0` warm amber).
-    pub color_temp: f32,
-}
-
-impl Default for LightingShift {
-    fn default() -> Self {
-        Self::identity()
+crate::bench_structs! {
+    /// Deterministic, zero-`libm` photometric exposure gain and colour-temperature shift.
+    #[serde(default)]
+    [Copy] LightingShift {
+        pub exposure_gain: f32 => "Linear-light exposure multiplier in `(0.0, 8.0]` (`1.0` = unchanged).", pub color_temp: f32 => "Colour temperature shift in `[-1.0, 1.0]` (`< 0.0` cool blue, `0.0` neutral, `> 0.0` warm amber).",
     }
 }
+crate::impl_default!(LightingShift { exposure_gain: 1.0, color_temp: 0.0 });
 
 impl LightingShift {
     /// Identity photometric transform (exact bit-for-bit passthrough).
@@ -51,18 +44,10 @@ impl LightingShift {
 
     /// Validates parameter ranges.
     pub fn validate(self) -> Result<()> {
-        if !self.exposure_gain.is_finite() || self.exposure_gain <= 0.0 || self.exposure_gain > 8.0 {
-            return Err(OmniBenchError::Config(format!(
-                "LightingShift::exposure_gain must be finite in (0.0, 8.0], got {}",
-                self.exposure_gain
-            )));
-        }
-        if !self.color_temp.is_finite() || !(-1.0..=1.0).contains(&self.color_temp) {
-            return Err(OmniBenchError::Config(format!(
-                "LightingShift::color_temp must be finite in [-1.0, 1.0], got {}",
-                self.color_temp
-            )));
-        }
+        crate::check_all!(OmniBenchError::Config;
+            self.exposure_gain.is_finite() && self.exposure_gain > 0.0 && self.exposure_gain <= 8.0 => format!("LightingShift::exposure_gain must be finite in (0.0, 8.0], got {}", self.exposure_gain);
+            self.color_temp.is_finite() && (-1.0..=1.0).contains(&self.color_temp) => format!("LightingShift::color_temp must be finite in [-1.0, 1.0], got {}", self.color_temp);
+        );
         Ok(())
     }
 }
@@ -160,9 +145,7 @@ pub fn apply_camera_shift(
         let row_start = (y * w + x0) * 3;
         cropped.extend_from_slice(&frame.data[row_start..row_start + cw * 3]);
     }
-    let xt = bilinear_taps(cw, w);
-    let yt = bilinear_taps(ch, h);
-    let data = resample_u8_to_u8(&cropped, cw, ch, w, h, &xt, &yt);
+    let data = resample_u8_to_u8(&cropped, (cw, ch), (w, h), &bilinear_taps(cw, w), &bilinear_taps(ch, h));
 
     let (fx0, fy0) = (x0 as f64 / w as f64, y0 as f64 / h as f64);
     let (fw, fh) = (cw as f64 / w as f64, ch as f64 / h as f64);
@@ -201,19 +184,14 @@ pub(super) fn transform_venue_observation(
 crate::bench_structs! {
     /// Complete specification of one procedural venue (in-domain room or strictly unseen test room).
     OmniVenueSpec {
-        pub venue_name: String => "Human-readable venue identifier (unique within an [`OmniGeneralizationConfig`]).",
-        pub env_spec: ProceduralEnvSpec => "Underlying deterministic procedural room specification.",
-        @def pub lighting: LightingShift => "Photometric exposure & colour-temperature shift applied to rendered frames.",
-        @def pub camera: CameraShift => "Camera framing / aspect shift applied consistently to frames and ground-truth boxes.",
+        pub venue_name: String => "Human-readable venue identifier (unique within an [`OmniGeneralizationConfig`]).", pub env_spec: ProceduralEnvSpec => "Underlying deterministic procedural room specification.",
+        @def pub lighting: LightingShift => "Photometric exposure & colour-temperature shift applied to rendered frames.", @def pub camera: CameraShift => "Camera framing / aspect shift applied consistently to frames and ground-truth boxes.",
     }
     /// Configuration for [`super::evaluate_omni_generalization`].
     OmniGeneralizationConfig {
-        pub in_domain: OmniVenueSpec => "Base in-domain training room used as the reference anchor for generalization gaps.",
-        pub unseen_venues: Vec<OmniVenueSpec> => "One or more strictly unseen zero-shot test rooms (novel backdrop, walls, palette, lighting/camera).",
-        pub episodes_per_venue: usize => "Number of ground-truth episodes evaluated per venue (`>= 1`; default `2`).",
-        pub context_len: usize => "Number of clean warm-up context frames before rollout begins (`>= 1`; default `4`).",
-        pub horizon: usize => "Autoregressive rollout horizon in steps (`>= 1`; default `4`).",
-        pub seed: u64 => "Master deterministic RNG seed (default `0`).",
+        pub in_domain: OmniVenueSpec => "Base in-domain training room used as the reference anchor for generalization gaps.", pub unseen_venues: Vec<OmniVenueSpec> => "One or more strictly unseen zero-shot test rooms (novel backdrop, walls, palette, lighting/camera).",
+        pub episodes_per_venue: usize => "Number of ground-truth episodes evaluated per venue (`>= 1`; default `2`).", pub context_len: usize => "Number of clean warm-up context frames before rollout begins (`>= 1`; default `4`).",
+        pub horizon: usize => "Autoregressive rollout horizon in steps (`>= 1`; default `4`).", pub seed: u64 => "Master deterministic RNG seed (default `0`).",
     }
 }
 
@@ -237,56 +215,16 @@ impl Default for OmniGeneralizationConfig {
     }
 }
 
-fn base_room_action_space() -> ActionSpace {
-    ActionSpace::Discrete {
-        names: vec!["stay".into(), "up".into(), "down".into(), "left".into(), "right".into()],
-    }
-}
-
-fn base_room_rules() -> ProceduralRules {
-    ProceduralRules {
-        step_reward: 0.0,
-        approach_class: Some("target".into()),
-        approach_weight: 0.5,
-        avoid_class: Some("hazard".into()),
-        avoid_min_dist: 0.18,
-        avoid_penalty: 0.25,
-        align_class: None,
-        align_axis: None,
-        align_weight: 0.0,
-        contacts: vec![
-            ProceduralContactRule {
-                with_class: "target".into(),
-                reward: 1.0,
-                effect: ProceduralContactEffect::CollectRespawn,
-            },
-            ProceduralContactRule {
-                with_class: "hazard".into(),
-                reward: -1.0,
-                effect: ProceduralContactEffect::Damage,
-            },
-        ],
-        goal_score: None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn make_room_spec(
     name: &str,
     description: &str,
-    theme: ProceduralTheme,
-    walls: Vec<ProceduralWall>,
-    player_color: [u8; 3],
-    target_color: [u8; 3],
-    hazard_color: [u8; 3],
+    style: ProceduralBackdrop,
+    [background, accent, wall_color]: [[u8; 3]; 3],
+    walls: &[[f32; 4]],
+    [player_color, target_color, hazard_color]: [[u8; 3]; 3],
     spawn_region: ProceduralSpawnRegion,
 ) -> ProceduralEnvSpec {
-    let entity = |class_name: &str,
-                  role: ProceduralRole,
-                  shape: ProceduralShape,
-                  color: [u8; 3],
-                  motion: ProceduralMotion,
-                  speed: f32| ProceduralEntitySpec {
+    let entity = |class_name: &str, role, shape, color, motion, speed| ProceduralEntitySpec {
         class_name: class_name.into(),
         role,
         shape,
@@ -298,16 +236,23 @@ fn make_room_spec(
         speed,
         spawn_region,
     };
+    let contact = |with_class: &str, reward, effect| ProceduralContactRule {
+        with_class: with_class.into(),
+        reward,
+        effect,
+    };
     ProceduralEnvSpec {
         name: name.into(),
         description: description.into(),
         resolution: [64, 64],
         fps: 15.0,
         max_steps: 128,
-        action_space: base_room_action_space(),
+        action_space: ActionSpace::Discrete {
+            names: ["stay", "up", "down", "left", "right"].map(String::from).into(),
+        },
         action_bindings: Vec::new(),
         continuous_mode: ContinuousControlMode::VelocityXy,
-        theme,
+        theme: ProceduralTheme { background, accent, wall_color, style },
         domain_rand: None,
         player: ProceduralPlayerSpec {
             class_name: "player".into(),
@@ -318,7 +263,10 @@ fn make_room_spec(
             start_pos: [0.5, 0.5],
             hp: 5,
         },
-        walls,
+        walls: walls
+            .iter()
+            .map(|&[x, y, w, h]| ProceduralWall { x, y, w, h, solid: true, deadly: false })
+            .collect(),
         entities: vec![
             entity(
                 "target",
@@ -337,12 +285,23 @@ fn make_room_spec(
                 0.028,
             ),
         ],
-        rules: base_room_rules(),
+        rules: ProceduralRules {
+            step_reward: 0.0,
+            approach_class: Some("target".into()),
+            approach_weight: 0.5,
+            avoid_class: Some("hazard".into()),
+            avoid_min_dist: 0.18,
+            avoid_penalty: 0.25,
+            align_class: None,
+            align_axis: None,
+            align_weight: 0.0,
+            goal_score: None,
+            contacts: vec![
+                contact("target", 1.0, ProceduralContactEffect::CollectRespawn),
+                contact("hazard", -1.0, ProceduralContactEffect::Damage),
+            ],
+        },
     }
-}
-
-fn solid_wall(x: f32, y: f32, w: f32, h: f32) -> ProceduralWall {
-    ProceduralWall { x, y, w, h, solid: true, deadly: false }
 }
 
 impl OmniGeneralizationConfig {
@@ -353,10 +312,18 @@ impl OmniGeneralizationConfig {
     ///   and camera framing (`unseen_warm_corridor`, `unseen_cool_arena_zoom`, `unseen_space_lab_16x9`).
     pub fn default_rooms() -> Self {
         macro_rules! room {
-            ($name:literal, $desc:literal, $style:ident, [$bg:expr, $ac:expr, $wc:expr], [$(($wx:expr,$wy:expr,$ww:expr,$wh:expr)),*], $colors:expr, $spawn:ident, $light:expr, $cam:expr) => {
+            ($name:literal, $desc:literal, $style:ident, $pal:expr, $walls:expr, $cols:expr, $spawn:ident, $light:expr, $cam:expr) => {
                 OmniVenueSpec {
                     venue_name: $name.into(),
-                    env_spec: make_room_spec($name, $desc, ProceduralTheme { background: $bg, accent: $ac, wall_color: $wc, style: ProceduralBackdrop::$style }, vec![$(solid_wall($wx, $wy, $ww, $wh)),*], $colors[0], $colors[1], $colors[2], ProceduralSpawnRegion::$spawn),
+                    env_spec: make_room_spec(
+                        $name,
+                        $desc,
+                        ProceduralBackdrop::$style,
+                        $pal,
+                        $walls,
+                        $cols,
+                        ProceduralSpawnRegion::$spawn,
+                    ),
                     lighting: $light,
                     camera: $cam,
                 }
@@ -368,7 +335,7 @@ impl OmniGeneralizationConfig {
                 "Base training room with Cartesian grid and two horizontal dividers",
                 Grid,
                 [[20, 24, 34], [54, 72, 102], [90, 104, 126]],
-                [(0.14, 0.24, 0.28, 0.06), (0.58, 0.70, 0.28, 0.06)],
+                &[[0.14, 0.24, 0.28, 0.06], [0.58, 0.70, 0.28, 0.06]],
                 [[35, 220, 245], [250, 210, 40], [235, 65, 85]],
                 Anywhere,
                 LightingShift::identity(),
@@ -380,7 +347,7 @@ impl OmniGeneralizationConfig {
                     "Unseen warm sandstone corridor with vertical baffle walls",
                     Corridor,
                     [[56, 36, 26], [124, 84, 58], [158, 114, 82]],
-                    [(0.28, 0.12, 0.06, 0.34), (0.66, 0.54, 0.06, 0.34)],
+                    &[[0.28, 0.12, 0.06, 0.34], [0.66, 0.54, 0.06, 0.34]],
                     [[65, 235, 195], [255, 185, 55], [225, 85, 55]],
                     Anywhere,
                     LightingShift::new(1.22, 0.55),
@@ -391,11 +358,11 @@ impl OmniGeneralizationConfig {
                     "Unseen nocturnal teal arena with four corner pillars and zoomed camera",
                     Arena,
                     [[12, 34, 42], [34, 96, 110], [68, 126, 138]],
-                    [
-                        (0.14, 0.14, 0.10, 0.10),
-                        (0.76, 0.14, 0.10, 0.10),
-                        (0.14, 0.76, 0.10, 0.10),
-                        (0.76, 0.76, 0.10, 0.10)
+                    &[
+                        [0.14, 0.14, 0.10, 0.10],
+                        [0.76, 0.14, 0.10, 0.10],
+                        [0.14, 0.76, 0.10, 0.10],
+                        [0.76, 0.76, 0.10, 0.10]
                     ],
                     [[90, 215, 255], [215, 240, 85], [245, 75, 145]],
                     Center,
@@ -407,7 +374,7 @@ impl OmniGeneralizationConfig {
                     "Unseen violet space lab with offset alcoves and 16:9 camera framing",
                     Space,
                     [[26, 18, 44], [88, 66, 138], [118, 96, 162]],
-                    [(0.20, 0.34, 0.08, 0.32), (0.72, 0.34, 0.08, 0.32)],
+                    &[[0.20, 0.34, 0.08, 0.32], [0.72, 0.34, 0.08, 0.32]],
                     [[75, 245, 220], [255, 225, 90], [245, 90, 110]],
                     Center,
                     LightingShift::new(0.86, 0.35),
@@ -424,51 +391,27 @@ impl OmniGeneralizationConfig {
     /// Validates all venues, shared semantic class/action compatibility, and episode budgets.
     pub fn validate(&self) -> Result<()> {
         self.in_domain.validate()?;
-        if self.unseen_venues.is_empty() {
-            return Err(OmniBenchError::Config(
-                "OmniGeneralizationConfig requires at least one unseen venue".into(),
-            ));
-        }
-        if self.episodes_per_venue == 0 || self.context_len == 0 || self.horizon == 0 {
-            return Err(OmniBenchError::Config(
-                "episodes_per_venue, context_len, and horizon must each be at least 1".into(),
-            ));
-        }
         let needed_steps = self
             .context_len
             .saturating_sub(1)
             .checked_add(self.horizon)
             .and_then(|s| u32::try_from(s).ok())
             .ok_or_else(|| OmniBenchError::Config("context_len + horizon overflows u32".into()))?;
-        if needed_steps > MAX_PROCEDURAL_STEPS {
-            return Err(OmniBenchError::Config(format!(
-                "context_len - 1 + horizon ({needed_steps}) exceeds MAX_PROCEDURAL_STEPS ({MAX_PROCEDURAL_STEPS})"
-            )));
-        }
+        crate::check_all!(OmniBenchError::Config;
+            !self.unseen_venues.is_empty() => "OmniGeneralizationConfig requires at least one unseen venue";
+            self.episodes_per_venue > 0 && self.context_len > 0 && self.horizon > 0 => "episodes_per_venue, context_len, and horizon must each be at least 1";
+            needed_steps <= MAX_PROCEDURAL_STEPS => format!("context_len - 1 + horizon ({needed_steps}) exceeds MAX_PROCEDURAL_STEPS ({MAX_PROCEDURAL_STEPS})");
+        );
         let base_classes = self.in_domain.env_spec.class_names();
         let mut names = HashSet::with_capacity(1 + self.unseen_venues.len());
         names.insert(self.in_domain.venue_name.clone());
-        for venue in &self.unseen_venues {
-            venue.validate()?;
-            if !names.insert(venue.venue_name.clone()) {
-                return Err(OmniBenchError::Config(format!(
-                    "duplicate venue_name {:?} in OmniGeneralizationConfig",
-                    venue.venue_name
-                )));
-            }
-            if venue.env_spec.class_names() != base_classes {
-                return Err(OmniBenchError::Config(format!(
-                    "unseen venue {:?} classes {:?} do not match in_domain classes {base_classes:?}",
-                    venue.venue_name,
-                    venue.env_spec.class_names()
-                )));
-            }
-            if venue.env_spec.action_space != self.in_domain.env_spec.action_space {
-                return Err(OmniBenchError::Config(format!(
-                    "unseen venue {:?} action_space does not match in_domain action_space",
-                    venue.venue_name
-                )));
-            }
+        for v in &self.unseen_venues {
+            v.validate()?;
+            crate::check_all!(OmniBenchError::Config;
+                names.insert(v.venue_name.clone()) => format!("duplicate venue_name {:?} in OmniGeneralizationConfig", v.venue_name);
+                v.env_spec.class_names() == base_classes => format!("unseen venue {:?} classes {:?} do not match in_domain classes {base_classes:?}", v.venue_name, v.env_spec.class_names());
+                v.env_spec.action_space == self.in_domain.env_spec.action_space => format!("unseen venue {:?} action_space does not match in_domain action_space", v.venue_name);
+            );
         }
         Ok(())
     }

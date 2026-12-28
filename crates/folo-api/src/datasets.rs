@@ -100,19 +100,12 @@ api_structs! {
         pub class: u32 => "Class index.", pub name: String => "Class name.", pub score: f32 => "Confidence in `0..=1`.",
         pub x1: f32 => "Left.", pub y1: f32 => "Top.", pub x2: f32 => "Right.", pub y2: f32 => "Bottom.",
     }
-}
-
-/// `GET /api/datasets/{id}/issues`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct IssuePage {
-    /// Issues matching the filter (before `offset` / `limit`).
-    pub total: u64,
-    /// This page.
-    pub issues: Vec<DatasetIssue>,
-    /// Every issue of the dataset counted by severity and by kind, whatever the filter (servers before these
-    /// counts existed omit them; they then read as zero).
-    #[serde(default)]
-    pub counts: IssueCounts,
+    /// `GET /api/datasets/{id}/issues`.
+    IssuePage {
+        pub total: u64 => "Issues matching the filter (before `offset` / `limit`).",
+        pub issues: Vec<DatasetIssue> => "This page.",
+        @def pub counts: IssueCounts => "Every issue of the dataset counted by severity and by kind, whatever the filter (servers before these counts existed omit them; they then read as zero).",
+    }
 }
 
 impl IssueCounts {

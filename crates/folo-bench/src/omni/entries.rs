@@ -25,7 +25,6 @@ impl OmniStepOut {
             step_ms,
         }
     }
-
     pub(super) fn oracle(frame: Image, detections: Vec<Detection>, reward: f32, done: DoneFlag) -> Self {
         Self {
             frame: Some(frame),
@@ -37,7 +36,6 @@ impl OmniStepOut {
             step_ms: 0.25,
         }
     }
-
     pub(super) fn copy_last(frame: &Option<Image>, op: &str) -> Result<Self> {
         let frame =
             frame.clone().ok_or_else(|| OmniBenchError::Entry(format!("{op} called before reset")))?;
@@ -190,18 +188,34 @@ impl OracleVisionCore {
         Ok(())
     }
 
+    fn cache_obs(
+        &mut self,
+        obs: &Image,
+        clean: &Image,
+        boxes: &[FrameBox],
+        res: [u32; 2],
+        rec: bool,
+    ) -> (Vec<Detection>, Vec<Detection>) {
+        let dets = frame_boxes_to_detections(boxes, res);
+        self.clean_cache.insert(frame_digest_128(clean), dets.clone());
+        let visible = visible_under_occlusion(obs, clean, &dets);
+        if rec {
+            self.last_observed = Some((frame_digest_128(obs), visible.clone()));
+        }
+        (dets, visible)
+    }
+
     pub(super) fn observe(
         &mut self,
-        observed_frame: &Image,
+        obs: &Image,
         prev_action: Option<&Action>,
         stateless: bool,
         label: &str,
     ) -> Result<Vec<Detection>> {
         if prev_action.is_none() {
-            let obs_digest = frame_digest_128(observed_frame);
-            if let Some(dets) = self.clean_cache.get(&obs_digest) {
-                let dets = dets.clone();
-                self.last_observed = Some((obs_digest, dets.clone()));
+            let digest = frame_digest_128(obs);
+            if let Some(dets) = self.clean_cache.get(&digest).cloned() {
+                self.last_observed = Some((digest, dets.clone()));
                 return Ok(dets);
             }
         }
@@ -209,62 +223,55 @@ impl OracleVisionCore {
             .env
             .as_mut()
             .ok_or_else(|| OmniBenchError::Entry(format!("{label}::step_observe called before reset")))?;
-        let clean_frame = if let Some(action) = prev_action {
-            env.step(action).frame
-        } else {
-            let neutral = env.action_space().default_action();
-            env.step(&neutral).frame
+        let clean = match prev_action {
+            Some(a) => env.step(a).frame,
+            None => {
+                let n = env.action_space().default_action();
+                env.step(&n).frame
+            }
         };
-        let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
-        self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
-        let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);
-        if prev_action.is_some() {
-            self.last_observed = Some((frame_digest_128(observed_frame), visible.clone()));
-        }
+        let (boxes, res) = (env.render_boxes(), env.resolution());
+        let (dets, visible) = self.cache_obs(obs, &clean, &boxes, res, prev_action.is_some());
         Ok(if stateless { visible } else { dets })
     }
 
     pub(super) fn observe_tracked(
         &mut self,
-        observed_frame: &Image,
+        obs: &Image,
         prev_action: Option<&Action>,
         label: &str,
     ) -> Result<Vec<TrackedDetection>> {
         let env = self.env.as_mut().ok_or_else(|| {
             OmniBenchError::Entry(format!("{label}::step_observe_tracked called before reset"))
         })?;
-        let (clean_frame, info) = if let Some(action) = prev_action {
-            let out = env.step(action);
-            (out.frame, out.info)
-        } else {
-            (env.render(), env.state_info())
+        let (clean, info) = match prev_action {
+            Some(a) => {
+                let out = env.step(a);
+                (out.frame, out.info)
+            }
+            None => (env.render(), env.state_info()),
         };
-        let boxes = env.render_boxes();
-        let res = env.resolution();
-        let dets = frame_boxes_to_detections(&boxes, res);
-        self.clean_cache.insert(frame_digest_128(&clean_frame), dets.clone());
-        let visible = visible_under_occlusion(observed_frame, &clean_frame, &dets);
-        self.last_observed = Some((frame_digest_128(observed_frame), visible));
+        let (boxes, res) = (env.render_boxes(), env.resolution());
+        let _ = self.cache_obs(obs, &clean, &boxes, res, true);
         let classes = env_entity_classes(&self.env_name).unwrap_or(&[]);
-        let gt_tracked = super::tracker_entry::assign_gt_ids(
+        Ok(super::tracker_entry::assign_gt_ids(
             &boxes,
             &info.entities,
             classes,
             res,
             &mut self.prev_unmatched_gt,
             &mut self.next_synth_gt_id,
-        );
-        Ok(gt_tracked
-            .into_iter()
-            .map(|(track_id, class_id, bbox)| TrackedDetection {
-                track_id,
-                age: 1,
-                hits: 1,
-                class_id,
-                score: 1.0,
-                bbox,
-            })
-            .collect())
+        )
+        .into_iter()
+        .map(|(track_id, class_id, bbox)| TrackedDetection {
+            track_id,
+            age: 1,
+            hits: 1,
+            class_id,
+            score: 1.0,
+            bbox,
+        })
+        .collect())
     }
 
     pub(super) fn step_sim(
@@ -279,15 +286,10 @@ impl OracleVisionCore {
             .ok_or_else(|| OmniBenchError::Entry(format!("{label}::step_rollout called before reset")))?;
         let out = env.step(action);
         let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
-        let returned = if return_dets {
-            self.clean_cache.insert(frame_digest_128(&out.frame), dets.clone());
-            dets
-        } else {
-            self.clean_cache.insert(frame_digest_128(&out.frame), dets);
-            Vec::new()
-        };
+        let ret = if return_dets { dets.clone() } else { Vec::new() };
+        self.clean_cache.insert(frame_digest_128(&out.frame), dets);
         self.last_observed = None;
-        Ok((out, returned))
+        Ok((out, ret))
     }
 
     pub(super) fn fork_core(&self) -> Option<Self> {
