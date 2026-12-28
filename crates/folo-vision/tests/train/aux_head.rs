@@ -1,4 +1,4 @@
-//! End-to-end tests of training-only auxiliary backbone supervision (`aux_head_gain`) for FOLO v2.
+//! End-to-end tests of training-only auxiliary backbone supervision (`aux_head_gain`) for FOLO v1 and v2.
 
 use folo_nn::Module;
 use folo_nn::io::{ModelFile, Namespace};

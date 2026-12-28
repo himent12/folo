@@ -61,7 +61,7 @@ pub struct AuxBackboneLevel {
     pub stride: u32,
 }
 
-/// Training-only auxiliary detection head directly supervising FOLO v2 backbone `[P3, P4, P5]` taps.
+/// Training-only auxiliary detection head directly supervising FOLO v1/v2 backbone `[P3, P4, P5]` taps.
 ///
 /// Tensor names follow `aux_head.{box,cls}.{p3,p4,p5}.{conv0.{conv.weight,bn.*},out.{weight,bias}}`.
 pub struct AuxBackboneHead {
@@ -69,9 +69,9 @@ pub struct AuxBackboneHead {
     pub levels: [AuxBackboneLevel; 3],
     /// Backbone input channel widths `[C_P3, C_P4, C_P5]`.
     pub in_channels: [usize; 3],
-    /// Box branch hidden width (`ScalingV2::c_box`).
+    /// Box branch hidden width (`Detect::box_widths` on v1, `ScalingV2::c_box` on v2).
     pub c_box: usize,
-    /// Class branch hidden width (`ScalingV2::c_cls`).
+    /// Class branch hidden width (`Detect::cls_width` on v1, `ScalingV2::c_cls` on v2).
     pub c_cls: usize,
     /// DFL bins per side (`reg_max`).
     pub reg_max: usize,

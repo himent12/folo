@@ -263,8 +263,8 @@ pub struct TrainConfig {
     pub v2_fdr_cls_ctx: Option<bool>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
-    /// FOLO v2 only: loss weight for the opt-in training-only auxiliary backbone supervision head
-    /// (`AuxBackboneHead` on backbone `[P3, P4, P5]`, `0.0` = disabled, valid `0.0..=10.0`; zero extra
+    /// Loss weight for the opt-in training-only auxiliary backbone supervision head (`AuxBackboneHead` on
+    /// backbone `[P3, P4, P5]` for FOLO v1 and v2, `0.0` = disabled, valid `0.0..=10.0`; zero extra
     /// inference parameters or FLOPs).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub aux_head_gain: f32,

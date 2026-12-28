@@ -420,7 +420,8 @@ fn optional_training_knobs_defaults_omission_bounds_and_round_trip() {
     }
     for family in ["folo", "folo2"] {
         for scale in ["n", "s", "m", "l", "x"] {
-            let cfg = TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch(format!("{family}-{scale}")) };
+            let cfg =
+                TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch(format!("{family}-{scale}")) };
             assert_eq!(round_trip(cfg).aux_head_gain, 0.3);
         }
     }
