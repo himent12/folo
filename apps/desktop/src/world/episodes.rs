@@ -43,25 +43,16 @@ impl Inspector {
         self.detail = detail;
     }
 
-    pub fn last(&self) -> u32 {
-        self.detail.ready().map_or(0, |ep| ep.frames.saturating_sub(1))
-    }
-
-    fn release(&mut self, cx: &mut Context<FoloApp>) {
-        if let Load::Ready(img) = std::mem::take(&mut self.frame) {
-            cx.drop_image(img, None);
-        }
-    }
-
-    fn reset(&mut self, cx: &mut Context<FoloApp>) {
-        self.release(cx);
-        *self = Self { sequence: self.sequence + 1, ..Self::default() };
+    crate::impl_fns! {
+        pub fn last(&self) -> u32 => self.detail.ready().map_or(0, |ep| ep.frames.saturating_sub(1));
+        fn release(&mut self, cx: &mut Context<FoloApp>) => if let Load::Ready(img) = std::mem::take(&mut self.frame) { cx.drop_image(img, None); };
+        fn reset(&mut self, cx: &mut Context<FoloApp>) => { self.release(cx); *self = Self { sequence: self.sequence + 1, ..Self::default() }; };
     }
 }
 
 impl FoloApp {
-    pub(super) fn clear_world_episodes(&mut self, cx: &mut Cx<'_>) {
-        self.world.inspector.reset(cx);
+    crate::impl_fns! {
+        pub(super) fn clear_world_episodes(&mut self, cx: &mut Cx<'_>) => self.world.inspector.reset(cx);
     }
 
     pub(crate) fn ensure_world_episodes(&mut self, dataset: &str, cx: &mut Cx<'_>) {

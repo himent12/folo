@@ -14,16 +14,6 @@ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration =
 pub(crate) const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
 pub(crate) const SCROLL_LINES: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
 
-pub(crate) fn modifiers(state: ModifiersState) -> Modifiers {
-    Modifiers {
-        control: state.control_key(),
-        alt: state.alt_key(),
-        shift: state.shift_key(),
-        platform: state.super_key(),
-        function: false,
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeyInput<'a> {
     pub logical: &'a Key,
@@ -48,27 +38,21 @@ impl TextRules {
         Self::Xkb
     };
 
-    fn has_key_char(self, m: &Modifiers) -> bool {
-        match self {
-            Self::MacOs => !m.control && !m.platform,
-            Self::Windows => !m.control || m.alt,
-            Self::Xkb => !m.control,
-        }
-    }
-
-    pub(crate) fn types_text(self, m: &Modifiers) -> bool {
-        !m.platform
-            && !m.function
-            && match self {
-                Self::MacOs => !m.control,
-                Self::Windows => m.control == m.alt,
-                Self::Xkb => !m.control && !m.alt,
-            }
+    crate::impl_fns! {
+        fn has_key_char(self, m: &Modifiers) -> bool => match self { Self::MacOs => !m.control && !m.platform, Self::Windows => !m.control || m.alt, Self::Xkb => !m.control };
+        pub(crate) fn types_text(self, m: &Modifiers) -> bool => !m.platform && !m.function && match self { Self::MacOs => !m.control, Self::Windows => m.control == m.alt, Self::Xkb => !m.control && !m.alt };
     }
 }
 
-pub(crate) fn keystroke(input: KeyInput<'_>, modifiers: Modifiers) -> Keystroke {
-    keystroke_for(TextRules::CURRENT, input, modifiers)
+crate::impl_fns! {
+    pub(crate) fn modifiers(state: ModifiersState) -> Modifiers => Modifiers { control: state.control_key(), alt: state.alt_key(), shift: state.shift_key(), platform: state.super_key(), function: false };
+    pub(crate) fn keystroke(input: KeyInput<'_>, modifiers: Modifiers) -> Keystroke => keystroke_for(TextRules::CURRENT, input, modifiers);
+    pub(crate) fn is_capslock(key: &Key) -> bool => matches!(key, Key::Named(NamedKey::CapsLock));
+    pub(crate) fn toggle(capslock: Capslock) -> Capslock => Capslock { on: !capslock.on };
+    pub(crate) fn button(button: WinitButton) -> Option<MouseButton> => Some(match button { WinitButton::Left => MouseButton::Left, WinitButton::Right => MouseButton::Right, WinitButton::Middle => MouseButton::Middle, WinitButton::Back => MouseButton::Navigate(NavigationDirection::Back), WinitButton::Forward => MouseButton::Navigate(NavigationDirection::Forward), WinitButton::Other(_) => return None });
+    pub(crate) fn record_click(clicks: &mut ClickTracker, btn: MouseButton, pos: Point<Pixels>, now: Instant) -> usize => clicks.press(btn, pos.x.0, pos.y.0, now, DOUBLE_CLICK_INTERVAL, DOUBLE_CLICK_DISTANCE, DOUBLE_CLICK_DISTANCE);
+    pub(crate) fn scroll_delta(delta: MouseScrollDelta, scale: f32) -> ScrollDelta => match delta { MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines(point(x * SCROLL_LINES, y * SCROLL_LINES)), MouseScrollDelta::PixelDelta(p) => ScrollDelta::Pixels(point(px(p.x as f32 / scale), px(p.y as f32 / scale))) };
+    pub(crate) fn touch_phase(phase: WinitPhase) -> TouchPhase => match phase { WinitPhase::Started => TouchPhase::Started, WinitPhase::Moved => TouchPhase::Moved, WinitPhase::Ended | WinitPhase::Cancelled => TouchPhase::Ended };
 }
 
 fn keystroke_for(rules: TextRules, input: KeyInput<'_>, mut modifiers: Modifiers) -> Keystroke {
@@ -83,14 +67,6 @@ fn keystroke_for(rules: TextRules, input: KeyInput<'_>, mut modifiers: Modifiers
         .filter(|t| has_char && t.chars().next().is_some_and(|c| c as u32 >= 32 && c as u32 != 127))
         .map(str::to_owned);
     Keystroke { modifiers, key, key_char }
-}
-
-pub(crate) fn is_capslock(key: &Key) -> bool {
-    matches!(key, Key::Named(NamedKey::CapsLock))
-}
-
-pub(crate) fn toggle(capslock: Capslock) -> Capslock {
-    Capslock { on: !capslock.on }
 }
 
 fn key_name(key: &Key, physical: PhysicalKey, shift: bool) -> String {
@@ -147,51 +123,6 @@ fn ascii_at(physical: PhysicalKey, shift: bool) -> Option<&'static str> {
     res
 }
 
-pub(crate) fn button(button: WinitButton) -> Option<MouseButton> {
-    Some(match button {
-        WinitButton::Left => MouseButton::Left,
-        WinitButton::Right => MouseButton::Right,
-        WinitButton::Middle => MouseButton::Middle,
-        WinitButton::Back => MouseButton::Navigate(NavigationDirection::Back),
-        WinitButton::Forward => MouseButton::Navigate(NavigationDirection::Forward),
-        WinitButton::Other(_) => return None,
-    })
-}
-
-pub(crate) fn record_click(
-    clicks: &mut ClickTracker,
-    btn: MouseButton,
-    pos: Point<Pixels>,
-    now: Instant,
-) -> usize {
-    clicks.press(
-        btn,
-        pos.x.0,
-        pos.y.0,
-        now,
-        DOUBLE_CLICK_INTERVAL,
-        DOUBLE_CLICK_DISTANCE,
-        DOUBLE_CLICK_DISTANCE,
-    )
-}
-
-pub(crate) fn scroll_delta(delta: MouseScrollDelta, scale: f32) -> ScrollDelta {
-    match delta {
-        MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines(point(x * SCROLL_LINES, y * SCROLL_LINES)),
-        MouseScrollDelta::PixelDelta(p) => {
-            ScrollDelta::Pixels(point(px(p.x as f32 / scale), px(p.y as f32 / scale)))
-        }
-    }
-}
-
-pub(crate) fn touch_phase(phase: WinitPhase) -> TouchPhase {
-    match phase {
-        WinitPhase::Started => TouchPhase::Started,
-        WinitPhase::Moved => TouchPhase::Moved,
-        WinitPhase::Ended | WinitPhase::Cancelled => TouchPhase::Ended,
-    }
-}
-
 pub(crate) fn cursor_icon(style: CursorStyle) -> Option<CursorIcon> {
     use CursorStyle::*;
     #[rustfmt::skip]
@@ -220,18 +151,11 @@ pub(crate) struct FileDropTracker {
 }
 
 impl FileDropTracker {
-    pub fn hovered(&mut self, path: PathBuf) {
-        self.hovered.push(path);
-    }
-    pub fn dropped(&mut self, path: PathBuf) {
-        self.dropped.push(path);
-    }
-    pub fn cancelled(&mut self) {
-        self.hovered.clear();
-        self.cancelled = true;
-    }
-    pub fn is_active(&self) -> bool {
-        self.active
+    crate::impl_fns! {
+        pub fn hovered(&mut self, path: PathBuf) => self.hovered.push(path);
+        pub fn dropped(&mut self, path: PathBuf) => self.dropped.push(path);
+        pub fn cancelled(&mut self) => { self.hovered.clear(); self.cancelled = true; };
+        pub fn is_active(&self) -> bool => self.active;
     }
 
     pub fn flush(&mut self, position: Point<Pixels>) -> SmallVec<[FileDropEvent; 2]> {
@@ -294,9 +218,7 @@ impl Chrome {
         }
     }
 
-    pub fn cancel(&mut self) {
-        self.armed = None;
-    }
+    crate::impl_fns! { pub fn cancel(&mut self) => self.armed = None; }
 
     pub fn release(&mut self, area: Option<WindowControlArea>, handled: bool) -> ChromeAction {
         let armed = self.armed.take();

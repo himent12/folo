@@ -12,34 +12,13 @@ use super::{Cx, FoloApp, ServerMode, set_input};
 
 const RECOVER_WAIT_MAX: u32 = 30;
 
-fn unreachable<T>(l: &Load<T>) -> bool {
-    l.error().is_some_and(|e| e.code == "server_unreachable")
-}
-
-fn clear_if_unreachable(err: &mut Option<ApiError>) {
-    if err.as_ref().is_some_and(|e| e.code == "server_unreachable") {
-        *err = None;
-    }
-}
-
-fn reset_if_unreachable<T>(load: &mut Load<T>) {
-    if unreachable(load) {
-        *load = Load::Idle;
-    }
-}
-
-fn forget_unreachable<K, T>(loads: &mut std::collections::HashMap<K, Load<T>>) {
-    loads.retain(|_, l| !unreachable(l));
-}
-
-pub(super) fn drop_textures(textures: Vec<Arc<folo_ui::RenderImage>>, cx: &mut Context<FoloApp>) {
-    if !textures.is_empty() {
-        cx.defer(move |cx| {
-            for img in textures {
-                cx.drop_image(img, None);
-            }
-        });
-    }
+crate::impl_fns! {
+    fn unreachable<T>(l: &Load<T>) -> bool => l.error().is_some_and(|e| e.code == "server_unreachable");
+    fn clear_if_unreachable(err: &mut Option<ApiError>) => if err.as_ref().is_some_and(|e| e.code == "server_unreachable") { *err = None; };
+    fn reset_if_unreachable<T>(load: &mut Load<T>) => if unreachable(load) { *load = Load::Idle; };
+    fn forget_unreachable<K, T>(loads: &mut std::collections::HashMap<K, Load<T>>) => loads.retain(|_, l| !unreachable(l));
+    pub(super) fn drop_textures(textures: Vec<Arc<folo_ui::RenderImage>>, cx: &mut Context<FoloApp>) => if !textures.is_empty() { cx.defer(move |cx| { for img in textures { cx.drop_image(img, None); } }); };
+    pub(super) fn same_dir(a: &str, b: &str) -> bool => { let norm = |p: &str| { let p = p.replace('\\', "/").trim_end_matches('/').to_string(); if cfg!(windows) { p.to_lowercase() } else { p } }; norm(a) == norm(b) };
 }
 
 pub(super) fn same_server(a: &str, b: &str) -> bool {
@@ -54,14 +33,6 @@ pub(super) fn same_server(a: &str, b: &str) -> bool {
             .unwrap_or_else(|| if b.starts_with("https://") { "443".into() } else { "80".into() })
     };
     base(a) == base(b) || (is_loopback(a) && is_loopback(b) && port(a) == port(b))
-}
-
-pub(super) fn same_dir(a: &str, b: &str) -> bool {
-    let norm = |p: &str| {
-        let p = p.replace('\\', "/").trim_end_matches('/').to_string();
-        if cfg!(windows) { p.to_lowercase() } else { p }
-    };
-    norm(a) == norm(b)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -318,12 +289,10 @@ impl FoloApp {
         }
     }
 
-    fn install_http_backend(&mut self, url: &str, connector: Connector, is_local: bool, cx: &mut Cx<'_>) {
-        self.set_backend((connector.backend)(url), ServerMode::Local, cx);
-        if is_local {
-            self.local_url = Some(url.to_string());
-        }
-        self.connected_url = Some(url.to_string());
+    crate::impl_fns! {
+        fn install_http_backend(&mut self, url: &str, connector: Connector, is_local: bool, cx: &mut Cx<'_>) => { self.set_backend((connector.backend)(url), ServerMode::Local, cx); if is_local { self.local_url = Some(url.to_string()); } self.connected_url = Some(url.to_string()); };
+        pub(super) fn recovered(&mut self) => (self.recover_tries, self.recover_wait) = (0, 0);
+        pub fn connect_server(&mut self, cx: &mut Cx<'_>) => { let url = self.server_url.read(cx).text().to_string(); if let Some(saveable) = persistable_server_url(&url) { self.saved_server_url = Some(saveable); } self.switch_source(ServerMode::Local, cx); };
     }
 
     /// Connects to a running `folo serve`, optionally spawning or finding the local server.
@@ -504,18 +473,6 @@ impl FoloApp {
         {
             self.local_url = self.connected_url.clone();
         }
-    }
-
-    pub(super) fn recovered(&mut self) {
-        (self.recover_tries, self.recover_wait) = (0, 0);
-    }
-
-    pub fn connect_server(&mut self, cx: &mut Cx<'_>) {
-        let url = self.server_url.read(cx).text().to_string();
-        if let Some(saveable) = persistable_server_url(&url) {
-            self.saved_server_url = Some(saveable);
-        }
-        self.switch_source(ServerMode::Local, cx);
     }
 
     pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Cx<'_>) {

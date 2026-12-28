@@ -46,57 +46,17 @@ pub(crate) struct Lab {
 }
 
 impl Lab {
-    pub fn running(&self) -> bool {
-        self.current.as_ref().is_some_and(|r| !self.example && !r.phase.is_terminal())
-    }
-
-    fn tracked(&self) -> Option<(&str, WorldRlConfig)> {
-        if let Some((id, config)) = &self.recovery {
-            return Some((id.as_str(), *config));
-        }
-        self.current.as_ref().map(|r| (r.id.as_str(), r.config))
-    }
-
-    pub fn recovering(&self) -> bool {
-        self.recovery.is_some() && !matches!(self.pending, Some(Pending::Start(_)))
-    }
-
-    pub fn busy(&self) -> bool {
-        matches!(self.pending, Some(Pending::Start(_))) || self.running() || self.recovering()
-    }
-
-    pub fn stopping(&self) -> bool {
-        self.pending == Some(Pending::Cancel)
-            || self.current.as_ref().is_some_and(|r| r.phase == WorldRlPhase::Cancelling)
-    }
-
-    pub fn seed_value(&self, cx: &folo_ui::App) -> Option<u32> {
-        let raw = self.seed.as_ref()?.read(cx).text();
-        if raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        raw.parse().ok()
-    }
-
-    pub fn seek(&mut self, index: usize) {
-        self.playing = false;
-        self.index = index.min(self.frames.len().saturating_sub(1));
-    }
-
-    /// Advance to the next nonzero reward, wrapping once and skipping this step.
-    pub fn next_reward(&self) -> Option<usize> {
-        let replay = &self.current.as_ref()?.report.as_ref()?.replay;
-        (1..replay.len()).map(|offset| (self.index + offset) % replay.len()).find(|&i| replay[i].reward != 0.)
-    }
-
-    pub fn toggle_play(&mut self) {
-        if self.frames.len() < 2 {
-            return;
-        }
-        if self.index + 1 >= self.frames.len() {
-            self.index = 0;
-        }
-        self.playing = !self.playing;
+    crate::impl_fns! {
+        pub fn running(&self) -> bool => self.current.as_ref().is_some_and(|r| !self.example && !r.phase.is_terminal());
+        fn tracked(&self) -> Option<(&str, WorldRlConfig)> => self.recovery.as_ref().map(|(id, cfg)| (id.as_str(), *cfg)).or_else(|| self.current.as_ref().map(|r| (r.id.as_str(), r.config)));
+        pub fn recovering(&self) -> bool => self.recovery.is_some() && !matches!(self.pending, Some(Pending::Start(_)));
+        pub fn busy(&self) -> bool => matches!(self.pending, Some(Pending::Start(_))) || self.running() || self.recovering();
+        pub fn stopping(&self) -> bool => self.pending == Some(Pending::Cancel) || self.current.as_ref().is_some_and(|r| r.phase == WorldRlPhase::Cancelling);
+        pub fn seed_value(&self, cx: &folo_ui::App) -> Option<u32> => { let r = self.seed.as_ref()?.read(cx).text(); (r.len() <= 10 && r.bytes().all(|b| b.is_ascii_digit())).then(|| r.parse().ok()).flatten() };
+        pub fn seek(&mut self, index: usize) => { (self.playing, self.index) = (false, index.min(self.frames.len().saturating_sub(1))); };
+        /// Advance to the next nonzero reward, wrapping once and skipping this step.
+        pub fn next_reward(&self) -> Option<usize> => { let r = &self.current.as_ref()?.report.as_ref()?.replay; (1..r.len()).map(|off| (self.index + off) % r.len()).find(|&i| r[i].reward != 0.) };
+        pub fn toggle_play(&mut self) => if self.frames.len() >= 2 { if self.index + 1 >= self.frames.len() { self.index = 0; } self.playing = !self.playing; };
     }
 
     fn install(&mut self, data: Snapshot, example: bool, cx: &mut Context<FoloApp>) {
@@ -118,8 +78,8 @@ struct Snapshot {
     frames: Vec<Arc<RenderImage>>,
 }
 
-fn invalid() -> ApiError {
-    ApiError::new("invalid_response", "The server returned an invalid RL Lab experiment.")
+crate::impl_fns! {
+    fn invalid() -> ApiError => ApiError::new("invalid_response", "The server returned an invalid RL Lab experiment.");
 }
 
 impl Snapshot {
@@ -191,6 +151,10 @@ impl Snapshot {
 }
 
 impl FoloApp {
+    crate::impl_fns! {
+        pub(crate) fn rl_available(&self) -> bool => self.store.features.iter().any(|f| f == FEATURE_WORLD_RL);
+    }
+
     pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
         if self.label_route_has_renderable_dirty_draft() {
             self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::RlLab);
@@ -198,10 +162,6 @@ impl FoloApp {
         }
         self.navigate(Route::World, w, cx);
         self.world_set_tab(WorldTab::Rl, cx);
-    }
-
-    pub(crate) fn rl_available(&self) -> bool {
-        self.store.features.iter().any(|f| f == FEATURE_WORLD_RL)
     }
 
     pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Cx<'_>) {
@@ -362,29 +322,24 @@ mod tests {
             serde_json::from_str::<WorldRlExperiment>(include_str!("../../../../design/rl-example.json"))
                 .unwrap()
         };
-        let mut run = recorded();
-        run.error = Some("stale error".into());
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.report = None;
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.curve[0].iteration = 0;
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.world_losses.pop();
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.report.as_mut().unwrap().replay.pop();
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.report.as_mut().unwrap().replay.clear();
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.report.as_mut().unwrap().replay[0].done = true;
-        assert!(Snapshot::decode(run).is_err());
-        let mut run = recorded();
-        run.report.as_mut().unwrap().replay[0].reward = f32::INFINITY;
-        assert!(Snapshot::decode(run).is_err());
+        let bad: &[fn(&mut WorldRlExperiment)] = &[
+            |r| r.error = Some("stale error".into()),
+            |r| r.report = None,
+            |r| r.curve[0].iteration = 0,
+            |r| {
+                r.world_losses.pop();
+            },
+            |r| {
+                r.report.as_mut().unwrap().replay.pop();
+            },
+            |r| r.report.as_mut().unwrap().replay.clear(),
+            |r| r.report.as_mut().unwrap().replay[0].done = true,
+            |r| r.report.as_mut().unwrap().replay[0].reward = f32::INFINITY,
+        ];
+        for mutate in bad {
+            let mut run = recorded();
+            mutate(&mut run);
+            assert!(Snapshot::decode(run).is_err());
+        }
     }
 }

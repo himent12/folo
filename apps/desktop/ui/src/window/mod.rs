@@ -303,11 +303,21 @@ impl Window {
         }
     }
 
-    /// Marks the window dirty and asks the platform for one frame (idempotent; ignored while drawing).
-    pub fn refresh(&mut self) {
-        if !self.drawing && !self.dirty.replace(true) {
-            self.platform_window.request_frame();
-        }
+    crate::impl_fns! {
+        /// Marks the window dirty and asks the platform for one frame (idempotent; ignored while drawing).
+        pub fn refresh(&mut self) => if !self.drawing && !self.dirty.replace(true) { self.platform_window.request_frame(); };
+        /// Keeps drawing: the window is dirty again right after this frame (animations).
+        pub fn request_animation_frame(&mut self) => { self.animation_frame_requested = true; if !self.drawing { self.refresh(); } };
+        /// Runs `callback` at the start of the next frame (and requests one).
+        pub fn on_next_frame(&mut self, callback: impl FnOnce(&mut Window, &mut App) + 'static) => { self.next_frame_callbacks.borrow_mut().push(Box::new(callback)); self.platform_window.request_frame(); };
+        /// Registers the handler asked when the user closes the window; `false` keeps it open.
+        pub fn on_window_should_close(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) -> bool + 'static) => { self.should_close_handler = Some(Box::new(f)); };
+        /// Registers the handler called after the system's appearance changes. The window redraws either way.
+        pub fn on_appearance_changed(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) + 'static) => { self.appearance_handler = Some(Box::new(f)); };
+        /// The display the window is on.
+        pub fn display(&self, _cx: &App) -> Option<Rc<dyn PlatformDisplay>> => self.platform_window.display();
+        /// Closes the window after the current update.
+        pub fn remove_window(&mut self) => { self.removed = true; };
     }
 
     /// Whether a native assistive client requested this window's control tree.
@@ -320,34 +330,6 @@ impl Window {
         {
             false
         }
-    }
-
-    /// Keeps drawing: the window is dirty again right after this frame (animations).
-    pub fn request_animation_frame(&mut self) {
-        self.animation_frame_requested = true;
-        if !self.drawing {
-            self.refresh();
-        }
-    }
-
-    /// Runs `callback` at the start of the next frame (and requests one).
-    pub fn on_next_frame(&mut self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
-        self.next_frame_callbacks.borrow_mut().push(Box::new(callback));
-        self.platform_window.request_frame();
-    }
-
-    /// Registers the handler asked when the user closes the window; `false` keeps it open.
-    pub fn on_window_should_close(
-        &mut self,
-        _cx: &App,
-        f: impl FnMut(&mut Window, &mut App) -> bool + 'static,
-    ) {
-        self.should_close_handler = Some(Box::new(f));
-    }
-
-    /// Registers the handler called after the system's appearance changes. The window redraws either way.
-    pub fn on_appearance_changed(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) + 'static) {
-        self.appearance_handler = Some(Box::new(f));
     }
 
     /// Sizes the framebuffer to the viewport in device pixels.
@@ -367,16 +349,6 @@ impl Window {
             Some(style) => style.line_height_in_pixels(rem_size),
             None => crate::phi().to_pixels(crate::rems(1.).into(), rem_size).round(),
         }
-    }
-
-    /// The display the window is on.
-    pub fn display(&self, _cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
-        self.platform_window.display()
-    }
-
-    /// Closes the window after the current update.
-    pub fn remove_window(&mut self) {
-        self.removed = true;
     }
 }
 
@@ -411,59 +383,25 @@ window_getters! {
 }
 
 impl Window {
-    /// Sets the title.
-    pub fn set_window_title(&mut self, title: &str) {
-        self.platform_window.set_title(title)
-    }
-
-    /// Focuses `handle`; the window redraws (no-op if already focused).
-    pub fn focus(&mut self, handle: &FocusHandle) {
-        self.focus_id(handle.id);
-    }
-
-    /// Focuses the element with `id`.
-    pub(crate) fn focus_id(&mut self, id: FocusId) {
-        if self.focus != Some(id) {
-            self.focus = Some(id);
-            self.refresh();
-        }
-    }
-
-    /// Clears focus.
-    pub fn blur(&mut self) {
-        if self.focus.take().is_some() {
-            self.refresh();
-        }
-    }
-
-    /// The focused handle, if any (and still alive).
-    pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
-        self.focus.and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
-    }
-
-    /// The focused id, if its handle is still alive.
-    pub(crate) fn focused_id(&self, cx: &App) -> Option<FocusId> {
-        self.focus.filter(|id| cx.focus_handles.handles.read().contains_key(id))
-    }
-
-    /// Whether `handle` was painted into the current frame's dispatch tree.
-    pub fn is_focus_mounted(&self, handle: &FocusHandle) -> bool {
-        let frame = if self.painting { &self.next_frame } else { &self.rendered_frame };
-        frame.dispatch_tree.focusable_node_id(handle.id).is_some()
-    }
-
-    /// Moves focus to the next tab stop of the rendered frame (wrapping).
-    pub fn focus_next(&mut self) {
-        if let Some(id) = self.rendered_frame.dispatch_tree.next_tab_stop(self.focus, false) {
-            self.focus_id(id);
-        }
-    }
-
-    /// Moves focus to the previous tab stop (wrapping).
-    pub fn focus_prev(&mut self) {
-        if let Some(id) = self.rendered_frame.dispatch_tree.next_tab_stop(self.focus, true) {
-            self.focus_id(id);
-        }
+    crate::impl_fns! {
+        /// Sets the title.
+        pub fn set_window_title(&mut self, title: &str) => self.platform_window.set_title(title);
+        /// Focuses `handle`; the window redraws (no-op if already focused).
+        pub fn focus(&mut self, handle: &FocusHandle) => self.focus_id(handle.id);
+        /// Focuses the element with `id`.
+        pub(crate) fn focus_id(&mut self, id: FocusId) => if self.focus != Some(id) { self.focus = Some(id); self.refresh(); };
+        /// Clears focus.
+        pub fn blur(&mut self) => if self.focus.take().is_some() { self.refresh(); };
+        /// The focused handle, if any (and still alive).
+        pub fn focused(&self, cx: &App) -> Option<FocusHandle> => self.focus.and_then(|id| FocusHandle::for_id(id, &cx.focus_handles));
+        /// The focused id, if its handle is still alive.
+        pub(crate) fn focused_id(&self, cx: &App) -> Option<FocusId> => self.focus.filter(|id| cx.focus_handles.handles.read().contains_key(id));
+        /// Whether `handle` was painted into the current frame's dispatch tree.
+        pub fn is_focus_mounted(&self, handle: &FocusHandle) -> bool => (if self.painting { &self.next_frame } else { &self.rendered_frame }).dispatch_tree.focusable_node_id(handle.id).is_some();
+        /// Moves focus to the next tab stop of the rendered frame (wrapping).
+        pub fn focus_next(&mut self) => if let Some(id) = self.rendered_frame.dispatch_tree.next_tab_stop(self.focus, false) { self.focus_id(id); };
+        /// Moves focus to the previous tab stop (wrapping).
+        pub fn focus_prev(&mut self) => if let Some(id) = self.rendered_frame.dispatch_tree.next_tab_stop(self.focus, true) { self.focus_id(id); };
     }
 }
 

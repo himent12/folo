@@ -42,75 +42,59 @@ macro_rules! impl_hilo {
 }
 impl_hilo!(WPARAM, LPARAM);
 
-pub(crate) fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize {
-    // SAFETY: reading a window long has no memory-safety preconditions; an invalid window gives 0.
-    unsafe { GetWindowLongPtrW(hwnd, index) }
-}
-
-pub(crate) fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize {
-    // SAFETY: callers own the meaning and lifetime of the stored window-long value.
-    unsafe { SetWindowLongPtrW(hwnd, index, value) }
-}
-
-pub(crate) fn window_rect(hwnd: HWND) -> RECT {
-    let mut r = RECT::default();
-    // SAFETY: valid out pointer.
-    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
-    r
-}
-
-pub(crate) fn client_rect(hwnd: HWND) -> RECT {
-    let mut r = RECT::default();
-    // SAFETY: valid out pointer.
-    let _ = unsafe { GetClientRect(hwnd, &mut r) };
-    r
-}
-
-pub(crate) fn set_pos_noactivate(
-    hwnd: HWND,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
-    extra: SET_WINDOW_POS_FLAGS,
-) -> bool {
-    // SAFETY: repositioning our own window without activating or changing z-order.
-    unsafe { SetWindowPos(hwnd, None, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOZORDER | extra) }.is_ok()
-}
-
-#[inline]
-pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> {
-    Point { x: px(x / scale_factor), y: px(y / scale_factor) }
-}
-
-#[inline]
-pub(crate) fn lparam_logical(lparam: LPARAM, scale_factor: f32) -> Point<Pixels> {
-    logical_point(lparam.signed_loword() as f32, lparam.signed_hiword() as f32, scale_factor)
-}
-
-pub(crate) fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> POINT {
-    let mut p = POINT { x: lparam.signed_loword() as i32, y: lparam.signed_hiword() as i32 };
-    // SAFETY: valid in/out pointer.
-    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-    p
-}
-
-pub(crate) fn screen_to_logical(hwnd: HWND, lparam: LPARAM, scale_factor: f32) -> Point<Pixels> {
-    let p = screen_to_client(hwnd, lparam);
-    logical_point(p.x as f32, p.y as f32, scale_factor)
-}
-
-pub(super) fn resize_frame_px(hwnd: HWND) -> (u32, i32) {
-    // SAFETY: plain DPI metric queries.
-    unsafe {
+crate::impl_fns! {
+    pub(crate) fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize => unsafe {
+        // SAFETY: reading a window long has no memory-safety preconditions; an invalid window gives 0.
+        GetWindowLongPtrW(hwnd, index)
+    };
+    pub(crate) fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize => unsafe {
+        // SAFETY: callers own the meaning and lifetime of the stored window-long value.
+        SetWindowLongPtrW(hwnd, index, value)
+    };
+    pub(crate) fn window_rect(hwnd: HWND) -> RECT => {
+        let mut r = RECT::default();
+        let _ = unsafe {
+            // SAFETY: valid out pointer.
+            GetWindowRect(hwnd, &mut r)
+        };
+        r
+    };
+    pub(crate) fn client_rect(hwnd: HWND) -> RECT => {
+        let mut r = RECT::default();
+        let _ = unsafe {
+            // SAFETY: valid out pointer.
+            GetClientRect(hwnd, &mut r)
+        };
+        r
+    };
+    pub(crate) fn set_pos_noactivate(hwnd: HWND, x: i32, y: i32, cx: i32, cy: i32, extra: SET_WINDOW_POS_FLAGS) -> bool => unsafe {
+        // SAFETY: repositioning our own window without activating or changing z-order.
+        SetWindowPos(hwnd, None, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOZORDER | extra)
+    }.is_ok();
+    #[inline] pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> => Point { x: px(x / scale_factor), y: px(y / scale_factor) };
+    #[inline] pub(crate) fn lparam_logical(lparam: LPARAM, scale_factor: f32) -> Point<Pixels> => logical_point(lparam.signed_loword() as f32, lparam.signed_hiword() as f32, scale_factor);
+    pub(crate) fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> POINT => {
+        let mut p = POINT { x: lparam.signed_loword() as i32, y: lparam.signed_hiword() as i32 };
+        let _ = unsafe {
+            // SAFETY: valid in/out pointer.
+            ScreenToClient(hwnd, &mut p)
+        };
+        p
+    };
+    pub(crate) fn screen_to_logical(hwnd: HWND, lparam: LPARAM, scale_factor: f32) -> Point<Pixels> => { let p = screen_to_client(hwnd, lparam); logical_point(p.x as f32, p.y as f32, scale_factor) };
+    pub(super) fn resize_frame_px(hwnd: HWND) -> (u32, i32) => unsafe {
+        // SAFETY: plain DPI metric queries.
         let dpi = GetDpiForWindow(hwnd);
         (dpi, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi))
-    }
-}
-
-pub(super) fn nul_wide_to_string(units: &[u16]) -> String {
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    String::from_utf16_lossy(&units[..end])
+    };
+    pub(super) fn nul_wide_to_string(units: &[u16]) -> String => String::from_utf16_lossy(&units[..units.iter().position(|&u| u == 0).unwrap_or(units.len())]);
+    /// `FOLO_UI_OFFSCREEN=1`: windows open outside every display, are never activated and take no focus.
+    pub fn offscreen() -> bool => { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1")) };
+    /// Milliseconds since this process was created (`GetProcessTimes`).
+    pub fn ms_since_process_start() -> f64 => process_age().map_or(f64::NAN, |d| d.as_secs_f64() * 1e3);
+    /// Process CPU time (kernel + user) so far.
+    pub fn process_cpu_time() -> std::time::Duration => { let (_, kernel, user) = process_times().unwrap_or_default(); std::time::Duration::from_nanos((kernel + user) * 100) };
+    pub(crate) fn generate_uuid(device_name: &[u16]) -> Uuid => Uuid::new_v5(&Uuid::NAMESPACE_DNS, &device_name.iter().flat_map(|u| u.to_be_bytes()).collect::<Vec<u8>>());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,23 +173,6 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
         SharedCursor(handle.map(|h| h.0 as isize).unwrap_or(0))
     });
     Some(HCURSOR(cursor.0 as _))
-}
-
-/// `FOLO_UI_OFFSCREEN=1`: windows open outside every display, are never activated and take no focus.
-pub fn offscreen() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1"))
-}
-
-/// Milliseconds since this process was created (`GetProcessTimes`).
-pub fn ms_since_process_start() -> f64 {
-    process_age().map_or(f64::NAN, |d| d.as_secs_f64() * 1e3)
-}
-
-/// Process CPU time (kernel + user) so far.
-pub fn process_cpu_time() -> std::time::Duration {
-    let (_, kernel, user) = process_times().unwrap_or_default();
-    std::time::Duration::from_nanos((kernel + user) * 100)
 }
 
 /// A connected monitor.
@@ -291,24 +258,17 @@ impl WindowsDisplay {
         !monitor.is_invalid() && Self::with_handle(monitor).is_ok_and(|d| d.uuid == self.uuid)
     }
 
-    pub(crate) fn is_connected(handle: HMONITOR) -> bool {
-        available_monitors().contains(&handle)
-    }
-
-    pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> {
-        self.physical_bounds
+    crate::impl_fns! {
+        pub(crate) fn is_connected(handle: HMONITOR) -> bool => available_monitors().contains(&handle);
+        pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> => self.physical_bounds;
     }
 }
 
 impl PlatformDisplay for WindowsDisplay {
-    fn id(&self) -> DisplayId {
-        self.display_id
-    }
-    fn uuid(&self) -> Result<Uuid> {
-        Ok(self.uuid)
-    }
-    fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds
+    crate::impl_fns! {
+        fn id(&self) -> DisplayId => self.display_id;
+        fn uuid(&self) -> Result<Uuid> => Ok(self.uuid);
+        fn bounds(&self) -> Bounds<Pixels> => self.bounds;
     }
 }
 
@@ -325,11 +285,6 @@ unsafe extern "system" fn monitor_enum_proc(monitor: HMONITOR, _: HDC, _: *mut R
     // SAFETY: `data` points to `available_monitors`'s SmallVec for the duration of the enumeration.
     unsafe { (*(data.0 as *mut SmallVec<[HMONITOR; 4]>)).push(monitor) };
     BOOL(1)
-}
-
-pub(crate) fn generate_uuid(device_name: &[u16]) -> Uuid {
-    let name: Vec<u8> = device_name.iter().flat_map(|u| u.to_be_bytes()).collect();
-    Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
 #[cfg(test)]

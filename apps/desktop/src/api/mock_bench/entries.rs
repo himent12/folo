@@ -168,14 +168,10 @@ pub(super) fn advance(data: &mut MockBenchData, dt: f64, now: i64) {
 }
 
 impl MockBench {
-    pub fn entries(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchEntry>> {
-        self.with(ctx, |d, _, _| Ok(sorted_entries(find_bench(&d.benches, id)?)))
-    }
-
-    pub fn entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> {
-        self.with(ctx, |d, _, _| {
-            Ok(find_entry(&find_bench(&d.benches, id)?.entries, entry_id)?.entry.clone())
-        })
+    crate::impl_fns! {
+        pub fn entries(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchEntry>> => self.with(ctx, |d, _, _| Ok(sorted_entries(find_bench(&d.benches, id)?)));
+        pub fn entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> => self.with(ctx, |d, _, _| Ok(find_entry(&find_bench(&d.benches, id)?.entries, entry_id)?.entry.clone()));
+        pub fn loops(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchLoop>> => self.with(ctx, |d, _, _| { let mut out = find_bench(&d.benches, id)?.loops.clone(); out.sort_by(|a, b| b.created.cmp(&a.created)); Ok(out) });
     }
 
     pub fn send_predictions(
@@ -451,14 +447,6 @@ impl MockBench {
             );
             b.entries.retain(|e| e.entry.id != entry_id);
             Ok(())
-        })
-    }
-
-    pub fn loops(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchLoop>> {
-        self.with(ctx, |d, _, _| {
-            let mut out = find_bench(&d.benches, id)?.loops.clone();
-            out.sort_by(|a, b| b.created.cmp(&a.created));
-            Ok(out)
         })
     }
 

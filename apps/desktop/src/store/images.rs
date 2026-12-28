@@ -91,23 +91,12 @@ impl<T> LoadQueue<T> {
         None
     }
 
-    pub fn done(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-    }
-
-    pub fn clear(&mut self) {
-        self.waiting.clear();
-        self.asked.clear();
-        self.in_flight = 0;
-    }
-
-    pub fn in_flight(&self) -> usize {
-        self.in_flight
-    }
-
-    #[cfg(test)]
-    pub fn waiting(&self) -> usize {
-        self.waiting.len()
+    crate::impl_fns! {
+        pub fn done(&mut self) => self.in_flight = self.in_flight.saturating_sub(1);
+        pub fn clear(&mut self) => { self.waiting.clear(); self.asked.clear(); self.in_flight = 0; };
+        pub fn in_flight(&self) -> usize => self.in_flight;
+        #[cfg(test)]
+        pub fn waiting(&self) -> usize => self.waiting.len();
     }
 }
 
@@ -131,12 +120,12 @@ struct Failure {
     token: u64,
 }
 
-fn image_bytes(img: &RenderImage) -> usize {
-    img.as_bytes(0).map_or(0, <[u8]>::len)
-}
-
-fn take_ready(s: ImgSlot) -> Option<Arc<RenderImage>> {
-    if let ImgSlot::Ready(img) = s { Some(img) } else { None }
+crate::impl_fns! {
+    fn image_bytes(img: &RenderImage) -> usize => img.as_bytes(0).map_or(0, <[u8]>::len);
+    fn take_ready(s: ImgSlot) -> Option<Arc<RenderImage>> => if let ImgSlot::Ready(img) = s { Some(img) } else { None };
+    /// Convert backend image data into a BGRA `RenderImage`.
+    pub fn to_render_image(data: ImageData) -> Option<Arc<RenderImage>> => to_render_image_within(data, None);
+    fn decode_image(data: ImageData) -> Option<image::RgbaImage> => match data { ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels), ImageData::Encoded(bytes) => decode_upright(&bytes) };
 }
 
 impl ImageCache {
@@ -145,13 +134,20 @@ impl ImageCache {
     pub const FULL_MAX_SIDE: u32 = 4096;
     pub const RETRIES: u32 = 3;
 
-    #[cfg(test)]
-    pub fn with_byte_budget(byte_budget: usize) -> Self {
-        Self { byte_budget, ..Default::default() }
-    }
-
-    pub fn get(&self, k: &ImgKey) -> Option<&ImgSlot> {
-        self.slots.get(k)
+    crate::impl_fns! {
+        #[cfg(test)]
+        pub fn with_byte_budget(byte_budget: usize) -> Self => Self { byte_budget, ..Default::default() };
+        pub fn get(&self, k: &ImgKey) -> Option<&ImgSlot> => self.slots.get(k);
+        /// Current loading attempt token for `k` (`None` unless loading).
+        pub fn attempt(&self, k: &ImgKey) -> Option<u64> => self.loading.get(k).copied();
+        /// Clear all failed slots and reset automatic retry counts.
+        pub fn forget_failed(&mut self) => { self.slots.retain(|_, s| !matches!(s, ImgSlot::Failed)); self.order.retain(|k| self.slots.contains_key(k)); self.failures.clear(); };
+        /// Exponential backoff (2s, 8s, 32s) and failure token for `k`, or `None` past [`Self::RETRIES`].
+        pub fn retry_delay(&self, k: &ImgKey) -> Option<(Duration, u64)> => { let f = self.failures.get(k).copied().unwrap_or_default(); (1..=Self::RETRIES).contains(&f.count).then(|| (Duration::from_secs(2 << (2 * (f.count - 1))), f.token)) };
+        pub fn failed(&self, k: &ImgKey) -> bool => matches!(self.slots.get(k), Some(ImgSlot::Failed));
+        fn drop_failed_slot(&mut self, k: &ImgKey) => { self.slots.remove(k); self.order.retain(|o| o != k); };
+        /// Manual retry: drop failed slot and reset automatic retry budget.
+        pub fn retry(&mut self, k: &ImgKey) => { if self.failed(k) { self.drop_failed_slot(k); } self.failures.remove(k); };
     }
 
     /// Mark `k` as loading; returns `false` if already present.
@@ -164,11 +160,6 @@ impl ImageCache {
         self.loading.insert(k.clone(), self.next_attempt);
         self.next_attempt += 1;
         true
-    }
-
-    /// Current loading attempt token for `k` (`None` unless loading).
-    pub fn attempt(&self, k: &ImgKey) -> Option<u64> {
-        self.loading.get(k).copied()
     }
 
     /// Clear all slots and return decoded images to drop on the GPU.
@@ -234,38 +225,6 @@ impl ImageCache {
         evicted
     }
 
-    /// Clear all failed slots and reset automatic retry counts.
-    pub fn forget_failed(&mut self) {
-        self.slots.retain(|_, s| !matches!(s, ImgSlot::Failed));
-        self.order.retain(|k| self.slots.contains_key(k));
-        self.failures.clear();
-    }
-
-    /// Exponential backoff (2s, 8s, 32s) and failure token for `k`, or `None` past [`Self::RETRIES`].
-    pub fn retry_delay(&self, k: &ImgKey) -> Option<(Duration, u64)> {
-        let f = self.failures.get(k).copied().unwrap_or_default();
-        (1..=Self::RETRIES)
-            .contains(&f.count)
-            .then(|| (Duration::from_secs(2 << (2 * (f.count - 1))), f.token))
-    }
-
-    pub fn failed(&self, k: &ImgKey) -> bool {
-        matches!(self.slots.get(k), Some(ImgSlot::Failed))
-    }
-
-    fn drop_failed_slot(&mut self, k: &ImgKey) {
-        self.slots.remove(k);
-        self.order.retain(|o| o != k);
-    }
-
-    /// Manual retry: drop failed slot and reset automatic retry budget.
-    pub fn retry(&mut self, k: &ImgKey) {
-        if self.failed(k) {
-            self.drop_failed_slot(k);
-        }
-        self.failures.remove(k);
-    }
-
     /// Timer-driven retry: drop failed slot if its latest failure still matches `token`.
     pub fn forget(&mut self, k: &ImgKey, token: u64) {
         if self.failed(k) && self.failures.get(k).is_some_and(|f| f.token == token) {
@@ -286,18 +245,6 @@ pub fn decode_upright(bytes: &[u8]) -> Option<image::RgbaImage> {
         img.apply_orientation(o);
     }
     Some(img.to_rgba8())
-}
-
-/// Convert backend image data into a BGRA `RenderImage`.
-pub fn to_render_image(data: ImageData) -> Option<Arc<RenderImage>> {
-    to_render_image_within(data, None)
-}
-
-fn decode_image(data: ImageData) -> Option<image::RgbaImage> {
-    match data {
-        ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels),
-        ImageData::Encoded(bytes) => decode_upright(&bytes),
-    }
 }
 
 /// Give low-resolution world pixels crisp edges through the renderer's linear sampler.

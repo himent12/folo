@@ -10,18 +10,11 @@ use crate::app::{Cx, FoloApp, Route};
 use crate::store::{ImgKey, ImgKind, ImgSlot, Load, drain_rx, upsert_by_id};
 use crate::ui::Tone;
 
-/// The job id of a labeling route, if the route is a job detail page.
-pub fn route_label(route: &Route) -> Option<&str> {
-    match route {
-        Route::LabelJob(id) => Some(id),
-        _ => None,
-    }
-}
-
-fn cap_log_lines(lines: &mut Vec<LogLine>) {
-    if let Some(drop_n) = lines.len().checked_sub(500).filter(|&n| n > 0) {
-        lines.drain(..drop_n);
-    }
+crate::impl_fns! {
+    /// The job id of a labeling route, if the route is a job detail page.
+    pub fn route_label(route: &Route) -> Option<&str> => match route { Route::LabelJob(id) => Some(id), _ => None };
+    fn cap_log_lines(lines: &mut Vec<LogLine>) => if let Some(drop_n) = lines.len().checked_sub(500).filter(|&n| n > 0) { lines.drain(..drop_n); };
+    pub(crate) fn label_img_key(job_id: &str, image_id: &str, kind: ImgKind) -> ImgKey => ImgKey { dataset: format!("label:{job_id}"), image: image_id.to_string(), kind };
 }
 
 /// Merges `buffered` live SSE log lines onto `snapshot` without duplicating tail lines.
@@ -41,10 +34,6 @@ pub(crate) fn merge_log_lines(snapshot: &mut Vec<LogLine>, buffered: Vec<LogLine
         .find(|&k| snapshot[snapshot.len() - k..].iter().zip(&buffered[..k]).all(|(a, b)| eq(a, b)))
         .unwrap_or(0);
     snapshot.extend(buffered.into_iter().skip(overlap));
-}
-
-pub(crate) fn label_img_key(job_id: &str, image_id: &str, kind: ImgKind) -> ImgKey {
-    ImgKey { dataset: format!("label:{job_id}"), image: image_id.to_string(), kind }
 }
 
 impl FoloApp {
@@ -73,6 +62,18 @@ impl FoloApp {
         pub fn label_job_by_id(&self, id: &str) -> Option<&LabelJob> => self.label.jobs.ready()?.iter().find(|j| j.id == id);
         /// Display name of a labeling job (for breadcrumbs and confirmations).
         pub fn label_job_name(&self, id: &str) -> String => self.label_job_by_id(id).map_or_else(|| id.to_string(), |j| j.name.clone());
+        /// Retries a failed job images fetch.
+        pub fn retry_label_job(&mut self, id: &str, cx: &mut Cx<'_>) => { self.label.images.remove(id); self.label.logs.remove(id); self.ensure_label_job(id, cx); self.refresh_label_jobs(cx); cx.notify(); };
+        /// Fetches and caches a labeling image's decoded pixels using `store.images_px`.
+        pub fn label_image_px(&mut self, job_id: &str, image_id: &str, kind: ImgKind, cx: &mut Cx<'_>) -> Option<Arc<RenderImage>> => { let key = label_img_key(job_id, image_id, kind); let (thumb, jid, iid) = ((kind == ImgKind::Thumb).then_some(256), job_id.to_string(), image_id.to_string()); self.cached_image(key, move |api| api.label_image(&jid, &iid, thumb), cx) };
+        /// Whether a labeling image failed to decode or fetch.
+        pub fn label_image_failed(&self, job_id: &str, image_id: &str, kind: ImgKind) -> bool => self.store.images_px.failed(&label_img_key(job_id, image_id, kind));
+        /// The editor can show either the full image or its decoded preview.
+        pub(crate) fn label_pixels_ready(&self, job_id: &str, image_id: &str) -> bool => [ImgKind::Full, ImgKind::Thumb].into_iter().any(|kind| matches!(self.store.images_px.get(&label_img_key(job_id, image_id, kind)), Some(ImgSlot::Ready(_))));
+        fn sync_editor_for_image(&mut self, job_id: &str, image: &LabelImage) => { let n_cls = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len()); self.label.editor.sync_image(job_id, image, n_cls, self.label.mutating); };
+        fn reload_label_job_data(&mut self, id: &str, cx: &mut Cx<'_>) => { self.reload_label_images(id, cx); self.reload_label_logs(id, cx); self.refresh_label_jobs(cx); };
+        fn buffer_image_event(&mut self, id: &str, ev: impl FnOnce() -> PendingImageEvent) => if self.label.images_reqs.contains_key(id) { self.label.pending_image_events.entry(id.to_string()).or_default().push(ev()); };
+        pub(super) fn upsert_label_image(&mut self, job_id: &str, image: LabelImage) => if let Some(list) = self.label.images.get_mut(job_id).and_then(|l| l.ready_mut()) { upsert_by_id(list, image, |i| i.id.as_str(), false); };
     }
 
     /// Loads the labeling jobs list and available coding agents once each.
@@ -299,15 +300,6 @@ impl FoloApp {
         );
     }
 
-    /// Retries a failed job images fetch.
-    pub fn retry_label_job(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.label.images.remove(id);
-        self.label.logs.remove(id);
-        self.ensure_label_job(id, cx);
-        self.refresh_label_jobs(cx);
-        cx.notify();
-    }
-
     /// Retries a failed activity log fetch without reloading images or clearing editor state.
     pub fn retry_label_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.label_on()
@@ -320,35 +312,6 @@ impl FoloApp {
         self.label.logs.insert(id.to_string(), Load::Loading);
         self.reload_label_logs(id, cx);
         cx.notify();
-    }
-
-    /// Fetches and caches a labeling image's decoded pixels using `store.images_px`.
-    pub fn label_image_px(
-        &mut self,
-        job_id: &str,
-        image_id: &str,
-        kind: ImgKind,
-        cx: &mut Cx<'_>,
-    ) -> Option<Arc<RenderImage>> {
-        let key = label_img_key(job_id, image_id, kind);
-        let (thumb, jid, iid) =
-            ((kind == ImgKind::Thumb).then_some(256), job_id.to_string(), image_id.to_string());
-        self.cached_image(key, move |api| api.label_image(&jid, &iid, thumb), cx)
-    }
-
-    /// Whether a labeling image failed to decode or fetch.
-    pub fn label_image_failed(&self, job_id: &str, image_id: &str, kind: ImgKind) -> bool {
-        self.store.images_px.failed(&label_img_key(job_id, image_id, kind))
-    }
-
-    /// The editor can show either the full image or its decoded preview.
-    pub(crate) fn label_pixels_ready(&self, job_id: &str, image_id: &str) -> bool {
-        [ImgKind::Full, ImgKind::Thumb].into_iter().any(|kind| {
-            matches!(
-                self.store.images_px.get(&label_img_key(job_id, image_id, kind)),
-                Some(ImgSlot::Ready(_))
-            )
-        })
     }
 
     /// Reset exhausted retries for this frame without replacing the editor or its draft.
@@ -474,23 +437,6 @@ impl FoloApp {
         }
     }
 
-    fn sync_editor_for_image(&mut self, job_id: &str, image: &LabelImage) {
-        let n_cls = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
-        self.label.editor.sync_image(job_id, image, n_cls, self.label.mutating);
-    }
-
-    fn reload_label_job_data(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.reload_label_images(id, cx);
-        self.reload_label_logs(id, cx);
-        self.refresh_label_jobs(cx);
-    }
-
-    fn buffer_image_event(&mut self, id: &str, ev: impl FnOnce() -> PendingImageEvent) {
-        if self.label.images_reqs.contains_key(id) {
-            self.label.pending_image_events.entry(id.to_string()).or_default().push(ev());
-        }
-    }
-
     pub(super) fn invalidate_stale_box_selection(&mut self, job_id: &str, image: &LabelImage) {
         if route_label(&self.route) != Some(job_id) {
             return;
@@ -500,12 +446,6 @@ impl FoloApp {
         }
         if self.selected_box_is(&image.id) {
             self.validate_selected_box(job_id, Some(image));
-        }
-    }
-
-    pub(super) fn upsert_label_image(&mut self, job_id: &str, image: LabelImage) {
-        if let Some(list) = self.label.images.get_mut(job_id).and_then(|l| l.ready_mut()) {
-            upsert_by_id(list, image, |i| i.id.as_str(), false);
         }
     }
 

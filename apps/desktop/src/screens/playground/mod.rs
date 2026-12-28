@@ -56,23 +56,21 @@ pub use thresholds::{
     map_per_class_to_classes, parse_thresholds_json, round_conf, thresholds_match,
 };
 
-pub(super) fn between(gap: f32) -> Div {
-    row(gap).justify_between()
-}
-pub(super) fn surface(bg: Hsla, border: Hsla, r: f32) -> Div {
-    div().surface_box(bg, border, r)
-}
-pub(super) fn section_bar(t: &Theme, py: f32) -> Div {
-    div().pad_xy(12., py).rule_b(t)
-}
-pub(super) fn toolbar_bar(t: &Theme, gap: f32) -> Div {
-    row(gap).h(px(40.)).flex_none().px(px(12.)).bg(t.bg_panel).rule_b(t)
-}
-pub(super) fn rule_v(t: &Theme) -> Div {
-    div().flex_none().w(px(1.)).h(px(16.)).bg(t.line_subtle)
-}
-pub(super) fn label_med(t: &Theme, s: impl Into<SharedString>) -> Div {
-    sm(t.text_secondary, s.into()).med()
+crate::impl_fns! {
+    pub(super) fn between(gap: f32) -> Div => row(gap).justify_between();
+    pub(super) fn surface(bg: Hsla, border: Hsla, r: f32) -> Div => div().surface_box(bg, border, r);
+    pub(super) fn section_bar(t: &Theme, py: f32) -> Div => div().pad_xy(12., py).rule_b(t);
+    pub(super) fn toolbar_bar(t: &Theme, gap: f32) -> Div => row(gap).h(px(40.)).flex_none().px(px(12.)).bg(t.bg_panel).rule_b(t);
+    pub(super) fn rule_v(t: &Theme) -> Div => div().flex_none().w(px(1.)).h(px(16.)).bg(t.line_subtle);
+    pub(super) fn label_med(t: &Theme, s: impl Into<SharedString>) -> Div => sm(t.text_secondary, s.into()).med();
+    pub(super) fn card_box(bg: Hsla, border: Hsla, pad: f32, gap: f32) -> Div => surface(bg, border, radius::MD).col().gap(px(gap)).pad(pad);
+    pub(super) fn center_box() -> Div => div().center();
+    pub(super) fn bar_4px(track: Hsla, frac: f32, fill: Hsla) -> Div => div().flex_1().h(px(4.)).rounded_full().bg(track).child(div().h_full().w(relative(frac)).rounded_full().bg(fill));
+    pub(super) fn rail_width(window: &Window) -> f32 => if window.viewport_size().width < px(1100.) { 280. } else { 320. };
+    pub(super) fn safe_score(s: f32) -> f32 => if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 };
+    pub(super) fn box_class_name(b: &ScoredBox) -> Cow<'_, str> => if b.name.trim().is_empty() { Cow::Owned(format!("class {}", b.class)) } else { Cow::Borrowed(&b.name) };
+    pub(super) fn stage_frame(t: &Theme) -> S => surface(folo_ui::transparent_black(), t.line_default, radius::LG).id("stage").grow().col().overflow_hidden();
+    pub(super) fn err_panel(t: &Theme, pad: f32, gap: f32, msg: String, hint: Option<String>, actions: AnyElement) -> El => col(gap).pad(pad).items_start().child(sm_wrap(t.danger_text, msg)).child_some(hint, |h| muted_wrap(t, h)).child(actions).any();
 }
 pub(super) use kit::muted_wrap;
 
@@ -89,132 +87,30 @@ pub(super) struct PlayExportFilter<'a> {
 }
 
 impl<'a> PlayExportFilter<'a> {
-    pub(super) fn new(
-        conf: f32,
-        per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>,
-        iou: Option<f32>,
-        class_filter: Option<u32>,
-    ) -> Self {
-        Self { conf, per_class_conf: per_class_conf.filter(|m| !m.is_empty()), iou, class_filter }
+    crate::impl_fns! {
+        pub(super) fn new(conf: f32, per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>, iou: Option<f32>, class_filter: Option<u32>) -> Self => Self { conf, per_class_conf: per_class_conf.filter(|m| !m.is_empty()), iou, class_filter };
     }
-}
-pub(super) fn card_box(bg: Hsla, border: Hsla, pad: f32, gap: f32) -> Div {
-    surface(bg, border, radius::MD).col().gap(px(gap)).pad(pad)
-}
-pub(super) fn center_box() -> Div {
-    div().center()
-}
-pub(super) fn bar_4px(track: Hsla, frac: f32, fill: Hsla) -> Div {
-    div()
-        .flex_1()
-        .h(px(4.))
-        .rounded_full()
-        .bg(track)
-        .child(div().h_full().w(relative(frac)).rounded_full().bg(fill))
-}
-pub(super) fn rail_width(window: &Window) -> f32 {
-    if window.viewport_size().width < px(1100.) { 280. } else { 320. }
-}
-pub(super) fn safe_score(s: f32) -> f32 {
-    if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 }
-}
-pub(super) fn box_class_name(b: &ScoredBox) -> Cow<'_, str> {
-    if b.name.trim().is_empty() { Cow::Owned(format!("class {}", b.class)) } else { Cow::Borrowed(&b.name) }
-}
-pub(super) fn stage_frame(t: &Theme) -> S {
-    surface(folo_ui::transparent_black(), t.line_default, radius::LG)
-        .id("stage")
-        .grow()
-        .col()
-        .overflow_hidden()
-}
-pub(super) fn err_panel(
-    t: &Theme,
-    pad: f32,
-    gap: f32,
-    msg: String,
-    hint: Option<String>,
-    actions: AnyElement,
-) -> El {
-    col(gap)
-        .pad(pad)
-        .items_start()
-        .child(sm_wrap(t.danger_text, msg))
-        .child_some(hint, |h| muted_wrap(t, h))
-        .child(actions)
-        .any()
 }
 
 impl kit::ScreenUi<'_, '_, '_, '_> {
-    fn link(
-        &mut self,
-        t: &Theme,
-        k: &'static str,
-        lbl: impl Into<SharedString>,
-        mr: f32,
-        f: impl kit::AppFn,
-    ) -> El {
-        let el =
-            hover_bg(t, div().id(k).px(px(4.)).when(mr != 0., |d| d.mr(px(mr))).child(inline_link(t, lbl)));
-        self.bind(el, k, radius::SM, f).any()
-    }
-
-    /// An export action shows its hint only when the data is available.
-    fn export_button(
-        &mut self,
-        key: &str,
-        label: &'static str,
-        icon: &'static str,
-        hint: impl kit::Str,
-        disabled: kit::Opt,
-        export: fn(&mut FoloApp, &mut Context<FoloApp>),
-    ) -> kit::S {
-        self.opt_tip(key, label, Btn::Secondary, icon, disabled, (hint, None), move |app, _, cx| {
-            export(app, cx)
-        })
+    crate::impl_fns! {
+        fn link(&mut self, t: &Theme, k: &'static str, lbl: impl Into<SharedString>, mr: f32, f: impl kit::AppFn) -> El => self.bind(hover_bg(t, div().id(k).px(px(4.)).when(mr != 0., |d| d.mr(px(mr))).child(inline_link(t, lbl))), k, radius::SM, f).any();
+        /// An export action shows its hint only when the data is available.
+        fn export_button(&mut self, key: &str, label: &'static str, icon: &'static str, hint: impl kit::Str, disabled: kit::Opt, export: fn(&mut FoloApp, &mut Context<FoloApp>)) -> kit::S => self.opt_tip(key, label, Btn::Secondary, icon, disabled, (hint, None), move |app, _, cx| export(app, cx));
     }
 }
 
 impl FoloApp {
-    pub(super) fn play_compare_on(&self) -> bool {
-        self.play_compare.enabled && self.store.models.ready().is_none_or(|m| !m.is_empty())
-    }
-    pub(super) fn play_stage_width(&self, window: &Window) -> f32 {
-        (self.content_width(window) - rail_width(window) - 18.).max(0.)
-    }
-    /// Borrow the settings used to validate, filter and export Model A batch results.
-    pub(crate) fn batch_view(&self) -> BatchView<'_> {
-        BatchView {
-            batch: &self.play_batch,
-            model_id: self.play_model.as_deref(),
-            iou: self.play_iou_setting(),
-            target: self.play_target,
-            conf: self.play_conf,
-            per_class: &self.play_thresholds.per_class,
-            class: self.play_class,
-            e2e: self.play_shown_model().is_some_and(|m| self.model_e2e(m)),
-        }
-    }
-    pub(super) fn play_filter_a<'a>(&self, boxes: &'a [ScoredBox], class: Option<u32>) -> Vec<&'a ScoredBox> {
-        filter_detections_with_per_class(boxes, self.play_conf, &self.play_thresholds.per_class, class)
-    }
-    pub(super) fn hover_slot(&mut self, is_b: bool) -> (&mut Option<usize>, &mut bool) {
-        if is_b {
-            (&mut self.play_compare.hover_b, &mut self.play_compare.hover_b_from_stage)
-        } else {
-            (&mut self.play_hover, &mut self.play_hover_from_stage)
-        }
-    }
-
-    /// Keeps keyboard focus continuous when a control switches between enabled and `-disabled`.
-    pub(super) fn sync_disabled_focus(
-        &self,
-        key: &'static str,
-        enabled: bool,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        kit::sync_disabled_focus(self, key, !enabled, w, cx);
+    crate::impl_fns! {
+        pub(super) fn play_compare_on(&self) -> bool => self.play_compare.enabled && self.store.models.ready().is_none_or(|m| !m.is_empty());
+        pub(super) fn play_stage_width(&self, window: &Window) -> f32 => (self.content_width(window) - rail_width(window) - 18.).max(0.);
+        /// Borrow the settings used to validate, filter and export Model A batch results.
+        pub(crate) fn batch_view(&self) -> BatchView<'_> => BatchView { batch: &self.play_batch, model_id: self.play_model.as_deref(), iou: self.play_iou_setting(), target: self.play_target, conf: self.play_conf, per_class: &self.play_thresholds.per_class, class: self.play_class, e2e: self.play_shown_model().is_some_and(|m| self.model_e2e(m)) };
+        pub(super) fn play_filter_a<'a>(&self, boxes: &'a [ScoredBox], class: Option<u32>) -> Vec<&'a ScoredBox> => filter_detections_with_per_class(boxes, self.play_conf, &self.play_thresholds.per_class, class);
+        pub(super) fn hover_slot(&mut self, is_b: bool) -> (&mut Option<usize>, &mut bool) => if is_b { (&mut self.play_compare.hover_b, &mut self.play_compare.hover_b_from_stage) } else { (&mut self.play_hover, &mut self.play_hover_from_stage) };
+        /// Keeps keyboard focus continuous when a control switches between enabled and `-disabled`.
+        pub(super) fn sync_disabled_focus(&self, key: &'static str, enabled: bool, w: &mut Window, cx: &mut Cx<'_>) => kit::sync_disabled_focus(self, key, !enabled, w, cx);
+        pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> El => sm(t.text_tertiary, format!("{} · {} px{}", self.store.model_arch(m).as_str(), m.imgsz, model_storage(m).map_or(String::new(), |s| format!(" · {s}")))).any();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,11 +150,6 @@ impl FoloApp {
                 },
             )
             .any()
-    }
-
-    pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> El {
-        let st = model_storage(m).map_or(String::new(), |s| format!(" · {s}"));
-        sm(t.text_tertiary, format!("{} · {} px{st}", self.store.model_arch(m).as_str(), m.imgsz)).any()
     }
 
     /// Shared `Boxes` / `Labels` overlay toggle bar for Single and Compare rails.
@@ -393,11 +284,11 @@ pub(super) mod test_util {
     use crate::app::Route;
     use crate::app::test_helpers::{AppHarness, mk_batch_res, mk_pred, mk_scored};
 
-    pub(super) fn sbox(class: u32, name: &str, score: f32) -> ScoredBox {
-        mk_scored(class, name, score, 10., 10., 50., 50.)
-    }
-    pub(super) fn sbox_rect(class: u32, name: &str, score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox {
-        mk_scored(class, name, score, x1, y1, x2, y2)
+    crate::impl_fns! {
+        pub(super) fn sbox(class: u32, name: &str, score: f32) -> ScoredBox => mk_scored(class, name, score, 10., 10., 50., 50.);
+        pub(super) fn sbox_rect(class: u32, name: &str, score: f32, [x1, y1, x2, y2]: [f32; 4]) -> ScoredBox => mk_scored(class, name, score, x1, y1, x2, y2);
+        pub(super) fn batch_result(model_id: &str, iou: f32, floor: f32, boxes: Vec<ScoredBox>) -> BatchItemResult => mk_batch_res(model_id, 640, 480, iou, floor, Default::default(), boxes);
+        pub(super) fn batch_done(name: &str, boxes: Vec<ScoredBox>) -> PlayBatchItem => PlayBatchItem { name: name.to_string().into(), source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: name.into() }, status: BatchItemStatus::Done(Box::new(batch_result("m_1", 0.7, 0.05, boxes))) };
     }
     pub(super) fn fake_pred(model_id: &str, total_ms: f64, boxes: Vec<ScoredBox>) -> PredictResponse {
         let mut p = mk_pred(model_id, 640, 480, boxes);
@@ -408,21 +299,6 @@ pub(super) mod test_util {
             total_ms,
         };
         p
-    }
-    pub(super) fn batch_result(
-        model_id: &str,
-        iou: f32,
-        floor: f32,
-        boxes: Vec<ScoredBox>,
-    ) -> BatchItemResult {
-        mk_batch_res(model_id, 640, 480, iou, floor, Default::default(), boxes)
-    }
-    pub(super) fn batch_done(name: &str, boxes: Vec<ScoredBox>) -> PlayBatchItem {
-        PlayBatchItem {
-            name: name.to_string().into(),
-            source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: name.into() },
-            status: BatchItemStatus::Done(Box::new(batch_result("m_1", 0.7, 0.05, boxes))),
-        }
     }
     pub(super) fn open_compare_sample(first_image: bool) -> AppHarness {
         let mut h = AppHarness::open();

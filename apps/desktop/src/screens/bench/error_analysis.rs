@@ -12,29 +12,16 @@ pub(crate) trait DetBox {
     fn rect(&self) -> (f32, f32, f32, f32);
 }
 
-impl DetBox for BenchDetection {
-    fn class(&self) -> u32 {
-        self.class
-    }
-    fn score(&self) -> f32 {
-        self.score
-    }
-    fn rect(&self) -> (f32, f32, f32, f32) {
-        (self.x1, self.y1, self.x2, self.y2)
-    }
+macro_rules! impl_det_box {
+    ($($t:ty),+) => {$(impl DetBox for $t {
+        crate::impl_fns! {
+            fn class(&self) -> u32 => self.class;
+            fn score(&self) -> f32 => self.score;
+            fn rect(&self) -> (f32, f32, f32, f32) => (self.x1, self.y1, self.x2, self.y2);
+        }
+    })+};
 }
-
-impl DetBox for ScoredBox {
-    fn class(&self) -> u32 {
-        self.class
-    }
-    fn score(&self) -> f32 {
-        self.score
-    }
-    fn rect(&self) -> (f32, f32, f32, f32) {
-        (self.x1, self.y1, self.x2, self.y2)
-    }
-}
+impl_det_box!(BenchDetection, ScoredBox);
 
 /// IoU threshold used for matching predictions to ground truth (matches `folo-bench` outcome rules).
 pub const MATCH_IOU_THRESHOLD: f64 = 0.50;
@@ -53,13 +40,8 @@ pub enum EntryImageFilter {
 }
 
 impl EntryImageFilter {
-    fn matches(self, st: &ImageErrorStats) -> bool {
-        match self {
-            Self::All => true,
-            Self::MissedGt => st.fn_count > 0,
-            Self::FalsePositives => st.fp > 0,
-            Self::HasErrors => st.has_errors(),
-        }
+    crate::impl_fns! {
+        fn matches(self, st: &ImageErrorStats) -> bool => match self { Self::All => true, Self::MissedGt => st.fn_count > 0, Self::FalsePositives => st.fp > 0, Self::HasErrors => st.has_errors() };
     }
 }
 
@@ -80,17 +62,11 @@ pub enum EntryImageOrder {
 }
 
 impl EntryImageOrder {
-    /// Server-side sort parameter to request for this ordering.
-    pub fn server_sort(self) -> crate::bench::ImageSort {
-        match self {
-            Self::InOrder => crate::bench::ImageSort::Order,
-            _ => crate::bench::ImageSort::Worst,
-        }
-    }
-
-    /// True when this order re-sorts only the loaded prefix client-side.
-    pub fn is_client_subsort(self) -> bool {
-        matches!(self, Self::MostFn | Self::MostFp | Self::LowestIou)
+    crate::impl_fns! {
+        /// Server-side sort parameter to request for this ordering.
+        pub fn server_sort(self) -> crate::bench::ImageSort => match self { Self::InOrder => crate::bench::ImageSort::Order, _ => crate::bench::ImageSort::Worst };
+        /// True when this order re-sorts only the loaded prefix client-side.
+        pub fn is_client_subsort(self) -> bool => matches!(self, Self::MostFn | Self::MostFp | Self::LowestIou);
     }
 }
 
@@ -102,8 +78,8 @@ pub enum DetMatch {
 }
 
 impl DetMatch {
-    pub fn is_tp(self) -> bool {
-        matches!(self, Self::Tp { .. })
+    crate::impl_fns! {
+        pub fn is_tp(self) -> bool => matches!(self, Self::Tp { .. });
     }
 }
 
@@ -121,11 +97,9 @@ pub struct ImageErrorStats {
 }
 
 impl ImageErrorStats {
-    pub fn total_errors(&self) -> u32 {
-        self.fp.saturating_add(self.fn_count)
-    }
-    pub fn has_errors(&self) -> bool {
-        self.fp > 0 || self.fn_count > 0
+    crate::impl_fns! {
+        pub fn total_errors(&self) -> u32 => self.fp.saturating_add(self.fn_count);
+        pub fn has_errors(&self) -> bool => self.fp > 0 || self.fn_count > 0;
     }
 }
 
@@ -139,17 +113,14 @@ pub struct FilterCounts {
 }
 
 impl FilterCounts {
-    fn record(&mut self, st: &ImageErrorStats) {
-        self.all += 1;
-        self.missed_gt += usize::from(st.fn_count > 0);
-        self.false_positives += usize::from(st.fp > 0);
-        self.has_errors += usize::from(st.has_errors());
+    crate::impl_fns! {
+        fn record(&mut self, st: &ImageErrorStats) => { self.all += 1; self.missed_gt += usize::from(st.fn_count > 0); self.false_positives += usize::from(st.fp > 0); self.has_errors += usize::from(st.has_errors()); };
     }
 }
 
-#[inline]
-fn valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
-    x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1
+crate::impl_fns! {
+    #[inline]
+    fn valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool => x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1;
 }
 
 /// Axis-aligned Intersection-over-Union in `f64` matching `folo-bench::score::iou_with_areas`.
@@ -244,25 +215,20 @@ pub(crate) fn analyze_boxes<D: DetBox>(
     }
 }
 
-/// Classifies every detection (TP/FP) and ground-truth box (matched/FN) in `im` using `folo-bench`'s
-/// exact greedy highest-confidence same-class matching at IoU ≥ 0.50 (`f64` IoU, `>=` tie-break).
-pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats {
-    analyze_boxes(&im.image.boxes, &im.detections, None)
-}
-
-/// Returns whether an entry image matches `filter` (shared by rendering and `Esc` handling).
-pub fn entry_image_matches_filter(im: &BenchEntryImage, filter: EntryImageFilter) -> bool {
-    filter == EntryImageFilter::All || filter.matches(&analyze_entry_image(im))
-}
-
-/// Counts how many loaded images match each error-analysis filter chip.
-#[cfg(test)]
-pub fn count_filter_matches(images: &[BenchEntryImage]) -> FilterCounts {
-    let mut counts = FilterCounts::default();
-    for im in images {
-        counts.record(&analyze_entry_image(im));
-    }
-    counts
+crate::impl_fns! {
+    /// Classifies every detection (TP/FP) and ground-truth box (matched/FN) in `im` using `folo-bench`'s
+    /// exact greedy highest-confidence same-class matching at IoU ≥ 0.50 (`f64` IoU, `>=` tie-break).
+    pub fn analyze_entry_image(im: &BenchEntryImage) -> ImageErrorStats => analyze_boxes(&im.image.boxes, &im.detections, None);
+    /// Returns whether an entry image matches `filter` (shared by rendering and `Esc` handling).
+    pub fn entry_image_matches_filter(im: &BenchEntryImage, filter: EntryImageFilter) -> bool => filter == EntryImageFilter::All || filter.matches(&analyze_entry_image(im));
+    /// Counts how many loaded images match each error-analysis filter chip.
+    #[cfg(test)]
+    pub fn count_filter_matches(images: &[BenchEntryImage]) -> FilterCounts => { let mut c = FilterCounts::default(); images.iter().for_each(|im| c.record(&analyze_entry_image(im))); c };
+    /// Counts how many already-analyzed images match each error-analysis filter chip.
+    pub fn count_analyzed_filters(analyzed: &[(usize, &BenchEntryImage, ImageErrorStats)]) -> FilterCounts => { let mut c = FilterCounts::default(); analyzed.iter().for_each(|(_, _, st)| c.record(st)); c };
+    /// Filters and sorts loaded entry images according to `filter` and `order`.
+    #[cfg(test)]
+    pub fn filter_and_sort_entry_images(images: &[BenchEntryImage], filter: EntryImageFilter, order: EntryImageOrder) -> Vec<(usize, &BenchEntryImage, ImageErrorStats)> => filter_and_sort_analyzed(images.iter().enumerate().map(|(i, im)| (i, im, analyze_entry_image(im))).collect(), filter, order);
 }
 
 /// Filters and sorts already-analyzed entry images according to `filter` and `order`.
@@ -294,36 +260,14 @@ pub fn filter_and_sort_analyzed(
     out
 }
 
-/// Counts how many already-analyzed images match each error-analysis filter chip.
-pub fn count_analyzed_filters(analyzed: &[(usize, &BenchEntryImage, ImageErrorStats)]) -> FilterCounts {
-    let mut counts = FilterCounts::default();
-    for (_, _, st) in analyzed {
-        counts.record(st);
-    }
-    counts
-}
-
-/// Filters and sorts loaded entry images according to `filter` and `order`.
-#[cfg(test)]
-pub fn filter_and_sort_entry_images(
-    images: &[BenchEntryImage],
-    filter: EntryImageFilter,
-    order: EntryImageOrder,
-) -> Vec<(usize, &BenchEntryImage, ImageErrorStats)> {
-    let analyzed = images.iter().enumerate().map(|(i, im)| (i, im, analyze_entry_image(im))).collect();
-    filter_and_sort_analyzed(analyzed, filter, order)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::{BBox, BenchDetection, BenchImage};
 
-    fn gt(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-        BBox { class, x1, y1, x2, y2 }
-    }
-    fn det(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetection {
-        BenchDetection { class, score, x1, y1, x2, y2 }
+    crate::impl_fns! {
+        fn gt(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
+        fn det(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetection => BenchDetection { class, score, x1, y1, x2, y2 };
     }
     fn entry_img(id: &str, boxes: Vec<BBox>, detections: Vec<BenchDetection>) -> BenchEntryImage {
         let mut im = BenchEntryImage {

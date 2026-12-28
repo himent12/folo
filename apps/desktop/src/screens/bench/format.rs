@@ -15,29 +15,35 @@ fn axis_labels(a: BenchAxis) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-/// An axis's short name, as the leaderboard heads its column.
-pub fn axis_short(a: BenchAxis) -> &'static str {
-    axis_labels(a).0
-}
-/// An axis's compact label for narrow leaderboard widths so all five axes and actions stay visible.
-pub fn axis_compact(a: BenchAxis) -> &'static str {
-    axis_labels(a).1
-}
-/// An axis's full name.
-pub fn axis_name(a: BenchAxis) -> &'static str {
-    axis_labels(a).2
-}
-/// A score axis on Studio’s 0–1 scale, or “–” if it was not measured.
-pub fn axis_text(v: Option<f32>) -> String {
-    v.filter(|v| v.is_finite()).map_or_else(|| "–".into(), |v| format!("{:.2}", v.clamp(0., 1.)))
-}
-/// A score on its 0–100 scale as the leaderboard shows it: 53.4.
-pub fn score_text(total: f32) -> String {
-    format!("{total:.1}")
-}
-/// A share as a percentage: 0.834 → "83%".
-pub fn pct(v: f32) -> String {
-    format!("{:.0}%", (v * 100.).clamp(0., 100.))
+crate::impl_fns! {
+    /// An axis's short name, as the leaderboard heads its column.
+    pub fn axis_short(a: BenchAxis) -> &'static str => axis_labels(a).0;
+    /// An axis's compact label for narrow leaderboard widths so all five axes and actions stay visible.
+    pub fn axis_compact(a: BenchAxis) -> &'static str => axis_labels(a).1;
+    /// An axis's full name.
+    pub fn axis_name(a: BenchAxis) -> &'static str => axis_labels(a).2;
+    /// A score axis on Studio’s 0–1 scale, or “–” if it was not measured.
+    pub fn axis_text(v: Option<f32>) -> String => v.filter(|v| v.is_finite()).map_or_else(|| "–".into(), |v| format!("{:.2}", v.clamp(0., 1.)));
+    /// A score on its 0–100 scale as the leaderboard shows it: 53.4.
+    pub fn score_text(total: f32) -> String => format!("{total:.1}");
+    /// A share as a percentage: 0.834 → "83%".
+    pub fn pct(v: f32) -> String => format!("{:.0}%", (v * 100.).clamp(0., 100.));
+    /// A coding agent's product name.
+    pub fn agent_name(a: LabelAgentId) -> &'static str => match a { LabelAgentId::Claude => "Claude Code", LabelAgentId::Codex => "Codex", LabelAgentId::Antigravity => "Antigravity" };
+    /// True when `b` was created from a server-side generated synthetic scene source.
+    pub fn is_generated_bench(b: &Bench) -> bool => crate::bench::is_generated_source(&b.source);
+    /// How far a running entry is, 0..=1.
+    pub fn entry_frac(e: &BenchEntry) -> f32 => if e.progress.total == 0 { 0. } else { (e.progress.done as f32 / e.progress.total as f32).clamp(0., 1.) };
+    /// An entry's best-F1 confidence, `None` when its F1 is 0 at every confidence.
+    pub fn best_f1_conf(a: &BenchAccuracy) -> Option<f32> => (a.f1 > 0.).then_some(a.best_conf);
+    /// The label of an entry's precision, recall and F1: where they were read.
+    pub fn prf_label(a: &BenchAccuracy) -> String => best_f1_conf(a).map_or_else(|| "P · R · F1 (F1 is 0 at every confidence)".into(), |c| format!("P · R · F1 at {}", fmt_conf(c)));
+    /// Why an entry is partial, in a sentence (the "partial" badge's tooltip).
+    pub fn partial_why(e: &BenchEntry, b: &Bench) -> String => format!("Partial: {}. It compares only loosely with complete entries.", partial_reasons(e, b).join(", "));
+    /// Why an entry has no calibration, in a few words (the Calibration tile and panel header).
+    pub fn calibration_none(e: &BenchEntry) -> String => match (&e.contestant, e.scored) { (_, true) => format!("none reached {CALIBRATION_FLOOR}"), (BenchContestant::Agent { .. }, false) => "no confidences".into(), (_, false) => "confidences not used".into() };
+    /// The same in a sentence, in Studio's words (`axisWhyNot`).
+    pub fn calibration_why_not(e: &BenchEntry) -> String => match (&e.contestant, e.scored) { (_, true) => format!("No detection on the unchanged images reached confidence {CALIBRATION_FLOOR}."), (BenchContestant::Agent { .. }, false) => "This agent entry did not report confidences on its detections, so there is nothing to calibrate.".into(), (_, false) => "It was added as giving no confidences, so any scores in its predictions were not used.".into() };
 }
 
 /// Who an entry is, in a few words: "folo-n · 640 px", "Claude Code · sonnet", "External model".
@@ -54,20 +60,6 @@ pub fn contestant_line(e: &BenchEntry) -> String {
     }
 }
 
-/// A coding agent's product name.
-pub fn agent_name(a: LabelAgentId) -> &'static str {
-    match a {
-        LabelAgentId::Claude => "Claude Code",
-        LabelAgentId::Codex => "Codex",
-        LabelAgentId::Antigravity => "Antigravity",
-    }
-}
-
-/// True when `b` was created from a server-side generated synthetic scene source.
-pub fn is_generated_bench(b: &Bench) -> bool {
-    crate::bench::is_generated_source(&b.source)
-}
-
 /// Where a benchmark's images came from: "shapes-1k · val", "rejects · labeling job", or generated.
 pub fn source_line(b: &Bench) -> String {
     if is_generated_bench(b) {
@@ -79,11 +71,6 @@ pub fn source_line(b: &Bench) -> String {
         }
         BenchSource::LabelJob { .. } => format!("{} · labeling job", b.source_name),
     }
-}
-
-/// How far a running entry is, 0..=1.
-pub fn entry_frac(e: &BenchEntry) -> f32 {
-    if e.progress.total == 0 { 0. } else { (e.progress.done as f32 / e.progress.total as f32).clamp(0., 1.) }
 }
 
 /// A loop's accuracy from its teacher to its latest graded student.
@@ -118,26 +105,13 @@ pub fn ranks(b: &Bench, entries: &[BenchEntry]) -> Vec<Option<usize>> {
 }
 
 impl FoloApp {
-    /// A condition's display name from the catalog ("Low contrast"), its id until the catalog is in.
-    pub fn bench_condition_name(&self, id: &str) -> String {
-        self.bench
-            .catalog
-            .ready()
-            .and_then(|c| c.conditions.iter().find(|x| x.id == id))
-            .map_or_else(|| id.into(), |c| c.name.clone())
-    }
-    /// The display name of a benchmark (its id until the list is in).
-    pub fn bench_name(&self, id: &str) -> String {
-        self.bench_ready(id).map_or_else(|| id.into(), |b| b.name.clone())
-    }
-    /// The display name of an entry (its id until the leaderboard is in).
-    pub fn bench_entry_name(&self, bench: &str, entry: &str) -> String {
-        self.bench
-            .entries
-            .get(bench)
-            .and_then(|l| l.ready())
-            .and_then(|l| l.iter().find(|e| e.id == entry))
-            .map_or_else(|| entry.into(), |e| e.name.clone())
+    crate::impl_fns! {
+        /// A condition's display name from the catalog ("Low contrast"), its id until the catalog is in.
+        pub fn bench_condition_name(&self, id: &str) -> String => self.bench.catalog.ready().and_then(|c| c.conditions.iter().find(|x| x.id == id)).map_or_else(|| id.into(), |c| c.name.clone());
+        /// The display name of a benchmark (its id until the list is in).
+        pub fn bench_name(&self, id: &str) -> String => self.bench_ready(id).map_or_else(|| id.into(), |b| b.name.clone());
+        /// The display name of an entry (its id until the leaderboard is in).
+        pub fn bench_entry_name(&self, bench: &str, entry: &str) -> String => self.bench.entries.get(bench).and_then(|l| l.ready()).and_then(|l| l.iter().find(|e| e.id == entry)).map_or_else(|| entry.into(), |e| e.name.clone());
     }
 }
 
@@ -167,19 +141,6 @@ pub fn plan_intro(designed_by: Option<&str>, plan: &BenchPlan, default_len: Opti
         (None, Some(origin)) if plan.conditions.is_empty() => origin.into(),
         (None, Some(origin)) => format!("{origin} {SAME_WAY}"),
         (None, None) => SAME_WAY.into(),
-    }
-}
-
-/// An entry's best-F1 confidence, `None` when its F1 is 0 at every confidence.
-pub fn best_f1_conf(a: &BenchAccuracy) -> Option<f32> {
-    (a.f1 > 0.).then_some(a.best_conf)
-}
-
-/// The label of an entry's precision, recall and F1: where they were read.
-pub fn prf_label(a: &BenchAccuracy) -> String {
-    match best_f1_conf(a) {
-        Some(c) => format!("P · R · F1 at {}", fmt_conf(c)),
-        None => "P · R · F1 (F1 is 0 at every confidence)".into(),
     }
 }
 
@@ -213,34 +174,6 @@ pub fn partial_reasons(e: &BenchEntry, b: &Bench) -> Vec<String> {
         out.push("some conditions left out".into());
     }
     out
-}
-
-/// Why an entry is partial, in a sentence (the "partial" badge's tooltip).
-pub fn partial_why(e: &BenchEntry, b: &Bench) -> String {
-    format!("Partial: {}. It compares only loosely with complete entries.", partial_reasons(e, b).join(", "))
-}
-
-/// Why an entry has no calibration, in a few words (the Calibration tile and panel header).
-pub fn calibration_none(e: &BenchEntry) -> String {
-    match (&e.contestant, e.scored) {
-        (_, true) => format!("none reached {CALIBRATION_FLOOR}"),
-        (BenchContestant::Agent { .. }, false) => "no confidences".into(),
-        (_, false) => "confidences not used".into(),
-    }
-}
-
-/// The same in a sentence, in Studio's words (`axisWhyNot`).
-pub fn calibration_why_not(e: &BenchEntry) -> String {
-    match (&e.contestant, e.scored) {
-        (_, true) => format!("No detection on the unchanged images reached confidence {CALIBRATION_FLOOR}."),
-        (BenchContestant::Agent { .. }, false) => {
-            "This agent entry did not report confidences on its detections, so there is nothing to calibrate."
-                .into()
-        }
-        (_, false) => {
-            "It was added as giving no confidences, so any scores in its predictions were not used.".into()
-        }
-    }
 }
 
 /// What the images panel shows of a scored entry's detections, from the confidence its images were taken at.

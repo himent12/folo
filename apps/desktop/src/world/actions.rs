@@ -13,28 +13,16 @@ use crate::ui::Tone;
 
 use super::state::{WorldBranchPreview, WorldRolloutView, WorldTab, is_world_vae};
 
-/// Extracts the frame cache key `{key}` from a session frame URL `/api/world/sessions/{id}/frames/{key}`.
-pub fn frame_key_from_url(url: &str) -> Option<String> {
-    url.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_string)
-}
-
-/// Snaps a model's default denoise steps to the discrete Playground selector options `{1, 2, 4}`.
-pub(super) fn snap_denoise_steps(steps: u32) -> u32 {
-    if steps <= 1 {
-        1
-    } else if steps <= 2 {
-        2
-    } else {
-        4
-    }
-}
-
-/// Maps an unknown/forward-compat ODE solver to `Euler` before sending requests to the server.
-pub(super) fn sanitize_solver(solver: WorldOdeSolver) -> WorldOdeSolver {
-    match solver {
-        WorldOdeSolver::Unknown => WorldOdeSolver::Euler,
-        other => other,
-    }
+crate::impl_fns! {
+    /// Extracts the frame cache key `{key}` from a session frame URL `/api/world/sessions/{id}/frames/{key}`.
+    pub fn frame_key_from_url(url: &str) -> Option<String> => url.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_string);
+    /// Snaps a model's default denoise steps to the discrete Playground selector options `{1, 2, 4}`.
+    pub(super) fn snap_denoise_steps(steps: u32) -> u32 => if steps <= 1 { 1 } else if steps <= 2 { 2 } else { 4 };
+    /// Maps an unknown/forward-compat ODE solver to `Euler` before sending requests to the server.
+    pub(super) fn sanitize_solver(solver: WorldOdeSolver) -> WorldOdeSolver => match solver { WorldOdeSolver::Unknown => WorldOdeSolver::Euler, other => other };
+    fn spawn_delete_world_session(api: Arc<dyn Backend>, id: String, cx: &mut Context<FoloApp>) => cx.background_executor().spawn(async move { let _ = api.world_delete_session(&id); }).detach();
+    fn infer_env_name(name: &str, continuous: bool) -> &'static str => { let l = name.to_ascii_lowercase(); if l.contains("breakout") { "breakout" } else if l.contains("drive") || continuous { "drive" } else { "arena" } };
+    fn infer_env_for_model(model: &WorldModel) -> &'static str => infer_env_name(&model.name, matches!(model.action_space, WorldActionSpace::Continuous { .. }));
 }
 
 /// RAII adoption guard for a newly created server session.
@@ -131,59 +119,22 @@ fn decode_session_frame(
         .ok_or_else(|| ApiError::new("bad_response", "Couldn’t display the current frame."))
 }
 
-fn spawn_delete_world_session(api: Arc<dyn Backend>, id: String, cx: &mut Context<FoloApp>) {
-    cx.background_executor()
-        .spawn(async move {
-            let _ = api.world_delete_session(&id);
-        })
-        .detach();
-}
-
-fn infer_env_name(name: &str, continuous: bool) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("breakout") {
-        "breakout"
-    } else if lower.contains("drive") || continuous {
-        "drive"
-    } else {
-        "arena"
-    }
-}
-
-fn infer_env_for_model(model: &WorldModel) -> &'static str {
-    infer_env_name(&model.name, matches!(model.action_space, WorldActionSpace::Continuous { .. }))
-}
-
 impl FoloApp {
-    /// True when the connected server advertises the `world_models` feature.
-    pub fn world_on(&self) -> bool {
-        self.store.has_feature(FEATURE_WORLD_MODELS)
-    }
-
-    /// True when server capabilities explicitly advertise mixed precision (AMP) support.
-    pub fn world_amp_available(&self) -> bool {
-        self.store.capabilities.as_ref().is_some_and(|c| c.amp.available)
-    }
-
-    fn world_take_session_handle(&mut self) -> Option<(String, Arc<dyn Backend>)> {
-        let sess = self.world.session.take();
-        let backend = self.world.session_backend.take();
-        sess.map(|s| (s.id, backend.unwrap_or_else(|| self.store.api.clone())))
-    }
-
-    fn world_reset_step_stats(&mut self, done: Option<bool>) {
-        self.world.last_reward = None;
-        self.world.last_done = done;
-        self.world.last_latency_ms = None;
-        self.world.latency_history.clear();
-        self.world.reward_history.clear();
-    }
-
-    fn world_sanitize_sampling(&mut self) -> (WorldOdeSolver, u32) {
-        let solver = sanitize_solver(self.world.solver);
-        let steps = snap_denoise_steps(self.world.denoise_steps);
-        (self.world.solver, self.world.denoise_steps) = (solver, steps);
-        (solver, steps)
+    crate::impl_fns! {
+        /// True when the connected server advertises the `world_models` feature.
+        pub fn world_on(&self) -> bool => self.store.has_feature(FEATURE_WORLD_MODELS);
+        /// True when server capabilities explicitly advertise mixed precision (AMP) support.
+        pub fn world_amp_available(&self) -> bool => self.store.capabilities.as_ref().is_some_and(|c| c.amp.available);
+        fn world_take_session_handle(&mut self) -> Option<(String, Arc<dyn Backend>)> => { let sess = self.world.session.take(); let backend = self.world.session_backend.take(); sess.map(|s| (s.id, backend.unwrap_or_else(|| self.store.api.clone()))) };
+        fn world_reset_step_stats(&mut self, done: Option<bool>) => { (self.world.last_reward, self.world.last_done, self.world.last_latency_ms) = (None, done, None); self.world.latency_history.clear(); self.world.reward_history.clear(); };
+        fn world_sanitize_sampling(&mut self) -> (WorldOdeSolver, u32) => { let (s, d) = (sanitize_solver(self.world.solver), snap_denoise_steps(self.world.denoise_steps)); (self.world.solver, self.world.denoise_steps) = (s, d); (s, d) };
+        fn world_drop_textures(&mut self, cx: &mut Cx<'_>) => for img in self.world.take_textures() { cx.drop_image(img, None); };
+        fn world_drop_rollout_textures(&mut self, cx: &mut Cx<'_>) => for img in self.world.take_rollout_textures() { cx.drop_image(img, None); };
+        pub fn after_world_navigate(&mut self) => if self.route != Route::World { (self.world.synth_form, self.world.new_run_form) = (None, None); };
+        /// Polls `world_runs` in place while any run is active; refreshes metrics for active or newly
+        /// finished runs and refreshes `world.models` when any run transitions to a terminal state.
+        pub fn poll_world_active_runs(&mut self, cx: &mut Cx<'_>) => if self.world.has_active_run() { self.refresh_world_runs(cx); };
+        pub fn world_open_model_in_playground(&mut self, model_id: String, cx: &mut Cx<'_>) => { self.world_select_model(model_id, cx); self.world.tab = WorldTab::Playground; self.world_start_session(cx); };
     }
 
     fn world_begin_session_op(&mut self, clear_rollout: bool) -> (u64, u64) {
@@ -215,12 +166,6 @@ impl FoloApp {
         }
     }
 
-    fn world_drop_textures(&mut self, cx: &mut Cx<'_>) {
-        for img in self.world.take_textures() {
-            cx.drop_image(img, None);
-        }
-    }
-
     fn fetch_world<T: Send + 'static>(
         &mut self,
         cx: &mut Cx<'_>,
@@ -245,12 +190,6 @@ impl FoloApp {
         if slot(&mut self.world).needs_fetch() {
             *slot(&mut self.world) = Load::Loading;
             self.fetch_world(cx, call, on_done);
-        }
-    }
-
-    fn world_drop_rollout_textures(&mut self, cx: &mut Cx<'_>) {
-        for img in self.world.take_rollout_textures() {
-            cx.drop_image(img, None);
         }
     }
 
@@ -326,13 +265,6 @@ impl FoloApp {
         }
     }
 
-    pub fn after_world_navigate(&mut self) {
-        if self.route != Route::World {
-            self.world.synth_form = None;
-            self.world.new_run_form = None;
-        }
-    }
-
     /// Loads envs, datasets, runs, and models once the server advertises `world_models`.
     pub fn ensure_world(&mut self, cx: &mut Cx<'_>) {
         if !self.world_on() || self.hold_loading {
@@ -393,14 +325,6 @@ impl FoloApp {
             self.poll_world_active_runs(cx);
         }
         self.rl_tick(tick, cx)
-    }
-
-    /// Polls `world_runs` in place while any run is active; refreshes metrics for active or newly
-    /// finished runs and refreshes `world.models` when any run transitions to a terminal state.
-    pub fn poll_world_active_runs(&mut self, cx: &mut Cx<'_>) {
-        if self.world.has_active_run() {
-            self.refresh_world_runs(cx);
-        }
     }
 
     /// Refresh the run list without discarding usable rows while the request is pending.
@@ -552,12 +476,6 @@ impl FoloApp {
             self.world.reset_continuous_for(&m.action_space);
         }
         cx.notify();
-    }
-
-    pub fn world_open_model_in_playground(&mut self, model_id: String, cx: &mut Cx<'_>) {
-        self.world_select_model(model_id, cx);
-        self.world.tab = WorldTab::Playground;
-        self.world_start_session(cx);
     }
 
     /// Opens a running or completed world training run's checkpoint (`best` or `last`) directly in

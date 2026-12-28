@@ -145,12 +145,13 @@ impl WindowInner {
         inner
     }
 
-    pub fn call_cb<C: ?Sized, R>(
-        &self,
-        slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>,
-        f: impl FnOnce(&mut Box<C>) -> R,
-    ) -> Option<R> {
-        with_slot(&self.callbacks, slot, f)
+    crate::impl_fns! {
+        pub fn call_cb[C: ?Sized, R, F: FnOnce(&mut Box<C>) -> R](&self, slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>, f: F) -> Option<R> => with_slot(&self.callbacks, slot, f);
+        pub fn scale_factor(&self) -> f32 => self.state.borrow().scale_factor;
+        pub fn content_size(&self) -> Size<Pixels> => { let (scale, inner) = (self.window.scale_factor() as f32, self.window.inner_size()); size(px(inner.width as f32 / scale), px(inner.height as f32 / scale)) };
+        pub fn dispatch(&self, input: PlatformInput) -> DispatchEventResult => self.call_cb(|c| &mut c.input, |cb| cb(input)).unwrap_or(DispatchEventResult { propagate: true, default_prevented: false });
+        pub fn with_input_handler[R, F: FnOnce(&mut dyn PlatformInputHandler) -> R](&self, f: F) -> Option<R> => with_slot(&self.input_handler, |s| s, |h| f(h.as_mut()));
+        pub fn set_ime_area(&self, bounds: Bounds<Pixels>) => self.window.set_ime_cursor_area(LogicalPosition::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)), LogicalSize::new(f32::from(bounds.size.width), f32::from(bounds.size.height)));
     }
 
     pub fn update_frame_interval(&self) {
@@ -163,10 +164,6 @@ impl WindowInner {
         self.state.borrow_mut().frame_interval = Duration::from_secs_f64(1000.0 / mhz as f64);
     }
 
-    pub fn scale_factor(&self) -> f32 {
-        self.state.borrow().scale_factor
-    }
-
     pub fn outer_bounds(&self) -> Bounds<Pixels> {
         let scale = self.window.scale_factor() as f32;
         let origin = self.window.outer_position().map_or_else(
@@ -175,11 +172,6 @@ impl WindowInner {
         );
         let outer = self.window.outer_size();
         Bounds::new(origin, size(px(outer.width as f32 / scale), px(outer.height as f32 / scale)))
-    }
-
-    pub fn content_size(&self) -> Size<Pixels> {
-        let (scale, inner) = (self.window.scale_factor() as f32, self.window.inner_size());
-        size(px(inner.width as f32 / scale), px(inner.height as f32 / scale))
     }
 
     pub fn track_restore_bounds(&self) {
@@ -192,15 +184,6 @@ impl WindowInner {
         {
             state.restore_bounds = bounds;
         }
-    }
-
-    pub fn dispatch(&self, input: PlatformInput) -> DispatchEventResult {
-        self.call_cb(|c| &mut c.input, |cb| cb(input))
-            .unwrap_or(DispatchEventResult { propagate: true, default_prevented: false })
-    }
-
-    pub fn with_input_handler<R>(&self, f: impl FnOnce(&mut dyn PlatformInputHandler) -> R) -> Option<R> {
-        with_slot(&self.input_handler, |s| s, |h| f(h.as_mut()))
     }
 
     pub fn draw(&self, options: RequestFrameOptions) {
@@ -256,13 +239,6 @@ impl WindowInner {
         if let Some(cb) = self.on_closed.take() {
             cb();
         }
-    }
-
-    pub fn set_ime_area(&self, bounds: Bounds<Pixels>) {
-        self.window.set_ime_cursor_area(
-            LogicalPosition::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
-            LogicalSize::new(f32::from(bounds.size.width), f32::from(bounds.size.height)),
-        );
     }
 
     fn present(&self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) {

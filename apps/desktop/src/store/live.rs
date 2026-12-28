@@ -82,36 +82,17 @@ pub struct RunData {
 }
 
 impl RunData {
-    pub fn new(metrics: RunMetrics, spe: u64) -> Self {
-        Self { metrics, spe: spe.max(1), derived: RefCell::new(None) }
-    }
-
-    pub fn set_spe(&mut self, spe: u64) {
-        if spe > 0 && spe != self.spe {
-            self.spe = spe;
-            self.derived.replace(None);
-        }
-    }
-
-    pub fn push_step(&mut self, s: Step) {
-        if self.metrics.steps.last().is_none_or(|l| s.step > l.step) {
-            self.metrics.steps.push(s);
-            self.derived.replace(None);
-        }
-    }
-
-    /// Discard steps past the last finished epoch (stale interrupted tail after resume).
-    pub fn cut_to_last_epoch(&mut self) {
-        let last = self.metrics.epochs.last().map_or(0, |e| e.epoch);
-        self.metrics.steps.retain(|s| s.epoch <= last);
-        self.derived.replace(None);
-    }
-
-    pub fn push_epoch(&mut self, e: Epoch) {
-        if self.metrics.epochs.last().is_none_or(|l| e.epoch > l.epoch) {
-            self.metrics.epochs.push(e);
-            self.derived.replace(None);
-        }
+    crate::impl_fns! {
+        pub fn new(metrics: RunMetrics, spe: u64) -> Self => Self { metrics, spe: spe.max(1), derived: RefCell::new(None) };
+        pub fn set_spe(&mut self, spe: u64) => if spe > 0 && spe != self.spe { self.spe = spe; self.derived.replace(None); };
+        pub fn push_step(&mut self, s: Step) => if self.metrics.steps.last().is_none_or(|l| s.step > l.step) { self.metrics.steps.push(s); self.derived.replace(None); };
+        /// Discard steps past the last finished epoch (stale interrupted tail after resume).
+        pub fn cut_to_last_epoch(&mut self) => { let last = self.metrics.epochs.last().map_or(0, |e| e.epoch); self.metrics.steps.retain(|s| s.epoch <= last); self.derived.replace(None); };
+        pub fn push_epoch(&mut self, e: Epoch) => if self.metrics.epochs.last().is_none_or(|l| e.epoch > l.epoch) { self.metrics.epochs.push(e); self.derived.replace(None); };
+        pub fn last_step(&self) -> Option<&Step> => self.metrics.steps.last();
+        pub fn last_epoch(&self) -> Option<&Epoch> => self.metrics.epochs.last();
+        /// Recent finite throughput samples (imgs/s), newest last.
+        pub fn recent_ips(&self, n: usize) -> Vec<f32> => { let s = &self.metrics.steps; s[s.len().saturating_sub(n)..].iter().map(|s| s.imgs_per_s).filter(|v| v.is_finite()).collect() };
     }
 
     pub fn derived(&self) -> Derived {
@@ -150,26 +131,20 @@ impl RunData {
         self.derived.replace(Some(d.clone()));
         d
     }
-
-    pub fn last_step(&self) -> Option<&Step> {
-        self.metrics.steps.last()
-    }
-
-    pub fn last_epoch(&self) -> Option<&Epoch> {
-        self.metrics.epochs.last()
-    }
-
-    /// Recent finite throughput samples (imgs/s), newest last.
-    pub fn recent_ips(&self, n: usize) -> Vec<f32> {
-        let s = &self.metrics.steps;
-        s[s.len().saturating_sub(n)..].iter().map(|s| s.imgs_per_s).filter(|v| v.is_finite()).collect()
-    }
 }
 
 impl Store {
-    fn is_history_loading(&self, run_id: &str) -> bool {
-        matches!(self.run_data.get(run_id), Some(Load::Loading))
-            || matches!(self.logs.get(run_id), Some(Load::Loading))
+    crate::impl_fns! {
+        fn is_history_loading(&self, run_id: &str) -> bool => matches!(self.run_data.get(run_id), Some(Load::Loading)) || matches!(self.logs.get(run_id), Some(Load::Loading));
+        /// Drop cached run history/samples/logs and mark as resumed so stale tails are trimmed.
+        pub fn reset_for_resume(&mut self, run_id: &str) => { self.run_data.remove(run_id); self.logs.remove(run_id); self.samples.remove(run_id); self.samples_stale.remove(run_id); self.samples_refreshing.remove(run_id); self.samples_refresh_error.remove(run_id); self.pending.remove(run_id); self.resumed.insert(run_id.to_string()); };
+        /// Clear buffered events, resumed markers, and live length overrides (when switching backends).
+        pub fn clear_pending(&mut self) => { self.pending.clear(); self.resumed.clear(); self.lengths.clear(); };
+        fn prune_pending(&mut self, run_id: &str) => if !self.is_history_loading(run_id) { self.pending.remove(run_id); };
+        fn apply_length(run: &mut Run, (spe, epochs): (u64, u32)) => {
+            if spe > 0 { run.steps_per_epoch = spe; }
+            if epochs > 0 { run.epochs = epochs; }
+        };
     }
 
     /// Install a run's metric history, merging live events buffered while loading.
@@ -225,25 +200,6 @@ impl Store {
         self.prune_pending(run_id);
     }
 
-    /// Drop cached run history/samples/logs and mark as resumed so stale tails are trimmed.
-    pub fn reset_for_resume(&mut self, run_id: &str) {
-        self.run_data.remove(run_id);
-        self.logs.remove(run_id);
-        self.samples.remove(run_id);
-        self.samples_stale.remove(run_id);
-        self.samples_refreshing.remove(run_id);
-        self.samples_refresh_error.remove(run_id);
-        self.pending.remove(run_id);
-        self.resumed.insert(run_id.to_string());
-    }
-
-    /// Clear buffered events, resumed markers, and live length overrides (when switching backends).
-    pub fn clear_pending(&mut self) {
-        self.pending.clear();
-        self.resumed.clear();
-        self.lengths.clear();
-    }
-
     /// Re-apply streamed lengths and prune finished resumed markers after a run list refresh.
     pub fn sync_run_list(&mut self) {
         self.sync_resumed();
@@ -266,12 +222,6 @@ impl Store {
         let active: HashSet<&str> =
             runs.iter().filter(|r| r.status.is_active()).map(|r| r.id.as_str()).collect();
         self.resumed.retain(|id| active.contains(id.as_str()));
-    }
-
-    fn prune_pending(&mut self, run_id: &str) {
-        if !self.is_history_loading(run_id) {
-            self.pending.remove(run_id);
-        }
     }
 
     fn invalidate_samples(&mut self, run_id: &str, finished: bool) {
@@ -398,15 +348,6 @@ impl Store {
             d.set_spe(run_spe);
         }
     }
-
-    fn apply_length(run: &mut Run, (spe, epochs): (u64, u32)) {
-        if spe > 0 {
-            run.steps_per_epoch = spe;
-        }
-        if epochs > 0 {
-            run.epochs = epochs;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -414,42 +355,11 @@ mod tests {
     use super::*;
     use crate::api::mock::MockBackend;
 
-    fn mock_store(step: u32) -> (Arc<MockBackend>, Store) {
-        let api = Arc::new(MockBackend::new(step, true));
-        (api.clone(), Store::new(api))
-    }
-
-    fn mk_step(step: u64, epoch: u32, spe: u64, epochs: u32) -> Step {
-        Step {
-            epoch,
-            step,
-            lr: 0.01,
-            loss: Loss { box_: 1., cls: 1., dfl: 1., total: 3. },
-            imgs_per_s: 1.,
-            eta_s: 1.,
-            steps_per_epoch: spe,
-            epochs,
-        }
-    }
-
-    fn mk_epoch(epoch: u32) -> Epoch {
-        Epoch {
-            epoch,
-            train_loss: Loss { box_: 1., cls: 1., dfl: 1., total: 3. },
-            val: ValMetrics {
-                map50: 0.5,
-                map50_95: 0.3,
-                precision: 0.5,
-                recall: 0.5,
-                per_class: vec![],
-                best_f1_conf: None,
-            },
-            duration_s: 1.,
-        }
-    }
-
-    fn mk_log(offset: i64, msg: impl Into<String>) -> LogLine {
-        LogLine { t: crate::api::time::format(1_000 + offset), level: LogLevel::Info, message: msg.into() }
+    crate::impl_fns! {
+        fn mock_store(step: u32) -> (Arc<MockBackend>, Store) => { let api = Arc::new(MockBackend::new(step, true)); (api.clone(), Store::new(api)) };
+        fn mk_step(step: u64, epoch: u32, spe: u64, epochs: u32) -> Step => Step { epoch, step, lr: 0.01, loss: Loss { box_: 1., cls: 1., dfl: 1., total: 3. }, imgs_per_s: 1., eta_s: 1., steps_per_epoch: spe, epochs };
+        fn mk_epoch(epoch: u32) -> Epoch => Epoch { epoch, train_loss: Loss { box_: 1., cls: 1., dfl: 1., total: 3. }, val: ValMetrics { map50: 0.5, map50_95: 0.3, precision: 0.5, recall: 0.5, per_class: vec![], best_f1_conf: None }, duration_s: 1. };
+        fn mk_log(offset: i64, msg: impl Into<String>) -> LogLine => LogLine { t: crate::api::time::format(1_000 + offset), level: LogLevel::Info, message: msg.into() };
     }
 
     #[test]

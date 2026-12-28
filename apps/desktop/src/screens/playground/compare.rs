@@ -32,12 +32,8 @@ pub enum CompareClassStatus {
 }
 
 impl CompareClassStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Both => "Both",
-            Self::OnlyA => "Only A",
-            Self::OnlyB => "Only B",
-        }
+    crate::impl_fns! {
+        pub fn label(self) -> &'static str => match self { Self::Both => "Both", Self::OnlyA => "Only A", Self::OnlyB => "Only B" };
     }
 }
 
@@ -65,27 +61,11 @@ pub struct PlayPredMeta {
 }
 
 impl PlayPredMeta {
-    pub(crate) fn truncated(&self, conf: f32) -> bool {
-        super::inference::possibly_truncated(self.candidate_cutoff, conf, &self.per_class_conf)
-    }
-
-    /// True when this completed prediction is still valid for the current Playground parameters.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matches_current(
-        &self,
-        image_gen: u64,
-        model_id: &str,
-        iou: super::PlayIou,
-        target: Option<crate::local::Target>,
-        conf: f32,
-        per_class: &BTreeMap<u32, f32>,
-        e2e: bool,
-    ) -> bool {
-        self.image_gen == image_gen
-            && self.model_id == model_id
-            && self.target == target
-            && (e2e || self.iou.matches(iou))
-            && super::thresholds::thresholds_match(&self.per_class_conf, self.floor, conf, per_class)
+    crate::impl_fns! {
+        pub(crate) fn truncated(&self, conf: f32) -> bool => super::inference::possibly_truncated(self.candidate_cutoff, conf, &self.per_class_conf);
+        /// True when this completed prediction is still valid for the current Playground parameters.
+        #[allow(clippy::too_many_arguments)]
+        pub fn matches_current(&self, image_gen: u64, model_id: &str, iou: super::PlayIou, target: Option<crate::local::Target>, conf: f32, per_class: &BTreeMap<u32, f32>, e2e: bool) -> bool => self.image_gen == image_gen && self.model_id == model_id && self.target == target && (e2e || self.iou.matches(iou)) && super::thresholds::thresholds_match(&self.per_class_conf, self.floor, conf, per_class);
     }
 }
 
@@ -115,16 +95,14 @@ pub struct PlayCompareState {
 }
 
 impl PlayCompareState {
-    /// Resets transient prediction and hover state when switching backend sources.
-    pub fn reset_for_backend(&mut self) {
-        let (pred_b_seq, line_b, view_b) =
-            (self.pred_b_seq + 1, Arc::clone(&self.line_b), Rc::clone(&self.view_b));
-        let _ = crate::local::Ticket::take(&line_b);
-        *self = Self { pred_b_seq, line_b, view_b, ..Self::default() };
-    }
-
-    pub fn clear_hover(&mut self) {
-        (self.hover_b, self.hover_b_from_stage) = (None, false);
+    crate::impl_fns! {
+        /// Resets transient prediction and hover state when switching backend sources.
+        pub fn reset_for_backend(&mut self) => {
+            let (pred_b_seq, line_b, view_b) = (self.pred_b_seq + 1, Arc::clone(&self.line_b), Rc::clone(&self.view_b));
+            let _ = crate::local::Ticket::take(&line_b);
+            *self = Self { pred_b_seq, line_b, view_b, ..Self::default() };
+        };
+        pub fn clear_hover(&mut self) => { (self.hover_b, self.hover_b_from_stage) = (None, false); };
     }
 }
 
@@ -288,13 +266,9 @@ pub fn summarize_comparison(
     }
 }
 
-/// Formats a signed integer delta (`+3`, `-2`, `0`, or `—` when unavailable).
-pub fn format_signed_delta(delta: Option<isize>) -> String {
-    match delta {
-        None => "—".into(),
-        Some(d) if d > 0 => format!("+{d}"),
-        Some(d) => d.to_string(),
-    }
+crate::impl_fns! {
+    /// Formats a signed integer delta (`+3`, `-2`, `0`, or `—` when unavailable).
+    pub fn format_signed_delta(delta: Option<isize>) -> String => match delta { None => "—".into(), Some(d) if d > 0 => format!("+{d}"), Some(d) => d.to_string() };
 }
 
 /// Formats latency comparison between Model A and Model B.
@@ -325,9 +299,9 @@ pub struct ComparePaneCaption {
 }
 
 impl ComparePaneCaption {
-    /// Formats as a single-line caption when header width permits.
-    pub fn single_line(&self) -> String {
-        format!("{} · {}", self.title, self.meta)
+    crate::impl_fns! {
+        /// Formats as a single-line caption when header width permits.
+        pub fn single_line(&self) -> String => format!("{} · {}", self.title, self.meta);
     }
 }
 

@@ -28,14 +28,37 @@ pub const SYNTH_CLASSES: [&[&str]; 3] = [
 /// Maximum run name length accepted by `POST /api/runs`.
 pub const MAX_RUN_NAME: usize = 64;
 
-/// Close mosaic: a whole number of epochs, at most the run's length.
-pub fn parse_close(s: &str, epochs: f32) -> Option<u32> {
-    s.trim().parse::<u32>().ok().filter(|v| (*v as f32) <= epochs)
-}
-
-/// Default close mosaic for `epochs`: 10 capped at half the run.
-pub fn auto_close_mosaic(epochs: u32) -> u32 {
-    capped_close_mosaic(10, epochs)
+crate::impl_fns! {
+    /// Close mosaic: a whole number of epochs, at most the run's length.
+    pub fn parse_close(s: &str, epochs: f32) -> Option<u32> => s.trim().parse::<u32>().ok().filter(|v| (*v as f32) <= epochs);
+    /// Default close mosaic for `epochs`: 10 capped at half the run.
+    pub fn auto_close_mosaic(epochs: u32) -> u32 => capped_close_mosaic(10, epochs);
+    /// Index of `o` in [`OPTIMIZERS`], `None` for `Optimizer::Unknown`.
+    pub fn optimizer_index(o: Optimizer) -> Option<usize> => OPTIMIZERS.iter().position(|x| *x == o);
+    /// Field validation errors for the Generate synthetic dataset dialog.
+    pub fn synth_errors(name: &str, images: &str) -> (Option<&'static str>, Option<&'static str>) => (name.trim().is_empty().then_some("Give the dataset a name"), parse_images(images).is_none().then_some("A whole number from 1 to 100,000"));
+    /// Concatenates `base` and `suffix`, trimming `base` (and trailing `-`) to fit [`MAX_RUN_NAME`] chars.
+    pub fn fit_run_name(base: &str, suffix: &str) -> String => { let room = MAX_RUN_NAME.saturating_sub(suffix.chars().count()); let cut: String = base.chars().take(room).collect(); format!("{}{suffix}", cut.trim_end_matches('-')) };
+    /// Suggested run name for any canonical architecture (`shapes-n-4` / `shapes-folo2-n-4`).
+    pub fn suggested_model_name(dataset: &str, arch: ModelArch, n: usize) -> String => fit_run_name(dataset, &format!("-{}-{n}", arch.name_suffix()));
+    #[cfg(test)]
+    pub fn suggested_name(dataset: &str, arch: Arch, n: usize) -> String => suggested_model_name(dataset, ModelArch::v1(arch), n);
+    /// First unused `name-N` (N >= 2) fitting [`MAX_RUN_NAME`].
+    pub fn again_run_name(name: &str, runs: &[Run]) -> String => (2..).map(|n| fit_run_name(name, &format!("-{n}"))).find(|c| !runs.iter().any(|r| r.name == *c)).expect("a free number");
+    /// First unused [`suggested_model_name`] starting at `runs.len() + 1`.
+    pub fn free_model_run_name(dataset: &str, arch: ModelArch, runs: &[Run]) -> String => (runs.len() + 1..).map(|n| suggested_model_name(dataset, arch, n)).find(|name| !runs.iter().any(|r| r.name == *name)).expect("one of len + 1 names is free");
+    #[cfg(test)]
+    pub fn free_run_name(dataset: &str, arch: Arch, runs: &[Run]) -> String => free_model_run_name(dataset, ModelArch::v1(arch), runs);
+    /// Parses typed epochs in `1..=10_000`.
+    pub fn parse_epochs(s: &str) -> Option<u32> => s.trim().parse::<u32>().ok().filter(|v| (1..=10_000).contains(v));
+    /// Formats a learning rate for its input field without rounding tiny rates to `0.000`.
+    pub fn format_lr(v: f32) -> String => if v >= 0.001 { format!("{v:.3}") } else { format!("{v}") };
+    /// Parses a finite learning rate in `(0.0, 10.0)`.
+    pub fn parse_lr(s: &str) -> Option<f32> => s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v < 10.0);
+    /// Largest offered batch size `<= v` (or index 0 if below all).
+    pub fn batch_index(v: u32) -> usize => BATCHES.iter().rposition(|b| *b <= v).unwrap_or(0);
+    /// Half of `v` snapped to an offered batch size for OOM retries; `None` at the minimum.
+    pub fn retry_batch(v: u32) -> Option<u32> => (v > BATCHES[0]).then(|| BATCHES[batch_index(v / 2)]);
 }
 
 /// Parsed device string matching `folo_vision::train::config::resolve_device`.
@@ -88,11 +111,6 @@ pub fn device_label(device: &str) -> String {
     }
 }
 
-/// Index of `o` in [`OPTIMIZERS`], `None` for `Optimizer::Unknown`.
-pub fn optimizer_index(o: Optimizer) -> Option<usize> {
-    OPTIMIZERS.iter().position(|x| *x == o)
-}
-
 /// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
 pub fn parse_images(s: &str) -> Option<u64> {
     let t = s.trim();
@@ -110,14 +128,6 @@ pub fn parse_images(s: &str) -> Option<u64> {
     groups.concat().parse::<u64>().ok().filter(|v| (1..=100_000).contains(v))
 }
 
-/// Field validation errors for the Generate synthetic dataset dialog.
-pub fn synth_errors(name: &str, images: &str) -> (Option<&'static str>, Option<&'static str>) {
-    (
-        name.trim().is_empty().then_some("Give the dataset a name"),
-        parse_images(images).is_none().then_some("A whole number from 1 to 100,000"),
-    )
-}
-
 pub struct SynthForm {
     pub id: u64,
     pub name: Entity<TextInput>,
@@ -127,13 +137,6 @@ pub struct SynthForm {
     pub submitting: bool,
     pub sent_name: String,
     pub error: Option<ApiError>,
-}
-
-/// Concatenates `base` and `suffix`, trimming `base` (and trailing `-`) to fit [`MAX_RUN_NAME`] chars.
-pub fn fit_run_name(base: &str, suffix: &str) -> String {
-    let room = MAX_RUN_NAME.saturating_sub(suffix.chars().count());
-    let cut: String = base.chars().take(room).collect();
-    format!("{}{suffix}", cut.trim_end_matches('-'))
 }
 
 /// Validation message for a typed run name.
@@ -146,37 +149,6 @@ pub fn run_name_error(name: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Suggested run name for any canonical architecture (`shapes-n-4` / `shapes-folo2-n-4`).
-pub fn suggested_model_name(dataset: &str, arch: ModelArch, n: usize) -> String {
-    fit_run_name(dataset, &format!("-{}-{n}", arch.name_suffix()))
-}
-
-#[cfg(test)]
-pub fn suggested_name(dataset: &str, arch: Arch, n: usize) -> String {
-    suggested_model_name(dataset, ModelArch::v1(arch), n)
-}
-
-/// First unused `name-N` (N >= 2) fitting [`MAX_RUN_NAME`].
-pub fn again_run_name(name: &str, runs: &[Run]) -> String {
-    (2..)
-        .map(|n| fit_run_name(name, &format!("-{n}")))
-        .find(|candidate| !runs.iter().any(|r| r.name == *candidate))
-        .expect("a free number")
-}
-
-/// First unused [`suggested_model_name`] starting at `runs.len() + 1`.
-pub fn free_model_run_name(dataset: &str, arch: ModelArch, runs: &[Run]) -> String {
-    (runs.len() + 1..)
-        .map(|n| suggested_model_name(dataset, arch, n))
-        .find(|name| !runs.iter().any(|r| r.name == *name))
-        .expect("one of len + 1 names is free")
-}
-
-#[cfg(test)]
-pub fn free_run_name(dataset: &str, arch: Arch, runs: &[Run]) -> String {
-    free_model_run_name(dataset, ModelArch::v1(arch), runs)
 }
 
 crate::struct_defaults! {
@@ -265,79 +237,30 @@ impl NewRunForm {
         }
     }
 
-    /// Picks optimizer `i` of [`OPTIMIZERS`] (clearing any unknown prefilled state).
-    pub fn pick_optimizer(&mut self, i: usize) {
-        self.optimizer = i;
-        self.optimizer_unknown = false;
+    crate::impl_fns! {
+        /// Picks optimizer `i` of [`OPTIMIZERS`] (clearing any unknown prefilled state).
+        pub fn pick_optimizer(&mut self, i: usize) => (self.optimizer, self.optimizer_unknown) = (i, false);
+        /// Why the form cannot start for its optimizer, if it cannot.
+        pub fn optimizer_blocks(&self) -> Option<&'static str> => self.optimizer_unknown.then_some("Pick an optimizer first: the run this was made from used an unknown one");
+        /// Selected batch size (preserved custom value or preset).
+        pub fn batch_value(&self) -> u32 => self.custom_batch.unwrap_or(BATCHES[self.batch]);
+        /// Selected image size (preserved custom value or preset).
+        pub fn imgsz_value(&self) -> u32 => self.custom_imgsz.unwrap_or(IMGSZ[self.imgsz]);
+        /// Selected device string (preserved custom value or preset).
+        pub fn device_value(&self) -> &str => self.custom_device.as_deref().unwrap_or(DEVICES[self.device]);
+        /// Picks preset device `i` of [`DEVICES`] (clearing any custom device).
+        pub fn pick_device(&mut self, i: usize) => (self.device, self.custom_device) = (i, None);
+        /// Canonical architecture selected in the New run form (`folo-*` or `folo2-*`).
+        pub fn model_arch(&self) -> ModelArch => ModelArch::new(self.arch_family, ARCHS[self.arch.min(ARCHS.len() - 1)]);
     }
 
     /// Prefills the optimizer from a run's config; unknown optimizers block Start until replaced.
     pub fn prefill_optimizer(&mut self, o: Optimizer) {
         match optimizer_index(o) {
             Some(i) => self.pick_optimizer(i),
-            None => {
-                self.optimizer = 0;
-                self.optimizer_unknown = true;
-            }
+            None => (self.optimizer, self.optimizer_unknown) = (0, true),
         }
     }
-
-    /// Why the form cannot start for its optimizer, if it cannot.
-    pub fn optimizer_blocks(&self) -> Option<&'static str> {
-        self.optimizer_unknown
-            .then_some("Pick an optimizer first: the run this was made from used an unknown one")
-    }
-
-    /// Selected batch size (preserved custom value or preset).
-    pub fn batch_value(&self) -> u32 {
-        self.custom_batch.unwrap_or(BATCHES[self.batch])
-    }
-
-    /// Selected image size (preserved custom value or preset).
-    pub fn imgsz_value(&self) -> u32 {
-        self.custom_imgsz.unwrap_or(IMGSZ[self.imgsz])
-    }
-
-    /// Selected device string (preserved custom value or preset).
-    pub fn device_value(&self) -> &str {
-        self.custom_device.as_deref().unwrap_or(DEVICES[self.device])
-    }
-
-    /// Picks preset device `i` of [`DEVICES`] (clearing any custom device).
-    pub fn pick_device(&mut self, i: usize) {
-        self.device = i;
-        self.custom_device = None;
-    }
-
-    /// Canonical architecture selected in the New run form (`folo-*` or `folo2-*`).
-    pub fn model_arch(&self) -> ModelArch {
-        ModelArch::new(self.arch_family, ARCHS[self.arch.min(ARCHS.len() - 1)])
-    }
-}
-
-/// Parses typed epochs in `1..=10_000`.
-pub fn parse_epochs(s: &str) -> Option<u32> {
-    s.trim().parse::<u32>().ok().filter(|v| (1..=10_000).contains(v))
-}
-
-/// Formats a learning rate for its input field without rounding tiny rates to `0.000`.
-pub fn format_lr(v: f32) -> String {
-    if v >= 0.001 { format!("{v:.3}") } else { format!("{v}") }
-}
-
-/// Parses a finite learning rate in `(0.0, 10.0)`.
-pub fn parse_lr(s: &str) -> Option<f32> {
-    s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v < 10.0)
-}
-
-/// Largest offered batch size `<= v` (or index 0 if below all).
-pub fn batch_index(v: u32) -> usize {
-    BATCHES.iter().rposition(|b| *b <= v).unwrap_or(0)
-}
-
-/// Half of `v` snapped to an offered batch size for OOM retries; `None` at the minimum.
-pub fn retry_batch(v: u32) -> Option<u32> {
-    (v > BATCHES[0]).then(|| BATCHES[batch_index(v / 2)])
 }
 
 /// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.

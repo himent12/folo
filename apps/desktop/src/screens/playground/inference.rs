@@ -24,13 +24,9 @@ pub(crate) struct EnhancedFilter {
 }
 
 impl EnhancedFilter {
-    pub(crate) fn new(iou: f32, global: f32, classes: &BTreeMap<u32, f32>) -> Self {
-        Self { iou, global, classes: classes.clone() }
-    }
-
-    pub(crate) fn floor(&self) -> f32 {
-        let min = self.classes.values().copied().fold(self.global, f32::min);
-        if min >= 0.01 { 0.01 } else { (min - 0.0001).max(0.) }
+    crate::impl_fns! {
+        pub(crate) fn new(iou: f32, global: f32, classes: &BTreeMap<u32, f32>) -> Self => Self { iou, global, classes: classes.clone() };
+        pub(crate) fn floor(&self) -> f32 => { let min = self.classes.values().copied().fold(self.global, f32::min); if min >= 0.01 { 0.01 } else { (min - 0.0001).max(0.) } };
     }
 
     /// The server and the local engine return boxes in descending confidence order.
@@ -64,9 +60,9 @@ impl EnhancedFilter {
     }
 }
 
-/// As in Studio, an exhausted candidate pool only affects thresholds at or below its lowest score.
-pub(super) fn possibly_truncated(cutoff: Option<f32>, conf: f32, classes: &BTreeMap<u32, f32>) -> bool {
-    cutoff.is_some_and(|floor| classes.values().copied().fold(conf, f32::min) <= floor)
+crate::impl_fns! {
+    /// As in Studio, an exhausted candidate pool only affects thresholds at or below its lowest score.
+    pub(super) fn possibly_truncated(cutoff: Option<f32>, conf: f32, classes: &BTreeMap<u32, f32>) -> bool => cutoff.is_some_and(|floor| classes.values().copied().fold(conf, f32::min) <= floor);
 }
 
 const SIZES: [u32; 4] = [320, 512, 640, 1024];
@@ -106,13 +102,8 @@ pub(crate) enum Enhancement {
 }
 
 impl Enhancement {
-    pub(super) fn label(self) -> String {
-        match self {
-            Self::Sahi { tile_size, .. } => format!("SAHI {tile_size}px"),
-            Self::Tta { hflip, scales } => {
-                format!("TTA {}×{}", scales.len(), if hflip { " + flip" } else { "" })
-            }
-        }
+    crate::impl_fns! {
+        pub(super) fn label(self) -> String => match self { Self::Sahi { tile_size, .. } => format!("SAHI {tile_size}px"), Self::Tta { hflip, scales } => format!("TTA {}×{}", scales.len(), if hflip { " + flip" } else { "" }) };
     }
 
     fn options(self, iou: Option<f32>, limit: usize) -> PredictOptions {
@@ -136,79 +127,21 @@ impl Enhancement {
 }
 
 impl PlayInference {
-    pub(crate) fn active(&self) -> Option<Enhancement> {
-        match self.mode {
-            Mode::Standard => None,
-            Mode::Sahi => Some(Enhancement::Sahi {
-                tile_size: SIZES[self.size],
-                overlap: OVERLAPS[self.overlap],
-                full_image: self.full_image,
-            }),
-            Mode::Tta => {
-                Some(Enhancement::Tta { hflip: self.flip, scales: if self.multi { SCALES } else { &[1.] } })
-            }
-        }
-    }
-
-    pub(crate) fn options(&self, iou: Option<f32>, limit: u32) -> PredictOptions {
-        self.active().map(|mode| mode.options(iou, limit as usize)).unwrap_or_default()
-    }
-
-    pub(crate) fn standard(&mut self) {
-        self.mode = Mode::Standard;
-        self.resume_on_health = false;
+    crate::impl_fns! {
+        pub(crate) fn active(&self) -> Option<Enhancement> => match self.mode { Mode::Standard => None, Mode::Sahi => Some(Enhancement::Sahi { tile_size: SIZES[self.size], overlap: OVERLAPS[self.overlap], full_image: self.full_image }), Mode::Tta => Some(Enhancement::Tta { hflip: self.flip, scales: if self.multi { SCALES } else { &[1.] } }) };
+        pub(crate) fn options(&self, iou: Option<f32>, limit: u32) -> PredictOptions => self.active().map(|mode| mode.options(iou, limit as usize)).unwrap_or_default();
+        pub(crate) fn standard(&mut self) => { (self.mode, self.resume_on_health) = (Mode::Standard, false); };
     }
 }
 
 impl FoloApp {
-    pub(super) fn simulated_predictions(&self) -> bool {
-        !self.store.api.local_inference() || self.store.health.ready().is_some_and(|h| h.mock)
-    }
-
-    pub(super) fn play_server_feature_unavailable(
-        &self,
-        supported: bool,
-        err_msg: &'static str,
-        checking_msg: &'static str,
-        unsupported_msg: &'static str,
-    ) -> Option<&'static str> {
-        if self.store.health.ready().is_none() {
-            Some(if self.store.health.error().is_some() { err_msg } else { checking_msg })
-        } else if supported {
-            None
-        } else if self.store.system.needs_fetch() || self.store.system.is_loading() {
-            Some(checking_msg)
-        } else {
-            Some(unsupported_msg)
-        }
-    }
-
-    pub(crate) fn play_inference_unavailable(&self) -> Option<&'static str> {
-        if self.simulated_predictions() {
-            Some("Demo uses single-pass detections. Connect to a live server for SAHI and TTA.")
-        } else if self.play_target.is_some() {
-            None
-        } else {
-            self.play_server_feature_unavailable(
-                self.store.supports_predict_options(),
-                "Cannot confirm server support for SAHI or TTA. Check the connection.",
-                "Checking server support for SAHI and TTA…",
-                "This server does not advertise SAHI or TTA. Choose Local CPU or GPU, or upgrade folo serve.",
-            )
-        }
-    }
-
-    /// A server at the same address may now be a demo. Wait for the new handshake
-    /// before retrying an enhanced request, even if /system still advertises it.
-    pub(crate) fn defer_enhanced_prediction(&mut self) -> bool {
-        if self.play_target.is_none()
-            && self.play_inference.active().is_some()
-            && self.store.health.ready().is_none()
-        {
-            self.play_inference.resume_on_health = true;
-            return true;
-        }
-        false
+    crate::impl_fns! {
+        pub(super) fn simulated_predictions(&self) -> bool => !self.store.api.local_inference() || self.store.health.ready().is_some_and(|h| h.mock);
+        pub(super) fn play_server_feature_unavailable(&self, supported: bool, err_msg: &'static str, checking_msg: &'static str, unsupported_msg: &'static str) -> Option<&'static str> => if self.store.health.ready().is_none() { Some(if self.store.health.error().is_some() { err_msg } else { checking_msg }) } else if supported { None } else if self.store.system.needs_fetch() || self.store.system.is_loading() { Some(checking_msg) } else { Some(unsupported_msg) };
+        pub(crate) fn play_inference_unavailable(&self) -> Option<&'static str> => if self.simulated_predictions() { Some("Demo uses single-pass detections. Connect to a live server for SAHI and TTA.") } else if self.play_target.is_some() { None } else { self.play_server_feature_unavailable(self.store.supports_predict_options(), "Cannot confirm server support for SAHI or TTA. Check the connection.", "Checking server support for SAHI and TTA…", "This server does not advertise SAHI or TTA. Choose Local CPU or GPU, or upgrade folo serve.") };
+        /// A server at the same address may now be a demo. Wait for the new handshake
+        /// before retrying an enhanced request, even if /system still advertises it.
+        pub(crate) fn defer_enhanced_prediction(&mut self) -> bool => { let defer = self.play_target.is_none() && self.play_inference.active().is_some() && self.store.health.ready().is_none(); if defer { self.play_inference.resume_on_health = true; } defer };
     }
 
     /// A reconnect can point to a mock or older server. Discard results from the former method.

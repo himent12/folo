@@ -167,12 +167,10 @@ impl WindowInner {
     }
 }
 
-fn composition_ended_drops_text(marked: Option<std::ops::Range<usize>>) -> bool {
-    marked.is_some_and(|r| !r.is_empty())
-}
-
-pub(crate) fn position_ime(window: &WindowInner) {
-    window.handle_ime_position(window.hwnd);
+crate::impl_fns! {
+    fn composition_ended_drops_text(marked: Option<std::ops::Range<usize>>) -> bool => marked.is_some_and(|r| !r.is_empty());
+    pub(crate) fn position_ime(window: &WindowInner) => { window.handle_ime_position(window.hwnd); };
+    pub(crate) fn current_modifiers() -> Modifiers => current_modifiers_with_altgr().0;
 }
 
 fn composition_string(ctx: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
@@ -357,10 +355,6 @@ fn keyboard_uses_altgr() -> bool {
     let id = nul_wide_to_string(&name);
     let lang = id.get(id.len().saturating_sub(4)..).unwrap_or("").to_ascii_uppercase();
     ALTGR_LANGS.contains(&lang.as_str())
-}
-
-pub(crate) fn current_modifiers() -> Modifiers {
-    current_modifiers_with_altgr().0
 }
 
 fn current_modifiers_with_altgr() -> (Modifiers, bool) {

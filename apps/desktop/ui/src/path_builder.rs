@@ -30,19 +30,15 @@ impl StrokeOptions {
     }
 }
 
+crate::struct_defaults! {
 /// How a filled path is drawn (lyon's `FillOptions` defaults: even-odd).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FillOptions {
     /// Which points are inside.
-    pub fill_rule: FillRule,
+    pub fill_rule: FillRule = FillRule::EvenOdd,
     /// Maximum distance between a curve and its flattened polyline.
-    pub tolerance: f32,
+    pub tolerance: f32 = 0.1,
 }
-
-impl Default for FillOptions {
-    fn default() -> Self {
-        Self { fill_rule: FillRule::EvenOdd, tolerance: 0.1 }
-    }
 }
 
 /// Whether a [`PathBuilder`] strokes or fills.
@@ -164,20 +160,28 @@ pub struct PathBuilder {
 }
 
 impl PathBuilder {
-    /// A builder for a stroke `width` wide.
-    pub fn stroke(width: Pixels) -> Self {
-        Self {
-            style: PathStyle::Stroke(StrokeOptions::default().with_line_width(width.into())),
-            ..Self::default()
-        }
-    }
-    /// A builder for a fill.
-    pub fn fill() -> Self {
-        Self::default()
-    }
-    /// Sets fill or stroke and their options.
-    pub fn with_style(self, style: PathStyle) -> Self {
-        Self { style, ..self }
+    crate::impl_fns! {
+        /// A builder for a stroke `width` wide.
+        pub fn stroke(width: Pixels) -> Self => Self { style: PathStyle::Stroke(StrokeOptions::default().with_line_width(width.into())), ..Self::default() };
+        /// A builder for a fill.
+        pub fn fill() -> Self => Self::default();
+        /// Sets fill or stroke and their options.
+        pub fn with_style(self, style: PathStyle) -> Self => Self { style, ..self };
+        /// A straight line from the current point to `to`.
+        pub fn line_to(&mut self, to: Point<Pixels>) => self.push(Segment::Line(to), to);
+        /// A quadratic curve to `to` with control point `ctrl`.
+        pub fn curve_to(&mut self, to: Point<Pixels>, ctrl: Point<Pixels>) => self.push(Segment::Quadratic { ctrl, to }, to);
+        /// A cubic Bézier to `to` with control points `control_a` and `control_b`.
+        pub fn cubic_bezier_to(&mut self, to: Point<Pixels>, control_a: Point<Pixels>, control_b: Point<Pixels>) => self.push(Segment::Cubic { ctrl1: control_a, ctrl2: control_b, to }, to);
+        fn then_transform(&mut self, next: Affine) => self.transform = Some(self.transform.map_or(next, |t| t.then(next)));
+        /// Translates the whole path by `to` (after any transform set so far).
+        pub fn translate(&mut self, to: Point<Pixels>) => self.then_transform(Affine([1., 0., 0., 1., to.x.into(), to.y.into()]));
+        /// Scales the whole path by `scale` (after any transform set so far).
+        pub fn scale(&mut self, scale: f32) => self.then_transform(Affine([scale, 0., 0., scale, 0., 0.]));
+        /// Rotates the whole path by `angle` degrees (after any transform set so far).
+        pub fn rotate(&mut self, angle: f32) => { let (sin, cos) = angle.to_radians().sin_cos(); self.then_transform(Affine([cos, sin, -sin, cos, 0., 0.])); };
+        /// Builds the path (transform, dash, tessellate), reusing recent results via [`crate::path_cache`].
+        pub fn build(self) -> anyhow::Result<BuiltPath<Pixels>> => crate::path_cache::cached(|k| self.write_key(k), || self.build_uncached());
     }
     /// Sets alternating on/off dash lengths (an odd list is repeated once, as SVG does).
     pub fn dash_array(mut self, dash_array: &[Pixels]) -> Self {
@@ -207,19 +211,6 @@ impl PathBuilder {
         self.current = to;
     }
 
-    /// A straight line from the current point to `to`.
-    pub fn line_to(&mut self, to: Point<Pixels>) {
-        self.push(Segment::Line(to), to);
-    }
-    /// A quadratic curve to `to` with control point `ctrl`.
-    pub fn curve_to(&mut self, to: Point<Pixels>, ctrl: Point<Pixels>) {
-        self.push(Segment::Quadratic { ctrl, to }, to);
-    }
-    /// A cubic Bézier to `to` with control points `control_a` and `control_b`.
-    pub fn cubic_bezier_to(&mut self, to: Point<Pixels>, control_a: Point<Pixels>, control_b: Point<Pixels>) {
-        self.push(Segment::Cubic { ctrl1: control_a, ctrl2: control_b, to }, to);
-    }
-
     /// Adds a polygon as its own contour.
     pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
         let Some((&first, rest)) = points.split_first() else {
@@ -245,28 +236,6 @@ impl PathBuilder {
             self.in_subpath = false;
             self.current = self.first;
         }
-    }
-
-    fn then_transform(&mut self, next: Affine) {
-        self.transform = Some(self.transform.map_or(next, |t| t.then(next)));
-    }
-    /// Translates the whole path by `to` (after any transform set so far).
-    pub fn translate(&mut self, to: Point<Pixels>) {
-        self.then_transform(Affine([1., 0., 0., 1., to.x.into(), to.y.into()]));
-    }
-    /// Scales the whole path by `scale` (after any transform set so far).
-    pub fn scale(&mut self, scale: f32) {
-        self.then_transform(Affine([scale, 0., 0., scale, 0., 0.]));
-    }
-    /// Rotates the whole path by `angle` degrees (after any transform set so far).
-    pub fn rotate(&mut self, angle: f32) {
-        let (sin, cos) = angle.to_radians().sin_cos();
-        self.then_transform(Affine([cos, sin, -sin, cos, 0., 0.]));
-    }
-
-    /// Builds the path (transform, dash, tessellate), reusing recent results via [`crate::path_cache`].
-    pub fn build(self) -> anyhow::Result<BuiltPath<Pixels>> {
-        crate::path_cache::cached(|k| self.write_key(k), || self.build_uncached())
     }
 
     /// Encodes all inputs of [`Self::build`] as `u32` words (floats by bits) for exact cache matching.

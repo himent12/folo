@@ -32,51 +32,31 @@ fn sub_nr(
     })
 }
 
-fn set_form_arch(f: &mut NewRunForm, arch: ModelArch) {
-    f.arch_family = arch.family;
-    f.arch = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(f.arch);
+crate::impl_fns! {
+    fn set_form_arch(f: &mut NewRunForm, arch: ModelArch) => { f.arch_family = arch.family; f.arch = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(f.arch); };
+    /// Replaces a 0-train-image list entry when a fresh per-dataset answer counts > 0 images.
+    pub(super) fn recount_dataset(list: &mut [Dataset], ds: Dataset) -> bool => match list.iter_mut().find(|d| d.id == ds.id) { Some(slot) if slot.splits.train == 0 && ds.splits.train > 0 => { *slot = ds; true } _ => false };
 }
 
 impl FoloApp {
-    fn is_cloud_run(&self, f: &NewRunForm) -> bool {
-        self.cloud_on() && f.run_on.is_some()
-    }
-
-    fn probe_new_run_sources(&mut self, run_id: Option<&str>, weights: Option<&str>, cx: &mut Cx<'_>) {
-        if let Some(rid) = run_id {
-            self.probe_run_arch(rid, cx);
-        }
-        if let Some(wid) = weights {
-            self.probe_model_arch(wid, cx);
-        }
-    }
-    fn toast_once_with(
-        &mut self,
-        tone: Tone,
-        title: &'static str,
-        body: impl Into<folo_ui::SharedString>,
-        action: (&'static str, Action),
-        cx: &mut Cx<'_>,
-    ) {
-        if !self.toasts.iter().any(|t| &*t.title == title) {
-            self.toast_with(tone, title, Some(body.into()), Some((action.0.into(), action.1)), cx);
-        }
-    }
-
-    /// Draft kept when the dialog closes without starting (none while a submission is pending).
-    pub(super) fn keep_draft(&mut self, mut f: NewRunForm) -> Option<NewRunForm> {
-        (!f.submitting).then(|| {
-            f.error = None;
-            f
-        })
-    }
-
-    pub fn nr_dataset(&self) -> Option<&Dataset> {
-        self.store.dataset_summary(&self.new_run.as_ref()?.dataset)
-    }
-
-    pub fn nr_dataset_gone(&self) -> bool {
-        self.new_run.is_some() && self.store.datasets.ready().is_some() && self.nr_dataset().is_none()
+    crate::impl_fns! {
+        fn is_cloud_run(&self, f: &NewRunForm) -> bool => self.cloud_on() && f.run_on.is_some();
+        fn probe_new_run_sources(&mut self, run_id: Option<&str>, weights: Option<&str>, cx: &mut Cx<'_>) => {
+            if let Some(rid) = run_id { self.probe_run_arch(rid, cx); }
+            if let Some(wid) = weights { self.probe_model_arch(wid, cx); }
+        };
+        fn toast_once_with(&mut self, tone: Tone, title: &'static str, body: impl Into<folo_ui::SharedString>, action: (&'static str, Action), cx: &mut Cx<'_>) => if !self.toasts.iter().any(|t| &*t.title == title) { self.toast_with(tone, title, Some(body.into()), Some((action.0.into(), action.1)), cx); };
+        /// Draft kept when the dialog closes without starting (none while a submission is pending).
+        pub(super) fn keep_draft(&mut self, mut f: NewRunForm) -> Option<NewRunForm> => (!f.submitting).then(|| { f.error = None; f });
+        pub fn nr_dataset(&self) -> Option<&Dataset> => self.store.dataset_summary(&self.new_run.as_ref()?.dataset);
+        pub fn nr_dataset_gone(&self) -> bool => self.new_run.is_some() && self.store.datasets.ready().is_some() && self.nr_dataset().is_none();
+        pub fn close_new_run(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.new_run_draft = self.new_run.take().and_then(|f| self.keep_draft(f)); self.restore_focus(window); cx.notify(); };
+        #[cfg(test)] pub fn open_new_run_from(&mut self, config: &TrainConfig, note: Option<String>, w: &mut Window, cx: &mut Cx<'_>) => self.open_new_run_from_arch(config, ModelArch::v1(config.arch), note, w, cx);
+        pub fn dataset_val_note(&self) -> Option<&'static str> => { let f = self.new_run.as_ref()?; let ds = self.store.dataset_summary(&f.dataset)?; (ds.splits.train > 0 && ds.splits.val == 0 && !self.dataset_unreadable(&f.dataset)).then_some("No validation images: each epoch is scored on the training images, so its mAP shows fit to them, not accuracy on new images. Add a val split for a held-out score.") };
+        pub fn dataset_blocked(&self) -> Option<String> => { let ds = self.store.dataset_summary(&self.new_run.as_ref()?.dataset)?; (ds.splits.train == 0).then(|| format!("{} has no training images. Pick another dataset.", ds.name)) };
+        fn nr_common_blocked(&self) -> bool => self.new_run.as_ref().is_some_and(|f| f.epochs_invalid || f.close_invalid || (f.lr_invalid && f.optimizer != 0) || f.optimizer_blocks().is_some()) || self.compute_blocked().is_some() || self.nr_arch_probe_pending() || self.nr_folo2_blocked().is_some();
+        fn known_gpu_count(&self) -> Option<usize> => self.store.system.ready().map(|s| s.gpus.len()).or(self.store.last_gpu_count);
+        pub fn nr_no_gpu(&self) -> Option<&'static str> => (self.known_gpu_count()? == 0).then_some("This server has no GPU: Auto and CPU train on its CPU");
     }
 
     pub fn nr_gone_name(&self) -> String {
@@ -94,23 +74,6 @@ impl FoloApp {
                     .map(|d| d.name.clone())
             })
             .unwrap_or_else(|| "That dataset".into())
-    }
-
-    pub fn close_new_run(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        self.new_run_draft = self.new_run.take().and_then(|f| self.keep_draft(f));
-        self.restore_focus(window);
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub fn open_new_run_from(
-        &mut self,
-        config: &TrainConfig,
-        note: Option<String>,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        self.open_new_run_from_arch(config, ModelArch::v1(config.arch), note, w, cx);
     }
 
     /// Opens the New run dialog prefilled from an existing run, resolving its canonical arch.
@@ -445,19 +408,6 @@ impl FoloApp {
         ))
     }
 
-    pub fn dataset_val_note(&self) -> Option<&'static str> {
-        let f = self.new_run.as_ref()?;
-        let ds = self.store.dataset_summary(&f.dataset)?;
-        (ds.splits.train > 0 && ds.splits.val == 0 && !self.dataset_unreadable(&f.dataset)).then_some(
-            "No validation images: each epoch is scored on the training images, so its mAP shows fit to them, not accuracy on new images. Add a val split for a held-out score.",
-        )
-    }
-
-    pub fn dataset_blocked(&self) -> Option<String> {
-        let ds = self.store.dataset_summary(&self.new_run.as_ref()?.dataset)?;
-        (ds.splits.train == 0).then(|| format!("{} has no training images. Pick another dataset.", ds.name))
-    }
-
     pub fn nr_recheck_dataset(&mut self, cx: &mut Cx<'_>) {
         let Some(id) = self.new_run.as_ref().map(|f| f.dataset.clone()) else { return };
         if self.store.dataset_summary(&id).is_none_or(|d| d.splits.train > 0) {
@@ -498,17 +448,6 @@ impl FoloApp {
         } else {
             Some("Choose a GPU first")
         }
-    }
-
-    fn nr_common_blocked(&self) -> bool {
-        self.new_run.as_ref().is_some_and(|f| {
-            f.epochs_invalid
-                || f.close_invalid
-                || (f.lr_invalid && f.optimizer != 0)
-                || f.optimizer_blocks().is_some()
-        }) || self.compute_blocked().is_some()
-            || self.nr_arch_probe_pending()
-            || self.nr_folo2_blocked().is_some()
     }
 
     fn estimate_key(&self, cx: &App) -> Option<(String, TrainConfig, ModelArch)> {
@@ -672,10 +611,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn known_gpu_count(&self) -> Option<usize> {
-        self.store.system.ready().map(|s| s.gpus.len()).or(self.store.last_gpu_count)
-    }
-
     pub fn amp_blocked(&self, device: &str) -> Option<String> {
         if device == "cpu" {
             return Some("Off on the CPU: it needs a GPU with tensor cores".into());
@@ -686,10 +621,6 @@ impl FoloApp {
             (None, Some(amp)) => amp.clone(),
             (None, None) => "Mixed precision isn't available on this server".into(),
         })
-    }
-
-    pub fn nr_no_gpu(&self) -> Option<&'static str> {
-        (self.known_gpu_count()? == 0).then_some("This server has no GPU: Auto and CPU train on its CPU")
     }
 
     fn nr_device_local_gone(&self) -> Option<String> {
@@ -728,16 +659,5 @@ impl FoloApp {
             }
             _ => None,
         }
-    }
-}
-
-/// Replaces a 0-train-image list entry when a fresh per-dataset answer counts > 0 images.
-pub(super) fn recount_dataset(list: &mut [Dataset], ds: Dataset) -> bool {
-    match list.iter_mut().find(|d| d.id == ds.id) {
-        Some(slot) if slot.splits.train == 0 && ds.splits.train > 0 => {
-            *slot = ds;
-            true
-        }
-        _ => false,
     }
 }

@@ -59,47 +59,27 @@ impl FoloApp {
         )
     }
 
-    /// True when Model A's `Load::Ready` prediction matches current stage, model, device, IoU, and thresholds.
-    pub(crate) fn pred_a_is_fresh(&self) -> bool {
-        self.pred_is_fresh(false)
-    }
-
-    /// True when Model B's `Load::Ready` prediction matches current stage, model, device, IoU, and thresholds.
-    pub(crate) fn pred_b_is_fresh(&self) -> bool {
-        self.pred_is_fresh(true)
-    }
-
-    pub(super) fn pred_b_thresholds_stale(&self) -> bool {
-        !thresholds_match(
-            &self.play_compare.fetched_per_class_b,
-            self.play_compare.fetched_floor_b,
-            self.play_conf,
-            &self.play_per_class_b(),
-        )
-    }
-
-    pub(super) fn pred_b_needs_rerun(&self) -> bool {
-        self.pred_b_thresholds_stale() || (!self.play_compare.pred_b_pending && !self.pred_b_is_fresh())
-    }
-
-    fn fresh_pred(&self, is_b: bool) -> Option<&PredictResponse> {
-        if is_b {
-            self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten()
-        } else {
-            self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten()
-        }
-    }
-
-    pub(crate) fn has_play_export_json(&self) -> bool {
-        self.play_image.is_some()
-            && !self.play_stage_excluded_by_qa()
-            && (self.pred_a_is_fresh() || (self.play_compare.enabled && self.pred_b_is_fresh()))
-    }
-
-    fn cancel_pred_b_in_flight(&mut self) {
-        self.play_compare.pred_b_seq += 1;
-        let _ = crate::local::Ticket::take(&self.play_compare.line_b);
-        (self.play_compare.pred_b_pending, self.play_compare.pred_b_dim) = (false, false);
+    crate::impl_fns! {
+        /// True when Model A's `Load::Ready` prediction matches current stage, model, device, IoU, and thresholds.
+        pub(crate) fn pred_a_is_fresh(&self) -> bool => self.pred_is_fresh(false);
+        /// True when Model B's `Load::Ready` prediction matches current stage, model, device, IoU, and thresholds.
+        pub(crate) fn pred_b_is_fresh(&self) -> bool => self.pred_is_fresh(true);
+        pub(super) fn pred_b_thresholds_stale(&self) -> bool => !thresholds_match(&self.play_compare.fetched_per_class_b, self.play_compare.fetched_floor_b, self.play_conf, &self.play_per_class_b());
+        pub(super) fn pred_b_needs_rerun(&self) -> bool => self.pred_b_thresholds_stale() || (!self.play_compare.pred_b_pending && !self.pred_b_is_fresh());
+        fn fresh_pred(&self, is_b: bool) -> Option<&PredictResponse> => if is_b { self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten() } else { self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten() };
+        pub(crate) fn has_play_export_json(&self) -> bool => self.play_image.is_some() && !self.play_stage_excluded_by_qa() && (self.pred_a_is_fresh() || (self.play_compare.enabled && self.pred_b_is_fresh()));
+        fn cancel_pred_b_in_flight(&mut self) => { self.play_compare.pred_b_seq += 1; let _ = crate::local::Ticket::take(&self.play_compare.line_b); (self.play_compare.pred_b_pending, self.play_compare.pred_b_dim) = (false, false); };
+        pub fn play_shown_model_b(&self) -> Option<&Model> => self.play_model_ref(true);
+        pub(super) fn drop_play_model_b(&mut self, name: Option<String>) => { (self.play_compare.model_b, self.play_compare.model_b_run) = (None, None); self.play_compare.model_b_gone = self.play_compare.enabled.then_some(name).flatten(); self.clear_play_pred_b(); };
+        pub(super) fn clear_play_pred_b(&mut self) => { self.cancel_pred_b_in_flight(); self.clear_stage_pred(true); self.play_compare.clear_hover(); };
+        /// Discards cached/in-flight Model B predictions when its checkpoint is replaced in place.
+        pub(super) fn refresh_play_checkpoint_b(&mut self, rerun: bool, cx: &mut Cx<'_>) => { self.play_compare.model_b_run = self.play_shown_model_b().and_then(|m| m.run_id.clone()); self.clear_play_pred_b(); if rerun && self.play_compare.enabled && self.play_image.is_some() { self.run_predict_b(cx); } };
+        pub fn rerun_predict_b(&mut self, cx: &mut Cx<'_>) => self.rerun_stage_predict(true, cx);
+        /// Runs real inference for Model B (server or local GPU/CPU) with independent sequence cancellation.
+        pub fn run_predict_b(&mut self, cx: &mut Cx<'_>) => self.start_stage_predict(true, cx);
+        #[cfg(test)] pub(super) fn play_pred_b_answered(&mut self, seq: u64, key: (u64, String), r: ApiResult<PredictResponse>) => self.finish_stage_predict(true, seq, key, None, r);
+        fn filter_boxes_a<'a>(&self, boxes: &'a [ScoredBox]) -> Vec<&'a ScoredBox> => filter_detections_with_per_class(boxes, self.play_conf, &self.play_thresholds.per_class, self.play_effective_class());
+        pub(crate) fn prediction_truncated(&self, is_b: bool) -> bool => (if is_b { &self.play_compare.pred_b_meta } else { &self.play_compare.pred_a_meta }).as_ref().is_some_and(|m| m.truncated(self.play_conf)) && self.pred_is_fresh(is_b);
     }
 
     /// Enables or disables Compare A/B mode in Playground.
@@ -208,16 +188,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn play_shown_model_b(&self) -> Option<&Model> {
-        self.play_model_ref(true)
-    }
-
-    pub(super) fn drop_play_model_b(&mut self, name: Option<String>) {
-        (self.play_compare.model_b, self.play_compare.model_b_run) = (None, None);
-        self.play_compare.model_b_gone = self.play_compare.enabled.then_some(name).flatten();
-        self.clear_play_pred_b();
-    }
-
     pub(super) fn reconcile_play_model_b(&mut self, cx: &mut Cx<'_>) {
         if self.store.models.ready().is_none() {
             return;
@@ -254,54 +224,6 @@ impl FoloApp {
             (self.play_compare.model_b, self.play_compare.model_b_run) = (Some(id), run);
             self.run_predict_b(cx);
         }
-    }
-
-    pub(super) fn clear_play_pred_b(&mut self) {
-        self.cancel_pred_b_in_flight();
-        self.clear_stage_pred(true);
-        self.play_compare.clear_hover();
-    }
-
-    /// Discards cached/in-flight Model B predictions when its checkpoint is replaced in place.
-    pub(super) fn refresh_play_checkpoint_b(&mut self, rerun: bool, cx: &mut Cx<'_>) {
-        self.play_compare.model_b_run = self.play_shown_model_b().and_then(|m| m.run_id.clone());
-        self.clear_play_pred_b();
-        if rerun && self.play_compare.enabled && self.play_image.is_some() {
-            self.run_predict_b(cx);
-        }
-    }
-
-    pub fn rerun_predict_b(&mut self, cx: &mut Cx<'_>) {
-        self.rerun_stage_predict(true, cx);
-    }
-
-    /// Runs real inference for Model B (server or local GPU/CPU) with independent sequence cancellation.
-    pub fn run_predict_b(&mut self, cx: &mut Cx<'_>) {
-        self.start_stage_predict(true, cx);
-    }
-
-    #[cfg(test)]
-    pub(super) fn play_pred_b_answered(
-        &mut self,
-        seq: u64,
-        key: (u64, String),
-        r: ApiResult<PredictResponse>,
-    ) {
-        self.finish_stage_predict(true, seq, key, None, r);
-    }
-
-    fn filter_boxes_a<'a>(&self, boxes: &'a [ScoredBox]) -> Vec<&'a ScoredBox> {
-        filter_detections_with_per_class(
-            boxes,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_effective_class(),
-        )
-    }
-
-    pub(crate) fn prediction_truncated(&self, is_b: bool) -> bool {
-        let meta = if is_b { &self.play_compare.pred_b_meta } else { &self.play_compare.pred_a_meta };
-        meta.as_ref().is_some_and(|m| m.truncated(self.play_conf)) && self.pred_is_fresh(is_b)
     }
 
     fn compare_side_export<'a>(
@@ -585,14 +507,7 @@ impl FoloApp {
     }
 }
 
-pub(crate) fn export_default_dir() -> PathBuf {
-    std::env::current_dir().unwrap_or_default()
-}
-
-pub(crate) fn picked_save(
-    this: &folo_ui::WeakEntity<FoloApp>,
-    answer: Result<anyhow::Result<Option<PathBuf>>, folo_ui::oneshot::Canceled>,
-    cx: &mut folo_ui::AsyncApp,
-) -> Option<PathBuf> {
-    super::actions::picked_dialog(this, answer, "The save dialog didn't open", cx)
+crate::impl_fns! {
+    pub(crate) fn export_default_dir() -> PathBuf => std::env::current_dir().unwrap_or_default();
+    pub(crate) fn picked_save(this: &folo_ui::WeakEntity<FoloApp>, answer: Result<anyhow::Result<Option<PathBuf>>, folo_ui::oneshot::Canceled>, cx: &mut folo_ui::AsyncApp) -> Option<PathBuf> => super::actions::picked_dialog(this, answer, "The save dialog didn't open", cx);
 }

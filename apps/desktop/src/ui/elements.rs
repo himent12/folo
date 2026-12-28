@@ -69,6 +69,19 @@ crate::impl_fns! {
     pub fn baseline_lift(big: TypeStep, small: TypeStep) -> f32 => { let f = |s: TypeStep| (s.line - s.size) / 2. + 0.2 * s.size; (f(big) - f(small)).max(0.) };
     pub fn kv(t: &Theme, key: &str, value: impl IntoElement) -> Div => div().row().justify_between().gap(px(12.)).min_h(px(28.)).pair(text(ty::SM, t.text_tertiary).flex_none().child(key.to_string()), div().min_w_0().flex().justify_end().child(value));
     pub fn panel(t: &Theme) -> Div => div().bg(t.bg_panel).border_col(t.line_default).rad(radius::LG);
+    /// Keycap for shortcut hints.
+    pub fn kbd(t: &Theme, key: impl Into<SharedString>) -> Div => text(ty::SM, t.text_secondary).med().h(px(18.)).min_w(px(18.)).px(px(4.)).center().flex_none().surface_box(t.bg_active, t.line_subtle, radius::SM).child(key.into());
+    /// Monospace path wrapped after path separators to fit `width`.
+    pub fn path_text(window: &mut folo_ui::Window, s: TypeStep, color: Hsla, path: &str, width: f32) -> Div => div().full_min0().col().children(path_lines(path, width, |p| crate::charts::mono_width(window, p, s.size) / px(1.)).into_iter().map(|l| text(s, color).font_family(MONO).wrap().child(l)));
+    pub fn line_swatch(color: Hsla, dashed: bool, dotted: bool, weight: f32) -> Div => if dotted { div().w(px(10.)).flex_gap(2.).children((0..3).map(move |_| div().size(px(2.)).rounded_full().bg(color))) } else if dashed { div().w(px(10.)).flex_gap(2.).children((0..2).map(move |_| div().w(px(4.)).h(px(2.)).bg(color))) } else { div().w(px(10.)).h(px(weight)).rounded_full().bg(color) };
+    pub fn metric(t: &Theme, value: impl Into<SharedString>, unit: &str, s: TypeStep, unit_step: TypeStep) -> Div => div().bottom_row(4.).nw().child(text(s, t.text_primary).tnum().child(value.into())).child_if(!unit.is_empty(), || text(unit_step, t.text_tertiary).tnum().pb(px(baseline_lift(s, unit_step))).child(unit.to_string()));
+    pub fn panel_header(t: &Theme, title: &str) -> Div => div().row().justify_between().gap(px(8.)).h(px(40.)).px(px(16.)).border_b_1().border_color(t.line_default).child(text(ty::MD, t.text_primary).semi().child(title.to_string()));
+    pub fn vline(t: &Theme) -> Div => div().w(px(1.)).h_full().flex_none().bg(t.line_subtle);
+    pub fn progress(t: &Theme, frac: f32, color: Hsla, height: f32) -> Div => { let r = px(height / 2.); div().w_full().h(px(height)).rounded(r).bg(t.bg_active).overflow_hidden().child(div().h_full().w(relative(frac.clamp(0.0, 1.0))).rounded(r).bg(color)) };
+    pub fn skeleton(t: &Theme, id: impl Into<SharedString>) -> AnyElement => pulse_opacity(div().size_full().rad(radius::SM).bg(t.bg_active), format!("skel-{}", id.into()), 1400, |p| 0.55 + 0.45 * ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5));
+    /// A neutral placeholder for a screen that has no content yet.
+    pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str) -> Div => toned_empty_state(t, icon_path, title, body, Tone::Neutral);
+    pub fn select_bar(t: &Theme) -> Div => div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded_full().bg(t.accent_fill());
 }
 
 /// Centred text where `` `backticked` `` spans render as inline mono code chips.
@@ -121,28 +134,6 @@ pub fn meta_row(
         })
 }
 
-/// Keycap for shortcut hints.
-pub fn kbd(t: &Theme, key: impl Into<SharedString>) -> Div {
-    text(ty::SM, t.text_secondary)
-        .med()
-        .h(px(18.))
-        .min_w(px(18.))
-        .px(px(4.))
-        .center()
-        .flex_none()
-        .surface_box(t.bg_active, t.line_subtle, radius::SM)
-        .child(key.into())
-}
-
-/// Monospace path wrapped after path separators to fit `width`.
-pub fn path_text(window: &mut folo_ui::Window, s: TypeStep, color: Hsla, path: &str, width: f32) -> Div {
-    let lines = path_lines(path, width, |p| crate::charts::mono_width(window, p, s.size) / px(1.));
-    div()
-        .full_min0()
-        .col()
-        .children(lines.into_iter().map(|l| text(s, color).font_family(MONO).wrap().child(l)))
-}
-
 fn path_lines(path: &str, width: f32, mut width_of: impl FnMut(&str) -> f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for seg in path.split_inclusive(['\\', '/']) {
@@ -152,37 +143,6 @@ fn path_lines(path: &str, width: f32, mut width_of: impl FnMut(&str) -> f32) -> 
         }
     }
     lines
-}
-
-pub fn line_swatch(color: Hsla, dashed: bool, dotted: bool, weight: f32) -> Div {
-    if dotted {
-        div()
-            .w(px(10.))
-            .flex_gap(2.)
-            .children((0..3).map(move |_| div().size(px(2.)).rounded_full().bg(color)))
-    } else if dashed {
-        div().w(px(10.)).flex_gap(2.).children((0..2).map(move |_| div().w(px(4.)).h(px(2.)).bg(color)))
-    } else {
-        div().w(px(10.)).h(px(weight)).rounded_full().bg(color)
-    }
-}
-
-pub fn metric(
-    t: &Theme,
-    value: impl Into<SharedString>,
-    unit: &str,
-    s: TypeStep,
-    unit_step: TypeStep,
-) -> Div {
-    div().bottom_row(4.).nw().child(text(s, t.text_primary).tnum().child(value.into())).child_if(
-        !unit.is_empty(),
-        || {
-            text(unit_step, t.text_tertiary)
-                .tnum()
-                .pb(px(baseline_lift(s, unit_step)))
-                .child(unit.to_string())
-        },
-    )
 }
 
 pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: TypeStep) -> Div {
@@ -228,33 +188,6 @@ pub fn chart_section(
     )
 }
 
-pub fn panel_header(t: &Theme, title: &str) -> Div {
-    div()
-        .row()
-        .justify_between()
-        .gap(px(8.))
-        .h(px(40.))
-        .px(px(16.))
-        .border_b_1()
-        .border_color(t.line_default)
-        .child(text(ty::MD, t.text_primary).semi().child(title.to_string()))
-}
-
-pub fn vline(t: &Theme) -> Div {
-    div().w(px(1.)).h_full().flex_none().bg(t.line_subtle)
-}
-
-pub fn progress(t: &Theme, frac: f32, color: Hsla, height: f32) -> Div {
-    let r = px(height / 2.);
-    div()
-        .w_full()
-        .h(px(height))
-        .rounded(r)
-        .bg(t.bg_active)
-        .overflow_hidden()
-        .child(div().h_full().w(relative(frac.clamp(0.0, 1.0))).rounded(r).bg(color))
-}
-
 fn pulse_opacity(el: Div, id: String, ms: u64, curve: impl Fn(f32) -> f32 + 'static) -> AnyElement {
     if reduce_motion() {
         return el.any();
@@ -265,20 +198,6 @@ fn pulse_opacity(el: Div, id: String, ms: u64, curve: impl Fn(f32) -> f32 + 'sta
         curve,
     )
     .any()
-}
-
-pub fn skeleton(t: &Theme, id: impl Into<SharedString>) -> AnyElement {
-    pulse_opacity(
-        div().size_full().rad(radius::SM).bg(t.bg_active),
-        format!("skel-{}", id.into()),
-        1400,
-        |p| 0.55 + 0.45 * ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5),
-    )
-}
-
-/// A neutral placeholder for a screen that has no content yet.
-pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str) -> Div {
-    toned_empty_state(t, icon_path, title, body, Tone::Neutral)
 }
 
 /// A placeholder whose icon reflects a warning, an error or another status.
@@ -299,10 +218,6 @@ pub fn toned_empty_state(t: &Theme, icon_path: &'static str, title: &str, body: 
     )
 }
 
-pub fn select_bar(t: &Theme) -> Div {
-    div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded_full().bg(t.accent_fill())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Neutral,
@@ -314,15 +229,8 @@ pub enum Tone {
 }
 
 impl Tone {
-    pub fn colors(self, t: &Theme) -> (Hsla, Hsla, Hsla) {
-        match self {
-            Tone::Neutral => (t.bg_active, t.text_secondary, t.text_tertiary),
-            Tone::Accent => (t.accent_muted, t.accent_text, t.accent_fill()),
-            Tone::Success => (t.success_muted, t.success_text, t.success_solid),
-            Tone::Warning => (t.warning_muted, t.warning_text, t.warning_solid),
-            Tone::Danger => (t.danger_muted, t.danger_text, t.danger_solid),
-            Tone::Info => (t.info_muted, t.info_text, t.info_solid),
-        }
+    crate::impl_fns! {
+        pub fn colors(self, t: &Theme) -> (Hsla, Hsla, Hsla) => match self { Tone::Neutral => (t.bg_active, t.text_secondary, t.text_tertiary), Tone::Accent => (t.accent_muted, t.accent_text, t.accent_fill()), Tone::Success => (t.success_muted, t.success_text, t.success_solid), Tone::Warning => (t.warning_muted, t.warning_text, t.warning_solid), Tone::Danger => (t.danger_muted, t.danger_text, t.danger_solid), Tone::Info => (t.info_muted, t.info_text, t.info_solid) };
     }
 }
 
@@ -337,73 +245,14 @@ pub enum StatusKind {
 }
 
 impl StatusKind {
-    pub fn of_run(s: RunStatus) -> Self {
-        match s {
-            RunStatus::Queued => Self::Queued,
-            RunStatus::Running => Self::Running,
-            RunStatus::Stopping => Self::Stopping,
-            RunStatus::Completed => Self::Completed,
-            RunStatus::Failed => Self::Failed,
-            RunStatus::Stopped => Self::Stopped,
-        }
-    }
-
-    pub fn of_entry(s: BenchEntryStatus) -> Self {
-        match s {
-            BenchEntryStatus::Queued => Self::Queued,
-            BenchEntryStatus::Running => Self::Running,
-            BenchEntryStatus::Stopping => Self::Stopping,
-            BenchEntryStatus::Done => Self::Completed,
-            BenchEntryStatus::Failed => Self::Failed,
-            BenchEntryStatus::Stopped => Self::Stopped,
-        }
-    }
-
-    pub fn of_loop(s: BenchLoopStatus) -> Self {
-        match s {
-            BenchLoopStatus::Running => Self::Running,
-            BenchLoopStatus::Stopping => Self::Stopping,
-            BenchLoopStatus::Done => Self::Completed,
-            BenchLoopStatus::Failed => Self::Failed,
-            BenchLoopStatus::Stopped => Self::Stopped,
-        }
-    }
-
-    pub fn of_instance(s: CloudInstanceStatus) -> Self {
-        match s {
-            CloudInstanceStatus::Running => Self::Running,
-            CloudInstanceStatus::Terminating => Self::Stopping,
-            CloudInstanceStatus::Terminated => Self::Stopped,
-            CloudInstanceStatus::Lost => Self::Failed,
-            CloudInstanceStatus::Launching | CloudInstanceStatus::Starting | CloudInstanceStatus::Unknown => {
-                Self::Queued
-            }
-        }
-    }
-
-    pub fn tone(self) -> Tone {
-        match self {
-            Self::Queued | Self::Stopped => Tone::Neutral,
-            Self::Running => Tone::Accent,
-            Self::Stopping => Tone::Warning,
-            Self::Completed => Tone::Success,
-            Self::Failed => Tone::Danger,
-        }
-    }
-
-    pub fn hue(self, t: &Theme) -> Hsla {
-        match self {
-            Self::Queued => t.text_secondary,
-            Self::Stopped => t.text_tertiary,
-            k => k.tone().colors(t).2,
-        }
-    }
-
-    pub fn ink(self, t: &Theme) -> Hsla {
-        match self {
-            Self::Queued | Self::Stopped => t.text_secondary,
-            _ => t.text_primary,
-        }
+    crate::impl_fns! {
+        pub fn of_run(s: RunStatus) -> Self => match s { RunStatus::Queued => Self::Queued, RunStatus::Running => Self::Running, RunStatus::Stopping => Self::Stopping, RunStatus::Completed => Self::Completed, RunStatus::Failed => Self::Failed, RunStatus::Stopped => Self::Stopped };
+        pub fn of_entry(s: BenchEntryStatus) -> Self => match s { BenchEntryStatus::Queued => Self::Queued, BenchEntryStatus::Running => Self::Running, BenchEntryStatus::Stopping => Self::Stopping, BenchEntryStatus::Done => Self::Completed, BenchEntryStatus::Failed => Self::Failed, BenchEntryStatus::Stopped => Self::Stopped };
+        pub fn of_loop(s: BenchLoopStatus) -> Self => match s { BenchLoopStatus::Running => Self::Running, BenchLoopStatus::Stopping => Self::Stopping, BenchLoopStatus::Done => Self::Completed, BenchLoopStatus::Failed => Self::Failed, BenchLoopStatus::Stopped => Self::Stopped };
+        pub fn of_instance(s: CloudInstanceStatus) -> Self => match s { CloudInstanceStatus::Running => Self::Running, CloudInstanceStatus::Terminating => Self::Stopping, CloudInstanceStatus::Terminated => Self::Stopped, CloudInstanceStatus::Lost => Self::Failed, CloudInstanceStatus::Launching | CloudInstanceStatus::Starting | CloudInstanceStatus::Unknown => Self::Queued };
+        pub fn tone(self) -> Tone => match self { Self::Queued | Self::Stopped => Tone::Neutral, Self::Running => Tone::Accent, Self::Stopping => Tone::Warning, Self::Completed => Tone::Success, Self::Failed => Tone::Danger };
+        pub fn hue(self, t: &Theme) -> Hsla => match self { Self::Queued => t.text_secondary, Self::Stopped => t.text_tertiary, k => k.tone().colors(t).2 };
+        pub fn ink(self, t: &Theme) -> Hsla => match self { Self::Queued | Self::Stopped => t.text_secondary, _ => t.text_primary };
     }
 }
 
@@ -415,15 +264,11 @@ crate::impl_fns! {
     pub fn status_label(r: &Run) -> &'static str => r.cloud_pending().map_or(r.status.label(), |c| c.phase.label());
     pub fn status_dot(t: &Theme, r: &Run, id: &str, stale: bool) -> Div => if stale { text(ty::SM, t.text_secondary).nw().child("Last known") } else { status_cell(t, StatusKind::of_run(r.status), status_label(r), format!("sd-{id}")) };
     pub fn status_badge(t: &Theme, r: &Run, id: &str, stale: bool) -> Div => if stale { badge(t, format!("Last known · {}", status_label(r)), Tone::Warning) } else { status_badge_of(t, StatusKind::of_run(r.status), status_label(r), format!("badge-{id}")) };
-}
-
-fn breathe(el: Div, live: bool, id: impl Into<SharedString>) -> AnyElement {
-    if !live {
-        return el.any();
-    }
-    pulse_opacity(el, format!("breathe-{}", id.into()), 2400, |p| {
-        0.7 + 0.3 * (p * std::f32::consts::TAU).cos()
-    })
+    fn breathe(el: Div, live: bool, id: impl Into<SharedString>) -> AnyElement => if !live { el.any() } else { pulse_opacity(el, format!("breathe-{}", id.into()), 2400, |p| 0.7 + 0.3 * (p * std::f32::consts::TAU).cos()) };
+    fn pill_text(t: &Theme, tone: Tone, r: f32) -> (Div, Hsla) => { let (bg, fg, _) = tone.colors(t); (text(ty::SM, fg).med().h(px(20.)).row().flex_none().rad(r).bg(bg).nw(), fg) };
+    pub fn e2e_tag(t: &Theme, id: impl Into<SharedString>) -> folo_ui::Stateful<Div> => div().id(id.into()).tooltip(crate::controls::tip(crate::app::FoloApp::E2E_HELP, None)).flex_none().px(px(4.)).rad(radius::XS).bg(t.bg_active).child(text(ty::SM, t.text_secondary).child("e2e"));
+    pub fn badge_icon(t: &Theme, mark: &'static str, label: impl Into<SharedString>, tone: Tone) -> Div => { let (bg, fg, _) = tone.colors(t); div().h(px(20.)).px(px(6.)).row().flex_none().gap(px(5.)).rad(radius::XS).bg(bg).pair(icon(mark, 12., fg), text(ty::SM, fg).med().nw().child(label.into())) };
+    pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div => div().row().gap(px(8.)).pair(flex_cell(progress(t, r.progress(), if !stale && r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary }, 3.)), text(ty::SM, t.text_secondary).tnum().w_fix(num_w).nw().text_right().child(format!("{} / {}", r.epoch, r.epochs)));
 }
 
 pub fn status_mark(kind: StatusKind, color: Hsla, id: impl Into<SharedString>) -> AnyElement {
@@ -443,54 +288,6 @@ pub fn status_mark(kind: StatusKind, color: Hsla, id: impl Into<SharedString>) -
         StatusKind::Stopped => div().size(px(6.)).rad(1.5).bg(color).any(),
     };
     div().size(px(8.)).flex_none().center().child(mark).any()
-}
-
-fn pill_text(t: &Theme, tone: Tone, r: f32) -> (Div, Hsla) {
-    let (bg, fg, _) = tone.colors(t);
-    let el = text(ty::SM, fg).med().h(px(20.)).row().flex_none().rad(r).bg(bg).nw();
-    (el, fg)
-}
-
-pub fn e2e_tag(t: &Theme, id: impl Into<SharedString>) -> folo_ui::Stateful<Div> {
-    div()
-        .id(id.into())
-        .tooltip(crate::controls::tip(crate::app::FoloApp::E2E_HELP, None))
-        .flex_none()
-        .px(px(4.))
-        .rad(radius::XS)
-        .bg(t.bg_active)
-        .child(text(ty::SM, t.text_secondary).child("e2e"))
-}
-
-pub fn badge_icon(t: &Theme, mark: &'static str, label: impl Into<SharedString>, tone: Tone) -> Div {
-    let (bg, fg, _) = tone.colors(t);
-    div()
-        .h(px(20.))
-        .px(px(6.))
-        .row()
-        .flex_none()
-        .gap(px(5.))
-        .rad(radius::XS)
-        .bg(bg)
-        .pair(icon(mark, 12., fg), text(ty::SM, fg).med().nw().child(label.into()))
-}
-
-pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div {
-    let bar = flex_cell(progress(
-        t,
-        r.progress(),
-        if !stale && r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary },
-        3.,
-    ));
-    div().row().gap(px(8.)).pair(
-        bar,
-        text(ty::SM, t.text_secondary)
-            .tnum()
-            .w_fix(num_w)
-            .nw()
-            .text_right()
-            .child(format!("{} / {}", r.epoch, r.epochs)),
-    )
 }
 
 #[cfg(test)]

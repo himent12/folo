@@ -10,28 +10,13 @@ use super::lists::List;
 use super::{Cx, DeleteTarget, FoloApp, Route, ServerMode, act, text_input};
 
 impl FoloApp {
-    fn run_mut(&mut self, id: &str) -> Option<&mut Run> {
-        self.store.runs.ready_mut()?.iter_mut().find(|r| r.id == id)
-    }
-
-    pub(super) fn require_server(
-        &mut self,
-        title: &'static str,
-        body: &'static str,
-        cx: &mut Cx<'_>,
-    ) -> bool {
-        if self.server_mode == ServerMode::Mock {
-            self.toast_detail(Tone::Info, title, body, cx);
-            return false;
-        }
-        true
-    }
-
-    fn replace_run(&mut self, run: Run, cx: &mut Cx<'_>) {
-        if let Some(slot) = self.store.runs.ready_mut().and_then(|l| l.iter_mut().find(|r| r.id == run.id)) {
-            *slot = run;
-        }
-        self.changed_here(List::Runs, cx);
+    crate::impl_fns! {
+        fn run_mut(&mut self, id: &str) -> Option<&mut Run> => self.store.runs.ready_mut()?.iter_mut().find(|r| r.id == id);
+        pub(super) fn require_server(&mut self, title: &'static str, body: &'static str, cx: &mut Cx<'_>) -> bool => if self.server_mode == ServerMode::Mock { self.toast_detail(Tone::Info, title, body, cx); false } else { true };
+        fn replace_run(&mut self, run: Run, cx: &mut Cx<'_>) => { if let Some(slot) = self.store.runs.ready_mut().and_then(|l| l.iter_mut().find(|r| r.id == run.id)) { *slot = run; } self.changed_here(List::Runs, cx); };
+        fn finish_forget(&mut self, list: List, cx: &mut Cx<'_>) => { self.changed_here(list, cx); self.close_menus(); if let Some((_, dest)) = super::navigation::deleted_route(&self.deleted, &self.route) { self.route_pending = Some(dest); } };
+        fn forget_dataset(&mut self, id: &str, cx: &mut Cx<'_>) => { if let Some(d) = self.store.dataset_summary(id) { self.deleted.insert(id.to_string(), d.name.clone()); } self.purge_dataset_cache(id, cx); if let Some(l) = self.store.datasets.ready_mut() { l.retain(|d| d.id != id); } self.finish_forget(List::Datasets, cx); };
+        pub fn export_model(&mut self, id: String, format: &'static str, cx: &mut Cx<'_>) => self.export_model_with_options(id, ModelExportOptions::plain(format), cx);
     }
 
     /// Opens the Generate synthetic dataset dialog (or explains why it needs `folo serve`).
@@ -286,25 +271,6 @@ impl FoloApp {
         self.finish_forget(List::Models, cx);
     }
 
-    fn finish_forget(&mut self, list: List, cx: &mut Cx<'_>) {
-        self.changed_here(list, cx);
-        self.close_menus();
-        if let Some((_, dest)) = super::navigation::deleted_route(&self.deleted, &self.route) {
-            self.route_pending = Some(dest);
-        }
-    }
-
-    fn forget_dataset(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if let Some(d) = self.store.dataset_summary(id) {
-            self.deleted.insert(id.to_string(), d.name.clone());
-        }
-        self.purge_dataset_cache(id, cx);
-        if let Some(list) = self.store.datasets.ready_mut() {
-            list.retain(|d| d.id != id);
-        }
-        self.finish_forget(List::Datasets, cx);
-    }
-
     /// Removes a queued run that has not started yet.
     pub fn remove_queued(&mut self, id: String, cx: &mut Cx<'_>) {
         self.confirm_stop = None;
@@ -361,10 +327,6 @@ impl FoloApp {
             },
         );
         cx.notify();
-    }
-
-    pub fn export_model(&mut self, id: String, format: &'static str, cx: &mut Cx<'_>) {
-        self.export_model_with_options(id, ModelExportOptions::plain(format), cx);
     }
 
     pub fn export_model_with_options(&mut self, id: String, opts: ModelExportOptions, cx: &mut Cx<'_>) {
@@ -436,35 +398,10 @@ pub(super) fn stop_toast(r: &Run, dequeued: bool) -> Option<(String, Option<&'st
     }
 }
 
-pub(super) fn picked_dialog<T>(
-    this: &folo_ui::WeakEntity<FoloApp>,
-    answer: Result<anyhow::Result<Option<T>>, folo_ui::oneshot::Canceled>,
-    err_title: &'static str,
-    cx: &mut folo_ui::AsyncApp,
-) -> Option<T> {
-    match answer {
-        Ok(Ok(value)) => value,
-        Ok(Err(e)) => {
-            this.update(cx, |this, cx| this.toast_detail(Tone::Danger, err_title, e.to_string(), cx)).ok();
-            None
-        }
-        Err(_) => None,
-    }
-}
-
-pub(crate) fn picked(
-    this: &folo_ui::WeakEntity<FoloApp>,
-    answer: Result<anyhow::Result<Option<Vec<std::path::PathBuf>>>, folo_ui::oneshot::Canceled>,
-    cx: &mut folo_ui::AsyncApp,
-) -> Option<std::path::PathBuf> {
-    picked_dialog(this, answer, "The file dialog didn't open", cx)?.into_iter().next()
-}
-
-fn upsert_dataset(list: &mut Vec<Dataset>, ds: Dataset) {
-    match list.iter_mut().find(|d| d.id == ds.id) {
-        Some(slot) => *slot = ds,
-        None => list.push(ds),
-    }
+crate::impl_fns! {
+    pub(super) fn picked_dialog[T](this: &folo_ui::WeakEntity<FoloApp>, answer: Result<anyhow::Result<Option<T>>, folo_ui::oneshot::Canceled>, err_title: &'static str, cx: &mut folo_ui::AsyncApp) -> Option<T> => match answer { Ok(Ok(v)) => v, Ok(Err(e)) => { this.update(cx, |t, cx| t.toast_detail(Tone::Danger, err_title, e.to_string(), cx)).ok(); None } Err(_) => None };
+    pub(crate) fn picked(this: &folo_ui::WeakEntity<FoloApp>, answer: Result<anyhow::Result<Option<Vec<std::path::PathBuf>>>, folo_ui::oneshot::Canceled>, cx: &mut folo_ui::AsyncApp) -> Option<std::path::PathBuf> => picked_dialog(this, answer, "The file dialog didn't open", cx)?.into_iter().next();
+    fn upsert_dataset(list: &mut Vec<Dataset>, ds: Dataset) => match list.iter_mut().find(|d| d.id == ds.id) { Some(slot) => *slot = ds, None => list.push(ds) };
 }
 
 fn removal_refused(e: &ApiError, files: bool) -> String {

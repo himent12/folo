@@ -465,15 +465,33 @@ impl Drop for WindowsWindow {
 }
 
 impl PlatformWindow for WindowsWindow {
-    fn accessibility(&self) -> Option<&super::Accessibility> {
-        Some(&self.0.accessibility)
-    }
-    fn bounds(&self) -> Bounds<Pixels> {
-        let s = self.0.state.borrow();
-        Bounds { origin: s.origin, size: s.logical_size }
-    }
-    fn is_maximized(&self) -> bool {
-        self.0.is_maximized()
+    crate::impl_fns! {
+        fn accessibility(&self) -> Option<&super::Accessibility> => Some(&self.0.accessibility);
+        fn bounds(&self) -> Bounds<Pixels> => { let s = self.0.state.borrow(); Bounds { origin: s.origin, size: s.logical_size } };
+        fn is_maximized(&self) -> bool => self.0.is_maximized();
+        fn content_size(&self) -> Size<Pixels> => self.0.state.borrow().logical_size;
+        fn scale_factor(&self) -> f32 => self.0.state.borrow().scale_factor;
+        fn appearance(&self) -> WindowAppearance => self.0.state.borrow().appearance;
+        fn display(&self) -> Option<Rc<dyn PlatformDisplay>> => Some(Rc::new(self.0.state.borrow().display));
+        fn mouse_position(&self) -> Point<Pixels> => { let p = self.0.client_cursor_pos(self.0.hwnd); logical_point(p.x as f32, p.y as f32, self.scale_factor()) };
+        fn modifiers(&self) -> Modifiers => super::keyboard::current_modifiers();
+        fn capslock(&self) -> Capslock => super::keyboard::current_capslock();
+        fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) => { let prev = self.0.state.borrow_mut().input_handler.replace(h); drop(prev); };
+        fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> => self.0.state.borrow_mut().input_handler.take();
+        fn is_active(&self) -> bool => self.0.hwnd == unsafe {
+            // SAFETY: plain query.
+            GetActiveWindow()
+        };
+        fn is_hovered(&self) -> bool => self.0.state.borrow().hovered;
+        fn set_title(&mut self, title: &str) => {
+            let _ = unsafe {
+                // SAFETY: HSTRING outlives SetWindowTextW.
+                SetWindowTextW(self.0.hwnd, &HSTRING::from(title))
+            };
+        };
+        fn is_fullscreen(&self) -> bool => self.0.state.borrow().is_fullscreen();
+        fn request_frame(&self) => self.0.shared.pacer.request(&self.0.frame);
+        fn update_ime_position(&self, bounds: Bounds<Pixels>) => { self.0.state.borrow_mut().ime_position = Some(bounds); super::keyboard::position_ime(&self.0); };
     }
     fn window_bounds(&self) -> WindowBounds {
         let (bounds, maximized) = self.0.calculate_window_bounds();
@@ -486,9 +504,6 @@ impl PlatformWindow for WindowsWindow {
             WindowBounds::Windowed(bounds)
         }
     }
-    fn content_size(&self) -> Size<Pixels> {
-        self.0.state.borrow().logical_size
-    }
     fn resize(&mut self, size: Size<Pixels>) {
         let (r, o) = {
             let s = self.0.state.borrow();
@@ -499,24 +514,6 @@ impl PlatformWindow for WindowsWindow {
             set_pos_noactivate(inner.hwnd, o.x.0, o.y.0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE);
         });
     }
-    #[rustfmt::skip]
-    fn scale_factor(&self) -> f32 { self.0.state.borrow().scale_factor }
-    #[rustfmt::skip]
-    fn appearance(&self) -> WindowAppearance { self.0.state.borrow().appearance }
-    #[rustfmt::skip]
-    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> { Some(Rc::new(self.0.state.borrow().display)) }
-    fn mouse_position(&self) -> Point<Pixels> {
-        let p = self.0.client_cursor_pos(self.0.hwnd);
-        logical_point(p.x as f32, p.y as f32, self.scale_factor())
-    }
-    #[rustfmt::skip]
-    fn modifiers(&self) -> Modifiers { super::keyboard::current_modifiers() }
-    #[rustfmt::skip]
-    fn capslock(&self) -> Capslock { super::keyboard::current_capslock() }
-    #[rustfmt::skip]
-    fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) { let prev = self.0.state.borrow_mut().input_handler.replace(h); drop(prev); }
-    #[rustfmt::skip]
-    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> { self.0.state.borrow_mut().input_handler.take() }
     fn activate(&self) {
         if self.0.offscreen {
             return self.0.apply_initial_placement();
@@ -544,17 +541,6 @@ impl PlatformWindow for WindowsWindow {
                 let _ = SetForegroundWindow(hwnd);
             }
         });
-    }
-    fn is_active(&self) -> bool {
-        // SAFETY: plain query.
-        self.0.hwnd == unsafe { GetActiveWindow() }
-    }
-    fn is_hovered(&self) -> bool {
-        self.0.state.borrow().hovered
-    }
-    fn set_title(&mut self, title: &str) {
-        // SAFETY: HSTRING outlives SetWindowTextW.
-        let _ = unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) };
     }
     fn minimize(&self) {
         if self.0.offscreen {
@@ -585,12 +571,6 @@ impl PlatformWindow for WindowsWindow {
             *state = WindowOpenState::Fullscreen;
         }
     }
-    fn is_fullscreen(&self) -> bool {
-        self.0.state.borrow().is_fullscreen()
-    }
-    fn request_frame(&self) {
-        self.0.shared.pacer.request(&self.0.frame);
-    }
     impl_callback_setters!(self => self.0.state.borrow_mut().callbacks);
     fn set_frame_appearance(&self, appearance: Option<WindowAppearance>) {
         let frame = {
@@ -608,10 +588,6 @@ impl PlatformWindow for WindowsWindow {
         )];
         platform::blit(self.0.paint_dc.get().unwrap_or(self.0.hdc), frame, if full { &all } else { damage });
         trace_first_present();
-    }
-    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        self.0.state.borrow_mut().ime_position = Some(bounds);
-        super::keyboard::position_ime(&self.0);
     }
 }
 

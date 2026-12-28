@@ -337,38 +337,17 @@ impl WindowsPlatform {
         Ok(Self { shared, text_system, quit_callbacks: RefCell::default(), services, _parker })
     }
 
-    /// Called once the message loop has ended (after `quit`, or when the last window closed).
-    pub fn on_quit(&self, callback: Box<dyn FnMut()>) {
-        self.quit_callbacks.borrow_mut().push(callback);
-    }
-
-    /// The dispatcher, as its concrete type.
-    pub fn windows_dispatcher(&self) -> Arc<WindowsDispatcher> {
-        self.shared.dispatcher.clone()
-    }
-
-    /// Opens a window and returns it as its concrete type (tests and tools reach the handle).
-    pub fn open_windows_window(&self, params: WindowParams) -> Result<WindowsWindow> {
-        self.open_with_offscreen(params, offscreen())
-    }
-
-    pub(crate) fn open_with_offscreen(&self, params: WindowParams, off: bool) -> Result<WindowsWindow> {
-        let window = WindowsWindow::new_with_offscreen(params, self.shared.clone(), off)?;
-        self.shared.windows.borrow_mut().push(window.hwnd().0 as isize);
-        Ok(window)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn launch_with(&mut self, offscreen: bool, launcher: Box<dyn Launcher>) -> bool {
-        std::mem::replace(&mut self.services, Services::new(offscreen, launcher)).offscreen()
-    }
-    #[cfg(test)]
-    pub(crate) fn window_handles(&self) -> Vec<HWND> {
-        self.shared.windows.borrow().iter().map(|&h| HWND(h as _)).collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn set_test_client_cursor(&self, point: Option<POINT>) {
-        self.shared.test_client_cursor.set(point);
+    crate::impl_fns! {
+        /// Called once the message loop has ended (after `quit`, or when the last window closed).
+        pub fn on_quit(&self, callback: Box<dyn FnMut()>) => self.quit_callbacks.borrow_mut().push(callback);
+        /// The dispatcher, as its concrete type.
+        pub fn windows_dispatcher(&self) -> Arc<WindowsDispatcher> => self.shared.dispatcher.clone();
+        /// Opens a window and returns it as its concrete type (tests and tools reach the handle).
+        pub fn open_windows_window(&self, params: WindowParams) -> Result<WindowsWindow> => self.open_with_offscreen(params, offscreen());
+        pub(crate) fn open_with_offscreen(&self, params: WindowParams, off: bool) -> Result<WindowsWindow> => { let window = WindowsWindow::new_with_offscreen(params, self.shared.clone(), off)?; self.shared.windows.borrow_mut().push(window.hwnd().0 as isize); Ok(window) };
+        #[cfg(test)] pub(crate) fn launch_with(&mut self, offscreen: bool, launcher: Box<dyn Launcher>) -> bool => std::mem::replace(&mut self.services, Services::new(offscreen, launcher)).offscreen();
+        #[cfg(test)] pub(crate) fn window_handles(&self) -> Vec<HWND> => self.shared.windows.borrow().iter().map(|&h| HWND(h as _)).collect();
+        #[cfg(test)] pub(crate) fn set_test_client_cursor(&self, point: Option<POINT>) => self.shared.test_client_cursor.set(point);
     }
 }
 

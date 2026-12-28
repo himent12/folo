@@ -10,8 +10,10 @@ use crate::ui::Tone;
 
 use super::state::{RlState, RlTab};
 
-fn upsert_run(runs: &mut Vec<RlRun>, run: RlRun) {
-    upsert_by_id(runs, run, |r| r.id.as_str(), true);
+crate::impl_fns! {
+    fn upsert_run(runs: &mut Vec<RlRun>, run: RlRun) => upsert_by_id(runs, run, |r| r.id.as_str(), true);
+    /// True only when `device: auto` explicitly resolves to a non-CPU device that supports AMP.
+    pub(crate) fn auto_amp_supported(capabilities: Option<&Capabilities>) -> bool => capabilities.is_some_and(|c| { let dev = c.device.trim(); !dev.is_empty() && !dev.eq_ignore_ascii_case("cpu") && c.amp.available });
 }
 
 /// Merges fetched `incoming` metrics into `existing` (deduplicated and sorted by `iteration`),
@@ -36,18 +38,17 @@ fn merge_rl_metrics(existing: &mut Option<RlRunMetrics>, incoming: RlRunMetrics)
     }
 }
 
-/// True only when `device: auto` explicitly resolves to a non-CPU device that supports AMP.
-pub(crate) fn auto_amp_supported(capabilities: Option<&Capabilities>) -> bool {
-    capabilities.is_some_and(|c| {
-        let dev = c.device.trim();
-        !dev.is_empty() && !dev.eq_ignore_ascii_case("cpu") && c.amp.available
-    })
-}
-
 impl FoloApp {
-    /// True when the connected server advertises the `rl` feature.
-    pub fn rl_on(&self) -> bool {
-        self.store.has_feature(FEATURE_RL)
+    crate::impl_fns! {
+        /// True when the connected server advertises the `rl` feature.
+        pub fn rl_on(&self) -> bool => self.store.has_feature(FEATURE_RL);
+        /// Resets unreachable RL loads after reconnect.
+        pub fn forget_unreachable_rl(&mut self) => { self.rl.agents.reset_unreachable(); self.rl.base_models.reset_unreachable(); self.rl.envs.reset_unreachable(); self.rl.runs.reset_unreachable(); self.rl.policies.reset_unreachable(); self.rl.preview_failed.clear(); };
+        /// Pre-selects `base_model_id` (e.g. `detect:<id>` or `world:<id>`) and opens `Route::Rl`.
+        pub fn open_rl_for_base(&mut self, base_model_id: String, window: &mut Window, cx: &mut Cx<'_>) => { self.rl.selected_base_id = Some(base_model_id); self.rl.on_base_model_changed(); self.rl.tab = RlTab::Studio; (self.rl.gen_error, self.rl.run_error) = (None, None); self.navigate(Route::Rl, window, cx); };
+        pub fn rl_set_tab(&mut self, tab: RlTab, cx: &mut Cx<'_>) => { self.rl.tab = tab; cx.notify(); };
+        fn rl_refresh_base_models(&mut self, cx: &mut Cx<'_>) => self.rl_refresh_slot(|s| &mut s.base_models, Backend::rl_base_models, cx);
+        fn rl_refresh_policies(&mut self, cx: &mut Cx<'_>) => self.rl_refresh_slot(|s| &mut s.policies, Backend::rl_policies, cx);
     }
 
     fn fetch_rl<T: Send + 'static>(
@@ -112,16 +113,6 @@ impl FoloApp {
         self.rl = RlState { epoch: self.rl.epoch + 1, tab: self.rl.tab, ..Default::default() };
     }
 
-    /// Resets unreachable RL loads after reconnect.
-    pub fn forget_unreachable_rl(&mut self) {
-        self.rl.agents.reset_unreachable();
-        self.rl.base_models.reset_unreachable();
-        self.rl.envs.reset_unreachable();
-        self.rl.runs.reset_unreachable();
-        self.rl.policies.reset_unreachable();
-        self.rl.preview_failed.clear();
-    }
-
     /// Picks the first available coding agent if the current selection is unavailable.
     pub(crate) fn sync_default_rl_agent(&mut self, agents: &[LabelAgent]) {
         let cur_ok = agents.iter().any(|a| a.id == self.rl.agent_id && a.available);
@@ -131,16 +122,6 @@ impl FoloApp {
             self.rl.effort = first.default_effort;
             self.rl.fast = false;
         }
-    }
-
-    /// Pre-selects `base_model_id` (e.g. `detect:<id>` or `world:<id>`) and opens `Route::Rl`.
-    pub fn open_rl_for_base(&mut self, base_model_id: String, window: &mut Window, cx: &mut Cx<'_>) {
-        self.rl.selected_base_id = Some(base_model_id);
-        self.rl.on_base_model_changed();
-        self.rl.tab = RlTab::Studio;
-        self.rl.gen_error = None;
-        self.rl.run_error = None;
-        self.navigate(Route::Rl, window, cx);
     }
 
     /// Loads RL agents, base models, environments, runs, and policies once `rl` is advertised.
@@ -236,11 +217,6 @@ impl FoloApp {
             |this, r, _| this.rl.policies = r.into(),
             cx,
         );
-    }
-
-    pub fn rl_set_tab(&mut self, tab: RlTab, cx: &mut Cx<'_>) {
-        self.rl.tab = tab;
-        cx.notify();
     }
 
     pub fn rl_ensure_env_preview(&mut self, env_id: String, cx: &mut Cx<'_>) {
@@ -576,14 +552,6 @@ impl FoloApp {
                 *slot(&mut this.rl) = Load::Ready(list);
             }
         });
-    }
-
-    fn rl_refresh_base_models(&mut self, cx: &mut Cx<'_>) {
-        self.rl_refresh_slot(|s| &mut s.base_models, Backend::rl_base_models, cx);
-    }
-
-    fn rl_refresh_policies(&mut self, cx: &mut Cx<'_>) {
-        self.rl_refresh_slot(|s| &mut s.policies, Backend::rl_policies, cx);
     }
 
     fn rl_refresh_runs(&mut self, cx: &mut Cx<'_>) {

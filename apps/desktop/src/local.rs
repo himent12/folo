@@ -32,20 +32,10 @@ pub mod arch {
     }
 
     impl ArchFamily {
-        pub const fn label(self) -> &'static str {
-            match self {
-                ArchFamily::Folo => "FOLO v1",
-                ArchFamily::Folo2 => "FOLO v2",
-            }
-        }
-        pub const fn short_label(self) -> &'static str {
-            match self {
-                ArchFamily::Folo => "v1",
-                ArchFamily::Folo2 => "v2",
-            }
-        }
-        pub const fn is_v2(self) -> bool {
-            matches!(self, ArchFamily::Folo2)
+        crate::impl_fns! {
+            pub const fn label(self) -> &'static str => match self { ArchFamily::Folo => "FOLO v1", ArchFamily::Folo2 => "FOLO v2" };
+            pub const fn short_label(self) -> &'static str => match self { ArchFamily::Folo => "v1", ArchFamily::Folo2 => "v2" };
+            pub const fn is_v2(self) -> bool => matches!(self, ArchFamily::Folo2);
         }
     }
 
@@ -91,50 +81,21 @@ pub mod arch {
         pub const ALL_V2: [ModelArch; 5] =
             [Self::v2(Arch::N), Self::v2(Arch::S), Self::v2(Arch::M), Self::v2(Arch::L), Self::v2(Arch::X)];
 
-        pub const fn new(family: ArchFamily, scale: Arch) -> Self {
-            Self { family, scale }
-        }
-        pub const fn v1(scale: Arch) -> Self {
-            Self::new(ArchFamily::Folo, scale)
-        }
-        pub const fn v2(scale: Arch) -> Self {
-            Self::new(ArchFamily::Folo2, scale)
-        }
-        pub const fn is_v2(self) -> bool {
-            self.family.is_v2()
-        }
-        const fn scale_idx(self) -> usize {
-            match self.scale {
-                Arch::N => 0,
-                Arch::S => 1,
-                Arch::M => 2,
-                Arch::L => 3,
-                Arch::X => 4,
-            }
-        }
-        const fn spec(self) -> &'static ArchSpec {
-            &SPECS[self.is_v2() as usize][self.scale_idx()]
-        }
-        pub const fn as_str(self) -> &'static str {
-            self.spec().0
-        }
-        pub const fn name_suffix(self) -> &'static str {
-            self.spec().1
-        }
-        pub const fn wire_override(self) -> Option<&'static str> {
-            if self.is_v2() { Some(self.as_str()) } else { None }
-        }
-        pub const fn params_f64(self) -> f64 {
-            self.spec().2
-        }
-        pub const fn train_params_f64(self) -> f64 {
-            if self.is_v2() { V2_TRAIN_PARAMS[self.scale_idx()] } else { self.params_f64() }
-        }
-        pub const fn gflops_640(self) -> f64 {
-            self.spec().3
-        }
-        pub const fn act_mib_640(self) -> f64 {
-            self.spec().4
+        crate::impl_fns! {
+            pub const fn new(family: ArchFamily, scale: Arch) -> Self => Self { family, scale };
+            pub const fn v1(scale: Arch) -> Self => Self::new(ArchFamily::Folo, scale);
+            pub const fn v2(scale: Arch) -> Self => Self::new(ArchFamily::Folo2, scale);
+            pub const fn is_v2(self) -> bool => self.family.is_v2();
+            const fn scale_idx(self) -> usize => match self.scale { Arch::N => 0, Arch::S => 1, Arch::M => 2, Arch::L => 3, Arch::X => 4 };
+            const fn spec(self) -> &'static ArchSpec => &SPECS[self.is_v2() as usize][self.scale_idx()];
+            pub const fn as_str(self) -> &'static str => self.spec().0;
+            pub const fn name_suffix(self) -> &'static str => self.spec().1;
+            pub const fn wire_override(self) -> Option<&'static str> => if self.is_v2() { Some(self.as_str()) } else { None };
+            pub const fn params_f64(self) -> f64 => self.spec().2;
+            pub const fn train_params_f64(self) -> f64 => if self.is_v2() { V2_TRAIN_PARAMS[self.scale_idx()] } else { self.params_f64() };
+            pub const fn gflops_640(self) -> f64 => self.spec().3;
+            pub const fn act_mib_640(self) -> f64 => self.spec().4;
+            pub fn matches_query(self, q_lower: &str) -> bool => self.as_str().contains(q_lower) || self.family.short_label() == q_lower || self.family.label().to_ascii_lowercase().contains(q_lower);
         }
 
         pub fn parse(raw: &str) -> Option<Self> {
@@ -165,12 +126,6 @@ pub mod arch {
                 }
             }
             None
-        }
-
-        pub fn matches_query(self, q_lower: &str) -> bool {
-            self.as_str().contains(q_lower)
-                || self.family.short_label() == q_lower
-                || self.family.label().to_ascii_lowercase().contains(q_lower)
         }
     }
 
@@ -247,10 +202,6 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generation(u64);
 
-pub fn generation() -> Generation {
-    Generation(GENERATION.load(Ordering::SeqCst))
-}
-
 #[derive(Clone, Debug)]
 pub struct Ticket {
     line: Arc<AtomicU64>,
@@ -258,21 +209,17 @@ pub struct Ticket {
 }
 
 impl Ticket {
-    pub fn take(line: &Arc<AtomicU64>) -> Ticket {
-        Ticket { line: line.clone(), n: line.fetch_add(1, Ordering::SeqCst) + 1 }
-    }
-
-    fn superseded() -> ApiError {
-        ApiError::new("superseded", "A newer request replaced this one")
-    }
-
-    fn check(&self) -> ApiResult<()> {
-        if self.line.load(Ordering::SeqCst) == self.n { Ok(()) } else { Err(Self::superseded()) }
+    crate::impl_fns! {
+        pub fn take(line: &Arc<AtomicU64>) -> Ticket => Ticket { line: line.clone(), n: line.fetch_add(1, Ordering::SeqCst) + 1 };
+        fn superseded() -> ApiError => ApiError::new("superseded", "A newer request replaced this one");
+        fn check(&self) -> ApiResult<()> => if self.line.load(Ordering::SeqCst) == self.n { Ok(()) } else { Err(Self::superseded()) };
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+crate::impl_fns! {
+    pub fn generation() -> Generation => Generation(GENERATION.load(Ordering::SeqCst));
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
+    fn invalidate_cache() => { GENERATION.fetch_add(1, Ordering::SeqCst); lock(&CACHE).clear(); };
 }
 
 /// Shared local GPU device and adapter name (initializes `folo-gpu` once; call off UI thread).
@@ -367,11 +314,6 @@ pub fn forget_all() {
     #[cfg(test)]
     let _serial = lock(&tests::SERIAL);
     invalidate_cache();
-}
-
-fn invalidate_cache() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    lock(&CACHE).clear();
 }
 
 /// Run a prediction locally (`device` reported as `"local:<name>"`).

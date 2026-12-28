@@ -48,16 +48,11 @@ enum TaskState<T> {
 }
 
 impl<T> Task<T> {
-    /// A task that is already done.
-    pub fn ready(value: T) -> Self {
-        Self(TaskState::Ready(Some(value)))
-    }
-
-    /// Lets the task run to completion with nobody awaiting it.
-    pub fn detach(self) {
-        if let TaskState::Spawned(task) = self.0 {
-            task.detach();
-        }
+    crate::impl_fns! {
+        /// A task that is already done.
+        pub fn ready(value: T) -> Self => Self(TaskState::Ready(Some(value)));
+        /// Lets the task run to completion with nobody awaiting it.
+        pub fn detach(self) => if let TaskState::Spawned(task) = self.0 { task.detach(); };
     }
 }
 
@@ -83,38 +78,16 @@ impl<T> fmt::Debug for Task<T> {
 }
 
 impl BackgroundExecutor {
-    /// An executor over `dispatcher`.
-    pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
-        Self { dispatcher }
-    }
-
-    fn spawn_with<R: Send + 'static>(
-        future: impl Future<Output = R> + Send + 'static,
-        schedule: impl Fn(async_task::Runnable) + Send + Sync + 'static,
-    ) -> Task<R> {
-        let (runnable, task) = async_task::spawn(future, schedule);
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
-    }
-
-    /// Runs `future` on a background thread.
-    pub fn spawn<R: Send + 'static>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R> {
-        let d = self.dispatcher.clone();
-        Self::spawn_with(future, move |r| d.dispatch(r))
-    }
-
-    /// Resolves after `duration` (through `dispatch_after`; a zero duration is ready immediately).
-    pub fn timer(&self, duration: Duration) -> Task<()> {
-        if duration.is_zero() {
-            return Task::ready(());
-        }
-        let d = self.dispatcher.clone();
-        Self::spawn_with(async {}, move |r| d.dispatch_after(duration, r))
-    }
-
-    /// The dispatcher's clock (the headless clock in tests).
-    pub fn now(&self) -> Instant {
-        self.dispatcher.now()
+    crate::impl_fns! {
+        /// An executor over `dispatcher`.
+        pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self => Self { dispatcher };
+        fn spawn_with[R: Send + 'static](future: impl Future<Output = R> + Send + 'static, schedule: impl Fn(async_task::Runnable) + Send + Sync + 'static) -> Task<R> => { let (runnable, task) = async_task::spawn(future, schedule); runnable.schedule(); Task(TaskState::Spawned(task)) };
+        /// Runs `future` on a background thread.
+        pub fn spawn[R: Send + 'static](&self, future: impl Future<Output = R> + Send + 'static) -> Task<R> => { let d = self.dispatcher.clone(); Self::spawn_with(future, move |r| d.dispatch(r)) };
+        /// Resolves after `duration` (through `dispatch_after`; a zero duration is ready immediately).
+        pub fn timer(&self, duration: Duration) -> Task<()> => if duration.is_zero() { Task::ready(()) } else { let d = self.dispatcher.clone(); Self::spawn_with(async {}, move |r| d.dispatch_after(duration, r)) };
+        /// The dispatcher's clock (the headless clock in tests).
+        pub fn now(&self) -> Instant => self.dispatcher.now();
     }
 
     /// Polls `future` on this thread until ready or `timeout` (real time) elapses; `None` on timeout.
@@ -147,9 +120,11 @@ impl Wake for ThreadWaker {
 }
 
 impl ForegroundExecutor {
-    /// An executor over `dispatcher`; call on the UI thread.
-    pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
-        Self { dispatcher, not_send: PhantomData }
+    crate::impl_fns! {
+        /// An executor over `dispatcher`; call on the UI thread.
+        pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self => Self { dispatcher, not_send: PhantomData };
+        /// The dispatcher's clock.
+        pub fn now(&self) -> Instant => self.dispatcher.now();
     }
 
     /// Runs `future` on the UI thread.
@@ -163,15 +138,10 @@ impl ForegroundExecutor {
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
-
-    /// The dispatcher's clock.
-    pub fn now(&self) -> Instant {
-        self.dispatcher.now()
-    }
 }
 
-fn dispatcher_key(dispatcher: &dyn PlatformDispatcher) -> usize {
-    dispatcher as *const dyn PlatformDispatcher as *const () as usize
+crate::impl_fns! {
+    fn dispatcher_key(dispatcher: &dyn PlatformDispatcher) -> usize => dispatcher as *const dyn PlatformDispatcher as *const () as usize;
 }
 
 thread_local! {

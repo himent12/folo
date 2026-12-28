@@ -25,27 +25,20 @@ pub(crate) fn pick_val_samples(images: &[ImageInfo], cap: usize) -> Vec<ImageInf
     out
 }
 
-/// Tooltip copy for a validation sample tile, calling out background (0-box) images explicitly.
-pub(super) fn sample_tile_tip(m: &ImageInfo) -> String {
-    let file = crate::screens::datasets::file_name(&m.file);
-    let name = if file.is_empty() { m.id.as_str() } else { file };
-    if m.boxes.is_empty() {
-        format!("{name} · background · 0 boxes")
-    } else {
-        format!("{name} · {}", counted(m.boxes.len() as u64, "box", "boxes"))
-    }
-}
-
-/// The confidence Playground offers as "Use … (best F1)": the model's best-F1 threshold, unless the
-/// model found nothing (precision and recall 0).
-pub(super) fn offered_conf(m: &ModelMetrics) -> Option<f32> {
-    operating_conf(m.best_f1_conf, m.precision, m.recall)
-}
-
-/// Filters `boxes` by confidence threshold and optional class index.
-#[cfg(test)]
-pub(crate) fn filter_detections(boxes: &[ScoredBox], conf: f32, class: Option<u32>) -> Vec<&ScoredBox> {
-    boxes.iter().filter(|b| b.score >= conf && class.is_none_or(|c| b.class == c)).collect()
+crate::impl_fns! {
+    /// Tooltip copy for a validation sample tile, calling out background (0-box) images explicitly.
+    pub(super) fn sample_tile_tip(m: &ImageInfo) -> String => {
+        let file = crate::screens::datasets::file_name(&m.file);
+        let name = if file.is_empty() { m.id.as_str() } else { file };
+        if m.boxes.is_empty() { format!("{name} · background · 0 boxes") } else { format!("{name} · {}", counted(m.boxes.len() as u64, "box", "boxes")) }
+    };
+    /// The confidence Playground offers as "Use … (best F1)": the model's best-F1 threshold, unless the
+    /// model found nothing (precision and recall 0).
+    pub(super) fn offered_conf(m: &ModelMetrics) -> Option<f32> => operating_conf(m.best_f1_conf, m.precision, m.recall);
+    /// Filters `boxes` by confidence threshold and optional class index.
+    #[cfg(test)]
+    pub(crate) fn filter_detections(boxes: &[ScoredBox], conf: f32, class: Option<u32>) -> Vec<&ScoredBox> => boxes.iter().filter(|b| b.score >= conf && class.is_none_or(|c| b.class == c)).collect();
+    fn to_draw_boxes(boxes: Vec<&ScoredBox>, active: Option<usize>) -> Vec<DrawBox> => boxes.into_iter().enumerate().map(|(i, b)| DrawBox { label: Some(b.name.clone().into()), score: Some(b.score), highlight: active == Some(i), dim: active.is_some_and(|h| h != i), ..DrawBox::new(b.class, b.x1, b.y1, b.x2, b.y2) }).collect();
 }
 
 /// Formats the currently visible Playground detections as pretty-printed JSON for clipboard or file export.
@@ -87,35 +80,24 @@ pub(crate) fn detections_json(
     })?)
 }
 
-fn to_draw_boxes(boxes: Vec<&ScoredBox>, active: Option<usize>) -> Vec<DrawBox> {
-    boxes
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| DrawBox {
-            label: Some(b.name.clone().into()),
-            score: Some(b.score),
-            highlight: active == Some(i),
-            dim: active.is_some_and(|h| h != i),
-            ..DrawBox::new(b.class, b.x1, b.y1, b.x2, b.y2)
-        })
-        .collect()
-}
-
 impl FoloApp {
-    /// Active effective class filter for Model A detections across stage, rail, hover, Compare A/B, and exports.
-    pub(crate) fn play_effective_class(&self) -> Option<u32> {
-        if self.play_batch.is_active() {
-            self.play_batch.effective_class(self.play_class)
-        } else {
-            self.play_class
-        }
-    }
-
-    /// True when batch mode has a non-`All` QA filter active that currently matches zero images.
-    pub(crate) fn play_batch_qa_zero_match(&self) -> bool {
-        self.play_batch.is_active()
-            && self.play_batch.qa_filter != BatchQaFilter::All
-            && self.batch_view().indices().next().is_none()
+    crate::impl_fns! {
+        /// Active effective class filter for Model A detections across stage, rail, hover, Compare A/B, and exports.
+        pub(crate) fn play_effective_class(&self) -> Option<u32> => if self.play_batch.is_active() { self.play_batch.effective_class(self.play_class) } else { self.play_class };
+        /// True when batch mode has a non-`All` QA filter active that currently matches zero images.
+        pub(crate) fn play_batch_qa_zero_match(&self) -> bool => self.play_batch.is_active() && self.play_batch.qa_filter != BatchQaFilter::All && self.batch_view().indices().next().is_none();
+        /// Boxes of the current prediction that pass the confidence threshold and active class filter.
+        pub(crate) fn visible_boxes(&self, p: &PredictResponse, active: Option<usize>) -> Vec<DrawBox> => to_draw_boxes(self.play_filter_a(&p.boxes, self.play_effective_class()), active);
+        /// Boxes of Model B's prediction that pass the confidence threshold and active class filter.
+        pub(crate) fn visible_boxes_b(&self, p: &PredictResponse, active: Option<usize>) -> Vec<DrawBox> => to_draw_boxes(self.filter_detections_b(&p.boxes), active);
+        fn active_det(&self, prefix: &str, n: usize, hover: Option<usize>, w: &Window, cx: &mut Cx<'_>) -> Option<usize> => {
+            let (f, h) = ((0..n).find(|i| self.fh(format!("{prefix}-{i}"), cx).is_focused(w)), hover.filter(|&i| i < n));
+            if self.kb { f.or(h) } else { h.or(f) }
+        };
+        /// The detection being inspected: under the pointer, or a keyboard-focused row.
+        pub fn play_active(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> => self.active_det("det", self.play_pred.ready().map_or(0, |p| self.play_filter_a(&p.boxes, self.play_effective_class()).len()), self.play_hover, window, cx);
+        /// The Model B detection being inspected in Compare mode.
+        pub fn play_active_b(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> => self.active_det("det-b", self.play_compare.pred_b.ready().map_or(0, |p| self.filter_detections_b(&p.boxes).len()), self.play_compare.hover_b, window, cx);
     }
 
     /// True when batch mode has a non-`All` QA filter active and either zero images match OR the
@@ -147,16 +129,6 @@ impl FoloApp {
                     _ => None,
                 })
             })
-    }
-
-    /// Boxes of the current prediction that pass the confidence threshold and active class filter.
-    pub(crate) fn visible_boxes(&self, p: &PredictResponse, active: Option<usize>) -> Vec<DrawBox> {
-        to_draw_boxes(self.play_filter_a(&p.boxes, self.play_effective_class()), active)
-    }
-
-    /// Boxes of Model B's prediction that pass the confidence threshold and active class filter.
-    pub(crate) fn visible_boxes_b(&self, p: &PredictResponse, active: Option<usize>) -> Vec<DrawBox> {
-        to_draw_boxes(self.filter_detections_b(&p.boxes), active)
     }
 
     /// Copies the currently filtered Playground detections (Single or Compare A/B) as formatted JSON.
@@ -229,34 +201,6 @@ impl FoloApp {
             .py(px(20.))
             .pair(header, div().flex_1().min_h_0().flex().gap(px(16.)).child(stage).children(side))
             .any()
-    }
-
-    fn active_det(
-        &self,
-        prefix: &str,
-        n: usize,
-        hover: Option<usize>,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> Option<usize> {
-        let focused = (0..n).find(|i| self.fh(format!("{prefix}-{i}"), cx).is_focused(w));
-        let hover = hover.filter(|&i| i < n);
-        if self.kb { focused.or(hover) } else { hover.or(focused) }
-    }
-
-    /// The detection being inspected: under the pointer, or a keyboard-focused row.
-    pub fn play_active(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> {
-        let n = self
-            .play_pred
-            .ready()
-            .map_or(0, |p| self.play_filter_a(&p.boxes, self.play_effective_class()).len());
-        self.active_det("det", n, self.play_hover, window, cx)
-    }
-
-    /// The Model B detection being inspected in Compare mode.
-    pub fn play_active_b(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> {
-        let n = self.play_compare.pred_b.ready().map_or(0, |p| self.filter_detections_b(&p.boxes).len());
-        self.active_det("det-b", n, self.play_compare.hover_b, window, cx)
     }
 }
 

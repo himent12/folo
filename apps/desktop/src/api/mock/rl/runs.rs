@@ -15,19 +15,10 @@ use super::super::{ensure, err};
 use super::{MockRl, MockRlRunEntry};
 
 impl MockRl {
-    pub(in crate::api::mock) fn runs(&self, empty: bool) -> ApiResult<Vec<RlRun>> {
-        if empty {
-            return Ok(Vec::new());
-        }
-        Ok(self.inner.lock().unwrap().runs.iter().map(|r| r.run.clone()).collect())
-    }
-
-    pub(in crate::api::mock) fn run(&self, id: &str) -> ApiResult<RlRun> {
-        Ok(self.inner.lock().unwrap().run_entry(id)?.run.clone())
-    }
-
-    pub(in crate::api::mock) fn run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> {
-        Ok(self.inner.lock().unwrap().run_entry(id)?.metrics.clone())
+    crate::impl_fns! {
+        pub(in crate::api::mock) fn runs(&self, empty: bool) -> ApiResult<Vec<RlRun>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().runs.iter().map(|r| r.run.clone()).collect() });
+        pub(in crate::api::mock) fn run(&self, id: &str) -> ApiResult<RlRun> => Ok(self.inner.lock().unwrap().run_entry(id)?.run.clone());
+        pub(in crate::api::mock) fn run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> => Ok(self.inner.lock().unwrap().run_entry(id)?.metrics.clone());
     }
 
     pub(in crate::api::mock) fn create_run(

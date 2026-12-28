@@ -137,30 +137,11 @@ crate::impl_fns! {
     pub fn dense_table_panel(t: &Theme, header: Div, head: Div, rows: Vec<El>) -> El => panel_col(t).trio(header, head, vstack(space::S_0_5).py(px(space::S_1)).children(rows)).any();
     pub fn danger_callout(t: &Theme, msg: impl Str) -> Div => div().pad(space::S_2).rad(radius::MD).bg(t.danger_muted).child(xs_wrap(t.danger_text, msg));
     pub fn sep_v(t: &Theme, h: f32) -> Div => div().w(px(1.)).h(px(h)).bg(t.line_subtle);
-}
-pub fn eval_error_badges(t: &Theme, tp: u32, fp: u32, fn_count: u32) -> Div {
-    hwrap(4.)
-        .child(badge(t, format!("TP {tp}"), if tp > 0 { Tone::Success } else { Tone::Neutral }))
-        .child_if(fp > 0, || badge(t, format!("FP {fp}"), Tone::Danger))
-        .child_if(fn_count > 0, || badge(t, format!("FN {fn_count}"), Tone::Warning))
-}
-pub fn compare_need_two(
-    t: &Theme,
-    chips_bar: AnyElement,
-    title: &str,
-    desc: &str,
-    back_btn: impl IntoElement,
-) -> Div {
-    vstack(16.).pair(
-        chips_bar,
-        panel(t).child(empty_state(t, "icons/git-compare-arrows.svg", title, desc).child(back_btn)),
-    )
-}
-pub fn compare_make_baseline(ids: &mut Vec<String>, id: &str) -> bool {
-    let Some(pos) = ids.iter().position(|x| x == id) else { return false };
-    let item = ids.remove(pos);
-    ids.insert(0, item);
-    true
+    pub fn eval_error_badges(t: &Theme, tp: u32, fp: u32, fn_count: u32) -> Div => hwrap(4.).child(badge(t, format!("TP {tp}"), if tp > 0 { Tone::Success } else { Tone::Neutral })).child_if(fp > 0, || badge(t, format!("FP {fp}"), Tone::Danger)).child_if(fn_count > 0, || badge(t, format!("FN {fn_count}"), Tone::Warning));
+    pub fn compare_need_two(t: &Theme, chips_bar: AnyElement, title: &str, desc: &str, back_btn: impl IntoElement) -> Div => vstack(16.).pair(chips_bar, panel(t).child(empty_state(t, "icons/git-compare-arrows.svg", title, desc).child(back_btn)));
+    pub fn compare_make_baseline(ids: &mut Vec<String>, id: &str) -> bool => { let Some(pos) = ids.iter().position(|x| x == id) else { return false }; let item = ids.remove(pos); ids.insert(0, item); true };
+    /// Shared unavailable reason for coding-agent actions (Agent Labeling and RL Studio).
+    pub fn agent_unavailable_reason(agents: Option<&[LabelAgent]>, selected: Option<&LabelAgent>, loading_msg: &'static str) -> Option<&'static str> => if agents.is_none() { Some(loading_msg) } else if !selected.is_some_and(|a| a.available) { Some("Install Claude Code, Codex, or Antigravity on the server") } else { None };
 }
 /// Greedily enables optional columns in priority order while they fit within `content - inset`.
 pub fn fit_cols<const N: usize>(
@@ -179,20 +160,6 @@ pub fn fit_cols<const N: usize>(
         }
         ok
     })
-}
-/// Shared unavailable reason for coding-agent actions (Agent Labeling and RL Studio).
-pub fn agent_unavailable_reason(
-    agents: Option<&[LabelAgent]>,
-    selected: Option<&LabelAgent>,
-    loading_msg: &'static str,
-) -> Option<&'static str> {
-    if agents.is_none() {
-        Some(loading_msg)
-    } else if !selected.is_some_and(|a| a.available) {
-        Some("Install Claude Code, Codex, or Antigravity on the server")
-    } else {
-        None
-    }
 }
 crate::impl_fns! {
     /// Inset monospace command box shared by CLI builders.
@@ -291,20 +258,18 @@ pub fn text_box(
         }),
     )
 }
-pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) {
-    let dis_key = format!("{key}-disabled");
-    if dis && app.fh(key, cx).is_focused(w) {
-        w.focus(&app.fh(dis_key, cx));
-    } else if !dis && app.fh(&dis_key, cx).is_focused(w) {
-        w.focus(&app.fh(key, cx));
-    }
-}
-/// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
-pub fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) {
-    match folo_api::json::quote_path(path) {
-        Some(q) => (q, None),
-        None => (tag.into(), Some(format!("Replace {tag} with this path, quoted for your shell: {path}"))),
-    }
+crate::impl_fns! {
+    pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) => { let dis_key = format!("{key}-disabled"); if dis && app.fh(key, cx).is_focused(w) { w.focus(&app.fh(dis_key, cx)); } else if !dis && app.fh(&dis_key, cx).is_focused(w) { w.focus(&app.fh(key, cx)); } };
+    /// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
+    pub fn quote_or_note(path: &str, tag: &str) -> (String, Option<String>) => match folo_api::json::quote_path(path) { Some(q) => (q, None), None => (tag.into(), Some(format!("Replace {tag} with this path, quoted for your shell: {path}"))) };
+    /// Formats a world/RL action space badge label.
+    pub fn action_space_summary(space: &WorldActionSpace) -> String => match space { WorldActionSpace::Discrete { names } => format!("Discrete ({})", names.len()), WorldActionSpace::Continuous { dim, .. } => format!("Continuous ({dim}D)"), WorldActionSpace::Unknown => "Unknown".into() };
+    /// Compares optional values so `None` always sorts last in both ascending and descending order.
+    pub fn cmp_opt<T>(a: Option<T>, b: Option<T>, desc: bool, cmp: impl FnOnce(&T, &T) -> Ordering) -> Ordering => match (a, b) { (Some(av), Some(bv)) if desc => cmp(&bv, &av), (Some(av), Some(bv)) => cmp(&av, &bv), (Some(_), None) => Ordering::Less, (None, Some(_)) => Ordering::Greater, (None, None) => Ordering::Equal };
+    pub fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, desc: bool) -> Ordering => cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f32::total_cmp);
+    pub fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering => cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp);
+    /// Total fixed width of `base` columns plus enabled `opt` columns (each with 16px gap).
+    pub fn fixed_cols_width(base: &[f32], opt: &[(bool, f32)]) -> f32 => base.iter().map(|w| w + 16.).sum::<f32>() + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>();
 }
 
 /// Normalizes text to an ASCII lowercase hyphenated slug capped at `max_len` chars.
@@ -336,30 +301,6 @@ pub fn format_usage(u: &LabelUsage) -> String {
     }
     parts.join(" · ")
 }
-/// Formats a world/RL action space badge label.
-pub fn action_space_summary(space: &WorldActionSpace) -> String {
-    match space {
-        WorldActionSpace::Discrete { names } => format!("Discrete ({})", names.len()),
-        WorldActionSpace::Continuous { dim, .. } => format!("Continuous ({dim}D)"),
-        WorldActionSpace::Unknown => "Unknown".into(),
-    }
-}
-/// Compares optional values so `None` always sorts last in both ascending and descending order.
-pub fn cmp_opt<T>(a: Option<T>, b: Option<T>, desc: bool, cmp: impl FnOnce(&T, &T) -> Ordering) -> Ordering {
-    match (a, b) {
-        (Some(av), Some(bv)) if desc => cmp(&bv, &av),
-        (Some(av), Some(bv)) => cmp(&av, &bv),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-pub fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, desc: bool) -> Ordering {
-    cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f32::total_cmp)
-}
-pub fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering {
-    cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp)
-}
 
 /// Counts how many optional columns (each plus 16px gap) fit alongside `base` + `reserve`.
 pub fn fit_prefix(content: f32, base: &[f32], opt: &[f32], reserve: f32) -> usize {
@@ -373,12 +314,6 @@ pub fn fit_prefix(content: f32, base: &[f32], opt: &[f32], reserve: f32) -> usiz
         n += 1;
     }
     n
-}
-
-/// Total fixed width of `base` columns plus enabled `opt` columns (each with 16px gap).
-pub fn fixed_cols_width(base: &[f32], opt: &[(bool, f32)]) -> f32 {
-    base.iter().map(|w| w + 16.).sum::<f32>()
-        + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>()
 }
 
 /// Keyboard navigation in display order. Share one snapshot across the rendered list,
@@ -434,26 +369,15 @@ pub(crate) struct VirtualList {
 }
 
 impl VirtualList {
-    #[inline]
-    pub(crate) fn stride(&self) -> f32 {
-        (self.row_h + self.gap).max(1.0)
-    }
-
-    /// Exact total content height for `total` rows (including inter-row `gap` and top/bottom `pad`).
-    pub(crate) fn total_height(&self, total: usize) -> f32 {
-        if total == 0 {
-            self.pad * 2.0
-        } else {
-            total as f32 * self.row_h + (total - 1) as f32 * self.gap + self.pad * 2.0
-        }
-    }
-
-    /// Spacer height replacing `skipped` hidden rows inside a `col(gap)` container.
-    ///
-    /// Replacing `k` rows and their `k` adjacent gaps with one spacer element (which itself gets one
-    /// flex `gap` from its neighbour) requires `k * (row_h + gap) - gap` pixels.
-    pub(crate) fn spacer_height(&self, skipped: usize) -> Option<f32> {
-        (skipped > 0).then(|| (skipped as f32 * self.stride() - self.gap).max(0.0))
+    crate::impl_fns! {
+        #[inline] pub(crate) fn stride(&self) -> f32 => (self.row_h + self.gap).max(1.0);
+        /// Exact total content height for `total` rows (including inter-row `gap` and top/bottom `pad`).
+        pub(crate) fn total_height(&self, total: usize) -> f32 => if total == 0 { self.pad * 2.0 } else { total as f32 * self.row_h + (total - 1) as f32 * self.gap + self.pad * 2.0 };
+        /// Spacer height replacing `skipped` hidden rows inside a `col(gap)` container.
+        ///
+        /// Replacing `k` rows and their `k` adjacent gaps with one spacer element (which itself gets one
+        /// flex `gap` from its neighbour) requires `k * (row_h + gap) - gap` pixels.
+        pub(crate) fn spacer_height(&self, skipped: usize) -> Option<f32> => (skipped > 0).then(|| (skipped as f32 * self.stride() - self.gap).max(0.0));
     }
 
     /// Visible row index window `[start..end)` for `scroll_y` and `viewport_h` (including `overscan`).

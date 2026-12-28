@@ -36,29 +36,26 @@ impl<T> DerefMut for Context<'_, T> {
 }
 
 impl<'a, T: 'static> Context<'a, T> {
-    pub(crate) fn new_context(app: &'a mut App, entity_state: WeakEntity<T>) -> Self {
-        Context { app, entity_state }
-    }
-
-    /// The entity's id.
-    pub fn entity_id(&self) -> EntityId {
-        self.entity_state.entity_id()
-    }
-
-    /// A strong handle to the entity (works while the entity is being built).
-    pub fn entity(&self) -> Entity<T> {
-        self.weak_entity().upgrade().expect("the entity is being built")
-    }
-
-    /// A weak handle to the entity.
-    pub fn weak_entity(&self) -> WeakEntity<T> {
-        self.entity_state.clone()
-    }
-
-    /// Says the entity changed: its observers run at the flush and every window redraws.
-    pub fn notify(&mut self) {
-        let id = self.entity_id();
-        self.app.notify(id);
+    crate::impl_fns! {
+        pub(crate) fn new_context(app: &'a mut App, entity_state: WeakEntity<T>) -> Self => Context { app, entity_state };
+        /// The entity's id.
+        pub fn entity_id(&self) -> EntityId => self.entity_state.entity_id();
+        /// A strong handle to the entity (works while the entity is being built).
+        pub fn entity(&self) -> Entity<T> => self.weak_entity().upgrade().expect("the entity is being built");
+        /// A weak handle to the entity.
+        pub fn weak_entity(&self) -> WeakEntity<T> => self.entity_state.clone();
+        /// Says the entity changed: its observers run at the flush and every window redraws.
+        pub fn notify(&mut self) => { let id = self.entity_id(); self.app.notify(id); };
+        /// Calls `on_notify` whenever `entity` notifies, while the subscription lives.
+        pub fn observe[W: 'static](&mut self, entity: &Entity<W>, mut on_notify: impl FnMut(&mut T, Entity<W>, &mut Context<T>) + 'static) -> Subscription => { let this = self.weak_entity(); self.app.observe_internal(entity, move |observed, cx| this.update(cx, |this, cx| on_notify(this, observed, cx)).is_ok()) };
+        /// Calls `f` whenever global `G` changes, while the subscription lives.
+        pub fn observe_global<G: Global>(&mut self, mut f: impl FnMut(&mut T, &mut Context<T>) + 'static) -> Subscription => { let this = self.weak_entity(); self.app.observe_global_internal::<G>(move |cx| this.update(cx, |this, cx| f(this, cx)).is_ok()) };
+        /// Spawns `f` on the UI thread with a weak handle to this entity.
+        pub fn spawn[AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncApp) -> R + 'static, R: 'static](&self, f: AsyncFn) -> Task<R> => { let this = self.weak_entity(); self.app.spawn(async move |cx| f(this, cx).await) };
+        /// Wraps an entity method as an event listener (`.on_click(cx.listener(Self::clicked))`).
+        pub fn listener[E: ?Sized](&self, f: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static) -> impl Fn(&E, &mut Window, &mut App) + 'static => { let view = self.weak_entity(); move |e, window, cx| { view.update(cx, |view, cx| f(view, e, window, cx)).ok(); } };
+        /// Like `listener`, for callbacks taking their argument by value and returning a value.
+        pub fn processor<E, R>(&self, f: impl Fn(&mut T, E, &mut Window, &mut Context<T>) -> R + 'static) -> impl Fn(E, &mut Window, &mut App) -> R + 'static => { let view = self.entity(); move |e, window, cx| view.update(cx, |view, cx| f(view, e, window, cx)) };
     }
 
     /// Emits `event` to the entity's subscribers (at the flush).
@@ -86,27 +83,6 @@ impl<'a, T: 'static> Context<'a, T> {
         })
     }
 
-    /// Calls `on_notify` whenever `entity` notifies, while the subscription lives.
-    pub fn observe<W: 'static>(
-        &mut self,
-        entity: &Entity<W>,
-        mut on_notify: impl FnMut(&mut T, Entity<W>, &mut Context<T>) + 'static,
-    ) -> Subscription {
-        let this = self.weak_entity();
-        self.app.observe_internal(entity, move |observed, cx| {
-            this.update(cx, |this, cx| on_notify(this, observed, cx)).is_ok()
-        })
-    }
-
-    /// Calls `f` whenever global `G` changes, while the subscription lives.
-    pub fn observe_global<G: Global>(
-        &mut self,
-        mut f: impl FnMut(&mut T, &mut Context<T>) + 'static,
-    ) -> Subscription {
-        let this = self.weak_entity();
-        self.app.observe_global_internal::<G>(move |cx| this.update(cx, |this, cx| f(this, cx)).is_ok())
-    }
-
     /// Calls `on_quit` when the app quits; the quit waits briefly for the returned future.
     pub fn on_app_quit<Fut: 'static + Future<Output = ()>>(
         &self,
@@ -122,35 +98,6 @@ impl<'a, T: 'static> Context<'a, T> {
             }
         })
     }
-
-    /// Spawns `f` on the UI thread with a weak handle to this entity.
-    pub fn spawn<AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncApp) -> R + 'static, R: 'static>(
-        &self,
-        f: AsyncFn,
-    ) -> Task<R> {
-        let this = self.weak_entity();
-        self.app.spawn(async move |cx| f(this, cx).await)
-    }
-
-    /// Wraps an entity method as an event listener (`.on_click(cx.listener(Self::clicked))`).
-    pub fn listener<E: ?Sized>(
-        &self,
-        f: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
-    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-        let view = self.weak_entity();
-        move |e, window, cx| {
-            view.update(cx, |view, cx| f(view, e, window, cx)).ok();
-        }
-    }
-
-    /// Like `listener`, for callbacks taking their argument by value and returning a value.
-    pub fn processor<E, R>(
-        &self,
-        f: impl Fn(&mut T, E, &mut Window, &mut Context<T>) -> R + 'static,
-    ) -> impl Fn(E, &mut Window, &mut App) -> R + 'static {
-        let view = self.entity();
-        move |e, window, cx| view.update(cx, |view, cx| f(view, e, window, cx))
-    }
 }
 
 /// The app from inside a spawned future (weak reference; every call can fail once the app is gone).
@@ -162,36 +109,16 @@ pub struct AsyncApp {
 }
 
 impl AsyncApp {
-    /// The background executor.
-    pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
-    }
-
-    /// The UI-thread executor.
-    pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
-    }
-
-    /// Runs `f` with the app (and flushes its effects); `Err` once gone or already borrowed.
-    pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> anyhow::Result<R> {
-        let app = self.app.upgrade().ok_or_else(|| anyhow!("app was released"))?;
-        let mut app = app.try_borrow_mut().ok_or_else(|| anyhow!("app is already borrowed"))?;
-        Ok(app.update(f))
-    }
-
-    fn read<R>(&self, f: impl FnOnce(&App) -> R) -> anyhow::Result<R> {
-        let app = self.app.upgrade().ok_or_else(|| anyhow!("app was released"))?;
-        let app = app.try_borrow().ok_or_else(|| anyhow!("app is already borrowed"))?;
-        Ok(f(&app))
-    }
-
-    /// Spawns another future on the UI thread.
-    pub fn spawn<AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static, R: 'static>(
-        &self,
-        f: AsyncFn,
-    ) -> Task<R> {
-        let mut cx = self.clone();
-        self.foreground_executor.spawn(async move { f(&mut cx).await })
+    crate::impl_fns! {
+        /// The background executor.
+        pub fn background_executor(&self) -> &BackgroundExecutor => &self.background_executor;
+        /// The UI-thread executor.
+        pub fn foreground_executor(&self) -> &ForegroundExecutor => &self.foreground_executor;
+        /// Runs `f` with the app (and flushes its effects); `Err` once gone or already borrowed.
+        pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> anyhow::Result<R> => { let app = self.app.upgrade().ok_or_else(|| anyhow!("app was released"))?; let mut app = app.try_borrow_mut().ok_or_else(|| anyhow!("app is already borrowed"))?; Ok(app.update(f)) };
+        fn read<R>(&self, f: impl FnOnce(&App) -> R) -> anyhow::Result<R> => { let app = self.app.upgrade().ok_or_else(|| anyhow!("app was released"))?; let app = app.try_borrow().ok_or_else(|| anyhow!("app is already borrowed"))?; Ok(f(&app)) };
+        /// Spawns another future on the UI thread.
+        pub fn spawn[AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static, R: 'static](&self, f: AsyncFn) -> Task<R> => { let mut cx = self.clone(); self.foreground_executor.spawn(async move { f(&mut cx).await }) };
     }
 }
 
@@ -441,32 +368,12 @@ impl App {
         sub
     }
 
-    /// Calls `f` whenever global `G` is set or updated, while the subscription lives.
-    pub fn observe_global<G: Global>(&mut self, mut f: impl FnMut(&mut App) + 'static) -> Subscription {
-        self.observe_global_internal::<G>(move |cx| {
-            f(cx);
-            true
-        })
-    }
-
-    pub(crate) fn observe_global_internal<G: Global>(
-        &mut self,
-        f: impl FnMut(&mut App) -> bool + 'static,
-    ) -> Subscription {
-        let (sub, activate) = self.global_observers.insert(TypeId::of::<G>(), Box::new(f));
-        self.defer(move |_| activate());
-        sub
-    }
-
-    /// Registers an app-level handler for action `A`.
-    pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut App) + 'static) {
-        self.global_action_listeners.entry(TypeId::of::<A>()).or_default().push(Rc::new(
-            move |action, phase, cx| {
-                if phase == DispatchPhase::Bubble {
-                    listener(action.downcast_ref().expect("action type"), cx)
-                }
-            },
-        ));
+    crate::impl_fns! {
+        /// Calls `f` whenever global `G` is set or updated, while the subscription lives.
+        pub fn observe_global<G: Global>(&mut self, mut f: impl FnMut(&mut App) + 'static) -> Subscription => self.observe_global_internal::<G>(move |cx| { f(cx); true });
+        pub(crate) fn observe_global_internal<G: Global>(&mut self, f: impl FnMut(&mut App) -> bool + 'static) -> Subscription => { let (sub, activate) = self.global_observers.insert(TypeId::of::<G>(), Box::new(f)); self.defer(move |_| activate()); sub };
+        /// Registers an app-level handler for action `A`.
+        pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut App) + 'static) => self.global_action_listeners.entry(TypeId::of::<A>()).or_default().push(Rc::new(move |action, phase, cx| if phase == DispatchPhase::Bubble { listener(action.downcast_ref().expect("action type"), cx) }));
     }
 
     pub(crate) fn dispatch_global_action(&mut self, action: &dyn Action, phase: DispatchPhase) -> bool {

@@ -63,40 +63,30 @@ impl LogFilterCache {
         }
     }
 
-    pub(crate) fn counts(&self) -> (usize, usize) {
-        self.counts
-    }
-    pub(crate) fn indices(&self) -> &[usize] {
-        &self.indices
+    crate::impl_fns! {
+        pub(crate) fn counts(&self) -> (usize, usize) => self.counts;
+        pub(crate) fn indices(&self) -> &[usize] => &self.indices;
+        fn take_pending_reflow(&self) -> bool => std::mem::take(&mut self.view.borrow_mut().pending_reflow);
+        fn view(&self) -> Rc<RefCell<LogViewState>> => Rc::clone(&self.view);
     }
     pub(crate) fn clear(&mut self) {
         (self.counts_key, self.counts, self.filter_key) = (None, (0, 0), None);
         self.indices.clear();
         let mut view = self.view.borrow_mut();
+        (view.layout_key, view.last_width, view.pending_reflow, view.view_rev) =
+            (None, None, false, view.view_rev.wrapping_add(1));
         view.rows.clear();
-        view.layout_key = None;
         view.offsets.clear();
-        view.last_width = None;
-        view.pending_reflow = false;
-        view.view_rev = view.view_rev.wrapping_add(1);
-    }
-
-    fn take_pending_reflow(&self) -> bool {
-        std::mem::take(&mut self.view.borrow_mut().pending_reflow)
-    }
-
-    fn view(&self) -> Rc<RefCell<LogViewState>> {
-        Rc::clone(&self.view)
     }
 }
 
-pub(super) fn level_tag(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Debug => "DBG",
-        LogLevel::Info => "INF",
-        LogLevel::Warn => "WRN",
-        LogLevel::Error => "ERR",
-    }
+crate::impl_fns! {
+    pub(super) fn level_tag(level: LogLevel) -> &'static str => match level { LogLevel::Debug => "DBG", LogLevel::Info => "INF", LogLevel::Warn => "WRN", LogLevel::Error => "ERR" };
+    fn level_matches_query(level: LogLevel, q: &str) -> bool => match level { LogLevel::Debug => matches!(q, "dbg" | "debug"), LogLevel::Info => matches!(q, "inf" | "info"), LogLevel::Warn => matches!(q, "wrn" | "warn" | "warning"), LogLevel::Error => matches!(q, "err" | "error") };
+    #[cfg(test)]
+    pub(crate) fn filter_log_lines<'a>(lines: &'a [LogLine], filter: LogFilter, query: &str) -> Vec<&'a LogLine> => filter_log_indices(lines, filter, query).into_iter().map(|i| &lines[i]).collect();
+    pub(super) fn log_fields(s: &str) -> Vec<String> => slash_paths(s).split(" · ").enumerate().map(|(i, f)| if i > 0 { format!("· {f}") } else { f.into() }).collect();
+    fn shows(filter: LogFilter, level: LogLevel) -> bool => match filter { LogFilter::All => true, LogFilter::Warn => matches!(level, LogLevel::Warn | LogLevel::Error), LogFilter::Error => level == LogLevel::Error };
 }
 
 impl FoloApp {
@@ -348,15 +338,6 @@ pub(crate) fn format_log_lines(lines: &[&LogLine]) -> String {
         .collect()
 }
 
-fn level_matches_query(level: LogLevel, q: &str) -> bool {
-    match level {
-        LogLevel::Debug => matches!(q, "dbg" | "debug"),
-        LogLevel::Info => matches!(q, "inf" | "info"),
-        LogLevel::Warn => matches!(q, "wrn" | "warn" | "warning"),
-        LogLevel::Error => matches!(q, "err" | "error"),
-    }
-}
-
 pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     let q_slash = q.contains('\\').then(|| q.replace('\\', "/"));
@@ -378,11 +359,6 @@ pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &s
             .then_some(i)
         })
         .collect()
-}
-
-#[cfg(test)]
-pub(crate) fn filter_log_lines<'a>(lines: &'a [LogLine], filter: LogFilter, query: &str) -> Vec<&'a LogLine> {
-    filter_log_indices(lines, filter, query).into_iter().map(|i| &lines[i]).collect()
 }
 
 pub(crate) fn empty_log_message(
@@ -449,14 +425,6 @@ pub(crate) fn truncation_notice(
     }
 }
 
-pub(super) fn log_fields(s: &str) -> Vec<String> {
-    slash_paths(s)
-        .split(" · ")
-        .enumerate()
-        .map(|(i, f)| if i > 0 { format!("· {f}") } else { f.into() })
-        .collect()
-}
-
 fn slash_paths(s: &str) -> String {
     if !s.contains('\\') {
         return s.into();
@@ -466,14 +434,6 @@ fn slash_paths(s: &str) -> String {
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
     };
     s.split_inclusive(' ').map(|w| if drive(w) { w.replace('\\', "/") } else { w.into() }).collect()
-}
-
-fn shows(filter: LogFilter, level: LogLevel) -> bool {
-    match filter {
-        LogFilter::All => true,
-        LogFilter::Warn => matches!(level, LogLevel::Warn | LogLevel::Error),
-        LogFilter::Error => level == LogLevel::Error,
-    }
 }
 
 fn level_counts(lines: &[LogLine]) -> (usize, usize) {

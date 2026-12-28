@@ -30,24 +30,10 @@ const TYPEAHEAD_WINDOW: Duration = Duration::from_millis(800);
 const MENU_MIN_W: f32 = 300.;
 
 impl SelectTypeahead {
-    pub fn clear(&mut self) {
-        self.query.clear();
-        self.last = None;
-        self.menu = None;
-    }
-
-    pub(crate) fn reset_scroll_anchor(&mut self) {
-        self.scroll_anchor = None;
-    }
-
-    pub(crate) fn scroll_moved(&mut self, current: Option<folo_ui::Pixels>) -> bool {
-        match self.scroll_anchor {
-            None => {
-                self.scroll_anchor = Some(current);
-                false
-            }
-            Some(initial) => initial != current,
-        }
+    crate::impl_fns! {
+        pub fn clear(&mut self) => { self.query.clear(); (self.last, self.menu) = (None, None); };
+        pub(crate) fn reset_scroll_anchor(&mut self) => self.scroll_anchor = None;
+        pub(crate) fn scroll_moved(&mut self, current: Option<folo_ui::Pixels>) -> bool => match self.scroll_anchor { None => { self.scroll_anchor = Some(current); false } Some(initial) => initial != current };
     }
 
     pub fn match_option(
@@ -118,6 +104,14 @@ fn menu_box(trigger: (f32, f32), viewport_w: f32) -> (f32, f32) {
 pub type OnSelect = std::rc::Rc<dyn Fn(&mut FoloApp, usize, &mut Window, &mut Context<FoloApp>)>;
 
 impl FoloApp {
+    crate::impl_fns! {
+        pub(crate) fn menu_clip_bounds(&self) -> Option<folo_ui::Bounds<folo_ui::Pixels>> => { let b = self.menu_scroll_handle()?.bounds(); (b.size.height > px(0.)).then_some(b) };
+        pub(crate) fn menu_scroll_offset(&self) -> Option<folo_ui::Pixels> => self.menu_scroll_handle().map(|h| h.offset().y);
+        pub(crate) fn menu_trigger_clipped_out(&self) -> bool => match (self.menu_trigger.get(), self.menu_clip_bounds()) { (Some(b), Some(clip)) => b.bottom() <= clip.top() || b.top() >= clip.bottom(), _ => false };
+        pub(crate) fn menu_trigger_visible(&self) -> bool => self.menu_trigger.get().is_some() && !self.menu_trigger_clipped_out();
+        #[allow(clippy::too_many_arguments)]
+        pub fn select(&self, key: &'static str, current: SharedString, options: Vec<(SharedString, Option<SharedString>)>, selected: usize, w: &Window, cx: &mut Cx<'_>, on_select: OnSelect) -> El => self.select_full(key, current, options, selected, &[], &[], false, w, cx, on_select);
+    }
     pub(crate) fn close_menus(&mut self) -> bool {
         let was_open = self.menu_open.is_some() || self.export_open;
         if was_open {
@@ -161,20 +155,6 @@ impl FoloApp {
         }
     }
 
-    pub(crate) fn menu_clip_bounds(&self) -> Option<folo_ui::Bounds<folo_ui::Pixels>> {
-        let b = self.menu_scroll_handle()?.bounds();
-        (b.size.height > px(0.)).then_some(b)
-    }
-
-    pub(crate) fn menu_scroll_offset(&self) -> Option<folo_ui::Pixels> {
-        self.menu_scroll_handle().map(|h| h.offset().y)
-    }
-
-    pub(crate) fn menu_trigger_clipped_out(&self) -> bool {
-        let (Some(b), Some(clip)) = (self.menu_trigger.get(), self.menu_clip_bounds()) else { return false };
-        b.bottom() <= clip.top() || b.top() >= clip.bottom()
-    }
-
     /// Reveal the trigger before anchoring an open select or model export menu to it.
     pub(crate) fn menu_anchor(&self) -> folo_ui::Canvas<()> {
         let (cell, scroll_handle) = (self.menu_trigger.clone(), self.menu_scroll_handle());
@@ -199,10 +179,6 @@ impl FoloApp {
             |_, _, _, _| {},
         )
         .inset_fill()
-    }
-
-    pub(crate) fn menu_trigger_visible(&self) -> bool {
-        self.menu_trigger.get().is_some() && !self.menu_trigger_clipped_out()
     }
 
     /// Prefer the space below the trigger when the menu fits or both sides have equal room.
@@ -232,20 +208,6 @@ impl FoloApp {
             Err(p) => p.min(last),
         };
         usable[pos.saturating_add_signed(delta).min(last)]
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn select(
-        &self,
-        key: &'static str,
-        current: SharedString,
-        options: Vec<(SharedString, Option<SharedString>)>,
-        selected: usize,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        on_select: OnSelect,
-    ) -> El {
-        self.select_full(key, current, options, selected, &[], &[], false, w, cx, on_select)
     }
 
     #[allow(clippy::too_many_arguments)]

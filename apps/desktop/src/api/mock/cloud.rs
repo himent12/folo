@@ -47,17 +47,16 @@ pub(super) const L40S_OFFER: &str = "NVIDIA L40S@secure";
 pub(super) const A100_OFFER: &str = "NVIDIA A100 80GB PCIe@secure";
 
 impl CloudSim {
-    pub(super) fn elapsed(&self) -> f64 {
-        (self.clock.now() - self.t0).max(0.)
-    }
-    pub(super) fn train_at(&self) -> f64 {
-        self.pre.iter().sum()
-    }
-    pub(super) fn step_at(&self, step: u64) -> f64 {
-        self.anchor.0 + (step as f64 - self.anchor.1 as f64) * self.step_dt
-    }
-    pub(super) fn at(&self, secs: f64) -> String {
-        time::format((self.t0 + secs) as i64)
+    crate::impl_fns! {
+        pub(super) fn elapsed(&self) -> f64 => (self.clock.now() - self.t0).max(0.);
+        pub(super) fn train_at(&self) -> f64 => self.pre.iter().sum();
+        pub(super) fn step_at(&self, step: u64) -> f64 => self.anchor.0 + (step as f64 - self.anchor.1 as f64) * self.step_dt;
+        pub(super) fn at(&self, secs: f64) -> String => time::format((self.t0 + secs) as i64);
+        pub(super) fn released_at(&self) -> Option<f64> => self.released_by(self.elapsed());
+        fn stuck(&self) -> bool => { let t = self.elapsed(); self.release_error.is_some() && self.trained_by(t).is_some_and(|d| t >= d + COLLECT_S) };
+        fn lifetime(&self) -> f64 => if self.stuck() { self.elapsed() } else { self.released_at().unwrap_or(self.elapsed()) };
+        fn cost(&self, secs: f64) -> Option<f64> => self.base.offer.price_per_hour.map(|p| p * secs / 3600.);
+        fn deadline_at(&self, t: f64) -> Option<String> => (t >= self.pre[0]).then(|| self.at(self.base.max_hours as f64 * 3600.));
     }
 
     pub(super) fn steps(&self) -> u64 {
@@ -72,10 +71,6 @@ impl CloudSim {
         let natural = self.anchor.0 + self.total.saturating_sub(self.anchor.1) as f64 * self.step_dt;
         let end = self.ended.map_or(natural, |(e, _)| e.min(natural)).max(self.train_at());
         (now >= end).then_some(end)
-    }
-
-    pub(super) fn released_at(&self) -> Option<f64> {
-        self.released_by(self.elapsed())
     }
 
     pub(super) fn released_by(&self, now: f64) -> Option<f64> {
@@ -117,21 +112,6 @@ impl CloudSim {
         } else {
             (CloudPhase::Training, None)
         }
-    }
-
-    fn stuck(&self) -> bool {
-        let t = self.elapsed();
-        self.release_error.is_some() && self.trained_by(t).is_some_and(|d| t >= d + COLLECT_S)
-    }
-
-    fn lifetime(&self) -> f64 {
-        if self.stuck() { self.elapsed() } else { self.released_at().unwrap_or(self.elapsed()) }
-    }
-    fn cost(&self, secs: f64) -> Option<f64> {
-        self.base.offer.price_per_hour.map(|p| p * secs / 3600.)
-    }
-    fn deadline_at(&self, t: f64) -> Option<String> {
-        (t >= self.pre[0]).then(|| self.at(self.base.max_hours as f64 * 3600.))
     }
 
     pub(super) fn apply(&self, run: &mut Run) {
@@ -487,9 +467,11 @@ pub(super) fn runpod_connection() -> CloudConnection {
     }
 }
 
-pub(super) fn secret_hint(s: &str) -> String {
-    let tail: String = s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("••••{tail}")
+crate::impl_fns! {
+    pub(super) fn secret_hint(s: &str) -> String => format!("••••{}", s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>());
+    pub(super) fn no_connection(id: &str) -> ApiError => err("connection_not_found", format!("No cloud connection {id}")).with_hint("Settings › Cloud lists the connections.");
+    pub(super) fn no_instance(id: &str) -> ApiError => err("instance_not_found", format!("No cloud instance {id}")).with_hint("Settings › Cloud lists the instances.");
+    fn send_status(tx: &Sender<RunEvent>, status: RunStatus, epochs: u32, spe: u64) => { let _ = tx.send(RunEvent::Status(StatusEvent::new(status, None).with_length(epochs, spe))); };
 }
 
 pub(super) fn unencrypted(url: &str) -> bool {
@@ -522,20 +504,6 @@ pub(super) fn offers_of(conn: &CloudConnection) -> ApiResult<Vec<CloudOffer>> {
             CloudAvailability::Unknown,
         )]),
     }
-}
-
-pub(super) fn no_connection(id: &str) -> ApiError {
-    err("connection_not_found", format!("No cloud connection {id}"))
-        .with_hint("Settings › Cloud lists the connections.")
-}
-
-pub(super) fn no_instance(id: &str) -> ApiError {
-    err("instance_not_found", format!("No cloud instance {id}"))
-        .with_hint("Settings › Cloud lists the instances.")
-}
-
-fn send_status(tx: &Sender<RunEvent>, status: RunStatus, epochs: u32, spe: u64) {
-    let _ = tx.send(RunEvent::Status(StatusEvent::new(status, None).with_length(epochs, spe)));
 }
 
 fn emit_steps(

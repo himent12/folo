@@ -45,12 +45,9 @@ struct Tree {
 }
 
 impl Tree {
-    fn node(&self, id: u64) -> Result<Node> {
-        self.nodes.iter().find(|n| n.id == id).cloned().ok_or_else(unavailable)
-    }
-
-    fn focus(&self) -> Option<u64> {
-        self.focused.filter(|_| self.window_focused)
+    crate::impl_fns! {
+        fn node(&self, id: u64) -> Result<Node> => self.nodes.iter().find(|n| n.id == id).cloned().ok_or_else(unavailable);
+        fn focus(&self) -> Option<u64> => self.focused.filter(|_| self.window_focused);
     }
 }
 
@@ -106,24 +103,10 @@ pub struct Accessibility {
 }
 
 impl Accessibility {
-    pub(super) fn new(hwnd: HWND) -> Self {
-        Self {
-            shared: Arc::new(Shared { hwnd: hwnd.0 as usize, tree: Mutex::default() }),
-            callback: OnceCell::new(),
-            listening: Cell::new(false),
-            retry_snapshot: Cell::new(false),
-            structure_changed: Cell::new(false),
-            focus_changed: Cell::new(false),
-            changes: Default::default(),
-        }
-    }
-
-    pub(crate) fn on_request(&self, callback: impl Fn(Request) -> bool + 'static) {
-        let _ = self.callback.set(Box::new(callback));
-    }
-
-    pub(crate) fn listening(&self) -> bool {
-        self.listening.get()
+    crate::impl_fns! {
+        pub(super) fn new(hwnd: HWND) -> Self => Self { shared: Arc::new(Shared { hwnd: hwnd.0 as usize, tree: Mutex::default() }), callback: OnceCell::new(), listening: Cell::new(false), retry_snapshot: Cell::new(false), structure_changed: Cell::new(false), focus_changed: Cell::new(false), changes: Default::default() };
+        pub(crate) fn on_request[F: Fn(Request) -> bool + 'static](&self, callback: F) => { let _ = self.callback.set(Box::new(callback)); };
+        pub(crate) fn listening(&self) -> bool => self.listening.get();
     }
 
     pub(super) fn root_provider(&self) -> Option<IRawElementProviderSimple> {

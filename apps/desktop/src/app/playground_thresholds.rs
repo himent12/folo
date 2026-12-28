@@ -17,22 +17,25 @@ use crate::ui::*;
 use super::playground_batch::picked_paths;
 use super::{Cx, FoloApp, PLAY_CONF_FLOOR, Route};
 
-fn overrides_text(n: usize) -> String {
-    counted(n as u64, "class override", "class overrides")
-}
-
-fn threshold_summary(global: f32, overrides: usize) -> String {
-    format!("global {} · {}", fmt_threshold(global), overrides_text(overrides))
+crate::impl_fns! {
+    fn overrides_text(n: usize) -> String => counted(n as u64, "class override", "class overrides");
+    fn threshold_summary(global: f32, overrides: usize) -> String => format!("global {} · {}", fmt_threshold(global), overrides_text(overrides));
 }
 
 impl FoloApp {
-    fn useful_model_calibration(&self, model_id: &str) -> Option<folo_vision::ThresholdCalibration> {
-        self.store
-            .calibrations
-            .get(model_id)
-            .and_then(|l| l.ready())
-            .filter(|c| useful_calibration(c))
-            .cloned()
+    crate::impl_fns! {
+        fn useful_model_calibration(&self, model_id: &str) -> Option<folo_vision::ThresholdCalibration> => self.store.calibrations.get(model_id).and_then(|l| l.ready()).filter(|c| useful_calibration(c)).cloned();
+        pub(crate) fn play_per_class_b(&self) -> BTreeMap<u32, f32> => if self.play_thresholds.per_class.is_empty() { BTreeMap::new() } else { map_per_class_to_classes(&self.play_thresholds.per_class, self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]), self.play_shown_model_b().map(|m| m.classes.as_slice()).unwrap_or(&[])) };
+        pub(super) fn invalidate_for_thresholds_change(&mut self) => { self.cancel_play_batch(); self.play_batch.invalidate_for_thresholds(self.play_conf, &self.play_thresholds.per_class); self.clear_all_play_hover(); };
+        fn after_play_thresholds_changed(&mut self, cx: &mut Cx<'_>) => { self.invalidate_for_thresholds_change(); if !self.reconcile_play_batch_active(cx) { self.rerun_stale_thresholds(cx); } cx.notify(); };
+        fn mutate_per_class(&mut self, cx: &mut Cx<'_>, f: impl FnOnce(&mut BTreeMap<u32, f32>) -> bool) => { self.play_thresholds.clear_feedback(); if f(&mut self.play_thresholds.per_class) { self.after_play_thresholds_changed(cx); } else { cx.notify(); } };
+        fn note_thresholds_applied(&mut self, title: &'static str, note: String, cx: &mut Cx<'_>) => { (self.play_thresholds.import_error, self.play_thresholds.import_note) = (None, Some(note.clone())); self.toast_detail(Tone::Success, title, note, cx); };
+        fn set_threshold_import_error(&mut self, err: String, cx: &mut Cx<'_>) => { (self.play_thresholds.import_error, self.play_thresholds.import_note) = (Some(err), None); cx.notify(); };
+        pub fn clear_play_class_conf(&mut self, class_id: u32, cx: &mut Cx<'_>) => { self.play_thresholds.model_classes.remove(&class_id); self.mutate_per_class(cx, |map| map.remove(&class_id).is_some()); };
+        pub fn reset_all_play_class_conf(&mut self, cx: &mut Cx<'_>) => { self.play_thresholds.model_classes.clear(); self.mutate_per_class(cx, |map| { let had = !map.is_empty(); map.clear(); had }); };
+        fn copy_json_toast(&mut self, res: anyhow::Result<(String, String)>, ok_title: &'static str, err_title: &'static str, cx: &mut Cx<'_>) => match res { Ok((j, s)) => self.copy_toast(j, Tone::Success, ok_title, Some(s.into()), cx), Err(e) => self.toast_detail(Tone::Danger, err_title, e.to_string(), cx) };
+        pub fn copy_play_thresholds_json(&mut self, cx: &mut Cx<'_>) => { let res = self.build_play_thresholds_export().map(|(j, _, s)| (j, s)); self.copy_json_toast(res, "Copied thresholds JSON", "Threshold export failed", cx); };
+        pub fn export_play_thresholds_json(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_thresholds_export(); self.save_text_export(built, "Exported thresholds JSON", "Threshold export failed", cx); };
     }
     pub(crate) fn play_predict_threshold_params(
         &self,
@@ -53,15 +56,6 @@ impl FoloApp {
                 .min(PLAY_CONF_FLOOR);
             (if raw_floor > 0.0 { (raw_floor - 1e-4).max(0.0) } else { 0.0 }, None, false, self.play_conf)
         }
-    }
-
-    pub(crate) fn play_per_class_b(&self) -> BTreeMap<u32, f32> {
-        if self.play_thresholds.per_class.is_empty() {
-            return BTreeMap::new();
-        }
-        let from = self.play_shown_model().map(|m| m.classes.as_slice()).unwrap_or(&[]);
-        let to = self.play_shown_model_b().map(|m| m.classes.as_slice()).unwrap_or(&[]);
-        map_per_class_to_classes(&self.play_thresholds.per_class, from, to)
     }
 
     pub(crate) fn remap_play_thresholds_for_model(
@@ -116,39 +110,6 @@ impl FoloApp {
         self.refresh_play_inference(cx);
     }
 
-    pub(super) fn invalidate_for_thresholds_change(&mut self) {
-        self.cancel_play_batch();
-        self.play_batch.invalidate_for_thresholds(self.play_conf, &self.play_thresholds.per_class);
-        self.clear_all_play_hover();
-    }
-
-    fn after_play_thresholds_changed(&mut self, cx: &mut Cx<'_>) {
-        self.invalidate_for_thresholds_change();
-        if !self.reconcile_play_batch_active(cx) {
-            self.rerun_stale_thresholds(cx);
-        }
-        cx.notify();
-    }
-
-    fn mutate_per_class(&mut self, cx: &mut Cx<'_>, f: impl FnOnce(&mut BTreeMap<u32, f32>) -> bool) {
-        self.play_thresholds.clear_feedback();
-        if f(&mut self.play_thresholds.per_class) {
-            self.after_play_thresholds_changed(cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    fn note_thresholds_applied(&mut self, title: &'static str, note: String, cx: &mut Cx<'_>) {
-        (self.play_thresholds.import_error, self.play_thresholds.import_note) = (None, Some(note.clone()));
-        self.toast_detail(Tone::Success, title, note, cx);
-    }
-
-    fn set_threshold_import_error(&mut self, err: String, cx: &mut Cx<'_>) {
-        (self.play_thresholds.import_error, self.play_thresholds.import_note) = (Some(err), None);
-        cx.notify();
-    }
-
     pub fn set_play_class_conf(&mut self, class_id: u32, conf: f32, cx: &mut Cx<'_>) {
         self.play_thresholds.model_classes.remove(&class_id);
         let val = round_conf(conf);
@@ -158,20 +119,6 @@ impl FoloApp {
             }
             map.insert(class_id, val);
             true
-        });
-    }
-
-    pub fn clear_play_class_conf(&mut self, class_id: u32, cx: &mut Cx<'_>) {
-        self.play_thresholds.model_classes.remove(&class_id);
-        self.mutate_per_class(cx, |map| map.remove(&class_id).is_some());
-    }
-
-    pub fn reset_all_play_class_conf(&mut self, cx: &mut Cx<'_>) {
-        self.play_thresholds.model_classes.clear();
-        self.mutate_per_class(cx, |map| {
-            let had = !map.is_empty();
-            map.clear();
-            had
         });
     }
 
@@ -265,29 +212,6 @@ impl FoloApp {
         let fname = export_filename("thresholds", model_name, None, "json");
         let summary = threshold_summary(self.play_conf, self.play_thresholds.per_class.len());
         Ok((json, fname, summary))
-    }
-
-    fn copy_json_toast(
-        &mut self,
-        res: anyhow::Result<(String, String)>,
-        ok_title: &'static str,
-        err_title: &'static str,
-        cx: &mut Cx<'_>,
-    ) {
-        match res {
-            Ok((json, summary)) => self.copy_toast(json, Tone::Success, ok_title, Some(summary.into()), cx),
-            Err(e) => self.toast_detail(Tone::Danger, err_title, e.to_string(), cx),
-        }
-    }
-
-    pub fn copy_play_thresholds_json(&mut self, cx: &mut Cx<'_>) {
-        let res = self.build_play_thresholds_export().map(|(json, _, summary)| (json, summary));
-        self.copy_json_toast(res, "Copied thresholds JSON", "Threshold export failed", cx);
-    }
-
-    pub fn export_play_thresholds_json(&mut self, cx: &mut Cx<'_>) {
-        let built = self.build_play_thresholds_export();
-        self.save_text_export(built, "Exported thresholds JSON", "Threshold export failed", cx);
     }
 
     pub fn open_model_in_playground(

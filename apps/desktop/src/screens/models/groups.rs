@@ -28,8 +28,14 @@ pub struct Group<'a> {
     pub rows: Vec<&'a Model>,
 }
 
-fn unranked_set(key: impl Into<String>, label: impl Into<String>, rank: u8, name: String) -> EvalSet {
-    EvalSet { key: key.into(), label: label.into(), ranked: false, order: (rank, name, 0) }
+crate::impl_fns! {
+    fn unranked_set(key: impl Into<String>, label: impl Into<String>, rank: u8, name: String) -> EvalSet => EvalSet { key: key.into(), label: label.into(), ranked: false, order: (rank, name, 0) };
+    /// A run's last checkpoint that is also its best epoch: the same weights as its `-best`, so not a
+    /// second contender (Studio's "same as best").
+    pub fn same_as_best(store: &Store, m: &Model) -> bool => m.name.ends_with("-last") && m.run_id.as_ref().and_then(|r| store.run(r)).is_some_and(|r| r.status == RunStatus::Completed && r.best.as_ref().is_some_and(|b| b.epoch == r.epochs));
+    fn sort_value(m: &Model, key: &str) -> Option<f64> => match key { "map" => m.metrics.as_ref().map(|x| x.map50_95 as f64), "map50" => m.metrics.as_ref().map(|x| x.map50 as f64), "size" => Some(m.bytes as f64), "classes" => Some(m.classes.len() as f64), _ => time::parse(&m.created).map(|t| t as f64) };
+    /// The word beside a best value: "best", or "joint best" for a tie.
+    pub fn best_word(m: &BestMark) -> &'static str => if m.joint { "joint best" } else { "best" };
 }
 
 /// What `m`'s score is on.
@@ -100,25 +106,6 @@ pub fn eval_set_with_report(store: &Store, m: &Model, eval: Option<&ModelEval>) 
     EvalSet { key, label, ranked, order: (rank, lower, split_rank) }
 }
 
-/// A run's last checkpoint that is also its best epoch: the same weights as its `-best`, so not a
-/// second contender (Studio's "same as best").
-pub fn same_as_best(store: &Store, m: &Model) -> bool {
-    m.name.ends_with("-last")
-        && m.run_id.as_ref().and_then(|r| store.run(r)).is_some_and(|r| {
-            r.status == RunStatus::Completed && r.best.as_ref().is_some_and(|b| b.epoch == r.epochs)
-        })
-}
-
-fn sort_value(m: &Model, key: &str) -> Option<f64> {
-    match key {
-        "map" => m.metrics.as_ref().map(|x| x.map50_95 as f64),
-        "map50" => m.metrics.as_ref().map(|x| x.map50 as f64),
-        "size" => Some(m.bytes as f64),
-        "classes" => Some(m.classes.len() as f64),
-        _ => time::parse(&m.created).map(|t| t as f64),
-    }
-}
-
 /// `models` in their groups, in group order, each group's rows sorted by `sort` (ties by name; the
 /// server's order without a sort). Missing/unscored rows always sort last in both directions.
 pub fn group_models<'a>(
@@ -176,11 +163,6 @@ pub fn best_mark(values: &[Option<f32>], decimals: usize, max: usize) -> BestMar
         d += 1;
     }
     BestMark { joint: best.len() > 1, best, decimals: d }
-}
-
-/// The word beside a best value: "best", or "joint best" for a tie.
-pub fn best_word(m: &BestMark) -> &'static str {
-    if m.joint { "joint best" } else { "best" }
 }
 
 #[cfg(test)]

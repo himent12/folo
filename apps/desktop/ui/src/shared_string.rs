@@ -19,27 +19,15 @@ enum Repr {
 }
 
 impl SharedString {
-    /// Creates a static `SharedString` from a `&'static str`.
-    pub const fn new_static(str: &'static str) -> Self {
-        Self(Repr::Static(str))
-    }
-    /// Creates a `SharedString` from anything that can become an `Arc<str>`.
-    pub fn new(str: impl Into<Arc<str>>) -> Self {
-        Self(Repr::Owned(str.into()))
-    }
-    /// The literal, if any. Owned strings may contain application data.
-    pub fn as_static(&self) -> Option<&'static str> {
-        match self.0 {
-            Repr::Static(s) => Some(s),
-            Repr::Owned(_) => None,
-        }
-    }
-    /// The string.
-    pub fn as_str(&self) -> &str {
-        match &self.0 {
-            Repr::Static(s) => s,
-            Repr::Owned(s) => s,
-        }
+    crate::impl_fns! {
+        /// Creates a static `SharedString` from a `&'static str`.
+        pub const fn new_static(str: &'static str) -> Self => Self(Repr::Static(str));
+        /// Creates a `SharedString` from anything that can become an `Arc<str>`.
+        pub fn new(str: impl Into<Arc<str>>) -> Self => Self(Repr::Owned(str.into()));
+        /// The literal, if any. Owned strings may contain application data.
+        pub fn as_static(&self) -> Option<&'static str> => match self.0 { Repr::Static(s) => Some(s), Repr::Owned(_) => None };
+        /// The string.
+        pub fn as_str(&self) -> &str => match &self.0 { Repr::Static(s) => s, Repr::Owned(s) => s };
     }
 }
 

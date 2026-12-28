@@ -94,14 +94,34 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Retries a failed model list from scratch.
-    pub fn retry_models(&mut self, cx: &mut Cx<'_>) {
-        self.retry_list_reset(List::Models, cx);
-    }
-
-    /// Retries a failed dataset list from scratch.
-    pub fn retry_datasets(&mut self, cx: &mut Cx<'_>) {
-        self.retry_list_reset(List::Datasets, cx);
+    crate::impl_fns! {
+        /// Retries a failed model list from scratch.
+        pub fn retry_models(&mut self, cx: &mut Cx<'_>) => self.retry_list_reset(List::Models, cx);
+        /// Retries a failed dataset list from scratch.
+        pub fn retry_datasets(&mut self, cx: &mut Cx<'_>) => self.retry_list_reset(List::Datasets, cx);
+        /// Refreshes `/system` in place (at most one request in flight at a time).
+        pub(crate) fn refresh_system(&mut self, cx: &mut Cx<'_>) => if !self.system_out { if self.store.system.needs_fetch() { self.store.system = Load::Loading; } self.fetch_system(cx); };
+        /// Invalidates any in-flight history tickets and sample refresh state for `id`.
+        pub(super) fn forget_history(&mut self, id: &str) => { self.history_tickets.retain(|(run, _), _| run != id); self.store.samples_stale.remove(id); self.store.samples_refreshing.remove(id); self.store.samples_refresh_error.remove(id); };
+        /// Allocates a fresh ticket for one history request of a run, superseding earlier ones.
+        pub(super) fn history_ticket(&mut self, id: &str, what: &'static str) -> u64 => { self.history_seq += 1; self.history_tickets.insert((id.to_string(), what), self.history_seq); self.history_seq };
+        /// Retries a run's logs after a failed load.
+        pub fn retry_logs(&mut self, id: &str, cx: &mut Cx<'_>) => { self.store.logs.remove(id); self.ensure_logs(id, cx); cx.notify(); };
+        /// Reloads the dataset, model, and run lists in place (retrying failed lists in place).
+        pub fn refresh_lists(&mut self, cx: &mut Cx<'_>) => self.refresh_all_lists(false, cx);
+        /// Periodic 5 s background poll of the lists, deduplicated against in-flight fetches.
+        pub(super) fn poll_lists(&mut self, cx: &mut Cx<'_>) => self.refresh_all_lists(true, cx);
+        /// Reloads full metric history for `id` in place over the live thinned history.
+        pub(super) fn reload_run_history(&mut self, id: &str, cx: &mut Cx<'_>) => self.fetch_run_metrics(id, true, cx);
+        /// Reloads the run list in place and subscribes to any active runs.
+        pub fn refresh_runs(&mut self, cx: &mut Cx<'_>) => self.fetch_list(List::Runs, cx);
+        /// True when `dataset`/`image` failed to load at `kind`.
+        pub fn image_failed(&self, dataset: &str, image: &str, kind: ImgKind) -> bool => self.store.images_px.failed(&ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind });
+        /// Retries both full and thumbnail sizes of a failed image.
+        pub fn retry_failed_image(&mut self, dataset: &str, image: &str, cx: &mut Cx<'_>) => { for kind in [ImgKind::Full, ImgKind::Thumb] { self.store.images_px.retry(&ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind }); } cx.notify(); };
+        /// Queues an off-UI-thread image fetch and decode into `key` (already marked loading).
+        pub fn load_cached_image(&mut self, key: ImgKey, call: impl FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send + 'static, cx: &mut Cx<'_>) => { self.store.image_queue.push(key, Box::new(call)); self.start_queued_images(cx); };
+        fn step_needs_every_tick(&self, run_id: &str) -> bool => match &self.route { Route::Run(open) => open == run_id, Route::RunCompare => self.run_compare.ids.iter().any(|id| id == run_id), Route::Overview => self.store.live_run().is_some_and(|r| r.id == run_id), _ => false };
     }
 
     pub fn ensure_core(&mut self, cx: &mut Cx<'_>) {
@@ -129,17 +149,6 @@ impl FoloApp {
                 },
             );
         }
-    }
-
-    /// Refreshes `/system` in place (at most one request in flight at a time).
-    pub(crate) fn refresh_system(&mut self, cx: &mut Cx<'_>) {
-        if self.system_out {
-            return;
-        }
-        if self.store.system.needs_fetch() {
-            self.store.system = Load::Loading;
-        }
-        self.fetch_system(cx);
     }
 
     fn fetch_system(&mut self, cx: &mut Cx<'_>) {
@@ -247,21 +256,6 @@ impl FoloApp {
         }
     }
 
-    /// Invalidates any in-flight history tickets and sample refresh state for `id`.
-    pub(super) fn forget_history(&mut self, id: &str) {
-        self.history_tickets.retain(|(run, _), _| run != id);
-        self.store.samples_stale.remove(id);
-        self.store.samples_refreshing.remove(id);
-        self.store.samples_refresh_error.remove(id);
-    }
-
-    /// Allocates a fresh ticket for one history request of a run, superseding earlier ones.
-    pub(super) fn history_ticket(&mut self, id: &str, what: &'static str) -> u64 {
-        self.history_seq += 1;
-        self.history_tickets.insert((id.to_string(), what), self.history_seq);
-        self.history_seq
-    }
-
     pub fn ensure_samples(&mut self, id: &str, cx: &mut Cx<'_>) {
         let stale_failed = self.sample_epoch.is_none()
             && matches!(self.store.samples.get(id), Some(Load::Failed(_)))
@@ -346,13 +340,6 @@ impl FoloApp {
         );
     }
 
-    /// Retries a run's logs after a failed load.
-    pub fn retry_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.store.logs.remove(id);
-        self.ensure_logs(id, cx);
-        cx.notify();
-    }
-
     pub fn ensure_eval(&mut self, id: &str, cx: &mut Cx<'_>) {
         if !self.store.evals.get(id).is_none_or(|l| l.needs_fetch()) {
             return;
@@ -383,16 +370,6 @@ impl FoloApp {
         self.ensure_core(cx);
     }
 
-    /// Reloads the dataset, model, and run lists in place (retrying failed lists in place).
-    pub fn refresh_lists(&mut self, cx: &mut Cx<'_>) {
-        self.refresh_all_lists(false, cx);
-    }
-
-    /// Periodic 5 s background poll of the lists, deduplicated against in-flight fetches.
-    pub(super) fn poll_lists(&mut self, cx: &mut Cx<'_>) {
-        self.refresh_all_lists(true, cx);
-    }
-
     /// Handles a terminal status on a run's stream: toasts, refreshes runs/models, reloads full history.
     pub(super) fn run_ended(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) {
         let name = self.store.run(id).map_or(id.to_string(), |r| r.name.clone());
@@ -420,16 +397,6 @@ impl FoloApp {
         if matches!(self.store.run_data.get(id), Some(Load::Ready(_) | Load::Loading)) {
             self.reload_run_history(id, cx);
         }
-    }
-
-    /// Reloads full metric history for `id` in place over the live thinned history.
-    pub(super) fn reload_run_history(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.fetch_run_metrics(id, true, cx);
-    }
-
-    /// Reloads the run list in place and subscribes to any active runs.
-    pub fn refresh_runs(&mut self, cx: &mut Cx<'_>) {
-        self.fetch_list(List::Runs, cx);
     }
 
     // ---- Decoded image fetching, queue scheduling, and bounded per-image retry timers ----
@@ -467,32 +434,6 @@ impl FoloApp {
         let (thumb, ds, im) =
             ((kind == ImgKind::Thumb).then_some(320), key.dataset.clone(), key.image.clone());
         self.cached_image(key, move |api| api.image(&ds, &im, thumb), cx)
-    }
-
-    /// True when `dataset`/`image` failed to load at `kind`.
-    pub fn image_failed(&self, dataset: &str, image: &str, kind: ImgKind) -> bool {
-        let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind };
-        self.store.images_px.failed(&key)
-    }
-
-    /// Retries both full and thumbnail sizes of a failed image.
-    pub fn retry_failed_image(&mut self, dataset: &str, image: &str, cx: &mut Cx<'_>) {
-        for kind in [ImgKind::Full, ImgKind::Thumb] {
-            let key = ImgKey { dataset: dataset.to_string(), image: image.to_string(), kind };
-            self.store.images_px.retry(&key);
-        }
-        cx.notify();
-    }
-
-    /// Queues an off-UI-thread image fetch and decode into `key` (already marked loading).
-    pub fn load_cached_image(
-        &mut self,
-        key: ImgKey,
-        call: impl FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send + 'static,
-        cx: &mut Cx<'_>,
-    ) {
-        self.store.image_queue.push(key, Box::new(call));
-        self.start_queued_images(cx);
     }
 
     fn start_queued_images(&mut self, cx: &mut Cx<'_>) {
@@ -764,15 +705,6 @@ impl FoloApp {
             }
         });
         self._tasks.push(task);
-    }
-
-    fn step_needs_every_tick(&self, run_id: &str) -> bool {
-        match &self.route {
-            Route::Run(open) => open == run_id,
-            Route::RunCompare => self.run_compare.ids.iter().any(|id| id == run_id),
-            Route::Overview => self.store.live_run().is_some_and(|r| r.id == run_id),
-            _ => false,
-        }
     }
 
     fn step_visible_sig(&self, run_id: &str) -> Option<StepVisibleSig> {

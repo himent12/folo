@@ -17,15 +17,11 @@ use crate::{
 pub struct HitboxId(pub(crate) usize);
 
 impl HitboxId {
-    /// Whether the mouse is over this hitbox and nothing above it blocks it.
-    pub fn is_hovered(self, window: &Window) -> bool {
-        let ht = &window.mouse_hit_test;
-        ht.ids.iter().take(ht.hover_hitbox_count).any(|id| *id == self)
-    }
-
-    /// Whether the mouse is over this hitbox for scrolling (only `BlockMouse` above blocks).
-    pub fn should_handle_scroll(self, window: &Window) -> bool {
-        window.mouse_hit_test.ids.contains(&self)
+    crate::impl_fns! {
+        /// Whether the mouse is over this hitbox and nothing above it blocks it.
+        pub fn is_hovered(self, window: &Window) -> bool => { let ht = &window.mouse_hit_test; ht.ids.iter().take(ht.hover_hitbox_count).any(|id| *id == self) };
+        /// Whether the mouse is over this hitbox for scrolling (only `BlockMouse` above blocks).
+        pub fn should_handle_scroll(self, window: &Window) -> bool => window.mouse_hit_test.ids.contains(&self);
     }
 }
 
@@ -55,19 +51,13 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
-    /// Whether the mouse is over it (and not blocked).
-    pub fn is_hovered(&self, window: &Window) -> bool {
-        self.id.is_hovered(window)
-    }
-
-    /// Whether it should handle scroll wheel events.
-    pub fn should_handle_scroll(&self, window: &Window) -> bool {
-        self.id.should_handle_scroll(window)
-    }
-
-    /// Whether `point` is inside its bounds (ignoring content mask and occlusion).
-    pub fn contains(&self, point: &Point<Pixels>) -> bool {
-        self.bounds.contains(point)
+    crate::impl_fns! {
+        /// Whether the mouse is over it (and not blocked).
+        pub fn is_hovered(&self, window: &Window) -> bool => self.id.is_hovered(window);
+        /// Whether it should handle scroll wheel events.
+        pub fn should_handle_scroll(&self, window: &Window) -> bool => self.id.should_handle_scroll(window);
+        /// Whether `point` is inside its bounds (ignoring content mask and occlusion).
+        pub fn contains(&self, point: &Point<Pixels>) -> bool => self.bounds.contains(point);
     }
 }
 
@@ -97,14 +87,11 @@ pub enum DispatchPhase {
 }
 
 impl DispatchPhase {
-    /// Whether this is the bubble phase.
-    pub fn bubble(self) -> bool {
-        self == Self::Bubble
-    }
-
-    /// Whether this is the capture phase.
-    pub fn capture(self) -> bool {
-        self == Self::Capture
+    crate::impl_fns! {
+        /// Whether this is the bubble phase.
+        pub fn bubble(self) -> bool => self == Self::Bubble;
+        /// Whether this is the capture phase.
+        pub fn capture(self) -> bool => self == Self::Capture;
     }
 }
 

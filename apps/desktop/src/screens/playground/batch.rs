@@ -15,11 +15,11 @@ use crate::app::FoloApp;
 /// Maximum image files loaded from a single folder pick to keep UI responsive.
 pub const MAX_BATCH_FILES: usize = 500;
 
-/// Supported image file extensions matching `IMAGE_FORMATS` / `folo_data::IMAGE_EXTENSIONS`.
-pub fn is_supported_image_ext(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp")
-    })
+crate::impl_fns! {
+    /// Supported image file extensions matching `IMAGE_FORMATS` / `folo_data::IMAGE_EXTENSIONS`.
+    pub fn is_supported_image_ext(path: &Path) -> bool => path.extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp"));
+    /// Fast 64-bit FNV-1a fingerprint of raw file bytes so in-place file replacements invalidate caches.
+    pub fn bytes_fingerprint(bytes: &[u8]) -> u64 => bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
 }
 
 /// Scans `dir` (top-level regular files) for supported images sorted deterministically by filename.
@@ -47,11 +47,6 @@ pub enum PlayBatchSource {
     Dataset { dataset_id: String, image_id: String },
 }
 
-/// Fast 64-bit FNV-1a fingerprint of raw file bytes so in-place file replacements invalidate caches.
-pub fn bytes_fingerprint(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
-}
-
 /// Active QA filter on the Playground batch filmstrip and Batch Summary CSV export.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BatchQaFilter {
@@ -66,13 +61,9 @@ pub enum BatchQaFilter {
 }
 
 impl BatchQaFilter {
-    // All includes pending, failed and stale items. Only a fresh prediction can be empty.
-    fn includes(self, detected: Option<bool>) -> bool {
-        match self {
-            Self::All => true,
-            Self::WithDetections | Self::ByClass(_) => detected == Some(true),
-            Self::Empty => detected == Some(false),
-        }
+    crate::impl_fns! {
+        // All includes pending, failed and stale items. Only a fresh prediction can be empty.
+        fn includes(self, detected: Option<bool>) -> bool => match self { Self::All => true, Self::WithDetections | Self::ByClass(_) => detected == Some(true), Self::Empty => detected == Some(false) };
     }
 }
 
@@ -94,9 +85,9 @@ pub struct BatchItemResult {
 }
 
 impl BatchItemResult {
-    /// Exports report truncation against the class thresholds stored with this prediction.
-    pub(super) fn truncated(&self, conf: f32) -> bool {
-        super::inference::possibly_truncated(self.candidate_cutoff, conf, &self.per_class_conf)
+    crate::impl_fns! {
+        /// Exports report truncation against the class thresholds stored with this prediction.
+        pub(super) fn truncated(&self, conf: f32) -> bool => super::inference::possibly_truncated(self.candidate_cutoff, conf, &self.per_class_conf);
     }
 }
 
@@ -195,59 +186,22 @@ pub fn disambiguate_file_labels(paths: &[PathBuf]) -> Vec<SharedString> {
 }
 
 impl PlayBatchState {
-    /// Batch filmstrip activates only when 2 or more images are loaded.
-    pub fn is_active(&self) -> bool {
-        self.items.len() >= 2
-    }
-
-    fn reset_where(&mut self, mut pred: impl FnMut(&BatchItemStatus) -> bool) {
-        for item in &mut self.items {
-            if pred(&item.status) {
-                item.status = BatchItemStatus::Pending;
-            }
-        }
-    }
-
-    /// Cancels an active sequential Run All and resets any `Running` item back to `Pending`.
-    pub fn cancel(&mut self) -> bool {
-        let was_running = std::mem::replace(&mut self.running, false);
-        self.run_gen += 1;
-        let _ = crate::local::Ticket::take(&self.line);
-        self.reset_where(|s| matches!(s, BatchItemStatus::Running));
-        was_running
-    }
-
-    /// Clears the entire batch list and cancels any in-flight scan or Run All.
-    pub fn clear(&mut self) {
-        self.cancel();
-        (self.batch_id, self.load_gen, self.active, self.qa_filter) =
-            (self.batch_id + 1, self.load_gen + 1, 0, BatchQaFilter::All);
-        self.items.clear();
-    }
-
-    /// Marks all completed/failed items back to `Pending` when model, device, or NMS IoU changes.
-    pub fn invalidate_results(&mut self) {
-        self.reset_where(|_| true);
-    }
-
-    /// Marks any completed item whose recorded NMS IoU differs from `iou` back to `Pending`.
-    pub fn invalidate_mismatched_iou(&mut self, iou: super::PlayIou) {
-        self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if !res.iou.matches(iou)));
-    }
-
-    /// Marks any completed item whose fetched confidence floor or per-class map no longer matches.
-    pub fn invalidate_for_thresholds(&mut self, conf: f32, per_class: &BTreeMap<u32, f32>) {
-        self.reset_where(|s| {
-            matches!(s, BatchItemStatus::Done(res) if !thresholds_match(&res.per_class_conf, res.floor, conf, per_class))
-        });
-    }
-
-    /// Unified effective class filter for batch matching, filmstrip counts, and Summary CSV.
-    pub fn effective_class(&self, play_class: Option<u32>) -> Option<u32> {
-        match self.qa_filter {
-            BatchQaFilter::ByClass(cid) => Some(cid),
-            _ => play_class,
-        }
+    crate::impl_fns! {
+        /// Batch filmstrip activates only when 2 or more images are loaded.
+        pub fn is_active(&self) -> bool => self.items.len() >= 2;
+        fn reset_where(&mut self, mut pred: impl FnMut(&BatchItemStatus) -> bool) => for item in &mut self.items { if pred(&item.status) { item.status = BatchItemStatus::Pending; } };
+        /// Cancels an active sequential Run All and resets any `Running` item back to `Pending`.
+        pub fn cancel(&mut self) -> bool => { let was = std::mem::replace(&mut self.running, false); self.run_gen += 1; let _ = crate::local::Ticket::take(&self.line); self.reset_where(|s| matches!(s, BatchItemStatus::Running)); was };
+        /// Clears the entire batch list and cancels any in-flight scan or Run All.
+        pub fn clear(&mut self) => { self.cancel(); (self.batch_id, self.load_gen, self.active, self.qa_filter) = (self.batch_id + 1, self.load_gen + 1, 0, BatchQaFilter::All); self.items.clear(); };
+        /// Marks all completed/failed items back to `Pending` when model, device, or NMS IoU changes.
+        pub fn invalidate_results(&mut self) => self.reset_where(|_| true);
+        /// Marks any completed item whose recorded NMS IoU differs from `iou` back to `Pending`.
+        pub fn invalidate_mismatched_iou(&mut self, iou: super::PlayIou) => self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if !res.iou.matches(iou)));
+        /// Marks any completed item whose fetched confidence floor or per-class map no longer matches.
+        pub fn invalidate_for_thresholds(&mut self, conf: f32, per_class: &BTreeMap<u32, f32>) => self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if !thresholds_match(&res.per_class_conf, res.floor, conf, per_class)));
+        /// Unified effective class filter for batch matching, filmstrip counts, and Summary CSV.
+        pub fn effective_class(&self, play_class: Option<u32>) -> Option<u32> => match self.qa_filter { BatchQaFilter::ByClass(cid) => Some(cid), _ => play_class };
     }
 
     /// Computes the next item index in `filtered` when stepping by `delta` (`-1` or `+1`).
@@ -267,26 +221,13 @@ impl PlayBatchState {
     }
 }
 
-/// Computes how many compact 124 px batch tiles (with 6 px gaps) fit inside `stage_w` cleanly.
-pub fn batch_filmstrip_max_tiles(stage_w: f32) -> usize {
-    ((((stage_w - 24.).max(0.) + 6.) / 130.).floor() as usize).clamp(2, 10)
-}
-
-/// Short display filename for a batch tile (strips optional `"dataset / "` prefix).
-pub fn batch_tile_label(name: &str) -> &str {
-    name.rsplit_once(" / ").map_or(name, |(_, f)| f)
-}
-
-/// Labels for the Playground batch run and export buttons; Compare A/B explicitly names Model A.
-pub(crate) fn batch_action_labels(
-    compare_on: bool,
-    all_fresh: bool,
-) -> (&'static str, &'static str, &'static str) {
-    if compare_on {
-        (if all_fresh { "Re-run all (A)" } else { "Run all (A)" }, "Batch JSON (A)", "Batch CSV (A)")
-    } else {
-        (if all_fresh { "Re-run all" } else { "Run all" }, "Batch JSON", "Batch CSV")
-    }
+crate::impl_fns! {
+    /// Computes how many compact 124 px batch tiles (with 6 px gaps) fit inside `stage_w` cleanly.
+    pub fn batch_filmstrip_max_tiles(stage_w: f32) -> usize => ((((stage_w - 24.).max(0.) + 6.) / 130.).floor() as usize).clamp(2, 10);
+    /// Short display filename for a batch tile (strips optional `"dataset / "` prefix).
+    pub fn batch_tile_label(name: &str) -> &str => name.rsplit_once(" / ").map_or(name, |(_, f)| f);
+    /// Labels for the Playground batch run and export buttons; Compare A/B explicitly names Model A.
+    pub(crate) fn batch_action_labels(compare_on: bool, all_fresh: bool) -> (&'static str, &'static str, &'static str) => if compare_on { (if all_fresh { "Re-run all (A)" } else { "Run all (A)" }, "Batch JSON (A)", "Batch CSV (A)") } else { (if all_fresh { "Re-run all" } else { "Run all" }, "Batch JSON", "Batch CSV") };
 }
 
 /// Current Model A settings and results, borrowed together for a render, action or export.
@@ -302,48 +243,21 @@ pub(crate) struct BatchView<'a> {
 }
 
 impl<'a> BatchView<'a> {
-    /// A different IoU only invalidates results that needed NMS.
-    pub(super) fn matches(&self, result: &BatchItemResult) -> bool {
-        Some(result.model_id.as_str()) == self.model_id
-            && result.target == self.target
-            && (self.e2e || result.iou.matches(self.iou))
-            && thresholds_match(&result.per_class_conf, result.floor, self.conf, self.per_class)
-    }
-
-    /// Cached prediction usable by the current model on this image.
-    pub(crate) fn fresh(&self, index: usize) -> Option<&'a BatchItemResult> {
-        match &self.batch.items.get(index)?.status {
-            BatchItemStatus::Done(result) if self.matches(result) => Some(result),
-            _ => None,
-        }
-    }
-
-    /// Completed, current images in batch order, independent of the QA filter.
-    pub(crate) fn fresh_items(&self) -> impl Iterator<Item = (&'a PlayBatchItem, &'a BatchItemResult)> {
-        self.batch.items.iter().enumerate().filter_map(|(i, item)| Some((item, self.fresh(i)?)))
-    }
-
-    /// A Run All step skips every item that still has a usable prediction.
-    pub(crate) fn next_pending(&self, from: usize) -> Option<usize> {
-        (from..self.batch.items.len()).find(|&i| self.fresh(i).is_none())
-    }
-
-    /// Detections for the current single-image or QA class selection.
-    pub(super) fn visible<'b>(&self, result: &'b BatchItemResult) -> impl Iterator<Item = &'b ScoredBox> {
-        matching_boxes(&result.pred.boxes, self.conf, self.per_class, self.batch.effective_class(self.class))
-    }
-
-    /// Whether the filter includes the staged item, without visiting the rest of the batch.
-    pub(super) fn includes(&self, index: usize) -> bool {
-        let filter = self.batch.qa_filter;
-        index < self.batch.items.len()
-            && (filter == BatchQaFilter::All
-                || filter.includes(self.fresh(index).map(|r| self.visible(r).next().is_some())))
-    }
-
-    /// QA matching for navigation and Summary CSV, including non-completed rows under All.
-    pub(crate) fn indices(&self) -> impl Iterator<Item = usize> {
-        (0..self.batch.items.len()).filter(|&i| self.includes(i))
+    crate::impl_fns! {
+        /// A different IoU only invalidates results that needed NMS.
+        pub(super) fn matches(&self, result: &BatchItemResult) -> bool => Some(result.model_id.as_str()) == self.model_id && result.target == self.target && (self.e2e || result.iou.matches(self.iou)) && thresholds_match(&result.per_class_conf, result.floor, self.conf, self.per_class);
+        /// Cached prediction usable by the current model on this image.
+        pub(crate) fn fresh(&self, index: usize) -> Option<&'a BatchItemResult> => match &self.batch.items.get(index)?.status { BatchItemStatus::Done(r) if self.matches(r) => Some(r), _ => None };
+        /// Completed, current images in batch order, independent of the QA filter.
+        pub(crate) fn fresh_items(&self) -> impl Iterator<Item = (&'a PlayBatchItem, &'a BatchItemResult)> => self.batch.items.iter().enumerate().filter_map(|(i, item)| Some((item, self.fresh(i)?)));
+        /// A Run All step skips every item that still has a usable prediction.
+        pub(crate) fn next_pending(&self, from: usize) -> Option<usize> => (from..self.batch.items.len()).find(|&i| self.fresh(i).is_none());
+        /// Detections for the current single-image or QA class selection.
+        pub(super) fn visible<'b>(&self, result: &'b BatchItemResult) -> impl Iterator<Item = &'b ScoredBox> => matching_boxes(&result.pred.boxes, self.conf, self.per_class, self.batch.effective_class(self.class));
+        /// Whether the filter includes the staged item, without visiting the rest of the batch.
+        pub(super) fn includes(&self, index: usize) -> bool => index < self.batch.items.len() && (self.batch.qa_filter == BatchQaFilter::All || self.batch.qa_filter.includes(self.fresh(index).map(|r| self.visible(r).next().is_some())));
+        /// QA matching for navigation and Summary CSV, including non-completed rows under All.
+        pub(crate) fn indices(&self) -> impl Iterator<Item = usize> => (0..self.batch.items.len()).filter(|&i| self.includes(i));
     }
 
     /// Compute totals, QA badges and the filmstrip order in one pass over the detections.

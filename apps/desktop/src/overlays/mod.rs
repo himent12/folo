@@ -28,43 +28,18 @@ pub struct OverlayPresses {
 }
 
 impl OverlayPresses {
-    /// A press (`down`) or release is being handled, before any element sees it (`press_tracker`).
-    pub fn pointer(&mut self, click_count: usize, down: bool) {
-        if down {
-            self.opened_by.take_if(|n| click_count <= *n);
-            self.closed_by.take_if(|n| click_count <= *n);
-        }
-        self.pointer = Some(click_count);
-    }
-
-    /// The overlay on top this frame: one that came up since the last frame is guarded only when a
-    /// press or release was handled meanwhile.
-    pub fn shown(&mut self, top: Option<&'static str>) {
-        if self.top != top {
-            if top.is_some() {
-                self.closed_by = None;
-            }
-            self.top = top;
-            self.opened_by = top.and(self.pointer);
-        }
-        self.pointer = None;
-    }
-
-    /// A press or release of `click_count` finished dispatching with `was_open` -> `open`.
-    pub fn dispatched(&mut self, click_count: usize, was_open: bool, open: bool) {
-        if was_open && !open {
-            self.closed_by = Some(click_count);
-        }
-    }
-
-    /// Whether the overlay on top takes a press with this click count.
-    pub fn admits(&self, click_count: usize) -> bool {
-        self.opened_by.is_none_or(|n| click_count <= n)
-    }
-
-    /// Whether the page takes a press with this click count.
-    pub fn page_admits(&self, click_count: usize) -> bool {
-        self.closed_by.is_none_or(|n| click_count <= n)
+    crate::impl_fns! {
+        /// A press (`down`) or release is being handled, before any element sees it (`press_tracker`).
+        pub fn pointer(&mut self, click_count: usize, down: bool) => { if down { self.opened_by.take_if(|n| click_count <= *n); self.closed_by.take_if(|n| click_count <= *n); } self.pointer = Some(click_count); };
+        /// The overlay on top this frame: one that came up since the last frame is guarded only when a
+        /// press or release was handled meanwhile.
+        pub fn shown(&mut self, top: Option<&'static str>) => { if self.top != top { if top.is_some() { self.closed_by = None; } (self.top, self.opened_by) = (top, top.and(self.pointer)); } self.pointer = None; };
+        /// A press or release of `click_count` finished dispatching with `was_open` -> `open`.
+        pub fn dispatched(&mut self, click_count: usize, was_open: bool, open: bool) => if was_open && !open { self.closed_by = Some(click_count); };
+        /// Whether the overlay on top takes a press with this click count.
+        pub fn admits(&self, click_count: usize) -> bool => self.opened_by.is_none_or(|n| click_count <= n);
+        /// Whether the page takes a press with this click count.
+        pub fn page_admits(&self, click_count: usize) -> bool => self.closed_by.is_none_or(|n| click_count <= n);
     }
 }
 
@@ -85,9 +60,14 @@ crate::impl_fns! {
 }
 
 impl FoloApp {
-    /// Whether an overlay that takes presses is up (toasts aside).
-    pub(crate) fn any_overlay(&self) -> bool {
-        self.modal_open() || self.palette.is_some()
+    crate::impl_fns! {
+        /// Whether an overlay that takes presses is up (toasts aside).
+        pub(crate) fn any_overlay(&self) -> bool => self.modal_open() || self.palette.is_some();
+        fn guard_presses(cx: &mut Cx<'_>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static => cx.listener(|this, ev: &MouseDownEvent, _, cx| if !this.overlay_presses.admits(ev.click_count) { cx.stop_propagation(); });
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn dialog_input_box(&self, t: &Theme, input: Entity<TextInput>, h: f32, pad_x: f32, text_sz: f32, bad: bool, w: &Window, cx: &Cx<'_>) -> Div => { if w.accessibility_requested() { input.read(cx).label_for_render(self.dialog_field(&input)); } crate::screens::kit::input_box(t, self, input, h, pad_x, text_sz, false, bad, w, cx) };
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn dialog_enter_box(&self, t: &Theme, input: Entity<TextInput>, h: f32, bad: bool, w: &Window, cx: &Cx<'_>, on_enter: impl crate::screens::kit::AppFn) -> Div => { if w.accessibility_requested() { input.read(cx).label_for_render(self.dialog_field(&input)); } self.enter_input_box(t, input, h, ty::BASE.size, bad, w, cx, on_enter) };
     }
 
     /// Renders all active overlays (toasts, inspector, dialogs, command palette) in stacking order.
@@ -181,49 +161,6 @@ impl FoloApp {
         )
         .absolute()
         .any()
-    }
-
-    fn guard_presses(cx: &mut Cx<'_>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-            if !this.overlay_presses.admits(ev.click_count) {
-                cx.stop_propagation();
-            }
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn dialog_input_box(
-        &self,
-        t: &Theme,
-        input: Entity<TextInput>,
-        h: f32,
-        pad_x: f32,
-        text_sz: f32,
-        bad: bool,
-        w: &Window,
-        cx: &Cx<'_>,
-    ) -> Div {
-        if w.accessibility_requested() {
-            input.read(cx).label_for_render(self.dialog_field(&input));
-        }
-        crate::screens::kit::input_box(t, self, input, h, pad_x, text_sz, false, bad, w, cx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn dialog_enter_box(
-        &self,
-        t: &Theme,
-        input: Entity<TextInput>,
-        h: f32,
-        bad: bool,
-        w: &Window,
-        cx: &Cx<'_>,
-        on_enter: impl crate::screens::kit::AppFn,
-    ) -> Div {
-        if w.accessibility_requested() {
-            input.read(cx).label_for_render(self.dialog_field(&input));
-        }
-        self.enter_input_box(t, input, h, ty::BASE.size, bad, w, cx, on_enter)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -538,15 +475,9 @@ impl FoloApp {
 mod tests {
     use super::OverlayPresses;
 
-    fn press(p: &mut OverlayPresses, n: usize) -> bool {
-        p.pointer(n, true);
-        p.admits(n)
-    }
-
-    fn click(p: &mut OverlayPresses, n: usize) -> bool {
-        let ok = press(p, n);
-        p.pointer(n, false);
-        ok
+    crate::impl_fns! {
+        fn press(p: &mut OverlayPresses, n: usize) -> bool => { p.pointer(n, true); p.admits(n) };
+        fn click(p: &mut OverlayPresses, n: usize) -> bool => { let ok = press(p, n); p.pointer(n, false); ok };
     }
 
     #[test]

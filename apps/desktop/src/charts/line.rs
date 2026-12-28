@@ -28,16 +28,10 @@ const LANE: f32 = 16.;
 const DASHED: &[f32] = &[4., 3.];
 const DOTTED: &[f32] = &[1.5, 3.];
 
-fn last_x(series: &[Series]) -> f32 {
-    series.iter().filter_map(|s| s.points.last().map(|p| p.0)).fold(f32::NEG_INFINITY, f32::max)
-}
-
-fn clamp_in(v: Pixels, lo: Pixels, hi: Pixels) -> Pixels {
-    v.min(hi).max(lo)
-}
-
-fn spans_overlap(ax: Pixels, aw: Pixels, bx: Pixels, bw: Pixels, pad: Pixels) -> bool {
-    ax < bx + bw + pad && bx < ax + aw + pad
+crate::impl_fns! {
+    fn last_x(series: &[Series]) -> f32 => series.iter().filter_map(|s| s.points.last().map(|p| p.0)).fold(f32::NEG_INFINITY, f32::max);
+    fn clamp_in(v: Pixels, lo: Pixels, hi: Pixels) -> Pixels => v.min(hi).max(lo);
+    fn spans_overlap(ax: Pixels, aw: Pixels, bx: Pixels, bw: Pixels, pad: Pixels) -> bool => ax < bx + bw + pad && bx < ax + aw + pad;
 }
 
 fn base_domain(data: [f32; 4], x_range: Option<(f32, f32)>) -> [f32; 4] {
@@ -237,18 +231,10 @@ struct PlotCtx<'a> {
 }
 
 impl PlotCtx<'_> {
-    fn sx(&self, x: f32) -> Pixels {
-        self.plot.left() + self.plot.size.width * ((x - self.x0) / (self.x1 - self.x0))
-    }
-
-    fn sy(&self, y: f32) -> Pixels {
-        let v = if self.spec.log_y { y.max(1e-6).ln() } else { y };
-        self.plot.bottom()
-            - self.plot.size.height * ((v - self.ly0) / (self.ly1 - self.ly0)).clamp(-0.05, 1.05)
-    }
-
-    fn pt(&self, x: f32, y: f32) -> Point<Pixels> {
-        point(self.sx(x), self.sy(y))
+    crate::impl_fns! {
+        fn sx(&self, x: f32) -> Pixels => self.plot.left() + self.plot.size.width * ((x - self.x0) / (self.x1 - self.x0));
+        fn sy(&self, y: f32) -> Pixels => self.plot.bottom() - self.plot.size.height * (((if self.spec.log_y { y.max(1e-6).ln() } else { y }) - self.ly0) / (self.ly1 - self.ly0)).clamp(-0.05, 1.05);
+        fn pt(&self, x: f32, y: f32) -> Point<Pixels> => point(self.sx(x), self.sy(y));
     }
 
     fn chip_bounds(&self, window: &mut Window, snap: f32) -> Option<(Bounds<Pixels>, String)> {

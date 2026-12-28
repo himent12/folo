@@ -40,17 +40,12 @@ struct Root(Arc<Shared>);
 )]
 struct Child(Arc<Shared>, u64);
 
-pub(super) fn root(shared: &Arc<Shared>) -> IRawElementProviderSimple {
-    Simple::from(Root(shared.clone())).0
-}
-
-pub(super) fn child(shared: &Arc<Shared>, id: u64) -> IRawElementProviderSimple {
-    Simple::from(Child(shared.clone(), id)).0
-}
-
-// nullable.rs clears the COM output slot before this S_OK is returned.
-fn absent<T>() -> Result<T> {
-    Err(Error::empty())
+crate::impl_fns! {
+    pub(super) fn root(shared: &Arc<Shared>) -> IRawElementProviderSimple => Simple::from(Root(shared.clone())).0;
+    pub(super) fn child(shared: &Arc<Shared>, id: u64) -> IRawElementProviderSimple => Simple::from(Child(shared.clone(), id)).0;
+    // nullable.rs clears the COM output slot before this S_OK is returned.
+    fn absent<T>() -> Result<T> => Err(Error::empty());
+    fn read_only() -> Error => Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32));
 }
 
 fn origin(shared: &Shared) -> Result<POINT> {
@@ -65,31 +60,17 @@ fn origin(shared: &Shared) -> Result<POINT> {
 }
 
 impl Root {
-    fn check(&self) -> Result<()> {
-        if self.0.tree.lock().closed { Err(unavailable()) } else { Ok(()) }
-    }
-
-    fn fragment(&self, id: Option<u64>) -> Result<IRawElementProviderFragment> {
-        self.check()?;
-        match id {
-            Some(id) => child(&self.0, id).cast(),
-            None => absent(),
-        }
+    crate::impl_fns! {
+        fn check(&self) -> Result<()> => if self.0.tree.lock().closed { Err(unavailable()) } else { Ok(()) };
+        fn fragment(&self, id: Option<u64>) -> Result<IRawElementProviderFragment> => { self.check()?; match id { Some(id) => child(&self.0, id).cast(), None => absent() } };
     }
 }
 
 impl IRawElementProviderSimple_Impl for Root_Impl {
-    fn ProviderOptions(&self) -> Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider)
-    }
-
-    fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
-        absent()
-    }
-
-    fn GetPropertyValue(&self, _: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        self.check()?;
-        Ok(VARIANT::default()) // Delegate the window's own properties to the host.
+    crate::impl_fns! {
+        fn ProviderOptions(&self) -> Result<ProviderOptions> => Ok(ProviderOptions_ServerSideProvider);
+        fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> => absent();
+        fn GetPropertyValue(&self, _: UIA_PROPERTY_ID) -> Result<VARIANT> => { self.check()?; Ok(VARIANT::default()) };
     }
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
@@ -115,10 +96,6 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         self.fragment(id)
     }
 
-    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        Ok(ptr::null_mut()) // UIA supplies the HWND runtime ID.
-    }
-
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         let tree = self.0.tree.lock();
         if tree.closed {
@@ -133,17 +110,11 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         })
     }
 
-    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
-        Ok(ptr::null_mut())
-    }
-
-    fn SetFocus(&self) -> Result<()> {
-        self.check() // The host owns top-level window activation.
-    }
-
-    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
-        self.check()?;
-        Ok(self.to_interface::<FragmentRoot>().0)
+    crate::impl_fns! {
+        fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> => Ok(ptr::null_mut());
+        fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> => Ok(ptr::null_mut());
+        fn SetFocus(&self) -> Result<()> => self.check();
+        fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> => { self.check()?; Ok(self.to_interface::<FragmentRoot>().0) };
     }
 }
 
@@ -183,8 +154,9 @@ impl Child {
 }
 
 impl IRawElementProviderSimple_Impl for Child_Impl {
-    fn ProviderOptions(&self) -> Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider)
+    crate::impl_fns! {
+        fn ProviderOptions(&self) -> Result<ProviderOptions> => Ok(ProviderOptions_ServerSideProvider);
+        fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> => absent();
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
@@ -271,10 +243,6 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
             _ => range_property(&node, property).unwrap_or_default(),
         })
     }
-
-    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
-        absent()
-    }
 }
 
 impl IRawElementProviderFragment_Impl for Child_Impl {
@@ -321,17 +289,10 @@ impl IRawElementProviderFragment_Impl for Child_Impl {
         Ok(bounds)
     }
 
-    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
-        Ok(ptr::null_mut())
-    }
-
-    fn SetFocus(&self) -> Result<()> {
-        self.0.request(self.1, Request::Focus(self.1))
-    }
-
-    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
-        self.node()?;
-        root(&self.0).cast()
+    crate::impl_fns! {
+        fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> => Ok(ptr::null_mut());
+        fn SetFocus(&self) -> Result<()> => self.0.request(self.1, Request::Focus(self.1));
+        fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> => { self.node()?; root(&self.0).cast() };
     }
 }
 
@@ -348,17 +309,9 @@ impl IInvokeProvider_Impl for Child_Impl {
 }
 
 impl IToggleProvider_Impl for Child_Impl {
-    fn Toggle(&self) -> Result<()> {
-        self.ToggleState()?;
-        self.0.request(self.1, Request::Activate(self.1))
-    }
-
-    fn ToggleState(&self) -> Result<ToggleState> {
-        match self.node()?.role {
-            Toggle { on: true } => Ok(ToggleState_On),
-            Toggle { on: false } => Ok(ToggleState_Off),
-            _ => Err(unavailable()),
-        }
+    crate::impl_fns! {
+        fn Toggle(&self) -> Result<()> => { self.ToggleState()?; self.0.request(self.1, Request::Activate(self.1)) };
+        fn ToggleState(&self) -> Result<ToggleState> => match self.node()?.role { Toggle { on: true } => Ok(ToggleState_On), Toggle { on: false } => Ok(ToggleState_Off), _ => Err(unavailable()) };
     }
 }
 
@@ -375,19 +328,10 @@ fn public_text(role: &AccessibleRole) -> Option<&str> {
     }
 }
 
-fn read_only() -> Error {
-    Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32))
-}
-
 impl IValueProvider_Impl for Child_Impl {
-    fn Value(&self) -> Result<BSTR> {
-        public_text(&self.node()?.role).map(BSTR::from).ok_or_else(unavailable)
-    }
-
-    fn IsReadOnly(&self) -> Result<BOOL> {
-        let node = self.node()?;
-        public_text(&node.role).ok_or_else(unavailable)?;
-        Ok((!node.writable).into())
+    crate::impl_fns! {
+        fn Value(&self) -> Result<BSTR> => public_text(&self.node()?.role).map(BSTR::from).ok_or_else(unavailable);
+        fn IsReadOnly(&self) -> Result<BOOL> => { let node = self.node()?; public_text(&node.role).ok_or_else(unavailable)?; Ok((!node.writable).into()) };
     }
 
     fn SetValue(&self, val: &PCWSTR) -> Result<()> {
@@ -412,22 +356,10 @@ impl IValueProvider_Impl for Child_Impl {
 }
 
 impl IExpandCollapseProvider_Impl for Child_Impl {
-    fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> {
-        match self.node()?.role {
-            ComboBox { expanded: true, .. } => Ok(ExpandCollapseState_Expanded),
-            ComboBox { expanded: false, .. } => Ok(ExpandCollapseState_Collapsed),
-            _ => Err(unavailable()),
-        }
-    }
-
-    fn Expand(&self) -> Result<()> {
-        self.ExpandCollapseState()?;
-        self.0.request(self.1, Request::Expand(self.1, true))
-    }
-
-    fn Collapse(&self) -> Result<()> {
-        self.ExpandCollapseState()?;
-        self.0.request(self.1, Request::Expand(self.1, false))
+    crate::impl_fns! {
+        fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> => match self.node()?.role { ComboBox { expanded: true, .. } => Ok(ExpandCollapseState_Expanded), ComboBox { expanded: false, .. } => Ok(ExpandCollapseState_Collapsed), _ => Err(unavailable()) };
+        fn Expand(&self) -> Result<()> => { self.ExpandCollapseState()?; self.0.request(self.1, Request::Expand(self.1, true)) };
+        fn Collapse(&self) -> Result<()> => { self.ExpandCollapseState()?; self.0.request(self.1, Request::Expand(self.1, false)) };
     }
 }
 

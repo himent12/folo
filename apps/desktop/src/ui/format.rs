@@ -62,37 +62,39 @@ pub fn gpu_label(g: &GpuInfo) -> String {
     }
 }
 
-pub fn fmt_conf(c: f32) -> String {
-    let three = format!("{c:.3}");
-    if three.ends_with('0') { format!("{c:.2}") } else { three }
-}
-
-pub fn latency_text(ms: f64, simulated: bool) -> String {
-    if simulated { format!("{ms:.1} ms simulated") } else { format!("{ms:.1} ms") }
-}
-
-pub fn waiting_text(r: &Run) -> String {
-    match r.cloud_pending() {
-        Some(c) => c.progress.as_ref().map_or("–".into(), fmt_transfer),
-        None => queue_text(r.queue_position),
-    }
-}
-
-fn with_article(name: &str) -> String {
-    let an = name.chars().next().is_some_and(|c| "AEFHILMNORSXaeiou".contains(c));
-    format!("{} {name}", if an { "an" } else { "a" })
-}
-
-pub fn model_storage(m: &Model) -> Option<String> {
-    let p = m.precision?.as_str();
-    Some(if m.fused == Some(true) { format!("{p}, fused") } else { p.into() })
-}
-
-pub fn split_label(dataset: &str, split: &str, images: Option<u64>) -> String {
-    match images {
-        Some(n) => format!("{dataset} · {split} · {}", counted(n, "image", "images")),
-        None => format!("{dataset} · {split}"),
-    }
+crate::impl_fns! {
+    pub fn fmt_conf(c: f32) -> String => { let three = format!("{c:.3}"); if three.ends_with('0') { format!("{c:.2}") } else { three } };
+    pub fn latency_text(ms: f64, simulated: bool) -> String => if simulated { format!("{ms:.1} ms simulated") } else { format!("{ms:.1} ms") };
+    pub fn waiting_text(r: &Run) -> String => match r.cloud_pending() { Some(c) => c.progress.as_ref().map_or("–".into(), fmt_transfer), None => queue_text(r.queue_position) };
+    fn with_article(name: &str) -> String => format!("{} {name}", if name.chars().next().is_some_and(|c| "AEFHILMNORSXaeiou".contains(c)) { "an" } else { "a" });
+    pub fn model_storage(m: &Model) -> Option<String> => { let p = m.precision?.as_str(); Some(if m.fused == Some(true) { format!("{p}, fused") } else { p.into() }) };
+    pub fn split_label(dataset: &str, split: &str, images: Option<u64>) -> String => match images { Some(n) => format!("{dataset} · {split} · {}", counted(n, "image", "images")), None => format!("{dataset} · {split}") };
+    pub fn display_path(p: &str) -> String => if cfg!(windows) && !p.contains("://") { p.replace('/', "\\") } else { p.into() };
+    pub fn bytes(n: u64) -> (String, &'static str) => scale_units(n, &[(1024f64 * 1024. * 1024., 1, "GiB"), (1024. * 1024., 1, "MiB"), (1024., 0, "KiB")], "B");
+    pub fn count_si(n: u64) -> (String, &'static str) => scale_units(n, &[(1e9, 2, "B"), (1e6, 2, "M"), (1e3, 1, "K")], "");
+    pub fn fmt_ema_window(decay: Option<f64>) -> Option<String> => { let w = 1. / (1. - decay?); (w.is_finite() && w >= 1.).then(|| format!("window {w:.0} steps")) };
+    pub fn fmt_aug(v: f32) -> String => format!("{v:.2}");
+    pub fn fmt_scale(v: f32) -> String => format!("±{v:.2}");
+    pub fn f3(v: f32) -> String => format!("{v:.3}");
+    pub fn fmt_score_on(v: f32, top: f32) -> String => format!("{v:.d$}", d = score_decimals(top));
+    fn score_decimals(top: f32) -> usize => if top > 0. { ((-(top as f64).log10() - 1e-6).ceil() + 1.).clamp(3., 5.) as usize } else { 3 };
+    pub fn plural(n: usize, noun: &str) -> String => if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") };
+    pub fn counted(n: u64, one: &str, many: &str) -> String => format!("{} {}", int(n), if n == 1 { one } else { many });
+    pub fn operating_conf(conf: Option<f32>, precision: f32, recall: f32) -> Option<f32> => conf.filter(|_| precision > 0. || recall > 0.);
+    /// Hourly price (`"$0.69/h"`, or `"—"` when unbilled).
+    pub fn fmt_price(per_hour: Option<f64>) -> String => per_hour.map_or_else(|| "—".to_string(), |p| format!("${p:.2}/h"));
+    /// Cost range (`"$0.12–$0.93"`, collapsed when equal).
+    pub fn fmt_cost_range(lo: f64, hi: f64) -> String => { let (lo, hi) = (fmt_cost(lo.min(hi)), fmt_cost(lo.max(hi))); if lo == hi { lo } else { format!("{lo}–{hi}") } };
+    /// Hours without trailing zeros (`"12"`, `"0.5"`, `"0.25"`).
+    pub fn hours_value(h: f32) -> String => format!("{h:.2}").trim_end_matches('0').trim_end_matches('.').to_string();
+    /// Hours with unit (`"12 h"`, `"0.5 h"`).
+    pub fn fmt_hours(h: f32) -> String => format!("{} h", hours_value(h));
+    /// One-line offer description (`"RTX 4090 · 24.0 GiB · Secure Cloud"`).
+    pub fn offer_line(o: &CloudOffer) -> String => format_offer(o, false);
+    /// Closed-select offer summary with price right after GPU so narrow fields never clip the price.
+    pub fn offer_summary(o: &CloudOffer) -> String => format_offer(o, true);
+    /// Fraction of a transfer completed when `total_bytes > 0`.
+    pub fn transfer_frac(p: &TransferProgress) -> Option<f32> => (p.total_bytes > 0).then(|| (p.done_bytes as f64 / p.total_bytes as f64).clamp(0., 1.) as f32);
 }
 
 pub fn pr_caption(conf: Option<f32>, split: &str, iou: bool) -> String {
@@ -107,10 +109,6 @@ pub fn pr_caption(conf: Option<f32>, split: &str, iou: bool) -> String {
         s.push_str(&format!(" · {split}"));
     }
     s
-}
-
-pub fn display_path(p: &str) -> String {
-    if cfg!(windows) && !p.contains("://") { p.replace('/', "\\") } else { p.into() }
 }
 
 pub fn int(n: u64) -> String {
@@ -153,14 +151,6 @@ fn scale_units(n: u64, table: &[(f64, usize, &'static str)], base: &'static str)
         }
     }
     (n.to_string(), base)
-}
-
-pub fn bytes(n: u64) -> (String, &'static str) {
-    scale_units(n, &[(1024f64 * 1024. * 1024., 1, "GiB"), (1024. * 1024., 1, "MiB"), (1024., 0, "KiB")], "B")
-}
-
-pub fn count_si(n: u64) -> (String, &'static str) {
-    scale_units(n, &[(1e9, 2, "B"), (1e6, 2, "M"), (1e3, 1, "K")], "")
 }
 
 pub fn fmt_lr(v: f64) -> String {
@@ -211,37 +201,12 @@ pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div {
         })
 }
 
-pub fn fmt_ema_window(decay: Option<f64>) -> Option<String> {
-    let w = 1. / (1. - decay?);
-    (w.is_finite() && w >= 1.).then(|| format!("window {w:.0} steps"))
-}
-
-pub fn fmt_aug(v: f32) -> String {
-    format!("{v:.2}")
-}
-
-pub fn fmt_scale(v: f32) -> String {
-    format!("±{v:.2}")
-}
-
-pub fn f3(v: f32) -> String {
-    format!("{v:.3}")
-}
-
 pub fn fmt_score(v: f32) -> String {
     if !(v > 0. && v < 0.000_5) {
         return f3(v);
     }
     let s = fmt_score_on(v, v);
     if s.bytes().all(|c| c == b'0' || c == b'.') { "<0.00001".into() } else { s }
-}
-
-pub fn fmt_score_on(v: f32, top: f32) -> String {
-    format!("{v:.d$}", d = score_decimals(top))
-}
-
-fn score_decimals(top: f32) -> usize {
-    if top > 0. { ((-(top as f64).log10() - 1e-6).ceil() + 1.).clamp(3., 5.) as usize } else { 3 }
 }
 
 /// Escapes Markdown syntax characters and collapses newlines so arbitrary run, model, dataset or class
@@ -304,14 +269,6 @@ pub fn short_gpu(name: &str) -> String {
     n.into()
 }
 
-pub fn plural(n: usize, noun: &str) -> String {
-    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
-}
-
-pub fn counted(n: u64, one: &str, many: &str) -> String {
-    format!("{} {}", int(n), if n == 1 { one } else { many })
-}
-
 pub fn score_delta(d: f32) -> (String, Ordering) {
     let shown = (d * 1000.).round() / 1000.;
     if shown == 0. {
@@ -321,15 +278,6 @@ pub fn score_delta(d: f32) -> (String, Ordering) {
     } else {
         (format!("{shown:.3}"), Ordering::Less)
     }
-}
-
-pub fn operating_conf(conf: Option<f32>, precision: f32, recall: f32) -> Option<f32> {
-    conf.filter(|_| precision > 0. || recall > 0.)
-}
-
-/// Hourly price (`"$0.69/h"`, or `"—"` when unbilled).
-pub fn fmt_price(per_hour: Option<f64>) -> String {
-    per_hour.map_or_else(|| "—".to_string(), |p| format!("${p:.2}/h"))
 }
 
 /// Dollar amount (`"$0.42"`, `"<$0.01"` under a cent, whole dollars from `$100`).
@@ -342,22 +290,6 @@ pub fn fmt_cost(usd: f64) -> String {
     } else {
         format!("${usd:.2}")
     }
-}
-
-/// Cost range (`"$0.12–$0.93"`, collapsed when equal).
-pub fn fmt_cost_range(lo: f64, hi: f64) -> String {
-    let (lo, hi) = (fmt_cost(lo.min(hi)), fmt_cost(lo.max(hi)));
-    if lo == hi { lo } else { format!("{lo}–{hi}") }
-}
-
-/// Hours without trailing zeros (`"12"`, `"0.5"`, `"0.25"`).
-pub fn hours_value(h: f32) -> String {
-    format!("{h:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-/// Hours with unit (`"12 h"`, `"0.5 h"`).
-pub fn fmt_hours(h: f32) -> String {
-    format!("{} h", hours_value(h))
 }
 
 fn format_offer(o: &CloudOffer, include_price: bool) -> String {
@@ -374,16 +306,6 @@ fn format_offer(o: &CloudOffer, include_price: bool) -> String {
     parts.join(" · ")
 }
 
-/// One-line offer description (`"RTX 4090 · 24.0 GiB · Secure Cloud"`).
-pub fn offer_line(o: &CloudOffer) -> String {
-    format_offer(o, false)
-}
-
-/// Closed-select offer summary with price right after GPU so narrow fields never clip the price.
-pub fn offer_summary(o: &CloudOffer) -> String {
-    format_offer(o, true)
-}
-
 /// Transfer progress (`"1.1 of 4.5 GiB"` or `"300.0 MiB"` when total is unknown).
 pub fn fmt_transfer(p: &TransferProgress) -> String {
     let (done, done_u) = bytes(p.done_bytes);
@@ -396,11 +318,6 @@ pub fn fmt_transfer(p: &TransferProgress) -> String {
     } else {
         format!("{done} {done_u} of {total} {total_u}")
     }
-}
-
-/// Fraction of a transfer completed when `total_bytes > 0`.
-pub fn transfer_frac(p: &TransferProgress) -> Option<f32> {
-    (p.total_bytes > 0).then(|| (p.done_bytes as f64 / p.total_bytes as f64).clamp(0., 1.) as f32)
 }
 
 fn phase_text(c: &RunCloud) -> String {

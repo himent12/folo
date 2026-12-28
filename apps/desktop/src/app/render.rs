@@ -15,45 +15,33 @@ use super::{
     OpenPalette, PrevRegion, Route, Submit, ToggleFullscreen, ToggleSidebar, ToggleTheme,
 };
 
-/// Whether an OS appearance is dark.
-pub fn is_dark(a: WindowAppearance) -> bool {
-    matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
-}
-
-/// Registers `window`'s OS appearance listener so System mode follows live OS theme changes.
-pub fn follow_system_appearance(window: &mut Window, this: WeakEntity<FoloApp>, cx: &App) {
-    window.on_appearance_changed(cx, move |window, cx| {
-        let dark = is_dark(window.appearance());
-        this.update(cx, |app, cx| app.system_appearance_changed(dark, cx)).ok();
-    });
+crate::impl_fns! {
+    /// Whether an OS appearance is dark.
+    pub fn is_dark(a: WindowAppearance) -> bool => matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    /// Registers `window`'s OS appearance listener so System mode follows live OS theme changes.
+    pub fn follow_system_appearance(window: &mut Window, this: WeakEntity<FoloApp>, cx: &App) => window.on_appearance_changed(cx, move |window, cx| { let dark = is_dark(window.appearance()); this.update(cx, |app, cx| app.system_appearance_changed(dark, cx)).ok(); });
+    pub(super) fn lost_text(reached: bool) -> &'static str => if reached { "Lost connection to folo serve, retrying…" } else { "Can't reach folo serve, retrying…" };
+    fn key_hint_strip(t: &Theme, keys: SharedString) -> folo_ui::Stateful<folo_ui::Div> => strip_bar("key-hint", 32., "icons/keyboard.svg", t.text_tertiary, t.text_secondary, keys).rule_t(t).bg(t.bg_panel);
 }
 
 impl FoloApp {
-    /// True when the connection-lost strip should show below the title bar.
-    pub(crate) fn lost_banner_shown(&self) -> bool {
-        self.store.unreachable() && self.connecting.is_none() && !self.store.bad_address()
-    }
-
-    /// Toggles manual sidebar collapse on wide viewports (`>= 1120 px`).
-    pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Cx<'_>) {
-        if window.viewport_size().width >= px(1120.) {
-            self.sidebar_collapsed = !self.sidebar_collapsed;
-            cx.notify();
-        }
-    }
-
-    pub fn gutter(&self) -> f32 {
-        if self.narrow { 16. } else { 24. }
-    }
-
-    pub fn sidebar_compact(&self, window: &Window) -> bool {
-        self.sidebar_collapsed || window.viewport_size().width < px(1120.)
-    }
-
-    pub fn content_width(&self, window: &Window) -> f32 {
-        let vw = f32::from(window.viewport_size().width);
-        let side = if self.sidebar_compact(window) { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR };
-        (vw - side).min(crate::theme::layout::DESKTOP_CONTENT_MAX) - 2. * self.gutter()
+    crate::impl_fns! {
+        /// True when the connection-lost strip should show below the title bar.
+        pub(crate) fn lost_banner_shown(&self) -> bool => self.store.unreachable() && self.connecting.is_none() && !self.store.bad_address();
+        /// Toggles manual sidebar collapse on wide viewports (`>= 1120 px`).
+        pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Cx<'_>) => if window.viewport_size().width >= px(1120.) { self.sidebar_collapsed = !self.sidebar_collapsed; cx.notify(); };
+        pub fn gutter(&self) -> f32 => if self.narrow { 16. } else { 24. };
+        pub fn sidebar_compact(&self, window: &Window) -> bool => self.sidebar_collapsed || window.viewport_size().width < px(1120.);
+        pub fn content_width(&self, window: &Window) -> f32 => { let side = if self.sidebar_compact(window) { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR }; (f32::from(window.viewport_size().width) - side).min(crate::theme::layout::DESKTOP_CONTENT_MAX) - 2. * self.gutter() };
+        fn finish_slider_drag(&mut self, cx: &mut Cx<'_>) => if let Some(d) = self.drag.take() { if d.id == "play-iou" { self.on_play_iou_changed(cx); } cx.notify(); };
+        pub fn apply_theme(&mut self, cx: &mut Cx<'_>) => { let t = self.themes.resolve(&self.theme_prefs, self.system_dark); self.mode = t.mode; cx.set_global(t); cx.refresh_windows(); };
+        pub fn set_mode(&mut self, mode: ModePref, cx: &mut Cx<'_>) => { self.theme_prefs.mode = mode; self.apply_theme(cx); };
+        pub fn toggle_theme(&mut self, cx: &mut Cx<'_>) => { self.theme_prefs.toggle(self.system_dark); self.apply_theme(cx); };
+        pub fn pick_theme(&mut self, id: &str, cx: &mut Cx<'_>) => if let Some(mode) = self.themes.get(id).map(|e| e.mode) { self.theme_prefs.pick(mode, id); self.apply_theme(cx); };
+        pub fn system_appearance_changed(&mut self, dark: bool, cx: &mut Cx<'_>) => if std::mem::replace(&mut self.system_dark, dark) != dark && self.theme_prefs.mode == ModePref::System { self.apply_theme(cx); };
+        pub fn keep_open(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.confirm_close = None; window.focus(&self.root_focus); cx.notify(); };
+        pub fn close_now(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.save_window_state(window, cx); window.remove_window(); };
+        fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) => { self.close_menus(); self.kb = true; self.cycle_focus(forward, window, cx); cx.notify(); };
     }
 
     pub fn page_frame(
@@ -112,15 +100,6 @@ impl FoloApp {
         )
         .absolute()
         .any()
-    }
-
-    fn finish_slider_drag(&mut self, cx: &mut Cx<'_>) {
-        if let Some(d) = self.drag.take() {
-            if d.id == "play-iou" {
-                self.on_play_iou_changed(cx);
-            }
-            cx.notify();
-        }
     }
 
     fn step_label_drag(
@@ -198,37 +177,6 @@ impl FoloApp {
         }
         self.step_label_drag(ev.position, false, true, cx);
         self.finish_slider_drag(cx);
-    }
-
-    pub fn apply_theme(&mut self, cx: &mut Cx<'_>) {
-        let t = self.themes.resolve(&self.theme_prefs, self.system_dark);
-        self.mode = t.mode;
-        cx.set_global(t);
-        cx.refresh_windows();
-    }
-
-    pub fn set_mode(&mut self, mode: ModePref, cx: &mut Cx<'_>) {
-        self.theme_prefs.mode = mode;
-        self.apply_theme(cx);
-    }
-
-    pub fn toggle_theme(&mut self, cx: &mut Cx<'_>) {
-        self.theme_prefs.toggle(self.system_dark);
-        self.apply_theme(cx);
-    }
-
-    pub fn pick_theme(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if let Some(mode) = self.themes.get(id).map(|e| e.mode) {
-            self.theme_prefs.pick(mode, id);
-            self.apply_theme(cx);
-        }
-    }
-
-    pub fn system_appearance_changed(&mut self, dark: bool, cx: &mut Cx<'_>) {
-        if std::mem::replace(&mut self.system_dark, dark) != dark && self.theme_prefs.mode == ModePref::System
-        {
-            self.apply_theme(cx);
-        }
     }
 
     pub fn reload_themes(&mut self, cx: &mut Cx<'_>) {
@@ -313,17 +261,6 @@ impl FoloApp {
         false
     }
 
-    pub fn keep_open(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        self.confirm_close = None;
-        window.focus(&self.root_focus);
-        cx.notify();
-    }
-
-    pub fn close_now(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        self.save_window_state(window, cx);
-        window.remove_window();
-    }
-
     pub fn save_window_state(&self, window: &Window, cx: &App) {
         use crate::window_state::{Placement, State, WindowMode};
         let Some(path) = &self.state_path else { return };
@@ -367,13 +304,6 @@ impl FoloApp {
             self.close_palette(w, cx);
         }
         f(self, w, cx);
-    }
-
-    fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) {
-        self.close_menus();
-        self.kb = true;
-        self.cycle_focus(forward, window, cx);
-        cx.notify();
     }
 
     fn pan_play(&mut self, dx: f32, dy: f32) {
@@ -740,14 +670,4 @@ fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> {
     .bg(t.warning_muted)
     .border_b_1()
     .border_color(alpha(t.warning_solid, 0.35))
-}
-
-pub(super) fn lost_text(reached: bool) -> &'static str {
-    if reached { "Lost connection to folo serve, retrying…" } else { "Can't reach folo serve, retrying…" }
-}
-
-fn key_hint_strip(t: &Theme, keys: SharedString) -> folo_ui::Stateful<folo_ui::Div> {
-    strip_bar("key-hint", 32., "icons/keyboard.svg", t.text_tertiary, t.text_secondary, keys)
-        .rule_t(t)
-        .bg(t.bg_panel)
 }

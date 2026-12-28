@@ -47,43 +47,16 @@ pub struct Series => fn defaults(name: SharedString, color: Hsla, points: Arc<Ve
 }
 
 impl Series {
-    pub fn new(name: impl Into<SharedString>, color: Hsla, points: Arc<Vec<(f32, f32)>>) -> Self {
-        Self::defaults(name.into(), color, points)
-    }
-
-    pub fn dashed(mut self) -> Self {
-        self.dashed = true;
-        self
-    }
-    pub fn dotted(mut self) -> Self {
-        self.dotted = true;
-        self
-    }
-    pub fn smooth(mut self, w: f32) -> Self {
-        self.smooth = w;
-        self
-    }
-    pub fn area(mut self) -> Self {
-        self.area = true;
-        self
-    }
-    pub fn live(mut self, live: bool) -> Self {
-        if live {
-            self.end = End::Live;
-        }
-        self
-    }
-    pub fn end(mut self, end: End) -> Self {
-        self.end = end;
-        self
-    }
-    pub fn end_label(mut self, ink: Hsla) -> Self {
-        self.end_label = Some(ink);
-        self
-    }
-    pub fn width(mut self, w: f32) -> Self {
-        self.width = w;
-        self
+    crate::impl_fns! {
+        pub fn new(name: impl Into<SharedString>, color: Hsla, points: Arc<Vec<(f32, f32)>>) -> Self => Self::defaults(name.into(), color, points);
+        pub fn dashed(mut self) -> Self => { self.dashed = true; self };
+        pub fn dotted(mut self) -> Self => { self.dotted = true; self };
+        pub fn smooth(mut self, w: f32) -> Self => { self.smooth = w; self };
+        pub fn area(mut self) -> Self => { self.area = true; self };
+        pub fn live(mut self, live: bool) -> Self => { if live { self.end = End::Live; } self };
+        pub fn end(mut self, end: End) -> Self => { self.end = end; self };
+        pub fn end_label(mut self, ink: Hsla) -> Self => { self.end_label = Some(ink); self };
+        pub fn width(mut self, w: f32) -> Self => { self.width = w; self };
     }
 }
 
@@ -134,24 +107,17 @@ impl LineChart {
     }
 }
 
-fn tnum_sans() -> Font {
-    Font { features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])), ..folo_ui::font(SANS) }
-}
-
-fn shape(window: &mut Window, text: &str, size_px: f32, font: Font, color: Hsla) -> ShapedLine {
-    let run = TextRun::plain(text.len(), font, color);
-    window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None)
-}
-
-pub(super) fn paint_text(
-    w: &mut Window,
-    cx: &mut App,
-    text: &str,
-    origin: Point<Pixels>,
-    color: Hsla,
-    sz: f32,
-) -> Pixels {
-    paint_text_aligned(w, cx, text, origin, color, sz, false)
+crate::impl_fns! {
+    fn tnum_sans() -> Font => Font { features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])), ..folo_ui::font(SANS) };
+    fn shape(window: &mut Window, text: &str, size_px: f32, font: Font, color: Hsla) -> ShapedLine => window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[TextRun::plain(text.len(), font, color)], None);
+    pub(super) fn paint_text(w: &mut Window, cx: &mut App, text: &str, origin: Point<Pixels>, color: Hsla, sz: f32) -> Pixels => paint_text_aligned(w, cx, text, origin, color, sz, false);
+    /// Width of `text` in Geist Mono at `size_px` (with fallbacks).
+    pub fn mono_width(window: &mut Window, text: &str, size_px: f32) -> Pixels => shape(window, text, size_px, folo_ui::font(MONO), folo_ui::black()).width;
+    pub fn text_width(window: &mut Window, text: &str, size_px: f32) -> Pixels => shape(window, text, size_px, tnum_sans(), folo_ui::black()).width;
+    pub(super) fn rect(x: Pixels, y: Pixels, w: Pixels, h: Pixels) -> Bounds<Pixels> => Bounds::new(point(x, y), size(w, h));
+    pub(super) fn paint_rect(window: &mut Window, x: Pixels, y: Pixels, w: Pixels, h: Pixels, color: Hsla) => window.paint_quad(fill(rect(x, y, w, h), color));
+    pub(super) fn paint_rounded(window: &mut Window, b: Bounds<Pixels>, r: f32, color: Hsla) => window.paint_quad(fill(b, color).corner_radii(px(r)));
+    pub fn sparkline(t: &Theme, values: Arc<Vec<f32>>, color: Hsla, height: f32, live: bool) -> AnyElement => sparkline_in(t, values, color, height, live, None);
 }
 
 pub(super) fn paint_text_aligned(
@@ -167,15 +133,6 @@ pub(super) fn paint_text_aligned(
     let o = if align_right { point(origin.x - line.width, origin.y) } else { origin };
     let _ = line.paint(o, px(sz + 4.), w, cx);
     line.width
-}
-
-/// Width of `text` in Geist Mono at `size_px` (with fallbacks).
-pub fn mono_width(window: &mut Window, text: &str, size_px: f32) -> Pixels {
-    shape(window, text, size_px, folo_ui::font(MONO), folo_ui::black()).width
-}
-
-pub fn text_width(window: &mut Window, text: &str, size_px: f32) -> Pixels {
-    shape(window, text, size_px, tnum_sans(), folo_ui::black()).width
 }
 
 /// Fit `text` inside `max_w` (trimming with `"…"` if needed), or `None` if nothing fits.
@@ -202,18 +159,6 @@ pub(super) fn elide_text(window: &mut Window, text: &str, size_px: f32, max_w: P
     }
     let prefix = (lo > 0).then(|| text[..boundaries.get(lo).copied().unwrap_or(text.len())].trim_end())?;
     (!prefix.is_empty()).then(|| format!("{prefix}…"))
-}
-
-pub(super) fn rect(x: Pixels, y: Pixels, w: Pixels, h: Pixels) -> Bounds<Pixels> {
-    Bounds::new(point(x, y), size(w, h))
-}
-
-pub(super) fn paint_rect(window: &mut Window, x: Pixels, y: Pixels, w: Pixels, h: Pixels, color: Hsla) {
-    window.paint_quad(fill(rect(x, y, w, h), color));
-}
-
-pub(super) fn paint_rounded(window: &mut Window, b: Bounds<Pixels>, r: f32, color: Hsla) {
-    window.paint_quad(fill(b, color).corner_radii(px(r)));
 }
 
 pub(super) fn hover_canvas(
@@ -251,10 +196,6 @@ pub(super) fn hover_canvas(
         })
         .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(b, &paint_cell, w, cx)).size_full())
         .into_any_element()
-}
-
-pub fn sparkline(t: &Theme, values: Arc<Vec<f32>>, color: Hsla, height: f32, live: bool) -> AnyElement {
-    sparkline_in(t, values, color, height, live, None)
 }
 
 /// Sparkline over an optional fixed value range `(lo, hi)`.

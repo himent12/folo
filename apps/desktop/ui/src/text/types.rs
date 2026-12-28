@@ -134,19 +134,13 @@ impl Default for FontFeatures {
 }
 
 impl FontFeatures {
-    /// Disables `calt`.
-    pub fn disable_ligatures() -> Self {
-        Self(Arc::clone(&DISABLE_LIGATURES_FEATURES))
-    }
-
-    /// The tag name list of the font's OpenType features (only enabled or disabled ones).
-    pub fn tag_value_list(&self) -> &[(String, u32)] {
-        self.0.as_slice()
-    }
-
-    /// Whether the `calt` feature is enabled (`None`: not present).
-    pub fn is_calt_enabled(&self) -> Option<bool> {
-        self.0.iter().find(|(feature, _)| feature == "calt").map(|(_, value)| *value == 1)
+    crate::impl_fns! {
+        /// Disables `calt`.
+        pub fn disable_ligatures() -> Self => Self(Arc::clone(&DISABLE_LIGATURES_FEATURES));
+        /// The tag name list of the font's OpenType features (only enabled or disabled ones).
+        pub fn tag_value_list(&self) -> &[(String, u32)] => self.0.as_slice();
+        /// Whether the `calt` feature is enabled (`None`: not present).
+        pub fn is_calt_enabled(&self) -> Option<bool> => self.0.iter().find(|(feature, _)| feature == "calt").map(|(_, value)| *value == 1);
     }
 }
 
@@ -165,14 +159,11 @@ impl Debug for FontFeatures {
 pub struct FontFallbacks(pub Arc<Vec<String>>);
 
 impl FontFallbacks {
-    /// The fallback fonts' family names.
-    pub fn fallback_list(&self) -> &[String] {
-        self.0.as_slice()
-    }
-
-    /// Create a font fallback from a list of strings.
-    pub fn from_fonts(fonts: Vec<String>) -> Self {
-        FontFallbacks(Arc::new(fonts))
+    crate::impl_fns! {
+        /// The fallback fonts' family names.
+        pub fn fallback_list(&self) -> &[String] => self.0.as_slice();
+        /// Create a font fallback from a list of strings.
+        pub fn from_fonts(fonts: Vec<String>) -> Self => FontFallbacks(Arc::new(fonts));
     }
 }
 
@@ -239,27 +230,13 @@ pub fn font(family: impl Into<SharedString>) -> Font {
 }
 
 impl Font {
-    /// Borrowed key view matching `Font`'s `Eq` and `Hash` implementations.
-    pub(crate) fn as_key_ref(&self) -> FontKeyRef<'_> {
-        FontKeyRef {
-            family: self.family.as_str(),
-            features: &self.features,
-            fallbacks: self.fallbacks.as_ref(),
-            weight: self.weight,
-            style: self.style,
-        }
-    }
-
-    /// Set this Font to be bold.
-    pub fn bold(mut self) -> Self {
-        self.weight = FontWeight::BOLD;
-        self
-    }
-
-    /// Set this Font to be italic.
-    pub fn italic(mut self) -> Self {
-        self.style = FontStyle::Italic;
-        self
+    crate::impl_fns! {
+        /// Borrowed key view matching `Font`'s `Eq` and `Hash` implementations.
+        pub(crate) fn as_key_ref(&self) -> FontKeyRef<'_> => FontKeyRef { family: self.family.as_str(), features: &self.features, fallbacks: self.fallbacks.as_ref(), weight: self.weight, style: self.style };
+        /// Set this Font to be bold.
+        pub fn bold(mut self) -> Self => { self.weight = FontWeight::BOLD; self };
+        /// Set this Font to be italic.
+        pub fn italic(mut self) -> Self => { self.style = FontStyle::Italic; self };
     }
 }
 

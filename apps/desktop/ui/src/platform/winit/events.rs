@@ -129,15 +129,9 @@ impl WindowInner {
         }
     }
 
-    fn notify_resize(&self) {
-        let (size, scale) = (self.content_size(), self.scale_factor());
-        self.call_cb(|c| &mut c.resize, |cb| cb(size, scale));
-    }
-
-    pub fn request_close(&self) {
-        if self.call_cb(|c| &mut c.should_close, |cb| cb()).unwrap_or(true) {
-            self.close();
-        }
+    crate::impl_fns! {
+        fn notify_resize(&self) => { let (size, scale) = (self.content_size(), self.scale_factor()); self.call_cb(|c| &mut c.resize, |cb| cb(size, scale)); };
+        pub fn request_close(&self) => if self.call_cb(|c| &mut c.should_close, |cb| cb()).unwrap_or(true) { self.close(); };
     }
 
     fn cancel_presses(&self) {
@@ -307,8 +301,9 @@ pub(crate) struct ImeBatchState {
 }
 
 impl ImeBatchState {
-    pub fn end_batch(&mut self) {
-        (self.ended_composition, self.key_text, self.commit_text) = (false, None, None);
+    crate::impl_fns! {
+        pub fn end_batch(&mut self) => (self.ended_composition, self.key_text, self.commit_text) = (false, None, None);
+        pub fn on_disabled(&mut self) -> bool => { self.ended_composition = false; std::mem::take(&mut self.composing) };
     }
     pub fn on_preedit(&mut self, empty: bool) -> bool {
         if empty {
@@ -322,10 +317,6 @@ impl ImeBatchState {
             self.ended_composition = false;
             false
         }
-    }
-    pub fn on_disabled(&mut self) -> bool {
-        self.ended_composition = false;
-        std::mem::take(&mut self.composing)
     }
     pub fn on_key_char(&mut self, text: Option<&str>) -> bool {
         self.ended_composition = false;
@@ -351,50 +342,12 @@ impl ImeBatchState {
     }
 }
 
-pub(crate) fn cancel_composition(handler: &mut dyn PlatformInputHandler) {
-    if let Some(marked) = handler.marked_text_range() {
-        handler.replace_text_in_range(Some(marked), "");
-    }
-    handler.unmark_text();
-}
-
-pub(crate) fn utf16_range(text: &str, bytes: Range<usize>) -> Range<usize> {
-    let units = |end: usize| text.get(..end.min(text.len())).map_or(0, |s| s.encode_utf16().count());
-    units(bytes.start)..units(bytes.end)
-}
-
-fn record_press(pressed: &mut Vec<MouseButton>, cancelled: &mut Vec<MouseButton>, button: MouseButton) {
-    cancelled.retain(|b| *b != button);
-    if !pressed.contains(&button) {
-        pressed.push(button);
-    }
-}
-
-fn take_cancelled_buttons(
-    pressed: &mut Vec<MouseButton>,
-    cancelled: &mut Vec<MouseButton>,
-) -> Vec<MouseButton> {
-    let buttons = std::mem::take(pressed);
-    for &b in &buttons {
-        if !cancelled.contains(&b) {
-            cancelled.push(b);
-        }
-    }
-    buttons
-}
-
-fn consume_release(
-    pressed: &mut Vec<MouseButton>,
-    cancelled: &mut Vec<MouseButton>,
-    button: MouseButton,
-) -> bool {
-    pressed.retain(|b| *b != button);
-    if let Some(ix) = cancelled.iter().position(|b| *b == button) {
-        cancelled.remove(ix);
-        false
-    } else {
-        true
-    }
+crate::impl_fns! {
+    pub(crate) fn cancel_composition(handler: &mut dyn PlatformInputHandler) => { if let Some(marked) = handler.marked_text_range() { handler.replace_text_in_range(Some(marked), ""); } handler.unmark_text(); };
+    pub(crate) fn utf16_range(text: &str, bytes: Range<usize>) -> Range<usize> => { let units = |end: usize| text.get(..end.min(text.len())).map_or(0, |s| s.encode_utf16().count()); units(bytes.start)..units(bytes.end) };
+    fn record_press(pressed: &mut Vec<MouseButton>, cancelled: &mut Vec<MouseButton>, button: MouseButton) => { cancelled.retain(|b| *b != button); if !pressed.contains(&button) { pressed.push(button); } };
+    fn take_cancelled_buttons(pressed: &mut Vec<MouseButton>, cancelled: &mut Vec<MouseButton>) -> Vec<MouseButton> => { let buttons = std::mem::take(pressed); for &b in &buttons { if !cancelled.contains(&b) { cancelled.push(b); } } buttons };
+    fn consume_release(pressed: &mut Vec<MouseButton>, cancelled: &mut Vec<MouseButton>, button: MouseButton) -> bool => { pressed.retain(|b| *b != button); if let Some(ix) = cancelled.iter().position(|b| *b == button) { cancelled.remove(ix); false } else { true } };
 }
 
 #[cfg(test)]

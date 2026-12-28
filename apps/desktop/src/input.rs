@@ -104,6 +104,17 @@ impl TextInput {
         fn shown(&self, offset: usize) -> usize => if self.masked { masked_offset(&self.content, offset) } else { offset };
         fn unshown(&self, offset: usize) -> usize => if self.masked { unmasked_offset(&self.content, offset) } else { offset };
         fn move_end_or_propagate(&mut self, offset: usize, cx: &mut Context<Self>) => if self.content.is_empty() { cx.propagate() } else { self.move_to(offset, cx) };
+        pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) => { self.content = text.into(); (self.selected_range, self.selection_reversed, self.marked_range) = (0..self.content.len(), false, None); self.changed(cx); };
+        fn delete_to(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) => { if self.selected_range.is_empty() { self.select_to(target, cx); } self.replace_text_in_range(None, "", window, cx); };
+        fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) => { (self.selected_range, self.selection_reversed) = (offset..offset, false); cx.notify(); };
+        fn cursor_offset(&self) -> usize => if self.selection_reversed { self.selected_range.start } else { self.selected_range.end };
+        fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> => self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end);
+        fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> => { let (a, b) = (utf16_to_utf8(&self.content, range_utf16.start), utf16_to_utf8(&self.content, range_utf16.end)); a.min(b)..a.max(b) };
+        fn target_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> => range_utf16.as_ref().map(|r| self.range_from_utf16(r)).or_else(|| self.marked_range.clone()).unwrap_or_else(|| self.selected_range.clone());
+        fn splice(&mut self, range: &Range<usize>, clean: &str) => self.content = (self.content[0..range.start].to_owned() + clean + &self.content[range.end..]).into();
+        fn prev_char(&self) -> usize => self.content[..self.cursor_offset()].char_indices().next_back().map_or(0, |(i, _)| i);
+        fn next_char(&self, offset: usize) -> usize => self.content[offset..].chars().next().map_or(self.content.len(), |c| offset + c.len_utf8());
+        fn changed(&mut self, cx: &mut Context<Self>) => { cx.emit(InputEvent::Changed(self.content.clone())); cx.notify(); };
     }
 
     fn accessible_role(&self) -> Option<(&'static str, folo_ui::AccessibleRole)> {
@@ -127,20 +138,6 @@ impl TextInput {
                 (name, AccessibleRole::Number { value })
             }
         })
-    }
-
-    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.content = text.into();
-        (self.selected_range, self.selection_reversed, self.marked_range) =
-            (0..self.content.len(), false, None);
-        self.changed(cx);
-    }
-
-    fn delete_to(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(target, cx);
-        }
-        self.replace_text_in_range(None, "", window, cx);
     }
 
     fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
@@ -176,15 +173,6 @@ impl TextInput {
                 self.is_selecting = false;
             }
         }
-    }
-
-    fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        (self.selected_range, self.selection_reversed) = (offset..offset, false);
-        cx.notify();
-    }
-
-    fn cursor_offset(&self) -> usize {
-        if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -225,35 +213,6 @@ impl TextInput {
         utf16
     }
 
-    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
-    }
-
-    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        let (a, b) =
-            (utf16_to_utf8(&self.content, range_utf16.start), utf16_to_utf8(&self.content, range_utf16.end));
-        a.min(b)..a.max(b)
-    }
-
-    fn target_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
-        range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone())
-    }
-
-    fn splice(&mut self, range: &Range<usize>, clean: &str) {
-        self.content = (self.content[0..range.start].to_owned() + clean + &self.content[range.end..]).into();
-    }
-
-    fn prev_char(&self) -> usize {
-        self.content[..self.cursor_offset()].char_indices().next_back().map_or(0, |(i, _)| i)
-    }
-    fn next_char(&self, offset: usize) -> usize {
-        self.content[offset..].chars().next().map_or(self.content.len(), |c| offset + c.len_utf8())
-    }
-
     fn prev_word(&self) -> usize {
         if self.masked {
             return 0;
@@ -273,11 +232,6 @@ impl TextInput {
         let skip = s.len() - s.trim_start_matches(|c: char| !c.is_alphanumeric()).len();
         let rest = &s[skip..];
         offset + skip + rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len())
-    }
-
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        cx.emit(InputEvent::Changed(self.content.clone()));
-        cx.notify();
     }
 }
 

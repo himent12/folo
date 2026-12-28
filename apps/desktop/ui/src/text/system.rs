@@ -93,15 +93,36 @@ impl TextSystem {
         Ok(())
     }
 
-    /// Moves on each time fonts are added: what was shaped or measured under another generation may
-    /// resolve or fall back differently now.
-    pub fn font_generation(&self) -> u64 {
-        self.font_generation.load(Ordering::Acquire)
-    }
-
-    /// The id of `font`, cached (also when the backend fails, as GPUI).
-    pub fn font_id(&self, font: &Font) -> Result<FontId> {
-        self.font_id_by_key(font.as_key_ref(), || font.clone())
+    crate::impl_fns! {
+        /// Moves on each time fonts are added: what was shaped or measured under another generation may
+        /// resolve or fall back differently now.
+        pub fn font_generation(&self) -> u64 => self.font_generation.load(Ordering::Acquire);
+        /// The id of `font`, cached (also when the backend fails, as GPUI).
+        pub fn font_id(&self, font: &Font) -> Result<FontId> => self.font_id_by_key(font.as_key_ref(), || font.clone());
+        /// The font a font id was resolved from, if any.
+        pub fn get_font_for_id(&self, id: FontId) -> Option<Font> => self.font_ids_by_font.read().iter().find_map(|(font, result)| matches!(result, Ok(font_id) if *font_id == id).then(|| font.clone()));
+        /// Resolves `font`, falling back to the default font stack if it fails to load.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the font and none of the fallbacks can be resolved (as GPUI).
+        pub fn resolve_font(&self, font: &Font) -> FontId => self.resolve_font_by_key(font.as_key_ref(), || font.clone());
+        pub(crate) fn resolve_font_key(&self, key: FontKeyRef<'_>) -> FontId => self.resolve_font_by_key(key, || key.to_owned_font());
+        fn require_glyph(&self, font_id: FontId, ch: char) -> Result<GlyphId> => self.platform_text_system.glyph_for_char(font_id, ch).with_context(|| format!("glyph not found for character '{ch}'"));
+        /// Font units per em.
+        pub fn units_per_em(&self, font_id: FontId) -> u32 => self.read_metrics(font_id, |m| m.units_per_em);
+        /// The typographic bounds of `character` in the font at `font_size`.
+        pub fn typographic_bounds(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Bounds<Pixels>> => { let bounds = self.platform_text_system.typographic_bounds(font_id, self.require_glyph(font_id, ch)?)?; Ok(self.read_metrics(font_id, |m| (bounds / m.units_per_em as f32 * font_size.0).map(px))) };
+        /// The advance of `ch` in the font at `font_size`.
+        pub fn advance(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Size<Pixels>> => Ok((self.platform_text_system.advance(font_id, self.require_glyph(font_id, ch)?)? / self.units_per_em(font_id) as f32) * font_size);
+        /// The baseline's distance from the top of a line of `line_height` (GPUI's formula, with its signed descent).
+        pub fn baseline_offset(&self, font_id: FontId, font_size: Pixels, line_height: Pixels) -> Pixels => self.read_metrics(font_id, |m| { let ascent = m.ascent(font_size); (line_height - ascent - m.descent(font_size)) / 2. + ascent });
+        /// A line wrapper for `font` at `font_size`, from the pool (it returns to the pool when dropped).
+        pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle => self.line_wrapper_for_key(font.as_key_ref(), font_size);
+        /// Rasterizes a glyph into its raster bounds: an alpha mask, or BGRA premultiplied for an emoji.
+        pub fn rasterize_glyph(&self, params: &RenderGlyphParams) -> Result<(Size<DevicePixels>, Vec<u8>)> => { let bounds = self.raster_bounds(params)?; self.platform_text_system.rasterize_glyph(params, bounds) };
+        /// The contrast / gamma correction the renderer applies to glyph masks (asked once).
+        pub fn glyph_blend(&self) -> GlyphBlend => *self.glyph_blend.get_or_init(|| self.platform_text_system.glyph_blend());
     }
 
     fn font_id_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> Result<FontId> {
@@ -122,27 +143,6 @@ impl TextSystem {
         font_id
     }
 
-    /// The font a font id was resolved from, if any.
-    pub fn get_font_for_id(&self, id: FontId) -> Option<Font> {
-        self.font_ids_by_font
-            .read()
-            .iter()
-            .find_map(|(font, result)| matches!(result, Ok(font_id) if *font_id == id).then(|| font.clone()))
-    }
-
-    /// Resolves `font`, falling back to the default font stack if it fails to load.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the font and none of the fallbacks can be resolved (as GPUI).
-    pub fn resolve_font(&self, font: &Font) -> FontId {
-        self.resolve_font_by_key(font.as_key_ref(), || font.clone())
-    }
-
-    pub(crate) fn resolve_font_key(&self, key: FontKeyRef<'_>) -> FontId {
-        self.resolve_font_by_key(key, || key.to_owned_font())
-    }
-
     fn resolve_font_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> FontId {
         if let Ok(id) = self.font_id_by_key(key, to_owned) {
             return id;
@@ -156,12 +156,6 @@ impl TextSystem {
         panic!("failed to resolve font '{}' or any of the fallbacks: {}", key.family, stack.join(", "));
     }
 
-    fn require_glyph(&self, font_id: FontId, ch: char) -> Result<GlyphId> {
-        self.platform_text_system
-            .glyph_for_char(font_id, ch)
-            .with_context(|| format!("glyph not found for character '{ch}'"))
-    }
-
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
         if let Some(metrics) = self.font_metrics.read().get(&font_id) {
             return read(metrics);
@@ -169,29 +163,6 @@ impl TextSystem {
         let mut lock = self.font_metrics.write();
         let metrics = lock.entry(font_id).or_insert_with(|| self.platform_text_system.font_metrics(font_id));
         read(metrics)
-    }
-
-    /// Font units per em.
-    pub fn units_per_em(&self, font_id: FontId) -> u32 {
-        self.read_metrics(font_id, |m| m.units_per_em)
-    }
-    /// The typographic bounds of `character` in the font at `font_size`.
-    pub fn typographic_bounds(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Bounds<Pixels>> {
-        let bounds =
-            self.platform_text_system.typographic_bounds(font_id, self.require_glyph(font_id, ch)?)?;
-        Ok(self.read_metrics(font_id, |m| (bounds / m.units_per_em as f32 * font_size.0).map(px)))
-    }
-    /// The advance of `ch` in the font at `font_size`.
-    pub fn advance(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Size<Pixels>> {
-        let adv = self.platform_text_system.advance(font_id, self.require_glyph(font_id, ch)?)?;
-        Ok((adv / self.units_per_em(font_id) as f32) * font_size)
-    }
-    /// The baseline's distance from the top of a line of `line_height` (GPUI's formula, with its signed descent).
-    pub fn baseline_offset(&self, font_id: FontId, font_size: Pixels, line_height: Pixels) -> Pixels {
-        self.read_metrics(font_id, |m| {
-            let ascent = m.ascent(font_size);
-            (line_height - ascent - m.descent(font_size)) / 2. + ascent
-        })
     }
 
     metric_forwarders! {
@@ -218,11 +189,6 @@ impl TextSystem {
         ch_advance => advance('0').width,
     }
 
-    /// A line wrapper for `font` at `font_size`, from the pool (it returns to the pool when dropped).
-    pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle {
-        self.line_wrapper_for_key(font.as_key_ref(), font_size)
-    }
-
     pub(crate) fn line_wrapper_for_key(
         self: &Arc<Self>,
         font: FontKeyRef<'_>,
@@ -247,17 +213,6 @@ impl TextSystem {
         let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
         self.raster_bounds.write().insert(params.clone(), bounds);
         Ok(bounds)
-    }
-
-    /// Rasterizes a glyph into its raster bounds: an alpha mask, or BGRA premultiplied for an emoji.
-    pub fn rasterize_glyph(&self, params: &RenderGlyphParams) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let bounds = self.raster_bounds(params)?;
-        self.platform_text_system.rasterize_glyph(params, bounds)
-    }
-
-    /// The contrast / gamma correction the renderer applies to glyph masks (asked once).
-    pub fn glyph_blend(&self) -> GlyphBlend {
-        *self.glyph_blend.get_or_init(|| self.platform_text_system.glyph_blend())
     }
 }
 

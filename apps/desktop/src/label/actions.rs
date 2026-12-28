@@ -175,31 +175,25 @@ impl FoloApp {
         shown.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|p| shown.get(p))).map(|im| im.id.clone())
     }
 
-    fn begin_label_mutation(&mut self) -> u64 {
-        self.label.mutating = true;
-        self.label.mutating_seq += 1;
-        self.label.review_error = None;
-        self.label.mutating_seq
-    }
-
-    fn end_label_mutation(&mut self, seq: u64) {
-        if self.label.mutating_seq == seq {
-            self.label.mutating = false;
-        }
-    }
-
-    pub(super) fn job_event_seq(&self, job_id: &str) -> u64 {
-        self.label.job_event_seq.get(job_id).copied().unwrap_or(0)
-    }
-
-    fn upsert_label_job_if_fresh(&mut self, job: LabelJob, seen_seq: u64) {
-        if self.job_event_seq(&job.id) == seen_seq {
-            self.upsert_label_job(job, false);
-        }
-    }
-
-    pub(super) fn selected_box_is(&self, image_id: &str) -> bool {
-        self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id)
+    crate::impl_fns! {
+        fn begin_label_mutation(&mut self) -> u64 => { self.label.mutating = true; self.label.mutating_seq += 1; self.label.review_error = None; self.label.mutating_seq };
+        fn end_label_mutation(&mut self, seq: u64) => if self.label.mutating_seq == seq { self.label.mutating = false; };
+        pub(super) fn job_event_seq(&self, job_id: &str) -> u64 => self.label.job_event_seq.get(job_id).copied().unwrap_or(0);
+        fn upsert_label_job_if_fresh(&mut self, job: LabelJob, seen_seq: u64) => if self.job_event_seq(&job.id) == seen_seq { self.upsert_label_job(job, false); };
+        pub(super) fn selected_box_is(&self, image_id: &str) -> bool => self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id);
+        /// Opens the inline New labeling job form.
+        pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) => if self.label_on() { self.open_job_fields(None, window, cx); };
+        /// Closes the job form and restores focus.
+        pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) => if let Some(f) = self.label.new_job.take() { let k = if f.editing.is_some() { "label-edit" } else { "label-new" }; self.restore_label_focus(f.return_focus, k, window, cx); };
+        /// Closes the Add folder form and restores focus.
+        pub fn close_add_label_folder(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { let ret = self.label.add_folder.take().and_then(|f| f.return_focus); self.restore_label_focus(ret, "label-add-folder", window, cx); };
+        /// Closes the Export dataset form and restores focus.
+        pub fn close_export_label_dataset(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { let ret = self.label.export_ds.take().and_then(|f| f.return_focus); self.restore_label_focus(ret, "label-export-open", window, cx); };
+        /// Opens the native folder picker for the New labeling job form.
+        pub fn browse_new_label_folder(&mut self, cx: &mut Cx<'_>) => if let Some((p, s)) = self.label.new_job.as_ref().map(|f| (f.path.clone(), f.seq)) { self.browse_label_folder(p, s, true, cx); };
+        /// Opens the native folder picker for the Add folder form.
+        pub fn browse_add_label_folder(&mut self, cx: &mut Cx<'_>) => if let Some((p, s)) = self.label.add_folder.as_ref().map(|f| (f.path.clone(), f.seq)) { self.browse_label_folder(p, s, false, cx); };
+        fn finish_job_edit(&mut self, seq: u64, cx: &mut Cx<'_>) => if self.label.new_job.take_if(|f| f.seq == seq).is_some() { self.label.focus_edit_after_save = true; cx.notify(); };
     }
 
     pub(super) fn send_label_image_update(
@@ -598,14 +592,6 @@ impl FoloApp {
         self.open_job_fields(Some(job), window, cx);
     }
 
-    /// Opens the inline New labeling job form.
-    pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if !self.label_on() {
-            return;
-        }
-        self.open_job_fields(None, window, cx);
-    }
-
     fn open_job_fields(&mut self, editing: Option<LabelJob>, window: &mut Window, cx: &mut Cx<'_>) {
         let (seq, name, return_focus) = self.begin_label_form(
             &["label-new", "label-empty-new", "label-edit"],
@@ -636,32 +622,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Closes the job form and restores focus.
-    pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        let Some(f) = self.label.new_job.take() else { return };
-        let key = if f.editing.is_some() { "label-edit" } else { "label-new" };
-        self.restore_label_focus(f.return_focus, key, window, cx);
-    }
-
-    /// Closes the Add folder form and restores focus.
-    pub fn close_add_label_folder(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        let ret = self.label.add_folder.take().and_then(|f| f.return_focus);
-        self.restore_label_focus(ret, "label-add-folder", window, cx);
-    }
-
-    /// Closes the Export dataset form and restores focus.
-    pub fn close_export_label_dataset(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        let ret = self.label.export_ds.take().and_then(|f| f.return_focus);
-        self.restore_label_focus(ret, "label-export-open", window, cx);
-    }
-
-    /// Opens the native folder picker for the New labeling job form.
-    pub fn browse_new_label_folder(&mut self, cx: &mut Cx<'_>) {
-        if let Some((path, seq)) = self.label.new_job.as_ref().map(|f| (f.path.clone(), f.seq)) {
-            self.browse_label_folder(path, seq, true, cx);
-        }
-    }
-
     /// Counts exclude some image statuses. Any stored box still references a class index.
     pub(crate) fn label_job_has_boxes(&self, id: &str) -> bool {
         self.label_job_by_id(id).is_some_and(|job| job.counts.boxes > 0)
@@ -671,13 +631,6 @@ impl FoloApp {
                 .get(id)
                 .and_then(|load| load.ready())
                 .is_some_and(|images| images.iter().any(|image| !image.boxes.is_empty()))
-    }
-
-    fn finish_job_edit(&mut self, seq: u64, cx: &mut Cx<'_>) {
-        if self.label.new_job.take_if(|f| f.seq == seq).is_some() {
-            self.label.focus_edit_after_save = true;
-            cx.notify();
-        }
     }
 
     /// Validates and submits the New labeling job form.
@@ -797,13 +750,6 @@ impl FoloApp {
             error: None,
         });
         cx.notify();
-    }
-
-    /// Opens the native folder picker for the Add folder form.
-    pub fn browse_add_label_folder(&mut self, cx: &mut Cx<'_>) {
-        if let Some((path, seq)) = self.label.add_folder.as_ref().map(|f| (f.path.clone(), f.seq)) {
-            self.browse_label_folder(path, seq, false, cx);
-        }
     }
 
     /// Submits the Add folder form.

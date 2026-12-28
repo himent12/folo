@@ -12,21 +12,15 @@ use super::{FoloApp, Route, Section, act};
 pub(super) const TITLEBAR: f32 = tsize::TOPBAR;
 const MD_UNDER_BASELINE: f32 = 5.;
 
-fn sidebar_row(id: &'static str, compact: bool, dense: bool) -> folo_ui::Stateful<folo_ui::Div> {
-    div()
-        .id(id)
-        .relative()
-        .h(px(if dense { tsize::ROW_DENSE } else { tsize::ROW }))
-        .flex_none()
-        .px(px(if compact { 0. } else { 12. }))
-        .row()
-        .gap(px(12.))
-        .rad(radius::MD)
-        .cursor_pointer()
-}
-
-fn titlebar_row() -> folo_ui::Div {
-    div().h(px(TITLEBAR)).flex_none().row().border_b_1()
+crate::impl_fns! {
+    fn sidebar_row(id: &'static str, compact: bool, dense: bool) -> folo_ui::Stateful<folo_ui::Div> => div().id(id).relative().h(px(if dense { tsize::ROW_DENSE } else { tsize::ROW })).flex_none().px(px(if compact { 0. } else { 12. })).row().gap(px(12.)).rad(radius::MD).cursor_pointer();
+    fn titlebar_row() -> folo_ui::Div => div().h(px(TITLEBAR)).flex_none().row().border_b_1();
+    fn live_tip(r: &Run, stale: bool) -> String => format!("{}{} · epoch {} / {}", if stale { "Last known · " } else { "" }, r.name, r.epoch, r.epochs);
+    fn live_pct(r: &Run) -> String => format!("{}%", r.progress_percent());
+    fn eta_label(seconds: u64) -> String => if (120..3600).contains(&seconds) { format!("{}m left", seconds / 60) } else { format!("{} left", time::duration(seconds as f64)) };
+    /// The compact mark and its open ring, tinted with the current theme.
+    pub fn logo(t: &Theme, size: f32) -> impl IntoElement => brand_mark(t, "icons/logo-mark.svg", "icons/logo-mark-accent.svg", size, size);
+    fn wordmark(t: &Theme, h: f32) -> impl IntoElement => brand_mark(t, "icons/logo-wordmark.svg", "icons/logo-wordmark-accent.svg", h * 207. / 93., h);
 }
 
 /// Sidebar and palette destinations, in keyboard shortcut order.
@@ -63,13 +57,6 @@ pub(crate) const MAIN_NAV: [NavEntry; 9] = [
 ];
 pub(crate) const SETTINGS_NAV: NavEntry = destination!("Settings", "settings", Settings, ",");
 
-fn live_tip(r: &Run, stale: bool) -> String {
-    format!("{}{} · epoch {} / {}", if stale { "Last known · " } else { "" }, r.name, r.epoch, r.epochs)
-}
-fn live_pct(r: &Run) -> String {
-    format!("{}%", r.progress_percent())
-}
-
 /// Displayed seconds. Beyond two minutes, refresh only when the displayed minute changes.
 pub(super) fn sidebar_eta(r: &Run, stale: bool) -> Option<u64> {
     let settled = r.epoch > 1
@@ -77,14 +64,6 @@ pub(super) fn sidebar_eta(r: &Run, stale: bool) -> Option<u64> {
         || (r.epochs == 1 && r.progress() >= 0.5);
     let s = r.eta_s.filter(|s| !stale && settled && s.is_finite() && *s >= 0.)?.round() as u64;
     Some(if s < 120 { s } else { s.div_ceil(60).saturating_mul(60) })
-}
-
-fn eta_label(seconds: u64) -> String {
-    if (120..3600).contains(&seconds) {
-        format!("{}m left", seconds / 60)
-    } else {
-        format!("{} left", time::duration(seconds as f64))
-    }
 }
 
 /// Public numbers only. Run names and IDs can contain private information.
@@ -681,15 +660,6 @@ fn brand_mark(t: &Theme, path: &'static str, accent: &'static str, w: f32, h: f3
         .pair(layer(path, t.text_primary), layer(accent, t.accent_line).absolute().top_0().left_0())
 }
 
-/// The compact mark and its open ring, tinted with the current theme.
-pub fn logo(t: &Theme, size: f32) -> impl IntoElement {
-    brand_mark(t, "icons/logo-mark.svg", "icons/logo-mark-accent.svg", size, size)
-}
-
-fn wordmark(t: &Theme, h: f32) -> impl IntoElement {
-    brand_mark(t, "icons/logo-wordmark.svg", "icons/logo-wordmark-accent.svg", h * 207. / 93., h)
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RunsBadge {
     training: usize,
@@ -697,15 +667,9 @@ struct RunsBadge {
 }
 
 impl RunsBadge {
-    fn of(runs: &[Run]) -> Self {
-        let n = |f: fn(RunStatus) -> bool| runs.iter().filter(|r| f(r.status)).count();
-        Self {
-            training: n(|s| matches!(s, RunStatus::Running | RunStatus::Stopping)),
-            queued: n(|s| s == RunStatus::Queued),
-        }
-    }
-    fn total(self) -> usize {
-        self.training + self.queued
+    crate::impl_fns! {
+        fn of(runs: &[Run]) -> Self => { let n = |f: fn(RunStatus) -> bool| runs.iter().filter(|r| f(r.status)).count(); Self { training: n(|s| matches!(s, RunStatus::Running | RunStatus::Stopping)), queued: n(|s| s == RunStatus::Queued) } };
+        fn total(self) -> usize => self.training + self.queued;
     }
     fn text(self, label: &str) -> String {
         let mut s = label.to_string();

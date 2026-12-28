@@ -278,26 +278,15 @@ impl FoloApp {
         ))
     }
 
-    fn inspector_focus_guard(&self) -> El {
-        let insp_focus = self.inspector_focus.clone();
-        folo_ui::canvas(
-            |_, _, _| {},
-            move |_, _, window, cx| {
-                if window.focused(cx).is_none_or(|f| !window.is_focus_mounted(&f)) {
-                    window.focus(&insp_focus);
-                }
-            },
-        )
-        .absolute()
-        .any()
-    }
-
-    fn inspector_waiting_root(&self, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> {
-        fill_layer()
-            .id("inspector")
-            .track_focus(&self.inspector_focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.inspector_key_down(ev, cx)))
-            .child(self.inspector_focus_guard())
+    crate::impl_fns! {
+        fn inspector_focus_guard(&self) -> El => { let f = self.inspector_focus.clone(); folo_ui::canvas(|_, _, _| {}, move |_, _, w, cx| if w.focused(cx).is_none_or(|h| !w.is_focus_mounted(&h)) { w.focus(&f); }).absolute().any() };
+        fn inspector_waiting_root(&self, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> => fill_layer().id("inspector").track_focus(&self.inspector_focus).on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.inspector_key_down(ev, cx))).child(self.inspector_focus_guard());
+        /// Toggles bounding box overlays in the inspector (`B`).
+        pub fn toggle_inspector_boxes(&mut self, cx: &mut Cx<'_>) => if let Some(i) = self.inspector.as_mut() { i.boxes = !i.boxes; if !i.boxes { (i.hover_box, i.hover_from_stage, i.focused_box) = (None, false, None); } cx.notify(); };
+        /// Toggles label chips on bounding boxes in the inspector (`L`).
+        pub fn toggle_inspector_labels(&mut self, cx: &mut Cx<'_>) => if let Some(i) = self.inspector.as_mut() { (i.boxes, i.labels) = if !i.boxes { (true, true) } else { (true, !i.labels) }; cx.notify(); };
+        /// Multiplies the inspector zoom factor by `f`.
+        pub fn zoom_by(&mut self, f: f32, cx: &mut Cx<'_>) => if let Some(i) = self.inspector.as_mut() { (i.zoom, i.pan) = crate::viz::zoom_step(i.zoom, i.pan, f); let d = i.drag_from.take().is_some(); i.focused_box = None; interrupt_stage_drag(d); cx.notify(); };
     }
 
     fn inspector_waiting(
@@ -404,25 +393,6 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Toggles bounding box overlays in the inspector (`B`).
-    pub fn toggle_inspector_boxes(&mut self, cx: &mut Cx<'_>) {
-        if let Some(i) = self.inspector.as_mut() {
-            i.boxes = !i.boxes;
-            if !i.boxes {
-                (i.hover_box, i.hover_from_stage, i.focused_box) = (None, false, None);
-            }
-            cx.notify();
-        }
-    }
-
-    /// Toggles label chips on bounding boxes in the inspector (`L`).
-    pub fn toggle_inspector_labels(&mut self, cx: &mut Cx<'_>) {
-        if let Some(i) = self.inspector.as_mut() {
-            (i.boxes, i.labels) = if !i.boxes { (true, true) } else { (true, !i.labels) };
-            cx.notify();
-        }
-    }
-
     /// Zooms and centers the inspector stage onto a box (or fits back to `1×` if clicked again).
     pub fn focus_inspector_box(
         &mut self,
@@ -487,17 +457,6 @@ impl FoloApp {
                 }
             }
             self.reset_inspector_view(true);
-            cx.notify();
-        }
-    }
-
-    /// Multiplies the inspector zoom factor by `f`.
-    pub fn zoom_by(&mut self, f: f32, cx: &mut Cx<'_>) {
-        if let Some(i) = self.inspector.as_mut() {
-            (i.zoom, i.pan) = crate::viz::zoom_step(i.zoom, i.pan, f);
-            let was_dragging = i.drag_from.take().is_some();
-            i.focused_box = None;
-            interrupt_stage_drag(was_dragging);
             cx.notify();
         }
     }

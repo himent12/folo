@@ -202,23 +202,36 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn clear_stage_hover(&mut self, is_b: bool) {
-        if is_b {
-            self.play_compare.clear_hover();
-        } else {
-            self.clear_play_hover();
-        }
-    }
-
-    pub(super) fn clear_stage_pred(&mut self, is_b: bool) {
-        let s = self.pred_slot_mut(is_b);
-        (*s.pred, *s.pred_for, *s.meta, *s.pending, *s.dim) = (Load::Idle, None, None, false, false);
-    }
-
-    pub(super) fn rerun_stage_predict(&mut self, is_b: bool, cx: &mut Cx<'_>) {
-        let s = self.pred_slot_mut(is_b);
-        (*s.pred_for, *s.meta, *s.dim) = (None, None, false);
-        self.start_stage_predict(is_b, cx);
+    crate::impl_fns! {
+        pub(super) fn clear_stage_hover(&mut self, is_b: bool) => if is_b { self.play_compare.clear_hover(); } else { self.clear_play_hover(); };
+        pub(super) fn clear_stage_pred(&mut self, is_b: bool) => { let s = self.pred_slot_mut(is_b); (*s.pred, *s.pred_for, *s.meta, *s.pending, *s.dim) = (Load::Idle, None, None, false, false); };
+        pub(super) fn rerun_stage_predict(&mut self, is_b: bool, cx: &mut Cx<'_>) => { let s = self.pred_slot_mut(is_b); (*s.pred_for, *s.meta, *s.dim) = (None, None, false); self.start_stage_predict(is_b, cx); };
+        pub(crate) fn note_unreachable<T>(&mut self, r: &ApiResult<T>) => if let Err(e) = r && e.code == "server_unreachable" { self.store.note_reachability(Some(e)); };
+        pub(crate) fn run_stage_predict(&mut self, cx: &mut Cx<'_>) => { self.run_predict(cx); if self.play_compare.enabled { self.run_predict_b(cx); } };
+        pub(super) fn clear_all_play_hover(&mut self) => { self.clear_play_hover(); self.play_compare.clear_hover(); };
+        /// Applies the optional contextual model from an `OpenRequest`.
+        pub(super) fn apply_open_request_model(&mut self, model: Option<(String, String)>) => if let Some((id, _)) = model { self.switch_play_model(id, false); };
+        /// Chooses a dataset image for the Playground, superseding any earlier open/drop request.
+        pub fn play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) => { self.play_open_seq += 1; self.clear_play_batch(); self.load_play_dataset_image(dataset, image_id, cx); };
+        pub(super) fn dataset_image_label(&self, dataset: &str, image_id: &str, file: Option<&str>) -> SharedString => format!("{} / {}", self.store.dataset_name(dataset), file.filter(|f| !f.is_empty()).unwrap_or(image_id)).into();
+        pub(super) fn retry_failed_thumb(&mut self, thumb: &ImgKey) => if self.store.images_px.failed(thumb) { self.store.images_px.retry(thumb); };
+        pub fn play_zoom_by(&mut self, f: f32, cx: &mut Cx<'_>) => { (self.play_zoom, self.play_pan) = crate::viz::zoom_step(self.play_zoom, self.play_pan, f); self.play_drag = None; cx.notify(); };
+        /// Updates Playground's active model without triggering prediction yet.
+        pub(super) fn select_play_model(&mut self, id: String) => { self.play_open_seq += 1; self.switch_play_model(id, true); };
+        pub(super) fn play_model_ref(&self, is_b: bool) -> Option<&Model> => self.store.model(if is_b { self.play_compare.model_b.as_deref() } else { self.play_model.as_deref() }?);
+        pub(super) fn play_model_name(&self, is_b: bool) -> &str => self.play_model_ref(is_b).map(|m| m.name.as_str()).or(if is_b { self.play_compare.model_b.as_deref() } else { self.play_model.as_deref() }).unwrap_or(if is_b { "model-b" } else { "model-a" });
+        pub fn play_shown_model(&self) -> Option<&Model> => self.play_model_ref(false);
+        pub(super) fn play_a_e2e(&self) -> bool => self.play_model_ref(false).is_some_and(|m| self.model_e2e(m));
+        pub(super) fn play_b_e2e(&self) -> bool => self.play_model_ref(true).is_some_and(|m| self.model_e2e(m));
+        pub(super) fn toast_deleted_model(&mut self, gone: Option<String>, body: String, cx: &mut Cx<'_>) => if let Some(gone) = gone.filter(|_| self.play_image.is_some() || self.route == Route::Playground) { self.toast_detail(Tone::Neutral, format!("{gone} was deleted"), body, cx); };
+        /// Reruns Model A from scratch, showing Loading meanwhile.
+        pub fn rerun_predict(&mut self, cx: &mut Cx<'_>) => self.rerun_stage_predict(false, cx);
+        pub(crate) fn clear_play_hover(&mut self) => (self.play_hover, self.play_hover_from_stage) = (None, false);
+        pub(crate) fn is_play_image_loading(&self) -> bool => self.play_loading.is_some();
+        /// Runs inference for Model A on the staged image (server or local GPU/CPU).
+        pub fn run_predict(&mut self, cx: &mut Cx<'_>) => self.start_stage_predict(false, cx);
+        #[cfg(test)]
+        pub(super) fn play_pred_answered(&mut self, seq: u64, key: (u64, String), r: ApiResult<PredictResponse>) => self.finish_stage_predict(false, seq, key, None, r);
     }
 
     /// Builds a `PredictRequest` and its effective confidence floor from current Playground settings.
@@ -369,26 +382,6 @@ impl FoloApp {
         self.clear_stage_hover(is_b);
     }
 
-    pub(crate) fn note_unreachable<T>(&mut self, r: &ApiResult<T>) {
-        if let Err(e) = r
-            && e.code == "server_unreachable"
-        {
-            self.store.note_reachability(Some(e));
-        }
-    }
-
-    pub(crate) fn run_stage_predict(&mut self, cx: &mut Cx<'_>) {
-        self.run_predict(cx);
-        if self.play_compare.enabled {
-            self.run_predict_b(cx);
-        }
-    }
-
-    pub(super) fn clear_all_play_hover(&mut self) {
-        self.clear_play_hover();
-        self.play_compare.clear_hover();
-    }
-
     /// Installs a cached or completed Model A prediction onto the stage with its metadata.
     pub(super) fn apply_pred_a_ready(&mut self, pred: PredictResponse, meta: PlayPredMeta) {
         let key = (self.play_image_gen, meta.model_id.clone());
@@ -446,13 +439,6 @@ impl FoloApp {
         self.play_model = Some(id);
     }
 
-    /// Applies the optional contextual model from an `OpenRequest`.
-    pub(super) fn apply_open_request_model(&mut self, model: Option<(String, String)>) {
-        if let Some((id, _)) = model {
-            self.switch_play_model(id, false);
-        }
-    }
-
     /// Shared file/folder prompt helper for Playground image & folder picking.
     pub(super) fn prompt_play_paths(
         &mut self,
@@ -474,33 +460,6 @@ impl FoloApp {
             }
         })
         .detach();
-    }
-
-    /// Chooses a dataset image for the Playground, superseding any earlier open/drop request.
-    pub fn play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) {
-        self.play_open_seq += 1;
-        self.clear_play_batch();
-        self.load_play_dataset_image(dataset, image_id, cx);
-    }
-
-    pub(super) fn dataset_image_label(
-        &self,
-        dataset: &str,
-        image_id: &str,
-        file: Option<&str>,
-    ) -> SharedString {
-        format!(
-            "{} / {}",
-            self.store.dataset_name(dataset),
-            file.filter(|f| !f.is_empty()).unwrap_or(image_id)
-        )
-        .into()
-    }
-
-    pub(super) fn retry_failed_thumb(&mut self, thumb: &ImgKey) {
-        if self.store.images_px.failed(thumb) {
-            self.store.images_px.retry(thumb);
-        }
     }
 
     fn load_play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) {
@@ -530,12 +489,6 @@ impl FoloApp {
                 }
             },
         );
-    }
-
-    pub fn play_zoom_by(&mut self, f: f32, cx: &mut Cx<'_>) {
-        (self.play_zoom, self.play_pan) = crate::viz::zoom_step(self.play_zoom, self.play_pan, f);
-        self.play_drag = None;
-        cx.notify();
     }
 
     fn reset_stage(&mut self, next: Option<PlayImage>) -> Option<Arc<folo_ui::RenderImage>> {
@@ -672,12 +625,6 @@ impl FoloApp {
         });
     }
 
-    /// Updates Playground's active model without triggering prediction yet.
-    pub(super) fn select_play_model(&mut self, id: String) {
-        self.play_open_seq += 1;
-        self.switch_play_model(id, true);
-    }
-
     /// Selects Playground model `id` and runs inference on the staged image.
     pub fn pick_play_model(&mut self, id: String, cx: &mut Cx<'_>) {
         self.select_play_model(id);
@@ -685,30 +632,6 @@ impl FoloApp {
         if self.play_compare.enabled && self.play_image.is_some() && self.pred_b_needs_rerun() {
             self.run_predict_b(cx);
         }
-    }
-
-    pub(super) fn play_model_ref(&self, is_b: bool) -> Option<&Model> {
-        let id = if is_b { self.play_compare.model_b.as_deref() } else { self.play_model.as_deref() };
-        self.store.model(id?)
-    }
-
-    pub(super) fn play_model_name(&self, is_b: bool) -> &str {
-        self.play_model_ref(is_b)
-            .map(|m| m.name.as_str())
-            .or(if is_b { self.play_compare.model_b.as_deref() } else { self.play_model.as_deref() })
-            .unwrap_or(if is_b { "model-b" } else { "model-a" })
-    }
-
-    pub fn play_shown_model(&self) -> Option<&Model> {
-        self.play_model_ref(false)
-    }
-
-    pub(super) fn play_a_e2e(&self) -> bool {
-        self.play_model_ref(false).is_some_and(|m| self.model_e2e(m))
-    }
-
-    pub(super) fn play_b_e2e(&self) -> bool {
-        self.play_model_ref(true).is_some_and(|m| self.model_e2e(m))
     }
 
     pub(super) fn drop_play_models_for_run(&mut self, run: &str, made: &[String]) {
@@ -721,12 +644,6 @@ impl FoloApp {
         if made_by(self.play_compare.model_b.as_ref(), self.play_compare.model_b_run.as_deref()) {
             let name = self.play_compare.model_b.as_ref().and_then(|m| self.deleted.get(m)).cloned();
             self.drop_play_model_b(name);
-        }
-    }
-
-    pub(super) fn toast_deleted_model(&mut self, gone: Option<String>, body: String, cx: &mut Cx<'_>) {
-        if let Some(gone) = gone.filter(|_| self.play_image.is_some() || self.route == Route::Playground) {
-            self.toast_detail(Tone::Neutral, format!("{gone} was deleted"), body, cx);
         }
     }
 
@@ -777,19 +694,6 @@ impl FoloApp {
         self.play_thresh_import_seq += 1;
     }
 
-    /// Reruns Model A from scratch, showing Loading meanwhile.
-    pub fn rerun_predict(&mut self, cx: &mut Cx<'_>) {
-        self.rerun_stage_predict(false, cx);
-    }
-
-    pub(crate) fn clear_play_hover(&mut self) {
-        (self.play_hover, self.play_hover_from_stage) = (None, false);
-    }
-
-    pub(crate) fn is_play_image_loading(&self) -> bool {
-        self.play_loading.is_some()
-    }
-
     /// Sets the global confidence threshold, invalidating mismatched batch work and refetching if needed.
     pub fn set_play_conf(&mut self, conf: f32, cx: &mut Cx<'_>) {
         let changed = (self.play_conf - conf).abs() > f32::EPSILON;
@@ -823,16 +727,6 @@ impl FoloApp {
         if !self.reconcile_play_batch_active(cx) {
             self.run_stage_predict(cx);
         }
-    }
-
-    /// Runs inference for Model A on the staged image (server or local GPU/CPU).
-    pub fn run_predict(&mut self, cx: &mut Cx<'_>) {
-        self.start_stage_predict(false, cx);
-    }
-
-    #[cfg(test)]
-    pub(super) fn play_pred_answered(&mut self, seq: u64, key: (u64, String), r: ApiResult<PredictResponse>) {
-        self.finish_stage_predict(false, seq, key, None, r);
     }
 
     /// Why Open image cannot run right now.

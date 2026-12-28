@@ -11,18 +11,16 @@ use ::windows::core::{BOOL, HSTRING, IUnknown, Interface, Ref, implement};
 use anyhow::{Context as _, Result, bail};
 use std::ffi::c_void;
 
-pub(super) fn text_renderer(locale: &str) -> IDWriteTextRenderer {
-    TextRenderer { locale: locale.to_owned() }.into()
+crate::impl_fns! {
+    pub(super) fn text_renderer(locale: &str) -> IDWriteTextRenderer => TextRenderer { locale: locale.to_owned() }.into();
+    fn scale_transform(scale: f32) -> DWRITE_MATRIX => DWRITE_MATRIX { m11: scale, m12: 0.0, m21: 0.0, m22: scale, dx: 0.0, dy: 0.0 };
+    fn unorm8(value: f32) -> u8 => (value.clamp(0.0, 1.0) * 255.0).round() as u8;
 }
 
 fn vector2<T: Copy>(x: f32, y: f32) -> T {
     assert_eq!(std::mem::size_of::<T>(), 8, "Vector2 is two f32");
     // SAFETY: `T` is `windows_numerics::Vector2`, `#[repr(C)]` of two `f32`, size checked above.
     unsafe { std::mem::transmute_copy(&[x, y]) }
-}
-
-fn scale_transform(scale: f32) -> DWRITE_MATRIX {
-    DWRITE_MATRIX { m11: scale, m12: 0.0, m21: 0.0, m22: scale, dx: 0.0, dy: 0.0 }
 }
 
 /// # Safety
@@ -564,10 +562,6 @@ fn compose_layer(
             }
         }
     }
-}
-
-fn unorm8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Un-premultiplies BGRA pixels as GPUI did before atlas upload (`channel * 255 / a`, clamped, truncated).

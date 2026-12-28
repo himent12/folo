@@ -78,8 +78,8 @@ impl PreparedEval {
         }
     }
 
-    pub(super) fn matches(&self, ev: &Arc<ModelEval>) -> bool {
-        Arc::ptr_eq(&self.source, ev)
+    crate::impl_fns! {
+        pub(super) fn matches(&self, ev: &Arc<ModelEval>) -> bool => Arc::ptr_eq(&self.source, ev);
     }
 }
 
@@ -152,13 +152,9 @@ impl ModelEvalCache {
         self.cm_labels.clone()
     }
 
-    /// Drops cached entries when model evaluations are cleared or replaced.
-    pub(crate) fn clear(&mut self) {
-        self.prepared = None;
-        self.sorted_key = None;
-        self.sorted_indices = Arc::default();
-        self.labels_key = None;
-        self.cm_labels = Arc::default();
+    crate::impl_fns! {
+        /// Drops cached entries when model evaluations are cleared or replaced.
+        pub(crate) fn clear(&mut self) => { (self.prepared, self.sorted_key, self.sorted_indices, self.labels_key, self.cm_labels) = (None, None, Arc::default(), None, Arc::default()); };
     }
 }
 
