@@ -225,6 +225,19 @@ impl HeadOutput {
     }
 }
 
+/// Training-pass bundle returned by [`FoloModel::forward_training_taps`] for auxiliary backbone supervision
+/// (`aux_head_gain > 0`), CWD / VFM neck distillation, and optional CrossKD without redundant compute.
+pub struct V1TrainingTaps {
+    /// Main head training output.
+    pub output: HeadOutput,
+    /// Backbone `[P3, P4, P5]` taps (`[stage3, stage4, psa]`).
+    pub backbone_taps: [Tensor; 3],
+    /// Pre-head neck `[P3, P4, P5]` pyramid.
+    pub neck_pyramid: [Tensor; 3],
+    /// Intermediate head features when CrossKD is active.
+    pub cross_features: Option<v2::CrossKdFeatures>,
+}
+
 /// The callback of [`FoloModel::forward_traced`]: `(layer, output)`.
 type LayerTrace<'a> = dyn FnMut(usize, &Tensor) + 'a;
 
@@ -423,37 +436,75 @@ impl FoloModel {
         Ok((out, pyr.expect("pyramid requested")))
     }
 
+    /// Backbone `[P3, P4, P5]` tap channel widths (`[stage3, stage4, psa]`).
+    pub fn backbone_channels(&self) -> [usize; 3] {
+        let s = Scaling::of(&self.config);
+        [s.ch(512), s.ch(512), s.ch(1024)]
+    }
+
     /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD
     /// (plus optional CWD / VFM without redundant backbone or neck compute).
     pub fn forward_with_pyramid_and_cross_features(
         &self,
         x: &Tensor,
     ) -> Result<(HeadOutput, [Tensor; 3], v2::CrossKdFeatures)> {
-        let run = || -> Result<(HeadOutput, [Tensor; 3], v2::CrossKdFeatures)> {
-            let (h, w) = self.check_input(x)?;
-            let pyramid = self.features(x, None)?;
-            let feats = [&pyramid[0], &pyramid[1], &pyramid[2]];
-            let (b_raw, c_raw, cross) = self.head.forward_with_cross(feats)?;
-            let (mode, box_raw, cls_raw, o2o) = if self.is_training() {
-                (HeadMode::O2m, b_raw, c_raw, self.head.forward_o2o(feats)?)
-            } else if self.head_mode == HeadMode::O2o
-                && let Some((ob, oc)) = self.head.forward_o2o(feats)?
-            {
-                (HeadMode::O2o, ob, oc, None)
-            } else {
-                (HeadMode::O2m, b_raw, c_raw, None)
+        let (out, _, pyramid, cross) = self.forward_training_taps_inner(x, false, true)?;
+        Ok((out, pyramid, cross.expect("cross features requested")))
+    }
+
+    /// Run the detector forward pass once, returning [`V1TrainingTaps`] for training-only
+    /// [`crate::train::AuxBackboneHead`] supervision, CWD / VFM, and optional CrossKD.
+    pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<V1TrainingTaps> {
+        let (output, bb, neck_pyramid, cross_features) =
+            self.forward_training_taps_inner(x, true, want_cross_kd)?;
+        Ok(V1TrainingTaps {
+            output,
+            backbone_taps: bb.expect("backbone taps requested"),
+            neck_pyramid,
+            cross_features,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn forward_training_taps_inner(
+        &self,
+        x: &Tensor,
+        want_backbone_taps: bool,
+        want_cross_kd: bool,
+    ) -> Result<(HeadOutput, Option<[Tensor; 3]>, [Tensor; 3], Option<v2::CrossKdFeatures>)> {
+        let run =
+            || -> Result<(HeadOutput, Option<[Tensor; 3]>, [Tensor; 3], Option<v2::CrossKdFeatures>)> {
+                let (h, w) = self.check_input(x)?;
+                let (pyramid, bb_taps) = self.features_inner(x, None, want_backbone_taps)?;
+                let feats = [&pyramid[0], &pyramid[1], &pyramid[2]];
+                let (out, cross) = if want_cross_kd {
+                    let (b_raw, c_raw, cross) = self.head.forward_with_cross(feats)?;
+                    let (mode, box_raw, cls_raw, o2o) = if self.is_training() {
+                        (HeadMode::O2m, b_raw, c_raw, self.head.forward_o2o(feats)?)
+                    } else if self.head_mode == HeadMode::O2o
+                        && let Some((ob, oc)) = self.head.forward_o2o(feats)?
+                    {
+                        (HeadMode::O2o, ob, oc, None)
+                    } else {
+                        (HeadMode::O2m, b_raw, c_raw, None)
+                    };
+                    (
+                        HeadOutput {
+                            box_raw,
+                            cls_raw,
+                            mode,
+                            o2o,
+                            anchors: self.anchors(h, w),
+                            reg_max: self.head.reg_max,
+                            num_classes: self.head.num_classes,
+                        },
+                        Some(cross),
+                    )
+                } else {
+                    (self.head_from_features(feats, h, w, self.head_mode)?, None)
+                };
+                Ok((out, bb_taps, pyramid, cross))
             };
-            let out = HeadOutput {
-                box_raw,
-                cls_raw,
-                mode,
-                o2o,
-                anchors: self.anchors(h, w),
-                reg_max: self.head.reg_max,
-                num_classes: self.head.num_classes,
-            };
-            Ok((out, pyramid, cross))
-        };
         if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 
@@ -584,13 +635,23 @@ impl FoloModel {
     }
 
     /// Layers 0–22 of a checked input: the head's inputs (P3, P4, P5 features, layers 16, 19 and 22).
-    fn features(&self, x: &Tensor, mut trace: Option<&mut LayerTrace<'_>>) -> Result<[Tensor; 3]> {
+    fn features(&self, x: &Tensor, trace: Option<&mut LayerTrace<'_>>) -> Result<[Tensor; 3]> {
+        Ok(self.features_inner(x, trace, false)?.0)
+    }
+
+    fn features_inner(
+        &self,
+        x: &Tensor,
+        mut trace: Option<&mut LayerTrace<'_>>,
+        want_backbone_taps: bool,
+    ) -> Result<([Tensor; 3], Option<[Tensor; 3]>)> {
         if trace.is_none()
+            && !want_backbone_taps
             && x.device().is_cpu()
             && !self.is_training()
             && let Some(plan) = self.active_int8()
         {
-            return quant::exec::features(self, plan, x);
+            return Ok((quant::exec::features(self, plan, x)?, None));
         }
         let (b, n, traced) = (&self.backbone, &self.neck, trace.is_some());
         let mut t = |i: usize, y: Tensor| -> Tensor {
@@ -620,7 +681,9 @@ impl FoloModel {
         y = t(9, b.sppf.forward(&y)?);
         let x10 = t(10, b.psa.forward(&y)?);
         drop(y);
+        let bb_taps = want_backbone_taps.then(|| [x4.clone(), x6.clone(), x10.clone()]);
         let reuse = !traced
+            && !want_backbone_taps
             && self.fused
             && !self.is_training()
             && (self.config.scale == "n"
@@ -643,7 +706,7 @@ impl FoloModel {
         drop(x13);
         y = t(20, n.down4.forward(&x19)?);
         let x22 = cat_c3k2(&mut t, 21, &n.out5, &y, &x10)?;
-        Ok([x16, x19, x22])
+        Ok(([x16, x19, x22], bb_taps))
     }
 }
 

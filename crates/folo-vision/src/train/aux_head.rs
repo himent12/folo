@@ -1,22 +1,25 @@
 //! Opt-in training-only auxiliary backbone supervision head ([`AuxBackboneHead`], PGI-Lite / RT-DETRv3
-//! style, `docs/MODEL.md` §11.6) for FOLO v2 (`folo2-n/s/m/l/x`).
+//! style, `docs/MODEL.md` §11.6) for FOLO v1 (`folo-n/s/m/l/x`) and FOLO v2 (`folo2-n/s/m/l/x`).
 //!
 //! Attaches lightweight decoupled `Conv3×3+BN+SiLU → Conv1×1` box and classification branches directly to
-//! backbone `[P3, P4, P5]` taps (`stage3`, `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`) so direct
-//! detection-loss gradients reach every backbone stage without traversing the neck.
+//! backbone `[P3, P4, P5]` taps (`stage3`, `stage4` [+ `area_attn`], `psa` or `stage5`/`sppf`/`hyper`/`aifi`)
+//! so direct detection-loss gradients reach every backbone stage without traversing the neck.
 //!
 //! All tensors live strictly inside [`super::Trainer`] under [`folo_nn::io::Namespace::AuxHead`]
 //! (`aux_head.*`) — persisted in training checkpoints for bit-exact `--resume` and excluded from
-//! [`crate::model::v2::FoloV2Model`], [`folo_nn::ModelEma`], exported weights, ONNX, and LUT1, so
-//! inference has **zero** extra parameters, FLOPs, or latency.
+//! [`crate::model::FoloModel`], [`crate::model::v2::FoloV2Model`], [`folo_nn::ModelEma`], exported weights,
+//! ONNX, and LUT1, so inference has **zero** extra parameters, FLOPs, or latency.
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
+use folo_nn::io::ModelConfig;
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Module, Result, init};
 
 use crate::decode::Anchors;
 use crate::loss::{ImageTargets, LossConfig, decode_device_loss_values, encode_detection_loss_device};
+use crate::model::Scaling;
 use crate::model::blocks::{Init, impl_module_children};
+use crate::model::head::Detect;
 use crate::model::v2::{FoloV2Config, MAL_CLS_BIAS_PRIOR, ScalingV2};
 
 /// Deterministic RNG salt for [`AuxBackboneHead::from_seed`] so enabling auxiliary supervision never
@@ -108,6 +111,31 @@ impl AuxBackboneHead {
     pub fn from_seed(cfg: &FoloV2Config, mal_bias_prior: bool, seed: u64) -> Result<Self> {
         let mut rng = Rng::seed(seed ^ AUX_HEAD_SEED_SALT);
         Self::new(cfg, mal_bias_prior, &mut rng)
+    }
+
+    /// Deterministically build an [`AuxBackboneHead`] for either a FOLO v1 (`folo-*`) or FOLO v2 (`folo2-*`)
+    /// [`ModelConfig`] from a run's `seed` without touching the main model's RNG stream.
+    pub fn from_model_config(cfg: &ModelConfig, mal_bias_prior: bool, seed: u64) -> Result<Self> {
+        cfg.validate()?;
+        if cfg.is_v2() {
+            return Self::from_seed(&FoloV2Config::from_model_config(cfg)?, mal_bias_prior, seed);
+        }
+        let s = Scaling::of(cfg);
+        let in_channels = [s.ch(512), s.ch(512), s.ch(1024)];
+        let reg_max = cfg.reg_max as usize;
+        let [_, c_box] = Detect::box_widths(s.ch(256), reg_max, cfg.compact_box);
+        let c_cls = Detect::cls_width(s.ch(256), cfg.num_classes, cfg.cls_channels);
+        let mut rng = Rng::seed(seed ^ AUX_HEAD_SEED_SALT);
+        let mut init_ctx = Init { rng: &mut rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum };
+        let levels = std::array::from_fn(|i| AuxBackboneLevel {
+            box_branch: AuxBranch::new(in_channels[i], c_box, 4 * reg_max, &mut init_ctx),
+            cls_branch: AuxBranch::new(in_channels[i], c_cls, cfg.num_classes, &mut init_ctx),
+            stride: cfg.strides[i],
+        });
+        let head =
+            Self { levels, in_channels, c_box, c_cls, reg_max, num_classes: cfg.num_classes, mal_bias_prior };
+        head.reset_priors()?;
+        Ok(head)
     }
 
     fn cls_prior(&self, stride: u32) -> f32 {
@@ -310,6 +338,53 @@ mod tests {
         for (name, p) in aux.named_parameters() {
             let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
             assert!(g.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()), "non-finite grad for {name}");
+        }
+    }
+
+    #[test]
+    fn aux_head_v1_compact_backbone_gradients_without_neck_flow() {
+        let mut mc = ModelConfig::new("n", 4).unwrap();
+        mc.compact_box = true;
+        mc.cls_channels = Some(80);
+        let model = crate::model::FoloModel::with_rng(mc.clone(), &mut Rng::seed(3)).unwrap();
+        let aux = AuxBackboneHead::from_model_config(&mc, false, 3).unwrap();
+        assert_eq!(aux.in_channels, model.backbone_channels());
+        assert_eq!((aux.c_box, aux.c_cls), (32, 80));
+
+        let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(5));
+        model.eval();
+        let plain = model.forward(&x).unwrap();
+        let tapped = model.forward_training_taps(&x, true).unwrap();
+        assert_eq!(plain.box_raw.to_vec::<f32>().unwrap(), tapped.output.box_raw.to_vec::<f32>().unwrap());
+        assert_eq!(plain.cls_raw.to_vec::<f32>().unwrap(), tapped.output.cls_raw.to_vec::<f32>().unwrap());
+        let cf = tapped.cross_features.expect("cross features requested");
+        assert_eq!((cf.box_feats[0].dims()[1], cf.cls_feats[0].dims()[1]), (24, 80));
+
+        model.train();
+        aux.train();
+        let taps = model.forward_training_taps(&x, false).unwrap();
+        let (out, bb_taps) = (taps.output, taps.backbone_taps);
+        let (aux_box, aux_cls) = aux.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]]).unwrap();
+        let loss = detection_loss(&aux_box, &aux_cls, &out.anchors, &tiny_targets(), &LossConfig::default())
+            .unwrap();
+        assert!(loss.is_finite());
+        let grads = loss.total.backward().unwrap();
+        let has_nonzero = |t: &Tensor| {
+            grads
+                .get(t)
+                .is_some_and(|g| g.to_vec::<f32>().unwrap().iter().any(|v| v.is_finite() && v.abs() > 1e-9))
+        };
+        assert!(has_nonzero(&model.backbone.stem.conv.weight), "v1 stem grad missing");
+        assert!(has_nonzero(&model.backbone.stage3.cv2.conv.weight), "v1 stage3 grad missing");
+        assert!(has_nonzero(&model.backbone.stage4.cv2.conv.weight), "v1 stage4 grad missing");
+        assert!(has_nonzero(&model.backbone.stage5.cv2.conv.weight), "v1 stage5 grad missing");
+        assert!(has_nonzero(&model.backbone.sppf.cv2.conv.weight), "v1 sppf grad missing");
+        assert!(has_nonzero(&model.backbone.psa.cv2.conv.weight), "v1 psa grad missing");
+        for (name, p) in model.neck.named_parameters() {
+            assert!(grads.get(&p).is_none(), "v1 neck param {name} should have no aux-only grad");
+        }
+        for (name, p) in model.head.named_parameters() {
+            assert!(grads.get(&p).is_none(), "v1 main head param {name} should have no aux-only grad");
         }
     }
 

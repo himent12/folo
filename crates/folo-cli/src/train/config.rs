@@ -384,8 +384,8 @@ mod tests {
             &[],
         );
         assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6 && cleared.aux_head_gain == 0.0);
-        let v1_bad = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
-        assert!(v1_bad.validate().is_err());
+        let v1_ok = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
+        assert!(v1_ok.validate().is_ok() && (v1_ok.aux_head_gain - 0.3).abs() < 1e-6);
     }
 
     #[test]

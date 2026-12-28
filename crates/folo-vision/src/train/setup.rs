@@ -600,14 +600,9 @@ impl Trainer {
         }
         let mut aux_head = (cfg.aux_head_gain > 0.0)
             .then(|| -> Result<_> {
-                let v2 = model.as_v2().ok_or_else(|| {
-                    Error::Config(format!(
-                        "aux_head_gain ({}) applies only to folo2-* models",
-                        cfg.aux_head_gain
-                    ))
-                })?;
-                let mal = v2.config().mal_bias_prior || cfg.loss.uses_focal_bias_prior();
-                Ok(super::AuxBackboneHead::from_seed(v2.config(), mal, cfg.seed)?)
+                let mal = model.as_v2().is_some_and(|v2| v2.config().mal_bias_prior)
+                    || cfg.loss.uses_focal_bias_prior();
+                Ok(super::AuxBackboneHead::from_model_config(&mconf, mal, cfg.seed)?)
             })
             .transpose()?;
         if let Some(aux) = &mut aux_head {

@@ -125,3 +125,53 @@ fn aux_head_composes_with_dual_scale_vfm_p4_p5() {
             .any(|l| l.starts_with("epoch 1: distillation vfm ") && l.contains(" vfm_p4 "))
     );
 }
+
+#[test]
+fn v1_compact_aux_head_composes_with_cross_kd_resumes_and_has_zero_export_cost() {
+    use folo_vision::loss::DistillConfig;
+
+    let dir = TestDir::new("v1-aux-head-cross-kd");
+    let data = tiny_v2_data();
+    let teacher = crate::distill::fused_teacher(&dir, "s", 131, false);
+    let mut distill = DistillConfig::new(&teacher);
+    distill.cross_kd_gain = 0.5;
+    let cfg = TrainConfig {
+        arch: "folo-n".into(),
+        compact_box: Some(true),
+        aux_head_gain: 0.3,
+        optimizer: OptimizerChoice::Musgd,
+        lr0: 0.01,
+        seed: 13,
+        distill: Some(distill),
+        ..crate::common::tiny_v2(2, 2)
+    };
+    let (log_a, _) = super::check_training_module(
+        cfg,
+        &data,
+        &dir.join("a"),
+        &dir.join("b"),
+        "folo-n compact aux_head + CrossKD",
+        "aux_head.",
+        |t| t.aux_head().expect("AuxBackboneHead attached"),
+    );
+    assert!(log_a.iter().any(|m| m.contains("aux backbone head")));
+    assert!(log_a.iter().any(|m| m.contains("cross_kd_gain 0.5 (1x1 adapted)")));
+
+    let ckpt = dir.join("a/weights/last.folo");
+    let ckpt_file = ModelFile::open(&ckpt).unwrap();
+    assert!(!ckpt_file.names(Namespace::AuxHead).is_empty());
+    assert!(!ckpt_file.names(Namespace::DistillAdapter).is_empty());
+    assert!(!ckpt_file.names(Namespace::Ema).iter().any(|n| n.starts_with("ema.aux_head.")));
+
+    let exported = dir.join("v1_compact_exported.folo");
+    folo_nn::io::FoloFile::open(&ckpt)
+        .unwrap()
+        .export(&exported, folo_nn::io::FloatDType::F32, false)
+        .unwrap();
+    let ef = ModelFile::open(&exported).unwrap();
+    assert!(ef.names(Namespace::AuxHead).is_empty() && ef.names(Namespace::DistillAdapter).is_empty());
+    let mut ref_mc = folo_nn::io::ModelConfig::new("n", 2).unwrap();
+    ref_mc.compact_box = true;
+    let ref_model = folo_vision::FoloModel::new(ref_mc).unwrap();
+    assert_eq!(Detector::open(&exported).unwrap().num_parameters(), ref_model.num_parameters());
+}

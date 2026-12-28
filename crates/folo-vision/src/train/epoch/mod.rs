@@ -158,14 +158,13 @@ impl Trainer {
             let (det_out, student_pyramid, vfm_preds, cross_in, aux_head_raw) = {
                 let _amp = self.scaler.is_some().then(folo_core::autocast);
                 if let Some(aux_head) = &self.aux_head {
-                    let v2 = self.model.as_v2().expect("aux_head requires folo2-*");
-                    let taps = v2.forward_training_taps(&x, want_cross_kd)?;
+                    let taps = self.model.forward_training_taps(&x, want_cross_kd)?;
                     let bb_taps = taps.backbone_taps;
                     let aux_raw = aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?;
                     drop(bb_taps);
                     let cross_in = taps.cross_features.map(project_cross).transpose()?;
                     let (s_pyr, vp) = project_distill(&taps.neck_pyramid)?;
-                    (crate::model::DetectorOutput::from_v2(taps.output), s_pyr, vp, cross_in, Some(aux_raw))
+                    (taps.output, s_pyr, vp, cross_in, Some(aux_raw))
                 } else if want_cross_kd && self.teacher.is_some() {
                     let (out, pyr, cross_feats) = self.model.forward_with_pyramid_and_cross_features(&x)?;
                     let cross_in = project_cross(cross_feats)?;

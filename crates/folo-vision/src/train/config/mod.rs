@@ -645,11 +645,6 @@ impl TrainConfig {
                     && self.v2_aifi_layers.is_none()),
             "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx apply only to folo2-* models"
         );
-        check!(
-            self.aux_head_gain == 0.0 || self.is_v2(),
-            "aux_head_gain ({}) applies only to folo2-* models",
-            self.aux_head_gain
-        );
         if let Some(beta2) = m.normuon_beta2 {
             folo_nn::optim::NorMuonConfig::new(beta2)
                 .validate()
