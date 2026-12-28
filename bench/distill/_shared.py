@@ -98,22 +98,28 @@ def is_forbidden_jsonl_image(file_str: str, basename: str, val_ids: set[int], va
     )
 
 
-def detect_input_format(path: Path, *, loose: bool = False) -> str:
+def detect_input_format(path: Path) -> str:
     """Inspect a prediction file and classify it as `'coco'` or `'jsonl'`."""
     with path.open("r", encoding="utf-8-sig") as handle:
         for line in handle:
-            if not (s := line.strip()): continue
-            if s.startswith("["): return "coco"
-            if s.startswith("{") or loose:
-                try: obj = json.loads(s)
-                except json.JSONDecodeError as exc: raise ValueError(f"Unrecognized or malformed prediction file {path}: {exc}") from exc
+            if not (s := line.strip()):
+                continue
+            if s.startswith("["):
+                return "coco"
+            if s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Unrecognized or malformed prediction file {path}: {exc}") from exc
                 if isinstance(obj, dict):
-                    if loose and ("event" in obj or "boxes" in obj): return "jsonl"
                     ev = obj.get("event")
-                    if (isinstance(ev, str) and (ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS)) or (ev is None and {"file", "image", "boxes"} <= obj.keys()):
+                    if (isinstance(ev, str) and (ev == "prediction" or ev in KNOWN_NON_PREDICTION_EVENTS)) or (
+                        ev is None and {"file", "image", "boxes"} <= obj.keys()
+                    ):
                         return "jsonl"
             raise ValueError(f"Unrecognized prediction file format in {path}: expected COCO results JSON list or `folo predict --json` JSONL")
-    if loose or path.suffix.lower() == ".jsonl": return "jsonl"
+    if path.suffix.lower() == ".jsonl":
+        return "jsonl"
     raise ValueError(f"Cannot auto-detect format of empty file {path}; pass --input-format explicitly or write '[]' for empty COCO results")
 
 

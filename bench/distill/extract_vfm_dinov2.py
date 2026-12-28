@@ -22,14 +22,16 @@ DEFAULT_INPUT_SIZE, DEFAULT_GRID_H, DEFAULT_GRID_W, DEFAULT_CHANNELS, DEFAULT_PR
 def _contains_val2017(path: Path) -> bool:
     candidates = [path]
     with contextlib.suppress(OSError):
-        if (resolved := path.resolve(strict=False)) != path: candidates.append(resolved)
+        if (resolved := path.resolve(strict=False)) != path:
+            candidates.append(resolved)
     return any("val2017" in str(p).lower() or any("val2017" in part.lower() for part in p.parts) for p in candidates)
 
 
 def check_val2017_guard(paths: Iterable[Path], *, allow_val: bool = False) -> None:
     if not allow_val:
         for p in paths:
-            if _contains_val2017(p): raise ValueError(f"Refusing path containing 'val2017' to prevent validation leakage: {p}. Pass --allow-val explicitly only for non-COCO datasets.")
+            if _contains_val2017(p):
+                raise ValueError(f"Refusing path containing 'val2017' to prevent validation leakage: {p}. Pass --allow-val explicitly only for non-COCO datasets.")
 
 
 def load_val_blocklist(val_annotations: Path | None = None, val_images_dir: Path | None = None) -> set[str]:
@@ -37,7 +39,8 @@ def load_val_blocklist(val_annotations: Path | None = None, val_images_dir: Path
     if val_annotations is not None:
         stems.update(Path(str(name)).stem.lower() for im in read_json(val_annotations).get("images", []) if (name := im.get("file_name")))
     if val_images_dir is not None:
-        if not val_images_dir.is_dir(): raise FileNotFoundError(f"--val-images-dir is not a directory: {val_images_dir}")
+        if not val_images_dir.is_dir():
+            raise FileNotFoundError(f"--val-images-dir is not a directory: {val_images_dir}")
         stems.update(p.stem.lower() for p in val_images_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
     return stems
 
@@ -47,11 +50,13 @@ def discover_images(
     val_stems: set[str] | None = None, limit: int | None = None,
 ) -> list[tuple[str, Path]]:
     """Discover sorted `(rel_path, abs_path)` images under `images_dir`, enforcing val2017 leakage guards and optional limit."""
-    if not images_dir.is_dir(): raise FileNotFoundError(f"--images-dir does not exist or is not a directory: {images_dir}")
+    if not images_dir.is_dir():
+        raise FileNotFoundError(f"--images-dir does not exist or is not a directory: {images_dir}")
     check_val2017_guard([images_dir], allow_val=allow_val)
     found: list[tuple[str, Path]] = []
     for p in (images_dir.rglob("*") if recursive else images_dir.iterdir()):
-        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS: continue
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
         check_val2017_guard([p], allow_val=allow_val)
         rel = p.relative_to(images_dir).as_posix() if recursive else p.name
         if not allow_val and val_stems and p.stem.lower() in val_stems:
@@ -61,7 +66,8 @@ def discover_images(
     if limit is not None:
         if limit < 1: raise ValueError(f"--limit must be >= 1, got {limit}")
         found = found[:limit]
-    if not found: raise ValueError(f"No supported images found in {images_dir}")
+    if not found:
+        raise ValueError(f"No supported images found in {images_dir}")
     return found
 
 
@@ -151,7 +157,8 @@ class FvfmWriter:
 
     def _release_lock(self) -> None:
         if (fh := self._lock_fh) is not None:
-            self._lock_fh = None; _release_file_lock(fh)
+            self._lock_fh = None
+            _release_file_lock(fh)
             with contextlib.suppress(OSError): fh.close()
 
     def write(self, entry_name: str, feat_hwc: np.ndarray, *, normalize_tokens: bool = True) -> None:
@@ -165,13 +172,18 @@ class FvfmWriter:
     def finish(self) -> dict[str, Any]:
         if self._closed: raise RuntimeError("FvfmWriter is already finished")
         self._fh.flush(); os.fsync(self._fh.fileno()); self._fh.close(); self._closed = True
-        meta = {"version": 1, "model": self.model, "license": self.license_name, "grid_h": self.grid_h, "grid_w": self.grid_w,
-                "channels": self.channels, "dtype": "i8", "layout": "hwc", "count": len(self.files), "record_bytes": self.record_bytes, "files": self.files}
+        meta = {
+            "version": 1, "model": self.model, "license": self.license_name,
+            "grid_h": self.grid_h, "grid_w": self.grid_w, "channels": self.channels,
+            "dtype": "i8", "layout": "hwc", "count": len(self.files), "record_bytes": self.record_bytes, "files": self.files,
+        }
         self._meta_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
         try:
             (self.output_dir / "meta.json").unlink(missing_ok=True)
-            os.replace(self._bin_tmp, self.output_dir / "features.bin"); os.replace(self._meta_tmp, self.output_dir / "meta.json")
-        finally: self._release_lock()
+            os.replace(self._bin_tmp, self.output_dir / "features.bin")
+            os.replace(self._meta_tmp, self.output_dir / "meta.json")
+        finally:
+            self._release_lock()
         return meta
 
     def abort(self) -> None:
@@ -181,14 +193,18 @@ class FvfmWriter:
                 with contextlib.suppress(OSError): self._fh.close()
             for p in (self._bin_tmp, self._meta_tmp):
                 with contextlib.suppress(OSError): p.unlink(missing_ok=True)
-        finally: self._release_lock()
+        finally:
+            self._release_lock()
 
 
 def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
     meta = read_json(Path(bank_dir) / "meta.json")
-    if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc": raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
-    count, rec_bytes = int(meta["count"]), int(meta["record_bytes"])
-    if not (0 <= slot < count): raise IndexError(f"Slot {slot} out of range [0, {count})")
+    if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc":
+        raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
+    count = int(meta["count"])
+    if not (0 <= slot < count):
+        raise IndexError(f"Slot {slot} out of range [0, {count})")
+    rec_bytes = int(meta["record_bytes"])
     with (Path(bank_dir) / "features.bin").open("rb") as f:
         f.seek(slot * rec_bytes)
         return decode_fvfm_record(f.read(rec_bytes), int(meta["grid_h"]), int(meta["grid_w"]), int(meta["channels"]))
