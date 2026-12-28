@@ -267,6 +267,94 @@ fn v2_arch_overrides_and_iou_loss_gain_build_and_train() {
 }
 
 #[test]
+fn warm_start_bn_v1() {
+    let mut mc = ModelConfig::new("n", 2).unwrap();
+    mc.cls_channels = Some(80);
+    mc.compact_box = true;
+    check_warm_start_bn(mc, small_cfg(OptimizerChoice::Sgd));
+}
+
+#[test]
+fn warm_start_bn_v2() {
+    let mut mc = ModelConfig::new_v2("n", 2).unwrap();
+    mc.spd_stem = Some(false);
+    check_warm_start_bn(mc, tiny_v2_cfg());
+}
+
+fn check_warm_start_bn(mut mc: ModelConfig, mut cfg: TrainConfig) {
+    let dir = TestDir::new("warm-start-bn");
+    let path = dir.join("init.folo");
+    let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
+    mc.bn_eps = 1.0 / 1024.0;
+    mc.bn_momentum = 0.1;
+    let mut src = Detector::new(&mc).unwrap();
+    src.set_classes(data.classes.clone()).unwrap();
+    folo_nn::io::save_weights(&path, &src.metadata().unwrap(), &src).unwrap();
+    cfg.seed = 42;
+
+    // Tensor copies alone cannot check epsilon. Fold the actual layers before any optimizer step.
+    let file = ModelFile::open(&path).unwrap();
+    let (loaded, _) = Detector::from_file(&file, folo_nn::io::Purpose::Training).unwrap();
+    let expected = snap_bytes(&loaded.fused_eval_clone().unwrap(), "");
+    let trainer = trainer_with_weights(cfg.clone(), data, &path);
+    for det in [trainer.detector(), trainer.ema_detector().unwrap()] {
+        let actual = snap_bytes(&det.fused_eval_clone().unwrap(), "");
+        assert_eq!(actual.len(), expected.len());
+        for ((name, bytes), (want_name, want)) in actual.iter().zip(&expected) {
+            assert_eq!(name, want_name);
+            assert!(bytes == want, "fused tensor {name} changed at step zero");
+        }
+        assert_eq!(det.metadata().unwrap().config.bn_momentum, folo_nn::BN_MOMENTUM);
+    }
+
+    // Changing the output shape or overriding a block still transfers the BatchNorm statistics.
+    if mc.is_v2() {
+        cfg.v2_iou_head = Some(true);
+    } else {
+        cfg.compact_box = Some(false);
+    }
+    let other = synthetic_data(4, &["circle", "square", "triangle"], 32, 0.5);
+    let tuned = trainer_with_weights(cfg, other, &path);
+    for det in [tuned.detector(), tuned.ema_detector().unwrap()] {
+        let target = det.metadata().unwrap().config;
+        assert_eq!((target.num_classes, target.bn_eps), (3, mc.bn_eps));
+        if mc.is_v2() {
+            assert_eq!((target.spd_stem, target.iou_head), (Some(false), Some(true)));
+        } else {
+            assert_eq!((target.cls_channels, target.compact_box), (Some(80), false));
+        }
+    }
+}
+
+#[test]
+fn warm_start_bn_keeps_the_scratch_default() {
+    let dir = TestDir::new("warm-start-scratch");
+    let path = dir.join("init.folo");
+    let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
+    let cfg = small_cfg(OptimizerChoice::Sgd);
+    let scratch = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
+    assert_eq!(scratch.model().config().bn_eps, folo_nn::BN_EPS);
+    scratch.model().save(&path).unwrap();
+    let tuned = trainer_with_weights(cfg, data, &path);
+    assert_eq!(tuned.model().config().bn_eps, folo_nn::BN_EPS);
+}
+
+#[test]
+fn warm_start_bn_keeps_defaults_for_other_scales_and_families() {
+    let dir = TestDir::new("warm-start-defaults");
+    let path = dir.join("init.folo");
+    let data = synthetic_data(4, &["circle", "square"], 31, 0.5);
+    let mut mc = ModelConfig::new("n", 2).unwrap();
+    mc.bn_eps = 0.0002;
+    FoloModel::new(mc).unwrap().save(&path).unwrap();
+    for arch in ["folo2-n", "folo-s"] {
+        let cfg = TrainConfig { arch: arch.into(), ..small_cfg(OptimizerChoice::Sgd) };
+        let trainer = trainer_with_weights(cfg, data.clone(), &path);
+        assert_eq!(trainer.detector().metadata().unwrap().config.bn_eps, folo_nn::BN_EPS);
+    }
+}
+
+#[test]
 fn transfer_load_ema_and_bias_lr_cap_warm_start() {
     let dir = TestDir::new("transfer-ema-cap");
     let data = synthetic_data(4, &["circle", "square"], 41, 0.5);
