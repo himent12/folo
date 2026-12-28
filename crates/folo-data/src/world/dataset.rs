@@ -1,7 +1,7 @@
 //! World episode dataset abstraction supporting packed `.fep` shards and loose `frames/` layouts.
 
 use crate::dataset::Split;
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, read_string_guarded};
 use crate::image::{Image, is_image_path, probe_size, read_image};
 use crate::world::boxes::{WorldBoxSidecar, load_world_boxes};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage, locate_world};
@@ -12,17 +12,14 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// All transitions (`N - 1` steps) for one episode of length `N >= 2`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EpisodeTransitions {
-    /// Discrete actions (`N - 1` values), empty when continuous.
-    pub actions_discrete: Vec<u32>,
-    /// Continuous actions (`(N - 1) * dim` values), empty when discrete.
-    pub actions_continuous: Vec<f32>,
-    /// Optional per-step scalar rewards (`N - 1` values).
-    pub rewards: Option<Vec<f32>>,
-    /// Optional per-step [`DoneFlag`] values (`N - 1` values).
-    pub dones: Option<Vec<DoneFlag>>,
+crate::data_structs! {
+    /// All transitions (`N - 1` steps) for one episode of length `N >= 2`.
+    @plain Clone, Debug, PartialEq EpisodeTransitions {
+        pub actions_discrete: Vec<u32> => "Discrete actions (`N - 1` values), empty when continuous.",
+        pub actions_continuous: Vec<f32> => "Continuous actions (`(N - 1) * dim` values), empty when discrete.",
+        pub rewards: Option<Vec<f32>> => "Optional per-step scalar rewards (`N - 1` values).",
+        pub dones: Option<Vec<DoneFlag>> => "Optional per-step [`DoneFlag`] values (`N - 1` values).",
+    }
 }
 
 impl EpisodeTransitions {
@@ -332,8 +329,7 @@ impl WorldDataset for WorldSplitDataset {
             }
             SplitBacking::Frames { episodes } => {
                 let Some(p) = &get_checked(episodes, ep)?.meta_path else { return Ok(None) };
-                guard_io(p)?;
-                Ok(Some(std::fs::read_to_string(p).map_err(|err| DataError::io(p, err))?))
+                Ok(Some(read_string_guarded(p)?))
             }
         }
     }
@@ -342,21 +338,16 @@ impl WorldDataset for WorldSplitDataset {
     }
 }
 
-/// An opened world dataset across `train`, `val`, and `test` splits.
-#[derive(Clone)]
-pub struct LoadedWorldDataset {
-    /// Dataset root directory.
-    pub root: PathBuf,
-    /// Parsed `world.yaml` manifest.
-    pub manifest: WorldManifest,
-    /// Training split.
-    pub train: WorldSplitDataset,
-    /// Validation split.
-    pub val: WorldSplitDataset,
-    /// Test split.
-    pub test: WorldSplitDataset,
-    /// Files and directories read when opening this dataset.
-    pub sources: Vec<PathBuf>,
+crate::data_structs! {
+    /// An opened world dataset across `train`, `val`, and `test` splits.
+    @plain Clone LoadedWorldDataset {
+        pub root: PathBuf => "Dataset root directory.",
+        pub manifest: WorldManifest => "Parsed `world.yaml` manifest.",
+        pub train: WorldSplitDataset => "Training split.",
+        pub val: WorldSplitDataset => "Validation split.",
+        pub test: WorldSplitDataset => "Test split.",
+        pub sources: Vec<PathBuf> => "Files and directories read when opening this dataset.",
+    }
 }
 
 impl LoadedWorldDataset {
@@ -599,8 +590,7 @@ pub(crate) fn parse_steps_jsonl(
     has_rewards: bool,
     has_dones: bool,
 ) -> Result<EpisodeTransitions> {
-    guard_io(path)?;
-    let text = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
+    let text = read_string_guarded(path)?;
     let lines: Vec<&str> = strip_bom(&text).lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() != expected_transitions {
         bail_fmt!(
@@ -634,36 +624,24 @@ pub(crate) fn parse_steps_jsonl(
     Ok(out)
 }
 
-/// One in-memory episode for [`InMemoryWorldDataset`].
-#[derive(Clone, Debug)]
-pub struct InMemoryEpisode {
-    /// Unique episode identifier.
-    pub id: String,
-    /// Sequence of `N >= 2` RGB frames.
-    pub frames: Vec<Image>,
-    /// Transitions (`N - 1` steps).
-    pub transitions: EpisodeTransitions,
-    /// Optional JSON metadata.
-    pub meta_json: Option<String>,
-}
-
-/// In-memory [`WorldDataset`] for tests and procedural rollouts.
-#[derive(Clone, Debug)]
-pub struct InMemoryWorldDataset {
-    /// Split label.
-    pub split: Split,
-    /// Action space.
-    pub action_space: ActionSpace,
-    /// Nominal FPS.
-    pub fps: f32,
-    /// Nominal `[width, height]`.
-    pub resolution: [u32; 2],
-    /// Whether rewards are populated.
-    pub has_rewards: bool,
-    /// Whether done flags are populated.
-    pub has_dones: bool,
-    /// Episodes stored in memory.
-    pub episodes: Vec<InMemoryEpisode>,
+crate::data_structs! {
+    /// One in-memory episode for [`InMemoryWorldDataset`].
+    @plain Clone, Debug InMemoryEpisode {
+        pub id: String => "Unique episode identifier.",
+        pub frames: Vec<Image> => "Sequence of `N >= 2` RGB frames.",
+        pub transitions: EpisodeTransitions => "Transitions (`N - 1` steps).",
+        pub meta_json: Option<String> => "Optional JSON metadata.",
+    }
+    /// In-memory [`WorldDataset`] for tests and procedural rollouts.
+    @plain Clone, Debug InMemoryWorldDataset {
+        pub split: Split => "Split label.",
+        pub action_space: ActionSpace => "Action space.",
+        pub fps: f32 => "Nominal FPS.",
+        pub resolution: [u32; 2] => "Nominal `[width, height]`.",
+        pub has_rewards: bool => "Whether rewards are populated.",
+        pub has_dones: bool => "Whether done flags are populated.",
+        pub episodes: Vec<InMemoryEpisode> => "Episodes stored in memory.",
+    }
 }
 
 impl WorldDataset for InMemoryWorldDataset {

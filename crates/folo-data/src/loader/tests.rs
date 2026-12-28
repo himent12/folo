@@ -92,12 +92,10 @@ fn rfs_disabled_parity_validation_and_val_canvas_rejection() {
     let b =
         DataLoader::new(ds.clone(), LoaderConfig { repeat_factor_t: 0.0, ..default_cfg.clone() }).unwrap();
     assert_eq!((a.epoch_len(), a.batches_per_epoch(), b.epoch_len(), b.batches_per_epoch()), (36, 9, 36, 9));
-    for e in 0..3 {
-        assert_eq!(a.order(e), b.order(e));
-    }
+    (0..3).for_each(|e| assert_eq!(a.order(e), b.order(e)));
     assert_eq!(
-        a.epoch(0).map(Result::unwrap).collect::<Vec<_>>(),
-        b.epoch(0).map(Result::unwrap).collect::<Vec<_>>()
+        collect_epoch(&ds, default_cfg.clone(), 0),
+        collect_epoch(&ds, LoaderConfig { repeat_factor_t: 0.0, ..default_cfg.clone() }, 0)
     );
 
     for bad in [-0.001_f32, -1.0, 1.001, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -177,12 +175,11 @@ fn rfs_constant_epoch_distinct_duplicate_aug_worker_and_shard_parity() {
     );
 
     let flat = |batches: Vec<Batch>| {
-        let (mut px, mut idx) = (Vec::new(), Vec::new());
-        for b in batches {
+        batches.into_iter().fold((Vec::new(), Vec::new()), |(mut px, mut idx), b| {
             px.extend(b.images);
             idx.extend(b.meta.iter().map(|m| m.index));
-        }
-        (px, idx)
+            (px, idx)
+        })
     };
     let sharded: Vec<Batch> =
         (0..3).flat_map(|rank| loader_par.epoch_shard(0, rank, 3).unwrap()).map(Result::unwrap).collect();
@@ -281,7 +278,6 @@ fn rfs_composes_with_vfm_p4_target_weights_multi_scale_and_drop_last() {
             assert!(tw.iter().all(|&w| w > 0.0 && w <= 1.0));
         }
     }
-    let l4 = DataLoader::new(ds, LoaderConfig { workers: 4, ..base }).unwrap();
-    let b4: Vec<Batch> = l4.epoch(0).map(Result::unwrap).collect();
+    let b4 = collect_epoch(&ds, LoaderConfig { workers: 4, ..base }, 0);
     assert_eq!(b0, b4);
 }

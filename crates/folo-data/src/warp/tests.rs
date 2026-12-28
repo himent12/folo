@@ -1,9 +1,9 @@
 use super::*;
 use crate::rng::Rng;
+use crate::test_util::{pattern_img, planar_from_rgb};
 
 fn pattern(w: u32, h: u32) -> Image {
-    let data = (0..(w * h * 3) as usize).map(|i| (i * 13 % 251) as u8).collect();
-    Image { width: w, height: h, data }
+    pattern_img(w, h, |i| (i * 13 % 251) as u8)
 }
 
 /// Scale (mirrored sometimes, each axis its own) and translate, no rotation or shear: no vertical step.
@@ -237,11 +237,7 @@ fn warp_rows_fused_reverse_row_cache_and_paired_general_match_reference() {
                 let (top, bot) = ref_img.data.split_at_mut((h - 1 - y) * stride);
                 top[y * stride..(y + 1) * stride].swap_with_slice(&mut bot[..stride]);
             }
-            let area = ow as usize * oh as usize;
-            let mut want = vec![0u8; 3 * area];
-            for (i, px) in ref_img.data.as_chunks::<3>().0.iter().enumerate() {
-                (want[i], want[area + i], want[2 * area + i]) = (px[0], px[1], px[2]);
-            }
+            let (area, want) = (ow as usize * oh as usize, planar_from_rgb(&ref_img.data).0);
             let mut got = vec![0xEEu8; 3 * area];
             warp_plane_fused(&plane, &m, ow, oh, None, true, false, &mut PlanarDst::from_u8(&mut got, area));
             assert_eq!(got, want, "{ow}x{oh} {m:?}");

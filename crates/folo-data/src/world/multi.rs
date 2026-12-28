@@ -7,19 +7,16 @@ use crate::world::boxes::WorldBoxSidecar;
 use crate::world::dataset::{EpisodeTransitions, WorldDataset, impl_world_dataset_meta};
 use crate::world::types::ActionSpace;
 use crate::world::{bail_cfg, bail_fmt};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-/// How episode counts are balanced across domains in a [`MultiWorldDataset`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DomainBalanceMode {
-    /// Concatenate all domain episodes in source order without repetition.
-    #[default]
-    Concat,
-    /// Deterministically repeat shorter domain episode lists up to the largest domain episode count.
-    EqualPerDomain,
+crate::data_enums! {
+    /// How episode counts are balanced across domains in a [`MultiWorldDataset`].
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] DomainBalanceMode {
+        #[default] Concat => "Concatenate all domain episodes in source order without repetition.",
+        EqualPerDomain => "Deterministically repeat shorter domain episode lists up to the largest domain episode count.",
+    }
 }
 
 #[derive(Clone, Debug)]

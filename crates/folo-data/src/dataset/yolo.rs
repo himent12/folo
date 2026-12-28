@@ -5,9 +5,9 @@ use super::{
     Candidate, Format, IssueKind, LabelSource, LoadReport, LoadedDataset, OpenOptions, Split, build_entries,
     default_names, files_with_ext, read_classes_file,
 };
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, read_string_guarded};
 use crate::image::is_image_path;
-use crate::world::{bail_fmt, guard_io};
+use crate::world::bail_fmt;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -90,8 +90,7 @@ pub(crate) struct YoloScan {
 }
 
 pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
-    guard_io(yaml)?;
-    let text = std::fs::read_to_string(yaml).map_err(|e| DataError::io(yaml, e))?;
+    let text = read_string_guarded(yaml)?;
     let shown = crate::paths::shown(yaml);
     let v: Value = serde_yaml::from_str(strip_bom(&text))
         .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;

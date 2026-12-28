@@ -74,35 +74,20 @@ fn explicit_rotation_by_90_degrees() {
 
 #[test]
 fn box_filter_drops_tiny_thin_and_clipped_boxes() {
+    let bx = |c, xyxy, w| BBox::from_pixel_xyxy(c, xyxy, w, 100);
+    let tf = |b: &[BBox], w, m, f| transform_boxes(b, w, 100, &m, 100, 100, &f);
+    let def = BoxFilter::default();
     let boxes = [
-        BBox::from_pixel_xyxy(0, [10.0, 10.0, 50.0, 50.0], 100, 100),
-        BBox::from_pixel_xyxy(1, [10.0, 60.0, 11.5, 90.0], 100, 100),
-        BBox::from_pixel_xyxy(2, [96.0, 10.0, 140.0, 50.0], 200, 100),
+        bx(0, [10.0, 10.0, 50.0, 50.0], 100),
+        bx(1, [10.0, 60.0, 11.5, 90.0], 100),
+        bx(2, [96.0, 10.0, 140.0, 50.0], 200),
     ];
-    let out =
-        transform_boxes(&boxes[..2], 100, 100, &Affine::translate(4.0, 0.0), 100, 100, &BoxFilter::default());
+    let out = tf(&boxes[..2], 100, Affine::translate(4.0, 0.0), def);
     assert_eq!((out.len(), out[0].class), (1, 0));
-    assert!(
-        transform_boxes(&boxes[2..], 200, 100, &Affine::IDENTITY, 100, 100, &BoxFilter::default()).is_empty()
-    );
-    let small = [BBox::from_pixel_xyxy(0, [0.0, 0.0, 15.0, 15.0], 100, 100)];
-    assert!(
-        transform_boxes(&small, 100, 100, &Affine::scale(0.1, 0.1), 100, 100, &BoxFilter::default())
-            .is_empty()
-    );
-    let thin = [BBox::from_pixel_xyxy(0, [0.0, 0.0, 99.0, 3.0], 100, 100)];
-    assert!(
-        transform_boxes(
-            &thin,
-            100,
-            100,
-            &Affine::IDENTITY,
-            100,
-            100,
-            &BoxFilter { max_aspect: 20.0, ..Default::default() }
-        )
-        .is_empty()
-    );
+    assert!(tf(&boxes[2..], 200, Affine::IDENTITY, def).is_empty());
+    assert!(tf(&[bx(0, [0.0, 0.0, 15.0, 15.0], 100)], 100, Affine::scale(0.1, 0.1), def).is_empty());
+    let thin = [bx(0, [0.0, 0.0, 99.0, 3.0], 100)];
+    assert!(tf(&thin, 100, Affine::IDENTITY, BoxFilter { max_aspect: 20.0, ..def }).is_empty());
 }
 
 #[test]
@@ -290,46 +275,31 @@ fn edge_sizes_empty_labels_oob_mosaic_and_formats_end_to_end() {
 
 #[test]
 fn fused_planar_loader_matches_apply_bit_exact() {
-    let ds1 = in_mem_ds(
-        (0..6).map(|k| random_rect_sample(200 + k, 150 + 17 * k as u32, 110, 4)).collect(),
-        &["a", "a", "a", "a"],
-        Split::Train,
-    );
-    let ds2 = in_mem_ds(
-        (0..6).map(|k| random_rect_sample(400 + k, 130 + 19 * k as u32, 96, 4)).collect(),
-        &["a", "a", "a", "a"],
-        Split::Train,
-    );
+    let mk_ds = |base: u64, w, dw, h| {
+        in_mem_ds(
+            (0..6).map(|k| random_rect_sample(base + k, w + dw * k as u32, h, 4)).collect(),
+            &["a", "a", "a", "a"],
+            Split::Train,
+        )
+    };
+    let (ds1, ds2) = (mk_ds(200, 150, 17, 110), mk_ds(400, 130, 19, 96));
+    let def = AugmentConfig::default();
+    let flip = AugmentConfig { flipud: 0.5, fliplr: 0.5, ..def };
+    let rot = AugmentConfig { degrees: 12.0, shear: 3.0, ..flip };
     let configs1 = [
-        AugmentConfig { mosaic: 1.0, mixup: 1.0, flipud: 0.5, fliplr: 0.5, ..Default::default() },
-        AugmentConfig { mosaic: 0.0, mixup: 1.0, flipud: 0.5, fliplr: 0.5, ..Default::default() },
-        AugmentConfig {
-            mosaic: 1.0,
-            mixup: 1.0,
-            degrees: 12.0,
-            shear: 3.0,
-            flipud: 0.5,
-            fliplr: 0.5,
-            ..Default::default()
-        },
-        AugmentConfig {
-            mosaic: 0.0,
-            mixup: 1.0,
-            degrees: 12.0,
-            shear: 3.0,
-            flipud: 0.5,
-            fliplr: 0.5,
-            ..Default::default()
-        },
+        AugmentConfig { mosaic: 1.0, mixup: 1.0, ..flip },
+        AugmentConfig { mosaic: 0.0, mixup: 1.0, ..flip },
+        AugmentConfig { mosaic: 1.0, mixup: 1.0, ..rot },
+        AugmentConfig { mosaic: 0.0, mixup: 1.0, ..rot },
     ];
     let configs2 = [
-        AugmentConfig { copy_paste: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
-        AugmentConfig { copy_paste: 1.0, mixup: 1.0, degrees: 7.0, ..Default::default() },
-        AugmentConfig { blur_prob: 1.0, fliplr: 0.5, ..Default::default() },
-        AugmentConfig { gray_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
-        AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..Default::default() },
-        AugmentConfig { mixup: 1.0, erasing_prob: 1.0, ..Default::default() },
-        AugmentConfig { mixup: 1.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..Default::default() },
+        AugmentConfig { copy_paste: 1.0, ..flip },
+        AugmentConfig { copy_paste: 1.0, mixup: 1.0, degrees: 7.0, ..def },
+        AugmentConfig { blur_prob: 1.0, fliplr: 0.5, ..def },
+        AugmentConfig { gray_prob: 1.0, ..flip },
+        AugmentConfig { erasing_prob: 1.0, ..flip },
+        AugmentConfig { mixup: 1.0, erasing_prob: 1.0, ..def },
+        AugmentConfig { mixup: 1.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..def },
         AugmentConfig {
             copy_paste: 1.0,
             mixup: 0.5,
@@ -338,17 +308,9 @@ fn fused_planar_loader_matches_apply_bit_exact() {
             erasing_prob: 0.5,
             degrees: 8.0,
             shear: 2.0,
-            fliplr: 0.5,
-            flipud: 0.5,
-            ..Default::default()
+            ..flip
         },
-        AugmentConfig {
-            mosaic: 0.0,
-            blur_prob: 1.0,
-            gray_prob: 1.0,
-            erasing_prob: 1.0,
-            ..Default::default()
-        },
+        AugmentConfig { mosaic: 0.0, blur_prob: 1.0, gray_prob: 1.0, erasing_prob: 1.0, ..def },
     ];
     for (ds, seed, configs) in [(ds1, 77u64, &configs1[..]), (ds2, 101u64, &configs2[..])] {
         for &aug in configs {
@@ -380,19 +342,14 @@ fn fused_planar_loader_matches_apply_bit_exact() {
                             .flat_map(|b| [b.class as f32, b.cx, b.cy, b.w, b.h])
                             .collect();
                         assert_f32_bits_eq(&got_boxes, &want_boxes, &format!("box bits {aug:?}"));
-                        let (off, pxs) = (k * 3 * plane, want.sample.image.data.as_chunks::<3>().0);
+                        let (off, mut ref_u8) = (k * 3 * plane, vec![0u8; 3 * plane]);
+                        for (i, px) in want.sample.image.data.as_chunks::<3>().0.iter().enumerate() {
+                            (ref_u8[i], ref_u8[plane + i], ref_u8[2 * plane + i]) = (px[0], px[1], px[2]);
+                        }
                         if u8_images {
-                            let mut ref_u8 = vec![0u8; 3 * plane];
-                            for (i, px) in pxs.iter().enumerate() {
-                                (ref_u8[i], ref_u8[plane + i], ref_u8[2 * plane + i]) = (px[0], px[1], px[2]);
-                            }
                             assert_eq!(&batch.images_u8[off..off + 3 * plane], &ref_u8[..], "u8 {aug:?}");
                         } else {
-                            let mut ref_f32 = vec![0f32; 3 * plane];
-                            for (i, px) in pxs.iter().enumerate() {
-                                (ref_f32[i], ref_f32[plane + i], ref_f32[2 * plane + i]) =
-                                    (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
-                            }
+                            let ref_f32: Vec<f32> = ref_u8.iter().map(|&u| u as f32 / 255.0).collect();
                             assert_f32_bits_eq(
                                 &batch.images[off..off + 3 * plane],
                                 &ref_f32,
@@ -438,18 +395,10 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
         &["a", "a", "a", "a"],
         Split::Train,
     );
-    let t_closed_cp = TrainTransform::train(
-        96,
-        AugmentConfig { copy_paste: 1.0, close_mosaic: 2, ..Default::default() },
-        8,
-        10,
-    );
-    let t_closed_none = TrainTransform::train(
-        96,
-        AugmentConfig { copy_paste: 0.0, close_mosaic: 2, ..Default::default() },
-        8,
-        10,
-    );
+    let closed = |copy_paste| {
+        TrainTransform::train(96, AugmentConfig { copy_paste, close_mosaic: 2, ..Default::default() }, 8, 10)
+    };
+    let (t_closed_cp, t_closed_none) = (closed(1.0), closed(0.0));
     assert!(!t_closed_cp.mosaic);
     let (mut r1, mut r2) = (Rng::new(9), Rng::new(9));
     assert_eq!(

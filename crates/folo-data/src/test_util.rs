@@ -14,6 +14,55 @@ pub(crate) fn noisy_image(seed: u64, w: u32, h: u32) -> Image {
     Image { width: w, height: h, data: noisy_bytes(seed, w as usize * h as usize * 3) }
 }
 
+/// Deterministic RGB image built by mapping byte index `i` with `f`.
+pub(crate) fn pattern_img(w: u32, h: u32, f: impl Fn(usize) -> u8) -> Image {
+    Image { width: w, height: h, data: (0..w as usize * h as usize * 3).map(f).collect() }
+}
+
+/// Deterministic RGB image built from per-pixel `(x, y) -> [r, g, b]`.
+pub(crate) fn xy_img(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Image {
+    let data = (0..h).flat_map(|y| (0..w).flat_map(|x| f(x, y)).collect::<Vec<_>>()).collect();
+    Image { width: w, height: h, data }
+}
+
+/// Converts interleaved RGB bytes into CHW planar `u8` and `f32` (`v / 255.0`) buffers.
+pub(crate) fn planar_from_rgb(rgb: &[u8]) -> (Vec<u8>, Vec<f32>) {
+    let area = rgb.len() / 3;
+    let (mut u8s, mut f32s) = (vec![0u8; 3 * area], vec![0f32; 3 * area]);
+    for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        for c in 0..3 {
+            (u8s[c * area + i], f32s[c * area + i]) = (px[c], px[c] as f32 / 255.0);
+        }
+    }
+    (u8s, f32s)
+}
+
+/// Allocates 3 equal-length planes filled with `fill`, runs `f`, and returns them.
+pub(crate) fn planes<T: Copy>(
+    w: usize,
+    fill: T,
+    f: impl FnOnce(&mut [T], &mut [T], &mut [T]),
+) -> [Vec<T>; 3] {
+    let mut p: [Vec<T>; 3] = std::array::from_fn(|_| vec![fill; w]);
+    let [r, g, b] = &mut p;
+    f(r, g, b);
+    p
+}
+
+/// Compare 3 planar `f32` slices bit-for-bit.
+#[track_caller]
+pub(crate) fn assert_planes_f32(got: &[Vec<f32>; 3], want: &[Vec<f32>; 3], ctx: &str) {
+    for c in 0..3 {
+        assert_f32_bits_eq(&got[c], &want[c], &format!("{ctx}[{c}]"));
+    }
+}
+
+/// Asserts that `f` panics.
+#[track_caller]
+pub(crate) fn assert_panics(f: impl FnOnce(), ctx: &str) {
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{ctx}");
+}
+
 /// Compare every float by its bit pattern, including the sign of zero.
 #[track_caller]
 pub(crate) fn assert_f32_bits_eq(got: &[f32], want: &[f32], ctx: &str) {

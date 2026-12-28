@@ -62,33 +62,27 @@ fn taps(dst: u32, src: u32, src_extent: f64) -> Taps {
     t
 }
 
-/// The exact sampling of [`resize_into`] for a `src_w x src_h` → `width x height` resize, so that another
-/// implementation (the GPU letterbox) can reproduce it bit for bit:
-///
-/// 1. When shrinking by 2x or more on an axis, an integer box prefilter: the source is reduced to
-///    `ceil(src_w / fx) x ceil(src_h / fy)` pixels, each channel of a pixel the rounded mean
-///    `(sum + n / 2) / n` of its `fx x fy` block (the last block on an axis may be partial; `n` counts what is
-///    there).
-/// 2. Bilinear taps on that image: destination pixel `(x, y)` mixes columns `x0[x]`, `x1[x]` with weight
-///    `wx[x]` on `x1` and rows `y0[y]`, `y1[y]` with `wy[y]` (weights in `1 / 2^RESIZE_WEIGHT_BITS`):
-///    `t = top[x0]·(1 − wx) + top[x1]·wx`, `u` likewise on the bottom row, then
-///    `(t·(1 − wy) + u·wy + 2^(2·BITS − 1)) >> (2·BITS)`, all in integers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResizePlan {
-    /// Box-prefilter factors `[fx, fy]`; `[1, 1]` means no prefilter.
-    pub prefilter: [u32; 2],
-    /// Left source column of each destination column (prefiltered pixels).
-    pub x0: Vec<u32>,
-    /// Right source column of each destination column.
-    pub x1: Vec<u32>,
-    /// Weight of `x1`, in `1 / 2^RESIZE_WEIGHT_BITS`.
-    pub wx: Vec<u32>,
-    /// Top source row of each destination row.
-    pub y0: Vec<u32>,
-    /// Bottom source row of each destination row.
-    pub y1: Vec<u32>,
-    /// Weight of `y1`, in `1 / 2^RESIZE_WEIGHT_BITS`.
-    pub wy: Vec<u32>,
+crate::data_structs! {
+    /// The exact sampling of [`resize_into`] for a `src_w x src_h` → `width x height` resize, so that another
+    /// implementation (the GPU letterbox) can reproduce it bit for bit:
+    ///
+    /// 1. When shrinking by 2x or more on an axis, an integer box prefilter: the source is reduced to
+    ///    `ceil(src_w / fx) x ceil(src_h / fy)` pixels, each channel of a pixel the rounded mean
+    ///    `(sum + n / 2) / n` of its `fx x fy` block (the last block on an axis may be partial; `n` counts what is
+    ///    there).
+    /// 2. Bilinear taps on that image: destination pixel `(x, y)` mixes columns `x0[x]`, `x1[x]` with weight
+    ///    `wx[x]` on `x1` and rows `y0[y]`, `y1[y]` with `wy[y]` (weights in `1 / 2^RESIZE_WEIGHT_BITS`):
+    ///    `t = top[x0]·(1 − wx) + top[x1]·wx`, `u` likewise on the bottom row, then
+    ///    `(t·(1 − wy) + u·wy + 2^(2·BITS − 1)) >> (2·BITS)`, all in integers.
+    @plain Clone, Debug, PartialEq, Eq ResizePlan {
+        pub prefilter: [u32; 2] => "Box-prefilter factors `[fx, fy]`; `[1, 1]` means no prefilter.",
+        pub x0: Vec<u32> => "Left source column of each destination column (prefiltered pixels).",
+        pub x1: Vec<u32> => "Right source column of each destination column.",
+        pub wx: Vec<u32> => "Weight of `x1`, in `1 / 2^RESIZE_WEIGHT_BITS`.",
+        pub y0: Vec<u32> => "Top source row of each destination row.",
+        pub y1: Vec<u32> => "Bottom source row of each destination row.",
+        pub wy: Vec<u32> => "Weight of `y1`, in `1 / 2^RESIZE_WEIGHT_BITS`.",
+    }
 }
 
 fn prefilter_grid(src_w: u32, src_h: u32, width: u32, height: u32) -> (u32, u32, u32, u32, f64, f64) {
@@ -576,9 +570,7 @@ mod tests {
     use super::*;
 
     fn pattern(w: u32, h: u32, shift: u32) -> Image {
-        let mut img = Image::new(w, h, [0; 3]);
-        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(2654435761) >> shift) as u8);
-        img
+        crate::test_util::pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> shift) as u8)
     }
 
     #[test]

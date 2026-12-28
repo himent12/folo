@@ -14,8 +14,7 @@ use crate::image::Image;
 use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, continuous_space, discrete_space, entity, impl_env_common,
-    parse_car_action, step_out,
+    Environment, clamp_vel, define_env, entity, impl_env_common, parse_car_action, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
@@ -94,23 +93,13 @@ pub(super) struct RacerState {
     pub(super) boost_pads: Vec<BoostPad>,
 }
 
-/// Interactive perspective 3D highway / circuit racer environment.
-#[derive(Clone)]
-pub struct Racer3dEnv {
-    pub(super) base: EnvBase,
-    continuous: bool,
-    pub(super) s: RacerState,
-}
+define_env!(
+    @pub Racer3dEnv, RacerState, cont = true,
+    "Interactive perspective 3D highway / circuit racer environment.",
+    "Creates a new `racer3d` environment (default: 2D continuous `[\"steer\", \"throttle\"]`; 5-way discrete if `cfg.continuous == Some(false)`)."
+);
 
 impl Racer3dEnv {
-    /// Creates a new `racer3d` environment (default: 2D continuous `["steer", "throttle"]`; 5-way discrete if `cfg.continuous == Some(false)`).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(true);
-        let mut env = Racer3dEnv { base: EnvBase::new(cfg), continuous, s: RacerState::default() };
-        env.reset(0);
-        env
-    }
-
     fn build_track(&mut self) {
         let rng = &mut self.base.rng;
         let (phase_c1, phase_c2, phase_h1, phase_h2) =
@@ -161,15 +150,7 @@ impl Racer3dEnv {
 }
 
 impl Environment for Racer3dEnv {
-    impl_env_common!("racer3d");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["steer", "throttle"], &[-1.0, -1.0], &[1.0, 1.0])
-        } else {
-            discrete_space(&["coast", "accel", "brake", "left", "right"])
-        }
-    }
+    impl_env_common!("racer3d", @render3d, disc: ["coast", "accel", "brake", "left", "right"], cont: ["steer", "throttle"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0x8ACE_83D1);
@@ -211,12 +192,9 @@ impl Environment for Racer3dEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
+        super::begin_step!(self);
         let prev_proj = self.project_road();
-        let (w_f, h_f) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w_f, h_f) = self.base.res_f32();
         let prev_player_sx = self.player_screen_x();
         let s = &mut self.s;
         s.prev_player_sx = prev_player_sx;
@@ -338,21 +316,12 @@ impl Environment for Racer3dEnv {
             }
         }
 
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
-    }
-
-    fn render(&self) -> Image {
-        self.render_frame()
-    }
-
-    fn render_boxes(&self) -> Vec<FrameBox> {
-        self.compute_render_boxes()
+        super::finish_step!(self, reward, events, done)
     }
 
     fn state_info(&self) -> StepInfo {
         let s = &self.s;
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let proj = self.project_road();
         let mut entities = Vec::with_capacity(2 + s.rivals.len() + s.boost_pads.len());
 
@@ -368,31 +337,21 @@ impl Environment for Racer3dEnv {
         ));
 
         let look = proj[7.min(DRAW_DIST)];
-        let (cp_x, cp_y) = (look.sx.clamp(0.0, w), look.sy.clamp(0.0, h));
-        let (cp_vx, cp_vy) = s.prev_cp_screen.map_or((0.0, 0.0), |(px, py)| (cp_x - px, cp_y - py));
+        let (p, v) = clamp_vel([look.sx, look.sy], [w, h], s.prev_cp_screen);
         entities.push(entity(
             1,
             "checkpoint",
-            [cp_x, cp_y],
-            [cp_vx, cp_vy],
+            p,
+            v,
             (look.rw * 0.35).clamp(2.0, w * 0.5),
             CHECKPOINT_RGB,
             true,
         ));
 
-        let mut push_road = |id, kind, z, lane_x, prev: Option<(f32, f32)>, r_mul: f32, col| {
+        let mut push_road = |id, kind, z, lane_x, prev, r_mul: f32, col| {
             if let Some((sx, sy, rw, _, _)) = self.project_on_road(&proj, z, lane_x) {
-                let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                let (vx, vy) = prev.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                entities.push(entity(
-                    id,
-                    kind,
-                    [cx, cy],
-                    [vx, vy],
-                    (rw * r_mul).clamp(1.5, w * 0.35),
-                    col,
-                    true,
-                ));
+                let (p, v) = clamp_vel([sx, sy], [w, h], prev);
+                entities.push(entity(id, kind, p, v, (rw * r_mul).clamp(1.5, w * 0.35), col, true));
             }
         };
         for rv in &s.rivals {

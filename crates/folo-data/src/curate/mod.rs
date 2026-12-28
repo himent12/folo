@@ -21,7 +21,6 @@ use crate::error::{DataError, Result, bail_cfg};
 use crate::image::probe_size;
 use crate::{Format, Split};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -29,15 +28,13 @@ pub(super) fn default_true() -> bool {
     true
 }
 
-/// How class names are matched and normalised during class remapping, subset filtering, or dataset merging.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClassNormalize {
-    /// Exact string equality (case- and whitespace-sensitive). Default.
-    #[default]
-    Exact,
-    /// Trim outer whitespace, collapse internal whitespace runs to a single space, and compare lowercase.
-    CaseAndWhitespace,
+crate::data_enums! {
+    /// How class names are matched and normalised during class remapping, subset filtering, or dataset merging.
+    #[serde(rename_all = "snake_case")]
+    [Default] ClassNormalize {
+        #[default] Exact => "Exact string equality (case- and whitespace-sensitive). Default.",
+        CaseAndWhitespace => "Trim outer whitespace, collapse internal whitespace runs to a single space, and compare lowercase.",
+    }
 }
 
 impl ClassNormalize {
@@ -62,81 +59,35 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Configuration for [`remap_classes`] / [`LoadedDataset::remap_classes`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RemapConfig {
-    /// Explicit mapping from source class name to target class name (`Some(new_name)`) or drop (`None`).
-    pub map: HashMap<String, Option<String>>,
-    /// How source and target class names are matched and unified.
-    pub normalize: ClassNormalize,
-    /// When `true`, classes absent from `map` are dropped instead of kept as-is.
-    pub drop_unmapped: bool,
-    /// When `true`, remove images that end up with zero boxes after class dropping.
-    pub drop_empty_images: bool,
-}
-
-/// Configuration for [`filter_dataset`] / [`LoadedDataset::filter`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FilterConfig {
-    /// Keep only boxes whose class name is in this whitelist (`None` keeps all classes).
-    pub include_classes: Option<Vec<String>>,
-    /// Drop boxes whose class name is in this blacklist (applied after `include_classes`).
-    pub exclude_classes: Vec<String>,
-    /// How class names in `include_classes` / `exclude_classes` are matched against `dataset.classes`.
-    pub normalize: ClassNormalize,
-    /// When `true` (default), compact `classes` to retained classes and remap box class IDs to `0..n`.
-    pub compact_classes: bool,
-    /// Keep only these splits (`None` keeps all splits: `train`, `val`, `test`).
-    pub splits: Option<Vec<Split>>,
-    /// Minimum normalised box area `w * h` in `[0.0, 1.0]` (inclusive).
-    pub min_box_area: Option<f32>,
-    /// Maximum normalised box area `w * h` in `[0.0, 1.0]` (inclusive).
-    pub max_box_area: Option<f32>,
-    /// Minimum box width in pixels (inclusive).
-    pub min_box_width_px: Option<f32>,
-    /// Minimum box height in pixels (inclusive).
-    pub min_box_height_px: Option<f32>,
-    /// Maximum box width in pixels (inclusive).
-    pub max_box_width_px: Option<f32>,
-    /// Maximum box height in pixels (inclusive).
-    pub max_box_height_px: Option<f32>,
-    /// Minimum image width in pixels (inclusive).
-    pub min_image_width: Option<u32>,
-    /// Minimum image height in pixels (inclusive).
-    pub min_image_height: Option<u32>,
-    /// Maximum image width in pixels (inclusive).
-    pub max_image_width: Option<u32>,
-    /// Maximum image height in pixels (inclusive).
-    pub max_image_height: Option<u32>,
-    /// Always probe on-disk image headers for candidates needing pixel dimensions (default `false`).
-    pub probe_image_sizes: bool,
-    /// When `true`, remove images that have zero surviving boxes after filtering.
-    pub drop_empty_images: bool,
-}
-
-impl Default for FilterConfig {
-    fn default() -> Self {
-        Self {
-            include_classes: None,
-            exclude_classes: Vec::new(),
-            normalize: ClassNormalize::Exact,
-            compact_classes: true,
-            splits: None,
-            min_box_area: None,
-            max_box_area: None,
-            min_box_width_px: None,
-            min_box_height_px: None,
-            max_box_width_px: None,
-            max_box_height_px: None,
-            min_image_width: None,
-            min_image_height: None,
-            max_image_width: None,
-            max_image_height: None,
-            probe_image_sizes: false,
-            drop_empty_images: false,
-        }
+crate::data_structs! {
+    /// Configuration for [`remap_classes`] / [`LoadedDataset::remap_classes`].
+    #[serde(default)]
+    [Default, Eq] RemapConfig {
+        pub map: HashMap<String, Option<String>> => "Explicit mapping from source class name to target class name (`Some(new_name)`) or drop (`None`).",
+        pub normalize: ClassNormalize => "How source and target class names are matched and unified.",
+        pub drop_unmapped: bool => "When `true`, classes absent from `map` are dropped instead of kept as-is.",
+        pub drop_empty_images: bool => "When `true`, remove images that end up with zero boxes after class dropping.",
+    }
+    /// Configuration for [`filter_dataset`] / [`LoadedDataset::filter`].
+    #[serde(default)]
+    @default FilterConfig {
+        pub include_classes: Option<Vec<String>> => "Keep only boxes whose class name is in this whitelist (`None` keeps all classes).",
+        pub exclude_classes: Vec<String> => "Drop boxes whose class name is in this blacklist (applied after `include_classes`).",
+        pub normalize: ClassNormalize => "How class names in `include_classes` / `exclude_classes` are matched against `dataset.classes`.",
+        pub compact_classes: bool = true => "When `true` (default), compact `classes` to retained classes and remap box class IDs to `0..n`.",
+        pub splits: Option<Vec<Split>> => "Keep only these splits (`None` keeps all splits: `train`, `val`, `test`).",
+        pub min_box_area: Option<f32> => "Minimum normalised box area `w * h` in `[0.0, 1.0]` (inclusive).",
+        pub max_box_area: Option<f32> => "Maximum normalised box area `w * h` in `[0.0, 1.0]` (inclusive).",
+        pub min_box_width_px: Option<f32> => "Minimum box width in pixels (inclusive).",
+        pub min_box_height_px: Option<f32> => "Minimum box height in pixels (inclusive).",
+        pub max_box_width_px: Option<f32> => "Maximum box width in pixels (inclusive).",
+        pub max_box_height_px: Option<f32> => "Maximum box height in pixels (inclusive).",
+        pub min_image_width: Option<u32> => "Minimum image width in pixels (inclusive).",
+        pub min_image_height: Option<u32> => "Minimum image height in pixels (inclusive).",
+        pub max_image_width: Option<u32> => "Maximum image width in pixels (inclusive).",
+        pub max_image_height: Option<u32> => "Maximum image height in pixels (inclusive).",
+        pub probe_image_sizes: bool => "Always probe on-disk image headers for candidates needing pixel dimensions (default `false`).",
+        pub drop_empty_images: bool => "When `true`, remove images that have zero surviving boxes after filtering.",
     }
 }
 
@@ -473,27 +424,15 @@ pub fn filter_dataset(dataset: &LoadedDataset, config: &FilterConfig) -> Result<
             }
             if has_px_bounds && let Some((iw, ih)) = sz {
                 let (fw, fh) = (iw as f32, ih as f32);
-                let mut write = 0usize;
-                for read in 0..boxes.len() {
-                    let b = boxes[read];
-                    if b.w.is_finite()
+                crate::augment::compact_boxes_and_weights(&mut boxes, weights.as_mut(), |_, b| {
+                    (b.w.is_finite()
                         && b.h.is_finite()
                         && b.w >= 0.0
                         && b.h >= 0.0
                         && !out_of_bounds(b.w * fw, config.min_box_width_px, config.max_box_width_px)
-                        && !out_of_bounds(b.h * fh, config.min_box_height_px, config.max_box_height_px)
-                    {
-                        boxes[write] = b;
-                        if let Some(ws) = weights.as_mut() {
-                            ws[write] = ws[read];
-                        }
-                        write += 1;
-                    }
-                }
-                boxes.truncate(write);
-                if let Some(ws) = weights.as_mut() {
-                    ws.truncate(write);
-                }
+                        && !out_of_bounds(b.h * fh, config.min_box_height_px, config.max_box_height_px))
+                    .then_some(b)
+                });
             }
             if !(config.drop_empty_images && boxes.is_empty()) {
                 kept.push(clone_entry_with(e, sz, boxes, weights.filter(|w| !w.is_empty())));

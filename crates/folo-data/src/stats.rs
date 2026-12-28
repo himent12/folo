@@ -1,20 +1,27 @@
 //! Dataset statistics, serialised as the `stats` object of `docs/API.md`.
 
 use crate::bbox::BBox;
-use serde::{Deserialize, Serialize};
 
 /// Box-size histogram edges (`sqrt(w * h)` of normalised box).
 pub const BOX_SIZE_EDGES: [f64; 8] = [0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0];
 /// Boxes-per-image histogram edges.
 pub const BOXES_PER_IMAGE_EDGES: [f64; 7] = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 
-/// A histogram with `edges.len() - 1` bins; out-of-range values clamp to the end bins.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Histogram {
-    /// Bin edges, increasing.
-    pub edges: Vec<f64>,
-    /// Count per bin.
-    pub counts: Vec<u64>,
+crate::data_structs! {
+    /// A histogram with `edges.len() - 1` bins; out-of-range values clamp to the end bins.
+    Histogram {
+        pub edges: Vec<f64> => "Bin edges, increasing.",
+        pub counts: Vec<u64> => "Count per bin.",
+    }
+    /// Label statistics for a dataset.
+    DatasetStats {
+        pub boxes: u64 => "Total boxes.",
+        pub empty_images: u64 => "Images without any box (background images).",
+        pub broken_labels: u64 => "Images skipped because their labels were malformed.",
+        pub class_counts: Vec<u64> => "Boxes per class id.",
+        pub box_size_hist: Histogram => "Distribution of `sqrt(w * h)` (normalised), see [`BOX_SIZE_EDGES`].",
+        pub boxes_per_image_hist: Histogram => "Distribution of boxes per image, see [`BOXES_PER_IMAGE_EDGES`].",
+    }
 }
 
 impl Histogram {
@@ -34,23 +41,6 @@ impl Histogram {
     pub fn total(&self) -> u64 {
         self.counts.iter().sum()
     }
-}
-
-/// Label statistics for a dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DatasetStats {
-    /// Total boxes.
-    pub boxes: u64,
-    /// Images without any box (background images).
-    pub empty_images: u64,
-    /// Images skipped because their labels were malformed.
-    pub broken_labels: u64,
-    /// Boxes per class id.
-    pub class_counts: Vec<u64>,
-    /// Distribution of `sqrt(w * h)` (normalised), see [`BOX_SIZE_EDGES`].
-    pub box_size_hist: Histogram,
-    /// Distribution of boxes per image, see [`BOXES_PER_IMAGE_EDGES`].
-    pub boxes_per_image_hist: Histogram,
 }
 
 impl DatasetStats {

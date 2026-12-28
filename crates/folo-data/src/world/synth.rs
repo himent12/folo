@@ -10,60 +10,35 @@ use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
 use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame, prepare_shards_dir};
 use crate::world::types::{Action, DoneFlag};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Configuration for [`write_world_synth`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldSynthConfig {
-    /// Built-in environment name (any entry in [`crate::world::ALL_ENV_NAMES`]).
-    pub environment: String,
-    /// Total episodes to generate across `train` and `val`.
-    pub episodes: usize,
-    /// Fraction of episodes placed in the `val` split (`[0, 1]`).
-    pub val_fraction: f32,
-    /// Frame `[width, height]` in pixels.
-    pub resolution: [u32; 2],
-    /// Nominal frames per second.
-    pub fps: f32,
-    /// Maximum steps per episode.
-    pub max_steps: u32,
-    /// Override continuous vs discrete action space (`None` uses the environment's default).
-    pub continuous: Option<bool>,
-    /// Policy driving episode rollouts.
-    pub policy: PolicyKind,
-    /// Frame encoding inside `.fep` shards.
-    pub codec: FrameCodec,
-    /// JPEG quality when `codec == FrameCodec::Jpeg`.
-    pub jpeg_quality: u8,
-    /// Target maximum shard size in bytes before rolling over to the next shard.
-    pub max_shard_bytes: u64,
-    /// Master deterministic seed.
-    pub seed: u64,
-    /// Collect per-frame entity bounding boxes and write additive `<split>_boxes.json` sidecars.
+crate::data_structs! {
+    /// Configuration for [`write_world_synth`].
     #[serde(default)]
-    pub include_boxes: bool,
-}
-
-impl Default for WorldSynthConfig {
-    fn default() -> Self {
-        WorldSynthConfig {
-            environment: "arena".into(),
-            episodes: 20,
-            val_fraction: 0.2,
-            resolution: [128, 128],
-            fps: 15.0,
-            max_steps: 64,
-            continuous: None,
-            policy: PolicyKind::default(),
-            codec: FrameCodec::RawRgb24,
-            jpeg_quality: 90,
-            max_shard_bytes: 256 * 1024 * 1024,
-            seed: 0,
-            include_boxes: false,
-        }
+    @default WorldSynthConfig {
+        pub environment: String = "arena".into() => "Built-in environment name (any entry in [`crate::world::ALL_ENV_NAMES`]).",
+        pub episodes: usize = 20 => "Total episodes to generate across `train` and `val`.",
+        pub val_fraction: f32 = 0.2 => "Fraction of episodes placed in the `val` split (`[0, 1]`).",
+        pub resolution: [u32; 2] = [128, 128] => "Frame `[width, height]` in pixels.",
+        pub fps: f32 = 15.0 => "Nominal frames per second.",
+        pub max_steps: u32 = 64 => "Maximum steps per episode.",
+        pub continuous: Option<bool> => "Override continuous vs discrete action space (`None` uses the environment's default).",
+        pub policy: PolicyKind => "Policy driving episode rollouts.",
+        pub codec: FrameCodec = FrameCodec::RawRgb24 => "Frame encoding inside `.fep` shards.",
+        pub jpeg_quality: u8 = 90 => "JPEG quality when `codec == FrameCodec::Jpeg`.",
+        pub max_shard_bytes: u64 = 256 * 1024 * 1024 => "Target maximum shard size in bytes before rolling over to the next shard.",
+        pub seed: u64 => "Master deterministic seed.",
+        @def pub include_boxes: bool => "Collect per-frame entity bounding boxes and write additive `<split>_boxes.json` sidecars.",
+    }
+    /// Summary returned by [`write_world_synth`].
+    WrittenWorldDataset {
+        pub root: PathBuf => "Root dataset directory.",
+        pub manifest_path: PathBuf => "Path to `world.yaml`.",
+        pub manifest: WorldManifest => "Written manifest.",
+        pub episodes: [usize; 2] => "Episodes written `[train, val]`.",
+        pub frames: [usize; 2] => "Total frames written `[train, val]`.",
+        pub shards: [usize; 2] => "Shards written `[train, val]`.",
     }
 }
 
@@ -97,23 +72,6 @@ impl WorldSynthConfig {
         let val = (self.episodes as f64 * self.val_fraction as f64).round() as usize;
         self.episodes - val.min(self.episodes)
     }
-}
-
-/// Summary returned by [`write_world_synth`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WrittenWorldDataset {
-    /// Root dataset directory.
-    pub root: PathBuf,
-    /// Path to `world.yaml`.
-    pub manifest_path: PathBuf,
-    /// Written manifest.
-    pub manifest: WorldManifest,
-    /// Episodes written `[train, val]`.
-    pub episodes: [usize; 2],
-    /// Total frames written `[train, val]`.
-    pub frames: [usize; 2],
-    /// Shards written `[train, val]`.
-    pub shards: [usize; 2],
 }
 
 struct GeneratedEpisode {

@@ -12,6 +12,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Resolves an entity class ID for built-in environment `env`.
+pub fn cid(env: &str, cls: &str) -> u32 {
+    folo_data::world::env_entity_classes(env).unwrap().iter().position(|&c| c == cls).unwrap() as u32
+}
+
 /// Shorthand constructor for [`FrameBox`].
 pub fn fb(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
     FrameBox { class_id, cx, cy, w, h }
@@ -101,6 +106,30 @@ pub fn write_discrete_world_manifest(
         .unwrap();
 }
 
+/// Writes one discrete episode into an open [`FepWriter`].
+pub fn write_fep_ep<W: std::io::Write + std::io::Seek>(
+    w: &mut FepWriter<W>,
+    id: &str,
+    [width, height]: [u32; 2],
+    frames: &[Vec<u8>],
+    actions_discrete: &[u32],
+    rewards: Option<&[f32]>,
+    dones: Option<&[DoneFlag]>,
+) {
+    w.write_episode(&EpisodeWrite {
+        id,
+        width,
+        height,
+        frames,
+        actions_discrete,
+        actions_continuous: &[],
+        rewards,
+        dones,
+        meta_json: None,
+    })
+    .unwrap();
+}
+
 /// Writes a discrete packed `.fep` shard and `world.yaml` under `dir/shards/train-0000.fep`.
 pub fn write_packed_train_world(
     dir: &Path,
@@ -118,18 +147,15 @@ pub fn write_packed_train_world(
         let frames: Vec<_> = images.iter().map(|img| encode_frame(img, codec, 90).unwrap()).collect();
         let n = frames.len() - 1;
         let actions: Vec<_> = (0..n).map(|i| i as u32 % count).collect();
-        w.write_episode(&EpisodeWrite {
+        write_fep_ep(
+            &mut w,
             id,
-            width: res[0],
-            height: res[1],
-            frames: &frames,
-            actions_discrete: &actions,
-            actions_continuous: &[],
-            rewards: Some(&vec![0.0; n]),
-            dones: Some(&vec![DoneFlag::Running; n]),
-            meta_json: None,
-        })
-        .unwrap();
+            res,
+            &frames,
+            &actions,
+            Some(&vec![0.0; n]),
+            Some(&vec![DoneFlag::Running; n]),
+        );
     }
     w.finish().unwrap();
     write_discrete_world_manifest(

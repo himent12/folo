@@ -1,10 +1,10 @@
 //! `world.yaml` manifest schema, parsing, validation, and auto-detection.
 
 use crate::dataset::Split;
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, read_string_guarded, write_io};
 use crate::world::types::ActionSpace;
 use crate::world::{bail_fmt, guard_io, strip_bom};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
 
 /// Canonical manifest filename at the root of a world dataset directory.
@@ -12,26 +12,20 @@ pub const WORLD_MANIFEST_FILE: &str = "world.yaml";
 /// Supported `world.yaml` format version.
 pub const WORLD_FORMAT_VERSION: u32 = 1;
 
-/// On-disk storage layout for a world episode dataset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorldStorage {
-    /// Packed `.fep` binary episode shards (`shards/<split>-XXXX.fep`).
-    Packed,
-    /// Loose episode directories (`episodes/<split>/<ep>/frames/*.png|jpg` + `steps.jsonl`).
-    Frames,
-}
-
-/// Frame encoding codec stored in `.fep` shards or loose frame folders.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrameCodec {
-    /// Uncompressed contiguous RGB24 (`width * height * 3` bytes per frame).
-    RawRgb24,
-    /// Lossless PNG bytes.
-    Png,
-    /// Lossy JPEG bytes.
-    Jpeg,
+crate::data_enums! {
+    /// On-disk storage layout for a world episode dataset.
+    #[serde(rename_all = "snake_case")]
+    [Hash] WorldStorage {
+        Packed => "Packed `.fep` binary episode shards (`shards/<split>-XXXX.fep`).",
+        Frames => "Loose episode directories (`episodes/<split>/<ep>/frames/*.png|jpg` + `steps.jsonl`).",
+    }
+    /// Frame encoding codec stored in `.fep` shards or loose frame folders.
+    #[serde(rename_all = "snake_case")]
+    [Hash] FrameCodec {
+        RawRgb24 => "Uncompressed contiguous RGB24 (`width * height * 3` bytes per frame).",
+        Png => "Lossless PNG bytes.",
+        Jpeg => "Lossy JPEG bytes.",
+    }
 }
 
 impl FrameCodec {
@@ -65,20 +59,34 @@ fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Re
     }
 }
 
-/// Relative shard paths (for [`WorldStorage::Packed`]) or episode directory paths (for [`WorldStorage::Frames`])
-/// per split.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldSplits {
-    /// Training split paths (relative to the dataset root).
-    #[serde(deserialize_with = "deserialize_string_or_vec")]
-    pub train: Vec<String>,
-    /// Validation split paths (relative to the dataset root).
-    #[serde(deserialize_with = "deserialize_string_or_vec", alias = "valid")]
-    pub val: Vec<String>,
-    /// Optional test split paths (relative to the dataset root).
-    #[serde(deserialize_with = "deserialize_string_or_vec")]
-    pub test: Vec<String>,
+crate::data_structs! {
+    /// Relative shard paths (for [`WorldStorage::Packed`]) or episode directory paths (for [`WorldStorage::Frames`])
+    /// per split.
+    #[serde(default)]
+    [Default, Eq] WorldSplits {
+        #[serde(deserialize_with = "deserialize_string_or_vec")] pub train: Vec<String> => "Training split paths (relative to the dataset root).",
+        #[serde(deserialize_with = "deserialize_string_or_vec", alias = "valid")] pub val: Vec<String> => "Validation split paths (relative to the dataset root).",
+        #[serde(deserialize_with = "deserialize_string_or_vec")] pub test: Vec<String> => "Optional test split paths (relative to the dataset root).",
+    }
+    /// Top-level `world.yaml` manifest describing an episode dataset.
+    WorldManifest {
+        pub format_version: u32 => "Format version (must be `1`).",
+        pub storage: WorldStorage => "Storage layout (`packed` or `frames`).",
+        pub codec: FrameCodec => "Frame codec (`raw_rgb24`, `png`, or `jpeg`).",
+        pub fps: f32 => "Nominal playback / simulation framerate in frames per second.",
+        pub resolution: [u32; 2] => "Nominal `[width, height]` frame resolution in pixels.",
+        @opt pub environment: Option<String> => "Optional source environment name (e.g. `\"arena\"`, `\"breakout\"`, `\"drive\"`).",
+        @opt pub seed: Option<u64> => "Optional generator seed.",
+        pub action_space: ActionSpace => "Action space specification.",
+        @def pub has_rewards: bool => "Whether per-step scalar rewards are stored.",
+        @def pub has_dones: bool => "Whether per-step [`crate::world::types::DoneFlag`] values are stored.",
+        @def pub splits: WorldSplits => "Per-split shard or directory paths.",
+    }
+    /// Result of locating a world dataset on disk.
+    @plain Clone, Debug, PartialEq, Eq WorldLocation {
+        pub root: PathBuf => "Root directory of the world dataset.",
+        pub manifest: PathBuf => "Path to `world.yaml` (or `world.yml`).",
+    }
 }
 
 impl WorldSplits {
@@ -106,38 +114,6 @@ impl WorldSplits {
     }
 }
 
-/// Top-level `world.yaml` manifest describing an episode dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldManifest {
-    /// Format version (must be `1`).
-    pub format_version: u32,
-    /// Storage layout (`packed` or `frames`).
-    pub storage: WorldStorage,
-    /// Frame codec (`raw_rgb24`, `png`, or `jpeg`).
-    pub codec: FrameCodec,
-    /// Nominal playback / simulation framerate in frames per second.
-    pub fps: f32,
-    /// Nominal `[width, height]` frame resolution in pixels.
-    pub resolution: [u32; 2],
-    /// Optional source environment name (e.g. `"arena"`, `"breakout"`, `"drive"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<String>,
-    /// Optional generator seed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u64>,
-    /// Action space specification.
-    pub action_space: ActionSpace,
-    /// Whether per-step scalar rewards are stored.
-    #[serde(default)]
-    pub has_rewards: bool,
-    /// Whether per-step [`crate::world::types::DoneFlag`] values are stored.
-    #[serde(default)]
-    pub has_dones: bool,
-    /// Per-split shard or directory paths.
-    #[serde(default)]
-    pub splits: WorldSplits,
-}
-
 impl WorldManifest {
     /// Parses a `world.yaml` string and validates every field.
     pub fn from_yaml_str(text: &str) -> Result<Self> {
@@ -156,15 +132,12 @@ impl WorldManifest {
 
     /// Reads and validates a `world.yaml` file (honouring [`crate::guard::check`]).
     pub fn read_from(path: &Path) -> Result<Self> {
-        guard_io(path)?;
-        let text = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
-        Self::from_yaml_str(&text)
+        Self::from_yaml_str(&read_string_guarded(path)?)
     }
 
     /// Writes this manifest to `path`.
     pub fn write_to(&self, path: &Path) -> Result<()> {
-        let yaml = self.to_yaml_string()?;
-        std::fs::write(path, yaml).map_err(|e| DataError::io(path, e))
+        write_io(path, self.to_yaml_string()?)
     }
 
     /// Validates all manifest fields.
@@ -186,15 +159,6 @@ impl WorldManifest {
         }
         self.action_space.validate()
     }
-}
-
-/// Result of locating a world dataset on disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorldLocation {
-    /// Root directory of the world dataset.
-    pub root: PathBuf,
-    /// Path to `world.yaml` (or `world.yml`).
-    pub manifest: PathBuf,
 }
 
 /// Locates a world dataset from a `world.yaml`/`world.yml` path or dataset directory.

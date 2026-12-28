@@ -76,8 +76,6 @@ pub(super) fn spawn_seq(
         .saturating_add(workers)
         .min(total.max(1))
         .max(1);
-    let ring_cap = window.next_power_of_two();
-    let ring_mask = ring_cap - 1;
     let gate = Arc::new(Gate { state: Mutex::new((0, 0)), cv: Condvar::new(), stop: AtomicBool::new(false) });
     let (sample_tx, sample_rx) = unbounded::<(usize, Result<BuiltWindow>)>();
     let (batch_tx, batch_rx) = bounded::<Result<SequenceBatch>>(prefetch);
@@ -116,38 +114,16 @@ pub(super) fn spawn_seq(
 
     let (shared_c, gate_c) = (shared.clone(), gate.clone());
     let collator_res = std::thread::Builder::new().name("folo-world-collate".into()).spawn(move || {
-        let bs = shared_c.cfg.batch_size;
-        let mut pending: Vec<Option<Result<BuiltWindow>>> = (0..ring_cap).map(|_| None).collect();
-        let mut batch_items = Vec::with_capacity(bs.min(total));
-        for b in 0..num_batches {
-            let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
-            let need = hi - lo;
-            let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
-            while ready < need {
-                let Ok((p, item)) = sample_rx.recv() else { return };
-                let slot = &mut pending[p & ring_mask];
-                debug_assert!(slot.is_none(), "duplicate window position {p}");
-                *slot = Some(item);
-                if p >= lo && p < hi {
-                    ready += 1;
-                }
-            }
-            batch_items.clear();
-            let mut first_err = None;
-            for p in lo..hi {
-                match pending[p & ring_mask].take().expect("ready slot") {
-                    Ok(w) => batch_items.push(w),
-                    Err(e) => {
-                        first_err.get_or_insert(e);
-                    }
-                }
-            }
-            let batch = first_err.map_or_else(|| Ok(collate_batch(&shared_c, &mut batch_items)), Err);
-            gate_c.advance(hi);
-            if batch_tx.send(batch).is_err() {
-                return;
-            }
-        }
+        crate::loader::run_ring_collator(
+            num_batches,
+            shared_c.cfg.batch_size,
+            total,
+            window,
+            sample_rx,
+            batch_tx,
+            |hi| gate_c.advance(hi),
+            |items| collate_batch(&shared_c, items),
+        );
     });
     match collator_res {
         Ok(collator) => {

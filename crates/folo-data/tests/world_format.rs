@@ -1,6 +1,6 @@
 mod common;
 
-use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_loose_ep};
+use common::world::{synth_frame, train_splits, write_discrete_world_manifest, write_fep_ep, write_loose_ep};
 use common::{fep_header, unpack_tar, world_manifest};
 use folo_data::world::{
     DoneFlag, EpisodeWrite, FepShard, FepWriter, FrameCodec, WORLD_MANIFEST_FILE, WorldCheckKind,
@@ -156,18 +156,7 @@ fn corrupt_fep_shards_and_manifest_mismatches_are_rejected() {
     let write_ep = |path: &std::path::Path, fill: u8, act: u32, rew: f32, done: DoneFlag, finish: bool| {
         let mut w = FepWriter::create(path, hdr).unwrap();
         let f = vec![vec![fill; 4 * 4 * 3]; 2];
-        w.write_episode(&EpisodeWrite {
-            id: "ep0",
-            width: 4,
-            height: 4,
-            frames: &f,
-            actions_discrete: &[act],
-            actions_continuous: &[],
-            rewards: Some(&[rew]),
-            dones: Some(&[done]),
-            meta_json: None,
-        })
-        .unwrap();
+        write_fep_ep(&mut w, "ep0", [4, 4], &f, &[act], Some(&[rew]), Some(&[done]));
         if finish {
             w.finish().unwrap();
         }

@@ -9,10 +9,10 @@ use super::{
 };
 use crate::image::Image;
 use crate::synthetic::math;
-use crate::world::boxes::{FrameBox, env_entity_classes};
+use crate::world::boxes::FrameBox;
 use crate::world::env::{
     PxBounds, alloc_rgb_frame, class_id_of, draw_flash_borders_u8, draw_hud_bar_u8, draw_hud_pips_u8,
-    fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8, px_range,
+    draw_hud_strip_u8, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8, px_range,
 };
 use std::f32::consts::TAU;
 
@@ -124,7 +124,7 @@ fn draw_car_sprite(
 impl Racer3dEnv {
     pub(super) fn project_road(&self) -> [ProjSeg; DRAW_DIST + 1] {
         let s = &self.s;
-        let (wf, hf) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (wf, hf) = self.base.res_f32();
         let horizon_y = hf * 0.44;
         let base_seg = (s.player_z.floor() as usize) % ROAD_SEGS;
         let seg_frac = s.player_z - s.player_z.floor();
@@ -185,7 +185,7 @@ impl Racer3dEnv {
 
     #[inline]
     fn player_car_rect(&self) -> [f32; 4] {
-        let (wf, hf) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (wf, hf) = self.base.res_f32();
         [self.player_screen_x(), hf * 0.94, (wf * 0.24).max(10.0), (hf * 0.17).max(7.0)]
     }
 
@@ -206,23 +206,20 @@ impl Racer3dEnv {
 
     pub(super) fn render_frame(&self) -> Image {
         let s = &self.s;
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let (wf, hf) = (w as f32, h as f32);
         let horizon_y = (hf * 0.44).round() as usize;
         let mut data = alloc_rgb_frame(w, h, "racer3d image size overflow");
 
         // 1. Sunset sky gradient + sun + parallax mountains & skyline.
         for y in 0..h {
-            let row = &mut data[y * w * 3..(y + 1) * w * 3];
             let col = if y < horizon_y {
                 let t = y as f32 / horizon_y.max(1) as f32;
                 lerp_rgb([24, 58, 134], [242, 148, 88], t * t)
             } else {
                 [36, 118, 54]
             };
-            for px in row.as_chunks_mut::<3>().0 {
-                *px = col;
-            }
+            data[y * w * 3..(y + 1) * w * 3].as_chunks_mut::<3>().0.fill(col);
         }
 
         // Sun disc near horizon shifted by sky parallax.
@@ -363,8 +360,7 @@ impl Racer3dEnv {
         );
 
         // 6. Minimal top HUD: integrity pips, speed bar, and lap progress bar.
-        let (hud_h, pad) = ((h / 16).max(3), (w / 32).max(2));
-        fill_rect(&mut data, dims, [0, 0, w, hud_h + 2], [12, 16, 26]);
+        let (hud_h, pad) = draw_hud_strip_u8(&mut data, dims, [12, 16, 26]);
         draw_hud_pips_u8(&mut data, dims, pad, hud_h, (w / 16).max(2), s.hp as usize, PLAYER_RGB);
 
         let (spd_x0, spd_w) = (w / 4, (w / 3).max(6));
@@ -399,11 +395,8 @@ impl Racer3dEnv {
     pub(super) fn compute_render_boxes(&self) -> Vec<FrameBox> {
         let s = &self.s;
         let res = self.base.cfg.resolution;
-        let classes = env_entity_classes("racer3d").unwrap_or(&[]);
-        if res[0] == 0 || res[1] == 0 || classes.is_empty() {
-            return Vec::new();
-        }
-        let (w, h, wf, hf) = (res[0] as usize, res[1] as usize, res[0] as f32, res[1] as f32);
+        let Some(classes) = self.base.render_box_classes("racer3d") else { return Vec::new() };
+        let ((w, h), (wf, hf)) = (self.base.res_usize(), self.base.res_f32());
         let proj = self.project_road();
         let clip_y = compute_clip_y(&proj, hf);
 

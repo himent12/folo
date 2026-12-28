@@ -6,8 +6,10 @@ pub mod sequence;
 pub mod world;
 pub mod world_dataset;
 
+use folo_data::check::{CheckOptions, CheckReport, check};
+use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
-    BBox, Dataset, FileDataset, Image, ImageFormat, LoadedDataset, Sample, Split, encode, write_image,
+    BBox, Dataset, FileDataset, Image, ImageFormat, LoadedDataset, Sample, Split, encode, open, write_image,
 };
 use folo_test_support::TestDir;
 use std::path::{Path, PathBuf};
@@ -36,6 +38,14 @@ pub fn write(path: &Path, bytes: impl AsRef<[u8]>) {
 /// Writes a `w x h` PNG filled with `color`.
 pub fn write_png(path: &Path, w: u32, h: u32, color: [u8; 3]) {
     write(path, encode(&Image::new(w, h, color), ImageFormat::Png).unwrap());
+}
+
+/// Writes identical solid `w x h` PNGs under `dir/<name>` for each name in `names`.
+pub fn write_pngs(dir: &Path, names: &[&str], (w, h): (u32, u32), color: [u8; 3]) {
+    let bytes = encode(&Image::new(w, h, color), ImageFormat::Png).unwrap();
+    for name in names {
+        write(&dir.join(name), &bytes);
+    }
 }
 
 /// Encodes and writes `img` to `path`, creating parent directories.
@@ -113,14 +123,65 @@ pub fn assert_err_contains<T: std::fmt::Debug, E: std::fmt::Display>(res: Result
     assert!(msg.contains(needle), "expected error containing {needle:?}, got: {msg}");
 }
 
+/// Writes `data.yaml` (if non-empty) plus YOLO items, then opens the dataset.
+pub fn open_yolo_ds(root: &Path, yaml: &str, items: &[YoloItem<'_>]) -> LoadedDataset {
+    write_yolo_ds(root, yaml, items);
+    open(root).unwrap()
+}
+
+/// Runs `folo_data::check::check` with default options.
+pub fn check_default(p: impl AsRef<Path>) -> CheckReport {
+    check(p, &CheckOptions::default()).unwrap()
+}
+
+/// Asserts `check` with default options reports zero issues.
+#[track_caller]
+pub fn assert_check_clean(p: impl AsRef<Path>) {
+    let rep = check_default(p);
+    assert!(rep.issues.is_empty(), "unexpected check issues: {:?}", rep.issues);
+}
+
+/// Generates `take` synthetic images from a seeded [`SyntheticDataset`].
+pub fn synth_images(images: usize, imgsz: u32, seed: u64, take: usize) -> Vec<Image> {
+    let ds =
+        SyntheticDataset::new(SyntheticConfig { images, imgsz, seed, ..Default::default() }, Split::Train)
+            .unwrap();
+    (0..take).map(|i| ds.get(i).unwrap().image).collect()
+}
+
 /// Builds a COCO image JSON object.
 pub fn cimg(id: impl Into<serde_json::Value>, f: &str, w: u32, h: u32) -> serde_json::Value {
     serde_json::json!({"id": id.into(), "file_name": f, "width": w, "height": h})
 }
 
+/// Builds a COCO annotation JSON object (`image_id`, `category_id`, `bbox`).
+pub fn cann(
+    img: impl Into<serde_json::Value>,
+    cat: impl Into<serde_json::Value>,
+    bbox: [f64; 4],
+) -> serde_json::Value {
+    serde_json::json!({"image_id": img.into(), "category_id": cat.into(), "bbox": bbox})
+}
+
+/// Builds a COCO category JSON array from `(id, name)` pairs.
+pub fn ccats(cats: &[(u64, &str)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        cats.iter().map(|&(id, name)| serde_json::json!({"id": id, "name": name})).collect(),
+    )
+}
+
 /// Writes a COCO instances JSON document.
 pub fn write_coco(p: &Path, imgs: serde_json::Value, anns: serde_json::Value, cats: serde_json::Value) {
     write_json(p, &serde_json::json!({"images": imgs, "annotations": anns, "categories": cats}));
+}
+
+/// Asserts a [`BBox`] matches `(class, [cx, cy, w, h])` within `tol`.
+#[track_caller]
+pub fn assert_box_approx(b: BBox, class: u32, [cx, cy, w, h]: [f32; 4], tol: f32) {
+    assert_eq!(b.class, class, "{b:?}");
+    for (got, want) in [(b.cx, cx), (b.cy, cy), (b.w, w), (b.h, h)] {
+        assert!((got - want).abs() < tol, "{b:?} vs [{cx}, {cy}, {w}, {h}] (tol={tol})");
+    }
 }
 
 /// Writes a Pascal VOC PNG image under `JPEGImages/` and its XML under `Annotations/`.
@@ -186,6 +247,16 @@ pub fn assert_splits_boxes_close(a: &LoadedDataset, b: &LoadedDataset, splits: &
 /// Unpacks an in-memory tar archive into `dir`.
 pub fn unpack_tar(bytes: &[u8], dir: &Path) {
     tar::Archive::new(bytes).unpack(dir).unwrap();
+}
+
+/// Asserts `check` fails on every mutated default config in `cases`.
+#[track_caller]
+pub fn assert_bad_cfgs<T: Default + std::fmt::Debug>(cases: &[fn(&mut T)], check: impl Fn(&T) -> bool) {
+    for mutate in cases {
+        let mut cfg = T::default();
+        mutate(&mut cfg);
+        assert!(check(&cfg), "expected rejection for {cfg:?}");
+    }
 }
 
 /// 64-bit FNV-1a update helper.

@@ -12,7 +12,6 @@ use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::world::dataset::WorldDataset;
 use crate::world::{bail_cfg, checked_rgb_bytes};
-use serde::{Deserialize, Serialize};
 
 /// Number of uniform bins per RGB channel (`0..=255` mapped via `val >> 4`).
 const HIST_BINS_PER_CHANNEL: usize = 16;
@@ -23,33 +22,26 @@ const MIN_ADAPTIVE_HISTORY: usize = 3;
 /// Absolute RGB L1 floor above which hard cuts bypass the adaptive motion-ratio gate.
 const HARD_CUT_L1_FLOOR: f32 = 0.55;
 
-/// Configuration for deterministic shot-boundary / scene-cut detection.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SceneCutConfig {
-    /// Minimum normalised RGB L1 frame-to-frame jump in `(0.0, 1.0]` (default `0.35`).
-    pub l1_threshold: f32,
-    /// Minimum 3×16-bin RGB colour-histogram total-variation distance in `(0.0, 1.0]` (default `0.45`).
-    ///
-    /// Requiring both L1 and histogram divergence prevents fast camera motion within the same
-    /// colour palette from false-triggering while still catching real venue or camera switches.
-    pub hist_threshold: f32,
-    /// Minimum ratio against the recent local median frame delta, finite `>= 1.0` (default `2.5`).
-    ///
-    /// Suppresses false cuts in sustained high-motion footage when enough recent history exists,
-    /// while absolute hard cuts above `max(l1_threshold, 0.55)` bypass only this adaptive ratio
-    /// gate (they still require `hist_threshold` and the `min_shot_len` cooldown).
-    pub adaptive_ratio: f32,
-    /// Minimum number of frames between consecutive detected cuts, `>= 1` (default `4`).
-    ///
-    /// Acts as a cooldown / hysteresis window to prevent consecutive cut detections during flash
-    /// frames or multi-frame dissolves.
-    pub min_shot_len: usize,
-}
-
-impl Default for SceneCutConfig {
-    fn default() -> Self {
-        SceneCutConfig { l1_threshold: 0.35, hist_threshold: 0.45, adaptive_ratio: 2.5, min_shot_len: 4 }
+crate::data_structs! {
+    /// Configuration for deterministic shot-boundary / scene-cut detection.
+    #[serde(default)]
+    @default [Copy] SceneCutConfig {
+        pub l1_threshold: f32 = 0.35 => "Minimum normalised RGB L1 frame-to-frame jump in `(0.0, 1.0]` (default `0.35`).",
+        pub hist_threshold: f32 = 0.45 => "Minimum 3×16-bin RGB colour-histogram total-variation distance in `(0.0, 1.0]` (default `0.45`). Requiring both L1 and histogram divergence prevents fast camera motion within the same colour palette from false-triggering while still catching real venue or camera switches.",
+        pub adaptive_ratio: f32 = 2.5 => "Minimum ratio against the recent local median frame delta, finite `>= 1.0` (default `2.5`). Suppresses false cuts in sustained high-motion footage when enough recent history exists, while absolute hard cuts above `max(l1_threshold, 0.55)` bypass only this adaptive ratio gate (they still require `hist_threshold` and the `min_shot_len` cooldown).",
+        pub min_shot_len: usize = 4 => "Minimum number of frames between consecutive detected cuts, `>= 1` (default `4`). Acts as a cooldown / hysteresis window to prevent consecutive cut detections during flash frames or multi-frame dissolves.",
+    }
+    /// One detected shot boundary (hard scene cut) between `frame_index - 1` and `frame_index`.
+    [Copy] SceneCut {
+        pub frame_index: usize => "0-based index of the first frame belonging to the new shot (always `>= 1`).",
+        pub l1_delta: f32 => "Normalised RGB L1 delta in `[0.0, 1.0]` across the boundary.",
+        pub hist_delta: f32 => "3×16-bin RGB histogram total-variation distance in `[0.0, 1.0]` across the boundary.",
+        pub score: f32 => "Combined cut score (`0.5 * (l1_delta + hist_delta)`) in `[0.0, 1.0]`.",
+    }
+    /// Half-open contiguous shot span `[start_frame, end_frame_exclusive)` within an episode.
+    [Copy, Eq, Hash] ShotSpan {
+        pub start_frame: usize => "Inclusive first frame index of the shot.",
+        pub end_frame_exclusive: usize => "Exclusive end frame index of the shot.",
     }
 }
 
@@ -69,28 +61,6 @@ impl SceneCutConfig {
         }
         Ok(())
     }
-}
-
-/// One detected shot boundary (hard scene cut) between `frame_index - 1` and `frame_index`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SceneCut {
-    /// 0-based index of the first frame belonging to the new shot (always `>= 1`).
-    pub frame_index: usize,
-    /// Normalised RGB L1 delta in `[0.0, 1.0]` across the boundary.
-    pub l1_delta: f32,
-    /// 3×16-bin RGB histogram total-variation distance in `[0.0, 1.0]` across the boundary.
-    pub hist_delta: f32,
-    /// Combined cut score (`0.5 * (l1_delta + hist_delta)`) in `[0.0, 1.0]`.
-    pub score: f32,
-}
-
-/// Half-open contiguous shot span `[start_frame, end_frame_exclusive)` within an episode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ShotSpan {
-    /// Inclusive first frame index of the shot.
-    pub start_frame: usize,
-    /// Exclusive end frame index of the shot.
-    pub end_frame_exclusive: usize,
 }
 
 impl ShotSpan {

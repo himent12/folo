@@ -14,7 +14,6 @@ use crate::image::{ImageFormat, Sample, write_image};
 use crate::rng::Rng;
 use raster::{Background, Canvas, Paint, Prim, bounds_of, hsv_to_rgb, luma};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,58 +21,24 @@ use std::path::{Path, PathBuf};
 /// Shape classes the generator can draw.
 pub const SHAPES: [&str; 8] = ["circle", "square", "triangle", "star", "ring", "cross", "hexagon", "heart"];
 
-/// Generator settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SyntheticConfig {
-    /// Number of images (train + val).
-    pub images: usize,
-    /// Class names, each one of [`SHAPES`]; class ids follow this order.
-    pub classes: Vec<String>,
-    /// Long side of each image in pixels.
-    pub imgsz: u32,
-    /// Seed; the same seed gives byte-identical datasets.
-    pub seed: u64,
-    /// Fewest objects in a non-empty image.
-    pub min_objects: usize,
-    /// Most objects in an image.
-    pub max_objects: usize,
-    /// Fraction of images with no objects.
-    pub empty_fraction: f32,
-    /// Fraction of objects that are small (8–28 px across).
-    pub small_fraction: f32,
-    /// Largest fraction of an earlier object's box a later object may cover (partial occlusion).
-    pub max_occlusion: f32,
-    /// Fraction of objects allowed to be partly outside the frame.
-    pub edge_fraction: f32,
-    /// Use a mix of aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2) instead of square images.
-    pub vary_aspect: bool,
-    /// Fraction of images in the validation split.
-    pub val_fraction: f32,
-    /// Sensor grain amplitude in 8-bit levels.
-    pub grain: f32,
-    /// Display names written to `data.yaml` and returned by [`Dataset::class_names`] (empty: shape names).
-    pub names: Vec<String>,
-}
-
-impl Default for SyntheticConfig {
-    fn default() -> Self {
-        SyntheticConfig {
-            images: 200,
-            classes: SHAPES[..6].iter().map(|s| s.to_string()).collect(),
-            imgsz: 640,
-            seed: 0,
-            min_objects: 1,
-            max_objects: 8,
-            empty_fraction: 0.05,
-            small_fraction: 0.2,
-            max_occlusion: 0.35,
-            edge_fraction: 0.1,
-            vary_aspect: true,
-            val_fraction: 0.2,
-            grain: 5.0,
-            names: Vec::new(),
-        }
+crate::data_structs! {
+    /// Generator settings.
+    #[serde(default)]
+    @default SyntheticConfig {
+        pub images: usize = 200 => "Number of images (train + val).",
+        pub classes: Vec<String> = SHAPES[..6].iter().map(|s| s.to_string()).collect() => "Class names, each one of [`SHAPES`]; class ids follow this order.",
+        pub imgsz: u32 = 640 => "Long side of each image in pixels.",
+        pub seed: u64 => "Seed; the same seed gives byte-identical datasets.",
+        pub min_objects: usize = 1 => "Fewest objects in a non-empty image.",
+        pub max_objects: usize = 8 => "Most objects in an image.",
+        pub empty_fraction: f32 = 0.05 => "Fraction of images with no objects.",
+        pub small_fraction: f32 = 0.2 => "Fraction of objects that are small (8–28 px across).",
+        pub max_occlusion: f32 = 0.35 => "Largest fraction of an earlier object's box a later object may cover (partial occlusion).",
+        pub edge_fraction: f32 = 0.1 => "Fraction of objects allowed to be partly outside the frame.",
+        pub vary_aspect: bool = true => "Use a mix of aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2) instead of square images.",
+        pub val_fraction: f32 = 0.2 => "Fraction of images in the validation split.",
+        pub grain: f32 = 5.0 => "Sensor grain amplitude in 8-bit levels.",
+        pub names: Vec<String> => "Display names written to `data.yaml` and returned by [`Dataset::class_names`] (empty: shape names).",
     }
 }
 
@@ -442,17 +407,14 @@ impl Dataset for SyntheticDataset {
     }
 }
 
-/// What [`write_yolo`] wrote.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WrittenDataset {
-    /// Dataset root.
-    pub root: PathBuf,
-    /// The `data.yaml` path.
-    pub yaml: PathBuf,
-    /// Images per split `[train, val]`.
-    pub splits: [usize; 2],
-    /// Total boxes written.
-    pub boxes: usize,
+crate::data_structs! {
+    /// What [`write_yolo`] wrote.
+    WrittenDataset {
+        pub root: PathBuf => "Dataset root.",
+        pub yaml: PathBuf => "The `data.yaml` path.",
+        pub splits: [usize; 2] => "Images per split `[train, val]`.",
+        pub boxes: usize => "Total boxes written.",
+    }
 }
 
 /// Writes a deterministic YOLO-format synthetic shapes dataset to `dir`.

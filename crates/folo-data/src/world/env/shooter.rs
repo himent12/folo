@@ -7,12 +7,12 @@
 //! `-2.0` ship destroyed / alien breach ([`DoneFlag::Terminated`]). Zero `libm` calls.
 
 use crate::image::Image;
-use crate::synthetic::raster::{Canvas, Prim};
-use crate::world::boxes::{FrameBox, env_entity_classes};
+use crate::synthetic::raster::Prim;
+use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, alloc_next_id, clamp_axis, clone_bg, discrete_space, dist2,
-    draw_hud_bar, empty_bg, entity, entity_paint, fill_canvas_rect, flat_paint, impl_env_common, push_box,
-    rect_centered, rect_prim, rgb_f32, step_out,
+    Environment, alloc_next_id, clamp_axis, clone_bg, define_env, dist2, draw_hud_bar, entity, entity_paint,
+    fill_canvas_rect, flat_paint, gradient_canvas, impl_env_common, push_box, rect_centered, rect_prim,
+    rgb_f32, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -67,34 +67,20 @@ struct ShooterState {
     enemy_bullets: Vec<Bullet>,
 }
 
-/// Interactive top-down Space Shooter arcade environment.
-#[derive(Clone)]
-pub struct ShooterEnv {
-    base: EnvBase,
-    s: ShooterState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg ShooterEnv, ShooterState,
+    "Interactive top-down Space Shooter arcade environment.",
+    "Creates a new `shooter` environment (discrete-only 6-way action space; `cfg.continuous` is ignored)."
+);
 
 impl ShooterEnv {
-    /// Creates a new `shooter` environment (discrete-only 6-way action space; `cfg.continuous` is ignored).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let mut env =
-            ShooterEnv { base: EnvBase::new(cfg), s: ShooterState::default(), bg_cache: empty_bg() };
-        env.reset(0);
-        env
-    }
-
     fn hud_height(&self) -> f32 {
         (self.base.cfg.resolution[1] as f32 * 0.11).max(6.0)
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
-        let mut c = Canvas::new(w, h);
-        for y in 0..h {
-            let t = y as f32 / h.max(1) as f32;
-            c.px[y * w..(y + 1) * w].fill([0.02 + 0.02 * t, 0.03 + 0.02 * t, 0.07 + 0.03 * t]);
-        }
+        let (w, h) = self.base.res_usize();
+        let mut c = gradient_canvas(w, h, [0.02, 0.03, 0.07], [0.02, 0.02, 0.03]);
         let hud_h = self.hud_height().round() as usize;
         fill_canvas_rect(&mut c, 0, 0, w, hud_h, [0.05, 0.06, 0.12]);
         fill_canvas_rect(&mut c, 0, hud_h.saturating_sub(1), w, hud_h, [0.18, 0.22, 0.34]);
@@ -110,7 +96,7 @@ impl ShooterEnv {
     }
 
     fn spawn_wave(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let alien_r = (w.min(h) * 0.044).max(2.2);
         let (left, right, top) = (w * 0.18, w * 0.82, self.hud_height() + h * 0.09);
         let (row_step, col_step) = ((h * 0.12).max(alien_r * 2.5), (right - left) / (WAVE_COLS as f32 - 1.0));
@@ -164,15 +150,11 @@ fn diamond_poly(cx: f32, cy: f32, rx: f32, ry: f32) -> Prim {
 }
 
 impl Environment for ShooterEnv {
-    impl_env_common!("shooter");
-
-    fn action_space(&self) -> ActionSpace {
-        discrete_space(&["noop", "left", "right", "fire", "left_fire", "right_fire"])
-    }
+    impl_env_common!("shooter", disc: ["noop", "left", "right", "fire", "left_fire", "right_fire"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0x5400_7E81);
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let player_x = w * 0.5 + self.base.rng.uniform(-w * 0.14, w * 0.14);
         let enemy_fire_timer = 4 + self.base.rng.below(4) as u32;
         self.s = ShooterState {
@@ -191,11 +173,8 @@ impl Environment for ShooterEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        super::begin_step!(self);
+        let (w, h) = self.base.res_f32();
         let (hud, margin) = (self.hud_height(), (w * 0.04).max(2.0));
         let (mv, want_fire) = self.parse_action(action);
         let s = &mut self.s;
@@ -324,8 +303,7 @@ impl Environment for ShooterEnv {
             s.wave += 1;
             self.spawn_wave();
         }
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, done)
     }
 
     fn render(&self) -> Image {
@@ -406,10 +384,7 @@ impl Environment for ShooterEnv {
     fn render_boxes(&self) -> Vec<FrameBox> {
         let s = &self.s;
         let res = self.base.cfg.resolution;
-        let classes = env_entity_classes(self.name()).unwrap_or(&[]);
-        if res[0] == 0 || res[1] == 0 || classes.is_empty() {
-            return Vec::new();
-        }
+        let Some(classes) = self.base.render_box_classes(self.name()) else { return Vec::new() };
         let mut boxes =
             Vec::with_capacity(1 + s.aliens.len() + s.player_bullets.len() + s.enemy_bullets.len());
         if s.lives > 0 {

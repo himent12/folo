@@ -7,7 +7,6 @@ use crate::error::Result;
 use crate::rng::mix_seed;
 use crate::world::augment::build_rgb_lut;
 use crate::world::{bail_cfg, check_closed_f32};
-use serde::{Deserialize, Serialize};
 
 const DOMAIN_RAND_SALT: u64 = 0x444F_4D41_494E_5244;
 
@@ -20,47 +19,23 @@ const ALL_BACKDROPS: [ProceduralBackdrop; 6] = [
     ProceduralBackdrop::Plain,
 ];
 
-/// Per-reset visual and geometric domain randomization settings for [`super::ProceduralEnv`].
-///
-/// When attached to [`ProceduralEnvSpec::domain_rand`], each [`super::ProceduralEnv::reset`] call
-/// deterministically samples a randomized palette, backdrop, lighting gain/white-balance, wall layout
-/// perturbation, and entity scale perturbation from the reset seed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProceduralDomainRandConfig {
-    /// Randomly choose a [`ProceduralBackdrop`] style on each reset.
-    pub randomize_backdrop: bool,
-    /// Per-channel symmetric RGB jitter amplitude (`±amp`) for `theme.background`.
-    pub bg_rgb_jitter: u8,
-    /// Per-channel symmetric RGB jitter amplitude (`±amp`) for `theme.accent`.
-    pub accent_rgb_jitter: u8,
-    /// Per-channel symmetric RGB jitter amplitude (`±amp`) for `theme.wall_color`.
-    pub wall_rgb_jitter: u8,
-    /// Per-channel symmetric RGB jitter amplitude (`±amp`) for player and entity colours.
-    pub entity_rgb_jitter: u8,
-    /// Multiplicative global lighting gain range `[min, max]` (default `[1.0, 1.0]`).
-    pub lighting_gain: [f32; 2],
-    /// Symmetric white-balance shift magnitude `d` scaling `R*(1+d), G, B*(1-d)` (default `0.0`).
-    pub color_temp_shift: f32,
-    /// Symmetric normalized position jitter applied to static walls without blocking player spawn.
-    pub wall_pos_jitter: f32,
-    /// Symmetric multiplicative radius jitter `1 ± delta` applied to entities within valid bounds.
-    pub entity_scale_jitter: f32,
-}
-
-impl Default for ProceduralDomainRandConfig {
-    fn default() -> Self {
-        Self {
-            randomize_backdrop: false,
-            bg_rgb_jitter: 0,
-            accent_rgb_jitter: 0,
-            wall_rgb_jitter: 0,
-            entity_rgb_jitter: 0,
-            lighting_gain: [1.0, 1.0],
-            color_temp_shift: 0.0,
-            wall_pos_jitter: 0.0,
-            entity_scale_jitter: 0.0,
-        }
+crate::data_structs! {
+    /// Per-reset visual and geometric domain randomization settings for [`super::ProceduralEnv`].
+    ///
+    /// When attached to [`ProceduralEnvSpec::domain_rand`], each [`super::ProceduralEnv::reset`] call
+    /// deterministically samples a randomized palette, backdrop, lighting gain/white-balance, wall layout
+    /// perturbation, and entity scale perturbation from the reset seed.
+    #[serde(default)]
+    @default ProceduralDomainRandConfig {
+        pub randomize_backdrop: bool => "Randomly choose a [`ProceduralBackdrop`] style on each reset.",
+        pub bg_rgb_jitter: u8 => "Per-channel symmetric RGB jitter amplitude (`±amp`) for `theme.background`.",
+        pub accent_rgb_jitter: u8 => "Per-channel symmetric RGB jitter amplitude (`±amp`) for `theme.accent`.",
+        pub wall_rgb_jitter: u8 => "Per-channel symmetric RGB jitter amplitude (`±amp`) for `theme.wall_color`.",
+        pub entity_rgb_jitter: u8 => "Per-channel symmetric RGB jitter amplitude (`±amp`) for player and entity colours.",
+        pub lighting_gain: [f32; 2] = [1.0, 1.0] => "Multiplicative global lighting gain range `[min, max]` (default `[1.0, 1.0]`).",
+        pub color_temp_shift: f32 => "Symmetric white-balance shift magnitude `d` scaling `R*(1+d), G, B*(1-d)` (default `0.0`).",
+        pub wall_pos_jitter: f32 => "Symmetric normalized position jitter applied to static walls without blocking player spawn.",
+        pub entity_scale_jitter: f32 => "Symmetric multiplicative radius jitter `1 ± delta` applied to entities within valid bounds.",
     }
 }
 

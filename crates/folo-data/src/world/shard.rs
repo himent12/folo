@@ -1,10 +1,10 @@
 //! `.fep` v1 binary episode shard format: streaming writer ([`FepWriter`]) and O(1) random-access reader ([`FepShard`]).
 
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, read_guarded};
 use crate::image::{Image, ImageFormat, decode, encode};
 use crate::world::manifest::FrameCodec;
 use crate::world::types::DoneFlag;
-use crate::world::{bail_cfg, bail_fmt, checked_rgb_bytes, guard_io};
+use crate::world::{bail_cfg, bail_fmt, checked_rgb_bytes};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -77,33 +77,22 @@ fn mul_u(a: usize, b: usize, msg: &str) -> Result<usize> {
     a.checked_mul(b).ok_or_else(|| ferr(msg))
 }
 
-/// Parsed 64-byte `.fep` shard header.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FepHeader {
-    /// Format version (`1`).
-    pub version: u32,
-    /// Whether episodes store per-step scalar rewards.
-    pub has_rewards: bool,
-    /// Whether episodes store per-step [`DoneFlag`] bytes.
-    pub has_dones: bool,
-    /// Whether actions are continuous (`true`) or discrete (`false`).
-    pub continuous_actions: bool,
-    /// Frame encoding codec.
-    pub codec: FrameCodec,
-    /// Discrete action count or continuous action dimension.
-    pub action_dim: u32,
-    /// Nominal frame width in pixels.
-    pub width: u32,
-    /// Nominal frame height in pixels.
-    pub height: u32,
-    /// Nominal frames per second.
-    pub fps: f32,
-    /// Number of episodes stored in this shard.
-    pub episode_count: u32,
-    /// Byte offset of the trailing `EpisodeIndex` table.
-    pub index_offset: u64,
-    /// 64-bit FNV-1a digest of `[64..EOF]` (payload blocks and trailing `EpisodeIndex`).
-    pub payload_hash: u64,
+crate::data_structs! {
+    /// Parsed 64-byte `.fep` shard header.
+    @plain Clone, Copy, Debug, PartialEq FepHeader {
+        pub version: u32 => "Format version (`1`).",
+        pub has_rewards: bool => "Whether episodes store per-step scalar rewards.",
+        pub has_dones: bool => "Whether episodes store per-step [`DoneFlag`] bytes.",
+        pub continuous_actions: bool => "Whether actions are continuous (`true`) or discrete (`false`).",
+        pub codec: FrameCodec => "Frame encoding codec.",
+        pub action_dim: u32 => "Discrete action count or continuous action dimension.",
+        pub width: u32 => "Nominal frame width in pixels.",
+        pub height: u32 => "Nominal frame height in pixels.",
+        pub fps: f32 => "Nominal frames per second.",
+        pub episode_count: u32 => "Number of episodes stored in this shard.",
+        pub index_offset: u64 => "Byte offset of the trailing `EpisodeIndex` table.",
+        pub payload_hash: u64 => "64-bit FNV-1a digest of `[64..EOF]` (payload blocks and trailing `EpisodeIndex`).",
+    }
 }
 
 impl FepHeader {
@@ -218,19 +207,15 @@ impl FepHeader {
     }
 }
 
-/// One 32-byte entry in the trailing `.fep` episode index table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EpisodeIndexEntry {
-    /// Byte offset of the episode payload block from the start of the shard.
-    pub offset: u64,
-    /// Byte length of the episode payload block.
-    pub length: u64,
-    /// Number of frames `N` in this episode (`N >= 2`).
-    pub num_frames: u32,
-    /// Episode frame width in pixels.
-    pub width: u32,
-    /// Episode frame height in pixels.
-    pub height: u32,
+crate::data_structs! {
+    /// One 32-byte entry in the trailing `.fep` episode index table.
+    @plain Clone, Copy, Debug, PartialEq, Eq EpisodeIndexEntry {
+        pub offset: u64 => "Byte offset of the episode payload block from the start of the shard.",
+        pub length: u64 => "Byte length of the episode payload block.",
+        pub num_frames: u32 => "Number of frames `N` in this episode (`N >= 2`).",
+        pub width: u32 => "Episode frame width in pixels.",
+        pub height: u32 => "Episode frame height in pixels.",
+    }
 }
 
 impl EpisodeIndexEntry {
@@ -256,27 +241,19 @@ impl EpisodeIndexEntry {
     }
 }
 
-/// In-memory episode payload ready to be written into a `.fep` shard.
-#[derive(Clone, Debug)]
-pub struct EpisodeWrite<'a> {
-    /// Unique episode identifier.
-    pub id: &'a str,
-    /// Frame width in pixels.
-    pub width: u32,
-    /// Frame height in pixels.
-    pub height: u32,
-    /// Encoded frame byte slices (length `N >= 2`; for [`FrameCodec::RawRgb24`], each must be `width * height * 3`).
-    pub frames: &'a [Vec<u8>],
-    /// Discrete actions (`N - 1` values) when `!header.continuous_actions`.
-    pub actions_discrete: &'a [u32],
-    /// Continuous actions (`(N - 1) * action_dim` values) when `header.continuous_actions`.
-    pub actions_continuous: &'a [f32],
-    /// Optional scalar rewards (`N - 1` values when `header.has_rewards`).
-    pub rewards: Option<&'a [f32]>,
-    /// Optional done flags (`N - 1` values when `header.has_dones`).
-    pub dones: Option<&'a [DoneFlag]>,
-    /// Optional UTF-8 JSON episode metadata.
-    pub meta_json: Option<&'a str>,
+crate::data_structs! {
+    /// In-memory episode payload ready to be written into a `.fep` shard.
+    @plain Clone, Debug EpisodeWrite<'a> {
+        pub id: &'a str => "Unique episode identifier.",
+        pub width: u32 => "Frame width in pixels.",
+        pub height: u32 => "Frame height in pixels.",
+        pub frames: &'a [Vec<u8>] => "Encoded frame byte slices (length `N >= 2`; for [`FrameCodec::RawRgb24`], each must be `width * height * 3`).",
+        pub actions_discrete: &'a [u32] => "Discrete actions (`N - 1` values) when `!header.continuous_actions`.",
+        pub actions_continuous: &'a [f32] => "Continuous actions (`(N - 1) * action_dim` values) when `header.continuous_actions`.",
+        pub rewards: Option<&'a [f32]> => "Optional scalar rewards (`N - 1` values when `header.has_rewards`).",
+        pub dones: Option<&'a [DoneFlag]> => "Optional done flags (`N - 1` values when `header.has_dones`).",
+        pub meta_json: Option<&'a str> => "Optional UTF-8 JSON episode metadata.",
+    }
 }
 
 /// Encodes an [`Image`] according to `codec` (using `jpeg_quality` for [`FrameCodec::Jpeg`]).
@@ -614,9 +591,7 @@ impl FepShard {
     /// Note: digest verification is opt-in via [`Self::verify_digest`] (called automatically by
     /// `check_world` when `verify_digests` is enabled).
     pub fn open(path: &Path) -> Result<Self> {
-        guard_io(path)?;
-        let raw = std::fs::read(path).map_err(|e| DataError::io(path, e))?;
-        Self::from_bytes(Arc::from(raw))
+        Self::from_bytes(Arc::from(read_guarded(path)?))
     }
 
     /// Opens a `.fep` shard from in-memory bytes.

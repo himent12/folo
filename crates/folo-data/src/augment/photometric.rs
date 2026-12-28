@@ -86,6 +86,14 @@ pub fn box_blur_3x3(img: &mut Image) {
     }
 }
 
+#[inline]
+pub(crate) fn grayscale_rgb_slice(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<3>().0 {
+        let luma = ((77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32 + 128) >> 8) as u8;
+        *px = [luma, luma, luma];
+    }
+}
+
 /// Converts `img` in place to BT.601 integer luminance grayscale: `Y = (77*R + 150*G + 29*B + 128) >> 8`, replicated
 /// across all three RGB channels.
 pub fn to_grayscale(img: &mut Image) {
@@ -94,12 +102,7 @@ pub fn to_grayscale(img: &mut Image) {
         return;
     }
     assert_image_data(img);
-    for_bands(&mut img.data[..h * stride], stride, |_, band| {
-        for px in band.as_chunks_mut::<3>().0 {
-            let luma = ((77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32 + 128) >> 8) as u8;
-            *px = [luma, luma, luma];
-        }
-    });
+    for_bands(&mut img.data[..h * stride], stride, |_, band| grayscale_rgb_slice(band));
 }
 
 /// Planned random-erasing cutout rectangles `[x0, y0, x1, y1]` (1–2 rectangles, zero heap allocations).

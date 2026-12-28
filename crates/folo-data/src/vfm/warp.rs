@@ -13,19 +13,15 @@ pub const VFM_P4_STRIDE: u32 = 16;
 /// Stride of FOLO's P5 representation (`H / 32 × W / 32`).
 pub const VFM_P5_STRIDE: u32 = 32;
 
-/// Aligned VFM target feature map and binary validity mask for one augmented sample at one stride.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VfmSample {
-    /// Contiguous `[channels, gh, gw]` `f32` L2-normalized target features (CHW).
-    pub target: Vec<f32>,
-    /// Contiguous `[gh, gw]` `f32` binary validity mask (`1.0` valid, `0.0` pad or missing image).
-    pub mask: Vec<f32>,
-    /// Feature channels `C_vfm`.
-    pub channels: usize,
-    /// Grid height (`H / stride`).
-    pub gh: usize,
-    /// Grid width (`W / stride`).
-    pub gw: usize,
+crate::data_structs! {
+    /// Aligned VFM target feature map and binary validity mask for one augmented sample at one stride.
+    @plain Clone, Debug, PartialEq VfmSample {
+        pub target: Vec<f32> => "Contiguous `[channels, gh, gw]` `f32` L2-normalized target features (CHW).",
+        pub mask: Vec<f32> => "Contiguous `[gh, gw]` `f32` binary validity mask (`1.0` valid, `0.0` pad or missing image).",
+        pub channels: usize => "Feature channels `C_vfm`.",
+        pub gh: usize => "Grid height (`H / stride`).",
+        pub gw: usize => "Grid width (`W / stride`).",
+    }
 }
 
 /// Per-sample aligned VFM target(s): P5 (`stride 32`), plus optional P4 (`stride 16`).

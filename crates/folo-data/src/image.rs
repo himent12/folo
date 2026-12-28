@@ -5,15 +5,13 @@ use crate::error::{DataError, Result};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-/// An 8-bit RGB image stored row-major, interleaved (`HWC`).
-#[derive(Clone, PartialEq, Eq)]
-pub struct Image {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// `width * height * 3` bytes, `R G B` per pixel, rows top to bottom.
-    pub data: Vec<u8>,
+crate::data_structs! {
+    /// An 8-bit RGB image stored row-major, interleaved (`HWC`).
+    @plain Clone, PartialEq, Eq Image {
+        pub width: u32 => "Width in pixels.",
+        pub height: u32 => "Height in pixels.",
+        pub data: Vec<u8> => "`width * height * 3` bytes, `R G B` per pixel, rows top to bottom.",
+    }
 }
 
 impl std::fmt::Debug for Image {
@@ -164,15 +162,13 @@ fn fill_rgb_pattern(buf: &mut [u8], fill: [u8; 3]) {
     }
 }
 
-/// An image with its boxes, as returned by [`crate::Dataset::get`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Sample {
-    /// The decoded RGB image.
-    pub image: Image,
-    /// Boxes in normalised `cx, cy, w, h`.
-    pub boxes: Vec<BBox>,
-    /// Optional per-box soft confidence scores in `(0.0, 1.0]`, aligned 1:1 with `boxes` (`None` = all `1.0`).
-    pub weights: Option<Vec<f32>>,
+crate::data_structs! {
+    /// An image with its boxes, as returned by [`crate::Dataset::get`].
+    @plain Clone, Debug, PartialEq Sample {
+        pub image: Image => "The decoded RGB image.",
+        pub boxes: Vec<BBox> => "Boxes in normalised `cx, cy, w, h`.",
+        pub weights: Option<Vec<f32>> => "Optional per-box soft confidence scores in `(0.0, 1.0]`, aligned 1:1 with `boxes` (`None` = all `1.0`).",
+    }
 }
 
 /// Image file extensions folo-data reads (lower case).
@@ -497,13 +493,12 @@ fn tiff_orientation(t: &[u8]) -> Option<u8> {
     None
 }
 
-/// Output encoding for [`encode`] / [`write_image`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageFormat {
-    /// Baseline JPEG with the given quality (1–100).
-    Jpeg(u8),
-    /// Lossless PNG.
-    Png,
+crate::data_enums! {
+    /// Output encoding for [`encode`] / [`write_image`].
+    @plain Clone, Copy, Debug, PartialEq, Eq ImageFormat {
+        Jpeg(u8) => "Baseline JPEG with the given quality (1–100).",
+        Png => "Lossless PNG.",
+    }
 }
 
 impl ImageFormat {
@@ -541,6 +536,7 @@ pub fn write_image(img: &Image, path: &Path, format: ImageFormat) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::pattern_img;
 
     fn grid() -> Image {
         let mut img = Image::new(3, 2, [0; 3]);
@@ -580,10 +576,8 @@ mod tests {
         out
     }
 
-    fn pattern_img(w: u32, h: u32, step: usize) -> Image {
-        let mut img = Image::new(w, h, [0; 3]);
-        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(step) % 251) as u8);
-        img
+    fn pat_img(w: u32, h: u32) -> Image {
+        pattern_img(w, h, |i| (i.wrapping_mul(37) % 251) as u8)
     }
 
     #[test]
@@ -613,8 +607,7 @@ mod tests {
         assert!(decode(b"not an image").is_err() && decode(&png[..png.len() / 2]).is_err());
 
         for &(w, h) in &[(1u32, 1u32), (5, 7), (31, 33), (32, 32), (97, 67), (257, 193)] {
-            let mut src = Image::new(w, h, [0; 3]);
-            src.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(2654435761) >> 11) as u8);
+            let src = pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> 11) as u8);
             for o in 1..=8u8 {
                 let want = if o == 1 {
                     src.clone()
@@ -644,7 +637,7 @@ mod tests {
             }
         }
 
-        let grad = pattern_img(64, 48, 37);
+        let grad = pat_img(64, 48);
         let jpg = encode(&grad, ImageFormat::Jpeg(90)).unwrap();
         let mut trailer = jpg.clone();
         trailer.extend_from_slice(b"trailer");
@@ -690,7 +683,7 @@ mod tests {
     #[test]
     fn fast_jpeg_png_and_pooled_decoders_match_generic() {
         use image::ExtendedColorType;
-        let img = pattern_img(61, 37, 37);
+        let img = pat_img(61, 37);
         let luma: Vec<u8> = img.data.chunks(3).map(|p| p[1]).collect();
         let mut jpegs = vec![
             encode(&img, ImageFormat::Jpeg(90)).unwrap(),
@@ -736,7 +729,7 @@ mod tests {
         let _guard = crate::buffers::TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (w, h) = (200u32, 160u32);
         let n = (w * h) as usize;
-        let big = pattern_img(w, h, 37);
+        let big = pat_img(w, h);
         let bluma: Vec<u8> = big.data.chunks(3).map(|p| p[1]).collect();
         let brgba: Vec<u8> = big.data.chunks(3).flat_map(|p| [p[0], p[1], p[2], 200]).collect();
         let jpg_rgb = encode(&big, ImageFormat::Jpeg(90)).unwrap();

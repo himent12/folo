@@ -19,20 +19,25 @@ use crate::error::{DataError, Result};
 use crate::image::{Sample, probe_size, read_image};
 use crate::stats::DatasetStats;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// A dataset split.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Split {
-    /// Training images.
-    Train,
-    /// Validation images.
-    Val,
-    /// Test images.
-    Test,
+crate::data_enums! {
+    /// A dataset split.
+    #[serde(rename_all = "lowercase")]
+    [Hash, PartialOrd, Ord] Split {
+        Train => "Training images.",
+        Val => "Validation images.",
+        Test => "Test images.",
+    }
+    /// On-disk dataset format.
+    #[serde(rename_all = "lowercase")]
+    [Default] Format {
+        #[default] Auto => "Detect from the files present.",
+        Yolo => "YOLO txt labels (`images/` + `labels/`, optional `data.yaml`).",
+        Coco => "COCO instances JSON.",
+        Voc => "Pascal VOC XML (`Annotations/*.xml`, `JPEGImages/`, optional `ImageSets/Main/*.txt`).",
+    }
 }
 
 impl Split {
@@ -48,21 +53,6 @@ impl std::fmt::Display for Split {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// On-disk dataset format.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Format {
-    /// Detect from the files present.
-    #[default]
-    Auto,
-    /// YOLO txt labels (`images/` + `labels/`, optional `data.yaml`).
-    Yolo,
-    /// COCO instances JSON.
-    Coco,
-    /// Pascal VOC XML (`Annotations/*.xml`, `JPEGImages/`, optional `ImageSets/Main/*.txt`).
-    Voc,
 }
 
 impl Format {
@@ -106,19 +96,15 @@ pub trait Dataset: Send + Sync {
     }
 }
 
-/// One image of a file-backed dataset.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ImageEntry {
-    /// Image file.
-    pub image: PathBuf,
-    /// YOLO `.txt` or Pascal VOC `.xml` label file, when there is one on disk.
-    pub label: Option<PathBuf>,
-    /// `(width, height)` after EXIF orientation, when known.
-    pub size: Option<(u32, u32)>,
-    /// Boxes in normalised `cx, cy, w, h`.
-    pub boxes: Vec<BBox>,
-    /// Optional per-box soft confidence scores in `(0.0, 1.0]`, aligned 1:1 with `boxes` (`None` = all `1.0`).
-    pub weights: Option<Vec<f32>>,
+crate::data_structs! {
+    /// One image of a file-backed dataset.
+    @plain Clone, Debug, PartialEq ImageEntry {
+        pub image: PathBuf => "Image file.",
+        pub label: Option<PathBuf> => "YOLO `.txt` or Pascal VOC `.xml` label file, when there is one on disk.",
+        pub size: Option<(u32, u32)> => "`(width, height)` after EXIF orientation, when known.",
+        pub boxes: Vec<BBox> => "Boxes in normalised `cx, cy, w, h`.",
+        pub weights: Option<Vec<f32>> => "Optional per-box soft confidence scores in `(0.0, 1.0]`, aligned 1:1 with `boxes` (`None` = all `1.0`).",
+    }
 }
 
 /// A split of an on-disk dataset (YOLO, COCO, or Pascal VOC).
@@ -174,15 +160,13 @@ impl Dataset for FileDataset {
     }
 }
 
-/// A dataset held entirely in memory.
-#[derive(Clone, Debug)]
-pub struct InMemoryDataset {
-    /// The samples.
-    pub samples: Vec<Sample>,
-    /// Class names.
-    pub classes: Vec<String>,
-    /// Split tag.
-    pub split: Split,
+crate::data_structs! {
+    /// A dataset held entirely in memory.
+    @plain Clone, Debug InMemoryDataset {
+        pub samples: Vec<Sample> => "The samples.",
+        pub classes: Vec<String> => "Class names.",
+        pub split: Split => "Split tag.",
+    }
 }
 
 impl Dataset for InMemoryDataset {
@@ -195,40 +179,30 @@ impl Dataset for InMemoryDataset {
     }
 }
 
-/// What kind of problem an [`Issue`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IssueKind {
-    /// The image file exists but cannot be decoded; skipped.
-    CorruptImage,
-    /// The image file is missing; skipped.
-    MissingImage,
-    /// The label file (or COCO annotation) is malformed; skipped.
-    BrokenLabel,
-    /// A fixable label problem (duplicate, clipped or zero-size box); kept.
-    LabelWarning,
-    /// Anything else worth knowing (missing split, size mismatch, ...).
-    Other,
+crate::data_enums! {
+    /// What kind of problem an [`Issue`] is.
+    #[serde(rename_all = "snake_case")]
+    [Hash] IssueKind {
+        CorruptImage => "The image file exists but cannot be decoded; skipped.",
+        MissingImage => "The image file is missing; skipped.",
+        BrokenLabel => "The label file (or COCO annotation) is malformed; skipped.",
+        LabelWarning => "A fixable label problem (duplicate, clipped or zero-size box); kept.",
+        Other => "Anything else worth knowing (missing split, size mismatch, ...).",
+    }
 }
 
-/// One problem found while loading.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Issue {
-    /// The kind of problem.
-    pub kind: IssueKind,
-    /// The file involved.
-    pub path: PathBuf,
-    /// Human-readable details.
-    pub message: String,
-}
-
-/// Problems found while opening a dataset. Bad images and labels are skipped rather than fatal.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LoadReport {
-    /// All issues, in discovery order.
-    pub issues: Vec<Issue>,
-    #[serde(default)]
-    skipped_label_images: usize,
+crate::data_structs! {
+    /// One problem found while loading.
+    Issue {
+        pub kind: IssueKind => "The kind of problem.",
+        pub path: PathBuf => "The file involved.",
+        pub message: String => "Human-readable details.",
+    }
+    /// Problems found while opening a dataset. Bad images and labels are skipped rather than fatal.
+    [Default] LoadReport {
+        pub issues: Vec<Issue> => "All issues, in discovery order.",
+        @def skipped_label_images: usize,
+    }
 }
 
 impl LoadReport {
@@ -259,40 +233,23 @@ impl LoadReport {
     }
 }
 
-/// Options for [`open_with`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenOptions {
-    /// Format to read; `Auto` detects it.
-    pub format: Format,
-    /// Read every image header while opening so corrupt files are skipped up front. Default `true`.
-    pub verify_images: bool,
-}
-
-impl Default for OpenOptions {
-    fn default() -> Self {
-        OpenOptions { format: Format::Auto, verify_images: true }
+crate::data_structs! {
+    /// Options for [`open_with`].
+    @default @plain Clone, Copy, Debug, PartialEq, Eq OpenOptions {
+        pub format: Format => "Format to read; `Auto` detects it.",
+        pub verify_images: bool = true => "Read every image header while opening so corrupt files are skipped up front. Default `true`.",
     }
-}
-
-/// An opened on-disk dataset: its splits, class names and load report.
-#[derive(Clone, Debug)]
-pub struct LoadedDataset {
-    /// The format that was read (never `Auto`).
-    pub format: Format,
-    /// Dataset root directory.
-    pub root: PathBuf,
-    /// Class names.
-    pub classes: Vec<String>,
-    /// Training split.
-    pub train: FileDataset,
-    /// Validation split.
-    pub val: FileDataset,
-    /// Test split (often empty).
-    pub test: FileDataset,
-    /// Problems found while loading.
-    pub report: LoadReport,
-    /// Every file and folder the dataset was read from, for change detection.
-    pub sources: Vec<PathBuf>,
+    /// An opened on-disk dataset: its splits, class names and load report.
+    @plain Clone, Debug LoadedDataset {
+        pub format: Format => "The format that was read (never `Auto`).",
+        pub root: PathBuf => "Dataset root directory.",
+        pub classes: Vec<String> => "Class names.",
+        pub train: FileDataset => "Training split.",
+        pub val: FileDataset => "Validation split.",
+        pub test: FileDataset => "Test split (often empty).",
+        pub report: LoadReport => "Problems found while loading.",
+        pub sources: Vec<PathBuf> => "Every file and folder the dataset was read from, for change detection.",
+    }
 }
 
 impl LoadedDataset {

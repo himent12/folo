@@ -13,155 +13,70 @@ use crate::world::ram_cache::WorldRamCache;
 use crate::world::types::WindowMeta;
 use collate::{SeqInner, collate_batch, spawn_seq};
 use index::{EpisodeWindowRange, WindowSpec, build_window_index, epoch_specs, validate_config};
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// How context frames before frame `0` of an episode are handled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StartPadding {
-    /// Repeat frame `0` for padded prefix slots (mask `0`, pixels from frame `0`).
-    #[default]
-    RepeatFirst,
-    /// Zero-fill padded prefix slots (`0u8` or `0.0f32`, mask `0`).
-    Zero,
-    /// Emit only unpadded windows where every context and rollout frame exists in the episode.
-    None,
-}
-
-/// How windows are sampled from episodes each epoch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowSampling {
-    /// Enumerate every valid window across all episodes.
-    #[default]
-    AllWindows,
-    /// Sample one uniformly chosen valid window per valid episode each epoch (equal weight per episode).
-    UniformEpisodes,
-}
-
-/// Float normalisation applied when `u8_frames` is `false`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrameNormalize {
-    /// Scale `u8` pixels to `[0.0, 1.0]` (`v as f32 / 255.0`).
-    #[default]
-    ZeroToOne,
-    /// Scale `u8` pixels to `[-1.0, 1.0]` (`v as f32 * (2.0 / 255.0) - 1.0`).
-    NegOneToOne,
-}
-
-/// Configuration for [`SequenceLoader`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SequenceLoaderConfig {
-    /// Sequences per batch (`B >= 1`).
-    pub batch_size: usize,
-    /// Number of context frames (`C >= 1`).
-    pub context_len: usize,
-    /// Number of future rollout frames (`K >= 1`; total frames `T = C + K`).
-    pub rollout_len: usize,
-    /// Temporal stride between consecutive frames in a window (`>= 1`).
-    pub frame_stride: usize,
-    /// Output `[width, height]` in pixels.
-    pub size: [u32; 2],
-    /// How source frames are fitted to `size`.
-    pub resize_mode: ResizeMode,
-    /// Start-of-episode context padding policy.
-    pub start_padding: StartPadding,
-    /// Window sampling policy across episodes.
-    pub sampling: WindowSampling,
-    /// Optional temporally consistent per-window augmentation.
-    pub augment: Option<SequenceAugmentConfig>,
-    /// Deliver pixels as `u8` ([`SequenceBatch::frames_u8`]) instead of `f32` ([`SequenceBatch::frames`]).
-    pub u8_frames: bool,
-    /// Float normalisation when `u8_frames` is `false`.
-    pub normalize: FrameNormalize,
-    /// Worker threads (`0` runs inline on the consumer thread; output is identical for all worker counts).
-    pub workers: usize,
-    /// Shuffle window order each epoch.
-    pub shuffle: bool,
-    /// Drop the final incomplete batch if fewer than `batch_size` windows remain.
-    pub drop_last: bool,
-    /// Master deterministic seed.
-    pub seed: u64,
-    /// Maximum finished batches buffered ahead of the consumer.
-    pub prefetch_batches: usize,
-    /// Repeat factor (`>= 1`, default `1`) applied to windows whose target step terminates
-    /// (`DoneFlag::Terminated`, `done == 1`) under [`WindowSampling::AllWindows`].
-    pub terminal_oversample: usize,
-    /// Maximum repeat factor (`1..=16`, default `1` = disabled) applied to windows containing
-    /// minority-class entity boxes under [`WindowSampling::AllWindows`] on [`crate::Split::Train`]
-    /// splits when `load_boxes` is `true` and box sidecars are present (always `1` on validation
-    /// and test splits).
-    pub rare_class_oversample: usize,
-    /// Opt-in loading of additive per-frame entity bounding boxes (`<split>_boxes.json`) into
-    /// [`SequenceBatch::frame_boxes`]. Default `false`.
-    pub load_boxes: bool,
-    /// RAM caching mode ([`CacheMode::Ram`] caches resized episodes under the shared 80% budget).
-    #[serde(skip)]
-    pub cache: CacheMode,
-}
-
-impl Default for SequenceLoaderConfig {
-    fn default() -> Self {
-        SequenceLoaderConfig {
-            batch_size: 8,
-            context_len: 4,
-            rollout_len: 4,
-            frame_stride: 1,
-            size: [128, 128],
-            resize_mode: ResizeMode::Stretch,
-            start_padding: StartPadding::RepeatFirst,
-            sampling: WindowSampling::AllWindows,
-            augment: None,
-            u8_frames: false,
-            normalize: FrameNormalize::ZeroToOne,
-            workers: if cfg!(target_arch = "wasm32") {
-                0
-            } else {
-                std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
-            },
-            shuffle: true,
-            drop_last: false,
-            seed: 0,
-            prefetch_batches: 2,
-            terminal_oversample: 1,
-            rare_class_oversample: 1,
-            load_boxes: false,
-            cache: CacheMode::None,
-        }
+crate::data_enums! {
+    /// How context frames before frame `0` of an episode are handled.
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] StartPadding {
+        #[default] RepeatFirst => "Repeat frame `0` for padded prefix slots (mask `0`, pixels from frame `0`).",
+        Zero => "Zero-fill padded prefix slots (`0u8` or `0.0f32`, mask `0`).",
+        None => "Emit only unpadded windows where every context and rollout frame exists in the episode.",
+    }
+    /// How windows are sampled from episodes each epoch.
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] WindowSampling {
+        #[default] AllWindows => "Enumerate every valid window across all episodes.",
+        UniformEpisodes => "Sample one uniformly chosen valid window per valid episode each epoch (equal weight per episode).",
+    }
+    /// Float normalisation applied when `u8_frames` is `false`.
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] FrameNormalize {
+        #[default] ZeroToOne => "Scale `u8` pixels to `[0.0, 1.0]` (`v as f32 / 255.0`).",
+        NegOneToOne => "Scale `u8` pixels to `[-1.0, 1.0]` (`v as f32 * (2.0 / 255.0) - 1.0`).",
     }
 }
 
-/// One collated batch of temporal sequence windows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SequenceBatch {
-    /// Contiguous `[B, T, 3, H, W]` float frames (empty when `u8_frames` is `true`).
-    pub frames: Vec<f32>,
-    /// Contiguous `[B, T, 3, H, W]` byte frames (empty when `u8_frames` is `false`).
-    pub frames_u8: Vec<u8>,
-    /// `[B, T, 3, H, W]`.
-    pub shape: [usize; 5],
-    /// Contiguous `[B, T - 1]` discrete actions (empty for continuous action spaces).
-    pub actions_discrete: Vec<u32>,
-    /// Contiguous `[B, T - 1, A]` continuous actions (empty for discrete action spaces).
-    pub actions_continuous: Vec<f32>,
-    /// Continuous action dimension `A` (`0` for discrete action spaces).
-    pub action_dim: usize,
-    /// Contiguous `[B, T - 1]` scalar rewards (`0.0` when absent or padded).
-    pub rewards: Vec<f32>,
-    /// Contiguous `[B, T - 1]` done flags (`0=running, 1=terminated, 2=truncated`; `0` when absent or padded).
-    pub dones: Vec<u8>,
-    /// Contiguous `[B, T]` mask (`1` = real frame, `0` = start-padded).
-    pub frame_mask: Vec<u8>,
-    /// Contiguous `[B, T - 1]` mask (`1` = valid transition, `0` = padded transition).
-    pub step_mask: Vec<u8>,
-    /// Per-window metadata (`len == B`).
-    pub meta: Vec<WindowMeta>,
-    /// Optional per-frame entity bounding boxes indexed `[batch][slot]`, populated when
-    /// [`SequenceLoaderConfig::load_boxes`] is `true` and box sidecars exist.
-    pub frame_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
+crate::data_structs! {
+    /// Configuration for [`SequenceLoader`].
+    #[serde(default)]
+    @default SequenceLoaderConfig {
+        pub batch_size: usize = 8 => "Sequences per batch (`B >= 1`).",
+        pub context_len: usize = 4 => "Number of context frames (`C >= 1`).",
+        pub rollout_len: usize = 4 => "Number of future rollout frames (`K >= 1`; total frames `T = C + K`).",
+        pub frame_stride: usize = 1 => "Temporal stride between consecutive frames in a window (`>= 1`).",
+        pub size: [u32; 2] = [128, 128] => "Output `[width, height]` in pixels.",
+        pub resize_mode: ResizeMode => "How source frames are fitted to `size`.",
+        pub start_padding: StartPadding => "Start-of-episode context padding policy.",
+        pub sampling: WindowSampling => "Window sampling policy across episodes.",
+        pub augment: Option<SequenceAugmentConfig> => "Optional temporally consistent per-window augmentation.",
+        pub u8_frames: bool => "Deliver pixels as `u8` ([`SequenceBatch::frames_u8`]) instead of `f32` ([`SequenceBatch::frames`]).",
+        pub normalize: FrameNormalize => "Float normalisation when `u8_frames` is `false`.",
+        pub workers: usize = if cfg!(target_arch = "wasm32") { 0 } else { std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) } => "Worker threads (`0` runs inline on the consumer thread; output is identical for all worker counts).",
+        pub shuffle: bool = true => "Shuffle window order each epoch.",
+        pub drop_last: bool => "Drop the final incomplete batch if fewer than `batch_size` windows remain.",
+        pub seed: u64 => "Master deterministic seed.",
+        pub prefetch_batches: usize = 2 => "Maximum finished batches buffered ahead of the consumer.",
+        pub terminal_oversample: usize = 1 => "Repeat factor (`>= 1`, default `1`) applied to windows whose target step terminates (`DoneFlag::Terminated`, `done == 1`) under [`WindowSampling::AllWindows`].",
+        pub rare_class_oversample: usize = 1 => "Maximum repeat factor (`1..=16`, default `1` = disabled) applied to windows containing minority-class entity boxes under [`WindowSampling::AllWindows`] on [`crate::Split::Train`] splits when `load_boxes` is `true` and box sidecars are present (always `1` on validation and test splits).",
+        pub load_boxes: bool => "Opt-in loading of additive per-frame entity bounding boxes (`<split>_boxes.json`) into [`SequenceBatch::frame_boxes`]. Default `false`.",
+        #[serde(skip)] pub cache: CacheMode => "RAM caching mode ([`CacheMode::Ram`] caches resized episodes under the shared 80% budget).",
+    }
+    /// One collated batch of temporal sequence windows.
+    @plain Clone, Debug, PartialEq SequenceBatch {
+        pub frames: Vec<f32> => "Contiguous `[B, T, 3, H, W]` float frames (empty when `u8_frames` is `true`).",
+        pub frames_u8: Vec<u8> => "Contiguous `[B, T, 3, H, W]` byte frames (empty when `u8_frames` is `false`).",
+        pub shape: [usize; 5] => "`[B, T, 3, H, W]`.",
+        pub actions_discrete: Vec<u32> => "Contiguous `[B, T - 1]` discrete actions (empty for continuous action spaces).",
+        pub actions_continuous: Vec<f32> => "Contiguous `[B, T - 1, A]` continuous actions (empty for discrete action spaces).",
+        pub action_dim: usize => "Continuous action dimension `A` (`0` for discrete action spaces).",
+        pub rewards: Vec<f32> => "Contiguous `[B, T - 1]` scalar rewards (`0.0` when absent or padded).",
+        pub dones: Vec<u8> => "Contiguous `[B, T - 1]` done flags (`0=running, 1=terminated, 2=truncated`; `0` when absent or padded).",
+        pub frame_mask: Vec<u8> => "Contiguous `[B, T]` mask (`1` = real frame, `0` = start-padded).",
+        pub step_mask: Vec<u8> => "Contiguous `[B, T - 1]` mask (`1` = valid transition, `0` = padded transition).",
+        pub meta: Vec<WindowMeta> => "Per-window metadata (`len == B`).",
+        pub frame_boxes: Option<Vec<Vec<Vec<FrameBox>>>> => "Optional per-frame entity bounding boxes indexed `[batch][slot]`, populated when [`SequenceLoaderConfig::load_boxes`] is `true` and box sidecars exist.",
+    }
 }
 
 impl SequenceBatch {

@@ -19,7 +19,6 @@ use crate::rng::Rng;
 use crate::synthetic::raster::Canvas;
 use crate::world::boxes::{FrameBox, entities_to_frame_boxes, env_entity_classes, rect_to_frame_box};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
-use serde::{Deserialize, Serialize};
 
 pub use procedural::{
     ContinuousControlMode, ProceduralActionBinding, ProceduralBackdrop, ProceduralContactEffect,
@@ -41,23 +40,14 @@ pub const GAME_3D_ENV_NAMES: [&str; 3] = ["fps3d", "flight3d", "racer3d"];
 pub const ALL_ENV_NAMES: [&str; 10] =
     ["arena", "breakout", "drive", "pong", "snake", "shooter", "pacman", "fps3d", "flight3d", "racer3d"];
 
-/// Shared configuration for built-in synthetic world environments.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EnvConfig {
-    /// Output frame `[width, height]` in pixels (minimum `32x32`).
-    pub resolution: [u32; 2],
-    /// Nominal frames per second.
-    pub fps: f32,
-    /// Maximum steps per episode before [`crate::world::types::DoneFlag::Truncated`].
-    pub max_steps: u32,
-    /// Override continuous (`Some(true)`) vs discrete (`Some(false)`) action space; `None` uses the env's default.
-    pub continuous: Option<bool>,
-}
-
-impl Default for EnvConfig {
-    fn default() -> Self {
-        EnvConfig { resolution: [128, 128], fps: 15.0, max_steps: 128, continuous: None }
+crate::data_structs! {
+    /// Shared configuration for built-in synthetic world environments.
+    #[serde(default)]
+    @default EnvConfig {
+        pub resolution: [u32; 2] = [128, 128] => "Output frame `[width, height]` in pixels (minimum `32x32`).",
+        pub fps: f32 = 15.0 => "Nominal frames per second.",
+        pub max_steps: u32 = 128 => "Maximum steps per episode before [`crate::world::types::DoneFlag::Truncated`].",
+        pub continuous: Option<bool> => "Override continuous (`Some(true)`) vs discrete (`Some(false)`) action space; `None` uses the env's default.",
     }
 }
 
@@ -260,6 +250,34 @@ impl EnvBase {
     pub(crate) fn step_info(&self, entities: Vec<EntityState>) -> StepInfo {
         StepInfo { step: self.step_count, score: self.score, events: self.last_events, entities }
     }
+    #[inline]
+    pub(crate) fn res_f32(&self) -> (f32, f32) {
+        (self.cfg.resolution[0] as f32, self.cfg.resolution[1] as f32)
+    }
+    #[inline]
+    pub(crate) fn res_usize(&self) -> (usize, usize) {
+        (self.cfg.resolution[0] as usize, self.cfg.resolution[1] as usize)
+    }
+    #[inline]
+    pub(crate) fn min_dim(&self) -> f32 {
+        self.cfg.resolution[0].min(self.cfg.resolution[1]) as f32
+    }
+    #[inline]
+    pub(crate) fn render_box_classes(&self, name: &str) -> Option<&'static [&'static str]> {
+        (self.cfg.resolution[0] > 0 && self.cfg.resolution[1] > 0)
+            .then(|| env_entity_classes(name))
+            .flatten()
+            .filter(|c| !c.is_empty())
+    }
+}
+
+pub(crate) fn gradient_canvas(w: usize, h: usize, base: [f32; 3], slope: [f32; 3]) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    for y in 0..h {
+        let t = y as f32 / h.max(1) as f32;
+        c.px[y * w..(y + 1) * w].fill(std::array::from_fn(|i| base[i] + slope[i] * t));
+    }
+    c
 }
 
 #[inline]
@@ -371,8 +389,18 @@ pub(crate) fn rect_prim(x0: f32, y0: f32, x1: f32, y1: f32) -> crate::synthetic:
 }
 
 #[inline]
+pub(crate) fn shaded_paint(
+    c: [u8; 3],
+    shade: f32,
+    shadow: ([f32; 2], f32),
+    rim: f32,
+) -> crate::synthetic::raster::Paint {
+    crate::synthetic::raster::Paint { color: rgb_f32(c), shade, shadow, rim }
+}
+
+#[inline]
 pub(crate) fn entity_paint(c: [u8; 3], shade: f32) -> crate::synthetic::raster::Paint {
-    crate::synthetic::raster::Paint { color: rgb_f32(c), shade, shadow: ([0.6, 0.6], 0.15), rim: shade }
+    shaded_paint(c, shade, ([0.6, 0.6], 0.15), shade)
 }
 
 #[inline]
@@ -407,6 +435,16 @@ pub(crate) fn entity(
     active: bool,
 ) -> EntityState {
     EntityState { id, kind: kind.into(), x, y, vx, vy, radius, color_rgb, active }
+}
+
+#[inline]
+pub(crate) fn clamp_vel(
+    [sx, sy]: [f32; 2],
+    [w, h]: [f32; 2],
+    prev: Option<(f32, f32)>,
+) -> ([f32; 2], [f32; 2]) {
+    let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
+    ([cx, cy], prev.map_or([0.0, 0.0], |(px, py)| [cx - px, cy - py]))
 }
 
 #[inline]
@@ -518,12 +556,12 @@ pub(crate) fn discrete_space(names: &[&str]) -> ActionSpace {
     ActionSpace::Discrete { names: names.iter().map(|&s| s.into()).collect() }
 }
 
-pub(crate) fn continuous_space(names: &[&str], low: &[f32], high: &[f32]) -> ActionSpace {
+pub(crate) fn unit_continuous_space(names: &[&str]) -> ActionSpace {
     ActionSpace::Continuous {
         dim: names.len(),
         names: names.iter().map(|&s| s.into()).collect(),
-        low: low.to_vec(),
-        high: high.to_vec(),
+        low: vec![-1.0; names.len()],
+        high: vec![1.0; names.len()],
     }
 }
 
@@ -585,6 +623,12 @@ pub(crate) fn draw_hud_bar_u8(
     }
 }
 
+pub(crate) fn draw_hud_strip_u8(data: &mut [u8], dims: [usize; 2], rgb: [u8; 3]) -> (usize, usize) {
+    let (hud_h, pad) = ((dims[1] / 16).max(3), (dims[0] / 32).max(2));
+    fill_rect_u8(data, dims, [0, 0, dims[0], hud_h + 2], rgb);
+    (hud_h, pad)
+}
+
 pub(crate) fn draw_hud_pips_u8(
     data: &mut [u8],
     dims: [usize; 2],
@@ -616,21 +660,117 @@ pub(crate) fn px_range(lo: f32, hi: f32, lim: usize) -> (usize, usize) {
     ((lo.floor() as isize).max(0) as usize, (hi.ceil() as isize).min(lim as isize).max(0) as usize)
 }
 
-/// Implements the trivial `name`, `resolution`, `fps`, and `clone_box` methods of [`Environment`].
-macro_rules! impl_env_common {
-    ($name:literal) => {
-        fn name(&self) -> &'static str {
-            $name
+/// Defines a built-in environment struct and its `pub fn new(cfg: EnvConfig) -> Self` constructor.
+macro_rules! define_env {
+    (@bg $name:ident, $state:ident, $sdoc:literal, $ndoc:literal) => {
+        #[doc = $sdoc]
+        #[derive(Clone)]
+        pub struct $name {
+            base: $crate::world::env::EnvBase,
+            s: $state,
+            bg_cache: std::sync::Arc<$crate::synthetic::raster::Canvas>,
         }
-        fn resolution(&self) -> [u32; 2] {
-            self.base.cfg.resolution
+        impl $name {
+            #[doc = $ndoc]
+            pub fn new(cfg: $crate::world::env::EnvConfig) -> Self {
+                let mut e = Self {
+                    base: $crate::world::env::EnvBase::new(cfg),
+                    s: $state::default(),
+                    bg_cache: $crate::world::env::empty_bg(),
+                };
+                e.reset(0);
+                e
+            }
         }
-        fn fps(&self) -> f32 {
-            self.base.cfg.fps
+    };
+    (@bg $name:ident, $state:ident, cont = $c:expr, $sdoc:literal, $ndoc:literal) => {
+        #[doc = $sdoc]
+        #[derive(Clone)]
+        pub struct $name {
+            base: $crate::world::env::EnvBase,
+            continuous: bool,
+            s: $state,
+            bg_cache: std::sync::Arc<$crate::synthetic::raster::Canvas>,
         }
-        fn clone_box(&self) -> Box<dyn Environment> {
-            Box::new(self.clone())
+        impl $name {
+            #[doc = $ndoc]
+            pub fn new(cfg: $crate::world::env::EnvConfig) -> Self {
+                let continuous = cfg.continuous.unwrap_or($c);
+                let mut e = Self {
+                    base: $crate::world::env::EnvBase::new(cfg),
+                    continuous,
+                    s: $state::default(),
+                    bg_cache: $crate::world::env::empty_bg(),
+                };
+                e.reset(0);
+                e
+            }
+        }
+    };
+    (@pub $name:ident, $state:ident, cont = $c:expr, $sdoc:literal, $ndoc:literal) => {
+        #[doc = $sdoc]
+        #[derive(Clone)]
+        pub struct $name {
+            pub(super) base: $crate::world::env::EnvBase,
+            continuous: bool,
+            pub(super) s: $state,
+        }
+        impl $name {
+            #[doc = $ndoc]
+            pub fn new(cfg: $crate::world::env::EnvConfig) -> Self {
+                let continuous = cfg.continuous.unwrap_or($c);
+                let mut e =
+                    Self { base: $crate::world::env::EnvBase::new(cfg), continuous, s: $state::default() };
+                e.reset(0);
+                e
+            }
         }
     };
 }
+pub(crate) use define_env;
+
+/// Implements `name`, `resolution`, `fps`, `clone_box`, `action_space`, and optional 3D `render`/`render_boxes` on [`Environment`].
+macro_rules! impl_env_common {
+    ($name:literal) => {
+        fn name(&self) -> &'static str { $name }
+        fn resolution(&self) -> [u32; 2] { self.base.cfg.resolution }
+        fn fps(&self) -> f32 { self.base.cfg.fps }
+        fn clone_box(&self) -> Box<dyn Environment> { Box::new(self.clone()) }
+    };
+    ($name:literal, disc: [$($d:literal),+ $(,)?]) => {
+        impl_env_common!($name);
+        fn action_space(&self) -> ActionSpace { $crate::world::env::discrete_space(&[$($d),+]) }
+    };
+    ($name:literal, disc: [$($d:literal),+ $(,)?], cont: [$($c:literal),+ $(,)?]) => {
+        impl_env_common!($name);
+        fn action_space(&self) -> ActionSpace {
+            if self.continuous { $crate::world::env::unit_continuous_space(&[$($c),+]) } else { $crate::world::env::discrete_space(&[$($d),+]) }
+        }
+    };
+    ($name:literal, @render3d, disc: [$($d:literal),+ $(,)?], cont: [$($c:literal),+ $(,)?]) => {
+        impl_env_common!($name, disc: [$($d),+], cont: [$($c),+]);
+        fn render(&self) -> Image { self.render_frame() }
+        fn render_boxes(&self) -> Vec<FrameBox> { self.compute_render_boxes() }
+    };
+}
 pub(crate) use impl_env_common;
+
+/// Guards frozen-on-done environments at the start of [`Environment::step`] and advances `step_count`.
+macro_rules! begin_step {
+    ($self:ident) => {
+        if $self.base.done.is_done() {
+            return $crate::world::env::step_out($self, 0.0, $self.base.done);
+        }
+        $self.base.step_count += 1;
+    };
+}
+pub(crate) use begin_step;
+
+/// Finalises `events` / `done` on `self.base` and builds the [`StepOut`].
+macro_rules! finish_step {
+    ($self:ident, $reward:expr, $events:expr, $done:expr) => {{
+        let done = $self.base.finish($events, $done);
+        $crate::world::env::step_out($self, $reward, done)
+    }};
+}
+pub(crate) use finish_step;

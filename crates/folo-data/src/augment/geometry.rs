@@ -7,20 +7,12 @@ use crate::letterbox::PAD_VALUE;
 use crate::rng::Rng;
 use crate::warp::{Affine, Plane, warp_affine, warp_plane};
 
-/// Rules for dropping boxes that an augmentation made useless.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BoxFilter {
-    /// Minimum width and height in output pixels.
-    pub min_px: f32,
-    /// Minimum ratio of the final area to the area the box would have had if it were not clipped.
-    pub min_area_ratio: f32,
-    /// Maximum aspect ratio (long side / short side).
-    pub max_aspect: f32,
-}
-
-impl Default for BoxFilter {
-    fn default() -> Self {
-        BoxFilter { min_px: 2.0, min_area_ratio: 0.1, max_aspect: 100.0 }
+crate::data_structs! {
+    /// Rules for dropping boxes that an augmentation made useless.
+    @default @plain Clone, Copy, Debug, PartialEq BoxFilter {
+        pub min_px: f32 = 2.0 => "Minimum width and height in output pixels.",
+        pub min_area_ratio: f32 = 0.1 => "Minimum ratio of the final area to the area the box would have had if it were not clipped.",
+        pub max_aspect: f32 = 100.0 => "Maximum aspect ratio (long side / short side).",
     }
 }
 
@@ -471,7 +463,11 @@ pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample {
 mod tests {
     use super::*;
     use crate::image::Image;
-    use crate::test_util::assert_boxes_bit_exact;
+    use crate::test_util::{assert_boxes_bit_exact, assert_panics};
+
+    fn mk_sample(image: Image, boxes: Vec<BBox>) -> Sample {
+        Sample { image, boxes, weights: None }
+    }
 
     fn transform_boxes_ref(
         boxes: &[BBox],
@@ -612,11 +608,8 @@ mod tests {
     fn flips_and_box_filter_edge_cases() {
         for (w, h) in [(1, 1), (3, 2), (16, 3), (31, 4), (32, 5), (33, 6), (48, 7), (67, 8)] {
             let data: Vec<u8> = (0..(w * h * 3) as usize).map(|i| ((i * 37 + 13) % 251) as u8).collect();
-            let orig = Sample {
-                image: Image { width: w, height: h, data },
-                boxes: vec![BBox::new(0, 0.25, 0.3, 0.2, 0.4)],
-                weights: None,
-            };
+            let orig =
+                mk_sample(Image { width: w, height: h, data }, vec![BBox::new(0, 0.25, 0.3, 0.2, 0.4)]);
             let (mut lr, mut ud) = (orig.clone(), orig.clone());
             flip_lr(&mut lr);
             flip_ud(&mut ud);
@@ -628,44 +621,31 @@ mod tests {
             }
             assert!((lr.boxes[0].cx - 0.75).abs() < 1e-6 && (ud.boxes[0].cy - 0.7).abs() < 1e-6);
         }
-        let mut ov_ud = Sample {
-            image: Image { width: 1, height: 2, data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9] },
-            boxes: vec![BBox::new(0, 0.5, 0.25, 0.2, 0.2)],
-            weights: None,
-        };
+        let mut ov_ud = mk_sample(
+            Image { width: 1, height: 2, data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9] },
+            vec![BBox::new(0, 0.5, 0.25, 0.2, 0.2)],
+        );
         flip_ud(&mut ov_ud);
         assert_eq!(ov_ud.image.data, vec![4, 5, 6, 1, 2, 3, 7, 8, 9]);
-        let mut ov_lr = Sample {
-            image: Image { width: 2, height: 1, data: vec![1, 2, 3, 4, 5, 6, 9, 9, 9] },
-            boxes: vec![],
-            weights: None,
-        };
+        let mut ov_lr =
+            mk_sample(Image { width: 2, height: 1, data: vec![1, 2, 3, 4, 5, 6, 9, 9, 9] }, vec![]);
         flip_lr(&mut ov_lr);
         assert_eq!(ov_lr.image.data, vec![4, 5, 6, 1, 2, 3, 9, 9, 9]);
         for (w, h) in [(0u32, 0u32), (0, 5), (5, 0)] {
-            let mut s = Sample {
-                image: Image { width: w, height: h, data: Vec::new() },
-                boxes: vec![BBox::new(0, 0.25, 0.5, 0.2, 0.2)],
-                weights: None,
-            };
+            let mut s = mk_sample(
+                Image { width: w, height: h, data: Vec::new() },
+                vec![BBox::new(0, 0.25, 0.5, 0.2, 0.2)],
+            );
             flip_lr(&mut s);
             assert!((s.boxes[0].cx - 0.75).abs() < 1e-6);
         }
-        assert!(
-            std::panic::catch_unwind(|| flip_ud(&mut Sample {
-                image: Image { width: 1, height: 4, data: vec![1; 9] },
-                boxes: vec![],
-                weights: None,
-            }))
-            .is_err()
+        assert_panics(
+            || flip_ud(&mut mk_sample(Image { width: 1, height: 4, data: vec![1; 9] }, vec![])),
+            "flip_ud",
         );
-        assert!(
-            std::panic::catch_unwind(|| flip_lr(&mut Sample {
-                image: Image { width: 4, height: 2, data: vec![1; 6] },
-                boxes: vec![],
-                weights: None,
-            }))
-            .is_err()
+        assert_panics(
+            || flip_lr(&mut mk_sample(Image { width: 4, height: 2, data: vec![1; 6] }, vec![])),
+            "flip_lr",
         );
 
         for (w, h, a) in [
@@ -695,13 +675,8 @@ mod tests {
             singular.inverse().is_none()
                 && both(&boxes, None, [100, 100], &singular, [64, 64], &PERM).is_empty()
         );
-        let warped = affine_sample(
-            &Sample { image: Image::new(32, 32, [200, 10, 20]), boxes, weights: None },
-            &singular,
-            32,
-            32,
-            &PERM,
-        );
+        let warped =
+            affine_sample(&mk_sample(Image::new(32, 32, [200, 10, 20]), boxes), &singular, 32, 32, &PERM);
         assert!(warped.boxes.is_empty() && warped.image.data.iter().all(|&b| b == PAD_VALUE));
 
         let sliver = [BBox::from_pixel_xyxy(0, [0.0, 0.0, 100.0, 1.0], 100, 100)];

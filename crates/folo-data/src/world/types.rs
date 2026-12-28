@@ -5,26 +5,18 @@ use crate::image::Image;
 use crate::world::bail_cfg;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Specification of the action space for a world environment or dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ActionSpace {
-    /// Discrete action indices `0..names.len()`.
-    Discrete {
-        /// Human-readable name for each discrete action.
-        names: Vec<String>,
-    },
-    /// Bounded continuous action vector of length `dim`.
-    Continuous {
-        /// Number of continuous action dimensions.
-        dim: usize,
-        /// Name per action dimension.
-        names: Vec<String>,
-        /// Inclusive lower bound per dimension.
-        low: Vec<f32>,
-        /// Inclusive upper bound per dimension.
-        high: Vec<f32>,
-    },
+crate::data_enums! {
+    /// Specification of the action space for a world environment or dataset.
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    @data ActionSpace {
+        Discrete { names: Vec<String> => "Human-readable name for each discrete action." } => "Discrete action indices `0..names.len()`.",
+        Continuous {
+            dim: usize => "Number of continuous action dimensions.",
+            names: Vec<String> => "Name per action dimension.",
+            low: Vec<f32> => "Inclusive lower bound per dimension.",
+            high: Vec<f32> => "Inclusive upper bound per dimension.",
+        } => "Bounded continuous action vector of length `dim`.",
+    }
 }
 
 impl ActionSpace {
@@ -112,14 +104,13 @@ impl ActionSpace {
     }
 }
 
-/// A single environment action (either a discrete index or a continuous vector).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Action {
-    /// Discrete action index.
-    Discrete(u32),
-    /// Continuous action vector.
-    Continuous(Vec<f32>),
+crate::data_enums! {
+    /// A single environment action (either a discrete index or a continuous vector).
+    #[serde(untagged)]
+    @data Action {
+        Discrete(u32) => "Discrete action index.",
+        Continuous(Vec<f32>) => "Continuous action vector.",
+    }
 }
 
 impl Action {
@@ -140,17 +131,14 @@ impl Action {
     }
 }
 
-/// Episode step termination state (`0 = running`, `1 = terminated`, `2 = truncated`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum DoneFlag {
-    /// Episode continues after this transition.
-    #[default]
-    Running = 0,
-    /// Episode ended naturally (goal reached, miss, failure).
-    Terminated = 1,
-    /// Episode ended because it reached a step or time limit.
-    Truncated = 2,
+crate::data_enums! {
+    /// Episode step termination state (`0 = running`, `1 = terminated`, `2 = truncated`).
+    #[repr(u8)]
+    @plain Clone, Copy, Debug, Default, PartialEq, Eq, Hash DoneFlag {
+        #[default] Running = 0 => "Episode continues after this transition.",
+        Terminated = 1 => "Episode ended naturally (goal reached, miss, failure).",
+        Truncated = 2 => "Episode ended because it reached a step or time limit.",
+    }
 }
 
 impl DoneFlag {
@@ -229,70 +217,41 @@ pub mod event {
     pub const GOAL: u32 = 1 << 5;
 }
 
-/// Ground-truth physical state of one visible entity in a synthetic world step.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EntityState {
-    /// Stable entity identifier within the episode.
-    pub id: u32,
-    /// Semantic entity kind (e.g. `"player"`, `"bouncer"`, `"star"`, `"paddle"`, `"ball"`, `"brick"`, `"car"`, `"checkpoint"`, `"hazard"`).
-    pub kind: String,
-    /// Centre x position in pixel coordinates `[0, width]`.
-    pub x: f32,
-    /// Centre y position in pixel coordinates `[0, height]`.
-    pub y: f32,
-    /// Horizontal velocity in pixels per step.
-    pub vx: f32,
-    /// Vertical velocity in pixels per step.
-    pub vy: f32,
-    /// Approximate visual radius in pixels.
-    pub radius: f32,
-    /// Signature RGB colour used by [`crate::world::metrics::track_entities_by_color`].
-    pub color_rgb: [u8; 3],
-    /// Whether this entity is currently active and rendered in the scene.
-    pub active: bool,
-}
-
-/// Structured diagnostic state returned with every environment reset and step.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct StepInfo {
-    /// 0-based step index (0 immediately after `reset`).
-    pub step: u32,
-    /// Cumulative score in the episode.
-    pub score: f32,
-    /// Bitmask of [`event`] flags triggered during this step.
-    pub events: u32,
-    /// Ground-truth state of tracked entities.
-    pub entities: Vec<EntityState>,
-}
-
-/// Output of [`crate::world::env::Environment::reset`] and [`crate::world::env::Environment::step`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct StepOut {
-    /// Rendered RGB frame.
-    pub frame: Image,
-    /// Scalar reward emitted on this step (`0.0` on reset).
-    pub reward: f32,
-    /// Episode termination flag.
-    pub done: DoneFlag,
-    /// Structured ground-truth state and event flags.
-    pub info: StepInfo,
-}
-
-/// Metadata identifying one sequence window inside a [`crate::world::loader::SequenceBatch`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowMeta {
-    /// Index of the source episode in the dataset split.
-    pub episode_index: usize,
-    /// Episode identifier string.
-    pub episode_id: String,
-    /// First real (non-padded) frame index referenced by this window.
-    pub start_frame: usize,
-    /// Temporal stride between consecutive window slots.
-    pub frame_stride: usize,
-    /// Number of start-padded context frames (`0` when unpadded).
-    pub padded_prefix: usize,
-    /// Number of valid (non-padded) frames in this window.
-    pub valid_frames: usize,
-    /// Original `[width, height]` of the source episode frames.
-    pub orig_size: [u32; 2],
+crate::data_structs! {
+    /// Ground-truth physical state of one visible entity in a synthetic world step.
+    EntityState {
+        pub id: u32 => "Stable entity identifier within the episode.",
+        pub kind: String => "Semantic entity kind (e.g. `\"player\"`, `\"bouncer\"`, `\"star\"`, `\"paddle\"`, `\"ball\"`, `\"brick\"`, `\"car\"`, `\"checkpoint\"`, `\"hazard\"`).",
+        pub x: f32 => "Centre x position in pixel coordinates `[0, width]`.",
+        pub y: f32 => "Centre y position in pixel coordinates `[0, height]`.",
+        pub vx: f32 => "Horizontal velocity in pixels per step.",
+        pub vy: f32 => "Vertical velocity in pixels per step.",
+        pub radius: f32 => "Approximate visual radius in pixels.",
+        pub color_rgb: [u8; 3] => "Signature RGB colour used by [`crate::world::metrics::track_entities_by_color`].",
+        pub active: bool => "Whether this entity is currently active and rendered in the scene.",
+    }
+    /// Structured diagnostic state returned with every environment reset and step.
+    [Default] StepInfo {
+        pub step: u32 => "0-based step index (0 immediately after `reset`).",
+        pub score: f32 => "Cumulative score in the episode.",
+        pub events: u32 => "Bitmask of [`event`] flags triggered during this step.",
+        pub entities: Vec<EntityState> => "Ground-truth state of tracked entities.",
+    }
+    /// Output of [`crate::world::env::Environment::reset`] and [`crate::world::env::Environment::step`].
+    @plain Clone, Debug, PartialEq StepOut {
+        pub frame: Image => "Rendered RGB frame.",
+        pub reward: f32 => "Scalar reward emitted on this step (`0.0` on reset).",
+        pub done: DoneFlag => "Episode termination flag.",
+        pub info: StepInfo => "Structured ground-truth state and event flags.",
+    }
+    /// Metadata identifying one sequence window inside a [`crate::world::loader::SequenceBatch`].
+    [Eq] WindowMeta {
+        pub episode_index: usize => "Index of the source episode in the dataset split.",
+        pub episode_id: String => "Episode identifier string.",
+        pub start_frame: usize => "First real (non-padded) frame index referenced by this window.",
+        pub frame_stride: usize => "Temporal stride between consecutive window slots.",
+        pub padded_prefix: usize => "Number of start-padded context frames (`0` when unpadded).",
+        pub valid_frames: usize => "Number of valid (non-padded) frames in this window.",
+        pub orig_size: [u32; 2] => "Original `[width, height]` of the source episode frames.",
+    }
 }

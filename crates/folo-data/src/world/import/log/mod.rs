@@ -4,10 +4,9 @@ mod csv;
 mod jsonl;
 mod values;
 
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, read_string_guarded};
+use crate::world::strip_bom;
 use crate::world::types::DoneFlag;
-use crate::world::{guard_io, strip_bom};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub(crate) use jsonl::JsonlStepAccum;
@@ -32,19 +31,21 @@ fn default_true() -> bool {
     true
 }
 
-/// Unit of numeric timestamps in an action log.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TimestampUnit {
-    /// Infer from column/field name (`*_ms` -> milliseconds, `*_us` -> microseconds, otherwise seconds).
-    #[default]
-    Auto,
-    /// Timestamps are in seconds.
-    Seconds,
-    /// Timestamps are in milliseconds (`1e-3` s).
-    Milliseconds,
-    /// Timestamps are in microseconds (`1e-6` s).
-    Microseconds,
+crate::data_enums! {
+    /// Unit of numeric timestamps in an action log.
+    #[serde(rename_all = "snake_case")]
+    [Default] TimestampUnit {
+        #[default] Auto => "Infer from column/field name (`*_ms` -> milliseconds, `*_us` -> microseconds, otherwise seconds).",
+        Seconds => "Timestamps are in seconds.",
+        Milliseconds => "Timestamps are in milliseconds (`1e-3` s).",
+        Microseconds => "Timestamps are in microseconds (`1e-6` s).",
+    }
+    /// Strategy for aligning timestamped log records to frame timestamps `t0 + k / fps`.
+    #[serde(rename_all = "snake_case")]
+    [Default] TimestampAlignMode {
+        #[default] Nearest => "Nearest log record in time (ties broken toward the earlier record).",
+        Previous => "Causal zero-order hold: latest record at or before the frame timestamp (clamped to first record).",
+    }
 }
 
 impl TimestampUnit {
@@ -67,61 +68,21 @@ impl TimestampUnit {
     }
 }
 
-/// Strategy for aligning timestamped log records to frame timestamps `t0 + k / fps`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TimestampAlignMode {
-    /// Nearest log record in time (ties broken toward the earlier record).
-    #[default]
-    Nearest,
-    /// Causal zero-order hold: latest record at or before the frame timestamp (clamped to first record).
-    Previous,
-}
-
-/// Configurable column / JSON key mapping for CSV and JSONL action logs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ActionLogMapping {
-    /// Action column name(s) or JSON key(s). Empty means auto-detect (`action`/`act` or remaining columns).
-    pub action_columns: Vec<String>,
-    /// Optional reward column name / JSON key (auto-detects `reward`/`rew`/`r` when `None`).
-    pub reward_column: Option<String>,
-    /// Optional done column name / JSON key (auto-detects `done`/`is_done`/`terminal` when `None`).
-    pub done_column: Option<String>,
-    /// Optional separate `terminated` column / JSON key.
-    pub terminated_column: Option<String>,
-    /// Optional separate `truncated` column / JSON key.
-    pub truncated_column: Option<String>,
-    /// Optional timestamp column name / JSON key (auto-detects `timestamp`/`time`/`ts`/`t` when `None`).
-    pub timestamp_column: Option<String>,
-    /// Optional episode ID column name / JSON key (auto-detects `episode_id`/`episode`/`episode_index` when `None`).
-    pub episode_column: Option<String>,
-    /// Optional frame file path column name / JSON key (auto-detects `frame`/`frame_path`/`image`/`image_path` when `None`).
-    pub frame_column: Option<String>,
-    /// Unit for numeric timestamps.
-    pub timestamp_unit: TimestampUnit,
-    /// Alignment strategy when timestamps are present.
-    pub timestamp_align: TimestampAlignMode,
-    /// Whether to align by timestamp when timestamps are present (`true` by default; `false` forces 1:1 index alignment).
-    #[serde(default = "default_true")]
-    pub align_timestamps: bool,
-}
-
-impl Default for ActionLogMapping {
-    fn default() -> Self {
-        ActionLogMapping {
-            action_columns: Vec::new(),
-            reward_column: None,
-            done_column: None,
-            terminated_column: None,
-            truncated_column: None,
-            timestamp_column: None,
-            episode_column: None,
-            frame_column: None,
-            timestamp_unit: TimestampUnit::Auto,
-            timestamp_align: TimestampAlignMode::Nearest,
-            align_timestamps: true,
-        }
+crate::data_structs! {
+    /// Configurable column / JSON key mapping for CSV and JSONL action logs.
+    #[serde(default)]
+    @default [Eq] ActionLogMapping {
+        pub action_columns: Vec<String> => "Action column name(s) or JSON key(s). Empty means auto-detect (`action`/`act` or remaining columns).",
+        pub reward_column: Option<String> => "Optional reward column name / JSON key (auto-detects `reward`/`rew`/`r` when `None`).",
+        pub done_column: Option<String> => "Optional done column name / JSON key (auto-detects `done`/`is_done`/`terminal` when `None`).",
+        pub terminated_column: Option<String> => "Optional separate `terminated` column / JSON key.",
+        pub truncated_column: Option<String> => "Optional separate `truncated` column / JSON key.",
+        pub timestamp_column: Option<String> => "Optional timestamp column name / JSON key (auto-detects `timestamp`/`time`/`ts`/`t` when `None`).",
+        pub episode_column: Option<String> => "Optional episode ID column name / JSON key (auto-detects `episode_id`/`episode`/`episode_index` when `None`).",
+        pub frame_column: Option<String> => "Optional frame file path column name / JSON key (auto-detects `frame`/`frame_path`/`image`/`image_path` when `None`).",
+        pub timestamp_unit: TimestampUnit => "Unit for numeric timestamps.",
+        pub timestamp_align: TimestampAlignMode => "Alignment strategy when timestamps are present.",
+        @def("default_true") pub align_timestamps: bool = true => "Whether to align by timestamp when timestamps are present (`true` by default; `false` forces 1:1 index alignment).",
     }
 }
 
@@ -177,8 +138,7 @@ pub(crate) fn combine_done_flags(base: DoneFlag, terminated: bool, truncated: bo
 
 /// Parses an action log file (CSV or JSONL), honouring [`crate::guard::check`].
 pub(crate) fn parse_action_log(path: &Path, mapping: &ActionLogMapping) -> Result<ParsedLog> {
-    guard_io(path)?;
-    let text = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
+    let text = read_string_guarded(path)?;
     let text = strip_bom(&text);
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let first_non_ws = text.chars().find(|c| !c.is_whitespace());

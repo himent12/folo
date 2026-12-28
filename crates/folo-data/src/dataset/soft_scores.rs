@@ -1,7 +1,7 @@
 //! Per-box soft pseudo-label confidence scores: validation and YOLO `soft_scores.jsonl` sidecar loading.
 
-use crate::error::{DataError, Result};
-use crate::world::{bail_cfg, bail_fmt, guard_io};
+use crate::error::{DataError, Result, read_guarded};
+use crate::world::{bail_cfg, bail_fmt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -88,8 +88,7 @@ impl SoftScoresSidecar {
         if !path.is_file() {
             return Ok(None);
         }
-        guard_io(&path)?;
-        let bytes = std::fs::read(&path).map_err(|e| DataError::io(&path, e))?;
+        let bytes = read_guarded(&path)?;
         let shown = crate::paths::shown(&path);
         let text = super::labels::strip_bom(
             std::str::from_utf8(&bytes)

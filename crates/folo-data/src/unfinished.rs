@@ -1,6 +1,6 @@
 //! Marker protocol for dataset folders being written so readers refuse incomplete directories.
 
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, retry_windows_rm};
 use crate::paths::shown;
 use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -28,17 +28,7 @@ impl Claim {
     /// Marks the folder complete by removing the marker, retrying briefly on Windows sharing violations.
     pub fn finish(self) -> Result<()> {
         let marker = self.0.join(MARKER);
-        let mut tries = 0;
-        let removed = loop {
-            match std::fs::remove_file(&marker) {
-                Err(e) if tries < 10 && is_held(&e) => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                done => break done,
-            }
-        };
-        removed.map_err(|e| {
+        retry_windows_rm(10, 50, || std::fs::remove_file(&marker)).map_err(|e| {
             let m = format!(
                 "the dataset is complete, but {} could not be removed ({e}): delete that file",
                 shown(&marker)
@@ -75,10 +65,6 @@ pub fn claim(dir: &Path) -> Result<Claim> {
             Err(w.and(o).err().unwrap_or_else(|| in_use(ErrorKind::DirectoryNotEmpty)))
         }
     }
-}
-
-fn is_held(e: &Error) -> bool {
-    e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32))
 }
 
 pub(crate) fn check(dir: &Path) -> Result<()> {

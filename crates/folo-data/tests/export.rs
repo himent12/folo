@@ -4,10 +4,10 @@
 mod common;
 
 use common::{
-    TempDir, assert_boxes_close, assert_ds, assert_err_uncreated, assert_no_tmp_files, try_symlink_file,
-    with_exif_orientation, with_train_box, write, write_png, write_yolo_ds, write_yolo_encoded,
+    TempDir, assert_boxes_close, assert_ds, assert_err_uncreated, assert_no_tmp_files, open_yolo_ds,
+    synth_images, try_symlink_file, with_exif_orientation, with_train_box, write, write_png, write_yolo_ds,
+    write_yolo_encoded,
 };
-use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
     AuditOptions, BBox, CocoExportOptions, CocoImageMode, Dataset, FileDataset, Format, Image, ImageFormat,
     Split, VocCoordMode, VocExportOptions, VocImageMode, VocOptions, detect_format, dhash_bytes, dhash_file,
@@ -232,6 +232,12 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     let yolo = open(&src).unwrap();
     assert_ds(&yolo, &["cat & dog", "A<B>", "bird's \"nest\"", "unused_class"], [3, 1, 1]);
 
+    let sorted_orig = |s: Split| {
+        let mut orig: Vec<_> = yolo.split(s).entries().iter().collect();
+        orig.sort_by_key(|e| e.image.to_string_lossy().replace('\\', "/"));
+        orig
+    };
+
     // Copy / Link / None + XML escaping + round-trip.
     for (mode, tag) in
         [(VocImageMode::Copy, "copy"), (VocImageMode::Link, "link"), (VocImageMode::None, "none")]
@@ -274,9 +280,7 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
             back.report.issues.is_empty() && back.classes == yolo.classes && back.split_sizes() == [3, 1, 1]
         );
         for split in Split::ALL {
-            let mut orig: Vec<_> = yolo.split(split).entries().iter().collect();
-            orig.sort_by_key(|e| e.image.to_string_lossy().replace('\\', "/"));
-            for (o, b) in orig.iter().zip(back.split(split).entries()) {
+            for (o, b) in sorted_orig(split).iter().zip(back.split(split).entries()) {
                 assert_eq!(o.size, b.size);
                 assert_boxes_close(&o.boxes, &b.boxes, 1e-4);
             }
@@ -312,9 +316,7 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
         back_zb.report.issues.is_empty() && back_zb.split_sizes() == [3, 0, 1] && back_zb.stats().boxes == 4
     );
     for split in [Split::Train, Split::Test] {
-        let mut orig: Vec<_> = yolo.split(split).entries().iter().collect();
-        orig.sort_by_key(|e| e.image.to_string_lossy().replace('\\', "/"));
-        for (o, b) in orig.iter().zip(back_zb.split(split).entries()) {
+        for (o, b) in sorted_orig(split).iter().zip(back_zb.split(split).entries()) {
             let expected: Vec<BBox> = o
                 .boxes
                 .iter()
@@ -329,13 +331,11 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     }
 
     // Invalid inputs rejected before writing.
-    let s1 = t.join("y1");
-    write_yolo_ds(
-        &s1,
+    let ds1 = open_yolo_ds(
+        &t.join("y1"),
         "train: images/train\nnames: [only]\n",
         &[("train", "a.png", (16, 16), [50; 3], Some("0 0.5 0.5 0.5 0.5\n"))],
     );
-    let ds1 = open(&s1).unwrap();
     let occ = t.join("v-occ");
     write(&occ.join("keep.txt"), "x");
     assert!(export_voc(&ds1, &occ, &VocExportOptions::default()).is_err());
@@ -383,14 +383,9 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
 
     // Perceptual dHash brightness / EXIF / VOC round-trip audit.
     let dy = t.join("dhash-y");
-    let synth = SyntheticDataset::new(
-        SyntheticConfig { images: 8, imgsz: 160, seed: 2026, ..Default::default() },
-        Split::Train,
-    )
-    .unwrap();
-    let (sa, sb, sd) =
-        (synth.get(0).unwrap().image, synth.get(1).unwrap().image, synth.get(3).unwrap().image);
-    let a_png = encode(&sa, ImageFormat::Png).unwrap();
+    let imgs = synth_images(8, 160, 2026, 4);
+    let (sa, sb, sd) = (&imgs[0], &imgs[1], &imgs[3]);
+    let a_png = encode(sa, ImageFormat::Png).unwrap();
     let a_br = encode(
         &Image {
             width: sa.width,
@@ -400,9 +395,9 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
         ImageFormat::Jpeg(82),
     )
     .unwrap();
-    let b_png = encode(&sb, ImageFormat::Png).unwrap();
+    let b_png = encode(sb, ImageFormat::Png).unwrap();
     let b_exif = with_exif_orientation(&encode(&sb.oriented(3), ImageFormat::Jpeg(85)).unwrap(), 3, false);
-    let d_png = encode(&sd, ImageFormat::Png).unwrap();
+    let d_png = encode(sd, ImageFormat::Png).unwrap();
     write_yolo_encoded(
         &dy,
         "train: images/train\nval: images/val\nnames: [obj]\n",
@@ -415,11 +410,11 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
             ("val", "distinct.png", &d_png, None),
         ],
     );
-    let ha = dhash_image(&sa);
+    let ha = dhash_image(sa);
     assert_eq!((dhash_bytes(&a_png).unwrap(), dhash_file(&dy.join("images/train/a.png")).unwrap()), (ha, ha));
     assert!(hamming_distance(ha, dhash_bytes(&a_br).unwrap()) <= 6);
-    assert!(hamming_distance(dhash_image(&sb), dhash_bytes(&b_exif).unwrap()) <= 4);
-    assert!(hamming_distance(ha, dhash_image(&sd)) > 10);
+    assert!(hamming_distance(dhash_image(sb), dhash_bytes(&b_exif).unwrap()) <= 4);
+    assert!(hamming_distance(ha, dhash_image(sd)) > 10);
     let dv = t.join("dhash-v");
     export_voc(&open(&dy).unwrap(), &dv, &VocExportOptions::default()).unwrap();
     let rep = open(&dv).unwrap().audit_with(&AuditOptions::perceptual(6));

@@ -77,6 +77,48 @@ impl DataError {
     }
 }
 
+/// Guards `path` and reads its contents as raw bytes.
+pub(crate) fn read_guarded(path: &std::path::Path) -> Result<Vec<u8>> {
+    crate::guard::check(path).and_then(|()| std::fs::read(path)).map_err(|e| DataError::io(path, e))
+}
+
+/// Guards `path` and reads its contents as UTF-8 text.
+pub(crate) fn read_string_guarded(path: &std::path::Path) -> Result<String> {
+    crate::guard::check(path).and_then(|()| std::fs::read_to_string(path)).map_err(|e| DataError::io(path, e))
+}
+
+/// Canonicalizes `path`, mapping errors to [`DataError::Io`].
+pub(crate) fn canonicalize_io(path: &std::path::Path) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(|e| DataError::io(path, e))
+}
+
+/// Writes `bytes` to `path`, mapping errors to [`DataError::Io`].
+pub(crate) fn write_io(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    std::fs::write(path, bytes).map_err(|e| DataError::io(path, e))
+}
+
+/// Retries a filesystem removal briefly on transient Windows sharing / directory-busy violations.
+pub(crate) fn retry_windows_rm(
+    tries: usize,
+    sleep_ms: u64,
+    mut op: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Err(e)
+                if attempt < tries
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 145)))) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Returns `Err(DataError::Config(format!(...)))`.
 macro_rules! bail_cfg {
     ($($arg:tt)*) => {

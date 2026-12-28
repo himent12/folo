@@ -14,20 +14,17 @@ use crate::error::Result;
 use crate::world::bail_fmt;
 use rayon::prelude::*;
 use resolve::{VocItem, VocScan, existing_split_image_dirs, resolve_stem_image, resolve_voc_image, scan_voc};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::path::{Path, PathBuf};
 
-/// Pixel coordinate convention for Pascal VOC `<bndbox>` elements.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VocCoordMode {
-    /// Classic Pascal VOC 1-based inclusive pixel coordinates (`[1..=width]`).
-    #[default]
-    OneBased,
-    /// Zero-based continuous pixel edges (`[0..width]`).
-    ZeroBased,
+crate::data_enums! {
+    /// Pixel coordinate convention for Pascal VOC `<bndbox>` elements.
+    #[serde(rename_all = "snake_case")]
+    [Default] VocCoordMode {
+        #[default] OneBased => "Classic Pascal VOC 1-based inclusive pixel coordinates (`[1..=width]`).",
+        ZeroBased => "Zero-based continuous pixel edges (`[0..width]`).",
+    }
 }
 
 /// Converts raw VOC `<bndbox>` corners `[xmin, ymin, xmax, ymax]` to 0-based continuous pixel edges.
@@ -38,45 +35,26 @@ pub(crate) fn voc_box_to_xyxy([xmin, ymin, xmax, ymax]: [f32; 4], mode: VocCoord
     }
 }
 
-/// Options for [`open_voc_with`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VocOptions {
-    /// Whether `<difficult>1</difficult>` objects are kept (`true` by default).
-    pub include_difficult: bool,
-    /// Read every image header while opening so corrupt files are skipped up front and sizes are verified.
-    pub verify_images: bool,
-    /// Coordinate convention for `<bndbox>` elements (default [`VocCoordMode::OneBased`]).
-    pub coord_mode: VocCoordMode,
-}
-
-impl Default for VocOptions {
-    fn default() -> Self {
-        Self { include_difficult: true, verify_images: true, coord_mode: VocCoordMode::OneBased }
+crate::data_structs! {
+    /// Options for [`open_voc_with`].
+    @default @plain Clone, Copy, Debug, PartialEq, Eq VocOptions {
+        pub include_difficult: bool = true => "Whether `<difficult>1</difficult>` objects are kept (`true` by default).",
+        pub verify_images: bool = true => "Read every image header while opening so corrupt files are skipped up front and sizes are verified.",
+        pub coord_mode: VocCoordMode => "Coordinate convention for `<bndbox>` elements (default [`VocCoordMode::OneBased`]).",
     }
-}
-
-/// One `<object>` parsed from a Pascal VOC XML annotation file.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VocObject {
-    /// Decoded class name from `<name>`.
-    pub name: String,
-    /// Raw pixel corners `[xmin, ymin, xmax, ymax]` as written in `<bndbox>`.
-    pub bbox: [f32; 4],
-    /// Whether `<difficult>` was truthy (`1`, `true`, `yes`).
-    pub difficult: bool,
-}
-
-/// A parsed Pascal VOC `<annotation>` XML document.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VocAnnotation {
-    /// Optional `<filename>` text (trimmed, XML entities decoded).
-    pub filename: Option<String>,
-    /// Optional `<folder>` text (trimmed, XML entities decoded).
-    pub folder: Option<String>,
-    /// Optional declared `(width, height)` from `<size>`, when both are > 0.
-    pub size: Option<(u32, u32)>,
-    /// Parsed `<object>` entries, in document order.
-    pub objects: Vec<VocObject>,
+    /// One `<object>` parsed from a Pascal VOC XML annotation file.
+    VocObject {
+        pub name: String => "Decoded class name from `<name>`.",
+        pub bbox: [f32; 4] => "Raw pixel corners `[xmin, ymin, xmax, ymax]` as written in `<bndbox>`.",
+        pub difficult: bool => "Whether `<difficult>` was truthy (`1`, `true`, `yes`).",
+    }
+    /// A parsed Pascal VOC `<annotation>` XML document.
+    VocAnnotation {
+        pub filename: Option<String> => "Optional `<filename>` text (trimmed, XML entities decoded).",
+        pub folder: Option<String> => "Optional `<folder>` text (trimmed, XML entities decoded).",
+        pub size: Option<(u32, u32)> => "Optional declared `(width, height)` from `<size>`, when both are > 0.",
+        pub objects: Vec<VocObject> => "Parsed `<object>` entries, in document order.",
+    }
 }
 
 /// Parses one Pascal VOC XML document into a [`VocAnnotation`].

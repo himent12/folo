@@ -13,7 +13,6 @@ use crate::error::{DataError, Result, bail_cfg};
 use crate::image::probe_size;
 use crate::{Format, Split};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{BufWriter, ErrorKind, Write as _};
@@ -22,17 +21,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// What [`convert`] wrote.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Converted {
-    /// Output root.
-    pub root: PathBuf,
-    /// Output format.
-    pub format: Format,
-    /// Images written per split `[train, val, test]`.
-    pub splits: [usize; 3],
-    /// Boxes written.
-    pub boxes: usize,
+crate::data_structs! {
+    /// What [`convert`] wrote.
+    Converted {
+        pub root: PathBuf => "Output root.",
+        pub format: Format => "Output format.",
+        pub splits: [usize; 3] => "Images written per split `[train, val, test]`.",
+        pub boxes: usize => "Boxes written.",
+    }
 }
 
 /// Writes `ds` to `out` in `to` format (`Yolo`, `Coco`, or `Voc`).

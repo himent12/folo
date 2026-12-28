@@ -8,73 +8,44 @@ use crate::dataset::{ImageEntry, LoadReport, LoadedDataset, open};
 use crate::error::{Result, bail_cfg};
 use crate::split::{SplitConfig, stratified_indices};
 use crate::{Format, Split};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// How splits from input datasets are combined during [`merge_datasets`] / [`write_merged`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MergeSplitPolicy {
-    /// Keep each image in its original split (`train` -> `train`, `val` -> `val`, `test` -> `test`). Default.
-    #[default]
-    Preserve,
-    /// Pool all images from every input split into `train` (leaving `val` and `test` empty).
-    PoolToTrain,
-    /// Pool all images from every input dataset and re-split them via deterministic multi-label stratification.
-    Stratified(SplitConfig),
+crate::data_enums! {
+    /// How splits from input datasets are combined during [`merge_datasets`] / [`write_merged`].
+    #[serde(rename_all = "snake_case")]
+    @data [Copy, Default] MergeSplitPolicy {
+        #[default] Preserve => "Keep each image in its original split (`train` -> `train`, `val` -> `val`, `test` -> `test`). Default.",
+        PoolToTrain => "Pool all images from every input split into `train` (leaving `val` and `test` empty).",
+        Stratified(SplitConfig) => "Pool all images from every input dataset and re-split them via deterministic multi-label stratification.",
+    }
+    /// How output image filenames are disambiguated when writing a merged dataset to disk.
+    #[serde(rename_all = "snake_case")]
+    [Default] CollisionPolicy {
+        #[default] PrefixOnCollision => "Keep original filenames when stems are unique within a split; prefix colliding entries with their source tag.",
+        AlwaysPrefix => "Prefix every image filename with its source tag (`<prefix>_<stem>.<ext>`).",
+    }
 }
 
-/// How output image filenames are disambiguated when writing a merged dataset to disk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CollisionPolicy {
-    /// Keep original filenames when stems are unique within a split; prefix colliding entries with their source tag.
-    #[default]
-    PrefixOnCollision,
-    /// Prefix every image filename with its source tag (`<prefix>_<stem>.<ext>`).
-    AlwaysPrefix,
-}
-
-/// Configuration for [`merge_datasets`], [`write_merged`], and [`merge_paths`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MergeConfig {
-    /// How class names across datasets are matched and unified (`Exact` or `CaseAndWhitespace`).
-    #[serde(default)]
-    pub normalize: ClassNormalize,
-    /// Optional explicit class remap/drop table (`source_name -> Some(target_name)` or `None` to drop).
-    #[serde(default)]
-    pub class_map: HashMap<String, Option<String>>,
-    /// When `true`, classes absent from `class_map` are dropped instead of kept.
-    #[serde(default)]
-    pub drop_unmapped: bool,
-    /// When `true`, drop images that end up with zero boxes after class dropping.
-    #[serde(default)]
-    pub drop_empty_images: bool,
-    /// How splits from input datasets are combined.
-    #[serde(default)]
-    pub splits: MergeSplitPolicy,
-    /// How filename collisions are resolved when materialising on disk.
-    #[serde(default)]
-    pub collisions: CollisionPolicy,
-    /// Optional per-dataset filename prefixes used when disambiguating collisions (defaults to `ds0`, `ds1`, ...).
-    #[serde(default)]
-    pub source_prefixes: Vec<String>,
-}
-
-/// Summary of a merged YOLO dataset written to disk by [`write_merged`] / [`merge_paths`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MergeReport {
-    /// Output root directory.
-    pub root: PathBuf,
-    /// Unified class names written to `data.yaml`.
-    pub classes: Vec<String>,
-    /// Images written per split `[train, val, test]`.
-    pub splits: [usize; 3],
-    /// Total boxes written across all splits.
-    pub boxes: usize,
-    /// Number of output image filenames that were prefixed or suffixed.
-    pub renamed_collisions: usize,
+crate::data_structs! {
+    /// Configuration for [`merge_datasets`], [`write_merged`], and [`merge_paths`].
+    [Default] MergeConfig {
+        @def pub normalize: ClassNormalize => "How class names across datasets are matched and unified (`Exact` or `CaseAndWhitespace`).",
+        @def pub class_map: HashMap<String, Option<String>> => "Optional explicit class remap/drop table (`source_name -> Some(target_name)` or `None` to drop).",
+        @def pub drop_unmapped: bool => "When `true`, classes absent from `class_map` are dropped instead of kept.",
+        @def pub drop_empty_images: bool => "When `true`, drop images that end up with zero boxes after class dropping.",
+        @def pub splits: MergeSplitPolicy => "How splits from input datasets are combined.",
+        @def pub collisions: CollisionPolicy => "How filename collisions are resolved when materialising on disk.",
+        @def pub source_prefixes: Vec<String> => "Optional per-dataset filename prefixes used when disambiguating collisions (defaults to `ds0`, `ds1`, ...).",
+    }
+    /// Summary of a merged YOLO dataset written to disk by [`write_merged`] / [`merge_paths`].
+    [Eq] MergeReport {
+        pub root: PathBuf => "Output root directory.",
+        pub classes: Vec<String> => "Unified class names written to `data.yaml`.",
+        pub splits: [usize; 3] => "Images written per split `[train, val, test]`.",
+        pub boxes: usize => "Total boxes written across all splits.",
+        pub renamed_collisions: usize => "Number of output image filenames that were prefixed or suffixed.",
+    }
 }
 
 struct MergedInternal {

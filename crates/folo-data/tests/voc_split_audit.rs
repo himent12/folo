@@ -3,20 +3,17 @@
 mod common;
 
 use common::{
-    TempDir, assert_ds, assert_err_contains, assert_err_uncreated, assert_splits_boxes_close, voc_xml, write,
-    write_png, write_voc_item, write_yolo_ds, write_yolo_item,
+    TempDir, assert_box_approx, assert_ds, assert_err_contains, assert_err_uncreated,
+    assert_splits_boxes_close, check_default, open_yolo_ds, voc_xml, write, write_png, write_voc_item,
+    write_yolo_item,
 };
-use folo_data::check::{CheckKind, CheckOptions, check};
+use folo_data::check::CheckKind;
 use folo_data::convert::convert;
 use folo_data::{
     DataError, Dataset, Format, IssueKind, OpenOptions, Split, SplitConfig, VocCoordMode, VocOptions,
     detect_format, open, open_splits, open_voc_with, open_with, parse_voc_xml, split_dataset,
     split_file_dataset, split_indices, write_split,
 };
-
-fn approx(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-4
-}
 
 #[test]
 fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip() {
@@ -65,17 +62,14 @@ fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip(
 
     let b0 = ds.train.boxes(0);
     assert_eq!(b0.len(), 3);
-    for (bx, cls, [cx, cy, w, h]) in [(b0[0], 0, [0.3, 0.3, 0.4, 0.4]), (b0[1], 1, [0.5, 0.5, 1.0, 1.0])] {
-        assert!(
-            bx.class == cls && approx(bx.cx, cx) && approx(bx.cy, cy) && approx(bx.w, w) && approx(bx.h, h)
-        );
-    }
-    assert!(b0[2].class == 1 && approx(b0[2].w, 0.01) && approx(b0[2].h, 0.02));
+    assert_box_approx(b0[0], 0, [0.3, 0.3, 0.4, 0.4], 1e-4);
+    assert_box_approx(b0[1], 1, [0.5, 0.5, 1.0, 1.0], 1e-4);
+    assert_box_approx(b0[2], 1, [0.005, 0.01, 0.01, 0.02], 1e-4);
     assert!(ds.train.image_size(1) == Some((80, 40)) && ds.val.boxes(0).is_empty());
 
     let zb =
         open_voc_with(r, &VocOptions { coord_mode: VocCoordMode::ZeroBased, ..Default::default() }).unwrap();
-    assert!(zb.train.boxes(0).len() == 2 && approx(zb.train.boxes(0)[0].w, 0.39));
+    assert!(zb.train.boxes(0).len() == 2 && (zb.train.boxes(0)[0].w - 0.39).abs() < 1e-4);
 
     let no_diff = open_voc_with(r, &VocOptions { include_difficult: false, ..Default::default() }).unwrap();
     assert_eq!(
@@ -114,7 +108,7 @@ fn voc_convert_roundtrip_handles_spaces_dots_and_hash_filenames() {
     let t = TempDir::new("voc-tricky-names");
     let src = t.join("yolo");
     let b0 = Some("0 0.5 0.5 0.5 0.5\n");
-    write_yolo_ds(
+    let ds = open_yolo_ds(
         &src,
         "train: images/train\nval: images/val\nnames: [zebra, apple]\n",
         &[
@@ -125,7 +119,6 @@ fn voc_convert_roundtrip_handles_spaces_dots_and_hash_filenames() {
             ("val", "street scene.png", (40, 40), [130, 140, 150], b0),
         ],
     );
-    let ds = open(&src).unwrap();
     assert_eq!(ds.split_sizes(), [3, 2, 0]);
     let voc_out = t.join("voc");
     let c = convert(&ds, &voc_out, Format::Voc).unwrap();
@@ -271,7 +264,7 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
     );
     assert!(ds.train.boxes(1).is_empty());
 
-    let rep = check(r, &CheckOptions::default()).unwrap();
+    let rep = check_default(r);
     assert_eq!(rep.format, Format::Voc);
     assert!(rep.issues.iter().any(|i| i.kind == CheckKind::BrokenLabel));
     assert!(rep.issues.iter().any(|i| i.kind == CheckKind::Other
@@ -283,7 +276,7 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
     write_voc_item(r, "copy_of_good", (32, 32), [200, 0, 0], &[("cat", [2.0, 2.0, 12.0, 12.0], false)]);
     write(&r.join("ImageSets/Main/train.txt"), "copy_of_good\ngood\nmismatch\nbad\n");
     write(&r.join("ImageSets/Main/val.txt"), "good\n");
-    let rep2 = check(r, &CheckOptions::default()).unwrap();
+    let rep2 = check_default(r);
     let val_leak = rep2
         .issues
         .iter()
@@ -297,7 +290,7 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
     write_png(&intra.join("images/a.png"), 16, 16, [1, 2, 3]);
     write(&intra.join("labels/a.txt"), "0 0.5 0.5 0.4 0.4\n");
     write(&intra.join("train.txt"), "images/a.png\nimages/a.png\n");
-    let intra_rep = check(intra.path(), &CheckOptions::default()).unwrap();
+    let intra_rep = check_default(intra.path());
     let intra_dup = intra_rep.issues.iter().find(|i| i.kind == CheckKind::DuplicateImage).unwrap();
     assert!(intra_dup.fix.as_deref().unwrap().contains("from the train split list"));
 }
@@ -356,7 +349,7 @@ fn stratified_split_end_to_end_and_materialize_on_disk() {
 fn audit_and_check_detect_duplicates_and_cross_split_leakage() {
     let t = TempDir::new("audit-leakage");
     let r = t.path();
-    write_yolo_ds(
+    let ds = open_yolo_ds(
         r,
         "train: images/train\nval: images/val\ntest: images/test\nnames: [cat, dog, unused]\n",
         &[
@@ -368,8 +361,6 @@ fn audit_and_check_detect_duplicates_and_cross_split_leakage() {
             ("val", "unique_val.png", (16, 16), [7, 8, 9], Some("0 0.5 0.5 0.2 0.2\n")),
         ],
     );
-
-    let ds = open(r).unwrap();
     let audit = ds.audit();
     assert!(
         !audit.is_clean()
@@ -384,7 +375,7 @@ fn audit_and_check_detect_duplicates_and_cross_split_leakage() {
     assert_eq!(audit.split_leakage[0].splits, vec![Split::Train, Split::Val, Split::Test]);
     assert_eq!((audit.split_leakage[0].images.len(), audit.empty_classes), (3, vec![2]));
 
-    let rep = check(r, &CheckOptions::default()).unwrap();
+    let rep = check_default(r);
     let dups: Vec<_> = rep.issues.iter().filter(|i| i.kind == CheckKind::DuplicateImage).collect();
     assert_eq!(dups.len(), 3, "{dups:#?}");
     assert!(dups.iter().any(|i| i.file.ends_with("t1_copy.png") && !i.message.contains("split leakage")));

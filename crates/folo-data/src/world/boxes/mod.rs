@@ -10,12 +10,12 @@ pub use export::export_world_split_to_yolo;
 use crate::bbox::BBox;
 use crate::convert::{mkdir, write_file_atomic};
 use crate::dataset::Split;
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, canonicalize_io, read_guarded};
 use crate::letterbox::{Letterbox, LetterboxOptions};
 use crate::world::augment::ResizeMode;
 use crate::world::types::EntityState;
 use crate::world::{bail_cfg, bail_fmt, guard_io};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::Deserializer;
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -40,19 +40,15 @@ pub fn env_entity_classes(env_name: &str) -> Option<&'static [&'static str]> {
     ENV_CLASSES.iter().find(|(n, _)| env_name.eq_ignore_ascii_case(n)).map(|(_, c)| *c)
 }
 
-/// One entity bounding box in normalized `[0, 1]` YOLO centre coordinates `(cx, cy, w, h)`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FrameBox {
-    /// Semantic class index (`0..classes.len()`).
-    pub class_id: u32,
-    /// Normalized box centre x in `[0, 1]`.
-    pub cx: f32,
-    /// Normalized box centre y in `[0, 1]`.
-    pub cy: f32,
-    /// Normalized box width in `(0, 1]`.
-    pub w: f32,
-    /// Normalized box height in `(0, 1]`.
-    pub h: f32,
+crate::data_structs! {
+    /// One entity bounding box in normalized `[0, 1]` YOLO centre coordinates `(cx, cy, w, h)`.
+    [Copy] FrameBox {
+        pub class_id: u32 => "Semantic class index (`0..classes.len()`).",
+        pub cx: f32 => "Normalized box centre x in `[0, 1]`.",
+        pub cy: f32 => "Normalized box centre y in `[0, 1]`.",
+        pub w: f32 => "Normalized box width in `(0, 1]`.",
+        pub h: f32 => "Normalized box height in `(0, 1]`.",
+    }
 }
 
 impl FrameBox {
@@ -315,16 +311,14 @@ where
     deserializer.deserialize_map(UniqueEpisodesVisitor)
 }
 
-/// Additive per-frame entity bounding-box sidecar for one split of a world dataset (`<split>_boxes.json`).
-///
-/// Stored alongside existing `.fep` v1 shards without modifying any `.fep` bytes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct WorldBoxSidecar {
-    /// Ordered semantic class names (`FrameBox::class_id` indexes into this vector).
-    pub classes: Vec<String>,
-    /// Deterministic mapping from `episode_id` to per-frame box lists (`episodes[id].len() == num_frames`).
-    #[serde(deserialize_with = "deserialize_unique_episodes")]
-    pub episodes: BTreeMap<String, Vec<Vec<FrameBox>>>,
+crate::data_structs! {
+    /// Additive per-frame entity bounding-box sidecar for one split of a world dataset (`<split>_boxes.json`).
+    ///
+    /// Stored alongside existing `.fep` v1 shards without modifying any `.fep` bytes.
+    [Default] WorldBoxSidecar {
+        pub classes: Vec<String> => "Ordered semantic class names (`FrameBox::class_id` indexes into this vector).",
+        #[serde(deserialize_with = "deserialize_unique_episodes")] pub episodes: BTreeMap<String, Vec<Vec<FrameBox>>> => "Deterministic mapping from `episode_id` to per-frame box lists (`episodes[id].len() == num_frames`).",
+    }
 }
 
 impl WorldBoxSidecar {
@@ -441,8 +435,7 @@ pub(crate) fn resolve_contained_sidecar(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(DataError::io(sidecar_path, e)),
     }
-    let canon_root = std::fs::canonicalize(root).map_err(|e| DataError::io(root, e))?;
-    let canon_path = std::fs::canonicalize(sidecar_path).map_err(|e| DataError::io(sidecar_path, e))?;
+    let (canon_root, canon_path) = (canonicalize_io(root)?, canonicalize_io(sidecar_path)?);
     if !canon_path.starts_with(&canon_root) || canon_path == canon_root {
         bail_cfg!(
             "refusing to read box sidecar outside dataset root {}: {} resolves outside root",
@@ -456,8 +449,7 @@ pub(crate) fn resolve_contained_sidecar(
 }
 
 pub(crate) fn load_world_boxes_from_path(path: &Path) -> Result<WorldBoxSidecar> {
-    guard_io(path)?;
-    let bytes = std::fs::read(path).map_err(|e| DataError::io(path, e))?;
+    let bytes = read_guarded(path)?;
     let sidecar: WorldBoxSidecar = serde_json::from_slice(&bytes).map_err(|e| {
         DataError::Format(format!("{}: invalid world box sidecar JSON: {e}", crate::paths::shown(path)))
     })?;

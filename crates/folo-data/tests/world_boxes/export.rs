@@ -2,18 +2,22 @@ use super::*;
 
 #[test]
 fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
+    let exp = |s: &Path, sp, d: &Path, st| export_world_split_to_yolo(s, sp, d, st);
+    let read_yaml = |d: &Path| std::fs::read_to_string(d.join("data.yaml")).unwrap();
+
     // 1. Clean single & multi-split YOLO export.
     let (w_dir, y1, y2) = (TestDir::new("wb-y-src"), TestDir::new("wb-y1"), TestDir::new("wb-y2"));
     synth_boxed(w_dir.path(), "breakout", 5, 12, 123, true);
-    let n1 = export_world_split_to_yolo(w_dir.path(), "train", y1.path(), 2).unwrap();
-    assert!(n1 > 0 && check(y1.path(), &CheckOptions::default()).unwrap().issues.is_empty());
+    assert!(exp(w_dir.path(), "train", y1.path(), 2).unwrap() > 0);
+    common::assert_check_clean(y1.path());
     assert_eq!(open(y1.path()).unwrap().classes, vec!["paddle", "ball", "brick"]);
-    let nt = export_world_split_to_yolo(w_dir.path(), "train", y2.path(), 3).unwrap();
-    let nv = export_world_split_to_yolo(w_dir.path(), "val", y2.path(), 3).unwrap();
-    assert!(export_world_split_to_yolo(w_dir.path(), "train", y2.path(), 3).is_err());
-    assert!(export_world_split_to_yolo(w_dir.path(), "test", y2.path(), 0).is_err());
+    let (nt, nv) =
+        (exp(w_dir.path(), "train", y2.path(), 3).unwrap(), exp(w_dir.path(), "val", y2.path(), 3).unwrap());
+    assert!(
+        exp(w_dir.path(), "train", y2.path(), 3).is_err() && exp(w_dir.path(), "test", y2.path(), 0).is_err()
+    );
     assert_eq!(open(y2.path()).unwrap().split_sizes(), [nt, nv, 0]);
-    assert!(check(y2.path(), &CheckOptions::default()).unwrap().issues.is_empty());
+    common::assert_check_clean(y2.path());
 
     // 2. Rollback on corrupt frame (incremental + fresh) + retry succeeds.
     let no_tmp = |root: &Path| {
@@ -26,45 +30,33 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     let (lw, out_rb, out_fr) =
         (TestDir::new("wb-rb-src"), TestDir::new("wb-rb-out"), TestDir::new("wb-rb-fresh"));
     make_loose_world(lw.path(), &["train", "val", "test"]);
-    assert_eq!(export_world_split_to_yolo(lw.path(), "train", out_rb.path(), 1).unwrap(), 2);
-    let yaml_before = std::fs::read_to_string(out_rb.path().join("data.yaml")).unwrap();
-    let vf1 = lw.path().join("episodes/val/val-ep0/frames/000001.png");
-    let good = std::fs::read(&vf1).unwrap();
-    std::fs::write(&vf1, b"corrupt").unwrap();
-    assert!(export_world_split_to_yolo(lw.path(), "val", out_rb.path(), 1).is_err());
-    assert!(
-        !out_rb.path().join("images/val").exists()
-            && !out_rb.path().join("labels/val").exists()
-            && std::fs::read_to_string(out_rb.path().join("data.yaml")).unwrap() == yaml_before
-    );
-    no_tmp(out_rb.path());
-    let tf1 = lw.path().join("episodes/train/train-ep0/frames/000001.png");
-    let good_t = std::fs::read(&tf1).unwrap();
-    std::fs::write(&tf1, b"corrupt").unwrap();
-    assert!(export_world_split_to_yolo(lw.path(), "train", out_fr.path(), 1).is_err());
-    assert!(
-        !out_fr.path().join("images/train").exists()
-            && !out_fr.path().join("labels/train").exists()
-            && !out_fr.path().join("data.yaml").exists()
-    );
-    no_tmp(out_fr.path());
-    std::fs::write(&tf1, &good_t).unwrap();
-    assert_eq!(export_world_split_to_yolo(lw.path(), "train", out_fr.path(), 1).unwrap(), 2);
-    std::fs::write(&vf1, &good).unwrap();
-    assert_eq!(export_world_split_to_yolo(lw.path(), "val", out_rb.path(), 1).unwrap(), 2);
-    assert!(check(out_rb.path(), &CheckOptions::default()).unwrap().issues.is_empty());
+    assert_eq!(exp(lw.path(), "train", out_rb.path(), 1).unwrap(), 2);
+    let yaml_before = read_yaml(out_rb.path());
+    for (sp, out, check_yaml) in [("val", out_rb.path(), true), ("train", out_fr.path(), false)] {
+        let f1 = lw.path().join(format!("episodes/{sp}/{sp}-ep0/frames/000001.png"));
+        let good = std::fs::read(&f1).unwrap();
+        std::fs::write(&f1, b"corrupt").unwrap();
+        assert!(exp(lw.path(), sp, out, 1).is_err());
+        assert!(!out.join(format!("images/{sp}")).exists() && !out.join(format!("labels/{sp}")).exists());
+        if check_yaml {
+            assert_eq!(read_yaml(out), yaml_before);
+        } else {
+            assert!(!out.join("data.yaml").exists());
+        }
+        no_tmp(out);
+        std::fs::write(&f1, &good).unwrap();
+        assert_eq!(exp(lw.path(), sp, out, 1).unwrap(), 2);
+    }
+    common::assert_check_clean(out_rb.path());
 
     // 3. Fresh test-only, stray images/val dir, unsupported yaml layouts, empty train dir, lockfile & race.
     let d_test = TestDir::new("wb-fresh-test");
-    assert!(
-        export_world_split_to_yolo(lw.path(), "test", d_test.path(), 1).is_err()
-            && !d_test.path().join("data.yaml").exists()
-    );
+    assert!(exp(lw.path(), "test", d_test.path(), 1).is_err() && !d_test.path().join("data.yaml").exists());
     let d_inc = TestDir::new("wb-inc");
-    export_world_split_to_yolo(lw.path(), "train", d_inc.path(), 1).unwrap();
+    exp(lw.path(), "train", d_inc.path(), 1).unwrap();
     std::fs::create_dir_all(d_inc.path().join("images/val")).unwrap();
-    export_world_split_to_yolo(lw.path(), "test", d_inc.path(), 1).unwrap();
-    assert!(!std::fs::read_to_string(d_inc.path().join("data.yaml")).unwrap().contains("val:"));
+    exp(lw.path(), "test", d_inc.path(), 1).unwrap();
+    assert!(!read_yaml(d_inc.path()).contains("val:"));
     for yaml in [
         "train: train.txt\nnames: [paddle, ball]\n",
         "train: images/train\nvalid: images/val\nnames: [paddle, ball]\n",
@@ -72,26 +64,23 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     ] {
         let d = TestDir::new("wb-bad-yaml");
         common::write(&d.path().join("data.yaml"), yaml);
-        assert!(
-            export_world_split_to_yolo(lw.path(), "val", d.path(), 1).is_err()
-                && !d.path().join("images").exists()
-        );
+        assert!(exp(lw.path(), "val", d.path(), 1).is_err() && !d.path().join("images").exists());
     }
     let d_et = TestDir::new("wb-empty-train");
     common::write(&d_et.path().join("data.yaml"), "train: images/train\nnames:\n  0: paddle\n  1: ball\n");
-    assert!(export_world_split_to_yolo(lw.path(), "test", d_et.path(), 1).is_err());
+    assert!(exp(lw.path(), "test", d_et.path(), 1).is_err());
     common::write(&d_et.path().join("images/train/README.txt"), "x");
-    assert!(export_world_split_to_yolo(lw.path(), "test", d_et.path(), 1).is_err());
+    assert!(exp(lw.path(), "test", d_et.path(), 1).is_err());
     common::save_img(&Image::new(16, 16, [80; 3]), &d_et.path().join("images/train/a.png"), ImageFormat::Png);
-    assert_eq!(export_world_split_to_yolo(lw.path(), "test", d_et.path(), 1).unwrap(), 2);
+    assert_eq!(exp(lw.path(), "test", d_et.path(), 1).unwrap(), 2);
 
     // Lockfile enforcement & multi-thread race.
     let d_lk = TestDir::new("wb-lock");
-    export_world_split_to_yolo(lw.path(), "train", d_lk.path(), 1).unwrap();
+    exp(lw.path(), "train", d_lk.path(), 1).unwrap();
     let lock = d_lk.path().join(".folo-export.lock");
     assert!(!lock.exists());
     common::write(&lock, "pid=999\n");
-    assert_err_contains(export_world_split_to_yolo(lw.path(), "val", d_lk.path(), 1), ".folo-export.lock");
+    assert_err_contains(exp(lw.path(), "val", d_lk.path(), 1), ".folo-export.lock");
     assert!(lock.exists());
     std::fs::remove_file(&lock).unwrap();
     let bar = Arc::new(std::sync::Barrier::new(2));
@@ -105,7 +94,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     let (h1, h2) = (spawn("val", bar.clone()), spawn("test", bar));
     let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
     assert!((r1.is_ok() || r2.is_ok()) && !lock.exists());
-    assert!(check(d_lk.path(), &CheckOptions::default()).unwrap().issues.is_empty());
+    common::assert_check_clean(d_lk.path());
 
     // Duplicate episode IDs rejected in export.
     let (d_dup, d_dup_out) = (TestDir::new("wb-dup"), TestDir::new("wb-dup-out"));
@@ -128,10 +117,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     );
     save_world_boxes(d_dup.path(), "train", &box_sidecar(&["obj"], [("dup_ep", vec![vec![], vec![]])]))
         .unwrap();
-    assert_err_contains(
-        export_world_split_to_yolo(d_dup.path(), "train", d_dup_out.path(), 1),
-        "duplicate episode id",
-    );
+    assert_err_contains(exp(d_dup.path(), "train", d_dup_out.path(), 1), "duplicate episode id");
 
     // 4. Sidecar preservation across pack_frames_to_fep, pack_world, split_world_dataset + escaping symlink rejection.
     let (fep_d, unp_d, resplit_d) =
@@ -171,8 +157,7 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
     let (sym_w, outside, sym_out) =
         (TestDir::new("wb-sym"), TestDir::new("wb-out"), TestDir::new("wb-sym-fep"));
     make_loose_world(sym_w.path(), &["train"]);
-    let sc_p = sym_w.path().join("train_boxes.json");
-    let out_f = outside.path().join("secret.json");
+    let (sc_p, out_f) = (sym_w.path().join("train_boxes.json"), outside.path().join("secret.json"));
     std::fs::copy(&sc_p, &out_f).unwrap();
     std::fs::remove_file(&sc_p).unwrap();
     #[cfg(unix)]
@@ -183,12 +168,13 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
             || common::link_folder(&sc_p, outside.path()).is_ok()
     );
     let sds = open_world(sym_w.path()).unwrap();
-    assert_err_contains(packed_world_len(&sds), "outside");
-    assert_err_contains(pack_world(&sds, &mut Vec::new()), "outside");
-    assert_err_contains(
-        pack_frames_to_fep(sym_w.path(), sym_out.path(), FrameCodec::RawRgb24, 90, None),
-        "outside",
-    );
-    assert_err_contains(load_world_boxes(sym_w.path(), "train"), "outside");
+    for res in [
+        packed_world_len(&sds).map(|_| ()),
+        pack_world(&sds, &mut Vec::new()).map(|_| ()),
+        pack_frames_to_fep(sym_w.path(), sym_out.path(), FrameCodec::RawRgb24, 90, None).map(|_| ()),
+        load_world_boxes(sym_w.path(), "train").map(|_| ()),
+    ] {
+        assert_err_contains(res, "outside");
+    }
     let _ = std::fs::remove_file(&sc_p).or_else(|_| std::fs::remove_dir(&sc_p));
 }

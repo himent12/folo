@@ -6,10 +6,10 @@
 
 use crate::image::Image;
 use crate::synthetic::math;
-use crate::synthetic::raster::{Canvas, Paint, Prim};
+use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, clone_bg, continuous_space, discrete_space, empty_bg, entity,
-    flat_paint, impl_env_common, parse_car_action, rgb_f32, step_out,
+    Environment, clone_bg, define_env, entity, flat_paint, impl_env_common, parse_car_action, shaded_paint,
+    step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
@@ -73,25 +73,13 @@ struct DriveState {
     hazard_r: f32,
 }
 
-/// Interactive top-down driving environment with continuous or discrete steering and throttle.
-#[derive(Clone)]
-pub struct DriveEnv {
-    base: EnvBase,
-    continuous: bool,
-    s: DriveState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg DriveEnv, DriveState, cont = true,
+    "Interactive top-down driving environment with continuous or discrete steering and throttle.",
+    "Creates a new `drive` environment (default: continuous 2D `[steer, throttle]`)."
+);
 
 impl DriveEnv {
-    /// Creates a new `drive` environment (default: continuous 2D `[steer, throttle]`).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(true);
-        let mut env =
-            DriveEnv { base: EnvBase::new(cfg), continuous, s: DriveState::default(), bg_cache: empty_bg() };
-        env.reset(0);
-        env
-    }
-
     fn dist_to_centerline(&self, x: f32, y: f32) -> f32 {
         let mut best_d2 = f32::MAX;
         let cl = &self.s.centerline;
@@ -107,7 +95,7 @@ impl DriveEnv {
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let mut c = Canvas::new(w, h);
         let hw = self.s.track.half_width;
         let curb_outer = hw + (w.min(h) as f32 * 0.022).max(1.5);
@@ -141,19 +129,11 @@ fn rotated_rect(cx: f32, cy: f32, half_len: f32, half_wid: f32, heading: f32) ->
 }
 
 impl Environment for DriveEnv {
-    impl_env_common!("drive");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["steer", "throttle"], &[-1.0, -1.0], &[1.0, 1.0])
-        } else {
-            discrete_space(&["coast", "accel", "brake", "left", "right"])
-        }
-    }
+    impl_env_common!("drive", disc: ["coast", "accel", "brake", "left", "right"], cont: ["steer", "throttle"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0xD817_E001);
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let min_s = w.min(h);
         let track = TrackParams {
             cx: w * 0.5,
@@ -191,7 +171,7 @@ impl Environment for DriveEnv {
 
     fn step(&mut self, action: &Action) -> StepOut {
         self.base.step_count += 1;
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let min_s = w.min(h);
         let (steer, throttle) = parse_car_action(action, -0.7, 0.6, false);
 
@@ -237,14 +217,13 @@ impl Environment for DriveEnv {
             self.base.award(&mut reward, &mut events, 1.0, ev);
         }
 
-        let done = self.base.finish(events, DoneFlag::Running);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, DoneFlag::Running)
     }
 
     fn render(&self) -> Image {
         let s = &self.s;
         let mut canvas = clone_bg(&self.bg_cache);
-        let gate_r = (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32 * 0.044).max(3.0);
+        let gate_r = (self.base.min_dim() * 0.044).max(3.0);
         for (i, &g) in s.gates.iter().enumerate() {
             let (col, r) = if i == s.next_gate {
                 (GATE_ACTIVE_RGB, gate_r * 1.15)
@@ -253,17 +232,17 @@ impl Environment for DriveEnv {
             };
             canvas.draw(
                 &[Prim::Annulus { c: g, mid: r * 0.72, half: (r * 0.32).max(1.2) }],
-                &Paint { color: rgb_f32(col), shade: 0.04, shadow: ([0.0, 0.0], 0.0), rim: 0.04 },
+                &shaded_paint(col, 0.04, ([0.0, 0.0], 0.0), 0.04),
             );
         }
         canvas.draw(
             &[Prim::Disc { c: [s.hazard_x, s.hazard_y], r: s.hazard_r }],
-            &Paint { color: rgb_f32(HAZARD_RGB), shade: 0.06, shadow: ([1.0, 1.0], 0.2), rim: 0.06 },
+            &shaded_paint(HAZARD_RGB, 0.06, ([1.0, 1.0], 0.2), 0.06),
         );
         let (half_len, half_wid) = (s.car_r * 1.3, s.car_r * 0.8);
         canvas.draw(
             &[rotated_rect(s.car_x, s.car_y, half_len, half_wid, s.car_heading)],
-            &Paint { color: rgb_f32(CAR_RGB), shade: 0.06, shadow: ([1.2, 1.2], 0.22), rim: 0.06 },
+            &shaded_paint(CAR_RGB, 0.06, ([1.2, 1.2], 0.22), 0.06),
         );
         let (sh, ch) = math::sin_cos(s.car_heading);
         canvas.draw(
@@ -282,7 +261,7 @@ impl Environment for DriveEnv {
     fn state_info(&self) -> StepInfo {
         let s = &self.s;
         let (sh, ch) = math::sin_cos(s.car_heading);
-        let gate_r = (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32 * 0.044).max(3.0);
+        let gate_r = (self.base.min_dim() * 0.044).max(3.0);
         let mut entities = Vec::with_capacity(2 + s.gates.len());
         entities.push(entity(
             0,

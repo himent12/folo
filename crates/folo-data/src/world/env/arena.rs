@@ -5,10 +5,10 @@
 
 use crate::image::Image;
 use crate::synthetic::math;
-use crate::synthetic::raster::{Canvas, Paint, Prim};
+use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, bounce_in_bounds, clone_bg, continuous_space, discrete_space, dist2,
-    draw_hud_bar, empty_bg, entity, fill_canvas_rect, flat_paint, impl_env_common, rgb_f32, step_out,
+    Environment, bounce_in_bounds, clone_bg, define_env, dist2, draw_hud_bar, entity, fill_canvas_rect,
+    flat_paint, impl_env_common, rgb_f32, shaded_paint, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::PI;
@@ -64,34 +64,22 @@ struct ArenaState {
     obstacles: Vec<Obstacle>,
 }
 
-/// Interactive 2D physics arena with elastic collisions and star collection.
-#[derive(Clone)]
-pub struct ArenaEnv {
-    base: EnvBase,
-    continuous: bool,
-    s: ArenaState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg ArenaEnv, ArenaState, cont = false,
+    "Interactive 2D physics arena with elastic collisions and star collection.",
+    "Creates a new `arena` environment (default: 9-way discrete action space)."
+);
 
 impl ArenaEnv {
-    /// Creates a new `arena` environment (default: 9-way discrete action space).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(false);
-        let mut env =
-            ArenaEnv { base: EnvBase::new(cfg), continuous, s: ArenaState::default(), bg_cache: empty_bg() };
-        env.reset(0);
-        env
-    }
-
     fn play_bounds(&self) -> (f32, f32, f32, f32) {
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let margin = (w.min(h) * 0.04).max(3.0);
         let top = (h * 0.09).max(margin + 4.0);
         (margin, top, w - margin, h - margin)
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let mut c = Canvas::new(w, h);
         let tile = (w.min(h) / 8).max(4);
         for y in 0..h {
@@ -104,14 +92,15 @@ impl ArenaEnv {
         let (ix0, iy0, ix1, iy1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         let wall = [0.22, 0.26, 0.33];
         fill_canvas_rect(&mut c, 0, 0, w, iy0, [0.08, 0.10, 0.13]);
-        fill_canvas_rect(&mut c, 0, iy0, ix0, h, wall);
-        fill_canvas_rect(&mut c, ix1, iy0, w, h, wall);
-        fill_canvas_rect(&mut c, 0, iy1, w, h, wall);
-        fill_canvas_rect(&mut c, ix0, iy0.saturating_sub(2), ix1, iy0, wall);
+        for [rx0, ry0, rx1, ry1] in
+            [[0, iy0, ix0, h], [ix1, iy0, w, h], [0, iy1, w, h], [ix0, iy0.saturating_sub(2), ix1, iy0]]
+        {
+            fill_canvas_rect(&mut c, rx0, ry0, rx1, ry1, wall);
+        }
         for obs in &self.s.obstacles {
             c.draw(
                 &[Prim::Disc { c: [obs.x, obs.y], r: obs.r }],
-                &Paint { color: rgb_f32(OBSTACLE_RGB), shade: 0.08, shadow: ([1.5, 1.5], 0.2), rim: 0.12 },
+                &shaded_paint(OBSTACLE_RGB, 0.08, ([1.5, 1.5], 0.2), 0.12),
             );
         }
         self.bg_cache = std::sync::Arc::new(c);
@@ -228,29 +217,11 @@ fn bounce_static_obs(x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f3
 }
 
 impl Environment for ArenaEnv {
-    impl_env_common!("arena");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["ax", "ay"], &[-1.0, -1.0], &[1.0, 1.0])
-        } else {
-            discrete_space(&[
-                "noop",
-                "up",
-                "down",
-                "left",
-                "right",
-                "up_left",
-                "up_right",
-                "down_left",
-                "down_right",
-            ])
-        }
-    }
+    impl_env_common!("arena", disc: ["noop", "up", "down", "left", "right", "up_left", "up_right", "down_left", "down_right"], cont: ["ax", "ay"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0xA8E4_A001);
-        let scale = self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32;
+        let scale = self.base.min_dim();
         let (x0, y0, x1, y1) = self.play_bounds();
         self.s = ArenaState {
             player_x: (x0 + x1) * 0.5,
@@ -297,7 +268,7 @@ impl Environment for ArenaEnv {
 
     fn step(&mut self, action: &Action) -> StepOut {
         self.base.step_count += 1;
-        let scale = self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32;
+        let scale = self.base.min_dim();
         let (accel_gain, max_speed) = (scale * 0.015, scale * 0.055);
         let (ax, ay) = self.parse_accel(action);
         let (x0, y0, x1, y1) = self.play_bounds();
@@ -389,15 +360,14 @@ impl Environment for ArenaEnv {
             (self.s.stars[i].x, self.s.stars[i].y) = self.spawn_clear_pos(sr);
         }
 
-        let done = self.base.finish(events, DoneFlag::Running);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, DoneFlag::Running)
     }
 
     fn render(&self) -> Image {
         let s = &self.s;
         let mut canvas = clone_bg(&self.bg_cache);
 
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let bar_h = (h / 24).max(2);
         let bar_y0 = ((h as f32 * 0.045) as usize).saturating_sub(bar_h / 2).max(1);
         let bar_x0 = (w / 16).max(3);
@@ -412,7 +382,7 @@ impl Environment for ArenaEnv {
         for st in &s.stars {
             canvas.draw(
                 &[star_poly(st.x, st.y, st.r)],
-                &Paint { color: rgb_f32(STAR_RGB), shade: 0.06, shadow: ([1.0, 1.0], 0.15), rim: 0.06 },
+                &shaded_paint(STAR_RGB, 0.06, ([1.0, 1.0], 0.15), 0.06),
             );
         }
         for b in &s.bouncers {
@@ -421,14 +391,11 @@ impl Environment for ArenaEnv {
             } else {
                 reg_poly(b.x, b.y, b.r, b.shape_sides, 0.4)
             };
-            canvas.draw(
-                &[prim],
-                &Paint { color: rgb_f32(b.color), shade: 0.06, shadow: ([1.0, 1.0], 0.18), rim: 0.06 },
-            );
+            canvas.draw(&[prim], &shaded_paint(b.color, 0.06, ([1.0, 1.0], 0.18), 0.06));
         }
         canvas.draw(
             &[Prim::Disc { c: [s.player_x, s.player_y], r: s.player_r }],
-            &Paint { color: rgb_f32(PLAYER_RGB), shade: 0.06, shadow: ([1.0, 1.5], 0.2), rim: 0.06 },
+            &shaded_paint(PLAYER_RGB, 0.06, ([1.0, 1.5], 0.2), 0.06),
         );
         let (dx, dy) = (s.thrust_dir[0], s.thrust_dir[1]);
         let ((px, py), r) = ((-dy, dx), s.player_r);

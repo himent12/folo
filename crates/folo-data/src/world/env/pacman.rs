@@ -9,8 +9,8 @@
 use crate::image::Image;
 use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, GridBoard, clone_bg, discrete_space, draw_top_hud_bar, empty_bg, entity,
-    entity_paint, fill_canvas_rect, flat_paint, impl_env_common, parse_4dir, rect_prim, rgb_f32, step_out,
+    Environment, GridBoard, clone_bg, define_env, draw_top_hud_bar, entity, entity_paint, fill_canvas_rect,
+    flat_paint, impl_env_common, parse_4dir, rect_prim, rgb_f32, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -95,24 +95,15 @@ struct PacmanState {
     ghosts: Vec<Ghost>,
 }
 
-/// Interactive compact arcade Pac-Man maze environment.
-#[derive(Clone)]
-pub struct PacmanEnv {
-    base: EnvBase,
-    s: PacmanState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg PacmanEnv, PacmanState,
+    "Interactive compact arcade Pac-Man maze environment.",
+    "Creates a new `pacman` environment (discrete-only 5-way action space; `cfg.continuous` is ignored)."
+);
 
 impl PacmanEnv {
-    /// Creates a new `pacman` environment (discrete-only 5-way action space; `cfg.continuous` is ignored).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let mut env = PacmanEnv { base: EnvBase::new(cfg), s: PacmanState::default(), bg_cache: empty_bg() };
-        env.reset(0);
-        env
-    }
-
     fn board(&self) -> GridBoard {
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let pad = (w.min(h) * 0.02).max(1.0);
         let top = (h * 0.10).max(pad + 4.0);
         GridBoard::new(
@@ -134,7 +125,7 @@ impl PacmanEnv {
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let mut c = Canvas::new(w, h);
         c.px.fill([0.03, 0.04, 0.08]);
         let b = self.board();
@@ -231,11 +222,7 @@ impl PacmanEnv {
 }
 
 impl Environment for PacmanEnv {
-    impl_env_common!("pacman");
-
-    fn action_space(&self) -> ActionSpace {
-        discrete_space(&["noop", "up", "down", "left", "right"])
-    }
+    impl_env_common!("pacman", disc: ["noop", "up", "down", "left", "right"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0x9AC3_0001);
@@ -282,10 +269,7 @@ impl Environment for PacmanEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
+        super::begin_step!(self);
         for g in &mut self.s.ghosts {
             g.moved_dir = (0, 0);
             g.just_respawned = false;
@@ -342,8 +326,7 @@ impl Environment for PacmanEnv {
             self.base.award(&mut reward, &mut events, 2.0, event::GOAL);
             done = DoneFlag::Terminated;
         }
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, done)
     }
 
     fn render(&self) -> Image {
@@ -480,6 +463,7 @@ impl Environment for PacmanEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::env::EnvConfig;
 
     #[test]
     fn eating_frightened_ghost_near_home_does_not_counter_kill_same_step() {

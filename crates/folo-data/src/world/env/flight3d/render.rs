@@ -9,11 +9,11 @@ use super::{
 };
 use crate::image::Image;
 use crate::synthetic::math;
-use crate::world::boxes::{FrameBox, env_entity_classes};
+use crate::world::boxes::FrameBox;
 use crate::world::env::{
     PxBounds, alloc_rgb_frame, class_id_of, draw_flash_borders_u8, draw_hud_bar_u8, draw_hud_pips_u8,
-    fill_rect_u8 as fill_rect, fog_factor, lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8, px_range,
-    rect_centered,
+    draw_hud_strip_u8, fill_rect_u8 as fill_rect, fog_factor, lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8,
+    px_range, rect_centered,
 };
 
 #[inline]
@@ -124,7 +124,7 @@ impl Flight3dEnv {
 
     pub(super) fn render_frame(&self) -> Image {
         let s = &self.s;
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let (wf, hf) = (w as f32, h as f32);
         let (cx, cy, focal) = (wf * 0.5, hf * 0.5, self.focal());
         let inv_focal = 1.0 / focal;
@@ -363,8 +363,7 @@ impl Flight3dEnv {
             );
         }
 
-        let (hud_h, pad) = ((h / 16).max(3), (w / 32).max(2));
-        fill_rect(&mut data, dims, [0, 0, w, hud_h + 2], [10, 12, 22]);
+        let (hud_h, pad) = draw_hud_strip_u8(&mut data, dims, [10, 12, 22]);
         draw_hud_pips_u8(&mut data, dims, pad, hud_h, (w / 14).max(3), s.shields as usize, PLAYER_RGB);
         let (bar_x0, bar_w) = (w / 3, w.saturating_sub(w / 3 + pad));
         if bar_w >= 4 {
@@ -387,11 +386,8 @@ impl Flight3dEnv {
     pub(super) fn compute_render_boxes(&self) -> Vec<FrameBox> {
         let s = &self.s;
         let res = self.base.cfg.resolution;
-        let classes = env_entity_classes("flight3d").unwrap_or(&[]);
-        if res[0] == 0 || res[1] == 0 || classes.is_empty() {
-            return Vec::new();
-        }
-        let (w, h, wf, hf) = (res[0] as usize, res[1] as usize, res[0] as f32, res[1] as f32);
+        let Some(classes) = self.base.render_box_classes("flight3d") else { return Vec::new() };
+        let ((w, h), (wf, hf)) = (self.base.res_usize(), self.base.res_f32());
         let (hud_cutoff, focal) = (((h / 16).max(3) + 2).min(h), self.focal());
         let mut boxes = Vec::with_capacity(1 + s.rings.len() + s.hazards.len() + s.bolts.len());
 

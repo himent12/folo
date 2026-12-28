@@ -4,12 +4,11 @@
 //! Zero `libm` calls: uses only IEEE basic ops.
 
 use crate::image::Image;
-use crate::synthetic::raster::{Canvas, Paint, Prim};
+use crate::synthetic::raster::Prim;
 use crate::world::boxes::{FrameBox, env_entity_classes};
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, circle_aabb_hit_normal, clone_bg, continuous_space, discrete_space,
-    empty_bg, entity, fill_canvas_rect, impl_env_common, parse_1d_paddle, push_box, rect_centered, rect_prim,
-    rgb_f32, step_out,
+    Environment, circle_aabb_hit_normal, clone_bg, define_env, entity, fill_canvas_rect, gradient_canvas,
+    impl_env_common, parse_1d_paddle, push_box, rect_centered, rect_prim, shaded_paint, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -52,63 +51,35 @@ struct BreakoutState {
     bricks: Vec<Brick>,
 }
 
-/// Interactive arcade brick-breaker environment with swept circle-vs-AABB collisions.
-#[derive(Clone)]
-pub struct BreakoutEnv {
-    base: EnvBase,
-    continuous: bool,
-    s: BreakoutState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg BreakoutEnv, BreakoutState, cont = false,
+    "Interactive arcade brick-breaker environment with swept circle-vs-AABB collisions.",
+    "Creates a new `breakout` environment (default: 3-way discrete action space)."
+);
 
 impl BreakoutEnv {
-    /// Creates a new `breakout` environment (default: 3-way discrete action space).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(false);
-        let mut env = BreakoutEnv {
-            base: EnvBase::new(cfg),
-            continuous,
-            s: BreakoutState::default(),
-            bg_cache: empty_bg(),
-        };
-        env.reset(0);
-        env
-    }
-
     fn wall_margin(&self) -> f32 {
-        (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32 * 0.035).max(2.0)
+        (self.base.min_dim() * 0.035).max(2.0)
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
-        let mut c = Canvas::new(w, h);
-        for y in 0..h {
-            let t = y as f32 / h.max(1) as f32;
-            c.px[y * w..(y + 1) * w].fill([0.06 + 0.02 * t, 0.07 + 0.03 * t, 0.12 + 0.04 * t]);
-        }
+        let (w, h) = self.base.res_usize();
+        let mut c = gradient_canvas(w, h, [0.06, 0.07, 0.12], [0.02, 0.03, 0.04]);
         let m = self.wall_margin().round() as usize;
         let rail = [0.24, 0.29, 0.38];
-        fill_canvas_rect(&mut c, 0, 0, w, m, rail);
-        fill_canvas_rect(&mut c, 0, 0, m, h, rail);
-        fill_canvas_rect(&mut c, w.saturating_sub(m), 0, w, h, rail);
+        for [x0, y0, x1, y1] in [[0, 0, w, m], [0, 0, m, h], [w.saturating_sub(m), 0, w, h]] {
+            fill_canvas_rect(&mut c, x0, y0, x1, y1, rail);
+        }
         self.bg_cache = std::sync::Arc::new(c);
     }
 }
 
 impl Environment for BreakoutEnv {
-    impl_env_common!("breakout");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["paddle_vel"], &[-1.0], &[1.0])
-        } else {
-            discrete_space(&["stay", "left", "right"])
-        }
-    }
+    impl_env_common!("breakout", disc: ["stay", "left", "right"], cont: ["paddle_vel"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0xB8EA_0001);
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let m = self.wall_margin();
         let (paddle_hw, paddle_hh) = ((w * 0.115).max(5.0), (h * 0.025).max(2.0));
         let (paddle_x, paddle_y) = (w * 0.5 + self.base.rng.uniform(-w * 0.12, w * 0.12), h * 0.88);
@@ -158,11 +129,8 @@ impl Environment for BreakoutEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        super::begin_step!(self);
+        let (w, h) = self.base.res_f32();
         let m = self.wall_margin();
         let cmd = parse_1d_paddle(action, false);
         let s = &mut self.s;
@@ -242,8 +210,7 @@ impl Environment for BreakoutEnv {
             }
         }
 
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, done)
     }
 
     fn render(&self) -> Image {
@@ -252,7 +219,7 @@ impl Environment for BreakoutEnv {
         for b in s.bricks.iter().filter(|b| b.active) {
             canvas.draw(
                 &[rect_prim(b.x0, b.y0, b.x1, b.y1)],
-                &Paint { color: rgb_f32(b.color), shade: 0.06, shadow: ([0.8, 0.8], 0.15), rim: 0.06 },
+                &shaded_paint(b.color, 0.06, ([0.8, 0.8], 0.15), 0.06),
             );
         }
         canvas.draw(
@@ -262,11 +229,11 @@ impl Environment for BreakoutEnv {
                 s.paddle_x + s.paddle_hw,
                 s.paddle_y + s.paddle_hh,
             )],
-            &Paint { color: rgb_f32(PADDLE_RGB), shade: 0.06, shadow: ([0.8, 1.0], 0.18), rim: 0.06 },
+            &shaded_paint(PADDLE_RGB, 0.06, ([0.8, 1.0], 0.18), 0.06),
         );
         canvas.draw(
             &[Prim::Disc { c: [s.ball_x, s.ball_y], r: s.ball_r }],
-            &Paint { color: rgb_f32(BALL_RGB), shade: 0.04, shadow: ([0.8, 0.8], 0.18), rim: 0.04 },
+            &shaded_paint(BALL_RGB, 0.04, ([0.8, 0.8], 0.18), 0.04),
         );
         canvas.to_image_clean()
     }

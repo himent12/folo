@@ -394,18 +394,18 @@ mod tests {
         }
     }
 
-    fn solid_img(w: u32, h: u32, rgb: [u8; 3]) -> Image {
-        Image { width: w, height: h, data: rgb.repeat((w * h) as usize) }
-    }
-
     fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> {
         Arc::new(MockWorldDataset { inner: in_mem_ds(episodes), reads: AtomicUsize::new(0) })
     }
 
     fn sample_episodes() -> Vec<Vec<Image>> {
         vec![
-            vec![solid_img(4, 4, [10, 20, 30]), solid_img(4, 4, [40, 50, 60]), solid_img(4, 4, [70, 80, 90])],
-            vec![solid_img(4, 4, [100, 150, 200]), solid_img(4, 4, [255, 0, 128])],
+            vec![
+                Image::new(4, 4, [10, 20, 30]),
+                Image::new(4, 4, [40, 50, 60]),
+                Image::new(4, 4, [70, 80, 90]),
+            ],
+            vec![Image::new(4, 4, [100, 150, 200]), Image::new(4, 4, [255, 0, 128])],
         ]
     }
 
@@ -456,7 +456,7 @@ mod tests {
             }
         }
         let mixed_ds = Arc::new(in_mem_ds(vec![vec![
-            solid_img(4, 4, [10, 20, 30]),
+            Image::new(4, 4, [10, 20, 30]),
             Image { width: 8, height: 2, data: wide_data },
         ]]));
         assert!(mixed_ds.get_raw_rgb24(0, 0).is_some() && mixed_ds.get_raw_rgb24(0, 1).is_none());

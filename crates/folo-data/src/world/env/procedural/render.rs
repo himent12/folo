@@ -221,42 +221,7 @@ pub(crate) fn render_frame(
 
 #[inline]
 fn local_pt(cx: f32, cy: f32, facing: [f32; 2], fwd: f32, lat: f32) -> [f32; 2] {
-    let (fx, fy) = (facing[0], facing[1]);
-    [cx + fx * fwd - fy * lat, cy + fy * fwd + fx * lat]
-}
-
-#[inline]
-fn triangle_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 3] {
-    [
-        local_pt(cx, cy, facing, r, 0.0),
-        local_pt(cx, cy, facing, -0.82 * r, 0.82 * r),
-        local_pt(cx, cy, facing, -0.82 * r, -0.82 * r),
-    ]
-}
-
-#[inline]
-fn diamond_verts(cx: f32, cy: f32, r: f32) -> [[f32; 2]; 4] {
-    [[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]]
-}
-
-#[inline]
-fn ring_params(r: f32) -> (f32, f32) {
-    (r * 0.72, (r * 0.28).max(0.9))
-}
-
-#[inline]
-fn ship_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
-    [
-        local_pt(cx, cy, facing, r, 0.0),
-        local_pt(cx, cy, facing, -0.78 * r, 0.90 * r),
-        local_pt(cx, cy, facing, -0.35 * r, 0.0),
-        local_pt(cx, cy, facing, -0.78 * r, -0.90 * r),
-    ]
-}
-
-#[inline]
-fn ship_cockpit(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
-    (local_pt(cx, cy, facing, r * 0.12, 0.0), (r * 0.22).max(0.8))
+    [cx + facing[0] * fwd - facing[1] * lat, cy + facing[1] * fwd + facing[0] * lat]
 }
 
 #[inline]
@@ -269,45 +234,71 @@ fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> 
     ]
 }
 
-#[inline]
-fn car_body_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
-    local_rect(cx, cy, facing, -r * 0.95, r * 0.95, r * 0.62)
+enum ShapeLayer<'a> {
+    Poly(&'a [[f32; 2]]),
+    Discs(&'a [([f32; 2], f32)]),
+    Annulus { c: [f32; 2], mid: f32, half: f32 },
 }
 
-#[inline]
-fn car_headlights(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], [f32; 2], f32) {
-    let (h_off, hw_off, hr) = (r * 0.95 * 0.88, r * 0.62 * 0.55, (r * 0.16).max(0.7));
-    (local_pt(cx, cy, facing, h_off, hw_off), local_pt(cx, cy, facing, h_off, -hw_off), hr)
-}
-
-#[inline]
-fn has_player_pip(shape: ProceduralShape) -> bool {
-    matches!(
-        shape,
-        ProceduralShape::Circle | ProceduralShape::Rect | ProceduralShape::Diamond | ProceduralShape::Ring
-    )
-}
-
-#[inline]
-fn player_pip(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
-    (local_pt(cx, cy, facing, r * 0.48, 0.0), (r * 0.22).max(0.8))
-}
-
-#[inline]
-fn disc_bounds(c: [f32; 2], r: f32) -> [f32; 4] {
-    [c[0] - r, c[1] - r, c[0] + r, c[1] + r]
-}
-
-#[inline]
-fn poly_bounds(pts: &[[f32; 2]]) -> [f32; 4] {
-    pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
-        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
-    })
-}
-
-#[inline]
-fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+#[allow(clippy::too_many_arguments)]
+fn for_each_shape_layer(
+    shape: ProceduralShape,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    facing: [f32; 2],
+    color: [u8; 3],
+    is_player: bool,
+    mut emit: impl FnMut(ShapeLayer<'_>, &Paint),
+) {
+    let pt = |fwd, lat| local_pt(cx, cy, facing, fwd, lat);
+    let paint = entity_paint(color, 0.08);
+    use ProceduralShape::*;
+    match shape {
+        Circle => emit(ShapeLayer::Discs(&[([cx, cy], r)]), &paint),
+        Rect => {
+            let h = r * RECT_HALF_SCALE;
+            emit(
+                ShapeLayer::Poly(&[[cx - h, cy - h], [cx + h, cy - h], [cx + h, cy + h], [cx - h, cy + h]]),
+                &paint,
+            );
+        }
+        Triangle => {
+            emit(ShapeLayer::Poly(&[pt(r, 0.0), pt(-0.82 * r, 0.82 * r), pt(-0.82 * r, -0.82 * r)]), &paint)
+        }
+        Diamond => emit(ShapeLayer::Poly(&[[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]]), &paint),
+        Ring => emit(ShapeLayer::Annulus { c: [cx, cy], mid: r * 0.72, half: (r * 0.28).max(0.9) }, &paint),
+        Ship => {
+            emit(
+                ShapeLayer::Poly(&[
+                    pt(r, 0.0),
+                    pt(-0.78 * r, 0.90 * r),
+                    pt(-0.35 * r, 0.0),
+                    pt(-0.78 * r, -0.90 * r),
+                ]),
+                &paint,
+            );
+            emit(
+                ShapeLayer::Discs(&[(pt(r * 0.12, 0.0), (r * 0.22).max(0.8))]),
+                &flat_paint([0.92, 0.98, 1.0]),
+            );
+        }
+        Car => {
+            let (h_off, hw_off, hr) = (r * 0.95 * 0.88, r * 0.62 * 0.55, (r * 0.16).max(0.7));
+            emit(ShapeLayer::Poly(&local_rect(cx, cy, facing, -r * 0.95, r * 0.95, r * 0.62)), &paint);
+            emit(
+                ShapeLayer::Poly(&local_rect(cx, cy, facing, r * 0.15, r * 0.52, r * 0.62 * 0.76)),
+                &flat_paint([0.14, 0.22, 0.30]),
+            );
+            emit(
+                ShapeLayer::Discs(&[(pt(h_off, hw_off), hr), (pt(h_off, -hw_off), hr)]),
+                &flat_paint([1.0, 0.98, 0.72]),
+            );
+        }
+    }
+    if is_player && matches!(shape, Circle | Rect | Diamond | Ring) {
+        emit(ShapeLayer::Discs(&[(pt(r * 0.48, 0.0), (r * 0.22).max(0.8))]), &flat_paint([0.96, 0.99, 1.0]));
+    }
 }
 
 /// Computes exact clamped axis-aligned pixel bounds `[x0, y0, x1, y1]` for a rendered shape
@@ -324,39 +315,21 @@ pub(crate) fn shape_pixel_bounds(
     res: [u32; 2],
 ) -> [f32; 4] {
     let (wf, hf) = (res[0] as f32, res[1] as f32);
-    let cx = x * wf;
-    let cy = y * hf;
     let r = (radius * wf.min(hf)).max(min_radius_px);
-
-    let mut b = match shape {
-        ProceduralShape::Circle => disc_bounds([cx, cy], r),
-        ProceduralShape::Rect => {
-            let h = r * RECT_HALF_SCALE;
-            [cx - h, cy - h, cx + h, cy + h]
-        }
-        ProceduralShape::Triangle => poly_bounds(&triangle_verts(cx, cy, r, facing)),
-        ProceduralShape::Diamond => poly_bounds(&diamond_verts(cx, cy, r)),
-        ProceduralShape::Ring => {
-            let (mid, half) = ring_params(r);
-            disc_bounds([cx, cy], mid + half)
-        }
-        ProceduralShape::Ship => {
-            let body = poly_bounds(&ship_verts(cx, cy, r, facing));
-            let (cc, cr) = ship_cockpit(cx, cy, r, facing);
-            union_bounds(body, disc_bounds(cc, cr))
-        }
-        ProceduralShape::Car => {
-            let body = poly_bounds(&car_body_verts(cx, cy, r, facing));
-            let (hl_c, hr_c, hr) = car_headlights(cx, cy, r, facing);
-            union_bounds(union_bounds(body, disc_bounds(hl_c, hr)), disc_bounds(hr_c, hr))
-        }
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    let mut union = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
     };
-
-    if is_player && has_player_pip(shape) {
-        let (pc, pr) = player_pip(cx, cy, r, facing);
-        b = union_bounds(b, disc_bounds(pc, pr));
-    }
-
+    for_each_shape_layer(shape, x * wf, y * hf, r, facing, [0; 3], is_player, |layer, _| match layer {
+        ShapeLayer::Poly(pts) => pts.iter().for_each(|&[px, py]| union(px, py, px, py)),
+        ShapeLayer::Discs(ds) => {
+            ds.iter().for_each(|&([cx, cy], dr)| union(cx - dr, cy - dr, cx + dr, cy + dr))
+        }
+        ShapeLayer::Annulus { c: [cx, cy], mid, half } => {
+            let dr = mid + half;
+            union(cx - dr, cy - dr, cx + dr, cy + dr);
+        }
+    });
     [b[0].clamp(0.0, wf), b[1].clamp(0.0, hf), b[2].clamp(0.0, wf), b[3].clamp(0.0, hf)]
 }
 
@@ -371,40 +344,13 @@ fn draw_shape(
     color: [u8; 3],
     is_player: bool,
 ) {
-    let paint = entity_paint(color, 0.08);
-    use ProceduralShape::*;
-    match shape {
-        Circle => canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &paint),
-        Rect => {
-            let h = r * RECT_HALF_SCALE;
-            canvas.draw(&[rect_prim(cx - h, cy - h, cx + h, cy + h)], &paint);
+    for_each_shape_layer(shape, cx, cy, r, facing, color, is_player, |layer, paint| match layer {
+        ShapeLayer::Poly(pts) => canvas.draw(&[Prim::Poly(pts.to_vec())], paint),
+        ShapeLayer::Discs(&[(c, r)]) => canvas.draw(&[Prim::Disc { c, r }], paint),
+        ShapeLayer::Discs(&[(c0, r0), (c1, r1)]) => {
+            canvas.draw(&[Prim::Disc { c: c0, r: r0 }, Prim::Disc { c: c1, r: r1 }], paint)
         }
-        Triangle => canvas.draw(&[Prim::Poly(triangle_verts(cx, cy, r, facing).to_vec())], &paint),
-        Diamond => canvas.draw(&[Prim::Poly(diamond_verts(cx, cy, r).to_vec())], &paint),
-        Ring => {
-            let (mid, half) = ring_params(r);
-            canvas.draw(&[Prim::Annulus { c: [cx, cy], mid, half }], &paint);
-        }
-        Ship => {
-            canvas.draw(&[Prim::Poly(ship_verts(cx, cy, r, facing).to_vec())], &paint);
-            let (c, cr) = ship_cockpit(cx, cy, r, facing);
-            canvas.draw(&[Prim::Disc { c, r: cr }], &flat_paint([0.92, 0.98, 1.0]));
-        }
-        Car => {
-            canvas.draw(&[Prim::Poly(car_body_verts(cx, cy, r, facing).to_vec())], &paint);
-            let windshield = local_rect(cx, cy, facing, r * 0.15, r * 0.52, r * 0.62 * 0.76);
-            canvas.draw(&[Prim::Poly(windshield.to_vec())], &flat_paint([0.14, 0.22, 0.30]));
-            let (hl_c, hr_c, hr) = car_headlights(cx, cy, r, facing);
-            canvas.draw(
-                &[Prim::Disc { c: hl_c, r: hr }, Prim::Disc { c: hr_c, r: hr }],
-                &flat_paint([1.0, 0.98, 0.72]),
-            );
-        }
-    }
-
-    // Subtle heading indicator pip on symmetric player silhouettes so orientation is visually legible.
-    if is_player && has_player_pip(shape) {
-        let (pc, pr) = player_pip(cx, cy, r, facing);
-        canvas.draw(&[Prim::Disc { c: pc, r: pr }], &flat_paint([0.96, 0.99, 1.0]));
-    }
+        ShapeLayer::Discs(_) => unreachable!("procedural shapes emit 1 or 2 discs"),
+        ShapeLayer::Annulus { c, mid, half } => canvas.draw(&[Prim::Annulus { c, mid, half }], paint),
+    });
 }

@@ -28,15 +28,13 @@ use crate::vfm::{
 };
 use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
 
-/// A sample as the transform's `fetch` delivers it.
-#[derive(Clone, Debug)]
-pub struct Fetched {
-    /// Dataset index of the sample actually loaded.
-    pub index: usize,
-    /// The sample: as decoded, or already resized so its long side is the transform's `imgsz`.
-    pub sample: Sample,
-    /// Size `[width, height]` of the image as decoded (before any resize).
-    pub orig_size: [u32; 2],
+crate::data_structs! {
+    /// A sample as the transform's `fetch` delivers it.
+    @plain Clone, Debug Fetched {
+        pub index: usize => "Dataset index of the sample actually loaded.",
+        pub sample: Sample => "The sample: as decoded, or already resized so its long side is the transform's `imgsz`.",
+        pub orig_size: [u32; 2] => "Size `[width, height]` of the image as decoded (before any resize).",
+    }
 }
 
 impl Fetched {
@@ -481,28 +479,20 @@ enum PlaneOutcome {
     Deferred { img: Image, vfm: Option<VfmSamples>, do_copy_paste: bool },
 }
 
-/// A transformed sample plus the letterbox geometry of its primary image.
-#[derive(Clone, Debug)]
-pub struct Transformed {
-    /// Dataset index of the primary image actually used.
-    pub index: usize,
-    /// The `imgsz x imgsz` result.
-    pub sample: Sample,
-    /// Size `[width, height]` of the primary source image as decoded (also when it came pre-resized).
-    pub orig_size: [u32; 2],
-    /// The letterbox step applied to the primary image (maps predictions back for unaugmented validation samples).
-    pub letterbox: Letterbox,
-}
-
-/// YOLO-style training (or validation) transform producing square `imgsz` images.
-#[derive(Clone, Copy, Debug)]
-pub struct TrainTransform {
-    /// Output side in pixels.
-    pub imgsz: u32,
-    /// Augmentation parameters; `None` means validation: letterbox only.
-    pub augment: Option<AugmentConfig>,
-    /// Whether mosaic (and mixup) may run; see [`AugmentConfig::mosaic_active`].
-    pub mosaic: bool,
+crate::data_structs! {
+    /// A transformed sample plus the letterbox geometry of its primary image.
+    @plain Clone, Debug Transformed {
+        pub index: usize => "Dataset index of the primary image actually used.",
+        pub sample: Sample => "The `imgsz x imgsz` result.",
+        pub orig_size: [u32; 2] => "Size `[width, height]` of the primary source image as decoded (also when it came pre-resized).",
+        pub letterbox: Letterbox => "The letterbox step applied to the primary image (maps predictions back for unaugmented validation samples).",
+    }
+    /// YOLO-style training (or validation) transform producing square `imgsz` images.
+    @plain Clone, Copy, Debug TrainTransform {
+        pub imgsz: u32 => "Output side in pixels.",
+        pub augment: Option<AugmentConfig> => "Augmentation parameters; `None` means validation: letterbox only.",
+        pub mosaic: bool => "Whether mosaic (and mixup) may run; see [`AugmentConfig::mosaic_active`].",
+    }
 }
 
 impl TrainTransform {
