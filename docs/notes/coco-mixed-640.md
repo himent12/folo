@@ -114,8 +114,8 @@ Nano and Small ran 12 more epochs on 117,263 images without a teacher, mosaic, M
 They kept batch 64 and MuSGD, used seed 2316, scale 0.20, legacy EMA run fraction 0.20 and a cosine
 schedule from 0.0005 to 5% of that rate after a half-epoch warmup. Relative to the mixed models, Nano
 gained 0.19 AP [+0.03, +0.27] and Small gained 0.09 AP [+0.01, +0.20]. Differences use unrounded scores.
-A follow-up Large candidate scored 51.71 AP. The runtime expired before we could preserve its final
-training state, and we retained the 51.72 AP mixed model.
+The Large follow-up ran for ten epochs. Its runtime expired before we could archive the final training
+state and scoring record. The table therefore uses the preserved 14-epoch mixed model for Large.
 
 ## Checking the results
 
