@@ -176,7 +176,7 @@ crate::data_structs! {
         pub resolution: [u32; 2] = [64, 64] => "Output frame `[width, height]` in pixels (`32..=512`).",
         pub fps: f32 = 15.0 => "Nominal simulation framerate (`> 0.0`, `<= 120.0`).",
         pub max_steps: u32 = 128 => "Maximum steps per episode (`8..=2048`).",
-        pub action_space: ActionSpace = ActionSpace::Discrete { names: ["stay", "up", "down", "left", "right"].map(Into::into).to_vec() } => "Discrete or continuous action space.",
+        pub action_space: ActionSpace = ActionSpace::Discrete { names: Vec::from(["stay", "up", "down", "left", "right"].map(String::from)) } => "Discrete or continuous action space.",
         pub action_bindings: Vec<ProceduralActionBinding> => "Explicit discrete action bindings; when empty for discrete spaces, derived from action names.",
         pub continuous_mode: ContinuousControlMode => "Control mapping when `action_space` is [`ActionSpace::Continuous`].",
         pub theme: ProceduralTheme => "Visual palette and backdrop pattern.",

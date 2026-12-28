@@ -26,7 +26,7 @@ pub(crate) use warp::{
 };
 pub use warp::{VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 
-use crate::error::{DataError, Result, bail_cfg, bail_fmt, read_string_guarded};
+use crate::error::{DataError, Result, bail_cfg, bail_fmt};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -71,8 +71,9 @@ impl VfmBank {
     fn open(dir: &Path) -> Result<Self> {
         let meta_path = dir.join("meta.json");
         let bin_path = dir.join("features.bin");
-        let raw_meta = read_string_guarded(&meta_path)?;
+        crate::guard::check(&meta_path).map_err(|e| DataError::io(&meta_path, e))?;
         crate::guard::check(&bin_path).map_err(|e| DataError::io(&bin_path, e))?;
+        let raw_meta = std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e))?;
         let meta: VfmMeta = serde_json::from_str(&raw_meta).map_err(|e| {
             DataError::Format(format!("invalid VFM meta.json at {}: {e}", crate::paths::shown(&meta_path)))
         })?;

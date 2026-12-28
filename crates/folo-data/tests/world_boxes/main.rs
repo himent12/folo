@@ -475,6 +475,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
         let fb = b.frame_boxes.as_ref().unwrap();
         let mut saw = false;
         for (bi, m) in b.meta.iter().enumerate() {
+            assert_eq!(m.frame_stride, stride);
             let gt = &sc.episodes[&m.episode_id];
             saw |= m.padded_prefix > 0;
             for slot in fb[bi].iter().take(m.padded_prefix) {
@@ -485,7 +486,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
                 }
             }
             for (k, slot) in fb[bi][m.padded_prefix..b.shape[1]].iter().enumerate() {
-                assert_eq!(slot, &gt[m.start_frame + k * stride]);
+                assert_eq!(slot, &gt[m.start_frame + k * m.frame_stride]);
             }
         }
         saw
@@ -501,7 +502,7 @@ fn synth_loader_padding_flip_cache_varying_dims_and_custom_validation() {
                 && o.frame_mask == n.frame_mask
                 && o.meta == n.meta
         );
-        check_padded_boxes(n, StartPadding::RepeatFirst, n.meta[0].frame_stride);
+        check_padded_boxes(n, StartPadding::RepeatFirst, boxed_cfg.frame_stride);
     }
 
     for padding in [StartPadding::RepeatFirst, StartPadding::Zero] {

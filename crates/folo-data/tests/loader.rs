@@ -370,13 +370,16 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
                     let _ = Batch {
                         images: Vec::new(),
                         images_u8: Vec::new(),
+                        shape: b.shape,
+                        targets: b.targets,
+                        target_weights: b.target_weights,
+                        meta: b.meta,
                         vfm_target: None,
                         vfm_mask: None,
                         vfm_shape: None,
                         vfm_p4_target: None,
                         vfm_p4_mask: None,
                         vfm_p4_shape: None,
-                        ..b
                     };
                 }
                 snap
