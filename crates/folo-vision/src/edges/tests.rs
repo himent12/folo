@@ -89,6 +89,29 @@ fn cached_taps_match_bilinear_rgb_with_asymmetric_padding() {
 }
 
 #[test]
+fn interleaved_scan_matches_planar_at_the_end_of_dense_and_sparse_buffers() {
+    // Include subpixel taps in the final pair, an integral tap on the
+    // last pixel, and a right-edge tap with another row immediately after it.
+    let img = pattern_img(7, 6, |x, y, k| x * 29 + y * 83 + k * 47);
+    let lb = Letterbox { pad: [3., 1.], out: [13, 9], ..Letterbox::identity(7, 6) };
+    let (meta, planar) = planar_u8(&img, &lb, 114);
+    let reference = Canvas::planar(&planar, 13, &meta);
+    let compact = lb.apply_selected_rows(&img, &[0, 4, 5]);
+    let map = [0, u32::MAX, u32::MAX, u32::MAX, 1, 2];
+    for canvas in [Canvas::rgb(&img, lb.pad), Canvas::sparse_rgb(&compact, &map, &lb)] {
+        for axis in [0, 1] {
+            let scan = |c: &Canvas<'_>| {
+                let coords = [[3.5, 4.123, 8.5, 9.375, 9.5, 20.], [1.5, 5.5, 5.913, 6.125, 6.5, 12.]];
+                let taps = std::array::from_fn(|j| c.tap(coords[axis][j % coords[axis].len()], axis));
+                coords[1 - axis]
+                    .map(|at| c.sample_row(&taps, c.tap(at, 1 - axis), axis).map(|p| p.map(f32::to_bits)))
+            };
+            assert_eq!(scan(&canvas), scan(&reference));
+        }
+    }
+}
+
+#[test]
 fn all_four_sides_keep_the_scalar_projection_order() {
     let x: [[f32; COLS]; 4] =
         std::array::from_fn(|side| std::array::from_fn(|i| ((i * 17 + side * 41) % 79) as f32 / 11. - 4.));
