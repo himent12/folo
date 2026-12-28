@@ -418,14 +418,12 @@ fn optional_training_knobs_defaults_omission_bounds_and_round_trip() {
     for bad in [-0.1_f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.01] {
         assert!(TrainConfig { aux_head_gain: bad, ..TrainConfig::for_arch("folo2-n") }.validate().is_err());
     }
-    let v1_err = TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch("folo-n") }
-        .validate()
-        .unwrap_err()
-        .to_string();
-    assert!(v1_err.contains("folo2-*"), "{v1_err}");
-    for scale in ["n", "s", "m", "l", "x"] {
-        let cfg = TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch(format!("folo2-{scale}")) };
-        assert_eq!(round_trip(cfg).aux_head_gain, 0.3);
+    for family in ["folo", "folo2"] {
+        for scale in ["n", "s", "m", "l", "x"] {
+            let cfg =
+                TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch(format!("{family}-{scale}")) };
+            assert_eq!(round_trip(cfg).aux_head_gain, 0.3);
+        }
     }
 
     zero_default("keep_last_epochs", |c| c.keep_last_epochs);

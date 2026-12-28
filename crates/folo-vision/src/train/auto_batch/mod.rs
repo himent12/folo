@@ -80,7 +80,7 @@ pub struct AutoBatchRequest {
     /// Optional precomputed VFM P4 dense feature channel width (`C_vfm`) when `distill.vfm_p4_gain > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distill_vfm_p4_channels: Option<usize>,
-    /// FOLO v2 only: whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
+    /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aux_head: bool,
 }

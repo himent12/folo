@@ -85,6 +85,19 @@ impl DetectorOutput {
     }
 }
 
+/// Training-pass bundle returned by [`Detector::forward_training_taps`] for auxiliary backbone supervision
+/// (`aux_head_gain > 0`), CWD / VFM neck distillation, and optional CrossKD without redundant compute.
+pub struct DetectorTrainingTaps {
+    /// Main head training output.
+    pub output: DetectorOutput,
+    /// Backbone `[P3, P4, P5]` taps fed directly into [`crate::train::AuxBackboneHead`].
+    pub backbone_taps: [Tensor; 3],
+    /// Pre-head neck `[P3, P4, P5]` pyramid for CWD and/or VFM distillation.
+    pub neck_pyramid: [Tensor; 3],
+    /// Intermediate head features when CrossKD is active.
+    pub cross_features: Option<CrossKdFeatures>,
+}
+
 /// A FOLO detector: either v1 (`folo-n..x`) or v2-Iso (`folo2-n..x`).
 pub enum Detector {
     /// FOLO v1 (`folo-n/s/m/l/x`).
@@ -360,6 +373,31 @@ impl Detector {
             Detector::V2(m) => {
                 let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
                 Ok((DetectorOutput::from_v2(out), pyr, cross))
+            }
+        }
+    }
+
+    /// Run forward pass once, returning [`DetectorTrainingTaps`] for auxiliary backbone supervision,
+    /// CWD / VFM distillation, and optional CrossKD.
+    pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<DetectorTrainingTaps> {
+        match self {
+            Detector::V1(m) => {
+                let taps = m.forward_training_taps(x, want_cross_kd)?;
+                Ok(DetectorTrainingTaps {
+                    output: DetectorOutput::from_v1(taps.output),
+                    backbone_taps: taps.backbone_taps,
+                    neck_pyramid: taps.neck_pyramid,
+                    cross_features: taps.cross_features,
+                })
+            }
+            Detector::V2(m) => {
+                let taps = m.forward_training_taps(x, want_cross_kd)?;
+                Ok(DetectorTrainingTaps {
+                    output: DetectorOutput::from_v2(taps.output),
+                    backbone_taps: taps.backbone_taps,
+                    neck_pyramid: taps.neck_pyramid,
+                    cross_features: taps.cross_features,
+                })
             }
         }
     }

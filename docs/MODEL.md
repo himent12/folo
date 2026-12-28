@@ -2375,11 +2375,11 @@ checkpoints keep their stored config via `TrainConfig::default()`, and every key
 
 ### 11.6 Training-Only Auxiliary Backbone Deep Supervision (`aux_head_gain`)
 
-Opt-in (`TrainConfig::aux_head_gain`, default `0.0` = disabled, valid `0.0..=10.0`; FOLO v2 `folo2-*` only, rejected on
-v1 `folo-*`). Inspired by YOLOv9 PGI and RT-DETRv3, setting `aux_head_gain > 0` (e.g. `0.25`–`0.3`) attaches a
+Opt-in (`TrainConfig::aux_head_gain`, default `0.0` = disabled, valid `0.0..=10.0`; supported on both FOLO v1 `folo-*`
+and FOLO v2 `folo2-*`). Inspired by YOLOv9 PGI and RT-DETRv3, setting `aux_head_gain > 0` (e.g. `0.25`–`0.3`) attaches a
 training-only [`AuxBackboneHead`](../crates/folo-vision/src/train/aux_head.rs) directly to the backbone's `[P3, P4, P5]`
-feature taps (`stage3`, `stage4` + optional `area_attn`, and `stage5` + `sppf` + `hyper` + optional `aifi`) via
-`FoloV2Model::forward_training_taps`:
+feature taps (`stage3`, `stage4` [+ optional `area_attn`], and `psa` on v1 or `stage5` + `sppf` + `hyper` + optional
+`aifi` on v2) via `Detector::forward_training_taps`:
 
 - **Architecture:** at each level `l ∈ {p3, p4, p5}` (input channels `[ch(512), ch(512), ch(1024)]`), a lightweight
   decoupled 2-conv box branch (`Conv3×3+BN+SiLU(C_l → c_box) → Conv1×1(c_box → 4·reg_max)`, bias `BOX_BIAS_PRIOR = 2.0`)
@@ -2391,7 +2391,7 @@ feature taps (`stage3`, `stage4` + optional `area_attn`, and `stage5` + `sppf` +
   `aux_head_gain · L_aux` (reported `box`/`cls`/`dfl` metrics continue to track the main head). Parameters join the
   trainer's standard optimizer groups (with `aux_head.cls.*` receiving MuSGD's `.cls` LR boost) and `GradAccumulator`;
   BatchNorm running stats participate in non-finite batch rollback (`RunningStats`) and `bn_freeze_close_mosaic`.
-- **Zero inference cost:** `AuxBackboneHead` lives strictly inside `Trainer` (never inside `FoloV2Model`, `ModelEma`,
+- **Zero inference cost:** `AuxBackboneHead` lives strictly inside `Trainer` (never inside `FoloModel`, `FoloV2Model`, `ModelEma`,
   `fuse()`, ONNX export, or LUT1). Its tensors are stored in checkpoints under the `aux_head.*` namespace (docs/FORMAT.md)
   for bit-exact `--resume` and are forbidden in `weights` files, guaranteeing **zero extra inference parameters, zero
   extra FLOPs, zero extra latency, and zero extra LUT1 bytes**. Leaving `aux_head_gain = 0.0` (omitted from serialized

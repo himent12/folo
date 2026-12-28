@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AutoBatchRequest, parse_arch};
 use crate::error::Result;
+use crate::model::head::Detect;
 use crate::model::v2::{FoloV2Config, ScalingV2};
 use crate::model::{HeadMode, Scaling};
 
@@ -105,21 +106,29 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let (mut per_sample, mut max_single, mut max_fixed) =
         (st.per_sample_bytes, st.max_single_tensor, mul(st.max_weight_elems, 4));
 
-    if req.aux_head && mconf.is_v2() {
-        let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
-        let s = ScalingV2::of(&v2_cfg);
+    if req.aux_head {
+        let (bb_ch, c_box, c_cls, reg_max, num_classes) = if mconf.is_v2() {
+            let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
+            let s = ScalingV2::of(&v2_cfg);
+            ([s.ch(512), s.ch(512), s.ch(1024)], s.c_box, s.c_cls, v2_cfg.reg_max, v2_cfg.num_classes)
+        } else {
+            let s = Scaling::of(&mconf);
+            let reg_max = mconf.reg_max as usize;
+            let [_, c_box] = Detect::box_widths(s.ch(256), reg_max, mconf.compact_box);
+            let c_cls = Detect::cls_width(s.ch(256), mconf.num_classes, mconf.cls_channels);
+            ([s.ch(512), s.ch(512), s.ch(1024)], c_box, c_cls, reg_max, mconf.num_classes)
+        };
         let mut aux_st = ModelStats::new(req.amp, true);
-        for (cin, h) in [(s.ch(512), imgsz / 8), (s.ch(512), imgsz / 16), (s.ch(1024), imgsz / 32)] {
+        for (cin, h) in [(bb_ch[0], imgsz / 8), (bb_ch[1], imgsz / 16), (bb_ch[2], imgsz / 32)] {
             let tap_b = aux_st.sq_bytes(cin, h);
             aux_st.add_act(tap_b, 0, tap_b);
-            aux_st.conv(cin, s.c_box, 3, 1, h);
-            aux_st.conv2d_bias(s.c_box, 4 * v2_cfg.reg_max, 1, h);
-            aux_st.conv(cin, s.c_cls, 3, 1, h);
-            aux_st.conv2d_bias(s.c_cls, v2_cfg.num_classes, 1, h);
+            aux_st.conv(cin, c_box, 3, 1, h);
+            aux_st.conv2d_bias(c_box, 4 * reg_max, 1, h);
+            aux_st.conv(cin, c_cls, 3, 1, h);
+            aux_st.conv2d_bias(c_cls, num_classes, 1, h);
         }
         let anchors = total_anchors(imgsz);
-        let (box_b, cls_b) =
-            (mul3(mul(4, v2_cfg.reg_max as u64), anchors, 4), mul3(v2_cfg.num_classes as u64, anchors, 4));
+        let (box_b, cls_b) = (mul3(mul(4, reg_max as u64), anchors, 4), mul3(num_classes as u64, anchors, 4));
         let loss_work = add(mul(add(box_b, cls_b), 3), mul(anchors, 32));
         fixed = add(
             fixed,
