@@ -20,7 +20,69 @@
     "a100_batch": 8,
     "bootstrap_unit": "image",
     "paired_draws": 300,
-    "seed": 2316
+    "seed": 2316,
+    "additional_val_flags": {
+      "nano": {
+        "baseline": [
+          "--refine-edges"
+        ],
+        "candidate": [
+          "--refine-edges"
+        ],
+        "packed": [
+          "--refine-edges"
+        ],
+        "label_only_followup": [
+          "--refine-edges"
+        ]
+      },
+      "small": {
+        "baseline": [
+          "--refine-edges"
+        ],
+        "candidate": [
+          "--refine-edges"
+        ],
+        "packed": [
+          "--refine-edges"
+        ],
+        "label_only_followup": [
+          "--refine-edges"
+        ]
+      },
+      "large": {
+        "baseline": [
+          "--iou-alpha",
+          "0.0"
+        ],
+        "candidate": [
+          "--iou-alpha",
+          "0.0",
+          "--rank-table",
+          "rank_table.json",
+          "--refine-edges",
+          "--edge-table",
+          "edge_table.json",
+          "--edge-max-area-frac",
+          "1.0"
+        ],
+        "packed": [
+          "--iou-alpha",
+          "0.0",
+          "--rank-table",
+          "rank_table.json",
+          "--refine-edges",
+          "--edge-table",
+          "edge_table.json",
+          "--edge-max-area-frac",
+          "1.0"
+        ],
+        "builtin_only": [
+          "--iou-alpha",
+          "0.0"
+        ]
+      }
+    }
   },
   "latency_protocol": {
     "gpu": "NVIDIA A100-SXM4-40GB, 580.82.07",
