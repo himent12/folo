@@ -490,13 +490,17 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
         0,
         10,
     );
+    let mut pasted = false;
     for seed in 0..16u64 {
         let tr = tf.apply_dataset(w_ds.as_ref(), 0, &mut Rng::new(seed)).unwrap();
         let ws = tr.sample.weights.as_ref().unwrap();
         // Original image has 1 class-0 (0.20) and 1 class-1 (0.85); pasted boxes must never be class-0 (< 0.7).
         assert_eq!(tr.sample.boxes.iter().filter(|b| b.class == 0).count(), 1, "seed {seed}");
-        assert!(ws.iter().skip(2).all(|&w| w >= 0.7), "seed {seed} weights {ws:?}");
+        assert_eq!(ws.len(), tr.sample.boxes.len());
+        assert!(ws.iter().skip(2).all(|&w| w == 0.85), "seed {seed} weights {ws:?}");
+        pasted |= ws.len() > 2;
     }
+    assert!(pasted, "at least one eligible donor should pass the overlap check");
 }
 
 #[test]

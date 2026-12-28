@@ -293,18 +293,17 @@ mod tests {
         donor.weights = Some(weights);
 
         // Threshold 0.70 allows only classes 2 (0.70) and 3 (0.95) across many seeds.
+        let mut seen = [false; 4];
         for seed in 0..32u64 {
             let mut dst = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![], weights: None };
             copy_paste_with_min_weight(&mut dst, &donor, &BoxFilter::default(), 0.70, &mut Rng::new(seed));
             assert_eq!(dst.boxes.len(), 1, "seed {seed} should paste div_ceil(2, 2) = 1 high-conf box");
-            assert!(
-                matches!(dst.boxes[0].class, 2 | 3),
-                "seed {seed} pasted low-conf class {}",
-                dst.boxes[0].class
-            );
-            let w = dst.weights.as_ref().unwrap()[0];
-            assert!(w >= 0.70, "seed {seed} pasted weight {w}");
+            let class = dst.boxes[0].class as usize;
+            assert!(matches!(class, 2 | 3), "seed {seed} pasted low-confidence class {class}");
+            assert_eq!(dst.weights.as_deref(), Some(&[specs[class].3][..]), "seed {seed}");
+            seen[class] = true;
         }
+        assert_eq!(seen, [false, false, true, true]);
 
         // Threshold 1.0 excludes all < 1.0 pseudo boxes -> no-op with zero PasteOps and untouched dst.
         let mut untouched = Sample { image: Image::new(100, 100, [5, 5, 5]), boxes: vec![], weights: None };
