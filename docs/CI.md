@@ -71,10 +71,16 @@ bare `cargo test` there builds only the app.
   for a few steps; several tests that need the same run or server share it. Aim for under a second per test.
   `#[ignore]` is for tests that need what CI does not have (network, credentials, a download) and for a documented
   manual acceptance run (docs/MODEL.md §10.4, the overfit test), not for slow ones.
-- **The dev profile** (root `Cargo.toml`) builds folo-core, folo-nn, folo-data, folo-vision, folo-world and
-  folo-omni at `opt-level = 3` because tests train and predict with them. By default it keeps only line tables
-  for backtraces, reducing the debug info that each test binary needs to link. FOLO Desktop's dev
-  profile (`apps/desktop/Cargo.toml`) also keeps `opt-level = 1` with `debug = "line-tables-only"` for its workspace
+- **The dev profile** (root `Cargo.toml`) defaults to `opt-level = 3` for runtime dependencies and the six crates
+  that tests use to train and predict (folo-core, folo-nn, folo-data, folo-vision, folo-world and folo-omni).
+  The other workspace crates use level 1 for faster rebuilds. Cargo applies each named override to the
+  crate's own build script too. Moving level 3 to `[profile.dev.package."*"]` would also optimise third-party
+  build scripts, procedural macros and their dependencies, adding work even to a clean `cargo clippy`.
+  To check a profile change, run `cargo clippy -p folo-core --lib --timings -vv` with
+  an empty target directory. The `rustc` commands for `syn` and `thiserror-impl` should use the default level 0
+  and the command for `folo-core` should include `-C opt-level=3`.
+  Local builds keep line tables for backtraces, reducing the debug info each test binary needs to link.
+  FOLO Desktop's dev profile (`apps/desktop/Cargo.toml`) keeps `opt-level = 1` with `debug = "line-tables-only"` for its workspace
   crates and builds its dependencies at `opt-level = 2`. On Windows, every build links with rust-lld, which ships with the toolchain (`linker` in
   `.cargo/config.toml`), instead of link.exe; it needs no extra install on a runner (apps/desktop/README.md has
   the numbers).
