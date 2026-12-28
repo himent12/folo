@@ -70,7 +70,7 @@ use init::LayerInit;
 
 pub use folo_nn::io::ModelConfig;
 pub use lazy::ImageCandidates;
-pub(crate) use predict::{DflAux, DflAuxOutputs, MultiLabelRows};
+pub(crate) use predict::{DflAux, DflAuxOutputs, MultiLabelRows, pairs};
 pub use predict::{ImagePrediction, RawPrediction};
 
 /// The layer prefixes of MODEL.md §4, indexed by layer number (`""` for the parameter-free Upsample and Concat
