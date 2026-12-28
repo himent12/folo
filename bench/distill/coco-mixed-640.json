@@ -1,0 +1,283 @@
+{
+  "benchmark": "Experimental COCO val2017 bbox comparison. No change to published weights.",
+  "unit": "AP points on a 0 to 100 scale",
+  "images": 5000,
+  "instances_sha256": "e8c7f7908f1d7278341fae127d0da654f102f11bd7b21d8aeefa635b8c810b6f",
+  "evaluation": {
+    "side": 640,
+    "rect": false,
+    "passes": 1,
+    "head": "o2m",
+    "dtype": "f32",
+    "conf": 0.001,
+    "multi_label": true,
+    "max_det": 300,
+    "max_dets_coco": 100,
+    "fusion": "sebf",
+    "score": "dfl-rank",
+    "iou": 0.78,
+    "blackwell_batch": 32,
+    "a100_batch": 8,
+    "bootstrap_unit": "image",
+    "paired_draws": 300,
+    "seed": 2316
+  },
+  "latency_protocol": {
+    "gpu": "NVIDIA A100-SXM4-40GB, 580.82.07",
+    "revision": "fc182b56a0702a857ce539926fa292ac1169eae5",
+    "dtype": "f16",
+    "tensor_cores": true,
+    "batch": 1,
+    "conf": 0.25,
+    "multi_label": false,
+    "input_images": 128,
+    "warmup_per_run": 8,
+    "sequence": "ABBAAB",
+    "kept": "BAAB",
+    "times_per_model": 240,
+    "metric": "predict total_ms"
+  },
+  "models": {
+    "nano": {
+      "arch": "folo-n",
+      "fused_parameters": 2358736,
+      "blackwell": {
+        "baseline": {
+          "AP": 40.4379352,
+          "AP50": 57.2817216,
+          "AP75": 43.7959918,
+          "AP_S": 21.2991256,
+          "AP_M": 43.9579678,
+          "AP_L": 57.0600474,
+          "AR100": 61.3661509
+        },
+        "candidate": {
+          "AP": 41.1275199,
+          "AP50": 58.0565545,
+          "AP75": 44.5179743,
+          "AP_S": 21.8664776,
+          "AP_M": 44.5110052,
+          "AP_L": 58.533851,
+          "AR100": 61.3616776
+        },
+        "delta_ap": 0.6895847,
+        "paired_95": [
+          0.4941928,
+          0.8567957
+        ]
+      },
+      "a100_recheck": {
+        "baseline": {
+          "model_sha256": "2cc9b41804e60a38284a87ab74bb050b2985d6c3ddc30af497d9ae96173fd9a6",
+          "predictions_sha256": "1807a9b82c5850cdc256c25e6a8f882d70147089614ca16c29ce79f39246e704",
+          "detections": 1153897,
+          "ap": 40.4379521
+        },
+        "candidate": {
+          "model_sha256": "6ce810e19833f925c22294085233b7404c23456add084b5110021bed2208c81a",
+          "predictions_sha256": "9beca9b4f49e719b37352c404c16b2d24f7ac306cc34f68b4deff78ef5198bac",
+          "detections": 1003836,
+          "ap": 41.1275128
+        },
+        "delta_ap": 0.6895607,
+        "paired_95": [
+          0.494154,
+          0.8567934
+        ]
+      },
+      "latency": {
+        "baseline": {
+          "p50_ms": 7.7517,
+          "p95_ms": 10.172545,
+          "fp16_sha256": "45d118c0c6cbbaab0cd50f686995b037c4872561a69c7224397013bcf7df3dc9"
+        },
+        "candidate": {
+          "p50_ms": 7.677,
+          "p95_ms": 9.754415,
+          "fp16_sha256": "aebbc335042483b93bc6b63c1e53008bbf9d429b9a2e68e8d453e3aa4c6846a7"
+        },
+        "p50_change_percent": -0.9636596
+      },
+      "packed": {
+        "bytes": 1799508,
+        "sha256": "90755fc952f56444121b024708a28e24cb9a3c3c65c23c649e59a6902da27f74",
+        "ap": 40.97
+      },
+      "label_only_followup": {
+        "mixed_ap": 40.9423875,
+        "delta_ap": 0.1851324,
+        "paired_95": [
+          0.0328436,
+          0.270874
+        ]
+      }
+    },
+    "small": {
+      "arch": "folo2-s",
+      "fused_parameters": 8170025,
+      "blackwell": {
+        "baseline": {
+          "AP": 45.9196653,
+          "AP50": 63.7306032,
+          "AP75": 49.9959995,
+          "AP_S": 26.8240695,
+          "AP_M": 50.4728865,
+          "AP_L": 61.908491,
+          "AR100": 66.2432571
+        },
+        "candidate": {
+          "AP": 46.8050911,
+          "AP50": 64.9872991,
+          "AP75": 50.9030227,
+          "AP_S": 27.9251762,
+          "AP_M": 51.078913,
+          "AP_L": 63.1690919,
+          "AR100": 66.6830161
+        },
+        "delta_ap": 0.8854258,
+        "paired_95": [
+          0.6429914,
+          1.149109
+        ]
+      },
+      "a100_recheck": {
+        "baseline": {
+          "model_sha256": "2ff5e6d5a863ec96160de612bfd692198ae7fc5ad33f56a925c79c24d30b7b80",
+          "predictions_sha256": "6ca58380ad99bccfa01689f0dc5bfc1566b0cb5ad5de3ad94d978429682ebd6a",
+          "detections": 956637,
+          "ap": 45.9196676
+        },
+        "candidate": {
+          "model_sha256": "aa44a88f72fa8534a1b1c6868855fe99662e0ee4b640278cf3aa3f22f8092d02",
+          "predictions_sha256": "4a0187bb16c203f7a87c71bfd49f9b2adaef7369d03233fb5988e3e2472a6f4a",
+          "detections": 886197,
+          "ap": 46.8047834
+        },
+        "delta_ap": 0.8851158,
+        "paired_95": [
+          0.6429524,
+          1.1488517
+        ]
+      },
+      "latency": {
+        "baseline": {
+          "p50_ms": 9.4684,
+          "p95_ms": 11.788,
+          "fp16_sha256": "9369d3773716031b8095ac2a3c8c2140d66e4498e3a5a928b486bd05dbcdfccb"
+        },
+        "candidate": {
+          "p50_ms": 9.52665,
+          "p95_ms": 12.13444,
+          "fp16_sha256": "19df4f430dfa46213f71af0c601cc0681e738aec4777c6cdeba6250e3199c588"
+        },
+        "p50_change_percent": 0.6152043
+      },
+      "packed": {
+        "bytes": 4883252,
+        "sha256": "570463646cd2a022e75b407e9894022dd25b7b24a83b027c949d1b37cb798081",
+        "ap": 46.61
+      },
+      "label_only_followup": {
+        "mixed_ap": 46.713565,
+        "delta_ap": 0.091526,
+        "paired_95": [
+          0.0128066,
+          0.203966
+        ]
+      }
+    },
+    "large": {
+      "arch": "folo2-l",
+      "fused_parameters": 27428237,
+      "blackwell": {
+        "baseline": {
+          "AP": 49.9101949,
+          "AP50": 67.6612913,
+          "AP75": 54.5086319,
+          "AP_S": 33.3679334,
+          "AP_M": 54.555111,
+          "AP_L": 64.371312,
+          "AR100": 69.5220747
+        },
+        "candidate": {
+          "AP": 51.7209733,
+          "AP50": 69.9478737,
+          "AP75": 56.6200454,
+          "AP_S": 34.7570709,
+          "AP_M": 56.2246886,
+          "AP_L": 65.6757944,
+          "AR100": 70.6052208
+        },
+        "delta_ap": 1.8107784,
+        "paired_95": [
+          1.4898991,
+          2.0289348
+        ]
+      },
+      "a100_recheck": {
+        "baseline": {
+          "model_sha256": "30bf30853eaab4378d05b5ae0863c5ff4855280890710b59c83e72369e15d8a5",
+          "predictions_sha256": "8e67603b2c314baabb459e0ce991cae4efd9e957e135fdd9bd683a8aad7500ba",
+          "detections": 810750,
+          "ap": 49.9101614
+        },
+        "candidate": {
+          "model_sha256": "be6165bd5adff6a76e6eed5cdc15a23e130e77e9f962f645dd7677ae17f8d775",
+          "predictions_sha256": "894066ef0fa249ca7fc5467f59289e8506e59add2cc70f4320a0a51401c97509",
+          "detections": 766580,
+          "ap": 51.7209702
+        },
+        "delta_ap": 1.8108088,
+        "paired_95": [
+          1.4899637,
+          2.0289697
+        ]
+      },
+      "latency": {
+        "baseline": {
+          "p50_ms": 10.52135,
+          "p95_ms": 13.156695,
+          "fp16_sha256": "7c964fb56a474154014680d46213887f68b15fc8a17d3e5cb9a50badd234c1c3"
+        },
+        "candidate": {
+          "p50_ms": 11.0664,
+          "p95_ms": 13.203215,
+          "fp16_sha256": "1194c38169f5e8e7ae4b2612b9510f6ea3b17bb99a3da75a62a58ca7243bda20"
+        },
+        "p50_change_percent": 5.1804189
+      },
+      "packed": {
+        "bytes": 15323144,
+        "sha256": "3259bcb64901e02270e6ef9cbb8af061b0710ef95777ac2cf301764963afd2ae",
+        "ap": 51.59
+      },
+      "additional_tables": {
+        "rank_table.json": {
+          "sha256": "2e78ea7ce3da7b610b42be026bdc1dc876736025aa0a803c70311ede793ff416",
+          "bytes": 11452
+        },
+        "edge_table.json": {
+          "sha256": "b617316e3d3b24f3d8f227937116157a16986ba1c858d73c5d9fa81921c13024",
+          "bytes": 41577
+        }
+      },
+      "builtin_only": {
+        "backend": "A100",
+        "ap": 51.59,
+        "separate_latency_pair": {
+          "baseline": {
+            "p50_ms": 10.6144,
+            "p95_ms": 13.174445,
+            "fp16_sha256": "7c964fb56a474154014680d46213887f68b15fc8a17d3e5cb9a50badd234c1c3"
+          },
+          "candidate": {
+            "p50_ms": 10.75845,
+            "p95_ms": 13.17057,
+            "fp16_sha256": "1194c38169f5e8e7ae4b2612b9510f6ea3b17bb99a3da75a62a58ca7243bda20"
+          },
+          "p50_change_percent": 1.3571186
+        }
+      }
+    }
+  }
+}
