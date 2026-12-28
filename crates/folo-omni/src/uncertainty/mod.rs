@@ -228,9 +228,19 @@ impl OmniCalibration {
             "OmniCalibration",
             pos: [cls_temperature, done_temperature],
             nonneg: [horizon_decay_lambda],
-            opt_prob: [conformal_score_quantile],
-            opt_pos: [ood_surprise_threshold],
         );
+        if let Some(q) = self.conformal_score_quantile {
+            ensure_omni!(
+                q.is_finite() && (0.0..=1.0).contains(&q),
+                "OmniCalibration: conformal_score_quantile must be finite in [0.0, 1.0], got {q}"
+            );
+        }
+        if let Some(t) = self.ood_surprise_threshold {
+            ensure_omni!(
+                t.is_finite() && t > 0.0,
+                "OmniCalibration: ood_surprise_threshold must be finite and > 0.0, got {t}"
+            );
+        }
         Ok(())
     }
 

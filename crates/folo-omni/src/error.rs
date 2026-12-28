@@ -135,14 +135,6 @@ macro_rules! check_fields {
         $( $crate::error::check_unit_open_hi_f32($ctx, stringify!($f), $self.$f)?; )+
         $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
     }};
-    ($self:expr, $ctx:expr, opt_pos: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
-        $( if let Some(v) = $self.$f { $crate::error::check_pos_f32($ctx, stringify!($f), v)?; } )+
-        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
-    }};
-    ($self:expr, $ctx:expr, opt_prob: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
-        $( if let Some(v) = $self.$f { $crate::error::check_prob_f32($ctx, stringify!($f), v)?; } )+
-        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
-    }};
     ($self:expr, $ctx:expr, pos_f64: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
         $( $crate::error::check_pos_f64($ctx, stringify!($f), $self.$f)?; )+
         $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
