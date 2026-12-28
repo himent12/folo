@@ -39,6 +39,7 @@ fn bench_conditioning(name: &str, model: impl WorldModel, dtype: DType, dev: Dev
         SampleConfig::new(OdeSolver::Midpoint, 1).with_cfg_scale(1.8).with_context_noise_level(0.12),
     ] {
         engine.set_sample_config(cfg).unwrap();
+        engine.restore_state(initial.clone()).unwrap();
         let (_, ops) = trace_ops(dev, || engine.step_batch(&actions[..batch]).unwrap());
         engine.restore_state(initial.clone()).unwrap();
         let mut hash = 0xcbf29ce484222325u64;

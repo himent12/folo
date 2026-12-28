@@ -357,12 +357,9 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     } else {
         None
     };
-    // Keep batched projections within 16 rows, the smallest cooperative
-    // matrix tile. Only the conditioning work changes batch width.
     let midpoint = cfg.solver == OdeSolver::Midpoint;
     let branches = if null_action.is_some() { 2 } else { 1 };
-    let stages = cfg.num_steps.saturating_mul(if midpoint { 2 } else { 1 });
-    let batch_grid = device.is_gpu() && b > 1 && b.saturating_mul(stages).saturating_mul(branches) <= 16;
+    let batch_grid = device.is_gpu() && batch_grid_fits(b, cfg.num_steps, midpoint, branches);
     let mut times = Vec::new();
     let mut opposites = false;
     if device.is_gpu()
@@ -451,6 +448,22 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         endpoint
     };
     endpoint.finish(cfg, context, model.codec().is_pixel_identity())
+}
+
+// Keep batched projections within 16 rows, the smallest cooperative
+// matrix tile. Only the conditioning work changes batch width.
+fn batch_grid_fits(batch: usize, steps: usize, midpoint: bool, branches: usize) -> bool {
+    let stages = steps.saturating_mul(if midpoint { 2 } else { 1 });
+    batch > 1 && batch.saturating_mul(stages).saturating_mul(branches) <= 16
+}
+
+#[test]
+fn batched_grid_budget_counts_midpoints_and_guidance() {
+    assert!(batch_grid_fits(4, 4, false, 1));
+    assert!(batch_grid_fits(2, 2, true, 2));
+    assert!(!batch_grid_fits(2, 3, true, 2));
+    assert!(!batch_grid_fits(2, usize::MAX, true, 2));
+    assert!(!batch_grid_fits(1, 2, false, 1));
 }
 
 fn integrate(
