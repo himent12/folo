@@ -52,7 +52,9 @@ def sha256_file(path: str | Path) -> str:
         return h.hexdigest()
 
 
-def is_strict_int(value) -> bool: return isinstance(value, int) and not isinstance(value, bool)
+def is_strict_int(value) -> bool:
+    """Return True if `value` is an `int` and not a `bool`."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def to_finite_float(value, label: str) -> float:
@@ -91,8 +93,14 @@ def read_text_auto(path: str | Path) -> str:
     return raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
 
 
-def read_json(path: str | Path, *, encoding: str = "utf-8"): return json.loads(Path(path).read_text(encoding=encoding))
-def load_json_arg(arg: str): return read_json(arg) if os.path.exists(arg) else json.loads(arg)
+def read_json(path: str | Path, *, encoding: str = "utf-8"):
+    """Read and parse a JSON file from `path`."""
+    return json.loads(Path(path).read_text(encoding=encoding))
+
+
+def load_json_arg(arg: str):
+    """Parse a CLI argument as a JSON file path if it exists, otherwise as inline JSON."""
+    return read_json(arg) if os.path.exists(arg) else json.loads(arg)
 
 
 def write_json(path: str | Path, obj, *, indent: int | None = None, separators=None, trailing_nl: bool = False) -> None:

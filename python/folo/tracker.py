@@ -55,7 +55,8 @@ class Tracker(_NativeHandle):
         track_buffer: Optional[int] = None, min_hits: Optional[int] = None,
         class_aware: Optional[bool] = None, lib: Optional[PathLike] = None,
     ) -> None:
-        opts = _options(**{k: locals()[k] for k in _TRACKER_KEYS})
+        params = locals()
+        opts = _options(**{k: params[k] for k in _TRACKER_KEYS})
         native = get_lib(lib)
         super().__init__(native, "Tracker", native.folo_tracker_free)
         self._known_names: Dict[int, str] = {}

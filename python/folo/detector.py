@@ -189,7 +189,8 @@ class Detector(_NativeHandle):
     ) -> ProfileReport:
         """Profiles ``fast``, ``balanced``, and ``accurate`` presets on live hardware."""
         _require_bool(bgr, name="bgr")
-        opts_bytes = encode_options_json(_options(**{k: locals()[k] for k in _PROFILE_KEYS}))
+        params = locals()
+        opts_bytes = encode_options_json(_options(**{k: params[k] for k in _PROFILE_KEYS}))
         normalized = normalize_source(source, bgr=bgr) if source is not None else None
         with self._lock:
             handle = self._require_handle_unlocked()
@@ -220,7 +221,8 @@ def export(
 ) -> ExportResult:
     """Exports a ``.folo`` checkpoint to ``"folo"``, ``"folo-f16"``, ``"weights"``, or ``"onnx"``."""
     native = get_lib(lib)
-    opts = {**_options(**{k: locals()[k] for k in _EXPORT_OPTS}), **_enabled_flags(**{k: locals()[k] for k in _EXPORT_FLAGS})}
+    params = locals()
+    opts = {**_options(**{k: params[k] for k in _EXPORT_OPTS}), **_enabled_flags(**{k: params[k] for k in _EXPORT_FLAGS})}
     data = native._call_json(
         native.folo_export,
         encode_cstr(_decode_fspath(model_path, name="model_path"), name="model_path"),

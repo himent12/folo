@@ -87,7 +87,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("manifest"); ap.add_argument("--bench", type=int, default=0, help="time N onnxruntime CPU runs per case")
     args = ap.parse_args(); base = os.path.dirname(os.path.abspath(args.manifest))
-    manifest = json.loads(open(args.manifest, encoding="utf-8").read())
+    with open(args.manifest, encoding="utf-8") as f:
+        manifest = json.load(f)
     cases = []
     for case in manifest["cases"]:
         try: cases.append(check_case(base, case, args.bench))

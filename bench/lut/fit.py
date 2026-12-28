@@ -6,14 +6,14 @@ unlabeled activation samples. See README.md.
 
 from __future__ import annotations
 
-import hashlib, json, statistics, sys, time
+import argparse, hashlib, json, statistics, sys, time
 from pathlib import Path
 import numpy as np
 
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import cli, read_json  # noqa: E402
+from _common import add_args, read_json  # noqa: E402
 import packing  # noqa: E402
 
 MAX_SMEM_K, _KERNEL, nbits = 12287, None, packing.nbits
@@ -182,7 +182,8 @@ def fit(src, observations, dest, lean=False):
 
 
 if __name__ == "__main__":
-    args = cli((("weights", {"type": Path}), ("observations", {"type": Path}), ("output", {"type": Path}),
-                ("--lean", {"action": "store_true", "help": "use the smaller allocation for compact FOLO-n or FOLO2-s"})), __doc__)
-    if args.output.exists(): raise SystemExit("choose a new output path")
+    p = add_args(argparse.ArgumentParser(description=__doc__), (("weights", {"type": Path}), ("observations", {"type": Path}), ("output", {"type": Path}),
+                 ("--lean", {"action": "store_true", "help": "use the smaller allocation for compact FOLO-n or FOLO2-s"})))
+    args = p.parse_args()
+    if args.output.exists(): p.error("choose a new output path")
     fit(args.weights, args.observations, args.output, args.lean)

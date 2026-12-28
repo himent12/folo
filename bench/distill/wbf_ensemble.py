@@ -261,7 +261,8 @@ def _fuse_and_write(inputs: Sequence[Path], output: Path, loader, fuser, writer,
 
 
 def fuse_jsonl_records(model_records: Sequence[Sequence[dict[str, Any]]], **kwargs: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    return _wbf_jsonl.fuse_jsonl_records(model_records, _core=sys.modules[__name__], **kwargs)
+    kwargs.setdefault("_core", sys.modules[__name__])
+    return _wbf_jsonl.fuse_jsonl_records(model_records, **kwargs)
 
 
 def fuse_jsonl_files(inputs: Sequence[Path], output: Path, **kwargs: Any) -> dict[str, Any]:

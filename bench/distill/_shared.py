@@ -27,8 +27,14 @@ def stem_int(name: str) -> int | None:
     return int(stem) if (stem := Path(name).stem).isdecimal() else None
 
 
-def norm_stem(path_or_name: str) -> str: return Path(path_or_name).stem.lower()
-def has_val2017_component(path_or_name: str | Path) -> bool: return any(p.lower() == "val2017" for p in split_path_parts(str(path_or_name)))
+def norm_stem(path_or_name: str) -> str:
+    """Return the lowercase filename stem of `path_or_name`."""
+    return Path(path_or_name).stem.lower()
+
+
+def has_val2017_component(path_or_name: str | Path) -> bool:
+    """Return True if any path component equals `'val2017'` (case-insensitive)."""
+    return any(p.lower() == "val2017" for p in split_path_parts(str(path_or_name)))
 
 
 def extract_basename(file_str: Any, label: str) -> str:

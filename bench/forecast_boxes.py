@@ -4,14 +4,14 @@ Python 3.10+, duckdb, numpy and pycocotools. See docs/OMNI.md for the
 two checkpoints, stride-five video recipe, sequence names and controls.
 """
 
-import contextlib, io, json, math, sys
+import argparse, contextlib, io, json, math, sys
 from pathlib import Path
 import duckdb, numpy as np
 from pycocotools.cocoeval import COCOeval
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
-from _common import cli, load_coco_quiet  # noqa: E402
+from _common import add_args, load_coco_quiet  # noqa: E402
 
 METRICS = ("ap", "ap50", "player_ap", "ball_ap", "player_ap50", "ball_ap50")
 METHODS = ("raw", "age", "fixed", "filter")
@@ -121,14 +121,15 @@ def score(frames, w, conf, methods=METHODS):
 
 
 def main():
-    args = cli((
+    p = add_args(argparse.ArgumentParser(description=__doc__), (
         ("--annotations", {"type": Path, "required": True}), ("--width", {"type": int, "choices": (320, 640), "required": True}),
         ("--horizon", {"type": int, "choices": (6, 24), "default": 6}), ("--feedback", {"action": "store_true"}),
         ("--conf", {"type": np.float32, "default": np.float32(0.001), "help": "same as OMNI_BOX_CONF in the forecast_boxes replay (default 0.001)"}),
         ("--clip", {"nargs": 3, "action": "append", "required": True, "metavar": ("NAME", "RAW_JSONL", "FILTERED_JSONL")}),
         ("--breakdown", {"action": "store_true", "help": "also score each lead and clip"}),
-    ), __doc__)
-    if not np.float32(0.001) <= args.conf <= 1: raise SystemExit("--conf must be in [0.001, 1]")
+    ))
+    args = p.parse_args()
+    if not np.float32(0.001) <= args.conf <= 1: p.error("--conf must be in [0.001, 1]")
     with duckdb.connect(config={"threads": "1"}) as db: clips = load(db, args)
     start, conf = 2 if args.horizon == 6 else 7, float(args.conf)
     rows = [r for frames in clips.values() for r in frames if r[0] >= start]
