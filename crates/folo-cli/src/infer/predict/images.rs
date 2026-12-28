@@ -374,24 +374,60 @@ mod tests {
     }
 
     #[test]
+    fn decode_ahead_keeps_regular_files_and_errors_in_order() {
+        let dir = TestDir::new("predict-order");
+        let png = |width| {
+            let path = dir.join(format!("{width}.png"));
+            image::RgbImage::new(width, 1).save(&path).unwrap();
+            path
+        };
+        let bad = dir.join("bad.jpg");
+        std::fs::write(&bad, b"bad jpeg").unwrap();
+        let images = [png(3), png(1), bad, png(2)].map(|p| (p, PathBuf::new()));
+        let caller = std::thread::current().id();
+        let mut visits = Vec::new();
+        for_each_chunk(
+            &images,
+            1,
+            true,
+            |chunk| {
+                assert_ne!(std::thread::current().id(), caller);
+                decode_chunk(chunk)
+            },
+            |base, (decoded, _)| {
+                assert_eq!(decoded.len(), 1);
+                visits.push((base, decoded[0].as_ref().ok().map(|img| img.width)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visits, [(0, Some(3)), (1, Some(1)), (2, None), (3, Some(2))]);
+    }
+
+    #[test]
     fn decode_ahead_resumes_on_the_caller_at_the_first_special_path() {
         let dir = TestDir::new("predict-fallback");
         let path = dir.join("frame.png");
         image::RgbImage::new(2, 1).save(&path).unwrap();
         let special = dir.join("special.jpg");
         std::fs::create_dir(&special).unwrap();
-        let images = [path.clone(), special, path].map(|p| (p, PathBuf::new()));
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"not an image").unwrap();
+        let inputs = |middle| [path.clone(), middle, path.clone()].map(|p| (p, PathBuf::new()));
+        let images = inputs(special);
+        let explicit = inputs(notes);
         let caller = std::thread::current().id();
-        for (gpu, batch, count, expected) in [
-            (true, 1, 3, vec![(false, 1), (true, 1), (true, 1)]),
-            (true, 1, 1, vec![(true, 1)]),
-            (false, 1, 3, vec![(true, 1); 3]),
-            (true, 2, 3, vec![(true, 2), (true, 1)]),
+        for (gpu, batch, selected, expected) in [
+            (true, 1, &images[..], vec![(false, 1), (true, 1), (true, 1)]),
+            (true, 1, &explicit[..], vec![(false, 1), (true, 1), (true, 1)]),
+            (true, 1, &images[..1], vec![(true, 1)]),
+            (false, 1, &images[..], vec![(true, 1); 3]),
+            (true, 2, &images[..], vec![(true, 2), (true, 1)]),
         ] {
             let calls = std::sync::Mutex::new(Vec::new());
             let mut results = Vec::new();
             for_each_chunk(
-                &images[..count],
+                selected,
                 batch,
                 gpu,
                 |chunk| {
@@ -406,7 +442,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(calls.into_inner().unwrap(), expected);
-            assert_eq!(results, [true, false, true][..count]);
+            assert_eq!(results, [true, false, true][..selected.len()]);
         }
     }
 
