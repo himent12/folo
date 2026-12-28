@@ -92,6 +92,94 @@ fn predict_protects_unselected_inputs_through_a_save_link() {
     assert_eq!(std::fs::read(t.join("input/sub/a.jpg")).unwrap(), b"skipped");
 }
 
+fn save_fixture(tag: &str) -> Cli {
+    let t = Cli::new(tag).cpu();
+    super::common::save_tiny_model(&t.join("model.folo"), &["box"], Some(32), 3);
+    for (dir, color) in [("a", [255u8, 0, 0]), ("b", [0u8, 0, 255])] {
+        let parent = t.join("in").join(dir);
+        std::fs::create_dir_all(&parent).unwrap();
+        image::RgbImage::from_pixel(32, 32, image::Rgb(color)).save(parent.join("same.png")).unwrap();
+    }
+    std::fs::create_dir(t.join("out")).unwrap();
+    t
+}
+
+#[test]
+fn predict_save_reserves_both_annotations_through_linked_parents() {
+    let t = save_fixture("cli-predict-save-linked");
+    let shared = t.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let _links = (DirLink::new(&shared, t.join("out/a")), DirLink::new(&shared, t.join("out/b")));
+    let command = "predict --model @model.folo @in --conf 0 --max-det 1 --save";
+    let before = ["a", "b"].map(|d| std::fs::read(t.join(format!("in/{d}/same.png"))).unwrap());
+    t.ok(&format!("{command} @control"));
+    let lines = t.lines(&format!("{command} @out"));
+    let predictions = events_of(&lines, "prediction");
+    assert_eq!(predictions.len(), 2);
+    for (i, (dir, name)) in [("a", "same.png"), ("b", "same_2.png")].into_iter().enumerate() {
+        let expected = std::fs::read(t.join(format!("control/{dir}/same.png"))).unwrap();
+        assert_eq!(Path::new(vs(&predictions[i]["saved"])), t.join("out").join(dir).join(name));
+        assert_eq!(std::fs::read(shared.join(name)).unwrap(), expected);
+        assert_eq!(std::fs::read(t.join(format!("in/{dir}/same.png"))).unwrap(), before[i]);
+    }
+    assert_ne!(
+        std::fs::read(shared.join("same.png")).unwrap(),
+        std::fs::read(shared.join("same_2.png")).unwrap()
+    );
+}
+
+#[test]
+fn predict_save_protects_skipped_inputs_even_after_numbering() {
+    let t = save_fixture("cli-predict-save-numbered");
+    let target = t.join("in/c");
+    std::fs::create_dir(&target).unwrap();
+    let _links = (DirLink::new(&target, t.join("out/a")), DirLink::new(&target, t.join("out/b")));
+    std::fs::write(target.join("same_2.png"), b"skipped original").unwrap();
+    t.err_msg(2, "usage", "in/c/same_2.png", "predict --model @model.folo @in --max-frames 2 --save @out");
+    assert_eq!(std::fs::read(target.join("same_2.png")).unwrap(), b"skipped original");
+    assert!(!target.join("same.png").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn predict_save_preserves_dangling_input_entries_and_names_the_threatened_source() {
+    let t = save_fixture("cli-predict-save-dangling");
+    let _redirect = DirLink::new(&t.join("in/b"), t.join("out/a"));
+    let skipped = t.join("in/b/same.png");
+    let bytes = std::fs::read(&skipped).unwrap();
+    let command = "predict --model @model.folo @in --vid-stride 2 --save @out";
+    t.err_msg(2, "usage", "in/b/same.png", command);
+    assert_eq!(std::fs::read(&skipped).unwrap(), bytes);
+    std::fs::remove_file(&skipped).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing.png", &skipped).unwrap();
+    #[cfg(windows)]
+    let _junction = {
+        let tmp = t.join("gone");
+        std::fs::create_dir(&tmp).unwrap();
+        let link = DirLink::new(&tmp, t.join("in/b/SAME.PNG"));
+        std::fs::remove_dir(tmp).unwrap();
+        link
+    };
+    let before = std::fs::read_link(&skipped).unwrap();
+    t.err_msg(2, "usage", "would overwrite", command);
+    assert_eq!(std::fs::read_link(&skipped).unwrap(), before);
+}
+
+#[test]
+fn predict_save_does_not_report_a_write_error_for_a_failed_decode() {
+    let t = save_fixture("cli-predict-save-failed-decode");
+    std::fs::write(t.join("in/a/same.png"), b"not an image").unwrap();
+    let tmp = t.join("gone");
+    std::fs::create_dir(&tmp).unwrap();
+    let _link = DirLink::new(&tmp, t.join("out/a"));
+    std::fs::remove_dir(tmp).unwrap();
+    let lines = t.lines("predict --model @model.folo @in --save @out");
+    assert_match(&lines[0], json!({"event":"error", "error":{"code":"image_decode_failed"}}));
+    assert_eq!(lines[1]["event"], "prediction");
+    assert_match(lines.last().unwrap(), json!({"event":"done","images":1,"failed":1}));
+}
+
 #[test]
 fn export_weights_preserves_metadata() {
     let t = Cli::new("cli-export-weights-meta").cpu();

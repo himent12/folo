@@ -1,0 +1,496 @@
+//! Static image destinations. Plan all names before decoding, while skipped inputs are still available.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+
+use folo_api::json;
+use folo_data::ImageFormat;
+
+use crate::bench::{io_err, usage_err};
+use crate::output::CliError;
+
+#[derive(Debug)]
+pub(super) struct Destination {
+    path: PathBuf,
+    format: ImageFormat,
+    check: io::Result<Check>,
+}
+
+#[derive(Debug)]
+enum Check {
+    Ready,
+    // A name that did not exist in a tree with possible aliases. Another annotation could
+    // create it, e.g. through a filesystem-specific short name or Unicode normalization.
+    Absent,
+}
+
+impl Destination {
+    /// Report write errors only for frames that decoded successfully, in processing order.
+    pub(super) fn output(&self) -> Result<(&Path, ImageFormat), CliError> {
+        let fail = |e: &io::Error| io_err(format!("cannot write {}: {e}", json::path(&self.path)));
+        if let Check::Absent = self.check.as_ref().map_err(fail)? {
+            match fs::symlink_metadata(&self.path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(fail(&e)),
+                Ok(_) => {
+                    return Err(fail(&io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "destination appeared after planning",
+                    )));
+                }
+            }
+        }
+        Ok((&self.path, self.format))
+    }
+}
+
+// Only ordinary components can establish that joining a name will stay below the
+// inspected directory. All other spellings still work through the checked planner.
+fn ordinary(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    if name.ends_with(['.', ' ']) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let stem = name.split('.').next().unwrap().trim_end().as_bytes();
+        if [b"CON", b"NUL", b"PRN", b"AUX"].iter().any(|s| stem.eq_ignore_ascii_case(*s))
+            || (stem.len() == 4
+                && stem[3].is_ascii_digit()
+                && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT")))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
+/// Check the original spelling before absolute() can fold '..' or Windows aliases.
+fn empty_tree(dir: &Path) -> bool {
+    fn ordinary_path(p: &Path) -> bool {
+        p.components().all(|c| match c {
+            Component::Normal(s) => ordinary(s),
+            Component::RootDir | Component::CurDir => true,
+            #[cfg(windows)]
+            Component::Prefix(prefix) => {
+                p.is_absolute() && matches!(prefix.kind(), std::path::Prefix::Disk(_))
+            }
+            _ => false,
+        })
+    }
+    if !ordinary_path(dir) {
+        return false;
+    }
+    let Ok(abs) = std::path::absolute(dir) else { return false };
+    if !ordinary_path(&abs) {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    for c in abs.components() {
+        prefix.push(c.as_os_str());
+        if !matches!(c, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.is_dir() && !redirected(&meta) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    fs::read_dir(&prefix).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Resolve an existing parent, or its existing prefix with the missing suffix attached.
+/// In particular, two linked folders can share a child that has yet to be created.
+fn resolve_dir(dir: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(dir) {
+        Ok(path) => return Ok(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut resolved = PathBuf::new();
+    for c in std::path::absolute(dir)?.components() {
+        match c {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => resolved = fs::canonicalize(&resolved)?,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => resolved.push(c.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
+// canonicalize follows the final link, so it cannot identify the entry that rename
+// would replace when that link is dangling. Only use these keys for unresolved inputs.
+// Regular hard links are separate names and may still be replaced independently.
+#[cfg(unix)]
+type LinkKey = (u64, u64);
+#[cfg(not(unix))]
+type LinkKey = PathBuf;
+
+#[cfg(unix)]
+fn link_key(path: &Path) -> io::Result<LinkKey> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn link_key(path: &Path) -> io::Result<LinkKey> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFinalPathNameByHandleW,
+    };
+
+    // Ask Windows for the stored name, including case and long-name expansion, of
+    // the link itself. This also opens directory junctions without traversing them.
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut name = vec![0u16; 512];
+    loop {
+        // SAFETY: file outlives the call and name holds the indicated number of writable UTF-16 units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, 0)
+        };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (n as usize) < name.len() {
+            return Ok(std::ffi::OsString::from_wide(&name[..n as usize]).into());
+        }
+        name.resize(n as usize + 1, 0);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn link_key(path: &Path) -> io::Result<LinkKey> {
+    Ok(fs::canonicalize(path.parent().unwrap())?.join(path.file_name().unwrap()))
+}
+
+enum Reservation<'a> {
+    Taken,
+    Input(&'a Path),
+    Free(Check),
+}
+
+#[derive(Default)]
+struct Checked<'a> {
+    inputs: HashMap<PathBuf, &'a Path>,
+    links: HashMap<LinkKey, &'a Path>,
+    unknown: Option<&'a Path>,
+    parents: HashMap<PathBuf, PathBuf>,
+    // Bind mounts can give the same directory two canonical paths on Unix.
+    #[cfg(unix)]
+    directories: HashMap<(u64, u64), PathBuf>,
+    used: HashSet<String>,
+}
+
+impl<'a> Checked<'a> {
+    fn new(images: &'a [(PathBuf, PathBuf)]) -> Self {
+        let mut checked = Self::default();
+        for (src, _) in images {
+            match fs::canonicalize(src) {
+                Ok(path) => {
+                    #[cfg(unix)]
+                    let path = checked.entry(&path).unwrap_or(path);
+                    checked.inputs.entry(path).or_insert(src);
+                }
+                Err(_) => match link_key(src) {
+                    Ok(key) => {
+                        checked.links.entry(key).or_insert(src);
+                    }
+                    Err(_) => {
+                        checked.unknown.get_or_insert(src);
+                    }
+                },
+            }
+        }
+        checked
+    }
+
+    fn entry(&mut self, dst: &Path) -> io::Result<PathBuf> {
+        let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
+            // An existing output link can even resolve to the filesystem root.
+            return Ok(dst.to_owned());
+        };
+        if let Some(real) = self.parents.get(parent) {
+            return Ok(real.join(name));
+        }
+        let real = resolve_dir(parent)?;
+        #[cfg(unix)]
+        let real = {
+            use std::os::unix::fs::MetadataExt;
+            match fs::metadata(&real) {
+                Ok(meta) => self.directories.entry((meta.dev(), meta.ino())).or_insert(real).clone(),
+                Err(e) if e.kind() == ErrorKind::NotFound => real,
+                Err(e) => return Err(e),
+            }
+        };
+        let entry = real.join(name);
+        self.parents.insert(parent.to_owned(), real);
+        Ok(entry)
+    }
+
+    fn reserve(&mut self, dst: &Path) -> io::Result<Reservation<'a>> {
+        let entry = self.entry(dst)?;
+        // Inspect the spelling used for the write. A missing component before '..'
+        // can also become traversable when ensure_parent creates it.
+        let (lookup, exists) = match fs::symlink_metadata(dst) {
+            Ok(_) => (dst, true),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let projected = dst.components().any(|c| c == Component::ParentDir);
+                let exists = projected
+                    && match fs::symlink_metadata(&entry) {
+                        Ok(_) => true,
+                        Err(e) if e.kind() == ErrorKind::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                (entry.as_path(), exists)
+            }
+            Err(e) => return Err(e),
+        };
+        // An existing Windows short name and long name can designate the same
+        // directory entry. The final symlink, if any, is itself replaced by rename.
+        #[cfg(windows)]
+        let entry = if exists { link_key(lookup)? } else { entry.clone() };
+        if !self.used.insert(entry.to_string_lossy().to_lowercase()) {
+            return Ok(Reservation::Taken);
+        }
+        if !exists {
+            return Ok(Reservation::Free(Check::Absent));
+        }
+        if let Some(src) = self.inputs.get(&entry) {
+            return Ok(Reservation::Input(src));
+        }
+        if !self.links.is_empty() {
+            #[cfg(windows)]
+            let key = &entry;
+            #[cfg(not(windows))]
+            let key = &link_key(lookup)?;
+            if let Some(src) = self.links.get(key) {
+                return Ok(Reservation::Input(src));
+            }
+        }
+        match fs::canonicalize(lookup) {
+            Ok(path) => {
+                #[cfg(unix)]
+                let path = self.entry(&path)?;
+                if let Some(src) = self.inputs.get(&path) {
+                    return Ok(Reservation::Input(src));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(src) = self.unknown {
+            return Err(io::Error::other(format!("cannot verify input {}", json::path(src))));
+        }
+        Ok(Reservation::Free(Check::Ready))
+    }
+}
+
+/// Plan the selected names in order, retaining all original inputs for overwrite checks.
+pub(super) fn plan(
+    dir: &Path,
+    images: &[(PathBuf, PathBuf)],
+    stride: usize,
+    limit: usize,
+) -> Result<Vec<Destination>, CliError> {
+    let selected = images.iter().step_by(stride).take(limit);
+    let fresh = empty_tree(dir)
+        && selected
+            .clone()
+            .all(|(_, rel)| rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s))));
+    let mut checked = (!fresh).then(|| Checked::new(images));
+    let mut used = HashSet::with_capacity(selected.len());
+    let mut out = Vec::with_capacity(selected.len());
+    for (path, rel) in selected {
+        let (format, ext) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            (ImageFormat::Png, ".png")
+        } else {
+            (ImageFormat::Jpeg(92), ".jpg")
+        };
+        let base = dir.join(rel).with_extension("").into_os_string();
+        for n in 1usize.. {
+            let mut name = base.clone();
+            if n > 1 {
+                name.push(format!("_{n}"));
+            }
+            name.push(ext);
+            let dst = PathBuf::from(name);
+            // Preserve the historical case-insensitive numbering. Display text must never
+            // determine the path passed to the filesystem.
+            let key = dst.to_string_lossy().to_lowercase();
+            if used.contains(&key) {
+                continue;
+            }
+            let check = match checked.as_mut().map(|c| c.reserve(&dst)) {
+                None => Ok(Check::Ready),
+                Some(Ok(Reservation::Taken)) => continue,
+                Some(Ok(Reservation::Input(src))) => {
+                    return Err(usage_err(format!(
+                        "--save would overwrite the input image {}",
+                        json::path(src)
+                    ))
+                    .hint("pass a --save folder outside the source folders"));
+                }
+                Some(Ok(Reservation::Free(check))) => Ok(check),
+                Some(Err(e)) => Err(e),
+            };
+            used.insert(key);
+            out.push(Destination { path: dst, format, check });
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_test_support::TestDir;
+
+    #[test]
+    fn shortcut_needs_a_clean_tree_and_relative_names() {
+        let t = TestDir::new("predict-empty-tree");
+        // The test directory's own ancestors may be linked (e.g. /tmp on macOS).
+        let root = t.canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = PathBuf::from(json::path(root));
+        let out = root.join("out");
+        let nested = out.join("new");
+        let ordinary_root = root.components().all(|c| match c {
+            Component::Normal(s) => ordinary(s),
+            _ => true,
+        });
+        if ordinary_root {
+            assert!(empty_tree(&nested));
+        }
+        assert!(!out.exists());
+        fs::create_dir(&out).unwrap();
+        if ordinary_root {
+            assert!(empty_tree(&out));
+        }
+        assert!(!empty_tree(&out.join("missing/../other")));
+        fs::write(out.join("existing"), []).unwrap();
+        assert!(!empty_tree(&out));
+        assert!(!empty_tree(&out.join("existing/subdir")));
+        assert!(!ordinary(OsStr::new("trailing.")));
+        assert!(!ordinary(OsStr::new("trailing ")));
+        assert!(!ordinary(OsStr::new("SHORT~1")));
+        #[cfg(windows)]
+        assert!(!ordinary(OsStr::new("NUL.jpg")));
+    }
+
+    #[test]
+    fn names_and_formats_follow_selection_on_both_paths() {
+        let t = TestDir::new("predict-save-names");
+        let out = t.join("out");
+        let all =
+            ["B.JPEG", "skipped.jpg", "b_2.jpg", "b.png", "b.BMP", "b.jpg", "b.PNG", "B.jpg", "last.png"]
+                .map(|name| (t.join(name), PathBuf::from(name)));
+        for (file, _) in &all {
+            fs::write(file, []).unwrap();
+        }
+        for kind in 0..3 {
+            if kind == 1 {
+                fs::create_dir(&out).unwrap();
+            }
+            if kind == 2 {
+                fs::write(out.join("unrelated"), []).unwrap();
+            }
+            let planned = plan(&out, &all, 2, 4).unwrap();
+            let names = ["B.jpg", "b_2.jpg", "b_3.jpg", "b.png"].map(|n| out.join(n));
+            assert_eq!(planned.iter().map(|d| &d.path).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
+            assert!(matches!(planned[0].format, ImageFormat::Jpeg(92)));
+            assert!(matches!(planned[3].format, ImageFormat::Png));
+            assert_eq!(out.exists(), kind != 0);
+        }
+    }
+
+    #[test]
+    fn unexpected_entry_after_planning_is_not_a_free_name() {
+        let t = TestDir::new("predict-save-appeared");
+        let src = t.join("frame.png");
+        fs::write(&src, []).unwrap();
+        let out = t.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("prior"), []).unwrap();
+        let names = plan(&out, &[(src, "frame.png".into())], 1, 1).unwrap();
+        fs::write(out.join("frame.png"), b"other annotation").unwrap();
+        assert_eq!(names[0].output().unwrap_err().code, "io_error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_roots_share_missing_children_and_cannot_hide_skipped_inputs() {
+        use std::os::unix::fs::symlink;
+        let t = TestDir::new("predict-save-aliases");
+        let out = t.join("out");
+        let shared = t.join("shared");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&shared).unwrap();
+        for name in ["a", "b"] {
+            symlink(&shared, out.join(name)).unwrap();
+        }
+        let src = t.join("src.png");
+        fs::write(&src, []).unwrap();
+        let mut all =
+            ["a/new/img.png", "b/new/img.png"].map(|rel| (src.clone(), PathBuf::from(rel))).to_vec();
+        let planned = plan(&out, &all, 1, 2).unwrap();
+        assert_eq!(planned[1].path, out.join("b/new/img_2.png"));
+        assert!(!shared.join("new").exists());
+        fs::create_dir(shared.join("new")).unwrap();
+        let skipped = shared.join("new/img.png");
+        fs::write(&skipped, b"protected").unwrap();
+        all.push((skipped, "img.png".into()));
+        for root in [out.clone(), out.join("missing/..")] {
+            assert_eq!(plan(&root, &all, 1, 1).unwrap_err().code, "usage");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_names_survive_suffixes_and_non_utf8_save_roots() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = TestDir::new("predict-save-native");
+        let name = Path::new(OsStr::from_bytes(b"\xff.png"));
+        let root = t.join(OsStr::from_bytes(b"save-\xfe"));
+        let src = t.join(name);
+        if fs::write(&src, []).is_err() {
+            return;
+        }
+        let all = vec![(src, name.to_owned()); 2];
+        let names = plan(&root, &all, 1, 2).unwrap();
+        assert_eq!(names[0].path, root.join(name));
+        assert_eq!(names[1].path, root.join(OsStr::from_bytes(b"\xff_2.png")));
+        assert!(!root.exists());
+    }
+}

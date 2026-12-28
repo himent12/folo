@@ -1,20 +1,19 @@
 //! Static image & directory batch inference for `folo predict`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_api::json;
-use folo_data::ImageFormat;
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::bench::{io_err, not_found_err, rt_err};
 use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::video_writer::VideoWriter;
-use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
+use super::{PredictSession, box_summary, boxes_json, image_line, save, save_frame};
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
 pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
@@ -72,40 +71,6 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBu
     if out.is_empty() {
         return Err(not_found_err("path_not_found", "no images found in the given sources")
             .hint(format!("supported extensions: {}", folo_data::IMAGE_EXTENSIONS.join(", "))));
-    }
-    Ok(out)
-}
-
-fn canonical_inputs(images: &[(PathBuf, PathBuf)]) -> HashSet<PathBuf> {
-    images.iter().filter_map(|(p, _)| std::fs::canonicalize(p).ok()).collect()
-}
-
-/// Computes `--save` destinations (`_2`, `_3`, … on case-insensitive collisions), refusing to overwrite inputs.
-fn save_paths(
-    dir: &Path,
-    selected: &[(PathBuf, PathBuf)],
-    inputs: &HashSet<PathBuf>,
-) -> Result<Vec<(PathBuf, ImageFormat)>, CliError> {
-    let (mut used, mut out) = (HashSet::new(), Vec::with_capacity(selected.len()));
-    for (path, rel) in selected {
-        let (fmt, ext) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-            (ImageFormat::Png, "png")
-        } else {
-            (ImageFormat::Jpeg(92), "jpg")
-        };
-        let base = dir.join(rel).with_extension("");
-        let mut dst = PathBuf::from(format!("{}.{ext}", base.display()));
-        for i in 2u32.. {
-            if used.insert(dst.to_string_lossy().to_lowercase()) {
-                break;
-            }
-            dst = PathBuf::from(format!("{}_{i}.{ext}", base.display()));
-        }
-        if std::fs::canonicalize(&dst).ok().is_some_and(|c| inputs.contains(&c)) {
-            return Err(usage_err(format!("--save would overwrite the input image {}", json::path(path)))
-                .hint("pass a --save folder outside the source folders"));
-        }
-        out.push((dst, fmt));
     }
     Ok(out)
 }
@@ -184,8 +149,9 @@ pub(super) fn run_images(
 ) -> Result<(), CliError> {
     let eng = |e| crate::engine::engine_error("predict", e);
     // Protect even skipped inputs before consuming the list.
-    let save = args.save.as_deref().map(|dir| (dir, canonical_inputs(&images)));
     let limit = args.max_frames.unwrap_or(usize::MAX);
+    let dests =
+        args.save.as_deref().map(|dir| save::plan(dir, &images, args.vid_stride, limit)).transpose()?;
     if args.vid_stride > 1 {
         images = images.into_iter().step_by(args.vid_stride).take(limit).collect();
     } else if limit < images.len() {
@@ -195,7 +161,6 @@ pub(super) fn run_images(
             images.shrink_to_fit();
         }
     }
-    let dests = save.map(|(dir, inputs)| save_paths(dir, &images, &inputs)).transpose()?;
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let t_all = Instant::now();
@@ -227,7 +192,7 @@ pub(super) fn run_images(
             let ti = p.timing;
             let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
             boxes += count;
-            let destination = dests.as_ref().map(|d| (d[i].0.as_path(), d[i].1));
+            let destination = dests.as_ref().map(|d| d[i].output()).transpose()?;
             let saved =
                 save_frame(&mut img, tracks.as_deref(), &p.detections, destination, video_writer.as_mut())?;
             let classes = session.predictor.classes();
@@ -455,8 +420,8 @@ mod tests {
         std::fs::write(&a_jpg, b"jpg").unwrap();
         let all = vec![(a_jpeg.clone(), PathBuf::from("a.jpeg")), (a_jpg.clone(), PathBuf::from("a.jpg"))];
         // Even if only `a.jpeg` is selected (e.g. `--max-frames 1`), writing `a.jpg` into `dir` would overwrite
-        // the skipped original `a.jpg`, so `save_paths` must reject it.
-        let err = save_paths(dir.path(), &all[..1], &canonical_inputs(&all)).unwrap_err();
+        // the skipped original `a.jpg`, so the planner must reject it.
+        let err = save::plan(dir.path(), &all, 1, 1).unwrap_err();
         assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
     }
 }

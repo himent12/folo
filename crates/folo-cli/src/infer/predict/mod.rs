@@ -5,6 +5,7 @@
 mod images;
 mod mjpeg;
 mod rgb24;
+mod save;
 mod stream;
 mod track;
 mod video;

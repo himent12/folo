@@ -142,7 +142,8 @@ Each step names the file and the function or type that does it. Paths are under 
    precision, starts the GPU precompile (`folo_vision::precompile`), then `Detector::from_file_for_inference`.
 3. `Predictor::from_resolved` (`folo-vision/src/predict/mod.rs`) with optional `--budget-ms` profiling, calibrated
    `--thresholds`, and ByteTrack `--track` (`predict/track.rs`).
-4. Static images/folders (`predict/images.rs`): `folo_data::read_image` → `run_batch` → optional `annotate` and
+4. Static images/folders (`predict/images.rs`): plan optional annotation paths (`predict/save.rs`) →
+   `folo_data::read_image` → `run_batch` → optional `annotate` and
    `write_atomic` → a `prediction` record; a `done` record at the end.
 5. Streaming & video inputs (`predict/stream.rs`, `--stdin-rgb24` in `predict/rgb24.rs`, pure-Rust HTTP/HTTPS MJPEG in
    `predict/mjpeg/`, video files & `rtsp(s)://` / HTTP video decoding via `ffmpeg` in `predict/video/`, atomic
