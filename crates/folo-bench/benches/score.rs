@@ -103,6 +103,12 @@ fn main() {
     let dense = samples(500, 10, 300, &mut Rng::seed(7));
     bench("evaluate 500 img x 300 det", 5, || score::evaluate(&dense, 10, true, 0));
     bench("map 500 img x 300 det", 11, || score::map(&dense, 10, true));
+    // Rounded confidence scores force ties between true and false positives across images.
+    let mut rounded = dense;
+    for det in rounded.iter_mut().flat_map(|s| &mut s.detections) {
+        det.score = (det.score * 1000.0).round() / 1000.0;
+    }
+    bench("evaluate 3-decimal scores", 5, || score::evaluate(&rounded, 10, true, 0));
     let dense_big = samples(5000, 80, 300, &mut Rng::seed(8));
     bench("evaluate 5000 img x 300 det", 3, || score::evaluate(&dense_big, 80, true, 0));
     bench("map 5000 img x 300 det", 3, || score::map(&dense_big, 80, true));

@@ -445,6 +445,23 @@ fn random_samples(n: usize, classes: u64, seed: u64) -> Vec<Sample> {
 }
 
 #[test]
+fn bootstrap_preserves_draw_order_at_the_last_matching_score() {
+    // A draw can put the last image's false positive ahead of either match at 0.5. The two tied
+    // detections in the second image must stay in input order even when that image repeats.
+    let gt = t(0, 0.0, 0.0, 10.0, 10.0);
+    let hit = d(0, 0.5, 0.0, 0.0, 10.0, 10.0);
+    let miss = d(0, 0.5, 20.0, 20.0, 30.0, 30.0);
+    let images = [
+        sample(vec![gt], vec![BenchDetection { score: 0.9, ..hit }]),
+        sample(vec![gt], vec![miss, hit]),
+        Sample::default(),
+        sample(vec![gt], vec![BenchDetection { x2: 7.0, ..hit }]),
+        sample(vec![], vec![miss, BenchDetection { score: 0.1, ..miss }]),
+    ];
+    assert_bootstrap_exact("last matching score", &images, 1, true, 123);
+}
+
+#[test]
 fn bootstrap_bracketing_and_bit_exact_parity() {
     // Seeded interval brackets estimate + rare hard class + percentile check.
     let s: Vec<Sample> = (0..20)
