@@ -11,3 +11,9 @@ fn f16_bits_to_f32(h: u32) -> f32 {
     return bitcast<f32>(sign | ((e + 112u) << 23u) | (m << 13u));
 }
 fn is_pos_inf_f(x: f32) -> bool { return bitcast<u32>(x) == 0x7f800000u; }
+
+// TAL writes label + 1 even at zero score. Pseudo-label ignore markers have a negative score
+// and occupy unassigned cells only. Apply the same scale to every class in a cell.
+fn kd_cls_scale(label: u32, score: f32) -> f32 {
+    return select(1.0, pf(6u), label == 0u || score < 0.0);
+}

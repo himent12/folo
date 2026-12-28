@@ -105,6 +105,83 @@ fn gradients_are_the_closed_form() {
 }
 
 #[test]
+fn background_cls_scale_only_weights_unassigned_anchors() {
+    let ((sb, _), (tb, _)) = (raw(51, 2, 2, 3), raw(52, 2, 2, 3));
+    let sc = Tensor::zeros([2, 2, 3]);
+    let targets = targets_of(&tb, &Tensor::full([2, 2, 3], -3f32.ln()), 4.0);
+    let asg = asg_of(2, 2, 3, &[(0, 1, 0, 0.875), (1, 2, 1, 0.0)]);
+    let n = 2.5;
+    let base = cfg(0.5, 1.5, 4.0);
+    let box_ref = trainable(&sb);
+    let reference = distill_loss(&box_ref, &sc, &targets, n, &base).unwrap();
+    let box_grad = grads(&reference, &[&box_ref]);
+    assert!(reference.dfl > 0.0 && box_grad[0].iter().any(|&g| g != 0.0));
+
+    for gamma in [0.0, 1.5] {
+        for scale in [1.0, 0.25, 0.0] {
+            let c = DistillConfig { background_cls_scale: scale, bckd_gamma: gamma, ..base.clone() };
+            let (z, x) = (trainable(&sb), trainable(&sc));
+            let out = distill_loss_with_context(&z, &x, &targets, n, &c, Some(&asg), None).unwrap();
+            let g = grads(&out, &[&x, &z]);
+            assert_eq!((out.dfl, &g[1]), (reference.dfl, &box_grad[0]));
+            if gamma == 0.0 && scale == 1.0 {
+                assert_eq!(out.cls, reference.cls);
+            }
+            let mut expected = 0.0;
+            for (i, &dx) in g[0].iter().enumerate() {
+                let (b, class, a) = (i / 6, i / 3 % 2, i % 3);
+                let assigned = matches!((b, a), (0, 1) | (1, 2));
+                let p: f32 = if gamma > 0.0 && (b, class, a) == (0, 0, 1) { 0.875 } else { 0.25 };
+                let diff = 0.5 - p;
+                let w = if assigned { 1.0 } else { scale } * diff.abs().powf(gamma);
+                let kl = (2.0 * p).ln() * p + (2.0 * (1.0 - p)).ln() * (1.0 - p);
+                expected += c.cls_gain * w * kl / n;
+                assert!((dx - 2.0 * c.cls_gain * w * diff / n).abs() < 1e-6, "{gamma} {scale} {i}");
+            }
+            assert!((out.cls - expected).abs() < 1e-6, "{gamma} {scale}");
+        }
+    }
+
+    // Numerical differentiation would also differentiate BCKD's detached disagreement weight.
+    let c = DistillConfig { background_cls_scale: 0.25, ..base };
+    check_grads(
+        |v| Ok(distill_loss_with_context(&sb, &v[0], &targets, n, &c, Some(&asg), None)?.total),
+        &[sc],
+    );
+}
+
+#[test]
+fn background_cls_scale_requires_matching_assignment_even_without_bckd() {
+    let (z, x) = raw(53, 1, 2, 3);
+    let (tb, tc) = raw(54, 1, 2, 3);
+    let t = targets_of(&tb, &tc, 4.0);
+    let mut c = DistillConfig { background_cls_scale: 0.0, ..DistillConfig::new("teacher") };
+    assert!(c.needs_assignment());
+    c.validate().unwrap();
+    assert!(distill_loss(&z, &x, &t, 0.0, &c).unwrap_err().to_string().contains("background_cls_scale"));
+    let err = distill_loss_fused(&z, &x, &tb, &tc, 0.0, &c).unwrap_err();
+    assert!(err.to_string().contains("background_cls_scale"));
+    let empty = asg_of(1, 2, 3, &[]);
+    let out = distill_loss_with_context(&z, &x, &t, 0.0, &c, Some(&empty), None).unwrap();
+    assert_eq!(out.cls, 0.0);
+    assert!(out.dfl > 0.0);
+    let mut short = asg_of(1, 2, 3, &[(0, 0, 0, 0.5)]);
+    short.image.clear();
+    c.bckd_gamma = 1.5;
+    for invalid in [
+        short,
+        asg_of(1, 2, 4, &[]),
+        asg_of(1, 2, 3, &[(0, 3, 0, 0.5)]),
+        asg_of(1, 2, 3, &[(1, 0, 0, 0.5)]),
+        asg_of(1, 2, 3, &[(0, 0, 2, 0.5)]),
+        asg_of(1, 2, 3, &[(0, 0, 1, f32::NAN)]),
+        asg_of(1, 2, 3, &[(0, 0, 0, 0.0), (0, 0, 1, 0.5)]),
+    ] {
+        assert!(distill_loss_with_context(&z, &x, &t, 1.0, &c, Some(&invalid), None).is_err());
+    }
+}
+
+#[test]
 fn a_teacher_equal_to_the_student_teaches_nothing() {
     let a = make_anchors(64, 64, &[8, 16, 32], 0.5).len();
     let (sb, sc) = raw(5, 2, 4, a);
@@ -208,10 +285,19 @@ fn config_is_validated() {
         (0.5, 1.5, 4.0, 0.0, 0.0, DEFAULT_CWD_TEMPERATURE, 0.0)
     );
     let json = serde_json::to_string(&c).unwrap();
-    for field in ["cross_kd_gain", "cwd_gain", "cwd_temperature", "iou_gain"] {
+    assert_eq!(c.background_cls_scale, 1.0);
+    assert!(!c.needs_assignment());
+    for field in ["cross_kd_gain", "cwd_gain", "cwd_temperature", "iou_gain", "background_cls_scale"] {
         assert!(!json.contains(field), "default `{field}` must be omitted from serde: {json}");
     }
+    for scale in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad = DistillConfig { background_cls_scale: scale, ..c.clone() };
+        assert!(bad.validate().unwrap_err().contains("distill.background_cls_scale"));
+    }
+    let bank = DistillConfig { background_cls_scale: 0.5, ..DistillConfig::new_vfm("features", 1.0) };
+    assert!(bank.validate().unwrap_err().contains("distill.teacher"));
     let with_cross = DistillConfig {
+        background_cls_scale: 0.25,
         cross_kd_gain: 0.75,
         cwd_gain: 0.5,
         cwd_temperature: 2.5,
@@ -282,8 +368,13 @@ fn cross_kd_loss_matches_scaled_distill_zero_and_gpu_parity() {
 
     // 2. Non-zero `cross_kd_gain` scales both value and gradients identically to `distill_loss`,
     //    including BCKD + GT-verify, and passes finite-difference gradient check.
-    let c_cross =
-        DistillConfig { cross_kd_gain: 0.6, bckd_gamma: 1.0, gt_verify: true, ..cfg(0.5, 1.5, 4.0) };
+    let c_cross = DistillConfig {
+        cross_kd_gain: 0.6,
+        bckd_gamma: 1.0,
+        gt_verify: true,
+        background_cls_scale: 0.25,
+        ..cfg(0.5, 1.5, 4.0)
+    };
     let vw = gt_verify_weights_cpu(&sb, &tb, &anchors, &asg, R).unwrap();
     let (bx1, cx1, bx2, cx2) = (trainable(&sb), trainable(&sc), trainable(&sb), trainable(&sc));
     let got = cross_kd_loss_with_context(&bx1, &cx1, &targets, tss, &c_cross, Some(&asg), Some(&vw)).unwrap();

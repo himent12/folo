@@ -224,7 +224,8 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     `iou_distill_loss_with_inv_normaliser`), multi-teacher `F32` logit ensembles (`train/teacher/` via comma-separated
     `distill.teacher`, equal-weight by default or opt-in `DistillConfig.teacher_weights` normalized in `f64` with
     subset renormalization for `iou_prob`), `DistillConfig.bckd_gamma > 0` (BCKD focal disagreement weighting `sg(|p_S − p_T|^γ)` with
-    positive teacher clamping), `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where
+    positive teacher clamping), `DistillConfig.background_cls_scale` (classification KD multiplier on unassigned
+    anchors, using the one-to-many TAL assignment for both ordinary KD and CrossKD), `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where
     `IoU(b_T, g) > IoU(b_S, g) + 0.02` and `IoU(b_T, g) > 0.50`, weighted by `IoU_T − IoU_S`), Channel-Wise Knowledge
     Distillation on `[P3, P4, P5]` neck features (`distill/cwd.rs` `cwd_loss`, `distill.cwd_gain` / `cwd_temperature`),
     and Box + Cls CrossKD (`distill/cross_kd.rs`, `distill.cross_kd_gain`, `folo2-*` teacher with `folo-*` or `folo2-*`

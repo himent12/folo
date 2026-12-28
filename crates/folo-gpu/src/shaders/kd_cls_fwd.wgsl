@@ -1,6 +1,6 @@
 // Distillation class term (docs/MODEL.md §8.9): Bernoulli KL `softplus(x) - x*p~ - H(p~)` per 1024-anchor chunk.
 // Raises MISC[0] bit 0 on non-finite student logit or NaN teacher logit.
-// Spec: TF16, HAS_GT. Params: 0 = A, 1 = chunks/row, 2 = workgroups, 3 = NC, 4 = B·A, 5 = bckd_gamma.
+// Spec: TF16, HAS_GT. Params: 0 = A, 1 = chunks/row, 2 = workgroups, 3 = NC, 4 = B·A, 5 = bckd_gamma, 6 = background_cls_scale.
 @group(0) @binding(1) var<storage, read> X: array<f32>;
 @group(0) @binding(2) var<storage, read> TC: array<TW>;
 @group(0) @binding(3) var<storage, read_write> PART: array<f32>;
@@ -22,9 +22,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             bad = bad || !is_finite_f(x) || is_nan_f(y);
             var p = sigmoid_f(y);
             var h = select(0.0, p * softplus_f(-y) + (1.0 - p) * softplus_f(y), is_finite_f(y));
+            var scale = 1.0;
             if (HAS_GT) {
-                let cell = b * na + a;
-                if (GT_DENSE[cell] == c + 1u) {
+                let cell = b * na + a; let label = GT_DENSE[cell];
+                if (pf(6u) != 1.0) { scale = kd_cls_scale(label, bitcast<f32>(GT_DENSE[ba + cell])); }
+                if (gamma > 0.0 && label == c + 1u) {
                     let t_gt = bitcast<f32>(GT_DENSE[ba + cell]);
                     if (t_gt > p) {
                         p = t_gt; let q = 1.0 - p;
@@ -34,7 +36,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             }
             var kl = softplus_f(x) - x * p - h;
             if (gamma > 0.0) { kl = pow_pos(abs(sigmoid_f(x) - p), gamma) * kl; }
-            acc += kl;
+            acc += scale * kl;
         }
     }
     if (bad) { atomicOr(&MISC[0], 1u); }

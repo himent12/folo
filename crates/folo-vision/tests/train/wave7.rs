@@ -264,6 +264,84 @@ fn gt_verified_dfl_only_backpropagates_at_improved_positives() {
 }
 
 #[test]
+fn background_cls_scale_fused_matches_cpu_with_zero_weight_and_ignored_anchors() {
+    let anchors = make_anchors(16, 64, &[16], 0.5);
+    let targets = [
+        ImageTargets {
+            boxes: vec![Xyxy::new(16., 0., 32., 16.), Xyxy::new(32., 0., 48., 16.)],
+            labels: vec![0, 1],
+            weights: Some(vec![1., 0.]),
+        },
+        ImageTargets::default(),
+    ];
+    let sb = Tensor::from_vec([[0.0f32; 4], [-0.5; 4]].concat().repeat(8), [2, 8, 4]).unwrap();
+    let sc = Tensor::zeros([2, 2, 4]);
+    let (tb, tc) = (Tensor::zeros([2, 8, 4]), Tensor::full([2, 2, 4], -2.0));
+    let dt = DistillTargets::new(&TeacherView::new(&tb, &tc, 2, 4.0).unwrap()).unwrap();
+    let _lock = gpu_lock();
+    let device = gpu_dev();
+    for threshold in [0.0, 0.1] {
+        // The second box either owns its cell at zero score or leaves an ignore marker in it.
+        let loss = LossConfig {
+            reg_max: 2,
+            pseudo_weight_gamma: 1.0,
+            pseudo_ignore_below: threshold,
+            ..Default::default()
+        };
+        let asg = assign_batch(&sb, &sc, &anchors, &targets, &loss).unwrap();
+        assert!(asg.score[0] > 0.5);
+        if threshold == 0.0 {
+            assert_eq!(asg.anchor, [1, 2]);
+            assert_eq!(asg.score[1], 0.0);
+        } else {
+            assert_eq!(asg.anchor, [1]);
+            assert_eq!(asg.ignore_cls, [6]);
+        }
+        let Some(dev) = device else { continue };
+        let (bg, cg) = (on_dev(&sb, dev).requires_grad_(), on_dev(&sc, dev).requires_grad_());
+        let (_, a) = detection_loss_for_distill(&bg, &cg, &anchors, &targets, &loss, true).unwrap();
+        let Some(DistillAssignment::Device(da)) = a else { panic!("expected device assignment") };
+        let n = 2.5;
+        let inv = on_dev(&Tensor::scalar(1.0 / n), dev);
+        for (gamma, scale, verify, dtype) in [
+            (0.0, 0.25, false, DType::F32),
+            (0.0, 0.0, true, DType::F16),
+            (1.5, 0.25, true, DType::F32),
+            (1.5, 0.0, false, DType::F16),
+        ] {
+            let cfg = DistillConfig {
+                bckd_gamma: gamma,
+                background_cls_scale: scale,
+                gt_verify: verify,
+                ..DistillConfig::new("t")
+            };
+            let vw = verify.then(|| gt_verify_weights_cpu(&sb, &tb, &anchors, &asg, 2).unwrap());
+            let (bc, cc) = (sb.detach().requires_grad_(), sc.detach().requires_grad_());
+            let cpu = distill_loss_with_context(&bc, &cc, &dt, n, &cfg, Some(&asg), vw.as_ref()).unwrap();
+            let gc = cpu.total.backward().unwrap();
+            let (bt, ct) =
+                (on_dev(&tb.to_dtype(dtype).unwrap(), dev), on_dev(&tc.to_dtype(dtype).unwrap(), dev));
+            assert!(distill_loss_fused_with_context(&bg, &cg, &bt, &ct, n, &cfg, None).is_err());
+            let kd = distill_loss_fused_with_context(&bg, &cg, &bt, &ct, n, &cfg, Some(&da)).unwrap();
+            let (total, stats) =
+                distill_loss_fused_device(&bg, &cg, &bt, &ct, &inv, &cfg, Some(&da)).unwrap();
+            let stats = f32s(&stats);
+            for (cls, dfl, total) in [(kd.cls, kd.dfl, kd.total), (stats[0] / n, stats[1] / n, total)] {
+                let tag = format!("gamma={gamma} scale={scale} threshold={threshold}");
+                close_slice(
+                    &[cls, dfl, f32s(&total)[0]],
+                    &[cpu.cls, cpu.dfl, f32s(&cpu.total)[0]],
+                    1e-5,
+                    1e-4,
+                    &tag,
+                );
+                check_grad_pair(&total.backward().unwrap(), &gc, (&bg, &cg), (&bc, &cc), &tag);
+            }
+        }
+    }
+}
+
+#[test]
 fn gpu_parity_p1_p2_p3() {
     let _lock = gpu_lock();
     let Some(dev) = gpu_dev() else { return };

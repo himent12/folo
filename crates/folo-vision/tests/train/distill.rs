@@ -368,6 +368,7 @@ fn close_scale_zero_stops_distillation_at_the_same_epoch_after_resume() {
         cwd_gain: 0.5,
         cross_kd_gain: 0.5,
         close_scale: 0.0,
+        background_cls_scale: 0.25,
         ..DistillConfig::new(teacher)
     });
     let (full, resumed) = check_adapter_resume(
@@ -385,6 +386,7 @@ fn close_scale_zero_stops_distillation_at_the_same_epoch_after_resume() {
     let file = ModelFile::open(dir.join("resumed/weights/last.folo")).unwrap();
     let stored = &file.checkpoint().unwrap().train["distill"];
     assert_eq!(stored["close_scale"], 0.0);
+    assert_eq!(stored["background_cls_scale"], 0.25);
     assert_eq!(stored["cls_gain"], 0.5);
     assert_eq!(stored["cwd_gain"], 0.5);
 }
@@ -457,7 +459,11 @@ fn multi_teacher_ensemble_training_and_cwd_resume_override() {
     let (h1, _) = train(with_teacher(micro_v2(1), &t1));
     let (h2, _) = train(with_teacher(micro_v2(1), &t2));
     let ens_cfg = TrainConfig {
-        distill: Some(DistillConfig { cwd_gain: 0.5, ..DistillConfig::new(format!("{t1},{t2}")) }),
+        distill: Some(DistillConfig {
+            cwd_gain: 0.5,
+            background_cls_scale: 0.5,
+            ..DistillConfig::new(format!("{t1},{t2}"))
+        }),
         ..micro_v2(1)
     };
     let (h_ens_a, log_ens) = train(ens_cfg.clone());

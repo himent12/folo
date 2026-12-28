@@ -145,6 +145,7 @@ fn teacher_flag_and_distill_keys() {
             "loss.tal.nwd_weight=0.5",
             "loss.tal.eps_free=true",
             "distill.bckd_gamma=1.5",
+            "distill.background_cls_scale=0.375",
             "distill.gt_verify=true",
             "distill.cross_kd_gain=0.5",
             "distill.cwd_gain=0.75",
@@ -165,6 +166,7 @@ fn teacher_flag_and_distill_keys() {
     );
     let d = c.distill.unwrap();
     assert_eq!(d.close_scale, 0.25);
+    assert_eq!(d.background_cls_scale, 0.375);
     assert_eq!(
         (
             c.loss.mal_gamma,
@@ -239,6 +241,7 @@ fn resume_overrides_the_teacher() {
     let plain = TrainConfig::default();
     let mut tuned = folo_vision::DistillConfig::new("folo-s");
     tuned.temperature = 3.0;
+    tuned.background_cls_scale = 0.25;
     let distilled = TrainConfig { distill: Some(tuned), ..Default::default() };
 
     assert_eq!(resume_distill(&resume_args(&[]), &distilled).unwrap(), None);
@@ -249,6 +252,9 @@ fn resume_overrides_the_teacher() {
     assert_eq!((d.teacher.as_str(), d.cls_gain, d.temperature), (file.as_str(), 0.25, 3.0));
     let d = res_distill(&["--set", "distill.dfl_gain=0"], &distilled);
     assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s", 0.0));
+    assert_eq!(d.background_cls_scale, 0.25);
+    let d = res_distill(&["--set", "distill.background_cls_scale=0"], &distilled);
+    assert_eq!(d.background_cls_scale, 0.0);
     wr(dir.join("t2.folo"), b"y");
     let file2 = folo_api::json::path(dir.join("t2.folo"));
     let ens = res_distill(
@@ -280,6 +286,7 @@ fn resume_overrides_the_teacher() {
         (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
         (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),
         (&["--teacher", "no/such/teacher.folo"], &plain, ""),
+        (&["--set", "distill.background_cls_scale=1.01"], &distilled, "distill.background_cls_scale"),
         (
             &["--teacher", &format!("{file},{file2}"), "--set", "distill.teacher_weights=[1.0]"],
             &plain,
@@ -573,6 +580,7 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
     let api: folo_api::TrainConfig = serde_json::from_value(json!({"dataset_id": "ds_1"})).unwrap();
     let teacher = DistillConfig {
         bckd_gamma: 1.5,
+        background_cls_scale: 0.5,
         gt_verify: true,
         iou_gain: 0.125,
         close_scale: 0.25,

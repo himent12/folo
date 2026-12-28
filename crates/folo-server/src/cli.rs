@@ -308,6 +308,7 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
             ("dfl_gain", d.dfl_gain, start.dfl_gain),
             ("temperature", d.temperature, start.temperature),
             ("bckd_gamma", d.bckd_gamma, start.bckd_gamma),
+            ("background_cls_scale", d.background_cls_scale, start.background_cls_scale),
             ("cross_kd_gain", d.cross_kd_gain, start.cross_kd_gain),
             ("cwd_gain", d.cwd_gain, start.cwd_gain),
             ("cwd_temperature", d.cwd_temperature, start.cwd_temperature),

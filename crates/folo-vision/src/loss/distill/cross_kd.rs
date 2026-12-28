@@ -96,8 +96,8 @@ pub fn cross_kd_loss(
     )
 }
 
-/// [`cross_kd_loss`] with optional supervised assignment context (`gt_asg` for BCKD positive target
-/// clamping and `anchor_ver_w` for GT-verified DFL KD).
+/// [`cross_kd_loss`] with supervised context. `gt_asg` supplies TAL membership for background
+/// scaling and positive targets for BCKD. `anchor_ver_w` supplies GT-verified DFL weights.
 pub fn cross_kd_loss_with_context(
     student_cross_box: &Tensor,
     student_cross_cls: &Tensor,
@@ -140,8 +140,7 @@ pub fn cross_kd_loss_fused(
     )
 }
 
-/// [`cross_kd_loss_fused`] with optional GPU supervised assignment context for conflict-free BCKD and
-/// GT-verified DFL KD.
+/// [`cross_kd_loss_fused`] with GPU assignment context for BCKD, background scaling and GT-verified DFL KD.
 pub fn cross_kd_loss_fused_with_context(
     student_cross_box: &Tensor,
     student_cross_cls: &Tensor,
