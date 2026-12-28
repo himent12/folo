@@ -1,5 +1,9 @@
 # distill: WBF pseudo-labeling pipeline and teacher diagnostics
 
+The [mixed-label COCO experiment](../../docs/notes/coco-mixed-640.md) uses this pipeline to combine
+human labels with detections on unlabeled images. Its [measurement record](coco-mixed-640.json)
+lists the checkpoint hashes, paired AP changes and batch-one timings.
+
 Distillation and pseudo-labeling scripts under `bench/distill/`:
 
 - **Multi-model WBF pseudo-labeling pipeline** (`pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`,
