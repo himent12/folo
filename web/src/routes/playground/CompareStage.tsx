@@ -75,7 +75,7 @@ export default function CompareStage(props: CompareStageProps) {
   function onDividerKey(e: KeyboardEvent) {
     const step = e.shiftKey ? 10 : 2, cur = splitPct.peek();
     const map: Record<string, number> = { ArrowLeft: cur - step, ArrowDown: cur - step, ArrowRight: cur + step, ArrowUp: cur + step, PageDown: cur - 10, PageUp: cur + 10, Home: 0, End: 100 };
-    if (e.key in map) { e.preventDefault(); splitPct.set(clampPct(map[e.key]!)); }
+    if (Object.hasOwn(map, e.key)) { e.preventDefault(); splitPct.set(clampPct(map[e.key]!)); }
   }
 
   const resetKey = () => props.zoomResetKey ?? sourceImageKey(props.source), dataOf = (side: 'A' | 'B') => (side === 'B' ? props.sideB : props.sideA);

@@ -248,6 +248,7 @@ css`
   @media (max-width: 767px) {
     .scroll:not(.state) { display: none; }
     .rows { display: block; }
+    .rows li + li { border-top: 1px solid var(--line-subtle); }
     .rows .name { font-weight: var(--weight-medium); overflow-wrap: anywhere; }
     .rows li > a, .row-sk { display: flex; align-items: baseline; gap: var(--space-3); min-height: 64px; padding: var(--space-3) var(--space-4); }
     .rows li > a:active { background: var(--bg-hover); }

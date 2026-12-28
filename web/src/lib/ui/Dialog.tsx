@@ -37,25 +37,26 @@ export function ConfirmDialog(props: {
   onClose: () => void; onConfirm: () => void; children?: JSX.Element;
 }) {
   const locked = () => props.guardClose !== false && props.busy;
-  return (
-    <Dialog
-      open={props.open} onclose={props.onClose} onbeforeclose={() => !locked()} size="sm"
-      title={props.title} description={props.description} status={props.status}
-      footer={() => (
-        <>
-          {props.reason ? <p class="why" data-gate-why>{props.reason}</p> : null}
-          <Button data-safe={props.cancelSafe ? '' : undefined} disabled={locked()} onclick={() => !locked() && props.onClose()}>{props.cancelLabel ?? 'Cancel'}</Button>
-          {props.reason !== undefined ? (
-            <Gate reason={props.reason}>{(why) => <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!why() || !!props.confirmDisabled} aria-describedby={why()} onclick={props.onConfirm}>{props.confirmLabel}</Button>}</Gate>
-          ) : <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!props.confirmDisabled} onclick={props.onConfirm}>{props.confirmLabel}</Button>}
-        </>
-      )}
-    >{props.children}</Dialog>
+  const footer = () => (
+    <>
+      {props.reason ? <p class="why" data-gate-why>{props.reason}</p> : null}
+      <Button data-safe={props.cancelSafe ? '' : undefined} disabled={locked()} onclick={() => !locked() && props.onClose()}>{props.cancelLabel ?? 'Cancel'}</Button>
+      {props.reason !== undefined ? (
+        <Gate reason={props.reason}>{(why) => <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!why() || !!props.confirmDisabled} aria-describedby={why()} onclick={props.onConfirm}>{props.confirmLabel}</Button>}</Gate>
+      ) : <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!props.confirmDisabled} onclick={props.onConfirm}>{props.confirmLabel}</Button>}
+    </>
+  );
+  return props.children ? (
+    <Dialog open={props.open} onclose={props.onClose} onbeforeclose={() => !locked()} size="sm" title={props.title} description={props.description} status={props.status} footer={footer}>{props.children}</Dialog>
+  ) : (
+    <Dialog open={props.open} onclose={props.onClose} onbeforeclose={() => !locked()} size="sm" title={props.title} description={props.description} status={props.status} footer={footer} />
   );
 }
 
+/** Props for the modal `Dialog` component. */
 export interface DialogProps { focusableBody?: boolean; open?: boolean; title: string; description?: string; children?: JSX.Element; footer?: JSX.Element; size?: 'sm' | 'md' | 'lg'; onclose?: () => void; onbeforeclose?: () => boolean; status?: DialogStatus; class?: string; }
 
+/** Native modal `<dialog>` with backdrop dismiss, focus return, status region, and phone bottom-sheet drag. */
 export default function Dialog(props: DialogProps) {
   const p = defaults(props, { size: 'md', class: '' }), open = bindable(props, 'open', false);
   const status = props.status ?? new DialogStatus(), uid = createUniqueId(), sheet = usePhone();

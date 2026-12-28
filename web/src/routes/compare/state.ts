@@ -15,9 +15,13 @@ import { watched } from '$lib/shell/runList';
 import { useVisibilityRefresh, usePhone } from '../routeUi';
 import { epochsDone } from '../run/runModel';
 
+/** Polling interval, request timeout, and maximum comparable runs on Compare runs. */
 export const COMPARE_POLL_MS = 3000, COMPARE_READ_TIMEOUT_MS = 10_000, MAX = 4;
+/** Tooltip copy explaining the "By progress" x-axis normalization. */
 export const PROGRESS_HOW = 'Each run is drawn over its own planned epochs, so a short plan and a long one compare by the shape of their curves.';
+/** Line dash patterns assigned to comparison slots 1–4. */
 export const SLOT_PATTERN = [undefined, undefined, 'dash', 'dot'] as const;
+/** Caveat banner shown when compared runs trained on different datasets. */
 export const DATA_CAVEAT = 'Compare mAP and loss values only within the same dataset.';
 
 export type Axis = 'epoch' | 'progress';
@@ -30,11 +34,13 @@ const METRICS: { id: MetricId; label: string; f: (e: Epoch) => number; unit?: bo
   { id: 'loss', label: 'Train loss', f: (e) => e.train_loss.total }, { id: 'prec', label: 'Precision', f: (e) => e.val.precision, unit: true },
   { id: 'rec', label: 'Recall', f: (e) => e.val.recall, unit: true },
 ];
+/** Segmented control options for chart metric, x-axis, and y-axis scaling. */
 export const METRIC_OPTIONS = METRICS.map((m) => ({ value: m.id, label: m.label }));
 export const X_OPTIONS: { value: Axis; label: string }[] = [{ value: 'epoch', label: 'By epoch' }, { value: 'progress', label: 'By progress' }];
 export const X_PHONE: { value: Axis; label: string }[] = [{ value: 'epoch', label: 'Epoch' }, { value: 'progress', label: 'Progress' }];
 export const Y_OPTIONS: { value: YAxis; label: string }[] = [{ value: 'fit', label: 'Axis: Fit' }, { value: 'zero', label: 'Axis: From 0' }];
 
+/** Returns the display label of a run's starting checkpoint, or `null` when trained from scratch. */
 export function startFrom(weights: string | null, models: readonly { id: string; name: string }[] | undefined): string | null {
   const o = origin(weights, models ?? []); return o.kind === 'scratch' ? null : o.label;
 }

@@ -497,6 +497,7 @@ css`
     .sk-row { grid-template-columns: minmax(0, 1fr) 40px; height: 56px; }
     .sk-row > :global(:nth-child(3)), .sk-plot, .scroll { display: none; }
     .rows { display: block; }
+    .rows li + li { border-top: 1px solid var(--line-subtle); }
     .m-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 56px; padding: var(--space-2) var(--space-4); text-align: left; }
     .m-row:active { background: var(--bg-hover); }
     .rows .name { font-weight: var(--weight-medium); }

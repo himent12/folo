@@ -42,7 +42,11 @@ if (forcedMock && typeof window !== 'undefined') void loadMock().catch(() => {})
 function placeholder(): Api {
   const http = new HttpApi(prefs.serverUrl);
   return new Proxy(http, {
-    get: (t, p) => (p === 'mock' ? true : typeof Reflect.get(t, p, t) === 'function' ? (Reflect.get(t, p, t) as (...a: unknown[]) => unknown).bind(t) : Reflect.get(t, p, t)),
+    get: (t, p) => {
+      if (p === 'mock') return true;
+      const v = Reflect.get(t, p, t);
+      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+    },
   }) as Api;
 }
 

@@ -202,7 +202,7 @@ export default function InferenceOptions(props: {
 css`
   .inf-opt { display: grid; gap: var(--space-2); min-width: 0; }
   .inf-opt.inline { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
-  .inf-title { font-size: var(--type-base-size); line-height: var(--type-base-line); font-weight: var(--weight-medium); color: var(--text-primary); }
+  .inf-opt :global(.inf-title) { font-size: var(--type-base-size); line-height: var(--type-base-line); font-weight: var(--weight-medium); color: var(--text-primary); }
   .inf-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); text-align: right; white-space: normal; }
   .inf-badge.active { padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-medium); }
   .inf-body, .inf-group { display: grid; gap: var(--space-3); }

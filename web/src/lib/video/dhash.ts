@@ -1,6 +1,8 @@
 // Bit-exact 64-bit perceptual dHash matching `crates/folo-data/src/audit.rs::dhash_image` and 64x36 local luma grid signatures.
 
+/** Default dHash Hamming threshold and 64x36 local luma grid near-duplicate constants. */
 export const DEFAULT_DHASH_THRESHOLD = 6, LUMA_GRID_W = 64, LUMA_GRID_H = 36, LUMA_GRID_LEN = LUMA_GRID_W * LUMA_GRID_H;
+/** Per-cell luma delta and differing-cell ceiling used by `lumaGridsNearDuplicate`. */
 export const LUMA_CELL_DIFF_THRESH = 10, LUMA_MAX_DIFF_CELLS = 6;
 const U64_MASK = 0xffff_ffff_ffff_ffffn, RESIZE_WEIGHT_BITS = 11, RESIZE_WEIGHT_ONE = 1 << RESIZE_WEIGHT_BITS;
 const RESIZE_ROUND = 1 << (2 * RESIZE_WEIGHT_BITS - 1), RESIZE_SHIFT = 2 * RESIZE_WEIGHT_BITS, DHASH_HEX_RE = /^(?:0[xX])?([0-9a-fA-F]{16})$/;
@@ -101,10 +103,13 @@ function computeDhash(data: PixelBuf, width: number, height: number, channels: 3
   return hash;
 }
 
-/** 64-bit horizontal gradient dHash of RGBA (alpha ignored) or RGB pixels, plus hex formatting/parsing & Hamming distance. */
+/** 64-bit horizontal gradient dHash of RGBA pixels (alpha ignored). */
 export const dhashRgba = (rgba: PixelBuf, width: number, height: number): bigint => computeDhash(rgba, width, height, 4);
+/** 64-bit horizontal gradient dHash of packed RGB pixels. */
 export const dhashRgb = (rgb: Uint8Array, width: number, height: number): bigint => computeDhash(rgb, width, height, 3);
+/** Formats a 64-bit dHash as a 16-character lowercase hex string. */
 export const formatDhash = (hash: bigint): string => (hash & U64_MASK).toString(16).padStart(16, '0');
+/** Parses a 16-digit hex dHash (with optional `0x` prefix), or returns `null`. */
 export const parseDhash = (hex: string): bigint | null => { const m = DHASH_HEX_RE.exec(hex.trim()); return m ? BigInt(`0x${m[1]!}`) : null; };
 
 const popcount32 = (v: number): number => {
@@ -113,6 +118,7 @@ const popcount32 = (v: number): number => {
   return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
 };
 
+/** Hamming bit distance between two 64-bit dHashes (`0..64`). */
 export function hammingDistance(a: bigint, b: bigint): number {
   const diff = (a ^ b) & U64_MASK;
   return popcount32(Number(diff & 0xffff_ffffn)) + popcount32(Number((diff >> 32n) & 0xffff_ffffn));
@@ -148,8 +154,9 @@ function computeLumaGrid64x36(data: PixelBuf, width: number, height: number, cha
   return out;
 }
 
-/** Computes a 64x36 rounded mean BT.601 luminance signature (`Uint8Array` of length 2304) from RGBA or RGB pixels. */
+/** Computes a 64x36 rounded mean BT.601 luminance signature (`Uint8Array` of length 2304) from RGBA pixels. */
 export const lumaGrid64x36Rgba = (rgba: PixelBuf, width: number, height: number): Uint8Array => computeLumaGrid64x36(rgba, width, height, 4);
+/** Computes a 64x36 rounded mean BT.601 luminance signature (`Uint8Array` of length 2304) from RGB pixels. */
 export const lumaGrid64x36Rgb = (rgb: Uint8Array, width: number, height: number): Uint8Array => computeLumaGrid64x36(rgb, width, height, 3);
 
 /** Returns true if two 64x36 luminance grids have at most `maxDiffCells` cells differing by `>= cellDiffThresh`. */

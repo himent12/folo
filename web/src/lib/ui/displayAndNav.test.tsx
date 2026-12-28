@@ -9,7 +9,7 @@ import { revokePendingBlobUrls } from '$lib/tableExport';
 import { createTestScope, fireKey, firePointer, fromHTML, makeRect } from '../../../framework/testing';
 import { backdropClose, OPEN_GRACE_MS } from './backdrop';
 import { balancedColumns, fitColumns } from './balancedGrid';
-import Dialog from './Dialog';
+import Dialog, { ConfirmDialog } from './Dialog';
 import DialogStatusRegion from './DialogStatus';
 import ErrorState, { type ErrorStateProps } from './ErrorState';
 import { DialogStatus } from './feedback';
@@ -422,6 +422,12 @@ describe('Overlays: Dialog, DialogStatus, backdropClose, sheetDrag, Menu & InfoB
     c.open.set(true); flush(); c.dialog.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click();
     expect([c.dialog.open, c.onclose.mock.calls.length, document.activeElement === c.opener]).toEqual([false, 2, true]); teardownUi();
 
+    const cfStatus = new DialogStatus();
+    const cfEmpty = mountUi(() => <ConfirmDialog open={true} busy={false} title="Delete item?" confirmLabel="Delete" status={cfStatus} onClose={() => {}} onConfirm={() => {}} />);
+    expect(cfEmpty.target.querySelector('dialog .body')).toBeNull(); teardownUi();
+    const cfBody = mountUi(() => <ConfirmDialog open={true} busy={false} title="Delete item?" confirmLabel="Delete" status={cfStatus} onClose={() => {}} onConfirm={() => {}}><p>Details</p></ConfirmDialog>);
+    expect(cfBody.target.querySelector('dialog .body p')?.textContent).toBe('Details'); teardownUi();
+
     const status = new DialogStatus(), { target } = mountUi(() => <DialogStatusRegion status={status} />);
     status.success('Done'); flush(); status.error(new Error('again'), 'Could not remove'); flush();
     expect(target.querySelector('[role=alert] [data-notice]')?.textContent).toContain('again');
@@ -463,6 +469,7 @@ describe('Overlays: Dialog, DialogStatus, backdropClose, sheetDrag, Menu & InfoB
     trig.click(); await settle(); items.set([]); await settle(); expect([v.target.querySelector('[role="menu"]'), document.activeElement === trig]).toEqual([null, true]); teardownUi();
 
     const m = setupMenu({ label: 'More', items: [{ label: 'One', onclick: () => {} }] }), docEsc = vi.fn(), onDoc = (e: KeyboardEvent) => e.key === 'Escape' && docEsc(e);
+    expect([m.trigger.classList.contains('square'), m.trigger.querySelector('.label')]).toEqual([true, null]);
     document.addEventListener('keydown', onDoc); onTeardown(() => document.removeEventListener('keydown', onDoc)); await m.openMenu();
     const dlg = hostEl('dialog'); dlg.open = true; fireKey(dlg, 'Escape'); flush(); expect(m.target.querySelector('[role="menu"]')).not.toBeNull();
     dlg.remove(); docEsc.mockClear(); fireKey(m.target.querySelector('[role="menu"]')!, 'Escape'); flush();

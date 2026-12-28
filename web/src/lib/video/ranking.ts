@@ -8,6 +8,7 @@ import type { SelectionReason } from './signals';
 
 export { describeEffectiveMismatch, effectiveSettingsMatch };
 
+/** Default maximum hard-frame review queue size. */
 export const DEFAULT_REVIEW_BUDGET = 50;
 
 export interface CandidateFrame {

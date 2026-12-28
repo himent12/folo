@@ -277,6 +277,7 @@ css`
   .rows li:first-child { border-start-start-radius: inherit; border-start-end-radius: inherit; }
   .rows li:last-child { border-end-start-radius: inherit; border-end-end-radius: inherit; }
   .rows .name { font-weight: var(--weight-medium); }
+  .rows li + li { border-top: 1px solid var(--line-subtle); }
   .rows .m-row, .rows .row-sk { position: relative; display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
   .m-row > a { flex: 1; min-width: 0; display: flex; }
   .m-row > a::after { content: ''; position: absolute; inset: 0; }

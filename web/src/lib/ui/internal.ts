@@ -7,6 +7,7 @@ import { media } from '$lib/design/tokens';
 import type { Notifier } from './feedback';
 
 export const TONE_ICONS = { success: CircleCheck, error: CircleAlert, info: Info } as const;
+/** Reactive media query matching the Studio phone breakpoint (`media.phone`). */
 export const usePhone = () => new MediaQuery(media.phone, false);
 
 export interface FieldContext { readonly describedby: string | undefined; readonly invalid: boolean; }
@@ -38,6 +39,7 @@ export function hasOpenPopover(excludeTooltip = false): boolean {
   catch { return false; }
 }
 
+/** Observes resize events on one or more elements and returns a disconnect cleanup callback. */
 export function observeResize(els: HTMLElement | readonly HTMLElement[], cb: () => void): () => void {
   if (typeof ResizeObserver === 'undefined') return () => {};
   const ro = new ResizeObserver(cb);

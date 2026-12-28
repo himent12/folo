@@ -125,7 +125,11 @@ export default function Menu(props: MenuProps) {
   return (
     <>
       <div class="menu" ref={root}>
-        <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} title={p.text ? undefined : p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger}>{p.text}</Button>
+        {p.text ? (
+          <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger}>{p.text}</Button>
+        ) : (
+          <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} title={p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger} />
+        )}
         {open.get() && !phone.current ? (
           <div class="list" class:fixed={p.fixed} id={listId} role="menu" aria-label={p.label} ref={list} style:top={p.fixed && at.get() ? `${at.get()!.top}px` : undefined} style:right={p.fixed && at.get() ? `${at.get()!.right}px` : undefined} style:max-height={p.fixed && at.get()?.max != null ? `${at.get()!.max}px` : undefined} onkeydown={onkeydown} onfocusin={onfocusin}>{entriesList()}</div>
         ) : null}

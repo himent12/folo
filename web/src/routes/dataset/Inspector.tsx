@@ -138,7 +138,7 @@ export default function Inspector(props: {
   const id = computed(() => props.imageId), viewport = signal<HTMLDivElement>(), vw = signal(0), vh = signal(0);
   const hovered = signal<number | null>(null), selected = signal<number | null>(null);
   const showBoxes = signal(true), stepDir = signal(0);
-  const { liveNote: statusNote, announce: rawAnnounce, isAlive } = useAnnounce();
+  const { liveNote: statusNote, announce: rawAnnounce, clear: clearNote, isAlive } = useAnnounce();
   const status = new DialogStatus();
   let dialog!: HTMLDialogElement, restore: (() => void) | null = null;
   let lastAnnouncedId: string | null = null, pendingIdx: number | null = null, stepToken = 0;
@@ -164,7 +164,7 @@ export default function Inspector(props: {
   });
   effect(() => {
     const curId = id.get();
-    if (!curId) { lastAnnouncedId = null; untrack(() => statusNote.set('')); return; }
+    if (!curId) { lastAnnouncedId = null; untrack(clearNote); return; }
     const cur = img.get(), pos = idx.get();
     if (!cur || pos < 0) return;
     if (lastAnnouncedId !== null && lastAnnouncedId !== cur.id) {

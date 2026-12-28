@@ -22,16 +22,21 @@ import { noTraining } from '../dataset/health';
 import { datasetsChanged, generationEnded, generationStarted, pageLeaving, whenStaying } from './changes';
 import { isUnlabeled } from './problem';
 
+/** Allowed dataset name pattern (1–64 chars starting with ASCII alphanumeric). */
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Normalizes arbitrary input into a valid dataset name, or `null` if none can be formed. */
 export function suggestName(raw: string): string | null {
   const n = raw.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 64).replace(/[-._]+$/, '');
   return NAME_RE.test(n) ? n : null;
 }
+/** Trims whitespace and matching surrounding single/double quotes from a pasted filesystem path. */
 export function cleanPath(raw: string): string {
   const t = raw.trim(), m = /^(["'])(.*)\1$/s.exec(t);
   return (m ? m[2]! : t).trim();
 }
+/** True when `path` is an absolute POSIX or Windows drive path. */
 export const isFullPath = (path: string): boolean => /^([A-Za-z]:[\\/]|[\\/])/.test(path);
+/** Derives a suggested dataset name from a folder, YAML, or COCO annotations path. */
 export function nameFromPath(path: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean);
   let last = parts.at(-1) ?? '';
@@ -41,6 +46,7 @@ export function nameFromPath(path: string): string {
   }
   return suggestName(last.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/-{2,}/g, '-')) ?? '';
 }
+/** Appends a numeric suffix (`-2`, `-3`, …) when `base` collides case-insensitively with `taken`. */
 export function uniqueName(base: string, taken: ReadonlySet<string>): string {
   if (!base || !taken.has(base.toLowerCase())) return base;
   for (let n = 2; ; n++) { const name = `${base.slice(0, 64 - String(n).length - 1)}-${n}`; if (!taken.has(name.toLowerCase())) return name; }

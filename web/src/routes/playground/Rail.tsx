@@ -25,8 +25,10 @@ const round = (v: number) => String(Math.round(v));
 const VIEW_MODES: { value: CompareViewMode; label: string }[] = [{ value: 'side-by-side', label: 'Side by side' }, { value: 'split', label: 'Split' }];
 const STACKED_MODES = VIEW_MODES.map((m) => (m.value === 'side-by-side' ? { ...m, label: 'Stacked' } : m));
 
+/** Small square class color swatch. */
 export function Swatch(props: { color: string }) { return <span class="sw" style:background={props.color} aria-hidden="true"></span>; }
 
+/** Collapsible section header button with animated chevron, title, and optional trailing badge. */
 export function DisclosureToggle(props: { open: boolean; title: string; onToggle: () => void; toggleClass: string; titleClass: string; badge?: () => JSX.Element }) {
   return (
     <button type="button" class={`disc-toggle ${props.toggleClass}`} aria-expanded={props.open} onclick={props.onToggle}>

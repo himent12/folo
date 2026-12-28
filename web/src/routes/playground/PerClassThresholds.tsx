@@ -157,8 +157,8 @@ export default function PerClassThresholds(props: {
 
 css`
   .pc-root { display: grid; gap: var(--space-2); margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); min-width: 0; }
-  .pc-title { font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); color: var(--text-secondary); }
-  .pc-toggle:hover .pc-title { color: var(--text-primary); }
+  .pc-root :global(.pc-title) { font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); color: var(--text-secondary); }
+  .pc-root :global(.pc-toggle:hover .pc-title) { color: var(--text-primary); }
   .pc-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; }
   .pc-badge.active { padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-medium); }
   .pc-body, .pc-import { display: grid; gap: var(--space-2); min-width: 0; }
