@@ -100,29 +100,25 @@ fn bench_with_model<M: OmniModel + 'static>(
     };
 
     let t0 = Instant::now();
-    let save_and_emit =
-        |report: &folo_api::OmniEvalReport, payload: &serde_json::Value, secs: f64| -> Result<(), CliError> {
-            if let Some(ref p) = args.out {
-                write_pretty_json_atomic("omni bench", p, payload, "report JSON", false)?;
-            }
-            out.record(payload);
-            print_single_report(
-                out,
-                &meta,
-                &env_name,
-                device,
-                solver,
-                denoise_steps,
-                secs,
-                report,
-                args.out.as_deref(),
-            );
-            Ok(())
-        };
+    let emit_eval = |report: &folo_api::OmniEvalReport, secs: f64| {
+        print_single_report(
+            out,
+            &meta,
+            &env_name,
+            device,
+            solver,
+            denoise_steps,
+            secs,
+            report,
+            args.out.as_deref(),
+        );
+    };
     if args.baseline == OmniBenchBaselineArg::None {
         let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
-        let payload = serde_json::to_value(&report).expect("OmniEvalReport serializes");
-        return save_and_emit(&report, &payload, t0.elapsed().as_secs_f64());
+        let secs = t0.elapsed().as_secs_f64();
+        emit_report_json(out, args.out.as_deref(), &report)?;
+        emit_eval(&report, secs);
+        return Ok(());
     }
 
     let comparison = match args.baseline {
@@ -154,9 +150,18 @@ fn bench_with_model<M: OmniModel + 'static>(
             }
         }
     };
-    let payload = serde_json::to_value(&comparison).expect("OmniBenchComparison serializes");
-    save_and_emit(&comparison.omni.report, &payload, t0.elapsed().as_secs_f64())?;
+    let secs = t0.elapsed().as_secs_f64();
+    emit_report_json(out, args.out.as_deref(), &comparison)?;
+    emit_eval(&comparison.omni.report, secs);
     print_comparison_table(out, &comparison);
+    Ok(())
+}
+
+fn emit_report_json(out: Out, path: Option<&Path>, report: &impl serde::Serialize) -> Result<(), CliError> {
+    if let Some(path) = path {
+        write_pretty_json_atomic("omni bench", path, report, "report JSON", false)?;
+    }
+    out.record(report);
     Ok(())
 }
 

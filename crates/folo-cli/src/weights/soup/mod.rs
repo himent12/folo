@@ -377,7 +377,8 @@ fn run_with_recalibration(
         None,
         "BatchNorm recalibration",
     )?;
-    Ok((summary, RecalInfo::from_report(report, imgsz, device), started.elapsed().as_secs_f64()))
+    let elapsed = started.elapsed().as_secs_f64();
+    Ok((summary, RecalInfo::from_report(report, imgsz, device), elapsed))
 }
 
 fn parse_raw_weights(weights: Option<&[f32]>, n_inputs: usize) -> Result<Vec<f32>, CliError> {
@@ -485,10 +486,11 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
 
     let resolved = resolve_inputs(&args.inputs)?;
     let weighted: Vec<(PathBuf, f32)> = resolved.iter().cloned().zip(raw_weights).collect();
+    let opts = SoupOptions { use_ema, fuse_bn: args.fuse_bn };
     let started = Instant::now();
-    let summary = soup_files(&weighted, &args.output, &SoupOptions { use_ema, fuse_bn: args.fuse_bn })
-        .map_err(soup_nn_err)?;
-    emit_done(&resolved, &summary, use_ema, started.elapsed().as_secs_f64(), None, None, out);
+    let summary = soup_files(&weighted, &args.output, &opts).map_err(soup_nn_err)?;
+    let elapsed = started.elapsed().as_secs_f64();
+    emit_done(&resolved, &summary, use_ema, elapsed, None, None, out);
     Ok(())
 }
 
