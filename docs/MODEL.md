@@ -1412,10 +1412,22 @@ bit-exact `--resume`; never in `ema.*` or exported inference weights).
 | `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher with a `folo-*` (v1) or `folo2-*` (v2) student (`0` to `1e6`); uses the zero-adapter fast path when intermediate head widths `(c_box, c_cls)` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched widths or families (e.g. `folo2-x → folo-n` compact or `folo2-l → folo2-n`) before running the frozen teacher head tail |
 | `cwd_gain` | 0.0 | opt-in Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain (`0` to `1e6`) on `[P3, P4, P5]` pre-head neck features via training-only `1×1` Conv2d adapters (`distill_adapter.cwd.{p3,p4,p5}`) |
 | `cwd_temperature` | 4.0 | spatial softmax temperature `T_cwd ∈ [0.05, 100]` for `cwd_loss` (omitted from serde JSON at the default `4.0`) |
+| `close_scale` | 1.0 | fraction of the distillation loss to retain when mosaic closes, from 0 to 1 inclusive |
 | `vfm_dir` | none | optional `.fvfm` v1 precomputed VFM feature-bank directory, or comma-separated list of directories with identical `(grid_h, grid_w, channels)` (docs/DATA.md, `VfmStore`; required when `vfm_gain > 0` or `vfm_p4_gain > 0`) |
 | `vfm_gain` | 0.0 | opt-in P5 (`stride 32`) dense VFM cosine distillation gain (`0` to `1e6`; `folo train --vfm-dir` defaults it to `1.0` unless overridden by `--set distill.vfm_gain=...`) |
 | `vfm_p4_gain` | 0.0 | opt-in P4 (`stride 16`) dense VFM cosine distillation gain (`0` to `1e6`, omitted from serde JSON at `0.0`); supervises student P4 (`[B, C_P4, H/16, W/16]`) from the exact same `.fvfm` bank alongside `vfm_gain` or standalone (`vfm_gain = 0`) |
 | `iou_gain` | 0.0 | opt-in teacher localization-quality IoU-head distillation gain (`0` to `1e6`, omitted from serde JSON at `0.0`); requires a `folo2-*` student with `v2_iou_head = true` and at least one teacher with `iou_head = true` (zero extra inference parameters or latency) |
+
+**Distillation after mosaic closes.** Set `distill.close_scale` to reduce the pull of the teacher during the last
+epochs. For example, `0.25` retains one quarter of the configured classification, DFL, CWD, IoU and VFM P4/P5
+gains. CrossKD already multiplies the classification and DFL gains, so it receives the scale once. The supervised
+detection loss, auxiliary head, teacher mixture and temperatures stay unchanged.
+
+The same closing window as `bn_freeze_close_mosaic` applies. If mosaic is off from the start or the closing
+window has zero epochs, the original gains apply throughout. At zero scale the trainer skips the teacher and
+distillation adapter forward passes and the VFM target upload during that window. The loader can still prepare
+VFM data. Checkpoints store the original gains and the scale, so a resumed run derives the gains from its
+current epoch. The teacher files and configured feature banks must still be available at setup and resume.
 
 **Teacher (and multi-teacher ensembles).** Loaded once when the trainer is built (a new run and a resume alike; a missing
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,

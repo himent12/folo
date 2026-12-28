@@ -177,6 +177,14 @@ publishes (under 144 KiB across all 57 tools, making up a large share of the ful
 out, `folo describe <command>` prints one command). Negative numbers are values (`--lr0 -1` reaches the range check and
 is `invalid_config`).
 
+### Reducing distillation at the end of training
+
+With `--teacher` or `--vfm-dir`, use `--set distill.close_scale=0.25` to retain a quarter of the
+[distillation gains](MODEL.md#89-distillation-distill-opt-in) in the final epochs after mosaic closes.
+The value must lie between 0 and 1 inclusive. The default of 1 keeps the original gains. Zero skips
+distillation during those epochs. This setting has no effect when mosaic is disabled throughout training
+or there are no closing epochs.
+
 ## Live streaming in `folo predict`
 
 `folo predict` supports both zero-dependency live inputs and `ffmpeg`-backed video / RTSP decoding and annotated video export:

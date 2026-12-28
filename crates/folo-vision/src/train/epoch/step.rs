@@ -6,7 +6,7 @@ use folo_nn::{GradScaler, LiveFiniteCheck, RunningStats};
 use super::super::distill_step::{KdReport, VfmStepInputs};
 use crate::error::Result;
 use crate::loss::{
-    DistillAssignment, ImageTargets, LossConfig, LossItems, decode_device_loss_values,
+    DistillAssignment, DistillConfig, ImageTargets, LossConfig, LossItems, decode_device_loss_values,
     detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean, encode_detection_loss_device,
     go_lsd_loss_for_assignment, o2m_weight, step_loss,
 };
@@ -25,6 +25,7 @@ pub(super) struct StepInputs<'a> {
     pub(super) out: HeadOutput,
     pub(super) targets: &'a [ImageTargets],
     pub(super) loss_cfg: &'a LossConfig,
+    pub(super) distill: Option<&'a DistillConfig>,
     pub(super) o2o_cfg: &'a LossConfig,
     pub(super) snapshot: &'a RunningStats,
 }
@@ -247,7 +248,7 @@ impl Trainer {
             inp.targets,
             inp.loss_cfg,
         )?;
-        let inv_tss = (teacher_batch.is_some() && self.cfg.distill.is_some())
+        let inv_tss = (teacher_batch.is_some() && inp.distill.is_some())
             .then(|| {
                 let _g = folo_core::no_grad();
                 o2m_dev.stats.narrow(0, 7, 1)?.squeeze(0)?.recip()
@@ -283,26 +284,25 @@ impl Trainer {
                 )?;
             }
         }
-        let (kd_pair, cross_kd_pair, cwd_loss, iou_kd_loss) =
-            match (&teacher_batch, &self.cfg.distill, &inv_tss) {
-                (Some(t), Some(d), Some(inv_t)) => {
-                    let kd_asg = need_kd_asg.then_some(&o2m_asg);
-                    let kd_p = t.loss_device(&inp.box_raw, &inp.cls_raw, inv_t, d, kd_asg)?;
-                    let xkd_p =
-                        cross_out.as_ref().map(|co| t.cross_loss_device(co, inv_t, d, kd_asg)).transpose()?;
-                    let cwd_l = eval_cwd_loss(student_pyramid.as_ref(), t.pyramid(), d)?;
-                    let iou_kd_l = inp
-                        .iou_raw
-                        .as_ref()
-                        .filter(|_| d.iou_gain > 0.0)
-                        .map(|it| t.iou_loss_device(it, inv_t, d))
-                        .transpose()?
-                        .flatten();
-                    (Some(kd_p), xkd_p, cwd_l, iou_kd_l)
-                }
-                _ => (None, None, None, None),
-            };
-        let (vfm_p5_loss, vfm_p4_loss) = vfm_inputs.eval_losses(self.cfg.distill.as_ref(), true)?;
+        let (kd_pair, cross_kd_pair, cwd_loss, iou_kd_loss) = match (&teacher_batch, inp.distill, &inv_tss) {
+            (Some(t), Some(d), Some(inv_t)) => {
+                let kd_asg = need_kd_asg.then_some(&o2m_asg);
+                let kd_p = t.loss_device(&inp.box_raw, &inp.cls_raw, inv_t, d, kd_asg)?;
+                let xkd_p =
+                    cross_out.as_ref().map(|co| t.cross_loss_device(co, inv_t, d, kd_asg)).transpose()?;
+                let cwd_l = eval_cwd_loss(student_pyramid.as_ref(), t.pyramid(), d)?;
+                let iou_kd_l = inp
+                    .iou_raw
+                    .as_ref()
+                    .filter(|_| d.iou_gain > 0.0)
+                    .map(|it| t.iou_loss_device(it, inv_t, d))
+                    .transpose()?
+                    .flatten();
+                (Some(kd_p), xkd_p, cwd_l, iou_kd_l)
+            }
+            _ => (None, None, None, None),
+        };
+        let (vfm_p5_loss, vfm_p4_loss) = vfm_inputs.eval_losses(inp.distill, true)?;
         drop((o2m_asg, inv_tss, teacher_batch, student_pyramid, vfm_inputs, cross_out));
         drop((inp.iou_raw, inp.aux_box_raw, inp.box_raw, inp.cls_raw));
 
@@ -439,7 +439,7 @@ impl Trainer {
             }
         }
         let iou_loss = aux_loss;
-        let (kd, cwd_loss_t, iou_kd_loss_t) = match (&teacher_batch, &self.cfg.distill) {
+        let (kd, cwd_loss_t, iou_kd_loss_t) = match (&teacher_batch, inp.distill) {
             (Some(t), Some(d)) if loss.is_finite() => {
                 if need_kd_asg && t.is_host_targets() {
                     to_host_asg(&mut kd_asg)?;
@@ -473,8 +473,7 @@ impl Trainer {
             }
             _ => (None, None, None),
         };
-        let (vfm_loss_t, vfm_p4_loss_t) =
-            vfm_inputs.eval_losses(self.cfg.distill.as_ref(), loss.is_finite())?;
+        let (vfm_loss_t, vfm_p4_loss_t) = vfm_inputs.eval_losses(inp.distill, loss.is_finite())?;
         drop((kd_asg, teacher_batch, student_pyramid, vfm_inputs, cross_out));
         drop((inp.iou_raw, inp.aux_box_raw, inp.box_raw, inp.cls_raw));
         let aux_head_loss = inp

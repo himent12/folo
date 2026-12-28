@@ -20,6 +20,48 @@ use crate::model::{DetectorOutput, HeadMode};
 use crate::test_util::test_gpu_context;
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
+#[test]
+fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
+    let mut d = DistillConfig {
+        teacher: "first.folo,second.folo".into(),
+        teacher_weights: Some(vec![1.0, 3.0]),
+        cls_gain: 2.0,
+        dfl_gain: 3.0,
+        cross_kd_gain: 0.5,
+        cwd_gain: 0.75,
+        iou_gain: 0.25,
+        bckd_gamma: 1.5,
+        gt_verify: true,
+        ..DistillConfig::new_vfm_dual("features", 1.0, 0.5)
+    };
+    let old = serde_json::to_value(&d).unwrap();
+    assert!(old.get("close_scale").is_none());
+    assert_eq!(serde_json::from_value::<DistillConfig>(old).unwrap(), d);
+    assert_eq!(super::epoch_distill_cfg(&d, true), Some(d.clone()));
+    d.close_scale = 0.25;
+    let reduced = DistillConfig {
+        cls_gain: 0.5,
+        dfl_gain: 0.75,
+        cwd_gain: 0.1875,
+        iou_gain: 0.0625,
+        vfm_gain: 0.25,
+        vfm_p4_gain: 0.125,
+        ..d.clone()
+    };
+    assert_eq!(super::epoch_distill_cfg(&d, false), Some(d.clone()));
+    for _ in 0..2 {
+        assert_eq!(super::epoch_distill_cfg(&d, true).as_ref(), Some(&reduced));
+    }
+    let mut bank = DistillConfig::new_vfm("features", 0.5);
+    bank.close_scale = 0.0;
+    assert!(super::epoch_distill_cfg(&bank, true).is_none());
+    assert_eq!(super::epoch_distill_cfg(&bank, false), Some(bank));
+    for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+        d.close_scale = invalid;
+        assert!(d.validate().unwrap_err().contains("distill.close_scale"));
+    }
+}
+
 fn wait_count(ctx: &folo_gpu::GpuContext) -> u64 {
     let ws = ctx.work_stats();
     ws.spin_waits + ws.blocked_waits
@@ -224,6 +266,7 @@ impl<'a> StepFixture<'a> {
             out: det_out.head,
             targets: batch.targets,
             loss_cfg: &self.loss_cfg,
+            distill: trainer.cfg.distill.as_ref(),
             o2o_cfg: &self.o2o_cfg,
             snapshot: &self.snapshot,
         };

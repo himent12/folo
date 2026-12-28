@@ -150,6 +150,7 @@ fn teacher_flag_and_distill_keys() {
             "distill.cwd_gain=0.75",
             "distill.cwd_temperature=3.0",
             "distill.iou_gain=1.0",
+            "distill.close_scale=0.25",
             "distill.teacher_weights=[0.6,0.4]",
         ],
     )
@@ -163,6 +164,7 @@ fn teacher_flag_and_distill_keys() {
             && (c.cls_lr_close_scale - 0.333).abs() < 1e-9
     );
     let d = c.distill.unwrap();
+    assert_eq!(d.close_scale, 0.25);
     assert_eq!(
         (
             c.loss.mal_gamma,
