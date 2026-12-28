@@ -794,6 +794,33 @@ fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
         let head = make_head(dev, dt);
         check(&head, &rank, true);
         check(&head, &blend, true);
+        // Repeated class channels give tied labels, an empty image and an image
+        // with more hits than the record capacity, before class filtering.
+        let mut multi = head.clone();
+        multi.cls_raw = Tensor::cat(&[&head.cls_raw; 3], 1).unwrap();
+        multi.num_classes = 6;
+        multi.anchors.dfl_margin = 4;
+        for table in [None, rank.rank_table.clone()] {
+            let cfg = NmsConfig {
+                multi_label: true,
+                conf_inclusive: true,
+                classes: Some(vec![0, 1, 2]),
+                max_candidates: 12,
+                max_det: 6,
+                rank_table: table,
+                ..rank.clone()
+            }
+            .with_per_class_conf([(1, 0.2), (2, 0.03)].into());
+            // A zero floor forces full download without changing any real class threshold.
+            let mut dense = cfg.clone();
+            dense.per_class_conf.as_mut().unwrap().insert(multi.num_classes as u32, 0.);
+            let (want, dense_ops) = trace_ops(&ctx, || multi.detections(&dense, 0.).unwrap());
+            assert!(!dense_ops.contains(&"det_candidates"), "{dense_ops:?}");
+            assert!(!want[0].is_empty() && want[1].is_empty() && !want[2].is_empty());
+            let (got, ops) = trace_ops(&ctx, || multi.detections(&cfg, 0.).unwrap());
+            assert!(ops.contains(&"det_candidates") && ops.contains(&"det_dfl_stats"), "{ops:?}");
+            assert_batch_det_bits_eq(&got, &want, "multi-label GPU pairs vs dense");
+        }
         check(&HeadOutputV2 { mode: HeadMode::O2o, ..head }, &rank, true);
     }
     let head = make_head(dev, DType::F32);

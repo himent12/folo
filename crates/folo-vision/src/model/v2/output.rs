@@ -243,6 +243,12 @@ impl HeadOutputV2 {
         {
             return Ok(imgs.into_par_iter().map(|c| c.finish(mode, nms)).collect());
         }
+        if nms.multi_label
+            && iou_alpha == 0.0
+            && let Some(images) = head.multi_label_on_device(nms, Some(iou_raw))?
+        {
+            return Ok(images);
+        }
         if want_iou_logits
             && iou_alpha == 0.0
             && let Some(ctx) = self.rank_candidate_context(nms, iou_raw)

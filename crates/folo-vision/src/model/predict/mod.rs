@@ -2,12 +2,13 @@
 //! [`crate::decode`], or as tensor ops on the outputs' device), then NMS on the host.
 //!
 //! Files: `dfl_aux.rs` (per-anchor DFL side/bin precisions and Shannon entropy, host and device),
-//! `multi_label.rs` (CPU multi-label candidate extraction and decode), `tests.rs` (CPU candidate
-//! borrowing and anchor-transpose unit tests). This file holds [`HeadOutput`] decode/candidate
-//! extraction and [`FoloModel::predict_raw`] / `predict_detections`.
+//! `multi_label.rs` (CPU multi-label candidate extraction and decode), `pairs.rs` (shared GPU multi-label readback),
+//! `tests.rs` (CPU candidate borrowing and anchor-transpose unit tests). This file holds [`HeadOutput`]
+//! decode/candidate extraction and [`FoloModel::predict_raw`] / `predict_detections`.
 
 mod dfl_aux;
 mod multi_label;
+pub(crate) mod pairs;
 #[cfg(test)]
 mod tests;
 
@@ -301,9 +302,11 @@ impl HeadOutput {
     /// one kernel ([`Tensor::detect_candidates`], which reads `F16` outputs as they are and decodes in `F32`)
     /// and only the anchors whose best class scores `> conf` are
     /// downloaded: one readback of the counts plus up to [`CANDIDATE_READBACK`] records per image, a second
-    /// one only for an image with more. On the CPU the F32 single-label and multi-label O2m paths prefilter
-    /// anchors by class logits and decode boxes with their requested DFL statistics in one pass, with the
-    /// same bits as [`HeadOutput::decode_images`]. Everything else decodes every anchor and runs
+    /// one only for an image with more. Multi-label O2m can instead compact the decoded class scores on
+    /// the GPU, reading full scores only for images that overflow. On the CPU the F32 single-label and
+    /// multi-label O2m paths prefilter anchors by class logits and decode boxes with their requested DFL
+    /// statistics in one pass, with the same bits as [`HeadOutput::decode_images`]. Everything else
+    /// decodes every anchor and runs
     /// [`crate::nms::non_max_suppression`] (or [`crate::nms::topk_detections`]). All paths give the same
     /// detections up to the device's float rounding.
     pub fn detections(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
@@ -320,6 +323,8 @@ impl HeadOutput {
             }
         } else if let Some(rows) = self.multi_label_on_cpu(nms)? {
             return Ok(rows.into_par_iter().map(|r| r.finish(self.num_classes, nms)).collect());
+        } else if let Some(images) = self.multi_label_on_device(nms, None)? {
+            return Ok(images);
         }
         let (nc, mode) = (self.num_classes, self.mode);
         let aux = self.dfl_aux_for(nms)?;

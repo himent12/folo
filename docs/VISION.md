@@ -281,7 +281,7 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
 - **FOLO v2 IoU-head score fusion & post-rank calibration (`model/v2/iou.rs`, `NmsConfig::iou_rank_blend`):**
   `PredictConfig::iou_alpha` and `ValConfig::iou_alpha` (CLI `--iou-alpha`, default `0.5`, in `[0, 1)`) control
   pre-NMS fusion `p_cls^(1 - alpha) * sigmoid(iou_raw)^alpha`. Setting `iou_alpha = 0.0` skips pre-NMS IoU fusion
-  (and takes the fast GPU `Outputs::Pairs` path without downloading `iou_raw` when `iou_rank_blend == 0.0`), matching
+  (and skips downloading `iou_raw` when neither blending nor a 27-feature table needs it), matching
   an `iou_head = false` checkpoint bit-for-bit so `DflRank` sees unshifted `p_cls` logits. Opt-in
   `NmsConfig::iou_rank_blend` (`PredictConfig::iou_rank_blend`, `ValConfig::with_iou_rank_blend`, CLI
   `--iou-rank-blend` in `[0..=1]`, default `0.0`; requires `iou_alpha == 0.0` to avoid double-applying `p_iou`) passes
@@ -289,8 +289,8 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
   `sigmoid(logit(p_rank) + beta * (logit(p_iou) - logit(p_cls)))` via `blend_rank_iou_score` after `DflRank` /
   `DflLoop` rescoring. For single-label GPU prediction at `iou_alpha == 0`, both blending and 27-feature
   DFL-Rank select candidates by class score alone. The first compact readback includes the raw IoU logits
-  in their original precision. Rescoring looks them up by image and original anchor after sorting. Multi-label
-  and inclusive thresholds keep dense decode. `examples/candidate_dump.rs` supports both `folo-*` and `folo2-*`, stores `iou_logit` in word 2
+  in their original precision. Rescoring looks them up by image and original anchor after sorting. Single-label
+  inclusive thresholds keep dense decode. `examples/candidate_dump.rs` supports both `folo-*` and `folo2-*`, stores `iou_logit` in word 2
   of `anchors.bin` (`has_iou_head: true`), and `fusion/rank/fit.rs` (`FOLO_RANK_WITH_IOU=1`) + `bench/fusion/train_rank.py`
   (`--with-iou`) emit 27-feature `RankTable<27>` modules (`fusion/rank/mod.rs`) or JSON reports (`iou_logit`,
   `cluster_mean_iou_logit`).
@@ -526,6 +526,15 @@ box and any requested DFL statistics together. Rows remain in anchor order, so t
 class thresholds, candidate caps and tie breaking. Without an effective rejection threshold or any auxiliary
 fields to compute, it keeps the ordinary dense decode. The `o2o` multi-label top-k and IoU-aware paths still
 receive all rows.
+
+For multi-label `o2m` GPU prediction without pre-NMS IoU fusion, prediction and validation share
+`model/predict/pairs.rs`. The device screens decoded f32 scores at the lowest candidate threshold
+and returns anchor, class and score bits alongside boxes, requested DFL statistics and any IoU logits
+needed for rescoring. NMS restores anchor and class order before applying the exact per-class thresholds
+and caps. If an image exceeds its record capacity, only that image needs a second read of all decoded rows.
+Prediction keeps dense readback when the extraction floor is zero or subnormal, or when the record buffer
+would save less than one class score per anchor. For example, at 640 square the compact layout would save
+only eight bytes per image on a four-class head, so prediction keeps the dense path.
 
 ### Tiled inference (SAHI)
 `folo_vision::tile` wires Slicing Aided Hyper Inference into `Predictor::predict_tiled`,

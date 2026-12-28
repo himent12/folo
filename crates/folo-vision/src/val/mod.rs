@@ -30,8 +30,9 @@ mod rect;
 mod views;
 
 #[cfg(test)]
-use post::MIN_PAIRS;
-use post::{Decoded, Outputs, PairsOverflow, Post, PostMerge, pair_capacity, pairs_apply};
+use crate::model::pairs::MIN_PAIRS;
+use crate::model::pairs::{PairBatch, pair_capacity, pairs_apply};
+use post::{Decoded, Outputs, Post, PostMerge};
 use views::Views;
 pub use views::{CanvasCounts, validate_auto_size_detector};
 
@@ -530,23 +531,12 @@ fn validate_views(
                     });
                     if let Some((cap, conf_guard)) = pairs_mode {
                         let decoded_ca = decoded_ba.transpose(1, 2)?;
-                        let pairs = match conf_guard {
-                            Some(g) => {
-                                folo_gpu::detect::multi_label_candidates_iou(&decoded_ca, iou_raw, g, cap)?
-                            }
-                            None => folo_gpu::detect::multi_label_candidates(
-                                &decoded_ca,
-                                cfg.nms.candidate_conf(),
-                                cap,
-                            )?,
-                        };
-                        let boxes = decoded_ca.narrow(1, 0, 4)?;
-                        let overflow = PairsOverflow::DeviceIou {
-                            decoded: decoded_ca,
-                            iou_raw: iou_raw.clone(),
-                            iou_alpha: cfg.iou_alpha,
-                        };
-                        Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a }
+                        Outputs::Pairs(PairBatch::extract(
+                            decoded_ca,
+                            conf_guard.unwrap_or_else(|| cfg.nms.candidate_conf()),
+                            cap,
+                            Some((iou_raw.clone(), cfg.iou_alpha)),
+                        )?)
                     } else {
                         Outputs::DeviceIou { decoded: decoded_ba, iou_raw: iou_raw.clone(), anchors: a }
                     }
@@ -569,10 +559,7 @@ fn validate_views(
                 && folo_gpu::detect::supported(device)
             {
                 let decoded = output.decoded_on_device()?.transpose(1, 2)?;
-                let pairs =
-                    folo_gpu::detect::multi_label_candidates(&decoded, cfg.nms.candidate_conf(), cap)?;
-                let boxes = decoded.narrow(1, 0, 4)?;
-                Outputs::Pairs { pairs, boxes, overflow: PairsOverflow::Decoded(decoded), cap, anchors: a }
+                Outputs::Pairs(PairBatch::extract(decoded, cfg.nms.candidate_conf(), cap, None)?)
             } else {
                 Outputs::Device(output.decoded_on_device()?, a)
             };

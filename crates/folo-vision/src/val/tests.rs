@@ -286,20 +286,19 @@ fn device_pairs_match_full_rows_nms() {
         .map(|i| host[(i * (4 + nc) + 4) * a..][..nc * a].iter().filter(|&&s| s > conf).count())
         .collect();
     assert!(counts[1] < 1024 && counts[0] > 1024 && counts[2] > 1024);
-    let (most, boxes) = (AtomicUsize::new(0), decoded.narrow(1, 0, 4).unwrap());
-    let (empty_aux, dfl_aux) = (DflAux::default(), DflAux { precision: Some(prec), ..DflAux::default() });
+    let most = AtomicUsize::new(0);
+    let empty_aux = || DflAuxOutputs::Host(DflAux::default());
     for (cap, served) in [(a * nc, 3), (1024, 1), (200, 0)] {
         let mut post = Post::new(Evaluator::new(nc), &most);
-        let pairs = folo_gpu::detect::multi_label_candidates(&decoded, conf, cap).unwrap();
-        let (words, region) = (pairs.to_vec::<u32>().unwrap(), folo_gpu::detect::candidate_region_words(cap));
-        assert_eq!((0..b).map(|i| words[i * region] as usize).collect::<Vec<_>>(), counts);
-        assert_eq!(post.pairs_nms(&pairs, &boxes, &decoded, cap, a, nc, &nms, &empty_aux).unwrap(), want);
-        assert_eq!(post.from_pairs, served);
-        assert_eq!(post.pairs_nms(&pairs, &boxes, &decoded, cap, a, nc, &dfl, &dfl_aux).unwrap(), want_dfl);
+        let pairs = PairBatch::extract(decoded.clone(), conf, cap, None).unwrap();
         assert_eq!(
-            post.pairs_nms(&pairs, &boxes, &decoded, cap, a, nc, &consensus, &empty_aux).unwrap(),
-            want_cons
+            pairs.finish::<crate::Error>(&nms, empty_aux(), |got, _| assert_eq!(got, counts)).unwrap(),
+            want
         );
+        let dfl_aux = DflAuxOutputs::Host(DflAux { precision: Some(prec.clone()), ..DflAux::default() });
+        assert_eq!(post.pairs_nms(&pairs, &dfl, dfl_aux).unwrap(), want_dfl);
+        assert_eq!(post.from_pairs, served);
+        assert_eq!(post.pairs_nms(&pairs, &consensus, empty_aux()).unwrap(), want_cons);
     }
     assert_eq!(most.load(Ordering::Relaxed), *counts.iter().max().unwrap());
 }
@@ -479,16 +478,9 @@ fn make_iou_pairs(
     mode: HeadMode,
     dev: Device,
     cap: usize,
-) -> (Tensor, Tensor, PairsOverflow) {
+) -> PairBatch {
     let conf_guard = iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, dev).expect("uses pairs");
-    let pairs = folo_gpu::detect::multi_label_candidates_iou(dec_ca, iou_raw, conf_guard, cap).unwrap();
-    let boxes = dec_ca.narrow(1, 0, 4).unwrap();
-    let overflow = PairsOverflow::DeviceIou {
-        decoded: dec_ca.clone(),
-        iou_raw: iou_raw.clone(),
-        iou_alpha: cfg.iou_alpha,
-    };
-    (pairs, boxes, overflow)
+    PairBatch::extract(dec_ca.clone(), conf_guard, cap, Some((iou_raw.clone(), cfg.iou_alpha))).unwrap()
 }
 
 #[test]
@@ -534,10 +526,10 @@ fn pairs_overflow_device_iou_matches_serial_bit_exact() {
             head.decoded_on_device().unwrap().transpose(1, 2).unwrap()
         };
         assert!(decoded_ca.is_contiguous());
-        let (pairs, boxes, overflow) = make_iou_pairs(&decoded_ca, iou_raw, &vc, head.mode, dev, cap);
+        let pairs = make_iou_pairs(&decoded_ca, iou_raw, &vc, head.mode, dev, cap);
         let most = AtomicUsize::new(0);
         let mut post = Post::new(Evaluator::new(nc), &most);
-        let got = post.pairs_nms_with_overflow(&pairs, &boxes, &overflow, cap, a, nc, &vc.nms, &aux).unwrap();
+        let got = post.pairs_nms(&pairs, &vc.nms, head.dfl_aux_outputs(&vc.nms).unwrap()).unwrap();
         assert_eq!(post.from_pairs, 0, "expected all images in batch to overflow cap={cap}");
         for ((meta, got_i), want_i) in
             batch.meta.iter().zip(got).zip(serial_postprocess_batch(&out, &aux, &vc, nc, head.mode))
@@ -646,9 +638,8 @@ fn iou_pairs_and_device_iou_agree_bit_exact_at_conf_boundary() {
         assert!(!serial_dets.is_empty(), "{dt:?}: expected non-empty boundary detections");
 
         let cap = pair_capacity(0, a, nc).expect("most=0 fits pair_capacity");
-        let (pairs, boxes, overflow) = make_iou_pairs(&dec_ca, &iou_gpu, &cfg, HeadMode::O2m, dev, cap);
-        let from_pairs =
-            post_iou(Outputs::Pairs { pairs, boxes, overflow, cap, anchors: a }, &*ds, &cfg, 0, 1);
+        let pairs = make_iou_pairs(&dec_ca, &iou_gpu, &cfg, HeadMode::O2m, dev, cap);
+        let from_pairs = post_iou(Outputs::Pairs(pairs), &*ds, &cfg, 0, 1);
         assert_eq!(pair_capacity(100, a, nc), None);
         let from_device = post_iou(
             Outputs::DeviceIou { decoded: dec_gpu, iou_raw: iou_gpu, anchors: a },
