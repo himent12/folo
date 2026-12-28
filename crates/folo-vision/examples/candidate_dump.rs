@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Output folder:
-//! - `dump.json`: model, arch, imgsz, reg_max, classes, conf, iou_alpha, has_iou_head, the anchor levels
+//! - `dump.json`: model, arch, imgsz, reg_max, dfl_margin, classes, conf, iou_alpha, has_iou_head, the anchor levels
 //!   (stride, height, width, start), dtype.
 //! - `images.jsonl`: one line per image in loader order: dataset index, file, original size, letterbox ratio and
 //!   pad, and the offsets and counts of its anchors and pairs.
@@ -36,7 +36,7 @@
 //! pixels, unclipped); the original-image boxes in `anchors.bin` are meaningless for such a view.
 
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_core::{DType, Tensor};
@@ -76,6 +76,35 @@ fn cpu_input_round_trips_letterbox_bytes() {
     let mut out = Vec::new();
     write_cpu_input(&mut out, &pixels).unwrap();
     assert_eq!(out, bytes);
+}
+
+fn prepare_dump(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for name in
+        ["dump.json", "images.jsonl", "anchors.bin", "pairs.bin", "input.bin", "stem.bin", "feats.bin"]
+    {
+        let file = dir.join(name);
+        if file.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists, choose a fresh --out directory", file.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_to_replace_even_an_incomplete_dump() {
+    let dir = folo_test_support::TestDir::new("existing-candidates");
+    prepare_dump(&dir).unwrap();
+    for name in ["dump.json", "pairs.bin", "input.bin"] {
+        let path = dir.join(name);
+        std::fs::write(&path, b"original").unwrap();
+        assert_eq!(prepare_dump(&dir).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 fn download_levels<T: folo_core::Element>(
@@ -148,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let ds: Arc<dyn Dataset> = Arc::new(part.clone());
-    std::fs::create_dir_all(&out)?;
+    prepare_dump(&out)?;
     let loader = DataLoader::new(
         ds.clone(),
         LoaderConfig {
@@ -158,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let open_w = |name: &str| std::fs::File::create(out.join(name)).map(BufWriter::new);
+    let open_w = |name: &str| std::fs::File::create_new(out.join(name)).map(BufWriter::new);
     let (mut anchors_f, mut pairs_f, mut images_f) =
         (open_w("anchors.bin")?, open_w("pairs.bin")?, open_w("images.jsonl")?);
     let (mut input_f, mut stem_f, mut feats_f) = (
@@ -239,6 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "arch": model.arch(),
                 "imgsz": imgsz,
                 "reg_max": rm,
+                "dfl_margin": output.anchors.dfl_margin,
                 "num_classes": nc,
                 "classes": model.classes(),
                 "conf": conf,
@@ -369,7 +399,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     header["input"] = input.into();
     header["stem"] = stem.into();
     header["aug"] = aug.into();
-    std::fs::write(out.join("dump.json"), serde_json::to_string_pretty(&header)?)?;
+    std::fs::File::create_new(out.join("dump.json"))?
+        .write_all(serde_json::to_string_pretty(&header)?.as_bytes())?;
     eprintln!(
         "done: {n_images} images, {n_anchors} anchors, {n_pairs} pairs in {:.0} s",
         t0.elapsed().as_secs_f64()

@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use folo_data::Letterbox;
-use folo_vision::decode::{side_precision, softmax_moments_and_entropy};
+use folo_vision::decode::{dist2bbox, side_precision, softmax_moments_and_entropy};
 use folo_vision::edges::{EdgeRefineOptions, refine_planar_f32_boxes_with_options};
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::nms::{DflInputs, non_max_suppression_pairs_with_inputs};
@@ -91,8 +91,11 @@ struct Header {
     num_classes: usize,
     classes: Vec<String>,
     conf: f32,
-    iou_alpha: f32,
-    has_iou_head: bool,
+    // Before IoU-aware dumps both fields were absent and the two spare words were zero.
+    iou_alpha: Option<f32>,
+    has_iou_head: Option<bool>,
+    dfl_margin: Option<u32>,
+    #[serde(default)]
     input: bool,
     aug: Option<u64>,
     images: usize,
@@ -120,7 +123,9 @@ impl Header {
             || self.reg_max < 2
             || self.reg_max.checked_mul(4).and_then(|n| n.checked_add(12)) != Some(self.anchor_words)
             || !unit(self.conf)
-            || !unit(self.iou_alpha)
+            || self.has_iou_head.is_some() != self.iou_alpha.is_some()
+            || !unit(self.iou_alpha.unwrap_or_default())
+            || self.dfl_margin.is_some_and(|margin| margin > 4)
         {
             return Err("invalid candidate_dump header".into());
         }
@@ -135,13 +140,38 @@ impl Header {
         if self.conf > opts.nms.candidate_conf() {
             return Err(format!("--conf is below the dump's candidate floor {}", self.conf).into());
         }
-        if opts.nms.wants_iou_logits() && (!self.has_iou_head || self.iou_alpha != 0.0) {
+        if opts.nms.wants_iou_logits() && (self.has_iou_head != Some(true) || self.iou_alpha != Some(0.0)) {
             return Err("IoU ranking requires an IoU head and a dump with --iou-alpha 0".into());
         }
         if opts.refine_edges && !self.input {
             return Err("--refine-edges requires a dump made with --input".into());
         }
         Ok(())
+    }
+}
+
+// Older dumps lack dfl_margin. A single margin in 0..=4 must explain every anchor in
+// the split, including boxes too narrow to take the full inset. Saved boxes still drive
+// NMS. Only the consistency check tolerates device softmax rounding (0.01 input pixel).
+struct Margins([bool; 5]);
+
+impl Margins {
+    fn new(known: Option<u32>) -> Self {
+        Self(std::array::from_fn(|i| known.is_none_or(|m| m == i as u32)))
+    }
+
+    fn consistent(&mut self, raw: Xyxy, saved: Xyxy) -> bool {
+        for (margin, possible) in self.0.iter_mut().enumerate() {
+            if *possible {
+                *possible = raw
+                    .remove_dfl_margin(margin as u32)
+                    .to_array()
+                    .into_iter()
+                    .zip(saved.to_array())
+                    .all(|(x, y)| (x - y).abs() <= 0.01);
+            }
+        }
+        self.0.contains(&true)
     }
 }
 
@@ -230,6 +260,7 @@ fn detect(
     anchors: &mut impl Read,
     pairs: &mut impl Read,
     nms: &NmsConfig,
+    margins: &mut Margins,
 ) -> Result<Vec<Detection>> {
     let mut boxes = Vec::new();
     let mut best = Vec::new();
@@ -254,7 +285,7 @@ fn detect(
             || !unit(score)
             || score <= h.conf
             || !z.is_finite()
-            || (!h.has_iou_head && z != 0.0)
+            || (h.has_iou_head != Some(true) && z != 0.0)
             || !bbox.to_array().into_iter().all(f32::is_finite)
             || bbox.x1 > bbox.x2
             || bbox.y1 > bbox.y2
@@ -269,7 +300,8 @@ fn detect(
         strides.push(stride);
         let mut p = [0.; 4];
         let mut sum = 0.;
-        for side in &mut p {
+        let mut distances = [0.; 4];
+        for (side, distance) in p.iter_mut().zip(&mut distances) {
             bins.clear();
             for _ in 0..h.reg_max {
                 let [bits] = words(anchors)?;
@@ -280,8 +312,15 @@ fn detect(
                 bins.push(v);
             }
             let (mean, var, ent) = softmax_moments_and_entropy(&bins);
+            *distance = mean;
             *side = side_precision(mean, var, stride);
             sum += ent;
+        }
+        let local = id as usize - level.start;
+        let center = [(local % level.width) as f32 + 0.5, (local / level.width) as f32 + 0.5];
+        let raw = dist2bbox(distances, center).scale(stride, stride);
+        if !margins.consistent(raw, bbox) {
+            return Err(format!("anchor {id} does not match its DFL logits and saved box").into());
         }
         precision.push(p);
         entropy.push(sum * 0.25);
@@ -312,7 +351,7 @@ fn detect(
         precision: Some(&precision),
         entropy: Some(&entropy),
         strides: Some(&strides),
-        iou_logits: h.has_iou_head.then_some(&iou),
+        iou_logits: h.has_iou_head.unwrap_or_default().then_some(&iou),
         ..Default::default()
     };
     Ok(non_max_suppression_pairs_with_inputs(candidates, |i| boxes[i as usize], inputs, nms))
@@ -335,6 +374,7 @@ fn replay(opts: &Options, mut out: impl Write) -> Result<()> {
     let mut input = h.input.then(|| records(dir, "input.bin", h.images, canvas)).transpose()?;
     let (mut bytes, mut pixels) = (Vec::new(), Vec::new());
     let (mut a, mut p) = (0usize, 0usize);
+    let mut margins = Margins::new(h.dfl_margin);
     let mut sep = "";
     out.write_all(b"[")?;
     let lines = BufReader::new(File::open(dir.join("images.jsonl"))?).lines();
@@ -359,7 +399,7 @@ fn replay(opts: &Options, mut out: impl Write) -> Result<()> {
         if (lb.ratio, lb.pad) != (im.ratio, im.pad) {
             return Err(format!("invalid letterbox geometry for {}", im.file).into());
         }
-        let mut dets = detect(&h, &im, &lb, &mut anchors, &mut pairs, &opts.nms)
+        let mut dets = detect(&h, &im, &lb, &mut anchors, &mut pairs, &opts.nms, &mut margins)
             .map_err(|e| format!("{}: {e}", im.file))?;
         if opts.refine_edges {
             bytes.resize(canvas, 0);

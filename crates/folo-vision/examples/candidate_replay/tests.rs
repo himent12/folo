@@ -1,14 +1,28 @@
 use super::*;
 use folo_test_support::TestDir;
-use folo_vision::decode::{dfl_entropy, side_precisions};
+use folo_vision::decode::{decode_boxes, dfl_entropy, make_anchors, side_precisions};
 use folo_vision::edges::refine_image_boxes;
 use folo_vision::nms::non_max_suppression_with_inputs;
 use serde_json::{Value, json};
 
-const BOXES: [Xyxy; 2] = [Xyxy::new(9., 19., 42., 43.), Xyxy::new(11., 20., 43., 43.)];
-const LOGITS: [[f32; 12]; 2] =
-    [[0., 1., 2., 3., 0., 0., 0., 1., 0., -2., 0., 2.], [0., 0., 0., 0., 1., 0., 0., 0., 1., -1., 1., 0.]];
+const IDS: [usize; 2] = [26, 69];
+const LOGITS: [[f32; 12]; 2] = [
+    [0., 0., 0.7, 0., 0., 2., 0., 0., 2., 0., 0., 0.7],
+    [0., 0., -0.5, 0., 0., -2., 0., 0., -2., 0., 0., -0.5],
+];
 const IOU: [f32; 2] = [1.25, -0.5];
+const ANCHOR_BYTES: usize = (12 + LOGITS[0].len()) * 4;
+
+fn boxes(margin: u32) -> [Xyxy; 2] {
+    let mut grid = make_anchors(64, 64, &[8, 16, 32], 0.5);
+    grid.dfl_margin = margin;
+    let mut rows = vec![0.; grid.len() * 12];
+    for (id, logits) in IDS.into_iter().zip(LOGITS) {
+        rows[id * 12..(id + 1) * 12].copy_from_slice(&logits);
+    }
+    let decoded = decode_boxes(&rows, &grid, 3);
+    IDS.map(|id| decoded[id])
+}
 
 fn source() -> (folo_data::Image, Letterbox) {
     let mut image = folo_data::Image::new(51, 27, [0, 0, 0]);
@@ -19,13 +33,17 @@ fn source() -> (folo_data::Image, Letterbox) {
 }
 
 fn fixture(dir: &Path) -> Options {
+    fixture_with_margin(dir, 0)
+}
+
+fn fixture_with_margin(dir: &Path, margin: u32) -> Options {
     let (image, lb) = source();
     let write = |file: &str, value: Value| fs::write(dir.join(file), value.to_string()).unwrap();
     write(
         "dump.json",
         json!({
             "imgsz":64, "reg_max":3, "anchor_words":24, "num_classes":2, "classes":["cat","dog"],
-            "conf":0.001, "iou_alpha":0, "has_iou_head":true, "input":true, "aug":null,
+            "conf":0.001, "iou_alpha":0, "has_iou_head":true, "input":true, "aug":null, "dfl_margin":margin,
             "images":1, "anchor_records":2, "pair_records":3, "levels":[
                 {"stride":8,"height":8,"width":8,"start":0},
                 {"stride":16,"height":4,"width":4,"start":64},
@@ -47,9 +65,10 @@ fn fixture(dir: &Path) -> Options {
         }),
     );
     let mut anchors = Vec::new();
-    for (i, (id, score)) in [(26u32, 0.8f32), (69, 0.7)].into_iter().enumerate() {
-        let b = BOXES[i].to_array();
-        anchors.extend([id, score.to_bits(), IOU[i].to_bits(), 0]);
+    let decoded = boxes(margin);
+    for (i, (id, score)) in IDS.into_iter().zip([0.8f32, 0.7]).enumerate() {
+        let b = decoded[i].to_array();
+        anchors.extend([id as u32, score.to_bits(), IOU[i].to_bits(), 0]);
         anchors.extend(b.into_iter().chain(lb.unmap_xyxy(b)).chain(LOGITS[i]).map(f32::to_bits));
     }
     let pairs = [0, 0, 0.8f32.to_bits(), 0, 1, 0.4f32.to_bits(), 1, 0, 0.7f32.to_bits()];
@@ -92,7 +111,7 @@ fn matches_dense_multilabel_validation_with_and_without_edges() {
         iou_logits: Some(&IOU),
         ..Default::default()
     };
-    let mut expected = non_max_suppression_with_inputs(&BOXES, &[0.8, 0.4, 0.7, 0.], inputs, 2, &opts.nms);
+    let mut expected = non_max_suppression_with_inputs(&boxes(0), &[0.8, 0.4, 0.7, 0.], inputs, 2, &opts.nms);
     assert_eq!(expected.len(), 2);
     for edges in [false, true] {
         opts.refine_edges = edges;
@@ -121,6 +140,57 @@ fn matches_dense_multilabel_validation_with_and_without_edges() {
 }
 
 #[test]
+fn legacy_headers_keep_their_original_capabilities() {
+    let dir = TestDir::new("legacy-candidates");
+    let mut opts = fixture(&dir);
+    let path = dir.join("dump.json");
+    let mut h: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in ["iou_alpha", "has_iou_head", "input", "aug", "dfl_margin"] {
+        h.as_object_mut().unwrap().remove(key);
+    }
+    fs::write(&path, h.to_string()).unwrap();
+    fs::remove_file(dir.join("input.bin")).unwrap();
+    let mut data = fs::read(dir.join("anchors.bin")).unwrap();
+    let (rows, tail) = data.as_chunks_mut::<ANCHOR_BYTES>();
+    assert!(tail.is_empty());
+    for row in rows {
+        row[8..12].fill(0);
+    }
+    fs::write(dir.join("anchors.bin"), data).unwrap();
+    assert!(replay(&opts, Vec::new()).is_err()); // No raw IoU logits for blending.
+    opts.nms.iou_rank_blend = 0.;
+    replay(&opts, Vec::new()).unwrap();
+    opts.refine_edges = true;
+    assert!(replay(&opts, Vec::new()).is_err());
+    opts.refine_edges = false;
+    h["has_iou_head"] = json!(true);
+    fs::write(path, h.to_string()).unwrap();
+    assert!(replay(&opts, Vec::new()).is_err());
+}
+
+#[test]
+fn validates_the_same_dfl_margin_across_the_dump() {
+    let dir = TestDir::new("candidate-margin");
+    let opts = fixture_with_margin(&dir, 2);
+    replay(&opts, Vec::new()).unwrap();
+    let path = dir.join("dump.json");
+    let mut h: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    h["dfl_margin"] = json!(0);
+    fs::write(&path, h.to_string()).unwrap();
+    assert!(replay(&opts, Vec::new()).is_err());
+    h.as_object_mut().unwrap().remove("dfl_margin");
+    fs::write(&path, h.to_string()).unwrap();
+    replay(&opts, Vec::new()).unwrap();
+    let prior = fs::read(dir.join("anchors.bin")).unwrap();
+    fixture_with_margin(&dir, 3);
+    let mut other = fs::read(dir.join("anchors.bin")).unwrap();
+    other[..ANCHOR_BYTES].copy_from_slice(&prior[..ANCHOR_BYTES]);
+    fs::write(dir.join("anchors.bin"), other).unwrap();
+    fs::write(path, h.to_string()).unwrap();
+    assert!(replay(&opts, Vec::new()).is_err());
+}
+
+#[test]
 fn rejects_incompatible_dumps_and_split_metadata() {
     let dir = TestDir::new("replay");
     for (file, field, value) in [
@@ -130,6 +200,7 @@ fn rejects_incompatible_dumps_and_split_metadata() {
         ("dump.json", "has_iou_head", json!(false)),
         ("dump.json", "iou_alpha", json!(0.2)),
         ("dump.json", "anchor_words", json!(1)),
+        ("dump.json", "dfl_margin", json!(5)),
         ("images.jsonl", "pad", json!([1, 2])),
         ("images.jsonl", "pair_start", json!(1)),
         ("images.jsonl", "targets", json!([])),
@@ -158,8 +229,10 @@ fn rejects_corruption_and_preserves_inputs() {
         assert!(!opts.out.exists());
     }
     for (file, word, bad) in [
+        ("anchors.bin", 0, 64), // Ordered and in range, but on the wrong stride.
         ("anchors.bin", 0, 84),
         ("anchors.bin", 12, f32::NAN.to_bits()),
+        ("anchors.bin", 12, 10f32.to_bits()),
         ("pairs.bin", 0, 2),
         ("pairs.bin", 1, 2),
         ("pairs.bin", 2, 0.2f32.to_bits()),

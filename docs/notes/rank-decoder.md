@@ -164,7 +164,9 @@ python bench/fusion/paired_ap.py "$split" "$OUT/base.json" "$OUT/edges.json" \
   --draws 300 --seed 2316 > "$OUT/paired.json"
 ```
 
-- Use one unaugmented square view. `--input` works on CPU and GPU and
+- Use a fresh dump directory. The writer refuses to overwrite an existing
+  dump or its partial files. Use one unaugmented square view.
+  `--input` works on CPU and GPU and
   costs three bytes per canvas pixel (6.14 GB for this run). Omit it
   if no configuration uses `--refine-edges`.
 - Pass the exact split, including images with no candidates. Replay uses
@@ -177,6 +179,11 @@ python bench/fusion/paired_ap.py "$split" "$OUT/base.json" "$OUT/edges.json" \
   tables. The latter requires `--refine-edges`. A 27-feature rank table
   or positive `--iou-rank-blend` requires raw IoU logits and a dump made
   with `--iou-alpha 0`.
+- Dumps from before IoU support can still use the built-in ranker. Without
+  input bytes, leave off edge refinement. Replay checks that the anchor
+  position and saved DFL logits explain each box to within 0.01 input
+  pixel. Older dumps without `dfl_margin` must admit a single consistent
+  margin across all images. Scoring uses the original saved boxes.
 - The detector may have trained on these images. Use train-dev for
   selection and evaluate a fixed choice on untouched data before drawing
   conclusions about released weights.
