@@ -36,10 +36,13 @@ external supervision, so this comparison cannot isolate the contribution of a si
 
 ### Single-image prediction
 
-For latency we used an A100-SXM4-40GB with driver 580.82.07 at revision `fc182b56a`. The timed path was
-`folo predict --half --tensor-cores --square --imgsz 640 --batch 1 --conf 0.25` with single-label output.
-It measures the CLI's reported `total_ms` for preprocessing, inference and postprocessing. The accuracy
-runs use a lower threshold and multi-label output.
+For latency we used an A100-SXM4-40GB with driver 580.82.07 at revision `fc182b56a`. All runs used
+`folo predict --device gpu:0 --half --tensor-cores --square --imgsz 640 --batch 1 --conf 0.25` with
+single-label output, `--fusion sebf --score dfl-rank --iou 0.78`, and the model-specific options in
+[Checking the results](#checking-the-results). Nano and Small both used edge refinement. Only the Large
+candidate with tables used edge refinement among the Large runs. The JSON record includes the flags for
+each timed model. We measured the CLI's reported `total_ms` for preprocessing, inference and postprocessing.
+The accuracy runs use a lower threshold and multi-label output.
 
 | FP16 recipe | Starting median | Candidate median | Median change | Candidate p95 |
 |---|---:|---:|---:|---:|
@@ -80,7 +83,9 @@ respectively, using the selected scoring settings. The Large file size excludes 
    excluding development and validation.
 
 The [starting checkpoints' prior exposure](coco-superkd-campaign.md) matters. Earlier Nano and Small
-ancestors saw the development images during training. An earlier Nano ancestor was selected from two
+ancestors saw the development images during training. The legacy edge fit used 159 images from this
+development split. Nano and Small used that built-in edge correction during checkpoint selection.
+The final custom Large fits excluded those images. An earlier Nano ancestor was selected from two
 candidates on `val2017`. The 5,000-image benchmark has also been used to report multiple experiments.
 A fresh dataset is needed to measure generalization independently of that history.
 
