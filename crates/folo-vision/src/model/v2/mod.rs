@@ -534,8 +534,10 @@ impl FoloV2Model {
                 &g_scene,
             )?,
             None => {
-                let apply =
-                    |g: Option<&FullPadGate>, x: Tensor| g.map_or(Ok(x.clone()), |g| g.forward(&x, &g_scene));
+                let apply = |g: Option<&FullPadGate>, x: Tensor| match g {
+                    Some(g) => g.forward(&x, &g_scene),
+                    None => Ok(x),
+                };
                 [apply(n.pad_p3.as_ref(), out3_raw)?, apply(n.pad_p4.as_ref(), out4_raw)?, out5]
             }
         };

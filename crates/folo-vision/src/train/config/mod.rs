@@ -610,12 +610,16 @@ impl TrainConfig {
             l.tal.topk > 0 && l.tal.topk2 != Some(0),
             "loss.tal.topk and loss.tal.topk2 must be at least 1"
         );
+        check!(
+            self.auto_batch_target.is_finite() && (lo..=hi).contains(&self.auto_batch_target),
+            "auto_batch_target must be a finite number in {lo}..={hi}, got {}",
+            self.auto_batch_target
+        );
         for (k, v, rlo, rhi) in [
-            ("auto_batch_target", self.auto_batch_target, lo, hi),
-            ("wsd_decay_fraction", self.wsd_decay_fraction as f64, 0.01, 0.95),
-            ("aux_head_gain", self.aux_head_gain as f64, 0.0, 10.0),
-            ("multi_scale", self.multi_scale as f64, 0.0, 0.5),
-            ("repeat_factor_t", self.repeat_factor_t as f64, 0.0, 1.0),
+            ("wsd_decay_fraction", self.wsd_decay_fraction, 0.01f32, 0.95f32),
+            ("aux_head_gain", self.aux_head_gain, 0.0, 10.0),
+            ("multi_scale", self.multi_scale, 0.0, 0.5),
+            ("repeat_factor_t", self.repeat_factor_t, 0.0, 1.0),
         ] {
             check!(
                 v.is_finite() && (rlo..=rhi).contains(&v),

@@ -230,7 +230,8 @@ impl FoloV2Model {
             let cls = self.head.forward_cls_level(l, x, o2o)?;
             // Pre-filter only by the class-agnostic minimum bound; class allowlists and
             // per-class thresholds run post-fusion in `SiteEvalCfg::fuse_and_filter`.
-            Ok((cls.clone(), extract_cls_candidates(&cls, b, h * w, self.head.num_classes, pre_conf)?))
+            let per_img = extract_cls_candidates(&cls, b, h * w, self.head.num_classes, pre_conf)?;
+            Ok((cls, per_img))
         })?;
         if found.iter().all(|(_, lv)| lv.iter().all(Vec::is_empty)) {
             return Ok(vec![ImageCandidates::empty(cfg.wants, cfg.want_strides); b]);

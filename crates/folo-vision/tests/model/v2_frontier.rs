@@ -454,6 +454,9 @@ fn frontier_onnx_export_static_dynamic_o2o_half_and_ort_parity() {
                 &format!("{name}-{i}"),
             )
         });
+        if opts.half && !opts.decode {
+            cases.last_mut().unwrap()["tolerance"] = serde_json::json!(2e-2);
+        }
     }
     crate::onnx::run_onnx_check(&py, &dir, cases);
 }

@@ -71,17 +71,23 @@ fn assert_fused_eq_comp_cls(
     anchors: &Anchors,
     asg: &BatchAssignment,
     cfg: &LossConfig,
+    (atol, rtol): (f32, f32),
+    abs_loss_tol: bool,
 ) {
     let (c1, c2) = (cx.detach().requires_grad_(), cx.detach().requires_grad_());
     let (f, c) = (
         loss_impl(bx, &c1, anchors, asg, cfg, true).unwrap(),
         loss_impl(bx, &c2, anchors, asg, cfg, false).unwrap(),
     );
-    assert!((f.items.cls - c.items.cls).abs() <= 1e-5 * (1.0 + c.items.cls.abs()), "{cfg:?}");
+    if abs_loss_tol {
+        assert!((f.items.cls - c.items.cls).abs() < 1e-5, "{cfg:?}: {} vs {}", f.items.cls, c.items.cls);
+    } else {
+        assert!((f.items.cls - c.items.cls).abs() <= 1e-5 * (1.0 + c.items.cls.abs()), "{cfg:?}");
+    }
     let (gf, gc) = (grad_vec(&f.total, &c1), grad_vec(&c.total, &c2));
     for (&x, &y) in gf.iter().zip(&gc) {
         assert!(
-            x.is_finite() && y.is_finite() && (x - y).abs() <= 2e-5 + 2e-4 * y.abs(),
+            x.is_finite() && y.is_finite() && (x - y).abs() <= atol + rtol * y.abs(),
             "{cfg:?}: {x} vs {y}"
         );
     }
@@ -309,7 +315,7 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 1.0)),
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 0.0)),
     ] {
-        assert_fused_eq_comp_cls(&bx, &cx, &anchors, &base_asg, &cfg);
+        assert_fused_eq_comp_cls(&bx, &cx, &anchors, &base_asg, &cfg, (2e-5, 2e-4), false);
     }
 
     let sa_anc = make_anchors(32, 32, &[16, 32], 0.5);
@@ -607,7 +613,7 @@ fn ignore_cls_fused_matches_composite_across_cls_losses() {
             lc(|c| (c.reg_max, c.cls_loss) = (r, ClsLossKind::Vfl)),
             lc(|c| (c.reg_max, c.cls_loss) = (r, ClsLossKind::Qfl)),
         ] {
-            assert_fused_eq_comp_cls(&bx, &cx, &anchors, asg, &cfg);
+            assert_fused_eq_comp_cls(&bx, &cx, &anchors, asg, &cfg, (1e-5, 1e-4), true);
         }
     }
 

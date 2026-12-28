@@ -295,6 +295,9 @@ fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
         f(&mut c);
         assert!(c.validate().is_err());
     };
+    for ok_df in [0.01f32, 0.95] {
+        TrainConfig { wsd_decay_fraction: ok_df, ..def.clone() }.validate().unwrap();
+    }
     for bad_df in [0.0, 0.005, 0.96, -0.2, f32::NAN, f32::INFINITY] {
         assert!(TrainConfig { wsd_decay_fraction: bad_df, ..def.clone() }.validate().is_err());
     }

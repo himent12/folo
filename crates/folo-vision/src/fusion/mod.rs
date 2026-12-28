@@ -389,13 +389,15 @@ def_repulse_scores! {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn accumulate_cluster_prior<E, S>(
+    kp: usize,
     k: usize,
     boxes: &[Xyxy],
     fused_box: &Xyxy,
     scores: &[f32],
+    grouped: &Members,
+    cached_members: Option<&[(usize, f32, [f32; 4])]>,
     entropy: Option<&E>,
     stride: Option<&S>,
-    visit: impl FnOnce(&mut dyn FnMut(usize, f64)),
     mut rank_stats: Option<&mut rank::ClusterStats>,
 ) -> f64
 where
@@ -449,7 +451,13 @@ where
             cs.push(sj as f32 / s_f32, st, st_k, uncertainty, overlap(fused_box, fused_area, &boxes[j]));
         }
     };
-    visit(&mut step);
+    if let Some(members) = cached_members {
+        for &(j, _, _) in members {
+            step(j, scores[j] as f64);
+        }
+    } else {
+        for_exclusive_members(kp, k, boxes, scores, grouped, step);
+    }
 
     let ratio = if sq > 0.0 { (mass_q / sq).clamp(1.0, ELC_CAP) } else { 1.0 };
     let mut zk = logit_clamped(s) + DFL_REPULSE_ALPHA * (ratio / DFL_REPULSE_R_REF).ln();
@@ -541,17 +549,22 @@ fn finish_repulse_scores<E: Fn(usize) -> f32, S: Fn(usize) -> f32, I>(
     probabilities
 }
 
-fn run_repulse_pass<E: Fn(usize) -> f32, S: Fn(usize) -> f32, I: Fn(usize) -> f32>(
+enum RepulseMode<'a, P> {
+    Precomputed(&'a [Xyxy]),
+    Sebf { fusion_iou: f32, precision: Option<P> },
+}
+
+#[inline]
+fn run_repulse_pass<
+    P: Fn(usize) -> [f32; 4],
+    E: Fn(usize) -> f32,
+    S: Fn(usize) -> f32,
+    I: Fn(usize) -> f32,
+>(
     ctx: &str,
     sc: ClusterScene<'_>,
     opts: RepulseOpts<'_, E, S, I>,
-    repulse_boxes: Option<&[Xyxy]>,
-    mut per_kept: impl FnMut(
-        usize,
-        usize,
-        &Members,
-        &mut dyn FnMut(&Xyxy, &mut dyn FnMut(&mut dyn FnMut(usize, f64))),
-    ) -> Xyxy,
+    mode: RepulseMode<'_, P>,
 ) -> (Vec<Xyxy>, Vec<f32>) {
     let owners =
         resolve_owners(ctx, sc.kept, sc.boxes, sc.scores, sc.classes, false, opts.owner, opts.nms_iou, true);
@@ -563,29 +576,48 @@ fn run_repulse_pass<E: Fn(usize) -> f32, S: Fn(usize) -> f32, I: Fn(usize) -> f3
         .flatten();
     let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
     let mut stats = want_rank.then(|| vec![rank::ClusterStats::default(); n_kept]);
-    let mut owned_boxes = if repulse_boxes.is_none() { Vec::with_capacity(n_kept) } else { Vec::new() };
+    let mut owned_boxes =
+        if matches!(mode, RepulseMode::Sebf { .. }) { Vec::with_capacity(n_kept) } else { Vec::new() };
+    let mut members = Vec::new();
     for (kp, &k) in sc.kept.iter().enumerate() {
-        let bx = per_kept(kp, k, &grouped, &mut |fused_box, visit| {
-            if !sc.scores[k].is_finite() || sc.scores[k] <= 0.0 {
-                return;
+        let (fused_box, cached) = match &mode {
+            RepulseMode::Precomputed(rb) => (rb[kp], None),
+            RepulseMode::Sebf { fusion_iou, precision } => {
+                let bx = sebf_one_box(
+                    kp,
+                    k,
+                    sc.boxes,
+                    sc.scores,
+                    *fusion_iou,
+                    &grouped,
+                    precision.as_ref(),
+                    &mut members,
+                );
+                owned_boxes.push(bx);
+                let reuse = *fusion_iou == ELC_IOU && sc.boxes[k].is_finite();
+                (bx, reuse.then_some(members.as_slice()))
             }
+        };
+        if sc.scores[k].is_finite() && sc.scores[k] > 0.0 {
             valid[kp] = true;
             z[kp] = accumulate_cluster_prior(
+                kp,
                 k,
                 sc.boxes,
-                fused_box,
+                &fused_box,
                 sc.scores,
+                &grouped,
+                cached,
                 opts.entropy.as_ref(),
                 opts.stride.as_ref(),
-                visit,
                 stats.as_mut().map(|v| &mut v[kp]),
             );
-        });
-        if repulse_boxes.is_none() {
-            owned_boxes.push(bx);
         }
     }
-    let rb = repulse_boxes.unwrap_or(&owned_boxes);
+    let rb = match &mode {
+        RepulseMode::Precomputed(rb) => *rb,
+        RepulseMode::Sebf { .. } => &owned_boxes,
+    };
     let probs = finish_repulse_scores(sc, rb, &valid, z, stats.as_deref(), opts, iou_features.as_deref());
     (owned_boxes, probs)
 }
@@ -611,11 +643,12 @@ pub(crate) fn dfl_repulse_scores_with<E: Fn(usize) -> f32, S: Fn(usize) -> f32, 
     assert_eq!(classes.len(), boxes.len(), "dfl_repulse_scores: boxes/classes length mismatch");
     let sc = ClusterScene { kept, boxes, scores, classes };
     let opts = RepulseOpts { owner, nms_iou, entropy, stride, rule, rank_table, iou_logits };
-    run_repulse_pass("dfl_repulse_scores", sc, opts, Some(repulse_boxes), |kp, k, grouped, score| {
-        let bx = repulse_boxes[kp];
-        score(&bx, &mut |step| for_exclusive_members(kp, k, boxes, scores, grouped, step));
-        bx
-    })
+    run_repulse_pass::<fn(usize) -> [f32; 4], _, _, _>(
+        "dfl_repulse_scores",
+        sc,
+        opts,
+        RepulseMode::Precomputed(repulse_boxes),
+    )
     .1
 }
 
@@ -643,22 +676,7 @@ pub(crate) fn fuse_sebf_and_dfl_rank<
     let sc = ClusterScene { kept, boxes, scores, classes };
     let opts =
         RepulseOpts { owner, nms_iou, entropy, stride, rule: ScoreRule::DflRank, rank_table, iou_logits };
-    let reuse_members = fusion_iou == ELC_IOU;
-    let mut members = Vec::new();
-    run_repulse_pass("fuse_boxes_sebf", sc, opts, None, |kp, k, grouped, score| {
-        let fused_box =
-            sebf_one_box(kp, k, boxes, scores, fusion_iou, grouped, precision.as_ref(), &mut members);
-        score(&fused_box, &mut |step| {
-            if reuse_members && boxes[k].is_finite() {
-                for &(j, _, _) in &members {
-                    step(j, scores[j] as f64);
-                }
-            } else {
-                for_exclusive_members(kp, k, boxes, scores, grouped, step);
-            }
-        });
-        fused_box
-    })
+    run_repulse_pass("fuse_boxes_sebf", sc, opts, RepulseMode::Sebf { fusion_iou, precision })
 }
 
 /// Greedy repulsion visits one winner at a time. A block keeps its best

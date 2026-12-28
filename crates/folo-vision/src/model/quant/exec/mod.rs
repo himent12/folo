@@ -257,9 +257,9 @@ impl<'a> Int8<'a> {
         let qc: &QConv = uncached.as_deref().unwrap_or_else(|| pool.conv_at(step));
         let (oh, ow) = qc.out_hw(h, w);
         let res = res.map(|r| (r.view(&pool), r.m.grids()));
-        let mut v_arr = [parts[0].view(&pool); 8];
-        let mut z_arr: [&[u8]; 8] = [&[]; 8];
         if parts.len() <= 8 {
+            let mut v_arr = [parts[0].view(&pool); 8];
+            let mut z_arr: [&[u8]; 8] = [&[]; 8];
             for (i, a) in parts.iter().enumerate() {
                 (v_arr[i], z_arr[i]) = (a.view(&pool), a.m.zeros());
             }
