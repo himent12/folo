@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::teacher::VisionTeacherConfig;
 use crate::config::OmniModelConfig;
 use crate::error::{
-    Result, bail_omni, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
-    check_prob_f32, check_range_usize, check_unit_open_lo_f64, ensure_omni,
+    Result, bail_omni, check_fields, check_ge1, check_nonneg_f32, check_range_usize, ensure_omni,
 };
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjectiveConfig};
@@ -342,33 +341,17 @@ impl OmniTrainConfig {
                 && self.objective.future_feat_weight <= 0.0),
             "{C}: WorldSelfSupervised with adapt_scope BridgesAndHeadOnly has zero trainable parameters on the active loss graph when object_prior=false and future_feat_weight=0"
         );
-        for (name, v) in [
-            ("epochs", self.epochs as usize),
-            ("batch_size", self.batch_size),
-            ("grad_accum_steps", self.grad_accum_steps),
-            ("bptt_steps", self.bptt_steps),
-        ] {
-            check_ge1(C, name, v)?;
-        }
-        for (name, v) in [
-            ("lr0", self.lr0),
-            ("head_lr_scale", self.head_lr_scale),
-            ("encoder_lr_scale", self.encoder_lr_scale),
-            ("dynamics_lr_scale", self.dynamics_lr_scale),
-        ] {
-            check_pos_f64(C, name, v)?;
-        }
-        check_pos_f32(C, "aux_vision_weight", self.aux_vision_weight)?;
-        check_unit_open_lo_f64(C, "lr_min_ratio", self.lr_min_ratio)?;
-        check_unit_open_lo_f64(C, "wsd_decay_fraction", self.wsd_decay_fraction)?;
-        check_nonneg_f64(C, "weight_decay", self.weight_decay)?;
-        for (name, v) in [
-            ("warmup_epochs", self.warmup_epochs),
-            ("grad_clip", self.grad_clip),
-            ("context_noise_std", self.context_noise_std),
-        ] {
-            check_nonneg_f32(C, name, v)?;
-        }
+        check_ge1(C, "epochs", self.epochs as usize)?;
+        check_fields!(
+            self, C,
+            ge1: [batch_size, grad_accum_steps, bptt_steps],
+            pos_f64: [lr0, head_lr_scale, encoder_lr_scale, dynamics_lr_scale],
+            pos: [aux_vision_weight],
+            unit_open_lo_f64: [lr_min_ratio, wsd_decay_fraction],
+            nonneg_f64: [weight_decay],
+            nonneg: [warmup_epochs, grad_clip, context_noise_std],
+            prob: [self_forcing_prob, self_forcing_action_drop_prob],
+        );
         if self.use_ema {
             self.ema_power.validate()?;
         } else {
@@ -387,8 +370,6 @@ impl OmniTrainConfig {
         );
         check_range_usize(C, "terminal_oversample", self.terminal_oversample, 1, 64)?;
         check_range_usize(C, "rare_class_oversample", self.rare_class_oversample, 1, 16)?;
-        check_prob_f32(C, "self_forcing_prob", self.self_forcing_prob)?;
-        check_prob_f32(C, "self_forcing_action_drop_prob", self.self_forcing_action_drop_prob)?;
         check_range_usize(C, "self_forcing_steps", self.self_forcing_steps, 1, model_cfg.context_len)?;
         if self.objective.sustained_occlusion_prob > 0.0 || self.objective.memory_gap_steps_max > 0 {
             ensure_omni!(

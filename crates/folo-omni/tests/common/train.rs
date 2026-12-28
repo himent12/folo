@@ -17,10 +17,11 @@ use folo_data::world::{
 use folo_data::{BBox, Batch, DataLoader, Dataset, Image, ImageFormat, LoaderConfig, Sample, Split, open};
 use folo_nn::{Module, TensorKind};
 use folo_omni::{
-    FoloOmniModel, OmniLoss, OmniModelConfig, OmniObjective, OmniRlTrainConfig, OmniTrainConfig,
-    OmniTrainSummary, OmniTrainer,
+    FoloOmniModel, OmniEpochReport, OmniLoss, OmniModelConfig, OmniObjective, OmniRlTrainConfig,
+    OmniTrainConfig, OmniTrainSummary, OmniTrainer,
 };
 use folo_test_support::TestDir;
+use folo_world::{LatentEpisodeCache, WorldVae};
 
 use super::{new_model, sample_euler, tiny_disc_cfg};
 
@@ -121,48 +122,95 @@ pub fn vision_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig 
     OmniTrainConfig { mode: OmniTrainMode::VisionOnly, ..base_train_cfg(epochs, batch_size, seed) }
 }
 
+fn dir_opt(dir: Option<&TestDir>) -> Option<std::path::PathBuf> {
+    dir.map(|d| d.path().to_path_buf())
+}
+
+type WorldDs = Arc<dyn WorldDataset>;
+type VisDs = Arc<dyn Dataset>;
+
 pub fn new_world_tr(
     mcfg: OmniModelConfig,
     seed: u64,
-    train_ds: Arc<dyn WorldDataset>,
-    val_ds: Option<Arc<dyn WorldDataset>>,
-    tcfg: OmniTrainConfig,
-    run_dir: Option<&TestDir>,
+    tr: WorldDs,
+    va: Option<WorldDs>,
+    cfg: OmniTrainConfig,
+    dir: Option<&TestDir>,
 ) -> folo_omni::Result<OmniTrainer> {
-    OmniTrainer::new_world(
-        new_model(mcfg, seed),
-        train_ds,
-        val_ds,
-        tcfg,
-        run_dir.map(|d| d.path().to_path_buf()),
-    )
+    OmniTrainer::new_world(new_model(mcfg, seed), tr, va, cfg, dir_opt(dir))
 }
 
 pub fn new_vision_tr(
     mcfg: OmniModelConfig,
     seed: u64,
-    train_ds: Arc<dyn Dataset>,
-    val_ds: Option<Arc<dyn Dataset>>,
-    tcfg: OmniTrainConfig,
-    run_dir: Option<&TestDir>,
+    tr: VisDs,
+    va: Option<VisDs>,
+    cfg: OmniTrainConfig,
+    dir: Option<&TestDir>,
 ) -> folo_omni::Result<OmniTrainer> {
-    OmniTrainer::new_vision(
-        new_model(mcfg, seed),
-        train_ds,
-        val_ds,
-        tcfg,
-        run_dir.map(|d| d.path().to_path_buf()),
-    )
+    OmniTrainer::new_vision(new_model(mcfg, seed), tr, va, cfg, dir_opt(dir))
+}
+
+pub fn new_latent_tr(
+    mcfg: OmniModelConfig,
+    seed: u64,
+    vae: WorldVae,
+    tr: WorldDs,
+    va: Option<WorldDs>,
+    cfg: OmniTrainConfig,
+    dir: Option<&TestDir>,
+) -> folo_omni::Result<OmniTrainer> {
+    OmniTrainer::new_latent(new_model(mcfg, seed), vae, tr, va, cfg, dir_opt(dir))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn new_latent_cached_tr(
+    model: FoloOmniModel,
+    vae: WorldVae,
+    cache: Arc<LatentEpisodeCache>,
+    sc: Option<WorldBoxSidecar>,
+    va: Option<WorldDs>,
+    cfg: OmniTrainConfig,
+    dir: Option<&TestDir>,
+) -> folo_omni::Result<OmniTrainer> {
+    OmniTrainer::new_latent_from_cache(model, vae, cache, sc, va, cfg, dir_opt(dir))
+}
+
+pub fn resume_vis(
+    ckpt: impl AsRef<Path>,
+    tr: VisDs,
+    va: Option<VisDs>,
+    dir: Option<&TestDir>,
+) -> OmniTrainer {
+    OmniTrainer::resume_vision(ckpt, tr, va, dir_opt(dir)).unwrap()
 }
 
 pub fn resume_vis_cfg(
     ckpt: impl AsRef<Path>,
     cfg: OmniTrainConfig,
-    tr: Arc<dyn Dataset>,
-    va: Option<Arc<dyn Dataset>>,
+    tr: VisDs,
+    va: Option<VisDs>,
     dir: Option<&TestDir>,
 ) -> OmniTrainer {
-    OmniTrainer::resume_vision_with_config(ckpt, cfg, tr, va, dir.map(|d| d.path().to_path_buf())).unwrap()
+    OmniTrainer::resume_vision_with_config(ckpt, cfg, tr, va, dir_opt(dir)).unwrap()
+}
+
+pub fn resume_world_cfg(
+    ckpt: impl AsRef<Path>,
+    cfg: OmniTrainConfig,
+    tr: WorldDs,
+    va: Option<WorldDs>,
+    dir: Option<&TestDir>,
+) -> OmniTrainer {
+    OmniTrainer::resume_with_config(ckpt, cfg, tr, va, dir_opt(dir)).unwrap()
+}
+
+pub fn eval_snapshot(tr: &OmniTrainer) -> FoloOmniModel {
+    tr.ema_model().unwrap_or(tr.model()).clone_weights().unwrap()
+}
+
+pub fn run_epoch(tr: &mut OmniTrainer, ep: u32) -> OmniEpochReport {
+    tr.train_epoch(ep, None).unwrap().unwrap()
 }
 
 pub fn run_until_epoch(tr: &mut OmniTrainer, stop_epoch: u32) -> OmniTrainSummary {
@@ -225,22 +273,26 @@ pub fn first_world_batch(
     SequenceLoader::new(ds, cfg).unwrap().epoch(0).next().unwrap().unwrap()
 }
 
-pub fn rl_cfg(iters: usize, batch: usize, horizon: usize, seed: u64) -> OmniRlTrainConfig {
-    OmniRlTrainConfig::default()
-        .with_iterations(iters)
+fn rl_cfg_from(
+    base: OmniRlTrainConfig,
+    iters: usize,
+    batch: usize,
+    horizon: usize,
+    seed: u64,
+) -> OmniRlTrainConfig {
+    base.with_iterations(iters)
         .with_batch_size(batch)
         .with_imagination_horizon(horizon)
         .with_sample(sample_euler(1, true))
         .with_seed(seed)
 }
 
+pub fn rl_cfg(iters: usize, batch: usize, horizon: usize, seed: u64) -> OmniRlTrainConfig {
+    rl_cfg_from(OmniRlTrainConfig::default(), iters, batch, horizon, seed)
+}
+
 pub fn rl_sota_cfg(iters: usize, batch: usize, horizon: usize, seed: u64) -> OmniRlTrainConfig {
-    OmniRlTrainConfig::sota()
-        .with_iterations(iters)
-        .with_batch_size(batch)
-        .with_imagination_horizon(horizon)
-        .with_sample(sample_euler(1, true))
-        .with_seed(seed)
+    rl_cfg_from(OmniRlTrainConfig::sota(), iters, batch, horizon, seed)
 }
 
 pub fn first_vision_batch(
@@ -288,48 +340,32 @@ pub struct WrapWorldDs {
     pub action_space_override: Option<ActionSpace>,
 }
 
+macro_rules! fwd_inner {
+    ($(fn $m:ident(&self $(, $a:ident: $at:ty)*) -> $r:ty;)*) => {
+        $(fn $m(&self $(, $a: $at)*) -> $r { self.inner.$m($($a),*) })*
+    };
+}
+
 impl WorldDataset for WrapWorldDs {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn split(&self) -> Split {
-        self.inner.split()
+    fwd_inner! {
+        fn len(&self) -> usize;
+        fn split(&self) -> Split;
+        fn fps(&self) -> f32;
+        fn resolution(&self) -> [u32; 2];
+        fn has_rewards(&self) -> bool;
+        fn has_dones(&self) -> bool;
+        fn episode_len(&self, ep: usize) -> usize;
+        fn episode_resolution(&self, ep: usize) -> [u32; 2];
+        fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image>;
+        fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]>;
+        fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions>;
+        fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>>;
     }
     fn action_space(&self) -> &ActionSpace {
         self.action_space_override.as_ref().unwrap_or_else(|| self.inner.action_space())
     }
-    fn fps(&self) -> f32 {
-        self.inner.fps()
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.inner.resolution()
-    }
-    fn has_rewards(&self) -> bool {
-        self.inner.has_rewards()
-    }
-    fn has_dones(&self) -> bool {
-        self.inner.has_dones()
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.inner.episode_len(ep)
-    }
     fn episode_id(&self, ep: usize) -> &str {
         self.episode_ids.as_ref().map_or_else(|| self.inner.episode_id(ep), |ids| ids[ep].as_str())
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        self.inner.episode_resolution(ep)
-    }
-    fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image> {
-        self.inner.get_frame(ep, frame)
-    }
-    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        self.inner.get_raw_rgb24(ep, frame)
-    }
-    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
-        self.inner.get_transitions(ep)
-    }
-    fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
-        self.inner.get_meta_json(ep)
     }
     fn load_boxes(&self) -> folo_data::Result<Option<WorldBoxSidecar>> {
         if let Some(ref sc) = self.sidecar { Ok(Some(sc.clone())) } else { self.inner.load_boxes() }
@@ -343,20 +379,14 @@ pub struct RenamedVisionDs {
 }
 
 impl Dataset for RenamedVisionDs {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<Sample> {
-        self.inner.get(index)
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        self.inner.boxes(index)
+    fwd_inner! {
+        fn len(&self) -> usize;
+        fn get(&self, index: usize) -> folo_data::Result<Sample>;
+        fn boxes(&self, index: usize) -> &[BBox];
+        fn split(&self) -> Split;
     }
     fn class_names(&self) -> &[String] {
         &self.classes
-    }
-    fn split(&self) -> Split {
-        self.inner.split()
     }
 }
 

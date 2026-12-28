@@ -1,13 +1,8 @@
 //! Checkpoint resume fingerprint enforcement, anonymous-model sidecar class-order validation,
 //! mixed GT+pseudo per-row loss weighting, Self-Forcing (bptt=1/2), and GPU F16 AMP tests.
 
-use crate::common::*;
-use folo_api::OmniTrainMode;
-use folo_core::DType;
-use folo_omni::{FrozenVisionTeacher, OmniModelConfig, OmniTrainConfig, OmniTrainer, VisionTeacherConfig};
-use folo_test_support::TestDir;
-
 use super::{arena_teacher, fast_joint_cfg, make_biased_v2_teacher, mixed_batch, student_trainer};
+use crate::common::{prelude::*, set_fields, *};
 
 #[test]
 fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forcing() {
@@ -25,13 +20,7 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
         .with_predictive_fusion(true)
         .with_iou_head(false);
 
-    let vt_cfg = VisionTeacherConfig {
-        enabled: true,
-        conf_threshold: 0.35,
-        max_detections: 8,
-        pseudo_label_weight: 0.5,
-        ..VisionTeacherConfig::default()
-    };
+    let vt_cfg = set_fields!(VisionTeacherConfig::default(); enabled = true, conf_threshold = 0.35, max_detections = 8, pseudo_label_weight = 0.5);
     assert!(
         OmniTrainConfig {
             mode: OmniTrainMode::WorldSelfSupervised,
@@ -95,14 +84,9 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
     );
 
     let mixed_batch = mixed_batch(&boxed_ds, 520);
-    let zero_pw_cfg = VisionTeacherConfig {
-        enabled: true,
-        override_ground_truth: false,
-        pseudo_label_weight: 0.0,
-        ..Default::default()
-    };
-    let mut mixed_train_cfg = fast_joint_cfg(1, 2, 521, zero_pw_cfg.clone());
-    mixed_train_cfg.adaptive_task_balance = true;
+    let zero_pw_cfg = set_fields!(VisionTeacherConfig::default(); enabled = true, override_ground_truth = false, pseudo_label_weight = 0.0);
+    let mixed_train_cfg =
+        set_fields!(fast_joint_cfg(1, 2, 521, zero_pw_cfg.clone()); adaptive_task_balance = true);
     let m_mixed = new_model(mcfg.clone(), 523);
     let before_mixed = snapshot_tensor_bits(&m_mixed);
     let mut tr_mixed = OmniTrainer::new_world(m_mixed, boxed_ds, None, mixed_train_cfg, None)
@@ -116,13 +100,9 @@ fn teacher_checkpoint_resume_fingerprint_sidecar_order_mixed_batch_and_self_forc
     );
 
     for bptt_steps in [1usize, 2] {
-        let sf_cfg = OmniTrainConfig {
-            bptt_steps,
-            self_forcing_prob: 1.0,
-            self_forcing_steps: 1,
-            context_noise_std: 0.1,
-            ..fast_joint_cfg(1, 2, 530 + bptt_steps as u64, vt_cfg.clone())
-        };
+        let sf_cfg = set_fields!(fast_joint_cfg(1, 2, 530 + bptt_steps as u64, vt_cfg.clone());
+            bptt_steps = bptt_steps, self_forcing_prob = 1.0, self_forcing_steps = 1, context_noise_std = 0.1,
+        );
         let sum_sf = student_trainer(&mcfg, 535, &raw_ds, sf_cfg, None)
             .unwrap()
             .with_vision_teacher(mk_teacher(512))

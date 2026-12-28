@@ -769,7 +769,7 @@ folo_nn::impl_module_children!(PredictiveFusionGate => p3, p4, p5);
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;
-    use folo_core::{DType, Tensor, no_grad, with_autocast};
+    use folo_core::{DType, Tensor, with_autocast, with_no_grad};
     use folo_nn::Module;
 
     use super::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate};
@@ -792,64 +792,54 @@ mod tests {
             p5: Tensor::randn([2, c5, 1, 1], 0.0, 0.5, &mut rng),
             scene_vec: Tensor::zeros([2, 2 * c5]),
         };
-        let (full, pair) = {
-            let _ng = no_grad();
+        let (full, pair) = with_no_grad(|| {
             (neck.forward(&pyr).unwrap(), neck.forward_pair_last_with_prev_n3_opt(&pyr, 1, true).unwrap())
-        };
-        assert_close(&pair.0.n4, &full.n4.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "pair n4");
-        assert_close(&pair.0.n5, &full.n5.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "pair n5");
+        });
         assert!(pair.0.n2.is_none());
-
         let p2_neck = OmniNeck::new(&tiny_disc_cfg(3).with_p2_head(true), &mut Rng::seed(1302)).unwrap();
         p2_neck.eval();
-        let (pair_p2, pair_skip, full_p2) = {
-            let _ng = no_grad();
+        let (pair_p2, pair_skip, full_p2) = with_no_grad(|| {
             (
                 p2_neck.forward_pair_last_with_prev_n3_opt(&pyr, 1, true).unwrap(),
                 p2_neck.forward_pair_last_with_prev_n3_opt(&pyr, 1, false).unwrap(),
                 p2_neck.forward(&pyr).unwrap(),
             )
-        };
+        });
         assert!(pair_skip.0.n2.is_none());
-        assert_close(&pair_p2.1, &full_p2.n3.narrow(0, 0, 1).unwrap(), 1e-5, 1e-5, "p2 pair prev_n3");
-        assert_close(
-            pair_p2.0.n2.as_ref().unwrap(),
-            &full_p2.n2.as_ref().unwrap().narrow(0, 1, 1).unwrap(),
-            1e-5,
-            1e-5,
-            "p2 pair n2",
-        );
-        assert_close(&pair_p2.0.n3, &full_p2.n3.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "p2 pair n3");
+        for (got, src, idx, tag) in [
+            (&pair.0.n4, &full.n4, 1, "pair n4"),
+            (&pair.0.n5, &full.n5, 1, "pair n5"),
+            (&pair_p2.1, &full_p2.n3, 0, "p2 pair prev_n3"),
+            (pair_p2.0.n2.as_ref().unwrap(), full_p2.n2.as_ref().unwrap(), 1, "p2 pair n2"),
+            (&pair_p2.0.n3, &full_p2.n3, 1, "p2 pair n3"),
+        ] {
+            assert_close(got, &src.narrow(0, idx, 1).unwrap(), 1e-5, 1e-5, tag);
+        }
 
         let Some(dev) = gpu().filter(|&d| folo_core::backend::computes_f16(d)) else { return };
         let mut gate = PredictiveFusionGate::new([16, 24, 24], &mut Rng::seed(1301)).unwrap();
-        {
-            let _ng = no_grad();
-            for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+        let gammas = [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma];
+        with_no_grad(|| {
+            for g in gammas {
                 g.copy_from(&Tensor::randn(g.dims(), 0.0, 0.4, &mut rng)).unwrap();
             }
-        }
+        });
         gate.to_device(dev).unwrap();
-        let mk = |s: [usize; 4], rng: &mut Rng| {
-            Tensor::randn(s, 0.0, 1.0, rng)
-                .to_device(dev)
-                .unwrap()
-                .to_dtype(DType::F16)
-                .unwrap()
-                .requires_grad_()
+        let mk3 = |r: &mut Rng| {
+            let mk = |s: [usize; 4], r: &mut Rng| {
+                Tensor::randn(s, 0.0, 1.0, r)
+                    .to_device(dev)
+                    .unwrap()
+                    .to_dtype(DType::F16)
+                    .unwrap()
+                    .requires_grad_()
+            };
+            (mk([2, 16, 32, 32], r), mk([2, 24, 4, 4], r), mk([2, 24, 2, 2], r))
         };
-        let n = OmniNeckFeatures {
-            n2: None,
-            n3: mk([2, 16, 32, 32], &mut rng),
-            n4: mk([2, 24, 4, 4], &mut rng),
-            n5: mk([2, 24, 2, 2], &mut rng),
-        };
-        let f = FuturePyramid {
-            f3: mk([2, 16, 32, 32], &mut rng),
-            f4: mk([2, 24, 4, 4], &mut rng),
-            f5: mk([2, 24, 2, 2], &mut rng),
-        };
-        let fused = with_autocast(true, || gate.forward(&n, &f).unwrap());
+        let ((n3, n4, n5), (f3, f4, f5)) = (mk3(&mut rng), mk3(&mut rng));
+        let fused = with_autocast(true, || {
+            gate.forward(&OmniNeckFeatures { n2: None, n3, n4, n5 }, &FuturePyramid { f3, f4, f5 }).unwrap()
+        });
         assert_eq!(
             (fused.n3.dtype(), fused.n4.dtype(), fused.n5.dtype()),
             (DType::F16, DType::F16, DType::F16)

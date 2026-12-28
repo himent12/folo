@@ -39,17 +39,21 @@ fn resolve_resumed_best_scopes_legacy_reset_to_affected_objectives() {
     let base_mcfg = OmniModelConfig::default();
     let o2o_mcfg = OmniModelConfig { o2o_head: true, ..OmniModelConfig::default() };
 
-    assert_eq!(resolve_resumed_best(saved, false, 1, &joint, &base_mcfg), BestState::default());
-    assert_eq!(resolve_resumed_best(val_saved, true, 1, &joint, &base_mcfg), val_saved);
-    assert_eq!(resolve_resumed_best(saved, false, 1, &vision, &base_mcfg), saved);
-    assert_eq!(resolve_resumed_best(saved, false, 1, &self_sup_no_ff, &base_mcfg), saved);
-    assert_eq!(resolve_resumed_best(saved, false, 1, &joint_t0_only, &base_mcfg), saved);
-    assert_eq!(resolve_resumed_best(saved, false, OMNI_OBJECTIVE_REV, &joint, &base_mcfg), saved);
-    // Rev 2 -> 3: VisionOnly + o2o_head validation fitness resets cleanly; non-o2o & rev 3 stay.
-    assert_eq!(resolve_resumed_best(val_saved, true, 2, &vision, &o2o_mcfg), BestState::default());
-    assert_eq!(resolve_resumed_best(val_saved, true, 2, &vision, &base_mcfg), val_saved);
-    assert_eq!(resolve_resumed_best(val_saved, true, 3, &vision, &o2o_mcfg), val_saved);
-    assert_eq!(resolve_resumed_best(saved, false, 2, &vision, &o2o_mcfg), saved);
+    for (saved_s, from_val, rev, cfg, mcfg, want) in [
+        (saved, false, 1, &joint, &base_mcfg, BestState::default()),
+        (val_saved, true, 1, &joint, &base_mcfg, val_saved),
+        (saved, false, 1, &vision, &base_mcfg, saved),
+        (saved, false, 1, &self_sup_no_ff, &base_mcfg, saved),
+        (saved, false, 1, &joint_t0_only, &base_mcfg, saved),
+        (saved, false, OMNI_OBJECTIVE_REV, &joint, &base_mcfg, saved),
+        // Rev 2 -> 3: VisionOnly + o2o_head validation fitness resets cleanly; non-o2o & rev 3 stay.
+        (val_saved, true, 2, &vision, &o2o_mcfg, BestState::default()),
+        (val_saved, true, 2, &vision, &base_mcfg, val_saved),
+        (val_saved, true, 3, &vision, &o2o_mcfg, val_saved),
+        (saved, false, 2, &vision, &o2o_mcfg, saved),
+    ] {
+        assert_eq!(resolve_resumed_best(saved_s, from_val, rev, cfg, mcfg), want);
+    }
 }
 
 #[test]
@@ -110,15 +114,6 @@ fn legacy_vision_only_resume_without_val_preserves_original_best_on_worse_epoch(
     let mut resumed =
         OmniTrainer::resume_vision(&ckpt_path, train_ds, None, Some(run_dir.path().to_path_buf())).unwrap();
     let sum = resumed.run(None, None).unwrap();
-    assert_eq!(sum.epoch_reports.len(), 1);
-    assert!(
-        !sum.epoch_reports[0].is_best,
-        "worse resumed epoch on legacy VisionOnly checkpoint must not become best"
-    );
-    assert_eq!(sum.best_epoch, Some(1));
-    assert_eq!(
-        std::fs::read(&best_path).unwrap().as_slice(),
-        sentinel,
-        "legacy VisionOnly weights/best.folo must not be overwritten by a worse epoch"
-    );
+    assert_eq!((sum.epoch_reports.len(), sum.epoch_reports[0].is_best, sum.best_epoch), (1, false, Some(1)));
+    assert_eq!(std::fs::read(&best_path).unwrap().as_slice(), sentinel);
 }

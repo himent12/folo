@@ -192,14 +192,26 @@ fn bench_batched_rollout(dtypes: &[(&str, DType)], dev: Device) {
                     .expect("BatchedOmniRolloutEngine::new")
                     .with_prior_mode(mode);
             bat.reset_tensor_broadcast(init_ctx.clone(), Some(123)).expect("reset");
-            for _ in 0..warmup {
-                let _ = bat.step_batch(&actions).expect("warmup");
-            }
-            let (rep0, prep0) = (bat.plan_replays(), bat.perception_plan_replays());
-            let step_ms = measure_ms(dev, 0, iters, |_| {
-                let _ = bat.step_batch(&actions).expect("step_batch");
-            });
-            let (rep, prep) = (bat.plan_replays() - rep0, bat.perception_plan_replays() - prep0);
+            let (prep0, (step_ms, rep)) = {
+                for _ in 0..warmup {
+                    let _ = bat.step_batch(&actions).expect("warmup");
+                }
+                let p0 = bat.perception_plan_replays();
+                (
+                    p0,
+                    measure_replays(
+                        dev,
+                        0,
+                        iters,
+                        &mut bat,
+                        BatchedOmniRolloutEngine::plan_replays,
+                        |b, _| {
+                            let _ = b.step_batch(&actions).expect("step_batch");
+                        },
+                    ),
+                )
+            };
+            let prep = bat.perception_plan_replays() - prep0;
             let extra = if show_p_rep {
                 format!(", p_rep={prep}/{iters}")
             } else {
@@ -308,21 +320,15 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
                     pl.engine().future_head_plan_replays() - f0,
                 )
             };
-
-            let (fast_ms, fast_hz, _, _) =
-                run_omni(OmniPlannerConfig::new(pcfg.clone(), obj_reward.clone()), None);
-            let (obj_ms, obj_hz, _, frep_o) =
-                run_omni(OmniPlannerConfig::new(pcfg.clone(), obj_aware.clone()), None);
-
+            let mk_cfg = |obj: &Vec<OmniPlanObjective>| OmniPlannerConfig::new(pcfg.clone(), obj.clone());
+            let (fast_ms, fast_hz, _, _) = run_omni(mk_cfg(&obj_reward), None);
+            let (obj_ms, obj_hz, _, frep_o) = run_omni(mk_cfg(&obj_aware), None);
             let ac_cfg = OmniActorCriticConfig::for_model(make_omni_nano(64, 4, dtype, dev).config());
             let ac = place_eval(OmniActorCritic::new(ac_cfg, &mut Rng::seed(99)).expect("ac"), dtype, dev);
             let ac_fast = ac.clone_weights().expect("ac clone");
-            let (pol_ms, pol_hz, rep_p, _) =
-                run_omni(OmniPlannerConfig::new(pcfg.clone(), obj_aware.clone()), Some(ac));
+            let (pol_ms, pol_hz, rep_p, _) = run_omni(mk_cfg(&obj_aware), Some(ac));
             let (pfast_ms, pfast_hz, rep_pf, _) = run_omni(
-                OmniPlannerConfig::new(pcfg.clone(), obj_aware.clone())
-                    .with_fast_future_prior(true)
-                    .with_fast_future_rl_features(true),
+                mk_cfg(&obj_aware).with_fast_future_prior(true).with_fast_future_rl_features(true),
                 Some(ac_fast),
             );
 
@@ -400,17 +406,14 @@ fn main() {
         let p = FoloOmniModel::new(cfg, &mut Rng::seed(0)).expect("init").num_parameters();
         println!("  {:<18}: {:>10} params", scale.as_str(), p);
     }
-    let world_p = FlowWorldModel::new(
-        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, WorldActionConfig::Discrete { num_actions: 9 })
-            .with_reward_done(true),
-        &mut Rng::seed(0),
-    )
-    .expect("world")
-    .num_parameters();
+    println!(
+        "  {:<18}: {:>10} params",
+        "folo-world-n",
+        make_world_nano(64, 9, DType::F32, Device::Cpu).num_parameters()
+    );
     let v2_p = FoloV2Model::new(FoloV2Config::new("n", classes.len()).expect("v2cfg").with_iou_head(true))
         .expect("v2")
         .num_parameters();
-    println!("  {:<18}: {:>10} params", "folo-world-n", world_p);
     println!("  {:<18}: {:>10} params", "folo2-n (iou)", v2_p);
 
     bench_single_image_detection(&dtypes, dev);

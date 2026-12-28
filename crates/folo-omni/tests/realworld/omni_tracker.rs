@@ -1,9 +1,7 @@
 //! Integration tests for world-prior-guided [`OmniTracker`] and its wiring into
 //! [`TemporalDetectEngine`] and [`OmniReflexRunner`].
 
-use crate::common::*;
-use folo_omni::{OmniReflexRunner, OmniTrackConfig, OmniTracker};
-use folo_vision::nms::{Detection, NmsConfig};
+use crate::common::{prelude::*, *};
 use folo_vision::track::{ByteTracker, TrackConfig};
 
 fn det(x: f32, y: f32, w: f32, h: f32, score: f32, class: u32) -> Detection {
@@ -16,13 +14,10 @@ fn nonlinear_bounce_behind_occluder_preserves_exact_track_id() {
     let occluded = [false, false, false, false, false, false, true, true, true, false, false];
     let base_cfg = TrackConfig { track_buffer: 10, ..TrackConfig::default() };
     let mut vanilla = ByteTracker::new(base_cfg.clone()).unwrap();
-    let mut omni = OmniTracker::new(OmniTrackConfig {
-        track: base_cfg,
-        world_prior_trust: 0.75,
-        prior_match_radius_norm: 0.25,
-        emit_coasting: false,
-        coast_max_age: 8,
-    })
+    let mut omni = OmniTracker::new(set_fields!(OmniTrackConfig::default();
+        track = base_cfg, world_prior_trust = 0.75, prior_match_radius_norm = 0.25,
+        emit_coasting = false, coast_max_age = 8,
+    ))
     .unwrap();
 
     let (mut vanilla_id0, mut omni_id0, mut vanilla_switches, mut omni_switches) = (None, None, 0u32, 0u32);
@@ -49,28 +44,27 @@ fn nonlinear_bounce_behind_occluder_preserves_exact_track_id() {
 
 #[test]
 fn empty_prior_bit_identical_parity_and_config_validation() {
-    for bad in [
-        OmniTrackConfig { world_prior_trust: -0.1, ..Default::default() },
-        OmniTrackConfig { world_prior_trust: 1.1, ..Default::default() },
-        OmniTrackConfig { world_prior_trust: f32::NAN, ..Default::default() },
-        OmniTrackConfig { prior_match_radius_norm: -0.01, ..Default::default() },
-        OmniTrackConfig { prior_match_radius_norm: 2.5, ..Default::default() },
-        OmniTrackConfig { track: TrackConfig { min_hits: 0, ..Default::default() }, ..Default::default() },
-    ] {
-        assert!(OmniTracker::new(bad).is_err());
-    }
+    check_bad_cases(
+        [
+            set_fields!(OmniTrackConfig::default(); world_prior_trust = -0.1),
+            set_fields!(OmniTrackConfig::default(); world_prior_trust = 1.1),
+            set_fields!(OmniTrackConfig::default(); world_prior_trust = f32::NAN),
+            set_fields!(OmniTrackConfig::default(); prior_match_radius_norm = -0.01),
+            set_fields!(OmniTrackConfig::default(); prior_match_radius_norm = 2.5),
+            set_fields!(OmniTrackConfig::default(); track.min_hits = 0),
+        ],
+        |c| OmniTracker::new(c.clone()).map(|_| ()),
+    );
 
-    let tcfg = TrackConfig { track_buffer: 5, ..Default::default() };
+    let tcfg = set_fields!(TrackConfig::default(); track_buffer = 5);
     let mut byte = ByteTracker::new(tcfg.clone()).unwrap();
-    let mut omni_empty =
-        OmniTracker::new(OmniTrackConfig { track: tcfg.clone(), emit_coasting: false, ..Default::default() })
-            .unwrap();
-    let mut omni_zero = OmniTracker::new(OmniTrackConfig {
-        track: tcfg,
-        world_prior_trust: 0.0,
-        emit_coasting: false,
-        ..Default::default()
-    })
+    let mut omni_empty = OmniTracker::new(
+        set_fields!(OmniTrackConfig::default(); track = tcfg.clone(), emit_coasting = false),
+    )
+    .unwrap();
+    let mut omni_zero = OmniTracker::new(
+        set_fields!(OmniTrackConfig::default(); track = tcfg, world_prior_trust = 0.0, emit_coasting = false),
+    )
     .unwrap();
 
     let seq = [
@@ -92,16 +86,7 @@ fn empty_prior_bit_identical_parity_and_config_validation() {
 fn temporal_detect_engine_and_reflex_runner_emit_stable_tracks() {
     let mcfg = tiny_disc_cfg([32, 32], 3, 2, 4);
     let nms = NmsConfig { conf: 0.001, iou: 0.7, max_det: 16, ..NmsConfig::default() };
-    let tcfg = OmniTrackConfig {
-        track: TrackConfig {
-            low_thresh: 0.001,
-            high_thresh: 0.001,
-            new_track_thresh: 0.001,
-            ..Default::default()
-        },
-        emit_coasting: false,
-        ..Default::default()
-    };
+    let tcfg = set_fields!(OmniTrackConfig::default(); track.low_thresh = 0.001, track.high_thresh = 0.001, track.new_track_thresh = 0.001, emit_coasting = false);
 
     let img0 = make_test_image(32, 32, 0);
     let mut engine_off = td_eng(new_model(mcfg.clone(), 17), &nms, 0.25);

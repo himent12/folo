@@ -2,20 +2,8 @@
 //! causal temporal prior (`temporal_prior_grad`), config guards, and multi-horizon occlusion
 //! persistence evaluation (`evaluate_occlusion_persistence`).
 
-use folo_core::Tensor;
-use folo_core::rng::Rng;
-use folo_omni::{
-    OcclusionPersistenceConfig, OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer,
-    corrupt_span_with_fixed_rects, evaluate_occlusion_persistence, frame_box_to_occlusion_rect,
-};
-use folo_test_support::TestDir;
-use folo_vision::nms::NmsConfig;
-
-use crate::common::{assert_bits_eq, assert_fp_bits_eq, max_abs_diff, to_cpu_f32};
-use crate::{
-    assert_grad_nonzero, clean_obj_cfg, find_param, joint_cfg, joint_step_opt, make_arena_world_ds, mk_box,
-    new_model, new_world_tr, perturb_zero_inits, tiny_arena_model_cfg, zero_aux_obj_cfg,
-};
+use crate::prelude::*;
+use crate::{set_fields, *};
 
 #[test]
 fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage() {
@@ -35,15 +23,11 @@ fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage
     let boxes = vec![vec![mk_box(0, 0.45, 0.45, 0.25, 0.25)], vec![mk_box(1, 0.6, 0.55, 0.25, 0.25)]];
 
     let mk_obj = |temporal_prior_grad: bool, temporal_det_weight: f32| {
-        OmniObjective::new(OmniObjectiveConfig {
-            t_zero_prob: 0.5,
-            temporal_corrupt_prob: 1.0,
-            context_corrupt_prob: 0.5,
-            temporal_det_weight,
-            temporal_prior_grad,
-            prior_grad_scale: 0.25,
-            ..zero_aux_obj_cfg()
-        })
+        OmniObjective::new(set_fields!(zero_aux_obj_cfg();
+            t_zero_prob = 0.5, temporal_corrupt_prob = 1.0, context_corrupt_prob = 0.5,
+            temporal_det_weight = temporal_det_weight, temporal_prior_grad = temporal_prior_grad,
+            prior_grad_scale = 0.25,
+        ))
         .unwrap()
     };
 
@@ -138,15 +122,16 @@ fn sustained_occlusion_config_guards_presets_and_resume_compat() {
     assert!((lhm.sustained_occlusion_prob - 0.50).abs() < 1e-6 && lhm.temporal_prior_grad);
     assert_eq!((lhm.memory_gap_steps_min, lhm.memory_gap_steps_max), (16, 64));
 
-    for bad_obj in [
-        OmniObjectiveConfig { sustained_occlusion_prob: -0.1, ..legacy.clone() },
-        OmniObjectiveConfig { sustained_occlusion_prob: 1.1, ..legacy.clone() },
-        OmniObjectiveConfig { sustained_occlusion_prob: f32::NAN, ..legacy.clone() },
-        OmniObjectiveConfig { memory_gap_steps_min: 10, memory_gap_steps_max: 4, ..legacy.clone() },
-        OmniObjectiveConfig { memory_gap_steps_min: 0, memory_gap_steps_max: 513, ..legacy.clone() },
-    ] {
-        assert!(bad_obj.validate().is_err());
-    }
+    check_bad_cases(
+        [
+            set_fields!(legacy.clone(); sustained_occlusion_prob = -0.1),
+            set_fields!(legacy.clone(); sustained_occlusion_prob = 1.1),
+            set_fields!(legacy.clone(); sustained_occlusion_prob = f32::NAN),
+            set_fields!(legacy.clone(); memory_gap_steps_min = 10, memory_gap_steps_max = 4),
+            set_fields!(legacy.clone(); memory_gap_steps_min = 0, memory_gap_steps_max = 513),
+        ],
+        OmniObjectiveConfig::validate,
+    );
 
     let mcfg_mem = tiny_arena_model_cfg(2, 8);
     let mcfg_nomem = tiny_arena_model_cfg(2, 0);
@@ -173,12 +158,11 @@ fn sustained_occlusion_config_guards_presets_and_resume_compat() {
     let ds_dir = TestDir::new("omni-occ-resume-ds");
     let run_dir = TestDir::new("omni-occ-resume-run");
     let ds = make_arena_world_ds(&ds_dir, 2, 6, true, 9201);
-    let mut tcfg = joint_cfg(1, 2, 9202);
-    tcfg.bptt_steps = 2;
-    tcfg.objective.sustained_occlusion_prob = 0.5;
-    tcfg.objective.memory_gap_steps_min = 2;
-    tcfg.objective.memory_gap_steps_max = 4;
-    tcfg.objective.temporal_prior_grad = true;
+    let tcfg = set_fields!(joint_cfg(1, 2, 9202);
+        bptt_steps = 2, objective.sustained_occlusion_prob = 0.5,
+        objective.memory_gap_steps_min = 2, objective.memory_gap_steps_max = 4,
+        objective.temporal_prior_grad = true,
+    );
     let mut tr = new_world_tr(mcfg_mem, 9203, ds.clone(), None, tcfg.clone(), Some(&run_dir)).unwrap();
     tr.run(None, None).unwrap();
     let ckpt = run_dir.path().join("weights").join("last.folo");
@@ -211,19 +195,14 @@ fn gap_carry_bptt_and_occlusion_persistence_eval_smoke() {
     perturb_zero_inits(&model, 9303);
     let mem_w_before = to_cpu_f32(&find_param(&model, "dynamics.mid.memory.gates_conv.weight"));
 
-    let mut tcfg = joint_cfg(1, 2, 9304);
-    tcfg.bptt_steps = 2;
-    tcfg.objective = OmniObjectiveConfig {
-        t_zero_prob: 0.5,
-        temporal_corrupt_prob: 1.0,
-        temporal_det_weight: 0.25,
-        future_det_weight: 0.25,
-        sustained_occlusion_prob: 1.0,
-        memory_gap_steps_min: 4,
-        memory_gap_steps_max: 8,
-        temporal_prior_grad: true,
-        ..clean_obj_cfg()
-    };
+    let tcfg = set_fields!(joint_cfg(1, 2, 9304);
+        bptt_steps = 2,
+        objective = set_fields!(clean_obj_cfg();
+            t_zero_prob = 0.5, temporal_corrupt_prob = 1.0, temporal_det_weight = 0.25,
+            future_det_weight = 0.25, sustained_occlusion_prob = 1.0, memory_gap_steps_min = 4,
+            memory_gap_steps_max = 8, temporal_prior_grad = true,
+        ),
+    );
 
     let mut trainer = OmniTrainer::new_world(model, ds.clone(), None, tcfg, None).unwrap();
     let outcome = trainer.run_steps(2, None, None).unwrap();

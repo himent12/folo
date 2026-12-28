@@ -697,7 +697,8 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
 mod tests {
     use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
     use folo_vision::boxes::Xyxy;
-    use folo_vision::nms::Detection;
+    use folo_vision::model::HeadMode;
+    use folo_vision::nms::{Detection, NmsConfig, postprocess};
     use folo_vision::tile::TileRect;
 
     use super::{
@@ -705,11 +706,10 @@ mod tests {
         run_range_with_oom_fallback, unmap_tile_detections, zero_padding_only_candidates,
     };
     use crate::error::OmniError;
-    use folo_vision::model::HeadMode;
-    use folo_vision::nms::{NmsConfig, postprocess};
 
     #[test]
-    fn config_serde_default_and_roundtrip() {
+    fn tiled_config_packing_unmap_oom_and_padding_filter() {
+        // 1. Config serde default & round-trip.
         let def: OmniTileConfig = serde_json::from_str("{}").unwrap();
         assert!(def == OmniTileConfig::default() && def.pad_value == PAD_VALUE);
         let custom = OmniTileConfig::new(128, 96)
@@ -722,10 +722,8 @@ mod tests {
             serde_json::from_str::<OmniTileConfig>(&serde_json::to_string(&custom).unwrap()).unwrap(),
             custom
         );
-    }
 
-    #[test]
-    fn planar_letterbox_packing_matches_apply_and_lut_bit_for_bit() {
+        // 2. Planar letterbox & direct tile packing bit-exact parity.
         let mut img = Image::new(73, 41, [0, 0, 0]);
         for y in 0..41u32 {
             for x in 0..73u32 {
@@ -741,60 +739,57 @@ mod tests {
             }
         }
         let lb = Letterbox::compute(73, 41, 64, 32, &LetterboxOptions::default());
-        let (mut ref_buf, mut fast_buf) = (vec![0.0f32; 3 * 64 * 32], vec![0.0f32; 3 * 64 * 32]);
-        pack_rgb24_neg_one(&lb.apply(&img, PAD_VALUE).data, &mut ref_buf, 64 * 32);
-        pack_letterboxed_neg_one(&img, &lb, PAD_VALUE, &mut fast_buf);
-        assert_eq!(
-            fast_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-
+        let (mut ref_b, mut fast_b) = (vec![0.0f32; 3 * 64 * 32], vec![0.0f32; 3 * 64 * 32]);
+        pack_rgb24_neg_one(&lb.apply(&img, PAD_VALUE).data, &mut ref_b, 64 * 32);
+        pack_letterboxed_neg_one(&img, &lb, PAD_VALUE, &mut fast_b);
+        assert!(fast_b.iter().zip(&ref_b).all(|(a, b)| a.to_bits() == b.to_bits()));
         let rect = TileRect { x: 11, y: 7, width: 32, height: 16 };
-        let (mut crop_ref, mut direct) = (vec![0.0f32; 3 * 32 * 16], vec![0.0f32; 3 * 32 * 16]);
-        pack_rgb24_neg_one(&folo_vision::tile::crop_tile(&img, rect).unwrap().data, &mut crop_ref, 32 * 16);
+        let (mut crop_r, mut direct) = (vec![0.0f32; 3 * 32 * 16], vec![0.0f32; 3 * 32 * 16]);
+        pack_rgb24_neg_one(&folo_vision::tile::crop_tile(&img, rect).unwrap().data, &mut crop_r, 32 * 16);
         pack_tile_direct_neg_one(&img, rect, &mut direct);
-        assert_eq!(direct, crop_ref);
-    }
+        assert_eq!(direct, crop_r);
 
-    #[test]
-    fn unmap_rejects_non_finite_and_degenerate_boxes_cleanly() {
-        let lb = Letterbox::compute(160, 90, 64, 64, &LetterboxOptions::default());
-        let tile = TileRect { x: 40, y: 20, width: 160, height: 90 };
-        let [mx1, my1, mx2, my2] = lb.map_xyxy([20.0, 10.0, 100.0, 70.0]);
-        let dets = vec![
-            Detection { bbox: Xyxy::new(mx1, my1, mx2, my2), score: 0.9, class: 1 },
-            Detection { bbox: Xyxy::new(f32::NAN, 10.0, 30.0, 40.0), score: 0.95, class: 0 },
-            Detection { bbox: Xyxy::new(10.0, f32::INFINITY, 30.0, 40.0), score: 0.85, class: 0 },
-            Detection { bbox: Xyxy::new(10.0, 10.0, 30.0, 40.0), score: f32::NAN, class: 0 },
-            Detection { bbox: Xyxy::new(30.0, 30.0, 10.0, 40.0), score: 0.8, class: 0 },
+        // 3. Unmap rejects non-finite and degenerate boxes cleanly.
+        let lb2 = Letterbox::compute(160, 90, 64, 64, &LetterboxOptions::default());
+        let [mx1, my1, mx2, my2] = lb2.map_xyxy([20.0, 10.0, 100.0, 70.0]);
+        let mk = |x1, y1, x2, y2, score, class| Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class };
+        let dets = [
+            mk(mx1, my1, mx2, my2, 0.9, 1),
+            mk(f32::NAN, 10.0, 30.0, 40.0, 0.95, 0),
+            mk(10.0, f32::INFINITY, 30.0, 40.0, 0.85, 0),
+            mk(10.0, 10.0, 30.0, 40.0, f32::NAN, 0),
+            mk(30.0, 30.0, 10.0, 40.0, 0.8, 0),
         ];
-        let mapped = unmap_tile_detections(&dets, &lb, Some(tile), [320, 180]).unwrap();
+        let mapped = unmap_tile_detections(
+            &dets,
+            &lb2,
+            Some(TileRect { x: 40, y: 20, width: 160, height: 90 }),
+            [320, 180],
+        )
+        .unwrap();
         assert_eq!(mapped.len(), 1);
-        let b = mapped[0].bbox;
         assert!(
-            (b.x1 - 60.0).abs() < 1e-4
-                && (b.y1 - 30.0).abs() < 1e-4
-                && (b.x2 - 140.0).abs() < 1e-4
-                && (b.y2 - 90.0).abs() < 1e-4
+            mapped[0]
+                .bbox
+                .to_array()
+                .into_iter()
+                .zip([60.0f32, 30.0, 140.0, 90.0])
+                .all(|(a, b)| (a - b).abs() < 1e-4)
         );
-    }
 
-    #[test]
-    fn oom_batch_splitting_halves_on_gpu_oom_and_propagates_other_errors() {
-        let oom =
-            |msg: &str| OmniError::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.to_string() });
-        let (mut sizes, mut releases) = (Vec::new(), 0usize);
+        // 4. OOM batch splitting halves on GPU OOM and propagates other errors.
+        let oom = |msg: &str| OmniError::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.into() });
+        let (mut sizes, mut releases, mut calls) = (Vec::new(), 0usize, 0usize);
         let out = run_range_with_oom_fallback(0..6, &mut || releases += 1, &mut |r| {
             sizes.push(r.len());
             if r.len() > 2 {
-                return Err(oom("buffer of 400000000 bytes exceeds the device limit (268435456)"));
+                Err(oom("buffer of 400000000 bytes exceeds the device limit (268435456)"))
+            } else {
+                Ok(r.collect::<Vec<_>>())
             }
-            Ok(r.collect::<Vec<_>>())
         })
         .unwrap();
         assert!(out == vec![0, 1, 2, 3, 4, 5] && sizes.contains(&6) && releases >= 2);
-
-        let mut calls = 0usize;
         assert!(
             run_range_with_oom_fallback::<usize>(0..4, &mut || {}, &mut |_| {
                 calls += 1;
@@ -807,19 +802,17 @@ mod tests {
             run_range_with_oom_fallback::<usize>(0..1, &mut || {}, &mut |_| Err(oom("Out of Memory")))
                 .is_err()
         );
-    }
 
-    #[test]
-    fn padding_only_candidates_are_excluded_before_per_view_max_det() {
-        let lb = Letterbox::compute(24, 96, 64, 64, &LetterboxOptions::default());
-        assert!(lb.pad[0] > 10.0);
-        let boxes = vec![
+        // 5. Padding-only candidates excluded before per-view max_det.
+        let lb3 = Letterbox::compute(24, 96, 64, 64, &LetterboxOptions::default());
+        assert!(lb3.pad[0] > 10.0);
+        let boxes = [
             Xyxy::new(2.0, 10.0, 18.0, 30.0),
             Xyxy::new(45.0, 10.0, 60.0, 30.0),
             Xyxy::new(26.0, 12.0, 38.0, 44.0),
         ];
-        let mut scores = vec![0.99f32, 0.95, 0.60];
-        zero_padding_only_candidates(&boxes, &mut scores, 1, &lb);
+        let mut scores = [0.99f32, 0.95, 0.60];
+        zero_padding_only_candidates(&boxes, &mut scores, 1, &lb3);
         let kept = postprocess(
             &boxes,
             &scores,

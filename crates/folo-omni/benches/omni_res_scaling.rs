@@ -40,7 +40,6 @@ enum Mode {
 
 impl Mode {
     const ALL: [Self; 3] = [Self::Pixel, Self::LatentD4, Self::LatentD8];
-
     const fn label(self) -> &'static str {
         match self {
             Self::Pixel => "pixel",
@@ -48,7 +47,6 @@ impl Mode {
             Self::LatentD8 => "latent-d8",
         }
     }
-
     const fn downsample(self) -> usize {
         match self {
             Self::Pixel => 1,
@@ -56,14 +54,11 @@ impl Mode {
             Self::LatentD8 => 8,
         }
     }
-
     fn op_size(self, [w, h]: [usize; 2]) -> Option<[usize; 2]> {
         let ds = self.downsample();
-        if !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
-            return None;
-        }
-        let (lw, lh) = (w / ds, h / ds);
-        (lw >= 32 && lh >= 32 && lw.is_multiple_of(32) && lh.is_multiple_of(32)).then_some([lw, lh])
+        (w.is_multiple_of(ds) && h.is_multiple_of(ds))
+            .then_some([w / ds, h / ds])
+            .filter(|&[lw, lh]| lw >= 32 && lh >= 32 && lw.is_multiple_of(32) && lh.is_multiple_of(32))
     }
 }
 
@@ -71,16 +66,11 @@ fn make_frames([w, h]: [usize; 2], count: usize) -> Vec<Image> {
     (0..count)
         .map(|i| {
             let mut img = Image::new(w as u32, h as u32, [24, 36, 52]);
-            let px = ((i * 11) % w.saturating_sub(8).max(1)) as u32;
-            let py = ((i * 7) % h.saturating_sub(8).max(1)) as u32;
-            for dy in 0..8.min(img.height - py) {
-                for dx in 0..8.min(img.width - px) {
-                    let off = (((py + dy) * img.width + (px + dx)) * 3) as usize;
-                    img.data[off] = 220;
-                    img.data[off + 1] = 180;
-                    img.data[off + 2] = 60;
-                }
-            }
+            let (px, py) = (
+                ((i * 11) % w.saturating_sub(8).max(1)) as i64,
+                ((i * 7) % h.saturating_sub(8).max(1)) as i64,
+            );
+            img.fill_rect(px, py, px + 8, py + 8, [220, 180, 60]);
             img
         })
         .collect()
@@ -96,18 +86,14 @@ fn reset_case_vram(dev: Device) {
 fn mem_report(dev: Device, param_bytes: u64) -> String {
     if let Some(ctx) = folo_gpu::context_for(dev) {
         let pm = ctx.take_peak_memory();
-        let live_mb = pm.live_bytes as f64 / (1024.0 * 1024.0);
-        let peak_mb = pm.peak_live_bytes as f64 / (1024.0 * 1024.0);
-        format!("{live_mb:6.1}/{peak_mb:6.1} MiB")
+        format!("{:6.1}/{:6.1} MiB", pm.live_bytes as f64 / 1048576.0, pm.peak_live_bytes as f64 / 1048576.0)
     } else {
-        let mb = param_bytes as f64 / (1024.0 * 1024.0);
-        format!("{mb:6.2} MiB (wt)")
+        format!("{:6.2} MiB (wt)", param_bytes as f64 / 1048576.0)
     }
 }
 
 fn param_bytes<M: Module>(m: &M, dtype: DType) -> u64 {
-    let elem_bytes: u64 = if dtype == DType::F16 { 2 } else { 4 };
-    (m.num_parameters() as u64) * elem_bytes
+    (m.num_parameters() as u64) * if dtype == DType::F16 { 2 } else { 4 }
 }
 
 fn base_omni_cfg(scale: OmniScale, size: [usize; 2]) -> OmniModelConfig {
@@ -128,16 +114,26 @@ fn make_pixel_model(scale: OmniScale, size: [usize; 2], dtype: DType, dev: Devic
 fn make_latent_model(
     scale: OmniScale,
     size: [usize; 2],
-    downsample: usize,
+    ds: usize,
     dtype: DType,
     dev: Device,
 ) -> LatentOmniModel {
-    let cfg = base_omni_cfg(scale, size).with_latent(LATENT_CHANNELS, downsample);
-    let omni = place_eval(FoloOmniModel::new(cfg, &mut Rng::seed(42)).expect("latent omni"), dtype, dev);
+    let omni = place_eval(
+        FoloOmniModel::new(base_omni_cfg(scale, size).with_latent(LATENT_CHANNELS, ds), &mut Rng::seed(42))
+            .expect("latent omni"),
+        dtype,
+        dev,
+    );
     let (base_ch, groups) = if scale == OmniScale::TinyTest { (16, 4) } else { (32, 8) };
-    let vae_cfg =
-        WorldVaeConfig::new(LATENT_CHANNELS, downsample).with_base_channels(base_ch).with_groups(groups);
-    let vae = place_eval(WorldVae::new(vae_cfg, &mut Rng::seed(77)).expect("WorldVae::new"), dtype, dev);
+    let vae = place_eval(
+        WorldVae::new(
+            WorldVaeConfig::new(LATENT_CHANNELS, ds).with_base_channels(base_ch).with_groups(groups),
+            &mut Rng::seed(77),
+        )
+        .expect("WorldVae::new"),
+        dtype,
+        dev,
+    );
     LatentOmniModel::new(omni, vae).expect("LatentOmniModel::new")
 }
 
@@ -160,9 +156,7 @@ fn bench_pair<M: OmniModel>(
     warmup: usize,
     iters: usize,
 ) -> RowStats {
-    let nms = default_nms();
-    let sample = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
-
+    let (nms, sample) = (default_nms(), SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true));
     let (det_ms, det_rep, dyn_rep, det_refusal, det_mem) = {
         reset_case_vram(dev);
         let model = make_model();
@@ -170,16 +164,15 @@ fn bench_pair<M: OmniModel>(
         let mut eng =
             TemporalDetectEngine::new(model, nms, DEFAULT_IOU_FUSION_ALPHA).expect("TemporalDetectEngine");
         let _ = eng.reset(&frames[0], 42).expect("reset");
-        for i in 0..warmup {
+        let step = |e: &mut TemporalDetectEngine<M>, i: usize| {
             let act = Action::Discrete((i % NUM_ACTIONS) as u32);
-            let _ = eng.detect_next(&frames[(i + 1) % frames.len()], Some(&act)).expect("warmup detect");
+            let _ = e.detect_next(&frames[(i + 1) % frames.len()], Some(&act)).expect("detect_next");
+        };
+        for i in 0..warmup {
+            step(&mut eng, i);
         }
         let (r0, d0) = (eng.plan_replays(), eng.dynamics_plan_replays());
-        let ms = measure_ms(dev, 0, iters, |i| {
-            let act = Action::Discrete(((warmup + i) % NUM_ACTIONS) as u32);
-            let _ =
-                eng.detect_next(&frames[(warmup + i + 1) % frames.len()], Some(&act)).expect("detect_next");
-        });
+        let ms = measure_ms(dev, 0, iters, |i| step(&mut eng, warmup + i));
         (
             ms,
             eng.plan_replays() - r0,
@@ -188,7 +181,6 @@ fn bench_pair<M: OmniModel>(
             mem_report(dev, wt_bytes),
         )
     };
-
     let (roll_ms, roll_rep, roll_refusal, roll_mem) = {
         reset_case_vram(dev);
         let model = make_model();
@@ -201,7 +193,6 @@ fn bench_pair<M: OmniModel>(
             });
         (ms, rep, eng.plan_refusal(), mem_report(dev, wt_bytes))
     };
-
     RowStats {
         det_ms,
         det_rep,
@@ -215,26 +206,24 @@ fn bench_pair<M: OmniModel>(
 }
 
 fn parse_scale(args: &[String], smoke: bool, is_cpu: bool) -> OmniScale {
-    for w in args.windows(2) {
-        if w[0] == "--scale" {
-            return OmniScale::parse(&w[1]).expect("valid --scale (tiny|nano|small|medium)");
-        }
-    }
-    if smoke && is_cpu { OmniScale::TinyTest } else { OmniScale::Nano }
+    args.windows(2)
+        .find(|w| w[0] == "--scale")
+        .map_or(if smoke && is_cpu { OmniScale::TinyTest } else { OmniScale::Nano }, |w| {
+            OmniScale::parse(&w[1]).expect("valid --scale (tiny|nano|small|medium)")
+        })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke");
     let (dev, dtypes) = init_bench_device(&args, None, smoke);
-
     let scale = parse_scale(&args, smoke, dev.is_cpu());
     let (warmup, iters) = if smoke {
-        (2usize, 2usize)
+        (2, 2)
     } else if dev.is_cpu() {
-        (1usize, 3usize)
+        (1, 3)
     } else {
-        (3usize, 10usize)
+        (3, 10)
     };
     let resolutions: &[[usize; 2]] =
         if smoke && dev.is_cpu() { &[[64, 64], [256, 256]] } else { &RESOLUTIONS };
@@ -243,7 +232,6 @@ fn main() {
         "=== FOLO-Omni Resolution Scaling Benchmark (scale={}, warmup={warmup}, iters={iters}, device={dev:?}) ===",
         scale.as_str()
     );
-
     for &(dt_label, dtype) in &dtypes {
         println!("\n--- {dt_label} ---");
         println!(
@@ -272,7 +260,7 @@ fn main() {
                     );
                     continue;
                 };
-                let stats = match mode {
+                let s = match mode {
                     Mode::Pixel => bench_pair(
                         || make_pixel_model(scale, res, dtype, dev),
                         &frames,
@@ -281,16 +269,8 @@ fn main() {
                         warmup,
                         iters,
                     ),
-                    Mode::LatentD4 => bench_pair(
-                        || make_latent_model(scale, res, 4, dtype, dev),
-                        &frames,
-                        dtype,
-                        dev,
-                        warmup,
-                        iters,
-                    ),
-                    Mode::LatentD8 => bench_pair(
-                        || make_latent_model(scale, res, 8, dtype, dev),
+                    Mode::LatentD4 | Mode::LatentD8 => bench_pair(
+                        || make_latent_model(scale, res, mode.downsample(), dtype, dev),
                         &frames,
                         dtype,
                         dev,
@@ -298,25 +278,22 @@ fn main() {
                         iters,
                     ),
                 };
-                let mut notes = Vec::new();
-                if let Some(ref r) = stats.det_refusal {
-                    notes.push(format!("det_ref={r}"));
-                }
-                if let Some(ref r) = stats.roll_refusal {
-                    notes.push(format!("roll_ref={r}"));
-                }
+                let notes: Vec<String> = [("det_ref", &s.det_refusal), ("roll_ref", &s.roll_refusal)]
+                    .into_iter()
+                    .filter_map(|(k, v)| v.as_ref().map(|r| format!("{k}={r}")))
+                    .collect();
                 println!(
                     "{res_s:<9} | {:<9} | {:<7} | {:>10.2} | {:>7.1} | {:>4}/{:<4} | {:>10.2} | {:>7.1} | {:>6} | {:<18} | {}",
                     mode.label(),
                     format!("{lw}x{lh}"),
-                    stats.det_ms,
-                    1000.0 / stats.det_ms.max(1e-9),
-                    stats.det_rep,
-                    stats.dyn_rep,
-                    stats.roll_ms,
-                    1000.0 / stats.roll_ms.max(1e-9),
-                    stats.roll_rep,
-                    stats.mem,
+                    s.det_ms,
+                    1000.0 / s.det_ms.max(1e-9),
+                    s.det_rep,
+                    s.dyn_rep,
+                    s.roll_ms,
+                    1000.0 / s.roll_ms.max(1e-9),
+                    s.roll_rep,
+                    s.mem,
                     if notes.is_empty() { "ok".to_string() } else { notes.join("; ") }
                 );
             }

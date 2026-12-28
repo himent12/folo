@@ -4,7 +4,7 @@
 use folo_core::{DType, Device, Tensor};
 use folo_data::Image;
 
-use crate::error::{Result, ensure_omni};
+use crate::error::{Result, ensure_omni, pub_accessors};
 use crate::model::{FuturePyramid, OmniNeckFeatures, PredictiveFusionGate};
 
 use super::{FusionReliabilityPolicy, PredictiveUncertainty};
@@ -186,14 +186,11 @@ impl SurpriseTracker {
         self.ema_frame_energy = None;
     }
 
-    /// Current per-level EMA observation neck norms `[ema_p3, ema_p4, ema_p5]`, if seeded.
-    pub fn ema_obs_norm(&self) -> Option<[f32; 3]> {
-        self.ema_obs_norm
-    }
-
-    /// Current EMA RGB frame luminance energy, if seeded.
-    pub fn ema_frame_energy(&self) -> Option<f32> {
-        self.ema_frame_energy
+    pub_accessors! {
+        /// Current per-level EMA observation neck norms `[ema_p3, ema_p4, ema_p5]`, if seeded.
+        copy ema_obs_norm => ema_obs_norm: Option<[f32; 3]>;
+        /// Current EMA RGB frame luminance energy, if seeded.
+        copy ema_frame_energy => ema_frame_energy: Option<f32>;
     }
 
     /// Directly seed EMA baselines from known clean observation norms and optional frame energy.

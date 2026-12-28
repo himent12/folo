@@ -4,20 +4,6 @@
 
 use std::collections::HashMap;
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, WorldActionConfig};
-
-use folo_omni::{
-    FoloOmniModel, NormAffineSnapshot, OmniDetectHead, OmniModelConfig, OmniReflexRunner, OmniRolloutEngine,
-    OmniScale, OmniWeightsMeta, TemporalDetectEngine, VenueAdaptConfig, adapt_group_norm_affine,
-    load_omni_weights_from_bytes,
-};
-
 use super::*;
 
 fn boost_all_cls_bias(model: &FoloOmniModel, p2_val: f32, p3_to_p5_val: f32) {
@@ -50,6 +36,26 @@ fn make_p2_model(o2o_head: bool, seed: u64) -> FoloOmniModel {
     make_p2_model_sized([32, 32], o2o_head, seed)
 }
 
+fn eager_vision_dets(
+    m: &FoloOmniModel,
+    img: &Image,
+    dev: Device,
+    dt: DType,
+    nms: &NmsConfig,
+    alpha: f32,
+) -> Vec<Detection> {
+    folo_core::with_no_grad(|| {
+        let x = folo_world::image_to_neg_one_tensor(img, dev, dt).unwrap();
+        m.forward_vision(&x).unwrap().0.detections(nms, alpha).unwrap().pop().unwrap()
+    })
+}
+
+fn future_dets(m: &FoloOmniModel, fp: &FuturePyramid, nms: &NmsConfig, alpha: f32) -> Vec<Detection> {
+    folo_core::with_no_grad(|| {
+        m.decode_future_head_eval(fp, [32, 32]).unwrap().detections(nms, alpha).unwrap().pop().unwrap()
+    })
+}
+
 #[test]
 fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
     let nms = nms_conf_iou(0.2, 0.5);
@@ -74,28 +80,12 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
         let p2_only = make_p2_model(o2o, seed + 20);
         boost_all_cls_bias(&p2_only, 3.5, -12.0);
         assert!(!p2_only.detect_image(&frames[0], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap().is_empty());
-        {
-            let _ng = no_grad();
-            let fp = make_future_pyramid(1, 32, 32, 0.25, &mut Rng::seed(seed + 21));
-            assert!(
-                p2_only
-                    .decode_future_head_eval(&fp, [32, 32])
-                    .unwrap()
-                    .detections(&nms, DEFAULT_IOU_FUSION_ALPHA)
-                    .unwrap()[0]
-                    .is_empty()
-            );
-        }
+        let fp = make_future_pyramid(1, 32, 32, 0.25, &mut Rng::seed(seed + 21));
+        assert!(future_dets(&p2_only, &fp, &nms, DEFAULT_IOU_FUSION_ALPHA).is_empty());
 
         for emit_ant in [true, false] {
-            let mut eng = TemporalDetectEngine::with_sample_config(
-                model.clone_weights().unwrap(),
-                scfg,
-                nms.clone(),
-                DEFAULT_IOU_FUSION_ALPHA,
-            )
-            .unwrap();
-            eng.set_emit_anticipated(emit_ant);
+            let mut eng = td_eng(model.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA)
+                .with_emit_anticipated(emit_ant);
             let r0 = eng.reset(&frames[0], 77).unwrap();
             assert!(!r0.detections.is_empty() && r0.anticipated_detections.is_empty() == !emit_ant);
             for (i, frame) in frames.iter().enumerate().take(4).skip(1) {
@@ -112,8 +102,10 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
         ac.eval();
         let mut runner = OmniReflexRunner::new(nms.clone(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
         runner.set_world_prior(Some(make_future_pyramid(1, 32, 32, 0.25, &mut Rng::seed(seed + 31))), None);
-        let ro0 = runner.step(&model, Some(&ac), &frames[0]).unwrap();
-        let ro1 = runner.step(&model, None, &frames[1]).unwrap();
+        let (ro0, ro1) = (
+            runner.step(&model, Some(&ac), &frames[0]).unwrap(),
+            runner.step(&model, None, &frames[1]).unwrap(),
+        );
         assert!(
             !ro0.detections.is_empty()
                 && ro0.used_prior
@@ -125,26 +117,14 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
 
-    for (dt, tol_s, tol_b) in [(DType::F32, 2e-3f32, 0.25f32), (DType::F16, 2.5e-2f32, 1.0f32)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in gpu_dtypes(dev) {
+        let (tol_s, tol_b) = if dt == DType::F32 { (2e-3f32, 0.25f32) } else { (2.5e-2f32, 1.0f32) };
         for (o2o, seed) in [(true, 3151u64), (false, 3152u64)] {
             let base = make_p2_model(o2o, seed);
             let gm = clone_eval_on(&base, dev, dt);
 
             let gpu_dets = gm.detect_image(&frames[0], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-            let eager_gpu_dets = {
-                let _ng = no_grad();
-                let x = folo_world::image_to_neg_one_tensor(&frames[0], dev, dt).unwrap();
-                gm.forward_vision(&x)
-                    .unwrap()
-                    .0
-                    .detections(&nms, DEFAULT_IOU_FUSION_ALPHA)
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-            };
+            let eager_gpu_dets = eager_vision_dets(&gm, &frames[0], dev, dt, &nms, DEFAULT_IOU_FUSION_ALPHA);
             assert_dets_close(&gpu_dets, &eager_gpu_dets, tol_s, tol_b, &format!("{dt:?} o2o={o2o} detect"));
             if dt == DType::F32 {
                 assert_dets_close(
@@ -164,17 +144,12 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
                 let (sp, se) = (roll_plan.step(&a).unwrap(), roll_eager.step(&a).unwrap());
                 let dets_p =
                     sp.anticipated_detections(roll_plan.model(), &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-                let dets_e = {
-                    let _ng = no_grad();
-                    roll_eager
-                        .model()
-                        .decode_future_head_eval(se.future_pyramid.as_ref().unwrap(), [32, 32])
-                        .unwrap()
-                        .detections(&nms, DEFAULT_IOU_FUSION_ALPHA)
-                        .unwrap()
-                        .pop()
-                        .unwrap()
-                };
+                let dets_e = future_dets(
+                    roll_eager.model(),
+                    se.future_pyramid.as_ref().unwrap(),
+                    &nms,
+                    DEFAULT_IOU_FUSION_ALPHA,
+                );
                 assert_dets_close(&dets_p, &dets_e, tol_s, tol_b, &format!("{dt:?} rollout_ant[{step_i}]"));
             }
 
@@ -187,8 +162,7 @@ fn p2_head_future_coexistence_temporal_detect_and_reflex_cpu_and_gpu() {
             if dt != DType::F32 {
                 ac.to_dtype(dt).unwrap();
             }
-            ac.to_device(dev).unwrap();
-            ac.eval();
+            let ac = to_dev_eval(ac, dev);
             let (mut r_plan, mut r_eager) = reflex_pair(&nms, DEFAULT_IOU_FUSION_ALPHA);
             r_plan.set_world_prior(Some(fp_gpu.clone()), None);
             r_eager.set_world_prior(Some(fp_gpu), None);
@@ -231,7 +205,7 @@ fn p2_head_bridge_loops_and_venue_adapt_o2m_o2o() {
         let (head, eq) = m
             .forward_vision_equilibrium(
                 &Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng),
-                &Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap(),
+                &t_u32(&[1, 2], [1, 2]),
                 &Tensor::zeros([1]),
                 None,
                 true,
@@ -270,7 +244,7 @@ fn p2_head_bridge_loops_and_venue_adapt_o2m_o2o() {
                 &Tensor::randn([1, 8, 32, 32], 0.0, 0.4, &mut rng),
                 &Tensor::zeros([1]),
                 &Tensor::zeros([1]),
-                &Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap(),
+                &t_u32(&[1, 2], [1, 2]),
                 None,
                 None,
             )
@@ -285,24 +259,22 @@ fn p2_head_bridge_loops_and_venue_adapt_o2m_o2o() {
 
     let frames: Vec<_> = (0..4u8).map(|i| make_test_image(32, 32, 50 + i * 23)).collect();
     let vcfg = VenueAdaptConfig::default().with_steps(2).with_batch_size(2).with_lr(5e-2);
+    let out2_norm_w =
+        |m: &FoloOmniModel| to_cpu_f32(m.neck.out2_proj.as_ref().unwrap().norm.weight.as_ref().unwrap());
     for (o2o, seed) in [(false, 3210u64), (true, 3211u64)] {
         let mut model = make_p2_model(o2o, seed);
         let snap = NormAffineSnapshot::capture(&model, false).unwrap();
-        let out2_w_before = to_cpu_f32(model.neck.out2_proj.as_ref().unwrap().norm.weight.as_ref().unwrap());
-        let conv_w_before = to_cpu_f32(&model.neck.out2_proj.as_ref().unwrap().conv.weight);
+        let (out2_w_before, conv_w_before) =
+            (out2_norm_w(&model), to_cpu_f32(&model.neck.out2_proj.as_ref().unwrap().conv.weight));
 
         let rep = adapt_group_norm_affine(&mut model, &frames, &vcfg).unwrap();
         assert!(
             rep.initial_entropy.is_finite() && rep.final_entropy.is_finite() && rep.mean_param_shift_l2 > 0.0
         );
-        let out2_w_after = to_cpu_f32(model.neck.out2_proj.as_ref().unwrap().norm.weight.as_ref().unwrap());
-        assert!(out2_w_before.iter().zip(&out2_w_after).any(|(a, b)| (a - b).abs() > 1e-6));
+        assert!(out2_w_before.iter().zip(out2_norm_w(&model)).any(|(a, b)| (a - b).abs() > 1e-6));
         assert_eq!(to_cpu_f32(&model.neck.out2_proj.as_ref().unwrap().conv.weight), conv_w_before);
         snap.restore(&mut model).unwrap();
-        assert_eq!(
-            to_cpu_f32(model.neck.out2_proj.as_ref().unwrap().norm.weight.as_ref().unwrap()),
-            out2_w_before
-        );
+        assert_eq!(out2_norm_w(&model), out2_w_before);
     }
 }
 
@@ -333,9 +305,7 @@ fn p2_head_parity_shapes_modes_and_sentinels() {
             && m_off.neck.out2_res.is_none()
             && m_off.detect_head.p2_level.is_none()
             && m_off.detect_head.o2o_p2.is_none()
-    );
-    assert!(
-        m_on.neck.out2_proj.is_some()
+            && m_on.neck.out2_proj.is_some()
             && m_on.neck.out2_res.is_some()
             && m_on.detect_head.p2_level.is_some()
             && m_on.detect_head.o2o_p2.is_some()
@@ -349,19 +319,17 @@ fn p2_head_parity_shapes_modes_and_sentinels() {
         (vec![8, 16, 32], vec![4, 8, 16, 32], vec![8, 16, 32])
     );
 
-    let on_map: HashMap<String, Tensor> =
-        m_on.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
+    let on_map: HashMap<_, _> = m_on.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
     for nt in m_off.named_tensors() {
         let on_t = &on_map[&nt.name];
         if nt.name.starts_with("encoder.") || nt.name.starts_with("neck.") {
             assert_bits_eq(&nt.tensor, on_t, &nt.name);
         } else {
-            let _g = no_grad();
-            on_t.copy_from(&nt.tensor).unwrap();
+            copy_no_grad(on_t, &nt.tensor);
         }
     }
     let dh_off = OmniDetectHead::new(&base_cfg, &mut Rng::seed(1131)).unwrap();
-    let dh_on_map: HashMap<String, Tensor> = OmniDetectHead::new(&p2_cfg, &mut Rng::seed(1131))
+    let dh_on_map: HashMap<_, _> = OmniDetectHead::new(&p2_cfg, &mut Rng::seed(1131))
         .unwrap()
         .named_tensors()
         .into_iter()
@@ -399,9 +367,7 @@ fn p2_head_parity_shapes_modes_and_sentinels() {
     }
 
     for scale in OmniScale::ALL {
-        let scfg =
-            OmniModelConfig::new(scale, [32, 32], 2, 1, WorldActionConfig::Discrete { num_actions: 2 })
-                .with_p2_head(true);
+        let scfg = OmniModelConfig::new(scale, [32, 32], 2, 1, disc_act(2)).with_p2_head(true);
         scfg.validate().unwrap();
         let sm = new_model(scfg, 1134);
         let _g = no_grad();
@@ -474,17 +440,13 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
     m2.eval();
 
     let m0 = new_model(cfg2.with_dfl_margin(0), 3301);
-    {
-        let _ng = no_grad();
-        for (dst, src) in m0.named_tensors().into_iter().zip(m2.named_tensors()) {
-            dst.tensor.copy_from(&src.tensor).unwrap();
-        }
+    for (dst, src) in m0.named_tensors().into_iter().zip(m2.named_tensors()) {
+        copy_no_grad(&dst.tensor, &src.tensor);
     }
     m0.eval();
 
     let imgs: Vec<_> = (0..4u8).map(|i| make_test_image(32, 32, 90 + i * 11)).collect();
-    let nms = nms_conf_iou(0.25, 0.7);
-    let alpha = DEFAULT_IOU_FUSION_ALPHA;
+    let (nms, alpha) = (nms_conf_iou(0.25, 0.7), DEFAULT_IOU_FUSION_ALPHA);
     let x0 = folo_world::image_to_neg_one_tensor(&imgs[0], folo_core::Device::Cpu, DType::F32).unwrap();
     {
         let _ng = no_grad();
@@ -494,20 +456,14 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
 
     let (eager_cpu, _) = assert_dfl_margin_decode_parity(&m2, &imgs, &nms, alpha, 1e-3, 5e-3, "p2+dfl2");
     let det_m0 = m0.detect_image(&imgs[0], &nms, alpha).unwrap();
-    assert!(!det_m0.is_empty());
-    let min_w_m2 = eager_cpu.iter().map(|d| d.bbox.width()).fold(f32::INFINITY, f32::min);
-    let min_w_m0 = det_m0.iter().map(|d| d.bbox.width()).fold(f32::INFINITY, f32::min);
-    assert!(min_w_m0 > min_w_m2 + 3.5);
+    let min_w = |ds: &[Detection]| ds.iter().map(|d| d.bbox.width()).fold(f32::INFINITY, f32::min);
+    assert!(!det_m0.is_empty() && min_w(&det_m0) > min_w(&eager_cpu) + 3.5);
 
     // Non-default `iou_alpha = 0.3` forces planned raw-head reconstruction on GPU.
     let Some(gpu_dev) = gpu() else { return };
     let _guard = gpu_plan_lock();
-    let m2_gpu = clone_eval_on(&m2, gpu_dev, DType::F32);
-    let raw_alpha = 0.3f32;
-    let eager_raw_cpu = {
-        let _ng = no_grad();
-        m2.forward_vision(&x0).unwrap().0.detections(&nms, raw_alpha).unwrap().pop().unwrap()
-    };
+    let (m2_gpu, raw_alpha) = (clone_eval_on(&m2, gpu_dev, DType::F32), 0.3f32);
+    let eager_raw_cpu = eager_vision_dets(&m2, &imgs[0], Device::Cpu, DType::F32, &nms, raw_alpha);
     assert!(!eager_raw_cpu.is_empty());
     let _ = m2_gpu.detect_image(&imgs[0], &nms, raw_alpha).unwrap();
     assert_dets_close(
@@ -515,14 +471,13 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
         &eager_raw_cpu,
         1e-4,
         1e-3,
-        "gpu p2+dfl2 raw-head",
+        "gpu raw-head",
     );
 
-    let scfg_raw = sample_euler(1, true);
-    let mut ro_cpu = OmniRolloutEngine::new(m2.clone_weights().unwrap(), scfg_raw, 77).unwrap();
-    let mut ro_gpu = OmniRolloutEngine::new(clone_eval_on(&m2, gpu_dev, DType::F32), scfg_raw, 77).unwrap();
-    ro_cpu.reset_frames(&imgs[..2], Some(77)).unwrap();
-    ro_gpu.reset_frames(&imgs[..2], Some(77)).unwrap();
+    let (mut ro_cpu, mut ro_gpu) = (
+        rollout_reset(m2.clone_weights().unwrap(), &imgs[..2], 1, true, 77),
+        rollout_reset(clone_eval_on(&m2, gpu_dev, DType::F32), &imgs[..2], 1, true, 77),
+    );
     for step_idx in 0..2u32 {
         let act = Action::Discrete(step_idx + 1);
         let ant_cpu =
@@ -530,12 +485,6 @@ fn p2_head_with_dfl_margin_decode_parity_cpu_and_gpu() {
         let ant_gpu =
             ro_gpu.step(&act).unwrap().anticipated_detections(ro_gpu.model(), &nms, raw_alpha).unwrap();
         assert!(!ant_cpu.is_empty());
-        assert_dets_close(
-            &ant_gpu,
-            &ant_cpu,
-            1e-3,
-            5e-3,
-            &format!("gpu p2+dfl2 raw-head rollout ant[{step_idx}]"),
-        );
+        assert_dets_close(&ant_gpu, &ant_cpu, 1e-3, 5e-3, &format!("gpu raw-head ant[{step_idx}]"));
     }
 }

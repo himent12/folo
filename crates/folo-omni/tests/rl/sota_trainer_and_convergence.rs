@@ -2,26 +2,11 @@
 //! Expected-Q + PPO + Epistemic Curiosity + Prioritized Replay + MPC Expert Distillation +
 //! `FuturePyramid` imagination) and spatial navigation convergence proof.
 
-use folo_api::OmniPlanObjective;
-use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace};
-use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
-use folo_test_support::TestDir;
-use folo_world::{PlannerConfig, SymlogTwoHot, WorldActionConfig};
+use folo_omni::rl::{expected_q_actor_loss, extract_rl_features_from_ctx_mode};
+use folo_world::{PlannerConfig, SymlogTwoHot};
 
-use folo_omni::rl::{OmniRlFeatureMode, expected_q_actor_loss, extract_rl_features_from_ctx_mode};
-use folo_omni::{
-    OmniActorCritic, OmniActorCriticConfig, OmniPlannerConfig, OmniRlEpisode, OmniRlTrainConfig,
-    OmniRlTrainer,
-};
-
-use super::{
-    disc_space, make_arena_world_ds, make_drive_ds, neural_obj, new_ac, new_model, new_perturbed_model,
-    rl_cfg, rl_sota_cfg, rollout_reset, set_critic_bias_ends, small_sota_ac_cfg, synthetic_ctx,
-    tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, zero_params,
-};
+use super::*;
 
 #[test]
 fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
@@ -203,18 +188,12 @@ fn spatial_navigation_convergence_geospatial_q_ppo_beats_legacy_reinforce() {
 
     let train_and_eval = |feats: &Tensor, is_sota: bool| -> (f32, f32) {
         let mut rng = Rng::seed(4201);
-        let cfg = OmniActorCriticConfig {
-            feature_dim: feats.dims()[1],
-            action: WorldActionConfig::Discrete { num_actions: 4 },
-            hidden_dim: 32,
-            num_layers: 2,
-            num_critics: 2,
-            twohot: SymlogTwoHot::new(21, 5.0).unwrap(),
-            feature_mode: if is_sota { OmniRlFeatureMode::GeoSpatial } else { OmniRlFeatureMode::LegacyPool },
-            simnorm_groups: if is_sota { 8 } else { 0 },
-            use_q_critic: is_sota,
-            ..Default::default()
-        };
+        let cfg = set_fields!(OmniActorCriticConfig::default();
+            feature_dim = feats.dims()[1], action = disc_act(4), hidden_dim = 32, num_layers = 2, num_critics = 2,
+            twohot = SymlogTwoHot::new(21, 5.0).unwrap(),
+            feature_mode = if is_sota { OmniRlFeatureMode::GeoSpatial } else { OmniRlFeatureMode::LegacyPool },
+            simnorm_groups = if is_sota { 8 } else { 0 }, use_q_critic = is_sota,
+        );
         let ac = OmniActorCritic::new(cfg, &mut rng).unwrap();
         let mut ao = AdamW::new(StandardGroups::from_module(&ac.actor).into_groups(5e-3, 0.9, 0.0)).unwrap();
         let mut co =

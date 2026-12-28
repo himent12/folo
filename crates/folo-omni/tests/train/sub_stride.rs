@@ -2,27 +2,13 @@
 //! controls (`stal_min_px`, `min_box_size`, `Vfl`, `Qfl`, `mal_gamma`, `subcell_weight`,
 //! `dfl_margin` serde/checkpoint round-trip, and `omni -> omni` / `vision -> omni` transfer guards).
 
-use std::sync::Arc;
-
-use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
-use folo_data::{BBox, Dataset, Image, Sample, Split};
-use folo_nn::Module;
+use folo_data::{BBox, Dataset, Sample, Split};
 use folo_nn::io::FoloFile;
-use folo_omni::{
-    MAX_DFL_MARGIN, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
-    OmniWeightsMeta, load_omni_weights, save_omni_weights, transfer_from_world_or_vision,
-};
-use folo_test_support::TestDir;
-use folo_vision::boxes::Xyxy;
 use folo_vision::loss::{ClsLossKind, ImageTargets, LossConfig, assign_batch};
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_world::{OdeSolver, WorldActionConfig};
 
-use super::{
-    assert_json_omits_and_roundtrips, assert_param_grads_nonzero, common, new_model, new_vision_tr,
-    resume_vis_cfg, save_omni_euler, tensor_bits_map, tiny_disc_cfg, vision_cfg,
-};
+use crate::prelude::*;
+use crate::{common, set_fields, *};
 
 const BOX_MARGIN_HEAD_NAMES: [&str; 12] = [
     "detect_head.box.p3.out.weight",
@@ -156,69 +142,49 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
     save_omni_euler(&p_omni_m0, &src_m0, 1);
     save_omni_euler(&p_omni_m4, &src_m4, 1);
 
-    enum Source {
-        Omni,
-        Vision,
-    }
     let check_transfer =
-        |src_path: &std::path::Path, dst_cfg: &OmniModelConfig, should_match: bool, source: Source| {
-            let (seed, conv) = match source {
-                Source::Omni => (103, "detect_head.box.p3.conv0.conv.weight"),
-                Source::Vision => (203, "detect_head.box.p3.conv1.conv.weight"),
+        |src_path: &std::path::Path, dst_cfg: &OmniModelConfig, should_match: bool, omni: bool| {
+            let (seed, conv) = if omni {
+                (103, "detect_head.box.p3.conv0.conv.weight")
+            } else {
+                (203, "detect_head.box.p3.conv1.conv.weight")
             };
             let dst = new_model(dst_cfg.clone(), seed);
             let before = tensor_bits_map(&dst);
             let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
             let after = tensor_bits_map(&dst);
-            // Non-output box convs & cls heads ALWAYS transfer regardless of `dfl_margin`.
             assert!(rep.loaded_names.iter().any(|n| n == conv));
             assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
             for name in BOX_MARGIN_HEAD_NAMES {
-                if should_match {
-                    assert!(
-                        rep.loaded_names.iter().any(|n| n == name),
-                        "matching dfl_margin must transfer `{name}`"
-                    );
-                } else {
-                    if matches!(source, Source::Omni) {
-                        assert!(
-                            rep.skipped_names.iter().any(|n| n == name),
-                            "mismatched dfl_margin must record `{name}` in skipped_names"
-                        );
-                    }
-                    assert!(
-                        !rep.loaded_names.iter().any(|n| n == name),
-                        "mismatched dfl_margin must not load `{name}`"
-                    );
-                    assert_eq!(after[name], before[name], "skipped `{name}` must keep fresh prior bits");
+                assert_eq!(rep.loaded_names.iter().any(|n| n == name), should_match, "{name}");
+                if !should_match {
+                    assert!(!omni || rep.skipped_names.iter().any(|n| n == name), "skipped `{name}`");
+                    assert_eq!(after[name], before[name], "skipped `{name}` mutated");
                 }
             }
         };
     for (src_path, dst_cfg, should_match) in
         [(&p_omni_m0, &cfg_m4, false), (&p_omni_m4, &cfg_m0, false), (&p_omni_m4, &cfg_m4, true)]
     {
-        check_transfer(src_path, dst_cfg, should_match, Source::Omni);
+        check_transfer(src_path, dst_cfg, should_match, true);
     }
 
     // 2. `vision -> omni` (`FoloV2Model` with `iou_head=true`) guards BOTH `box.*.out.*` AND `box.*.iou_out.*`.
-    let mk_v2_cfg = |margin: u32| {
+    let save_v2 = |margin: u32, seed: u64, fname: &str| {
         let mut c = FoloV2Config::new("n", 4).unwrap().with_iou_head(true);
         c.dfl_margin = margin;
-        c
+        let m = FoloV2Model::with_rng(c, &mut Rng::seed(seed)).unwrap();
+        let p = dir.join(fname);
+        m.save(&p).unwrap();
+        (m, p)
     };
-    let v2_m0 = FoloV2Model::with_rng(mk_v2_cfg(0), &mut Rng::seed(201)).unwrap();
-    let v2_m4 = FoloV2Model::with_rng(mk_v2_cfg(4), &mut Rng::seed(202)).unwrap();
-    let p_v2_m0 = dir.join("v2_m0.folo");
-    let p_v2_m4 = dir.join("v2_m4.folo");
-    v2_m0.save(&p_v2_m0).unwrap();
-    v2_m4.save(&p_v2_m4).unwrap();
+    let (v2_m0, p_v2_m0) = save_v2(0, 201, "v2_m0.folo");
+    let (_, p_v2_m4) = save_v2(4, 202, "v2_m4.folo");
 
-    let classes = v2_m0.metadata().unwrap().classes;
-    let omni_nano_m0 =
-        OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, WorldActionConfig::Discrete { num_actions: 4 })
-            .with_class_names(classes)
-            .with_iou_head(true)
-            .with_dfl_margin(0);
+    let omni_nano_m0 = OmniModelConfig::new(OmniScale::Nano, [32, 32], 4, 2, disc_act(4))
+        .with_class_names(v2_m0.metadata().unwrap().classes)
+        .with_iou_head(true)
+        .with_dfl_margin(0);
     let omni_nano_m4 = omni_nano_m0.clone().with_dfl_margin(4);
 
     for (src_path, dst_cfg, should_match) in [
@@ -227,7 +193,7 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
         (&p_v2_m4, &omni_nano_m0, false),
         (&p_v2_m4, &omni_nano_m4, true),
     ] {
-        check_transfer(src_path, dst_cfg, should_match, Source::Vision);
+        check_transfer(src_path, dst_cfg, should_match, false);
     }
 }
 
@@ -246,29 +212,19 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
         let _ng = no_grad();
         model.forward_vision(&x).unwrap()
     };
-    let mut cfg_off = LossConfig { reg_max: cfg.reg_max, ..LossConfig::default() };
-    cfg_off.tal.min_box_size = 0.0;
-    cfg_off.tal.stal_min_px = 0.0;
-    let asg_off =
-        assign_batch(&head_eval.box_raw, &head_eval.cls_raw, &head_eval.anchors, &starved_targets, &cfg_off)
-            .unwrap();
-    assert_eq!(asg_off.anchor.len(), 0, "2x2 box between anchor centers must starve without STAL");
+    for (stal_px, expect_empty) in [(0.0f32, true), (16.0, false)] {
+        let mut lcfg = LossConfig { reg_max: cfg.reg_max, ..LossConfig::default() };
+        (lcfg.tal.min_box_size, lcfg.tal.stal_min_px) = (0.0, stal_px);
+        let asg =
+            assign_batch(&head_eval.box_raw, &head_eval.cls_raw, &head_eval.anchors, &starved_targets, &lcfg)
+                .unwrap();
+        assert_eq!(asg.anchor.is_empty(), expect_empty);
+    }
 
-    let mut cfg_on = cfg_off;
-    cfg_on.tal.stal_min_px = 16.0;
-    let asg_on =
-        assign_batch(&head_eval.box_raw, &head_eval.cls_raw, &head_eval.anchors, &starved_targets, &cfg_on)
-            .unwrap();
-    assert!(
-        !asg_on.anchor.is_empty(),
-        "stal_min_px=16.0 must lift starved sub-stride target into positive assignment"
-    );
-
-    let mut obj_cfg = OmniObjectiveConfig::default();
-    obj_cfg.loss_cfg.reg_max = cfg.reg_max;
-    obj_cfg.loss_cfg.tal.min_box_size = 0.0;
-    obj_cfg.loss_cfg.tal.stal_min_px = 16.0;
-    let obj = OmniObjective::new(obj_cfg).unwrap();
+    let obj = OmniObjective::new(set_fields!(OmniObjectiveConfig::default();
+        loss_cfg.reg_max = cfg.reg_max, loss_cfg.tal.min_box_size = 0.0, loss_cfg.tal.stal_min_px = 16.0,
+    ))
+    .unwrap();
 
     let loss_cpu = obj.compute_vision_only_step(&model, &x, &starved_norm).unwrap();
     let cv = loss_cpu.values();
@@ -333,16 +289,13 @@ fn cls_losses_vfl_qfl_mal_and_sub_stride_training_convergence() {
         ("qfl", ClsLossKind::Qfl, 0.0f32),
         ("mal", ClsLossKind::Bce, 1.5f32),
     ] {
-        let mut obj_cfg =
-            OmniObjectiveConfig { subcell_weight: 0.25, iou_loss_weight: 0.25, ..Default::default() };
-        obj_cfg.loss_cfg.reg_max = mcfg.reg_max;
-        obj_cfg.loss_cfg.cls_loss = cls_loss;
-        obj_cfg.loss_cfg.mal_gamma = mal_gamma;
-        obj_cfg.loss_cfg.tal.stal_min_px = 16.0;
-        obj_cfg.loss_cfg.tal.min_box_size = 0.0;
+        let obj_cfg = set_fields!(OmniObjectiveConfig::default();
+            subcell_weight = 0.25, iou_loss_weight = 0.25, loss_cfg.reg_max = mcfg.reg_max,
+            loss_cfg.cls_loss = cls_loss, loss_cfg.mal_gamma = mal_gamma,
+            loss_cfg.tal.stal_min_px = 16.0, loss_cfg.tal.min_box_size = 0.0,
+        );
         obj_cfg.validate().unwrap();
-
-        let tcfg = OmniTrainConfig { lr0: 3e-3, objective: obj_cfg, ..crate::vision_cfg(5, 4, 401) };
+        let tcfg = set_fields!(vision_cfg(5, 4, 401); lr0 = 3e-3, objective = obj_cfg);
         let mut tr = new_vision_tr(mcfg.clone(), 402, ds.clone(), None, tcfg, None).unwrap();
         let sum = tr.run(None, None).unwrap();
         assert_eq!(sum.epoch_reports.len(), 5, "{tag}: expected 5 epochs");

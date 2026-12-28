@@ -2,22 +2,20 @@
 //! `Independent` noise, `select_branches`, `step_batch_latents`, `decode_branch_detections`,
 //! `LatentOmniModel`, validation, and GPU `ForwardPlans` replays.
 
-use folo_core::{DType, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig};
-
-use folo_omni::{BatchedOmniRolloutEngine, FuturePyramid, OmniRolloutEngine};
+use folo_world::BatchedNoiseMode;
 
 use super::*;
+
+fn row0(t: &Tensor, i: usize) -> Tensor {
+    t.narrow(0, i, 1).unwrap()
+}
 
 #[test]
 fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
     const B: usize = 4;
     let model = make_tiny_model(disc_act(4), 2, 8, false, 501);
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5);
-    let frames = test_images(32, 32, &[7, 8]);
-    let ctx_actions = [Action::Discrete(1)];
+    let (frames, ctx_actions) = (test_images(32, 32, &[7, 8]), [Action::Discrete(1)]);
 
     let mut singles: Vec<_> = (0..B)
         .map(|_| {
@@ -31,15 +29,9 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
     assert_eq!(batched.noise_mode(), BatchedNoiseMode::Shared);
     batched.reset_broadcast(&frames, &ctx_actions, Some(888)).unwrap();
 
-    let step_actions = [disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 0, 1, 2])];
     let nms = nms_conf(0.05);
-
-    for (t, acts) in step_actions.iter().enumerate() {
-        let bs = if t == 0 {
-            batched.step_batch(acts).unwrap()
-        } else {
-            batched.step_batch_latents(acts).unwrap()
-        };
+    for (t, acts) in [disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 0, 1, 2])].iter().enumerate() {
+        let bs = if t == 0 { batched.step_batch(acts) } else { batched.step_batch_latents(acts) }.unwrap();
         let (b_rew, b_dp, b_done) =
             (bs.rewards().unwrap().unwrap(), bs.done_probs().unwrap().unwrap(), bs.dones().unwrap().unwrap());
         let b_dets = batched
@@ -47,22 +39,20 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
             .unwrap();
         assert_eq!(b_dets.len(), B);
         assert!(if t == 0 { bs.frame_images().unwrap().len() == B } else { bs.frames.is_none() });
-
         for br in 0..B {
             let ss = singles[br].step(&acts[br]).unwrap();
-            assert_close(&bs.raw_latents.narrow(0, br, 1).unwrap(), &ss.raw_latent, 1e-4, 1e-4, "raw_latent");
+            close(&row0(&bs.raw_latents, br), &ss.raw_latent, 1e-4, "raw_latent");
             if let Some(ref bf) = bs.frames {
-                assert_close(&bf.narrow(0, br, 1).unwrap(), &ss.frame, 1e-4, 1e-4, "frame");
+                close(&row0(bf, br), &ss.frame, 1e-4, "frame");
             }
             assert!(
                 (b_rew[br] - ss.reward().unwrap().unwrap()).abs() < 1e-4
                     && (b_dp[br] - ss.done_prob().unwrap().unwrap()).abs() < 1e-4
                     && b_done[br] == ss.done().unwrap().unwrap()
             );
-            assert_close(
-                &bs.future_pyramid.as_ref().unwrap().f3.narrow(0, br, 1).unwrap(),
+            close(
+                &row0(&bs.future_pyramid.as_ref().unwrap().f3, br),
                 &ss.future_pyramid.as_ref().unwrap().f3,
-                1e-4,
                 1e-4,
                 "f3",
             );
@@ -84,26 +74,20 @@ fn batched_omni_cpu_parity_shared_crn_independent_select_and_latent() {
             (st.memory.as_ref().unwrap(), pre.memory.as_ref().unwrap(), "sel mem"),
             (&st.last_future.as_ref().unwrap().f3, &pre.last_future.as_ref().unwrap().f3, "sel f3"),
         ] {
-            assert_close(&got.narrow(0, dst, 1).unwrap(), &want.narrow(0, src, 1).unwrap(), 0.0, 0.0, lbl);
+            assert_close(&row0(got, dst), &row0(want, src), 0.0, 0.0, lbl);
         }
     }
 
     batched.reset_from_rollout_state(&singles[0].fork_state()).unwrap();
     batched.set_noise_mode(BatchedNoiseMode::Independent);
     let ind = batched.step_batch_latents(&vec![Action::Discrete(1); B]).unwrap();
-    assert!(
-        tensor_max_abs(&ind.raw_latents.narrow(0, 0, 1).unwrap(), &ind.raw_latents.narrow(0, 1, 1).unwrap())
-            > 1e-4
-    );
+    assert!(tensor_max_abs(&row0(&ind.raw_latents, 0), &row0(&ind.raw_latents, 1)) > 1e-4);
 
     let mut lat_bat = batched_eng(make_tiny_latent_model(509), 2, 1, false, 33);
     lat_bat.reset_broadcast(&test_images(128, 128, &[3, 4]), &[], Some(33)).unwrap();
     let lstep = lat_bat.step_batch_latents(&disc_acts(&[0, 2])).unwrap();
     assert!(lstep.frames.is_none() && lstep.raw_latents.dims() == [2, 4, 32, 32]);
-    assert_eq!(
-        lat_bat.decode_latents(&lstep.raw_latents.narrow(0, 1, 1).unwrap()).unwrap().dims(),
-        [1, 3, 128, 128]
-    );
+    assert_eq!(lat_bat.decode_latents(&row0(&lstep.raw_latents, 1)).unwrap().dims(), [1, 3, 128, 128]);
 
     for bad in [Tensor::zeros([6, 32, 32]), Tensor::zeros([2, 6, 32, 32]), Tensor::zeros([1, 3, 32, 32])] {
         assert!(batched.reset_tensor_broadcast(bad, None).is_err());
@@ -122,7 +106,6 @@ fn gpu_batched_omni_parity_and_plan_replays() {
     let _gpu_guard = gpu_plan_lock();
     const B: usize = 4;
     let cpu_model = make_tiny_model(disc_act(4), 2, 8, false, 601);
-    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 2);
     let (mut cpu_eng, mut gpu_eng) = (
         batched_eng(cpu_model.clone_weights().unwrap(), B, 2, false, 909),
         batched_eng(clone_eval_on(&cpu_model, dev, DType::F32), B, 2, false, 909),
@@ -139,13 +122,12 @@ fn gpu_batched_omni_parity_and_plan_replays() {
     ];
     for (t, acts) in seq.iter().enumerate() {
         let (sc, sg) = (cpu_eng.step_batch_latents(acts).unwrap(), gpu_eng.step_batch_latents(acts).unwrap());
-        assert_close(&sg.raw_latents, &sc.raw_latents, 6e-3, 6e-3, &format!("bat step {t}"));
-        assert_close(
-            &sg.future_pyramid.as_ref().unwrap().f3,
-            &sc.future_pyramid.as_ref().unwrap().f3,
+        pairs_close(
+            &[
+                (&sg.raw_latents, &sc.raw_latents, &format!("bat step {t}")),
+                (&sg.future_pyramid.as_ref().unwrap().f3, &sc.future_pyramid.as_ref().unwrap().f3, "f3"),
+            ],
             6e-3,
-            6e-3,
-            "f3",
         );
         assert!(
             sg.rewards()
@@ -160,18 +142,17 @@ fn gpu_batched_omni_parity_and_plan_replays() {
 
     cpu_eng.select_branches(&[3, 1, 0, 3]).unwrap();
     gpu_eng.select_branches(&[3, 1, 0, 3]).unwrap();
-    assert_close(&gpu_eng.state().context, &cpu_eng.state().context, 6e-3, 6e-3, "select ctx");
-    assert_close(
+    close(&gpu_eng.state().context, &cpu_eng.state().context, 6e-3, "select ctx");
+    close(
         &gpu_eng.step_batch_latents(&seq[0]).unwrap().raw_latents,
         &cpu_eng.step_batch_latents(&seq[0]).unwrap().raw_latents,
-        8e-3,
         8e-3,
         "post-select",
     );
     assert_eq!(gpu_eng.plan_replays(), 3);
 
     let _ng = no_grad();
-    let cfg = sample_cfg.with_color_feedback(true);
+    let cfg = SampleConfig::new(OdeSolver::Euler, 2).with_color_feedback(true);
     let before = gpu_eng.plan_replays();
     for acts in &seq[..3] {
         let prev = gpu_eng.state().context.clone();

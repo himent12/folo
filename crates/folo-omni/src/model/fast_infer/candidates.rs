@@ -272,7 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn class_cutoffs_preserve_inclusive_scores_and_head_specific_ranking() {
+    fn candidate_decode_eligibility_dfl_margin_and_errors() {
+        use super::{decode_one_image_records as dec, supports_candidate_config as eligible};
+        use folo_vision::nms::NmsKind;
+
         let records =
             [make_record(1, 1, 0.125, 0., 0., 1., 1.), make_record(0, 0, 0.75, 0., 0., 1., 1.)].concat();
         let mut nms = NmsConfig {
@@ -282,68 +285,50 @@ mod tests {
             conf_inclusive: true,
             ..Default::default()
         };
-        assert!(super::supports_candidate_config(&nms, 0.0, None));
-        let o2m = super::decode_one_image_records(&records, HeadMode::O2m, &nms, 0);
+        assert!(eligible(&nms, 0.0, None));
+        let o2m = dec(&records, HeadMode::O2m, &nms, 0);
         assert!(o2m.len() == 1 && (o2m[0].class, o2m[0].score) == (1, 0.125));
-        assert!(super::decode_one_image_records(&records, HeadMode::O2o, &nms, 0).is_empty());
+        assert!(dec(&records, HeadMode::O2o, &nms, 0).is_empty());
         nms.conf_inclusive = false;
-        assert!(super::decode_one_image_records(&records, HeadMode::O2m, &nms, 0).is_empty());
+        assert!(dec(&records, HeadMode::O2m, &nms, 0).is_empty());
         nms.max_det = 2;
         let recs2 = [make_record(2, 2, 0.6, 0., 0., 1., 1.), make_record(1, 1, 0.2, 0., 0., 1., 1.)].concat();
-        assert_eq!(super::decode_one_image_records(&recs2, HeadMode::O2o, &nms, 0).len(), 2);
-    }
+        assert_eq!(dec(&recs2, HeadMode::O2o, &nms, 0).len(), 2);
 
-    #[test]
-    fn unsupported_class_cutoffs_stay_on_the_reference_path() {
         for threshold in [0., f32::from_bits(2), -0.1, 1.1, f32::INFINITY, f32::NAN] {
-            assert!(!super::supports_candidate_config(
-                &NmsConfig::default().with_per_class_conf([(1, threshold)].into()),
-                0.5,
-                None
-            ));
+            assert!(!eligible(&NmsConfig::default().with_per_class_conf([(1, threshold)].into()), 0.5, None));
         }
-    }
 
-    #[test]
-    fn quality_replay_uses_only_eager_compatible_score_math() {
-        use super::supports_candidate_config as eligible;
-        use folo_vision::nms::NmsKind;
         let head = Some(HeadMode::O2m);
-        let mut nms = NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
+        let mut qnms =
+            NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
         for alpha in [0.01, 0.99, 1.0] {
-            assert!(!eligible(&nms, alpha, head) && eligible(&nms, alpha, None));
+            assert!(!eligible(&qnms, alpha, head) && eligible(&qnms, alpha, None));
         }
         for alpha in [-1.0, f32::NAN, f32::INFINITY, 1.1] {
-            assert!(!eligible(&nms, alpha, None));
+            assert!(!eligible(&qnms, alpha, None));
         }
-        assert!(eligible(&NmsConfig::default(), 0.01, None) && eligible(&nms, 0.5, head));
+        assert!(eligible(&NmsConfig::default(), 0.01, None) && eligible(&qnms, 0.5, head));
         assert!(!eligible(&NmsConfig { conf: f32::MIN_POSITIVE.sqrt(), ..Default::default() }, 0.5, head));
-        nms.conf_inclusive = true;
-        assert!(!eligible(&nms, 0.5, head) && eligible(&nms, 0.0, head));
-        nms.conf_inclusive = false;
+        qnms.conf_inclusive = true;
+        assert!(!eligible(&qnms, 0.5, head) && eligible(&qnms, 0.0, head));
+        qnms.conf_inclusive = false;
         for kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
-            nms.nms_kind = kind;
-            assert!(!eligible(&nms, 0.5, head) && eligible(&nms, 0.5, Some(HeadMode::O2o)));
+            qnms.nms_kind = kind;
+            assert!(!eligible(&qnms, 0.5, head) && eligible(&qnms, 0.5, Some(HeadMode::O2o)));
         }
-    }
 
-    #[test]
-    fn decode_one_image_records_applies_dfl_margin_near_borders() {
-        let records =
+        let m_recs =
             [make_record(0, 1, 0.9, -3., -2., 6., 7.), make_record(1, 0, 0.8, 0., 0., 5., 5.)].concat();
-        let dets = super::decode_one_image_records(
-            &records,
-            HeadMode::O2m,
-            &NmsConfig { conf: 0.25, iou: 0.5, ..Default::default() },
-            4,
+        let dets = dec(&m_recs, HeadMode::O2m, &NmsConfig { conf: 0.25, iou: 0.5, ..Default::default() }, 4);
+        assert_eq!(
+            (dets.len(), dets[0].bbox, dets[1].bbox),
+            (
+                2,
+                folo_vision::boxes::Xyxy::new(1.0, 2.0, 2.0, 3.0),
+                folo_vision::boxes::Xyxy::new(2.25, 2.25, 2.75, 2.75)
+            )
         );
-        assert_eq!(dets.len(), 2);
-        assert_eq!(dets[0].bbox, folo_vision::boxes::Xyxy::new(1.0, 2.0, 2.0, 3.0));
-        assert_eq!(dets[1].bbox, folo_vision::boxes::Xyxy::new(2.25, 2.25, 2.75, 2.75));
-    }
-
-    #[test]
-    fn decode_candidate_records_host_rejects_mismatched_len() {
         assert!(
             decode_candidate_records_host(&[0u32; 5], 1, 8, 1, HeadMode::O2m, &NmsConfig::default(), 0)
                 .is_err()

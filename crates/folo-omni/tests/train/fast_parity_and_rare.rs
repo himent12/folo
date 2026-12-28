@@ -2,24 +2,12 @@
 //! subset decoder, zero-clone validation, BPTT/SF resume, GPU fused det & deferred `grad_accum`)
 //! and `rare_class_oversample` + `run_steps` / skipped-step tests.
 
-use std::sync::Arc;
-
-use folo_api::OmniTrainMode;
-use folo_core::rng::Rng;
-use folo_core::{Device, Tensor};
 use folo_data::Split;
-use folo_data::world::{FrameBox, SequenceLoader, SequenceLoaderConfig, WorldDataset, render_object_mask};
-use folo_nn::Module;
-use folo_omni::{OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer, build_object_weight_map};
-use folo_test_support::TestDir;
-use folo_world::{OdeSolver, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvaluator};
+use folo_data::world::{SequenceLoader, SequenceLoaderConfig, render_object_mask};
+use folo_world::{RolloutEngine, WorldEvalConfig, WorldEvaluator};
 
-use crate::{
-    assert_param_grads_nonzero, clean_obj_cfg, common, corrupt_tensor_nan, imbalanced_world_ds, joint_cfg,
-    joint_step_opt, make_arena_train_val_ds, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model,
-    new_vision_tr, new_world_tr, perturb_zero_inits, run_until_epoch, seq_loader_cfg, tensor_bits_map,
-    tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg,
-};
+use crate::prelude::*;
+use crate::{common, set_fields, *};
 
 #[test]
 fn split_neck_roi_and_clean_row_reuse_parity() {
@@ -112,34 +100,28 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
     ];
     for &lm in &[-4.0f32, 0.0, 4.0] {
         let step = |cp: f32, tw: f32| {
-            OmniObjective::new(OmniObjectiveConfig {
-                t_zero_prob: 0.0,
-                logit_mean: lm,
-                logit_std: 0.8,
-                context_noise_prob: 0.25,
-                cfg_drop_prob: 0.1,
-                future_feat_weight: 0.25,
-                future_det_weight: 0.2,
-                temporal_corrupt_prob: cp,
-                temporal_det_weight: tw,
-                ..OmniObjectiveConfig::default()
-            })
-            .unwrap()
-            .compute_joint_step(
-                &model,
-                None,
-                &x1,
-                &ctx,
-                &act,
-                Some(&rew),
-                Some(&done),
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(524),
-            )
-            .unwrap()
-            .0
+            let cfg = set_fields!(OmniObjectiveConfig::default();
+                t_zero_prob = 0.0, logit_mean = lm, logit_std = 0.8, context_noise_prob = 0.25,
+                cfg_drop_prob = 0.1, future_feat_weight = 0.25, future_det_weight = 0.2,
+                temporal_corrupt_prob = cp, temporal_det_weight = tw,
+            );
+            OmniObjective::new(cfg)
+                .unwrap()
+                .compute_joint_step(
+                    &model,
+                    None,
+                    &x1,
+                    &ctx,
+                    &act,
+                    Some(&rew),
+                    Some(&done),
+                    Some(&boxes),
+                    Some(&boxes),
+                    Some(&mem),
+                    &mut Rng::seed(524),
+                )
+                .unwrap()
+                .0
         };
         let rl = step(0.0, 0.0);
         for &cp in &[0.0f32, 0.5, 1.0] {
@@ -167,25 +149,16 @@ fn split_neck_roi_and_clean_row_reuse_parity() {
 }
 
 #[test]
-fn zero_clone_validation_matches_world_evaluator_with_one_context_frame() {
-    check_zero_clone_validation(1, SampleConfig::new(OdeSolver::Euler, 2));
-}
-
-#[test]
-fn zero_clone_validation_matches_world_evaluator_with_two_context_frames() {
-    check_zero_clone_validation(2, SampleConfig::new(OdeSolver::Euler, 2));
-}
-
-#[test]
-fn zero_clone_validation_scores_corrected_pixels() {
-    let sample =
-        SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_color_feedback(true);
-    check_zero_clone_validation(2, sample);
-    check_zero_clone_validation(2, sample.with_color_feedback(false).with_motion_feedback(true));
-}
-
-#[test]
-fn latent_training_rejects_color_feedback_even_without_validation() {
+fn zero_clone_validation_parity_and_latent_color_feedback_guard() {
+    let cf = SampleConfig::new(OdeSolver::Euler, 1).with_context_noise_level(0.5).with_color_feedback(true);
+    for (ctx_len, sample) in [
+        (1, SampleConfig::new(OdeSolver::Euler, 2)),
+        (2, SampleConfig::new(OdeSolver::Euler, 2)),
+        (2, cf),
+        (2, cf.with_color_feedback(false).with_motion_feedback(true)),
+    ] {
+        check_zero_clone_validation(ctx_len, sample);
+    }
     let mut cfg = joint_cfg(1, 2, 535);
     let model = crate::tiny_latent_arena_cfg();
     cfg.validate(&model).unwrap();
@@ -195,18 +168,9 @@ fn latent_training_rejects_color_feedback_even_without_validation() {
 }
 
 fn check_zero_clone_validation(ctx_len: usize, sample: SampleConfig) {
-    // Three validation episodes exercise the partial last batch. Keep the
-    // full three-step reference rollout even with two context frames.
     let vdir = TestDir::new("omni-fast-val-ds");
     let (v_tr, v_va) = make_arena_train_val_ds(&vdir, 6, 4, 531);
-    let cfg = OmniTrainConfig {
-        use_ema: true,
-        val_every: 1,
-        val_episodes: 3,
-        val_horizon: 3,
-        sample,
-        ..joint_cfg(1, 2, 535)
-    };
+    let cfg = set_fields!(joint_cfg(1, 2, 535); use_ema = true, val_every = 1, val_episodes = 3, val_horizon = 3, sample = sample);
     let mut tr = new_world_tr(
         tiny_arena_model_cfg(ctx_len, 0),
         532 + ctx_len as u64,
@@ -216,63 +180,43 @@ fn check_zero_clone_validation(ctx_len: usize, sample: SampleConfig) {
         None,
     )
     .unwrap();
-    let got = tr.train_epoch(0, None).unwrap().unwrap().val_psnr_1step.unwrap();
+    let got = run_epoch(&mut tr, 0).val_psnr_1step.unwrap();
     assert!(tr.model().is_training());
     let ev = tr.ema_model().unwrap().clone_weights().unwrap();
     ev.eval();
     let mut eng = RolloutEngine::new(ev, cfg.sample, cfg.seed ^ 0xE7A1).unwrap();
-    let want = WorldEvaluator::evaluate_dataset(
-        &mut eng,
-        v_va.as_ref(),
-        &WorldEvalConfig {
-            sample: cfg.sample,
-            horizon: 3,
-            max_episodes: 3,
-            counterfactual_pairs: 0,
-            counterfactual_horizon: 1,
-            entity_color_tol: 36,
-            seed: cfg.seed ^ 0xE7A2,
-            ..WorldEvalConfig::default()
-        },
-    )
-    .unwrap()
-    .report
-    .psnr_1step
-    .unwrap();
+    let wcfg = set_fields!(WorldEvalConfig::default();
+        sample = cfg.sample, horizon = 3, max_episodes = 3, counterfactual_pairs = 0,
+        counterfactual_horizon = 1, entity_color_tol = 36, seed = cfg.seed ^ 0xE7A2,
+    );
+    let want =
+        WorldEvaluator::evaluate_dataset(&mut eng, v_va.as_ref(), &wcfg).unwrap().report.psnr_1step.unwrap();
     assert!((got - want).abs() < 1e-4, "ctx={ctx_len}: {got} vs {want}");
 }
 
 #[test]
-fn bptt_live_prev_n3_self_forcing_resume() {
-    check_self_forcing_resume(2, 1);
-}
-
-#[test]
-fn multi_step_self_forcing_resume() {
-    check_self_forcing_resume(1, 2);
+fn bptt_and_multi_step_self_forcing_resume_and_grad_accum_max() {
+    for (bptt_steps, sf_steps) in [(2, 1), (1, 2)] {
+        check_self_forcing_resume(bptt_steps, sf_steps);
+    }
+    let gdir = TestDir::new("omni-ga-max");
+    let (gds, _, gmcfg) = make_tiny_vision_ds(&gdir, 2, 32, 561);
+    let cfg = OmniTrainConfig { grad_accum_steps: usize::MAX, ..vision_cfg(1, 4, 563) };
+    let mut gtr = new_vision_tr(gmcfg, 562, gds, None, cfg, None).unwrap();
+    assert_eq!(gtr.batches_per_epoch(), 1);
+    let grep = run_epoch(&mut gtr, 0);
+    assert!(grep.steps_completed == 1 && grep.train_loss.is_finite());
 }
 
 fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
     let mcfg = tiny_arena_model_cfg(2, 8).with_predictive_fusion(true).with_reward_done(true);
-    let bdir = TestDir::new("omni-bptt-sf-ds");
+    let (bdir, rb) = (TestDir::new("omni-bptt-sf-ds"), TestDir::new("omni-bptt-sf-run"));
     let bds = make_arena_world_ds(&bdir, 1, 5, true, 541);
-    let rb = TestDir::new("omni-bptt-sf-run");
-    let batch_size = if sf_steps >= 2 { 3 } else { 2 };
-    let cfg = OmniTrainConfig {
-        weight_decay: 1e-2,
-        use_ema: true,
-        bptt_steps,
-        self_forcing_prob: 1.0,
-        self_forcing_steps: sf_steps,
-        self_forcing_ramp_epochs: 0,
-        objective: OmniObjectiveConfig {
-            t_zero_prob: 0.25,
-            context_noise_prob: 0.25,
-            temporal_corrupt_prob: 0.5,
-            ..OmniObjectiveConfig::default()
-        },
-        ..joint_cfg(2, batch_size, 542)
-    };
+    let cfg = set_fields!(joint_cfg(2, if sf_steps >= 2 { 3 } else { 2 }, 542);
+        weight_decay = 1e-2, use_ema = true, bptt_steps = bptt_steps, self_forcing_prob = 1.0,
+        self_forcing_steps = sf_steps, self_forcing_ramp_epochs = 0,
+        objective.t_zero_prob = 0.25, objective.context_noise_prob = 0.25, objective.temporal_corrupt_prob = 0.5,
+    );
     let mut ta = new_world_tr(mcfg.clone(), 543, bds.clone(), None, cfg.clone(), None).unwrap();
     let sa = ta.run(None, None).unwrap();
     let mut tb1 = new_world_tr(mcfg, 543, bds.clone(), None, cfg, Some(&rb)).unwrap();
@@ -284,28 +228,14 @@ fn check_self_forcing_resume(bptt_steps: usize, sf_steps: usize) {
         OmniTrainer::resume(rb.path().join("weights/last.folo"), bds, None, Some(rb.path().to_path_buf()))
             .unwrap();
     let sb2 = tb2.run(None, None).unwrap();
-    assert!(tb2.self_forcing_replacements() > 0);
-    assert_eq!(ta.self_forcing_replacements(), tb1_sf + tb2.self_forcing_replacements());
-    assert_eq!(sa.final_train_loss.total.to_bits(), sb2.final_train_loss.total.to_bits());
-    assert_eq!(sa.final_train_loss.det.to_bits(), sb2.final_train_loss.det.to_bits());
-}
-
-#[test]
-fn grad_accum_max_does_not_overflow() {
-    let gdir = TestDir::new("omni-ga-max");
-    let (gds, _, gmcfg) = make_tiny_vision_ds(&gdir, 2, 32, 561);
-    let mut gtr = new_vision_tr(
-        gmcfg,
-        562,
-        gds,
-        None,
-        OmniTrainConfig { grad_accum_steps: usize::MAX, ..vision_cfg(1, 4, 563) },
-        None,
-    )
-    .unwrap();
-    assert_eq!(gtr.batches_per_epoch(), 1);
-    let grep = gtr.train_epoch(0, None).unwrap().unwrap();
-    assert!(grep.steps_completed == 1 && grep.train_loss.is_finite());
+    assert!(
+        tb2.self_forcing_replacements() > 0
+            && ta.self_forcing_replacements() == tb1_sf + tb2.self_forcing_replacements()
+    );
+    assert_eq!(
+        (sa.final_train_loss.total.to_bits(), sa.final_train_loss.det.to_bits()),
+        (sb2.final_train_loss.total.to_bits(), sb2.final_train_loss.det.to_bits())
+    );
 }
 
 #[test]
@@ -330,28 +260,16 @@ fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
         vec![mk_box(2, 0.5, 0.6, 0.20, 0.20)],
         vec![],
     ];
-    let obj = OmniObjective::new(OmniObjectiveConfig {
-        t_zero_prob: 0.0,
-        logit_mean: 0.0,
-        logit_std: 1.0,
-        temporal_corrupt_prob: 0.5,
-        ..clean_obj_cfg()
-    })
+    let obj = OmniObjective::new(set_fields!(clean_obj_cfg();
+        t_zero_prob = 0.0, logit_mean = 0.0, logit_std = 1.0, temporal_corrupt_prob = 0.5,
+    ))
     .unwrap();
-    let lc = joint_step_opt(&obj, &model_cpu, None, &x1, &cx, &act, Some(&boxes), Some(&mem), 554).unwrap();
-    let mv = |t: &Tensor| t.to_device(gpu_dev).unwrap();
-    let lg = joint_step_opt(
-        &obj,
-        &model_gpu,
-        None,
-        &mv(&x1),
-        &mv(&cx),
-        &mv(&act),
-        Some(&boxes),
-        Some(&mv(&mem)),
-        554,
-    )
-    .unwrap();
+    let step_on = |m: &FoloOmniModel, dev: Device| {
+        let mv = |t: &Tensor| t.to_device(dev).unwrap();
+        joint_step_opt(&obj, m, None, &mv(&x1), &mv(&cx), &mv(&act), Some(&boxes), Some(&mv(&mem)), 554)
+            .unwrap()
+    };
+    let (lc, lg) = (step_on(&model_cpu, Device::Cpu), step_on(&model_gpu, gpu_dev));
     for (a, b) in [
         (lc.total_value, lg.total_value),
         (lc.flow, lg.flow),
@@ -365,19 +283,11 @@ fn gpu_fused_det_loss_parity_and_deferred_grad_accum_smoke() {
 
     let ds_dir = TestDir::new("omni-gpu-accum-ds");
     let (tr_ds, va_ds) = make_arena_train_val_ds(&ds_dir, 4, 4, 555);
-    let cfg = OmniTrainConfig {
-        grad_accum_steps: 2,
-        use_ema: true,
-        amp: ctx.caps().shader_f16,
-        bptt_steps: 2,
-        self_forcing_prob: 1.0,
-        self_forcing_ramp_epochs: 0,
-        val_every: 1,
-        val_episodes: 2,
-        val_horizon: 2,
-        device: gpu_dev,
-        ..joint_cfg(2, 2, 556)
-    };
+    let cfg = set_fields!(joint_cfg(2, 2, 556);
+        grad_accum_steps = 2, use_ema = true, amp = ctx.caps().shader_f16, bptt_steps = 2,
+        self_forcing_prob = 1.0, self_forcing_ramp_epochs = 0, val_every = 1, val_episodes = 2,
+        val_horizon = 2, device = gpu_dev,
+    );
     let sum =
         OmniTrainer::new_world(model_gpu, tr_ds, Some(va_ds), cfg, None).unwrap().run(None, None).unwrap();
     assert!(
@@ -432,17 +342,14 @@ fn rare_class_oversample_loader_windows_and_worker_determinism() {
     let loader_wins = |d: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig| {
         SequenceLoader::new(d, cfg).unwrap().windows_per_epoch()
     };
-    let l1 = SequenceLoader::new(ds.clone(), base_cfg.clone()).unwrap();
-    let l4a = SequenceLoader::new(
-        ds.clone(),
-        SequenceLoaderConfig { rare_class_oversample: 4, ..base_cfg.clone() },
-    )
-    .unwrap();
-    let l4p = SequenceLoader::new(
-        ds,
-        SequenceLoaderConfig { rare_class_oversample: 4, workers: 4, ..base_cfg.clone() },
-    )
-    .unwrap();
+    let mk_l = |ros: usize, workers: usize| {
+        SequenceLoader::new(
+            ds.clone(),
+            SequenceLoaderConfig { rare_class_oversample: ros, workers, ..base_cfg.clone() },
+        )
+        .unwrap()
+    };
+    let (l1, l4a, l4p) = (mk_l(1, 0), mk_l(4, 0), mk_l(4, 4));
     let count_wins = |l: &SequenceLoader| {
         let (mut tot, mut ped, mut cyc) = (0usize, 0usize, 0usize);
         for b in l.epoch(0) {
@@ -546,14 +453,10 @@ fn rare_class_oversample_batch_count_and_bit_exact_resume() {
 #[test]
 fn rare_class_run_steps_matches_epoch_with_accumulation_and_self_forcing() {
     let (tds, mcfg) = rare_class_fixture();
-    let ga_cfg = OmniTrainConfig {
-        grad_accum_steps: 2,
-        self_forcing_prob: 0.5,
-        self_forcing_steps: 1,
-        warmup_epochs: 0.0,
-        self_forcing_ramp_epochs: 0,
-        ..rare_class_config(4, 1)
-    };
+    let ga_cfg = set_fields!(rare_class_config(4, 1);
+        grad_accum_steps = 2, self_forcing_prob = 0.5, self_forcing_steps = 1,
+        warmup_epochs = 0.0, self_forcing_ramp_epochs = 0,
+    );
     let mut tr_ep = new_world_tr(mcfg.clone(), 9, tds.clone(), None, ga_cfg.clone(), None).unwrap();
     let mut tr_st = new_world_tr(mcfg, 9, tds, None, ga_cfg, None).unwrap();
     let ep_r = tr_ep.train_epoch(0, None).unwrap().unwrap();

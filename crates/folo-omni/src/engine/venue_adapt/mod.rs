@@ -33,9 +33,7 @@ pub use photometric::{VenueColorCalibrator, VenueColorProfile};
 
 use super::helpers::{self, validate_rgb24_image as validate_rgb_image};
 use super::{OmniModel, cast_dtype_device, check_tensor_spec, to_cpu_f32_vec};
-use crate::error::{
-    OmniError, Result, builder_setters, check_nonneg_f32, check_pos_f32, check_range_usize, ensure_omni,
-};
+use crate::error::{OmniError, Result, builder_setters, check_fields, ensure_omni, pub_accessors};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniNeckFeatures};
 
@@ -99,16 +97,18 @@ impl VenueAdaptConfig {
     /// Validate all hyperparameter bounds and finiteness invariants.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "VenueAdaptConfig";
-        check_range_usize(C, "steps", self.steps, 1, MAX_ADAPT_STEPS)?;
-        check_range_usize(C, "batch_size", self.batch_size, 1, MAX_ADAPT_BATCH_SIZE)?;
-        check_pos_f32(C, "lr", self.lr)?;
-        check_nonneg_f32(C, "anchor_l2", self.anchor_l2)?;
+        check_fields!(
+            self,
+            C,
+            range: [(steps, 1, MAX_ADAPT_STEPS), (batch_size, 1, MAX_ADAPT_BATCH_SIZE)],
+            pos: [lr, max_grad_norm],
+            nonneg: [anchor_l2],
+        );
         ensure_omni!(
             self.min_conf_margin.is_finite() && (0.0..0.5).contains(&self.min_conf_margin),
             "{C}: min_conf_margin ({}) must be finite in [0.0, 0.5)",
             self.min_conf_margin
         );
-        check_pos_f32(C, "max_grad_norm", self.max_grad_norm)?;
         Ok(())
     }
 
@@ -228,14 +228,11 @@ impl NormAffineSnapshot {
         Ok(())
     }
 
-    /// Number of captured `GroupNorm` affine parameter tensors.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// True if no `GroupNorm` affine parameter tensors were captured.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub_accessors! {
+        /// Number of captured `GroupNorm` affine parameter tensors.
+        call len => entries.len() -> usize;
+        /// True if no `GroupNorm` affine parameter tensors were captured.
+        call is_empty => entries.is_empty() -> bool;
     }
 }
 
@@ -782,82 +779,76 @@ mod tests {
     use crate::test_util::{make_img, tiny_disc_cfg};
 
     #[test]
-    fn collect_group_norm_affine_params_respects_adapt_dynamics_scope() {
+    fn group_norm_scope_calibrator_lut_and_weighted_entropy_guards() {
+        // 1. adapt_dynamics scope.
         let model = FoloOmniModel::new(tiny_disc_cfg(3), &mut Rng::seed(701)).unwrap();
-        let perc = collect_group_norm_affine_params(&model, false);
-        let with_dyn = collect_group_norm_affine_params(&model, true);
-
-        assert!(!perc.is_empty());
-        assert!(with_dyn.len() > perc.len());
+        let (perc, with_dyn) =
+            (collect_group_norm_affine_params(&model, false), collect_group_norm_affine_params(&model, true));
+        assert!(!perc.is_empty() && with_dyn.len() > perc.len());
         assert!(perc.iter().all(|(n, _)| {
             (n.starts_with("encoder.") || n.starts_with("neck."))
                 && (n.ends_with(".weight") || n.ends_with(".bias"))
         }));
-        assert!(with_dyn.iter().any(|(n, _)| n.starts_with("dynamics.down.")));
-        assert!(with_dyn.iter().any(|(n, _)| n.starts_with("dynamics.mid.")));
-        assert!(with_dyn.iter().all(|(n, _)| {
-            !n.starts_with("dynamics.up.")
-                && !n.starts_with("dynamics.out_norm.")
-                && !n.starts_with("detect_head.")
-                && !n.starts_with("object_prior.")
-                && !n.starts_with("future_adapter.")
-                && !n.starts_with("predictive_gate.")
-        }));
+        assert!(
+            with_dyn.iter().any(|(n, _)| n.starts_with("dynamics.down."))
+                && with_dyn.iter().any(|(n, _)| n.starts_with("dynamics.mid."))
+        );
+        let excluded = [
+            "dynamics.up.",
+            "dynamics.out_norm.",
+            "detect_head.",
+            "object_prior.",
+            "future_adapter.",
+            "predictive_gate.",
+        ];
+        assert!(with_dyn.iter().all(|(n, _)| !excluded.iter().any(|p| n.starts_with(p))));
+        let (sp, sd) = (
+            NormAffineSnapshot::capture(&model, false).unwrap(),
+            NormAffineSnapshot::capture(&model, true).unwrap(),
+        );
+        assert_eq!((sp.len(), sd.len(), sp.is_empty()), (perc.len(), with_dyn.len(), false));
 
-        let snap_perc = NormAffineSnapshot::capture(&model, false).unwrap();
-        let snap_dyn = NormAffineSnapshot::capture(&model, true).unwrap();
-        assert_eq!(snap_perc.len(), perc.len());
-        assert_eq!(snap_dyn.len(), with_dyn.len());
-        assert!(!snap_perc.is_empty());
-    }
-
-    #[test]
-    fn calibrator_identity_and_flat_channel_lut_exactness() {
+        // 2. Calibrator identity & flat channel LUT exactness.
         let frames = vec![make_img(1), make_img(2)];
         let prof = VenueColorProfile::from_frames(&frames).unwrap();
         let id = VenueColorCalibrator::fit(prof, &frames, 1.0, 2.0).unwrap();
-        assert_eq!(id.gain(), [1.0, 1.0, 1.0]);
-        assert_eq!(id.bias(), [0.0, 0.0, 0.0]);
+        assert_eq!((id.gain(), id.bias()), ([1.0; 3], [0.0; 3]));
         for f in &frames {
             assert_eq!(id.apply(f).unwrap(), *f);
         }
-
         for b in 0..=255u8 {
-            let flat = Image::new(8, 8, [b, b, b]);
-            let flat_cal = VenueColorCalibrator::fit(
+            let flat = Image::new(8, 8, [b; 3]);
+            let fc = VenueColorCalibrator::fit(
                 VenueColorProfile::neutral(),
                 std::slice::from_ref(&flat),
                 1.0,
                 3.0,
             )
             .unwrap();
-            assert_eq!(flat_cal.gain(), [1.0, 1.0, 1.0]);
-            assert!(flat_cal.bias().iter().all(|v| v.is_finite()));
-            let shifted = flat_cal.apply(&flat).unwrap();
-            assert_eq!(shifted.pixel(0, 0), [128, 128, 128], "flat byte {b} did not map to exact 128");
+            assert!(fc.gain() == [1.0; 3] && fc.bias().iter().all(|v| v.is_finite()));
+            assert_eq!(fc.apply(&flat).unwrap().pixel(0, 0), [128; 3]);
         }
-    }
 
-    #[test]
-    fn weighted_binary_entropy_handles_all_below_margin_zero_margin_and_non_finite_logits() {
-        let low_logits = Tensor::full([1, 3, 16], -4.6).requires_grad_();
-        let ent_soft = weighted_binary_entropy(&low_logits, 0.05).unwrap();
-        let ent_unweighted = weighted_binary_entropy(&low_logits, 0.0).unwrap();
-        let v_soft = ent_soft.to_vec::<f32>().unwrap()[0];
-        let v_unw = ent_unweighted.to_vec::<f32>().unwrap()[0];
-        assert!(v_soft.is_finite() && v_soft > 0.0);
-        assert!((v_soft - v_unw).abs() < 1e-5);
-        let grads = ent_soft.backward().unwrap();
-        let g = grads.get(&low_logits).unwrap().to_vec::<f32>().unwrap();
-        assert!(g.iter().all(|x| x.is_finite() && *x > 0.0));
-
-        // Non-finite logits (NaN, +Inf, -Inf) must poison entropy with NaN instead of clamping cleanly.
+        // 3. Weighted binary entropy: below-margin, zero-margin, and non-finite logit poisoning.
+        let low = Tensor::full([1, 3, 16], -4.6).requires_grad_();
+        let (es, eu) =
+            (weighted_binary_entropy(&low, 0.05).unwrap(), weighted_binary_entropy(&low, 0.0).unwrap());
+        let (vs, vu) = (es.to_vec::<f32>().unwrap()[0], eu.to_vec::<f32>().unwrap()[0]);
+        assert!(vs.is_finite() && vs > 0.0 && (vs - vu).abs() < 1e-5);
+        assert!(
+            es.backward()
+                .unwrap()
+                .get(&low)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite() && *x > 0.0)
+        );
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let poisoned = Tensor::from_slice(&[0.0f32, bad, 0.25, -0.5], [1, 2, 2]).unwrap();
+            let p = Tensor::from_slice(&[0.0f32, bad, 0.25, -0.5], [1, 2, 2]).unwrap();
             for margin in [0.0f32, 0.05] {
-                let ent = weighted_binary_entropy(&poisoned, margin).unwrap();
-                let val = ent.to_vec::<f32>().unwrap()[0];
-                assert!(val.is_nan(), "expected NaN entropy for logit={bad} margin={margin}, got {val}");
+                assert!(weighted_binary_entropy(&p, margin).unwrap().to_vec::<f32>().unwrap()[0].is_nan());
             }
         }
     }

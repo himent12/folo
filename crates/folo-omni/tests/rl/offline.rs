@@ -1,24 +1,11 @@
 //! Distilling planner returns and exporting models trained on standardized features.
-use super::{assert_close, disc_act, gpu, perturb_critic_out_weights};
-use folo_core::rng::Rng;
+use super::*;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{Device, Tensor, no_grad};
-use folo_nn::Module;
-use folo_omni::{OmniActorCritic, OmniActorCriticConfig};
 use folo_world::SymlogTwoHot;
 
 fn learner(q: bool) -> OmniActorCritic {
     let mut rng = Rng::seed(251);
-    let cfg = OmniActorCriticConfig {
-        feature_dim: 4,
-        hidden_dim: 12,
-        num_layers: 2,
-        num_critics: 2,
-        action: disc_act(3),
-        twohot: SymlogTwoHot::new(9, 2.0).unwrap(),
-        use_q_critic: q,
-        ..Default::default()
-    };
+    let cfg = set_fields!(OmniActorCriticConfig::default(); feature_dim = 4, hidden_dim = 12, num_layers = 2, num_critics = 2, action = disc_act(3), twohot = SymlogTwoHot::new(9, 2.0).unwrap(), use_q_critic = q);
     let ac = OmniActorCritic::new(cfg, &mut rng).unwrap();
     // Distinct nonzero output projections let the tests detect missing or swapped trunks.
     perturb_critic_out_weights(ac.active_critics_module(), 0.25, &mut rng);
@@ -27,10 +14,11 @@ fn learner(q: bool) -> OmniActorCritic {
 }
 
 fn samples() -> (Tensor, Tensor, Tensor) {
-    let x = Tensor::from_slice(&[0.1_f32, -1., 4., 0., -1.3, 0.2, 2., 0.1], [2, 4]).unwrap();
-    let y = Tensor::from_slice(&[0.25_f32, -1.0, 1.5, 0.1, 0.8, 0.2], [2, 3]).unwrap();
-    let w = Tensor::from_slice(&[0.75_f32, 1.25], [2]).unwrap();
-    (x, y, w)
+    (
+        t_f32(&[0.1, -1., 4., 0., -1.3, 0.2, 2., 0.1], [2, 4]),
+        t_f32(&[0.25, -1.0, 1.5, 0.1, 0.8, 0.2], [2, 3]),
+        t_f32(&[0.75, 1.25], [2]),
+    )
 }
 
 #[test]
@@ -55,35 +43,38 @@ fn complete_table_matches_per_action_cross_entropies_and_detaches_teacher() {
         .unwrap()
         .neg()
         .unwrap();
-    assert_close(&actor, &reference, 1e-6, 1e-6, "actor");
+    close(&actor, &reference, 1e-6, "actor");
     let mut total = 0.;
     for member in ac.forward_q_critic_logits(&x).unwrap() {
         for a in 0..3 {
-            let one = ac
-                .gather_action_q_logits(&member, &Tensor::from_vec(vec![a as u32; 2], [2, 1]).unwrap())
-                .unwrap();
-            let loss = ac.twohot_loss_from_logits(&one, &y.narrow(1, a, 1).unwrap(), Some(&w)).unwrap();
-            total += loss.to_vec::<f32>().unwrap()[0];
+            let one = ac.gather_action_q_logits(&member, &t_u32(&[a as u32; 2], [2, 1])).unwrap();
+            total += ac
+                .twohot_loss_from_logits(&one, &y.narrow(1, a, 1).unwrap(), Some(&w))
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()[0];
         }
     }
     assert!((critics.to_vec::<f32>().unwrap()[0] - total / 6.).abs() < 1e-5);
     let grads = actor.add(&critics).unwrap().backward().unwrap();
-    assert!(grads.get(&y).is_none() && grads.get(&w).is_none());
     assert!(
-        ac.actor.parameters().iter().chain(ac.critic_parameters().iter()).all(|p| grads.get(p).is_some())
+        grads.get(&y).is_none()
+            && grads.get(&w).is_none()
+            && ac
+                .actor
+                .parameters()
+                .iter()
+                .chain(ac.critic_parameters().iter())
+                .all(|p| grads.get(p).is_some())
+            && ac
+                .active_target_critics_module()
+                .named_tensors()
+                .iter()
+                .all(|nt| grads.get(&nt.tensor).is_none())
     );
-    assert!(
-        ac.active_target_critics_module().named_tensors().iter().all(|nt| grads.get(&nt.tensor).is_none())
-    );
-}
-
-#[test]
-fn complete_table_feature_gradients() {
-    let ac = learner(true);
-    let (x, y, w) = samples();
     grad_check_with(
         |inputs| {
-            let (a, q) = ac.distill_action_values(&inputs[0], &y, 0.4, Some(&w)).unwrap();
+            let (a, q) = ac.distill_action_values(&inputs[0], &y.detach(), 0.4, Some(&w.detach())).unwrap();
             a.add(&q)
         },
         &[x],
@@ -93,56 +84,53 @@ fn complete_table_feature_gradients() {
 }
 
 #[test]
-fn invalid_supervision_and_statistics_are_rejected() {
+fn invalid_supervision_edge_cases_and_bias_cancellation() {
     let (x, y, w) = samples();
     let ac = learner(true);
-    assert!(learner(false).distill_action_values(&x, &y, 1., None).is_err());
-    assert!(ac.distill_action_values(&x, &x, 1., None).is_err());
-    assert!(ac.distill_action_values(&x, &y, 1., Some(&y)).is_err());
-    assert!(ac.distill_action_values(&w, &y, 1., None).is_err());
-    assert!(ac.with_folded_input_normalization(&[0.; 3], &[1.; 4]).is_err());
-    assert!(ac.with_folded_input_normalization(&[f32::NAN; 4], &[1.; 4]).is_err());
+    assert!(
+        learner(false).distill_action_values(&x, &y, 1., None).is_err()
+            && ac.distill_action_values(&x, &x, 1., None).is_err()
+            && ac.distill_action_values(&x, &y, 1., Some(&y)).is_err()
+            && ac.distill_action_values(&w, &y, 1., None).is_err()
+            && ac.with_folded_input_normalization(&[0.; 3], &[1.; 4]).is_err()
+            && ac.with_folded_input_normalization(&[f32::NAN; 4], &[1.; 4]).is_err()
+    );
     for v in [0., -1., f32::NAN, f32::INFINITY, f32::from_bits(1)] {
-        assert!(ac.distill_action_values(&x, &y, v, None).is_err());
-        assert!(ac.with_folded_input_normalization(&[0.; 4], &[v; 4]).is_err());
+        assert!(
+            ac.distill_action_values(&x, &y, v, None).is_err()
+                && ac.with_folded_input_normalization(&[0.; 4], &[v; 4]).is_err()
+        );
     }
-}
 
-#[test]
-fn extreme_temperatures_shifted_returns_and_zero_weight_rows() {
-    let ac = learner(true);
-    let (x, y, _) = samples();
-    let scores = Tensor::from_slice(&[1.0, -1.0, 0.0, -1.0, 0.0, 1.0], [2, 3]).unwrap();
+    let scores = t_f32(&[1.0, -1.0, 0.0, -1.0, 0.0, 1.0], [2, 3]);
     let (r_max, _) = ac.distill_action_values(&x, &scores, 1.0, None).unwrap();
     let (large, _) =
         ac.distill_action_values(&x, &scores.mul_scalar(f32::MAX).unwrap(), f32::MAX, None).unwrap();
-    assert_close(&large, &r_max, 1e-6, 1e-6, "scaled teacher");
-
-    let gaps = Tensor::from_slice(&[0.0, 8., 0., 8., 0., 0.], [2, 3]).unwrap();
+    close(&large, &r_max, 1e-6, "scaled teacher");
+    let gaps = t_f32(&[0.0, 8., 0., 8., 0., 0.], [2, 3]);
     let (r_shift, _) = ac.distill_action_values(&x, &gaps, 1.25, None).unwrap();
     let (actual, _) =
         ac.distill_action_values(&x, &gaps.add_scalar(100_000_016.).unwrap(), 1.25, None).unwrap();
-    assert_close(&actual, &r_shift, 1e-6, 1e-6, "teacher translation invariance");
-
-    let (a, _) = ac
-        .distill_action_values(&x, &Tensor::from_vec(vec![1e35_f32; 6], [2, 3]).unwrap(), 1e-6, None)
-        .unwrap();
-    assert!(a.to_vec::<f32>().unwrap()[0].is_finite());
-    let (a0, v0) = ac
-        .distill_action_values(&x, &y, 0.5, Some(&Tensor::from_slice(&[0.0_f32; 2], [2]).unwrap()))
-        .unwrap();
+    close(&actual, &r_shift, 1e-6, "teacher translation invariance");
+    assert!(
+        ac.distill_action_values(&x, &Tensor::full([2, 3], 1e35), 1e-6, None)
+            .unwrap()
+            .0
+            .to_vec::<f32>()
+            .unwrap()[0]
+            .is_finite()
+    );
+    let (a0, v0) = ac.distill_action_values(&x, &y, 0.5, Some(&Tensor::zeros([2]))).unwrap();
     assert_eq!((a0.to_vec::<f32>().unwrap(), v0.to_vec::<f32>().unwrap()), (vec![0.0], vec![0.0]));
-}
 
-#[test]
-fn folded_export_rejects_bias_cancellation() {
-    let ac = learner(true);
-    let _ng = no_grad();
-    for nt in ac.actor.named_tensors() {
-        if nt.tensor.dims() == [12, 4] {
-            nt.tensor.copy_from(&Tensor::full([12, 4], 1.0)).unwrap();
-        } else if nt.name.ends_with(".bias") && nt.tensor.dims() == [12] {
-            nt.tensor.copy_from(&Tensor::full([12], 0.001)).unwrap();
+    {
+        let _ng = no_grad();
+        for nt in ac.actor.named_tensors() {
+            if nt.tensor.dims() == [12, 4] {
+                nt.tensor.copy_from(&Tensor::full([12, 4], 1.0)).unwrap();
+            } else if nt.name.ends_with(".bias") && nt.tensor.dims() == [12] {
+                nt.tensor.copy_from(&Tensor::full([12], 0.001)).unwrap();
+            }
         }
     }
     assert!(

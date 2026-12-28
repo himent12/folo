@@ -582,38 +582,32 @@ mod tests {
         for bad_t in [0.0f32, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e7] {
             assert!(
                 ActionForecastSampling::Sample { temperature: bad_t }.validate("test").is_err(),
-                "temperature {bad_t} must be rejected"
+                "{bad_t}"
             );
         }
-
         let tiny = ActionForecastSampling::Sample { temperature: 1e-20 };
-        let logits = Tensor::from_slice(&[0.2f32, 1.5, -0.3, 0.1, 0.9, -0.2], [2, 3]).unwrap();
-        let step_d = ActionPriorOutput::Discrete { logits }
-            .to_action_step_tensor(tiny, false, DType::F32, Some(&mut Rng::seed(7)))
-            .unwrap();
+        let step_d = ActionPriorOutput::Discrete {
+            logits: Tensor::from_slice(&[0.2f32, 1.5, -0.3, 0.1, 0.9, -0.2], [2, 3]).unwrap(),
+        }
+        .to_action_step_tensor(tiny, false, DType::F32, Some(&mut Rng::seed(7)))
+        .unwrap();
         assert_eq!(step_d.to_vec::<u32>().unwrap(), vec![1, 1]);
-
-        let cont_out = ActionPriorOutput::Continuous {
+        let step_c = ActionPriorOutput::Continuous {
             mean: Tensor::from_slice(&[0.25f32, -0.5], [1, 2]).unwrap(),
-            log_std: Tensor::from_slice(&[0.0f32, 0.0], [1, 2]).unwrap(),
-        };
-        let step_c =
-            cont_out.to_action_step_tensor(tiny, false, DType::F32, Some(&mut Rng::seed(8))).unwrap();
+            log_std: Tensor::zeros([1, 2]),
+        }
+        .to_action_step_tensor(tiny, false, DType::F32, Some(&mut Rng::seed(8)))
+        .unwrap();
         assert!(step_c.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
 
         // `decode_action_step_tensor` must validate `I64` range strictly (no silent wraparound).
         let disc_cfg = WorldActionConfig::Discrete { num_actions: 4 };
-        assert_eq!(
-            decode_action_step_tensor(&Tensor::from_vec(vec![0i64, 3], [2]).unwrap(), &disc_cfg, "test")
-                .unwrap(),
-            vec![Action::Discrete(0), Action::Discrete(3)]
-        );
-        for bad in [[-1i64, 0], [0, 4], [i64::MAX, 0], [i64::MIN, 0]] {
-            let t = Tensor::from_vec(bad.to_vec(), [2]).unwrap();
-            assert!(
-                decode_action_step_tensor(&t, &disc_cfg, "test").is_err(),
-                "out-of-range I64 {bad:?} must fail"
-            );
+        let dec = |xs: [i64; 2]| {
+            decode_action_step_tensor(&Tensor::from_vec(xs.to_vec(), [2]).unwrap(), &disc_cfg, "test")
+        };
+        assert_eq!(dec([0, 3]).unwrap(), vec![Action::Discrete(0), Action::Discrete(3)]);
+        for bad in [[-1, 0], [0, 4], [i64::MAX, 0], [i64::MIN, 0]] {
+            assert!(dec(bad).is_err(), "out-of-range I64 {bad:?} must fail");
         }
     }
 }

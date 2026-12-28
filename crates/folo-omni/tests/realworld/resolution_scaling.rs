@@ -2,22 +2,10 @@
 //! SPD perception stem + windowed 2-D RoPE attention, decoupled pixel-perception + d4 latent
 //! dynamics, and 1080p/720p letterbox/unletterbox streaming.
 
-use std::sync::Arc;
-
-use crate::common::*;
-use folo_core::rng::Rng;
+use crate::common::{prelude::*, *};
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{Tensor, no_grad};
-use folo_data::world::{Action, WorldDataset};
-use folo_data::{Image, Letterbox, LetterboxOptions, letterbox};
-use folo_nn::Module;
-use folo_omni::{
-    LatentOmniModel, OmniModelConfig, OmniReflexRunner, OmniResizePolicy, OmniScale, OmniTrainConfig,
-    OmniTrainer,
-};
-use folo_test_support::TestDir;
-use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::{OdeSolver, WorldActionConfig, WorldModel, WorldVae, WorldVaeConfig};
+use folo_data::{Letterbox, LetterboxOptions, letterbox};
+use folo_world::{WorldModel, WorldVae, WorldVaeConfig};
 
 fn make_rgb_image(w: u32, h: u32, phase: u32) -> Image {
     let mut data = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -83,18 +71,17 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
         Tensor::randn([1, 3, 96, 128], 0.0, 0.5, &mut rng),
         Tensor::randn([1, 6, 96, 128], 0.0, 0.5, &mut rng),
     );
-    let out = model
-        .predict_velocity_omni(
-            &x_t,
-            &ctx,
-            &Tensor::from_slice(&[0.25f32], [1]).unwrap(),
-            &Tensor::zeros([1]),
-            &Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap(),
-            None,
-            None,
-            true,
-        )
-        .unwrap();
+    let out = vel_step(
+        &model,
+        &x_t,
+        &ctx,
+        &t_f32(&[0.25], [1]),
+        &Tensor::zeros([1]),
+        &t_u32(&[1, 2], [1, 2]),
+        None,
+        None,
+        true,
+    );
     let fp = out.future_pyramid.as_ref().unwrap();
     assert_eq!(
         (out.velocity.dims(), fp.f3.dims(), fp.f4.dims(), fp.f5.dims()),
@@ -136,11 +123,7 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
         Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng),
         Tensor::randn([1, 3, 32, 64], 0.0, 0.3, &mut rng),
     );
-    let (t_gc, tau_gc, act_gc) = (
-        Tensor::from_slice(&[0.35f32], [1]).unwrap(),
-        Tensor::zeros([1]),
-        Tensor::from_slice(&[1u32], [1]).unwrap(),
-    );
+    let (t_gc, tau_gc, act_gc) = (t_f32(&[0.35], [1]), Tensor::zeros([1]), t_u32(&[1], [1]));
     grad_check_with(
         |vs| {
             let out = gc_model
@@ -164,31 +147,26 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
 #[test]
 fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
     for [w, h] in [[128, 96], [512, 288], [640, 384], [640, 640], [1280, 736]] {
-        let cfg = OmniModelConfig::new(
-            OmniScale::Nano,
-            [w, h],
-            4,
-            2,
-            WorldActionConfig::Discrete { num_actions: 5 },
-        )
-        .with_latent(4, 4)
-        .with_pixel_perception(true)
-        .with_spd_stem(true)
-        .with_attn_window(8)
-        .with_max_grid_hw(8);
+        let cfg = OmniModelConfig::new(OmniScale::Nano, [w, h], 4, 2, disc_act(5))
+            .with_latent(4, 4)
+            .with_pixel_perception(true)
+            .with_spd_stem(true)
+            .with_attn_window(8)
+            .with_max_grid_hw(8);
         cfg.validate().unwrap();
         assert_eq!(
             (cfg.detection_strides(), cfg.operating_size(), cfg.perception_in_channels()),
             ([8, 16, 32], [w / 4, h / 4], 3)
         );
     }
-    for bad in [
-        tiny_cfg(128, 96, 2, 2).with_pixel_perception(true),
-        tiny_cfg(128, 96, 2, 2).with_latent(4, 8).with_pixel_perception(true),
-        tiny_cfg(100, 96, 2, 2).with_latent(4, 4).with_pixel_perception(true),
-    ] {
-        assert!(bad.validate().is_err());
-    }
+    check_bad_cases(
+        [
+            tiny_cfg(128, 96, 2, 2).with_pixel_perception(true),
+            tiny_cfg(128, 96, 2, 2).with_latent(4, 8).with_pixel_perception(true),
+            tiny_cfg(100, 96, 2, 2).with_latent(4, 4).with_pixel_perception(true),
+        ],
+        OmniModelConfig::validate,
+    );
 
     let cfg = tiny_cfg(128, 96, 3, 2)
         .with_latent(4, 4)
@@ -221,23 +199,10 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         Tensor::randn([1, 4, 24, 32], 0.0, 0.5, &mut rng),
         Tensor::randn([1, 8, 24, 32], 0.0, 0.5, &mut rng),
     );
-    let (t, tau, act) = (
-        Tensor::from_slice(&[0.3f32], [1]).unwrap(),
-        Tensor::from_slice(&[0.1f32], [1]).unwrap(),
-        Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap(),
-    );
-    let vel_out = latent_model
-        .omni()
-        .predict_velocity_omni(&z_t, &z_ctx, &t, &tau, &act, None, Some(&pctx), true)
-        .unwrap();
+    let (t, tau, act) = (t_f32(&[0.3], [1]), t_f32(&[0.1], [1]), t_u32(&[0, 1], [1, 2]));
+    let vel_out = vel_step(latent_model.omni(), &z_t, &z_ctx, &t, &tau, &act, None, Some(&pctx), true);
     let x1_hat = z_t.add(&vel_out.velocity.mul_scalar(0.7).unwrap()).unwrap();
-    assert_close(
-        &x1_hat,
-        &z_ctx.narrow(1, 4, 4).unwrap().mul_scalar(0.9).unwrap(),
-        1e-5,
-        1e-5,
-        "step-0 zero-init",
-    );
+    close(&x1_hat, &z_ctx.narrow(1, 4, 4).unwrap().mul_scalar(0.9).unwrap(), 1e-5, "step-0 zero-init");
     let fp = vel_out.future_pyramid.as_ref().unwrap();
     assert_eq!(
         (fp.f3.dims(), fp.f4.dims(), fp.f5.dims()),
@@ -310,19 +275,14 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         .with_attn_window(4)
         .with_max_grid_hw(4);
     let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(8);
-    let bad_tcfg = OmniTrainConfig {
-        mode: folo_api::OmniTrainMode::WorldSelfSupervised,
-        epochs: 1,
-        batch_size: 1,
-        use_ema: false,
-        val_every: 0,
-        terminal_oversample: 1,
-        sample: scfg,
-        ..OmniTrainConfig::default()
-    };
+    let bad_tcfg = set_fields!(OmniTrainConfig::default();
+        mode = OmniTrainMode::WorldSelfSupervised, epochs = 1, batch_size = 1,
+        use_ema = false, val_every = 0, terminal_oversample = 1, sample = scfg,
+    );
     let mk_lat_tr = |tcfg: OmniTrainConfig| {
-        OmniTrainer::new_latent(
-            new_model(pp_ws_cfg.clone(), 917),
+        new_latent_tr(
+            pp_ws_cfg.clone(),
+            917,
             WorldVae::new(vae_cfg.clone(), &mut Rng::seed(916)).unwrap(),
             train_ds.clone(),
             None,
@@ -331,12 +291,7 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         )
     };
     assert!(mk_lat_tr(bad_tcfg.clone()).is_err());
-    let mut ok_tcfg = bad_tcfg;
-    (
-        ok_tcfg.objective.obj_flow_weight,
-        ok_tcfg.objective.future_feat_weight,
-        ok_tcfg.objective.perceptual_loss_weight,
-    ) = (0.0, 0.0, 0.0);
+    let ok_tcfg = set_fields!(bad_tcfg; objective.obj_flow_weight = 0.0, objective.future_feat_weight = 0.0, objective.perceptual_loss_weight = 0.0);
     let step_sum = mk_lat_tr(ok_tcfg).unwrap().run_steps(1, None, None).unwrap();
     assert!(step_sum.steps_completed == 1 && step_sum.final_train_loss.total.is_finite());
 }

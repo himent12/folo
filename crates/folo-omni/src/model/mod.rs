@@ -32,7 +32,7 @@ use folo_world::{VelocityOutput, WorldModel, WorldModelConfig, image_to_neg_one_
 
 use crate::config::OmniModelConfig;
 use crate::engine::tiled::{OmniTileConfig, OmniTiledOutput};
-use crate::error::{OmniError, Result, ensure_omni, omni_to_world_err};
+use crate::error::{OmniError, Result, ensure_omni, omni_to_world_err, pub_accessors};
 
 pub use action_prior::{ActionForecastSampling, ActionPriorHead, ActionPriorOutput};
 pub(crate) use bridge::PreparedObjectPrior;
@@ -198,25 +198,16 @@ impl FoloOmniModel {
         self.future_head_plans.set_enabled(on);
     }
 
-    /// Number of single-frame GPU `detect_image` calls answered from a cached [`ForwardPlans`] replay.
-    pub fn vision_plan_replays(&self) -> u64 {
-        self.vision_plans.replays()
-    }
-
-    /// Number of GPU `decode_future_head_eval` / `decode_branch_detections` calls answered from a
-    /// cached [`ForwardPlans`] replay.
-    pub fn future_head_plan_replays(&self) -> u64 {
-        self.future_head_plans.replays()
-    }
-
-    /// Unified model configuration.
-    pub fn config(&self) -> &OmniModelConfig {
-        &self.config
-    }
-
-    /// Cached [`WorldModelConfig`] view for `folo-world` runtime compatibility.
-    pub fn world_config(&self) -> &WorldModelConfig {
-        &self.world_config
+    pub_accessors! {
+        /// Number of single-frame GPU `detect_image` calls answered from a cached [`ForwardPlans`] replay.
+        call vision_plan_replays => vision_plans.replays() -> u64;
+        /// Number of GPU `decode_future_head_eval` / `decode_branch_detections` calls answered from a
+        /// cached [`ForwardPlans`] replay.
+        call future_head_plan_replays => future_head_plans.replays() -> u64;
+        /// Unified model configuration.
+        ref config => config: OmniModelConfig;
+        /// Cached [`WorldModelConfig`] view for `folo-world` runtime compatibility.
+        ref world_config => world_config: WorldModelConfig;
     }
 
     /// Total learnable parameter count (buffers excluded).

@@ -12,7 +12,7 @@ use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, OmniModel,
     decode_symlog_rewards,
 };
-use crate::error::{OmniError, Result, check_mul_usize, check_nonneg_f32, check_prob_f32, ensure_omni};
+use crate::error::{OmniError, Result, check_fields, check_mul_usize, check_nonneg_f32, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::rl::{OmniActorCritic, OmniActorCriticConfig};
@@ -120,9 +120,8 @@ pub(crate) fn validate_actor_critic<M: OmniModel>(
         actor_critic.device(),
         engine.device()
     );
-    check_nonneg_f32("OmniPlanner", "value_weight", config.value_weight)?;
-    check_prob_f32("OmniPlanner", "policy_prior_fraction", config.policy_prior_fraction)?;
-    check_nonneg_f32("OmniPlanner", "policy_prior_weight", config.policy_prior_weight)
+    check_fields!(config, "OmniPlanner", nonneg: [value_weight, policy_prior_weight], prob: [policy_prior_fraction]);
+    Ok(())
 }
 
 /// Discounted, optionally survival-weighted `f64` trajectory accumulator with optional terminal

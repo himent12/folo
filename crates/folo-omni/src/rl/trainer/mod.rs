@@ -16,7 +16,7 @@ use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::{build_action_history, encode_context_frames, init_memory};
 use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, ensure_omni, pub_accessors};
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
 use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
@@ -286,34 +286,22 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         self.rollout_engine.as_mut().expect("rollout_engine always present")
     }
 
-    /// Borrow the active [`OmniRlTrainConfig`].
-    pub fn config(&self) -> &OmniRlTrainConfig {
-        &self.cfg
-    }
-
-    /// Borrow the live [`OmniActorCritic`].
-    pub fn actor_critic(&self) -> &OmniActorCritic {
-        &self.actor_critic
-    }
-
-    /// Mutably borrow the live [`OmniActorCritic`].
-    pub fn actor_critic_mut(&mut self) -> &mut OmniActorCritic {
-        &mut self.actor_critic
+    pub_accessors! {
+        /// Borrow the active [`OmniRlTrainConfig`].
+        ref config => cfg: OmniRlTrainConfig;
+        /// Borrow the live [`OmniActorCritic`].
+        ref actor_critic => actor_critic: OmniActorCritic;
+        /// Mutably borrow the live [`OmniActorCritic`].
+        mut actor_critic_mut => actor_critic: OmniActorCritic;
+        /// Action space trained over.
+        ref action_space => action_space: ActionSpace;
+        /// Number of episodes currently in the trainer's replay pool.
+        call num_episodes => episodes.len() -> usize;
     }
 
     /// Borrow the underlying frozen [`OmniModel`].
     pub fn world_model(&self) -> &M {
         self.engine().model()
-    }
-
-    /// Action space trained over.
-    pub fn action_space(&self) -> &ActionSpace {
-        &self.action_space
-    }
-
-    /// Number of episodes currently in the trainer's replay pool.
-    pub fn num_episodes(&self) -> usize {
-        self.episodes.len()
     }
 
     /// Current per-episode TD-error priority weights used when `prioritized_replay_alpha > 0.0`.

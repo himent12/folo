@@ -22,7 +22,7 @@ use folo_api::OmniUncertaintySummary;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, builder_setters, ensure_omni};
+use crate::error::{Result, builder_setters, check_fields, check_pos_f32, ensure_omni};
 
 pub use calibration::{
     binary_nll_at_temperature, calibrate_detections, dfl_box_uncertainty, dfl_box_uncertainty_at,
@@ -174,16 +174,7 @@ impl FusionReliabilityPolicy {
 
     /// Validate all threshold invariants.
     pub fn validate(&self) -> Result<()> {
-        ensure_omni!(
-            self.max_surprise_rel.is_finite() && self.max_surprise_rel > 0.0,
-            "FusionReliabilityPolicy: max_surprise_rel must be finite and > 0.0, got {}",
-            self.max_surprise_rel
-        );
-        ensure_omni!(
-            self.min_obs_energy_ratio.is_finite() && self.min_obs_energy_ratio >= 0.0,
-            "FusionReliabilityPolicy: min_obs_energy_ratio must be finite and >= 0.0, got {}",
-            self.min_obs_energy_ratio
-        );
+        check_fields!(self, "FusionReliabilityPolicy", pos: [max_surprise_rel], nonneg: [min_obs_energy_ratio]);
         Ok(())
     }
 }
@@ -232,43 +223,20 @@ impl Default for OmniCalibration {
 impl OmniCalibration {
     /// Validate all calibration parameters.
     pub fn validate(&self) -> Result<()> {
-        ensure_omni!(
-            self.cls_temperature.is_finite() && self.cls_temperature > 0.0,
-            "OmniCalibration: cls_temperature must be finite and > 0.0, got {}",
-            self.cls_temperature
+        check_fields!(
+            self,
+            "OmniCalibration",
+            pos: [cls_temperature, done_temperature],
+            nonneg: [horizon_decay_lambda],
+            opt_prob: [conformal_score_quantile],
+            opt_pos: [ood_surprise_threshold],
         );
-        ensure_omni!(
-            self.done_temperature.is_finite() && self.done_temperature > 0.0,
-            "OmniCalibration: done_temperature must be finite and > 0.0, got {}",
-            self.done_temperature
-        );
-        ensure_omni!(
-            self.horizon_decay_lambda.is_finite() && self.horizon_decay_lambda >= 0.0,
-            "OmniCalibration: horizon_decay_lambda must be finite and >= 0.0, got {}",
-            self.horizon_decay_lambda
-        );
-        if let Some(q) = self.conformal_score_quantile {
-            ensure_omni!(
-                q.is_finite() && (0.0..=1.0).contains(&q),
-                "OmniCalibration: conformal_score_quantile must be finite in [0.0, 1.0], got {q}"
-            );
-        }
-        if let Some(t) = self.ood_surprise_threshold {
-            ensure_omni!(
-                t.is_finite() && t > 0.0,
-                "OmniCalibration: ood_surprise_threshold must be finite and > 0.0, got {t}"
-            );
-        }
         Ok(())
     }
 
     /// Return `true` when every field equals its exact identity default.
     pub fn is_identity(&self) -> bool {
-        self.cls_temperature == 1.0
-            && self.done_temperature == 1.0
-            && self.horizon_decay_lambda == 0.0
-            && self.conformal_score_quantile.is_none()
-            && self.ood_surprise_threshold.is_none()
+        *self == Self::default()
     }
 
     /// Horizon reliability factor `exp(-horizon_decay_lambda * (horizon - 1))` in `[0.0, 1.0]`.
@@ -292,11 +260,7 @@ impl OmniCalibration {
     /// Apply `done_temperature` scaling directly to raw `[running, done]` logits in `f64`
     /// (`sigmoid((done - running) / T)`), avoiding `f32` overflow on extreme equal finite logits.
     pub fn calibrate_done_logits(&self, running: f32, done: f32) -> Result<f32> {
-        ensure_omni!(
-            self.done_temperature.is_finite() && self.done_temperature > 0.0,
-            "OmniCalibration: done_temperature must be finite and > 0.0, got {}",
-            self.done_temperature
-        );
+        check_pos_f32("OmniCalibration", "done_temperature", self.done_temperature)?;
         ensure_omni!(
             running.is_finite() && done.is_finite(),
             "OmniCalibration: done logits must be finite, got ({running}, {done})"

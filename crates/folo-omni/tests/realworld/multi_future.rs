@@ -2,21 +2,30 @@
 //! `(z0, -z0)` noise pairing, deterministic trajectory mode clustering, `TemporalDetectEngine`
 //! state immutability, `OmniObjectiveConfig::multimodal()`, and `self_forcing_ode_steps`).
 
-use crate::common::*;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
-use folo_data::world::Action;
-use folo_omni::{
-    FutureBranch, FutureDecodeSource, FutureNoiseStrategy, FutureStepSample, MultiFutureConfig,
-    MultiFutureForecaster, OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer,
-    cluster_trajectories, compute_horizon_consensus, sample_initial_noise, trajectory_distance,
-};
-use folo_test_support::TestDir;
-use folo_vision::nms::{Detection, NmsConfig};
+use crate::common::{prelude::*, *};
 
 fn make_det(class: u32, cx_norm: f32, cy_norm: f32, res: [u32; 2]) -> Detection {
     let (wf, hf) = (res[0] as f32, res[1] as f32);
     det_center(class, 0.95, cx_norm * wf, cy_norm * hf, 0.06 * wf.min(hf))
+}
+
+fn mf_cfg(k: usize, src: FutureDecodeSource, seed: u64) -> MultiFutureConfig {
+    MultiFutureConfig::new(k)
+        .with_sample(sample_euler(2, false))
+        .with_noise_strategy(FutureNoiseStrategy::Antithetic)
+        .with_decode_source(src)
+        .with_seed(seed)
+}
+
+fn mk_fc<M: OmniModel>(
+    m: M,
+    cfg: MultiFutureConfig,
+    frames: &[Image],
+    seed: Option<u64>,
+) -> MultiFutureForecaster<M> {
+    let mut fc = MultiFutureForecaster::new(m, cfg).unwrap();
+    fc.reset_broadcast(frames, &[Action::Discrete(0)], seed).unwrap();
+    fc
 }
 
 #[test]
@@ -61,8 +70,7 @@ fn decoded_forecast_frames_include_feedback_while_spread_uses_raw_endpoints() {
             .with_decode_frames(true)
             .with_decode_source(source)
             .with_seed(42);
-        let mut fc = MultiFutureForecaster::new(model.clone_weights().unwrap(), cfg.clone()).unwrap();
-        fc.reset_broadcast(&frames, &[Action::Discrete(0)], Some(42)).unwrap();
+        let mut fc = mk_fc(model.clone_weights().unwrap(), cfg.clone(), &frames, Some(42));
         let plain = fc.forecast(&[Action::Discrete(1)]).unwrap();
         fc.set_config(cfg.with_sample(sample.with_color_feedback(true))).unwrap();
         let corrected = fc.forecast(&[Action::Discrete(1)]).unwrap();
@@ -98,20 +106,9 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
     }
 
     let model = make_tiny_model(disc_act(4), 2, 8, false, 2027);
-    let frames = test_images(32, 32, &[1, 2]);
-    let actions = disc_acts(&[0, 1, 2]);
-    let mk_cfg = |src, seed| {
-        MultiFutureConfig::new(4)
-            .with_sample(sample_euler(2, false))
-            .with_noise_strategy(FutureNoiseStrategy::Antithetic)
-            .with_decode_source(src)
-            .with_seed(seed)
-    };
-
-    for decode_source in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
-        let mut fc =
-            MultiFutureForecaster::new(model.clone_weights().unwrap(), mk_cfg(decode_source, 42)).unwrap();
-        fc.reset_broadcast(&frames, &[Action::Discrete(0)], Some(42)).unwrap();
+    let (frames, actions) = (test_images(32, 32, &[1, 2]), disc_acts(&[0, 1, 2]));
+    for src in [FutureDecodeSource::ResolvedFrame, FutureDecodeSource::FuturePyramid] {
+        let mut fc = mk_fc(model.clone_weights().unwrap(), mf_cfg(4, src, 42), &frames, Some(42));
         let (fc1, fc2) = (fc.forecast(&actions).unwrap(), fc.forecast(&actions).unwrap());
         assert_eq!((fc1.num_futures, fc1.horizon, fc1.branches.len(), fc1.consensus.len()), (4, 3, 4, 3));
         assert!(fc1.consensus.iter().all(|c| c.latent_spread > 0.0 && c.latent_spread.is_finite()));
@@ -128,20 +125,19 @@ fn antithetic_noise_symmetry_and_forward_plans_replay() {
     if let Some(dev) = gpu() {
         let _lock = gpu_plan_lock();
         let m_gpu = clone_eval_on(&model, dev, DType::F32);
-        let cfg = mk_cfg(FutureDecodeSource::ResolvedFrame, 99);
-        let mut fc_planned = MultiFutureForecaster::new(m_gpu.clone_weights().unwrap(), cfg.clone()).unwrap();
-        fc_planned.reset_broadcast(&frames, &[Action::Discrete(0)], Some(99)).unwrap();
-        let out_a = fc_planned.forecast(&actions).unwrap();
-        let r0 = fc_planned.plan_replays();
-        assert!(r0 >= 1, "refusal={:?}", fc_planned.engine().plan_refusal());
-        let _ = fc_planned.forecast(&actions).unwrap();
-        assert_eq!(fc_planned.plan_replays() - r0, actions.len() as u64);
+        let cfg = mf_cfg(4, FutureDecodeSource::ResolvedFrame, 99);
+        let mut fc_p = mk_fc(m_gpu.clone_weights().unwrap(), cfg.clone(), &frames, Some(99));
+        let out_a = fc_p.forecast(&actions).unwrap();
+        let r0 = fc_p.plan_replays();
+        assert!(r0 >= 1, "refusal={:?}", fc_p.engine().plan_refusal());
+        let _ = fc_p.forecast(&actions).unwrap();
+        assert_eq!(fc_p.plan_replays() - r0, actions.len() as u64);
 
-        let mut fc_eager = MultiFutureForecaster::new(m_gpu, cfg).unwrap();
-        fc_eager.set_plans_enabled(false);
-        fc_eager.reset_broadcast(&frames, &[Action::Discrete(0)], Some(99)).unwrap();
-        let out_b = fc_eager.forecast(&actions).unwrap();
-        assert_eq!(fc_eager.plan_replays(), 0);
+        let mut fc_e = MultiFutureForecaster::new(m_gpu, cfg).unwrap();
+        fc_e.set_plans_enabled(false);
+        fc_e.reset_broadcast(&frames, &[Action::Discrete(0)], Some(99)).unwrap();
+        let out_b = fc_e.forecast(&actions).unwrap();
+        assert_eq!(fc_e.plan_replays(), 0);
         assert!(
             out_a
                 .consensus
@@ -229,12 +225,8 @@ fn temporal_detect_anticipate_multimodal_preserves_live_state() {
         temporal.rollout_state().step,
         temporal.rollout_state().philox_counter,
     );
-    let fc_cfg = MultiFutureConfig::new(4)
-        .with_sample(sample_euler(2, false))
-        .with_noise_strategy(FutureNoiseStrategy::Antithetic)
-        .with_decode_source(FutureDecodeSource::ResolvedFrame)
-        .with_seed(77);
-    let mut forecaster = MultiFutureForecaster::new(model, fc_cfg).unwrap();
+    let mut forecaster =
+        MultiFutureForecaster::new(model, mf_cfg(4, FutureDecodeSource::ResolvedFrame, 77)).unwrap();
     let forecast = temporal.anticipate_multimodal_with_engine(&mut forecaster, &disc_acts(&[0, 2])).unwrap();
     assert_eq!(
         (forecast.num_futures, forecast.horizon, forecast.branches.len(), forecast.consensus.len()),
@@ -289,23 +281,9 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
     let mut rng = Rng::seed(4042);
     let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
     let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
+    let act = t_u32(&[0, 1, 2, 3], [2, 2]);
     let boxes = vec![vec![mk_box(0, 0.5, 0.5, 0.2, 0.2)], vec![mk_box(1, 0.3, 0.6, 0.2, 0.2)]];
-    let (loss, _) = obj
-        .compute_joint_step(
-            &model,
-            None,
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            Some(&boxes),
-            None,
-            &mut rng,
-        )
-        .unwrap();
+    let loss = joint_step_opt(&obj, &model, None, &x1, &ctx, &act, Some(&boxes), None, 4042).unwrap();
     assert!(loss.values().is_finite() && !loss.total.backward().unwrap().is_empty());
 
     let default_tcfg = OmniTrainConfig::default();
@@ -316,39 +294,31 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
         ),
         (1, 1)
     );
-    assert!(OmniTrainConfig { self_forcing_ode_steps: 0, ..default_tcfg }.validate(model.config()).is_err());
+    assert!(set_fields!(default_tcfg; self_forcing_ode_steps = 0).validate(model.config()).is_err());
 
     let ds_dir = TestDir::new("omni-multimodal-sf-ds");
     let ds = make_arena_world_ds(&ds_dir, 2, 8, true, 4043);
-    for (bptt_steps, self_forcing_steps, seed, model_seed, label) in [
+    for (bptt, sf_steps, seed, mseed, label) in [
         (1, 1, 4045, 4051, "omni-multimodal-sf-bptt1"),
         (2, 1, 4046, 4052, "omni-multimodal-sf-bptt2"),
         (1, 2, 4060, 4061, "omni-multimodal-sf2-ode2"),
     ] {
         let out_dir = TestDir::new(label);
-        let tcfg = OmniTrainConfig {
-            epochs: 1,
-            batch_size: 2,
-            warmup_epochs: 0.0,
-            use_ema: false,
-            bptt_steps,
-            self_forcing_prob: 1.0,
-            self_forcing_steps,
-            self_forcing_ode_steps: 2,
-            val_every: 0,
-            objective: mm.clone(),
-            seed,
-            ..OmniTrainConfig::default()
-        };
-        let mut trainer = OmniTrainer::new_world(
-            make_tiny_arena_model(model_seed, 2),
+        let tcfg = set_fields!(OmniTrainConfig::default();
+            epochs = 1, batch_size = 2, warmup_epochs = 0.0, use_ema = false, bptt_steps = bptt,
+            self_forcing_prob = 1.0, self_forcing_steps = sf_steps,
+            self_forcing_ode_steps = 2, val_every = 0, objective = mm.clone(), seed = seed,
+        );
+        let summary = OmniTrainer::new_world(
+            make_tiny_arena_model(mseed, 2),
             ds.clone(),
             None,
             tcfg,
             Some(out_dir.path().to_path_buf()),
         )
+        .unwrap()
+        .run_steps(1, None, None)
         .unwrap();
-        let summary = trainer.run_steps(1, None, None).unwrap();
         assert!(summary.final_train_loss.is_finite() && summary.steps_completed == 1);
     }
 }
@@ -359,10 +329,8 @@ fn review_regressions_seed_precedence_clustering_order_unequal_horizons_and_late
     let frames = test_images(32, 32, &[3, 6]);
     let actions = disc_acts(&[0, 1]);
     let cfg_a = MultiFutureConfig::new(4).with_sample(sample_euler(2, false)).with_seed(101);
-    let mut fc = MultiFutureForecaster::new(model, cfg_a.clone()).unwrap();
-    fc.reset_broadcast(&frames, &[Action::Discrete(0)], None).unwrap();
+    let mut fc = mk_fc(model, cfg_a.clone(), &frames, None);
     let out_a = fc.forecast(&actions).unwrap();
-
     fc.set_config(cfg_a.with_seed(909)).unwrap();
     let out_b = fc.forecast(&actions).unwrap();
     assert_ne!(out_a.consensus[0].latent_spread.to_bits(), out_b.consensus[0].latent_spread.to_bits());
@@ -385,34 +353,27 @@ fn review_regressions_seed_precedence_clustering_order_unequal_horizons_and_late
     };
     let forward = vec![mk_branch(0, 0.25), mk_branch(1, 0.375), mk_branch(2, 0.50)];
     let reversed = vec![mk_branch(2, 0.50), mk_branch(1, 0.375), mk_branch(0, 0.25)];
-    let (modes_fwd, modes_rev) =
-        (cluster_trajectories(&forward, res, 0.13), cluster_trajectories(&reversed, res, 0.13));
-    assert_eq!(modes_fwd.len(), modes_rev.len());
-    for (a, b) in modes_fwd.iter().zip(&modes_rev) {
+    let (mf, mr) = (cluster_trajectories(&forward, res, 0.13), cluster_trajectories(&reversed, res, 0.13));
+    assert_eq!(mf.len(), mr.len());
+    for (a, b) in mf.iter().zip(&mr) {
         assert_eq!(
             (a.mode_id, a.medoid_branch, &a.member_branches),
             (b.mode_id, b.medoid_branch, &b.member_branches)
         );
         assert!(a.member_branches.windows(2).all(|w| w[0] <= w[1]));
     }
-    assert_eq!(modes_fwd[0].member_branches, vec![0, 1]);
+    assert_eq!(mf[0].member_branches, vec![0, 1]);
 
-    let empty_branch = FutureBranch { branch_id: 9, steps: Vec::new() };
-    let non_empty = mk_branch(1, 0.50);
-    assert!((trajectory_distance(&empty_branch, &non_empty, res) - 1.0).abs() < 1e-12);
-    assert_eq!(cluster_trajectories(&[empty_branch, non_empty], res, 0.15).len(), 2);
+    let (empty_b, non_empty) = (FutureBranch { branch_id: 9, steps: Vec::new() }, mk_branch(1, 0.50));
+    assert!((trajectory_distance(&empty_b, &non_empty, res) - 1.0).abs() < 1e-12);
+    assert_eq!(cluster_trajectories(&[empty_b, non_empty], res, 0.15).len(), 2);
 
     let latent_frames = test_images(128, 128, &[2, 5]);
     for (src, decode_frames) in
         [(FutureDecodeSource::ResolvedFrame, true), (FutureDecodeSource::FuturePyramid, false)]
     {
-        let lcfg = MultiFutureConfig::new(2)
-            .with_sample(sample_euler(2, false))
-            .with_decode_source(src)
-            .with_decode_frames(decode_frames)
-            .with_seed(77);
-        let mut lfc = MultiFutureForecaster::new(make_tiny_latent_model(5060), lcfg).unwrap();
-        lfc.reset_broadcast(&latent_frames, &[Action::Discrete(0)], None).unwrap();
+        let lcfg = mf_cfg(2, src, 77).with_decode_frames(decode_frames);
+        let mut lfc = mk_fc(make_tiny_latent_model(5060), lcfg, &latent_frames, None);
         let out = lfc.forecast(&[Action::Discrete(1)]).unwrap();
         assert_eq!(
             (out.resolution, out.branches.len(), out.branches[0].steps[0].frame.is_some()),

@@ -26,6 +26,7 @@ use folo_world::{SymlogTwoHot, WorldActionConfig, symexp, symlog};
 use crate::engine::{BatchedOmniState, OmniRolloutState};
 use crate::error::{
     OmniError, Result, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_hi_f32, ensure_omni,
+    pub_accessors,
 };
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
@@ -113,24 +114,15 @@ impl OmniActorCritic {
         })
     }
 
-    /// Model architecture and distribution configuration.
-    pub fn config(&self) -> &OmniActorCriticConfig {
-        &self.config
-    }
-
-    /// Distributional [`SymlogTwoHot`] codec shared by all critics.
-    pub fn twohot(&self) -> SymlogTwoHot {
-        self.config.twohot
-    }
-
-    /// Device on which this Actor-Critic resides.
-    pub fn device(&self) -> Device {
-        self.actor.device()
-    }
-
-    /// Floating weight dtype of this Actor-Critic (`F32` or `F16`).
-    pub fn weight_dtype(&self) -> DType {
-        self.actor.weight_dtype()
+    pub_accessors! {
+        /// Model architecture and distribution configuration.
+        ref config => config: OmniActorCriticConfig;
+        /// Distributional [`SymlogTwoHot`] codec shared by all critics.
+        copy twohot => config.twohot: SymlogTwoHot;
+        /// Device on which this Actor-Critic resides.
+        call device => actor.device() -> Device;
+        /// Floating weight dtype of this Actor-Critic (`F32` or `F16`).
+        call weight_dtype => actor.weight_dtype() -> DType;
     }
 
     /// Cached device-resident `[1, num_bins]` `F32` symlog two-hot bin centers (for GPU plan externals).

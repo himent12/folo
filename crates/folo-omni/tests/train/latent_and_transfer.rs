@@ -4,41 +4,24 @@
 //! EMA preference, atomic rollback, and low-coverage warning).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use folo_api::OmniTrainMode;
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_data::Dataset;
-use folo_data::world::{
-    FlipActionMap, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, WorldBoxSidecar,
-};
+use folo_data::world::{FlipActionMap, SequenceLoader, SequenceLoaderConfig, WorldBoxSidecar};
 use folo_nn::io::{
     BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, Metadata, ModelConfig, RngState,
     save_checkpoint_any, save_weights,
 };
 use folo_nn::optim::{AdamW, StandardGroups};
-use folo_nn::{Conv2d, Conv2dConfig, DecayKind, LrSchedule, ModelEma, Module, TensorKind};
-use folo_omni::{
-    FoloOmniModel, OmniBestMetric, OmniModelConfig, OmniObjectiveConfig, OmniRolloutEngine, OmniScale,
-    OmniTrainConfig, OmniTrainer, transfer_from_world_or_vision,
-};
-use folo_test_support::TestDir;
+use folo_nn::{Conv2d, Conv2dConfig, DecayKind, LrSchedule, ModelEma, TensorKind};
 use folo_vision::model::FoloModel;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_vision::nms::NmsConfig;
 use folo_world::{
-    FlowWorldModel, LatentEpisodeCache, OdeSolver, SampleConfig, WorldModelConfig, WorldScale, WorldVae,
-    WorldVaeConfig, WorldWeightsMeta, save_world_weights,
+    FlowWorldModel, LatentEpisodeCache, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
+    WorldWeightsMeta, save_world_weights,
 };
 
-use crate::common::{cont_act, disc_act, disc_space};
-use crate::{
-    FilteredTensors, RenamedVisionDs, assert_omni_forward_finite, clean_obj_cfg, common, joint_cfg,
-    make_arena_128_ds, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model, new_world_tr,
-    perturb_bn_and_gamma, save_omni_euler, seq_loader_cfg, tensor_bits_map, tensor_f32, tiny_arena_model_cfg,
-    tiny_d4_vae, tiny_disc_cfg, tiny_latent_arena_cfg, wrap_world,
-};
+use crate::prelude::*;
+use crate::{common, set_fields, *};
 
 #[test]
 fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
@@ -50,35 +33,26 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
     let vae = tiny_d4_vae(4103);
     let vae_res = vae.clone_weights().unwrap();
     let sample1 = SampleConfig { num_steps: 1, ..SampleConfig::default() };
-    let tcfg = OmniTrainConfig {
-        lr0: 2e-3,
-        best_metric: OmniBestMetric::joint_balanced(),
-        val_every: 2,
-        val_episodes: 1,
-        val_horizon: 2,
-        sample: sample1,
-        objective: OmniObjectiveConfig {
-            t_zero_prob: 1.0,
-            motion_flow_weight: 1.5,
-            jepa_cosine_weight: 0.5,
-            ..clean_obj_cfg()
-        },
-        ..joint_cfg(4, 2, 4105)
-    };
-    let mut tr = OmniTrainer::new_latent(
-        new_model(tiny_latent_arena_cfg(), 4104),
+    let tcfg = set_fields!(joint_cfg(4, 2, 4105);
+        lr0 = 2e-3, best_metric = OmniBestMetric::joint_balanced(), val_every = 2, val_episodes = 1,
+        val_horizon = 2, sample = sample1,
+        objective = set_fields!(clean_obj_cfg(); t_zero_prob = 1.0, motion_flow_weight = 1.5, jepa_cosine_weight = 0.5),
+    );
+    let mut tr = new_latent_tr(
+        tiny_latent_arena_cfg(),
+        4104,
         vae,
         tr_ds.clone(),
         Some(va_ds.clone()),
         tcfg,
-        Some(run_dir.path().to_path_buf()),
+        Some(&run_dir),
     )
     .unwrap();
     assert_eq!(
         (tr.latent_cache().unwrap().latent_hw(), tr.latent_cache().unwrap().latent_channels()),
         ([32, 32], 4)
     );
-    let (rep1, rep2) = (tr.train_epoch(0, None).unwrap().unwrap(), tr.train_epoch(1, None).unwrap().unwrap());
+    let (rep1, rep2) = (run_epoch(&mut tr, 0), run_epoch(&mut tr, 1));
     assert!(
         rep1.train_loss.flow > 0.0
             && rep1.train_loss.det > 0.0
@@ -103,52 +77,30 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
     assert!(lm.detect_image(&f0, &NmsConfig::val(), 0.5).unwrap().iter().all(|d| d.score.is_finite()));
     let mut eng = OmniRolloutEngine::new(lm, sample1, 7).unwrap();
     eng.reset_frames(&[f0.clone(), f0], Some(7)).unwrap();
-    assert_eq!(eng.step(&folo_data::world::Action::Discrete(0)).unwrap().frame.dims(), [1, 3, 128, 128]);
+    assert_eq!(eng.step(&Action::Discrete(0)).unwrap().frame.dims(), [1, 3, 128, 128]);
 
     // 2. WorldSelfSupervised + flip_lr convergence + pixel HSV rejection.
     let ss_dir = TestDir::new("omni-lat-ss");
-    let ss_ds = make_arena_128_ds(&ss_dir, 2, 4, false, 4201);
-    let ss_vae = tiny_d4_vae(4202);
+    let (ss_ds, ss_vae) = (make_arena_128_ds(&ss_dir, 2, 4, false, 4201), tiny_d4_vae(4202));
     let ss_m = new_model(tiny_latent_arena_cfg().with_reward_done(false), 4203);
+    let bad_hsv = set_fields!(OmniTrainConfig::default(); mode = OmniTrainMode::WorldSelfSupervised, augment.hsv = [0.02, 0.0, 0.0]);
     assert!(
         OmniTrainer::new_latent(
             ss_m.clone_weights().unwrap(),
             ss_vae.clone_weights().unwrap(),
             ss_ds.clone(),
             None,
-            OmniTrainConfig {
-                mode: OmniTrainMode::WorldSelfSupervised,
-                augment: SequenceAugmentConfig { hsv: [0.02, 0.0, 0.0], ..SequenceAugmentConfig::default() },
-                ..OmniTrainConfig::default()
-            },
+            bad_hsv,
             None
         )
         .is_err()
     );
-    let mut ss_tr = OmniTrainer::new_latent(
-        ss_m,
-        ss_vae,
-        ss_ds,
-        None,
-        OmniTrainConfig {
-            mode: OmniTrainMode::WorldSelfSupervised,
-            lr0: 2e-3,
-            augment: SequenceAugmentConfig {
-                flip_lr: 0.5,
-                flip_action_map: Some(FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] }),
-                ..SequenceAugmentConfig::default()
-            },
-            objective: OmniObjectiveConfig {
-                t_zero_prob: 1.0,
-                motion_flow_weight: 2.0,
-                jepa_cosine_weight: 0.5,
-                ..clean_obj_cfg()
-            },
-            ..joint_cfg(4, 2, 4204)
-        },
-        None,
-    )
-    .unwrap();
+    let ss_cfg = set_fields!(joint_cfg(4, 2, 4204);
+        mode = OmniTrainMode::WorldSelfSupervised, lr0 = 2e-3, augment.flip_lr = 0.5,
+        augment.flip_action_map = Some(FlipActionMap::Discrete { perm: vec![0, 1, 2, 4, 3, 6, 5, 8, 7] }),
+        objective = set_fields!(clean_obj_cfg(); t_zero_prob = 1.0, motion_flow_weight = 2.0, jepa_cosine_weight = 0.5),
+    );
+    let mut ss_tr = OmniTrainer::new_latent(ss_m, ss_vae, ss_ds, None, ss_cfg, None).unwrap();
     assert!(ss_tr.latent_cache().unwrap().has_flipped());
     let ssum = ss_tr.run(None, None).unwrap();
     assert!(
@@ -164,30 +116,30 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let sidecar = ds.load_boxes().unwrap().unwrap();
     let (vae_a, vae_b) = (tiny_d4_vae(4302), tiny_d4_vae(4303));
     let cache_a = Arc::new(LatentEpisodeCache::build(ds.as_ref(), &vae_a, [128, 128], 4).unwrap());
-    let mcfg = tiny_latent_arena_cfg().with_reward_done(false);
-    let model = new_model(mcfg, 4304);
+    let model = new_model(tiny_latent_arena_cfg().with_reward_done(false), 4304);
     let tcfg = joint_cfg(2, 2, 4305);
-    let lat_cached = |m: &FoloOmniModel, v: &WorldVae, sc: Option<WorldBoxSidecar>, dir: Option<&TestDir>| {
-        OmniTrainer::new_latent_from_cache(
-            m.clone_weights().unwrap(),
-            v.clone_weights().unwrap(),
-            cache_a.clone(),
-            sc,
-            None,
-            tcfg.clone(),
-            dir.map(|d| d.path().to_path_buf()),
-        )
+    let lat_cached =
+        |m: FoloOmniModel,
+         v: WorldVae,
+         c: &Arc<LatentEpisodeCache>,
+         sc: Option<WorldBoxSidecar>,
+         tc: OmniTrainConfig,
+         d: Option<&TestDir>| { new_latent_cached_tr(m, v, c.clone(), sc, None, tc, d) };
+    let lat_a = |v: &WorldVae, sc: Option<WorldBoxSidecar>, d: Option<&TestDir>| {
+        lat_cached(model.clone_weights().unwrap(), v.clone_weights().unwrap(), &cache_a, sc, tcfg.clone(), d)
     };
 
     // 1. VAE weight fingerprint & pixel<->latent resume mismatch.
-    assert!(lat_cached(&model, &vae_b, Some(sidecar.clone()), None).is_err());
+    assert!(lat_a(&vae_b, Some(sidecar.clone()), None).is_err());
     let lrun = TestDir::new("omni-lat-fp-run");
-    let mut ltr = lat_cached(&model, &vae_a, Some(sidecar.clone()), Some(&lrun)).unwrap();
+    let mut ltr = lat_a(&vae_a, Some(sidecar.clone()), Some(&lrun)).unwrap();
     ltr.train_epoch(0, None).unwrap();
     drop(ltr);
     let lckpt = lrun.path().join("weights/last.folo");
-    assert!(OmniTrainer::resume_latent(&lckpt, vae_b, ds.clone(), None, None).is_err());
-    assert!(OmniTrainer::resume(&lckpt, ds.clone(), None, None).is_err());
+    assert!(
+        OmniTrainer::resume_latent(&lckpt, vae_b, ds.clone(), None, None).is_err()
+            && OmniTrainer::resume(&lckpt, ds.clone(), None, None).is_err()
+    );
 
     let (pds_dir, prun) = (TestDir::new("omni-pix-ds"), TestDir::new("omni-pix-run"));
     let pds = make_arena_world_ds(&pds_dir, 2, 4, true, 4307);
@@ -217,7 +169,7 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let mut miss_sc = sidecar.clone();
     let rem_id = ds.episode_id(1).to_string();
     miss_sc.episodes.remove(&rem_id);
-    assert!(lat_cached(&model, &vae_a, Some(miss_sc.clone()), None).is_err());
+    assert!(lat_a(&vae_a, Some(miss_sc.clone()), None).is_err());
     let with_sidecar = |boxes, ids| {
         OmniTrainer::new_latent(
             model.clone_weights().unwrap(),
@@ -228,12 +180,14 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
             None,
         )
     };
-    assert!(with_sidecar(miss_sc, None).is_err());
     let dup_id = ds.episode_id(0).to_string();
-    assert!(with_sidecar(sidecar.clone(), Some(vec![dup_id.clone(), dup_id])).is_err());
+    assert!(
+        with_sidecar(miss_sc, None).is_err()
+            && with_sidecar(sidecar.clone(), Some(vec![dup_id.clone(), dup_id])).is_err()
+    );
     let mut bg_sc = sidecar;
     bg_sc.episodes.insert(rem_id, vec![Vec::new(); ds.episode_len(1)]);
-    assert!(lat_cached(&model, &vae_a, Some(bg_sc), None).is_ok());
+    assert!(lat_a(&vae_a, Some(bg_sc), None).is_ok());
 
     // 3. Latent rare-class unique-frame integer repeat matches pixel SequenceLoader (9 windows).
     let rdir = TestDir::new("omni-lat-rare");
@@ -260,12 +214,11 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let rvae = tiny_d4_vae(4503);
     let rcache = Arc::new(LatentEpisodeCache::build(rbase.as_ref(), &rvae, [128, 128], 4).unwrap());
     let rmcfg = tiny_disc_cfg([128, 128], 3, 2, 9).with_latent(4, 4).with_reward_done(false);
-    let rtr = OmniTrainer::new_latent_from_cache(
+    let rtr = lat_cached(
         new_model(rmcfg, 4504),
         rvae.clone_weights().unwrap(),
-        rcache.clone(),
+        &rcache,
         Some(rsc),
-        None,
         OmniTrainConfig { rare_class_oversample: 8, ..joint_cfg(1, 1, 4502) },
         None,
     )
@@ -287,12 +240,11 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     for (classes, expect_ok) in [(vec!["b".into(), "a".into()], false), (vec!["a".into(), "b".into()], true)]
     {
         let v: Arc<dyn Dataset> = Arc::new(RenamedVisionDs { inner: vbase.clone(), classes });
-        let r = OmniTrainer::new_latent_from_cache(
+        let r = lat_cached(
             new_model(e2_cfg.clone(), 1),
             rvae.clone_weights().unwrap(),
-            rcache.clone(),
+            &rcache,
             Some(ab_sc.clone()),
-            None,
             aux_cfg.clone(),
             None,
         )
@@ -301,16 +253,22 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
         assert_eq!(r.is_ok(), expect_ok);
     }
     let bad_val = wrap_world(rbase.clone(), None, None, Some(disc_space(4)));
-    let tr_box = wrap_world(rbase.clone(), Some(ab_sc), None, None);
     assert!(
-        OmniTrainer::new_latent(new_model(e2_cfg.clone(), 1), rvae, tr_box, Some(bad_val), aux_cfg, None)
-            .is_err()
+        new_latent_tr(
+            e2_cfg.clone(),
+            1,
+            rvae,
+            wrap_world(rbase.clone(), Some(ab_sc), None, None),
+            Some(bad_val),
+            aux_cfg,
+            None
+        )
+        .is_err()
     );
 
     // 5. F16-encoded LatentEpisodeCache rejected by new_latent_from_cache (both F16 & promoted F32 VAE).
     if let Some(gpu_dev) = common::gpu()
-        && let Ok(ctx) = folo_gpu::GpuContext::shared()
-        && ctx.caps().shader_f16
+        && gpu_supports_f16(gpu_dev)
     {
         let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
         let mut v_f16 = WorldVae::new(vcfg.clone(), &mut Rng::seed(7102)).unwrap();
@@ -322,11 +280,10 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
         v_prom.to_dtype(DType::F16).unwrap();
         v_prom.to_dtype(DType::F32).unwrap();
         for (i, v) in [v_f16, v_prom].into_iter().enumerate() {
-            let err = OmniTrainer::new_latent_from_cache(
+            let err = lat_cached(
                 new_model(e2_cfg.clone(), 1 + i as u64),
                 v,
-                f16_cache.clone(),
-                None,
+                &f16_cache,
                 None,
                 ss_cfg.clone(),
                 None,
@@ -361,11 +318,15 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
         tensor_f32(&dst_m, "encoder.stem_conv.conv.weight")
     );
 
-    let wcfg = WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, disc_act(9));
-    let wm = FlowWorldModel::new(wcfg.clone(), &mut Rng::seed(70)).unwrap();
-    let wp = dir.path().join("world.folo");
-    save_world_weights(&wp, &wm, &WorldWeightsMeta::new(wcfg, OdeSolver::Euler, 4, None).unwrap(), None)
-        .unwrap();
+    let save_w = |name: &str, wcfg: WorldModelConfig, seed: u64| {
+        let wm = FlowWorldModel::new(wcfg.clone(), &mut Rng::seed(seed)).unwrap();
+        let p = dir.path().join(name);
+        save_world_weights(&p, &wm, &WorldWeightsMeta::new(wcfg, OdeSolver::Euler, 4, None).unwrap(), None)
+            .unwrap();
+        (wm, p)
+    };
+    let (wm, wp) =
+        save_w("world.folo", WorldModelConfig::new(WorldScale::TinyTest, [32, 32], 2, disc_act(9)), 70);
     let om = new_model(src_cfg, 71);
     let rep_w = transfer_from_world_or_vision(&om, &wp).unwrap();
     assert!(
@@ -375,17 +336,13 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     );
     assert_eq!(tensor_f32(&wm, "in_conv.weight"), tensor_f32(&om, "dynamics.in_conv.weight"));
 
-    let bad_wcfg = WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, cont_act(7))
-        .with_latent_channels(4)
-        .with_reward_done(false);
-    let bad_wp = dir.path().join("bad_world.folo");
-    save_world_weights(
-        &bad_wp,
-        &FlowWorldModel::new(bad_wcfg.clone(), &mut Rng::seed(72)).unwrap(),
-        &WorldWeightsMeta::new(bad_wcfg, OdeSolver::Euler, 4, None).unwrap(),
-        None,
-    )
-    .unwrap();
+    let (_, bad_wp) = save_w(
+        "bad_world.folo",
+        WorldModelConfig::new(WorldScale::Nano, [64, 64], 4, cont_act(7))
+            .with_latent_channels(4)
+            .with_reward_done(false),
+        72,
+    );
     let om_before = tensor_bits_map(&om);
     assert!(transfer_from_world_or_vision(&om, &bad_wp).is_err() && tensor_bits_map(&om) == om_before);
 
@@ -537,23 +494,32 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
         Metadata::new(FileKind::Weights, ModelConfig::new("n", 2).unwrap(), vec!["a".into(), "b".into()], 64)
             .unwrap();
     dm.fused = true;
-    let zm_p = dir.path().join("zm.folo");
-    save_weights(
-        &zm_p,
-        &dm,
-        &DummyConv(Conv2d::new(Conv2dConfig::new(7, 7, 5).padding(2).bias(false), &mut Rng::seed(50))),
-    )
-    .unwrap();
     let assert_atomic_err =
         |model: &FoloOmniModel, path: &std::path::Path, before: &BTreeMap<String, Vec<u32>>, needle: &str| {
             let err = transfer_from_world_or_vision(model, path).unwrap_err().to_string();
             assert!(err.contains(needle), "expected `{needle}` in `{err}`");
             assert_eq!(&tensor_bits_map(model), before);
         };
+    let save_err = |tag: &str,
+                    meta: &Metadata,
+                    mod_: &dyn Module,
+                    tgt: (&FoloOmniModel, &BTreeMap<String, Vec<u32>>),
+                    needle: &str| {
+        let p = dir.path().join(format!("{tag}.folo"));
+        save_weights(&p, meta, mod_).unwrap();
+        assert_atomic_err(tgt.0, &p, tgt.1, needle);
+    };
 
     let o_at = new_model(tiny_arena_model_cfg(2, 0), 51);
     let at_before = tensor_bits_map(&o_at);
-    assert!(transfer_from_world_or_vision(&o_at, &zm_p).is_err() && tensor_bits_map(&o_at) == at_before);
+    let at_tgt = (&o_at, &at_before);
+    save_err(
+        "zm",
+        &dm,
+        &DummyConv(Conv2d::new(Conv2dConfig::new(7, 7, 5).padding(2).bias(false), &mut Rng::seed(50))),
+        at_tgt,
+        "",
+    );
 
     for (tag, tname, bad_val) in [
         ("neg_rv", "backbone.stage5.block0.block0.cv1.bn.running_var", -1.0f32),
@@ -568,17 +534,17 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     }
 
     let v1_m = v1_u.metadata().unwrap();
-    let mbn_p = dir.path().join("mbn.folo");
-    save_weights(
-        &mbn_p,
+    save_err(
+        "mbn",
         &v1_m,
         &FilteredTensors::from_module(&v1_u, |n| !n.starts_with("backbone.stem.bn.")),
-    )
-    .unwrap();
-    assert_atomic_err(&o_at, &mbn_p, &at_before, "missing BatchNorm");
+        at_tgt,
+        "missing BatchNorm",
+    );
 
     let v2_m = v2_u.metadata().unwrap();
     let nano_before = tensor_bits_map(&o_nano);
+    let nano_tgt = (&o_nano, &nano_before);
     let find_v2 = |suffix: &str| {
         v2_u.named_tensors()
             .into_iter()
@@ -587,30 +553,27 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
             .name
     };
     let tg = find_v2(".gamma_id");
-    let mg_p = dir.path().join("mg.folo");
-    save_weights(&mg_p, &v2_m, &FilteredTensors::from_module(&v2_u, |n| n != tg)).unwrap();
-    assert_atomic_err(&o_nano, &mg_p, &nano_before, "gamma_id");
+    save_err("mg", &v2_m, &FilteredTensors::from_module(&v2_u, |n| n != tg), nano_tgt, "gamma_id");
 
     let v2_f = v2_u.fused_eval_clone().unwrap();
     let mut orph: Vec<_> = v2_f.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor, nt.kind)).collect();
     orph.push(("backbone.stage3.rep0.w1x3".into(), Tensor::zeros([16, 16, 1, 3]), TensorKind::Parameter));
-    let orph_p = dir.path().join("orph.folo");
-    save_weights(&orph_p, &v2_f.metadata().unwrap(), &FilteredTensors(orph)).unwrap();
-    assert_atomic_err(&o_nano, &orph_p, &nano_before, "unfused tensor");
+    save_err("orph", &v2_f.metadata().unwrap(), &FilteredTensors(orph), nano_tgt, "unfused tensor");
 
     let tw3 = find_v2(".w3x3");
     for (tag, shp) in [("r3", vec![16usize, 16, 3]), ("s5", vec![16, 16, 5, 5])] {
-        let ents: Vec<_> = v2_u
+        let ents = v2_u
             .named_tensors()
             .into_iter()
             .map(|nt| {
-                let t = if nt.name == tw3 { Tensor::zeros(shp.as_slice()) } else { nt.tensor };
-                (nt.name, t, nt.kind)
+                (
+                    nt.name.clone(),
+                    if nt.name == tw3 { Tensor::zeros(shp.as_slice()) } else { nt.tensor },
+                    nt.kind,
+                )
             })
             .collect();
-        let bp = dir.path().join(format!("bw3_{tag}.folo"));
-        save_weights(&bp, &v2_m, &FilteredTensors(ents)).unwrap();
-        assert_atomic_err(&o_nano, &bp, &nano_before, ".w3x3");
+        save_err(&format!("bw3_{tag}"), &v2_m, &FilteredTensors(ents), nano_tgt, ".w3x3");
     }
 
     let d4_shape = o_nano.neck.down4.conv.weight.shape().clone();

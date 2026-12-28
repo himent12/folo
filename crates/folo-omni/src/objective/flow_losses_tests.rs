@@ -58,16 +58,14 @@ fn assert_grads_match(model: &FoloOmniModel, ga: &folo_core::Grads, gb: &folo_co
 #[test]
 fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
     let mut rng = Rng::seed(2026);
-    let (p3, p4, p5) = (
-        Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng),
-    );
-    let (q3, q4, q5) = (
-        Tensor::randn([2, 6, 4, 4], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 8, 2, 2], 0.0, 0.5, &mut rng),
-        Tensor::randn([2, 8, 1, 1], 0.0, 0.5, &mut rng),
-    );
+    let mk3 = |r: &mut Rng| {
+        [
+            Tensor::randn([2, 6, 4, 4], 0.0, 0.5, r),
+            Tensor::randn([2, 8, 2, 2], 0.0, 0.5, r),
+            Tensor::randn([2, 8, 1, 1], 0.0, 0.5, r),
+        ]
+    };
+    let ([p3, p4, p5], [q3, q4, q5]) = (mk3(&mut rng), mk3(&mut rng));
     let tw = Tensor::from_slice(&[0.25f32, 0.90], [2, 1, 1, 1]).unwrap();
     grad_check_with(
         |xs| Ok(self_perceptual_feature_loss([&xs[0], &xs[1], &xs[2]], [&q3, &q4, &q5], &tw).unwrap()),
@@ -82,17 +80,29 @@ fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
                 .unwrap();
         assert_eq!(loss.item::<f32>().unwrap(), 0.0);
         let gs = loss.backward().unwrap();
-        for l in [&l3, &l4, &l5] {
-            assert!(gs.get(l).unwrap().to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
-        }
+        assert!(
+            [&l3, &l4, &l5].iter().all(|l| gs
+                .get(l)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0.0))
+        );
     }
     let [z3, z4, z5] = [[2, 6, 4, 4], [2, 8, 2, 2], [2, 8, 1, 1]].map(|s| Tensor::zeros(s).requires_grad_());
     let zl = self_perceptual_feature_loss([&z3, &z4, &z5], [&q3, &q4, &q5], &tw).unwrap();
     assert!(zl.item::<f32>().unwrap().is_finite() && zl.item::<f32>().unwrap() > 0.0);
     let zgs = zl.backward().unwrap();
-    for l in [&z3, &z4, &z5] {
-        assert!(zgs.get(l).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-    }
+    assert!(
+        [&z3, &z4, &z5].iter().all(|l| zgs
+            .get(l)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite()))
+    );
 
     let leaf = p3.detach().requires_grad_();
     let ctx_ng = OmniPerceptionContext {
@@ -187,9 +197,7 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     assert!(got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-6);
 
     let (student, teacher) = (make_test_model(8221, true, false), make_test_model(8222, true, false));
-    for p in teacher.parameters() {
-        p.set_requires_grad(false);
-    }
+    teacher.parameters().into_iter().for_each(|p| p.set_requires_grad(false));
     let mut drng = Rng::seed(8225);
     let x1_2 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
     let ctx_2 = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap();
@@ -205,26 +213,22 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     };
 
     let obj = mk_sf(0.0);
-    let (ol, _) = obj
-        .compute_joint_step(
-            &student,
-            Some(&teacher),
-            &x1_2,
-            &ctx_2,
-            &act_2,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &mut Rng::seed(8226),
-        )
-        .unwrap();
+    let step = |o: &OmniObjective,
+                m: &FoloOmniModel,
+                t: Option<&FoloOmniModel>,
+                cb: Option<&[Vec<FrameBox>]>,
+                nb: Option<&[Vec<FrameBox>]>,
+                seed| {
+        o.compute_joint_step(m, t, &x1_2, &ctx_2, &act_2, None, None, cb, nb, None, &mut Rng::seed(seed))
+            .unwrap()
+            .0
+    };
+    let ol = step(&obj, &student, Some(&teacher), None, None, 8226);
     let ref_sf = |m_s: &FoloOmniModel,
                   m_t: &FoloOmniModel,
                   s_pc: &OmniPerceptionContext,
                   t_pc: &OmniPerceptionContext,
-                  seed: u64| {
+                  seed| {
         let _ng = no_grad();
         let mut r = Rng::seed(seed);
         let mut u = [0.0f32; 2];
@@ -260,34 +264,12 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     let o2o_m = make_test_model(8227, true, true);
     o2o_m.eval();
     let boxes = vec![make_box(0, 0.5, 0.5), make_box(1, 0.4, 0.6)];
-    let (ol_ev, _) = mk_sf(1.0)
-        .compute_joint_step(
-            &o2o_m,
-            None,
-            &x1_2,
-            &ctx_2,
-            &act_2,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(8230),
-        )
-        .unwrap();
+    let ol_ev = step(&mk_sf(1.0), &o2o_m, None, Some(&boxes), None, 8230);
     let (pc_o2o, pc_o2m) = {
         let _ng = no_grad();
-        let ext = extract_perception_and_optional_head(
-            &o2o_m,
-            &ctx_2,
-            true,
-            false,
-            o2o_m.config().object_prior,
-            [32, 32],
-            None,
-            None,
-        )
-        .unwrap();
+        let ext =
+            extract_perception_and_optional_head(&o2o_m, &ctx_2, true, false, true, [32, 32], None, None)
+                .unwrap();
         assert_eq!(ext.head.unwrap().mode, HeadMode::O2o);
         (ext.ctx, o2o_m.extract_perception_context(&ctx_2).unwrap())
     };
@@ -311,21 +293,7 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
         ..OmniObjectiveConfig::default()
     })
     .unwrap();
-    let (ol_np, _) = np_obj
-        .compute_joint_step(
-            &np_m,
-            None,
-            &x1_2,
-            &ctx_2,
-            &act_2,
-            None,
-            None,
-            Some(&boxes),
-            Some(&boxes),
-            None,
-            &mut Rng::seed(8233),
-        )
-        .unwrap();
+    let ol_np = step(&np_obj, &np_m, None, Some(&boxes), Some(&boxes), 8233);
     assert!(ol_np.is_finite() && ol_np.straightness > 0.0);
 }
 

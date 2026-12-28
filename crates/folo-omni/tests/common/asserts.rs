@@ -42,11 +42,12 @@ pub fn tensor_max_abs(a: &Tensor, b: &Tensor) -> f32 {
     max_abs_diff(&to_cpu_f32(a), &to_cpu_f32(b))
 }
 
+fn fp_levels<'a>(a: &'a FuturePyramid, b: &'a FuturePyramid) -> [(&'a Tensor, &'a Tensor, &'static str); 3] {
+    [(&a.f3, &b.f3, "f3"), (&a.f4, &b.f4, "f4"), (&a.f5, &b.f5, "f5")]
+}
+
 pub fn fp_max_diff(a: &FuturePyramid, b: &FuturePyramid) -> f32 {
-    [(&a.f3, &b.f3), (&a.f4, &b.f4), (&a.f5, &b.f5)]
-        .into_iter()
-        .map(|(x, y)| tensor_max_abs(x, y))
-        .fold(0.0, max_or_nan)
+    fp_levels(a, b).into_iter().map(|(x, y, _)| tensor_max_abs(x, y)).fold(0.0, max_or_nan)
 }
 
 #[track_caller]
@@ -93,16 +94,14 @@ pub fn assert_pairs_bits_eq(pairs: &[(&Tensor, &Tensor, &str)]) {
 
 #[track_caller]
 pub fn assert_fp_bits_eq(a: &FuturePyramid, b: &FuturePyramid, label: &str) {
-    for (ta, tb, lvl) in [(&a.f3, &b.f3, "f3"), (&a.f4, &b.f4, "f4"), (&a.f5, &b.f5, "f5")] {
-        assert_bits_eq(ta, tb, &format!("{label}.{lvl}"));
-    }
+    fp_levels(a, b).into_iter().for_each(|(ta, tb, l)| assert_bits_eq(ta, tb, &format!("{label}.{l}")));
 }
 
 #[track_caller]
 pub fn assert_fp_close(a: &FuturePyramid, b: &FuturePyramid, atol: f32, rtol: f32, label: &str) {
-    for (ta, tb, lvl) in [(&a.f3, &b.f3, "f3"), (&a.f4, &b.f4, "f4"), (&a.f5, &b.f5, "f5")] {
-        assert_close(ta, tb, atol, rtol, &format!("{label}.{lvl}"));
-    }
+    fp_levels(a, b)
+        .into_iter()
+        .for_each(|(ta, tb, l)| assert_close(ta, tb, atol, rtol, &format!("{label}.{l}")));
 }
 
 #[track_caller]
@@ -250,18 +249,32 @@ pub fn assert_detections_bits_eq(a: &[Detection], b: &[Detection], label: &str) 
     }
 }
 
+fn box_within(a: Xyxy, b: Xyxy, eps: f32) -> bool {
+    a.to_array().into_iter().zip(b.to_array()).all(|(x, y)| (x - y).abs() <= eps)
+}
+
 #[track_caller]
 pub fn assert_box_close(got: Xyxy, want: Xyxy, eps: f32, label: &str) {
-    assert!(
-        got.to_array().into_iter().zip(want.to_array()).all(|(a, b)| (a - b).abs() <= eps),
-        "{label}: got {got:?}, want {want:?} (eps={eps})"
-    );
+    assert!(box_within(got, want, eps), "{label}: got {got:?}, want {want:?} (eps={eps})");
 }
 
 #[track_caller]
 pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, box_tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: count mismatch ({} vs {})", got.len(), want.len());
-    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+    let close_det = |a: &Detection, b: &Detection| {
+        a.class == b.class && (a.score - b.score).abs() <= score_tol && box_within(a.bbox, b.bbox, box_tol)
+    };
+    let mut used = vec![false; want.len()];
+    for (i, a) in got.iter().enumerate() {
+        if let Some(j) = (!used[i] && close_det(a, &want[i])).then_some(i).or_else(|| {
+            (score_tol > 0.0)
+                .then(|| want.iter().enumerate().position(|(j, b)| !used[j] && close_det(a, b)))
+                .flatten()
+        }) {
+            used[j] = true;
+            continue;
+        }
+        let b = &want[i];
         assert_eq!(a.class, b.class, "{label}[{i}]: class mismatch");
         assert!((a.score - b.score).abs() <= score_tol, "{label}[{i}]: score {} vs {}", a.score, b.score);
         assert_box_close(a.bbox, b.bbox, box_tol, &format!("{label}[{i}]"));

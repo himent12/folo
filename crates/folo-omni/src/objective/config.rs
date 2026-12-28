@@ -5,9 +5,7 @@ use folo_vision::train::{DEFAULT_DFL_OT_WEIGHT, FOLO2_RPIOU_BOX_GAIN};
 use folo_world::FlowObjectiveConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    OmniError, Result, check_nonneg_f32, check_prob_f32, check_unit_open_lo_f32, ensure_omni,
-};
+use crate::error::{OmniError, Result, check_fields, check_nonneg_f32, ensure_omni};
 
 fn default_omni_loss_cfg() -> LossConfig {
     let mut lc = LossConfig::default();
@@ -314,17 +312,21 @@ impl OmniObjectiveConfig {
     pub fn validate(&self) -> Result<()> {
         const C: &str = "OmniObjectiveConfig";
         self.to_flow_config().validate()?;
-        for (name, p) in [
-            ("current_action_drop_prob", self.current_action_drop_prob),
-            ("temporal_corrupt_prob", self.temporal_corrupt_prob),
-            ("context_corrupt_prob", self.context_corrupt_prob),
-            ("small_entity_knockout_prob", self.small_entity_knockout_prob),
-            ("sustained_occlusion_prob", self.sustained_occlusion_prob),
-            ("prior_grad_scale", self.prior_grad_scale),
-            ("feature_style_jitter_prob", self.feature_style_jitter_prob),
-        ] {
-            check_prob_f32(C, name, p)?;
-        }
+        check_fields!(
+            self, C,
+            prob: [
+                current_action_drop_prob, temporal_corrupt_prob, context_corrupt_prob,
+                small_entity_knockout_prob, sustained_occlusion_prob, prior_grad_scale,
+                feature_style_jitter_prob,
+            ],
+            unit_open_lo: [straightness_batch_fraction, feature_style_jitter_alpha],
+            nonneg: [
+                action_prior_loss_weight, laplacian_flow_weight, flow_straightness_weight,
+                perceptual_loss_weight, det_loss_weight, subcell_weight, iou_loss_weight,
+                obj_flow_weight, obj_mask_feather_px, motion_flow_weight, future_feat_weight,
+                jepa_cosine_weight, future_det_weight, temporal_det_weight,
+            ],
+        );
         ensure_omni!(
             self.memory_gap_steps_min <= self.memory_gap_steps_max,
             "{C}: memory_gap_steps_min ({}) must be <= memory_gap_steps_max ({})",
@@ -336,23 +338,7 @@ impl OmniObjectiveConfig {
             "{C}: memory_gap_steps_max ({}) must be <= 512",
             self.memory_gap_steps_max
         );
-        check_unit_open_lo_f32(C, "straightness_batch_fraction", self.straightness_batch_fraction)?;
-        check_unit_open_lo_f32(C, "feature_style_jitter_alpha", self.feature_style_jitter_alpha)?;
         for (name, w) in [
-            ("action_prior_loss_weight", self.action_prior_loss_weight),
-            ("laplacian_flow_weight", self.laplacian_flow_weight),
-            ("flow_straightness_weight", self.flow_straightness_weight),
-            ("perceptual_loss_weight", self.perceptual_loss_weight),
-            ("det_loss_weight", self.det_loss_weight),
-            ("subcell_weight", self.subcell_weight),
-            ("iou_loss_weight", self.iou_loss_weight),
-            ("obj_flow_weight", self.obj_flow_weight),
-            ("obj_mask_feather_px", self.obj_mask_feather_px),
-            ("motion_flow_weight", self.motion_flow_weight),
-            ("future_feat_weight", self.future_feat_weight),
-            ("jepa_cosine_weight", self.jepa_cosine_weight),
-            ("future_det_weight", self.future_det_weight),
-            ("temporal_det_weight", self.temporal_det_weight),
             ("loss_cfg.box_gain", self.loss_cfg.box_gain),
             ("loss_cfg.cls_gain", self.loss_cfg.cls_gain),
             ("loss_cfg.dfl_gain", self.loss_cfg.dfl_gain),

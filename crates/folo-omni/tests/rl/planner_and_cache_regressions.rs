@@ -2,23 +2,10 @@
 //! `FuturePyramid` without `object_prior`, terminal curiosity gating, Q-critic root PER,
 //! and `GeoSpatial` negative `s3` clamping / GPU cache reclaim.
 
-use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
+use folo_omni::rl::extract_rl_features_from_ctx_mode;
 use folo_world::{BatchedNoiseMode, PlannerConfig, PlannerKind, SymlogTwoHot};
 
-use folo_omni::rl::{OmniRlFeatureMode, extract_rl_features_from_ctx_mode};
-use folo_omni::{
-    OmniActorCriticConfig, OmniModelConfig, OmniPlanner, OmniPlannerConfig, OmniRlTrainer, OmniScale,
-};
-
-use super::{
-    assert_close, cont_act, cont_space, copy_no_grad, disc_space, gpu, make_synthetic_episode,
-    make_test_image, make_tiny_model, neural_obj, new_ac, new_model, new_perturbed_model, planner_eng,
-    rl_cfg, rl_sota_cfg, sample_1_det, set_critic_bias_ends, small_ac_cfg, small_sota_ac_cfg, synthetic_ctx,
-    test_images, tiny_disc_cfg, with_named_params, zero_params,
-};
+use super::*;
 
 #[test]
 fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
@@ -31,18 +18,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         new_ac(OmniActorCriticConfig::for_model(cm.config()).with_hidden_dim(16).with_num_layers(1), 8102);
     cac.eval();
     let bcfg = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::BeamSearch,
-            horizon: 3,
-            beam_width: 5,
-            continuous_branch_factor: 3,
-            init_std: 0.4,
-            discount: 0.95,
-            survival_weighting: true,
-            noise_mode: BatchedNoiseMode::Shared,
-            seed: 8103,
-            ..Default::default()
-        },
+        set_fields!(PlannerConfig::default(); kind = PlannerKind::BeamSearch, horizon = 3, beam_width = 5, continuous_branch_factor = 3, init_std = 0.4, discount = 0.95, survival_weighting = true, noise_mode = BatchedNoiseMode::Shared, seed = 8103),
         neural_obj(),
     )
     .with_policy_prior_weight(0.2)
@@ -117,18 +93,7 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let img0 = [make_test_image(32, 32, 0)];
     let run_surv = |sw: bool| {
         let pcfg = OmniPlannerConfig::new(
-            PlannerConfig {
-                kind: PlannerKind::BeamSearch,
-                horizon: 2,
-                beam_width: 4,
-                continuous_branch_factor: 6,
-                init_std: 0.25,
-                terminal_penalty: 0.0,
-                survival_weighting: sw,
-                noise_mode: BatchedNoiseMode::Shared,
-                seed: 9,
-                ..Default::default()
-            },
+            set_fields!(PlannerConfig::default(); kind = PlannerKind::BeamSearch, horizon = 2, beam_width = 4, continuous_branch_factor = 6, init_std = 0.25, terminal_penalty = 0.0, survival_weighting = sw, noise_mode = BatchedNoiseMode::Shared, seed = 9),
             neural_obj(),
         )
         .with_policy_prior_weight(1.0)

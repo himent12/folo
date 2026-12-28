@@ -1,24 +1,13 @@
 //! Integration tests for frozen [`folo_vision::FoloV2Model`] vision-teacher pseudo-labeling and
 //! distillation into [`folo_omni::OmniTrainer`].
 
-use std::sync::Arc;
-
 mod resume_and_mixed;
 
-use crate::common::*;
-use folo_api::OmniTrainMode;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{FrameBox, SequenceBatch, WorldDataset};
-use folo_nn::Module;
-use folo_omni::{
-    FrozenVisionTeacher, OmniModelConfig, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer,
-    VisionTeacherConfig,
-};
-use folo_test_support::TestDir;
+use folo_data::world::SequenceBatch;
 use folo_vision::loss::LossConfig;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_vision::nms::NmsConfig;
+
+use crate::common::{prelude::*, set_fields, *};
 
 /// Build a compact deterministic `FoloV2Model` whose classification biases are explicitly configured
 /// so selected classes fire reliably above `conf_threshold` with localized boxes on 32x32 RGB inputs.
@@ -29,25 +18,21 @@ pub(crate) fn make_biased_v2_teacher(num_classes: usize, cls_biases: &[f32], see
     let model = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
     {
         let _ng = no_grad();
-        let cls_b = Tensor::from_slice(cls_biases, [num_classes]).unwrap();
-        let iou_b = Tensor::from_vec(vec![3.0f32], [1]).unwrap();
+        let (cls_b, iou_b) = (t_f32(cls_biases, [num_classes]), t_f32(&[3.0], [1]));
         let mut box_b_vals = vec![-4.0f32; 4 * reg_max];
         for side in 0..4 {
-            box_b_vals[side * reg_max] = 3.0;
-            box_b_vals[side * reg_max + 1] = 3.0;
+            (box_b_vals[side * reg_max], box_b_vals[side * reg_max + 1]) = (3.0, 3.0);
         }
-        let box_b = Tensor::from_vec(box_b_vals, [4 * reg_max]).unwrap();
+        let box_b = t_f32(&box_b_vals, [4 * reg_max]);
         for lv in &model.head.levels {
-            if let Some(ref b) = lv.cls_branch.out.bias {
-                b.copy_from(&cls_b).unwrap();
-            }
-            if let Some(ref b) = lv.box_branch.out.bias {
-                b.copy_from(&box_b).unwrap();
-            }
-            if let Some(ref iou) = lv.box_branch.iou_out
-                && let Some(ref b) = iou.bias
-            {
-                b.copy_from(&iou_b).unwrap();
+            for (dst, src) in [
+                (lv.cls_branch.out.bias.as_ref(), &cls_b),
+                (lv.box_branch.out.bias.as_ref(), &box_b),
+                (lv.box_branch.iou_out.as_ref().and_then(|c| c.bias.as_ref()), &iou_b),
+            ] {
+                if let Some(b) = dst {
+                    b.copy_from(src).unwrap();
+                }
             }
         }
     }
@@ -88,35 +73,16 @@ pub(crate) fn fast_joint_cfg(
     seed: u64,
     vt: VisionTeacherConfig,
 ) -> OmniTrainConfig {
-    OmniTrainConfig {
-        lr0: 2e-3,
-        weight_decay: 1e-2,
-        lr_min_ratio: 0.5,
-        grad_clip: 5.0,
-        amp: false,
-        bptt_steps: 1,
-        terminal_oversample: 4,
-        loader_workers: 0,
-        vision_teacher: vt,
-        objective: OmniObjectiveConfig {
-            t_zero_prob: 0.5,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
-            det_loss_weight: 0.5,
-            iou_loss_weight: 0.25,
-            obj_flow_weight: 2.0,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.25,
-            temporal_corrupt_prob: 0.0,
-            temporal_det_weight: 0.25,
-            shortcut_consistency_weight: 0.0,
-            flow_straightness_weight: 0.0,
-            perceptual_loss_weight: 0.0,
-            loss_cfg: LossConfig::default(),
-            ..OmniObjectiveConfig::default()
-        },
-        ..joint_cfg(epochs, batch_size, seed)
-    }
+    set_fields!(joint_cfg(epochs, batch_size, seed);
+        lr0 = 2e-3, weight_decay = 1e-2, lr_min_ratio = 0.5, grad_clip = 5.0, amp = false, bptt_steps = 1,
+        terminal_oversample = 4, loader_workers = 0, vision_teacher = vt,
+        objective.t_zero_prob = 0.5, objective.context_noise_prob = 0.0, objective.cfg_drop_prob = 0.0,
+        objective.det_loss_weight = 0.5, objective.iou_loss_weight = 0.25, objective.obj_flow_weight = 2.0,
+        objective.future_feat_weight = 0.0, objective.future_det_weight = 0.25, objective.temporal_corrupt_prob = 0.0,
+        objective.temporal_det_weight = 0.25, objective.shortcut_consistency_weight = 0.0,
+        objective.flow_straightness_weight = 0.0, objective.perceptual_loss_weight = 0.0,
+        objective.loss_cfg = LossConfig::default(),
+    )
 }
 
 #[test]
@@ -137,41 +103,32 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
     assert_eq!(serde_json::from_str::<VisionTeacherConfig>("{}").unwrap(), def);
     assert_eq!(serde_json::from_str::<OmniTrainConfig>("{}").unwrap(), OmniTrainConfig::default());
 
-    type F32Set = fn(&mut VisionTeacherConfig, f32);
-    let bad_f32: &[(F32Set, &[f32])] = &[
-        (|c, v| c.conf_threshold = v, &[0.0, -0.1, 1.0, 1.2, f32::NAN, f32::INFINITY]),
-        (|c, v| c.nms_iou = v, &[0.0, -0.1, 1.01, f32::NAN, f32::INFINITY]),
-        (|c, v| c.iou_alpha = v, &[-0.01, 1.01, f32::NAN]),
-        (|c, v| c.min_box_side_norm = v, &[-0.01, 1.0, 1.5, f32::NAN]),
-        (|c, v| c.pseudo_label_weight = v, &[-0.01, f32::NAN, f32::INFINITY]),
-    ];
-    for &(set, vals) in bad_f32 {
-        for &v in vals {
-            let mut c = def.clone();
-            set(&mut c, v);
-            assert!(c.validate().is_err());
-        }
-    }
-    for bad in [
-        VisionTeacherConfig { max_detections: 0, ..def.clone() },
-        VisionTeacherConfig { class_map: Some(Vec::new()), ..def.clone() },
-        VisionTeacherConfig { class_map: Some(vec![None, None]), ..def.clone() },
-    ] {
-        assert!(bad.validate().is_err());
-    }
-    VisionTeacherConfig {
-        nms_iou: 1.0,
-        iou_alpha: 0.0,
-        min_box_side_norm: 0.0,
-        pseudo_label_weight: 0.0,
-        ..def.clone()
-    }
-    .validate()
-    .unwrap();
-    VisionTeacherConfig { iou_alpha: 1.0, ..def.clone() }.validate().unwrap();
+    check_bad_f32(
+        &def,
+        VisionTeacherConfig::validate,
+        &[
+            (|c, v| c.conf_threshold = v, &[0.0, -0.1, 1.0, 1.2, f32::NAN, f32::INFINITY]),
+            (|c, v| c.nms_iou = v, &[0.0, -0.1, 1.01, f32::NAN, f32::INFINITY]),
+            (|c, v| c.iou_alpha = v, &[-0.01, 1.01, f32::NAN]),
+            (|c, v| c.min_box_side_norm = v, &[-0.01, 1.0, 1.5, f32::NAN]),
+            (|c, v| c.pseudo_label_weight = v, &[-0.01, f32::NAN, f32::INFINITY]),
+        ],
+    );
+    check_bad_cases(
+        [
+            set_fields!(def.clone(); max_detections = 0),
+            set_fields!(def.clone(); class_map = Some(Vec::new())),
+            set_fields!(def.clone(); class_map = Some(vec![None, None])),
+        ],
+        VisionTeacherConfig::validate,
+    );
+    set_fields!(def.clone(); nms_iou = 1.0, iou_alpha = 0.0, min_box_side_norm = 0.0, pseudo_label_weight = 0.0)
+        .validate()
+        .unwrap();
+    set_fields!(def.clone(); iou_alpha = 1.0).validate().unwrap();
 
     let student_classes = vec!["actor".to_string(), "target".to_string()];
-    let enabled = VisionTeacherConfig { enabled: true, ..def.clone() };
+    let enabled = set_fields!(def.clone(); enabled = true);
     for (nc, biases, seed, t_cls, cfg) in [
         (2, &[-4.0f32, 2.0][..], 11, vec!["target".into(), "actor".into()], enabled.clone()),
         (3, &[2.0, -4.0, -4.0], 12, vec!["a".into(), "b".into(), "c".into()], enabled.clone()),
@@ -180,7 +137,7 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
             &[2.0, -4.0, -4.0],
             13,
             vec!["bg".into(), "target".into(), "actor".into()],
-            VisionTeacherConfig { class_map: Some(vec![None, Some(2), Some(0)]), ..enabled.clone() },
+            set_fields!(enabled.clone(); class_map = Some(vec![None, Some(2), Some(0)])),
         ),
     ] {
         assert!(
@@ -189,16 +146,10 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
         );
     }
 
-    let remap_cfg = VisionTeacherConfig {
-        enabled: true,
-        conf_threshold: 0.35,
-        class_map: Some(vec![None, Some(1), Some(0)]),
-        ..def
-    };
+    let remap_cfg = set_fields!(def; enabled = true, conf_threshold = 0.35, class_map = Some(vec![None, Some(1), Some(0)]));
     let frames = Tensor::rand_uniform([2, 3, 32, 32], -1.0, 1.0, &mut Rng::seed(15));
     let t_cls = vec!["ignore_me".into(), "target".into(), "actor".into()];
-
-    let mk_remap = |biases: &[f32], cfg: VisionTeacherConfig| {
+    let mk_remap = |biases: &[f32], cfg| {
         FrozenVisionTeacher::new(make_biased_v2_teacher(3, biases, 14), t_cls.clone(), &student_classes, cfg)
             .unwrap()
     };
@@ -209,25 +160,16 @@ fn config_validation_serde_defaults_class_mismatch_and_remapping() {
             && remapped.iter().map(Vec::len).sum::<usize>() > 0
             && remapped.iter().flatten().all(|bx| bx.class_id == 0)
     );
-    let teacher_drop = mk_remap(&[3.0, -6.0, -6.0], remap_cfg);
+    let teacher_drop = mk_remap(&[3.0, -6.0, -6.0], remap_cfg.clone());
     assert_eq!(teacher_drop.pseudo_label_batch(&frames, 2).unwrap().iter().map(Vec::len).sum::<usize>(), 0);
 
     let starve_model = make_biased_v2_teacher(3, &[-6.0, -6.0, 2.5], 14);
-    copy_no_grad(
-        &find_param(&starve_model, "head.cls.p3.out.bias"),
-        &Tensor::from_slice(&[6.0f32, -6.0, -6.0], [3]).unwrap(),
-    );
+    copy_no_grad(&find_param(&starve_model, "head.cls.p3.out.bias"), &t_f32(&[6.0, -6.0, -6.0], [3]));
     let teacher_starve = FrozenVisionTeacher::new(
         starve_model,
         t_cls,
         &student_classes,
-        VisionTeacherConfig {
-            enabled: true,
-            conf_threshold: 0.35,
-            max_detections: 1,
-            class_map: Some(vec![None, Some(1), Some(0)]),
-            ..VisionTeacherConfig::default()
-        },
+        set_fields!(remap_cfg; max_detections = 1),
     )
     .unwrap();
     assert!(
@@ -258,23 +200,12 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
     let ref_v2 = make_biased_v2_teacher(2, &[2.5, -5.0], 21);
     ref_v2.eval();
 
-    let cfg = VisionTeacherConfig {
-        enabled: true,
-        conf_threshold: 0.35,
-        nms_iou: 0.55,
-        max_detections: 16,
-        iou_alpha: 0.5,
-        min_box_side_norm: 0.01,
-        ..VisionTeacherConfig::default()
-    };
+    let cfg = set_fields!(VisionTeacherConfig::default(); enabled = true, max_detections = 16);
     let retained_w = raw_v2.backbone.stem.conv.conv.weight.clone();
     let teacher = FrozenVisionTeacher::new(raw_v2, classes.clone(), &classes, cfg.clone()).unwrap();
     assert!(!teacher.is_training() && !teacher.any_requires_grad());
     let fp_before = teacher.fingerprint().unwrap();
-    {
-        let _ng = no_grad();
-        retained_w.copy_from(&Tensor::zeros(retained_w.shape().clone())).unwrap();
-    }
+    copy_no_grad(&retained_w, &Tensor::zeros(retained_w.shape().clone()));
     assert_eq!(teacher.fingerprint().unwrap(), fp_before);
 
     let frames_neg1 = Tensor::rand_uniform([2, 3, 32, 32], -1.0, 1.0, &mut Rng::seed(22));
@@ -287,12 +218,7 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
         let _ng = no_grad();
         let rgb01 =
             frames_neg1.detach().add_scalar(1.0).unwrap().mul_scalar(0.5).unwrap().clamp(0.0, 1.0).unwrap();
-        let nms = NmsConfig {
-            conf: cfg.conf_threshold,
-            iou: cfg.nms_iou,
-            max_det: cfg.max_detections,
-            ..NmsConfig::default()
-        };
+        let nms = set_fields!(NmsConfig::default(); conf = cfg.conf_threshold, iou = cfg.nms_iou, max_det = cfg.max_detections);
         ref_v2
             .forward(&rgb01)
             .unwrap()
@@ -303,12 +229,7 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
                 let mut scored: Vec<(f32, FrameBox)> = img_dets
                     .into_iter()
                     .filter_map(|d| {
-                        let (x1, y1, x2, y2) = (
-                            d.bbox.x1.clamp(0.0, 32.0),
-                            d.bbox.y1.clamp(0.0, 32.0),
-                            d.bbox.x2.clamp(0.0, 32.0),
-                            d.bbox.y2.clamp(0.0, 32.0),
-                        );
+                        let [x1, y1, x2, y2] = d.bbox.to_array().map(|v| v.clamp(0.0, 32.0));
                         let (w, h) = (((x2 - x1) / 32.0).clamp(0.0, 1.0), ((y2 - y1) / 32.0).clamp(0.0, 1.0));
                         (x2 > x1 && y2 > y1 && w >= cfg.min_box_side_norm && h >= cfg.min_box_side_norm)
                             .then_some((
@@ -341,7 +262,7 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
         make_biased_v2_teacher(2, &[2.5, -5.0], 21),
         classes.clone(),
         &classes,
-        VisionTeacherConfig { min_box_side_norm: 0.90, ..cfg },
+        set_fields!(cfg; min_box_side_norm = 0.90),
     )
     .unwrap();
     assert!(
@@ -369,45 +290,31 @@ fn end_to_end_box_free_world_training_with_vision_teacher() {
             .is_err()
     );
 
-    {
-        let latent_cfg = OmniTrainConfig {
-            mode: OmniTrainMode::WorldSelfSupervised,
-            epochs: 1,
-            batch_size: 2,
-            use_ema: false,
-            val_every: 0,
-            seed: 305,
-            device: Device::Cpu,
-            ..OmniTrainConfig::default()
-        };
-        let latent_tr = OmniTrainer::new_latent(
-            new_model(tiny_latent_arena_cfg().with_reward_done(false), 306),
-            tiny_d4_vae(304),
-            raw_ds.clone(),
-            None,
-            latent_cfg,
-            None,
-        )
-        .unwrap();
-        assert!(
-            latent_tr
-                .with_vision_teacher(arena_teacher(
-                    &classes,
-                    307,
-                    VisionTeacherConfig { enabled: true, ..Default::default() }
-                ))
-                .is_err()
-        );
-    }
+    let latent_cfg = set_fields!(OmniTrainConfig::default();
+        mode = OmniTrainMode::WorldSelfSupervised, epochs = 1, batch_size = 2,
+        use_ema = false, val_every = 0, seed = 305, device = Device::Cpu,
+    );
+    let latent_tr = new_latent_tr(
+        tiny_latent_arena_cfg().with_reward_done(false),
+        306,
+        tiny_d4_vae(304),
+        raw_ds.clone(),
+        None,
+        latent_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(
+        latent_tr
+            .with_vision_teacher(arena_teacher(
+                &classes,
+                307,
+                set_fields!(VisionTeacherConfig::default(); enabled = true)
+            ))
+            .is_err()
+    );
 
-    let vt_cfg = VisionTeacherConfig {
-        enabled: true,
-        conf_threshold: 0.35,
-        nms_iou: 0.55,
-        max_detections: 16,
-        pseudo_label_weight: 0.5,
-        ..VisionTeacherConfig::default()
-    };
+    let vt_cfg = set_fields!(VisionTeacherConfig::default(); enabled = true, max_detections = 16);
     assert!(
         student_trainer(&mcfg, 308, &raw_ds, fast_joint_cfg(1, 2, 309, vt_cfg.clone()), None)
             .unwrap()

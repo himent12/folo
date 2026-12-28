@@ -22,10 +22,7 @@ use std::hash::Hasher;
 use super::batch::BatchFrameBoxes;
 use crate::config::OmniModelConfig;
 use crate::engine::helpers::Fnv1a64;
-use crate::error::{
-    OmniError, Result, check_ge1, check_nonneg_f32, check_prob_f32, check_unit_open_hi_f32,
-    check_unit_open_lo_f32, ensure_omni,
-};
+use crate::error::{OmniError, Result, check_fields, ensure_omni, pub_accessors};
 
 /// Configuration for frozen [`FoloV2Model`] vision-teacher pseudo-labeling during
 /// [`super::OmniTrainer`] training.
@@ -85,11 +82,14 @@ impl VisionTeacherConfig {
             "{C}: conf_threshold must be finite and in (0.0, 1.0), got {}",
             self.conf_threshold
         );
-        check_unit_open_lo_f32(C, "nms_iou", self.nms_iou)?;
-        check_ge1(C, "max_detections", self.max_detections)?;
-        check_prob_f32(C, "iou_alpha", self.iou_alpha)?;
-        check_unit_open_hi_f32(C, "min_box_side_norm", self.min_box_side_norm)?;
-        check_nonneg_f32(C, "pseudo_label_weight", self.pseudo_label_weight)?;
+        check_fields!(
+            self, C,
+            unit_open_lo: [nms_iou],
+            ge1: [max_detections],
+            prob: [iou_alpha],
+            unit_open_hi: [min_box_side_norm],
+            nonneg: [pseudo_label_weight],
+        );
         if let Some(ref map) = self.class_map {
             ensure_omni!(!map.is_empty(), "{C}: class_map must not be empty");
             ensure_omni!(
@@ -246,24 +246,27 @@ impl FrozenVisionTeacher {
         })
     }
 
-    /// Read-only architecture configuration of the frozen [`FoloV2Model`].
-    pub fn model_config(&self) -> &FoloV2Config {
-        self.model.config()
-    }
-
-    /// Active evaluation head mode (`O2m` or `O2o`) of the frozen teacher.
-    pub fn head_mode(&self) -> HeadMode {
-        self.model.head_mode()
-    }
-
-    /// Whether the frozen teacher has fused Conv+BN / `WS-QARepConv3x3` layers.
-    pub fn is_fused(&self) -> bool {
-        self.model.is_fused()
-    }
-
-    /// Whether the internal frozen teacher is in training mode (always `false`).
-    pub fn is_training(&self) -> bool {
-        self.model.is_training()
+    pub_accessors! {
+        /// Read-only architecture configuration of the frozen [`FoloV2Model`].
+        call model_config => model.config() -> &FoloV2Config;
+        /// Active evaluation head mode (`O2m` or `O2o`) of the frozen teacher.
+        call head_mode => model.head_mode() -> HeadMode;
+        /// Whether the frozen teacher has fused Conv+BN / `WS-QARepConv3x3` layers.
+        call is_fused => model.is_fused() -> bool;
+        /// Whether the internal frozen teacher is in training mode (always `false`).
+        call is_training => model.is_training() -> bool;
+        /// Borrow the teacher's [`VisionTeacherConfig`].
+        ref config => config: VisionTeacherConfig;
+        /// Teacher semantic class names supplied at construction (may be empty if anonymous).
+        ref teacher_classes => teacher_classes: [String];
+        /// Student semantic class names supplied at construction (may be empty if anonymous).
+        ref student_classes => student_classes: [String];
+        /// Resolved deterministic mapping from teacher class index to optional student class index.
+        ref resolved_class_map => resolved_class_map: [Option<u32>];
+        /// Device holding the frozen teacher weights.
+        call device => model.device() -> Device;
+        /// Floating dtype of the frozen teacher weights.
+        call dtype => model.dtype() -> DType;
     }
 
     /// Whether any internal teacher parameter has `requires_grad == true` (always `false`).
@@ -329,36 +332,6 @@ impl FrozenVisionTeacher {
             Ok(())
         })?;
         Ok(h.finish())
-    }
-
-    /// Borrow the teacher's [`VisionTeacherConfig`].
-    pub fn config(&self) -> &VisionTeacherConfig {
-        &self.config
-    }
-
-    /// Teacher semantic class names supplied at construction (may be empty if anonymous).
-    pub fn teacher_classes(&self) -> &[String] {
-        &self.teacher_classes
-    }
-
-    /// Student semantic class names supplied at construction (may be empty if anonymous).
-    pub fn student_classes(&self) -> &[String] {
-        &self.student_classes
-    }
-
-    /// Resolved deterministic mapping from teacher class index to optional student class index.
-    pub fn resolved_class_map(&self) -> &[Option<u32>] {
-        &self.resolved_class_map
-    }
-
-    /// Device holding the frozen teacher weights.
-    pub fn device(&self) -> Device {
-        self.model.device()
-    }
-
-    /// Floating dtype of the frozen teacher weights.
-    pub fn dtype(&self) -> DType {
-        self.model.dtype()
     }
 
     /// Validate that this teacher's class mapping and class names are compatible with `student_cfg`.

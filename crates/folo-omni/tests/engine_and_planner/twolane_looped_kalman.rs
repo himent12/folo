@@ -2,19 +2,8 @@
 //! two-lane batched opposite-noise GPU parity, looped bidirectional Perception <-> Dynamics bridge,
 //! Gaussian information-filter temporal box fusion (`kalman_fusion`), and QMC Halton sampling.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::nms::NmsConfig;
 use folo_world::sampler::trajectory_midpoint;
-use folo_world::{OdeSolver, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig};
-
-use folo_omni::{
-    CHI2_4DOF_99, CalibratedDetection, GaussianBox, KalmanBoxFusionConfig, MAX_BRIDGE_LOOPS, OmniModelConfig,
-    OmniPlanner, OmniPlannerConfig, TemporalFusionSource, dfl_box_uncertainty, fuse_temporal_detections,
-    fuse_temporal_gaussian_boxes, sample_next_frame_omni, sample_next_frame_omni_ensemble,
-};
+use folo_world::{PlannerConfig, PlannerKind};
 
 use super::*;
 
@@ -24,14 +13,12 @@ fn twolane_gpu_antithetic_matches_sequential_reference_f32_and_f16() {
     let _gpu_guard = gpu_plan_lock();
     let _ng = no_grad();
 
-    let disc = make_mem_gated_model(WorldActionConfig::Discrete { num_actions: 4 }, 7101);
-    let cont = make_mem_gated_model(WorldActionConfig::Continuous { dim: 2 }, 7102);
+    let (disc, cont) = (make_mem_gated_model(disc_act(4), 7101), make_mem_gated_model(cont_act(2), 7102));
     let mut rng = Rng::seed(7103);
     let ctx_cpu = Tensor::randn([1, 6, 32, 32], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap();
     let z0_cpu = Tensor::randn([1, 3, 32, 32], 0.0, 0.7, &mut rng);
     let mem_cpu = Tensor::randn([1, 8, 4, 4], 0.0, 0.25, &mut rng);
-    let act_d_cpu = Tensor::from_slice(&[1u32, 3], [1, 2]).unwrap();
-    let act_c_cpu = Tensor::from_slice(&[0.25f32, -0.4, -0.1, 0.6], [1, 2, 2]).unwrap();
+    let (act_d_cpu, act_c_cpu) = (t_u32(&[1, 3], [1, 2]), t_f32(&[0.25, -0.4, -0.1, 0.6], [1, 2, 2]));
 
     let solvers = [
         ("euler1", SampleConfig::new(OdeSolver::Euler, 1)),
@@ -41,10 +28,8 @@ fn twolane_gpu_antithetic_matches_sequential_reference_f32_and_f16() {
         ("euler1_color", SampleConfig::new(OdeSolver::Euler, 1).with_color_feedback(true)),
     ];
 
-    for (dt_lbl, dt, tol) in [("f32", DType::F32, 2e-4f32), ("f16", DType::F16, 1.5e-2f32)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in gpu_dtypes(dev) {
+        let (dt_lbl, tol) = if dt == DType::F32 { ("f32", 2e-4f32) } else { ("f16", 1.5e-2f32) };
         for (kind, base, act_cpu) in [("disc", &disc, &act_d_cpu), ("cont", &cont, &act_c_cpu)] {
             let m = clone_eval_on(base, dev, dt);
             let (ctx, z0, mem, act) = (
@@ -113,8 +98,13 @@ fn twolane_gpu_antithetic_matches_sequential_reference_f32_and_f16() {
         for step in 0..4u32 {
             let a = Action::Discrete(step % 4);
             let (sp, se) = (planned.step(&a).unwrap(), eager.step(&a).unwrap());
-            assert_close(&sp.frame, &se.frame, tol, tol, &format!("{dt_lbl} plan frame {step}"));
-            assert_close(&sp.future_pyramid.unwrap().f3, &se.future_pyramid.unwrap().f3, tol, tol, "plan f3");
+            pairs_close(
+                &[
+                    (&sp.frame, &se.frame, &format!("{dt_lbl} plan frame {step}")),
+                    (&sp.future_pyramid.unwrap().f3, &se.future_pyramid.unwrap().f3, "plan f3"),
+                ],
+                tol,
+            );
         }
         assert_eq!(planned.plan_replays(), 2, "{dt_lbl} refusal={:?}", planned.plan_refusal());
     }
@@ -126,14 +116,15 @@ fn bridge_loops_config_serde_folo_io_zero_extra_params_and_step0_identity() {
     assert_eq!(base_cfg.bridge_loops, 1);
     assert_json_omits_and_roundtrips(&base_cfg, &["bridge_loops"]);
 
-    for bad in [
-        base_cfg.clone().with_bridge_loops(0),
-        base_cfg.clone().with_bridge_loops(MAX_BRIDGE_LOOPS + 1),
-        base_cfg.clone().with_object_prior(false).with_bridge_loops(2),
-        base_cfg.clone().with_predictive_fusion(false).with_bridge_loops(2),
-    ] {
-        assert!(bad.validate().is_err());
-    }
+    check_bad_cases(
+        [
+            base_cfg.clone().with_bridge_loops(0),
+            base_cfg.clone().with_bridge_loops(MAX_BRIDGE_LOOPS + 1),
+            base_cfg.clone().with_object_prior(false).with_bridge_loops(2),
+            base_cfg.clone().with_predictive_fusion(false).with_bridge_loops(2),
+        ],
+        OmniModelConfig::validate,
+    );
 
     let loop_cfg = base_cfg.clone().with_bridge_loops(3);
     assert!(
@@ -154,10 +145,7 @@ fn bridge_loops_config_serde_folo_io_zero_extra_params_and_step0_identity() {
         Tensor::zeros([2]),
         Tensor::zeros([2]),
     );
-    let (act, mem) = (
-        Tensor::from_slice(&[0u32, 1, 2, 3], [2, 2]).unwrap(),
-        Tensor::randn([2, 8, 4, 4], 0.0, 0.2, &mut rng),
-    );
+    let (act, mem) = (t_u32(&[0, 1, 2, 3], [2, 2]), Tensor::randn([2, 8, 4, 4], 0.0, 0.2, &mut rng));
     let _ng = no_grad();
     let pctx = m3.extract_perception_context(&ctx).unwrap();
     let eq1 = m1.refine_bridge_equilibrium(&pctx, &x_t, &ctx, &t0, &tau, &act, Some(&mem)).unwrap();
@@ -186,8 +174,7 @@ fn bridge_loops_finite_difference_grad_check_and_iterative_refinement() {
         Tensor::zeros([1]),
         Tensor::zeros([1]),
     );
-    let (act, mem) =
-        (Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap(), Tensor::randn([1, 4, 4, 4], 0.0, 0.25, &mut rng));
+    let (act, mem) = (t_u32(&[1, 2], [1, 2]), Tensor::randn([1, 4, 4, 4], 0.0, 0.25, &mut rng));
     let base_ctx = {
         let _ng = no_grad();
         model.extract_perception_context(&ctx_in).unwrap()
@@ -270,63 +257,53 @@ fn bridge_loops_finite_difference_grad_check_and_iterative_refinement() {
 }
 
 #[test]
-fn kalman_temporal_box_fusion_integrates_with_omni_dfl_head_and_rollout() {
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 7401);
-    let _ng = no_grad();
-    let img = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut Rng::seed(7402)).clamp(-1.0, 1.0).unwrap();
-    let (_, stds) = dfl_box_uncertainty(&model.forward_vision(&img).unwrap().0, 0).unwrap();
-    assert!(!stds.is_empty());
+fn kalman_box_fusion_and_qmc_sampling_continuous_cem_mppi() {
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 7401);
+    {
+        let _ng = no_grad();
+        let img = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut Rng::seed(7402)).clamp(-1.0, 1.0).unwrap();
+        let (_, stds) = dfl_box_uncertainty(&model.forward_vision(&img).unwrap().0, 0).unwrap();
+        assert!(!stds.is_empty());
+        let (obs_det, pred_det) =
+            (det_xyxy(8.0, 8.0, 20.0, 20.0, 0.35, 0), det_xyxy(10.0, 9.0, 22.0, 21.0, 0.85, 0));
+        let cfg = KalmanBoxFusionConfig::default().with_tau_gate(CHI2_4DOF_99);
+        let out = fuse_temporal_gaussian_boxes(
+            &[GaussianBox::from_std(obs_det, stds[0], 1.5).unwrap()],
+            &[GaussianBox::from_std(pred_det, [1.5; 4], 1.5).unwrap()],
+            &cfg,
+        )
+        .unwrap();
+        assert!(out.matched_count == 1 && matches!(out.boxes[0].source, TemporalFusionSource::Fused { .. }));
+        let teleport = det_xyxy(200.0, 200.0, 212.0, 212.0, 0.92, 0);
+        let out2 = fuse_temporal_detections(&[teleport], &[pred_det], Some(0.02), &cfg).unwrap();
+        assert!(
+            out2.matched_count == 0
+                && out2.gated_out_count == 1
+                && out2.detections().iter().any(|d| d.bbox == teleport.bbox)
+        );
+    }
 
-    let obs_det = det_xyxy(8.0, 8.0, 20.0, 20.0, 0.35, 0);
-    let pred_det = det_xyxy(10.0, 9.0, 22.0, 21.0, 0.85, 0);
-    let cfg = KalmanBoxFusionConfig::default().with_tau_gate(CHI2_4DOF_99);
-    let out = fuse_temporal_gaussian_boxes(
-        &[GaussianBox::from_std(obs_det, stds[0], 1.5).unwrap()],
-        &[GaussianBox::from_std(pred_det, [1.5; 4], 1.5).unwrap()],
-        &cfg,
-    )
-    .unwrap();
-    assert!(out.matched_count == 1 && matches!(out.boxes[0].source, TemporalFusionSource::Fused { .. }));
-
-    let teleport = det_xyxy(200.0, 200.0, 212.0, 212.0, 0.92, 0);
-    let out2 = fuse_temporal_detections(&[teleport], &[pred_det], Some(0.02), &cfg).unwrap();
-    assert!(
-        out2.matched_count == 0
-            && out2.gated_out_count == 1
-            && out2.detections().iter().any(|d| d.bbox == teleport.bbox)
-    );
-}
-
-#[test]
-fn omni_planner_qmc_sampling_backward_compat_and_continuous_cem_mppi() {
-    let model = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, false, 7501);
+    let cmodel = make_tiny_model(cont_act(2), 2, 4, false, 7501);
     let space = cont_space(2, -1.0, 1.0);
     let frames = test_images(32, 32, &[3, 9]);
-    let scfg = sample_euler(1, true);
-
-    let base_pcfg = OmniPlannerConfig::new(PlannerConfig::cem(2, 8, 3, 2).with_seed(42), neural_obj())
-        .with_nms(NmsConfig::default());
+    let base_pcfg =
+        plan_cfg(PlannerConfig::cem(2, 8, 3, 2).with_seed(42), neural_obj()).with_nms(NmsConfig::default());
     assert!(!base_pcfg.qmc_sampling);
     assert_json_omits_and_roundtrips(&base_pcfg, &["qmc_sampling"]);
-
     for kind in [PlannerKind::Cem, PlannerKind::Mppi] {
-        let cfg_mc = OmniPlannerConfig {
-            planner: PlannerConfig { kind, ..base_pcfg.planner.clone() },
-            qmc_sampling: false,
-            ..base_pcfg.clone()
-        };
+        let cfg_mc = set_fields!(base_pcfg.clone(); planner.kind = kind, qmc_sampling = false);
         let cfg_qmc = cfg_mc.clone().with_qmc_sampling(true);
-        let run = |c: OmniPlannerConfig| {
-            OmniPlanner::new(model.clone_weights().unwrap(), scfg, space.clone(), c)
-                .unwrap()
+        let run = |c| {
+            mk_planner(cmodel.clone_weights().unwrap(), 1, true, space.clone(), c)
                 .plan_from_context_frames(&frames)
                 .unwrap()
         };
         let (r_mc1, r_mc2, r_qmc1, r_qmc2) =
             (run(cfg_mc.clone()), run(cfg_mc), run(cfg_qmc.clone()), run(cfg_qmc));
-        assert!(r_mc1.best_action == r_mc2.best_action && r_qmc1.best_action == r_qmc2.best_action);
         assert!(
-            r_qmc1.action_sequence.len() == 2
+            r_mc1.best_action == r_mc2.best_action
+                && r_qmc1.best_action == r_qmc2.best_action
+                && r_qmc1.action_sequence.len() == 2
                 && r_qmc1.expected_return.is_finite()
                 && r_qmc1.imagined_steps == r_mc1.imagined_steps
         );
@@ -355,14 +332,14 @@ fn review_regressions_bridge_serde_ensemble_and_kalman_gating() {
     model.eval();
     let (ctx, act, z0, scfg) = (
         Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng),
-        Tensor::from_slice(&[1u32], [1]).unwrap(),
+        t_u32(&[1], [1]),
         Tensor::zeros([1, 3, 32, 32]),
         sample_euler(1, true),
     );
     let _ng = no_grad();
     let single = sample_next_frame_omni(&model, &ctx, &act, &z0, None, None, &scfg, true).unwrap();
     let ens = sample_next_frame_omni_ensemble(&model, &ctx, &act, None, None, &scfg, 1, 1, true).unwrap();
-    assert_close(&ens.mean_frame, &single.frame, 1e-5, 1e-5, "ensemble K=1 bridge_loops=2 parity");
+    close(&ens.mean_frame, &single.frame, 1e-5, "ensemble K=1 bridge_loops=2 parity");
 
     let mk_g =
         |x1, y1, x2, y2, s| GaussianBox::from_std(det_xyxy(x1, y1, x2, y2, s, 0), [1.5; 4], 1.5).unwrap();

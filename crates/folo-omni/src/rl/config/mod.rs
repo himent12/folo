@@ -12,10 +12,7 @@ use folo_world::{SymlogTwoHot, WorldActionConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{MAX_ACTION_SIZE, OmniModelConfig};
-use crate::error::{
-    Result, builder_setters, check_ge1, check_mul_usize, check_range_usize, check_unit_open_hi_f32,
-    ensure_omni,
-};
+use crate::error::{Result, builder_setters, check_fields, check_mul_usize, check_range_usize, ensure_omni};
 
 /// Maximum hidden MLP depth allowed in [`OmniActorCriticConfig`].
 pub const MAX_RL_LAYERS: usize = 8;
@@ -312,8 +309,7 @@ impl OmniActorCriticConfig {
     /// Validate all architecture, action, SimNorm, Q-critic, and distributional hyperparameters.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "OmniActorCriticConfig";
-        check_ge1(C, "feature_dim", self.feature_dim)?;
-        check_ge1(C, "hidden_dim", self.hidden_dim)?;
+        check_fields!(self, C, ge1: [feature_dim, hidden_dim], unit_open_hi: [unimix]);
         check_range_usize(C, "num_layers", self.num_layers, 1, MAX_RL_LAYERS)?;
         check_range_usize(C, "num_critics", self.num_critics, 1, MAX_RL_CRITICS)?;
         self.action.validate()?;
@@ -323,7 +319,6 @@ impl OmniActorCriticConfig {
             self.action.size()
         );
         self.twohot.validate()?;
-        check_unit_open_hi_f32(C, "unimix", self.unimix)?;
         ensure_omni!(
             self.log_std_min.is_finite()
                 && self.log_std_max.is_finite()

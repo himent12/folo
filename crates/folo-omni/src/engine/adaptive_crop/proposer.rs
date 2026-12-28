@@ -15,10 +15,7 @@ use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, compute_tiles};
 use serde::{Deserialize, Serialize};
 
 use super::super::helpers::validate_rgb24_dims_len;
-use crate::error::{
-    Result, builder_setters, check_ge1, check_mul_usize, check_nonneg_f32, check_pos_f32, check_prob_f32,
-    check_range_usize, check_unit_open_lo_f32, ensure_omni,
-};
+use crate::error::{Result, builder_setters, check_fields, check_mul_usize, check_range_usize, ensure_omni};
 
 /// Upper bound on per-frame adaptive crops ([`AdaptiveCropConfig::max_crops`]).
 pub const MAX_ADAPTIVE_CROPS: usize = 16;
@@ -251,24 +248,14 @@ impl AdaptiveCropConfig {
             "{CTX}: cell_size_work must be >= 1, got {}",
             self.cell_size_work
         );
-        for (name, v) in [("pixel_cap", self.pixel_cap), ("compact_eps", self.compact_eps)] {
-            check_pos_f32(CTX, name, v)?;
-        }
-        for (name, v) in [
-            ("ema_alpha", self.ema_alpha),
-            ("sublinear_gamma", self.sublinear_gamma),
-            ("crop_edge_max_frac", self.crop_edge_max_frac),
-            ("full_frame_protect_area_ratio", self.full_frame_protect_area_ratio),
-        ] {
-            check_unit_open_lo_f32(CTX, name, v)?;
-        }
-        for (name, v) in [
-            ("ema_penalty", self.ema_penalty),
-            ("compact_weight", self.compact_weight),
-            ("min_window_salience", self.min_window_salience),
-        ] {
-            check_nonneg_f32(CTX, name, v)?;
-        }
+        check_fields!(
+            self, CTX,
+            pos: [pixel_cap, compact_eps],
+            unit_open_lo: [ema_alpha, sublinear_gamma, crop_edge_max_frac, full_frame_protect_area_ratio],
+            nonneg: [ema_penalty, compact_weight, min_window_salience],
+            prob: [max_sweep_iou, merge_threshold],
+            ge1: [batch_crops, max_det],
+        );
         ensure_omni!(
             self.compact_ratio_cap.is_finite() && self.compact_ratio_cap >= 1.0,
             "{CTX}: compact_ratio_cap must be finite and >= 1.0, got {}",
@@ -279,11 +266,6 @@ impl AdaptiveCropConfig {
             "{CTX}: sweep_overlap must be finite and in [0.0, 0.9), got {}",
             self.sweep_overlap
         );
-        for (name, v) in [("max_sweep_iou", self.max_sweep_iou), ("merge_threshold", self.merge_threshold)] {
-            check_prob_f32(CTX, name, v)?;
-        }
-        check_ge1(CTX, "batch_crops", self.batch_crops)?;
-        check_ge1(CTX, "max_det", self.max_det)?;
         Ok(())
     }
 }

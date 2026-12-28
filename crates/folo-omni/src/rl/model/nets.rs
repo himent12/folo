@@ -9,7 +9,7 @@ use folo_core::{DType, Device, Tensor, with_autocast};
 use folo_nn::{Forward, LayerNorm, Linear, Module};
 use folo_world::WorldActionConfig;
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{Result, bail_omni, ensure_omni, pub_accessors};
 use crate::model::ops::match_dtype;
 
 use super::super::config::OmniActorCriticConfig;
@@ -346,9 +346,9 @@ impl OmniPolicyHead {
         Ok(())
     }
 
-    /// Action specification of this policy head.
-    pub fn action_config(&self) -> &WorldActionConfig {
-        &self.action
+    pub_accessors! {
+        /// Action specification of this policy head.
+        ref action_config => action: WorldActionConfig;
     }
 }
 
@@ -432,14 +432,11 @@ impl Module for OmniCriticNet {
 macro_rules! critic_ensemble_common {
     ($ty:ty) => {
         impl $ty {
-            /// Number of critics in this ensemble.
-            pub fn len(&self) -> usize {
-                self.nets.len()
-            }
-
-            /// True if empty.
-            pub fn is_empty(&self) -> bool {
-                self.nets.is_empty()
+            pub_accessors! {
+                /// Number of critics in this ensemble.
+                call len => nets.len() -> usize;
+                /// True if empty.
+                call is_empty => nets.is_empty() -> bool;
             }
 
             /// Floating weight dtype of this ensemble.
@@ -504,7 +501,7 @@ pub struct OmniQCriticNet {
 impl OmniQCriticNet {
     fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
         let WorldActionConfig::Discrete { num_actions } = cfg.action else {
-            return Err(OmniError::Invalid("OmniQCriticNet: requires WorldActionConfig::Discrete".into()));
+            bail_omni!("OmniQCriticNet: requires WorldActionConfig::Discrete");
         };
         let core = OmniCriticNet::new_with_out_dim(cfg, num_actions * cfg.twohot.num_bins, rng)?;
         Ok(Self { num_actions, num_bins: cfg.twohot.num_bins, core })
@@ -532,22 +529,17 @@ critic_ensemble_common!(OmniQCriticEnsemble);
 impl OmniQCriticEnsemble {
     pub(super) fn new(cfg: &OmniActorCriticConfig, rng: &mut Rng) -> Result<Self> {
         let WorldActionConfig::Discrete { num_actions } = cfg.action else {
-            return Err(OmniError::Invalid(
-                "OmniQCriticEnsemble: requires WorldActionConfig::Discrete".into(),
-            ));
+            bail_omni!("OmniQCriticEnsemble: requires WorldActionConfig::Discrete");
         };
         let nets = (0..cfg.num_critics).map(|_| OmniQCriticNet::new(cfg, rng)).collect::<Result<_>>()?;
         Ok(Self { nets, num_actions, num_bins: cfg.twohot.num_bins })
     }
 
-    /// Discrete action count `A`.
-    pub fn num_actions(&self) -> usize {
-        self.num_actions
-    }
-
-    /// Two-hot distributional bin count `K`.
-    pub fn num_bins(&self) -> usize {
-        self.num_bins
+    pub_accessors! {
+        /// Discrete action count `A`.
+        copy num_actions => num_actions: usize;
+        /// Two-hot distributional bin count `K`.
+        copy num_bins => num_bins: usize;
     }
 
     /// Forward every Q-critic in the ensemble, returning `num_critics` `[B, A, num_bins]` tensors.

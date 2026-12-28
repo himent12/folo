@@ -31,7 +31,9 @@ use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni};
+use crate::error::{
+    Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni, pub_accessors,
+};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_sampling};
@@ -324,9 +326,21 @@ impl<M: OmniModel> OmniPlanner<M> {
         Ok(())
     }
 
-    /// Borrow the attached [`WorldValueHead`], if any.
-    pub fn value_head(&self) -> Option<&WorldValueHead> {
-        self.value_head.as_ref()
+    pub_accessors! {
+        /// Borrow the attached [`WorldValueHead`], if any.
+        opt_ref value_head => value_head: WorldValueHead;
+        /// Borrow the attached [`OmniActorCritic`], if any.
+        opt_ref actor_critic => actor_critic: OmniActorCritic;
+        /// Borrow the underlying [`BatchedOmniRolloutEngine`].
+        ref engine => engine: BatchedOmniRolloutEngine<M>;
+        /// Mutably borrow the underlying [`BatchedOmniRolloutEngine`].
+        mut engine_mut => engine: BatchedOmniRolloutEngine<M>;
+        /// Active [`OmniPlannerConfig`].
+        ref config => config: OmniPlannerConfig;
+        /// Active [`ObjectAwareBranchScorer`].
+        ref scorer => scorer: ObjectAwareBranchScorer;
+        /// Action space planned over.
+        ref action_space => action_space: ActionSpace;
     }
 
     /// Attach an owned [`OmniActorCritic`] for TD-MPC2 Policy-Guided MPC proposals, BeamSearch
@@ -345,34 +359,9 @@ impl<M: OmniModel> OmniPlanner<M> {
         Ok(())
     }
 
-    /// Borrow the attached [`OmniActorCritic`], if any.
-    pub fn actor_critic(&self) -> Option<&OmniActorCritic> {
-        self.actor_critic.as_ref()
-    }
-
-    /// Borrow the underlying [`BatchedOmniRolloutEngine`].
-    pub fn engine(&self) -> &BatchedOmniRolloutEngine<M> {
-        &self.engine
-    }
-
-    /// Mutably borrow the underlying [`BatchedOmniRolloutEngine`].
-    pub fn engine_mut(&mut self) -> &mut BatchedOmniRolloutEngine<M> {
-        &mut self.engine
-    }
-
     /// Consume this planner and return the underlying [`BatchedOmniRolloutEngine`].
     pub fn into_engine(self) -> BatchedOmniRolloutEngine<M> {
         self.engine
-    }
-
-    /// Active [`OmniPlannerConfig`].
-    pub fn config(&self) -> &OmniPlannerConfig {
-        &self.config
-    }
-
-    /// Active [`ObjectAwareBranchScorer`].
-    pub fn scorer(&self) -> &ObjectAwareBranchScorer {
-        &self.scorer
     }
 
     /// Active list of [`OmniPlanObjective`]s.
@@ -415,11 +404,6 @@ impl<M: OmniModel> OmniPlanner<M> {
             self.reset_warm_start();
         }
         Ok(())
-    }
-
-    /// Action space planned over.
-    pub fn action_space(&self) -> &ActionSpace {
-        &self.action_space
     }
 
     /// Clear cached receding-horizon warm-start state and reset the internal step counter.

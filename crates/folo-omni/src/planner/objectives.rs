@@ -5,7 +5,7 @@
 use folo_api::{OmniAxis, OmniPlanObjective};
 use folo_vision::nms::Detection;
 
-use crate::error::{OmniError, Result, bail_omni, ensure_omni};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni, pub_accessors};
 use crate::model::FoloOmniModel;
 
 #[derive(Debug, Clone)]
@@ -128,24 +128,18 @@ impl ObjectAwareBranchScorer {
         Self::new(objectives, &cfg.class_names, cfg.num_classes)
     }
 
-    /// Active list of [`OmniPlanObjective`]s.
-    pub fn objectives(&self) -> &[OmniPlanObjective] {
-        &self.objectives
-    }
-
-    /// `true` iff any objective inspects detected objects (`Approach`, `Avoid`, `AlignAxis`, or
-    /// `KeepVisible`). When `false`, planners can skip `decode_future_head` completely!
-    #[inline]
-    pub fn needs_detections(&self) -> bool {
-        self.needs_detections
-    }
-
-    /// `true` iff any objective consumes the model's neural reward prediction
-    /// ([`OmniPlanObjective::NeuralReward`]). When `false`, planners skip downloading and decoding
-    /// unused neural reward logits.
-    #[inline]
-    pub fn uses_neural_reward(&self) -> bool {
-        self.uses_neural_reward
+    pub_accessors! {
+        /// Active list of [`OmniPlanObjective`]s.
+        ref objectives => objectives : [OmniPlanObjective];
+        /// `true` iff any objective inspects detected objects (`Approach`, `Avoid`, `AlignAxis`, or
+        /// `KeepVisible`). When `false`, planners can skip `decode_future_head` completely!
+        #[inline]
+        copy needs_detections => needs_detections : bool;
+        /// `true` iff any objective consumes the model's neural reward prediction
+        /// ([`OmniPlanObjective::NeuralReward`]). When `false`, planners skip downloading and decoding
+        /// unused neural reward logits.
+        #[inline]
+        copy uses_neural_reward => uses_neural_reward : bool;
     }
 
     /// Score a single branch's `(detections, image_hw = [height_px, width_px], reward)` in `f64`.

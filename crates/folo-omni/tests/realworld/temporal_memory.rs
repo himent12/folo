@@ -2,15 +2,8 @@
 //! `.folo` backward compatibility, fused neck feedback, and 300-frame full-occlusion
 //! `PersistentObjectSlot` survival in `TemporalDetectEngine`.
 
-use crate::common::*;
-use folo_core::rng::Rng;
+use crate::common::{prelude::*, *};
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::Image;
-use folo_nn::Module;
-use folo_world::OdeSolver;
-
-use folo_omni::{FoloOmniModel, MAX_PERSISTENCE_OCCLUDED_FRAMES, MemoryWriteGate, TemporalPersistenceConfig};
 
 #[test]
 fn config_validation_and_folo_backward_compat_roundtrip() {
@@ -59,17 +52,17 @@ fn config_validation_and_folo_backward_compat_roundtrip() {
         Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
         Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
     );
-    let (t, tau, act) = (
-        Tensor::from_slice(&[0.25f32], [1]).unwrap(),
-        Tensor::zeros([1]),
-        Tensor::from_slice(&[1u32, 2], [1, 2]).unwrap(),
-    );
+    let (t, tau, act) = (t_f32(&[0.25], [1]), Tensor::zeros([1]), t_u32(&[1, 2], [1, 2]));
     gated_model.eval();
     let _ng = no_grad();
-    let a = gated_model.predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, None, None, false).unwrap();
-    let b = gated_loaded.predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, None, None, false).unwrap();
-    assert_bits_eq(&a.velocity, &b.velocity, "gated reload velocity");
-    assert_bits_eq(a.memory_out.as_ref().unwrap(), b.memory_out.as_ref().unwrap(), "gated reload memory");
+    let (a, b) = (
+        vel_step(&gated_model, &x_t, &ctx, &t, &tau, &act, None, None, false),
+        vel_step(&gated_loaded, &x_t, &ctx, &t, &tau, &act, None, None, false),
+    );
+    assert_pairs_bits_eq(&[
+        (&a.velocity, &b.velocity, "gated reload velocity"),
+        (a.memory_out.as_ref().unwrap(), b.memory_out.as_ref().unwrap(), "gated reload memory"),
+    ]);
 }
 
 #[test]
@@ -97,12 +90,8 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
             Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
             Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
         );
-        let (t, tau, act) = (
-            Tensor::from_slice(&[0.25f32], [1]).unwrap(),
-            Tensor::from_slice(&[0.2f32], [1]).unwrap(),
-            Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap(),
-        );
-        let out = model.predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, None, None, false).unwrap();
+        let (t, tau, act) = (t_f32(&[0.25], [1]), t_f32(&[0.2], [1]), t_u32(&[0, 1], [1, 2]));
+        let out = vel_step(&model, &x_t, &ctx, &t, &tau, &act, None, None, false);
         let expected_v = ctx
             .narrow(1, 3, 3)
             .unwrap()
@@ -112,16 +101,20 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
             .unwrap()
             .div_scalar(0.75)
             .unwrap();
-        assert_close(&out.velocity, &expected_v, 1e-6, 1e-6, "gated omni step-0 velocity");
+        close(&out.velocity, &expected_v, 1e-6, "gated omni step-0 velocity");
         assert_eq!(out.memory_out.as_ref().unwrap().dtype(), DType::F32);
     }
 
     {
         let _ng = no_grad();
-        gate.prior_proj.weight.copy_from(&Tensor::randn([16, 16, 1, 1], 0.0, 0.25, &mut rng)).unwrap();
-        gate.prior_proj.bias.as_ref().unwrap().copy_from(&Tensor::randn([16], 0.0, 0.1, &mut rng)).unwrap();
-        gate.gate_conv.weight.copy_from(&Tensor::randn([1, 32, 1, 1], 0.0, 0.25, &mut rng)).unwrap();
-        gate.gate_conv.bias.as_ref().unwrap().copy_from(&Tensor::randn([1], 0.0, 0.1, &mut rng)).unwrap();
+        for (dst, std) in [
+            (&gate.prior_proj.weight, 0.25),
+            (gate.prior_proj.bias.as_ref().unwrap(), 0.1),
+            (&gate.gate_conv.weight, 0.25),
+            (gate.gate_conv.bias.as_ref().unwrap(), 0.1),
+        ] {
+            dst.copy_from(&Tensor::randn(dst.dims(), 0.0, std, &mut rng)).unwrap();
+        }
     }
     let (wm, wg_w) =
         (Tensor::randn([1, 16, 2, 2], 0.0, 0.4, &mut rng), Tensor::randn([1, 1, 2, 2], 0.0, 0.4, &mut rng));
@@ -150,12 +143,12 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
         Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng),
     );
     let (t, tau, act, h0) = (
-        Tensor::from_slice(&[0.25f32], [1]).unwrap(),
+        t_f32(&[0.25], [1]),
         Tensor::zeros([1]),
-        Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap(),
+        t_u32(&[0, 1], [1, 2]),
         Tensor::randn([1, 8, 4, 4], 0.0, 0.4, &mut rng),
     );
-    let out = model.predict_velocity_omni(&x_t, &ctx, &t, &tau, &act, Some(&h0), None, false).unwrap();
+    let out = vel_step(&model, &x_t, &ctx, &t, &tau, &act, Some(&h0), None, false);
     let grads = sq_mean_sum(&[&out.velocity, out.memory_out.as_ref().unwrap()]).backward().unwrap();
     let mut gate_param_count = 0usize;
     for (name, p) in model.named_parameters() {
@@ -168,14 +161,15 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
 }
 
 fn make_target_frame(cx: usize, cy: usize, half: usize) -> Image {
-    let mut data = vec![128u8; 32 * 32 * 3];
-    for y in cy.saturating_sub(half)..=(cy + half).min(31) {
-        for x in cx.saturating_sub(half)..=(cx + half).min(31) {
-            let off = (y * 32 + x) * 3;
-            data[off..off + 3].copy_from_slice(&[250, 30, 30]);
-        }
-    }
-    Image { width: 32, height: 32, data }
+    let mut img = Image::new(32, 32, [128, 128, 128]);
+    img.fill_rect(
+        cx.saturating_sub(half) as i64,
+        cy.saturating_sub(half) as i64,
+        ((cx + half).min(31) + 1) as i64,
+        ((cy + half).min(31) + 1) as i64,
+        [250, 30, 30],
+    );
+    img
 }
 
 fn calibrate_visible_vs_occluded_head(model: &FoloOmniModel, visible_img: &Image, occluded_img: &Image) {
@@ -216,14 +210,15 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
     let tp_def = TemporalPersistenceConfig::default();
     tp_def.validate().unwrap();
     tp_def.clone().with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES).validate().unwrap();
-    for bad in [
-        tp_def.clone().with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES + 1),
-        tp_def.clone().with_max_slots(0),
-        tp_def.clone().with_match_iou(1.5),
-        tp_def.clone().with_velocity_damping(f32::NAN),
-    ] {
-        assert!(bad.validate().is_err());
-    }
+    check_bad_cases(
+        [
+            tp_def.clone().with_max_occluded_frames(MAX_PERSISTENCE_OCCLUDED_FRAMES + 1),
+            tp_def.clone().with_max_slots(0),
+            tp_def.clone().with_match_iou(1.5),
+            tp_def.clone().with_velocity_damping(f32::NAN),
+        ],
+        TemporalPersistenceConfig::validate,
+    );
 
     let cfg = tiny_cfg(32, 32, 1, 2)
         .with_memory_channels(8)
@@ -294,13 +289,7 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
                 (oe.detections.len(), oe.persistent_objects.len())
             );
         }
-        assert_close(
-            gp.latest_prev_n3().unwrap(),
-            ge.latest_prev_n3().unwrap(),
-            1e-4,
-            1e-4,
-            "gpu fused prev_n3",
-        );
+        close(gp.latest_prev_n3().unwrap(), ge.latest_prev_n3().unwrap(), 1e-4, "gpu fused prev_n3");
         assert!(gp.latest_memory().unwrap().dtype() == DType::F32 && gp.plan_replays() >= 1);
 
         let before_ids: Vec<u64> = gp.persistent_objects().iter().map(|s| s.slot_id).collect();
@@ -324,8 +313,7 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
 
     assert!(MemoryWriteGate::new(65_536, 8, &mut Rng::seed(1)).is_err());
 
-    let (vis_img, occ_img) =
-        (make_target_frame(12, 12, 4), Image { width: 32, height: 32, data: vec![128u8; 32 * 32 * 3] });
+    let (vis_img, occ_img) = (make_target_frame(12, 12, 4), Image::new(32, 32, [128, 128, 128]));
     let occ_model = new_model(cfg, 955);
     calibrate_visible_vs_occluded_head(&occ_model, &vis_img, &occ_img);
     occ_model.eval();
@@ -333,9 +321,7 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
     let mut eng = td_eng(occ_model, &nms, 0.0)
         .with_emit_anticipated(false)
         .with_predictive_fusion(false)
-        .with_persistence(
-            TemporalPersistenceConfig::default().with_max_occluded_frames(300).with_feedback_fused_neck(true),
-        )
+        .with_persistence(tp_def.with_max_occluded_frames(300).with_feedback_fused_neck(true))
         .unwrap();
 
     let out0 = eng.reset(&vis_img, 42).unwrap();
@@ -343,36 +329,25 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
     let tracked_id = out0.persistent_objects[0].slot_id;
     assert!(out0.persistent_objects[0].visible && out0.persistent_objects[0].occluded_frames == 0);
 
+    let check_step =
+        |e: &mut TemporalDetectEngine<FoloOmniModel>, img: &Image, vis: bool, occ: u64, seen: u64| {
+            let out = e.detect_next(img, None).unwrap();
+            let slot = out.persistent_objects.iter().find(|s| s.slot_id == tracked_id).unwrap();
+            assert!(
+                (!out.detections.is_empty()) == vis
+                    && slot.visible == vis
+                    && slot.occluded_frames == occ
+                    && slot.last_seen_frame == seen
+            );
+            out.frame_index
+        };
     for f in 1..4u64 {
-        let out = eng.detect_next(&vis_img, None).unwrap();
-        let slot = out.persistent_objects.iter().find(|s| s.slot_id == tracked_id).unwrap();
-        assert!(
-            !out.detections.is_empty()
-                && slot.visible
-                && slot.occluded_frames == 0
-                && slot.last_seen_frame == f
-        );
+        check_step(&mut eng, &vis_img, true, 0, f);
     }
     for occ_step in 1..=300u64 {
-        let out = eng.detect_next(&occ_img, None).unwrap();
-        let slot = out.persistent_objects.iter().find(|s| s.slot_id == tracked_id).unwrap();
-        assert!(
-            out.detections.is_empty()
-                && !slot.visible
-                && slot.occluded_frames == occ_step
-                && slot.last_seen_frame == 3
-        );
+        check_step(&mut eng, &occ_img, false, occ_step, 3);
     }
-    let out_reappear = eng.detect_next(&vis_img, None).unwrap();
-    let reid = out_reappear.persistent_objects.iter().find(|s| s.slot_id == tracked_id).unwrap();
-    assert!(
-        out_reappear.frame_index == 304
-            && !out_reappear.detections.is_empty()
-            && reid.visible
-            && reid.occluded_frames == 0
-            && reid.last_seen_frame == 304
-    );
-
+    assert_eq!(check_step(&mut eng, &vis_img, true, 0, 304), 304);
     for _ in 0..300 {
         assert!(
             eng.detect_next(&occ_img, None)
