@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple, Union
 
@@ -141,6 +142,16 @@ def _normalize_array_interface(source: Any, *, bgr: bool) -> MemoryImageSource:
             with pixels:
                 if pixels.c_contiguous and pixels.itemsize == 1 and pixels.shape == shape:
                     return _buffer_to_memory_source(pixels, width, height, channels, 0, bgr=True)
+
+    if bgr:
+        # Only plain ndarrays: subclasses (especially masked arrays) can customize indexing and tobytes().
+        np = sys.modules.get("numpy")
+        if type(source) is getattr(np, "ndarray", None):
+            # Copy strided channels into one packed allocation, avoiding fancy indexing + serialization.
+            rgb = np.empty(shape, dtype=np.uint8)
+            for dest, src in enumerate((2, 1, 0, 3)[:channels]):
+                rgb[..., dest] = source[..., src]
+            return MemoryImageSource(rgb.ctypes.data, rgb.nbytes, width, height, channels, 0, rgb)
 
     view = None
     if valid_ptr is not None and row_stride is not None:

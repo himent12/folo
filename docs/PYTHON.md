@@ -6,7 +6,7 @@ object detection, hardware preset profiling, ByteTrack multi-object tracking, an
 
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
-- **Optional zero-copy NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` `numpy.ndarray`
+- **Optional NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` RGB or RGBA `numpy.ndarray`
   buffers directly to Rust with zero extra buffer copy, or pass `PIL.Image.Image`, file paths, or raw byte buffers.
 - **Exact parity with `folo predict`**: shares the same `folo-vision` engine, `fast` / `balanced` / `accurate`
   presets, `folo.coco_fit` metadata rules, and `folo profile` hardware benchmarking.
@@ -75,10 +75,15 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | Source type | Notes |
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
-| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames (or pass `frame[:, :, ::-1]`). |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided RGB/RGBA slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames. |
 | `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
+
+For OpenCV, pass the frame directly to `det.predict(frame, bgr=True)`. The SDK swaps red and blue in a
+separate buffer and leaves the frame unchanged. For plain NumPy BGR arrays and strided BGRA views, it copies
+the channels directly into one packed RGB or RGBA buffer, preserving alpha. You can pass cropped or stepped
+views without making a contiguous copy first.
 
 ## Hardware latency-budget profiling
 

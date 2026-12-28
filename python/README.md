@@ -17,7 +17,8 @@ pip install -e python
 ```
 
 NumPy (`pip install -e "python[numpy]"`) and Pillow (`pip install -e "python[pillow]"`) are optional runtime extras:
-C-contiguous and row-strided HWC `uint8` NumPy arrays are passed to Rust with zero extra buffer copy.
+C-contiguous and row-strided HWC `uint8` RGB/RGBA NumPy arrays are passed to Rust with zero extra buffer copy.
+For OpenCV frames, `det.predict(frame, bgr=True)` swaps red and blue in a separate buffer.
 
 ## Quick example
 
