@@ -26,7 +26,7 @@ pub use geometry::{
     BoxFilter, affine_sample, flip_lr, flip_ud, random_affine, random_affine_matrix, resize_long_side,
     transform_boxes,
 };
-pub(crate) use geometry::{fit_rect_dims, resize_fit_rect};
+pub(crate) use geometry::{compact_boxes_and_weights, fit_rect_dims, resize_fit_rect};
 pub use hsv::{apply_hsv, random_hsv};
 pub use mosaic::{mixup, mosaic_affine, mosaic4};
 pub(crate) use photometric::grayscale_rgb_slice;
