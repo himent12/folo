@@ -524,11 +524,13 @@ measurements and the calibration procedure.
 ### The dense path
 An unfused model, multi-label settings or f16 on the CPU take the dense forward (the six branch chains side by side).
 For multi-label `o2m` on the CPU, prediction and validation share a compact decode of f32 outputs when no IoU
-fusion or IoU rank inputs are needed. It scans each class channel in groups of 16 logits, skipping groups
-below a conservative bound on the pre-NMS threshold. Sparse images keep only the remaining anchor/class
-pairs and compute their sigmoid scores. If more than 1 in 32 logits clears the bound, the decoder switches to
-whole score rows for active anchors to avoid sorting a large list of pairs. Both paths decode the box and any
-requested DFL statistics once per active anchor. NMS applies the exact class thresholds and candidate cap in
+fusion or IoU rank inputs are needed. It rejects logits below a conservative bound on the pre-NMS threshold.
+For up to eight classes it uses one byte per anchor to mark classes, then reads the set bits in class order.
+For wider heads it skips inactive groups of 16 logits and sorts surviving pairs by anchor and class.
+Both scans compute sigmoid scores only for surviving pairs. To bound scratch storage and sorting work, they
+switch to whole score rows when more than 1 in 8 logits clears the bound on a byte mask or more than 1 in 32
+on a wider head. Each path decodes the box and requested DFL statistics once per active anchor.
+NMS applies the exact class thresholds and candidate cap in
 the same anchor and class order, including score ties. Without an effective rejection threshold or any
 auxiliary fields to compute, it keeps the ordinary dense decode. The `o2o` multi-label top-k and IoU-aware
 paths still receive all rows.

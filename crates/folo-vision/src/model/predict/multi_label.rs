@@ -70,12 +70,56 @@ enum Scores {
     Pairs(Vec<(u32, u32, f32)>),
 }
 
+// Up to eight classes fit in one byte per anchor. Enumerate set bits
+// from low to high to emit anchor/class order directly, without sorting.
+fn masked_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)> {
+    let mut indices = Vec::new();
+    let mut pairs = Vec::new();
+    for start in (0..a).step_by(CPU_DECODE_BLOCK) {
+        let end = (start + CPU_DECODE_BLOCK).min(a);
+        let mut masks = [0u8; CPU_DECODE_BLOCK];
+        for (c, row) in cls.chunks_exact(a).enumerate() {
+            let bit = 1u8 << c;
+            for (mask, &x) in masks.iter_mut().zip(&row[start..end]) {
+                *mask |= if x >= floor { bit } else { 0 };
+            }
+        }
+        for (g, group) in masks.chunks(16).enumerate() {
+            if group == [0; 16] {
+                continue;
+            }
+            for (i, &mask) in group.iter().enumerate() {
+                if mask == 0 {
+                    continue;
+                }
+                let j = start + g * 16 + i;
+                let index = indices.len() as u32;
+                indices.push(j);
+                let mut bits = mask;
+                while bits != 0 {
+                    let c = bits.trailing_zeros();
+                    pairs.push((index, c, sigmoid(cls[c as usize * a + j])));
+                    bits &= bits - 1;
+                }
+            }
+            // Without sorting, only bound scratch space on dense heads.
+            if pairs.len() > cls.len() / 8 {
+                return None;
+            }
+        }
+    }
+    Some((indices, Scores::Pairs(pairs)))
+}
+
 // Scan contiguous class channels. A fixed-width, non-short-circuit reduction
 // lets LLVM reject a whole group with vector comparisons. Recheck each lane
 // in a hit group, keeping the usual scalar sigmoid for exact score bits.
 fn score_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)> {
     if !floor.is_finite() || a > u32::MAX as usize || cls.len() / a > u32::MAX as usize {
         return None;
+    }
+    if cls.len() / a <= u8::BITS as usize {
+        return masked_pairs(cls, a, floor);
     }
     let mut pairs = Vec::new();
     // Sorting is useful only for sparse outputs. Bound the scratch space
@@ -325,6 +369,39 @@ mod tests {
         let (boxes, scores) = h.decode_images().unwrap().pop().unwrap();
         let expected = crate::nms::non_max_suppression(&boxes, &scores, nc, &nms);
         assert_eq!(bits(&rows.finish(nc, &nms)), bits(&expected));
+    }
+
+    #[test]
+    fn sparse_scans_keep_floor_boundaries_and_class_bits() {
+        let a = CPU_DECODE_BLOCK + 7;
+        let nms = NmsConfig { conf: f32::MIN_POSITIVE, ..NmsConfig::val() };
+        let floor = logit_floor(&nms);
+        for nc in [1, 4, 8, 9, 80] {
+            let mut cls = vec![f32::NEG_INFINITY; a * nc];
+            for c in 0..nc {
+                for (j, x) in [(15, floor.next_down()), (16, floor), (a - 1, -87.)] {
+                    cls[c * a + j] = x;
+                }
+            }
+            let (indices, Scores::Pairs(pairs)) = score_pairs(&cls, a, floor).unwrap() else {
+                panic!("expected sparse scores");
+            };
+            let (rows, dense) = score_rows(&cls, a, nc, floor);
+            assert_eq!(indices, [16, a - 1]);
+            assert_eq!(indices, rows);
+            assert_eq!(pairs.len(), 2 * nc);
+            for (k, &(i, c, score)) in pairs.iter().enumerate() {
+                assert_eq!((i as usize, c as usize), (k / nc, k % nc));
+                assert_eq!(score.to_bits(), dense[k].to_bits());
+            }
+
+            let limit = cls.len() / if nc <= 8 { 8 } else { 32 };
+            cls.fill(f32::NEG_INFINITY);
+            cls[..limit].fill(floor);
+            assert!(score_pairs(&cls, a, floor).is_some());
+            cls[limit] = floor;
+            assert!(score_pairs(&cls, a, floor).is_none());
+        }
     }
 
     #[test]
