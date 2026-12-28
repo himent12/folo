@@ -18,24 +18,41 @@ use super::{PredictSession, format_boxes_json, image_line, save_frame};
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
 pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
-    fn walk(dir: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-        let mut entries: Vec<PathBuf> =
-            std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path())).collect();
-        entries.sort();
-        for p in entries {
-            if p.is_dir() {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        ancestors: &mut Vec<PathBuf>,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+    ) -> std::io::Result<()> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let name = entry.file_name();
+            // Windows can drop trailing dots/spaces during lookup, resolving even a regular
+            // file's name to a different entry. Keep the path check for those names too.
+            let may_alias = cfg!(windows) && matches!(name.as_encoded_bytes().last(), Some(b'.' | b' '));
+            let regular = !may_alias && entry.file_type().is_ok_and(|t| t.is_file());
+            if !regular || folo_data::is_image_path(Path::new(&name)) {
+                entries.push((name, regular));
+            }
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, regular) in entries {
+            let p = dir.join(name);
+            // Follow links and junctions, preserving is_dir's behavior on failed lookups.
+            if !regular && p.is_dir() {
                 match std::fs::canonicalize(&p) {
                     Ok(canon) if !ancestors.contains(&canon) => {
                         ancestors.push(canon);
-                        let res = walk(&p, ancestors, out);
+                        let res = walk(root, &p, ancestors, out);
                         ancestors.pop();
                         res?;
                     }
                     Ok(_) => {}
-                    Err(_) => walk(&p, ancestors, out)?,
+                    Err(_) => walk(root, &p, ancestors, out)?,
                 }
-            } else if folo_data::is_image_path(&p) {
-                out.push(p);
+            } else if regular || folo_data::is_image_path(&p) {
+                let rel = p.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| p.clone());
+                out.push((p, rel));
             }
         }
         Ok(())
@@ -43,13 +60,9 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBu
     let mut out = Vec::new();
     for s in sources {
         if s.is_dir() {
-            let (mut ancestors, mut found) = (std::fs::canonicalize(s).into_iter().collect(), Vec::new());
-            walk(s, &mut ancestors, &mut found)
+            let mut ancestors = std::fs::canonicalize(s).into_iter().collect();
+            walk(s, s, &mut ancestors, &mut out)
                 .map_err(|e| io_err(format!("cannot read {}: {e}", json::path(s))))?;
-            out.extend(found.into_iter().map(|p| {
-                let rel = p.strip_prefix(s).map(Path::to_path_buf).unwrap_or_else(|_| p.clone());
-                (p, rel)
-            }));
         } else if s.is_file() {
             out.push((s.clone(), s.file_name().map_or_else(|| PathBuf::from("image"), PathBuf::from)));
         } else {
@@ -63,14 +76,16 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBu
     Ok(out)
 }
 
+fn canonical_inputs(images: &[(PathBuf, PathBuf)]) -> HashSet<PathBuf> {
+    images.iter().filter_map(|(p, _)| std::fs::canonicalize(p).ok()).collect()
+}
+
 /// Computes `--save` destinations (`_2`, `_3`, … on case-insensitive collisions), refusing to overwrite inputs.
-pub(super) fn save_paths(
+fn save_paths(
     dir: &Path,
     selected: &[(PathBuf, PathBuf)],
-    all_inputs: &[(PathBuf, PathBuf)],
+    inputs: &HashSet<PathBuf>,
 ) -> Result<Vec<(PathBuf, ImageFormat)>, CliError> {
-    let inputs: HashSet<PathBuf> =
-        all_inputs.iter().filter_map(|(p, _)| std::fs::canonicalize(p).ok()).collect();
     let (mut used, mut out) = (HashSet::new(), Vec::with_capacity(selected.len()));
     for (path, rel) in selected {
         let (fmt, ext) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
@@ -117,20 +132,24 @@ fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> (Vec<Result<folo_data::Image, S
 
 pub(super) fn run_images(
     mut session: PredictSession,
-    images: Vec<(PathBuf, PathBuf)>,
+    mut images: Vec<(PathBuf, PathBuf)>,
     args: &PredictArgs,
     out: Out,
 ) -> Result<(), CliError> {
     let eng = |e| crate::engine::engine_error("predict", e);
-    let selected: Vec<_> = images
-        .iter()
-        .step_by(args.vid_stride.max(1))
-        .take(args.max_frames.unwrap_or(usize::MAX))
-        .cloned()
-        .collect();
-    let dests = args.save.as_deref().map(|dir| save_paths(dir, &selected, &images)).transpose()?;
-    drop(images);
-    let images = selected;
+    // Protect even skipped inputs before consuming the list.
+    let save = args.save.as_deref().map(|dir| (dir, canonical_inputs(&images)));
+    let limit = args.max_frames.unwrap_or(usize::MAX);
+    if args.vid_stride > 1 {
+        images = images.into_iter().step_by(args.vid_stride).take(limit).collect();
+    } else if limit < images.len() {
+        images.truncate(limit);
+        // A small frame limit should not pin a large discovery buffer throughout inference.
+        if limit < images.capacity() / 2 {
+            images.shrink_to_fit();
+        }
+    }
+    let dests = save.map(|(dir, inputs)| save_paths(dir, &images, &inputs)).transpose()?;
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let t_all = Instant::now();
@@ -218,6 +237,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_preserves_source_order_and_relative_names() {
+        let dir = TestDir::new("predict-discovery");
+        let root = dir.join("input");
+        std::fs::create_dir_all(root.join("a.jpg/nested folder")).unwrap();
+        let names = ["a.jpg/nested folder/z.PNG", "a.jpg/second.webp", "a.jpg2.BmP", "b.jpeg"];
+        for name in names.iter().rev().chain(["notes.txt", ".jpg", "b.jpeg.txt"].iter()) {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        // A file named explicitly is tried even when its extension would be skipped in a folder.
+        let explicit = root.join("notes.txt");
+        let mut expected = vec![(explicit.clone(), PathBuf::from("notes.txt"))];
+        expected.extend(names.map(|name| (root.join(name), PathBuf::from(name))));
+        assert_eq!(collect_images(&[explicit, root]).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovery_respects_windows_path_normalization() {
+        let dir = TestDir::new("predict-trailing-dot");
+        std::fs::create_dir(dir.join("frames")).unwrap();
+        std::fs::write(dir.join("frames/a.png"), []).unwrap();
+        // A verbatim path permits a distinct regular file with a trailing dot.
+        let verbatim = dir.canonicalize().unwrap();
+        std::fs::write(verbatim.join("frames."), []).unwrap();
+        assert_eq!(collect_images(&[verbatim]).unwrap().len(), 1);
+        if dir.join("frames.").is_dir() {
+            let found = collect_images(&[dir.to_path_buf()]).unwrap();
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[1].1, Path::new("frames./a.png"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_keeps_native_names_and_dangling_image_links() {
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let dir = TestDir::new("predict-links");
+        let mut name = Path::new(OsStr::from_bytes(b"\xff.png"));
+        // Some Unix filesystems only accept UTF-8. Still exercise both kinds of link there.
+        if std::fs::write(dir.join(name), []).is_err() {
+            name = Path::new("target.png");
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        symlink(name, dir.join("alias.JPG")).unwrap();
+        symlink(name, dir.join("ignored.txt")).unwrap();
+        symlink("missing", dir.join("broken.jpg")).unwrap();
+        let expected = [Path::new("alias.JPG"), Path::new("broken.jpg"), name];
+        assert_eq!(
+            collect_images(&[dir.to_path_buf()]).unwrap(),
+            expected.map(|p| (dir.join(p), p.to_path_buf()))
+        );
+    }
+
+    #[test]
     fn save_paths_refuses_to_overwrite_skipped_input_files() {
         let dir = TestDir::new("predict-save-paths-skipped");
         let a_jpeg = dir.join("a.jpeg");
@@ -227,7 +302,7 @@ mod tests {
         let all = vec![(a_jpeg.clone(), PathBuf::from("a.jpeg")), (a_jpg.clone(), PathBuf::from("a.jpg"))];
         // Even if only `a.jpeg` is selected (e.g. `--max-frames 1`), writing `a.jpg` into `dir` would overwrite
         // the skipped original `a.jpg`, so `save_paths` must reject it.
-        let err = save_paths(dir.path(), &all[..1], &all).unwrap_err();
+        let err = save_paths(dir.path(), &all[..1], &canonical_inputs(&all)).unwrap_err();
         assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
     }
 }

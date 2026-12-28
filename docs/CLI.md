@@ -206,6 +206,18 @@ The value must lie between 0 and 1 inclusive. The default of 1 keeps the origina
 distillation during those epochs. This setting has no effect when mosaic is disabled throughout training
 or there are no closing epochs.
 
+## Image folders in `folo predict`
+
+`folo predict` processes sources in command-line order. Within each folder it sorts entries by name
+and visits each subfolder before moving to the next entry. It follows directory links, skips links
+back to an ancestor when the paths can be resolved, and keeps each link's name in the output tree.
+Folder scans include `.jpg`, `.jpeg`, `.png`, `.bmp` and `.webp` files regardless of case.
+For repeatable results, keep the folder contents and links unchanged during the scan.
+
+`--vid-stride` and `--max-frames` apply to the combined list. For example, `--vid-stride 2 --max-frames 3`
+selects the first, third and fifth images. `--save` preserves the subfolders under each source and
+checks for overwrites against inputs whose paths resolve, including images skipped by either flag.
+
 ## Live streaming in `folo predict`
 
 `folo predict` supports both zero-dependency live inputs and `ffmpeg`-backed video / RTSP decoding and annotated video export:
