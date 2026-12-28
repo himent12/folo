@@ -73,6 +73,61 @@ fn dit_continuous_history_and_memory_match_full_forwards() {
     check(dit_raw(cfg, 43), Tensor::randn([2, 2, 2], 0.0, 0.4, &mut Rng::seed(63)));
 }
 
+// The transparent wrapper uses the same sampler, but its callbacks stay on the caller.
+folo_world::define_shared_world_model!(CallerModel);
+
+fn check_cpu_steps<W: WorldModel>(make: impl Fn() -> W) {
+    let build = || {
+        let model = make();
+        randomize_zero_init_layers(&model, 72, 0.02);
+        model
+    };
+    let cfg = SampleConfig::new(OdeSolver::Euler, 1);
+    let mut native = rollout_e(build(), cfg, 35);
+    let mut caller = rollout_e(CallerModel::new(build()), cfg, 35);
+    let _cast = folo_core::autocast();
+    for (id, cfg) in [(1, cfg), (2, SampleConfig::new(OdeSolver::Heun, 2).with_cfg_scale(1.5))] {
+        let action = folo_data::world::Action::Discrete(id);
+        let a = native.step_with_config(&action, &cfg).unwrap();
+        let b = caller.step_with_config(&action, &cfg).unwrap();
+        let (s, t) = (native.state(), caller.state());
+        assert_eq!((a.step, s.step, s.rng_counter), (b.step, t.step, t.rng_counter));
+        assert_eq!(s.action_history.to_vec::<u32>().unwrap(), t.action_history.to_vec::<u32>().unwrap());
+        for (got, expected) in [
+            (&a.frame, &b.frame),
+            (&a.raw_latent, &b.raw_latent),
+            (a.reward_tensor.as_ref().unwrap(), b.reward_tensor.as_ref().unwrap()),
+            (a.done_logits.as_ref().unwrap(), b.done_logits.as_ref().unwrap()),
+            (&s.context, &t.context),
+            (s.memory.as_ref().unwrap(), t.memory.as_ref().unwrap()),
+        ] {
+            assert!(!got.requires_grad());
+            assert_eq!(bits(got), bits(expected));
+        }
+        assert!(folo_core::is_grad_enabled());
+        assert_eq!(folo_core::autocast_dtype(), Some(DType::F16));
+    }
+}
+
+#[test]
+fn pooled_cpu_rollouts_match_caller_steps_bit_for_bit() {
+    check_cpu_steps(|| flow_raw(tiny_cfg(8, 2, 3).with_reward_done(true).with_memory_channels(4), 22));
+    check_cpu_steps(|| dit_raw(tiny_dit_cfg(8, 2, 3).with_reward_done(true).with_memory_channels(4), 42));
+}
+
+#[test]
+fn pooled_cpu_steps_include_latent_decoding() {
+    check_cpu_steps(|| {
+        let cfg = tiny_cfg(32, 2, 3).with_latent_channels(4).with_reward_done(true).with_memory_channels(4);
+        LatentFlowWorldModel::new(flow_raw(cfg, 22), tiny_vae(4, 4, 9)).unwrap()
+    });
+    check_cpu_steps(|| {
+        let cfg =
+            tiny_dit_cfg(32, 2, 3).with_latent_channels(4).with_reward_done(true).with_memory_channels(4);
+        LatentDiTWorldModel::new(dit_raw(cfg, 42), tiny_vae(4, 4, 9)).unwrap()
+    });
+}
+
 fn check_gpu_grid(
     mut model: impl WorldModel,
     dev: folo_core::Device,

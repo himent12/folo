@@ -953,6 +953,49 @@ per game for Shooter and Pong at two Euler steps and guidance 2. Only Shooter
 exercises the new path. Packing is paid on the first call to each projection.
 The [layer benchmark](CORE.md#token-windows-for-cpu-swiglu) reports that cost separately.
 
+### Scheduling a CPU step
+
+On native CPUs, `RolloutEngine::step` and `step_with_config` run a built-in UNet or DiT
+step in the [dedicated CPU pool](CORE.md#the-dedicated-pool). The same worker starts
+each parallel kernel, from noise generation through the ODE solve, optional VAE decode
+and context update. Kernels still divide their work among the workers. A caller already
+on a Rayon worker stays there. Custom models and their codecs stay on the calling thread,
+including wrappers that delegate to a native sampler. GPU, browser and batched rollouts
+keep their existing execution paths.
+
+On an i7-14700KF running Windows, the pooled step was faster in 93 of 120 paired
+one-step Euler windows across the four trained 64×64 games above. The median
+within-pair speedup was 1.080×. Both versions of `folo-world` were linked into one
+process using Rust 1.100.0, optimization level 3 and the same cached dependencies.
+The control was `88e1b7cfb`. Each pair used the same simulator reset, seed and actions,
+alternating which version ran first. Only `RolloutEngine::step` was timed.
+
+The [Windows benchmark helper](../tools/bench-ab.ps1) used High priority and eight
+Rayon workers on eight performance cores. The first series used 16 pairs of 12 frames
+per game. A second series used 16 pairs of eight frames on Arena and Breakout and
+12 pairs of four frames on Pong and Shooter. Each cell gives the median of the paired
+latency ratios (control divided by pooled) and the number of wins.
+
+| Game | Euler 1, first series | Euler 1, second series | Heun 2, second series | Euler 4, second series |
+|---|---:|---:|---:|---:|
+| Arena | 1.095× (13/16) | 1.048× (13/16) | — | — |
+| Breakout | 1.027× (8/16) | 1.070× (13/16) | — | — |
+| Pong | 1.101× (16/16) | 1.060× (8/12) | 1.030× (7/12) | 0.989× (6/12) |
+| Shooter | 1.085× (14/16) | 1.072× (8/12) | 1.046× (11/12) | 1.042× (9/12) |
+
+The gain depends on contention. With concurrent builds at normal process priority,
+one-step Euler won 74 of 128 pairs at eight workers (1.025× median) and 25 of 48
+at 28 workers (1.030×). The latter result is inconclusive. The two revisions agreed
+bit for bit on frame, raw latent, context, action history, available heads, memory
+and counters across 128 Euler steps per game and 32 steps each of Heun 2, Euler 4
+and guided Euler 2 on Pong and Shooter.
+
+To compare revisions, use the [CPU game protocol](#cpu-game-rollouts) with the same
+`feedback` benchmark source in each checkout. For two-step Heun, set
+`FOLO_BENCH_CPU_HEUN=1` and `FOLO_BENCH_STEPS=2`. This makes three velocity evaluations
+because the final interval uses Euler. For the default four-step Euler solve, unset
+`FOLO_BENCH_CPU_HEUN` and set `FOLO_BENCH_STEPS=4`.
+
 ## Benchmarks (RTX 4080 SUPER)
 
 Post-fusion numbers below were measured on **NVIDIA GeForce RTX 4080 SUPER** (Vulkan, `shader_f16 = true`,

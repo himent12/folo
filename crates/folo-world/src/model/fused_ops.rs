@@ -61,6 +61,27 @@ pub(crate) fn plan_key_bits() -> u64 {
     u64::from(fused_world_ops_enabled()) | (u64::from(force_mha_qk_rope()) << 1)
 }
 
+// The rollout runner reads the routing bits even on CPU. Core carries the forward modes,
+// while these two World overrides belong to the caller of this particular step.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn in_cpu_pool<R: Send>(run: impl FnOnce() -> R + Send) -> R {
+    struct Restore(u8, u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FUSED_WORLD_OPS_OVERRIDE.set(self.0);
+            FORCE_MHA_QK_ROPE_OVERRIDE.set(self.1);
+        }
+    }
+
+    let fused = FUSED_WORLD_OPS_OVERRIDE.get();
+    let force = FORCE_MHA_QK_ROPE_OVERRIDE.get();
+    folo_core::cpu::in_pool(move || {
+        let _restore =
+            Restore(FUSED_WORLD_OPS_OVERRIDE.replace(fused), FORCE_MHA_QK_ROPE_OVERRIDE.replace(force));
+        run()
+    })
+}
+
 /// Override fused world ops on the current thread (`Some(true)` force-enable, `Some(false)` force-disable,
 /// `None` restore env).
 ///
@@ -448,4 +469,34 @@ fn rope2d_tables_gpu_ok(rope2d: &RoPE2d, dev: folo_core::Device, has_f16: bool) 
         && [&rope2d.cos_h, &rope2d.sin_h, &rope2d.cos_w, &rope2d.sin_w]
             .into_iter()
             .all(|t| t.device() == dev && t.dtype() == dt)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cpu_pool_scopes_world_overrides_even_on_unwind() {
+    use folo_core::autograd::{is_bn_stats_update_enabled, no_bn_stats_update};
+    use folo_core::{autocast, autocast_dtype, no_grad};
+
+    let (_grad, _cast, _stats) = (no_grad(), autocast(), no_bn_stats_update());
+    set_fused_world_ops_override(Some(false));
+    set_force_mha_qk_rope_override(true);
+    in_cpu_pool(|| {
+        assert_eq!(plan_key_bits(), 2);
+        assert!(!is_grad_enabled() && !is_bn_stats_update_enabled());
+        assert_eq!(autocast_dtype(), Some(DType::F16));
+        let here = std::thread::current().id();
+        assert_eq!(in_cpu_pool(|| std::thread::current().id()), here);
+        let panic = std::panic::catch_unwind(|| {
+            in_cpu_pool(|| {
+                set_fused_world_ops_override(Some(true));
+                set_force_mha_qk_rope_override(false);
+                panic!("interrupted rollout");
+            });
+        });
+        assert!(panic.is_err());
+        assert_eq!(plan_key_bits(), 2);
+    });
+    assert_eq!(plan_key_bits(), 2);
+    set_fused_world_ops_override(None);
+    set_force_mha_qk_rope_override(false);
 }

@@ -175,6 +175,31 @@ fn ode_solvers_cfg_and_rollout_fork_determinism() {
 }
 
 #[test]
+fn custom_world_step_keeps_caller_thread_and_restores_modes_after_panic() {
+    use folo_core::autograd::{is_bn_stats_update_enabled, no_bn_stats_update};
+    use folo_core::{autocast, autocast_dtype, is_grad_enabled};
+
+    let caller = std::thread::current().id();
+    let model = FnWorldModel::new(tiny_cfg(8, 1, 2), move |x, _, _, _, action| {
+        assert_eq!(std::thread::current().id(), caller);
+        assert!(!is_grad_enabled() && !is_bn_stats_update_enabled());
+        assert_eq!(autocast_dtype(), None);
+        if action.to_vec::<u32>()?[0] == 1 {
+            panic!("interrupted callback");
+        }
+        Ok(vel_only(Tensor::zeros_like(x)?))
+    });
+    let mut engine = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 33);
+    let (_cast, _stats) = (autocast(), no_bn_stats_update());
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.step(&Action::Discrete(1))));
+    assert!(failed.is_err());
+    assert_eq!((engine.state().step, engine.state().rng_counter), (0, 0));
+    assert_eq!(engine.step(&Action::Discrete(0)).unwrap().step, 1);
+    assert!(is_grad_enabled() && !is_bn_stats_update_enabled());
+    assert_eq!(autocast_dtype(), Some(DType::F16));
+}
+
+#[test]
 fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
     let mut rng = Rng::seed(301);
     let model = FlowWorldModel::new(tiny_cont_cfg(32, 2, 2), &mut rng).unwrap();
@@ -207,7 +232,7 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
     );
 
     // Custom 3-ch 1x codec must NOT be bypassed by RolloutEngine.
-    struct InvertCodec;
+    struct InvertCodec(std::thread::ThreadId);
     impl SpatialCodec for InvertCodec {
         fn latent_channels(&self) -> usize {
             3
@@ -219,18 +244,18 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
             Ok(px.mul_scalar(-2.0)?.add_scalar(1.0)?)
         }
         fn decode(&self, z: &Tensor) -> folo_world::Result<Tensor> {
+            assert_eq!(std::thread::current().id(), self.0);
             Ok(z.clamp(-1.0, 1.0)?.mul_scalar(-0.5)?.add_scalar(0.5)?)
         }
     }
-    static INVERT: InvertCodec = InvertCodec;
-    struct CodecCopy(WorldModelConfig);
+    struct CodecCopy(WorldModelConfig, InvertCodec);
     impl Module for CodecCopy {}
     impl WorldModel for CodecCopy {
         fn config(&self) -> &WorldModelConfig {
             &self.0
         }
         fn codec(&self) -> &dyn SpatialCodec {
-            &INVERT
+            &self.1
         }
         fn predict_velocity(
             &self,
@@ -243,7 +268,8 @@ fn continuous_cfg_zero_action_done_only_custom_codec_and_non_finite_eval() {
             Ok(vel_only(ctx.narrow(1, 3 * (self.0.context_len - 1), 3)?.sub(x)?))
         }
     }
-    let mut ceng = rollout_e(CodecCopy(tiny_cfg(16, 2, 2)), SampleConfig::new(OdeSolver::Euler, 1), 3);
+    let model = CodecCopy(tiny_cfg(16, 2, 2), InvertCodec(std::thread::current().id()));
+    let mut ceng = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 3);
     let white = Image::new(16, 16, [255, 255, 255]);
     assert!(
         ceng.set_sample_config(ceng.sample_config().with_color_feedback(true)).is_err()
