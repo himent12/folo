@@ -149,6 +149,7 @@ fn conv2d_act_cat_3x3_and_train_parity_f32_f16_tc_nontc_and_no_f16() {
 
 #[test]
 fn conv2d_act_cat_grad_check_amp_plan_and_edges() {
+    let _poison; // Drop the private devices before releasing the later write lock.
     let _lk = TEST_LOCK.read().unwrap();
     let Some(tc) = TcDevs::new() else { return };
     let mut rng = Rng::seed(5302);
@@ -371,7 +372,7 @@ fn conv2d_act_cat_grad_check_amp_plan_and_edges() {
 
     // 7. Zero-dim zero-fill under poison_uninit(true).
     drop(_lk);
-    let _poison = PoisonGuard::enable();
+    _poison = PoisonGuard::enable();
     for &dt in float_dtypes(tc.has_f16()) {
         let w = dev_randn([6, 8, 3, 3], 0.2, dev, dt, &mut rng).requires_grad_();
         let (z0, z1) = (

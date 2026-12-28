@@ -131,6 +131,30 @@ fn private_slots_reuse_only_released_ordinals() {
 }
 
 #[test]
+fn stale_context_cache_releases_replaced_queue_before_thread_exit() {
+    // Exclude concurrent ForwardPlans cleanup, which temporarily clones all registered contexts.
+    let _exclusive = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let Some((dev, ctx)) = private_dev() else { return };
+    let marker = ctx.cached_static_value(0, &[], 1, || Ok::<_, ()>(())).unwrap();
+    let old = std::sync::Arc::downgrade(&marker);
+    drop(marker);
+    std::thread::spawn(move || {
+        // Even a miss used to pin every queue. Initialize the cache before wgpu's
+        // debug lock tracker, which would then be destroyed first on thread exit.
+        assert!(folo_gpu::context_for(Device::Gpu(usize::MAX)).is_none());
+        assert!(folo_gpu::context_for(dev).unwrap().same_device(&ctx));
+        ctx.sync().unwrap();
+        drop(ctx);
+        let (next, _fresh) = private_dev().unwrap();
+        assert_eq!(next, dev);
+        // Do not refresh the stale snapshot before the thread exits.
+        assert!(old.upgrade().is_none());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn reused_ordinal_refreshes_backend_and_context() {
     let _exclusive = TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let Some((dev, ctx)) = private_dev() else { return };

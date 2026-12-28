@@ -1595,6 +1595,10 @@ Keep the guard bound (use `_ctx` if unused) until the last operation on that dev
 `GpuBackend::new(ctx, device)` and call `folo_core::backend::register_backend` themselves.
 The thread-local cache for `folo_gpu::context_for` holds weak references. Replacing a registration invalidates
 cached lookups without leaving a worker's stale snapshot responsible for destroying the old GPU queue at thread exit.
+The separate `folo_core::backend::backend` cache can retain strong references for GPU ordinals 0 through 7.
+The integration harness starts private ordinals at 10 to stay outside that range. If you replace a registration,
+finish using the old device and its tensors first and serialize writers to the same ordinal. `folo_gpu::register`
+updates the core backend and GPU context registries in separate steps.
 
 ```rust
 let dev = folo_gpu::init()?;                          // Device::Gpu(0)
