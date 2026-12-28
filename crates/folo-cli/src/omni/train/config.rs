@@ -38,28 +38,24 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         ("--aux-vision", args.aux_vision.as_deref()),
         ("--vae", args.vae.as_deref()),
     ])?;
-    for &(flag, val, b, desc) in &[
-        ("--epochs", args.epochs.map(u64::from), bounds::TRAIN_EPOCHS, "in 1..=10000"),
-        ("--context", Some(args.context as u64), bounds::OMNI_CONTEXT_LEN, "in 1..=64"),
-        (
-            "--memory-channels",
-            Some(args.memory_channels as u64),
-            bounds::WORLD_MEMORY_CHANNELS,
-            "0 or in 4..=512",
-        ),
-        ("--dfl-margin", Some(u64::from(args.dfl_margin)), bounds::OMNI_DFL_MARGIN, "in 0..=4"),
-        (
-            "--rare-class-oversample",
-            Some(args.rare_class_oversample as u64),
-            bounds::OMNI_RARE_CLASS_OVERSAMPLE,
-            "in 1..=16",
-        ),
-    ] {
-        check_bound_u64(flag, val, b, desc)?;
-    }
+    check_bound_u64("--epochs", args.epochs.map(u64::from), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
     check_pos("--steps", args.steps)?;
     check_pos("--batch", args.batch as u64)?;
-    check_pos("--aux-vision-every", args.aux_vision_every.map(|v| v as u64))?;
+    check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
+    check_bound_u64("--context", args.context as u64, bounds::OMNI_CONTEXT_LEN, "in 1..=64")?;
+    check_bound_u64(
+        "--memory-channels",
+        args.memory_channels as u64,
+        bounds::WORLD_MEMORY_CHANNELS,
+        "0 or in 4..=512",
+    )?;
+    check_bound_u64("--dfl-margin", u64::from(args.dfl_margin), bounds::OMNI_DFL_MARGIN, "in 0..=4")?;
+    check_bound_u64(
+        "--rare-class-oversample",
+        args.rare_class_oversample as u64,
+        bounds::OMNI_RARE_CLASS_OVERSAMPLE,
+        "in 1..=16",
+    )?;
     check_non_neg_all(&[
         ("--subcell-weight", args.subcell_weight),
         ("--stal-min-px", args.stal_min_px),
@@ -78,16 +74,8 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         ("--small-entity-knockout-prob", args.small_entity_knockout_prob),
         ("--context-corrupt-prob", args.context_corrupt_prob),
     ])?;
-    for &(flag, val, b, desc) in &[
-        ("--lr", Some(args.lr), bounds::TRAIN_LR0, "in (0, 10)"),
-        ("--mal-gamma", args.mal_gamma.map(f64::from), bounds::OMNI_MAL_GAMMA, "in 0..=5"),
-        ("--vfl-alpha", args.vfl_alpha.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0"),
-        ("--encoder-lr-scale", Some(args.encoder_lr_scale), bounds::POSITIVE_FLOAT, "and > 0"),
-        ("--dynamics-lr-scale", Some(args.dynamics_lr_scale), bounds::POSITIVE_FLOAT, "and > 0"),
-        ("--aux-vision-weight", args.aux_vision_weight.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0"),
-    ] {
-        check_bound_f64(flag, val, b, desc)?;
-    }
+    check_bound_f64("--mal-gamma", args.mal_gamma.map(f64::from), bounds::OMNI_MAL_GAMMA, "in 0..=5")?;
+    check_bound_f64("--vfl-alpha", args.vfl_alpha.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0")?;
     if let Some(b) = args.qfl_beta {
         check_non_neg_f32("--qfl-beta", b)?;
         invalid_if!(b > 0.0 && b < 1.0, "`--qfl-beta` must be 0 or >= 1.0, got {b}");
@@ -101,6 +89,15 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
             cls.as_str()
         )));
     }
+    check_bound_f64("--encoder-lr-scale", args.encoder_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
+    check_bound_f64("--dynamics-lr-scale", args.dynamics_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
+    check_pos("--aux-vision-every", args.aux_vision_every.map(|v| v as u64))?;
+    check_bound_f64(
+        "--aux-vision-weight",
+        args.aux_vision_weight.map(f64::from),
+        bounds::POSITIVE_FLOAT,
+        "and > 0",
+    )?;
     if let Some(ref sz) = args.size {
         let _ = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
     }
@@ -408,4 +405,16 @@ pub(super) fn estimate_world_steps_per_epoch(
     )
     .map_err(|e| crate::world::world_data_error(e, dataset_path))?;
     Ok(loader.batches_per_epoch().div_ceil(tcfg.grad_accum_steps).max(1) as u64)
+}
+
+#[test]
+fn batch_is_validated_before_context() {
+    use crate::cli::{Cli, Command, OmniArgs, OmniCommand};
+    use clap::Parser;
+    let cli =
+        Cli::try_parse_from(["folo", "omni", "train", "--dataset", "ds", "--batch", "0", "--context", "0"])
+            .unwrap();
+    let Command::Omni(OmniArgs { command: OmniCommand::Train(args) }) = cli.command else { unreachable!() };
+    let err = validate_train_args(&args).unwrap_err();
+    assert!(err.message.contains("--batch"), "{}", err.message);
 }

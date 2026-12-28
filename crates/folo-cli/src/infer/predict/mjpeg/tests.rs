@@ -96,6 +96,23 @@ fn parse_content_type_handles_quoted_prefixed_and_invalid_headers() {
 }
 
 #[test]
+fn snapshot_with_maximum_limit_still_reads_the_image() {
+    use super::{FrameSource, MjpegInner, RawFrameData};
+    let mut src = MjpegSource {
+        safe_url: "http://cam/snapshot".into(),
+        inner: MjpegInner::SingleImage {
+            reader: Some(Box::new(Cursor::new(b"image"))),
+            max_frame_bytes: usize::MAX,
+        },
+        source_frame: 0,
+        started: std::time::Instant::now(),
+    };
+    let frame = src.next_frame(Vec::new()).unwrap().unwrap();
+    assert!(matches!(frame.data, RawFrameData::Encoded(bytes) if bytes == b"image"));
+    assert!(src.next_frame(Vec::new()).unwrap().is_none());
+}
+
+#[test]
 fn parser_decodes_content_length_and_boundary_delimited_streams_across_tiny_chunks() {
     let j1 = sample_jpeg([200, 10, 10]);
     let j2 = sample_jpeg([10, 200, 10]);
@@ -161,7 +178,7 @@ fn parser_handles_prefixed_boundary_header_limits_lwsp_and_errors() {
     }
 
     // False-positive boundary prefix inside binary data does not terminate the frame or loop.
-    let fake_payload = b"hello\n--camNOTABOUNDARY\nworld";
+    let fake_payload = b"hello\n--camNOTABOUNDARY\n--cam\x0c\n--cam--\r\r\nworld";
     let mut tricky = b"--cam\r\n\r\n".to_vec();
     tricky.extend_from_slice(fake_payload);
     tricky.extend_from_slice(b"\r\n--cam--");

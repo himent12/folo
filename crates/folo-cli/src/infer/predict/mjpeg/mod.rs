@@ -419,7 +419,7 @@ impl FrameSource for MjpegSource {
             MjpegInner::SingleImage { reader, max_frame_bytes } => {
                 let Some(r) = reader.take() else { return Ok(None) };
                 let mut buf = Vec::new();
-                r.take(*max_frame_bytes as u64 + 1)
+                r.take((*max_frame_bytes as u64).saturating_add(1))
                     .read_to_end(&mut buf)
                     .map_err(|e| read_io_err("stream", &self.safe_url, "image", e))?;
                 if buf.len() > *max_frame_bytes {

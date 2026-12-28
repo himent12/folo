@@ -19,7 +19,6 @@ use serde_json::json;
 use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
-use crate::output_file::path_identity;
 use crate::world::rollout::{check_non_neg_all, check_pos_all, check_unit_all};
 use crate::world::train::{TrainFlags, training_device};
 use crate::world::{
@@ -284,7 +283,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
 delegate_methods! {
     fn load_rl_world(weights: &Path, vae: Option<&Path>, device: folo_core::Device) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> => { let (m, meta, extra) = load_omni_model_any_with_extra(weights, device)?; check_omni_vae_presence(weights, &meta, vae)?; Ok((m, meta, extra)) };
     fn resolve_target_path(path: &Path) -> PathBuf => canonical_target(path).unwrap_or_else(|| path.to_path_buf());
-    fn same_target_path(existing_input: &Path, output: &Path) -> bool => path_identity(existing_input) == path_identity(output);
+    fn same_target_path(existing_input: &Path, output: &Path) -> bool => same_resolved_path(&resolve_target_path(existing_input), &resolve_target_path(output));
     fn same_resolved_path(a: &Path, b: &Path) -> bool => a == b || (cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
 }
 
@@ -420,6 +419,10 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::ffi::OsStrExt;
+            let a = dir.join(std::ffi::OsStr::from_bytes(b"\xfe.folo"));
+            let b = dir.join(std::ffi::OsStr::from_bytes(b"\xff.folo"));
+            assert!(!same_target_path(&a, &b));
             let models_sub = dir.join("models").join("sub");
             let work = dir.join("work");
             std::fs::create_dir_all(&models_sub).unwrap();

@@ -12,8 +12,6 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 delegate_methods! {
     /// Creates `path`'s parent directory when non-empty.
     pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> => match path.parent().filter(|p| !p.as_os_str().is_empty()) { Some(parent) => std::fs::create_dir_all(parent), None => Ok(()) };
-    /// Canonical case-folded (on Windows) identity string for path-collision checks.
-    pub(crate) fn path_identity(path: &Path) -> String => { let s = crate::dataset::canonical_target(path).unwrap_or_else(|| path.to_path_buf()).to_string_lossy().into_owned(); if cfg!(windows) { s.to_lowercase() } else { s } };
     /// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
     #[cfg(test)] pub(crate) fn dir_names(dir: &Path) -> Vec<String> => { let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(); names.sort(); names };
     fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> => create_temp_file_with(dir, skip_name, &NEXT_TEMP);

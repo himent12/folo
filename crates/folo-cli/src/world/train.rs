@@ -20,13 +20,13 @@ use crate::output::{CliError, Out};
 use crate::output_file::require_model_exists;
 use crate::train::RunClaim;
 
-use super::rollout::{check_non_neg_all, check_pos_all, check_unit_all};
+use super::rollout::check_pos_all;
 use super::vae::load_world_vae_model;
 use super::{
-    check_bound_f64, check_bound_u64, check_optional_path, check_unit_f32, describe_action_space,
-    device_label, format_schedule, invalid_config, normalize_zero, open_training_dataset, open_world_dataset,
-    parse_schedule, parse_size, resolve_world_device, run_weights_json, solver_name, watch_run_stop,
-    world_error, world_weights_error,
+    check_bound_f64, check_bound_u64, check_non_neg_f32, check_optional_path, check_unit_f32,
+    describe_action_space, device_label, format_schedule, invalid_config, normalize_zero,
+    open_training_dataset, open_world_dataset, parse_schedule, parse_size, resolve_world_device,
+    run_weights_json, solver_name, watch_run_stop, world_error, world_weights_error,
 };
 
 /// Fresh runs use clap defaults. Checkpoints and presets keep their own defaults for omitted flags.
@@ -271,11 +271,7 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule)
         "0, 4, or a multiple of scale groups (8; 4 for tiny) in 4..=512",
     )?;
     check_unit_f32("--self-forcing", args.self_forcing)?;
-    check_non_neg_all(&[
-        ("--shortcut-weight", args.shortcut_weight),
-        ("--context-noise", args.context_noise),
-        ("--cfg", args.cfg),
-    ])?;
+    check_non_neg_f32("--shortcut-weight", args.shortcut_weight)?;
     check_bound_f64("--shortcut-dt", f64::from(args.shortcut_dt), bounds::WORLD_SHORTCUT_DT, "in (0, 0.5]")?;
     check_bound_f64(
         "--shortcut-fraction",
@@ -283,10 +279,8 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule)
         bounds::WORLD_SHORTCUT_FRACTION,
         "in (0, 1]",
     )?;
-    check_unit_all(&[
-        ("--context-noise-prob", args.context_noise_prob),
-        ("--cfg-rescale", args.cfg_rescale),
-    ])?;
+    check_non_neg_f32("--context-noise", args.context_noise)?;
+    check_unit_f32("--context-noise-prob", args.context_noise_prob)?;
     check_bound_u64(
         "--terminal-oversample",
         args.terminal_oversample.map(|v| v as u64),
@@ -294,6 +288,8 @@ fn validate_train_args(args: &WorldTrainArgs) -> Result<([u32; 2], TimeSchedule)
         "in 1..=64",
     )?;
     let schedule = parse_schedule(&args.schedule)?;
+    check_non_neg_f32("--cfg", args.cfg)?;
+    check_unit_f32("--cfg-rescale", args.cfg_rescale)?;
     let image_size = parse_size(&args.size, 8, 1024, 8)?;
     check_optional_path("--out directory", args.out.as_deref())?;
     Ok((image_size, schedule))
@@ -594,6 +590,9 @@ mod tests {
             (3, 4, 0.25, 0.5, 0.5, 0.1, 0.4, "shifted:2.0", 1.5, 0.7)
         );
         validate_train_args(&a).expect("valid SOTA flags pass");
+        let both = parse_world_train(&["--schedule", "bogus", "--cfg-rescale", "2"]);
+        let err = validate_train_args(&both).unwrap_err();
+        assert!(err.message.contains("--schedule"), "{}", err.message);
 
         for case in [
             "--self-forcing-steps 0",

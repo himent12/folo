@@ -390,9 +390,17 @@ impl<R: Read> MjpegParser<R> {
     }
 }
 
-delegate_methods! {
-    fn is_possible_boundary_tail(tail: &[u8]) -> bool => tail == b"-" || tail.strip_prefix(b"--").unwrap_or(tail).strip_suffix(b"\r").unwrap_or_else(|| tail.strip_prefix(b"--").unwrap_or(tail)).iter().all(|&b| matches!(b, b' ' | b'\t'));
-    fn trim_lwsp(s: &[u8]) -> &[u8] => s.trim_ascii_end();
+fn is_possible_boundary_tail(tail: &[u8]) -> bool {
+    let rest = tail.strip_prefix(b"--").unwrap_or(tail);
+    tail == b"-" || trim_lwsp(rest.strip_suffix(b"\r").unwrap_or(rest)).is_empty()
+}
+
+// Multipart transport padding permits space and tab only. Other bytes can belong to the image.
+fn trim_lwsp(mut bytes: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

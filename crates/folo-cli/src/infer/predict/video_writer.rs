@@ -12,7 +12,7 @@ use folo_data::Image;
 
 use crate::bench::{io_err, rt_err, usage_err};
 use crate::output::CliError;
-use crate::output_file::{ensure_parent, path_identity};
+use crate::output_file::ensure_parent;
 
 use super::mjpeg::redact_url;
 use super::video::{
@@ -63,9 +63,12 @@ pub(super) fn check_save_video_path(
         return Err(usage_err(format!("--save-video parent {} is a file, not a folder", json::path(parent)))
             .hint(HINT));
     }
-    let dst_id = path_identity(dst);
+    let dst_norm = crate::dataset::canonical_target(dst);
     let check_not_same = |other: &Path, label: &str| -> Result<(), CliError> {
-        if path_identity(other) == dst_id {
+        let Some(ref dn) = dst_norm else { return Ok(()) };
+        if let Some(on) = crate::dataset::canonical_target(other)
+            && dn == &on
+        {
             return Err(usage_err(format!(
                 "--save-video {} collides with {label} {}",
                 json::path(dst),
@@ -370,6 +373,13 @@ mod tests {
             check_save_video_path(p, &model, None, None, None, None, std::slice::from_ref(&input))
         };
         assert!(chk(None).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let src = dir.join(std::ffi::OsStr::from_bytes(b"\xfe.mp4"));
+            let dst = dir.join(std::ffi::OsStr::from_bytes(b"\xff.mp4"));
+            check_save_video_path(Some(&dst), &model, None, None, None, None, &[src]).unwrap();
+        }
         for ext in ["out.mp4", "out.MKV", "out.webm"] {
             assert!(chk(Some(&dir.join(ext))).is_ok(), "{ext}");
         }

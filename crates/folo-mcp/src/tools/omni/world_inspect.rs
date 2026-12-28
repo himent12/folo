@@ -146,47 +146,38 @@ fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
     v.checked_add(mask).map(|x| x & !mask).ok_or_else(|| DataError::Format("alignment overflow".into()))
 }
 
-fn validate_shard_header(hdr: &FepHeader, m: &WorldManifest, path: &Path) -> Result<(), DataError> {
-    let checks: [(bool, String); 6] = [
-        (
-            hdr.continuous_actions == m.action_space.is_continuous(),
-            "action kind disagrees with world.yaml action_space".into(),
-        ),
-        (
-            hdr.action_dim as usize == m.action_space.size(),
-            format!(
-                "action_dim={} disagrees with world.yaml action_space size {}",
-                hdr.action_dim,
-                m.action_space.size()
-            ),
-        ),
-        (
-            hdr.codec == m.codec,
-            format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, m.codec),
-        ),
-        (
-            [hdr.width, hdr.height] == m.resolution,
-            format!(
-                "resolution {}x{} disagrees with world.yaml {}x{}",
-                hdr.width, hdr.height, m.resolution[0], m.resolution[1]
-            ),
-        ),
-        (
-            hdr.has_rewards == m.has_rewards,
-            format!(
-                "has_rewards={} disagrees with world.yaml has_rewards={}",
-                hdr.has_rewards, m.has_rewards
-            ),
-        ),
-        (
-            hdr.has_dones == m.has_dones,
-            format!("has_dones={} disagrees with world.yaml has_dones={}", hdr.has_dones, m.has_dones),
-        ),
-    ];
-    for (ok, msg) in checks {
-        if !ok {
-            return Err(DataError::Format(format!("shard {} {msg}", folo_api::json::path(path))));
-        }
+fn validate_shard_header(hdr: &FepHeader, manifest: &WorldManifest, path: &Path) -> Result<(), DataError> {
+    let err = |msg: String| Err(DataError::Format(format!("shard {} {msg}", folo_api::json::path(path))));
+    if hdr.continuous_actions != manifest.action_space.is_continuous() {
+        return err("action kind disagrees with world.yaml action_space".into());
+    }
+    if hdr.action_dim as usize != manifest.action_space.size() {
+        return err(format!(
+            "action_dim={} disagrees with world.yaml action_space size {}",
+            hdr.action_dim,
+            manifest.action_space.size()
+        ));
+    }
+    if hdr.codec != manifest.codec {
+        return err(format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, manifest.codec));
+    }
+    if [hdr.width, hdr.height] != manifest.resolution {
+        return err(format!(
+            "resolution {}x{} disagrees with world.yaml {}x{}",
+            hdr.width, hdr.height, manifest.resolution[0], manifest.resolution[1]
+        ));
+    }
+    if hdr.has_rewards != manifest.has_rewards {
+        return err(format!(
+            "has_rewards={} disagrees with world.yaml has_rewards={}",
+            hdr.has_rewards, manifest.has_rewards
+        ));
+    }
+    if hdr.has_dones != manifest.has_dones {
+        return err(format!(
+            "has_dones={} disagrees with world.yaml has_dones={}",
+            hdr.has_dones, manifest.has_dones
+        ));
     }
     Ok(())
 }

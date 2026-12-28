@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::output::{CliError, ExitCode, record_path};
-use crate::output_file::{ensure_parent, path_identity};
+use crate::output_file::ensure_parent;
 
 use super::{class_name, write_atomic};
 
@@ -88,6 +88,12 @@ pub(super) fn report_tables(
         record["edge_table"] = json!(record_path(path));
         record["edge_table_fingerprint"] = json!(table.fingerprint());
     }
+}
+
+fn path_identity(path: &Path) -> String {
+    let resolved = crate::dataset::canonical_target(path).unwrap_or_else(|| path.to_path_buf());
+    let s = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
 delegate_methods! {

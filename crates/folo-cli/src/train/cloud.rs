@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::bench::{StoreSession, not_found_err, usage_err};
 use crate::cli::bounds::{
     CLOUD_DISK_GB, CLOUD_MAX_HOURS, CLOUD_MAX_PREEMPT_RETRIES, CLOUD_SWARM_SIZE, NON_NEGATIVE_FLOAT,
-    NumericBounds, TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
+    TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
 };
 use crate::cli::{FormatArg, HeadArg, JsonEvents, TrainArgs};
 use crate::cloud::api_error;
@@ -85,29 +85,31 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         .hint("omit local-only flags when using `--cloud`"));
     }
     let check = |ok: bool, msg: String| if ok { Ok(()) } else { Err(invalid_config(msg)) };
-    let max_preempt_range = format!("0..={}", folo_server::store::MAX_PREEMPT_RETRIES);
-    let max_swarm_range = format!("1..={}", folo_api::MAX_SWARM_SIZE);
-    let u64_checks: &[(&str, Option<u64>, NumericBounds, &str)] = &[
-        ("--swarm-size", Some(u64::from(args.swarm_size)), CLOUD_SWARM_SIZE, &max_swarm_range),
-        ("--disk-gb", args.disk_gb.map(u64::from), CLOUD_DISK_GB, "10..=4096"),
-        (
-            "--max-preempt-retries",
-            args.max_preempt_retries.map(u64::from),
-            CLOUD_MAX_PREEMPT_RETRIES,
-            &max_preempt_range,
-        ),
-        ("--epochs", Some(u64::from(args.epochs)), TRAIN_EPOCHS, "1..=10000"),
-        ("--imgsz", Some(u64::from(args.imgsz)), TRAIN_IMGSZ, "64..=4096 and a multiple of 32"),
-    ];
-    for &(flag, val, b, range) in u64_checks {
-        if let Some(v) = val {
-            check(b.contains_u64(v), format!("{flag} must be in {range}, got {v}"))?;
-        }
-    }
+    check(
+        CLOUD_SWARM_SIZE.contains_u64(u64::from(args.swarm_size)),
+        format!("--swarm-size must be in 1..={}, got {}", folo_api::MAX_SWARM_SIZE, args.swarm_size),
+    )?;
     if let Some(h) = args.max_hours {
         check(CLOUD_MAX_HOURS.contains_f64(h), format!("--max-hours must be finite in 0.25..=720, got {h}"))?;
     }
+    if let Some(gb) = args.disk_gb {
+        check(
+            CLOUD_DISK_GB.contains_u64(u64::from(gb)),
+            format!("--disk-gb must be in 10..=4096, got {gb}"),
+        )?;
+    }
+    if let Some(n) = args.max_preempt_retries {
+        let max = folo_server::store::MAX_PREEMPT_RETRIES;
+        check(
+            CLOUD_MAX_PREEMPT_RETRIES.contains_u64(u64::from(n)),
+            format!("--max-preempt-retries must be in 0..={max}, got {n}"),
+        )?;
+    }
     check_max_preempt_retries(args.max_preempt_retries, true).map_err(api_error)?;
+    check(
+        TRAIN_EPOCHS.contains_u64(u64::from(args.epochs)),
+        format!("--epochs must be in 1..=10000, got {}", args.epochs),
+    )?;
     if matches!(args.format, FormatArg::Voc) {
         return Err(invalid_config("`--format voc` is not supported with `--cloud` (cloud training accepts `auto`, `yolo`, or `coco`)")
             .hint("convert the dataset with `folo dataset convert` or omit `--format voc`"));
@@ -118,6 +120,10 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
     }
     let b = args.batch.fixed_or_default();
     check((1..=1024).contains(&b), format!("--batch must be in 1..=1024, got {b}"))?;
+    check(
+        TRAIN_IMGSZ.contains_u64(u64::from(args.imgsz)),
+        format!("--imgsz must be in 64..=4096 and a multiple of 32, got {}", args.imgsz),
+    )?;
     check(
         TRAIN_LR0.contains_f64(f64::from(args.lr0)),
         format!("--lr0 must be in (0, 10), got {}", args.lr0),
@@ -473,6 +479,8 @@ mod tests {
             ("--hybrid --server http://localhost:7878", "--hybrid"),
             ("--swarm-size 0", "--swarm-size"),
             ("--swarm-size 9", "--swarm-size"),
+            ("--max-hours 0 --disk-gb 1", "--max-hours"),
+            ("--format voc --imgsz 1", "--format voc"),
             ("--format voc", "--format voc"),
             ("--batch auto", "--batch auto"),
             ("--model folo2-n", "folo2-n"),
