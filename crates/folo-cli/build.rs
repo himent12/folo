@@ -9,7 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
-    let sha = build_git::revision()
+    let sha = build_git::revision(false)
         .map(|s| s.chars().take(12).collect::<String>())
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=FOLO_GIT_SHA={sha}");

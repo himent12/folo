@@ -14,9 +14,10 @@ folo --version                            # folo 0.1.0 (1a2b3c4d5e6f 2026-11-08)
 ```
 
 `folo --version` prints the workspace version (`[workspace.package] version` in the root `Cargo.toml`, the single
-source of truth), the 12-character commit and the UTC build date, baked in by `crates/folo-cli/build.rs`. Outside a
-git checkout the commit is `unknown` unless `FOLO_GIT_SHA` is set; `SOURCE_DATE_EPOCH` pins the date for
-reproducible builds.
+source of truth), the 12-character commit and the UTC build date, baked in by `crates/folo-cli/build.rs`.
+Incremental builds track the current commit in linked worktrees and after Git packs branch refs.
+Outside a Git checkout the commit is `unknown` unless `FOLO_GIT_SHA` is set. Set `SOURCE_DATE_EPOCH` to pin
+the date for reproducible builds.
 
 `--release` (thin LTO, one codegen unit) is what releases and benchmark numbers use, and it takes minutes to build,
 also after a small edit. For iterating on the CLI or the server, `cargo build --profile fast -p folo-cli` (the
