@@ -198,6 +198,18 @@ pub(crate) fn encode_conv_backward_input_subpixel(
     })
 }
 
+#[cfg(test)]
+mod wide_wgrad;
+
+// These FOLO2-X projections exceed the per-image partial cap. Keep the generic
+// split-K plan and only change how it stages the contiguous NCHW input.
+fn wide_pointwise(d: &Conv2dDesc) -> bool {
+    d.n == 32
+        && d.groups == 1
+        && d.is_pointwise()
+        && matches!((d.h, d.w, d.c_in, d.c_out), (20, 20, 960 | 1600 | 1920, 960) | (40, 40, 1280, 640))
+}
+
 fn pick_config_weight_grad(m: usize, n: usize) -> CoopConfig {
     if m.div_ceil(64) > MAX_WG {
         CoopConfig::C128X128
@@ -235,9 +247,15 @@ pub(crate) fn encode_conv_backward_weight(
         return Ok(false);
     };
     let pw = conv::can_pointwise_wgrad(d, cfg.bk as usize, g.m * g.n * d.groups);
-    let launch =
+    let mut launch =
         conv::plan_wgrad_launch(d, g, (oh, ow), (cfg.bm, cfg.bn, cfg.bk, cfg.threads()), MAX_WG, pw)?;
     let (_, b_col) = col_major_tiles(ctx, cfg, false, true, launch.gp.k > cfg.bk as usize);
+    let wide = wide_pointwise(d);
+    #[cfg(test)]
+    let wide = wide_wgrad::override_route(wide);
+    if !pw && !launch.per_img && wide && cfg == CoopConfig::C64X128 && launch.vec_abc.0 {
+        launch.vec_abc.1 = true;
+    }
     let out_dt = if launch.total_slabs > 1 { DType::F32 } else { out };
     let mut spec = launch
         .spec(base_spec(&launch.gp, out_dt, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (oh, ow))

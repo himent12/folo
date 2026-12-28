@@ -146,7 +146,12 @@ cargo bench -p folo-gpu --bench project       # detector neck, including 2× nea
   machine with a GPU.
 - Software adapters (WARP, llvmpipe) are skipped too unless `FOLO_GPU_TEST_SOFTWARE=1`.
 - `FOLO_GPU_BACKEND=dx12` (or `vulkan`, `metal`) and `FOLO_GPU_ADAPTER=<index | name>` pick what the tests run on.
-- Nothing is `#[ignore]`d. Keep GPU test runs short (`AGENTS.md`): the GPU is often shared.
+- `src/kernels/coop/convolution/wide_wgrad.rs` checks split-K plans and generated shaders for the four wide
+  FOLO2-X projections, plus a small CPU parity case on tensor cores. Its manual A/B benchmark requires
+  cooperative matrices. Run it with `FOLO_GPU_BACKEND=vulkan cargo test --release --locked -p folo-gpu --lib wide_wgrad -- --include-ignored --nocapture --test-threads=1`.
+  It checks bitwise agreement on nonzero gradients and reports median time per weight gradient including
+  reduction and amortized synchronization. Each arm runs 12 calls per round, alternating order over two
+  warmup and ten measured rounds. The forced generic route exists only in test builds.
 - Benches: `gemm` (GFLOPS, f32 and f16, transposed, batched), `conv` (conv2d at YOLO-typical shapes), `conv_model`
   (folo-n and folo-s forward convs at batch 16), `pointwise` (FOLO-n 1×1 projection tiles, including concatenated inputs),
   `spatial` (small 3×3 inference tiles at batch 1), `halo` (direct 3×3 strips in FOLO-n, World and Omni),

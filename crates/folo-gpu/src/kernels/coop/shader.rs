@@ -63,6 +63,28 @@ fn emit_tile_store(
     }
 }
 
+// A 32-wide K tile may cross an image boundary (400 pixels). Each
+// four-pixel load stays in one plane, and all channels of a lane share K.
+fn pointwise_b_load(s: &mut String, c: &CommonSpec, pb: &Lines) {
+    let _ = writeln!(
+        s,
+        "    let bk4 = k0 + {} * 4u; let bn4 = bk4 / OHOW;
+    let bbase4 = (offB + bn4 * SBN + (bk4 - bn4 * OHOW)) / 4u;",
+        pb.inner_expr()
+    );
+    for u in 0..pb.count {
+        let col = format!("n0 + {}", pb.outer(u));
+        let n_check = format!("{col} < N");
+        s.push_str(&guarded_assign(
+            c.check_n.then_some(n_check.as_str()),
+            c.check_k.then_some("bk4 < K"),
+            &format!("rb{u}"),
+            &format!("MB[bbase4 + ({col}) * (OHOW / 4u)]"),
+            "vec4<f16>(0.0)",
+        ));
+    }
+}
+
 pub(crate) fn gen_coop(spec: &Spec) -> String {
     let c = CommonSpec::decode(spec, 32);
     let cfg =
@@ -92,14 +114,17 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     );
 
     let mut s = String::new();
-    let (a_reg, b_reg) = (wgsl_ty(true, c.va), wgsl_ty(true, c.vb && !conv_mode));
+    let pointwise_b = c.mode == 3 && !c.per_img && c.vb;
+    let vec_b = c.vb && (!conv_mode || pointwise_b);
+    let trans_b = (c.tb && !conv_mode) || pointwise_b;
+    let (a_reg, b_reg) = (wgsl_ty(true, c.va), wgsl_ty(true, vec_b));
     emit_bindings(
         &mut s,
         &c,
         if spec.get_bool("OUT_F16") { "alias CT = f16;\n" } else { "alias CT = f32;\n" },
         ["MA", "MB", "MBIAS", "MC"],
         [a_reg, b_reg, "CT", if c.vc { "vec4<CT>" } else { "CT" }],
-        wgsl_ty(true, c.vb && !conv_mode),
+        b_reg,
         "MRES",
     );
     let second_bufs = if double_buf {
@@ -122,8 +147,12 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     );
 
     let pa = lines(threads, load_dims(c.va, c.ta, c.bm, c.bk));
-    let pb = lines(threads, if conv_mode { (c.bn, c.bk * c.bn) } else { load_dims(c.vb, c.tb, c.bk, c.bn) });
-    let wb = (c.mode == 3).then(|| conv::wgrad_b_units(threads, c.bk, c.bn, spec.get_u32("WG_RUN", 8)));
+    let pb = lines(
+        threads,
+        if conv_mode && !pointwise_b { (c.bn, c.bk * c.bn) } else { load_dims(vec_b, trans_b, c.bk, c.bn) },
+    );
+    let wb = (c.mode == 3 && !pointwise_b)
+        .then(|| conv::wgrad_b_units(threads, c.bk, c.bn, spec.get_u32("WG_RUN", 8)));
     emit_conv_setup(&mut s, &c, spec, &pb.inner_expr(), "wbase", wb.as_ref());
 
     for u in 0..pa.count {
@@ -181,7 +210,9 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
             )));
         }
     }
-    if let Some(wb) = &wb {
+    if pointwise_b {
+        pointwise_b_load(&mut load, &c, &pb);
+    } else if let Some(wb) = &wb {
         load.push_str(&conv::wgrad_b_load(
             wb,
             "MB",
@@ -247,13 +278,8 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
                 if b_col { format!("{} * {sb}u + {row}", w.jj) } else { format!("{row} * {sb}u + {}", w.jj) };
             let _ = writeln!(st, "    Bs{buf}[{idx}] = rb{u};");
         }
-        if c.mode != 3 {
-            emit_tile_store(
-                &mut st,
-                &pb,
-                (&format!("Bs{buf}"), sb, "rb"),
-                (c.vb && !conv_mode, c.tb && !conv_mode, b_col),
-            );
+        if wb.is_none() {
+            emit_tile_store(&mut st, &pb, (&format!("Bs{buf}"), sb, "rb"), (vec_b, trans_b, b_col));
         }
         st
     };
