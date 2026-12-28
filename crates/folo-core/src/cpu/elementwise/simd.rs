@@ -56,24 +56,17 @@ macro_rules! x86_loop {
         // SAFETY: caller asserted every input/output slice has length `>= n`; `off + $lanes <= n`.
         unsafe {
             while i + $pair <= n {
-                let r0 = {
-                    let $off = i;
-                    $vexpr
-                };
-                let r1 = {
-                    let $off = i + $lanes;
-                    $vexpr
-                };
+                let $off = i;
+                let r0 = $vexpr;
+                let $off = i + $lanes;
+                let r1 = $vexpr;
                 std::arch::x86_64::$store(dp.add(i), r0);
                 std::arch::x86_64::$store(dp.add(i + $lanes), r1);
                 i += $pair;
             }
             if i + $lanes <= n {
-                let r0 = {
-                    let $off = i;
-                    $vexpr
-                };
-                std::arch::x86_64::$store(dp.add(i), r0);
+                let $off = i;
+                std::arch::x86_64::$store(dp.add(i), $vexpr);
                 i += $lanes;
             }
         }
@@ -132,6 +125,89 @@ macro_rules! x86_loop {
         });
         (&mut dst[i..], &src[i..])
     }};
+    (@bin_loops $isa:ident, $feat:literal, $set1:ident; $va:ident, $vb:ident => $vexpr:expr; $sa:ident, $sb:ident => $sexpr:expr $(; params $($p:ident => $vp:ident),+)?) => {{
+        #[target_feature(enable = $feat)]
+        unsafe fn vv(a: &[f32], b: &[f32], out: &mut [f32] $(, $($p: f32),+)?) {
+            $($(let $vp = std::arch::x86_64::$set1($p);)+)?
+            let (at, bt, ot) = $crate::cpu::elementwise::simd::x86_loop!($isa, binary; a, b, out, $va, $vb => $vexpr);
+            ot.iter_mut().zip(at).zip(bt).for_each(|((o, &$sa), &$sb)| *o = $sexpr);
+        }
+        #[target_feature(enable = $feat)]
+        unsafe fn vs(a: &[f32], $sb: f32, out: &mut [f32] $(, $($p: f32),+)?) {
+            $($(let $vp = std::arch::x86_64::$set1($p);)+)?
+            let $vb = std::arch::x86_64::$set1($sb);
+            let (at, ot) = $crate::cpu::elementwise::simd::x86_loop!($isa, unary; a, out, $va => $vexpr);
+            ot.iter_mut().zip(at).for_each(|(o, &$sa)| *o = $sexpr);
+        }
+        #[target_feature(enable = $feat)]
+        unsafe fn sv($sa: f32, b: &[f32], out: &mut [f32] $(, $($p: f32),+)?) {
+            $($(let $vp = std::arch::x86_64::$set1($p);)+)?
+            let $va = std::arch::x86_64::$set1($sa);
+            let (bt, ot) = $crate::cpu::elementwise::simd::x86_loop!($isa, unary; b, out, $vb => $vexpr);
+            ot.iter_mut().zip(bt).for_each(|(o, &$sb)| *o = $sexpr);
+        }
+        (vv, vs, sv)
+    }};
+    (@go1 $isa:ident, $feat:literal, $set1:ident; $x:expr, $lx:expr; $v:ident => $ve:expr, $s:ident => $se:expr $(; $($p:ident => $vp:ident),+)?) => {{
+        #[target_feature(enable = $feat)]
+        unsafe fn slice(src: &[f32], dst: &mut [f32] $(, $($p: f32),+)?) {
+            $($(let $vp = std::arch::x86_64::$set1($p);)+)?
+            let (xt, ot) = $crate::cpu::elementwise::simd::x86_loop!($isa, unary; src, dst, $v => $ve);
+            ot.iter_mut().zip(xt).for_each(|(o, &$s)| *o = $se);
+        }
+        // SAFETY: required x86 target feature checked by caller.
+        Some($crate::cpu::elementwise::map1_with($x, $lx, |s, o| unsafe { slice(s, o $(, $($p),+)?) }, |$s| $se))
+    }};
+    (@go_bias $isa:ident, $feat:literal, $set1:ident, $add:ident; $v:expr, $bias:expr; $vx:ident => $ve:expr, $sx:ident => $se:expr $(; $($p:ident => $vp:ident),+)?) => {{
+        #[target_feature(enable = $feat)]
+        unsafe fn go(v: &mut [f32], bias: f32 $(, $($p: f32),+)?) {
+            let b = std::arch::x86_64::$set1(bias);
+            $($(let $vp = std::arch::x86_64::$set1($p);)+)?
+            let tail = $crate::cpu::elementwise::simd::x86_loop!($isa, inplace; v, raw => { let $vx = std::arch::x86_64::$add(raw, b); $ve });
+            tail.iter_mut().for_each(|slot| { let $sx = *slot + bias; *slot = $se; });
+        }
+        // SAFETY: required x86 target feature checked by caller.
+        unsafe { go($v, $bias $(, $($p),+)?) };
+        true
+    }};
+    (@try_binary $isa:ident, $feat:literal, $set1:ident, $add:ident, $sub:ident, $mul:ident, $div:ident, $max_ex:ident, $min_ex:ident, $cmp1:ident; $op:expr, $a:expr, $la:expr, $b:expr, $lb:expr) => {{
+        macro_rules! go2 {
+            ($va:ident, $vb:ident => $vexpr:expr; $sa:ident, $sb:ident => $sexpr:expr) => {{
+                let (vv, vs, sv) = $crate::cpu::elementwise::simd::x86_loop!(
+                    @bin_loops $isa, $feat, $set1; $va, $vb => $vexpr; $sa, $sb => $sexpr
+                );
+                // SAFETY: required x86 target feature checked by caller.
+                Some($crate::cpu::elementwise::map2_with(
+                    $a, $la, $b, $lb,
+                    |x, y, o| unsafe { vv(x, y, o) },
+                    |x, y, o| unsafe { vs(x, y, o) },
+                    |x, y, o| unsafe { sv(x, y, o) },
+                    |$sa, $sb| $sexpr,
+                ))
+            }};
+        }
+        macro_rules! cmp {
+            ($pred:ident, $cop:tt) => {
+                go2!(vx, vy => $cmp1!(vx, vy, $pred); sx, sy => $crate::cpu::elementwise::mask(sx $cop sy))
+            };
+        }
+        use $crate::backend::BinaryOp::*;
+        match $op {
+            Add => go2!(vx, vy => std::arch::x86_64::$add(vx, vy); sx, sy => sx + sy),
+            Sub => go2!(vx, vy => std::arch::x86_64::$sub(vx, vy); sx, sy => sx - sy),
+            Mul => go2!(vx, vy => std::arch::x86_64::$mul(vx, vy); sx, sy => sx * sy),
+            Div => go2!(vx, vy => std::arch::x86_64::$div(vx, vy); sx, sy => sx / sy),
+            Maximum => go2!(vx, vy => $max_ex(vx, vy); sx, sy => $crate::cpu::elementwise::max_num(sx, sy)),
+            Minimum => go2!(vx, vy => $min_ex(vx, vy); sx, sy => $crate::cpu::elementwise::min_num(sx, sy)),
+            Eq => cmp!(_CMP_EQ_OQ, ==),
+            Ne => cmp!(_CMP_NEQ_UQ, !=),
+            Gt => cmp!(_CMP_GT_OQ, >),
+            Ge => cmp!(_CMP_GE_OQ, >=),
+            Lt => cmp!(_CMP_LT_OQ, <),
+            Le => cmp!(_CMP_LE_OQ, <=),
+            Pow | Atan2 => None,
+        }
+    }};
     (@tail $lanes:literal, $pair:literal, $load:ident, $store:ident;
         $src:expr, $dst:expr, $vx:ident => $vexpr:expr) => {
         if !$src.is_empty() {
@@ -144,6 +220,21 @@ macro_rules! x86_loop {
                 std::arch::x86_64::$store(pad.as_mut_ptr(), $vexpr);
             }
             $dst.copy_from_slice(&pad[..n]);
+        }
+    };
+    (@tail2 $lanes:literal, $pair:literal, $load:ident, $store:ident;
+        $a:expr, $b:expr, $dst:expr, $va:ident, $vb:ident => $vexpr:expr) => {
+        if !$a.is_empty() {
+            let (mut pa, mut pb) = ([0f32; $lanes], [0f32; $lanes]);
+            let n = $a.len();
+            pa[..n].copy_from_slice($a);
+            pb[..n].copy_from_slice($b);
+            // SAFETY: Stack pads hold one vector each; loads complete before store.
+            unsafe {
+                let ($va, $vb) = (std::arch::x86_64::$load(pa.as_ptr()), std::arch::x86_64::$load(pb.as_ptr()));
+                std::arch::x86_64::$store(pa.as_mut_ptr(), $vexpr);
+            }
+            $dst.copy_from_slice(&pa[..n]);
         }
     };
 }
@@ -235,84 +326,20 @@ pub(super) use scalar_v;
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_v {
-    (ty) => {
-        std::arch::x86_64::__m256
-    };
-    (splat $x:expr) => {
-        std::arch::x86_64::_mm256_set1_ps($x)
-    };
-    (isplat $x:expr) => {
-        std::arch::x86_64::_mm256_set1_epi32($x)
-    };
-    (add $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_add_ps($a, $b)
-    };
-    (sub $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_sub_ps($a, $b)
-    };
-    (mul $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_mul_ps($a, $b)
-    };
-    (abs $a:expr) => {
-        std::arch::x86_64::_mm256_andnot_ps(std::arch::x86_64::_mm256_set1_ps(-0.0), $a)
-    };
-    (sign $a:expr) => {
-        std::arch::x86_64::_mm256_and_ps(std::arch::x86_64::_mm256_set1_ps(-0.0), $a)
-    };
-    (or_sign $a:expr, $s:expr) => {
-        std::arch::x86_64::_mm256_or_ps($a, $s)
-    };
-    (max_b $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_max_ps($a, $b)
-    };
-    (min_b $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_min_ps($a, $b)
-    };
-    (ge $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_GE_OQ }>($a, $b)
-    };
-    (lt $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_LT_OQ }>($a, $b)
-    };
-    (eq $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_EQ_OQ }>($a, $b)
-    };
-    (is_nan $a:expr) => {
-        std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_UNORD_Q }>($a, $a)
-    };
-    (select $m:expr, $t:expr, $f:expr) => {
-        std::arch::x86_64::_mm256_blendv_ps($f, $t, $m)
-    };
-    (cast_i $a:expr) => {
-        std::arch::x86_64::_mm256_castps_si256($a)
-    };
-    (cast_f $a:expr) => {
-        std::arch::x86_64::_mm256_castsi256_ps($a)
-    };
-    (iadd $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_add_epi32($a, $b)
-    };
-    (isub $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_sub_epi32($a, $b)
-    };
-    (iand $a:expr, $b:expr) => {
-        std::arch::x86_64::_mm256_and_si256($a, $b)
-    };
-    (ishr $a:expr, $k:literal) => {
-        std::arch::x86_64::_mm256_srai_epi32::<$k>($a)
-    };
-    (ishl $a:expr, $k:literal) => {
-        std::arch::x86_64::_mm256_slli_epi32::<$k>($a)
-    };
-    (itof $a:expr) => {
-        std::arch::x86_64::_mm256_cvtepi32_ps($a)
-    };
-    (mask_i $m:expr, $val:expr) => {
-        std::arch::x86_64::_mm256_and_si256(
-            std::arch::x86_64::_mm256_castps_si256($m),
-            std::arch::x86_64::_mm256_set1_epi32($val),
-        )
-    };
+    (sign $a:expr) => (std::arch::x86_64::_mm256_and_ps(std::arch::x86_64::_mm256_set1_ps(-0.0), $a));
+    (or_sign $a:expr, $s:expr) => (std::arch::x86_64::_mm256_or_ps($a, $s));
+    (max_b $a:expr, $b:expr) => (std::arch::x86_64::_mm256_max_ps($a, $b));
+    (min_b $a:expr, $b:expr) => (std::arch::x86_64::_mm256_min_ps($a, $b));
+    (eq $a:expr, $b:expr) => (std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_EQ_OQ }>($a, $b));
+    (is_nan $a:expr) => (std::arch::x86_64::_mm256_cmp_ps::<{ std::arch::x86_64::_CMP_UNORD_Q }>($a, $a));
+    (cast_i $a:expr) => (std::arch::x86_64::_mm256_castps_si256($a));
+    (cast_f $a:expr) => (std::arch::x86_64::_mm256_castsi256_ps($a));
+    (iand $a:expr, $b:expr) => (std::arch::x86_64::_mm256_and_si256($a, $b));
+    (ishr $a:expr, $k:literal) => (std::arch::x86_64::_mm256_srai_epi32::<$k>($a));
+    (ishl $a:expr, $k:literal) => (std::arch::x86_64::_mm256_slli_epi32::<$k>($a));
+    (itof $a:expr) => (std::arch::x86_64::_mm256_cvtepi32_ps($a));
+    (mask_i $m:expr, $val:expr) => (std::arch::x86_64::_mm256_and_si256(std::arch::x86_64::_mm256_castps_si256($m), std::arch::x86_64::_mm256_set1_epi32($val)));
+    ($($t:tt)*) => ($crate::cpu::simd_avx2!($($t)*));
 }
 #[cfg(target_arch = "x86_64")]
 pub(super) use avx2_v;
@@ -498,160 +525,103 @@ pub(crate) fn silu8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     fma_silu_body!(avx2_v, fm, fnm, x)
 }
 
+macro_rules! dispatch_x86_wasm {
+    (len: $len:expr, avx512: $p512:expr => $f512:expr, avx2: ($det:ident, $feat:literal) => $f256:expr, wasm: $w:expr, scalar: $s:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        if $len >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
+            return $f512;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if $det() {
+            return $f256;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            return $w;
+        }
+        #[allow(unreachable_code)]
+        {
+            $s
+        }
+    }};
+}
+pub(super) use dispatch_x86_wasm;
+
 macro_rules! define_unary_slice {
+    (@run $isa:ident, $feat:literal, $x:expr, $out:expr, $v:ident => $ve:expr) => {{
+        #[target_feature(enable = $feat)]
+        fn run(x: &[f32], out: &mut [f32]) {
+            let (xt, ot) = crate::cpu::elementwise::simd::x86_loop!($isa, unary; x, out, $v => $ve);
+            crate::cpu::elementwise::simd::x86_loop!($isa, tail; xt, ot, $v => $ve);
+        }
+        unsafe { run($x, $out) }
+    }};
     ($pub_fn:ident, $vec16:ident, $vec8:ident, $scalar:ident) => {
         pub(crate) fn $pub_fn(x: &[f32], out: &mut [f32]) {
             debug_assert_eq!(x.len(), out.len());
             #[cfg(target_arch = "x86_64")]
-            if x.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
-                #[target_feature(enable = "avx512f")]
-                fn avx512(x: &[f32], out: &mut [f32]) {
-                    let (xt, ot) = crate::cpu::elementwise::simd::x86_loop!(avx512, unary;
-                        x, out, v => crate::cpu::elementwise::avx512_ops::$vec16(v)
-                    );
-                    crate::cpu::elementwise::simd::x86_loop!(avx512, tail;
-                        xt, ot, v => crate::cpu::elementwise::avx512_ops::$vec16(v)
-                    );
-                }
-                // SAFETY: AVX-512F was detected above.
-                return unsafe { avx512(x, out) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::simd::has_avx2() {
-                #[target_feature(enable = "avx2")]
-                fn avx2(x: &[f32], out: &mut [f32]) {
-                    let (xt, ot) = crate::cpu::elementwise::simd::x86_loop!(
-                        avx2, unary; x, out, v => $vec8(v)
-                    );
-                    crate::cpu::elementwise::simd::x86_loop!(avx2, tail; xt, ot, v => $vec8(v));
-                }
-                // SAFETY: AVX2 was detected above.
-                return unsafe { avx2(x, out) };
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            { return super::wasm_simd::$pub_fn(x, out); }
-            #[allow(unreachable_code)]
-            out.iter_mut().zip(x).for_each(|(o, &v)| *o = $scalar(v));
+            use crate::cpu::elementwise::simd::has_avx2;
+            crate::cpu::elementwise::simd::dispatch_x86_wasm!(
+                len: x.len(),
+                avx512: () => crate::cpu::elementwise::simd::define_unary_slice!(@run avx512, "avx512f", x, out, v => crate::cpu::elementwise::avx512_ops::$vec16(v)),
+                avx2: (has_avx2, "avx2") => crate::cpu::elementwise::simd::define_unary_slice!(@run avx2, "avx2", x, out, v => $vec8(v)),
+                wasm: super::wasm_simd::$pub_fn(x, out),
+                scalar: out.iter_mut().zip(x).for_each(|(o, &v)| *o = $scalar(v))
+            );
         }
     };
 }
 pub(super) use define_unary_slice;
 
 macro_rules! define_bwd_slice {
+    (@run_vv $isa:ident, $feat:literal, $tail:tt, $x:expr, $g:expr, $out:expr, |$vx:ident, $vg:ident| $ve:expr, |$sx:ident, $sg:ident| $se:expr) => {{
+        #[target_feature(enable = $feat)]
+        fn run(x: &[f32], g: &[f32], out: &mut [f32]) {
+            let (xt, gt, ot) = crate::cpu::elementwise::simd::x86_loop!($isa, binary; x, g, out, $vx, $vg => $ve);
+            crate::cpu::elementwise::simd::define_bwd_slice!(@tail_vv $tail, $isa, xt, gt, ot, |$vx, $vg| $ve, |$sx, $sg| $se);
+        }
+        unsafe { run($x, $g, $out) }
+    }};
+    (@run_bc $isa:ident, $feat:literal, $set1:ident, $tail:tt, $x:expr, $sg:ident, $out:expr, |$vx:ident, $vg:ident| $ve:expr, $sx:ident => $se:expr) => {{
+        #[target_feature(enable = $feat)]
+        fn run(x: &[f32], $sg: f32, out: &mut [f32]) {
+            let $vg = std::arch::x86_64::$set1($sg);
+            let (xt, ot) = crate::cpu::elementwise::simd::x86_loop!($isa, unary; x, out, $vx => $ve);
+            crate::cpu::elementwise::simd::define_bwd_slice!(@tail_bc $tail, $isa, xt, ot, $vx, $vg, $ve, $sx, $se);
+        }
+        unsafe { run($x, $sg, $out) }
+    }};
     (@raw $pub_fn:ident, $pub_bc_fn:ident, |$vx16:ident, $vg16:ident| $vexpr16:expr, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr, $tail:tt) => {
         pub(crate) fn $pub_fn(x: &[f32], g: &[f32], out: &mut [f32]) {
-            debug_assert_eq!(x.len(), g.len());
-            debug_assert_eq!(x.len(), out.len());
+            debug_assert!(x.len() == g.len() && x.len() == out.len());
             #[cfg(target_arch = "x86_64")]
-            if x.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
-                #[target_feature(enable = "avx512f")]
-                fn avx512(x: &[f32], g: &[f32], out: &mut [f32]) {
-                    let (xt, gt, ot) = crate::cpu::elementwise::simd::x86_loop!(
-                        avx512, binary; x, g, out, $vx16, $vg16 => $vexpr16
-                    );
-                    define_bwd_slice!(@tail_vv512 $tail, xt, gt, ot, |$vx16, $vg16| $vexpr16, |$sx, $sg| $sexpr);
-                }
-                // SAFETY: AVX-512F was detected above.
-                return unsafe { avx512(x, g, out) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::simd::has_avx2() {
-                #[target_feature(enable = "avx2")]
-                fn avx2(x: &[f32], g: &[f32], out: &mut [f32]) {
-                    let (xt, gt, ot) = crate::cpu::elementwise::simd::x86_loop!(
-                        avx2, binary; x, g, out, $vx, $vg => $vexpr
-                    );
-                    define_bwd_slice!(@tail_vv $tail, xt, gt, ot, |$vx, $vg| $vexpr, |$sx, $sg| $sexpr);
-                }
-                // SAFETY: AVX2 was detected above.
-                return unsafe { avx2(x, g, out) };
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            { return super::wasm_simd::$pub_fn(x, g, out); }
-            #[allow(unreachable_code)]
-            out.iter_mut().zip(x).zip(g).for_each(|((o, &$sx), &$sg)| *o = $sexpr);
+            use crate::cpu::elementwise::simd::has_avx2;
+            crate::cpu::elementwise::simd::dispatch_x86_wasm!(
+                len: x.len(),
+                avx512: () => crate::cpu::elementwise::simd::define_bwd_slice!(@run_vv avx512, "avx512f", $tail, x, g, out, |$vx16, $vg16| $vexpr16, |$sx, $sg| $sexpr),
+                avx2: (has_avx2, "avx2") => crate::cpu::elementwise::simd::define_bwd_slice!(@run_vv avx2, "avx2", $tail, x, g, out, |$vx, $vg| $vexpr, |$sx, $sg| $sexpr),
+                wasm: super::wasm_simd::$pub_fn(x, g, out),
+                scalar: out.iter_mut().zip(x).zip(g).for_each(|((o, &$sx), &$sg)| *o = $sexpr)
+            );
         }
 
         pub(crate) fn $pub_bc_fn(x: &[f32], $sg: f32, out: &mut [f32]) {
             debug_assert_eq!(x.len(), out.len());
             #[cfg(target_arch = "x86_64")]
-            if x.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
-                #[target_feature(enable = "avx512f")]
-                fn avx512(x: &[f32], $sg: f32, out: &mut [f32]) {
-                    let $vg16 = std::arch::x86_64::_mm512_set1_ps($sg);
-                    let (xt, ot) = crate::cpu::elementwise::simd::x86_loop!(
-                        avx512, unary; x, out, $vx16 => $vexpr16
-                    );
-                    define_bwd_slice!(@tail_bc512 $tail, xt, ot, $vx16, $vg16, $vexpr16, $sx, $sexpr);
-                }
-                // SAFETY: AVX-512F was detected above.
-                return unsafe { avx512(x, $sg, out) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if crate::cpu::elementwise::simd::has_avx2() {
-                #[target_feature(enable = "avx2")]
-                fn avx2(x: &[f32], $sg: f32, out: &mut [f32]) {
-                    let $vg = std::arch::x86_64::_mm256_set1_ps($sg);
-                    let (xt, ot) = crate::cpu::elementwise::simd::x86_loop!(
-                        avx2, unary; x, out, $vx => $vexpr
-                    );
-                    define_bwd_slice!(@tail_bc $tail, xt, ot, $vx, $vg, $vexpr, $sx, $sexpr);
-                }
-                // SAFETY: AVX2 was detected above.
-                return unsafe { avx2(x, $sg, out) };
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            { return super::wasm_simd::$pub_bc_fn(x, $sg, out); }
-            #[allow(unreachable_code)]
-            out.iter_mut().zip(x).for_each(|(o, &$sx)| *o = $sexpr);
+            use crate::cpu::elementwise::simd::has_avx2;
+            crate::cpu::elementwise::simd::dispatch_x86_wasm!(
+                len: x.len(),
+                avx512: () => crate::cpu::elementwise::simd::define_bwd_slice!(@run_bc avx512, "avx512f", _mm512_set1_ps, $tail, x, $sg, out, |$vx16, $vg16| $vexpr16, $sx => $sexpr),
+                avx2: (has_avx2, "avx2") => crate::cpu::elementwise::simd::define_bwd_slice!(@run_bc avx2, "avx2", _mm256_set1_ps, $tail, x, $sg, out, |$vx, $vg| $vexpr, $sx => $sexpr),
+                wasm: super::wasm_simd::$pub_bc_fn(x, $sg, out),
+                scalar: out.iter_mut().zip(x).for_each(|(o, &$sx)| *o = $sexpr)
+            );
         }
     };
-    (@tail_vv512 padded, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => {
-        if !$xt.is_empty() {
-            let (mut xp, mut gp) = ([0f32; 16], [0f32; 16]);
-            xp[..$xt.len()].copy_from_slice($xt);
-            gp[..$gt.len()].copy_from_slice($gt);
-            // SAFETY: 16-float stack pads; load completes before store.
-            unsafe {
-                let ($vx, $vg) =
-                    (std::arch::x86_64::_mm512_loadu_ps(xp.as_ptr()), std::arch::x86_64::_mm512_loadu_ps(gp.as_ptr()));
-                std::arch::x86_64::_mm512_storeu_ps(xp.as_mut_ptr(), $vexpr);
-            }
-            $ot.copy_from_slice(&xp[..$xt.len()]);
-        }
-    };
-    (@tail_vv512 exact, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => {
-        $ot.iter_mut().zip($xt).zip($gt).for_each(|((o, &$sx), &$sg)| *o = $sexpr);
-    };
-    (@tail_bc512 padded, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => {
-        crate::cpu::elementwise::simd::x86_loop!(avx512, tail; $xt, $ot, $vx => $vexpr);
-    };
-    (@tail_bc512 exact, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => {
-        $ot.iter_mut().zip($xt).for_each(|(o, &$sx)| *o = $sexpr);
-    };
-    (@tail_vv padded, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => {
-        if !$xt.is_empty() {
-            let (mut xp, mut gp) = ([0f32; 8], [0f32; 8]);
-            xp[..$xt.len()].copy_from_slice($xt);
-            gp[..$gt.len()].copy_from_slice($gt);
-            // SAFETY: 8-float stack pads; load completes before store.
-            unsafe {
-                let ($vx, $vg) =
-                    (std::arch::x86_64::_mm256_loadu_ps(xp.as_ptr()), std::arch::x86_64::_mm256_loadu_ps(gp.as_ptr()));
-                std::arch::x86_64::_mm256_storeu_ps(xp.as_mut_ptr(), $vexpr);
-            }
-            $ot.copy_from_slice(&xp[..$xt.len()]);
-        }
-    };
-    (@tail_vv exact, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => {
-        $ot.iter_mut().zip($xt).zip($gt).for_each(|((o, &$sx), &$sg)| *o = $sexpr);
-    };
-    (@tail_bc padded, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => {
-        crate::cpu::elementwise::simd::x86_loop!(avx2, tail; $xt, $ot, $vx => $vexpr);
-    };
-    (@tail_bc exact, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => {
-        $ot.iter_mut().zip($xt).for_each(|(o, &$sx)| *o = $sexpr);
-    };
+    (@tail_vv padded, $isa:ident, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => (crate::cpu::elementwise::simd::x86_loop!($isa, tail2; $xt, $gt, $ot, $vx, $vg => $vexpr));
+    (@tail_vv exact, $isa:ident, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => ($ot.iter_mut().zip($xt).zip($gt).for_each(|((o, &$sx), &$sg)| *o = $sexpr));
+    (@tail_bc padded, $isa:ident, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => (crate::cpu::elementwise::simd::x86_loop!($isa, tail; $xt, $ot, $vx => $vexpr));
+    (@tail_bc exact, $isa:ident, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => ($ot.iter_mut().zip($xt).for_each(|(o, &$sx)| *o = $sexpr));
     ($pub_fn:ident, $pub_bc_fn:ident, $deriv16:ident, $deriv8:ident, $deriv_scalar:ident) => {
         define_bwd_slice!(
             @raw $pub_fn, $pub_bc_fn,
@@ -665,42 +635,24 @@ macro_rules! define_bwd_slice {
 pub(super) use define_bwd_slice;
 
 macro_rules! define_bias_inplace {
+    (@run $isa:ident, $feat:literal, $set1:ident, $add:ident, $v:expr, $bias:expr, $x:ident => $ve:expr) => {{
+        #[target_feature(enable = $feat)]
+        fn run(v: &mut [f32], bias: f32) {
+            let b = std::arch::x86_64::$set1(bias);
+            let tail = crate::cpu::elementwise::simd::x86_loop!($isa, inplace; v, raw => { let $x = std::arch::x86_64::$add(raw, b); $ve });
+            crate::cpu::elementwise::simd::x86_loop!($isa, tail; tail, tail, raw => { let $x = std::arch::x86_64::$add(raw, b); $ve });
+        }
+        unsafe { run($v, $bias) }
+    }};
     ($pub_fn:ident, $detect:ident, $feat:literal, $vec16:ident, $vec8:ident, $scalar:ident) => {
         pub(crate) fn $pub_fn(v: &mut [f32], bias: f32) {
-            #[cfg(target_arch = "x86_64")]
-            if v.len() >= 16 && crate::cpu::elementwise::avx512_ops::has_avx512f() {
-                #[target_feature(enable = "avx512f")]
-                fn avx512(v: &mut [f32], bias: f32) {
-                    let b = std::arch::x86_64::_mm512_set1_ps(bias);
-                    let tail = crate::cpu::elementwise::simd::x86_loop!(avx512, inplace;
-                        v, x => crate::cpu::elementwise::avx512_ops::$vec16(std::arch::x86_64::_mm512_add_ps(x, b))
-                    );
-                    crate::cpu::elementwise::simd::x86_loop!(avx512, tail;
-                        tail, tail, x => crate::cpu::elementwise::avx512_ops::$vec16(std::arch::x86_64::_mm512_add_ps(x, b))
-                    );
-                }
-                // SAFETY: AVX-512F was detected above.
-                return unsafe { avx512(v, bias) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if $detect() {
-                #[target_feature(enable = $feat)]
-                fn avx2(v: &mut [f32], bias: f32) {
-                    let b = std::arch::x86_64::_mm256_set1_ps(bias);
-                    let tail = crate::cpu::elementwise::simd::x86_loop!(
-                        avx2, inplace; v, x => $vec8(std::arch::x86_64::_mm256_add_ps(x, b))
-                    );
-                    crate::cpu::elementwise::simd::x86_loop!(
-                        avx2, tail; tail, tail, x => $vec8(std::arch::x86_64::_mm256_add_ps(x, b))
-                    );
-                }
-                // SAFETY: required CPU features were detected above.
-                return unsafe { avx2(v, bias) };
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            { return super::wasm_simd::$pub_fn(v, bias); }
-            #[allow(unreachable_code)]
-            v.iter_mut().for_each(|x| *x = $scalar(*x + bias));
+            crate::cpu::elementwise::simd::dispatch_x86_wasm!(
+                len: v.len(),
+                avx512: () => crate::cpu::elementwise::simd::define_bias_inplace!(@run avx512, "avx512f", _mm512_set1_ps, _mm512_add_ps, v, bias, x => crate::cpu::elementwise::avx512_ops::$vec16(x)),
+                avx2: ($detect, $feat) => crate::cpu::elementwise::simd::define_bias_inplace!(@run avx2, $feat, _mm256_set1_ps, _mm256_add_ps, v, bias, x => $vec8(x)),
+                wasm: super::wasm_simd::$pub_fn(v, bias),
+                scalar: v.iter_mut().for_each(|x| *x = $scalar(*x + bias))
+            );
         }
     };
 }

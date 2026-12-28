@@ -597,46 +597,37 @@ impl Cache {
         if v.len() < MIN_POOLED || v.capacity() != v.len() || self.limit.load(Ordering::Acquire) == 0 {
             return;
         }
-        let (mut spill, mut stale) = (Vec::new(), Vec::new());
-        let (mut leftover, mut expected_epoch) = if let Some(entry) = entry {
-            let mut s = lock(&entry.slot);
-            let cur_epoch = self.epoch.load(Ordering::Acquire);
-            s.sync_epoch(cur_epoch, &mut stale, &entry.live_bytes);
-            let cur_limit = self.limit.load(Ordering::Acquire);
-            if cur_limit == 0 {
-                (None, cur_epoch)
-            } else {
-                (s.put(v, cur_limit, &mut spill, &entry.live_bytes), cur_epoch)
-            }
-        } else {
-            (Some(v), self.epoch.load(Ordering::Acquire))
+        let try_put = |entry: &SlotEntry, buf: Vec<f32>, spill: &mut Vec<Vec<f32>>| {
+            let mut stale = Vec::new();
+            let res = {
+                let mut s = lock(&entry.slot);
+                let cur_epoch = self.epoch.load(Ordering::Acquire);
+                s.sync_epoch(cur_epoch, &mut stale, &entry.live_bytes);
+                let cur_limit = self.limit.load(Ordering::Acquire);
+                let leftover =
+                    if cur_limit == 0 { None } else { s.put(buf, cur_limit, spill, &entry.live_bytes) };
+                (leftover, cur_epoch)
+            };
+            drop(stale);
+            res
         };
-        drop(stale);
+        let mut spill = Vec::new();
+        let (mut leftover, mut expected_epoch) = match entry {
+            Some(entry) => try_put(entry, v, &mut spill),
+            None => (Some(v), self.epoch.load(Ordering::Acquire)),
+        };
         if let Some(entry) = entry
             && let Some(buf) = leftover.take()
         {
-            let bytes = buf.len() * 4;
-            let limit = self.limit.load(Ordering::Acquire);
-            let per_thread_cap = TLS_MAX_BYTES.min(limit / 2);
+            let (bytes, limit) = (buf.len() * 4, self.limit.load(Ordering::Acquire));
             if bytes <= TLS_MAX_BUF_BYTES
-                && bytes <= per_thread_cap
+                && bytes <= TLS_MAX_BYTES.min(limit / 2)
                 && self.tls_credit.load(Ordering::Acquire) > 0
             {
                 // Reclaim idle reservations from other threads outside our own slot lock, then retry once.
                 self.reclaim_idle_credit();
-                let (mut retry_spill, mut retry_stale) = (Vec::new(), Vec::new());
-                let (retry_leftover, retry_epoch) = {
-                    let mut s = lock(&entry.slot);
-                    let cur_epoch = self.epoch.load(Ordering::Acquire);
-                    s.sync_epoch(cur_epoch, &mut retry_stale, &entry.live_bytes);
-                    let cur_limit = self.limit.load(Ordering::Acquire);
-                    if cur_limit == 0 {
-                        (None, cur_epoch)
-                    } else {
-                        (s.put(buf, cur_limit, &mut retry_spill, &entry.live_bytes), cur_epoch)
-                    }
-                };
-                drop(retry_stale);
+                let mut retry_spill = Vec::new();
+                let (retry_leftover, retry_epoch) = try_put(entry, buf, &mut retry_spill);
                 if retry_epoch != expected_epoch {
                     drop(std::mem::take(&mut spill));
                     expected_epoch = retry_epoch;

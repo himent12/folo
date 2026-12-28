@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 mod common;
 use common::{
-    assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, close_rel as close, copy_module,
-    core_err as core, f32s, gc, gpu, padded_last_row_mask, param_names as group_names, randn, to_dev,
+    assert_all_finite, assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, clone_to_gpu,
+    close_rel as close, copy_module, core_err as core, f32s, gc, gpu, padded_last_row_mask,
+    param_names as group_names, randn, to_dev, to_gpu_leaf,
 };
 
 #[test]
@@ -115,7 +116,7 @@ fn simple_norm_embed_and_conditioning_grad_checks() {
     let out = emb_f16.forward(&Tensor::from_slice(&[0i64, 3, 7, 3], [2, 2]).unwrap()).unwrap();
     assert_eq!((out.dtype(), out.dims()), (DType::F16, &[2, 2, 4][..]));
     let gw = out.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
-    assert!(f32s(gw.get(&emb_f16.weight).unwrap()).iter().all(|v| v.is_finite()));
+    assert_all_finite(gw.get(&emb_f16.weight).unwrap(), "emb_f16 gw");
 
     let time_emb = SinusoidalTimeEmbedding::new(8).unwrap().max_period(1000.0).unwrap();
     assert_eq!(time_emb.named_buffers().len(), 1);
@@ -560,15 +561,13 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
 
     // 1. WorldBlock GPU forward/backward parity + AMP + ForwardPlans replay.
     let cpu_blk = WorldBlock::new(16, 4, 4, 8, 8, &mut rng);
-    let mut gpu_blk = WorldBlock::new(16, 4, 4, 8, 8, &mut Rng::seed(999));
-    copy_module(&gpu_blk, &cpu_blk);
-    gpu_blk.to_device(dev).unwrap();
+    let gpu_blk = clone_to_gpu(&cpu_blk, WorldBlock::new(16, 4, 4, 8, 8, &mut Rng::seed(999)), dev);
     let (xc, tc, wc) = (
         randn(&[2, 16, 4, 4], &mut rng).requires_grad_(),
         Tensor::from_slice(&[0.2f32, 3.7], [2]).unwrap().requires_grad_(),
         randn(&[2, 16, 4, 4], &mut rng),
     );
-    let (xg, tg, wg) = (up(&xc.detach()).requires_grad_(), up(&tc.detach()).requires_grad_(), up(&wc));
+    let (xg, tg, wg) = (to_gpu_leaf(&xc, dev), to_gpu_leaf(&tc, dev), up(&wc));
     let (yc, yg) = (cpu_blk.forward_block(&xc, &tc).unwrap(), gpu_blk.forward_block(&xg, &tg).unwrap());
     close(&yg, &yc, 1e-4, "gpu WorldBlock");
     let (gc_m, gg_m) = (
@@ -656,12 +655,10 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
     big.to_device(dev).unwrap();
     let bx_g = up(&bx_c).requires_grad_();
     check_amp(&want_b, &bx_g, 5e-2, "amp large-logit", &|| big.forward(&bx_g).unwrap(), &f32_sum);
-    if folo_core::backend::computes_f16(dev) {
+    if f16 {
         let cfg_k = MultiHeadAttentionConfig::new(32, 2).causal(true);
         let mk_c = MultiHeadAttention::new(cfg_k, &mut rng);
-        let mut mk_g = MultiHeadAttention::new(cfg_k, &mut Rng::seed(999));
-        copy_module(&mk_g, &mk_c);
-        mk_g.to_device(dev).unwrap();
+        let mk_g = clone_to_gpu(&mk_c, MultiHeadAttention::new(cfg_k, &mut Rng::seed(999)), dev);
         let (c1, c2) = (randn(&[1, 3, 32], &mut rng), randn(&[1, 2, 32], &mut rng));
         let m1 = Tensor::from_slice(&[f32::NEG_INFINITY, 0.0, 0.0], [1, 1, 1, 3]).unwrap();
         let m2 = Tensor::from_slice(&[0.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0], [1, 1, 1, 5]).unwrap();
@@ -687,7 +684,7 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
     let ef = Embedding::from_tensor(ef_w).unwrap();
     let gf = ef.forward(&up(&Tensor::from_slice(&[0i64, 2, 5, 2], [2, 2]).unwrap())).unwrap();
     let g_ef = gf.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
-    assert!(f32s(g_ef.get(&ef.weight).unwrap()).iter().all(|v| v.is_finite()));
+    assert_all_finite(g_ef.get(&ef.weight).unwrap(), "gpu emb_f16 gw");
 
     let mut sin = SinusoidalTimeEmbedding::new(16).unwrap();
     let t16 = Tensor::from_slice(&[500.0f32, 999.0], [2]).unwrap().to_dtype(DType::F16).unwrap();

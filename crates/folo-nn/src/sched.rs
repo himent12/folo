@@ -267,10 +267,10 @@ impl LrSchedule {
                 return err(format!("{desc}, got {:?}", c.kind));
             }
         }
-        if let Some(df) = c.decay_fraction
-            && (!df.is_finite() || df <= 0.0 || df > 1.0)
+        if let Some(v) = c.decay_fraction
+            && (!v.is_finite() || v <= 0.0 || v > 1.0)
         {
-            return err(format!("decay_fraction must be in (0, 1], got {df}"));
+            return err(format!("decay_fraction must be in (0, 1], got {v}"));
         }
         if c.restart_period == Some(0) {
             return err("restart_period must be >= 1".into());
@@ -283,26 +283,24 @@ impl LrSchedule {
         {
             return err(format!("poly_power must be finite and > 0, got {p}"));
         }
-        if c.kind == DecayKind::OneCycle {
-            if c.warmup_iters > 0 {
-                return err(format!(
-                    "one_cycle manages its own warmup via pct_start/div_factor; warmup_iters must be 0, got {}",
-                    c.warmup_iters
-                ));
-            }
-            if !(0.0..=1.0).contains(&c.lrf) {
-                return err(format!("one_cycle lrf must be in 0..=1, got {}", c.lrf));
-            }
+        if c.kind == DecayKind::OneCycle && c.warmup_iters > 0 {
+            return err(format!(
+                "one_cycle manages its own warmup via pct_start/div_factor; warmup_iters must be 0, got {}",
+                c.warmup_iters
+            ));
         }
-        if let Some(pct) = c.one_cycle_pct_start
-            && (!pct.is_finite() || pct <= 0.0 || pct >= 1.0)
-        {
-            return err(format!("one_cycle_pct_start must be finite and in (0, 1), got {pct}"));
+        if c.kind == DecayKind::OneCycle && !(0.0..=1.0).contains(&c.lrf) {
+            return err(format!("one_cycle lrf must be in 0..=1, got {}", c.lrf));
         }
-        if let Some(div) = c.one_cycle_div_factor
-            && (!div.is_finite() || div < 1.0)
+        if let Some(v) = c.one_cycle_pct_start
+            && (!v.is_finite() || v <= 0.0 || v >= 1.0)
         {
-            return err(format!("one_cycle_div_factor must be finite and >= 1, got {div}"));
+            return err(format!("one_cycle_pct_start must be finite and in (0, 1), got {v}"));
+        }
+        if let Some(v) = c.one_cycle_div_factor
+            && (!v.is_finite() || v < 1.0)
+        {
+            return err(format!("one_cycle_div_factor must be finite and >= 1, got {v}"));
         }
         Ok(LrSchedule { c })
     }

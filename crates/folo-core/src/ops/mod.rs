@@ -210,6 +210,46 @@ pub(super) fn conv_bias_grad(
         .transpose()
 }
 
+pub(super) fn conv2d_bwd_input(
+    g: &Tensor,
+    w: &Tensor,
+    x_shape: &Shape,
+    p: &crate::backend::Conv2dParams,
+) -> Result<Tensor> {
+    if x_shape.numel() == 0 || g.numel() == 0 {
+        return Tensor::zeros_with(x_shape, g.dtype(), g.device());
+    }
+    let be = g.backend()?;
+    let s = with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, x_shape, p))?;
+    Tensor::wrap(s, x_shape.clone(), "conv2d_backward_input")
+}
+
+pub(super) fn conv2d_bwd_weight(
+    x: &Tensor,
+    g: &Tensor,
+    w_shape: &Shape,
+    p: &crate::backend::Conv2dParams,
+    w_dtype: DType,
+    autocast: bool,
+) -> Result<Tensor> {
+    if w_shape.numel() == 0 || x.numel() == 0 || g.numel() == 0 {
+        return Tensor::zeros_with(w_shape, w_dtype, g.device());
+    }
+    let be = g.backend()?;
+    let s = with_views_of([x, g], |[xv, gv]| {
+        if autocast || w_dtype != x.dtype() {
+            be.conv2d_backward_weight_as(xv, gv, w_shape, p, w_dtype)
+        } else {
+            be.conv2d_backward_weight(xv, gv, w_shape, p)
+        }
+    })?;
+    Tensor::wrap(s, w_shape.clone(), "conv2d_backward_weight")
+}
+
+pub(super) fn cast_conv_wb_f16(weight: &Tensor, bias: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> {
+    crate::with_no_grad(|| Ok((weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)))
+}
+
 pub(super) type SavedCells = SmallVec<[(Arc<StorageCell>, u64); 2]>;
 
 /// Save `x` (when `w_req`) and `w16`/`weight` (when `x_req`) for conv2d-family backward closures.
@@ -237,6 +277,45 @@ pub(super) fn save_conv_inputs(
         d
     });
     (saved, xs, w_in)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_conv2d(
+    op: &'static str,
+    out: Tensor,
+    x: &Tensor,
+    w16: Option<Tensor>,
+    weight: &Tensor,
+    res: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    save_weight_on_autocast: bool,
+    bwd_in: impl Fn(&Tensor, &Tensor, &Shape) -> Result<Tensor> + Send + Sync + 'static,
+    bwd_w: impl Fn(&Tensor, &Tensor, &Shape, DType, bool) -> Result<Tensor> + Send + Sync + 'static,
+) -> Tensor {
+    let mut inputs: SmallVec<[&Tensor; 4]> = smallvec::smallvec![x, weight];
+    inputs.extend(res);
+    inputs.extend(bias);
+    if !Tensor::needs_track(&inputs) {
+        return out;
+    }
+    let (res_req, autocast) = (res.map(Tensor::requires_grad), w16.is_some());
+    let (saved, xs, w_in) =
+        save_conv_inputs(x, w16, weight, x.requires_grad(), weight.requires_grad(), save_weight_on_autocast);
+    let (x_shape, w_shape, w_dtype) = (x.shape().clone(), weight.shape().clone(), weight.dtype());
+    let bias_info = bias.map(|b| (b.requires_grad(), b.dtype()));
+    out.track_only_saved(op, &inputs, saved, move |g| {
+        let g = &g.contiguous()?;
+        let gx = w_in.as_ref().map(|w| bwd_in(g, w, &x_shape)).transpose()?;
+        let gw = xs.as_ref().map(|x| bwd_w(x, g, &w_shape, w_dtype, autocast)).transpose()?;
+        let mut gs = grads![gx, gw];
+        if let Some(rr) = res_req {
+            gs.push(rr.then(|| g.clone()));
+        }
+        if let Some((b_req, bd)) = bias_info {
+            gs.push(conv_bias_grad(g, w_shape.dims()[0], b_req, bd, autocast)?);
+        }
+        Ok(gs)
+    })
 }
 
 #[inline]

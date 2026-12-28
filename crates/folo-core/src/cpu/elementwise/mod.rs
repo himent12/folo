@@ -541,43 +541,35 @@ pub(crate) fn unary(op: UnaryOp, x: &[f32], lx: &Layout) -> Vec<f32> {
         return out;
     }
     use UnaryOp::*;
-    match op {
-        Neg => map1(x, lx, |v| -v),
-        Abs => map1(x, lx, f32::abs),
-        Exp => map1_with(x, lx, simd::exp_slice, simd::exp_scalar),
-        Log => map1_with(x, lx, simd_log_tanh::ln_slice, simd_log_tanh::ln_scalar),
-        Sqrt | PowScalar(0.5) => map1(x, lx, f32::sqrt),
-        Rsqrt => map1(x, lx, |v| 1.0 / v.sqrt()),
-        Recip => map1(x, lx, |v| 1.0 / v),
-        Square | PowScalar(2.0) => map1(x, lx, |v| v * v),
-        Sin => map1(x, lx, f32::sin),
-        Cos => map1(x, lx, f32::cos),
-        Tanh => map1_with(x, lx, simd_log_tanh::tanh_slice, simd_log_tanh::tanh_scalar),
-        Atan => map1(x, lx, f32::atan),
-        Asin => map1(x, lx, f32::asin),
-        Acos => map1(x, lx, f32::acos),
-        Erf => map1(x, lx, erf),
-        Sigmoid => map1_with(x, lx, simd::sigmoid_slice, simd::sigmoid_scalar),
-        Silu => map1_with(x, lx, simd::silu_slice, simd::silu_scalar),
-        Gelu => map1_with(x, lx, simd_log_tanh::gelu_slice, simd_log_tanh::gelu_scalar),
-        Relu => map1(x, lx, |v| max_num(v, 0.0)),
-        LeakyRelu(a) => map1(x, lx, move |v| if v > 0.0 { v } else { a * v }),
-        Hardswish => map1(x, lx, hardswish_scalar),
-        Softplus => map1_with(x, lx, simd_log_tanh::softplus_slice, simd_log_tanh::softplus_scalar),
-        Clamp(lo, hi) => map1(x, lx, move |v| min_num(max_num(v, lo), hi)),
-        PowScalar(p) => map1(x, lx, move |v| v.powf(p)),
-        AddScalar(c) => map1(x, lx, move |v| v + c),
-        MulScalar(c) => map1(x, lx, move |v| v * c),
-        RSubScalar(c) => map1(x, lx, move |v| c - v),
-        RDivScalar(c) => map1(x, lx, move |v| c / v),
-        DivScalar(c) => map1(x, lx, move |v| v / c),
-        MaxScalar(c) => map1(x, lx, move |v| max_num(v, c)),
-        MinScalar(c) => map1(x, lx, move |v| min_num(v, c)),
-        Floor => map1(x, lx, f32::floor),
-        Ceil => map1(x, lx, f32::ceil),
-        Round => map1(x, lx, f32::round),
-        Sign => map1(x, lx, sign),
+    macro_rules! u {
+        ($($p:pat => $f:expr),+ $(,)?) => { match op { $($p => map1(x, lx, $f)),+, _ => unreachable!() } };
     }
+    macro_rules! uw {
+        ($s:path, $sc:path) => {
+            return map1_with(x, lx, $s, $sc)
+        };
+    }
+    match op {
+        Exp => uw!(simd::exp_slice, simd::exp_scalar),
+        Log => uw!(simd_log_tanh::ln_slice, simd_log_tanh::ln_scalar),
+        Tanh => uw!(simd_log_tanh::tanh_slice, simd_log_tanh::tanh_scalar),
+        Sigmoid => uw!(simd::sigmoid_slice, simd::sigmoid_scalar),
+        Silu => uw!(simd::silu_slice, simd::silu_scalar),
+        Gelu => uw!(simd_log_tanh::gelu_slice, simd_log_tanh::gelu_scalar),
+        Softplus => uw!(simd_log_tanh::softplus_slice, simd_log_tanh::softplus_scalar),
+        _ => {}
+    }
+    u!(
+        Neg => |v| -v, Abs => f32::abs, Sqrt | PowScalar(0.5) => f32::sqrt, Rsqrt => |v| 1.0 / v.sqrt(),
+        Recip => |v| 1.0 / v, Square | PowScalar(2.0) => |v| v * v, Sin => f32::sin, Cos => f32::cos,
+        Atan => f32::atan, Asin => f32::asin, Acos => f32::acos, Erf => erf, Relu => |v| max_num(v, 0.0),
+        LeakyRelu(a) => move |v| if v > 0.0 { v } else { a * v }, Hardswish => hardswish_scalar,
+        Clamp(lo, hi) => move |v| min_num(max_num(v, lo), hi), PowScalar(p) => move |v| v.powf(p),
+        AddScalar(c) => move |v| v + c, MulScalar(c) => move |v| v * c, RSubScalar(c) => move |v| c - v,
+        RDivScalar(c) => move |v| c / v, DivScalar(c) => move |v| v / c,
+        MaxScalar(c) => move |v| max_num(v, c), MinScalar(c) => move |v| min_num(v, c),
+        Floor => f32::floor, Ceil => f32::ceil, Round => f32::round, Sign => sign,
+    )
 }
 
 /// `grad * op'(x)`.
@@ -592,7 +584,7 @@ pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg:
     }
     macro_rules! bwd_s {
         ($sl:path, $bc:path, $d:path) => {
-            map2_with(
+            return map2_with(
                 x,
                 lx,
                 g,
@@ -607,40 +599,27 @@ pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg:
             )
         };
     }
+    macro_rules! b2 { ($($p:pat => $f:expr),+ $(,)?) => { match op { $($p => map2(x, lx, g, lg, $f)),+, _ => unreachable!() } }; }
     use UnaryOp::*;
     match op {
-        Neg | RSubScalar(_) => map2(x, lx, g, lg, |_, g| -g),
-        Abs => map2(x, lx, g, lg, |x, g| g * sign(x)),
         Exp => bwd_s!(simd::exp_bwd_slice, simd::exp_bwd_broadcast_g, simd::exp_scalar),
-        Log => map2_with(
-            x,
-            lx,
-            g,
-            lg,
-            simd_log_tanh::log_bwd_slice,
-            simd_log_tanh::log_bwd_broadcast_g,
-            |av, b, o| o.iter_mut().zip(b).for_each(|(r, &bv)| *r = bv / av),
-            simd_log_tanh::log_bwd_scalar,
-        ),
-        Sqrt => map2(x, lx, g, lg, |x, g| g * 0.5 / x.sqrt()),
-        Rsqrt => map2(x, lx, g, lg, |x, g| -0.5 * g / x.sqrt() / x),
-        Recip => map2(x, lx, g, lg, |x, g| -(g / x) / x),
-        Square => map2(x, lx, g, lg, |x, g| 2.0 * x * g),
-        Sin => map2(x, lx, g, lg, |x, g| g * x.cos()),
-        Cos => map2(x, lx, g, lg, |x, g| -g * x.sin()),
+        Log => {
+            return map2_with(
+                x,
+                lx,
+                g,
+                lg,
+                simd_log_tanh::log_bwd_slice,
+                simd_log_tanh::log_bwd_broadcast_g,
+                |av, b, o| o.iter_mut().zip(b).for_each(|(r, &bv)| *r = bv / av),
+                simd_log_tanh::log_bwd_scalar,
+            );
+        }
         Tanh => bwd_s!(
             simd_log_tanh::tanh_bwd_slice,
             simd_log_tanh::tanh_bwd_broadcast_g,
             simd_log_tanh::tanh_deriv_scalar
         ),
-        Atan => {
-            map2(x, lx, g, lg, |x, g| if x.abs() > 1.0 { (g / x) / (x + 1.0 / x) } else { g / (1.0 + x * x) })
-        }
-        Asin => map2(x, lx, g, lg, |x, g| g / ((1.0 - x) * (1.0 + x)).sqrt()),
-        Acos => map2(x, lx, g, lg, |x, g| -g / ((1.0 - x) * (1.0 + x)).sqrt()),
-        Erf => map2(x, lx, g, lg, |x, g| {
-            (g as f64 * std::f64::consts::FRAC_2_SQRT_PI * (-(x as f64) * (x as f64)).exp()) as f32
-        }),
         Sigmoid => bwd_s!(simd::sigmoid_bwd_slice, simd::sigmoid_bwd_broadcast_g, simd::sigmoid_deriv_scalar),
         Silu => bwd_s!(simd::silu_bwd_slice, simd::silu_bwd_broadcast_g, simd::silu_deriv_scalar),
         Gelu => bwd_s!(
@@ -648,20 +627,28 @@ pub(crate) fn unary_backward(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg:
             simd_log_tanh::gelu_bwd_broadcast_g,
             simd_log_tanh::gelu_deriv_scalar
         ),
-        Relu => map2(x, lx, g, lg, |x, g| if x > 0.0 { g } else { 0.0 }),
-        LeakyRelu(a) => map2(x, lx, g, lg, move |x, g| if x > 0.0 { g } else { a * g }),
-        Hardswish => map2(x, lx, g, lg, hardswish_bwd_scalar),
         Softplus => bwd_s!(simd::softplus_bwd_slice, simd::softplus_bwd_broadcast_g, simd::sigmoid_scalar),
-        Clamp(lo, hi) => map2(x, lx, g, lg, move |x, g| if x >= lo && x <= hi { g } else { 0.0 }),
-        PowScalar(p) => map2(x, lx, g, lg, move |x, g| if p == 0.0 { 0.0 } else { g * p * x.powf(p - 1.0) }),
-        AddScalar(_) => map2(x, lx, g, lg, |_, g| g),
-        MulScalar(c) => map2(x, lx, g, lg, move |_, g| g * c),
-        RDivScalar(c) => map2(x, lx, g, lg, move |x, g| -(g * (c / x)) / x),
-        DivScalar(c) => map2(x, lx, g, lg, move |_, g| g / c),
-        MaxScalar(c) => map2(x, lx, g, lg, move |x, g| if x >= c { g } else { 0.0 }),
-        MinScalar(c) => map2(x, lx, g, lg, move |x, g| if x <= c { g } else { 0.0 }),
-        Floor | Ceil | Round | Sign => map2(x, lx, g, lg, |_, _| 0.0),
+        _ => {}
     }
+    b2!(
+        Neg | RSubScalar(_) => |_, g| -g, Abs => |x, g| g * sign(x),
+        Sqrt => |x, g| g * 0.5 / x.sqrt(), Rsqrt => |x, g| -0.5 * g / x.sqrt() / x,
+        Recip => |x, g| -(g / x) / x, Square => |x, g| 2.0 * x * g,
+        Sin => |x, g| g * x.cos(), Cos => |x, g| -g * x.sin(),
+        Atan => |x, g| if x.abs() > 1.0 { (g / x) / (x + 1.0 / x) } else { g / (1.0 + x * x) },
+        Asin => |x, g| g / ((1.0 - x) * (1.0 + x)).sqrt(), Acos => |x, g| -g / ((1.0 - x) * (1.0 + x)).sqrt(),
+        Erf => |x, g| (g as f64 * std::f64::consts::FRAC_2_SQRT_PI * (-(x as f64) * (x as f64)).exp()) as f32,
+        Relu => |x, g| if x > 0.0 { g } else { 0.0 },
+        LeakyRelu(a) => move |x, g| if x > 0.0 { g } else { a * g },
+        Hardswish => hardswish_bwd_scalar,
+        Clamp(lo, hi) => move |x, g| if x >= lo && x <= hi { g } else { 0.0 },
+        PowScalar(p) => move |x, g| if p == 0.0 { 0.0 } else { g * p * x.powf(p - 1.0) },
+        AddScalar(_) => |_, g| g, MulScalar(c) => move |_, g| g * c,
+        RDivScalar(c) => move |x, g| -(g * (c / x)) / x, DivScalar(c) => move |_, g| g / c,
+        MaxScalar(c) => move |x, g| if x >= c { g } else { 0.0 },
+        MinScalar(c) => move |x, g| if x <= c { g } else { 0.0 },
+        Floor | Ceil | Round | Sign => |_, _| 0.0,
+    )
 }
 
 /// Apply a binary op to two operands already broadcast to the output shape.

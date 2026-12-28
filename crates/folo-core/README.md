@@ -45,7 +45,7 @@ API.
 | `tests/avx512_ops.rs` | 16-wide AVX-512F activations, binary ops, and conditioned GroupNorm+FiLM+GELU: odd lengths, extremes, thread determinism, and bit-exact parity against `FOLO_NO_AVX512=1`. |
 | `tests/q8_fast/` | CPU int8 kernel tests: fast SiLU, direct `u8` stem, per-channel C4 grids, and decoupled multi-part convs. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
-| `benches/` | `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `p2_projection.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
+| `benches/` | `common/mod.rs` (shared timing and parity helpers), `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `p2_projection.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs` (plain `harness = false` binaries). |
 
 The split to keep in mind: an op's public surface, argument checks and autograd recording are in `src/ops/`; the
 computation is a `Backend` method, declared in `src/backend/mod.rs` and implemented for the CPU in `src/cpu/mod.rs`,

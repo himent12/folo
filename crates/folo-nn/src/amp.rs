@@ -159,6 +159,12 @@ impl Default for GradScaler {
     }
 }
 
+macro_rules! scaler_getters {
+    ($($doc:literal $name:ident -> $ty:ty;)*) => {
+        $(#[doc = $doc] pub fn $name(&self) -> $ty { self.c.$name })*
+    };
+}
+
 impl GradScaler {
     /// PyTorch defaults: scale `2^16`, growth 2 every 2000 finite steps, backoff 0.5.
     pub fn new() -> Self {
@@ -201,44 +207,19 @@ impl GradScaler {
         }
     }
 
-    /// Current loss scale `S`.
-    pub fn scale(&self) -> f64 {
-        self.c.scale
-    }
-
     /// `1 / S` as `f32`.
     pub fn inv_scale(&self) -> f32 {
         (1.0 / self.c.scale) as f32
     }
 
-    /// Growth factor.
-    pub fn growth_factor(&self) -> f64 {
-        self.c.growth_factor
-    }
-
-    /// Backoff factor.
-    pub fn backoff_factor(&self) -> f64 {
-        self.c.backoff_factor
-    }
-
-    /// Finite steps in a row before the scale grows.
-    pub fn growth_interval(&self) -> u64 {
-        self.c.growth_interval
-    }
-
-    /// Finite steps since the last growth or backoff.
-    pub fn growth_tracker(&self) -> u64 {
-        self.c.growth_tracker
-    }
-
-    /// Steps skipped for non-finite gradients so far.
-    pub fn skipped_steps(&self) -> u64 {
-        self.c.skipped_steps
-    }
-
-    /// Consecutive skipped steps up to now (`0` after a finite step).
-    pub fn skip_streak(&self) -> u64 {
-        self.c.skip_streak
+    scaler_getters! {
+        "Current loss scale `S`." scale -> f64;
+        "Growth factor." growth_factor -> f64;
+        "Backoff factor." backoff_factor -> f64;
+        "Finite steps in a row before the scale grows." growth_interval -> u64;
+        "Finite steps since the last growth or backoff." growth_tracker -> u64;
+        "Steps skipped for non-finite gradients so far." skipped_steps -> u64;
+        "Consecutive skipped steps up to now (`0` after a finite step)." skip_streak -> u64;
     }
 
     /// Record step outcome (`found_inf` = skipped step): back off on overflow, else advance growth tracker.

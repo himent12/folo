@@ -218,10 +218,8 @@ impl Tensor {
             (None, None) => {}
         }
         let Some(&first) = params.first() else { return Ok(true) };
-        check_inplace_grad(OP, params.iter().copied())?;
-        if let Some(vs) = normuon_vs {
-            check_inplace_grad(OP, vs.iter().copied())?;
-        }
+        let v_iter = normuon_vs.into_iter().flatten().copied();
+        check_inplace_grad(OP, params.iter().copied().chain(v_iter.clone()))?;
         let dev = first.device();
         for (i, ((p, m), g)) in params.iter().zip(momenta).zip(grads).enumerate() {
             if p.rank() < 2 || m.shape() != p.shape() || g.shape() != p.shape() {
@@ -247,7 +245,6 @@ impl Tensor {
             }
         }
         let mut written = HashSet::with_capacity(if normuon_vs.is_some() { 2 * n } else { n });
-        let v_iter = normuon_vs.into_iter().flatten().copied();
         if !params.iter().copied().chain(v_iter).all(|t| written.insert(Arc::as_ptr(t.cell())))
             || momenta.iter().chain(grads).any(|t| written.contains(&Arc::as_ptr(t.cell())))
         {
@@ -255,52 +252,33 @@ impl Tensor {
         }
         let (b, (guards, ids)) =
             (first.backend()?, dedup_read_guards(momenta.iter().zip(grads).flat_map(|(&m, &g)| [m, g])));
+        let mut targets: Vec<&Tensor> = Vec::with_capacity(if normuon_vs.is_some() { 2 * n } else { n });
+        targets.extend_from_slice(params);
         if let Some(vs) = normuon_vs {
-            let mut targets = Vec::with_capacity(2 * n);
-            targets.extend_from_slice(params);
             targets.extend_from_slice(vs);
-            with_write_unversioned(&targets, |tw| {
-                let (pw, vw) = tw.split_at_mut(n);
-                let mut items: Vec<MuonItem<'_>> = (0..n)
-                    .zip(pw.iter_mut().zip(vw.iter_mut()))
-                    .map(|(i, (pg, vg))| {
-                        let rows = params[i].dims()[0];
-                        MuonItem {
-                            param: pg,
-                            momentum: View::new(&guards[ids[2 * i]], momenta[i].layout()),
-                            grad: View::new(&guards[ids[2 * i + 1]], grads[i].layout()),
-                            normuon_v: Some(vg),
-                            rows,
-                            cols: params[i].numel() / rows.max(1),
-                            scale: scales[i],
-                            lr: lrs.map_or(settings.lr, |ls| ls[i]),
-                            depthwise: depthwise[i],
-                        }
-                    })
-                    .collect();
-                b.muon_step_many(&mut items, settings)
-            })
-        } else {
-            with_write_unversioned(params, |pw| {
-                let mut items: Vec<MuonItem<'_>> = (0..n)
-                    .zip(pw.iter_mut())
-                    .map(|(i, pg)| {
-                        let rows = params[i].dims()[0];
-                        MuonItem {
-                            param: pg,
-                            momentum: View::new(&guards[ids[2 * i]], momenta[i].layout()),
-                            grad: View::new(&guards[ids[2 * i + 1]], grads[i].layout()),
-                            normuon_v: None,
-                            rows,
-                            cols: params[i].numel() / rows.max(1),
-                            scale: scales[i],
-                            lr: lrs.map_or(settings.lr, |ls| ls[i]),
-                            depthwise: depthwise[i],
-                        }
-                    })
-                    .collect();
-                b.muon_step_many(&mut items, settings)
-            })
         }
+        with_write_unversioned(&targets, |tw| {
+            let (pw, vw) = tw.split_at_mut(n);
+            let mut v_it = vw.iter_mut();
+            let mut items: Vec<MuonItem<'_>> = pw
+                .iter_mut()
+                .enumerate()
+                .map(|(i, pg)| {
+                    let rows = params[i].dims()[0];
+                    MuonItem {
+                        param: pg,
+                        momentum: View::new(&guards[ids[2 * i]], momenta[i].layout()),
+                        grad: View::new(&guards[ids[2 * i + 1]], grads[i].layout()),
+                        normuon_v: v_it.next().map(|v| &mut **v),
+                        rows,
+                        cols: params[i].numel() / rows.max(1),
+                        scale: scales[i],
+                        lr: lrs.map_or(settings.lr, |ls| ls[i]),
+                        depthwise: depthwise[i],
+                    }
+                })
+                .collect();
+            b.muon_step_many(&mut items, settings)
+        })
     }
 }

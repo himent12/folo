@@ -6,7 +6,7 @@ use std::arch::x86_64::*;
 
 use super::simd::{has_avx2, x86_loop};
 use super::where_cond::where3_with;
-use super::{map2_with, mask, max_num, min_num, where3};
+use super::where3;
 use crate::Layout;
 use crate::backend::BinaryOp;
 
@@ -24,38 +24,6 @@ pub(super) fn min8_exact(a: __m256, b: __m256) -> __m256 {
     _mm256_blendv_ps(_mm256_min_ps(a, b), a, _mm256_cmp_ps::<_CMP_UNORD_Q>(b, b))
 }
 
-/// Generate `(vv, vs, sv)` 2x8-unrolled + 8-wide + exact scalar-tail AVX2 kernels for a two-operand op,
-/// optionally accepting scalar parameters `$p: f32` broadcast into `$vp: __m256`.
-/// Note: `$va/$vb` and `$sa/$sb` MUST be distinct identifiers so vector bindings do not shadow scalar tails.
-macro_rules! avx2_bin_loops {
-    ($va:ident, $vb:ident => $vexpr:expr; $sa:ident, $sb:ident => $sexpr:expr $(; params $($p:ident => $vp:ident),+)?) => {{
-        #[target_feature(enable = "avx2")]
-        unsafe fn vv(a: &[f32], b: &[f32], out: &mut [f32] $(, $($p: f32),+)?) {
-            $($(let $vp = _mm256_set1_ps($p);)+)?
-            let (at, bt, ot) = crate::cpu::elementwise::simd::x86_loop!(
-                avx2, binary; a, b, out, $va, $vb => $vexpr
-            );
-            ot.iter_mut().zip(at).zip(bt).for_each(|((o, &$sa), &$sb)| *o = $sexpr);
-        }
-        #[target_feature(enable = "avx2")]
-        unsafe fn vs(a: &[f32], $sb: f32, out: &mut [f32] $(, $($p: f32),+)?) {
-            $($(let $vp = _mm256_set1_ps($p);)+)?
-            let $vb = _mm256_set1_ps($sb);
-            let (at, ot) = crate::cpu::elementwise::simd::x86_loop!(avx2, unary; a, out, $va => $vexpr);
-            ot.iter_mut().zip(at).for_each(|(o, &$sa)| *o = $sexpr);
-        }
-        #[target_feature(enable = "avx2")]
-        unsafe fn sv($sa: f32, b: &[f32], out: &mut [f32] $(, $($p: f32),+)?) {
-            $($(let $vp = _mm256_set1_ps($p);)+)?
-            let $va = _mm256_set1_ps($sa);
-            let (bt, ot) = crate::cpu::elementwise::simd::x86_loop!(avx2, unary; b, out, $vb => $vexpr);
-            ot.iter_mut().zip(bt).for_each(|(o, &$sb)| *o = $sexpr);
-        }
-        (vv, vs, sv)
-    }};
-}
-pub(super) use avx2_bin_loops;
-
 /// AVX2 binary op dispatch (`Add`, `Sub`, `Mul`, `Div`, `Maximum`, `Minimum`, `Eq`, `Ne`, `Gt`, `Ge`, `Lt`, `Le`).
 pub(super) fn try_binary_avx2(
     op: BinaryOp,
@@ -67,40 +35,15 @@ pub(super) fn try_binary_avx2(
     if !has_avx2() {
         return None;
     }
-    macro_rules! go2 {
-        ($va:ident, $vb:ident => $vexpr:expr; $sa:ident, $sb:ident => $sexpr:expr) => {{
-            let (vv, vs, sv) = avx2_bin_loops!($va, $vb => $vexpr; $sa, $sb => $sexpr);
-            // SAFETY: `has_avx2()` checked above.
-            Some(map2_with(
-                a, la, b, lb,
-                |x, y, o| unsafe { vv(x, y, o) },
-                |x, y, o| unsafe { vs(x, y, o) },
-                |x, y, o| unsafe { sv(x, y, o) },
-                |$sa, $sb| $sexpr,
-            ))
-        }};
-    }
-    macro_rules! cmp {
-        ($pred:ident, $op:tt) => {
-            go2!(vx, vy => _mm256_and_ps(_mm256_cmp_ps::<$pred>(vx, vy), _mm256_set1_ps(1.0)); sx, sy => mask(sx $op sy))
+    macro_rules! cmp1 {
+        ($vx:expr, $vy:expr, $pred:ident) => {
+            _mm256_and_ps(_mm256_cmp_ps::<$pred>($vx, $vy), _mm256_set1_ps(1.0))
         };
     }
-    use BinaryOp::*;
-    match op {
-        Add => go2!(vx, vy => _mm256_add_ps(vx, vy); sx, sy => sx + sy),
-        Sub => go2!(vx, vy => _mm256_sub_ps(vx, vy); sx, sy => sx - sy),
-        Mul => go2!(vx, vy => _mm256_mul_ps(vx, vy); sx, sy => sx * sy),
-        Div => go2!(vx, vy => _mm256_div_ps(vx, vy); sx, sy => sx / sy),
-        Maximum => go2!(vx, vy => max8_exact(vx, vy); sx, sy => max_num(sx, sy)),
-        Minimum => go2!(vx, vy => min8_exact(vx, vy); sx, sy => min_num(sx, sy)),
-        Eq => cmp!(_CMP_EQ_OQ, ==),
-        Ne => cmp!(_CMP_NEQ_UQ, !=),
-        Gt => cmp!(_CMP_GT_OQ, >),
-        Ge => cmp!(_CMP_GE_OQ, >=),
-        Lt => cmp!(_CMP_LT_OQ, <),
-        Le => cmp!(_CMP_LE_OQ, <=),
-        Pow | Atan2 => None,
-    }
+    x86_loop!(
+        @try_binary avx2, "avx2", _mm256_set1_ps, _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps,
+        _mm256_div_ps, max8_exact, min8_exact, cmp1; op, a, la, b, lb
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,8 @@ use crate::backend::UnaryOp;
 macro_rules! ops_wasm_v {
     (max_exact $a:expr, $b:expr) => (max4_exact($a, $b));
     (min_exact $a:expr, $b:expr) => (min4_exact($a, $b));
+    (sign $a:expr) => (v128_and(f32x4_splat(-0.0), $a));
+    (or_sign $a:expr, $s:expr) => (v128_or($a, $s));
     ($($t:tt)*) => (crate::cpu::simd_wasm!($($t)*));
 }
 
@@ -53,7 +55,9 @@ macro_rules! wasm_go_bias {
 }
 
 define_simd_ops!(
-    ops_wasm_v, [#[inline(always)]], guard: true,
+    ops_wasm_v, [#[inline(always)]],
+    guard_u: |lx| true,
+    guard_b: |v| true,
     go1: wasm_go1, go2: wasm_go2, go_bias: wasm_go_bias,
     unary: try_unary_wasm, bwd: try_unary_backward_wasm, bias_act: try_bias_act_inplace_wasm
 );

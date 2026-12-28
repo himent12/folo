@@ -152,12 +152,6 @@ impl ParamGroup {
         self.depthwise.get(i).copied().unwrap_or(false)
     }
 
-    /// Set the per-parameter depthwise conv mask.
-    pub fn with_depthwise(mut self, mask: Vec<bool>) -> Self {
-        self.depthwise = mask;
-        self
-    }
-
     /// Set the base (and current) learning rate.
     pub fn lr(mut self, lr: f64) -> Self {
         (self.base_lr, self.lr) = (lr, lr);
@@ -170,40 +164,29 @@ impl ParamGroup {
         self
     }
 
-    /// Set the weight decay.
-    pub fn weight_decay(mut self, wd: f64) -> Self {
-        self.weight_decay = wd;
-        self
-    }
-
-    /// Enable or disable Nesterov momentum (SGD).
-    pub fn nesterov(mut self, on: bool) -> Self {
-        self.nesterov = on;
-        self
-    }
-
     /// Set AdamW's β2 and ε.
     pub fn adam(mut self, beta2: f64, eps: f64) -> Self {
         (self.beta2, self.eps) = (beta2, eps);
         self
     }
 
-    /// Enable or disable decoupled weight decay (SGD / MuSGD).
-    pub fn decoupled_wd(mut self, on: bool) -> Self {
-        self.decoupled_wd = on;
+    /// Set the per-parameter depthwise conv mask.
+    pub fn with_depthwise(mut self, mask: Vec<bool>) -> Self {
+        self.depthwise = mask;
         self
     }
 
-    /// Enable or disable cautious decoupled weight decay (SGD / MuSGD).
-    pub fn cautious_wd(mut self, on: bool) -> Self {
-        self.cautious_wd = on;
-        self
-    }
-
-    /// Enable or disable Cautious update masking for [`AdamW`], [`Sgd`], and [`MuSgd`].
-    pub fn cautious(mut self, on: bool) -> Self {
-        self.cautious = on;
-        self
+    crate::layers::config_setters! {
+        /// Set the weight decay.
+        weight_decay: f64;
+        /// Enable or disable Nesterov momentum (SGD).
+        nesterov: bool;
+        /// Enable or disable decoupled weight decay (SGD / MuSGD).
+        decoupled_wd: bool;
+        /// Enable or disable cautious decoupled weight decay (SGD / MuSGD).
+        cautious_wd: bool;
+        /// Enable or disable Cautious update masking for [`AdamW`], [`Sgd`], and [`MuSgd`].
+        cautious: bool;
     }
 
     fn validate(&self) -> Result<()> {
@@ -237,6 +220,53 @@ impl GradSource for Grads {
     fn grad(&self, param: &Tensor) -> Option<&Tensor> {
         self.get(param)
     }
+}
+
+macro_rules! impl_optim_basics {
+    ($kind:ident, $groups:ident, $step:ident) => {
+        fn kind(&self) -> OptimKind {
+            OptimKind::$kind
+        }
+        fn groups(&self) -> &[ParamGroup] {
+            &self.$groups
+        }
+        fn groups_mut(&mut self) -> &mut [ParamGroup] {
+            &mut self.$groups
+        }
+        fn step_count(&self) -> u64 {
+            self.$step
+        }
+    };
+    ($kind:ident, delegate $inner:ident) => {
+        fn kind(&self) -> OptimKind {
+            OptimKind::$kind
+        }
+        fn groups(&self) -> &[ParamGroup] {
+            self.$inner.groups()
+        }
+        fn groups_mut(&mut self) -> &mut [ParamGroup] {
+            self.$inner.groups_mut()
+        }
+        fn step_count(&self) -> u64 {
+            self.$inner.step_count()
+        }
+    };
+}
+pub(super) use impl_optim_basics;
+
+pub(super) fn run_remaining_planned(
+    done: Option<&dispatch::StepDone>,
+    plan: &ParamPlan,
+    groups: &[ParamGroup],
+    grads: &dyn GradSource,
+    f: impl Fn(usize, usize) -> Result<()> + Sync,
+) -> Result<()> {
+    if done.is_none_or(|d| !d.all_done()) {
+        for_each_param_planned(plan, groups, grads, |gi, pi| {
+            if done.is_some_and(|d| d.is_done(gi, pi)) { Ok(()) } else { f(gi, pi) }
+        })?;
+    }
+    Ok(())
 }
 
 /// An optimizer over [`ParamGroup`]s.
@@ -616,18 +646,13 @@ impl StandardGroups {
             if let Some(w) = norm_w {
                 bn_ids.insert(w.id());
             } else if let Some(mhc) = any.downcast_ref::<crate::ManifoldHyperConnect>() {
-                bn_ids.insert(mhc.res_bias.id());
-                bn_ids.insert(mhc.pre_bias.id());
-                bn_ids.insert(mhc.post_bias.id());
+                bn_ids.extend([&mhc.res_bias, &mhc.pre_bias, &mhc.post_bias].map(Tensor::id));
             } else if let Some(dr) = any.downcast_ref::<crate::DynamicRouter>() {
-                bn_ids.insert(dr.alpha_res.id());
-                bn_ids.insert(dr.alpha_pre.id());
-                bn_ids.insert(dr.alpha_post.id());
+                bn_ids.extend([&dr.alpha_res, &dr.alpha_pre, &dr.alpha_post].map(Tensor::id));
             } else if let Some(dmha) = any.downcast_ref::<crate::DiffMultiHeadAttention>() {
-                bn_ids.insert(dmha.lambda_q1.id());
-                bn_ids.insert(dmha.lambda_k1.id());
-                bn_ids.insert(dmha.lambda_q2.id());
-                bn_ids.insert(dmha.lambda_k2.id());
+                bn_ids.extend(
+                    [&dmha.lambda_q1, &dmha.lambda_k1, &dmha.lambda_q2, &dmha.lambda_k2].map(Tensor::id),
+                );
             } else if let Some(conv) = any.downcast_ref::<crate::Conv2d>() {
                 let c = conv.config();
                 if c.groups > 1 && c.groups == c.in_channels && c.groups == c.out_channels {
@@ -667,11 +692,7 @@ impl StandardGroups {
 
     /// The three groups `decay`, `bn`, `bias` with `weight_decay` on `decay` only.
     pub fn into_groups(self, lr: f64, momentum: f64, weight_decay: f64) -> Vec<ParamGroup> {
-        vec![
-            Self::make_group("decay", self.decay, lr, momentum, weight_decay, Some(&self.depthwise)),
-            Self::make_group("bn", self.bn, lr, momentum, 0.0, None),
-            Self::make_group(BIAS_GROUP, self.bias, lr, momentum, 0.0, None),
-        ]
+        self.into_boosted_groups(lr, momentum, weight_decay, |_| false, 1.0)
     }
 
     /// MuSGD's groups with parameters matching `boost` moved into `<group>.cls` at `boost_factor · lr`.

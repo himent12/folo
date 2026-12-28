@@ -179,61 +179,42 @@ impl<'a> GradRef<'a> {
 /// Bitwise equality on [`OptimStep`] so GPU parameter groups with identical hyperparameters (for example `bn`
 /// and `bias` after warmup) can be coalesced into one [`Tensor::optimizer_step_many_`] call.
 fn optim_step_bits_eq(a: &OptimStep, b: &OptimStep) -> bool {
-    let key = |s: &OptimStep| match *s {
-        OptimStep::Sgd { lr, momentum, weight_decay, nesterov } => Some((
-            0u8,
-            [lr.to_bits(), momentum.to_bits(), weight_decay.to_bits(), 0, 0, 0, 0],
-            None,
-            nesterov,
-            false,
-        )),
-        OptimStep::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious } => Some((
-            1,
-            [lr.to_bits(), momentum.to_bits(), wd_step.to_bits(), 0, 0, 0, 0],
-            None,
-            nesterov,
-            cautious,
-        )),
-        OptimStep::SgdCautious { lr, momentum, weight_decay, nesterov } => Some((
-            4,
-            [lr.to_bits(), momentum.to_bits(), weight_decay.to_bits(), 0, 0, 0, 0],
-            None,
-            nesterov,
-            false,
-        )),
-        OptimStep::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => Some((
-            5,
-            [lr.to_bits(), momentum.to_bits(), wd_step.to_bits(), 0, 0, 0, 0],
-            None,
-            nesterov,
-            cautious_wd,
-        )),
-        OptimStep::AdamW {
-            decay,
-            beta1,
-            one_minus_beta1,
-            beta2,
-            one_minus_beta2,
-            step_size,
-            bc2_sqrt,
-            eps,
-        } => Some((
-            2,
-            [
-                beta1.to_bits(),
-                one_minus_beta1.to_bits(),
-                beta2.to_bits(),
-                one_minus_beta2.to_bits(),
-                step_size.to_bits(),
-                bc2_sqrt.to_bits(),
-                eps.to_bits(),
-            ],
-            decay.map(f32::to_bits),
-            false,
-            false,
-        )),
-        OptimStep::Axpby { a, b } => Some((3, [a.to_bits(), b.to_bits(), 0, 0, 0, 0, 0], None, false, false)),
-        _ => None,
+    let key = |s: &OptimStep| {
+        let mk = |tag: u8, fs: [f32; 7], opt: Option<f32>, f1: bool, f2: bool| {
+            Some((tag, fs.map(f32::to_bits), opt.map(f32::to_bits), f1, f2))
+        };
+        match *s {
+            OptimStep::Sgd { lr, momentum, weight_decay, nesterov } => {
+                mk(0, [lr, momentum, weight_decay, 0., 0., 0., 0.], None, nesterov, false)
+            }
+            OptimStep::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious } => {
+                mk(1, [lr, momentum, wd_step, 0., 0., 0., 0.], None, nesterov, cautious)
+            }
+            OptimStep::SgdCautious { lr, momentum, weight_decay, nesterov } => {
+                mk(4, [lr, momentum, weight_decay, 0., 0., 0., 0.], None, nesterov, false)
+            }
+            OptimStep::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => {
+                mk(5, [lr, momentum, wd_step, 0., 0., 0., 0.], None, nesterov, cautious_wd)
+            }
+            OptimStep::AdamW {
+                decay,
+                beta1,
+                one_minus_beta1,
+                beta2,
+                one_minus_beta2,
+                step_size,
+                bc2_sqrt,
+                eps,
+            } => mk(
+                2,
+                [beta1, one_minus_beta1, beta2, one_minus_beta2, step_size, bc2_sqrt, eps],
+                decay,
+                false,
+                false,
+            ),
+            OptimStep::Axpby { a, b } => mk(3, [a, b, 0., 0., 0., 0., 0.], None, false, false),
+            _ => None,
+        }
     };
     matches!((key(a), key(b)), (Some(x), Some(y)) if x == y)
 }

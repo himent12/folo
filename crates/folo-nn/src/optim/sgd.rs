@@ -11,8 +11,8 @@ use super::cautious::{
 use super::simd::{SgdParams, sgd_coupled_slice, sgd_decoupled_slice};
 use super::{
     GradSource, OptimKind, Optimizer, ParamGroup, ParamPlan, check_grad_shape, collect_f16_shadow_indices,
-    collect_state, cpu_fast_disjoint, for_each_param_planned, refresh_f16_shadows, step_many,
-    validate_groups,
+    collect_state, cpu_fast_disjoint, impl_optim_basics, refresh_f16_shadows, run_remaining_planned,
+    step_many, validate_groups,
 };
 use crate::Result;
 
@@ -77,18 +77,13 @@ impl Sgd {
             bufs[gi][pi].as_ref().filter(|_| groups[gi].momentum as f32 != 0.0).into_iter().collect()
         };
         let done = step_many("sgd", groups, grads, sgd_step, state)?;
-        if done.as_ref().is_none_or(|d| !d.all_done()) {
-            for_each_param_planned(plan, groups, grads, |gi, pi| {
-                if done.as_ref().is_some_and(|d| d.is_done(gi, pi)) {
-                    return Ok(());
-                }
-                let grp = &groups[gi];
-                let (name, p) = &grp.params[pi];
-                let Some(g) = grads.grad(p) else { return Ok(()) };
-                check_grad_shape("sgd", name, g, p)?;
-                update_param(p, g, bufs[gi][pi].as_ref(), grp, scale_of(gi))
-            })?;
-        }
+        run_remaining_planned(done.as_ref(), plan, groups, grads, |gi, pi| {
+            let grp = &groups[gi];
+            let (name, p) = &grp.params[pi];
+            let Some(g) = grads.grad(p) else { return Ok(()) };
+            check_grad_shape("sgd", name, g, p)?;
+            update_param(p, g, bufs[gi][pi].as_ref(), grp, scale_of(gi))
+        })?;
         self.step += 1;
         refresh_f16_shadows(&self.groups, &f16_shadows)
     }
@@ -193,24 +188,10 @@ fn update_param(p: &Tensor, g: &Tensor, buf: Option<&Tensor>, grp: &ParamGroup, 
 }
 
 impl Optimizer for Sgd {
-    fn kind(&self) -> OptimKind {
-        OptimKind::Sgd
-    }
-
-    fn groups(&self) -> &[ParamGroup] {
-        &self.groups
-    }
-
-    fn groups_mut(&mut self) -> &mut [ParamGroup] {
-        &mut self.groups
-    }
+    impl_optim_basics!(Sgd, groups, step);
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
         self.step_with_lr_scales(grads, None, true)
-    }
-
-    fn step_count(&self) -> u64 {
-        self.step
     }
 
     fn state_tensors(&self) -> Result<Vec<(String, Tensor)>> {

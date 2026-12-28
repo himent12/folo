@@ -255,28 +255,46 @@ pub(super) fn accumulate_part_f32_wasm(acc: &Tile, corr: &[i32; MR], scale: &[f3
     }
 }
 
-/// Shared 4-lane Wasm SIMD128 epilogue tail: optional SiLU, optional residual add, and U8 pack or F32 store.
-macro_rules! finish_epi_4_wasm {
+/// Shared 4-lane Wasm SIMD128 epilogue loop over `0..$vecs` (`$load_y!(r, k)` yields each row's `v128`).
+macro_rules! run_epi_wasm {
     (
-        $y:ident, $col:expr, $silu:expr, $has_res:expr, $out_u8:expr, $inv:expr, $zero:expr, $rs:expr,
-        $rz:expr, $lo:expr, $hi:expr, $mask:expr, $res_ptr:expr, $q_dst:expr, $f_dst:expr,
-        $f_stride:expr
+        $vecs:expr, $silu:expr, $has_res:expr, $out_u8:expr,
+        ($corr:expr, $scale:expr, $bias:expr), ($inv:expr, $zero:expr), ($rs:expr, $rz:expr),
+        ($res_ptr:expr, $q_dst:expr, $f_dst:expr, $f_stride:expr),
+        $from_f32:expr, |$r:ident, $k:ident| $load_y:expr
     ) => {{
-        if $silu {
-            $y = $y.map(silu_q8_wasm4);
-        }
-        if $has_res {
-            let rb = unpack_c4_wasm(v128_load($res_ptr.add($col) as *const v128), $mask);
-            for r in 0..4 {
-                $y[r] = f32x4_add(f32x4_mul($rs[r], f32x4_convert_i32x4(i32x4_sub(rb[r], $rz[r]))), $y[r]);
+        let (vc, vs, vb) =
+            ($corr.map(|v| i32x4_splat(v)), $scale.map(|v| f32x4_splat(v)), $bias.map(|v| f32x4_splat(v)));
+        let (lo, hi, mask) = (f32x4_splat(-512.0), f32x4_splat(512.0), i32x4_splat(0xFF));
+        let (v_inv, v_zero) = ($inv.map(|v| f32x4_splat(v)), $zero.map(|v| i32x4_splat(v)));
+        let (v_rs, v_rz) = ($rs.map(|v| f32x4_splat(v)), $rz.map(|v| i32x4_splat(v)));
+        for $k in 0..$vecs {
+            let col = 4 * $k;
+            let mut y = [0, 1, 2, 3].map(|$r| {
+                let raw = $load_y;
+                if $from_f32 {
+                    f32x4_add(raw, vb[$r])
+                } else {
+                    f32x4_add(f32x4_mul(f32x4_convert_i32x4(i32x4_sub(raw, vc[$r])), vs[$r]), vb[$r])
+                }
+            });
+            if $silu {
+                y = y.map(silu_q8_wasm4);
             }
-        }
-        if $out_u8 {
-            let q = [0, 1, 2, 3].map(|r| quant_lane_wasm($y[r], $inv[r], $lo, $hi, $zero[r]));
-            v128_store($q_dst.add($col) as *mut v128, pack_c4_wasm(q));
-        } else {
-            for (r, &v) in $y.iter().enumerate() {
-                v128_store($f_dst.add(r * $f_stride + $col) as *mut v128, v);
+            if $has_res {
+                let rb = unpack_c4_wasm(v128_load($res_ptr.add(col) as *const v128), mask);
+                for r in 0..4 {
+                    y[r] =
+                        f32x4_add(f32x4_mul(v_rs[r], f32x4_convert_i32x4(i32x4_sub(rb[r], v_rz[r]))), y[r]);
+                }
+            }
+            if $out_u8 {
+                let q = [0, 1, 2, 3].map(|r| quant_lane_wasm(y[r], v_inv[r], lo, hi, v_zero[r]));
+                v128_store($q_dst.add(col) as *mut v128, pack_c4_wasm(q));
+            } else {
+                for (r, &v) in y.iter().enumerate() {
+                    v128_store($f_dst.add(r * $f_stride + col) as *mut v128, v);
+                }
             }
         }
     }};
@@ -295,38 +313,33 @@ pub(super) unsafe fn apply_epi_wasm<const FROM_F32: bool>(
     q_ptr: *mut u32,
     f: &mut [[f32; NR]; MR],
 ) {
-    let (vc, vs, vb) = (
-        epi.corr.map(|v| i32x4_splat(v)),
-        epi.scale.map(|v| f32x4_splat(v)),
-        epi.bias.map(|v| f32x4_splat(v)),
-    );
-    let (lo, hi, mask) = (f32x4_splat(-512.0), f32x4_splat(512.0), i32x4_splat(0xFF));
-    let (out_u8, (v_inv, v_zero)) = match epi.out {
-        Out::U8 { inv, zero } => (true, (inv.map(|v| f32x4_splat(v)), zero.map(|v| i32x4_splat(v)))),
-        Out::F32 => (false, ([lo; 4], [mask; 4])),
+    let (out_u8, inv, zero) = match epi.out {
+        Out::U8 { inv, zero } => (true, *inv, *zero),
+        Out::F32 => (false, [0.0; 4], [0; 4]),
     };
-    let (has_res, (v_rs, v_rz)) = match epi.res {
-        Some((rs, rz)) => (true, (rs.map(|v| f32x4_splat(v)), rz.map(|v| i32x4_splat(v)))),
-        None => (false, ([lo; 4], [mask; 4])),
+    let (has_res, rs, rz) = match epi.res {
+        Some((rs, rz)) => (true, *rs, *rz),
+        None => (false, [0.0; 4], [0; 4]),
     };
     let f_dst = f.as_mut_ptr() as *mut f32;
     // SAFETY: fixed-size `[MR][NR]` arrays (`NR = 24 = 6 * 4`) and caller pointer contract.
     unsafe {
-        for k in 0..NR / 4 {
-            let col = 4 * k;
-            let mut y = [0, 1, 2, 3].map(|r| {
-                if FROM_F32 {
-                    f32x4_add(v128_load(tile.unwrap()[r].as_ptr().add(col) as *const v128), vb[r])
-                } else {
-                    let a = v128_load(acc.unwrap()[r].as_ptr().add(col) as *const v128);
-                    f32x4_add(f32x4_mul(f32x4_convert_i32x4(i32x4_sub(a, vc[r])), vs[r]), vb[r])
-                }
-            });
-            finish_epi_4_wasm!(
-                y, col, epi.silu, has_res, out_u8, v_inv, v_zero, v_rs, v_rz, lo, hi, mask, res_ptr, q_ptr,
-                f_dst, NR
-            );
-        }
+        run_epi_wasm!(
+            NR / 4,
+            epi.silu,
+            has_res,
+            out_u8,
+            (epi.corr, epi.scale, epi.bias),
+            (inv, zero),
+            (rs, rz),
+            (res_ptr, q_ptr, f_dst, NR),
+            FROM_F32,
+            |r, k| if FROM_F32 {
+                v128_load(tile.unwrap()[r].as_ptr().add(4 * k) as *const v128)
+            } else {
+                v128_load(acc.unwrap()[r].as_ptr().add(4 * k) as *const v128)
+            }
+        );
     }
 }
 
@@ -455,45 +468,25 @@ unsafe fn emit_regs_wasm<
 >(
     c_i32: [[v128; 3]; 4],
     c_f32: [[v128; 3]; 4],
-    (corr, scale, bias): ([i32; MR], [f32; MR], [f32; MR]),
-    (inv, zero): ([f32; MR], [i32; MR]),
-    (rs, rz): ([f32; MR], [i32; MR]),
-    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
+    csb: ([i32; MR], [f32; MR], [f32; MR]),
+    iz: ([f32; MR], [i32; MR]),
+    rsz: ([f32; MR], [i32; MR]),
+    dsts: (*const u32, *mut u32, *mut f32, usize),
 ) {
-    let (vc, vs, vb) =
-        (corr.map(|v| i32x4_splat(v)), scale.map(|v| f32x4_splat(v)), bias.map(|v| f32x4_splat(v)));
-    let (lo, hi, mask) = (f32x4_splat(-512.0), f32x4_splat(512.0), i32x4_splat(0xFF));
-    let (v_inv, v_zero) = (inv.map(|v| f32x4_splat(v)), zero.map(|v| i32x4_splat(v)));
-    let (v_rs, v_rz) = (rs.map(|v| f32x4_splat(v)), rz.map(|v| i32x4_splat(v)));
     // SAFETY: caller guarantees `VECS <= 3` and pointer validity for `VECS * 4` lanes.
     unsafe {
-        for k in 0..VECS {
-            let mut y = [0, 1, 2, 3].map(|r| {
-                if FROM_F32 {
-                    f32x4_add(c_f32[r][k], vb[r])
-                } else {
-                    f32x4_add(f32x4_mul(f32x4_convert_i32x4(i32x4_sub(c_i32[r][k], vc[r])), vs[r]), vb[r])
-                }
-            });
-            finish_epi_4_wasm!(
-                y,
-                4 * k,
-                SILU,
-                HAS_RES,
-                OUT_U8,
-                v_inv,
-                v_zero,
-                v_rs,
-                v_rz,
-                lo,
-                hi,
-                mask,
-                res_ptr,
-                q_dst,
-                f_dst,
-                f_stride
-            );
-        }
+        run_epi_wasm!(
+            VECS,
+            SILU,
+            HAS_RES,
+            OUT_U8,
+            (csb.0, csb.1, csb.2),
+            (iz.0, iz.1),
+            (rsz.0, rsz.1),
+            (dsts.0, dsts.1, dsts.2, dsts.3),
+            FROM_F32,
+            |r, k| if FROM_F32 { c_f32[r][k] } else { c_i32[r][k] }
+        );
     }
 }
 

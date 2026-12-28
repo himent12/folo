@@ -24,58 +24,69 @@ fn header() -> BTreeMap<String, String> {
 }
 
 fn bytes(h: BTreeMap<String, String>, name: &str, data: Vec<u8>) -> Vec<u8> {
-    let mut bytes = Vec::new();
+    let mut buf = Vec::new();
     let n = data.len();
     io::safetensors::write(
-        &mut bytes,
+        &mut buf,
         Some(&h),
         &[
-            ("layer.bias".to_owned(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()),
-            (name.to_owned(), Tensor::from_vec(data, [n]).unwrap()),
+            ("layer.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()),
+            (name.into(), Tensor::from_vec(data, [n]).unwrap()),
         ],
     )
     .unwrap();
-    bytes
+    buf
 }
 
 fn load(data: Vec<u8>) -> Result<ModelFile> {
     ModelFile::from_bytes(bytes(header(), "layer.weight", data))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pack_lut_raw(
+    bits: u8,
+    escape: bool,
+    group: u16,
+    dims: [u32; 4],
+    codebook: &[f16],
+    scales: &[f32],
+    codes: &[usize],
+    mut literal_for: impl FnMut(usize) -> f16,
+) -> Vec<u8> {
+    let mut data = vec![bits, u8::from(escape)];
+    data.extend(group.to_le_bytes());
+    dims.into_iter().for_each(|d| data.extend(d.to_le_bytes()));
+    codebook.iter().for_each(|v| data.extend(v.to_le_bytes()));
+    scales.iter().for_each(|&s| data.extend(f16::from_f32(s).to_le_bytes()));
+    let (start, bw, levels) = (data.len(), usize::from(bits), codebook.len());
+    data.resize(start + (codes.len() * bw).div_ceil(8), 0);
+    for (j, &c) in codes.iter().enumerate() {
+        for b in 0..bw {
+            let pos = j * bw + b;
+            data[start + pos / 8] |= (((c >> b) & 1) << (pos % 8)) as u8;
+        }
+        if c == levels {
+            data.extend(literal_for(j).to_le_bytes());
+        }
+    }
+    data
+}
+
 // Separate bit-at-a-time writer, deliberately independent of the reservoir in decode.
 fn block(bits: u8, escape: bool, conv: bool) -> (Vec<u8>, Vec<f16>) {
-    let mut data = vec![bits, u8::from(escape), 3, 0];
-    let dims = if conv { [2u32, 1, 1, 3] } else { [2, 3, 0, 0] };
-    for d in dims {
-        data.extend_from_slice(&d.to_le_bytes());
-    }
     let levels = (1usize << bits) - usize::from(escape);
-    let key = |i: usize| f16::from_f32(i as f32 * 0.125 - 1.0);
-    for i in 0..levels {
-        data.extend_from_slice(&key(i).to_le_bytes());
-    }
+    let codebook: Vec<f16> = (0..levels).map(|i| f16::from_f32(i as f32 * 0.125 - 1.0)).collect();
     let scales = [0.25, 1.5];
-    for s in scales {
-        data.extend_from_slice(&f16::from_f32(s).to_le_bytes());
-    }
-    let start = data.len();
-    data.resize(start + (6 * usize::from(bits)).div_ceil(8), 0);
-    let mut values = Vec::new();
-    let indices =
+    let codes =
         [levels - 1, 3, if escape { levels } else { 2 }, 0, levels / 2, if escape { levels } else { 5 }];
-    for (j, i) in indices.into_iter().enumerate() {
-        for b in 0..usize::from(bits) {
-            let pos = j * usize::from(bits) + b;
-            data[start + pos / 8] |= (((i >> b) & 1) << (pos % 8)) as u8;
-        }
-        values.push(if i == levels {
-            let v = if j == 2 { f16::from_bits(0x8001) } else { f16::MAX };
-            data.extend_from_slice(&v.to_le_bytes());
-            v
-        } else {
-            f16::from_f32(key(i).to_f32() * scales[j / 3])
-        });
-    }
+    let lit = |j| if j == 2 { f16::from_bits(0x8001) } else { f16::MAX };
+    let dims = if conv { [2u32, 1, 1, 3] } else { [2, 3, 0, 0] };
+    let data = pack_lut_raw(bits, escape, 3, dims, &codebook, &scales, &codes, lit);
+    let values = codes
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| if i == levels { lit(j) } else { f16::from_f32(codebook[i].to_f32() * scales[j / 3]) })
+        .collect();
     (data, values)
 }
 
@@ -86,15 +97,15 @@ fn header_and_lazy_decode_preserve_order_literals_and_offsets() {
             let (d, expected) = block(bits, escape, escape);
             let shape: &[usize] = if escape { &[2, 1, 1, 3] } else { &[2, 3] };
             let file = load(d.clone()).unwrap();
-            assert!(!file.metadata().to_map().contains_key(MARKER));
             let info = file.info("layer.weight").unwrap();
-            assert_eq!(info.shape, shape);
-            assert_eq!(info.dtype, FileDType::F16);
-            assert_eq!(info.offsets, (4, 4 + d.len()));
+            assert!(!file.metadata().to_map().contains_key(MARKER));
+            assert_eq!(
+                (info.shape.as_slice(), info.dtype, info.offsets),
+                (shape, FileDType::F16, (4, 4 + d.len()))
+            );
             for _ in 0..2 {
                 let t = file.tensor("layer.weight").unwrap();
-                assert_eq!(t.dims(), shape);
-                assert_eq!(t.to_vec::<f16>().unwrap(), expected);
+                assert_eq!((t.dims(), t.to_vec::<f16>().unwrap()), (shape, expected.clone()));
             }
             assert_eq!(file.tensor("layer.bias").unwrap().to_vec::<f16>().unwrap(), [f16::ONE, f16::NEG_ONE]);
             assert!(file.tensor("missing").is_err());
@@ -158,13 +169,11 @@ fn initializer_preserves_unfused_metadata_and_rebuilds_zero_strips_in_any_order(
     let mut buf = Vec::new();
     io::safetensors::write(&mut buf, Some(&init_header()), &entries).unwrap();
     let f = ModelFile::from_bytes(buf).unwrap();
-    assert!(!f.metadata().fused);
-    assert!(!f.metadata().to_map().contains_key(MARKER));
+    assert!(!f.metadata().fused && !f.metadata().to_map().contains_key(MARKER));
     assert_eq!(f.tensor("a.w3x3").unwrap().to_vec::<f16>().unwrap(), [f16::NEG_ONE; 18]);
     for (name, h, w) in [("a.w1x1", 1, 1), ("a.w3x1", 3, 1), ("a.w1x3", 1, 3)] {
         let t = f.tensor(name).unwrap();
-        assert_eq!(t.dims(), [2, 1, h, w]);
-        assert_eq!(t.to_vec::<f16>().unwrap(), vec![f16::ZERO; 2 * h * w]);
+        assert_eq!((t.dims(), t.to_vec::<f16>().unwrap()), (&[2, 1, h, w][..], vec![f16::ZERO; 2 * h * w]));
     }
 }
 
@@ -240,8 +249,7 @@ fn invalid_late_block_leaves_earlier_targets_untouched() {
         for opts in [LoadOptions::strict(Purpose::Inference), LoadOptions::partial(Purpose::Inference)] {
             let target = Target(Tensor::zeros([2]), Tensor::zeros(shape));
             assert!(file.load(&target, &opts).unwrap_err().to_string().contains("unused literals"));
-            assert_eq!(target.0.storage_version(), 0);
-            assert_eq!(target.1.storage_version(), 0);
+            assert_eq!((target.0.storage_version(), target.1.storage_version()), (0, 0));
         }
         // A transfer which skips the corrupt matrix can still load its selected bias.
         let smaller = Target(Tensor::zeros([2]), Tensor::zeros([1, 3]));
@@ -350,73 +358,56 @@ fn pack_guards_repacking_uncompressed_validity_and_inplace_overwrite() {
         assert!(pack_lut1_bytes(&meta(), &tensors).is_err(), "expected error for {tag}");
     }
 
-    // Write an ordinary fused F16 file, pack it, and reject re-packing via both file & path APIs.
-    let f16_path = dir.join("model-f16.folo");
-    let packed_path = dir.join("model-lut1.folo");
-    let repack_path = dir.join("model-repack.folo");
+    let (f16_path, packed_path, repack_path) =
+        (dir.join("model-f16.folo"), dir.join("model-lut1.folo"), dir.join("model-repack.folo"));
     io::safetensors::write_file(
         &f16_path,
         Some(&meta().to_map()),
         &[("layer.weight".into(), w_f16), ("layer.bias".into(), b_f16)],
     )
     .unwrap();
-
     let f16_file = ModelFile::open(&f16_path).unwrap();
     let summary = pack_lut1_file(&f16_file, &packed_path).unwrap();
-    assert_eq!(summary.packed_tensors, 1);
-    assert_eq!(summary.f16_tensors, 1);
+    assert_eq!((summary.packed_tensors, summary.f16_tensors), (1, 1));
     drop(f16_file);
 
     let packed_file = ModelFile::open(&packed_path).unwrap();
     assert!(packed_file.is_packed());
-    let err = pack_lut1_file(&packed_file, &repack_path).unwrap_err();
-    assert!(err.to_string().contains("already LUT1-packed"), "unexpected error: {err}");
+    assert!(
+        pack_lut1_file(&packed_file, &repack_path).unwrap_err().to_string().contains("already LUT1-packed")
+    );
     drop(packed_file);
-
-    let err_path = pack_lut1_path(&packed_path, &repack_path).unwrap_err();
-    assert!(err_path.to_string().contains("already LUT1-packed"), "unexpected error: {err_path}");
-
-    // In-place overwrite (`src == dest`) works safely even with Windows memory mapping.
-    let inplace = pack_lut1_path(&f16_path, &f16_path).unwrap();
-    assert_eq!(inplace.packed_tensors, 1);
+    assert!(
+        pack_lut1_path(&packed_path, &repack_path).unwrap_err().to_string().contains("already LUT1-packed")
+    );
+    assert_eq!(pack_lut1_path(&f16_path, &f16_path).unwrap().packed_tensors, 1);
     assert!(ModelFile::open(&f16_path).unwrap().is_packed());
 }
 
 // Independent bit writer for multi-group matrices with subnormals, signed
 // zeros, and runs of adjacent literals across code word and group boundaries.
 fn matrix(bits: u8, escape: bool, group: usize) -> Vec<u8> {
-    let mut data = vec![bits, u8::from(escape)];
-    data.extend((group as u16).to_le_bytes());
-    for d in [3, group as u32, 0, 0] {
-        data.extend(d.to_le_bytes());
-    }
-    let mask = (1usize << bits) - 1;
-    let levels = mask + usize::from(!escape);
-    for i in 0..levels {
-        let v = match i {
+    let (mask, levels) = ((1usize << bits) - 1, ((1usize << bits) - 1) + usize::from(!escape));
+    let codebook: Vec<f16> = (0..levels)
+        .map(|i| match i {
             0 => f16::from_bits(0x8000),
             1 => f16::from_bits(1),
             2 => f16::from_bits(0x8001),
             _ => f16::from_f32(i as f32 / 31.0 - 1.0),
-        };
-        data.extend(v.to_le_bytes());
-    }
-    for scale in [0.5, 1.5, 0.03125] {
-        data.extend(f16::from_f32(scale).to_le_bytes());
-    }
-    let start = data.len();
-    data.resize(start + (3 * group * bits as usize).div_ceil(8), 0);
-    for i in 0..3 * group {
-        let code = if (i + 1) % group < 2 { mask } else { (i * 17 + 3) & mask };
-        for bit in 0..bits as usize {
-            let pos = i * bits as usize + bit;
-            data[start + pos / 8] |= (((code >> bit) & 1) << (pos % 8)) as u8;
-        }
-        if code == levels {
-            data.extend(f16::from_bits(0x8000 | i as u16).to_le_bytes());
-        }
-    }
-    data
+        })
+        .collect();
+    let codes: Vec<usize> =
+        (0..3 * group).map(|i| if (i + 1) % group < 2 { mask } else { (i * 17 + 3) & mask }).collect();
+    pack_lut_raw(
+        bits,
+        escape,
+        group as u16,
+        [3, group as u32, 0, 0],
+        &codebook,
+        &[0.5, 1.5, 0.03125],
+        &codes,
+        |i| f16::from_bits(0x8000 | i as u16),
+    )
 }
 
 #[test]
@@ -487,10 +478,8 @@ fn preflight_distinguishes_unused_and_selected_overflow_before_writes() {
     *data.last_mut().unwrap() = 0x01;
     let file = load(data).unwrap();
     let untouched = Target(Tensor::zeros([2]), Tensor::zeros([3, 128]));
-    let err = file.load(&untouched, &opts).unwrap_err();
-    assert!(err.to_string().contains("nonfinite LUT1 weight"));
-    assert_eq!(untouched.0.storage_version(), 0);
-    assert_eq!(untouched.1.storage_version(), 0);
+    assert!(file.load(&untouched, &opts).unwrap_err().to_string().contains("nonfinite LUT1 weight"));
+    assert_eq!((untouched.0.storage_version(), untouched.1.storage_version()), (0, 0));
 }
 
 #[test]
@@ -512,10 +501,20 @@ fn direct_load_keeps_dtype_and_strided_copy_rules() {
     assert!(matches!(file.load(&target, &opts), Err(Error::Load(_))));
     assert_eq!(target.0.storage_version(), 0);
     let report = file.load(&target, &LoadOptions::partial(Purpose::Inference)).unwrap();
-    assert_eq!(report.loaded, ["layer.bias"]);
-    assert_eq!(report.missing, ["layer.weight"]);
-    assert_eq!(report.skipped[0].reason, io::SkipReason::DTypeMismatch { file: "F16", model: DType::U8 });
-    assert_eq!(target.1.storage_version(), 0);
+    assert_eq!(
+        (
+            report.loaded.as_slice(),
+            report.missing.as_slice(),
+            &report.skipped[0].reason,
+            target.1.storage_version()
+        ),
+        (
+            &["layer.bias".into()][..],
+            &["layer.weight".into()][..],
+            &io::SkipReason::DTypeMismatch { file: "F16", model: DType::U8 },
+            0
+        )
+    );
 }
 
 #[test]

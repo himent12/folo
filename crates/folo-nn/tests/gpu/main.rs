@@ -13,8 +13,8 @@ use folo_nn::*;
 mod common;
 
 pub(crate) use common::{
-    assert_bits_eq, close_or_nan_tol, close_tol as close, f32s, gpu, gpu_zeros, paired_grads, randomize_bn,
-    to_dev, to_gpu_leaf,
+    assert_all_finite, assert_bits_eq, close_or_nan_tol, close_tol as close, f32s, gpu, gpu_zeros, grads_map,
+    paired_grads, randomize_bn, to_dev, to_gpu_leaf,
 };
 
 macro_rules! gpu {

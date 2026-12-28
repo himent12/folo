@@ -103,6 +103,14 @@ fn ema_bit_exact_100_steps_and_resume_reset() {
     let mut rng = Rng::seed(42);
     let live = EmaMixedNet::new(&mut rng);
     let mut ema = ModelEma::with_params(EmaMixedNet::new(&mut rng), &live, 0.999, 50.0).unwrap();
+    let step_pair = |a: &mut ModelEma<EmaMixedNet>, b: &mut ModelEma<EmaMixedNet>, n: usize, r: &mut Rng| {
+        for _ in 0..n {
+            perturb_tracked(&live, r);
+            a.update(&live).unwrap();
+            b.update(&live).unwrap();
+        }
+        assert_eq!(tracked_bits(a.module()), tracked_bits(b.module()));
+    };
     let mut ref_state: Vec<Vec<f32>> = tracked_tensors(&live).into_iter().map(|(_, t)| f32s(&t)).collect();
     let x = Tensor::randn([2, 3, 4, 4], 0.0, 1.0, &mut rng);
     for step in 1..=100u64 {
@@ -114,9 +122,7 @@ fn ema_bit_exact_100_steps_and_resume_reset() {
         let d = 0.999 * (1.0 - (-(step as f64) / 50.0).exp());
         let (d32, w) = (d as f32, (1.0 - d) as f32);
         for (e, (_, m)) in ref_state.iter_mut().zip(tracked_tensors(&live)) {
-            for (ev, m_el) in e.iter_mut().zip(f32s(&m)) {
-                *ev = *ev * d32 + m_el * w;
-            }
+            e.iter_mut().zip(f32s(&m)).for_each(|(ev, m_el)| *ev = *ev * d32 + m_el * w);
         }
     }
     assert_eq!(ema.updates(), 100);
@@ -131,22 +137,12 @@ fn ema_bit_exact_100_steps_and_resume_reset() {
         .collect();
     let mut ema_b = ModelEma::with_params(EmaMixedNet::new(&mut rng), &live, 0.5, 5.0).unwrap();
     ema_b.restore(&saved, ema.updates(), ema.contract()).unwrap();
-    for _ in 0..15 {
-        perturb_tracked(&live, &mut rng);
-        ema.update(&live).unwrap();
-        ema_b.update(&live).unwrap();
-    }
-    assert_eq!(tracked_bits(ema.module()), tracked_bits(ema_b.module()));
+    step_pair(&mut ema, &mut ema_b, 15, &mut rng);
 
     ema.reset(&live).unwrap();
     assert_eq!(ema.updates(), 0);
     let mut fresh = ModelEma::with_params(EmaMixedNet::new(&mut rng), &live, 0.999, 50.0).unwrap();
-    for _ in 0..5 {
-        perturb_tracked(&live, &mut rng);
-        ema.update(&live).unwrap();
-        fresh.update(&live).unwrap();
-    }
-    assert_eq!(tracked_bits(ema.module()), tracked_bits(fresh.module()));
+    step_pair(&mut ema, &mut fresh, 5, &mut rng);
 }
 
 #[test]
@@ -155,14 +151,16 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
     let mut ema = ModelEma::new(VecModule::single("weight", Tensor::zeros([4])), &live).unwrap();
     ema.update(&live).unwrap();
     let before = tracked_bits(ema.module());
-    for bad in [
-        VecModule::single("other", Tensor::full([4], 9.0)),
-        VecModule::single("weight", Tensor::full([5], 9.0)),
-        VecModule::single("weight", Tensor::full_with([4], 9.0, DType::F16, Device::Cpu).unwrap()),
+    for (bad, ok_seq) in [
+        (VecModule::single("other", Tensor::full([4], 9.0)), false),
+        (VecModule::single("weight", Tensor::full([5], 9.0)), false),
+        (VecModule::single("weight", Tensor::full_with([4], 9.0, DType::F16, Device::Cpu).unwrap()), true),
     ] {
         assert!(ema.update(&bad).is_err());
+        if ok_seq {
+            assert!(ema.update(&Sequential::new()).is_err());
+        }
     }
-    assert!(ema.update(&Sequential::new()).is_err());
     assert_eq!((ema.updates(), tracked_bits(ema.module())), (1, before));
 
     // Non-contiguous EMA & non-contiguous source match contiguous bitwise.

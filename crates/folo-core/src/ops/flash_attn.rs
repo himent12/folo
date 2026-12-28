@@ -306,12 +306,8 @@ fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor
         ));
     }
     crate::with_no_grad(|| {
-        let (qc, kc, vc) = (
-            to_f32_detached(q)?.to_device(Device::Cpu)?,
-            to_f32_detached(k)?.to_device(Device::Cpu)?,
-            to_f32_detached(v)?.to_device(Device::Cpu)?,
-        );
-        let (o, l) = flash_attn_cpu_f32([&qc, &kc, &vc], p)?;
+        let tc = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
+        let (o, l) = flash_attn_cpu_f32([&tc(q)?, &tc(k)?, &tc(v)?], p)?;
         Ok((cast_dev_opt(Some(o), dev, dt)?.unwrap(), cast_dev_opt(l, dev, DType::F32)?))
     })
 }
@@ -339,14 +335,14 @@ fn flash_attn_bwd_raw(
     }
     if dt == DType::F16 && !crate::backend::computes_f16(dev) {
         return crate::with_no_grad(|| {
-            let (q32, k32, v32, o32, g32) = (
+            let f = [
                 to_f32_detached(q)?,
                 to_f32_detached(k)?,
                 to_f32_detached(v)?,
                 to_f32_detached(o)?,
                 to_f32_detached(grad)?,
-            );
-            cast_dev3(flash_attn_bwd_raw([&q32, &k32, &v32, &o32, &g32, lse], p, need)?, dev, dt)
+            ];
+            cast_dev3(flash_attn_bwd_raw([&f[0], &f[1], &f[2], &f[3], &f[4], lse], p, need)?, dev, dt)
         });
     }
     let g_al = if grad.dtype() == dt { grad.detach() } else { crate::with_no_grad(|| grad.to_dtype(dt))? };

@@ -99,41 +99,24 @@ fn ln_stats_f64(row: &[f32], eps: f32) -> (f32, f32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn sum_block_avx512(x: &[f32]) -> f32 {
+unsafe fn sum_block_avx512<const SUB_MEAN: bool>(x: &[f32], mean: f32) -> f32 {
     use std::arch::x86_64::*;
-    let (chunks, rest) = x.as_chunks::<16>();
-    let mut a = _mm512_setzero_ps();
+    let ((chunks, rest), vm, mut a) = (x.as_chunks::<16>(), _mm512_set1_ps(mean), _mm512_setzero_ps());
     for c in chunks {
         // SAFETY: `c` is `&[f32; 16]`.
-        a = _mm512_add_ps(a, unsafe { _mm512_loadu_ps(c.as_ptr()) });
+        let v = unsafe { _mm512_loadu_ps(c.as_ptr()) };
+        if SUB_MEAN {
+            let d = _mm512_sub_ps(v, vm);
+            a = _mm512_fmadd_ps(d, d, a);
+        } else {
+            a = _mm512_add_ps(a, v);
+        }
     }
     let mut acc = [0.0f32; 16];
     // SAFETY: `acc` holds 16 `f32` lanes.
     unsafe { _mm512_storeu_ps(acc.as_mut_ptr(), a) };
     for (i, &v) in rest.iter().enumerate() {
-        acc[i] += v;
-    }
-    acc.into_iter().sum()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn sum_sq_diff_block_avx512(x: &[f32], mean: f32) -> f32 {
-    use std::arch::x86_64::*;
-    let (chunks, rest) = x.as_chunks::<16>();
-    let vm = _mm512_set1_ps(mean);
-    let mut a = _mm512_setzero_ps();
-    for c in chunks {
-        // SAFETY: `c` is `&[f32; 16]`.
-        let d = _mm512_sub_ps(unsafe { _mm512_loadu_ps(c.as_ptr()) }, vm);
-        a = _mm512_fmadd_ps(d, d, a);
-    }
-    let mut acc = [0.0f32; 16];
-    // SAFETY: `acc` holds 16 `f32` lanes.
-    unsafe { _mm512_storeu_ps(acc.as_mut_ptr(), a) };
-    for (i, &v) in rest.iter().enumerate() {
-        let d = v - mean;
-        acc[i] += d * d;
+        acc[i] += if SUB_MEAN { (v - mean) * (v - mean) } else { v };
     }
     acc.into_iter().sum()
 }
@@ -159,9 +142,9 @@ fn blocked_sum_avx512(row: &[f32], block: impl Fn(&[f32]) -> f32 + Sync) -> f32 
 #[inline]
 fn ln_row_stats_avx512(row: &[f32], inv_d: f32, eps: f32) -> (f32, f32) {
     // SAFETY: caller verified `has_avx512f()`.
-    let m = blocked_sum_avx512(row, |c| unsafe { sum_block_avx512(c) }) * inv_d;
+    let m = blocked_sum_avx512(row, |c| unsafe { sum_block_avx512::<false>(c, 0.0) }) * inv_d;
     // SAFETY: caller verified `has_avx512f()`.
-    let v = blocked_sum_avx512(row, |c| unsafe { sum_sq_diff_block_avx512(c, m) }) * inv_d;
+    let v = blocked_sum_avx512(row, |c| unsafe { sum_block_avx512::<true>(c, m) }) * inv_d;
     if !m.is_finite() || !v.is_finite() || (v < 1e-30 && eps < 1e-30) {
         return ln_stats_f64(row, eps);
     }
@@ -317,36 +300,36 @@ unsafe fn norm_apply_avx512_k<const LN: bool, const W: bool, const B: bool>(
 ) -> usize {
     use std::arch::x86_64::*;
     let (vm, vr) = (_mm512_set1_ps(m), _mm512_set1_ps(r));
+    macro_rules! apply_vec {
+        ($xv:expr, $ld:ident, $off:expr) => {{
+            let nh = if LN { _mm512_mul_ps(_mm512_sub_ps($xv, vm), vr) } else { _mm512_mul_ps($xv, vr) };
+            match (W, B) {
+                (true, true) => _mm512_fmadd_ps(nh, $ld!(w.add($off)), $ld!(b.add($off))),
+                (true, false) => _mm512_mul_ps(nh, $ld!(w.add($off))),
+                (false, true) => _mm512_add_ps(nh, $ld!(b.add($off))),
+                (false, false) => nh,
+            }
+        }};
+    }
+    macro_rules! ld16 {
+        ($p:expr) => {
+            _mm512_loadu_ps($p)
+        };
+    }
+    macro_rules! ld8 {
+        ($p:expr) => {
+            _mm512_maskz_loadu_ps(0x00FF, $p)
+        };
+    }
     // SAFETY: loops check `off + 16 <= n` (and `done + 8 <= n` for the 8-lane masked step);
     // pointer validity is guaranteed by caller.
     unsafe {
         let mut done = crate::cpu::simd_step_2x!(n, 16, |off| {
-            let xv = _mm512_loadu_ps(x.add(off));
-            let nh = if LN { _mm512_mul_ps(_mm512_sub_ps(xv, vm), vr) } else { _mm512_mul_ps(xv, vr) };
-            let out = match (W, B) {
-                (true, true) => _mm512_fmadd_ps(nh, _mm512_loadu_ps(w.add(off)), _mm512_loadu_ps(b.add(off))),
-                (true, false) => _mm512_mul_ps(nh, _mm512_loadu_ps(w.add(off))),
-                (false, true) => _mm512_add_ps(nh, _mm512_loadu_ps(b.add(off))),
-                (false, false) => nh,
-            };
-            _mm512_storeu_ps(y.add(off), out);
+            _mm512_storeu_ps(y.add(off), apply_vec!(ld16!(x.add(off)), ld16, off));
         });
         if done + 8 <= n {
             // Pure AVX-512F 8-lane masked step matches AVX2's 8-wide FMA on 8..15 remainders bit-for-bit.
-            const K8: __mmask16 = 0x00FF;
-            let xv = _mm512_maskz_loadu_ps(K8, x.add(done));
-            let nh = if LN { _mm512_mul_ps(_mm512_sub_ps(xv, vm), vr) } else { _mm512_mul_ps(xv, vr) };
-            let out = match (W, B) {
-                (true, true) => _mm512_fmadd_ps(
-                    nh,
-                    _mm512_maskz_loadu_ps(K8, w.add(done)),
-                    _mm512_maskz_loadu_ps(K8, b.add(done)),
-                ),
-                (true, false) => _mm512_mul_ps(nh, _mm512_maskz_loadu_ps(K8, w.add(done))),
-                (false, true) => _mm512_add_ps(nh, _mm512_maskz_loadu_ps(K8, b.add(done))),
-                (false, false) => nh,
-            };
-            _mm512_mask_storeu_ps(y.add(done), K8, out);
+            _mm512_mask_storeu_ps(y.add(done), 0x00FF, apply_vec!(ld8!(x.add(done)), ld8, done));
             done += 8;
         }
         done

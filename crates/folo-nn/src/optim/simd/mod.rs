@@ -95,11 +95,7 @@ fn sgd_slice<const DECOUPLED: bool>(p: &mut [f32], g: &[f32], buf: Option<&mut [
                     (true, true, true) => sgd_avx2::<DECOUPLED, true, true, true, true>(p, g, bp, c),
                 }
             });
-            if DECOUPLED {
-                sgd_decoupled_mom_scalar(p, g, b, c, has_wd);
-            } else {
-                sgd_coupled_mom_scalar(p, g, b, c, has_wd);
-            }
+            sgd_scalar::<DECOUPLED, true>(p, g, b, c, has_wd);
         }
         _ => {
             avx2_dispatch!({
@@ -110,11 +106,7 @@ fn sgd_slice<const DECOUPLED: bool>(p: &mut [f32], g: &[f32], buf: Option<&mut [
                     (true, true) => sgd_avx2::<DECOUPLED, false, true, true, false>(p, g, bp, c),
                 }
             });
-            if DECOUPLED {
-                sgd_decoupled_nomom_scalar(p, g, c, has_wd);
-            } else {
-                sgd_coupled_nomom_scalar(p, g, c, has_wd);
-            }
+            sgd_scalar::<DECOUPLED, false>(p, g, &mut [], c, has_wd);
         }
     }
 }
@@ -130,40 +122,33 @@ pub(crate) fn sgd_decoupled_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f3
 }
 
 #[inline]
-pub(super) fn sgd_coupled_mom_scalar(p: &mut [f32], g: &[f32], b: &mut [f32], c: SgdParams, has_wd: bool) {
+pub(super) fn sgd_scalar<const DECOUPLED: bool, const HAS_MOM: bool>(
+    p: &mut [f32],
+    g: &[f32],
+    b: &mut [f32],
+    c: SgdParams,
+    has_wd: bool,
+) {
+    let n = p.len();
+    let g = &g[..n];
+    let b = if HAS_MOM { &mut b[..n] } else { b };
     let neg_lr = -c.lr;
-    for ((p, &g), b) in p.iter_mut().zip(g).zip(b) {
-        let d = if has_wd { g + c.wd * *p } else { g };
-        *b = c.mu * *b + d;
-        let u = if c.nesterov { d + c.mu * *b } else { *b };
-        *p += neg_lr * u;
-    }
-}
-
-#[inline]
-pub(super) fn sgd_coupled_nomom_scalar(p: &mut [f32], g: &[f32], c: SgdParams, has_wd: bool) {
-    let neg_lr = -c.lr;
-    for (p, &g) in p.iter_mut().zip(g) {
-        let d = if has_wd { g + c.wd * *p } else { g };
-        *p += neg_lr * d;
-    }
-}
-
-#[inline]
-pub(super) fn sgd_decoupled_mom_scalar(p: &mut [f32], g: &[f32], b: &mut [f32], c: SgdParams, has_wd: bool) {
-    for ((p, &g), b) in p.iter_mut().zip(g).zip(b) {
-        *b = c.mu * *b + g;
-        let u = if c.nesterov { g + c.mu * *b } else { *b };
-        let decay = if has_wd && (!c.cautious_wd || u * *p > 0.0) { c.wd * *p } else { 0.0 };
-        *p = *p - c.lr * u - decay;
-    }
-}
-
-#[inline]
-pub(super) fn sgd_decoupled_nomom_scalar(p: &mut [f32], g: &[f32], c: SgdParams, has_wd: bool) {
-    for (p, &g) in p.iter_mut().zip(g) {
-        let decay = if has_wd && (!c.cautious_wd || g * *p > 0.0) { c.wd * *p } else { 0.0 };
-        *p = *p - c.lr * g - decay;
+    for i in 0..n {
+        let (pi, gi) = (p[i], g[i]);
+        let d = if !DECOUPLED && has_wd { gi + c.wd * pi } else { gi };
+        let u = if HAS_MOM {
+            let nb = c.mu * b[i] + d;
+            b[i] = nb;
+            if c.nesterov { d + c.mu * nb } else { nb }
+        } else {
+            d
+        };
+        p[i] = if DECOUPLED {
+            let decay = if has_wd && (!c.cautious_wd || u * pi > 0.0) { c.wd * pi } else { 0.0 };
+            pi - c.lr * u - decay
+        } else {
+            pi + neg_lr * u
+        };
     }
 }
 
@@ -222,19 +207,10 @@ unsafe fn sgd_avx2<
     }
 
     avx2_unroll32!(i, n, step8);
-    if HAS_MOM {
-        // SAFETY: when `HAS_MOM` is true, caller passed a valid mutable buffer of length `n`.
-        let b_tail = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(i), n - i) };
-        if DECOUPLED {
-            sgd_decoupled_mom_scalar(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
-        } else {
-            sgd_coupled_mom_scalar(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
-        }
-    } else if DECOUPLED {
-        sgd_decoupled_nomom_scalar(&mut p[i..], &g[i..], c, HAS_WD);
-    } else {
-        sgd_coupled_nomom_scalar(&mut p[i..], &g[i..], c, HAS_WD);
-    }
+    // SAFETY: when `HAS_MOM` is true, caller passed a valid mutable buffer of length `n`.
+    let b_tail =
+        if HAS_MOM { unsafe { std::slice::from_raw_parts_mut(b_ptr.add(i), n - i) } } else { &mut [] };
+    sgd_scalar::<DECOUPLED, HAS_MOM>(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
 }
 
 /// AdamW update on contiguous CPU slices (PyTorch evaluation order).

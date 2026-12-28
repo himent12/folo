@@ -50,9 +50,40 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub(super) fn tiles(&self) -> (usize, usize) {
+    pub(super) fn tiles(self) -> (usize, usize) {
         (self.m.div_ceil(self.mc), self.n.div_ceil(self.nc))
     }
+}
+
+/// Apply a post-GEMM epilogue to tile `(i0..i1, j0..j1)` when it was not fused into the micro-kernel.
+///
+/// # Safety
+/// Every row segment `[i, j0..j1]` for `i in i0..i1` must lie within `c` and be owned exclusively by the caller.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_tile_epi(
+    epi: Option<BiasAct<'_>>,
+    reg: Option<BiasAct<'_>>,
+    cp: *mut f32,
+    ldc: usize,
+    i0: usize,
+    i1: usize,
+    j0: usize,
+    j1: usize,
+) {
+    if let (Some(e), None) = (epi, reg) {
+        for i in i0..i1 {
+            // SAFETY: caller guarantees exclusive ownership of `[i, j0..j1]`.
+            let row = unsafe { std::slice::from_raw_parts_mut(cp.add(i * ldc + j0), j1 - j0) };
+            e.apply(i, row);
+        }
+    }
+}
+
+#[inline]
+fn tile_bounds(g: Geometry, m: usize, n: usize, tn: usize, t: usize) -> (usize, usize, usize, usize) {
+    let (ti, tj) = (t / tn, t % tn);
+    (ti * g.mc, ((ti + 1) * g.mc).min(m), tj * g.nc, ((tj + 1) * g.nc).min(n))
 }
 
 /// Handle `k == 0`: zero each row unless `accumulate`, then apply `epi`.
@@ -399,45 +430,20 @@ fn run_tile_kb(
                 let b_pair = |p| (first.add(p * NR), second.add(p * NR));
                 let c_pair = cp.add(i0 * ldc + j);
                 if let Some(ar) = sb.ain {
+                    let ap = |i, mr| ar.panel(i, mr, sb.s0 + kb);
                     if seed {
-                        super::pair::run::<1, true>(
-                            kc,
-                            |i, mr| ar.panel(i, mr, sb.s0 + kb),
-                            i0..i1,
-                            b_pair,
-                            c_pair,
-                            ldc,
-                            acc,
-                            epi,
-                        );
+                        super::pair::run::<1, true>(kc, ap, i0..i1, b_pair, c_pair, ldc, acc, epi);
                     } else {
-                        super::pair::run::<1, false>(
-                            kc,
-                            |i, mr| ar.panel(i, mr, sb.s0 + kb),
-                            i0..i1,
-                            b_pair,
-                            c_pair,
-                            ldc,
-                            acc,
-                            epi,
-                        );
+                        super::pair::run::<1, false>(kc, ap, i0..i1, b_pair, c_pair, ldc, acc, epi);
                     }
                 } else {
                     debug_assert!(!seed && i0.is_multiple_of(MR));
                     let pa_base = sb.pa.as_ptr();
-                    super::pair::run::<MR, false>(
-                        kc,
-                        |i, _| {
-                            let start = pa_base.add((i / MR) * MR * sb.pa_k + (sb.pa_k0 + kb) * MR);
-                            std::array::from_fn(|r| start.add(r))
-                        },
-                        i0..i1,
-                        b_pair,
-                        c_pair,
-                        ldc,
-                        acc,
-                        epi,
-                    );
+                    let ap = |i, _| {
+                        let start = pa_base.add((i / MR) * MR * sb.pa_k + (sb.pa_k0 + kb) * MR);
+                        std::array::from_fn(|r| start.add(r))
+                    };
+                    super::pair::run::<MR, false>(kc, ap, i0..i1, b_pair, c_pair, ldc, acc, epi);
                 }
             }
             q += 2;
@@ -564,23 +570,15 @@ fn gemm_blocked(
                     let pb_ref: &[f32] = pb;
                     let cp = &cptr;
                     run_par(tm * tn, true, |t| {
-                        let (ti, tj) = (t / tn, t % tn);
-                        let (i0, i1) = (ti * g.mc, ((ti + 1) * g.mc).min(m));
-                        let (j0, j1) = (tj * g.nc, ((tj + 1) * g.nc).min(n));
-                        let p0 = j0 / NR;
-                        let panels = (j1 - j0).div_ceil(NR);
+                        let (i0, i1, j0, j1) = tile_bounds(g, m, n, tn, t);
+                        let (p0, panels) = (j0 / NR, (j1 - j0).div_ceil(NR));
                         let pb_tile = &pb_ref[p0 * pstride..(p0 + panels) * pstride];
                         run_tile_kb(
                             sb, i0, i1, j0, j1, kb, kc, pstride, pb_tile, cp.0, ldc, dst, kern, akern, reg,
                         );
-                        if finished && let (Some(e), None) = (epi, reg) {
-                            for i in i0..i1 {
-                                // SAFETY: row segment `[i, j0..j1]` is inside `c` and owned exclusively by this tile.
-                                let row = unsafe {
-                                    std::slice::from_raw_parts_mut(cp.0.add(i * ldc + j0), j1 - j0)
-                                };
-                                e.apply(i, row);
-                            }
+                        if finished {
+                            // SAFETY: tile `(i0..i1, j0..j1)` is inside `c` and exclusively owned.
+                            unsafe { apply_tile_epi(epi, reg, cp.0, ldc, i0, i1, j0, j1) };
                         }
                     });
                     kb += KC;
@@ -588,9 +586,7 @@ fn gemm_blocked(
             } else {
                 let cp = &cptr;
                 run_par(tm * tn, parallel, |t| {
-                    let (ti, tj) = (t / tn, t % tn);
-                    let (i0, i1) = (ti * g.mc, ((ti + 1) * g.mc).min(m));
-                    let (j0, j1) = (tj * g.nc, ((tj + 1) * g.nc).min(n));
+                    let (i0, i1, j0, j1) = tile_bounds(g, m, n, tn, t);
                     let panels = (j1 - j0).div_ceil(NR);
                     with_aligned_scratch(panels * b_panel_stride(KC.min(sb.ksz)), |pb| {
                         let mut kb = 0;
@@ -604,13 +600,9 @@ fn gemm_blocked(
                             kb += KC;
                         }
                     });
-                    if let (true, Some(e), None) = (sb.last, epi, reg) {
-                        for i in i0..i1 {
-                            // SAFETY: row segment `[i, j0..j1]` is inside `c` and owned exclusively by this tile.
-                            let row =
-                                unsafe { std::slice::from_raw_parts_mut(cp.0.add(i * ldc + j0), j1 - j0) };
-                            e.apply(i, row);
-                        }
+                    if sb.last {
+                        // SAFETY: tile `(i0..i1, j0..j1)` is inside `c` and exclusively owned.
+                        unsafe { apply_tile_epi(epi, reg, cp.0, ldc, i0, i1, j0, j1) };
                     }
                 });
             }

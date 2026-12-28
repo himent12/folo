@@ -18,7 +18,8 @@ use super::simd::{
 use super::{
     GradRef, GradSource, OptimContract, OptimKind, Optimizer, PAR_THRESHOLD, ParamGroup, Sgd,
     apply_group_contract, check_aliasing, check_grad_shape, collect_f16_shadow_indices, collect_state,
-    cpu_fast_disjoint, depthwise_mask, group_contract, is_depthwise_conv_shape, refresh_f16_shadows,
+    cpu_fast_disjoint, depthwise_mask, group_contract, impl_optim_basics, is_depthwise_conv_shape,
+    refresh_f16_shadows,
 };
 use crate::{Error, Result};
 
@@ -68,6 +69,10 @@ impl MuSgdWeights {
     }
 }
 
+fn empty_slots(groups: &[ParamGroup]) -> Vec<Vec<Option<Tensor>>> {
+    groups.iter().map(|g| vec![None; g.params.len()]).collect()
+}
+
 impl MuSgd {
     /// An optimizer over `groups` with default [`MuSgdWeights`] and [`MuonOrtho::Polar4`].
     pub fn new(groups: Vec<ParamGroup>) -> Result<Self> {
@@ -95,8 +100,7 @@ impl MuSgd {
         if geo == MuonGeoMode::Geo {
             Self::validate_depthwise(&groups)?;
         }
-        let muon = groups.iter().map(|g| vec![None; g.params.len()]).collect();
-        let normuon_v = groups.iter().map(|g| vec![None; g.params.len()]).collect();
+        let (muon, normuon_v) = (empty_slots(&groups), empty_slots(&groups));
         let mut s = MuSgd {
             sgd: Sgd::new(groups)?,
             muon,
@@ -313,12 +317,24 @@ impl MuSgd {
         };
         let fallback_group =
             |a: &Active<'_>| muon_step_tensor_ops(&a.ps, &a.bs, &a.vs, &a.gs, &a.dws, make_cfg(a, a.lr));
+        let run_gpu_batch = |ps: &[&Tensor],
+                             bs: &[&Tensor],
+                             gr: &[&Tensor],
+                             vs: &[&Tensor],
+                             scales: &[f32],
+                             lrs: Option<&[f32]>,
+                             dws: &[bool],
+                             c: MuonStepCfg|
+         -> Result<bool> {
+            axpby_many(bs, gr, c.mu, 1.0 - c.mu)?;
+            muon_fused_with_scales(ps, bs, gr, normuon.is_some().then_some(vs), scales, lrs, dws, c)
+        };
         if let Some(scales) = fused_scales {
             let n = scales.len();
             let (mut ps, mut bs, mut dws, mut gr) =
                 (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-            let mut vs = if normuon.is_some() { Vec::with_capacity(n) } else { Vec::new() };
-            let mut lrs = if use_ext && !same_lr { Vec::with_capacity(n) } else { Vec::new() };
+            let mut vs = Vec::with_capacity(if normuon.is_some() { n } else { 0 });
+            let mut lrs = Vec::with_capacity(if use_ext && !same_lr { n } else { 0 });
             for a in &active {
                 ps.extend_from_slice(&a.ps);
                 bs.extend_from_slice(&a.bs);
@@ -331,11 +347,16 @@ impl MuSgd {
                     lrs.extend(std::iter::repeat_n(a.lr, a.ps.len()));
                 }
             }
-            let cfg = make_cfg(&active[0], step_lr);
-            axpby_many(&bs, &gr, cfg.mu, 1.0 - cfg.mu)?;
-            let vs_opt = normuon.is_some().then_some(vs.as_slice());
-            let lrs_opt = (!lrs.is_empty()).then_some(lrs.as_slice());
-            if !muon_fused_with_scales(&ps, &bs, &gr, vs_opt, &scales, lrs_opt, &dws, cfg)? {
+            if !run_gpu_batch(
+                &ps,
+                &bs,
+                &gr,
+                &vs,
+                &scales,
+                (!lrs.is_empty()).then_some(lrs.as_slice()),
+                &dws,
+                make_cfg(&active[0], step_lr),
+            )? {
                 for a in &active {
                     fallback_group(a)?;
                 }
@@ -349,23 +370,10 @@ impl MuSgd {
                 continue;
             }
             let gr: Vec<&Tensor> = a.gs.iter().map(GradRef::as_tensor).collect();
-            axpby_many(&a.bs, &gr, c.mu, 1.0 - c.mu)?;
             let scales: Vec<f32> = a.ps.iter().zip(&a.dws).map(|(p, &dw)| scale_of(p, dw)).collect();
-            let vs: Vec<&Tensor> = if normuon.is_some() {
-                a.vs.iter().map(|v| v.expect("allocated")).collect()
-            } else {
-                Vec::new()
-            };
-            if !muon_fused_with_scales(
-                &a.ps,
-                &a.bs,
-                &gr,
-                normuon.is_some().then_some(vs.as_slice()),
-                &scales,
-                None,
-                &a.dws,
-                c,
-            )? {
+            let vs: Vec<&Tensor> =
+                normuon.map(|_| a.vs.iter().map(|v| v.expect("allocated")).collect()).unwrap_or_default();
+            if !run_gpu_batch(&a.ps, &a.bs, &gr, &vs, &scales, None, &a.dws, c)? {
                 fallback_group(a)?;
             }
         }
@@ -419,37 +427,30 @@ fn apply_ortho_post(
         return Ok(());
     }
     let mut os = orthogonalize_many_geo(mat_us, c.ortho, c.geo)?;
-    if let Some(cfg) = c.normuon {
+    let apply_one = |i: usize, o: &mut Tensor| -> Result<()> {
+        if let Some(cfg) = c.normuon {
+            normuon_apply_inplace(o, mat_vs[i].expect("allocated"), cfg)?;
+        }
+        if c.cautious {
+            muon_cautious_apply_tensor(mat_ps[i], o, mat_gs[i], c.lr)?;
+        }
+        Ok(())
+    };
+    if c.normuon.is_some() || c.cautious {
         if can_par {
             folo_core::cpu::in_pool(|| {
-                os.par_iter_mut().zip(mat_vs.par_iter()).try_for_each(|(o, v)| {
+                os.par_iter_mut().enumerate().try_for_each(|(i, o)| {
                     let _g = folo_core::no_grad();
-                    normuon_apply_inplace(o, v.expect("allocated"), cfg)
+                    apply_one(i, o)
                 })
             })?;
         } else {
-            for (o, v) in os.iter_mut().zip(mat_vs) {
-                normuon_apply_inplace(o, v.expect("allocated"), cfg)?;
+            for (i, o) in os.iter_mut().enumerate() {
+                apply_one(i, o)?;
             }
         }
     }
-    if c.cautious {
-        if can_par {
-            Ok(folo_core::cpu::in_pool(|| {
-                mat_ps.par_iter().zip(os.par_iter()).zip(mat_gs.par_iter()).try_for_each(|((&p, o), &g)| {
-                    let _g = folo_core::no_grad();
-                    muon_cautious_apply_tensor(p, o, g, c.lr)
-                })
-            })?)
-        } else {
-            for ((&p, o), &g) in mat_ps.iter().zip(&os).zip(mat_gs) {
-                muon_cautious_apply_tensor(p, o, g, c.lr)?;
-            }
-            Ok(())
-        }
-    } else {
-        axpby_many(mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
-    }
+    if c.cautious { Ok(()) } else { axpby_many(mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr) }
 }
 
 fn muon_step_cpu(
@@ -518,8 +519,10 @@ fn muon_step_cpu(
     };
 
     let (mut mat_ps, mut mat_us) = (Vec::with_capacity(ps.len()), Vec::with_capacity(ps.len()));
-    let mut mat_vs = if c.normuon.is_some() { Vec::with_capacity(ps.len()) } else { Vec::new() };
-    let mut mat_gs = if c.cautious { Vec::with_capacity(ps.len()) } else { Vec::new() };
+    let (mut mat_vs, mut mat_gs) = (
+        Vec::with_capacity(if c.normuon.is_some() { ps.len() } else { 0 }),
+        Vec::with_capacity(if c.cautious { ps.len() } else { 0 }),
+    );
     macro_rules! push_mat {
         ($m:expr) => {{
             let m = $m;
@@ -555,8 +558,7 @@ fn muon_step_cpu(
             } else {
                 axpby_many(&[bs[i]], &[gs[i].as_tensor()], c.mu, one_minus_mu)?;
                 let vi = vs.get(i).copied().flatten();
-                let v_slice: &[Option<&Tensor>] =
-                    if c.normuon.is_some() { std::slice::from_ref(&vi) } else { &[] };
+                let v_slice = if c.normuon.is_some() { std::slice::from_ref(&vi) } else { &[] };
                 muon_step_tensor_ops(
                     &[ps[i]],
                     &[bs[i]],
@@ -730,17 +732,7 @@ fn axpby_many(ps: &[&Tensor], gs: &[&Tensor], a: f32, b: f32) -> Result<()> {
 }
 
 impl Optimizer for MuSgd {
-    fn kind(&self) -> OptimKind {
-        OptimKind::MuSgd
-    }
-
-    fn groups(&self) -> &[ParamGroup] {
-        self.sgd.groups()
-    }
-
-    fn groups_mut(&mut self) -> &mut [ParamGroup] {
-        self.sgd.groups_mut()
-    }
+    impl_optim_basics!(MuSgd, delegate sgd);
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
         self.ensure_buffers()?;
@@ -758,10 +750,6 @@ impl Optimizer for MuSgd {
             self.sgd.step_with_lr_scales(grads, Some(&scales), false)?;
         }
         refresh_f16_shadows(self.sgd.groups(), &f16_shadows)
-    }
-
-    fn step_count(&self) -> u64 {
-        self.sgd.step_count()
     }
 
     fn contract(&self) -> OptimContract {
@@ -862,8 +850,7 @@ impl Optimizer for MuSgd {
             Vec::new()
         };
         self.sgd.load_state(step, state)?;
-        self.muon = self.sgd.groups().iter().map(|g| vec![None; g.params.len()]).collect();
-        self.normuon_v = self.sgd.groups().iter().map(|g| vec![None; g.params.len()]).collect();
+        (self.muon, self.normuon_v) = (empty_slots(self.sgd.groups()), empty_slots(self.sgd.groups()));
         self.ensure_buffers()?;
         let _g = folo_core::no_grad();
         for (buffers, entries) in [(&self.muon, loaded), (&self.normuon_v, loaded_normuon)] {
@@ -922,6 +909,7 @@ mod tests {
             .with_normuon(0.95)
             .unwrap()
         };
+        let f32s = |t: &Tensor| t.to_vec::<f32>().unwrap();
         let (mut opt_fast, mut opt_nc) = (mk(&p_fast), mk(&p_nc));
         for _ in 0..2 {
             let g = Tensor::randn([4, 1, 3, 3], 0.0, 0.3, &mut rng);
@@ -931,14 +919,10 @@ mod tests {
             opt_fast.step(&gf).unwrap();
             opt_nc.step(&gnc).unwrap();
         }
-        for (a, b) in p_nc.to_vec::<f32>().unwrap().iter().zip(p_fast.to_vec::<f32>().unwrap()).chain(
-            opt_nc
-                .normuon_buffer(0, 0)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
+        for (a, b) in f32s(&p_nc).iter().zip(f32s(&p_fast)).chain(
+            f32s(opt_nc.normuon_buffer(0, 0).unwrap())
                 .iter()
-                .zip(opt_fast.normuon_buffer(0, 0).unwrap().to_vec::<f32>().unwrap()),
+                .zip(f32s(opt_fast.normuon_buffer(0, 0).unwrap())),
         ) {
             assert!(a.is_finite() && (a - b).abs() <= 1e-6, "non-contig mismatch: {a} vs {b}");
         }
@@ -949,9 +933,11 @@ mod tests {
         let mut ga = folo_core::Grads::default();
         ga.insert(&p_alias, p_alias.detach());
         opt_alias.step(&ga).unwrap();
-        assert!(p_alias.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
         assert!(
-            opt_alias.normuon_buffer(0, 0).unwrap().to_vec::<f32>().unwrap().iter().all(|v| v.is_finite())
+            f32s(&p_alias)
+                .iter()
+                .chain(f32s(opt_alias.normuon_buffer(0, 0).unwrap()).iter())
+                .all(|v| v.is_finite())
         );
     }
 }

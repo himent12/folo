@@ -3,11 +3,11 @@
 //! round; an argument filters shapes by group name (`k3s1`, `k3s2`, `1x1`) or by a shape prefix such as `48->64`.
 //! Pass `folo2-s-3x3` to time the 3×3 layers of the Small v2 Plus backbone and neck at 640×640.
 
-use std::time::{Duration, Instant};
-
 use folo_core::cpu::q8::{self, C4, Grid, QConv, QOut};
 use folo_core::rng::Rng;
 use folo_core::{Conv2dParams, Tensor, UnaryOp, no_grad};
+
+mod common;
 
 type Shape = (&'static str, usize, usize, usize, usize, usize, usize);
 
@@ -46,22 +46,6 @@ const SMALL_3X3: &[Shape] = &[
 
 const ROUNDS: usize = 3;
 
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
-
-fn time(budget: Duration, mut f: impl FnMut()) -> f64 {
-    (0..3).for_each(|_| f());
-    let (mut t, start) = (Vec::new(), Instant::now());
-    while t.len() < 7 || start.elapsed() < budget {
-        let s = Instant::now();
-        f();
-        t.push(s.elapsed().as_secs_f64());
-    }
-    median(t)
-}
-
 fn main() {
     folo_core::cpu::in_pool(run);
 }
@@ -72,9 +56,7 @@ fn run() {
         Some("folo2-s-3x3") => ("folo2-s Plus 3×3", SMALL_3X3, None),
         f => ("folo-n", SHAPES, f),
     };
-    let budget = Duration::from_millis(
-        std::env::var("FOLO_BENCH_BUDGET_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(100),
-    );
+    let budget = common::budget(100);
     let silu = std::env::var("Q8_BENCH_ACT").map_or(true, |v| v != "none");
     println!(
         "q8_infer: {model} convs, {} threads, {}, int8 {} vs f32, medians of {ROUNDS} alternated rounds",
@@ -112,15 +94,23 @@ fn run() {
         let view = C4 { data: &xq, offset: 0, img_stride: c / 4 * hw * hw, c, zero: gin.zero };
         let (mut f, mut q) = (Vec::new(), Vec::new());
         for _ in 0..ROUNDS {
-            f.push(time(budget, || {
-                std::hint::black_box(x.conv2d_act(&w, Some(&b), &p, silu.then_some(UnaryOp::Silu)).unwrap());
-            }));
-            q.push(time(budget, || {
-                q8::conv(&[view], 1, hw, hw, &cv, None, QOut::U8 { data: &mut out, grid: gout });
-                std::hint::black_box(&out);
-            }));
+            f.push(
+                common::median_and_min(budget, || {
+                    std::hint::black_box(
+                        x.conv2d_act(&w, Some(&b), &p, silu.then_some(UnaryOp::Silu)).unwrap(),
+                    );
+                })
+                .0,
+            );
+            q.push(
+                common::median_and_min(budget, || {
+                    q8::conv(&[view], 1, hw, hw, &cv, None, QOut::U8 { data: &mut out, grid: gout });
+                    std::hint::black_box(&out);
+                })
+                .0,
+            );
         }
-        let (f, q) = (median(f), median(q));
+        let (f, q) = (common::median(f), common::median(q));
         (tf, tq) = (tf + f * calls as f64, tq + q * calls as f64);
         println!("{group:<6} {shape:>24} {calls:>6} {:>9.3} {:>9.3} {:>7.2}", f * 1e3, q * 1e3, f / q);
     }

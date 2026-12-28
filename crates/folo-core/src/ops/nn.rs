@@ -1,10 +1,13 @@
 //! Matrix products, convolution, pooling and upsampling.
 
-use super::{cast_dtype, conv_bias_grad, grads, save_conv_inputs, with_views, with_views_of};
+use super::{
+    cast_conv_wb_f16, cast_dtype, conv2d_bwd_input, conv2d_bwd_weight, finish_conv2d, grads, with_views,
+    with_views_of,
+};
 use crate::autocast::casts;
 use crate::backend::{Backend, Conv2dParams, Pool2dParams, View};
 use crate::shape::DimVec;
-use crate::{DType, Error, Result, Shape, Storage, Tensor, no_grad};
+use crate::{DType, Error, Result, Shape, Storage, Tensor};
 
 fn check_matmul(a: &Tensor, b: &Tensor) -> Result<(usize, usize, usize, Shape)> {
     let mismatch = || Error::ShapeMismatch { op: "matmul", lhs: a.shape().clone(), rhs: b.shape().clone() };
@@ -28,18 +31,8 @@ fn matmul_shape(batch: &Shape, r: usize, c: usize) -> Shape {
     Shape::from(d)
 }
 
-fn matmul_dispatch(a: &Tensor, b: &Tensor, batch: &Shape, m: usize, k: usize, n: usize) -> Result<Tensor> {
-    let (la, lb) = (
-        a.layout().broadcast_to(&matmul_shape(batch, m, k), "matmul")?,
-        b.layout().broadcast_to(&matmul_shape(batch, k, n), "matmul")?,
-    );
-    let be = a.backend()?;
-    let s = with_views([a, b], [&la, &lb], |[va, vb]| be.matmul(va, vb))?;
-    Tensor::wrap(s, matmul_shape(batch, m, n), "matmul")
-}
-
 #[allow(clippy::too_many_arguments)]
-fn matmul_dispatch_as(
+fn matmul_dispatch(
     a: &Tensor,
     b: &Tensor,
     batch: &Shape,
@@ -49,15 +42,18 @@ fn matmul_dispatch_as(
     alpha: f32,
     out_dtype: DType,
 ) -> Result<Tensor> {
-    if alpha == 1.0 && out_dtype == a.dtype() {
-        return matmul_dispatch(a, b, batch, m, k, n);
-    }
     let (la, lb) = (
         a.layout().broadcast_to(&matmul_shape(batch, m, k), "matmul")?,
         b.layout().broadcast_to(&matmul_shape(batch, k, n), "matmul")?,
     );
     let be = a.backend()?;
-    let s = with_views([a, b], [&la, &lb], |[va, vb]| be.matmul_as(va, vb, alpha, out_dtype))?;
+    let s = with_views([a, b], [&la, &lb], |[va, vb]| {
+        if alpha == 1.0 && out_dtype == a.dtype() {
+            be.matmul(va, vb)
+        } else {
+            be.matmul_as(va, vb, alpha, out_dtype)
+        }
+    })?;
     Tensor::wrap(s, matmul_shape(batch, m, n), "matmul")
 }
 
@@ -136,7 +132,7 @@ impl Tensor {
             return Err(Error::invalid_arg(OP, format!("alpha must be finite (got {alpha})")));
         }
         let (m, k, n, batch) = check_matmul(self, other)?;
-        let out = matmul_dispatch_as(self, other, &batch, m, k, n, alpha, out_dtype)?;
+        let out = matmul_dispatch(self, other, &batch, m, k, n, alpha, out_dtype)?;
         if !Tensor::needs_track(&[self, other]) {
             return Ok(out);
         }
@@ -207,7 +203,7 @@ impl Tensor {
         self.check_float("matmul")?;
         other.check_float_like(self, "matmul")?;
         let (m, k, n, batch) = check_matmul(self, other)?;
-        let out = matmul_dispatch(self, other, &batch, m, k, n)?;
+        let out = matmul_dispatch(self, other, &batch, m, k, n, 1.0, self.dtype())?;
         if !Tensor::needs_track(&[self, other]) {
             return Ok(out);
         }
@@ -248,7 +244,7 @@ impl Tensor {
             if cache { t.to_f16_cached() } else { t.to_dtype(DType::F16) }
         };
         let (x16, y16) = crate::with_no_grad(|| Ok::<_, Error>((cast16(self)?, cast16(other)?)))?;
-        let out = matmul_dispatch(&x16, &y16, &batch, m, k, n)?;
+        let out = matmul_dispatch(&x16, &y16, &batch, m, k, n, 1.0, DType::F16)?;
         if !Tensor::needs_track(&[self, other]) {
             return Ok(out);
         }
@@ -357,74 +353,39 @@ impl Tensor {
         }
     }
 
-    fn conv2d_finish(
-        out: Tensor,
-        x: &Tensor,
-        w16: Option<Tensor>,
-        weight: &Tensor,
-        bias: Option<&Tensor>,
-        p: Conv2dParams,
-    ) -> Tensor {
-        let mut inputs: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![x, weight];
-        inputs.extend(bias);
-        if !Tensor::needs_track(&inputs) {
-            return out;
-        }
-        let autocast = w16.is_some();
-        let (saved, xs, w_in) =
-            save_conv_inputs(x, w16, weight, x.requires_grad(), weight.requires_grad(), false);
-        let (x_shape, w_shape, w_dtype) = (x.shape().clone(), weight.shape().clone(), weight.dtype());
-        let bias_info = bias.map(|b| (b.requires_grad(), b.dtype()));
-        out.track_only_saved("conv2d", &inputs, saved, move |g| {
-            let g = &g.contiguous()?;
-            let be = g.backend()?;
-            let gx = w_in
-                .as_ref()
-                .map(|w| {
-                    let s = with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, &x_shape, &p))?;
-                    Tensor::wrap(s, x_shape.clone(), "conv2d_backward_input")
-                })
-                .transpose()?;
-            let gw = xs
-                .as_ref()
-                .map(|x| {
-                    let s = with_views_of([x, g], |[xv, gv]| {
-                        if autocast {
-                            be.conv2d_backward_weight_as(xv, gv, &w_shape, &p, w_dtype)
-                        } else {
-                            be.conv2d_backward_weight(xv, gv, &w_shape, &p)
-                        }
-                    })?;
-                    Tensor::wrap(s, w_shape.clone(), "conv2d_backward_weight")
-                })
-                .transpose()?;
-            let mut gs = grads![gx, gw];
-            if let Some((b_req, bd)) = bias_info {
-                gs.push(conv_bias_grad(g, w_shape.dims()[0], b_req, bd, autocast)?);
-            }
-            Ok(gs)
-        })
-    }
-
     /// [`Tensor::conv2d`] with per-axis parameters (runs in `F16` under [`crate::autocast`] on `F16` backends).
     pub fn conv2d_with(&self, weight: &Tensor, bias: Option<&Tensor>, p: &Conv2dParams) -> Result<Tensor> {
         const OP: &str = "conv2d";
-        if casts(self) || casts(weight) {
+        let autocast = casts(self) || casts(weight);
+        let (x_buf, w16, b16) = if autocast {
             for t in [self, weight].into_iter().chain(bias) {
                 t.check_float(OP)?;
             }
-            let x = self.to_dtype(DType::F16)?;
-            let (w16, b16) = {
-                let _g = no_grad();
-                (weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)
-            };
-            let shape = x.check_conv2d(&w16, b16.as_ref(), p)?;
-            let out = Tensor::wrap(x.conv2d_kernel(&w16, b16.as_ref(), p)?, shape, OP)?;
-            return Ok(Self::conv2d_finish(out, &x, Some(w16), weight, bias, *p));
-        }
-        let shape = self.check_conv2d(weight, bias, p)?;
-        let out = Tensor::wrap(self.conv2d_kernel(weight, bias, p)?, shape, OP)?;
-        Ok(Self::conv2d_finish(out, self, None, weight, bias, *p))
+            let (w16, b16) = cast_conv_wb_f16(weight, bias)?;
+            (Some(self.to_dtype(DType::F16)?), Some(w16), b16)
+        } else {
+            (None, None, None)
+        };
+        let (x, w_run, b_run) = (
+            x_buf.as_ref().unwrap_or(self),
+            w16.as_ref().unwrap_or(weight),
+            if autocast { b16.as_ref() } else { bias },
+        );
+        let shape = x.check_conv2d(w_run, b_run, p)?;
+        let out = Tensor::wrap(x.conv2d_kernel(w_run, b_run, p)?, shape, OP)?;
+        let p = *p;
+        Ok(finish_conv2d(
+            OP,
+            out,
+            x,
+            w16,
+            weight,
+            None,
+            bias,
+            false,
+            move |g, w, s| conv2d_bwd_input(g, w, s, &p),
+            move |x, g, s, dt, ac| conv2d_bwd_weight(x, g, s, &p, dt, ac),
+        ))
     }
 
     fn check_pool(&self, op: &'static str, p: &Pool2dParams) -> Result<[usize; 2]> {

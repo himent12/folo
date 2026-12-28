@@ -14,12 +14,22 @@ use serde::{Deserialize, Serialize};
 
 mod common;
 use common::{
-    assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, close_rel as close, copy_module,
-    f32s, gc, gpu, padded_last_row_mask, param_names as group_names, randn, to_dev,
+    assert_all_finite, assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd,
+    check_gpu_fwd_bwd_parity, clone_to_gpu, close_rel as close, copy_module, f32s, gc, gpu,
+    padded_last_row_mask, param_names as group_names, randn, to_dev, to_gpu_leaf,
 };
 
 fn l2_norm(t: &Tensor) -> f64 {
     f32s(t).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt()
+}
+
+fn t_f32<const N: usize>(v: &[f32], s: [usize; N]) -> Tensor {
+    Tensor::from_slice(v, s).unwrap()
+}
+
+#[track_caller]
+fn assert_all_zero(t: &Tensor, label: &str) {
+    assert!(f32s(t).iter().all(|&v| v == 0.0), "{label}: expected exact 0");
 }
 
 fn eye_mat(n: usize) -> Tensor {
@@ -88,46 +98,39 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     // Extreme magnitudes, underflow-prone columns, and all-zeros stay finite and doubly stochastic.
     // On extreme ±500 logits where off-diagonal f32 exponentials underflow to 0, Sinkhorn converges at
     // O(1/t) on the support boundary: verify finiteness, spectral norm <= 1, and monotonic tightening.
-    let extreme =
-        Tensor::from_slice(&[500.0f32, -500.0, 0.0, 100.0, 100.0, -50.0, -20.0, 400.0, 10.0], [3, 3])
-            .unwrap();
-    let p_ext40 = sinkhorn_birkhoff(&extreme, 40).unwrap();
-    assert_birkhoff(&p_ext40, 2e-2, "extreme-40");
-    let p_ext80 = sinkhorn_birkhoff(&extreme, 80).unwrap();
-    assert_birkhoff(&p_ext80, 1e-2, "extreme-80");
-    let wide = Tensor::from_slice(&[8.0f32, -8.0, 0.0, 4.0, 4.0, -2.0, -1.0, 6.0, 1.0], [3, 3]).unwrap();
-    let p_wide = sinkhorn_birkhoff(&wide, 40).unwrap();
-    assert_birkhoff(&p_wide, 1e-5, "wide");
-    let col_underflow = Tensor::from_slice(&[500.0f32, -500.0, 500.0, -500.0], [2, 2]).unwrap();
-    let p_col = sinkhorn_birkhoff(&col_underflow, 2).unwrap();
+    let extreme = t_f32(&[500.0, -500.0, 0.0, 100.0, 100.0, -50.0, -20.0, 400.0, 10.0], [3, 3]);
+    assert_birkhoff(&sinkhorn_birkhoff(&extreme, 40).unwrap(), 2e-2, "extreme-40");
+    assert_birkhoff(&sinkhorn_birkhoff(&extreme, 80).unwrap(), 1e-2, "extreme-80");
+    let wide = t_f32(&[8.0, -8.0, 0.0, 4.0, 4.0, -2.0, -1.0, 6.0, 1.0], [3, 3]);
+    assert_birkhoff(&sinkhorn_birkhoff(&wide, 40).unwrap(), 1e-5, "wide");
+    let p_col = sinkhorn_birkhoff(&t_f32(&[500.0, -500.0, 500.0, -500.0], [2, 2]), 2).unwrap();
     assert_birkhoff(&p_col, 1e-5, "col_underflow");
     close(&p_col, &Tensor::full([2, 2], 0.5), 1e-5, "col_underflow uniform");
-    let p_zero = sinkhorn_birkhoff(&Tensor::zeros([4, 4]), DEFAULT_SINKHORN_ITERS).unwrap();
-    assert_birkhoff(&p_zero, 1e-5, "zeros");
+    assert_birkhoff(
+        &sinkhorn_birkhoff(&Tensor::zeros([4, 4]), DEFAULT_SINKHORN_ITERS).unwrap(),
+        1e-5,
+        "zeros",
+    );
 
     // Large logit offset does not cancel in f32 log_softmax (iters = 1 gives exact 0.5 uniform).
-    let big_offset = Tensor::from_slice(&[1e8f32, 1e8, 0.0, 0.0], [2, 2]).unwrap();
-    let p_big = sinkhorn_birkhoff(&big_offset, 1).unwrap();
+    let p_big = sinkhorn_birkhoff(&t_f32(&[1e8, 1e8, 0.0, 0.0], [2, 2]), 1).unwrap();
     close(&p_big, &Tensor::full([2, 2], 0.5), 1e-5, "large offset iters=1");
 
     // Boundary-support finite-iteration logits are exact Birkhoff doubly stochastic matrices even at
     // iters = 1 and default iters = 20 (exact unit row/col sums, mean conservation, ||P||_2 <= 1).
-    let asym = Tensor::from_slice(&[0.0f32, -500.0, 0.0, 0.0], [2, 2]).unwrap();
+    let asym = t_f32(&[0.0, -500.0, 0.0, 0.0], [2, 2]);
     let identical = Tensor::ones([2, 4]);
-    let mean_in = identical.mean(0, false).unwrap();
-    let n_in = l2_norm(&identical);
+    let (mean_in, n_in) = (identical.mean(0, false).unwrap(), l2_norm(&identical));
     for iters in [1usize, DEFAULT_SINKHORN_ITERS] {
         let p_asym = sinkhorn_birkhoff(&asym, iters).unwrap();
         assert_birkhoff(&p_asym, 1e-5, &format!("asym iters={iters}"));
         let mixed = p_asym.matmul(&identical).unwrap();
         close(&mixed.mean(0, false).unwrap(), &mean_in, 1e-5, &format!("asym mean iters={iters}"));
-        let n_out = l2_norm(&mixed);
-        assert!(n_out <= n_in + 1e-5, "finite-iter Sinkhorn amplified identical streams: {n_out} > {n_in}");
+        assert!(l2_norm(&mixed) <= n_in + 1e-5, "finite-iter Sinkhorn amplified identical streams");
     }
 
     // Non-finite logits propagate non-finite values cleanly without panicking.
-    let p_nan =
-        sinkhorn_birkhoff(&Tensor::from_slice(&[f32::NAN, 0.0, 0.0, 0.0], [2, 2]).unwrap(), 2).unwrap();
+    let p_nan = sinkhorn_birkhoff(&t_f32(&[f32::NAN, 0.0, 0.0, 0.0], [2, 2]), 2).unwrap();
     assert!(f32s(&p_nan).iter().any(|v| v.is_nan()));
 
     // Multi-layer (64-deep) Birkhoff composition preserves stream mean and never amplifies L2 norm.
@@ -155,10 +158,14 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     gc(&[l3], &opts, |v| sinkhorn_birkhoff(&v[0], 20));
 
     // Validation errors.
-    assert!(sinkhorn_birkhoff(&Tensor::zeros([4, 4]), 0).is_err());
-    assert!(sinkhorn_birkhoff(&Tensor::zeros([4]), 5).is_err());
-    assert!(sinkhorn_birkhoff(&Tensor::zeros([3, 4]), 5).is_err());
-    assert!(sinkhorn_birkhoff(&Tensor::from_slice(&[1i64, 2, 3, 4], [2, 2]).unwrap(), 5).is_err());
+    for (t, it) in [
+        (Tensor::zeros([4, 4]), 0),
+        (Tensor::zeros([4]), 5),
+        (Tensor::zeros([3, 4]), 5),
+        (Tensor::from_slice(&[1i64, 2, 3, 4], [2, 2]).unwrap(), 5),
+    ] {
+        assert!(sinkhorn_birkhoff(&t, it).is_err());
+    }
 }
 
 #[test]
@@ -185,11 +192,8 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
         assert_birkhoff(&rw.h_res, 1e-5, label);
         let eye = eye_mat(4).broadcast_to(rw.h_res.shape()).unwrap();
         close(&rw.h_res, &eye, 1e-5, &format!("{label} H_res≈I"));
-        // H_pre is convex uniform 1/4.
         close(&rw.h_pre, &Tensor::full(rw.h_pre.shape(), 0.25), 1e-6, &format!("{label} H_pre"));
-        // H_post is bitwise exact 0.0.
-        assert!(f32s(&rw.h_post).iter().all(|&v| v == 0.0), "{label} H_post should be exact 0");
-        // Residual identity holds even with a loud non-zero branch.
+        assert_all_zero(&rw.h_post, label);
         let y = mhc.forward_with(x, |u| Ok(u.mul_scalar(7.5)?.add_scalar(-3.0)?)).unwrap();
         close(&y, x, 1e-5, &format!("{label} step-0 identity"));
     }
@@ -376,8 +380,8 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
         RmsNorm::new(8).unwrap(),
         0.0,
         [
-            Tensor::from_slice(&[2.0f32.ln(), 0.0, 0.0, 0.0], [4]).unwrap(),
-            Tensor::from_slice(&[1.0, 0.0, 0.0, 0.0], [4]).unwrap(),
+            t_f32(&[2.0f32.ln(), 0.0, 0.0, 0.0], [4]),
+            t_f32(&[1.0, 0.0, 0.0, 0.0], [4]),
             Tensor::zeros([4]),
             Tensor::zeros([4]),
         ],
@@ -387,27 +391,18 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     assert!(f32s(&y_cancel).iter().all(|&v| v.abs() < 1e-5), "common-mode attention should cancel to 0");
 
     // 2b. Large equal lambda vectors (dot = 90) avoid inf - inf = NaN and evaluate cleanly to lambda_init.
-    let stable_lam = extreme_lambda_attention(
-        Linear::new(8, 24, false, &mut rng),
-        Linear::new(8, 8, false, &mut rng),
-        0.35,
-        true,
-    );
+    let mk_ext = |init, eq, r: &mut Rng| {
+        extreme_lambda_attention(Linear::new(8, 24, false, r), Linear::new(8, 8, false, r), init, eq)
+    };
+    let stable_lam = mk_ext(0.35, true, &mut rng);
     let lam_val = stable_lam.lambda().unwrap().item::<f32>().unwrap();
     assert!(lam_val.is_finite() && (lam_val - 0.35).abs() < 1e-6, "expected finite 0.35, got {lam_val}");
-    let y_stable = stable_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap();
-    assert!(f32s(&y_stable).iter().all(|v| v.is_finite()));
+    assert_all_finite(&stable_lam.forward(&randn(&[1, 3, 8], &mut rng)).unwrap(), "stable_lam");
 
     // 2c. Asymmetric extreme lambda dots (90, 0) stay finite through F32 subln (including F16 subln weight).
-    let asym_lam = extreme_lambda_attention(
-        Linear::new(8, 24, false, &mut rng),
-        Linear::new(8, 8, false, &mut rng),
-        0.2,
-        false,
-    );
+    let asym_lam = mk_ext(0.2, false, &mut rng);
     let x_asym = randn(&[1, 3, 8], &mut rng);
-    let y_asym = asym_lam.forward(&x_asym).unwrap();
-    assert!(f32s(&y_asym).iter().all(|v| v.is_finite()), "asymmetric extreme lambda overflowed in F32");
+    assert_all_finite(&asym_lam.forward(&x_asym).unwrap(), "asym_lam");
     {
         let _g = no_grad();
         let mut subln_f16 = RmsNorm::new(8).unwrap();
@@ -417,15 +412,10 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
             Linear::from_tensors(asym_lam.out_proj.weight.detach(), None).unwrap(),
             subln_f16,
             0.2,
-            [
-                asym_lam.lambda_q1.detach(),
-                asym_lam.lambda_k1.detach(),
-                asym_lam.lambda_q2.detach(),
-                asym_lam.lambda_k2.detach(),
-            ],
+            [&asym_lam.lambda_q1, &asym_lam.lambda_k1, &asym_lam.lambda_q2, &asym_lam.lambda_k2]
+                .map(Tensor::detach),
         );
-        let y_f16_w = asym_subln_f16.forward(&x_asym).unwrap();
-        assert!(f32s(&y_f16_w).iter().all(|v| v.is_finite()), "F16 subln weight failed or overflowed");
+        assert_all_finite(&asym_subln_f16.forward(&x_asym).unwrap(), "asym_subln_f16");
     }
 
     // 2d. Large-offset unnormalized training logits (qk_norm=false, equal ~1e8 scores) keep exact
@@ -446,12 +436,13 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let x_big = Tensor::full([1, 2, 8], 1e4).requires_grad_();
     let y_big = big_m.forward(&x_big).unwrap();
     let g_big = y_big.sum_all().unwrap().backward().unwrap();
-    assert!(f32s(&y_big).iter().chain(&f32s(g_big.get(&x_big).unwrap())).all(|v| v.is_finite()));
+    assert_all_finite(&y_big, "y_big");
+    assert_all_finite(g_big.get(&x_big).unwrap(), "g_big");
 
     // 3. out_zero_init produces exact zeros; determinism holds; no_grad FlashAttention matches dense masked path.
     let z =
         DiffMultiHeadAttention::new(DiffMultiHeadAttentionConfig::new(16, 2).out_zero_init(true), &mut rng);
-    assert!(f32s(&z.forward(&randn(&[2, 4, 16], &mut rng)).unwrap()).iter().all(|&v| v == 0.0));
+    assert_all_zero(&z.forward(&randn(&[2, 4, 16], &mut rng)).unwrap(), "out_zero_init");
     let d_a = DiffMultiHeadAttention::new(cfg, &mut Rng::seed(99));
     let d_b = DiffMultiHeadAttention::new(cfg, &mut Rng::seed(99));
     let x_seq = randn(&[2, 4, 16], &mut rng);
@@ -628,19 +619,26 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
     gc(&[x4.clone(), ew, pw, pb], &opts, |v| from_inputs(v)?.modulate_4d_steps(&v[0], &steps));
 
     // 4. Validation errors, constructor overflow checks, and out-of-range batched step indices.
-    assert!(LoopedStepModulator::new(0, 8, 6, &mut rng).is_err());
-    assert!(LoopedStepModulator::new(4, 0, 6, &mut rng).is_err());
-    assert!(LoopedStepModulator::new(4, 8, 0, &mut rng).is_err());
-    assert!(LoopedStepModulator::new(usize::MAX / 2 + 1, 2, 1, &mut rng).is_err());
-    assert!(LoopedStepModulator::new(4, usize::MAX / 2 + 1, 2, &mut rng).is_err());
-    assert!(LoopedStepModulator::new(isize::MAX as usize / 4 + 1, 1, 1, &mut rng).is_err());
-    assert!(lsm.modulate_4d(&x4, 8).is_err());
-    assert!(lsm.modulate(&Tensor::zeros([2, 6]), 0).is_err());
+    for (s, e, d) in [
+        (0, 8, 6),
+        (4, 0, 6),
+        (4, 8, 0),
+        (usize::MAX / 2 + 1, 2, 1),
+        (4, usize::MAX / 2 + 1, 2),
+        (isize::MAX as usize / 4 + 1, 1, 1),
+    ] {
+        assert!(LoopedStepModulator::new(s, e, d, &mut rng).is_err());
+    }
+    assert!(lsm.modulate_4d(&x4, 8).is_err() && lsm.modulate(&Tensor::zeros([2, 6]), 0).is_err());
     assert!(lsm.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64], [1]).unwrap()).is_err());
     let lsm4 = LoopedStepModulator::new(4, 8, 6, &mut rng).unwrap();
-    assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64, 4], [2]).unwrap()).is_err());
-    assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[-1i64, 2], [2]).unwrap()).is_err());
-    assert!(lsm4.modulate_4d_steps(&x4, &Tensor::from_slice(&[0u32, 4], [2]).unwrap()).is_err());
+    for bad in [
+        Tensor::from_slice(&[0i64, 4], [2]).unwrap(),
+        Tensor::from_slice(&[-1i64, 2], [2]).unwrap(),
+        Tensor::from_slice(&[0u32, 4], [2]).unwrap(),
+    ] {
+        assert!(lsm4.modulate_4d_steps(&x4, &bad).is_err());
+    }
     assert!(lsm4.modulate_4d_steps_checked(&x4, &Tensor::from_slice(&[0i64, 3], [2]).unwrap()).is_ok());
 
     // 5. End-to-end `.folo` weights round-trip covering all three frontier layers.
@@ -686,88 +684,66 @@ fn gpu_frontier_layers_parity_and_amp() {
 
     // 1. sinkhorn_birkhoff GPU forward/backward parity.
     let lc = Tensor::randn([2, 4, 4], 0.0, 1.0, &mut rng).requires_grad_();
-    let lg = up(&lc.detach()).requires_grad_();
-    let wc = randn(&[2, 4, 4], &mut rng);
-    let wg = up(&wc);
-    let pc = sinkhorn_birkhoff(&lc, 15).unwrap();
-    let pg = sinkhorn_birkhoff(&lg, 15).unwrap();
+    let (lg, wc) = (to_gpu_leaf(&lc, dev), randn(&[2, 4, 4], &mut rng));
+    let (pc, pg) = (sinkhorn_birkhoff(&lc, 15).unwrap(), sinkhorn_birkhoff(&lg, 15).unwrap());
     close(&pg, &pc, 1e-4, "gpu sinkhorn");
     let glc = pc.mul(&wc).unwrap().sum_all().unwrap().backward().unwrap();
-    let glg = pg.mul(&wg).unwrap().sum_all().unwrap().backward().unwrap();
+    let glg = pg.mul(&up(&wc)).unwrap().sum_all().unwrap().backward().unwrap();
     close(glg.get(&lg).unwrap(), glc.get(&lc).unwrap(), 1e-3, "gpu sinkhorn grad");
 
     // 2. Dynamic ManifoldHyperConnect GPU forward/backward parity + AMP.
-    let mhc_c = ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(4).dynamic(8), &mut rng);
+    let mhc_cfg = ManifoldHyperConnectConfig::new(4).dynamic(8);
+    let mhc_c = ManifoldHyperConnect::new(mhc_cfg, &mut rng);
     {
         let _g = no_grad();
         let dr = mhc_c.dynamic.as_ref().unwrap();
-        dr.alpha_res.fill_assign(0.3).unwrap();
-        dr.alpha_pre.fill_assign(0.2).unwrap();
-        dr.alpha_post.fill_assign(0.25).unwrap();
+        for (t, v) in [(&dr.alpha_res, 0.3), (&dr.alpha_pre, 0.2), (&dr.alpha_post, 0.25)] {
+            t.fill_assign(v).unwrap();
+        }
         mhc_c.post_bias.copy_from(&Tensor::randn([4], 0.0, 0.3, &mut rng)).unwrap();
     }
-    let mut mhc_g =
-        ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(4).dynamic(8), &mut Rng::seed(1));
-    copy_module(&mhc_g, &mhc_c);
-    mhc_g.to_device(dev).unwrap();
+    let mhc_g = clone_to_gpu(&mhc_c, ManifoldHyperConnect::new(mhc_cfg, &mut Rng::seed(1)), dev);
     let xc = randn(&[2, 4, 8, 3, 3], &mut rng).requires_grad_();
-    let xg = up(&xc.detach()).requires_grad_();
-    let yc = mhc_c.forward_spatial(&xc, |u| Ok(u.silu()?)).unwrap();
-    let yg = mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap();
-    close(&yg, &yc, 1e-4, "gpu mhc");
-    let g_mc = yc.sum_all().unwrap().backward().unwrap();
-    let g_mg = yg.sum_all().unwrap().backward().unwrap();
-    close(g_mg.get(&xg).unwrap(), g_mc.get(&xc).unwrap(), 2e-3, "gpu mhc gx");
-    check_amp_fwd_bwd(
-        &yc,
-        &xg,
-        2e-2,
-        "amp mhc",
-        || mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap(),
-        |y| y.sum_all().unwrap(),
+    let xg = to_gpu_leaf(&xc, dev);
+    let amp_sum = |want: &Tensor, inp: &Tensor, tol: f32, tag: &str, fwd: &dyn Fn() -> Tensor| {
+        check_amp_fwd_bwd(want, inp, tol, tag, fwd, |y| y.sum_all().unwrap());
+    };
+    let (yc, yg) = (
+        mhc_c.forward_spatial(&xc, |u| Ok(u.silu()?)).unwrap(),
+        mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap(),
     );
+    check_gpu_fwd_bwd_parity(&yc, &yg, &xc, &xg, 1e-4, 2e-3, "gpu mhc");
+    amp_sum(&yc, &xg, 2e-2, "amp mhc", &|| mhc_g.forward_spatial(&xg, |u| Ok(u.silu()?)).unwrap());
 
     // 3. DiffMultiHeadAttention + RoPE2d GPU parity + AMP.
     let cfg = DiffMultiHeadAttentionConfig::new(16, 2).layer_index(1);
     let dc = DiffMultiHeadAttention::new(cfg, &mut rng);
-    let mut dg = DiffMultiHeadAttention::new(cfg, &mut Rng::seed(2));
-    copy_module(&dg, &dc);
-    dg.to_device(dev).unwrap();
+    let dg = clone_to_gpu(&dc, DiffMultiHeadAttention::new(cfg, &mut Rng::seed(2)), dev);
     let rc = RoPE2d::new(4, 4, 4).unwrap();
     let mut rg = RoPE2d::new(4, 4, 4).unwrap();
     rg.to_device(dev).unwrap();
     let fmc = randn(&[2, 16, 3, 3], &mut rng).requires_grad_();
-    let fmg = up(&fmc.detach()).requires_grad_();
-    let ydc = dc.forward_2d(&fmc, Some(&rc)).unwrap();
-    let ydg = dg.forward_2d(&fmg, Some(&rg)).unwrap();
-    close(&ydg, &ydc, 1e-4, "gpu diff_mha");
-    let gdc = ydc.sum_all().unwrap().backward().unwrap();
-    let gdg = ydg.sum_all().unwrap().backward().unwrap();
-    close(gdg.get(&fmg).unwrap(), gdc.get(&fmc).unwrap(), 2e-3, "gpu diff_mha gx");
+    let fmg = to_gpu_leaf(&fmc, dev);
+    let (ydc, ydg) = (dc.forward_2d(&fmc, Some(&rc)).unwrap(), dg.forward_2d(&fmg, Some(&rg)).unwrap());
+    check_gpu_fwd_bwd_parity(&ydc, &ydg, &fmc, &fmg, 1e-4, 2e-3, "gpu diff_mha");
+    amp_sum(&ydc, &fmg, 3e-2, "amp diff_mha", &|| dg.forward_2d(&fmg, Some(&rg)).unwrap());
     {
-        let _a = autocast();
-        let yda = dg.forward_2d(&fmg, Some(&rg)).unwrap();
-        close(&yda, &ydc, 3e-2, "amp diff_mha");
-        let gda = yda.sum_all().unwrap().backward().unwrap();
-        assert!(f32s(gda.get(&fmg).unwrap()).iter().all(|v| v.is_finite()));
-        // Masked vs unmasked AMP no_grad parity on large base values (no F16 pre-subtraction rounding).
-        let _g = no_grad();
+        let (_a, _g) = (autocast(), no_grad());
         let mut hi = vec![1024.0f32; 16];
         hi.extend([1025.0f32; 16]);
-        let x_hi = up(&Tensor::from_slice(&hi, [1, 2, 16]).unwrap());
+        let x_hi = up(&t_f32(&hi, [1, 2, 16]));
         let zmask = up(&Tensor::zeros([1, 1, 2, 2]));
-        let yf = dg.forward(&x_hi).unwrap();
-        let ym = dg.forward_with(&x_hi, None, None, Some(&zmask)).unwrap();
-        close(&yf, &ym, 5e-3, "amp diff_mha flash vs masked high-value");
-        // Pure-F16 inference (`to_dtype(F16)`) keeps subln weight aligned to F32 without DTypeMismatch.
-        let mut df16 = DiffMultiHeadAttention::new(cfg, &mut Rng::seed(21));
-        copy_module(&df16, &dc);
-        df16.to_device(dev).unwrap();
+        close(
+            &dg.forward(&x_hi).unwrap(),
+            &dg.forward_with(&x_hi, None, None, Some(&zmask)).unwrap(),
+            5e-3,
+            "amp diff_mha flash vs masked high-value",
+        );
+        let mut df16 = clone_to_gpu(&dc, DiffMultiHeadAttention::new(cfg, &mut Rng::seed(21)), dev);
         df16.to_dtype(DType::F16).unwrap();
         let y_f16 = df16.forward(&x_hi.to_dtype(DType::F16).unwrap()).unwrap();
         assert_eq!(y_f16.dtype(), DType::F16);
-        assert!(f32s(&y_f16).iter().all(|v| v.is_finite()));
-        // Asymmetric (90, 0) lambda stays finite under GPU AMP (F32 subln before cast back).
+        assert_all_finite(&y_f16, "df16");
         let mut ag = extreme_lambda_attention(
             Linear::new(8, 24, false, &mut Rng::seed(22)),
             Linear::new(8, 8, false, &mut Rng::seed(23)),
@@ -775,8 +751,7 @@ fn gpu_frontier_layers_parity_and_amp() {
             false,
         );
         ag.to_device(dev).unwrap();
-        let ya = ag.forward(&up(&randn(&[1, 3, 8], &mut Rng::seed(24)))).unwrap();
-        assert!(f32s(&ya).iter().all(|v| v.is_finite()));
+        assert_all_finite(&ag.forward(&up(&randn(&[1, 3, 8], &mut Rng::seed(24)))).unwrap(), "asym amp");
     }
 
     // 4. LoopedStepModulator GPU parity + AMP.
@@ -785,31 +760,19 @@ fn gpu_frontier_layers_parity_and_amp() {
         Linear::new(8, 32, true, &mut rng),
     )
     .unwrap();
-    let mut lsmg = LoopedStepModulator::new(4, 8, 16, &mut Rng::seed(3)).unwrap();
-    copy_module(&lsmg, &lsmc);
-    lsmg.to_device(dev).unwrap();
+    let lsmg = clone_to_gpu(&lsmc, LoopedStepModulator::new(4, 8, 16, &mut Rng::seed(3)).unwrap(), dev);
     let ylc = lsmc.modulate_4d(&fmc, 2).unwrap();
-    let ylg = lsmg.modulate_4d(&fmg, 2).unwrap();
-    close(&ylg, &ylc, 1e-4, "gpu loop_mod");
-    check_amp_fwd_bwd(
-        &ylc,
-        &fmg,
-        2e-2,
-        "amp loop_mod",
-        || lsmg.modulate_4d(&fmg, 2).unwrap(),
-        |y| y.sum_all().unwrap(),
-    );
+    close(&lsmg.modulate_4d(&fmg, 2).unwrap(), &ylc, 1e-4, "gpu loop_mod");
+    amp_sum(&ylc, &fmg, 2e-2, "amp loop_mod", &|| lsmg.modulate_4d(&fmg, 2).unwrap());
     // GPU valid batched steps (zero-readback) match CPU, while checked path rejects max_steps and -1.
     let ok_steps_c = Tensor::from_slice(&[0i64, 3], [2]).unwrap();
-    let ok_steps_g = up(&ok_steps_c);
     close(
-        &lsmg.modulate_4d_steps(&fmg, &ok_steps_g).unwrap(),
+        &lsmg.modulate_4d_steps(&fmg, &up(&ok_steps_c)).unwrap(),
         &lsmc.modulate_4d_steps(&fmc, &ok_steps_c).unwrap(),
         1e-4,
         "gpu loop_mod valid batched steps",
     );
-    let bad_hi = up(&Tensor::from_slice(&[0i64, 4], [2]).unwrap());
-    let bad_neg = up(&Tensor::from_slice(&[-1i64, 1], [2]).unwrap());
-    assert!(lsmg.modulate_4d_steps_checked(&fmg, &bad_hi).is_err());
-    assert!(lsmg.modulate_4d_steps_checked(&fmg, &bad_neg).is_err());
+    for bad in [[0i64, 4], [-1, 1]] {
+        assert!(lsmg.modulate_4d_steps_checked(&fmg, &up(&Tensor::from_slice(&bad, [2]).unwrap())).is_err());
+    }
 }

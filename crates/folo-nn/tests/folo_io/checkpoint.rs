@@ -502,27 +502,63 @@ fn mk_aux(seed: u64) -> FakeAuxHead {
     FakeAuxHead(ConvBnAct::new(3, 3, 3, 1, 1, Activation::Silu, &mut Rng::seed(seed ^ 0x55)))
 }
 
+fn check_extra_ckpt_roundtrip<E: ExtraLoss>(
+    mk: impl Fn(u64, bool) -> ExtraRun<E>,
+    ckpt_name: &str,
+    is_aux: bool,
+    must_have: &[&str],
+    ema_prefix: &str,
+    label: &str,
+) -> (ExtraRun<E>, FileContents, ModelFile) {
+    let mut r1 = mk(11, true);
+    r1.step(2);
+    let ckpt_path = tmp(ckpt_name);
+    let contents = r1.save(&ckpt_path, is_aux);
+    let file = ModelFile::open(&ckpt_path).unwrap();
+    let names: Vec<&str> = file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
+    for &want in must_have {
+        assert!(names.contains(&want), "missing {want}");
+    }
+    assert!(!names.iter().any(|n| n.starts_with(ema_prefix)));
+    r1.step(2);
+    let mut r2 = mk(77, true);
+    if is_aux {
+        assert!(
+            file.resume_with_extras(
+                &r2.run.model,
+                None,
+                None,
+                r2.run.opt.as_mut(),
+                Some(&mut r2.run.ema),
+                Some(classes(3)),
+                false
+            )
+            .is_err()
+        );
+    }
+    r2.resume(&file, is_aux, false).unwrap();
+    r2.step(2);
+    assert_snapshots_eq(&r2.snap(), &r1.snap(), label);
+    (r1, contents, file)
+}
+
 #[test]
 fn distill_adapters_checkpoint_resume_and_export_exclusion() {
     let mk = |seed: u64, with_ad: bool| {
         ExtraRun::new(seed, with_ad.then(|| mk_adapter(seed)), OptimKind::AdamW, 0.9, false)
     };
-    let mut r1 = mk(11, true);
-    r1.step(2);
-    let ckpt_path = tmp("distill-adapter-ckpt.folo");
-    let (map, tensors) = r1.save(&ckpt_path, false);
-
-    let file = ModelFile::open(&ckpt_path).unwrap();
-    let names: Vec<&str> = file.tensor_infos().iter().map(|i| i.name.as_str()).collect();
-    for want in [
-        "distill_adapter.cwd.p3.weight",
-        "distill_adapter.cwd.p3.bias",
-        "optim.distill_adapter.cwd.p3.weight.exp_avg",
-    ] {
-        assert!(names.contains(&want), "missing {want}");
-    }
-    assert!(!names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
-
+    let (_, (map, tensors), file) = check_extra_ckpt_roundtrip(
+        mk,
+        "distill-adapter-ckpt.folo",
+        false,
+        &[
+            "distill_adapter.cwd.p3.weight",
+            "distill_adapter.cwd.p3.bias",
+            "optim.distill_adapter.cwd.p3.weight.exp_avg",
+        ],
+        "ema.distill_adapter.",
+        "distill adapter strict resume",
+    );
     let exported = tmp("distill-adapter-export.folo");
     file.export(&exported, FloatDType::F32).unwrap();
     assert!(
@@ -533,20 +569,13 @@ fn distill_adapters_checkpoint_resume_and_export_exclusion() {
             .any(|i| i.name.starts_with("distill_adapter."))
     );
 
-    let mut bad_w = map.clone();
+    let mut bad_w = map;
     bad_w.insert("folo.kind".into(), "weights".into());
     let adapter_only: Vec<_> = tensors
-        .iter()
+        .into_iter()
         .filter(|(n, _)| !n.starts_with("ema.") && !n.starts_with("optim.") && !n.starts_with("sched."))
-        .cloned()
         .collect();
     assert!(rewrite(&bad_w, &adapter_only).is_err());
-
-    r1.step(2);
-    let mut r2 = mk(77, true);
-    r2.resume(&file, false, false).unwrap();
-    r2.step(2);
-    assert_snapshots_eq(&r2.snap(), &r1.snap(), "distill adapter strict resume");
 
     let mut r3 = mk(88, false);
     assert!(r3.resume(&file, false, false).is_err());
@@ -558,30 +587,20 @@ fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
     let mk = |seed: u64, with_ad: bool, mom: f64| {
         ExtraRun::new(seed, with_ad.then(|| mk_adapter(seed)), OptimKind::MuSgd, mom, true)
     };
-    let mut r1 = mk(21, true, 0.9);
-    r1.step(2);
-    let ckpt_ad = tmp("musgd-distill-adapter-ckpt.folo");
-    r1.save(&ckpt_ad, false);
-
-    let f_ad = ModelFile::open(&ckpt_ad).unwrap();
-    let names: Vec<&str> = f_ad.tensor_infos().iter().map(|i| i.name.as_str()).collect();
-    for want in [
-        "distill_adapter.cwd.p3.weight",
-        "optim.distill_adapter.cwd.p3.weight.momentum_buffer",
-        "optim.distill_adapter.cwd.p3.weight.muon_buffer",
-        "optim.distill_adapter.cwd.p3.weight.normuon_v",
-        "optim.distill_adapter.cwd.p3.bias.momentum_buffer",
-    ] {
-        assert!(names.contains(&want), "missing {want}");
-    }
-    assert!(!names.iter().any(|n| n.starts_with("ema.distill_adapter.")));
-
-    r1.step(2);
-    let mut r2 = mk(77, true, 0.9);
-    r2.resume(&f_ad, false, false).unwrap();
-    r2.step(2);
-    assert_snapshots_eq(&r2.snap(), &r1.snap(), "musgd distill adapter strict resume");
-
+    let (_, _, f_ad) = check_extra_ckpt_roundtrip(
+        |s, a| mk(s + 10, a, 0.9),
+        "musgd-distill-adapter-ckpt.folo",
+        false,
+        &[
+            "distill_adapter.cwd.p3.weight",
+            "optim.distill_adapter.cwd.p3.weight.momentum_buffer",
+            "optim.distill_adapter.cwd.p3.weight.muon_buffer",
+            "optim.distill_adapter.cwd.p3.weight.normuon_v",
+            "optim.distill_adapter.cwd.p3.bias.momentum_buffer",
+        ],
+        "ema.distill_adapter.",
+        "musgd distill adapter strict resume",
+    );
     let mut r_drop = mk(88, false, 0.9);
     assert!(r_drop.resume(&f_ad, false, false).is_err());
     r_drop.resume(&f_ad, false, true).unwrap();
@@ -593,7 +612,6 @@ fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
         let p = tmp(&format!("musgd-plain-{tag}.folo"));
         rp.save(&p, false);
         let fp = ModelFile::open(&p).unwrap();
-
         let mut ra = mk(99, true, mom);
         assert!(ra.resume(&fp, false, false).is_err());
         ra.resume(&fp, false, true).unwrap();
@@ -606,42 +624,21 @@ fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
     let mk = |seed: u64, with_aux: bool| {
         ExtraRun::new(seed, with_aux.then(|| mk_aux(seed)), OptimKind::MuSgd, 0.9, true)
     };
-    let mut r1 = mk(17, true);
-    r1.step(2);
-    let ckpt = tmp("aux-head-ckpt.folo");
-    r1.save(&ckpt, true);
-
-    let f = ModelFile::open(&ckpt).unwrap();
-    let names: Vec<&str> = f.tensor_infos().iter().map(|i| i.name.as_str()).collect();
-    for want in [
-        "aux_head.box.p3.conv0.conv.weight",
-        "aux_head.box.p3.conv0.bn.running_mean",
-        "aux_head.box.p3.conv0.bn.running_var",
-        "optim.aux_head.box.p3.conv0.conv.weight.muon_buffer",
-        "optim.aux_head.box.p3.conv0.conv.weight.normuon_v",
-    ] {
-        assert!(names.contains(&want), "missing {want}");
-    }
-    assert!(!names.iter().any(|n| n.starts_with("ema.aux_head.")));
-
-    r1.step(2);
-    let mut r2 = mk(99, true);
-    assert!(
-        f.resume_with_extras(
-            &r2.run.model,
-            None,
-            None,
-            r2.run.opt.as_mut(),
-            Some(&mut r2.run.ema),
-            Some(classes(3)),
-            false
-        )
-        .is_err()
+    let (r1, _, _) = check_extra_ckpt_roundtrip(
+        |s, a| mk(s + 6, a),
+        "aux-head-ckpt.folo",
+        true,
+        &[
+            "aux_head.box.p3.conv0.conv.weight",
+            "aux_head.box.p3.conv0.bn.running_mean",
+            "aux_head.box.p3.conv0.bn.running_var",
+            "optim.aux_head.box.p3.conv0.conv.weight.muon_buffer",
+            "optim.aux_head.box.p3.conv0.conv.weight.normuon_v",
+        ],
+        "ema.aux_head.",
+        "aux_head strict resume",
     );
-    r2.resume(&f, true, false).unwrap();
-    r2.step(2);
-    assert_snapshots_eq(&r2.snap(), &r1.snap(), "aux_head strict resume");
-
+    let mut r2 = mk(99, true);
     let clean_weights = tmp("clean-weights.folo");
     save_weights(&clean_weights, &meta(FileKind::Weights, 3), &r1.run.model).unwrap();
     let err_kind = r2.resume(&ModelFile::open(&clean_weights).unwrap(), true, false).unwrap_err().to_string();
@@ -656,8 +653,7 @@ fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
     let bad_weights = tmp("bad-aux-weights.folo");
     let aux = r1.extra.as_ref().unwrap();
     assert!(save_weights(&bad_weights, &meta(FileKind::Weights, 3), aux).is_err());
-    let raw_meta = meta(FileKind::Weights, 3).to_map();
     let raw_t: Vec<(String, Tensor)> = aux.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-    safetensors::write_file(&bad_weights, Some(&raw_meta), &raw_t).unwrap();
+    safetensors::write_file(&bad_weights, Some(&meta(FileKind::Weights, 3).to_map()), &raw_t).unwrap();
     assert!(ModelFile::open(&bad_weights).is_err());
 }

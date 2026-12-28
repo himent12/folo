@@ -279,22 +279,15 @@ fn weights_file_accepts_optional_unfused_ema_and_validates_strictly() {
     let path = dir.join("step.folo");
     safetensors::write_file(&path, Some(&map), &tensors).unwrap();
     let file = ModelFile::open(&path).unwrap();
-    assert_eq!(file.metadata().kind, FileKind::Weights);
-    assert!(file.checkpoint().is_none() && file.has_ema());
+    assert!(file.metadata().kind == FileKind::Weights && file.checkpoint().is_none() && file.has_ema());
     assert_eq!(file.metadata().extra.get("folo.step").map(String::as_str), Some("4"));
 
-    let infer_dst = net(3, &mut Rng::seed(1));
-    let rep_inf = file.load(&infer_dst, &LoadOptions::strict(Purpose::Inference)).unwrap();
-    assert_eq!(rep_inf.source, Source::Ema);
-    for (a, b) in infer_dst.named_tensors().iter().zip(ema_model.named_tensors()) {
-        assert_eq!(bits(&a.tensor), bits(&b.tensor), "ema {}", a.name);
-    }
-
-    let train_dst = net(3, &mut Rng::seed(2));
-    let rep_tr = file.load(&train_dst, &LoadOptions::strict(Purpose::Training)).unwrap();
-    assert_eq!(rep_tr.source, Source::Model);
-    for (a, b) in train_dst.named_tensors().iter().zip(model.named_tensors()) {
-        assert_eq!(bits(&a.tensor), bits(&b.tensor), "model {}", a.name);
+    for (purpose, want_src, want_m, seed) in
+        [(Purpose::Inference, Source::Ema, &ema_model, 1), (Purpose::Training, Source::Model, &model, 2)]
+    {
+        let dst = net(3, &mut Rng::seed(seed));
+        assert_eq!(file.load(&dst, &LoadOptions::strict(purpose)).unwrap().source, want_src);
+        assert_eq!(state_bits(&dst), state_bits(want_m));
     }
 
     // Export strips ema.* and snapshot/checkpoint keys (`folo.epoch`, `folo.step`) and produces a clean fused weights file.

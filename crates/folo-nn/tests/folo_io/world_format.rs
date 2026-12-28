@@ -415,13 +415,15 @@ fn world_checkpoint_resume_ema_export_and_non_floating_buffers() {
         }
     }
 
-    let path = dir.join("ckpt-intbuf.folo");
-    let src = IntBufMod::new(5);
-    let mut ema = ModelEma::new(IntBufMod::new(6), &src).unwrap();
-    let mut opt =
-        AdamW::new(vec![ParamGroup::new("all", src.named_parameters()).lr(1e-2).momentum(0.9)]).unwrap();
-    let mut acc = GradAccumulator::new(&src.parameters());
-    let mut sched = LrSchedule::new(DecayKind::Linear, 2, 2, 0.1, 0.0, 0.0, 0.9).unwrap();
+    let (path, src) = (dir.join("ckpt-intbuf.folo"), IntBufMod::new(5));
+    let (mut ema, mut opt) = (
+        ModelEma::new(IntBufMod::new(6), &src).unwrap(),
+        AdamW::new(vec![ParamGroup::new("all", src.named_parameters()).lr(1e-2).momentum(0.9)]).unwrap(),
+    );
+    let (mut acc, mut sched) = (
+        GradAccumulator::new(&src.parameters()),
+        LrSchedule::new(DecayKind::Linear, 2, 2, 0.1, 0.0, 0.0, 0.9).unwrap(),
+    );
     let mut rng_state = RngState { seed: 5, streams: BTreeMap::from([("main".into(), Rng::seed(5))]) };
     let x = Tensor::randn([1, 3, 4, 4], 0.0, 1.0, rng_state.streams.get_mut("main").unwrap());
     acc.add(&src.enc.forward(&x).unwrap().square().unwrap().mean_all().unwrap().backward().unwrap()).unwrap();
@@ -441,8 +443,7 @@ fn world_checkpoint_resume_ema_export_and_non_floating_buffers() {
     };
     save_checkpoint_any(&path, &FileMetadata::from(world_meta(FileKind::Checkpoint)), &parts).unwrap();
 
-    let file = FoloFile::open(&path).unwrap();
-    let infer = IntBufMod::new(99);
+    let (file, infer, ep) = (FoloFile::open(&path).unwrap(), IntBufMod::new(99), dir.join("exp-intbuf.folo"));
     let rep = file.load(&infer, &LoadOptions::strict(Purpose::Inference)).unwrap();
     assert!(
         rep.source == Source::Ema
@@ -450,14 +451,13 @@ fn world_checkpoint_resume_ema_export_and_non_floating_buffers() {
             && infer.indices.to_vec::<u32>().unwrap() == [5, 8, 6, 7]
     );
     assert_eq!(bits(&infer.enc.weight), bits(&ema.module().enc.weight));
-    let ep = dir.join("exp-intbuf.folo");
     file.export(&ep, FloatDType::F16, false).unwrap();
     assert_eq!(
         FoloFile::open(&ep).unwrap().tensor("indices").unwrap().to_vec::<u32>().unwrap(),
         [5, 8, 6, 7]
     );
-    let dst = IntBufMod::new(100);
-    let mut dema = ModelEma::new(IntBufMod::new(101), &dst).unwrap();
+    let (dst, mut dema) =
+        (IntBufMod::new(100), ModelEma::new(IntBufMod::new(101), &IntBufMod::new(100)).unwrap());
     let mut dopt =
         AdamW::new(vec![ParamGroup::new("all", dst.named_parameters()).lr(1e-2).momentum(0.9)]).unwrap();
     assert!(file.resume(&dst, &mut dopt, Some(&mut dema)).unwrap().report.missing.is_empty());

@@ -131,12 +131,8 @@ macro_rules! define_fused_isa {
                 // SAFETY: forwarded from caller.
                 unsafe {
                     match b_mode {
-                        BMode::Pointwise1x1 { base, hw } => {
-                            k_loop_1x1_parts::<VECS>(&[(base, ks)], hw, a, col, acc)
-                        }
-                        BMode::Pointwise1x1Parts { parts, hw } => {
-                            k_loop_1x1_parts::<VECS>(parts, hw, a, col, acc)
-                        }
+                        BMode::Pointwise1x1 { base, hw } => k_loop_1x1_parts::<VECS>(&[(base, ks)], hw, a, col, acc),
+                        BMode::Pointwise1x1Parts { parts, hw } => k_loop_1x1_parts::<VECS>(parts, hw, a, col, acc),
                         BMode::Rows => k_loop_rows::<VECS>(ks, a, rows, col, acc),
                     }
                 }
@@ -194,15 +190,9 @@ macro_rules! define_fused_isa {
                                     };
                                 }
                                 match t.b_mode {
-                                    BMode::Pointwise1x1 { base, hw } => {
-                                        run_full!(|col, acc| k_loop_1x1_parts::<3>(&[(base, ks)], hw, a_panel, col, acc));
-                                    }
-                                    BMode::Pointwise1x1Parts { parts, hw } => {
-                                        run_full!(|col, acc| k_loop_1x1_parts::<3>(parts, hw, a_panel, col, acc));
-                                    }
-                                    BMode::Rows => {
-                                        run_full!(|col, acc| k_loop_rows::<3>(ks, a_panel, tc.rows.as_ptr(), col, acc));
-                                    }
+                                    BMode::Pointwise1x1 { base, hw } => run_full!(|col, acc| k_loop_1x1_parts::<3>(&[(base, ks)], hw, a_panel, col, acc)),
+                                    BMode::Pointwise1x1Parts { parts, hw } => run_full!(|col, acc| k_loop_1x1_parts::<3>(parts, hw, a_panel, col, acc)),
+                                    BMode::Rows => run_full!(|col, acc| k_loop_rows::<3>(ks, a_panel, tc.rows.as_ptr(), col, acc)),
                                 }
                                 for chunk in c1_full..c1 {
                                     let col = chunk * NR;

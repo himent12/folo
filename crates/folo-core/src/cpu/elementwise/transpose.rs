@@ -241,6 +241,31 @@ unsafe fn transpose_band_scalar_ptr(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! blend3 {
+    ($a:expr, $b:expr, $c:expr) => {
+        _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>($a, $b), $c)
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! transpose_4x4_ps {
+    ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+        let (t0, t1, t2, t3) = (
+            _mm256_unpacklo_ps($a, $b),
+            _mm256_unpackhi_ps($a, $b),
+            _mm256_unpacklo_ps($c, $d),
+            _mm256_unpackhi_ps($c, $d),
+        );
+        (
+            _mm256_shuffle_ps::<0x44>(t0, t2),
+            _mm256_shuffle_ps::<0xEE>(t0, t2),
+            _mm256_shuffle_ps::<0x44>(t1, t3),
+            _mm256_shuffle_ps::<0xEE>(t1, t3),
+        )
+    }};
+}
+
 /// AVX2 deinterleave for contiguous 3-channel inputs (`[N, 3] -> [3, N]`, e.g. RGB `NHWC -> NCHW`).
 ///
 /// # Safety
@@ -253,33 +278,32 @@ unsafe fn transpose_c3_deinterleave_avx2(src: &[f32], dst_ptr: *mut f32, dst_rs:
     assert!(src_rows > 0 && dst_rs >= src_rows);
     assert!(src_rows.checked_mul(3).is_some_and(|need| src.len() >= need));
 
-    let idx_r = _mm256_setr_epi32(0, 3, 6, 1, 4, 7, 2, 5);
-    let idx_g = _mm256_setr_epi32(1, 4, 7, 2, 5, 0, 3, 6);
-    let idx_b = _mm256_setr_epi32(2, 5, 0, 3, 6, 1, 4, 7);
+    let idx = [
+        _mm256_setr_epi32(0, 3, 6, 1, 4, 7, 2, 5),
+        _mm256_setr_epi32(1, 4, 7, 2, 5, 0, 3, 6),
+        _mm256_setr_epi32(2, 5, 0, 3, 6, 1, 4, 7),
+    ];
     let i_vec = src_rows / 8 * 8;
     // SAFETY: `dst_rs >= src_rows` and caller guarantees 3 rows of `dst_rs`.
-    let (d0, d1, d2) = unsafe { (dst_ptr, dst_ptr.add(dst_rs), dst_ptr.add(2 * dst_rs)) };
+    let d = unsafe { [dst_ptr, dst_ptr.add(dst_rs), dst_ptr.add(2 * dst_rs)] };
     for i in (0..i_vec).step_by(8) {
         // SAFETY: `i * 3 + 24 <= src_rows * 3 <= src.len()` and `i + 8 <= src_rows`.
         unsafe {
             let sptr = src.as_ptr().add(i * 3);
             let (v0, v1, v2) =
                 (_mm256_loadu_ps(sptr), _mm256_loadu_ps(sptr.add(8)), _mm256_loadu_ps(sptr.add(16)));
-            let r_mix = _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(v0, v1), v2);
-            let g_mix = _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(v2, v0), v1);
-            let b_mix = _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(v1, v2), v0);
-            _mm256_storeu_ps(d0.add(i), _mm256_permutevar8x32_ps(r_mix, idx_r));
-            _mm256_storeu_ps(d1.add(i), _mm256_permutevar8x32_ps(g_mix, idx_g));
-            _mm256_storeu_ps(d2.add(i), _mm256_permutevar8x32_ps(b_mix, idx_b));
+            let mix = [blend3!(v0, v1, v2), blend3!(v2, v0, v1), blend3!(v1, v2, v0)];
+            for c in 0..3 {
+                _mm256_storeu_ps(d[c].add(i), _mm256_permutevar8x32_ps(mix[c], idx[c]));
+            }
         }
     }
     for i in i_vec..src_rows {
-        let base = i * 3;
         // SAFETY: `i < src_rows`, exclusively owned.
         unsafe {
-            *d0.add(i) = src[base];
-            *d1.add(i) = src[base + 1];
-            *d2.add(i) = src[base + 2];
+            for c in 0..3 {
+                *d[c].add(i) = src[i * 3 + c];
+            }
         }
     }
 }
@@ -296,37 +320,35 @@ unsafe fn transpose_c3_interleave_avx2(src: &[f32], src_rs: usize, dst_ptr: *mut
     assert!(bh > 0);
     assert_src_extent(src.len(), 2, src_rs, j0, bh);
 
-    let idx_r = _mm256_setr_epi32(0, 3, 6, 1, 4, 7, 2, 5);
-    let idx_g = _mm256_setr_epi32(5, 0, 3, 6, 1, 4, 7, 2);
-    let idx_b = _mm256_setr_epi32(2, 5, 0, 3, 6, 1, 4, 7);
+    let idx = [
+        _mm256_setr_epi32(0, 3, 6, 1, 4, 7, 2, 5),
+        _mm256_setr_epi32(5, 0, 3, 6, 1, 4, 7, 2),
+        _mm256_setr_epi32(2, 5, 0, 3, 6, 1, 4, 7),
+    ];
     let j_vec = bh / 8 * 8;
     for j in (0..j_vec).step_by(8) {
         // SAFETY: `2 * src_rs + j0 + j + 8 <= src.len()` and `j * 3 + 24 <= bh * 3`.
         unsafe {
             let sptr = src.as_ptr().add(j0 + j);
-            let r_mix = _mm256_permutevar8x32_ps(_mm256_loadu_ps(sptr), idx_r);
-            let g_mix = _mm256_permutevar8x32_ps(_mm256_loadu_ps(sptr.add(src_rs)), idx_g);
-            let b_mix = _mm256_permutevar8x32_ps(_mm256_loadu_ps(sptr.add(2 * src_rs)), idx_b);
+            macro_rules! perm {
+                ($c:literal) => {
+                    _mm256_permutevar8x32_ps(_mm256_loadu_ps(sptr.add($c * src_rs)), idx[$c])
+                };
+            }
+            let (r, g, b) = (perm!(0), perm!(1), perm!(2));
             let dptr = dst_ptr.add(j * 3);
-            _mm256_storeu_ps(dptr, _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(r_mix, g_mix), b_mix));
-            _mm256_storeu_ps(
-                dptr.add(8),
-                _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(b_mix, r_mix), g_mix),
-            );
-            _mm256_storeu_ps(
-                dptr.add(16),
-                _mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(g_mix, b_mix), r_mix),
-            );
+            _mm256_storeu_ps(dptr, blend3!(r, g, b));
+            _mm256_storeu_ps(dptr.add(8), blend3!(b, r, g));
+            _mm256_storeu_ps(dptr.add(16), blend3!(g, b, r));
         }
     }
     for j in j_vec..bh {
-        let col = j0 + j;
         // SAFETY: `j * 3 + 2 < bh * 3`, exclusively owned.
         unsafe {
             let d = dst_ptr.add(j * 3);
-            *d = src[col];
-            *d.add(1) = src[src_rs + col];
-            *d.add(2) = src[2 * src_rs + col];
+            for c in 0..3 {
+                *d.add(c) = src[c * src_rs + j0 + j];
+            }
         }
     }
 }
@@ -352,8 +374,7 @@ unsafe fn transpose_c4_deinterleave_avx2(
 
     let i_vec = src_rows / 8 * 8;
     // SAFETY: caller guarantees 4 destination rows spaced by `dst_rs >= src_rows`.
-    let (d0, d1, d2, d3) =
-        unsafe { (dst_ptr, dst_ptr.add(dst_rs), dst_ptr.add(2 * dst_rs), dst_ptr.add(3 * dst_rs)) };
+    let d = unsafe { [0, 1, 2, 3].map(|c| dst_ptr.add(c * dst_rs)) };
     for i in (0..i_vec).step_by(8) {
         // SAFETY: `(i + 7) * src_rs + j0 + 4 <= src.len()` and `i + 8 <= src_rows`.
         unsafe {
@@ -372,36 +393,29 @@ unsafe fn transpose_c4_deinterleave_avx2(
                     _mm256_permute2f128_ps::<0x31>(v1, v3),
                 )
             } else {
-                let pair = |a: *const f32, b: *const f32| {
-                    _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_loadu_ps(a)), _mm_loadu_ps(b))
-                };
-                (
-                    pair(sptr, sptr.add(4 * src_rs)),
-                    pair(sptr.add(src_rs), sptr.add(5 * src_rs)),
-                    pair(sptr.add(2 * src_rs), sptr.add(6 * src_rs)),
-                    pair(sptr.add(3 * src_rs), sptr.add(7 * src_rs)),
-                )
+                macro_rules! pair {
+                    ($r:literal) => {
+                        _mm256_insertf128_ps::<1>(
+                            _mm256_castps128_ps256(_mm_loadu_ps(sptr.add($r * src_rs))),
+                            _mm_loadu_ps(sptr.add(($r + 4) * src_rs)),
+                        )
+                    };
+                }
+                (pair!(0), pair!(1), pair!(2), pair!(3))
             };
-            let (t0, t1, t2, t3) = (
-                _mm256_unpacklo_ps(p0, p1),
-                _mm256_unpackhi_ps(p0, p1),
-                _mm256_unpacklo_ps(p2, p3),
-                _mm256_unpackhi_ps(p2, p3),
-            );
-            _mm256_storeu_ps(d0.add(i), _mm256_shuffle_ps::<0x44>(t0, t2));
-            _mm256_storeu_ps(d1.add(i), _mm256_shuffle_ps::<0xEE>(t0, t2));
-            _mm256_storeu_ps(d2.add(i), _mm256_shuffle_ps::<0x44>(t1, t3));
-            _mm256_storeu_ps(d3.add(i), _mm256_shuffle_ps::<0xEE>(t1, t3));
+            let (o0, o1, o2, o3) = transpose_4x4_ps!(p0, p1, p2, p3);
+            for (c, o) in [o0, o1, o2, o3].into_iter().enumerate() {
+                _mm256_storeu_ps(d[c].add(i), o);
+            }
         }
     }
     for i in i_vec..src_rows {
         let base = i * src_rs + j0;
         // SAFETY: `i < src_rows`, exclusively owned.
         unsafe {
-            *d0.add(i) = src[base];
-            *d1.add(i) = src[base + 1];
-            *d2.add(i) = src[base + 2];
-            *d3.add(i) = src[base + 3];
+            for c in 0..4 {
+                *d[c].add(i) = src[base + c];
+            }
         }
     }
 }
@@ -436,18 +450,7 @@ unsafe fn transpose_c4_interleave_avx2(
                 _mm256_loadu_ps(sptr.add(2 * src_rs)),
                 _mm256_loadu_ps(sptr.add(3 * src_rs)),
             );
-            let (t0, t1, t2, t3) = (
-                _mm256_unpacklo_ps(r, g),
-                _mm256_unpackhi_ps(r, g),
-                _mm256_unpacklo_ps(b, a),
-                _mm256_unpackhi_ps(b, a),
-            );
-            let (p0, p1, p2, p3) = (
-                _mm256_shuffle_ps::<0x44>(t0, t2),
-                _mm256_shuffle_ps::<0xEE>(t0, t2),
-                _mm256_shuffle_ps::<0x44>(t1, t3),
-                _mm256_shuffle_ps::<0xEE>(t1, t3),
-            );
+            let (p0, p1, p2, p3) = transpose_4x4_ps!(r, g, b, a);
             let dptr = dst_ptr.add(j * dst_rs);
             if dst_rs == 4 {
                 _mm256_storeu_ps(dptr, _mm256_permute2f128_ps::<0x20>(p0, p1));
@@ -504,34 +507,25 @@ unsafe fn transpose_band_avx2(
                 // SAFETY: `i + 7 < src_rows`, `j0 + j + 7 < j0 + bh`, and `j + 7 < bh`.
                 unsafe {
                     let sptr = src.as_ptr().add(i * src_rs + j0 + j);
-                    let r0 = _mm256_loadu_ps(sptr);
-                    let r1 = _mm256_loadu_ps(sptr.add(src_rs));
-                    let r2 = _mm256_loadu_ps(sptr.add(2 * src_rs));
-                    let r3 = _mm256_loadu_ps(sptr.add(3 * src_rs));
-                    let r4 = _mm256_loadu_ps(sptr.add(4 * src_rs));
-                    let r5 = _mm256_loadu_ps(sptr.add(5 * src_rs));
-                    let r6 = _mm256_loadu_ps(sptr.add(6 * src_rs));
-                    let r7 = _mm256_loadu_ps(sptr.add(7 * src_rs));
-
-                    let (t0, t1) = (_mm256_unpacklo_ps(r0, r1), _mm256_unpackhi_ps(r0, r1));
-                    let (t2, t3) = (_mm256_unpacklo_ps(r2, r3), _mm256_unpackhi_ps(r2, r3));
-                    let (t4, t5) = (_mm256_unpacklo_ps(r4, r5), _mm256_unpackhi_ps(r4, r5));
-                    let (t6, t7) = (_mm256_unpacklo_ps(r6, r7), _mm256_unpackhi_ps(r6, r7));
-
-                    let (u0, u1) = (_mm256_shuffle_ps::<0x44>(t0, t2), _mm256_shuffle_ps::<0xEE>(t0, t2));
-                    let (u2, u3) = (_mm256_shuffle_ps::<0x44>(t1, t3), _mm256_shuffle_ps::<0xEE>(t1, t3));
-                    let (u4, u5) = (_mm256_shuffle_ps::<0x44>(t4, t6), _mm256_shuffle_ps::<0xEE>(t4, t6));
-                    let (u6, u7) = (_mm256_shuffle_ps::<0x44>(t5, t7), _mm256_shuffle_ps::<0xEE>(t5, t7));
-
+                    macro_rules! ld {
+                        ($k:literal) => {
+                            _mm256_loadu_ps(sptr.add($k * src_rs))
+                        };
+                    }
+                    let (u0, u1, u2, u3) = transpose_4x4_ps!(ld!(0), ld!(1), ld!(2), ld!(3));
+                    let (u4, u5, u6, u7) = transpose_4x4_ps!(ld!(4), ld!(5), ld!(6), ld!(7));
+                    let u = [u0, u1, u2, u3, u4, u5, u6, u7];
                     let dptr = dst_ptr.add(j * dst_rs + i);
-                    _mm256_storeu_ps(dptr, _mm256_permute2f128_ps::<0x20>(u0, u4));
-                    _mm256_storeu_ps(dptr.add(dst_rs), _mm256_permute2f128_ps::<0x20>(u1, u5));
-                    _mm256_storeu_ps(dptr.add(2 * dst_rs), _mm256_permute2f128_ps::<0x20>(u2, u6));
-                    _mm256_storeu_ps(dptr.add(3 * dst_rs), _mm256_permute2f128_ps::<0x20>(u3, u7));
-                    _mm256_storeu_ps(dptr.add(4 * dst_rs), _mm256_permute2f128_ps::<0x31>(u0, u4));
-                    _mm256_storeu_ps(dptr.add(5 * dst_rs), _mm256_permute2f128_ps::<0x31>(u1, u5));
-                    _mm256_storeu_ps(dptr.add(6 * dst_rs), _mm256_permute2f128_ps::<0x31>(u2, u6));
-                    _mm256_storeu_ps(dptr.add(7 * dst_rs), _mm256_permute2f128_ps::<0x31>(u3, u7));
+                    for k in 0..4 {
+                        _mm256_storeu_ps(
+                            dptr.add(k * dst_rs),
+                            _mm256_permute2f128_ps::<0x20>(u[k], u[k + 4]),
+                        );
+                        _mm256_storeu_ps(
+                            dptr.add((k + 4) * dst_rs),
+                            _mm256_permute2f128_ps::<0x31>(u[k], u[k + 4]),
+                        );
+                    }
                 }
             }
             if i_vec < i1 {
@@ -732,30 +726,20 @@ pub(crate) fn copy_strided_f32_into_slice(src: &[f32], layout: &Layout, out: &mu
     }
     if let Some((batches, cols, rows, src_rs)) = plan.block_transpose_plane() {
         let block = plan.len;
+        let run = |par: bool, b: usize, dst: &mut [f32]| {
+            let sub = &src[plan.start_offset(b * cols * rows)[0]..];
+            if par {
+                transpose_blocks_f32(sub, src_rs, dst, rows, cols, block);
+            } else {
+                transpose_blocks_f32_serial(sub, src_rs, dst, rows, cols, block);
+            }
+        };
         dispatch_batched_planes(
             out,
             batches,
             cols * rows * block,
-            |b, dst| {
-                transpose_blocks_f32(
-                    &src[plan.start_offset(b * cols * rows)[0]..],
-                    src_rs,
-                    dst,
-                    rows,
-                    cols,
-                    block,
-                )
-            },
-            |b, dst| {
-                transpose_blocks_f32_serial(
-                    &src[plan.start_offset(b * cols * rows)[0]..],
-                    src_rs,
-                    dst,
-                    rows,
-                    cols,
-                    block,
-                )
-            },
+            |b, d| run(true, b, d),
+            |b, d| run(false, b, d),
         );
         return;
     }

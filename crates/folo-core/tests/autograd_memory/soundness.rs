@@ -8,7 +8,7 @@ use folo_core::backend::register_backend;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Error, Result, Tensor, autocast, is_grad_enabled, with_no_grad};
 
-use super::{TrackingBackend, UnaryCase, assert_bit_exact, assert_both_bwd_err};
+use super::{TrackingBackend, assert_bit_exact, assert_both_bwd_err};
 
 #[test]
 fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
@@ -23,17 +23,14 @@ fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
         Ok(())
     };
     let mut rng = Rng::seed(1002);
-
-    let (a, b) = (
-        Tensor::randn([4], 1.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([4], 1.0, 0.5, &mut rng).requires_grad_(),
-    );
+    let rg = |sh: &[usize], m: f32, s: f32, r: &mut Rng| Tensor::randn(sh, m, s, r).requires_grad_();
+    let (a, b) = (rg(&[4], 1.0, 0.5, &mut rng), rg(&[4], 1.0, 0.5, &mut rng));
     let y = a.mul(&b)?.sum_all()?;
     with_no_grad(|| b.fill_assign(9.0))?;
     expect_mod("mul backward", y.backward());
     expect_mod("mul backward_consuming", y.backward_consuming());
 
-    let (a, c) = (Tensor::randn([4], 1.0, 0.5, &mut rng).requires_grad_(), Tensor::full([4], 2.0));
+    let (a, c) = (rg(&[4], 1.0, 0.5, &mut rng), Tensor::full([4], 2.0));
     check_saved("mul frozen rhs", a.mul(&c)?, &c, 5.0)?;
 
     for mutate_lhs in [true, false] {
@@ -44,21 +41,20 @@ fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
         expect_mod(if mutate_lhs { "div lhs" } else { "div rhs" }, y.backward());
     }
 
-    let nonlinear: [UnaryCase; 6] = [
-        ("silu", Tensor::silu),
+    for (label, f) in [
+        ("silu", Tensor::silu as fn(&Tensor) -> Result<Tensor>),
         ("gelu", Tensor::gelu),
         ("relu", Tensor::relu),
         ("square", Tensor::square),
         ("exp", Tensor::exp),
         ("tanh", Tensor::tanh),
-    ];
-    for (label, f) in nonlinear {
-        let x = Tensor::randn([4], 0.5, 0.5, &mut rng).requires_grad_();
+    ] {
+        let x = rg(&[4], 0.5, 0.5, &mut rng);
         check_saved(label, f(&x)?, &x, 7.0)?;
     }
 
     // Softmax / log_softmax check output `y`, not input `x`.
-    let x = Tensor::randn([2, 4], 0.0, 1.0, &mut rng).requires_grad_();
+    let x = rg(&[2, 4], 0.0, 1.0, &mut rng);
     let s = x.softmax(-1)?;
     let loss_s = s.mul(&Tensor::ones([2, 4]))?.sum_all()?;
     with_no_grad(|| x.fill_assign(3.0))?;
@@ -66,38 +62,22 @@ fn modified_in_place_remains_sound_for_all_saved_ops() -> Result<()> {
     with_no_grad(|| s.detach().fill_assign(0.0))?;
     expect_mod("softmax output", loss_s.backward());
 
-    let ls = Tensor::randn([2, 4], 0.0, 1.0, &mut rng).requires_grad_().log_softmax(-1)?;
+    let ls = rg(&[2, 4], 0.0, 1.0, &mut rng).log_softmax(-1)?;
     let loss_ls = ls.sum_all()?;
     with_no_grad(|| ls.detach().fill_assign(0.0))?;
     expect_mod("log_softmax output", loss_ls.backward_consuming());
 
-    // MatMul, Conv2d, LayerNorm, GroupNorm, SwiGLU, RoPE2d.
-    let (mx, mw) = (
-        Tensor::randn([2, 4], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([4, 3], 0.0, 1.0, &mut rng).requires_grad_(),
-    );
+    let (mx, mw) = (rg(&[2, 4], 0.0, 1.0, &mut rng), rg(&[4, 3], 0.0, 1.0, &mut rng));
     check_saved("matmul w", mx.matmul(&mw)?, &mw, 1.0)?;
-
-    let (cx, cw) = (
-        Tensor::randn([1, 2, 4, 4], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([2, 2, 3, 3], 0.0, 0.2, &mut rng).requires_grad_(),
-    );
+    let (cx, cw) = (rg(&[1, 2, 4, 4], 0.0, 1.0, &mut rng), rg(&[2, 2, 3, 3], 0.0, 0.2, &mut rng));
     check_saved("conv2d x", cx.conv2d(&cw, None, 1, 1, 1, 1)?, &cx, 1.0)?;
-
-    let (lx, lw) =
-        (Tensor::randn([2, 8], 0.0, 1.0, &mut rng).requires_grad_(), Tensor::ones([8]).requires_grad_());
+    let (lx, lw) = (rg(&[2, 8], 0.0, 1.0, &mut rng), Tensor::ones([8]).requires_grad_());
     check_saved("layer_norm w", lx.layer_norm(Some(&lw), None, 1e-5)?, &lw, 2.0)?;
-
-    let gx = Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut rng).requires_grad_();
+    let gx = rg(&[1, 4, 4, 4], 0.0, 1.0, &mut rng);
     check_saved("group_norm x", gx.group_norm(2, None, None, 1e-5)?, &gx, 2.0)?;
-
-    let (sg, su) = (
-        Tensor::randn([2, 8], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([2, 8], 0.0, 1.0, &mut rng).requires_grad_(),
-    );
+    let (sg, su) = (rg(&[2, 8], 0.0, 1.0, &mut rng), rg(&[2, 8], 0.0, 1.0, &mut rng));
     check_saved("swiglu gate", sg.swiglu(&su)?, &sg, 2.0)?;
-
-    let rx = Tensor::randn([1, 2, 4, 8], 0.0, 1.0, &mut rng).requires_grad_();
+    let rx = rg(&[1, 2, 4, 8], 0.0, 1.0, &mut rng);
     let (ch, sh, cw, sw) =
         (Tensor::ones([2, 2]), Tensor::zeros([2, 2]), Tensor::ones([2, 2]), Tensor::zeros([2, 2]));
     check_saved("rope2d cos_h", rx.rope2d(&ch, &sh, &cw, &sw)?, &ch, 0.5)?;
@@ -148,36 +128,22 @@ fn leaf_requires_grad_toggles_are_sound() -> Result<()> {
 
 #[test]
 fn live_leaf_inplace_dtype_and_device_mutation_rejected() -> Result<()> {
-    let x = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], [4])?.requires_grad_();
-    let (y_scalar, y_view) = (x.add_scalar(1.0)?.sum_all()?, x.reshape([2, 2])?.add_scalar(1.0)?.sum_all()?);
-    x.to_dtype_(DType::F16)?;
-    assert_both_bwd_err(&y_scalar);
-    assert_both_bwd_err(&y_view);
-
-    let (a, b) = (
-        Tensor::from_slice(&[1.0f32, 2.0], [2])?.requires_grad_(),
-        Tensor::from_slice(&[3.0f32, 4.0], [2])?.requires_grad_(),
-    );
-    let y_add = a.add(&b)?.sum_all()?;
-    b.to_dtype_(DType::F16)?;
-    assert_both_bwd_err(&y_add);
-
     let dev = Device::Gpu(58);
-    let (be, _) = TrackingBackend::new(dev, false);
-    register_backend(dev, be)?;
-
-    let x_dev = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], [4])?.requires_grad_();
-    let y_dev_scalar = x_dev.add_scalar(2.0)?.sum_all()?;
-    x_dev.to_device_(dev)?;
-    assert_both_bwd_err(&y_dev_scalar);
-
-    let (a_dev, b_dev) = (
-        Tensor::from_slice(&[1.0f32, 2.0], [2])?.requires_grad_(),
-        Tensor::from_slice(&[3.0f32, 4.0], [2])?.requires_grad_(),
-    );
-    let y_dev_add = a_dev.add(&b_dev)?.sum_all()?;
-    a_dev.to_device_(dev)?;
-    assert_both_bwd_err(&y_dev_add);
+    register_backend(dev, TrackingBackend::new(dev, false).0)?;
+    let leaf =
+        |vals: &[f32]| -> Result<Tensor> { Ok(Tensor::from_slice(vals, [vals.len()])?.requires_grad_()) };
+    for to_dev in [false, true] {
+        let mut_t = |t: &Tensor| if to_dev { t.to_device_(dev) } else { t.to_dtype_(DType::F16) };
+        let x = leaf(&[1.0, 2.0, 3.0, 4.0])?;
+        let (ys, yv) = (x.add_scalar(1.0)?.sum_all()?, x.reshape([2, 2])?.add_scalar(1.0)?.sum_all()?);
+        mut_t(&x)?;
+        assert_both_bwd_err(&ys);
+        assert_both_bwd_err(&yv);
+        let (a, b) = (leaf(&[1.0, 2.0])?, leaf(&[3.0, 4.0])?);
+        let y_add = a.add(&b)?.sum_all()?;
+        mut_t(if to_dev { &a } else { &b })?;
+        assert_both_bwd_err(&y_add);
+    }
     Ok(())
 }
 

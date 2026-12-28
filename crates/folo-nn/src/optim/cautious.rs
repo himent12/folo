@@ -59,29 +59,47 @@ pub(super) fn adamw_cautious_slice(p: &mut [f32], g: &[f32], m: &mut [f32], v: &
     }
 }
 
-/// Zero-allocation CPU cautious coupled-SGD step on contiguous `f32` slices, matching the generic path bitwise.
-pub(super) fn sgd_coupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
+#[inline]
+fn sgd_cautious_slice<const DECOUPLED: bool>(
+    p: &mut [f32],
+    g: &[f32],
+    buf: Option<&mut [f32]>,
+    c: SgdParams,
+) {
     let n = p.len();
     assert_eq!(n, g.len());
     if n == 0 {
         return;
     }
     let has_wd = c.wd != 0.0;
+    let apply_p = |pi: &mut f32, u: f32, ref_g: f32, neg_lr: f32| {
+        let u_m = u * mask_f32(u, ref_g);
+        if DECOUPLED {
+            let decay = if has_wd && (!c.cautious_wd || u_m * *pi > 0.0) { c.wd * *pi } else { 0.0 };
+            *pi += u_m * neg_lr;
+            if has_wd {
+                *pi += -decay;
+            }
+        } else {
+            *pi += u_m * neg_lr;
+        }
+    };
+    let grad_of = |pi: f32, gi: f32| if !DECOUPLED && has_wd { gi + c.wd * pi } else { gi };
     match buf {
         Some(b) if c.mu != 0.0 => {
             assert_eq!(n, b.len());
             let mut active = 0usize;
             for ((&pi, &gi), bi) in p.iter().zip(g).zip(b.iter_mut()) {
-                let d = if has_wd { gi + c.wd * pi } else { gi };
+                let d = grad_of(pi, gi);
                 *bi = c.mu * *bi + d;
                 let u = if c.nesterov { d + c.mu * *bi } else { *bi };
                 active += usize::from(same_sign(u, d));
             }
             let neg_lr = cautious_neg_step(n, active, c.lr);
             for ((pi, &gi), &bi) in p.iter_mut().zip(g).zip(b.iter()) {
-                let d = if has_wd { gi + c.wd * *pi } else { gi };
+                let d = grad_of(*pi, gi);
                 let u = if c.nesterov { d + c.mu * bi } else { bi };
-                *pi += (u * mask_f32(u, d)) * neg_lr;
+                apply_p(pi, u, d, neg_lr);
             }
         }
         _ => {
@@ -89,60 +107,27 @@ pub(super) fn sgd_coupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option<&
                 .iter()
                 .zip(g)
                 .filter(|&(&pi, &gi)| {
-                    let d = if has_wd { gi + c.wd * pi } else { gi };
+                    let d = grad_of(pi, gi);
                     same_sign(d, d)
                 })
                 .count();
             let neg_lr = cautious_neg_step(n, active, c.lr);
             for (pi, &gi) in p.iter_mut().zip(g) {
-                let d = if has_wd { gi + c.wd * *pi } else { gi };
-                *pi += (d * mask_f32(d, d)) * neg_lr;
+                let d = grad_of(*pi, gi);
+                apply_p(pi, d, d, neg_lr);
             }
         }
     }
 }
 
-#[inline]
-fn apply_decoupled_cautious(pi: &mut f32, u: f32, ref_g: f32, neg_lr: f32, has_wd: bool, c: SgdParams) {
-    let u_m = u * mask_f32(u, ref_g);
-    let decay = if has_wd && (!c.cautious_wd || u_m * *pi > 0.0) { c.wd * *pi } else { 0.0 };
-    *pi += u_m * neg_lr;
-    if has_wd {
-        *pi += -decay;
-    }
+/// Zero-allocation CPU cautious coupled-SGD step on contiguous `f32` slices, matching the generic path bitwise.
+pub(super) fn sgd_coupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
+    sgd_cautious_slice::<false>(p, g, buf, c);
 }
 
 /// Zero-allocation CPU cautious decoupled-SGD step on contiguous `f32` slices, matching the generic path bitwise.
 pub(super) fn sgd_decoupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
-    let n = p.len();
-    assert_eq!(n, g.len());
-    if n == 0 {
-        return;
-    }
-    let has_wd = c.wd != 0.0;
-    match buf {
-        Some(b) if c.mu != 0.0 => {
-            assert_eq!(n, b.len());
-            let mut active = 0usize;
-            for (&gi, bi) in g.iter().zip(b.iter_mut()) {
-                *bi = c.mu * *bi + gi;
-                let u = if c.nesterov { gi + c.mu * *bi } else { *bi };
-                active += usize::from(same_sign(u, gi));
-            }
-            let neg_lr = cautious_neg_step(n, active, c.lr);
-            for ((pi, &gi), &bi) in p.iter_mut().zip(g).zip(b.iter()) {
-                let u = if c.nesterov { gi + c.mu * bi } else { bi };
-                apply_decoupled_cautious(pi, u, gi, neg_lr, has_wd, c);
-            }
-        }
-        _ => {
-            let active = g.iter().filter(|&&gi| same_sign(gi, gi)).count();
-            let neg_lr = cautious_neg_step(n, active, c.lr);
-            for (pi, &gi) in p.iter_mut().zip(g) {
-                apply_decoupled_cautious(pi, gi, gi, neg_lr, has_wd, c);
-            }
-        }
-    }
+    sgd_cautious_slice::<true>(p, g, buf, c);
 }
 
 /// Zero-allocation CPU cautious Muon parameter update on contiguous `f32` slices:
@@ -191,14 +176,20 @@ mod tests {
         g.insert(p, Tensor::from_slice(v, p.shape()).unwrap());
         g
     }
+    fn f32s(t: &Tensor) -> Vec<f32> {
+        t.to_vec::<f32>().unwrap()
+    }
     fn bits(t: &Tensor) -> Vec<u32> {
-        t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
+        f32s(t).into_iter().map(f32::to_bits).collect()
     }
     fn param(v: &[f32]) -> Tensor {
         Tensor::from_slice(v, [v.len()]).unwrap().requires_grad_()
     }
     fn grp(p: &Tensor) -> ParamGroup {
         ParamGroup::new("w", vec![("w".into(), p.clone())])
+    }
+    fn step_one(opt: &mut dyn Optimizer, p: &Tensor, g: &[f32]) {
+        opt.step(&grads_for(p, g)).unwrap();
     }
 
     #[test]
@@ -208,15 +199,14 @@ mod tests {
         let mut opt_caut =
             AdamW::new(vec![grp(&p_caut).lr(0.1).momentum(0.9).weight_decay(0.05).cautious(true)]).unwrap();
         let mut opt_std = AdamW::new(vec![grp(&p_std).lr(0.1).momentum(0.9).weight_decay(0.05)]).unwrap();
-        opt_caut.step(&grads_for(&p_caut, &g1)).unwrap();
-        opt_std.step(&grads_for(&p_std, &g1)).unwrap();
+        step_one(&mut opt_caut, &p_caut, &g1);
+        step_one(&mut opt_std, &p_std, &g1);
         assert_eq!(bits(&p_caut), bits(&p_std));
 
-        let p_before = p_caut.to_vec::<f32>().unwrap();
-        let (m0, v0) = opt_caut.moments(0, 0).unwrap();
-        let (m_prev, v_prev) = (m0.to_vec::<f32>().unwrap(), v0.to_vec::<f32>().unwrap());
-        opt_caut.step(&grads_for(&p_caut, &g2)).unwrap();
-        let p_after = p_caut.to_vec::<f32>().unwrap();
+        let (p_before, (m0, v0)) = (f32s(&p_caut), opt_caut.moments(0, 0).unwrap());
+        let (m_prev, v_prev) = (f32s(m0), f32s(v0));
+        step_one(&mut opt_caut, &p_caut, &g2);
+        let p_after = f32s(&p_caut);
         let (b1, b2, eps, lr, wd) = (0.9f64, 0.999f64, 1e-8f64, 0.1f64, 0.05f64);
         let (decay, step_size, bc2_sqrt) =
             ((1.0 - lr * wd) as f32, (lr / (1.0 - b1.powi(2))) as f32, (1.0 - b2.powi(2)).sqrt() as f32);
@@ -237,60 +227,68 @@ mod tests {
         let mut oc = Sgd::new(vec![grp(&p_c).lr(0.1).momentum(0.9).nesterov(false).cautious(true)]).unwrap();
         let mut os = Sgd::new(vec![grp(&p_s).lr(0.1).momentum(0.9).nesterov(false)]).unwrap();
         let (g1, g2) = ([10.0f32, 10.0, 10.0, 1.0], [-0.5f32, -0.5, -0.5, 1.0]);
-        oc.step(&grads_for(&p_c, &g1)).unwrap();
-        os.step(&grads_for(&p_s, &g1)).unwrap();
-        let (bc, bs) = (p_c.to_vec::<f32>().unwrap(), p_s.to_vec::<f32>().unwrap());
-        oc.step(&grads_for(&p_c, &g2)).unwrap();
-        os.step(&grads_for(&p_s, &g2)).unwrap();
-        let (ac, as_) = (p_c.to_vec::<f32>().unwrap(), p_s.to_vec::<f32>().unwrap());
+        step_one(&mut oc, &p_c, &g1);
+        step_one(&mut os, &p_s, &g1);
+        let (bc, bs) = (f32s(&p_c), f32s(&p_s));
+        step_one(&mut oc, &p_c, &g2);
+        step_one(&mut os, &p_s, &g2);
+        let (ac, as_) = (f32s(&p_c), f32s(&p_s));
         let dot = |a: &[f32], b: &[f32]| -> f64 { (0..4).map(|i| (a[i] - b[i]) as f64 * g2[i] as f64).sum() };
         assert!(dot(&bs, &as_) < 0.0 && dot(&bc, &ac) > 0.0 && ac[..3] == bc[..3]);
-        assert!((oc.momentum_buffer(0, 0).unwrap().to_vec::<f32>().unwrap()[0] - 8.5).abs() < 1e-6);
+        assert!((f32s(oc.momentum_buffer(0, 0).unwrap())[0] - 8.5).abs() < 1e-6);
 
         let p_l2 = param(&[10.0, 10.0]);
-        Sgd::new(vec![grp(&p_l2).lr(0.1).momentum(0.5).nesterov(false).weight_decay(1.0).cautious(true)])
-            .unwrap()
-            .step(&grads_for(&p_l2, &[-2.0, -2.0]))
-            .unwrap();
-        assert!(p_l2.to_vec::<f32>().unwrap().iter().all(|&v| (v - 9.2).abs() < 1e-6));
+        step_one(
+            &mut Sgd::new(vec![
+                grp(&p_l2).lr(0.1).momentum(0.5).nesterov(false).weight_decay(1.0).cautious(true),
+            ])
+            .unwrap(),
+            &p_l2,
+            &[-2.0, -2.0],
+        );
+        assert!(f32s(&p_l2).iter().all(|&v| (v - 9.2).abs() < 1e-6));
 
         for (decoupled, want0) in [(false, 1.89f32), (true, 1.79)] {
             let p_nm = param(&[2.0, -3.0]);
-            Sgd::new(vec![
-                grp(&p_nm).lr(0.1).momentum(0.0).weight_decay(0.05).decoupled_wd(decoupled).cautious(true),
-            ])
-            .unwrap()
-            .step(&grads_for(&p_nm, &[1.0, 0.0]))
-            .unwrap();
-            let v = p_nm.to_vec::<f32>().unwrap();
+            step_one(
+                &mut Sgd::new(vec![
+                    grp(&p_nm)
+                        .lr(0.1)
+                        .momentum(0.0)
+                        .weight_decay(0.05)
+                        .decoupled_wd(decoupled)
+                        .cautious(true),
+                ])
+                .unwrap(),
+                &p_nm,
+                &[1.0, 0.0],
+            );
+            let v = f32s(&p_nm);
             assert!((v[0] - want0).abs() < 1e-6 && (v[1] - (-2.985)).abs() < 1e-6);
         }
 
         let p_z = param(&[2.0, -3.0]);
         let mut oz = Sgd::new(vec![grp(&p_z).lr(0.1).momentum(0.9).nesterov(false).cautious(true)]).unwrap();
-        oz.step(&grads_for(&p_z, &[10.0, -10.0])).unwrap();
-        let mid = p_z.to_vec::<f32>().unwrap();
-        oz.step(&grads_for(&p_z, &[-0.1, 0.1])).unwrap();
-        assert_eq!(p_z.to_vec::<f32>().unwrap(), mid);
+        step_one(&mut oz, &p_z, &[10.0, -10.0]);
+        let mid = f32s(&p_z);
+        step_one(&mut oz, &p_z, &[-0.1, 0.1]);
+        assert_eq!(f32s(&p_z), mid);
 
         let (p_tiny, p_nan, p_empty) =
             (param(&[1.0, 1.0]), param(&[1.0, 2.0]), Tensor::zeros([0]).requires_grad_());
-        AdamW::new(vec![grp(&p_tiny).lr(0.1).momentum(0.9).adam(0.999, 1e-30).cautious(true)])
-            .unwrap()
-            .step(&grads_for(&p_tiny, &[1e-25, -1e-25]))
-            .unwrap();
-        let vt = p_tiny.to_vec::<f32>().unwrap();
-        assert!(vt[0] < 1.0 && vt[1] > 1.0);
-        AdamW::new(vec![grp(&p_nan).lr(0.1).cautious(true)])
-            .unwrap()
-            .step(&grads_for(&p_nan, &[f32::NAN, 1.0]))
-            .unwrap();
-        let vn = p_nan.to_vec::<f32>().unwrap();
-        assert!(vn[0].is_nan() && vn[1].is_finite());
-        AdamW::new(vec![grp(&p_empty).lr(0.1).cautious(true)])
-            .unwrap()
-            .step(&grads_for(&p_empty, &[]))
-            .unwrap();
+        for (p, eps, g) in [
+            (&p_tiny, 1e-30, &[1e-25f32, -1e-25][..]),
+            (&p_nan, 1e-8, &[f32::NAN, 1.0]),
+            (&p_empty, 1e-8, &[]),
+        ] {
+            step_one(
+                &mut AdamW::new(vec![grp(p).lr(0.1).momentum(0.9).adam(0.999, eps).cautious(true)]).unwrap(),
+                p,
+                g,
+            );
+        }
+        let (vt, vn) = (f32s(&p_tiny), f32s(&p_nan));
+        assert!(vt[0] < 1.0 && vt[1] > 1.0 && vn[0].is_nan() && vn[1].is_finite());
     }
 
     #[test]
@@ -360,34 +358,36 @@ mod tests {
                 OptimKind::MuSgd => Box::new(MuSgd::new(vec![g]).unwrap()),
             }
         };
-        let p = param(&[1.0, 2.0]);
-        for kind in [OptimKind::AdamW, OptimKind::Sgd, OptimKind::MuSgd] {
+        for (kind, has_bias_group) in
+            [(OptimKind::AdamW, false), (OptimKind::Sgd, false), (OptimKind::MuSgd, true)]
+        {
+            let p = param(&[1.0, 2.0]);
             assert!(!serde_json::to_string(&mk_kind(kind, grp(&p)).contract()).unwrap().contains("cautious"));
-        }
-        for kind in [OptimKind::AdamW, OptimKind::Sgd] {
-            let json = serde_json::to_string(&mk_kind(kind, grp(&p).cautious(true)).contract()).unwrap();
+            let (mut opt1, mut opt2) = if has_bias_group {
+                let w = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0], [2, 2]).unwrap().requires_grad_();
+                let b = param(&[3.0, 4.0]);
+                let mk = |c| -> Box<dyn Optimizer> {
+                    Box::new(
+                        MuSgd::new(vec![
+                            ParamGroup::new("decay", vec![("w".into(), w.clone())]).lr(0.01).cautious(c),
+                            ParamGroup::new("bias", vec![("b".into(), b.clone())]).lr(0.01).cautious(c),
+                        ])
+                        .unwrap(),
+                    )
+                };
+                (mk(true), mk(false))
+            } else {
+                (mk_kind(kind, grp(&p).cautious(true)), mk_kind(kind, grp(&p)))
+            };
+            let json = serde_json::to_string(&opt1.contract()).unwrap();
             assert!(json.contains("\"cautious\":true"));
-            let mut opt2 = mk_kind(kind, grp(&p));
             opt2.apply_contract(&serde_json::from_str::<OptimContract>(&json).unwrap()).unwrap();
-            assert!(opt2.groups()[0].cautious);
+            assert!(opt2.groups().iter().all(|g| g.cautious));
+            if has_bias_group {
+                let bp = opt1.groups()[1].params[0].1.clone();
+                step_one(opt1.as_mut(), &bp, &[1.0, -1.0]);
+                assert_eq!(opt1.step_count(), 1);
+            }
         }
-
-        let w = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0], [2, 2]).unwrap().requires_grad_();
-        let b = param(&[3.0, 4.0]);
-        let mk_mu = |c: bool| {
-            MuSgd::new(vec![
-                ParamGroup::new("decay", vec![("w".into(), w.clone())]).lr(0.01).cautious(c),
-                ParamGroup::new("bias", vec![("b".into(), b.clone())]).lr(0.01).cautious(c),
-            ])
-            .unwrap()
-        };
-        let mut musgd = mk_mu(true);
-        let musgd_json = serde_json::to_string(&musgd.contract()).unwrap();
-        assert!(musgd_json.contains("\"cautious\":true"));
-        let mut musgd2 = mk_mu(false);
-        musgd2.apply_contract(&serde_json::from_str::<OptimContract>(&musgd_json).unwrap()).unwrap();
-        assert!(musgd2.groups()[0].cautious && musgd2.groups()[1].cautious);
-        musgd.step(&grads_for(&musgd.groups()[1].params[0].1, &[1.0, -1.0])).unwrap();
-        assert_eq!(musgd.step_count(), 1);
     }
 }

@@ -11,81 +11,20 @@ use crate::Layout;
 use crate::backend::BinaryOp;
 
 macro_rules! wasm_v {
-    (ty) => {
-        std::arch::wasm32::v128
-    };
-    (splat $x:expr) => {
-        std::arch::wasm32::f32x4_splat($x)
-    };
-    (isplat $x:expr) => {
-        std::arch::wasm32::i32x4_splat($x)
-    };
-    (add $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_add($a, $b)
-    };
-    (sub $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_sub($a, $b)
-    };
-    (mul $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_mul($a, $b)
-    };
-    (abs $a:expr) => {
-        std::arch::wasm32::f32x4_abs($a)
-    };
-    (sign $a:expr) => {
-        std::arch::wasm32::v128_and(std::arch::wasm32::f32x4_splat(-0.0), $a)
-    };
-    (or_sign $a:expr, $s:expr) => {
-        std::arch::wasm32::v128_or($a, $s)
-    };
-    (max_b $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_pmax($b, $a)
-    };
-    (min_b $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_pmin($b, $a)
-    };
-    (ge $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_ge($a, $b)
-    };
-    (lt $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_lt($a, $b)
-    };
-    (eq $a:expr, $b:expr) => {
-        std::arch::wasm32::f32x4_eq($a, $b)
-    };
-    (is_nan $a:expr) => {
-        std::arch::wasm32::f32x4_ne($a, $a)
-    };
-    (select $m:expr, $t:expr, $f:expr) => {
-        std::arch::wasm32::v128_bitselect($t, $f, $m)
-    };
-    (cast_i $a:expr) => {
-        $a
-    };
-    (cast_f $a:expr) => {
-        $a
-    };
-    (iadd $a:expr, $b:expr) => {
-        std::arch::wasm32::i32x4_add($a, $b)
-    };
-    (isub $a:expr, $b:expr) => {
-        std::arch::wasm32::i32x4_sub($a, $b)
-    };
-    (iand $a:expr, $b:expr) => {
-        std::arch::wasm32::v128_and($a, $b)
-    };
-    (ishr $a:expr, $k:literal) => {
-        std::arch::wasm32::i32x4_shr($a, $k)
-    };
-    (ishl $a:expr, $k:literal) => {
-        std::arch::wasm32::i32x4_shl($a, $k)
-    };
-    (itof $a:expr) => {
-        std::arch::wasm32::f32x4_convert_i32x4($a)
-    };
-    (mask_i $m:expr, $val:expr) => {
-        std::arch::wasm32::v128_and($m, std::arch::wasm32::i32x4_splat($val))
-    };
+    (sign $a:expr) => (v128_and(f32x4_splat(-0.0), $a));
+    (or_sign $a:expr, $s:expr) => (v128_or($a, $s));
+    (max_b $a:expr, $b:expr) => (f32x4_pmax($b, $a));
+    (min_b $a:expr, $b:expr) => (f32x4_pmin($b, $a));
+    (eq $a:expr, $b:expr) => (f32x4_eq($a, $b));
+    (is_nan $a:expr) => (f32x4_ne($a, $a));
+    (cast_i $a:expr) => ($a);
+    (cast_f $a:expr) => ($a);
+    (iand $a:expr, $b:expr) => (v128_and($a, $b));
+    (ishr $a:expr, $k:literal) => (i32x4_shr($a, $k));
+    (ishl $a:expr, $k:literal) => (i32x4_shl($a, $k));
+    (itof $a:expr) => (f32x4_convert_i32x4($a));
+    (mask_i $m:expr, $val:expr) => (v128_and($m, i32x4_splat($val)));
+    ($($t:tt)*) => ($crate::cpu::simd_wasm!($($t)*));
 }
 
 define_exp_silu!(

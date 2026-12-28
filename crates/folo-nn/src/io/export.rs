@@ -64,9 +64,26 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
     Ok(out)
 }
 
-/// Write a weights file: `meta` (kind forced to `weights`, checkpoint keys dropped) and every tensor of `model`.
-pub fn save_weights(path: impl AsRef<Path>, meta: &Metadata, model: &dyn Module) -> Result<()> {
-    save_weights_any(path, &FileMetadata::Detect(meta.clone()), model)
+macro_rules! detect_meta_fwd {
+    ($($(#[$m:meta])* pub fn $name:ident($a:ident: $at:ty, meta: &Metadata $(, $p:ident: $pt:ty)*) -> Result<()> => $any:ident($($extra:expr),*);)*) => {
+        $($(#[$m])*
+        pub fn $name($a: $at, meta: &Metadata $(, $p: $pt)*) -> Result<()> {
+            $any($a, &FileMetadata::Detect(meta.clone()) $(, $p)* $(, $extra)*)
+        })*
+    };
+}
+
+detect_meta_fwd! {
+    /// Write a weights file: `meta` (kind forced to `weights`, checkpoint keys dropped) and every tensor of `model`.
+    pub fn save_weights(path: impl AsRef<Path>, meta: &Metadata, model: &dyn Module) -> Result<()> => save_weights_any();
+    /// [`save_weights`] to a writer.
+    pub fn write_weights(w: &mut dyn Write, meta: &Metadata, model: &dyn Module) -> Result<()> => write_weights_any();
+    /// Export a named tensor set: fuse Conv+BN in `F32` unless already fused, cast floats to `dtype`, and write.
+    pub fn export_tensors(path: impl AsRef<Path>, meta: &Metadata, tensors: Vec<(String, Tensor)>, dtype: FloatDType) -> Result<()> => export_tensors_any(true);
+    /// [`export_tensors`] to a writer.
+    pub fn write_export(w: &mut dyn Write, meta: &Metadata, tensors: Vec<(String, Tensor)>, dtype: FloatDType) -> Result<()> => write_export_any(true);
+    /// Export a module's current weights (see [`export_tensors`]).
+    pub fn export_module(path: impl AsRef<Path>, meta: &Metadata, model: &dyn Module, dtype: FloatDType) -> Result<()> => export_module_any(true);
 }
 
 /// Write a weights file for any task: `meta` (kind forced to `weights`, checkpoint keys dropped) and every
@@ -74,11 +91,6 @@ pub fn save_weights(path: impl AsRef<Path>, meta: &Metadata, model: &dyn Module)
 pub fn save_weights_any(path: impl AsRef<Path>, meta: &FileMetadata, model: &dyn Module) -> Result<()> {
     let (m, tensors) = weights_contents_any(meta, model)?;
     safetensors::write_file(path.as_ref(), Some(&m), &tensors)
-}
-
-/// [`save_weights`] to a writer.
-pub fn write_weights(w: &mut dyn Write, meta: &Metadata, model: &dyn Module) -> Result<()> {
-    write_weights_any(w, &FileMetadata::Detect(meta.clone()), model)
 }
 
 /// [`save_weights_any`] to a writer.
@@ -111,16 +123,6 @@ fn weights_contents_any(meta: &FileMetadata, model: &dyn Module) -> Result<FileC
     Ok((m.to_map(), tensors))
 }
 
-/// Export a named tensor set: fuse Conv+BN in `F32` unless already fused, cast floats to `dtype`, and write.
-pub fn export_tensors(
-    path: impl AsRef<Path>,
-    meta: &Metadata,
-    tensors: Vec<(String, Tensor)>,
-    dtype: FloatDType,
-) -> Result<()> {
-    export_tensors_any(path, &FileMetadata::Detect(meta.clone()), tensors, dtype, true)
-}
-
 /// Export a named tensor set for any task: optionally fuse Conv+BN in `F32` (when `fuse` is `true` and the
 /// file is not already fused), cast floats to `dtype`, and write a `weights` file.
 ///
@@ -135,16 +137,6 @@ pub fn export_tensors_any(
 ) -> Result<()> {
     let (m, tensors) = export_contents_any(meta, tensors, dtype, fuse)?;
     safetensors::write_file(path.as_ref(), Some(&m), &tensors)
-}
-
-/// [`export_tensors`] to a writer.
-pub fn write_export(
-    w: &mut dyn Write,
-    meta: &Metadata,
-    tensors: Vec<(String, Tensor)>,
-    dtype: FloatDType,
-) -> Result<()> {
-    write_export_any(w, &FileMetadata::Detect(meta.clone()), tensors, dtype, true)
 }
 
 /// [`export_tensors_any`] to a writer.
@@ -215,16 +207,6 @@ pub(super) fn export_contents_any(
     }
     m.set_dtype(dtype);
     Ok((m.to_map(), tensors))
-}
-
-/// Export a module's current weights (see [`export_tensors`]).
-pub fn export_module(
-    path: impl AsRef<Path>,
-    meta: &Metadata,
-    model: &dyn Module,
-    dtype: FloatDType,
-) -> Result<()> {
-    export_module_any(path, &FileMetadata::Detect(meta.clone()), model, dtype, true)
 }
 
 /// Export a module's current weights for any task (see [`export_tensors_any`]).

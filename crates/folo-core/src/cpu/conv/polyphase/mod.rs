@@ -144,34 +144,15 @@ impl PlanesSrc<'_> {
     fn with_planes<R>(&self, c: usize, hw: usize, f: impl FnOnce(&[&[f32]]) -> R) -> Option<R> {
         match *self {
             Self::Slices(p) => Some(f(p)),
-            Self::Locked { parts, img } if parts.len() == 1 => {
-                let p = parts[0];
-                let guard = p.x.cell().try_read()?;
-                if p.x.cell().write_generation() != p.gen_id {
-                    return None;
-                }
-                let Storage::Cpu(CpuStorage::F32(data)) = &*guard else { return None };
-                let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
-                let end = start.checked_add(p.c.checked_mul(hw)?)?;
-                let slice = data.get(start..end)?;
-                let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
-                for (dst, ch) in planes[..c].iter_mut().zip(slice.chunks_exact(hw)) {
-                    *dst = ch;
-                }
-                Some(f(&planes[..c]))
-            }
             Self::Locked { parts, img } => {
-                let mut cells: SmallVec<[(&StorageCell, u64); 8]> = SmallVec::with_capacity(parts.len());
-                for p in parts {
-                    cells.push((p.x.cell(), p.gen_id));
-                }
+                let cells: SmallVec<[(&StorageCell, u64); 8]> =
+                    parts.iter().map(|p| (p.x.cell().as_ref(), p.gen_id)).collect();
                 with_locked_cells(&cells, |slices| {
                     let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
                     let mut ci = 0;
                     for (p, &data) in parts.iter().zip(slices) {
                         let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
-                        let end = start.checked_add(p.c.checked_mul(hw)?)?;
-                        let slice = data.get(start..end)?;
+                        let slice = data.get(start..start.checked_add(p.c.checked_mul(hw)?)?)?;
                         for ch in slice.chunks_exact(hw) {
                             planes[ci] = ch;
                             ci += 1;
@@ -515,6 +496,23 @@ impl Grid {
             && c.saturating_mul(o) >= 8192
             && blocks2.checked_mul(vlen2).is_some_and(|v| v <= VALL_BUDGET_FLOATS);
 
+        let peaks_ok = || {
+            let mut peak_vals = [0f32; MAX_CH];
+            for (dst, src) in peak_vals[..c].iter_mut().zip(&peaks[..c]) {
+                *dst = f32::from_bits(src.load(Ordering::Relaxed));
+            }
+            filter.in_range(&peak_vals[..c])
+        };
+        let make_blk = |b: usize, tb: usize| {
+            let (t0, t1) = (b * tb, ((b + 1) * tb).min(tiles));
+            TileBlock { ts: Tiles::All(tiles), t0, t1, tb: (t1 - t0).next_multiple_of(NR) }
+        };
+        let o_range = |part: usize, base_s: usize, rem_s: usize| {
+            let s0 = part * base_s + part.min(rem_s);
+            let s1 = s0 + base_s + usize::from(part < rem_s);
+            (s0 * MR, (s1 * MR).min(o))
+        };
+
         if use_two_pass {
             // Pass 1: transform input tiles across `(blocks × cparts)` into shared `vall`.
             let cparts = (2 * threads).div_ceil(blocks2).min(c.div_ceil(8)).max(1);
@@ -529,29 +527,19 @@ impl Grid {
                 let (b, part) = (q / cparts, q % cparts);
                 let ci0 = part * base_c + part.min(rem_c);
                 let ci1 = ci0 + base_c + usize::from(part < rem_c);
-                let t0 = b * tb2;
-                let t1 = (t0 + tb2).min(tiles);
-                let btb = (t1 - t0).next_multiple_of(NR);
-                let blk = TileBlock { ts: Tiles::All(tiles), t0, t1, tb: btb };
-                let ok = planes.with_planes(c, h * w, |ps| {
-                    // SAFETY: `(b, part)` owns rows `ci0..ci1` of every plane inside block `b`'s `vlen2` slice.
-                    unsafe { self.input(ps, ci0..ci1, blk, vptr.0.add(b * vlen2), &peaks) };
-                });
-                if ok.is_none() {
+                let blk = make_blk(b, tb2);
+                if planes
+                    .with_planes(c, h * w, |ps| {
+                        // SAFETY: `(b, part)` owns rows `ci0..ci1` of every plane inside block `b`'s `vlen2` slice.
+                        unsafe { self.input(ps, ci0..ci1, blk, vptr.0.add(b * vlen2), &peaks) };
+                    })
+                    .is_none()
+                {
                     failed.store(true, Ordering::Relaxed);
                 }
             });
 
-            if failed.load(Ordering::Relaxed) {
-                recycle(vall);
-                return false;
-            }
-            // Reject excessive transformed scales before spending Pass 2 on 25 GEMMs + output.
-            let mut peak_vals = [0f32; MAX_CH];
-            for (dst, src) in peak_vals[..c].iter_mut().zip(&peaks[..c]) {
-                *dst = f32::from_bits(src.load(Ordering::Relaxed));
-            }
-            if !filter.in_range(&peak_vals[..c]) {
+            if failed.load(Ordering::Relaxed) || !peaks_ok() {
                 recycle(vall);
                 return false;
             }
@@ -568,22 +556,13 @@ impl Grid {
                     return;
                 }
                 let (b, part) = (q / oparts, q % oparts);
-                let s0 = part * base_s + part.min(rem_s);
-                let s1 = s0 + base_s + usize::from(part < rem_s);
-                let (o0, o1) = (s0 * MR, (s1 * MR).min(o));
-                let mo = o1 - o0;
-                let t0 = b * tb2;
-                let t1 = (t0 + tb2).min(tiles);
-                let btb = (t1 - t0).next_multiple_of(NR);
-                let blk = TileBlock { ts: Tiles::All(tiles), t0, t1, tb: btb };
-                let bvs = plane_stride(c, btb);
-                let v = &vall_ref[b * vlen2..b * vlen2 + STAGES * bvs];
-                let ms = plane_stride(mo, btb);
-                with_scratch(STAGES * ms, |m| {
-                    self.run_gemms(filter, v, o0..o1, btb, m);
+                let (o0, o1) = o_range(part, base_s, rem_s);
+                let blk = make_blk(b, tb2);
+                let v = &vall_ref[b * vlen2..b * vlen2 + STAGES * plane_stride(c, blk.tb)];
+                with_scratch(STAGES * plane_stride(o1 - o0, blk.tb), |m| {
+                    self.run_gemms(filter, v, o0..o1, blk.tb, m);
                     // SAFETY: only this task writes tiles `t0..t1` of output channels `o0..o1`.
-                    let finite = unsafe { self.output(m, &bias[o0..o1], o0, blk, output.0, &direct) };
-                    if !finite {
+                    if !unsafe { self.output(m, &bias[o0..o1], o0, blk, output.0, &direct) } {
                         failed.store(true, Ordering::Relaxed);
                     }
                 });
@@ -604,18 +583,16 @@ impl Grid {
             if failed.load(Ordering::Relaxed) {
                 return;
             }
-            let t0 = block * tb;
-            let t1 = (t0 + tb).min(tiles);
-            let btb = (t1 - t0).next_multiple_of(NR);
-            let blk = TileBlock { ts: Tiles::All(tiles), t0, t1, tb: btb };
-            let bvs = plane_stride(c, btb);
+            let blk = make_blk(block, tb);
             with_scratch(STAGES * (vs + max_ms), |buf| {
-                let (v, m_all) = buf.split_at_mut(STAGES * bvs);
-                let ok = planes.with_planes(c, h * w, |ps| {
-                    // SAFETY: the entire padded block is private to this task.
-                    unsafe { self.input(ps, 0..c, blk, v.as_mut_ptr(), &peaks) };
-                });
-                if ok.is_none() {
+                let (v, m_all) = buf.split_at_mut(STAGES * plane_stride(c, blk.tb));
+                if planes
+                    .with_planes(c, h * w, |ps| {
+                        // SAFETY: the entire padded block is private to this task.
+                        unsafe { self.input(ps, 0..c, blk, v.as_mut_ptr(), &peaks) };
+                    })
+                    .is_none()
+                {
                     failed.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -623,16 +600,11 @@ impl Grid {
                     if failed.load(Ordering::Relaxed) {
                         break;
                     }
-                    let s0 = part * base_s + part.min(rem_s);
-                    let s1 = s0 + base_s + usize::from(part < rem_s);
-                    let (o0, o1) = (s0 * MR, (s1 * MR).min(o));
-                    let mo = o1 - o0;
-                    let ms = plane_stride(mo, btb);
-                    let m = &mut m_all[..STAGES * ms];
-                    self.run_gemms(filter, v, o0..o1, btb, m);
+                    let (o0, o1) = o_range(part, base_s, rem_s);
+                    let m = &mut m_all[..STAGES * plane_stride(o1 - o0, blk.tb)];
+                    self.run_gemms(filter, v, o0..o1, blk.tb, m);
                     // SAFETY: only this task writes tiles `t0..t1` of channels `o0..o1`.
-                    let finite = unsafe { self.output(m, &bias[o0..o1], o0, blk, output.0, &direct) };
-                    if !finite {
+                    if !unsafe { self.output(m, &bias[o0..o1], o0, blk, output.0, &direct) } {
                         failed.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -640,11 +612,7 @@ impl Grid {
             });
         });
 
-        let mut peak_vals = [0f32; MAX_CH];
-        for (dst, src) in peak_vals[..c].iter_mut().zip(&peaks[..c]) {
-            *dst = f32::from_bits(src.load(Ordering::Relaxed));
-        }
-        !failed.load(Ordering::Relaxed) && filter.in_range(&peak_vals[..c])
+        !failed.load(Ordering::Relaxed) && peaks_ok()
     }
 }
 

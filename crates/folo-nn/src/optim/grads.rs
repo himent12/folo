@@ -238,35 +238,29 @@ impl GradAccumulator {
         {
             idxs.into_iter().for_each(|pos| done[pos] = true);
         }
+        let add_cpu_fast = |buf: &Tensor, g: &Tensor| -> Result<()> {
+            g.with_f32_slice(|gs| buf.update_f32(|bs| axpby_slice(bs, gs, 1.0, 1.0)))??;
+            Ok(())
+        };
         if valid_keys.len() == valid_count {
-            let total: usize = pairs
-                .iter()
-                .enumerate()
-                .filter_map(|(pos, &(i, _))| {
-                    if !done[pos] && self.slots[i].valid {
-                        let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-                        is_cpu_fast_pair(buf, g).then(|| buf.numel())
-                    } else {
-                        None
-                    }
-                })
-                .sum();
-            if total >= PAR_THRESHOLD {
-                let mut fast = Vec::new();
-                for (pos, &(i, _)) in pairs.iter().enumerate() {
-                    if !done[pos] && self.slots[i].valid {
-                        let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
-                        if is_cpu_fast_pair(buf, g) {
-                            done[pos] = true;
-                            fast.push((buf, g));
-                        }
+            let (mut total, mut fast) = (0usize, Vec::new());
+            for (pos, &(i, _)) in pairs.iter().enumerate() {
+                if !done[pos] && self.slots[i].valid {
+                    let (buf, g) = (self.slots[i].buf.as_ref().expect("valid"), grad_at(pos));
+                    if is_cpu_fast_pair(buf, g) {
+                        total += buf.numel();
+                        fast.push((pos, buf, g));
                     }
                 }
+            }
+            if total >= PAR_THRESHOLD {
+                for &(pos, _, _) in &fast {
+                    done[pos] = true;
+                }
                 folo_core::cpu::in_pool(|| {
-                    fast.par_iter().try_for_each(|&(buf, g)| -> Result<()> {
+                    fast.par_iter().try_for_each(|&(_, buf, g)| {
                         let _g = no_grad();
-                        g.with_f32_slice(|gs| buf.update_f32(|bs| axpby_slice(bs, gs, 1.0, 1.0)))??;
-                        Ok(())
+                        add_cpu_fast(buf, g)
                     })
                 })?;
             }
@@ -280,7 +274,7 @@ impl GradAccumulator {
                 continue;
             }
             if is_cpu_fast_pair(buf, g) {
-                g.with_f32_slice(|gs| buf.update_f32(|bs| axpby_slice(bs, gs, 1.0, 1.0)))??;
+                add_cpu_fast(buf, g)?;
             } else {
                 buf.add_assign(g)?;
             }
@@ -513,13 +507,13 @@ struct PeakSum {
 }
 
 fn device_peak_and_sum(bufs: &[&Tensor], allow_fallback: bool) -> Result<Option<PeakSum>> {
+    let cat_fallback = |f: &dyn Fn(&Tensor) -> Result<Tensor>| -> Result<Tensor> {
+        let parts = bufs.iter().map(|b| Ok(f(b)?.reshape([1])?)).collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(&parts, 0)?)
+    };
     let peak = match Tensor::norm_partials_many(bufs, NormReduce::AbsMax, None)? {
         Some(p) => p.max_all()?,
-        None if allow_fallback => {
-            let parts =
-                bufs.iter().map(|b| Ok(b.abs()?.max_all()?.reshape([1])?)).collect::<Result<Vec<_>>>()?;
-            Tensor::cat(&parts, 0)?.max_all()?
-        }
+        None if allow_fallback => cat_fallback(&|b| Ok(b.abs()?.max_all()?))?.max_all()?,
         None => return Ok(None),
     };
     let one = peak.ones_like()?;
@@ -528,11 +522,7 @@ fn device_peak_and_sum(bufs: &[&Tensor], allow_fallback: bool) -> Result<Option<
     let sum = match Tensor::norm_partials_many(bufs, NormReduce::ScaledSquares, Some(&h))? {
         Some(p) => p.sum_all()?,
         None if allow_fallback => {
-            let parts = bufs
-                .iter()
-                .map(|b| Ok(b.mul(&h)?.mul(&h)?.square()?.sum_all()?.reshape([1])?))
-                .collect::<Result<Vec<_>>>()?;
-            Tensor::cat(&parts, 0)?.sum_all()?
+            cat_fallback(&|b| Ok(b.mul(&h)?.mul(&h)?.square()?.sum_all()?))?.sum_all()?
         }
         None => return Ok(None),
     };

@@ -280,50 +280,46 @@ impl FoloFile {
         let mut index = HashMap::with_capacity(container.tensors.len());
         for (i, t) in container.tensors.iter().enumerate() {
             let ns = Namespace::of(&t.name);
+            let is_weights = meta.kind() == FileKind::Weights;
             match ns {
                 Namespace::Reserved => warnings.push(format!("ignoring reserved tensor `{}`", t.name)),
                 Namespace::Model => {
                     ensure_err!(valid_segments(&t.name), Metadata, "invalid tensor name `{}`", t.name);
                     check_float_dtype(t)?;
                 }
-                Namespace::Ema => {
-                    ensure_err!(
-                        t.name.contains('.') && valid_segments(&t.name),
-                        Metadata,
-                        "invalid tensor name `{}`",
-                        t.name
-                    );
-                    if meta.kind() == FileKind::Weights {
-                        if meta.fused() || t.name.starts_with("ema.__") {
-                            non_model.push(t.name.as_str());
-                        } else {
-                            check_float_dtype(t)?;
-                        }
-                    }
-                }
                 Namespace::Optim | Namespace::Sched => {
                     ensure_err!(t.name.contains('.'), Metadata, "invalid tensor name `{}`", t.name);
-                    if meta.kind() == FileKind::Weights {
+                    if is_weights {
                         non_model.push(t.name.as_str());
                     }
                 }
-                Namespace::DistillAdapter | Namespace::AuxHead => {
+                Namespace::Ema | Namespace::DistillAdapter | Namespace::AuxHead => {
                     ensure_err!(
                         t.name.contains('.') && valid_segments(&t.name),
                         Metadata,
                         "invalid tensor name `{}`",
                         t.name
                     );
-                    let ns_label = if ns == Namespace::AuxHead { "aux_head" } else { "distill_adapter" };
-                    ensure_err!(
-                        t.dtype.to_core() == Some(DType::F32),
-                        Metadata,
-                        "{ns_label} tensor `{}` is {}, expected F32",
-                        t.name,
-                        t.dtype.as_str()
-                    );
-                    if meta.kind() == FileKind::Weights {
-                        non_model.push(t.name.as_str());
+                    if ns == Namespace::Ema {
+                        if is_weights {
+                            if meta.fused() || t.name.starts_with("ema.__") {
+                                non_model.push(t.name.as_str());
+                            } else {
+                                check_float_dtype(t)?;
+                            }
+                        }
+                    } else {
+                        let ns_label = if ns == Namespace::AuxHead { "aux_head" } else { "distill_adapter" };
+                        ensure_err!(
+                            t.dtype.to_core() == Some(DType::F32),
+                            Metadata,
+                            "{ns_label} tensor `{}` is {}, expected F32",
+                            t.name,
+                            t.dtype.as_str()
+                        );
+                        if is_weights {
+                            non_model.push(t.name.as_str());
+                        }
                     }
                 }
             }

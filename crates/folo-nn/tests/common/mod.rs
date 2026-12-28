@@ -156,6 +156,33 @@ pub fn copy_module(dst: &dyn Module, src: &dyn Module) {
     }
 }
 
+pub fn clone_to_gpu<M: Module>(src: &M, mut dst: M, dev: Device) -> M {
+    copy_module(&dst, src);
+    dst.to_device(dev).unwrap();
+    dst
+}
+
+#[track_caller]
+pub fn assert_all_finite(t: &Tensor, label: &str) {
+    assert!(f32s(t).iter().all(|v| v.is_finite()), "{label}: non-finite values");
+}
+
+#[track_caller]
+pub fn check_gpu_fwd_bwd_parity(
+    yc: &Tensor,
+    yg: &Tensor,
+    xc: &Tensor,
+    xg: &Tensor,
+    fwd_tol: f32,
+    bwd_tol: f32,
+    label: &str,
+) {
+    close_rel(yg, yc, fwd_tol, label);
+    let gc = yc.sum_all().unwrap().backward().unwrap();
+    let gg = yg.sum_all().unwrap().backward().unwrap();
+    close_rel(gg.get(xg).unwrap(), gc.get(xc).unwrap(), bwd_tol, &format!("{label} gx"));
+}
+
 pub fn randomize_bn(bn: &BatchNorm2d, c: usize, rng: &mut Rng) {
     let _g = no_grad();
     bn.weight.copy_from(&Tensor::rand_uniform([c], 0.5, 1.5, rng)).unwrap();

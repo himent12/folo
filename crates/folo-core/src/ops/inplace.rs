@@ -210,29 +210,16 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use crate::cpu::PAR_MIN;
+    use crate::cpu::test_support::{assert_bits_eq, assert_same_slice};
     use crate::ops::test_mock::MockF16Backend;
     use crate::rng::Rng;
     use crate::{DType, Device, Error, Result, Tensor, no_grad};
-
-    fn assert_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
-        assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
-        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-            assert_eq!(
-                g.to_bits(),
-                w.to_bits(),
-                "{ctx}[{i}]: got={g:?} ({:#010x}) want={w:?} ({:#010x})",
-                g.to_bits(),
-                w.to_bits()
-            );
-        }
-    }
 
     #[test]
     fn inplace_updates_and_version_detection() -> Result<()> {
         let (p, g) = (Tensor::ones([2, 3]).requires_grad_(), Tensor::full([3], 0.5));
         assert!(p.sub_assign(&g).is_err());
-        {
-            let _ng = no_grad();
+        crate::with_no_grad(|| -> Result<()> {
             p.sub_assign(&g)?;
             assert_eq!(p.to_vec::<f32>()?, [0.5; 6]);
             p.add_scaled_assign(&Tensor::ones([2, 3]), -0.25)?;
@@ -246,7 +233,8 @@ mod tests {
             p.copy_from(&Tensor::zeros([2, 3]))?;
             assert_eq!(p.to_vec::<f32>()?, [0.; 6]);
             assert!(Tensor::ones([3]).broadcast_to([2, 3])?.fill_assign(1.0).is_err());
-        }
+            Ok(())
+        })?;
         let w = Tensor::ones([3]).requires_grad_();
         let y = w.mul(&w)?.sum_all()?;
         crate::with_no_grad(|| w.sub_assign(&Tensor::ones([3])))?;
@@ -258,113 +246,74 @@ mod tests {
     #[test]
     fn add_into_unique_bit_exact_and_reuses_storage() -> Result<()> {
         let mut rng = Rng::seed(20261226);
-        let qnan_a = f32::from_bits(0x7fc0_0001);
-        let qnan_b = f32::from_bits(0x7fc0_0002);
-        let tiny = f32::from_bits(1);
+        let (qnan_a, qnan_b, tiny) =
+            (f32::from_bits(0x7fc0_0001), f32::from_bits(0x7fc0_0002), f32::from_bits(1));
+        #[rustfmt::skip]
+        let (sy, sx) = (
+            [-0.0, -0.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, qnan_a, 2.5, qnan_a, tiny, -tiny, f32::MAX, -f32::MAX],
+            [-0.0, 0.0, -0.0, 2.0, -3.0, f32::NEG_INFINITY, 1.5, qnan_b, qnan_b, tiny, tiny, f32::MAX, -f32::MAX],
+        );
 
-        // Cover scalar, odd lengths, AVX2 (8), AVX-512 (16), tails, and large (>= PAR_MIN) buffers.
         for n in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33, PAR_MIN + 19] {
             let mut yv: Vec<f32> = (0..n).map(|_| rng.uniform(-5.0, 5.0)).collect();
             let mut xv: Vec<f32> = (0..n).map(|_| rng.uniform(-5.0, 5.0)).collect();
             if n >= 16 {
-                let special_y = [
-                    -0.0,
-                    -0.0,
-                    0.0,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::INFINITY,
-                    qnan_a,
-                    2.5,
-                    qnan_a,
-                    tiny,
-                    -tiny,
-                    f32::MAX,
-                    -f32::MAX,
-                ];
-                let special_x = [
-                    -0.0,
-                    0.0,
-                    -0.0,
-                    2.0,
-                    -3.0,
-                    f32::NEG_INFINITY,
-                    1.5,
-                    qnan_b,
-                    qnan_b,
-                    tiny,
-                    tiny,
-                    f32::MAX,
-                    -f32::MAX,
-                ];
-                yv[..special_y.len()].copy_from_slice(&special_y);
-                xv[..special_x.len()].copy_from_slice(&special_x);
+                yv[..sy.len()].copy_from_slice(&sy);
+                xv[..sx.len()].copy_from_slice(&sx);
             }
-
-            let y = Tensor::from_vec(yv.clone(), [n])?;
-            let x = Tensor::from_vec(xv.clone(), [n])?;
-            let want_yx = y.add(&x)?.to_vec::<f32>()?;
-            let want_xy = x.add(&y)?.to_vec::<f32>()?;
-
-            let ptr_before = y.storage_ptr_id();
-            let ver_before = y.storage_version();
-            let wgen_before = y.cell().write_generation();
+            let (y, x) = (Tensor::from_vec(yv, [n])?, Tensor::from_vec(xv.clone(), [n])?);
+            let (want_yx, want_xy) = (y.add(&x)?.to_vec::<f32>()?, x.add(&y)?.to_vec::<f32>()?);
+            let (ptr, ver, wgen) = (y.storage_ptr_id(), y.storage_version(), y.cell().write_generation());
             let cached_before = y.derived_f32(42, |s| s.first().copied().unwrap_or(0.0))?;
             let f16_before = y.to_f16_cached()?;
-            assert!(y.has_f16_cache(), "n={n}: should populate cached F16 shadow");
-            let out = {
-                let _ng = no_grad();
-                y.add_into_unique(&x)?
-            };
+            assert!(y.has_f16_cache());
+            let out = crate::with_no_grad(|| y.add_into_unique(&x))?;
 
-            assert_eq!(out.storage_ptr_id(), ptr_before, "n={n}: should reuse storage");
-            assert_eq!(out.storage_version(), ver_before + 1, "n={n}: should bump storage version");
-            assert_eq!(out.cell().write_generation(), wgen_before + 1, "n={n}: should bump write_generation");
-            assert!(!out.has_f16_cache(), "n={n}: should invalidate cached F16 shadow");
+            assert_eq!(
+                (
+                    out.storage_ptr_id(),
+                    out.storage_version(),
+                    out.cell().write_generation(),
+                    out.has_f16_cache()
+                ),
+                (ptr, ver + 1, wgen + 1, false),
+                "n={n}"
+            );
             let got = out.to_vec::<f32>()?;
-            assert_bits_eq(&got, &want_yx, &format!("n={n} vs y.add(x)"));
-            for (i, (&g, &w)) in got.iter().zip(&want_xy).enumerate() {
-                if !(g.is_nan() && w.is_nan()) {
-                    assert_eq!(g.to_bits(), w.to_bits(), "n={n}[{i}] vs x.add(y)");
-                }
-            }
-            // Derived and F16 caches on `y` must have been invalidated by the in-place write.
+            assert_bits_eq(&got, &want_yx, &format!("n={n} y+x"));
+            assert_same_slice(&got, &want_xy, &format!("n={n} x+y"));
             let cached_after = out.derived_f32(42, |s| s.first().copied().unwrap_or(0.0))?;
-            assert!(!std::sync::Arc::ptr_eq(&cached_before, &cached_after));
-            assert_eq!(cached_after.to_bits(), got.first().copied().unwrap_or(0.0).to_bits());
+            assert!(
+                !std::sync::Arc::ptr_eq(&cached_before, &cached_after)
+                    && cached_after.to_bits() == got.first().copied().unwrap_or(0.0).to_bits()
+            );
             let f16_after = out.to_f16_cached()?;
-            assert!(!f16_after.same_storage(&f16_before), "n={n}: should rebuild F16 shadow");
-            let got_f16 = f16_after.to_vec::<half::f16>()?;
-            let want_f16 = out.to_dtype(DType::F16)?.to_vec::<half::f16>()?;
-            assert_eq!(got_f16.len(), want_f16.len(), "n={n}: f16 shadow len mismatch");
-            for (i, (&g, &w)) in got_f16.iter().zip(&want_f16).enumerate() {
-                if !(g.is_nan() && w.is_nan()) {
-                    assert_eq!(g.to_bits(), w.to_bits(), "n={n}[{i}] f16 shadow mismatch");
-                }
-            }
-            // `x` must remain completely untouched.
+            assert!(!f16_after.same_storage(&f16_before));
+            let (got_f16, want_f16) =
+                (f16_after.to_vec::<half::f16>()?, out.to_dtype(DType::F16)?.to_vec::<half::f16>()?);
+            assert!(
+                got_f16.len() == want_f16.len()
+                    && got_f16
+                        .iter()
+                        .zip(&want_f16)
+                        .all(|(g, w)| (g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits())
+            );
             assert_bits_eq(&x.to_vec::<f32>()?, &xv, &format!("n={n} x untouched"));
         }
 
-        // Empty multi-dim shape ([2, 0] has zero-stride outer dim) and rank-0 scalar.
         let _ng = no_grad();
-        let e_y = Tensor::zeros([2, 0]);
-        let e_ptr = e_y.storage_ptr_id();
-        let e_out = e_y.add_into_unique(&Tensor::zeros([2, 0]))?;
+        let (e_y, s_y) = (Tensor::zeros([2, 0]), Tensor::scalar(2.5));
+        let (e_ptr, s_ptr) = (e_y.storage_ptr_id(), s_y.storage_ptr_id());
+        let (e_out, s_out) =
+            (e_y.add_into_unique(&Tensor::zeros([2, 0]))?, s_y.add_into_unique(&Tensor::scalar(-0.75))?);
         assert_eq!((e_out.dims(), e_out.storage_ptr_id()), (&[2, 0][..], e_ptr));
-
-        let s_y = Tensor::scalar(2.5);
-        let s_ptr = s_y.storage_ptr_id();
-        let s_out = s_y.add_into_unique(&Tensor::scalar(-0.75))?;
         assert_eq!((s_out.item::<f32>()?, s_out.storage_ptr_id()), (1.75, s_ptr));
 
-        // Contiguous `rhs` with non-zero offset (e.g. C3k2/C2Psa batch-1 channel narrow) still hits fast path.
         let big = Tensor::from_vec((0..16).map(|i| i as f32).collect(), [1, 2, 2, 4])?;
         let rhs_off = big.narrow(1, 1, 1)?;
         assert!(rhs_off.is_contiguous() && rhs_off.layout().offset() == 8);
         let y_off = Tensor::from_vec(vec![100.0f32; 8], [1, 1, 2, 4])?;
-        let y_off_ptr = y_off.storage_ptr_id();
-        let want_off = y_off.add(&rhs_off)?.to_vec::<f32>()?;
+        let (y_off_ptr, want_off) = (y_off.storage_ptr_id(), y_off.add(&rhs_off)?.to_vec::<f32>()?);
         let out_off = y_off.add_into_unique(&rhs_off)?;
         assert_eq!(out_off.storage_ptr_id(), y_off_ptr);
         assert_bits_eq(&out_off.to_vec::<f32>()?, &want_off, "rhs non-zero offset");
@@ -374,292 +323,185 @@ mod tests {
 
     #[test]
     fn add_into_unique_safe_fallbacks() -> Result<()> {
-        let base_y = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let base_x = vec![10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let base_y = [1.0f32, 2., 3., 4., 5., 6.];
+        let base_x = [10.0f32, 20., 30., 40., 50., 60.];
+        let sum_yx = [11.0f32, 22., 33., 44., 55., 66.];
+        let check_alloc =
+            |y: Tensor, x: &Tensor, want: &[f32], keep: Option<(&Tensor, &[f32])>| -> Result<()> {
+                let ptr = y.storage_ptr_id();
+                let out = y.add_into_unique(x)?;
+                assert_ne!(out.storage_ptr_id(), ptr);
+                assert_eq!(out.to_vec::<f32>()?, want);
+                if let Some((k, kw)) = keep {
+                    assert_eq!(k.to_vec::<f32>()?, kw);
+                }
+                Ok(())
+            };
 
-        // 1. Cloned `y` (Arc::strong_count > 1): must allocate and leave clone untouched.
-        {
-            let _ng = no_grad();
-            let y = Tensor::from_slice(&base_y, [2, 3])?;
-            let y_keep = y.clone();
-            let x = Tensor::from_slice(&base_x, [2, 3])?;
-            let ptr = y.storage_ptr_id();
-            let out = y.add_into_unique(&x)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(y_keep.to_vec::<f32>()?, base_y);
-            assert_eq!(out.to_vec::<f32>()?, [11., 22., 33., 44., 55., 66.]);
-        }
+        // 1-3: cloned, detached view, aliased self, non-zero offset, strided self/rhs, broadcasts, requires_grad.
+        crate::with_no_grad(|| -> Result<()> {
+            let (y1, x) = (Tensor::from_slice(&base_y, [2, 3])?, Tensor::from_slice(&base_x, [2, 3])?);
+            let k1 = y1.clone();
+            check_alloc(y1, &x, &sum_yx, Some((&k1, &base_y)))?;
 
-        // 2. Shared view / detached `y` (storage strong_count > 1): must not mutate view.
-        {
-            let _ng = no_grad();
-            let y = Tensor::from_slice(&base_y, [2, 3])?;
-            let y_det = y.detach();
-            let x = Tensor::from_slice(&base_x, [2, 3])?;
-            let ptr = y.storage_ptr_id();
-            let out = y.add_into_unique(&x)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(y_det.to_vec::<f32>()?, base_y);
-            assert_eq!(out.to_vec::<f32>()?, [11., 22., 33., 44., 55., 66.]);
-        }
+            let y2 = Tensor::from_slice(&base_y, [2, 3])?;
+            let k2 = y2.detach();
+            check_alloc(y2, &x, &sum_yx, Some((&k2, &base_y)))?;
 
-        // 3. Aliased `y.add_into_unique(&y_alias)` (same storage cell).
-        {
-            let _ng = no_grad();
-            let y = Tensor::from_slice(&base_y, [2, 3])?;
-            let y_alias = y.detach();
-            let ptr = y.storage_ptr_id();
-            let out = y.add_into_unique(&y_alias)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(y_alias.to_vec::<f32>()?, base_y);
-            assert_eq!(out.to_vec::<f32>()?, [2., 4., 6., 8., 10., 12.]);
-        }
+            let y3 = Tensor::from_slice(&base_y, [2, 3])?;
+            let k3 = y3.detach();
+            check_alloc(y3, &k3, &[2., 4., 6., 8., 10., 12.], Some((&k3, &base_y)))?;
 
-        // 4. Non-zero storage offset on `self` (even when uniquely owned after dropping parent).
-        {
-            let _ng = no_grad();
-            let parent = Tensor::from_slice(&base_y, [2, 3])?;
-            let y = parent.narrow(0, 1, 1)?;
-            drop(parent);
-            assert!(y.is_contiguous() && y.layout().offset() == 3);
-            let ptr = y.storage_ptr_id();
-            let x = Tensor::from_slice(&[10., 20., 30.], [1, 3])?;
-            let out = y.add_into_unique(&x)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(out.to_vec::<f32>()?, [14., 25., 36.]);
-        }
+            let p4 = Tensor::from_slice(&base_y, [2, 3])?;
+            let y4 = p4.narrow(0, 1, 1)?;
+            drop(p4);
+            assert!(y4.is_contiguous() && y4.layout().offset() == 3);
+            check_alloc(y4, &Tensor::from_slice(&[10., 20., 30.], [1, 3])?, &[14., 25., 36.], None)?;
 
-        // 4b. Uniquely owned prefix-narrowed view (`offset == 0`, `storage.len() > numel()`):
-        // must fall back without bumping version/write_gen, clearing caches, or keeping oversized storage.
-        {
-            let _ng = no_grad();
-            let parent = Tensor::from_slice(&base_y, [2, 3])?;
-            let _parent_f16 = parent.to_f16_cached()?;
-            let mut y = parent.narrow(0, 0, 1)?;
-            drop(parent);
-            assert_eq!(y.storage_ref_count(), 1);
-            assert!(y.is_contiguous() && y.layout().offset() == 0);
-            assert_eq!(y.cell().read().len(), 6);
-            assert!(y.has_f16_cache());
-            let cached_before = y.derived_f32(7, |s| s[0])?;
-            let ver_before = y.storage_version();
-            let wgen_before = y.cell().write_generation();
-            let ptr = y.storage_ptr_id();
-            let x = Tensor::from_slice(&[10., 20., 30.], [1, 3])?;
-
-            assert!(!y.try_add_into_unique_in_place(&x));
-            assert_eq!(y.storage_version(), ver_before);
-            assert_eq!(y.cell().write_generation(), wgen_before);
-            assert!(y.has_f16_cache());
-            assert!(std::sync::Arc::ptr_eq(&cached_before, &y.derived_f32(7, |s| s[0])?));
-            assert_eq!(y.to_vec::<f32>()?, [1., 2., 3.]);
-
-            let out = y.add_into_unique(&x)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(out.cell().read().len(), out.numel());
-            assert_eq!(out.storage_version(), 0);
-            assert_eq!(out.to_vec::<f32>()?, [11., 22., 33.]);
-
-            // Empty prefix-narrowed view over oversized storage also falls back to tight storage.
-            let parent_empty = Tensor::from_slice(&base_y, [2, 3])?;
-            let mut y_empty = parent_empty.narrow(0, 0, 0)?;
-            drop(parent_empty);
-            let empty_ptr = y_empty.storage_ptr_id();
-            let x_empty = Tensor::zeros([0, 3]);
-            assert!(!y_empty.try_add_into_unique_in_place(&x_empty));
-            assert_eq!(y_empty.storage_version(), 0);
-            let out_empty = y_empty.add_into_unique(&x_empty)?;
-            assert_ne!(out_empty.storage_ptr_id(), empty_ptr);
-            assert_eq!(out_empty.cell().read().len(), 0);
-        }
-
-        // 5. Strided `self` (transposed, uniquely owned) and strided `rhs`.
-        {
-            let _ng = no_grad();
-            let y_t = Tensor::from_slice(&base_y, [2, 3])?.t()?;
-            let x = Tensor::from_slice(&base_x, [3, 2])?;
-            let ptr = y_t.storage_ptr_id();
-            let want = y_t.add(&x)?.to_vec::<f32>()?;
-            let out = y_t.add_into_unique(&x)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(out.to_vec::<f32>()?, want);
-
-            let y = Tensor::from_slice(&base_y, [3, 2])?;
-            let x_t = Tensor::from_slice(&base_x, [2, 3])?.t()?;
-            let ptr2 = y.storage_ptr_id();
-            let want2 = y.add(&x_t)?.to_vec::<f32>()?;
-            let out2 = y.add_into_unique(&x_t)?;
-            assert_ne!(out2.storage_ptr_id(), ptr2);
-            assert_eq!(out2.to_vec::<f32>()?, want2);
-        }
-
-        // 6. Broadcast shapes (`[2, 3] + [3]` and `[1, 3] + [2, 3]`).
-        {
-            let _ng = no_grad();
-            let y = Tensor::from_slice(&base_y, [2, 3])?;
-            let b = Tensor::from_slice(&[10., 20., 30.], [3])?;
-            let ptr = y.storage_ptr_id();
-            let out = y.add_into_unique(&b)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(out.to_vec::<f32>()?, [11., 22., 33., 14., 25., 36.]);
-
-            let y2 = Tensor::from_slice(&[10., 20., 30.], [1, 3])?;
-            let x2 = Tensor::from_slice(&base_y, [2, 3])?;
-            let ptr2 = y2.storage_ptr_id();
-            let out2 = y2.add_into_unique(&x2)?;
-            assert_ne!(out2.storage_ptr_id(), ptr2);
+            // Prefix-narrowed oversized view (offset == 0, storage.len() > numel()): no mutation on fallback.
+            let p4b = Tensor::from_slice(&base_y, [2, 3])?;
+            let _f16 = p4b.to_f16_cached()?;
+            let mut y4b = p4b.narrow(0, 0, 1)?;
+            drop(p4b);
+            let cached = y4b.derived_f32(7, |s| s[0])?;
+            let (vb, wb, ptr) = (y4b.storage_version(), y4b.cell().write_generation(), y4b.storage_ptr_id());
+            let x3 = Tensor::from_slice(&[10., 20., 30.], [1, 3])?;
+            assert!(
+                !y4b.try_add_into_unique_in_place(&x3)
+                    && (y4b.storage_version(), y4b.cell().write_generation(), y4b.has_f16_cache())
+                        == (vb, wb, true)
+                    && std::sync::Arc::ptr_eq(&cached, &y4b.derived_f32(7, |s| s[0])?)
+            );
+            let out4b = y4b.add_into_unique(&x3)?;
             assert_eq!(
-                (out2.dims(), out2.to_vec::<f32>()?),
+                (
+                    out4b.storage_ptr_id() != ptr,
+                    out4b.cell().read().len(),
+                    out4b.storage_version(),
+                    out4b.to_vec::<f32>()?
+                ),
+                (true, 3, 0, vec![11., 22., 33.])
+            );
+            let pe = Tensor::from_slice(&base_y, [2, 3])?;
+            let mut ye = pe.narrow(0, 0, 0)?;
+            drop(pe);
+            let (eptr, xe) = (ye.storage_ptr_id(), Tensor::zeros([0, 3]));
+            assert!(!ye.try_add_into_unique_in_place(&xe) && ye.storage_version() == 0);
+            let oe = ye.add_into_unique(&xe)?;
+            assert_eq!((oe.storage_ptr_id() != eptr, oe.cell().read().len()), (true, 0));
+
+            let (yt, x32) = (Tensor::from_slice(&base_y, [2, 3])?.t()?, Tensor::from_slice(&base_x, [3, 2])?);
+            let w5a = yt.add(&x32)?.to_vec::<f32>()?;
+            check_alloc(yt, &x32, &w5a, None)?;
+            let (y32, xt) = (Tensor::from_slice(&base_y, [3, 2])?, Tensor::from_slice(&base_x, [2, 3])?.t()?);
+            let w5b = y32.add(&xt)?.to_vec::<f32>()?;
+            check_alloc(y32, &xt, &w5b, None)?;
+
+            check_alloc(
+                Tensor::from_slice(&base_y, [2, 3])?,
+                &Tensor::from_slice(&[10., 20., 30.], [3])?,
+                &[11., 22., 33., 14., 25., 36.],
+                None,
+            )?;
+            let out6b = Tensor::from_slice(&[10., 20., 30.], [1, 3])?
+                .add_into_unique(&Tensor::from_slice(&base_y, [2, 3])?)?;
+            assert_eq!(
+                (out6b.dims(), out6b.to_vec::<f32>()?),
                 (&[2, 3][..], vec![11., 22., 33., 14., 25., 36.])
             );
-        }
 
-        // 7. Grad enabled (even with non-grad leaves) and requires_grad under `no_grad`.
-        {
-            let y = Tensor::from_slice(&base_y, [2, 3])?;
-            let x = Tensor::from_slice(&base_x, [2, 3])?;
-            let ptr = y.storage_ptr_id();
-            let out = y.add_into_unique(&x)?;
-            assert_ne!(out.storage_ptr_id(), ptr);
-            assert_eq!(out.to_vec::<f32>()?, [11., 22., 33., 44., 55., 66.]);
+            check_alloc(Tensor::from_slice(&base_y, [2, 3])?.requires_grad_(), &x, &sum_yx, None)?;
+            check_alloc(Tensor::from_slice(&base_y, [2, 3])?, &x.clone().requires_grad_(), &sum_yx, None)?;
 
-            let yg = Tensor::from_slice(&base_y, [2, 3])?.requires_grad_();
-            let xg = Tensor::from_slice(&base_x, [2, 3])?.requires_grad_();
-            let sum = yg.clone().add_into_unique(&xg)?.sum_all()?;
-            let gs = sum.backward()?;
-            assert_eq!(gs.get(&yg).unwrap().to_vec::<f32>()?, [1.0; 6]);
-            assert_eq!(gs.get(&xg).unwrap().to_vec::<f32>()?, [1.0; 6]);
-
-            let _ng = no_grad();
-            let yr = Tensor::from_slice(&base_y, [2, 3])?.requires_grad_();
-            let xr = Tensor::from_slice(&base_x, [2, 3])?;
-            let ptr_r = yr.storage_ptr_id();
-            assert_ne!(yr.add_into_unique(&xr)?.storage_ptr_id(), ptr_r);
-
-            let yn = Tensor::from_slice(&base_y, [2, 3])?;
-            let xr2 = Tensor::from_slice(&base_x, [2, 3])?.requires_grad_();
-            let ptr_n = yn.storage_ptr_id();
-            assert_ne!(yn.add_into_unique(&xr2)?.storage_ptr_id(), ptr_n);
-        }
-
-        // 8. Non-CPU device and F16 dtype fall back cleanly.
-        {
             let dev = Device::Gpu(51);
             MockF16Backend::register(dev)?;
-            let _ng = no_grad();
-            let y_dev = Tensor::from_slice(&base_y, [2, 3])?.to_device(dev)?;
-            let x_dev = Tensor::from_slice(&base_x, [2, 3])?.to_device(dev)?;
-            let ptr_dev = y_dev.storage_ptr_id();
-            let out_dev = y_dev.add_into_unique(&x_dev)?;
-            assert_ne!(out_dev.storage_ptr_id(), ptr_dev);
-            assert_eq!(out_dev.to_vec::<f32>()?, [11., 22., 33., 44., 55., 66.]);
+            let (yd, xd) = (Tensor::from_slice(&base_y, [2, 3])?.to_device(dev)?, x.to_device(dev)?);
+            check_alloc(yd, &xd, &sum_yx, None)?;
+            let out_f16 = Tensor::from_slice(&base_y, [2, 3])?
+                .to_device(dev)?
+                .to_dtype(DType::F16)?
+                .add_into_unique(&xd.to_dtype(DType::F16)?)?;
+            assert_eq!(
+                (out_f16.dtype(), out_f16.to_dtype(DType::F32)?.to_vec::<f32>()?),
+                (DType::F16, sum_yx.to_vec())
+            );
+            Ok(())
+        })?;
 
-            let y_f16 = Tensor::from_slice(&base_y, [2, 3])?.to_device(dev)?.to_dtype(DType::F16)?;
-            let x_f16 = Tensor::from_slice(&base_x, [2, 3])?.to_device(dev)?.to_dtype(DType::F16)?;
-            let out_f16 = y_f16.add_into_unique(&x_f16)?;
-            assert_eq!(out_f16.dtype(), DType::F16);
-            assert_eq!(out_f16.to_dtype(DType::F32)?.to_vec::<f32>()?, [11., 22., 33., 44., 55., 66.]);
-        }
+        // Grad enabled (even with non-grad leaves) and autograd backward.
+        check_alloc(
+            Tensor::from_slice(&base_y, [2, 3])?,
+            &Tensor::from_slice(&base_x, [2, 3])?,
+            &sum_yx,
+            None,
+        )?;
+        let (yg, xg) = (
+            Tensor::from_slice(&base_y, [2, 3])?.requires_grad_(),
+            Tensor::from_slice(&base_x, [2, 3])?.requires_grad_(),
+        );
+        let gs = yg.clone().add_into_unique(&xg)?.sum_all()?.backward()?;
+        assert_eq!(
+            (gs.get(&yg).unwrap().to_vec::<f32>()?, gs.get(&xg).unwrap().to_vec::<f32>()?),
+            (vec![1.0; 6], vec![1.0; 6])
+        );
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn add_into_unique_fifo_pool_writer_does_not_deadlock() -> Result<()> {
-        let n = PAR_MIN + 64;
-        let lhs = Tensor::full([n], 2.0);
-        let rhs = Tensor::full([n], 1.0);
-        let rhs_writer = rhs.clone();
-        let ptr_before = lhs.storage_ptr_id();
-
-        // FIFO scheduling exposes any Rayon join under `rhs`'s read guard: a queued writer on
-        // `rhs` would run on the same worker before the nested join's remaining chunks.
+    fn add_into_unique_concurrency_and_serial_cutoff() -> Result<()> {
+        // 1. 1-worker FIFO Rayon pool with queued rhs writer does not deadlock.
+        let (lhs, rhs) = (Tensor::full([PAR_MIN + 64], 2.0), Tensor::full([PAR_MIN + 64], 1.0));
+        let (rhs_w, ptr) = (rhs.clone(), lhs.storage_ptr_id());
         #[allow(deprecated)]
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         pool.spawn(move || {
             let (out, ()) = rayon::join(
-                || {
-                    let _ng = no_grad();
-                    lhs.add_into_unique(&rhs).unwrap()
-                },
-                || {
-                    let _ng = no_grad();
-                    rhs_writer.fill_assign(9.0).unwrap();
-                },
+                || crate::with_no_grad(|| lhs.add_into_unique(&rhs).unwrap()),
+                || crate::with_no_grad(|| rhs_w.fill_assign(9.0).unwrap()),
             );
             tx.send((out, rhs)).unwrap();
         });
-        let (out, rhs_after) = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("add_into_unique deadlocked on 1-worker FIFO Rayon pool with queued rhs writer");
-        assert_eq!(out.storage_ptr_id(), ptr_before);
-        let out_vec = out.to_vec::<f32>()?;
-        assert!(out_vec.iter().all(|&v| v == 3.0));
-        let rhs_vec = rhs_after.to_vec::<f32>()?;
-        assert!(rhs_vec.iter().all(|&v| v == 9.0));
-        Ok(())
-    }
+        let (out, rhs_after) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("FIFO deadlock");
+        assert!(
+            out.storage_ptr_id() == ptr
+                && out.to_vec::<f32>()?.iter().all(|&v| v == 3.0)
+                && rhs_after.to_vec::<f32>()?.iter().all(|&v| v == 9.0)
+        );
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn add_into_unique_derived_drop_touching_rhs_does_not_deadlock() -> Result<()> {
+        // 2. Derived cache destructor touching rhs does not deadlock against rhs read guard.
         struct WriteOnDrop(Tensor);
         impl Drop for WriteOnDrop {
             fn drop(&mut self) {
-                let _ng = no_grad();
-                let _ = self.0.fill_assign(5.0);
+                let _ = crate::with_no_grad(|| self.0.fill_assign(5.0));
             }
         }
-
-        let y = Tensor::full([16], 2.0);
-        let x = Tensor::full([16], 1.0);
-        let ptr_before = y.storage_ptr_id();
+        let (y, x) = (Tensor::full([16], 2.0), Tensor::full([16], 1.0));
+        let ptr_y = y.storage_ptr_id();
         let _ = y.derived_f32(99, |_| WriteOnDrop(x.clone()))?;
-        assert_eq!(x.to_vec::<f32>()?, vec![1.0; 16]);
-
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ng = no_grad();
-            let out = y.add_into_unique(&x).unwrap();
+            let out = crate::with_no_grad(|| y.add_into_unique(&x).unwrap());
             tx.send((out.storage_ptr_id(), out.to_vec::<f32>().unwrap(), x.to_vec::<f32>().unwrap()))
                 .unwrap();
         });
-        let (ptr_after, got, x_after) = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("derived cache destructor deadlocked against rhs read guard");
-        assert_eq!(ptr_after, ptr_before);
-        assert_eq!(x_after, vec![5.0; 16]);
-        assert_eq!(got, vec![7.0; 16]);
-        Ok(())
-    }
+        let (ptr_a, got, x_after) =
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("drop deadlock");
+        assert_eq!((ptr_a, x_after, got), (ptr_y, vec![5.0; 16], vec![7.0; 16]));
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn add_into_unique_respects_multithread_serial_cutoff() -> Result<()> {
+        // 3. Multi-thread serial cutoff: 1 thread reuses storage, 2 threads allocate parallel add.
         let n = Tensor::INPLACE_UNIQUE_SERIAL_MAX + 64;
-        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let multi = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-
-        let (ptr_before_1, out_1) = single.install(|| {
-            let _ng = no_grad();
-            let lhs = Tensor::full([n], 2.0);
-            let rhs = Tensor::full([n], 3.0);
-            let ptr = lhs.storage_ptr_id();
-            (ptr, lhs.add_into_unique(&rhs).unwrap())
-        });
-        assert_eq!(out_1.storage_ptr_id(), ptr_before_1);
-        assert_eq!(out_1.to_vec::<f32>()?[n - 1], 5.0);
-
-        let (ptr_before_2, out_2) = multi.install(|| {
-            let _ng = no_grad();
-            let lhs = Tensor::full([n], 2.0);
-            let rhs = Tensor::full([n], 3.0);
-            let ptr = lhs.storage_ptr_id();
-            (ptr, lhs.add_into_unique(&rhs).unwrap())
-        });
-        assert_ne!(out_2.storage_ptr_id(), ptr_before_2);
-        assert_eq!(out_2.to_vec::<f32>()?[n - 1], 5.0);
+        for (threads, expect_reuse) in [(1, true), (2, false)] {
+            let p = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let (reused, last) = p.install(|| {
+                let (l, r) = (Tensor::full([n], 2.0), Tensor::full([n], 3.0));
+                let ptr = l.storage_ptr_id();
+                let o = crate::with_no_grad(|| l.add_into_unique(&r).unwrap());
+                (o.storage_ptr_id() == ptr, o.to_vec::<f32>().unwrap()[n - 1])
+            });
+            assert_eq!((reused, last), (expect_reuse, 5.0));
+        }
         Ok(())
     }
 }

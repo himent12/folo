@@ -191,34 +191,17 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
     bad_c.muon_depthwise = vec!["head.cls.p3.tall.conv.weight".into()];
     assert!(geo_run.opt.apply_contract(&bad_c).is_err());
 
+    let mk_lin_opt = |gs, geo| MuSgd::with_ortho_and_geo(gs, MuSgdWeights::default(), MuonOrtho::Polar4, geo);
     let lin = Tensor::randn([8, 4], 0.0, 0.1, &mut Rng::seed(26)).requires_grad_();
-    let mut opt = MuSgd::with_ortho_and_geo(
-        vec![ParamGroup::new("decay", vec![("fc.weight".into(), lin.clone())])],
-        MuSgdWeights::default(),
-        MuonOrtho::Polar4,
-        MuonGeoMode::Geo,
-    )
-    .unwrap();
+    let mut opt =
+        mk_lin_opt(vec![ParamGroup::new("decay", vec![("fc.weight".into(), lin.clone())])], MuonGeoMode::Geo)
+            .unwrap();
     let mut bc = opt.contract();
     bc.muon_depthwise = vec!["fc.weight".into()];
     assert!(opt.apply_contract(&bc).is_err());
     let bad_dw = ParamGroup::new("decay", vec![("fc.weight".into(), lin)]).with_depthwise(vec![true]);
-    assert!(
-        MuSgd::with_ortho_and_geo(
-            vec![bad_dw.clone()],
-            MuSgdWeights::default(),
-            MuonOrtho::Polar4,
-            MuonGeoMode::Geo
-        )
-        .is_err()
-    );
-    let mut leg_opt = MuSgd::with_ortho_and_geo(
-        vec![bad_dw],
-        MuSgdWeights::default(),
-        MuonOrtho::Polar4,
-        MuonGeoMode::Legacy,
-    )
-    .unwrap();
+    assert!(mk_lin_opt(vec![bad_dw.clone()], MuonGeoMode::Geo).is_err());
+    let mut leg_opt = mk_lin_opt(vec![bad_dw], MuonGeoMode::Legacy).unwrap();
     assert!(leg_opt.set_geo_mode(MuonGeoMode::Geo).is_err() && leg_opt.geo_mode() == MuonGeoMode::Legacy);
 
     for (geo, plain) in [(MuonGeoMode::Legacy, false), (MuonGeoMode::Geo, true)] {
@@ -234,13 +217,7 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
     save(&leg_src, &lpath);
     let model = net_geo(&mut Rng::seed(92));
     let mut ema = ModelEma::new(net_geo(&mut Rng::seed(192)), &model).unwrap();
-    let mut opt = MuSgd::with_ortho_and_geo(
-        boosted_groups(&model),
-        MuSgdWeights::default(),
-        MuonOrtho::Polar4,
-        MuonGeoMode::Legacy,
-    )
-    .unwrap();
+    let mut opt = mk_lin_opt(boosted_groups(&model), MuonGeoMode::Legacy).unwrap();
     ModelFile::open(&lpath).unwrap().resume(&model, &mut opt, Some(&mut ema), Some(classes(3))).unwrap();
     opt.set_geo_mode(MuonGeoMode::Geo).unwrap();
     assert_eq!(opt.contract().muon_depthwise, vec!["head.cls.p3.dw0.weight".to_string()]);
@@ -255,8 +232,9 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
         (
             &|o| {
                 o["type"] = "sgd".into();
-                o.as_object_mut().unwrap().remove("muon_ortho");
-                o.as_object_mut().unwrap().remove("muon_depthwise");
+                for k in ["muon_ortho", "muon_depthwise"] {
+                    o.as_object_mut().unwrap().remove(k);
+                }
             },
             "muon_geo",
         ),
@@ -317,8 +295,9 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
         (
             &(|o: &mut serde_json::Value| {
                 o["type"] = "sgd".into();
-                o.as_object_mut().unwrap().remove("musgd");
-                o.as_object_mut().unwrap().remove("muon_ortho");
+                for k in ["musgd", "muon_ortho"] {
+                    o.as_object_mut().unwrap().remove(k);
+                }
             }) as &dyn Fn(&mut serde_json::Value),
             "muon_norm",
         ),

@@ -704,34 +704,30 @@ impl Backend for CpuBackend {
             let (yd, gd) = (contiguous_f32(&y, "softmax_backward")?, contiguous_f32(&grad, "softmax_backward")?);
             Ok(f32_storage(softmax::softmax_backward(&yd, &gd, reduce::split3(y.shape().dims(), dim), log)))
         }
-        fn layer_norm(&self, x: View<'_>, weight: Option<View<'_>>, bias: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage, Storage)> {
+        fn layer_norm(&self, x: View<'_>, w: Option<View<'_>>, b: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage, Storage)> {
             let op = "layer_norm";
-            let (outer, d) = check_norm_views(op, &x, None, [weight.as_ref(), bias.as_ref()], [None, None])?;
+            let (outer, d) = check_norm_views(op, &x, None, [w.as_ref(), b.as_ref()], [None, None])?;
             check_eps(op, eps)?;
-            let (xd, wd, bd) = (contiguous_f32(&x, op)?, opt_contig(weight, op)?, opt_contig(bias, op)?);
-            let (y, m, r) = norm::layer_norm(&xd, wd.as_deref(), bd.as_deref(), outer, d, eps);
+            let (y, m, r) = norm::layer_norm(&contiguous_f32(&x, op)?, opt_contig(w, op)?.as_deref(), opt_contig(b, op)?.as_deref(), outer, d, eps);
             Ok((f32_storage(y), f32_storage(m), f32_storage(r)))
         }
-        fn layer_norm_backward(&self, x: View<'_>, grad: View<'_>, weight: Option<View<'_>>, mean: View<'_>, rstd: View<'_>, need_weight: bool, need_bias: bool) -> Result<(Storage, Option<Storage>, Option<Storage>)> {
+        fn layer_norm_backward(&self, x: View<'_>, g: View<'_>, w: Option<View<'_>>, m: View<'_>, r: View<'_>, nw: bool, nb: bool) -> Result<(Storage, Option<Storage>, Option<Storage>)> {
             let op = "layer_norm_backward";
-            let (outer, d) = check_norm_views(op, &x, Some(&grad), [weight.as_ref(), None], [Some(&mean), Some(&rstd)])?;
-            let (xd, gd, md, rd, wd) = (contiguous_f32(&x, op)?, contiguous_f32(&grad, op)?, contiguous_f32(&mean, op)?, contiguous_f32(&rstd, op)?, opt_contig(weight, op)?);
-            let (dx, dw, db) = norm::layer_norm_backward(&xd, &gd, wd.as_deref(), &md, &rd, outer, d, need_weight, need_bias);
+            let (outer, d) = check_norm_views(op, &x, Some(&g), [w.as_ref(), None], [Some(&m), Some(&r)])?;
+            let (dx, dw, db) = norm::layer_norm_backward(&contiguous_f32(&x, op)?, &contiguous_f32(&g, op)?, opt_contig(w, op)?.as_deref(), &contiguous_f32(&m, op)?, &contiguous_f32(&r, op)?, outer, d, nw, nb);
             Ok((f32_storage(dx), dw.map(f32_storage), db.map(f32_storage)))
         }
-        fn rms_norm(&self, x: View<'_>, weight: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage)> {
+        fn rms_norm(&self, x: View<'_>, w: Option<View<'_>>, eps: f32) -> Result<(Storage, Storage)> {
             let op = "rms_norm";
-            let (outer, d) = check_norm_views(op, &x, None, [weight.as_ref(), None], [None, None])?;
+            let (outer, d) = check_norm_views(op, &x, None, [w.as_ref(), None], [None, None])?;
             check_eps(op, eps)?;
-            let (xd, wd) = (contiguous_f32(&x, op)?, opt_contig(weight, op)?);
-            let (y, r) = norm::rms_norm(&xd, wd.as_deref(), outer, d, eps);
+            let (y, r) = norm::rms_norm(&contiguous_f32(&x, op)?, opt_contig(w, op)?.as_deref(), outer, d, eps);
             Ok((f32_storage(y), f32_storage(r)))
         }
-        fn rms_norm_backward(&self, x: View<'_>, grad: View<'_>, weight: Option<View<'_>>, rstd: View<'_>, need_weight: bool) -> Result<(Storage, Option<Storage>)> {
+        fn rms_norm_backward(&self, x: View<'_>, g: View<'_>, w: Option<View<'_>>, r: View<'_>, nw: bool) -> Result<(Storage, Option<Storage>)> {
             let op = "rms_norm_backward";
-            let (outer, d) = check_norm_views(op, &x, Some(&grad), [weight.as_ref(), None], [None, Some(&rstd)])?;
-            let (xd, gd, rd, wd) = (contiguous_f32(&x, op)?, contiguous_f32(&grad, op)?, contiguous_f32(&rstd, op)?, opt_contig(weight, op)?);
-            let (dx, dw) = norm::rms_norm_backward(&xd, &gd, wd.as_deref(), &rd, outer, d, need_weight);
+            let (outer, d) = check_norm_views(op, &x, Some(&g), [w.as_ref(), None], [None, Some(&r)])?;
+            let (dx, dw) = norm::rms_norm_backward(&contiguous_f32(&x, op)?, &contiguous_f32(&g, op)?, opt_contig(w, op)?.as_deref(), &contiguous_f32(&r, op)?, outer, d, nw);
             Ok((f32_storage(dx), dw.map(f32_storage)))
         }
         fn conv2d(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams) -> Result<Storage> { conv_forward(&[x], w, bias, p, None, false, None, false) }
@@ -850,12 +846,10 @@ impl Backend for CpuBackend {
             return Ok(());
         }
         macro_rules! go {
-            ($($v:ident),*) => {
-                match (d, s) {
-                    $((CpuStorage::$v(d), CpuStorage::$v(s)) => elementwise::copy_into(d, dst_layout, s, src.layout),)*
-                    (d, s) => return Err(Error::DTypeMismatch { op: "copy_into", expected: d.dtype(), got: s.dtype() }),
-                }
-            };
+            ($($v:ident),*) => (match (d, s) {
+                $((CpuStorage::$v(d), CpuStorage::$v(s)) => elementwise::copy_into(d, dst_layout, s, src.layout),)*
+                (d, s) => return Err(Error::DTypeMismatch { op: "copy_into", expected: d.dtype(), got: s.dtype() }),
+            });
         }
         go!(F32, F16, U8, U32, I64);
         Ok(())
@@ -933,10 +927,12 @@ fn conv_forward(
         let epi = (bd.is_some() || act.is_some()).then_some(gemm::BiasAct { bias: bd.as_deref(), act });
         let input = conv::ConvInput { parts: &parts };
         if inference && allow_wino4 && conv::uses_winograd4(&g) {
-            let u = w.derived(derived_key("winograd f(4x4, 3x3)", w.layout), || {
-                conv::try_transform_weights4(&wd, o, c)
-            });
-            if let Some(u) = u.as_deref() {
+            if let Some(u) = w
+                .derived(derived_key("winograd f(4x4, 3x3)", w.layout), || {
+                    conv::try_transform_weights4(&wd, o, c)
+                })
+                .as_deref()
+            {
                 match sites {
                     Some(at) => conv::winograd4_forward_at(
                         input,

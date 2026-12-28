@@ -222,13 +222,6 @@ impl CustomMetadata {
         parse_format(&mut extra)?;
         let task = TaskKind::parse(&take_req(&mut extra, "folo.task")?)?;
         ensure_err!(!task.is_detect(), Metadata, "folo.task is `detect`; use Metadata for detection files");
-        for forbidden in ["folo.classes", "folo.imgsz"] {
-            ensure_err!(
-                !extra.contains_key(forbidden),
-                Metadata,
-                "`{forbidden}` is not allowed on non-detection task `{task}`"
-            );
-        }
         let kind = parse_kind(&mut extra)?;
         let arch = take_req(&mut extra, "folo.arch")?;
         let config: Value = parse_json("folo.config", &take_req(&mut extra, "folo.config")?)?;
@@ -285,29 +278,11 @@ pub enum FileMetadata {
 }
 
 macro_rules! delegate_meta {
-    ($( $(#[$attr:meta])* $vis:vis fn $name:ident(&self) -> $ret:ty { |$m:ident| $body:expr } )*) => {
-        $(
-            $(#[$attr])*
-            $vis fn $name(&self) -> $ret {
-                match self {
-                    Self::Detect($m) => $body,
-                    Self::Custom($m) => $body,
-                }
-            }
-        )*
+    ($($(#[$attr:meta])* $vis:vis fn $name:ident(&self) -> $ret:ty { |$m:ident| $body:expr })*) => {
+        $($(#[$attr])* $vis fn $name(&self) -> $ret { match self { Self::Detect($m) => $body, Self::Custom($m) => $body } })*
     };
-}
-
-macro_rules! delegate_meta_mut {
-    ($( $vis:vis fn $name:ident(&mut self, $arg:ident: $ty:ty) { |$m:ident| $body:expr } )*) => {
-        $(
-            $vis fn $name(&mut self, $arg: $ty) {
-                match self {
-                    Self::Detect($m) => $body,
-                    Self::Custom($m) => $body,
-                }
-            }
-        )*
+    (mut $($vis:vis fn $name:ident(&mut self, $arg:ident: $ty:ty) { |$m:ident| $body:expr })*) => {
+        $($vis fn $name(&mut self, $arg: $ty) { match self { Self::Detect($m) => $body, Self::Custom($m) => $body } })*
     };
 }
 
@@ -369,7 +344,8 @@ impl FileMetadata {
         pub fn extra(&self) -> &BTreeMap<String, String> { |m| &m.extra }
     }
 
-    delegate_meta_mut! {
+    delegate_meta! {
+        mut
         pub(crate) fn set_kind(&mut self, kind: FileKind) { |m| m.kind = kind }
         pub(crate) fn set_fused(&mut self, fused: bool) { |m| m.fused = fused }
         pub(crate) fn set_dtype(&mut self, dtype: FloatDType) { |m| m.dtype = dtype }

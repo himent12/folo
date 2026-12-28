@@ -527,12 +527,14 @@ unsafe fn dense_output(
                     let [y0, y1, y2, y3] = at8!(std::array::from_fn(|i| sm[i][r]));
                     // A zero product is zero for finite pixels and NaN for either
                     // infinity or NaN. OR combines the four rows before the lane test.
-                    let check = _mm256_fmadd_ps(
-                        y3,
-                        zero,
-                        _mm256_fmadd_ps(y2, zero, _mm256_fmadd_ps(y1, zero, _mm256_mul_ps(y0, zero))),
+                    nf = _mm256_or_ps(
+                        nf,
+                        _mm256_fmadd_ps(
+                            y3,
+                            zero,
+                            _mm256_fmadd_ps(y2, zero, _mm256_fmadd_ps(y1, zero, _mm256_mul_ps(y0, zero))),
+                        ),
                     );
-                    nf = _mm256_or_ps(nf, check);
                     let interleaved = interleave8([y0, y1, y2, y3]);
                     for (j, x) in interleaved.into_iter().enumerate() {
                         let y = crate::cpu::gemm::apply_bias_act_avx2(x, act, bv);
@@ -600,23 +602,17 @@ unsafe fn output_transform_avx2(
             }
         },
         h_simd: |sm_r, len, out_len, row_dst, y, bad, direct_done, k, oc| {
-            let (bias_val, act) = (epi.and_then(|e| e.bias).map_or(0.0, |b| b[oc]), epi.and_then(|e| e.act));
-            let (add_bias, vb) = (act == Some(UnaryOp::Silu) || bias_val != 0.0, _mm256_set1_ps(bias_val));
+            let (act, bv) = dense_epi(epi, oc);
             macro_rules! store_vs {
                 ($vs:expr) => {{
-                    let (mut vs, off) = ($vs, 4 * *k);
+                    let (vs, off) = ($vs, 4 * *k);
                     let span = 8 * vs.len();
                     if fast_epi && off + span <= out_len {
-                        for (i, v) in vs.iter_mut().enumerate() {
-                            if add_bias {
-                                *v = _mm256_add_ps(*v, vb);
-                            }
-                            *v = match act {
-                                Some(UnaryOp::Silu) => crate::cpu::elementwise::silu8(*v),
-                                Some(UnaryOp::Relu) => _mm256_max_ps(*v, zero),
-                                _ => *v,
-                            };
-                            _mm256_storeu_ps(row_dst.add(off + 8 * i), *v);
+                        for (i, v) in vs.into_iter().enumerate() {
+                            _mm256_storeu_ps(
+                                row_dst.add(off + 8 * i),
+                                crate::cpu::gemm::apply_bias_act_avx2(v, act, bv),
+                            );
                         }
                         *direct_done = off + span;
                     } else {

@@ -193,76 +193,51 @@ pub(crate) fn gemm_rows<A: Operand>(
                             // task owns both complete panels starting at `j - j0` in the tile.
                             unsafe {
                                 let c_pair = ct.add(j - j0);
+                                macro_rules! run_pair {
+                                    ($b_pair:expr) => {
+                                        if let Some(ar) = sb.ain {
+                                            super::pair::run::<1, false>(
+                                                kc,
+                                                |i, mr| ar.panel(i, mr, sb.s0 + kb),
+                                                i0..i1,
+                                                $b_pair,
+                                                c_pair,
+                                                ldc,
+                                                acc,
+                                                epi,
+                                            );
+                                        } else {
+                                            debug_assert!(i0.is_multiple_of(MR));
+                                            let pa_base = sb.pa.as_ptr();
+                                            super::pair::run::<MR, false>(
+                                                kc,
+                                                |i, _| {
+                                                    let start = pa_base.add((i / MR) * MR * sb.ksz + kb * MR);
+                                                    std::array::from_fn(|r| start.add(r))
+                                                },
+                                                i0..i1,
+                                                $b_pair,
+                                                c_pair,
+                                                ldc,
+                                                acc,
+                                                epi,
+                                            );
+                                        }
+                                    };
+                                }
                                 if pack {
                                     let ps = b_panel_stride(kc);
                                     debug_assert!(panel.len() >= 2 * ps);
                                     gather(rows, j, NR, &mut panel[..kc * NR]);
                                     gather(rows, j + NR, NR, &mut panel[ps..ps + kc * NR]);
-                                    let first = panel.as_ptr();
-                                    let second = panel.as_ptr().add(ps);
-                                    let b_pair = |p| (first.add(p * NR), second.add(p * NR));
-                                    if let Some(ar) = sb.ain {
-                                        super::pair::run::<1, false>(
-                                            kc,
-                                            |i, mr| ar.panel(i, mr, sb.s0 + kb),
-                                            i0..i1,
-                                            b_pair,
-                                            c_pair,
-                                            ldc,
-                                            acc,
-                                            epi,
-                                        );
-                                    } else {
-                                        debug_assert!(i0.is_multiple_of(MR));
-                                        let pa_base = sb.pa.as_ptr();
-                                        super::pair::run::<MR, false>(
-                                            kc,
-                                            |i, _| {
-                                                let start = pa_base.add((i / MR) * MR * sb.ksz + kb * MR);
-                                                std::array::from_fn(|r| start.add(r))
-                                            },
-                                            i0..i1,
-                                            b_pair,
-                                            c_pair,
-                                            ldc,
-                                            acc,
-                                            epi,
-                                        );
-                                    }
+                                    let (first, second) = (panel.as_ptr(), panel.as_ptr().add(ps));
+                                    run_pair!(|p| (first.add(p * NR), second.add(p * NR)));
                                 } else {
                                     let rptr = rows.as_ptr();
-                                    let b_pair = |p| {
+                                    run_pair!(|p| {
                                         let bp = (*rptr.add(p)).add(j);
                                         (bp, bp.add(NR))
-                                    };
-                                    if let Some(ar) = sb.ain {
-                                        super::pair::run::<1, false>(
-                                            kc,
-                                            |i, mr| ar.panel(i, mr, sb.s0 + kb),
-                                            i0..i1,
-                                            b_pair,
-                                            c_pair,
-                                            ldc,
-                                            acc,
-                                            epi,
-                                        );
-                                    } else {
-                                        debug_assert!(i0.is_multiple_of(MR));
-                                        let pa_base = sb.pa.as_ptr();
-                                        super::pair::run::<MR, false>(
-                                            kc,
-                                            |i, _| {
-                                                let start = pa_base.add((i / MR) * MR * sb.ksz + kb * MR);
-                                                std::array::from_fn(|r| start.add(r))
-                                            },
-                                            i0..i1,
-                                            b_pair,
-                                            c_pair,
-                                            ldc,
-                                            acc,
-                                            epi,
-                                        );
-                                    }
+                                    });
                                 }
                             }
                             j += 2 * NR;
