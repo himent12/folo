@@ -13,24 +13,18 @@ import numpy as np
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import read_json  # noqa: E402
+from _common import add_args, read_json  # noqa: E402
 import packing  # noqa: E402
 
 MAX_SMEM_K, _KERNEL, nbits = 12287, None, packing.nbits
 
 
-def _cupy():
-    import cupy as cp
-    return cp
+def _cupy(): import cupy as cp; return cp
 
 
 def _ndtri(x):
-    try:
-        from scipy.special import ndtri
-        return ndtri(x)
-    except ModuleNotFoundError:
-        norm = statistics.NormalDist()
-        return np.array([norm.inv_cdf(float(p)) for p in x], dtype=np.float32)
+    try: from scipy.special import ndtri; return ndtri(x)
+    except ModuleNotFoundError: return np.array([statistics.NormalDist().inv_cdf(float(p)) for p in x], dtype=np.float32)
 
 
 def load(path: Path, observations: Path):
@@ -165,7 +159,7 @@ def fit(src, observations, dest, lean=False):
         if nano and not json.loads(meta["folo.config"]).get("compact_box"): raise ValueError("--lean requires the compact box head for FOLO-n")
         name = "nano.json" if nano else "lean.json"
         plan = read_json(Path(__file__).with_name(name))
-        expected = {k for k, v in weights.items() if v.ndim in (2, 4) and v.size >= 4096 and not packing.is_depthwise(v) and not k.startswith("head.fdr.")}
+        expected = {k for k, v in weights.items() if packing.nbits(k, v, False) < 16}
         if plan.keys() != expected or any(b not in range(3, 9) for b in plan.values()):
             raise ValueError(f"weight layout or bit count disagrees with {name}")
     state = {}
@@ -188,9 +182,8 @@ def fit(src, observations, dest, lean=False):
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    for arg in ("weights", "observations", "output"): p.add_argument(arg, type=Path)
-    p.add_argument("--lean", action="store_true", help="use the smaller allocation for compact FOLO-n or FOLO2-s")
+    p = add_args(argparse.ArgumentParser(description=__doc__), (("weights", {"type": Path}), ("observations", {"type": Path}), ("output", {"type": Path}),
+                 ("--lean", {"action": "store_true", "help": "use the smaller allocation for compact FOLO-n or FOLO2-s"})))
     args = p.parse_args()
     if args.output.exists(): p.error("choose a new output path")
     fit(args.weights, args.observations, args.output, args.lean)

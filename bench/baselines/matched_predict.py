@@ -41,18 +41,15 @@ def summarize(blocks: list[dict], count: int) -> dict:
 
 def request(worker, **message):
     worker.stdin.write(json.dumps(message).encode() + b"\n"); worker.stdin.flush()
-    if not (reply := worker.stdout.readline()):
-        raise RuntimeError("FOLO worker closed its output early")
+    if not (reply := worker.stdout.readline()): raise RuntimeError("FOLO worker closed its output early")
     return json.loads(reply)
 
 
 def read_rgb(stream, h, w, c):
-    if any(type(v) is not int for v in (h, w, c)) or c != 3 or min(h, w) < 1:
-        raise ValueError("invalid RGB image shape")
+    if any(type(v) is not int for v in (h, w, c)) or c != 3 or min(h, w) < 1: raise ValueError("invalid RGB image shape")
     remaining, parts = h * w * c, []
     while remaining:
-        if not (chunk := stream.read(remaining)):
-            raise RuntimeError("FOLO worker closed its output during an image")
+        if not (chunk := stream.read(remaining)): raise RuntimeError("FOLO worker closed its output during an image")
         parts.append(chunk); remaining -= len(chunk)
     return b"".join(parts)
 
@@ -60,12 +57,9 @@ def read_rgb(stream, h, w, c):
 def shutdown(worker):
     """Reap the child even after a broken pipe or a failed prediction."""
     for pipe in (worker.stdin, worker.stdout):
-        with contextlib.suppress(OSError):
-            pipe.close()
-    try:
-        worker.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        worker.kill(); worker.wait()
+        with contextlib.suppress(OSError): pipe.close()
+    try: worker.wait(timeout=10)
+    except subprocess.TimeoutExpired: worker.kill(); worker.wait()
 
 
 def record_json(data: dict) -> str:
@@ -95,15 +89,11 @@ def run(worker, weights: Path, images: list[Path], target: str, wait: float, thr
     bgr = [np.ascontiguousarray(np.frombuffer(read_rgb(worker.stdout, h, w, c), dtype=np.uint8).reshape(h, w, c)[:, :, ::-1]) for h, w, c in shapes]
     if cpu:
         cv2.setNumThreads(threads); torch.set_num_threads(threads)
-        if header["gpu"] is not None or header["rayon_threads"] != threads:
-            raise RuntimeError("unexpected FOLO CPU execution settings")
+        if header["gpu"] is not None or header["rayon_threads"] != threads: raise RuntimeError("unexpected FOLO CPU execution settings")
     else:
-        if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != header["gpu"]["adapter"]:
-            raise RuntimeError("select one matching CUDA and FOLO adapter")
-        if nvidia_smi(single_gpu=True).get("name") != header["gpu"]["adapter"]:
-            raise RuntimeError("cannot verify one physical GPU for clock telemetry")
-        if header["gpu"]["tensor_cores"] != fp16:
-            raise RuntimeError("unexpected FOLO tensor-core setting")
+        if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != header["gpu"]["adapter"]: raise RuntimeError("select one matching CUDA and FOLO adapter")
+        if nvidia_smi(single_gpu=True).get("name") != header["gpu"]["adapter"]: raise RuntimeError("cannot verify one physical GPU for clock telemetry")
+        if header["gpu"]["tensor_cores"] != fp16: raise RuntimeError("unexpected FOLO tensor-core setting")
     torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
     models = {c: ultralytics.YOLO(weights / (c.split("/")[0] + ".pt")) for c in CASES if c.startswith("yolo")}
 
@@ -213,18 +203,14 @@ def main():
             data = run(worker, args.weights, images, args.target, args.wait, args.threads, monitor)
             if affinity is not None and any(sorted(p.cpu_affinity()) != affinity for p in (psutil.Process(), psutil.Process(worker.pid))):
                 raise RuntimeError("benchmark CPU affinity changed")
-        finally:
-            shutdown(worker)
-    if worker.returncode:
-        raise SystemExit(f"FOLO worker exited with {worker.returncode}")
-    for case, row in data["measurements"].items():
-        print(f"{case:14}  median {row['median_ms']:.3f} ms  p90 {row['p90_ms']:.3f} ms")
+        finally: shutdown(worker)
+    if worker.returncode: raise SystemExit(f"FOLO worker exited with {worker.returncode}")
+    for case, row in data["measurements"].items(): print(f"{case:14}  median {row['median_ms']:.3f} ms  p90 {row['p90_ms']:.3f} ms")
     record = record_json({
         "revision": revision, "git_dirty": dirty, "cpu_affinity": affinity, "monitored_cpus": monitor,
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(), "sha256": digests, "worker_sha256": sha256_file(args.worker), **data,
     })
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(record, encoding="utf-8", newline="\n")
+    args.out.parent.mkdir(parents=True, exist_ok=True); args.out.write_text(record, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

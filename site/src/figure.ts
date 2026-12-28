@@ -61,18 +61,14 @@ export function detectorFigure(
     plot.remove();
   }
   const marks = element('g', { transform: 'translate(36 116) scale(1.2)' });
-  marks.append(...plot.childNodes);
-  output.append(marks);
-
+  marks.append(...plot.childNodes); output.append(marks);
   for (const [cx, lbl, anchor] of [[36, 'Detector', 'start'], [246, 'Box selection', 'start'], [608, cost + ' ↓', 'end'], [764, score + ' ↑', 'end']] as const)
     text(cx, 518, lbl, 15, secondary, 500, anchor);
   line(529);
   rows.forEach((r, i) => {
     const [name, mode, price, result] = display(r), cy = 552 + 30 * i;
     text(36, cy, name + (r.model === reference ? '  ·  reference' : ''), 16, r.folo ? color('chart-text-1') : ink, 600);
-    text(246, cy, mode, 16, secondary);
-    text(608, cy, price, 16, ink, 500, 'end');
-    text(764, cy, result, 16, ink, 600, 'end');
+    text(246, cy, mode, 16, secondary); text(608, cy, price, 16, ink, 500, 'end'); text(764, cy, result, 16, ink, 600, 'end');
   });
   line(659);
   [training, method, note, ...(variation ? [variation] : [])].forEach((s, i) => text(36, 690 + 25 * i, s, 15, secondary));

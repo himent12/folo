@@ -17,21 +17,17 @@ def lay_out(coco: Path, dest: Path, limit: int | None) -> tuple[dict, Path]:
     cls_of = {c["id"]: i for i, c in enumerate(cats)}
     sub = {"info": gt.get("info", {}), "licenses": gt.get("licenses", []), "images": images,
            "annotations": [a for a in gt["annotations"] if a["image_id"] in keep], "categories": cats}
-    for d in (dest / "images" / "val2017", dest / "labels" / "val2017", dest / "annotations"):
-        d.mkdir(parents=True, exist_ok=True)
+    for d in (dest / "images" / "val2017", dest / "labels" / "val2017", dest / "annotations"): d.mkdir(parents=True, exist_ok=True)
     by_img: dict[int, list] = {}
-    for a in sub["annotations"]:
-        by_img.setdefault(a["image_id"], []).append(a)
+    for a in sub["annotations"]: by_img.setdefault(a["image_id"], []).append(a)
     for im in images:
         common.link_or_copy(coco / "val2017" / im["file_name"], dest / "images" / "val2017" / im["file_name"])
-        w, h, rows = im["width"], im["height"], []
-        for a in by_img.get(im["id"], []):
-            if not a.get("iscrowd") and (box := datasets.clip_box((a["bbox"][0] + a["bbox"][2] / 2) / w, (a["bbox"][1] + a["bbox"][3] / 2) / h, a["bbox"][2] / w, a["bbox"][3] / h)):
-                rows.append((cls_of[a["category_id"]], *box))
+        w, h = im["width"], im["height"]
+        rows = [(cls_of[a["category_id"]], *box) for a in by_img.get(im["id"], []) if not a.get("iscrowd")
+                and (box := datasets.clip_box((a["bbox"][0] + a["bbox"][2] / 2) / w, (a["bbox"][1] + a["bbox"][3] / 2) / h, a["bbox"][2] / w, a["bbox"][3] / h))]
         (dest / "labels" / "val2017" / (Path(im["file_name"]).stem + ".txt")).write_text(datasets.format_label(rows), newline="\n")
     (dest / "data.yaml").write_text("train: images/val2017\nval: images/val2017\n" + datasets.data_yaml([c["name"] for c in cats], []), newline="\n")
-    gt_path = dest / "annotations" / "instances_val2017.json"
-    gt_path.write_text(json.dumps(sub))
+    gt_path = dest / "annotations" / "instances_val2017.json"; gt_path.write_text(json.dumps(sub))
     return sub, gt_path
 
 
@@ -46,32 +42,21 @@ def main(argv: list[str] | None = None) -> int:
     data = work / (f"coco-val-{args.limit}" if args.limit else "coco-val")
     gt, _ = lay_out(args.coco, data, args.limit)
     import scorer
-
     out: dict = {"images": len(gt["images"]), "annotations": len(gt["annotations"]), "created": common.now_iso()}
     fdet = work / "folo-detections.json"
-    try:
-        fval = common.run_folo_val(args.folo, args.folo_weights, data, "val", fdet, args.folo_device, ("--coco",))
-    except RuntimeError as e:
-        raise SystemExit(str(e)) from None
+    try: fval = common.run_folo_val(args.folo, args.folo_weights, data, "val", fdet, args.folo_device, ("--coco",))
+    except RuntimeError as e: raise SystemExit(str(e)) from None
     fscore = scorer.score(gt, json.loads(fdet.read_text()))
-    out["folo"] = {
-        "weights": args.folo_weights, "own_coco_ap": fval["coco"]["ap"], "own_coco_ap50": fval["coco"]["ap50"],
-        "own_map50_95": fval["map50_95"], "scorer": {k: fscore[k] for k in ("ap", "ap50", "ap75", "detections")},
-    }
+    pick = lambda s: {k: s[k] for k in ("ap", "ap50", "ap75", "detections")}
+    out["folo"] = {"weights": args.folo_weights, "own_coco_ap": fval["coco"]["ap"], "own_coco_ap50": fval["coco"]["ap50"], "own_map50_95": fval["map50_95"], "scorer": pick(fscore)}
     weights = Path(args.weights).resolve()
-    run_ultralytics.ensure_weights(weights, False)
-    run_ultralytics.isolate_ultralytics(work / "ul", weights)
+    run_ultralytics.ensure_weights(weights, False); run_ultralytics.isolate_ultralytics(work / "ul", weights)
     import torch, ultralytics
-
     m, _, uscore = run_ultralytics.val_ultralytics(weights, data / "data.yaml", "val", 640, 16, work / "ul" / "runs", "val", args.device, gt)
-    out["ultralytics"] = {
-        "weights": weights.name, "version": ultralytics.__version__, "torch": torch.__version__,
-        "own_map50_95": float(m.box.map), "own_map50": float(m.box.map50),
-        "scorer": {k: uscore[k] for k in ("ap", "ap50", "ap75", "detections")},
-    }
+    out["ultralytics"] = {"weights": weights.name, "version": ultralytics.__version__, "torch": torch.__version__,
+                          "own_map50_95": float(m.box.map), "own_map50": float(m.box.map50), "scorer": pick(uscore)}
     print(json.dumps(out, indent=2))
-    if args.out:
-        common.write_json_atomic(args.out, out)
+    if args.out: common.write_json_atomic(args.out, out)
     return 0
 
 

@@ -16,18 +16,12 @@ export const LLMS_SRC = 'llms.txt';
 export interface NavPage { src: string; label: string }
 export interface NavGroup { title: string; pages: NavPage[] }
 
-const group = (title: string, pages: [string, string][]): NavGroup => ({
-  title, pages: pages.map(([src, label]) => ({ src, label })),
-});
+const nav = (title: string, pages: [string, string][]): NavGroup => ({ title, pages: pages.map(([src, label]) => ({ src, label })) });
 
 export const NAV: NavGroup[] = [
-  group('Get started', [
-    ['docs/QUICKSTART.md', 'Quickstart'], ['docs/CLI.md', 'CLI'], ['docs/AGENT_COOKBOOK.md', 'Agent cookbook'],
-  ]),
-  group('Guides', [
-    ['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks'],
-  ]),
-  group('Reference', [
+  nav('Get started', [['docs/QUICKSTART.md', 'Quickstart'], ['docs/CLI.md', 'CLI'], ['docs/AGENT_COOKBOOK.md', 'Agent cookbook']]),
+  nav('Guides', [['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks']]),
+  nav('Reference', [
     ['docs/API.md', 'HTTP API'], ['docs/MCP.md', 'MCP server'], ['docs/SERVER.md', 'Server internals'],
     ['docs/FORMAT.md', '.folo file format'], ['docs/MODEL.md', 'Detector spec'], ['docs/VISION.md', 'Vision: the implementation'],
     ['docs/WORLD.md', 'World models'], ['docs/OMNI.md', 'FOLO-Omni: Unified Vision + World'],
@@ -35,7 +29,7 @@ export const NAV: NavGroup[] = [
     ['docs/CORE.md', 'Core: tensors and autograd'], ['docs/GPU.md', 'GPU'], ['docs/WASM.md', 'In the browser'],
     ['docs/FFI.md', 'Native C ABI'], ['docs/PYTHON.md', 'Python SDK'],
   ]),
-  group('Project', [
+  nav('Project', [
     ['docs/README.md', 'All docs by task'], ['docs/ARCHITECTURE.md', 'Architecture'], ['docs/BENCHMARKS.md', 'Detector benchmarks'],
     ['docs/ROADMAP.md', 'Roadmap'], ['docs/RELEASE.md', 'Releasing'], ['docs/CI.md', 'CI'],
   ]),
@@ -48,12 +42,7 @@ export function slugFor(src: string): string {
   throw new Error(`no URL scheme for ${src}`);
 }
 
-export const readRepoText = (rel: string): string =>
-  readFileSync(resolve(REPO_DIR, rel), 'utf8').replace(/\r\n/g, '\n');
-export const readRepoJson = <T = unknown>(rel: string): T =>
-  JSON.parse(readFileSync(resolve(REPO_DIR, rel), 'utf8')) as T;
-export const chartDataUri = (suffix: string): string =>
-  'data:image/svg+xml;base64,' +
-  readFileSync(resolve(REPO_DIR, `docs/img/charts/models-v2-${suffix}.svg`)).toString('base64');
-export const browserOptions = () =>
-  process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' as const };
+export const readRepoText = (rel: string): string => readFileSync(resolve(REPO_DIR, rel), 'utf8').replace(/\r\n/g, '\n');
+export const readRepoJson = <T = unknown>(rel: string): T => JSON.parse(readFileSync(resolve(REPO_DIR, rel), 'utf8')) as T;
+export const chartDataUri = (suffix: string): string => 'data:image/svg+xml;base64,' + readFileSync(resolve(REPO_DIR, `docs/img/charts/models-v2-${suffix}.svg`)).toString('base64');
+export const browserOptions = () => (process.env.FOLO_SHOOT_BROWSER === 'chromium' ? {} : { channel: 'chrome' as const });

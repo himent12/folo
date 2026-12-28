@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import math
-import os
-import unittest
+import ctypes, math, os, unittest
 
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
@@ -42,18 +39,14 @@ class _FakePilImage:
         shape: tuple[int, ...] = (self.size[1], self.size[0]) if self.mode == "L" else (self.size[1], self.size[0], 4)
         return {"version": 3, "shape": shape, "typestr": "|u1", "data": self._raw}
 
-    def tobytes(self) -> bytes:
-        return self._raw
+    def tobytes(self) -> bytes: return self._raw
 
     def convert(self, target: str) -> _FakePilImage:
         if target == "RGB" and self.mode == "L":
             return _FakePilImage(*self.size, "RGB", bytes(v for p in self._raw for v in (p, p, p)))
         if target == "RGB" and self.mode == "CMYK":
-            out = bytearray()
-            for i in range(0, len(self._raw), 4):
-                c, m, y, k = self._raw[i : i + 4]
-                out.extend((255 - min(255, c + k), 255 - min(255, m + k), 255 - min(255, y + k)))
-            return _FakePilImage(*self.size, "RGB", bytes(out))
+            out = bytes(255 - min(255, self._raw[i + j] + self._raw[i + 3]) for i in range(0, len(self._raw), 4) for j in range(3))
+            return _FakePilImage(*self.size, "RGB", out)
         raise ValueError(f"unsupported fake conversion {self.mode} -> {target}")
 
 
@@ -63,8 +56,7 @@ def _memory(source: object, *, bgr: bool = False) -> MemoryImageSource:
     return norm
 
 
-def _pixels(norm: MemoryImageSource) -> bytes:
-    return ctypes.string_at(norm.ptr, norm.data_len)
+def _pixels(norm: MemoryImageSource) -> bytes: return ctypes.string_at(norm.ptr, norm.data_len)
 
 
 class TestAbiAndDevices(unittest.TestCase):
@@ -85,26 +77,20 @@ class TestAbiAndDevices(unittest.TestCase):
             self.assertGreaterEqual(ctypes.sizeof(st), min_size)
 
     def test_missing_library_and_nul_strings(self) -> None:
-        with self.assertRaises(FoloLibraryNotFoundError):
-            folo.devices(lib="/nonexistent/path/to/libfolo_ffi.missing")
-        with self.assertRaises(FoloInvalidConfigError):
-            encode_cstr("abc\x00def", name="test")
+        with self.assertRaises(FoloLibraryNotFoundError): folo.devices(lib="/nonexistent/path/to/libfolo_ffi.missing")
+        with self.assertRaises(FoloInvalidConfigError): encode_cstr("abc\x00def", name="test")
 
     def test_library_discovery_ignores_untrusted_cwd_checkout(self) -> None:
-        tmp = _helpers.make_temp_dir("cwd-sec")
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.make_temp_dir("cwd-sec"); self.addCleanup(_helpers.remove_temp_dir, tmp)
         (tmp / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-        (tmp / "crates" / "folo-ffi").mkdir(parents=True)
-        (tmp / "target" / "release").mkdir(parents=True)
+        for sub in ("crates/folo-ffi", "target/release"): (tmp / sub).mkdir(parents=True)
         prev_cwd = os.getcwd()
         try:
-            os.chdir(tmp)
-            candidates = _candidate_paths()
+            os.chdir(tmp); candidates = _candidate_paths()
         finally:
             os.chdir(prev_cwd)
         resolved_tmp = tmp.resolve()
-        for cand in candidates:
-            self.assertNotIn(resolved_tmp, cand.resolve().parents)
+        for cand in candidates: self.assertNotIn(resolved_tmp, cand.resolve().parents)
 
     def test_detection_box_geometry_properties(self) -> None:
         box = folo.DetectionBox(x1=10.0, y1=20.0, x2=50.0, y2=80.0, conf=0.875, class_id=2, class_name="car")
@@ -116,55 +102,40 @@ class TestImageNormalization(unittest.TestCase):
     def test_bgra_swaps_only_red_and_blue_and_skips_padding(self) -> None:
         width, height, row = 17, 3, 68
         pixels = bytes((i * 73 + 19) % 256 for i in range(row * height))
-        expected = bytes(pixels[i + c] for i in range(0, len(pixels), 4) for c in (2, 1, 0, 3))
+        raw = _helpers.bgra_to_rgba(pixels)
         for stride, extra in ((0, 0), (row, 5), (row + 7, 0), (row + 7, 7)):
-            gap = bytes(max(0, stride - row))
-            packed = gap.join(pixels[i : i + row] for i in range(0, len(pixels), row))
+            packed = bytes(max(0, stride - row)).join(pixels[i : i + row] for i in range(0, len(pixels), row))
             buf = memoryview(bytearray(b"!" + packed + bytes(extra)))[1:]
             norm = _memory((buf, width, height, 4, stride), bgr=True)
-            self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (width, height, 4, 0))
-            self.assertEqual(_pixels(norm), expected)
-            self.assertEqual(buf, packed + bytes(extra))
-            with self.assertRaises(FoloInvalidImageError):
-                normalize_source((packed[:-1], width, height, 4, stride), bgr=True)
-        with self.assertRaises(FoloInvalidImageError):
-            normalize_source((pixels + b"!", width, height, 4), bgr=True)
-
+            self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes, _pixels(norm), bytes(buf)),
+                             (width, height, 4, 0, raw, packed + bytes(extra)))
+            with self.assertRaises(FoloInvalidImageError): normalize_source((packed[:-1], width, height, 4, stride), bgr=True)
+        with self.assertRaises(FoloInvalidImageError): normalize_source((pixels + b"!", width, height, 4), bgr=True)
         # Temporary memoryviews must be released even when a bytearray fails validation.
         short_buf = bytearray(pixels[:-1])
-        with self.assertRaises(FoloInvalidImageError):
-            normalize_source((short_buf, width, height, 4), bgr=True)
+        with self.assertRaises(FoloInvalidImageError): normalize_source((short_buf, width, height, 4), bgr=True)
         short_buf.append(0)
 
     def test_bgra_array_buffers_and_fallbacks(self) -> None:
         raw, shape = bytearray(range(24)), (2, 3, 4)
-
-        class FlatArray(bytearray):
-            pass
-
+        class FlatArray(bytearray): pass
         flat_storage = bytearray(b"\xff") + raw
         flat = FlatArray(flat_storage)
         flat_iface = dict(_FakeArray(flat_storage, shape).__array_interface__)
-        flat_iface["data"] = (flat_iface["data"][0] + 1, False)
-        flat.__array_interface__ = flat_iface
+        flat_iface["data"] = (flat_iface["data"][0] + 1, False); flat.__array_interface__ = flat_iface
         sources: list[object] = [_FakeArray(raw, shape, "|u1"), flat]
         if (np := _helpers.optional_import("numpy")) is not None:
             packed = np.frombuffer(bytes(raw), dtype=np.uint8).reshape(shape)
             sliced = np.frombuffer(b"!" + bytes(raw), dtype=np.uint8)[1:].reshape(shape)
             padded = np.pad(packed, ((0, 0), (0, 1), (0, 0)))[:, :3, :]
             sources.extend([packed, sliced, padded])
-            mask = np.zeros(shape, dtype=bool)
-            mask[0, 0, 0] = True
+            mask = np.zeros(shape, dtype=bool); mask[0, 0, 0] = True
             packed_ma = np.ma.masked_array(packed.copy(), mask=mask, fill_value=99)
-            strided_ma = np.ma.masked_array(
-                np.pad(packed, ((0, 0), (0, 1), (0, 0))), mask=np.pad(mask, ((0, 0), (0, 1), (0, 0))), fill_value=99,
-            )[:, :3, :]
+            strided_ma = np.ma.masked_array(np.pad(packed, ((0, 0), (0, 1), (0, 0))), mask=np.pad(mask, ((0, 0), (0, 1), (0, 0))), fill_value=99)[:, :3, :]
             packed_bytes, strided_bytes = _pixels(_memory(packed_ma, bgr=True)), _pixels(_memory(strided_ma, bgr=True))
-            self.assertEqual(packed_bytes, strided_bytes)
-            self.assertEqual(list(packed_bytes[:4]), [2, 1, 99, 3])
-        expected = bytes(raw[i + c] for i in range(0, len(raw), 4) for c in (2, 1, 0, 3))
-        for source in sources:
-            self.assertEqual(_pixels(_memory(source, bgr=True)), expected)
+            self.assertEqual((packed_bytes, list(packed_bytes[:4])), (strided_bytes, [2, 1, 99, 3]))
+        expected = _helpers.bgra_to_rgba(raw)
+        for source in sources: self.assertEqual(_pixels(_memory(source, bgr=True)), expected)
         flat.append(0)
 
     def test_file_raw_tuple_duck_array_and_duck_pil(self) -> None:
@@ -294,28 +265,22 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
 
         self.assertTrue(trk.closed)
         trk.close()
-        for fn in (lambda: trk.update([]), trk.reset):
-            with self.assertRaises(FoloInvalidHandleError):
-                fn()
+        _helpers.assert_raises_all(self, FoloInvalidHandleError, (lambda: trk.update([]), trk.reset))
 
     def test_tracker_validation_and_edge_cases(self) -> None:
-        with self.assertRaises(FoloInvalidConfigError):
-            folo.Tracker(min_hits=0)
+        with self.assertRaises(FoloInvalidConfigError): folo.Tracker(min_hits=0)
         with folo.Tracker(high_thresh=0.05, min_hits=2, class_aware=False) as trk:
-            r1 = trk.update([(10.0, 10.0, 50.0, 50.0, 0.85, 0), (math.nan, 0.0, 10.0, 10.0, 0.90, 0), (60.0, 60.0, 20.0, 20.0, 0.90, 0)])
-            self.assertEqual(len(r1), 0)
+            self.assertEqual(len(trk.update([(10.0, 10.0, 50.0, 50.0, 0.85, 0), (math.nan, 0.0, 10.0, 10.0, 0.90, 0), (60.0, 60.0, 20.0, 20.0, 0.90, 0)])), 0)
             r2 = trk.update([(12.0, 11.0, 52.0, 51.0, 0.85, 7)])
             self.assertEqual((len(r2), r2[0].hits), (1, 2))
-            for bad_args, bad_kwargs in (
-                (("not-a-list",), {}),
-                (([(0.0, 0.0, 10.0, 10.0, 0.9, 2**32)],), {}),
-                (([(0.0, 0.0, 10.0, 10.0, "bad", 0)],), {}),
-                (([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, True)],), {}),  # type: ignore[arg-type]
-                (([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, 1.5)],), {}),  # type: ignore[arg-type]
-                (([(0.0, 0.0, 10.0, 10.0, 0.9, 0)],), {"class_names": "person"}),
-            ):
-                with self.assertRaises(FoloInvalidConfigError):
-                    trk.update(*bad_args, **bad_kwargs)  # type: ignore[arg-type]
+            _helpers.assert_raises_all(self, FoloInvalidConfigError, (
+                lambda: trk.update("not-a-list"),  # type: ignore[arg-type]
+                lambda: trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 2**32)]),
+                lambda: trk.update([(0.0, 0.0, 10.0, 10.0, "bad", 0)]),  # type: ignore[list-item]
+                lambda: trk.update([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, True)]),  # type: ignore[arg-type]
+                lambda: trk.update([folo.DetectionBox(0.0, 0.0, 10.0, 10.0, 0.9, 1.5)]),  # type: ignore[arg-type]
+                lambda: trk.update([(0.0, 0.0, 10.0, 10.0, 0.9, 0)], class_names="person"),
+            ))
 
     def test_profile_report_schema_and_strict_bool_options(self) -> None:
         raw = {
@@ -344,10 +309,10 @@ class TestTrackerAndLoadErrors(unittest.TestCase):
                           (e.postprocess_ms, 1.0), (e.mean_detections, 18.0), (e.effective.nms_sigma or 0.0, 0.5)):
             self.assertAlmostEqual(got, want)
         self.assertTrue(e.meets_budget)
-        with self.assertRaises(FoloInvalidConfigError):
-            folo.export("a.folo", "onnx", "b.onnx", half="false")  # type: ignore[arg-type]
-        with self.assertRaises(FoloInvalidConfigError):
-            folo.Detector("a.folo", device="cpu", tensor_cores="yes")  # type: ignore[arg-type]
+        _helpers.assert_raises_all(self, FoloInvalidConfigError, (
+            lambda: folo.export("a.folo", "onnx", "b.onnx", half="false"),  # type: ignore[arg-type]
+            lambda: folo.Detector("a.folo", device="cpu", tensor_cores="yes"),  # type: ignore[arg-type]
+        ))
 
     def test_detector_load_error_mapping(self) -> None:
         missing = "/nonexistent/does_not_exist.folo"

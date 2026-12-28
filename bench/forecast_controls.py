@@ -8,11 +8,8 @@ import argparse, csv, sys
 from pathlib import Path
 import numpy as np
 
-_HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-from _common import read_text_auto  # noqa: E402
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
+from _common import add_args, read_text_auto  # noqa: E402
 
 MODES, BOOTSTRAPS = ("raw", "rawmean", "indraw", "zero", "two"), 10_000
 COLUMNS = ("step1", "psnr", "ssim", "moving_sse", "moving", "temporal", "reward",
@@ -64,12 +61,11 @@ def report(name, stats, draws, wins, n, done):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--game", action="append", nargs="+", required=True, metavar="ARG")
-    args, groups = parser.parse_args(), {}
+    p = add_args(argparse.ArgumentParser(description=__doc__), (("--game", {"action": "append", "nargs": "+", "required": True, "metavar": "ARG"}),))
+    args, groups = p.parse_args(), {}
     for name, *files in args.game:
         if not files or name in groups or name == "macro" or not name.isidentifier():
-            parser.error("supply a unique simulator name and one or more CSVs per --game")
+            p.error("supply a unique simulator name and one or more CSVs per --game")
         groups[name] = load(files)
     print("game,mode,first,psnr,ssim,moving_db,temporal_mae,reward_mae,brier,pair_minus_mode_db,lower,upper,wins,windows,decisions,predicted,hits,positives")
     rng, results = np.random.default_rng(2316), []

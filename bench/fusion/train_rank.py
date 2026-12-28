@@ -3,23 +3,13 @@
 import json, sys
 from pathlib import Path
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
 from _common import cli, set_single_thread_blas  # noqa: E402
-
 set_single_thread_blas()
 import numpy as np  # noqa: E402
 
-CENTER = np.array([
-    .35, .35, -1., 0., 1., 1., .2, 1., 1.5, 0., .05, 0., .18, .1, .02,
-    .2, .25, .1, .1, .05, .1, .12, .1, .1, .1,
-], dtype="f")
-GAIN = np.array([
-    3., 3., .45, 1.25, 1.25, 2., 3., 2., 1.75, 1.5, 18., 3., 4., 6., 22.,
-    3., 3., 4., 4., 5., 4., 3., 4., 4., 5.,
-], dtype="f")
+CENTER = np.array([.35, .35, -1., 0., 1., 1., .2, 1., 1.5, 0., .05, 0., .18, .1, .02, .2, .25, .1, .1, .05, .1, .12, .1, .1, .1], dtype="f")
+GAIN = np.array([3., 3., .45, 1.25, 1.25, 2., 3., 2., 1.75, 1.5, 18., 3., 4., 6., 22., 3., 3., 4., 4., 5., 4., 3., 4., 4., 5.], dtype="f")
 IOU_CENTER, IOU_GAIN, LOGIT_OFFSET = np.array([0., 0.], dtype="f"), np.array([.45, .45], dtype="f"), 1.036
 _VECTOR_FIELDS = ("center", "gain", "bias", "output", "linear")
 
@@ -78,17 +68,16 @@ def compress(a, heads, center=CENTER, gain=GAIN, *, as_table=False):
     """Emit Rust weights: legacy 25-feature `weights.rs` constants or a `RankTable<N>` module."""
     t, n_features = compress_arrays(a, heads, center=center, gain=gain), len(center)
     indent = lambda s, pad: "\n".join(pad + line for line in s.splitlines())
+    fmt_rows = lambda pad: "".join(f"{pad}[\n{indent(matrix(r), pad)},\n{pad}],\n" for r in t["input"])
     if as_table or n_features != len(CENTER):
         fields = "".join(f"    {k}: [\n{indent(matrix(t[k]), '    ')},\n    ],\n" for k in _VECTOR_FIELDS)
-        rows = "".join(f"        [\n{indent(matrix(r), '        ')},\n        ],\n" for r in t["input"])
         return (f"//! IoU-aware DFL rank readout table (`RankTable<27>`). See bench/fusion/train_rank.py --with-iou.\n\n"
                 f"#[rustfmt::skip]\npub(super) const TABLE: super::RankTable<{n_features}> = super::RankTable {{\n"
-                f"{fields}    shift: {literal(t['shift'])},\n    input: [\n{rows}    ],\n}};\n")
+                f"{fields}    shift: {literal(t['shift'])},\n    input: [\n{fmt_rows('        ')}    ],\n}};\n")
     vecs = "".join(vector(k.upper(), t[k]) for k in _VECTOR_FIELDS)
-    rows = "".join(f"    [\n{indent(matrix(r), '    ')},\n    ],\n" for r in t["input"])
     return (f"//! Weights for the optional DFL rank readout. See bench/fusion/train_rank.py.\n\n{vecs}"
             f"pub(super) const SHIFT: f32 = {literal(t['shift'])};\n\n"
-            f"#[rustfmt::skip]\npub(super) const INPUT: [[f32; 12]; {n_features}] = [\n{rows}];\n")
+            f"#[rustfmt::skip]\npub(super) const INPUT: [[f32; 12]; {n_features}] = [\n{fmt_rows('    ')}];\n")
 
 
 def compress_json(a, heads, center=CENTER, gain=GAIN):

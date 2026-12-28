@@ -29,19 +29,17 @@ def assert_matches_loaded_edge_table_schema(test: unittest.TestCase, doc: dict) 
         arr = doc[name]; test.assertTrue(isinstance(arr, list) and len(arr) == length, name)
         for i, v in enumerate(arr):
             fv = float(np.float32(float(v)))
-            test.assertTrue(is_num(v) and math.isfinite(float(v)) and math.isfinite(fv), f"{name}[{i}]={v}")
-            if non_zero: test.assertNotEqual(fv, 0.0, f"{name}[{i}]")
-            if positive: test.assertGreater(fv, 0.0, f"{name}[{i}]")
+            test.assertTrue(is_num(v) and math.isfinite(float(v)) and math.isfinite(fv) and (not non_zero or fv != 0.0) and (not positive or fv > 0.0), f"{name}[{i}]={v}")
 
     def check_mat(name: str, rows: int, cols: int) -> None:
         mat = doc[name]; test.assertTrue(isinstance(mat, list) and len(mat) == rows, name)
         for r, row in enumerate(mat):
             test.assertTrue(isinstance(row, list) and len(row) == cols and all(type(v) is int and -127 <= v <= 127 for v in row), f"{name}[{r}]")
 
-    check_vec("center", FEATURES); check_vec("gain", FEATURES, non_zero=True)
-    check_mat("side", FEATURES, SIDE_HIDDEN); check_vec("side_scale", SIDE_HIDDEN, positive=True); check_vec("side_bias", SIDE_HIDDEN)
-    check_mat("box", BOX_INPUT, BOX_HIDDEN); check_vec("box_scale", BOX_HIDDEN, positive=True); check_vec("box_bias", BOX_HIDDEN)
-    check_vec("out", BOX_HIDDEN)
+    for args, kw in ((("center", FEATURES), {}), (("gain", FEATURES), {"non_zero": True}), (("side_scale", SIDE_HIDDEN), {"positive": True}),
+                     (("side_bias", SIDE_HIDDEN), {}), (("box_scale", BOX_HIDDEN), {"positive": True}), (("box_bias", BOX_HIDDEN), {}), (("out", BOX_HIDDEN), {})):
+        check_vec(*args, **kw)
+    check_mat("side", FEATURES, SIDE_HIDDEN); check_mat("box", BOX_INPUT, BOX_HIDDEN)
     test.assertTrue(is_num(doc["offset"]) and math.isfinite(float(doc["offset"])))
 
 

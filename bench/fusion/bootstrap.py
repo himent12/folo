@@ -15,29 +15,24 @@ REC_THRS, _sets = np.linspace(0.0, 1.00, 101, endpoint=True), None
 def _load(records, names):
     sets, img_pos = [], {}
     for n in names:
-        with open(os.path.join(records, f"{n}.pkl"), "rb") as f:
-            recs, img_pos = pickle.load(f)
+        with open(os.path.join(records, f"{n}.pkl"), "rb") as f: recs, img_pos = pickle.load(f)
         sets.append(recs)
     return sets, len(img_pos)
 
 
 def _init(records, names):
-    global _sets
-    _sets, _ = _load(records, names)
+    global _sets; _sets, _ = _load(records, names)
 
 
-def _aps(weights):
-    return [coco.ap_from_records(r, weights, REC_THRS) for r in _sets]
+def _aps(weights): return [coco.ap_from_records(r, weights, REC_THRS) for r in _sets]
 
 
 def main():
     a = cli(("records", "base", ("names", {"nargs": "+"}), ("--n", {"type": int, "default": 1000}),
              ("--seed", {"type": int, "default": 0}), ("--workers", {"type": int, "default": 8}),
              ("--pair", {"action": "append", "default": [], "help": "A:B, also report B - A"})))
-    names = [a.base] + a.names
-    sets, n_img = _load(a.records, names)
-    full = [coco.ap_from_records(r, np.ones(n_img, dtype=np.int64), REC_THRS) for r in sets]
-    del sets
+    names = [a.base] + a.names; sets, n_img = _load(a.records, names)
+    full = [coco.ap_from_records(r, np.ones(n_img, dtype=np.int64), REC_THRS) for r in sets]; del sets
     rng = np.random.default_rng(a.seed)
     weights = [np.bincount(rng.integers(0, n_img, n_img), minlength=n_img) for _ in range(a.n)]
     with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(a.records, names)) as ex:
@@ -45,17 +40,13 @@ def main():
     col = {n: k for k, n in enumerate(names)}
 
     def show(x, y, label):
-        d = boot[:, col[y]] - boot[:, col[x]]
-        lo, hi = np.percentile(d, [2.5, 97.5])
+        d = boot[:, col[y]] - boot[:, col[x]]; lo, hi = np.percentile(d, [2.5, 97.5])
         print(f"{label:<32} AP {full[col[y]]:.4f}  diff {full[col[y]] - full[col[x]]:+.4f}  95% [{lo:+.4f}, {hi:+.4f}]  "
               f"P(diff<=0) {float((d <= 0).mean()):.3f}  ({a.n} paired image resamples)")
 
     print(f"{a.base:<32} AP {full[0]:.4f}")
-    for n in a.names:
-        show(a.base, n, n)
-    for p in a.pair:
-        x, y = p.split(":")
-        show(x, y, f"{y} - {x}")
+    for n in a.names: show(a.base, n, n)
+    for p in a.pair: x, y = p.split(":"); show(x, y, f"{y} - {x}")
 
 
 if __name__ == "__main__":

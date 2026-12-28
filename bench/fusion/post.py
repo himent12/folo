@@ -12,17 +12,14 @@ def iou_one(b, area_b, c, area_c):
     """IoU of box b with boxes c, f32, matching nms_sorted / box_iou."""
     inter = np.maximum(np.minimum(b[2], c[:, 2]) - np.maximum(b[0], c[:, 0]), F32(0)) * np.maximum(np.minimum(b[3], c[:, 3]) - np.maximum(b[1], c[:, 1]), F32(0))
     union = area_b + area_c - inter
-    out, pos = np.zeros(len(c), dtype=F32), union > 0
-    out[pos] = inter[pos] / union[pos]
-    return out
+    return np.divide(inter, union, out=np.zeros(len(c), dtype=F32), where=union > 0)
 
 
 def iou_matrix(a, b):
     inter = (np.maximum(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), F32(0))
              * np.maximum(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), F32(0)))
     union = _areas(a)[:, None] + _areas(b)[None, :] - inter
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(union > 0, inter / union, F32(0)).astype(F32)
+    return np.divide(inter, union, out=np.zeros_like(inter, dtype=F32), where=union > 0)
 
 
 def filter_candidates(ca, cc, cs, conf=0.001, max_cand=30000):

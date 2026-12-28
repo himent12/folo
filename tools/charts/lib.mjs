@@ -41,6 +41,9 @@ export function figure({ mode, narrow = false, palette }, { title, subtitle, des
     if (r < 0) throw new Error(`${title}: negative column height`);
     out.push(`<path d="M${n(x)} ${n(base)}V${n(y + r)}q0 ${-n(r)} ${n(r)} ${-n(r)}h${n(width - 2 * r)}q${n(r)} 0 ${n(r)} ${n(r)}V${n(base)}Z" fill="${fill}"${edge ? ` fill-opacity=".22" stroke="${fill}" stroke-width="1.5"` : ''}/>`);
   };
+  const xAxis = (ticks, x, y1, y2, ly, stroke = grid, dash = '', fmt = (v) => v, axisAt = null, axisStroke = axis, sz = tick) => {
+    for (const v of ticks) { if (y1 != null) line(x(v), y1, x(v), y2, v === axisAt ? axisStroke : stroke, 1, v === axisAt ? '' : dash); text(x(v), ly, fmt(v), sz, muted, 400, 'middle'); }
+  };
   const yAxis = (ticks, y, left, end, gap = narrow ? 8 : 12, axisAt = ticks[0]) => {
     for (const v of ticks) { line(left, y(v), end, y(v), v === axisAt ? axis : grid); text(left - gap, y(v) + 5, v, tick, muted, 400, 'end'); }
   };
@@ -69,5 +72,5 @@ export function figure({ mode, narrow = false, palette }, { title, subtitle, des
     ].join('\n');
   }
 
-  return { w, pad, right, top, narrow, body, tick, ink, secondary, muted, series, labels, grid, axis, context, paper: c.bg.panel, text, line, rect, point, column, yAxis, whisker, finish, out };
+  return { w, pad, right, top, narrow, body, tick, ink, secondary, muted, series, labels, grid, axis, context, paper: c.bg.panel, text, line, rect, point, column, xAxis, yAxis, whisker, finish, out };
 }

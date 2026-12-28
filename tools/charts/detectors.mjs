@@ -16,7 +16,7 @@ export function downloads(opts, { rows }) {
   const x = scale(0, 22, left, end), y = scale(36, 50, bottom, top);
   text(pad, g.top + 9, 'AP ↑', tick, g.secondary, 500);
   g.yAxis([36, 38, 40, 42, 44, 46, 48, 50], y, left, end, tiny ? 8 : 14);
-  for (const v of [0, 5, 10, 15, 20]) { line(x(v), top, x(v), bottom, g.grid, 1, '3 5'); text(x(v), bottom + 23, v, tick, g.muted, 400, 'middle'); }
+  g.xAxis([0, 5, 10, 15, 20], x, top, bottom, bottom + 23, g.grid, '3 5');
   text((left + end) / 2, bottom + 51, 'Download size (MB)', body, g.secondary, 500, 'middle');
   for (const r of rows) {
     const px = x(r.bytes / 1e6), py = y(Number(score(r))), folo = !!r.edges, small = r.model.endsWith('s');

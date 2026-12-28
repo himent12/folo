@@ -122,13 +122,11 @@ class Ownership:
         return problems
 
     def request_stop(self, rid: str, stem: str) -> bool | None:
-        try:
-            self.api.post(f"/api/runs/{rid}/stop"); self.log(f"{stem}: stop requested ({rid})"); return True
+        try: self.api.post(f"/api/runs/{rid}/stop"); self.log(f"{stem}: stop requested ({rid})"); return True
         except ApiError as e:
             if e.status == 409: return None
             self.log(f"{stem}: stop failed ({rid}): {e}"); return None if e.status == 404 else False
-        except Exception as e:
-            self.log(f"{stem}: stop failed ({rid}): {e}"); return False
+        except Exception as e: self.log(f"{stem}: stop failed ({rid}): {e}"); return False
 
     def reap(self, run_ids: set[str]) -> list[str]:
         if not run_ids: return []

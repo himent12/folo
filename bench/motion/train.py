@@ -1,14 +1,10 @@
 """Fit a 3×3 temporal RGB readout from pre-recorded frozen trajectories."""
 
-import argparse, hashlib, sys
+import hashlib, sys
 from pathlib import Path
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
-from _common import set_single_thread_blas  # noqa: E402
-
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
+from _common import cli, set_single_thread_blas  # noqa: E402
 set_single_thread_blas()
 import numpy as np  # noqa: E402
 
@@ -84,10 +80,7 @@ def render(params):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("rows", type=Path, help="directory with the 34 stencil files")
-    p.add_argument("output", type=Path, help="new Rust file to write")
-    args = p.parse_args()
+    args = cli((("rows", {"type": Path, "help": "directory with the 34 stencil files"}), ("output", {"type": Path, "help": "new Rust file to write"})), __doc__)
     params = fit(args.rows)
     floats = np.concatenate([x.ravel() for x in params]).astype("<f4"); assert floats.size == 664
     text = render(params).encode("utf-8")

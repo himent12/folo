@@ -58,6 +58,12 @@ def teacher_detections() -> dict[str, list[dict[str, object]]]:
 class DatasetCase(TempDirCase):
     prefix = "folo-pseudo-"
 
+    def _write_files(self, pairs) -> None:
+        for p, data in pairs: _write_dummy_jpg(p).write_bytes(data)
+
+    def _assert_fail(self, fn, pat: str, exc=ValueError) -> None:
+        with self.assertRaisesRegex(exc, pat): fn()
+
     def _make_coco_train_and_val(self, *, width=200, height=100, ann_id=10, bbox=(20.0, 10.0, 40.0, 50.0)) -> tuple[Path, Path, Path]:
         cats = [{"id": 1, "name": "person", "supercategory": "person"}, {"id": 3, "name": "car", "supercategory": "vehicle"}]
         train_imgs = self.root / "train2017"

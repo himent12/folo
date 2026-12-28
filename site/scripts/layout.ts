@@ -46,49 +46,21 @@ export function toc(headings: Heading[]): string {
 export function shell(p: ShellPage): string {
   const { dark: darkBg, light: lightBg } = themeColors(), root = relUrl(p.slug, '');
   const title = p.slug === '' ? `${SITE_NAME}: Forecast Outcomes, Look Once` : `${p.title} · ${SITE_NAME}`;
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="${darkBg}">
-<title>${escapeHtml(title)}</title>
-<meta name="description" content="${escapeHtml(p.description)}">
-<link rel="icon" type="image/svg+xml" href="${root}favicon.svg">
-<link rel="alternate" type="text/plain" title="llms.txt" href="${root}llms.txt">
-${themeInitScript(darkBg, lightBg)}
-<script type="module" src="/entry.ts"></script>
-</head>
-<body class="kind-${p.kind}" data-root="${root}">
-<a class="skip" href="#main">Skip to content</a>
-<header class="topbar">
-  <button class="icon-btn nav-toggle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><span class="i-menu">${ICONS.menu}</span><span class="i-close">${ICONS.close}</span></button>
-  <a class="brand" href="${root}" aria-label="FOLO docs home"><span class="brand-lockup">${LOGO}<span class="brand-product">Docs</span></span></a>
-  <button class="search-trigger" type="button" aria-haspopup="dialog" aria-controls="search" aria-label="Search docs" aria-keyshortcuts="/ Control+K Meta+K">${ICONS.search}<span class="search-trigger-label">Search docs</span><kbd class="kbd">/</kbd></button>
-  <div class="topbar-end">
-    <a class="icon-btn" href="${REPO_URL}" aria-label="FOLO on GitHub">${ICONS.github}</a>
-    <button class="icon-btn theme-toggle" type="button" aria-label="Switch theme"><span class="i-system">${ICONS.monitor}</span><span class="i-sun">${ICONS.sun}</span><span class="i-moon">${ICONS.moon}</span></button>
-  </div>
-</header>
-<div class="scrim" hidden></div>
-<div class="shell">
-${sidebar(p.slug)}
-<main class="main" id="main" tabindex="-1">
-${p.main}
-</main>
-</div>
-<dialog class="search" id="search" aria-label="Search the docs">
-  <div class="search-box">
-    <div class="search-field">${ICONS.search}<input id="search-input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list"><button class="search-close" type="button" aria-label="Close search"><kbd class="kbd">Esc</kbd><span class="search-close-icon">${ICONS.close}</span></button></div>
-    <ul class="search-results" id="search-results" role="listbox" aria-label="Results"></ul>
-    <div class="search-foot">
-      <p class="search-status" role="status" aria-live="polite"></p>
-      <button class="search-retry" type="button" hidden>Retry</button>
-    </div>
-  </div>
-</dialog>
-</body>
-</html>
-`;
+  return [
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark light">',
+    `<meta name="theme-color" content="${darkBg}"><title>${escapeHtml(title)}</title><meta name="description" content="${escapeHtml(p.description)}">`,
+    `<link rel="icon" type="image/svg+xml" href="${root}favicon.svg"><link rel="alternate" type="text/plain" title="llms.txt" href="${root}llms.txt">`,
+    themeInitScript(darkBg, lightBg), '<script type="module" src="/entry.ts"></script></head>',
+    `<body class="kind-${p.kind}" data-root="${root}"><a class="skip" href="#main">Skip to content</a><header class="topbar">`,
+    `  <button class="icon-btn nav-toggle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><span class="i-menu">${ICONS.menu}</span><span class="i-close">${ICONS.close}</span></button>`,
+    `  <a class="brand" href="${root}" aria-label="FOLO docs home"><span class="brand-lockup">${LOGO}<span class="brand-product">Docs</span></span></a>`,
+    `  <button class="search-trigger" type="button" aria-haspopup="dialog" aria-controls="search" aria-label="Search docs" aria-keyshortcuts="/ Control+K Meta+K">${ICONS.search}<span class="search-trigger-label">Search docs</span><kbd class="kbd">/</kbd></button>`,
+    `  <div class="topbar-end"><a class="icon-btn" href="${REPO_URL}" aria-label="FOLO on GitHub">${ICONS.github}</a><button class="icon-btn theme-toggle" type="button" aria-label="Switch theme"><span class="i-system">${ICONS.monitor}</span><span class="i-sun">${ICONS.sun}</span><span class="i-moon">${ICONS.moon}</span></button></div>`,
+    `</header><div class="scrim" hidden></div><div class="shell">${sidebar(p.slug)}<main class="main" id="main" tabindex="-1">\n${p.main}\n</main></div>`,
+    '<dialog class="search" id="search" aria-label="Search the docs"><div class="search-box">',
+    `  <div class="search-field">${ICONS.search}<input id="search-input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list"><button class="search-close" type="button" aria-label="Close search"><kbd class="kbd">Esc</kbd><span class="search-close-icon">${ICONS.close}</span></button></div>`,
+    '  <ul class="search-results" id="search-results" role="listbox" aria-label="Results"></ul>',
+    '  <div class="search-foot"><p class="search-status" role="status" aria-live="polite"></p><button class="search-retry" type="button" hidden>Retry</button></div>',
+    '</div></dialog></body></html>\n',
+  ].join('\n');
 }

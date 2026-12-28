@@ -36,33 +36,25 @@ def _work(args):
             out["recall"] += [len(tb), (best_same >= 0.5).sum(), (best_same >= 0.75).sum(), (best_any >= 0.5).sum(), (best_any >= 0.75).sum()]
         boxes, scores, classes = postprocess(im, cfg)
         out["base"].append((boxes, scores, classes))
-        if len(boxes) == 0 or len(tb) == 0:
-            for k in KEYS[1:]:
-                out[k].append((boxes, scores, classes))
+        if not len(boxes) or not len(tb):
+            for k in KEYS[1:]: out[k].append((boxes, scores, classes))
             continue
         kt, same = iou_matrix(boxes, tb), classes[:, None] == tc[None, :]
-        kt_same = np.where(same, kt, -1)
-        gi = kt_same.argmax(axis=1)
+        kt_same = np.where(same, kt, -1); gi = kt_same.argmax(axis=1)
         gmax, cb = kt_same[np.arange(len(boxes)), gi], boxes.copy()
         for k in range(len(boxes)):
-            if gmax[k] <= 0:
-                continue
+            if gmax[k] <= 0: continue
             mb = cand[np.nonzero(im.pair_class == classes[k])[0]]
             if (inc := iou_matrix(boxes[k:k + 1], mb)[0] >= tau).any():
-                mb = mb[inc]
-                mt = iou_matrix(mb, tb[gi[k]:gi[k] + 1])[:, 0]
-                if mt[j := mt.argmax()] > gmax[k]:
-                    cb[k] = mb[j]
+                mb = mb[inc]; mt = iou_matrix(mb, tb[gi[k]:gi[k] + 1])[:, 0]
+                if mt[j := mt.argmax()] > gmax[k]: cb[k] = mb[j]
         out["cluster"].append((cb, scores, classes))
         m = gmax >= 0.3
         for frac, key in ((0.25, "box25"), (0.5, "box50"), (1.0, "box100")):
-            bb = boxes.copy(); bb[m] = boxes[m] + np.float32(frac) * (tb[gi[m]] - boxes[m])
-            out[key].append((bb, scores, classes))
-        other = np.where(~same, kt, -1)
-        oi = other.argmax(axis=1)
+            bb = boxes.copy(); bb[m] = boxes[m] + np.float32(frac) * (tb[gi[m]] - boxes[m]); out[key].append((bb, scores, classes))
+        other = np.where(~same, kt, -1); oi = other.argmax(axis=1)
         omax, cc = other[np.arange(len(boxes)), oi], classes.copy()
-        flip = (omax >= 0.5) & (omax > gmax)
-        cc[flip] = tc[oi[flip]]
+        flip = (omax >= 0.5) & (omax > gmax); cc[flip] = tc[oi[flip]]
         out["cls"].append((boxes, scores, cc))
     return out
 
@@ -75,8 +67,7 @@ def main():
     with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(a.dump, a.gt)) as ex:
         for part in ex.map(_work, [(cfg, lo, hi) for lo, hi in chunks(len(d), 125)]):
             rec += part["recall"]
-            for k in KEYS:
-                res[k].extend(part[k])
+            for k in KEYS: res[k].extend(part[k])
     truth = coco.Truth(a.gt)
     print(f"(a) recall ceiling over {int(rec[0])} non-crowd truths: same class IoU>=0.5 {rec[1] / rec[0]:.4f}, "
           f">=0.75 {rec[2] / rec[0]:.4f}; any class >=0.5 {rec[3] / rec[0]:.4f}, >=0.75 {rec[4] / rec[0]:.4f}")
@@ -84,8 +75,7 @@ def main():
     for k in KEYS:
         rows[k] = s = [float(x) for x in coco.eval_results(truth, files, res[k]).stats]
         print(fmt_ap_line(k, s, width=8), flush=True)
-    if a.out:
-        write_json(a.out, {"cfg": cfg, "rows": rows}, indent=1)
+    if a.out: write_json(a.out, {"cfg": cfg, "rows": rows}, indent=1)
 
 
 if __name__ == "__main__":

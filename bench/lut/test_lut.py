@@ -112,12 +112,10 @@ class TestLutFrontier(TempDirCase):
         raw_weights = {
             **{f"backbone.stage5.rep0.{k}": np.zeros((64, 64, *s), "<f4") for k, s in (("w3x3", (3, 3)), ("w1x3", (1, 3)), ("w3x1", (3, 1)), ("w1x1", (1, 1)))},
             "backbone.stage5.rep0.gamma_id": np.ones((64,), "<f4"), "backbone.aifi0.norm1.weight": np.ones((128,), "<f4"),
-            **{k: np.zeros(sh, "<f4") for k, sh in (("backbone.hyper.pe.conv.weight", (256, 1, 5, 5)), ("backbone.area_attn.qkv.conv.weight", (192, 64, 1, 1)),
-               ("backbone.area_attn.pe.conv.weight", (256, 1, 7, 7)), ("backbone.area_attn.gamma1", (256,)), ("backbone.aifi0.qkv.weight", (384, 128)),
-               ("backbone.aifi0.qkv.bias", (384,)), ("backbone.aifi0.gamma1", (128,)), ("head.fdr.cls_proj.weight", (64, 128, 1, 1)))},
+            **{k: np.zeros(sh, "<f4") for k, sh, _ in specs if not k.endswith(".conv.bias") and not k.startswith("backbone.stage5.rep0.")},
         }
         for pfx, c in (("backbone.stage5.rep0.", 64), ("backbone.hyper.pe.", 256), ("backbone.area_attn.qkv.", 192), ("backbone.area_attn.pe.", 256)):
-            raw_weights.update({pfx + "bn.weight": np.ones((c,), "<f4"), pfx + "bn.bias": np.zeros((c,), "<f4"), pfx + "bn.running_mean": np.zeros((c,), "<f4"), pfx + "bn.running_var": np.ones((c,), "<f4")})
+            raw_weights.update({pfx + "bn." + k: (np.ones if v else np.zeros)((c,), "<f4") for k, v in (("weight", 1), ("bias", 0), ("running_mean", 0), ("running_var", 1))})
         source_path, init_path = self.root / "frontier-source-f32.folo", self.root / "frontier-lut1-init.folo"
         packing.write_safetensors(source_path, raw_meta, raw_weights)
         initialize.initialize(SimpleNamespace(packed=packed_path, source=source_path, dest=init_path))

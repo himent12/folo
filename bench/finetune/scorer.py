@@ -11,10 +11,8 @@ _METRIC_KEYS = ("ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large", "ar1"
 
 def missing() -> str | None:
     for mod in NEEDS:
-        try:
-            importlib.import_module(mod)
-        except Exception as e:
-            return f"{mod}: {type(e).__name__}: {e}"
+        try: importlib.import_module(mod)
+        except Exception as e: return f"{mod}: {type(e).__name__}: {e}"
     return None
 
 
@@ -30,24 +28,21 @@ def check_detections(gt: dict, dets: list[dict]) -> None:
     if bad_cat := ({d["category_id"] for d in dets} - cat_ids):
         raise ValueError(f"detection category ids {sorted(bad_cat)} are not in the ground truth {sorted(cat_ids)}")
     for d in dets:
-        if len(d["bbox"]) != 4:
-            raise ValueError(f"malformed bbox {d['bbox']} (want [x, y, w, h])")
+        if len(d["bbox"]) != 4: raise ValueError(f"malformed bbox {d['bbox']} (want [x, y, w, h])")
 
 
 def degenerate_to_empty(dets: list[dict]) -> tuple[list[dict], int]:
     out, n = [], 0
     for d in dets:
         x, y, w, h = d["bbox"]
-        if w < 0 or h < 0:
-            d, n = {**d, "bbox": [x, y, max(0.0, w), max(0.0, h)]}, n + 1
+        if w < 0 or h < 0: d, n = {**d, "bbox": [x, y, max(0.0, w), max(0.0, h)]}, n + 1
         out.append(d)
     return out, n
 
 
 def ultralytics_to_gt(records: list[dict], gt: dict, class_map: list[int]) -> list[dict]:
     by_name = {im["file_name"]: im["id"] for im in gt["images"]}
-    if len(by_name) != len(gt["images"]):
-        raise ValueError("ground truth file names are not unique")
+    if len(by_name) != len(gt["images"]): raise ValueError("ground truth file names are not unique")
     cats, cls_of, out = [c["id"] for c in gt["categories"]], {cid: i for i, cid in enumerate(class_map)}, []
     for r in records:
         if (name := r.get("file_name")) is None or name not in by_name:
@@ -64,15 +59,11 @@ def score(gt: dict, dets: list[dict]) -> dict:
     gt = {"info": {}, "licenses": [], **gt}
     base = {"images": len(gt["images"]), "truths": len(gt["annotations"]), "detections": len(dets),
             "images_without_detections": len({im["id"] for im in gt["images"]} - {d["image_id"] for d in dets}), "inverted_boxes": inverted}
-    if not dets:
-        return {**dict.fromkeys(_METRIC_KEYS, 0.0), **base}
+    if not dets: return {**dict.fromkeys(_METRIC_KEYS, 0.0), **base}
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
-
     with contextlib.redirect_stdout(io.StringIO()):
-        coco_gt = COCO()
-        coco_gt.dataset = gt
-        coco_gt.createIndex()
+        coco_gt = COCO(); coco_gt.dataset = gt; coco_gt.createIndex()
         ev = COCOeval(coco_gt, coco_gt.loadRes([dict(d) for d in dets]), "bbox")
         ev.evaluate(); ev.accumulate(); ev.summarize()
     return {**{k: (float(v) if v >= 0 else None) for k, v in zip(_METRIC_KEYS, ev.stats)}, **base}

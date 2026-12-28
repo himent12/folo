@@ -68,9 +68,9 @@ class TestWbfJsonl(WbfCase):
             (lambda: wbf.detect_input_format(empty_json), "Cannot auto-detect format of empty file"),
             (lambda: wbf.fuse_files([coco_p], self.root / "bad_fmt.json", input_format="xml"), "--input-format"),
         ):
-            with self.assertRaisesRegex(ValueError, pat): fn()
+            self._assert_fail(fn, pat)
         for inp, fmt, out_n in (([jsonl_p], "coco", "bad_coco.json"), ([coco_p], "jsonl", "bad_jsonl.jsonl")):
-            with self.assertRaises(ValueError): wbf.fuse_files(inp, self.root / out_n, input_format=fmt)
+            self._assert_fail(lambda i=inp, f=fmt, o=out_n: wbf.fuse_files(i, self.root / o, input_format=f), "")
 
         self.assertEqual(wbf.fuse_files([coco_p], self.root / "out_coco.json")["format"], "coco")
         jsum = wbf.fuse_files([jsonl_p, jsonl_dot_json], self.root / "out_jsonl.jsonl")
@@ -158,13 +158,12 @@ class TestWbfJsonl(WbfCase):
         self.assertEqual((summary["skipped_zero_area_boxes"], summary["skipped_low_score_boxes"], summary["images"], summary["images_with_boxes"],
                           summary["empty_images"], summary["fused_boxes"], len(fused[0]["boxes"]), fused[1]["boxes"]), (2, 0, 2, 1, 1, 1, 1, []))
         val_ann = _write_json(self.root / "val_zero.json", {"images": [{"id": 999, "file_name": "000000000999.jpg", "width": 640, "height": 480}], "annotations": []})
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"):
-            wbf.fuse_jsonl_records([[_pred_rec("/data/000000000999.jpg", [jbox(0, 100.0, 0.0, 180.0, 0.0, 0.5)])]], val_annotations=val_ann)
+        self._assert_fail(lambda: wbf.fuse_jsonl_records([[_pred_rec("/data/000000000999.jpg", [jbox(0, 100.0, 0.0, 180.0, 0.0, 0.5)])]], val_annotations=val_ann), "val2017 leakage detected")
         records = [[_pred_rec("/data/\u00b2.jpg", [jbox(0, 10.0, 10.0, 50.0, 50.0, 0.9)])]]
         uni_fused, uni_sum = wbf.fuse_jsonl_records(records, val_annotations=val_ann)
         self.assertEqual((uni_sum["val_overlap_images"], len(uni_fused), uni_fused[0]["file"]), (0, 1, "/data/\u00b2.jpg"))
         blocklist = self.root / "forbidden.txt"; blocklist.write_text("\u00b2.jpg\n", "utf-8")
-        with self.assertRaisesRegex(ValueError, "val2017 leakage detected"): wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist)
+        self._assert_fail(lambda: wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist), "val2017 leakage detected")
         filtered, summary = wbf.fuse_jsonl_records(records, forbidden_ids_path=blocklist, exclude_val=True)
         self.assertEqual((filtered, summary["val_overlap_images"]), ([], 1))
 

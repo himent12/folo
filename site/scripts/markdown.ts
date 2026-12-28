@@ -30,21 +30,19 @@ export async function createMarkdown(): Promise<MarkdownIt> {
   const md = new markdownIt({ html: true, linkify: true });
   md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 
-  md.core.ruler.push('folo_headings', (state) => {
-    const slugger = new GithubSlugger(), headings: Heading[] = [], tokens = state.tokens;
+  md.core.ruler.push('folo_headings', ({ tokens, env, Token: T }) => {
+    const slugger = new GithubSlugger(), headings: Heading[] = [];
     for (let i = 0; i < tokens.length; i++) {
-      const open = tokens[i];
-      if (open.type !== 'heading_open') continue;
-      const inline = tokens[i + 1], text = inlineText(inline).trim(), id = slugger.slug(text), level = Number(open.tag.slice(1));
+      if (tokens[i].type !== 'heading_open') continue;
+      const open = tokens[i], inline = tokens[i + 1], text = inlineText(inline).trim(), id = slugger.slug(text), level = Number(open.tag.slice(1));
       open.attrSet('id', id);
       headings.push({ level, text, id });
-      if (level >= 2 && inline.children) inline.children.push(genHtml(state.Token, `<a class="h-anchor" href="#${id}" aria-label="Link to ${escapeHtml(text)}">#</a>`));
+      if (level >= 2 && inline.children) inline.children.push(genHtml(T, `<a class="h-anchor" href="#${id}" aria-label="Link to ${escapeHtml(text)}">#</a>`));
     }
-    state.env.headings = headings;
+    env.headings = headings;
   });
 
-  md.core.ruler.push('folo_tasks', (state) => {
-    const tokens = state.tokens;
+  md.core.ruler.push('folo_tasks', ({ tokens, Token: T }) => {
     for (let i = 2; i < tokens.length; i++) {
       const inline = tokens[i];
       if (inline.type !== 'inline' || tokens[i - 1].type !== 'paragraph_open' || tokens[i - 2].type !== 'list_item_open') continue;
@@ -52,7 +50,7 @@ export async function createMarkdown(): Promise<MarkdownIt> {
       if (!first || !m) continue;
       const [cls, label] = TASKS[m[1]];
       first.content = first.content.slice(m[0].length);
-      inline.children!.unshift(genHtml(state.Token, `<span class="task task-${cls}" role="img" aria-label="${label}" title="${label}"></span>`));
+      inline.children!.unshift(genHtml(T, `<span class="task task-${cls}" role="img" aria-label="${label}" title="${label}"></span>`));
       tokens[i - 2].attrJoin('class', 'task-item');
     }
   });
@@ -73,20 +71,21 @@ export async function createMarkdown(): Promise<MarkdownIt> {
   return md;
 }
 
+const h1Index = (tokens: Token[]) => tokens.findIndex((t) => t.type === 'heading_open' && t.tag === 'h1');
+
 export function parsePage(md: MarkdownIt, text: string): ParsedPage {
   const env: { headings?: Heading[] } = {}, tokens = md.parse(text, env), headings = env.headings ?? [], h1 = headings.find((h) => h.level === 1);
   if (!h1) throw new Error('no H1 title');
   let description = '';
-  for (let i = tokens.findIndex((t) => t.type === 'heading_open' && t.tag === 'h1') + 3; i < tokens.length && tokens[i].type !== 'heading_open'; i++) {
+  for (let i = h1Index(tokens) + 3; i < tokens.length && tokens[i].type !== 'heading_open'; i++)
     if (tokens[i].type === 'paragraph_open' && tokens[i].level === 0) { description = inlineText(tokens[i + 1]).replace(/\s+/g, ' ').trim(); break; }
-  }
   return { tokens, headings, title: h1.text, description };
 }
 
-export function withoutTitle(tokens: Token[]): Token[] {
-  const i = tokens.findIndex((t) => t.type === 'heading_open' && t.tag === 'h1');
+export const withoutTitle = (tokens: Token[]): Token[] => {
+  const i = h1Index(tokens);
   return i < 0 ? tokens : [...tokens.slice(0, i), ...tokens.slice(i + 3)];
-}
+};
 
 export function sections(tokens: Token[], title: string): Section[] {
   const out: Section[] = [{ id: '', title, text: '' }];

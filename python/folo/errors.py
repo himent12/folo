@@ -79,18 +79,12 @@ class FoloPanicError(FoloError):
 
 
 _STATUS_MAP: Dict[FoloStatus, Type[FoloError]] = {
-    FoloStatus.NULL_POINTER: FoloNullPointerError,
-    FoloStatus.INVALID_UTF8: FoloInvalidUtf8Error,
-    FoloStatus.INVALID_CONFIG: FoloInvalidConfigError,
-    FoloStatus.INVALID_HANDLE: FoloInvalidHandleError,
-    FoloStatus.INVALID_IMAGE: FoloInvalidImageError,
-    FoloStatus.INVALID_WEIGHTS: FoloInvalidWeightsError,
-    FoloStatus.IO: FoloIoError,
-    FoloStatus.DEVICE_NOT_FOUND: FoloDeviceNotFoundError,
-    FoloStatus.GPU_OOM: FoloGpuOomError,
-    FoloStatus.NOT_SUPPORTED: FoloNotSupportedError,
-    FoloStatus.INTERNAL: FoloInternalError,
-    FoloStatus.PANIC: FoloPanicError,
+    FoloStatus.NULL_POINTER: FoloNullPointerError, FoloStatus.INVALID_UTF8: FoloInvalidUtf8Error,
+    FoloStatus.INVALID_CONFIG: FoloInvalidConfigError, FoloStatus.INVALID_HANDLE: FoloInvalidHandleError,
+    FoloStatus.INVALID_IMAGE: FoloInvalidImageError, FoloStatus.INVALID_WEIGHTS: FoloInvalidWeightsError,
+    FoloStatus.IO: FoloIoError, FoloStatus.DEVICE_NOT_FOUND: FoloDeviceNotFoundError,
+    FoloStatus.GPU_OOM: FoloGpuOomError, FoloStatus.NOT_SUPPORTED: FoloNotSupportedError,
+    FoloStatus.INTERNAL: FoloInternalError, FoloStatus.PANIC: FoloPanicError,
 }
 
 

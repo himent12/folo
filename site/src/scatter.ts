@@ -71,38 +71,28 @@ export function scatter(
   const px = (v: number) => left + ((right - left) * v) / xMax, py = (v: number) => bottom - ((bottom - top) * (v - yMin)) / (yMax - yMin);
 
   const plot = document.createDocumentFragment();
-  const grid = (x1: number, y1: number, x2: number, y2: number, dash = false) =>
-    plot.append(element('line', { x1, y1, x2, y2, class: dash ? 'plot-guide' : 'plot-rule' }));
-  const text = (x: number, y: number, label: string, anchor = 'middle') =>
-    plot.append(element('text', { x, y, 'text-anchor': anchor }, label));
-  text(0, 14, yLabel + ' ↑', 'start');
-  text((left + right) / 2, height - 4, xLabel + ' ↓');
-  for (let v = yMin; v <= yMax; v += dy) { grid(left, py(v), right, py(v)); text(left - 8, py(v) + 4, String(v), 'end'); }
-  for (let v = 0; v <= xMax; v += dx) { grid(px(v), top, px(v), bottom, true); text(px(v), bottom + 20, String(v)); }
+  const line = (x1: number, y1: number, x2: number, y2: number, cls: string) => element('line', { x1, y1, x2, y2, class: cls });
+  const text = (x: number, y: number, label: string, anchor = 'middle') => element('text', { x, y, 'text-anchor': anchor }, label);
+  plot.append(text(0, 14, yLabel + ' ↑', 'start'), text((left + right) / 2, height - 4, xLabel + ' ↓'));
+  for (let v = yMin; v <= yMax; v += dy) plot.append(line(left, py(v), right, py(v), 'plot-rule'), text(left - 8, py(v) + 4, String(v), 'end'));
+  for (let v = 0; v <= xMax; v += dx) plot.append(line(px(v), top, px(v), bottom, 'plot-guide'), text(px(v), bottom + 20, String(v)));
 
   const points = models.map((m) => ({ m, x: px(m.costs[cost]), y: py(m.scores[score]) }));
   const target = points.find(({ m }) => m.model === reference);
-  if (target) {
-    plot.append(
-      element('line', { x1: left, y1: target.y, x2: right, y2: target.y, class: 'plot-reference' }),
-      element('line', { x1: target.x, y1: top, x2: target.x, y2: bottom, class: 'plot-reference' }),
-    );
-  }
+  if (target) plot.append(line(left, target.y, right, target.y, 'plot-reference'), line(target.x, top, target.x, bottom, 'plot-reference'));
   const taken = points.map(({ x, y }) => ({ x: x - 8, y: y - 8, w: 16, h: 16 }));
   svg.id ||= 'detector-plot-' + ++plotId;
   for (const [index, { m, x, y }] of points.entries()) {
-    const group = element('g', { 'data-model': m.model, class: m.folo ? 'plot-folo' : 'plot-yolo' });
-    if (reference === m.model) group.classList.add('is-reference');
-    const box = labelBox(x, y, m.folo ? 54 : 72, area, taken);
+    const group = element('g', { 'data-model': m.model, class: (m.folo ? 'plot-folo' : 'plot-yolo') + (reference === m.model ? ' is-reference' : '') });
+    const box = labelBox(x, y, m.folo ? 54 : 72, area, taken), mid = box.y + box.h / 2;
     taken.push(box);
-    const mid = box.y + box.h / 2;
     if (Math.abs(y - mid) > 1) group.append(element('line', { x1: x, y1: y, x2: x < box.x ? box.x : box.x + box.w, y2: mid }));
     markerLayer(group, points, index, svg.id).append(
       element('circle', { cx: x, cy: y, r: radius, class: 'plot-focus' }),
       m.folo ? element('circle', { cx: x, cy: y, r: 6, class: 'plot-mark' })
         : element('rect', { x: x - 5.5, y: y - 5.5, width: 11, height: 11, rx: 1, class: 'plot-mark' }),
     );
-    group.append(element('text', { x: box.x + box.w / 2, y: mid + 4, 'text-anchor': 'middle' }, modelLabel(m.model)));
+    group.append(text(box.x + box.w / 2, mid + 4, modelLabel(m.model)));
     plot.append(group);
   }
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);

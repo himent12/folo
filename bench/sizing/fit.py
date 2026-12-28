@@ -4,14 +4,11 @@ import argparse, hashlib, io, random, shutil, subprocess, sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
+from _common import sha256_file  # noqa: E402
 import numpy as np, orjson
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
-from _common import sha256_file  # noqa: E402
 
 SIZES = {"n": (448, 544, 640, 800, 960), "s": (320, 384, 448, 512, 640)}
 SPLITS = {

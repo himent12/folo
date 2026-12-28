@@ -21,43 +21,33 @@ def nvidia_smi(*, single_gpu: bool = False) -> dict:
     q = "name,driver_version,memory.used,memory.total,utilization.gpu,clocks.sm,clocks.max.sm,power.draw,temperature.gpu"
     try:
         lines = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
-        if single_gpu and len(lines) != 1:
-            return {"error": "matched prediction requires one physical GPU"}
+        if single_gpu and len(lines) != 1: return {"error": "matched prediction requires one physical GPU"}
         return dict(zip(q.split(","), (v.strip() for v in lines[0].split(","))))
-    except Exception as e:
-        return {"error": str(e)}
+    except Exception as e: return {"error": str(e)}
 
 
-def our_pids() -> set[int]:
-    return {4, os.getpid(), *(int(p) for p in os.environ.get("FOLO_BENCH_PIDS", "").split(",") if p)}
+def our_pids() -> set[int]: return {4, os.getpid(), *(int(p) for p in os.environ.get("FOLO_BENCH_PIDS", "").split(",") if p)}
 
 
 def proc_label(pid: int) -> str:
-    try:
-        import psutil
-        return f"pid {pid} {psutil.Process(pid).name()}"
-    except Exception:
-        return f"pid {pid}"
+    try: import psutil; return f"pid {pid} {psutil.Process(pid).name()}"
+    except Exception: return f"pid {pid}"
 
 
 def foreign_gpu_load(budget_s: float | None = None) -> dict[str, float] | None:
     ours, load = our_pids(), {}
     ps = r"(Get-Counter '\GPU Engine(*)\Utilization Percentage').CounterSamples | Where-Object CookedValue -gt 0.5 | ForEach-Object { $_.InstanceName + ' ' + $_.CookedValue }"
     cmd, timeout = (["powershell", "-NoProfile", "-Command", ps], 30) if sys.platform == "win32" else (["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], 10)
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=min(timeout, budget_s) if budget_s is not None else timeout)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if res.returncode != 0:
-        return None
+    try: res = subprocess.run(cmd, capture_output=True, text=True, timeout=min(timeout, budget_s) if budget_s is not None else timeout)
+    except (OSError, subprocess.SubprocessError): return None
+    if res.returncode != 0: return None
     if sys.platform == "win32":
         for line in res.stdout.splitlines():
             if (m := re.match(r"pid_(\d+)_\S+\s+([\d.,]+)$", line.strip())) and (pid := int(m.group(1))) not in ours:
                 load[pid] = load.get(pid, 0.0) + float(m.group(2).replace(",", "."))
     else:
         for tok in res.stdout.split():
-            if tok.strip().isdigit() and (pid := int(tok)) not in ours:
-                load[pid] = 100.0
+            if tok.strip().isdigit() and (pid := int(tok)) not in ours: load[pid] = 100.0
     return {proc_label(pid): round(v, 1) for pid, v in load.items() if v > BUSY_PCT}
 
 
@@ -80,15 +70,13 @@ class ContentionWatch(threading.Thread):
             hits = [load for t0, t1, load in self.samples if t1 > self.window_start and t0 < now]
             ok, peak = [h for h in hits if h is not None], {}
             for load in ok:
-                for k, v in load.items():
-                    peak[k] = max(peak.get(k, 0.0), v)
+                for k, v in load.items(): peak[k] = max(peak.get(k, 0.0), v)
             row.update(other_gpu_load_pct=dict(sorted(peak.items())), contention_samples=len(ok), contention_errors=len(hits) - len(ok))
             self.samples, self.window_start = [s for s in self.samples if s[1] > now - 60], now
         return row
 
     def reset(self) -> None:
-        with self.lock:
-            self.window_start = time.perf_counter()
+        with self.lock: self.window_start = time.perf_counter()
 
 
 WATCH = ContentionWatch()
@@ -97,23 +85,19 @@ WATCH = ContentionWatch()
 def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, float] | None:
     """Return the last observed load. A zero wait requests just one sample."""
     t0, failures = time.perf_counter(), 0
-    deadline = t0 + max_wait_s
-    load = foreign_gpu_load(max_wait_s if max_wait_s > 0 else None)
+    deadline, load = t0 + max_wait_s, foreign_gpu_load(max_wait_s if max_wait_s > 0 else None)
     while load != {} and (remaining := deadline - time.perf_counter()) > 0:
         if load is None:
             if (failures := failures + 1) >= max_failures:
-                print("[wait] GPU load unknown after repeated query failures", flush=True)
-                break
+                print("[wait] GPU load unknown after repeated query failures", flush=True); break
             delay = 5
         else:
             failures, delay = 0, 20
             print(f"[wait] GPU busy: {load} (% engine use); waited {max_wait_s - remaining:.0f} s", flush=True)
         time.sleep(min(delay, remaining))
-        if (remaining := deadline - time.perf_counter()) <= 0:
-            break
+        if (remaining := deadline - time.perf_counter()) <= 0: break
         load = foreign_gpu_load(remaining)
-    if load:
-        print(f"[wait] GPU still busy after {time.perf_counter() - t0:.0f} s: {load}", flush=True)
+    if load: print(f"[wait] GPU still busy after {time.perf_counter() - t0:.0f} s: {load}", flush=True)
     WATCH.reset()
     return load
 
@@ -121,15 +105,12 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
 def cpu_name() -> str:
     try:
         if sys.platform == "win32":
-            if out := subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"],
-                                     capture_output=True, text=True, timeout=20).stdout.strip():
+            if out := subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"], capture_output=True, text=True, timeout=20).stdout.strip():
                 return out
         elif sys.platform.startswith("linux"):
             for line in Path("/proc/cpuinfo").read_text().splitlines():
-                if line.partition(":")[0].strip() == "model name":
-                    return line.partition(":")[2].strip()
-    except Exception:
-        pass
+                if line.partition(":")[0].strip() == "model name": return line.partition(":")[2].strip()
+    except Exception: pass
     return platform.processor()
 
 
@@ -147,9 +128,13 @@ def environment() -> dict:
     }
 
 
+def _cuda_peak_mib(torch) -> dict:
+    return {"max_memory_allocated_mib": round(torch.cuda.max_memory_allocated() / 2**20),
+            "max_memory_reserved_mib": round(torch.cuda.max_memory_reserved() / 2**20)}
+
+
 def _infer(m, x, torch):
-    with torch.inference_mode():
-        return m(x)
+    with torch.inference_mode(): return m(x)
 
 
 def section_params(weights_dir: Path) -> dict:
@@ -267,8 +252,7 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
 
             iters = 30 // (3 if quick else 1)
             r = time_cuda(step, batch, warmup=10, iters=iters, tp_iters=iters)
-            r.update(model=name, amp=amp, batch=batch, max_memory_allocated_mib=round(torch.cuda.max_memory_allocated() / 2**20),
-                     max_memory_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20))
+            r.update(model=name, amp=amp, batch=batch, **_cuda_peak_mib(torch))
             rows.append(WATCH.tag(r))
             print(f"[train_step] {name} amp={int(amp)}: median {r['median_ms']:.2f} ms/step, {r['throughput_images_per_s']:.0f} img/s, peak alloc {r['max_memory_allocated_mib']} MiB", flush=True)
             del m, opt, targets; torch.cuda.empty_cache()
@@ -297,8 +281,7 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
     def on_epoch_end(tr):
         torch.cuda.synchronize()
         epoch_wall[tr.epoch].append(time.perf_counter()); epoch_cpu[tr.epoch].append(cpu_snapshot()); state["batch_size"] = tr.batch_size
-        mem.update(max_memory_allocated_mib=round(torch.cuda.max_memory_allocated() / 2**20),
-                   max_memory_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20), nvidia_smi_memory_used_mib=nvidia_smi().get("memory.used"))
+        mem.update(**_cuda_peak_mib(torch), nvidia_smi_memory_used_mib=nvidia_smi().get("memory.used"))
 
     for ev, cb in (("on_train_start", on_train_start), ("on_train_epoch_start", on_epoch_start),
                    ("on_train_batch_end", on_batch_end), ("on_train_epoch_end", on_epoch_end)):
@@ -369,13 +352,11 @@ def main() -> None:
     results: dict = {"schema": 2, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "environment": env, "config": config, "sections_meta": {}, "gpu_state": {}}
     prev: dict = {}
     if args.out.exists():
-        prev = read_json(args.out)
-        prev_meta = prev.get("sections_meta", {})
+        prev = read_json(args.out); prev_meta = prev.get("sections_meta", {})
         for k in SECTIONS:
             if k in prev and (k not in sections or (k == "train" and args.train_append)):
                 results["sections_meta"][k] = prev_meta.get(k, {"environment": prev["environment"], "config": prev["config"], "backfilled": True})
-            if k in prev and k not in sections:
-                results[k] = prev[k]
+            if k in prev and k not in sections: results[k] = prev[k]
         results["gpu_state"] = {k: v for k, v in prev.get("gpu_state", {}).items() if k not in sections}
         if args.train_append and "train" in sections and "train" in results["sections_meta"]:
             tkey = lambda m: (m["environment"]["torch"], m["environment"]["ultralytics"], m["environment"]["gpu"], m["environment"]["cpu"],

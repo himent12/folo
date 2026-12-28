@@ -29,26 +29,21 @@ def iou_xyxy(a, b, crowd=None):
              * np.clip(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), 0, None))
     area_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
     union = area_a[:, None] + ((b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1]))[None, :] - inter
-    if crowd is not None:
-        union = np.where(crowd[None, :], np.broadcast_to(area_a[:, None], union.shape), union)
+    if crowd is not None: union = np.where(crowd[None, :], np.broadcast_to(area_a[:, None], union.shape), union)
     return np.where(union > 0, inter / np.where(union > 0, union, 1), 0.0)
 
 
 def match(boxes, scores, classes, gt_boxes, gt_classes, gt_crowd):
     best, ignore = np.zeros(len(scores)), np.zeros(len(scores), dtype=bool)
     for c in np.unique(classes):
-        d = np.nonzero(classes == c)[0]
-        d = d[np.argsort(-scores[d], kind="stable")]
-        if not len(g := np.nonzero(gt_classes == c)[0]):
-            continue
-        crowd = gt_crowd[g]
-        iou, used = iou_xyxy(boxes[d], gt_boxes[g], crowd), np.zeros(len(g), dtype=bool)
+        d = np.nonzero(classes == c)[0]; d = d[np.argsort(-scores[d], kind="stable")]
+        if not len(g := np.nonzero(gt_classes == c)[0]): continue
+        crowd, used = gt_crowd[g], np.zeros(len(g), dtype=bool)
+        iou = iou_xyxy(boxes[d], gt_boxes[g], crowd)
         for r, k in enumerate(d):
             cand = np.where(~used & ~crowd, iou[r], -1.0)
-            if (j := int(np.argmax(cand)) if len(cand) else -1) >= 0 and cand[j] >= 0.5:
-                used[j], best[k] = True, cand[j]
-            elif crowd.any() and np.max(np.where(crowd, iou[r], 0.0)) >= 0.5:
-                ignore[k] = True
+            if (j := int(np.argmax(cand)) if len(cand) else -1) >= 0 and cand[j] >= 0.5: used[j], best[k] = True, cand[j]
+            elif crowd.any() and np.max(np.where(crowd, iou[r], 0.0)) >= 0.5: ignore[k] = True
     return best, ignore
 
 
@@ -61,8 +56,7 @@ def main():
         results = list(ex.map(_post, range(len(Dump(a.dump))), chunksize=16))
     rows = []
     for k, c in enumerate(cfgs):
-        n = tp = tp75 = ign = 0
-        ious = []
+        n = tp = tp75 = ign = 0; ious = []
         for file, outs in results:
             boxes, scores, classes = outs[k]
             t = np.array(truths.get(id_of[file], []), dtype=np.float64).reshape(-1, 6)
@@ -73,10 +67,8 @@ def main():
         row = {"name": c["name"], "detections": n, "crowd_matched": ign, "tp50": tp, "precision50": tp / scored,
                "precision75": tp75 / scored, "recall50": tp / n_truth, "mean_iou_tp": float(np.mean(ious)) if ious else 0.0}
         rows.append(row)
-        print(f"{c['name']:<12} dets {n:7d}  P50 {row['precision50']:.4f}  P75 {row['precision75']:.4f}  "
-              f"R50 {row['recall50']:.4f}  mean IoU of TPs {row['mean_iou_tp']:.4f}")
-    if a.out:
-        write_json(a.out, rows, indent=1)
+        print(f"{c['name']:<12} dets {n:7d}  P50 {row['precision50']:.4f}  P75 {row['precision75']:.4f}  R50 {row['recall50']:.4f}  mean IoU of TPs {row['mean_iou_tp']:.4f}")
+    if a.out: write_json(a.out, rows, indent=1)
 
 
 if __name__ == "__main__":

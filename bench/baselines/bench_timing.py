@@ -53,26 +53,22 @@ def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
 def cpu_wait_seconds(value: str | float) -> float:
     """Allow one sample without retries (zero), or a budget for at least one reliable sample."""
     seconds = float(value)
-    if seconds == 0 or (math.isfinite(seconds) and seconds >= MIN_CPU_SAMPLE_S):
-        return seconds
+    if seconds == 0 or (math.isfinite(seconds) and seconds >= MIN_CPU_SAMPLE_S): return seconds
     raise ValueError("CPU wait must be zero or at least 0.5 seconds")
 
 
 def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[int] | None = None) -> float:
     """Sample whole-host load, or the busiest monitored processor for a pinned run."""
     import psutil
-
-    def sample(s):
-        if cpus is None:
-            return psutil.cpu_percent(interval=s)
+    def sample(s: float) -> float:
+        if cpus is None: return psutil.cpu_percent(interval=s)
         loads = psutil.cpu_percent(interval=s, percpu=True)
         return max(loads[i] for i in cpus)
     t0, budget = time.perf_counter(), cpu_wait_seconds(max_wait_s) or 1.0
     load = sample(min(1.0, budget))
     if max_wait_s <= 0: return load
     while load >= below_pct and (remaining := budget - (time.perf_counter() - t0)) > 0:
-        if 10 <= int(budget - remaining) % 60 < 13:
-            print(f"[wait] CPU busy: {load}%; waited {budget - remaining:.0f} s", flush=True)
+        if 10 <= int(budget - remaining) % 60 < 13: print(f"[wait] CPU busy: {load}%; waited {budget - remaining:.0f} s", flush=True)
         time.sleep(min(2, remaining))
         if (remaining := budget - (time.perf_counter() - t0)) < MIN_CPU_SAMPLE_S: break
         load = sample(min(1.0, remaining))
@@ -82,17 +78,14 @@ def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0, cpus: list[in
 def cpu_snapshot(worker_pid: int | None = None, cpus: list[int] | None = None) -> tuple[float, ...]:
     """Wall, system, benchmark and optionally monitored CPU-seconds. Exclude monitoring helpers."""
     import psutil
-
     t, ours, me = psutil.cpu_times(), 0.0, psutil.Process()
     for p in [me, *([psutil.Process(worker_pid)] if worker_pid is not None else me.children(recursive=True))]:
-        try:
-            c = p.cpu_times(); ours += c.user + c.system
+        try: c = p.cpu_times(); ours += c.user + c.system
         except psutil.Error:
             if worker_pid is not None: raise
     busy = lambda ts: ts.user + ts.system + (sum(getattr(ts, n, 0.0) for n in ("nice", "irq", "softirq", "steal")) if worker_pid is not None else 0.0)
     snap = (time.perf_counter(), busy(t), ours)
-    if cpus is None:
-        return snap
+    if cpus is None: return snap
     per_cpu = psutil.cpu_times(percpu=True)
     return (*snap, sum(busy(per_cpu[i]) for i in cpus))
 
