@@ -229,7 +229,23 @@ fn dense_cpu() {
     };
     let rank =
         NmsConfig { iou: 0.78, fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..NmsConfig::val() };
+    // Count pre-NMS pairs outside the timed section. Use the same images
+    // for both thresholds, including when replaying a fine-tuned head.
+    let mut counts = [0usize; 2];
+    for head in &heads {
+        for (_, scores) in head.decode_images(0.5).expect("decode") {
+            for (count, conf) in counts.iter_mut().zip([0.25, 0.001]) {
+                *count += scores.iter().filter(|&&s| s > conf).count();
+            }
+        }
+    }
+    println!(
+        "{} classes, pairs/image at 0.25 and 0.001: {:?}",
+        heads[0].head.num_classes,
+        counts.map(|c| c as f64 / n as f64)
+    );
     for (name, cfg) in [
+        ("multi-label 0.25", NmsConfig { multi_label: true, ..NmsConfig::default() }),
         ("val", NmsConfig::val()),
         ("val + SEBF + DFL-Rank", rank.clone()),
         ("multi-label 0.25 + SEBF + DFL-Rank", NmsConfig { conf: 0.25, ..rank }),

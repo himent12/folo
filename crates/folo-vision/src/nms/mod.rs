@@ -441,6 +441,16 @@ pub fn non_max_suppression_pairs_with_inputs(
 ) -> Vec<Detection> {
     debug_assert!(cfg.multi_label, "non_max_suppression_pairs is the multi-label path");
     pairs.sort_unstable_by_key(|&(a, c, _)| (a, c));
+    nms_sorted_pairs(pairs, bbox_of, dfl, cfg)
+}
+
+/// Apply the ordinary filters and caps to pairs already ordered by anchor, then class.
+pub(crate) fn nms_sorted_pairs(
+    pairs: Vec<(u32, u32, f32)>,
+    bbox_of: impl Fn(u32) -> Xyxy,
+    dfl: DflInputs<'_>,
+    cfg: &NmsConfig,
+) -> Vec<Detection> {
     let cands = pairs
         .into_iter()
         .filter(|&(_, c, s)| cand_allowed(cfg, s, c))
