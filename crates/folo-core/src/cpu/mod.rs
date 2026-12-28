@@ -9,7 +9,7 @@ use crate::{CpuStorage, DType, Device, Element, Error, Layout, Result, Shape, St
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod attention;
-mod cast;
+pub(crate) mod cast;
 mod conv;
 pub(crate) mod elementwise;
 pub mod gemm;

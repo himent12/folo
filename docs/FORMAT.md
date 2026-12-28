@@ -361,6 +361,9 @@ keep counting all boxes on resume and subsequent saves. Use a binary that suppor
    `FoloModel::from_file_for_inference`) converts the model, not the file: a fused `F16` file loads into an `F16`
    model on the CPU with no `F32` copy. For GPU inference, each tensor is uploaded once after strict loading
    succeeds, including when the file uses LUT1 packing. Other files load and fuse in `F32` before conversion.
+   On little-endian hosts the loader copies dense floating-point data directly into contiguous CPU tensors
+   of the same dtype. It can also widen aligned `F16` data directly into `F32` destinations. Unaligned half
+   data remains valid and uses the ordinary decoder when widening.
 6. Files with `folo.fused = "true"` contain a different tensor set (no BatchNorm). They can be loaded for inference
    only; loading them for training is an error that says so.
 

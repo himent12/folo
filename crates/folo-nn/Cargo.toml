@@ -39,3 +39,7 @@ harness = false
 [[bench]]
 name = "packed_load"
 harness = false
+
+[[bench]]
+name = "dense_load"
+harness = false

@@ -574,7 +574,7 @@ impl FoloFile {
                 && dst.is_contiguous()
             {
                 dst.update_f32(|values| block.expand(values))?;
-            } else {
+            } else if !self.try_load_dense(i, dst)? {
                 dst.copy_from(&self.tensor_at(i)?.to_dtype(dst.dtype())?.to_device(dst.device())?)?;
             }
             loaded.push(name.to_string());
@@ -584,6 +584,17 @@ impl FoloFile {
         let missing =
             targets.iter().filter(|t| !done.contains(t.name.as_str())).map(|t| t.name.clone()).collect();
         Ok(LoadReport { source, loaded, skipped, missing })
+    }
+
+    fn try_load_dense(&self, i: usize, dst: &Tensor) -> Result<bool> {
+        // A packed block that needs scalar decoding also has no checked fast path.
+        // Its logical dtype is F16, but its physical bytes are still LUT1 codes.
+        if cfg!(target_endian = "big") || matches!(self.packed.get(i), Some(Some(_))) {
+            return Ok(false);
+        }
+        let info = &self.container.tensors[i];
+        let Some(dtype) = info.dtype.to_core() else { return Ok(false) };
+        Ok(dst.try_copy_from_float_bytes(self.container.data(&self.bytes, info), dtype)?)
     }
 }
 
