@@ -1,5 +1,5 @@
 //! The pre-NMS candidate dump of hill-climb 3's `fusion` lane (docs/notes/hill/r3-fusion.md): runs a model over
-//! the images of a COCO split with validation's preprocessing and decode (the GPU path `folo val` takes) and writes,
+//! the images of a COCO split with validation's preprocessing and decode (CPU or GPU) and writes,
 //! for every anchor with any class score `> conf`, its decoded box (network-input and original-image pixels) and its
 //! `4 · reg_max` DFL logits, plus every `(anchor, class, score)` pair with score `> conf`. `bench/fusion/` rebuilds
 //! FOLO's post-process from it.
@@ -54,6 +54,28 @@ fn write_u32s(w: &mut impl Write, iter: impl IntoIterator<Item = u32>) -> std::i
         w.write_all(&v.to_le_bytes())?;
     }
     Ok(())
+}
+
+// The validation loader scales letterboxed bytes by 1/255. Recover them before moving the
+// original f32 buffer into the model, keeping the forward pass identical with or without --input.
+fn write_cpu_input(w: &mut impl Write, pixels: &[f32]) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    for chunk in pixels.chunks(buf.len()) {
+        for (dst, &v) in buf.iter_mut().zip(chunk) {
+            *dst = (v * 255.0).round() as u8;
+        }
+        w.write_all(&buf[..chunk.len()])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_input_round_trips_letterbox_bytes() {
+    let bytes: Vec<u8> = (0..=255).cycle().take(8193).collect();
+    let pixels: Vec<_> = bytes.iter().map(|&v| f32::from(v) * (1.0 / 255.0)).collect();
+    let mut out = Vec::new();
+    write_cpu_input(&mut out, &pixels).unwrap();
+    assert_eq!(out, bytes);
 }
 
 fn download_levels<T: folo_core::Element>(
@@ -171,10 +193,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect()
             }
         };
-        if input && !bytes {
-            return Err("--input needs a GPU device (u8 images)".into());
+        if let Some(f) = &mut input_f {
+            if bytes {
+                f.write_all(&b.images_u8)?;
+            } else {
+                write_cpu_input(f, &b.images)?;
+            }
         }
-        let input_bytes = if input { b.images_u8.clone() } else { Vec::new() };
         let x = if bytes {
             Tensor::from_vec(std::mem::take(&mut b.images_u8), b.shape)?
         } else {
@@ -275,10 +300,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 local += 1;
                 n_anchors += 1;
-            }
-            if let Some(f) = input_f.as_mut() {
-                let plane = b.shape[1] * b.shape[2] * b.shape[3];
-                f.write_all(&input_bytes[i * plane..(i + 1) * plane])?;
             }
             if let Some(f) = stem_f.as_mut() {
                 for (v, per) in &stem_out {

@@ -50,6 +50,10 @@ category) within `1e-12` on the 0–1 scale.
   Full COCO evaluation can require several GB of RAM. For saved `run.py --records` pickles,
   the existing [`fusion/bootstrap.py`](fusion/bootstrap.py) command is unchanged.
 
+When only postprocessing changes, [replay one forward pass](../docs/notes/rank-decoder.md#replay-one-forward-pass)
+with the Rust `candidate_replay` example. It writes one COCO results file per invocation for the same
+`paired_ap.py` command. Include `--input` in the original `candidate_dump` run to compare RGB refinement.
+
 ## Choosing an image size
 
 [`sizing/fit.py`](sizing/fit.py) fits the optional [single-pass size selector](../docs/notes/auto-size.md)

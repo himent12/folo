@@ -34,6 +34,15 @@ folo-test-support.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time.workspace = true
 
+# Run the dump and replay fixtures in the ordinary workspace suite.
+[[example]]
+name = "candidate_dump"
+test = true
+
+[[example]]
+name = "candidate_replay"
+test = true
+
 [[bench]]
 name = "post"
 harness = false
