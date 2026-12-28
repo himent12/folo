@@ -415,6 +415,49 @@ fn narrow_direct_panels_match_shifted_rows() {
 }
 
 #[test]
+fn narrow_panels_cover_offset_outputs_and_packed_weight_fallback() {
+    let _ng = crate::no_grad();
+    for (batch, c, hw, o) in [
+        (2, 192, [8, 8], 192),
+        (1, 192, [8, 16], 192),
+        (1, 127, [16, 16], 128),
+        (1, 385, [8, 8], 192),
+        (1, 192, [8, 8], 193),
+    ] {
+        assert!(!geom(batch, c, hw, o, [3; 2], iso(1, 1, 1, 1)).pack_shifted_panels());
+    }
+    // Force the row driver directly so AVX-512 hosts also exercise the two
+    // AVX2 loads. Ordinary convolution gives the paired kernel precedence.
+    for side in [8, 16] {
+        let g = geom(1, 129, [side; 2], 131, [3; 2], iso(1, 1, 1, 1));
+        let (x, wt) = case_data(9, &g);
+        let planes = x.chunks_exact(g.ohw()).collect::<Vec<_>>();
+        let ordinary = ShiftedRows::new(&planes, &g, false);
+        let narrow = ShiftedRows::build(&planes, &g, false, true);
+        assert_bits_eq(&narrow.buf, &ordinary.buf, "narrow halo and plane slack");
+        let (m, k, len) = (g.o, g.kdim(), g.o * g.ohw());
+        for a in [Strided::lhs(&wt, 0, k, 1), Strided::lhs(&wt, 0, 1, m)] {
+            let run = |sr: &ShiftedRows, pack, out: &mut [f32]| {
+                let b = RowPtrs { rows: &sr.rows, n: sr.n, pack };
+                gemm_rows(m, k, &a, &b, out, sr.map, 4, None);
+            };
+            let mut expected = vec![f32::NAN; len];
+            run(&ordinary, false, &mut expected);
+            assert!(expected.iter().all(|x| x.is_finite()));
+            for offset in [0, 4] {
+                let mut buf = vec![f32::NAN; len + 36];
+                let start = 16 + buf.as_ptr().align_offset(64) + offset;
+                let (prefix, rest) = buf.split_at_mut(start);
+                let (out, suffix) = rest.split_at_mut(len);
+                run(&narrow, true, out);
+                assert_bits_eq(out, &expected, "narrow output");
+                assert!(prefix.iter().chain(suffix.iter()).all(|x| x.is_nan()));
+            }
+        }
+    }
+}
+
+#[test]
 fn narrow_input_gradient_preserves_row_boundaries_and_nonfinite_values() {
     // Autograd runs backward under no_grad. Its flipped stride-one convolution
     // uses the same direct panels, with the channel counts swapped and no bias.

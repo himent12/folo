@@ -7,6 +7,7 @@
 //! Pass `pw-n`, `pw-s` or `pw-v2` for pointwise SiLU layers and bias-only output heads of folo-n, folo-s
 //! or folo2-n, including channel concatenations.
 //! Pass `flow` for direct 3×3 convolutions in the World and Omni Nano residual blocks.
+//! This comparison uses 21 fixed pairs per shape and ignores `FOLO_BENCH_BUDGET_MS`.
 
 use folo_core::rng::Rng;
 use folo_core::{Conv2dParams, Tensor, UnaryOp, no_grad};

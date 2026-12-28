@@ -110,8 +110,8 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   for folo2-n. These weighted layer totals exclude dedicated pyramid projections and attention.
 - Other row-major A operands whose packed form fits one K super-block (16 MiB) are not packed at all: the
   micro-kernels broadcast their rows through row pointers, the same FMAs in the same order (bit for bit the packed
-  path), so non-cached convs have no serial packing pass. In `gemm_rows`, aligned full-width tiles (`map.ow == map.wp`)
-  write directly into the destination buffer instead of copying through a `th × tw` scratch tile.
+  path), so non-cached convs have no serial packing pass. In `gemm_rows`, full-width tiles
+  (`map.ow == map.wp`) and compact 8×8 and 16×16 panels write directly into the destination buffer.
 - Register epilogues (`RegEpi`) fuse bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish directly onto the
   micro-kernel accumulators before storing; other activations run as a pass over each finished row segment in cache.
 - A batched `matmul` splits the pool between its matrices.
