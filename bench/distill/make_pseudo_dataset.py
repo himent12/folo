@@ -14,7 +14,7 @@ from _common import (  # noqa: E402
     IMAGE_EXTS, cli, coco_categories_map, format_yolo_line, link_or_copy, read_json, sha256_file, write_json,
 )
 from _shared import (  # noqa: E402,F401
-    CONTENT_ARGS, EXPORT_ARGS, non_empty_path, has_val2017_component as _has_val2017_component,
+    export_arg, has_val2017_component as _has_val2017_component,
     load_forbidden_set, norm_stem as _norm_stem, raise_val_leakage, stem_int as _stem_int,
 )
 
@@ -460,28 +460,60 @@ def build_dataset(
     return summary
 
 
+def non_empty_path(raw: str) -> Path:
+    if not raw or not raw.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(raw)
+
+
+CONTENT_ARGS = (
+    ("--forbidden-content-dir", {"type": non_empty_path, "action": "extend", "nargs": "+", "help": "holdout image directories to compare by content (repeatable)"}),
+    ("--forbidden-content-mode", {"choices": ("bytes", "rgb"), "help": "match encoded bytes (default) or decoded RGB pixels (requires Pillow)"}),
+)
+
 _CLI_SPEC = (
     ("--predictions", {"type": Path, "nargs": "+", "required": True, "help": "one or more `folo predict --json` JSONL files or COCO results JSON files"}),
     ("--output", {"type": Path, "required": True, "help": "destination dataset root directory"}),
+    export_arg("--format", "output dataset format"),
+    export_arg("--min-conf", "minimum box confidence in [0, 1]"),
+    export_arg("--min-active-conf", "optional active-box confidence threshold >= --min-conf (requires --soft-scores; drops unlabeled images without any active box unless --keep-empty, keeping boxes in [min-conf, min-active-conf) as ignore masks for loss.pseudo_ignore_below)"),
+    export_arg("--per-class-conf", "optional per-class threshold JSON (`folo val --save-thresholds` or `{class: conf}`)"),
+    export_arg("--class-topk", "keep at most top-K boxes per class per image after confidence filtering"),
+    export_arg("--max-det-per-image", "maximum total boxes per pseudo-labeled image (default: 100)"),
     ("--min-box-px", {"type": float, "default": 2.0, "help": "minimum box width and height in pixels (> 0, default: 2.0)"}),
     ("--keep-empty", {"action": "store_true", "help": "keep unlabeled images with zero surviving boxes as negative samples"}),
-    ("--unlabeled-info", {"type": Path, "default": None, "help": "COCO image_info JSON for COCO results input"}),
+    export_arg("--soft-scores", "write YOLO confidence scores to soft_scores.jsonl sidecar (keeping 5-col .txt) or COCO `score` field"),
+    ("--unlabeled-info", {"type": Path, "default": None, "help": "COCO image_info JSON (e.g. image_info_unlabeled2017.json) for COCO results input"}),
     ("--unlabeled-dir", {"type": Path, "default": None, "help": "folder containing unlabeled JPEGs (e.g. COCO unlabeled2017/)"}),
+    export_arg("--train-annotations", "optional COCO instances_train2017.json to merge with pseudo-labeled images"),
+    export_arg("--train-images-dir", "folder containing real train2017 JPEGs (paired with --train-annotations)"),
     ("--categories", {"type": Path, "default": None, "help": "optional JSON with COCO categories list when --train-annotations is omitted"}),
+    export_arg("--val-annotations", "COCO instances_val2017.json for mandatory zero-leakage validation check"),
+    export_arg("--val-images-dir", "folder of validation images for zero-leakage check"),
     ("--forbidden-ids", {"type": Path, "default": None, "help": "optional text/JSON file of forbidden image IDs or filenames"}),
-    *EXPORT_ARGS,
+    *CONTENT_ARGS,
+    export_arg("--exclude-val", "drop any unlabeled images overlapping with val instead of aborting"),
+    export_arg("--allow-no-val-guard", "explicitly bypass the requirement for at least one non-empty validation leakage reference"),
+    export_arg("--overwrite", "clear and replace generated output inside a non-empty --output directory"),
+    export_arg("--link-mode", "how to place images into output/images/train (default: auto = hardlink -> symlink -> copy)"),
 )
-_DATASET_OPT_MAP = {
-    "fmt": "format", "min_conf": "min_conf", "min_active_conf": "min_active_conf", "per_class_conf_path": "per_class_conf",
-    "class_topk": "class_topk", "max_det_per_image": "max_det_per_image", "soft_scores": "soft_scores",
-    "train_annotations": "train_annotations", "train_images_dir": "train_images_dir", "val_annotations": "val_annotations",
-    "val_images_dir": "val_images_dir", "forbidden_content_dirs": "forbidden_content_dir", "forbidden_content_mode": "forbidden_content_mode",
-    "exclude_val": "exclude_val", "allow_no_val_guard": "allow_no_val_guard", "overwrite": "overwrite", "link_mode": "link_mode",
-}
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace: return cli(_CLI_SPEC, __doc__, argv)
-def dataset_options(args: argparse.Namespace) -> dict[str, Any]: return {k: getattr(args, v) for k, v in _DATASET_OPT_MAP.items()}
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return cli(_CLI_SPEC, __doc__, argv)
+
+
+def dataset_options(args: argparse.Namespace) -> dict[str, Any]:
+    return dict(
+        fmt=args.format, min_conf=args.min_conf, min_active_conf=args.min_active_conf,
+        per_class_conf_path=args.per_class_conf,
+        class_topk=args.class_topk, max_det_per_image=args.max_det_per_image, soft_scores=args.soft_scores,
+        train_annotations=args.train_annotations, train_images_dir=args.train_images_dir,
+        val_annotations=args.val_annotations, val_images_dir=args.val_images_dir,
+        forbidden_content_dirs=args.forbidden_content_dir, forbidden_content_mode=args.forbidden_content_mode,
+        exclude_val=args.exclude_val, allow_no_val_guard=args.allow_no_val_guard,
+        overwrite=args.overwrite, link_mode=args.link_mode,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

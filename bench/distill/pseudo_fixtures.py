@@ -8,7 +8,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import write_json, write_jsonl  # noqa: E402
+from _common import write_json  # noqa: E402
 from _test_support import TempDirCase  # noqa: E402
 import make_pseudo_dataset as mpd  # noqa: E402
 import wbf_ensemble as wbf  # noqa: E402
@@ -19,7 +19,9 @@ def _write_json(path: Path, obj: object) -> Path:
 
 
 def _write_jsonl(path: Path, records: list[dict[str, object]]) -> Path:
-    return write_jsonl(path, records)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r) for r in records) + ("\n" if records else ""), encoding="utf-8")
+    return path
 
 
 def _write_dummy_jpg(path: Path) -> Path:
