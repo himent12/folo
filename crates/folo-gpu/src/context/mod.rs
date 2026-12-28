@@ -425,6 +425,15 @@ pub struct GpuContext {
     inner: Arc<Inner>,
 }
 
+/// A lookup cache must not keep an unregistered device alive.
+pub(crate) struct WeakGpuContext(Weak<Inner>);
+
+impl WeakGpuContext {
+    pub(crate) fn upgrade(&self) -> Option<GpuContext> {
+        self.0.upgrade().map(|inner| GpuContext { inner })
+    }
+}
+
 impl std::fmt::Debug for GpuContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuContext").field("adapter", &self.inner.summary.name).finish()
@@ -438,6 +447,10 @@ const NO_BLOCKING: &str = "blocking GPU calls are not available in the browser; 
      (GpuContext::shared_async, folo_gpu::init_async, folo_gpu::download_async)";
 
 impl GpuContext {
+    pub(crate) fn downgrade(&self) -> WeakGpuContext {
+        WeakGpuContext(Arc::downgrade(&self.inner))
+    }
+
     /// Whether f16 GEMM and conv kernels currently run on tensor cores.
     pub fn tensor_cores(&self) -> bool {
         self.inner.tensor_cores.load(Ordering::Relaxed)

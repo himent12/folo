@@ -1593,6 +1593,8 @@ Keep the guard bound (use `_ctx` if unused) until the last operation on that dev
 
 `folo_gpu::init()` registers `GpuBackend` over `GpuContext::shared()` as `Device::Gpu(0)`; custom setups build
 `GpuBackend::new(ctx, device)` and call `folo_core::backend::register_backend` themselves.
+The thread-local cache for `folo_gpu::context_for` holds weak references. Replacing a registration invalidates
+cached lookups without leaving a worker's stale snapshot responsible for destroying the old GPU queue at thread exit.
 
 ```rust
 let dev = folo_gpu::init()?;                          // Device::Gpu(0)

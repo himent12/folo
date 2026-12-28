@@ -26,6 +26,26 @@ fn backend_parsing() {
 }
 
 #[test]
+fn stale_context_cache_releases_replaced_queue_before_thread_exit() {
+    let Some((ctx, dev)) = super::alloc_private_dev() else { return };
+    let replacement = GpuContext::shared().unwrap();
+    let old = ctx.downgrade();
+    std::thread::spawn(move || {
+        // Even a miss used to pin every queue. Initialize the cache before wgpu's
+        // debug lock tracker, which would then be destroyed first on thread exit.
+        assert!(crate::context_for(folo_core::Device::Gpu(usize::MAX)).is_none());
+        assert!(crate::context_for(dev).unwrap().same_device(&ctx));
+        ctx.sync().unwrap();
+        drop(ctx);
+        crate::register(replacement, dev).unwrap();
+        // Do not refresh the stale snapshot before the thread exits.
+        assert!(old.upgrade().is_none());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn vulkan_adapters_report_their_memory() {
     let ctx = gpu!();
     let s = ctx.summary();
