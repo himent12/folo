@@ -199,6 +199,7 @@ struct StepBatch<'a> {
 struct StepFixture<'a> {
     trainer: &'a Trainer,
     ctx: &'a folo_gpu::GpuContext,
+    distill: Option<&'a DistillConfig>,
     snapshot: RunningStats,
     loss_cfg: LossConfig,
     o2o_cfg: LossConfig,
@@ -213,7 +214,7 @@ impl<'a> StepFixture<'a> {
         snapshot.extend_training(aux).unwrap();
         let loss_cfg = trainer.epoch_loss_cfg(0);
         let o2o_cfg = loss_cfg.o2o_branch(keeps_tal);
-        Self { trainer, ctx, snapshot, loss_cfg, o2o_cfg }
+        Self { trainer, ctx, distill: trainer.cfg.distill.as_ref(), snapshot, loss_cfg, o2o_cfg }
     }
 
     fn run<T>(
@@ -225,8 +226,7 @@ impl<'a> StepFixture<'a> {
     ) -> (super::step::StepOutcome, T) {
         let (trainer, ctx, x) = (self.trainer, self.ctx, batch.x);
         let with_teacher = trainer.teacher.is_some();
-        let need_kd_asg =
-            with_teacher && trainer.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let need_kd_asg = with_teacher && self.distill.is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
         let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(x).unwrap());
         let v2 = trainer.model.as_v2().unwrap();
         let aux_head = trainer.aux_head.as_ref().unwrap();
@@ -266,7 +266,7 @@ impl<'a> StepFixture<'a> {
             out: det_out.head,
             targets: batch.targets,
             loss_cfg: &self.loss_cfg,
-            distill: trainer.cfg.distill.as_ref(),
+            distill: self.distill,
             o2o_cfg: &self.o2o_cfg,
             snapshot: &self.snapshot,
         };
@@ -313,21 +313,32 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
     let (vfm_p5, vfm_p4) = (vfm_pair(2, 2, dev, &mut rng), vfm_pair(2, 4, dev, &mut rng));
 
-    let has_tc = ctx.caps().coop_f16 && ctx.caps().shader_f16;
-    let modes: Vec<(HeadMode, bool)> = if has_tc {
-        vec![(HeadMode::O2m, false), (HeadMode::O2o, false), (HeadMode::O2m, true)]
-    } else {
-        vec![(HeadMode::O2m, false), (HeadMode::O2o, false)]
-    };
+    let mut modes =
+        vec![(HeadMode::O2m, false, false), (HeadMode::O2o, false, false), (HeadMode::O2m, false, true)];
+    if ctx.caps().coop_f16 && ctx.caps().shader_f16 {
+        modes.push((HeadMode::O2m, true, false));
+    }
 
-    for (head, amp) in modes {
-        let cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
+    for (head, amp, closed) in modes {
+        let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
+        let d = cfg.distill.as_mut().unwrap();
+        d.close_scale = 0.25;
+        let scheduled = super::epoch_distill_cfg(d, closed).unwrap();
+        // Independent reference for the closed-window losses and every parameter gradient.
+        // The CrossKD multiplier stays at 0.7 because it uses the reduced class and DFL gains.
+        let mut explicit = d.clone();
+        if closed {
+            (explicit.cls_gain, explicit.dfl_gain) = (0.125, 0.375);
+            (explicit.cwd_gain, explicit.iou_gain) = (0.15, 0.125);
+            (explicit.vfm_gain, explicit.vfm_p4_gain) = (0.2, 0.1);
+        }
         let trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
         let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32.clone() };
 
         let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
         let run_step = |pipelined: bool, poison: Option<&str>| {
-            let fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
+            let mut fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
+            fixture.distill = Some(if pipelined { &scheduled } else { &explicit });
             let (out, w0) = fixture.run(&batch, pipelined, poison, || {
                 ctx.sync().unwrap();
                 wait_count(&ctx)
@@ -359,7 +370,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         ] {
             assert!(
                 a.is_finite() && b.is_finite() && (a - b).abs() <= tol + 1e-3 * b.abs(),
-                "{head:?} amp={amp} {name}: {a} vs {b}"
+                "{head:?} amp={amp} closed={closed} {name}: {a} vs {b}"
             );
         }
 
@@ -379,7 +390,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
             let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(
                 max_diff <= (if amp { 5e-3 } else { 2e-3 }) * max_ref + 1e-4,
-                "{head:?} amp={amp} param {pname}: max_diff={max_diff} (max_ref={max_ref})"
+                "{head:?} amp={amp} closed={closed} param {pname}: max_diff={max_diff} (max_ref={max_ref})"
             );
         }
     }

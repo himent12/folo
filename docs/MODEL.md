@@ -1466,7 +1466,8 @@ Similarly, when `cross_kd_gain > 0`, primary teacher 0 is a `FoloV2Model`, and t
 `DistillAdapters` attaches training-only `1×1` Conv2d projections `distill_adapter.cross_box.{p3,p4,p5}` (`c_box_s → c_box_t`)
 and `distill_adapter.cross_cls.{p3,p4,p5}` (`c_cls_s → c_cls_t`) before feeding `CrossKdFeatures` into the frozen teacher's
 `forward_cross_tail` (when `(c_box, c_cls)` already match, the zero-adapter fast path runs unchanged). All adapter weights
-join the optimizer's `decay` group and biases join `bias`, update on every step, and save under `distill_adapter.*` in
+join the optimizer's `decay` group and biases join `bias`. They receive gradients while distillation is active
+and are saved under `distill_adapter.*` in
 checkpoints (`FORMAT.md`) so `--resume` is bit-exact — while **never** entering `ModelEma`, `ema.*`, or exported `.folo` /
 ONNX inference weights.
 
@@ -1541,7 +1542,7 @@ with gradient `B · iou_gain · w_a · (sigmoid(iou_raw_S) − p_iou~) / N` and 
 
 **Reported.** `λc · L_kc`, `λd · L_kd`, `L_cwd / B` (when `cwd_gain > 0`), `L_vfm(P5) / B` (when `vfm_gain > 0`),
 `L_vfm(P4) / B` (when `vfm_p4_gain > 0`), and `iou_gain · L_kiou` (when `iou_gain > 0`, without `B`, like §7.4's items)
-are read back once per batch in a single batched GPU download; the epoch logs one line (`epoch E: distillation cls … dfl … [cwd … ][vfm … ][vfm_p4 … ][iou … ]over n batches …`
+are read back in a single GPU download per batch with active distillation. Each such epoch logs one line (`epoch E: distillation cls … dfl … [cwd … ][vfm … ][vfm_p4 … ][iou … ]over n batches …`
 with a detector teacher, or `epoch E: distillation [vfm … ][vfm_p4 … ]over n batches …` for standalone VFM),
 the means over its finite batches and over their first and last quarter; for an `o2o` student `cls`/`dfl` are not weighted by `w_m`. `LossItems`, the `step` and `epoch` events and the API's
 loss object do not change. A batch whose distillation terms are not finite is a non-finite batch (§8.3).
