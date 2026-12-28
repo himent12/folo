@@ -290,17 +290,18 @@ mod tests {
 
     #[test]
     fn validation_keeps_core_and_model_errors_distinct() {
-        let read = |decoded| {
-            let batch = PairBatch {
-                records: Tensor::from_vec(vec![9u32; 4], [1, 4]).unwrap(),
-                decoded,
-                iou: None,
-                cap: 1,
-            };
+        let read = |records| {
+            let batch = PairBatch { records, decoded: Tensor::zeros([1, 5, 1]), iou: None, cap: 1 };
             batch.finish::<crate::Error>(&NmsConfig::val(), DflAuxOutputs::Host(DflAux::default()), |_, _| {})
         };
-        assert!(matches!(read(Tensor::zeros([1, 5])), Err(crate::Error::Core(_))));
-        assert!(matches!(read(Tensor::zeros([1, 5, 1])), Err(crate::Error::Nn(ModelError::Invalid(_)))));
+        // The readback expects u32 words. A valid buffer with an impossible
+        // count instead fails in the model's candidate validation.
+        assert!(matches!(
+            read(Tensor::zeros([1, 4])),
+            Err(crate::Error::Core(CoreError::DTypeMismatch { .. }))
+        ));
+        let invalid_count = Tensor::from_vec(vec![9u32; 4], [1, 4]).unwrap();
+        assert!(matches!(read(invalid_count), Err(crate::Error::Nn(ModelError::Invalid(_)))));
     }
 
     #[test]
