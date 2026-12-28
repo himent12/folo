@@ -5,12 +5,12 @@
 //! ([`DoneFlag::Terminated`]). Zero `libm` calls: uses only IEEE basic ops (`+ - * / sqrt`).
 
 use crate::image::Image;
-use crate::synthetic::raster::{Canvas, Prim};
+use crate::synthetic::raster::Prim;
 use crate::world::boxes::{FrameBox, env_entity_classes};
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, circle_aabb_hit_normal, clone_bg, continuous_space, discrete_space,
-    draw_hud_bar, empty_bg, entity, entity_paint, fill_canvas_rect, impl_env_common, parse_1d_paddle,
-    push_box, rect_centered, rect_prim, step_out,
+    Environment, circle_aabb_hit_normal, clone_bg, define_env, draw_hud_bar, entity, entity_paint,
+    fill_canvas_rect, gradient_canvas, impl_env_common, parse_1d_paddle, push_box, rect_centered, rect_prim,
+    step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -40,27 +40,15 @@ struct PongState {
     ball_speed: f32,
 }
 
-/// Interactive 2D arcade Pong environment (player left vs deterministic AI opponent right).
-#[derive(Clone)]
-pub struct PongEnv {
-    base: EnvBase,
-    continuous: bool,
-    s: PongState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg PongEnv, PongState, cont = false,
+    "Interactive 2D arcade Pong environment (player left vs deterministic AI opponent right).",
+    "Creates a new `pong` environment (default: 3-way discrete action space `[\"noop\", \"up\", \"down\"]`)."
+);
 
 impl PongEnv {
-    /// Creates a new `pong` environment (default: 3-way discrete action space `["noop", "up", "down"]`).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(false);
-        let mut env =
-            PongEnv { base: EnvBase::new(cfg), continuous, s: PongState::default(), bg_cache: empty_bg() };
-        env.reset(0);
-        env
-    }
-
     fn wall_margin(&self) -> f32 {
-        (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32 * 0.035).max(2.0)
+        (self.base.min_dim() * 0.035).max(2.0)
     }
 
     fn play_y_bounds(&self) -> (f32, f32) {
@@ -71,12 +59,8 @@ impl PongEnv {
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
-        let mut c = Canvas::new(w, h);
-        for y in 0..h {
-            let t = y as f32 / h.max(1) as f32;
-            c.px[y * w..(y + 1) * w].fill([0.05 + 0.02 * t, 0.07 + 0.02 * t, 0.12 + 0.03 * t]);
-        }
+        let (w, h) = self.base.res_usize();
+        let mut c = gradient_canvas(w, h, [0.05, 0.07, 0.12], [0.02, 0.02, 0.03]);
         let (top_f, bot_f) = self.play_y_bounds();
         let (top, bot) = (top_f.round() as usize, bot_f.round() as usize);
         let m = self.wall_margin().round().max(1.0) as usize;
@@ -116,19 +100,11 @@ impl PongEnv {
 }
 
 impl Environment for PongEnv {
-    impl_env_common!("pong");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["paddle_vel"], &[-1.0], &[1.0])
-        } else {
-            discrete_space(&["noop", "up", "down"])
-        }
-    }
+    impl_env_common!("pong", disc: ["noop", "up", "down"], cont: ["paddle_vel"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0x90A6_0001);
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let (top, bot) = self.play_y_bounds();
         let play_h = bot - top;
         let (paddle_hw, paddle_hh) = ((w * 0.024).max(1.6), (play_h * 0.135).max(4.5));
@@ -153,10 +129,7 @@ impl Environment for PongEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
+        super::begin_step!(self);
         let w = self.base.cfg.resolution[0] as f32;
         let (top, bot) = self.play_y_bounds();
         let play_h = bot - top;
@@ -255,8 +228,7 @@ impl Environment for PongEnv {
             self.serve_ball();
         }
 
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, done)
     }
 
     fn render(&self) -> Image {

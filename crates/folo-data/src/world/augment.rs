@@ -11,7 +11,6 @@ use crate::rng::Rng;
 use crate::simd::hsv::HsvTables;
 use crate::world::boxes::FrameBox;
 use crate::world::types::ActionSpace;
-use serde::{Deserialize, Serialize};
 
 /// Minimum fraction of a box's area that must remain after crop/translate clipping to be kept.
 pub(crate) const MIN_CROP_AREA_RATIO: f32 = 0.10;
@@ -20,17 +19,14 @@ pub(crate) const MIN_BOX_SIDE_PX: f32 = 2.0;
 /// Exact `sqrt(3)` constant for zero-`libm` unit-variance Irwin-Hall-4 sensor noise.
 const SQRT_3: f32 = 1.732_050_8;
 
-/// How source frames are fitted to [`crate::world::loader::SequenceLoaderConfig::size`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResizeMode {
-    /// Direct bilinear resize to `[width, height]`.
-    #[default]
-    Stretch,
-    /// Aspect-preserving resize with centred grey (`114`) padding.
-    Letterbox,
-    /// Aspect-preserving scale to cover `[width, height]`, then centre-crop.
-    CenterCrop,
+crate::data_enums! {
+    /// How source frames are fitted to [`crate::world::loader::SequenceLoaderConfig::size`].
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] ResizeMode {
+        #[default] Stretch => "Direct bilinear resize to `[width, height]`.",
+        Letterbox => "Aspect-preserving resize with centred grey (`114`) padding.",
+        CenterCrop => "Aspect-preserving scale to cover `[width, height]`, then centre-crop.",
+    }
 }
 
 /// Computes scaled size `[rw, rh]` and top-left crop origin `[ox, oy]` for [`ResizeMode::CenterCrop`].
@@ -59,66 +55,32 @@ pub fn resize_frame(img: &Image, size: [u32; 2], mode: ResizeMode) -> Image {
     }
 }
 
-/// Explicit action transformation paired with a horizontal frame flip.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum FlipActionMap {
-    /// Discrete action permutation: `new_action = perm[old_action as usize]`.
-    Discrete {
-        /// Mapping table of length `num_actions`.
-        perm: Vec<u32>,
-    },
-    /// Continuous action indices whose sign is negated on horizontal flip.
-    ContinuousNegate {
-        /// Dimension indices in `0..dim` to negate.
-        dims: Vec<usize>,
-    },
+crate::data_enums! {
+    /// Explicit action transformation paired with a horizontal frame flip.
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    @data [Eq] FlipActionMap {
+        Discrete { perm: Vec<u32> => "Mapping table of length `num_actions`." } => "Discrete action permutation: `new_action = perm[old_action as usize]`.",
+        ContinuousNegate { dims: Vec<usize> => "Dimension indices in `0..dim` to negate." } => "Continuous action indices whose sign is negated on horizontal flip.",
+    }
 }
 
-/// Temporally consistent per-window augmentation settings.
-///
-/// Every enabled transform is sampled once per sequence window and applied identically across all `T` frames
-/// of that window so temporal dynamics remain coherent.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SequenceAugmentConfig {
-    /// HSV jitter gains `[h, s, v]` applied identically to every frame of a window.
-    pub hsv: [f32; 3],
-    /// Probability in `[0, 1]` of flipping every frame of a window horizontally and remapping actions.
-    pub flip_lr: f32,
-    /// Action remapping required whenever `flip_lr > 0`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flip_action_map: Option<FlipActionMap>,
-    /// Affine RGB `[brightness, contrast]` jitter magnitudes in `[0, 1]` (`gain = 1 + u_c * c`, `bias = u_b * b`).
-    pub brightness_contrast: [f32; 2],
-    /// White-balance colour-temperature shift magnitude in `[0, 1]` (`R*(1+d), G, B*(1-d)`).
-    pub color_temp: f32,
-    /// Probability in `[0, 1]` of converting every frame in the window to BT.601 luminance grayscale.
-    pub gray_prob: f32,
-    /// Probability in `[0, 1]` of applying separable 3×3 box blur to every frame in the window.
-    pub blur_prob: f32,
-    /// Additive zero-`libm` Irwin-Hall sensor noise standard deviation in `[0, 1]`.
-    pub noise_std: f32,
-    /// Window-consistent random zoom/crop fraction `[min, max]` in `(0, 1]` applied before resize.
-    pub crop_scale: [f32; 2],
-    /// Window-consistent random translation fraction in `[0, 1)` with replicate-edge padding.
-    pub translate_frac: f32,
-}
-
-impl Default for SequenceAugmentConfig {
-    fn default() -> Self {
-        Self {
-            hsv: [0.0; 3],
-            flip_lr: 0.0,
-            flip_action_map: None,
-            brightness_contrast: [0.0, 0.0],
-            color_temp: 0.0,
-            gray_prob: 0.0,
-            blur_prob: 0.0,
-            noise_std: 0.0,
-            crop_scale: [1.0, 1.0],
-            translate_frac: 0.0,
-        }
+crate::data_structs! {
+    /// Temporally consistent per-window augmentation settings.
+    ///
+    /// Every enabled transform is sampled once per sequence window and applied identically across all `T` frames
+    /// of that window so temporal dynamics remain coherent.
+    #[serde(default)]
+    @default SequenceAugmentConfig {
+        pub hsv: [f32; 3] => "HSV jitter gains `[h, s, v]` applied identically to every frame of a window.",
+        pub flip_lr: f32 => "Probability in `[0, 1]` of flipping every frame of a window horizontally and remapping actions.",
+        @opt pub flip_action_map: Option<FlipActionMap> => "Action remapping required whenever `flip_lr > 0`.",
+        pub brightness_contrast: [f32; 2] => "Affine RGB `[brightness, contrast]` jitter magnitudes in `[0, 1]` (`gain = 1 + u_c * c`, `bias = u_b * b`).",
+        pub color_temp: f32 => "White-balance colour-temperature shift magnitude in `[0, 1]` (`R*(1+d), G, B*(1-d)`).",
+        pub gray_prob: f32 => "Probability in `[0, 1]` of converting every frame in the window to BT.601 luminance grayscale.",
+        pub blur_prob: f32 => "Probability in `[0, 1]` of applying separable 3×3 box blur to every frame in the window.",
+        pub noise_std: f32 => "Additive zero-`libm` Irwin-Hall sensor noise standard deviation in `[0, 1]`.",
+        pub crop_scale: [f32; 2] = [1.0, 1.0] => "Window-consistent random zoom/crop fraction `[min, max]` in `(0, 1]` applied before resize.",
+        pub translate_frac: f32 => "Window-consistent random translation fraction in `[0, 1)` with replicate-edge padding.",
     }
 }
 
@@ -431,10 +393,7 @@ impl WindowAugmentPlan {
             apply_rgb_lut(buf, lut);
         }
         if self.grayscale {
-            for px in buf.as_chunks_mut::<3>().0 {
-                let luma = ((77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32 + 128) >> 8) as u8;
-                *px = [luma, luma, luma];
-            }
+            crate::augment::grayscale_rgb_slice(buf);
         }
         if self.blur {
             let data = std::mem::take(buf);

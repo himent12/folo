@@ -24,32 +24,10 @@ use crate::image::{Image, Sample};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::resize::{resize, resize_plan};
 use crate::rng::Rng;
-use crate::test_util::{assert_f32_bits_eq, noisy_bytes, noisy_image};
+use crate::test_util::{
+    assert_f32_bits_eq, assert_panics, assert_planes_f32, noisy_bytes, noisy_image, planar_from_rgb, planes,
+};
 use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
-
-fn planes<T: Copy>(w: usize, fill: T, f: impl FnOnce(&mut [T], &mut [T], &mut [T])) -> [Vec<T>; 3] {
-    let mut p: [Vec<T>; 3] = std::array::from_fn(|_| vec![fill; w]);
-    let [r, g, b] = &mut p;
-    f(r, g, b);
-    p
-}
-
-fn assert_planes_f32(got: &[Vec<f32>; 3], want: &[Vec<f32>; 3], ctx: &str) {
-    for c in 0..3 {
-        assert_f32_bits_eq(&got[c], &want[c], &format!("{ctx}[{c}]"));
-    }
-}
-
-fn planar_from_rgb(rgb: &[u8]) -> (Vec<u8>, Vec<f32>) {
-    let area = rgb.len() / 3;
-    let (mut u8s, mut f32s) = (vec![0u8; 3 * area], vec![0f32; 3 * area]);
-    for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        for c in 0..3 {
-            (u8s[c * area + i], f32s[c * area + i]) = (px[c], px[c] as f32 / 255.0);
-        }
-    }
-    (u8s, f32s)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn check_warp_fused(
@@ -415,7 +393,7 @@ fn malformed_short_image_panics_safely_in_public_apis() {
         &|| bad_lb.apply_planar_f32(&ok, PAD_VALUE, 1.0 / 255.0, &mut vec![0f32; 3 * 16 * 16]),
     ];
     for (i, f) in checks.into_iter().enumerate() {
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "panic check {i}");
+        assert_panics(f, &format!("panic check {i}"));
     }
 }
 

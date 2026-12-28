@@ -43,6 +43,10 @@ fn assert_frozen(env: &mut dyn Environment, last: &StepOut, want: DoneFlag) {
     }
 }
 
+fn step_n(env: &mut dyn Environment, act: &Action, n: usize) -> StepOut {
+    (0..n).map(|_| env.step(act)).last().unwrap()
+}
+
 fn run_policy(
     name: &str,
     res: [u32; 2],
@@ -395,26 +399,20 @@ fn expert_policies_outperform_random_and_hit_game_objectives() {
     assert!(mx - mn > 0.5);
 
     // Arcade + 3D: expert outperforms random across 6 seeds.
-    type CmpCase = (&'static str, [u32; 2], Option<bool>, u32, f32);
-    let cmp_cases: &[CmpCase] = &[
-        ("pong", [96, 96], None, 120, 0.0),
-        ("snake", [96, 96], None, 120, 0.0),
-        ("shooter", [96, 96], None, 120, 0.0),
-        ("pacman", [96, 96], None, 120, 0.0),
-        ("fps3d", [64, 64], Some(false), 110, 1.5),
-        ("fps3d", [64, 64], Some(true), 110, 1.5),
-        ("flight3d", [64, 64], Some(false), 110, 1.5),
-        ("flight3d", [64, 64], Some(true), 110, 1.5),
-        ("racer3d", [64, 64], Some(false), 110, 1.5),
-        ("racer3d", [64, 64], Some(true), 110, 1.5),
-    ];
-    for &(name, res, cont, max_steps, margin) in cmp_cases {
+    let cmp_cases: Vec<_> = ARCADE_ENV_NAMES
+        .iter()
+        .map(|&n| (n, [96, 96], None, 120, 0.0))
+        .chain(
+            GAME_3D_ENV_NAMES
+                .iter()
+                .flat_map(|&n| [false, true].map(move |c| (n, [64, 64], Some(c), 110, 1.5))),
+        )
+        .collect();
+    for (name, res, cont, max_steps, margin) in cmp_cases {
         let (mut exp_r, mut exp_s, mut rnd_r, mut rnd_s) = (0.0, 0, 0.0, 0);
         for seed in 1..=6u64 {
-            let (r, s, _, _, _) = run_policy(name, res, cont, PolicyKind::Expert, seed, 0xA11CE, max_steps);
-            exp_r += r;
-            exp_s += s;
-            let (r, s, _, _, _) = run_policy(
+            let (er, es, _, _, _) = run_policy(name, res, cont, PolicyKind::Expert, seed, 0xA11CE, max_steps);
+            let (rr, rs, _, _, _) = run_policy(
                 name,
                 res,
                 cont,
@@ -423,8 +421,7 @@ fn expert_policies_outperform_random_and_hit_game_objectives() {
                 0xB0B0,
                 max_steps,
             );
-            rnd_r += r;
-            rnd_s += s;
+            (exp_r, exp_s, rnd_r, rnd_s) = (exp_r + er, exp_s + es, rnd_r + rr, rnd_s + rs);
         }
         assert!(exp_r / 6.0 > rnd_r / 6.0 + margin, "{name} {cont:?}: exp={exp_r:.2} vs rnd={rnd_r:.2}");
         if margin == 0.0 {
@@ -433,43 +430,43 @@ fn expert_policies_outperform_random_and_hit_game_objectives() {
     }
 
     // Specific mechanics & objectives across arcade & 3D suites.
-    let (_, _, p_out, _, p_tr) = run_policy("pong", [96, 96], None, PolicyKind::Expert, 3, 777, 120);
+    let exp = |n, res, seed, steps| run_policy(n, res, None, PolicyKind::Expert, seed, 777, steps);
+    let (_, _, p_out, _, p_tr) = exp("pong", [96, 96], 3, 120);
     assert!(p_tr.iter().any(|o| o.reward >= 1.0) && p_out.info.score >= 1.0);
-    let (_, _, s_out, _, s_tr) = run_policy("snake", [96, 96], None, PolicyKind::Expert, 5, 777, 120);
+    let (_, _, s_out, _, s_tr) = exp("snake", [96, 96], 5, 120);
     let body = |o: &StepOut| o.info.entities.iter().filter(|e| e.kind == "body").count();
     assert!(s_tr.iter().any(|o| o.reward >= 1.0) && body(&s_out) > body(&s_tr[0]));
-    let (_, _, _, _, sh_tr) = run_policy("shooter", [96, 96], None, PolicyKind::Expert, 7, 777, 120);
+    let (_, _, _, _, sh_tr) = exp("shooter", [96, 96], 7, 120);
     assert!(sh_tr.iter().any(|o| o.info.entities.iter().any(|e| e.kind == "player_bullet" && e.active)));
     assert!(sh_tr.iter().any(|o| o.reward >= 1.0));
-    let (_, _, pm_out, _, pm_tr) = run_policy("pacman", [96, 96], None, PolicyKind::Expert, 9, 777, 150);
+    let (_, _, pm_out, _, pm_tr) = exp("pacman", [96, 96], 9, 150);
     assert!(pm_tr.iter().any(|o| o.reward >= 0.19) && pm_out.info.score >= 2.0);
-    let (_, _, fps_out, fps_ev, _) = run_policy("fps3d", [64, 64], None, PolicyKind::Expert, 2, 777, 180);
+    let (_, _, fps_out, fps_ev, _) = exp("fps3d", [64, 64], 2, 180);
     assert!(
         (fps_ev & event::BRICK_BREAK) != 0
             && (fps_ev & event::GOAL) != 0
             && fps_out.done == DoneFlag::Terminated
     );
-    let (_, _, flt_out, flt_ev, _) = run_policy("flight3d", [64, 64], None, PolicyKind::Expert, 4, 777, 120);
+    let (_, _, flt_out, flt_ev, _) = exp("flight3d", [64, 64], 4, 120);
     assert!((flt_ev & event::GOAL) != 0 && flt_out.info.score >= 2.0);
-    let (_, _, rcr_out, rcr_ev, _) = run_policy("racer3d", [64, 64], None, PolicyKind::Expert, 3, 777, 240);
+    let (_, _, rcr_out, rcr_ev, _) = exp("racer3d", [64, 64], 3, 240);
     assert!((rcr_ev & event::COLLECT) != 0 && (rcr_ev & event::GOAL) != 0 && rcr_out.info.score >= 5.0);
 }
 
 #[test]
 fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
+    let d = Action::Discrete;
+    let c = |v: &[f32]| Action::Continuous(v.to_vec());
     // Snake ignores 180-degree self-reversal, avoids wall traps (seed 90 & rectangular [32,256] seed 4).
     let mut snake = mk_env("snake", [64, 64], 32, None);
     let head = snake.reset(5).info.entities.into_iter().find(|e| e.kind == "head").unwrap();
-    let opp = if head.vx > 0.1 {
-        3
-    } else if head.vx < -0.1 {
-        4
-    } else if head.vy > 0.1 {
-        1
-    } else {
-        2
+    let opp = match (head.vx > 0.1, head.vx < -0.1, head.vy > 0.1) {
+        (true, _, _) => 3,
+        (_, true, _) => 4,
+        (_, _, true) => 1,
+        _ => 2,
     };
-    assert_eq!(snake.step(&Action::Discrete(opp)).done, DoneFlag::Running);
+    assert_eq!(snake.step(&d(opp)).done, DoneFlag::Running);
     let (_, steps, s_out, _, _) = run_policy("snake", [96, 96], None, PolicyKind::Expert, 90, 0, 80);
     assert!(steps > 15 && s_out.info.score >= 1.0);
     let mut s_rect = mk_env("snake", [32, 256], 60, None);
@@ -478,7 +475,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     let mut sr_out = s_rect.reset(4);
     for a in [1, 1, 1, 1, 1, 1, 1, 4, 4] {
         let _ = sr_pol.act("snake", &sr_sp, &sr_out.info, &mut rng);
-        sr_out = s_rect.step(&Action::Discrete(a));
+        sr_out = s_rect.step(&d(a));
     }
     let next_act = sr_pol.act("snake", &sr_sp, &sr_out.info, &mut rng);
     assert_eq!(s_rect.step(&next_act).done, DoneFlag::Running);
@@ -486,8 +483,7 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     // Shooter: swept bullet hits at [96,256] seed 6; wave clears use fresh IDs; descent vx==0; inactive vel==0.
     let mut sh = mk_env("shooter", [96, 256], 40, None);
     let _ = sh.reset(6);
-    let r: f32 = sh.step(&Action::Discrete(3)).reward
-        + (0..6).map(|_| sh.step(&Action::Discrete(0)).reward).sum::<f32>();
+    let r: f32 = sh.step(&d(3)).reward + (0..6).map(|_| sh.step(&d(0)).reward).sum::<f32>();
     assert!(r >= 1.0);
     let (_, _, _, _, tr) = run_policy("shooter", [64, 160], None, PolicyKind::Expert, 2, 33, 240);
     let mut seen: HashSet<u32> = tr[0].info.entities.iter().map(|e| e.id).collect();
@@ -520,16 +516,11 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     // Pac-Man: power pellet frightens ghosts (zero vel on odd step) & zero WALL_BOUNCE on [32,256] seeds 0, 31.
     let mut pm = mk_env("pacman", [64, 64], 20, None);
     let _ = pm.reset(0);
-    let mut p4 = pm.step(&Action::Discrete(3));
-    for _ in 0..3 {
-        p4 = pm.step(&Action::Discrete(3));
-    }
-    assert!(p4.reward >= 1.0);
-    let p5 = pm.step(&Action::Discrete(1));
+    assert!(step_n(&mut *pm, &d(3), 4).reward >= 1.0);
+    let p5 = pm.step(&d(1));
     let fright: Vec<_> =
         p5.info.entities.iter().filter(|e| e.kind == "frightened_ghost" && e.active).collect();
-    assert_eq!(fright.len(), 2);
-    assert!(fright.iter().all(|g| (g.vx, g.vy) == (0.0, 0.0)));
+    assert!(fright.len() == 2 && fright.iter().all(|g| (g.vx, g.vy) == (0.0, 0.0)));
     for (seed, steps) in [(0, 60), (31, 120)] {
         let (_, _, _, ev, _) = run_policy("pacman", [32, 256], None, PolicyKind::Expert, seed, 90, steps);
         assert_eq!(ev & event::WALL_BOUNCE, 0, "pacman seed {seed} wall bounce");
@@ -538,52 +529,39 @@ fn arcade_and_3d_physics_occlusion_velocity_and_flip_regressions() {
     // fps3d: wall occlusion protects enemy 12 & stationary player has zero vel.
     let mut fps = mk_env("fps3d", [32, 32], 64, None);
     let _ = fps.reset(16);
-    for a in [4, 4] {
-        fps.step(&Action::Discrete(a));
-    }
-    let s1 = fps.step(&Action::Discrete(7));
-    let _ = fps.step(&Action::Discrete(0));
-    let s2 = fps.step(&Action::Discrete(7));
+    step_n(&mut *fps, &d(4), 2);
+    let (s1, _, s2) = (fps.step(&d(7)), fps.step(&d(0)), fps.step(&d(7)));
     assert!(
         s2.info.entities.iter().find(|e| e.id == 12).unwrap().active && s1.reward == 0.0 && s2.reward == 0.0
     );
     let _ = fps.reset(0);
-    let pn = fps.step(&Action::Discrete(0)).info.entities.into_iter().find(|e| e.kind == "player").unwrap();
+    let pn = fps.step(&d(0)).info.entities.into_iter().find(|e| e.kind == "player").unwrap();
     assert_eq!((pn.vx, pn.vy), (0.0, 0.0));
 
     // flight3d: swept ring miss, bolt velocity matches screen delta, no behind-camera ghost collision.
     let mut flt = mk_env("flight3d", [32, 32], 64, Some(true));
     let _ = flt.reset(4);
-    for _ in 0..11 {
-        flt.step(&Action::Continuous(vec![0.0, 0.0, -1.0]));
-    }
-    assert_eq!(flt.step(&Action::Continuous(vec![-1.0, 1.0, -1.0])).info.events & event::GOAL, 0);
+    step_n(&mut *flt, &c(&[0.0, 0.0, -1.0]), 11);
+    assert_eq!(flt.step(&c(&[-1.0, 1.0, -1.0])).info.events & event::GOAL, 0);
     let _ = flt.reset(0);
-    let (b1, b2) = (
-        flt.step(&Action::Continuous(vec![1.0, 0.0, 1.0])),
-        flt.step(&Action::Continuous(vec![1.0, 0.0, -1.0])),
-    );
+    let (b1, b2) = (flt.step(&c(&[1.0, 0.0, 1.0])), flt.step(&c(&[1.0, 0.0, -1.0])));
     let bolt1 = b1.info.entities.iter().find(|e| e.kind == "bolt").unwrap();
     let bolt2 = b2.info.entities.iter().find(|e| e.id == bolt1.id).unwrap();
     assert!((bolt2.vx - (bolt2.x - bolt1.x)).abs() < 1e-4 && (bolt2.vy - (bolt2.y - bolt1.y)).abs() < 1e-4);
     let _ = flt.reset(0);
-    for _ in 0..8 {
-        flt.step(&Action::Continuous(vec![1.0, 0.0, -1.0]));
-    }
-    assert_eq!(flt.step(&Action::Continuous(vec![-1.0, 0.0, -1.0])).info.events & event::COLLISION, 0);
+    step_n(&mut *flt, &c(&[1.0, 0.0, -1.0]), 8);
+    assert_eq!(flt.step(&c(&[-1.0, 0.0, -1.0])).info.events & event::COLLISION, 0);
 
     // racer3d: parked boost pad no double harvest & entity velocity matches screen displacement.
     let mut rcr = mk_env("racer3d", [64, 64], 90, Some(true));
     let _ = rcr.reset(5);
     for i in 0..55 {
-        let out = rcr.step(&Action::Continuous(if i < 20 { vec![0.42, 1.0] } else { vec![0.0, -1.0] }));
-        if i >= 28 {
-            assert_eq!(out.info.events & event::COLLECT, 0);
-        }
+        let out = rcr.step(&c(if i < 20 { &[0.42, 1.0] } else { &[0.0, -1.0] }));
+        assert!(i < 28 || (out.info.events & event::COLLECT) == 0);
     }
     let mut prev = rcr.reset(0).info;
     for _ in 0..60 {
-        let cur = rcr.step(&Action::Continuous(vec![0.15, 0.9])).info;
+        let cur = rcr.step(&c(&[0.15, 0.9])).info;
         for e in &cur.entities {
             if let Some(pe) = prev.entities.iter().find(|p| p.id == e.id) {
                 assert!((e.vx - (e.x - pe.x)).abs() < 1e-3 && (e.vy - (e.y - pe.y)).abs() < 1e-3);

@@ -8,7 +8,6 @@ mod game3d;
 
 use crate::rng::Rng;
 use crate::world::types::{Action, ActionSpace, EntityState, StepInfo};
-use serde::{Deserialize, Serialize};
 
 pub(super) fn find_active<'a>(info: &'a StepInfo, kind: &str) -> Option<&'a EntityState> {
     info.entities.iter().find(|e| e.kind == kind && e.active)
@@ -106,30 +105,19 @@ pub(super) fn grid_bfs<const N: usize>(
     dist
 }
 
-/// Behaviour profile for [`ScriptedPolicy`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PolicyKind {
-    /// Sticky random exploration: repeats the previous action with probability `sticky_prob`.
-    Random {
-        /// Probability in `[0, 1]` of repeating the previous action.
-        sticky_prob: f32,
-    },
-    /// Continuous controls explore around one random command per episode. Opposite
-    /// perturbations cancel in each two-step pair. Discrete actions repeat twice.
-    Paired,
-    /// Deterministic closed-loop expert tailored to each built-in environment (`arena`, `breakout`, `drive`,
-    /// `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`, `racer3d`).
-    Expert,
-    /// Blend of expert control, sticky random exploration, and adversarial boundary/extreme-action probes.
-    Mixed {
-        /// Probability of choosing the expert action on non-sticky, non-probe steps.
-        expert_prob: f32,
-        /// Probability of sticking with the previous action.
-        sticky_prob: f32,
-        /// Probability of launching a short extreme-action edge-probe burst.
-        edge_probe_prob: f32,
-    },
+crate::data_enums! {
+    /// Behaviour profile for [`ScriptedPolicy`].
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    @data PolicyKind {
+        Random { sticky_prob: f32 => "Probability in `[0, 1]` of repeating the previous action." } => "Sticky random exploration: repeats the previous action with probability `sticky_prob`.",
+        Paired => "Continuous controls explore around one random command per episode. Opposite perturbations cancel in each two-step pair. Discrete actions repeat twice.",
+        Expert => "Deterministic closed-loop expert tailored to each built-in environment (`arena`, `breakout`, `drive`, `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`, `racer3d`).",
+        Mixed {
+            expert_prob: f32 => "Probability of choosing the expert action on non-sticky, non-probe steps.",
+            sticky_prob: f32 => "Probability of sticking with the previous action.",
+            edge_probe_prob: f32 => "Probability of launching a short extreme-action edge-probe burst.",
+        } => "Blend of expert control, sticky random exploration, and adversarial boundary/extreme-action probes.",
+    }
 }
 
 impl Default for PolicyKind {

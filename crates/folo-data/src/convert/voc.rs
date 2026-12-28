@@ -5,7 +5,6 @@ use crate::dataset::voc::{format_voc_xml_with, xml::valid_xml_char};
 use crate::dataset::{LoadedDataset, VocCoordMode};
 use crate::error::Result;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -16,90 +15,49 @@ use super::{
     select_splits, validate_common_entries, write_lines_atomic, write_text_atomic,
 };
 
-/// How [`export_voc`] handles source images.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VocImageMode {
-    /// Copy images byte for byte into `<out>/JPEGImages/` (default; self-contained).
-    #[default]
-    Copy,
-    /// Hard-link images into `<out>/JPEGImages/`, falling back to a byte-for-byte copy if unsupported.
-    Link,
-    /// Write only `Annotations/*.xml`, `ImageSets/Main/*.txt`, and optional `classes.txt`.
-    None,
-}
-
-/// Options for [`export_voc`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VocExportOptions {
-    /// Splits to export (empty exports every non-empty split in canonical `[Train, Val, Test]` order).
-    pub splits: Vec<Split>,
-    /// How source images are materialized into `JPEGImages/`.
-    pub images: VocImageMode,
-    /// Pixel coordinate convention for `<bndbox>` elements (default [`VocCoordMode::OneBased`]).
-    pub coord_mode: VocCoordMode,
-    /// Write `<out>/classes.txt` when the dataset has at least one class (default `true`).
-    pub write_classes_txt: bool,
-    /// Write `<out>/ImageSets/Main/trainval.txt` when both `train` and `val` are exported (default `false`).
-    pub write_trainval: bool,
-    /// Optional `<folder>` tag text written inside each XML annotation (default `"JPEGImages"`).
-    pub folder: Option<String>,
-}
-
-impl Default for VocExportOptions {
-    fn default() -> Self {
-        Self {
-            splits: Vec::new(),
-            images: VocImageMode::Copy,
-            coord_mode: VocCoordMode::OneBased,
-            write_classes_txt: true,
-            write_trainval: false,
-            folder: None,
-        }
+crate::data_enums! {
+    /// How [`export_voc`] handles source images.
+    #[serde(rename_all = "snake_case")]
+    [Default] VocImageMode {
+        #[default] Copy => "Copy images byte for byte into `<out>/JPEGImages/` (default; self-contained).",
+        Link => "Hard-link images into `<out>/JPEGImages/`, falling back to a byte-for-byte copy if unsupported.",
+        None => "Write only `Annotations/*.xml`, `ImageSets/Main/*.txt`, and optional `classes.txt`.",
     }
 }
 
-/// Per-split summary inside [`VocExportReport`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VocSplitReport {
-    /// Exported split.
-    pub split: Split,
-    /// Written split list file (`<out>/ImageSets/Main/<split>.txt`).
-    pub image_set_file: PathBuf,
-    /// Images exported in this split.
-    pub images: usize,
-    /// Annotations (boxes) exported in this split.
-    pub annotations: usize,
-    /// Images materialized via hard links.
-    pub linked_images: usize,
-    /// Images materialized via byte-for-byte copies.
-    pub copied_images: usize,
-    /// Images whose files were not copied or linked.
-    pub skipped_images: usize,
-}
-
-/// Summary of what [`export_voc`] wrote.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VocExportReport {
-    /// Output root directory.
-    pub root: PathBuf,
-    /// Image handling mode used.
-    pub image_mode: VocImageMode,
-    /// Coordinate convention written into `<bndbox>`.
-    pub coord_mode: VocCoordMode,
-    /// Number of classes in the dataset (`ds.classes.len()`).
-    pub classes: usize,
-    /// Path to `<out>/classes.txt` if written.
-    pub classes_file: Option<PathBuf>,
-    /// Path to `<out>/ImageSets/Main/trainval.txt` if written.
-    pub trainval_file: Option<PathBuf>,
-    /// Images written per split `[train, val, test]`.
-    pub splits: [usize; 3],
-    /// Total bounding-box annotations written across all exported splits.
-    pub boxes: usize,
-    /// Per-split details in canonical `[Train, Val, Test]` order.
-    pub exported_splits: Vec<VocSplitReport>,
+crate::data_structs! {
+    /// Options for [`export_voc`].
+    #[serde(default)]
+    @default [Eq] VocExportOptions {
+        pub splits: Vec<Split> => "Splits to export (empty exports every non-empty split in canonical `[Train, Val, Test]` order).",
+        pub images: VocImageMode => "How source images are materialized into `JPEGImages/`.",
+        pub coord_mode: VocCoordMode => "Pixel coordinate convention for `<bndbox>` elements (default [`VocCoordMode::OneBased`]).",
+        pub write_classes_txt: bool = true => "Write `<out>/classes.txt` when the dataset has at least one class (default `true`).",
+        pub write_trainval: bool => "Write `<out>/ImageSets/Main/trainval.txt` when both `train` and `val` are exported (default `false`).",
+        pub folder: Option<String> => "Optional `<folder>` tag text written inside each XML annotation (default `\"JPEGImages\"`).",
+    }
+    /// Per-split summary inside [`VocExportReport`].
+    [Eq] VocSplitReport {
+        pub split: Split => "Exported split.",
+        pub image_set_file: PathBuf => "Written split list file (`<out>/ImageSets/Main/<split>.txt`).",
+        pub images: usize => "Images exported in this split.",
+        pub annotations: usize => "Annotations (boxes) exported in this split.",
+        pub linked_images: usize => "Images materialized via hard links.",
+        pub copied_images: usize => "Images materialized via byte-for-byte copies.",
+        pub skipped_images: usize => "Images whose files were not copied or linked.",
+    }
+    /// Summary of what [`export_voc`] wrote.
+    [Eq] VocExportReport {
+        pub root: PathBuf => "Output root directory.",
+        pub image_mode: VocImageMode => "Image handling mode used.",
+        pub coord_mode: VocCoordMode => "Coordinate convention written into `<bndbox>`.",
+        pub classes: usize => "Number of classes in the dataset (`ds.classes.len()`).",
+        pub classes_file: Option<PathBuf> => "Path to `<out>/classes.txt` if written.",
+        pub trainval_file: Option<PathBuf> => "Path to `<out>/ImageSets/Main/trainval.txt` if written.",
+        pub splits: [usize; 3] => "Images written per split `[train, val, test]`.",
+        pub boxes: usize => "Total bounding-box annotations written across all exported splits.",
+        pub exported_splits: Vec<VocSplitReport> => "Per-split details in canonical `[Train, Val, Test]` order.",
+    }
 }
 
 /// Exports `ds` to `out` in Pascal VOC XML format.

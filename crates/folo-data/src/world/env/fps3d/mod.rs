@@ -13,10 +13,7 @@ mod render;
 use crate::image::Image;
 use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{
-    EnvBase, EnvConfig, Environment, alloc_next_id, continuous_space, discrete_space, dist2, entity,
-    impl_env_common, step_out,
-};
+use crate::world::env::{Environment, alloc_next_id, define_env, dist2, entity, impl_env_common, step_out};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
 
@@ -157,23 +154,13 @@ pub(super) struct FpsState {
     pub(super) pickups: Vec<Pickup>,
 }
 
-/// Interactive first-person 3D DDA raycaster environment.
-#[derive(Clone)]
-pub struct Fps3dEnv {
-    pub(super) base: EnvBase,
-    continuous: bool,
-    pub(super) s: FpsState,
-}
+define_env!(
+    @pub Fps3dEnv, FpsState, cont = false,
+    "Interactive first-person 3D DDA raycaster environment.",
+    "Creates a new `fps3d` environment (default: 8-way discrete; 4D continuous if `cfg.continuous == Some(true)`)."
+);
 
 impl Fps3dEnv {
-    /// Creates a new `fps3d` environment (default: 8-way discrete; 4D continuous if `cfg.continuous == Some(true)`).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(false);
-        let mut env = Fps3dEnv { base: EnvBase::new(cfg), continuous, s: FpsState::default() };
-        env.reset(0);
-        env
-    }
-
     fn alloc_id(&mut self) -> u32 {
         alloc_next_id(&mut self.s.next_entity_id, 30)
     }
@@ -320,24 +307,7 @@ impl Fps3dEnv {
 }
 
 impl Environment for Fps3dEnv {
-    impl_env_common!("fps3d");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["forward", "strafe", "turn", "fire"], &[-1.0; 4], &[1.0; 4])
-        } else {
-            discrete_space(&[
-                "noop",
-                "forward",
-                "back",
-                "turn_left",
-                "turn_right",
-                "strafe_left",
-                "strafe_right",
-                "fire",
-            ])
-        }
-    }
+    impl_env_common!("fps3d", @render3d, disc: ["noop", "forward", "back", "turn_left", "turn_right", "strafe_left", "strafe_right", "fire"], cont: ["forward", "strafe", "turn", "fire"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0xF953_D001);
@@ -392,10 +362,7 @@ impl Environment for Fps3dEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
+        super::begin_step!(self);
         let (fwd, strafe, turn, want_fire) = self.parse_action(action);
         let (mut events, mut reward, mut done) = (event::NONE, 0.0f32, DoneFlag::Running);
 
@@ -549,21 +516,12 @@ impl Environment for Fps3dEnv {
             self.base.award(&mut reward, &mut events, 3.0, event::GOAL);
             done = DoneFlag::Terminated;
         }
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
-    }
-
-    fn render(&self) -> Image {
-        self.render_frame()
-    }
-
-    fn render_boxes(&self) -> Vec<FrameBox> {
-        self.compute_render_boxes()
+        super::finish_step!(self, reward, events, done)
     }
 
     fn state_info(&self) -> StepInfo {
         let s = &self.s;
-        let sc = self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32 / MAP_W as f32;
+        let sc = self.base.min_dim() / MAP_W as f32;
         let (sin_y, cos_y) = math::sin_cos(s.yaw);
         let (aim_x, aim_y) = (s.px + cos_y * 0.5, s.py + sin_y * 0.5);
         let mut entities = Vec::with_capacity(2 + s.enemies.len() + s.projectiles.len() + s.pickups.len());

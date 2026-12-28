@@ -135,3 +135,100 @@ pub use vfm::{VFM_P4_STRIDE, VFM_P5_STRIDE, VfmLoc, VfmMeta, VfmSample, VfmStore
 
 #[cfg(test)]
 pub(crate) mod test_util;
+
+/// Compact public struct definitions preserving every doc comment, derive, serde attribute, and optional `Default`.
+macro_rules! data_structs {
+    (@val) => { ::core::default::Default::default() };
+    (@val $e:expr) => { $e };
+    (@go) => {};
+    (@go $(#[$meta:meta])* @default @plain $($rest:tt)*) => {
+        crate::data_structs!(@plain yes [$(#[$meta])*] [] $($rest)*);
+    };
+    (@go $(#[$meta:meta])* @plain $($rest:tt)*) => {
+        crate::data_structs!(@plain no [$(#[$meta])*] [] $($rest)*);
+    };
+    (@go $(#[$meta:meta])* @default $([$($extra:ident),*])? $name:ident $(<$($lt:lifetime),+>)? { $($body:tt)* } $($rest:tt)*) => {
+        crate::data_structs!(@s yes [$(#[$meta])*] [Clone, Debug, PartialEq, $($($extra,)*)? serde::Serialize, serde::Deserialize] $name [$($($lt),+)?] [] [] $($body)*);
+        crate::data_structs!(@go $($rest)*);
+    };
+    (@go $(#[$meta:meta])* $([$($extra:ident),*])? $name:ident $(<$($lt:lifetime),+>)? { $($body:tt)* } $($rest:tt)*) => {
+        crate::data_structs!(@s no [$(#[$meta])*] [Clone, Debug, PartialEq, $($($extra,)*)? serde::Serialize, serde::Deserialize] $name [$($($lt),+)?] [] [] $($body)*);
+        crate::data_structs!(@go $($rest)*);
+    };
+    (@plain $df:ident $m:tt [$($d:tt)*] $p:ident , $($rest:tt)*) => {
+        crate::data_structs!(@plain $df $m [$($d)* $p,] $($rest)*);
+    };
+    (@plain $df:ident $m:tt [$($d:tt)*] $last:ident $name:ident $(<$($lt:lifetime),+>)? { $($body:tt)* } $($rest:tt)*) => {
+        crate::data_structs!(@s $df $m [$($d)* $last] $name [$($($lt),+)?] [] [] $($body)*);
+        crate::data_structs!(@go $($rest)*);
+    };
+    (@s no [$($meta:tt)*] [$($derives:tt)*] $name:ident [$($lt:lifetime),*] [$($out:tt)*] [$($defs:tt)*]) => {
+        #[derive($($derives)*)]
+        $($meta)*
+        pub struct $name<$($lt),*> { $($out)* }
+    };
+    (@s yes [$($meta:tt)*] [$($derives:tt)*] $name:ident [$($lt:lifetime),*] [$($out:tt)*] [$($defs:tt)*]) => {
+        #[derive($($derives)*)]
+        $($meta)*
+        pub struct $name<$($lt),*> { $($out)* }
+        impl<$($lt),*> Default for $name<$($lt),*> {
+            fn default() -> Self { Self { $($defs)* } }
+        }
+    };
+    (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] @opt $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_structs!(@s $df $m $d $n $g [$($o)* #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
+    };
+    (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] @def($fn:literal) $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_structs!(@s $df $m $d $n $g [$($o)* #[serde(default = $fn)] $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
+    };
+    (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_structs!(@s $df $m $d $n $g [$($o)* #[serde(default)] $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
+    };
+    (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] @vec $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_structs!(@s $df $m $d $n $g [$($o)* #[serde(default, skip_serializing_if = "Vec::is_empty")] $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
+    };
+    (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_structs!(@s $df $m $d $n $g [$($o)* $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
+    };
+    ($($tt:tt)*) => { crate::data_structs!(@go $($tt)*); };
+}
+pub(crate) use data_structs;
+
+/// Compact public enum definitions preserving every variant/field doc comment, derive, and serde attribute.
+macro_rules! data_enums {
+    (@go) => {};
+    (@go $(#[$meta:meta])* @plain $($rest:tt)*) => {
+        crate::data_enums!(@plain [$(#[$meta])*] [] $($rest)*);
+    };
+    (@go $(#[$meta:meta])* @data $([$($extra:ident),*])? $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        crate::data_enums!(@e [$(#[$meta])*] [Clone, Debug, PartialEq, $($($extra,)*)? serde::Serialize, serde::Deserialize] $name [] $($body)*);
+        crate::data_enums!(@go $($rest)*);
+    };
+    (@go $(#[$meta:meta])* $([$($extra:ident),*])? $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        crate::data_enums!(@e [$(#[$meta])*] [Clone, Copy, Debug, PartialEq, Eq, $($($extra,)*)? serde::Serialize, serde::Deserialize] $name [] $($body)*);
+        crate::data_enums!(@go $($rest)*);
+    };
+    (@plain $m:tt [$($d:tt)*] $p:ident , $($rest:tt)*) => {
+        crate::data_enums!(@plain $m [$($d)* $p,] $($rest)*);
+    };
+    (@plain $m:tt [$($d:tt)*] $last:ident $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        crate::data_enums!(@e $m [$($d)* $last] $name [] $($body)*);
+        crate::data_enums!(@go $($rest)*);
+    };
+    (@e [$($meta:tt)*] [$($derives:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive($($derives)*)]
+        $($meta)*
+        pub enum $name { $($out)* }
+    };
+    (@e $m:tt $d:tt $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident: $ft:ty $(=> $fdoc:literal)?),* $(,)? } $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_enums!(@e $m $d $n [$($o)* $(#[$vm])* $(#[doc = $doc])? $v { $($(#[$fm])* $(#[doc = $fdoc])? $f: $ft,)* },] $($($r)*)?);
+    };
+    (@e $m:tt $d:tt $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident ( $($t:ty),+ ) $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_enums!(@e $m $d $n [$($o)* $(#[$vm])* $(#[doc = $doc])? $v($($t),+), ] $($($r)*)?);
+    };
+    (@e $m:tt $d:tt $n:ident [$($o:tt)*] $(#[$vm:meta])* $v:ident $(= $disc:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
+        crate::data_enums!(@e $m $d $n [$($o)* $(#[$vm])* $(#[doc = $doc])? $v $(= $disc)?,] $($($r)*)?);
+    };
+    ($($tt:tt)*) => { crate::data_enums!(@go $($tt)*); };
+}
+pub(crate) use data_enums;

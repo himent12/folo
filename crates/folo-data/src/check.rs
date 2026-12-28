@@ -7,55 +7,50 @@ use crate::dataset::{IssueKind, OpenOptions, Source, detect, open_with, yolo};
 use crate::error::Result;
 use crate::{Format, Split};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// What kind of problem a [`CheckIssue`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckKind {
-    /// Malformed label line or unreadable label file.
-    BrokenLabel,
-    /// Class id at or above class count (or not a non-negative integer).
-    ClassOverflow,
-    /// Box clearly outside `[0, 1]` or with negative size.
-    OutOfRangeBox,
-    /// Box slightly outside the image (within 0.01 tolerance); clipped by the loader.
-    ClippedBox,
-    /// Box with zero area inside the image; dropped by the loader.
-    ZeroSizeBox,
-    /// Duplicate box in one label file.
-    DuplicateLabel,
-    /// Unreadable or undecodable image file.
-    CorruptImage,
-    /// Missing image file or orphaned YOLO label file.
-    MissingImage,
-    /// Image with bytes identical to an earlier image.
-    DuplicateImage,
-    /// Image without boxes (background image). Informational.
-    EmptyImage,
-    /// Any other dataset-level issue (missing split path, declared/actual size mismatch, ...).
-    Other,
+crate::data_enums! {
+    /// What kind of problem a [`CheckIssue`] is.
+    #[serde(rename_all = "snake_case")]
+    [Hash, PartialOrd, Ord] CheckKind {
+        BrokenLabel => "Malformed label line or unreadable label file.",
+        ClassOverflow => "Class id at or above class count (or not a non-negative integer).",
+        OutOfRangeBox => "Box clearly outside `[0, 1]` or with negative size.",
+        ClippedBox => "Box slightly outside the image (within 0.01 tolerance); clipped by the loader.",
+        ZeroSizeBox => "Box with zero area inside the image; dropped by the loader.",
+        DuplicateLabel => "Duplicate box in one label file.",
+        CorruptImage => "Unreadable or undecodable image file.",
+        MissingImage => "Missing image file or orphaned YOLO label file.",
+        DuplicateImage => "Image with bytes identical to an earlier image.",
+        EmptyImage => "Image without boxes (background image). Informational.",
+        Other => "Any other dataset-level issue (missing split path, declared/actual size mismatch, ...).",
+    }
+    /// How serious an issue is.
+    #[serde(rename_all = "lowercase")]
+    [Hash, PartialOrd, Ord] Severity {
+        Error => "The image is skipped by the loader.",
+        Warning => "Fixed up on load, or suspicious.",
+        Info => "Not a problem.",
+    }
 }
 
 impl CheckKind {
     /// The kind's snake_case name, as serialised.
     pub fn as_str(self) -> &'static str {
-        use CheckKind::*;
-        match self {
-            BrokenLabel => "broken_label",
-            ClassOverflow => "class_overflow",
-            OutOfRangeBox => "out_of_range_box",
-            ClippedBox => "clipped_box",
-            ZeroSizeBox => "zero_size_box",
-            DuplicateLabel => "duplicate_label",
-            CorruptImage => "corrupt_image",
-            MissingImage => "missing_image",
-            DuplicateImage => "duplicate_image",
-            EmptyImage => "empty_image",
-            Other => "other",
-        }
+        [
+            "broken_label",
+            "class_overflow",
+            "out_of_range_box",
+            "clipped_box",
+            "zero_size_box",
+            "duplicate_label",
+            "corrupt_image",
+            "missing_image",
+            "duplicate_image",
+            "empty_image",
+            "other",
+        ][self as usize]
     }
 
     /// How serious this kind is.
@@ -69,31 +64,28 @@ impl CheckKind {
     }
 }
 
-/// How serious an issue is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    /// The image is skipped by the loader.
-    Error,
-    /// Fixed up on load, or suspicious.
-    Warning,
-    /// Not a problem.
-    Info,
-}
-
-/// One problem found by [`check`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CheckIssue {
-    /// What is wrong.
-    pub kind: CheckKind,
-    /// The file it is in.
-    pub file: PathBuf,
-    /// 1-based line in `file`, for label-line problems.
-    pub line: Option<usize>,
-    /// Human-readable details.
-    pub message: String,
-    /// What a cleanup would do about it (`None` for infos).
-    pub fix: Option<String>,
+crate::data_structs! {
+    /// One problem found by [`check`].
+    CheckIssue {
+        pub kind: CheckKind => "What is wrong.",
+        pub file: PathBuf => "The file it is in.",
+        pub line: Option<usize> => "1-based line in `file`, for label-line problems.",
+        pub message: String => "Human-readable details.",
+        pub fix: Option<String> => "What a cleanup would do about it (`None` for infos).",
+    }
+    /// Options for [`check`].
+    @default @plain Clone, Copy, Debug, PartialEq, Eq CheckOptions {
+        pub format: Format => "Format to read; `Auto` detects it.",
+        pub decode: bool = true => "Decode every image fully (default). Off reads only the header.",
+    }
+    /// The result of [`check`].
+    CheckReport {
+        pub format: Format => "The format that was read.",
+        pub root: PathBuf => "Dataset root.",
+        pub classes: Vec<String> => "Class names (empty when the dataset declares none).",
+        pub splits: [usize; 3] => "Images examined per split `[train, val, test]`.",
+        pub issues: Vec<CheckIssue> => "Every issue, grouped by image in dataset order, then YOLO orphan labels.",
+    }
 }
 
 impl CheckIssue {
@@ -115,36 +107,6 @@ impl CheckIssue {
     pub fn severity(&self) -> Severity {
         self.kind.severity()
     }
-}
-
-/// Options for [`check`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckOptions {
-    /// Format to read; `Auto` detects it.
-    pub format: Format,
-    /// Decode every image fully (default). Off reads only the header.
-    pub decode: bool,
-}
-
-impl Default for CheckOptions {
-    fn default() -> Self {
-        CheckOptions { format: Format::Auto, decode: true }
-    }
-}
-
-/// The result of [`check`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CheckReport {
-    /// The format that was read.
-    pub format: Format,
-    /// Dataset root.
-    pub root: PathBuf,
-    /// Class names (empty when the dataset declares none).
-    pub classes: Vec<String>,
-    /// Images examined per split `[train, val, test]`.
-    pub splits: [usize; 3],
-    /// Every issue, grouped by image in dataset order, then YOLO orphan labels.
-    pub issues: Vec<CheckIssue>,
 }
 
 impl CheckReport {

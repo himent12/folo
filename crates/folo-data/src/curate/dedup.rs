@@ -11,7 +11,6 @@ use crate::dataset::{ImageEntry, LoadedDataset, open};
 use crate::error::Result;
 use crate::image::probe_size;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -19,34 +18,29 @@ fn default_dhash_threshold() -> u32 {
     DEFAULT_DHASH_THRESHOLD
 }
 
-/// Which image to keep inside each duplicate / near-duplicate group.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DedupKeepPolicy {
-    /// Keep the earliest image in deterministic split and dataset order. Default.
-    #[default]
-    KeepFirst,
-    /// Keep the image with the largest pixel area (`width * height`); ties break by deterministic order.
-    KeepLargestResolution,
-    /// Keep the image with the most bounding-box annotations; ties break by deterministic order.
-    KeepMostBoxes,
-}
-
-/// How duplicate / near-duplicate groups spanning multiple splits (`train`, `val`, `test`) are resolved.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CrossSplitPolicy {
-    /// Prefer keeping a copy in `train` over `val` over `test`. Default.
-    #[default]
-    PreferTrain,
-    /// Prefer keeping a copy in `val` over `test` over `train`.
-    PreferVal,
-    /// Prefer keeping a copy in `test` over `val` over `train`.
-    PreferTest,
-    /// Ignore split membership and apply [`DedupKeepPolicy`] globally across all members of the group.
-    IgnoreSplit,
-    /// Deduplicate only within each split independently; never match or drop images across different splits.
-    WithinSplitOnly,
+crate::data_enums! {
+    /// Which image to keep inside each duplicate / near-duplicate group.
+    #[serde(rename_all = "snake_case")]
+    [Default] DedupKeepPolicy {
+        #[default] KeepFirst => "Keep the earliest image in deterministic split and dataset order. Default.",
+        KeepLargestResolution => "Keep the image with the largest pixel area (`width * height`); ties break by deterministic order.",
+        KeepMostBoxes => "Keep the image with the most bounding-box annotations; ties break by deterministic order.",
+    }
+    /// How duplicate / near-duplicate groups spanning multiple splits (`train`, `val`, `test`) are resolved.
+    #[serde(rename_all = "snake_case")]
+    [Default] CrossSplitPolicy {
+        #[default] PreferTrain => "Prefer keeping a copy in `train` over `val` over `test`. Default.",
+        PreferVal => "Prefer keeping a copy in `val` over `test` over `train`.",
+        PreferTest => "Prefer keeping a copy in `test` over `val` over `train`.",
+        IgnoreSplit => "Ignore split membership and apply [`DedupKeepPolicy`] globally across all members of the group.",
+        WithinSplitOnly => "Deduplicate only within each split independently; never match or drop images across different splits.",
+    }
+    /// How members of a [`DedupGroup`] were matched.
+    #[serde(rename_all = "snake_case")]
+    DedupMatchKind {
+        Exact => "Every member in the group has identical file bytes.",
+        Perceptual => "At least two members have distinct file bytes and were linked via 64-bit `dHash` proximity.",
+    }
 }
 
 impl CrossSplitPolicy {
@@ -60,102 +54,46 @@ impl CrossSplitPolicy {
     }
 }
 
-/// How members of a [`DedupGroup`] were matched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DedupMatchKind {
-    /// Every member in the group has identical file bytes.
-    Exact,
-    /// At least two members have distinct file bytes and were linked via 64-bit `dHash` proximity.
-    Perceptual,
-}
-
-/// Configuration for [`deduplicate_dataset`], [`write_deduplicated`], and [`deduplicate_path`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DedupOptions {
-    /// Decode images and cluster perceptual near-duplicates via 64-bit `dHash` alongside exact duplicates.
-    #[serde(default = "default_true")]
-    pub perceptual: bool,
-    /// Maximum Hamming distance (`0..=64`) between two 64-bit `dHash` values to link them.
-    #[serde(default = "default_dhash_threshold")]
-    pub max_hamming_distance: u32,
-    /// Policy choosing which image to keep within each duplicate group.
-    pub keep: DedupKeepPolicy,
-    /// How cross-split duplicate/near-duplicate matches are handled.
-    pub cross_split: CrossSplitPolicy,
-    /// When `true`, return the full [`DedupReport`] without creating or writing any output directory or files.
-    pub dry_run: bool,
-    /// How filename collisions within a split are disambiguated when materialising on disk.
-    pub collisions: CollisionPolicy,
-}
-
-impl Default for DedupOptions {
-    fn default() -> Self {
-        Self {
-            perceptual: true,
-            max_hamming_distance: DEFAULT_DHASH_THRESHOLD,
-            keep: DedupKeepPolicy::KeepFirst,
-            cross_split: CrossSplitPolicy::PreferTrain,
-            dry_run: false,
-            collisions: CollisionPolicy::PrefixOnCollision,
-        }
+crate::data_structs! {
+    /// Configuration for [`deduplicate_dataset`], [`write_deduplicated`], and [`deduplicate_path`].
+    #[serde(default)]
+    @default [Copy, Eq] DedupOptions {
+        @def("default_true") pub perceptual: bool = true => "Decode images and cluster perceptual near-duplicates via 64-bit `dHash` alongside exact duplicates.",
+        @def("default_dhash_threshold") pub max_hamming_distance: u32 = DEFAULT_DHASH_THRESHOLD => "Maximum Hamming distance (`0..=64`) between two 64-bit `dHash` values to link them.",
+        pub keep: DedupKeepPolicy => "Policy choosing which image to keep within each duplicate group.",
+        pub cross_split: CrossSplitPolicy => "How cross-split duplicate/near-duplicate matches are handled.",
+        pub dry_run: bool => "When `true`, return the full [`DedupReport`] without creating or writing any output directory or files.",
+        pub collisions: CollisionPolicy => "How filename collisions within a split are disambiguated when materialising on disk.",
     }
-}
-
-/// One image participating in a [`DedupGroup`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DedupItem {
-    /// Split containing the image.
-    pub split: Split,
-    /// 0-based index within that split's [`crate::FileDataset`].
-    pub index: usize,
-    /// Source image path on disk.
-    pub path: PathBuf,
-    /// File length in bytes.
-    pub bytes: u64,
-    /// Image `(width, height)` in pixels when known.
-    pub resolution: Option<(u32, u32)>,
-    /// Number of bounding-box annotations on this image.
-    pub boxes: usize,
-    /// 64-bit perceptual difference hash formatted as 16 lowercase hex characters.
-    pub dhash: Option<String>,
-}
-
-/// One resolved duplicate or perceptual near-duplicate group, naming the single kept image and dropped items.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DedupGroup {
-    /// Whether all members share identical bytes (`Exact`) or include byte-distinct `dHash` matches (`Perceptual`).
-    pub kind: DedupMatchKind,
-    /// Exact maximum pairwise Hamming distance (`0..=64`) across members (`0` for exact groups).
-    pub max_distance: u32,
-    /// `true` when the group contained images from two or more distinct splits.
-    pub cross_split: bool,
-    /// Representative image retained in the deduplicated dataset.
-    pub kept: DedupItem,
-    /// Redundant images pruned from the dataset, in deterministic `(split, index)` order.
-    pub dropped: Vec<DedupItem>,
-}
-
-/// Summary report produced by [`deduplicate_dataset`], [`write_deduplicated`], and [`deduplicate_path`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DedupReport {
-    /// Whether this run was a preview-only dry run (no files written).
-    pub dry_run: bool,
-    /// Output YOLO root directory when materialised on disk (`None` for in-memory or `dry_run`).
-    pub out_root: Option<PathBuf>,
-    /// Input image counts per split `[train, val, test]`.
-    pub input_splits: [usize; 3],
-    /// Surviving image counts per split `[train, val, test]`.
-    pub output_splits: [usize; 3],
-    /// Dropped image counts per split `[train, val, test]`.
-    pub dropped_splits: [usize; 3],
-    /// Resolved duplicate / near-duplicate groups in deterministic first-entry order.
-    pub groups: Vec<DedupGroup>,
-    /// Images that could not be read (or decoded when `perceptual` is `true`).
-    pub unreadable: Vec<UnreadableImage>,
-    /// Number of output image filenames disambiguated on disk.
-    pub renamed_collisions: usize,
+    /// One image participating in a [`DedupGroup`].
+    [Eq] DedupItem {
+        pub split: Split => "Split containing the image.",
+        pub index: usize => "0-based index within that split's [`crate::FileDataset`].",
+        pub path: PathBuf => "Source image path on disk.",
+        pub bytes: u64 => "File length in bytes.",
+        pub resolution: Option<(u32, u32)> => "Image `(width, height)` in pixels when known.",
+        pub boxes: usize => "Number of bounding-box annotations on this image.",
+        pub dhash: Option<String> => "64-bit perceptual difference hash formatted as 16 lowercase hex characters.",
+    }
+    /// One resolved duplicate or perceptual near-duplicate group, naming the single kept image and dropped items.
+    [Eq] DedupGroup {
+        pub kind: DedupMatchKind => "Whether all members share identical bytes (`Exact`) or include byte-distinct `dHash` matches (`Perceptual`).",
+        pub max_distance: u32 => "Exact maximum pairwise Hamming distance (`0..=64`) across members (`0` for exact groups).",
+        pub cross_split: bool => "`true` when the group contained images from two or more distinct splits.",
+        pub kept: DedupItem => "Representative image retained in the deduplicated dataset.",
+        pub dropped: Vec<DedupItem> => "Redundant images pruned from the dataset, in deterministic `(split, index)` order.",
+    }
+    /// Summary report produced by [`deduplicate_dataset`], [`write_deduplicated`], and [`deduplicate_path`].
+    [Eq] DedupReport {
+        pub dry_run: bool => "Whether this run was a preview-only dry run (no files written).",
+        pub out_root: Option<PathBuf> => "Output YOLO root directory when materialised on disk (`None` for in-memory or `dry_run`).",
+        pub input_splits: [usize; 3] => "Input image counts per split `[train, val, test]`.",
+        pub output_splits: [usize; 3] => "Surviving image counts per split `[train, val, test]`.",
+        pub dropped_splits: [usize; 3] => "Dropped image counts per split `[train, val, test]`.",
+        pub groups: Vec<DedupGroup> => "Resolved duplicate / near-duplicate groups in deterministic first-entry order.",
+        pub unreadable: Vec<UnreadableImage> => "Images that could not be read (or decoded when `perceptual` is `true`).",
+        pub renamed_collisions: usize => "Number of output image filenames disambiguated on disk.",
+    }
 }
 
 impl DedupReport {

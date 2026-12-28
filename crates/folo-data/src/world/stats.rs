@@ -5,114 +5,68 @@ use crate::stats::Histogram;
 use crate::synthetic::math;
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, WorldSplitDataset};
 use crate::world::types::{ActionSpace, DoneFlag};
-use serde::{Deserialize, Serialize};
 
 /// Default episode-length histogram bin edges (in frames).
 pub const EPISODE_LEN_EDGES: [f64; 9] = [0.0, 2.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0];
 
-/// Per-dimension summary statistics for continuous action spaces.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContinuousDimStats {
-    /// Dimension name.
-    pub name: String,
-    /// Minimum observed value (0.0 if empty).
-    pub min: f64,
-    /// Mean observed value (0.0 if empty).
-    pub mean: f64,
-    /// Population standard deviation (0.0 if empty).
-    pub std: f64,
-    /// Maximum observed value (0.0 if empty).
-    pub max: f64,
-    /// 10-bin histogram spanning `[low, high]`.
-    pub histogram: Histogram,
+crate::data_enums! {
+    /// Action distribution statistics for a split.
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    @data ActionStats {
+        Discrete {
+            counts: Vec<u64> => "Transition count per action index.",
+            normalized_entropy: f64 => "Normalized Shannon entropy in `[0, 1]` (computed with IEEE-exact `math::ln`).",
+        } => "Discrete action counts and normalized Shannon entropy in `[0, 1]` (`H / ln(K)`).",
+        Continuous { dims: Vec<ContinuousDimStats> => "Stats per action dimension." } => "Continuous per-dimension summary statistics and histograms.",
+    }
 }
 
-/// Action distribution statistics for a split.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ActionStats {
-    /// Discrete action counts and normalized Shannon entropy in `[0, 1]` (`H / ln(K)`).
-    Discrete {
-        /// Transition count per action index.
-        counts: Vec<u64>,
-        /// Normalized Shannon entropy in `[0, 1]` (computed with IEEE-exact `math::ln`).
-        normalized_entropy: f64,
-    },
-    /// Continuous per-dimension summary statistics and histograms.
-    Continuous {
-        /// Stats per action dimension.
-        dims: Vec<ContinuousDimStats>,
-    },
-}
-
-/// Scalar reward summary for a split.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RewardStats {
-    /// Number of transitions with rewards.
-    pub count: u64,
-    /// Minimum reward.
-    pub min: f64,
-    /// Mean reward.
-    pub mean: f64,
-    /// Population standard deviation.
-    pub std: f64,
-    /// Maximum reward.
-    pub max: f64,
-    /// Sum of all rewards.
-    pub sum: f64,
-}
-
-/// Termination flag counts for a split.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoneStats {
-    /// Steps with [`DoneFlag::Running`].
-    pub running: u64,
-    /// Steps with [`DoneFlag::Terminated`].
-    pub terminated: u64,
-    /// Steps with [`DoneFlag::Truncated`].
-    pub truncated: u64,
-}
-
-/// Statistics for one split of a world dataset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldSplitStats {
-    /// Episode count.
-    pub episodes: u64,
-    /// Total frame count.
-    pub frames: u64,
-    /// Total transition count (`frames - episodes`).
-    pub transitions: u64,
-    /// Total on-disk storage bytes.
-    pub bytes: u64,
-    /// Distribution of episode lengths (frames), see [`EPISODE_LEN_EDGES`].
-    pub episode_len_hist: Histogram,
-    /// Action distribution statistics.
-    pub actions: ActionStats,
-    /// Reward statistics when rewards are present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rewards: Option<RewardStats>,
-    /// Done flag counts when dones are present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dones: Option<DoneStats>,
-}
-
-/// Aggregated statistics across all splits of a [`LoadedWorldDataset`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldDatasetStats {
-    /// Training split stats.
-    pub train: WorldSplitStats,
-    /// Validation split stats.
-    pub val: WorldSplitStats,
-    /// Test split stats.
-    pub test: WorldSplitStats,
-    /// Total episodes across all splits.
-    pub total_episodes: u64,
-    /// Total frames across all splits.
-    pub total_frames: u64,
-    /// Total transitions across all splits.
-    pub total_transitions: u64,
-    /// Total on-disk bytes across all splits.
-    pub total_bytes: u64,
+crate::data_structs! {
+    /// Per-dimension summary statistics for continuous action spaces.
+    ContinuousDimStats {
+        pub name: String => "Dimension name.",
+        pub min: f64 => "Minimum observed value (0.0 if empty).",
+        pub mean: f64 => "Mean observed value (0.0 if empty).",
+        pub std: f64 => "Population standard deviation (0.0 if empty).",
+        pub max: f64 => "Maximum observed value (0.0 if empty).",
+        pub histogram: Histogram => "10-bin histogram spanning `[low, high]`.",
+    }
+    /// Scalar reward summary for a split.
+    RewardStats {
+        pub count: u64 => "Number of transitions with rewards.",
+        pub min: f64 => "Minimum reward.",
+        pub mean: f64 => "Mean reward.",
+        pub std: f64 => "Population standard deviation.",
+        pub max: f64 => "Maximum reward.",
+        pub sum: f64 => "Sum of all rewards.",
+    }
+    /// Termination flag counts for a split.
+    [Default, Eq] DoneStats {
+        pub running: u64 => "Steps with [`DoneFlag::Running`].",
+        pub terminated: u64 => "Steps with [`DoneFlag::Terminated`].",
+        pub truncated: u64 => "Steps with [`DoneFlag::Truncated`].",
+    }
+    /// Statistics for one split of a world dataset.
+    WorldSplitStats {
+        pub episodes: u64 => "Episode count.",
+        pub frames: u64 => "Total frame count.",
+        pub transitions: u64 => "Total transition count (`frames - episodes`).",
+        pub bytes: u64 => "Total on-disk storage bytes.",
+        pub episode_len_hist: Histogram => "Distribution of episode lengths (frames), see [`EPISODE_LEN_EDGES`].",
+        pub actions: ActionStats => "Action distribution statistics.",
+        @opt pub rewards: Option<RewardStats> => "Reward statistics when rewards are present.",
+        @opt pub dones: Option<DoneStats> => "Done flag counts when dones are present.",
+    }
+    /// Aggregated statistics across all splits of a [`LoadedWorldDataset`].
+    WorldDatasetStats {
+        pub train: WorldSplitStats => "Training split stats.",
+        pub val: WorldSplitStats => "Validation split stats.",
+        pub test: WorldSplitStats => "Test split stats.",
+        pub total_episodes: u64 => "Total episodes across all splits.",
+        pub total_frames: u64 => "Total frames across all splits.",
+        pub total_transitions: u64 => "Total transitions across all splits.",
+        pub total_bytes: u64 => "Total on-disk bytes across all splits.",
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 //! Importer for standard RL/robotics episode exports (`episodes.jsonl`, Gymnasium/Atari/LeRobot layouts).
 
 use crate::dataset::{guarded_is_dir, guarded_is_file};
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, read_string_guarded};
 use crate::world::import::align::{align_records_to_frames, align_row_dim_names};
 use crate::world::import::log::{
     ActionLogMapping, JsonlStepAccum, LogRecord, ParsedLog, combine_done_flags, lbl_err, parse_action_log,
@@ -148,8 +148,7 @@ fn parse_episodes_jsonl_file(
     root_dir: &Path,
     cfg: &WorldImportConfig,
 ) -> Result<Option<Vec<RawEpisode>>> {
-    guard_io(jsonl_path)?;
-    let text = std::fs::read_to_string(jsonl_path).map_err(|e| DataError::io(jsonl_path, e))?;
+    let text = read_string_guarded(jsonl_path)?;
     let text = strip_bom(&text);
     let primary_base = crate::paths::parent_dir(jsonl_path);
 

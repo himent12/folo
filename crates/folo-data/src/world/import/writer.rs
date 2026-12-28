@@ -1,7 +1,8 @@
 //! Shared writer for world dataset importers (supports both `.fep` packed shards and loose `frames/`).
 
+use crate::convert::mkdir;
 use crate::dataset::Split;
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, write_io};
 use crate::image::{probe_size, read_image};
 use crate::world::augment::resize_frame;
 use crate::world::dataset::EpisodeTransitions;
@@ -109,12 +110,11 @@ fn write_loose_episode(
 ) -> Result<()> {
     let ep_dir = split_dir.join(&ep.id);
     let frames_dir = ep_dir.join("frames");
-    std::fs::create_dir_all(&frames_dir).map_err(|e| DataError::io(&frames_dir, e))?;
+    mkdir(&frames_dir)?;
 
     let ext = cfg.codec.extension();
     for (fi, bytes) in encoded_frames.iter().enumerate() {
-        let fpath = frames_dir.join(format!("{fi:06}.{ext}"));
-        std::fs::write(&fpath, bytes).map_err(|e| DataError::io(&fpath, e))?;
+        write_io(&frames_dir.join(format!("{fi:06}.{ext}")), bytes)?;
     }
 
     let (steps_path, dim) = (ep_dir.join("steps.jsonl"), space.size());
@@ -147,8 +147,7 @@ fn write_loose_episode(
     writer.flush().map_err(|e| DataError::io(&steps_path, e))?;
 
     if let Some(meta) = &ep.meta_json {
-        let meta_path = ep_dir.join("meta.json");
-        std::fs::write(&meta_path, meta).map_err(|e| DataError::io(&meta_path, e))?;
+        write_io(&ep_dir.join("meta.json"), meta)?;
     }
     Ok(())
 }
@@ -230,7 +229,7 @@ pub(crate) fn write_world_dataset_into(
             WorldStorage::Frames => {
                 let rel = format!("episodes/{split}");
                 let split_dir = dir.join(&rel);
-                std::fs::create_dir_all(&split_dir).map_err(|e| DataError::io(&split_dir, e))?;
+                mkdir(&split_dir)?;
                 splits.paths_mut(split).push(rel);
                 for &ep_i in idxs {
                     let ep = &episodes[ep_i];

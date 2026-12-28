@@ -387,16 +387,14 @@ impl SimState {
                 self.score -= 1.0;
                 events |= event::COLLISION | event::MISS;
                 if self.player_hp == 0 {
-                    self.player_x = ((x0_64 + dx_64 * t_d) as f32).clamp(pr, 1.0 - pr);
-                    self.player_y = ((y0_64 + dy_64 * t_d) as f32).clamp(pr, 1.0 - pr);
+                    self.clamp_player((x0_64 + dx_64 * t_d) as f32, (y0_64 + dy_64 * t_d) as f32, pr);
                     self.done = DoneFlag::Terminated;
                     return (reward, events);
                 }
             }
 
             let Some((t_hit, solid_hit)) = best_solid else {
-                self.player_x = ((x0_64 + dx_64) as f32).clamp(pr, 1.0 - pr);
-                self.player_y = ((y0_64 + dy_64) as f32).clamp(pr, 1.0 - pr);
+                self.clamp_player((x0_64 + dx_64) as f32, (y0_64 + dy_64) as f32, pr);
                 break;
             };
 
@@ -440,8 +438,7 @@ impl SimState {
         }
 
         // Safety clamp in case a degenerate multi-wall wedge exhausted MAX_ITERS.
-        self.player_x = self.player_x.clamp(pr, 1.0 - pr);
-        self.player_y = self.player_y.clamp(pr, 1.0 - pr);
+        self.clamp_player(self.player_x, self.player_y, pr);
 
         (reward, events)
     }
@@ -475,6 +472,20 @@ impl SimState {
             reward += (1.0 - err.clamp(0.0, 1.0)) * spec.rules.align_weight;
         }
         reward
+    }
+
+    fn scale_vel(&mut self, k: f32) {
+        (self.player_vx, self.player_vy) = (self.player_vx * k, self.player_vy * k);
+    }
+
+    fn clamp_player(&mut self, x: f32, y: f32, pr: f32) {
+        (self.player_x, self.player_y) = (x.clamp(pr, 1.0 - pr), y.clamp(pr, 1.0 - pr));
+    }
+
+    fn apply_thrust(&mut self, accel: f32, spd: f32, damp: f32) {
+        self.player_vx = (self.player_vx + self.player_facing[0] * accel * spd * 0.5) * damp;
+        self.player_vy = (self.player_vy + self.player_facing[1] * accel * spd * 0.5) * damp;
+        clamp_speed(&mut self.player_vx, &mut self.player_vy, spd * 1.5);
     }
 
     fn apply_action(
@@ -519,27 +530,21 @@ impl SimState {
                     ContinuousControlMode::SteerThrottle => {
                         let (steer, throttle) = (axis(0), if *dim >= 2 { axis(1) } else { 0.5 });
                         rotate_unit(&mut self.player_facing, steer * 0.35);
-                        self.player_vx =
-                            (self.player_vx + self.player_facing[0] * throttle * spd * 0.5) * 0.85;
-                        self.player_vy =
-                            (self.player_vy + self.player_facing[1] * throttle * spd * 0.5) * 0.85;
-                        clamp_speed(&mut self.player_vx, &mut self.player_vy, spd * 1.5);
+                        self.apply_thrust(throttle, spd, 0.85);
                     }
                 }
                 if *dim >= 3 && spec.has_fire_action() && axis(2) > 0.5 {
                     self.spawn_projectile(spec, 0.085);
                 }
             }
-            _ => (self.player_vx, self.player_vy) = (self.player_vx * 0.5, self.player_vy * 0.5),
+            _ => self.scale_vel(0.5),
         }
     }
 
     fn apply_binding(&mut self, spec: &ProceduralEnvSpec, binding: &ProceduralActionBinding) {
         let spd = spec.player.speed;
         match *binding {
-            ProceduralActionBinding::Noop => {
-                (self.player_vx, self.player_vy) = (self.player_vx * 0.5, self.player_vy * 0.5)
-            }
+            ProceduralActionBinding::Noop => self.scale_vel(0.5),
             ProceduralActionBinding::Move { dx, dy } => {
                 (self.player_vx, self.player_vy) = (dx * spd, dy * spd);
                 let mag = (dx * dx + dy * dy).sqrt();
@@ -547,21 +552,17 @@ impl SimState {
                     self.player_facing = [dx / mag, dy / mag];
                 }
             }
-            ProceduralActionBinding::Thrust { accel } => {
-                self.player_vx = (self.player_vx + self.player_facing[0] * accel * spd * 0.5) * 0.86;
-                self.player_vy = (self.player_vy + self.player_facing[1] * accel * spd * 0.5) * 0.86;
-                clamp_speed(&mut self.player_vx, &mut self.player_vy, spd * 1.5);
-            }
+            ProceduralActionBinding::Thrust { accel } => self.apply_thrust(accel, spd, 0.86),
             ProceduralActionBinding::Turn { radians } => {
                 rotate_unit(&mut self.player_facing, radians);
-                (self.player_vx, self.player_vy) = (self.player_vx * 0.85, self.player_vy * 0.85);
+                self.scale_vel(0.85);
             }
             ProceduralActionBinding::Dash { speed_mult } => {
                 (self.player_vx, self.player_vy) =
                     (self.player_facing[0] * spd * speed_mult, self.player_facing[1] * spd * speed_mult);
             }
             ProceduralActionBinding::Fire { speed } => {
-                (self.player_vx, self.player_vy) = (self.player_vx * 0.75, self.player_vy * 0.75);
+                self.scale_vel(0.75);
                 self.spawn_projectile(spec, speed);
             }
         }

@@ -8,48 +8,31 @@ use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, Wor
 use crate::world::scene_cut::{SceneCutConfig, SceneCutDetector};
 use crate::world::shard::{self, FepShard, fnv1a_update};
 use crate::world::types::ActionSpace;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Category of issue discovered by [`check_world`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorldCheckKind {
-    /// Directory contains a `.folo-unfinished` marker.
-    Unfinished,
-    /// `world.yaml` is missing, unreadable, or invalid.
-    CorruptManifest,
-    /// A `.fep` shard header, index, or FNV-1a digest is invalid.
-    CorruptShard,
-    /// A `.fep` shard is truncated before its expected end.
-    TruncatedShard,
-    /// An episode block or `steps.jsonl` is malformed.
-    CorruptEpisode,
-    /// A frame cannot be decoded or has mismatched byte size.
-    CorruptFrame,
-    /// An episode has fewer than 2 frames.
-    TooFewFrames,
-    /// Transition count does not equal `num_frames - 1`.
-    TransitionCountMismatch,
-    /// A discrete action index or continuous action value is out of range or non-finite.
-    OutOfRangeAction,
-    /// A reward is NaN or infinite.
-    NonFiniteReward,
-    /// A done flag byte is outside `0..=2`.
-    InvalidDoneFlag,
-    /// Two episodes within the same split share an episode ID.
-    DuplicateEpisodeId,
-    /// Identical episode ID or identical episode payload content appears in multiple splits.
-    CrossSplitLeakage,
-    /// A split's actions are degenerate (all identical / zero variance).
-    DegenerateActions,
-    /// A referenced shard or split directory is missing.
-    MissingFile,
-    /// Other diagnostic issue.
-    Other,
-    /// An episode contains one or more suspected hard scene cuts (camera/shot switches).
-    SceneCut,
+crate::data_enums! {
+    /// Category of issue discovered by [`check_world`].
+    #[serde(rename_all = "snake_case")]
+    [Hash, PartialOrd, Ord] WorldCheckKind {
+        Unfinished => "Directory contains a `.folo-unfinished` marker.",
+        CorruptManifest => "`world.yaml` is missing, unreadable, or invalid.",
+        CorruptShard => "A `.fep` shard header, index, or FNV-1a digest is invalid.",
+        TruncatedShard => "A `.fep` shard is truncated before its expected end.",
+        CorruptEpisode => "An episode block or `steps.jsonl` is malformed.",
+        CorruptFrame => "A frame cannot be decoded or has mismatched byte size.",
+        TooFewFrames => "An episode has fewer than 2 frames.",
+        TransitionCountMismatch => "Transition count does not equal `num_frames - 1`.",
+        OutOfRangeAction => "A discrete action index or continuous action value is out of range or non-finite.",
+        NonFiniteReward => "A reward is NaN or infinite.",
+        InvalidDoneFlag => "A done flag byte is outside `0..=2`.",
+        DuplicateEpisodeId => "Two episodes within the same split share an episode ID.",
+        CrossSplitLeakage => "Identical episode ID or identical episode payload content appears in multiple splits.",
+        DegenerateActions => "A split's actions are degenerate (all identical / zero variance).",
+        MissingFile => "A referenced shard or split directory is missing.",
+        Other => "Other diagnostic issue.",
+        SceneCut => "An episode contains one or more suspected hard scene cuts (camera/shot switches).",
+    }
 }
 
 impl WorldCheckKind {
@@ -66,26 +49,32 @@ impl WorldCheckKind {
     }
 }
 
-/// One problem reported by [`check_world`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorldCheckIssue {
-    /// Problem category.
-    pub kind: WorldCheckKind,
-    /// Severity level.
-    pub severity: Severity,
-    /// Split where the problem occurred, if applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split: Option<Split>,
-    /// Episode ID involved, if applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub episode_id: Option<String>,
-    /// File or directory involved.
-    pub file: PathBuf,
-    /// Human-readable description.
-    pub message: String,
-    /// Suggested remediation, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
+crate::data_structs! {
+    /// One problem reported by [`check_world`].
+    [Eq] WorldCheckIssue {
+        pub kind: WorldCheckKind => "Problem category.",
+        pub severity: Severity => "Severity level.",
+        @opt pub split: Option<Split> => "Split where the problem occurred, if applicable.",
+        @opt pub episode_id: Option<String> => "Episode ID involved, if applicable.",
+        pub file: PathBuf => "File or directory involved.",
+        pub message: String => "Human-readable description.",
+        @opt pub fix: Option<String> => "Suggested remediation, if any.",
+    }
+    /// Options controlling [`check_world`].
+    #[serde(default)]
+    @default [Copy] WorldCheckOptions {
+        pub verify_frames: bool = true => "Fully decode every frame to verify image integrity (default `true`).",
+        pub verify_digests: bool = true => "Verify the 64-bit FNV-1a payload digest of every `.fep` shard (default `true`).",
+        pub check_scene_cuts: Option<SceneCutConfig> => "Optional shot-boundary / scene-cut check streamed per episode (default `None`).",
+    }
+    /// Summary report returned by [`check_world`].
+    [Eq] WorldCheckReport {
+        pub root: PathBuf => "Dataset root directory.",
+        pub issues: Vec<WorldCheckIssue> => "All detected issues.",
+        pub episodes_checked: usize => "Number of episodes inspected.",
+        pub frames_checked: usize => "Number of frames inspected.",
+        pub transitions_checked: usize => "Number of transitions inspected.",
+    }
 }
 
 impl WorldCheckIssue {
@@ -107,39 +96,6 @@ impl WorldCheckIssue {
             fix: fix.map(str::to_string),
         }
     }
-}
-
-/// Options controlling [`check_world`].
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldCheckOptions {
-    /// Fully decode every frame to verify image integrity (default `true`).
-    pub verify_frames: bool,
-    /// Verify the 64-bit FNV-1a payload digest of every `.fep` shard (default `true`).
-    pub verify_digests: bool,
-    /// Optional shot-boundary / scene-cut check streamed per episode (default `None`).
-    pub check_scene_cuts: Option<SceneCutConfig>,
-}
-
-impl Default for WorldCheckOptions {
-    fn default() -> Self {
-        WorldCheckOptions { verify_frames: true, verify_digests: true, check_scene_cuts: None }
-    }
-}
-
-/// Summary report returned by [`check_world`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorldCheckReport {
-    /// Dataset root directory.
-    pub root: PathBuf,
-    /// All detected issues.
-    pub issues: Vec<WorldCheckIssue>,
-    /// Number of episodes inspected.
-    pub episodes_checked: usize,
-    /// Number of frames inspected.
-    pub frames_checked: usize,
-    /// Number of transitions inspected.
-    pub transitions_checked: usize,
 }
 
 impl WorldCheckReport {

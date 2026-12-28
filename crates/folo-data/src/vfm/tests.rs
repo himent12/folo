@@ -9,21 +9,17 @@ use std::sync::Arc;
 #[test]
 fn store_validation_lookup_multi_dir_and_concurrent_reads() {
     let root = TestDir::new("vfm-store-unit");
-    let b1 = root.join("bank1");
-    let b2 = root.join("bank2");
-    let (gh, gw, c) = (4, 4, 8);
+    let (b1, b2, gh, gw, c) = (root.join("bank1"), root.join("bank2"), 4, 4, 8);
     let mk =
         |seed: i8| -> Vec<i8> { (0..gh * gw * c).map(|i| seed.wrapping_add((i % 113) as i8 - 50)).collect() };
-    let recs1: Vec<(String, f32, Vec<i8>)> =
+    let recs1: Vec<_> =
         (0..16).map(|i| (format!("train2017/{i:012}.jpg"), 0.01 * (i + 1) as f32, mk(i as i8))).collect();
-    let recs2: Vec<(String, f32, Vec<i8>)> =
+    let recs2: Vec<_> =
         (16..24).map(|i| (format!("{i:012}.jpg"), 0.02 * (i - 15) as f32, mk(i as i8))).collect();
-    let r1_ref: Vec<(&str, f32, Vec<i8>)> =
-        recs1.iter().map(|(s, sc, q)| (s.as_str(), *sc, q.clone())).collect();
-    let r2_ref: Vec<(&str, f32, Vec<i8>)> =
-        recs2.iter().map(|(s, sc, q)| (s.as_str(), *sc, q.clone())).collect();
-    write_bank(&b1, gh, gw, c, &r1_ref);
-    write_bank(&b2, gh, gw, c, &r2_ref);
+    for (dir, recs) in [(&b1, &recs1), (&b2, &recs2)] {
+        let refs: Vec<_> = recs.iter().map(|(s, sc, q)| (s.as_str(), *sc, q.clone())).collect();
+        write_bank(dir, gh, gw, c, &refs);
+    }
 
     let store = Arc::new(VfmStore::open_spec(&format!("{}, {}", b1.display(), b2.display())).unwrap());
     assert_eq!((store.grid_h(), store.grid_w(), store.channels(), store.len()), (gh, gw, c, 24));
@@ -62,26 +58,26 @@ fn store_validation_lookup_multi_dir_and_concurrent_reads() {
     }
 
     // Validation failures: shape mismatch between dirs, truncated bin, oversized bin, bad scale.
-    let b_bad_ch = root.join("bad_ch");
-    write_bank(&b_bad_ch, gh, gw, 16, &[("x.jpg", 0.1, vec![1; gh * gw * 16])]);
-    assert!(VfmStore::open_dirs(&[&b1, &b_bad_ch]).is_err());
-
-    let b_trunc = root.join("trunc");
-    write_bank(&b_trunc, gh, gw, c, &[("x.jpg", 0.1, vec![1; gh * gw * c])]);
+    let mk_bad = |name, ch, scale| {
+        let dir = root.join(name);
+        write_bank(&dir, gh, gw, ch, &[("x.jpg", scale, vec![1; gh * gw * ch])]);
+        dir
+    };
+    assert!(VfmStore::open_dirs(&[&b1, &mk_bad("bad_ch", 16, 0.1)]).is_err());
+    let b_trunc = mk_bad("trunc", c, 0.1);
     std::fs::write(b_trunc.join("features.bin"), vec![0u8; 10]).unwrap();
     assert!(VfmStore::open(&b_trunc).is_err());
-
-    let b_over = root.join("oversized");
-    write_bank(&b_over, gh, gw, c, &[("x.jpg", 0.1, vec![1; gh * gw * c])]);
+    let b_over = mk_bad("oversized", c, 0.1);
     let mut extra = std::fs::read(b_over.join("features.bin")).unwrap();
     extra.push(0);
     std::fs::write(b_over.join("features.bin"), extra).unwrap();
     assert!(VfmStore::open(&b_over).is_err());
-
-    let b_zero_scale = root.join("zero_scale");
-    write_bank(&b_zero_scale, gh, gw, c, &[("x.jpg", 0.0, vec![1; gh * gw * c])]);
-    let st_bad = VfmStore::open(&b_zero_scale).unwrap();
-    assert!(st_bad.read_record_f32(VfmLoc { bank: 0, slot: 0 }).is_err());
+    assert!(
+        VfmStore::open(mk_bad("zero_scale", c, 0.0))
+            .unwrap()
+            .read_record_f32(VfmLoc { bank: 0, slot: 0 })
+            .is_err()
+    );
 }
 
 #[test]
@@ -206,28 +202,18 @@ fn dual_scale_p4_p5_reuses_donor_reads_with_zero_extra_io() {
     let m = Affine::scale(0.5, 0.5);
     let pastes = [PasteOp { src: [16, 16, 80, 80], dst: [32, 32, 96, 96] }];
 
-    let ctx_p5 = VfmContext { store: &store, lookup: &lookup, want_p4: false };
-    store.reset_reads();
-    let mut s_p5 = warp_vfm_from_tiles(&ctx_p5, &tiles, &m, [128, 128], false, false).unwrap();
-    let reads_warp_p5 = store.total_reads();
-    assert_eq!(reads_warp_p5, 4);
-    apply_copy_paste_vfm(&ctx_p5, &mut s_p5, 4, [128, 128], &pastes).unwrap();
-    let reads_cp_p5 = store.total_reads() - reads_warp_p5;
-    assert_eq!(reads_cp_p5, 1);
-    assert!(s_p5.p4.is_none());
-
-    let ctx_dual = VfmContext { store: &store, lookup: &lookup, want_p4: true };
-    store.reset_reads();
-    let mut s_dual = warp_vfm_from_tiles(&ctx_dual, &tiles, &m, [128, 128], false, false).unwrap();
-    let reads_warp_dual = store.total_reads();
-    assert_eq!(reads_warp_dual, reads_warp_p5, "P4+P5 warp must perform zero extra disk reads");
-    apply_copy_paste_vfm(&ctx_dual, &mut s_dual, 4, [128, 128], &pastes).unwrap();
-    let reads_cp_dual = store.total_reads() - reads_warp_dual;
-    assert_eq!(reads_cp_dual, reads_cp_p5, "P4+P5 copy_paste must perform zero extra disk reads");
-
-    // P5 output must be bit-identical whether P4 is enabled or disabled.
-    assert_eq!(s_dual.p5, s_p5.p5);
+    let run = |want_p4| {
+        let ctx = VfmContext { store: &store, lookup: &lookup, want_p4 };
+        store.reset_reads();
+        let mut s = warp_vfm_from_tiles(&ctx, &tiles, &m, [128, 128], false, false).unwrap();
+        let r_warp = store.total_reads();
+        apply_copy_paste_vfm(&ctx, &mut s, 4, [128, 128], &pastes).unwrap();
+        (s, r_warp, store.total_reads() - r_warp)
+    };
+    let (s_p5, reads_warp_p5, reads_cp_p5) = run(false);
+    let (s_dual, reads_warp_dual, reads_cp_dual) = run(true);
+    assert_eq!((reads_warp_p5, reads_cp_p5, reads_warp_dual, reads_cp_dual), (4, 1, 4, 1));
+    assert!(s_p5.p4.is_none() && s_dual.p5 == s_p5.p5);
     let p4 = s_dual.p4.as_ref().expect("P4 sample populated");
-    assert_eq!((p4.channels, p4.gh, p4.gw), (c, 8, 8));
-    assert!(p4.mask.iter().all(|&v| v == 1.0));
+    assert!((p4.channels, p4.gh, p4.gw) == (c, 8, 8) && p4.mask.iter().all(|&v| v == 1.0));
 }

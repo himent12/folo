@@ -1,20 +1,14 @@
 //! Bounding boxes in normalised centre format.
 
-use serde::{Deserialize, Serialize};
-
-/// An axis-aligned box with a class id, in normalised `cx, cy, w, h` (fractions of image width / height).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BBox {
-    /// Class index into the dataset's class names.
-    pub class: u32,
-    /// Centre x in `0..1`.
-    pub cx: f32,
-    /// Centre y in `0..1`.
-    pub cy: f32,
-    /// Width in `0..1`.
-    pub w: f32,
-    /// Height in `0..1`.
-    pub h: f32,
+crate::data_structs! {
+    /// An axis-aligned box with a class id, in normalised `cx, cy, w, h` (fractions of image width / height).
+    [Copy] BBox {
+        pub class: u32 => "Class index into the dataset's class names.",
+        pub cx: f32 => "Centre x in `0..1`.",
+        pub cy: f32 => "Centre y in `0..1`.",
+        pub w: f32 => "Width in `0..1`.",
+        pub h: f32 => "Height in `0..1`.",
+    }
 }
 
 impl BBox {

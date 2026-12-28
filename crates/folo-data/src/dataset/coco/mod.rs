@@ -182,8 +182,7 @@ pub(crate) fn read_annotations(
     let (mut parsed, mut other_files) = (Vec::with_capacity(jsons.len()), Vec::new());
     for (split, path) in jsons {
         let (split, path) = (*split, path.clone());
-        guard_io(&path)?;
-        let bytes = std::fs::read(&path).map_err(|e| DataError::io(&path, e))?;
+        let bytes = crate::error::read_guarded(&path)?;
         let sections = match if wanted.contains(&split) {
             Sections::parse(&bytes)
         } else {
@@ -393,41 +392,27 @@ fn image_base(root: &Path, json: &Path, split: Split, files: &[&str]) -> PathBuf
         .unwrap_or(json_dir)
 }
 
-/// One COCO annotation as pycocotools' `COCOeval` uses it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CocoAnnotation {
-    /// `category_id` as in the file.
-    pub category_id: u64,
-    /// Pixel `[x, y, w, h]`.
-    pub bbox: [f64; 4],
-    /// `area` (or box area when absent).
-    pub area: f64,
-    /// `iscrowd: 1`.
-    pub iscrowd: bool,
-}
-
-/// One COCO image with its annotations.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CocoImage {
-    /// `id`.
-    pub id: u64,
-    /// `file_name` as in the file.
-    pub file_name: String,
-    /// Resolved image file path (`Some` from [`open_coco_ground_truth`]).
-    pub path: Option<PathBuf>,
-    /// Every annotation of the image, crowd regions included, in file order.
-    pub annotations: Vec<CocoAnnotation>,
-}
-
-/// Ground truth of one COCO instances file for exact COCO evaluation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CocoGroundTruth {
-    /// The file.
-    pub path: PathBuf,
-    /// Images in file order.
-    pub images: Vec<CocoImage>,
-    /// `(id, name)` sorted by id.
-    pub categories: Vec<(u64, String)>,
+crate::data_structs! {
+    /// One COCO annotation as pycocotools' `COCOeval` uses it.
+    @plain Clone, Debug, PartialEq CocoAnnotation {
+        pub category_id: u64 => "`category_id` as in the file.",
+        pub bbox: [f64; 4] => "Pixel `[x, y, w, h]`.",
+        pub area: f64 => "`area` (or box area when absent).",
+        pub iscrowd: bool => "`iscrowd: 1`.",
+    }
+    /// One COCO image with its annotations.
+    @plain Clone, Debug, PartialEq CocoImage {
+        pub id: u64 => "`id`.",
+        pub file_name: String => "`file_name` as in the file.",
+        pub path: Option<PathBuf> => "Resolved image file path (`Some` from [`open_coco_ground_truth`]).",
+        pub annotations: Vec<CocoAnnotation> => "Every annotation of the image, crowd regions included, in file order.",
+    }
+    /// Ground truth of one COCO instances file for exact COCO evaluation.
+    @plain Clone, Debug, PartialEq CocoGroundTruth {
+        pub path: PathBuf => "The file.",
+        pub images: Vec<CocoImage> => "Images in file order.",
+        pub categories: Vec<(u64, String)> => "`(id, name)` sorted by id.",
+    }
 }
 
 mod gt {

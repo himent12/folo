@@ -356,41 +356,34 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
             |b: &Batch| if u8_images { b.images_u8.as_ptr() as usize } else { b.images.as_ptr() as usize };
         let epoch0 = loader.epoch(0);
         let recycler = epoch0.recycler();
-        let first_epoch: Vec<_> = epoch0
-            .map(|batch| {
+        let mut run = |it: folo_data::EpochIter, recycle_batch: bool| -> Vec<Batch> {
+            it.map(|batch| {
                 let mut b = batch.unwrap();
                 reuses += usize::from(!seen.insert(ptr_of(&b)));
                 let snap = b.clone();
-                recycler.recycle_batch(&mut b);
-                assert!(b.images_u8.is_empty() && b.images.is_empty());
+                if recycle_batch {
+                    recycler.recycle_batch(&mut b);
+                    assert!(b.images_u8.is_empty() && b.images.is_empty());
+                } else {
+                    recycler.recycle_u8(b.images_u8);
+                    recycler.recycle_f32(b.images);
+                    let _ = Batch {
+                        images: Vec::new(),
+                        images_u8: Vec::new(),
+                        vfm_target: None,
+                        vfm_mask: None,
+                        vfm_shape: None,
+                        vfm_p4_target: None,
+                        vfm_p4_mask: None,
+                        vfm_p4_shape: None,
+                        ..b
+                    };
+                }
                 snap
             })
-            .collect();
-        let second_epoch: Vec<_> = loader
-            .epoch(1)
-            .map(|batch| {
-                let b = batch.unwrap();
-                reuses += usize::from(!seen.insert(ptr_of(&b)));
-                let snap = b.clone();
-                recycler.recycle_u8(b.images_u8);
-                recycler.recycle_f32(b.images);
-                let _literal = Batch {
-                    images: Vec::new(),
-                    images_u8: Vec::new(),
-                    shape: b.shape,
-                    targets: b.targets,
-                    target_weights: b.target_weights,
-                    meta: b.meta,
-                    vfm_target: None,
-                    vfm_mask: None,
-                    vfm_shape: None,
-                    vfm_p4_target: None,
-                    vfm_p4_mask: None,
-                    vfm_p4_shape: None,
-                };
-                snap
-            })
-            .collect();
+            .collect()
+        };
+        let (first_epoch, second_epoch) = (run(epoch0, true), run(loader.epoch(1), false));
         assert_eq!(first_epoch, second_epoch, "workers={workers} u8={u8_images}");
         assert!(reuses >= 4, "reuses={reuses}");
     }
@@ -519,9 +512,12 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         Split::Train,
     );
 
-    let mut vcfg = LoaderConfig::val(6, 512);
-    vcfg.workers = 2;
-    let vloader = DataLoader::new_rect(ds.clone(), vcfg, [512, 288]).unwrap();
+    let vloader = DataLoader::new_rect(
+        ds.clone(),
+        LoaderConfig { workers: 2, ..LoaderConfig::val(6, 512) },
+        [512, 288],
+    )
+    .unwrap();
     assert_eq!((vloader.output_size(), vloader.config().imgsz), ([512, 288], 512));
     let vb = vloader.epoch(0).next().unwrap().unwrap();
     assert_eq!(
@@ -529,9 +525,7 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         ([6, 3, 288, 512], [0.0, 0.0], [112.0, 0.0], [0.0, 64.0])
     );
     assert!((vb.meta[0].ratio[0] - 0.4).abs() < 1e-6 && (vb.meta[1].ratio[0] - 0.45).abs() < 1e-6);
-    for (k, m) in vb.meta.iter().enumerate() {
-        assert_eq!(m.index, k);
-    }
+    assert!(vb.meta.iter().enumerate().all(|(k, m)| m.index == k));
     assert_unmap_batch_boxes(&vb, ds.as_ref(), 512, 288, 1e-3);
 
     let bar_ds = in_mem_ds(

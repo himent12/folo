@@ -6,7 +6,6 @@ use crate::error::Result;
 use crate::rng::Rng;
 use crate::simd::PlanarRow;
 use crate::simd::hsv::rgb_row_to_planar_fused;
-use crate::simd::planar::{rgb_to_planar_f32_div255, rgb_to_planar_u8};
 use crate::world::augment::{WindowAugmentPlan, apply_hsv_row, crop_rgb_slice, resize_frame, resolve_crop};
 use crate::world::boxes::FrameBox;
 use crate::world::dataset::EpisodeTransitions;
@@ -132,22 +131,45 @@ impl Shared {
                 },
             };
             let sz = if self.cfg.u8_frames {
-                self.write_frame_u8(
+                self.write_frame_planar(
                     spec.ep,
                     frame_idx,
                     cached.as_deref(),
                     &plan,
                     &mut rgb_scratch,
                     &mut frames_u8[dst_rng],
+                    |src_row, hsv, r, g, b| {
+                        rgb_row_to_planar_fused(src_row, hsv, plan.flip_lr, &mut PlanarRow::U8 { r, g, b });
+                    },
                 )?
             } else {
-                self.write_frame_f32(
+                let mut tmp_row = Vec::new();
+                self.write_frame_planar(
                     spec.ep,
                     frame_idx,
                     cached.as_deref(),
                     &plan,
                     &mut rgb_scratch,
                     &mut frames_f32[dst_rng],
+                    |src_row, hsv, r, g, b| match self.cfg.normalize {
+                        FrameNormalize::ZeroToOne => rgb_row_to_planar_fused(
+                            src_row,
+                            hsv,
+                            plan.flip_lr,
+                            &mut PlanarRow::F32Div255 { r, g, b },
+                        ),
+                        FrameNormalize::NegOneToOne => {
+                            let row = if let Some(h) = hsv {
+                                tmp_row.resize(src_row.len(), 0);
+                                tmp_row.copy_from_slice(src_row);
+                                apply_hsv_row(&mut tmp_row, h);
+                                &tmp_row[..]
+                            } else {
+                                src_row
+                            };
+                            rgb_row_to_neg_one_to_one(row, r, g, b, plan.flip_lr);
+                        }
+                    },
                 )?
             };
             slot_src_sizes[k] = sz;
@@ -303,14 +325,16 @@ impl Shared {
         }
     }
 
-    fn write_frame_u8(
+    #[allow(clippy::too_many_arguments)]
+    fn write_frame_planar<T>(
         &self,
         ep: usize,
         frame_idx: usize,
         cached: Option<&CachedEpisode>,
         plan: &WindowAugmentPlan,
         rgb_scratch: &mut Vec<u8>,
-        dst: &mut [u8],
+        dst: &mut [T],
+        mut write_row: impl FnMut(&[u8], Option<&crate::simd::hsv::HsvTables>, &mut [T], &mut [T], &mut [T]),
     ) -> Result<[u32; 2]> {
         let (wu, hu) = (self.cfg.size[0] as usize, self.cfg.size[1] as usize);
         let (r, g, b) = split_planes_mut(dst, wu * hu);
@@ -319,64 +343,7 @@ impl Shared {
             let hsv = need_hsv.then_some(plan.hsv.as_ref()).flatten();
             for y in 0..hu {
                 let (src_row, rng) = (&rgb[y * stride..(y + 1) * stride], y * wu..(y + 1) * wu);
-                if let Some(h) = hsv {
-                    let mut pr =
-                        PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] };
-                    rgb_row_to_planar_fused(src_row, Some(h), plan.flip_lr, &mut pr);
-                } else {
-                    rgb_to_planar_u8(
-                        src_row,
-                        &mut r[rng.clone()],
-                        &mut g[rng.clone()],
-                        &mut b[rng],
-                        plan.flip_lr,
-                    );
-                }
-            }
-        })
-    }
-
-    fn write_frame_f32(
-        &self,
-        ep: usize,
-        frame_idx: usize,
-        cached: Option<&CachedEpisode>,
-        plan: &WindowAugmentPlan,
-        rgb_scratch: &mut Vec<u8>,
-        dst: &mut [f32],
-    ) -> Result<[u32; 2]> {
-        let (wu, hu) = (self.cfg.size[0] as usize, self.cfg.size[1] as usize);
-        let (r, g, b) = split_planes_mut(dst, wu * hu);
-        let stride = wu * 3;
-        let mut tmp_row = Vec::new();
-        self.with_frame_rgb(ep, frame_idx, cached, plan, rgb_scratch, |rgb, need_hsv| {
-            let hsv = need_hsv.then_some(plan.hsv.as_ref()).flatten();
-            if self.cfg.normalize == FrameNormalize::NegOneToOne && hsv.is_some() {
-                tmp_row.resize(stride, 0);
-            }
-            for y in 0..hu {
-                let (src_row, rng) = (&rgb[y * stride..(y + 1) * stride], y * wu..(y + 1) * wu);
-                let (rr, gg, bb) = (&mut r[rng.clone()], &mut g[rng.clone()], &mut b[rng]);
-                match self.cfg.normalize {
-                    FrameNormalize::ZeroToOne => {
-                        if let Some(h) = hsv {
-                            let mut pr = PlanarRow::F32Div255 { r: rr, g: gg, b: bb };
-                            rgb_row_to_planar_fused(src_row, Some(h), plan.flip_lr, &mut pr);
-                        } else {
-                            rgb_to_planar_f32_div255(src_row, rr, gg, bb, plan.flip_lr);
-                        }
-                    }
-                    FrameNormalize::NegOneToOne => {
-                        let row = if let Some(h) = hsv {
-                            tmp_row.copy_from_slice(src_row);
-                            apply_hsv_row(&mut tmp_row, h);
-                            &tmp_row[..]
-                        } else {
-                            src_row
-                        };
-                        rgb_row_to_neg_one_to_one(row, rr, gg, bb, plan.flip_lr);
-                    }
-                }
+                write_row(src_row, hsv, &mut r[rng.clone()], &mut g[rng.clone()], &mut b[rng]);
             }
         })
     }

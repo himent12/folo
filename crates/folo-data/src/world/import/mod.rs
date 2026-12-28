@@ -23,64 +23,37 @@ use crate::world::import::writer::{StagedEpisode, sanitize_episode_id, write_wor
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldStorage};
 use crate::world::types::ActionSpace;
 use crate::world::{bail_cfg, bail_fmt, guard_io};
-use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-/// Configuration shared by world dataset importers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldImportConfig {
-    /// Output storage layout (`Packed` `.fep` shards or loose `Frames` directories).
-    pub storage: WorldStorage,
-    /// Output frame codec (`RawRgb24`, `Png`, or `Jpeg`).
-    ///
-    /// Note: [`WorldStorage::Frames`] requires [`FrameCodec::Png`] or [`FrameCodec::Jpeg`].
-    pub codec: FrameCodec,
-    /// JPEG quality (`1..=100`) when `codec == FrameCodec::Jpeg`.
-    pub jpeg_quality: u8,
-    /// Target maximum `.fep` shard size in bytes before rolling over to the next shard.
-    pub max_shard_bytes: u64,
-    /// Nominal framerate (frames per second) written to `world.yaml` and used for timestamp alignment.
-    pub fps: f32,
-    /// Optional target `[width, height]` to resize all imported frames to.
-    pub target_size: Option<[u32; 2]>,
-    /// Resize fitting mode when `target_size` is set.
-    pub resize_mode: ResizeMode,
-    /// Optional explicit action space; when `None`, inferred automatically from imported action logs.
-    pub action_space: Option<ActionSpace>,
-    /// Fraction of episodes assigned to `val` (`[0.0, 1.0]`, default `0.2`).
-    pub val_fraction: f32,
-    /// Fraction of episodes assigned to `test` (`[0.0, 1.0]`, default `0.0`).
-    pub test_fraction: f32,
-    /// Deterministic seed for episode-level train/val/test splitting.
-    pub seed: u64,
-    /// Optional environment name recorded in `world.yaml`.
-    pub environment: Option<String>,
-    /// Optional explicit action log filename (relative to each episode directory, or a direct path).
-    pub log_file: Option<PathBuf>,
-    /// Column/key mapping and timestamp alignment options for CSV/JSONL action logs.
-    pub mapping: ActionLogMapping,
-}
-
-impl Default for WorldImportConfig {
-    fn default() -> Self {
-        WorldImportConfig {
-            storage: WorldStorage::Packed,
-            codec: FrameCodec::Png,
-            jpeg_quality: 90,
-            max_shard_bytes: 256 * 1024 * 1024,
-            fps: 15.0,
-            target_size: None,
-            resize_mode: ResizeMode::Stretch,
-            action_space: None,
-            val_fraction: 0.2,
-            test_fraction: 0.0,
-            seed: 0,
-            environment: None,
-            log_file: None,
-            mapping: ActionLogMapping::default(),
-        }
+crate::data_structs! {
+    /// Configuration shared by world dataset importers.
+    #[serde(default)]
+    @default WorldImportConfig {
+        pub storage: WorldStorage = WorldStorage::Packed => "Output storage layout (`Packed` `.fep` shards or loose `Frames` directories).",
+        pub codec: FrameCodec = FrameCodec::Png => "Output frame codec (`RawRgb24`, `Png`, or `Jpeg`). Note: [`WorldStorage::Frames`] requires [`FrameCodec::Png`] or [`FrameCodec::Jpeg`].",
+        pub jpeg_quality: u8 = 90 => "JPEG quality (`1..=100`) when `codec == FrameCodec::Jpeg`.",
+        pub max_shard_bytes: u64 = 256 * 1024 * 1024 => "Target maximum `.fep` shard size in bytes before rolling over to the next shard.",
+        pub fps: f32 = 15.0 => "Nominal framerate (frames per second) written to `world.yaml` and used for timestamp alignment.",
+        pub target_size: Option<[u32; 2]> => "Optional target `[width, height]` to resize all imported frames to.",
+        pub resize_mode: ResizeMode => "Resize fitting mode when `target_size` is set.",
+        pub action_space: Option<ActionSpace> => "Optional explicit action space; when `None`, inferred automatically from imported action logs.",
+        pub val_fraction: f32 = 0.2 => "Fraction of episodes assigned to `val` (`[0.0, 1.0]`, default `0.2`).",
+        pub test_fraction: f32 => "Fraction of episodes assigned to `test` (`[0.0, 1.0]`, default `0.0`).",
+        pub seed: u64 => "Deterministic seed for episode-level train/val/test splitting.",
+        pub environment: Option<String> => "Optional environment name recorded in `world.yaml`.",
+        pub log_file: Option<PathBuf> => "Optional explicit action log filename (relative to each episode directory, or a direct path).",
+        pub mapping: ActionLogMapping => "Column/key mapping and timestamp alignment options for CSV/JSONL action logs.",
+    }
+    /// Summary returned by world dataset importers.
+    WorldImportReport {
+        pub root: PathBuf => "Root output directory.",
+        pub manifest_path: PathBuf => "Path to the written `world.yaml`.",
+        pub manifest: WorldManifest => "Written manifest.",
+        pub episodes: [usize; 3] => "Episodes written `[train, val, test]`.",
+        pub frames: [usize; 3] => "Frames written `[train, val, test]`.",
+        pub transitions: [usize; 3] => "Transitions written `[train, val, test]`.",
+        @opt pub inferred_flip_action_map: Option<FlipActionMap> => "Automatically inferred horizontal-flip action map, if any.",
     }
 }
 
@@ -121,26 +94,6 @@ impl WorldImportConfig {
         }
         Ok(())
     }
-}
-
-/// Summary returned by world dataset importers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldImportReport {
-    /// Root output directory.
-    pub root: PathBuf,
-    /// Path to the written `world.yaml`.
-    pub manifest_path: PathBuf,
-    /// Written manifest.
-    pub manifest: WorldManifest,
-    /// Episodes written `[train, val, test]`.
-    pub episodes: [usize; 3],
-    /// Frames written `[train, val, test]`.
-    pub frames: [usize; 3],
-    /// Transitions written `[train, val, test]`.
-    pub transitions: [usize; 3],
-    /// Automatically inferred horizontal-flip action map, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inferred_flip_action_map: Option<FlipActionMap>,
 }
 
 /// Natural numeric-aware comparator for filenames (`frame_2.png` < `frame_10.png`).
@@ -459,22 +412,21 @@ pub fn import_frames_passive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{Image, ImageFormat, write_image};
+    use crate::image::{ImageFormat, write_image};
     use crate::world::augment::SequenceAugmentConfig;
     use crate::world::dataset::{WorldDataset, open_world};
     use crate::world::loader::{SequenceLoader, SequenceLoaderConfig};
     use std::sync::Arc;
 
     fn write_test_frame(path: &Path, seed: u8) {
-        let mut data = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32u8 {
-            for x in 0..32u8 {
-                data.push(x.wrapping_mul(7).wrapping_add(seed));
-                data.push(y.wrapping_mul(11).wrapping_add(seed));
-                data.push(x.wrapping_add(y).wrapping_mul(5));
-            }
-        }
-        let img = Image { width: 32, height: 32, data };
+        let img = crate::test_util::xy_img(32, 32, |x, y| {
+            let (x, y) = (x as u8, y as u8);
+            [
+                x.wrapping_mul(7).wrapping_add(seed),
+                y.wrapping_mul(11).wrapping_add(seed),
+                x.wrapping_add(y).wrapping_mul(5),
+            ]
+        });
         write_image(&img, path, ImageFormat::Png).unwrap();
     }
 

@@ -14,14 +14,12 @@ use crate::image::Sample;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// How [`crate::DataLoader`] keeps images between epochs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CacheMode {
-    /// Decode every image every time.
-    #[default]
-    None,
-    /// Keep every image decoded and resized in memory (`--cache ram`).
-    Ram,
+crate::data_enums! {
+    /// How [`crate::DataLoader`] keeps images between epochs.
+    @plain Clone, Copy, Debug, Default, PartialEq, Eq CacheMode {
+        #[default] None => "Decode every image every time.",
+        Ram => "Keep every image decoded and resized in memory (`--cache ram`).",
+    }
 }
 
 /// Part of the available memory a RAM cache may take.

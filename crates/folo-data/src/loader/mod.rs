@@ -29,7 +29,7 @@ use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
 use crate::vfm::{VfmContext, VfmLoc, VfmSamples, check_vfm_output_size, collate_vfm_dual};
-use crossbeam_channel::{Receiver, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -542,7 +542,6 @@ fn spawn(
         .min(total.max(1))
         .max(1);
     let ring_cap = window.next_power_of_two();
-    let ring_mask = ring_cap - 1;
     let gate = Arc::new(Gate {
         state: Mutex::new(GateState { next: 0, done: 0, current_batch: None }),
         cv: Condvar::new(),
@@ -593,56 +592,75 @@ fn spawn(
             .name("folo-data-collate".into())
             .spawn(move || {
                 buffers::pooled(|| {
-                    let bs = shared.cfg.batch_size;
-                    // Every in-flight sample satisfies `lo <= p < lo + window` and `ring_cap >= window`, so
-                    // `p & ring_mask` gives each active position a unique O(1) slot with zero hashing.
-                    let mut pending: Vec<Option<Result<DoneSample>>> =
-                        if num_batches == 0 { Vec::new() } else { (0..ring_cap).map(|_| None).collect() };
-                    let mut batch_buf: Vec<DoneSample> = Vec::with_capacity(bs.min(total));
-                    for b in 0..num_batches {
-                        let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
-                        let need = hi - lo;
-                        let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
-                        while ready < need {
-                            let Ok((p, sample)) = sample_rx.recv() else { return };
-                            debug_assert!(p >= lo && p < lo.saturating_add(window));
-                            let slot = &mut pending[p & ring_mask];
-                            debug_assert!(slot.is_none(), "duplicate sample position {p}");
-                            *slot = Some(sample);
-                            if p >= lo && p < hi {
-                                ready += 1;
-                            }
-                        }
-                        // Drain every slot in `lo..hi` unconditionally before advancing the gate so no `Slot`
-                        // remains in `pending` even if an item in this batch failed.
-                        batch_buf.clear();
-                        let mut first_err: Option<DataError> = None;
-                        for p in lo..hi {
-                            match pending[p & ring_mask].take().expect("batch slot ready") {
-                                Ok(item) => batch_buf.push(item),
-                                Err(e) => {
-                                    first_err.get_or_insert(e);
-                                }
-                            }
-                        }
-                        let batch = match first_err {
-                            Some(e) => {
-                                batch_buf.clear();
-                                Err(e)
-                            }
-                            None => Ok(finish_batch(&mut batch_buf)),
-                        };
-                        gate.advance(hi);
-                        if batch_tx.send(batch).is_err() {
-                            return;
-                        }
-                    }
+                    run_ring_collator(
+                        num_batches,
+                        shared.cfg.batch_size,
+                        total,
+                        ring_cap,
+                        sample_rx,
+                        batch_tx,
+                        |hi| gate.advance(hi),
+                        finish_batch,
+                    );
                 })
             })
             .expect("failed to spawn the data loader collator")
     };
     threads.push(collator);
     Inner::Threads { rx: Some(batch_rx), gate, threads }
+}
+
+/// Collates out-of-order `(pos, Result<T>)` worker outputs into ordered batches using an O(1) power-of-two ring buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ring_collator<T, B>(
+    num_batches: usize,
+    bs: usize,
+    total: usize,
+    ring_cap: usize,
+    sample_rx: Receiver<(usize, Result<T>)>,
+    batch_tx: Sender<Result<B>>,
+    mut advance: impl FnMut(usize),
+    mut finish: impl FnMut(&mut Vec<T>) -> B,
+) {
+    let ring_mask = ring_cap - 1;
+    let mut pending: Vec<Option<Result<T>>> =
+        if num_batches == 0 { Vec::new() } else { (0..ring_cap).map(|_| None).collect() };
+    let mut batch_buf: Vec<T> = Vec::with_capacity(bs.min(total));
+    for b in 0..num_batches {
+        let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
+        let need = hi - lo;
+        let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
+        while ready < need {
+            let Ok((p, item)) = sample_rx.recv() else { return };
+            let slot = &mut pending[p & ring_mask];
+            debug_assert!(slot.is_none(), "duplicate item position {p}");
+            *slot = Some(item);
+            if p >= lo && p < hi {
+                ready += 1;
+            }
+        }
+        batch_buf.clear();
+        let mut first_err = None;
+        for p in lo..hi {
+            match pending[p & ring_mask].take().expect("batch slot ready") {
+                Ok(item) => batch_buf.push(item),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        let batch = match first_err {
+            Some(e) => {
+                batch_buf.clear();
+                Err(e)
+            }
+            None => Ok(finish(&mut batch_buf)),
+        };
+        advance(hi);
+        if batch_tx.send(batch).is_err() {
+            return;
+        }
+    }
 }
 
 fn push_sample_meta(

@@ -1,5 +1,6 @@
 mod common;
 
+use common::assert_bad_cfgs;
 use common::world::{
     discrete_episode, discrete_world_ds, train_splits, write_discrete_world_manifest, write_loose_ep,
     write_packed_train_world,
@@ -13,25 +14,35 @@ use folo_data::world::{
 };
 use folo_test_support::TestDir;
 
+fn venue(
+    w: u32,
+    h: u32,
+    bg: [u8; 3],
+    band_y: (i64, i64),
+    band: [u8; 3],
+    (cx, cy, sz): (i64, i64, i64),
+    fg: [u8; 3],
+) -> Image {
+    let mut img = Image::new(w, h, bg);
+    img.fill_rect(0, band_y.0, w as i64, band_y.1, band);
+    img.fill_rect(cx, cy, cx + sz, cy + sz, fg);
+    img
+}
 fn venue_cool(w: u32, h: u32, cx: i64, cy: i64) -> Image {
-    let mut img = Image::new(w, h, [20, 40, 80]);
-    img.fill_rect(0, (h / 2) as i64, w as i64, h as i64, [30, 75, 110]);
-    img.fill_rect(cx, cy, cx + 6, cy + 6, [230, 220, 60]);
-    img
+    venue(w, h, [20, 40, 80], ((h / 2) as i64, h as i64), [30, 75, 110], (cx, cy, 6), [230, 220, 60])
 }
-
 fn venue_warm(w: u32, h: u32, cx: i64, cy: i64) -> Image {
-    let mut img = Image::new(w, h, [220, 95, 25]);
-    img.fill_rect(0, 0, w as i64, (h / 3) as i64, [245, 210, 140]);
-    img.fill_rect(cx, cy, cx + 8, cy + 8, [40, 20, 15]);
-    img
+    venue(w, h, [220, 95, 25], (0, (h / 3) as i64), [245, 210, 140], (cx, cy, 8), [40, 20, 15])
 }
-
 fn venue_forest(w: u32, h: u32, cx: i64, cy: i64) -> Image {
-    let mut img = Image::new(w, h, [20, 175, 45]);
-    img.fill_rect(0, (h / 2) as i64, w as i64, h as i64, [90, 220, 95]);
-    img.fill_rect(cx, cy, cx + 6, cy + 6, [240, 40, 190]);
-    img
+    venue(w, h, [20, 175, 45], ((h / 2) as i64, h as i64), [90, 220, 95], (cx, cy, 6), [240, 40, 190])
+}
+fn cut_opts(verify_frames: bool) -> WorldCheckOptions {
+    WorldCheckOptions {
+        verify_frames,
+        verify_digests: false,
+        check_scene_cuts: Some(SceneCutConfig::default()),
+    }
 }
 
 fn panning_stripes(w: u32, h: u32, offset: u32) -> Image {
@@ -157,26 +168,27 @@ fn split_into_shots_preserves_boundaries_and_drops_tiny_fragments() {
 
 #[test]
 fn invalid_inputs_and_configs_return_explicit_errors() {
-    for bad in [
-        SceneCutConfig { l1_threshold: 0.0, ..Default::default() },
-        SceneCutConfig { l1_threshold: -0.1, ..Default::default() },
-        SceneCutConfig { l1_threshold: 1.01, ..Default::default() },
-        SceneCutConfig { l1_threshold: f32::NAN, ..Default::default() },
-        SceneCutConfig { l1_threshold: f32::INFINITY, ..Default::default() },
-        SceneCutConfig { hist_threshold: 0.0, ..Default::default() },
-        SceneCutConfig { hist_threshold: 1.5, ..Default::default() },
-        SceneCutConfig { hist_threshold: f32::NAN, ..Default::default() },
-        SceneCutConfig { adaptive_ratio: 0.99, ..Default::default() },
-        SceneCutConfig { adaptive_ratio: f32::NAN, ..Default::default() },
-        SceneCutConfig { adaptive_ratio: f32::INFINITY, ..Default::default() },
-        SceneCutConfig { min_shot_len: 0, ..Default::default() },
-    ] {
-        assert!(
+    assert_bad_cfgs(
+        &[
+            |c: &mut SceneCutConfig| c.l1_threshold = 0.0,
+            |c| c.l1_threshold = -0.1,
+            |c| c.l1_threshold = 1.01,
+            |c| c.l1_threshold = f32::NAN,
+            |c| c.l1_threshold = f32::INFINITY,
+            |c| c.hist_threshold = 0.0,
+            |c| c.hist_threshold = 1.5,
+            |c| c.hist_threshold = f32::NAN,
+            |c| c.adaptive_ratio = 0.99,
+            |c| c.adaptive_ratio = f32::NAN,
+            |c| c.adaptive_ratio = f32::INFINITY,
+            |c| c.min_shot_len = 0,
+        ],
+        |bad| {
             bad.validate().is_err()
-                && SceneCutDetector::new(bad).is_err()
-                && detect_scene_cuts(&[], &bad).is_err()
-        );
-    }
+                && SceneCutDetector::new(*bad).is_err()
+                && detect_scene_cuts(&[], bad).is_err()
+        },
+    );
 
     let empty = Image { width: 0, height: 0, data: Vec::new() };
     let (ok16, ok24) = (Image::new(16, 16, [10, 20, 30]), Image::new(24, 16, [10, 20, 30]));
@@ -185,9 +197,9 @@ fn invalid_inputs_and_configs_return_explicit_errors() {
         assert!(frame_l1_delta(a, b).is_err() && frame_hist_delta(a, b).is_err());
     }
     let cfg = SceneCutConfig::default();
-    assert!(detect_scene_cuts(std::slice::from_ref(&empty), &cfg).is_err());
-    assert!(detect_scene_cuts(&[ok16.clone(), ok24], &cfg).is_err());
-    assert!(detect_scene_cuts(&[ok16, bad_buf], &cfg).is_err());
+    for seq in [vec![empty], vec![ok16.clone(), ok24], vec![ok16, bad_buf]] {
+        assert!(detect_scene_cuts(&seq, &cfg).is_err());
+    }
 }
 
 const SHARD: &str = "shards/train-0000.fep";
@@ -268,12 +280,7 @@ fn check_world_scene_cuts_work_on_loose_frames_and_headers_only_mode() {
     write_loose(&dir, "ep_loose_cut", &venue_switch(4).into_iter().map(Some).collect::<Vec<_>>());
     write_loose_manifest(&dir);
 
-    let opts = WorldCheckOptions {
-        verify_frames: false,
-        verify_digests: false,
-        check_scene_cuts: Some(SceneCutConfig::default()),
-    };
-    let rep = check_world(dir.path(), &opts).unwrap();
+    let rep = check_world(dir.path(), &cut_opts(false)).unwrap();
     assert!(!rep.has_errors() && rep.warning_count() == 1);
     assert_eq!(
         (rep.issues[0].kind, rep.issues[0].episode_id.as_deref()),
@@ -290,12 +297,7 @@ fn check_world_scene_cut_resumes_after_size_change_and_corrupt_frames() {
     write_loose(&dir, "ep_corrupt_mid", &[solid(24, 0), None, solid(24, 0), solid(24, 255)]);
     write_loose_manifest(&dir);
 
-    let opts = WorldCheckOptions {
-        verify_frames: false,
-        verify_digests: false,
-        check_scene_cuts: Some(SceneCutConfig::default()),
-    };
-    let rep = check_world(dir.path(), &opts).unwrap();
+    let rep = check_world(dir.path(), &cut_opts(false)).unwrap();
     assert!(!rep.is_clean());
     for (id, cut) in [("ep_size_change", "[2]"), ("ep_corrupt_mid", "[3]")] {
         for (kind, text) in [(WorldCheckKind::Other, "frame 1"), (WorldCheckKind::SceneCut, cut)] {
@@ -353,11 +355,7 @@ fn packed_frame_errors_distinguish_read_failure_from_bad_pixels() {
             bytes[second..second + 4].copy_from_slice(&length.to_le_bytes());
             std::fs::write(dir.join(SHARD), &bytes).unwrap();
             for verify_frames in [false, true] {
-                let opts = WorldCheckOptions {
-                    verify_frames,
-                    verify_digests: false,
-                    check_scene_cuts: Some(SceneCutConfig::default()),
-                };
+                let opts = cut_opts(verify_frames);
                 let report = check_world(dir.path(), &opts).unwrap();
                 let corrupt = verify_frames || length == u32::MAX;
                 let plain =

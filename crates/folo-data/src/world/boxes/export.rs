@@ -6,7 +6,7 @@ use crate::bbox::BBox;
 use crate::convert::{format_yolo_labels, format_yolo_yaml, mkdir, write_text_atomic};
 use crate::dataset::Split;
 use crate::dataset::labels::BoxDedup;
-use crate::error::{DataError, Result};
+use crate::error::{DataError, Result, canonicalize_io, read_string_guarded, retry_windows_rm, write_io};
 use crate::image::{ImageFormat, is_image_path, write_image};
 use crate::world::dataset::{WorldDataset, open_world};
 use crate::world::{bail_cfg, bail_fmt, guard_io, strip_bom};
@@ -52,18 +52,7 @@ impl ExportLock {
 
 impl Drop for ExportLock {
     fn drop(&mut self) {
-        for _ in 0..11 {
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => break,
-                Err(e)
-                    if e.kind() == ErrorKind::PermissionDenied
-                        || (cfg!(windows) && e.raw_os_error() == Some(32)) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
-        }
+        let _ = retry_windows_rm(10, 20, || std::fs::remove_file(&self.path));
     }
 }
 
@@ -79,9 +68,8 @@ fn sanitize_filename_component(s: &str) -> String {
 }
 
 fn parse_existing_yolo_yaml(yaml_path: &Path) -> Result<ExistingYoloYaml> {
-    guard_io(yaml_path)?;
     let shown = crate::paths::shown(yaml_path);
-    let text = std::fs::read_to_string(yaml_path).map_err(|e| DataError::io(yaml_path, e))?;
+    let text = read_string_guarded(yaml_path)?;
     let v: serde_yaml::Value = serde_yaml::from_str(strip_bom(&text))
         .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
     if !v.is_mapping() {
@@ -173,7 +161,7 @@ fn check_parent_dir_inside(out_dir: &Path, canon_out: &Path, name: &str) -> Resu
     let dir = out_dir.join(name);
     match std::fs::symlink_metadata(&dir) {
         Ok(_) => {
-            let canon = std::fs::canonicalize(&dir).map_err(|e| DataError::io(&dir, e))?;
+            let canon = canonicalize_io(&dir)?;
             if !canon.starts_with(canon_out) || canon == *canon_out {
                 bail_cfg!(
                     "refusing to write outside output directory {}: {} resolves outside root",
@@ -349,7 +337,7 @@ pub fn export_world_split_to_yolo(
     };
 
     let stage_result = (|| -> Result<usize> {
-        let canon_out = std::fs::canonicalize(out_dir).map_err(|e| DataError::io(out_dir, e))?;
+        let canon_out = canonicalize_io(out_dir)?;
         let (images_parent, images_existed) = check_parent_dir_inside(out_dir, &canon_out, "images")?;
         let (labels_parent, labels_existed) = check_parent_dir_inside(out_dir, &canon_out, "labels")?;
 
@@ -388,8 +376,7 @@ pub fn export_world_split_to_yolo(
                 &stage_img.join(format!("{stem}.png")),
                 ImageFormat::Png,
             )?;
-            let lbl_path = stage_lbl.join(format!("{stem}.txt"));
-            std::fs::write(&lbl_path, format_yolo_labels(boxes)).map_err(|e| DataError::io(&lbl_path, e))
+            write_io(&stage_lbl.join(format!("{stem}.txt")), format_yolo_labels(boxes))
         })?;
 
         for (i, (stage, target)) in [(stage_img, img_dir), (stage_lbl, lbl_dir)].into_iter().enumerate() {

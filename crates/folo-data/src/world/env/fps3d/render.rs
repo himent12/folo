@@ -8,7 +8,7 @@ use super::{
 };
 use crate::image::Image;
 use crate::synthetic::math;
-use crate::world::boxes::{FrameBox, env_entity_classes};
+use crate::world::boxes::FrameBox;
 use crate::world::env::{
     PxBounds, alloc_rgb_frame, class_id_of, draw_hud_bar_u8, fill_rect_u8 as fill_rect, fog_factor,
     lerp_rgb_u8 as lerp_rgb, put_px_u8, px_range,
@@ -122,7 +122,7 @@ fn for_each_visible_sprite_pixel(
 
 impl Fps3dEnv {
     fn camera(&self) -> Camera {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let (sy, cy) = math::sin_cos(self.s.yaw);
         let (dir_x, dir_y) = (cy, sy);
         let (plane_x, plane_y) = (-dir_y * FOV_PLANE, dir_x * FOV_PLANE);
@@ -241,10 +241,11 @@ impl Fps3dEnv {
         for y in 0..h {
             let row = &mut data[y * w * 3..(y + 1) * w * 3];
             if y < horizon {
-                let col = lerp_rgb([24, 30, 50], FOG_RGB, y as f32 / horizon.max(1) as f32 * 0.85);
-                for px in row.as_chunks_mut::<3>().0 {
-                    *px = col;
-                }
+                row.as_chunks_mut::<3>().0.fill(lerp_rgb(
+                    [24, 30, 50],
+                    FOG_RGB,
+                    y as f32 / horizon.max(1) as f32 * 0.85,
+                ));
             } else {
                 let row_dist = (0.5 * h as f32) / ((y - horizon) as f32 + 0.5);
                 let fog = fog_factor(row_dist, 0.055);
@@ -336,10 +337,7 @@ impl Fps3dEnv {
 
     pub(super) fn compute_render_boxes(&self) -> Vec<FrameBox> {
         let res = self.base.cfg.resolution;
-        let classes = env_entity_classes("fps3d").unwrap_or(&[]);
-        if res[0] == 0 || res[1] == 0 || classes.is_empty() {
-            return Vec::new();
-        }
+        let Some(classes) = self.base.render_box_classes("fps3d") else { return Vec::new() };
         let cam = self.camera();
         let projected = self.collect_projected_sprites(&cam);
         if projected.is_empty() {

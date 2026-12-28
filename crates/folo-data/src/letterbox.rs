@@ -5,7 +5,6 @@ use crate::image::{Image, Sample};
 use crate::resize::RowResizer;
 use crate::simd::PlanarDst;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 
 /// The grey FOLO (and YOLO) pads with.
 pub const PAD_VALUE: u8 = 114;
@@ -17,42 +16,25 @@ fn fill_3<T: Copy>(r: &mut [T], g: &mut [T], b: &mut [T], val: T) {
     b.fill(val);
 }
 
-/// How [`letterbox`] fits an image into the target.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LetterboxOptions {
-    /// Allow enlarging images smaller than the target (default `true`).
-    pub scale_up: bool,
-    /// When set, the output is the smallest multiple of this stride that holds the resized image (minimal padding,
-    /// "rect" inference) instead of exactly the target size.
-    pub stride: Option<u32>,
-    /// Centre the image in the padded area (default `true`); otherwise it sits in the top-left corner.
-    pub center: bool,
-    /// Padding grey level (default 114).
-    pub pad_value: u8,
-}
-
-impl Default for LetterboxOptions {
-    fn default() -> Self {
-        LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: PAD_VALUE }
+crate::data_structs! {
+    /// How [`letterbox`] fits an image into the target.
+    @default [Copy] LetterboxOptions {
+        pub scale_up: bool = true => "Allow enlarging images smaller than the target (default `true`).",
+        pub stride: Option<u32> => "When set, the output is the smallest multiple of this stride that holds the resized image (minimal padding, \"rect\" inference) instead of exactly the target size.",
+        pub center: bool = true => "Centre the image in the padded area (default `true`); otherwise it sits in the top-left corner.",
+        pub pad_value: u8 = PAD_VALUE => "Padding grey level (default 114).",
     }
-}
-
-/// The geometry of one letterbox operation, enough to map boxes forward and predictions back.
-///
-/// A pixel coordinate `x` in the original image maps to `x * ratio[0] + pad[0]` in the output (and likewise for
-/// `y`). `ratio` is per axis because the resized size is rounded to whole pixels; it is exact for that rounding.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Letterbox {
-    /// Original `[width, height]`.
-    pub orig: [u32; 2],
-    /// Size of the resized image inside the output, `[width, height]`.
-    pub resized: [u32; 2],
-    /// Output `[width, height]`.
-    pub out: [u32; 2],
-    /// Scale `[x, y]` from original to output pixels.
-    pub ratio: [f32; 2],
-    /// Offset `[left, top]` of the resized image in the output, in pixels.
-    pub pad: [f32; 2],
+    /// The geometry of one letterbox operation, enough to map boxes forward and predictions back.
+    ///
+    /// A pixel coordinate `x` in the original image maps to `x * ratio[0] + pad[0]` in the output (and likewise for
+    /// `y`). `ratio` is per axis because the resized size is rounded to whole pixels; it is exact for that rounding.
+    [Copy] Letterbox {
+        pub orig: [u32; 2] => "Original `[width, height]`.",
+        pub resized: [u32; 2] => "Size of the resized image inside the output, `[width, height]`.",
+        pub out: [u32; 2] => "Output `[width, height]`.",
+        pub ratio: [f32; 2] => "Scale `[x, y]` from original to output pixels.",
+        pub pad: [f32; 2] => "Offset `[left, top]` of the resized image in the output, in pixels.",
+    }
 }
 
 impl Letterbox {
@@ -309,15 +291,8 @@ impl Letterbox {
     }
 
     /// Maps output pixel corners (e.g. predictions) back to original pixels, clipped to the original image.
-    pub fn unmap_xyxy(&self, [x1, y1, x2, y2]: [f32; 4]) -> [f32; 4] {
-        let ([rx, ry], [px, py]) = (self.ratio, self.pad);
-        let (w, h) = (self.orig[0] as f32, self.orig[1] as f32);
-        [
-            ((x1 - px) / rx).clamp(0.0, w),
-            ((y1 - py) / ry).clamp(0.0, h),
-            ((x2 - px) / rx).clamp(0.0, w),
-            ((y2 - py) / ry).clamp(0.0, h),
-        ]
+    pub fn unmap_xyxy(&self, xyxy: [f32; 4]) -> [f32; 4] {
+        unmap_xyxy(self.orig, self.ratio, self.pad, xyxy)
     }
 
     /// Maps a normalised box of the original image to a normalised box of the output.
@@ -331,6 +306,18 @@ impl Letterbox {
         let p = self.unmap_xyxy(b.pixel_xyxy(self.out[0], self.out[1]));
         BBox::from_pixel_xyxy(b.class, p, self.orig[0], self.orig[1])
     }
+}
+
+/// Maps output pixel corners back to original pixels, clipped to `orig`.
+#[inline]
+pub(crate) fn unmap_xyxy(orig: [u32; 2], r: [f32; 2], p: [f32; 2], b: [f32; 4]) -> [f32; 4] {
+    let (w, h) = (orig[0] as f32, orig[1] as f32);
+    [
+        ((b[0] - p[0]) / r[0]).clamp(0.0, w),
+        ((b[1] - p[1]) / r[1]).clamp(0.0, h),
+        ((b[2] - p[0]) / r[0]).clamp(0.0, w),
+        ((b[3] - p[1]) / r[1]).clamp(0.0, h),
+    ]
 }
 
 /// Letterboxes an image into `target_w x target_h`.
@@ -354,6 +341,11 @@ pub fn letterbox_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::assert_f32_bits_eq;
+
+    fn pat(w: u32, h: u32) -> Image {
+        crate::test_util::pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> 7) as u8)
+    }
 
     fn planar_reference(canvas: &Image, scale: f32) -> Vec<f32> {
         let plane = canvas.data.len() / 3;
@@ -364,12 +356,6 @@ mod tests {
             }
         }
         v
-    }
-
-    fn pattern_img(w: u32, h: u32) -> Image {
-        let mut img = Image::new(w, h, [0; 3]);
-        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(2654435761) >> 7) as u8);
-        img
     }
 
     #[test]
@@ -434,7 +420,7 @@ mod tests {
             LetterboxOptions { stride: Some(32), pad_value: 29, ..Default::default() },
         ];
         for &(w, h, tw, th) in &[(128, 72, 64, 64), (72, 128, 64, 64), (64, 64, 64, 64), (37, 23, 64, 64)] {
-            let img = pattern_img(w, h);
+            let img = pat(w, h);
             for opts in &opts_list {
                 let lb = Letterbox::compute(w, h, tw, th, opts);
                 let mut ref_data = vec![opts.pad_value; lb.out[0] as usize * lb.out[1] as usize * 3];
@@ -474,13 +460,13 @@ mod tests {
             (7, 3, 64, &def),
             (1, 1, 32, &rect),
         ] {
-            let img = pattern_img(w, h);
+            let img = pat(w, h);
             let lb = Letterbox::compute(w, h, s, s, opts);
             let canvas = lb.apply(&img, PAD_VALUE);
             let want_f = planar_reference(&canvas, 1.0 / 255.0);
             let mut got_f = vec![f32::NAN; want_f.len()];
             lb.apply_planar_f32(&img, PAD_VALUE, 1.0 / 255.0, &mut got_f);
-            assert!(got_f.iter().zip(&want_f).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_f32_bits_eq(&got_f, &want_f, "letterbox planar f32");
             let mut ser_f = vec![f32::NAN; want_f.len()];
             crate::par::serial(|| lb.apply_planar_f32(&img, 7, 0.5, &mut ser_f));
             assert_eq!(ser_f, planar_reference(&lb.apply(&img, 7), 0.5));
@@ -518,7 +504,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "apply_selected_rows: row index out of resized height")]
     fn apply_selected_rows_panics_on_out_of_bounds_row_even_with_zero_width() {
-        let img = pattern_img(16, 16);
+        let img = pat(16, 16);
         let lb =
             Letterbox { orig: [16, 16], resized: [0, 8], out: [16, 16], ratio: [1.0, 0.5], pad: [0.0, 0.0] };
         let _ = lb.apply_selected_rows(&img, &[8]);

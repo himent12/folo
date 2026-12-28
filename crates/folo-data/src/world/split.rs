@@ -8,26 +8,22 @@ use crate::world::dataset::{LoadedWorldDataset, WorldDataset};
 use crate::world::manifest::{FrameCodec, WorldManifest, WorldSplits};
 use crate::world::shard::{FepHeader, ShardRoller, finalize_packed_manifest, prepare_shards_dir};
 use crate::world::{bail_cfg, bail_fmt};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-/// Configuration for [`split_episode_indices`] and [`split_world_dataset`].
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorldSplitConfig {
-    /// Fraction of episodes assigned to `train`.
-    pub train_ratio: f32,
-    /// Fraction of episodes assigned to `val`.
-    pub val_ratio: f32,
-    /// Fraction of episodes assigned to `test`.
-    pub test_ratio: f32,
-    /// Deterministic shuffle seed.
-    pub seed: u64,
-}
-
-impl Default for WorldSplitConfig {
-    fn default() -> Self {
-        WorldSplitConfig { train_ratio: 0.8, val_ratio: 0.2, test_ratio: 0.0, seed: 0 }
+crate::data_structs! {
+    /// Configuration for [`split_episode_indices`] and [`split_world_dataset`].
+    @default [Copy] WorldSplitConfig {
+        pub train_ratio: f32 = 0.8 => "Fraction of episodes assigned to `train`.",
+        pub val_ratio: f32 = 0.2 => "Fraction of episodes assigned to `val`.",
+        pub test_ratio: f32 => "Fraction of episodes assigned to `test`.",
+        pub seed: u64 => "Deterministic shuffle seed.",
+    }
+    /// Partitioned 0-based episode indices.
+    @plain Clone, Debug, Default, PartialEq, Eq WorldSplitIndices {
+        pub train: Vec<usize> => "Training episode indices.",
+        pub val: Vec<usize> => "Validation episode indices.",
+        pub test: Vec<usize> => "Test episode indices.",
     }
 }
 
@@ -49,17 +45,6 @@ impl WorldSplitConfig {
         }
         Ok(())
     }
-}
-
-/// Partitioned 0-based episode indices.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WorldSplitIndices {
-    /// Training episode indices.
-    pub train: Vec<usize>,
-    /// Validation episode indices.
-    pub val: Vec<usize>,
-    /// Test episode indices.
-    pub test: Vec<usize>,
 }
 
 /// Deterministically partitions `0..num_episodes` into train / val / test without splitting any episode.

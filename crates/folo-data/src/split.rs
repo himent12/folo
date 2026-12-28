@@ -5,26 +5,22 @@ use crate::dataset::{Dataset, FileDataset, ImageEntry, LoadReport, LoadedDataset
 use crate::error::{Result, bail_cfg};
 use crate::rng::Rng;
 use crate::{Format, Split};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Configuration for deterministic multi-label stratified splitting.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SplitConfig {
-    /// Fraction of images assigned to `train` (finite, in `[0.0, 1.0]`).
-    pub train: f64,
-    /// Fraction of images assigned to `val` (finite, in `[0.0, 1.0]`).
-    pub val: f64,
-    /// Fraction of images assigned to `test` (finite, in `[0.0, 1.0]`).
-    pub test: f64,
-    /// Seed driving sample ordering and tie-breaking.
-    pub seed: u64,
-}
-
-impl Default for SplitConfig {
-    fn default() -> Self {
-        Self::train_val(0.8, 0.2, 0)
+crate::data_structs! {
+    /// Configuration for deterministic multi-label stratified splitting.
+    @default [Copy] SplitConfig {
+        pub train: f64 = 0.8 => "Fraction of images assigned to `train` (finite, in `[0.0, 1.0]`).",
+        pub val: f64 = 0.2 => "Fraction of images assigned to `val` (finite, in `[0.0, 1.0]`).",
+        pub test: f64 => "Fraction of images assigned to `test` (finite, in `[0.0, 1.0]`).",
+        pub seed: u64 => "Seed driving sample ordering and tie-breaking.",
+    }
+    /// 0-based sample indices assigned to each split by [`stratified_indices`] or [`split_indices`].
+    [Default, Eq] SplitIndices {
+        pub train: Vec<usize> => "Sample indices assigned to `train` (sorted ascending).",
+        pub val: Vec<usize> => "Sample indices assigned to `val` (sorted ascending).",
+        pub test: Vec<usize> => "Sample indices assigned to `test` (sorted ascending).",
     }
 }
 
@@ -63,17 +59,6 @@ impl SplitConfig {
         }
         Ok(())
     }
-}
-
-/// 0-based sample indices assigned to each split by [`stratified_indices`] or [`split_indices`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SplitIndices {
-    /// Sample indices assigned to `train` (sorted ascending).
-    pub train: Vec<usize>,
-    /// Sample indices assigned to `val` (sorted ascending).
-    pub val: Vec<usize>,
-    /// Sample indices assigned to `test` (sorted ascending).
-    pub test: Vec<usize>,
 }
 
 impl SplitIndices {

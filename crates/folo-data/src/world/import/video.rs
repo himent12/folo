@@ -1,6 +1,7 @@
 //! Video-to-world-dataset importer backed by external `ffmpeg` frame extraction and episode chunking.
 
-use crate::error::{DataError, Result};
+use crate::convert::mkdir;
+use crate::error::{DataError, Result, retry_windows_rm};
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::import::align::{align_records_to_frames, resolve_action_space_and_transitions};
 use crate::world::import::log::parse_action_log;
@@ -9,27 +10,20 @@ use crate::world::import::{
     WorldImportConfig, WorldImportReport, collect_image_files, passive_action_space, passive_transitions,
 };
 use crate::world::{bail_cfg, bail_fmt, guard_io};
-use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Configuration for [`import_video_with_log`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VideoImportConfig {
-    /// Shared world import configuration (storage, codec, `fps`, `target_size`, `resize_mode`, splits, log mapping).
-    pub import: WorldImportConfig,
-    /// Optional explicit path to the `ffmpeg` executable (defaults to `"ffmpeg"` on `PATH`).
-    pub ffmpeg_bin: Option<PathBuf>,
-    /// Optional fixed episode length in frames (`>= 2`) used to split a long recording into chunks.
-    ///
-    /// Trailing remainders shorter than 2 frames are dropped.
-    pub episode_len: Option<usize>,
-    /// Frame overlap between consecutive chunks when `episode_len` is `Some(n)` (default `0`, must be `< n - 1`).
-    pub chunk_overlap: usize,
-    /// Optional prefix for generated episode IDs (defaults to the video file stem).
-    pub episode_prefix: Option<String>,
+crate::data_structs! {
+    /// Configuration for [`import_video_with_log`].
+    #[serde(default)]
+    [Default] VideoImportConfig {
+        pub import: WorldImportConfig => "Shared world import configuration (storage, codec, `fps`, `target_size`, `resize_mode`, splits, log mapping).",
+        pub ffmpeg_bin: Option<PathBuf> => "Optional explicit path to the `ffmpeg` executable (defaults to `\"ffmpeg\"` on `PATH`).",
+        pub episode_len: Option<usize> => "Optional fixed episode length in frames (`>= 2`) used to split a long recording into chunks. Trailing remainders shorter than 2 frames are dropped.",
+        pub chunk_overlap: usize => "Frame overlap between consecutive chunks when `episode_len` is `Some(n)` (default `0`, must be `< n - 1`).",
+        pub episode_prefix: Option<String> => "Optional prefix for generated episode IDs (defaults to the video file stem).",
+    }
 }
 
 impl VideoImportConfig {
@@ -105,37 +99,23 @@ struct ScratchDirGuard {
 
 impl ScratchDirGuard {
     fn create(path: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&path).map_err(|e| DataError::io(&path, e))?;
+        mkdir(&path)?;
         Ok(ScratchDirGuard { path, cleaned: false })
     }
 
     /// Removes the scratch directory, retrying briefly on Windows if another process transiently holds a handle.
     fn finish(mut self) -> Result<()> {
-        let mut last_err = None;
-        for tries in 0..=10 {
-            match std::fs::remove_dir_all(&self.path) {
-                Ok(()) => {
-                    self.cleaned = true;
-                    return Ok(());
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.cleaned = true;
-                    return Ok(());
-                }
-                Err(e)
-                    if tries < 10
-                        && (e.kind() == ErrorKind::PermissionDenied
-                            || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 145)))) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
+        match retry_windows_rm(10, 50, || std::fs::remove_dir_all(&self.path)) {
+            Ok(()) => {
+                self.cleaned = true;
+                Ok(())
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.cleaned = true;
+                Ok(())
+            }
+            Err(e) => Err(DataError::io(&self.path, e)),
         }
-        Err(DataError::io(&self.path, last_err.expect("failed")))
     }
 }
 

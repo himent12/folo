@@ -3,7 +3,7 @@
 use crate::Split;
 use crate::dataset::LoadedDataset;
 use crate::error::{DataError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -13,66 +13,43 @@ use super::{
     select_splits, validate_common_entries, write_file_atomic,
 };
 
-/// How [`export_coco`] handles source images.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CocoImageMode {
-    /// Copy images byte for byte into `<out>/images/<split>/` (default; self-contained).
-    #[default]
-    Copy,
-    /// Hard-link images into `<out>/images/<split>/`, falling back to a byte-for-byte copy if unsupported.
-    Link,
-    /// Reference source images via relative paths from `<out>/annotations/` (or absolute paths across roots).
-    Reference,
+crate::data_enums! {
+    /// How [`export_coco`] handles source images.
+    #[serde(rename_all = "snake_case")]
+    [Default] CocoImageMode {
+        #[default] Copy => "Copy images byte for byte into `<out>/images/<split>/` (default; self-contained).",
+        Link => "Hard-link images into `<out>/images/<split>/`, falling back to a byte-for-byte copy if unsupported.",
+        Reference => "Reference source images via relative paths from `<out>/annotations/` (or absolute paths across roots).",
+    }
 }
 
-/// Options for [`export_coco`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CocoExportOptions {
-    /// Splits to export (empty exports every non-empty split in canonical `[Train, Val, Test]` order).
-    pub splits: Vec<Split>,
-    /// How source images are materialized or referenced.
-    pub images: CocoImageMode,
-    /// Pretty-print JSON instead of compact single-line output.
-    pub pretty: bool,
-    /// Optional `info.description` string; defaults to `"exported by FOLO from <root>"`.
-    pub description: Option<String>,
-}
-
-/// Per-split summary inside [`CocoExportReport`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CocoSplitReport {
-    /// Exported split.
-    pub split: Split,
-    /// Written annotation file (`<out>/annotations/instances_<split>.json`).
-    pub annotation_file: PathBuf,
-    /// Images exported in this split.
-    pub images: usize,
-    /// Annotations (boxes) exported in this split.
-    pub annotations: usize,
-    /// Images materialized via hard links.
-    pub linked_images: usize,
-    /// Images materialized via byte-for-byte copies.
-    pub copied_images: usize,
-    /// Images referenced in place without copying or linking.
-    pub referenced_images: usize,
-}
-
-/// Summary of what [`export_coco`] wrote.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CocoExportReport {
-    /// Output root directory.
-    pub root: PathBuf,
-    /// Image handling mode used.
-    pub image_mode: CocoImageMode,
-    /// Number of categories written to each annotation file (`ds.classes.len()`).
-    pub categories: usize,
-    /// Images written per split `[train, val, test]`.
-    pub splits: [usize; 3],
-    /// Total bounding-box annotations written across all exported splits.
-    pub boxes: usize,
-    /// Per-split details in canonical `[Train, Val, Test]` order.
-    pub exported_splits: Vec<CocoSplitReport>,
+crate::data_structs! {
+    /// Options for [`export_coco`].
+    [Default, Eq] CocoExportOptions {
+        pub splits: Vec<Split> => "Splits to export (empty exports every non-empty split in canonical `[Train, Val, Test]` order).",
+        pub images: CocoImageMode => "How source images are materialized or referenced.",
+        pub pretty: bool => "Pretty-print JSON instead of compact single-line output.",
+        pub description: Option<String> => "Optional `info.description` string; defaults to `\"exported by FOLO from <root>\"`.",
+    }
+    /// Per-split summary inside [`CocoExportReport`].
+    [Eq] CocoSplitReport {
+        pub split: Split => "Exported split.",
+        pub annotation_file: PathBuf => "Written annotation file (`<out>/annotations/instances_<split>.json`).",
+        pub images: usize => "Images exported in this split.",
+        pub annotations: usize => "Annotations (boxes) exported in this split.",
+        pub linked_images: usize => "Images materialized via hard links.",
+        pub copied_images: usize => "Images materialized via byte-for-byte copies.",
+        pub referenced_images: usize => "Images referenced in place without copying or linking.",
+    }
+    /// Summary of what [`export_coco`] wrote.
+    [Eq] CocoExportReport {
+        pub root: PathBuf => "Output root directory.",
+        pub image_mode: CocoImageMode => "Image handling mode used.",
+        pub categories: usize => "Number of categories written to each annotation file (`ds.classes.len()`).",
+        pub splits: [usize; 3] => "Images written per split `[train, val, test]`.",
+        pub boxes: usize => "Total bounding-box annotations written across all exported splits.",
+        pub exported_splits: Vec<CocoSplitReport> => "Per-split details in canonical `[Train, Val, Test]` order.",
+    }
 }
 
 #[derive(Serialize)]

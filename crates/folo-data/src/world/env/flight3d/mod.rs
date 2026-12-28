@@ -13,8 +13,7 @@ mod render;
 use crate::image::Image;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, alloc_next_id, clamp_axis, continuous_space, discrete_space, entity,
-    impl_env_common, step_out,
+    Environment, alloc_next_id, clamp_axis, clamp_vel, define_env, entity, impl_env_common, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -99,23 +98,13 @@ pub(super) struct FlightState {
     pub(super) stars: Vec<(f32, f32, u8)>,
 }
 
-/// Interactive first-person 3D canyon / trench flight environment.
-#[derive(Clone)]
-pub struct Flight3dEnv {
-    pub(super) base: EnvBase,
-    continuous: bool,
-    pub(super) s: FlightState,
-}
+define_env!(
+    @pub Flight3dEnv, FlightState, cont = false,
+    "Interactive first-person 3D canyon / trench flight environment.",
+    "Creates a new `flight3d` environment (default: 6-way discrete; 3D continuous if `cfg.continuous == Some(true)`)."
+);
 
 impl Flight3dEnv {
-    /// Creates a new `flight3d` environment (default: 6-way discrete; 3D continuous if `cfg.continuous == Some(true)`).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let continuous = cfg.continuous.unwrap_or(false);
-        let mut env = Flight3dEnv { base: EnvBase::new(cfg), continuous, s: FlightState::default() };
-        env.reset(0);
-        env
-    }
-
     fn alloc_id(&mut self) -> u32 {
         alloc_next_id(&mut self.s.next_entity_id, 10)
     }
@@ -183,15 +172,7 @@ impl Flight3dEnv {
 }
 
 impl Environment for Flight3dEnv {
-    impl_env_common!("flight3d");
-
-    fn action_space(&self) -> ActionSpace {
-        if self.continuous {
-            continuous_space(&["yaw", "pitch", "fire"], &[-1.0; 3], &[1.0; 3])
-        } else {
-            discrete_space(&["noop", "left", "right", "up", "down", "fire"])
-        }
-    }
+    impl_env_common!("flight3d", @render3d, disc: ["noop", "left", "right", "up", "down", "fire"], cont: ["yaw", "pitch", "fire"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0xF116_473D);
@@ -221,10 +202,7 @@ impl Environment for Flight3dEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
+        super::begin_step!(self);
         let (cmd_x, cmd_y, want_fire) = self.parse_action(action);
 
         let res = self.base.cfg.resolution;
@@ -370,22 +348,12 @@ impl Environment for Flight3dEnv {
         s.hazards.retain(|hz| hz.z > z_hi && hz.active && !hz.passed);
         self.spawn_ahead();
 
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
-    }
-
-    fn render(&self) -> Image {
-        self.render_frame()
-    }
-
-    fn render_boxes(&self) -> Vec<FrameBox> {
-        self.compute_render_boxes()
+        super::finish_step!(self, reward, events, done)
     }
 
     fn state_info(&self) -> StepInfo {
         let s = &self.s;
-        let (w, h, focal) =
-            (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32, self.focal());
+        let ((w, h), focal) = (self.base.res_f32(), self.focal());
         let mut entities = Vec::with_capacity(1 + s.rings.len() + s.hazards.len() + s.bolts.len());
         entities.push(entity(
             0,
@@ -396,22 +364,12 @@ impl Environment for Flight3dEnv {
             PLAYER_RGB,
             s.shields > 0,
         ));
-        let mut push_proj =
-            |id, kind, pos: [f32; 3], prev: Option<(f32, f32)>, r_scale: f32, max_r: f32, col, active| {
-                if let Some((sx, sy, dz)) = self.project(pos[0], pos[1], pos[2]) {
-                    let (cx, cy) = (sx.clamp(0.0, w), sy.clamp(0.0, h));
-                    let (vx, vy) = prev.map_or((0.0, 0.0), |(px, py)| (cx - px, cy - py));
-                    entities.push(entity(
-                        id,
-                        kind,
-                        [cx, cy],
-                        [vx, vy],
-                        (r_scale * focal / dz).clamp(1.0, max_r),
-                        col,
-                        active,
-                    ));
-                }
-            };
+        let mut push_proj = |id, kind, pos: [f32; 3], prev, r_scale: f32, max_r: f32, col, active| {
+            if let Some((sx, sy, dz)) = self.project(pos[0], pos[1], pos[2]) {
+                let (p, v) = clamp_vel([sx, sy], [w, h], prev);
+                entities.push(entity(id, kind, p, v, (r_scale * focal / dz).clamp(1.0, max_r), col, active));
+            }
+        };
         for r in &s.rings {
             push_proj(r.id, "ring", [r.x, r.y, r.z], r.prev_screen, r.r, w.max(h), RING_RGB, !r.passed);
         }

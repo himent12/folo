@@ -69,22 +69,16 @@ fn l2_norm4(x: [f32; 4]) -> [f32; 4] {
     x.map(|v| v / n)
 }
 
+/// Write and open a quantized FVFM bank in `dir`.
+fn open_bank(dir: &Path, side: usize, channels: usize, records: &[(&str, Vec<f32>)]) -> Arc<VfmStore> {
+    write_fvfm_bank(dir, side, channels, records);
+    Arc::new(VfmStore::open(dir).unwrap())
+}
+
 const DONOR_IDS: [u8; 4] = [32, 96, 160, 224];
 
 fn geometry_only() -> AugmentConfig {
-    AugmentConfig {
-        mosaic: 0.0,
-        mixup: 0.0,
-        copy_paste: 0.0,
-        hsv: [0.0; 3],
-        degrees: 0.0,
-        translate: 0.0,
-        scale: 0.0,
-        shear: 0.0,
-        fliplr: 0.0,
-        flipud: 0.0,
-        ..AugmentConfig::default()
-    }
+    AugmentConfig { close_mosaic: 10, ..AugmentConfig::none() }
 }
 
 fn mosaic() -> AugmentConfig {
@@ -250,9 +244,7 @@ fn donor_bank(tmp: &TempDir, specs: [(u32, u32, &str); 4]) -> Arc<VfmStore> {
         write(&dir.join(format!("labels/train/img{i}.txt")), label);
         (names[i], linear_uv_feature(8, 8, (i + 1) as f32 / 8.0))
     });
-    let bank = tmp.join("vfm");
-    write_fvfm_bank(&bank, 8, 4, &records);
-    Arc::new(VfmStore::open(&bank).unwrap())
+    open_bank(&tmp.join("vfm"), 8, 4, &records)
 }
 
 fn letterboxed(ds: &Arc<dyn Dataset>, store: &Arc<VfmStore>, batch_size: usize, vfm_p4: bool) -> Batch {
@@ -303,14 +295,12 @@ fn letterbox_alignment_square_and_non_square_padding_mask() {
         save_img(&uv_rgb_image(w, h, id), &ds_dir.join(format!("images/train/{name}.png")), ImageFormat::Png);
         write(&ds_dir.join(format!("labels/train/{name}.txt")), "0 0.5 0.5 0.4 0.4\n");
     }
-    let bank_dir = tmp.join("vfm");
-    write_fvfm_bank(
-        &bank_dir,
+    let store = open_bank(
+        &tmp.join("vfm"),
         4,
         4,
         &[("wide.png", linear_uv_feature(4, 4, 0.25)), ("tall.png", linear_uv_feature(4, 4, 0.75))],
     );
-    let store = Arc::new(VfmStore::open(&bank_dir).unwrap());
     let batch = letterboxed(&load_train_split(&ds_dir), &store, 2, false);
     let grid = p5(&batch, 4);
     for (slot, meta) in batch.meta.iter().enumerate().take(2) {
@@ -324,9 +314,8 @@ fn fliplr_and_flipud_mirror_vfm_grid_and_mask_bit_exact() {
     let ds_dir = init_ds(&tmp);
     save_img(&uv_rgb_image(128, 128, 80), &ds_dir.join("images/train/a.png"), ImageFormat::Png);
     write(&ds_dir.join("labels/train/a.txt"), "0 0.3 0.4 0.2 0.2\n");
-    let bank_dir = tmp.join("vfm");
-    write_fvfm_bank(&bank_dir, 4, 4, &[("a.png", linear_uv_feature(4, 4, 0.5))]);
-    let (store, ds) = (Arc::new(VfmStore::open(&bank_dir).unwrap()), load_train_split(&ds_dir));
+    let store = open_bank(&tmp.join("vfm"), 4, 4, &[("a.png", linear_uv_feature(4, 4, 0.5))]);
+    let ds = load_train_split(&ds_dir);
     let base = flipped_batch(&ds, &store, false, false, false);
     for (lr, ud) in [(true, false), (false, true), (true, true)] {
         p5(&base, 4).assert_flip(&p5(&flipped_batch(&ds, &store, false, lr, ud), 4), lr, ud);
@@ -384,17 +373,13 @@ fn mixup_and_copy_paste_vfm_blending_and_missing_donor_masking() {
     let ds = load_train_split(&ds_dir);
 
     let uniform = |v: [f32; 4]| v.repeat(16);
-    let open_bank = |sub: &str, recs: &[(&str, Vec<f32>)]| {
-        let dir = tmp.join(sub);
-        write_fvfm_bank(&dir, 4, 4, recs);
-        Arc::new(VfmStore::open(&dir).unwrap())
-    };
-    let store_both = open_bank(
+    let bank = |sub, recs: &[(&str, Vec<f32>)]| open_bank(&tmp.join(sub), 4, 4, recs);
+    let store_both = bank(
         "vfm_both",
         &[("a.png", uniform([1.0, 0.0, 0.0, 0.0])), ("b.png", uniform([0.0, 1.0, 0.0, 0.0]))],
     );
-    let store_a = open_bank("vfm_a", &[("a.png", uniform([1.0, 0.0, 0.0, 0.0]))]);
-    let store_none = open_bank("vfm_none", &[("other.png", uniform([0.0, 0.0, 1.0, 0.0]))]);
+    let store_a = bank("vfm_a", &[("a.png", uniform([1.0, 0.0, 0.0, 0.0]))]);
+    let store_none = bank("vfm_none", &[("other.png", uniform([0.0, 0.0, 1.0, 0.0]))]);
 
     // 1. Mixup blending & missing donor fallback.
     let tf = TrainTransform::train(128, AugmentConfig { mixup: 1.0, ..geometry_only() }, 0, 10);

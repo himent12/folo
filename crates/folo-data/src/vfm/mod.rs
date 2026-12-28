@@ -26,8 +26,7 @@ pub(crate) use warp::{
 };
 pub use warp::{VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 
-use crate::error::{DataError, Result, bail_cfg, bail_fmt};
-use serde::{Deserialize, Serialize};
+use crate::error::{DataError, Result, bail_cfg, bail_fmt, read_string_guarded};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -35,41 +34,26 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Parsed `meta.json` of a `.fvfm` v1 feature bank directory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VfmMeta {
-    /// Format version (must be `1`).
-    pub version: u32,
-    /// Source foundation model identifier (e.g. `"vit_large_patch14_reg4_dinov2.lvd142m"`).
-    pub model: String,
-    /// Upstream model license (e.g. `"Apache-2.0"`).
-    #[serde(default)]
-    pub license: String,
-    /// Feature grid height.
-    pub grid_h: usize,
-    /// Feature grid width.
-    pub grid_w: usize,
-    /// Feature channel count `C_vfm`.
-    pub channels: usize,
-    /// Storage dtype (must be `"i8"`).
-    pub dtype: String,
-    /// Memory layout per record (must be `"hwc"`).
-    pub layout: String,
-    /// Number of records in `features.bin` (must equal `files.len()`).
-    pub count: usize,
-    /// Byte length of each record (`4 + grid_h * grid_w * channels`).
-    pub record_bytes: usize,
-    /// Image filenames (or relative paths) indexed by record slot `0..count`.
-    pub files: Vec<String>,
-}
-
-/// Location of a single image's precomputed feature grid inside a [`VfmStore`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct VfmLoc {
-    /// Index into the store's bank list.
-    pub bank: usize,
-    /// 0-based record slot inside that bank's `features.bin`.
-    pub slot: usize,
+crate::data_structs! {
+    /// Parsed `meta.json` of a `.fvfm` v1 feature bank directory.
+    [Eq] VfmMeta {
+        pub version: u32 => "Format version (must be `1`).",
+        pub model: String => "Source foundation model identifier (e.g. `\"vit_large_patch14_reg4_dinov2.lvd142m\"`).",
+        @def pub license: String => "Upstream model license (e.g. `\"Apache-2.0\"`).",
+        pub grid_h: usize => "Feature grid height.",
+        pub grid_w: usize => "Feature grid width.",
+        pub channels: usize => "Feature channel count `C_vfm`.",
+        pub dtype: String => "Storage dtype (must be `\"i8\"`).",
+        pub layout: String => "Memory layout per record (must be `\"hwc\"`).",
+        pub count: usize => "Number of records in `features.bin` (must equal `files.len()`).",
+        pub record_bytes: usize => "Byte length of each record (`4 + grid_h * grid_w * channels`).",
+        pub files: Vec<String> => "Image filenames (or relative paths) indexed by record slot `0..count`.",
+    }
+    /// Location of a single image's precomputed feature grid inside a [`VfmStore`].
+    @plain Clone, Copy, Debug, PartialEq, Eq, Hash VfmLoc {
+        pub bank: usize => "Index into the store's bank list.",
+        pub slot: usize => "0-based record slot inside that bank's `features.bin`.",
+    }
 }
 
 struct VfmBank {
@@ -87,9 +71,8 @@ impl VfmBank {
     fn open(dir: &Path) -> Result<Self> {
         let meta_path = dir.join("meta.json");
         let bin_path = dir.join("features.bin");
-        crate::guard::check(&meta_path).map_err(|e| DataError::io(&meta_path, e))?;
+        let raw_meta = read_string_guarded(&meta_path)?;
         crate::guard::check(&bin_path).map_err(|e| DataError::io(&bin_path, e))?;
-        let raw_meta = std::fs::read_to_string(&meta_path).map_err(|e| DataError::io(&meta_path, e))?;
         let meta: VfmMeta = serde_json::from_str(&raw_meta).map_err(|e| {
             DataError::Format(format!("invalid VFM meta.json at {}: {e}", crate::paths::shown(&meta_path)))
         })?;

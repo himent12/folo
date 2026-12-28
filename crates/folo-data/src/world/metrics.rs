@@ -8,7 +8,6 @@ use crate::image::Image;
 use crate::synthetic::math;
 use crate::world::bail_cfg;
 use crate::world::types::EntityState;
-use serde::{Deserialize, Serialize};
 
 fn check_same_dims(a: &Image, b: &Image) -> Result<()> {
     if a.width != b.width || a.height != b.height {
@@ -145,27 +144,19 @@ pub fn motion_delta_error(
     Ok(sum_abs as f64 / (pred_prev.data.len() as f64 * 255.0))
 }
 
-/// Result of tracking one ground-truth [`EntityState`] in a rendered or predicted frame by colour signature.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EntityTrack {
-    /// Ground-truth entity id.
-    pub entity_id: u32,
-    /// Ground-truth entity kind.
-    pub kind: String,
-    /// Ground-truth centre x (pixels).
-    pub gt_x: f32,
-    /// Ground-truth centre y (pixels).
-    pub gt_y: f32,
-    /// Detected centroid x (`None` if entity is not visible).
-    pub pred_x: Option<f32>,
-    /// Detected centroid y (`None` if entity is not visible).
-    pub pred_y: Option<f32>,
-    /// Number of pixels matched to this entity.
-    pub pixel_count: usize,
-    /// Euclidean centroid error in pixels (`None` if not visible).
-    pub centroid_error_px: Option<f32>,
-    /// True if enough signature pixels were detected (`pixel_count >= 3`).
-    pub visible: bool,
+crate::data_structs! {
+    /// Result of tracking one ground-truth [`EntityState`] in a rendered or predicted frame by colour signature.
+    EntityTrack {
+        pub entity_id: u32 => "Ground-truth entity id.",
+        pub kind: String => "Ground-truth entity kind.",
+        pub gt_x: f32 => "Ground-truth centre x (pixels).",
+        pub gt_y: f32 => "Ground-truth centre y (pixels).",
+        pub pred_x: Option<f32> => "Detected centroid x (`None` if entity is not visible).",
+        pub pred_y: Option<f32> => "Detected centroid y (`None` if entity is not visible).",
+        pub pixel_count: usize => "Number of pixels matched to this entity.",
+        pub centroid_error_px: Option<f32> => "Euclidean centroid error in pixels (`None` if not visible).",
+        pub visible: bool => "True if enough signature pixels were detected (`pixel_count >= 3`).",
+    }
 }
 
 /// Tracks active entities in `frame` by matching each pixel against active [`EntityState::color_rgb`]

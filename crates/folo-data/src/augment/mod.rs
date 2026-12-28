@@ -29,6 +29,7 @@ pub use geometry::{
 pub(crate) use geometry::{fit_rect_dims, resize_fit_rect};
 pub use hsv::{apply_hsv, random_hsv};
 pub use mosaic::{mixup, mosaic_affine, mosaic4};
+pub(crate) use photometric::grayscale_rgb_slice;
 pub use photometric::{MIN_VISIBLE_AREA_RATIO, box_blur_3x3, random_erasing, to_grayscale};
 pub use pipeline::{Fetched, TrainTransform, Transformed};
 pub(crate) use pipeline::{FetchedSample, ProducedMeta};

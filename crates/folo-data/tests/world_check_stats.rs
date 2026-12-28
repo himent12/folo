@@ -1,12 +1,12 @@
 mod common;
 
 use common::fep_header;
-use common::world::write_discrete_world_manifest;
+use common::world::{write_discrete_world_manifest, write_fep_ep};
 use folo_data::Image;
 use folo_data::world::{
-    ActionStats, DoneFlag, EpisodeWrite, FepWriter, FrameCodec, PolicyKind, WorldCheckKind,
-    WorldCheckOptions, WorldSplitConfig, WorldSplits, WorldStorage, WorldSynthConfig, check_world,
-    encode_frame, normalized_discrete_entropy, open_world, split_world_dataset, write_world_synth,
+    ActionStats, DoneFlag, FepWriter, FrameCodec, PolicyKind, WorldCheckKind, WorldCheckOptions,
+    WorldSplitConfig, WorldSplits, WorldStorage, WorldSynthConfig, check_world, encode_frame,
+    normalized_discrete_entropy, open_world, split_world_dataset, write_world_synth,
 };
 use folo_test_support::TestDir;
 
@@ -86,19 +86,8 @@ fn check_world_detects_corruptions_leakage_and_degeneracy() {
         .map(|rgb| encode_frame(&Image::new(16, 16, rgb), FrameCodec::RawRgb24, 90).unwrap())
         .collect();
     let hdr = fep_header(FrameCodec::RawRgb24, false, 3, 16, 16);
-    let write_ep = |w: &mut FepWriter<_>, actions: &[u32], rewards: &[f32], dones: &[DoneFlag]| {
-        w.write_episode(&EpisodeWrite {
-            id: "ep0",
-            width: 16,
-            height: 16,
-            frames: &frames,
-            actions_discrete: actions,
-            actions_continuous: &[],
-            rewards: Some(rewards),
-            dones: Some(dones),
-            meta_json: None,
-        })
-        .unwrap();
+    let write_ep = |w: &mut FepWriter<_>, a: &[u32], r: &[f32], d: &[DoneFlag]| {
+        write_fep_ep(w, "ep0", [16, 16], &frames, a, Some(r), Some(d));
     };
 
     let train_shard = dir.join("shards/train-0000.fep");

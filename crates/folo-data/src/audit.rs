@@ -7,7 +7,6 @@ use crate::error::Result;
 use crate::image::Image;
 use crate::stats::DatasetStats;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,19 +14,69 @@ use std::path::{Path, PathBuf};
 /// Default maximum Hamming distance (`0..=64`) between 64-bit `dHash` values for perceptual near-duplicates.
 pub const DEFAULT_DHASH_THRESHOLD: u32 = 6;
 
-/// Options controlling [`audit_dataset_with`] / [`LoadedDataset::audit_with`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AuditOptions {
-    /// Decode images and compute 64-bit `dHash` to detect perceptual near-duplicates (defaults to `false`).
-    pub perceptual: bool,
-    /// Maximum Hamming distance (`0..=64`, clamped) for perceptual near-duplicates (defaults to [`DEFAULT_DHASH_THRESHOLD`]).
-    pub max_hamming_distance: u32,
-}
-
-impl Default for AuditOptions {
-    fn default() -> Self {
-        Self { perceptual: false, max_hamming_distance: DEFAULT_DHASH_THRESHOLD }
+crate::data_structs! {
+    /// Options controlling [`audit_dataset_with`] / [`LoadedDataset::audit_with`].
+    #[serde(default)]
+    @default [Copy, Eq] AuditOptions {
+        pub perceptual: bool => "Decode images and compute 64-bit `dHash` to detect perceptual near-duplicates (defaults to `false`).",
+        pub max_hamming_distance: u32 = DEFAULT_DHASH_THRESHOLD => "Maximum Hamming distance (`0..=64`, clamped) for perceptual near-duplicates (defaults to [`DEFAULT_DHASH_THRESHOLD`]).",
+    }
+    /// One image entry referenced in an [`AuditReport`].
+    [Eq] AuditImageRef {
+        pub split: Split => "Split containing the image.",
+        pub index: usize => "0-based index in that split's [`crate::FileDataset`].",
+        pub path: PathBuf => "Image path on disk.",
+    }
+    /// One image in a perceptual near-duplicate group, together with its 64-bit `dHash`.
+    [Eq] PerceptualImageRef {
+        pub split: Split => "Split containing the image.",
+        pub index: usize => "0-based index in that split's [`crate::FileDataset`].",
+        pub path: PathBuf => "Image path on disk.",
+        pub dhash: String => "64-bit `dHash` formatted as 16 lowercase hex characters.",
+    }
+    /// A group of two or more images with identical file bytes.
+    [Eq] DuplicateGroup {
+        pub hash: String => "128-bit content hash (32 lowercase hex characters).",
+        pub bytes: u64 => "File length in bytes.",
+        pub images: Vec<AuditImageRef> => "Matching images in deterministic split and dataset order.",
+    }
+    /// Content-identical images appearing in more than one split.
+    [Eq] SplitLeakage {
+        pub hash: String => "128-bit content hash (32 lowercase hex characters).",
+        pub bytes: u64 => "File length in bytes.",
+        pub splits: Vec<Split> => "Distinct splits sharing these bytes, in split order (`train`, `val`, `test`).",
+        pub images: Vec<AuditImageRef> => "Matching images across those splits, in deterministic split and dataset order.",
+    }
+    /// Single-linkage connected component of perceptually similar images with at least two byte-distinct files.
+    [Eq] NearDuplicateGroup {
+        pub dhash: String => "64-bit `dHash` of the first image in the group (16 lowercase hex characters).",
+        pub max_distance: u32 => "Exact maximum pairwise Hamming distance (`0..=64`) across this component.",
+        pub images: Vec<PerceptualImageRef> => "Matching images in deterministic split and dataset order.",
+    }
+    /// A perceptual near-duplicate component spanning two or more distinct splits.
+    [Eq] NearDuplicateLeakage {
+        pub dhash: String => "64-bit `dHash` of the first image in the group (16 lowercase hex characters).",
+        pub max_distance: u32 => "Exact maximum pairwise Hamming distance (`0..=64`) across this component.",
+        pub splits: Vec<Split> => "Distinct splits participating in this component, in split order (`train`, `val`, `test`).",
+        pub images: Vec<PerceptualImageRef> => "Matching images in deterministic split and dataset order.",
+    }
+    /// An image that could not be read or decoded while auditing.
+    [Eq] UnreadableImage {
+        pub split: Split => "Split containing the entry.",
+        pub index: usize => "0-based index in that split.",
+        pub path: PathBuf => "Image path on disk.",
+        pub message: String => "Underlying read or decode error message.",
+    }
+    /// Structured audit report produced by [`LoadedDataset::audit`] / [`audit_dataset`] and `_with` variants.
+    AuditReport {
+        pub splits: [usize; 3] => "Number of images audited per split `[train, val, test]`.",
+        pub duplicate_groups: Vec<DuplicateGroup> => "Exact-byte duplicate groups (intra-split and cross-split).",
+        pub split_leakage: Vec<SplitLeakage> => "Exact-byte duplicate groups spanning two or more splits.",
+        @def pub near_duplicate_groups: Vec<NearDuplicateGroup> => "Perceptual (`dHash`) near-duplicate groups (empty unless [`AuditOptions::perceptual`] is set).",
+        @def pub near_duplicate_leakage: Vec<NearDuplicateLeakage> => "Perceptual (`dHash`) near-duplicate groups spanning two or more splits.",
+        pub unreadable: Vec<UnreadableImage> => "Images that could not be read or decoded.",
+        pub stats: DatasetStats => "Dataset label statistics across all splits.",
+        pub empty_classes: Vec<usize> => "Class indices with zero boxes across the dataset.",
     }
 }
 
@@ -36,114 +85,6 @@ impl AuditOptions {
     pub const fn perceptual(max_hamming_distance: u32) -> Self {
         Self { perceptual: true, max_hamming_distance }
     }
-}
-
-/// One image entry referenced in an [`AuditReport`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditImageRef {
-    /// Split containing the image.
-    pub split: Split,
-    /// 0-based index in that split's [`crate::FileDataset`].
-    pub index: usize,
-    /// Image path on disk.
-    pub path: PathBuf,
-}
-
-/// One image in a perceptual near-duplicate group, together with its 64-bit `dHash`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PerceptualImageRef {
-    /// Split containing the image.
-    pub split: Split,
-    /// 0-based index in that split's [`crate::FileDataset`].
-    pub index: usize,
-    /// Image path on disk.
-    pub path: PathBuf,
-    /// 64-bit `dHash` formatted as 16 lowercase hex characters.
-    pub dhash: String,
-}
-
-/// A group of two or more images with identical file bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DuplicateGroup {
-    /// 128-bit content hash (32 lowercase hex characters).
-    pub hash: String,
-    /// File length in bytes.
-    pub bytes: u64,
-    /// Matching images in deterministic split and dataset order.
-    pub images: Vec<AuditImageRef>,
-}
-
-/// Content-identical images appearing in more than one split.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SplitLeakage {
-    /// 128-bit content hash (32 lowercase hex characters).
-    pub hash: String,
-    /// File length in bytes.
-    pub bytes: u64,
-    /// Distinct splits sharing these bytes, in split order (`train`, `val`, `test`).
-    pub splits: Vec<Split>,
-    /// Matching images across those splits, in deterministic split and dataset order.
-    pub images: Vec<AuditImageRef>,
-}
-
-/// Single-linkage connected component of perceptually similar images with at least two byte-distinct files.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NearDuplicateGroup {
-    /// 64-bit `dHash` of the first image in the group (16 lowercase hex characters).
-    pub dhash: String,
-    /// Exact maximum pairwise Hamming distance (`0..=64`) across this component.
-    pub max_distance: u32,
-    /// Matching images in deterministic split and dataset order.
-    pub images: Vec<PerceptualImageRef>,
-}
-
-/// A perceptual near-duplicate component spanning two or more distinct splits.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NearDuplicateLeakage {
-    /// 64-bit `dHash` of the first image in the group (16 lowercase hex characters).
-    pub dhash: String,
-    /// Exact maximum pairwise Hamming distance (`0..=64`) across this component.
-    pub max_distance: u32,
-    /// Distinct splits participating in this component, in split order (`train`, `val`, `test`).
-    pub splits: Vec<Split>,
-    /// Matching images in deterministic split and dataset order.
-    pub images: Vec<PerceptualImageRef>,
-}
-
-/// An image that could not be read or decoded while auditing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnreadableImage {
-    /// Split containing the entry.
-    pub split: Split,
-    /// 0-based index in that split.
-    pub index: usize,
-    /// Image path on disk.
-    pub path: PathBuf,
-    /// Underlying read or decode error message.
-    pub message: String,
-}
-
-/// Structured audit report produced by [`LoadedDataset::audit`] / [`audit_dataset`] and `_with` variants.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AuditReport {
-    /// Number of images audited per split `[train, val, test]`.
-    pub splits: [usize; 3],
-    /// Exact-byte duplicate groups (intra-split and cross-split).
-    pub duplicate_groups: Vec<DuplicateGroup>,
-    /// Exact-byte duplicate groups spanning two or more splits.
-    pub split_leakage: Vec<SplitLeakage>,
-    /// Perceptual (`dHash`) near-duplicate groups (empty unless [`AuditOptions::perceptual`] is set).
-    #[serde(default)]
-    pub near_duplicate_groups: Vec<NearDuplicateGroup>,
-    /// Perceptual (`dHash`) near-duplicate groups spanning two or more splits.
-    #[serde(default)]
-    pub near_duplicate_leakage: Vec<NearDuplicateLeakage>,
-    /// Images that could not be read or decoded.
-    pub unreadable: Vec<UnreadableImage>,
-    /// Dataset label statistics across all splits.
-    pub stats: DatasetStats,
-    /// Class indices with zero boxes across the dataset.
-    pub empty_classes: Vec<usize>,
 }
 
 impl AuditReport {
@@ -722,29 +663,16 @@ mod tests {
     fn dhash_invariance_and_multi_index_matches_bruteforce() {
         assert_eq!(dhash_image(&Image { width: 0, height: 0, data: Vec::new() }), 0);
 
-        let mut img = Image::new(64, 48, [0, 0, 0]);
-        for y in 0..48 {
-            for x in 0..64 {
-                img.set_pixel(
-                    x,
-                    y,
-                    [
-                        ((x * 4) as u8).saturating_add(if y > 24 { 40 } else { 0 }),
-                        ((x * 3 + y * 2) % 255) as u8,
-                        255u32.saturating_sub(x * 3) as u8,
-                    ],
-                );
-            }
-        }
+        let img = crate::test_util::xy_img(64, 48, |x, y| {
+            [
+                ((x * 4) as u8).saturating_add(if y > 24 { 40 } else { 0 }),
+                ((x * 3 + y * 2) % 255) as u8,
+                255u32.saturating_sub(x * 3) as u8,
+            ]
+        });
         let h_orig = dhash_image(&img);
         assert!(hamming_distance(h_orig, dhash_image(&crate::resize::resize(&img, 32, 24))) <= 2);
-
-        let mut inv = Image::new(64, 48, [0, 0, 0]);
-        for y in 0..48 {
-            for x in 0..64 {
-                inv.set_pixel(x, y, img.pixel(63 - x, y));
-            }
-        }
+        let inv = crate::test_util::xy_img(64, 48, |x, y| img.pixel(63 - x, y));
         assert!(hamming_distance(h_orig, dhash_image(&inv)) >= 20);
 
         let mut rng = crate::Rng::new(2026);
@@ -773,13 +701,7 @@ mod tests {
         }
 
         assert_eq!(dhash_image(&Image::new(4, 3, [120, 80, 40])), 0);
-        let mut tiny = Image::new(5, 4, [0, 0, 0]);
-        for y in 0..4 {
-            for x in 0..5 {
-                let v = (255 - x * 50) as u8;
-                tiny.set_pixel(x, y, [v, v, v]);
-            }
-        }
+        let tiny = crate::test_util::xy_img(5, 4, |x, _| [(255 - x * 50) as u8; 3]);
         assert_eq!(dhash_image(&tiny), u64::MAX);
 
         let mut big: Vec<u64> = (0..512u64).collect();

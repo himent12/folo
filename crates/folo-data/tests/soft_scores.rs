@@ -47,6 +47,17 @@ fn sidecar_lines(rows: &[(&str, bool, &str)]) -> String {
         + "\n"
 }
 
+const YAML_CAT: &str = "path: .\ntrain: images/train\nnames: [cat]\n";
+const YAML_CAT_VAL: &str = "path: .\ntrain: images/train\nval: images/val\nnames: [cat]\n";
+const YAML_TWO_TRAIN: &str = "path: .\ntrain: images/train\nnames: [cat, dog]\n";
+const YAML_TWO: &str = "path: .\ntrain: images/train\nval: images/val\nnames: [cat, dog]\n";
+const BOX0: Option<&str> = Some("0 0.5 0.5 0.2 0.2\n");
+
+fn write_scored_yolo(dir: &Path, yaml: &str, items: &[common::YoloItem<'_>], rows: &[(&str, bool, &str)]) {
+    write_yolo_ds(dir, yaml, items);
+    write(&dir.join("soft_scores.jsonl"), sidecar_lines(rows));
+}
+
 #[track_caller]
 fn assert_format_err<T: std::fmt::Debug>(res: folo_data::Result<T>, ctx: &str) {
     let err = res.unwrap_err();
@@ -121,9 +132,9 @@ fn coco_soft_scores_loading_mixed_defaults_zero_size_drop_and_validation() {
 #[test]
 fn yolo_soft_scores_sidecar_matching_alignment_and_fail_closed_validation() {
     let d = TempDir::new("soft-yolo-ok");
-    write_yolo_ds(
+    write_scored_yolo(
         d.path(),
-        "path: .\ntrain: images/train\nval: images/val\nnames: [cat, dog]\n",
+        YAML_TWO,
         &[
             ("train", "rel.png", (64, 64), [20, 40, 60], Some("0 0.3 0.3 0.2 0.2\n1 0.7 0.7 0.2 0.2\n")),
             (
@@ -138,15 +149,12 @@ fn yolo_soft_scores_sidecar_matching_alignment_and_fail_closed_validation() {
             ("train", "unlisted.png", (64, 64), [60, 80, 100], Some("0 0.5 0.5 0.4 0.4\n")),
             ("val", "v.png", (64, 64), [70, 90, 110], Some("1 0.5 0.5 0.2 0.2\n")),
         ],
-    );
-    write(
-        &d.join("soft_scores.jsonl"),
-        sidecar_lines(&[
+        &[
             ("images/train/rel.png", true, "0.55,0.92"),
             ("train/sub/strip.png", true, "0.81,0.11,0.22,0.33"),
             ("base.png", false, "1.0"),
             ("bg.png", true, ""),
-        ]),
+        ],
     );
 
     let ds = open(d.path()).unwrap();
@@ -184,15 +192,15 @@ fn yolo_soft_scores_sidecar_matching_alignment_and_fail_closed_validation() {
 #[test]
 fn yolo_soft_scores_rejects_ambiguous_basenames_alias_collisions_and_normalizes_dotdot() {
     let d_cross = TempDir::new("soft-yolo-cross-ambig");
-    write_yolo_ds(
+    write_scored_yolo(
         d_cross.path(),
-        "path: .\ntrain: images/train\nval: images/val\nnames: [cat]\n",
+        YAML_CAT_VAL,
         &[
-            ("train", "0001.png", (32, 32), [10, 20, 30], Some("0 0.5 0.5 0.2 0.2\n")),
+            ("train", "0001.png", (32, 32), [10, 20, 30], BOX0),
             ("val", "0001.png", (32, 32), [40, 50, 60], Some("0 0.5 0.5 0.3 0.3\n")),
         ],
+        &[("0001.png", true, "0.5")],
     );
-    write(&d_cross.join("soft_scores.jsonl"), sidecar_lines(&[("0001.png", true, "0.5")]));
     assert_format_err(open(d_cross.path()), "cross ambig");
     for split in [Split::Val, Split::Train] {
         assert_format_err(
@@ -205,15 +213,15 @@ fn yolo_soft_scores_rejects_ambiguous_basenames_alias_collisions_and_normalizes_
     assert_eq!((ds.train.weights(0), ds.val.weights(0)), (Some([0.5].as_slice()), None));
 
     let d_sub = TempDir::new("soft-yolo-sub-ambig");
-    write_yolo_ds(
+    write_scored_yolo(
         d_sub.path(),
-        "path: .\ntrain: images/train\nnames: [cat]\n",
+        YAML_CAT,
         &[
-            ("train", "cam1/0001.png", (32, 32), [10, 20, 30], Some("0 0.5 0.5 0.2 0.2\n")),
+            ("train", "cam1/0001.png", (32, 32), [10, 20, 30], BOX0),
             ("train", "cam2/0001.png", (32, 32), [40, 50, 60], Some("0 0.5 0.5 0.3 0.3\n")),
         ],
+        &[("0001.png", true, "0.4")],
     );
-    write(&d_sub.join("soft_scores.jsonl"), sidecar_lines(&[("0001.png", true, "0.4")]));
     assert_format_err(open(d_sub.path()), "sub ambig");
     write(
         &d_sub.join("soft_scores.jsonl"),
@@ -221,15 +229,16 @@ fn yolo_soft_scores_rejects_ambiguous_basenames_alias_collisions_and_normalizes_
     );
     let ds_sub = open(d_sub.path()).unwrap();
     assert_eq!(ds_sub.train.len(), 2);
-    assert_eq!(find_entry_weights(&ds_sub.train, "cam1/0001.png").1, Some(vec![0.4]));
-    assert_eq!(find_entry_weights(&ds_sub.train, "cam2/0001.png").1, Some(vec![0.8]));
+    assert_eq!(
+        (
+            find_entry_weights(&ds_sub.train, "cam1/0001.png").1,
+            find_entry_weights(&ds_sub.train, "cam2/0001.png").1
+        ),
+        (Some(vec![0.4]), Some(vec![0.8]))
+    );
 
     let d_alias = TempDir::new("soft-yolo-alias");
-    write_yolo_ds(
-        d_alias.path(),
-        "path: .\ntrain: images/train\nnames: [cat]\n",
-        &[("train", "a.png", (32, 32), [15, 25, 35], Some("0 0.5 0.5 0.2 0.2\n"))],
-    );
+    write_yolo_ds(d_alias.path(), YAML_CAT, &[("train", "a.png", (32, 32), [15, 25, 35], BOX0)]);
     for (tag, a, b) in [
         ("rel_and_stripped", "images/train/a.png", "train/a.png"),
         ("rel_and_basename", "images/train/a.png", "a.png"),
@@ -241,33 +250,32 @@ fn yolo_soft_scores_rejects_ambiguous_basenames_alias_collisions_and_normalizes_
     }
 
     let d_dd = TempDir::new("soft-yolo-dotdot");
-    write_yolo_ds(
+    write_scored_yolo(
         d_dd.path(),
         "path: .\ntrain: images/train/../train\nnames: [cat]\n",
-        &[("train", "p.png", (32, 32), [20, 30, 40], Some("0 0.5 0.5 0.2 0.2\n"))],
+        &[("train", "p.png", (32, 32), [20, 30, 40], BOX0)],
+        &[("images/train/p.png", true, "0.77")],
     );
-    write(&d_dd.join("soft_scores.jsonl"), sidecar_lines(&[("images/train/p.png", true, "0.77")]));
     assert_eq!(open(d_dd.path()).unwrap().train.weights(0), Some([0.77].as_slice()));
-    write(&d_dd.join("data.yaml"), "path: .\ntrain: images/train\nnames: [cat]\n");
+    write(&d_dd.join("data.yaml"), YAML_CAT);
     write(&d_dd.join("soft_scores.jsonl"), sidecar_lines(&[("images/train/../train/p.png", true, "0.63")]));
     assert_eq!(open(d_dd.path()).unwrap().train.weights(0), Some([0.63].as_slice()));
 
     let d_ws = TempDir::new("soft-yolo-ws");
-    write_yolo_ds(
+    write_scored_yolo(
         d_ws.path(),
-        "path: .\ntrain: images/train\nnames: [cat]\n",
+        YAML_CAT,
         &[
-            ("train", " a.png", (32, 32), [10, 20, 30], Some("0 0.5 0.5 0.2 0.2\n")),
-            ("train", "a.png", (32, 32), [40, 50, 60], Some("0 0.5 0.5 0.2 0.2\n")),
+            ("train", " a.png", (32, 32), [10, 20, 30], BOX0),
+            ("train", "a.png", (32, 32), [40, 50, 60], BOX0),
         ],
-    );
-    write(
-        &d_ws.join("soft_scores.jsonl"),
-        sidecar_lines(&[(" a.png", true, "0.33"), ("a.png", true, "0.88")]),
+        &[(" a.png", true, "0.33"), ("a.png", true, "0.88")],
     );
     let ds_ws = open(d_ws.path()).unwrap();
-    assert_eq!(find_entry_weights(&ds_ws.train, " a.png").1, Some(vec![0.33]));
-    assert_eq!(find_entry_weights(&ds_ws.train, "a.png").1, Some(vec![0.88]));
+    assert_eq!(
+        (find_entry_weights(&ds_ws.train, " a.png").1, find_entry_weights(&ds_ws.train, "a.png").1),
+        (Some(vec![0.33]), Some(vec![0.88]))
+    );
 }
 
 #[test]
@@ -432,31 +440,24 @@ fn soft_weights_propagate_in_lockstep_through_all_augmentations_and_loader() {
 fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
     let t = TempDir::new("soft-export");
     let (d0, d1) = (t.join("ds0"), t.join("ds1"));
-    write_yolo_ds(
+    write_scored_yolo(
         &d0,
-        "path: .\ntrain: images/train\nval: images/val\nnames: [cat, dog]\n",
+        YAML_TWO,
         &[
             ("train", "img_a.png", (64, 64), [20, 40, 60], Some("0 0.3 0.3 0.2 0.2\n1 0.7 0.7 0.2 0.2\n")),
             ("train", "img_real.png", (64, 64), [80, 40, 20], Some("0 0.5 0.5 0.25 0.25\n")),
             ("val", "v.png", (64, 64), [40, 90, 40], Some("1 0.5 0.5 0.3 0.3\n")),
         ],
+        &[("images/train/img_a.png", true, "0.35,0.85")],
     );
-    write(&d0.join("soft_scores.jsonl"), sidecar_lines(&[("images/train/img_a.png", true, "0.35,0.85")]));
-
-    write_yolo_ds(
+    write_scored_yolo(
         &d1,
-        "path: .\ntrain: images/train\nnames: [cat, dog]\n",
+        YAML_TWO_TRAIN,
         &[
             ("train", "img_a.png", (64, 64), [100, 120, 140], Some("1 0.4 0.4 0.2 0.2\n")),
             ("train", "caf\u{00e9}.png", (64, 64), [140, 100, 120], Some("0 0.6 0.6 0.2 0.2\n")),
         ],
-    );
-    write(
-        &d1.join("soft_scores.jsonl"),
-        sidecar_lines(&[
-            ("images/train/img_a.png", true, "0.62"),
-            ("images/train/caf\u{00e9}.png", true, "0.44"),
-        ]),
+        &[("images/train/img_a.png", true, "0.62"), ("images/train/caf\u{00e9}.png", true, "0.44")],
     );
     let (ds0, ds1) = (open(&d0).unwrap(), open(&d1).unwrap());
 
@@ -490,38 +491,29 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
     }
 
     let d_dup = t.join("dedup_in");
-    write_yolo_ds(
+    write_scored_yolo(
         &d_dup,
-        "path: .\ntrain: images/train\nnames: [cat]\n",
+        YAML_CAT,
         &[("train", "a_keep.png", (48, 48), [12, 34, 56], Some("0 0.5 0.5 0.3 0.3\n"))],
+        &[("images/train/a_keep.png", true, "0.73"), ("images/train/z_dup.png", true, "0.21")],
     );
     std::fs::copy(d_dup.join("images/train/a_keep.png"), d_dup.join("images/train/z_dup.png")).unwrap();
     write(&d_dup.join("labels/train/z_dup.txt"), "0 0.5 0.5 0.3 0.3\n");
-    write(
-        &d_dup.join("soft_scores.jsonl"),
-        sidecar_lines(&[("images/train/a_keep.png", true, "0.73"), ("images/train/z_dup.png", true, "0.21")]),
-    );
     let out_dedup = t.join("dedup_out");
     write_deduplicated(&open(&d_dup).unwrap(), &out_dedup, &DedupOptions::default()).unwrap();
     let deduped = open(&out_dedup).unwrap();
     assert_eq!((deduped.train.len(), deduped.train.weights(0)), (1, Some([0.73].as_slice())));
 
     let d_sub = t.join("sub");
-    write_yolo_ds(
+    write_scored_yolo(
         &d_sub,
-        "path: .\ntrain: images/train\nval: images/val\nnames: [cat, dog]\n",
+        YAML_TWO,
         &[
             ("train", "cam1/0001.png", (64, 64), [10, 20, 30], Some("0 0.4 0.4 0.2 0.2\n")),
             ("train", "cam2/0001.png", (64, 64), [40, 50, 60], Some("1 0.6 0.6 0.2 0.2\n")),
-            ("val", "v.png", (64, 64), [70, 80, 90], Some("0 0.5 0.5 0.2 0.2\n")),
+            ("val", "v.png", (64, 64), [70, 80, 90], BOX0),
         ],
-    );
-    write(
-        &d_sub.join("soft_scores.jsonl"),
-        sidecar_lines(&[
-            ("images/train/cam1/0001.png", true, "0.31"),
-            ("images/train/cam2/0001.png", true, "0.91"),
-        ]),
+        &[("images/train/cam1/0001.png", true, "0.31"), ("images/train/cam2/0001.png", true, "0.91")],
     );
     let ds_sub = open(&d_sub).unwrap();
     for (sub, fmt) in [("cyolo", Format::Yolo), ("ccoco", Format::Coco)] {
@@ -551,11 +543,7 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
     assert!(voc_val_dir.join("Annotations/v.xml").is_file());
 
     let d_plain = t.join("plain");
-    write_yolo_ds(
-        &d_plain,
-        "path: .\ntrain: images/train\nnames: [cat]\n",
-        &[("train", "p.png", (64, 64), [50, 50, 50], Some("0 0.5 0.5 0.2 0.2\n"))],
-    );
+    write_yolo_ds(&d_plain, YAML_CAT, &[("train", "p.png", (64, 64), [50, 50, 50], BOX0)]);
     let plain = open(&d_plain).unwrap();
     write_merged(&[&plain], &t.join("pm"), &MergeConfig::default()).unwrap();
     assert!(!t.join("pm/soft_scores.jsonl").exists());
@@ -568,21 +556,19 @@ fn soft_scores_preserved_across_curate_convert_pack_and_voc_fails_closed() {
             .contains("\"score\"")
     );
 
-    let mut tar_w = Vec::new();
-    assert_eq!(pack(&ds0, &mut tar_w).unwrap(), packed_len(&ds0).unwrap());
-    assert!(tar_w.windows(b"soft_scores.jsonl".len()).any(|w| w == b"soft_scores.jsonl"));
+    let pack_check = |ds: &folo_data::LoadedDataset, has_sidecar: bool| {
+        let mut tar = Vec::new();
+        assert_eq!(pack(ds, &mut tar).unwrap(), packed_len(ds).unwrap());
+        assert_eq!(tar.windows(b"soft_scores.jsonl".len()).any(|w| w == b"soft_scores.jsonl"), has_sidecar);
+        tar
+    };
     let unpack_dir = t.join("unpacked");
-    unpack_tar(&tar_w, &unpack_dir);
+    unpack_tar(&pack_check(&ds0, true), &unpack_dir);
     let unpacked = open(&unpack_dir).unwrap();
     assert_eq!(unpacked.train.len(), ds0.train.len());
-    for i in 0..ds0.train.len() {
-        assert_eq!(unpacked.train.weights(i), ds0.train.weights(i));
-    }
+    (0..ds0.train.len()).for_each(|i| assert_eq!(unpacked.train.weights(i), ds0.train.weights(i)));
     assert_eq!(unpacked.val.weights(0), None);
-
-    let mut tar_u = Vec::new();
-    assert_eq!(pack(&plain, &mut tar_u).unwrap(), packed_len(&plain).unwrap());
-    assert!(!tar_u.windows(b"soft_scores.jsonl".len()).any(|w| w == b"soft_scores.jsonl"));
+    pack_check(&plain, false);
 
     let emptied = filter_dataset(
         &ds0,

@@ -11,8 +11,8 @@
 use crate::image::Image;
 use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    EnvBase, EnvConfig, Environment, GridBoard, clone_bg, discrete_space, draw_top_hud_bar, empty_bg, entity,
-    entity_paint, fill_canvas_rect, flat_paint, impl_env_common, parse_4dir, rect_prim, step_out,
+    Environment, GridBoard, clone_bg, define_env, draw_top_hud_bar, entity, entity_paint, fill_canvas_rect,
+    flat_paint, impl_env_common, parse_4dir, rect_prim, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::collections::VecDeque;
@@ -33,24 +33,15 @@ struct SnakeState {
     apple: Option<(i32, i32)>,
 }
 
-/// Interactive grid-based Snake arcade environment.
-#[derive(Clone)]
-pub struct SnakeEnv {
-    base: EnvBase,
-    s: SnakeState,
-    bg_cache: std::sync::Arc<Canvas>,
-}
+define_env!(
+    @bg SnakeEnv, SnakeState,
+    "Interactive grid-based Snake arcade environment.",
+    "Creates a new `snake` environment (discrete-only 5-way action space; `cfg.continuous` is ignored)."
+);
 
 impl SnakeEnv {
-    /// Creates a new `snake` environment (discrete-only 5-way action space; `cfg.continuous` is ignored).
-    pub fn new(cfg: EnvConfig) -> Self {
-        let mut env = SnakeEnv { base: EnvBase::new(cfg), s: SnakeState::default(), bg_cache: empty_bg() };
-        env.reset(0);
-        env
-    }
-
     fn board(&self) -> GridBoard {
-        let (w, h) = (self.base.cfg.resolution[0] as f32, self.base.cfg.resolution[1] as f32);
+        let (w, h) = self.base.res_f32();
         let border = (w.min(h) * 0.045).max(2.0);
         let top = (h * 0.11).max(border + 4.0);
         GridBoard::new(
@@ -64,7 +55,7 @@ impl SnakeEnv {
     }
 
     fn build_bg_cache(&mut self) {
-        let (w, h) = (self.base.cfg.resolution[0] as usize, self.base.cfg.resolution[1] as usize);
+        let (w, h) = self.base.res_usize();
         let mut c = Canvas::new(w, h);
         c.px.fill([0.04, 0.05, 0.08]);
         let b = self.board();
@@ -114,11 +105,7 @@ impl SnakeEnv {
 }
 
 impl Environment for SnakeEnv {
-    impl_env_common!("snake");
-
-    fn action_space(&self) -> ActionSpace {
-        discrete_space(&["noop", "up", "down", "left", "right"])
-    }
+    impl_env_common!("snake", disc: ["noop", "up", "down", "left", "right"]);
 
     fn reset(&mut self, seed: u64) -> StepOut {
         self.base.reset(seed, 0x5A4E_0001);
@@ -137,10 +124,7 @@ impl Environment for SnakeEnv {
     }
 
     fn step(&mut self, action: &Action) -> StepOut {
-        if self.base.done.is_done() {
-            return step_out(self, 0.0, self.base.done);
-        }
-        self.base.step_count += 1;
+        super::begin_step!(self);
 
         if let Some(req) = parse_4dir(action)
             && (req.0 != -self.s.dir.0 || req.1 != -self.s.dir.1)
@@ -186,8 +170,7 @@ impl Environment for SnakeEnv {
             }
         }
 
-        let done = self.base.finish(events, done);
-        step_out(self, reward, done)
+        super::finish_step!(self, reward, events, done)
     }
 
     fn render(&self) -> Image {
