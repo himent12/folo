@@ -815,7 +815,7 @@ buffers use `2 × 32 × (33 + 32) × 4 = 16,640` bytes in total.
 Smaller tiles can load the same values more often. The [NVIDIA matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
 discusses the balance between reuse and parallelism.
 
-The automatic choice applies to portable 1×1 convolution on NVIDIA Vulkan
+The 32×32 choice applies to portable 1×1 convolution on NVIDIA Vulkan
 with gradients disabled, including a channel concatenation. It requires
 a single image, row bias and SiLU, enough shared memory, 64–512 output
 channels divisible by 16, 128–1024 input channels divisible by 32 and
@@ -823,6 +823,42 @@ channels divisible by 16, 128–1024 input channels divisible by 32 and
 `ceil(M/64) × ceil(N/64)` must be at most 100. Other models with matching
 shapes can use the same dispatch. Explicit tile choices and cooperative
 matrix dispatch still take priority.
+
+**Small detector maps.** At 640 px, FOLO-n's last feature map (P5) has
+20×20 sites. Its attention block also uses 1×1 convolutions with identity
+activation. For a 256 → 128 projection the ordinary 64×64 tile gives
+just 14 workgroups. A 32×16 tile gives 100 groups of one warp each.
+Each thread still accumulates 4×4 outputs, with the same sequence of
+F32 multiply-adds, bias, optional residual, activation and storage cast.
+
+This narrower tile takes priority for a single image on NVIDIA Vulkan
+with gradients disabled, a row bias, SiLU or identity, and 128–400 sites
+divisible by four. Both channel counts must be multiples of 32, with
+64–512 inputs and 64–256 outputs. The depth of 32 needs a workgroup
+storage budget of 12,800 bytes. Larger grids can lose time loading
+weights twice as often, so they keep the previous dispatch.
+
+Run `FOLO_BENCH_P5=1 FOLO_GPU_PROFILE=1 cargo bench --profile fast -p folo-gpu --bench pointwise`
+to compare 12×20 and 20×20 projections against the preceding tiles on NVIDIA
+Vulkan. The controls use 32×32×32 for SiLU and `pick_config_conv`
+for identity. The feed-forward row isolates the projection without
+the residual addition.
+
+On an RTX 4080 SUPER (driver 621.01), each number below is the sum of
+nine projection times in µs, one per shape, with equal weight. For each
+shape, GPU timestamps measure nine alternating pairs of 128 calls after
+eight warm-ups per side. Take the median per call across the nine pairs,
+then the median across three process launches.
+All 108 comparisons were faster and had zero maximum absolute difference.
+The sums measure the projections alone, without weighting them by how
+often they run in a detector.
+
+| Sites | F32 previous | F32 narrow | F16 previous | F16 narrow |
+|---|---:|---:|---:|---:|
+| 12×20 | 122.18 | 88.06 | 122.40 | 90.02 |
+| 20×20 | 126.52 | 93.26 | 128.67 | 93.11 |
+
+**Original 32×32 comparison.**
 
 `cargo bench -p folo-gpu --bench pointwise` compares the previous
 `pick_config_conv` with automatic dispatch on the same data. It uses

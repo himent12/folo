@@ -222,29 +222,52 @@ pub fn pick_config_conv(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
 // Each thread still accumulates 4×4 values, in the original K order.
 const POINTWISE: TileConfig = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 };
 
-fn compact_projection(d: &GemmDesc, vendor: u32, backend: &str, storage: u32) -> bool {
-    vendor == 0x10de
-        && backend == "Vulkan"
-        && storage >= POINTWISE.workgroup_bytes()
-        && d.batch == (1, 1)
-        && d.bias == GemmBias::Row
-        && d.act == UnaryOp::Silu
-        && (64..=512).contains(&d.m)
-        && d.m.is_multiple_of(16)
-        && (128..=1024).contains(&d.k)
-        && d.k.is_multiple_of(32)
-        && (128..=6400).contains(&d.n)
-        && d.n.is_multiple_of(4)
+// One warp per tile on small detector maps. For a 128-channel projection
+// at 20×20 this gives 100 groups instead of 14 (identity) or 52 (SiLU).
+const NARROW: TileConfig = TileConfig { bn: 16, ..POINTWISE };
+
+fn compact_projection(d: &GemmDesc, vendor: u32, backend: &str, storage: u32) -> Option<TileConfig> {
+    if vendor != 0x10de
+        || backend != "Vulkan"
+        || d.batch != (1, 1)
+        || d.bias != GemmBias::Row
+        || !(64..=512).contains(&d.m)
+        || !d.m.is_multiple_of(16)
+        || !(64..=1024).contains(&d.k)
+        || !d.k.is_multiple_of(32)
+        || !(128..=6400).contains(&d.n)
+        || !d.n.is_multiple_of(4)
+    {
+        return None;
+    }
+    if d.n <= 400
+        && d.m <= 256
+        && d.m.is_multiple_of(32)
+        && d.k <= 512
+        && matches!(d.act, UnaryOp::Identity | UnaryOp::Silu)
+        && storage >= NARROW.workgroup_bytes()
+    {
+        return Some(NARROW);
+    }
+    (d.act == UnaryOp::Silu
+        && d.k >= 128
         && d.m.div_ceil(64) * d.n.div_ceil(64) <= 100
+        && storage >= POINTWISE.workgroup_bytes())
+    .then_some(POINTWISE)
 }
 
 /// Forward-only choice for one 1×1 projection over one image, including
 /// a channel concatenation. Implicit convolutions keep their split plan.
 pub(crate) fn pointwise_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
-    if compact_projection(d, ctx.summary().vendor, &ctx.summary().backend, ctx.caps().max_workgroup_storage)
-        && !folo_core::is_grad_enabled()
+    if !folo_core::is_grad_enabled()
+        && let Some(tile) = compact_projection(
+            d,
+            ctx.summary().vendor,
+            &ctx.summary().backend,
+            ctx.caps().max_workgroup_storage,
+        )
     {
-        POINTWISE
+        tile
     } else {
         pick_config_conv(ctx, d)
     }
@@ -259,9 +282,11 @@ mod tests {
         let d = GemmDesc {
             bias: GemmBias::Row,
             act: UnaryOp::Silu,
-            ..GemmDesc::new(256, 400, 512, false, false, 1)
+            ..GemmDesc::new(256, 640, 512, false, false, 1)
         };
-        let fits = |desc: GemmDesc| compact_projection(&desc, 0x10de, "Vulkan", POINTWISE.workgroup_bytes());
+        let fits = |desc: GemmDesc| {
+            compact_projection(&desc, 0x10de, "Vulkan", POINTWISE.workgroup_bytes()) == Some(POINTWISE)
+        };
         assert!(POINTWISE.valid());
         assert!(fits(d.clone()));
         assert!(fits(GemmDesc { m: 64, n: 6400, k: 192, ..d.clone() }));
@@ -269,9 +294,9 @@ mod tests {
         assert!(fits(GemmDesc { m: 512, n: 400, k: 1024, ..d.clone() }));
         assert!(!fits(GemmDesc { m: 528, n: 400, k: 512, ..d.clone() }));
         assert!(!fits(GemmDesc { m: 384, n: 400, k: 1056, ..d.clone() }));
-        assert!(!compact_projection(&d, 0x1002, "Vulkan", 32768));
-        assert!(!compact_projection(&d, 0x10de, "Dx12", 32768));
-        assert!(!compact_projection(&d, 0x10de, "Vulkan", POINTWISE.workgroup_bytes() - 1));
+        assert_eq!(compact_projection(&d, 0x1002, "Vulkan", 32768), None);
+        assert_eq!(compact_projection(&d, 0x10de, "Dx12", 32768), None);
+        assert_eq!(compact_projection(&d, 0x10de, "Vulkan", POINTWISE.workgroup_bytes() - 1), None);
         assert!(!fits(GemmDesc { batch: (2, 1), ..d.clone() }));
         assert!(!fits(GemmDesc { batch: (1, 2), ..d.clone() }));
         assert!(!fits(GemmDesc { k: 129, ..d.clone() }));
@@ -280,5 +305,33 @@ mod tests {
         assert!(!fits(GemmDesc { n: 1604, ..d.clone() }));
         assert!(!fits(GemmDesc { act: UnaryOp::Identity, ..d.clone() }));
         assert!(!fits(GemmDesc { bias: GemmBias::None, ..d }));
+    }
+
+    #[test]
+    fn narrow_projection_only_for_small_aligned_inference_grids() {
+        assert!(NARROW.valid());
+        assert_eq!(NARROW.threads(), 32);
+        let d = GemmDesc { bias: GemmBias::Row, ..GemmDesc::new(128, 400, 256, false, false, 1) };
+        let tile = |g: GemmDesc| compact_projection(&g, 0x10de, "Vulkan", POINTWISE.workgroup_bytes());
+        assert_eq!(tile(d.clone()), Some(NARROW));
+        assert_eq!(tile(GemmDesc { n: 128, k: 64, m: 64, ..d.clone() }), Some(NARROW));
+        assert_eq!(compact_projection(&d, 0x10de, "Vulkan", NARROW.workgroup_bytes() - 1), None);
+        for other in [
+            GemmDesc { n: 124, ..d.clone() },
+            GemmDesc { n: 399, ..d.clone() },
+            GemmDesc { n: 404, ..d.clone() },
+            GemmDesc { m: 80, ..d.clone() },
+            GemmDesc { k: 80, ..d.clone() },
+            GemmDesc { batch: (2, 1), ..d.clone() },
+            GemmDesc { bias: GemmBias::None, ..d.clone() },
+            GemmDesc { act: UnaryOp::Relu, ..d.clone() },
+        ] {
+            assert_eq!(tile(other), None);
+        }
+        let silu = GemmDesc { act: UnaryOp::Silu, m: 256, k: 512, ..d };
+        assert_eq!(tile(silu.clone()), Some(NARROW));
+        assert_eq!(tile(GemmDesc { n: 404, ..silu.clone() }), Some(POINTWISE));
+        assert_eq!(tile(GemmDesc { k: 544, ..silu.clone() }), Some(POINTWISE));
+        assert_eq!(tile(GemmDesc { m: 288, ..silu }), Some(POINTWISE));
     }
 }
