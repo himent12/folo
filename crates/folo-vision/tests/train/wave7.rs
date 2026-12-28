@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use crate::common::{
     assert_ckpts_eq, assert_close_scale, assert_frontier_v2_gauge_norm_and_fuse, assert_gauge_norms_lifted,
-    cpu_tiny_train_cfg, f32s, frontier_v2_gauge_fixture, gauge_channel_norms, gpu_dev, gpu_lock,
+    close_slice, cpu_tiny_train_cfg, f32s, frontier_v2_gauge_fixture, gauge_channel_norms, gpu_dev, gpu_lock,
     log_messages, max_abs_diff, on_dev, save_v1_weights, shapes_cfg, synth_train_data, train_opts,
 };
 use crate::resume;
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor};
+use folo_core::{DType, Device, Tensor};
 use folo_data::Split;
 use folo_nn::Module;
 use folo_nn::io::ModelConfig;
@@ -20,8 +20,8 @@ use folo_vision::assign::{TalConfig, assign, nwd_box, nwd_lambda};
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::make_anchors;
 use folo_vision::loss::distill::{
-    DistillConfig, DistillTargets, TeacherView, distill_loss_fused_with_context, distill_loss_with_context,
-    gt_verify_weights_cpu,
+    DistillConfig, DistillTargets, TeacherView, distill_loss_fused_device, distill_loss_fused_with_context,
+    distill_loss_with_context, gt_verify_weights_cpu,
 };
 use folo_vision::loss::{
     DistillAssignment, ImageTargets, LossConfig, assign_batch, assign_batch_device, detection_loss,
@@ -181,6 +181,86 @@ fn wave7_math_mal_nwd_bckd_eps_free_and_floor_gauge_norm() {
     assert_close_scale(&f32s(&after.box_raw), &f32s(&before.box_raw), 1e-4, 1e-4, "gauge box");
     assert_close_scale(&f32s(&after.cls_raw), &f32s(&before.cls_raw), 1e-4, 1e-4, "gauge cls");
     assert_gauge_norms_lifted(&before_n, &after_n, "v1 gauge");
+}
+
+#[test]
+fn gt_verified_dfl_only_backpropagates_at_improved_positives() {
+    // One row of cells. Anchor 0 is unassigned, 1 passes, 2 has zero target score, 3 has teacher
+    // IoU exactly 0.50 (double-width GT), 4 improves by only ~0.015, and 5 is its own teacher.
+    let anchors = make_anchors(16, 96, &[16], 0.5);
+    let targets = [ImageTargets {
+        boxes: vec![
+            Xyxy::new(16., 0., 32., 16.),
+            Xyxy::new(32., 0., 48., 16.),
+            Xyxy::new(40., 0., 72., 16.),
+            Xyxy::new(64., 0., 80., 16.),
+            Xyxy::new(80., 0., 96., 16.),
+        ],
+        labels: vec![0; 5],
+        weights: Some(vec![1., 0., 1., 1., 1.]),
+    }];
+    let loss = LossConfig { reg_max: 2, pseudo_weight_gamma: 1., ..Default::default() };
+    // Each side has logits [0, x], so its decoded distance is sigmoid(x) cells.
+    let boxes = |x: [f32; 6]| Tensor::from_vec([[0.; 6], x].concat().repeat(4), [1, 8, 6]).unwrap();
+    let small = -3f32.ln();
+    let student = boxes([small, small, small, small, -0.015625, 0.]);
+    let teacher = boxes([0., 0.5, 0.5, 0., 0., 0.]);
+    let cls = Tensor::zeros([1, 1, 6]);
+    let asg = assign_batch(&student, &cls, &anchors, &targets, &loss).unwrap();
+    assert_eq!(asg.anchor, [1, 2, 3, 4, 5]);
+    assert_eq!(asg.score[1], 0.);
+    assert_eq!(asg.score.iter().filter(|&&s| s > 0.).count(), 4);
+    let n = asg.target_score_sum() as f32;
+    assert!(n > 1.);
+
+    // At anchor 1 the student's square lies inside the unit GT, which lies inside the teacher's.
+    // The four identical sides cancel the KL average's /4, but each logit gradient retains it.
+    let p = 0.25;
+    let q = 1. / (1. + (-0.5f32).exp());
+    let weight = 1. / (4. * q * q) - 4. * p * p;
+    let kl = q * (q / p).ln() + (1. - q) * ((1. - q) / (1. - p)).ln();
+    let weights = gt_verify_weights_cpu(&student, &teacher, &anchors, &asg, 2).unwrap();
+    close_slice(&f32s(&weights), &[0., weight, 0., 0., 0., 0.], 0., 1e-5, "verification weights");
+    let cfg = DistillConfig {
+        cls_gain: 0.,
+        dfl_gain: 1.,
+        temperature: 1.,
+        gt_verify: true,
+        ..DistillConfig::new("t")
+    };
+    let dt = DistillTargets::new(&TeacherView::new(&teacher, &cls, 2, cfg.temperature).unwrap()).unwrap();
+    let sb = student.detach().requires_grad_();
+    let cpu = distill_loss_with_context(&sb, &cls, &dt, n, &cfg, Some(&asg), Some(&weights)).unwrap();
+    let grad = |total: &Tensor, bx: &Tensor| f32s(total.backward().unwrap().get(bx).unwrap());
+    let cpu_grad = grad(&cpu.total, &sb);
+    let g = weight * (q - p) / (4. * n);
+    // Per-bin rows in anchor order. Zero absolute tolerance requires exactly zero off anchor 1.
+    let side = [[0., g, 0., 0., 0., 0.], [0., -g, 0., 0., 0., 0.]].concat();
+    close_slice(&cpu_grad, &side.repeat(4), 0., 1e-5, "student box gradient");
+    close_slice(&[cpu.dfl, f32s(&cpu.total)[0]], &[weight * kl / n; 2], 0., 1e-5, "verified DFL");
+
+    let _lock = gpu_lock();
+    let Some(dev) = gpu_dev() else { return };
+    let (bx, cl) = (on_dev(&student, dev), on_dev(&cls, dev));
+    let (sup, assignment) = detection_loss_for_distill(&bx, &cl, &anchors, &targets, &loss, true).unwrap();
+    let Some(DistillAssignment::Device(da)) = assignment else { panic!("expected device assignment") };
+    close_slice(&[sup.target_score_sum], &[n], 0., 1e-5, "target score sum");
+    let inv = on_dev(&Tensor::scalar(n.recip()), dev);
+    for dtype in [DType::F32, DType::F16] {
+        // Both teacher heads are exactly representable in f16. The fused kernels unpack them as f32.
+        let tb = on_dev(&teacher.to_dtype(dtype).unwrap(), dev);
+        let tc = on_dev(&cls.to_dtype(dtype).unwrap(), dev);
+        let bg = bx.detach().requires_grad_();
+        let fused = distill_loss_fused_with_context(&bg, &cl, &tb, &tc, n, &cfg, Some(&da)).unwrap();
+        let (total, stats) = distill_loss_fused_device(&bg, &cl, &tb, &tc, &inv, &cfg, Some(&da)).unwrap();
+        for (mode, dfl, total) in
+            [("fused", fused.dfl, &fused.total), ("device", f32s(&stats)[1] / n, &total)]
+        {
+            let tag = format!("{mode} {dtype}");
+            close_slice(&[dfl, f32s(total)[0]], &[cpu.dfl; 2], 0., 1e-4, &format!("{tag} DFL"));
+            close_slice(&grad(total, &bg), &cpu_grad, 0., 1e-4, &format!("{tag} gradient"));
+        }
+    }
 }
 
 #[test]
