@@ -201,12 +201,11 @@ fn assert_overflow_dets(got: &[Detection], want: &[Detection]) {
 }
 
 #[test]
-#[should_panic(expected = "unmatched detection")]
-fn overflow_parity_rejects_duplicate_matches() {
+fn overflow_parity_accepts_ties_but_rejects_duplicate_matches() {
     let a = Detection { class: 1, score: 0.5, ..Default::default() };
     let b = Detection { class: 2, ..a };
     assert_overflow_dets(&[b, a], &[a, b]);
-    assert_overflow_dets(&[b, b], &[a, b]);
+    assert!(std::panic::catch_unwind(|| assert_overflow_dets(&[b, b], &[a, b])).is_err());
 }
 
 #[test]
@@ -442,6 +441,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let dp = bat.decode_branch_detections(&fp, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
     bat.set_plans_enabled(false);
     let de = bat.decode_branch_detections(&fp, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+    assert_eq!((dp.len(), de.len()), (16, 16));
     for (p, e) in dp.iter().zip(&de) {
         assert_dets_close(p, e, 1e-4, 1e-3, "nano b16");
     }

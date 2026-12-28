@@ -206,32 +206,26 @@ fn bench_bridge_loops(dev: Device) {
     println!("\n=== 2. Looped Bidirectional Equilibrium Bridge (Nano 64x64, GPU F32) ===");
     let _ng = no_grad();
     let model = build_nano_model([64, 64], dev, DType::F32, 2317, false);
-    let inputs = RolloutInputs::new([64, 64], dev, DType::F32, 77);
-    let (z0, t0, tau) = (
-        Tensor::zeros_with([1, 3, 64, 64], DType::F32, dev).unwrap(),
-        Tensor::zeros_with([1], DType::F32, dev).unwrap(),
-        Tensor::zeros_with([1], DType::F32, dev).unwrap(),
-    );
-    let pctx = model.extract_perception_context(&inputs.context).unwrap();
+    let mut rng = Rng::seed(77);
+    let ctx =
+        Tensor::randn([1, 9, 64, 64], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
+    let z0 = Tensor::zeros_with([1, 3, 64, 64], DType::F32, dev).unwrap();
+    let t0 = Tensor::zeros_with([1], DType::F32, dev).unwrap();
+    let tau = Tensor::zeros_with([1], DType::F32, dev).unwrap();
+    let act = Tensor::from_slice(&[0u32, 1, 2], [1, 3]).unwrap().to_device(dev).unwrap();
+    let mem = Tensor::randn([1, 16, 8, 8], 0.0, 0.25, &mut rng).to_device(dev).unwrap();
+    let pctx = model.extract_perception_context(&ctx).unwrap();
+
     let mut prev_n3: Option<Tensor> = None;
     for loops in [1usize, 2, 3] {
-        let run = || {
-            model
-                .refine_bridge_equilibrium_with_loops(
-                    &pctx,
-                    &z0,
-                    &inputs.context,
-                    &t0,
-                    &tau,
-                    &inputs.action,
-                    Some(&inputs.memory),
-                    loops,
-                )
-                .unwrap()
-        };
-        let out = run();
+        // Warmup
+        let out = model
+            .refine_bridge_equilibrium_with_loops(&pctx, &z0, &ctx, &t0, &tau, &act, Some(&mem), loops)
+            .unwrap();
         let ms = measure_ms(dev, 0, 10, |_| {
-            let _ = run();
+            let _ = model
+                .refine_bridge_equilibrium_with_loops(&pctx, &z0, &ctx, &t0, &tau, &act, Some(&mem), loops)
+                .unwrap();
         });
         let delta_prev = prev_n3.as_ref().map_or(0.0, |p| max_diff(&out.neck.n3, p));
         let delta_raw = max_diff(&out.neck.n3, &pctx.n3);
