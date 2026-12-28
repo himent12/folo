@@ -36,9 +36,17 @@ pub(crate) enum TrainFlags<'a> {
 }
 
 impl TrainFlags<'_> {
-    delegate_methods! {
-        pub(crate) fn includes(&self, id: &str) -> bool => match self { Self::All => true, Self::Explicit(ids) => ids.iter().any(|k| k == id) };
-        pub(crate) fn set<T>(&self, id: &str, slot: &mut T, value: T) => if self.includes(id) { *slot = value; };
+    pub(crate) fn includes(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Explicit(ids) => ids.iter().any(|k| k == id),
+        }
+    }
+
+    pub(crate) fn set<T>(&self, id: &str, slot: &mut T, value: T) {
+        if self.includes(id) {
+            *slot = value;
+        }
     }
 }
 
@@ -325,9 +333,10 @@ fn read_resume_config(ckpt: &Path) -> Result<WorldTrainConfig, CliError> {
         .map_err(|e| rt_err("invalid_weights", format!("invalid checkpoint training config: {e}")))
 }
 
-delegate_methods! {
-    fn apply_resume_self_forcing(saved: &mut f32, requested: f32) => if !(*saved == 0.0 && requested == 0.0) { *saved = normalize_zero(requested); };
-    pub(super) fn claim_output(dir: Option<&Path>, resume: Option<&Path>) -> Result<Option<RunClaim>, CliError> => match dir { Some(d) => { check_out_dir_safety(d, resume)?; claim_run_dir(d).map(Some) } None => Ok(None) };
+fn apply_resume_self_forcing(saved: &mut f32, requested: f32) {
+    if !(*saved == 0.0 && requested == 0.0) {
+        *saved = normalize_zero(requested);
+    }
 }
 
 fn build_flip_augment(train_ds: &dyn WorldDataset) -> Result<SequenceAugmentConfig, CliError> {
@@ -441,6 +450,16 @@ fn build_train_config(
     cfg.device = device;
     cfg.save_dir = args.out.clone();
     Ok(cfg)
+}
+
+pub(super) fn claim_output(dir: Option<&Path>, resume: Option<&Path>) -> Result<Option<RunClaim>, CliError> {
+    match dir {
+        Some(d) => {
+            check_out_dir_safety(d, resume)?;
+            claim_run_dir(d).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn check_out_dir_safety(dir: &Path, resume_ckpt: Option<&Path>) -> Result<(), CliError> {

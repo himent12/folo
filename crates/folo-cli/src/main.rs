@@ -1,22 +1,6 @@
 //! The `folo` command-line tool (`docs/CLI.md`): parses args, dispatches subcommands, and initializes caches.
 
 // Keep error construction on the failing path, including formatting dynamic flag values.
-macro_rules! delegate_methods {
-    () => {};
-    ($(#[$meta:meta])* $vis:vis const fn $m:ident $(<$($g:ident $(: $b:path)?),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis const fn $m $(<$($g $(: $b)?),+>)? ($($args)*) $(-> $r)? { $body }
-        delegate_methods! { $($rest)* }
-    };
-    ($(#[$meta:meta])* $vis:vis async fn $m:ident $(<$($g:ident $(: $b:path)?),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis async fn $m $(<$($g $(: $b)?),+>)? ($($args)*) $(-> $r)? { $body }
-        delegate_methods! { $($rest)* }
-    };
-    ($(#[$meta:meta])* $vis:vis fn $m:ident $(<$($g:ident $(: $b:path)?),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis fn $m $(<$($g $(: $b)?),+>)? ($($args)*) $(-> $r)? { $body }
-        delegate_methods! { $($rest)* }
-    };
-}
-
 macro_rules! invalid_if {
     ($condition:expr, $($message:tt)+) => {
         if $condition {
@@ -86,11 +70,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-delegate_methods! {
-    pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> => m.ids().filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)).map(|id| id.to_string()).collect();
-    fn names_mcp(args: &[OsString]) -> bool => subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp");
-    /// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
-    pub(crate) fn default_data_dir() -> PathBuf => folo_api::weights::home_dir();
+pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> {
+    m.ids()
+        .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
+        .map(|id| id.to_string())
+        .collect()
 }
 
 fn parse() -> Result<Cli, clap::Error> {
@@ -120,6 +104,10 @@ fn parse() -> Result<Cli, clap::Error> {
         _ => {}
     }
     Ok(cli)
+}
+
+fn names_mcp(args: &[OsString]) -> bool {
+    subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp")
 }
 
 fn subcommand_token<'a>(root: &clap::Command, args: &'a [OsString]) -> Option<&'a OsStr> {
@@ -289,6 +277,11 @@ fn init_caches() {
     };
     folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
     folo_data::set_scan_cache_dir(Some(dir.join("scan")));
+}
+
+/// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
+pub(crate) fn default_data_dir() -> PathBuf {
+    folo_api::weights::home_dir()
 }
 
 /// `--data-dir` (else [`default_data_dir`]), refused when it exists and is not a folder.
@@ -582,7 +575,11 @@ mod tests {
         macro_rules! check {
             ($cmd:expr => $( $arg:literal . $field:literal == $want:tt ),* $(,)?) => {{
                 let cmd = $cmd;
-                $( assert_eq!(find_arg(cmd, $arg)[$field], json!($want), "{} {}.{}", cmd["path"], $arg, $field); )*
+                $(
+                    assert_eq!(
+                        find_arg(cmd, $arg)[$field], json!($want), "{} {}.{}", cmd["path"], $arg, $field
+                    );
+                )*
             }};
         }
         let find_pv = |cmd: &Value, arg: &str, val: &str| {
@@ -595,7 +592,11 @@ mod tests {
                 .clone()
         };
         let train = describe_path(&["train"]);
-        check!(&train => "model"."aliases" == ["--arch"], "model"."conflicts_with" == ["--weights"], "weights"."conflicts_with" == ["--model"]);
+        check!(&train =>
+            "model"."aliases" == ["--arch"],
+            "model"."conflicts_with" == ["--weights"],
+            "weights"."conflicts_with" == ["--model"],
+        );
         assert_eq!(find_pv(&train, "head", "o2o")["aliases"], json!(["end2end"]));
         assert_eq!(
             train["groups"],
@@ -603,13 +604,20 @@ mod tests {
         );
 
         let val = describe_path(&["val"]);
-        check!(&val => "half"."conflicts_with" == ["--precision"], "precision"."conflicts_with" == ["--half"]);
+        check!(&val =>
+            "half"."conflicts_with" == ["--precision"],
+            "precision"."conflicts_with" == ["--half"],
+        );
         assert_eq!(val["groups"], json!([]));
 
         let serve = describe_path(&["serve"]);
         check!(&serve =>
-            "tls_cert"."type" == "path", "tls_cert"."env" == "FOLO_TLS_CERT", "tls_cert"."requires" == ["--tls-key"],
-            "tls_key"."type" == "path", "tls_key"."env" == "FOLO_TLS_KEY", "tls_key"."requires" == ["--tls-cert"],
+            "tls_cert"."type" == "path",
+            "tls_cert"."env" == "FOLO_TLS_CERT",
+            "tls_cert"."requires" == ["--tls-key"],
+            "tls_key"."type" == "path",
+            "tls_key"."env" == "FOLO_TLS_KEY",
+            "tls_key"."requires" == ["--tls-cert"],
             "host"."requires" == [], "port"."bounds" == { "minimum": 0, "maximum": 65535 },
         );
         assert!(find_arg(&serve, "port")["help"].as_str().unwrap().contains("[0..=65535]"));
@@ -617,7 +625,9 @@ mod tests {
         let mcp = describe_path(&["mcp"]);
         check!(&mcp =>
             "server"."env" == "FOLO_SERVER", "server"."conflicts_with" == ["--mock"],
-            "tls_ca"."type" == "path", "tls_ca"."env" == "FOLO_TLS_CA", "tls_ca"."conflicts_with" == ["--mock"],
+            "tls_ca"."type" == "path",
+            "tls_ca"."env" == "FOLO_TLS_CA",
+            "tls_ca"."conflicts_with" == ["--mock"],
             "mock"."conflicts_with" == ["--server", "--tls-ca"],
         );
 
@@ -631,7 +641,8 @@ mod tests {
             "data"."conflicts_with" == ["--dataset", "--generated", "--label-job"],
             "label_job"."conflicts_with" == ["--data", "--dataset", "--generated", "--split"],
             "generated"."conflicts_with" == ["--data", "--dataset", "--label-job", "--split"],
-            "split"."conflicts_with" == ["--generated", "--label-job"], "generated"."aliases" == ["--synthetic"],
+            "split"."conflicts_with" == ["--generated", "--label-job"],
+            "generated"."aliases" == ["--synthetic"],
         );
 
         assert_eq!(
@@ -650,7 +661,10 @@ mod tests {
             ));
         let via_alias = describe::describe(&synthetic, &["verify".into()], false).unwrap();
         assert_eq!((&via_alias["name"], &via_alias["aliases"]), (&json!("check"), &json!(["verify"])));
-        check!(&via_alias => "fast"."aliases" == ["-f"], "fast"."bounds" == null);
+        check!(&via_alias =>
+            "fast"."aliases" == ["-f"],
+            "fast"."bounds" == null,
+        );
     }
 
     #[test]

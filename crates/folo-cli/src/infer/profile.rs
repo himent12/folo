@@ -15,11 +15,16 @@ use crate::output::{CliError, Out};
 
 use super::{check_pos, check_unit, invalid_config, open_model};
 
-delegate_methods! {
-    /// A positive flag, its explicit negative counterpart, or no override.
-    pub(super) fn toggle(on: bool, off: bool) -> Option<bool> => on.then_some(true).or_else(|| off.then_some(false));
-    pub(super) fn check_budget_ms(command: &str, v: f64) -> Result<(), CliError> => bounds::POSITIVE_FLOAT.contains_f64(v).then_some(()).ok_or_else(|| invalid_config(command, format!("--budget-ms must be finite and > 0, got {v}")));
-    pub(super) fn print_effective_human(out: Out, eff: &EffectiveInference) => { out.human(format_effective_line(eff)); out.human_lines(eff.notes.iter().map(|n| format!("note: {n}"))); };
+/// A positive flag, its explicit negative counterpart, or no override.
+pub(super) fn toggle(on: bool, off: bool) -> Option<bool> {
+    on.then_some(true).or_else(|| off.then_some(false))
+}
+
+pub(super) fn check_budget_ms(command: &str, v: f64) -> Result<(), CliError> {
+    bounds::POSITIVE_FLOAT
+        .contains_f64(v)
+        .then_some(())
+        .ok_or_else(|| invalid_config(command, format!("--budget-ms must be finite and > 0, got {v}")))
 }
 
 fn check_profile_args(args: &ProfileArgs) -> Result<(), CliError> {
@@ -76,6 +81,11 @@ pub(super) fn format_effective_line(eff: &EffectiveInference) -> String {
         line.push_str(&format!(" [overrides: {}]", eff.overrides.join(", ")));
     }
     line
+}
+
+pub(super) fn print_effective_human(out: Out, eff: &EffectiveInference) {
+    out.human(format_effective_line(eff));
+    out.human_lines(eff.notes.iter().map(|n| format!("note: {n}")));
 }
 
 fn format_budget_ms(budget: f64) -> String {

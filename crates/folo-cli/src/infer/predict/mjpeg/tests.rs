@@ -151,7 +151,7 @@ fn parser_handles_prefixed_boundary_header_limits_lwsp_and_errors() {
     let mut p = mk_cur(&wire, "--cam", 1024 * 1024);
     assert_eq!((p.next_frame_bytes().unwrap(), p.next_frame_bytes().unwrap()), (Some(j1.clone()), None));
 
-    // Error cases: frame size limit, Content-Length limit, truncation, wrong boundary, bad/huge Content-Length.
+    // Exercise limits, truncation, the wrong boundary and invalid Content-Length values.
     for (input, boundary, max, code, needle) in [
         (wire.as_slice(), "--cam", 32, "payload_too_large", ""),
         (b"--cam\r\nContent-Length: 999999\r\n\r\nabc".as_slice(), "cam", 64, "payload_too_large", ""),

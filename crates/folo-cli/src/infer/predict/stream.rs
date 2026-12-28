@@ -22,11 +22,20 @@ use super::{PredictSession, format_boxes_json, image_line, save_frame};
 
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
-delegate_methods! {
-    /// Shared HTTP read and video probe timeout.
-    pub(super) fn stream_timeout() -> Duration => Duration::from_millis(std::env::var("FOLO_STREAM_TIMEOUT_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(15_000));
-    /// Read a positive per-frame size cap, ignoring invalid overrides.
-    pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize => std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default);
+/// Shared HTTP read and video probe timeout.
+pub(super) fn stream_timeout() -> Duration {
+    Duration::from_millis(
+        std::env::var("FOLO_STREAM_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(15_000),
+    )
+}
+
+/// Read a positive per-frame size cap, ignoring invalid overrides.
+pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default)
 }
 
 /// Payload delivered by a [`FrameSource`].
@@ -157,8 +166,8 @@ impl InterruptibleReader {
         }
     }
 
-    delegate_methods! {
-        fn source_fps(&self) -> Option<f64> => self.source_fps;
+    fn source_fps(&self) -> Option<f64> {
+        self.source_fps
     }
 
     fn next(&self, pixels: Vec<u8>, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
@@ -234,9 +243,8 @@ struct BoundedTrackCounter {
 }
 
 impl BoundedTrackCounter {
-    delegate_methods! {
-        fn reset_clip(&mut self) => self.live_in_clip.clear();
-        fn total(&self) -> usize => self.total;
+    fn reset_clip(&mut self) {
+        self.live_in_clip.clear()
     }
 
     fn record(&mut self, frame_id: u64, track_buffer: u32, active: &[folo_vision::TrackedDetection]) {
@@ -247,6 +255,10 @@ impl BoundedTrackCounter {
         }
         let retain_after = frame_id.saturating_sub(u64::from(track_buffer).saturating_add(1));
         self.live_in_clip.retain(|_, &mut seen_at| seen_at >= retain_after);
+    }
+
+    fn total(&self) -> usize {
+        self.total
     }
 }
 

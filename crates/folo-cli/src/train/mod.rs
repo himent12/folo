@@ -95,15 +95,12 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-delegate_methods! {
-    /// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
-    fn checkpoint_uses_amp(ckpt: &Path) -> bool => folo_nn::io::ModelFile::open(ckpt).ok().and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool())) == Some(true);
-    /// `p` made absolute (so a resume from another folder finds the dataset).
-    fn absolute(p: &str) -> String => std::path::absolute(p).map_or_else(|_| p.to_string(), json::path);
-    /// `distill.teacher` of a single teacher entry `t`: an existing file made absolute, else `t` as given.
-    pub(super) fn teacher_setting(t: &str) -> String => if Path::new(t).is_file() { absolute(t) } else { t.to_string() };
-    /// Validates and normalizes `--teacher` for `distill.teacher`.
-    #[cfg(test)] pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> => resolve_teacher_setting_with_count(t).map(|(s, _)| s);
+/// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
+fn checkpoint_uses_amp(ckpt: &Path) -> bool {
+    folo_nn::io::ModelFile::open(ckpt)
+        .ok()
+        .and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool()))
+        == Some(true)
 }
 
 /// Removes the folder of a new run that failed before writing any checkpoint or step snapshot.
@@ -283,6 +280,24 @@ pub(super) fn finalize_distill_after_sets(
         }
     }
     Ok(())
+}
+
+/// `p` made absolute (so a resume from another folder finds the dataset).
+fn absolute(p: &str) -> String {
+    std::path::absolute(p).map_or_else(|_| p.to_string(), json::path)
+}
+
+/// `distill.teacher` of a single teacher entry `t`: an existing file made absolute, else `t` as given.
+pub(super) fn teacher_setting(t: &str) -> String {
+    if Path::new(t).is_file() { absolute(t) } else { t.to_string() }
+}
+
+/// Validates and normalizes `--teacher` for `distill.teacher`: a single `.folo` file (even with a
+/// comma in its filename), a single published name, or a comma-separated list of `.folo` files /
+/// published names for multi-teacher ensembling.
+#[cfg(test)]
+pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
+    resolve_teacher_setting_with_count(t).map(|(s, _)| s)
 }
 
 pub(super) fn resolve_teacher_setting_with_count(t: &str) -> Result<(String, usize), CliError> {

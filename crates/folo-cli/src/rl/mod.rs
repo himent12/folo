@@ -107,19 +107,15 @@ impl Drop for RlBackend {
 }
 
 impl RlBackend {
-    delegate_methods! {
-        fn is_remote(&self) -> bool => matches!(self, Self::Http { .. });
-        fn local_data_dir(&self) -> Option<&Path> => match self { Self::Local { data_dir, .. } => Some(data_dir), Self::Http { .. } => None };
-        fn list_agents(&self) -> Result<Vec<LabelAgent>, CliError> => self.call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s));
-        fn list_base_models(&self) -> Result<Vec<RlBaseModel>, CliError> => self.call(|c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models), |s, rl| rl.list_base_models(s));
-        fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel, CliError> => self.call_with(req, |c, r| c.post("/rl/base-models", &r), |_, rl, r| rl.register_base_model(r));
-        fn get_env(&self, id: &str) -> Result<RlEnv, CliError> => self.call(|c| c.get(&format!("/rl/envs/{}", encode(id))), |_, rl| rl.get_env(id));
-        fn generate_envs(&self, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse, CliError> => self.call_with(req, |c, r| c.post("/rl/envs/generate", &r), |s, rl, r| rl.generate_envs(s, r));
-        fn list_runs(&self) -> Result<Vec<RlRun>, CliError> => self.call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs());
-        fn create_run(&self, config: RlRunConfig) -> Result<RlRun, CliError> => self.call_with(config, |c, r| c.post("/rl/runs", &r), |s, rl, r| rl.create_run(s, r));
-        fn get_run(&self, id: &str) -> Result<RlRun, CliError> => self.call(|c| c.get(&format!("/rl/runs/{}", encode(id))), |_, rl| rl.get_run(id));
-        fn stop_run(&self, id: &str) -> Result<RlRun, CliError> => self.call(|c| c.post_empty(&format!("/rl/runs/{}/stop", encode(id))), |_, rl| rl.stop_run(id));
-        fn list_policies(&self) -> Result<Vec<RlPolicy>, CliError> => self.call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies());
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Http { .. })
+    }
+
+    fn local_data_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Local { data_dir, .. } => Some(data_dir),
+            Self::Http { .. } => None,
+        }
     }
 
     fn call<T>(
@@ -145,6 +141,18 @@ impl RlBackend {
         }
     }
 
+    fn list_agents(&self) -> Result<Vec<LabelAgent>, CliError> {
+        self.call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s))
+    }
+
+    fn list_base_models(&self) -> Result<Vec<RlBaseModel>, CliError> {
+        self.call(|c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models), |s, rl| rl.list_base_models(s))
+    }
+
+    fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel, CliError> {
+        self.call_with(req, |c, r| c.post("/rl/base-models", &r), |_, rl, r| rl.register_base_model(r))
+    }
+
     fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>, CliError> {
         self.call(
             |c| {
@@ -166,6 +174,34 @@ impl RlBackend {
             },
             |_, rl| rl.list_envs(filter),
         )
+    }
+
+    fn get_env(&self, id: &str) -> Result<RlEnv, CliError> {
+        self.call(|c| c.get(&format!("/rl/envs/{}", encode(id))), |_, rl| rl.get_env(id))
+    }
+
+    fn generate_envs(&self, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse, CliError> {
+        self.call_with(req, |c, r| c.post("/rl/envs/generate", &r), |s, rl, r| rl.generate_envs(s, r))
+    }
+
+    fn list_runs(&self) -> Result<Vec<RlRun>, CliError> {
+        self.call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs())
+    }
+
+    fn create_run(&self, config: RlRunConfig) -> Result<RlRun, CliError> {
+        self.call_with(config, |c, r| c.post("/rl/runs", &r), |s, rl, r| rl.create_run(s, r))
+    }
+
+    fn get_run(&self, id: &str) -> Result<RlRun, CliError> {
+        self.call(|c| c.get(&format!("/rl/runs/{}", encode(id))), |_, rl| rl.get_run(id))
+    }
+
+    fn stop_run(&self, id: &str) -> Result<RlRun, CliError> {
+        self.call(|c| c.post_empty(&format!("/rl/runs/{}/stop", encode(id))), |_, rl| rl.stop_run(id))
+    }
+
+    fn list_policies(&self) -> Result<Vec<RlPolicy>, CliError> {
+        self.call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies())
     }
 }
 
@@ -417,11 +453,20 @@ fn resolve_base_model(backend: &RlBackend, base: &str) -> Result<String, CliErro
     Ok(trimmed.to_string())
 }
 
-delegate_methods! {
-    fn normalize_path(path: &Path, remote: bool) -> Result<String, CliError> => Ok(crate::label::paths(&[path.to_string_lossy().to_string()], remote)?.remove(0));
-    fn store_error(e: folo_server::error::Error) -> CliError => cli_store_error(e, "see `folo rl --help`");
-    fn client_error(e: folo_client::Error) -> CliError => map_api_body_error(e.error.code, e.error.message, e.error.hint, "see `folo rl --help`");
-    fn usage(message: impl Into<String>) -> CliError => usage_err(message).hint("see `folo rl --help`");
+fn normalize_path(path: &Path, remote: bool) -> Result<String, CliError> {
+    Ok(crate::label::paths(&[path.to_string_lossy().to_string()], remote)?.remove(0))
+}
+
+fn store_error(e: folo_server::error::Error) -> CliError {
+    cli_store_error(e, "see `folo rl --help`")
+}
+
+fn client_error(e: folo_client::Error) -> CliError {
+    map_api_body_error(e.error.code, e.error.message, e.error.hint, "see `folo rl --help`")
+}
+
+fn usage(message: impl Into<String>) -> CliError {
+    usage_err(message).hint("see `folo rl --help`")
 }
 
 #[cfg(test)]

@@ -231,7 +231,10 @@ fn architectures() -> Vec<Value> {
         .flat_map(|(family, lookup)| {
             ["n", "s", "m", "l", "x"].into_iter().filter_map(move |scale| {
                 let (depth, width, max_channels) = lookup(scale)?;
-                Some(json!({ "arch": format!("{family}-{scale}"), "family": family, "scale": scale, "depth": depth, "width": width, "max_channels": max_channels }))
+                Some(json!({
+                    "arch": format!("{family}-{scale}"), "family": family, "scale": scale,
+                    "depth": depth, "width": width, "max_channels": max_channels,
+                }))
             })
         })
         .collect()

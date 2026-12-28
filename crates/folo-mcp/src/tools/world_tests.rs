@@ -25,11 +25,21 @@ use crate::test_support::{
 use crate::tools::find;
 use crate::tools::world::{MAX_INLINE_WORLD_IMAGE_BYTES, sum_finite_rewards};
 
-crate::delegate_methods! {
-    fn tiny_store(root: &std::path::Path) -> Arc<folo_server::RealStore> => Arc::new(folo_server::RealStore::open(root.to_path_buf()).device("cpu").tiny_world_scale(true));
-    fn env_init(env: &str, seed: u64) -> Value => json!({ "kind": "env_seed", "env": env, "seed": seed });
-    async fn train_tiny(s: &FoloMcp, ds_id: &str, name: &str, extra: Value) -> Value => call_ok(s, "world_train", json_merge(json!({ "dataset_id": ds_id, "name": name, "epochs": 1, "batch": 4, "imgsz": 32, "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu", "wait": true, "wait_seconds": 50 }), extra)).await;
-    fn write_tiny_world_ds(dir: &std::path::Path, seed: u64) => { write_world_synth(&WorldSynthConfig { environment: "arena".into(), episodes: 3, val_fraction: 0.34, resolution: [32, 32], max_steps: 6, codec: FrameCodec::RawRgb24, seed, ..WorldSynthConfig::default() }, dir).unwrap(); };
+fn tiny_store(root: &std::path::Path) -> Arc<folo_server::RealStore> {
+    Arc::new(folo_server::RealStore::open(root.to_path_buf()).device("cpu").tiny_world_scale(true))
+}
+
+fn env_init(env: &str, seed: u64) -> Value {
+    json!({ "kind": "env_seed", "env": env, "seed": seed })
+}
+
+async fn train_tiny(s: &FoloMcp, ds_id: &str, name: &str, extra: Value) -> Value {
+    let args = json!({
+        "dataset_id": ds_id, "name": name, "epochs": 1, "batch": 4, "imgsz": 32,
+        "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1,
+        "device": "cpu", "wait": true, "wait_seconds": 50,
+    });
+    call_ok(s, "world_train", json_merge(args, extra)).await
 }
 
 async fn check_checkpoint(s: &FoloMcp, run_id: &str, checkpoint: &str, seed: u64, latent: bool) {
@@ -48,6 +58,23 @@ async fn check_checkpoint(s: &FoloMcp, run_id: &str, checkpoint: &str, seed: u64
     let step = call_ok(s, "world_step", json!({ "session_id": id, "action": 1, "denoise_steps": 1 })).await;
     assert_eq!(step["step"], 1);
     call_ok(s, "world_session_open", json!({ "close_session_id": id })).await;
+}
+
+fn write_tiny_world_ds(dir: &std::path::Path, seed: u64) {
+    write_world_synth(
+        &WorldSynthConfig {
+            environment: "arena".into(),
+            episodes: 3,
+            val_fraction: 0.34,
+            resolution: [32, 32],
+            max_steps: 6,
+            codec: FrameCodec::RawRgb24,
+            seed,
+            ..WorldSynthConfig::default()
+        },
+        dir,
+    )
+    .unwrap();
 }
 
 /// Shared 9-tool journey on `MockStore` (run both in-process and through loopback `HttpStore`).

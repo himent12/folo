@@ -51,16 +51,20 @@ pub fn run(cmd: CloudCommand, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-delegate_methods! {
-    fn open(dir: &CloudDirArgs) -> Result<Cloud, CliError> => Ok(Cloud::open(&crate::data_dir(dir.data_dir.clone())?));
-    pub(crate) fn api_error(e: folo_server::error::Error) -> CliError => { let err = CliError::new(ExitCode::of(&e.body.code), &e.body.code, e.body.message); match e.body.hint { Some(h) => err.hint(h), None => err } };
-    fn usage(message: impl Into<String>) -> CliError => usage_err(message).hint("see `folo cloud connect --help`");
-    fn check_secret_size(key: &str, label: &str, len: usize, exceed_verb: &str) -> Result<(), CliError> => if len as u64 > MAX_SECRET_BYTES { Err(usage(format!("--secret {key}: {label} {exceed_verb} the 1 MiB secret size limit"))) } else { Ok(()) };
-    fn or_dash(v: Option<String>) -> String => v.unwrap_or_else(|| "-".into());
-    fn usd(v: Option<f64>) -> String => or_dash(v.map(|v| format!("${v:.2}")));
-    fn field_word(f: &folo_api::CloudField) -> String => { let w = if f.secret { format!("{} (secret)", f.key) } else { f.key.clone() }; if f.required { w } else { format!("[{w}]") } };
-    fn memory(bytes: u64) -> String => if bytes == 0 { "-".into() } else { fmt_gib(bytes) };
-    fn connections_table(list: &[CloudConnection], out: Out) => out.human(connections_text(list));
+fn open(dir: &CloudDirArgs) -> Result<Cloud, CliError> {
+    Ok(Cloud::open(&crate::data_dir(dir.data_dir.clone())?))
+}
+
+pub(crate) fn api_error(e: folo_server::error::Error) -> CliError {
+    let err = CliError::new(ExitCode::of(&e.body.code), &e.body.code, e.body.message);
+    match e.body.hint {
+        Some(h) => err.hint(h),
+        None => err,
+    }
+}
+
+fn usage(message: impl Into<String>) -> CliError {
+    usage_err(message).hint("see `folo cloud connect --help`")
 }
 
 fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
@@ -71,6 +75,14 @@ fn pair<'a>(flag: &str, s: &'a str) -> Result<(&'a str, &'a str), CliError> {
             _ => usage(format!("{flag} takes KEY=VALUE, got `{s}`")),
         }
     })
+}
+
+fn check_secret_size(key: &str, label: &str, len: usize, exceed_verb: &str) -> Result<(), CliError> {
+    if len as u64 > MAX_SECRET_BYTES {
+        Err(usage(format!("--secret {key}: {label} {exceed_verb} the 1 MiB secret size limit")))
+    } else {
+        Ok(())
+    }
 }
 
 fn finalize_secret(key: &str, label: &str, raw: String, exceed_verb: &str) -> Result<String, CliError> {
@@ -176,8 +188,25 @@ fn table(header: &[&str], rows: Vec<Vec<String>>) -> String {
     out.join("\n")
 }
 
+fn or_dash(v: Option<String>) -> String {
+    v.unwrap_or_else(|| "-".into())
+}
+
+fn usd(v: Option<f64>) -> String {
+    or_dash(v.map(|v| format!("${v:.2}")))
+}
+
 fn word<T: Serialize>(v: T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+fn field_word(f: &folo_api::CloudField) -> String {
+    let w = if f.secret { format!("{} (secret)", f.key) } else { f.key.clone() };
+    if f.required { w } else { format!("[{w}]") }
+}
+
+fn memory(bytes: u64) -> String {
+    if bytes == 0 { "-".into() } else { fmt_gib(bytes) }
 }
 
 fn providers_table(providers: &[CloudProvider], out: Out) {
@@ -188,6 +217,10 @@ fn providers_table(providers: &[CloudProvider], out: Out) {
         })
         .collect();
     out.human(table(&["ID", "NAME", "FIELDS"], rows));
+}
+
+fn connections_table(list: &[CloudConnection], out: Out) {
+    out.human(connections_text(list))
 }
 
 fn connections_text(list: &[CloudConnection]) -> String {

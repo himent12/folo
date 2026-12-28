@@ -9,14 +9,6 @@ use crate::output::{CliError, ExitCode};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-delegate_methods! {
-    /// Creates `path`'s parent directory when non-empty.
-    pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> => match path.parent().filter(|p| !p.as_os_str().is_empty()) { Some(parent) => std::fs::create_dir_all(parent), None => Ok(()) };
-    /// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
-    #[cfg(test)] pub(crate) fn dir_names(dir: &Path) -> Vec<String> => { let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(); names.sort(); names };
-    fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> => create_temp_file_with(dir, skip_name, &NEXT_TEMP);
-}
-
 /// Create a unique temporary output and return its path and handle, skipping the reserved name.
 pub(crate) fn create_temp_file_with(
     dir: &Path,
@@ -36,6 +28,29 @@ pub(crate) fn create_temp_file_with(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Creates `path`'s parent directory when non-empty.
+pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => std::fs::create_dir_all(parent),
+        None => Ok(()),
+    }
+}
+
+/// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
+#[cfg(test)]
+pub(crate) fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn create_temp_file(dir: &Path, skip_name: Option<&str>) -> std::io::Result<(PathBuf, std::fs::File)> {
+    create_temp_file_with(dir, skip_name, &NEXT_TEMP)
 }
 
 /// An output file staged in a sibling temp file and published atomically without overwriting existing files.
@@ -96,11 +111,9 @@ impl OutputFile {
         Ok(out)
     }
 
-    delegate_methods! {
-        /// Path of the temporary file (for read-back verification after [`OutputFile::write_with`]).
-        pub(crate) fn tmp(&self) -> &Path => &self.tmp;
-        /// Writes `bytes` directly to the temporary file handle, syncs, and closes it.
-        pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CliError> => { let target = self.name(1); self.write_with(|w| w.write_all(bytes).map_err(|e| io_error(&target, e))) };
+    /// Path of the temporary file (for read-back verification after [`OutputFile::write_with`]).
+    pub(crate) fn tmp(&self) -> &Path {
+        &self.tmp
     }
 
     /// Writes through a 1 MiB `BufWriter`, flushes, `sync_all`s, and closes the handle before returning.
@@ -116,6 +129,12 @@ impl OutputFile {
         write(&mut w)?;
         let f = w.into_inner().map_err(|e| io_error(&target, e.into_error()))?;
         f.sync_all().map_err(|e| io_error(&target, e))
+    }
+
+    /// Writes `bytes` directly to the temporary file handle, syncs, and closes it.
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CliError> {
+        let target = self.name(1);
+        self.write_with(|w| w.write_all(bytes).map_err(|e| io_error(&target, e)))
     }
 
     /// Atomically publishes the temporary file under its final name.
@@ -163,9 +182,21 @@ fn check_target(command: &str, o: &Path, has_model: bool) -> Result<(), CliError
     }
 }
 
-delegate_methods! {
-    fn exists(command: &str, o: &Path, has_model: bool) -> CliError => CliError::new(ExitCode::Runtime, "output_exists", format!("{} exists; {command} never overwrites", folo_api::json::path(o))).hint(if has_model { "pass another --output, or leave it out for a free name next to --model" } else { "pass another --out path, or remove the existing file first" });
-    fn io_error(o: &Path, e: std::io::Error) -> CliError => CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {}: {e}", folo_api::json::path(o)));
+fn exists(command: &str, o: &Path, has_model: bool) -> CliError {
+    CliError::new(
+        ExitCode::Runtime,
+        "output_exists",
+        format!("{} exists; {command} never overwrites", folo_api::json::path(o)),
+    )
+    .hint(if has_model {
+        "pass another --output, or leave it out for a free name next to --model"
+    } else {
+        "pass another --out path, or remove the existing file first"
+    })
+}
+
+fn io_error(o: &Path, e: std::io::Error) -> CliError {
+    CliError::new(ExitCode::Runtime, "io_error", format!("cannot create {}: {e}", folo_api::json::path(o)))
 }
 
 /// Shared header fields extracted by `world inspect` and `omni export --info`.
@@ -220,17 +251,48 @@ pub(crate) fn write_folo_to_output(
     Ok((published, bytes))
 }
 
-delegate_methods! {
-    /// Write exported tensors atomically via [`OutputFile`], returning `(published_path, file_bytes)`.
-    pub(crate) fn write_exported_folo(command: &'static str, model_path: &Path, output_path: Option<PathBuf>, suffix: &'static str, fm: &folo_nn::io::FileMetadata, model: &dyn folo_nn::Module, dtype: folo_nn::io::FloatDType) -> Result<(PathBuf, u64), CliError> => write_folo_to_output(OutputFile::new(command, model_path, output_path, suffix, "folo")?, command, fm, model, dtype);
-    /// Move a loaded module to `device` (when non-CPU) and switch it to eval mode.
-    pub(crate) fn place_eval<M: folo_nn::Module>(model: &mut M, device: folo_core::Device, map_err: impl FnOnce(folo_nn::Error) -> CliError) -> Result<(), CliError> => { if !device.is_cpu() { model.to_device(device).map_err(map_err)?; } model.eval(); Ok(()) };
-    /// Build a capped `invalid_weights` runtime error with an actionable recovery hint.
-    pub(crate) fn invalid_weights_err(path: &Path, detail: &str, hint: &str) -> CliError => crate::bench::rt_err("invalid_weights", folo_api::codes::cap(&format!("{} {detail}", folo_api::json::path(path)), folo_api::codes::MAX_MESSAGE_CHARS)).hint(hint);
-    /// Maps `f16` / `f32` export choice to `(FloatDType, filename_suffix, format_name, dtype_str)`.
-    pub(crate) fn export_dtype_info(is_f16: bool) -> (folo_nn::io::FloatDType, &'static str, &'static str, &'static str) => if is_f16 { (folo_nn::io::FloatDType::F16, "-f16", "folo-f16", "f16") } else { (folo_nn::io::FloatDType::F32, "-f32", "folo-f32", "f32") };
-    /// Formats an action space description, falling back to `Debug` formatting of the config.
-    pub(crate) fn action_description(space: Option<&folo_data::world::ActionSpace>, fallback: &impl std::fmt::Debug) -> String => match space { Some(s) => crate::world::describe_action_space(s), None => format!("{fallback:?}") };
+/// Write exported tensors atomically via [`OutputFile`], returning `(published_path, file_bytes)`.
+pub(crate) fn write_exported_folo(
+    command: &'static str,
+    model_path: &Path,
+    output_path: Option<PathBuf>,
+    suffix: &'static str,
+    fm: &folo_nn::io::FileMetadata,
+    model: &dyn folo_nn::Module,
+    dtype: folo_nn::io::FloatDType,
+) -> Result<(PathBuf, u64), CliError> {
+    write_folo_to_output(
+        OutputFile::new(command, model_path, output_path, suffix, "folo")?,
+        command,
+        fm,
+        model,
+        dtype,
+    )
+}
+
+/// Move a loaded module to `device` (when non-CPU) and switch it to eval mode.
+pub(crate) fn place_eval<M: folo_nn::Module>(
+    model: &mut M,
+    device: folo_core::Device,
+    map_err: impl FnOnce(folo_nn::Error) -> CliError,
+) -> Result<(), CliError> {
+    if !device.is_cpu() {
+        model.to_device(device).map_err(map_err)?;
+    }
+    model.eval();
+    Ok(())
+}
+
+/// Build a capped `invalid_weights` runtime error with an actionable recovery hint.
+pub(crate) fn invalid_weights_err(path: &Path, detail: &str, hint: &str) -> CliError {
+    crate::bench::rt_err(
+        "invalid_weights",
+        folo_api::codes::cap(
+            &format!("{} {detail}", folo_api::json::path(path)),
+            folo_api::codes::MAX_MESSAGE_CHARS,
+        ),
+    )
+    .hint(hint)
 }
 
 /// Read common inspection header fields (`kind`, `precision`, `has_ema`, `bytes`, `params`, `CustomMetadata`).
@@ -275,6 +337,28 @@ pub(crate) fn require_model_exists(path: &Path, world: bool, hint: &str) -> Resu
         crate::bench::not_found_err("model_not_found", msg)
     };
     Err(err.hint(hint))
+}
+
+/// Maps `f16` / `f32` export choice to `(FloatDType, filename_suffix, format_name, dtype_str)`.
+pub(crate) fn export_dtype_info(
+    is_f16: bool,
+) -> (folo_nn::io::FloatDType, &'static str, &'static str, &'static str) {
+    if is_f16 {
+        (folo_nn::io::FloatDType::F16, "-f16", "folo-f16", "f16")
+    } else {
+        (folo_nn::io::FloatDType::F32, "-f32", "folo-f32", "f32")
+    }
+}
+
+/// Formats an action space description, falling back to `Debug` formatting of the config.
+pub(crate) fn action_description(
+    space: Option<&folo_data::world::ActionSpace>,
+    fallback: &impl std::fmt::Debug,
+) -> String {
+    match space {
+        Some(s) => crate::world::describe_action_space(s),
+        None => format!("{fallback:?}"),
+    }
 }
 
 #[cfg(test)]

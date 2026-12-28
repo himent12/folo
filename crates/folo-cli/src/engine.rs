@@ -4,13 +4,12 @@ use std::path::Path;
 
 use crate::output::{CliError, ExitCode};
 
-delegate_methods! {
-    /// Opens a dataset folder or YAML/JSON/XML file with all splits and returns `(dataset, display_name)`.
-    pub fn open_dataset(arg: &str, format: folo_data::Format) -> Result<(folo_data::LoadedDataset, String), CliError> => open_dataset_splits(arg, format, &folo_data::Split::ALL);
-    /// [`open_dataset`] loading only `splits` (other splits remain empty).
-    pub fn open_dataset_splits(arg: &str, format: folo_data::Format, splits: &[folo_data::Split]) -> Result<(folo_data::LoadedDataset, String), CliError> => open_dataset_splits_inner(Path::new(arg), arg, format, splits);
-    /// [`open_dataset_splits`] accepting a filesystem [`Path`] directly.
-    pub fn open_dataset_splits_path(path: &Path, format: folo_data::Format, splits: &[folo_data::Split]) -> Result<(folo_data::LoadedDataset, String), CliError> => open_dataset_splits_inner(path, &folo_api::json::path(path), format, splits);
+/// Opens a dataset folder or YAML/JSON/XML file with all splits and returns `(dataset, display_name)`.
+pub fn open_dataset(
+    arg: &str,
+    format: folo_data::Format,
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    open_dataset_splits(arg, format, &folo_data::Split::ALL)
 }
 
 /// Short display name for a dataset path (the folder name, or its parent folder's name for a file).
@@ -18,6 +17,25 @@ pub(crate) fn dataset_name(path: &Path) -> String {
     let abs = folo_data::paths::normalize(path);
     let dir = if path.is_dir() { abs.as_path() } else { abs.parent().unwrap_or(abs.as_path()) };
     dir.file_name().map_or_else(|| "dataset".to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// [`open_dataset`] loading only `splits` (other splits remain empty).
+pub fn open_dataset_splits(
+    arg: &str,
+    format: folo_data::Format,
+    splits: &[folo_data::Split],
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    open_dataset_splits_inner(Path::new(arg), arg, format, splits)
+}
+
+/// [`open_dataset_splits`] accepting a filesystem [`Path`] directly.
+pub fn open_dataset_splits_path(
+    path: &Path,
+    format: folo_data::Format,
+    splits: &[folo_data::Split],
+) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    let display = folo_api::json::path(path);
+    open_dataset_splits_inner(path, &display, format, splits)
 }
 
 fn open_dataset_splits_inner(

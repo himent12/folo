@@ -60,11 +60,20 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
     with_omni_model!(loaded, |model| plan_with_model(model, meta, args, env_name, device, out))
 }
 
-delegate_methods! {
-    fn check_policy_space(policy_path: &std::path::Path, policy_space: &ActionSpace, expected: &ActionSpace, label: &str) -> Result<(), CliError> => { invalid_if!(policy_space != expected, "policy {} action space ({}) does not match {label} action space ({})", json::path(policy_path), describe_action_space(policy_space), describe_action_space(expected)); Ok(()) };
-    fn parse_finite_f32(s: &str, raw: &str, label: &str) -> Result<f32, CliError> => s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| bad_objective(raw, &format!("invalid {label} `{s}` (expected finite number)")));
-    fn parse_axis(s: &str, raw: &str) -> Result<OmniAxis, CliError> => OmniAxis::parse(&s.to_ascii_lowercase()).ok_or_else(|| bad_objective(raw, &format!("invalid axis `{s}` (expected `x` or `y`)")));
-    fn bad_objective(raw: &str, detail: &str) -> CliError => invalid_config(format!("invalid --objective `{raw}`: {detail}"));
+fn check_policy_space(
+    policy_path: &std::path::Path,
+    policy_space: &ActionSpace,
+    expected: &ActionSpace,
+    label: &str,
+) -> Result<(), CliError> {
+    invalid_if!(
+        policy_space != expected,
+        "policy {} action space ({}) does not match {label} action space ({})",
+        json::path(policy_path),
+        describe_action_space(policy_space),
+        describe_action_space(expected)
+    );
+    Ok(())
 }
 
 fn plan_with_model<M: OmniModel + 'static>(
@@ -433,6 +442,22 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
     }
 
     Ok(ParsedObjectives { planner_objectives, extra_terminal_penalty, has_survive, wire_specs })
+}
+
+fn parse_finite_f32(s: &str, raw: &str, label: &str) -> Result<f32, CliError> {
+    s.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| bad_objective(raw, &format!("invalid {label} `{s}` (expected finite number)")))
+}
+
+fn parse_axis(s: &str, raw: &str) -> Result<OmniAxis, CliError> {
+    OmniAxis::parse(&s.to_ascii_lowercase())
+        .ok_or_else(|| bad_objective(raw, &format!("invalid axis `{s}` (expected `x` or `y`)")))
+}
+
+fn bad_objective(raw: &str, detail: &str) -> CliError {
+    invalid_config(format!("invalid --objective `{raw}`: {detail}"))
 }
 
 #[cfg(test)]

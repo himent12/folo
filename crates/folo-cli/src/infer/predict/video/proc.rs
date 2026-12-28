@@ -89,14 +89,6 @@ struct CancelState {
 }
 
 impl CancelSlot {
-    delegate_methods! {
-        fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> => self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        pub(in super::super) fn is_cancelled(&self) -> bool => self.lock().cancelled;
-        pub(in super::super) fn had_child(&self) -> bool => self.lock().had_child;
-        #[cfg(test)] pub(in super::super) fn mark_child_for_test(&self) => { self.lock().had_child = true; };
-        #[cfg(test)] pub(in super::super) fn wait_cancelled(&self, timeout: Duration) -> bool => self.inner.1.wait_timeout_while(self.lock(), timeout, |s| !s.cancelled).unwrap_or_else(|e| e.into_inner()).0.cancelled;
-    }
-
     /// Atomically checks cancellation, spawns `cmd`, and records `had_child` + `active_pid`.
     pub(super) fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
         let mut g = self.lock();
@@ -108,6 +100,33 @@ impl CancelSlot {
         g.active_pid = Some(child.id());
         self.inner.1.notify_all();
         Ok(child)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(in super::super) fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    pub(in super::super) fn had_child(&self) -> bool {
+        self.lock().had_child
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn mark_child_for_test(&self) {
+        self.lock().had_child = true;
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn wait_cancelled(&self, timeout: Duration) -> bool {
+        self.inner
+            .1
+            .wait_timeout_while(self.lock(), timeout, |s| !s.cancelled)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .cancelled
     }
 
     /// Marks the slot cancelled and forcefully terminates any active subprocess tree while still unreaped.
@@ -170,10 +189,18 @@ impl CancelSlot {
     }
 }
 
-delegate_methods! {
-    fn cancelled_io_err() -> std::io::Error => std::io::Error::new(ErrorKind::Interrupted, "video process cancelled");
-    fn timeout_io_err() -> std::io::Error => std::io::Error::new(ErrorKind::TimedOut, "video probe timed out");
-    fn kill_tree_and_wait(child: &mut Child, pid: u32) => { terminate_pid_tree(pid); let _ = child.kill(); let _ = child.wait(); };
+fn cancelled_io_err() -> std::io::Error {
+    std::io::Error::new(ErrorKind::Interrupted, "video process cancelled")
+}
+
+fn timeout_io_err() -> std::io::Error {
+    std::io::Error::new(ErrorKind::TimedOut, "video probe timed out")
+}
+
+fn kill_tree_and_wait(child: &mut Child, pid: u32) {
+    terminate_pid_tree(pid);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Drain continuously, retaining only the start of probe JSON or the end of diagnostics.

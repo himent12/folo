@@ -19,11 +19,33 @@ use crate::test_support::{
     model_json, obj, proxy_mcp_with, run_json, system_json, test_rt,
 };
 
-crate::delegate_methods! {
-    fn old_proxy() -> HttpStore => HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![]);
-    fn onnx(o: OnnxSwitches) -> ExportSpec => ExportSpec { format: ExportFormat::Onnx, onnx: o };
-    fn val_req() -> ValRequest => ValRequest { model_id: "m1".into(), dataset_id: "ds1".into(), split: Split::Val, imgsz: None, conf: 0.001, iou: 0.7 };
-    fn pred_input() -> PredictInput => PredictInput { model_id: "m1".into(), source: PredictSource::Dataset { dataset_id: "ds1".into(), image_id: "0".into() }, conf: 0.25, iou: 0.7, max_det: 300, options: Default::default(), per_class_conf: None, conf_inclusive: false };
+fn old_proxy() -> HttpStore {
+    HttpStore::new("http://127.0.0.1:1", None).assume_features(vec![])
+}
+fn onnx(o: OnnxSwitches) -> ExportSpec {
+    ExportSpec { format: ExportFormat::Onnx, onnx: o }
+}
+fn val_req() -> ValRequest {
+    ValRequest {
+        model_id: "m1".into(),
+        dataset_id: "ds1".into(),
+        split: Split::Val,
+        imgsz: None,
+        conf: 0.001,
+        iou: 0.7,
+    }
+}
+fn pred_input() -> PredictInput {
+    PredictInput {
+        model_id: "m1".into(),
+        source: PredictSource::Dataset { dataset_id: "ds1".into(), image_id: "0".into() },
+        conf: 0.25,
+        iou: 0.7,
+        max_det: 300,
+        options: Default::default(),
+        per_class_conf: None,
+        conf_inclusive: false,
+    }
 }
 
 #[test]
@@ -393,14 +415,24 @@ fn upload_keeps_float_spelling_and_field_order() {
 #[test]
 fn legacy_predict_and_val_forward_without_capability_probe() {
     let pred_resp = json!({
-        "model_id": "m1", "image": { "width": 64, "height": 64 }, "boxes": [],
-        "timing": { "preprocess_ms": 0.1, "inference_ms": 0.2, "postprocess_ms": 0.1, "total_ms": 0.4 }, "device": "cpu"
-    }).to_string();
+        "model_id": "m1",
+        "image": { "width": 64, "height": 64 },
+        "boxes": [],
+        "timing": { "preprocess_ms": 0.1, "inference_ms": 0.2, "postprocess_ms": 0.1, "total_ms": 0.4 },
+        "device": "cpu"
+    })
+    .to_string();
     let val_resp = json!({
-        "model_id": "m1", "dataset_id": "ds1", "dataset_name": "ds1", "split": "val", "imgsz": 64, "images": 1,
+        "model_id": "m1",
+        "dataset_id": "ds1",
+        "dataset_name": "ds1",
+        "split": "val",
+        "imgsz": 64,
+        "images": 1,
         "val": { "map50": 0.0, "map50_95": 0.0, "precision": 0.0, "recall": 0.0, "per_class": [] },
         "timing": { "total_s": 0.1, "per_image_ms": 100.0 }
-    }).to_string();
+    })
+    .to_string();
     let seen_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let seen_c = Arc::clone(&seen_bodies);
     let srv = MockApi::raw(move |req, body, _| match req {

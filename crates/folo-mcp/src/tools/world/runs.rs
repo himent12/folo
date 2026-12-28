@@ -36,9 +36,12 @@ macro_rules! world_train_opts {
     };
 }
 
-crate::delegate_methods! {
-    fn world_train_result(run: WorldRun) -> WorldTrainResult => { let details_uri = FoloUri::WorldRun(run.id.clone()).to_string(); crate::map_fields!(run => WorldTrainResult { name, status, epoch, epochs, step, steps_per_epoch, model_id, best, error; run_id: run.id, details_uri }) };
-    fn is_wait_deadline_timeout(e: &Error, deadline: Instant) -> bool => e.body.code == "server_unreachable" && { let m = e.body.message.to_ascii_lowercase(); Instant::now() + Duration::from_millis(100) >= deadline || m.contains("deadline") || m.contains("timed out") || m.contains("timeout") };
+fn world_train_result(run: WorldRun) -> WorldTrainResult {
+    let details_uri = FoloUri::WorldRun(run.id.clone()).to_string();
+    crate::map_fields!(run => WorldTrainResult {
+        name, status, epoch, epochs, step, steps_per_epoch, model_id, best, error;
+        run_id: run.id, details_uri
+    })
 }
 
 fn world_run_summary(r: &WorldTrainResult) -> String {
@@ -64,6 +67,16 @@ fn world_run_summary(r: &WorldTrainResult) -> String {
         s.push_str(&format!(", error: {}", short(e, 120)));
     }
     s
+}
+
+fn is_wait_deadline_timeout(e: &Error, deadline: Instant) -> bool {
+    e.body.code == "server_unreachable" && {
+        let m = e.body.message.to_ascii_lowercase();
+        Instant::now() + Duration::from_millis(100) >= deadline
+            || m.contains("deadline")
+            || m.contains("timed out")
+            || m.contains("timeout")
+    }
 }
 
 impl Inner {

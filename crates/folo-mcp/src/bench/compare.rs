@@ -42,10 +42,17 @@ impl Benchmarks {
     }
 }
 
-crate::delegate_methods! {
-    fn opt_delta(base: Option<f32>, cand: Option<f32>) -> Option<f32> => Some(cand? - base?);
-    fn no_score_err(role: &str, entry: &BenchEntry) -> Error => Error::new(StatusCode::CONFLICT, "bench_entry_not_done", format!("{role} entry '{}' ({}) has no score to compare", entry.id, entry.name)).hint(super::hints::COMPARE_TERMINAL_HINT);
-    fn side_of(bench: &Bench, entry: &BenchEntry, score: &BenchScore, res: &BenchResult) -> BenchCompareSide => BenchCompareSide { entry_id: entry.id.clone(), name: entry.name.clone(), kind: kind_word(&entry.contestant).into(), score: score.total, partial: score.partial, images: entry.images, conditions: entry.conditions, stale: entry.fingerprint != bench.fingerprint, map50_95: res.accuracy.map50_95, ci95: res.accuracy.ci95, ms_per_image: entry.speed.as_ref().map(|s| s.ms_per_image) };
+fn opt_delta(base: Option<f32>, cand: Option<f32>) -> Option<f32> {
+    Some(cand? - base?)
+}
+
+fn no_score_err(role: &str, entry: &BenchEntry) -> Error {
+    Error::new(
+        StatusCode::CONFLICT,
+        "bench_entry_not_done",
+        format!("{role} entry '{}' ({}) has no score to compare", entry.id, entry.name),
+    )
+    .hint(super::hints::COMPARE_TERMINAL_HINT)
 }
 
 fn ensure_done(role: &str, entry: &BenchEntry) -> Result<(), Error> {
@@ -65,6 +72,22 @@ fn ensure_done(role: &str, entry: &BenchEntry) -> Result<(), Error> {
         return Err(if terminal { err.hint(super::hints::COMPARE_TERMINAL_HINT) } else { err });
     }
     entry.score.as_ref().map(|_| ()).ok_or_else(|| no_score_err(role, entry))
+}
+
+fn side_of(bench: &Bench, entry: &BenchEntry, score: &BenchScore, res: &BenchResult) -> BenchCompareSide {
+    BenchCompareSide {
+        entry_id: entry.id.clone(),
+        name: entry.name.clone(),
+        kind: kind_word(&entry.contestant).into(),
+        score: score.total,
+        partial: score.partial,
+        images: entry.images,
+        conditions: entry.conditions,
+        stale: entry.fingerprint != bench.fingerprint,
+        map50_95: res.accuracy.map50_95,
+        ci95: res.accuracy.ci95,
+        ms_per_image: entry.speed.as_ref().map(|s| s.ms_per_image),
+    }
 }
 
 fn score_of<'a>(role: &str, e: &'a BenchEntry, r: &'a BenchResult) -> Result<&'a BenchScore, Error> {

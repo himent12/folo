@@ -11,15 +11,12 @@ use super::resume::{check_resume_flags, resume_distill, same};
 use crate::cli::{Cli, Command, TrainArgs};
 use crate::output::{ExitCode, Out};
 
-delegate_methods! {
-    fn apply(cfg: TrainConfig, s: &[&str]) -> Result<TrainConfig, crate::output::CliError> => apply_sets(cfg, &s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-    fn wr(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) => std::fs::write(p, data).unwrap();
-    pub(super) fn parse_train_cmd(cmd: &str) -> TrainArgs => parse_train(&cmd.split_whitespace().collect::<Vec<_>>());
-    fn resume_args(extra: &[&str]) -> TrainArgs => parse_train(&[&["folo", "train", "--resume", "r/weights/last.folo"][..], extra].concat());
-    fn res_distill(extra: &[&str], cfg: &TrainConfig) -> folo_vision::DistillConfig => resume_distill(&resume_args(extra), cfg).unwrap().unwrap();
-    fn stop_code(dir: &std::path::Path) -> Option<String> => super::request_stop(dir, Out { json: false }).err().map(|e| e.code);
-    fn to_cfg_args(args: TrainArgs) -> TrainConfig => apply_sets(config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m), &args.set).unwrap();
-    fn to_cfg(cmd: &str) -> TrainConfig => to_cfg_args(parse_train_cmd(cmd));
+fn apply(cfg: TrainConfig, s: &[&str]) -> Result<TrainConfig, crate::output::CliError> {
+    apply_sets(cfg, &s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+}
+
+fn wr(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) {
+    std::fs::write(p, data).unwrap()
 }
 
 pub(super) fn parse_train(argv: &[&str]) -> TrainArgs {
@@ -32,6 +29,10 @@ pub(super) fn parse_train(argv: &[&str]) -> TrainArgs {
         args.explicit = crate::explicit_args(m);
     }
     args
+}
+
+pub(super) fn parse_train_cmd(cmd: &str) -> TrainArgs {
+    parse_train(&cmd.split_whitespace().collect::<Vec<_>>())
 }
 
 #[test]
@@ -218,6 +219,14 @@ fn teacher_flag_and_distill_keys() {
         apply(TrainConfig::default(), &["loss.cls_loss=qfl"]).unwrap().loss.cls_loss,
         ClsLossKind::Qfl
     );
+}
+
+fn resume_args(extra: &[&str]) -> TrainArgs {
+    parse_train(&[&["folo", "train", "--resume", "r/weights/last.folo"][..], extra].concat())
+}
+
+fn res_distill(extra: &[&str], cfg: &TrainConfig) -> folo_vision::DistillConfig {
+    resume_distill(&resume_args(extra), cfg).unwrap().unwrap()
 }
 
 #[test]
@@ -413,11 +422,27 @@ fn concurrent_runs_reserve_distinct_folders() {
     assert!(dirs.contains(&project.join("shapes-n")) && dirs.contains(&project.join("shapes-n8")));
 }
 
+fn stop_code(dir: &std::path::Path) -> Option<String> {
+    super::request_stop(dir, Out { json: false }).err().map(|e| e.code)
+}
+
 fn run_folder(root: &TestDir, name: &str, lines: &str) -> (std::path::PathBuf, RunClaim) {
     let (dir, claim) = super::reserve_dir(root, name).unwrap();
     std::fs::create_dir(dir.join("weights")).unwrap();
     wr(dir.join("metrics.jsonl"), lines);
     (dir, claim)
+}
+
+fn to_cfg_args(args: TrainArgs) -> TrainConfig {
+    apply_sets(
+        config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m),
+        &args.set,
+    )
+    .unwrap()
+}
+
+fn to_cfg(cmd: &str) -> TrainConfig {
+    to_cfg_args(parse_train_cmd(cmd))
 }
 
 const STEP: &str = "{\"event\":\"step\",\"step\":1,\"loss\":0.5}\n";

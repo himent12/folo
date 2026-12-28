@@ -45,11 +45,9 @@ impl<R: Read> MjpegParser<R> {
         }
     }
 
-    delegate_methods! {
-        #[inline] fn avail(&self) -> &[u8] => &self.buf[self.pos..];
-        fn stream_err(&self, msg: impl Into<String>) -> CliError => rt_err("stream_error", msg);
-        fn header_overflow(&self) -> CliError => self.stream_err(format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url));
-        fn too_large(&self, bytes: usize) -> CliError => rt_err("payload_too_large", format!("MJPEG frame from {} exceeds the {} byte limit (got at least {bytes} bytes)", self.safe_url, self.max_frame_bytes));
+    #[inline]
+    fn avail(&self) -> &[u8] {
+        &self.buf[self.pos..]
     }
 
     fn consume(&mut self, n: usize) {
@@ -61,6 +59,14 @@ impl<R: Read> MjpegParser<R> {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
+    }
+
+    fn stream_err(&self, msg: impl Into<String>) -> CliError {
+        rt_err("stream_error", msg)
+    }
+
+    fn header_overflow(&self) -> CliError {
+        self.stream_err(format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url))
     }
 
     fn push_payload(&self, payload: &mut Vec<u8>, slice: &[u8]) -> Result<(), CliError> {
@@ -263,6 +269,16 @@ impl<R: Read> MjpegParser<R> {
                 return Ok(payload);
             }
         }
+    }
+
+    fn too_large(&self, bytes: usize) -> CliError {
+        rt_err(
+            "payload_too_large",
+            format!(
+                "MJPEG frame from {} exceeds the {} byte limit (got at least {bytes} bytes)",
+                self.safe_url, self.max_frame_bytes
+            ),
+        )
     }
 
     /// Reads the next raw frame payload from the multipart stream, or `Ok(None)` on clean EOF.

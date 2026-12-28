@@ -43,14 +43,13 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "credentials",
 ];
 
-delegate_methods! {
-    fn hex_val(b: u8) -> Option<u8> => match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
-    fn is_sensitive_query_key(key: &str) -> bool => SENSITIVE_QUERY_KEYS.contains(&percent_decode_key(key).trim().to_ascii_lowercase().as_str());
-    pub(super) fn is_timeout_io(err: &std::io::Error) -> bool => matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) || err.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()).is_some_and(|u| matches!(u, ureq::Error::Timeout(_)));
-    /// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
-    pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError => rt_err("stream_error", if is_timeout_io(&e) { format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}") } else { format!("{prefix} {safe_url} read error: {e}") });
-    pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool => bytes.starts_with(&[0xFF, 0xD8]) && (bytes.len() < 4 || folo_data::jpeg_truncated(bytes));
-    fn url_has_userinfo(url: &str) -> bool => url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some();
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn percent_decode_key(key: &str) -> String {
@@ -70,6 +69,10 @@ fn percent_decode_key(key: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    SENSITIVE_QUERY_KEYS.contains(&percent_decode_key(key).trim().to_ascii_lowercase().as_str())
 }
 
 fn url_authority_at(without_frag: &str) -> Option<(usize, usize)> {
@@ -199,6 +202,34 @@ fn sanitize_connect_error(err: &ureq::Error, raw_url: &str, safe_url: &str) -> S
             redact_urls_in_text(&raw.replace(raw_url, safe_url))
         }
     }
+}
+
+pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        || err
+            .get_ref()
+            .and_then(|i| i.downcast_ref::<ureq::Error>())
+            .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
+}
+
+/// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
+pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
+    rt_err(
+        "stream_error",
+        if is_timeout_io(&e) {
+            format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}")
+        } else {
+            format!("{prefix} {safe_url} read error: {e}")
+        },
+    )
+}
+
+pub(super) fn is_truncated_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8]) && (bytes.len() < 4 || folo_data::jpeg_truncated(bytes))
+}
+
+fn url_has_userinfo(url: &str) -> bool {
+    url_authority_at(url.split(['?', '#']).next().unwrap_or(url)).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

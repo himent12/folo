@@ -312,9 +312,12 @@ fn read_image_thresholds_errors_and_fit_val_omits_oversized_thresholds_whole() {
     assert!(thr_err.body.message.starts_with(&format!("reading {}:", folo_api::json::path(invalid))));
 
     let report: ValReport = serde_json::from_value(json!({
-        "model_id": "m_big", "dataset_id": "ds_big", "dataset_name": "big", "split": "val", "imgsz": 640, "images": 100,
+        "model_id": "m_big", "dataset_id": "ds_big", "dataset_name": "big",
+        "split": "val", "imgsz": 640, "images": 100,
         "val": { "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7, "best_f1_conf": 0.35,
-                 "per_class": [{ "class": 0, "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7 }] },
+                 "per_class": [
+                     { "class": 0, "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7 }
+                 ] },
         "timing": { "total_s": 1.0, "per_image_ms": 10.0 }
     }))
     .unwrap();

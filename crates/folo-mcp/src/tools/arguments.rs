@@ -259,15 +259,23 @@ pub(super) fn unknown_argument(tool: &str, schema: &JsonObject, args: &JsonObjec
     )
 }
 
-crate::delegate_methods! {
-    /// Reject invalid tool arguments with a static message.
-    pub(crate) fn ensure(cond: bool, msg: &'static str) -> Result<(), Error> => cond.then_some(()).ok_or_else(|| invalid_arguments(msg));
-    /// Format the validation error only if the argument check fails.
-    pub(crate) fn ensure_with(cond: bool, msg: impl FnOnce() -> String) -> Result<(), Error> => cond.then_some(()).ok_or_else(|| invalid_arguments(msg()));
-    pub(super) fn check_name(what: &str, s: &str) -> Result<(), Error> => check_name_at(what, s, MAX_NAME_CHARS);
-    /// [`check_name`] with the limit the server sets for this kind of name (a run's: `MAX_RUN_NAME_CHARS`).
-    pub(super) fn check_name_at(what: &str, s: &str, max: usize) -> Result<(), Error> => ensure_with(s.chars().count() <= max, || format!("{what} must be at most {max} characters"));
-    pub(super) fn check_unit(name: &str, v: f32) -> Result<(), Error> => check_range(name, v, 0.0, 1.0);
+/// Reject invalid tool arguments with a static message.
+pub(crate) fn ensure(cond: bool, msg: &'static str) -> Result<(), Error> {
+    cond.then_some(()).ok_or_else(|| invalid_arguments(msg))
+}
+
+/// Format the validation error only if the argument check fails.
+pub(crate) fn ensure_with(cond: bool, msg: impl FnOnce() -> String) -> Result<(), Error> {
+    cond.then_some(()).ok_or_else(|| invalid_arguments(msg()))
+}
+
+pub(super) fn check_name(what: &str, s: &str) -> Result<(), Error> {
+    check_name_at(what, s, MAX_NAME_CHARS)
+}
+
+/// [`check_name`] with the limit the server sets for this kind of name (a run's: `MAX_RUN_NAME_CHARS`).
+pub(super) fn check_name_at(what: &str, s: &str, max: usize) -> Result<(), Error> {
+    ensure_with(s.chars().count() <= max, || format!("{what} must be at most {max} characters"))
 }
 
 pub(super) fn parse_args<T: DeserializeOwned>(args: JsonObject) -> Result<T, Error> {
@@ -282,4 +290,8 @@ pub(super) fn check_range<T: PartialOrd + std::fmt::Display>(
     max: T,
 ) -> Result<(), Error> {
     ensure_with(v >= min && v <= max, || format!("{name} must be in {min}..={max}, got {v}"))
+}
+
+pub(super) fn check_unit(name: &str, v: f32) -> Result<(), Error> {
+    check_range(name, v, 0.0, 1.0)
 }

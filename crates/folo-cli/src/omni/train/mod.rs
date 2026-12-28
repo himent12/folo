@@ -437,10 +437,41 @@ fn build_vision_trainer(
     Ok((trainer, transfer))
 }
 
-delegate_methods! {
-    fn model_config(args: &OmniTrainArgs, size: [u32; 2], classes: Vec<String>, action: WorldActionConfig) -> OmniModelConfig => OmniModelConfig::new(args.scale.to_omni_scale(), size.map(|v| v as usize), classes.len(), args.context, action).with_class_names(classes).with_memory_channels(args.memory_channels).with_dfl_margin(args.dfl_margin).with_p2_head(args.p2_head);
-    fn init_model(args: &OmniTrainArgs, cfg: OmniModelConfig) -> Result<(FoloOmniModel, Option<TransferReport>), CliError> => { let m = FoloOmniModel::new(cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?; let tr = args.transfer_from.as_deref().map(|p| run_transfer(&m, p)).transpose()?; Ok((m, tr)) };
-    fn run_transfer(model: &FoloOmniModel, path: &Path) -> Result<TransferReport, CliError> => { require_model_exists(path, false, "pass an existing `.folo` weights or checkpoint file for `--transfer-from`")?; transfer_from_world_or_vision(model, path).map_err(|e| omni_error("omni train", e)) };
+fn model_config(
+    args: &OmniTrainArgs,
+    size: [u32; 2],
+    classes: Vec<String>,
+    action: WorldActionConfig,
+) -> OmniModelConfig {
+    OmniModelConfig::new(
+        args.scale.to_omni_scale(),
+        size.map(|v| v as usize),
+        classes.len(),
+        args.context,
+        action,
+    )
+    .with_class_names(classes)
+    .with_memory_channels(args.memory_channels)
+    .with_dfl_margin(args.dfl_margin)
+    .with_p2_head(args.p2_head)
+}
+
+fn init_model(
+    args: &OmniTrainArgs,
+    cfg: OmniModelConfig,
+) -> Result<(FoloOmniModel, Option<TransferReport>), CliError> {
+    let m = FoloOmniModel::new(cfg, &mut Rng::seed(args.seed)).map_err(|e| omni_error("omni train", e))?;
+    let tr = args.transfer_from.as_deref().map(|p| run_transfer(&m, p)).transpose()?;
+    Ok((m, tr))
+}
+
+fn run_transfer(model: &FoloOmniModel, path: &Path) -> Result<TransferReport, CliError> {
+    require_model_exists(
+        path,
+        false,
+        "pass an existing `.folo` weights or checkpoint file for `--transfer-from`",
+    )?;
+    transfer_from_world_or_vision(model, path).map_err(|e| omni_error("omni train", e))
 }
 
 fn run_epochs(
@@ -550,7 +581,10 @@ fn emit_step(
     loss: &OmniLossValues,
     out: Out,
 ) {
-    out.record(&json!({ "event": "step", "step": step_in_run, "target_steps": target_steps, "total_step": total_step, "skipped": skipped, "loss": loss }));
+    out.record(&json!({
+        "event": "step", "step": step_in_run, "target_steps": target_steps,
+        "total_step": total_step, "skipped": skipped, "loss": loss,
+    }));
     let skip_tag = if skipped { " [skipped]" } else { "" };
     out.human(format!(
         "  step {:>4}/{target_steps}  loss={:.4} (flow={:.4} det={:.4} fdet={:.4}){skip_tag}",

@@ -98,8 +98,13 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         .with_stop_flag(stop)
         .with_event_callback(move |ev| {
             out.record(&json!({
-                "event": "epoch", "epoch": ev.epoch, "epochs": ev.epochs, "train_loss": ev.train_loss,
-                "train_psnr": ev.train_psnr, "val_psnr": ev.val_psnr, "duration_s": ev.duration_s,
+                "event": "epoch",
+                "epoch": ev.epoch,
+                "epochs": ev.epochs,
+                "train_loss": ev.train_loss,
+                "train_psnr": ev.train_psnr,
+                "val_psnr": ev.val_psnr,
+                "duration_s": ev.duration_s,
             }));
             let loss_str = ev.train_loss.map_or_else(|| "nan".to_string(), |v| format!("{v:.4}"));
             let psnr_str = ev.train_psnr.map_or_else(|| "nan".to_string(), |v| format!("{v:.2} dB"));
@@ -252,19 +257,17 @@ fn inspect(args: WorldVaeInspectArgs, out: Out) -> Result<(), CliError> {
         "groups": meta.vae.groups, "latent_scale": meta.vae.latent_scale, "precision": precision,
         "bytes": bytes, "params": params, "version": cm.version, "created": cm.created, "metrics": cm.metrics,
     }));
-    out.human_lines([
-        format!("{}  ({kind}, {arch}, {precision})", json::path(&args.model)),
-        format!(
-            "  arch     downsample {}x   latent_channels {}   base_channels {}   groups {}",
-            meta.vae.downsample, meta.vae.latent_channels, meta.vae.base_channels, meta.vae.groups
-        ),
-        format!(
-            "  scale    latent_scale {:.4}   params {}   size {}",
-            meta.vae.latent_scale,
-            params,
-            format_bytes(bytes)
-        ),
-    ]);
+    out.human(format!("{}  ({kind}, {arch}, {precision})", json::path(&args.model)));
+    out.human(format!(
+        "  arch     downsample {}x   latent_channels {}   base_channels {}   groups {}",
+        meta.vae.downsample, meta.vae.latent_channels, meta.vae.base_channels, meta.vae.groups,
+    ));
+    out.human(format!(
+        "  scale    latent_scale {:.4}   params {}   size {}",
+        meta.vae.latent_scale,
+        params,
+        format_bytes(bytes),
+    ));
     Ok(())
 }
 
@@ -280,6 +283,11 @@ pub(crate) fn load_world_vae_model(
     Ok((vae, meta))
 }
 
-delegate_methods! {
-    pub(super) fn world_vae_weights_error(path: &Path, e: WorldError) -> CliError => world_file_error(path, e, "world-vae", "pass a `.folo` file with `folo.task = \"world-vae\"` produced by `folo world vae train` or `folo world vae export`");
+pub(super) fn world_vae_weights_error(path: &Path, e: WorldError) -> CliError {
+    world_file_error(
+        path,
+        e,
+        "world-vae",
+        "pass a `.folo` file with `folo.task = \"world-vae\"` produced by `folo world vae train` or `folo world vae export`",
+    )
 }

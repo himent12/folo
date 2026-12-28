@@ -178,17 +178,20 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
              with --model <run>/weights/best.folo"
         )))
     };
-    macro_rules! direct {
-        ($key:expr; $($k:ident),*) => { match $key { $(stringify!($k) => Some((have[$key].clone(), json!(args.$k))),)* _ => None } };
-    }
-    macro_rules! aug {
-        ($key:expr; $($k:ident),*) => { match $key { $(stringify!($k) => Some((have["augment"][$key].clone(), json!(args.$k))),)* _ => None } };
+    macro_rules! fields {
+        ($source:expr, $key:expr; $($k:ident),*) => {
+            match $key {
+                $(stringify!($k) => Some(($source[$key].clone(), json!(args.$k))),)*
+                _ => None,
+            }
+        };
     }
     for id in args.explicit.iter().filter(|id| !RESUME_MAY_CHANGE.contains(&id.as_str())) {
         let k = id.as_str();
         if let Some((sv, g)) =
-            direct!(k; name, epochs, imgsz, lrf, cos_lr, amp, warmup_epochs, patience, seed)
-                .or_else(|| aug!(k; mosaic, mixup, fliplr, scale, translate, close_mosaic, hsv))
+            fields!(have, k; name, epochs, imgsz, lrf, cos_lr, amp, warmup_epochs, patience, seed).or_else(
+                || fields!(have["augment"], k; mosaic, mixup, fliplr, scale, translate, close_mosaic, hsv),
+            )
         {
             check_pair(k, sv, g)?;
             continue;

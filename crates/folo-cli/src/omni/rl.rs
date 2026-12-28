@@ -280,11 +280,14 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     Ok(())
 }
 
-delegate_methods! {
-    fn load_rl_world(weights: &Path, vae: Option<&Path>, device: folo_core::Device) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> => { let (m, meta, extra) = load_omni_model_any_with_extra(weights, device)?; check_omni_vae_presence(weights, &meta, vae)?; Ok((m, meta, extra)) };
-    fn resolve_target_path(path: &Path) -> PathBuf => canonical_target(path).unwrap_or_else(|| path.to_path_buf());
-    fn same_target_path(existing_input: &Path, output: &Path) -> bool => same_resolved_path(&resolve_target_path(existing_input), &resolve_target_path(output));
-    fn same_resolved_path(a: &Path, b: &Path) -> bool => a == b || (cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
+fn load_rl_world(
+    weights: &Path,
+    vae: Option<&Path>,
+    device: folo_core::Device,
+) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> {
+    let (m, meta, extra) = load_omni_model_any_with_extra(weights, device)?;
+    check_omni_vae_presence(weights, &meta, vae)?;
+    Ok((m, meta, extra))
 }
 
 fn run_rl_trainer<M: OmniModel>(
@@ -332,6 +335,10 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
         ("--bc-weight", args.bc_weight),
         ("--relation-weight", args.relation_weight),
     ])
+}
+
+fn resolve_target_path(path: &Path) -> PathBuf {
+    canonical_target(path).unwrap_or_else(|| path.to_path_buf())
 }
 
 fn check_fit_output(data: &LoadedWorldDataset, output: &Path) -> Result<(), CliError> {
@@ -400,6 +407,14 @@ fn check_policy_paths(
         }
     }
     Ok(())
+}
+
+fn same_target_path(existing_input: &Path, output: &Path) -> bool {
+    same_resolved_path(&resolve_target_path(existing_input), &resolve_target_path(output))
+}
+
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 
 #[cfg(test)]

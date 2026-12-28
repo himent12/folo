@@ -149,18 +149,49 @@ pub(super) fn diagnose(args: OmniDiagnoseArgs, out: Out) -> Result<(), CliError>
 fn print_report(out: Out, r: &OmniDiagnoseReport, saved: Option<&Path>) {
     out.human(format!(
         "omni diagnose ({}, split={}, {} images, {}x{}, strides={:?}, dfl_margin={}, head={}, iou_alpha={:.2}, {:.2} ms/img)",
-        r.source, r.split, r.num_images, r.image_size[0], r.image_size[1], r.strides, r.dfl_margin, r.active_head, r.iou_alpha, r.latency_ms_per_image,
+        r.source,
+        r.split,
+        r.num_images,
+        r.image_size[0],
+        r.image_size[1],
+        r.strides,
+        r.dfl_margin,
+        r.active_head,
+        r.iou_alpha,
+        r.latency_ms_per_image,
     ));
-    let t = &r.tiny;
     out.human(format!(
         "tiny eval  mAP50={:.4}  NWD-mAP50={:.4}  NWD-mAP50:95={:.4}  ctr_hits={}/{} ({:.1}%)  ctr_FP={}  mean_err={:.2}px  (conf={:.2}, r={:.1}px)",
-        t.map50, t.nwd_map50, t.nwd_map50_95, t.center_hits, t.num_truths, t.center_recall * 100.0, t.center_fp, t.mean_center_error_px, t.config.conf_thresh, t.config.center_radius_px,
+        r.tiny.map50,
+        r.tiny.nwd_map50,
+        r.tiny.nwd_map50_95,
+        r.tiny.center_hits,
+        r.tiny.num_truths,
+        r.tiny.center_recall * 100.0,
+        r.tiny.center_fp,
+        r.tiny.mean_center_error_px,
+        r.tiny.config.conf_thresh,
+        r.tiny.config.center_radius_px,
     ));
-    for c in &t.per_class {
-        let cname = r.class_names.get(c.class as usize).map_or("?", String::as_str);
+    for c in &r.tiny.per_class {
+        let cname = r.class_names.get(c.class as usize).map(String::as_str).unwrap_or("?");
         out.human(format!(
             "  class {:>2} ({:<10})  gt={:<5} AP50={:.4}  NWD50={:.4}  ctr={}/{} ({:.1}%) FP={:<4} any_ctr={}/{}  peak={:.3}  gt_near_p50/p90/max={:.3}/{:.3}/{:.3}",
-            c.class, cname, c.truths, c.ap50, c.nwd_ap50, c.center_hits, c.truths, c.center_recall * 100.0, c.center_fp, c.any_conf_center_hits, c.truths, c.peak_pred_score, c.gt_near_peak_score.p50, c.gt_near_peak_score.p90, c.gt_near_peak_score.max,
+            c.class,
+            cname,
+            c.truths,
+            c.ap50,
+            c.nwd_ap50,
+            c.center_hits,
+            c.truths,
+            c.center_recall * 100.0,
+            c.center_fp,
+            c.any_conf_center_hits,
+            c.truths,
+            c.peak_pred_score,
+            c.gt_near_peak_score.p50,
+            c.gt_near_peak_score.p90,
+            c.gt_near_peak_score.max,
         ));
     }
     print_assign_summary(out, "o2m", &r.class_names, &r.o2m_assign);
@@ -176,14 +207,38 @@ fn print_assign_summary(out: Out, tag: &str, class_names: &[String], diag: &Assi
     let o = &diag.overall;
     out.human(format!(
         "{tag} assign  gts={}  pos={} (mean {:.2}/gt)  starved={}  stolen={}  stal_rescued={}  no_in_anc={}  ceil_iou_mean={:.3}  tss={:.1}",
-        o.gt_count, o.total_positives, o.positives_per_gt.mean, o.gt_starved, o.gt_conflict_stolen, o.gt_stal_rescued, o.gt_without_inside_anchor, o.dfl_ceiling_iou.mean, o.target_score_sum,
+        o.gt_count,
+        o.total_positives,
+        o.positives_per_gt.mean,
+        o.gt_starved,
+        o.gt_conflict_stolen,
+        o.gt_stal_rescued,
+        o.gt_without_inside_anchor,
+        o.dfl_ceiling_iou.mean,
+        o.target_score_sum,
     ));
     for cd in &diag.per_class {
-        let (a, pre, cname) =
-            (&cd.assign, &cd.pre_nms, class_names.get(cd.class as usize).map_or("?", String::as_str));
+        let a = &cd.assign;
+        let pre = &cd.pre_nms;
+        let cname = class_names.get(cd.class as usize).map(String::as_str).unwrap_or("?");
         out.human(format!(
             "  [{tag}] {:<10} gt={:<4} pos/gt={:.2} starved={} stolen={} no_in_anc={} ceil={:.3} pos_iou={:.3} tal_u={:.3} t_soft={:.3} p_cls={:.3} p_iou={:.3} local>=conf cls/fused={}/{} pre_max_cls/fused={:.3}/{:.3}",
-            cname, a.gt_count, a.positives_per_gt.mean, a.gt_starved, a.gt_conflict_stolen, a.gt_without_inside_anchor, a.dfl_ceiling_iou.mean, a.pos_plain_iou.mean, a.pos_tal_u.mean, a.pos_soft_target.mean, a.pos_p_cls.mean, a.pos_p_iou.mean, a.gt_local_cls_above_conf, a.gt_local_fused_above_conf, pre.global_max_p_cls, pre.global_max_fused,
+            cname,
+            a.gt_count,
+            a.positives_per_gt.mean,
+            a.gt_starved,
+            a.gt_conflict_stolen,
+            a.gt_without_inside_anchor,
+            a.dfl_ceiling_iou.mean,
+            a.pos_plain_iou.mean,
+            a.pos_tal_u.mean,
+            a.pos_soft_target.mean,
+            a.pos_p_cls.mean,
+            a.pos_p_iou.mean,
+            a.gt_local_cls_above_conf,
+            a.gt_local_fused_above_conf,
+            pre.global_max_p_cls,
+            pre.global_max_fused,
         ));
     }
 }

@@ -140,10 +140,20 @@ pub(super) fn read_resume_checkpoint(path: &Path) -> Result<ResumeCheckpointInfo
     Ok(ResumeCheckpointInfo { meta, train_cfg, used_aux_vision })
 }
 
-delegate_methods! {
-    pub(super) fn is_sota_objective(obj: &OmniObjectiveConfig) -> bool => obj.perceptual_loss_weight > 0.0 || (obj.motion_flow_weight > 0.0 && obj.jepa_cosine_weight > 0.0 && obj.jepa_use_ema_target && obj.context_corrupt_prob > 0.0);
-    pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool => is_sota_objective(obj) && (obj.laplacian_flow_weight > 0.0 || obj.flow_straightness_weight > 0.0 || obj.prior_grad_scale < 1.0 || obj.small_entity_knockout_prob > 0.0);
-    pub(super) fn derive_step_budget_epochs(max_steps: u64, steps_per_epoch: u64) -> u32 => max_steps.div_ceil(steps_per_epoch.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
+pub(super) fn is_sota_objective(obj: &OmniObjectiveConfig) -> bool {
+    obj.perceptual_loss_weight > 0.0
+        || (obj.motion_flow_weight > 0.0
+            && obj.jepa_cosine_weight > 0.0
+            && obj.jepa_use_ema_target
+            && obj.context_corrupt_prob > 0.0)
+}
+
+pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
+    is_sota_objective(obj)
+        && (obj.laplacian_flow_weight > 0.0
+            || obj.flow_straightness_weight > 0.0
+            || obj.prior_grad_scale < 1.0
+            || obj.small_entity_knockout_prob > 0.0)
 }
 
 fn apply_objective_overrides(args: &OmniTrainArgs, obj: &mut OmniObjectiveConfig) {
@@ -359,6 +369,10 @@ pub(super) fn check_val_episode_lengths(
         .hint("pass `--no-val` or `--val-every 0`, lower `--context`, or generate longer episodes"));
     }
     Ok(())
+}
+
+pub(super) fn derive_step_budget_epochs(max_steps: u64, steps_per_epoch: u64) -> u32 {
+    max_steps.div_ceil(steps_per_epoch.max(1)).clamp(1, u64::from(u32::MAX)) as u32
 }
 
 pub(super) fn estimate_world_steps_per_epoch(

@@ -32,13 +32,9 @@ const GLYPHS: [[u8; 5]; 12] = [
     [0b101, 0b111, 0b101, 0b111, 0b101],
 ];
 
-delegate_methods! {
-    /// The colour of class `c`.
-    pub fn class_color(c: u32) -> [u8; 3] => PALETTE[c as usize % PALETTE.len()];
-    /// Draw `dets` onto `img` (lowest score first so best boxes sit on top).
-    pub fn annotate(img: &mut Image, dets: &[Detection]) => for d in dets.iter().rev() { draw_box(img, d.bbox, d.class, &format!("{} {:.2}", d.class, d.score)); };
-    /// Draw tracked detections onto `img` with `#<track_id> <class> <score>` tags.
-    pub fn annotate_tracked(img: &mut Image, tracks: &[TrackedDetection]) => for tr in tracks.iter().rev() { draw_box(img, tr.bbox, tr.class_id, &format!("#{} {} {:.2}", tr.track_id, tr.class_id, tr.score)); };
+/// The colour of class `c`.
+pub fn class_color(c: u32) -> [u8; 3] {
+    PALETTE[c as usize % PALETTE.len()]
 }
 
 fn draw_box(img: &mut Image, bbox: folo_vision::Xyxy, color_key: u32, label: &str) {
@@ -74,5 +70,19 @@ fn draw_box(img: &mut Image, bbox: folo_vision::Xyxy, color_key: u32, label: &st
                 }
             }
         }
+    }
+}
+
+/// Draw `dets` onto `img` (lowest score first so best boxes sit on top).
+pub fn annotate(img: &mut Image, dets: &[Detection]) {
+    for d in dets.iter().rev() {
+        draw_box(img, d.bbox, d.class, &format!("{} {:.2}", d.class, d.score));
+    }
+}
+
+/// Draw tracked detections onto `img` with `#<track_id> <class> <score>` tags.
+pub fn annotate_tracked(img: &mut Image, tracks: &[TrackedDetection]) {
+    for tr in tracks.iter().rev() {
+        draw_box(img, tr.bbox, tr.class_id, &format!("#{} {} {:.2}", tr.track_id, tr.class_id, tr.score));
     }
 }

@@ -70,17 +70,38 @@ impl Benchmarks {
         })
     }
 
-    crate::delegate_methods! {
-        /// These calls with every request to a server ending by `deadline` (in process, the same calls).
-        pub fn until(&self, deadline: Instant) -> Benchmarks => match self { Benchmarks::Http(h) => Benchmarks::Http(Arc::new(h.until(deadline))), here => here.clone() };
-        /// Fails where there are no benchmarks (mock, or server without `vision_bench`).
-        pub fn check(&self) -> Result<(), Error> => self.via().map(|_| ());
-        /// Makes a benchmark from deterministic generated scenes and returns its [`BenchDetail`].
-        pub fn create_generated_bench(&self, req: CreateGeneratedBench) -> Result<crate::types::bench::BenchDetail, Error> => Ok(ops::detail(self.create_generated(req)?, &[]));
-        /// Whether this backend supports client-chosen `entry_id` and conditional `?only_if_open=true[&delete=true]` stops.
-        pub(super) fn supports_upload_safe(&self) -> bool => match self { Benchmarks::Store(s) => s.benches().is_ok(), Benchmarks::Http(h) => h.has_feature(FEATURE_BENCH_UPLOAD_SAFE).unwrap_or(false) };
-        /// `POST /api/bench/benchmarks/{id}/entries`.
-        pub fn start_entry(&self, id: &str, req: StartBenchEntry) -> Result<BenchEntry, Error> => self.start_entry_with_id(id, req, None);
+    /// These calls with every request to a server ending by `deadline` (in process, the same calls).
+    pub fn until(&self, deadline: Instant) -> Benchmarks {
+        match self {
+            Benchmarks::Http(h) => Benchmarks::Http(Arc::new(h.until(deadline))),
+            here => here.clone(),
+        }
+    }
+
+    /// Fails where there are no benchmarks (mock, or server without `vision_bench`).
+    pub fn check(&self) -> Result<(), Error> {
+        self.via().map(|_| ())
+    }
+
+    /// Makes a benchmark from deterministic generated scenes and returns its [`BenchDetail`].
+    pub fn create_generated_bench(
+        &self,
+        req: CreateGeneratedBench,
+    ) -> Result<crate::types::bench::BenchDetail, Error> {
+        Ok(ops::detail(self.create_generated(req)?, &[]))
+    }
+
+    /// Whether this backend supports client-chosen `entry_id` and conditional `?only_if_open=true[&delete=true]` stops.
+    pub(super) fn supports_upload_safe(&self) -> bool {
+        match self {
+            Benchmarks::Store(s) => s.benches().is_ok(),
+            Benchmarks::Http(h) => h.has_feature(FEATURE_BENCH_UPLOAD_SAFE).unwrap_or(false),
+        }
+    }
+
+    /// `POST /api/bench/benchmarks/{id}/entries`.
+    pub fn start_entry(&self, id: &str, req: StartBenchEntry) -> Result<BenchEntry, Error> {
+        self.start_entry_with_id(id, req, None)
     }
 
     bench_dispatch! {

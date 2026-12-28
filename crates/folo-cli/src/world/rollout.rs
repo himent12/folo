@@ -43,22 +43,63 @@ pub(crate) fn check_non_neg_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]
     pairs.iter().try_for_each(|&(f, v)| check_non_neg_f32(f, v))
 }
 
-delegate_methods! {
-    /// Validate that every present `(flag, Some(path))` pair is non-empty.
-    pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> => pairs.iter().try_for_each(|&(f, opt)| check_optional_path(f, opt));
-    /// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
-    pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> => psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 });
-    /// Atomically write `bytes` to `path`, creating parent directories as needed.
-    pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> => { ensure_parent_dir(path)?; let mut o = OutputFile::new_explicit(command, path.to_path_buf())?; o.write_bytes(bytes)?; o.publish().map(|_| ()) };
-    /// Format an optional value with `f`, returning `"n/a"` when `None`.
-    pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String => v.map_or_else(|| "n/a".into(), f);
-    /// Validate world ODE sampling arguments and parse `--schedule`.
-    pub(crate) fn check_world_sample_args(denoise_steps: Option<usize>, schedule: &str, cfg: f32, cfg_rescale: f32) -> Result<folo_world::TimeSchedule, CliError> => { check_pos_all(&[("--denoise-steps", denoise_steps)])?; let s = parse_schedule(schedule)?; check_non_neg_f32("--cfg", cfg)?; check_unit_f32("--cfg-rescale", cfg_rescale)?; Ok(s) };
-    /// Resize `img` to `target_size` only when its dimensions differ.
-    pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image => if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) };
-    /// Return the canonical lowercase label for a [`DoneFlag`].
-    pub(crate) fn done_label(d: DoneFlag) -> &'static str => match d { DoneFlag::Running => "running", DoneFlag::Terminated => "terminated", DoneFlag::Truncated => "truncated" };
-    fn invalid_action(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Usage, "invalid_action", msg);
+/// Validate that every present `(flag, Some(path))` pair is non-empty.
+pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> {
+    pairs.iter().try_for_each(|&(f, opt)| check_optional_path(f, opt))
+}
+
+/// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
+pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> {
+    psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
+}
+
+/// Atomically write `bytes` to `path`, creating parent directories as needed.
+pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    ensure_parent_dir(path)?;
+    let mut o = OutputFile::new_explicit(command, path.to_path_buf())?;
+    o.write_bytes(bytes)?;
+    o.publish().map(|_| ())
+}
+
+/// Format an optional value with `f`, returning `"n/a"` when `None`.
+pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
+    v.map_or_else(|| "n/a".into(), f)
+}
+
+/// Validate world ODE sampling arguments and parse `--schedule`.
+pub(crate) fn check_world_sample_args(
+    denoise_steps: Option<usize>,
+    schedule: &str,
+    cfg: f32,
+    cfg_rescale: f32,
+) -> Result<folo_world::TimeSchedule, CliError> {
+    check_pos_all(&[("--denoise-steps", denoise_steps)])?;
+    let s = parse_schedule(schedule)?;
+    check_non_neg_f32("--cfg", cfg)?;
+    check_unit_f32("--cfg-rescale", cfg_rescale)?;
+    Ok(s)
+}
+
+/// Resize `img` to `target_size` only when its dimensions differ.
+pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+    if [img.width, img.height] == target_size {
+        img
+    } else {
+        resize_frame(&img, target_size, ResizeMode::default())
+    }
+}
+
+/// Return the canonical lowercase label for a [`DoneFlag`].
+pub(crate) fn done_label(d: DoneFlag) -> &'static str {
+    match d {
+        DoneFlag::Running => "running",
+        DoneFlag::Terminated => "terminated",
+        DoneFlag::Truncated => "truncated",
+    }
+}
+
+fn invalid_action(msg: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_action", msg)
 }
 
 /// Dispatch a block over either a pixel-space `FlowWorldModel` or a VAE-wrapped `LatentFlowWorldModel`.
@@ -489,7 +530,8 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         Some(p) => {
             let [fw, fh] = filmstrip_size.unwrap_or([0, 0]);
             format!(
-                "wrote {fw}x{fh} rollout filmstrip ({} steps) to {} ({mean_step_ms:.2} ms/step, {fps:.1} FPS)",
+                "wrote {fw}x{fh} rollout filmstrip ({} steps) to {} ({mean_step_ms:.2} ms/step, {fps:.1} \
+                 FPS)",
                 inputs.actions.len(),
                 json::path(p)
             )

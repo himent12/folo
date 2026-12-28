@@ -41,19 +41,8 @@ use crate::output::{CliError, ExitCode, Out, record_path};
 const TC_F16_NOTE: &str =
     "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them";
 
-delegate_methods! {
-    pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError => engine_error(command, e.into());
-    pub(super) fn class_name(classes: &[String], class: u32) -> String => classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string());
-    pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError => CliError::new(ExitCode::Usage, "invalid_config", message).hint(format!("see `folo describe {command} --json` for the accepted ranges"));
-    pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> => bounds::UNIT_INTERVAL.contains_f64(f64::from(v)).then_some(()).ok_or_else(|| invalid_config(command, format!("{flag} must be in 0..=1, got {v}")));
-    pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> => bounds::POSITIVE_INT.contains_u64(v).then_some(()).ok_or_else(|| invalid_config(command, format!("{flag} must be at least 1")));
-    /// Check the inference canvas side and name the offending flag in a usage error.
-    pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> => bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)).then_some(()).ok_or_else(|| usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)));
-    pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> => bounds::UNIT_INTERVAL.contains_f64(f64::from(v)).then_some(()).ok_or_else(|| usage_err(format!("--fusion-iou must be in 0..=1, got {v}")));
-    pub(super) fn precision_of(model: &Detector) -> &'static str => if model.int8().is_some() { "int8" } else if model.dtype() == Precision::F16.dtype() { Precision::F16.as_str() } else { Precision::F32.as_str() };
-    pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool => explicit.iter().any(|s| s == id);
-    fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> => if auto_size && batch != 1 { Err(invalid_config(command, "--auto-size requires --batch 1")) } else { Ok(()) };
-    fn check_val_views(args: &ValArgs) -> Result<(), CliError> => { check_paired_size("val", args.imgsz, args.paired_imgsz)?; check_auto_batch("val", args.auto_size, args.batch) };
+pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
+    engine_error(command, e.into())
 }
 
 /// A weights file that cannot be read: `invalid_weights` saying what the file is not.
@@ -69,6 +58,29 @@ pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> Cl
         );
     }
     err
+}
+
+pub(super) fn class_name(classes: &[String], class: u32) -> String {
+    classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
+}
+
+pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_config", message)
+        .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
+}
+
+pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> {
+    bounds::UNIT_INTERVAL
+        .contains_f64(f64::from(v))
+        .then_some(())
+        .ok_or_else(|| invalid_config(command, format!("{flag} must be in 0..=1, got {v}")))
+}
+
+pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> {
+    bounds::POSITIVE_INT
+        .contains_u64(v)
+        .then_some(())
+        .ok_or_else(|| invalid_config(command, format!("{flag} must be at least 1")))
 }
 
 /// Prints the human-readable mAP/P/R table shared by `folo val` and `folo train` summaries.
@@ -92,6 +104,47 @@ pub(crate) fn print_metrics_table(
     for c in per_class {
         row(&class_name(names, c.class), c.map50, c.map50_95, c.precision, c.recall);
     }
+}
+
+pub(super) fn precision_of(model: &Detector) -> &'static str {
+    if model.int8().is_some() {
+        "int8"
+    } else if model.dtype() == Precision::F16.dtype() {
+        Precision::F16.as_str()
+    } else {
+        Precision::F32.as_str()
+    }
+}
+
+/// Check the inference canvas side and name the offending flag in a usage error.
+pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> {
+    bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)).then_some(()).ok_or_else(|| {
+        usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX))
+    })
+}
+
+pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> {
+    bounds::UNIT_INTERVAL
+        .contains_f64(f64::from(v))
+        .then_some(())
+        .ok_or_else(|| usage_err(format!("--fusion-iou must be in 0..=1, got {v}")))
+}
+
+pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
+    explicit.iter().any(|s| s == id)
+}
+
+fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> {
+    if auto_size && batch != 1 {
+        Err(invalid_config(command, "--auto-size requires --batch 1"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
+    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
+    check_auto_batch("val", args.auto_size, args.batch)
 }
 
 pub(super) use crate::output_file::ensure_parent;
@@ -378,9 +431,14 @@ struct ViewCounts {
 }
 
 impl Views {
-    delegate_methods! {
-        fn mode(&self, fallback: MultiViewMode) -> MultiViewMode => if self.pyramid.is_some() { MultiViewMode::Pyramid } else if self.paired.is_some() { MultiViewMode::Paired } else { fallback };
-        fn override_size(&self, model: &Detector) -> Result<Option<u32>, folo_vision::Error> => if self.auto_size { model.max_auto_size().map(Some) } else { Ok(self.pyramid.map(|s| s[0])) };
+    fn mode(&self, fallback: MultiViewMode) -> MultiViewMode {
+        if self.pyramid.is_some() {
+            MultiViewMode::Pyramid
+        } else if self.paired.is_some() {
+            MultiViewMode::Paired
+        } else {
+            fallback
+        }
     }
 
     fn shape(&self, mut shape: String, rect: bool) -> String {
@@ -399,6 +457,10 @@ impl Views {
             shape.push_str(" tta-hflip");
         }
         shape
+    }
+
+    fn override_size(&self, model: &Detector) -> Result<Option<u32>, folo_vision::Error> {
+        if self.auto_size { model.max_auto_size().map(Some) } else { Ok(self.pyramid.map(|s| s[0])) }
     }
 
     fn report(

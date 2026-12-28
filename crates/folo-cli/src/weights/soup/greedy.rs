@@ -99,22 +99,40 @@ pub(super) struct GreedyReport {
     pub(super) delta_map50_95: f64,
 }
 
-delegate_methods! {
-    fn file_label(path: &Path) -> String => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-    fn json_metric(v: f64) -> Value => if v.is_finite() { json!(v) } else { Value::Null };
-    fn sort_key(ap: f64) -> f64 => if ap.is_finite() { ap } else { f64::NEG_INFINITY };
-    /// Deterministic ranking: descending `mAP50-95` (`total_cmp`, non-finite treated as `-inf`), breaking ties by ascending original CLI input index.
-    fn rank_candidates(scores: &[f64]) -> Vec<usize> => { let mut r: Vec<usize> = (0..scores.len()).collect(); r.sort_by(|&a, &b| sort_key(scores[b]).total_cmp(&sort_key(scores[a])).then_with(|| a.cmp(&b))); r };
-    /// Strict improvement gate: `trial_ap` must be finite and strictly exceed `best_ap + min_delta`.
-    fn should_accept_trial(trial_ap: f64, best_ap: f64, min_delta: f64) -> bool => trial_ap.is_finite() && best_ap.is_finite() && trial_ap > best_ap + min_delta;
+fn file_label(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+fn json_metric(v: f64) -> Value {
+    if v.is_finite() { json!(v) } else { Value::Null }
+}
+
+fn sort_key(ap: f64) -> f64 {
+    if ap.is_finite() { ap } else { f64::NEG_INFINITY }
+}
+
+/// Rank by descending mAP50-95, treating non-finite scores as negative infinity.
+/// Break ties by ascending input index.
+fn rank_candidates(scores: &[f64]) -> Vec<usize> {
+    let mut r: Vec<usize> = (0..scores.len()).collect();
+    r.sort_by(|&a, &b| sort_key(scores[b]).total_cmp(&sort_key(scores[a])).then_with(|| a.cmp(&b)));
+    r
+}
+
+/// Strict improvement gate: `trial_ap` must be finite and strictly exceed `best_ap + min_delta`.
+fn should_accept_trial(trial_ap: f64, best_ap: f64, min_delta: f64) -> bool {
+    trial_ap.is_finite() && best_ap.is_finite() && trial_ap > best_ap + min_delta
 }
 
 impl GreedyReport {
-    delegate_methods! {
-        /// Structured JSON for `--json` stdout output (normalized forward-slash paths).
-        pub(super) fn to_json(&self) -> Value => self.serialize(false);
-        /// Compact provenance stored inside the output `.folo` header's `folo.soup.greedy` (basenames only).
-        fn to_provenance_json(&self) -> Value => self.serialize(true);
+    /// Structured JSON for `--json` stdout output (normalized forward-slash paths).
+    pub(super) fn to_json(&self) -> Value {
+        self.serialize(false)
+    }
+
+    /// Compact provenance stored inside the output `.folo` header's `folo.soup.greedy` (basenames only).
+    fn to_provenance_json(&self) -> Value {
+        self.serialize(true)
     }
 
     fn serialize(&self, provenance: bool) -> Value {

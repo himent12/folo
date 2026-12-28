@@ -16,8 +16,8 @@ use super::{
     output_data_error, split::split_config, splits_json,
 };
 
-delegate_methods! {
-    fn invalid_merge(message: impl Into<String>) -> CliError => invalid_ds("merge", message, true);
+fn invalid_merge(message: impl Into<String>) -> CliError {
+    invalid_ds("merge", message, true)
 }
 
 fn parse_class_map(

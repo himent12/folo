@@ -62,80 +62,50 @@ pub fn run(cmd: WorldCommand, out: Out) -> Result<(), CliError> {
 
 // ---- envs --------------------------------------------------------------------------------------------------------
 
-const ENV_META: &[(&str, &str, &str)] = &[
-    (
-        "arena",
-        "Arena",
-        "2D physics arena with controllable player disc, elastic bouncing shapes, collectible golden stars and static obstacles.",
-    ),
-    (
-        "breakout",
-        "Breakout",
-        "Arcade brick-breaker with cyan paddle, swept circle-vs-AABB ball physics and a persistent 4x6 brick grid.",
-    ),
-    (
-        "drive",
-        "Drive",
-        "Top-down closed-track driving with steering, throttle, sequential checkpoint gates and a patrolling hazard.",
-    ),
-    (
-        "pong",
-        "Pong",
-        "2D arcade paddle rally against an AI opponent with spin/angle ball physics and score HUD.",
-    ),
-    (
-        "snake",
-        "Snake",
-        "Grid-based Snake with growing body segments, deterministic apple respawns and wall/self collision termination.",
-    ),
-    (
-        "shooter",
-        "Shooter",
-        "Top-down Space Shooter with a player starship, descending invader waves, laser bolts and lives/score HUD.",
-    ),
-    (
-        "pacman",
-        "Pac-Man",
-        "11x11 symmetric arcade maze with pellets, power pellets and two deterministic chasing/frightened ghosts.",
-    ),
-    (
-        "fps3d",
-        "FPS 3D",
-        "First-person DDA raycaster corridor arena with depth-fogged walls, 3D billboard enemies, projectiles and pickups.",
-    ),
-    (
-        "flight3d",
-        "Flight 3D",
-        "First-person 3D canyon trench-run flight game with banking horizon roll/pitch, glowing rings, pillars and blaster fire.",
-    ),
-    (
-        "racer3d",
-        "Racer 3D",
-        "Perspective 3D highway circuit racer with rolling elevation hills, rival cars, boost pads and high-speed crash termination.",
-    ),
-];
-
-delegate_methods! {
-    fn env_meta(id: &str) -> (&'static str, &'static str) => ENV_META.iter().find(|&&(k, _, _)| k == id).map_or(("World", "Built-in deterministic world environment."), |&(_, n, d)| (n, d));
-    pub(super) fn format_schedule(schedule: TimeSchedule) -> String => match schedule { TimeSchedule::Uniform => "uniform".into(), TimeSchedule::Cosine => "cosine".into(), TimeSchedule::Shifted(s) => format!("shifted:{s}") };
-    #[inline] pub(super) fn normalize_zero(v: f32) -> f32 => if v == 0.0 { 0.0 } else { v };
-    pub(crate) fn device_label(device: Device) -> String => match device { Device::Cpu => "cpu".into(), Device::Gpu(i) => format!("gpu:{i}") };
-    pub(super) fn display_data_path(err_path: &Path, fallback: &Path) -> String => if !err_path.as_os_str().is_empty() { json::path(err_path) } else if !fallback.as_os_str().is_empty() { json::path(fallback) } else { "<unknown path>".into() };
-    pub(crate) fn check_non_empty_path(flag: &str, path: &Path) -> Result<(), CliError> => { usage_if!(path.as_os_str().is_empty(), "{flag} path must not be empty"); Ok(()) };
-    pub(crate) fn check_optional_path(flag: &str, path: Option<&Path>) -> Result<(), CliError> => path.map_or(Ok(()), |p| check_non_empty_path(flag, p));
-    pub(crate) fn check_pos(flag: &str, v: impl Into<Option<u64>>) -> Result<(), CliError> => check_bound_u64(flag, v, bounds::POSITIVE_INT, "at least 1");
-    pub(crate) fn check_bound_u64(flag: &str, v: impl Into<Option<u64>>, b: NumericBounds, desc: &str) -> Result<(), CliError> => { if let Some(v) = v.into() { invalid_if!(!b.contains_u64(v), "{flag} must be {desc}, got {v}"); } Ok(()) };
-    pub(crate) fn check_bound_f64(flag: &str, v: impl Into<Option<f64>>, b: NumericBounds, desc: &str) -> Result<(), CliError> => { if let Some(v) = v.into() { invalid_if!(!b.contains_f64(v), "{flag} must be finite {desc}, got {v}"); } Ok(()) };
-    pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> => { if let Some(v) = v.into() { invalid_if!(!bounds::UNIT_INTERVAL.contains_f64(f64::from(v)), "{flag} must be finite in 0..=1, got {v}"); } Ok(()) };
-    pub(crate) fn check_non_neg_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> => { if let Some(v) = v.into() { invalid_if!(!bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)), "{flag} must be finite and >= 0, got {v}"); } Ok(()) };
-    pub(crate) fn probe_env_action_space(env_id: &str, resolution: [u32; 2], continuous: bool) -> Result<ActionSpace, CliError> => Ok(create_env(env_id, EnvConfig { resolution, fps: 15.0, max_steps: 32, continuous: Some(continuous) }).map_err(|e| invalid_config(e.to_string()))?.action_space());
-    pub(super) fn check_action_space_compat(meta: &WorldWeightsMeta, candidate: &ActionSpace, source_label: &str) -> Result<(), CliError> => check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label);
-    pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CliError> => if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p).map_err(|e| io_err(format!("cannot create {}: {e}", json::path(p)))) } else { Ok(()) };
-    pub(crate) fn watch_run_stop(dir: Option<&Path>, interrupt_msg: &'static str) -> Arc<AtomicBool> => { let s = Arc::new(AtomicBool::new(false)); crate::train::watch_interrupt(s.clone(), interrupt_msg); if let Some(d) = dir { crate::train::watch_stop_file(d, s.clone()); } s };
-    pub(super) fn world_weights_error(path: &Path, e: WorldError) -> CliError => world_file_error(path, e, "world", "pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`");
-    pub(crate) fn describe_action_space(space: &ActionSpace) -> String => describe_api_action_space(&action_space_to_api(space));
-    pub(crate) fn solver_name(solver: OdeSolver) -> &'static str => solver.to_api().as_str();
-    pub(crate) fn format_bytes(bytes: u64) -> String => { let b = bytes as f64; if b >= 1073741824.0 { format!("{:.2} GiB", b / 1073741824.0) } else if b >= 1048576.0 { format!("{:.2} MiB", b / 1048576.0) } else if b >= 1024.0 { format!("{:.1} KiB", b / 1024.0) } else { format!("{bytes} B") } };
+fn env_meta(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "arena" => (
+            "Arena",
+            "2D physics arena with controllable player disc, elastic bouncing shapes, collectible golden stars and static obstacles.",
+        ),
+        "breakout" => (
+            "Breakout",
+            "Arcade brick-breaker with cyan paddle, swept circle-vs-AABB ball physics and a persistent 4x6 brick grid.",
+        ),
+        "drive" => (
+            "Drive",
+            "Top-down closed-track driving with steering, throttle, sequential checkpoint gates and a patrolling hazard.",
+        ),
+        "pong" => (
+            "Pong",
+            "2D arcade paddle rally against an AI opponent with spin/angle ball physics and score HUD.",
+        ),
+        "snake" => (
+            "Snake",
+            "Grid-based Snake with growing body segments, deterministic apple respawns and wall/self collision termination.",
+        ),
+        "shooter" => (
+            "Shooter",
+            "Top-down Space Shooter with a player starship, descending invader waves, laser bolts and lives/score HUD.",
+        ),
+        "pacman" => (
+            "Pac-Man",
+            "11x11 symmetric arcade maze with pellets, power pellets and two deterministic chasing/frightened ghosts.",
+        ),
+        "fps3d" => (
+            "FPS 3D",
+            "First-person DDA raycaster corridor arena with depth-fogged walls, 3D billboard enemies, projectiles and pickups.",
+        ),
+        "flight3d" => (
+            "Flight 3D",
+            "First-person 3D canyon trench-run flight game with banking horizon roll/pitch, glowing rings, pillars and blaster fire.",
+        ),
+        "racer3d" => (
+            "Racer 3D",
+            "Perspective 3D highway circuit racer with rolling elevation hills, rival cars, boost pads and high-speed crash termination.",
+        ),
+        _ => ("World", "Built-in deterministic world environment."),
+    }
 }
 
 fn envs(out: Out) -> Result<(), CliError> {
@@ -188,28 +158,26 @@ fn stats(args: WorldStatsArgs, out: Out) -> Result<(), CliError> {
         "has_rewards": m.has_rewards, "has_dones": m.has_dones, "action_space": m.action_space,
         "splits": { "train": ds.train.len(), "val": ds.val.len(), "test": ds.test.len() }, "stats": st,
     }));
-    out.human_lines([
-        format!("{name}  ({storage}, {:?}, {})", m.codec, json::path(&ds.root)),
-        format!(
-            "episodes {} (train {} · val {} · test {})   frames {}   transitions {}   size {}",
-            st.total_episodes,
-            st.train.episodes,
-            st.val.episodes,
-            st.test.episodes,
-            st.total_frames,
-            st.total_transitions,
-            format_bytes(st.total_bytes)
-        ),
-        format!(
-            "frame    {}x{} @ {:.1} fps   rewards {}   dones {}   actions {}",
-            m.resolution[0],
-            m.resolution[1],
-            m.fps,
-            if m.has_rewards { "yes" } else { "no" },
-            if m.has_dones { "yes" } else { "no" },
-            describe_action_space(&m.action_space)
-        ),
-    ]);
+    out.human(format!("{name}  ({storage}, {:?}, {})", m.codec, json::path(&ds.root)));
+    out.human(format!(
+        "episodes {} (train {} · val {} · test {})   frames {}   transitions {}   size {}",
+        st.total_episodes,
+        st.train.episodes,
+        st.val.episodes,
+        st.test.episodes,
+        st.total_frames,
+        st.total_transitions,
+        format_bytes(st.total_bytes),
+    ));
+    out.human(format!(
+        "frame    {}x{} @ {:.1} fps   rewards {}   dones {}   actions {}",
+        m.resolution[0],
+        m.resolution[1],
+        m.fps,
+        if m.has_rewards { "yes" } else { "no" },
+        if m.has_dones { "yes" } else { "no" },
+        describe_action_space(&m.action_space),
+    ));
     for (label, split_st) in [("train", &st.train), ("val", &st.val), ("test", &st.test)] {
         if split_st.episodes == 0 {
             continue;
@@ -373,6 +341,19 @@ pub(super) fn parse_schedule(spec: &str) -> Result<TimeSchedule, CliError> {
     Ok(schedule)
 }
 
+pub(super) fn format_schedule(schedule: TimeSchedule) -> String {
+    match schedule {
+        TimeSchedule::Uniform => "uniform".to_string(),
+        TimeSchedule::Cosine => "cosine".to_string(),
+        TimeSchedule::Shifted(s) => format!("shifted:{s}"),
+    }
+}
+
+#[inline]
+pub(super) fn normalize_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
 pub(crate) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Result<[u32; 2], CliError> {
     let s = spec.trim();
     let (w_str, h_str) = match s.split_once(['x', 'X']) {
@@ -403,6 +384,13 @@ pub(crate) fn resolve_world_device(command: &str, device_str: &str) -> Result<De
     Ok(device)
 }
 
+pub(crate) fn device_label(device: Device) -> String {
+    match device {
+        Device::Cpu => "cpu".to_string(),
+        Device::Gpu(i) => format!("gpu:{i}"),
+    }
+}
+
 pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliError> {
     if !path.exists() {
         return Err(not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path)))
@@ -411,6 +399,16 @@ pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliE
             ));
     }
     open_world(path).map_err(|e| world_data_error(e, path))
+}
+
+pub(super) fn display_data_path(err_path: &Path, fallback: &Path) -> String {
+    if !err_path.as_os_str().is_empty() {
+        json::path(err_path)
+    } else if !fallback.as_os_str().is_empty() {
+        json::path(fallback)
+    } else {
+        "<unknown path>".into()
+    }
 }
 
 pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
@@ -442,6 +440,65 @@ pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
         DataError::Config(m) => invalid_config(m),
         e => io_err(e.to_string()),
     }
+}
+
+pub(crate) fn check_non_empty_path(flag: &str, path: &Path) -> Result<(), CliError> {
+    usage_if!(path.as_os_str().is_empty(), "{flag} path must not be empty");
+    Ok(())
+}
+
+pub(crate) fn check_optional_path(flag: &str, path: Option<&Path>) -> Result<(), CliError> {
+    path.map_or(Ok(()), |p| check_non_empty_path(flag, p))
+}
+
+pub(crate) fn check_pos(flag: &str, v: impl Into<Option<u64>>) -> Result<(), CliError> {
+    check_bound_u64(flag, v, bounds::POSITIVE_INT, "at least 1")
+}
+
+pub(crate) fn check_bound_u64(
+    flag: &str,
+    v: impl Into<Option<u64>>,
+    b: NumericBounds,
+    desc: &str,
+) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(!b.contains_u64(v), "{flag} must be {desc}, got {v}");
+    Ok(())
+}
+
+pub(crate) fn check_bound_f64(
+    flag: &str,
+    v: impl Into<Option<f64>>,
+    b: NumericBounds,
+    desc: &str,
+) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(!b.contains_f64(v), "{flag} must be finite {desc}, got {v}");
+    Ok(())
+}
+
+pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(!bounds::UNIT_INTERVAL.contains_f64(f64::from(v)), "{flag} must be finite in 0..=1, got {v}");
+    Ok(())
+}
+
+pub(crate) fn check_non_neg_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
+    let Some(v) = v.into() else { return Ok(()) };
+    invalid_if!(
+        !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)),
+        "{flag} must be finite and >= 0, got {v}"
+    );
+    Ok(())
+}
+
+pub(crate) fn probe_env_action_space(
+    env_id: &str,
+    resolution: [u32; 2],
+    continuous: bool,
+) -> Result<ActionSpace, CliError> {
+    let cfg = EnvConfig { resolution, fps: 15.0, max_steps: 32, continuous: Some(continuous) };
+    Ok(create_env(env_id, cfg).map_err(|e| invalid_config(e.to_string()))?.action_space())
 }
 
 pub(crate) fn resolve_default_action_space(
@@ -485,6 +542,14 @@ pub(crate) fn check_action_space_compat_raw(
         "{source_label} action space {cand_cfg:?} does not match model {model_action:?}"
     );
     Ok(())
+}
+
+pub(super) fn check_action_space_compat(
+    meta: &WorldWeightsMeta,
+    candidate: &ActionSpace,
+    source_label: &str,
+) -> Result<(), CliError> {
+    check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label)
 }
 
 pub(super) fn load_vae_for_world_model(
@@ -612,6 +677,23 @@ pub(crate) fn open_training_dataset(data_path: &Path, hint: &str) -> Result<Load
     Ok(loaded)
 }
 
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn watch_run_stop(dir: Option<&Path>, interrupt_msg: &'static str) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    crate::train::watch_interrupt(stop.clone(), interrupt_msg);
+    if let Some(d) = dir {
+        crate::train::watch_stop_file(d, stop.clone());
+    }
+    stop
+}
+
 pub(crate) fn run_weights_json(dir: &Path, best_ok: bool) -> Value {
     let weights = dir.join("weights");
     let (last, best) = (weights.join("last.folo"), weights.join("best.folo"));
@@ -660,6 +742,15 @@ pub(super) fn load_world_model(
     Ok((model, meta))
 }
 
+pub(super) fn world_weights_error(path: &Path, e: WorldError) -> CliError {
+    world_file_error(
+        path,
+        e,
+        "world",
+        "pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`",
+    )
+}
+
 pub(crate) fn world_error(command: &str, e: WorldError) -> CliError {
     let msg = folo_api::codes::cap(&e.to_string(), folo_api::codes::MAX_MESSAGE_CHARS);
     match e {
@@ -686,6 +777,10 @@ pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace {
     }
 }
 
+pub(crate) fn describe_action_space(space: &ActionSpace) -> String {
+    describe_api_action_space(&action_space_to_api(space))
+}
+
 fn describe_api_action_space(space: &WorldActionSpace) -> String {
     match space {
         WorldActionSpace::Discrete { names } => format!("discrete({}) [{}]", names.len(), names.join(", ")),
@@ -693,6 +788,26 @@ fn describe_api_action_space(space: &WorldActionSpace) -> String {
             format!("continuous({dim}) [{}]", names.join(", "))
         }
         WorldActionSpace::Unknown => "unknown".into(),
+    }
+}
+
+pub(crate) fn solver_name(solver: OdeSolver) -> &'static str {
+    solver.to_api().as_str()
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

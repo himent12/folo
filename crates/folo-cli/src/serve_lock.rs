@@ -101,11 +101,9 @@ impl Drop for ServeLock {
 
 const SERVES_TIMEOUT: Duration = Duration::from_secs(20);
 
-delegate_methods! {
-    /// Returns true when the server at `url` reports serving `dir` via `/api/system`.
-    pub fn serves(url: &str, dir: &Path, token: Option<&str>, tls_ca: Option<&folo_client::TlsCa>) -> bool => serves_within(url, dir, token, tls_ca, SERVES_TIMEOUT);
-    /// True when `a` and `b` resolve to the same path.
-    pub fn same_dir(a: &Path, b: &Path) -> bool => match (std::fs::canonicalize(a), std::fs::canonicalize(b)) { (Ok(a), Ok(b)) => a == b, _ => a == b };
+/// Returns true when the server at `url` reports serving `dir` via `/api/system`.
+pub fn serves(url: &str, dir: &Path, token: Option<&str>, tls_ca: Option<&folo_client::TlsCa>) -> bool {
+    serves_within(url, dir, token, tls_ca, SERVES_TIMEOUT)
 }
 
 fn serves_within(
@@ -128,6 +126,14 @@ fn serves_within(
         .ok()
         .and_then(|s| s.data_dir)
         .is_some_and(|d| same_dir(Path::new(&d), dir))
+}
+
+/// True when `a` and `b` resolve to the same path.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 #[cfg(test)]

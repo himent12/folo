@@ -397,10 +397,17 @@ fn resource_error(uri: &str, e: Error) -> McpError {
     }
 }
 
-crate::delegate_methods! {
-    fn not_found(uri: &str) -> McpError => McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })));
-    fn json_resource(uri: String, mut v: Value) -> ResourceContents => { folo_api::json::clean_floats(&mut v); ResourceContents::text(v.to_string(), uri).with_mime_type("application/json") };
-    fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents => ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime);
+fn not_found(uri: &str) -> McpError {
+    McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })))
+}
+
+fn json_resource(uri: String, mut v: Value) -> ResourceContents {
+    folo_api::json::clean_floats(&mut v);
+    ResourceContents::text(v.to_string(), uri).with_mime_type("application/json")
+}
+
+fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents {
+    ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime)
 }
 
 /// Tail-caps `metrics.steps` and `metrics.epochs` for `folo://world/runs/{id}` so long runs
@@ -470,9 +477,8 @@ impl ServerHandler for FoloMcp {
             .with_instructions(instructions(self.inner.opts.read_only))
     }
 
-    crate::delegate_methods! {
-        fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> => Cow::Borrowed(&VERSIONS);
-        fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> => tools::listed(self.inner.opts.read_only).find(|t| t.name == name).map(tools::ToolDef::tool);
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&VERSIONS)
     }
 
     #[allow(deprecated)]
@@ -492,6 +498,10 @@ impl ServerHandler for FoloMcp {
         Ok(ListToolsResult::with_all_items(
             tools::listed(self.inner.opts.read_only).map(tools::ToolDef::tool).collect(),
         ))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        tools::listed(self.inner.opts.read_only).find(|t| t.name == name).map(tools::ToolDef::tool)
     }
 
     async fn call_tool(

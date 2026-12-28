@@ -19,9 +19,23 @@ pub(crate) struct SimdOverrides {
 }
 
 impl SimdOverrides {
-    delegate_methods! {
-        pub(crate) fn from_env() -> Self => Self { scalar: std::env::var_os("FOLO_Q8_SCALAR").is_some(), no_vnni: std::env::var_os("FOLO_Q8_NO_VNNI").is_some(), no_avx512: std::env::var_os("FOLO_Q8_NO_AVX512").is_some() };
-        pub(crate) fn active_names(self) -> Vec<&'static str> => [(self.scalar, "FOLO_Q8_SCALAR"), (self.no_vnni, "FOLO_Q8_NO_VNNI"), (self.no_avx512, "FOLO_Q8_NO_AVX512")].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
+    pub(crate) fn from_env() -> Self {
+        Self {
+            scalar: std::env::var_os("FOLO_Q8_SCALAR").is_some(),
+            no_vnni: std::env::var_os("FOLO_Q8_NO_VNNI").is_some(),
+            no_avx512: std::env::var_os("FOLO_Q8_NO_AVX512").is_some(),
+        }
+    }
+
+    pub(crate) fn active_names(self) -> Vec<&'static str> {
+        [
+            (self.scalar, "FOLO_Q8_SCALAR"),
+            (self.no_vnni, "FOLO_Q8_NO_VNNI"),
+            (self.no_avx512, "FOLO_Q8_NO_AVX512"),
+        ]
+        .into_iter()
+        .filter_map(|(on, n)| on.then_some(n))
+        .collect()
     }
 }
 
@@ -49,10 +63,20 @@ fn format_simd(simd: &CpuSimd, overrides: SimdOverrides) -> String {
     format!("{isa} ({})", notes.join("; "))
 }
 
-delegate_methods! {
-    fn abs_path(p: PathBuf) -> PathBuf => std::path::absolute(&p).unwrap_or(p);
-    fn non_empty_env(name: &str) -> Option<PathBuf> => std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    fn resolved_home_dir() -> PathBuf => non_empty_env("FOLO_HOME").unwrap_or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map_or_else(|| PathBuf::from(".folo"), |h| PathBuf::from(h).join(".folo")));
+fn abs_path(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn resolved_home_dir() -> PathBuf {
+    non_empty_env("FOLO_HOME").unwrap_or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map_or_else(|| PathBuf::from(".folo"), |h| PathBuf::from(h).join(".folo"))
+    })
 }
 
 pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
@@ -198,7 +222,8 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         )
     } else {
         format!(
-            "browser   no folo-wasm in {source}; the Playground runs models on the server only (build it with scripts/build-wasm before `npm run build`)"
+            "browser   no folo-wasm in {source}; the Playground runs models on the \
+             server only (build it with scripts/build-wasm before `npm run build`)"
         )
     };
     out.human_lines([

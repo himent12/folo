@@ -53,13 +53,24 @@ pub(super) struct RecalProvenance {
     pub(super) seed: u64,
 }
 
-delegate_methods! {
-    pub(super) fn soup_nn_err(e: folo_nn::Error) -> CliError => match e { folo_nn::Error::Io { path, source } => io_err(format!("{path}: {source}")), other => rt_err("invalid_weights", other.to_string()) };
-    /// Check the canvas size against the bounds for prediction or BatchNorm recalibration.
-    pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> Result<(), CliError> => { let (b, min) = if require_recal { (bounds::RECAL_IMGSZ, 64) } else { (bounds::INFER_IMGSZ, 32) }; if b.contains_u64(u64::from(imgsz)) { Ok(()) } else { Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in {min}..={}", bounds::INFER_IMGSZ_MAX))) } };
-    /// Initialize the requested backend and verify that the detector can be placed on it.
-    pub(super) fn resolve_soup_device(spec: &str) -> Result<Device, CliError> => { crate::engine::init_device(spec); let device = resolve_device(spec).map_err(|e| engine_error("weights soup", e))?; can_place(device).map_err(|e| engine_error("weights soup", e))?; Ok(device) };
-    fn resolve_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> => inputs.iter().map(|p| super::resolve(p)).collect();
+pub(super) fn soup_nn_err(e: folo_nn::Error) -> CliError {
+    match e {
+        folo_nn::Error::Io { path, source } => io_err(format!("{path}: {source}")),
+        other => rt_err("invalid_weights", other.to_string()),
+    }
+}
+
+/// Check the canvas size against the bounds for prediction or BatchNorm recalibration.
+pub(super) fn check_soup_imgsz(imgsz: u32, require_recal: bool, from: &str) -> Result<(), CliError> {
+    let (b, min) = if require_recal { (bounds::RECAL_IMGSZ, 64) } else { (bounds::INFER_IMGSZ, 32) };
+    if b.contains_u64(u64::from(imgsz)) {
+        Ok(())
+    } else {
+        Err(usage_err(format!(
+            "{from} {imgsz} must be a multiple of 32 in {min}..={}",
+            bounds::INFER_IMGSZ_MAX
+        )))
+    }
 }
 
 /// Explain why a split cannot be used and suggest a dataset check when loading found issues.
@@ -108,7 +119,10 @@ pub(super) fn precheck_detectors(
         if file.is_packed() {
             return Err(rt_err(
                 "invalid_weights",
-                format!("{p}: cannot average or evaluate LUT-packed weights; model soup requires unpacked floating-point tensors"),
+                format!(
+                    "{p}: cannot average or evaluate LUT-packed weights; model soup requires \
+                         unpacked floating-point tensors"
+                ),
             )
             .hint("pass unpacked floating-point checkpoints or weights files"));
         }
@@ -116,7 +130,10 @@ pub(super) fn precheck_detectors(
         if meta.extra().contains_key("folo.quant") {
             return Err(rt_err(
                 "invalid_weights",
-                format!("{p}: cannot average or evaluate int8-quantized weights (`folo.quant` is present); model soup requires unquantized floating-point checkpoints or weights"),
+                format!(
+                    "{p}: cannot average or evaluate int8-quantized weights (`folo.quant` is \
+                         present); model soup requires unquantized floating-point checkpoints or weights"
+                ),
             )
             .hint("pass unquantized floating-point checkpoints or weights files"));
         }
@@ -146,11 +163,15 @@ pub(super) fn check_recal_report(report: &BnRecalReport) -> Result<(), CliError>
         return Err(rt_err(
             "invalid_weights",
             format!(
-                "BatchNorm recalibration produced non-finite running statistics across {} layer(s) ({} batch(es), {} image(s)); output was not written",
+                "BatchNorm recalibration produced non-finite running statistics \
+                 across {} layer(s) ({} batch(es), {} image(s)); output was not written",
                 report.layers, report.batches, report.images
             ),
         )
-        .hint("inspect input checkpoints for diverging weights or try a different --recalibrate-data / --imgsz"));
+        .hint(
+            "inspect input checkpoints for diverging weights or try a different --recalibrate-data / \
+               --imgsz",
+        ));
     }
     if report.images == 0 || report.batches == 0 {
         return Err(rt_err(
@@ -245,6 +266,14 @@ pub(super) fn finalize_and_save_detector(
     (summary.output, summary.tensors_written, summary.fused, summary.bytes) =
         (output.to_path_buf(), named.len(), detector.is_fused(), bytes);
     Ok(())
+}
+
+/// Initialize the requested backend and verify that the detector can be placed on it.
+pub(super) fn resolve_soup_device(spec: &str) -> Result<Device, CliError> {
+    crate::engine::init_device(spec);
+    let device = resolve_device(spec).map_err(|e| engine_error("weights soup", e))?;
+    can_place(device).map_err(|e| engine_error("weights soup", e))?;
+    Ok(device)
 }
 
 /// Load just the requested split and reject it if no examples are available.
@@ -425,6 +454,10 @@ fn validate_eval_common(args: &WeightsSoupArgs) -> Result<(Option<GreedyRecalCon
     let device_spec = args.device.as_deref().unwrap_or("auto");
     validate_device_syntax(device_spec)?;
     Ok((recal_cfg, batch, device_spec))
+}
+
+fn resolve_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> {
+    inputs.iter().map(|p| super::resolve(p)).collect()
 }
 
 pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {

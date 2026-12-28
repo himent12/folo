@@ -101,11 +101,12 @@ impl Inner {
     }
 }
 
-crate::delegate_methods! {
-    fn invalid_weights(msg: impl Into<String>, hint: impl Into<String>) -> Error => Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg).hint(hint);
-    fn strip_ema(name: &str) -> Option<&str> => name.strip_prefix("ema.").filter(|rest| !rest.starts_with("__"));
-    /// Report the discrete choices or continuous dimensions of an Omni action space.
-    pub(super) fn summarize_action_space(space: &ActionSpace) -> OmniActionSummary => match space { ActionSpace::Discrete { names } => summarize_model_action(&WorldActionConfig::Discrete { num_actions: names.len() }, Some(space)), ActionSpace::Continuous { dim, .. } => summarize_model_action(&WorldActionConfig::Continuous { dim: *dim }, Some(space)) };
+fn invalid_weights(msg: impl Into<String>, hint: impl Into<String>) -> Error {
+    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg).hint(hint)
+}
+
+fn strip_ema(name: &str) -> Option<&str> {
+    name.strip_prefix("ema.").filter(|rest| !rest.starts_with("__"))
 }
 
 fn map_nn_err(path: &Path, err: folo_nn::Error) -> Error {
@@ -254,6 +255,18 @@ pub(super) fn read_omni_header(policy: &PathPolicy, path: &Path) -> Result<OmniH
         file_bytes,
         vae_fingerprint,
     })
+}
+
+/// Report the discrete choices or continuous dimensions of an Omni action space.
+pub(super) fn summarize_action_space(space: &ActionSpace) -> OmniActionSummary {
+    match space {
+        ActionSpace::Discrete { names } => {
+            summarize_model_action(&WorldActionConfig::Discrete { num_actions: names.len() }, Some(space))
+        }
+        ActionSpace::Continuous { dim, .. } => {
+            summarize_model_action(&WorldActionConfig::Continuous { dim: *dim }, Some(space))
+        }
+    }
 }
 
 pub(super) fn summarize_model_action(

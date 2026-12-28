@@ -316,7 +316,8 @@ fn inspect_fep_shard_file(
             (num_frames?, num_transitions?, id_len?, meta_len?);
         ensure_fmt!(
             num_frames == entry.num_frames as usize && num_frames >= 2 && num_transitions == num_frames - 1,
-            "episode {i} frame/transition mismatch: num_frames={num_frames}, transitions={num_transitions}, index={}",
+            "episode {i} frame/transition mismatch: num_frames={num_frames}, \
+             transitions={num_transitions}, index={}",
             entry.num_frames
         );
         ensure_fmt!(

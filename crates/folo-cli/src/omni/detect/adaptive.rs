@@ -383,17 +383,32 @@ impl AdaptiveCropState {
         }))
     }
 
-    delegate_methods! {
-        #[inline]
-        pub(super) fn budget(&self) -> usize => self.budget;
-        #[inline]
-        pub(super) fn total_crops(&self) -> usize => self.total_crops;
-        /// Reset temporal proposer, post-merge confidence filter, cached causal hints, and source
-        /// cut-guard history for a new clip.
-        pub(super) fn reset_for_clip(&mut self) => { self.reset_for_cut(); self.prev_orig_size = None; self.cut_guard.reset(); };
-        /// Reset temporal proposer, post-merge confidence filter, and cached causal hints on a
-        /// detected cut without invalidating the pending `CutEvaluation` token in `self.cut_guard`.
-        pub(super) fn reset_for_cut(&mut self) => { self.runner.reset(); if let Some(ref mut tc) = self.post_tc { tc.reset(); } self.prev_hints.clear(); };
+    #[inline]
+    pub(super) fn budget(&self) -> usize {
+        self.budget
+    }
+
+    #[inline]
+    pub(super) fn total_crops(&self) -> usize {
+        self.total_crops
+    }
+
+    /// Reset temporal proposer, post-merge confidence filter, cached causal hints, and source
+    /// cut-guard history for a new clip.
+    pub(super) fn reset_for_clip(&mut self) {
+        self.reset_for_cut();
+        self.prev_orig_size = None;
+        self.cut_guard.reset();
+    }
+
+    /// Reset temporal proposer, post-merge confidence filter, and cached causal hints on a
+    /// detected cut without invalidating the pending `CutEvaluation` token in `self.cut_guard`.
+    pub(super) fn reset_for_cut(&mut self) {
+        self.runner.reset();
+        if let Some(ref mut tc) = self.post_tc {
+            tc.reset();
+        }
+        self.prev_hints.clear();
     }
 
     /// Evaluate the full source frame (independent of `--overview-roi`) for either a source
@@ -554,12 +569,8 @@ impl AdaptiveCropState {
     }
 }
 
-delegate_methods! {
-    fn finite_box(b: Xyxy, score: f32) -> bool => [score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite);
-    /// Serialize per-frame adaptive crop proposals into `[{"rect": [x, y, w, h], "origin": "...", "salience": ...}]`.
-    pub(super) fn proposals_to_json(proposals: &[AdaptiveCropProposal]) -> Vec<Value> => proposals.iter().map(|p| json!({ "rect": [p.rect.x, p.rect.y, p.rect.width, p.rect.height], "origin": p.origin, "salience": p.salience })).collect();
-    /// Serialize per-frame [`AdaptiveCropStats`] to JSON.
-    pub(super) fn stats_to_json(stats: &AdaptiveCropStats) -> Value => serde_json::to_value(stats).expect("AdaptiveCropStats serializes");
+fn finite_box(b: Xyxy, score: f32) -> bool {
+    [score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite)
 }
 
 /// Affine box projector from model overview coordinates (optionally cropped from `overview_roi`)
@@ -668,6 +679,25 @@ fn downsample_cut_thumb<'a>(frame: &'a Image, scratch: &mut Vec<u8>) -> Cow<'a, 
         }
     }
     Cow::Owned(Image { width: tw, height: th, data: std::mem::take(scratch) })
+}
+
+/// Serialize per-frame adaptive crop proposals into `[{"rect": [x, y, w, h], "origin": "...", "salience": ...}]`.
+pub(super) fn proposals_to_json(proposals: &[AdaptiveCropProposal]) -> Vec<Value> {
+    proposals
+        .iter()
+        .map(|p| {
+            json!({
+                "rect": [p.rect.x, p.rect.y, p.rect.width, p.rect.height],
+                "origin": p.origin,
+                "salience": p.salience,
+            })
+        })
+        .collect()
+}
+
+/// Serialize per-frame [`AdaptiveCropStats`] to JSON.
+pub(super) fn stats_to_json(stats: &AdaptiveCropStats) -> Value {
+    serde_json::to_value(stats).expect("AdaptiveCropStats serializes")
 }
 
 #[cfg(test)]

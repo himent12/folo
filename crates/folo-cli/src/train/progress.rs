@@ -280,9 +280,21 @@ mod tests {
     use folo_api::{ClassMetrics, Epoch, Loss, ValMetrics};
     use folo_test_support::TestDir;
 
-    delegate_methods! {
-        fn sample_val(map50_95: f32, per_class: Vec<ClassMetrics>) -> ValMetrics => ValMetrics { map50: 0.5, map50_95, precision: 0.6, recall: 0.7, best_f1_conf: Some(0.42), per_class };
-        fn sample_summary(best: Option<(u32, f64)>, best_metrics: Option<ValMetrics>) -> TrainSummary => TrainSummary { status: RunStatus::Completed, epochs_completed: 2, early_stopped: false, best, best_metrics, epochs: Vec::new(), last: None, best_weights: None };
+    fn sample_val(map50_95: f32, per_class: Vec<ClassMetrics>) -> ValMetrics {
+        ValMetrics { map50: 0.5, map50_95, precision: 0.6, recall: 0.7, best_f1_conf: Some(0.42), per_class }
+    }
+
+    fn sample_summary(best: Option<(u32, f64)>, best_metrics: Option<ValMetrics>) -> TrainSummary {
+        TrainSummary {
+            status: RunStatus::Completed,
+            epochs_completed: 2,
+            early_stopped: false,
+            best,
+            best_metrics,
+            epochs: Vec::new(),
+            last: None,
+            best_weights: None,
+        }
     }
 
     #[test]

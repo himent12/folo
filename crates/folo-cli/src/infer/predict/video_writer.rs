@@ -151,8 +151,8 @@ fn remove_temp_slot_best_effort(tmp_dir: &Path, tmp_path: &Path) {
     }
 }
 
-delegate_methods! {
-    fn format_fps(fps: f64) -> String => if fps >= 0.001 { format!("{fps:.6}") } else { format!("{fps:.9}") };
+fn format_fps(fps: f64) -> String {
+    if fps >= 0.001 { format!("{fps:.6}") } else { format!("{fps:.9}") }
 }
 
 struct TempVideoSlot {
@@ -189,9 +189,18 @@ pub(super) struct VideoWriter {
 }
 
 impl VideoWriter {
-    delegate_methods! {
-        pub(super) fn from_args(args: &crate::cli::PredictArgs) -> Option<Self> => args.save_video.as_ref().map(|dst| Self::new(dst.clone(), super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref()), 30.0 / args.vid_stride.max(1) as f64));
-        pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self => Self { dst, ffmpeg_bin, fps: if fps.is_finite() && fps > 0.0 { fps } else { 30.0 }, active: None };
+    pub(super) fn from_args(args: &crate::cli::PredictArgs) -> Option<Self> {
+        args.save_video.as_ref().map(|dst| {
+            Self::new(
+                dst.clone(),
+                super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref()),
+                30.0 / args.vid_stride.max(1) as f64,
+            )
+        })
+    }
+
+    pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self {
+        Self { dst, ffmpeg_bin, fps: if fps.is_finite() && fps > 0.0 { fps } else { 30.0 }, active: None }
     }
 
     /// Sets the target output frame rate before encoding starts, or rejects mismatched rates across multiple

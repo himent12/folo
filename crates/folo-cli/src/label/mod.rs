@@ -311,10 +311,8 @@ fn view(a: LabelViewArgs, out: Out) -> Result<(), CliError> {
     record["path"] = json!(json::path(&path));
     out.record(&record);
     let text = folo_mcp::label::view_text(&r.job_id, image, &r.classes, r.to_review, 1 << 20);
-    out.human_lines([
-        disambiguate_view_boxes(&text, &r.classes).replace("view again with from: ", "add --from "),
-        format!("wrote {}", json::path(&path)),
-    ]);
+    out.human(disambiguate_view_boxes(&text, &r.classes).replace("view again with from: ", "add --from "));
+    out.human(format!("wrote {}", json::path(&path)));
     Ok(())
 }
 
@@ -363,11 +361,8 @@ fn keep_job_image(labels: &Labels, job: &str, path: &Path, at: PathBuf) -> Resul
         .hint("pass -o a new file, or one that is not an image of the job"))
 }
 
-delegate_methods! {
-    fn safe(s: &str) -> String => s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    fn api_error(e: folo_server::error::Error) -> CliError => cli_error(hints::decorate(e, Front::Cli));
-    fn cli_error(e: folo_server::error::Error) -> CliError => cli_store_error(e, "see `folo label <command> --help`");
-    fn usage(message: impl Into<String>) -> CliError => usage_err(message).hint("see `folo label --help`");
+fn safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
 fn expect_map(flags: &[String]) -> Result<BTreeMap<String, String>, CliError> {
@@ -443,8 +438,10 @@ fn box_edit(labels: &Labels, a: &LabelSetArgs) -> Result<BoxEdit, CliError> {
     };
     let boxes = if a.clear {
         Some(Vec::new())
+    } else if a.boxes.is_empty() {
+        None
     } else {
-        (!a.boxes.is_empty()).then(|| a.boxes.iter().map(px).collect::<Result<_, _>>()).transpose()?
+        Some(a.boxes.iter().map(px).collect::<Result<_, _>>()?)
     };
     let relabel = a
         .relabel
@@ -469,6 +466,18 @@ fn box_edit(labels: &Labels, a: &LabelSetArgs) -> Result<BoxEdit, CliError> {
         })
         .transpose()?;
     Ok(BoxEdit { expect: Some(a.expect.clone()), size, boxes, remove, relabel, add })
+}
+
+fn api_error(e: folo_server::error::Error) -> CliError {
+    cli_error(hints::decorate(e, Front::Cli))
+}
+
+fn cli_error(e: folo_server::error::Error) -> CliError {
+    cli_store_error(e, "see `folo label <command> --help`")
+}
+
+fn usage(message: impl Into<String>) -> CliError {
+    usage_err(message).hint("see `folo label --help`")
 }
 
 #[cfg(test)]

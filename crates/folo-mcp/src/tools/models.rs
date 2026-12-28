@@ -142,7 +142,8 @@ impl Inner {
                 };
                 check_val_diag_config(&cfg).map_err(|e| {
                     invalid_arguments(e.body.message).hint(format!(
-                        "worst must be in 1..={MAX_VAL_DIAG_WORST}, thresholds in 0..=1 with diag_bg_iou <= diag_tp_iou"
+                        "worst must be in 1..={MAX_VAL_DIAG_WORST}, thresholds in 0..=1 with diag_bg_iou \
+                         <= diag_tp_iou"
                     ))
                 })?;
                 Ok::<_, Error>(cfg)

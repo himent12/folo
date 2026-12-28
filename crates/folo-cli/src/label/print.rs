@@ -35,15 +35,16 @@ pub(crate) fn print_agent_row(
 pub(super) fn agents(r: &LabelAgentsResult, out: Out) {
     for a in &r.agents {
         let models: Vec<&str> = a.models.iter().map(String::as_str).collect();
-        let (id, available, ver, dm, de, hint) = (
+        print_agent_row(
             a.id.as_str(),
             a.available,
             a.version.as_deref(),
             a.default_model.as_deref(),
             a.default_effort.as_str(),
+            &models,
             a.hint.as_deref(),
+            out,
         );
-        print_agent_row(id, available, ver, dm, de, &models, hint, out);
     }
 }
 

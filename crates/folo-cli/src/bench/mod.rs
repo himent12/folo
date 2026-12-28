@@ -161,13 +161,9 @@ pub(crate) fn map_api_body_error(
     }
 }
 
-delegate_methods! {
-    /// Converts a store/server error to a [`CliError`], mapping bad-input API codes to `usage`.
-    pub(crate) fn cli_store_error(e: folo_server::error::Error, help_hint: &str) -> CliError => map_api_body_error(e.body.code, e.body.message, e.body.hint, help_hint);
-    pub(crate) fn io_err(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Runtime, "io_error", msg);
-    fn default_weight() -> f32 => 1.0;
-    fn api_error(e: folo_server::error::Error) -> CliError => cli_store_error(hints::decorate(e, Front::Cli), "see `folo bench <command> --help`");
-    fn usage(message: impl Into<String>) -> CliError => usage_err(message).hint("see `folo bench --help`");
+/// Converts a store/server error to a [`CliError`], mapping bad-input API codes to `usage`.
+pub(crate) fn cli_store_error(e: folo_server::error::Error, help_hint: &str) -> CliError {
+    map_api_body_error(e.body.code, e.body.message, e.body.hint, help_hint)
 }
 
 /// Emits `value` as a JSON record with `"event": event` added.
@@ -177,6 +173,22 @@ pub(crate) fn record_event(value: &impl Serialize, event: &str, out: Out) {
         obj.insert("event".into(), json!(event));
     }
     out.record(&rec);
+}
+
+pub(crate) fn io_err(msg: impl Into<String>) -> CliError {
+    CliError::new(ExitCode::Runtime, "io_error", msg)
+}
+
+fn default_weight() -> f32 {
+    1.0
+}
+
+fn api_error(e: folo_server::error::Error) -> CliError {
+    cli_store_error(hints::decorate(e, Front::Cli), "see `folo bench <command> --help`")
+}
+
+fn usage(message: impl Into<String>) -> CliError {
+    usage_err(message).hint("see `folo bench --help`")
 }
 
 pub(crate) use crate::output::usage_err;

@@ -16,13 +16,24 @@ use crate::paths::PathPolicy;
 const MAX_WORLD_TREE_DEPTH: usize = 8;
 
 impl Confinement {
-    crate::delegate_methods! {
-        /// Checks one registered [`WorldDataset`] against local `--data-dir` confinement without calling `get_dataset` (never opening dataset files before verifying paths). Blocking.
-        pub fn check_world_dataset_local(&self, d: &WorldDataset) -> Result<(), Error> => if d.path.starts_with("mock://") { Ok(()) } else { check_world_dir_confined(&self.policy, Path::new(&d.path), false).map_err(|e| prefix_outside(e, &format!("world dataset '{}' reads files outside the data dir", d.id))) };
-        /// Filters a list of [`WorldDataset`] entries to those confined inside `--data-dir` (a no-op when `--confine` is off or proxying a verified remote server). Blocking.
-        pub fn filter_world_datasets(&self, all: Vec<WorldDataset>) -> Result<Vec<WorldDataset>, Error> => if self.skip_local()? { Ok(all) } else { Ok(all.into_iter().filter(|d| self.check_world_dataset_local(d).is_ok()).collect()) };
-        /// Validates a local world dataset path, its `world.yaml` manifest, and all referenced split/episode/frame entries BEFORE registering it with an embedded or local proxy store. Blocking.
-        pub fn pre_register_world_local(&self, path: &Path, is_mock: bool) -> Result<(), Error> => if is_mock || self.proxy.as_ref().is_some_and(|p| p.is_mock()) || self.skip_local()? { Ok(()) } else { check_world_dir_confined(&self.policy, path, true) };
+    /// Checks one registered [`WorldDataset`] against local `--data-dir` confinement without
+    /// calling `get_dataset` (never opening dataset files before verifying paths). Blocking.
+    pub fn check_world_dataset_local(&self, d: &WorldDataset) -> Result<(), Error> {
+        if d.path.starts_with("mock://") {
+            return Ok(());
+        }
+        let prefix = format!("world dataset '{}' reads files outside the data dir", d.id);
+        check_world_dir_confined(&self.policy, Path::new(&d.path), false)
+            .map_err(|e| prefix_outside(e, &prefix))
+    }
+
+    /// Filters a list of [`WorldDataset`] entries to those confined inside `--data-dir`
+    /// (a no-op when `--confine` is off or proxying a verified remote server). Blocking.
+    pub fn filter_world_datasets(&self, all: Vec<WorldDataset>) -> Result<Vec<WorldDataset>, Error> {
+        if self.skip_local()? {
+            return Ok(all);
+        }
+        Ok(all.into_iter().filter(|d| self.check_world_dataset_local(d).is_ok()).collect())
     }
 
     /// Verifies world dataset `id` is confined inside `--data-dir`, looking it up via
@@ -38,6 +49,15 @@ impl Confinement {
             .find(|d| d.id == id)
             .ok_or_else(|| folo_server::world::err_dataset_not_found(id))?;
         self.check_world_dataset_local(&ds)
+    }
+
+    /// Validates a local world dataset path, its `world.yaml` manifest, and all referenced
+    /// split/episode/frame entries BEFORE registering it with an embedded or local proxy store. Blocking.
+    pub fn pre_register_world_local(&self, path: &Path, is_mock: bool) -> Result<(), Error> {
+        if is_mock || self.proxy.as_ref().is_some_and(|p| p.is_mock()) || self.skip_local()? {
+            return Ok(());
+        }
+        check_world_dir_confined(&self.policy, path, true)
     }
 
     /// Verifies that `world_eval` will not read any world dataset outside `--data-dir` — whether

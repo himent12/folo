@@ -29,9 +29,17 @@ use crate::world::rollout::merge_json;
 const VIDEO_EXTENSIONS: &[&str] =
     &["mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts", "mpg", "mpeg", "ogv"];
 
-delegate_methods! {
-    fn check_out_dir(out: &Path, example: &str) -> Result<(), CliError> => check_non_empty_path("--out directory", out).map_err(|e| e.hint(format!("pass a target folder path, e.g. `{example}`")));
-    fn split_counts(c: [usize; 3], with_total: bool) -> serde_json::Value => { let mut o = json!({ "train": c[0], "val": c[1], "test": c[2] }); if with_total { o["total"] = json!(c[0] + c[1] + c[2]); } o };
+fn check_out_dir(out: &Path, example: &str) -> Result<(), CliError> {
+    check_non_empty_path("--out directory", out)
+        .map_err(|e| e.hint(format!("pass a target folder path, e.g. `{example}`")))
+}
+
+fn split_counts(c: [usize; 3], with_total: bool) -> serde_json::Value {
+    let mut o = json!({ "train": c[0], "val": c[1], "test": c[2] });
+    if with_total {
+        o["total"] = json!(c[0] + c[1] + c[2]);
+    }
+    o
 }
 
 fn prep_done(
@@ -159,8 +167,12 @@ enum ResolvedImportMode {
 }
 
 impl ResolvedImportMode {
-    delegate_methods! {
-        const fn as_str(self) -> &'static str => match self { Self::Frames => "frames", Self::Video => "video", Self::Episodes => "episodes" };
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frames => "frames",
+            Self::Video => "video",
+            Self::Episodes => "episodes",
+        }
     }
 }
 

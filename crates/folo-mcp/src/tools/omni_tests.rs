@@ -26,18 +26,47 @@ use crate::test_support::{
 const INSPECT: &str = "inspect_omni_model";
 const COMPAT: &str = "check_omni_dataset_compat";
 
-crate::delegate_methods! {
-    async fn inspect(mcp: &FoloMcp, path: &str) -> Value => call_ok(mcp, INSPECT, json!({ "path": path })).await;
-    fn pair(model: &str, dataset: &str) -> Value => json!({ "model_path": model, "dataset_path": dataset });
-    async fn compat(mcp: &FoloMcp, model: &str, dataset: &str) -> Value => call_ok(mcp, COMPAT, pair(model, dataset)).await;
-    fn warnings(out: &Value) -> Vec<&str> => out["readiness_warnings"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    #[track_caller] fn assert_capabilities(out: &Value, enabled: bool) => for c in ["temporal_memory", "occlusion_recovery", "object_conditioned_dynamics", "action_conditioned"] { assert_eq!(out["capabilities"][c], enabled, "{c}"); };
-    #[track_caller] fn assert_mismatch(out: &Value, check: &str) => { assert_eq!(out["compatible"], false, "{out}"); assert_eq!(out["checks"][check], false, "{check}: {out}"); };
-    fn has_issue(out: &Value, severity: &str, category: &str, matches: impl Fn(&Value) -> bool) -> bool => out["issues"].as_array().unwrap().iter().any(|i| i["severity"] == severity && i["category"] == category && matches(i));
-    fn tiny_model(classes: usize, context: usize, action: WorldActionConfig) -> OmniModelConfig => OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes, context, action);
-    fn save_omni(path: &Path, cfg: OmniModelConfig, action_space: Option<ActionSpace>) => { let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(0)).unwrap(); let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 4, action_space).unwrap(); save_omni_weights(path, &model, &meta, None).unwrap(); };
-    fn edit_manifest(dir: &Path, f: impl FnOnce(&mut WorldManifest)) => { let p = dir.join("world.yaml"); let mut m = WorldManifest::read_from(&p).unwrap(); f(&mut m); m.write_to(&p).unwrap(); };
-    fn synth_arena(dir: &Path, episodes: usize, max_steps: u32, include_boxes: bool) => { write_world_synth(&WorldSynthConfig { environment: "arena".into(), episodes, val_fraction: 0.25, resolution: [32, 32], fps: 15.0, max_steps, include_boxes, seed: 0, ..WorldSynthConfig::default() }, dir).unwrap(); };
+async fn inspect(mcp: &FoloMcp, path: &str) -> Value {
+    call_ok(mcp, INSPECT, json!({ "path": path })).await
+}
+
+fn pair(model: &str, dataset: &str) -> Value {
+    json!({ "model_path": model, "dataset_path": dataset })
+}
+
+async fn compat(mcp: &FoloMcp, model: &str, dataset: &str) -> Value {
+    call_ok(mcp, COMPAT, pair(model, dataset)).await
+}
+
+fn warnings(out: &Value) -> Vec<&str> {
+    out["readiness_warnings"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect()
+}
+
+#[track_caller]
+fn assert_capabilities(out: &Value, enabled: bool) {
+    for capability in
+        ["temporal_memory", "occlusion_recovery", "object_conditioned_dynamics", "action_conditioned"]
+    {
+        assert_eq!(out["capabilities"][capability], enabled, "{capability}");
+    }
+}
+
+#[track_caller]
+fn assert_mismatch(out: &Value, check: &str) {
+    assert_eq!(out["compatible"], false, "{out}");
+    assert_eq!(out["checks"][check], false, "{check}: {out}");
+}
+
+fn has_issue(out: &Value, severity: &str, category: &str, matches: impl Fn(&Value) -> bool) -> bool {
+    out["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["severity"] == severity && i["category"] == category && matches(i))
+}
+
+fn tiny_model(classes: usize, context: usize, action: WorldActionConfig) -> OmniModelConfig {
+    OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes, context, action)
 }
 
 struct Arena {
@@ -46,10 +75,45 @@ struct Arena {
 }
 
 impl Arena {
-    crate::delegate_methods! {
-        fn new(path: &Path) -> Self => { synth_arena(path, 4, 8, true); Self { action: open_world(path).unwrap().manifest.action_space.clone(), classes: load_world_boxes(path, "train").unwrap().unwrap().classes } };
-        fn model(&self, context: usize) -> OmniModelConfig => tiny_model(self.classes.len(), context, WorldActionConfig::from_action_space(&self.action).unwrap()).with_class_names(self.classes.clone());
+    fn new(path: &Path) -> Self {
+        synth_arena(path, 4, 8, true);
+        let action = open_world(path).unwrap().manifest.action_space.clone();
+        let classes = load_world_boxes(path, "train").unwrap().unwrap().classes;
+        Self { classes, action }
     }
+
+    fn model(&self, context: usize) -> OmniModelConfig {
+        let action = WorldActionConfig::from_action_space(&self.action).unwrap();
+        tiny_model(self.classes.len(), context, action).with_class_names(self.classes.clone())
+    }
+}
+
+fn save_omni(path: &Path, cfg: OmniModelConfig, action_space: Option<ActionSpace>) {
+    let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(0)).unwrap();
+    let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 4, action_space).unwrap();
+    save_omni_weights(path, &model, &meta, None).unwrap();
+}
+
+fn edit_manifest(dir: &Path, f: impl FnOnce(&mut WorldManifest)) {
+    let p = dir.join("world.yaml");
+    let mut m = WorldManifest::read_from(&p).unwrap();
+    f(&mut m);
+    m.write_to(&p).unwrap();
+}
+
+fn synth_arena(dir: &Path, episodes: usize, max_steps: u32, include_boxes: bool) {
+    let cfg = WorldSynthConfig {
+        environment: "arena".into(),
+        episodes,
+        val_fraction: 0.25,
+        resolution: [32, 32],
+        fps: 15.0,
+        max_steps,
+        include_boxes,
+        seed: 0,
+        ..WorldSynthConfig::default()
+    };
+    write_world_synth(&cfg, dir).unwrap();
 }
 
 #[tokio::test]

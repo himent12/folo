@@ -78,10 +78,8 @@ fn list(out: Out) {
     }
 }
 
-delegate_methods! {
-    fn cache_word(cached: bool) -> &'static str => if cached { "downloaded" } else { "not downloaded" };
-    /// Looks up `file` in `sha256sum`-format text `sums`.
-    pub fn expected_sha256(sums: &str, file: &str) -> Option<String> => sums.lines().find_map(|l| { let (h, n) = l.trim().split_once(char::is_whitespace)?; (n.trim().trim_start_matches('*') == file).then(|| h.to_ascii_lowercase()) });
+fn cache_word(cached: bool) -> &'static str {
+    if cached { "downloaded" } else { "not downloaded" }
 }
 
 /// Lowercase hex SHA-256 of a file.
@@ -95,6 +93,14 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Looks up `file` in `sha256sum`-format text `sums`.
+pub fn expected_sha256(sums: &str, file: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, name) = l.trim().split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == file).then(|| hash.to_ascii_lowercase())
+    })
 }
 
 fn pull(args: WeightsPullArgs, out: Out) -> Result<(), CliError> {

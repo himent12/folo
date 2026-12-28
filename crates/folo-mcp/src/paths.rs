@@ -45,23 +45,17 @@ pub struct PathPolicy {
 }
 
 impl PathPolicy {
-    crate::delegate_methods! {
-        /// Joins `input` against `data_dir` without touching the filesystem (for atomic open inside `run_blocking`).
-        pub fn join_path(&self, input: &str) -> Result<PathBuf, Error> => self.join_input(input);
-        /// The canonical data dir (created if missing).
-        pub(crate) fn canonical_root(&self) -> Result<PathBuf, Error> => std::fs::create_dir_all(&self.data_dir).and_then(|_| std::fs::canonicalize(&self.data_dir)).map_err(|e| Error::internal(format!("data dir {}: {e}", folo_api::json::path(&self.data_dir))));
-        /// With `confine`, fails unless `dir` (which may not exist yet) resolves inside the canonical data dir.
-        pub fn check_dir_inside(&self, dir: &Path) -> Result<(), Error> => { if self.confine { check_confined(&self.canonical_root()?, dir)?; } Ok(()) };
-        /// With `confine`, fails closed unless `path` canonicalizes locally inside the canonical data dir.
-        pub fn check_existing_inside(&self, path: &Path) -> Result<PathBuf, Error> => { let root = self.canonical_root()?; if !self.confine { Ok(path.to_path_buf()) } else { canonical_inside(&root, path) } };
-    }
-
     fn join_input(&self, input: &str) -> Result<PathBuf, Error> {
         if input.trim().is_empty() {
             return Err(invalid_arguments("path must not be empty"));
         }
         let p = Path::new(input);
         Ok(if p.is_absolute() { p.to_path_buf() } else { self.data_dir.join(p) })
+    }
+
+    /// Joins `input` against `data_dir` without touching the filesystem (for atomic open inside `run_blocking`).
+    pub fn join_path(&self, input: &str) -> Result<PathBuf, Error> {
+        self.join_input(input)
     }
 
     /// Opens a regular file at `path` while verifying confinement inside `--data-dir` (when `confine` is set)
@@ -130,6 +124,27 @@ impl PathPolicy {
             Some(canon) => BatchPath::Ready(canon),
             None => BatchPath::Missing(path_not_found(&joined)),
         })
+    }
+
+    /// The canonical data dir (created if missing).
+    pub(crate) fn canonical_root(&self) -> Result<PathBuf, Error> {
+        std::fs::create_dir_all(&self.data_dir)
+            .and_then(|_| std::fs::canonicalize(&self.data_dir))
+            .map_err(|e| Error::internal(format!("data dir {}: {e}", folo_api::json::path(&self.data_dir))))
+    }
+
+    /// With `confine`, fails unless `dir` (which may not exist yet) resolves inside the canonical data dir.
+    pub fn check_dir_inside(&self, dir: &Path) -> Result<(), Error> {
+        if self.confine {
+            check_confined(&self.canonical_root()?, dir)?;
+        }
+        Ok(())
+    }
+
+    /// With `confine`, fails closed unless `path` canonicalizes locally inside the canonical data dir.
+    pub fn check_existing_inside(&self, path: &Path) -> Result<PathBuf, Error> {
+        let root = self.canonical_root()?;
+        if !self.confine { Ok(path.to_path_buf()) } else { canonical_inside(&root, path) }
     }
 
     /// With `confine`, checks `path` whenever an entry exists (including dangling symlinks); skips `NotFound`
@@ -434,6 +449,12 @@ struct StaticBase {
     crossed_missing_dir: bool,
 }
 
+fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?;
+    outside_error(root, &canon)?;
+    Ok(canon)
+}
+
 fn resolve_static_prefix(
     parsed: &ParsedGlob,
     static_segs: &[Seg],
@@ -492,15 +513,46 @@ fn resolve_static_prefix(
     Ok(StaticBase { dir: cur, exists: !missing, crossed_missing_dir })
 }
 
-crate::delegate_methods! {
-    fn step_unconfined_parent(cur: &mut PathBuf) => if cfg!(windows) && cur.as_os_str().to_string_lossy().starts_with(r"\\?\") { let _ = cur.pop(); } else { cur.push(".."); };
-    fn check_link_confined(root: &Path, path: &Path) -> Result<(), Error> => { if std::fs::read_link(path).is_ok() || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { check_confined(root, path)?; } Ok(()) };
-    fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> => { let mut names: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect(); names.sort(); Some(names) };
-    fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> => { let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?; outside_error(root, &canon)?; Ok(canon) };
-    fn path_outside_error(root: &Path, path: &Path) -> Error => forbidden_outside(format!("{} is outside the data dir {}", folo_api::json::path(path), folo_api::json::path(root)));
-    fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> => if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) };
-    /// `too_many_inputs`.
-    pub fn too_many_inputs(message: impl Into<String>) -> Error => Error::new(StatusCode::BAD_REQUEST, "too_many_inputs", message).hint(format!("split the images into batches of at most {MAX_BATCH}"));
+fn step_unconfined_parent(cur: &mut PathBuf) {
+    if cfg!(windows) && cur.as_os_str().to_string_lossy().starts_with(r"\\?\") {
+        let _ = cur.pop();
+    } else {
+        cur.push("..");
+    }
+}
+
+fn check_link_confined(root: &Path, path: &Path) -> Result<(), Error> {
+    if std::fs::read_link(path).is_ok()
+        || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        check_confined(root, path)?;
+    }
+    Ok(())
+}
+
+fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> {
+    let mut names: Vec<_> =
+        std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    names.sort();
+    Some(names)
+}
+
+fn path_outside_error(root: &Path, path: &Path) -> Error {
+    forbidden_outside(format!(
+        "{} is outside the data dir {}",
+        folo_api::json::path(path),
+        folo_api::json::path(root)
+    ))
+}
+
+fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> {
+    if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) }
+}
+
+/// `too_many_inputs`.
+pub fn too_many_inputs(message: impl Into<String>) -> Error {
+    Error::new(StatusCode::BAD_REQUEST, "too_many_inputs", message)
+        .hint(format!("split the images into batches of at most {MAX_BATCH}"))
 }
 
 struct Frame {
@@ -510,7 +562,9 @@ struct Frame {
 }
 
 impl Frame {
-    crate::delegate_methods! { fn at(dir: PathBuf, seg_idx: usize) -> Self => Self { dir, seg_idx, star_ancestors: Vec::new() }; }
+    fn at(dir: PathBuf, seg_idx: usize) -> Self {
+        Self { dir, seg_idx, star_ancestors: Vec::new() }
+    }
 }
 
 struct GlobWalker<'a> {

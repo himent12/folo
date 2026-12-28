@@ -27,24 +27,21 @@ const MAX_VIDEO_FRAME_BYTES_ENV: &str = "FOLO_VIDEO_MAX_FRAME_BYTES";
 /// Default decoded RGB24 frame-size cap (64 MiB — fits 4K/5K/6K frames while rejecting pathological probes).
 const DEFAULT_MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-delegate_methods! {
-    /// Returns true when `path` has a recognized video container extension (case-insensitive).
-    pub(super) fn is_video_path(path: &Path) -> bool => path.extension().and_then(|e| e.to_str()).is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v)));
-    /// Returns true when `scheme` is `rtsp` or `rtsps` (case-insensitive).
-    pub(super) fn is_rtsp_scheme(scheme: &str) -> bool => scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps");
-    /// Returns the configured `ffmpeg` binary path (`--ffmpeg` / `FOLO_FFMPEG`), defaulting to `"ffmpeg"` on `PATH`.
-    pub(super) fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf => explicit.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("ffmpeg"));
-    /// Actionable `ffmpeg_not_found` (exit 3) error when `ffmpeg` is missing.
-    pub(super) fn ffmpeg_not_found_err(ffmpeg_bin: &Path) -> CliError => not_found_err("ffmpeg_not_found", format!("ffmpeg binary `{}` was not found", json::path(ffmpeg_bin))).hint("install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, or pass `--ffmpeg <PATH>` / set `FOLO_FFMPEG`");
-    /// On Windows, spawning a missing `.cmd`/`.bat` launches `cmd.exe` (exit 1) instead of `ErrorKind::NotFound`.
-    fn is_missing_windows_batch(path: &Path) -> bool => cfg!(windows) && path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) && !path.is_file();
-    /// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
-    pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError => match e.kind() { ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin), ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"), _ => rt_err("stream_error", format!("{ctx}: {e}")) };
-    /// Prefix nonempty diagnostic detail with a colon and a space.
-    pub(super) fn non_empty_suffix(detail: &str) -> String => if detail.is_empty() { String::new() } else { format!(": {detail}") };
-    fn valid_fps(fps: f64) -> Option<f64> => (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps);
-    fn is_quarter_turn(deg: f64) -> bool => deg.is_finite() && { let norm = deg.abs() % 360.0; (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0 };
-    fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> => v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+/// Returns true when `path` has a recognized video container extension (case-insensitive).
+pub(super) fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v)))
+}
+
+/// Returns true when `scheme` is `rtsp` or `rtsps` (case-insensitive).
+pub(super) fn is_rtsp_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps")
+}
+
+/// Returns the configured `ffmpeg` binary path (`--ffmpeg` / `FOLO_FFMPEG`), defaulting to `"ffmpeg"` on `PATH`.
+pub(super) fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf {
+    explicit.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
 /// Derives candidate `ffprobe` paths next to an explicit `ffmpeg` path (or `"ffprobe"` on `PATH`).
@@ -74,6 +71,43 @@ pub(super) fn resolve_ffprobe_candidates(ffmpeg_bin: &Path) -> Vec<PathBuf> {
         push_unique(parent.join(fallback));
     }
     out
+}
+
+/// Actionable `ffmpeg_not_found` (exit 3) error when `ffmpeg` is missing.
+pub(super) fn ffmpeg_not_found_err(ffmpeg_bin: &Path) -> CliError {
+    not_found_err(
+        "ffmpeg_not_found",
+        format!("ffmpeg binary `{}` was not found", json::path(ffmpeg_bin)),
+    )
+    .hint(
+        "install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, or pass `--ffmpeg <PATH>` / set `FOLO_FFMPEG`",
+    )
+}
+
+/// On Windows, spawning a missing `.cmd`/`.bat` launches `cmd.exe` (exit 1) instead of `ErrorKind::NotFound`.
+/// Scoping the pre-check to batch extensions preserves valid extensionless Windows paths like `C:\bin\ffmpeg`.
+fn is_missing_windows_batch(path: &Path) -> bool {
+    cfg!(windows)
+        && path.parent().is_some_and(|p| !p.as_os_str().is_empty())
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        && !path.is_file()
+}
+
+/// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
+pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError {
+    match e.kind() {
+        ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin),
+        ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"),
+        _ => rt_err("stream_error", format!("{ctx}: {e}")),
+    }
+}
+
+/// Prefix nonempty diagnostic detail with a colon and a space.
+pub(super) fn non_empty_suffix(detail: &str) -> String {
+    if detail.is_empty() { String::new() } else { format!(": {detail}") }
 }
 
 /// Checks that `ffmpeg` exists and is runnable before starting video decode or `--save-video` encoding.
@@ -113,6 +147,10 @@ pub(super) struct VideoProbe {
     pub(super) fps: f64,
 }
 
+fn valid_fps(fps: f64) -> Option<f64> {
+    (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps)
+}
+
 fn parse_fps_str(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     let fps = match trimmed.split_once('/') {
@@ -123,6 +161,21 @@ fn parse_fps_str(raw: &str) -> Option<f64> {
         None => trimmed.parse::<f64>().ok()?,
     };
     valid_fps(fps)
+}
+
+/// Returns true when a `displaymatrix` / `rotate` tag angle is a ±90° or ±270° quarter turn that FFmpeg's
+/// default `-autorotate` transposes to `(height, width)`.
+fn is_quarter_turn(deg: f64) -> bool {
+    deg.is_finite() && {
+        let norm = deg.abs() % 360.0;
+        (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0
+    }
+}
+
+fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
 fn stream_is_rotated_quarter_turn(st: &serde_json::Value) -> bool {

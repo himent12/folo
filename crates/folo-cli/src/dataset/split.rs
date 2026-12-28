@@ -14,8 +14,8 @@ use super::{
     write_dataset_record,
 };
 
-delegate_methods! {
-    fn invalid_split(message: impl Into<String>) -> CliError => invalid_ds("split", message, false);
+fn invalid_split(message: impl Into<String>) -> CliError {
+    invalid_ds("split", message, false)
 }
 
 /// Validates `--val` and `--test` ratios upfront before opening the input dataset.

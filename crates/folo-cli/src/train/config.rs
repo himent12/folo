@@ -109,12 +109,17 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         &mut v,
         json!({
             "wd_eff": null, "compact_box": null, "cls_channels": null, "v2_plus": null, "v2_iou_head": null,
-            "v2_spd_stem": null, "v2_fullpad": null, "v2_fdr_loops": null, "v2_mhc_neck": null, "v2_wide_p5": null,
+            "v2_spd_stem": null, "v2_fullpad": null, "v2_fdr_loops": null,
+            "v2_mhc_neck": null, "v2_wide_p5": null,
             "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_fdr_cls_ctx": null,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
             "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "aux_head_gain": 0.0,
             "augment": { "copy_paste_min_weight": 0.0 },
-            "loss": { "golsd_weight": 0.0, "golsd_temp": 2.0, "pseudo_weight_gamma": 0.0, "pseudo_ignore_below": 0.0, "tal": { "stal_min_px": 0.0 } },
+            "loss": {
+                "golsd_weight": 0.0, "golsd_temp": 2.0,
+                "pseudo_weight_gamma": 0.0, "pseudo_ignore_below": 0.0,
+                "tal": { "stal_min_px": 0.0 },
+            },
             "musgd": { "normuon_beta2": null, "cautious": false },
         }),
     );
@@ -338,8 +343,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_sets_supports_skip_default_keys() {
-        let (cfg, clr) = check_skip_default_key(
+    fn apply_sets_supports_save_every_steps() {
+        let (cfg, cleared) = check_skip_default_key(
             || TrainConfig::for_arch("folo-n"),
             "save_every_steps",
             &["5"],
@@ -347,9 +352,12 @@ mod tests {
             &[],
             &["-1", "1.5", "nope", "null"],
         );
-        assert_eq!((cfg.save_every_steps, clr.save_every_steps), (5, 0));
+        assert_eq!((cfg.save_every_steps, cleared.save_every_steps), (5, 0));
+    }
 
-        let (en, dis) = check_skip_default_key(
+    #[test]
+    fn apply_sets_supports_transfer_match_classes() {
+        let (enabled, disabled) = check_skip_default_key(
             || TrainConfig::for_arch("folo2-n"),
             "transfer_match_classes",
             &["true"],
@@ -357,9 +365,12 @@ mod tests {
             &[],
             &[],
         );
-        assert!(en.transfer_match_classes && !dis.transfer_match_classes);
+        assert!(enabled.transfer_match_classes && !disabled.transfer_match_classes);
+    }
 
-        let (cfg, clr) = check_skip_default_key(
+    #[test]
+    fn apply_sets_supports_aux_head_gain() {
+        let (cfg, cleared) = check_skip_default_key(
             || TrainConfig::for_arch("folo2-n"),
             "aux_head_gain",
             &["0.3"],
@@ -367,11 +378,14 @@ mod tests {
             &[],
             &[],
         );
-        assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6 && clr.aux_head_gain == 0.0);
+        assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6 && cleared.aux_head_gain == 0.0);
         let v1_ok = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
         assert!(v1_ok.validate().is_ok() && (v1_ok.aux_head_gain - 0.3).abs() < 1e-6);
+    }
 
-        let (cfg, clr) = check_skip_default_key(
+    #[test]
+    fn apply_sets_supports_pseudo_weight_gamma() {
+        let (cfg, cleared) = check_skip_default_key(
             || TrainConfig::for_arch("folo-n"),
             "loss.pseudo_weight_gamma",
             &["1.0", "10.0"],
@@ -379,10 +393,13 @@ mod tests {
             &["-0.1", "10.1"],
             &["NaN", "nope", "null"],
         );
-        assert_eq!((cfg.loss.pseudo_weight_gamma, clr.loss.pseudo_weight_gamma), (1.0, 0.0));
+        assert_eq!((cfg.loss.pseudo_weight_gamma, cleared.loss.pseudo_weight_gamma), (1.0, 0.0));
         assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
+    }
 
-        let (cfg, clr) = check_skip_default_key(
+    #[test]
+    fn apply_sets_supports_pseudo_ignore_below() {
+        let (cfg, cleared) = check_skip_default_key(
             || TrainConfig::for_arch("folo-n"),
             "loss.pseudo_ignore_below",
             &["0.25", "0.75"],
@@ -390,10 +407,13 @@ mod tests {
             &["-0.1", "1.0", "1.5"],
             &["NaN", "nope", "null"],
         );
-        assert_eq!((cfg.loss.pseudo_ignore_below, clr.loss.pseudo_ignore_below), (0.25, 0.0));
+        assert_eq!((cfg.loss.pseudo_ignore_below, cleared.loss.pseudo_ignore_below), (0.25, 0.0));
         assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_ignore_below"], json!(0.25));
+    }
 
-        let (cfg, clr) = check_skip_default_key(
+    #[test]
+    fn apply_sets_supports_keep_last_epochs() {
+        let (cfg, cleared) = check_skip_default_key(
             || TrainConfig::for_arch("folo-n"),
             "keep_last_epochs",
             &["5", "100"],
@@ -401,9 +421,12 @@ mod tests {
             &["101"],
             &["-1", "1.5", "nope", "null"],
         );
-        assert_eq!((cfg.keep_last_epochs, clr.keep_last_epochs), (5, 0));
+        assert_eq!((cfg.keep_last_epochs, cleared.keep_last_epochs), (5, 0));
+    }
 
-        let (cfg, clr) = check_skip_default_key(
+    #[test]
+    fn apply_sets_supports_repeat_factor_t() {
+        let (cfg, cleared) = check_skip_default_key(
             || TrainConfig::for_arch("folo-n"),
             "repeat_factor_t",
             &["0.005", "1.0"],
@@ -411,13 +434,16 @@ mod tests {
             &["-0.1", "1.5"],
             &["NaN", "nope", "null"],
         );
-        assert!((cfg.repeat_factor_t - 0.005).abs() < 1e-7 && clr.repeat_factor_t == 0.0);
+        assert!((cfg.repeat_factor_t - 0.005).abs() < 1e-7 && cleared.repeat_factor_t == 0.0);
+    }
 
+    #[test]
+    fn apply_sets_supports_distill_teacher_weights() {
         let with_teachers = || TrainConfig {
             distill: Some(folo_vision::DistillConfig::new("t1.folo,t2.folo")),
             ..TrainConfig::for_arch("folo2-n")
         };
-        let (cfg, clr) = check_skip_default_key(
+        let (cfg, cleared) = check_skip_default_key(
             with_teachers,
             "distill.teacher_weights",
             &["[0.6,0.4]"],
@@ -426,12 +452,10 @@ mod tests {
             &["nope", "0.5", r#"[0.6,"bad"]"#],
         );
         assert_eq!(cfg.distill.as_ref().unwrap().teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
-        assert_eq!(clr.distill.as_ref().unwrap().teacher_weights, None);
-        assert_eq!(
+        assert_eq!(cleared.distill.as_ref().unwrap().teacher_weights, None);
+        let no_distill =
             apply_sets(TrainConfig::for_arch("folo2-n"), &["distill.teacher_weights=[0.6,0.4]".into()])
-                .unwrap_err()
-                .code,
-            "invalid_config"
-        );
+                .unwrap_err();
+        assert_eq!(no_distill.code, "invalid_config");
     }
 }

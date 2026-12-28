@@ -27,10 +27,11 @@ struct Scripted {
 }
 
 impl Agent for Scripted {
-    crate::delegate_methods! {
-        fn id(&self) -> LabelAgentId => self.kind;
-        fn default_batch(&self) -> usize => if self.kind == LabelAgentId::Antigravity { 8 } else { 2 };
-        fn hint(&self, message: &str) -> Option<String> => (self.kind == LabelAgentId::Antigravity && message.contains("Authentication required")).then(|| "run `agy` (or `agy acp --login`) in a terminal on the server's machine to sign in, then start again".into());
+    fn id(&self) -> LabelAgentId {
+        self.kind
+    }
+    fn default_batch(&self) -> usize {
+        if self.kind == LabelAgentId::Antigravity { 8 } else { 2 }
     }
     fn info(&self) -> LabelAgent {
         let agy = self.kind == LabelAgentId::Antigravity;
@@ -79,16 +80,55 @@ impl Agent for Scripted {
         };
         Ok(AgentReply { text: json!({ "images": images }).to_string(), usage })
     }
+    fn hint(&self, message: &str) -> Option<String> {
+        (self.kind == LabelAgentId::Antigravity && message.contains("Authentication required"))
+            .then(|| "run `agy` (or `agy acp --login`) in a terminal on the server's machine to sign in, then start again".into())
+    }
 }
 
-crate::delegate_methods! {
-    fn store_with(home: &Path, kind: LabelAgentId, gate: Option<mpsc::Receiver<()>>) -> Arc<RealStore> => Arc::new(RealStore::open(home.to_path_buf()).label_agents(vec![Arc::new(Scripted { kind, calls: AtomicUsize::new(0), gate: gate.map(Mutex::new) })]));
-    fn images(dir: &Path) => { std::fs::create_dir_all(dir).unwrap(); for n in 0..5u8 { write_rgb(&dir.join(format!("{n}.png")), 64, 48, [n * 40, 120, 200]); } };
-    fn setup_with(tag: &str, kind: LabelAgentId, gate: Option<mpsc::Receiver<()>>) -> (TestDir, Arc<RealStore>, FoloMcp, String) => { let home = TestDir::new(tag); images(&home.join("photos")); let store = store_with(home.path(), kind, gate); let s = real_mcp(&store, home.path(), false); let photos = folo_api::json::path(home.join("photos")); (home, store, s, photos) };
-    async fn call(s: &FoloMcp, tool: &str, args: Value) -> Result<(Value, String, Vec<Value>), Error> => { let o = call_raw(s, tool, args).await?; Ok((o.value, o.summary, o.links.iter().map(|b| serde_json::to_value(b).unwrap()).collect())) };
-    fn j(job: &str, extra: Value) -> Value => json_merge(json!({ "job_id": job }), extra);
-    async fn create_job(s: &FoloMcp, name: &str, classes: &[&str], paths: &[&str]) -> String => ok(s, "create_label_job", json!({ "name": name, "classes": classes, "paths": paths })).await["job_id"].as_str().unwrap().to_string();
-    async fn revision(s: &FoloMcp, job: &str, image_id: &str) -> String => ok(s, "view_label_image", j(job, json!({ "image_id": image_id }))).await["image"]["revision"].as_str().unwrap().to_string();
+fn store_with(home: &Path, kind: LabelAgentId, gate: Option<mpsc::Receiver<()>>) -> Arc<RealStore> {
+    let agent = Arc::new(Scripted { kind, calls: AtomicUsize::new(0), gate: gate.map(Mutex::new) });
+    Arc::new(RealStore::open(home.to_path_buf()).label_agents(vec![agent]))
+}
+
+fn images(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for n in 0..5u8 {
+        write_rgb(&dir.join(format!("{n}.png")), 64, 48, [n * 40, 120, 200]);
+    }
+}
+
+fn setup_with(
+    tag: &str,
+    kind: LabelAgentId,
+    gate: Option<mpsc::Receiver<()>>,
+) -> (TestDir, Arc<RealStore>, FoloMcp, String) {
+    let home = TestDir::new(tag);
+    images(&home.join("photos"));
+    let store = store_with(home.path(), kind, gate);
+    let s = real_mcp(&store, home.path(), false);
+    let photos = folo_api::json::path(home.join("photos"));
+    (home, store, s, photos)
+}
+
+async fn call(s: &FoloMcp, tool: &str, args: Value) -> Result<(Value, String, Vec<Value>), Error> {
+    let o = call_raw(s, tool, args).await?;
+    Ok((o.value, o.summary, o.links.iter().map(|b| serde_json::to_value(b).unwrap()).collect()))
+}
+fn j(job: &str, extra: Value) -> Value {
+    json_merge(json!({ "job_id": job }), extra)
+}
+async fn create_job(s: &FoloMcp, name: &str, classes: &[&str], paths: &[&str]) -> String {
+    ok(s, "create_label_job", json!({ "name": name, "classes": classes, "paths": paths })).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+async fn revision(s: &FoloMcp, job: &str, image_id: &str) -> String {
+    ok(s, "view_label_image", j(job, json!({ "image_id": image_id }))).await["image"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 async fn wait_idle(s: &FoloMcp, job: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);

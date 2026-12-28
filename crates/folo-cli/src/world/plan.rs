@@ -103,10 +103,17 @@ impl PlanMetrics {
         self.imagined_steps = self.imagined_steps.saturating_add(res.imagined_steps);
     }
 
-    delegate_methods! {
-        pub(crate) fn denom(&self) -> f64 => self.decisions.max(1) as f64;
-        pub(crate) fn mean_planning_ms(&self) -> f64 => self.planning_ms / self.denom();
-        pub(crate) fn hz(&self) -> f64 => { let ms = self.mean_planning_ms(); if ms > 0.0 { 1000.0 / ms } else { 0.0 } };
+    pub(crate) fn denom(&self) -> f64 {
+        self.decisions.max(1) as f64
+    }
+
+    pub(crate) fn mean_planning_ms(&self) -> f64 {
+        self.planning_ms / self.denom()
+    }
+
+    pub(crate) fn hz(&self) -> f64 {
+        let ms = self.mean_planning_ms();
+        if ms > 0.0 { 1000.0 / ms } else { 0.0 }
     }
 }
 

@@ -57,27 +57,36 @@ impl Benchmarks {
             conditions: c
                 .conditions
                 .into_iter()
-                .map(|c| map_fields!(c => BenchConditionInfo { id, description; group: format!("{:?}", c.group).to_lowercase() }))
+                .map(|c| BenchConditionInfo {
+                    id: c.id,
+                    group: format!("{:?}", c.group).to_lowercase(),
+                    description: c.description,
+                })
                 .collect(),
             severities: c.severities,
             default_plan: plan_rows(&c.default_plan),
-            axes: c.axes.into_iter().map(|a| map_fields!(a => BenchAxisWeight { axis, weight })).collect(),
+            axes: c.axes.into_iter().map(|a| BenchAxisWeight { axis: a.axis, weight: a.weight }).collect(),
         })
     }
 
-    crate::delegate_methods! {
-        /// Every benchmark, newest first, as summaries.
-        pub fn summaries(&self) -> Result<Vec<BenchSummary>, Error> => Ok(self.list()?.into_iter().map(summary).collect());
-        /// A benchmark with its plan and leaderboard.
-        pub fn detail(&self, id: &str) -> Result<BenchDetail, Error> => Ok(detail(self.get(id)?, &self.entries(id)?));
-        /// Makes a benchmark (the plan is checked by the store: `folo_bench::check_plan`).
-        pub fn create_bench(&self, req: CreateBench) -> Result<BenchDetail, Error> => Ok(detail(self.create(req)?, &[]));
-        /// Starts an entry (`name` is required for predictions).
-        pub fn start(&self, id: &str, who: Contestant, name: Option<String>) -> Result<BenchEntryState, Error> => self.start_unless(id, who, name, &AtomicBool::new(false));
-        /// An entry's state, with its score once it is done.
-        pub fn state(&self, id: &str, entry_id: &str) -> Result<BenchEntryState, Error> => self.state_of(self.entry(id, entry_id)?);
-        /// Stops an entry.
-        pub fn stop(&self, id: &str, entry_id: &str) -> Result<BenchEntryState, Error> => self.state_of(self.stop_entry(id, entry_id)?);
+    /// Every benchmark, newest first, as summaries.
+    pub fn summaries(&self) -> Result<Vec<BenchSummary>, Error> {
+        Ok(self.list()?.into_iter().map(summary).collect())
+    }
+
+    /// A benchmark with its plan and leaderboard.
+    pub fn detail(&self, id: &str) -> Result<BenchDetail, Error> {
+        Ok(detail(self.get(id)?, &self.entries(id)?))
+    }
+
+    /// Makes a benchmark (the plan is checked by the store: `folo_bench::check_plan`).
+    pub fn create_bench(&self, req: CreateBench) -> Result<BenchDetail, Error> {
+        Ok(detail(self.create(req)?, &[]))
+    }
+
+    /// Starts an entry (`name` is required for predictions).
+    pub fn start(&self, id: &str, who: Contestant, name: Option<String>) -> Result<BenchEntryState, Error> {
+        self.start_unless(id, who, name, &AtomicBool::new(false))
     }
 
     /// [`Benchmarks::start`], with `stop` (Ctrl+C) interrupting predictions uploads cleanly.
@@ -106,6 +115,11 @@ impl Benchmarks {
                 Ok(self.state_after_submit(entry))
             }
         }
+    }
+
+    /// An entry's state, with its score once it is done.
+    pub fn state(&self, id: &str, entry_id: &str) -> Result<BenchEntryState, Error> {
+        self.state_of(self.entry(id, entry_id)?)
     }
 
     /// [`Benchmarks::state`] of an entry already read.
@@ -143,6 +157,11 @@ impl Benchmarks {
                 state_with_result(e, None)
             }
         }
+    }
+
+    /// Stops an entry.
+    pub fn stop(&self, id: &str, entry_id: &str) -> Result<BenchEntryState, Error> {
+        self.state_of(self.stop_entry(id, entry_id)?)
     }
 
     /// Polls `entry` every `poll` until it ends or `tick` returns false.
@@ -388,15 +407,34 @@ fn state_with_result(e: BenchEntry, result: Option<BenchScoreResult>) -> BenchEn
     })
 }
 
-crate::delegate_methods! {
-    fn named(e: &BenchEntry) -> String => format!("entry '{}' ({})", e.name, e.id);
-    fn check_interrupt(stop: &AtomicBool) -> Result<(), Error> => if !stop.load(Ordering::Relaxed) { Ok(()) } else { Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, "interrupted", "interrupted while sending the predictions")) };
-    fn left(who: &str, e: &BenchEntry) -> String => format!("{who} was left: it is {}; {ENTRY_COMMANDS}", if e.status == BenchEntryStatus::Running { "open or being scored" } else { e.status.as_str() });
-    fn unread(who: &str) -> String => format!("{who} may be left on the server: its state could not be read; {ENTRY_COMMANDS}");
-    fn start_definitely_refused(e: &Error) -> bool => e.body.code != folo_client::NOT_FOLO && (e.status.is_client_error() || e.status == StatusCode::NOT_IMPLEMENTED);
-    fn default_score_one() -> f32 => 1.0;
-    pub(super) fn kind_word(c: &BenchContestant) -> &'static str => match c { BenchContestant::Model { .. } => "model", BenchContestant::Agent { .. } => "agent", BenchContestant::External => "external" };
-    fn plan_rows(plan: &BenchPlan) -> Vec<BenchPlanRow> => plan.conditions.iter().map(|c| BenchPlanRow { condition: c.condition.clone(), severities: c.severities.clone(), weight: c.weight }).collect();
+fn named(e: &BenchEntry) -> String {
+    format!("entry '{}' ({})", e.name, e.id)
+}
+
+fn check_interrupt(stop: &AtomicBool) -> Result<(), Error> {
+    if !stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    Err(Error::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "interrupted",
+        "interrupted while sending the predictions",
+    ))
+}
+
+fn left(who: &str, e: &BenchEntry) -> String {
+    let state =
+        if e.status == BenchEntryStatus::Running { "open or being scored" } else { e.status.as_str() };
+    format!("{who} was left: it is {state}; {ENTRY_COMMANDS}")
+}
+
+fn unread(who: &str) -> String {
+    format!("{who} may be left on the server: its state could not be read; {ENTRY_COMMANDS}")
+}
+
+fn start_definitely_refused(e: &Error) -> bool {
+    e.body.code != folo_client::NOT_FOLO
+        && (e.status.is_client_error() || e.status == StatusCode::NOT_IMPLEMENTED)
 }
 
 fn lost_start(e: Error, name: &str) -> Error {
@@ -519,6 +557,10 @@ struct DetectionInput {
     y2: f32,
 }
 
+fn default_score_one() -> f32 {
+    1.0
+}
+
 fn parse_record(
     text: &[u8],
     cut: bool,
@@ -613,6 +655,25 @@ fn fit_record(
         )));
     }
     Ok((boxes + r.boxes.len() <= limits.boxes && bytes + size <= limits.bytes).then_some(size))
+}
+
+pub(super) fn kind_word(c: &BenchContestant) -> &'static str {
+    match c {
+        BenchContestant::Model { .. } => "model",
+        BenchContestant::Agent { .. } => "agent",
+        BenchContestant::External => "external",
+    }
+}
+
+fn plan_rows(plan: &BenchPlan) -> Vec<BenchPlanRow> {
+    plan.conditions
+        .iter()
+        .map(|c| BenchPlanRow {
+            condition: c.condition.clone(),
+            severities: c.severities.clone(),
+            weight: c.weight,
+        })
+        .collect()
 }
 
 pub(crate) fn summary(b: Bench) -> BenchSummary {

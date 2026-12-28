@@ -165,12 +165,26 @@ fn emit_report_json(out: Out, path: Option<&Path>, report: &impl serde::Serializ
     Ok(())
 }
 
-delegate_methods! {
-    /// Report invalid benchmark settings separately from runtime failures.
-    pub(super) fn map_bench_err(e: OmniBenchError) -> CliError => match e { OmniBenchError::Config(m) => invalid_config(m), other => rt_err("internal", other.to_string()) };
-    /// Resolve an explicit or inferred environment, its action space and the class mapping.
-    pub(super) fn resolve_bench_env(explicit_env: Option<String>, meta: &OmniWeightsMeta) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> => match explicit_env { Some(id) => { let (sp, rm) = verify_env_compat(&id, meta)?; Ok((id, sp, rm)) } None => infer_compatible_env(meta) };
-    fn probe_env_cfg(want_continuous: bool) -> EnvConfig => EnvConfig { resolution: [64, 64], max_steps: 32, continuous: want_continuous.then_some(true), ..EnvConfig::default() };
+/// Report invalid benchmark settings separately from runtime failures.
+pub(super) fn map_bench_err(e: OmniBenchError) -> CliError {
+    match e {
+        OmniBenchError::Config(m) => invalid_config(m),
+        other => rt_err("internal", other.to_string()),
+    }
+}
+
+/// Resolve an explicit or inferred environment, its action space and the class mapping.
+pub(super) fn resolve_bench_env(
+    explicit_env: Option<String>,
+    meta: &OmniWeightsMeta,
+) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
+    match explicit_env {
+        Some(id) => {
+            let (sp, rm) = verify_env_compat(&id, meta)?;
+            Ok((id, sp, rm))
+        }
+        None => infer_compatible_env(meta),
+    }
 }
 
 fn aligned_bench_track_config(conf: f32) -> TrackConfig {
@@ -205,6 +219,15 @@ fn load_external_detector(
     }
     let stem = path.file_stem().map_or_else(|| "detector".into(), |s| s.to_string_lossy().into_owned());
     Ok((format!("{stem}+bytetrack"), adapter))
+}
+
+fn probe_env_cfg(want_continuous: bool) -> EnvConfig {
+    EnvConfig {
+        resolution: [64, 64],
+        max_steps: 32,
+        continuous: want_continuous.then_some(true),
+        ..EnvConfig::default()
+    }
 }
 
 enum ClassSource {

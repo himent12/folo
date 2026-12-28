@@ -32,9 +32,11 @@ pub struct BoxEdit {
 }
 
 impl BoxEdit {
-    crate::delegate_methods! {
-        fn edits(&self) -> bool => !(self.remove.is_empty() && self.relabel.is_empty() && self.add.is_empty());
-        fn coordinates(&self) -> bool => !self.add.is_empty() || self.boxes.as_ref().is_some_and(|b| !b.is_empty());
+    fn edits(&self) -> bool {
+        !(self.remove.is_empty() && self.relabel.is_empty() && self.add.is_empty())
+    }
+    fn coordinates(&self) -> bool {
+        !self.add.is_empty() || self.boxes.as_ref().is_some_and(|b| !b.is_empty())
     }
 }
 
@@ -429,16 +431,32 @@ impl Labels {
         Ok(compact::added(id, &adds, images))
     }
 
-    crate::delegate_methods! {
-        /// Starts an agent run (`start_labeling`).
-        pub fn start_run(&self, id: &str, req: StartLabeling) -> Result<LabelRunStarted, Error> => Ok((&self.start(id, req)?).into());
-        /// Stops the active run (`stop_labeling`).
-        pub fn stop_run(&self, id: &str) -> Result<LabelJobState, Error> => { let job = self.stop(id)?; Ok(LabelJobState { job_id: job.id, status: job.status }) };
-        /// Writes and registers the dataset of the job's labeled images (`export_label_dataset`).
-        pub fn export(&self, id: &str, req: LabelDatasetRequest) -> Result<LabelDatasetResult, Error> => { let d = self.dataset(id, req)?; Ok(map_fields!(d => LabelDatasetResult { name, path; dataset_id: d.id, train: d.splits.train, val: d.splits.val })) };
-        /// The agents as summaries (`folo label agents`).
-        pub fn agent_list(&self) -> Result<LabelAgentsResult, Error> => Ok(LabelAgentsResult { agents: self.agents()?.into_iter().map(compact::agent).collect() });
-        /// The jobs as summaries, newest first (`list_label_jobs`).
-        pub fn job_list(&self) -> Result<Vec<LabelJobSummary>, Error> => Ok(self.jobs()?.into_iter().map(compact::job).collect());
+    /// Starts an agent run (`start_labeling`).
+    pub fn start_run(&self, id: &str, req: StartLabeling) -> Result<LabelRunStarted, Error> {
+        Ok((&self.start(id, req)?).into())
+    }
+
+    /// Stops the active run (`stop_labeling`).
+    pub fn stop_run(&self, id: &str) -> Result<LabelJobState, Error> {
+        let job = self.stop(id)?;
+        Ok(LabelJobState { job_id: job.id, status: job.status })
+    }
+
+    /// Writes and registers the dataset of the job's labeled images (`export_label_dataset`).
+    pub fn export(&self, id: &str, req: LabelDatasetRequest) -> Result<LabelDatasetResult, Error> {
+        let d = self.dataset(id, req)?;
+        Ok(
+            map_fields!(d => LabelDatasetResult { name, path; dataset_id: d.id, train: d.splits.train, val: d.splits.val }),
+        )
+    }
+
+    /// The agents as summaries (`folo label agents`).
+    pub fn agent_list(&self) -> Result<LabelAgentsResult, Error> {
+        Ok(LabelAgentsResult { agents: self.agents()?.into_iter().map(compact::agent).collect() })
+    }
+
+    /// The jobs as summaries, newest first (`list_label_jobs`).
+    pub fn job_list(&self) -> Result<Vec<LabelJobSummary>, Error> {
+        Ok(self.jobs()?.into_iter().map(compact::job).collect())
     }
 }

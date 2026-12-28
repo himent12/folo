@@ -17,11 +17,22 @@ use crate::paths::PathPolicy;
 use crate::server::Inner;
 use crate::types::*;
 
-crate::delegate_methods! {
-    fn resolve_target(dir: &Path) -> Option<PathBuf> => std::fs::canonicalize(dir).ok().or_else(|| crate::paths::resolve_nonexistent(dir, 0));
-    /// Enforces `--confine` on a caller-supplied export destination with a write-specific hint.
-    fn check_export_out_inside(paths: &PathPolicy, dir: &Path) -> Result<(), Error> => paths.check_dir_inside(dir).map_err(|err| if err.body.code == "path_outside_data_dir" { err.hint("pick an output directory inside --data-dir, omit `out` to export under <data_dir>/exports/, or restart without --confine") } else { err });
-    fn export_error(e: DataError) -> Error => match &e { DataError::Io { source, .. } if matches!(source.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty) => Error::new(StatusCode::CONFLICT, "output_exists", e.to_string()), DataError::Io { .. } => Error::internal(e.to_string()), DataError::Config(m) => invalid_dataset(m.clone()), _ => data_error(e) };
+fn resolve_target(dir: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dir).ok().or_else(|| crate::paths::resolve_nonexistent(dir, 0))
+}
+
+/// Enforces `--confine` on a caller-supplied export destination with a write-specific hint.
+fn check_export_out_inside(paths: &PathPolicy, dir: &Path) -> Result<(), Error> {
+    paths.check_dir_inside(dir).map_err(|err| {
+        if err.body.code == "path_outside_data_dir" {
+            err.hint(
+                "pick an output directory inside --data-dir, omit `out` to export under <data_dir>/exports/, \
+                 or restart without --confine",
+            )
+        } else {
+            err
+        }
+    })
 }
 
 /// Checks that `dir` does not lie inside (or, when `forbid_parent` is true, enclose) the input dataset or its
@@ -73,6 +84,22 @@ fn ensure_empty_export_target(out_dir: &Path) -> Result<(), Error> {
                 .is_none();
             empty.then_some(()).ok_or_else(|| exists_err("is not empty"))
         }
+    }
+}
+
+fn export_error(e: DataError) -> Error {
+    match &e {
+        DataError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Error::new(StatusCode::CONFLICT, "output_exists", e.to_string())
+        }
+        DataError::Io { .. } => Error::internal(e.to_string()),
+        DataError::Config(m) => invalid_dataset(m.clone()),
+        _ => data_error(e),
     }
 }
 

@@ -50,9 +50,12 @@ impl Default for ImageSize {
 }
 
 impl ImageSize {
-    crate::delegate_methods! {
-        /// The `thumb` argument of [`Store::image`].
-        pub fn thumb(self) -> Option<u32> => match self { ImageSize::Original => None, ImageSize::Max(px) => Some(px) };
+    /// The `thumb` argument of [`Store::image`].
+    pub fn thumb(self) -> Option<u32> {
+        match self {
+            ImageSize::Original => None,
+            ImageSize::Max(px) => Some(px),
+        }
     }
 }
 
@@ -157,9 +160,9 @@ impl FoloUri {
         })
     }
 
-    crate::delegate_methods! {
-        /// Run snapshots and metric (or epoch) histories can be subscribed to.
-        pub fn subscribable(&self) -> bool => matches!(self, FoloUri::Run(_) | FoloUri::Metrics(_) | FoloUri::Epochs(_));
+    /// Run snapshots and metric (or epoch) histories can be subscribed to.
+    pub fn subscribable(&self) -> bool {
+        matches!(self, FoloUri::Run(_) | FoloUri::Metrics(_) | FoloUri::Epochs(_))
     }
 }
 
@@ -204,15 +207,18 @@ impl fmt::Display for FoloUri {
     }
 }
 
-crate::delegate_methods! {
-    fn is_valid_doc_name(name: &str) -> bool => !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    /// Allowlisted repository doc names served at `folo://docs/{name}`.
-    pub fn doc_names() -> impl Iterator<Item = &'static str> => DOCS.iter().map(|(n, _)| *n);
-    /// Embedded allowlisted repository doc by name; never touches the filesystem.
-    pub fn doc(name: &str) -> Option<&'static str> => is_valid_doc_name(name).then(|| DOCS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)).flatten();
-    fn json_res(uri: FoloUri, name: impl Into<String>, desc: impl Into<String>) -> Resource => Resource::new(uri.to_string(), name).with_description(desc).with_mime_type("application/json");
-    /// `{ run, last_step, last_epoch }` of `folo://runs/{id}` (caller adds `revision`).
-    pub fn run_snapshot(store: &dyn Store, id: &str) -> Result<Value, Error> => { let run = store.get_run(id)?; let m = store.run_metrics(id, &MetricsQuery::every(u64::MAX))?; Ok(json!({ "run": run, "last_step": m.steps.last(), "last_epoch": m.epochs.last() })) };
+fn is_valid_doc_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Allowlisted repository doc names served at `folo://docs/{name}`.
+pub fn doc_names() -> impl Iterator<Item = &'static str> {
+    DOCS.iter().map(|(n, _)| *n)
+}
+
+/// Embedded allowlisted repository doc by name; never touches the filesystem.
+pub fn doc(name: &str) -> Option<&'static str> {
+    is_valid_doc_name(name).then(|| DOCS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)).flatten()
 }
 
 fn doc_names_description() -> String {
@@ -222,6 +228,10 @@ fn doc_names_description() -> String {
         [only] => format!("{only}."),
         [init @ .., last] => format!("{} or {last}.", init.join(", ")),
     }
+}
+
+fn json_res(uri: FoloUri, name: impl Into<String>, desc: impl Into<String>) -> Resource {
+    Resource::new(uri.to_string(), name).with_description(desc).with_mime_type("application/json")
 }
 
 /// Every concrete resource: datasets (filtered by `keep`), runs + metrics + epochs, throughput, and docs.
@@ -351,6 +361,13 @@ pub fn estimate_config(
     let cfg = serde_json::from_value(Value::Object(o))
         .map_err(|e| crate::errors::invalid_arguments(format!("invalid estimate query: {e}")))?;
     Ok((cfg, RunOptions { arch: arch_override, ..Default::default() }))
+}
+
+/// `{ run, last_step, last_epoch }` of `folo://runs/{id}` (caller adds `revision`).
+pub fn run_snapshot(store: &dyn Store, id: &str) -> Result<Value, Error> {
+    let run = store.get_run(id)?;
+    let m = store.run_metrics(id, &MetricsQuery::every(u64::MAX))?;
+    Ok(json!({ "run": run, "last_step": m.steps.last(), "last_epoch": m.epochs.last() }))
 }
 
 #[cfg(test)]

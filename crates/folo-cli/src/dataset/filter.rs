@@ -16,9 +16,8 @@ use super::{
     write_dataset_error, write_dataset_record,
 };
 
-delegate_methods! {
-    fn invalid_filter(message: impl Into<String>) -> CliError => invalid_ds("filter", message, true);
-    fn total_images(ds: &LoadedDataset) -> usize => Split::ALL.iter().map(|&s| ds.split(s).entries().len()).sum();
+fn invalid_filter(message: impl Into<String>) -> CliError {
+    invalid_ds("filter", message, true)
 }
 
 fn check_opt_f32(
@@ -100,6 +99,10 @@ fn find_unmatched_classes(ds_classes: &[String], cfg: &FilterConfig) -> Vec<Stri
         })
         .cloned()
         .collect()
+}
+
+fn total_images(ds: &LoadedDataset) -> usize {
+    Split::ALL.iter().map(|&s| ds.split(s).entries().len()).sum()
 }
 
 pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {

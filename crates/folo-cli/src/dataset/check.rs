@@ -66,7 +66,8 @@ pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
         })
         .collect();
     let mut record = json!({
-        "path": json::path(&args.path), "root": json::path(&report.root), "format": format_name(report.format),
+        "path": json::path(&args.path), "root": json::path(&report.root),
+        "format": format_name(report.format),
         "classes": report.classes, "images": report.images(), "splits": splits_json(report.splits),
         "clean": report.is_clean(), "min_severity": severity_arg_name(json_min),
         "counts": {
@@ -96,12 +97,8 @@ pub(super) fn check(args: CheckArgs, out: Out) -> Result<(), CliError> {
     .hint(hint))
 }
 
-delegate_methods! {
-    fn issue(kind: CheckKind, file: PathBuf, message: String, fix: Option<&str>) -> CheckIssue => CheckIssue { kind, file, line: None, message, fix: fix.map(str::to_string) };
-    fn is_split_leakage(i: &CheckIssue, perceptual: bool) -> bool => i.kind == CheckKind::DuplicateImage && i.message.starts_with(if perceptual { "perceptual split leakage (" } else { "split leakage (" });
-    fn is_coco_size_mismatch(i: &CheckIssue) -> bool => i.kind == CheckKind::Other && i.message.starts_with("JSON says ") && i.message.contains(" but the image is ");
-    fn severity_allows(min: SeverityArg, actual: Severity) -> bool => matches!((min, actual), (SeverityArg::Info, _) | (SeverityArg::Warning, Severity::Error | Severity::Warning) | (SeverityArg::Error, Severity::Error));
-    fn severity_arg_name(s: SeverityArg) -> &'static str => match s { SeverityArg::Error => "error", SeverityArg::Warning => "warning", SeverityArg::Info => "info" };
+fn issue(kind: CheckKind, file: PathBuf, message: String, fix: Option<&str>) -> CheckIssue {
+    CheckIssue { kind, file, line: None, message, fix: fix.map(str::to_string) }
 }
 
 /// Runs 64-bit `dHash` perceptual near-duplicate detection, appending `DuplicateImage` warnings to `report`.
@@ -151,6 +148,17 @@ fn append_perceptual_audit(path: &Path, report: &mut CheckReport, threshold: u32
     })
 }
 
+fn is_split_leakage(i: &CheckIssue, perceptual: bool) -> bool {
+    i.kind == CheckKind::DuplicateImage
+        && i.message.starts_with(if perceptual { "perceptual split leakage (" } else { "split leakage (" })
+}
+
+fn is_coco_size_mismatch(i: &CheckIssue) -> bool {
+    i.kind == CheckKind::Other
+        && i.message.starts_with("JSON says ")
+        && i.message.contains(" but the image is ")
+}
+
 /// Reconciles `ZeroSizeBox` and `EmptyImage` issues for COCO images whose declared dimensions disagree with headers.
 fn reconcile_coco_size_mismatches(path: &Path, report: &mut CheckReport) {
     let mismatched: HashSet<PathBuf> =
@@ -198,6 +206,23 @@ fn reconcile_coco_size_mismatches(path: &Path, report: &mut CheckReport) {
         }
     }
     report.issues = out;
+}
+
+fn severity_allows(min: SeverityArg, actual: Severity) -> bool {
+    matches!(
+        (min, actual),
+        (SeverityArg::Info, _)
+            | (SeverityArg::Warning, Severity::Error | Severity::Warning)
+            | (SeverityArg::Error, Severity::Error)
+    )
+}
+
+fn severity_arg_name(s: SeverityArg) -> &'static str {
+    match s {
+        SeverityArg::Error => "error",
+        SeverityArg::Warning => "warning",
+        SeverityArg::Info => "info",
+    }
 }
 
 fn check_lines(r: &CheckReport, fixes: bool, min_severity: SeverityArg, secs: f64) -> Vec<String> {

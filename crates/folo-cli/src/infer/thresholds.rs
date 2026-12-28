@@ -96,9 +96,17 @@ fn path_identity(path: &Path) -> String {
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-delegate_methods! {
-    fn bad_cfg(msg: impl Into<String>, hint: &str) -> CliError => CliError::new(ExitCode::Usage, "invalid_config", msg).hint(hint);
-    pub(super) fn create_parent(path: &Path) -> Result<(), CliError> => ensure_parent(path).map_err(|e| io_err(format!("cannot create {}: {e}", json::path(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path)))));
+fn bad_cfg(msg: impl Into<String>, hint: &str) -> CliError {
+    CliError::new(ExitCode::Usage, "invalid_config", msg).hint(hint)
+}
+
+pub(super) fn create_parent(path: &Path) -> Result<(), CliError> {
+    ensure_parent(path).map_err(|e| {
+        io_err(format!(
+            "cannot create {}: {e}",
+            json::path(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path))
+        ))
+    })
 }
 
 /// Rejects `--save-thresholds` or `--save-json` paths that resolve to a loaded input table file.

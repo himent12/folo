@@ -62,12 +62,52 @@ impl WorldStore for HttpStore {
         get_epoch_samples run_samples("world_run", "/world/runs") -> WorldRunSamples;
     }
 
-    crate::delegate_methods! {
-        fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage, Error> => { let mut path = paged_seg("world_dataset", "/world/datasets", id, "episodes", q.offset, q.limit)?; push_opt(&mut path, "split", q.split.map(folo_api::Split::as_str)); self.get(&path) };
-        fn episode_frame(&self, id: &str, ep: &str, frame: u32) -> Result<ImageData, Error> => self.get_world_image(&seg2("world_dataset", "/world/datasets", id, "/episodes", "world_episode", ep, &format!("/frames/{frame}"))?);
-        fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData, Error> => self.get_world_image(&seg2("world_run", "/world/runs", id, "/samples", "world_run", sample_id, ".png")?);
-        fn subscribe_run_sse(&self, _id: &str) -> Result<WorldRunSseSubscription, Error> => Err(not_implemented("world run event streams through the MCP proxy", "poll `world_runs` or read `folo://world/runs/{id}` instead"));
-        fn model_weights(&self, id: &str) -> Result<Weights, Error> => { self.get_model(id)?; Err(not_implemented("downloading world model weights through the MCP proxy", "download weights directly from GET /api/world/models/{id}/weights")) };
-        fn session_frame(&self, id: &str, key: &str) -> Result<ImageData, Error> => self.get_world_image(&seg2("world_session", "/world/sessions", id, "/frames", "image", key, "")?);
+    fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage, Error> {
+        let mut path = paged_seg("world_dataset", "/world/datasets", id, "episodes", q.offset, q.limit)?;
+        push_opt(&mut path, "split", q.split.map(folo_api::Split::as_str));
+        self.get(&path)
+    }
+
+    fn episode_frame(&self, id: &str, ep: &str, frame: u32) -> Result<ImageData, Error> {
+        self.get_world_image(&seg2(
+            "world_dataset",
+            "/world/datasets",
+            id,
+            "/episodes",
+            "world_episode",
+            ep,
+            &format!("/frames/{frame}"),
+        )?)
+    }
+
+    fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData, Error> {
+        self.get_world_image(&seg2(
+            "world_run",
+            "/world/runs",
+            id,
+            "/samples",
+            "world_run",
+            sample_id,
+            ".png",
+        )?)
+    }
+
+    fn subscribe_run_sse(&self, _id: &str) -> Result<WorldRunSseSubscription, Error> {
+        Err(not_implemented(
+            "world run event streams through the MCP proxy",
+            "poll `world_runs` or read `folo://world/runs/{id}` instead",
+        ))
+    }
+
+    fn model_weights(&self, id: &str) -> Result<Weights, Error> {
+        self.get_model(id)?;
+        Err(not_implemented(
+            "downloading world model weights through the MCP proxy",
+            "download weights directly from GET /api/world/models/{id}/weights",
+        ))
+    }
+
+    fn session_frame(&self, id: &str, key: &str) -> Result<ImageData, Error> {
+        self.get_world_image(&seg2("world_session", "/world/sessions", id, "/frames", "image", key, "")?)
     }
 }
