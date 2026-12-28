@@ -87,34 +87,36 @@ const OCCLUSION_STREAM: u64 = 0x0CC1_0510;
 // The catalog
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A stress condition. [`Condition::ALL`] lists them in display order; [`Condition::id`] is the stable id a plan
-/// names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Condition {
-    /// Darker, as a short exposure, with its noise.
-    LowLight,
-    /// Brighter, highlights clipped.
-    Overexposure,
-    /// Values pulled toward the mean grey.
-    LowContrast,
-    /// Gaussian blur.
-    Defocus,
-    /// Linear blur along a seeded direction.
-    MotionBlur,
-    /// Gaussian noise per pixel and channel.
-    SensorNoise,
-    /// Blend toward a bright airlight, softened.
-    Haze,
-    /// Red absorbed, a blue-green tint.
-    ColorCast,
-    /// A low-quality JPEG round trip.
-    Jpeg,
-    /// Downscaled and scaled back up.
-    LowResolution,
-    /// The scene shrunk onto a same-size canvas; boxes move with it.
-    Distance,
-    /// A flat patch over part of every box; boxes stay.
-    Occlusion,
+macro_rules! define_conditions {
+    ($($var:ident => ($id:literal, $name:literal, $grp:ident, $short:literal, $desc:literal)),* $(,)?) => {
+        /// A stress condition. [`Condition::ALL`] lists them in display order; [`Condition::id`] is the stable id a plan
+        /// names.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Condition { $(#[doc = $short] $var),* }
+        impl Condition {
+            /// Every condition, in display order.
+            pub const ALL: [Condition; 12] = [$(Condition::$var),*];
+            /// `(id, name, group, description)` for each condition in one place.
+            pub(super) const fn meta(self) -> (&'static str, &'static str, folo_api::BenchConditionGroup, &'static str) {
+                match self { $(Condition::$var => ($id, $name, folo_api::BenchConditionGroup::$grp, $desc)),* }
+            }
+        }
+    };
+}
+
+define_conditions! {
+    LowLight => ("low_light", "Low light", Light, "Darker, as a short exposure, with its noise.", "Darkens the scene as a short exposure does and adds the sensor noise that comes with it: dusk, indoors, night."),
+    Overexposure => ("overexposure", "Overexposure", Light, "Brighter, highlights clipped.", "Brightens the scene as a long exposure does, clipping highlights to white: glare, a bright sky, a flash too close."),
+    LowContrast => ("low_contrast", "Low contrast", Light, "Values pulled toward the mean grey.", "Pulls every pixel toward the image's mean grey: flat light, an overcast day, a washed-out screen."),
+    Defocus => ("defocus", "Defocus", Blur, "Gaussian blur.", "Blurs the image as a lens out of focus does."),
+    MotionBlur => ("motion_blur", "Motion blur", Blur, "Linear blur along a seeded direction.", "Smears the image along one direction, as a moving camera or subject does during the exposure."),
+    SensorNoise => ("sensor_noise", "Sensor noise", Noise, "Gaussian noise per pixel and channel.", "Adds grain to every pixel and channel, as a small or hot sensor does."),
+    Haze => ("haze", "Haze", Medium, "Blend toward a bright airlight, softened.", "Scatters light: blends the scene toward a bright veil and softens detail, as fog, smoke or murky water do."),
+    ColorCast => ("color_cast", "Colour cast", Medium, "Red absorbed, a blue-green tint.", "Absorbs red and tints the scene blue-green, as water does with depth (or tinted light)."),
+    Jpeg => ("jpeg", "JPEG compression", Digital, "A low-quality JPEG round trip.", "Re-encodes the image as a low-quality JPEG, with the blocks and smeared colour of strong compression."),
+    LowResolution => ("low_resolution", "Low resolution", Digital, "Downscaled and scaled back up.", "Downscales the image and scales it back up, so fine detail is lost: a cheap camera, a digital zoom."),
+    Distance => ("distance", "Distance", Geometry, "The scene shrunk onto a same-size canvas; boxes move with it.", "Shrinks the whole scene onto a canvas of the same size, so every object is smaller, as if seen from farther away; the true boxes move with it."),
+    Occlusion => ("occlusion", "Occlusion", Geometry, "A flat patch over part of every box; boxes stay.", "Covers part of every object with a flat patch, as something in front of it would; the true boxes stay."),
 }
 
 #[cfg(test)]

@@ -30,30 +30,29 @@ impl ActionForecastAccum {
         };
         match (space, gt, pred) {
             (ActionSpace::Discrete { names }, Action::Discrete(gt_i), Action::Discrete(pred_i)) => {
-                if (*pred_i as usize) >= names.len() {
-                    return Err(OmniBenchError::Entry(format!(
+                crate::ensure!(
+                    (*pred_i as usize) < names.len(),
+                    OmniBenchError::Entry(format!(
                         "predicted_action Discrete({pred_i}) out of range 0..{}",
                         names.len()
-                    )));
-                }
+                    )),
+                );
                 self.disc_total += 1;
-                if pred_i == gt_i {
-                    self.disc_correct += 1;
-                }
+                self.disc_correct += u64::from(pred_i == gt_i);
                 Ok(())
             }
             (ActionSpace::Continuous { dim, .. }, Action::Continuous(gt_v), Action::Continuous(pred_v)) => {
-                if pred_v.len() != *dim || gt_v.len() != *dim {
-                    return Err(OmniBenchError::Entry(format!(
+                crate::ensure!(
+                    pred_v.len() == *dim && gt_v.len() == *dim,
+                    OmniBenchError::Entry(format!(
                         "predicted_action Continuous len {} != expected dim {dim}",
                         pred_v.len()
-                    )));
-                }
-                if !pred_v.iter().all(|v| v.is_finite()) {
-                    return Err(OmniBenchError::Entry(
-                        "predicted_action Continuous contains non-finite value".into(),
-                    ));
-                }
+                    )),
+                );
+                crate::ensure!(
+                    pred_v.iter().all(|v| v.is_finite()),
+                    OmniBenchError::Entry("predicted_action Continuous contains non-finite value".into()),
+                );
                 for (&p, &g) in pred_v.iter().zip(gt_v) {
                     self.cont_abs_err_sum += (p as f64 - g as f64).abs();
                     self.cont_elem_total += 1;

@@ -43,6 +43,16 @@ pub const ENGINE_VERSION: u32 = 1;
 pub use plan::{catalog, check_plan, default_plan, variants};
 pub use score::{Evaluation, Map, Outcome, Sample};
 
+/// Returns `Err($err)` early when `!$cond`.
+macro_rules! ensure {
+    ($cond:expr, $err:expr $(,)?) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use ensure;
+
 /// Generates `Default`, `pub fn new()`, and `pub fn named(...)` for named benchmark reference entries,
 /// preserving per-method doc comments without repeating constructor boilerplate.
 macro_rules! impl_named_default {
@@ -85,30 +95,53 @@ macro_rules! define_bench_error {
 }
 pub(crate) use define_bench_error;
 
-/// Compact `Serialize`/`Deserialize` public struct definitions preserving every field doc comment.
+/// Compact `Default` implementation macro.
+macro_rules! impl_default {
+    ($ty:ident { $($f:ident: $v:expr),* $(,)? }) => {
+        impl Default for $ty {
+            fn default() -> Self { Self { $($f: $v),* } }
+        }
+    };
+}
+pub(crate) use impl_default;
+
+/// Compact public struct definitions preserving every field doc comment.
+/// Prefix with `@plain` (no serde) or `@plain_eq` (`Clone, Debug` only, no `PartialEq`/serde).
 macro_rules! bench_structs {
-    ($($(#[$meta:meta])* $([$($extra:ident),*])? $name:ident { $($body:tt)* })*) => {$(
-        crate::bench_structs!(@s [$(#[$meta])*] [$($($extra,)*)?] $name [] $($body)*);
+    ($($(#[$meta:meta])* $(@$plain:ident)? $([$($extra:ident),*])? $name:ident { $($body:tt)* })*) => {$(
+        crate::bench_structs!(@s [$($plain)?] [$(#[$meta])*] [$($($extra,)*)?] $name [] $($body)*);
     )*};
-    (@s [$($meta:tt)*] [$($extra:tt)*] $name:ident [$($out:tt)*]) => {
-        #[derive(Clone, Debug, PartialEq, $($extra)* serde::Serialize, serde::Deserialize)]
-        $($meta)*
-        pub struct $name { $($out)* }
+    (@s [plain_dbg] [$($meta:tt)*] [$($extra:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive(Clone, Debug, $($extra)*)] $($meta)* pub struct $name { $($out)* }
     };
-    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @opt $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
-        crate::bench_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    (@s [plain] [$($meta:tt)*] [$($extra:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive(Clone, Debug, PartialEq, $($extra)*)] $($meta)* pub struct $name { $($out)* }
     };
-    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @flag $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
-        crate::bench_structs!(@s $m $e $n [$($o)* #[serde(default, skip_serializing_if = "crate::world::config::is_false")] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    (@s [] [$($meta:tt)*] [$($extra:tt)*] $name:ident [$($out:tt)*]) => {
+        #[derive(Clone, Debug, PartialEq, $($extra)* serde::Serialize, serde::Deserialize)] $($meta)* pub struct $name { $($out)* }
     };
-    (@s $m:tt $e:tt $n:ident [$($o:tt)*] @def $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
-        crate::bench_structs!(@s $m $e $n [$($o)* #[serde(default)] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    (@s $p:tt $m:tt $e:tt $n:ident [$($o:tt)*] @opt $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $p $m $e $n [$($o)* #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
     };
-    (@s $m:tt $e:tt $n:ident [$($o:tt)*] $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
-        crate::bench_structs!(@s $m $e $n [$($o)* $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    (@s $p:tt $m:tt $e:tt $n:ident [$($o:tt)*] @flag $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $p $m $e $n [$($o)* #[serde(default, skip_serializing_if = "crate::world::config::is_false")] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    };
+    (@s $p:tt $m:tt $e:tt $n:ident [$($o:tt)*] @def $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $p $m $e $n [$($o)* #[serde(default)] $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
+    };
+    (@s $p:tt $m:tt $e:tt $n:ident [$($o:tt)*] $(#[$fm:meta])* pub $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::bench_structs!(@s $p $m $e $n [$($o)* $(#[$fm])* #[doc = $d] pub $f: $t,] $($($r)*)?);
     };
 }
 pub(crate) use bench_structs;
+
+/// Declarative validation helper: runs each `$cond => $err` guard in order.
+macro_rules! check_all {
+    ($err_ctor:path; $($cond:expr => $msg:expr;)*) => {
+        $(if !($cond) { return Err($err_ctor(($msg).into())); })*
+    };
+}
+pub(crate) use check_all;
 
 /// What can go wrong when making a variant of an image.
 #[derive(Clone, Debug, PartialEq, Eq)]

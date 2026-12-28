@@ -90,26 +90,15 @@ impl StatusEvent {
     }
 }
 
-/// One event of `GET /api/runs/{id}/events`. On the wire the SSE `event:` field is [`RunEvent::name`] and `data:`
-/// is the JSON of the payload alone.
-#[derive(Clone, Debug, PartialEq)]
-pub enum RunEvent {
-    /// `status`.
-    Status(StatusEvent),
-    /// `step`.
-    Step(Step),
-    /// `epoch`.
-    Epoch(Epoch),
-    /// `log`.
-    Log(LogLine),
-    /// `queue`.
-    Queue(QueueEvent),
-    /// `cloud`: the run's [`RunCloud`] after it changed (a new phase, transfer progress, cost). Boxed: it is the
-    /// largest payload by far and the rarest event, and the others (a `step` ten times a second) stay small.
-    Cloud(Box<RunCloud>),
+api_sse_enum! {
+    /// One event of `GET /api/runs/{id}/events`. On the wire the SSE `event:` field is [`RunEvent::name`] and `data:`
+    /// is the JSON of the payload alone.
+    pub enum RunEvent {
+        Status(StatusEvent) = "status" => "`status`.",
+        Step(Step) = "step" => "`step`.",
+        Epoch(Epoch) = "epoch" => "`epoch`.",
+        Log(LogLine) = "log" => "`log`.",
+        Queue(QueueEvent) = "queue" => "`queue`.",
+        Cloud(Box<RunCloud>) = "cloud" => "`cloud`: the run's [`RunCloud`] after it changed (a new phase, transfer progress, cost). Boxed: it is the largest payload by far and the rarest event, and the others (a `step` ten times a second) stay small.",
+    }
 }
-
-sse_event!(RunEvent {
-    Status(p) => "status", Step(p) => "step", Epoch(p) => "epoch",
-    Log(p) => "log", Queue(p) => "queue", Cloud(p) => "cloud",
-});

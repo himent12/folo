@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use folo_ffi::folo_devices_json;
 use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
-use folo_vision::preset::{InferencePreset, PresetOverrides, metadata_coco_fit};
+use folo_vision::preset::{PresetOverrides, metadata_coco_fit};
 
 use crate::{
-    assert_pred_matches_rust, cstr, export, info_json, load, output, path_cstr, predict_file, predict_rgb,
-    profile_file_json, rust_ref_pred, take_json,
+    PRESETS, assert_fields, assert_pred_matches_rust, cstr, export, info_json, load, output, path_cstr,
+    predict_file, predict_rgb, profile_file_json, rust_ref_pred, take_json,
 };
 
 fn checkpoints_dir() -> Option<PathBuf> {
@@ -36,17 +36,9 @@ fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family:
 
     // 1. CPU exact parity across fast / balanced / accurate
     let det = load(weights, cr#"{"device":"cpu","precision":"f32"}"#);
-    let info = info_json(det.as_ptr());
-    assert_eq!(info["family"], expected_family);
-    assert_eq!(info["coco_fit"], true);
-    assert_eq!(info["checkpoint_profile"], "coco_o2m");
-    assert_eq!(info["num_classes"], 80);
+    assert_fields!(info_json(det.as_ptr()); "family" => expected_family, "coco_fit" => true, "checkpoint_profile" => "coco_o2m", "num_classes" => 80);
 
-    for (preset_name, preset_enum) in [
-        ("fast", InferencePreset::Fast),
-        ("balanced", InferencePreset::Balanced),
-        ("accurate", InferencePreset::Accurate),
-    ] {
+    for (preset_name, preset_enum) in PRESETS {
         let ref_pred = rust_ref_pred(weights, &img, preset_enum, &PresetOverrides::default());
         assert!(!ref_pred.detections.is_empty(), "{expected_family} {preset_name} should find COCO boxes");
 

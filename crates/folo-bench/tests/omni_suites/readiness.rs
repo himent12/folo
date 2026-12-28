@@ -5,8 +5,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::common::{
-    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
-    assert_thread_deterministic,
+    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_thread_deterministic,
+    bad_cfgs, det,
 };
 use folo_api::{CapabilityScore, OMNI_READINESS_ENGINE_VERSION, OmniRealWorldScorecard, ReadinessGrade};
 use folo_bench::omni::{
@@ -15,7 +15,6 @@ use folo_bench::omni::{
     evaluate_omni_readiness,
 };
 use folo_data::world::{EnvConfig, PolicyKind, create_env};
-use folo_vision::{Detection, Xyxy};
 
 fn fast_cfg(env_name: &str) -> OmniReadinessConfig {
     OmniReadinessConfig {
@@ -163,23 +162,21 @@ fn passive_probe_strips_actions_resolution_is_order_independent_and_tracker_sani
     // 3. DetectorKalmanTrackerEntry survives NaN / Inf / inverted detections and invalid config without panic.
     let malformed = WrapOmni::new(CopyLastOmniEntry::named("malformed"))
         .without_fork()
-        .on_detect(|_, _| {
-            Ok((vec![Detection { bbox: Xyxy::new(5.0, 5.0, 25.0, 25.0), score: 0.9, class: 0 }], 0.1))
-        })
+        .on_detect(|_, _| Ok((vec![det(0, 0.9, 5.0, 5.0, 25.0, 25.0)], 0.1)))
         .on_reset(|_, _| Ok(()))
         .on_observe(|_, _, _| {
             Ok(vec![
-                Detection { bbox: Xyxy::new(f32::NAN, 10.0, 20.0, 20.0), score: 0.95, class: 0 },
-                Detection { bbox: Xyxy::new(5.0, 5.0, f32::INFINITY, 25.0), score: 0.9, class: 0 },
-                Detection { bbox: Xyxy::new(5.0, 5.0, 25.0, 25.0), score: f32::NAN, class: 0 },
-                Detection { bbox: Xyxy::new(30.0, 30.0, 10.0, 10.0), score: 0.8, class: 0 },
+                det(0, 0.95, f32::NAN, 10.0, 20.0, 20.0),
+                det(0, 0.9, 5.0, 5.0, f32::INFINITY, 25.0),
+                det(0, f32::NAN, 5.0, 5.0, 25.0, 25.0),
+                det(0, 0.8, 30.0, 30.0, 10.0, 10.0),
             ])
         })
         .on_rollout(|_, _| {
             Ok(OmniStepOut {
                 frame: None,
-                detections: Vec::new(),
-                anticipated_detections: Vec::new(),
+                detections: vec![],
+                anticipated_detections: vec![],
                 reward: None,
                 done: None,
                 predicted_action: None,
@@ -212,34 +209,13 @@ fn lighting_shift_and_config_validation() {
 
     let base = fast_cfg("arena");
     let mut oracle = OmniOracleEntry::new();
-    assert_bad_cfgs(
-        &base,
-        &[
-            |c| c.env_name = "not_an_env".into(),
-            |c| c.resolution = [16, 64],
-            |c| c.resolutions.clear(),
-            |c| c.resolutions = vec![[64, 64], [64, 64]],
-            |c| c.resolutions = vec![[16, 16]],
-            |c| c.episodes = 0,
-            |c| c.context_len = 0,
-            |c| c.eval_steps = 0,
-            |c| c.occlusion_gaps.clear(),
-            |c| c.occlusion_gaps = vec![0, 4],
-            |c| c.occlusion_gaps = vec![4, 4],
-            |c| c.occlusion_gaps = vec![300],
-            |c| c.policy = PolicyKind::Random { sticky_prob: 1.5 },
-            |c| {
-                c.env_name = "snake".into();
-                c.continuous = true;
-            },
-            |c| {
-                c.resolution = [1024, 1024];
-                c.resolutions = vec![[1024, 1024]];
-                c.episodes = 20;
-                c.eval_steps = 20;
-            },
-        ],
-        |bad| evaluate_omni_readiness(bad, &mut oracle),
-        assert_omni_config_err,
+    bad_cfgs!(&base, |bad| evaluate_omni_readiness(bad, &mut oracle), assert_omni_config_err;
+        |c| c.env_name = "not_an_env".into(), |c| c.resolution = [16, 64], |c| c.resolutions.clear();
+        |c| c.resolutions = vec![[64, 64], [64, 64]], |c| c.resolutions = vec![[16, 16]];
+        |c| c.episodes = 0, |c| c.context_len = 0, |c| c.eval_steps = 0, |c| c.occlusion_gaps.clear();
+        |c| c.occlusion_gaps = vec![0, 4], |c| c.occlusion_gaps = vec![4, 4], |c| c.occlusion_gaps = vec![300];
+        |c| c.policy = PolicyKind::Random { sticky_prob: 1.5 };
+        |c| { c.env_name = "snake".into(); c.continuous = true; };
+        |c| { c.resolution = [1024, 1024]; c.resolutions = vec![[1024, 1024]]; c.episodes = 20; c.eval_steps = 20; };
     );
 }

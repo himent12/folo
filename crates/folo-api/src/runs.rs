@@ -134,16 +134,12 @@ api_structs! {
     [Copy] BestEpoch { pub epoch: u32 => "Epoch number.", pub map50_95: f32 => "Its validation mAP@0.5:0.95." }
 }
 
-impl Default for Augment {
-    fn default() -> Self {
-        Augment {
-            mosaic: 1.0,
-            mixup: 0.0,
-            hsv: [0.015, 0.7, 0.4],
-            fliplr: 0.5,
-            scale: 0.5,
-            translate: 0.1,
-            close_mosaic: 10,
-        }
-    }
-}
+impl_default!(Augment {
+    mosaic: 1.0,
+    mixup: 0.0,
+    hsv: [0.015, 0.7, 0.4],
+    fliplr: 0.5,
+    scale: 0.5,
+    translate: 0.1,
+    close_mosaic: 10,
+});

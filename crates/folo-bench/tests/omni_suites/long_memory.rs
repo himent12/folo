@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::common::{
-    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
-    assert_thread_deterministic,
+    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_thread_deterministic,
+    bad_cfgs,
 };
 use folo_bench::omni::{
     CopyLastOmniEntry, DEFAULT_LONG_MEMORY_DURATIONS, LONG_MEMORY_BENCH_VERSION, LongMemoryConfig,
@@ -405,39 +405,13 @@ fn adapter_and_duplicate_id_sanitization_plus_small_resolution_support() {
 fn config_validation_rejects_invalid_and_oversized_inputs() {
     let base = LongMemoryConfig::default();
     let mut entry = StatelessMemoryBaseline::new();
-    assert_bad_cfgs(
-        &base,
-        &[
-            |c| c.fps = 0.0,
-            |c| c.fps = -30.0,
-            |c| c.fps = f64::NAN,
-            |c| c.fps = f64::INFINITY,
-            |c| c.fps = f64::MIN_POSITIVE * 1e-300,
-            |c| c.durations.clear(),
-            |c| c.durations = vec![0, 30],
-            |c| c.durations = vec![30, 30],
-            |c| c.durations = vec![u32::MAX],
-            |c| {
-                c.resolution = [1024, 1024];
-                c.warmup_frames = 100;
-                c.reappear_frames = 100;
-                c.episodes = 100;
-            },
-            |c| c.resolution = [16, 64],
-            |c| c.resolution = [64, 16],
-            |c| c.resolution = [2048, 64],
-            |c| c.warmup_frames = 3,
-            |c| c.reappear_frames = 2,
-            |c| c.num_objects = 0,
-            |c| c.num_objects = 9,
-            |c| {
-                c.resolution = [32, 32];
-                c.num_objects = 8;
-            },
-            |c| c.episodes = 0,
-        ],
-        |bad| evaluate_long_memory(bad, &mut entry),
-        assert_omni_config_err,
+    bad_cfgs!(&base, |bad| evaluate_long_memory(bad, &mut entry), assert_omni_config_err;
+        |c| c.fps = 0.0, |c| c.fps = -30.0, |c| c.fps = f64::NAN, |c| c.fps = f64::INFINITY, |c| c.fps = f64::MIN_POSITIVE * 1e-300;
+        |c| c.durations.clear(), |c| c.durations = vec![0, 30], |c| c.durations = vec![30, 30], |c| c.durations = vec![u32::MAX];
+        |c| { c.resolution = [1024, 1024]; c.warmup_frames = 100; c.reappear_frames = 100; c.episodes = 100; };
+        |c| c.resolution = [16, 64], |c| c.resolution = [64, 16], |c| c.resolution = [2048, 64];
+        |c| c.warmup_frames = 3, |c| c.reappear_frames = 2, |c| c.num_objects = 0, |c| c.num_objects = 9;
+        |c| { c.resolution = [32, 32]; c.num_objects = 8; }, |c| c.episodes = 0;
     );
     assert_omni_config_err(generate_long_memory_episode(&base, 0, 0), "duration=0");
 }

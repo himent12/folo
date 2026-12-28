@@ -9,21 +9,25 @@ use std::sync::{Arc, OnceLock, RwLock};
 use folo_data::Image;
 use folo_vision::{Detection, Prediction, TrackedDetection};
 
-use crate::error::{FfiError, FfiResult, make_cstring};
+use crate::error::{FfiError, FfiResult, ensure_ffi, make_cstring};
 
 /// Maximum single raw image buffer accepted across FFI (256 MiB, preventing pathological allocations).
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Opaque handle to a loaded FOLO detector (`folo-*` or `folo2-*`).
-#[repr(C)]
-pub struct FoloDetector {
-    _private: [u8; 0],
+macro_rules! c_structs {
+    ($($(#[$m:meta])* $([$($d:ident),*])? $name:ident { $($vis:vis $f:ident: $t:ty $(=> $doc:literal)?),* $(,)? })*) => {$(
+        $(#[$m])*
+        #[repr(C)]
+        $(#[derive($($d),*)])?
+        pub struct $name { $($(#[doc = $doc])? $vis $f: $t,)* }
+    )*};
 }
 
-/// Opaque handle to a ByteTrack multi-object tracker.
-#[repr(C)]
-pub struct FoloTracker {
-    _private: [u8; 0],
+c_structs! {
+    /// Opaque handle to a loaded FOLO detector (`folo-*` or `folo2-*`).
+    FoloDetector { _private: [u8; 0] }
+    /// Opaque handle to a ByteTrack multi-object tracker.
+    FoloTracker { _private: [u8; 0] }
 }
 
 const MAX_HANDLE_ID: usize = usize::MAX >> 3;
@@ -84,42 +88,63 @@ impl<H, C> HandleTable<H, C> {
     }
 }
 
-/// One detected bounding box in original-image pixel coordinates (`xyxy`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FoloDetection {
-    /// Left coordinate in pixels.
-    pub x1: f32,
-    /// Top coordinate in pixels.
-    pub y1: f32,
-    /// Right coordinate in pixels.
-    pub x2: f32,
-    /// Bottom coordinate in pixels.
-    pub y2: f32,
-    /// Confidence score in `[0, 1]`.
-    pub score: f32,
-    /// Zero-based class index.
-    pub class_id: u32,
+c_structs! {
+    /// One detected bounding box in original-image pixel coordinates (`xyxy`).
+    [Clone, Copy, Debug, PartialEq] FoloDetection {
+        pub x1: f32 => "Left coordinate in pixels.", pub y1: f32 => "Top coordinate in pixels.",
+        pub x2: f32 => "Right coordinate in pixels.", pub y2: f32 => "Bottom coordinate in pixels.",
+        pub score: f32 => "Confidence score in `[0, 1]`.", pub class_id: u32 => "Zero-based class index.",
+    }
+    /// Per-stage wall-clock timing breakdown in milliseconds.
+    [Clone, Copy, Debug, Default, PartialEq] FoloTiming {
+        pub preprocess_ms: f64 => "Decode + letterbox + upload time in milliseconds.",
+        pub inference_ms: f64 => "Model forward pass time in milliseconds.",
+        pub postprocess_ms: f64 => "Decode + NMS + fusion + rescore + edge refinement + rescale time in milliseconds.",
+        pub total_ms: f64 => "Total end-to-end wall time in milliseconds.",
+    }
+    /// Single-image prediction result (free at most once with `folo_prediction_free`).
+    FoloPrediction {
+        pub width: u32 => "Original image width in pixels.", pub height: u32 => "Original image height in pixels.",
+        pub detections: *mut FoloDetection => "Owned array of `num_detections` detections (NULL when `num_detections == 0`).",
+        pub num_detections: usize => "Number of entries in `detections`.", pub timing: FoloTiming => "Per-stage timing breakdown.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
+    /// Batch prediction result (free at most once with `folo_batch_prediction_free`).
+    FoloBatchPrediction {
+        pub items: *mut FoloPrediction => "Owned array of `count` predictions (NULL when `count == 0`).",
+        pub count: usize => "Number of entries in `items`.",
+        pub json: *const c_char => "Full batch JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
+    /// Borrowed HWC `u8` image buffer view (`channels` = 3 RGB or 4 RGBA, optional row stride).
+    [Clone, Copy, Debug] FoloImageView {
+        pub data: *const u8 => "Pointer to pixel bytes (`H x stride_bytes` or `H x W x channels`).",
+        pub data_len: usize => "Total readable byte length starting at `data`.",
+        pub width: u32 => "Image width in pixels (`> 0`).", pub height: u32 => "Image height in pixels (`> 0`).",
+        pub channels: u32 => "Channel count: `3` (RGB) or `4` (RGBA).",
+        pub stride_bytes: usize => "Row stride in bytes (`0` means tightly packed `width * channels`).",
+    }
+    /// One active tracked object emitted by ByteTrack.
+    [Clone, Copy, Debug, PartialEq] FoloTrackedDetection {
+        pub track_id: u64 => "Persistent monotonically increasing track ID (starts at `1`).",
+        pub age: u32 => "Total frames elapsed since this track was created.",
+        pub hits: u32 => "Total matched detection updates accumulated by this track.",
+        pub class_id: u32 => "Object class index.", pub score: f32 => "Latest matched detection confidence score.",
+        pub x1: f32 => "Left coordinate in pixels.", pub y1: f32 => "Top coordinate in pixels.",
+        pub x2: f32 => "Right coordinate in pixels.", pub y2: f32 => "Bottom coordinate in pixels.",
+    }
+    /// Active tracks returned by `folo_tracker_update` (free at most once with `folo_track_list_free`).
+    FoloTrackList {
+        pub tracks: *mut FoloTrackedDetection => "Owned array of `count` tracked detections (NULL when `count == 0`).",
+        pub count: usize => "Number of entries in `tracks`.",
+        pub frame_id: u64 => "Tracker frame counter after this update.",
+        pub json: *const c_char => "Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).",
+    }
 }
 
 impl From<&Detection> for FoloDetection {
     fn from(d: &Detection) -> Self {
         Self { x1: d.bbox.x1, y1: d.bbox.y1, x2: d.bbox.x2, y2: d.bbox.y2, score: d.score, class_id: d.class }
     }
-}
-
-/// Per-stage wall-clock timing breakdown in milliseconds.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FoloTiming {
-    /// Decode + letterbox + upload time in milliseconds.
-    pub preprocess_ms: f64,
-    /// Model forward pass time in milliseconds.
-    pub inference_ms: f64,
-    /// Decode + NMS + fusion + rescore + edge refinement + rescale time in milliseconds.
-    pub postprocess_ms: f64,
-    /// Total end-to-end wall time in milliseconds.
-    pub total_ms: f64,
 }
 
 impl From<folo_vision::Timing> for FoloTiming {
@@ -133,80 +158,10 @@ impl From<folo_vision::Timing> for FoloTiming {
     }
 }
 
-/// Single-image prediction result (free at most once with `folo_prediction_free`).
-#[repr(C)]
-pub struct FoloPrediction {
-    /// Original image width in pixels.
-    pub width: u32,
-    /// Original image height in pixels.
-    pub height: u32,
-    /// Owned array of `num_detections` detections (NULL when `num_detections == 0`).
-    pub detections: *mut FoloDetection,
-    /// Number of entries in `detections`.
-    pub num_detections: usize,
-    /// Per-stage timing breakdown.
-    pub timing: FoloTiming,
-    /// Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).
-    pub json: *const c_char,
-}
-
-/// Batch prediction result (free at most once with `folo_batch_prediction_free`).
-#[repr(C)]
-pub struct FoloBatchPrediction {
-    /// Owned array of `count` predictions (NULL when `count == 0`).
-    pub items: *mut FoloPrediction,
-    /// Number of entries in `items`.
-    pub count: usize,
-    /// Full batch JSON response (owned by this struct; do not pass to `folo_string_free`).
-    pub json: *const c_char,
-}
-
-/// Borrowed HWC `u8` image buffer view (`channels` = 3 RGB or 4 RGBA, optional row stride).
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct FoloImageView {
-    /// Pointer to pixel bytes (`H x stride_bytes` or `H x W x channels`).
-    pub data: *const u8,
-    /// Total readable byte length starting at `data`.
-    pub data_len: usize,
-    /// Image width in pixels (`> 0`).
-    pub width: u32,
-    /// Image height in pixels (`> 0`).
-    pub height: u32,
-    /// Channel count: `3` (RGB) or `4` (RGBA).
-    pub channels: u32,
-    /// Row stride in bytes (`0` means tightly packed `width * channels`).
-    pub stride_bytes: usize,
-}
-
 impl FoloImageView {
     pub(crate) fn packed(data: *const u8, data_len: usize, width: u32, height: u32, channels: u32) -> Self {
         Self { data, data_len, width, height, channels, stride_bytes: 0 }
     }
-}
-
-/// One active tracked object emitted by ByteTrack.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FoloTrackedDetection {
-    /// Persistent monotonically increasing track ID (starts at `1`).
-    pub track_id: u64,
-    /// Total frames elapsed since this track was created.
-    pub age: u32,
-    /// Total matched detection updates accumulated by this track.
-    pub hits: u32,
-    /// Object class index.
-    pub class_id: u32,
-    /// Latest matched detection confidence score.
-    pub score: f32,
-    /// Left coordinate in pixels.
-    pub x1: f32,
-    /// Top coordinate in pixels.
-    pub y1: f32,
-    /// Right coordinate in pixels.
-    pub x2: f32,
-    /// Bottom coordinate in pixels.
-    pub y2: f32,
 }
 
 impl From<&TrackedDetection> for FoloTrackedDetection {
@@ -223,19 +178,6 @@ impl From<&TrackedDetection> for FoloTrackedDetection {
             y2: t.bbox.y2,
         }
     }
-}
-
-/// Active tracks returned by `folo_tracker_update` (free at most once with `folo_track_list_free`).
-#[repr(C)]
-pub struct FoloTrackList {
-    /// Owned array of `count` tracked detections (NULL when `count == 0`).
-    pub tracks: *mut FoloTrackedDetection,
-    /// Number of entries in `tracks`.
-    pub count: usize,
-    /// Tracker frame counter after this update.
-    pub frame_id: u64,
-    /// Full structured JSON response (owned by this struct; do not pass to `folo_string_free`).
-    pub json: *const c_char,
 }
 
 /// Safe RAII staging representation of one [`FoloPrediction`] so fallible serialization/CString steps
@@ -385,56 +327,35 @@ pub(crate) unsafe fn free_track_list(ptr: *mut FoloTrackList) {
 /// # Safety
 /// If `view.data` is non-null, it must be valid for reads of `view.data_len` bytes.
 pub(crate) unsafe fn image_from_view(view: &FoloImageView) -> FfiResult<Image> {
-    let img_err = |msg: String| FfiError::invalid_image(msg);
-    if view.data.is_null() {
-        return Err(FfiError::null_ptr("image.data"));
-    }
     let (vw, vh, vc, len, sb) = (view.width, view.height, view.channels, view.data_len, view.stride_bytes);
-    if vw == 0 || vh == 0 {
-        return Err(img_err(format!("image dimensions must be positive, got {vw}x{vh}")));
-    }
-    if vc != 3 && vc != 4 {
-        return Err(img_err(format!("image channels must be 3 (RGB) or 4 (RGBA), got {vc}")));
-    }
-    if len > isize::MAX as usize {
-        return Err(img_err(format!("image buffer length {len} exceeds platform limit")));
+    ensure_ffi! {
+        !view.data.is_null() => FfiError::null_ptr("image.data");
+        vw > 0 && vh > 0 => FfiError::invalid_image(format!("image dimensions must be positive, got {vw}x{vh}"));
+        vc == 3 || vc == 4 => FfiError::invalid_image(format!("image channels must be 3 (RGB) or 4 (RGBA), got {vc}"));
+        len <= isize::MAX as usize => FfiError::invalid_image(format!("image buffer length {len} exceeds platform limit"));
     }
 
     let (w, h, c) = (vw as usize, vh as usize, vc as usize);
-    let row_bytes = w.checked_mul(c).ok_or_else(|| img_err("image row byte size overflowed".into()))?;
+    let row_bytes =
+        w.checked_mul(c).ok_or_else(|| FfiError::invalid_image("image row byte size overflowed"))?;
     let rgb_len = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| img_err("image RGB byte size overflowed".into()))?;
-    if rgb_len > MAX_IMAGE_BYTES {
-        return Err(img_err(format!(
-            "image {vw}x{vh} requires {rgb_len} RGB bytes, exceeding {MAX_IMAGE_BYTES}-byte limit"
-        )));
-    }
+        .ok_or_else(|| FfiError::invalid_image("image RGB byte size overflowed"))?;
+    ensure_ffi! { rgb_len <= MAX_IMAGE_BYTES => FfiError::invalid_image(format!("image {vw}x{vh} requires {rgb_len} RGB bytes, exceeding {MAX_IMAGE_BYTES}-byte limit")); }
 
     let stride = if sb == 0 {
-        let exact = h.checked_mul(row_bytes).ok_or_else(|| img_err("image byte size overflowed".into()))?;
-        if len != exact {
-            return Err(img_err(format!(
-                "tightly packed {vw}x{vh}x{vc} buffer expects exactly {exact} bytes, got {len}"
-            )));
-        }
+        let exact =
+            h.checked_mul(row_bytes).ok_or_else(|| FfiError::invalid_image("image byte size overflowed"))?;
+        ensure_ffi! { len == exact => FfiError::invalid_image(format!("tightly packed {vw}x{vh}x{vc} buffer expects exactly {exact} bytes, got {len}")); }
         row_bytes
     } else {
-        if sb < row_bytes {
-            return Err(img_err(format!(
-                "image stride_bytes ({sb}) is smaller than row width ({row_bytes} bytes for {vw}x{vh}x{vc})"
-            )));
-        }
+        ensure_ffi! { sb >= row_bytes => FfiError::invalid_image(format!("image stride_bytes ({sb}) is smaller than row width ({row_bytes} bytes for {vw}x{vh}x{vc})")); }
         let required = (h - 1)
             .checked_mul(sb)
             .and_then(|n| n.checked_add(row_bytes))
-            .ok_or_else(|| img_err("strided image byte size overflowed".into()))?;
-        if len < required {
-            return Err(img_err(format!(
-                "strided {vw}x{vh}x{vc} buffer (stride {sb}) needs at least {required} bytes, got {len}"
-            )));
-        }
+            .ok_or_else(|| FfiError::invalid_image("strided image byte size overflowed"))?;
+        ensure_ffi! { len >= required => FfiError::invalid_image(format!("strided {vw}x{vh}x{vc} buffer (stride {sb}) needs at least {required} bytes, got {len}")); }
         sb
     };
 
@@ -444,9 +365,7 @@ pub(crate) unsafe fn image_from_view(view: &FoloImageView) -> FfiResult<Image> {
         src[..rgb_len].to_vec()
     } else if c == 3 {
         let mut out = Vec::with_capacity(rgb_len);
-        for y in 0..h {
-            out.extend_from_slice(&src[y * stride..y * stride + row_bytes]);
-        }
+        src.chunks(stride).take(h).for_each(|row| out.extend_from_slice(&row[..row_bytes]));
         out
     } else {
         let mut out = vec![0u8; rgb_len];

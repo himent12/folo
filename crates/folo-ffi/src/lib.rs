@@ -57,13 +57,12 @@ fn check_slice_bounds<I>(
     if count == 0 {
         return Ok(());
     }
-    if ptr.is_null() {
-        return Err(FfiError::null_ptr(ptr_name));
-    }
-    if count.checked_mul(size_of::<I>().max(min_elem)).is_none_or(|b| b > isize::MAX as usize) {
-        return Err(FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit")));
-    }
-    Ok(())
+    let err_if = |cond: bool, err: FfiError| if cond { Err(err) } else { Ok(()) };
+    err_if(ptr.is_null(), FfiError::null_ptr(ptr_name))?;
+    err_if(
+        count.checked_mul(size_of::<I>().max(min_elem)).is_none_or(|b| b > isize::MAX as usize),
+        FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit")),
+    )
 }
 
 unsafe fn read_slice_checked<'a, I>(
@@ -110,24 +109,19 @@ unsafe fn profile_with(
     detector: *const FoloDetector,
     image_path: *const c_char,
     options_json: *const c_char,
-    out_json: *mut *mut c_char,
     fallback: impl FnOnce() -> FfiResult<Option<folo_data::Image>>,
-) -> i32 {
-    let profile = || {
-        let handle = DETECTORS.lookup(detector)?;
-        // Validate the optional path before options, but defer disk I/O until after validation.
-        // SAFETY: The caller guarantees readable, NUL-terminated strings when non-null.
-        let path = unsafe { read_opt_cstr(image_path, "image_path")? };
-        let opts = ProfileOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
-        validate_profile_options(&handle, &opts)?;
-        let probe = match path {
-            Some(p) => Some(folo_data::read_image(Path::new(p)).map_err(FfiError::from_data)?),
-            None => fallback()?,
-        };
-        alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?)
+) -> FfiResult<*mut c_char> {
+    let handle = DETECTORS.lookup(detector)?;
+    // Validate the optional path before options, but defer disk I/O until after validation.
+    // SAFETY: The caller guarantees readable, NUL-terminated strings when non-null.
+    let path = unsafe { read_opt_cstr(image_path, "image_path")? };
+    let opts = ProfileOptions::parse(unsafe { read_opt_cstr(options_json, "options_json")? })?;
+    validate_profile_options(&handle, &opts)?;
+    let probe = match path {
+        Some(p) => Some(folo_data::read_image(Path::new(p)).map_err(FfiError::from_data)?),
+        None => fallback()?,
     };
-    // SAFETY: The caller guarantees a writable output slot when non-null.
-    unsafe { ffi_out(out_json, "out_json", profile) }
+    alloc_owned_cstring(profile_detector_handle(&handle, probe.as_ref(), &opts)?)
 }
 
 macro_rules! ffi_free {
@@ -155,36 +149,38 @@ macro_rules! ffi_predict_packed {
     )*};
 }
 
-/// Returns [`FOLO_ABI_VERSION`].
-#[unsafe(no_mangle)]
-pub extern "C" fn folo_abi_version() -> u32 {
-    FOLO_ABI_VERSION
+macro_rules! ffi_out_fns {
+    ($($(#[$m:meta])* fn $name:ident($($p:ident: $pt:ty),* $(,)?) -> ($out:ident: *mut *mut $ot:ty) => $body:expr;)*) => {$(
+        $(#[$m])*
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name($($p: $pt,)* $out: *mut *mut $ot) -> i32 {
+            // SAFETY: Caller guarantees valid pointer arguments and writable output slot when non-null.
+            unsafe { ffi_out($out, stringify!($out), || $body) }
+        }
+    )*};
 }
 
-/// Returns a borrowed, static NUL-terminated UTF-8 library version string (do not free).
-#[unsafe(no_mangle)]
-pub extern "C" fn folo_version() -> *const c_char {
-    VERSION_CSTR.as_ptr()
+macro_rules! ffi_simple {
+    ($($(#[$m:meta])* fn $name:ident() $(-> $ret:ty)? => $body:expr;)*) => {$(
+        $(#[$m])*
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name() $(-> $ret)? { $body }
+    )*};
 }
 
-/// Returns a borrowed pointer to the thread-local error message from the last failed call,
-/// or NULL if the last call succeeded. Valid until the next non-free FOLO call on the current thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn folo_last_error() -> *const c_char {
-    last_error_ptr()
-}
-
-/// Returns a borrowed pointer to the thread-local snake_case error code from the last failed call,
-/// or NULL if the last call succeeded.
-#[unsafe(no_mangle)]
-pub extern "C" fn folo_last_error_code() -> *const c_char {
-    last_error_code_ptr()
-}
-
-/// Clears the thread-local error state on the current thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn folo_clear_error() {
-    clear_last_error();
+ffi_simple! {
+    /// Returns [`FOLO_ABI_VERSION`].
+    fn folo_abi_version() -> u32 => FOLO_ABI_VERSION;
+    /// Returns a borrowed, static NUL-terminated UTF-8 library version string (do not free).
+    fn folo_version() -> *const c_char => VERSION_CSTR.as_ptr();
+    /// Returns a borrowed pointer to the thread-local error message from the last failed call,
+    /// or NULL if the last call succeeded. Valid until the next non-free FOLO call on the current thread.
+    fn folo_last_error() -> *const c_char => last_error_ptr();
+    /// Returns a borrowed pointer to the thread-local snake_case error code from the last failed call,
+    /// or NULL if the last call succeeded.
+    fn folo_last_error_code() -> *const c_char => last_error_code_ptr();
+    /// Clears the thread-local error state on the current thread.
+    fn folo_clear_error() => clear_last_error();
 }
 
 ffi_free! {
@@ -222,79 +218,135 @@ ffi_free! {
     fn folo_track_list_free(list: *mut FoloTrackList) => unsafe { free_track_list(list) };
 }
 
-/// Enumerates available compute devices (CPU + physical wgpu GPUs) as JSON.
-/// Free `*out_json` at most once with [`folo_string_free`].
-///
-/// # Safety
-/// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_devices_json(out_json: *mut *mut c_char) -> i32 {
-    // SAFETY: The caller guarantees a writable output slot when non-null.
-    unsafe { ffi_out(out_json, "out_json", || alloc_owned_cstring(to_json(&devices_report())?)) }
-}
-
-/// Loads a v1 (`folo-*`) or v2 (`folo2-*`) `.folo` checkpoint for inference.
-///
-/// # Safety
-/// - `model_path` must be a valid NUL-terminated UTF-8 C string.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_detector` must be a valid, aligned, writable pointer to `*mut FoloDetector`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_load(
-    model_path: *const c_char,
-    options_json: *const c_char,
-    out_detector: *mut *mut FoloDetector,
-) -> i32 {
-    // SAFETY: Caller guarantees readable NUL-terminated strings and writable output slot when non-null.
-    unsafe {
-        ffi_out(out_detector, "out_detector", || {
-            let path_str = read_cstr(model_path, "model_path")?;
-            let opts = LoadOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-            DETECTORS.insert(load_detector(Path::new(path_str), &opts)?)
+ffi_out_fns! {
+    /// Enumerates available compute devices (CPU + physical wgpu GPUs) as JSON.
+    /// Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_devices_json() -> (out_json: *mut *mut c_char) => alloc_owned_cstring(to_json(&devices_report())?);
+    /// Loads a v1 (`folo-*`) or v2 (`folo2-*`) `.folo` checkpoint for inference.
+    ///
+    /// # Safety
+    /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_detector` must be a valid, aligned, writable pointer to `*mut FoloDetector`.
+    fn folo_detector_load(model_path: *const c_char, options_json: *const c_char) -> (out_detector: *mut *mut FoloDetector) => {
+        let path_str = read_cstr(model_path, "model_path")?;
+        let opts = LoadOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
+        DETECTORS.insert(load_detector(Path::new(path_str), &opts)?)
+    };
+    /// Returns loaded detector metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_detector_info_json(detector: *const FoloDetector) -> (out_json: *mut *mut c_char) => {
+        let handle = DETECTORS.lookup(detector)?;
+        alloc_owned_cstring(detector_info_json(&handle)?)
+    };
+    /// Runs inference on an image file on disk. Free `*out_prediction` at most once with [`folo_prediction_free`].
+    ///
+    /// # Safety
+    /// - `image_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
+    fn folo_detector_predict_file(detector: *const FoloDetector, image_path: *const c_char, options_json: *const c_char) -> (out_prediction: *mut *mut FoloPrediction) => {
+        let handle = DETECTORS.lookup(detector)?;
+        let path_str = read_cstr(image_path, "image_path")?;
+        let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
+        predict_file(&handle, Path::new(path_str), &opts)
+    };
+    /// Runs inference on a borrowed [`FoloImageView`] (RGB or RGBA, optional row stride).
+    /// Free `*out_prediction` at most once with [`folo_prediction_free`].
+    ///
+    /// # Safety
+    /// - `image` must be a valid, aligned pointer to a [`FoloImageView`] whose `data` is readable for `data_len` bytes.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
+    fn folo_detector_predict_image(detector: *const FoloDetector, image: *const FoloImageView, options_json: *const c_char) -> (out_prediction: *mut *mut FoloPrediction) => {
+        let handle = DETECTORS.lookup(detector)?;
+        if image.is_null() {
+            return Err(FfiError::null_ptr("image"));
+        }
+        let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
+        predict_image_owned(&handle, &image_from_view(&*image)?, &opts, 0.0)
+    };
+    /// Runs batched inference on `count` image file paths. Free `*out_batch` at most once with [`folo_batch_prediction_free`].
+    ///
+    /// # Safety
+    /// - If `count > 0`, `image_paths` must be an aligned pointer to `count` valid NUL-terminated UTF-8 C strings.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
+    fn folo_detector_predict_batch_files(detector: *const FoloDetector, image_paths: *const *const c_char, count: usize, options_json: *const c_char) -> (out_batch: *mut *mut FoloBatchPrediction) => {
+        let (handle, opts) = predict_context(detector, options_json)?;
+        let (raw_ptrs, mut paths) = read_batch_and_reserve::<*const c_char, &Path>(image_paths, count, "image_paths")?;
+        for (idx, &p) in raw_ptrs.iter().enumerate() {
+            paths.push(Path::new(read_cstr_lazy(p, || format!("image_paths[{idx}]"))?));
+        }
+        predict_batch_files(&handle, &paths, &opts)
+    };
+    /// Runs batched inference on `count` borrowed [`FoloImageView`] buffers (RGB or RGBA, optional stride).
+    /// Free `*out_batch` at most once with [`folo_batch_prediction_free`].
+    ///
+    /// # Safety
+    /// - If `count > 0`, `images` must be an aligned pointer to `count` valid [`FoloImageView`] structs.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
+    fn folo_detector_predict_batch_rgb(detector: *const FoloDetector, images: *const FoloImageView, count: usize, options_json: *const c_char) -> (out_batch: *mut *mut FoloBatchPrediction) => {
+        let (handle, opts) = predict_context(detector, options_json)?;
+        let (views, mut owned) = read_batch_and_reserve::<FoloImageView, folo_data::Image>(images, count, "images")?;
+        for view in views {
+            owned.push(image_from_view(view)?);
+        }
+        predict_batch_owned(&handle, &owned, &opts, 0.0)
+    };
+    /// Profiles `fast`, `balanced`, and `accurate` presets on the detector's live device and weights.
+    /// Pass `image_path == NULL` (or `""`) to use FOLO's deterministic synthetic probe image.
+    /// Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// - `image_path` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_detector_profile_file(detector: *const FoloDetector, image_path: *const c_char, options_json: *const c_char) -> (out_json: *mut *mut c_char) => {
+        profile_with(detector, image_path, options_json, || Ok(None))
+    };
+    /// Profiles `fast`, `balanced`, and `accurate` presets using a borrowed RGB probe buffer
+    /// (or FOLO's deterministic synthetic probe when `rgb_data == NULL && rgb_len == 0 && width == 0 && height == 0`).
+    /// Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// - When non-null, `rgb_data` must be readable for `rgb_len` bytes.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_detector_profile_rgb(detector: *const FoloDetector, rgb_data: *const u8, rgb_len: usize, width: u32, height: u32, options_json: *const c_char) -> (out_json: *mut *mut c_char) => {
+        profile_with(detector, std::ptr::null(), options_json, || {
+            if rgb_data.is_null() && rgb_len == 0 && width == 0 && height == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(image_from_view(&FoloImageView::packed(rgb_data, rgb_len, width, height, 3))?))
+            }
         })
-    }
-}
-
-/// Returns loaded detector metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
-///
-/// # Safety
-/// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_info_json(
-    detector: *const FoloDetector,
-    out_json: *mut *mut c_char,
-) -> i32 {
-    // SAFETY: The caller guarantees a writable output slot when non-null.
-    unsafe {
-        ffi_out(out_json, "out_json", || {
-            let h = DETECTORS.lookup(detector)?;
-            alloc_owned_cstring(detector_info_json(&h)?)
-        })
-    }
-}
-
-/// Runs inference on an image file on disk. Free `*out_prediction` at most once with [`folo_prediction_free`].
-///
-/// # Safety
-/// - `image_path` must be a valid NUL-terminated UTF-8 C string.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_predict_file(
-    detector: *const FoloDetector,
-    image_path: *const c_char,
-    options_json: *const c_char,
-    out_prediction: *mut *mut FoloPrediction,
-) -> i32 {
-    // SAFETY: Caller guarantees readable strings and writable output slot when non-null.
-    unsafe {
-        ffi_out(out_prediction, "out_prediction", || {
-            let handle = DETECTORS.lookup(detector)?;
-            let path_str = read_cstr(image_path, "image_path")?;
-            let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-            predict_file(&handle, Path::new(path_str), &opts)
-        })
-    }
+    };
+    /// Creates a ByteTrack multi-object tracker handle. Free with [`folo_tracker_free`].
+    ///
+    /// # Safety
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_tracker` must be a valid, aligned, writable pointer to `*mut FoloTracker`.
+    fn folo_tracker_new(options_json: *const c_char) -> (out_tracker: *mut *mut FoloTracker) => {
+        create_tracker(TrackerOptions::parse(read_opt_cstr(options_json, "options_json")?)?)
+    };
+    /// Advances the tracker by one frame and returns active confirmed tracks.
+    /// Free `*out_tracks` at most once with [`folo_track_list_free`].
+    ///
+    /// # Safety
+    /// - If `num_detections > 0`, `detections` must be an aligned pointer to `num_detections` readable [`FoloDetection`]s.
+    /// - `out_tracks` must be a valid, aligned, writable pointer to `*mut FoloTrackList`.
+    fn folo_tracker_update(tracker: *mut FoloTracker, detections: *const FoloDetection, num_detections: usize) -> (out_tracks: *mut *mut FoloTrackList) => {
+        let handle = TRACKERS.lookup(tracker)?;
+        let slice = read_slice_checked(detections, num_detections, "detections", "num_detections", 0)?;
+        update_tracker_handle(&handle, slice)
+    };
 }
 
 ffi_predict_packed! {
@@ -314,180 +366,6 @@ ffi_predict_packed! {
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
     fn folo_detector_predict_rgba(rgba_data, rgba_len, 4);
-}
-
-/// Runs inference on a borrowed [`FoloImageView`] (RGB or RGBA, optional row stride).
-/// Free `*out_prediction` at most once with [`folo_prediction_free`].
-///
-/// # Safety
-/// - `image` must be a valid, aligned pointer to a [`FoloImageView`] whose `data` is readable for `data_len` bytes.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_predict_image(
-    detector: *const FoloDetector,
-    image: *const FoloImageView,
-    options_json: *const c_char,
-    out_prediction: *mut *mut FoloPrediction,
-) -> i32 {
-    // SAFETY: Caller guarantees valid `image` view, readable `options_json`, and writable output slot.
-    unsafe {
-        ffi_out(out_prediction, "out_prediction", || {
-            let handle = DETECTORS.lookup(detector)?;
-            if image.is_null() {
-                return Err(FfiError::null_ptr("image"));
-            }
-            let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-            predict_image_owned(&handle, &image_from_view(&*image)?, &opts, 0.0)
-        })
-    }
-}
-
-/// Runs batched inference on `count` image file paths. Free `*out_batch` at most once with [`folo_batch_prediction_free`].
-///
-/// # Safety
-/// - If `count > 0`, `image_paths` must be an aligned pointer to `count` valid NUL-terminated UTF-8 C strings.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_predict_batch_files(
-    detector: *const FoloDetector,
-    image_paths: *const *const c_char,
-    count: usize,
-    options_json: *const c_char,
-    out_batch: *mut *mut FoloBatchPrediction,
-) -> i32 {
-    // SAFETY: Caller guarantees readable `options_json`, `count` C-string pointers, and writable output slot.
-    unsafe {
-        ffi_out(out_batch, "out_batch", || {
-            let (handle, opts) = predict_context(detector, options_json)?;
-            let (raw_ptrs, mut paths) =
-                read_batch_and_reserve::<*const c_char, &Path>(image_paths, count, "image_paths")?;
-            for (idx, &p) in raw_ptrs.iter().enumerate() {
-                paths.push(Path::new(read_cstr_lazy(p, || format!("image_paths[{idx}]"))?));
-            }
-            predict_batch_files(&handle, &paths, &opts)
-        })
-    }
-}
-
-/// Runs batched inference on `count` borrowed [`FoloImageView`] buffers (RGB or RGBA, optional stride).
-/// Free `*out_batch` at most once with [`folo_batch_prediction_free`].
-///
-/// # Safety
-/// - If `count > 0`, `images` must be an aligned pointer to `count` valid [`FoloImageView`] structs.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_predict_batch_rgb(
-    detector: *const FoloDetector,
-    images: *const FoloImageView,
-    count: usize,
-    options_json: *const c_char,
-    out_batch: *mut *mut FoloBatchPrediction,
-) -> i32 {
-    // SAFETY: Caller guarantees readable `options_json`, `count` valid views, and writable output slot.
-    unsafe {
-        ffi_out(out_batch, "out_batch", || {
-            let (handle, opts) = predict_context(detector, options_json)?;
-            let (views, mut owned) =
-                read_batch_and_reserve::<FoloImageView, folo_data::Image>(images, count, "images")?;
-            for view in views {
-                owned.push(image_from_view(view)?);
-            }
-            predict_batch_owned(&handle, &owned, &opts, 0.0)
-        })
-    }
-}
-
-/// Profiles `fast`, `balanced`, and `accurate` presets on the detector's live device and weights.
-/// Pass `image_path == NULL` (or `""`) to use FOLO's deterministic synthetic probe image.
-/// Free `*out_json` at most once with [`folo_string_free`].
-///
-/// # Safety
-/// - `image_path` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_profile_file(
-    detector: *const FoloDetector,
-    image_path: *const c_char,
-    options_json: *const c_char,
-    out_json: *mut *mut c_char,
-) -> i32 {
-    // SAFETY: Caller guarantees readable strings and writable output slot when non-null.
-    unsafe { profile_with(detector, image_path, options_json, out_json, || Ok(None)) }
-}
-
-/// Profiles `fast`, `balanced`, and `accurate` presets using a borrowed RGB probe buffer
-/// (or FOLO's deterministic synthetic probe when `rgb_data == NULL && rgb_len == 0 && width == 0 && height == 0`).
-/// Free `*out_json` at most once with [`folo_string_free`].
-///
-/// # Safety
-/// - When non-null, `rgb_data` must be readable for `rgb_len` bytes.
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_detector_profile_rgb(
-    detector: *const FoloDetector,
-    rgb_data: *const u8,
-    rgb_len: usize,
-    width: u32,
-    height: u32,
-    options_json: *const c_char,
-    out_json: *mut *mut c_char,
-) -> i32 {
-    // SAFETY: Caller guarantees readable buffer/strings and writable output slot when non-null.
-    unsafe {
-        profile_with(detector, std::ptr::null(), options_json, out_json, || {
-            if rgb_data.is_null() && rgb_len == 0 && width == 0 && height == 0 {
-                Ok(None)
-            } else {
-                Ok(Some(image_from_view(&FoloImageView::packed(rgb_data, rgb_len, width, height, 3))?))
-            }
-        })
-    }
-}
-
-/// Creates a ByteTrack multi-object tracker handle. Free with [`folo_tracker_free`].
-///
-/// # Safety
-/// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
-/// - `out_tracker` must be a valid, aligned, writable pointer to `*mut FoloTracker`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_tracker_new(
-    options_json: *const c_char,
-    out_tracker: *mut *mut FoloTracker,
-) -> i32 {
-    // SAFETY: Caller guarantees readable string and writable output slot when non-null.
-    unsafe {
-        ffi_out(out_tracker, "out_tracker", || {
-            create_tracker(TrackerOptions::parse(read_opt_cstr(options_json, "options_json")?)?)
-        })
-    }
-}
-
-/// Advances the tracker by one frame and returns active confirmed tracks.
-/// Free `*out_tracks` at most once with [`folo_track_list_free`].
-///
-/// # Safety
-/// - If `num_detections > 0`, `detections` must be an aligned pointer to `num_detections` readable [`FoloDetection`]s.
-/// - `out_tracks` must be a valid, aligned, writable pointer to `*mut FoloTrackList`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn folo_tracker_update(
-    tracker: *mut FoloTracker,
-    detections: *const FoloDetection,
-    num_detections: usize,
-    out_tracks: *mut *mut FoloTrackList,
-) -> i32 {
-    // SAFETY: Caller guarantees readable elements when non-zero and writable output slot.
-    unsafe {
-        ffi_out(out_tracks, "out_tracks", || {
-            let handle = TRACKERS.lookup(tracker)?;
-            let slice = read_slice_checked(detections, num_detections, "detections", "num_detections", 0)?;
-            update_tracker_handle(&handle, slice)
-        })
-    }
 }
 
 /// Resets all tracker state and frame/ID counters.

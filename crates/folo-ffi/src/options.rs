@@ -17,7 +17,7 @@ use serde::de;
 use serde::{Deserialize, Deserializer};
 
 use crate::device::RequestedPrecision;
-use crate::error::{FfiError, FfiResult, validate_imgsz};
+use crate::error::{FfiError, FfiResult, ensure_ffi, validate_imgsz};
 
 fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> {
     let Some(json) = raw else { return Ok(T::default()) };
@@ -149,11 +149,16 @@ impl LoadOptions {
     }
 }
 
-impl PredictOptions {
-    pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        parse_options(raw, "predict")
-    }
+macro_rules! impl_parse_options {
+    ($($ty:ident => $kind:literal),* $(,)?) => {$(
+        impl $ty {
+            pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> { parse_options(raw, $kind) }
+        }
+    )*};
+}
+impl_parse_options!(PredictOptions => "predict", ProfileOptions => "profile", ExportOptions => "export");
 
+impl PredictOptions {
     pub(crate) fn resolve(
         &self,
         profile: &CheckpointProfile,
@@ -168,11 +173,10 @@ impl PredictOptions {
                     "nms_sigma only applies when nms_kind is soft_gaussian or matrix_gaussian",
                 ));
             };
-            if !sigma.is_finite() || sigma <= 0.0 {
-                return Err(FfiError::invalid_config(format!(
-                    "nms_sigma must be finite and > 0, got {sigma}"
-                )));
-            }
+            ensure_ffi!(
+                sigma.is_finite() && sigma > 0.0,
+                FfiError::invalid_config(format!("nms_sigma must be finite and > 0, got {sigma}")),
+            );
             *current = sigma;
         }
         let per_class_conf = match &self.per_class_conf {
@@ -208,10 +212,6 @@ impl PredictOptions {
 }
 
 impl ProfileOptions {
-    pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        parse_options(raw, "profile")
-    }
-
     pub(crate) fn to_profile_config(&self, default_imgsz: u32, model_imgsz: u32) -> FfiResult<ProfileConfig> {
         let cfg = ProfileConfig {
             budget_ms: self.budget_ms,
@@ -253,12 +253,6 @@ impl TrackerOptions {
         };
         cfg.validate().map_err(FfiError::from_vision)?;
         Ok(cfg)
-    }
-}
-
-impl ExportOptions {
-    pub(crate) fn parse(raw: Option<&str>) -> FfiResult<Self> {
-        parse_options(raw, "export")
     }
 }
 

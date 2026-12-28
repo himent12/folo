@@ -3,7 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::finite_opt_f32;
 use crate::{
     ModelPrecision, Split, WorldActionSpace, WorldArch, WorldHorizonMetric, WorldOdeSolver, is_zero_u32,
 };

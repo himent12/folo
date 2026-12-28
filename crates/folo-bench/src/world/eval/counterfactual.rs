@@ -55,48 +55,40 @@ pub(super) fn evaluate_counterfactuals<E: WorldEntry + ?Sized>(
 
     // Run and score each pair sequentially (using `fork()` when supported, else resetting from context),
     // immediately releasing each pair's predictions so peak memory stays within `MAX_BENCH_FRAME_BYTES`.
-    let mut eligible_count = 0u64;
-    let mut matched_count = 0u64;
-    let mut acs_div_sum = 0.0f64;
-    let mut gt_div_sum = 0.0f64;
+    let (mut eligible_count, mut matched_count, mut acs_div_sum, mut gt_div_sum) =
+        (0u64, 0u64, 0.0f64, 0.0f64);
     for case in &cases {
         let (pred_1, pred_2) = run_cf_pair(
             entry,
             &case.ctx,
-            |e, ctx| e.reset(ctx),
-            |e| e.fork(),
-            |e| rollout_entry_frames(e, &case.action_1, cf_horizon, cfg.resolution),
-            |e| rollout_entry_frames(e, &case.action_2, cf_horizon, cfg.resolution),
-            |e| rollout_entry_frames(e, &case.action_2, cf_horizon, cfg.resolution),
+            WorldEntry::reset,
+            WorldEntry::fork,
+            |e, a| rollout_entry_frames(e, a, cf_horizon, cfg.resolution),
+            |e, a| rollout_entry_frames(e, a, cf_horizon, cfg.resolution),
+            &case.action_1,
+            &case.action_2,
         )?;
-        let p1_refs: Vec<&Image> = pred_1.iter().collect();
-        let p2_refs: Vec<&Image> = pred_2.iter().collect();
+        let (p1_refs, p2_refs): (Vec<&Image>, Vec<&Image>) =
+            (pred_1.iter().collect(), pred_2.iter().collect());
         let ev = score_pixel_cf_frames(&p1_refs, &p2_refs, &case.gt_1_frames, &case.gt_2_frames)
             .map_err(env_err)?;
-        if ev.eligible {
-            eligible_count += 1;
-            if ev.matched {
-                matched_count += 1;
-            }
-        }
+        eligible_count += u64::from(ev.eligible);
+        matched_count += u64::from(ev.matched);
         acs_div_sum += ev.acs_div;
         gt_div_sum += ev.gt_div;
     }
 
     let n = cfg.counterfactual_pairs as f64;
-    let acs_accuracy = (eligible_count > 0).then(|| clean_f64(matched_count as f64 / eligible_count as f64));
     let acs_divergence = clean_f64(acs_div_sum / n);
     let gt_divergence = clean_f64(gt_div_sum / n);
-    let divergence_ratio = if gt_divergence > 0.0 { clean_f64(acs_divergence / gt_divergence) } else { 0.0 };
-
     Ok(CounterfactualMetrics {
         pairs: cfg.counterfactual_pairs,
         eligible_pairs: eligible_count as u32,
         horizon: cfg.counterfactual_horizon,
-        acs_accuracy,
+        acs_accuracy: (eligible_count > 0).then(|| clean_f64(matched_count as f64 / eligible_count as f64)),
         acs_divergence,
         gt_divergence,
-        divergence_ratio,
+        divergence_ratio: if gt_divergence > 0.0 { clean_f64(acs_divergence / gt_divergence) } else { 0.0 },
     })
 }
 
@@ -132,25 +124,25 @@ impl EpisodeSpec<'_> {
 
 /// Runs paired counterfactual rollouts from `ctx`, using `fork` when available and falling back
 /// to a second `reset(ctx)` otherwise.
-pub(crate) fn run_cf_pair<E: ?Sized, F: ?Sized, T, Err>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cf_pair<E: ?Sized, F: ?Sized, A, T, Err>(
     entry: &mut E,
     ctx: &WorldRolloutContext,
     mut reset: impl FnMut(&mut E, &WorldRolloutContext) -> std::result::Result<(), Err>,
     mut fork: impl FnMut(&E) -> Option<Box<F>>,
-    mut branch1: impl FnMut(&mut E) -> std::result::Result<T, Err>,
-    mut branch2_same: impl FnMut(&mut E) -> std::result::Result<T, Err>,
-    mut branch2_fork: impl FnMut(&mut F) -> std::result::Result<T, Err>,
+    mut rollout_self: impl FnMut(&mut E, &A) -> std::result::Result<T, Err>,
+    mut rollout_fork: impl FnMut(&mut F, &A) -> std::result::Result<T, Err>,
+    a1: &A,
+    a2: &A,
 ) -> std::result::Result<(T, T), Err> {
     reset(entry, ctx)?;
     if let Some(mut forked) = fork(entry) {
-        let p1 = branch1(entry)?;
-        let p2 = branch2_fork(forked.as_mut())?;
-        Ok((p1, p2))
+        let p1 = rollout_self(entry, a1)?;
+        Ok((p1, rollout_fork(forked.as_mut(), a2)?))
     } else {
-        let p1 = branch1(entry)?;
+        let p1 = rollout_self(entry, a1)?;
         reset(entry, ctx)?;
-        let p2 = branch2_same(entry)?;
-        Ok((p1, p2))
+        Ok((p1, rollout_self(entry, a2)?))
     }
 }
 

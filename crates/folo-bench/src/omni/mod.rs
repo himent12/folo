@@ -96,37 +96,21 @@ crate::define_bench_error! {
 /// Convenience result alias for `folo_bench::omni`.
 pub type Result<T> = std::result::Result<T, OmniBenchError>;
 
-/// Single autoregressive rollout step output returned by [`OmniEntry::step_rollout`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct OmniStepOut {
-    /// Optional imagined next RGB frame (must match environment resolution when `Some`).
-    pub frame: Option<Image>,
-    /// Optional current-step pixel-space object detections.
-    pub detections: Vec<Detection>,
-    /// Anticipated pixel-space object detections for the imagined next frame (scored on Axis 3 & Object ACS).
-    pub anticipated_detections: Vec<Detection>,
-    /// Optional predicted scalar reward for this transition.
-    pub reward: Option<f32>,
-    /// Optional predicted termination flag for this transition.
-    pub done: Option<DoneFlag>,
-    /// Optional self-predicted action for this transition (scored against ground-truth future actions
-    /// during autonomous rollouts when present).
-    pub predicted_action: Option<Action>,
-    /// Wall-clock step latency in milliseconds (`>= 0.0`, finite; excluded from deterministic fingerprint).
-    pub step_ms: f64,
-}
-
-/// Predicted detections and auxiliary scalars at a single future rollout horizon.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OmniForecastOut {
-    /// 1-based future rollout horizon offset.
-    pub horizon: u32,
-    /// Predicted pixel-space object detections at this horizon.
-    pub detections: Vec<Detection>,
-    /// Optional predicted scalar reward at this horizon.
-    pub reward: Option<f32>,
-    /// Optional predicted termination flag at this horizon.
-    pub done: Option<DoneFlag>,
+crate::bench_structs! {
+    /// Single autoregressive rollout step output returned by [`OmniEntry::step_rollout`].
+    @plain OmniStepOut {
+        pub frame: Option<Image> => "Optional imagined next RGB frame (must match environment resolution when `Some`).",
+        pub detections: Vec<Detection> => "Optional current-step pixel-space object detections.",
+        pub anticipated_detections: Vec<Detection> => "Anticipated pixel-space object detections for the imagined next frame (scored on Axis 3 & Object ACS).",
+        pub reward: Option<f32> => "Optional predicted scalar reward for this transition.", pub done: Option<DoneFlag> => "Optional predicted termination flag for this transition.",
+        pub predicted_action: Option<Action> => "Optional self-predicted action for this transition (scored against ground-truth future actions during autonomous rollouts when present).",
+        pub step_ms: f64 => "Wall-clock step latency in milliseconds (`>= 0.0`, finite; excluded from deterministic fingerprint).",
+    }
+    /// Predicted detections and auxiliary scalars at a single future rollout horizon.
+    @plain OmniForecastOut {
+        pub horizon: u32 => "1-based future rollout horizon offset.", pub detections: Vec<Detection> => "Predicted pixel-space object detections at this horizon.",
+        pub reward: Option<f32> => "Optional predicted scalar reward at this horizon.", pub done: Option<DoneFlag> => "Optional predicted termination flag at this horizon.",
+    }
 }
 
 /// Contestant trait evaluated apples-to-apples by [`evaluate_omni_entry`].

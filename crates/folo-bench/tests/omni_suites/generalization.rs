@@ -2,8 +2,8 @@
 //! zero-shot unseen-venue generalization benchmark (`folo_bench::omni::generalization`).
 
 use super::common::{
-    WrapOmni, assert_bad_cfgs, assert_close_f64, assert_json_roundtrip, assert_omni_config_err,
-    assert_thread_deterministic,
+    WrapOmni, assert_close_f64, assert_json_roundtrip, assert_omni_config_err, assert_thread_deterministic,
+    bad_cfgs, det,
 };
 use folo_bench::omni::generalization::apply_lighting_shift;
 use folo_bench::omni::{
@@ -13,7 +13,6 @@ use folo_bench::omni::{
 };
 use folo_bench::world::MAX_PSNR_DB;
 use folo_data::world::{Environment, FrameBox, ProceduralEnv};
-use folo_vision::{Detection, Xyxy};
 
 #[test]
 fn oracle_and_copy_last_separation_on_default_rooms() {
@@ -154,15 +153,8 @@ fn lighting_camera_transforms_and_config_validation() {
     }
 
     let mut copy = ProceduralCopyLastEntry::new();
-    assert_bad_cfgs(
-        &cfg,
-        &[
-            |c| c.unseen_venues.clear(),
-            |c| c.unseen_venues[0].venue_name = c.in_domain.venue_name.clone(),
-            |c| c.episodes_per_venue = 0,
-        ],
-        |bad| evaluate_omni_generalization(bad, &mut copy),
-        assert_omni_config_err,
+    bad_cfgs!(&cfg, |bad| evaluate_omni_generalization(bad, &mut copy), assert_omni_config_err;
+        |c| c.unseen_venues.clear(), |c| c.unseen_venues[0].venue_name = c.in_domain.venue_name.clone(), |c| c.episodes_per_venue = 0;
     );
 }
 
@@ -189,11 +181,7 @@ fn fingerprint_tracks_full_venue_spec_and_entity_f1_ignores_low_conf_tails() {
             let mut out = inner.step_rollout(action)?;
             for k in 0..20 {
                 let x = (k % 5) as f32 * 8.0;
-                out.anticipated_detections.push(Detection {
-                    bbox: Xyxy::new(x, 0.0, x + 4.0, 4.0),
-                    score: 0.05,
-                    class: 0,
-                });
+                out.anticipated_detections.push(det(0, 0.05, x, 0.0, x + 4.0, 4.0));
             }
             Ok(out)
         });

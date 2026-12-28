@@ -76,21 +76,15 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
     let file = read_model_file(path)?;
 
     let model = if target.int8 {
+        let bad_w = |msg: String| FfiError::invalid_weights(format!("{}: {msg}", path.display()));
         let cal = Calibration::from_metadata(file.metadata())
-            .map_err(|e| {
-                FfiError::invalid_weights(format!("{}: unreadable int8 calibration ({e})", path.display()))
-            })?
+            .map_err(|e| bad_w(format!("unreadable int8 calibration ({e})")))?
             .ok_or_else(|| {
-                FfiError::invalid_weights(format!(
-                    "{}: no int8 calibration metadata (folo.quant); run `folo quantize` first",
-                    path.display()
-                ))
+                bad_w("no int8 calibration metadata (folo.quant); run `folo quantize` first".into())
             })?;
         let mut det = Detector::from_file_for_inference(&file, Device::Cpu, folo_core::DType::F32)
             .map_err(FfiError::from_nn)?;
-        det.set_int8(Some(cal)).map_err(|e| {
-            FfiError::invalid_weights(format!("{}: cannot activate int8 calibration ({e})", path.display()))
-        })?;
+        det.set_int8(Some(cal)).map_err(|e| bad_w(format!("cannot activate int8 calibration ({e})")))?;
         det
     } else {
         let dtype = target.precision.dtype();

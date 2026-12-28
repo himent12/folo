@@ -220,14 +220,8 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
     let cfg = suite.cfg;
     let num_classes = suite.classes.len();
     let active_horizons = &suite.active_horizons;
-    let (op, frame_err) = if autonomous.is_some() {
-        (
-            "step_rollout_autonomous",
-            "inconsistent frame output: step_rollout_autonomous must emit Some(frame) or None consistently",
-        )
-    } else {
-        ("step_rollout", "inconsistent frame output: step_rollout must emit Some(frame) or None consistently")
-    };
+    let op = if autonomous.is_some() { "step_rollout_autonomous" } else { "step_rollout" };
+    let frame_err = format!("inconsistent frame output: {op} must emit Some(frame) or None consistently");
     let horizon = cfg.horizon;
     let mut forecast_evals: Vec<Evaluator> =
         active_horizons.iter().map(|_| Evaluator::new(num_classes)).collect();
@@ -267,7 +261,7 @@ fn evaluate_rollouts<E: OmniEntry + ?Sized>(
             frame_cons.record(out.frame.is_some());
             preds.push(out);
         }
-        frame_cons.check(frame_err).map_err(OmniBenchError::Entry)?;
+        frame_cons.check(&frame_err).map_err(OmniBenchError::Entry)?;
         if let Some(acc) = &autonomous {
             acc.check_consistent()?;
         }
@@ -567,20 +561,22 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
                 break;
             }
             let Some((action, plan_ms)) = entry.plan_action(&ctx, env_name)? else {
-                if plan_calls > 0 {
-                    return Err(OmniBenchError::Entry(
+                crate::ensure!(
+                    plan_calls == 0,
+                    OmniBenchError::Entry(
                         "inconsistent plan_action: returned Some on an earlier step and None later".into(),
-                    ));
-                }
+                    ),
+                );
                 return Ok((None, None));
             };
             validate_latency("plan_action", plan_ms)?;
             let action_space = &ctx.action_space;
-            if !action_space.contains(&action) {
-                return Err(OmniBenchError::Entry(format!(
+            crate::ensure!(
+                action_space.contains(&action),
+                OmniBenchError::Entry(format!(
                     "plan_action returned invalid action {action:?} for {env_name:?} action space {action_space:?}"
-                )));
-            }
+                )),
+            );
             plan_ms_sum += plan_ms;
             plan_calls += 1;
             ep_planned = true;
@@ -649,9 +645,10 @@ pub(super) fn validate_step_out(op: &str, step: &OmniStepOut, resolution: [u32; 
 }
 
 pub(super) fn validate_latency(op: &str, ms: f64) -> Result<()> {
-    if !ms.is_finite() || ms < 0.0 {
-        return Err(OmniBenchError::Entry(format!("{op} latency must be finite and >= 0.0, got {ms}")));
-    }
+    crate::ensure!(
+        ms.is_finite() && ms >= 0.0,
+        OmniBenchError::Entry(format!("{op} latency must be finite and >= 0.0, got {ms}")),
+    );
     Ok(())
 }
 
@@ -691,6 +688,51 @@ pub(super) fn box_iou_f32(a: Xyxy, b: Xyxy) -> f32 {
     let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
     let union = area_a + area_b - inter;
     if union > 0.0 && union.is_finite() { (inter / union).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Deterministic greedy class-matched IoU assignment over detections sorted by
+/// `(score desc, class asc, bbox_cmp)`, invoking `on_match(det, truth, iou)` for each matched pair
+/// and `on_unmatched(det)` for each unmatched detection. Returns the number of matched pairs.
+pub(super) fn match_dets_sorted<F: PartialOrd + Copy>(
+    dets: &[Detection],
+    truths: &[folo_vision::Truth],
+    min_score: Option<f32>,
+    min_iou: F,
+    iou_fn: impl Fn(&Xyxy, &Xyxy) -> F,
+    mut on_match: impl FnMut(&Detection, &folo_vision::Truth, F),
+    mut on_unmatched: impl FnMut(&Detection),
+) -> usize {
+    let mut order: Vec<usize> =
+        (0..dets.len()).filter(|&i| min_score.is_none_or(|t| dets[i].score >= t)).collect();
+    order.sort_by(|&a, &b| {
+        let (da, db) = (&dets[a], &dets[b]);
+        db.score
+            .total_cmp(&da.score)
+            .then_with(|| da.class.cmp(&db.class))
+            .then_with(|| bbox_cmp(&da.bbox, &db.bbox))
+    });
+    let mut used = vec![false; truths.len()];
+    let mut tp = 0usize;
+    for &di in &order {
+        let det = &dets[di];
+        let mut best: Option<(usize, F)> = None;
+        for (ti, tr) in truths.iter().enumerate() {
+            if !used[ti] && tr.class == det.class {
+                let iou = iou_fn(&det.bbox, &tr.bbox);
+                if iou >= min_iou && best.is_none_or(|(_, bi)| iou > bi) {
+                    best = Some((ti, iou));
+                }
+            }
+        }
+        if let Some((ti, iou)) = best {
+            used[ti] = true;
+            tp += 1;
+            on_match(det, &truths[ti], iou);
+        } else {
+            on_unmatched(det);
+        }
+    }
+    tp
 }
 
 /// Deterministic 1-to-1 greedy assignment over pre-sorted candidate pairs.

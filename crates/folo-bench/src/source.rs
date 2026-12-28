@@ -27,51 +27,42 @@ pub const MAX_SEED: u64 = (1u64 << 53) - 1;
 /// Default class names when none are specified.
 pub const DEFAULT_CLASSES: [&str; 3] = ["circle", "square", "triangle"];
 
-/// Parameters for a deterministic generated-image benchmark source.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GeneratedSourceSpec {
-    /// Number of scenes to generate (`1..=5000`, default `64`).
-    pub images: u32,
-    /// Class names (at most `folo_data::synthetic::SHAPES.len()`, i.e. 8).
-    pub classes: Vec<String>,
-    /// Long side of each generated image in pixels (`32..=4096`, default `640`).
-    pub imgsz: u32,
-    /// Deterministic RNG seed (`0..=2^53 - 1`).
-    pub seed: u64,
-    /// Mix aspect ratios (`1:1`, `4:3`, `3:4`, `16:9`, `3:2`) instead of square images.
-    pub vary_aspect: bool,
-}
-
-impl Default for GeneratedSourceSpec {
-    fn default() -> Self {
-        Self {
-            images: DEFAULT_IMAGES,
-            classes: DEFAULT_CLASSES.iter().map(|s| (*s).to_string()).collect(),
-            imgsz: DEFAULT_IMGSZ,
-            seed: 0,
-            vary_aspect: false,
-        }
+crate::bench_structs! {
+    /// Parameters for a deterministic generated-image benchmark source.
+    @plain [Eq] GeneratedSourceSpec {
+        pub images: u32 => "Number of scenes to generate (`1..=5000`, default `64`).", pub classes: Vec<String> => "Class names (at most `folo_data::synthetic::SHAPES.len()`, i.e. 8).",
+        pub imgsz: u32 => "Long side of each generated image in pixels (`32..=4096`, default `640`).", pub seed: u64 => "Deterministic RNG seed (`0..=2^53 - 1`).",
+        pub vary_aspect: bool => "Mix aspect ratios (`1:1`, `4:3`, `3:4`, `16:9`, `3:2`) instead of square images.",
+    }
+    /// One generated benchmark frame with its canonical JPEG bytes and pixel `xyxy` ground-truth boxes.
+    @plain GeneratedImage {
+        pub file: String => "Deterministic file name (`000000.jpg`, `000001.jpg`, …).", pub width: u32 => "Image width in pixels.",
+        pub height: u32 => "Image height in pixels.", pub jpeg: Vec<u8> => "Canonical baseline JPEG bytes.",
+        pub boxes: Vec<BBox> => "Ground-truth boxes in pixel `xyxy` coordinates, clipped to `[0, width] × [0, height]`.",
     }
 }
+crate::impl_default!(GeneratedSourceSpec {
+    images: DEFAULT_IMAGES,
+    classes: DEFAULT_CLASSES.map(String::from).into(),
+    imgsz: DEFAULT_IMGSZ,
+    seed: 0,
+    vary_aspect: false
+});
 
 impl GeneratedSourceSpec {
     /// Validates every field and builds the corresponding [`SyntheticConfig`] (all images in `Split::Val` so none
     /// are wasted, and `small_fraction: 0.05` matching `RealStore::create_synthetic`).
     pub fn to_synthetic_config(&self) -> Result<SyntheticConfig, String> {
-        if !(1..=MAX_IMAGES).contains(&self.images) {
-            return Err(format!("images must be in 1..={MAX_IMAGES}, got {}", self.images));
-        }
-        if !(MIN_IMGSZ..=MAX_IMGSZ).contains(&self.imgsz) {
-            return Err(format!("imgsz must be in {MIN_IMGSZ}..={MAX_IMGSZ}, got {}", self.imgsz));
-        }
-        if self.seed > MAX_SEED {
-            return Err(format!("seed must be at most {MAX_SEED} (2^53 - 1), got {}", self.seed));
-        }
+        crate::check_all!(std::convert::identity;
+            (1..=MAX_IMAGES).contains(&self.images) => format!("images must be in 1..={MAX_IMAGES}, got {}", self.images);
+            (MIN_IMGSZ..=MAX_IMGSZ).contains(&self.imgsz) => format!("imgsz must be in {MIN_IMGSZ}..={MAX_IMGSZ}, got {}", self.imgsz);
+            self.seed <= MAX_SEED => format!("seed must be at most {MAX_SEED} (2^53 - 1), got {}", self.seed);
+        );
         let names: Vec<String> = self.classes.iter().map(|c| c.trim().to_string()).collect();
-        let shapes = shapes_for(&names).map_err(|e| e.to_string())?;
+        let classes = shapes_for(&names).map_err(|e| e.to_string())?;
         let cfg = SyntheticConfig {
             images: self.images as usize,
-            classes: shapes,
+            classes,
             names,
             imgsz: self.imgsz,
             seed: self.seed,
@@ -89,21 +80,6 @@ impl GeneratedSourceSpec {
         let aspect = if self.vary_aspect { ", varied aspect" } else { "" };
         format!("generated ({}×{}px{aspect}, seed {})", self.images, self.imgsz, self.seed)
     }
-}
-
-/// One generated benchmark frame with its canonical JPEG bytes and pixel `xyxy` ground-truth boxes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GeneratedImage {
-    /// Deterministic file name (`000000.jpg`, `000001.jpg`, …).
-    pub file: String,
-    /// Image width in pixels.
-    pub width: u32,
-    /// Image height in pixels.
-    pub height: u32,
-    /// Canonical baseline JPEG bytes.
-    pub jpeg: Vec<u8>,
-    /// Ground-truth boxes in pixel `xyxy` coordinates, clipped to `[0, width] × [0, height]`.
-    pub boxes: Vec<BBox>,
 }
 
 /// Validated handle to a deterministic generated-image source that renders bounded chunks on demand so large
@@ -200,37 +176,33 @@ mod tests {
         };
         let (c1, im1) = generate_images(&spec).unwrap();
         let (c2, im2) = generate_images(&spec).unwrap();
+        assert_eq!((&c1, &im1, im1.len()), (&c2, &im2, 6));
         assert_eq!(c1, ["circle", "square", "triangle"]);
-        assert_eq!(c1, c2);
-        assert_eq!(im1, im2, "same spec and seed must produce byte-identical scenes");
-        assert_eq!(im1.len(), 6);
         assert!(im1.iter().any(|im| !im.boxes.is_empty()), "scenes must contain ground-truth boxes");
         for (i, im) in im1.iter().enumerate() {
-            assert_eq!(im.file, format!("{i:06}.jpg"));
-            assert_eq!((im.width, im.height), (96, 96));
-            // Every generated JPEG decodes cleanly through `folo-bench` conditions.
+            assert_eq!((im.file.as_str(), im.width, im.height), (format!("{i:06}.jpg").as_str(), 96, 96));
             let rendered = conditions::render(&im.jpeg, Condition::Haze, 2, &im.boxes, spec.seed).unwrap();
-            assert_eq!((rendered.width, rendered.height), (96, 96));
-            assert!(!rendered.jpeg.is_empty());
+            assert!((rendered.width, rendered.height) == (96, 96) && !rendered.jpeg.is_empty());
         }
-
-        // Different seed produces different scenes.
-        let other = GeneratedSourceSpec { seed: 43, ..spec.clone() };
-        let (_, im3) = generate_images(&other).unwrap();
-        assert_ne!(im1[0].jpeg, im3[0].jpeg);
+        assert_ne!(
+            im1[0].jpeg,
+            generate_images(&GeneratedSourceSpec { seed: 43, ..spec.clone() }).unwrap().1[0].jpeg
+        );
 
         // Chunked streaming via `GeneratedSource::render_range` matches full generation byte for byte.
         let src = GeneratedSource::new(&spec).unwrap();
-        assert_eq!(src.len(), 6);
-        assert!(src.chunk_size() >= 1 && src.chunk_size() <= 32);
-        let huge = GeneratedSource::new(&GeneratedSourceSpec { images: 1, imgsz: MAX_IMGSZ, ..spec.clone() })
-            .unwrap();
-        assert_eq!(huge.chunk_size(), 1, "4096px renders one scene per chunk to cap canvas RAM");
-        let mut streamed = Vec::new();
-        for start in (0..src.len()).step_by(2) {
-            let end = (start + 2).min(src.len());
-            streamed.extend(src.render_range(start..end).unwrap());
-        }
+        assert!(src.len() == 6 && (1..=32).contains(&src.chunk_size()));
+        assert_eq!(
+            GeneratedSource::new(&GeneratedSourceSpec { images: 1, imgsz: MAX_IMGSZ, ..spec.clone() })
+                .unwrap()
+                .chunk_size(),
+            1,
+            "4096px renders one scene per chunk to cap canvas RAM"
+        );
+        let streamed: Vec<_> = (0..src.len())
+            .step_by(2)
+            .flat_map(|s| src.render_range(s..(s + 2).min(src.len())).unwrap())
+            .collect();
         assert_eq!(streamed, im1);
         assert!(src.render_range(0..7).is_err());
     }

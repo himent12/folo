@@ -32,12 +32,8 @@ pub const FEATURE_WORLD_WASM: &str = "world_wasm";
 
 api_enums! {
     /// World model architecture scale.
-    #[serde(rename_all = "lowercase")]
-    [Default, Hash]
-    WorldArch(ALL, parse) {
-        #[default] FoloWorldN = "folo-world-n" => "Nano world model.",
-        FoloWorldS = "folo-world-s" => "Small world model.",
-        FoloWorldM = "folo-world-m" => "Medium world model.",
+    #[serde(rename_all = "lowercase")] [Default, Hash] WorldArch(ALL, parse) {
+        #[default] FoloWorldN = "folo-world-n" => "Nano world model.", FoloWorldS = "folo-world-s" => "Small world model.", FoloWorldM = "folo-world-m" => "Medium world model.",
         @other #[cfg_attr(feature = "schema", schemars(skip))] Unknown = "unknown" =>
             "An architecture this build does not know (from a newer server or client): decodes instead of failing the whole record, and is refused where a run would train with it (`invalid_config`). Never sent; not in the schema.",
     }
@@ -47,65 +43,13 @@ pub(crate) fn is_one_u32(v: &u32) -> bool {
     *v == 1
 }
 
-fn finite_f32(v: Option<f64>) -> Option<f32> {
-    v.map(|x| x as f32).filter(|f| f.is_finite())
-}
-
-pub(crate) mod finite_opt_f32 {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(v: &Option<f32>, s: S) -> Result<S::Ok, S::Error> {
-        match v.filter(|x| x.is_finite()) {
-            Some(x) => s.serialize_f32(x),
-            None => s.serialize_none(),
-        }
+api_tagged_enums! {
+    /// Action space of a world environment, dataset or model.
+    WorldActionSpace {
+        Discrete { names: Vec<String> => "Human-readable action names, in index order." } => "Finite set of discrete actions, indexed `0..names.len()`.",
+        Continuous { dim: u32 => "Action vector dimension.", @def names: Vec<String> => "Optional per-axis names (empty or length `dim`).", low: Vec<f32> => "Lower bound per axis (length `dim`).", high: Vec<f32> => "Upper bound per axis (length `dim`)." } => "Continuous vector action space of length `dim`.",
+        @other Unknown => "An action-space kind this build does not know (from a newer server): decodes instead of failing the whole response list. Never sent; not in the schema.",
     }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
-        Ok(finite_f32(Option::<f64>::deserialize(d)?))
-    }
-}
-
-pub(crate) mod finite_opt_f32_vec {
-    use super::*;
-    use serde::ser::SerializeSeq;
-    pub fn serialize<S: serde::Serializer>(values: &[Option<f32>], s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(values.len()))?;
-        for v in values {
-            seq.serialize_element(&v.filter(|x| x.is_finite()))?;
-        }
-        seq.end()
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Option<f32>>, D::Error> {
-        Ok(Vec::<Option<f64>>::deserialize(d)?.into_iter().map(finite_f32).collect())
-    }
-}
-
-/// Action space of a world environment, dataset or model.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorldActionSpace {
-    /// Finite set of discrete actions, indexed `0..names.len()`.
-    Discrete {
-        /// Human-readable action names, in index order.
-        names: Vec<String>,
-    },
-    /// Continuous vector action space of length `dim`.
-    Continuous {
-        /// Action vector dimension.
-        dim: u32,
-        /// Optional per-axis names (empty or length `dim`).
-        #[serde(default)]
-        names: Vec<String>,
-        /// Lower bound per axis (length `dim`).
-        low: Vec<f32>,
-        /// Upper bound per axis (length `dim`).
-        high: Vec<f32>,
-    },
-    /// An action-space kind this build does not know (from a newer server): decodes instead of failing the
-    /// whole response list. Never sent; not in the schema.
-    #[serde(other)]
-    #[cfg_attr(feature = "schema", schemars(skip))]
-    Unknown,
 }
 
 /// One action applied to a world environment or model.
@@ -184,26 +128,12 @@ impl schemars::JsonSchema for WorldAction {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed("WorldAction")
     }
-
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "description": "One action applied to a world environment or model: a 0-based u32 discrete action index or an array of finite f32 continuous values.",
             "anyOf": [
-                {
-                    "type": "integer",
-                    "format": "uint32",
-                    "minimum": 0,
-                    "maximum": 4294967295u64,
-                    "description": "0-based discrete action index."
-                },
-                {
-                    "type": "array",
-                    "items": {
-                        "type": "number",
-                        "format": "float"
-                    },
-                    "description": "Continuous action vector (finite f32 values)."
-                }
+                { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295u64, "description": "0-based discrete action index." },
+                { "type": "array", "items": { "type": "number", "format": "float" }, "description": "Continuous action vector (finite f32 values)." }
             ]
         })
     }
@@ -211,17 +141,12 @@ impl schemars::JsonSchema for WorldAction {
 
 api_structs! {
     /// `GET /api/world/envs`: built-in simulation environments.
-    WorldEnvList {
-        pub envs: Vec<WorldEnvInfo> => "Built-in world environments, in display order.",
-    }
+    WorldEnvList { pub envs: Vec<WorldEnvInfo> => "Built-in world environments, in display order." }
     /// One built-in simulation environment for synthetic dataset generation and interactive seeding.
     WorldEnvInfo {
-        pub id: String => "Environment id, e.g. `pong`, `gridworld` or `orbit`.",
-        pub name: String => "Display name.",
-        pub description: String => "Short description of the environment and its dynamics.",
-        pub default_resolution: u32 => "Default square frame size in pixels (e.g. `64`).",
-        pub fps: f32 => "Nominal simulation frame rate in frames per second.",
-        pub action_space: WorldActionSpace => "Action space accepted by this environment.",
+        pub id: String => "Environment id, e.g. `pong`, `gridworld` or `orbit`.", pub name: String => "Display name.",
+        pub description: String => "Short description of the environment and its dynamics.", pub default_resolution: u32 => "Default square frame size in pixels (e.g. `64`).",
+        pub fps: f32 => "Nominal simulation frame rate in frames per second.", pub action_space: WorldActionSpace => "Action space accepted by this environment.",
         pub default_steps: u32 => "Default episode length in steps.",
     }
 }

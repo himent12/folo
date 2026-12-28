@@ -167,9 +167,7 @@ impl Tracking {
     }
 
     fn require_reset(&self, op: &str) -> Result<()> {
-        if !self.primed {
-            return Err(OmniBenchError::Entry(format!("{op} called before reset")));
-        }
+        crate::ensure!(self.primed, OmniBenchError::Entry(format!("{op} called before reset")));
         Ok(())
     }
 
@@ -312,11 +310,10 @@ impl OmniEntry for OracleDetectorTrackerEntry {
         self.core.detect_static(frame)
     }
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        if ctx.context_frames.is_empty() {
-            return Err(OmniBenchError::Entry(
-                "OracleDetectorTrackerEntry::reset received empty context_frames".into(),
-            ));
-        }
+        crate::ensure!(
+            !ctx.context_frames.is_empty(),
+            OmniBenchError::Entry("OracleDetectorTrackerEntry::reset received empty context_frames".into()),
+        );
         self.core.reset(ctx)?;
         self.tracking.prime(ctx, "OracleDetectorTrackerEntry", |frame| self.core.detect_static(frame))
     }

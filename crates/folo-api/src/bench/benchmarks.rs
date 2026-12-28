@@ -6,25 +6,15 @@ use crate::{BBox, LabelAgentId, LabelEffort, LabelUsage, Split};
 #[cfg(doc)]
 use crate::{BenchCatalog, BenchCondition};
 
-/// Where a set of images comes from: a benchmark's images with their truth, or a self-improvement loop's pool
-/// (whose labels, if it has any, are never read).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BenchSource {
-    /// A split of a registered dataset.
-    Dataset {
-        /// The dataset.
-        dataset_id: String,
-        /// The split (a benchmark defaults to `val`, a pool to `train`).
-        #[serde(default)]
-        split: Option<Split>,
-    },
-    /// The images of a labeling job (docs/LABELING.md). A benchmark takes its labeled images, boxes included.
-    LabelJob {
-        /// The job.
-        job_id: String,
-    },
+api_tagged_enums! {
+    /// Where a set of images comes from: a benchmark's images with their truth, or a self-improvement loop's pool
+    /// (whose labels, if it has any, are never read).
+    [Eq] BenchSource {
+        Dataset { dataset_id: String => "The dataset.", @def split: Option<Split> => "The split (a benchmark defaults to `val`, a pool to `train`)." }
+            => "A split of a registered dataset.",
+        LabelJob { job_id: String => "The job." }
+            => "The images of a labeling job (docs/LABELING.md). A benchmark takes its labeled images, boxes included.",
+    }
 }
 
 api_structs! {

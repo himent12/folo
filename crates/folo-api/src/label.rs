@@ -327,44 +327,31 @@ impl LabelUsage {
     }
 }
 
-impl Default for LabelDatasetRequest {
-    fn default() -> Self {
-        LabelDatasetRequest {
-            name: None,
-            val_fraction: default_val_fraction(),
-            seed: 0,
-            reviewed_only: false,
-            split_strategy: LabelSplitStrategy::Random,
-            guard_gap_s: None,
-            dedup_dhash_distance: None,
-            dedup_local_luma: None,
-            val_clips: Vec::new(),
-            test_clips: Vec::new(),
-            refuse_discarding_test_holdout: false,
-        }
+impl_default!(LabelDatasetRequest {
+    name: None,
+    val_fraction: default_val_fraction(),
+    seed: 0,
+    reviewed_only: false,
+    split_strategy: LabelSplitStrategy::Random,
+    guard_gap_s: None,
+    dedup_dhash_distance: None,
+    dedup_local_luma: None,
+    val_clips: Vec::new(),
+    test_clips: Vec::new(),
+    refuse_discarding_test_holdout: false,
+});
+
+api_sse_enum! {
+    /// One event of `GET /api/label/jobs/{id}/events`. On the wire the SSE `event:` field is [`LabelEvent::name`] and
+    /// `data:` is the JSON of the payload alone.
+    pub enum LabelEvent {
+        Job(Box<LabelJob>) = "job" => "`job`: the job after a change (status, counts, run progress, usage).",
+        Image(LabelImage) = "image" => "`image`: an image after a change (added, sent to the agent, labeled, failed, edited).",
+        Removed(RemovedImage) = "removed" => "`removed`: an image was deleted.",
+        Reload = "reload" => "`reload` (payload `{}`): more changed than the stream carries (many images added at once, or this subscriber fell behind): load the job's images again.",
+        Log(LogLine) = "log" => "`log`: a line of the job's log.",
     }
 }
-
-/// One event of `GET /api/label/jobs/{id}/events`. On the wire the SSE `event:` field is [`LabelEvent::name`] and
-/// `data:` is the JSON of the payload alone.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LabelEvent {
-    /// `job`: the job after a change (status, counts, run progress, usage).
-    Job(Box<LabelJob>),
-    /// `image`: an image after a change (added, sent to the agent, labeled, failed, edited).
-    Image(LabelImage),
-    /// `removed`: an image was deleted.
-    Removed(RemovedImage),
-    /// `reload` (payload `{}`): more changed than the stream carries (many images added at once, or this
-    /// subscriber fell behind): load the job's images again.
-    Reload,
-    /// `log`: a line of the job's log.
-    Log(LogLine),
-}
-
-sse_event!(LabelEvent {
-    Job(p) => "job", Image(p) => "image", Removed(p) => "removed", Reload => "reload", Log(p) => "log",
-});
 
 #[cfg(test)]
 mod tests {
@@ -425,12 +412,16 @@ mod tests {
             reviewed: true,
             provenance: None,
         };
-        let mut old = serde_json::to_value(&image).unwrap();
-        assert!(!old.as_object().unwrap().contains_key("provenance"));
+        let mut old = crate::test_util::assert_omits_keys(&image, &["provenance"]);
         old.as_object_mut().unwrap().remove("reviewed");
         assert!(!serde_json::from_value::<LabelImage>(old).unwrap().reviewed);
-        assert_eq!(serde_json::to_value(LabelSource::Model).unwrap(), "model");
-        assert_eq!(serde_json::from_str::<LabelSource>(r#""model""#).unwrap(), LabelSource::Model);
+        assert_eq!(
+            (
+                serde_json::to_value(LabelSource::Model).unwrap(),
+                serde_json::from_str::<LabelSource>(r#""model""#).unwrap()
+            ),
+            ("model".into(), LabelSource::Model)
+        );
         let sr: LabelDatasetRequest = serde_json::from_str(
             r#"{"reviewed_only":true,"split_strategy":"temporal_blocks","guard_gap_s":15.0,"dedup_dhash_distance":6,"dedup_local_luma":true,"val_clips":["game2.mp4"],"test_clips":["game3.mp4"]}"#,
         ).unwrap();
@@ -440,19 +431,13 @@ mod tests {
                 sr.split_strategy,
                 sr.guard_gap_s,
                 sr.dedup_dhash_distance,
-                sr.dedup_local_luma,
-                sr.val_clips.as_slice(),
-                sr.test_clips.as_slice()
+                sr.dedup_local_luma
             ),
-            (
-                true,
-                LabelSplitStrategy::TemporalBlocks,
-                Some(15.0),
-                Some(6),
-                Some(true),
-                ["game2.mp4".to_string()].as_slice(),
-                ["game3.mp4".to_string()].as_slice()
-            )
+            (true, LabelSplitStrategy::TemporalBlocks, Some(15.0), Some(6), Some(true))
+        );
+        assert_eq!(
+            (sr.val_clips.as_slice(), sr.test_clips.as_slice()),
+            (["game2.mp4".to_string()].as_slice(), ["game3.mp4".to_string()].as_slice())
         );
         for (ev, name) in [
             (LabelEvent::Image(image), "image"),
@@ -464,9 +449,9 @@ mod tests {
                 (name, ev)
             );
         }
-        assert_eq!(LabelEvent::Reload.data_json(), "{}");
         assert!(
-            LabelEvent::from_sse("later", "{}").is_none()
+            LabelEvent::Reload.data_json() == "{}"
+                && LabelEvent::from_sse("later", "{}").is_none()
                 && LabelEvent::from_sse("job", "{").unwrap().is_err()
         );
     }

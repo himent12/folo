@@ -241,37 +241,26 @@ api_structs! {
     RlPolicyList { pub policies: Vec<RlPolicy> => "Saved RL policies, newest first." }
 }
 
-/// One event of `GET /api/rl/runs/{id}/events`. On the wire the SSE `event:` field is [`RlEvent::name`] and
-/// `data:` is the JSON of the payload alone.
-#[derive(Clone, Debug, PartialEq)]
-pub enum RlEvent {
-    /// `status`: run status update.
-    Status(StatusEvent),
-    /// `phase`: pipeline phase transition (with optional detail and weight-transfer summary).
-    Phase(RlPhaseEvent),
-    /// `iteration`: metrics for one completed RL iteration.
-    Iteration(RlRunIteration),
-    /// `env_eval`: per-environment evaluation scores at an iteration.
-    EnvEval(RlEnvEvalEvent),
-    /// `done`: run completed successfully.
-    Done(RlRunDone),
-    /// `failed`: run ended with an error.
-    Failed(RunFailed),
-    /// `stopped` (payload `{}`): run stopped on request.
-    Stopped,
+api_sse_enum! {
+    /// One event of `GET /api/rl/runs/{id}/events`. On the wire the SSE `event:` field is [`RlEvent::name`] and
+    /// `data:` is the JSON of the payload alone.
+    pub enum RlEvent {
+        Status(StatusEvent) = "status" => "`status`: run status update.",
+        Phase(RlPhaseEvent) = "phase" => "`phase`: pipeline phase transition (with optional detail and weight-transfer summary).",
+        Iteration(RlRunIteration) = "iteration" => "`iteration`: metrics for one completed RL iteration.",
+        EnvEval(RlEnvEvalEvent) = "env_eval" => "`env_eval`: per-environment evaluation scores at an iteration.",
+        Done(RlRunDone) = "done" => "`done`: run completed successfully.",
+        Failed(RunFailed) = "failed" => "`failed`: run ended with an error.",
+        Stopped = "stopped" => "`stopped` (payload `{}`): run stopped on request.",
+    }
 }
-
-sse_event!(RlEvent {
-    Status(p) => "status", Phase(p) => "phase", Iteration(p) => "iteration",
-    EnvEval(p) => "env_eval", Done(p) => "done", Failed(p) => "failed", Stopped => "stopped",
-});
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_util::{assert_json_rt, assert_roundtrip, check_wire_enums};
+    use crate::test_util::{assert_json_rt, assert_omits_keys, assert_roundtrip, check_wire_enums};
 
     #[test]
     fn enums_wire_names_defaults_and_terminal() {
@@ -304,54 +293,40 @@ mod tests {
 
     #[test]
     fn request_defaults_and_struct_roundtrips() {
-        let gen_req: GenerateRlEnvsRequest =
+        let g: GenerateRlEnvsRequest =
             serde_json::from_value(json!({"agent": "codex", "base_model_id": "omni:om_1"})).unwrap();
         assert_eq!(
-            (gen_req.agent, gen_req.base_model_id.as_str(), gen_req.goal.as_str(), gen_req.count),
+            (g.agent, g.base_model_id.as_str(), g.goal.as_str(), g.count),
             (LabelAgentId::Codex, "omni:om_1", "", 4)
         );
         assert!(
-            gen_req.model.is_none()
-                && gen_req.effort.is_none()
-                && gen_req.fast.is_none()
-                && gen_req.difficulty_spread.is_none()
-                && gen_req.resolution.is_none()
-                && gen_req.action_space.is_none()
+            g.model.is_none()
+                && g.effort.is_none()
+                && g.fast.is_none()
+                && g.difficulty_spread.is_none()
+                && g.resolution.is_none()
+                && g.action_space.is_none()
         );
-        let gen_json = serde_json::to_value(&gen_req).unwrap();
-        assert!(gen_json.get("model").is_none() && gen_json.get("fast").is_none());
+        assert_omits_keys(&g, &["model", "fast"]);
 
-        let create_req: CreateRlEnvRequest =
+        let cr: CreateRlEnvRequest =
             serde_json::from_value(json!({"spec": {"kind": "arena", "width": 64, "height": 64}})).unwrap();
-        assert!(
-            create_req.difficulty == RlEnvDifficulty::Medium
-                && create_req.name.is_none()
-                && create_req.objectives.is_empty()
-        );
+        assert!(cr.difficulty == RlEnvDifficulty::Medium && cr.name.is_none() && cr.objectives.is_empty());
 
-        let run_cfg: RlRunConfig = serde_json::from_value(json!({
+        let rc: RlRunConfig = serde_json::from_value(json!({
             "base_model_id": "omni-rl:pol_1", "env_ids": ["rlenv_1", "rlenv_2"]
         }))
         .unwrap();
         assert_eq!(
-            (
-                run_cfg.preset,
-                run_cfg.iterations,
-                run_cfg.episodes_per_env,
-                run_cfg.dyna_rounds,
-                run_cfg.horizon,
-                run_cfg.batch_size,
-                run_cfg.adapt_epochs,
-                run_cfg.device.as_str(),
-                run_cfg.amp,
-                run_cfg.ranked,
-                run_cfg.seed
-            ),
-            (RlPreset::Balanced, 20, 4, 2, 6, 8, 1, "auto", false, false, 42)
+            (rc.preset, rc.iterations, rc.episodes_per_env, rc.dyna_rounds, rc.horizon, rc.batch_size),
+            (RlPreset::Balanced, 20, 4, 2, 6, 8)
         );
-        assert!(run_cfg.name.is_none() && run_cfg.objectives.is_empty());
-        let cfg_json = serde_json::to_value(&run_cfg).unwrap();
-        assert!(cfg_json.get("objectives").is_none() && cfg_json.get("name").is_none());
+        assert_eq!(
+            (rc.adapt_epochs, rc.device.as_str(), rc.amp, rc.ranked, rc.seed),
+            (1, "auto", false, false, 42)
+        );
+        assert!(rc.name.is_none() && rc.objectives.is_empty());
+        assert_omits_keys(&rc, &["objectives", "name"]);
 
         let act = json!({"kind": "discrete", "names": ["left", "right"]});
         let _ = assert_json_rt::<RlBaseModelList>(json!({"models": [{
@@ -364,7 +339,7 @@ mod tests {
             path: "/models/custom.folo".into(),
             vae_path: None,
         });
-        assert!(serde_json::to_value(&reg).unwrap().get("vae_path").is_none());
+        assert_omits_keys(&reg, &["vae_path"]);
 
         let env_j = json!({
             "id": "rlenv_1", "name": "Arena Chase", "description": "Reach target.", "source": "agent", "difficulty": "hard",
@@ -383,7 +358,7 @@ mod tests {
         let _ = assert_json_rt::<RlRunList>(json!({"runs": [{
             "id": "rlrun_1", "name": "chase-rl", "status": "running", "phase": "training_rl", "phase_detail": "Dyna 1/2",
             "base_model_id": "omni:om_1", "base_model_kind": "omni", "base_model_name": "omni-n", "env_ids": ["rlenv_1"],
-            "env_names": ["Arena Chase"], "config": run_cfg, "transfer": {"source_task": "omni", "loaded_tensors": 42, "total_tensors": 48, "note": "init"},
+            "env_names": ["Arena Chase"], "config": rc, "transfer": {"source_task": "omni", "loaded_tensors": 42, "total_tensors": 48, "note": "init"},
             "iteration": 3, "total_iterations": 20, "mean_return": 12.5, "best_return": 14.0, "env_scores": [score_j],
             "created": "2026-01-01T00:00:00Z", "started": "2026-01-01T00:00:05Z"
         }]}));
@@ -400,33 +375,31 @@ mod tests {
 
     #[test]
     fn sse_events_roundtrip_and_unknown_ignored() {
-        for (name, data) in [
-            ("status", r#"{"status":"running","error":null}"#),
-            (
-                "phase",
-                r#"{"phase":"preparing_base","detail":"Loading","transfer":{"source_task":"detect","loaded_tensors":30,"total_tensors":50}}"#,
-            ),
-            (
-                "iteration",
-                r#"{"iteration":2,"total_iterations":10,"actor_loss":0.1,"critic_loss":0.2,"entropy":0.7,"mean_return":8.25,"elapsed_s":3.5}"#,
-            ),
-            (
-                "env_eval",
-                r#"{"iteration":2,"scores":[{"env_id":"rlenv_1","env_name":"Chase","mean_return":8.25,"episodes":4}]}"#,
-            ),
-            ("done", r#"{"mean_return":10.0,"best_return":11.5,"policy_id":"rlpol_1"}"#),
-            ("failed", r#"{"error":"OOM"}"#),
-            ("stopped", "{}"),
-        ] {
-            let ev = RlEvent::from_sse(name, data).unwrap().unwrap();
-            assert_eq!(ev.name(), name);
-            assert_eq!(RlEvent::from_sse(name, &ev.data_json()).unwrap().unwrap(), ev);
-        }
-        assert_eq!(RlEvent::Stopped.data_json(), "{}");
-        assert!(
-            RlEvent::from_sse("future_event", "{}").is_none()
-                && RlEvent::from_sse("phase", "{").unwrap().is_err()
+        crate::test_util::assert_sse_events(
+            RlEvent::from_sse,
+            RlEvent::name,
+            RlEvent::data_json,
+            &[
+                ("status", r#"{"status":"running","error":null}"#),
+                (
+                    "phase",
+                    r#"{"phase":"preparing_base","detail":"Loading","transfer":{"source_task":"detect","loaded_tensors":30,"total_tensors":50}}"#,
+                ),
+                (
+                    "iteration",
+                    r#"{"iteration":2,"total_iterations":10,"actor_loss":0.1,"critic_loss":0.2,"entropy":0.7,"mean_return":8.25,"elapsed_s":3.5}"#,
+                ),
+                (
+                    "env_eval",
+                    r#"{"iteration":2,"scores":[{"env_id":"rlenv_1","env_name":"Chase","mean_return":8.25,"episodes":4}]}"#,
+                ),
+                ("done", r#"{"mean_return":10.0,"best_return":11.5,"policy_id":"rlpol_1"}"#),
+                ("failed", r#"{"error":"OOM"}"#),
+                ("stopped", "{}"),
+            ],
+            "phase",
         );
+        assert_eq!(RlEvent::Stopped.data_json(), "{}");
     }
 
     #[cfg(feature = "schema")]
@@ -443,29 +416,10 @@ mod tests {
         ] {
             assert!(schema.contains(needle));
         }
-        check_schemas!(
-            RlBaseModel,
-            RlBaseModelList,
-            RegisterRlBaseModel,
-            RlEnvGenerator,
-            RlEnv,
-            RlEnvList,
-            GenerateRlEnvsRequest,
-            GenerateRlEnvsResponse,
-            CreateRlEnvRequest,
-            RlRunConfig,
-            RlTransferSummary,
-            RlEnvScore,
-            RlRunIteration,
-            RlPhaseEvent,
-            RlEnvEvalEvent,
-            RlRunDone,
-            RunFailed,
-            RlRun,
-            RlRunList,
-            RlRunMetrics,
-            RlPolicy,
-            RlPolicyList
-        );
+        check_schemas! {
+            RlBaseModel, RlBaseModelList, RegisterRlBaseModel, RlEnvGenerator, RlEnv, RlEnvList, GenerateRlEnvsRequest;
+            GenerateRlEnvsResponse, CreateRlEnvRequest, RlRunConfig, RlTransferSummary, RlEnvScore, RlRunIteration;
+            RlPhaseEvent, RlEnvEvalEvent, RlRunDone, RunFailed, RlRun, RlRunList, RlRunMetrics, RlPolicy, RlPolicyList;
+        }
     }
 }

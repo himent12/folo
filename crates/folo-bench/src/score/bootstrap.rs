@@ -236,8 +236,7 @@ fn ap_sparse(
         for &(bits, w, cum_w) in active {
             if (bits >> t) & 1 != 0 {
                 tp += w;
-                let tp_f = tp as f64;
-                let fp_f = (cum_w - tp) as f64;
+                let (tp_f, fp_f) = (tp as f64, (cum_w - tp) as f64);
                 rc.push(tp_f / n_gt_f);
                 pr.push(tp_f / (tp_f + fp_f + f64::EPSILON));
             }
@@ -247,12 +246,9 @@ fn ap_sparse(
             continue;
         }
         for i in (1..m).rev() {
-            if pr[i] > pr[i - 1] {
-                pr[i - 1] = pr[i];
-            }
+            pr[i - 1] = pr[i - 1].max(pr[i]);
         }
-        let mut q_sum = 0.0f64;
-        let mut j = 0;
+        let (mut q_sum, mut j) = (0.0f64, 0);
         for &r in recall_pts {
             while j < m && rc[j] < r {
                 j += 1;
@@ -426,26 +422,20 @@ pub(super) fn bootstrap(images: &[Prepared], num_classes: usize, seed: u64, meas
                             }
                         }
                         ClassDets::WithTies { img_offsets, img_dets, all_same_score } => {
+                            let img_slice = |img: u32| {
+                                &img_dets[img_offsets[img as usize] as usize
+                                    ..img_offsets[img as usize + 1] as usize]
+                            };
                             if *all_same_score {
                                 for &img in &s.draws {
-                                    let (lo, hi) = (
-                                        img_offsets[img as usize] as usize,
-                                        img_offsets[img as usize + 1] as usize,
-                                    );
-                                    for &(_, tp) in &img_dets[lo..hi] {
+                                    for &(_, tp) in img_slice(img) {
                                         push_active(&mut s.active, &mut cum_w, &mut any_tp, tp, 1);
                                     }
                                 }
                             } else {
                                 s.tied.clear();
                                 for &img in &s.draws {
-                                    let (lo, hi) = (
-                                        img_offsets[img as usize] as usize,
-                                        img_offsets[img as usize + 1] as usize,
-                                    );
-                                    if lo < hi {
-                                        s.tied.extend_from_slice(&img_dets[lo..hi]);
-                                    }
+                                    s.tied.extend_from_slice(img_slice(img));
                                 }
                                 s.tied.sort_by(|a, b| b.0.total_cmp(&a.0));
                                 for &(_, tp) in &s.tied {

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{finite_opt_f32, is_one_u32};
+use super::is_one_u32;
 use crate::{Compute, Optimizer, RunCloud, RunStatus, WorldArch, is_zero_u32};
 
 defaults! {

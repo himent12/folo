@@ -2,7 +2,7 @@
 //! (`folo_bench::omni::multimodal`): strict properness proof, thread-count determinism,
 //! scenario invariants, and untouched `OMNI_BENCH_ENGINE_VERSION == 1`.
 
-use super::common::{assert_close_f64, assert_thread_deterministic};
+use super::common::{assert_close_f64, assert_thread_deterministic, det};
 use folo_bench::omni::{
     AmbiguousPrefixContext, AmbiguousScenario, CopyLastMultimodalEntry, ModeAverageBaselineEntry,
     MultimodalFutureBranch, MultimodalOmniEntry, MultimodalPrediction, OMNI_BENCH_ENGINE_VERSION,
@@ -187,13 +187,14 @@ impl MultimodalOmniEntry for Regression {
         assert_eq!(num_futures, 2);
         let exact = mode_detections(prefix, 0)?;
         let (first, second, weights) = match *self {
-            Self::NanBranch => {
-                let bad = vec![
-                    Detection { bbox: Xyxy::new(f32::NAN, 10.0, 20.0, 20.0), score: 0.99, class: 0 },
-                    Detection { bbox: Xyxy::new(10.0, 10.0, 20.0, 20.0), score: f32::NAN, class: 0 },
-                ];
-                (vec![bad; prefix.horizon], exact, Some(vec![0.5, 0.5]))
-            }
+            Self::NanBranch => (
+                vec![
+                    vec![det(0, 0.99, f32::NAN, 10.0, 20.0, 20.0), det(0, f32::NAN, 10.0, 10.0, 20.0, 20.0)];
+                    prefix.horizon
+                ],
+                exact,
+                Some(vec![0.5, 0.5]),
+            ),
             Self::ZeroWeightMode => (exact, mode_detections(prefix, 1)?, Some(vec![1.0, 0.0])),
             Self::UndersizedTie => {
                 let mut tiny = exact.clone();

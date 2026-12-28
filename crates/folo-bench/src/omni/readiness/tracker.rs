@@ -12,60 +12,41 @@ use crate::omni::eval::{box_iou_f32 as box_iou, clip_box, greedy_match_1to1};
 use crate::omni::{OmniEntry, OmniStepOut, Result, StatelessOracleVisionEntry};
 use crate::world::WorldRolloutContext;
 
-/// Hyperparameters for [`DetectorKalmanTrackerEntry`]'s constant-velocity Kalman tracker.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct KalmanTrackerConfig {
-    /// Minimum IoU required for same-class greedy track-to-detection matching.
-    pub iou_threshold: f32,
-    /// Maximum consecutive missed frames before an unmatched track is pruned.
-    pub max_age: u32,
-    /// Per-missed-frame multiplicative confidence decay applied while coasting through occlusion.
-    pub score_decay: f32,
-    /// Velocity damping factor applied to box width/height (`vw`, `vh`) during prediction so box
-    /// dimensions stay stable across long occlusion spans.
-    pub size_vel_damping: f64,
-    /// Process noise variance on position/size.
-    pub pos_q: f64,
-    /// Process noise variance on velocity.
-    pub vel_q: f64,
-    /// Measurement noise variance on detected box coordinates.
-    pub meas_r: f64,
-}
-
-impl Default for KalmanTrackerConfig {
-    fn default() -> Self {
-        Self {
-            iou_threshold: 0.10,
-            max_age: 20,
-            score_decay: 0.97,
-            size_vel_damping: 0.75,
-            pos_q: 0.25,
-            vel_q: 0.10,
-            meas_r: 0.25,
-        }
+crate::bench_structs! {
+    /// Hyperparameters for [`DetectorKalmanTrackerEntry`]'s constant-velocity Kalman tracker.
+    @plain [Copy] KalmanTrackerConfig {
+        pub iou_threshold: f32 => "Minimum IoU required for same-class greedy track-to-detection matching.", pub max_age: u32 => "Maximum consecutive missed frames before an unmatched track is pruned.",
+        pub score_decay: f32 => "Per-missed-frame multiplicative confidence decay applied while coasting through occlusion.",
+        pub size_vel_damping: f64 => "Velocity damping factor applied to box width/height (`vw`, `vh`) during prediction so box dimensions stay stable across long occlusion spans.",
+        pub pos_q: f64 => "Process noise variance on position/size.", pub vel_q: f64 => "Process noise variance on velocity.",
+        pub meas_r: f64 => "Measurement noise variance on detected box coordinates.",
     }
 }
+
+crate::impl_default!(KalmanTrackerConfig {
+    iou_threshold: 0.10,
+    max_age: 20,
+    score_decay: 0.97,
+    size_vel_damping: 0.75,
+    pos_q: 0.25,
+    vel_q: 0.10,
+    meas_r: 0.25,
+});
 
 impl KalmanTrackerConfig {
     /// Returns a validated/sanitized copy so non-finite or out-of-range hyperparameters can never
     /// produce NaN states or negative variances.
     pub fn sanitized(self) -> Self {
         let d = Self::default();
-        let finite_clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
-        };
-        let finite_clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
-        };
-        let finite_min = |v: f64, lo: f64, fallback: f64| if v.is_finite() { v.max(lo) } else { fallback };
+        let clamp = |v: f64, lo: f64, hi: f64, fb: f64| if v.is_finite() { v.clamp(lo, hi) } else { fb };
         Self {
-            iou_threshold: finite_clamp(self.iou_threshold, 0.0, 1.0, d.iou_threshold),
+            iou_threshold: clamp(self.iou_threshold as f64, 0.0, 1.0, d.iou_threshold as f64) as f32,
             max_age: self.max_age,
-            score_decay: finite_clamp(self.score_decay, 0.0, 1.0, d.score_decay),
-            size_vel_damping: finite_clamp_f64(self.size_vel_damping, 0.0, 1.0, d.size_vel_damping),
-            pos_q: finite_min(self.pos_q, 0.0, d.pos_q),
-            vel_q: finite_min(self.vel_q, 0.0, d.vel_q),
-            meas_r: finite_min(self.meas_r, 1e-9, d.meas_r),
+            score_decay: clamp(self.score_decay as f64, 0.0, 1.0, d.score_decay as f64) as f32,
+            size_vel_damping: clamp(self.size_vel_damping, 0.0, 1.0, d.size_vel_damping),
+            pos_q: clamp(self.pos_q, 0.0, f64::MAX, d.pos_q),
+            vel_q: clamp(self.vel_q, 0.0, f64::MAX, d.vel_q),
+            meas_r: clamp(self.meas_r, 1e-9, f64::MAX, d.meas_r),
         }
     }
 }
@@ -87,32 +68,22 @@ impl KalmanAxis {
     }
 
     #[inline]
-    fn predict(&mut self, vel_damping: f64, pos_q: f64, vel_q: f64) {
-        let d = vel_damping;
+    fn predict(&mut self, d: f64, pos_q: f64, vel_q: f64) {
         self.v *= d;
         self.x += self.v;
         // Exact damped transition `F = [[1, d], [0, d]]`: `F P F^T + Q`.
-        let p00 = self.p00 + 2.0 * d * self.p01 + d * d * self.p11 + pos_q;
-        let p01 = d * self.p01 + d * d * self.p11;
-        let p11 = d * d * self.p11 + vel_q;
-        self.p00 = p00;
-        self.p01 = p01;
-        self.p11 = p11;
+        let (p00, p01, p11) = (self.p00, self.p01, self.p11);
+        (self.p00, self.p01, self.p11) =
+            (p00 + 2.0 * d * p01 + d * d * p11 + pos_q, d * p01 + d * d * p11, d * d * p11 + vel_q);
     }
 
     #[inline]
     fn update(&mut self, meas: f64, meas_r: f64) {
-        let innov = meas - self.x;
-        let s = (self.p00 + meas_r).max(1e-9);
-        let k0 = self.p00 / s;
-        let k1 = self.p01 / s;
-        self.x += k0 * innov;
-        self.v += k1 * innov;
-        let p00_old = self.p00;
-        let p01_old = self.p01;
-        self.p00 = ((1.0 - k0) * p00_old).max(1e-9);
-        self.p01 = (1.0 - k0) * p01_old;
-        self.p11 = (self.p11 - k1 * p01_old).max(1e-9);
+        let (innov, s) = (meas - self.x, (self.p00 + meas_r).max(1e-9));
+        let (k0, k1, p00_old, p01_old) = (self.p00 / s, self.p01 / s, self.p00, self.p01);
+        (self.x, self.v) = (self.x + k0 * innov, self.v + k1 * innov);
+        (self.p00, self.p01, self.p11) =
+            (((1.0 - k0) * p00_old).max(1e-9), (1.0 - k0) * p01_old, (self.p11 - k1 * p01_old).max(1e-9));
     }
 }
 
@@ -127,25 +98,25 @@ struct KalmanTrack {
 }
 
 impl KalmanTrack {
-    fn from_detection(id: u64, det: &Detection) -> Self {
+    fn cxcywh(det: &Detection) -> [f64; 4] {
         let c = det.bbox.to_cxcywh();
+        [c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)]
+    }
+
+    fn from_detection(id: u64, det: &Detection) -> Self {
         Self {
             id,
             class: det.class,
             score: det.score.clamp(0.0, 1.0),
             time_since_update: 0,
-            axes: [c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)]
-                .map(KalmanAxis::new),
+            axes: Self::cxcywh(det).map(KalmanAxis::new),
         }
     }
 
     fn predict(&mut self, cfg: &KalmanTrackerConfig, frame_size: [u32; 2]) {
         for (i, ax) in self.axes.iter_mut().enumerate() {
-            if i < 2 {
-                ax.predict(1.0, cfg.pos_q, cfg.vel_q);
-            } else {
-                ax.predict(cfg.size_vel_damping, cfg.pos_q * 0.25, cfg.vel_q * 0.25);
-            }
+            let (d, q) = if i < 2 { (1.0, 1.0) } else { (cfg.size_vel_damping, 0.25) };
+            ax.predict(d, cfg.pos_q * q, cfg.vel_q * q);
         }
         let bounds = frame_size.map(f64::from);
         for d in 0..2 {
@@ -162,14 +133,8 @@ impl KalmanTrack {
     }
 
     fn update(&mut self, det: &Detection, cfg: &KalmanTrackerConfig) {
-        let c = det.bbox.to_cxcywh();
-        for (ax, meas) in
-            self.axes.iter_mut().zip([c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)])
-        {
-            ax.update(meas, cfg.meas_r);
-        }
-        self.score = det.score.clamp(0.0, 1.0);
-        self.time_since_update = 0;
+        self.axes.iter_mut().zip(Self::cxcywh(det)).for_each(|(ax, m)| ax.update(m, cfg.meas_r));
+        (self.score, self.time_since_update) = (det.score.clamp(0.0, 1.0), 0);
     }
 
     fn to_detection(&self, frame_size: [u32; 2], score_decay: f32) -> Option<Detection> {
@@ -243,66 +208,38 @@ impl DetectorKalmanTrackerEntry {
     fn step_tracks(&mut self, dets: &[Detection]) -> Vec<Detection> {
         let frame_size = self.frame_size;
         let dets: Vec<Detection> = dets.iter().filter_map(|d| Self::sanitize_input(d, frame_size)).collect();
-        for track in &mut self.tracks {
-            track.predict(&self.config, frame_size);
-        }
+        self.tracks.iter_mut().for_each(|t| t.predict(&self.config, frame_size));
 
-        // Collect all valid same-class (iou, track_idx, det_idx) pairs and match greedily in deterministic order.
-        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
-        for (ti, track) in self.tracks.iter().enumerate() {
-            let Some(pred_det) = track.to_detection(frame_size, 1.0) else {
-                continue;
-            };
-            for (di, det) in dets.iter().enumerate() {
-                if det.class != track.class {
-                    continue;
-                }
-                let iou = box_iou(pred_det.bbox, det.bbox);
-                if iou >= self.config.iou_threshold {
-                    pairs.push((iou, ti, di));
+        if !dets.is_empty() {
+            let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+            for (ti, track) in self.tracks.iter().enumerate() {
+                let Some(pred_det) = track.to_detection(frame_size, 1.0) else { continue };
+                for (di, det) in dets.iter().enumerate().filter(|(_, d)| d.class == track.class) {
+                    let iou = box_iou(pred_det.bbox, det.bbox);
+                    if iou >= self.config.iou_threshold {
+                        pairs.push((iou, ti, di));
+                    }
                 }
             }
-        }
-        pairs.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| self.tracks[a.1].id.cmp(&self.tracks[b.1].id))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-
-        let (_, matched_dets) = greedy_match_1to1(
-            self.tracks.len(),
-            dets.len(),
-            &pairs,
-            |&(_, ti, di)| (ti, di),
-            |&(_, ti, di)| {
-                self.tracks[ti].update(&dets[di], &self.config);
-            },
-        );
-
-        // Spawn new tracks for unmatched valid detections.
-        for (di, det) in dets.iter().enumerate() {
-            if !matched_dets[di]
-                && det.bbox.x2 > det.bbox.x1
-                && det.bbox.y2 > det.bbox.y1
-                && det.score.is_finite()
-            {
-                let id = self.next_track_id;
-                self.next_track_id = self.next_track_id.wrapping_add(1);
-                self.tracks.push(KalmanTrack::from_detection(id, det));
+            pairs.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| self.tracks[a.1].id.cmp(&self.tracks[b.1].id))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let (_, matched_dets) = greedy_match_1to1(
+                self.tracks.len(),
+                dets.len(),
+                &pairs,
+                |&(_, ti, di)| (ti, di),
+                |&(_, ti, di)| self.tracks[ti].update(&dets[di], &self.config),
+            );
+            for (det, matched) in dets.iter().zip(matched_dets) {
+                if !matched {
+                    let id = self.next_track_id;
+                    self.next_track_id = self.next_track_id.wrapping_add(1);
+                    self.tracks.push(KalmanTrack::from_detection(id, det));
+                }
             }
-        }
-
-        // Prune stale tracks beyond `max_age`.
-        let max_age = self.config.max_age;
-        self.tracks.retain(|t| t.time_since_update <= max_age);
-
-        self.emit_tracks()
-    }
-
-    fn predict_only(&mut self) -> Vec<Detection> {
-        let frame_size = self.frame_size;
-        for track in &mut self.tracks {
-            track.predict(&self.config, frame_size);
         }
         let max_age = self.config.max_age;
         self.tracks.retain(|t| t.time_since_update <= max_age);
@@ -354,7 +291,7 @@ impl OmniEntry for DetectorKalmanTrackerEntry {
     }
 
     fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        Ok(OmniStepOut::boxes_only(self.predict_only(), 0.05))
+        Ok(OmniStepOut::boxes_only(self.step_tracks(&[]), 0.05))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {
@@ -380,34 +317,30 @@ mod tests {
         let mut ax = KalmanAxis { x: 10.0, v: 4.0, p00: 2.0, p01: 0.5, p11: 3.0 };
         let (d, q0, q1) = (0.75, 0.25, 0.10);
         ax.predict(d, q0, q1);
-        assert!((ax.v - 3.0).abs() < 1e-12);
-        assert!((ax.x - 13.0).abs() < 1e-12);
-        let exp_p00 = 2.0 + 2.0 * d * 0.5 + d * d * 3.0 + q0;
-        let exp_p01 = d * 0.5 + d * d * 3.0;
-        let exp_p11 = d * d * 3.0 + q1;
-        assert!((ax.p00 - exp_p00).abs() < 1e-12);
-        assert!((ax.p01 - exp_p01).abs() < 1e-12);
-        assert!((ax.p11 - exp_p11).abs() < 1e-12);
+        let (exp_p00, exp_p01, exp_p11) =
+            (2.0 + 2.0 * d * 0.5 + d * d * 3.0 + q0, d * 0.5 + d * d * 3.0, d * d * 3.0 + q1);
+        for (got, want) in
+            [(ax.v, 3.0), (ax.x, 13.0), (ax.p00, exp_p00), (ax.p01, exp_p01), (ax.p11, exp_p11)]
+        {
+            assert!((got - want).abs() < 1e-12);
+        }
     }
 
     #[test]
     fn box_iou_and_sanitizer_reject_non_finite_and_inverted_boxes() {
         let ok = Xyxy::new(5.0, 5.0, 25.0, 25.0);
-        assert_eq!(box_iou(ok, Xyxy::new(f32::NAN, 10.0, 20.0, 20.0)), 0.0);
-        assert_eq!(box_iou(ok, Xyxy::new(5.0, 5.0, f32::INFINITY, 25.0)), 0.0);
-        assert!(
-            DetectorKalmanTrackerEntry::sanitize_input(
-                &Detection { bbox: ok, score: f32::NAN, class: 0 },
-                [64, 64],
-            )
-            .is_none()
+        assert_eq!(
+            (
+                box_iou(ok, Xyxy::new(f32::NAN, 10.0, 20.0, 20.0)),
+                box_iou(ok, Xyxy::new(5.0, 5.0, f32::INFINITY, 25.0))
+            ),
+            (0.0, 0.0)
         );
-        assert!(
-            DetectorKalmanTrackerEntry::sanitize_input(
-                &Detection { bbox: Xyxy::new(20.0, 20.0, 10.0, 10.0), score: 0.9, class: 0 },
-                [64, 64],
-            )
-            .is_none()
-        );
+        for det in [
+            Detection { bbox: ok, score: f32::NAN, class: 0 },
+            Detection { bbox: Xyxy::new(20.0, 20.0, 10.0, 10.0), score: 0.9, class: 0 },
+        ] {
+            assert!(DetectorKalmanTrackerEntry::sanitize_input(&det, [64, 64]).is_none());
+        }
     }
 }
