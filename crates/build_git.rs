@@ -41,8 +41,14 @@ fn checkout_revision(watch_tags: bool) -> Option<String> {
     }
     args.extend(["--revs-only", "HEAD"]);
     let bytes = git_stdout(&args)?;
-    // The commit is still readable when a path is not UTF-8 or contains a line break.
-    let fallback = || git(&["rev-parse", "--verify", "HEAD"]);
+    let fallback = || {
+        // Cargo's line protocol cannot represent every Git path. An intentionally absent
+        // file keeps the revision and release tag fresh on subsequent incremental builds.
+        let dir =
+            std::env::var("OUT_DIR").ok().filter(|p| !p.contains(['\r', '\n'])).unwrap_or_else(|| ".".into());
+        println!("cargo:rerun-if-changed={dir}/.folo-recheck-git");
+        git(&["rev-parse", "--verify", "HEAD"])
+    };
     let Ok(output) = std::str::from_utf8(&bytes) else { return fallback() };
     parse_revision(output, watch_tags, branch.is_some(), |path| {
         // A missing watch path would make Cargo re-run the script on every build.

@@ -5,7 +5,9 @@ and the `folo` binary on top. FOLO Desktop is not here: it is its own workspace 
 [apps/desktop/](../apps/desktop/README.md). [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) shows how the crates work
 together; each crate's README says what is in it and which file holds what.
 
-The CLI and Colab provider build scripts share `build_git.rs` for the controller and worker Git revision.
+The CLI and Colab provider build scripts share [`build_git.rs`](build_git.rs) for the controller and worker Git
+revision. [`folo-cli/tests/version.rs`](folo-cli/tests/version.rs) runs the shared helper's tests for parsing
+Git output and choosing which files Cargo watches.
 
 ## In dependency order
 
