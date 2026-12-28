@@ -18,7 +18,7 @@ use std::cell::Cell;
 
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
-use folo_world::{SampleConfig, symexp_f32};
+use folo_world::SampleConfig;
 
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::dynamics::DynamicsInput;
@@ -35,8 +35,8 @@ use super::super::helpers::{
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
-    OmniModel, cast_dtype, pack_flags, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
-    upload_or_encode_frame_gpu, validate_memory_out,
+    OmniModel, cast_dtype, decode_symlog_reward, pack_flags, push_opt_input, resolve_slot_mask,
+    take_future_pyramid, take_slot, upload_or_encode_frame_gpu, validate_memory_out,
 };
 use super::anticipate::sample_prior_z0;
 use super::{
@@ -97,9 +97,9 @@ pub(super) fn eval_prior_step<M: OmniModel>(
     }
 }
 
-pub(super) type TransitionPlanKey = [u64; 7];
-pub(super) type DetectPlanKey = [u64; 11];
-pub(super) type AnticipatePlanKey = [u64; 18];
+type TransitionPlanKey = [u64; 7];
+type DetectPlanKey = [u64; 11];
+type AnticipatePlanKey = [u64; 18];
 
 const STAGE_TRANSITION: u64 = 0;
 const STAGE_ANTICIPATE: u64 = 1;
@@ -351,7 +351,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let t_mask = resolve_slot_mask(
                     recorded_mask.get(),
                     &mut self.transition_slot_masks,
-                    trans_key,
+                    trans_flags,
                     "TemporalDetectEngine::transition",
                 )?;
                 let mut iter = t_outs.into_iter();
@@ -488,7 +488,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let d_mask = resolve_slot_mask(
                 recorded_det_mask.get(),
                 &mut self.detect_slot_masks,
-                detect_key,
+                detect_flags,
                 "TemporalDetectEngine::detect",
             )?;
             let mut d_iter = d_outs.into_iter();
@@ -506,8 +506,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     grounding: take_slot(d_mask, SLOT_DET_PRIOR_GROUNDING, &mut d_iter),
                 });
             let telemetry_t = take_slot(d_mask, SLOT_DET_TELEMETRY, &mut d_iter);
-            let next_live_memory = computed_live_mem
-                .or_else(|| if has_memory { self.pending_null_memory.clone() } else { None });
+            // Replacing a cleared prior uses zero noise. A passive frame must still commit the
+            // cached null-action memory from the original (possibly stochastic) prediction.
+            let next_live_memory = if !has_prev_action && has_memory && has_pending_null_mem {
+                self.pending_null_memory.clone()
+            } else {
+                computed_live_mem
+            };
 
             // Stage 3: Optional speculative next-frame dynamics + anticipated DetectHead in
             // `self.dynamics_plans`.
@@ -641,7 +646,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 let a_mask = resolve_slot_mask(
                     recorded_ant_mask.get(),
                     &mut self.anticipate_slot_masks,
-                    ant_key,
+                    ant_flags,
                     "TemporalDetectEngine::anticipate",
                 )?;
                 let mut a_iter = a_outs.into_iter();
@@ -737,7 +742,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         "TemporalDetectEngine: packed reward/done expected 3 values, got {}",
                         v.len()
                     );
-                    (Some(symexp_f32(v[0])), Some(done_prob_from_logits(v[1], v[2])?))
+                    (
+                        Some(decode_symlog_reward(v[0], "TemporalDetectEngine", 0)?),
+                        Some(done_prob_from_logits(v[1], v[2])?),
+                    )
                 }
                 None => (None, None),
             };

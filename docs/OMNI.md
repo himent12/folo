@@ -1177,6 +1177,10 @@ and rolls only the VAE latents into the context. A one-frame context keeps the n
 Resets, scene cuts, reliability gating, ranking options and unsupported candidate decoding still use eager
 execution for these models.
 
+Clearing the pending detection prior with `set_pending_prior(None)` preserves recurrent memory
+predicted for a passive observation, including when anticipation used sampled noise. Both execution
+paths reject non-finite or overflowing rewards before advancing the stream.
+
 Run `cargo bench -p folo-omni --bench temporal_stream` to compare eager and planned `detect_next`
 on seeded Arena sequences at 256×256 and 512×288. The benchmark alternates action inputs with passive
 observations, checks detections and final state before timing, then reports median milliseconds per frame

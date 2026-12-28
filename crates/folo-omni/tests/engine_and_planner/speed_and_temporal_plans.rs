@@ -533,7 +533,7 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
     let _guard = gpu_plan_lock();
     let frames = test_frames(96, 64, 8);
     let nms = nms_conf_iou(0.25, 0.45);
-    for context_len in [1, 3] {
+    for context_len in [3, 1] {
         let cfg = tiny_disc_cfg([96, 64], 3, context_len, 4)
             .with_latent(4, 4)
             .with_pixel_perception(true)
@@ -554,10 +554,16 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
         let (mut planned, mut eager) = (make(), make());
         eager.set_plans_enabled(false);
         for eng in [&mut planned, &mut eager] {
+            eng.set_sample_config(sample_euler(1, context_len == 1)).unwrap();
             eng.reset(&frames[0], 19).unwrap();
         }
         for (i, frame) in frames.iter().enumerate().skip(1) {
             let action = (i % 2 == 1).then_some(Action::Discrete((i % 4) as u32));
+            // Rebuild only the missing prior. The sampled null-action memory is still valid.
+            if i == 4 {
+                planned.set_pending_prior(None);
+                eager.set_pending_prior(None);
+            }
             // Skip one speculative pass, forcing a null transition on the next observation.
             planned.set_emit_anticipated(i != 5);
             eager.set_emit_anticipated(i != 5);
@@ -593,6 +599,28 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
         let err = planned.detect_next(&frames[0], None).unwrap_err();
         assert!(err.to_string().contains("iou_rank_blend"), "{err}");
         assert_eq!(planned.rollout_state().step, step);
+
+        if context_len == 1 {
+            planned.set_nms_config(nms.clone());
+            let saved = planned.rollout_state().clone();
+            let model = planned.model().omni_model();
+            let weight = find_param(model, "dynamics.reward_done_head.reward_out.weight");
+            let bias = find_param(model, "dynamics.reward_done_head.reward_out.bias");
+            copy_no_grad(&weight, &Tensor::zeros_like(&weight).unwrap());
+            for (value, reason) in [(f64::NAN, "non-finite symlog reward"), (100.0, "overflowed")] {
+                copy_no_grad(&bias, &Tensor::full_with(bias.dims(), value, bias.dtype(), dev).unwrap());
+                let err = planned.detect_next(&frames[0], None).unwrap_err();
+                assert!(err.to_string().contains(reason), "{err}");
+                let live = planned.rollout_state();
+                assert_eq!((live.step, live.philox_counter), (saved.step, saved.philox_counter));
+                assert_bits_eq(&live.context, &saved.context, "rollback context");
+                assert_bits_eq(
+                    live.memory.as_ref().unwrap(),
+                    saved.memory.as_ref().unwrap(),
+                    "rollback memory",
+                );
+            }
+        }
     }
 }
 
