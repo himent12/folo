@@ -15,6 +15,8 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
+static RESET: KernelDef =
+    KernelDef::fixed("sites_reset", &[RW, RW, RW], include_str!("../shaders/sites_reset.wgsl"));
 static CLASS: KernelDef = KernelDef::generated("sites_class", &[R, RW, RW, RW, RW], |_| {
     format!("{}{CLASS_CHOICE}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
 });
@@ -99,9 +101,19 @@ pub fn class_sites(
     if l.b == 0 {
         return Ok(());
     }
-    ctx.clear(sites, 4 * sites_n as u64);
-    ctx.clear(field, 4 * fields_n as u64);
-    ctx.clear(mark, 4 * bhw as u64);
+    // Encoder clears end the compute pass on each level, including during plan replay.
+    // Keep small lists in the pass up to a 640px detector's P3 field plus its count.
+    let words = sites_n.max(fields_n).max(bhw);
+    if l.b == 1 && words <= 80 * 80 + 1 && ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan"
+    {
+        let reset = ctx.kernel(&RESET, Spec::new())?;
+        let lengths = Params::new().uz(sites_n)?.uz(fields_n)?.uz(bhw)?;
+        ctx.dispatch(&reset, &[sites, field, mark], &lengths, ctx.grid_1d(words as u64, 256)?)?;
+    } else {
+        ctx.clear(sites, 4 * sites_n as u64);
+        ctx.clear(field, 4 * fields_n as u64);
+        ctx.clear(mark, 4 * bhw as u64);
+    }
     let k = ctx.kernel(&CLASS, Spec::new().f16(dtype == DType::F16))?;
     let p = Params::new().uz(bhw)?.uz(hw)?.uz(l.nc)?.f(conf).uz(l.w)?.uz(l.h)?.uz(l.cap)?.uz(l.fcap)?;
     ctx.dispatch(&k, &[cls, sites, recs, field, mark], &p, ctx.grid_1d(bhw as u64, 256)?)
@@ -363,4 +375,4 @@ pub fn decode_sites_with_iou_stats(
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&CLASS, &SCATTER, &DECODE, &DECODE_IOU];
+pub(crate) static DEFS: &[&KernelDef] = &[&RESET, &CLASS, &SCATTER, &DECODE, &DECODE_IOU];
