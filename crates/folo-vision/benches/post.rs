@@ -1,4 +1,5 @@
 //! Post-processing and evaluation benchmarks. Run with `cargo bench -p folo-vision --bench post`.
+//! Append `-- --edges` to isolate RGB box refinement with and without resizing.
 //! Append `-- --dense` to replay CPU multi-label detection on trained 640px outputs
 //! (`FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, optional `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_ROUNDS`).
 //! Set `FOLO_BENCH_E2E=1` to also time the full multi-label predictor with SEBF and DFL-Rank.
@@ -22,6 +23,10 @@ fn main() {
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision post bench, {threads} threads available");
+    rgb_edges();
+    if std::env::args().any(|arg| arg == "--edges") {
+        return;
+    }
     clustered_fusion();
     dense_feedback();
     let mut rng = Rng::new(0xBE7C);
@@ -134,6 +139,41 @@ fn main() {
     bench("cocoeval compute (5000 images)", 10, || cev.compute());
     let cs = cev.compute();
     println!("  coco ap {:.4}  ap50 {:.4}  ar100 {:.4}", cs.ap, cs.ap50, cs.ar100);
+}
+
+// Replay the interleaved RGB path used by GPU prediction after readback. The
+// boxes are in letterbox coordinates, entirely inside the visible image.
+fn rgb_edges() {
+    use folo_data::{Image, Letterbox};
+    use folo_vision::edges::refine_image_boxes;
+
+    let mut rng = Rng::new(74123);
+    for (w, h) in [(640, 427), (853, 569), (1280, 720)] {
+        let mut image = Image::new(w, h, [0; 3]);
+        for v in &mut image.data {
+            *v = rng.below(256) as u8;
+        }
+        let lb = Letterbox::compute(w, h, 640, 640, &Default::default());
+        let [rw, rh] = lb.resized.map(|n| n as f32);
+        let seed: [Detection; 32] = std::array::from_fn(|i| {
+            let (bw, bh) = (rng.range(8., 256.), rng.range(8., 256.));
+            let x = lb.pad[0] + rng.range(0., rw - bw);
+            let y = lb.pad[1] + rng.range(0., rh - bh);
+            Detection {
+                bbox: Xyxy::new(x, y, x + bw, y + bh),
+                score: 0.98 - 0.03 * i as f32,
+                class: i as u32,
+            }
+        });
+        for n in [1, 4, 8, 16, 32] {
+            let mut boxes = seed[..n].to_vec();
+            bench(&format!("RGB box edges {w}x{h}, {n} boxes"), 31, || {
+                boxes.copy_from_slice(&seed[..n]);
+                refine_image_boxes(&image, &lb, &mut boxes);
+                std::hint::black_box(&boxes);
+            });
+        }
+    }
 }
 
 fn dense_cpu() {

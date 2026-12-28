@@ -582,16 +582,20 @@ impl<'a> Canvas<'a> {
         ) -> [[f32; 3]; STEPS + 1] {
             taps.map(|t| if axis == 0 { f(t, along) } else { f(along, t) })
         }
+        let rgb_row = |data: &[u8], origin| {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was checked above.
+                return unsafe { simd::rgb_row_avx2(taps, along, axis, origin, data) };
+            }
+            map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, origin, data))
+        };
         match self.pixels {
             Pixels::PlanarU8 { data, plane } => {
                 map_row(taps, along, axis, |x, y| bilinear_planar(x, y, plane, |i| f32::from(data[i])))
             }
-            Pixels::RgbU8 { data, origin } => {
-                map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, origin, data))
-            }
-            Pixels::SparseRgbU8 { data, .. } => {
-                map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, 0, data))
-            }
+            Pixels::RgbU8 { data, origin } => rgb_row(data, origin),
+            Pixels::SparseRgbU8 { data, .. } => rgb_row(data, 0),
             Pixels::PlanarF32 { data, plane } => map_row(taps, along, axis, |x, y| {
                 bilinear_planar(x, y, plane, |i| f32_norm_to_u8_f32(data[i]))
             }),
@@ -743,7 +747,49 @@ fn good(b: Xyxy) -> bool {
 mod simd {
     use std::arch::x86_64::*;
 
+    use super::{STEPS, Tap, bilinear_interleaved};
     use crate::decode::silu8_fma;
+
+    // Interpolate the top and bottom RGB pairs in the two halves of a YMM
+    // register. Keep the scalar multiply/add order, including x before y.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn rgb_row_avx2(
+        taps: &[Tap; STEPS + 1],
+        along: Tap,
+        axis: usize,
+        origin: usize,
+        data: &[u8],
+    ) -> [[f32; 3]; STEPS + 1] {
+        std::array::from_fn(|j| {
+            let (x, y) = if axis == 0 { (taps[j], along) } else { (along, taps[j]) };
+            let top = y.index + x.index - origin;
+            let bottom = y.next + x.index - origin;
+            // Each load includes a neighboring pixel and two unused bytes.
+            // At the right edge the neighbor has zero weight. At the end
+            // of the buffer fall back to the exact three-byte reads.
+            let (Some(a), Some(b)) = (data[top..].first_chunk::<8>(), data[bottom..].first_chunk::<8>())
+            else {
+                return bilinear_interleaved(x, y, origin, data);
+            };
+            let a = _mm_cvtsi64_si128(i64::from_le_bytes(*a));
+            let b = _mm_cvtsi64_si128(i64::from_le_bytes(*b));
+            // Widen [top RGB_, bottom RGB_]. The fourth lane of each half is ignored.
+            let widen = |a, b| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_unpacklo_epi32(a, b)));
+            let left = widen(a, b);
+            let right = widen(_mm_srli_si128::<3>(a), _mm_srli_si128::<3>(b));
+            let rows = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_set1_ps(1. - x.fraction), left),
+                _mm256_mul_ps(_mm256_set1_ps(x.fraction), right),
+            );
+            let rgb = _mm_add_ps(
+                _mm_mul_ps(_mm_set1_ps(1. - y.fraction), _mm256_castps256_ps128(rows)),
+                _mm_mul_ps(_mm_set1_ps(y.fraction), _mm256_extractf128_ps::<1>(rows)),
+            );
+            // SAFETY: __m128 contains four f32 lanes, all bit patterns valid.
+            let [r, g, b, _]: [f32; 4] = unsafe { std::mem::transmute(rgb) };
+            [r, g, b]
+        })
+    }
 
     #[target_feature(enable = "avx2,fma")]
     #[inline]
