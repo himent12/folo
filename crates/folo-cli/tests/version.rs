@@ -3,6 +3,9 @@
 
 use std::path::Path;
 
+#[path = "../../build_git.rs"]
+pub mod build_git;
+
 fn repo() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
