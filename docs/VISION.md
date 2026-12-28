@@ -456,9 +456,16 @@ folo val --model folo-s --data COCO --batch 1 --imgsz 480 --fit-area --coco \
 `Predictor::predict_auto_size(&image, refine_edges)` returns a prediction and
 the actual `[width, height]` of the detector input. The selector reads the
 original image once at 48 × 48 locations and picks one of five sizes.
-Both models use the [area rule](#fitting-one-view-to-a-pixel-budget) above
-at the selected size. This replaces the configured `imgsz` and `rect`.
-Prediction includes the selection cost in preprocessing.
+The [area rule](#fitting-one-view-to-a-pixel-budget) above fits and trims the
+canvas at the selected size, replacing the configured `imgsz` and `rect`.
+Prediction includes the selection cost in preprocessing. An explicit
+`tta_hflip` reuses that canvas for the mirrored pass.
+
+`Detector::max_auto_size()` returns 960 for v1 Nano, 640 for v2 Small and
+896 for v2 Large. Other architectures return a configuration error. Large
+uses the same scores as Small and maps the winning index to 448, 544, 640,
+736 or 896 pixels. Allow for up to 896² pixels and a 1,344-pixel long edge
+on Large. The mean area depends on the input images.
 
 Use `val::validate_auto_size_detector` with batch one to get a `ValResult`
 and `CanvasCounts`, a histogram of the sizes used. The validation loader

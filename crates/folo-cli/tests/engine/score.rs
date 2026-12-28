@@ -57,7 +57,11 @@ fn auto_size_reports_the_same_trimmed_canvas_in_val_and_predict() {
     assert!(w >= 672 && w.is_multiple_of(32) && h == (w / 8).div_ceil(32) * 32);
     let val = t.ok("val --model @model.folo --data @dataset --auto-size --workers 1");
     assert!(val["imgsz"].is_null());
-    let want = json!({"auto_size": true, "canvases": [{"width": w, "height": h, "images": 1}], "mean_input_pixels": (w * h) as f64});
+    let want = json!({
+        "auto_size": true, "effective": {"imgsz": 960, "rect": true},
+        "canvases": [{"width": w, "height": h, "images": 1}],
+        "mean_input_pixels": (w * h) as f64,
+    });
     for row in [out.last().unwrap(), &val] {
         assert_match(row, want.clone());
     }

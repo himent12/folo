@@ -2,7 +2,8 @@
 
 A close-up often works at a smaller size than a crowded street. With
 `--auto-size`, FOLO samples the decoded RGB image, chooses one canvas and
-runs the detector once. The choice comes before letterboxing. It needs no
+runs the detector once. Adding `--tta-hflip` runs a second, mirrored view
+on the same canvas. The choice comes before letterboxing. It needs no
 pilot detections, labels or previous frames. The detector and downloaded
 weights are unchanged.
 
@@ -18,14 +19,19 @@ The [CLI](../CLI.md) reports a histogram of actual inputs and the average
 pixel count. For a hard per-image cap, choose [a fixed area](../VISION.md#fitting-one-view-to-a-pixel-budget)
 or a fixed square. An average measured on COCO need not hold on another stream.
 
-| Published model | Candidate sizes in pixels | Canvas | Maximum area |
-|---|---|---|---:|
-| `folo-n` | 448, 544, 640, 800, 960 | Fit to area, trim whole strides of padding | 921,600 |
-| `folo-s` | 320, 384, 448, 512, 640 | Fit to area, trim whole strides of padding | 409,600 |
+| Architecture | Candidate sizes in pixels | Longest edge | Maximum area |
+|---|---|---:|---:|
+| v1 Nano (`folo-n`) | 448, 544, 640, 800, 960 | 1,440 | 921,600 |
+| v2 Small (`folo2-s`, published as `folo-s`) | 320, 384, 448, 512, 640 | 960 | 409,600 |
+| v2 Large (`folo2-l`) | 448, 544, 640, 736, 896 | 1,344 | 802,816 |
 
-The longest side can reach 1,440 pixels on Nano and 960 on Small.
-The selector also accepts custom v1 Nano and v2 Small weights. The measurements
-below use only the [published checkpoints](https://github.com/himent12/folo/releases/tag/models).
+All three support custom weights. Each fits a rectangle to the selected area
+and trims whole strides of padding. Large takes Small's winning index and
+uses the corresponding size in the Large row. For example, an image that
+selects 512 on Small selects 736 on Large. A stream averaging around 640²
+pixels can still need 896² for an individual image. There is no fixed mean.
+
+The measurements below cover only the [published Nano and Small checkpoints](https://github.com/himent12/folo/releases/tag/models).
 A different camera, training distribution, decoder or score rule can change
 which size works best. Fixed shapes can also be faster on devices that cache
 a separate execution plan for every shape.
@@ -133,13 +139,14 @@ both percentiles.
 2. Standardize and clip the inputs. A shared 48-unit SiLU layer predicts
    counts in nine size bins. It also predicts class-balanced counts,
    presence and counts by segmentation area. The network uses RGB alone
-   at inference. Small only needs the first nine values.
+   at inference. Small and Large only need the first nine values.
 3. For each of five sides, estimate how much detection quality the image
    would gain. Nano uses all 36 predictions and the 48 hidden values.
    Small uses nine counts. The fitted biases include the pixel cost.
+   Large reuses all five Small scores, including those biases, without refitting.
    Take the highest score, choosing the smaller side on an exact tie.
 4. Fit the rectangle at the chosen budget and trim padding.
-   The choice costs 8,487 stored F32 values (33,948 bytes for both models
+   The choice costs 8,487 stored F32 values (33,948 bytes for all three models
    together, including normalization constants). These live in the runtime
    alongside the [edge](box-edges.md) and [ranking](rank-decoder.md) weights.
 

@@ -14,16 +14,21 @@ mod weights;
 pub(crate) enum AutoSize {
     Nano,
     Small,
+    Large,
 }
 
 impl AutoSize {
     pub(crate) fn for_model(model: &Detector) -> Result<Self> {
-        match model {
-            Detector::V1(m) if m.config().scale == "n" => Ok(Self::Nano),
-            Detector::V2(m) if m.config().scale == "s" => Ok(Self::Small),
+        Self::for_arch(model.family(), model.scale())
+    }
+
+    fn for_arch(family: &str, scale: &str) -> Result<Self> {
+        match (family, scale) {
+            ("folo", "n") => Ok(Self::Nano),
+            ("folo2", "s") => Ok(Self::Small),
+            ("folo2", "l") => Ok(Self::Large),
             _ => Err(Error::Config(format!(
-                "auto-size supports folo-n and folo2-s (published as folo-s), got {}",
-                model.arch()
+                "auto-size supports folo-n, folo2-s (published as folo-s) and folo2-l, got {family}-{scale}"
             ))),
         }
     }
@@ -32,6 +37,7 @@ impl AutoSize {
         match self {
             Self::Nano => [448, 544, 640, 800, 960],
             Self::Small => [320, 384, 448, 512, 640],
+            Self::Large => [448, 544, 640, 736, 896],
         }
     }
 
@@ -45,12 +51,12 @@ impl AutoSize {
     }
 
     // The first nine rows estimate counts by object size. Nano additionally uses
-    // class, presence and area estimates and the hidden features. A fixed intercept
-    // per size sets each family's average pixel budget on the development split.
+    // class, presence and area estimates and the hidden features. Large uses
+    // Small's entire decision rule, including its biases, with different sides.
     fn select(self, h: &[f32; H]) -> u32 {
         let (kernel, bias, cols): (&[f32], _, _) = match self {
             Self::Nano => (&NA, NB, 36),
-            Self::Small => (&SA, SB, 9),
+            Self::Small | Self::Large => (&SA, SB, 9),
         };
         let mut counts = V;
         for (&q, row) in h.iter().zip(U.as_chunks::<36>().0) {
@@ -78,19 +84,20 @@ impl AutoSize {
 }
 
 impl Detector {
-    /// Largest nominal side the RGB size selector can request, or an error for
-    /// unsupported architectures. It bounds the input area by its square. A
-    /// fitted rectangle can have a longer edge than this nominal side.
+    /// Largest nominal side for RGB sizing (960 for v1 Nano, 640 for v2 Small,
+    /// 896 for v2 Large), or an error for unsupported architectures. The canvas
+    /// area is bounded by the square of this side. Each edge can reach 1.5× the side.
     pub fn max_auto_size(&self) -> Result<u32> {
         Ok(AutoSize::for_model(self)?.max_size())
     }
 }
 
 impl Predictor {
-    /// Choose a canvas from the original RGB pixels and run exactly one detector pass.
+    /// Choose one canvas from the original RGB pixels. Runs one detector pass
+    /// unless `tta_hflip` requests a mirrored view on the same canvas.
     /// Returns the prediction and the actual input `[width, height]` after any padding trim.
     /// Replaces `imgsz` and `rect`. Fits the image to the selected pixel budget as in
-    /// [`Self::predict_fit_area`]. Nano uses at most 960² pixels and Small at most 640².
+    /// [`Self::predict_fit_area`]. See [`Detector::max_auto_size`] for the limits.
     pub fn predict_auto_size(&self, img: &Image, refine_edges: bool) -> Result<(Prediction, [u32; 2])> {
         let start = Instant::now();
         let policy = AutoSize::for_model(&self.model)?;
@@ -219,13 +226,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_supported_families_and_scales_get_a_pixel_budget() {
+        for (family, scale, policy, max) in [
+            ("folo", "n", AutoSize::Nano, 960),
+            ("folo2", "s", AutoSize::Small, 640),
+            ("folo2", "l", AutoSize::Large, 896),
+        ] {
+            let actual = AutoSize::for_arch(family, scale).unwrap();
+            assert_eq!(actual, policy);
+            assert_eq!(actual.max_size(), max);
+        }
+        for (family, scales) in [("folo", "smlx"), ("folo2", "nmx")] {
+            for scale in scales.chars() {
+                let err = AutoSize::for_arch(family, &scale.to_string()).unwrap_err();
+                assert!(err.to_string().contains(&format!("got {family}-{scale}")));
+            }
+        }
+    }
+
+    #[test]
     fn fixed_rgb_patterns_match_the_fitted_selector() {
-        // Independent array reference on a solid image and two checkerboard contrasts.
-        for (w, h, span, light, nano, small) in [
-            (1, 1, 1, [210, 197, 31], 448, 320),
-            (639, 359, 32, [210, 197, 31], 448, 384),
-            (721, 341, 24, [210, 197, 31], 640, 448),
-            (854, 480, 5, [58, 79, 128], 800, 512),
+        // Independent array reference covering all five Small → Large choices.
+        for (w, h, span, light, nano, small, large, canvas) in [
+            (1, 1, 1, [210, 197, 31], 448, 320, 448, [448, 448]),
+            (639, 359, 32, [210, 197, 31], 448, 384, 544, [704, 416]),
+            (721, 341, 24, [210, 197, 31], 640, 448, 640, [896, 448]),
+            (854, 480, 5, [58, 79, 128], 800, 512, 736, [992, 544]),
+            (640, 640, 5, [81, 96, 168], 960, 640, 896, [896, 896]),
+            (1024, 256, 2, [81, 96, 168], 960, 640, 896, [1344, 352]),
         ] {
             let mut img = Image::new(w, h, [34, 65, 119]);
             for (i, rgb) in img.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -237,8 +265,13 @@ mod tests {
             let hiddens = hidden(&features(&img));
             assert_eq!(AutoSize::Nano.select(&hiddens), nano);
             assert_eq!(AutoSize::Small.select(&hiddens), small);
+            assert_eq!(AutoSize::Large.select(&hiddens), large);
             assert_eq!(AutoSize::Nano.target(&img), area_canvas(w, h, nano));
             assert_eq!(AutoSize::Small.target(&img), area_canvas(w, h, small));
+            let [a, b] = AutoSize::Large.target(&img);
+            assert_eq!([a, b], area_canvas(w, h, large));
+            assert!(a * b <= 896 * 896 && a.max(b) <= 1344);
+            assert_eq!(Letterbox::compute(w, h, a, b, &rect_opts(true)).out, canvas);
         }
     }
 }

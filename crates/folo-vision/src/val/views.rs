@@ -6,9 +6,10 @@ use crate::predict::{AutoSize, area_canvas};
 /// Number of images evaluated at each detector input `[width, height]` after trimming.
 pub type CanvasCounts = BTreeMap<[u32; 2], usize>;
 
-/// Evaluate one RGB-selected pass per image, matching [`crate::Predictor::predict_auto_size`].
-/// Requires batch one. The selector replaces `cfg.imgsz`. Returns the validation
-/// metrics and a histogram of the actual canvases passed to the detector.
+/// Choose one canvas per image, matching [`crate::Predictor::predict_auto_size`].
+/// Requires batch one. [`Detector::max_auto_size`] replaces `cfg.imgsz` as the
+/// area bound. A requested horizontal flip reuses the canvas. The returned
+/// histogram counts each image once at its actual trimmed size.
 pub fn validate_auto_size_detector(
     model: &Detector,
     ds: Arc<dyn Dataset>,

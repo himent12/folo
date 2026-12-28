@@ -128,7 +128,7 @@ pub struct ValArgs {
     @opt(imgsz: u32, "Square input size in pixels [>= 32, multiple of 32] [default: the model's training size]."),
     @arg(rect: bool, [long, conflicts_with_all = VIEW_ARGS], "Trim padding to multiples of 32, as in predict. Mixed canvas sizes keep the batch square.\nUse --batch 1 to trim each image independently. Runs the detector once per image."),
     @arg(fit_area: bool, [long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect"])], "Choose a rectangle per aspect ratio, up to --imgsz squared pixels, then trim padding.\nThe nominal size must be a multiple of 32 from 32 through 8192, including model defaults.\nUse --batch 1 for independent shapes. Mixed targets fall back to the nominal square\nbefore trimming. One detector pass per image, with long side at most 1.5× --imgsz."),
-    @arg(auto_size: bool, [long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect", "imgsz", "fit_area"])], "Choose one canvas from each image's RGB pixels before detection. Uses up to\n960² pixels for Nano or 640² for Small. Replaces --imgsz and requires batch 1."),
+    @arg(auto_size: bool, [long, conflicts_with_all = VIEW_ARGS.into_iter().chain(["rect", "imgsz", "fit_area"])], "Choose one canvas per image from RGB pixels. Replaces --imgsz and requires batch 1.\nUses up to 960² pixels for v1 Nano, 640² for v2 Small or 896² for v2 Large.\nRuns one pass unless --tta-hflip adds a mirrored view."),
     @opt_vn(paired_imgsz: u32, "PX", "Match the square base view with a second, horizontally mirrored square [32..=8192, multiple of 32].\nBoth views use the selected head, fusion and scoring rules. Runs inference twice per image."),
     @arg(pyramid_sizes: Vec<u32>, [long, value_delimiter = ',', value_name = "A,B,C,D", conflicts_with_all = ["imgsz", "paired_imgsz"]], "Fuse four square views, for example 576,640,832,1152. Passes two and four are mirrored.\nEach size must be a multiple of 32 in 32..=8192. Replaces --imgsz. Runs four times by default."),
     @infer_pyramid(["imgsz", "paired_imgsz"], ["imgsz", "paired_imgsz", "adaptive_pyramid"]),
@@ -188,7 +188,7 @@ pub struct PredictArgs {
         VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["no_refine_edges"])
     ),
     @arg(fit_area: bool, [long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS)], "Choose a rectangle using the image aspect ratio, then trim padding. Runs one\ndetector pass with at most --imgsz squared pixels and long side at most 1.5× --imgsz."),
-    @arg(auto_size: bool, [long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["imgsz", "fit_area"])], "Choose one canvas from each image's RGB pixels before detection. Uses up to\n960² pixels for Nano or 640² for Small. Replaces --imgsz. One detector pass."),
+    @arg(auto_size: bool, [long, conflicts_with_all = VIEW_ARGS.into_iter().chain(TILE_ARGS).chain(TTA_ARGS).chain(["imgsz", "fit_area"])], "Choose one canvas per image from RGB pixels. Replaces --imgsz and requires batch 1.\nUses up to 960² pixels for v1 Nano, 640² for v2 Small or 896² for v2 Large.\nRuns one pass unless --tta-hflip adds a mirrored view."),
     @infer_runtime,
     @arg(tile: Option<u32>, [long, value_name = "PX", conflicts_with_all = TTA_ARGS], "SAHI tiled inference: square tile size in pixels [>= 1] (clamped to the image size). Slices large images\ninto overlapping windows and merges detections across tiles. Mutually exclusive with --tta."),
     @arg(tile_overlap: Option<f32>, [long, value_name = "RATIO", requires = "tile", conflicts_with_all = TTA_ARGS], "With --tile: overlap ratio between adjacent tiles in [0, 1) [default: 0.2]."),
@@ -292,6 +292,7 @@ mod tests {
         let ok_cases = [
             "--tta-hflip",
             "--tta-hflip --refine-edges",
+            "--auto-size --tta-hflip",
             "--pyramid-sizes 576,640,832,1152 --tta-hflip --refine-pyramid",
         ];
         for (label, base) in [("val", VAL), ("predict", PRED)] {
