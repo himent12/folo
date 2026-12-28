@@ -1583,6 +1583,12 @@ about 5 s on the RTX 4080 SUPER, most of it compiling pipelines.
 - To cross-check another backend locally, run with `FOLO_GPU_BACKEND=dx12` (passes) or
   `FOLO_GPU_ADAPTER=<name>`.
 
+In `cargo test -p folo-gpu --test gpu`, each private fixture registers a fresh context. Both the core backend
+registry and the GPU context registry keep the latest entry for each device ordinal. The test harness leases
+one ordinal per live private fixture, including nested precision variants. A later fixture can replace that
+entry once the guard drops, so the number of private entries tracks peak overlap across tests.
+Keep the guard bound (use `_ctx` if unused) until the last operation on that device or its tensors.
+
 ## folo-core backend
 
 `folo_gpu::init()` registers `GpuBackend` over `GpuContext::shared()` as `Device::Gpu(0)`; custom setups build

@@ -150,7 +150,7 @@ fn qkv_qk_norm_rope2d_gpu_parity_f32_f16_and_grad_check() {
     );
 
     // 3. `!shader_f16` fallback check.
-    if let Some((dev_nf, _)) = private_no_f16_dev() {
+    if let Some((dev_nf, _ctx_nf)) = private_no_f16_dev() {
         let (gh, gw, h, hd) = (2usize, 3usize, 2usize, 16usize);
         let (n, sc) = (gh * gw, (hd as f32).powf(-0.5));
         let qkv_c = Tensor::randn([1, n, 3 * h * hd], 0.0, 1.0, &mut rng);

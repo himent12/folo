@@ -144,7 +144,7 @@ fn peak_suppress_fwd_bwd_parity_f32_f16_mixed_and_nof16() {
 #[test]
 fn peak_suppress_finite_diff_grad_check_on_gpu() {
     let _guard = TEST_LOCK.read().unwrap();
-    let Some((dev, _)) = private_dev() else { return };
+    let Some((dev, _ctx)) = private_dev() else { return };
     let mut rng = Rng::seed(6060);
 
     for &(b, c, h, w) in &[(1, 2, 1, 1), (2, 3, 7, 9), (1, 3, 17, 19)] {
