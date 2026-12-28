@@ -6,6 +6,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::ScoredBox;
 
+mod finite_f64 {
+    use serde::{Deserialize, Deserializer, Serializer, de, ser};
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        if v.is_finite() {
+            s.serialize_f64(*v)
+        } else {
+            Err(ser::Error::custom(format!("expected finite f64, got {v}")))
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        let v = f64::deserialize(d)?;
+        if v.is_finite() { Ok(v) } else { Err(de::Error::custom(format!("expected finite f64, got {v}"))) }
+    }
+}
+
 api_enums! {
     /// Unified Vision-World (`FoloOmniModel`) architecture scale.
     #[serde(rename_all = "snake_case")] [Default, Hash] OmniScale(ALL, parse) {
@@ -261,6 +276,11 @@ mod tests {
         };
         let back: OmniWorldAxis = serde_json::from_str(&serde_json::to_string(&nf).unwrap()).unwrap();
         assert_eq!((back.psnr_1, back.psnr_mean, back.copy_last_delta_psnr), (None, None, None));
+
+        let signed = OmniAutonomousWorldAxis { ssim_1: -0.0, ssim_mean: -0.0, ..Default::default() };
+        let wire = serde_json::to_string(&signed).unwrap();
+        let decoded: OmniAutonomousWorldAxis = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.ssim_1.is_sign_negative() && decoded.ssim_mean.is_sign_negative());
 
         let aw_nf = OmniAutonomousWorldAxis {
             psnr_1: Some(f64::INFINITY),

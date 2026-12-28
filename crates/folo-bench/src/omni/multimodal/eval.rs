@@ -274,8 +274,9 @@ fn evaluate_single_scenario<E: MultimodalOmniEntry + ?Sized>(
         }
         let covered_active = covered.iter().zip(&true_probs).filter(|&(&c, &p)| c && p > 0.0).count();
         coverage_sum += covered_active as f64 / active_mode_count as f64;
-        brier_sum += sq(off_manifold_mass)
-            + pred_mode_mass.iter().zip(&true_probs).map(|(q, p)| sq(q - p)).sum::<f64>();
+        // The fingerprint includes the exact score bits. Accumulate the off-manifold term first.
+        brier_sum +=
+            pred_mode_mass.iter().zip(&true_probs).fold(sq(off_manifold_mass), |sum, (q, p)| sum + sq(q - p));
 
         // Score every stochastic ground-truth realization against the K predicted futures.
         let mut prefix_skill_sq = 0.0f64;

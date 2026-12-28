@@ -95,6 +95,19 @@ fn strict_properness_oracle_beats_mode_average_collapse_and_copy_last() {
 }
 
 #[test]
+fn copy_last_brier_preserves_fingerprint_bits() {
+    let cfg = OmniMultimodalBenchConfig {
+        scenarios: vec![AmbiguousScenario::OccludedEmergence { p_left: 0.65 }],
+        num_prefixes: 1,
+        num_futures: 1,
+        ..Default::default()
+    };
+    let report = evaluate_omni_multimodal(&cfg, &mut CopyLastMultimodalEntry::new()).unwrap();
+    let expected = 1.0_f64 + 0.65_f64.powi(2) + 0.35_f64.powi(2);
+    assert_eq!(report.mode_prob_brier.to_bits(), expected.to_bits());
+}
+
+#[test]
 fn multimodal_benchmark_is_deterministic_across_rayon_thread_counts() {
     let cfg = OmniMultimodalBenchConfig {
         num_prefixes: 4,
