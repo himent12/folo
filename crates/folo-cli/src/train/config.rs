@@ -103,14 +103,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     let prev_optimizer = cfg.optimizer;
     let mut explicit_keys = std::collections::HashSet::new();
     let mut v = serde_json::to_value(&cfg).expect("configs serialize");
+    // Keep insertion order stable for unknown-key lists and the first deserialization error.
     // Seed skip-if-none keys so `--set` can address them while keeping default checkpoint JSON clean.
-    if sets_vfm_dir(sets)
-        && let Some(root) = v.as_object_mut()
-    {
-        root.entry("distill").or_insert_with(|| {
-            serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
-        });
-    }
     seed_defaults(
         &mut v,
         json!({
@@ -124,16 +118,28 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "musgd": { "normuon_beta2": null, "cautious": false },
         }),
     );
-    if let Some(distill) = v.get_mut("distill").filter(|d| d.is_object()) {
-        seed_defaults(
-            distill,
-            json!({
-                "teacher_weights": null, "bckd_gamma": 0.0, "gt_verify": false, "cross_kd_gain": 0.0, "cwd_gain": 0.0,
-                "cwd_temperature": folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE,
-                "vfm_gain": 0.0, "vfm_p4_gain": 0.0, "iou_gain": 0.0,
-            }),
-        );
-        distill.as_object_mut().unwrap().entry("vfm_dir").or_insert(serde_json::Value::Null);
+    if sets_vfm_dir(sets)
+        && let Some(root) = v.as_object_mut()
+    {
+        root.entry("distill").or_insert_with(|| {
+            serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
+        });
+    }
+    if let Some(distill) = v.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
+        for (key, value) in [
+            ("teacher_weights", json!(null)),
+            ("bckd_gamma", json!(0.0)),
+            ("gt_verify", json!(false)),
+            ("cross_kd_gain", json!(0.0)),
+            ("cwd_gain", json!(0.0)),
+            ("cwd_temperature", json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE)),
+            ("vfm_dir", json!(null)),
+            ("vfm_gain", json!(0.0)),
+            ("vfm_p4_gain", json!(0.0)),
+            ("iou_gain", json!(0.0)),
+        ] {
+            distill.entry(key).or_insert(value);
+        }
     }
     for s in sets {
         let Some((key, raw)) = s.split_once('=') else {
@@ -203,6 +209,18 @@ fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_sets_keeps_distill_error_order() {
+        let error = |sets: &[&str]| {
+            let sets: Vec<_> = sets.iter().map(|s| s.to_string()).collect();
+            apply_sets(TrainConfig::for_arch("folo-n"), &sets).unwrap_err().message
+        };
+        let dir = "distill.vfm_dir=123";
+        assert_eq!(error(&[dir, "distill.vfm_gain=bad"]), error(&[dir]));
+        let keys = error(&[dir, "unknown=1"]);
+        assert!(keys.contains("aux_head_gain, distill"), "{keys}");
+    }
 
     #[test]
     fn apply_sets_supports_v2_fdr_mhc_stal_and_golsd_keys() {

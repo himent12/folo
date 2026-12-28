@@ -233,20 +233,22 @@ pub(super) fn recover_best_metrics(s: &TrainSummary, run_dir: &Path) -> Option<f
     let mut matched: Option<folo_api::ValMetrics> = None;
     for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
         let trimmed = line.trim();
+        if !serde_json::from_str::<EventTag<'_>>(trimmed).is_ok_and(|t| t.event == "epoch") {
+            continue;
+        }
         let Ok(ep) = serde_json::from_str::<folo_api::Epoch>(trimmed) else { continue };
-        if !serde_json::from_str::<EventTag<'_>>(trimmed).is_ok_and(|t| t.event == "epoch")
-            || ep.epoch != best_epoch
+        if ep.epoch != best_epoch
             || ep.val.per_class.is_empty()
             || ((ep.val.map50_95 as f64) - best_fitness).abs() > 1e-5
         {
             continue;
         }
         if let Some(ref m) = cur
-            && !([ep.val.map50, ep.val.map50_95, ep.val.precision, ep.val.recall]
-                .into_iter()
-                .zip([m.map50, m.map50_95, m.precision, m.recall])
-                .all(|(a, b)| close(a, b))
-                && !matches!((ep.val.best_f1_conf, m.best_f1_conf), (Some(a), Some(b)) if !close(a, b)))
+            && (!(close(ep.val.map50, m.map50)
+                && close(ep.val.map50_95, m.map50_95)
+                && close(ep.val.precision, m.precision)
+                && close(ep.val.recall, m.recall))
+                || matches!((ep.val.best_f1_conf, m.best_f1_conf), (Some(a), Some(b)) if !close(a, b)))
         {
             continue;
         }
