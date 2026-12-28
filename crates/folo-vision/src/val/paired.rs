@@ -58,25 +58,31 @@ impl Predicted {
         });
     }
 
-    // Unmap only the candidates used for selection. The original
-    // proposals and truth remain in canvas coordinates until join.
-    pub(super) fn select(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
-        debug_assert_eq!(Some(prefix.len()), views.decide_after());
+    fn unmapped_cands(&self, i: usize, reflection: Option<ViewPair>) -> impl Iterator<Item = Detection> + '_ {
+        let width = self.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32));
+        self.dets[i].iter().take(LIMIT).map(move |d| {
+            let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w));
+            Detection { bbox: unmap_box(&self.meta[i], &b), ..*d }
+        })
+    }
+
+    fn check_prefix_len(prefix: &[Self]) -> Result<usize> {
         let n = prefix[0].meta.len();
         if prefix.iter().any(|p| p.dets.len() != n || p.meta.len() != n) {
             return Err(Error::Dataset("adaptive views have different lengths".into()));
         }
+        Ok(n)
+    }
+
+    // Unmap only the candidates used for selection. The original
+    // proposals and truth remain in canvas coordinates until join.
+    pub(super) fn select(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
+        debug_assert_eq!(Some(prefix.len()), views.decide_after());
+        let n = Self::check_prefix_len(prefix)?;
         Ok((0..n)
             .map(|i| {
-                let candidates = prefix.iter().zip(views.iter()).flat_map(|(p, (_, reflection))| {
-                    let width =
-                        p.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32));
-                    p.dets[i].iter().take(LIMIT).map(move |d| {
-                        let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w));
-                        Detection { bbox: unmap_box(&p.meta[i], &b), ..*d }
-                    })
-                });
-                views.select(candidates, prefix[0].meta[i].orig_size)
+                let cands = prefix.iter().zip(views.iter()).flat_map(|(p, (_, r))| p.unmapped_cands(i, r));
+                views.select(cands, prefix[0].meta[i].orig_size)
             })
             .collect())
     }
@@ -85,21 +91,13 @@ impl Predicted {
     pub(super) fn select_hflip(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
         let depth = views.decide_after().expect("adaptive views have decide_after");
         debug_assert_eq!(prefix.len(), depth * 2);
-        let n = prefix[0].meta.len();
-        if prefix.iter().any(|p| p.dets.len() != n || p.meta.len() != n) {
-            return Err(Error::Dataset("adaptive views have different lengths".into()));
-        }
+        let n = Self::check_prefix_len(prefix)?;
         Ok((0..n)
             .map(|i| {
                 let size = prefix[0].meta[i].orig_size;
                 let pick_prefix = |flip_orient: bool| {
                     (0..depth).flat_map(move |slot| {
-                        let p = &prefix[2 * slot + usize::from((slot % 2 == 1) ^ flip_orient)];
-                        let width = p.mirrored_width.map(|w| w as f32);
-                        p.dets[i].iter().take(LIMIT).map(move |d| {
-                            let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w));
-                            Detection { bbox: unmap_box(&p.meta[i], &b), ..*d }
-                        })
+                        prefix[2 * slot + usize::from((slot % 2 == 1) ^ flip_orient)].unmapped_cands(i, None)
                     })
                 };
                 views.select(pick_prefix(false), size).max(views.select(pick_prefix(true), size))
@@ -318,44 +316,44 @@ mod tests {
         let views = ViewSet::adaptive_pyramid(sides).unwrap();
         let nms = NmsConfig { conf: 0., ..NmsConfig::default() };
         let make = |k: usize| {
-            let s = sides[k] as f32;
-            let r = s / 640.;
+            let (s, r) = (sides[k] as f32, sides[k] as f32 / 640.);
             let meta = (0..3)
                 .map(|index| ImageMeta { index, orig_size: [640, 320], ratio: [r, r], pad: [0., s * 0.25] })
                 .collect();
             let dets = (0..3)
                 .filter(|&i| k != 3 || i != 1)
                 .map(|i| {
-                    let len = if i == 1 { 160. } else { 12. };
-                    let left = 40. + 160. * i as f32;
+                    let (len, left) = (if i == 1 { 160. } else { 12. }, 40. + 160. * i as f32);
                     let x = if k % 2 == 1 { 640. - left - len } else { left };
-                    let bbox = Xyxy::new(x * r, 200. * r, (x + len) * r, (200. + len) * r);
-                    vec![Detection { bbox, score: 0.81, class: i as u32 }]
+                    vec![Detection {
+                        bbox: Xyxy::new(x * r, 200. * r, (x + len) * r, (200. + len) * r),
+                        score: 0.81,
+                        class: i as u32,
+                    }]
                 })
                 .collect();
             Predicted { meta, dets, truths: vec![Vec::new(); 3], mirrored_width: None }
         };
+        let check_dets = |dets: &[Vec<Detection>], check_score: bool| {
+            for (i, ds) in dets.iter().enumerate() {
+                assert_eq!((ds.len(), ds[0].class), (1, i as u32));
+                assert!((ds[0].bbox.x1 - (40. + 160. * i as f32)).abs() < 2.);
+                if check_score {
+                    assert!(ds[0].score > 0.5);
+                }
+            }
+        };
         let selected = Predicted::select(&[make(0), make(1)], views).unwrap();
         assert_eq!(selected, [Some(3), None, Some(3)]);
         let out = make(0).join(&mut [make(1), make(2), make(3)], views, &nms, &selected).unwrap();
-        for (i, ds) in out.dets.iter().enumerate() {
-            assert_eq!(ds.len(), 1);
-            assert_eq!(ds[0].class, i as u32);
-            assert!((ds[0].bbox.x1 - (40. + 160. * i as f32)).abs() < 2.);
-            assert!(ds[0].score > 0.5);
-        }
+        check_dets(&out.dets, true);
         let pair = ViewSet::adaptive_pair(sides).unwrap();
         let mut extra = [make(1), make(2), make(3)];
         let picks = [Some(2), Some(1), Some(2)];
         extra[0].dets = vec![extra[0].dets.remove(1)];
         extra[1].dets.remove(1);
         extra[2].dets.clear();
-        let paired = make(0).join(&mut extra, pair, &nms, &picks).unwrap();
-        for (i, ds) in paired.dets.iter().enumerate() {
-            assert_eq!(ds.len(), 1);
-            assert_eq!(ds[0].class, i as u32);
-            assert!((ds[0].bbox.x1 - (40. + 160. * i as f32)).abs() < 2.);
-        }
+        check_dets(&make(0).join(&mut extra, pair, &nms, &picks).unwrap().dets, false);
         for bad in [&[Some(3), None][..], &[Some(3); 3], &[None; 3]] {
             assert!(make(0).join(&mut [make(1), make(2), make(3)], views, &nms, bad).is_err());
         }

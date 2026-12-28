@@ -5,23 +5,28 @@ use crate::decode::make_anchors;
 use crate::fusion::{BoxFusion, ScoreRule};
 
 #[cfg(not(target_arch = "wasm32"))]
+fn fifo_join_read<T: Send + 'static>(
+    pool: &rayon::ThreadPool,
+    read: impl FnOnce() -> T + Send + 'static,
+    dst: Tensor,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.spawn(move || {
+        let (out, ()) = rayon::join(read, || dst.update_f32(|v| v.fill(1.)).unwrap());
+        tx.send(out).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn anchor_transpose_does_not_run_a_writer_under_its_read_lock() {
     // A 320px box map exceeds the parallel gather threshold. In a FIFO
     // pool a nested join would start the older writer on the reader's worker.
     let storage = Tensor::zeros([2, 64, 2100]);
-    let boxes = storage.narrow(0, 0, 1).unwrap();
-    let other = storage.narrow(0, 1, 1).unwrap();
-    #[allow(deprecated)]
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    pool.spawn(move || {
-        let (data, ()) =
-            rayon::join(|| anchor_major(&boxes).unwrap(), || other.update_f32(|v| v.fill(1.)).unwrap());
-        tx.send(data).unwrap();
-    });
-    let data = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer");
-    assert_eq!(data, vec![0.; 64 * 2100]);
+    let (boxes, other) = (storage.narrow(0, 0, 1).unwrap(), storage.narrow(0, 1, 1).unwrap());
+    let pool = crate::test_util::breadth_first_pool(1);
+    assert_eq!(fifo_join_read(&pool, move || anchor_major(&boxes).unwrap(), other), vec![0.; 64 * 2100]);
 }
 
 #[test]
@@ -86,8 +91,7 @@ fn shared_head_views_match_packed_candidates() {
 #[test]
 fn fifo_writer_can_run_between_blocks_without_splitting_the_batch() {
     // A nested join on a FIFO worker runs the older writer before the second image.
-    #[allow(deprecated)]
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    let pool = crate::test_util::breadth_first_pool(1);
     for disjoint in [true, false] {
         let storage = Tensor::full([3, 1, 1], -30.0);
         let head = HeadOutput {
@@ -100,19 +104,7 @@ fn fifo_writer_can_run_between_blocks_without_splitting_the_batch() {
             num_classes: 1,
         };
         let dst = if disjoint { storage.narrow(0, 2, 1).unwrap() } else { storage };
-        let (tx, rx) = std::sync::mpsc::channel();
-        pool.spawn(move || {
-            let (images, ()) = rayon::join(
-                || head.detections(&NmsConfig::default()).unwrap(),
-                || dst.update_f32(|v| v.fill(1.)).unwrap(),
-            );
-            tx.send(images).unwrap();
-        });
-        let images = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer");
-        assert_eq!(images.len(), 2);
-        assert_eq!(images[0], images[1]);
-        if disjoint {
-            assert!(images[0].is_empty());
-        }
+        let images = fifo_join_read(&pool, move || head.detections(&NmsConfig::default()).unwrap(), dst);
+        assert!(images.len() == 2 && images[0] == images[1] && (!disjoint || images[0].is_empty()));
     }
 }

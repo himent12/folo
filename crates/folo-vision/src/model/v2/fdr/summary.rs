@@ -332,17 +332,15 @@ mod gpu_train_tests {
             fdr.to_device(dev).unwrap();
 
             let (b, h, w, act_dt) = (2usize, 6usize, 8usize, if amp { DType::F16 } else { DType::F32 });
-            let mk = |c: usize, rng: &mut Rng| {
-                let t = Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, rng).to_device(dev).unwrap();
-                (if amp { t.to_dtype(act_dt).unwrap() } else { t }).detach().requires_grad_()
+            let cast_dev = |t: Tensor| {
+                let d = t.to_device(dev).unwrap();
+                if amp { d.to_dtype(act_dt).unwrap() } else { d }
             };
-            let mk_w = |c: usize, rng: &mut Rng| {
-                let t = Tensor::randn([b, c, h, w], 0.0, 0.3, rng).to_device(dev).unwrap();
-                if amp { t.to_dtype(act_dt).unwrap() } else { t }
-            };
-            let u = [mk(16, &mut rng), mk(12, &mut rng), mk(64, &mut rng), mk(5, &mut rng), mk(1, &mut rng)];
+            let u: [Tensor; 5] = [16, 12, 64, 5, 1].map(|c| {
+                cast_dev(Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng)).detach().requires_grad_()
+            });
             let f: [Tensor; 5] = std::array::from_fn(|i| u[i].detach().requires_grad_());
-            let (wb, wc, wi) = (mk_w(64, &mut rng), mk_w(5, &mut rng), mk_w(1, &mut rng));
+            let [wb, wc, wi] = [64, 5, 1].map(|c| cast_dev(Tensor::randn([b, c, h, w], 0.0, 0.3, &mut rng)));
 
             let eval_loss = |bx: &Tensor, cx: &Tensor, ix: &Tensor| {
                 let term = |x: &Tensor, wt: &Tensor| {
@@ -382,11 +380,10 @@ mod gpu_train_tests {
                     let diff = (a - b).abs();
                     assert!(
                         a.is_finite() && b.is_finite() && diff <= tol + tol * b.abs(),
-                        "{tag} {name}[{i}]: got {a} want {b} diff {diff} (tol={tol})"
+                        "{tag} {name}[{i}]: {a} vs {b} (tol={tol})"
                     );
                 }
             };
-
             for (name, g, w) in
                 [("box_out", &bx_fus, &bx_ref), ("cls_out", &cx_fus, &cx_ref), ("iou_out", &ix_fus, &ix_ref)]
             {
@@ -398,14 +395,12 @@ mod gpu_train_tests {
                 check(name, g_fus.get(&f[i]).unwrap(), g_ref.get(&u[i]).unwrap(), bwd_tol);
             }
             for (name, p) in fdr.named_parameters() {
-                let gf = g_fus.get(&p).unwrap_or_else(|| panic!("{tag}: missing fused grad for {name}"));
-                let gr = g_ref.get(&p).unwrap_or_else(|| panic!("{tag}: missing ref grad for {name}"));
-                check(&format!("param.{name}"), gf, gr, bwd_tol);
+                check(&format!("param.{name}"), g_fus.get(&p).unwrap(), g_ref.get(&p).unwrap(), bwd_tol);
             }
         }
         assert!(
             ctx.kernels_without_registry().is_empty(),
-            "unregistered kernels: {:?}",
+            "unregistered: {:?}",
             ctx.kernels_without_registry()
         );
     }

@@ -519,15 +519,7 @@ impl FoloModel {
                 vec![o.box_raw, o.cls_raw]
             })
         })?;
-        let pyramid = if with_pyramid {
-            let (Some(p5), Some(p4), Some(p3)) = (out.pop(), out.pop(), out.pop()) else {
-                unreachable!("five outputs")
-            };
-            Some([p3, p4, p5])
-        } else {
-            None
-        };
-        let (Some(cls_raw), Some(box_raw)) = (out.pop(), out.pop()) else { unreachable!("two outputs") };
+        let (box_raw, cls_raw, _, pyramid) = unpack_planned_head(&mut out, with_pyramid, false);
         Ok((self.make_head_output(box_raw, cls_raw, o2o, h, w), pyramid))
     }
 
@@ -674,6 +666,20 @@ pub(crate) fn each_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) {
     m.visit_children(&mut |_, c| each_tensor(c, f));
 }
 
+pub(crate) fn unpack_planned_head(
+    out: &mut Vec<Tensor>,
+    with_pyramid: bool,
+    with_iou: bool,
+) -> (Tensor, Tensor, Option<Tensor>, Option<[Tensor; 3]>) {
+    let iou = if with_iou { out.pop() } else { None };
+    let pyr = with_pyramid.then(|| {
+        let (p5, p4, p3) = (out.pop().unwrap(), out.pop().unwrap(), out.pop().unwrap());
+        [p3, p4, p5]
+    });
+    let (cls_raw, box_raw) = (out.pop().unwrap(), out.pop().unwrap());
+    (box_raw, cls_raw, iou, pyr)
+}
+
 pub(crate) fn check_model_hw(
     label: &str,
     in_ch: usize,
@@ -717,22 +723,20 @@ mod tests {
         assert!(!n.c3k(false) && n.c3k(true) && m.c3k(false));
         assert_eq!([m.ch(1024), m.ch(256), x.ch(64), x.ch(1024), x.rep(2)], [512, 256, 96, 768, 2]);
 
+        let inp = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(17));
+        let eval_fwd = |m: &FoloModel| {
+            let _g = folo_core::no_grad();
+            m.forward(&inp).unwrap()
+        };
         let model = FoloModel::new(ModelConfig::new("n", 3).unwrap()).unwrap();
         model.train();
-        let inp = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(17));
         let _ = model.forward(&inp).unwrap();
         model.eval();
-        let ref_out = {
-            let _g = folo_core::no_grad();
-            model.forward(&inp).unwrap()
-        };
+        let ref_out = eval_fwd(&model);
         model.train();
         let fused = model.fused_eval_clone().unwrap();
         assert!(fused.is_fused() && !fused.is_training() && !model.is_fused() && model.is_training());
-        let fused_out = {
-            let _g = folo_core::no_grad();
-            fused.forward(&inp).unwrap()
-        };
+        let fused_out = eval_fwd(&fused);
         for (a, b) in [(&ref_out.box_raw, &fused_out.box_raw), (&ref_out.cls_raw, &fused_out.cls_raw)] {
             assert!(
                 a.to_vec::<f32>()
@@ -742,13 +746,11 @@ mod tests {
                     .all(|(u, v)| (u - v).abs() < 1e-4)
             );
         }
-        let fused2 = fused.fused_eval_clone().unwrap();
-        let fused2_out = {
-            let _g = folo_core::no_grad();
-            fused2.forward(&inp).unwrap()
-        };
-        assert_eq!(fused_out.box_raw.to_vec::<f32>().unwrap(), fused2_out.box_raw.to_vec::<f32>().unwrap());
-        assert_eq!(fused_out.cls_raw.to_vec::<f32>().unwrap(), fused2_out.cls_raw.to_vec::<f32>().unwrap());
+        let fused2_out = eval_fwd(&fused.fused_eval_clone().unwrap());
+        assert_eq!(
+            (fused_out.box_raw.to_vec::<f32>().unwrap(), fused_out.cls_raw.to_vec::<f32>().unwrap()),
+            (fused2_out.box_raw.to_vec::<f32>().unwrap(), fused2_out.cls_raw.to_vec::<f32>().unwrap())
+        );
 
         let mut m4 = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
         let c0 = m4.backbone.stem.conv.config().out_channels;

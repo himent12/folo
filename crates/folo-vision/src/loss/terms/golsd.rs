@@ -47,6 +47,41 @@ fn dfl_kl(early_scaled: &Tensor, prepare_teacher: impl FnOnce() -> Result<Tensor
     pt.mul(&log_pt.sub(&log_ps)?)?.sum(2, false)?.sum(1, false)
 }
 
+fn validate_golsd_logits(
+    early: &Tensor,
+    final_t: &Tensor,
+    expected_reg_max: Option<usize>,
+    temp: f32,
+) -> Result<(usize, usize, usize)> {
+    if !is_valid_golsd_temp(temp) {
+        return Err(invalid(format!("temp must be finite in (0, {GOLSD_MAX_TEMP}], got {temp}")));
+    }
+    if let Some(rm) = expected_reg_max
+        && rm < 2
+    {
+        return Err(invalid(format!("reg_max must be >= 2, got {rm}")));
+    }
+    let (b, ch, a) = early
+        .dims3()
+        .map_err(|_| invalid(format!("early_box_logits {:?} must be [B, 4*reg_max, A]", early.dims())))?;
+    let ch_ok = expected_reg_max.map_or(ch.is_multiple_of(4) && ch >= 8, |rm| ch == 4 * rm);
+    if !ch_ok || final_t.dims() != [b, ch, a] {
+        return Err(invalid(format!(
+            "box logits shapes ({:?}, {:?}) mismatch [B, 4*reg_max, A]",
+            early.dims(),
+            final_t.dims(),
+        )));
+    }
+    if final_t.device() != early.device() {
+        return Err(invalid(format!(
+            "early_box_logits ({:?}) and final_box_logits_detached ({:?}) are on different devices",
+            early.device(),
+            final_t.device()
+        )));
+    }
+    Ok((b, ch, a))
+}
+
 /// Temperature-scaled KL self-distillation loss from detached final-loop DFL box logits
 /// `final_box_logits_detached` back into earlier-loop `early_box_logits` on foreground anchors.
 ///
@@ -63,23 +98,8 @@ pub fn go_lsd_loss(
     fg_mask: &Tensor,
     temp: f32,
 ) -> Result<Tensor> {
-    if !is_valid_golsd_temp(temp) {
-        return Err(invalid(format!("temp must be finite in (0, {GOLSD_MAX_TEMP}], got {temp}")));
-    }
-    let (b, ch, a) = early_box_logits.dims3().map_err(|_| {
-        invalid(format!("early_box_logits {:?} must be [B, 4*reg_max, A]", early_box_logits.dims()))
-    })?;
-    if !ch.is_multiple_of(4) || ch < 8 {
-        return Err(invalid(format!("early_box_logits channels {ch} must be 4 * reg_max with reg_max >= 2")));
-    }
-    if final_box_logits_detached.dims() != [b, ch, a] {
-        return Err(invalid(format!(
-            "final_box_logits_detached {:?} does not match early_box_logits [{b}, {ch}, {a}]",
-            final_box_logits_detached.dims()
-        )));
-    }
-    let dev = early_box_logits.device();
-    if final_box_logits_detached.device() != dev || fg_mask.device() != dev {
+    let (b, ch, a) = validate_golsd_logits(early_box_logits, final_box_logits_detached, None, temp)?;
+    if fg_mask.device() != early_box_logits.device() {
         return Err(invalid(
             "early_box_logits, final_box_logits_detached, and fg_mask must share one device",
         ));
@@ -113,10 +133,8 @@ pub fn go_lsd_loss(
     let early_5 = early.reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)?;
     let kl_per_anchor = dfl_kl(&early_5, || {
         as_f32(final_box_logits_detached)?.detach().reshape([b, 4, reg_max, a])?.mul_scalar(inv_t)
-    })?; // [B, A]
-    let denom = w_sum.max(1.0);
-    let scale = (temp * temp) / (4.0 * denom);
-    kl_per_anchor.mul(&mask_w)?.sum_all()?.mul_scalar(scale)
+    })?;
+    kl_per_anchor.mul(&mask_w)?.sum_all()?.mul_scalar((temp * temp) / (4.0 * w_sum.max(1.0)))
 }
 
 /// Sparse foreground-indexed GO-LSD self-distillation loss over [`BatchAssignment`] foreground anchors,
@@ -135,43 +153,15 @@ pub fn go_lsd_loss_for_assignment(
     if !weight.is_finite() || weight < 0.0 {
         return Err(invalid(format!("weight must be finite and >= 0, got {weight}")));
     }
-    if !is_valid_golsd_temp(temp) {
-        return Err(invalid(format!("temp must be finite in (0, {GOLSD_MAX_TEMP}], got {temp}")));
-    }
-    if reg_max < 2 {
-        return Err(invalid(format!("reg_max must be >= 2, got {reg_max}")));
-    }
-    let (b, ch, a) = early_box_logits.dims3().map_err(|_| {
-        invalid(format!("early_box_logits {:?} must be [B, 4*reg_max, A]", early_box_logits.dims()))
-    })?;
-    if ch != 4 * reg_max || final_box_logits_detached.dims() != [b, ch, a] {
-        return Err(invalid(format!(
-            "box logits shapes ({:?}, {:?}) mismatch [B, {}, A]",
-            early_box_logits.dims(),
-            final_box_logits_detached.dims(),
-            4 * reg_max
-        )));
-    }
-    if (asg.batch, asg.num_anchors) != (b, a) {
-        return Err(invalid(format!(
-            "assignment ({}, {}) mismatches outputs ({b}, {a})",
-            asg.batch, asg.num_anchors
-        )));
-    }
+    let (b, ch, a) = validate_golsd_logits(early_box_logits, final_box_logits_detached, Some(reg_max), temp)?;
     let n_fg = asg.num_fg();
-    if asg.image.len() != n_fg || asg.score.len() != n_fg {
+    if (asg.batch, asg.num_anchors) != (b, a) || asg.image.len() != n_fg || asg.score.len() != n_fg {
         return Err(invalid(format!(
-            "assignment slice lengths (anchor={}, image={}, score={}) mismatch",
-            n_fg,
+            "assignment ({}, {}, fg={n_fg}, img={}, score={}) mismatches outputs ({b}, {a})",
+            asg.batch,
+            asg.num_anchors,
             asg.image.len(),
             asg.score.len()
-        )));
-    }
-    if final_box_logits_detached.device() != early_box_logits.device() {
-        return Err(invalid(format!(
-            "early_box_logits ({:?}) and final_box_logits_detached ({:?}) are on different devices",
-            early_box_logits.device(),
-            final_box_logits_detached.device()
         )));
     }
     let early = as_f32(early_box_logits)?;

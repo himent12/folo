@@ -11,7 +11,7 @@ use crate::boxes::Xyxy;
 use crate::decode::make_anchors;
 use crate::loss::tests::make_asg;
 use crate::loss::{BatchAssignment, LossConfig, loss_with_assignment, step_loss};
-use crate::test_util::{f32v, hardware_gpu, max_abs_diff};
+use crate::test_util::{assert_serde_rt, f32v, hardware_gpu, max_abs_diff};
 
 const R: usize = 16;
 
@@ -64,9 +64,6 @@ fn assert_near_zero(loss: Tensor, inputs: &[Tensor], loss_tol: f32, grad_tol: f3
     for t in inputs {
         assert!(f32v(g.get(t).unwrap()).iter().all(|v| v.is_finite() && v.abs() < grad_tol), "{tag}");
     }
-}
-fn assert_serde_rt(c: &DistillConfig) {
-    assert_eq!(&serde_json::from_str::<DistillConfig>(&serde_json::to_string(c).unwrap()).unwrap(), c);
 }
 #[test]
 #[should_panic(expected = "non-finite value")]
@@ -163,7 +160,7 @@ fn class_term_is_a_blended_bce_target() {
         &z,
         &anchors,
         &asg,
-        &LossConfig { cls_gain: g + lam, ..LossConfig::default() },
+        &LossConfig { cls_gain: g + lam, ..Default::default() },
     )
     .unwrap();
     assert!(max_abs_diff(&got, &f32v(sup_only.total.backward().unwrap().get(&z).unwrap())) > 1e-3);
@@ -205,23 +202,6 @@ fn an_o2o_student_weights_the_term_by_w_m() {
 
 #[test]
 fn config_is_validated() {
-    assert!(DistillConfig::new("folo-s").validate().is_ok());
-    for c in [
-        DistillConfig::default(),
-        cfg(0.5, 1.5, 0.0),
-        cfg(0.5, 1.5, f32::NAN),
-        cfg(-0.1, 1.5, 4.0),
-        cfg(0.5, f32::INFINITY, 4.0),
-        cfg(1.1e6, 1.5, 4.0),
-        cfg(0.5, 3e38, 4.0),
-        cfg(0.5, 1.5, 0.049),
-        cfg(0.5, 1.5, 100.5),
-    ] {
-        assert!(c.validate().is_err(), "{c:?}");
-    }
-    for c in [cfg(0.0, 1e6, 0.05), cfg(1e6, 0.0, 100.0)] {
-        assert!(c.validate().is_ok(), "{c:?}");
-    }
     let c: DistillConfig = serde_json::from_str(r#"{"teacher":"t.folo"}"#).unwrap();
     assert_eq!(
         (c.cls_gain, c.dfl_gain, c.temperature, c.cross_kd_gain, c.cwd_gain, c.cwd_temperature, c.iou_gain),
@@ -238,27 +218,40 @@ fn config_is_validated() {
         iou_gain: 1.25,
         ..c.clone()
     };
-    assert!(with_cross.validate().is_ok());
-    let rt: DistillConfig = serde_json::from_str(&serde_json::to_string(&with_cross).unwrap()).unwrap();
-    assert_eq!((rt.cross_kd_gain, rt.cwd_gain, rt.cwd_temperature, rt.iou_gain), (0.75, 0.5, 2.5, 1.25));
-    for bad in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
-        for bad_c in [
-            DistillConfig { cross_kd_gain: bad, ..c.clone() },
-            DistillConfig { cwd_gain: bad, ..c.clone() },
-            DistillConfig { iou_gain: bad, ..c.clone() },
-        ] {
-            assert!(bad_c.validate().is_err(), "{bad_c:?}");
-        }
+    assert_serde_rt(&with_cross);
+    for ok in [
+        DistillConfig::new("folo-s"),
+        cfg(0.0, 1e6, 0.05),
+        cfg(1e6, 0.0, 100.0),
+        with_cross,
+        DistillConfig { cwd_temperature: 0.05, ..c.clone() },
+        DistillConfig { cwd_temperature: 100.0, ..c.clone() },
+    ] {
+        assert!(ok.validate().is_ok(), "{ok:?}");
     }
-    for bad_t in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.049, 100.5] {
-        assert!(
-            DistillConfig { cwd_temperature: bad_t, ..c.clone() }.validate().is_err(),
-            "cwd_temperature={bad_t}"
-        );
+    let mut bad = vec![
+        DistillConfig::default(),
+        cfg(0.5, 1.5, 0.0),
+        cfg(0.5, 1.5, f32::NAN),
+        cfg(-0.1, 1.5, 4.0),
+        cfg(0.5, f32::INFINITY, 4.0),
+        cfg(1.1e6, 1.5, 4.0),
+        cfg(0.5, 3e38, 4.0),
+        cfg(0.5, 1.5, 0.049),
+        cfg(0.5, 1.5, 100.5),
+    ];
+    for g in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
+        bad.extend([
+            DistillConfig { cross_kd_gain: g, ..c.clone() },
+            DistillConfig { cwd_gain: g, ..c.clone() },
+            DistillConfig { iou_gain: g, ..c.clone() },
+        ]);
     }
-    for ok_t in [0.05, 100.0] {
-        assert!(DistillConfig { cwd_temperature: ok_t, ..c.clone() }.validate().is_ok());
-    }
+    bad.extend(
+        [0.0, -1.0, f32::NAN, f32::INFINITY, 0.049, 100.5]
+            .map(|t| DistillConfig { cwd_temperature: t, ..c.clone() }),
+    );
+    assert!(bad.iter().all(|b| b.validate().is_err()));
 }
 
 #[test]
@@ -311,21 +304,19 @@ fn cross_kd_loss_matches_scaled_distill_zero_and_gpu_parity() {
 
     // 3. GPU fused vs CPU parity (when a non-software GPU adapter is present).
     if let Some((dev, _ctx)) = hardware_gpu() {
-        let mut gpu_cfg = cfg(0.5, 1.5, 4.0);
-        gpu_cfg.cross_kd_gain = 0.6;
+        let mut gpu_cfg = DistillConfig { cross_kd_gain: 0.6, ..cfg(0.5, 1.5, 4.0) };
+        let (gtb, gtc) = (tb.to_device(dev).unwrap(), tc.to_device(dev).unwrap());
         for bckd_gamma in [0.0f32, 1.0] {
             gpu_cfg.bckd_gamma = bckd_gamma;
             let (cb, cc) = (trainable(&sb), trainable(&sc));
             let cpu_out = cross_kd_loss_with_context(&cb, &cc, &targets, tss, &gpu_cfg, None, None).unwrap();
-            let cpu_g = grads(&cpu_out, &[&cb, &cc]);
             let (gb, gc) = (trainable(&sb.to_device(dev).unwrap()), trainable(&sc.to_device(dev).unwrap()));
-            let (gtb, gtc) = (tb.to_device(dev).unwrap(), tc.to_device(dev).unwrap());
             let gpu_out = cross_kd_loss_fused(&gb, &gc, &gtb, &gtc, tss, &gpu_cfg).unwrap();
             assert!(
                 (gpu_out.cls - cpu_out.cls).abs() < 1e-4 && (gpu_out.dfl - cpu_out.dfl).abs() < 1e-4,
                 "bckd={bckd_gamma}"
             );
-            let gpu_g = grads(&gpu_out, &[&gb, &gc]);
+            let (cpu_g, gpu_g) = (grads(&cpu_out, &[&cb, &cc]), grads(&gpu_out, &[&gb, &gc]));
             assert!(
                 max_abs_diff(&gpu_g[0], &cpu_g[0]) < 1e-4 && max_abs_diff(&gpu_g[1], &cpu_g[1]) < 1e-4,
                 "bckd={bckd_gamma}"
@@ -358,15 +349,13 @@ fn cwd_loss_matches_finite_differences_properties_and_gpu_parity() {
     }
 
     // 3. Distinct features give positive loss, non-zero student grads, and ZERO teacher grads.
-    let s_req = s.each_ref().map(trainable);
-    let t_req = t.each_ref().map(trainable);
+    let (s_req, t_req) = (s.each_ref().map(trainable), t.each_ref().map(trainable));
     let loss_pos = cwd_loss(&s_req, &t_req, 4.0, 1.25).unwrap();
     let val = loss_pos.item::<f32>().unwrap();
     assert!(val.is_finite() && val > 1e-2, "expected positive CWD loss, got {val}");
     let g_pos = loss_pos.backward().unwrap();
     for l in 0..3 {
-        let sg = f32v(g_pos.get(&s_req[l]).unwrap());
-        assert!(sg.iter().any(|v| v.abs() > 1e-4), "student level {l} must have non-zero grad");
+        assert!(f32v(g_pos.get(&s_req[l]).unwrap()).iter().any(|v| v.abs() > 1e-4), "level {l}");
         assert!(g_pos.get(&t_req[l]).is_none(), "teacher level {l} must never receive gradients");
     }
 
@@ -375,34 +364,39 @@ fn cwd_loss_matches_finite_differences_properties_and_gpu_parity() {
     assert_zero(cwd_loss(&p_s, &t, 4.0, 0.0).unwrap(), &p_s);
 
     // 5. Validation errors.
-    for (temp, gain) in [(0., 1.), (-2., 1.), (f32::NAN, 1.), (4., -0.1), (4., f32::INFINITY)] {
-        assert!(cwd_loss(&s, &t, temp, gain).is_err(), "T={temp} gain={gain}");
-    }
     let wrong_shape = [s[0].reshape([2, 4, 16]).unwrap(), s[1].clone(), s[2].clone()];
-    assert!(cwd_loss(&wrong_shape, &t, 4.0, 1.0).is_err());
     let wrong_t = [Tensor::zeros([2, 5, 4, 4]), t[1].clone(), t[2].clone()];
-    assert!(cwd_loss(&s, &wrong_t, 4.0, 1.0).is_err());
+    for (ss, tt, temp, gain) in [
+        (&s, &t, 0., 1.),
+        (&s, &t, -2., 1.),
+        (&s, &t, f32::NAN, 1.),
+        (&s, &t, 4., -0.1),
+        (&s, &t, 4., f32::INFINITY),
+        (&wrong_shape, &t, 4., 1.),
+        (&s, &wrong_t, 4., 1.),
+    ] {
+        assert!(cwd_loss(ss, tt, temp, gain).is_err(), "T={temp} gain={gain}");
+    }
 
     // 6. CPU vs GPU numerical parity (forward + backward across all 3 levels).
     if let Some((dev, _ctx)) = hardware_gpu() {
-        let on_gpu = |t: &Tensor| t.to_device(dev).unwrap();
+        let (gs, gt) = (
+            s.each_ref().map(|t| t.to_device(dev).unwrap()),
+            t.each_ref().map(|t| t.to_device(dev).unwrap()),
+        );
         for temp in [1.0f32, 4.0] {
             let run = |student: &[Tensor; 3], teacher: &[Tensor; 3]| {
                 let feats = student.each_ref().map(trainable);
                 let loss = cwd_loss(&feats, teacher, temp, 0.75).unwrap();
-                let value = loss.item::<f32>().unwrap();
                 let g = loss.backward().unwrap();
-                (value, feats.each_ref().map(|t| f32v(g.get(t).unwrap())))
+                (loss.item::<f32>().unwrap(), feats.each_ref().map(|t| f32v(g.get(t).unwrap())))
             };
-            let (cpu_val, cpu) = run(&s, &t);
-            let (gpu_val, gpu) = run(&s.each_ref().map(on_gpu), &t.each_ref().map(on_gpu));
+            let ((cpu_val, cpu), (gpu_val, gpu)) = (run(&s, &t), run(&gs, &gt));
             assert!(
                 (gpu_val - cpu_val).abs() < 1e-4,
                 "CWD GPU value mismatch T={temp}: {gpu_val} vs {cpu_val}"
             );
-            for l in 0..3 {
-                assert!(max_abs_diff(&gpu[l], &cpu[l]) < 1e-4, "CWD GPU grad mismatch level {l} T={temp}");
-            }
+            assert!((0..3).all(|l| max_abs_diff(&gpu[l], &cpu[l]) < 1e-4), "CWD GPU grad T={temp}");
         }
     }
 }
@@ -436,16 +430,16 @@ fn distill_adapters_init_projection_groups_and_namespaces() {
 
     let s_pyr = pyr.each_ref().map(trainable);
     let proj_pyr = both.project_pyramid(&s_pyr).unwrap();
-    assert_eq!(proj_pyr[0].dims(), &[2, 8, 4, 4]);
-    assert_eq!(proj_pyr[1].dims(), &[2, 12, 3, 3]);
-    assert_eq!(proj_pyr[2].dims(), &[2, 16, 2, 2]);
+    assert_eq!(proj_pyr.each_ref().map(Tensor::dims), [[2, 8, 4, 4], [2, 12, 3, 3], [2, 16, 2, 2]]);
     let s_cross = CrossKdFeatures {
         box_feats: rand_pyramid(57, 2, [8, 8, 8], [(4, 4), (2, 2), (1, 1)]),
         cls_feats: rand_pyramid(58, 2, [12, 12, 12], [(4, 4), (2, 2), (1, 1)]),
     };
     let proj_cross = both.project_cross_features(&s_cross).unwrap();
-    assert_eq!(proj_cross.box_feats[0].dims(), &[2, 16, 4, 4]);
-    assert_eq!(proj_cross.cls_feats[2].dims(), &[2, 24, 1, 1]);
+    assert_eq!(
+        (proj_cross.box_feats[0].dims(), proj_cross.cls_feats[2].dims()),
+        (&[2, 16, 4, 4][..], &[2, 24, 1, 1][..])
+    );
 
     // Gradients flow into both CWD/CrossKD adapter parameters and projected features.
     let mut sum = proj_pyr[0].square().unwrap().mean_all().unwrap();
@@ -453,12 +447,7 @@ fn distill_adapters_init_projection_groups_and_namespaces() {
         sum = sum.add(&t.square().unwrap().mean_all().unwrap()).unwrap();
     }
     let g = sum.backward().unwrap();
-    for p in both.parameters() {
-        assert!(g.get(&p).is_some(), "every adapter param must receive gradients");
-    }
-    for f in &s_pyr {
-        assert!(g.get(f).is_some(), "input pyramid must receive gradients");
-    }
+    assert!(both.parameters().iter().chain(&s_pyr).all(|t| g.get(t).is_some()));
 
     // Empty when both None or only matching CrossKD.
     assert!(DistillAdapters::from_seed(None, None, 1).unwrap().is_none());
@@ -536,13 +525,10 @@ fn vfm_config_validation_and_serde() {
     }
 
     let json = serde_json::to_string(&DistillConfig::new("folo-s")).unwrap();
-    assert!(
-        !json.contains("vfm_dir") && !json.contains("vfm_gain") && !json.contains("vfm_p4_gain"),
-        "{json}"
-    );
+    assert!(["vfm_dir", "vfm_gain", "vfm_p4_gain"].iter().all(|f| !json.contains(f)), "{json}");
 
     let vfm_dir = Some("/data/vfm".into());
-    for bad in [
+    let mut bad = vec![
         DistillConfig { vfm_gain: 1.0, ..DistillConfig::new("folo-s") },
         DistillConfig { vfm_p4_gain: 0.5, ..DistillConfig::new("folo-s") },
         DistillConfig { vfm_p4_gain: 0.5, ..DistillConfig::default() },
@@ -553,17 +539,14 @@ fn vfm_config_validation_and_serde() {
         DistillConfig { cross_kd_gain: 0.5, ..standalone },
         DistillConfig { cwd_gain: 0.5, ..p4_only.clone() },
         DistillConfig { cross_kd_gain: 0.5, ..p4_only },
-    ] {
-        assert!(bad.validate().is_err(), "{bad:?}");
+    ];
+    for g in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
+        bad.extend([
+            DistillConfig { vfm_dir: vfm_dir.clone(), vfm_gain: g, ..Default::default() },
+            DistillConfig { vfm_dir: vfm_dir.clone(), vfm_p4_gain: g, ..Default::default() },
+        ]);
     }
-    for bad_g in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
-        for bad in [
-            DistillConfig { vfm_dir: vfm_dir.clone(), vfm_gain: bad_g, ..Default::default() },
-            DistillConfig { vfm_dir: vfm_dir.clone(), vfm_p4_gain: bad_g, ..Default::default() },
-        ] {
-            assert!(bad.validate().is_err(), "{bad:?}");
-        }
-    }
+    assert!(bad.iter().all(|b| b.validate().is_err()));
 }
 
 #[test]
@@ -602,21 +585,16 @@ fn vfm_cosine_loss_grad_check_properties_edge_cases_and_gpu_parity() {
         "aligned",
     );
 
-    let mut e0 = vec![0.0f32; b * c_v * h * w];
-    let mut e1 = vec![0.0f32; b * c_v * h * w];
-    let hw = h * w;
+    let (mut e0, mut e1, hw) = (vec![0.0f32; b * c_v * h * w], vec![0.0f32; b * c_v * h * w], h * w);
     for bi in 0..b {
-        for pos in 0..hw {
-            e0[(bi * c_v) * hw + pos] = 2.0;
-            e1[(bi * c_v + 1) * hw + pos] = 3.0;
-        }
+        e0[bi * c_v * hw..bi * c_v * hw + hw].fill(2.0);
+        e1[(bi * c_v + 1) * hw..(bi * c_v + 1) * hw + hw].fill(3.0);
     }
-    let t0 = Tensor::from_vec(e0, [b, c_v, h, w]).unwrap();
-    let t1 = Tensor::from_vec(e1, [b, c_v, h, w]).unwrap();
+    let (t0, t1) =
+        (Tensor::from_vec(e0, [b, c_v, h, w]).unwrap(), Tensor::from_vec(e1, [b, c_v, h, w]).unwrap());
     let l_orth = vfm_cosine_loss(&t0, &t1, &part_mask, 0.75).unwrap().item::<f32>().unwrap();
-    assert!((l_orth - 0.75 * b as f32).abs() < 1e-5, "orthogonal loss {l_orth}");
     let l_opp = vfm_cosine_loss(&t0.neg().unwrap(), &t0, &part_mask, 0.75).unwrap().item::<f32>().unwrap();
-    assert!((l_opp - 1.5 * b as f32).abs() < 1e-5, "opposite loss {l_opp}");
+    assert!((l_orth - 0.75 * b as f32).abs() < 1e-5 && (l_opp - 1.5 * b as f32).abs() < 1e-5);
 
     // Target and mask never receive gradients.
     let (p_req, t_req, m_req) = (trainable(&pred), trainable(&target), trainable(&part_mask));
@@ -686,20 +664,19 @@ fn vfm_cosine_loss_grad_check_properties_edge_cases_and_gpu_parity() {
 
     // 5. CPU vs GPU numerical parity (partial mask, empty mask, and NaN/Inf on masked cells).
     if let Some((dev, _ctx)) = hardware_gpu() {
+        let on_gpu = |t: &Tensor| t.to_device(dev).unwrap();
         for (name, p_in, t_in, mask) in [
             ("partial", &pred, &target, &part_mask),
             ("empty", &pred, &target, &zero_mask),
             ("empty_nan", &p_poison_all, &t_poison_all, &zero_mask),
             ("partial_masked_nan", &masked_p_base, &masked_t, &part_mask_nan),
         ] {
-            let (cpu_v, cpu_g) = run(p_in, t_in, mask);
-            let on_gpu = |t: &Tensor| t.to_device(dev).unwrap();
-            let (gpu_v, gpu_g) = run(&on_gpu(p_in), &on_gpu(t_in), &on_gpu(mask));
+            let ((cpu_v, cpu_g), (gpu_v, gpu_g)) =
+                (run(p_in, t_in, mask), run(&on_gpu(p_in), &on_gpu(t_in), &on_gpu(mask)));
             assert!(
-                gpu_v.is_finite() && (gpu_v - cpu_v).abs() < 1e-4,
-                "VFM GPU value mismatch ({name}): {gpu_v} vs {cpu_v}"
+                gpu_v.is_finite() && (gpu_v - cpu_v).abs() < 1e-4 && max_abs_diff(&gpu_g, &cpu_g) < 1e-4,
+                "{name}"
             );
-            assert!(max_abs_diff(&gpu_g, &cpu_g) < 1e-4, "VFM GPU grad mismatch ({name})");
         }
     }
 }
@@ -714,10 +691,9 @@ fn iou_distill_loss_properties_grad_check_stability_and_gpu_parity() {
     let weights = Tensor::rand_uniform([b, 1, a], 0.01, 0.99, &mut rng);
 
     // 1. Zero loss and zero grads when sigmoid(iou_raw_s) == iou_prob_t (within f32 rounding).
-    let z0 = Tensor::zeros([b, 1, a]).requires_grad_();
+    let (z0, s_eq) = (Tensor::zeros([b, 1, a]).requires_grad_(), trainable(&t_raw));
     let p_half = Tensor::from_vec(vec![0.5f32; b * a], [b, 1, a]).unwrap();
     assert_near_zero(iou_distill_loss(&z0, &p_half, &weights, tss, gain).unwrap(), &[z0], 1e-5, 1e-7, "z=0");
-    let s_eq = trainable(&t_raw);
     assert_near_zero(
         iou_distill_loss(&s_eq, &t_prob, &weights, tss, gain).unwrap(),
         &[s_eq],
@@ -726,7 +702,6 @@ fn iou_distill_loss_properties_grad_check_stability_and_gpu_parity() {
         "s=t",
     );
 
-    // 2. Strictly positive at mismatch, exact closed-form gradient, and zero grads on teacher/weights.
     let (s_req, p_req, w_req) = (trainable(&s_raw), trainable(&t_prob), trainable(&weights));
     let loss = iou_distill_loss(&s_req, &p_req, &w_req, tss, gain).unwrap();
     let val = loss.item::<f32>().unwrap();
@@ -737,56 +712,54 @@ fn iou_distill_loss_properties_grad_check_stability_and_gpu_parity() {
     let want_g: Vec<f32> = (0..b * a).map(|i| (b as f32) * gain * wv[i] * (ps[i] - pt[i]) / tss).collect();
     assert!(max_abs_diff(&f32v(g.get(&s_req).unwrap()), &want_g) < 1e-6);
 
-    // 3. Weight sensitivity: zero weights -> 0 loss/grads; 2x weights -> 2x loss/grads.
     let (s_zw, s_2w) = (trainable(&s_raw), trainable(&s_raw));
     assert_zero(iou_distill_loss(&s_zw, &t_prob, &Tensor::zeros([b, 1, a]), tss, gain).unwrap(), &[s_zw]);
     let l_2w = iou_distill_loss(&s_2w, &t_prob, &weights.mul_scalar(2.0).unwrap(), tss, gain).unwrap();
-    assert!((l_2w.item::<f32>().unwrap() - 2.0 * val).abs() < 1e-5);
     let want_2g: Vec<f32> = want_g.iter().map(|v| 2.0 * v).collect();
-    assert!(max_abs_diff(&f32v(l_2w.backward().unwrap().get(&s_2w).unwrap()), &want_2g) < 1e-5);
+    assert!(
+        (l_2w.item::<f32>().unwrap() - 2.0 * val).abs() < 1e-5
+            && max_abs_diff(&f32v(l_2w.backward().unwrap().get(&s_2w).unwrap()), &want_2g) < 1e-5
+    );
 
-    // 4. Extreme logits (±30.0): finite and numerically stable for both match and mismatch.
     let ext_s = Tensor::from_vec(vec![30.0f32, -30.0, 30.0, -30.0], [1, 1, 4]).unwrap().requires_grad_();
     let ext_t = Tensor::from_vec(vec![30.0f32, -30.0, -30.0, 30.0], [1, 1, 4]).unwrap().sigmoid().unwrap();
-    let ext_w = Tensor::from_vec(vec![1.0f32; 4], [1, 1, 4]).unwrap();
-    let l_ext = iou_distill_loss(&ext_s, &ext_t, &ext_w, 1.0, 1.0).unwrap();
-    let ext_val = l_ext.item::<f32>().unwrap();
-    assert!(ext_val.is_finite() && (ext_val - 60.0).abs() < 1e-3, "extreme loss={ext_val}");
+    let l_ext = iou_distill_loss(&ext_s, &ext_t, &Tensor::ones([1, 1, 4]), 1.0, 1.0).unwrap();
     let ext_g = f32v(l_ext.backward().unwrap().get(&ext_s).unwrap());
-    assert!(ext_g.iter().all(|v| v.is_finite()));
-    assert!(ext_g[0].abs() < 1e-6 && ext_g[1].abs() < 1e-6);
-    assert!((ext_g[2] - 1.0).abs() < 1e-6 && (ext_g[3] + 1.0).abs() < 1e-6);
+    assert!(
+        (l_ext.item::<f32>().unwrap() - 60.0).abs() < 1e-3
+            && ext_g.iter().all(|v| v.is_finite())
+            && ext_g[0].abs() < 1e-6
+            && ext_g[1].abs() < 1e-6
+            && (ext_g[2] - 1.0).abs() < 1e-6
+            && (ext_g[3] + 1.0).abs() < 1e-6
+    );
 
-    // 5. Finite-difference gradient check on CPU.
     check_grads(|v| iou_distill_loss(&v[0], &t_prob, &weights, tss, gain), std::slice::from_ref(&s_raw));
-
-    // 6. Disabled (`gain == 0.0`) yields exact 0 loss and 0 grads even with NaN/Inf logits.
     let p_s = poison_nan_inf(&[b, 1, a]);
     assert_zero(iou_distill_loss(&p_s, &t_prob, &weights, tss, 0.0).unwrap(), &[p_s]);
 
-    // 7. Validation errors.
-    for bad_g in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
-        assert!(iou_distill_loss(&s_raw, &t_prob, &weights, tss, bad_g).is_err());
+    for (s, p, w, g) in [
+        (&s_raw, &t_prob, &weights, -0.1),
+        (&s_raw, &t_prob, &weights, f32::NAN),
+        (&s_raw, &t_prob, &weights, f32::INFINITY),
+        (&s_raw, &t_prob, &weights, 1.1e6),
+        (&Tensor::zeros([b, 2, a]), &t_prob, &weights, gain),
+        (&s_raw, &Tensor::zeros([b, 1, a + 1]), &weights, gain),
+        (&s_raw, &t_prob, &Tensor::zeros([b, 1, a + 1]), gain),
+    ] {
+        assert!(iou_distill_loss(s, p, w, tss, g).is_err());
     }
-    assert!(iou_distill_loss(&Tensor::zeros([b, 2, a]), &t_prob, &weights, tss, gain).is_err());
-    assert!(iou_distill_loss(&s_raw, &Tensor::zeros([b, 1, a + 1]), &weights, tss, gain).is_err());
-    assert!(iou_distill_loss(&s_raw, &t_prob, &Tensor::zeros([b, 1, a + 1]), tss, gain).is_err());
 
-    // 8. CPU vs GPU numerical parity (forward + backward, plus F16 student input when supported).
     if let Some((dev, ctx)) = hardware_gpu() {
-        let gp = t_prob.to_device(dev).unwrap();
-        let gw = weights.to_device(dev).unwrap();
+        let (gp, gw) = (t_prob.to_device(dev).unwrap(), weights.to_device(dev).unwrap());
         for (dtype, tol) in [(DType::F32, 1e-4), (DType::F16, 2e-2)] {
             if dtype == DType::F16 && !ctx.caps().shader_f16 {
                 continue;
             }
             let gs = trainable(&s_raw.to_device(dev).unwrap().to_dtype(dtype).unwrap());
             let loss = iou_distill_loss(&gs, &gp, &gw, tss, gain).unwrap();
-            let got = loss.item::<f32>().unwrap();
-            assert!((got - val).abs() < tol, "GPU {dtype:?} value mismatch: {got} vs {val}");
-            let g = loss.backward().unwrap();
-            let grad = f32v(&g.get(&gs).unwrap().to_dtype(DType::F32).unwrap());
-            assert!(max_abs_diff(&grad, &want_g) < tol, "GPU {dtype:?} grad mismatch");
+            let grad = f32v(&loss.backward().unwrap().get(&gs).unwrap().to_dtype(DType::F32).unwrap());
+            assert!((loss.item::<f32>().unwrap() - val).abs() < tol && max_abs_diff(&grad, &want_g) < tol);
         }
     }
 }

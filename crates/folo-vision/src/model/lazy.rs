@@ -191,42 +191,36 @@ pub(crate) fn predict_candidates_cpu_levels(
         feats[2].dims()[2] * feats[2].dims()[3],
     ];
     let offsets = [0, hw[0], hw[0] + hw[1]];
+    let par_levels =
+        |f: &(dyn Fn(usize) -> Result<Vec<ImageCandidates>> + Sync)| -> Result<Vec<Vec<ImageCandidates>>> {
+            (0..3).into_par_iter().map(|l| with_no_grad(|| f(l))).collect()
+        };
     // Only o2o needs a global top-k. On o2m start the box branch as soon as its
     // level's scores are ready, without transposing candidate lists between stages.
-    if mode == HeadMode::O2m {
-        let boxed = (0..3)
+    let boxed = if mode == HeadMode::O2m {
+        par_levels(&|l| {
+            let mut found = class_level(l, &feats[l], cand_conf)?;
+            found.iter_mut().for_each(|img| filter_o2m(img, nms));
+            box_level(l, &feats[l], &found, offsets[l], wants, want_strides)
+        })?
+    } else {
+        let found: Vec<Vec<Vec<Found>>> = (0..3)
             .into_par_iter()
-            .map(|l| {
-                with_no_grad(|| {
-                    let mut found = class_level(l, &feats[l], cand_conf)?;
-                    for img in &mut found {
-                        filter_o2m(img, nms);
-                    }
-                    box_level(l, &feats[l], &found, offsets[l], wants, want_strides)
-                })
-            })
+            .map(|l| with_no_grad(|| class_level(l, &feats[l], cand_conf)))
             .collect::<Result<_>>()?;
-        return Ok(ImageCandidates::merge_levels(boxed, margin));
-    }
-    let found: Vec<Vec<Vec<Found>>> = (0..3)
-        .into_par_iter()
-        .map(|l| with_no_grad(|| class_level(l, &feats[l], cand_conf)))
-        .collect::<Result<_>>()?;
-    let mut need: [Vec<Vec<Found>>; 3] = Default::default();
-    let mut found: Vec<_> = found.into_iter().map(Vec::into_iter).collect();
-    for _ in 0..b {
-        let per_level = [0, 1, 2].map(|l| found[l].next().unwrap_or_default());
-        for (l, v) in needing_boxes(per_level, offsets, mode, nms).into_iter().enumerate() {
-            need[l].push(v);
+        let mut need: [Vec<Vec<Found>>; 3] = Default::default();
+        let mut found: Vec<_> = found.into_iter().map(Vec::into_iter).collect();
+        for _ in 0..b {
+            let per_level = [0, 1, 2].map(|l| found[l].next().unwrap_or_default());
+            for (l, v) in needing_boxes(per_level, offsets, mode, nms).into_iter().enumerate() {
+                need[l].push(v);
+            }
         }
-    }
-    if need.iter().all(|lv| lv.iter().all(Vec::is_empty)) {
-        return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
-    }
-    let boxed: Vec<Vec<ImageCandidates>> = (0..3)
-        .into_par_iter()
-        .map(|l| with_no_grad(|| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides)))
-        .collect::<Result<_>>()?;
+        if need.iter().all(|lv| lv.iter().all(Vec::is_empty)) {
+            return Ok(vec![ImageCandidates::empty(wants, want_strides); b]);
+        }
+        par_levels(&|l| box_level(l, &feats[l], &need[l], offsets[l], wants, want_strides))?
+    };
     Ok(ImageCandidates::merge_levels(boxed, margin))
 }
 
@@ -565,8 +559,7 @@ mod tests {
         let mut need = vec![(0..128).map(|j| (j, 0, 0.5)).collect::<Vec<_>>(); 2];
         need[1].pop(); // 255 sites: maximum serial GEMM batch for 64->64.
         let writer = out.weight.clone();
-        #[allow(deprecated)]
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let pool = crate::test_util::breadth_first_pool(1);
         let (tx, rx) = std::sync::mpsc::channel();
         pool.spawn(move || {
             let _g = no_grad();
@@ -719,11 +712,27 @@ mod tests {
     /// across a Winograd tile edge) of a rectangular input whose P5 map has odd sides, in two images with
     /// different anchors: the dense forward's boxes bit for bit, with every buffer the branch did not write
     /// poisoned to NaN.
+    fn box_bits(b: &crate::boxes::Xyxy) -> [u32; 4] {
+        [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits)
+    }
+
+    fn make_fused_n(rng: &mut Rng) -> FoloModel {
+        let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), rng).unwrap();
+        m.fuse().unwrap();
+        m
+    }
+
+    fn pts_need(pts: &[(usize, usize)], w: usize) -> Vec<Found> {
+        let mut v: Vec<u32> = pts.iter().map(|&(y, x)| (y * w + x) as u32).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.into_iter().map(|j| (j, 0, 1.0)).collect()
+    }
+
     #[test]
     fn isolated_sites_get_the_dense_boxes() {
         folo_core::cpu::poison_uninit(true);
-        let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut Rng::seed(21)).unwrap();
-        m.fuse().unwrap();
+        let m = make_fused_n(&mut Rng::seed(21));
         let x = Tensor::rand_uniform([2, 3, 352, 160], 0.0, 1.0, &mut Rng::seed(22));
         let _g = no_grad();
         let out = m.forward(&x).unwrap();
@@ -736,27 +745,22 @@ mod tests {
                 [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1), (0, w / 2), (h / 2, 0), (h - 1, w / 2)];
             let second =
                 [(h / 2, w - 1), (1, 1), (2, 3), (3, 2), (h - 2, w - 2), (h / 2, w / 2), (h / 2 + 1, w / 2)];
-            let need: Vec<Vec<Found>> = [&first[..], &second[..]]
-                .iter()
-                .map(|pts| {
-                    let mut v: Vec<u32> = pts.iter().map(|&(y, x)| (y * w + x) as u32).collect();
-                    v.sort_unstable();
-                    v.dedup();
-                    v.into_iter().map(|j| (j, 0, 1.0)).collect()
-                })
-                .collect();
+            let need = vec![pts_need(&first, w), pts_need(&second, w)];
             let got = m
                 .boxes_at(&m.head.levels[l], &feats[l], &need, lv.start, DflWants::default(), false)
                 .unwrap();
             for (i, (g, n)) in got.iter().zip(&need).enumerate() {
-                assert_eq!(g.cands.len(), n.len());
-                assert_eq!(g.precisions, None);
-                assert_eq!(g.entropies, None);
-                assert_eq!(g.strides, None);
+                assert_eq!(
+                    (g.cands.len(), &g.precisions, &g.entropies, &g.strides),
+                    (n.len(), &None, &None, &None)
+                );
                 for c in &g.cands {
-                    let want = dense[i][c.anchor as usize];
-                    let bits = |b: &crate::boxes::Xyxy| [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
-                    assert_eq!(bits(&c.bbox), bits(&want), "level {l}, image {i}, anchor {}", c.anchor);
+                    assert_eq!(
+                        box_bits(&c.bbox),
+                        box_bits(&dense[i][c.anchor as usize]),
+                        "level {l}, image {i}, anchor {}",
+                        c.anchor
+                    );
                 }
             }
         }
@@ -772,13 +776,11 @@ mod tests {
         label: &str,
     ) {
         let lv = &anchors.levels[level];
-        let need: Vec<Vec<Found>> =
-            vec![pts.iter().map(|&(y, x)| ((y * lv.width + x) as u32, 0, 1.0)).collect()];
+        let need = vec![pts_need(pts, lv.width)];
         let dense_raw = m.head.levels[level].box_branch.forward(feat).unwrap();
         let got =
             m.boxes_at(&m.head.levels[level], feat, &need, lv.start, DflWants::default(), false).unwrap();
         assert_eq!(got[0].cands.len(), pts.len());
-        let bits = |b: &crate::boxes::Xyxy| [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
         let (hw, rm) = (lv.height * lv.width, m.head.reg_max);
         dense_raw
             .with_f32_slice(|rg| {
@@ -792,7 +794,7 @@ mod tests {
                         anchors.strides[k],
                         DflWants::default(),
                     );
-                    assert_eq!(bits(&c.bbox), bits(&want), "{label} anchor {k}");
+                    assert_eq!(box_bits(&c.bbox), box_bits(&want), "{label} anchor {k}");
                 }
             })
             .unwrap();
@@ -804,21 +806,15 @@ mod tests {
     #[test]
     fn mixed_f2_conv0_f4_conv1_sites_match_dense_under_poison() {
         use crate::model::blocks::Init;
-
         folo_core::cpu::poison_uninit(true);
         let mut rng = Rng::seed(31);
-        let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut rng).unwrap();
-        m.fuse().unwrap();
+        let mut m = make_fused_n(&mut rng);
         let anchors = m.anchors(320, 320);
         let (h, w) = (anchors.levels[0].height, anchors.levels[0].width);
-        assert_eq!((h, w), (40, 40));
-        assert_eq!(m.head.levels[0].box_branch.conv1.conv.config().in_channels, 64);
-        assert_eq!(m.head.levels[0].box_branch.conv1.conv.config().out_channels, 64);
-        // Isolated sites covering tile corners, tile interior, borders and adjacent tile boundaries.
+        let c1 = m.head.levels[0].box_branch.conv1.conv.config();
+        assert_eq!((h, w, c1.in_channels, c1.out_channels), (40, 40, 64, 64));
         let pts = [(0, 0), (4, 4), (5, 5), (7, 7), (16, 20), (23, 19), (39, 39)];
         let _g = no_grad();
-        // `c_in = 8` puts `conv0` on direct conv; `c_in = 16` puts `conv0` on F(2×2) (`16*64 < 2048`,
-        // `tiles = 100 < 200`); in both cases `conv1` (`64->64` at `40×40`) runs F(4×4).
         for c_in in [8usize, 16] {
             let mut conv0 = Init::new(&mut rng).conv(c_in, 64, 3, 1);
             conv0.fuse_().unwrap();
@@ -834,22 +830,19 @@ mod tests {
     #[test]
     fn p5_20x20_f4_sites_match_dense_under_poison() {
         use crate::model::blocks::Init;
-
         folo_core::cpu::poison_uninit(true);
         let mut rng = Rng::seed(47);
         let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), &mut rng).unwrap();
         let mut init = Init::new(&mut rng);
-        let c_mid = 128;
-        m.head.levels[2].box_branch.conv0 = init.conv(64, c_mid, 3, 1);
-        m.head.levels[2].box_branch.conv1 = init.conv(c_mid, 64, 3, 1);
+        m.head.levels[2].box_branch.conv0 = init.conv(64, 128, 3, 1);
+        m.head.levels[2].box_branch.conv1 = init.conv(128, 64, 3, 1);
         m.fuse().unwrap();
         let anchors = m.anchors(640, 640);
         let (h, w) = (anchors.levels[2].height, anchors.levels[2].width);
         assert_eq!((h, w), (20, 20));
-        assert!(folo_core::cpu::uses_winograd4_3x3(c_mid, 64, h, w));
+        assert!(folo_core::cpu::uses_winograd4_3x3(128, 64, h, w));
         let pts = [(0, 0), (3, 3), (4, 4), (7, 8), (11, 12), (16, 16), (19, 19)];
-        let need: Vec<Vec<Found>> = vec![pts.iter().map(|&(y, x)| ((y * w + x) as u32, 0, 1.0)).collect()];
-        assert!(build_sparse_sites_and_field(&need, 1, h, w, 4).unwrap().is_some());
+        assert!(build_sparse_sites_and_field(&[pts_need(&pts, w)], 1, h, w, 4).unwrap().is_some());
         let _g = no_grad();
         let feat = Tensor::rand_uniform([1, 64, h, w], -1.0, 1.0, &mut rng);
         check_sites_match_dense(&m, 2, &feat, &anchors, &pts, "P5 20x20 F(4x4)");

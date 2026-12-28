@@ -1,16 +1,11 @@
 //! Automatic device and model profiler that measures `fast`, `balanced`, and `accurate` presets
 //! on the actual hardware and checkpoint to recommend the best feasible preset for a latency budget.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
-
 use folo_api::{ImageSize, InferencePreset, InferenceProfileReport, InferenceTask, PresetProfileEntry};
 use folo_data::Image;
 
-use crate::error::{Error, Result};
+use crate::Instant;
+use crate::error::Result;
 use crate::model::Detector;
 use crate::predict::{Precision, Predictor, ProfileGuard};
 
@@ -59,17 +54,14 @@ fn validate_selection(
     override_preset: Option<InferencePreset>,
     task: InferenceTask,
 ) -> Result<()> {
-    if let Some(b) = budget_ms
-        && (!b.is_finite() || b <= 0.0)
-    {
-        return Err(Error::Config(format!("budget_ms must be finite and > 0, got {b}")));
+    if let Some(b) = budget_ms {
+        config_error_if!(!b.is_finite() || b <= 0.0, "budget_ms must be finite and > 0, got {b}");
     }
-    if override_preset == Some(InferencePreset::Unknown) {
-        return Err(Error::Config("unknown override_preset (expected fast, balanced, or accurate)".into()));
-    }
-    if task == InferenceTask::Unknown {
-        return Err(Error::Config("unknown inference task (expected predict or val)".into()));
-    }
+    config_error_if!(
+        override_preset == Some(InferencePreset::Unknown),
+        "unknown override_preset (expected fast, balanced, or accurate)"
+    );
+    config_error_if!(task == InferenceTask::Unknown, "unknown inference task (expected predict or val)");
     Ok(())
 }
 
@@ -77,15 +69,14 @@ impl ProfileConfig {
     /// Validate profiling parameters before touching hardware.
     pub fn validate(&self) -> Result<()> {
         validate_selection(self.budget_ms, self.override_preset, self.task)?;
-        if let Some(w) = self.warmup
-            && w > MAX_PROFILE_WARMUP
-        {
-            return Err(Error::Config(format!("warmup must be <= {MAX_PROFILE_WARMUP}, got {w}")));
+        if let Some(w) = self.warmup {
+            config_error_if!(w > MAX_PROFILE_WARMUP, "warmup must be <= {MAX_PROFILE_WARMUP}, got {w}");
         }
-        if let Some(r) = self.repeats
-            && (r == 0 || r > MAX_PROFILE_REPEATS)
-        {
-            return Err(Error::Config(format!("repeats must be in 1..={MAX_PROFILE_REPEATS}, got {r}")));
+        if let Some(r) = self.repeats {
+            config_error_if!(
+                r == 0 || r > MAX_PROFILE_REPEATS,
+                "repeats must be in 1..={MAX_PROFILE_REPEATS}, got {r}"
+            );
         }
         config_error_if!(
             self.overrides.multi_view != MultiViewMode::SinglePass,
@@ -362,10 +353,14 @@ pub fn recommend_profile(
             resolved[idx].task,
             meta.task
         );
-        validate_timing_slice(want, "total_ms", &samples[idx].total_ms, true)?;
-        validate_timing_slice(want, "preprocess_ms", &samples[idx].preprocess_ms, false)?;
-        validate_timing_slice(want, "inference_ms", &samples[idx].inference_ms, false)?;
-        validate_timing_slice(want, "postprocess_ms", &samples[idx].postprocess_ms, false)?;
+        for (field, vals, req) in [
+            ("total_ms", &samples[idx].total_ms, true),
+            ("preprocess_ms", &samples[idx].preprocess_ms, false),
+            ("inference_ms", &samples[idx].inference_ms, false),
+            ("postprocess_ms", &samples[idx].postprocess_ms, false),
+        ] {
+            validate_timing_slice(want, field, vals, req)?;
+        }
     }
 
     let entries: [_; 3] = std::array::from_fn(|i| summarize_samples(&resolved[i], &samples[i], budget_ms));
@@ -525,15 +520,12 @@ pub fn profile_predictor_while(
 ) -> Result<Option<InferenceProfileReport>> {
     cfg.validate()?;
     if let Some(imgs) = probe_images {
-        if imgs.is_empty() {
-            return Err(Error::Config("profile_predictor: probe_images must not be empty".into()));
-        }
+        config_error_if!(imgs.is_empty(), "profile_predictor: probe_images must not be empty");
         for img in imgs {
-            if img.width == 0 || img.height == 0 {
-                return Err(Error::Config(
-                    "profile_predictor: probe image must have positive dimensions".into(),
-                ));
-            }
+            config_error_if!(
+                img.width == 0 || img.height == 0,
+                "profile_predictor: probe image must have positive dimensions"
+            );
             let expected =
                 (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(3));
             config_error_if!(

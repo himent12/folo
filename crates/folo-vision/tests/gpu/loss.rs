@@ -176,33 +176,9 @@ pub(crate) fn gpu_loss_settings(
     cfg: &LossConfig,
     cls_loss: folo_gpu::detect::ClsLossKind,
 ) -> folo_gpu::detect::LossSettings {
-    folo_gpu::detect::LossSettings {
-        reg_max: cfg.reg_max,
-        gains: [cfg.box_gain, cfg.cls_gain, cfg.dfl_gain],
-        mal_gamma: cfg.mal_gamma,
-        cls_loss,
-        vfl_alpha: cfg.vfl_alpha,
-        vfl_gamma: cfg.vfl_gamma,
-        qfl_beta: cfg.qfl_beta,
-        nwd_weight: cfg.nwd_weight,
-        box_loss: folo_gpu::detect::BoxLossKind::Ciou,
-        rpiou_beta: cfg.rpiou_beta,
-        rpiou_kappa: cfg.rpiou_kappa,
-        rpiou_delta: cfg.rpiou_delta,
-        dfl_ot_weight: cfg.dfl_ot_weight,
-        dfl_crps_weight: cfg.dfl_crps_weight,
-        tal: folo_gpu::detect::TalSettings {
-            topk: cfg.tal.topk,
-            topk2: cfg.tal.topk2,
-            alpha: cfg.tal.alpha,
-            beta: cfg.tal.beta,
-            eps: cfg.tal.eps,
-            min_box_size: cfg.tal.min_box_size,
-            eps_free: cfg.tal.eps_free,
-            nwd_weight: cfg.tal.nwd_weight,
-            stal_min_px: cfg.tal.stal_min_px,
-        },
-    }
+    let mut s = folo_vision::loss::device_loss_settings(&LossConfig { box_loss: BoxLossKind::Ciou, ..*cfg });
+    s.cls_loss = cls_loss;
+    s
 }
 
 /// Collect host box coordinates for the GPU ground-truth views.
@@ -299,12 +275,10 @@ fn gpu_assigner_and_loss_variants_match_host() {
 
 #[test]
 fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
-    let (dev, _lock) = gpu!();
-    let cfg = LossConfig::default();
+    let ((dev, _lock), cfg) = (gpu!(), LossConfig::default());
 
     // 1. Empty batch, non-finite inputs, stats buffer isolation, host fallback (reg_max=33)
-    let (anc, bx, cx, tgts) = case(21, 96, 2);
-    let empty = vec![ImageTargets::default(); 4];
+    let ((anc, bx, cx, tgts), empty) = (case(21, 96, 2), vec![ImageTargets::default(); 4]);
     let want0 = detection_loss_host(&bx, &cx, &anc, &empty, &cfg).unwrap();
     let cd0 = on_dev(&cx, dev).requires_grad_();
     let got0 = detection_loss(&on_dev(&bx, dev), &cd0, &anc, &empty, &cfg).unwrap();
@@ -333,13 +307,8 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
     );
 
     let (bd, cd) = (on_dev(&bx, dev).requires_grad_(), on_dev(&cx, dev).requires_grad_());
-    let boxes: Vec<Vec<[f32; 4]>> =
-        tgts.iter().map(|t| t.boxes.iter().copied().map(Xyxy::to_array).collect()).collect();
-    let gts: Vec<_> = boxes
-        .iter()
-        .zip(&tgts)
-        .map(|(b, t)| folo_gpu::detect::ImageGt { boxes: b, labels: &t.labels, ..Default::default() })
-        .collect();
+    let boxes = gpu_gts_boxes(&tgts);
+    let gts = to_gpu_gts(&boxes, &tgts);
     let at = folo_gpu::detect::AnchorTable { points: &anc.points, strides: &anc.strides };
     let s = gpu_loss_settings(&cfg, folo_gpu::detect::ClsLossKind::Bce);
     let grads = |mut_s: bool| {
@@ -352,41 +321,36 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
     };
     assert_eq!(grads(false), grads(true));
 
-    let anc64 = make_anchors(64, 64, &[8, 16, 32], 0.5);
-    let mut rng = Rng::seed(51);
-    let cfg33 = LossConfig { reg_max: 33, ..cfg };
-    let (bx33, cx33) = (
-        on_dev(&Tensor::randn([1, 4 * 33, anc64.len()], 0., 1., &mut rng), dev),
-        on_dev(&Tensor::rand_uniform([1, 2, anc64.len()], -4., 1., &mut rng), dev),
-    );
+    let (anc64, mut rng, cfg33) =
+        (make_anchors(64, 64, &[8, 16, 32], 0.5), Rng::seed(51), LossConfig { reg_max: 33, ..cfg });
+    let bx33 = on_dev(&Tensor::randn([1, 4 * 33, anc64.len()], 0., 1., &mut rng), dev);
+    let cx33 = on_dev(&Tensor::rand_uniform([1, 2, anc64.len()], -4., 1., &mut rng), dev);
+    let gt33 = single_gt(8., 10., 40., 50.);
     assert!(
         !device_loss_supported(&bx33, &cfg33)
-            && detection_loss(&bx33, &cx33, &anc64, &single_gt(8., 10., 40., 50.), &cfg33)
-                .unwrap()
-                .total_value
-                == detection_loss_host(&bx33, &cx33, &anc64, &single_gt(8., 10., 40., 50.), &cfg33)
-                    .unwrap()
-                    .total_value
+            && detection_loss(&bx33, &cx33, &anc64, &gt33, &cfg33).unwrap().total_value
+                == detection_loss_host(&bx33, &cx33, &anc64, &gt33, &cfg33).unwrap().total_value
     );
 
     // 2. S-AEIoU dominant-bin Jacobian + CIoU zero-width / inverted GT + extreme params + invalid VFL+MAL
+    let dom_cfg = LossConfig {
+        reg_max: 4,
+        box_loss: BoxLossKind::Saeiou,
+        rpiou_beta: 0.5,
+        rpiou_kappa: 2.0,
+        rpiou_delta: 0.5,
+        box_gain: 1e38,
+        cls_gain: 0.,
+        dfl_gain: 0.,
+        ..cfg
+    };
     let r_dom = run_parity(
         dev,
         &single_anchor([2.5, 2.5], 1.0),
         &side_pattern(&[-89., 0., -1000., -1000.], 1),
         &Tensor::zeros([1, 1, 1]),
         &single_gt(1.25, 1.25, 3.75, 3.75),
-        &LossConfig {
-            reg_max: 4,
-            box_loss: BoxLossKind::Saeiou,
-            rpiou_beta: 0.5,
-            rpiou_kappa: 2.0,
-            rpiou_delta: 0.5,
-            box_gain: 1e38,
-            cls_gain: 0.,
-            dfl_gain: 0.,
-            ..cfg
-        },
+        &dom_cfg,
     );
     for side in 0..4 {
         let ((c0, c1), (u0, u1)) = (
@@ -438,8 +402,10 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
         Tensor::rand_uniform([1, 64, anc32.len()], -1., 2., &mut rng),
         Tensor::rand_uniform([1, 2, anc32.len()], -2., 1., &mut rng),
     );
-    let saeiou = LossConfig { box_loss: BoxLossKind::Saeiou, ..cfg };
-    let opts = ParityOpts { check_asg: false, check_cls: false, ..MATH_OPTS };
+    let (saeiou, opts) = (
+        LossConfig { box_loss: BoxLossKind::Saeiou, ..cfg },
+        ParityOpts { check_asg: false, check_cls: false, ..MATH_OPTS },
+    );
     for (tag, c, g) in [
         ("delta_max", LossConfig { rpiou_delta: f32::MAX, ..saeiou }, single_gt(2., 2., 26., 26.)),
         ("thin", saeiou, single_gt(0., 3.2, 1.6e7, 4.8)),
@@ -452,13 +418,17 @@ fn gpu_loss_edge_cases_fallback_jacobians_and_validation() {
         assert!(check_parity(dev, &anc32, (&bx32, &cx32), &g, &c, opts, tag).want.num_fg > 0);
     }
     let at32 = folo_gpu::detect::AnchorTable { points: &anc32.points, strides: &anc32.strides };
+    let gt32 =
+        [folo_gpu::detect::ImageGt { boxes: &[[2., 2., 26., 26.]], labels: &[0], ..Default::default() }];
+    let vfl_mal =
+        gpu_loss_settings(&LossConfig { mal_gamma: 1.0, ..cfg }, folo_gpu::detect::ClsLossKind::Vfl);
     assert!(
         folo_gpu::detect::detection_loss_with_assignment(
             &on_dev(&bx32, dev),
             &on_dev(&cx32, dev),
             &at32,
-            &[folo_gpu::detect::ImageGt { boxes: &[[2., 2., 26., 26.]], labels: &[0], ..Default::default() }],
-            &gpu_loss_settings(&LossConfig { mal_gamma: 1.0, ..cfg }, folo_gpu::detect::ClsLossKind::Vfl)
+            &gt32,
+            &vfl_mal
         )
         .is_err()
     );

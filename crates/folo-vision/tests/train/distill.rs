@@ -155,13 +155,9 @@ fn distill_no_teacher_baseline_determinism_resume_and_validation() {
         &dir_b,
         "distill resume",
     );
-    assert!(log_messages(&log_b2).iter().any(|l| l.contains("distilling from")));
-    let stored = folo_nn::io::ModelFile::open(dir_b.join("weights/last.folo"))
-        .unwrap()
-        .checkpoint()
-        .unwrap()
-        .train
-        .clone();
+    assert_has_log(&log_messages(&log_b2), &["distilling from"]);
+    let stored =
+        ModelFile::open(dir_b.join("weights/last.folo")).unwrap().checkpoint().unwrap().train.clone();
     assert_eq!(
         (stored["distill"]["teacher"].as_str(), stored["distill"]["dfl_gain"].as_f64()),
         (Some(teacher.as_str()), Some(1.5))
@@ -176,10 +172,8 @@ fn distill_no_teacher_baseline_determinism_resume_and_validation() {
     std::fs::write(&ckpt, &saved).unwrap();
     let (mut r_on, log_on) = resume_with(&run_on, data(), DistillConfig::new(&teacher), None);
     r_on.run().unwrap();
-    assert!(
-        weights_hash(&r_on) != weights_hash(&r_plain)
-            && log_messages(&log_on).iter().any(|l| l.starts_with("epoch 2: distillation cls"))
-    );
+    assert_ne!(weights_hash(&r_on), weights_hash(&r_plain));
+    assert_has_log(&log_messages(&log_on), &["epoch 2: distillation cls"]);
 
     // 4. Validation errors + refusing own checkpoint
     let three = teacher_file(&dir, 3, 9);
@@ -195,19 +189,26 @@ fn distill_no_teacher_baseline_determinism_resume_and_validation() {
     }
     let own_dir = dir.join("own");
     std::fs::create_dir_all(own_dir.join("weights")).unwrap();
-    std::fs::copy(&teacher, own_dir.join("weights/last.folo")).unwrap();
-    let own = |p: &Path| {
-        Trainer::new(with_teacher(micro(1), &p.to_string_lossy()), data(), train_opts(Some(&own_dir)).0)
-    };
-    assert_rejected(own(&own_dir.join("weights/last.folo")), "this run's own checkpoint");
-    std::fs::remove_file(&teacher).unwrap();
-    let missing = Trainer::resume(
-        dir_a.join("weights/last.folo"),
-        data(),
-        train_opts(None).0,
-        ResumeOverrides::default(),
+    let own_ckpt = own_dir.join("weights/last.folo");
+    std::fs::copy(&teacher, &own_ckpt).unwrap();
+    assert_rejected(
+        Trainer::new(
+            with_teacher(micro(1), &own_ckpt.to_string_lossy()),
+            data(),
+            train_opts(Some(&own_dir)).0,
+        ),
+        "this run's own checkpoint",
     );
-    assert_rejected(missing, "does not exist");
+    std::fs::remove_file(&teacher).unwrap();
+    assert_rejected(
+        Trainer::resume(
+            dir_a.join("weights/last.folo"),
+            data(),
+            train_opts(None).0,
+            ResumeOverrides::default(),
+        ),
+        "does not exist",
+    );
 }
 
 #[test]
@@ -292,17 +293,21 @@ fn adapter_names(ckpt: &Path) -> Vec<String> {
     names
 }
 
+fn assert_has_log(msgs: &[String], needles: &[&str]) {
+    assert!(msgs.iter().any(|l| needles.iter().all(|n| l.contains(n))), "missing {needles:?} in {msgs:?}");
+}
+
 #[test]
 fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
     let dir = TestDir::new("distill-cwd-cross");
-    // Flagship large teacher (`folo2-l`: c_box=64, c_cls=128, neck=[256, 512, 512])
-    // distilling into nano student (`folo2-n`: c_box=32, c_cls=64, neck=[64, 128, 192]).
     let teacher_l = fused_teacher(&dir, "l", 101, false);
     let tiny_data = synth_train_data(&shapes_cfg(2, 1, 64, 13, &["circle", "square"]));
-    let mut distill = DistillConfig::new(&teacher_l);
-    distill.cwd_gain = 0.75;
-    distill.cwd_temperature = 3.5;
-    distill.cross_kd_gain = 0.5;
+    let distill = DistillConfig {
+        cwd_gain: 0.75,
+        cwd_temperature: 3.5,
+        cross_kd_gain: 0.5,
+        ..DistillConfig::new(&teacher_l)
+    };
     let cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, distill: Some(distill), ..micro_v2(2) };
 
     let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
@@ -314,15 +319,10 @@ fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
         "folo2-l -> folo2-n CWD + cross-scale CrossKD",
         |ad| assert!(ad.has_cwd() && ad.has_cross_kd()),
     );
-    assert!(
-        msgs_a
-            .iter()
-            .any(|l| l.contains("cwd_gain 0.75 (T=3.5)") && l.contains("cross_kd_gain 0.5 (1x1 adapted)"))
-    );
-    assert!(msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation cls") && l.contains("cwd ")));
-    assert!(msgs_b.iter().any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd ")));
+    assert_has_log(&msgs_a, &["cwd_gain 0.75 (T=3.5)", "cross_kd_gain 0.5 (1x1 adapted)"]);
+    assert_has_log(&msgs_a, &["epoch 1: distillation cls", "cwd "]);
+    assert_has_log(&msgs_b, &["epoch 2: distillation cls", "cwd "]);
 
-    // Checkpoint persists distill_adapter.* tensors, NEVER ema.distill_adapter.*.
     let ckpt = dir_a.join("weights/last.folo");
     let names = adapter_names(&ckpt);
     for prefix in ["distill_adapter.cwd.", "distill_adapter.cross_box.", "distill_adapter.cross_cls."] {
@@ -395,36 +395,25 @@ fn folo_v1_compact_student_cross_kd_from_v2_teacher_resume_and_zero_export_cost(
 #[test]
 fn multi_teacher_ensemble_training_and_cwd_resume_override() {
     let dir = TestDir::new("distill-ensemble");
-    let t1 = fused_teacher(&dir, "n", 201, false);
-    let t2 = fused_teacher(&dir, "s", 202, false);
-    let ens_spec = format!("{t1},{t2}");
-
+    let (t1, t2) = (fused_teacher(&dir, "n", 201, false), fused_teacher(&dir, "s", 202, false));
     let (h1, _) = train(with_teacher(micro_v2(1), &t1));
     let (h2, _) = train(with_teacher(micro_v2(1), &t2));
-    let mut ens_d = DistillConfig::new(&ens_spec);
-    ens_d.cwd_gain = 0.5;
-    let ens_cfg = TrainConfig { distill: Some(ens_d), ..micro_v2(1) };
+    let ens_cfg = TrainConfig {
+        distill: Some(DistillConfig { cwd_gain: 0.5, ..DistillConfig::new(format!("{t1},{t2}")) }),
+        ..micro_v2(1)
+    };
     let (h_ens_a, log_ens) = train(ens_cfg.clone());
-    let (h_ens_b, _) = train(ens_cfg);
-    assert_eq!(h_ens_a, h_ens_b, "multi-teacher ensemble training must be deterministic");
-    assert_ne!(h_ens_a, h1);
-    assert_ne!(h_ens_a, h2);
-    assert!(log_ens.iter().any(|l| l.contains("2-teacher ensemble")));
-    assert!(log_ens.iter().any(|l| l.contains("CWD target primary teacher 0")));
+    assert!(h_ens_a == train(ens_cfg).0 && h_ens_a != h1 && h_ens_a != h2);
+    assert_has_log(&log_ens, &["2-teacher ensemble"]);
+    assert_has_log(&log_ens, &["CWD target primary teacher 0"]);
 
-    // Turning CWD + CrossKD ON at resume from a non-distilled checkpoint attaches adapters cleanly.
     let run_dir = dir.join("resume-enable-cwd");
     stop_at_one(&run_dir, micro_v2(2), data());
-    let mut ov = DistillConfig::new(&t2);
-    ov.cwd_gain = 0.5;
-    ov.cross_kd_gain = 0.25;
+    let ov = DistillConfig { cwd_gain: 0.5, cross_kd_gain: 0.25, ..DistillConfig::new(&t2) };
     let (mut resumed, log) = resume_with(&run_dir, data(), ov, None);
     assert!(resumed.distill_adapters().is_some_and(|a| a.has_cwd() && !a.has_cross_kd()));
-    let summary = resumed.run().unwrap();
-    assert_eq!(summary.epochs_completed, 2);
-    assert!(
-        log_messages(&log).iter().any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd "))
-    );
+    assert_eq!(resumed.run().unwrap().epochs_completed, 2);
+    assert_has_log(&log_messages(&log), &["epoch 2: distillation cls", "cwd "]);
 }
 
 fn vfm_data(dir: &TestDir, seed: u64) -> (TrainData, Vec<String>) {
@@ -455,28 +444,21 @@ fn folo2_vfm_standalone_and_combined_kd_resume_and_zero_export_cost() {
     let dir = TestDir::new("distill-vfm");
     let (disk_data, files) = vfm_data(&dir, 31);
     let vfm_spec = vfm_bank(&dir, 12, &files);
-    // 1. Standalone VFM KD WITHOUT a detector teacher (`teacher == ""`): bit-exact resume + adapter updates.
+    let base_b2 = |epochs| TrainConfig { batch: 2, nbs: 2, workers: 0, ..micro_v2(epochs) };
     let vfm_cfg = TrainConfig {
-        batch: 2,
-        nbs: 2,
         workers: 2,
         distill: Some(DistillConfig::new_vfm(vfm_spec.clone(), 1.0)),
-        ..micro_v2(2)
+        ..base_b2(2)
     };
     let (dir_a, dir_b) = (dir.join("vfm-a"), dir.join("vfm-b"));
     let (msgs_a, msgs_b) =
         check_adapter_resume(vfm_cfg, &disk_data, &dir_a, &dir_b, "standalone VFM P5 KD", |ad| {
             assert!(ad.has_vfm() && !ad.has_cwd() && !ad.has_cross_kd())
         });
-    assert!(
-        msgs_a.iter().any(
-            |l| l.contains("VFM dense feature distillation") && l.contains("matched 3/4 training images")
-        )
-    );
+    assert_has_log(&msgs_a, &["VFM dense feature distillation", "matched 3/4 training images"]);
     assert!(msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation vfm ") && !l.contains(" cls ")));
-    assert!(msgs_b.iter().any(|l| l.starts_with("epoch 2: distillation vfm ")));
+    assert_has_log(&msgs_b, &["epoch 2: distillation vfm "]);
 
-    // Checkpoint persists `distill_adapter.vfm_p5.*` and NEVER `ema.distill_adapter.*`; exports strip it completely.
     let ckpt = dir_a.join("weights/last.folo");
     let names = adapter_names(&ckpt);
     for name in ["distill_adapter.vfm_p5.weight", "distill_adapter.vfm_p5.bias"] {
@@ -484,77 +466,60 @@ fn folo2_vfm_standalone_and_combined_kd_resume_and_zero_export_cost() {
     }
     check_exports(&ckpt, true, 99);
 
-    // 2. Standalone VFM with MuSGD differs from no-distill baseline.
-    let plain_musgd_cfg = TrainConfig {
-        batch: 2,
-        nbs: 2,
-        workers: 0,
-        optimizer: OptimizerChoice::Musgd,
-        lr0: 0.01,
-        ..micro_v2(1)
+    let run_disk = |cfg| {
+        let mut t = Trainer::new(cfg, disk_data.clone(), TrainOptions::default()).unwrap();
+        t.run().unwrap();
+        weights_hash(&t)
     };
-    let vfm_musgd_cfg = TrainConfig {
-        distill: Some(DistillConfig::new_vfm(vfm_spec.clone(), 1.0)),
-        ..plain_musgd_cfg.clone()
-    };
-    let mut t_plain = Trainer::new(plain_musgd_cfg, disk_data.clone(), TrainOptions::default()).unwrap();
-    t_plain.run().unwrap();
-    let mut t_vfm_m = Trainer::new(vfm_musgd_cfg, disk_data.clone(), TrainOptions::default()).unwrap();
-    t_vfm_m.run().unwrap();
-    assert_ne!(weights_hash(&t_plain), weights_hash(&t_vfm_m));
+    let plain_musgd_cfg = TrainConfig { optimizer: OptimizerChoice::Musgd, lr0: 0.01, ..base_b2(1) };
+    assert_ne!(
+        run_disk(plain_musgd_cfg.clone()),
+        run_disk(TrainConfig {
+            distill: Some(DistillConfig::new_vfm(vfm_spec.clone(), 1.0)),
+            ..plain_musgd_cfg
+        })
+    );
 
-    // 3. Combined `--teacher` (CWD) + `--vfm-dir` (VFM P5) training & bit-exact resume.
     let teacher_s = fused_teacher(&dir, "s", 303, false);
-    let mut comb_d = DistillConfig::new(&teacher_s);
-    comb_d.cwd_gain = 0.5;
-    comb_d.vfm_dir = Some(vfm_spec.clone());
-    comb_d.vfm_gain = 1.0;
-    let comb_cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, distill: Some(comb_d), ..micro_v2(2) };
+    let comb_d = DistillConfig {
+        cwd_gain: 0.5,
+        vfm_dir: Some(vfm_spec.clone()),
+        vfm_gain: 1.0,
+        ..DistillConfig::new(&teacher_s)
+    };
     let (log_comb, _) = run_and_assert_resume_bit_exact_with(
-        comb_cfg,
+        TrainConfig { distill: Some(comb_d), ..base_b2(2) },
         &disk_data,
         &dir.join("comb-a"),
         &dir.join("comb-b"),
         "combined CWD + VFM P5 KD",
-        |t| {
-            let ad = t.distill_adapters().expect("cwd + vfm adapters attached");
-            assert!(ad.has_cwd() && ad.has_vfm());
-        },
+        |t| assert!(t.distill_adapters().is_some_and(|ad| ad.has_cwd() && ad.has_vfm())),
         |_| {},
     );
-    let comb_msgs = log_messages(&log_comb);
-    assert!(
-        comb_msgs
-            .iter()
-            .any(|l| l.starts_with("epoch 1: distillation cls") && l.contains("cwd ") && l.contains("vfm "))
-    );
+    assert_has_log(&log_messages(&log_comb), &["epoch 1: distillation cls", "cwd ", "vfm "]);
 
-    // 4. Enabling standalone VFM on resume from a non-distilled checkpoint via `ResumeOverrides::distill`.
     let res_dir = dir.join("resume-enable-vfm");
-    stop_at_one(&res_dir, TrainConfig { batch: 2, nbs: 2, workers: 0, ..micro_v2(2) }, disk_data.clone());
+    stop_at_one(&res_dir, base_b2(2), disk_data.clone());
     let (mut resumed, log_r) = resume_with(&res_dir, disk_data, DistillConfig::new_vfm(vfm_spec, 0.8), None);
     assert!(resumed.distill_adapters().is_some_and(|a| a.has_vfm() && !a.has_cwd()));
-    let summary = resumed.run().unwrap();
-    assert_eq!(summary.epochs_completed, 2);
-    assert!(log_messages(&log_r).iter().any(|l| l.starts_with("epoch 2: distillation vfm ")));
+    assert_eq!(resumed.run().unwrap().epochs_completed, 2);
+    assert_has_log(&log_messages(&log_r), &["epoch 2: distillation vfm "]);
 }
 
 #[test]
 fn folo2_iou_head_distillation_validation_training_and_multi_teacher() {
     let dir = TestDir::new("distill-iou-head");
-    let t_iou1 = v2_teacher_file(&dir, 2, 301, HeadMode::O2m, true);
-    let t_iou2 = v2_teacher_file(&dir, 2, 302, HeadMode::O2m, true);
-    let t_no_iou = v2_teacher_file(&dir, 2, 303, HeadMode::O2m, false);
-
-    // 1. Fail closed when student lacks v2_iou_head=true (both v1 and v2 students) or teacher lacks iou_head.
-    let mut d_iou = DistillConfig::new(&t_iou1);
-    d_iou.iou_gain = 1.0;
+    let (t_iou1, t_iou2, t_no_iou) = (
+        v2_teacher_file(&dir, 2, 301, HeadMode::O2m, true),
+        v2_teacher_file(&dir, 2, 302, HeadMode::O2m, true),
+        v2_teacher_file(&dir, 2, 303, HeadMode::O2m, false),
+    );
+    let d_iou = DistillConfig { iou_gain: 1.0, ..DistillConfig::new(&t_iou1) };
     for bad_cfg in [
         TrainConfig { distill: Some(d_iou.clone()), ..micro(1) },
         TrainConfig { distill: Some(d_iou.clone()), ..micro_v2(1) },
     ] {
-        let msg = Trainer::new(bad_cfg, data(), TrainOptions::default()).err().unwrap().to_string();
-        assert!(msg.contains("distill.iou_gain") && msg.contains("v2_iou_head"), "got: {msg}");
+        assert_rejected(Trainer::new(bad_cfg, data(), TrainOptions::default()), "v2_iou_head");
     }
     let student_iou = |epochs: u32, distill: DistillConfig| TrainConfig {
         v2_iou_head: Some(true),
@@ -562,25 +527,28 @@ fn folo2_iou_head_distillation_validation_training_and_multi_teacher() {
         ..micro_v2(epochs)
     };
     for bad_teacher in [&t_no_iou, &format!("{t_no_iou},{t_no_iou}")] {
-        let mut d_bad = DistillConfig::new(bad_teacher);
-        d_bad.iou_gain = 1.0;
-        let msg =
-            Trainer::new(student_iou(1, d_bad), data(), TrainOptions::default()).err().unwrap().to_string();
-        assert!(msg.contains("distill.iou_gain") && msg.contains("iou_head"), "got: {msg}");
+        assert_rejected(
+            Trainer::new(
+                student_iou(1, DistillConfig { iou_gain: 1.0, ..DistillConfig::new(bad_teacher) }),
+                data(),
+                TrainOptions::default(),
+            ),
+            "iou_head",
+        );
     }
 
-    // 2. End-to-end single-teacher training: deterministic, differs from iou_gain == 0.0, logs iou term.
     let (h_zero, log_zero) = train(student_iou(1, DistillConfig::new(&t_iou1)));
-    assert!(!log_zero.iter().any(|l| l.contains("iou_gain")));
-    assert!(!log_zero.iter().any(|l| l.starts_with("epoch 1: distillation") && l.contains(" iou ")));
+    assert!(
+        !log_zero.iter().any(
+            |l| l.contains("iou_gain") || (l.starts_with("epoch 1: distillation") && l.contains(" iou "))
+        )
+    );
 
     let (h_iou, log_iou) = train(student_iou(1, d_iou.clone()));
-    assert_eq!(h_iou, train(student_iou(1, d_iou.clone())).0);
-    assert_ne!(h_iou, h_zero, "distill.iou_gain > 0 must update student weights differently from 0.0");
-    assert!(log_iou.iter().any(|l| l.contains("iou_gain 1")));
-    assert!(log_iou.iter().any(|l| l.starts_with("epoch 1: distillation cls") && l.contains(" iou ")));
+    assert!(h_iou == train(student_iou(1, d_iou.clone())).0 && h_iou != h_zero);
+    assert_has_log(&log_iou, &["iou_gain 1"]);
+    assert_has_log(&log_iou, &["epoch 1: distillation cls", " iou "]);
 
-    // 3. Bit-exact resume with distill.iou_gain > 0.
     let (_, log_resumed) = run_and_assert_resume_bit_exact(
         student_iou(2, d_iou),
         &data(),
@@ -588,25 +556,19 @@ fn folo2_iou_head_distillation_validation_training_and_multi_teacher() {
         &dir.join("iou-b"),
         "folo2 iou_head distill resume",
     );
-    assert!(
-        log_messages(&log_resumed)
-            .iter()
-            .any(|l| l.starts_with("epoch 2: distillation cls") && l.contains(" iou "))
-    );
+    assert_has_log(&log_messages(&log_resumed), &["epoch 2: distillation cls", " iou "]);
 
-    // 4. Multi-teacher averaging (2 IoU-head teachers, plus mixed 1 IoU-head + 1 non-IoU-head teacher).
-    let mut d_ens = DistillConfig::new(format!("{t_iou1},{t_iou2}"));
-    d_ens.iou_gain = 1.0;
+    let d_ens = DistillConfig { iou_gain: 1.0, ..DistillConfig::new(format!("{t_iou1},{t_iou2}")) };
     let (h_ens, log_ens) = train(student_iou(1, d_ens.clone()));
-    assert_eq!(h_ens, train(student_iou(1, d_ens)).0);
-    assert_ne!(h_ens, h_iou);
-    assert!(log_ens.iter().any(|l| l.contains("iou_gain 1 (2/2 teachers)")));
+    assert!(h_ens == train(student_iou(1, d_ens)).0 && h_ens != h_iou);
+    assert_has_log(&log_ens, &["iou_gain 1 (2/2 teachers)"]);
 
-    let mut d_mix = DistillConfig::new(format!("{t_no_iou},{t_iou1}"));
-    d_mix.iou_gain = 0.5;
-    let (h_mix, log_mix) = train(student_iou(1, d_mix));
+    let (h_mix, log_mix) = train(student_iou(
+        1,
+        DistillConfig { iou_gain: 0.5, ..DistillConfig::new(format!("{t_no_iou},{t_iou1}")) },
+    ));
     assert_ne!(h_mix, h_zero);
-    assert!(log_mix.iter().any(|l| l.contains("iou_gain 0.5 (1/2 teachers)")));
+    assert_has_log(&log_mix, &["iou_gain 0.5 (1/2 teachers)"]);
 }
 
 #[test]
@@ -689,45 +651,33 @@ fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost(
         distill: Some(DistillConfig::new_vfm(spec_c8.clone(), 1.0)),
         ..micro_v2(4)
     };
-    let t1 = stop_at_one(&lc_dir, cfg, disk_data.clone());
-    let p5_after_ep1 = module_bits(t1.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
+    let p5_bits = |t: &Trainer| module_bits(t.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
+    let p5_after_ep1 = p5_bits(&stop_at_one(&lc_dir, cfg, disk_data.clone()));
 
-    // 2a. Add `vfm_p4` on resume: `vfm_p5` weights preserved bit-exact while `vfm_p4` attaches fresh.
     let dual = |spec| DistillConfig::new_vfm_dual(spec, 1.0, 0.5);
     let (mut t_add, log_add) = resume_with(&lc_dir, disk_data.clone(), dual(spec_c8), Some(2));
-    let ad_add = t_add.distill_adapters().unwrap();
-    assert!(ad_add.has_vfm_p5() && ad_add.has_vfm_p4());
-    assert_eq!(
-        module_bits(ad_add.vfm_p5.as_ref().unwrap()),
-        p5_after_ep1,
-        "vfm_p5 preserved when adding vfm_p4"
+    assert!(
+        t_add.distill_adapters().is_some_and(|a| a.has_vfm_p5() && a.has_vfm_p4())
+            && p5_bits(&t_add) == p5_after_ep1
     );
     t_add.run().unwrap();
-    assert!(
-        log_messages(&log_add)
-            .iter()
-            .any(|l| l.starts_with("epoch 2: distillation vfm ") && l.contains(" vfm_p4 "))
-    );
+    assert_has_log(&log_messages(&log_add), &["epoch 2: distillation vfm ", " vfm_p4 "]);
 
-    // 2b. Replace with C_vfm=12 bank on resume: adapters re-shaped cleanly to [12, C_s, 1, 1].
     let (mut t_rep, _) = resume_with(&lc_dir, disk_data.clone(), dual(spec_c12.clone()), Some(3));
     let ad_rep = t_rep.distill_adapters().unwrap();
-    assert_eq!(ad_rep.vfm_p5.as_ref().unwrap().weight.dims()[0], 12);
-    assert_eq!(ad_rep.vfm_p4.as_ref().unwrap().weight.dims()[0], 12);
-    t_rep.run().unwrap();
-    let p5_after_ep3 = module_bits(t_rep.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
-
-    // 2c. Drop `vfm_p4` on resume (`vfm_p4_gain = 0.0`): keeps `vfm_p5` bit-exact and drops `vfm_p4`.
-    let (mut t_drop, log_drop) = resume_with(&lc_dir, disk_data, DistillConfig::new_vfm(spec_c12, 1.0), None);
-    let ad_drop = t_drop.distill_adapters().unwrap();
-    assert!(ad_drop.has_vfm_p5() && !ad_drop.has_vfm_p4());
     assert_eq!(
-        module_bits(ad_drop.vfm_p5.as_ref().unwrap()),
-        p5_after_ep3,
-        "vfm_p5 preserved when dropping vfm_p4"
+        (ad_rep.vfm_p5.as_ref().unwrap().weight.dims()[0], ad_rep.vfm_p4.as_ref().unwrap().weight.dims()[0]),
+        (12, 12)
     );
-    let sum = t_drop.run().unwrap();
-    assert_eq!(sum.epochs_completed, 4);
+    t_rep.run().unwrap();
+    let p5_after_ep3 = p5_bits(&t_rep);
+
+    let (mut t_drop, log_drop) = resume_with(&lc_dir, disk_data, DistillConfig::new_vfm(spec_c12, 1.0), None);
+    assert!(
+        t_drop.distill_adapters().is_some_and(|a| a.has_vfm_p5() && !a.has_vfm_p4())
+            && p5_bits(&t_drop) == p5_after_ep3
+    );
+    assert_eq!(t_drop.run().unwrap().epochs_completed, 4);
     assert!(
         log_messages(&log_drop)
             .iter()

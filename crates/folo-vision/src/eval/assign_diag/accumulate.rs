@@ -15,24 +15,33 @@ use crate::loss::assignment::{ImageTalDiag, all_finite, run_image_tal};
 use crate::model::v2::HeadOutputV2;
 use crate::model::v2::iou::fuse_one_cls_iou;
 
+fn inv(msg: impl Into<String>) -> Error {
+    Error::InvalidArgument { op: "assign_diag", msg: msg.into() }
+}
+
+macro_rules! diag_err_if {
+    ($cond:expr, $($arg:tt)+) => {
+        if $cond {
+            return Err(inv(format!($($arg)+)));
+        }
+    };
+}
+
 impl AssignDiagAccumulator {
     /// Accumulate diagnostics from a [`HeadOutputV2`]'s primary `(box_raw, cls_raw, iou_raw)` tensors.
     pub fn add_batch_head(&mut self, head: &HeadOutputV2, targets: &[ImageTargets]) -> Result<()> {
-        if head.num_classes != self.num_classes {
-            return Err(Error::InvalidArgument {
-                op: "assign_diag",
-                msg: format!(
-                    "head num_classes {} != accumulator num_classes {}",
-                    head.num_classes, self.num_classes
-                ),
-            });
-        }
-        if head.reg_max != self.cfg.reg_max {
-            return Err(Error::InvalidArgument {
-                op: "assign_diag",
-                msg: format!("head reg_max {} != config reg_max {}", head.reg_max, self.cfg.reg_max),
-            });
-        }
+        diag_err_if!(
+            head.num_classes != self.num_classes,
+            "head num_classes {} != accumulator num_classes {}",
+            head.num_classes,
+            self.num_classes
+        );
+        diag_err_if!(
+            head.reg_max != self.cfg.reg_max,
+            "head reg_max {} != config reg_max {}",
+            head.reg_max,
+            self.cfg.reg_max
+        );
         self.add_batch(&head.box_raw, &head.cls_raw, head.iou_raw.as_ref(), &head.anchors, targets)
     }
 
@@ -50,42 +59,43 @@ impl AssignDiagAccumulator {
         anchors: &Anchors,
         targets: &[ImageTargets],
     ) -> Result<()> {
-        const OP: &str = "assign_diag";
-        let inv = |msg: String| Error::InvalidArgument { op: OP, msg };
-
         let (b, c_box, n_a) = box_raw
             .dims3()
             .map_err(|_| inv(format!("box_raw {:?} must be [B, 4*reg_max, A]", box_raw.dims())))?;
         let (b2, nc, n_a2) =
             cls_raw.dims3().map_err(|_| inv(format!("cls_raw {:?} must be [B, nc, A]", cls_raw.dims())))?;
-        if b2 != b || n_a2 != n_a {
-            return Err(inv(format!(
-                "cls_raw {:?} does not match box_raw {:?}",
-                cls_raw.dims(),
-                box_raw.dims()
-            )));
-        }
-        if nc != self.num_classes {
-            return Err(inv(format!("cls_raw has {nc} classes, accumulator expects {}", self.num_classes)));
-        }
-        if c_box != 4 * self.cfg.reg_max {
-            return Err(inv(format!("box_raw has {c_box} channels, expected 4 * {}", self.cfg.reg_max)));
-        }
-        if anchors.len() != n_a || anchors.strides.len() != n_a {
-            return Err(inv(format!("anchors len {} != A {n_a}", anchors.len())));
-        }
-        if targets.len() != b {
-            return Err(inv(format!("{} target images for batch of {b}", targets.len())));
-        }
-        if let Some(iou_t) = iou_raw
-            && iou_t.dims() != [b, 1, n_a]
-        {
-            return Err(inv(format!("iou_raw {:?} must be [{b}, 1, {n_a}]", iou_t.dims())));
+        diag_err_if!(
+            b2 != b || n_a2 != n_a,
+            "cls_raw {:?} does not match box_raw {:?}",
+            cls_raw.dims(),
+            box_raw.dims()
+        );
+        diag_err_if!(
+            nc != self.num_classes,
+            "cls_raw has {nc} classes, accumulator expects {}",
+            self.num_classes
+        );
+        diag_err_if!(
+            c_box != 4 * self.cfg.reg_max,
+            "box_raw has {c_box} channels, expected 4 * {}",
+            self.cfg.reg_max
+        );
+        diag_err_if!(
+            anchors.len() != n_a || anchors.strides.len() != n_a,
+            "anchors len {} != A {n_a}",
+            anchors.len()
+        );
+        diag_err_if!(targets.len() != b, "{} target images for batch of {b}", targets.len());
+        if let Some(iou_t) = iou_raw {
+            diag_err_if!(iou_t.dims() != [b, 1, n_a], "iou_raw {:?} must be [{b}, 1, {n_a}]", iou_t.dims());
         }
         for (i, t) in targets.iter().enumerate() {
-            if t.labels.len() != t.boxes.len() {
-                return Err(inv(format!("image {i}: {} boxes != {} labels", t.boxes.len(), t.labels.len())));
-            }
+            diag_err_if!(
+                t.labels.len() != t.boxes.len(),
+                "image {i}: {} boxes != {} labels",
+                t.boxes.len(),
+                t.labels.len()
+            );
             if let Some(&l) = t.labels.iter().find(|&&l| l as usize >= nc) {
                 return Err(inv(format!("image {i}: label {l} >= num_classes {nc}")));
             }
@@ -161,6 +171,16 @@ impl AssignDiagAccumulator {
         let conf = self.cfg.conf_thresh;
         let eff_alpha = if iou_logits.is_some() { self.cfg.iou_alpha } else { 0.0 };
 
+        let fuse_at = |p_cls: f32, a: usize| -> (f32, Option<f32>) {
+            match iou_logits {
+                Some(ir) => {
+                    let (f, pi) = fuse_one_cls_iou(p_cls, ir[a], eff_alpha);
+                    (f, Some(pi))
+                }
+                None => (p_cls, None),
+            }
+        };
+
         // 1. Global per-class pre-NMS score landscape across all anchors.
         for c in 0..nc {
             let cls_row = &logits[c * n_a..(c + 1) * n_a];
@@ -168,40 +188,23 @@ impl AssignDiagAccumulator {
             pre.images += 1;
             pre.anchors_total += n_a as u64;
             let (mut img_max_cls, mut img_max_fused) = (0.0f32, 0.0f32);
-            for a in 0..n_a {
-                let p_cls = sigmoid(cls_row[a]);
-                let fused = match iou_logits {
-                    Some(ir) => fuse_one_cls_iou(p_cls, ir[a], eff_alpha).0,
-                    None => p_cls,
-                };
+            for (a, &logit) in cls_row.iter().enumerate() {
+                let p_cls = sigmoid(logit);
+                let fused = fuse_at(p_cls, a).0;
                 if p_cls.is_finite() {
-                    if p_cls > img_max_cls {
-                        img_max_cls = p_cls;
-                    }
-                    if p_cls >= conf {
-                        pre.anchors_cls_above_conf += 1;
-                    }
+                    img_max_cls = img_max_cls.max(p_cls);
+                    pre.anchors_cls_above_conf += u64::from(p_cls >= conf);
                 }
                 if fused.is_finite() {
-                    if fused > img_max_fused {
-                        img_max_fused = fused;
-                    }
-                    if fused >= conf {
-                        pre.anchors_fused_above_conf += 1;
-                    }
-                    if fused >= 0.05 {
-                        pre.anchors_fused_above_005 += 1;
-                    }
+                    img_max_fused = img_max_fused.max(fused);
+                    pre.anchors_fused_above_conf += u64::from(fused >= conf);
+                    pre.anchors_fused_above_005 += u64::from(fused >= 0.05);
                 }
             }
             pre.image_max_p_cls.push(img_max_cls);
             pre.image_max_fused.push(img_max_fused);
-            if img_max_cls > pre.global_max_p_cls {
-                pre.global_max_p_cls = img_max_cls;
-            }
-            if img_max_fused > pre.global_max_fused {
-                pre.global_max_fused = img_max_fused;
-            }
+            pre.global_max_p_cls = pre.global_max_p_cls.max(img_max_cls);
+            pre.global_max_fused = pre.global_max_fused.max(img_max_fused);
         }
 
         if gt.is_empty() {
@@ -261,13 +264,7 @@ impl AssignDiagAccumulator {
             let plain_iou = iou_plain(tgt_box, &pd_box);
             let nwd = nwd_box(tgt_box, &pd_box, 12.8);
             let p_cls = sigmoid(logits[c * n_a + a]);
-            let (fused, p_iou_opt) = match iou_logits {
-                Some(ir) => {
-                    let (f, pi) = fuse_one_cls_iou(p_cls, ir[a], eff_alpha);
-                    (f, Some(pi))
-                }
-                None => (p_cls, None),
-            };
+            let (fused, p_iou_opt) = fuse_at(p_cls, a);
             let lam = nwd_lambda(tgt_box, tal.nwd_weight);
             let stal_c =
                 if is_stal_small(tgt_box, tal.stal_min_px) { stal_nwd_scale(tal.stal_min_px) } else { 0.0 };
@@ -281,12 +278,8 @@ impl AssignDiagAccumulator {
                 alpha_op,
                 beta_op,
             );
-            if plain_iou > gt_best_iou[g] {
-                gt_best_iou[g] = plain_iou;
-            }
-            if tal_u > gt_best_u[g] {
-                gt_best_u[g] = tal_u;
-            }
+            gt_best_iou[g] = gt_best_iou[g].max(plain_iou);
+            gt_best_u[g] = gt_best_u[g].max(tal_u);
             let stride_u32 = anchors.strides[a].round().max(1.0) as u32;
 
             for grp in [&mut self.overall, &mut self.per_class[c], &mut self.buckets[bkt]] {
@@ -338,27 +331,20 @@ impl AssignDiagAccumulator {
 
             let mut visit_local = |a: u32| {
                 let ai = a as usize;
-                let ceil = dfl_ceiling_iou(
+                ceiling = ceiling.max(dfl_ceiling_iou(
                     orig_gt,
                     anchors.points[ai],
                     anchors.strides[ai],
                     self.cfg.reg_max,
                     anchors.dfl_margin,
-                );
-                if ceil > ceiling {
-                    ceiling = ceil;
-                }
+                ));
                 let p_cls = sigmoid(cls_row[ai]);
-                let fused = match iou_logits {
-                    Some(ir) => fuse_one_cls_iou(p_cls, ir[ai], eff_alpha).0,
-                    None => p_cls,
-                };
+                let fused = fuse_at(p_cls, ai).0;
                 if p_cls.is_finite() && p_cls > local_max_cls {
-                    local_max_cls = p_cls;
-                    local_best_cls_anchor = Some(a);
+                    (local_max_cls, local_best_cls_anchor) = (p_cls, Some(a));
                 }
-                if fused.is_finite() && fused > local_max_fused {
-                    local_max_fused = fused;
+                if fused.is_finite() {
+                    local_max_fused = local_max_fused.max(fused);
                 }
             };
 
@@ -388,21 +374,11 @@ impl AssignDiagAccumulator {
 
             for grp in [&mut self.overall, &mut self.per_class[c], &mut self.buckets[bkt]] {
                 grp.gt_count += 1;
-                if !inside_orig {
-                    grp.gt_without_inside_anchor += 1;
-                }
-                if zero_cands {
-                    grp.gt_zero_candidates += 1;
-                }
-                if stolen {
-                    grp.gt_conflict_stolen += 1;
-                }
-                if rescued {
-                    grp.gt_stal_rescued += 1;
-                }
-                if starved {
-                    grp.gt_starved += 1;
-                }
+                grp.gt_without_inside_anchor += u64::from(!inside_orig);
+                grp.gt_zero_candidates += u64::from(zero_cands);
+                grp.gt_conflict_stolen += u64::from(stolen);
+                grp.gt_stal_rescued += u64::from(rescued);
+                grp.gt_starved += u64::from(starved);
                 grp.positives_per_gt.push(final_counts[g] as f32);
                 grp.nearest_anchor_dist_px.push(nearest_dist);
                 grp.dfl_ceiling_iou.push(ceiling);
@@ -413,12 +389,8 @@ impl AssignDiagAccumulator {
                     grp.gt_local_p_iou_at_cls_peak.push(pi);
                 }
                 grp.gt_local_max_fused.push(local_max_fused);
-                if cls_pass {
-                    grp.gt_local_cls_above_conf += 1;
-                }
-                if fused_pass {
-                    grp.gt_local_fused_above_conf += 1;
-                }
+                grp.gt_local_cls_above_conf += u64::from(cls_pass);
+                grp.gt_local_fused_above_conf += u64::from(fused_pass);
             }
         }
     }

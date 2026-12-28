@@ -78,74 +78,64 @@ fn scratch_pool_step_cache_rejects_overlapping_write_race() {
     let exec = test_exec(&plan, &pool);
 
     // 1. Overlapping weight write and overlapping bias write for a conv entry.
-    let conv = fused_conv(&mut rng, 8, 8, 1, 1);
-    let act = test_act(&pool, 8);
+    let (conv, act) = (fused_conv(&mut rng, 8, 8, 1, 1), test_act(&pool, 8));
     let (cv, parts) = (ConvView::from_cba(&conv), [&act]);
     let part_specs = [(&act.m.bg.as_ref().grids, act.m.grid_offset, act.m.dims[1])];
-
-    let (qc_old, live_old) = exec.qconv_view(cv, &parts).unwrap();
-    conv.conv.weight.copy_from(&Tensor::full([8, 8, 1, 1], 0.25)).unwrap();
-    pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_old.unwrap(), qc_old);
-    assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
-
-    let (qc_mid, live_mid) = exec.qconv_view(cv, &parts).unwrap();
-    let live_mid = live_mid.expect("conv liveness token");
-    conv.conv.bias.as_ref().expect("fused conv bias").copy_from(&Tensor::full([8], 1.5)).unwrap();
-    pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_mid, qc_mid);
-    assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
+    for (target, val) in [
+        (&conv.conv.weight, Tensor::full([8, 8, 1, 1], 0.25)),
+        (conv.conv.bias.as_ref().unwrap(), Tensor::full([8], 1.5)),
+    ] {
+        let (qc, live) = exec.qconv_view(cv, &parts).unwrap();
+        target.copy_from(&val).unwrap();
+        pool.borrow_mut().store_conv(0, cv, &part_specs, true, live.unwrap(), qc);
+        assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
+    }
 
     // 2. Overlapping weight write and overlapping bias write for a stem entry.
     let stem = fused_conv(&mut rng, 3, 16, 3, 2);
-    let (qs_old, slive_old) = load_qstem(&stem).unwrap();
-    stem.conv.weight.copy_from(&Tensor::full([16, 3, 3, 3], 0.125)).unwrap();
-    pool.borrow_mut().store_stem(&stem, slive_old.unwrap(), qs_old);
-    assert!(!pool.borrow().stem_hit(&stem));
-
-    let (qs_mid, slive_mid) = load_qstem(&stem).unwrap();
-    let slive_mid = slive_mid.expect("stem liveness token");
-    stem.conv.bias.as_ref().expect("fused stem bias").copy_from(&Tensor::full([16], -0.5)).unwrap();
-    pool.borrow_mut().store_stem(&stem, slive_mid, qs_mid);
-    assert!(!pool.borrow().stem_hit(&stem));
+    for (target, val) in [
+        (&stem.conv.weight, Tensor::full([16, 3, 3, 3], 0.125)),
+        (stem.conv.bias.as_ref().unwrap(), Tensor::full([16], -0.5)),
+    ] {
+        let (qs, live) = load_qstem(&stem).unwrap();
+        target.copy_from(&val).unwrap();
+        pool.borrow_mut().store_stem(&stem, live.unwrap(), qs);
+        assert!(!pool.borrow().stem_hit(&stem));
+    }
 }
 
 /// Per-step `ScratchPool` conv and stem caches must invalidate immediately when a weight or bias tensor is
 /// mutated in place, never returning stale packed outputs.
 #[test]
 fn scratch_pool_step_cache_invalidates_on_in_place_weight_mutation() {
-    let mut rng = Rng::seed(123);
-    let plan = test_plan(BTreeMap::new(), BTreeMap::new());
-    let pool = Rc::new(RefCell::new(ScratchPool::default()));
+    let (mut rng, plan, pool) = (
+        Rng::seed(123),
+        test_plan(BTreeMap::new(), BTreeMap::new()),
+        Rc::new(RefCell::new(ScratchPool::default())),
+    );
     let conv = fused_conv(&mut rng, 8, 8, 1, 1);
     let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
-
     let run_once = || -> Vec<f32> {
-        let exec = test_exec(&plan, &pool);
-        let x = Tensor::full([1, 8, 4, 4], 0.5);
         let act = QActU8::from_f32(
             &pool,
-            &x,
+            &Tensor::full([1, 8, 4, 4], 0.5),
             super::act::GridMeta::from_bg([1, 8, 4, 4], GridOwner::Owned(Arc::clone(&bg))),
         )
         .unwrap();
         let mut out = vec![0.0f32; 8 * 16];
-        exec.run_view("c", ConvView::from_cba(&conv), &[&act], None, QOut::F32 { data: &mut out }).unwrap();
+        test_exec(&plan, &pool)
+            .run_view("c", ConvView::from_cba(&conv), &[&act], None, QOut::F32 { data: &mut out })
+            .unwrap();
         out
     };
-
     let y1 = run_once();
-    let y2 = run_once(); // hits ScratchPool step cache
-    assert_eq!(y1, y2);
-
-    // Mutate weight in place: derived cache is cleared under storage write lock, so the next forward re-packs.
+    assert_eq!(y1, run_once());
     conv.conv.weight.copy_from(&Tensor::full([8, 8, 1, 1], 0.0)).unwrap();
     let y3 = run_once();
-    assert_ne!(y1, y3, "in-place weight mutation must invalidate per-step QConv cache");
-
-    // Mutate bias in place: derived bias cache is cleared under storage write lock.
+    assert_ne!(y1, y3);
     if let Some(bias) = &conv.conv.bias {
         bias.copy_from(&Tensor::full([8], 2.0)).unwrap();
-        let y4 = run_once();
-        assert_ne!(y3, y4, "in-place bias mutation must invalidate per-step QConv cache");
+        assert_ne!(y3, run_once());
     }
 }
 
@@ -158,37 +148,27 @@ fn boundary_step_increments_once_on_attend_and_hyper_fallback() {
     use crate::model::v2::HyperContext;
 
     let mut rng = Rng::seed(77);
-    let ranges =
-        BTreeMap::from([("attn.pin".to_string(), [-1.0, 1.0]), ("hyper.pin".to_string(), [-1.0, 1.0])]);
-    let channel_ranges = BTreeMap::from([
-        ("attn.pin".to_string(), vec![[-1.0, 1.0]; 16]),
-        ("hyper.pin".to_string(), vec![[-1.0, 1.0]; 16]),
-    ]);
-    let plan = test_plan(ranges, channel_ranges);
+    let plan = test_plan(
+        BTreeMap::from([("attn.pin".into(), [-1.0, 1.0]), ("hyper.pin".into(), [-1.0, 1.0])]),
+        BTreeMap::from([
+            ("attn.pin".into(), vec![[-1.0, 1.0]; 16]),
+            ("hyper.pin".into(), vec![[-1.0, 1.0]; 16]),
+        ]),
+    );
     let pool = Rc::new(RefCell::new(ScratchPool::default()));
     let mut exec = test_exec(&plan, &pool);
 
-    // Autograd is enabled here (`is_grad_enabled() == true`), which forces `cpu_fast_eligible` to return `None`
-    // while `proj_runs_int8` is `true` — exercising the fallback path in both methods.
     let mut attn = Attention::new(16, 1, &mut Init::new(&mut rng)).unwrap();
     attn.fuse_().unwrap();
-    let qkv_c = attn.heads * (2 * attn.key_dim + attn.head_dim);
-    let qkv = Tensor::rand_uniform([1, qkv_c, 4, 4], -0.5, 0.5, &mut rng);
+    let qkv =
+        Tensor::rand_uniform([1, attn.heads * (2 * attn.key_dim + attn.head_dim), 4, 4], -0.5, 0.5, &mut rng);
     assert_eq!(exec.boundary_step.get(), 0);
     let _ = exec.attend_and_pe_q(&attn, &qkv, [1, 16, 4, 4], "attn.pin", false).unwrap();
-    assert_eq!(
-        exec.boundary_step.get(),
-        1,
-        "attend_and_pe_q fallback must increment boundary_step strictly once"
-    );
+    assert_eq!(exec.boundary_step.get(), 1);
 
     let mut h_ctx = HyperContext::new(32, 4, &mut Init::new(&mut rng));
     h_ctx.fuse_().unwrap();
     let av = Tensor::rand_uniform([1, h_ctx.m_edges + h_ctx.c_g, 4, 4], -0.5, 0.5, &mut rng);
     let _ = exec.hyper_attend_and_scene_q(&h_ctx, &av, [1, 32, 4, 4], "hyper.pin", false).unwrap();
-    assert_eq!(
-        exec.boundary_step.get(),
-        2,
-        "hyper_attend_and_scene_q_impl fallback must increment boundary_step strictly once"
-    );
+    assert_eq!(exec.boundary_step.get(), 2);
 }

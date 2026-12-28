@@ -244,48 +244,14 @@ pub(crate) fn softmax_row_scaled(row: &mut [f32], scale: f32) {
     softmax_row_scaled_scalar(row, scale);
 }
 
-pub(super) fn softmax_row_scaled_scalar(row: &mut [f32], scale: f32) {
-    let mut max = f32::NEG_INFINITY;
-    let mut non_finite = false;
-    for x in row.iter_mut() {
-        let v = *x * scale;
-        *x = v;
-        if !v.is_finite() {
-            non_finite = true;
-        }
-        if v > max {
-            max = v;
-        }
-    }
-    if non_finite {
-        softmax_row_non_finite(row);
-        return;
-    }
-    let mut sum = 0.0f32;
-    for x in row.iter_mut() {
-        let e = fast_exp_neg_scalar(*x - max);
-        *x = e;
-        sum += e;
-    }
-    let inv = 1.0 / sum;
-    for x in row.iter_mut() {
-        *x *= inv;
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-pub(super) unsafe fn softmax_row_scaled_avx2(row: &mut [f32], scale: f32) {
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    let v_scale = _mm256_set1_ps(scale);
-    let exp_mask = _mm256_set1_epi32(0x7f80_0000u32 as i32);
-    let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-    let mut non_fin = _mm256_setzero_si256();
-    let mut i = 0;
-
-    // SAFETY: `i + 8 <= len` inside the loop; scalar tail accesses `i..len` via `ptr` so `row` is never
-    // reborrowed while `ptr` is live (except on the early-return `softmax_row_non_finite` path).
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn scale_and_max_avx2(row: &mut [f32], scale: f32) -> Option<f32> {
+    let (len, ptr) = (row.len(), row.as_mut_ptr());
+    let (v_scale, exp_mask) = (_mm256_set1_ps(scale), _mm256_set1_epi32(0x7f80_0000u32 as i32));
+    let (mut vmax, mut non_fin, mut i) = (_mm256_set1_ps(f32::NEG_INFINITY), _mm256_setzero_si256(), 0);
+    // SAFETY: `i + 8 <= len` inside SIMD loop; scalar tail accesses `i..len` through `ptr`.
     unsafe {
         while i + 8 <= len {
             let v = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(i)), v_scale);
@@ -294,30 +260,30 @@ pub(super) unsafe fn softmax_row_scaled_avx2(row: &mut [f32], scale: f32) {
             non_fin = _mm256_or_si256(non_fin, is_non_finite_avx2(v, exp_mask));
             i += 8;
         }
-        let mut max = hmax_avx2(vmax);
-        let mut nf = _mm256_movemask_epi8(non_fin) != 0;
+        let (mut m, mut nf) = (hmax_avx2(vmax), _mm256_movemask_epi8(non_fin) != 0);
         for idx in i..len {
             let p = ptr.add(idx);
             let v = *p * scale;
             *p = v;
-            if !v.is_finite() {
-                nf = true;
-            }
-            if v > max {
-                max = v;
+            nf |= !v.is_finite();
+            if v > m {
+                m = v;
             }
         }
-        if nf {
-            softmax_row_non_finite(row);
-            return;
-        }
+        (!nf).then_some(m)
+    }
+}
 
-        let v_max = _mm256_set1_ps(max);
-        let mut vsum = _mm256_setzero_ps();
-        let mut j = 0;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) unsafe fn exp_and_sum_avx2(row: &mut [f32], max: f32) -> f32 {
+    let (len, ptr, v_max) = (row.len(), row.as_mut_ptr(), _mm256_set1_ps(max));
+    let (mut vsum, mut j) = (_mm256_setzero_ps(), 0);
+    // SAFETY: `j + 8 <= len` inside SIMD loop; scalar tail accesses `j..len` through `ptr`.
+    unsafe {
         while j + 8 <= len {
-            let v = _mm256_loadu_ps(ptr.add(j));
-            let e = fast_exp_neg_avx2(_mm256_sub_ps(v, v_max));
+            let e = fast_exp_neg_avx2(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(j)), v_max));
             _mm256_storeu_ps(ptr.add(j), e);
             vsum = _mm256_add_ps(vsum, e);
             j += 8;
@@ -329,13 +295,96 @@ pub(super) unsafe fn softmax_row_scaled_avx2(row: &mut [f32], scale: f32) {
             *p = e;
             sum += e;
         }
+        sum
+    }
+}
 
-        let inv = 1.0 / sum;
-        let v_inv = _mm256_set1_ps(inv);
-        let mut k = 0;
+#[inline]
+pub(crate) fn scale_and_max_scalar(row: &mut [f32], scale: f32) -> Option<f32> {
+    let (mut max, mut nf) = (f32::NEG_INFINITY, false);
+    for x in row.iter_mut() {
+        let v = *x * scale;
+        *x = v;
+        nf |= !v.is_finite();
+        if v > max {
+            max = v;
+        }
+    }
+    (!nf).then_some(max)
+}
+
+#[inline]
+pub(crate) fn exp_and_sum_scalar(row: &mut [f32], max: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for x in row.iter_mut() {
+        let e = fast_exp_neg_scalar(*x - max);
+        *x = e;
+        sum += e;
+    }
+    sum
+}
+
+#[inline(always)]
+fn online_softmax_finish(first: bool, m_new: f32, blk_sum: f32, m_run: &mut f32, sum_run: &mut f32) -> f32 {
+    let alpha = if first { 0.0 } else { fast_exp_neg_scalar(*m_run - m_new) };
+    *m_run = m_new;
+    *sum_run = if first { blk_sum } else { (*sum_run).mul_add(alpha, blk_sum) };
+    alpha
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) unsafe fn online_softmax_row_avx2(
+    row: &mut [f32],
+    scale: f32,
+    first: bool,
+    m_run: &mut f32,
+    sum_run: &mut f32,
+) -> Option<f32> {
+    let m_blk = unsafe { scale_and_max_avx2(row, scale)? };
+    let m_new = if first { m_blk } else { m_run.max(m_blk) };
+    let blk_sum = unsafe { exp_and_sum_avx2(row, m_new) };
+    Some(online_softmax_finish(first, m_new, blk_sum, m_run, sum_run))
+}
+
+#[inline]
+pub(crate) fn online_softmax_row_scalar(
+    row: &mut [f32],
+    scale: f32,
+    first: bool,
+    m_run: &mut f32,
+    sum_run: &mut f32,
+) -> Option<f32> {
+    let m_blk = scale_and_max_scalar(row, scale)?;
+    let m_new = if first { m_blk } else { m_run.max(m_blk) };
+    let blk_sum = exp_and_sum_scalar(row, m_new);
+    Some(online_softmax_finish(first, m_new, blk_sum, m_run, sum_run))
+}
+
+pub(super) fn softmax_row_scaled_scalar(row: &mut [f32], scale: f32) {
+    let Some(max) = scale_and_max_scalar(row, scale) else {
+        softmax_row_non_finite(row);
+        return;
+    };
+    let inv = 1.0 / exp_and_sum_scalar(row, max);
+    row.iter_mut().for_each(|x| *x *= inv);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn softmax_row_scaled_avx2(row: &mut [f32], scale: f32) {
+    // SAFETY: AVX2+FMA enabled by target_feature.
+    let Some(max) = (unsafe { scale_and_max_avx2(row, scale) }) else {
+        softmax_row_non_finite(row);
+        return;
+    };
+    // SAFETY: AVX2+FMA enabled; `k + 8 <= len` in loop and tail accesses `k..len` via `ptr`.
+    unsafe {
+        let (len, ptr, inv) = (row.len(), row.as_mut_ptr(), 1.0 / exp_and_sum_avx2(row, max));
+        let (v_inv, mut k) = (_mm256_set1_ps(inv), 0);
         while k + 8 <= len {
-            let v = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(k)), v_inv);
-            _mm256_storeu_ps(ptr.add(k), v);
+            _mm256_storeu_ps(ptr.add(k), _mm256_mul_ps(_mm256_loadu_ps(ptr.add(k)), v_inv));
             k += 8;
         }
         for idx in k..len {
@@ -719,50 +768,38 @@ mod tests {
 
     #[test]
     fn softmax_row_and_cols_match_ieee_reference() {
-        let mut vals = vec![0.0f32; 403]; // odd length to exercise SIMD + tail
-        for (i, v) in vals.iter_mut().enumerate() {
-            *v = ((i as f32 * 0.37).sin() * 6.0) - 2.0;
-        }
+        let vals: Vec<f32> = (0..403).map(|i| ((i as f32 * 0.37).sin() * 6.0) - 2.0).collect();
         let scale = 32.0f32.powf(-0.5);
         let mut got = vals.clone();
         softmax_row_scaled(&mut got, scale);
-
         let scaled: Vec<f32> = vals.iter().map(|&v| v * scale).collect();
         let mx = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let exps: Vec<f32> = scaled.iter().map(|&v| (v - mx).exp()).collect();
         let sum: f32 = exps.iter().sum();
-        let want: Vec<f32> = exps.into_iter().map(|e| e / sum).collect();
-        for (a, b) in got.iter().zip(&want) {
-            assert!((a - b).abs() < 1e-6, "row softmax mismatch: got {a}, want {b}");
+        for (a, e) in got.iter().zip(&exps) {
+            assert!((a - e / sum).abs() < 1e-6);
         }
 
-        // Extreme underflow and non-finite fallback.
         let mut extreme = vec![-200.0, 0.0, -50.0, -88.0, -87.3, 1.0, -1000.0, 0.5, -90.0];
         softmax_row_scaled(&mut extreme, 1.0);
-        let sum_e: f32 = extreme.iter().sum();
-        assert!((sum_e - 1.0).abs() < 1e-6 && extreme.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(
+            (extreme.iter().sum::<f32>() - 1.0).abs() < 1e-6
+                && extreme.iter().all(|v| v.is_finite() && *v >= 0.0)
+        );
 
         let mut nf = vec![1.0, f32::NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         softmax_row_scaled(&mut nf, 1.0);
         assert!(nf.iter().all(|v| v.is_nan()));
 
-        // Column softmax over [16, 403].
         let (m, n) = (16, 403);
         let src: Vec<f32> = (0..m * n).map(|i| ((i as f32 * 0.13).cos()) * 4.0).collect();
-        let mut dst = vec![0.0f32; m * n];
-        let mut mx_buf = vec![0.0f32; n];
-        let mut sum_buf = vec![0.0f32; n];
+        let (mut dst, mut mx_buf, mut sum_buf) = (vec![0.0f32; m * n], vec![0.0f32; n], vec![0.0f32; n]);
         softmax_cols_row_major(&src, &mut dst, m, n, &mut mx_buf, &mut sum_buf);
         for j in 0..n {
-            let mut cmx = f32::NEG_INFINITY;
-            for r in 0..m {
-                cmx = cmx.max(src[r * n + j]);
-            }
+            let cmx = (0..m).fold(f32::NEG_INFINITY, |acc, r| acc.max(src[r * n + j]));
             let csum: f32 = (0..m).map(|r| (src[r * n + j] - cmx).exp()).sum();
             for r in 0..m {
-                let want_v = (src[r * n + j] - cmx).exp() / csum;
-                let got_v = dst[r * n + j];
-                assert!((got_v - want_v).abs() < 1e-6, "col softmax ({r},{j}): got {got_v}, want {want_v}");
+                assert!((dst[r * n + j] - (src[r * n + j] - cmx).exp() / csum).abs() < 1e-6);
             }
         }
     }

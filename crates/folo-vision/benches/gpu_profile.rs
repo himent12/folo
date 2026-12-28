@@ -9,8 +9,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use common::{
-    env_flag, env_list, env_parsed_list, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input,
-    gpu_throughput, gpu_timed_call, gpu_warmup, median, ms, parse_precisions, prec_label,
+    env_flag, env_parsed_list, for_gpu_configs, gpu_banner, gpu_fused_model, gpu_init, gpu_rand_input,
+    gpu_throughput, gpu_timed_call, gpu_warmup, median, ms, prec_label,
 };
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
@@ -93,20 +93,12 @@ fn profile(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool
 
 fn main() {
     let Some((dev, ctx)) = gpu_init("profile") else { return };
-    let s = ctx.summary();
-    println!("folo-vision GPU profile on {} ({}, driver {})", s.name, s.backend, s.driver);
+    gpu_banner("folo-vision GPU profile", &ctx);
     let list = env_flag("FOLO_BENCH_OPS");
     let batches: Vec<usize> = env_parsed_list("FOLO_BENCH_BATCH", "1,16");
-    let tc = ctx.tensor_cores();
-    for scale in env_list("FOLO_BENCH_SCALES", "n") {
-        for (_, prec, on) in parse_precisions("f32,f16tc") {
-            if !gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
-                continue;
-            }
-            for &batch in &batches {
-                profile(&scale, dev, &ctx, prec, on, batch, list);
-            }
+    for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "\n", |scale, _, prec, on| {
+        for &batch in &batches {
+            profile(scale, dev, &ctx, prec, on, batch, list);
         }
-    }
-    ctx.set_tensor_cores(tc);
+    });
 }

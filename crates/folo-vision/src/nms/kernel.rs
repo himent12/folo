@@ -34,22 +34,22 @@ impl<'a> Soa<'a> {
 
 /// Greedy NMS over `boxes` sorted by descending score; stops after `limit` survivors.
 pub fn nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> {
-    nms_sorted_inner(boxes, iou_thr, limit, false, false).0
+    suppress_prefix(boxes, boxes.len(), iou_thr, limit, false, false).0
 }
 
 /// [`nms_sorted`] also returning each input position's first suppressor index in `keep` (`u32::MAX` if none).
 pub fn nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
-    nms_sorted_inner(boxes, iou_thr, limit, true, false)
+    suppress_prefix(boxes, boxes.len(), iou_thr, limit, true, false)
 }
 
 /// Greedy DIoU-NMS (Zheng et al. 2020) over `boxes` sorted by descending score.
 pub fn diou_nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> {
-    nms_sorted_inner(boxes, iou_thr, limit, false, true).0
+    suppress_prefix(boxes, boxes.len(), iou_thr, limit, false, true).0
 }
 
 /// [`diou_nms_sorted`] with per-input owner tracking (same convention as [`nms_sorted_with_owner`]).
 pub fn diou_nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
-    nms_sorted_inner(boxes, iou_thr, limit, true, true)
+    suppress_prefix(boxes, boxes.len(), iou_thr, limit, true, true)
 }
 
 /// Soft-NMS (Bodla et al. 2017) over `boxes` and `scores` (not required to be pre-sorted).
@@ -314,16 +314,6 @@ fn suppress_diou_scalar(
     }
 }
 
-fn nms_sorted_inner(
-    boxes: &[Xyxy],
-    iou_thr: f32,
-    limit: usize,
-    track_owner: bool,
-    diou: bool,
-) -> (Vec<usize>, Vec<u32>) {
-    suppress_prefix(boxes, boxes.len(), iou_thr, limit, track_owner, diou)
-}
-
 // Only the score-ordered prefix may win. Every winner still suppresses
 // matching boxes in the entire suffix, including the unsorted tail.
 fn suppress_prefix(
@@ -382,24 +372,20 @@ fn suppress_prefix(
         };
         let rest_sup = &mut suppressed[start..];
         const CHUNK: usize = 4096;
-        if track_owner {
-            let rest_own = &mut owner[start..];
-            if rest_sup.len() >= PAR_SUPPRESS {
-                rest_sup
-                    .par_chunks_mut(CHUNK)
-                    .zip(rest_own.par_chunks_mut(CHUNK))
-                    .enumerate()
-                    .for_each(|(c, (sup, own))| pass(c * CHUNK, sup, Some(own)));
-            } else {
-                pass(0, rest_sup, Some(rest_own));
+        match (track_owner, rest_sup.len() >= PAR_SUPPRESS) {
+            (true, true) => rest_sup
+                .par_chunks_mut(CHUNK)
+                .zip(owner[start..].par_chunks_mut(CHUNK))
+                .enumerate()
+                .for_each(|(c, (sup, own))| pass(c * CHUNK, sup, Some(own))),
+            (true, false) => pass(0, rest_sup, Some(&mut owner[start..])),
+            (false, true) => {
+                rest_sup.par_chunks_mut(CHUNK).enumerate().for_each(|(c, sup)| pass(c * CHUNK, sup, None))
             }
-            if keep.len() == limit {
-                break;
-            }
-        } else if rest_sup.len() >= PAR_SUPPRESS {
-            rest_sup.par_chunks_mut(CHUNK).enumerate().for_each(|(c, sup)| pass(c * CHUNK, sup, None));
-        } else {
-            pass(0, rest_sup, None);
+            (false, false) => pass(0, rest_sup, None),
+        }
+        if keep.len() == limit {
+            break;
         }
     }
     (keep, owner)

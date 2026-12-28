@@ -137,29 +137,22 @@ fn write_atomic(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
 
 fn parse_epoch_snapshot_name(name: &str) -> Option<u32> {
     let digits = name.strip_prefix("epoch_")?.strip_suffix(".folo")?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u32>().ok()
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
 }
 
 fn prune_epoch_snapshots(written_path: &Path, keep_last_epochs: u32) -> Result<()> {
     let keep = keep_last_epochs as usize;
-    if keep == 0 {
-        return Ok(());
-    }
-    let Some(dir) = written_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(dir) = (keep > 0).then(|| written_path.parent()).flatten().filter(|p| !p.as_os_str().is_empty())
+    else {
         return Ok(());
     };
     let written_name = written_path.file_name();
     let mut entries: Vec<(u32, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| Error::io(dir, e))? {
         let entry = entry.map_err(|e| Error::io(dir, e))?;
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            continue;
-        }
-        let name = entry.file_name();
-        if let Some(ep) = name.to_str().and_then(parse_epoch_snapshot_name) {
+        if entry.file_type().is_ok_and(|t| t.is_file())
+            && let Some(ep) = entry.file_name().to_str().and_then(parse_epoch_snapshot_name)
+        {
             entries.push((ep, entry.path()));
         }
     }
@@ -191,24 +184,22 @@ impl Trainer {
     ) -> Result<Option<EpochFiles>> {
         self.settle_write()?;
         let Some(dir) = &self.opts_dir else { return Ok(None) };
-        let (weights, body) = (
-            dir.join("weights"),
-            serde_json::json!({ "epoch": e + 1, "classes": &self.data.classes, "samples": samples }),
-        );
+        let weights = dir.join("weights");
+        let body = serde_json::json!({ "epoch": e + 1, "classes": &self.data.classes, "samples": samples });
         let samples = (
             dir.join("samples").join(format!("epoch_{:03}.json", e + 1)),
             serde_json::to_string(&body).expect("samples"),
         );
         let last = weights.join("last.folo");
-        let snapshot = if self.cfg.keep_last_epochs > 0 {
-            Some(EpochSnapshot {
-                path: weights.join(format!("epoch_{:03}.folo", e + 1)),
-                meta: self.epoch_weights_metadata(e, metrics)?,
-                keep_last_epochs: self.cfg.keep_last_epochs,
+        let snapshot = (self.cfg.keep_last_epochs > 0)
+            .then(|| {
+                Ok::<_, Error>(EpochSnapshot {
+                    path: weights.join(format!("epoch_{:03}.folo", e + 1)),
+                    meta: self.epoch_weights_metadata(e, metrics)?,
+                    keep_last_epochs: self.cfg.keep_last_epochs,
+                })
             })
-        } else {
-            None
-        };
+            .transpose()?;
         #[cfg(test)]
         let (inline, gate) = tests::knobs(&last, e + 1);
         Ok(Some(EpochFiles {

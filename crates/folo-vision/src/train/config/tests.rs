@@ -290,34 +290,50 @@ fn lr_schedule_v2_overrides_and_transfer_caps_validate_and_round_trip() {
     assert_eq!(oc.warmup_iters(10), 0);
 
     // Validation bounds for WSD, CosineRestarts, v2 overrides, iou_loss_gain, and transfer_bias_lr_cap.
+    let check_bad = |f: fn(&mut TrainConfig)| {
+        let mut c = def.clone();
+        f(&mut c);
+        assert!(c.validate().is_err());
+    };
+    for ok_df in [0.01f32, 0.95] {
+        TrainConfig { wsd_decay_fraction: ok_df, ..def.clone() }.validate().unwrap();
+    }
     for bad_df in [0.0, 0.005, 0.96, -0.2, f32::NAN, f32::INFINITY] {
         assert!(TrainConfig { wsd_decay_fraction: bad_df, ..def.clone() }.validate().is_err());
     }
-    assert!(TrainConfig { restarts_cycles: 0, ..def.clone() }.validate().is_err());
     for bad_g in [-0.1, f32::NAN, f32::INFINITY] {
         assert!(TrainConfig { iou_loss_gain: bad_g, ..def.clone() }.validate().is_err());
         assert!(TrainConfig { transfer_bias_lr_cap: Some(bad_g), ..def.clone() }.validate().is_err());
     }
-    assert!(TrainConfig { v2_plus: Some(true), ..def.clone() }.validate().is_err());
-    assert!(TrainConfig { v2_iou_head: Some(true), ..def.clone() }.validate().is_err());
+    for m in [
+        (|c| c.restarts_cycles = 0) as fn(&mut TrainConfig),
+        |c| c.v2_plus = Some(true),
+        |c| c.v2_iou_head = Some(true),
+    ] {
+        check_bad(m);
+    }
     let mut v2 = TrainConfig::for_arch("folo2-n");
     (v2.v2_plus, v2.v2_iou_head, v2.v2_spd_stem, v2.v2_fullpad) =
         (Some(true), Some(true), Some(false), Some(false));
     v2.validate().unwrap();
 
     // `transfer_bias_lr_cap` clamps only transfer runs.
-    let scratch_capped = TrainConfig { transfer: false, transfer_bias_lr_cap: Some(0.01), ..def.clone() };
-    assert!((scratch_capped.resolve_optimizer(2000, 80).warmup_bias_lr - 0.1).abs() < 1e-12);
-    let xfer_capped = TrainConfig { transfer: true, transfer_bias_lr_cap: Some(0.01), ..def.clone() };
-    assert!((xfer_capped.resolve_optimizer(2000, 80).warmup_bias_lr - 0.01).abs() < 1e-12);
-    let xfer_explicit = TrainConfig {
-        transfer: true,
-        optimizer: OptimizerChoice::Musgd,
-        warmup_bias_lr: 0.1,
-        transfer_bias_lr_cap: Some(0.005),
-        ..def
-    };
-    assert!((xfer_explicit.resolve_optimizer(2000, 80).warmup_bias_lr - 0.005).abs() < 1e-12);
+    for (cfg, want) in [
+        (TrainConfig { transfer: false, transfer_bias_lr_cap: Some(0.01), ..def.clone() }, 0.1),
+        (TrainConfig { transfer: true, transfer_bias_lr_cap: Some(0.01), ..def.clone() }, 0.01),
+        (
+            TrainConfig {
+                transfer: true,
+                optimizer: OptimizerChoice::Musgd,
+                warmup_bias_lr: 0.1,
+                transfer_bias_lr_cap: Some(0.005),
+                ..def
+            },
+            0.005,
+        ),
+    ] {
+        assert!((cfg.resolve_optimizer(2000, 80).warmup_bias_lr - want).abs() < 1e-12);
+    }
 }
 
 #[test]
@@ -392,68 +408,48 @@ fn round_trip(cfg: TrainConfig) -> TrainConfig {
 }
 
 #[test]
-fn save_every_steps_defaults_omission_and_round_trip() {
+fn optional_training_knobs_defaults_omission_bounds_and_round_trip() {
     let def = zero_default("save_every_steps", |c| c.save_every_steps);
-    let enabled = TrainConfig { save_every_steps: 250, ..def };
+    let enabled = TrainConfig { save_every_steps: 250, ..def.clone() };
     assert_eq!(serde_json::to_value(&enabled).unwrap()["save_every_steps"], 250);
     assert_eq!(round_trip(enabled).save_every_steps, 250);
-}
 
-#[test]
-fn aux_head_gain_serde_defaults_and_validation() {
     zero_default("aux_head_gain", |c| c.aux_head_gain);
-
     for bad in [-0.1_f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.01] {
-        let mut c = TrainConfig::for_arch("folo2-n");
-        c.aux_head_gain = bad;
-        assert!(c.validate().is_err(), "expected invalid aux_head_gain={bad}");
+        assert!(TrainConfig { aux_head_gain: bad, ..TrainConfig::for_arch("folo2-n") }.validate().is_err());
     }
     let v1_err = TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch("folo-n") }
         .validate()
         .unwrap_err()
         .to_string();
     assert!(v1_err.contains("folo2-*"), "{v1_err}");
-
     for scale in ["n", "s", "m", "l", "x"] {
-        let mut c = TrainConfig::for_arch(format!("folo2-{scale}"));
-        c.aux_head_gain = 0.3;
-        assert_eq!(round_trip(c).aux_head_gain, 0.3);
+        let cfg = TrainConfig { aux_head_gain: 0.3, ..TrainConfig::for_arch(format!("folo2-{scale}")) };
+        assert_eq!(round_trip(cfg).aux_head_gain, 0.3);
     }
-}
 
-#[test]
-fn keep_last_epochs_defaults_omission_bounds_and_round_trip() {
-    let def = zero_default("keep_last_epochs", |c| c.keep_last_epochs);
-
+    zero_default("keep_last_epochs", |c| c.keep_last_epochs);
     for ok in [0, 1, 5, 100] {
         let cfg = TrainConfig { keep_last_epochs: ok, ..def.clone() };
-        let val = serde_json::to_value(&cfg).unwrap();
         assert_eq!(
-            val.get("keep_last_epochs").map(|v| v.as_u64().unwrap()),
+            serde_json::to_value(&cfg).unwrap().get("keep_last_epochs").map(|v| v.as_u64().unwrap()),
             (ok != 0).then_some(u64::from(ok))
         );
         assert_eq!(round_trip(cfg).keep_last_epochs, ok);
     }
-
     for bad in [101, 500, u32::MAX] {
         let err = TrainConfig { keep_last_epochs: bad, ..def.clone() }.validate().unwrap_err().to_string();
-        assert!(err.contains("keep_last_epochs"), "expected keep_last_epochs in `{err}`");
+        assert!(err.contains("keep_last_epochs"), "{err}");
     }
-}
 
-#[test]
-fn repeat_factor_t_defaults_omission_bounds_and_round_trip() {
-    let def = zero_default("repeat_factor_t", |c| c.repeat_factor_t);
-
+    zero_default("repeat_factor_t", |c| c.repeat_factor_t);
     for ok in [0.0_f32, 0.001, 0.05, 1.0] {
         let cfg = TrainConfig { repeat_factor_t: ok, ..def.clone() };
-        let val = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(val.get("repeat_factor_t").is_some(), ok != 0.0);
+        assert_eq!(serde_json::to_value(&cfg).unwrap().get("repeat_factor_t").is_some(), ok != 0.0);
         assert_eq!(round_trip(cfg).repeat_factor_t, ok);
     }
-
     for bad in [-0.001_f32, -1.0, 1.001, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let err = TrainConfig { repeat_factor_t: bad, ..def.clone() }.validate().unwrap_err().to_string();
-        assert!(err.contains("repeat_factor_t"), "expected repeat_factor_t in `{err}`");
+        assert!(err.contains("repeat_factor_t"), "{err}");
     }
 }

@@ -250,31 +250,35 @@ fn explicit_overrides_win_and_unsupported_combinations_are_handled_clearly() {
 
 #[test]
 fn detector_and_metadata_profiles_agree_across_v1_v2_coco_and_custom() {
+    let v1_with_coco = |seed| {
+        let mut m = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(seed)).unwrap();
+        m.set_classes(coco_names()).unwrap();
+        m
+    };
     // 1. Fresh/fine-tuned 80-class COCO-named model without `coco_fit` stays `CustomO2m` (never blindly `CocoO2m`).
-    let mut v1 = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(7)).unwrap();
-    v1.set_classes(coco_names()).unwrap();
+    let mut v1 = v1_with_coco(7);
     v1.set_imgsz(640);
     let mut d1 = Detector::from(v1);
     let p_unmarked = d1.checkpoint_profile();
-    let p_unmarked_meta = CheckpointProfile::from_metadata(&d1.metadata().unwrap());
-    assert_eq!(p_unmarked, p_unmarked_meta);
+    assert_eq!(p_unmarked, CheckpointProfile::from_metadata(&d1.metadata().unwrap()));
     assert!(p_unmarked.is_coco_classes && !p_unmarked.coco_fit && is_coco_classes(d1.classes()));
     assert_eq!(p_unmarked.tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);
 
     // 2. Explicit `coco_fit` metadata round-trips through `Detector::metadata()`, `.folo` save/load, and `from_file`,
     //    while transfer-loading or in-place loads update/clear `coco_fit` atomically.
     d1.set_coco_fit(true);
-    let p_det = d1.checkpoint_profile();
     let meta_fit = d1.metadata().unwrap();
-    let p_meta = CheckpointProfile::from_metadata(&meta_fit);
-    assert_eq!(p_det, p_meta);
+    assert_eq!(d1.checkpoint_profile(), CheckpointProfile::from_metadata(&meta_fit));
     assert_eq!(meta_fit.extra.get(COCO_FIT_META_KEY).map(String::as_str), Some("true"));
-    assert_eq!(p_det.tier_for(HeadMode::O2m), CheckpointTier::CocoO2m);
+    assert_eq!(d1.checkpoint_profile().tier_for(HeadMode::O2m), CheckpointTier::CocoO2m);
 
     let dir = TestDir::new("presets-coco-fit");
-    let coco_path = dir.path().join("coco_marked.folo");
-    d1.as_v1().unwrap().save(&coco_path).unwrap();
-    let coco_file = ModelFile::open(&coco_path).unwrap();
+    let save_open = |m: &FoloModel, name: &str| {
+        let p = dir.path().join(name);
+        m.save(&p).unwrap();
+        ModelFile::open(&p).unwrap()
+    };
+    let coco_file = save_open(d1.as_v1().unwrap(), "coco_marked.folo");
     assert_eq!(CheckpointProfile::from_file(&coco_file).tier_for(HeadMode::O2m), CheckpointTier::CocoO2m);
     let loaded = Detector::from_file(&coco_file, Purpose::Inference).unwrap().0;
     assert!(
@@ -285,26 +289,19 @@ fn detector_and_metadata_profiles_agree_across_v1_v2_coco_and_custom() {
     // (a) transfer-loading it into an ALREADY `coco_fit = true` unfused model clears `coco_fit` (and saved metadata),
     // (b) strict inference loading of `coco_file` into an unmarked model adopts `coco_fit = true`,
     // (c) strict training loading clears `coco_fit = false`.
-    let mut unmarked_v1 =
-        FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(12)).unwrap();
-    unmarked_v1.set_classes(coco_names()).unwrap();
-    let unmarked_path = dir.path().join("custom_80.folo");
-    unmarked_v1.save(&unmarked_path).unwrap();
-    let unmarked_file = ModelFile::open(&unmarked_path).unwrap();
+    let unmarked_v1 = v1_with_coco(12);
+    let unmarked_file = save_open(&unmarked_v1, "custom_80.folo");
 
     loaded.transfer_from(&unmarked_file).unwrap();
-    assert!(!loaded.coco_fit(), "in-place transfer_from must clear stale coco_fit");
+    assert!(!loaded.coco_fit() && !loaded.metadata().unwrap().extra.contains_key(COCO_FIT_META_KEY));
     assert_eq!(loaded.checkpoint_profile().tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);
-    assert!(!loaded.metadata().unwrap().extra.contains_key(COCO_FIT_META_KEY));
 
-    unmarked_v1.load(&coco_file, LoadOptions::strict(Purpose::Inference)).unwrap();
-    assert!(unmarked_v1.coco_fit(), "in-place strict inference load must adopt coco_fit");
+    for (purpose, want_fit) in [(Purpose::Inference, true), (Purpose::Training, false)] {
+        unmarked_v1.load(&coco_file, LoadOptions::strict(purpose)).unwrap();
+        assert_eq!(unmarked_v1.coco_fit(), want_fit, "{purpose:?}");
+    }
 
-    unmarked_v1.load(&coco_file, LoadOptions::strict(Purpose::Training)).unwrap();
-    assert!(!unmarked_v1.coco_fit(), "strict training load must clear coco_fit");
-
-    let mut fresh = FoloModel::with_rng(ModelConfig::new("n", 80).unwrap(), &mut Rng::seed(8)).unwrap();
-    fresh.set_classes(coco_names()).unwrap();
+    let fresh = v1_with_coco(8);
     fresh.transfer_from(&coco_file).unwrap();
     assert!(!fresh.coco_fit());
     assert_eq!(Detector::from(fresh).checkpoint_profile().tier_for(HeadMode::O2m), CheckpointTier::CustomO2m);

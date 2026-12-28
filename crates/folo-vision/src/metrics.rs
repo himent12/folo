@@ -193,12 +193,11 @@ impl Evaluator {
 
     fn add_image_inner(&mut self, image_id: Option<String>, preds: &[Detection], truths: &[Truth]) {
         let nc = self.num_classes;
-        for p in preds {
-            assert!((p.class as usize) < nc, "Evaluator: prediction class {} >= num_classes {nc}", p.class);
-        }
-        for t in truths {
-            assert!((t.class as usize) < nc, "Evaluator: truth class {} >= num_classes {nc}", t.class);
-        }
+        assert!(
+            preds.iter().all(|p| (p.class as usize) < nc),
+            "Evaluator: prediction class >= num_classes {nc}"
+        );
+        assert!(truths.iter().all(|t| (t.class as usize) < nc), "Evaluator: truth class >= num_classes {nc}");
         let image_index = self.num_images;
         self.num_images += 1;
         if self.cfg.record_diagnostics {
@@ -220,9 +219,7 @@ impl Evaluator {
         self.s.gt_order.clear();
         for (i, t) in truths.iter().enumerate() {
             let ign = coco && outside_coco_area(&t.bbox);
-            if !ign {
-                self.gt_counts[t.class as usize] += 1;
-            }
+            self.gt_counts[t.class as usize] += u64::from(!ign);
             self.s.gt_order.push((((t.class as u64) << 1) | u64::from(ign), i as u32));
         }
         self.s.gt_order.sort_unstable();
@@ -282,18 +279,15 @@ impl Evaluator {
                 s.ious.push(v);
             }
         }
-        s.tp_bits.clear();
-        s.ig_bits.clear();
-        s.tp_bits.resize(np, 0);
-        s.ig_bits.resize(np, 0);
+        reset_vec(&mut s.tp_bits, np, 0);
+        reset_vec(&mut s.ig_bits, np, 0);
         if max_iou >= self.thresholds[0].min(1.0 - 1e-10) {
             for (t, &thr) in self.thresholds.iter().enumerate() {
                 let thr_cap = thr.min(1.0 - 1e-10);
                 if max_iou < thr_cap {
                     break;
                 }
-                s.gt_matched.clear();
-                s.gt_matched.resize(ng, false);
+                reset_vec(&mut s.gt_matched, ng, false);
                 for (d, (tp_d, ig_d)) in s.tp_bits.iter_mut().zip(s.ig_bits.iter_mut()).enumerate() {
                     let (mut best, mut m) = (thr_cap, usize::MAX);
                     for (g, &v) in s.ious[d * ng..(d + 1) * ng].iter().enumerate() {
@@ -309,11 +303,7 @@ impl Evaluator {
                     }
                     if m != usize::MAX {
                         s.gt_matched[m] = true;
-                        if m < n_reg {
-                            *tp_d |= 1 << t
-                        } else {
-                            *ig_d |= 1 << t
-                        };
+                        *(if m < n_reg { tp_d } else { ig_d }) |= 1 << t;
                     }
                 }
             }
@@ -350,10 +340,8 @@ impl Evaluator {
             }
         }
         s.pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        s.gt_matched.clear();
-        s.pred_used.clear();
-        s.gt_matched.resize(truths.len(), false);
-        s.pred_used.resize(preds.len(), false);
+        reset_vec(&mut s.gt_matched, truths.len(), false);
+        reset_vec(&mut s.pred_used, preds.len(), false);
         for &(_, gi, pi) in &s.pairs {
             let (gi, pi) = (gi as usize, pi as usize);
             if !s.gt_matched[gi] && !s.pred_used[pi] {
@@ -362,14 +350,10 @@ impl Evaluator {
             }
         }
         for (gi, g) in truths.iter().enumerate() {
-            if !s.gt_matched[gi] {
-                self.confusion[nc * stride + g.class as usize] += 1;
-            }
+            self.confusion[nc * stride + g.class as usize] += u64::from(!s.gt_matched[gi]);
         }
         for (pi, p) in preds.iter().enumerate() {
-            if kept(p) && !s.pred_used[pi] {
-                self.confusion[p.class as usize * stride + nc] += 1;
-            }
+            self.confusion[p.class as usize * stride + nc] += u64::from(kept(p) && !s.pred_used[pi]);
         }
     }
 
@@ -383,21 +367,13 @@ impl Evaluator {
         let base_index = self.num_images;
         self.num_images += other.num_images;
         self.num_preds += other.num_preds;
-        for (a, b) in self.dets.iter_mut().zip(other.dets) {
-            a.extend(b);
-        }
-        for (a, b) in self.gt_counts.iter_mut().zip(other.gt_counts) {
-            *a += b;
-        }
-        for (a, b) in self.confusion.iter_mut().zip(other.confusion) {
-            *a += b;
-        }
-        if !other.diagnostics.is_empty() {
-            self.diagnostics.extend(other.diagnostics.into_iter().map(|mut d| {
-                d.image_index += base_index;
-                d
-            }));
-        }
+        self.dets.iter_mut().zip(other.dets).for_each(|(a, b)| a.extend(b));
+        self.gt_counts.iter_mut().zip(other.gt_counts).for_each(|(a, b)| *a += b);
+        self.confusion.iter_mut().zip(other.confusion).for_each(|(a, b)| *a += b);
+        self.diagnostics.extend(other.diagnostics.into_iter().map(|mut d| {
+            d.image_index += base_index;
+            d
+        }));
     }
 
     /// Compute the [`EvalReport`] without consuming the accumulated state.
@@ -550,6 +526,12 @@ pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u
             .map(|(i, d)| (((d.class as u64) << 32) | desc_f32_key(d.score) as u64, i as u32)),
     );
     out.sort_unstable();
+}
+
+#[inline]
+pub(crate) fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
+    v.clear();
+    v.resize(n, val);
 }
 
 #[inline]

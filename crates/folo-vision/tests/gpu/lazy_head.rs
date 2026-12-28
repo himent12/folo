@@ -187,8 +187,8 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
     assert_eq!(det_bits(&d0.images[0].detections), det_bits(&d1.images[0].detections));
 
     // 3. per_class_conf & conf_inclusive bit-exact parity
-    let x128 = rand_input([2, 3, 128, 128], 77, dev, DType::F32);
-    let map = BTreeMap::from([(0, 0.58), (1, 0.42)]);
+    let (x128, map) =
+        (rand_input([2, 3, 128, 128], 77, dev, DType::F32), BTreeMap::from([(0, 0.58), (1, 0.42)]));
     for (tag, md) in [("o2m", &m), ("o2o", &m_o2o)] {
         md.set_forward_plans(true);
         let dense = md.forward(&x128).unwrap();
@@ -212,11 +212,7 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
     (raw[idx(0, 1, 4, 3)], raw[idx(1, 2, 2, 5)], raw[idx(0, 0, 0, 7)]) =
         (f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
     let raw_cpu = Tensor::from_vec(raw, [b, 4 * rm, an]).unwrap();
-    let mut dtypes = vec![DType::F32];
-    if ctx.caps().shader_f16 {
-        dtypes.push(DType::F16);
-    }
-    for dt in dtypes {
+    for dt in std::iter::once(DType::F32).chain(ctx.caps().shader_f16.then_some(DType::F16)) {
         let raw_dt = raw_cpu.to_dtype(dt).unwrap();
         let (ref_f32, raw_gpu) = (f32s(&raw_dt.to_dtype(DType::F32).unwrap()), on_dev(&raw_dt, dev));
         for (want_m, want_e) in [(true, false), (false, true), (true, true)] {
@@ -253,7 +249,6 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
     }
     // 5. Verify inline DFL stats eliminate `det_dfl_stats` on both candidate-first and dense decode.
     {
-        let _g = no_grad();
         let nms_sebf = NmsConfig {
             conf: 0.25,
             iou: 0.78,
@@ -264,15 +259,9 @@ fn v1_gpu_candidates_first_fusion_dfl_stats_per_class_and_mixed_overflow() {
         let x160 = rand_input([2, 3, 160, 160], 103, dev, DType::F32);
         let dense = m.forward(&x160).unwrap();
         let (cands, lazy_ops) = trace_ops(&ctx, || m.predict_candidates(&x160, &nms_sebf).unwrap());
-        assert!(
-            lazy_ops.contains(&"sites_decode") && !lazy_ops.contains(&"det_dfl_stats"),
-            "candidate-first SEBF+DFL-Rank should inline DFL stats: {lazy_ops:?}"
-        );
+        assert!(lazy_ops.contains(&"sites_decode") && !lazy_ops.contains(&"det_dfl_stats"), "{lazy_ops:?}");
         let (dense_dets, dense_ops) = trace_ops(&ctx, || dense.detections(&nms_sebf).unwrap());
-        assert!(
-            dense_ops.contains(&"detect") && !dense_ops.contains(&"det_dfl_stats"),
-            "dense SEBF+DFL-Rank should inline DFL stats: {dense_ops:?}"
-        );
+        assert!(dense_ops.contains(&"detect") && !dense_ops.contains(&"det_dfl_stats"), "{dense_ops:?}");
         assert_batch_det_bits_eq(&finish_all(&m, &cands, &nms_sebf), &dense_dets, "inline SEBF+DFL-Rank");
     }
 
@@ -344,29 +333,21 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
     }
 
     // 1. v2 lazy head f32/f16 + O2M/O2O + fusion/score + overflow + ForwardPlans replay
-    for dt in dtypes {
+    for dt in std::iter::once(DType::F32).chain(ctx.caps().shader_f16.then_some(DType::F16)) {
         for head in [HeadMode::O2m, HeadMode::O2o] {
-            let m = v2_model(5, head, false, dev, dt, -0.4);
-            let x = rand_input([2, 3, 160, 160], 7, dev, dt);
+            let (m, x) = (v2_model(5, head, false, dev, dt, -0.4), rand_input([2, 3, 160, 160], 7, dev, dt));
             for conf in [0.9999, 0.45, 0.001] {
-                check_v2_lazy_vs_dense(
-                    &m,
-                    &x,
-                    &NmsConfig { conf, iou: 1.0, max_det: 1000, ..Default::default() },
-                    &format!("{dt:?} {head:?}"),
-                );
+                let nms = NmsConfig { conf, iou: 1.0, max_det: 1000, ..Default::default() };
+                check_v2_lazy_vs_dense(&m, &x, &nms, &format!("{dt:?} {head:?}"));
             }
             for (fusion, score) in [
                 (BoxFusion::Dfl, ScoreRule::None),
                 (BoxFusion::Sebf, ScoreRule::Elc),
                 (BoxFusion::Dfl, ScoreRule::DflConsensus),
             ] {
-                check_v2_lazy_vs_dense(
-                    &m,
-                    &x,
-                    &NmsConfig { conf: 0.38, iou: 0.7, max_det: 100, fusion, score, ..Default::default() },
-                    "v2 fusion",
-                );
+                let nms =
+                    NmsConfig { conf: 0.38, iou: 0.7, max_det: 100, fusion, score, ..Default::default() };
+                check_v2_lazy_vs_dense(&m, &x, &nms, "v2 fusion");
             }
             let x_big = rand_input([1, 3, 320, 320], 8, dev, dt);
             check_v2_lazy_vs_dense(
@@ -395,17 +376,19 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
         }
     }
 
-    // 2. Quality/IoU-head decode edge cases (NaN soft/matrix winner, tiny prob, inclusive ULP cutoff, class-filtered parallel stats, small IoU plan replay)
+    // 2. Quality/IoU-head decode edge cases
     {
-        let _g = no_grad();
-        let x64 = rand_input([1, 3, 64, 64], 182, dev, DType::F32);
-        let mq = v2_model(2, HeadMode::O2m, true, dev, DType::F32, 0.0);
+        let (_g, x64, mq) = (
+            no_grad(),
+            rand_input([1, 3, 64, 64], 182, dev, DType::F32),
+            v2_model(2, HeadMode::O2m, true, dev, DType::F32, 0.0),
+        );
         let mut out = mq.forward(&x64).unwrap();
         let a = out.num_anchors();
         let mut cls = vec![-1000.0f32; 2 * a];
         (cls[0], cls[a]) = (f32::NAN, 0.0);
         out.cls_raw = on_dev(&Tensor::from_vec(cls, [1, 2, a]).unwrap(), dev);
-        out.iou_raw = Some(on_dev(&Tensor::from_vec(vec![0.0f32; a], [1, 1, a]).unwrap(), dev));
+        out.iou_raw = Some(on_dev(&Tensor::zeros([1, 1, a]), dev));
         let alpha = DEFAULT_IOU_FUSION_ALPHA;
         for nms_kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
             let nms = NmsConfig {
@@ -426,12 +409,12 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
         let mut cls2 = vec![-1000.0f32; 2 * a];
         cls2[0] = 0.0;
         out.cls_raw = on_dev(&Tensor::from_vec(cls2, [1, 2, a]).unwrap(), dev);
-        out.iou_raw = Some(on_dev(&Tensor::from_vec(vec![-90.0f32; a], [1, 1, a]).unwrap(), dev));
+        out.iou_raw = Some(on_dev(&Tensor::full([1, 1, a], -90.0f32), dev));
         assert!(
             out.detections(&NmsConfig { conf: 1e-21, ..Default::default() }, alpha).unwrap()[0][0].score
                 > 1e-20
         );
-        out.iou_raw = Some(on_dev(&Tensor::from_vec(vec![-0.1875f32; a], [1, 1, a]).unwrap(), dev));
+        out.iou_raw = Some(on_dev(&Tensor::full([1, 1, a], -0.1875f32), dev));
         let sc0 = out.decode_images(alpha).unwrap()[0].1[0];
         let inc = NmsConfig {
             conf: 0.7,
@@ -496,8 +479,7 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
             nms.per_class_conf = Some([(best.class, best.score)].into());
             for inc in [false, true, false] {
                 nms.conf_inclusive = inc;
-                let want = dense.detections(&nms, alpha).unwrap();
-                let b0 = mi.plan_replays();
+                let (want, b0) = (dense.detections(&nms, alpha).unwrap(), mi.plan_replays());
                 (0..3)
                     .for_each(|_| assert_batch_det_bits_eq(&finish_v2(&mi, &x128, &nms), &want, "small IoU"));
                 assert!(mi.plan_replays() > b0);
@@ -505,7 +487,7 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
         }
     }
 
-    // 3. Dense v2 ForwardPlans (incl. O2O + IoU-head raw tensors) + activation mutation invalidation + Predictor GPU-vs-CPU parity
+    // 3. Dense v2 ForwardPlans + activation mutation invalidation + Predictor GPU-vs-CPU parity
     {
         let _g = no_grad();
         let mo = v2_model(3, HeadMode::O2o, true, dev, DType::F32, -0.3);
@@ -535,8 +517,10 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
     }
     let mut m_mut = v2_model(3, HeadMode::O2m, false, dev, DType::F32, -0.3);
     m_mut.set_forward_plans(true);
-    let xg = rand_input([1, 3, 128, 128], 91, dev, DType::F32);
-    let mut_nms = NmsConfig { conf: 0.35, iou: 0.7, max_det: 100, ..Default::default() };
+    let (xg, mut_nms) = (
+        rand_input([1, 3, 128, 128], 91, dev, DType::F32),
+        NmsConfig { conf: 0.35, iou: 0.7, max_det: 100, ..Default::default() },
+    );
     let eval_both = |m: &FoloV2Model| {
         let _g = no_grad();
         (f32s(&m.forward(&xg).unwrap().box_raw), finish_v2(m, &xg, &mut_nms))
@@ -553,8 +537,8 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
         b0 != bu && bp == bu && det_bits(&c0[0]) != det_bits(&cu[0]) && det_bits(&cp[0]) == det_bits(&cu[0])
     );
 
-    let img = Image::new(128, 96, [120; 3]);
-    let pcfg = PredictConfig { imgsz: 128, conf: 0.35, ..Default::default() };
+    let (img, pcfg) =
+        (Image::new(128, 96, [120; 3]), PredictConfig { imgsz: 128, conf: 0.35, ..Default::default() });
     for iou_head in [false, true] {
         let mg = v2_model(3, HeadMode::O2m, iou_head, dev, DType::F32, -0.3);
         let mut mc = mg.fused_eval_clone().unwrap();
@@ -572,15 +556,14 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
     }
 
     // 4. v2 GPU distillation with iou_head & BCKD/GT-verify
-    let dir = TestDir::new("gpu-v2-distill");
-    let data = || synth_data(10, 2, 64, 5, 3);
+    let (dir, data) = (TestDir::new("gpu-v2-distill"), || synth_data(10, 2, 64, 5, 3));
     let mut tm = FoloV2Model::with_rng(
         FoloV2Config::new("n", 2).unwrap().with_head(HeadMode::O2o).with_iou_head(true),
         &mut Rng::seed(41),
     )
     .unwrap();
     tm.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    let t_path = dir.join("v2-teacher.folo");
+    let (t_path, ckpt) = (dir.join("v2-teacher.folo"), dir.join("v2-iou-seed.folo"));
     tm.save(&t_path).unwrap();
     let base = TrainConfig {
         arch: "folo2-n".into(),
@@ -589,7 +572,6 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
         workers: 1,
         ..gpu_train_cfg(1, 2, 2, false)
     };
-    let ckpt = dir.join("v2-iou-seed.folo");
     save_v2_iou_seed_checkpoint(&ckpt, &base, &data());
     let run_kd = |g: f32, gv: bool| {
         let mut d = DistillConfig::new(t_path.to_string_lossy());
@@ -611,13 +593,14 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
 #[test]
 fn v2_iou_inline_dfl_stats_and_batched_model_project_upcat2x_dispatch() {
     let Some((dev, ctx, _guard)) = gpu_with_tc(false) else { return };
-    let _g = no_grad();
-    let prev_tc = ctx.tensor_cores();
+    let (_g, prev_tc) = (no_grad(), ctx.tensor_cores());
     ctx.set_tensor_cores(false);
 
     // 1. v2 iou_head SEBF+DFL-Rank runs `sites_decode_iou` inline without `det_dfl_stats`.
-    let mi = v2_model(4, HeadMode::O2m, true, dev, DType::F32, 0.0);
-    let x160 = rand_input([2, 3, 160, 160], 119, dev, DType::F32);
+    let (mi, x160) = (
+        v2_model(4, HeadMode::O2m, true, dev, DType::F32, 0.0),
+        rand_input([2, 3, 160, 160], 119, dev, DType::F32),
+    );
     let nms_sebf = NmsConfig {
         conf: 0.25,
         iou: 0.78,
@@ -628,16 +611,12 @@ fn v2_iou_inline_dfl_stats_and_batched_model_project_upcat2x_dispatch() {
     if mi.candidates_first_applies(dev, &nms_sebf) {
         let want_v2 = mi.forward(&x160).unwrap().detections(&nms_sebf, DEFAULT_IOU_FUSION_ALPHA).unwrap();
         let (cands_v2, ops_v2) = trace_ops(&ctx, || mi.predict_candidates(&x160, &nms_sebf).unwrap());
-        assert!(
-            ops_v2.contains(&"sites_decode_iou") && !ops_v2.contains(&"det_dfl_stats"),
-            "v2 iou_head SEBF+DFL-Rank should inline DFL stats: {ops_v2:?}"
-        );
+        assert!(ops_v2.contains(&"sites_decode_iou") && !ops_v2.contains(&"det_dfl_stats"), "{ops_v2:?}");
         let got_v2: Vec<_> = cands_v2.iter().map(|c| mi.finish_candidates(c, &nms_sebf)).collect();
         assert_batch_det_bits_eq(&got_v2, &want_v2, "v2 iou_head inline SEBF+DFL-Rank");
     }
 
-    // 2. Model-level `project_upcat2x` & `sppf_maxpool3` dispatch at B = 2
-    //    (384x384 -> coarse 12x12=144 & 24x24=576 >= 128 sites).
+    // 2. Model-level `project_upcat2x` & `sppf_maxpool3` dispatch at B = 2.
     let x384 = rand_input([2, 3, 384, 384], 121, dev, DType::F32);
     let check_neck_sppf = |tag: &str, run: &dyn Fn()| {
         let (_, ops) = trace_ops(&ctx, run);
@@ -666,18 +645,15 @@ fn v2_iou_inline_dfl_stats_and_batched_model_project_upcat2x_dispatch() {
             let _ = mv2.forward(&x384).unwrap();
         });
     }
-
     ctx.set_tensor_cores(prev_tc);
 }
 
 struct PreflightCapGuard(Option<u64>);
-
 impl PreflightCapGuard {
     fn set(cap: u64) -> Self {
         Self(folo_gpu::set_storage_preflight_cap(Some(cap)))
     }
 }
-
 impl Drop for PreflightCapGuard {
     fn drop(&mut self) {
         folo_gpu::set_storage_preflight_cap(self.0);
@@ -687,14 +663,9 @@ impl Drop for PreflightCapGuard {
 #[test]
 fn tight_storage_limit_declines_inline_and_runs_chunked_fallbacks() {
     let Some((dev, ctx, _guard)) = gpu_with_tc(false) else { return };
-    let _g = no_grad();
-    let prev_tc = ctx.tensor_cores();
+    let (_g, prev_tc) = (no_grad(), ctx.tensor_cores());
     ctx.set_tensor_cores(false);
 
-    // 1. Dense fallback with tight cap (32 KiB):
-    //    B = 2, A = 525 (160x160), conf = 0.0 -> all 1050 candidates survive (dense stats path).
-    //    Compact 7-word = 29,408 B (class 32 KiB) fits; wide 16-word = 67,208 B declines;
-    //    unchunked 9-ch F32 stats = 37,800 B (class 40 KiB) > 32 KiB -> splits into 2 x [1, 9, 525] chunks!
     let m = folo_infer(3, "o2m", dev, DType::F32, 0.0, "lazy-gpu-cap");
     let x2 = rand_input([2, 3, 160, 160], 211, dev, DType::F32);
     let dense_out = m.forward(&x2).unwrap();
@@ -710,45 +681,27 @@ fn tight_storage_limit_declines_inline_and_runs_chunked_fallbacks() {
     {
         let _cap = PreflightCapGuard::set(32 * 1024);
         let (got_dense, ops) = trace_ops(&ctx, || dense_out.detections(&nms_dense).unwrap());
-        let dfl_dispatches = ops.iter().filter(|&&n| n == "det_dfl_stats").count();
-        assert!(
-            dfl_dispatches >= 2,
-            "expected chunked dense det_dfl_stats fallback (>=2 dispatches), got {dfl_dispatches}: {ops:?}"
-        );
+        assert!(ops.iter().filter(|&&n| n == "det_dfl_stats").count() >= 2, "{ops:?}");
         assert_batch_det_bits_eq(&got_dense, &want_dense, "dense chunked fallback parity");
     }
 
-    // 2. Site decode fallback with tight cap (64 KiB):
-    //    B = 4, 160x160 (caps [400, 100, 25], sum=525): compact 7-word = 58,832 B (class 64 KiB) fits;
-    //    inline 8-word (entropy-only) = 67,232 B (class 80 KiB) declines, and old concatenated [out, sites]
-    //    would have been 67,280 B (class 80 KiB > 64 KiB). New separate-buffer + chunked fallback fits cleanly!
-    let x4 = rand_input([4, 3, 160, 160], 213, dev, DType::F32);
-    let nms_sebf35 = nms_sebf(0.35);
+    let (x4, nms_sebf35) = (rand_input([4, 3, 160, 160], 213, dev, DType::F32), nms_sebf(0.35));
     let nms_ent = NmsConfig { fusion: BoxFusion::None, score: ScoreRule::DflRepulse, ..nms_sebf35.clone() };
     if m.candidates_first_applies(dev, &nms_sebf35) {
         for (tag, nms) in [("v1 entropy-only", &nms_ent), ("v1 sebf+dfl-rank", &nms_sebf35)] {
             let want = finish_all(&m, &m.predict_candidates(&x4, nms).unwrap(), nms);
             let _cap = PreflightCapGuard::set(64 * 1024);
             let (cands, ops) = trace_ops(&ctx, || m.predict_candidates(&x4, nms).unwrap());
-            assert!(
-                ops.contains(&"sites_decode") && ops.contains(&"det_dfl_stats"),
-                "{tag}: expected sites_decode + det_dfl_stats fallback under 64 KiB cap, got {ops:?}"
-            );
+            assert!(ops.contains(&"sites_decode") && ops.contains(&"det_dfl_stats"), "{tag}: {ops:?}");
             assert_batch_det_bits_eq(&finish_all(&m, &cands, nms), &want, tag);
         }
-
-        // Also test FoloV2Model (iou_head = true) site decode fallback under 64 KiB cap.
         let mi = v2_model(4, HeadMode::O2m, true, dev, DType::F32, 0.0);
         let want_v2 = finish_v2(&mi, &x4, &nms_sebf35);
         let _cap = PreflightCapGuard::set(64 * 1024);
         let (got_v2, ops_v2) = trace_ops(&ctx, || finish_v2(&mi, &x4, &nms_sebf35));
-        assert!(
-            ops_v2.contains(&"sites_decode_iou") && ops_v2.contains(&"det_dfl_stats"),
-            "v2 iou fallback expected sites_decode_iou + det_dfl_stats under 64 KiB cap, got {ops_v2:?}"
-        );
+        assert!(ops_v2.contains(&"sites_decode_iou") && ops_v2.contains(&"det_dfl_stats"), "{ops_v2:?}");
         assert_batch_det_bits_eq(&got_v2, &want_v2, "v2 iou site fallback parity");
     }
-
     ctx.set_tensor_cores(prev_tc);
 }
 
@@ -764,29 +717,17 @@ fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
     let anchors = make_anchors(264, 264, &[8], 0.5);
     let (b, a) = (3, anchors.len());
     assert!(a > 1024);
-    // Sparse, empty, then overflow. Class 1 fills the last image's records before the host
-    // class filter. Only well-separated winners and one overlapping pair survive that filter.
     let mut cls = vec![-1000f32; b * 2 * a];
     cls[5 * a..].fill(-1.);
     let mut iou = vec![0f32; b * (a + 2)];
     for img in [0, 2] {
-        let c = &mut cls[img * 2 * a..][..2 * a];
-        let z = &mut iou[img * (a + 2) + 1..][..a];
-        c[0] = f32::NAN;
-        c[a] = 3.;
-        c[7] = 2.;
-        c[a + 7] = f32::NAN;
-        c[8] = 1.;
-        c[a - 1] = 1.5;
-        c[540] = 0.25;
-        z[7] = if img == 0 { 2. } else { -2. };
-        z[8] = -0.5;
-        z[a - 1] = -z[7];
-        z[540] = f32::NAN;
+        let (c, z) = (&mut cls[img * 2 * a..][..2 * a], &mut iou[img * (a + 2) + 1..][..a]);
+        (c[0], c[a], c[7], c[a + 7], c[8], c[a - 1], c[540]) = (f32::NAN, 3., 2., f32::NAN, 1., 1.5, 0.25);
+        (z[7], z[8], z[a - 1], z[540]) =
+            (if img == 0 { 2. } else { -2. }, -0.5, if img == 0 { -2. } else { 2. }, f32::NAN);
     }
     let mut linear = [0.; 27];
-    linear[25] = 0.5;
-    linear[26] = 0.25;
+    (linear[25], linear[26]) = (0.5, 0.25);
     let rank = NmsConfig {
         conf: 0.05,
         iou: 0.78,
@@ -823,11 +764,11 @@ fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
         num_classes: 2,
     };
     let make_head = |device, dt| {
-        let upload = |t: &Tensor| t.to_dtype(dt).unwrap().to_device(device).unwrap();
+        let up = |t: &Tensor| t.to_dtype(dt).unwrap().to_device(device).unwrap();
         HeadOutputV2 {
-            box_raw: upload(&cpu.box_raw),
-            cls_raw: upload(&cpu.cls_raw),
-            iou_raw: Some(upload(cpu.iou_raw.as_ref().unwrap()).narrow(2, 1, a).unwrap()),
+            box_raw: up(&cpu.box_raw),
+            cls_raw: up(&cpu.cls_raw),
+            iou_raw: Some(up(cpu.iou_raw.as_ref().unwrap()).narrow(2, 1, a).unwrap()),
             ..cpu.clone()
         }
     };
@@ -838,13 +779,9 @@ fn v2_rank_iou_uses_class_only_gpu_candidates_and_original_anchor_logits() {
             assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3, 0, 3]);
             assert_ne!(want[0], want[2], "IoU logits must affect ranking");
         }
-        ctx.trace_begin();
-        let got = head.detections(nms, 0.).unwrap();
-        let ops: Vec<_> = ctx.trace_end().iter().map(|op| op.name).collect();
+        let (got, ops) = trace_ops(&ctx, || head.detections(nms, 0.).unwrap());
         assert_eq!(ops.contains(&"detect"), compact, "{ops:?}");
-        if compact {
-            assert!(!ops.contains(&"softmax") && !ops.contains(&"det_dfl_stats"), "{ops:?}");
-        }
+        assert!(!compact || (!ops.contains(&"softmax") && !ops.contains(&"det_dfl_stats")), "{ops:?}");
         assert_eq!(got.len(), b);
         for (g, w) in got.iter().zip(&want) {
             assert_dets_close(g, w, 1e-4, 2e-2, "IoU ranking");

@@ -481,42 +481,34 @@ pub fn resolve_inference(
     let edge_table = pick!(edge_table);
 
     let plain = (BoxFusion::None, FAST_IOU, ScoreRule::None, false);
+    let sebf_plain = (BoxFusion::Sebf, FAST_IOU, ScoreRule::None, false);
+    let mut noted = |msg: &str, v| {
+        notes.push(msg.into());
+        v
+    };
     let (fusion, iou, score, refine_edges) = match (preset, tier) {
         (None, _) => plain,
         (Some(InferencePreset::Fast), CheckpointTier::O2o) => {
-            notes.push("fast preset uses the checkpoint's NMS-free o2o head (top-k)".into());
-            plain
+            noted("fast preset uses the checkpoint's NMS-free o2o head (top-k)", plain)
         }
         (Some(InferencePreset::Fast), _) => plain,
         (Some(InferencePreset::Balanced), CheckpointTier::CocoO2m) => {
             (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflRank, false)
         }
-        (Some(InferencePreset::Balanced), CheckpointTier::CustomO2m) => {
-            notes.push(
-                "balanced preset enables model-free SEBF box fusion and skips COCO-fitted dfl-rank for non-COCO checkpoints (pass score=dfl-loop or score=dfl-rank explicitly to override)"
-                    .into(),
-            );
-            (BoxFusion::Sebf, FAST_IOU, ScoreRule::None, false)
-        }
-        (Some(InferencePreset::Balanced), CheckpointTier::IouHeadO2m) => {
-            notes.push(
-                "balanced preset enables model-free SEBF box fusion while preserving the checkpoint's native iou_head scoring (skipping COCO-fitted dfl-rank)"
-                    .into(),
-            );
-            (BoxFusion::Sebf, FAST_IOU, ScoreRule::None, false)
-        }
-        (Some(InferencePreset::Balanced), CheckpointTier::O2o) => {
-            notes.push(
-                "o2o head is NMS-free (top-k); NMS fusion and score rescoring do not apply (pass head=o2m to use the one-to-many branch)"
-                    .into(),
-            );
-            plain
-        }
+        (Some(InferencePreset::Balanced), CheckpointTier::CustomO2m) => noted(
+            "balanced preset enables model-free SEBF box fusion and skips COCO-fitted dfl-rank for non-COCO checkpoints (pass score=dfl-loop or score=dfl-rank explicitly to override)",
+            sebf_plain,
+        ),
+        (Some(InferencePreset::Balanced), CheckpointTier::IouHeadO2m) => noted(
+            "balanced preset enables model-free SEBF box fusion while preserving the checkpoint's native iou_head scoring (skipping COCO-fitted dfl-rank)",
+            sebf_plain,
+        ),
+        (Some(InferencePreset::Balanced), CheckpointTier::O2o) => noted(
+            "o2o head is NMS-free (top-k); NMS fusion and score rescoring do not apply (pass head=o2m to use the one-to-many branch)",
+            plain,
+        ),
         (Some(InferencePreset::Balanced), CheckpointTier::NonStandard) => {
-            notes.push(
-                "checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable".into(),
-            );
-            plain
+            noted("checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable", plain)
         }
         (Some(InferencePreset::Accurate), CheckpointTier::CocoO2m) => {
             let edges = ov.multi_view.supports_refine_edges();
@@ -528,34 +520,22 @@ pub fn resolve_inference(
             }
             (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflRank, edges)
         }
-        (Some(InferencePreset::Accurate), CheckpointTier::CustomO2m) => {
-            notes.push(
-                "accurate preset uses analytical SEBF + dfl-loop for non-COCO checkpoints; COCO-fitted dfl-rank and refine_edges are not auto-enabled (pass them explicitly after validating on your dataset)"
-                    .into(),
-            );
-            (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflLoop, false)
-        }
-        (Some(InferencePreset::Accurate), CheckpointTier::IouHeadO2m) => {
-            notes.push(
-                "accurate preset preserves the checkpoint's native iou_head scoring with model-free SEBF; COCO-fitted dfl-rank and refine_edges are not auto-enabled (pass them explicitly to override)"
-                    .into(),
-            );
-            (BoxFusion::Sebf, FAST_IOU, ScoreRule::None, false)
-        }
-        (Some(InferencePreset::Accurate), CheckpointTier::O2o) => {
-            notes.push(
-                "o2o head is NMS-free (top-k); NMS fusion/rescoring do not apply and COCO-fitted refine_edges is not auto-enabled (pass refine_edges=true explicitly for RGB single-pass runs, or head=o2m for NMS post-processing)"
-                    .into(),
-            );
-            plain
-        }
-        (Some(InferencePreset::Accurate), CheckpointTier::NonStandard) => {
-            notes.push(
-                "checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable, and COCO-fitted refine_edges is not auto-enabled"
-                    .into(),
-            );
-            plain
-        }
+        (Some(InferencePreset::Accurate), CheckpointTier::CustomO2m) => noted(
+            "accurate preset uses analytical SEBF + dfl-loop for non-COCO checkpoints; COCO-fitted dfl-rank and refine_edges are not auto-enabled (pass them explicitly after validating on your dataset)",
+            (BoxFusion::Sebf, RANK_IOU, ScoreRule::DflLoop, false),
+        ),
+        (Some(InferencePreset::Accurate), CheckpointTier::IouHeadO2m) => noted(
+            "accurate preset preserves the checkpoint's native iou_head scoring with model-free SEBF; COCO-fitted dfl-rank and refine_edges are not auto-enabled (pass them explicitly to override)",
+            sebf_plain,
+        ),
+        (Some(InferencePreset::Accurate), CheckpointTier::O2o) => noted(
+            "o2o head is NMS-free (top-k); NMS fusion/rescoring do not apply and COCO-fitted refine_edges is not auto-enabled (pass refine_edges=true explicitly for RGB single-pass runs, or head=o2m for NMS post-processing)",
+            plain,
+        ),
+        (Some(InferencePreset::Accurate), CheckpointTier::NonStandard) => noted(
+            "checkpoint has reg_max < 2; DFL-based fusion and score rescoring are unavailable, and COCO-fitted refine_edges is not auto-enabled",
+            plain,
+        ),
         (Some(InferencePreset::Unknown), _) => unreachable!(),
     };
 

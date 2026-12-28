@@ -70,6 +70,34 @@ fn check_against_serial(
     from_pairs
 }
 
+fn make_decoded(
+    images: Outputs,
+    edge_pixels: Option<([usize; 2], Vec<u8>)>,
+    nc: usize,
+    truths: Vec<Vec<Truth>>,
+    meta: folo_data::ImageMeta,
+) -> Decoded {
+    Decoded {
+        images,
+        edge_pixels,
+        aux: DflAuxOutputs::Host(DflAux::default()),
+        nc,
+        mode: HeadMode::O2m,
+        truths,
+        meta: vec![meta],
+        mirrored_width: None,
+    }
+}
+
+fn val_cfg(imgsz: u32, batch: usize, workers: usize, conf: f32, max_det: Option<usize>) -> ValConfig {
+    let mut cfg = ValConfig { samples: 0, keep_detections: true, workers, ..ValConfig::new(imgsz, batch) };
+    cfg.nms.conf = conf;
+    if let Some(m) = max_det {
+        cfg.nms.max_det = m;
+    }
+    cfg
+}
+
 #[test]
 fn refined_edges_reach_scoring_samples_and_kept_detections() {
     let (_, ds) = untrained(Device::Cpu);
@@ -82,25 +110,19 @@ fn refined_edges_reach_scoring_samples_and_kept_detections() {
     let most = AtomicUsize::new(0);
     let mut post = Post::new(Evaluator::new(1), &most);
     let cfg = ValConfig { keep_detections: true, ..ValConfig::new(64, 1) };
-    post.add(
-        Decoded {
-            images: Outputs::Host(vec![(vec![b], vec![0.75])]),
-            edge_pixels: Some(([64, 64], pixels)),
-            aux: DflAuxOutputs::Host(DflAux::default()),
-            nc: 1,
-            mode: HeadMode::O2m,
-            truths: vec![vec![Truth { bbox: expected[0].bbox, class: 0 }]],
-            meta: vec![meta],
-            mirrored_width: None,
-        },
-        &*ds,
-        &cfg,
-    )
-    .unwrap();
+    let dec = make_decoded(
+        Outputs::Host(vec![(vec![b], vec![0.75])]),
+        Some(([64, 64], pixels)),
+        1,
+        vec![vec![Truth { bbox: expected[0].bbox, class: 0 }]],
+        meta,
+    );
+    post.add(dec, &*ds, &cfg).unwrap();
     expected[0].bbox = unmap_box(&meta, &expected[0].bbox);
-    assert_eq!(post.samples[0].pred, expected);
-    assert_eq!(post.kept[0].1, expected);
-    assert_eq!(post.ev.compute().map50_95, 1.);
+    assert_eq!(
+        (post.samples[0].pred.as_slice(), post.kept[0].1.as_slice(), post.ev.compute().map50_95),
+        (&expected[..], &expected[..], 1.)
+    );
 }
 
 #[test]
@@ -117,21 +139,14 @@ fn clipping_pair_capacity_and_config_validation() {
     let (model, ds) = untrained(Device::Cpu);
     let most = AtomicUsize::new(0);
     let mut post = Post::new(Evaluator::new(1), &most);
-    post.add(
-        Decoded {
-            images: Outputs::Host(vec![(vec![Xyxy::new(0., 60., 100., 200.)], vec![0.9])]),
-            edge_pixels: None,
-            aux: DflAuxOutputs::Host(DflAux::default()),
-            nc: 1,
-            mode: HeadMode::O2m,
-            truths: vec![vec![Truth { bbox: Xyxy::new(0., 80., 100., 200.), class: 0 }]],
-            meta: vec![meta],
-            mirrored_width: None,
-        },
-        &*ds,
-        &ValConfig { samples: 0, ..ValConfig::new(640, 1) },
-    )
-    .unwrap();
+    let dec = make_decoded(
+        Outputs::Host(vec![(vec![Xyxy::new(0., 60., 100., 200.)], vec![0.9])]),
+        None,
+        1,
+        vec![vec![Truth { bbox: Xyxy::new(0., 80., 100., 200.), class: 0 }]],
+        meta,
+    );
+    post.add(dec, &*ds, &ValConfig { samples: 0, ..ValConfig::new(640, 1) }).unwrap();
     assert_eq!(post.ev.compute().map50_95, 1.0);
 
     for (conf, iou, fusion_iou) in
@@ -141,36 +156,37 @@ fn clipping_pair_capacity_and_config_validation() {
         (vc.nms.fusion, vc.nms.conf, vc.nms.iou, vc.nms.fusion_iou) = (BoxFusion::Dfl, conf, iou, fusion_iou);
         assert!(matches!(validate(&model, ds.clone(), &vc), Err(Error::Config(_))));
     }
-    for bad_sigma in [0.0f32, -0.5, f32::NAN, f32::INFINITY] {
-        for kind in [
-            crate::nms::NmsKind::SoftGaussian { sigma: bad_sigma },
-            crate::nms::NmsKind::MatrixGaussian { sigma: bad_sigma },
-        ] {
-            let mut vc = ValConfig::new(64, 2);
-            vc.nms.nms_kind = kind;
-            assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
+    use crate::nms::NmsKind;
+    let bad_cfg = |vc: ValConfig| assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
+    for bad in [0.0f32, -0.5, f32::NAN, f32::INFINITY] {
+        for kind in [NmsKind::SoftGaussian { sigma: bad }, NmsKind::MatrixGaussian { sigma: bad }] {
+            bad_cfg(ValConfig::new(64, 2).with_nms_kind(kind));
         }
     }
-    for kind in [crate::nms::NmsKind::SoftLinear, crate::nms::NmsKind::MatrixLinear] {
-        let mut vc = ValConfig::new(64, 2);
-        (vc.nms.nms_kind, vc.nms.score) = (kind, crate::fusion::ScoreRule::Elc);
-        assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
+    for kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
+        let mut vc = ValConfig::new(64, 2).with_nms_kind(kind);
+        vc.nms.score = crate::fusion::ScoreRule::Elc;
+        bad_cfg(vc.clone());
         (vc.nms.score, vc.nms.fusion) = (crate::fusion::ScoreRule::None, BoxFusion::Sebf);
-        assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
+        bad_cfg(vc);
     }
-    for bad_alpha in [-0.1f32, 1.1, f32::NAN, f32::INFINITY] {
-        let vc = ValConfig::new(64, 2).with_iou_alpha(bad_alpha);
-        assert!(matches!(check_config(&model, 2, &vc), Err(Error::Config(_))));
+    for bad in [-0.1f32, 1.1, f32::NAN, f32::INFINITY] {
+        bad_cfg(ValConfig::new(64, 2).with_iou_alpha(bad));
     }
-    let vc_builders = ValConfig::new(64, 2).with_iou_alpha(0.25).with_nms_kind(crate::nms::NmsKind::Diou);
-    assert_eq!((vc_builders.iou_alpha, vc_builders.nms.nms_kind), (0.25, crate::nms::NmsKind::Diou));
+    let vc_b = ValConfig::new(64, 2).with_iou_alpha(0.25).with_nms_kind(NmsKind::Diou);
+    assert_eq!((vc_b.iou_alpha, vc_b.nms.nms_kind), (0.25, NmsKind::Diou));
 
-    assert_eq!(pair_capacity(0, 8400, 80), Some(MIN_PAIRS));
-    assert_eq!(pair_capacity(20_000, 8400, 80), Some(25 * 1024));
-    assert_eq!(pair_capacity(94_000, 8400, 80), Some(117_599));
-    assert_eq!(pair_capacity(94_100, 8400, 80), None);
-    assert_eq!(pair_capacity(8400 * 400, 8400, 400), None);
-    assert_eq!((pair_capacity(0, 84, 2), pair_capacity(0, 1, 1)), (Some(83), None));
+    for ((m, a, nc), want) in [
+        ((0, 8400, 80), Some(MIN_PAIRS)),
+        ((20_000, 8400, 80), Some(25 * 1024)),
+        ((94_000, 8400, 80), Some(117_599)),
+        ((94_100, 8400, 80), None),
+        ((8400 * 400, 8400, 400), None),
+        ((0, 84, 2), Some(83)),
+        ((0, 1, 1), None),
+    ] {
+        assert_eq!(pair_capacity(m, a, nc), want);
+    }
     for (m, a, nc) in [(0, 84, 2), (60, 84, 2), (1000, 8400, 400), (300_000, 8400, 80)] {
         if let Some(cap) = pair_capacity(m, a, nc) {
             assert!(cap >= 1 && 2 * (1 + 3 * cap) <= (4 + nc) * a);
@@ -290,32 +306,18 @@ fn device_pairs_match_full_rows_nms() {
 
 #[test]
 fn validate_v2_respects_iou_alpha_and_nms_kind() {
-    use crate::model::v2::FoloV2Config;
+    use crate::nms::NmsKind;
     let ds = dataset_n(4, 9);
-    let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
-    v2_cfg.iou_head = true;
-    let model = FoloV2Model::new(v2_cfg).unwrap();
+    let model =
+        FoloV2Model::new(crate::model::v2::FoloV2Config::new("n", 2).unwrap().with_iou_head(true)).unwrap();
     model.eval();
     set_v2_iou_bias(&model, 4.0);
-    let run = |alpha: f32, kind: crate::nms::NmsKind| {
-        let mut vc = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 2) }
-            .with_iou_alpha(alpha)
-            .with_nms_kind(kind);
-        vc.nms.conf = 0.0;
-        vc.nms.max_det = 5;
-        validate_v2(&model, ds.clone(), &vc).unwrap()
+    let top = |alpha, kind| {
+        let vc = val_cfg(64, 2, 0, 0.0, Some(5)).with_iou_alpha(alpha).with_nms_kind(kind);
+        validate_v2(&model, ds.clone(), &vc).unwrap().detections[0].1[0].score
     };
-    let r0 = run(0.0, crate::nms::NmsKind::Standard);
-    let r5 = run(0.5, crate::nms::NmsKind::Diou);
-    let r9 = run(0.9, crate::nms::NmsKind::SoftLinear);
-    let top = |r: &ValResult| r.detections[0].1[0].score;
-    assert!(
-        top(&r0) < top(&r5) && top(&r5) < top(&r9),
-        "expected iou_alpha ordering: a0={} a0.5={} a0.9={}",
-        top(&r0),
-        top(&r5),
-        top(&r9)
-    );
+    let (s0, s5, s9) = (top(0.0, NmsKind::Standard), top(0.5, NmsKind::Diou), top(0.9, NmsKind::SoftLinear));
+    assert!(s0 < s5 && s5 < s9, "expected iou_alpha ordering: a0={s0} a0.5={s5} a0.9={s9}");
     assert!(validate_v2(&model, ds, &ValConfig::new(64, 2).with_iou_alpha(1.0)).is_err());
 }
 
@@ -334,30 +336,25 @@ fn check_loader_order(
 ) {
     let (model, ds) = untrained(device);
     let model = Detector::from(model);
-    let mut cfg = ValConfig {
-        samples: ds.len(),
-        sample_conf: 0.,
-        keep_detections: true,
-        workers: workers[0],
-        ..ValConfig::new(imgsz, 4)
-    };
-    cfg.nms.max_det = 12;
-    cfg.nms.conf = 0.;
-    cfg.nms.fusion = BoxFusion::Sebf;
-    cfg.nms.score = crate::fusion::ScoreRule::DflRank;
+    let mut cfg = val_cfg(imgsz, 4, workers[0], 0., Some(12));
+    (cfg.samples, cfg.sample_conf, cfg.nms.fusion, cfg.nms.score) =
+        (ds.len(), 0., BoxFusion::Sebf, crate::fusion::ScoreRule::DflRank);
     let result = run(&model, ds.clone(), &cfg).unwrap();
     for &n in &workers[1..] {
         cfg.workers = n;
-        let other = run(&model, ds.clone(), &cfg).unwrap();
-        assert_eq!(result.detections, other.detections, "{device:?} workers={n}");
+        assert_eq!(
+            result.detections,
+            run(&model, ds.clone(), &cfg).unwrap().detections,
+            "{device:?} workers={n}"
+        );
     }
-    assert_eq!(result.report.num_images, ds.len() as u64);
-    assert_eq!(result.detections.len(), ds.len());
-    assert_eq!(result.samples.len(), ds.len());
+    assert_eq!(
+        (result.report.num_images, result.detections.len(), result.samples.len()),
+        (ds.len() as u64, ds.len(), ds.len())
+    );
     for (i, (sample, (index, dets))) in result.samples.iter().zip(result.detections).enumerate() {
         assert_eq!((sample.index, index), (i, i));
-        assert!(!dets.is_empty() && dets.len() <= 12);
-        assert_eq!(sample.pred, dets);
+        assert!(!dets.is_empty() && dets.len() <= 12 && sample.pred == dets);
     }
 }
 
@@ -366,15 +363,6 @@ fn pyramid_validation_preserves_image_order_and_short_batches() {
     check_loader_order(Device::Cpu, 128, &[0, 3], |m, ds, cfg| {
         validate_pyramid_detector(m, ds, cfg, [64, 96, 64, 96])
     });
-}
-
-fn val_cfg(imgsz: u32, batch: usize, workers: usize, conf: f32, max_det: Option<usize>) -> ValConfig {
-    let mut cfg = ValConfig { samples: 0, keep_detections: true, workers, ..ValConfig::new(imgsz, batch) };
-    cfg.nms.conf = conf;
-    if let Some(m) = max_det {
-        cfg.nms.max_det = m;
-    }
-    cfg
 }
 
 #[test]
@@ -442,10 +430,8 @@ fn iou_fixture(dev: Device) -> (FoloV2Model, Arc<dyn Dataset>, ValConfig) {
     gpu_model.fuse().unwrap();
     gpu_model.eval();
 
-    let mut vc = ValConfig { samples: 0, keep_detections: true, workers: 0, ..ValConfig::new(64, 3) };
-    vc.nms.iou = 0.78;
-    vc.nms.fusion = BoxFusion::W2;
-    vc.nms.conf = 0.001;
+    let mut vc = val_cfg(64, 3, 0, 0.001, None);
+    (vc.nms.iou, vc.nms.fusion) = (0.78, BoxFusion::W2);
     (gpu_model, ds, vc)
 }
 
@@ -578,17 +564,8 @@ fn post_iou(
 ) -> Vec<Detection> {
     let most = AtomicUsize::new(most);
     let mut post = Post::new(Evaluator::new(2), &most);
-    let decoded = Decoded {
-        images,
-        edge_pixels: None,
-        aux: DflAuxOutputs::Host(DflAux::default()),
-        nc: 2,
-        mode: HeadMode::O2m,
-        truths: vec![Vec::new()],
-        meta: vec![folo_data::ImageMeta { index: 0, orig_size: [64, 64], ratio: [1., 1.], pad: [0., 0.] }],
-        mirrored_width: None,
-    };
-    post.add(decoded, ds, cfg).unwrap();
+    let meta = folo_data::ImageMeta { index: 0, orig_size: [64, 64], ratio: [1., 1.], pad: [0., 0.] };
+    post.add(make_decoded(images, None, 2, vec![Vec::new()], meta), ds, cfg).unwrap();
     assert_eq!(post.from_pairs, expected_pairs, "conf={}", cfg.nms.conf);
     post.kept.remove(0).1
 }
@@ -712,10 +689,12 @@ fn iou_pairs_subnormal_floor_falls_back_to_device_iou_bit_exact() {
     );
 
     // End-to-end GPU validate_counted_inner at `tiny_conf` must also take DeviceIou (`from_pairs == 0`).
-    let v2_cfg = crate::model::v2::FoloV2Config::new("n", 2).unwrap().with_iou_head(true);
-    let mut model = FoloV2Model::with_rng(v2_cfg, &mut folo_core::rng::Rng::seed(2317)).unwrap();
+    let mut model = FoloV2Model::with_rng(
+        crate::model::v2::FoloV2Config::new("n", 2).unwrap().with_iou_head(true),
+        &mut folo_core::rng::Rng::seed(2317),
+    )
+    .unwrap();
     model.to_device(dev).unwrap();
     model.eval();
-    let (_, from_pairs) = validate_counted_inner(ValModel::V2(&model), dataset_n(2, 2317), &cfg).unwrap();
-    assert_eq!(from_pairs, 0, "tiny_conf below FTZ floor must stay on Outputs::DeviceIou");
+    assert_eq!(validate_counted_inner(ValModel::V2(&model), dataset_n(2, 2317), &cfg).unwrap().1, 0);
 }

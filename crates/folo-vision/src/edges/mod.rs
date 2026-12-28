@@ -766,51 +766,25 @@ mod simd {
         let mut y = [[0f32; OUTPUT]; 4];
         let mut j0 = 0usize;
         while j0 < OUTPUT {
-            let mut a00 = _mm256_setzero_ps();
-            let mut a01 = _mm256_setzero_ps();
-            let mut a02 = _mm256_setzero_ps();
-            let mut a10 = _mm256_setzero_ps();
-            let mut a11 = _mm256_setzero_ps();
-            let mut a12 = _mm256_setzero_ps();
-            let mut a20 = _mm256_setzero_ps();
-            let mut a21 = _mm256_setzero_ps();
-            let mut a22 = _mm256_setzero_ps();
-            let mut a30 = _mm256_setzero_ps();
-            let mut a31 = _mm256_setzero_ps();
-            let mut a32 = _mm256_setzero_ps();
+            let mut accs = [[_mm256_setzero_ps(); 3]; 4];
             for (k, row) in matrix.iter().enumerate() {
                 let rp = unsafe { row.as_ptr().add(j0) };
-                let w0 = unsafe { load_i8x8_as_f32(rp) };
-                let w1 = unsafe { load_i8x8_as_f32(rp.add(8)) };
-                let w2 = unsafe { load_i8x8_as_f32(rp.add(16)) };
-                let x0 = _mm256_set1_ps(x[0][k]);
-                a00 = _mm256_fmadd_ps(x0, w0, a00);
-                a01 = _mm256_fmadd_ps(x0, w1, a01);
-                a02 = _mm256_fmadd_ps(x0, w2, a02);
-                let x1 = _mm256_set1_ps(x[1][k]);
-                a10 = _mm256_fmadd_ps(x1, w0, a10);
-                a11 = _mm256_fmadd_ps(x1, w1, a11);
-                a12 = _mm256_fmadd_ps(x1, w2, a12);
-                let x2 = _mm256_set1_ps(x[2][k]);
-                a20 = _mm256_fmadd_ps(x2, w0, a20);
-                a21 = _mm256_fmadd_ps(x2, w1, a21);
-                a22 = _mm256_fmadd_ps(x2, w2, a22);
-                let x3 = _mm256_set1_ps(x[3][k]);
-                a30 = _mm256_fmadd_ps(x3, w0, a30);
-                a31 = _mm256_fmadd_ps(x3, w1, a31);
-                a32 = _mm256_fmadd_ps(x3, w2, a32);
+                let ws = [unsafe { load_i8x8_as_f32(rp) }, unsafe { load_i8x8_as_f32(rp.add(8)) }, unsafe {
+                    load_i8x8_as_f32(rp.add(16))
+                }];
+                for side in 0..4 {
+                    let xv = _mm256_set1_ps(x[side][k]);
+                    for t in 0..3 {
+                        accs[side][t] = _mm256_fmadd_ps(xv, ws[t], accs[side][t]);
+                    }
+                }
             }
-            let sc = [
-                unsafe { _mm256_loadu_ps(scale.as_ptr().add(j0)) },
-                unsafe { _mm256_loadu_ps(scale.as_ptr().add(j0 + 8)) },
-                unsafe { _mm256_loadu_ps(scale.as_ptr().add(j0 + 16)) },
-            ];
-            let bi = [
-                unsafe { _mm256_loadu_ps(bias.as_ptr().add(j0)) },
-                unsafe { _mm256_loadu_ps(bias.as_ptr().add(j0 + 8)) },
-                unsafe { _mm256_loadu_ps(bias.as_ptr().add(j0 + 16)) },
-            ];
-            let accs = [[a00, a01, a02], [a10, a11, a12], [a20, a21, a22], [a30, a31, a32]];
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn load3(p: *const f32) -> [__m256; 3] {
+                unsafe { [_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)), _mm256_loadu_ps(p.add(16))] }
+            }
+            let (sc, bi) = unsafe { (load3(scale.as_ptr().add(j0)), load3(bias.as_ptr().add(j0))) };
             for (side, cols) in accs.into_iter().enumerate() {
                 let dst = unsafe { y[side].as_mut_ptr().add(j0) };
                 for (t, acc) in cols.into_iter().enumerate() {

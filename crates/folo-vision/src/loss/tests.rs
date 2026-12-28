@@ -20,6 +20,13 @@ fn t3_grad(v: Vec<f32>, s: [usize; 3]) -> Tensor {
 pub(super) fn boxes(data: &[f32]) -> Tensor {
     Tensor::from_slice(data, [data.len() / 4, 4]).unwrap()
 }
+fn img_t(boxes: &[[f32; 4]], labels: &[u32]) -> ImageTargets {
+    ImageTargets {
+        boxes: boxes.iter().map(|&[x1, y1, x2, y2]| Xyxy::new(x1, y1, x2, y2)).collect(),
+        labels: labels.to_vec(),
+        weights: None,
+    }
+}
 fn lc(f: impl FnOnce(&mut LossConfig)) -> LossConfig {
     let mut cfg = LossConfig::default();
     f(&mut cfg);
@@ -64,18 +71,28 @@ fn assert_fused_eq_comp_cls(
     anchors: &Anchors,
     asg: &BatchAssignment,
     cfg: &LossConfig,
+    (atol, rtol): (f32, f32),
+    abs_loss_tol: bool,
 ) {
     let (c1, c2) = (cx.detach().requires_grad_(), cx.detach().requires_grad_());
     let (f, c) = (
         loss_impl(bx, &c1, anchors, asg, cfg, true).unwrap(),
         loss_impl(bx, &c2, anchors, asg, cfg, false).unwrap(),
     );
-    assert!((f.items.cls - c.items.cls).abs() <= 1e-5 * (1.0 + c.items.cls.abs()), "{cfg:?}");
-    for (&x, &y) in grad_vec(&f.total, &c1).iter().zip(&grad_vec(&c.total, &c2)) {
+    if abs_loss_tol {
+        assert!((f.items.cls - c.items.cls).abs() < 1e-5, "{cfg:?}: {} vs {}", f.items.cls, c.items.cls);
+    } else {
+        assert!((f.items.cls - c.items.cls).abs() <= 1e-5 * (1.0 + c.items.cls.abs()), "{cfg:?}");
+    }
+    let (gf, gc) = (grad_vec(&f.total, &c1), grad_vec(&c.total, &c2));
+    for (&x, &y) in gf.iter().zip(&gc) {
         assert!(
-            x.is_finite() && y.is_finite() && (x - y).abs() <= 2e-5 + 2e-4 * y.abs(),
+            x.is_finite() && y.is_finite() && (x - y).abs() <= atol + rtol * y.abs(),
             "{cfg:?}: {x} vs {y}"
         );
+    }
+    for &idx in &asg.ignore_cls {
+        assert_eq!((gf[idx], gc[idx]), (0.0, 0.0), "{cfg:?}: ignored grad[{idx}]");
     }
 }
 
@@ -87,13 +104,9 @@ fn fused_matches_composite() {
     let bx = Tensor::rand_uniform([b, 4 * r, a], 0.0, 4.0, &mut rng).requires_grad_();
     let cx = Tensor::rand_uniform([b, nc, a], -6.0, 3.0, &mut rng).requires_grad_();
     let targets = vec![
-        ImageTargets {
-            boxes: vec![Xyxy::new(10.0, 12.0, 60.0, 70.0), Xyxy::new(40.0, 5.0, 90.0, 40.0)],
-            labels: vec![1, 4],
-            weights: None,
-        },
+        img_t(&[[10.0, 12.0, 60.0, 70.0], [40.0, 5.0, 90.0, 40.0]], &[1, 4]),
         ImageTargets::default(),
-        ImageTargets { boxes: vec![Xyxy::new(20.0, 30.0, 34.0, 41.0)], labels: vec![0], weights: None },
+        img_t(&[[20.0, 30.0, 34.0, 41.0]], &[0]),
     ];
     let cfg = LossConfig::default();
     let asg = assign_batch(&bx, &cx, &anchors, &targets, &cfg).unwrap();
@@ -169,11 +182,7 @@ fn confident_positives_and_huge_logits_and_duplicates() {
 fn new_losses_finite_diff_and_edge_cases() {
     let anchors = make_anchors(64, 64, &[8, 16], 0.5);
     let a = anchors.len();
-    let targets = vec![ImageTargets {
-        boxes: vec![Xyxy::new(10.0, 12.0, 46.0, 50.0), Xyxy::new(22.0, 18.0, 34.0, 30.0)],
-        labels: vec![0, 1],
-        weights: None,
-    }];
+    let targets = vec![img_t(&[[10.0, 12.0, 46.0, 50.0], [22.0, 18.0, 34.0, 30.0]], &[0, 1])];
     let eps = 1e-3f32;
     let assert_fd = |base: &[f32], idxs: &[usize], ana: &[f32], eval: &dyn Fn(Vec<f32>) -> f32| {
         for &idx in idxs {
@@ -292,10 +301,7 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
         Tensor::rand_uniform([b, 4 * r, a], 0.0, 3.0, &mut rng),
         Tensor::rand_uniform([b, nc, a], -4.0, 3.0, &mut rng),
     );
-    let targets = vec![
-        ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 40.0, 44.0)], labels: vec![1], weights: None },
-        ImageTargets { boxes: vec![Xyxy::new(16.0, 12.0, 56.0, 52.0)], labels: vec![3], weights: None },
-    ];
+    let targets = vec![img_t(&[[8.0, 8.0, 40.0, 44.0]], &[1]), img_t(&[[16.0, 12.0, 56.0, 52.0]], &[3])];
     let base_asg = assign_batch(&bx, &cx, &anchors, &targets, &LossConfig::default()).unwrap();
     assert!(base_asg.num_fg() > 0);
     for cfg in [
@@ -309,7 +315,7 @@ fn vfl_qfl_and_focal_specializations_parity_grad_and_edge_cases() {
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 1.0)),
         lc(|c| (c.cls_loss, c.qfl_beta) = (ClsLossKind::Qfl, 0.0)),
     ] {
-        assert_fused_eq_comp_cls(&bx, &cx, &anchors, &base_asg, &cfg);
+        assert_fused_eq_comp_cls(&bx, &cx, &anchors, &base_asg, &cfg, (2e-5, 2e-4), false);
     }
 
     let sa_anc = make_anchors(32, 32, &[16, 32], 0.5);
@@ -520,8 +526,7 @@ fn inner_ciou_wiou_v3_and_ciou_parity_grad_and_validation() {
     let mut rng = folo_core::rng::Rng::seed(99);
     let bx = Tensor::rand_uniform([1, 64, anchors.len()], 0.0, 3.0, &mut rng).requires_grad_();
     let cx = Tensor::rand_uniform([1, 3, anchors.len()], -3.0, 2.0, &mut rng).requires_grad_();
-    let targets =
-        vec![ImageTargets { boxes: vec![Xyxy::new(10.0, 10.0, 42.0, 46.0)], labels: vec![0], weights: None }];
+    let targets = vec![img_t(&[[10.0, 10.0, 42.0, 46.0]], &[0])];
     for cfg in [
         lc(|c| (c.cls_loss, c.box_loss, c.inner_ratio) = (ClsLossKind::Vfl, BoxLossKind::InnerCiou, 0.7)),
         lc(|c| {
@@ -532,12 +537,10 @@ fn inner_ciou_wiou_v3_and_ciou_parity_grad_and_validation() {
         assert!(!device_loss_supported(&bx, &cfg));
         let out = detection_loss(&bx, &cx, &anchors, &targets, &cfg).unwrap();
         assert!(out.is_finite() && out.mean_iou_loss.is_some() == (cfg.box_loss == BoxLossKind::WiouV3));
-        if let Some(m) = out.mean_iou_loss {
-            assert!(m.is_finite() && (0.0..=1.0).contains(&m));
-        }
+        assert!(out.mean_iou_loss.is_none_or(|m| m.is_finite() && (0.0..=1.0).contains(&m)));
         let g = out.total.backward().unwrap();
         assert!(all_fin(&f32v(g.get(&bx).unwrap())) && all_fin(&f32v(g.get(&cx).unwrap())));
-        assert_eq!(serde_json::from_str::<LossConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(), cfg);
+        crate::test_util::assert_serde_rt(&cfg);
     }
 
     let def_json = serde_json::to_string(&LossConfig::default()).unwrap();
@@ -554,27 +557,29 @@ fn inner_ciou_wiou_v3_and_ciou_parity_grad_and_validation() {
         assert!(def_json.contains(key));
     }
     assert_eq!(serde_json::from_str::<LossConfig>("{}").unwrap(), LossConfig::default());
-    for bad_c in [
-        lc(|c| c.mal_gamma = -0.5),
-        lc(|c| c.mal_gamma = f32::NAN),
-        lc(|c| c.mal_gamma = 5.5),
-        lc(|c| (c.cls_loss, c.mal_gamma) = (ClsLossKind::Vfl, 1.0)),
-        lc(|c| c.vfl_alpha = 0.0),
-        lc(|c| c.vfl_gamma = -0.1),
-        lc(|c| c.qfl_beta = 0.5),
-        lc(|c| c.inner_ratio = 0.4),
-        lc(|c| c.inner_ratio = 1.6),
-        lc(|c| c.wiou_alpha = 1.0),
-        lc(|c| c.wiou_delta = 0.0),
-        lc(|c| c.wiou_momentum = -0.01),
-        lc(|c| c.wiou_momentum = 1.1),
-        lc(|c| c.nwd_weight = -0.1),
-        lc(|c| c.nwd_weight = 1.1),
-        lc(|c| c.nwd_weight = f32::NAN),
-        lc(|c| c.tal.nwd_weight = -0.1),
-        lc(|c| c.tal.nwd_weight = 1.1),
-        lc(|c| c.tal.nwd_weight = f32::NAN),
-    ] {
+    let bad_fns: &[fn(&mut LossConfig)] = &[
+        |c| c.mal_gamma = -0.5,
+        |c| c.mal_gamma = f32::NAN,
+        |c| c.mal_gamma = 5.5,
+        |c| (c.cls_loss, c.mal_gamma) = (ClsLossKind::Vfl, 1.0),
+        |c| c.vfl_alpha = 0.0,
+        |c| c.vfl_gamma = -0.1,
+        |c| c.qfl_beta = 0.5,
+        |c| c.inner_ratio = 0.4,
+        |c| c.inner_ratio = 1.6,
+        |c| c.wiou_alpha = 1.0,
+        |c| c.wiou_delta = 0.0,
+        |c| c.wiou_momentum = -0.01,
+        |c| c.wiou_momentum = 1.1,
+        |c| c.nwd_weight = -0.1,
+        |c| c.nwd_weight = 1.1,
+        |c| c.nwd_weight = f32::NAN,
+        |c| c.tal.nwd_weight = -0.1,
+        |c| c.tal.nwd_weight = 1.1,
+        |c| c.tal.nwd_weight = f32::NAN,
+    ];
+    for f in bad_fns {
+        let bad_c = lc(f);
         assert!(
             bad_c.validate_params().is_err() && detection_loss(&bx, &cx, &anchors, &targets, &bad_c).is_err()
         );
@@ -601,41 +606,18 @@ fn ignore_cls_fused_matches_composite_across_cls_losses() {
     };
     asg_empty_fg.ignore_cls = vec![0, a + 1, (nc + 2) * a + 7];
 
-    for (asg_name, asg) in [("mix", &asg_mix), ("empty_fg", &asg_empty_fg)] {
-        for (tag, cfg) in [
-            ("bce", LossConfig { reg_max: r, ..LossConfig::default() }),
-            ("mal", LossConfig { reg_max: r, mal_gamma: 2.0, ..LossConfig::default() }),
-            ("vfl", LossConfig { reg_max: r, cls_loss: ClsLossKind::Vfl, ..LossConfig::default() }),
-            ("qfl", LossConfig { reg_max: r, cls_loss: ClsLossKind::Qfl, ..LossConfig::default() }),
+    for asg in [&asg_mix, &asg_empty_fg] {
+        for cfg in [
+            lc(|c| c.reg_max = r),
+            lc(|c| (c.reg_max, c.mal_gamma) = (r, 2.0)),
+            lc(|c| (c.reg_max, c.cls_loss) = (r, ClsLossKind::Vfl)),
+            lc(|c| (c.reg_max, c.cls_loss) = (r, ClsLossKind::Qfl)),
         ] {
-            let (cf, cc) = (cx.detach().requires_grad_(), cx.detach().requires_grad_());
-            let lf = loss_impl(&bx, &cf, &anchors, asg, &cfg, true).unwrap();
-            let lc = loss_impl(&bx, &cc, &anchors, asg, &cfg, false).unwrap();
-            assert!(
-                (lf.items.cls - lc.items.cls).abs() < 1e-5,
-                "{asg_name}/{tag}: {} vs {}",
-                lf.items.cls,
-                lc.items.cls
-            );
-            let gf = grad_vec(&lf.total, &cf);
-            let gc = grad_vec(&lc.total, &cc);
-            for (k, (a_g, b_g)) in gf.iter().zip(&gc).enumerate() {
-                assert!(
-                    (a_g - b_g).abs() <= 1e-5 + 1e-4 * b_g.abs(),
-                    "{asg_name}/{tag}[{k}]: {a_g} vs {b_g}"
-                );
-            }
-            for &idx in &asg.ignore_cls {
-                assert_eq!(gf[idx], 0.0, "{asg_name}/{tag} fused grad[{idx}]");
-                assert_eq!(gc[idx], 0.0, "{asg_name}/{tag} comp grad[{idx}]");
-            }
+            assert_fused_eq_comp_cls(&bx, &cx, &anchors, asg, &cfg, (1e-5, 1e-4), true);
         }
     }
 
     let mut bad = asg_empty_fg;
     bad.ignore_cls.push(b * nc * a);
-    assert!(
-        loss_impl(&bx, &cx, &anchors, &bad, &LossConfig { reg_max: r, ..LossConfig::default() }, true)
-            .is_err()
-    );
+    assert!(loss_impl(&bx, &cx, &anchors, &bad, &lc(|c| c.reg_max = r), true).is_err());
 }

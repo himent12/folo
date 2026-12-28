@@ -3,22 +3,17 @@
 mod assign;
 mod kalman;
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
-
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
+use crate::Instant;
 use crate::boxes::Xyxy;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::fusion::ScoreRule;
 use crate::model::HeadMode;
 use crate::nms::Detection;
 use crate::predict::{Predictor, Timing, add_preds_timing, ms, rect_canvas};
-use crate::tile::check_image;
+use crate::tile::{check_image, check_unit};
 use crate::tta::run_views_with_oom_fallback;
 
 use self::assign::associate;
@@ -71,17 +66,14 @@ impl TrackConfig {
     /// Validate all thresholds and buffer parameters.
     pub fn validate(&self) -> Result<()> {
         for (name, v) in [
-            ("low_thresh", self.low_thresh),
-            ("high_thresh", self.high_thresh),
-            ("new_track_thresh", self.new_track_thresh),
-            ("match_iou", self.match_iou),
-            ("second_match_iou", self.second_match_iou),
-            ("tentative_match_iou", self.tentative_match_iou),
+            ("track low_thresh", self.low_thresh),
+            ("track high_thresh", self.high_thresh),
+            ("track new_track_thresh", self.new_track_thresh),
+            ("track match_iou", self.match_iou),
+            ("track second_match_iou", self.second_match_iou),
+            ("track tentative_match_iou", self.tentative_match_iou),
         ] {
-            config_error_if!(
-                !v.is_finite() || !(0.0..=1.0).contains(&v),
-                "track {name} must be finite and in [0, 1], got {v}"
-            );
+            check_unit(name, v, true)?;
         }
         config_error_if!(
             self.low_thresh > self.high_thresh,
@@ -95,9 +87,7 @@ impl TrackConfig {
             self.new_track_thresh,
             self.high_thresh
         );
-        if self.min_hits == 0 {
-            return Err(Error::Config("track min_hits must be at least 1".into()));
-        }
+        config_error_if!(self.min_hits == 0, "track min_hits must be at least 1");
         Ok(())
     }
 }
@@ -533,10 +523,7 @@ impl Predictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-    }
+    use crate::test_util::det;
 
     #[test]
     fn config_validation_and_second_stage_recovery() {

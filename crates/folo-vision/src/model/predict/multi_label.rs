@@ -265,8 +265,7 @@ mod tests {
         let other = storage.narrow(0, 2, 1).unwrap();
         // FIFO scheduling exposes any join under a read guard: the older writer
         // runs on that same worker before the nested reader's remaining tasks.
-        #[allow(deprecated)]
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let pool = crate::test_util::breadth_first_pool(1);
         let (tx, rx) = std::sync::mpsc::channel();
         pool.spawn(move || {
             let (detections, ()) = rayon::join(

@@ -124,12 +124,8 @@ impl OnnxOptions {
                 "ONNX export: {what} {v} must be a positive multiple of {stride}"
             );
         }
-        if self.batch == 0 {
-            return Err(Error::Config("ONNX export: batch must be at least 1".into()));
-        }
-        if self.max_det == 0 {
-            return Err(Error::Config("ONNX export: max_det must be at least 1".into()));
-        }
+        config_error_if!(self.batch == 0, "ONNX export: batch must be at least 1");
+        config_error_if!(self.max_det == 0, "ONNX export: max_det must be at least 1");
         Ok(())
     }
 }

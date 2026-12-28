@@ -281,21 +281,6 @@ pub fn validate_rect_detector(
     validate_views(ValModel::from_detector(model), ds, cfg, Views::Rect { refine_edges }).map(|(r, _, _)| r)
 }
 
-/// Run [`crate::Predictor::predict_batch_fit_area`] geometry in a single pass.
-/// The loader uses [`Dataset::image_size`] to select a target before decoding.
-/// Unknown dimensions request the nominal square. Use batch one for independent targets.
-pub fn validate_fit_area_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    refine_edges: bool,
-) -> Result<ValResult> {
-    if cfg.imgsz > 8192 {
-        return Err(Error::Config("fit-area requires imgsz at most 8192".into()));
-    }
-    validate_views(ValModel::from_detector(model), ds, cfg, Views::Area { refine_edges }).map(|(r, _, _)| r)
-}
-
 /// Score an ordinary square view and a mirrored square view together.
 /// The dataset must return the same image on both reads of an index.
 /// This uses the same merge as [`crate::Predictor::predict_paired`].
@@ -307,17 +292,6 @@ pub fn validate_paired_detector(
 ) -> Result<ValResult> {
     let pair = ViewSet::paired(cfg.imgsz, mirrored_imgsz)?;
     validate_views(ValModel::from_detector(model), ds, cfg, Views::Multi(pair)).map(|(r, _, _)| r)
-}
-
-fn validate_sides(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    sides: [u32; 4],
-    views: ViewSet,
-) -> Result<(ValResult, usize, [usize; 3])> {
-    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
 }
 
 /// Validate the same images at four sizes, reflecting views two and four.
@@ -366,6 +340,30 @@ pub fn validate_adaptive_pair_detector(
     sides: [u32; 4],
 ) -> Result<(ValResult, [usize; 3])> {
     validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pair(sides)?).map(|(r, _, used)| (r, used))
+}
+
+/// Run [`crate::Predictor::predict_batch_fit_area`] geometry in a single pass.
+/// The loader uses [`Dataset::image_size`] to select a target before decoding.
+/// Unknown dimensions request the nominal square. Use batch one for independent targets.
+pub fn validate_fit_area_detector(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    refine_edges: bool,
+) -> Result<ValResult> {
+    config_error_if!(cfg.imgsz > 8192, "fit-area requires imgsz at most 8192");
+    validate_views(ValModel::from_detector(model), ds, cfg, Views::Area { refine_edges }).map(|(r, _, _)| r)
+}
+
+fn validate_sides(
+    model: &Detector,
+    ds: Arc<dyn Dataset>,
+    cfg: &ValConfig,
+    sides: [u32; 4],
+    views: ViewSet,
+) -> Result<(ValResult, usize, [usize; 3])> {
+    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
+    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
 }
 
 #[cfg(test)]

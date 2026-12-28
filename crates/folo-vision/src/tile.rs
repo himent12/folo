@@ -1,15 +1,12 @@
 //! Slicing Aided Hyper Inference (SAHI) tiled detection over [`crate::Predictor`].
 
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
 
 use folo_data::Image;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::Instant;
 
 use crate::boxes::{IouKind, Xyxy, iou as box_iou};
 use crate::error::{Error, Result};
@@ -576,10 +573,7 @@ impl Predictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-    }
+    use crate::test_util::det;
 
     #[test]
     fn compute_tiles_crop_and_config_validation() {

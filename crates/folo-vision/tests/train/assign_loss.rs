@@ -58,17 +58,8 @@ fn random_targets(rng: &mut Rng, counts: &[usize], nc: usize, size: f32) -> Vec<
 fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     // Rule 1: strict inside with eps, min_box_size enlargement (short side only), and grid/P3 candidates
     let gt16 = xy(0., 0., 16., 16.);
-    assert_eq!(
-        pos(&asg(
-            &[0.5; 7],
-            1,
-            &[gt16; 7],
-            &[[0., 8.], [16., 8.], [8., 0.], [8., 16.], [8., 8.], [1e-3, 8.], [8., 15.999]],
-            &[gt16],
-            &[0]
-        )),
-        vec![4, 5, 6]
-    );
+    let pts16 = [[0., 8.], [16., 8.], [8., 0.], [8., 16.], [8., 8.], [1e-3, 8.], [8., 15.999]];
+    assert_eq!(pos(&asg(&[0.5; 7], 1, &[gt16; 7], &pts16, &[gt16], &[0])), vec![4, 5, 6]);
     assert_eq!(
         pos(&asg(&[0.5; 3], 1, &[gt16; 3], &[[5e-10, 8.], [1e-9, 8.], [2e-9, 8.]], &[gt16], &[0])),
         vec![2]
@@ -81,33 +72,13 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
         pos(&a_sm) == vec![0, 1, 2]
             && a_sm.fg_mask.iter().zip(&a_sm.target_bboxes).filter(|(f, _)| **f).all(|(_, b)| *b == gt_sm)
     );
-    assert_eq!(
-        pos(&assign(
-            &[0.5; 6],
-            1,
-            &[gt_sm; 6],
-            &pts_sm,
-            &[gt_sm],
-            &[0],
-            &TalConfig { min_box_size: 0.0, ..Default::default() }
-        )),
-        vec![0]
-    );
+    let no_enlarge = TalConfig { min_box_size: 0.0, ..Default::default() };
+    assert_eq!(pos(&assign(&[0.5; 6], 1, &[gt_sm; 6], &pts_sm, &[gt_sm], &[0], &no_enlarge)), vec![0]);
     let gt_thin = xy(0., 17., 40., 23.);
-    assert_eq!(
-        pos(&asg(
-            &[0.5; 6],
-            1,
-            &[gt_thin; 6],
-            &[[20., 13.], [20., 27.], [20., 11.], [-1., 20.], [41., 20.], [39., 20.]],
-            &[gt_thin],
-            &[0]
-        )),
-        vec![0, 1, 5]
-    );
+    let pts_thin = [[20., 13.], [20., 27.], [20., 11.], [-1., 20.], [41., 20.], [39., 20.]];
+    assert_eq!(pos(&asg(&[0.5; 6], 1, &[gt_thin; 6], &pts_thin, &[gt_thin], &[0])), vec![0, 1, 5]);
 
-    let a64 = anchors3(64);
-    let gt_p3 = xy(28.5, 28.5, 34.5, 34.5);
+    let (a64, gt_p3) = (anchors3(64), xy(28.5, 28.5, 34.5, 34.5));
     let ap3 = asg(&vec![0.5; a64.len()], 1, &vec![gt_p3; a64.len()], &a64.points_px(), &[gt_p3], &[0]);
     assert_eq!(pos(&ap3), vec![27, 28, 35, 36, 69]);
     let d = dfl_targets(&ap3, &a64, 16);
@@ -117,8 +88,8 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
     );
 
     // 100px GT across all levels
-    let a256 = anchors3(256);
-    let (gt100, pts256) = (xy(50., 50., 150., 150.), a256.points_px());
+    let (a256, gt100) = (anchors3(256), xy(50., 50., 150., 150.));
+    let pts256 = a256.points_px();
     let preds256: Vec<_> = (0..a256.len()).map(|i| gt100.translate((i % 7) as f32, (i % 5) as f32)).collect();
     let inside: Vec<_> =
         (0..pts256.len()).filter(|&i| pts256[i].iter().all(|&v| v > 50. && v < 150.)).collect();
@@ -127,10 +98,9 @@ fn tal_assigner_rules_enlargement_topk_conflicts_and_dfl_targets() {
             inside.len(),
             pos(&assign(&vec![0.5; a256.len()], 1, &preds256, &pts256, &[gt100], &[0], &with_topk(1000)))
         ),
-        (214, inside.clone())
+        (214, inside)
     );
-    let a100 = asg(&vec![0.5; a256.len()], 1, &preds256, &pts256, &[gt100], &[0]);
-    assert_eq!(a100.num_fg, 10);
+    assert_eq!(asg(&vec![0.5; a256.len()], 1, &preds256, &pts256, &[gt100], &[0]).num_fg, 10);
 
     // Rules 2 & 3: alignment, zero-metric eligibility, topk ordering & tie-break
     let gt20 = xy(0., 0., 20., 10.);
@@ -395,14 +365,8 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     let a64 = anchors3(64);
     let (bx0, cl0) = random_head(&mut rng, 3, 5, a64.len(), (-6.0, 6.0));
     let (bx0, cl0) = (bx0.requires_grad_(), cl0.requires_grad_());
-    let out0 = detection_loss(
-        &bx0,
-        &cl0,
-        &a64,
-        &[ImageTargets::default(), ImageTargets::default(), ImageTargets::default()],
-        &LossConfig::default(),
-    )
-    .unwrap();
+    let empty3 = [ImageTargets::default(), ImageTargets::default(), ImageTargets::default()];
+    let out0 = detection_loss(&bx0, &cl0, &a64, &empty3, &LossConfig::default()).unwrap();
     let xv = f32s(&cl0);
     let sp: f64 = xv.iter().map(|&v| (v as f64).max(0.0) + (1.0 + (-(v as f64).abs()).exp()).ln()).sum();
     assert!(
@@ -507,10 +471,11 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     ];
     let cfg = LossConfig::default();
     let gasg = assign_batch(&gbx, &gcl, &a_gc, &gtgts, &cfg).unwrap();
+    let gc = GradCheck { eps: 2e-3, atol: 5e-3, rtol: 1e-2, max_checks: 0, ..Default::default() };
     grad_check_with(
         |v| Ok(loss_with_assignment(&v[0], &v[1], &a_gc, &gasg, &cfg)?.total),
         &[gbx.clone(), gcl.clone()],
-        &GradCheck { eps: 2e-3, atol: 5e-3, rtol: 1e-2, max_checks: 0, ..Default::default() },
+        &gc,
     )
     .unwrap();
     let (bx_l, cl_l) = (gbx.requires_grad_(), gcl.requires_grad_());

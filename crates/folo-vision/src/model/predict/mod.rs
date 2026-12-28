@@ -448,8 +448,7 @@ impl HeadOutput {
         let wants = self.dfl_wants(nms);
         let want_strides = self.wants_strides(nms);
         let strides = &self.anchors.strides;
-        let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
-            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+        let stats_mask = wants.gpu_stats_mask();
         let inline = if stats_mask != 0 {
             folo_gpu::detect_candidates_with_stats(
                 box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha, stats_mask,
@@ -514,20 +513,8 @@ impl HeadOutput {
         }
         let k = wants.moments().then(|| device_bins(dev, rm)).transpose()?;
         let ch = dfl_stats_channels(wants.moments(), wants.ent);
-        let box_elem_bytes = self.box_raw.dtype().size_in_bytes();
-        let bytes_per_col = (ch * 4).max(4 * rm * box_elem_bytes).max(4);
-        let max_cols = match folo_gpu::effective_storage_limit(dev) {
-            Some(limit) => {
-                let mut mc = (limit as usize / bytes_per_col).max(1);
-                while mc > 1
-                    && !folo_gpu::storage_fits_limit(limit, (mc as u64).saturating_mul(bytes_per_col as u64))
-                {
-                    mc -= 1;
-                }
-                mc
-            }
-            None => usize::MAX,
-        };
+        let bytes_per_col = (ch * 4).max(4 * rm * self.box_raw.dtype().size_in_bytes()).max(4);
+        let max_cols = super::lazy_gpu::max_batch_for_storage(dev, usize::MAX, bytes_per_col);
         let use_sparse = (total_cands * 4 <= b * a && a > 1) || a > max_cols;
         if use_sparse {
             // Bounded sparse gather: evaluate DFL stats over surviving candidates in chunks <= `max_cols`.

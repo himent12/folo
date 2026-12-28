@@ -22,6 +22,8 @@ use super::fdr::LoopedFdrHead;
 
 pub use branches::{BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, O2oClsLevel, PeakSuppress};
 
+type RefinedLevel = ((Tensor, Option<Tensor>), Tensor, Vec<Tensor>);
+
 /// FOLO v2 decoupled detection head (`LazyAlignHead`).
 pub struct LazyAlignHead {
     /// Per-level `o2m` box and class branches (`p3`, `p4`, `p5`).
@@ -283,6 +285,46 @@ impl LazyAlignHead {
         Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw))
     }
 
+    fn flatten_refined_level(
+        &self,
+        dims: (usize, usize, usize),
+        bx: Tensor,
+        cx: Tensor,
+        ix: Option<Tensor>,
+        aux_lv: Vec<Tensor>,
+    ) -> Result<RefinedLevel> {
+        let (b, h, w) = dims;
+        let bx = Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?;
+        let cx = Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?;
+        let ix = ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?;
+        let aux = aux_lv
+            .into_iter()
+            .map(|t| Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits"))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(((bx, ix), cx, aux))
+    }
+
+    fn cat_refined_levels(
+        &self,
+        per_level: Vec<RefinedLevel>,
+        n_aux: usize,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
+        let (mut box_outs, mut cls_outs) = (Vec::with_capacity(3), Vec::with_capacity(3));
+        let mut aux_per_step: Vec<Vec<Tensor>> = (0..n_aux).map(|_| Vec::with_capacity(3)).collect();
+        for (bi, cx, aux_lv) in per_level {
+            box_outs.push(bi);
+            cls_outs.push(cx);
+            for (k, t) in aux_lv.into_iter().enumerate() {
+                aux_per_step[k].push(t);
+            }
+        }
+        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+        let cls_raw = Tensor::cat(&cls_outs, 2)?;
+        let aux_box_raw =
+            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
+        Ok((box_raw, cls_raw, iou_raw, aux_box_raw))
+    }
+
     /// One-to-many raw outputs plus optional intermediate Looped-FDR box logits (`aux_box_raw`, length
     /// `fdr.loops` when `record_aux && self.fdr.is_some()`, else empty).
     pub fn forward_with_aux(
@@ -299,14 +341,7 @@ impl LazyAlignHead {
         let (box_res, cls_res) = Self::run_box_cls_levels(
             modes,
             |i| self.levels[i].box_branch.forward_box_iou_with_feat(feats[i]),
-            |i| {
-                if want_cls_feat {
-                    let (cx0, fc) = self.levels[i].cls_branch.forward_with_feat(feats[i])?;
-                    Ok((cx0, Some(fc)))
-                } else {
-                    Ok((self.levels[i].cls_branch.forward(feats[i])?, None))
-                }
-            },
+            |i| self.forward_cls_level_opt_feat(i, feats[i], false, want_cls_feat),
         )?;
         let per_level = run_branches(modes, 3, |i| {
             let (b, _, h, w) = feats[i].dims4()?;
@@ -320,31 +355,9 @@ impl LazyAlignHead {
                 iou0.clone(),
                 record_aux,
             )?;
-            let bx = Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?;
-            let cx = Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?;
-            let ix = ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?;
-            let aux_flat = aux_lv
-                .into_iter()
-                .map(|t| Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits"))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(((bx, ix), cx, aux_flat))
+            self.flatten_refined_level((b, h, w), bx, cx, ix, aux_lv)
         })?;
-        let mut box_outs = Vec::with_capacity(3);
-        let mut cls_outs = Vec::with_capacity(3);
-        let mut aux_per_step: Vec<Vec<Tensor>> =
-            (0..if record_aux { fdr.loops } else { 0 }).map(|_| Vec::with_capacity(3)).collect();
-        for (bi, cx, aux_lv) in per_level {
-            box_outs.push(bi);
-            cls_outs.push(cx);
-            for (k, t) in aux_lv.into_iter().enumerate() {
-                aux_per_step[k].push(t);
-            }
-        }
-        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
-        let cls_raw = Tensor::cat(&cls_outs, 2)?;
-        let aux_box_raw =
-            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
-        Ok((box_raw, cls_raw, iou_raw, aux_box_raw))
+        self.cat_refined_levels(per_level, if record_aux { fdr.loops } else { 0 })
     }
 
     /// One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)
@@ -370,12 +383,8 @@ impl LazyAlignHead {
             |i| self.levels[i].box_branch.forward_with_cross_and_box_feat(feats[i]),
             |i| self.levels[i].cls_branch.forward_with_cross_and_cls_feat(feats[i]),
         )?;
-        let mut box_outs = Vec::with_capacity(3);
-        let mut cls_outs = Vec::with_capacity(3);
-        let mut box_mids = Vec::with_capacity(3);
-        let mut cls_aligned = Vec::with_capacity(3);
-        let n_aux = if record_aux { self.fdr.as_ref().map_or(0, |f| f.loops) } else { 0 };
-        let mut aux_per_step: Vec<Vec<Tensor>> = (0..n_aux).map(|_| Vec::with_capacity(3)).collect();
+        let (mut per_level, mut box_mids, mut cls_aligned) =
+            (Vec::with_capacity(3), Vec::with_capacity(3), Vec::with_capacity(3));
         for (i, ((bx0, iou0, mid, feat_box), (cx0, aligned, feat_cls))) in
             box_res.into_iter().zip(cls_res).enumerate()
         {
@@ -386,25 +395,17 @@ impl LazyAlignHead {
                 }
                 None => (bx0, cx0, iou0, Vec::new()),
             };
-            box_outs.push((
-                Self::flatten_4d(&bx, [b, 4 * self.reg_max, h, w], "box_logits")?,
-                ix.map(|t| Self::flatten_4d(&t, [b, 1, h, w], "iou_logits")).transpose()?,
-            ));
-            cls_outs.push(Self::flatten_4d(&cx, [b, self.num_classes, h, w], "cls_logits")?);
+            per_level.push(self.flatten_refined_level((b, h, w), bx, cx, ix, aux_lv)?);
             box_mids.push(mid);
             cls_aligned.push(aligned);
-            for (k, t) in aux_lv.into_iter().enumerate() {
-                aux_per_step[k].push(Self::flatten_4d(&t, [b, 4 * self.reg_max, h, w], "aux_box_logits")?);
-            }
         }
-        let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
-        let aux_box_raw =
-            aux_per_step.into_iter().map(|parts| Ok(Tensor::cat(&parts, 2)?)).collect::<Result<Vec<_>>>()?;
+        let n_aux = if record_aux { self.fdr.as_ref().map_or(0, |f| f.loops) } else { 0 };
+        let (box_raw, cls_raw, iou_raw, aux_box_raw) = self.cat_refined_levels(per_level, n_aux)?;
         let cross = CrossKdFeatures {
             box_feats: box_mids.try_into().expect("3 box levels"),
             cls_feats: cls_aligned.try_into().expect("3 cls levels"),
         };
-        Ok((box_raw, Tensor::cat(&cls_outs, 2)?, iou_raw, aux_box_raw, cross))
+        Ok((box_raw, cls_raw, iou_raw, aux_box_raw, cross))
     }
 
     /// Run this head's frozen `o2m` tail (`box.conv1 -> box.out` and `cls.conv0 -> cls.out`) on a student's
@@ -413,15 +414,14 @@ impl LazyAlignHead {
     /// Teacher weights are strictly detached (zero gradients on teacher parameters, no BN stat updates)
     /// while autograd gradients flow cleanly back into `feats.box_feats` and `feats.cls_feats`.
     pub fn forward_cross_tail(&self, feats: &CrossKdFeatures) -> Result<(Tensor, Tensor)> {
+        let bad = |msg: String| Error::Invalid(format!("LazyAlignHead::forward_cross_tail: {msg}"));
         let mut batch = None;
         for l in 0..3 {
-            let bad = |msg: String| Error::Invalid(format!("LazyAlignHead::forward_cross_tail: {msg}"));
-            let (bb, cb, hb, wb) = feats.box_feats[l]
-                .dims4()
-                .map_err(|_| bad(format!("box_feats[{l}] {:?} must be NCHW", feats.box_feats[l].dims())))?;
-            let (bc, cc, hc, wc) = feats.cls_feats[l]
-                .dims4()
-                .map_err(|_| bad(format!("cls_feats[{l}] {:?} must be NCHW", feats.cls_feats[l].dims())))?;
+            let dims4 = |t: &Tensor, name: &str| {
+                t.dims4().map_err(|_| bad(format!("{name}[{l}] {:?} must be NCHW", t.dims())))
+            };
+            let (bb, cb, hb, wb) = dims4(&feats.box_feats[l], "box_feats")?;
+            let (bc, cc, hc, wc) = dims4(&feats.cls_feats[l], "cls_feats")?;
             if cb != self.c_box || cc != self.c_cls {
                 return Err(bad(format!(
                     "level {l} channels (box={cb}, cls={cc}) != teacher (c_box={}, c_cls={})",
@@ -433,10 +433,8 @@ impl LazyAlignHead {
                     "level {l} box_feats ({bb}x{hb}x{wb}) and cls_feats ({bc}x{hc}x{wc}) spatial/batch mismatch"
                 )));
             }
-            if let Some(b0) = batch
-                && b0 != bb
-            {
-                return Err(bad(format!("level {l} batch {bb} != level 0 batch {b0}")));
+            if batch.is_some_and(|b0| b0 != bb) {
+                return Err(bad(format!("level {l} batch {bb} != level 0 batch {}", batch.unwrap())));
             }
             batch = Some(bb);
         }
@@ -445,19 +443,13 @@ impl LazyAlignHead {
             modes,
             |i| {
                 let (b, _, h, w) = feats.box_feats[i].dims4()?;
-                Ok(self.levels[i].box_branch.forward_tail_frozen(&feats.box_feats[i])?.reshape([
-                    b,
-                    4 * self.reg_max,
-                    h * w,
-                ])?)
+                let y = self.levels[i].box_branch.forward_tail_frozen(&feats.box_feats[i])?;
+                Ok(y.reshape([b, 4 * self.reg_max, h * w])?)
             },
             |i| {
                 let (b, _, h, w) = feats.cls_feats[i].dims4()?;
-                Ok(self.levels[i].cls_branch.forward_tail_frozen(&feats.cls_feats[i])?.reshape([
-                    b,
-                    self.num_classes,
-                    h * w,
-                ])?)
+                let y = self.levels[i].cls_branch.forward_tail_frozen(&feats.cls_feats[i])?;
+                Ok(y.reshape([b, self.num_classes, h * w])?)
             },
         )?;
         Ok((Tensor::cat(&box_outs, 2)?, Tensor::cat(&cls_outs, 2)?))
@@ -487,56 +479,44 @@ impl LazyAlignHead {
         };
         let want_cls_ctx = self.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some());
         let modes = branch_modes(feats);
-        if shared_box.is_none() && modes.is_some() && !want_cls_ctx {
-            let run_o2o_cls = |i: usize| -> Result<Tensor> {
-                let (b, _, h, w) = cls_feats[i].dims4()?;
-                Ok(o2o_levels[i].forward_o2o_cls(cls_feats[i])?.reshape([b, self.num_classes, h * w])?)
-            };
-            let (box_outs, cls_parts) = rayon::join(
-                || run_branches(modes, 3, |i| self.run_box_level(i, cls_feats[i], true, None)),
-                || run_branches(modes, 3, run_o2o_cls),
-            );
-            let (box_raw, iou_raw) = self.cat_box_iou(box_outs?, true)?;
-            return Ok(Some((box_raw, Tensor::cat(&cls_parts?, 2)?, iou_raw)));
-        }
-        let cls_res = run_branches(modes, 3, |i| -> Result<(Tensor, Option<Tensor>)> {
+        let run_o2o_cls = |i: usize| -> Result<(Tensor, Option<Tensor>)> {
             let (b, _, h, w) = cls_feats[i].dims4()?;
-            if want_cls_ctx {
-                let (logits, feat) = o2o_levels[i].forward_o2o_cls_with_feat(cls_feats[i])?;
-                Ok((logits.reshape([b, self.num_classes, h * w])?, Some(feat)))
+            let (logits, feat) = if want_cls_ctx {
+                let (l, f) = o2o_levels[i].forward_o2o_cls_with_feat(cls_feats[i])?;
+                (l, Some(f))
             } else {
-                Ok((
-                    o2o_levels[i].forward_o2o_cls(cls_feats[i])?.reshape([b, self.num_classes, h * w])?,
-                    None,
-                ))
-            }
-        })?;
-        let (cls_parts, cls_ctx_feats): (Vec<_>, Vec<_>) = cls_res.into_iter().unzip();
+                (o2o_levels[i].forward_o2o_cls(cls_feats[i])?, None)
+            };
+            Ok((logits.reshape([b, self.num_classes, h * w])?, feat))
+        };
+        if shared_box.is_none() && modes.is_some() && !want_cls_ctx {
+            let (box_outs, cls_res) = Self::run_box_cls_levels(
+                modes,
+                |i| self.run_box_level(i, cls_feats[i], true, None),
+                run_o2o_cls,
+            )?;
+            let (box_raw, iou_raw) = self.cat_box_iou(box_outs, true)?;
+            let cls_parts: Vec<Tensor> = cls_res.into_iter().map(|(c, _)| c).collect();
+            return Ok(Some((box_raw, Tensor::cat(&cls_parts, 2)?, iou_raw)));
+        }
+        let (cls_parts, cls_ctx_feats): (Vec<_>, Vec<_>) =
+            run_branches(modes, 3, run_o2o_cls)?.into_iter().unzip();
         let cls_raw = Tensor::cat(&cls_parts, 2)?;
-        let (box_raw, iou_raw) = match (shared_box, detach_feats) {
-            (Some(b), false) if !want_cls_ctx => (b.clone(), None),
-            (Some(_), _) if is_grad_enabled() => {
-                // Recompute `box_branch` + FDR so `o2o` box+DFL losses use `cls_feats` (detached when
-                // `o2o_detach`) and `o2o`'s own `cls_ctx_feats` when `fdr_cls_ctx` is enabled, while keeping
-                // training-mode `box_branch` BN running stats updated only once per batch (from the `o2m` pass)
-                // and skipping `iou_out`.
-                let _no_bn = folo_nn::no_bn_stats_update();
-                let box_outs = run_branches(None, 3, |i| {
-                    self.run_box_level(i, cls_feats[i], false, cls_ctx_feats[i].as_ref())
-                })?;
-                self.cat_box_iou(box_outs, false)?
-            }
-            _ => {
-                // Either `shared_box` is `None`, or eval/no-grad with `want_cls_ctx` (cannot reuse `o2m`'s
-                // `shared_box` because `o2o` injects its own `cls_ctx_feats`). Guard BN running stats if
-                // `shared_box` was already computed on this batch.
-                let skip_bn = shared_box.is_some();
-                let box_outs = run_branches(modes, 3, |i| {
-                    let _no_bn = skip_bn.then(folo_nn::no_bn_stats_update);
-                    self.run_box_level(i, cls_feats[i], true, cls_ctx_feats[i].as_ref())
-                })?;
-                self.cat_box_iou(box_outs, true)?
-            }
+        let (box_raw, iou_raw) = if let (Some(b), false) = (shared_box, detach_feats)
+            && !want_cls_ctx
+        {
+            (b.clone(), None)
+        } else {
+            // Recompute `box_branch` + FDR when `shared_box` cannot be reused (none, `o2o_detach` under
+            // autograd, or `fdr_cls_ctx`). Guard BN running stats if `shared_box` already ran on this batch.
+            let train_shared = shared_box.is_some() && is_grad_enabled();
+            let (run_modes, with_iou, skip_bn) =
+                if train_shared { (None, false, true) } else { (modes, true, shared_box.is_some()) };
+            let box_outs = run_branches(run_modes, 3, |i| {
+                let _no_bn = skip_bn.then(folo_nn::no_bn_stats_update);
+                self.run_box_level(i, cls_feats[i], with_iou, cls_ctx_feats[i].as_ref())
+            })?;
+            self.cat_box_iou(box_outs, with_iou)?
         };
         Ok(Some((box_raw, cls_raw, iou_raw)))
     }
@@ -642,9 +622,8 @@ mod tests {
                 head.fuse_().unwrap();
             }
             let inputs: Vec<Tensor> = [(4, 4), (4, 2), (4, 1), (6, 4), (6, 2), (6, 1)]
-                .into_iter()
                 .map(|(c, s)| Tensor::rand_uniform([1, c, s, s], -1.0, 1.0, &mut rng))
-                .collect();
+                .into();
             let mut wr = Rng::seed(999 + u64::from(do_fuse));
             let (wb, wc) = (
                 Tensor::randn([1, 16, 21], 0.0, 0.25, &mut wr),
@@ -686,14 +665,18 @@ mod tests {
             (out.box_raw.dims(), out.cls_raw.dims())
         );
         let grads = sq_sum(&cross_out.box_raw, &cross_out.cls_raw, true).backward().unwrap();
-        assert!(grads.get(&student.backbone.stem.conv.conv.weight).is_some());
         assert!(
-            grads.get(&student.head.levels[0].box_branch.conv0.branches.as_ref().unwrap().w3x3).is_some()
+            grads.get(&student.backbone.stem.conv.conv.weight).is_some()
+                && grads
+                    .get(&student.head.levels[0].box_branch.conv0.branches.as_ref().unwrap().w3x3)
+                    .is_some()
+                && grads
+                    .get(&student.head.levels[1].cls_branch.align.as_ref().unwrap().conv.weight)
+                    .is_some()
+                && grads.get(&student.head.levels[0].box_branch.out.weight).is_none()
+                && grads.get(&student.head.levels[0].cls_branch.out.weight).is_none()
+                && teacher.parameters().iter().all(|p| grads.get(p).is_none())
         );
-        assert!(grads.get(&student.head.levels[1].cls_branch.align.as_ref().unwrap().conv.weight).is_some());
-        assert!(grads.get(&student.head.levels[0].box_branch.out.weight).is_none());
-        assert!(grads.get(&student.head.levels[0].cls_branch.out.weight).is_none());
-        assert!(teacher.parameters().iter().all(|p| grads.get(p).is_none()));
         assert!(mk_v2("m", &mut rng, true).forward_cross_tail(&cf, out.anchors).is_err());
     }
 }

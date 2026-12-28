@@ -62,15 +62,7 @@ fn check_layerscale_dims(
     eligible.then_some((b, c, h, w, hw, total))
 }
 
-fn try_serial_inplace_with_x(
-    x: &Tensor,
-    x_range: Range<usize>,
-    ds: &mut [f32],
-    gs: &[f32],
-    b: usize,
-    c: usize,
-    hw: usize,
-) -> bool {
+fn try_serial_with_x(x: &Tensor, x_range: Range<usize>, run: impl FnOnce(&[f32])) -> bool {
     x.with_view(|view| {
         let Ok(cpu) = view.storage.as_cpu("layerscale") else {
             return false;
@@ -81,35 +73,40 @@ fn try_serial_inplace_with_x(
         let Some(xs) = data.get(x_range) else {
             return false;
         };
-        layerscale_residual_inplace_slices_serial(xs, ds, gs, b, c, hw);
+        run(xs);
         true
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_serial_out_with_x(
-    x: &Tensor,
-    x_range: Range<usize>,
-    ds: &[f32],
-    gs: &[f32],
-    out: &mut [f32],
-    b: usize,
-    c: usize,
-    hw: usize,
-) -> bool {
-    x.with_view(|view| {
-        let Ok(cpu) = view.storage.as_cpu("layerscale") else {
-            return false;
-        };
-        let Ok(data) = cpu.as_f32("layerscale") else {
-            return false;
-        };
-        let Some(xs) = data.get(x_range) else {
-            return false;
-        };
-        layerscale_residual_out_slices_serial(xs, ds, gs, out, b, c, hw);
-        true
-    })
+fn checked_total(b: usize, c: usize, hw: usize, label: &str) -> Option<usize> {
+    let total = b.checked_mul(c).and_then(|bc| bc.checked_mul(hw)).expect(label);
+    (total > 0 && hw > 0).then_some(total)
+}
+
+enum DeltaBuf {
+    Owned(Vec<f32>),
+    Snapshotted { buf: Vec<f32>, orig: Tensor },
+}
+
+impl DeltaBuf {
+    fn from_tensor(delta: Tensor) -> folo_core::Result<Self> {
+        Ok(match delta.try_into_unique_cpu_f32() {
+            Ok(v) => Self::Owned(v),
+            Err(orig) => Self::Snapshotted { buf: folo_core::cpu::snapshot_f32(&orig)?, orig },
+        })
+    }
+
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Owned(v) | Self::Snapshotted { buf: v, .. } => v,
+        }
+    }
+
+    fn recycle(self) {
+        match self {
+            Self::Owned(v) | Self::Snapshotted { buf: v, .. } => folo_core::cpu::recycle_buffer(v),
+        }
+    }
 }
 
 /// Try the fused CPU `F32` `no_grad` LayerScale residual with owned `x` and `delta`:
@@ -184,35 +181,31 @@ pub(super) fn try_layerscale_residual_cpu(
     let use_par = total > LAYERSCALE_PAR_MIN && rayon::current_num_threads() > 1;
 
     if !use_par {
-        match delta.try_into_unique_cpu_f32() {
-            Ok(mut delta_vec) => {
-                if try_serial_inplace_with_x(x, x_range, &mut delta_vec, &gamma_vec, b, c, hw) {
-                    return Ok(ResidualOutcome::Computed(Tensor::from_vec(delta_vec, [b, c, h, w])?));
-                }
-                return Ok(ResidualOutcome::Fallback(Tensor::from_vec(delta_vec, [b, c, h, w])?));
+        let run_serial = |dst: &mut [f32]| {
+            try_serial_with_x(x, x_range.clone(), |xs| {
+                layerscale_residual_inplace_slices_serial(xs, dst, &gamma_vec, b, c, hw);
+            })
+        };
+        return match delta.try_into_unique_cpu_f32() {
+            Ok(mut v) => {
+                let hit = run_serial(&mut v);
+                let t = Tensor::from_vec(v, [b, c, h, w])?;
+                Ok(if hit { ResidualOutcome::Computed(t) } else { ResidualOutcome::Fallback(t) })
             }
             Err(delta) => {
                 let mut out = folo_core::cpu::snapshot_f32(&delta)?;
-                if try_serial_inplace_with_x(x, x_range, &mut out, &gamma_vec, b, c, hw) {
-                    return Ok(ResidualOutcome::Computed(Tensor::from_vec(out, [b, c, h, w])?));
+                if run_serial(&mut out) {
+                    Ok(ResidualOutcome::Computed(Tensor::from_vec(out, [b, c, h, w])?))
+                } else {
+                    folo_core::cpu::recycle_buffer(out);
+                    Ok(ResidualOutcome::Fallback(delta))
                 }
-                folo_core::cpu::recycle_buffer(out);
-                return Ok(ResidualOutcome::Fallback(delta));
             }
-        }
+        };
     }
 
-    enum DeltaBuf {
-        Owned(Vec<f32>),
-        Snapshotted { buf: Vec<f32>, orig: Tensor },
-    }
-    let delta_buf = match delta.try_into_unique_cpu_f32() {
-        Ok(v) => DeltaBuf::Owned(v),
-        Err(orig) => DeltaBuf::Snapshotted { buf: folo_core::cpu::snapshot_f32(&orig)?, orig },
-    };
-    let d_slice: &[f32] = match &delta_buf {
-        DeltaBuf::Owned(v) | DeltaBuf::Snapshotted { buf: v, .. } => v.as_slice(),
-    };
+    let delta_buf = DeltaBuf::from_tensor(delta)?;
+    let d_slice = delta_buf.as_slice();
 
     // Allocate output outside any storage lock and keep `delta_buf` unmodified while reading `x`
     // locklessly so partial mutation can never occur if a concurrent writer intervenes.
@@ -258,19 +251,12 @@ pub(super) fn try_layerscale_residual_cpu(
         }
     });
 
-    if ok.load(Ordering::Acquire) && x.storage_write_generation() == before_gen {
-        match delta_buf {
-            DeltaBuf::Owned(v) | DeltaBuf::Snapshotted { buf: v, .. } => folo_core::cpu::recycle_buffer(v),
-        }
-        return Ok(ResidualOutcome::Computed(Tensor::from_vec(out, [b, c, h, w])?));
-    }
-
-    // A concurrent writer intervened on `x`: read one consistent snapshot serially under `x`'s
-    // single read lock with zero Rayon calls inside the lock (deadlock-free on FIFO pools).
-    if try_serial_out_with_x(x, x_range, d_slice, &gamma_vec, &mut out, b, c, hw) {
-        match delta_buf {
-            DeltaBuf::Owned(v) | DeltaBuf::Snapshotted { buf: v, .. } => folo_core::cpu::recycle_buffer(v),
-        }
+    let ok_done = (ok.load(Ordering::Acquire) && x.storage_write_generation() == before_gen)
+        || try_serial_with_x(x, x_range, |xs| {
+            layerscale_residual_out_slices_serial(xs, d_slice, &gamma_vec, &mut out, b, c, hw);
+        });
+    if ok_done {
+        delta_buf.recycle();
         return Ok(ResidualOutcome::Computed(Tensor::from_vec(out, [b, c, h, w])?));
     }
 
@@ -300,11 +286,14 @@ fn layerscale_chunk_inplace(
         let g = gs[(base_plane + pi) % c];
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
-            // SAFETY: AVX2+FMA checked above; `xp.len() == dp.len() == hw`.
-            unsafe { layerscale_plane_inplace_avx2(xp, dp, g) };
+            let dptr = dp.as_mut_ptr();
+            // SAFETY: AVX2+FMA checked above; `xp.len() == dp.len() == hw`; `dptr` derived once for in-place.
+            unsafe { layerscale_plane_avx2(xp.as_ptr(), dptr, dptr, hw, g) };
             continue;
         }
-        layerscale_plane_inplace_scalar(xp, dp, g);
+        for (d, &x) in dp.iter_mut().zip(xp) {
+            *d = g.mul_add(*d, x);
+        }
     }
 }
 
@@ -327,10 +316,12 @@ fn layerscale_chunk_out(
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
             // SAFETY: AVX2+FMA checked above; `xp.len() == dp.len() == op.len() == hw`.
-            unsafe { layerscale_plane_out_avx2(xp, dp, op, g) };
+            unsafe { layerscale_plane_avx2(xp.as_ptr(), dp.as_ptr(), op.as_mut_ptr(), hw, g) };
             continue;
         }
-        layerscale_plane_out_scalar(xp, dp, op, g);
+        for ((o, &x), &d) in op.iter_mut().zip(xp).zip(dp) {
+            *o = g.mul_add(d, x);
+        }
     }
 }
 
@@ -342,13 +333,9 @@ fn layerscale_residual_inplace_slices_serial(
     c: usize,
     hw: usize,
 ) {
-    let total = b
-        .checked_mul(c)
-        .and_then(|bc| bc.checked_mul(hw))
-        .expect("layerscale_residual_inplace_slices: total overflow");
-    if total == 0 || hw == 0 {
+    let Some(total) = checked_total(b, c, hw, "layerscale_residual_inplace_slices: total overflow") else {
         return;
-    }
+    };
     assert!(xs.len() >= total && ds.len() >= total && gs.len() >= c);
     layerscale_chunk_inplace(0, &xs[..total], &mut ds[..total], gs, c, hw);
 }
@@ -362,13 +349,9 @@ fn layerscale_residual_out_slices_serial(
     c: usize,
     hw: usize,
 ) {
-    let total = b
-        .checked_mul(c)
-        .and_then(|bc| bc.checked_mul(hw))
-        .expect("layerscale_residual_out_slices: total overflow");
-    if total == 0 || hw == 0 {
+    let Some(total) = checked_total(b, c, hw, "layerscale_residual_out_slices: total overflow") else {
         return;
-    }
+    };
     assert!(xs.len() >= total && ds.len() >= total && out.len() >= total && gs.len() >= c);
     layerscale_chunk_out(0, &xs[..total], &ds[..total], gs, &mut out[..total], c, hw);
 }
@@ -382,13 +365,9 @@ pub(super) fn layerscale_residual_inplace_slices(
     c: usize,
     hw: usize,
 ) {
-    let total = b
-        .checked_mul(c)
-        .and_then(|bc| bc.checked_mul(hw))
-        .expect("layerscale_residual_inplace_slices: total overflow");
-    if total == 0 || hw == 0 {
+    let Some(total) = checked_total(b, c, hw, "layerscale_residual_inplace_slices: total overflow") else {
         return;
-    }
+    };
     assert!(xs.len() >= total && ds.len() >= total && gs.len() >= c);
 
     if total > LAYERSCALE_PAR_MIN && rayon::current_num_threads() > 1 {
@@ -403,64 +382,13 @@ pub(super) fn layerscale_residual_inplace_slices(
     }
 }
 
-#[inline]
-fn layerscale_plane_inplace_scalar(xp: &[f32], dp: &mut [f32], g: f32) {
-    for (d, &x) in dp.iter_mut().zip(xp) {
-        *d = g.mul_add(*d, x);
-    }
-}
-
-#[inline]
-fn layerscale_plane_out_scalar(xp: &[f32], dp: &[f32], op: &mut [f32], g: f32) {
-    for ((o, &x), &d) in op.iter_mut().zip(xp).zip(dp) {
-        *o = g.mul_add(d, x);
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn layerscale_plane_inplace_avx2(xp: &[f32], dp: &mut [f32], g: f32) {
-    let len = dp.len();
-    let (xptr, dptr) = (xp.as_ptr(), dp.as_mut_ptr());
+unsafe fn layerscale_plane_avx2(xptr: *const f32, dptr: *const f32, optr: *mut f32, len: usize, g: f32) {
     let vg = _mm256_set1_ps(g);
     let mut i = 0usize;
-    // SAFETY: `i + 32 <= len` and `i + 8 <= len` guard every unaligned vector load/store; `xp.len() == len`.
-    unsafe {
-        while i + 32 <= len {
-            let d0 = _mm256_fmadd_ps(vg, _mm256_loadu_ps(dptr.add(i)), _mm256_loadu_ps(xptr.add(i)));
-            let d1 = _mm256_fmadd_ps(vg, _mm256_loadu_ps(dptr.add(i + 8)), _mm256_loadu_ps(xptr.add(i + 8)));
-            let d2 =
-                _mm256_fmadd_ps(vg, _mm256_loadu_ps(dptr.add(i + 16)), _mm256_loadu_ps(xptr.add(i + 16)));
-            let d3 =
-                _mm256_fmadd_ps(vg, _mm256_loadu_ps(dptr.add(i + 24)), _mm256_loadu_ps(xptr.add(i + 24)));
-            _mm256_storeu_ps(dptr.add(i), d0);
-            _mm256_storeu_ps(dptr.add(i + 8), d1);
-            _mm256_storeu_ps(dptr.add(i + 16), d2);
-            _mm256_storeu_ps(dptr.add(i + 24), d3);
-            i += 32;
-        }
-        while i + 8 <= len {
-            let d0 = _mm256_fmadd_ps(vg, _mm256_loadu_ps(dptr.add(i)), _mm256_loadu_ps(xptr.add(i)));
-            _mm256_storeu_ps(dptr.add(i), d0);
-            i += 8;
-        }
-        for j in i..len {
-            let p = dptr.add(j);
-            *p = g.mul_add(*p, *xptr.add(j));
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn layerscale_plane_out_avx2(xp: &[f32], dp: &[f32], op: &mut [f32], g: f32) {
-    let len = op.len();
-    let (xptr, dptr, optr) = (xp.as_ptr(), dp.as_ptr(), op.as_mut_ptr());
-    let vg = _mm256_set1_ps(g);
-    let mut i = 0usize;
-    // SAFETY: `i + 32 <= len` and `i + 8 <= len` guard every vector load/store; all slices have length `len`.
+    // SAFETY: `i + 32 <= len` and `i + 8 <= len` guard every vector load/store; all buffers cover `len`.
     unsafe {
         while i + 32 <= len {
             let o0 = _mm256_fmadd_ps(vg, _mm256_loadu_ps(dptr.add(i)), _mm256_loadu_ps(xptr.add(i)));

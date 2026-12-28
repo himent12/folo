@@ -187,8 +187,7 @@ pub(crate) fn finish_sites_on_device(
     bins: Option<&Tensor>,
 ) -> Result<Option<Vec<Tensor>>> {
     let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
-    let stats_mask = (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
-        | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+    let stats_mask = wants.gpu_stats_mask();
     if stats_mask != 0
         && let Some(out) = folo_gpu::detect_decode_sites_with_stats(&refs, rm, stats_mask)?
     {
@@ -297,36 +296,48 @@ pub(crate) fn run_gpu_sites_levels<'a>(
     finish_sites_on_device(parts, rm, wants, bins)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GpuPlanSpec {
+    pub(crate) h: usize,
+    pub(crate) w: usize,
+    pub(crate) strides: [u32; 3],
+    pub(crate) margin: u32,
+    pub(crate) rm: usize,
+    pub(crate) o2o: bool,
+    pub(crate) wants: DflWants,
+    pub(crate) want_strides: bool,
+    pub(crate) cand_conf: f32,
+    pub(crate) extra_key: Option<u64>,
+}
+
 /// Shared GPU candidate-first plan execution + dense fallback for `FoloModel` and [`super::v2::FoloV2Model`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_gpu_candidates_plan(
     module: &dyn Module,
     plans: &folo_gpu::ForwardPlans,
     x: &Tensor,
-    h: usize,
-    w: usize,
-    strides: [u32; 3],
-    margin: u32,
-    rm: usize,
-    o2o: bool,
-    wants: DflWants,
-    want_strides: bool,
-    cand_conf: f32,
-    extra_key: Option<u64>,
+    spec: GpuPlanSpec,
     features_fn: impl Fn(&Tensor) -> Result<[Tensor; 3]>,
     sites_fn: impl Fn(&[Tensor; 3], Option<&Tensor>) -> Result<Option<Vec<Tensor>>>,
     dense_fn: impl Fn(Option<[Tensor; 3]>) -> Result<Vec<ImageCandidates>>,
 ) -> Result<Vec<ImageCandidates>> {
-    let bins = wants.moments().then(|| device_bins(x.device(), rm)).transpose()?;
+    let bins = spec.wants.moments().then(|| device_bins(x.device(), spec.rm)).transpose()?;
     let tensors = |f: &mut dyn FnMut(&Tensor)| {
         each_tensor(module, f);
         bins.iter().for_each(&mut *f);
     };
     let [s3, s4, s5] = GPU_SITE_SLOTS.map(|s| s as u64);
-    let stats_bits = (wants.moments() as u64) | ((wants.ent as u64) << 1);
-    let key_arr =
-        [SITES_PLAN, o2o as u64, stats_bits, cand_conf.to_bits() as u64, s3, s4, s5, extra_key.unwrap_or(0)];
-    let key = if extra_key.is_some() { &key_arr[..] } else { &key_arr[..7] };
+    let stats_bits = (spec.wants.moments() as u64) | ((spec.wants.ent as u64) << 1);
+    let key_arr = [
+        SITES_PLAN,
+        spec.o2o as u64,
+        stats_bits,
+        spec.cand_conf.to_bits() as u64,
+        s3,
+        s4,
+        s5,
+        spec.extra_key.unwrap_or(0),
+    ];
+    let key = if spec.extra_key.is_some() { &key_arr[..] } else { &key_arr[..7] };
     // The features of a call that found no site kernel, for the dense head. Such a call returns no results, so
     // it is never a plan, and every call of it runs (and fills this).
     let mut unsited = None;
@@ -341,7 +352,15 @@ pub(crate) fn run_gpu_candidates_plan(
     if out.is_empty() {
         return dense_fn(unsited);
     }
-    let (cands, fits) = read_sites_for_strides(&out, strides, h, w, wants, want_strides, margin)?;
+    let (cands, fits) = read_sites_for_strides(
+        &out,
+        spec.strides,
+        spec.h,
+        spec.w,
+        spec.wants,
+        spec.want_strides,
+        spec.margin,
+    )?;
     if fits.iter().all(|&f| f) {
         return Ok(cands);
     }
@@ -382,27 +401,25 @@ impl FoloModel {
             (HeadMode::O2o, Some(o2o)) => o2o,
             _ => &self.head.levels,
         };
-        let o2o = self.head_mode == HeadMode::O2o && self.head.o2o.is_some();
-        let wants = self.dfl_wants(nms);
-        let want_strides = self.wants_strides(nms);
-        let cand_conf = nms.candidate_conf_for(self.head_mode);
-        let strides = [levels[0].stride, levels[1].stride, levels[2].stride];
+        let spec = GpuPlanSpec {
+            h,
+            w,
+            strides: [levels[0].stride, levels[1].stride, levels[2].stride],
+            margin: self.config.dfl_margin,
+            rm: self.head.reg_max,
+            o2o: self.head_mode == HeadMode::O2o && self.head.o2o.is_some(),
+            wants: self.dfl_wants(nms),
+            want_strides: self.wants_strides(nms),
+            cand_conf: nms.candidate_conf_for(self.head_mode),
+            extra_key: None,
+        };
         run_gpu_candidates_plan(
             self,
             &self.plans,
             x,
-            h,
-            w,
-            strides,
-            self.config.dfl_margin,
-            self.head.reg_max,
-            o2o,
-            wants,
-            want_strides,
-            cand_conf,
-            None,
+            spec,
             |x| self.features(x, None),
-            |feats, bins| self.sites_on_device(levels, feats, cand_conf, wants, bins),
+            |feats, bins| self.sites_on_device(levels, feats, spec.cand_conf, spec.wants, bins),
             |feats| self.dense_candidates(x, feats, nms, h, w),
         )
     }
@@ -495,12 +512,7 @@ pub(crate) fn read_sites_for_strides(
     let rec_words = out[0].dims()[1];
     let has_separate_stats = out.len() > 1;
     let inline_stats = !has_separate_stats && wants.any_stats();
-    let stats_mask = if inline_stats {
-        (u32::from(wants.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
-            | (u32::from(wants.ent) * folo_gpu::DETECT_STATS_ENTROPY)
-    } else {
-        0
-    };
+    let stats_mask = if inline_stats { wants.gpu_stats_mask() } else { 0 };
     let rec_stride = folo_gpu::detect_record_words(stats_mask);
     let host_tensors: Option<Vec<Tensor>> = if has_separate_stats
         && wants.any_stats()

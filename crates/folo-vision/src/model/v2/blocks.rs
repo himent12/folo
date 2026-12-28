@@ -23,7 +23,7 @@ use folo_nn::{
 use crate::model::attn_simd::{self, BorrowedF32, is_cpu_f32, with_stack_or_heap};
 use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use crate::model::init::LayerInit;
-use crate::model::v2::mhc::{scale_f32_plane, scale_feature_with_f32_gate};
+use crate::model::v2::mhc::scale_feature_with_f32_gate;
 
 thread_local! {
     /// Reusable per-thread flat scratch slab for [`HyperContext`] (`a_gather`, `a_bcast`, `e_t`, `h1`,
@@ -820,14 +820,7 @@ impl FullPadGate {
                 if !self.gate_values_cpu(g_scene, b, c, gates)? {
                     return Ok(None);
                 }
-                let hw = h * w;
-                let mut out = folo_core::cpu::take_buffer(b * c * hw);
-                feat.with_f32_slice(|fs| {
-                    for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
-                        scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], gates[idx], dst);
-                    }
-                })?;
-                Ok(Some(Tensor::from_vec(out, [b, c, h, w])?))
+                Ok(Some(super::mhc::scale_f32_tensor(feat, [b, c, h, w], gates)?))
             })?;
             if let Some(out) = fast {
                 return Ok(out);

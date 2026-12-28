@@ -451,38 +451,67 @@ fn analyze_with(
     Ok(finish_sensitivity_entries(analyzer.entries, input_hw))
 }
 
-/// Analyse per-conv quantisation sensitivity across `model`'s int8-eligible backbone and neck convolutions using
-/// `cal`'s calibrated activation grids at the `640×640` reference resolution. Results are sorted descending by
-/// [`ConvSensitivity::score`].
-///
-/// Purely symbolic (zero convolutions, zero feature-map allocations, and no mutation of unfused BatchNorm stats).
-pub fn analyze_sensitivity(model: &FoloModel, cal: &Calibration) -> Result<Vec<ConvSensitivity>> {
-    analyze_sensitivity_at(model, cal, (REF_IMGSZ, REF_IMGSZ))
+macro_rules! sensitivity_family {
+    (
+        $ty:ty, $walk:ident,
+        $(#[$da:meta])+ $analyze:ident,
+        $(#[$dat:meta])+ $analyze_at:ident,
+        $(#[$ds:meta])+ $select:ident,
+        $(#[$dse:meta])+ $select_existing:ident
+    ) => {
+        $(#[$da])+
+        pub fn $analyze(model: &$ty, cal: &Calibration) -> Result<Vec<ConvSensitivity>> {
+            $analyze_at(model, cal, (REF_IMGSZ, REF_IMGSZ))
+        }
+        $(#[$dat])+
+        pub fn $analyze_at(model: &$ty, cal: &Calibration, input_hw: (usize, usize)) -> Result<Vec<ConvSensitivity>> {
+            analyze_with(cal, input_hw, model.config().in_channels, |a, x| walk::$walk(model, a, x))
+        }
+        $(#[$ds])+
+        pub fn $select(model: &$ty, cal: &Calibration, policy: SensitivityPolicy) -> Result<Vec<String>> {
+            $select_existing(model, cal, policy, &[])
+        }
+        $(#[$dse])+
+        pub(crate) fn $select_existing(
+            model: &$ty, cal: &Calibration, policy: SensitivityPolicy, existing: &[String],
+        ) -> Result<Vec<String>> {
+            select_with(cal, policy, existing, || $analyze(model, cal))
+        }
+    };
 }
 
-/// Like [`analyze_sensitivity`], evaluating exact per-conv spatial geometry and MACs at `input_hw = (h, w)`.
-pub fn analyze_sensitivity_at(
-    model: &FoloModel,
-    cal: &Calibration,
-    input_hw: (usize, usize),
-) -> Result<Vec<ConvSensitivity>> {
-    analyze_with(cal, input_hw, model.config().in_channels, |a, x| walk::features(model, a, x))
-}
+sensitivity_family!(
+    FoloModel,
+    features,
+    /// Analyse per-conv quantisation sensitivity across `model`'s int8-eligible backbone and neck convolutions using
+    /// `cal`'s calibrated activation grids at the `640×640` reference resolution. Results are sorted descending by
+    /// [`ConvSensitivity::score`].
+    ///
+    /// Purely symbolic (zero convolutions, zero feature-map allocations, and no mutation of unfused BatchNorm stats).
+    analyze_sensitivity,
+    /// Like [`analyze_sensitivity`], evaluating exact per-conv spatial geometry and MACs at `input_hw = (h, w)`.
+    analyze_sensitivity_at,
+    /// Select `f32_convs` for `model` and `cal` under `policy` (sensitivity-ranked, MAC-budgeted, with atomic residual
+    /// bottleneck pairing to avoid redundant internal `u8 <-> f32` round-trips).
+    select_f32_convs,
+    /// Like [`select_f32_convs`], accounting for `existing` `f32_convs` against `policy.max_f32_mac_fraction` and
+    /// returning only the newly selected conv names that still fit within the remaining budget.
+    select_f32_convs_with_existing
+);
 
-/// Analyse per-conv quantisation sensitivity across a [`FoloV2Model`]'s int8-eligible backbone and neck
-/// convolutions at the `640×640` reference resolution (purely symbolic).
-pub fn analyze_sensitivity_v2(model: &FoloV2Model, cal: &Calibration) -> Result<Vec<ConvSensitivity>> {
-    analyze_sensitivity_v2_at(model, cal, (REF_IMGSZ, REF_IMGSZ))
-}
-
-/// Like [`analyze_sensitivity_v2`], evaluating exact per-conv spatial geometry and MACs at `input_hw = (h, w)`.
-pub fn analyze_sensitivity_v2_at(
-    model: &FoloV2Model,
-    cal: &Calibration,
-    input_hw: (usize, usize),
-) -> Result<Vec<ConvSensitivity>> {
-    analyze_with(cal, input_hw, model.config().in_channels, |a, x| walk::features_v2(model, a, x))
-}
+sensitivity_family!(
+    FoloV2Model,
+    features_v2,
+    /// Analyse per-conv quantisation sensitivity across a [`FoloV2Model`]'s int8-eligible backbone and neck
+    /// convolutions at the `640×640` reference resolution (purely symbolic).
+    analyze_sensitivity_v2,
+    /// Like [`analyze_sensitivity_v2`], evaluating exact per-conv spatial geometry and MACs at `input_hw = (h, w)`.
+    analyze_sensitivity_v2_at,
+    /// Select `f32_convs` for a [`FoloV2Model`] and `cal` under `policy`.
+    select_f32_convs_v2,
+    /// Like [`select_f32_convs_v2`], accounting for `existing` `f32_convs` against `policy.max_f32_mac_fraction`.
+    select_f32_convs_v2_with_existing
+);
 
 /// Analyse per-conv quantisation sensitivity for any unified [`Detector`] (`folo-*` or `folo2-*`).
 pub fn analyze_sensitivity_detector(model: &Detector, cal: &Calibration) -> Result<Vec<ConvSensitivity>> {
@@ -490,25 +519,6 @@ pub fn analyze_sensitivity_detector(model: &Detector, cal: &Calibration) -> Resu
         Detector::V1(m) => analyze_sensitivity(m, cal),
         Detector::V2(m) => analyze_sensitivity_v2(m, cal),
     }
-}
-
-/// Select `f32_convs` for `model` and `cal` under `policy` (sensitivity-ranked, MAC-budgeted, with atomic residual
-/// bottleneck pairing to avoid redundant internal `u8 <-> f32` round-trips).
-pub fn select_f32_convs(
-    model: &FoloModel,
-    cal: &Calibration,
-    policy: SensitivityPolicy,
-) -> Result<Vec<String>> {
-    select_f32_convs_with_existing(model, cal, policy, &[])
-}
-
-/// Select `f32_convs` for a [`FoloV2Model`] and `cal` under `policy`.
-pub fn select_f32_convs_v2(
-    model: &FoloV2Model,
-    cal: &Calibration,
-    policy: SensitivityPolicy,
-) -> Result<Vec<String>> {
-    select_f32_convs_v2_with_existing(model, cal, policy, &[])
 }
 
 /// Select `f32_convs` for any unified [`Detector`] (`folo-*` or `folo2-*`) under `policy`.
@@ -535,27 +545,6 @@ fn select_with(
         return Ok(Vec::new());
     }
     select_from_ranked(&analyze()?, policy, existing)
-}
-
-/// Like [`select_f32_convs`], accounting for `existing` `f32_convs` against `policy.max_f32_mac_fraction` and
-/// returning only the newly selected conv names that still fit within the remaining budget.
-pub(crate) fn select_f32_convs_with_existing(
-    model: &FoloModel,
-    cal: &Calibration,
-    policy: SensitivityPolicy,
-    existing: &[String],
-) -> Result<Vec<String>> {
-    select_with(cal, policy, existing, || analyze_sensitivity(model, cal))
-}
-
-/// Like [`select_f32_convs_v2`], accounting for `existing` `f32_convs` against `policy.max_f32_mac_fraction`.
-pub(crate) fn select_f32_convs_v2_with_existing(
-    model: &FoloV2Model,
-    cal: &Calibration,
-    policy: SensitivityPolicy,
-    existing: &[String],
-) -> Result<Vec<String>> {
-    select_with(cal, policy, existing, || analyze_sensitivity_v2(model, cal))
 }
 
 fn select_from_ranked(

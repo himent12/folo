@@ -452,10 +452,7 @@ fn iou_crowd(d: &Xyxy, g: &[f64; 4], crowd: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-    }
+    use crate::test_util::det;
 
     #[test]
     fn buckets_crowd_f64_empty_and_merge() {

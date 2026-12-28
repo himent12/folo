@@ -5,16 +5,13 @@ mod pyramid;
 
 use std::ops::Range;
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
 
 use folo_core::Tensor;
 use folo_data::Image;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::Instant;
 
 use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
@@ -240,15 +237,12 @@ impl<'a> ScaledViews<'a> {
         Ok((Self { model, images, uploaded }, ms))
     }
 
-    /// Each input needs at most one more pass. Group images by scale, moving
-    /// their resident handles. On OOM discard future uploads as well, so the
-    /// host retry can reclaim the complete batch.
-    pub(crate) fn finish_selected(
+    fn finish_selected_with<T>(
         self,
         choices: &[Option<usize>],
         views: paired::ViewSet,
-        nms: &NmsOverride,
-    ) -> Result<Vec<Option<Prediction>>> {
+        mut run_slot: impl FnMut(&mut ScaledViews<'_>, u32, bool, &mut dyn FnMut()) -> Result<Vec<T>>,
+    ) -> Result<Vec<Option<T>>> {
         assert_eq!(self.images.len(), choices.len());
         let mut pending = self.uploaded.map(|all| {
             all.into_iter().zip(choices).map(|(t, slot)| slot.is_some().then_some(t)).collect::<Vec<_>>()
@@ -265,13 +259,28 @@ impl<'a> ScaledViews<'a> {
                 .as_mut()
                 .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
             let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
-            let rows = pass.run_releasing(false, [size; 2], nms, mirror.is_some(), || pending = None)?;
+            let mut clear = || pending = None;
+            let rows = run_slot(&mut pass, size, mirror.is_some(), &mut clear)?;
             assert_eq!(ids.len(), rows.len());
             for (i, row) in ids.into_iter().zip(rows) {
                 out[i] = Some(row);
             }
         }
         Ok(out)
+    }
+
+    /// Each input needs at most one more pass. Group images by scale, moving
+    /// their resident handles. On OOM discard future uploads as well, so the
+    /// host retry can reclaim the complete batch.
+    pub(crate) fn finish_selected(
+        self,
+        choices: &[Option<usize>],
+        views: paired::ViewSet,
+        nms: &NmsOverride,
+    ) -> Result<Vec<Option<Prediction>>> {
+        self.finish_selected_with(choices, views, |pass, size, mirror, clear| {
+            pass.run_releasing(false, [size; 2], nms, mirror, clear)
+        })
     }
 
     /// Run both unflipped and horizontally mirrored passes for every image's selected extra slot.
@@ -281,30 +290,12 @@ impl<'a> ScaledViews<'a> {
         views: paired::ViewSet,
         nms: &NmsOverride,
     ) -> Result<Vec<Option<(Prediction, Prediction)>>> {
-        assert_eq!(self.images.len(), choices.len());
-        let mut pending = self.uploaded.map(|all| {
-            all.into_iter().zip(choices).map(|(t, slot)| slot.is_some().then_some(t)).collect::<Vec<_>>()
-        });
-        let mut out: Vec<_> = (0..choices.len()).map(|_| None).collect();
-        for (slot, (size, _)) in views.iter().enumerate().skip(views.fixed_count()) {
-            let ids: Vec<_> =
-                choices.iter().enumerate().filter_map(|(i, &s)| (s == Some(slot)).then_some(i)).collect();
-            if ids.is_empty() {
-                continue;
-            }
-            let images: Vec<_> = ids.iter().map(|&i| self.images[i]).collect();
-            let uploaded = pending
-                .as_mut()
-                .map(|all| ids.iter().map(|&i| all[i].take().expect("one extra pass")).collect());
-            let mut pass = ScaledViews { model: self.model, images: &images, uploaded };
-            let orig = pass.run_releasing(false, [size; 2], nms, false, || pending = None)?;
-            let flip = pass.run_releasing(false, [size; 2], nms, true, || pending = None)?;
-            assert_eq!((ids.len(), orig.len()), (flip.len(), ids.len()));
-            for ((i, a), b) in ids.into_iter().zip(orig).zip(flip) {
-                out[i] = Some((a, b));
-            }
-        }
-        Ok(out)
+        self.finish_selected_with(choices, views, |pass, size, _, clear| {
+            let orig = pass.run_releasing(false, [size; 2], nms, false, &mut *clear)?;
+            let flip = pass.run_releasing(false, [size; 2], nms, true, clear)?;
+            assert_eq!(orig.len(), flip.len());
+            Ok(orig.into_iter().zip(flip).collect())
+        })
     }
 
     pub(crate) fn run(
@@ -534,10 +525,7 @@ impl Predictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn det(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class: u32) -> Detection {
-        Detection { bbox: Xyxy::new(x1, y1, x2, y2), score, class }
-    }
+    use crate::test_util::{assert_serde_rt, det};
 
     #[test]
     fn unflip_scale_validation_options_and_serde() {
@@ -582,7 +570,7 @@ mod tests {
             assert!(ok.validate(640).is_ok());
         }
         assert_eq!(serde_json::from_str::<TtaConfig>("{}").unwrap(), def);
-        assert_eq!(serde_json::from_str::<TtaConfig>(&serde_json::to_string(&def).unwrap()).unwrap(), def);
+        assert_serde_rt(&def);
         assert_eq!(serde_json::from_str::<PredictOptions>("{}").unwrap(), PredictOptions::default());
         assert_eq!(
             serde_json::from_str::<PredictOptions>(r#"{"tta":{}}"#).unwrap(),

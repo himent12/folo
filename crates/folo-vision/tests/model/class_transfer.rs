@@ -147,19 +147,14 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
     let dir = TestDir::new("v2-class-transfer");
     let src_classes = s(&["person", "Dinning Table", "Moniter/TV", "Hair Dryer", "Sofa", "zebra"]);
     let dst_classes = s(&["tv", "dining table", "custom_widget", "couch"]);
-    // Expected pairs: dst 0 ("tv") <- src 2, dst 1 ("dining table") <- src 1, dst 3 ("couch") <- src 4.
     let pairs = [(0usize, 2usize), (1, 1), (3, 4)];
 
     for src_head in [HeadMode::O2m, HeadMode::O2o] {
-        let mut src = v2_model(v2_full_cfg(src_classes.len(), src_head), Some(11));
-        src.set_classes(src_classes.clone()).unwrap();
+        let src = named_v2(&src_classes, src_head, 11);
         stamp_class_outputs(&src, 1.0);
         let src_live = state_f32(&src);
 
-        // Save a full checkpoint with distinct EMA class-output weights.
-        let mut ema_shadow = v2_model(v2_full_cfg(src_classes.len(), src_head), Some(12));
-        ema_shadow.set_classes(src_classes.clone()).unwrap();
-        let ema = ModelEma::with_params(ema_shadow, &src, 0.99, 100.0).unwrap();
+        let ema = ModelEma::with_params(named_v2(&src_classes, src_head, 12), &src, 0.99, 100.0).unwrap();
         stamp_class_outputs(ema.module(), 50_000.0);
         let src_ema = state_f32(ema.module());
 
@@ -167,8 +162,7 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
             Sgd::new(folo_nn::optim::StandardGroups::from_module(&src).into_groups(0.01, 0.9, 0.0)).unwrap();
         let sched = LrSchedule::new(DecayKind::Linear, 2, 1, 0.1, 0.0, 0.1, 0.8).unwrap();
         let ckpt_path = dir.join(format!("v2_{}.folo", src_head.as_str()));
-        let train_cfg = serde_json::json!({});
-        let rng_state = RngState { seed: 0, streams: BTreeMap::new() };
+        let (train_cfg, rng_state) = (serde_json::json!({}), RngState { seed: 0, streams: BTreeMap::new() });
         save_checkpoint(
             &ckpt_path,
             &src.metadata().unwrap(),
@@ -188,9 +182,7 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
 
         for dst_head in [HeadMode::O2m, HeadMode::O2o] {
             for load_ema in [false, true] {
-                let mut dst = v2_model(v2_full_cfg(dst_classes.len(), dst_head), Some(99));
-                dst.set_classes(dst_classes.clone()).unwrap();
-                // Apply focal bias prior to verify unmatched rows preserve it exactly.
+                let dst = named_v2(&dst_classes, dst_head, 99);
                 {
                     let _g = no_grad();
                     for (n, p) in dst.named_parameters() {
@@ -200,13 +192,12 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
                     }
                 }
                 let fresh = state_f32(&dst);
-
                 let (rep, class_rep) = dst.transfer_from_with_options(&file, load_ema, true).unwrap();
                 assert_eq!(rep.source, if load_ema { Source::Ema } else { Source::Model });
                 let want_sliced = match (src_head, dst_head) {
-                    (HeadMode::O2m, HeadMode::O2m) | (HeadMode::O2o, HeadMode::O2m) => 8, // 6 cls.out + 2 fdr.cls_delta
-                    (HeadMode::O2m, HeadMode::O2o) => 14, // + 6 o2o.*.cls.out (alpha_raw keeps fresh init)
-                    (HeadMode::O2o, HeadMode::O2o) => 17, // + 3 o2o.*.suppress.alpha_raw
+                    (HeadMode::O2m | HeadMode::O2o, HeadMode::O2m) => 8,
+                    (HeadMode::O2m, HeadMode::O2o) => 14,
+                    (HeadMode::O2o, HeadMode::O2o) => 17,
                 };
                 assert_eq!(
                     class_rep,
@@ -216,10 +207,7 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
 
                 let got = state_f32(&dst);
                 let src_map = if load_ema { &src_ema } else { &src_live };
-                for (name, got_val) in &got {
-                    if !is_class_output(name) {
-                        continue;
-                    }
+                for (name, got_val) in got.iter().filter(|(n, _)| is_class_output(n)) {
                     if src_head == HeadMode::O2m && name.ends_with(".suppress.alpha_raw") {
                         assert_eq!(got_val, &fresh[name], "{name} must keep fresh init from o2m ckpt");
                         continue;
@@ -227,18 +215,13 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
                     let src_name = if src_map.contains_key(name) {
                         name.clone()
                     } else {
-                        // o2m -> o2o fallback for head.o2o.p*.cls.out.{weight,bias}
-                        let rest = name.strip_prefix("head.o2o.").unwrap();
-                        let (lv, tail) = rest.split_once(".cls.").unwrap();
+                        let (lv, tail) = name.strip_prefix("head.o2o.").unwrap().split_once(".cls.").unwrap();
                         format!("head.cls.{lv}.{tail}")
                     };
                     assert_rows_transferred(name, got_val, &fresh[name], &src_map[&src_name], &pairs);
                 }
-
-                // Verify unmatched row 2 retains exact focal bias prior -4.59512.
                 for lv in ["p3", "p4", "p5"] {
-                    let b = &got[&format!("head.cls.{lv}.out.bias")].1;
-                    assert!((b[2] - (-4.595_12)).abs() < 1e-6, "unmatched bias lost focal prior");
+                    assert!((got[&format!("head.cls.{lv}.out.bias")].1[2] - (-4.595_12)).abs() < 1e-6);
                 }
             }
         }
@@ -248,7 +231,6 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
 #[test]
 fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
     let dir = TestDir::new("v2-365-to-80");
-    // Build a realistic 365-class source list containing Objects365 spelling variants for COCO classes.
     let mut src_classes: Vec<String> = (0..365).map(|i| format!("o365_extra_{i}")).collect();
     let mut dst_classes: Vec<String> = (0..80).map(|i| format!("coco_only_{i}")).collect();
     let pairs = [
@@ -278,9 +260,7 @@ fn v2_365_to_80_objects365_coco_transfer_and_match_classes_off_unchanged() {
         dst_classes[dst] = target.into();
         (dst, src)
     });
-    // This similar-looking pair must remain unmatched.
-    src_classes[200] = "Baseball".into();
-    dst_classes[32] = "sports ball".into();
+    (src_classes[200], dst_classes[32]) = ("Baseball".into(), "sports ball".into());
 
     let (src_snap, file) = save_stamped_v2(&dir, "o365.folo", &src_classes, 21, 7.0);
     check_v2_transfer(&file, &src_snap, &dst_classes, 22, Some(&pairs), Some(report(20, 80, 8)));

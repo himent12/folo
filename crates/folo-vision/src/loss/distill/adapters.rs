@@ -40,6 +40,22 @@ pub(super) fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> 
     }
 }
 
+fn make_adapter_triple(c_in: [usize; 3], c_out: [usize; 3], rng: &mut Rng) -> Result<[Conv2d; 3]> {
+    Ok([
+        make_adapter_conv(c_in[0], c_out[0], rng)?,
+        make_adapter_conv(c_in[1], c_out[1], rng)?,
+        make_adapter_conv(c_in[2], c_out[2], rng)?,
+    ])
+}
+
+fn forward_triple(convs: &[Conv2d; 3], feats: &[Tensor; 3]) -> Result<[Tensor; 3]> {
+    Ok([
+        forward_adapter_conv(&convs[0], &feats[0])?,
+        forward_adapter_conv(&convs[1], &feats[1])?,
+        forward_adapter_conv(&convs[2], &feats[2])?,
+    ])
+}
+
 /// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation, cross-scale
 /// FOLO v2 CrossKD, and precomputed VFM P5/P4 dense feature distillation.
 ///
@@ -92,37 +108,16 @@ impl DistillAdapters {
         vfm_p4_channels: Option<(usize, usize)>,
         rng: &mut Rng,
     ) -> Result<Self> {
-        let cwd = match cwd_channels {
-            Some((s_ch, t_ch)) => Some([
-                make_adapter_conv(s_ch[0], t_ch[0], rng)?,
-                make_adapter_conv(s_ch[1], t_ch[1], rng)?,
-                make_adapter_conv(s_ch[2], t_ch[2], rng)?,
-            ]),
-            None => None,
-        };
+        let cwd = cwd_channels.map(|(s, t)| make_adapter_triple(s, t, rng)).transpose()?;
         let (cross_box, cross_cls) = match cross_kd_widths {
             Some(((sb, sc), (tb, tc))) if sb != tb || sc != tc => (
-                Some([
-                    make_adapter_conv(sb, tb, rng)?,
-                    make_adapter_conv(sb, tb, rng)?,
-                    make_adapter_conv(sb, tb, rng)?,
-                ]),
-                Some([
-                    make_adapter_conv(sc, tc, rng)?,
-                    make_adapter_conv(sc, tc, rng)?,
-                    make_adapter_conv(sc, tc, rng)?,
-                ]),
+                Some(make_adapter_triple([sb; 3], [tb; 3], rng)?),
+                Some(make_adapter_triple([sc; 3], [tc; 3], rng)?),
             ),
             _ => (None, None),
         };
-        let vfm_p5 = match vfm_p5_channels {
-            Some((s_p5, vfm_c)) => Some(make_adapter_conv(s_p5, vfm_c, rng)?),
-            None => None,
-        };
-        let vfm_p4 = match vfm_p4_channels {
-            Some((s_p4, vfm_c)) => Some(make_adapter_conv(s_p4, vfm_c, rng)?),
-            None => None,
-        };
+        let vfm_p5 = vfm_p5_channels.map(|(s, v)| make_adapter_conv(s, v, rng)).transpose()?;
+        let vfm_p4 = vfm_p4_channels.map(|(s, v)| make_adapter_conv(s, v, rng)).transpose()?;
         Ok(Self { cwd, cross_box, cross_cls, vfm_p5, vfm_p4 })
     }
 
@@ -221,68 +216,59 @@ impl DistillAdapters {
 
     /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].
     pub fn project_pyramid(&self, feats: &[Tensor; 3]) -> Result<[Tensor; 3]> {
-        let Some(convs) = &self.cwd else {
-            return Err(Error::Invalid(
-                "DistillAdapters::project_pyramid: CWD adapters are not enabled".into(),
-            ));
-        };
-        Ok([
-            forward_adapter_conv(&convs[0], &feats[0])?,
-            forward_adapter_conv(&convs[1], &feats[1])?,
-            forward_adapter_conv(&convs[2], &feats[2])?,
-        ])
+        let convs = self.cwd.as_ref().ok_or_else(|| {
+            Error::Invalid("DistillAdapters::project_pyramid: CWD adapters are not enabled".into())
+        })?;
+        forward_triple(convs, feats)
     }
 
     /// Project student [`CrossKdFeatures`] into teacher `(c_box, c_cls)` widths for cross-scale CrossKD.
     pub fn project_cross_features(&self, feats: &CrossKdFeatures) -> Result<CrossKdFeatures> {
-        let box_feats = match &self.cross_box {
-            Some(convs) => [
-                forward_adapter_conv(&convs[0], &feats.box_feats[0])?,
-                forward_adapter_conv(&convs[1], &feats.box_feats[1])?,
-                forward_adapter_conv(&convs[2], &feats.box_feats[2])?,
-            ],
-            None => feats.box_feats.clone(),
-        };
-        let cls_feats = match &self.cross_cls {
-            Some(convs) => [
-                forward_adapter_conv(&convs[0], &feats.cls_feats[0])?,
-                forward_adapter_conv(&convs[1], &feats.cls_feats[1])?,
-                forward_adapter_conv(&convs[2], &feats.cls_feats[2])?,
-            ],
-            None => feats.cls_feats.clone(),
-        };
+        let box_feats = self
+            .cross_box
+            .as_ref()
+            .map_or_else(|| Ok(feats.box_feats.clone()), |c| forward_triple(c, &feats.box_feats))?;
+        let cls_feats = self
+            .cross_cls
+            .as_ref()
+            .map_or_else(|| Ok(feats.cls_feats.clone()), |c| forward_triple(c, &feats.cls_feats))?;
         Ok(CrossKdFeatures { box_feats, cls_feats })
     }
 }
 
 impl Module for DistillAdapters {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        const CWD_NAMES: [&str; 3] =
-            ["distill_adapter.cwd.p3", "distill_adapter.cwd.p4", "distill_adapter.cwd.p5"];
-        const CROSS_BOX_NAMES: [&str; 3] =
-            ["distill_adapter.cross_box.p3", "distill_adapter.cross_box.p4", "distill_adapter.cross_box.p5"];
-        const CROSS_CLS_NAMES: [&str; 3] =
-            ["distill_adapter.cross_cls.p3", "distill_adapter.cross_cls.p4", "distill_adapter.cross_cls.p5"];
-        if let Some(cwd) = &self.cwd {
-            for (name, conv) in CWD_NAMES.iter().zip(cwd) {
-                f(name, conv);
+        for (group, names) in [
+            (&self.cwd, ["distill_adapter.cwd.p3", "distill_adapter.cwd.p4", "distill_adapter.cwd.p5"]),
+            (
+                &self.cross_box,
+                [
+                    "distill_adapter.cross_box.p3",
+                    "distill_adapter.cross_box.p4",
+                    "distill_adapter.cross_box.p5",
+                ],
+            ),
+            (
+                &self.cross_cls,
+                [
+                    "distill_adapter.cross_cls.p3",
+                    "distill_adapter.cross_cls.p4",
+                    "distill_adapter.cross_cls.p5",
+                ],
+            ),
+        ] {
+            if let Some(convs) = group {
+                for (name, conv) in names.iter().zip(convs) {
+                    f(name, conv);
+                }
             }
         }
-        if let Some(cb) = &self.cross_box {
-            for (name, conv) in CROSS_BOX_NAMES.iter().zip(cb) {
-                f(name, conv);
+        for (name, conv) in
+            [("distill_adapter.vfm_p5", &self.vfm_p5), ("distill_adapter.vfm_p4", &self.vfm_p4)]
+        {
+            if let Some(c) = conv {
+                f(name, c);
             }
-        }
-        if let Some(cc) = &self.cross_cls {
-            for (name, conv) in CROSS_CLS_NAMES.iter().zip(cc) {
-                f(name, conv);
-            }
-        }
-        if let Some(vfm) = &self.vfm_p5 {
-            f("distill_adapter.vfm_p5", vfm);
-        }
-        if let Some(vfm_p4) = &self.vfm_p4 {
-            f("distill_adapter.vfm_p4", vfm_p4);
         }
     }
 }

@@ -146,17 +146,11 @@ fn gpu_distill_tensor_and_fused_parity_f16_large_logits_and_dispatch() {
         );
     }
 
-    let (b, nc, al) = (2, 3, 300);
-    let ((sbl, scl), (_, tcl)) = (raw(31, b, nc, al), raw(32, b, nc, al));
+    let ((b, _nc, al), ((sbl, scl), (_, tcl))) = ((2, 3, 300), (raw(31, 2, 3, 300), raw(32, 2, 3, 300)));
     for (off, dt, temp) in [(2048.0, DType::F16, 4.0), (16_777_216.0, DType::F32, 3.0)] {
         let pat = |o: f32| {
-            Tensor::from_vec(
-                (0..b * 4 * R * al).map(|i| o - ((i / al + i) % 3) as f32).collect(),
-                [b, 4 * R, al],
-            )
-            .unwrap()
-            .to_dtype(dt)
-            .unwrap()
+            let v: Vec<f32> = (0..b * 4 * R * al).map(|i| o - ((i / al + i) % 3) as f32).collect();
+            Tensor::from_vec(v, [b, 4 * R, al]).unwrap().to_dtype(dt).unwrap()
         };
         let (tcd, cfg) =
             (tcl.to_dtype(dt).unwrap(), DistillConfig { temperature: temp, ..DistillConfig::new("t") });
@@ -169,9 +163,10 @@ fn gpu_distill_tensor_and_fused_parity_f16_large_logits_and_dispatch() {
     }
 
     let ((sbw, scw), (tbw, tcw)) = (raw(51, 256, 256, 84), raw(52, 256, 256, 84));
+    let dcfg = DistillConfig::new("t");
     same_term(
-        &term(dev, true, [&sbw, &scw], [&tbw, &tcw], &DistillConfig::new("t")),
-        &term(dev, false, [&sbw, &scw], [&tbw, &tcw], &DistillConfig::new("t")),
+        &term(dev, true, [&sbw, &scw], [&tbw, &tcw], &dcfg),
+        &term(dev, false, [&sbw, &scw], [&tbw, &tcw], &dcfg),
         1e-5,
         "256x256",
     );
@@ -253,16 +248,14 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
     }
 
     // 3. f32 & f16 backward seed (cls + box) + modified teacher (cls + box) refusal + bad inputs
-    let (z, x, gtb, gtc) = (
-        on_dev(&sb, dev).requires_grad_(),
-        on_dev(&sc, dev).requires_grad_(),
-        on_dev(&tb, dev),
-        on_dev(&tc_t, dev),
-    );
+    let (z, x) = (on_dev(&sb, dev).requires_grad_(), on_dev(&sc, dev).requires_grad_());
+    let (gtb, gtc) = (on_dev(&tb, dev), on_dev(&tc_t, dev));
     let out = distill_loss_fused(&z, &x, &gtb, &gtc, 7.5, &cfg).unwrap();
     let g1 = out.total.backward().unwrap();
-    let want_x: Vec<f32> = f32s(g1.get(&x).unwrap()).iter().map(|g| -2.5 * g).collect();
-    let want_z: Vec<f32> = f32s(g1.get(&z).unwrap()).iter().map(|g| -2.5 * g).collect();
+    let (want_x, want_z): (Vec<f32>, Vec<f32>) = (
+        f32s(g1.get(&x).unwrap()).iter().map(|g| -2.5 * g).collect(),
+        f32s(g1.get(&z).unwrap()).iter().map(|g| -2.5 * g).collect(),
+    );
     for dt in [DType::F32, DType::F16] {
         let gs = out.total.backward_with(&Tensor::full_with([0usize; 0], -2.5, dt, dev).unwrap()).unwrap();
         close_scale(&f32s(gs.get(&x).unwrap()), &want_x, 0.0, 1e-6, true, "seed cls");
@@ -272,8 +265,7 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
     assert!(out.total.backward().is_err());
     let out_tb = distill_loss_fused(&z, &x, &gtb, &on_dev(&tc_t, dev), 7.5, &cfg).unwrap();
     gtb.copy_from(&gtb.add_scalar(1.0).unwrap()).unwrap();
-    assert!(out_tb.total.backward().is_err());
-    assert!(distill_loss_fused(&sb, &sc, &tb, &tc_t, 2.0, &cfg).is_err());
+    assert!(out_tb.total.backward().is_err() && distill_loss_fused(&sb, &sc, &tb, &tc_t, 2.0, &cfg).is_err());
     assert!(
         distill_loss_fused(
             &z.detach(),
@@ -294,15 +286,12 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
     let teacher = dir.join("teacher.folo");
     crate::common::save_v1_weights(&teacher, "n", &["circle", "square"]);
     let log: Arc<Mutex<Vec<RunEvent>>> = Arc::default();
-    let mut t = Trainer::new(
-        TrainConfig {
-            distill: Some(DistillConfig::new(teacher.to_string_lossy())),
-            ..gpu_train_cfg(1, 4, 4, true)
-        },
-        synth_data(20, 4, 128, 5, 3),
-        stopping_opts(None, Some(Arc::clone(&log))),
-    )
-    .unwrap();
+    let tcfg = TrainConfig {
+        distill: Some(DistillConfig::new(teacher.to_string_lossy())),
+        ..gpu_train_cfg(1, 4, 4, true)
+    };
+    let mut t = Trainer::new(tcfg, synth_data(20, 4, 128, 5, 3), stopping_opts(None, Some(Arc::clone(&log))))
+        .unwrap();
     assert!(t.run().unwrap().epochs.iter().all(|e| e.train_loss.total.is_finite()));
     let logs = log_messages(&log);
     assert!(
@@ -319,14 +308,11 @@ fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
     use folo_vision::loss::{DistillAdapters, vfm_p4_cosine_loss, vfm_p5_cosine_loss};
 
     let (dev, tc, _g) = gpu_kd!();
-
-    // 1. CPU vs GPU F32 numerical parity for projected P4 and P5 cosine losses + adapter/input grads.
-    let mut rng = Rng::seed(901);
-    let (b, c4, c5, cv) = (2, 12, 16, 8);
-    let p4_cpu = Tensor::randn([b, c4, 4, 4], 0.0, 1.0, &mut rng);
-    let p5_cpu = Tensor::randn([b, c5, 2, 2], 0.0, 1.0, &mut rng);
-    let t4_cpu = Tensor::randn([b, cv, 4, 4], 0.0, 1.0, &mut rng);
-    let t5_cpu = Tensor::randn([b, cv, 2, 2], 0.0, 1.0, &mut rng);
+    let (mut rng, (b, c4, c5, cv)) = (Rng::seed(901), (2, 12, 16, 8));
+    let (p4_cpu, p5_cpu) =
+        (Tensor::randn([b, c4, 4, 4], 0., 1., &mut rng), Tensor::randn([b, c5, 2, 2], 0., 1., &mut rng));
+    let (t4_cpu, t5_cpu) =
+        (Tensor::randn([b, cv, 4, 4], 0., 1., &mut rng), Tensor::randn([b, cv, 2, 2], 0., 1., &mut rng));
     let m4_cpu =
         Tensor::from_vec((0..b * 16).map(|i| if i % 5 == 0 { 0.0 } else { 1.0 }).collect(), [b, 1, 4, 4])
             .unwrap();
@@ -340,35 +326,32 @@ fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
                 .unwrap()
                 .unwrap();
         ad.to_device(device).unwrap();
-        let p4 = on_dev(&p4_cpu, device).detach().requires_grad_();
-        let p5 = on_dev(&p5_cpu, device).detach().requires_grad_();
+        let (p4, p5) = (
+            on_dev(&p4_cpu, device).detach().requires_grad_(),
+            on_dev(&p5_cpu, device).detach().requires_grad_(),
+        );
         let (a4, a5) = (ad.vfm_p4.as_ref().unwrap(), ad.vfm_p5.as_ref().unwrap());
         let l5 =
             vfm_p5_cosine_loss(&p5, a5, &on_dev(&t5_cpu, device), &on_dev(&m5_cpu, device), 1.0).unwrap();
         let l4 =
             vfm_p4_cosine_loss(&p4, a4, &on_dev(&t4_cpu, device), &on_dev(&m4_cpu, device), 0.5).unwrap();
         let loss = l5.add(&l4).unwrap();
-        let value = loss.item::<f32>().unwrap();
-        let grads = loss.backward().unwrap();
+        let (value, grads) = (loss.item::<f32>().unwrap(), loss.backward().unwrap());
         (value, [&p4, &p5, &a4.weight].map(|t| f32s(grads.get(t).unwrap())))
     };
-    let (v_cpu, cpu) = run(Device::Cpu);
-    let (v_gpu, gpu) = run(dev);
+    let ((v_cpu, cpu), (v_gpu, gpu)) = (run(Device::Cpu), run(dev));
     assert!((v_gpu - v_cpu).abs() < 1e-4, "dual VFM GPU value mismatch: {v_gpu} vs {v_cpu}");
     for (i, name) in ["p4 grad", "p5 grad", "vfm_p4 weight grad"].into_iter().enumerate() {
         close_scale(&gpu[i], &cpu[i], 1e-4, 1e-3, false, name);
     }
 
-    // 2. End-to-end GPU training for both `folo-n` (v1) and `folo2-n` (v2) in F32 and AMP (when TC available).
     let dir = TestDir::new("gpu-vfm-p4-p5");
-    let cfg = shapes_cfg(4, 2, 128, 51, &["circle", "square"]);
-    let (data, files) = yolo_data(&dir, cfg);
+    let (data, files) = yolo_data(&dir, shapes_cfg(4, 2, 128, 51, &["circle", "square"]));
     let vfm_spec = write_vfm_bank(&dir.join("vfm"), "dinov2-test", 16, &files, |slot, i| {
         (((slot + 1) * 11 + i * 17) % 101) as f32 / 100.0 - 0.5
     });
 
-    let modes: &[bool] = if tc { &[false, true] } else { &[false] };
-    for &amp in modes {
+    for &amp in if tc { &[false, true][..] } else { &[false][..] } {
         let epochs = if amp { 4 } else { 1 };
         for arch in ["folo-n", "folo2-n"] {
             let log: Arc<Mutex<Vec<RunEvent>>> = Arc::default();
@@ -379,8 +362,11 @@ fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
                 ..gpu_train_cfg(epochs, 2, 2, amp)
             };
             let mut t = Trainer::new(cfg, data.clone(), stopping_opts(None, Some(Arc::clone(&log)))).unwrap();
-            let before_p4 = f32s(&t.distill_adapters().unwrap().vfm_p4.as_ref().unwrap().weight);
-            let before_p5 = f32s(&t.distill_adapters().unwrap().vfm_p5.as_ref().unwrap().weight);
+            let get_w = |t: &Trainer| {
+                let a = t.distill_adapters().unwrap();
+                (f32s(&a.vfm_p4.as_ref().unwrap().weight), f32s(&a.vfm_p5.as_ref().unwrap().weight))
+            };
+            let before = get_w(&t);
             let summary = t.run().unwrap();
             assert!(summary.epochs.iter().all(|e| e.train_loss.total.is_finite()), "{arch} amp={amp}");
             let logs = log_messages(&log);
@@ -389,16 +375,8 @@ fn gpu_dual_scale_vfm_p4_p5_f32_and_amp_v1_v2_parity() {
                 "{arch} amp={amp}: {logs:?}"
             );
             assert!(!logs.iter().any(|l| l.contains("non-finite")), "{arch} amp={amp}: {logs:?}");
-            assert_ne!(
-                f32s(&t.distill_adapters().unwrap().vfm_p4.as_ref().unwrap().weight),
-                before_p4,
-                "{arch} amp={amp}: vfm_p4 adapter must update on GPU; logs={logs:?}"
-            );
-            assert_ne!(
-                f32s(&t.distill_adapters().unwrap().vfm_p5.as_ref().unwrap().weight),
-                before_p5,
-                "{arch} amp={amp}: vfm_p5 adapter must update on GPU; logs={logs:?}"
-            );
+            let after = get_w(&t);
+            assert!(after.0 != before.0 && after.1 != before.1, "{arch} amp={amp}: adapters must update");
         }
     }
 }

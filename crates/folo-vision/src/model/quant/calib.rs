@@ -141,46 +141,43 @@ impl Calibration {
         }
     }
 
-    /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names to `f32_convs` (deduplicated).
-    pub fn with_p5_tail_f32(mut self, model: &FoloModel) -> Self {
-        self.extend_unique_f32(default_sensitivity_f32_convs(model));
+    fn with_extra_f32(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.extend_unique_f32(names);
         self
+    }
+
+    /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names to `f32_convs` (deduplicated).
+    pub fn with_p5_tail_f32(self, model: &FoloModel) -> Self {
+        self.with_extra_f32(default_sensitivity_f32_convs(model))
     }
 
     /// Selects and appends sensitivity-ranked `f32_convs` under `policy` (folded-weight SQNR vs MAC budget with
     /// atomic residual-bottleneck pairing, deduplicated). Existing entries in `self.f32_convs` are preserved and
     /// their MAC share is counted against `policy.max_f32_mac_fraction`, so chaining after another policy (such as
     /// [`Calibration::with_p5_tail_f32`]) never exceeds the cap by adding further convs.
-    pub fn with_sensitivity_f32(
-        mut self,
-        model: &FoloModel,
-        policy: super::SensitivityPolicy,
-    ) -> Result<Self> {
+    pub fn with_sensitivity_f32(self, model: &FoloModel, policy: super::SensitivityPolicy) -> Result<Self> {
         let extra =
             super::sensitivity::select_f32_convs_with_existing(model, &self, policy, &self.f32_convs)?;
-        self.extend_unique_f32(extra);
-        Ok(self)
+        Ok(self.with_extra_f32(extra))
     }
 
     /// Adds the sensitivity-default P5 tail (`neck.out5.*`) conv names of a [`FoloV2Model`] to `f32_convs`
     /// (deduplicated).
-    pub fn with_p5_tail_f32_v2(mut self, model: &FoloV2Model) -> Self {
-        self.extend_unique_f32(default_sensitivity_f32_convs_v2(model));
-        self
+    pub fn with_p5_tail_f32_v2(self, model: &FoloV2Model) -> Self {
+        self.with_extra_f32(default_sensitivity_f32_convs_v2(model))
     }
 
     /// Selects and appends sensitivity-ranked `f32_convs` for a [`FoloV2Model`] under `policy` (folded-weight
     /// SQNR vs MAC budget, deduplicated, preserving existing entries and counting their MAC share against the
     /// budget).
     pub fn with_sensitivity_f32_v2(
-        mut self,
+        self,
         model: &FoloV2Model,
         policy: super::SensitivityPolicy,
     ) -> Result<Self> {
         let extra =
             super::sensitivity::select_f32_convs_v2_with_existing(model, &self, policy, &self.f32_convs)?;
-        self.extend_unique_f32(extra);
-        Ok(self)
+        Ok(self.with_extra_f32(extra))
     }
 
     /// Selects and appends sensitivity-ranked `f32_convs` for any [`Detector`] (`folo-*` or `folo2-*`).
@@ -217,20 +214,15 @@ fn collect_c3k2_names(prefix: &str, b: &C3k2, out: &mut Vec<String>) {
     out.push(format!("{prefix}.cv1"));
     for (j, blk) in b.blocks.iter().enumerate() {
         let bp = format!("{prefix}.block{j}");
-        match blk {
-            C3k2Block::Bottleneck(_) => {
-                out.push(format!("{bp}.cv1"));
-                out.push(format!("{bp}.cv2"));
+        out.push(format!("{bp}.cv1"));
+        if let C3k2Block::C3k(ck) = blk {
+            for k in 0..ck.blocks.len() {
+                out.extend([format!("{bp}.block{k}.cv1"), format!("{bp}.block{k}.cv2")]);
             }
-            C3k2Block::C3k(ck) => {
-                out.push(format!("{bp}.cv1"));
-                for k in 0..ck.blocks.len() {
-                    out.push(format!("{bp}.block{k}.cv1"));
-                    out.push(format!("{bp}.block{k}.cv2"));
-                }
-                out.push(format!("{bp}.cv2"));
-                out.push(format!("{bp}.cv3"));
-            }
+        }
+        out.push(format!("{bp}.cv2"));
+        if matches!(blk, C3k2Block::C3k(_)) {
+            out.push(format!("{bp}.cv3"));
         }
     }
     out.push(format!("{prefix}.cv2"));
@@ -595,38 +587,56 @@ fn loader_batches(loader: &folo_data::DataLoader) -> impl Iterator<Item = Result
     })
 }
 
-/// Calibrate `model` (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and must yield
-/// the same images both times.
-pub fn calibrate<I>(model: &FoloModel, batches: impl FnMut() -> I, method: Method) -> Result<Calibration>
-where
-    I: Iterator<Item = Result<Tensor>>,
-{
-    calibrate_with(batches, method, |c, x| c.observe(model, x), || super::fingerprint(model))
+macro_rules! calibrate_entry {
+    ($(#[$d:meta])+ $cal:ident, $(#[$ds:meta])+ $sample:ident, $ty:ty, $obs:ident, $fp:ident, $sens:ident) => {
+        $(#[$d])+
+        pub fn $cal<I>(model: &$ty, batches: impl FnMut() -> I, method: Method) -> Result<Calibration>
+        where
+            I: Iterator<Item = Result<Tensor>>,
+        {
+            calibrate_with(batches, method, |c, x| c.$obs(model, x), || super::$fp(model))
+        }
+        $(#[$ds])+
+        pub fn $sample(
+            model: &$ty,
+            part: &folo_data::FileDataset,
+            images: usize,
+            seed: u64,
+            sizes: (u32, usize, usize),
+            method: Method,
+        ) -> Result<(Calibration, usize)> {
+            let (loader, n) = build_sample_loader(part, images, seed, sizes)?;
+            let cal = $cal(model, || loader_batches(&loader), method)?
+                .$sens(model, super::SensitivityPolicy::default())?;
+            Ok((cal, n))
+        }
+    };
 }
 
-/// Calibrate `model` on a deterministic sample of up to `images` from `part` and apply sensitivity selection.
-pub fn calibrate_sample(
-    model: &FoloModel,
-    part: &folo_data::FileDataset,
-    images: usize,
-    seed: u64,
-    sizes: (u32, usize, usize),
-    method: Method,
-) -> Result<(Calibration, usize)> {
-    let (loader, n) = build_sample_loader(part, images, seed, sizes)?;
-    let cal = calibrate(model, || loader_batches(&loader), method)?
-        .with_sensitivity_f32(model, super::SensitivityPolicy::default())?;
-    Ok((cal, n))
-}
-
-/// Calibrate a [`FoloV2Model`] (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and
-/// must yield the same images both times.
-pub fn calibrate_v2<I>(model: &FoloV2Model, batches: impl FnMut() -> I, method: Method) -> Result<Calibration>
-where
-    I: Iterator<Item = Result<Tensor>>,
-{
-    calibrate_with(batches, method, |c, x| c.observe_v2(model, x), || super::fingerprint_v2(model))
-}
+calibrate_entry!(
+    /// Calibrate `model` (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and must yield
+    /// the same images both times.
+    calibrate,
+    /// Calibrate `model` on a deterministic sample of up to `images` from `part` and apply sensitivity selection.
+    calibrate_sample,
+    FoloModel,
+    observe,
+    fingerprint,
+    with_sensitivity_f32
+);
+calibrate_entry!(
+    /// Calibrate a [`FoloV2Model`] (fused, eval mode, `f32` on the CPU) on `batches`, which is called twice and
+    /// must yield the same images both times.
+    calibrate_v2,
+    /// [`calibrate_v2`] on `images` images of `part` drawn at random by `seed`, applying sensitivity-aware
+    /// selective-`f32` selection ([`Calibration::with_sensitivity_f32_v2`] with
+    /// [`super::SensitivityPolicy::default`]).
+    calibrate_sample_v2,
+    FoloV2Model,
+    observe_v2,
+    fingerprint_v2,
+    with_sensitivity_f32_v2
+);
 
 /// Calibrate any [`Detector`] (`folo-*` or `folo2-*`, fused, eval mode, `f32` on the CPU) on `batches`.
 pub fn calibrate_detector<I>(
@@ -641,23 +651,6 @@ where
         Detector::V1(m) => calibrate(m, batches, method),
         Detector::V2(m) => calibrate_v2(m, batches, method),
     }
-}
-
-/// [`calibrate_v2`] on `images` images of `part` drawn at random by `seed`, applying sensitivity-aware
-/// selective-`f32` selection ([`Calibration::with_sensitivity_f32_v2`] with
-/// [`super::SensitivityPolicy::default`]).
-pub fn calibrate_sample_v2(
-    model: &FoloV2Model,
-    part: &folo_data::FileDataset,
-    images: usize,
-    seed: u64,
-    sizes: (u32, usize, usize),
-    method: Method,
-) -> Result<(Calibration, usize)> {
-    let (loader, n) = build_sample_loader(part, images, seed, sizes)?;
-    let cal = calibrate_v2(model, || loader_batches(&loader), method)?
-        .with_sensitivity_f32_v2(model, super::SensitivityPolicy::default())?;
-    Ok((cal, n))
 }
 
 /// [`calibrate_sample`] / [`calibrate_sample_v2`] for any unified [`Detector`] (`folo-*` or `folo2-*`).

@@ -1,8 +1,5 @@
 use super::*;
-
-fn b(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
-    Xyxy::new(x1, y1, x2, y2)
-}
+use crate::test_util::xyxy as b;
 
 fn det(bbox: Xyxy, score: f32, class: u32) -> Detection {
     Detection { bbox, score, class }
@@ -409,6 +406,23 @@ fn naive_batched_ref(
     (kept, track_owner.then_some(owner))
 }
 
+#[track_caller]
+fn check_batched_parity(boxes: &[Xyxy], scores: &[f32], classes: &[u32], caps: &[usize], tag: &str) {
+    for &cap in caps {
+        for agnostic in [false, true] {
+            for diou in [false, true] {
+                for own in [false, true] {
+                    assert_eq!(
+                        kernel::batched_nms_inner(boxes, scores, classes, 0.5, cap, agnostic, own, diou),
+                        naive_batched_ref(boxes, scores, classes, 0.5, cap, agnostic, own, diou),
+                        "{tag} cap={cap} ag={agnostic} diou={diou} own={own}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn capped_nms_edge_cases_and_threshold_boundaries() {
     for (agnostic, diou, track_owner) in [
@@ -418,14 +432,12 @@ fn capped_nms_edge_cases_and_threshold_boundaries() {
         (false, true, true),
         (true, true, false),
     ] {
-        assert_eq!(
-            kernel::batched_nms_inner(&[], &[], &[], 0.5, 0, agnostic, track_owner, diou),
-            (vec![], None)
-        );
-        assert_eq!(
-            kernel::batched_nms_inner(&[], &[], &[], 0.5, 5, agnostic, track_owner, diou),
-            (vec![], None)
-        );
+        for cap in [0, 5] {
+            assert_eq!(
+                kernel::batched_nms_inner(&[], &[], &[], 0.5, cap, agnostic, track_owner, diou),
+                (vec![], None)
+            );
+        }
     }
     for n in [127usize, 128] {
         let boxes: Vec<_> = (0..n)
@@ -436,87 +448,31 @@ fn capped_nms_edge_cases_and_threshold_boundaries() {
             .collect();
         let scores: Vec<_> = (0..n).map(|i| ((i * 7) % 13) as f32 * 0.1).collect();
         let classes: Vec<_> = (0..n).map(|i| (i % 3) as u32).collect();
-        for cap in [0, 1, 32, 33, n, n + 10, usize::MAX] {
-            for agnostic in [false, true] {
-                for diou in [false, true] {
-                    for track_owner in [false, true] {
-                        let got = kernel::batched_nms_inner(
-                            &boxes,
-                            &scores,
-                            &classes,
-                            0.5,
-                            cap,
-                            agnostic,
-                            track_owner,
-                            diou,
-                        );
-                        let want = naive_batched_ref(
-                            &boxes,
-                            &scores,
-                            &classes,
-                            0.5,
-                            cap,
-                            agnostic,
-                            track_owner,
-                            diou,
-                        );
-                        assert_eq!(got, want, "n={n} cap={cap} ag={agnostic} diou={diou} own={track_owner}");
-                    }
-                }
-            }
-        }
+        check_batched_parity(
+            &boxes,
+            &scores,
+            &classes,
+            &[0, 1, 32, 33, n, n + 10, usize::MAX],
+            &format!("n={n}"),
+        );
     }
 }
 
 #[test]
 fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
-    // Every tail box is suppressed by the prefix winners (< max_det),
-    // exercising the early exit when no tail candidate remains unowned.
     let n = 128;
     let mut boxes: Vec<_> =
         (0..n).map(|i| if i % 2 == 0 { b(0., 0., 4., 4.) } else { b(20., 0., 24., 4.) }).collect();
     let classes: Vec<_> = (0..n).map(|i| (i % 2) as u32).collect();
     let mut scores: Vec<_> = (0..n).map(|i| 0.5 - i as f32 * 1e-3).collect();
-    for agnostic in [false, true] {
-        for diou in [false, true] {
-            for track_owner in [false, true] {
-                let got =
-                    kernel::batched_nms_inner(&boxes, &scores, &classes, 0.5, 8, agnostic, track_owner, diou);
-                let want = naive_batched_ref(&boxes, &scores, &classes, 0.5, 8, agnostic, track_owner, diou);
-                assert_eq!(got, want);
-                assert_eq!(got.0.len(), 2);
-            }
-        }
-    }
+    check_batched_parity(&boxes, &scores, &classes, &[8], "tail_owned");
+    assert_eq!(kernel::batched_nms_inner(&boxes, &scores, &classes, 0.5, 8, false, true, false).0.len(), 2);
 
-    // NaN / -NaN / -inf scores straddle the prefix cut, and NaN boxes sit in
-    // both prefix and tail (tail NaN stays unowned and prevents false early exit).
     for (i, s) in scores.iter_mut().enumerate().skip(6) {
         *s = [f32::NAN, -f32::NAN, f32::NEG_INFINITY][i % 3];
     }
-    boxes[4] = b(f32::NAN, 0., 4., 4.);
-    boxes[120] = b(0., f32::NAN, 4., 4.);
-    for cap in [4, 10] {
-        for agnostic in [false, true] {
-            for diou in [false, true] {
-                for track_owner in [false, true] {
-                    let got = kernel::batched_nms_inner(
-                        &boxes,
-                        &scores,
-                        &classes,
-                        0.5,
-                        cap,
-                        agnostic,
-                        track_owner,
-                        diou,
-                    );
-                    let want =
-                        naive_batched_ref(&boxes, &scores, &classes, 0.5, cap, agnostic, track_owner, diou);
-                    assert_eq!(got, want, "cap={cap} ag={agnostic} diou={diou} own={track_owner}");
-                }
-            }
-        }
-    }
+    (boxes[4], boxes[120]) = (b(f32::NAN, 0., 4., 4.), b(0., f32::NAN, 4., 4.));
+    check_batched_parity(&boxes, &scores, &classes, &[4, 10], "nan_straddle");
 
     // End-to-end SEBF + ELC fusion parity under the capped path (n = 200, max_det = 10).
     let (m, max_det, iou_thr) = (200usize, 10usize, 0.5f32);

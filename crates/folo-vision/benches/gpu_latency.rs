@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::{
-    env_flag, env_list, env_str, gpu_fused_model, gpu_init, gpu_prec_ready, gpu_rand_input, gpu_warmup, ms,
-    parse_precisions, pct, prec_label,
+    env_flag, env_list, env_str, for_gpu_configs, gpu_banner, gpu_fused_model, gpu_init, gpu_rand_input,
+    gpu_warmup, ms, pct, prec_label,
 };
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
@@ -363,8 +363,7 @@ fn parse_cores(s: &str) -> Vec<u32> {
 
 fn main() {
     let Some((dev, ctx)) = gpu_init("measure") else { return };
-    let s = ctx.summary();
-    println!("folo-vision GPU latency on {} ({}, driver {})", s.name, s.backend, s.driver);
+    gpu_banner("folo-vision GPU latency", &ctx);
     let calls: usize = env_str("FOLO_BENCH_CALLS", "1000")
         .parse()
         .ok()
@@ -382,15 +381,9 @@ fn main() {
         _ => panic!("FOLO_BENCH_CALL: forward or candidates"),
     };
     let toggle = env_str("FOLO_BENCH_PLANS", "") == "toggle";
-    let (spin0, tc) = (ctx.wait_spin(), ctx.tensor_cores());
-    for scale in env_list("FOLO_BENCH_SCALES", "n") {
-        for (_, prec, on) in parse_precisions("f32,f16tc") {
-            if !gpu_prec_ready(dev, &ctx, &format!("\nfolo-{scale} "), prec, on) {
-                continue;
-            }
-            run(&scale, dev, &ctx, prec, on, calls, gap, &spins, spin0, &e_cores, what, toggle);
-        }
-    }
-    ctx.set_tensor_cores(tc);
+    let spin0 = ctx.wait_spin();
+    for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "\n", |scale, _, prec, on| {
+        run(scale, dev, &ctx, prec, on, calls, gap, &spins, spin0, &e_cores, what, toggle);
+    });
     ctx.set_wait_spin(spin0);
 }

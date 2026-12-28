@@ -30,6 +30,19 @@ pub(super) struct Graph {
     consts: BTreeMap<Vec<i64>, String>,
 }
 
+macro_rules! graph_bin_ops {
+    ($($fn:ident => $op:literal),* $(,)?) => {
+        $(pub(super) fn $fn(&mut self, name: &str, a: &str, b: &str) -> String { self.op($op, name, &[a, b]) })*
+    };
+}
+macro_rules! graph_axis_ops {
+    ($($fn:ident => $op:literal),* $(,)?) => {
+        $(pub(super) fn $fn(&mut self, name: &str, x: &str, axis: i64) -> String {
+            self.node($op, name, &[x], &[("axis", AttrValue::Int(axis))])
+        })*
+    };
+}
+
 impl Graph {
     pub(super) fn new(elem: DataType) -> Self {
         Graph {
@@ -154,11 +167,9 @@ impl Graph {
     pub(super) fn cast(&mut self, name: &str, x: &str, to: DataType) -> String {
         self.node("Cast", name, &[x], &[("to", AttrValue::Int(to.code()))])
     }
-
     pub(super) fn cast_if(&mut self, cond: bool, name: &str, x: &str, to: DataType) -> String {
         if cond { self.cast(name, x, to) } else { x.to_string() }
     }
-
     pub(super) fn cast_if_half(&mut self, name: &str, x: &str, to: DataType) -> String {
         self.cast_if(self.is_half(), name, x, to)
     }
@@ -275,15 +286,6 @@ impl Graph {
     pub(super) fn transpose(&mut self, name: &str, x: &str, perm: &[i64]) -> String {
         self.node("Transpose", name, &[x], &[("perm", ints(perm))])
     }
-
-    pub(super) fn softmax(&mut self, name: &str, x: &str, axis: i64) -> String {
-        self.node("Softmax", name, &[x], &[("axis", AttrValue::Int(axis))])
-    }
-
-    pub(super) fn log_softmax(&mut self, name: &str, x: &str, axis: i64) -> String {
-        self.node("LogSoftmax", name, &[x], &[("axis", AttrValue::Int(axis))])
-    }
-
     pub(super) fn reduce_mean(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String {
         self.node(
             "ReduceMean",
@@ -292,12 +294,10 @@ impl Graph {
             &[("axes", ints(axes)), ("keepdims", AttrValue::Int(i64::from(keepdims)))],
         )
     }
-
     pub(super) fn reduce_sum(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String {
         let ax = self.i64_const(axes, false);
         self.node("ReduceSum", name, &[x, &ax], &[("keepdims", AttrValue::Int(i64::from(keepdims)))])
     }
-
     pub(super) fn maxpool(&mut self, name: &str, x: &str, k: i64, pad: i64) -> String {
         self.node(
             "MaxPool",
@@ -306,27 +306,12 @@ impl Graph {
             &[("kernel_shape", ints(&[k, k])), ("strides", ints(&[1, 1])), ("pads", ints(&[pad; 4]))],
         )
     }
-
     pub(super) fn unsqueeze(&mut self, name: &str, x: &str, axis: i64) -> String {
         let ax = self.i64_const(&[axis], false);
         self.op("Unsqueeze", name, &[x, &ax])
     }
-
-    pub(super) fn add(&mut self, name: &str, a: &str, b: &str) -> String {
-        self.op("Add", name, &[a, b])
-    }
-
-    pub(super) fn sub(&mut self, name: &str, a: &str, b: &str) -> String {
-        self.op("Sub", name, &[a, b])
-    }
-
-    pub(super) fn mul(&mut self, name: &str, a: &str, b: &str) -> String {
-        self.op("Mul", name, &[a, b])
-    }
-
-    pub(super) fn div(&mut self, name: &str, a: &str, b: &str) -> String {
-        self.op("Div", name, &[a, b])
-    }
+    graph_axis_ops!(softmax => "Softmax", log_softmax => "LogSoftmax");
+    graph_bin_ops!(add => "Add", sub => "Sub", mul => "Mul", div => "Div");
 
     pub(super) fn finish(
         self,

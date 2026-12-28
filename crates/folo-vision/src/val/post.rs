@@ -71,31 +71,34 @@ fn download_pairs(
         PairsOverflow::Decoded(_) => None,
         PairsOverflow::DeviceIou { iou_raw, iou_alpha, .. } => Some((iou_raw, *iou_alpha)),
     };
-    if b > 1 && !boxes.is_contiguous() {
-        let box_views: Vec<Tensor> = (0..b).map(|i| Ok(boxes.narrow(0, i, 1)?)).collect::<Result<_>>()?;
-        let mut primary: Vec<&Tensor> = Vec::with_capacity(1 + b + usize::from(iou_ref.is_some()));
-        primary.push(pairs);
-        primary.extend(box_views.iter());
-        if let Some((iou_raw, _)) = iou_ref {
-            primary.push(iou_raw);
-        }
-        let (host, aux) = download_with_aux(&primary, aux)?;
-        let words = host[0].to_vec::<u32>()?;
-        let mut boxes_host = Vec::with_capacity(boxes.numel());
-        for t in &host[1..=b] {
-            t.with_f32_slice(|s| boxes_host.extend_from_slice(s))?;
-        }
-        let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[1 + b])?, al))).transpose()?;
-        return Ok(HostPairs { words, boxes: boxes_host, iou, aux });
-    }
-    let (host, aux) = match iou_ref {
-        None => download_with_aux(&[pairs, boxes], aux)?,
-        Some((iou_raw, _)) => download_with_aux(&[pairs, boxes, iou_raw], aux)?,
+    let views: Vec<Tensor> = if b > 1 && !boxes.is_contiguous() {
+        (0..b).map(|i| Ok(boxes.narrow(0, i, 1)?)).collect::<Result<_>>()?
+    } else {
+        Vec::new()
     };
-    let words = host[0].to_vec::<u32>()?;
-    let boxes_host = host[1].to_vec::<f32>()?;
-    let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[2])?, al))).transpose()?;
-    Ok(HostPairs { words, boxes: boxes_host, iou, aux })
+    let n_box = views.len().max(1);
+    let mut primary: Vec<&Tensor> = Vec::with_capacity(1 + n_box + usize::from(iou_ref.is_some()));
+    primary.push(pairs);
+    if views.is_empty() {
+        primary.push(boxes);
+    } else {
+        primary.extend(views.iter());
+    }
+    if let Some((iou_raw, _)) = iou_ref {
+        primary.push(iou_raw);
+    }
+    let (host, aux) = download_with_aux(&primary, aux)?;
+    let boxes_host = if n_box == 1 {
+        host[1].to_vec::<f32>()?
+    } else {
+        let mut out = Vec::with_capacity(boxes.numel());
+        for t in &host[1..=n_box] {
+            t.with_f32_slice(|s| out.extend_from_slice(s))?;
+        }
+        out
+    };
+    let iou = iou_ref.map(|(_, al)| Ok::<_, Error>((host_f32_vec(&host[1 + n_box])?, al))).transpose()?;
+    Ok(HostPairs { words: host[0].to_vec::<u32>()?, boxes: boxes_host, iou, aux })
 }
 
 pub(super) enum Outputs {
@@ -283,34 +286,30 @@ impl<'a> Post<'a> {
             }
         }
         let mut current = Predicted { dets, meta, truths, mirrored_width };
-        match self.merge {
-            PostMerge::None => {}
-            PostMerge::HflipSingle(nms) => {
-                self.waiting.push(current);
-                if self.waiting.len() < 2 {
-                    return Ok(());
-                }
-                let flipped = self.waiting.pop().expect("mirrored pass");
-                let orig = self.waiting.pop().expect("original pass");
-                current = orig.join_hflip_single(flipped, nms)?;
+        if !matches!(self.merge, PostMerge::None) {
+            self.waiting.push(current);
+            let need = match self.merge {
+                PostMerge::None => unreachable!(),
+                PostMerge::HflipSingle(_) => 2,
+                PostMerge::Multi { views, hflip, .. } => views.count() * if hflip { 2 } else { 1 },
+            };
+            if self.waiting.len() < need {
+                return Ok(());
             }
-            PostMerge::Multi { views, nms, hflip: false } => {
-                self.waiting.push(current);
-                if self.waiting.len() < views.count() {
-                    return Ok(());
+            let mut all = std::mem::take(&mut self.waiting);
+            current = match self.merge {
+                PostMerge::None => unreachable!(),
+                PostMerge::HflipSingle(nms) => {
+                    let flipped = all.pop().expect("mirrored pass");
+                    all.pop().expect("original pass").join_hflip_single(flipped, nms)?
                 }
-                let first = self.waiting.remove(0);
-                current = first.join(&mut self.waiting, views, nms, &self.selected)?;
-                self.waiting.clear();
-            }
-            PostMerge::Multi { views, nms, hflip: true } => {
-                self.waiting.push(current);
-                if self.waiting.len() < views.count() * 2 {
-                    return Ok(());
+                PostMerge::Multi { views, nms, hflip: false } => {
+                    all.remove(0).join(&mut all, views, nms, &self.selected)?
                 }
-                let all = std::mem::take(&mut self.waiting);
-                current = Predicted::join_hflip_multi(all, views, nms, &self.selected)?;
-            }
+                PostMerge::Multi { views, nms, hflip: true } => {
+                    Predicted::join_hflip_multi(all, views, nms, &self.selected)?
+                }
+            };
         }
         let Predicted { dets, meta, truths, .. } = current;
         for (i, dets) in dets.into_iter().enumerate() {

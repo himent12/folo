@@ -32,6 +32,14 @@ pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) ->
 }
 
 impl Trainer {
+    fn log_info(&mut self, msg: impl Into<String>) {
+        self.emitter.log(LogLevel::Info, msg);
+    }
+
+    fn log_warn(&mut self, msg: impl Into<String>) {
+        self.emitter.log(LogLevel::Warn, msg);
+    }
+
     /// Run to the end (all epochs, early stopping, or the stop flag).
     pub fn run(&mut self) -> Result<TrainSummary> {
         config_error_if!(
@@ -88,61 +96,41 @@ impl Trainer {
         });
         let opt_tag = if self.cfg.optimizer == OptimizerChoice::Auto { "auto →" } else { "optimizer" };
         let sched_tag = self.cfg.effective_lr_schedule().as_str();
-        self.emitter.log(
-            LogLevel::Info,
-            format!(
-                "{} ({} params, {} classes) on {}: {} train / {} val images at {}px, batch {} × accumulate {}, \
-                 {opt_tag} {} lr0 {} momentum {}{musgd}, schedule {sched_tag}, {} batches = {} optimizer steps per epoch, warmup {} steps{ema}",
-                self.model.arch(), self.model.num_parameters(), self.data.classes.len(), self.device,
-                self.data.train.len(), self.data.val.len(), self.cfg.imgsz, self.cfg.batch, self.accumulate,
-                self.resolved.kind.as_str(), self.resolved.lr0, self.resolved.momentum,
-                self.nb, c.steps_per_epoch, c.warmup_iters,
-            ),
-        );
+        self.log_info(format!(
+            "{} ({} params, {} classes) on {}: {} train / {} val images at {}px, batch {} × accumulate {}, \
+             {opt_tag} {} lr0 {} momentum {}{musgd}, schedule {sched_tag}, {} batches = {} optimizer steps per epoch, warmup {} steps{ema}",
+            self.model.arch(), self.model.num_parameters(), self.data.classes.len(), self.device,
+            self.data.train.len(), self.data.val.len(), self.cfg.imgsz, self.cfg.batch, self.accumulate,
+            self.resolved.kind.as_str(), self.resolved.lr0, self.resolved.momentum,
+            self.nb, c.steps_per_epoch, c.warmup_iters,
+        ));
         if self.cfg.repeat_factor_t > 0.0 {
             let (n_raw, n_epoch) = (self.data.train.len(), self.loader.epoch_len());
             let factor = n_epoch as f64 / n_raw.max(1) as f64;
-            self.emitter.log(
-                LogLevel::Info,
-                format!(
-                    "repeat-factor sampling: t={}, epoch samples {n_raw} -> {n_epoch} ({factor:.2}×, {} batches/epoch)",
-                    self.cfg.repeat_factor_t,
-                    self.loader.batches_per_epoch(),
-                ),
-            );
+            self.log_info(format!(
+                "repeat-factor sampling: t={}, epoch samples {n_raw} -> {n_epoch} ({factor:.2}×, {} batches/epoch)",
+                self.cfg.repeat_factor_t, self.loader.batches_per_epoch(),
+            ));
         }
         if self.model.has_o2o() {
-            self.emitter.log(
-                LogLevel::Info,
-                "head o2o: dual assignment (one-to-many + one-to-one losses, weights 0.8 / 0.2 → 0.1 / 0.9 over the run); validation uses the one-to-one head without NMS",
-            );
+            self.log_info("head o2o: dual assignment (one-to-many + one-to-one losses, weights 0.8 / 0.2 → 0.1 / 0.9 over the run); validation uses the one-to-one head without NMS");
         }
         if let Some(aux) = &self.aux_head {
-            self.emitter.log(
-                LogLevel::Info,
-                format!(
-                    "aux backbone head: training-only P3/P4/P5 deep supervision (aux_head_gain {}, {} training-only params, 0 inference params)",
-                    self.cfg.aux_head_gain,
-                    aux.num_parameters()
-                ),
-            );
+            self.log_info(format!(
+                "aux backbone head: training-only P3/P4/P5 deep supervision (aux_head_gain {}, {} training-only params, 0 inference params)",
+                self.cfg.aux_head_gain, aux.num_parameters()
+            ));
         }
         self.warnings.iter().for_each(|w| self.emitter.log(LogLevel::Warn, w.clone()));
         if let Some(s) = &self.scaler {
-            self.emitter.log(
-                LogLevel::Info,
-                format!(
-                    "mixed precision: f16 activations, convolutions and matrix products on tensor cores, f32 master \
-                     weights, loss and BatchNorm statistics; loss scale {} (×{} every {} finite steps, ×{} on overflow)",
-                    s.scale(), s.growth_factor(), s.growth_interval(), s.backoff_factor()
-                ),
-            );
+            self.log_info(format!(
+                "mixed precision: f16 activations, convolutions and matrix products on tensor cores, f32 master \
+                 weights, loss and BatchNorm statistics; loss scale {} (×{} every {} finite steps, ×{} on overflow)",
+                s.scale(), s.growth_factor(), s.growth_interval(), s.backoff_factor()
+            ));
         }
         if self.data.val.is_empty() {
-            self.emitter.log(
-                LogLevel::Warn,
-                "the dataset has no validation images; validating on the training split",
-            );
+            self.log_warn("the dataset has no validation images; validating on the training split");
         }
     }
 
@@ -156,14 +144,11 @@ impl Trainer {
         let (run_start, mut clock, epochs) = (Instant::now(), Clock::default(), self.cfg.epochs);
         let (mut stopped, mut early_stopped, mut epoch_logs) = (false, false, Vec::new());
         if self.epoch < epochs && early_stopped_at(u64::from(self.epoch), &self.best, self.cfg.patience) {
-            self.emitter.log(
-                LogLevel::Info,
-                format!(
-                    "early stopping: the run already stopped after epoch {} (best epoch {})",
-                    self.epoch,
-                    self.best.epoch + 1
-                ),
-            );
+            self.log_info(format!(
+                "early stopping: the run already stopped after epoch {} (best epoch {})",
+                self.epoch,
+                self.best.epoch + 1
+            ));
             early_stopped = true;
         }
         while self.epoch < epochs && !early_stopped {
@@ -175,10 +160,10 @@ impl Trainer {
             let mosaic_just_closed =
                 e > 0 && a.mosaic > 0.0 && a.mosaic_active(e - 1, epochs) && !a.mosaic_active(e, epochs);
             if mosaic_just_closed {
-                self.emitter.log(
-                    LogLevel::Info,
-                    format!("closing mosaic for the last {} epochs", a.close_mosaic_epochs(epochs)),
-                );
+                self.log_info(format!(
+                    "closing mosaic for the last {} epochs",
+                    a.close_mosaic_epochs(epochs)
+                ));
             }
             let (t0, batches_before) = (Instant::now(), clock.wall[0] + clock.wall[1]);
             self.at_boundary = false;
@@ -200,13 +185,10 @@ impl Trainer {
             {
                 if self.cfg.bn_freeze_close_mosaic && self.is_mosaic_closed(e) {
                     if !follower {
-                        self.emitter.log(
-                            LogLevel::Info,
-                            format!(
-                                "epoch {}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics",
-                                e + 1
-                            ),
-                        );
+                        self.log_info(format!(
+                            "epoch {}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics",
+                            e + 1
+                        ));
                     }
                 } else if !follower || e + 1 < epochs {
                     self.recalibrate_ema_bn(e)?;
@@ -242,7 +224,7 @@ impl Trainer {
             let duration_s = t0.elapsed().as_secs_f64();
             if let Some(s) = &self.swarm {
                 let epoch_images = self.loader.epoch_len();
-                self.emitter.log(LogLevel::Info, format!(
+                self.log_info(format!(
                     "swarm epoch {} on {} GPUs processed {epoch_images} images at {:.1} images/s including averaging and validation. Step rates are for the leader alone.",
                     e + 1, s.size(), epoch_images as f64 / duration_s.max(1e-9)
                 ));
@@ -267,27 +249,25 @@ impl Trainer {
                 res?;
             }
             if stop {
-                self.emitter.log(
-                    LogLevel::Info,
-                    format!(
-                        "early stopping: no fitness gain for {} epochs (best epoch {})",
-                        self.cfg.patience,
-                        self.best.epoch + 1
-                    ),
-                );
+                self.log_info(format!(
+                    "early stopping: no fitness gain for {} epochs (best epoch {})",
+                    self.cfg.patience,
+                    self.best.epoch + 1
+                ));
                 early_stopped = true;
                 break;
             }
         }
         self.settle_write()?;
         let status = if stopped {
-            self.emitter.log(LogLevel::Info, format!("stopped after {} completed epochs", self.epoch));
+            self.log_info(format!("stopped after {} completed epochs", self.epoch));
             RunStatus::Stopped
         } else {
-            self.emitter.log(
-                LogLevel::Info,
-                format!("finished {} epochs in {:.1} s", self.epoch, run_start.elapsed().as_secs_f64()),
-            );
+            self.log_info(format!(
+                "finished {} epochs in {:.1} s",
+                self.epoch,
+                run_start.elapsed().as_secs_f64()
+            ));
             RunStatus::Completed
         };
         let (last, best_weights) = self.opts_dir.as_ref().map_or((None, None), |dir| {
@@ -323,30 +303,23 @@ impl Trainer {
             },
         )?;
         if report.restored_on_nonfinite {
-            self.emitter.log(
-                LogLevel::Warn,
-                format!(
-                    "epoch {}: EMA BatchNorm recalibration hit non-finite statistics over {} clean batches; restored previous running stats",
-                    e + 1,
-                    report.batches
-                ),
-            );
+            self.log_warn(format!(
+                "epoch {}: EMA BatchNorm recalibration hit non-finite statistics over {} clean batches; restored previous running stats",
+                e + 1, report.batches
+            ));
         } else if report.batches > 0 {
             let (scope, note) = if freeze_backbone {
                 ("non-backbone EMA BatchNorm", "; backbone frozen by freeze_backbone_epochs")
             } else {
                 ("EMA BatchNorm", "")
             };
-            self.emitter.log(
-                LogLevel::Info,
-                format!(
-                    "epoch {}: recalibrated {} {scope} layers over {} clean batches ({} images{note})",
-                    e + 1,
-                    report.layers,
-                    report.batches,
-                    report.images
-                ),
-            );
+            self.log_info(format!(
+                "epoch {}: recalibrated {} {scope} layers over {} clean batches ({} images{note})",
+                e + 1,
+                report.layers,
+                report.batches,
+                report.images
+            ));
         }
         Ok(())
     }

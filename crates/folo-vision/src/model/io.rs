@@ -170,25 +170,13 @@ macro_rules! impl_model_io {
                 }
                 Ok(model)
             }
-            fn io_fuse(&mut self) -> folo_nn::Result<()> {
-                self.fuse()
-            }
-            fn io_to_dtype(&mut self, dtype: folo_core::DType) -> folo_nn::Result<()> {
-                self.to_dtype(dtype)
-            }
-            fn io_to_device(&mut self, device: folo_core::Device) -> folo_nn::Result<()> {
-                self.to_device(device)
-            }
-            fn io_load(
-                &self,
-                file: &folo_nn::io::ModelFile,
-                opts: folo_nn::io::LoadOptions,
-            ) -> folo_nn::Result<folo_nn::io::LoadReport> {
+            fn io_fuse(&mut self) -> folo_nn::Result<()> { self.fuse() }
+            fn io_to_dtype(&mut self, dtype: folo_core::DType) -> folo_nn::Result<()> { self.to_dtype(dtype) }
+            fn io_to_device(&mut self, device: folo_core::Device) -> folo_nn::Result<()> { self.to_device(device) }
+            fn io_load(&self, file: &folo_nn::io::ModelFile, opts: folo_nn::io::LoadOptions) -> folo_nn::Result<folo_nn::io::LoadReport> {
                 self.load(file, opts)
             }
-            fn io_set_int8(&mut self, cal: Option<crate::model::quant::Calibration>) -> folo_nn::Result<()> {
-                self.set_int8(cal)
-            }
+            fn io_set_int8(&mut self, cal: Option<crate::model::quant::Calibration>) -> folo_nn::Result<()> { self.set_int8(cal) }
         }
 
         impl $ty {
@@ -367,11 +355,9 @@ pub(crate) fn transfer_from_with_options_impl(
 ) -> Result<(LoadReport, Option<ClassTransferReport>)> {
     let src_classes = &file.metadata().classes;
     let fresh_snapshot =
-        if match_classes && src_classes != dst_classes && src_classes.len() == dst_classes.len() {
-            Some(snapshot_class_outputs(&state())?)
-        } else {
-            None
-        };
+        (match_classes && src_classes != dst_classes && src_classes.len() == dst_classes.len())
+            .then(|| snapshot_class_outputs(&state()))
+            .transpose()?;
     let opts = if load_ema && file.has_ema() {
         if file.metadata().fused {
             return Err(Error::Load(
@@ -391,18 +377,18 @@ pub(crate) fn transfer_from_with_options_impl(
     if has_o2o && !report.loaded.iter().any(|n| n.starts_with("head.o2o.")) {
         copy_o2o_transfer(state(), &mut report, map_o2o)?;
     }
-    let class_report = if match_classes {
-        Some(apply_class_row_transfer(
-            &state(),
-            dst_classes,
-            has_o2o,
-            file,
-            report.source,
-            fresh_snapshot.as_ref(),
-        )?)
-    } else {
-        None
-    };
+    let class_report = match_classes
+        .then(|| {
+            apply_class_row_transfer(
+                &state(),
+                dst_classes,
+                has_o2o,
+                file,
+                report.source,
+                fresh_snapshot.as_ref(),
+            )
+        })
+        .transpose()?;
     Ok((report, class_report))
 }
 
@@ -415,31 +401,5 @@ impl FoloModel {
             meta.extra.remove(quant::META_KEY);
         }
         export_module(path, &meta, self, dtype)
-    }
-}
-
-impl crate::model::Detector {
-    /// Transfer learning with optional EMA source selection: when `load_ema` is true and `file` carries
-    /// `ema.*` tensors (for example a full training checkpoint), loads from the `ema.*` namespace instead
-    /// of the raw live model weights; otherwise falls back to [`Self::transfer_from`].
-    pub fn transfer_from_with_ema(&self, file: &ModelFile, load_ema: bool) -> Result<LoadReport> {
-        match self {
-            Self::V1(m) => m.transfer_from_with_ema(file, load_ema),
-            Self::V2(m) => m.transfer_from_with_ema(file, load_ema),
-        }
-    }
-
-    /// Transfer learning with optional EMA source selection and optional semantic class-name partial row
-    /// transfer onto classification output tensors (`match_classes`).
-    pub fn transfer_from_with_options(
-        &self,
-        file: &ModelFile,
-        load_ema: bool,
-        match_classes: bool,
-    ) -> Result<(LoadReport, Option<ClassTransferReport>)> {
-        match self {
-            Self::V1(m) => m.transfer_from_with_options(file, load_ema, match_classes),
-            Self::V2(m) => m.transfer_from_with_options(file, load_ema, match_classes),
-        }
     }
 }

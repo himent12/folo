@@ -38,9 +38,8 @@ fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tenso
             .contiguous()
             .unwrap()
     };
-    let q = prep(qkv.narrow(1, 0, c).unwrap());
-    let k = prep(qkv.narrow(1, c, c).unwrap());
-    let v = prep(v_sp.clone());
+    let (q, k, v) =
+        (prep(qkv.narrow(1, 0, c).unwrap()), prep(qkv.narrow(1, c, c).unwrap()), prep(v_sp.clone()));
     let o = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true).unwrap();
     let attn = o
         .reshape([b, a, l, c])
@@ -66,45 +65,36 @@ fn area_attn_double_transpose_ref(blk: &AreaAttentionBlock, x: &Tensor) -> Tenso
 fn area_attn_and_aifi_cpu_f32_exact_parity_and_grad_check() {
     let mut rng = CoreRng::seed(901);
 
-    // 1. Exact CPU F32 parity (< 1e-6) between single-permute AreaAttentionBlock and double-transpose ref.
+    let check_aa =
+        |aa: &AreaAttentionBlock, shapes: &[(usize, usize, usize)], tag: &str, rng: &mut CoreRng| {
+            for &(b, h, w) in shapes {
+                let x = unif(rng, [b, 16, h, w], 0.5);
+                let (got, want) = {
+                    let _g = no_grad();
+                    (aa.forward(&x).unwrap(), area_attn_double_transpose_ref(aa, &x))
+                };
+                let d = max_abs_diff(&f32s(&got), &f32s(&want));
+                assert!(d < 1e-6, "{tag} diff {d} on {b}x16x{h}x{w}");
+            }
+        };
     let mut aa = AreaAttentionBlock::new(16, 4, 4, &mut Init::new(&mut rng)).unwrap();
     init::copy_(&aa.gamma1, &unif(&mut rng, [16], 0.35)).unwrap();
     init::copy_(&aa.gamma2, &unif(&mut rng, [16], 0.35)).unwrap();
     aa.eval();
-    for (b, h, w) in [(2usize, 4usize, 6usize), (1, 5, 5), (2, 4, 4)] {
-        let x = unif(&mut rng, [b, 16, h, w], 0.5);
-        let (got, want) = {
-            let _g = no_grad();
-            (aa.forward(&x).unwrap(), area_attn_double_transpose_ref(&aa, &x))
-        };
-        let d = max_abs_diff(&f32s(&got), &f32s(&want));
-        assert!(d < 1e-6, "AreaAttentionBlock single-permute vs double-transpose diff {d} on {b}x16x{h}x{w}");
-    }
-
-    // Also verify after Conv+BN fusion.
+    check_aa(&aa, &[(2, 4, 6), (1, 5, 5), (2, 4, 4)], "AreaAttentionBlock", &mut rng);
     aa.fuse_().unwrap();
-    let x_f = unif(&mut rng, [2, 16, 4, 6], 0.4);
-    let (got_f, want_f) = {
-        let _g = no_grad();
-        (aa.forward(&x_f).unwrap(), area_attn_double_transpose_ref(&aa, &x_f))
-    };
-    let d_f = max_abs_diff(&f32s(&got_f), &f32s(&want_f));
-    assert!(d_f < 1e-6, "Fused AreaAttentionBlock parity diff {d_f}");
+    check_aa(&aa, &[(2, 4, 6)], "Fused AreaAttentionBlock", &mut rng);
 
-    // 2. Finite-difference gradient check for AreaAttentionBlock (batch=2 exercises non-contiguous qkv narrow).
-    let x_g = unif(&mut rng, [2, 16, 4, 4], 0.3);
-    let w_g = unif(&mut rng, [2, 16, 4, 4], 0.4);
     let cfg = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 902 };
+    let (x_g, w_g) = (unif(&mut rng, [2, 16, 4, 4], 0.3), unif(&mut rng, [2, 16, 4, 4], 0.4));
     grad_check_with(|v| nn_err(aa.forward(&v[0]))?.mul(&w_g)?.mean_all(), std::slice::from_ref(&x_g), &cfg)
         .unwrap();
 
-    // 3. Finite-difference gradient check for AifiBlock (batch=2, non-square spatial grid).
     let aifi = AifiBlock::new(16, 4, &mut Init::new(&mut rng)).unwrap();
     init::copy_(&aifi.gamma1, &unif(&mut rng, [16], 0.35)).unwrap();
     init::copy_(&aifi.gamma2, &unif(&mut rng, [16], 0.35)).unwrap();
     aifi.eval();
-    let x_a = unif(&mut rng, [2, 16, 2, 3], 0.3);
-    let w_a = unif(&mut rng, [2, 16, 2, 3], 0.4);
+    let (x_a, w_a) = (unif(&mut rng, [2, 16, 2, 3], 0.3), unif(&mut rng, [2, 16, 2, 3], 0.4));
     grad_check_with(|v| nn_err(aifi.forward(&v[0]))?.mul(&w_a)?.mean_all(), std::slice::from_ref(&x_a), &cfg)
         .unwrap();
 }
@@ -215,48 +205,45 @@ fn area_attn_and_aifi_gpu_f16_amp_gradscaler_and_coop_dispatch() {
     let Some((dev, ctx, _guard)) = common::gpu::gpu_tc_only() else { return };
     let mut rng = CoreRng::seed(911);
 
-    // --- Part A: AreaAttentionBlock P4 (C=64, heads=2, hd=32, areas=4) ---
-    {
-        let (b, c, h, w) = (2usize, 64usize, 8usize, 8usize);
-        let aa_cpu = AreaAttentionBlock::new(
-            c,
-            default_area_heads(c),
+    let (c, aa_cpu) = (
+        64usize,
+        AreaAttentionBlock::new(
+            64,
+            default_area_heads(64),
             DEFAULT_AREA_ATTN_AREAS,
             &mut Init::new(&mut rng),
         )
-        .unwrap();
-        assert_eq!(aa_cpu.head_dim(), 32);
-        init::copy_(&aa_cpu.gamma1, &unif(&mut rng, [c], 0.25)).unwrap();
-        init::copy_(&aa_cpu.gamma2, &unif(&mut rng, [c], 0.25)).unwrap();
-        let aa_gpu = AreaAttentionBlock::new(
-            c,
-            default_area_heads(c),
-            DEFAULT_AREA_ATTN_AREAS,
-            &mut Init::new(&mut CoreRng::seed(911)),
-        )
-        .unwrap();
-        check_attention(
-            "AreaAttention",
-            aa_cpu,
-            aa_gpu,
-            [b, c, h, w],
-            &mut rng,
-            (dev, &ctx),
-            Some(|m| m.fuse_().unwrap()),
-        );
-    }
+        .unwrap(),
+    );
+    assert_eq!(aa_cpu.head_dim(), 32);
+    [&aa_cpu.gamma1, &aa_cpu.gamma2]
+        .into_iter()
+        .for_each(|g| init::copy_(g, &unif(&mut rng, [c], 0.25)).unwrap());
+    let aa_gpu = AreaAttentionBlock::new(
+        c,
+        default_area_heads(c),
+        DEFAULT_AREA_ATTN_AREAS,
+        &mut Init::new(&mut CoreRng::seed(911)),
+    )
+    .unwrap();
+    check_attention(
+        "AreaAttention",
+        aa_cpu,
+        aa_gpu,
+        [2, c, 8, 8],
+        &mut rng,
+        (dev, &ctx),
+        Some(|m| m.fuse_().unwrap()),
+    );
 
-    // --- Part B: AifiBlock P5 (C=128, heads=2, hd=64) ---
-    {
-        let (b, c, h, w) = (2usize, 128usize, 4usize, 4usize);
-        let aifi_cpu = AifiBlock::new(c, default_aifi_heads(c), &mut Init::new(&mut rng)).unwrap();
-        assert_eq!(aifi_cpu.head_dim(), 64);
-        init::copy_(&aifi_cpu.gamma1, &unif(&mut rng, [c], 0.25)).unwrap();
-        init::copy_(&aifi_cpu.gamma2, &unif(&mut rng, [c], 0.25)).unwrap();
-        let aifi_gpu =
-            AifiBlock::new(c, default_aifi_heads(c), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
-        check_attention("AifiBlock", aifi_cpu, aifi_gpu, [b, c, h, w], &mut rng, (dev, &ctx), None);
-    }
+    let (c, aifi_cpu) =
+        (128usize, AifiBlock::new(128, default_aifi_heads(128), &mut Init::new(&mut rng)).unwrap());
+    assert_eq!(aifi_cpu.head_dim(), 64);
+    [&aifi_cpu.gamma1, &aifi_cpu.gamma2]
+        .into_iter()
+        .for_each(|g| init::copy_(g, &unif(&mut rng, [c], 0.25)).unwrap());
+    let aifi_gpu = AifiBlock::new(c, default_aifi_heads(c), &mut Init::new(&mut CoreRng::seed(912))).unwrap();
+    check_attention("AifiBlock", aifi_cpu, aifi_gpu, [2, c, 4, 4], &mut rng, (dev, &ctx), None);
 }
 
 #[test]

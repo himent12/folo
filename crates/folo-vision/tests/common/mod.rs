@@ -103,16 +103,18 @@ pub fn assert_batch_det_bits_eq(got: &[Vec<Detection>], want: &[Vec<Detection>],
 pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, box_tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: det count");
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        let ok_box = a
+            .bbox
+            .to_array()
+            .into_iter()
+            .zip(b.bbox.to_array())
+            .all(|(u, v)| u.is_finite() && v.is_finite() && (u - v).abs() < box_tol);
         assert!(
             a.class == b.class
                 && a.score.is_finite()
                 && b.score.is_finite()
                 && (a.score - b.score).abs() < score_tol
-                && a.bbox
-                    .to_array()
-                    .into_iter()
-                    .zip(b.bbox.to_array())
-                    .all(|(u, v)| u.is_finite() && v.is_finite() && (u - v).abs() < box_tol),
+                && ok_box,
             "{what}[{i}]: {a:?} vs {b:?}"
         );
     }
@@ -501,13 +503,22 @@ pub fn save_v2_iou_seed_checkpoint(path: &Path, cfg: &TrainConfig, data: &TrainD
     .unwrap();
     let mut train_json = serde_json::to_value(cfg).unwrap();
     train_json["train_images"] = serde_json::json!(data.train.len());
-    let groups =
-        folo_nn::optim::StandardGroups::from_module(&v2).into_groups(cfg.lr0, cfg.momentum, cfg.weight_decay);
-    let opt = folo_nn::optim::AdamW::new(groups).unwrap();
-    let steps = data.train.len().div_ceil(cfg.batch) as u64;
-    let sched =
-        folo_nn::LrSchedule::new(folo_nn::DecayKind::Linear, cfg.epochs as u64, steps, 0.01, 0.0, 0.1, 0.8)
-            .unwrap();
+    let opt = folo_nn::optim::AdamW::new(folo_nn::optim::StandardGroups::from_module(&v2).into_groups(
+        cfg.lr0,
+        cfg.momentum,
+        cfg.weight_decay,
+    ))
+    .unwrap();
+    let sched = folo_nn::LrSchedule::new(
+        folo_nn::DecayKind::Linear,
+        cfg.epochs as u64,
+        data.train.len().div_ceil(cfg.batch) as u64,
+        0.01,
+        0.0,
+        0.1,
+        0.8,
+    )
+    .unwrap();
     let ema = folo_nn::ModelEma::with_params(shadow, &v2, 0.9999, 2000.0).unwrap();
     let rng = RngState { seed: cfg.seed, streams: Default::default() };
     let parts = CheckpointParts {
@@ -628,6 +639,69 @@ pub fn sorted_json_paths(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Initialize zero-init AreaAttention & AIFI LayerScale gates.
+pub fn activate_v2_attention(m: &FoloV2Model, rng: &mut CoreRng, lim: f32) {
+    let mut fill =
+        |t: &Tensor| init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, rng)).unwrap();
+    if let Some(aa) = &m.backbone.area_attn {
+        fill(&aa.gamma1);
+        fill(&aa.gamma2);
+    }
+    for blk in m.backbone.aifi.items() {
+        fill(&blk.gamma1);
+        fill(&blk.gamma2);
+    }
+}
+
+/// Initialize zero-init FullPad (optional), mHC neck, and Looped-FDR gates in deterministic draw order.
+#[allow(clippy::too_many_arguments)]
+pub fn activate_v2_mhc_fdr(
+    m: &FoloV2Model,
+    rng: &mut CoreRng,
+    include_pad: bool,
+    mix_lim: f32,
+    proj_lim: f32,
+    cls_proj_lim: f32,
+    delta_lim: f32,
+    iou_bias_lim: f32,
+    step_gamma_lim: f32,
+) {
+    let mut fill = |t: &Tensor, lim: f32| {
+        init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, rng)).unwrap()
+    };
+    if include_pad {
+        for pad in [&m.neck.pad_p3, &m.neck.pad_p4].into_iter().flatten() {
+            fill(&pad.proj.weight, 0.1);
+        }
+    }
+    if let Some(mhc) = &m.neck.mhc_mix {
+        fill(&mhc.mix_logits, mix_lim);
+        for lin in &mhc.proj_out {
+            fill(&lin.weight, proj_lim);
+            if let Some(b) = &lin.bias {
+                fill(b, 0.1);
+            }
+        }
+    }
+    if let Some(fdr) = &m.head.fdr {
+        if let Some(cp) = &fdr.cls_proj {
+            fill(&cp.weight, cls_proj_lim);
+        }
+        for c in [&fdr.box_delta, &fdr.cls_delta] {
+            fill(&c.weight, delta_lim);
+            fill(c.bias.as_ref().unwrap(), delta_lim);
+        }
+        if let Some(iou) = &fdr.iou_delta {
+            fill(&iou.weight, delta_lim);
+            fill(iou.bias.as_ref().unwrap(), iou_bias_lim);
+        }
+        for s in fdr.steps.items() {
+            fill(&s.step_gamma, step_gamma_lim);
+            fill(&s.bias, 0.1);
+        }
+    }
+}
+
 /// Build a full Frontier `folo2-n` model (`wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers=1`,
 /// `fdr_loops=2`, `fdr_cls_ctx`, `mhc_neck`, `iou_head`, `o2o`) with active zero-init gates,
 /// shrunken `ConvBnAct` & `WsQARepConv3x3` filters (covering dead, capped, lifted, and healthy
@@ -646,42 +720,10 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
         .with_mhc_neck(true)
         .with_iou_head(true);
     let model = FoloV2Model::with_rng(cfg, &mut rng).unwrap();
-    let mut fill = |t: &Tensor, lim: f32| {
-        init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, &mut rng)).unwrap();
-    };
     {
         let _g = no_grad();
-        if let Some(aa) = &model.backbone.area_attn {
-            [&aa.gamma1, &aa.gamma2].into_iter().for_each(|t| fill(t, 0.2));
-        }
-        for blk in model.backbone.aifi.items() {
-            [&blk.gamma1, &blk.gamma2].into_iter().for_each(|t| fill(t, 0.2));
-        }
-        for pad in [&model.neck.pad_p3, &model.neck.pad_p4].into_iter().flatten() {
-            fill(&pad.proj.weight, 0.1);
-        }
-        if let Some(mhc) = &model.neck.mhc_mix {
-            fill(&mhc.mix_logits, 1.0);
-            for lin in &mhc.proj_out {
-                fill(&lin.weight, 0.1);
-                if let Some(b) = &lin.bias {
-                    fill(b, 0.1);
-                }
-            }
-        }
-        if let Some(fdr) = &model.head.fdr {
-            if let Some(cp) = &fdr.cls_proj {
-                fill(&cp.weight, 0.15);
-            }
-            for c in [&fdr.box_delta, &fdr.cls_delta].into_iter().chain(fdr.iou_delta.as_ref()) {
-                fill(&c.weight, 0.1);
-                fill(c.bias.as_ref().unwrap(), 0.1);
-            }
-            for s in fdr.steps.items() {
-                fill(&s.step_gamma, 0.2);
-                fill(&s.bias, 0.1);
-            }
-        }
+        activate_v2_attention(&model, &mut rng, 0.2);
+        activate_v2_mhc_fdr(&model, &mut rng, true, 1.0, 0.1, 0.15, 0.1, 0.1, 0.2);
         let rand_bn = |bn: &folo_nn::BatchNorm2d, rng: &mut CoreRng| {
             for (t, lo, hi) in [
                 (&bn.weight, 0.5, 1.5),
@@ -708,26 +750,14 @@ pub fn frontier_v2_gauge_fixture(seed: u64) -> FoloV2Model {
                     let mut vals = f32s(w);
                     let fan = vals.len() / c_out;
                     for c in 0..c_out {
-                        let scale = match c % 8 {
-                            0 => 0.0,
-                            1 => 0.12,
-                            2 => 1.9,
-                            _ => 0.38,
-                        };
+                        let scale = [0.0, 0.12, 1.9, 0.38, 0.38, 0.38, 0.38, 0.38][c % 8];
                         vals[c * fan..(c + 1) * fan].iter_mut().for_each(|v| *v *= scale);
                     }
                     w.copy_from(&Tensor::from_vec(vals, w.shape()).unwrap()).unwrap();
                 }
                 if let Some(g) = &b.gamma_id {
-                    let g_vals: Vec<f32> = (0..c_out)
-                        .map(|c| match c % 8 {
-                            0 => 0.0,
-                            1 => 0.12,
-                            2 => 1.8,
-                            3 => -0.35,
-                            _ => 0.32,
-                        })
-                        .collect();
+                    let g_vals: Vec<f32> =
+                        (0..c_out).map(|c| [0.0, 0.12, 1.8, -0.35, 0.32, 0.32, 0.32, 0.32][c % 8]).collect();
                     g.copy_from(&Tensor::from_vec(g_vals, [c_out]).unwrap()).unwrap();
                 }
                 rand_bn(bn, &mut rng);

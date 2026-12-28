@@ -20,6 +20,11 @@ use crate::model::{DetectorOutput, HeadMode};
 use crate::test_util::test_gpu_context;
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
+fn wait_count(ctx: &folo_gpu::GpuContext) -> u64 {
+    let ws = ctx.work_stats();
+    ws.spin_waits + ws.blocked_waits
+}
+
 fn vfm_pair(batch: usize, side: usize, dev: folo_core::Device, rng: &mut Rng) -> (Tensor, Tensor) {
     (
         Tensor::randn([batch, 12, side, side], 0.0, 1.0, rng).to_device(dev).unwrap(),
@@ -278,29 +283,26 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32.clone() };
 
         let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
-        let run = |pipelined| {
+        let run_step = |pipelined: bool, poison: Option<&str>| {
             let fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
-            let (out, ws0) = fixture.run(&batch, pipelined, None, || {
+            let (out, w0) = fixture.run(&batch, pipelined, poison, || {
                 ctx.sync().unwrap();
-                ctx.work_stats()
+                wait_count(&ctx)
             });
-            let ws1 = ctx.work_stats();
-            let waits = (ws1.spin_waits + ws1.blocked_waits) - (ws0.spin_waits + ws0.blocked_waits);
+            let waits = wait_count(&ctx) - w0;
             fixture.snapshot.restore().unwrap();
             (out, waits)
         };
-        let (std_out, std_waits) = run(false);
-        let (pipe_out, pipe_waits) = run(true);
-
+        let ((std_out, std_waits), (pipe_out, pipe_waits)) = (run_step(false, None), run_step(true, None));
         assert!(std_out.finite && pipe_out.finite, "head={head:?} amp={amp}: expected finite");
-        assert!(
-            pipe_waits <= 1 && std_waits >= 4,
-            "head={head:?} amp={amp}: expected pipelined waits <= 1 (got {pipe_waits}) << standard (got {std_waits})"
-        );
+        assert!(pipe_waits <= 1 && std_waits >= 4, "head={head:?} amp={amp}: {pipe_waits} vs {std_waits}");
 
         let tol = if amp { 2e-3 } else { 2e-4 };
-        let (pk, sk) = (pipe_out.kd.unwrap(), std_out.kd.unwrap());
-        let (pdet, sdet) = (pk.detector.unwrap(), sk.detector.unwrap());
+        let ((pk, sk), (pdet, sdet)) = {
+            let (pk, sk) = (pipe_out.kd.unwrap(), std_out.kd.unwrap());
+            let dets = (pk.detector.unwrap(), sk.detector.unwrap());
+            ((pk, sk), dets)
+        };
         for (name, a, b) in [
             ("box", pipe_out.items.box_, std_out.items.box_),
             ("cls", pipe_out.items.cls, std_out.items.cls),
@@ -321,10 +323,15 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         let (pg, sg) = (pipe_out.grads.unwrap(), std_out.grads.unwrap());
         let scale_inv = trainer.scaler.as_ref().map_or(1.0f32, |s| s.inv_scale());
         for (pname, p) in all_trainable_params(&trainer) {
-            let gp = pg.get(&p).unwrap_or_else(|| panic!("pipelined missing grad for {pname}"));
-            let gs = sg.get(&p).unwrap_or_else(|| panic!("standard missing grad for {pname}"));
-            let vp: Vec<f32> = gp.to_vec::<f32>().unwrap().into_iter().map(|v| v * scale_inv).collect();
-            let vs: Vec<f32> = gs.to_vec::<f32>().unwrap().into_iter().map(|v| v * scale_inv).collect();
+            let scaled = |g: Option<&Tensor>, tag| -> Vec<f32> {
+                g.unwrap_or_else(|| panic!("{tag} missing grad for {pname}"))
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v * scale_inv)
+                    .collect()
+            };
+            let (vp, vs) = (scaled(pg.get(&p), "pipelined"), scaled(sg.get(&p), "standard"));
             let max_ref = vs.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-3);
             let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(
@@ -420,36 +427,24 @@ fn bench_folo2s_pipelined_vs_standard_step() {
         let run_step = |pipelined: bool| -> (f64, u64) {
             let fixture = StepFixture::new(&trainer, &ctx, false);
             ctx.sync().unwrap();
-            let ws0 = ctx.work_stats();
-            let t0 = Instant::now();
+            let (w0, t0) = (wait_count(&ctx), Instant::now());
             let (out, ()) = fixture.run(&inputs, pipelined, None, || {});
             assert!(out.finite);
             drop(out);
             ctx.sync().unwrap();
-            let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let ws1 = ctx.work_stats();
-            let waits = (ws1.spin_waits + ws1.blocked_waits) - (ws0.spin_waits + ws0.blocked_waits);
+            let (dt_ms, waits) = (t0.elapsed().as_secs_f64() * 1e3, wait_count(&ctx) - w0);
             fixture.snapshot.restore().unwrap();
             (dt_ms, waits.saturating_sub(1))
         };
 
-        // Warmup both paths.
-        let _ = run_step(false);
-        let _ = run_step(true);
-        let (mut std_t, mut pip_t) = (Vec::new(), Vec::new());
-        let (mut std_w, mut pip_w) = (0u64, 0u64);
-        for round in 0..5 {
-            for j in 0..2 {
-                let is_pipe = (round + j) % 2 == 1;
-                let (ms, w) = run_step(is_pipe);
-                if is_pipe {
-                    pip_t.push(ms);
-                    pip_w = w;
-                } else {
-                    std_t.push(ms);
-                    std_w = w;
-                }
-            }
+        let _ = (run_step(false), run_step(true));
+        let (mut std_t, mut pip_t, mut std_w, mut pip_w) = (Vec::new(), Vec::new(), 0u64, 0u64);
+        for round in 0..10 {
+            let is_pipe = ((round / 2) + (round % 2)) % 2 == 1;
+            let (ms, w) = run_step(is_pipe);
+            let (ts, ws) = if is_pipe { (&mut pip_t, &mut pip_w) } else { (&mut std_t, &mut std_w) };
+            ts.push(ms);
+            *ws = w;
         }
         std_t.sort_by(f64::total_cmp);
         pip_t.sort_by(f64::total_cmp);

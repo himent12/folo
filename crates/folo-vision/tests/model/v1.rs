@@ -16,8 +16,7 @@ use crate::*;
 
 #[test]
 fn compact_box_preserves_bin_geometry_and_dense_candidate_parity() {
-    let _guard = no_grad();
-    let mut cfg = ModelConfig::new("n", 80).unwrap();
+    let (_guard, mut cfg) = (no_grad(), ModelConfig::new("n", 80).unwrap());
     assert!(!serde_json::to_string(&cfg).unwrap().contains("compact_box"));
     cfg.compact_box = true;
     for mut other in [ModelConfig::new("s", 80).unwrap(), ModelConfig::new_v2("n", 80).unwrap()] {
@@ -35,8 +34,7 @@ fn compact_box_preserves_bin_geometry_and_dense_candidate_parity() {
     assert_eq!(m.config(), &cfg);
     let x = rand_img_tensor(1, 192, 256, 2317);
     let dense = m.forward(&x).unwrap();
-    assert_eq!(dense.box_raw.dims(), &[1, 64, 1008]);
-    assert_eq!(dense.cls_raw.dims(), &[1, 80, 1008]);
+    assert_eq!((dense.box_raw.dims(), dense.cls_raw.dims()), (&[1, 64, 1008][..], &[1, 80, 1008][..]));
     let nms = NmsConfig {
         conf: 0.0001,
         fusion: BoxFusion::Sebf,
@@ -48,10 +46,11 @@ fn compact_box_preserves_bin_geometry_and_dense_candidate_parity() {
     assert_eq!(m.finish_candidates(&sparse[0], &nms), dense.detections(&nms).unwrap()[0]);
     cfg.head = "o2o".into();
     let dual = FoloModel::with_rng(cfg, &mut CoreRng::seed(2318)).unwrap();
-    for level in dual.head.levels.iter().chain(dual.head.o2o.as_ref().unwrap()) {
-        let branch = &level.box_branch;
-        assert_eq!(branch.conv1.conv.weight.dims(), &[32, 24, 3, 3]);
-        assert_eq!(branch.out.weight.dims(), &[64, 32, 1, 1]);
+    for lv in dual.head.levels.iter().chain(dual.head.o2o.as_ref().unwrap()) {
+        assert_eq!(
+            (lv.box_branch.conv1.conv.weight.dims(), lv.box_branch.out.weight.dims()),
+            (&[32, 24, 3, 3][..], &[64, 32, 1, 1][..])
+        );
     }
 }
 
@@ -101,32 +100,26 @@ fn cls_channels_enables_full_head_365_to_80_nano_transfer() {
 
 #[test]
 fn nano_downsampling_uses_the_same_kernel_when_traced() {
-    let m = fused_v1("n", 3, HeadMode::O2m, 2318, true);
-    let x = rand_img_tensor(1, 384, 640, 2319);
+    let (m, x) = (fused_v1("n", 3, HeadMode::O2m, 2318, true), rand_img_tensor(1, 384, 640, 2319));
     run_cpu_pool(4, || {
-        let mut stem = None;
-        let mut first = None;
+        let (mut stem, mut first) = (None, None);
         let traced = m
-            .forward_traced(&x, &mut |index, y| {
-                if index == 0 {
-                    stem = Some(y.clone())
-                }
-                if index == 1 {
-                    first = Some(y.clone())
+            .forward_traced(&x, &mut |idx, y| {
+                if idx == 0 {
+                    stem = Some(y.clone());
+                } else if idx == 1 {
+                    first = Some(y.clone());
                 }
             })
             .unwrap();
-        let conv = &m.backbone.down2.conv;
-        let input = stem.unwrap();
-        let out = first.unwrap();
+        let (conv, input, out) = (&m.backbone.down2.conv, stem.unwrap(), first.unwrap());
         if let Some(v) =
             folo_core::cpu::try_downsample_silu(&input, &conv.weight, conv.bias.as_ref().unwrap()).unwrap()
         {
             assert_bits_eq(&out, &v, "stride-two projection");
         }
         let direct = m.backbone.down2.forward(&input).unwrap();
-        let values = |t: &Tensor| t.to_vec::<f32>().unwrap();
-        assert!(values(&out).iter().zip(values(&direct)).all(|(x, y)| (x - y).abs() < 2e-4 + 1e-4 * y.abs()));
+        assert!(f32s(&out).iter().zip(f32s(&direct)).all(|(x, y)| (x - y).abs() < 2e-4 + 1e-4 * y.abs()));
         let fast = m.forward(&x).unwrap();
         assert_bits_eq(&fast.box_raw, &traced.box_raw, "boxes with stride-two projection");
         assert_bits_eq(&fast.cls_raw, &traced.cls_raw, "classes with stride-two projection");
@@ -151,14 +144,9 @@ fn batched_nano_pyramid_matches_explicit_resize_concat_bit_for_bit() {
 }
 
 fn check_pyramid(scale: &str, batch: usize) {
-    // Warm up BatchNorm so the folded convolutions include nonzero biases.
-    let m = fused_v1(scale, 3, HeadMode::O2m, 2316, true);
-    let x = rand_img_tensor(batch, 256, 320, 2317);
-    // Both projections clear the dispatch threshold in a four-worker pool.
+    let (m, x) = (fused_v1(scale, 3, HeadMode::O2m, 2316, true), rand_img_tensor(batch, 256, 320, 2317));
     let y = run_cpu_pool(4, || m.forward(&x)).unwrap();
-    let _guard = no_grad();
-    // Tracing materializes both upsampled feature maps and both concatenations.
-    let mut observed = Vec::new();
+    let (_guard, mut observed) = (no_grad(), Vec::new());
     let reference = m
         .forward_traced(&x, &mut |l, _| {
             if [11, 12, 14, 15].contains(&l) {
@@ -499,16 +487,17 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
             && rep.missing.is_empty()
             && back.is_training()
             && module_bits(&back) == module_bits(&m)
-            && (back.classes(), back.imgsz()) == (m.classes(), 320)
-            && back.config().dfl_margin == 4
+            && (back.classes(), back.imgsz(), back.config().dfl_margin) == (m.classes(), 320, 4)
     );
-    // Identical shapes and classes can still describe different box geometry.
     let mut dst = v1_model("n", 3);
     dst.set_classes(m.classes().to_vec()).unwrap();
-    let stem = &dst.backbone.stem.conv.weight;
-    let before = f32s(stem);
-    let err = dst.load(&file, LoadOptions::strict(Purpose::Inference)).unwrap_err();
-    assert!(err.to_string().contains("dfl_margin"));
+    let (stem, before) = (&dst.backbone.stem.conv.weight, f32s(&dst.backbone.stem.conv.weight));
+    assert!(
+        dst.load(&file, LoadOptions::strict(Purpose::Inference))
+            .unwrap_err()
+            .to_string()
+            .contains("dfl_margin")
+    );
     assert_eq!(f32s(stem), before);
     dst.transfer_from(&file).unwrap();
     assert!(same_values(stem, &m.backbone.stem.conv.weight));
@@ -516,8 +505,7 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
 
     m.eval();
     let (x, _g) = (rand_img_tensor(2, 128, 160, 4), no_grad());
-    let want_dec = m.forward(&x).unwrap().decode().unwrap();
-    let opened = FoloModel::open(&path).unwrap();
+    let (want_dec, opened) = (m.forward(&x).unwrap().decode().unwrap(), FoloModel::open(&path).unwrap());
     assert!(same_values(&m.forward(&x).unwrap().box_raw, &opened.forward(&x).unwrap().box_raw));
     m.fuse().unwrap();
     assert!(m.is_fused() && m.named_buffers().is_empty());
@@ -556,16 +544,13 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     let dst = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut CoreRng::seed(9)).unwrap();
     assert!(dst.load(&tfile, LoadOptions::strict(Purpose::Training)).is_err());
     let trep = dst.transfer_from(&tfile).unwrap();
-    let cls_skips: Vec<_> = trep.skipped.iter().filter(|s| s.reason == SkipReason::ClassMismatch).collect();
     assert!(
-        cls_skips.len() == 6
+        trep.skipped.iter().filter(|s| s.reason == SkipReason::ClassMismatch).count() == 6
             && trep.loaded.contains(&"head.box.p5.out.bias".into())
             && same_values(&src.backbone.stage4.cv1.conv.weight, &dst.backbone.stage4.cv1.conv.weight)
-    );
-    assert!(
-        f32s(dst.head.levels[0].cls_branch.out.bias.as_ref().unwrap())
-            .iter()
-            .all(|&b| b == init::cls_bias_prior(4, 8))
+            && f32s(dst.head.levels[0].cls_branch.out.bias.as_ref().unwrap())
+                .iter()
+                .all(|&b| b == init::cls_bias_prior(4, 8))
     );
 
     // CPU detections match full decode (including shared storage & fusion)
@@ -609,12 +594,9 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     }
 
     // Letterbox geometry rejection + rect/square batch parity
-    let (opts, limgs) = (
-        folo_data::LetterboxOptions::default(),
-        [folo_data::Image::new(40, 30, [1, 2, 3]), folo_data::Image::new(20, 50, [4, 5, 6])],
-    );
-    let lb = |im: &folo_data::Image, s: u32| folo_data::Letterbox::compute(im.width, im.height, s, s, &opts);
-    let ok = [lb(&limgs[0], 64), lb(&limgs[1], 64)];
+    let opts = folo_data::LetterboxOptions::default();
+    let limgs = [folo_data::Image::new(40, 30, [1, 2, 3]), folo_data::Image::new(20, 50, [4, 5, 6])];
+    let ok = limgs.each_ref().map(|im| folo_data::Letterbox::compute(im.width, im.height, 64, 64, &opts));
     assert!(
         letterbox_on_host(&limgs, &ok).unwrap().dims() == [2, 3, 64, 64]
             && letterbox_on_host(&[], &[]).is_err()
@@ -622,10 +604,8 @@ fn v1_backward_fuse_io_transfer_and_cpu_decode_batch_parity() {
     );
 
     let pcfg_rect = pcfg(128, 0.001, 300);
-    let (p_rect, p_sq) = (
-        Predictor::new(v1_model("n", 4), pcfg_rect.clone()).unwrap(),
-        Predictor::new(v1_model("n", 4), PredictConfig { rect: false, ..pcfg_rect }).unwrap(),
-    );
+    let p_rect = Predictor::new(v1_model("n", 4), pcfg_rect.clone()).unwrap();
+    let p_sq = Predictor::new(v1_model("n", 4), PredictConfig { rect: false, ..pcfg_rect }).unwrap();
     let mk_imgs = |dims: [(u32, u32); 3], base: u64| -> Vec<_> {
         dims.iter().enumerate().map(|(i, &(w, h))| rand_image(w, h, base + i as u64)).collect()
     };

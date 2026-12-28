@@ -7,10 +7,10 @@
 
 use std::arch::x86_64::*;
 
-use super::cpu::{AREA_ATTN_SCRATCH, MAX_AREA_ATTN_TLS_ELEMS, Q_MACRO_MAX, exact_ieee_query_fallback};
-use crate::model::attn_simd::{
-    fast_exp_neg_avx2, fast_exp_neg_scalar, hmax_avx2, hsum_avx2, is_non_finite_avx2, with_tls_f32_scratch,
+use super::cpu::{
+    AREA_ATTN_SCRATCH, AreaTaskSpec, MAX_AREA_ATTN_TLS_ELEMS, Q_MACRO_MAX, exact_ieee_query_fallback,
 };
+use crate::model::attn_simd::{is_non_finite_avx2, online_softmax_row_avx2, with_tls_f32_scratch};
 
 /// Query micro-tile rows processed together in AVX2+FMA QK and PV microkernels.
 const BQ: usize = 4;
@@ -91,47 +91,34 @@ unsafe fn pack_v_panel_avx2(
     num_d16: usize,
     v_panel: &mut [f32],
 ) {
-    let vp_src = qkv_s.as_ptr();
-    let vp_dst = v_panel.as_mut_ptr();
+    let (vp_src, vp_dst) = (qkv_s.as_ptr(), v_panel.as_mut_ptr());
     for dp in 0..num_d16 {
         let panel_off = dp * kb * 16;
         for half in 0..2usize {
-            let d_off = dp * 16 + half * 8;
-            let h_off = half * 8;
-            if d_off + 8 <= hd {
-                let mut j = 0usize;
-                // SAFETY: `d_off + 8 <= hd` and `j + 8 <= kb` guarantee every load/store is in bounds.
-                unsafe {
+            let (d_off, h_off) = (dp * 16 + half * 8, half * 8);
+            let valid = hd.saturating_sub(d_off).min(8);
+            let mut j = 0usize;
+            // SAFETY: `d_off + valid <= hd`, `j + 8 <= kb` in the SIMD loop, and `panel_off + jj * 16 + h_off + 8 <= num_d16 * kb * 16`.
+            unsafe {
+                if valid == 8 {
                     while j + 8 <= kb {
                         let mut rows = [_mm256_setzero_ps(); 8];
                         for (ri, slot) in rows.iter_mut().enumerate() {
                             *slot = _mm256_loadu_ps(vp_src.add(v_base + (d_off + ri) * n + k0 + j));
                         }
-                        let cols = transpose8x8_ps(rows);
-                        for (ci, col) in cols.into_iter().enumerate() {
+                        for (ci, col) in transpose8x8_ps(rows).into_iter().enumerate() {
                             _mm256_storeu_ps(vp_dst.add(panel_off + (j + ci) * 16 + h_off), col);
                         }
                         j += 8;
                     }
-                    for jj in j..kb {
-                        let dst = vp_dst.add(panel_off + jj * 16 + h_off);
-                        for ri in 0..8 {
-                            *dst.add(ri) = *vp_src.add(v_base + (d_off + ri) * n + k0 + jj);
-                        }
-                    }
                 }
-            } else {
-                let valid = hd.saturating_sub(d_off);
-                // SAFETY: `panel_off + jj * 16 + h_off + 8 <= num_d16 * kb * 16`.
-                unsafe {
-                    for jj in 0..kb {
-                        let dst = vp_dst.add(panel_off + jj * 16 + h_off);
-                        for ri in 0..valid {
-                            *dst.add(ri) = *vp_src.add(v_base + (d_off + ri) * n + k0 + jj);
-                        }
-                        for ri in valid..8 {
-                            *dst.add(ri) = 0.0;
-                        }
+                for jj in j..kb {
+                    let dst = vp_dst.add(panel_off + jj * 16 + h_off);
+                    for ri in 0..valid {
+                        *dst.add(ri) = *vp_src.add(v_base + (d_off + ri) * n + k0 + jj);
+                    }
+                    for ri in valid..8 {
+                        *dst.add(ri) = 0.0;
                     }
                 }
             }
@@ -176,81 +163,6 @@ unsafe fn qk_panel_avx2<const R: usize>(
                 _mm256_storeu_ps(dst, a0[r]);
                 _mm256_storeu_ps(dst.add(8), a1[r]);
             }
-        }
-    }
-}
-
-/// 8-wide AVX2+FMA online-softmax update over one score row `row[..kb]`.
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn online_softmax_row_avx2(
-    row: &mut [f32],
-    scale: f32,
-    first_block: bool,
-    m_run: &mut f32,
-    sum_run: &mut f32,
-) -> Option<f32> {
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    let v_scale = _mm256_set1_ps(scale);
-    let exp_mask = _mm256_set1_epi32(0x7f80_0000u32 as i32);
-    let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-    let mut non_fin = _mm256_setzero_si256();
-    let mut i = 0usize;
-
-    // SAFETY: `i + 8 <= len` inside SIMD loops; scalar tails access `i..len` through `ptr`.
-    unsafe {
-        while i + 8 <= len {
-            let v = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(i)), v_scale);
-            _mm256_storeu_ps(ptr.add(i), v);
-            vmax = _mm256_max_ps(vmax, v);
-            non_fin = _mm256_or_si256(non_fin, is_non_finite_avx2(v, exp_mask));
-            i += 8;
-        }
-        let mut m_blk = hmax_avx2(vmax);
-        let mut nf = _mm256_movemask_epi8(non_fin) != 0;
-        for idx in i..len {
-            let p = ptr.add(idx);
-            let v = *p * scale;
-            *p = v;
-            if !v.is_finite() {
-                nf = true;
-            }
-            if v > m_blk {
-                m_blk = v;
-            }
-        }
-        if nf {
-            return None;
-        }
-
-        let m_new = if first_block { m_blk } else { m_run.max(m_blk) };
-        let v_mnew = _mm256_set1_ps(m_new);
-        let mut vsum = _mm256_setzero_ps();
-        let mut j = 0usize;
-        while j + 8 <= len {
-            let e = fast_exp_neg_avx2(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(j)), v_mnew));
-            _mm256_storeu_ps(ptr.add(j), e);
-            vsum = _mm256_add_ps(vsum, e);
-            j += 8;
-        }
-        let mut blk_sum = hsum_avx2(vsum);
-        for idx in j..len {
-            let p = ptr.add(idx);
-            let e = fast_exp_neg_scalar(*p - m_new);
-            *p = e;
-            blk_sum += e;
-        }
-
-        if first_block {
-            *m_run = m_new;
-            *sum_run = blk_sum;
-            Some(0.0)
-        } else {
-            let alpha = fast_exp_neg_scalar(*m_run - m_new);
-            *m_run = m_new;
-            *sum_run = (*sum_run).mul_add(alpha, blk_sum);
-            Some(alpha)
         }
     }
 }
@@ -306,6 +218,29 @@ unsafe fn pv_panel_avx2<const R: usize>(
     }
 }
 
+#[inline]
+fn writeback_scalar(
+    o_run: &[f32],
+    d_range: std::ops::Range<usize>,
+    q_range: std::ops::Range<usize>,
+    hd_pad16: usize,
+    q_macro_off: usize,
+    accumulate: bool,
+    out_rows: &mut [&mut [f32]],
+) {
+    for d in d_range {
+        let row = &mut out_rows[d][q_macro_off..];
+        for q in q_range.clone() {
+            let v = o_run[q * hd_pad16 + d];
+            if accumulate {
+                row[q] += v;
+            } else {
+                row[q] = v;
+            }
+        }
+    }
+}
+
 /// Transpose-store (or accumulate) already-normalized `o_run[0..qm, 0..hd]` into `out_rows`.
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -341,260 +276,203 @@ unsafe fn writeback_o_avx2(
             }
             q0 += 8;
         }
-        for d in d0..d0 + 8 {
-            let row = &mut out_rows[d][q_macro_off..q_macro_off + qm];
-            for q in q0..qm {
-                let v = o_run[q * hd_pad16 + d];
-                if accumulate {
-                    row[q] += v;
-                } else {
-                    row[q] = v;
-                }
-            }
-        }
+        writeback_scalar(o_run, d0..d0 + 8, q0..qm, hd_pad16, q_macro_off, accumulate, out_rows);
         d0 += 8;
     }
-    for d in d0..hd {
-        let row = &mut out_rows[d][q_macro_off..q_macro_off + qm];
-        for q in 0..qm {
-            let v = o_run[q * hd_pad16 + d];
-            if accumulate {
-                row[q] += v;
-            } else {
-                row[q] = v;
-            }
-        }
-    }
+    writeback_scalar(o_run, d0..hd, 0..qm, hd_pad16, q_macro_off, accumulate, out_rows);
 }
 
-/// AVX2+FMA L1-tiled online-softmax Area Self-Attention for one `(bi, hi, ai, q_start..q_start+q_len)` task.
-///
-/// Checks out thread-local scratch outside the `#[target_feature]` body so the inner kernel runs as
-/// one flat AVX2+FMA function with full microkernel inlining (Rust closures do not inherit outer
-/// `#[target_feature]` attributes).
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn area_attn_task_avx2(
-    qkv_s: &[f32],
-    q_base: usize,
-    k_base: usize,
-    v_base: usize,
-    hd: usize,
-    n: usize,
-    l: usize,
-    q_start: usize,
-    q_len: usize,
-    scale: f32,
-    accumulate: bool,
-    out_rows: &mut [&mut [f32]],
-) {
-    let num_d16 = hd.div_ceil(16);
-    let hd_pad16 = num_d16 * 16;
-    let bk_cap = ((4096 / hd.max(1)).clamp(32, 128)) & !15;
-    let bk = bk_cap.min(l).max(1);
-    let bk_pad16_max = bk.next_multiple_of(16);
-    let q_macro_cap = ((16_384 / hd_pad16).clamp(64, Q_MACRO_MAX)) & !7;
-    let q_macro = q_macro_cap.min(q_len).max(1);
-
-    let k_panel_len = bk_pad16_max * hd;
-    let v_panel_len = bk * hd_pad16;
-    let scores_len = BQ * bk_pad16_max;
-    let q_tile_len = hd * BQ;
-    let scratch_len = k_panel_len + v_panel_len + scores_len + q_tile_len + 2 * q_macro + q_macro * hd_pad16;
-
-    with_tls_f32_scratch(&AREA_ATTN_SCRATCH, scratch_len, MAX_AREA_ATTN_TLS_ELEMS, |scratch| {
-        // SAFETY: caller verified `has_avx2_fma()`.
-        unsafe {
-            area_attn_task_avx2_inner(
-                qkv_s,
-                q_base,
-                k_base,
-                v_base,
-                hd,
-                n,
-                l,
-                q_start,
-                q_len,
-                scale,
-                accumulate,
-                num_d16,
-                hd_pad16,
-                bk,
-                bk_pad16_max,
-                q_macro,
-                scratch,
-                out_rows,
-            );
-        }
-    });
-}
-
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn area_attn_task_avx2_inner(
-    qkv_s: &[f32],
-    q_base: usize,
-    k_base: usize,
-    v_base: usize,
-    hd: usize,
-    n: usize,
-    l: usize,
-    q_start: usize,
-    q_len: usize,
-    scale: f32,
-    accumulate: bool,
+#[derive(Clone, Copy)]
+struct TaskGeom {
+    s: AreaTaskSpec,
     num_d16: usize,
     hd_pad16: usize,
     bk: usize,
     bk_pad16_max: usize,
     q_macro: usize,
+}
+
+#[derive(Clone, Copy)]
+struct KvBlock {
+    kb: usize,
+    num_j16: usize,
+    kb_pad16: usize,
+    first_block: bool,
+}
+
+struct QTileState<'a> {
+    k_panel: &'a [f32],
+    v_panel: &'a [f32],
+    q_tile: &'a mut [f32],
+    scores: &'a mut [f32],
+    m_run: &'a mut [f32],
+    sum_run: &'a mut [f32],
+    o_run: &'a mut [f32],
+    non_finite: &'a mut [bool; Q_MACRO_MAX],
+    any_non_finite: &'a mut bool,
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn run_q_tile_avx2<const R: usize>(
+    qkv_s: &[f32],
+    g: TaskGeom,
+    kv: KvBlock,
+    q_macro_off: usize,
+    q0: usize,
+    st: &mut QTileState<'_>,
+) {
+    let qi_base = g.s.q_start + q_macro_off + q0;
+    for d in 0..g.s.hd {
+        let src = &qkv_s[g.s.q_base + d * g.s.n + qi_base..g.s.q_base + d * g.s.n + qi_base + R];
+        st.q_tile[d * R..(d + 1) * R].copy_from_slice(src);
+    }
+    // SAFETY: AVX2+FMA enabled; slice sizes match `R`, `hd`, `num_j16`, `kb_pad16`.
+    unsafe {
+        qk_panel_avx2::<R>(
+            &st.q_tile[..g.s.hd * R],
+            &st.k_panel[..kv.kb_pad16 * g.s.hd],
+            &mut st.scores[..R * kv.kb_pad16],
+            g.s.hd,
+            kv.num_j16,
+            kv.kb_pad16,
+        );
+    }
+    let mut alphas = [0.0f32; R];
+    for (r, alpha_slot) in alphas.iter_mut().enumerate() {
+        let row = &mut st.scores[r * kv.kb_pad16..r * kv.kb_pad16 + kv.kb];
+        if st.non_finite[q0 + r] {
+            row.fill(0.0);
+            continue;
+        }
+        // SAFETY: AVX2+FMA enabled by target_feature on `run_q_tile_avx2`.
+        match unsafe {
+            online_softmax_row_avx2(
+                row,
+                g.s.scale,
+                kv.first_block,
+                &mut st.m_run[q0 + r],
+                &mut st.sum_run[q0 + r],
+            )
+        } {
+            Some(a) => *alpha_slot = a,
+            None => {
+                (st.non_finite[q0 + r], *st.any_non_finite) = (true, true);
+                row.fill(0.0);
+            }
+        }
+    }
+    // SAFETY: AVX2+FMA enabled; slice sizes match `R`, `kb`, `kb_pad16`, `num_d16`, `hd_pad16`.
+    unsafe {
+        pv_panel_avx2::<R>(
+            &st.scores[..R * kv.kb_pad16],
+            &st.v_panel[..kv.kb * g.hd_pad16],
+            &mut st.o_run[q0 * g.hd_pad16..(q0 + R) * g.hd_pad16],
+            &alphas,
+            kv.first_block,
+            kv.kb,
+            kv.kb_pad16,
+            g.num_d16,
+            g.hd_pad16,
+        );
+    }
+}
+
+/// AVX2+FMA L1-tiled online-softmax Area Self-Attention for one `(bi, hi, ai, q_start..q_start+q_len)` task.
+pub(super) unsafe fn area_attn_task_avx2(qkv_s: &[f32], s: AreaTaskSpec, out_rows: &mut [&mut [f32]]) {
+    let num_d16 = s.hd.div_ceil(16);
+    let hd_pad16 = num_d16 * 16;
+    let bk = (((4096 / s.hd.max(1)).clamp(32, 128)) & !15).min(s.l).max(1);
+    let bk_pad16_max = bk.next_multiple_of(16);
+    let q_macro = (((16_384 / hd_pad16).clamp(64, Q_MACRO_MAX)) & !7).min(s.q_len).max(1);
+    let g = TaskGeom { s, num_d16, hd_pad16, bk, bk_pad16_max, q_macro };
+    let scratch_len = bk_pad16_max * s.hd
+        + bk * hd_pad16
+        + BQ * bk_pad16_max
+        + s.hd * BQ
+        + 2 * q_macro
+        + q_macro * hd_pad16;
+    with_tls_f32_scratch(&AREA_ATTN_SCRATCH, scratch_len, MAX_AREA_ATTN_TLS_ELEMS, |scratch| {
+        // SAFETY: caller verified `has_avx2_fma()`.
+        unsafe { area_attn_task_avx2_inner(qkv_s, g, scratch, out_rows) };
+    });
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn area_attn_task_avx2_inner(
+    qkv_s: &[f32],
+    g: TaskGeom,
     scratch: &mut [f32],
     out_rows: &mut [&mut [f32]],
 ) {
-    let k_panel_len = bk_pad16_max * hd;
-    let v_panel_len = bk * hd_pad16;
-    let scores_len = BQ * bk_pad16_max;
-    let q_tile_len = hd * BQ;
-
-    let (k_panel, rest) = scratch.split_at_mut(k_panel_len);
-    let (v_panel, rest) = rest.split_at_mut(v_panel_len);
-    let (scores, rest) = rest.split_at_mut(scores_len);
-    let (q_tile, rest) = rest.split_at_mut(q_tile_len);
-    let (m_run, rest) = rest.split_at_mut(q_macro);
-    let (sum_run, o_run) = rest.split_at_mut(q_macro);
+    let (k_panel, rest) = scratch.split_at_mut(g.bk_pad16_max * g.s.hd);
+    let (v_panel, rest) = rest.split_at_mut(g.bk * g.hd_pad16);
+    let (scores, rest) = rest.split_at_mut(BQ * g.bk_pad16_max);
+    let (q_tile, rest) = rest.split_at_mut(g.s.hd * BQ);
+    let (m_run, rest) = rest.split_at_mut(g.q_macro);
+    let (sum_run, o_run) = rest.split_at_mut(g.q_macro);
 
     let mut q_macro_off = 0usize;
-    while q_macro_off < q_len {
-        let qm = (q_len - q_macro_off).min(q_macro);
+    while q_macro_off < g.s.q_len {
+        let qm = (g.s.q_len - q_macro_off).min(g.q_macro);
         let mut non_finite = [false; Q_MACRO_MAX];
         let mut any_non_finite = false;
 
         let mut k0 = 0usize;
-        while k0 < l {
-            let kb = (l - k0).min(bk);
+        while k0 < g.s.l {
+            let kb = (g.s.l - k0).min(g.bk);
             let num_j16 = kb.div_ceil(16);
             let kb_pad16 = num_j16 * 16;
-            let first_block = k0 == 0;
+            let kv = KvBlock { kb, num_j16, kb_pad16, first_block: k0 == 0 };
 
-            pack_k_panel(qkv_s, k_base, hd, n, k0, kb, num_j16, &mut k_panel[..kb_pad16 * hd]);
+            pack_k_panel(
+                qkv_s,
+                g.s.k_base,
+                g.s.hd,
+                g.s.n,
+                k0,
+                kb,
+                num_j16,
+                &mut k_panel[..kb_pad16 * g.s.hd],
+            );
             // SAFETY: AVX2 enabled on this function; `v_panel` has length `>= kb * hd_pad16`.
             unsafe {
-                pack_v_panel_avx2(qkv_s, v_base, hd, n, k0, kb, num_d16, &mut v_panel[..kb * hd_pad16]);
+                pack_v_panel_avx2(
+                    qkv_s,
+                    g.s.v_base,
+                    g.s.hd,
+                    g.s.n,
+                    k0,
+                    kb,
+                    g.num_d16,
+                    &mut v_panel[..kb * g.hd_pad16],
+                );
             }
 
+            let mut st = QTileState {
+                k_panel,
+                v_panel,
+                q_tile,
+                scores,
+                m_run,
+                sum_run,
+                o_run,
+                non_finite: &mut non_finite,
+                any_non_finite: &mut any_non_finite,
+            };
             let mut q0 = 0usize;
             while q0 + BQ <= qm {
-                let qi_base = q_start + q_macro_off + q0;
-                for d in 0..hd {
-                    let src = &qkv_s[q_base + d * n + qi_base..q_base + d * n + qi_base + BQ];
-                    q_tile[d * BQ..(d + 1) * BQ].copy_from_slice(src);
-                }
-                // SAFETY: AVX2+FMA enabled; slice sizes match `BQ`, `hd`, `num_j16`, `kb_pad16`.
-                unsafe {
-                    qk_panel_avx2::<BQ>(
-                        &q_tile[..hd * BQ],
-                        &k_panel[..kb_pad16 * hd],
-                        &mut scores[..BQ * kb_pad16],
-                        hd,
-                        num_j16,
-                        kb_pad16,
-                    );
-                }
-                let mut alphas = [0.0f32; BQ];
-                for (r, alpha_slot) in alphas.iter_mut().enumerate() {
-                    let row = &mut scores[r * kb_pad16..r * kb_pad16 + kb];
-                    if non_finite[q0 + r] {
-                        row.fill(0.0);
-                        continue;
-                    }
-                    // SAFETY: AVX2+FMA enabled.
-                    match unsafe {
-                        online_softmax_row_avx2(
-                            row,
-                            scale,
-                            first_block,
-                            &mut m_run[q0 + r],
-                            &mut sum_run[q0 + r],
-                        )
-                    } {
-                        Some(a) => *alpha_slot = a,
-                        None => {
-                            non_finite[q0 + r] = true;
-                            any_non_finite = true;
-                            row.fill(0.0);
-                        }
-                    }
-                }
-                // SAFETY: AVX2+FMA enabled; slice sizes match `BQ`, `kb`, `kb_pad16`, `num_d16`, `hd_pad16`.
-                unsafe {
-                    pv_panel_avx2::<BQ>(
-                        &scores[..BQ * kb_pad16],
-                        &v_panel[..kb * hd_pad16],
-                        &mut o_run[q0 * hd_pad16..(q0 + BQ) * hd_pad16],
-                        &alphas,
-                        first_block,
-                        kb,
-                        kb_pad16,
-                        num_d16,
-                        hd_pad16,
-                    );
-                }
+                // SAFETY: AVX2+FMA enabled; all scratch slices cover `BQ` rows.
+                unsafe { run_q_tile_avx2::<BQ>(qkv_s, g, kv, q_macro_off, q0, &mut st) };
                 q0 += BQ;
             }
-
             for q in q0..qm {
-                let qi = q_start + q_macro_off + q;
-                for (d, q_slot) in q_tile.iter_mut().enumerate().take(hd) {
-                    *q_slot = qkv_s[q_base + d * n + qi];
-                }
-                // SAFETY: AVX2+FMA enabled; slice sizes match `R = 1`.
-                unsafe {
-                    qk_panel_avx2::<1>(
-                        &q_tile[..hd],
-                        &k_panel[..kb_pad16 * hd],
-                        &mut scores[..kb_pad16],
-                        hd,
-                        num_j16,
-                        kb_pad16,
-                    );
-                }
-                let mut alphas = [0.0f32; 1];
-                let row = &mut scores[..kb];
-                if non_finite[q] {
-                    row.fill(0.0);
-                } else {
-                    // SAFETY: AVX2+FMA enabled.
-                    match unsafe {
-                        online_softmax_row_avx2(row, scale, first_block, &mut m_run[q], &mut sum_run[q])
-                    } {
-                        Some(a) => alphas[0] = a,
-                        None => {
-                            non_finite[q] = true;
-                            any_non_finite = true;
-                            row.fill(0.0);
-                        }
-                    }
-                }
-                // SAFETY: AVX2+FMA enabled; slice sizes match `R = 1`.
-                unsafe {
-                    pv_panel_avx2::<1>(
-                        &scores[..kb_pad16],
-                        &v_panel[..kb * hd_pad16],
-                        &mut o_run[q * hd_pad16..(q + 1) * hd_pad16],
-                        &alphas,
-                        first_block,
-                        kb,
-                        kb_pad16,
-                        num_d16,
-                        hd_pad16,
-                    );
-                }
+                // SAFETY: AVX2+FMA enabled; all scratch slices cover `1` row.
+                unsafe { run_q_tile_avx2::<1>(qkv_s, g, kv, q_macro_off, q, &mut st) };
             }
             k0 += kb;
         }
 
-        // Normalize `o_run` in place (L1/L2-hot) and detect any non-finite output (e.g., large
-        // finite `V` overflowing unnormalized `sum(exp * V)` before dividing by `sum_w`) BEFORE
-        // touching `out_rows`, so `accumulate == true` never double-adds earlier channels.
         let exp_mask = _mm256_set1_epi32(0x7f80_0000u32 as i32);
         let o_ptr = o_run.as_mut_ptr();
         for q in 0..qm {
@@ -603,19 +481,16 @@ unsafe fn area_attn_task_avx2_inner(
             }
             let inv = 1.0 / sum_run[q];
             if !inv.is_finite() {
-                non_finite[q] = true;
-                any_non_finite = true;
+                (non_finite[q], any_non_finite) = (true, true);
                 continue;
             }
             let vinv = _mm256_set1_ps(inv);
             let mut nf = _mm256_setzero_si256();
-            // SAFETY: AVX2 enabled; `hd_pad16` is a multiple of 16 (hence 8) and `o_run` has
-            // `>= qm * hd_pad16` elements. Padding lanes `hd..hd_pad16` are `0.0` whenever
-            // `!non_finite[q]`, so `0.0 * finite_inv == 0.0` never causes false positives.
+            // SAFETY: AVX2 enabled; `hd_pad16` is a multiple of 16 and padding lanes are `0.0`.
             let nf_mask = unsafe {
-                let row_ptr = o_ptr.add(q * hd_pad16);
+                let row_ptr = o_ptr.add(q * g.hd_pad16);
                 let mut d = 0usize;
-                while d < hd_pad16 {
+                while d < g.hd_pad16 {
                     let v = _mm256_mul_ps(_mm256_loadu_ps(row_ptr.add(d)), vinv);
                     _mm256_storeu_ps(row_ptr.add(d), v);
                     nf = _mm256_or_si256(nf, is_non_finite_avx2(v, exp_mask));
@@ -624,8 +499,7 @@ unsafe fn area_attn_task_avx2_inner(
                 _mm256_movemask_epi8(nf)
             };
             if nf_mask != 0 {
-                non_finite[q] = true;
-                any_non_finite = true;
+                (non_finite[q], any_non_finite) = (true, true);
             }
         }
 
@@ -633,42 +507,30 @@ unsafe fn area_attn_task_avx2_inner(
             // SAFETY: AVX2 enabled; `o_run` has `qm * hd_pad16` already-normalized floats.
             unsafe {
                 writeback_o_avx2(
-                    &o_run[..qm * hd_pad16],
+                    &o_run[..qm * g.hd_pad16],
                     qm,
-                    hd,
-                    hd_pad16,
+                    g.s.hd,
+                    g.hd_pad16,
                     q_macro_off,
-                    accumulate,
+                    g.s.accumulate,
                     out_rows,
                 );
             }
         } else {
-            for q in 0..qm {
+            for (q, &nf) in non_finite.iter().enumerate().take(qm) {
                 let out_q = q_macro_off + q;
-                if non_finite[q] {
-                    exact_ieee_query_fallback(
-                        qkv_s,
-                        q_base,
-                        k_base,
-                        v_base,
-                        hd,
-                        n,
-                        l,
-                        q_start + out_q,
-                        out_q,
-                        scale,
-                        accumulate,
+                if nf {
+                    exact_ieee_query_fallback(qkv_s, g.s, g.s.q_start + out_q, out_q, out_rows);
+                } else {
+                    writeback_scalar(
+                        o_run,
+                        0..g.s.hd,
+                        q..q + 1,
+                        g.hd_pad16,
+                        q_macro_off,
+                        g.s.accumulate,
                         out_rows,
                     );
-                    continue;
-                }
-                let o_q = &o_run[q * hd_pad16..q * hd_pad16 + hd];
-                for (out_row, &v) in out_rows.iter_mut().zip(o_q).take(hd) {
-                    if accumulate {
-                        out_row[out_q] += v;
-                    } else {
-                        out_row[out_q] = v;
-                    }
                 }
             }
         }

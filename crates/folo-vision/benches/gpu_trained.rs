@@ -9,8 +9,8 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use common::{
-    env, env_list, env_opt, env_weights_images, gpu_calls, gpu_init, gpu_latency, gpu_prec_ready,
-    load_images, parse_precisions, pct_ref, range_summary, resize_all,
+    env, env_opt, env_weights_images, for_gpu_configs, gpu_banner, gpu_calls, gpu_init, gpu_latency,
+    load_images, pct_ref, range_summary, resize_all,
 };
 use folo_core::Device;
 use folo_data::Image;
@@ -147,37 +147,20 @@ fn main() {
         return;
     };
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };
-    let s = ctx.summary();
     let images = load_images(&dir, env("FOLO_BENCH_IMAGES_N", 16));
     let (hd, sq) = (resize_all(&images, 1280, 720), resize_all(&images, 640, 640));
     let iters: usize = env("FOLO_BENCH_ITERS", 100);
     assert!(iters > 0 && !images.is_empty(), "expected positive iteration count and at least one image");
-    println!(
-        "gpu_trained bench on {} ({}, driver {}): {} images from {dir}",
-        s.name,
-        s.backend,
-        s.driver,
-        images.len()
-    );
-    let tc = ctx.tensor_cores();
+    gpu_banner(&format!("gpu_trained bench ({} images from {dir})", images.len()), &ctx);
     let warm = Duration::from_secs(1);
-    for scale in env_list("FOLO_BENCH_SCALES", "n,s") {
-        let path = weights.replace("{scale}", &scale);
-        for (p, prec, on) in parse_precisions("f32,f16,f16tc") {
-            if !gpu_prec_ready(dev, &ctx, &format!("folo-{scale} "), prec, on) {
-                continue;
-            }
-            ctx.set_tensor_cores(on);
-            if env("FOLO_BENCH_VIEWS", 0) == 1 {
-                views(dev, &path, prec, &format!("folo-{scale} {p}"), &images, &hd, iters);
-                assert_eq!(ctx.tensor_cores(), on, "folo-{scale} {p}: {}", ctx.tensor_cores_status());
-                continue;
-            }
-            if env_opt::<String>("FOLO_BENCH_PLANS").as_deref() == Some("toggle") {
-                toggle(dev, &path, prec, &format!("folo-{scale} {p}"), &images, iters);
-                assert_eq!(ctx.tensor_cores(), on, "folo-{scale} {p}: {}", ctx.tensor_cores_status());
-                continue;
-            }
+    for_gpu_configs(dev, &ctx, "n,s", "f32,f16,f16tc", "", |scale, p, prec, on| {
+        let path = weights.replace("{scale}", scale);
+        let tag = format!("folo-{scale} {p}");
+        if env("FOLO_BENCH_VIEWS", 0) == 1 {
+            views(dev, &path, prec, &tag, &images, &hd, iters);
+        } else if env_opt::<String>("FOLO_BENCH_PLANS").as_deref() == Some("toggle") {
+            toggle(dev, &path, prec, &tag, &images, iters);
+        } else {
             let pred = Predictor::open_on(&path, PredictConfig::default(), dev, prec).expect("predictor");
             let single = |set: &[Image]| {
                 let (mut next, mut dets) = (0usize, 0usize);
@@ -206,7 +189,6 @@ fn main() {
                 ("b16 640", batched(&sq)),
                 ("b16 hd", batched(&hd)),
             ];
-            assert_eq!(ctx.tensor_cores(), on, "folo-{scale} {p}: {}", ctx.tensor_cores_status());
             for (name, (st, batch, d)) in rows {
                 println!(
                     "trained folo-{scale} {p:<6} predict {name:<6} median {:>8.2} ms  p90 {:>8.2}  min {:>8.2}  \
@@ -218,6 +200,6 @@ fn main() {
                 );
             }
         }
-    }
-    ctx.set_tensor_cores(tc);
+        assert_eq!(ctx.tensor_cores(), on, "{tag}: {}", ctx.tensor_cores_status());
+    });
 }

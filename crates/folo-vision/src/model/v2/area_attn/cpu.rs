@@ -13,7 +13,7 @@ use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
 use crate::model::attn_simd::has_avx2_fma;
 use crate::model::attn_simd::{
-    fast_exp_neg_scalar, is_cpu_f32, nan_max, with_stack_or_heap, with_tls_f32_scratch,
+    is_cpu_f32, nan_max, online_softmax_row_scalar, with_stack_or_heap, with_tls_f32_scratch,
 };
 
 /// Maximum queries per macro-strip so running accumulators stay L2-resident and stack flags stay fixed.
@@ -25,6 +25,21 @@ const AREA_ATTN_PAR_MIN: usize = 250_000;
 
 thread_local! {
     pub(super) static AREA_ATTN_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Shared geometry and mode parameters for one `(bi, hi, ai, q_start..q_start+q_len)` attention task.
+#[derive(Clone, Copy)]
+pub(super) struct AreaTaskSpec {
+    pub q_base: usize,
+    pub k_base: usize,
+    pub v_base: usize,
+    pub hd: usize,
+    pub n: usize,
+    pub l: usize,
+    pub q_start: usize,
+    pub q_len: usize,
+    pub scale: f32,
+    pub accumulate: bool,
 }
 
 /// Result of attempting the direct NCHW CPU `F32` `no_grad` Area Self-Attention + PE fast path.
@@ -52,19 +67,15 @@ pub(super) fn area_attn_plus_pe_cpu(
     w: usize,
     scale: f32,
 ) -> folo_core::Result<AreaAttnOutcome> {
-    let Some(c) = heads.checked_mul(hd) else {
-        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
-    };
-    let Some(c3) = c.checked_mul(3) else {
-        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
-    };
-    let Some(n) = a.checked_mul(l) else {
-        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
-    };
-    let Some(hw) = h.checked_mul(w) else {
-        return Ok(AreaAttnOutcome::Fallback { qkv, pe });
-    };
-    let Some(total_out) = b.checked_mul(c).and_then(|v| v.checked_mul(n)) else {
+    let dims = (|| -> Option<(usize, usize, usize, usize, usize)> {
+        let c = heads.checked_mul(hd)?;
+        let c3 = c.checked_mul(3)?;
+        let n = a.checked_mul(l)?;
+        let hw = h.checked_mul(w)?;
+        let total = b.checked_mul(c)?.checked_mul(n)?;
+        Some((c, c3, n, hw, total))
+    })();
+    let Some((c, c3, n, hw, total_out)) = dims else {
         return Ok(AreaAttnOutcome::Fallback { qkv, pe });
     };
     if folo_core::is_grad_enabled()
@@ -193,46 +204,27 @@ pub(super) fn area_attn_nchw_slices_impl(
     }
 
     let run_task = |mut task: AreaTask<'_>| {
-        let q_len = task.out_rows[0].len();
         let q_base = (task.bi * 3 * c + task.hi * hd) * n + task.ai * l;
-        let k_base = q_base + c * n;
-        let v_base = k_base + c * n;
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 && has_avx2_fma() {
-            // SAFETY: `has_avx2_fma()` verified above.
-            unsafe {
-                super::avx2::area_attn_task_avx2(
-                    qkv_s,
-                    q_base,
-                    k_base,
-                    v_base,
-                    hd,
-                    n,
-                    l,
-                    task.q_start,
-                    q_len,
-                    scale,
-                    accumulate,
-                    &mut task.out_rows,
-                )
-            };
-            return;
-        }
-        let _ = use_avx2;
-        area_attn_task_scalar(
-            qkv_s,
+        let spec = AreaTaskSpec {
             q_base,
-            k_base,
-            v_base,
+            k_base: q_base + c * n,
+            v_base: q_base + 2 * c * n,
             hd,
             n,
             l,
-            task.q_start,
-            q_len,
+            q_start: task.q_start,
+            q_len: task.out_rows[0].len(),
             scale,
             accumulate,
-            &mut task.out_rows,
-        );
+        };
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && has_avx2_fma() {
+            // SAFETY: `has_avx2_fma()` verified above.
+            unsafe { super::avx2::area_attn_task_avx2(qkv_s, spec, &mut task.out_rows) };
+            return;
+        }
+        let _ = use_avx2;
+        area_attn_task_scalar(qkv_s, spec, &mut task.out_rows);
     };
 
     if use_par {
@@ -243,46 +235,35 @@ pub(super) fn area_attn_nchw_slices_impl(
 }
 
 /// Exact IEEE-754 single-query fallback when any scaled score in `0..l` is non-finite (`NaN` or `±Inf`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn exact_ieee_query_fallback(
     qkv_s: &[f32],
-    q_base: usize,
-    k_base: usize,
-    v_base: usize,
-    hd: usize,
-    n: usize,
-    l: usize,
+    s: AreaTaskSpec,
     qi: usize,
     out_q_idx: usize,
-    scale: f32,
-    accumulate: bool,
     out_rows: &mut [&mut [f32]],
 ) {
-    with_stack_or_heap::<f32, 512, _>(l, 0.0, |sc| {
+    with_stack_or_heap::<f32, 512, _>(s.l, 0.0, |sc| {
         let mut m = f32::NEG_INFINITY;
         for (j, slot) in sc.iter_mut().enumerate() {
             let mut dot = 0.0f32;
-            for d in 0..hd {
-                dot += qkv_s[q_base + d * n + qi] * qkv_s[k_base + d * n + j];
+            for d in 0..s.hd {
+                dot += qkv_s[s.q_base + d * s.n + qi] * qkv_s[s.k_base + d * s.n + j];
             }
-            let v = dot * scale;
+            let v = dot * s.scale;
             *slot = v;
             m = nan_max(m, v);
         }
         let mut sum = 0.0f32;
-        for s in sc.iter_mut() {
-            let e = (*s - m).exp();
-            *s = e;
+        for sv in sc.iter_mut() {
+            let e = (*sv - m).exp();
+            *sv = e;
             sum += e;
         }
         let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
-        for (d, out_row) in out_rows.iter_mut().enumerate().take(hd) {
-            let v_row = &qkv_s[v_base + d * n..v_base + d * n + l];
-            let mut acc = 0.0f32;
-            for (&s, &v) in sc.iter().zip(v_row) {
-                acc += (s * inv) * v;
-            }
-            if accumulate {
+        for (d, out_row) in out_rows.iter_mut().enumerate().take(s.hd) {
+            let v_row = &qkv_s[s.v_base + d * s.n..s.v_base + d * s.n + s.l];
+            let acc = sc.iter().zip(v_row).fold(0.0f32, |acc, (&sv, &v)| acc + (sv * inv) * v);
+            if s.accumulate {
                 out_row[out_q_idx] += acc;
             } else {
                 out_row[out_q_idx] = acc;
@@ -291,69 +272,11 @@ pub(super) fn exact_ieee_query_fallback(
     });
 }
 
-#[inline]
-fn online_softmax_row_scalar(
-    row: &mut [f32],
-    scale: f32,
-    first_block: bool,
-    m_run: &mut f32,
-    sum_run: &mut f32,
-) -> Option<f32> {
-    let mut m_blk = f32::NEG_INFINITY;
-    let mut nf = false;
-    for x in row.iter_mut() {
-        let v = *x * scale;
-        *x = v;
-        if !v.is_finite() {
-            nf = true;
-        }
-        if v > m_blk {
-            m_blk = v;
-        }
-    }
-    if nf {
-        return None;
-    }
-    let m_new = if first_block { m_blk } else { m_run.max(m_blk) };
-    let mut blk_sum = 0.0f32;
-    for x in row.iter_mut() {
-        let e = fast_exp_neg_scalar(*x - m_new);
-        *x = e;
-        blk_sum += e;
-    }
-    if first_block {
-        *m_run = m_new;
-        *sum_run = blk_sum;
-        Some(0.0)
-    } else {
-        let alpha = fast_exp_neg_scalar(*m_run - m_new);
-        *m_run = m_new;
-        *sum_run = (*sum_run).mul_add(alpha, blk_sum);
-        Some(alpha)
-    }
-}
-
 /// Portable scalar tiled online-softmax Area Self-Attention for one `(bi, hi, ai, q_start..q_start+q_len)` task.
-#[allow(clippy::too_many_arguments)]
-fn area_attn_task_scalar(
-    qkv_s: &[f32],
-    q_base: usize,
-    k_base: usize,
-    v_base: usize,
-    hd: usize,
-    n: usize,
-    l: usize,
-    q_start: usize,
-    q_len: usize,
-    scale: f32,
-    accumulate: bool,
-    out_rows: &mut [&mut [f32]],
-) {
-    let bk_cap = ((4096 / hd.max(1)).clamp(32, 128)) & !15;
-    let bk = bk_cap.min(l).max(1);
-    let q_macro_cap = ((16_384 / hd.max(1)).clamp(64, Q_MACRO_MAX)) & !7;
-    let q_macro = q_macro_cap.min(q_len).max(1);
-    let scratch_len = bk + 2 * q_macro + q_macro * hd;
+fn area_attn_task_scalar(qkv_s: &[f32], s: AreaTaskSpec, out_rows: &mut [&mut [f32]]) {
+    let bk = (((4096 / s.hd.max(1)).clamp(32, 128)) & !15).min(s.l).max(1);
+    let q_macro = (((16_384 / s.hd.max(1)).clamp(64, Q_MACRO_MAX)) & !7).min(s.q_len).max(1);
+    let scratch_len = bk + 2 * q_macro + q_macro * s.hd;
 
     with_tls_f32_scratch(&AREA_ATTN_SCRATCH, scratch_len, MAX_AREA_ATTN_TLS_ELEMS, |scratch| {
         let (scores, rest) = scratch.split_at_mut(bk);
@@ -361,41 +284,42 @@ fn area_attn_task_scalar(
         let (sum_run, o_run) = rest.split_at_mut(q_macro);
 
         let mut q_macro_off = 0usize;
-        while q_macro_off < q_len {
-            let qm = (q_len - q_macro_off).min(q_macro);
+        while q_macro_off < s.q_len {
+            let qm = (s.q_len - q_macro_off).min(q_macro);
             let mut non_finite = [false; Q_MACRO_MAX];
 
             let mut k0 = 0usize;
-            while k0 < l {
-                let kb = (l - k0).min(bk);
+            while k0 < s.l {
+                let kb = (s.l - k0).min(bk);
                 let first_block = k0 == 0;
                 let s_blk = &mut scores[..kb];
                 for q in 0..qm {
                     if non_finite[q] {
                         continue;
                     }
-                    let qi = q_start + q_macro_off + q;
+                    let qi = s.q_start + q_macro_off + q;
                     s_blk.fill(0.0);
-                    for d in 0..hd {
-                        let qv = qkv_s[q_base + d * n + qi];
-                        let k_row = &qkv_s[k_base + d * n + k0..k_base + d * n + k0 + kb];
-                        for (s, &kv) in s_blk.iter_mut().zip(k_row) {
-                            *s = qv.mul_add(kv, *s);
+                    for d in 0..s.hd {
+                        let qv = qkv_s[s.q_base + d * s.n + qi];
+                        let k_row = &qkv_s[s.k_base + d * s.n + k0..s.k_base + d * s.n + k0 + kb];
+                        for (sv, &kv) in s_blk.iter_mut().zip(k_row) {
+                            *sv = qv.mul_add(kv, *sv);
                         }
                     }
-                    let Some(alpha) =
-                        online_softmax_row_scalar(s_blk, scale, first_block, &mut m_run[q], &mut sum_run[q])
-                    else {
+                    let Some(alpha) = online_softmax_row_scalar(
+                        s_blk,
+                        s.scale,
+                        first_block,
+                        &mut m_run[q],
+                        &mut sum_run[q],
+                    ) else {
                         non_finite[q] = true;
                         continue;
                     };
-                    let o_q = &mut o_run[q * hd..(q + 1) * hd];
-                    for (d, o_slot) in o_q.iter_mut().enumerate().take(hd) {
-                        let v_row = &qkv_s[v_base + d * n + k0..v_base + d * n + k0 + kb];
-                        let mut acc = 0.0f32;
-                        for (&sv, &vv) in s_blk.iter().zip(v_row) {
-                            acc = sv.mul_add(vv, acc);
-                        }
+                    let o_q = &mut o_run[q * s.hd..(q + 1) * s.hd];
+                    for (d, o_slot) in o_q.iter_mut().enumerate().take(s.hd) {
+                        let v_row = &qkv_s[s.v_base + d * s.n + k0..s.v_base + d * s.n + k0 + kb];
+                        let acc = s_blk.iter().zip(v_row).fold(0.0f32, |acc, (&sv, &vv)| sv.mul_add(vv, acc));
                         *o_slot = if first_block { acc } else { o_slot.mul_add(alpha, acc) };
                     }
                 }
@@ -406,18 +330,15 @@ fn area_attn_task_scalar(
                 let out_q = q_macro_off + q;
                 if !non_finite[q] {
                     let inv = 1.0 / sum_run[q];
-                    let o_q = &mut o_run[q * hd..(q + 1) * hd];
+                    let o_q = &mut o_run[q * s.hd..(q + 1) * s.hd];
                     let mut out_non_finite = !inv.is_finite();
                     for oq in o_q.iter_mut() {
-                        let v = *oq * inv;
-                        *oq = v;
-                        if !v.is_finite() {
-                            out_non_finite = true;
-                        }
+                        *oq *= inv;
+                        out_non_finite |= !oq.is_finite();
                     }
                     if !out_non_finite {
-                        for (out_row, &v) in out_rows.iter_mut().zip(o_q.iter()).take(hd) {
-                            if accumulate {
+                        for (out_row, &v) in out_rows.iter_mut().zip(o_q.iter()).take(s.hd) {
+                            if s.accumulate {
                                 out_row[out_q] += v;
                             } else {
                                 out_row[out_q] = v;
@@ -426,20 +347,7 @@ fn area_attn_task_scalar(
                         continue;
                     }
                 }
-                exact_ieee_query_fallback(
-                    qkv_s,
-                    q_base,
-                    k_base,
-                    v_base,
-                    hd,
-                    n,
-                    l,
-                    q_start + out_q,
-                    out_q,
-                    scale,
-                    accumulate,
-                    out_rows,
-                );
+                exact_ieee_query_fallback(qkv_s, s, s.q_start + out_q, out_q, out_rows);
             }
             q_macro_off += qm;
         }

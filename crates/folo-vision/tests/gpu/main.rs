@@ -156,12 +156,13 @@ fn gpu_eval_train_open_letterbox_and_in_place_concat_match_cpu() {
         let imgs: Vec<_> =
             sizes.iter().enumerate().map(|(i, &(w, h))| noisy_image(w, h, (i + k) as u32)).collect();
         let boxes: Vec<_> = imgs.iter().map(|i| Letterbox::compute(i.width, i.height, s, s, opts)).collect();
-        let want = letterbox_on_host(&imgs, &boxes).unwrap();
-        let got = letterbox_on_device(&imgs, &boxes, dev).unwrap().expect("GPU letterbox");
+        let (want, got) = (
+            letterbox_on_host(&imgs, &boxes).unwrap(),
+            letterbox_on_device(&imgs, &boxes, dev).unwrap().expect("GPU letterbox"),
+        );
         common::assert_bits_eq(&got, &want, &format!("letterbox {k}"));
     }
-    let _g = no_grad();
-    let mut mr = folo_model(2, "o2m", None);
+    let (_g, mut mr) = (no_grad(), folo_model(2, "o2m", None));
     mr.to_device(dev).unwrap();
     let pr = Predictor::new(mr, PredictConfig { imgsz: 128, ..Default::default() }).unwrap();
     let rimgs: Vec<_> = [(160, 90), (150, 84), (120, 66)]
@@ -334,7 +335,6 @@ fn repeated_detector_loads_submit_weights_without_a_forward() {
 
 #[test]
 fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
-    // CPU fallback + Precision parsing
     let p_cpu = Predictor::new_f16(folo_model(2, "o2m", Some(0.0)), PredictConfig::default()).unwrap();
     assert!(p_cpu.precision() == Precision::F32 && p_cpu.fallback().is_some_and(|w| w.contains("GPU")));
     assert_eq!(
@@ -353,13 +353,17 @@ fn f16_export_predictor_cpu_fallback_and_tensor_core_parity() {
     let f16_rt = |x: &Tensor| x.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
     {
         let (dev, _lock) = gpu16!();
-        let (src, exp) = (TestFile::new("f16-src", "m.folo"), TestFile::new("f16-exp", "m.folo"));
-        let m = folo_model(4, "o2m", Some(0.0));
+        let (src, exp, m) = (
+            TestFile::new("f16-src", "m.folo"),
+            TestFile::new("f16-exp", "m.folo"),
+            folo_model(4, "o2m", Some(0.0)),
+        );
         m.save(&src).unwrap();
         m.export(&exp, FloatDType::F16).unwrap();
-        let (m32, m16) = load_pair(&src, dev);
-        let m16_e =
-            FoloModel::from_file_for_inference(&ModelFile::open(&exp).unwrap(), dev, DType::F16).unwrap();
+        let ((m32, m16), m16_e) = (
+            load_pair(&src, dev),
+            FoloModel::from_file_for_inference(&ModelFile::open(&exp).unwrap(), dev, DType::F16).unwrap(),
+        );
         let x = Tensor::rand_uniform([2, 3, 64, 96], 0.0, 1.0, &mut Rng::seed(5)).to_device(dev).unwrap();
         assert_decode_gap(&m32, &m16, &f16_rt(&x), None, "f16 vs f32");
         let x16 = x.to_dtype(DType::F16).unwrap();

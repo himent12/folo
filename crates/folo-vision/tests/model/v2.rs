@@ -122,16 +122,10 @@ fn v2_scaling_budgets_shapes_priors_groups_and_invariants() {
 
     let m_fp = v2_model(v2_cfg("n", 4).with_fullpad(true), Some(9));
     m_fp.eval();
-    let x_fp = rand_img_tensor(1, 64, 64, 11);
-    let [p3_0, p4_0, p5_0] = {
-        let _g = no_grad();
-        m_fp.forward_features(&x_fp).unwrap()
-    };
+    let (x_fp, _g) = (rand_img_tensor(1, 64, 64, 11), no_grad());
+    let [p3_0, p4_0, p5_0] = m_fp.forward_features(&x_fp).unwrap();
     init::constant_(m_fp.neck.pad_p3.as_ref().unwrap().proj.bias.as_ref().unwrap(), 0.5).unwrap();
-    let [p3_1, p4_1, p5_1] = {
-        let _g = no_grad();
-        m_fp.forward_features(&x_fp).unwrap()
-    };
+    let [p3_1, p4_1, p5_1] = m_fp.forward_features(&x_fp).unwrap();
     assert!(f32s(&p3_0) != f32s(&p3_1) && f32s(&p4_0) == f32s(&p4_1) && f32s(&p5_0) == f32s(&p5_1));
 
     let hc = HyperContext::new(16, 4, &mut Init::new(&mut CoreRng::seed(71)));
@@ -143,7 +137,6 @@ fn v2_scaling_budgets_shapes_priors_groups_and_invariants() {
         )
         .unwrap()
     };
-    let _g = no_grad();
     let (y4, y8) = (f32s(&hc.forward(&mk(4, 4)).unwrap()), f32s(&hc.forward(&mk(8, 8)).unwrap()));
     assert!((0..16).all(|c| (y4[c * 16] - y8[c * 64]).abs() < 1e-5));
 }
@@ -300,28 +293,22 @@ fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
         (f, mean_sq(&b_o).add(&mean_sq(&c_o)).unwrap().backward().unwrap())
     };
     let ((fa, ga), (fb, gb)) = (run_head(&m_det), run_head(&m_nodet));
+    let w0 = &m_det.head.levels[0].box_branch.out.weight;
     assert!(
         ga.get(&fa[0]).is_none()
             && gb.get(&fb[0]).is_some()
-            && f32s(ga.get(&m_det.head.levels[0].box_branch.out.weight).unwrap())
-                .iter()
-                .any(|&v| v.abs() > 1e-8)
+            && f32s(ga.get(w0).unwrap()).iter().any(|&v| v.abs() > 1e-8)
+    );
+    let (bn_d, bn_n) = (
+        m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap(),
+        m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap(),
     );
     assert_eq!(
-        f32s(&m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_mean),
-        f32s(&m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_mean)
-    );
-    assert_eq!(
-        f32s(&m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_var),
-        f32s(&m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_var)
+        (f32s(&bn_d.running_mean), f32s(&bn_d.running_var)),
+        (f32s(&bn_n.running_mean), f32s(&bn_n.running_var))
     );
     m_det.head.levels[0].box_branch.eval();
-    let (_, g_frozen) = run_head(&m_det);
-    assert!(
-        f32s(g_frozen.get(&m_det.head.levels[0].box_branch.out.weight).unwrap())
-            .iter()
-            .any(|&v| v.abs() > 1e-8)
-    );
+    assert!(f32s(run_head(&m_det).1.get(w0).unwrap()).iter().any(|&v| v.abs() > 1e-8));
 }
 
 #[test]
@@ -351,33 +338,25 @@ fn grad_check_all_v2_blocks() {
     .unwrap();
     let gate = FullPadGate::new(4, 6, &mut Init::new(&mut rng)).unwrap();
     init::copy_(&gate.proj.weight, &unif(&mut rng, [6, 4], 0.4)).unwrap();
-    grad_check_with(
-        |v| nn_err(gate.forward(&v[0], &v[1])),
-        &[unif(&mut rng, [1, 6, 4, 4], 0.8), unif(&mut rng, [1, 4], 0.8)],
-        &opts,
-    )
-    .unwrap();
+    let g_in = [unif(&mut rng, [1, 6, 4, 4], 0.8), unif(&mut rng, [1, 4], 0.8)];
+    grad_check_with(|v| nn_err(gate.forward(&v[0], &v[1])), &g_in, &opts).unwrap();
     let ps = PeakSuppress::new(4, 3, &mut Init::new(&mut rng));
-    grad_check_with(
-        |v| nn_err(ps.apply(&v[0], &v[1])),
-        &[unif(&mut rng, [1, 3, 4, 4], 1.0), unif(&mut rng, [1, 4, 4, 4], 0.8)],
-        &opts,
-    )
-    .unwrap();
+    let p_in = [unif(&mut rng, [1, 3, 4, 4], 1.0), unif(&mut rng, [1, 4, 4, 4], 0.8)];
+    grad_check_with(|v| nn_err(ps.apply(&v[0], &v[1])), &p_in, &opts).unwrap();
 
-    // WS-QARepConv3x3 training-mode parameter grad check (w1x1 + gamma_id)
     let mut prng = CoreRng::seed(75);
     let rep_tr = WsQARepConv3x3::new(4, 4, &mut Init::new(&mut prng));
     let (xt, br) = (Tensor::randn([2, 4, 5, 5], 0., 0.6, &mut prng), rep_tr.branches.as_ref().unwrap());
+    let gc = GradCheck { eps: 1e-3, atol: 3e-3, rtol: 2e-2, ..Default::default() };
     grad_check_with(
         |inputs| {
             let mut copy = WsQARepConv3x3::new(4, 4, &mut Init::new(&mut CoreRng::seed(75)));
-            copy.branches.as_mut().unwrap().w1x1 = inputs[0].clone();
-            copy.branches.as_mut().unwrap().gamma_id = Some(inputs[1].clone());
+            let b = copy.branches.as_mut().unwrap();
+            (b.w1x1, b.gamma_id) = (inputs[0].clone(), Some(inputs[1].clone()));
             copy.forward(&xt).unwrap().square()?.mean_all()
         },
         &[br.w1x1.clone(), br.gamma_id.clone().unwrap()],
-        &GradCheck { eps: 1e-3, atol: 3e-3, rtol: 2e-2, ..Default::default() },
+        &gc,
     )
     .unwrap();
 }
@@ -392,8 +371,11 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
         randomize_bn_params(m, 61, (0.75, 1.35), (-0.15, 0.15));
     }
     m_gpu.to_device(gpu).unwrap();
-    let x_cpu = rand_img_tensor(2, 64, 64, 19);
-    let x_gpu = on_dev(&x_cpu, gpu);
+    let (x_cpu, x_gpu) = {
+        let x = rand_img_tensor(2, 64, 64, 19);
+        let g = on_dev(&x, gpu);
+        (x, g)
+    };
     m_cpu.fuse().unwrap();
     m_gpu.fuse().unwrap();
     assert_v2_heads_close(
@@ -465,8 +447,7 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
             (y, g, p)
         };
         assert!(
-            ga.dtype() == DType::F32
-                && ya.dtype() == DType::F32
+            (ga.dtype(), ya.dtype()) == (DType::F32, DType::F32)
                 && f32s(mean_sq_f32(&pa).backward().unwrap().get(&xl).unwrap()).iter().all(|v| v.is_finite())
         );
         hc.eval();
@@ -475,8 +456,7 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
         let (_ng, (y16, g16)) =
             (no_grad(), hc.forward_with_scene(&xl.detach().to_dtype(DType::F16).unwrap()).unwrap());
         assert!(
-            g16.dtype() == DType::F32
-                && y16.dtype() == DType::F16
+            (g16.dtype(), y16.dtype()) == (DType::F32, DType::F16)
                 && f32s(&pad.forward(&y16, &g16).unwrap().to_dtype(DType::F32).unwrap())
                     .iter()
                     .all(|v| v.is_finite())
@@ -512,22 +492,17 @@ fn lazyalign_iou_quality_loss_grad_check_and_score_fusion() {
     assert!(g.get(&box_leaf).is_none() && f32s(g.get(&iou_leaf).unwrap()).iter().any(|&v| v.abs() > 1e-6));
 
     let box_const = out.box_raw.detach();
+    let gc = GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 32, seed: 42 };
     grad_check_with(
         |v| iou_quality_loss(&v[0], &box_const, &out.anchors, &asg, out.reg_max, 1.5),
         &[iou_probe],
-        &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 32, seed: 42 },
+        &gc,
     )
     .unwrap();
 
     // Zero-fg / zero-gain / bad-input validation
-    let empty_asg = assign_batch(
-        &out.box_raw,
-        &out.cls_raw,
-        &out.anchors,
-        &[ImageTargets::default(), ImageTargets::default()],
-        &lcfg,
-    )
-    .unwrap();
+    let empty_t = [ImageTargets::default(), ImageTargets::default()];
+    let empty_asg = assign_batch(&out.box_raw, &out.cls_raw, &out.anchors, &empty_t, &lcfg).unwrap();
     let mut poison = vec![0.0f32; iou_raw.numel()];
     (poison[0], poison[1]) = (f32::NAN, f32::INFINITY);
     let iou_z = Tensor::from_vec(poison, iou_raw.shape().clone()).unwrap().requires_grad_();

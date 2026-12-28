@@ -8,12 +8,8 @@ use crate::loss::{BoxLossKind, invalid};
 const EPS: f32 = 1e-7;
 
 fn box_cols(b: &Tensor) -> Result<[Tensor; 4]> {
-    Ok([
-        b.narrow(1, 0, 1)?.squeeze(1)?,
-        b.narrow(1, 1, 1)?.squeeze(1)?,
-        b.narrow(1, 2, 1)?.squeeze(1)?,
-        b.narrow(1, 3, 1)?.squeeze(1)?,
-    ])
+    let col = |i| b.narrow(1, i, 1)?.squeeze(1);
+    Ok([col(0)?, col(1)?, col(2)?, col(3)?])
 }
 
 fn box_inter(a: &[Tensor; 4], b: &[Tensor; 4]) -> Result<Tensor> {
@@ -128,12 +124,8 @@ pub fn nwd_loss(b1: &Tensor, b2: &Tensor, c: &Tensor) -> Result<Tensor> {
     Tensor::custom_op("nwd_loss", &[b1, b2, c], Tensor::from_vec(out, [n])?.to_device(dev)?, move |g| {
         let gv = g.to_vec::<f32>()?;
         let mk_box = |sign: f64| -> Result<Tensor> {
-            let mut v = vec![0.0f32; 4 * n];
-            for i in 0..n {
-                for s in 0..4 {
-                    v[4 * i + s] = (sign * gv[i] as f64 * ga_r[i][s]) as f32;
-                }
-            }
+            let v: Vec<f32> =
+                (0..n).flat_map(|i| ga_r[i].map(|a| (sign * gv[i] as f64 * a) as f32)).collect();
             Tensor::from_vec(v, [n, 4])?.to_device(dev)
         };
         let gc = rc
@@ -345,8 +337,7 @@ fn rpiou_box_f64(a: [f64; 4], b: [f64; 4], beta: f64, kappa: f64, delta0: f64) -
         ke2_raw
     };
     if ke2_raw.is_finite() && ke2_raw < KE2_MAX {
-        let inv1 = 1.0 / (1.0 + ke2_raw);
-        let c = 0.5 * kappa * inv1 * inv1;
+        let c = 0.5 * kappa / ((1.0 + ke2_raw) * (1.0 + ke2_raw));
         for (gi, (d, den)) in g.iter_mut().zip([(dx1, dx_den), (dy1, dy_den), (dx2, dx_den), (dy2, dy_den)]) {
             if d != 0.0 {
                 *gi += c * (d / den);

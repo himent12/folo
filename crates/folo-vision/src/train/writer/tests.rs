@@ -94,6 +94,14 @@ fn canonical(mut v: Value) -> Value {
 fn ckpt_epoch(dir: &Path) -> u64 {
     folo_nn::io::ModelFile::open(dir.join("weights/last.folo")).unwrap().checkpoint().unwrap().epoch
 }
+fn sorted_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
 fn writers_in(dir: &Path) -> Vec<ThreadId> {
     WRITERS.lock().unwrap().iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, t)| *t).collect()
 }
@@ -214,12 +222,7 @@ fn failed_writes_fail_at_their_epoch_without_epoch_event() {
     check_fail("train-writer-fail", "weights/last.folo/x", 1, "epoch 1");
     let dir2 = check_fail("train-writer-fail-samples", "samples/epoch_002.json/x", 2, "epoch 2");
     assert_eq!(ckpt_epoch(&dir2), 2);
-    let mut names: Vec<_> = std::fs::read_dir(dir2.join("samples"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["epoch_001.json", "epoch_002.json"]);
+    assert_eq!(sorted_names(&dir2.join("samples")), ["epoch_001.json", "epoch_002.json"]);
 }
 
 #[test]
@@ -375,12 +378,7 @@ fn promote_best_preserves_prior_best_when_last_overwritten() {
     write_last(3.0);
     super::promote_best(&last, &best).unwrap();
     assert_eq!(read_w(&best), vec![3.0, 4.0]);
-    assert!(
-        std::fs::read_dir(&weights)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .all(|e| !e.file_name().to_string_lossy().contains(".tmp"))
-    );
+    assert!(sorted_names(&weights).iter().all(|n| !n.contains(".tmp")));
 }
 
 #[test]
@@ -391,19 +389,23 @@ fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
         ("epoch_999.folo", Some(999)),
         ("epoch_1000.folo", Some(1000)),
         ("epoch_7.folo", Some(7)),
-        ("last.folo", None),
-        ("best.folo", None),
-        ("step.folo", None),
-        ("epoch_.folo", None),
-        ("epoch_+1.folo", None),
-        ("epoch_-1.folo", None),
-        ("epoch_001.folo.tmp", None),
-        (".epoch_001.folo", None),
-        ("epoch_001.json", None),
-        ("epoch_001_extra.folo", None),
-        ("epoch_99999999999999999999.folo", None),
     ] {
         assert_eq!(super::parse_epoch_snapshot_name(name), want, "{name}");
+    }
+    for bad in [
+        "last.folo",
+        "best.folo",
+        "step.folo",
+        "epoch_.folo",
+        "epoch_+1.folo",
+        "epoch_-1.folo",
+        "epoch_001.folo.tmp",
+        ".epoch_001.folo",
+        "epoch_001.json",
+        "epoch_001_extra.folo",
+        "epoch_99999999999999999999.folo",
+    ] {
+        assert_eq!(super::parse_epoch_snapshot_name(bad), None, "{bad}");
     }
 
     let dir = TestDir::new("train-writer-prune");
@@ -423,16 +425,8 @@ fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
         std::fs::write(weights.join(f), b"x").unwrap();
     }
     super::prune_epoch_snapshots(&weights.join("epoch_1001.folo"), 2).unwrap();
-    let names = |d: &Path| {
-        let mut v: Vec<String> = std::fs::read_dir(d)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        v
-    };
     assert_eq!(
-        names(&weights),
+        sorted_names(&weights),
         [
             ".epoch_001.folo.99.tmp",
             "best.folo",
@@ -448,29 +442,34 @@ fn epoch_snapshot_name_parsing_pruning_and_tensor_filtering() {
     // Never removes the file just written even when higher-numbered snapshots already exist.
     std::fs::write(weights.join("epoch_001.folo"), b"x").unwrap();
     super::prune_epoch_snapshots(&weights.join("epoch_001.folo"), 2).unwrap();
-    assert!(weights.join("epoch_001.folo").is_file());
-    assert!(!weights.join("epoch_1000.folo").exists());
-    assert!(weights.join("epoch_1001.folo").is_file());
-
+    assert!(
+        weights.join("epoch_001.folo").is_file()
+            && !weights.join("epoch_1000.folo").exists()
+            && weights.join("epoch_1001.folo").is_file()
+    );
     // Keep = 1 leaves only the newly written snapshot among `epoch_<digits>.folo`.
     super::prune_epoch_snapshots(&weights.join("epoch_001.folo"), 1).unwrap();
-    assert!(weights.join("epoch_001.folo").is_file());
-    assert!(!weights.join("epoch_1001.folo").exists());
+    assert!(weights.join("epoch_001.folo").is_file() && !weights.join("epoch_1001.folo").exists());
 
     // Tensor filter keeps Model + non-counter Ema and drops all training-only namespaces.
     let z = || folo_core::Tensor::from_slice(&[1.0_f32], [1]).unwrap();
-    let filtered = super::super::checkpoint::filter_weights_snapshot_tensors(vec![
-        ("backbone.stem.conv.weight".into(), z()),
-        ("ema.backbone.stem.conv.weight".into(), z()),
-        ("ema.__updates".into(), z()),
-        ("ema.__custom".into(), z()),
-        ("optim.backbone.stem.conv.weight.momentum_buffer".into(), z()),
-        ("optim.__step".into(), z()),
-        ("sched.__step".into(), z()),
-        ("distill_adapter.cwd.p3.weight".into(), z()),
-        ("aux_head.box.p3.out.weight".into(), z()),
-        ("__reserved".into(), z()),
-    ]);
-    let kept: Vec<&str> = filtered.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(kept, ["backbone.stem.conv.weight", "ema.backbone.stem.conv.weight"]);
+    let names = [
+        "backbone.stem.conv.weight",
+        "ema.backbone.stem.conv.weight",
+        "ema.__updates",
+        "ema.__custom",
+        "optim.backbone.stem.conv.weight.momentum_buffer",
+        "optim.__step",
+        "sched.__step",
+        "distill_adapter.cwd.p3.weight",
+        "aux_head.box.p3.out.weight",
+        "__reserved",
+    ];
+    let filtered = super::super::checkpoint::filter_weights_snapshot_tensors(
+        names.into_iter().map(|n| (n.into(), z())).collect(),
+    );
+    assert_eq!(
+        filtered.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["backbone.stem.conv.weight", "ema.backbone.stem.conv.weight"]
+    );
 }

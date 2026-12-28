@@ -31,19 +31,19 @@ pub(crate) fn copy_named_tensors(
                 s.name, d.name
             )));
         }
-        if to_cpu_f32 {
+        let src_t = if to_cpu_f32 {
             let cpu = if s.tensor.device().is_cpu() {
                 s.tensor.clone()
             } else {
                 s.tensor.to_device(Device::Cpu)?
             };
-            let f32_t = if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32)? };
-            d.tensor.copy_from(&f32_t)?;
+            if cpu.dtype() == DType::F32 { cpu } else { cpu.to_dtype(DType::F32)? }
         } else if d.tensor.device() != s.tensor.device() {
-            d.tensor.copy_from(&s.tensor.to_device(d.tensor.device())?)?;
+            s.tensor.to_device(d.tensor.device())?
         } else {
-            d.tensor.copy_from(&s.tensor)?;
-        }
+            s.tensor.clone()
+        };
+        d.tensor.copy_from(&src_t)?;
     }
     Ok(())
 }
@@ -159,22 +159,18 @@ macro_rules! impl_detector_common {
             pub fn config(&self) -> &$cfg {
                 &self.config
             }
-
             /// Architecture identifier (`folo.arch`, e.g. `"folo-n"` or `"folo2-n"`).
             pub fn arch(&self) -> String {
                 format!("{}-{}", $prefix, self.config.scale)
             }
-
             /// Number of detection classes.
             pub fn num_classes(&self) -> usize {
                 self.config.num_classes
             }
-
             /// Class names (`folo.classes`), index = class id.
             pub fn classes(&self) -> &[String] {
                 &self.classes
             }
-
             /// Set class names (`folo.classes`); must match `num_classes`.
             pub fn set_classes(&mut self, classes: Vec<String>) -> folo_nn::Result<()> {
                 if classes.len() != self.config.num_classes {
@@ -187,44 +183,36 @@ macro_rules! impl_detector_common {
                 self.classes = classes;
                 Ok(())
             }
-
             /// Default training / inference image size recorded in weight files (`folo.imgsz`).
             pub fn imgsz(&self) -> u32 {
                 self.imgsz
             }
-
             /// Set the image size recorded in weight files (`folo.imgsz`).
             pub fn set_imgsz(&mut self, imgsz: u32) {
                 self.imgsz = imgsz;
             }
-
             /// True when this detector comes from a known published COCO checkpoint or carries `folo.coco_fit = "true"`.
             pub fn coco_fit(&self) -> bool {
                 self.coco_fit.load(std::sync::atomic::Ordering::Relaxed)
             }
-
             /// Mark whether COCO-fitted post-processing (`dfl-rank`, `refine_edges`) applies to this detector.
             pub fn set_coco_fit(&mut self, coco_fit: bool) {
                 *self.coco_fit.get_mut() = coco_fit;
             }
-
             /// Anchors for an `h × w` input (MODEL.md §6.2).
             pub fn anchors(&self, h: usize, w: usize) -> crate::decode::Anchors {
                 let mut anchors = crate::decode::make_anchors(h as u32, w as u32, &self.config.strides, 0.5);
                 anchors.dfl_margin = self.config.dfl_margin;
                 anchors
             }
-
             /// Active evaluation head mode (`O2m` or `O2o`).
             pub fn head_mode(&self) -> crate::model::HeadMode {
                 self.head_mode
             }
-
             /// True once `fuse()` has folded BatchNorms (and v2 `WS-QARepConv3x3` branches).
             pub fn is_fused(&self) -> bool {
                 self.fused
             }
-
             /// Fold every BatchNorm (and v2 `WS-QARepConv3x3` branches) into dense convs in place and switch to
             /// eval mode. Idempotent.
             pub fn fuse(&mut self) -> folo_nn::Result<()> {
@@ -238,19 +226,16 @@ macro_rules! impl_detector_common {
                 self.fused = true;
                 Ok(())
             }
-
             /// Device holding the model weights.
             pub fn device(&self) -> folo_core::Device {
                 let $s = self;
                 ($weight).device()
             }
-
             /// Floating dtype of the model weights (`F32` or `F16`).
             pub fn dtype(&self) -> folo_core::DType {
                 let $s = self;
                 ($weight).dtype()
             }
-
             /// Move every weight and BatchNorm buffer to `device` in place (folo-nn's [`folo_nn::Module::to_device`]):
             /// tensor identities, names, `requires_grad` and the train/eval and fused state are kept, so an optimizer
             /// or EMA built over this model stays valid. Inputs must be on the same device; `forward` then runs
@@ -269,7 +254,6 @@ macro_rules! impl_detector_common {
             pub fn to_device(&mut self, device: folo_core::Device) -> folo_nn::Result<()> {
                 folo_nn::Module::to_device(self, device)
             }
-
             /// Cast all floating weights and buffers to `dtype` in place; converting away from `F32` clears any
             /// attached int8 plan.
             pub fn to_dtype(&mut self, dtype: folo_core::DType) -> folo_nn::Result<()> {
@@ -279,42 +263,34 @@ macro_rules! impl_detector_common {
                 }
                 Ok(())
             }
-
             /// Active, non-invalidated int8 plan (requires `F32` weights and matching recorded fingerprint if any).
             pub(crate) fn active_int8(&self) -> Option<&std::sync::Arc<crate::model::quant::Int8Plan>> {
                 crate::model::active_int8_plan(self, self.dtype(), &self.int8)
             }
-
             /// The calibration of the active int8 plan, if enabled and not invalidated.
             pub fn int8(&self) -> Option<&crate::model::quant::Calibration> {
                 self.active_int8().map(|p| p.calibration())
             }
-
             /// Enable or disable recorded GPU forwards ([`folo_gpu::ForwardPlans`]).
             pub fn set_forward_plans(&self, on: bool) {
                 self.plans.set_enabled(on);
             }
-
             /// Cap the number of cached GPU forward plans for this model (`None` uses the context limit).
             pub fn set_forward_plan_limit(&self, limit: Option<usize>) {
                 self.plans.set_max_plans(limit);
             }
-
             /// Active per-model GPU forward plan cap (`None` uses the context limit).
             pub fn forward_plan_limit(&self) -> Option<usize> {
                 self.plans.max_plans()
             }
-
             /// Number of GPU forwards or candidate-first passes answered from a recorded plan so far.
             pub fn plan_replays(&self) -> u64 {
                 self.plans.replays()
             }
-
             /// Why the last recording of this model's forward did not become a plan.
             pub fn plan_refusal(&self) -> Option<String> {
                 self.plans.refusal()
             }
-
             /// Cheap O(1) pre-check indicating whether direct `u8` RGB0 stem execution is configured.
             #[inline]
             pub(crate) fn has_int8_u8_stem(&self) -> bool {
@@ -327,7 +303,6 @@ macro_rules! impl_detector_common {
                     $stem_name,
                 )
             }
-
             /// Active int8 plan when CPU direct `u8` stem inference applies (validating the weight stamp once).
             pub(crate) fn int8_u8_stem_plan(&self) -> Option<std::sync::Arc<crate::model::quant::Int8Plan>> {
                 crate::model::u8_stem_plan(
@@ -340,7 +315,6 @@ macro_rules! impl_detector_common {
                     $stem_name,
                 )
             }
-
             /// [`Self::forward`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
             pub fn forward_with_pyramid(
                 &self,
@@ -348,7 +322,6 @@ macro_rules! impl_detector_common {
             ) -> folo_nn::Result<($out, [folo_core::Tensor; 3])> {
                 self.forward_head_with_pyramid(x, self.head_mode)
             }
-
             /// Candidate-first prediction (MODEL.md §9.5) of `[B, in_channels, H, W]` with [`Self::head_mode`].
             pub fn predict_candidates(
                 &self,
@@ -377,7 +350,6 @@ macro_rules! impl_detector_common {
                     self.predict_candidates_from_features(feats, x.dims()[0], nms)
                 })
             }
-
             /// Candidate-first prediction reading a pre-packed `[b, h, w]` `u32` `[R, G, B, 0]` canvas directly
             /// into the int8 `u8` stem using an already-validated [`crate::model::quant::Int8Plan`].
             pub(crate) fn predict_candidates_rgb0_u8_with_plan(
@@ -408,7 +380,6 @@ macro_rules! impl_detector_common {
                     self.predict_candidates_from_features(feats, b, nms)
                 })
             }
-
             /// Post-process one image's candidates from [`Self::predict_candidates`] with [`Self::head_mode`].
             pub fn finish_candidates(
                 &self,
@@ -417,27 +388,33 @@ macro_rules! impl_detector_common {
             ) -> Vec<crate::nms::Detection> {
                 c.finish(self.head_mode, nms)
             }
-
             /// Which DFL side statistics `nms` needs on this model's branch (`o2m` only).
             pub(super) fn dfl_wants(&self, nms: &crate::nms::NmsConfig) -> crate::model::predict::DflWants {
                 crate::model::predict::DflWants::for_mode(self.head_mode, nms)
             }
-
             /// Whether the post-process of `nms` needs each candidate's anchor stride (`o2m` head).
             pub(super) fn wants_strides(&self, nms: &crate::nms::NmsConfig) -> bool {
                 crate::model::predict::DflWants::wants_strides(self.head_mode, nms)
             }
-
             /// Validate the batch and spatial dimensions for the detector backbone.
             pub(super) fn check_hw(&self, b: usize, h: usize, w: usize) -> folo_nn::Result<()> {
-                let s = self.strides()[2] as usize;
-                crate::model::check_model_hw($fwd_label, self.config.in_channels, s, b, h, w)
+                crate::model::check_model_hw(
+                    $fwd_label,
+                    self.config.in_channels,
+                    self.strides()[2] as usize,
+                    b,
+                    h,
+                    w,
+                )
             }
-
             /// Check the input shape and channels before the forward pass.
             pub(super) fn check_input(&self, x: &folo_core::Tensor) -> folo_nn::Result<(usize, usize)> {
-                let s = self.strides()[2] as usize;
-                crate::model::check_model_input($fwd_label, self.config.in_channels, s, x)
+                crate::model::check_model_input(
+                    $fwd_label,
+                    self.config.in_channels,
+                    self.strides()[2] as usize,
+                    x,
+                )
             }
         }
 
@@ -447,7 +424,6 @@ macro_rules! impl_detector_common {
                 f("neck", &self.neck);
                 f("head", &self.head);
             }
-
             fn mode(&self) -> Option<&folo_nn::Mode> {
                 Some(&self.mode)
             }
