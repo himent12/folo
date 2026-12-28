@@ -961,6 +961,10 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `keep_last_epochs` | 0 | opt-in rolling retention count in `0..=100` (`0` disables, omitted from serialized config); when `> 0`, writes unfused `weights/epoch_NNN.folo` snapshots (`folo.kind = "weights"`, `folo.fused = "false"`, 1-based `folo.epoch`, epoch `folo.metrics`, live + optional `ema.*` weights, excluding `ema.__*` / `optim.*` / `sched.*` / `distill_adapter.*` / `aux_head.*`) off the training thread from the already-downloaded host checkpoint tensors and prunes older `epoch_<digits>.folo` snapshots for SWA model soups (§8.7) |
 | `repeat_factor_t` | 0.0 | opt-in class-balanced Repeat-Factor Sampling threshold `t ∈ [0.0, 1.0]` (Gupta et al. 2019; `0` disables with zero overhead and is omitted from serialized config); oversamples images containing rare classes (`r_c = max(1, sqrt(t / f_c))`, `r_i = max_{c ∈ i} r_c`) inside the training `DataLoader` with a constant per-epoch sample count so `batches_per_epoch`, LR schedules, and `--resume` stay exact (docs/DATA.md) |
 
+When `--weights` matches the target detector's family and scale, the trainer inherits the source BatchNorm
+epsilon (`bn_eps`), even if the class count changes. This keeps the same denominator `√(running_var + ε)`
+when folding transferred layers for evaluation. BatchNorm momentum keeps its training default of `0.03`.
+
 ### 8.2 Optimizer and parameter groups
 Three base groups, assigned by tensor name (when `backbone_lr_scale != 1.0`, each group that contains `backbone.*`
 parameters is split to emit a matching `<group>.backbone` group at `base_lr · backbone_lr_scale`, leaving head-only

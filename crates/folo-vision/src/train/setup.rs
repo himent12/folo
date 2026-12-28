@@ -165,12 +165,14 @@ impl Trainer {
                 }
             }
         }
-        let v2_mc = opened.as_ref().and_then(|(_, file)| {
+        let transfer_mc = opened.as_ref().and_then(|(_, file)| {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
-            (cfg.is_v2() && src.is_v2() && src.scale == scale).then(|| {
-                let mut mc = ModelConfig::new_v2_spec(scale, data.classes.len(), src.spec).ok()?;
-                mc = ModelConfig {
-                    head: cfg.head.as_str().into(),
+            if cfg.is_v2() != src.is_v2() || src.scale != scale {
+                return None;
+            }
+            let nc = data.classes.len();
+            let mut mc = if src.is_v2() {
+                let mut mc = ModelConfig {
                     iou_head: src.iou_head,
                     spd_stem: src.spd_stem,
                     plus: src.plus,
@@ -182,13 +184,19 @@ impl Trainer {
                     area_attn: src.area_attn,
                     aifi_layers: src.aifi_layers,
                     fdr_cls_ctx: src.fdr_cls_ctx,
-                    ..mc
+                    ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
                 };
                 apply_v2_overrides(&cfg, &mut mc);
-                Some(mc)
-            })?
+                mc
+            } else {
+                ModelConfig::new(scale, nc).ok()?
+            };
+            mc.head = cfg.head.as_str().into();
+            // Folding uses running_var + epsilon, so copying the tensors alone can change predictions.
+            mc.bn_eps = src.bn_eps;
+            Some(mc)
         });
-        let mut t = Self::build(cfg, data, opts, None, v2_mc.as_ref())?;
+        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref())?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), weights.is_none());
         if let Some((w, file)) = opened {
             let (report, class_report) = t.model.transfer_from_with_options(
