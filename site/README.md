@@ -1,8 +1,7 @@
 # FOLO docs site
 
-A static documentation site generated from the repository's Markdown: `docs/*.md` and `README.md` (the landing page).
-The Markdown stays the single source of truth; nothing here is copied by hand, and the
-site is rebuilt from it on every build. It is not deployed anywhere yet: build it and serve it locally.
+The static documentation site builds from the repository’s Markdown. [HOME.md](../docs/HOME.md) supplies the
+landing page. The [root README](../README.md) appears under **Overview** at `overview/`. Build and serve it locally.
 
 ```sh
 cd site
@@ -37,22 +36,22 @@ benchmark guide. It follows the system theme, uses local fonts and works without
 The link to the full [methodology](../docs/BENCHMARKS.md#current-detector-downloads) opens GitHub.
 
 ## What it does
-- **Pages.** Every `docs/*.md` becomes a page at `<name>/` (`docs/AGENT_COOKBOOK.md` → `agent-cookbook/`). The sidebar
+- **Pages.** Each guide under `docs/` gets a page at `<name>/` (`docs/AGENT_COOKBOOK.md` → `agent-cookbook/`). The sidebar
   groups and labels are in `scripts/config.ts` (`NAV`); a doc missing from `NAV` fails the build.
 - **Landing page.** The generator uses the title, opening paragraph, example paragraph and standalone image in
-  `README.md` for the hero. Keep them in that order. It also uses the highlights,
+  `docs/HOME.md` for the hero. Keep them in that order. It also uses the highlights,
   "Why FOLO: the numbers" (from docs/BENCHMARKS.md and docs/OMNI.md), "World models" (docs/WORLD.md),
   the quickstart, Studio and Desktop with the first screenshot in each section, agent setup, the docs index
-  (with the README's docs table as blurbs) and project status.
-  Renaming one of those README headings fails the build rather than silently dropping a section.
+  (with blurbs from the Docs table) and project status.
+  Renaming a required heading in `docs/HOME.md` fails the build.
 - **Links.** Relative links are written for GitHub (`../docs/CLI.md#onnx-export`). The generator resolves each one
   against the repository: a page becomes its site URL and its `#anchor` is checked against that page's headings
   (GitHub-style ids, github-slugger); any other existing file or folder links to GitHub; anything else is an error.
   Plain mentions of a page in prose or inline code (`docs/MODEL.md`) become links too. Path case is checked exactly,
   so a link that only works on Windows fails here as well.
-- **Images per theme.** A `<picture>` with a dark `<source>` and a light `<img>` (how the README's charts and logo
+- **Images per theme.** A `<picture>` with a dark `<source>` and a light `<img>` (how the charts and logo
   follow GitHub's theme) becomes one image per theme, shown by the site's own theme, so the switch in the top bar
-  changes the charts too. The README figures include a narrow source for screens up to 639 px wide.
+  changes the charts too. The charts include a narrow source for screens up to 639 px wide.
   The browser picks that size within each theme, even when the site overrides the system theme.
 - **Detector comparisons.** [The benchmark guide](../docs/BENCHMARKS.md#compare-detectors) and
   the expandable download comparison on the landing page show a plot and a sortable data table.
@@ -97,7 +96,7 @@ scripts/generate.ts   Markdown -> .gen/ (pages, search.json, llms*.txt, media); 
 scripts/markdown.ts   markdown-it setup: heading ids, highlighting, copy buttons, tables, status markers
 scripts/links.ts      link and image resolution and checking
 scripts/media.ts      intrinsic image sizes (PNG, JPEG, WebP), so every <img> gets width and height
-scripts/landing.ts    the landing page from README.md
+scripts/landing.ts    the landing page from docs/HOME.md
 scripts/layout.ts     the HTML shell (top bar, sidebar, table of contents, search dialog)
 scripts/tokens.ts     design/tokens.json -> CSS variables and @font-face rules
 scripts/check.ts      `npm run check`
@@ -119,7 +118,7 @@ the `folo-detectors` artifact on pushes to `main`.
    paragraph the page description. Links are relative, GitHub-style, with the exact path case.
 2. Add it to `NAV` in `scripts/config.ts` under the right group with a short sidebar label; the build fails while a
    doc is missing from `NAV`.
-3. Link it from the Docs table of the root `README.md` (the landing page's docs index) and from `docs/README.md`,
+3. Link it from the Docs table in `docs/HOME.md` (the landing page's docs index) and from `docs/README.md`,
    the docs grouped by task, and give it its entry in `llms.txt`.
 4. Run `npm run check` here: it fails on a broken link, anchor or image.
 

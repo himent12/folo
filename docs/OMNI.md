@@ -2189,7 +2189,7 @@ All tables below are verified measurements from **NVIDIA GeForce RTX 4080 SUPER*
 [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
 At four steps ahead, `folo-omni-n` reached 0.9518 mAP@0.50 on Arena and 0.9400 on Breakout.
-By step sixteen those scores had fallen to 0.4713 and 0.7105. The [README](../README.md#forecasting-objects-with-folo-omni)
+By step sixteen those scores had fallen to 0.4713 and 0.7105. The [forecast overview](HOME.md#forecasting-objects-with-folo-omni)
 summarizes the occlusion tests alongside these forecasts.
 
 <p align="center">

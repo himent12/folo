@@ -51,7 +51,10 @@ export async function generate({ write }: { write: boolean }): Promise<Generated
     if (seenSlugs.has(slug) || seenKeys.has(key)) problems.push(`${src} collides on site output "${slug || 'index'}" with another page`);
     seenSlugs.add(slug); seenKeys.add(key); validNav.push(entry);
   }
-  for (const f of readdirSync(resolve(REPO_DIR, 'docs'))) if (f.endsWith('.md') && !seenNav.has(`docs/${f}`)) problems.push(`docs/${f} is not in the site navigation (site/scripts/config.ts, NAV)`);
+  for (const f of readdirSync(resolve(REPO_DIR, 'docs'))) {
+    const src = `docs/${f}`;
+    if (f.endsWith('.md') && src !== LANDING_SRC && !seenNav.has(src)) problems.push(`${src} is not in the site navigation (site/scripts/config.ts, NAV)`);
+  }
 
   const pages = new Map<string, Page>();
   const parse = (src: string, group: string, label: string) => {

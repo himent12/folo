@@ -93,11 +93,15 @@ for (const [size, threads] of [['n', 8], ['s', 20]]) {
 }
 
 const readme = markdown('README.md').split('\n');
+const home = markdown('docs/HOME.md').split('\n');
 for (const row of foloRows) {
   const name = `[\`${row.model}\`](https://github.com/himent12/folo/releases/download/models-v2/${row.model}.folo)`;
+  const label = row.model === 'folo-n' ? 'Nano' : 'Small';
+  ok(readme.includes(tableRow(`${label} (\`${row.model}\`)`, (row.bytes / 1e6).toFixed(2) + ' MB',
+    row.edges[0].toFixed(2), cpu.measurements[row.model + '/edges'].median_ms.toFixed(2) + ' ms')), row.model + ': check README download, score and CPU time');
   for (const mode of ['edges', 'rank']) {
     const key = row.model + '/' + mode;
-    ok(readme.includes(tableRow(name, mode === 'edges' ? 'On' : 'Off', row[mode][0].toFixed(2), cpu.measurements[key].median_ms.toFixed(2))), key + ': check README score and CPU time');
+    ok(home.includes(tableRow(name, mode === 'edges' ? 'On' : 'Off', row[mode][0].toFixed(2), cpu.measurements[key].median_ms.toFixed(2))), key + ': check docs/HOME.md score and CPU time');
   }
 }
 

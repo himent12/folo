@@ -10,7 +10,7 @@ export const DIST_DIR = resolve(SITE_DIR, 'dist');
 export const REPO_URL = 'https://github.com/himent12/folo';
 export const BLOB_URL = `${REPO_URL}/blob/main`;
 export const TREE_URL = `${REPO_URL}/tree/main`;
-export const LANDING_SRC = 'README.md';
+export const LANDING_SRC = 'docs/HOME.md';
 export const LLMS_SRC = 'llms.txt';
 
 export interface NavPage { src: string; label: string }
@@ -19,7 +19,7 @@ export interface NavGroup { title: string; pages: NavPage[] }
 const nav = (title: string, pages: [string, string][]): NavGroup => ({ title, pages: pages.map(([src, label]) => ({ src, label })) });
 
 export const NAV: NavGroup[] = [
-  nav('Get started', [['docs/QUICKSTART.md', 'Quickstart'], ['docs/CLI.md', 'CLI'], ['docs/AGENT_COOKBOOK.md', 'Agent cookbook']]),
+  nav('Get started', [['README.md', 'Overview'], ['docs/QUICKSTART.md', 'Quickstart'], ['docs/CLI.md', 'CLI'], ['docs/AGENT_COOKBOOK.md', 'Agent cookbook']]),
   nav('Guides', [['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks']]),
   nav('Reference', [
     ['docs/API.md', 'HTTP API'], ['docs/MCP.md', 'MCP server'], ['docs/SERVER.md', 'Server internals'],
@@ -37,6 +37,7 @@ export const NAV: NavGroup[] = [
 
 export function slugFor(src: string): string {
   if (src === LANDING_SRC) return '';
+  if (src === 'README.md') return 'overview/';
   const doc = /^docs\/([^/]+)\.md$/.exec(src);
   if (doc) return `${doc[1].toLowerCase().replace(/_/g, '-')}/`;
   throw new Error(`no URL scheme for ${src}`);

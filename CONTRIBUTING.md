@@ -13,7 +13,7 @@ Bug reports, measurements on other hardware and pull requests are all welcome. T
 - `tools/`, `scripts/`, `site/`, `design/`: CI helpers, the build and install scripts, the docs site, the shared
   design tokens.
 
-The [README's map](README.md#architecture-at-a-glance) links every folder's README, and
+The [repository map](docs/ARCHITECTURE.md#repository-map) links to each folder’s guide, and
 [crates/README.md](crates/README.md) lists the crates in dependency order. To find the files a change touches, use
 the "Where do I change ...?" table in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); [docs/README.md](docs/README.md)
 lists every doc by what it answers.
