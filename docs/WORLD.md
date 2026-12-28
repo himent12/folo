@@ -1302,8 +1302,10 @@ share each Philox noise draw and receive different actions at each step.
 
 Euler uses four steps without guidance. Midpoint uses one step with guidance 1.8 and
 `tau = 0.12`. Both fit 16 conditioning rows. Each process times seven synchronized
-rounds of eight steps after warmup. The timer includes noise generation, action upload,
-ODE integration, both heads and state updates. It excludes reset, hashing and downloads.
+rounds of eight steps after warmup. Each round synchronizes before the first step and
+after the eighth, so host work can overlap GPU execution. The table reports amortized
+milliseconds per batch step, including noise generation, action upload, ODE integration,
+both heads and state updates. It excludes reset, hashing and downloads.
 
 The control uses `c587e162e`. Each time is the median of four process medians in milliseconds
 on a shared Windows RTX 4080 SUPER (Vulkan, Rust 1.100.0). The four pairs alternate which

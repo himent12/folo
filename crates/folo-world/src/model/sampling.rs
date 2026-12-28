@@ -44,6 +44,8 @@ struct ConditionGrid {
 
 impl ConditionGrid {
     fn rows(&self, stage: usize, x: &Tensor) -> Result<Tensor> {
+        #[cfg(test)]
+        tests::GRID_ROWS.set(self.cond.dims()[0]);
         Ok(x.narrow(0, stage * self.lanes, self.lanes)?)
     }
 
@@ -305,6 +307,7 @@ impl<'a> VelocityRequest<'a> {
             return embed.forward(self.t, self.tau, self.action, batch);
         };
         if let Some(schedule) = cache.batch_schedule.take() {
+            debug_assert!(!self.null, "the conditioned branch builds the grid first");
             cache.grid = Some(ConditionGrid::new(
                 embed,
                 &schedule.times,
@@ -386,12 +389,13 @@ mod tests {
         sample_next_frame_from_noise,
     };
     use folo_core::{no_grad, rng::Rng};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     // Observe real native outputs on the calling test thread only. A full-forward
     // fallback produces no events, so equality alone cannot mask lost reuse.
     type Calls = Vec<(bool, bool, bool)>;
     thread_local!(static CALLS: RefCell<Option<Calls>> = const { RefCell::new(None) });
+    thread_local!(pub(super) static GRID_ROWS: Cell<usize> = const { Cell::new(0) });
 
     pub(super) fn record(null: bool, out: &VelocityOutput) {
         CALLS.with_borrow_mut(|calls| {
@@ -453,6 +457,39 @@ mod tests {
                 }
             }
             assert_eq!(grid.films.len(), layers.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_sampler_reads_the_batched_grid_only_within_budget() -> Result<()> {
+        use folo_nn::Module;
+        let Some(dev) = folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            .and_then(|_| folo_gpu::init().ok())
+        else {
+            return Ok(());
+        };
+        let _guard = no_grad();
+        let cfg = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [8, 8],
+            2,
+            WorldActionConfig::Discrete { num_actions: 3 },
+        );
+        let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(34))?;
+        model.to_device(dev)?;
+        model.eval();
+        let sample = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.7);
+        // Four times × two CFG branches × B gives 16 rows, then 24.
+        for (b, expected) in [(2, 16), (3, 0)] {
+            let ctx = Tensor::zeros([b, 6, 8, 8]).to_device(dev)?;
+            let z0 = Tensor::zeros([b, 3, 8, 8]).to_device(dev)?;
+            let action = Tensor::from_slice(&[1u32, 2, 0][..b], [b])?.to_device(dev)?;
+            GRID_ROWS.set(0);
+            sample_next_frame_from_noise(&model, &ctx, &action, &z0, &sample)?;
+            assert_eq!(GRID_ROWS.take(), expected, "batch {b}");
         }
         Ok(())
     }

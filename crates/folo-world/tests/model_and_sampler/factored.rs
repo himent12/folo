@@ -143,19 +143,23 @@ fn gpu_batched_conditioning_keeps_serial_guidance_and_replays_new_histories() {
     let Some(dev) = gpu() else { return };
     let mut rng = Rng::seed(67);
     for &dt in gpu_dtypes(dev) {
-        // Two independent samples must never select the single-stream paired path.
+        // The same guided solve packs at B=2 (16 rows) and falls back at B=3 (24 rows).
         let mut spec = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
         spec.base.action = WorldActionConfig::Continuous { dim: 2 };
-        check_gpu_grid(
-            dit_raw(spec, 24),
-            dev,
-            std::array::from_fn(|_| Tensor::randn([2, 2, 2], 0., 0.4, &mut rng).to_dtype(dt).unwrap()),
-            SampleConfig::new(OdeSolver::Midpoint, 2)
-                .with_cfg_scale(1.7)
-                .with_context_noise_level(0.12)
-                .with_schedule(TimeSchedule::Shifted(1.7)),
-            dt,
-        );
+        for batch in [2, 3] {
+            check_gpu_grid(
+                dit_raw(spec.clone(), 24),
+                dev,
+                std::array::from_fn(|_| {
+                    Tensor::randn([batch, 2, 2], 0., 0.4, &mut rng).to_dtype(dt).unwrap()
+                }),
+                SampleConfig::new(OdeSolver::Midpoint, 2)
+                    .with_cfg_scale(1.7)
+                    .with_context_noise_level(0.12)
+                    .with_schedule(TimeSchedule::Shifted(1.7)),
+                dt,
+            );
+        }
         check_gpu_grid(
             flow_raw(tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true), 33),
             dev,
