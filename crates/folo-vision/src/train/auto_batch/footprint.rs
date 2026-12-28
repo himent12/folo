@@ -149,7 +149,9 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         (None, Some(arch)) => Some(model_config_for(arch, req.num_classes, req.teacher_head)?),
         _ => None,
     };
-    let teacher = req.teacher_config.as_ref().or(fallback.as_ref());
+    // A standalone caller can supply just the primary teacher's shape and a parameter count.
+    let primary = req.cross_kd_teacher_config.as_ref().filter(|_| req.distill_cross_kd);
+    let teacher = req.teacher_config.as_ref().or(fallback.as_ref()).or(primary);
     if teacher.is_some() || req.teacher_params.is_some() {
         let t_elem = if req.amp { 2 } else { 4 };
         let t_stats = teacher.map(|tc| analyze_model(tc, imgsz, req.amp, false)).transpose()?;
@@ -184,12 +186,9 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         }
     }
     if req.distill_cross_kd {
-        let tc = teacher
-            .map(|tc| req.cross_kd_teacher_config.as_ref().unwrap_or(tc))
-            .filter(|tc| tc.is_v2())
-            .ok_or_else(|| {
-                Error::Config("auto_batch: CrossKD requires a FOLO v2 teacher architecture or config".into())
-            })?;
+        let tc = primary.or(teacher).filter(|tc| tc.is_v2()).ok_or_else(|| {
+            Error::Config("auto_batch: CrossKD requires a FOLO v2 teacher architecture or config".into())
+        })?;
         let cross = analyze_cross_kd(st.cross_widths, &FoloV2Config::from_model_config(tc)?, imgsz, req.amp);
         fixed = add(fixed, trainable_fixed_bytes(req.optimizer, cross.params, cross.conv_weight_params, 0));
         if req.amp {
@@ -577,7 +576,7 @@ fn analyze_cross_kd((sb, sc): (usize, usize), teacher: &FoloV2Config, imgsz: usi
     for (cs, ct, logits) in [(sb, t.c_box, 4 * teacher.reg_max), (sc, t.c_cls, teacher.num_classes)] {
         for h in [imgsz / 8, imgsz / 16, imgsz / 32] {
             // DistillAdapters creates BOTH triples if either width differs. Only these
-            // convolutions need parameter gradients, optimizer state and split-K scratch.
+            // convolutions need parameter gradients, optimizer state and split-K weight-gradient scratch.
             if adapted {
                 cross.conv2d_bias(cs, ct, 1, h);
             }

@@ -393,6 +393,8 @@ Resuming requires the saved group size. Using the model as starting weights perm
   includes these six projections, their gradients, optimizer state and convolution scratch. Matching widths
   need only the extra graph. Standalone probes should supply the resolved student and teacher configs, including
   the primary teacher in `cross_kd_teacher_config` if a different ensemble member sets the forward budget.
+  When CrossKD is enabled and neither `teacher_config` nor `teacher_arch` is set, the primary config
+  also supplies the forward shape. A parameter count alone cannot specify the head widths.
 - **Mixed precision** (`amp`, MODEL.md §8.8; GPU tensor cores only, else `not_supported`): the forward under
   `autocast` (f16 convs and products on tensor cores), the loss in f32 on f32 copies of the head, backward of the loss
   times folo-nn's `GradScaler` scale, and at the end of a window two-phase unscale, clip and overflow checking

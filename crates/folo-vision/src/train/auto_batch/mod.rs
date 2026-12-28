@@ -78,6 +78,7 @@ pub struct AutoBatchRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distill_cross_kd: bool,
     /// Primary teacher for CrossKD when an ensemble's largest teacher supplies `teacher_config`.
+    /// Also supplies the ordinary teacher shape if CrossKD is enabled and no other shape is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_kd_teacher_config: Option<folo_nn::io::ModelConfig>,
     /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.

@@ -333,6 +333,29 @@ fn cross_kd_adapters_follow_student_taps_and_only_replay_the_frozen_tail() {
 }
 
 #[test]
+fn cross_kd_primary_alone_supplies_the_forward_and_tail_shapes() {
+    let primary = ModelConfig::new_v2("s", 80).unwrap();
+    let mut req = base_auto_batch_req("folo2-n");
+    for params in [None, Some(50_000_000)] {
+        req.teacher_params = params;
+        let mut standalone = req.clone();
+        standalone.cross_kd_teacher_config = Some(primary.clone());
+        assert_eq!(
+            estimate_training_footprint(&standalone).unwrap(),
+            estimate_training_footprint(&req).unwrap()
+        );
+        let explicit = req.clone().with_teacher_config(primary.clone());
+        let base = estimate_training_footprint(&explicit).unwrap();
+        let cross = estimate_training_footprint(&standalone.with_distill_cross_kd(true)).unwrap();
+        assert_eq!(cross, estimate_training_footprint(&explicit.with_distill_cross_kd(true)).unwrap());
+        // 640px, F32, equal tap widths. Per anchor count 5 tap/tail maps, 5 logit/loss
+        // buffers and one GT verification weight, plus the planner's 25% pool allowance.
+        let floats = 5 * (32 + 64) + 5 * (4 * 16 + 80) + 1;
+        assert_eq!(cross.per_sample_bytes - base.per_sample_bytes, 8400 * floats * 4 * 5 / 4);
+    }
+}
+
+#[test]
 fn cross_kd_uses_primary_teacher_even_when_the_largest_is_v1() {
     let mut req = base_auto_batch_req("folo2-n").with_distill_cross_kd(true);
     req.teacher_params = Some(50_000_000);
