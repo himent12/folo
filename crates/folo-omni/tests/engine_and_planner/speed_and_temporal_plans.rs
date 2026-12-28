@@ -176,6 +176,39 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     }
 }
 
+// The 256px overflow case produces over 1,300 boxes. Adjacent scores can trade places by a few
+// f32 rounding units between GPU paths. Keep the score order and consume each reference box once.
+fn assert_overflow_dets(got: &[Detection], want: &[Detection]) {
+    assert_eq!(got.len(), want.len());
+    for dets in [got, want] {
+        assert!(dets.windows(2).all(|pair| pair[0].score >= pair[1].score));
+    }
+    let mut remaining = want.to_vec();
+    for (i, det) in got.iter().enumerate() {
+        assert!((det.score - want[i].score).abs() <= 1e-4);
+        let matches = |other: &Detection| {
+            (other.score - want[i].score).abs() <= 1e-6
+                && det.class == other.class
+                && (det.score - other.score).abs() <= 1e-4
+                && det.bbox.to_array().iter().zip(other.bbox.to_array()).all(|(a, b)| (a - b).abs() <= 1e-3)
+        };
+        let j = remaining[i..]
+            .iter()
+            .position(matches)
+            .unwrap_or_else(|| panic!("unmatched detection at {i}: {det:?}"));
+        remaining.swap(i, i + j);
+    }
+}
+
+#[test]
+#[should_panic(expected = "unmatched detection")]
+fn overflow_parity_rejects_duplicate_matches() {
+    let a = Detection { class: 1, score: 0.5, ..Default::default() };
+    let b = Detection { class: 2, ..a };
+    assert_overflow_dets(&[b, a], &[a, b]);
+    assert_overflow_dets(&[b, b], &[a, b]);
+}
+
 #[test]
 fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let base = make_tiny_model(disc_act(4), 2, 8, false, 910);
@@ -356,7 +389,8 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         let a = Action::Discrete((i % 4) as u32);
         let (gp, ge) = (op.detect_next(f, Some(&a)).unwrap(), oe.detect_next(f, Some(&a)).unwrap());
         assert!(!gp.detections.is_empty() && !gp.anticipated_detections.is_empty());
-        assert_temporal_dets(&gp, &ge, 1e-4, 1e-3, "ov");
+        assert_overflow_dets(&gp.detections, &ge.detections);
+        assert_overflow_dets(&gp.anticipated_detections, &ge.anticipated_detections);
     }
     assert!(op.plan_replays() >= 1, "refusal={:?}", op.plan_refusal());
 
