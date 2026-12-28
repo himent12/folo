@@ -10,7 +10,10 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli  # noqa: E402
 from _shared import export_arg  # noqa: E402
-from make_pseudo_dataset import CONTENT_ARGS, build_dataset, content_sources, dataset_options, non_empty_path, require_train_images  # noqa: E402
+from make_pseudo_dataset import (  # noqa: E402
+    CONTENT_ARGS, build_dataset, content_sources, dataset_options, non_empty_path,
+    require_train_images, validate_active_conf,
+)
 
 
 def build_predict_command(args: argparse.Namespace) -> list[str]:
@@ -94,6 +97,7 @@ _CLI_SPEC = (
     ("--dataset-out", {"type": Path, "default": None, "help": "if set, build a merged dataset here"}),
     export_arg("--format", "dataset export format"),
     export_arg("--min-conf", "pseudo-label confidence threshold"),
+    export_arg("--min-active-conf", "optional active-box confidence threshold >= --min-conf for dual-threshold SSOD (requires --soft-scores and --dataset-out)"),
     export_arg("--per-class-conf", "optional per-class threshold JSON"),
     export_arg("--class-topk", "optional per-class top-K cap"),
     export_arg("--max-det-per-image", "max boxes per pseudo-labeled image"),
@@ -117,6 +121,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if (args.forbidden_content_dir or args.forbidden_content_mode) and args.dataset_out is None:
         raise ValueError("Content checks require --dataset-out")
+    if args.min_active_conf is not None and args.dataset_out is None:
+        raise ValueError("--min-active-conf requires --dataset-out")
+    if args.dataset_out is not None:
+        validate_active_conf(args.min_conf, args.min_active_conf, args.soft_scores)
+        if args.min_active_conf is not None and (
+            isinstance(args.predict_conf, bool)
+            or not math.isfinite(args.predict_conf)
+            or args.predict_conf > args.min_conf
+        ):
+            raise ValueError(
+                f"--predict-conf ({args.predict_conf}) must be <= --min-conf ({args.min_conf}) "
+                "when --min-active-conf is set so teacher predictions cover the full ignore band"
+            )
     if content_sources(args.forbidden_content_dir, args.forbidden_content_mode):
         if not args.source.is_dir(): raise FileNotFoundError(f"Missing --source directory: {args.source}")
         if args.train_annotations is not None: require_train_images(args.train_images_dir)

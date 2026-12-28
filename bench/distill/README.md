@@ -21,7 +21,7 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 | [`pseudo_label.py`](pseudo_label.py) | Runs batched high-AP `folo predict --json` (`--batch`, `--pyramid-sizes`, `--refine-pyramid`, `--tta-hflip`, `--refine-edges`, `--edge-max-area-frac`, `--score dfl-rank`, `--rank-table`, `--iou-alpha`, `--iou-rank-blend`) over an unlabeled image folder (e.g. COCO `unlabeled2017`) | streaming JSONL predictions + optional merged dataset |
 | [`wbf_ensemble.py`](wbf_ensemble.py) | Multi-model Weighted Boxes Fusion (Solovyev et al.) over COCO results JSON or `folo predict --json` JSONL files (`--input-format {auto,coco,jsonl}`) with per-model weights, `--iou-thr`, `--skip-box-thr`, `--conf-type` (`avg`/`max`/`box_and_model_avg`), `--min-models` consensus filter, and optional fail-closed `val2017` leakage guard | atomically written fused COCO results JSON or JSONL + JSON summary stats on stdout |
 | [`wbf_jsonl.py`](wbf_jsonl.py) | JSONL parsing, strict box/record validation, cross-mount unique-basename image reconciliation, fail-closed `val2017` leakage checks, and atomic JSONL writer shared by `wbf_ensemble.py` | helper module imported by `wbf_ensemble.py` |
-| [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and [holdout checks](#checking-holdout-images-by-content) | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
+| [`make_pseudo_dataset.py`](make_pseudo_dataset.py) | Converts `folo predict --json` JSONL or COCO results JSON + real `train2017` into a merged YOLO or COCO training split with `--min-conf`, `--min-active-conf`, `--per-class-conf`, `--class-topk`, optional `--soft-scores`, and [holdout checks](#checking-holdout-images-by-content) | YOLO (`data.yaml`, `images/train`, `labels/train`) or COCO (`annotations/instances_train.json`) + `pseudo_summary.json` |
 | [`_shared.py`](_shared.py) | Shared stdlib-only `val2017` leakage guards, prediction format detection/loading, box/record validators, and CLI argument specs used across `bench/distill/` | Shared helper module |
 | [`extract_vfm_dinov2.py`](extract_vfm_dinov2.py) | Extracts precomputed Apache-2.0 DINOv2-Large (`vit_large_patch14_reg4_dinov2.lvd142m`) dense spatial patch tokens into FOLO's `.fvfm` v1 format (direct full-frame resize for exact `(u, v)` alignment with `folo-data`, deterministic orthonormal channel projection, bilinear grid resize to `20×20`, symmetric `i8` quantization, and fail-closed zero-`val2017` guard unless `--allow-val` is passed) | `<output>/meta.json` + `<output>/features.bin` (`.fvfm` v1 bank for `folo train --vfm-dir`) |
 
@@ -96,7 +96,11 @@ python bench/distill/wbf_ensemble.py \
   --val-annotations datasets/coco/annotations/instances_val2017.json \
   --output runs/pseudo/unlabeled2017_wbf.jsonl
 
-# 3. Build the merged train2017 + unlabeled2017 pseudo-label split straight from the fused JSONL
+# 3. Build the merged train2017 + unlabeled2017 pseudo-label split straight from the fused JSONL.
+#    For dual-threshold SSOD with `folo train --set loss.pseudo_ignore_below=0.30`, lower
+#    `--min-conf 0.10` and add `--min-active-conf 0.30` (requires `--soft-scores`): unlabeled
+#    images without any box >= 0.30 are dropped (`dropped_no_active`), while borderline boxes in
+#    [0.10, 0.30) on retained images are exported with their soft scores as ignore masks.
 python bench/distill/make_pseudo_dataset.py \
   --predictions runs/pseudo/unlabeled2017_wbf.jsonl \
   --unlabeled-dir datasets/coco/unlabeled2017 \
