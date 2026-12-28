@@ -13,10 +13,10 @@ use folo_test_support::TestDir;
 use serde_json::json;
 
 use super::common::{
-    JsonPipe, assert_closed_reader, assert_described_args, assert_match, events_of, run_cmd_json, s,
-    spawn_http_once, varr, vs,
+    JsonPipe, assert_closed_reader, assert_contains_all, assert_described_args, assert_match, events_of,
+    run_cmd_json, s, spawn_http_once, varr, vf, vs, vu,
 };
-use super::{TRACK_FLAGS, first_file, predict_cmd, run_err, run_last, run_ok, tiny_run};
+use super::{TRACK_FLAGS, first_file, predict_cmd, run_err, run_err_msg, run_last, run_ok, tiny_run};
 
 fn stream(model: &Path, flags: &[&str]) -> JsonPipe {
     JsonPipe::start(predict_cmd(model).args(flags))
@@ -37,10 +37,7 @@ fn mjpeg_once(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
 }
 
 fn mjpeg_resp(header_boundary: &str, part_boundary: &str, parts: &[&[u8]], with_len: bool) -> Vec<u8> {
-    let mut resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={header_boundary}\r\nConnection: close\r\n\r\n"
-    )
-    .into_bytes();
+    let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={header_boundary}\r\nConnection: close\r\n\r\n").into_bytes();
     for p in parts {
         resp.extend_from_slice(format!("--{part_boundary}\r\nContent-Type: image/jpeg\r\n").as_bytes());
         if with_len {
@@ -83,8 +80,7 @@ fn spawn_hold_server(
 #[test]
 fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() {
     let tiny = tiny_run();
-    let best = &tiny.best;
-    let (val_files, img0, img1) = tiny.validation_pair();
+    let (best, (val_files, img0, img1)) = (&tiny.best, tiny.validation_pair());
 
     // 1. Lockstep streaming: each JSON record flushes before next frame or EOF, and boxes match file predict.
     let root = TestDir::new("cli-predict-stdin-rgb24");
@@ -95,56 +91,32 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
         let (a, b) = img.data.split_at(19);
         pipe.send(a);
         pipe.send(b);
-        // Must receive flushed prediction before sending next frame or closing stdin.
         let rec = pipe.next();
         assert_match(
             &rec,
-            json!({
-                "event": "prediction",
-                "frame": idx,
-                "source_frame": idx,
-                "source": "stdin",
-                "width": 64,
-                "height": 64,
-                "image": { "width": 64, "height": 64 },
-            }),
+            json!({"event": "prediction", "frame": idx, "source_frame": idx, "source": "stdin", "width": 64, "height": 64, "image": {"width": 64, "height": 64}}),
         );
-        assert!(rec["timestamp_ms"].as_f64().unwrap() >= 0.0);
-        assert!(rec["timing"]["total_ms"].as_f64().unwrap() > 0.0);
-        let saved_file = vs(&rec["saved"]);
-        assert!(saved_file.ends_with(&format!("/frame_{idx:06}.png")) && Path::new(saved_file).is_file());
-        assert!(!varr(&rec["boxes"]).is_empty());
+        assert!(
+            vf(&rec["timestamp_ms"]) >= 0.0
+                && vf(&rec["timing"]["total_ms"]) > 0.0
+                && !varr(&rec["boxes"]).is_empty()
+        );
+        let sf = vs(&rec["saved"]);
+        assert!(sf.ends_with(&format!("/frame_{idx:06}.png")) && Path::new(sf).is_file());
         streamed_boxes.push(rec["boxes"].clone());
     }
     pipe.eof();
     let done = pipe.next();
     assert_match(
         &done,
-        json!({
-            "event": "done",
-            "stream": true,
-            "source": "stdin",
-            "frames": 2,
-            "source_frames": 2,
-            "failed": 0,
-            "tracks": 0,
-            "stopped_early": false,
-            "stop_reason": "eof",
-            "vid_stride": 1,
-        }),
+        json!({"event": "done", "stream": true, "source": "stdin", "frames": 2, "source_frames": 2, "failed": 0, "tracks": 0, "stopped_early": false, "stop_reason": "eof", "vid_stride": 1}),
     );
-    assert!(done["fps"].as_f64().unwrap() > 0.0 && done["effective"].is_object());
-    assert!(!vs(&done["saved_to"]).contains('\\'));
-    let stderr = pipe.finish(0);
-    assert!(
-        !stderr.contains("stdin#"),
-        "per-frame human lines must stay off stderr in --json mode: {stderr}"
-    );
+    assert!(vf(&done["fps"]) > 0.0 && done["effective"].is_object() && !vs(&done["saved_to"]).contains('\\'));
+    assert!(!pipe.finish(0).contains("stdin#"));
 
     let file_lines =
         run_ok(&["predict", "--model", s(best), s(&val_files[0]), s(&val_files[1])], "--conf 0.001");
-    assert_eq!(streamed_boxes[0], file_lines[0]["boxes"]);
-    assert_eq!(streamed_boxes[1], file_lines[1]["boxes"]);
+    assert_eq!((&streamed_boxes[0], &streamed_boxes[1]), (&file_lines[0]["boxes"], &file_lines[1]["boxes"]));
 
     // 2. `--reset-tags` + `--track` + `--max-frames` resets ByteTrack between clips and finishes with stdin open.
     let mut pipe = tracking_stream(best, &[], &["--max-frames", "4"]);
@@ -156,29 +128,23 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
             pipe.next()
         })
         .collect();
-    // Stdin stays open; `--max-frames 4` emits `done` immediately.
     let done = pipe.next();
     assert_match(
         &done,
-        json!({
-            "event": "done", "frames": 4, "source_frames": 4, "tracked": true,
-            "stopped_early": false, "stop_reason": "max_frames", "max_frames": 4,
-        }),
+        json!({"event": "done", "frames": 4, "source_frames": 4, "tracked": true, "stopped_early": false, "stop_reason": "max_frames", "max_frames": 4}),
     );
     assert_eq!(
         recs.iter().map(|r| r["clip_index"].as_u64()).collect::<Vec<_>>(),
         [Some(0), Some(0), Some(1), Some(1)]
     );
-    let id0 = varr(&recs[0]["boxes"])[0]["track_id"].as_u64().unwrap();
+    let id0 = vu(&varr(&recs[0]["boxes"])[0]["track_id"]);
     assert!(
-        varr(&recs[1]["boxes"])
-            .iter()
-            .any(|b| b["track_id"].as_u64() == Some(id0) && b["hits"].as_u64().unwrap() >= 2),
-        "clip 0 frame 1 should persist track {id0}: {}",
-        recs[1]
+        varr(&recs[1]["boxes"]).iter().any(|b| b["track_id"].as_u64() == Some(id0) && vu(&b["hits"]) >= 2)
     );
-    assert!(varr(&recs[2]["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)));
-    assert!(done["tracks"].as_u64().unwrap() >= varr(&recs[0]["boxes"]).len() as u64 * 2);
+    assert!(
+        varr(&recs[2]["boxes"]).iter().all(|b| b["hits"] == 1)
+            && vu(&done["tracks"]) >= varr(&recs[0]["boxes"]).len() as u64 * 2
+    );
     pipe.finish(0);
 
     // 3. `--vid-stride 2` with `--reset-tags` latches a reset arriving on a skipped frame.
@@ -191,17 +157,17 @@ fn predict_stdin_rgb24_streams_incrementally_resets_tracks_and_applies_stride() 
         (&json!(0), &json!(2), &json!(4))
     );
     assert_eq!((&f0["clip_index"], &f1["clip_index"], &f2["clip_index"]), (&json!(0), &json!(0), &json!(1)));
-    assert!(varr(&f2["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)));
+    assert!(varr(&f2["boxes"]).iter().all(|b| b["hits"] == 1));
     assert_match(&done, json!({"event": "done", "frames": 3, "source_frames": 5, "vid_stride": 2}));
     pipe.finish(0);
 
-    // 4. `--batch 2` flushes across clip resets without mixing clips and flushes pending frame before a fatal truncation.
+    // 4. `--batch 2` flushes across clip resets without mixing clips.
     let mut pipe = tracking_stream(best, &["--batch", "2"], &[]);
     send_tagged(&mut pipe, &[0, 1, 0], &img0.data);
     pipe.eof();
     let (b0, b1, b2, bdone) = (pipe.next(), pipe.next(), pipe.next(), pipe.next());
     assert_eq!((&b0["clip_index"], &b1["clip_index"], &b2["clip_index"]), (&json!(0), &json!(1), &json!(1)));
-    assert!(varr(&b1["boxes"]).iter().all(|b| b["hits"].as_u64() == Some(1)));
+    assert!(varr(&b1["boxes"]).iter().all(|b| b["hits"] == 1));
     assert_match(&bdone, json!({"event": "done", "frames": 3, "batch": 2}));
     pipe.finish(0);
 
@@ -227,8 +193,7 @@ fn predict_stream_errors_closed_reader_and_describe() {
     assert_match(&pipe.next(), json!({"event": "prediction", "frame": 0, "source_frame": 0}));
     let err = pipe.next();
     assert_eq!(err["error"]["code"], "image_decode_failed");
-    let msg = vs(&err["error"]["message"]);
-    assert!(msg.contains("frame 1") && msg.contains("5 of 6"), "{msg}");
+    assert_contains_all(vs(&err["error"]["message"]), &["frame 1", "5 of 6"]);
     pipe.finish(1);
 
     // 2. Invalid reset tag and lone tag byte fail with image_decode_failed.
@@ -262,8 +227,7 @@ fn predict_stream_errors_closed_reader_and_describe() {
         ("--vid-stride 0 --auto-size --batch 2 a.jpg", "--vid-stride"),
         ("--max-frames 0 --paired-imgsz 33 a.jpg", "--max-frames"),
     ] {
-        let e = run_err(&["predict", "--model", "missing.folo"], flags, 2, "invalid_config");
-        assert!(vs(&e["message"]).contains(needle), "{e}");
+        run_err_msg(&["predict", "--model", "missing.folo"], flags, 2, "invalid_config", needle);
     }
 
     // 5. `folo describe predict` exposes streaming bounds, requires, and input group.
@@ -279,9 +243,7 @@ fn predict_stream_errors_closed_reader_and_describe() {
     assert!(
         varr(&desc["groups"])
             .iter()
-            .any(|g| g["name"] == "input" && g["required"] == true && g["exclusive"] == true),
-        "{}",
-        desc["groups"]
+            .any(|g| g["name"] == "input" && g["required"] == true && g["exclusive"] == true)
     );
 }
 
@@ -289,9 +251,7 @@ fn predict_stream_errors_closed_reader_and_describe() {
 fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     let tiny = tiny_run();
     let best = &tiny.best;
-    let img = read_image(&first_file(&tiny.images)).unwrap();
-    let jpg = encode(&img, ImageFormat::Jpeg(90)).unwrap();
-
+    let jpg = encode(&read_image(&first_file(&tiny.images)).unwrap(), ImageFormat::Jpeg(90)).unwrap();
     let root = TestDir::new("cli-predict-mjpeg");
     let cal_path = root.join("thresholds.json");
     run_last(
@@ -318,22 +278,21 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
 
     let preds = events_of(&lines, "prediction");
     assert_eq!(preds.len(), 2);
-    assert_match(preds[0], json!({"frame": 0, "source_frame": 0}));
-    assert_match(preds[1], json!({"frame": 1, "source_frame": 2}));
-    for (i, p) in preds.iter().enumerate() {
-        assert_match(p, json!({"source": expected_redacted, "width": 64, "height": 64}));
-        assert!(!p.to_string().contains("topsecret"));
+    for (i, (p, sf)) in preds.iter().zip([0, 2]).enumerate() {
+        assert_match(
+            p,
+            json!({"frame": i, "source_frame": sf, "source": expected_redacted, "width": 64, "height": 64}),
+        );
         assert!(
-            Path::new(vs(&p["saved"])).is_file() && vs(&p["saved"]).ends_with(&format!("/frame_{i:06}.png"))
+            !p.to_string().contains("topsecret")
+                && Path::new(vs(&p["saved"])).is_file()
+                && vs(&p["saved"]).ends_with(&format!("/frame_{i:06}.png"))
         );
     }
     let done = lines.last().unwrap();
     assert_match(
         done,
-        json!({
-            "event": "done", "stream": true, "source": expected_redacted, "frames": 2, "vid_stride": 2,
-            "max_frames": 2, "tracked": true, "stopped_early": false, "stop_reason": "max_frames",
-        }),
+        json!({"event": "done", "stream": true, "source": expected_redacted, "frames": 2, "vid_stride": 2, "max_frames": 2, "tracked": true, "stopped_early": false, "stop_reason": "max_frames"}),
     );
     assert!(
         done["thresholds"].is_object()
@@ -341,7 +300,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
             && !done.to_string().contains("tok_abc")
     );
 
-    // 1b. Single-image HTTP `image/jpeg` endpoint works end-to-end and malformed redirect Location redacts secrets.
+    // 1b. Single-image HTTP `image/jpeg` endpoint works and malformed redirect Location redacts secrets.
     let mut single_resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         jpg.len()
@@ -354,25 +313,21 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     assert_eq!(events_of(&single_lines, "prediction").len(), 1);
     assert_match(single_lines.last().unwrap(), json!({"event": "done", "frames": 1, "stop_reason": "eof"}));
 
-    let (redir_url, srv_redir) = mjpeg_once(
-        b"HTTP/1.1 302 Found\r\nLocation: http://admin:redirsecret@bad host/live.mjpeg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            .to_vec(),
-    );
+    let (redir_url, srv_redir) = mjpeg_once(b"HTTP/1.1 302 Found\r\nLocation: http://admin:redirsecret@bad host/live.mjpeg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
     let redir_err = run_err(&["predict", "--model", s(best), &redir_url], "", 1, "stream_error");
     srv_redir.join().unwrap();
     assert!(!redir_err.to_string().contains("redirsecret"));
 
-    // 1c. Wrong multipart boundary in a non-empty response fails with `stream_error` instead of exiting 0.
+    // 1c. Wrong multipart boundary fails with `stream_error`.
     let (wrong_url, srv_wrong) = mjpeg_once(mjpeg_resp("frame", "other", &[&jpg], false));
     run_err(&["predict", "--model", s(best), &wrong_url], "", 1, "stream_error");
     srv_wrong.join().unwrap();
 
-    // 2. Boundary-delimited MJPEG (no Content-Length, `boundary=--cam`) with a corrupt middle frame skipped gracefully.
+    // 2. Boundary-delimited MJPEG with corrupt middle frame skipped gracefully (flushing frame 0 first).
     let (url2, srv2) = mjpeg_once(mjpeg_resp("--cam", "cam", &[&jpg, b"not-a-valid-jpeg", &jpg], false));
     let lines2 = run_ok(&["predict", "--model", s(best), &url2], "--conf 0.01 --batch 2");
     srv2.join().unwrap();
     assert_eq!(events_of(&lines2, "prediction").len(), 2);
-    // With `--batch 2`, frame 0's prediction must flush BEFORE frame 1's decode error.
     assert_match(&lines2[0], json!({"event": "prediction", "source_frame": 0}));
     assert_match(
         &lines2[1],
@@ -405,7 +360,6 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
         srv.join().unwrap();
     }
 
-    // Stalled server: sends headers + 1 byte, then holds socket open until client times out.
     let (stall_url, done_tx, stall_srv) = spawn_hold_server(
         "/stall.mjpeg",
         b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Length: 500\r\n\r\n".to_vec(),
@@ -424,11 +378,7 @@ fn predict_http_mjpeg_loopback_stream_stride_track_thresholds_and_errors() {
     // 5. Real SIGINT graceful stop on Unix emits valid `done` with `stopped_early: true`.
     #[cfg(unix)]
     {
-        let mut initial = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-            jpg.len()
-        )
-        .into_bytes();
+        let mut initial = format!("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len()).into_bytes();
         initial.extend_from_slice(&jpg);
         initial.extend_from_slice(b"\r\n");
         let (slow_url, stop_srv_tx, slow_srv) = spawn_hold_server("/slow.mjpeg", initial, 10);

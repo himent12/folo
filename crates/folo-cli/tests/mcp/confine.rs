@@ -56,22 +56,12 @@ fn read_only_hides_and_rejects_mutating_tools() {
     assert_eq!(c.ok0("folo_info")["read_only"], true);
     let prompts = c.res0("prompts/list");
     assert!(varr(&prompts["prompts"]).len() == 1 && prompts["prompts"][0]["name"] == "diagnose_run");
+    let bad_p = json!({"name": "predcit", "arguments": {}});
+    let bad_l = json!({"name": "label_folders", "arguments": {}});
     c.rpc_errors(&[
         ("tools/call", json!({"name": "trani", "arguments": {}}), -32602, None, Some("train")),
-        (
-            "tools/call",
-            json!({"name": "predcit", "arguments": {}}),
-            -32602,
-            Some("did you mean `predict`?"),
-            None,
-        ),
-        (
-            "prompts/get",
-            json!({"name": "label_folders", "arguments": {}}),
-            -32602,
-            None,
-            Some("did you mean"),
-        ),
+        ("tools/call", bad_p, -32602, Some("did you mean `predict`?"), None),
+        ("prompts/get", bad_l, -32602, None, Some("did you mean")),
     ]);
     c.finish();
 }
@@ -113,7 +103,7 @@ fn confine_checks_what_a_dataset_reads() {
     let sneaky =
         format!("path: {}\ntrain: images/train\nval: images/train\nnames: [thing]\n", slash(&outside));
     let far = format!("train: {}\nnames: [thing]\n", slash(&root.join("list.txt")));
-    let listed = format!("{}\n", slash(&outside.join("images/train/a.jpg")));
+    let listed_txt = format!("{}\n", slash(&outside.join("images/train/a.jpg")));
     let ood = "path_outside_data_dir";
     for (dir_name, file_name, yaml, extra, want_err) in [
         ("sneaky", "data.yaml", sneaky.as_str(), None, ood),
@@ -121,7 +111,7 @@ fn confine_checks_what_a_dataset_reads() {
             "listed",
             "data.yaml",
             "train: train.txt\nval: train.txt\nnames: [thing]\n",
-            Some(("train.txt", listed.as_str())),
+            Some(("train.txt", listed_txt.as_str())),
             ood,
         ),
         ("far", "data.yaml", far.as_str(), None, ood),
@@ -192,7 +182,7 @@ fn confine_checks_what_a_dataset_reads() {
 
     let mut c = spawn_confined(&data);
     let list = c.ok0("list_datasets");
-    assert_eq!(varr(&list["items"]).iter().map(|d| vstr(&d["id"])).collect::<Vec<_>>(), [id]);
+    assert_eq!(super::harness::vmap_str(&list["items"], "id"), [id]);
     c.tool_errors(&[
         ("get_dataset", json!({"dataset_id": out_id}), ood),
         ("list_dataset_images", json!({"dataset_id": out_id}), ood),

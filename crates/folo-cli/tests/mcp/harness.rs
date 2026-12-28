@@ -13,13 +13,12 @@ use folo_test_support::{ChildGuard, TestDir};
 use serde_json::{Value, json};
 
 pub(super) use super::common::{
-    DEFAULT_TIMEOUT, DirLink, Served, assert_match, folo_cmd, s, save_tiny_model, spawn_serve, varr, vs,
-    vstr, wait_exit_within, write_files, write_rgb,
+    DirLink, Served, assert_match, assert_near, folo_cmd, s, save_coco_model, save_tiny_model, serve_cmd,
+    varr, vf, vmap_str, vs, vstr, vu, wait_exit_within, write_files, write_rgb,
 };
 
 pub(super) const NEW: &str = "2026-07-28";
 pub(super) const OLD: &str = "2025-11-25";
-
 const EXIT_DEADLINE: Duration = Duration::from_secs(300);
 const TOTAL_BYTES: usize = 144 * 1024;
 const BENCH_BYTES: usize = 13 * 1024;
@@ -42,25 +41,20 @@ pub(super) struct Client {
 pub(super) fn spawn(args: &[&str], inline: Option<&'static str>) -> Client {
     spawn_with_weights(args, inline, &folo_test_support::root().join("folo-mcp-test-no-weights"))
 }
-
 pub(super) fn spawn_old(args: &[&str]) -> Client {
     let mut c = spawn(args, None);
     c.init_old();
     c
 }
-
 pub(super) fn spawn_data(dir: &Path) -> Client {
     spawn_old(&["--data-dir", s(dir)])
 }
-
 pub(super) fn spawn_cpu(dir: &Path) -> Client {
     spawn_old(&["--data-dir", s(dir), "--device", "cpu"])
 }
-
 pub(super) fn spawn_confined(dir: &Path) -> Client {
     spawn_old(&["--confine", "--data-dir", s(dir)])
 }
-
 pub(super) fn spawn_weights_old(args: &[&str], weights: &Path) -> Client {
     let mut c = spawn_with_weights(args, None, weights);
     c.init_old();
@@ -94,12 +88,7 @@ pub(super) fn spawn_with_weights(args: &[&str], inline: Option<&'static str>, we
 }
 
 pub(super) fn spawn_serve_with(args: &[&str], envs: &[(&str, &str)], capture_stderr: bool) -> Served {
-    let mut srv = folo_cmd();
-    srv.arg("serve").args(args).env("RUST_LOG", "warn");
-    for &(k, v) in envs {
-        srv.env(k, v);
-    }
-    spawn_serve(srv, DEFAULT_TIMEOUT, capture_stderr)
+    serve_cmd(args, envs, None, false, capture_stderr)
 }
 
 impl Client {
@@ -151,48 +140,39 @@ impl Client {
     pub(super) fn response(&mut self, id: u64) -> Value {
         self.wait_msg(30, |v| v.get("id") == Some(&json!(id)) && v.get("method").is_none())
     }
-
     pub(super) fn invalid_request_error(&mut self) -> Value {
         self.wait_msg(10, |v| v.get("error").is_some() && v.get("id").is_none_or(Value::is_null))
     }
-
     pub(super) fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.start(method, params, json!({}));
         self.response(id)
     }
-
     pub(super) fn result(&mut self, method: &str, params: Value) -> Value {
         let r = self.request(method, params);
         assert!(r.get("error").is_none(), "{method} failed: {r}");
         r["result"].clone()
     }
-
     pub(super) fn res0(&mut self, method: &str) -> Value {
         self.result(method, json!({}))
     }
-
     pub(super) fn read(&mut self, uri: &str) -> Value {
         self.result("resources/read", json!({"uri": uri}))["contents"][0].clone()
     }
-
     pub(super) fn read_json(&mut self, uri: &str) -> Value {
         let c = self.read(uri);
         assert_eq!(c["mimeType"], "application/json", "{uri}: {c}");
         serde_json::from_str(vs(&c["text"])).unwrap()
     }
-
     pub(super) fn read_jpeg(&mut self, uri: &str) -> Vec<u8> {
         let c = self.read(uri);
         assert_eq!(c["mimeType"], "image/jpeg", "{uri}: {c}");
         base64::engine::general_purpose::STANDARD.decode(vs(&c["blob"])).unwrap()
     }
-
     pub(super) fn read_err(&mut self, uri: &str) -> Value {
         let r = self.request("resources/read", json!({"uri": uri}));
         assert!(r["error"]["code"].is_i64(), "{uri}: {r}");
         r["error"].clone()
     }
-
     pub(super) fn call(&mut self, name: &str, args: Value) -> Value {
         self.result("tools/call", json!({"name": name, "arguments": args}))
     }
@@ -205,21 +185,24 @@ impl Client {
         assert!(serde_json::to_vec(&r["structuredContent"]).unwrap().len() <= 32 * 1024, "{name} > 32 KB");
         r["structuredContent"].clone()
     }
-
     pub(super) fn ok0(&mut self, name: &str) -> Value {
         self.ok(name, json!({}))
     }
-
     pub(super) fn chk(&mut self, name: &str, args: Value) -> Value {
         let v = self.ok(name, args);
         validate(&self.schemas[name], &v, name);
         v
     }
-
     pub(super) fn chk0(&mut self, name: &str) -> Value {
         self.chk(name, json!({}))
     }
-
+    #[track_caller]
+    pub(super) fn chk_match(&mut self, name: &str, args: Value, want: Value) -> Value {
+        let v = self.chk(name, args);
+        assert_match(&v, want);
+        v
+    }
+    #[track_caller]
     pub(super) fn tool_error(&mut self, name: &str, args: Value, code: &str) -> Value {
         let r = self.call(name, args.clone());
         assert!(r["isError"] == json!(true) && r.get("structuredContent").is_none(), "{name} {args}: {r}");
@@ -229,13 +212,11 @@ impl Client {
         assert!(e["code"] == code && e["message"].is_string() && e.get("hint").is_some(), "{e}");
         e
     }
-
     pub(super) fn tool_errors(&mut self, cases: &[(&str, Value, &str)]) {
         for (tool, args, code) in cases {
             self.tool_error(tool, args.clone(), code);
         }
     }
-
     pub(super) fn rpc_errors(&mut self, cases: &[RpcErrCase<'_>]) {
         for (method, params, code, must_have, must_not) in cases {
             let r = self.request(method, params.clone());
@@ -251,7 +232,6 @@ impl Client {
     pub(super) fn register_id(&mut self, path: impl serde::Serialize) -> String {
         vstr(&self.ok("register_dataset", json!({"path": path}))["id"])
     }
-
     pub(super) fn synth_ds(&mut self, name: &str, images: u64, classes: &[&str], seed: u64) -> Value {
         self.chk(
             "create_synthetic_dataset",
@@ -271,7 +251,7 @@ impl Client {
             .notes
             .iter()
             .filter(|n| n["method"] == "notifications/progress" && n["params"]["progressToken"] == token)
-            .map(|n| n["params"]["progress"].as_f64().unwrap())
+            .map(|n| vf(&n["params"]["progress"]))
             .collect();
         self.notes.retain(|n| n["method"] != "notifications/progress");
         validate(&self.schemas[name], &r["structuredContent"], name);
@@ -295,10 +275,9 @@ impl Client {
     }
 
     pub(super) fn check_tools(&mut self, expected: &[&str]) {
-        let res = self.result("tools/list", json!({}));
+        let res = self.res0("tools/list");
         let tools = varr(&res["tools"]);
-        let names: Vec<&str> = tools.iter().map(|t| vs(&t["name"])).collect();
-        assert_eq!(names, expected);
+        assert_eq!(vmap_str(&res["tools"], "name"), expected);
         let share = |part: &str| -> usize {
             tools
                 .iter()
@@ -389,7 +368,5 @@ pub(super) fn tiny_coco_json(category: &str, w: u32, h: u32, bbox: [u32; 4]) -> 
         "images": [{"id": 1, "file_name": "a.jpg", "width": w, "height": h}],
         "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": bbox, "area": bbox[2] * bbox[3], "iscrowd": 0}],
         "categories": [{"id": 1, "name": category}]
-    })
-    .to_string()
-    .into_bytes()
+    }).to_string().into_bytes()
 }

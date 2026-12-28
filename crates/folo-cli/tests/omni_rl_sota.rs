@@ -5,404 +5,252 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{
-    OmniOptions, assert_invalid_configs, assert_match, cmd_err, cmd_lines, cmd_ok, events_of, first_event,
-    invalid_config, omni_resume, omni_train, rl_resume, rl_train, s, save_tiny_omni, save_tiny_policy,
-    save_tiny_vae, synth_arena, tiny_omni, varr, write_rgb,
+    Cli, OmniOptions, assert_match, events_of, first_event, save_tiny_omni, save_tiny_policy, save_tiny_vae,
+    tiny_omni, varr, vu, write_rgb,
 };
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::world::{ActionSpace, export_world_split_to_yolo};
-use folo_test_support::TestDir;
 use serde_json::json;
-
-fn aux_train<'a>(data: &'a Path, aux: &'a Path, resume: Option<&'a Path>, out: &'a Path) -> Vec<&'a str> {
-    let mut args = vec!["omni", "train", "--dataset", s(data), "--aux-vision", s(aux)];
-    if let Some(path) = resume {
-        args.extend(["--resume", s(path)]);
-    }
-    args.extend(["--output", s(out)]);
-    args
-}
-
-fn image_plan<'a>(model: &'a Path, policy: &'a Path, image: &'a Path) -> [&'a str; 8] {
-    ["omni", "plan", "--model", s(model), "--policy", s(policy), "--image", s(image)]
-}
-
-fn latent_rl<'a>(weights: &'a Path, vae: &'a Path, dataset: &'a Path, output: &'a Path) -> Vec<&'a str> {
-    let mut args = vec!["omni", "rl-train", "--weights", s(weights), "--vae", s(vae)];
-    args.extend(["--dataset", s(dataset), "--output", s(output)]);
-    args
-}
 
 #[test]
 fn omni_rl_train_and_policy_guided_plan() {
-    let dir = TestDir::new("cli-omni-rl-plan");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 31");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "arena", 19);
+    let t = Cli::new("cli-omni-rl-plan");
+    t.ok("omni synth --env arena --out @arena_ds --episodes 3 --steps 5 --size 32 --val-fraction 0.34 --seed 31");
+    tiny_omni(&t.join("tiny_omni.folo"), "arena", 19);
 
-    let policy_path = dir.join("policy.folo");
-    let objectives = "--objective neural-reward:1.0 --objective approach:player:star:0.5";
-    let rl_done = cmd_ok(
-        &common::argv(&rl_train(&model, &ds, &policy_path), objectives),
-        "--iterations 2 --batch-size 2 --horizon 2 --hidden-dim 32 --critics 2 --steps 1 --solver euler --no-amp --seed 7 --device cpu",
-    );
-    assert_match(
-        &rl_done,
-        json!({"event": "done", "latent_space": false, "hidden_dim": 32, "critics": 2, "report": {"iterations_completed": 2}}),
-    );
-    assert!(
-        rl_done["report"]["actor_steps"].as_u64().unwrap() >= 1
-            && rl_done["report"]["critic_steps"].as_u64().unwrap() >= 1
-            && policy_path.is_file()
-    );
+    let rl = t.ok("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @policy.folo --objective neural-reward:1.0 --objective approach:player:star:0.5 --iterations 2 --batch-size 2 --horizon 2 --hidden-dim 32 --critics 2 --steps 1 --solver euler --no-amp --seed 7 --device cpu");
+    assert_match(&rl, json!({"event": "done", "latent_space": false, "hidden_dim": 32, "critics": 2}));
+    assert!(rl["report"]["iterations_completed"] == 2 && vu(&rl["report"]["actor_steps"]) >= 1);
+    assert!(vu(&rl["report"]["critic_steps"]) >= 1 && t.join("policy.folo").is_file());
 
-    let policy2 = dir.join("policy_resumed.folo");
-    let res_done = cmd_ok(
-        &rl_resume(&model, &ds, &policy_path, &policy2),
-        "--iterations 1 --batch-size 2 --horizon 2 --steps 1 --seed 8 --device cpu",
-    );
-    assert_match(&res_done, json!({"event": "done", "report": {"iterations_completed": 1}}));
-    assert!(policy2.is_file());
+    let res = t.ok("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --resume @policy.folo --output @policy_resumed.folo --iterations 1 --batch-size 2 --horizon 2 --steps 1 --seed 8 --device cpu");
+    assert_match(&res, json!({"event": "done", "report": {"iterations_completed": 1}}));
+    assert!(t.join("policy_resumed.folo").is_file());
 
-    let plan = ["omni", "plan", "--model", s(&model), "--policy", s(&policy_path), "--env", "arena"];
-    let plan_cem = cmd_ok(
-        &common::argv(&plan, objectives),
-        "--strategy cem --horizon 2 --samples 4 --iterations 1 --elites 2 --policy-prior-fraction 0.5 --policy-prior-weight 0.2 --denoise-steps 1 --steps 1 --device cpu",
-    );
-    assert_match(
-        &plan_cem,
-        json!({"event": "done", "policy_guided": true, "strategy": "cem", "steps_executed": 1}),
-    );
+    let p1 = t.ok("omni plan --model @tiny_omni.folo --policy @policy.folo --env arena --objective neural-reward:1.0 --objective approach:player:star:0.5 --strategy cem --horizon 2 --samples 4 --iterations 1 --elites 2 --policy-prior-fraction 0.5 --policy-prior-weight 0.2 --denoise-steps 1 --steps 1 --device cpu");
+    let wp = json!({"event": "done", "policy_guided": true, "strategy": "cem", "steps_executed": 1});
+    assert_match(&p1, wp);
+    let p2 = t.ok("omni plan --model @tiny_omni.folo --policy @policy.folo --env arena --strategy beam --horizon 2 --beam-width 2 --policy-prior-weight 0.25 --denoise-steps 1 --steps 1 --device cpu");
+    assert_match(&p2, json!({"event": "done", "policy_guided": true}));
 
-    let plan_beam = cmd_ok(
-        &plan,
-        "--strategy beam --horizon 2 --beam-width 2 --policy-prior-weight 0.25 --denoise-steps 1 --steps 1 --device cpu",
-    );
-    assert_match(&plan_beam, json!({"event": "done", "policy_guided": true}));
-
-    let vae_path = dir.join("tiny_vae.folo");
-    save_tiny_vae(&vae_path, 23, 1.0);
-    let (bad1_p, bad2_p) = (dir.join("bad.folo"), dir.join("bad2.folo"));
-    invalid_config(&latent_rl(&model, &vae_path, &ds, &bad1_p), "--iterations 1 --device cpu");
-    invalid_config(&rl_train(&model, &ds, &bad2_p), "--objective survive:1.0 --iterations 1 --device cpu");
-    assert_invalid_configs(
-        &["omni", "plan", "--model", s(&model), "--env", "arena"],
-        &[
-            "--policy-prior-fraction 1.5 --horizon 1 --device cpu",
-            "--policy-prior-weight -0.1 --horizon 1 --device cpu",
-        ],
-    );
+    save_tiny_vae(&t.join("tiny_vae.folo"), 23, 1.0);
+    t.bads(&[
+        "omni rl-train --weights @tiny_omni.folo --vae @tiny_vae.folo --dataset @arena_ds --output @bad.folo --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @bad2.folo --objective survive:1.0 --iterations 1 --device cpu",
+        "omni plan --model @tiny_omni.folo --env arena --policy-prior-fraction 1.5 --horizon 1 --device cpu",
+        "omni plan --model @tiny_omni.folo --env arena --policy-prior-weight -0.1 --horizon 1 --device cpu",
+    ]);
 }
 
 #[test]
 fn omni_train_sota_best_metric_freeze_and_aux_vision() {
-    let dir = TestDir::new("cli-omni-sota-aux");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 3 --steps 7 --size 32 --val-fraction 0.34 --seed 41");
-    let aux_yolo = dir.join("arena_yolo");
-    assert!(export_world_split_to_yolo(&ds, "train", &aux_yolo, 2).unwrap() > 0);
+    let t = Cli::new("cli-omni-sota-aux");
+    t.ok("omni synth --env arena --out @arena_ds --episodes 3 --steps 7 --size 32 --val-fraction 0.34 --seed 41");
+    assert!(export_world_split_to_yolo(&t.join("arena_ds"), "train", &t.join("arena_yolo"), 2).unwrap() > 0);
 
-    let run_dir = dir.join("run_sota");
-    let lines = cmd_lines(
-        &aux_train(&ds, &aux_yolo, None, &run_dir),
-        "--scale tiny-test --mode joint --device cpu --epochs 1 --batch 4 --context 2 --sota --motion-flow-weight 1.5 --jepa-cosine-weight 0.4 --context-corrupt-prob 0.2 --freeze-encoder-epochs 1 --encoder-lr-scale 0.5 --dynamics-lr-scale 1.2 --best-metric joint-composite --aux-vision-every 1 --aux-vision-weight 0.5 --val-every 1 --seed 9",
-    );
-    let ep_ev = first_event(&lines, "epoch");
-    assert!(ep_ev["val_psnr_1step"].is_number() && ep_ev["val_map50"].is_number());
+    let lines = t.lines("omni train --dataset @arena_ds --aux-vision @arena_yolo --output @run_sota --scale tiny-test --mode joint --device cpu --epochs 1 --batch 4 --context 2 --sota --motion-flow-weight 1.5 --jepa-cosine-weight 0.4 --context-corrupt-prob 0.2 --freeze-encoder-epochs 1 --encoder-lr-scale 0.5 --dynamics-lr-scale 1.2 --best-metric joint-composite --aux-vision-every 1 --aux-vision-weight 0.5 --val-every 1 --seed 9");
+    let ep = first_event(&lines, "epoch");
+    assert!(ep["val_psnr_1step"].is_number() && ep["val_map50"].is_number());
     let done = lines.last().unwrap();
-    assert_match(
-        done,
-        json!({"event": "done", "sota": true, "freeze_encoder_epochs": 1, "aux_vision_every": 1}),
-    );
-    assert!(
-        done["best_val_map50"].is_number()
-            && run_dir.join("weights/best.folo").is_file()
-            && run_dir.join("weights/last.folo").is_file()
-    );
+    let w = json!({"event": "done", "sota": true, "freeze_encoder_epochs": 1, "aux_vision_every": 1});
+    assert_match(done, w);
+    assert!(done["best_val_map50"].is_number() && t.join("run_sota/weights/best.folo").is_file());
+    assert!(t.join("run_sota/weights/last.folo").is_file());
 }
 
 #[test]
 fn omni_train_and_rl_train_latent_with_vae() {
-    let dir = TestDir::new("cli-omni-latent");
-    let vae_path = dir.join("tiny_vae.folo");
+    let t = Cli::new("cli-omni-latent");
     let vae_scale = 0.0012345678_f32;
-    save_tiny_vae(&vae_path, 23, vae_scale);
+    save_tiny_vae(&t.join("tiny_vae.folo"), 23, vae_scale);
+    t.ok("omni synth --env arena --out @arena_128 --episodes 2 --steps 4 --size 128 --val-fraction 0.0 --seed 51");
 
-    let ds = dir.join("arena_128");
-    synth_arena("omni", &ds, "--episodes 2 --steps 4 --size 128 --val-fraction 0.0 --seed 51");
-
-    let run_dir = dir.join("run_latent");
-    let mut latent_train =
-        vec!["omni", "train", "--dataset", s(&ds), "--vae", s(&vae_path), "--output", s(&run_dir)];
-    let done = cmd_ok(
-        &latent_train,
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --size 128 --context 2 --no-ema --seed 5",
+    let tr = t.ok("omni train --dataset @arena_128 --vae @tiny_vae.folo --output @run_latent --scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --size 128 --context 2 --no-ema --seed 5");
+    let w = json!({"event": "done", "latent_space": true, "latent_channels": 4, "latent_downsample": 4});
+    assert_match(&tr, w);
+    assert!(
+        t.join("run_latent/weights/last.folo").is_file() && t.join("run_latent/weights/best.folo").is_file()
     );
-    assert_match(
-        &done,
-        json!({"event": "done", "latent_space": true, "latent_channels": 4, "latent_downsample": 4}),
-    );
-    let (last_ckpt, best_weights) = (run_dir.join("weights/last.folo"), run_dir.join("weights/best.folo"));
-    assert!(last_ckpt.is_file() && best_weights.is_file());
 
-    // Resuming latent checkpoint requires --vae.
-    invalid_config(&omni_resume(&ds, &run_dir, &last_ckpt), "--device cpu --steps 1");
-    latent_train.extend(["--resume", s(&last_ckpt)]);
-    let resumed = cmd_ok(&latent_train, "--device cpu --steps 1");
-    assert_match(&resumed, json!({"event": "done", "latent_space": true, "steps_completed": 2}));
+    t.bad("omni train --dataset @arena_128 --output @run_latent --resume @run_latent/weights/last.folo --device cpu --steps 1");
+    let tr2 = t.ok("omni train --dataset @arena_128 --vae @tiny_vae.folo --output @run_latent --resume @run_latent/weights/last.folo --device cpu --steps 1");
+    assert_match(&tr2, json!({"event": "done", "latent_space": true, "steps_completed": 2}));
 
-    // Latent rl-train requires --vae and succeeds with matching VAE.
-    let policy_path = dir.join("latent_policy.folo");
-    invalid_config(
-        &rl_train(&best_weights, &ds, &policy_path),
-        "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
-    );
-    let train_policy = |weights: &Path, output: &Path| {
-        let result = cmd_ok(
-            &latent_rl(weights, &vae_path, &ds, output),
-            "--iterations 1 --batch-size 1 --horizon 1 --hidden-dim 16 --critics 1 --steps 1 --device cpu",
-        );
-        assert_match(&result, json!({"event": "done", "latent_space": true}));
-        assert!(output.is_file());
-    };
-    train_policy(&best_weights, &policy_path);
+    t.bad("omni rl-train --weights @run_latent/weights/best.folo --dataset @arena_128 --output @latent_policy.folo --iterations 1 --batch-size 1 --horizon 1 --device cpu");
+    let p1 = t.ok("omni rl-train --weights @run_latent/weights/best.folo --vae @tiny_vae.folo --dataset @arena_128 --output @latent_policy.folo --iterations 1 --batch-size 1 --horizon 1 --hidden-dim 16 --critics 1 --steps 1 --device cpu");
+    assert_match(&p1, json!({"event": "done", "latent_space": true}));
+    assert!(t.join("latent_policy.folo").is_file());
 
-    // Mismatched VAE weights or scale rejected before creating output dirs across best/last/exported_f16.
-    let exported_f16 = dir.join("latent_best_f16.folo");
-    cmd_ok(&["omni", "export", "--model", s(&best_weights), "--output", s(&exported_f16)], "--dtype f16");
-    let (wrong_wt, wrong_sc, stray) = (
-        dir.join("wrong_vae_weights.folo"),
-        dir.join("wrong_vae_scale.folo"),
-        dir.join("should_not_exist_latent"),
-    );
-    save_tiny_vae(&wrong_wt, 99, vae_scale);
-    save_tiny_vae(&wrong_sc, 23, 0.5);
-    let stray_pol = stray.join("policy.folo");
-    for target in [&best_weights, &last_ckpt, &exported_f16] {
-        for bad_vae in [&wrong_wt, &wrong_sc] {
-            invalid_config(
-                &latent_rl(target, bad_vae, &ds, &stray_pol),
-                "--iterations 1 --batch-size 1 --horizon 1 --device cpu",
-            );
-            assert!(!stray.exists());
+    t.ok("omni export --model @run_latent/weights/best.folo --output @latent_best_f16.folo --dtype f16");
+    save_tiny_vae(&t.join("wrong_vae_weights.folo"), 99, vae_scale);
+    save_tiny_vae(&t.join("wrong_vae_scale.folo"), 23, 0.5);
+    for target in ["@run_latent/weights/best.folo", "@run_latent/weights/last.folo", "@latent_best_f16.folo"]
+    {
+        for bad_vae in ["@wrong_vae_weights.folo", "@wrong_vae_scale.folo"] {
+            t.bad(&format!("omni rl-train --weights {target} --vae {bad_vae} --dataset @arena_128 --output @should_not_exist_latent/policy.folo --iterations 1 --batch-size 1 --horizon 1 --device cpu"));
+            assert!(!t.join("should_not_exist_latent").exists());
         }
     }
-
-    train_policy(&last_ckpt, &dir.join("latent_policy_ckpt.folo"));
+    let p2 = t.ok("omni rl-train --weights @run_latent/weights/last.folo --vae @tiny_vae.folo --dataset @arena_128 --output @latent_policy_ckpt.folo --iterations 1 --batch-size 1 --horizon 1 --hidden-dim 16 --critics 1 --steps 1 --device cpu");
+    assert_match(&p2, json!({"event": "done", "latent_space": true}));
+    assert!(t.join("latent_policy_ckpt.folo").is_file());
 }
 
 #[test]
 fn omni_detect_no_anticipate_and_conflict_error() {
-    let dir = TestDir::new("cli-omni-no-anticipate");
-    let model = dir.join("tiny_omni.folo");
-    tiny_omni(&model, "arena", 19);
-    let frames_dir = dir.join("frames");
-    write_rgb(&frames_dir.join("0000.png"), 32, 32, [30, 120, 200]);
-    write_rgb(&frames_dir.join("0001.png"), 32, 32, [35, 130, 210]);
+    let t = Cli::new("cli-omni-no-anticipate");
+    tiny_omni(&t.join("tiny_omni.folo"), "arena", 19);
+    write_rgb(&t.join("frames/0000.png"), 32, 32, [30, 120, 200]);
+    write_rgb(&t.join("frames/0001.png"), 32, 32, [35, 130, 210]);
 
-    let base = ["omni", "detect", "--model", s(&model), "--frames", s(&frames_dir)];
-    let lines = cmd_lines(&base, "--no-anticipate --conf 0.001 --device cpu");
-    let fe = events_of(&lines, "frame");
-    assert_eq!(fe.len(), 2);
-    assert!(fe.iter().all(|f| varr(&f["anticipated_detections"]).is_empty()));
-    assert_match(
-        lines.last().unwrap(),
-        json!({"event": "done", "emit_anticipated": false, "anticipate_horizon": 0}),
+    let lines = t.lines(
+        "omni detect --model @tiny_omni.folo --frames @frames --no-anticipate --conf 0.001 --device cpu",
     );
-    invalid_config(&base, "--no-anticipate --anticipate 1 --device cpu");
+    let fe = events_of(&lines, "frame");
+    assert!(fe.len() == 2 && fe.iter().all(|f| varr(&f["anticipated_detections"]).is_empty()));
+    let w = json!({"event": "done", "emit_anticipated": false, "anticipate_horizon": 0});
+    assert_match(lines.last().unwrap(), w);
+    t.bad("omni detect --model @tiny_omni.folo --frames @frames --no-anticipate --anticipate 1 --device cpu");
 }
 
 #[test]
 fn omni_rl_train_path_alias_empty_flags_survive_zero_and_deferred_output_dir() {
-    let dir = TestDir::new("cli-omni-rl-guards");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 61");
-    let (model, vae) = (dir.join("tiny_omni.folo"), dir.join("tiny_vae.folo"));
-    tiny_omni(&model, "arena", 19);
-    save_tiny_vae(&vae, 23, 1.0);
-    let world_yaml = ds.join("world.yaml");
-    let yaml_before = std::fs::read(&world_yaml).unwrap();
-    let usage = |extra: &[&str], dataset: &Path, output: &Path| {
-        let mut args = vec!["omni", "rl-train", "--weights", s(&model)];
-        args.extend_from_slice(extra);
-        args.extend(["--dataset", s(dataset), "--output", s(output)]);
-        cmd_err(&args, "--iterations 1 --device cpu", 2, "usage");
-    };
-    usage(&[], &ds, &dir.join("nested/../tiny_omni.folo"));
-    usage(&["--vae", s(&vae)], &ds, &dir.join("nested/../tiny_vae.folo"));
-    usage(&[], &world_yaml, &world_yaml);
-    usage(&[], &ds, &world_yaml);
+    let t = Cli::new("cli-omni-rl-guards");
+    t.ok("omni synth --env arena --out @arena_ds --episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 61");
+    tiny_omni(&t.join("tiny_omni.folo"), "arena", 19);
+    save_tiny_vae(&t.join("tiny_vae.folo"), 23, 1.0);
+    let yaml = t.join("arena_ds/world.yaml");
+    let yaml_before = std::fs::read(&yaml).unwrap();
+    t.usages(&[
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @nested/../tiny_omni.folo --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --vae @tiny_vae.folo --dataset @arena_ds --output @nested/../tiny_vae.folo --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds/world.yaml --output @arena_ds/world.yaml --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @arena_ds/world.yaml --iterations 1 --device cpu",
+    ]);
+    let (w, ds, out) = (t.join("tiny_omni.folo"), t.join("arena_ds"), t.join("out.folo"));
+    let ps = common::s;
     for flag in ["--vae", "--resume"] {
-        usage(&[flag, ""], &ds, &dir.join("out.folo"));
+        let a = [
+            "omni",
+            "rl-train",
+            "--weights",
+            ps(&w),
+            flag,
+            "",
+            "--dataset",
+            ps(&ds),
+            "--output",
+            ps(&out),
+            "--iterations",
+            "1",
+            "--device",
+            "cpu",
+            "--json",
+        ];
+        common::folo_err(&a, 2, "usage");
     }
     if cfg!(windows) {
-        usage(&[], &ds, &dir.join("TINY_OMNI.FOLO"));
-        usage(&["--vae", s(&vae)], &ds, &dir.join("TINY_VAE.FOLO"));
+        t.usages(&[
+            "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @TINY_OMNI.FOLO --iterations 1 --device cpu",
+            "omni rl-train --weights @tiny_omni.folo --vae @tiny_vae.folo --dataset @arena_ds --output @TINY_VAE.FOLO --iterations 1 --device cpu",
+        ]);
     }
-    assert_eq!(std::fs::read(&world_yaml).unwrap(), yaml_before);
+    assert_eq!(std::fs::read(&yaml).unwrap(), yaml_before);
 
-    let stray_dir = dir.join("never_created_rl_out");
-    invalid_config(
-        &rl_train(&model, &ds, &stray_dir.join("policy.folo")),
-        "--objective neural-reward:1.0 --objective survive:0.0 --iterations 1 --device cpu",
-    );
-    assert!(!stray_dir.exists());
+    t.bad("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @never_created_rl_out/policy.folo --objective neural-reward:1.0 --objective survive:0.0 --iterations 1 --device cpu");
+    assert!(!t.join("never_created_rl_out").exists());
 }
 
 #[test]
 fn omni_policy_action_space_validation_and_legacy_image_adoption() {
-    let dir = TestDir::new("cli-omni-policy-space");
-
-    // Discrete swapped action names.
-    let disc_ds = dir.join("arena_disc");
-    synth_arena("omni", &disc_ds, "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 71");
-    let disc_model = dir.join("disc_model.folo");
-    let (disc_cfg, disc_space) = tiny_omni(&disc_model, "arena", 19);
+    let t = Cli::new("cli-omni-policy-space");
+    t.ok("omni synth --env arena --out @arena_disc --episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 71");
+    let (disc_cfg, disc_space) = tiny_omni(&t.join("disc_model.folo"), "arena", 19);
     let ActionSpace::Discrete { mut names } = disc_space else { panic!("discrete") };
     names.swap(0, 1);
-    let swapped_policy = dir.join("swapped_disc_policy.folo");
-    save_tiny_policy(&swapped_policy, &disc_cfg, &ActionSpace::Discrete { names }, 72);
-    let seed_img = dir.join("seed.png");
-    write_rgb(&seed_img, 32, 32, [40, 90, 160]);
+    save_tiny_policy(&t.join("swapped_disc_policy.folo"), &disc_cfg, &ActionSpace::Discrete { names }, 72);
+    write_rgb(&t.join("seed.png"), 32, 32, [40, 90, 160]);
 
-    let reject_policy =
-        |model: &Path, data: &Path, policy: &Path, out: &Path, image_model: &Path, plan_flags: &str| {
-            invalid_config(
-                &rl_resume(model, data, policy, out),
-                "--iterations 1 --batch-size 1 --horizon 1 --steps 1 --device cpu",
-            );
-            invalid_config(
-                &["omni", "plan", "--model", s(model), "--policy", s(policy), "--env", "arena"],
-                plan_flags,
-            );
-            invalid_config(
-                &image_plan(image_model, policy, &seed_img),
-                "--horizon 1 --steps 1 --denoise-steps 1 --device cpu",
-            );
-        };
-    reject_policy(
-        &disc_model,
-        &disc_ds,
-        &swapped_policy,
-        &dir.join("disc_resumed.folo"),
-        &disc_model,
-        "--horizon 1 --steps 1 --denoise-steps 1 --device cpu",
-    );
+    t.bads(&[
+        "omni rl-train --weights @disc_model.folo --dataset @arena_disc --resume @swapped_disc_policy.folo --output @disc_resumed.folo --iterations 1 --batch-size 1 --horizon 1 --steps 1 --device cpu",
+        "omni plan --model @disc_model.folo --policy @swapped_disc_policy.folo --env arena --horizon 1 --steps 1 --denoise-steps 1 --device cpu",
+        "omni plan --model @disc_model.folo --policy @swapped_disc_policy.folo --image @seed.png --horizon 1 --steps 1 --denoise-steps 1 --device cpu",
+    ]);
 
     // Legacy weights without saved action_space adopt the policy's validated action_space.
-    let legacy_model = dir.join("legacy_disc_model.folo");
     let (legacy_cfg, legacy_space) = save_tiny_omni(
-        &legacy_model,
+        &t.join("legacy_disc_model.folo"),
         "arena",
         19,
         OmniOptions { omit_action_space: true, ..Default::default() },
     );
     let ActionSpace::Discrete { names: legacy_names } = legacy_space else { panic!("discrete") };
     let custom_names: Vec<String> = (0..legacy_names.len()).map(|i| format!("custom_move_{i}")).collect();
-    let custom_policy = dir.join("custom_legacy_policy.folo");
-    save_tiny_policy(&custom_policy, &legacy_cfg, &ActionSpace::Discrete { names: custom_names.clone() }, 73);
-    let plan_legacy = cmd_ok(
-        &image_plan(&legacy_model, &custom_policy, &seed_img),
-        "--strategy beam --horizon 1 --beam-width 2 --denoise-steps 1 --steps 1 --device cpu",
+    save_tiny_policy(
+        &t.join("custom_legacy_policy.folo"),
+        &legacy_cfg,
+        &ActionSpace::Discrete { names: custom_names.clone() },
+        73,
     );
-    assert_match(&plan_legacy, json!({"event": "done", "policy_guided": true}));
-    let best_desc = plan_legacy["best_action_desc"].as_str().unwrap();
-    assert!(custom_names.iter().any(|n| n == best_desc), "got {best_desc:?}");
+    let plan_leg = t.ok("omni plan --model @legacy_disc_model.folo --policy @custom_legacy_policy.folo --image @seed.png --strategy beam --horizon 1 --beam-width 2 --denoise-steps 1 --steps 1 --device cpu");
+    assert_match(&plan_leg, json!({"event": "done", "policy_guided": true}));
+    assert!(custom_names.iter().any(|n| n == plan_leg["best_action_desc"].as_str().unwrap()));
 
     // Continuous mismatched bounds.
-    let cont_ds = dir.join("arena_cont");
-    synth_arena(
-        "omni",
-        &cont_ds,
-        "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --continuous --seed 74",
+    t.ok("omni synth --env arena --out @arena_cont --episodes 2 --steps 4 --size 32 --val-fraction 0.0 --continuous --seed 74");
+    let (cont_cfg, cont_space) = save_tiny_omni(
+        &t.join("cont_model.folo"),
+        "arena",
+        19,
+        OmniOptions { continuous: true, ..Default::default() },
     );
-    let cont_model = dir.join("cont_model.folo");
-    let (cont_cfg, cont_space) =
-        save_tiny_omni(&cont_model, "arena", 19, OmniOptions { continuous: true, ..Default::default() });
     let ActionSpace::Continuous { dim, names: cnames, low, high } = cont_space else { panic!("continuous") };
-    let wider_space = ActionSpace::Continuous {
+    let wider = ActionSpace::Continuous {
         dim,
         names: cnames,
         low: low.iter().map(|v| v * 2.0).collect(),
         high: high.iter().map(|v| v * 2.0).collect(),
     };
-    let wider_policy = dir.join("wider_cont_policy.folo");
-    save_tiny_policy(&wider_policy, &cont_cfg, &wider_space, 75);
-
-    reject_policy(
-        &cont_model,
-        &cont_ds,
-        &wider_policy,
-        &dir.join("cont_resumed.folo"),
-        &legacy_model,
-        "--strategy cem --horizon 1 --samples 2 --iterations 1 --elites 1 --steps 1 --denoise-steps 1 --device cpu",
-    );
+    save_tiny_policy(&t.join("wider_cont_policy.folo"), &cont_cfg, &wider, 75);
+    t.bads(&[
+        "omni rl-train --weights @cont_model.folo --dataset @arena_cont --resume @wider_cont_policy.folo --output @cont_resumed.folo --iterations 1 --batch-size 1 --horizon 1 --steps 1 --device cpu",
+        "omni plan --model @cont_model.folo --policy @wider_cont_policy.folo --env arena --strategy cem --horizon 1 --samples 2 --iterations 1 --elites 1 --steps 1 --denoise-steps 1 --device cpu",
+        "omni plan --model @legacy_disc_model.folo --policy @wider_cont_policy.folo --image @seed.png --horizon 1 --steps 1 --denoise-steps 1 --device cpu",
+    ]);
 }
 
 #[test]
 fn omni_train_world_self_supervised_aux_vision_and_bidirectional_resume() {
-    let dir = TestDir::new("cli-omni-aux-resume");
-    let (unboxed_ds, yolo_ds) = (dir.join("world_unboxed"), dir.join("custom_yolo"));
-    synth_arena("world", &unboxed_ds, "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 81");
+    let t = Cli::new("cli-omni-aux-resume");
+    t.ok("world synth --env arena --out @world_unboxed --episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 81");
     write_yolo(
         &SyntheticConfig { images: 4, imgsz: 32, seed: 82, ..Default::default() },
-        &yolo_ds,
+        &t.join("custom_yolo"),
         ImageFormat::Png,
     )
     .unwrap();
-    let expected_classes = folo_data::open(&yolo_ds).unwrap().classes;
-    assert_ne!(expected_classes.len(), 3);
+    let cls = folo_data::open(t.join("custom_yolo")).unwrap().classes;
+    assert_ne!(cls.len(), 3);
 
-    let run_aux = dir.join("run_wss_aux");
-    let done_aux = cmd_ok(
-        &aux_train(&unboxed_ds, &yolo_ds, None, &run_aux),
-        "--scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --sota --aux-vision-every 1 --aux-vision-weight 0.5 --seed 83",
-    );
-    assert_match(
-        &done_aux,
-        json!({"event": "done", "mode": "world_self_supervised", "sota": true, "num_classes": expected_classes.len(), "class_names": expected_classes}),
-    );
-    let aux_ckpt = run_aux.join("weights/last.folo");
-    assert!(aux_ckpt.is_file());
+    let v1 = t.ok("omni train --dataset @world_unboxed --aux-vision @custom_yolo --output @run_wss_aux --scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --sota --aux-vision-every 1 --aux-vision-weight 0.5 --seed 83");
+    assert_match(&v1, json!({"event": "done", "mode": "world_self_supervised", "sota": true}));
+    assert_match(&v1, json!({"num_classes": cls.len(), "class_names": cls}));
+    assert!(t.join("run_wss_aux/weights/last.folo").is_file());
 
-    // Omitting --aux-vision on resume fails before creating --output.
-    let clean_out = dir.join("never_claimed_out");
-    invalid_config(&omni_resume(&unboxed_ds, &clean_out, &aux_ckpt), "--device cpu --steps 1");
-    assert!(!clean_out.exists());
+    t.bad("omni train --dataset @world_unboxed --output @never_claimed_out --resume @run_wss_aux/weights/last.folo --device cpu --steps 1");
+    assert!(!t.join("never_claimed_out").exists());
+    let v2 = t.ok("omni train --dataset @world_unboxed --aux-vision @custom_yolo --resume @run_wss_aux/weights/last.folo --output @run_wss_aux --device cpu --steps 1");
+    assert_match(&v2, json!({"event": "done", "steps_completed": 2, "sota": true}));
 
-    // Re-passing --aux-vision succeeds and preserves sota: true.
-    let resumed_aux =
-        cmd_ok(&aux_train(&unboxed_ds, &yolo_ds, Some(&aux_ckpt), &run_aux), "--device cpu --steps 1");
-    assert_match(&resumed_aux, json!({"event": "done", "steps_completed": 2, "sota": true}));
+    let v3 = t.ok("omni train --dataset @world_unboxed --output @run_wss_plain --scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 84");
+    assert_match(&v3, json!({"event": "done", "sota": false}));
+    t.bad("omni train --dataset @world_unboxed --aux-vision @custom_yolo --resume @run_wss_plain/weights/last.folo --output @never_claimed_out_2 --device cpu --steps 1");
+    assert!(!t.join("never_claimed_out_2").exists());
 
-    // Adding --aux-vision when resuming a non-aux checkpoint fails before creating --output.
-    let run_plain = dir.join("run_wss_plain");
-    let done_plain = cmd_ok(
-        &omni_train(&unboxed_ds, &run_plain),
-        "--scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 84",
-    );
-    assert_match(&done_plain, json!({"event": "done", "sota": false}));
-    let clean_out2 = dir.join("never_claimed_out_2");
-    invalid_config(
-        &aux_train(&unboxed_ds, &yolo_ds, Some(&run_plain.join("weights/last.folo")), &clean_out2),
-        "--device cpu --steps 1",
-    );
-    assert!(!clean_out2.exists());
-
-    // In world-self-supervised mode, --aux-vision takes precedence over unused world box sidecars.
-    let (boxed_ds, run_boxed_aux) = (dir.join("world_boxed"), dir.join("run_wss_boxed_aux"));
-    synth_arena("omni", &boxed_ds, "--episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 85");
-    let done_boxed = cmd_ok(
-        &aux_train(&boxed_ds, &yolo_ds, None, &run_boxed_aux),
-        "--scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --aux-vision-every 1 --seed 86",
-    );
-    assert_match(
-        &done_boxed,
-        json!({"event": "done", "mode": "world_self_supervised", "num_classes": expected_classes.len(), "class_names": expected_classes}),
-    );
+    t.ok("omni synth --env arena --out @world_boxed --episodes 2 --steps 4 --size 32 --val-fraction 0.0 --seed 85");
+    let v4 = t.ok("omni train --dataset @world_boxed --aux-vision @custom_yolo --output @run_wss_boxed_aux --scale tiny-test --mode world-self-supervised --device cpu --steps 1 --batch 2 --context 2 --aux-vision-every 1 --seed 86");
+    assert_match(&v4, json!({"event": "done", "mode": "world_self_supervised"}));
+    assert_match(&v4, json!({"num_classes": cls.len(), "class_names": cls}));
 }

@@ -7,23 +7,15 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::{
-    DEFAULT_TIMEOUT, Served, assert_match, assert_mcp_mode, cmd_err, cmd_ok, folo, folo_cmd, folo_err,
-    json_lines, mcp_folo_info, read_line_within, run_cmd, run_cmd_json, s, spawn_serve, varr, vs,
-    wait_exit_within,
+    Cli, DEFAULT_TIMEOUT, Served, assert_contains_all, assert_match, assert_mcp_mode, described_arg, folo,
+    folo_cmd, folo_err, json_lines, mcp_folo_info, read_json, read_line_within, run_cmd, run_cmd_json, s,
+    serve_cmd, varr, vs, vu, wait_exit_within,
 };
 use folo_test_support::{ChildGuard, TestDir};
 use serde_json::{Value, json};
 
 fn serve_bg(args: &[&str], cwd: Option<&std::path::Path>, clear_token: bool) -> Served {
-    let mut cmd = folo_cmd();
-    cmd.args(args).env("FOLO_GPU_BACKEND", "webgpu");
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
-    if clear_token {
-        cmd.env_remove("FOLO_TOKEN");
-    }
-    spawn_serve(cmd, DEFAULT_TIMEOUT, false)
+    serve_cmd(args, &[("FOLO_GPU_BACKEND", "webgpu")], cwd, clear_token, false)
 }
 
 #[test]
@@ -36,7 +28,7 @@ fn describe_json_is_one_object() {
     assert!(ch == 0 && cj == 0 && sh.lines().count() > 10 && sj.lines().count() == 1);
     let (vh, vj): (Value, Value) = (serde_json::from_str(&sh).unwrap(), serde_json::from_str(&sj).unwrap());
     assert_eq!(vh, vj);
-    let model = varr(&vj["args"]).iter().find(|a| a["name"] == "model").unwrap();
+    let model = described_arg(&vj, "model");
     assert_match(model, json!({"aliases": ["--arch"], "conflicts_with": ["--weights"]}));
     let grp =
         json!([{"name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"]}]);
@@ -48,10 +40,8 @@ fn doctor_json() {
     let (code, stdout, stderr) = folo(&["doctor", "--json"]);
     assert_eq!(code, 0, "{stderr}");
     let v = &json_lines(&stdout)[0];
-    assert!(v["cpu"]["threads"].as_u64().unwrap() >= 1 && v["memory"]["total_bytes"].as_u64().unwrap() > 0);
-    for k in ["avx2", "avx_vnni", "neon", "int8_fast"] {
-        assert!(v["cpu"]["simd"][k].is_boolean());
-    }
+    assert!(vu(&v["cpu"]["threads"]) >= 1 && vu(&v["memory"]["total_bytes"]) > 0);
+    assert!(["avx2", "avx_vnni", "neon", "int8_fast"].iter().all(|k| v["cpu"]["simd"][k].is_boolean()));
     for k in ["data_dir", "weights_dir", "cache_dir"] {
         let p = vs(&v["paths"][k]);
         assert!(!p.is_empty() && !p.contains('\\'), "paths.{k}={p}");
@@ -70,9 +60,7 @@ fn doctor_json() {
     if let Some(tc) = v["gpu_selected"]["tensor_cores"].as_str().filter(|s| *s != "on") {
         assert_eq!(c["tensor_cores"]["reason"], tc);
     }
-    for needle in ["amp ", "cpu", "simd", "data ", "weights ", "cache ", "gpu"] {
-        assert!(stderr.contains(needle), "missing {needle:?} in {stderr}");
-    }
+    assert_contains_all(&stderr, &["amp ", "cpu", "simd", "data ", "weights ", "cache ", "gpu"]);
 
     let (code, stdout, _) = folo(&["--version"]);
     let line = stdout.trim();
@@ -97,35 +85,27 @@ fn doctor_reports_resolved_dirs_and_scalar_override() {
     let (code, lines, stderr) = run_cmd_json(c.env("FOLO_Q8_SCALAR", "1"));
     assert!(code == 0 && stderr.contains("FOLO_Q8_SCALAR") && stderr.contains("FOLO_NO_CACHE"), "{stderr}");
     assert_eq!(lines[0]["cpu"]["simd"]["int8_fast"], false);
-    assert_match(
-        &lines[0]["paths"],
-        json!({"data_dir": jp(&data), "weights_dir": jp(&weights), "cache_dir": jp(dir.join("rel-cache")), "cache_enabled": false}),
-    );
+    let want = json!({"data_dir": jp(&data), "weights_dir": jp(&weights), "cache_dir": jp(dir.join("rel-cache")), "cache_enabled": false});
+    assert_match(&lines[0]["paths"], want);
 
     let mut c = Command::new(env!("CARGO_BIN_EXE_folo"));
-    c.args(["doctor", "--json"])
-        .env("FOLO_GPU_BACKEND", "webgpu")
-        .env("FOLO_HOME", &home)
-        .env("FOLO_NO_CACHE", "0");
+    c.args(["doctor", "--json"]).env("FOLO_GPU_BACKEND", "webgpu").env("FOLO_HOME", &home);
+    c.env("FOLO_NO_CACHE", "0");
     for k in ["FOLO_DATA_DIR", "FOLO_WEIGHTS_DIR", "FOLO_CACHE_DIR"] {
         c.env_remove(k);
     }
     let (code, lines, stderr) = run_cmd_json(&mut c);
     assert!(code == 0 && !stderr.contains("FOLO_NO_CACHE"), "{stderr}");
-    assert_match(
-        &lines[0]["paths"],
-        json!({"data_dir": jp(&home), "weights_dir": jp(home.join("weights")), "cache_dir": jp(home.join("cache")), "cache_enabled": true}),
-    );
+    let want = json!({"data_dir": jp(&home), "weights_dir": jp(home.join("weights")), "cache_dir": jp(home.join("cache")), "cache_enabled": true});
+    assert_match(&lines[0]["paths"], want);
 }
 
 #[test]
 fn doctor_reports_folo_wasm_in_the_web_dir() {
-    let dir = TestDir::new("doctor-wasm");
-    std::fs::create_dir_all(dir.join("folo-wasm")).unwrap();
+    let t = Cli::new("doctor-wasm").env("FOLO_GPU_BACKEND", "webgpu");
+    std::fs::create_dir_all(t.join("folo-wasm")).unwrap();
     let report = || {
-        let mut c = folo_cmd();
-        c.args(["doctor", "--json", "--web-dir", s(&dir)]).env("FOLO_GPU_BACKEND", "webgpu");
-        let (code, mut lines, stderr) = run_cmd_json(&mut c);
+        let (code, mut lines, stderr) = t.run("doctor --web-dir @.");
         assert_eq!(code, 0, "{stderr}");
         (lines.remove(0), stderr)
     };
@@ -134,11 +114,11 @@ fn doctor_reports_folo_wasm_in_the_web_dir() {
     assert!(!vs(&v["web_dist"]["path"]).contains('\\') && v["web_embedded"]["folo_wasm"].is_boolean());
     assert!(stderr.contains("no folo-wasm"));
 
-    std::fs::write(dir.join("folo-wasm/folo_wasm.js"), "").unwrap();
-    std::fs::write(dir.join("folo-wasm/folo_wasm_bg.wasm"), "").unwrap();
+    std::fs::write(t.join("folo-wasm/folo_wasm.js"), "").unwrap();
+    std::fs::write(t.join("folo-wasm/folo_wasm_bg.wasm"), "").unwrap();
     assert_match(&report().0, json!({"web_dist": {"folo_wasm": true}, "web_folo_wasm": false}));
 
-    std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(t.join("index.html"), "<!doctype html>").unwrap();
     let (v, stderr) = report();
     assert_match(&v, json!({"web_dist": {"folo_wasm": true}, "web_folo_wasm": true}));
     assert!(stderr.contains("can run models in the browser"));
@@ -146,28 +126,30 @@ fn doctor_reports_folo_wasm_in_the_web_dir() {
 
 #[test]
 fn usage_errors_hints_and_help() {
-    assert!(vs(&folo_err(&["bench", "--json"], 2, "usage")["message"]).contains("run, status"));
-    folo_err(&["no-such-command", "--json"], 2, "usage");
+    let t = Cli::bare();
+    assert!(vs(&t.usage("bench")["message"]).contains("run, status"));
+    t.usage("no-such-command");
     assert_eq!((folo(&["serve", "--port", "nope"]).0, folo(&["train"]).0), (2, 2));
     let (code, stdout, _) = folo(&["--help"]);
     assert!(code == 0 && stdout.contains("serve"));
 
-    for flags in [
+    for spec in [
         "val --model none.folo --data none --fusion dfl --fusion-iou NaN",
         "val --model none.folo --data none --fusion-iou 1.5",
         "predict --model none.folo a.jpg --fusion vote --fusion-iou=-0.1",
     ] {
-        assert!(vs(&cmd_err(&[], flags, 2, "usage")["message"]).contains("--fusion-iou"));
+        t.err_msg(2, "usage", "--fusion-iou", spec);
     }
-    for (flags, want) in [("dataset stats", "<PATH>"), ("train", "--data"), ("predict a.jpg", "--model")] {
-        let e = cmd_err(&[], flags, 2, "usage");
+    for (spec, want) in [("dataset stats", "<PATH>"), ("train", "--data"), ("predict a.jpg", "--model")] {
+        let e = t.usage(spec);
         let msg = vs(&e["message"]);
-        assert!(msg.contains(want) && !msg.contains('\n') && !msg.contains("Usage:"), "{flags}: {msg}");
+        assert!(msg.contains(want) && !msg.contains('\n') && !msg.contains("Usage:"), "{spec}: {msg}");
     }
-    let e = cmd_err(&[], "train --batc 2", 2, "usage");
-    let hint = vs(&e["hint"]);
-    assert!(hint.contains("`--batch`") && hint.contains("`folo train --help`"));
-    assert!(hint.contains("`folo describe train --json`"));
+    let e = t.usage("train --batc 2");
+    assert_contains_all(
+        vs(&e["hint"]),
+        &["`--batch`", "`folo train --help`", "`folo describe train --json`"],
+    );
 }
 
 #[test]
@@ -260,7 +242,7 @@ fn data_dir_that_is_a_file_is_a_usage_error() {
 fn a_data_dir_has_one_owner_whatever_the_working_directory() {
     let (a, b) = (TestDir::new("cli-owner-a"), TestDir::new("cli-owner-b"));
     let data = a.join("data");
-    let served = serve_bg(&["--json", "serve", "--port", "0", "--data-dir", "data"], Some(&a), false);
+    let served = serve_bg(&["--json", "--port", "0", "--data-dir", "data"], Some(&a), false);
     let reported_str = vs(&served.listening["data_dir"]);
     let reported = std::path::PathBuf::from(reported_str);
     assert!(!reported_str.contains('\\') && reported.is_absolute());
@@ -280,13 +262,12 @@ fn a_data_dir_has_one_owner_whatever_the_working_directory() {
 #[test]
 fn mcp_auto_proxies_through_a_wildcard_serve_json_record() {
     let dir = TestDir::new("serve-wildcard-record");
-    let served = serve_bg(&["--json", "serve", "--port", "0", "--data-dir", s(&dir)], None, true);
+    let served = serve_bg(&["--json", "--port", "0", "--data-dir", s(&dir)], None, true);
     let port = served.url.rsplit(':').next().unwrap();
 
     let cl = folo_client::Client::with_timeouts(&served.url, Duration::from_secs(5), Duration::from_secs(60));
     cl.get::<Value>("/system").unwrap();
-    let serve_json: Value = serde_json::from_slice(&std::fs::read(dir.join("serve.json")).unwrap()).unwrap();
-    assert_eq!(serve_json["url"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(read_json::<Value>(&dir.join("serve.json"))["url"], format!("http://127.0.0.1:{port}"));
 
     let wild = json!({"url": format!("http://0.0.0.0:{port}"), "pid": 1});
     std::fs::write(dir.join("serve.json"), serde_json::to_vec(&wild).unwrap()).unwrap();
@@ -336,8 +317,7 @@ fn mcp_errors_stay_off_stdout_with_json() {
 
 #[test]
 fn serve_mock_prints_the_url_as_json() {
-    let args = ["serve", "--mock", "--port", "0", "--json", "--web-dir", "does/not/exist"];
-    let served = serve_bg(&args, None, false);
+    let served = serve_bg(&["--mock", "--port", "0", "--json", "--web-dir", "does/not/exist"], None, false);
     let bind = served.url.trim_start_matches("http://");
     assert_match(&served.listening, json!({"mock": true, "web_ready": false, "bind": bind}));
     assert!(served.url.starts_with("http://127.0.0.1:"));
@@ -345,14 +325,14 @@ fn serve_mock_prints_the_url_as_json() {
 
 #[test]
 fn serve_refuses_foreign_hosts_on_loopback() {
-    let args = ["serve", "--mock", "--port", "0", "--json", "--allow-host", "folo.tunnel.example"];
-    let served = serve_bg(&args, None, false);
+    let served =
+        serve_bg(&["--mock", "--port", "0", "--json", "--allow-host", "folo.tunnel.example"], None, false);
     let addr = served.url.trim_start_matches("http://");
     let status = |host: &str| {
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
-        write!(s, "GET /api/health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut st = std::net::TcpStream::connect(addr).unwrap();
+        write!(st, "GET /api/health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
         let mut res = String::new();
-        s.read_to_string(&mut res).unwrap();
+        st.read_to_string(&mut res).unwrap();
         res.split(' ').nth(1).unwrap_or("").to_owned()
     };
     assert_eq!(status(addr), "200");
@@ -364,17 +344,18 @@ fn serve_refuses_foreign_hosts_on_loopback() {
 
 #[test]
 fn serve_bind_errors_distinguish_occupied_port_from_bad_host() {
+    let t = Cli::bare();
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = busy.local_addr().unwrap().port().to_string();
-    let e1 = cmd_err(&["serve", "--mock", "--host", "127.0.0.1", "--port", &port], "", 1, "bind_failed");
+    let port = busy.local_addr().unwrap().port();
+    let e1 = t.err(1, "bind_failed", &format!("serve --mock --host 127.0.0.1 --port {port}"));
     drop(busy);
     assert!(vs(&e1["hint"]).contains("--port") && !vs(&e1["hint"]).contains("--host"));
 
-    let e2 = cmd_err(&["serve", "--mock", "--host", "bad host", "--port", "0"], "", 1, "bind_failed");
+    let e2 = folo_err(&["serve", "--mock", "--host", "bad host", "--port", "0", "--json"], 1, "bind_failed");
     assert!(vs(&e2["hint"]).contains("resolve --host") && !vs(&e2["hint"]).contains("--port"));
 
     if std::net::TcpListener::bind("203.0.113.1:0").is_err() {
-        let e3 = cmd_err(&["serve", "--mock", "--host", "203.0.113.1", "--port", "0"], "", 1, "bind_failed");
+        let e3 = t.err(1, "bind_failed", "serve --mock --host 203.0.113.1 --port 0");
         assert!(vs(&e3["hint"]).contains("--host") && !vs(&e3["hint"]).contains("--port"));
     }
 }
@@ -382,7 +363,7 @@ fn serve_bind_errors_distinguish_occupied_port_from_bad_host() {
 #[test]
 fn folo_server_env_fallback_and_precedence() {
     let (dir, other) = (TestDir::new("cli-folo-server-env"), TestDir::new("cli-folo-server-env-other"));
-    let served = serve_bg(&["--json", "serve", "--port", "0", "--data-dir", s(&dir)], None, true);
+    let served = serve_bg(&["--json", "--port", "0", "--data-dir", s(&dir)], None, true);
     let url = served.url.as_str();
 
     for (args, key) in [(&["bench", "catalog", "--json"][..], "axes"), (&["label", "jobs", "--json"], "jobs")]
@@ -431,14 +412,15 @@ fn folo_server_env_fallback_and_precedence() {
 
 #[test]
 fn describe_and_help_expose_validated_numeric_bounds() {
-    let e = cmd_err(&[], "predict --model absent.folo x.png --conf 1.1", 2, "invalid_config");
+    let t = Cli::bare();
+    let e = t.bad("predict --model absent.folo x.png --conf 1.1");
     assert!(vs(&e["hint"]).contains("folo describe predict --json"));
     let (unit, ge1) = (json!({"minimum": 0.0, "maximum": 1.0}), json!({"minimum": 1}));
     let iou_alpha = json!({"minimum": 0.0, "exclusive_maximum": 1.0});
     let edge_frac = json!({"exclusive_minimum": 0.0, "maximum": 1.0});
     let img_cap = json!({"minimum": 32, "maximum": 8192, "multiple_of": 32});
     let img_min = json!({"minimum": 32, "multiple_of": 32});
-    let inference = [
+    let inf = [
         ("conf", &unit),
         ("iou", &unit),
         ("iou_alpha", &iou_alpha),
@@ -450,15 +432,14 @@ fn describe_and_help_expose_validated_numeric_bounds() {
         ("val", &img_min, &["[0..=1]", "[>= 1]", "[>= 32, multiple of 32]"]),
         ("export", &img_cap, &["[>= 1]", "[32..=8192, multiple of 32]"]),
     ] {
-        let doc = cmd_ok(&["describe", cmd], "");
-        let check = |name: &str, want: &Value| {
-            assert_eq!(&common::described_arg(&doc, name)["bounds"], want, "{cmd} {name}");
-        };
+        let doc = t.ok(&format!("describe {cmd}"));
+        let check =
+            |name: &str, want: &Value| assert_eq!(&described_arg(&doc, name)["bounds"], want, "{cmd} {name}");
         check("imgsz", size);
         check("batch", &ge1);
         check("max_det", &ge1);
         if cmd != "export" {
-            for (name, want) in inference {
+            for (name, want) in inf {
                 check(name, want);
             }
         }
@@ -472,71 +453,65 @@ fn describe_and_help_expose_validated_numeric_bounds() {
 
 #[test]
 fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
-    let val = &["val", "--model", "none.folo", "--data", "none"][..];
-    let predict = &["predict", "--model", "none.folo", "a.jpg"][..];
-    let reject = |prefix: &[&str], flags: &str, needle: &str| {
-        let e = common::invalid_config(prefix, flags);
-        assert!(vs(&e["message"]).contains(needle), "{prefix:?} {flags}: {e}");
-    };
-    for prefix in [val, predict] {
-        for flags in ["--iou-alpha=-0.1", "--iou-alpha 1.0", "--iou-alpha NaN"] {
-            reject(prefix, flags, "--iou-alpha");
+    let t = Cli::new("cli-rank-table-args");
+    let (v, p) = ("val --model none.folo --data none", "predict --model none.folo a.jpg");
+    for base in [v, p] {
+        for (needle, flags) in [
+            ("--iou-alpha", "--iou-alpha=-0.1"),
+            ("--iou-alpha", "--iou-alpha 1.0"),
+            ("--iou-alpha", "--iou-alpha NaN"),
+            ("--iou-rank-blend", "--iou-rank-blend=-0.1"),
+            ("--iou-rank-blend", "--iou-rank-blend 1.5"),
+            ("--iou-alpha 0.0", "--iou-rank-blend 0.25"),
+            ("--iou-alpha 0.0", "--iou-alpha 0.25 --iou-rank-blend 0.25"),
+            ("--score dfl-rank", "--score none --rank-table table.json"),
+        ] {
+            t.err_msg(2, "invalid_config", needle, &format!("{base} {flags}"));
         }
-        for flags in ["--iou-rank-blend=-0.1", "--iou-rank-blend 1.5"] {
-            reject(prefix, flags, "--iou-rank-blend");
-        }
-        for flags in ["--iou-rank-blend 0.25", "--iou-alpha 0.25 --iou-rank-blend 0.25"] {
-            reject(prefix, flags, "--iou-alpha 0.0");
-        }
-        reject(prefix, "--score none --rank-table table.json", "--score dfl-rank");
-    }
-    reject(val, "--iou-alpha 1.5", "--iou-alpha");
-    reject(val, "--iou-rank-blend NaN", "--iou-rank-blend");
-    reject(predict, "--batch 0", "--batch");
-    reject(predict, "--auto-size --batch 2", "--auto-size");
-    for (prefix, values) in [(val, &["0", "-0.1", "1.5", "NaN"][..]), (predict, &["0", "-0.2", "1.1"])] {
-        for value in values {
-            reject(prefix, &format!("--refine-edges --edge-max-area-frac {value}"), "--edge-max-area-frac");
+        for flags in ["--edge-max-area-frac 0.25", "--edge-table edges.json"] {
+            t.err_msg(2, "usage", "--refine-edges", &format!("{base} {flags}"));
         }
     }
-    // Both options require --refine-edges at parse time.
-    for flags in ["--edge-max-area-frac 0.25", "--edge-table edges.json"] {
-        for prefix in [val, predict] {
-            let e = cmd_err(prefix, flags, 2, "usage");
-            assert!(vs(&e["message"]).contains("--refine-edges"), "{prefix:?} {flags}: {e}");
-        }
-    }
-    // `folo describe` reports `--edge-table` requiring `--refine-edges` on both `val` and `predict`.
-    for cmd in ["val", "predict"] {
-        let doc = cmd_ok(&["describe", cmd], "");
-        let arg = common::described_arg(&doc, "edge_table");
-        assert_eq!(arg["requires"], json!(["--refine-edges"]), "{cmd}: {arg}");
-    }
-    // Missing `--rank-table` / `--edge-table` file fails with `path_not_found` (exit 3), invalid JSON fails with `invalid_config` (exit 2).
-    let dir = TestDir::new("cli-rank-table-args");
-    let missing = dir.join("absent.json");
-    let bad = dir.join("bad.json");
-    std::fs::write(&bad, r#"{"num_features": 26}"#).unwrap();
-    let rank = &["--score", "dfl-rank", "--rank-table"][..];
-    let edge = &["--refine-edges", "--edge-table"][..];
-    for (prefix, option, path, exit, code) in [
-        (val, rank, missing.as_path(), 3, "path_not_found"),
-        (predict, rank, &bad, 2, "invalid_config"),
-        (val, edge, &missing, 3, "path_not_found"),
-        (predict, edge, dir.path(), 2, "usage"),
-        (predict, edge, &bad, 2, "invalid_config"),
+    for (needle, base, flags) in [
+        ("--iou-alpha", v, "--iou-alpha 1.5"),
+        ("--iou-rank-blend", v, "--iou-rank-blend NaN"),
+        ("--batch", p, "--batch 0"),
+        ("--auto-size", p, "--auto-size --batch 2"),
     ] {
-        let args = [prefix, option, &[s(path)]].concat();
-        let error = cmd_err(&args, "", exit, code);
-        let flag = option.last().unwrap();
-        assert!(vs(&error["message"]).contains(*flag), "{args:?}: {error}");
+        t.err_msg(2, "invalid_config", needle, &format!("{base} {flags}"));
     }
-    // `--save-json` and `--save-thresholds` cannot collide with `--edge-table`.
-    let valid_edge = dir.join("edges.json");
-    std::fs::write(&valid_edge, folo_vision::LoadedEdgeTable::builtin().to_json_string().unwrap()).unwrap();
-    for flag in ["--save-json", "--save-thresholds"] {
-        let args = [val, edge, &[s(&valid_edge), flag, s(&valid_edge)]].concat();
-        let e_col = cmd_err(&args, "", 2, "usage");
-        assert!(vs(&e_col["message"]).contains("--edge-table"), "{flag}: {e_col}");
+    for (base, values) in [(v, &["0", "-0.1", "1.5", "NaN"][..]), (p, &["0", "-0.2", "1.1"])] {
+        for val in values {
+            t.err_msg(
+                2,
+                "invalid_config",
+                "--edge-max-area-frac",
+                &format!("{base} --refine-edges --edge-max-area-frac {val}"),
+            );
+        }
+    }
+    for cmd in ["describe val", "describe predict"] {
+        assert_eq!(described_arg(&t.ok(cmd), "edge_table")["requires"], json!(["--refine-edges"]));
+    }
+
+    std::fs::write(t.join("bad.json"), r#"{"num_features": 26}"#).unwrap();
+    std::fs::write(t.join("edges.json"), folo_vision::LoadedEdgeTable::builtin().to_json_string().unwrap())
+        .unwrap();
+    for (exit, code, needle, base, flags) in [
+        (3, "path_not_found", "--rank-table", v, "--score dfl-rank --rank-table @absent.json"),
+        (2, "invalid_config", "--rank-table", p, "--score dfl-rank --rank-table @bad.json"),
+        (3, "path_not_found", "--edge-table", v, "--refine-edges --edge-table @absent.json"),
+        (2, "usage", "--edge-table", p, "--refine-edges --edge-table @."),
+        (2, "invalid_config", "--edge-table", p, "--refine-edges --edge-table @bad.json"),
+        (2, "usage", "--edge-table", v, "--refine-edges --edge-table @edges.json --save-json @edges.json"),
+        (
+            2,
+            "usage",
+            "--edge-table",
+            v,
+            "--refine-edges --edge-table @edges.json --save-thresholds @edges.json",
+        ),
+    ] {
+        t.err_msg(exit, code, needle, &format!("{base} {flags}"));
     }
 }

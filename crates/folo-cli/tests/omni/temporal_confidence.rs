@@ -5,22 +5,19 @@ use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_nn::Module;
 use folo_omni::{FoloOmniModel, OmniWeightsMeta, save_omni_weights};
-use folo_test_support::TestDir;
 use folo_world::OdeSolver;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::common::{
-    assert_match, cmd_lines, events_of, first_event, omni_detect, tiny_omni, varr, write_rgb,
+    Cli, assert_match, assert_scores_desc, events_of, first_event, tiny_omni, varr, vf, write_frames,
+    write_rgb,
 };
 
 #[test]
 fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
-    let dir = TestDir::new("cli-omni-temporal-confidence");
-    let model_path = dir.join("tiny_omni_tc.folo");
-
-    // Save a tiny-test omni model with boosted classification bias so multiple candidate boxes
-    // survive decode on every frame.
-    let (cfg, space) = tiny_omni(&model_path, "arena", 19);
+    let t = Cli::new("cli-omni-temporal-confidence");
+    let model_p = t.join("tiny_omni_tc.folo");
+    let (cfg, space) = tiny_omni(&model_p, "arena", 19);
     let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(19)).unwrap();
     {
         let _ng = no_grad();
@@ -33,29 +30,22 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
         }
     }
     let meta = OmniWeightsMeta::new(cfg, OdeSolver::Euler, 1, Some(space)).unwrap();
-    save_omni_weights(&model_path, &model, &meta, None).unwrap();
+    save_omni_weights(&model_p, &model, &meta, None).unwrap();
 
-    // Create a deterministic 6-frame sequence.
-    let frames_dir = dir.join("frames");
-    for i in 0..6u8 {
-        write_rgb(&frames_dir.join(format!("{i:04}.png")), 32, 32, [30 + i * 15, 90 + i * 10, 180 - i * 12]);
-    }
-
-    // 1. Default (without --temporal-confidence): omits `temporal_confidence` key from `done`
-    //    and matches a second identical run bit-for-bit.
-    let baseline = || {
-        cmd_lines(
-            &omni_detect(&model_path, "--frames", &frames_dir),
-            "--conf 0.25 --iou 0.7 --no-anticipate --device cpu --seed 5",
-        )
-    };
-    let (mut l_base1, mut l_base2) = (baseline(), baseline());
-    let done_base = l_base1.last().unwrap().clone();
-    assert_match(&done_base, json!({"event": "done", "mode": "temporal", "frames": 6}));
-    assert!(
-        done_base.get("temporal_confidence").is_none(),
-        "default omni detect must omit temporal_confidence field: {done_base}"
+    write_frames(
+        &t.join("frames"),
+        6,
+        32,
+        32,
+        |i| format!("{i:04}.png"),
+        |i| [30 + i as u8 * 15, 90 + i as u8 * 10, 180 - i as u8 * 12],
     );
+
+    // 1. Default (without --temporal-confidence): omits `temporal_confidence` and is deterministic.
+    let spec = "omni detect --model @tiny_omni_tc.folo --frames @frames --conf 0.25 --iou 0.7 --no-anticipate --device cpu --seed 5";
+    let (mut l_base1, mut l_base2) = (t.lines(spec), t.lines(spec));
+    assert_match(l_base1.last().unwrap(), json!({"event": "done", "mode": "temporal", "frames": 6}));
+    assert!(l_base1.last().unwrap().get("temporal_confidence").is_none());
     for (a, b) in l_base1.iter_mut().zip(&mut l_base2) {
         if a["event"] == "frame" {
             a.as_object_mut().unwrap().remove("step_ms");
@@ -64,152 +54,78 @@ fn omni_detect_temporal_confidence_stream_and_default_unchanged() {
         }
     }
 
-    // 2. With --temporal-confidence: emits `"temporal_confidence": true`, produces valid
-    //    score-sorted detections filtered at `--conf`, and alters stream scores relative to raw.
-    let l_tc = cmd_lines(
-        &omni_detect(&model_path, "--frames", &frames_dir),
-        "--conf 0.25 --iou 0.7 --no-anticipate --temporal-confidence --device cpu --seed 5",
-    );
-    let done_tc = l_tc.last().unwrap();
+    // 2. With --temporal-confidence: emits flag, sorted >= 0.25 scores, alters stream scores.
+    let l_tc = t.lines("omni detect --model @tiny_omni_tc.folo --frames @frames --conf 0.25 --iou 0.7 --no-anticipate --temporal-confidence --device cpu --seed 5");
     assert_match(
-        done_tc,
+        l_tc.last().unwrap(),
         json!({"event": "done", "mode": "temporal", "frames": 6, "temporal_confidence": true}),
     );
-
     let (base_frames, tc_frames) = (events_of(&l_base1, "frame"), events_of(&l_tc, "frame"));
     assert_eq!(tc_frames.len(), 6);
     let mut any_diff = false;
     for (bf, tf) in base_frames.iter().zip(&tc_frames) {
         let dets = varr(&tf["detections"]);
-        assert!(dets.windows(2).all(|w| w[0]["score"].as_f64() >= w[1]["score"].as_f64()));
-        for d in dets {
-            let sc = d["score"].as_f64().unwrap();
-            assert!((0.25..=1.0).contains(&sc), "reported box score {sc} must satisfy --conf 0.25");
-        }
-        if bf["detections"] != tf["detections"] {
-            any_diff = true;
-        }
+        assert_scores_desc(dets);
+        assert!(dets.iter().all(|d| (0.25..=1.0).contains(&vf(&d["score"]))));
+        any_diff |= bf["detections"] != tf["detections"];
     }
     assert!(any_diff, "expected --temporal-confidence to alter streaming detection scores");
 
-    // 3. Single `--image --temporal-confidence` routes cleanly through TemporalDetectEngine.
-    let single_img = frames_dir.join("0000.png");
-    let l_img = cmd_lines(
-        &omni_detect(&model_path, "--image", &single_img),
-        "--conf 0.25 --iou 0.7 --no-anticipate --temporal-confidence --device cpu",
-    );
+    // 3. Single `--image --temporal-confidence` routes through TemporalDetectEngine.
+    let l_img = t.lines("omni detect --model @tiny_omni_tc.folo --image @frames/0000.png --conf 0.25 --iou 0.7 --no-anticipate --temporal-confidence --device cpu");
     assert_match(
         l_img.last().unwrap(),
-        json!({"event": "done", "mode": "temporal", "source": "image", "frames": 1, "temporal_confidence": true}),
+        json!({"event": "done", "mode": "temporal", "source": "image", "frames": 1}),
     );
+    assert_eq!(l_img.last().unwrap()["temporal_confidence"], true);
 
-    // 4. Combined `--adaptive-crops 2 --temporal-confidence` runs post-merge temporal confidence
-    //    filtering in source coordinates, respects `--max-det` & `--conf`, and emits both keys.
-    let hi_dir = dir.join("hi_frames");
-    for i in 0..5u8 {
-        write_rgb(&hi_dir.join(format!("{i:04}.png")), 96, 64, [20 + i * 20, 60 + i * 15, 170 - i * 18]);
-    }
-    let l_comb = cmd_lines(
-        &omni_detect(&model_path, "--frames", &hi_dir),
-        "--conf 0.25 --iou 0.7 --max-det 4 --no-anticipate --adaptive-crops 2 --crop-size 32 --crop-classes 0 --temporal-confidence --device cpu --seed 5",
+    // 4. Combined `--adaptive-crops 2 --temporal-confidence`.
+    write_frames(
+        &t.join("hi_frames"),
+        5,
+        96,
+        64,
+        |i| format!("{i:04}.png"),
+        |i| [20 + i as u8 * 20, 60 + i as u8 * 15, 170 - i as u8 * 18],
     );
-    let done_comb = l_comb.last().unwrap();
-    assert_match(
-        done_comb,
-        json!({
-            "event": "done",
-            "mode": "temporal",
-            "frames": 5,
-            "temporal_confidence": true,
-            "adaptive_crops_budget": 2
-        }),
-    );
+    let l_comb = t.lines("omni detect --model @tiny_omni_tc.folo --frames @hi_frames --conf 0.25 --iou 0.7 --max-det 4 --no-anticipate --adaptive-crops 2 --crop-size 32 --crop-classes 0 --temporal-confidence --device cpu --seed 5");
+    assert_match(l_comb.last().unwrap(), json!({"event": "done", "mode": "temporal", "frames": 5}));
+    assert_match(l_comb.last().unwrap(), json!({"temporal_confidence": true, "adaptive_crops_budget": 2}));
     let comb_frames = events_of(&l_comb, "frame");
     assert_eq!(comb_frames.len(), 5);
     for f in &comb_frames {
         let dets = varr(&f["detections"]);
-        assert!(dets.len() <= 4, "combined mode must honor --max-det 4, got {}", dets.len());
-        assert!(dets.windows(2).all(|w| w[0]["score"].as_f64() >= w[1]["score"].as_f64()));
-        for d in dets {
-            let sc = d["score"].as_f64().unwrap();
-            assert!((0.25..=1.0).contains(&sc), "combined box score {sc} must satisfy --conf 0.25");
-        }
-        assert!(f.get("adaptive_crops").is_some() && f.get("crop_stats").is_some());
-        assert_eq!(
-            f["crop_stats"]["merged_detections"].as_u64(),
-            Some(dets.len() as u64),
-            "crop_stats.merged_detections must match post-TC emitted detections count"
-        );
+        assert!(dets.len() <= 4 && dets.iter().all(|d| (0.25..=1.0).contains(&vf(&d["score"]))));
+        assert_scores_desc(dets);
+        assert!(f.get("adaptive_crops").is_some() && f["crop_stats"]["merged_detections"] == dets.len());
     }
 
-    // 5. Provenance check without `--crop-classes`: `--conf` governs overview detections while
-    //    `--crop-conf` governs crop detections (no leaking sub-`--conf` overview boxes when
-    //    `--conf 1.0 --crop-conf 0.0`, and no dropping overview boxes when `--conf 0.25 --crop-conf 1.0`).
-    let single_hi = hi_dir.join("0000.png");
-    let l_hi_conf = cmd_lines(
-        &omni_detect(&model_path, "--image", &single_hi),
-        "--conf 1.0 --crop-conf 0.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu",
-    );
-    let f_hi_conf = first_event(&l_hi_conf, "frame");
-    let crop_rect = varr(&f_hi_conf["adaptive_crops"])[0]["rect"].as_array().unwrap();
-    let (cx1, cy1, cw, ch) = (
-        crop_rect[0].as_f64().unwrap(),
-        crop_rect[1].as_f64().unwrap(),
-        crop_rect[2].as_f64().unwrap(),
-        crop_rect[3].as_f64().unwrap(),
-    );
-    let hi_conf_dets = varr(&f_hi_conf["detections"]);
-    assert!(
-        !hi_conf_dets.is_empty(),
-        "expected crop detections to survive --conf 1.0 --crop-conf 0.0 inside sole crop"
-    );
-    assert_eq!(f_hi_conf["crop_stats"]["merged_detections"].as_u64(), Some(hi_conf_dets.len() as u64));
-    for d in hi_conf_dets {
-        // Every surviving box with `--conf 1.0 --crop-conf 0.0` must come from inside the sole crop.
-        assert!(
-            d["x1"].as_f64().unwrap() >= cx1 - 1e-3
-                && d["y1"].as_f64().unwrap() >= cy1 - 1e-3
-                && d["x2"].as_f64().unwrap() <= cx1 + cw + 1e-3
-                && d["y2"].as_f64().unwrap() <= cy1 + ch + 1e-3,
-            "overview box leaked past --conf 1.0 outside sole crop [{cx1},{cy1},{cw},{ch}]: {d}"
-        );
+    // 5. Provenance check: `--conf` governs overview while `--crop-conf` governs crops.
+    let l_hc = t.lines("omni detect --model @tiny_omni_tc.folo --image @hi_frames/0000.png --conf 1.0 --crop-conf 0.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu");
+    let f_hc = first_event(&l_hc, "frame");
+    let r = varr(&varr(&f_hc["adaptive_crops"])[0]["rect"]);
+    let (cx1, cy1, cw, ch) = (vf(&r[0]), vf(&r[1]), vf(&r[2]), vf(&r[3]));
+    let hc_dets = varr(&f_hc["detections"]);
+    assert!(!hc_dets.is_empty() && f_hc["crop_stats"]["merged_detections"] == hc_dets.len());
+    for d in hc_dets {
+        assert!(vf(&d["x1"]) >= cx1 - 1e-3 && vf(&d["y1"]) >= cy1 - 1e-3);
+        assert!(vf(&d["x2"]) <= cx1 + cw + 1e-3 && vf(&d["y2"]) <= cy1 + ch + 1e-3);
     }
 
-    let l_hi_crop = cmd_lines(
-        &omni_detect(&model_path, "--image", &single_hi),
-        "--conf 0.25 --crop-conf 1.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu",
-    );
-    let f_hi_crop = first_event(&l_hi_crop, "frame");
-    let kept_overview = varr(&f_hi_crop["detections"]);
-    assert!(
-        !kept_overview.is_empty(),
-        "overview detections >= --conf 0.25 must not be dropped by --crop-conf 1.0"
-    );
-    assert_eq!(f_hi_crop["crop_stats"]["merged_detections"].as_u64(), Some(kept_overview.len() as u64));
+    let l_hr = t.lines("omni detect --model @tiny_omni_tc.folo --image @hi_frames/0000.png --conf 0.25 --crop-conf 1.0 --iou 0.7 --no-anticipate --adaptive-crops 1 --crop-size 32 --temporal-confidence --device cpu");
+    let f_hr = first_event(&l_hr, "frame");
+    let kept = varr(&f_hr["detections"]);
+    assert!(!kept.is_empty() && f_hr["crop_stats"]["merged_detections"] == kept.len());
 
-    // 6. Standalone `--frames --temporal-confidence` (without `--adaptive-crops`) resets its
-    //    confidence filter across mixed-resolution frames (64x48 -> 64x48 -> 96x64).
-    let mix_dir = dir.path().join("frames_mixed");
-    write_rgb(&mix_dir.join("0000.png"), 64, 48, [120, 160, 200]);
-    write_rgb(&mix_dir.join("0001.png"), 64, 48, [120, 160, 200]);
-    write_rgb(&mix_dir.join("0002.png"), 96, 64, [120, 160, 200]);
-    let l_mix = cmd_lines(
-        &omni_detect(&model_path, "--frames", &mix_dir),
-        "--conf 0.05 --iou 0.7 --predictive-fusion off --no-anticipate --temporal-confidence --device cpu",
-    );
-    let mix_frames = events_of(&l_mix, "frame");
-    assert_eq!(mix_frames.len(), 3);
-    assert_eq!(mix_frames[0]["image"], json!([64, 48]));
-    assert_eq!(mix_frames[2]["image"], json!([96, 64]));
-    let scores_of = |f: &serde_json::Value| -> Vec<f64> {
-        varr(&f["detections"]).iter().map(|d| d["score"].as_f64().unwrap()).collect()
-    };
-    let (s0, s1, s2) = (scores_of(mix_frames[0]), scores_of(mix_frames[1]), scores_of(mix_frames[2]));
-    assert!(!s0.is_empty(), "expected detections on mixed-size stream");
-    assert_ne!(s1, s0, "frame 1 at same resolution should reflect temporal continuity");
-    assert_eq!(
-        s2, s0,
-        "frame 2 after 64x48 -> 96x64 resize must reset temporal confidence to frame-0 scores"
-    );
+    // 6. Standalone `--frames --temporal-confidence` resets across mixed-resolution frames.
+    write_rgb(&t.join("frames_mixed/0000.png"), 64, 48, [120, 160, 200]);
+    write_rgb(&t.join("frames_mixed/0001.png"), 64, 48, [120, 160, 200]);
+    write_rgb(&t.join("frames_mixed/0002.png"), 96, 64, [120, 160, 200]);
+    let l_mix = t.lines("omni detect --model @tiny_omni_tc.folo --frames @frames_mixed --conf 0.05 --iou 0.7 --predictive-fusion off --no-anticipate --temporal-confidence --device cpu");
+    let mf = events_of(&l_mix, "frame");
+    assert!(mf.len() == 3 && mf[0]["image"] == json!([64, 48]) && mf[2]["image"] == json!([96, 64]));
+    let scores_of = |f: &Value| varr(&f["detections"]).iter().map(|d| vf(&d["score"])).collect::<Vec<_>>();
+    let (s0, s1, s2) = (scores_of(mf[0]), scores_of(mf[1]), scores_of(mf[2]));
+    assert!(!s0.is_empty() && s1 != s0 && s2 == s0);
     assert_eq!(first_event(&l_mix, "done")["temporal_confidence"], true);
 }

@@ -8,26 +8,19 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    DEFAULT_TIMEOUT, argv, assert_describe_has, folo_cmd_clean, json_lines, run_cmd_timeout, s, spawn_serve,
-    tiny_omni, varr, vs, vstr,
+    DEFAULT_TIMEOUT, assert_describe_has, assert_match, folo_cmd_clean, json_lines, run_cmd_timeout, s,
+    spawn_serve, tiny_omni, varr, vmap_str, vs, vstr, vstrs,
 };
 use folo_test_support::TestDir;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(60);
 
 fn run_rl(args: &[&str]) -> (i32, Vec<Value>, String) {
     let mut c = folo_cmd_clean();
-    c.arg("rl").args(args).arg("--json");
-    c.env("FOLO_GPU_ADAPTER", "folo-cli-tests-no-such-adapter");
+    c.arg("rl").args(args).arg("--json").env("FOLO_GPU_ADAPTER", "folo-cli-tests-no-such-adapter");
     let (code, stdout, stderr) = run_cmd_timeout(c, DEADLINE);
     (code, json_lines(&stdout), stderr)
-}
-
-fn assert_agents(connection: &[&str]) {
-    let agents = rl_ok(&[&["agents"][..], connection].concat());
-    let ids: Vec<_> = varr(&agents["agents"]).iter().map(|a| vs(&a["id"])).collect();
-    assert_eq!(ids, ["claude", "codex", "antigravity"]);
 }
 
 fn rl_ok(args: &[&str]) -> Value {
@@ -36,63 +29,57 @@ fn rl_ok(args: &[&str]) -> Value {
     records.remove(0)
 }
 
+fn assert_agents(conn: &[&str]) {
+    assert_eq!(
+        vmap_str(&rl_ok(&[&["agents"][..], conn].concat())["agents"], "id"),
+        ["claude", "codex", "antigravity"]
+    );
+}
+
 #[test]
 fn describe_includes_rl_command_and_subcommands() {
-    let (code, lines, stderr) = {
-        let mut c = folo_cmd_clean();
-        c.args(["describe", "--json", "--no-mcp-tools"]);
-        let (code, stdout, stderr) = run_cmd_timeout(c, DEADLINE);
-        (code, json_lines(&stdout), stderr)
-    };
-    assert_eq!((code, lines.len()), (0, 1), "{stderr}");
-    let cmds: Vec<&str> = varr(&lines[0]["commands"]).iter().map(|c| vs(&c["name"])).collect();
-    assert!(cmds.contains(&"rl"), "missing `rl` in {cmds:?}");
+    let mut c = folo_cmd_clean();
+    c.args(["describe", "--json", "--no-mcp-tools"]);
+    let (code, stdout, stderr) = run_cmd_timeout(c, DEADLINE);
+    let lines = json_lines(&stdout);
+    assert!(
+        code == 0 && lines.len() == 1 && vmap_str(&lines[0]["commands"], "name").contains(&"rl"),
+        "{stderr}"
+    );
 
     let desc = assert_describe_has(
         &["rl"],
         "subcommands",
         &["agents", "base-models", "register", "envs", "generate", "train", "runs", "stop", "policies"],
     );
-    let arg_names: Vec<&str> = varr(&desc["args"]).iter().map(|a| vs(&a["name"])).collect();
-    for flag in ["data_dir", "server", "token", "tls_ca"] {
-        assert!(arg_names.contains(&flag), "missing `{flag}` on `folo rl`: {arg_names:?}");
-    }
+    let arg_names = vmap_str(&desc["args"], "name");
+    assert!(["data_dir", "server", "token", "tls_ca"].iter().all(|f| arg_names.contains(f)), "{arg_names:?}");
 }
 
 #[test]
 fn embedded_agents_envs_and_register() {
     let dir = TestDir::new("cli-rl-embedded");
-    let data = dir.join("data");
+    let (data, ckpt) = (dir.join("data"), dir.join("tiny_omni.folo"));
+    let ds = s(&data);
+    assert_agents(&["--data-dir", ds]);
 
-    assert_agents(&["--data-dir", s(&data)]);
-
-    let envs_v = rl_ok(&["envs", "--data-dir", s(&data)]);
+    let envs_v = rl_ok(&["envs", "--data-dir", ds]);
     let envs = varr(&envs_v["envs"]);
-    assert_eq!(envs.len(), 10, "expected 10 built-in environments, got {}", envs.len());
-    assert!(envs.iter().all(|e| vs(&e["source"]) == "builtin"));
-    assert!(envs.iter().all(|e| vs(&e["id"]).starts_with("builtin:")));
+    assert!(
+        envs.len() == 10
+            && envs.iter().all(|e| vs(&e["source"]) == "builtin" && vs(&e["id"]).starts_with("builtin:"))
+    );
+    assert!(varr(&rl_ok(&["envs", "--data-dir", ds, "--source", "agent"])["envs"]).is_empty());
+    let hard = rl_ok(&["envs", "--data-dir", ds, "--difficulty", "hard"]);
+    let hard_list = varr(&hard["envs"]);
+    assert!(!hard_list.is_empty() && hard_list.iter().all(|e| vs(&e["difficulty"]) == "hard"));
 
-    let agent_envs = rl_ok(&["envs", "--data-dir", s(&data), "--source", "agent"]);
-    assert!(varr(&agent_envs["envs"]).is_empty());
-
-    let hard_envs = rl_ok(&["envs", "--data-dir", s(&data), "--difficulty", "hard"]);
-    let hard_list = varr(&hard_envs["envs"]);
-    assert!(!hard_list.is_empty(), "{hard_envs}");
-    assert!(hard_list.iter().all(|e| vs(&e["difficulty"]) == "hard"), "{hard_envs}");
-
-    let ckpt = dir.join("tiny_omni.folo");
     tiny_omni(&ckpt, "arena", 7);
-
-    let reg = rl_ok(&["register", s(&ckpt), "--name", "tiny-arena", "--data-dir", s(&data)]);
+    let reg = rl_ok(&["register", s(&ckpt), "--name", "tiny-arena", "--data-dir", ds]);
     let reg_id = vstr(&reg["id"]);
-    assert!(reg_id.starts_with("omni:"), "{reg}");
-    assert_eq!(vs(&reg["kind"]), "omni");
-    assert_eq!(vs(&reg["name"]), "tiny-arena");
-    assert_eq!(reg["ready_for_direct_rl"], true);
-
-    let bases = rl_ok(&["base-models", "--data-dir", s(&data)]);
-    let ids: Vec<&str> = varr(&bases["models"]).iter().map(|m| vs(&m["id"])).collect();
-    assert!(ids.contains(&reg_id.as_str()), "registered {reg_id} missing from {ids:?}");
+    assert!(reg_id.starts_with("omni:"));
+    assert_match(&reg, json!({"kind": "omni", "name": "tiny-arena", "ready_for_direct_rl": true}));
+    assert!(vmap_str(&rl_ok(&["base-models", "--data-dir", ds])["models"], "id").contains(&reg_id.as_str()));
 }
 
 #[test]
@@ -102,103 +89,70 @@ fn mock_server_end_to_end_generate_train_and_policies() {
     serve_cmd
         .args(["serve", "--mock", "--port", "0", "--json", "--web-dir", s(&dir.join("no-web"))])
         .env("FOLO_GPU_BACKEND", "webgpu");
-    // Declared AFTER `TestDir` so the server child is killed before the directory is removed.
     let served = spawn_serve(serve_cmd, DEFAULT_TIMEOUT, false);
     let url = served.url.as_str();
-
+    let srv_lines = |spec: &str, extra: &[&str]| {
+        let mut a: Vec<&str> = spec.split_whitespace().collect();
+        a.extend_from_slice(extra);
+        a.extend(["--server", url]);
+        let (code, records, stderr) = run_rl(&a);
+        assert_eq!(code, 0, "{spec}: {stderr}\n{records:?}");
+        records
+    };
+    let srv = |spec: &str, extra: &[&str]| {
+        let mut r = srv_lines(spec, extra);
+        assert_eq!(r.len(), 1, "{spec}: {r:?}");
+        r.remove(0)
+    };
     assert_agents(&["--server", url]);
 
-    let bases_v = rl_ok(&["base-models", "--server", url]);
+    let bases_v = srv("base-models", &[]);
     let bases = varr(&bases_v["models"]);
     assert!(bases.len() >= 3, "{bases_v}");
-    let base_id = |kind: &str| {
-        bases
-            .iter()
-            .find(|m| vs(&m["kind"]) == kind)
-            .map(|m| vstr(&m["id"]))
-            .unwrap_or_else(|| panic!("seeded {kind} base model"))
-    };
+    let base_id = |kind: &str| vstr(&bases.iter().find(|m| vs(&m["kind"]) == kind).unwrap()["id"]);
     let omni_id = base_id("omni");
-    let generate = |extra: &[&str], count: &str, spread: &str| {
-        let mut args = vec!["generate", "--server", url, "--agent", "codex", "--base", &omni_id];
-        args.extend_from_slice(extra);
-        args.extend(["--count", count, "--spread", spread]);
-        rl_ok(&args)
-    };
-    let gen_v = generate(&["--goal", "dodge hazards"], "3", "curriculum");
+
+    let gen_v = srv(
+        &format!("generate --agent codex --base {omni_id} --count 3 --spread curriculum"),
+        &["--goal", "dodge hazards"],
+    );
     let gen_envs = varr(&gen_v["envs"]);
-    assert_eq!(gen_envs.len(), 3, "{gen_v}");
-    assert!(gen_v["rationale"].is_string());
+    assert!(gen_envs.len() == 3 && gen_v["rationale"].is_string());
     assert!(gen_v["usage"]["calls"].as_u64().unwrap_or(0) >= 1);
     let env1 = vstr(&gen_envs[0]["id"]);
-    assert!(env1.starts_with("rlenv_"), "{gen_envs:?}");
+    assert!(env1.starts_with("rlenv_"));
+    assert_eq!(varr(&srv(&format!("envs --source agent --base {omni_id}"), &[])["envs"]).len(), 3);
 
-    let filtered = rl_ok(&["envs", "--server", url, "--source", "agent", "--base", &omni_id]);
-    assert_eq!(varr(&filtered["envs"]).len(), 3, "{filtered}");
+    let hard_gen = srv(&format!("generate --agent codex --base {omni_id} --count 2 --spread hard"), &[]);
+    let hge = varr(&hard_gen["envs"]);
+    assert!(hge.len() == 2 && hge.iter().all(|e| matches!(vs(&e["difficulty"]), "hard" | "adversarial")));
+    let hf_v = srv("envs --difficulty hard", &[]);
+    let hf = varr(&hf_v["envs"]);
+    assert!(!hf.is_empty() && hf.iter().all(|e| vs(&e["difficulty"]) == "hard"));
 
-    let hard_gen = generate(&[], "2", "hard");
-    let hard_gen_envs = varr(&hard_gen["envs"]);
-    assert_eq!(hard_gen_envs.len(), 2, "{hard_gen}");
-    assert!(
-        hard_gen_envs.iter().all(|e| matches!(vs(&e["difficulty"]), "hard" | "adversarial")),
-        "{hard_gen}"
-    );
-
-    let hard_filtered = rl_ok(&["envs", "--server", url, "--difficulty", "hard"]);
-    let hard_filtered_envs = varr(&hard_filtered["envs"]);
-    assert!(!hard_filtered_envs.is_empty(), "{hard_filtered}");
-    assert!(hard_filtered_envs.iter().all(|e| vs(&e["difficulty"]) == "hard"), "{hard_filtered}");
-
-    let train = |base: &str, extra: &[&str], flags: &str| {
-        let mut args = vec!["train", "--server", url, "--base", base];
-        args.extend_from_slice(extra);
-        let (code, records, stderr) = run_rl(&argv(&args, flags));
-        assert_eq!(code, 0, "stderr:\n{stderr}\nrecords: {records:?}");
-        records
-    };
-    let records = train(&omni_id, &["--envs", &env1], "--iterations 2 --wait");
-    assert!(records.len() >= 2, "{records:?}");
-    assert_eq!(vs(&records[0]["event"]), "started");
+    let records = srv_lines(&format!("train --base {omni_id} --envs {env1} --iterations 2 --wait"), &[]);
+    assert!(records.len() >= 2 && records[0]["event"] == "started");
     let finished = records.last().unwrap();
-    assert_eq!(vs(&finished["event"]), "finished");
-    assert_eq!(vs(&finished["status"]), "done");
-    assert_eq!(finished["iteration"], 2);
-    assert!(finished["transfer"].is_object(), "{finished}");
-    assert!(!varr(&finished["env_scores"]).is_empty(), "{finished}");
-    let run_id = vstr(&finished["id"]);
-    let policy_id = vstr(&finished["policy_id"]);
-    assert!(policy_id.starts_with("rlpol_"), "{finished}");
+    assert_match(finished, json!({"event": "finished", "status": "done", "iteration": 2}));
+    assert!(finished["transfer"].is_object() && !varr(&finished["env_scores"]).is_empty());
+    let (run_id, policy_id) = (vstr(&finished["id"]), vstr(&finished["policy_id"]));
+    assert!(policy_id.starts_with("rlpol_"));
+    assert!(vmap_str(&srv("runs", &[])["runs"], "id").contains(&run_id.as_str()));
+    assert!(vmap_str(&srv("policies", &[])["policies"], "id").contains(&policy_id.as_str()));
 
-    let runs_v = rl_ok(&["runs", "--server", url]);
-    let run_ids: Vec<&str> = varr(&runs_v["runs"]).iter().map(|r| vs(&r["id"])).collect();
-    assert!(run_ids.contains(&run_id.as_str()), "{runs_v}");
-
-    let policies_v = rl_ok(&["policies", "--server", url]);
-    let pol_ids: Vec<&str> = varr(&policies_v["policies"]).iter().map(|p| vs(&p["id"])).collect();
-    assert!(pol_ids.contains(&policy_id.as_str()), "{policies_v}");
-
-    // One-shot generate + train in a single CLI invocation, plus --no-wait mode.
-    let generated = |base: &str, extra: &[&str], flags: &str| {
-        let records = train(base, extra, flags);
-        assert_eq!(records.len(), 2, "{records:?}");
-        assert_eq!(vs(&records[0]["event"]), "generated_envs");
-        assert_eq!(varr(&records[0]["envs"]).len(), 2);
-        records
-    };
-    let oneshot = generated(
-        &omni_id,
-        &["--agent", "claude", "--generate-envs", "2", "--goal", "collect targets"],
-        "--iterations 2 --no-wait",
+    let oneshot = srv_lines(
+        &format!("train --base {omni_id} --agent claude --generate-envs 2 --iterations 2 --no-wait"),
+        &["--goal", "collect targets"],
     );
-    assert_eq!(varr(&oneshot[1]["env_ids"]).len(), 2);
-    assert!(vstr(&oneshot[1]["id"]).starts_with("rlrun_"));
+    assert!(oneshot.len() == 2 && oneshot[0]["event"] == "generated_envs", "{oneshot:?}");
+    assert!(varr(&oneshot[0]["envs"]).len() == 2 && varr(&oneshot[1]["env_ids"]).len() == 2);
+    assert!(vs(&oneshot[1]["id"]).starts_with("rlrun_"));
 
-    // Combining explicit --envs with --agent --generate-envs on a detect base must inherit the
-    // existing env's action space so the generated envs match and the run is accepted cleanly.
-    let detect_id = base_id("detect");
-    let mixed =
-        generated(&detect_id, &["--envs", "builtin:arena"], "--agent codex --generate-envs 2 --no-wait");
-    let mixed_env_ids: Vec<&str> = varr(&mixed[1]["env_ids"]).iter().map(vs).collect();
-    assert_eq!(mixed_env_ids.len(), 3, "{mixed:?}");
-    assert_eq!(mixed_env_ids[0], "builtin:arena");
+    let det_id = base_id("detect");
+    let spec =
+        format!("train --base {det_id} --envs builtin:arena --agent codex --generate-envs 2 --no-wait");
+    let mixed = srv_lines(&spec, &[]);
+    assert!(mixed.len() == 2 && mixed[0]["event"] == "generated_envs" && varr(&mixed[0]["envs"]).len() == 2);
+    let mixed_ids = vstrs(&mixed[1]["env_ids"]);
+    assert!(mixed_ids.len() == 3 && mixed_ids[0] == "builtin:arena");
 }

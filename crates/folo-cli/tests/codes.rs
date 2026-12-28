@@ -19,8 +19,11 @@ fn literal_codes<'a>(text: &'a str, prefix: &str) -> Vec<(&'a str, &'a str)> {
     while let Some(i) = rest.find(prefix) {
         rest = &rest[i + prefix.len()..];
         let variant_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        let Some(after) = rest[variant_end..].trim_start().strip_prefix(',') else { continue };
-        let Some(lit) = after.trim_start().strip_prefix('"') else { continue };
+        let Some(lit) =
+            rest[variant_end..].trim_start().strip_prefix(',').and_then(|s| s.trim_start().strip_prefix('"'))
+        else {
+            continue;
+        };
         let Some(end) = lit.find('"') else { continue };
         let code = &lit[..end];
         if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
@@ -40,8 +43,7 @@ fn helper_codes<'a>(file: &Path, text: &'a str, name: &str) -> Vec<&'a str> {
     let (mut out, bytes, mut offset) = (Vec::new(), text.as_bytes(), 0);
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     while let Some(rel) = text[offset..].find(name) {
-        let start = offset + rel;
-        let after_name = start + name.len();
+        let (start, after_name) = (offset + rel, offset + rel + name.len());
         offset = after_name;
         if start > 0 && is_id(bytes[start - 1]) {
             continue;
@@ -73,13 +75,8 @@ fn every_error_code_is_in_the_shared_vocabulary() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let bench_mod = std::fs::read_to_string(crates.join("folo-cli/src/bench/mod.rs")).unwrap();
     for (helper, variant) in [("rt_err", "ExitCode::Runtime"), ("not_found_err", "ExitCode::NotFound")] {
-        let sig = format!("fn {helper}(");
-        let start = bench_mod.find(&sig).unwrap_or_else(|| panic!("missing `{sig}` in bench/mod.rs"));
-        let body_end = bench_mod[start..].find('}').unwrap();
-        assert!(
-            bench_mod[start..start + body_end].contains(variant),
-            "bench/mod.rs `{helper}` must construct `{variant}`"
-        );
+        let start = bench_mod.find(&format!("fn {helper}(")).unwrap_or_else(|| panic!("missing `{helper}`"));
+        assert!(bench_mod[start..start + bench_mod[start..].find('}').unwrap()].contains(variant));
     }
 
     let mut files = Vec::new();
@@ -117,8 +114,7 @@ fn every_error_code_is_in_the_shared_vocabulary() {
             seen += 1;
         }
     }
-    assert!(seen > 50, "the scan found {seen} codes");
-    assert!(helper_seen >= 45, "the helper scan found {helper_seen} codes");
+    assert!(seen > 50 && helper_seen >= 45, "seen={seen} helper_seen={helper_seen}");
     for what in ["dataset", "image", "model", "run", "label_job", "path", "device", "ffmpeg"] {
         assert_eq!(folo_api::codes::exit_code(&format!("{what}_not_found")), 3, "{what}");
     }

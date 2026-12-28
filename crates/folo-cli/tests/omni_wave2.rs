@@ -6,183 +6,121 @@
 mod common;
 
 use common::{
-    OmniOptions, TINY_JOINT_STEP, assert_match, assert_near, cmd_json, cmd_lines, cmd_ok, events_of,
-    first_event, invalid_config, omni_detect, omni_resume, omni_train, rl_resume, rl_train, s,
-    save_tiny_model, save_tiny_omni, synth_arena, write_rgb,
+    Cli, OmniOptions, assert_match, assert_near, events_of, first_event, save_tiny_model, save_tiny_omni, vf,
+    write_rgb,
 };
-use folo_test_support::TestDir;
 use serde_json::json;
 
 #[test]
 fn omni_train_sota_v2_adaptive_balance_and_low_coverage_transfer_warning() {
-    let dir = TestDir::new("cli-omni-wave2-train");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 101");
+    let t = Cli::new("cli-omni-wave2-train");
+    t.ok("omni synth --env arena --out @arena_ds --episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 101");
 
-    let run_dir = dir.join("run_v2");
-    let done = cmd_ok(
-        &omni_train(&ds, &run_dir),
-        "--scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --sota-v2 --adaptive-task-balance --laplacian-flow-weight 0.3 --flow-straightness-weight 0.2 --prior-grad-scale 0.25 --small-entity-knockout-prob 0.3 --tensor-cores --seed 11",
-    );
-    assert_match(
-        &done,
-        json!({"event": "done", "sota": true, "sota_v2": true, "adaptive_task_balance": true, "tensor_cores": true}),
-    );
-    let last_ckpt = run_dir.join("weights/last.folo");
-    assert!(last_ckpt.is_file());
+    let tr = t.ok("omni train --dataset @arena_ds --output @run_v2 --scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --sota-v2 --adaptive-task-balance --laplacian-flow-weight 0.3 --flow-straightness-weight 0.2 --prior-grad-scale 0.25 --small-entity-knockout-prob 0.3 --tensor-cores --seed 11");
+    assert_match(&tr, json!({"event": "done", "sota": true, "sota_v2": true, "adaptive_task_balance": true}));
+    assert!(tr["tensor_cores"] == true && t.join("run_v2/weights/last.folo").is_file());
+    let res = t.ok("omni train --dataset @arena_ds --output @run_v2 --resume @run_v2/weights/last.folo --device cpu --steps 1");
+    assert_match(&res, json!({"event": "done", "sota_v2": true, "adaptive_task_balance": true}));
 
-    let resumed = cmd_ok(&omni_resume(&ds, &run_dir, &last_ckpt), "--device cpu --steps 1");
-    assert_match(&resumed, json!({"event": "done", "sota_v2": true, "adaptive_task_balance": true}));
-
-    // Low-coverage transfer warning surfaced once in stderr + `transfer` event + `done.transfer`.
-    let v1_n_path = dir.join("folo_n_coco.folo");
     let coco80: Vec<String> = (0..80).map(|i| format!("c{i}")).collect();
-    let coco_refs: Vec<&str> = coco80.iter().map(String::as_str).collect();
-    save_tiny_model(&v1_n_path, &coco_refs, None, 102);
-    let (code, lines, stderr) = cmd_json(
-        &[
-            "omni",
-            "train",
-            "--dataset",
-            s(&ds),
-            "--transfer-from",
-            s(&v1_n_path),
-            "--output",
-            s(&dir.join("run_xfer")),
-        ],
-        &format!("{TINY_JOINT_STEP} --seed 12"),
+    save_tiny_model(
+        &t.join("folo_n_coco.folo"),
+        &coco80.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+        102,
     );
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(stderr.matches("warning: low warm-start transfer coverage").count(), 1, "{stderr}");
+    let (code, lines, stderr) = t.run("omni train --dataset @arena_ds --transfer-from @folo_n_coco.folo --output @run_xfer --scale tiny-test --mode joint --device cpu --steps 1 --batch 2 --context 2 --no-ema --seed 12");
+    assert!(
+        code == 0 && stderr.matches("warning: low warm-start transfer coverage").count() == 1,
+        "{stderr}"
+    );
     let xfer = first_event(&lines, "transfer");
     assert!(
-        xfer["coverage"].as_f64().unwrap() < 0.25
-            && xfer["low_coverage_warning"].as_str().is_some_and(|w| w.contains("BatchNorm2d"))
-            && lines.last().unwrap()["transfer"]["low_coverage_warning"].is_string()
+        vf(&xfer["coverage"]) < 0.25 && lines.last().unwrap()["transfer"]["low_coverage_warning"].is_string()
     );
+    assert!(xfer["low_coverage_warning"].as_str().is_some_and(|w| w.contains("BatchNorm2d")));
 
-    for bad in ["--prior-grad-scale 1.5", "--small-entity-knockout-prob -0.1"] {
-        invalid_config(
-            &["omni", "train", "--dataset", s(&ds)],
-            &format!("--scale tiny-test --device cpu --steps 1 {bad}"),
-        );
-    }
+    t.bads(&[
+        "omni train --dataset @arena_ds --scale tiny-test --device cpu --steps 1 --prior-grad-scale 1.5",
+        "omni train --dataset @arena_ds --scale tiny-test --device cpu --steps 1 --small-entity-knockout-prob -0.1",
+    ]);
 }
 
 #[test]
 fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
-    let dir = TestDir::new("cli-omni-wave2-rl-plan");
-    let ds = dir.join("arena_ds");
-    synth_arena("omni", &ds, "--episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 111");
-    let model = dir.join("tiny_omni.folo");
-    save_tiny_omni(&model, "arena", 109, OmniOptions { object_prior: true, ..Default::default() });
-
-    let sota_policy = dir.join("sota_policy.folo");
-    let rl_sota = cmd_ok(
-        &rl_train(&model, &ds, &sota_policy),
-        "--sota --iterations 1 --batch-size 2 --horizon 2 --hidden-dim 32 --critics 2 --steps 1 --no-amp --tensor-cores --seed 5 --device cpu",
+    let t = Cli::new("cli-omni-wave2-rl-plan");
+    t.ok("omni synth --env arena --out @arena_ds --episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 111");
+    save_tiny_omni(
+        &t.join("tiny_omni.folo"),
+        "arena",
+        109,
+        OmniOptions { object_prior: true, ..Default::default() },
     );
+
+    let rl_sota = t.ok("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @sota_policy.folo --sota --iterations 1 --batch-size 2 --horizon 2 --hidden-dim 32 --critics 2 --steps 1 --no-amp --tensor-cores --seed 5 --device cpu");
     assert_match(
         &rl_sota,
-        json!({"event": "done", "sota": true, "feature_mode": "geospatial", "use_q_critic": true, "simnorm_groups": 8, "twohot_bins": 65, "tensor_cores": true}),
+        json!({"event": "done", "sota": true, "feature_mode": "geospatial", "use_q_critic": true}),
     );
+    assert_match(&rl_sota, json!({"simnorm_groups": 8, "twohot_bins": 65, "tensor_cores": true}));
     assert_near(&rl_sota["actor_lr"], 5e-4, 1e-12);
     assert_near(&rl_sota["critic_lr"], 2e-3, 1e-12);
-    assert!(sota_policy.is_file());
+    assert!(t.join("sota_policy.folo").is_file());
 
-    // The ranked preset overrides clap defaults but keeps an explicit rollout budget.
-    let ranked = cmd_ok(
-        &rl_train(&model, &ds, &dir.join("ranked.folo")),
-        "--ranked --relation-weight 3 --iterations 1 --batch-size 3 --no-amp --seed 5 --device cpu",
-    );
+    let ranked = t.ok("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @ranked.folo --ranked --relation-weight 3 --iterations 1 --batch-size 3 --no-amp --seed 5 --device cpu");
     assert_match(
         &ranked,
-        json!({"ranked": true, "relation_weight": 3.0, "feature_mode": "relations", "use_q_critic": true,
-            "batch_size": 3, "horizon": 2, "hidden_dim": 128, "simnorm_groups": 0}),
+        json!({"ranked": true, "relation_weight": 3.0, "feature_mode": "relations", "use_q_critic": true}),
     );
+    assert_match(&ranked, json!({"batch_size": 3, "horizon": 2, "hidden_dim": 128, "simnorm_groups": 0}));
 
-    let rl_lr = cmd_ok(
-        &rl_train(&model, &ds, &dir.join("sota_lr.folo")),
-        "--sota --actor-lr 0.0001 --critic-lr 0.0007 --iterations 1 --batch-size 2 --horizon 1 --hidden-dim 32 --critics 2 --steps 1 --no-amp --seed 5 --device cpu",
-    );
+    let rl_lr = t.ok("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @sota_lr.folo --sota --actor-lr 0.0001 --critic-lr 0.0007 --iterations 1 --batch-size 2 --horizon 1 --hidden-dim 32 --critics 2 --steps 1 --no-amp --seed 5 --device cpu");
     assert_eq!(rl_lr["event"], "done");
     assert_near(&rl_lr["actor_lr"], 1e-4, 1e-12);
     assert_near(&rl_lr["critic_lr"], 7e-4, 1e-12);
 
-    invalid_config(
-        &rl_train(&model, &ds, &dir.join("bad_simnorm.folo")),
-        "--hidden-dim 32 --simnorm-groups 6 --iterations 1 --device cpu",
-    );
-
-    let rl_custom = cmd_ok(
-        &rl_train(&model, &ds, &dir.join("custom_policy.folo")),
-        "--feature-mode legacy --q-critic --simnorm-groups 4 --iterations 1 --batch-size 2 --horizon 1 --hidden-dim 16 --critics 2 --steps 1 --no-amp --seed 6 --device cpu",
-    );
+    let cust = t.ok("omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @custom_policy.folo --feature-mode legacy --q-critic --simnorm-groups 4 --iterations 1 --batch-size 2 --horizon 1 --hidden-dim 16 --critics 2 --steps 1 --no-amp --seed 6 --device cpu");
     assert_match(
-        &rl_custom,
+        &cust,
         json!({"event": "done", "sota": false, "feature_mode": "legacy", "use_q_critic": true, "simnorm_groups": 4}),
     );
 
-    let bad_out = dir.join("bad_resume.folo");
-    for bad in ["--feature-mode legacy", "--no-q-critic", "--simnorm-groups 4"] {
-        invalid_config(
-            &rl_resume(&model, &ds, &sota_policy, &bad_out),
-            &format!("{bad} --iterations 1 --device cpu"),
-        );
-    }
-
-    let (cont_ds, cont_model) = (dir.join("drive_cont_ds"), dir.join("tiny_omni_cont.folo"));
-    cmd_ok(
-        &["omni", "synth", "--env", "drive", "--out", s(&cont_ds)],
-        "--continuous --episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 112",
-    );
+    t.ok("omni synth --env drive --out @drive_cont_ds --continuous --episodes 2 --steps 5 --size 32 --val-fraction 0.0 --seed 112");
     save_tiny_omni(
-        &cont_model,
+        &t.join("tiny_omni_cont.folo"),
         "drive",
         109,
         OmniOptions { continuous: true, object_prior: true, ..Default::default() },
     );
-    invalid_config(
-        &rl_train(&cont_model, &cont_ds, &dir.join("bad_cont_q.folo")),
-        "--q-critic --iterations 1 --hidden-dim 32 --device cpu",
-    );
+    t.bads(&[
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --output @bad_simnorm.folo --hidden-dim 32 --simnorm-groups 6 --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --resume @sota_policy.folo --output @bad_resume.folo --feature-mode legacy --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --resume @sota_policy.folo --output @bad_resume.folo --no-q-critic --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni.folo --dataset @arena_ds --resume @sota_policy.folo --output @bad_resume.folo --simnorm-groups 4 --iterations 1 --device cpu",
+        "omni rl-train --weights @tiny_omni_cont.folo --dataset @drive_cont_ds --output @bad_cont_q.folo --q-critic --iterations 1 --hidden-dim 32 --device cpu",
+    ]);
 
-    let plan_base = ["omni", "plan", "--model", s(&model), "--policy", s(&sota_policy), "--env", "arena"];
-    let plan_cem = cmd_ok(
-        &plan_base,
-        "--strategy cem --horizon 2 --samples 4 --iterations 1 --elites 2 --policy-prior-fraction 0.5 --fast-future-prior --fast-future-rl --tensor-cores --denoise-steps 1 --steps 1 --device cpu",
-    );
+    let p1 = t.ok("omni plan --model @tiny_omni.folo --policy @sota_policy.folo --env arena --strategy cem --horizon 2 --samples 4 --iterations 1 --elites 2 --policy-prior-fraction 0.5 --fast-future-prior --fast-future-rl --tensor-cores --denoise-steps 1 --steps 1 --device cpu");
     assert_match(
-        &plan_cem,
-        json!({"event": "done", "policy_guided": true, "fast_future_prior": true, "fast_future_rl": true, "tensor_cores": true}),
+        &p1,
+        json!({"event": "done", "policy_guided": true, "fast_future_prior": true, "fast_future_rl": true}),
     );
-    let plan_beam = cmd_ok(
-        &plan_base,
-        "--strategy beam --horizon 2 --beam-width 2 --fast-future-prior --fast-future-rl --denoise-steps 1 --steps 1 --device cpu",
-    );
+    assert_eq!(p1["tensor_cores"], true);
+    let p2 = t.ok("omni plan --model @tiny_omni.folo --policy @sota_policy.folo --env arena --strategy beam --horizon 2 --beam-width 2 --fast-future-prior --fast-future-rl --denoise-steps 1 --steps 1 --device cpu");
     assert_match(
-        &plan_beam,
+        &p2,
         json!({"event": "done", "policy_guided": true, "fast_future_prior": true, "fast_future_rl": true}),
     );
 
-    let frames_dir = dir.join("frames");
-    write_rgb(&frames_dir.join("0000.png"), 32, 32, [40, 120, 200]);
-    write_rgb(&frames_dir.join("0001.png"), 32, 32, [45, 130, 210]);
-    let lines = cmd_lines(
-        &omni_detect(&model, "--frames", &frames_dir),
-        "--no-reward-done --tensor-cores --conf 0.001 --device cpu",
-    );
-    for fe in events_of(&lines, "frame") {
-        assert!(fe["reward"].is_null() && fe["done_prob"].is_null(), "{fe}");
-    }
+    write_rgb(&t.join("frames/0000.png"), 32, 32, [40, 120, 200]);
+    write_rgb(&t.join("frames/0001.png"), 32, 32, [45, 130, 210]);
+    let lines = t.lines("omni detect --model @tiny_omni.folo --frames @frames --no-reward-done --tensor-cores --conf 0.001 --device cpu");
+    assert!(events_of(&lines, "frame").iter().all(|fe| fe["reward"].is_null() && fe["done_prob"].is_null()));
     assert_match(
         lines.last().unwrap(),
         json!({"event": "done", "emit_reward_done": false, "tensor_cores": true}),
     );
 
-    let roll = cmd_ok(
-        &["omni", "rollout", "--model", s(&model), "--env", "arena"],
-        "--horizon 2 --denoise-steps 1 --tensor-cores --device cpu",
-    );
+    let roll = t.ok("omni rollout --model @tiny_omni.folo --env arena --horizon 2 --denoise-steps 1 --tensor-cores --device cpu");
     assert_match(&roll, json!({"event": "done", "tensor_cores": true}));
 }
