@@ -26,37 +26,51 @@ fn git_stdout(args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+// A successful symbolic-ref is not a detached HEAD. Cargo trims trailing whitespace
+// in directives, including Unicode whitespace allowed in a Git ref name.
+fn branch_name(bytes: &[u8]) -> Result<&str, ()> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let name = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
+    if !name.starts_with("refs/") || name.contains(['\r', '\n']) || name.split('/').any(|s| s.trim_end() != s)
+    {
+        return Err(());
+    }
+    Ok(name)
+}
+
+fn recheck_revision() -> Option<String> {
+    // Cargo's line protocol cannot represent every Git path. An intentionally absent
+    // file keeps the revision and release tag fresh on subsequent incremental builds.
+    let dir =
+        std::env::var("OUT_DIR").ok().filter(|p| !p.contains(['\r', '\n'])).unwrap_or_else(|| ".".into());
+    println!("cargo:rerun-if-changed={dir}/.folo-recheck-git");
+    git(&["rev-parse", "--verify", "HEAD"])
+}
+
 /// Resolve all watch paths and the commit in one process. Let Git locate both worktree-private
 /// and shared paths. With --revs-only an unborn HEAD gives just the paths, no literal "HEAD".
 fn checkout_revision(watch_tags: bool) -> Option<String> {
-    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    let raw = git_stdout(&["symbolic-ref", "-q", "HEAD"]);
+    let Ok(branch) = raw.as_deref().map(branch_name).transpose() else { return recheck_revision() };
     let mut args = vec!["rev-parse", "--git-path", "HEAD", "--git-path", "packed-refs"];
     if watch_tags {
         args.extend(["--git-path", "refs/tags"]);
     }
     let log;
-    if let Some(name) = &branch {
+    if let Some(name) = branch {
         log = format!("logs/{name}");
         args.extend(["--git-path", name, "--git-path", &log]);
     }
     args.extend(["--revs-only", "HEAD"]);
     let bytes = git_stdout(&args)?;
-    let fallback = || {
-        // Cargo's line protocol cannot represent every Git path. An intentionally absent
-        // file keeps the revision and release tag fresh on subsequent incremental builds.
-        let dir =
-            std::env::var("OUT_DIR").ok().filter(|p| !p.contains(['\r', '\n'])).unwrap_or_else(|| ".".into());
-        println!("cargo:rerun-if-changed={dir}/.folo-recheck-git");
-        git(&["rev-parse", "--verify", "HEAD"])
-    };
-    let Ok(output) = std::str::from_utf8(&bytes) else { return fallback() };
+    let Ok(output) = std::str::from_utf8(&bytes) else { return recheck_revision() };
     parse_revision(output, watch_tags, branch.is_some(), |path| {
         // A missing watch path would make Cargo re-run the script on every build.
         if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     })
-    .unwrap_or_else(|()| fallback())
+    .unwrap_or_else(|()| recheck_revision())
 }
 
 fn parse_revision(
@@ -97,6 +111,18 @@ fn parse_revision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_names_must_survive_cargo_watch_parsing() {
+        for suffix in ["", "\n", "\r\n"] {
+            let raw = format!("refs/heads/team/café{suffix}");
+            assert_eq!(branch_name(raw.as_bytes()), Ok("refs/heads/team/café"));
+        }
+        assert!(branch_name(b"refs/heads/team/\xff\n").is_err());
+        for name in ["refs/heads/team/topic\u{a0}\n", "refs/heads/team\u{2003}/topic\n"] {
+            assert!(branch_name(name.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn watch_loose_or_packed_branch_and_handle_detached_and_unborn_heads() {
