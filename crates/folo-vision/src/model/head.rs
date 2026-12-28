@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use super::init::LayerInit;
+use super::v2::CrossKdFeatures;
 
 /// Capture before either the box/class split or the per-level split can move to another worker.
 /// A training head can run under no-grad during recalibration or guarded recomputation.
@@ -47,6 +48,15 @@ pub struct BoxBranch {
 impl_module_children!(BoxBranch => conv0, conv1, out);
 impl_fuse!(BoxBranch => conv0, conv1);
 
+impl BoxBranch {
+    /// Forward returning `(box_logits [B, 4·reg_max, H, W], conv0_feat [B, hidden, H, W])` for CrossKD.
+    pub fn forward_with_cross(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let mid = self.conv0.forward(x)?;
+        let out = self.out.forward(&self.conv1.forward(&mid)?)?;
+        Ok((out, mid))
+    }
+}
+
 impl Forward for BoxBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.out.forward(&self.conv1.forward(&self.conv0.forward(x)?)?)
@@ -70,6 +80,15 @@ pub struct ClsBranch {
 
 impl_module_children!(ClsBranch => dw0, pw0, dw1, pw1, out);
 impl_fuse!(ClsBranch => dw0, pw0, dw1, pw1);
+
+impl ClsBranch {
+    /// Forward returning `(cls_logits [B, nc, H, W], pw0_feat [B, c_cls, H, W])` for CrossKD.
+    pub fn forward_with_cross(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let mid = self.pw0.forward(&self.dw0.forward(x)?)?;
+        let out = self.out.forward(&self.pw1.forward(&self.dw1.forward(&mid)?)?)?;
+        Ok((out, mid))
+    }
+}
 
 impl Forward for ClsBranch {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -263,6 +282,39 @@ impl Detect {
     /// Each chain is the same sequence of deterministic ops either way, so the result does not change.
     pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor)> {
         self.forward_levels(&self.levels, feats)
+    }
+
+    /// Channel widths `(c_box_hidden, c_cls)` of the intermediate features returned by [`Detect::forward_with_cross`].
+    pub fn cross_kd_widths(&self) -> (usize, usize) {
+        (self.levels[0].box_branch.conv0.conv.config().out_channels, self.c_cls)
+    }
+
+    /// Raw outputs `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A])` of the one-to-many branch plus
+    /// intermediate [`CrossKdFeatures`] (`box.conv0` and `cls.pw0` outputs at `[P3, P4, P5]`).
+    pub fn forward_with_cross(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, CrossKdFeatures)> {
+        let outs = run_branches(branch_modes(feats), 6, |j| {
+            let (l, x) = (&self.levels[j / 2], feats[j / 2]);
+            let (b, _, h, w) = x.dims4()?;
+            if j.is_multiple_of(2) {
+                let (out, mid) = l.box_branch.forward_with_cross(x)?;
+                Ok((out.reshape([b, 4 * self.reg_max, h * w])?, mid))
+            } else {
+                let (out, mid) = l.cls_branch.forward_with_cross(x)?;
+                Ok((out.reshape([b, self.num_classes, h * w])?, mid))
+            }
+        })?;
+        let mut it = outs.into_iter();
+        let (b0, bf0) = it.next().expect("p3 box");
+        let (c0, cf0) = it.next().expect("p3 cls");
+        let (b1, bf1) = it.next().expect("p4 box");
+        let (c1, cf1) = it.next().expect("p4 cls");
+        let (b2, bf2) = it.next().expect("p5 box");
+        let (c2, cf2) = it.next().expect("p5 cls");
+        Ok((
+            Tensor::cat(&[&b0, &b1, &b2], 2)?,
+            Tensor::cat(&[&c0, &c1, &c2], 2)?,
+            CrossKdFeatures { box_feats: [bf0, bf1, bf2], cls_feats: [cf0, cf1, cf2] },
+        ))
     }
 
     /// The raw outputs of the one-to-one branch (§6.6), laid out like [`Detect::forward`]'s, or `None` without

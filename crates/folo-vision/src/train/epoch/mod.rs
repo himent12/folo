@@ -155,49 +155,50 @@ impl Trainer {
                     _ => Ok(cf),
                 }
             };
-            let (det_out, student_pyramid, vfm_preds, cross_out, aux_head_raw) =
-                if let Some(aux_head) = &self.aux_head {
-                    let v2 = self.model.as_v2().expect("aux_head requires folo2-*");
-                    let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        let taps = v2.forward_training_taps(&x, want_cross_kd)?;
-                        let bb_taps = taps.backbone_taps;
-                        let aux_raw = aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?;
-                        drop(bb_taps);
-                        let cross_in = taps.cross_features.map(project_cross).transpose()?;
-                        let (s_pyr, vp) = project_distill(&taps.neck_pyramid)?;
-                        (taps.output, s_pyr, vp, cross_in, aux_raw)
-                    };
-                    let co = match (&self.teacher, cross_in) {
-                        (Some(t), Some(ci)) => Some(t.cross_forward(&ci)?),
-                        _ => None,
-                    };
-                    (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, co, Some(aux_raw))
-                } else if want_cross_kd && let (Some(t), Some(v2)) = (&self.teacher, self.model.as_v2()) {
-                    let (v2_out, s_pyr, vp, cross_in) = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        let (v2_out, pyr, cross_feats) = v2.forward_with_pyramid_and_cross_features(&x)?;
-                        let cross_in = project_cross(cross_feats)?;
-                        let (s_pyr, vp) = project_distill(&pyr)?;
-                        (v2_out, s_pyr, vp, cross_in)
-                    };
-                    let co = t.cross_forward(&cross_in)?;
-                    (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, Some(co), None)
-                } else if want_cwd || want_vfm {
-                    let (out, s_pyr, vp) = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        let (out, pyr) = self.model.forward_with_pyramid(&x)?;
-                        let (s_pyr, vp) = project_distill(&pyr)?;
-                        (out, s_pyr, vp)
-                    };
-                    (out, s_pyr, vp, None, None)
-                } else {
-                    let out = {
-                        let _amp = self.scaler.is_some().then(folo_core::autocast);
-                        self.model.forward(&x)?
-                    };
-                    (out, None, VfmStepPreds::none(), None, None)
+            let (det_out, student_pyramid, vfm_preds, cross_out, aux_head_raw) = if let Some(aux_head) =
+                &self.aux_head
+            {
+                let v2 = self.model.as_v2().expect("aux_head requires folo2-*");
+                let (v2_out, s_pyr, vp, cross_in, aux_raw) = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    let taps = v2.forward_training_taps(&x, want_cross_kd)?;
+                    let bb_taps = taps.backbone_taps;
+                    let aux_raw = aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?;
+                    drop(bb_taps);
+                    let cross_in = taps.cross_features.map(project_cross).transpose()?;
+                    let (s_pyr, vp) = project_distill(&taps.neck_pyramid)?;
+                    (taps.output, s_pyr, vp, cross_in, aux_raw)
                 };
+                let co = match (&self.teacher, cross_in) {
+                    (Some(t), Some(ci)) => Some(t.cross_forward(&ci)?),
+                    _ => None,
+                };
+                (crate::model::DetectorOutput::from_v2(v2_out), s_pyr, vp, co, Some(aux_raw))
+            } else if want_cross_kd && let Some(t) = &self.teacher {
+                let (out, s_pyr, vp, cross_in) = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    let (out, pyr, cross_feats) = self.model.forward_with_pyramid_and_cross_features(&x)?;
+                    let cross_in = project_cross(cross_feats)?;
+                    let (s_pyr, vp) = project_distill(&pyr)?;
+                    (out, s_pyr, vp, cross_in)
+                };
+                let co = t.cross_forward(&cross_in)?;
+                (out, s_pyr, vp, Some(co), None)
+            } else if want_cwd || want_vfm {
+                let (out, s_pyr, vp) = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    let (out, pyr) = self.model.forward_with_pyramid(&x)?;
+                    let (s_pyr, vp) = project_distill(&pyr)?;
+                    (out, s_pyr, vp)
+                };
+                (out, s_pyr, vp, None, None)
+            } else {
+                let out = {
+                    let _amp = self.scaler.is_some().then(folo_core::autocast);
+                    self.model.forward(&x)?
+                };
+                (out, None, VfmStepPreds::none(), None, None)
+            };
             drop(x);
             let (box_raw, cls_raw) =
                 (det_out.head.box_raw.to_dtype(DType::F32)?, det_out.head.cls_raw.to_dtype(DType::F32)?);

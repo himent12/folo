@@ -602,10 +602,9 @@ impl Trainer {
                     _ => None,
                 };
                 let cross_ch = match &teacher {
-                    Some(t) if d.cross_kd_gain > 0.0 => match (model.as_v2(), t.primary_v2_head_widths()) {
-                        (Some(sv2), Some(tw)) => Some(((sv2.head.c_box, sv2.head.c_cls), tw)),
-                        _ => None,
-                    },
+                    Some(t) if d.cross_kd_gain > 0.0 => {
+                        t.primary_v2_head_widths().map(|tw| (model.cross_kd_widths(), tw))
+                    }
                     _ => None,
                 };
                 let neck = model.neck_channels();

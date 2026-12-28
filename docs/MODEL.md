@@ -1407,7 +1407,7 @@ bit-exact `--resume`; never in `ema.*` or exported inference weights).
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |
 | `bckd_gamma` | 0.0 | opt-in conflict-free Binary Classification KD exponent `γ ∈ [0, 5]` (`\|p_S − p_T\|^γ` focal weighting with positive teacher target clamping `max(p_T, t_GT)`); `0` keeps standard Bernoulli KL |
 | `gt_verify` | false | opt-in positive-only GT-verified DFL KD: distills box DFL only at supervised positive anchors where `IoU(teacher, GT) > IoU(student, GT) + 0.02` and `IoU(teacher, GT) > 0.50` |
-| `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher/student pair (`0` to `1e6`); uses the zero-adapter fast path when `c_box` and `c_cls` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched scales (e.g. `folo2-l → folo2-n`) before running the frozen teacher head tail |
+| `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher with a `folo-*` (v1) or `folo2-*` (v2) student (`0` to `1e6`); uses the zero-adapter fast path when intermediate head widths `(c_box, c_cls)` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched widths or families (e.g. `folo2-x → folo-n` compact or `folo2-l → folo2-n`) before running the frozen teacher head tail |
 | `cwd_gain` | 0.0 | opt-in Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain (`0` to `1e6`) on `[P3, P4, P5]` pre-head neck features via training-only `1×1` Conv2d adapters (`distill_adapter.cwd.{p3,p4,p5}`) |
 | `cwd_temperature` | 4.0 | spatial softmax temperature `T_cwd ∈ [0.05, 100]` for `cwd_loss` (omitted from serde JSON at the default `4.0`) |
 | `vfm_dir` | none | optional `.fvfm` v1 precomputed VFM feature-bank directory, or comma-separated list of directories with identical `(grid_h, grid_w, channels)` (docs/DATA.md, `VfmStore`; required when `vfm_gain > 0` or `vfm_p4_gain > 0`) |
@@ -1448,7 +1448,7 @@ L_cwd = B · cwd_gain · (1/3) · Σ_{l ∈ {P3,P4,P5}} KL_l
 On GPU devices, `cwd_loss` automatically dispatches to fused WGSL forward/backward kernels (`folo_gpu::distill::cwd_loss`,
 computing in `F32` registers directly over native `F16`/`F32` feature maps with zero `[B, C, H, W]` intermediates saved on
 the autograd tape and zero host readbacks).
-Similarly, when `cross_kd_gain > 0` and primary teacher 0 and student are `FoloV2Model`s with differing `(c_box, c_cls)`,
+Similarly, when `cross_kd_gain > 0`, primary teacher 0 is a `FoloV2Model`, and the student (`FoloModel` or `FoloV2Model`) has differing intermediate head widths `(c_box, c_cls)` (using `box.conv0` / `cls.pw0` on v1 and `box.conv0` / `cls.align` on v2),
 `DistillAdapters` attaches training-only `1×1` Conv2d projections `distill_adapter.cross_box.{p3,p4,p5}` (`c_box_s → c_box_t`)
 and `distill_adapter.cross_cls.{p3,p4,p5}` (`c_cls_s → c_cls_t`) before feeding `CrossKdFeatures` into the frozen teacher's
 `forward_cross_tail` (when `(c_box, c_cls)` already match, the zero-adapter fast path runs unchanged). All adapter weights

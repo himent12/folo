@@ -187,18 +187,16 @@ impl Teacher {
         let primary = &models[0];
         let mut cross_adapted = false;
         if cfg.cross_kd_gain > 0.0 {
-            match (primary.as_v2(), student.as_v2()) {
-                (Some(tv2), Some(sv2)) => {
-                    cross_adapted = tv2.head.c_box != sv2.head.c_box || tv2.head.c_cls != sv2.head.c_cls;
-                }
-                _ => {
-                    return Err(Error::Config(format!(
-                        "distill.cross_kd_gain ({}) requires a FOLO v2 teacher and student (teacher {}, student {})",
-                        cfg.cross_kd_gain,
-                        primary.arch(),
-                        student.arch()
-                    )));
-                }
+            if let Some(tv2) = primary.as_v2() {
+                let (sb, sc) = student.cross_kd_widths();
+                cross_adapted = tv2.head.c_box != sb || tv2.head.c_cls != sc;
+            } else {
+                return Err(Error::Config(format!(
+                    "distill.cross_kd_gain ({}) requires a FOLO v2 teacher (teacher {}, student {})",
+                    cfg.cross_kd_gain,
+                    primary.arch(),
+                    student.arch()
+                )));
             }
         }
         let iou_teachers = models.iter().filter(|m| m.has_iou_head()).count();

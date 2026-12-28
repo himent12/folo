@@ -227,9 +227,10 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     positive teacher clamping), `DistillConfig.gt_verify` (positive-only GT-verified DFL KD gating where
     `IoU(b_T, g) > IoU(b_S, g) + 0.02` and `IoU(b_T, g) > 0.50`, weighted by `IoU_T − IoU_S`), Channel-Wise Knowledge
     Distillation on `[P3, P4, P5]` neck features (`distill/cwd.rs` `cwd_loss`, `distill.cwd_gain` / `cwd_temperature`),
-    and Box + Cls CrossKD (`distill/cross_kd.rs`, `distill.cross_kd_gain`) using the zero-adapter fast path when
-    `(c_box, c_cls)` match or training-only `1×1` `DistillAdapters` (`distill/adapters.rs`, persisted under
-    `distill_adapter.*` in checkpoints only) across mismatched `folo2` scales.
+    and Box + Cls CrossKD (`distill/cross_kd.rs`, `distill.cross_kd_gain`, `folo2-*` teacher with `folo-*` or `folo2-*`
+    student) using the zero-adapter fast path when intermediate `(c_box, c_cls)` widths match or training-only `1×1`
+    `DistillAdapters` (`distill/adapters.rs`, persisted under `distill_adapter.*` in checkpoints only) across mismatched
+    widths or families.
 
 ## Box ops, NMS and metrics
 They work on plain slices so they are reusable everywhere: IoU / GIoU / DIoU / CIoU (`boxes::iou` computes enclosing
