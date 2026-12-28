@@ -89,28 +89,40 @@ def _fuse_group(candidates, iou_thr: float, *, use_numpy: bool):
                 inter = _np.maximum(0.0, _np.minimum(x2, c_x2[:n_clusters]) - _np.maximum(x1, c_x1[:n_clusters])) * _np.maximum(0.0, _np.minimum(y2, c_y2[:n_clusters]) - _np.maximum(y1, c_y1[:n_clusters]))
                 union = area + c_area[:n_clusters] - inter
                 ious = _np.divide(inter, union, out=_np.zeros_like(inter), where=union > 0.0)
-                if float(ious[cand_idx := int(_np.argmax(ious))]) >= iou_thr: best_idx = cand_idx
+                cand_idx = int(_np.argmax(ious))
+                if float(ious[cand_idx]) >= iou_thr: best_idx = cand_idx
             else:
                 best_iou = -1.0
                 for idx in range(n_clusters):
-                    if (iw := min(x2, c_x2[idx]) - max(x1, c_x1[idx])) <= 0.0 or (ih := min(y2, c_y2[idx]) - max(y1, c_y1[idx])) <= 0.0: continue
-                    inter = iw * ih; union = area + c_area[idx] - inter
-                    if (iou := (inter / union) if union > 0.0 else 0.0) >= iou_thr and iou > best_iou:
+                    iw = min(x2, c_x2[idx]) - max(x1, c_x1[idx])
+                    if iw <= 0.0: continue
+                    ih = min(y2, c_y2[idx]) - max(y1, c_y1[idx])
+                    if ih <= 0.0: continue
+                    inter = iw * ih
+                    union = area + c_area[idx] - inter
+                    iou = (inter / union) if union > 0.0 else 0.0
+                    if iou >= iou_thr and iou > best_iou:
                         best_iou, best_idx = iou, idx
+
         if best_idx < 0:
-            if use_numpy: c_x1[n_clusters], c_y1[n_clusters], c_x2[n_clusters], c_y2[n_clusters], c_area[n_clusters] = x1, y1, x2, y2, area
+            if use_numpy:
+                c_x1[n_clusters], c_y1[n_clusters], c_x2[n_clusters], c_y2[n_clusters], c_area[n_clusters] = x1, y1, x2, y2, area
             else:
-                for arr, val in ((c_x1, x1), (c_y1, y1), (c_x2, x2), (c_y2, y2), (c_area, area)): arr.append(val)
+                c_x1.append(x1); c_y1.append(y1); c_x2.append(x2); c_y2.append(y2); c_area.append(area)
             acc.append([ws, weight, ws * x1, ws * y1, ws * x2, ws * y2, weight * x1, weight * y1, weight * x2, weight * y2, ws, 1, {model_idx}])
             n_clusters += 1
         else:
-            st = acc[best_idx]; new_ws = st[0] = st[0] + ws; new_w = st[1] = st[1] + weight
-            for k, v in enumerate((x1, y1, x2, y2)): st[2 + k] += ws * v; st[6 + k] += weight * v
+            st = acc[best_idx]
+            new_ws = st[0] = st[0] + ws
+            new_w = st[1] = st[1] + weight
+            st[2] += ws * x1; st[3] += ws * y1; st[4] += ws * x2; st[5] += ws * y2
+            st[6] += weight * x1; st[7] += weight * y1; st[8] += weight * x2; st[9] += weight * y2
             if ws > st[10]: st[10] = ws
             st[11] += 1; st[12].add(model_idx)
             off, denom = (2, new_ws) if new_ws > 0.0 else (6, new_w)
-            nx1, ny1, nx2, ny2 = (st[off + k] / denom for k in range(4))
-            c_x1[best_idx], c_y1[best_idx], c_x2[best_idx], c_y2[best_idx], c_area[best_idx] = nx1, ny1, nx2, ny2, (nx2 - nx1) * (ny2 - ny1)
+            nx1, ny1, nx2, ny2 = st[off] / denom, st[off + 1] / denom, st[off + 2] / denom, st[off + 3] / denom
+            c_x1[best_idx], c_y1[best_idx], c_x2[best_idx], c_y2[best_idx] = nx1, ny1, nx2, ny2
+            c_area[best_idx] = (nx2 - nx1) * (ny2 - ny1)
 
     return [(float(c_x1[i]), float(c_y1[i]), float(c_x2[i]), float(c_y2[i]), st[0], st[1], st[10], st[11], st[12])
             for i, st in enumerate(acc)]
