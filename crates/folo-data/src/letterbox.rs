@@ -502,6 +502,59 @@ mod tests {
     }
 
     #[test]
+    fn inference_box_handles_tiny_widths_and_every_vector_tail() {
+        let opts = LetterboxOptions { stride: Some(8), ..Default::default() };
+        for f in [2, 3] {
+            for w in 1..=23 {
+                let img = crate::test_util::noisy_image(57, w * f, 5 * f);
+                let lb = Letterbox::compute(img.width, img.height, w, 5, &opts);
+                let canvas = lb.apply(&img, 211);
+                let mut planar = vec![f32::NAN; canvas.data.len()];
+                let mut packed = vec![u32::MAX; canvas.data.len() / 3];
+                lb.apply_planar_f32(&img, 211, 1.0 / 255.0, &mut planar);
+                lb.apply_rgb0_u8(&img, 211, &mut packed);
+                assert_f32_bits_eq(&planar, &planar_reference(&canvas, 1.0 / 255.0), "box tail");
+                for (word, &[r, g, b]) in packed.iter().zip(canvas.data.as_chunks::<3>().0) {
+                    assert_eq!(word.to_le_bytes(), [r, g, b, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inference_box_rounds_every_possible_sum() {
+        for f in [2u32, 3] {
+            let n = f * f;
+            let width = n * 255 + 1;
+            let mut img = Image::new(width * f, f, [0; 3]);
+            // Box x sums to x in red and 255*n - x in green, including both sides of every rounding boundary.
+            for x in 0..width {
+                for i in 0..n {
+                    let v = x.saturating_sub(255 * i).min(255) as u8;
+                    img.set_pixel(x * f + i % f, i / f, [v, 255 - v, 255]);
+                }
+            }
+            let lb = Letterbox::compute(img.width, f, width, 1, &LetterboxOptions::default());
+            let mut packed = vec![u32::MAX; width as usize];
+            let mut planar = vec![f32::NAN; 3 * width as usize];
+            let scale = -0.017;
+            lb.apply_rgb0_u8(&img, 0, &mut packed);
+            lb.apply_planar_f32(&img, 0, scale, &mut planar);
+            for x in 0..width {
+                let mean = |sum| ((sum + n / 2) / n) as u8;
+                let rgb = [mean(x), mean(255 * n - x), 255];
+                assert_eq!(packed[x as usize].to_le_bytes(), [rgb[0], rgb[1], rgb[2], 0]);
+                for (c, v) in rgb.into_iter().enumerate() {
+                    assert_eq!(
+                        planar[c * width as usize + x as usize].to_bits(),
+                        (v as f32 * scale).to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "apply_selected_rows: row index out of resized height")]
     fn apply_selected_rows_panics_on_out_of_bounds_row_even_with_zero_width() {
         let img = pat(16, 16);

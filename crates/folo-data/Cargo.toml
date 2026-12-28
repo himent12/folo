@@ -36,3 +36,7 @@ folo-test-support.workspace = true
 [[bench]]
 name = "pipeline"
 harness = false
+
+[[bench]]
+name = "letterbox"
+harness = false
