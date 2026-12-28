@@ -21,15 +21,21 @@ pub(crate) struct SolveCache {
     tau: Option<Tensor>,
     action: [Option<Tensor>; 2],
     residual: Option<Tensor>,
+    batch_schedule: Option<BatchSchedule>,
     grid: Option<ConditionGrid>,
 }
 
-/// All (flow time, action) combinations for one short single-stream solve.
-/// Rows are time-major, conditioned first within each pair. Only the small
-/// conditioning path is independent of the ODE trajectory.
+struct BatchSchedule {
+    times: Tensor,
+    null_action: Option<Tensor>,
+}
+
+/// Rows are ordered by time, then CFG branch, then sample. A single
+/// evaluation consumes either the original batch or two paired GPU lanes.
 struct ConditionGrid {
     cond: Tensor,
     lanes: usize,
+    paired: bool,
     // Each projection in a native backbone owns a distinct weight. Key by
     // identity so even equal-width layers cannot reuse each other's parameters.
     films: HashMap<TensorId, (Tensor, Tensor)>,
@@ -117,27 +123,18 @@ impl NativeSampler<'_> {
         null: Option<&Tensor>,
         opposites: bool,
     ) -> Result<()> {
+        let times = Tensor::cat(times, 0)?;
+        if tau.dims()[0] > 1 {
+            // Preserve the batched path's error order: validate model geometry
+            // and memory presence before inspecting the action history.
+            cache.batch_schedule = Some(BatchSchedule { times, null_action: null.cloned() });
+            return Ok(());
+        }
         let embed = match self {
             Self::Unet(m) => &m.cond_embed,
             Self::Dit(m) => &m.cond_embed,
         };
-        let time = embed.encode_time(&Tensor::cat(times, 0)?)?;
-        let noise = match_dtype(&embed.encode_tau(tau)?, time.dtype())?;
-        let real = embed.action.forward(action, 1)?;
-        let actions = match null {
-            Some(a) => Tensor::cat(&[real, embed.action.forward(a, 1)?], 0)?,
-            None => real,
-        };
-        let cond = embed.fuse(&time.add(&noise)?.unsqueeze(1)?, &actions)?.flatten(0, 1)?;
-        let (cond, lanes) = if opposites {
-            debug_assert!(null.is_none());
-            // Repeat a complete row before moving to the next time. Both
-            // trajectories use exactly the same encoded action.
-            (Tensor::stack(&[cond.clone(), cond], 1)?.flatten(0, 1)?, 2)
-        } else {
-            (cond, actions.dims()[0])
-        };
-        cache.grid = Some(ConditionGrid { cond, lanes, films: HashMap::new(), norms: HashMap::new() });
+        cache.grid = Some(ConditionGrid::new(embed, &times, tau, action, null, opposites)?);
         Ok(())
     }
 
@@ -151,6 +148,40 @@ impl NativeSampler<'_> {
         #[cfg(test)]
         tests::record(null, &output);
         Ok(output)
+    }
+}
+
+impl ConditionGrid {
+    fn new(
+        embed: &CondEmbed,
+        times: &Tensor,
+        tau: &Tensor,
+        action: &Tensor,
+        null: Option<&Tensor>,
+        opposites: bool,
+    ) -> Result<Self> {
+        // The sampler supplies one time and one noise level for the entire
+        // batch. Broadcast their sum against distinct encoded histories.
+        let batch = tau.dims()[0];
+        let time = embed.encode_time(times)?;
+        let noise = match_dtype(&embed.encode_tau(&tau.narrow(0, 0, 1)?)?, time.dtype())?;
+        let real = embed.action.forward(action, batch)?;
+        let actions = match null {
+            Some(a) => Tensor::cat(&[real, embed.action.forward(a, batch)?], 0)?,
+            None => real,
+        };
+        let cond = embed.fuse(&time.add(&noise)?.unsqueeze(1)?, &actions)?.flatten(0, 1)?;
+        let cond = if opposites {
+            debug_assert!(batch == 1 && null.is_none());
+            // Repeat a complete row before moving to the next time. Both
+            // trajectories use exactly the same encoded action.
+            Tensor::stack(&[cond.clone(), cond], 1)?.flatten(0, 1)?
+        } else {
+            cond
+        };
+        let paired = batch == 1 && (opposites || null.is_some());
+        let lanes = if paired { 2 } else { batch };
+        Ok(Self { cond, lanes, paired, films: HashMap::new(), norms: HashMap::new() })
     }
 }
 
@@ -169,7 +200,7 @@ pub(crate) struct VelocityRequest<'a> {
     pub(crate) tau: &'a Tensor,
     /// Action or action history for this branch.
     pub(crate) action: &'a Tensor,
-    /// Row in the table of unique solver stages (Heun reuses the next row).
+    /// Block of rows for this time and, with serial batched CFG, this branch.
     pub(crate) stage: usize,
     /// Incoming memory, fixed throughout the solve.
     pub(crate) memory: Option<&'a Tensor>,
@@ -215,7 +246,7 @@ impl<'a> VelocityRequest<'a> {
     }
 
     pub(super) fn paired(&self) -> bool {
-        self.solve.as_ref().and_then(|s| s.grid.as_ref()).is_some_and(|g| g.lanes == 2)
+        self.solve.as_ref().and_then(|s| s.grid.as_ref()).is_some_and(|g| g.paired)
     }
 
     // Run the small spatial cell at its original batch width to preserve
@@ -273,6 +304,16 @@ impl<'a> VelocityRequest<'a> {
         let Some(cache) = &mut self.solve else {
             return embed.forward(self.t, self.tau, self.action, batch);
         };
+        if let Some(schedule) = cache.batch_schedule.take() {
+            cache.grid = Some(ConditionGrid::new(
+                embed,
+                &schedule.times,
+                self.tau,
+                self.action,
+                schedule.null_action.as_ref(),
+                false,
+            )?);
+        }
         if let Some(grid) = &cache.grid {
             return grid.rows(self.stage, &grid.cond);
         }
@@ -413,6 +454,46 @@ mod tests {
             }
             assert_eq!(grid.films.len(), layers.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_grid_separates_guidance_without_pairing_samples() -> Result<()> {
+        // Exercise the GPU row layout and deferred validation on CPU-only CI.
+        let _guard = no_grad();
+        let cfg = WorldModelConfig::new(
+            WorldScale::TinyTest,
+            [8, 8],
+            2,
+            WorldActionConfig::Discrete { num_actions: 3 },
+        );
+        let model = FlowWorldModel::new(cfg, &mut Rng::seed(32))?;
+        let real = Tensor::from_slice(&[1u32, 2, 0, 1], [2, 2])?;
+        let null = Tensor::from_slice(&[3u32; 4], [2, 2])?;
+        let tau = Tensor::from_slice(&[0.12f32; 2], [2])?;
+        let times = [0.0f32, 0.25, 0.5].map(|t| Tensor::from_slice(&[t], [1]).unwrap());
+        let mut cache = SolveCache::default();
+        NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, Some(&null), false)?;
+        assert!(cache.grid.is_none());
+        let x = Tensor::zeros([2, 3, 8, 8]);
+        let ctx = Tensor::zeros([2, 6, 8, 8]);
+        for stage in [0, 1, 1, 2] {
+            let t = times[stage].broadcast_to([2])?;
+            for (branch, action) in [&real, &null].into_iter().enumerate() {
+                let mut req = VelocityRequest::single(&x, &ctx, &t, &tau, action, None);
+                req.solve = Some(&mut cache);
+                req.stage = 2 * stage + branch;
+                req.null = branch == 1;
+                let got = req.condition(&model.cond_embed, 2)?;
+                assert!(!req.paired());
+                let expected = model.cond_embed.forward(&t, &tau, action, 2)?;
+                assert_eq!(got.dims(), expected.dims());
+                for (x, y) in got.to_vec::<f32>()?.into_iter().zip(expected.to_vec::<f32>()?) {
+                    assert!((x - y).abs() < 1e-5, "stage {stage} branch {branch}: {x} vs {y}");
+                }
+            }
+        }
+        assert_eq!(cache.grid.unwrap().cond.dims()[0], 12);
         Ok(())
     }
 

@@ -86,10 +86,11 @@ fn check_gpu_grid(
     model.to_device(dev).unwrap();
     model.eval();
     let [w, h] = model.config().image_size.map(|n| n as usize);
+    let b = actions[0].dims()[0];
     let mut rng = Rng::seed(481);
     let mut rand = |dims| Tensor::randn_on(dims, 0., 0.4, dtype, dev, &mut rng).unwrap();
     let (ctx, z0, mem) =
-        (rand([1, 6, h, w]), rand([1, 3, h, w]), rand(model.memory_shape(1, [h, w]).unwrap()));
+        (rand([b, 6, h, w]), rand([b, 3, h, w]), rand(model.memory_shape(b, [h, w]).unwrap()));
     let params = model.named_tensors();
     let list = |visit: &mut dyn FnMut(&Tensor)| params.iter().for_each(|nt| visit(&nt.tensor));
     let reference = FullForward(model);
@@ -108,15 +109,61 @@ fn check_gpu_grid(
     let tol = if dtype == DType::F16 { 2e-3 } else { 2e-5 };
     for action in actions {
         let action = action.to_device(dev).unwrap();
-        let z0 = if cfg.antithetic_mean { rand([1, 3, h, w]) } else { z0.clone() };
+        let z0 = if cfg.antithetic_mean { rand([b, 3, h, w]) } else { z0.clone() };
         let inputs = [&ctx, &action, &z0, &mem];
         let expected = sample(&reference, &inputs).unwrap();
         let got = plans.run_many(&[], &inputs, &list, |xs| sample(&reference.0, xs)).unwrap();
-        for (a, b) in got.iter().zip(expected) {
-            assert_close(a, &b, tol, tol, "packed vs independent GPU evaluations");
+        for (actual, reference) in got.iter().zip(expected) {
+            assert_close(actual, &reference, tol, tol, "packed vs independent GPU evaluations");
+            if b > 1 {
+                assert_eq!(bits(actual), bits(&reference), "batched {cfg:?} {dtype:?}");
+            }
         }
     }
     assert!(plans.replays() > 0, "{:?}", plans.refusal());
+}
+
+#[test]
+fn gpu_batched_grid_validates_geometry_before_action_history() {
+    let Some(dev) = gpu() else { return };
+    let _guard = no_grad();
+    let model = prep_gpu(flow_raw(tiny_cfg(8, 2, 5), 23), dev, DType::F32, true);
+    let bad_action = Tensor::zeros([2, 2]).to_device(dev).unwrap();
+    for (h, error) in [(7, "spatial size"), (8, "discrete action must have dtype")] {
+        let ctx = Tensor::zeros([2, 6, h, 8]).to_device(dev).unwrap();
+        let z0 = Tensor::zeros([2, 3, h, 8]).to_device(dev).unwrap();
+        let e = sample_next_frame_from_noise(&model, &ctx, &bad_action, &z0, &SampleConfig::default())
+            .unwrap_err();
+        assert!(e.to_string().contains(error), "{e}");
+    }
+}
+
+#[test]
+fn gpu_batched_conditioning_keeps_serial_guidance_and_replays_new_histories() {
+    let Some(dev) = gpu() else { return };
+    let mut rng = Rng::seed(67);
+    for &dt in gpu_dtypes(dev) {
+        // Two independent samples must never select the single-stream paired path.
+        let mut spec = tiny_dit_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true);
+        spec.base.action = WorldActionConfig::Continuous { dim: 2 };
+        check_gpu_grid(
+            dit_raw(spec, 24),
+            dev,
+            std::array::from_fn(|_| Tensor::randn([2, 2, 2], 0., 0.4, &mut rng).to_dtype(dt).unwrap()),
+            SampleConfig::new(OdeSolver::Midpoint, 2)
+                .with_cfg_scale(1.7)
+                .with_context_noise_level(0.12)
+                .with_schedule(TimeSchedule::Shifted(1.7)),
+            dt,
+        );
+        check_gpu_grid(
+            flow_raw(tiny_cfg(8, 2, 5).with_memory_channels(4).with_reward_done(true), 33),
+            dev,
+            [[0u32, 3, 2, 4, 1, 0], [1, 2, 4, 3, 0, 1]].map(|a| t_u32(&a, [3, 2])),
+            SampleConfig::new(OdeSolver::Heun, 2).with_antithetic_mean(true),
+            dt,
+        );
+    }
 }
 
 fn nano_unet_gpu_cfg() -> WorldModelConfig {

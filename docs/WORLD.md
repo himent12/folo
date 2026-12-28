@@ -398,6 +398,12 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
     parameters. Euler, UniPc2, and Heun need `N` times for `N` steps, including Heun's final Euler step.
     A Heun corrector and the next predictor read the same row. Midpoint interleaves each start
     time and its midpoint for `2N` times. No future frame or memory state is predicted ahead.
+  - [Batched GPU rollouts](#conditioning-in-four-parallel-rollouts) also project the table once
+    when `B > 1` and `B × times × G ≤ 16`. The sampler encodes the common time and noise level
+    once and combines them with each sample's own action history. Rows are ordered by time,
+    then by guidance branch, then by sample. Each evaluation reads `B` consecutive rows.
+    The frame model still processes `B` samples at a time, even for guidance and opposite starts.
+    Larger tables keep per-evaluation projections.
   - With CFG, use the table and a two-lane batch together on the 64×64 Nano UNet (spec 2 or 3)
     and DiT grids up to 256 tokens, width 512 and patch size 4. Both lanes start from the same
     stem. The conditioned lane comes first and alone supplies the heads and next memory.
@@ -1283,6 +1289,41 @@ GPU), so raw cross-run latency ratios against #963 are not quoted. Three load-in
 3. **Combined batching + VAE-skipping speedup:** The `21.70×` / `24.00×` ratios compare `step_batch_latents`
    against `16×` sequential decoded `RolloutEngine` steps (`16× B=1, decoded`), capturing both batching and
    skipping all 16 per-step 256×256 VAE decodes during MPC lookahead.
+
+### Conditioning in four parallel rollouts
+
+Run `FOLO_BENCH_CONDITIONING=1 cargo bench -p folo-world --bench batched_rollout`.
+For a comparison across revisions, use the same [benchmark](../crates/folo-world/benches/batched_rollout.rs)
+on both. It measures one `BatchedRolloutEngine::step_batch` over four 64×64 trajectories.
+The Nano UNet and Nano DiT (patch size 4) have four context frames, nine discrete actions,
+24 memory channels and reward and termination heads. The seeded weights include nonzero
+modulation, output and memory projections. The four samples start with the same context,
+share each Philox noise draw and receive different actions at each step.
+
+Euler uses four steps without guidance. Midpoint uses one step with guidance 1.8 and
+`tau = 0.12`. Both fit 16 conditioning rows. Each process times seven synchronized
+rounds of eight steps after warmup. The timer includes noise generation, action upload,
+ODE integration, both heads and state updates. It excludes reset, hashing and downloads.
+
+The control uses `c587e162e`. Each time is the median of four process medians in milliseconds
+on a shared Windows RTX 4080 SUPER (Vulkan, Rust 1.100.0). The four pairs alternate which
+build goes first. The operation counts come from a separate trace of the first step.
+
+| Model | Precision | Solver | Previous ms | Packed ms | Latency reduction | GPU operations |
+|---|---|---|---:|---:|---:|---:|
+| UNet | F32 | Euler | 7.937 | 7.410 | 6.6% | 698 → 582 |
+| UNet | F32 | Midpoint | 7.799 | 7.382 | 5.4% | 668 → 576 |
+| DiT | F32 | Euler | 7.596 | 6.988 | 8.0% | 645 → 553 |
+| DiT | F32 | Midpoint | 7.616 | 7.094 | 6.9% | 613 → 545 |
+| UNet | F16 | Euler | 7.800 | 7.316 | 6.2% | 715 → 590 |
+| UNet | F16 | Midpoint | 7.718 | 7.416 | 3.9% | 679 → 584 |
+| DiT | F16 | Euler | 7.377 | 6.874 | 6.8% | 661 → 560 |
+| DiT | F16 | Midpoint | 7.215 | 6.816 | 5.5% | 623 → 552 |
+
+All 32 paired comparisons favored the packed table. Every timed step replayed the plan.
+For each case, both builds produced the same eight-step fingerprint of the raw endpoints,
+RGB frames, rewards, termination logits and recurrent memory. This checks agreement on
+these inputs. Timings depend on machine load and the weights are synthetic.
 
 ### GPU MPC planner decision latency (`WorldPlanner`, `folo-world-n`, 1-step Euler)
 

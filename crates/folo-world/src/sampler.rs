@@ -357,16 +357,18 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     } else {
         None
     };
-    // A short single-stream solve has very little parallel work per linear
-    // projection. Pack at most 16 times x 2 branches into its leading dimension.
+    // Keep batched projections within 16 rows, the smallest cooperative
+    // matrix tile. Only the conditioning work changes batch width.
     let midpoint = cfg.solver == OdeSolver::Midpoint;
+    let branches = if null_action.is_some() { 2 } else { 1 };
+    let stages = cfg.num_steps.saturating_mul(if midpoint { 2 } else { 1 });
+    let batch_grid = device.is_gpu() && b > 1 && b.saturating_mul(stages).saturating_mul(branches) <= 16;
     let mut times = Vec::new();
     let mut opposites = false;
-    if b == 1
-        && device.is_gpu()
+    if device.is_gpu()
         && cfg.num_steps <= 8
         && let Some((backbone, cache)) = &mut solve
-        && (null_action.is_none() || backbone.can_pair(hz, wz))
+        && (batch_grid || (b == 1 && (null_action.is_none() || backbone.can_pair(hz, wz))))
     {
         for i in 0..cfg.num_steps {
             let t = cfg.schedule.t_at(i, cfg.num_steps);
@@ -379,17 +381,15 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
         // With CFG off, both lanes can advance different trajectories at the
         // same flow time. The auxiliary predictions are averaged only at the
         // final conditioned evaluation. CFG itself already occupies both lanes.
-        opposites = cfg.antithetic_mean && null_action.is_none() && backbone.can_pair(hz, wz);
+        opposites = b == 1 && cfg.antithetic_mean && null_action.is_none() && backbone.can_pair(hz, wz);
         backbone.prepare(cache, &times, &tau, action, null_action.as_ref(), opposites)?;
     }
-    let paired = !times.is_empty() && null_action.is_some();
+    let paired = b == 1 && !times.is_empty() && null_action.is_some();
     let mut eval = |x_t: &Tensor, stage: usize, time: f32, last: bool| -> Result<VelocityOutput> {
-        let new_time;
         let t = if let Some(t) = times.get(stage) {
-            t
+            t.broadcast_to([b])?
         } else {
-            new_time = Tensor::full_with([b], time as f64, dtype, device)?;
-            &new_time
+            Tensor::full_with([b], time as f64, dtype, device)?
         };
         let primary;
         let (input, joint) = if opposites {
@@ -405,10 +405,11 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     x_t: input,
                     joint,
                     context,
-                    t,
+                    t: &t,
                     tau: &tau,
                     action,
-                    stage,
+                    // Each serial CFG evaluation reads a whole batch of rows.
+                    stage: if batch_grid { stage * branches + usize::from(null) } else { stage },
                     memory,
                     need_heads: last && !null,
                     null,
@@ -416,7 +417,7 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
                     pair: pair.as_mut(),
                 })
             } else {
-                model.predict_velocity_with_memory(x_t, context, t, &tau, action, memory)
+                model.predict_velocity_with_memory(x_t, context, &t, &tau, action, memory)
             }
         };
         let mut cond = predict(action, false)?;
