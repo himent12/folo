@@ -439,7 +439,6 @@ pub fn non_max_suppression_pairs_with_inputs(
     dfl: DflInputs<'_>,
     cfg: &NmsConfig,
 ) -> Vec<Detection> {
-    debug_assert!(cfg.multi_label, "non_max_suppression_pairs is the multi-label path");
     pairs.sort_unstable_by_key(|&(a, c, _)| (a, c));
     nms_sorted_pairs(pairs, bbox_of, dfl, cfg)
 }
@@ -451,6 +450,8 @@ pub(crate) fn nms_sorted_pairs(
     dfl: DflInputs<'_>,
     cfg: &NmsConfig,
 ) -> Vec<Detection> {
+    debug_assert!(cfg.multi_label, "non_max_suppression_pairs is the multi-label path");
+    debug_assert!(pairs.is_sorted_by_key(|&(i, c, _)| (i, c)));
     let cands = pairs
         .into_iter()
         .filter(|&(_, c, s)| cand_allowed(cfg, s, c))

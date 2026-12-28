@@ -98,7 +98,7 @@ fn masked_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores
                 let mut bits = mask;
                 while bits != 0 {
                     let c = bits.trailing_zeros();
-                    pairs.push((index, c, sigmoid(cls[c as usize * a + j])));
+                    pairs.push((index, c, cls[c as usize * a + j]));
                     bits &= bits - 1;
                 }
             }
@@ -108,6 +108,10 @@ fn masked_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores
             }
         }
     }
+    // Avoid repeated sigmoid work if the row decoder takes over.
+    for (_, _, logit) in &mut pairs {
+        *logit = sigmoid(*logit);
+    }
     Some((indices, Scores::Pairs(pairs)))
 }
 
@@ -115,7 +119,7 @@ fn masked_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores
 // lets LLVM reject a whole group with vector comparisons. Recheck each lane
 // in a hit group, keeping the usual scalar sigmoid for exact score bits.
 fn score_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)> {
-    if !floor.is_finite() || a > u32::MAX as usize || cls.len() / a > u32::MAX as usize {
+    if a == 0 || !floor.is_finite() || a > u32::MAX as usize || cls.len() / a > u32::MAX as usize {
         return None;
     }
     if cls.len() / a <= u8::BITS as usize {
@@ -130,7 +134,7 @@ fn score_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)
         let mut collect = |start: usize, logits: &[f32]| {
             for (i, &x) in logits.iter().enumerate() {
                 if x >= floor {
-                    pairs.push(((start + i) as u32, c as u32, sigmoid(x)));
+                    pairs.push(((start + i) as u32, c as u32, x));
                 }
             }
             pairs.len() <= limit
@@ -154,6 +158,7 @@ fn score_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)
         indices.push(group[0].0 as usize);
         for p in group {
             p.0 = index;
+            p.2 = sigmoid(p.2);
         }
     }
     Some((indices, Scores::Pairs(pairs)))
@@ -399,7 +404,7 @@ mod tests {
             cls.fill(f32::NEG_INFINITY);
             cls[..limit].fill(floor);
             assert!(score_pairs(&cls, a, floor).is_some());
-            cls[limit] = floor;
+            cls[a * nc - 1] = floor; // overflow in the last channel’s tail
             assert!(score_pairs(&cls, a, floor).is_none());
         }
     }
@@ -409,12 +414,18 @@ mod tests {
         let mut h = head(5);
         let a = h.num_anchors();
         h.cls_raw = Tensor::full([2, 3, a], 1.0f32);
-        let nms = NmsConfig { max_candidates: 47, ..NmsConfig::val() };
-        let rows = h.multi_label_on_cpu(&nms).unwrap().unwrap();
-        for (row, (boxes, scores)) in rows.into_iter().zip(h.decode_images().unwrap()) {
-            assert!(matches!(&row.scores, Scores::Rows(s) if s.len() == a * 3));
-            let expected = crate::nms::non_max_suppression(&boxes, &scores, 3, &nms);
-            assert_eq!(bits(&row.finish(3, &nms)), bits(&expected));
+        let val = NmsConfig { max_candidates: 47, ..NmsConfig::val() };
+        let rank = NmsConfig { fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..val.clone() };
+        let decoded = h.decode_images().unwrap();
+        for nms in [val, rank.clone(), NmsConfig { conf: 0., ..rank }] {
+            let rows = h.multi_label_on_cpu(&nms).unwrap().unwrap();
+            let aux = h.dfl_aux_for(&nms).unwrap();
+            for (i, row) in rows.into_iter().enumerate() {
+                assert!(matches!(&row.scores, Scores::Rows(s) if s.len() == a * 3));
+                let (boxes, scores) = &decoded[i];
+                let expected = postprocess_with_inputs(boxes, scores, aux.inputs(i), 3, &nms, h.mode);
+                assert_eq!(bits(&row.finish(3, &nms)), bits(&expected));
+            }
         }
     }
 
@@ -437,6 +448,11 @@ mod tests {
             NmsConfig { conf: 0.8, score: ScoreRule::DflRank, conf_inclusive: true, ..NmsConfig::val() };
         let (idx, _) = score_rows(&[-30.0, -2.0, -30.0], 3, 1, logit_floor(&nms));
         assert_eq!(idx, [1]); // calibrated pre-NMS floor of 0.10
+        let mut cls = [-30.; 3 * 16];
+        cls[3 * 15 + 1] = -2.;
+        let (idx, scores) = score_pairs(&cls, 3, logit_floor(&nms)).unwrap();
+        assert_eq!(idx, [1]);
+        assert!(matches!(scores, Scores::Pairs(p) if p == [(0, 15, sigmoid(-2.))]));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
