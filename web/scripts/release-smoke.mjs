@@ -3,11 +3,11 @@
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { fetchJson, launchBrowser, opt, reportProblems, spawnFolo, watchPage } from './entries.mjs';
+import { check, fetchJson, launchBrowser, openPage, opt, reportProblems, spawnFolo } from './entries.mjs';
 
 const args = process.argv.slice(2), folo = opt(args, '--folo'), weights = opt(args, '--weights');
 if (!folo || !weights) (console.error('usage: node web/scripts/release-smoke.mjs --folo <folo binary> --weights <model.folo> [--backends server,webgpu,cpu] [--shots <dir>] [--keep]'), process.exit(2));
-/** @type {Record<string, string>} */ const LABEL = { server: 'Server', webgpu: 'WebGPU', cpu: 'CPU' };
+const LABEL = { server: 'Server', webgpu: 'WebGPU', cpu: 'CPU' };
 const backends = (opt(args, '--backends') ?? 'server,webgpu,cpu').split(','), bad = backends.filter((b) => !LABEL[b]);
 if (bad.length) (console.error(`unknown backends: ${bad.join(', ')} (server, webgpu, cpu)`), process.exit(2));
 const shotsArg = opt(args, '--shots'), shots = shotsArg ? resolve(shotsArg) : undefined;
@@ -16,25 +16,21 @@ if (shots) mkdirSync(shots, { recursive: true });
 const dataDir = mkdtempSync(join(tmpdir(), 'folo-release-smoke-'));
 mkdirSync(join(dataDir, 'models')); copyFileSync(weights, join(dataDir, 'models', basename(weights)));
 
-/** @type {string[]} */ const problems = [];
-/** @type {{ close(): Promise<void> } | undefined} */ let server;
-let browser;
+const problems = [];
+let server, browser;
 try {
-  const started = await spawnFolo(resolve(folo), ['serve', '--data-dir', dataDir, '--port', '0', '--json'], { stderr: args.includes('--verbose') ? 'inherit' : 'ignore', timeoutMs: 0 });
-  server = started;
-  const { listening, base } = started;
+  server = await spawnFolo(resolve(folo), ['serve', '--data-dir', dataDir, '--port', '0', '--json'], { stderr: args.includes('--verbose') ? 'inherit' : 'ignore', timeoutMs: 0 });
+  const { listening, base } = server;
   console.log(`folo serve ${base} (web_source: ${listening.web_source})`);
   if (listening.web_source !== 'embedded') problems.push(`web_source is ${listening.web_source}, not the embedded Studio`);
 
   await fetchJson(`${base}/api/datasets/synthetic`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'release-smoke', images: 10, classes: ['circle', 'square', 'triangle'], imgsz: 320, seed: 1 }) });
   const model = (await fetchJson(`${base}/api/models`)).models[0];
-  if (!model) throw new Error(`folo serve lists no model for ${weights}`);
+  check(model, `folo serve lists no model for ${weights}`);
   console.log(`model ${model.id} (${model.name}, ${model.arch})`);
 
   browser = await launchBrowser({ fallback: false, args: ['--enable-unsafe-webgpu'] });
-  const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' })).newPage();
-  watchPage(page, problems, { base, apiOnly: false, watchFailed: true });
-  /** @type {string[]} */ const wasm = [];
+  const page = await openPage(browser, { problems, watch: { base, apiOnly: false, watchFailed: true } }), wasm = [];
   page.on('response', (r) => r.url().includes('/folo-wasm/') && wasm.push(`${r.status()} ${r.headers()['content-type']} ${r.url().replace(base, '')}`));
 
   await page.goto(`${base}/#/playground?model=${model.id}`, { waitUntil: 'networkidle' });

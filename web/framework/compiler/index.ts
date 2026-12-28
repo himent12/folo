@@ -6,8 +6,7 @@ import type { Plugin } from 'vite';
 import { scopeCss } from './css.ts';
 import { transformJsx } from './jsx.ts';
 
-export { scopeCss } from './css.ts';
-export { transformJsx } from './jsx.ts';
+export { scopeCss, transformJsx };
 
 /** Prefix of every scope class (`fw-1x2y3z`). */
 export const SCOPE_PREFIX = 'fw-';
@@ -29,15 +28,13 @@ export interface FwOptions { include?: (id: string) => boolean }
 
 export function fw(options: FwOptions = {}): Plugin {
   let root = process.cwd(), icons: Record<string, unknown> | undefined;
-  const css = new Map<string, string>();
-  const include = options.include ?? ((id: string) => id.endsWith('.tsx') && !id.includes('/node_modules/'));
+  const css = new Map<string, string>(), include = options.include ?? ((id: string) => id.endsWith('.tsx') && !id.includes('/node_modules/'));
   const cssFile = (id: string) => { const f = id.slice(0, -CSS_QUERY.length); return isAbsolute(f) && existsSync(f) ? f : resolve(root, '.' + f).replace(/\\/g, '/'); };
   const compile = (code: string, file: string) => {
     const scope = scopeClass(file, root), out = transformJsx(code, file, { scope });
     if (out.css !== undefined) css.set(file, scopeCss(out.css, scope)); else css.delete(file);
     return out;
   };
-
   return {
     name: 'fw', enforce: 'pre',
     configResolved(config) { root = config.root; },

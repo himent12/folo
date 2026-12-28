@@ -45,7 +45,7 @@ export function snapshot<T>(value: T): T {
   if (typeof value !== 'object' || value === null) return value;
   const src = ((value as Record<symbol, unknown>)[STATE] ?? value) as object;
   if (!isPlain(src)) return value;
-  return (Array.isArray(src) ? src.map((v) => snapshot(v)) : Object.fromEntries(Object.keys(src).map((k) => [k, snapshot((src as Record<string, unknown>)[k])]))) as T;
+  return (Array.isArray(src) ? src.map(snapshot) : Object.fromEntries(Object.keys(src).map((k) => [k, snapshot((src as Record<string, unknown>)[k])]))) as T;
 }
 
 type KeySlot = Signal<number> | Set<Signal<number>>;
@@ -73,11 +73,7 @@ function createCollectionTracker<K>() {
     }, unchanged);
     s.get();
   };
-  return {
-    version, track,
-    key(k: K) { bumpSlot(keys.get(k)); bump(version); },
-    all() { for (const slot of keys.values()) bumpSlot(slot); bump(version); },
-  };
+  return { version, track, key(k: K) { bumpSlot(keys.get(k)); bump(version); }, all() { for (const slot of keys.values()) bumpSlot(slot); bump(version); } };
 }
 
 /** A Map whose reads track and whose writes update readers (port of `SvelteMap`). */
@@ -125,12 +121,12 @@ export class MediaQuery {
     this.#last = mql?.matches ?? false;
     let stop: (() => void) | undefined;
     const version = (this.#version = watchedSignal(0, (on) => {
+      this.#subscribed = on;
       if (on) {
-        this.#subscribed = true;
         const onChange = () => { this.#last = mql?.matches ?? false; bump(version); };
         mql?.addEventListener('change', onChange); stop = () => mql?.removeEventListener('change', onChange);
         if (mql && mql.matches !== this.#last) onChange();
-      } else { this.#subscribed = false; const s = stop; stop = undefined; s?.(); }
+      } else { const s = stop; stop = undefined; s?.(); }
     }));
   }
   get current(): boolean {
@@ -148,8 +144,7 @@ export const mediaQuery = (query: string) => new MediaQuery(query);
 export function createSubscriber(start: (update: () => void) => (() => void) | void): () => void {
   let stop: (() => void) | void;
   const version: Signal<number> = watchedSignal(0, (on) => {
-    if (on) stop = untrack(() => start(() => bump(version)));
-    else { const s = stop; stop = undefined; s?.(); }
+    if (on) stop = untrack(() => start(() => bump(version))); else { const s = stop; stop = undefined; s?.(); }
   });
   return () => { if (isTracking()) version.get(); };
 }

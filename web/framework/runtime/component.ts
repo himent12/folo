@@ -14,9 +14,9 @@ type Source = AnyProps | (() => AnyProps | null | undefined) | null | undefined 
 /** Internal marker on reactive props proxies (`mergeProps`, `splitProps`, `defaults`). */
 export const PROXY = Symbol('fw.props');
 const DEEP = Symbol.for('fw.deep'), MEMOS = Symbol('fw.memos'), JSX_MEMOS = Symbol('fw.jsxMemos');
-const hasOwn = Object.prototype.hasOwnProperty;
-const isInternal = (k: PropertyKey) => k === MEMOS || k === JSX_MEMOS;
+const hasOwn = Object.prototype.hasOwnProperty, isInternal = (k: PropertyKey) => k === MEMOS || k === JSX_MEMOS;
 const descriptor = (obj: object, key: PropertyKey) => Reflect.getOwnPropertyDescriptor(obj, key);
+const ownPublicKeys = (o: AnyProps) => Reflect.ownKeys(o).filter((k) => !isInternal(k));
 const resolve = (s: Source) => (typeof s === 'function' ? s() : s);
 
 /** Internal: whether `o` is a reactive proxy (`mergeProps`, `splitProps`, `defaults`, `deep`, or custom prototype). */
@@ -40,9 +40,7 @@ function readFrom(wrapper: object, src: AnyProps, key: PropertyKey): unknown {
 }
 
 const live = (src: AnyProps, key: PropertyKey, d = descriptor(src, key)): PropertyDescriptor => ({
-  configurable: true, enumerable: true,
-  get(this: object) { return readFrom(this, src, key); },
-  set: d?.set ? (v: unknown) => (src[key as string] = v) : undefined,
+  configurable: true, enumerable: true, get(this: object) { return readFrom(this, src, key); }, set: d?.set ? (v: unknown) => (src[key as string] = v) : undefined,
 });
 
 function copyProp(out: AnyProps, src: AnyProps, key: PropertyKey, d = descriptor(src, key), define = false, readonly = false): void {
@@ -51,17 +49,13 @@ function copyProp(out: AnyProps, src: AnyProps, key: PropertyKey, d = descriptor
 }
 
 const makeSignalView = <T>(get: () => T, write: (v: T) => void): Signal<T> => ({
-  get, peek: () => untrack(get),
-  set(v) { write(typeof v === 'function' ? (v as (p: T) => T)(untrack(get)) : v); },
+  get, peek: () => untrack(get), set(v) { write(typeof v === 'function' ? (v as (p: T) => T)(untrack(get)) : v); },
 });
 
 function propsProxy(h: { get: (p: AnyProps, k: PropertyKey) => unknown; set: (k: PropertyKey, v: unknown) => void; has: (k: PropertyKey) => boolean; keys: () => PropertyKey[]; desc: (p: AnyProps, k: PropertyKey) => PropertyDescriptor | undefined }): AnyProps {
   const proxy: AnyProps = new Proxy({} as AnyProps, {
-    get: (_, k) => (k === PROXY ? true : h.get(proxy, k)),
-    set: (_, k, v) => (h.set(k, v), true),
-    has: (_, k) => h.has(k),
-    ownKeys: () => h.keys() as (string | symbol)[],
-    getOwnPropertyDescriptor: (_, k) => h.desc(proxy, k),
+    get: (_, k) => (k === PROXY ? true : h.get(proxy, k)), set: (_, k, v) => (h.set(k, v), true),
+    has: (_, k) => h.has(k), ownKeys: () => h.keys() as (string | symbol)[], getOwnPropertyDescriptor: (_, k) => h.desc(proxy, k),
   });
   return proxy;
 }
@@ -73,15 +67,14 @@ type NonFunction<A> = A extends () => infer O ? NonNullable<O> : NonNullable<A>;
 export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
   if (!sources.some((s) => typeof s === 'function' || (s && (s as AnyProps)[PROXY]))) {
     const out: AnyProps = {};
-    for (const s of sources) if (s) for (const k of Reflect.ownKeys(s)) if (!isInternal(k)) copyProp(out, s as AnyProps, k, descriptor(s, k), true);
+    for (const s of sources) if (s) for (const k of ownPublicKeys(s as AnyProps)) copyProp(out, s as AnyProps, k, descriptor(s, k), true);
     return out as Merged<T>;
   }
   const find = (k: PropertyKey): AnyProps | undefined => { for (let i = sources.length - 1; i >= 0; i--) { const s = resolve(sources[i]); if (s && k in s) return s; } return undefined; };
   return propsProxy({
     get: (p, k) => { const s = find(k); return s ? readFrom(p, s, k) : undefined; },
-    set: (k, v) => { const s = find(k); if (s) s[k as string] = v; },
-    has: (k) => find(k) !== undefined,
-    keys: () => [...new Set(sources.flatMap((s) => { const o = resolve(s); return o ? Reflect.ownKeys(o).filter((k) => !isInternal(k)) : []; }))],
+    set: (k, v) => { const s = find(k); if (s) s[k as string] = v; }, has: (k) => find(k) !== undefined,
+    keys: () => [...new Set(sources.flatMap((s) => { const o = resolve(s); return o ? ownPublicKeys(o) : []; }))],
     desc: (_, k) => { const s = find(k); return s ? live(s, k) : undefined; },
   }) as Merged<T>;
 }
@@ -98,14 +91,12 @@ export function splitProps(props: AnyProps, ...lists: readonly PropertyKey[][]):
   });
   if (!proxy) {
     const rest: AnyProps = {};
-    for (const k of Reflect.ownKeys(props)) if (!isInternal(k) && !excluded.has(k)) copyProp(rest, props, k);
+    for (const k of ownPublicKeys(props)) if (!excluded.has(k)) copyProp(rest, props, k);
     return [...parts, rest];
   }
   return [...parts, propsProxy({
-    get: (p, k) => (excluded.has(k) ? undefined : readFrom(p, props, k)),
-    set: (k, v) => { props[k as string] = v; },
-    has: (k) => !excluded.has(k) && k in props,
-    keys: () => Reflect.ownKeys(props).filter((k) => !isInternal(k) && !excluded.has(k)),
+    get: (p, k) => (excluded.has(k) ? undefined : readFrom(p, props, k)), set: (k, v) => { props[k as string] = v; },
+    has: (k) => !excluded.has(k) && k in props, keys: () => ownPublicKeys(props).filter((k) => !excluded.has(k)),
     desc: (_, k) => (excluded.has(k) || !(k in props) ? undefined : live(props, k)),
   })];
 }
@@ -117,22 +108,20 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
   const p = props as AnyProps, d = fallbacks as AnyProps;
   if (!isProxy(p) && !isProxy(d)) {
     const out: AnyProps = {};
-    for (const k of Reflect.ownKeys(p)) {
-      if (isInternal(k)) continue;
+    for (const k of ownPublicKeys(p)) {
       const dp = descriptor(p, k)!, hasFb = hasOwn.call(d, k);
       if (dp.get === undefined && dp.set === undefined) {
         if (dp.value !== undefined || !hasFb) setDataProp(out, k, dp.value); else copyProp(out, d, k, descriptor(d, k), false, true);
-      } else if (hasFb) {
-        Object.defineProperty(out, k, { configurable: true, enumerable: true, get(this: object) { const v = readFrom(this, p, k); return v === undefined ? d[k as string] : v; }, set: dp.set ? (v: unknown) => (p[k as string] = v) : undefined });
-      } else Object.defineProperty(out, k, live(p, k, dp));
+      } else if (hasFb) Object.defineProperty(out, k, { configurable: true, enumerable: true, get(this: object) { const v = readFrom(this, p, k); return v === undefined ? d[k as string] : v; }, set: dp.set ? (v: unknown) => (p[k as string] = v) : undefined });
+      else Object.defineProperty(out, k, live(p, k, dp));
     }
-    for (const k of Reflect.ownKeys(d)) if (!isInternal(k) && !hasOwn.call(p, k)) copyProp(out, d, k, descriptor(d, k), false, true);
+    for (const k of ownPublicKeys(d)) if (!hasOwn.call(p, k)) copyProp(out, d, k, descriptor(d, k), false, true);
     return out as WithDefaults<T, D>;
   }
   const read = (w: object, k: PropertyKey) => { const v = readFrom(w, p, k); return v === undefined && k in d ? d[k as string] : v; };
   return propsProxy({
     get: read, set: (k, v) => { p[k as string] = v; }, has: (k) => k in p || k in d,
-    keys: () => [...new Set([...Reflect.ownKeys(p), ...Reflect.ownKeys(d)])].filter((k) => !isInternal(k)),
+    keys: () => [...new Set([...ownPublicKeys(p), ...ownPublicKeys(d)])],
     desc: (w, k) => (!(k in p) && !(k in d) ? undefined : { ...live(p, k), get: () => read(w, k) }),
   }) as WithDefaults<T, D>;
 }
@@ -174,24 +163,22 @@ function nextSiteSlot(bySite: WeakMap<object, SiteRec>, key: object, runId: numb
   return [rec, rec.occ++];
 }
 const mountOwned = <T>(targetOwner: Owner | null, make: () => T): T => withoutPropOwner(() => runWithOwner(targetOwner, make));
-function mountSiteMemo(rec: SiteRec, idx: number, targetOwner: Owner | null, fn: () => unknown): unknown {
-  return withoutPropOwner(mountOwned(targetOwner, () => {
+const clearSlot = (rec: SiteRec, idx: number, r: Reader<unknown>) => { if (rec.list[idx] === r) rec.list[idx] = undefined; };
+const mountSiteMemo = (rec: SiteRec, idx: number, targetOwner: Owner | null, fn: () => unknown): unknown =>
+  withoutPropOwner(mountOwned(targetOwner, () => {
     const r = memo(fn, { raw: true }); rec.list[idx] = r;
-    if (targetOwner !== null) onCleanup(() => { if (rec.list[idx] === r) rec.list[idx] = undefined; });
+    if (targetOwner !== null) onCleanup(() => clearSlot(rec, idx, r));
     return r;
   }));
-}
 
 /** Internal: lazily memoizes a component prop that directly evaluates JSX, claiming cond checks and preserving distinct sites. */
 export function propJsx(holder: object, key: string, fn: () => unknown): unknown {
   const slot = (propStore<JsxSlot>(holder, JSX_MEMOS)[key] ??= { cond: new Map(), bySite: new WeakMap() });
   const [target, site, runId, computedKey] = propScope();
+  const reuseOrMount = (rec: SiteRec, idx: number, o: Owner | null) => rec.list[idx] !== undefined ? withoutPropOwner(rec.list[idx]!) : mountSiteMemo(rec, idx, o, fn);
   if (site === null) {
     const compOwner = target ?? activePropOwner ?? propOwners.get(holder) ?? null;
-    if (computedKey !== null) {
-      const [rec, idx] = nextSiteSlot(slot.bySite, computedKey, runId);
-      if (idx > 0) return rec.list[idx] !== undefined ? withoutPropOwner(rec.list[idx]!) : mountSiteMemo(rec, idx, compOwner, fn);
-    }
+    if (computedKey !== null) { const [rec, idx] = nextSiteSlot(slot.bySite, computedKey, runId); if (idx > 0) return reuseOrMount(rec, idx, compOwner); }
     const entry = slot.cond.get(compOwner) ?? mountOwned(compOwner, () => {
       const created = { reader: memo(fn, { raw: true }), claimedBy: null as object | null };
       slot.cond.set(compOwner, created);
@@ -202,14 +189,12 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
   }
   const [rec, idx] = nextSiteSlot(slot.bySite, site, runId);
   if (rec.list[idx] !== undefined) return withoutPropOwner(rec.list[idx]!);
-  if (slot.cond.size > 0) {
-    for (let cur = target; cur !== null; cur = cur._parent) {
-      const entry = slot.cond.get(cur);
-      if (entry !== undefined && entry.claimedBy === null) {
-        const claim = {}; entry.claimedBy = claim; rec.list[idx] = entry.reader;
-        if (target !== null) runWithOwner(target, () => onCleanup(() => { if (entry.claimedBy === claim) entry.claimedBy = null; if (rec.list[idx] === entry.reader) rec.list[idx] = undefined; }));
-        return withoutPropOwner(entry.reader);
-      }
+  if (slot.cond.size > 0) for (let cur = target; cur !== null; cur = cur._parent) {
+    const entry = slot.cond.get(cur);
+    if (entry !== undefined && entry.claimedBy === null) {
+      const claim = {}; entry.claimedBy = claim; rec.list[idx] = entry.reader;
+      if (target !== null) runWithOwner(target, () => onCleanup(() => { if (entry.claimedBy === claim) entry.claimedBy = null; clearSlot(rec, idx, entry.reader); }));
+      return withoutPropOwner(entry.reader);
     }
   }
   return mountSiteMemo(rec, idx, target, fn);
@@ -221,8 +206,7 @@ export const derive = (fn: () => unknown): (() => unknown) => { const c = comput
 export const bound = (name: string, sig: { get(): unknown; set(v: unknown): void }): AnyProps =>
   Object.defineProperty({}, name, { configurable: true, enumerable: true, get: () => sig.get(), set: (v) => sig.set(v) });
 /** A `{get, set}` view of `obj[key]` (for `bind:value={field(form, 'name')}`). */
-export const field = <T extends object, K extends keyof T>(obj: T, key: K): Signal<T[K]> =>
-  makeSignalView(() => obj[key], (v) => { obj[key] = v; });
+export const field = <T extends object, K extends keyof T>(obj: T, key: K): Signal<T[K]> => makeSignalView(() => obj[key], (v) => { obj[key] = v; });
 
 let uid = 1;
 /** A unique id per call (port of `$props.id()`: `c1`, `c2`, ...). */

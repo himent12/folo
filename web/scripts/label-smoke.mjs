@@ -2,36 +2,31 @@
 //   FOLO_API=http://127.0.0.1:7979 npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes person,car] [--count 6]
 import { mkdirSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { fetchJson, launchBrowser, opt, positionalArgs, reportProblems, rootFrom, serveVite, watchPage } from './entries.mjs';
+import { check, elapsed, fetchJson, launchBrowser, openPage, opt, positionalArgs, reportProblems, rootFrom, serveVite } from './entries.mjs';
 
 const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--agent', '--classes', '--images', '--count'])[0] ?? 'shots/label-live');
 const agent = opt(args, '--agent') ?? 'claude', agentName = new Map([['claude', 'Claude Code'], ['codex', 'Codex'], ['antigravity', 'Antigravity']]).get(agent);
 const classes = (opt(args, '--classes') ?? 'person,car').split(','), folder = opt(args, '--images'), count = Number(opt(args, '--count') ?? 6);
-if (!folder || !agentName) throw new Error('usage: npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes a,b] [--count 6]');
-const files = readdirSync(folder).filter((f) => /\.(jpe?g|png|bmp|webp)$/i.test(f)).slice(0, count).map((f) => join(folder, f));
-if (files.length < 2) throw new Error(`${folder} needs at least 2 images`);
+check(folder && agentName, 'usage: npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes a,b] [--count 6]');
+const files = readdirSync(/** @type {string} */ (folder)).filter((f) => /\.(jpe?g|png|bmp|webp)$/i.test(f)).slice(0, count).map((f) => join(/** @type {string} */ (folder), f));
+check(files.length >= 2, `${folder} needs at least 2 images`);
 mkdirSync(out, { recursive: true });
 
-const found = (await fetchJson(`${api}/api/label/agents`)).agents.find((/** @type {{ id: string }} */ a) => a.id === agent);
-if (!found?.available) throw new Error(`${agentName} is not available on ${api}: ${found?.hint ?? 'the server has no agent labeling'}`);
+const found = (await fetchJson(`${api}/api/label/agents`)).agents.find((a) => a.id === agent);
+check(found?.available, `${agentName} is not available on ${api}: ${found?.hint ?? 'the server has no agent labeling'}`);
 
-const server = await serveVite({ root, port: 5197 }), browser = await launchBrowser({ fallback: false });
-/** @type {string[]} */ const problems = [];
+const server = await serveVite({ root, port: 5197 }), browser = await launchBrowser({ fallback: false }), problems = [];
 let n = 0;
-const shot = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ name) => page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
-const idIn = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ prefix) => new RegExp(`${prefix}_[0-9a-f]+`).exec(page.url())?.[0] ?? '';
-async function idle(/** @type {import('playwright-core').Page} */ page, /** @type {string} */ id, timeoutS = 300) {
-  for (const t0 = Date.now(); Date.now() - t0 < timeoutS * 1000; await page.waitForTimeout(500)) {
-    const j = await fetchJson(`${api}/api/label/jobs/${id}`);
-    if (j.status === 'idle') return j;
-  }
+const shot = (page, name) => page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
+const idIn = (page, prefix) => new RegExp(`${prefix}_[0-9a-f]+`).exec(page.url())?.[0] ?? '';
+async function idle(page, id, timeoutS = 300) {
+  for (const t0 = Date.now(); Date.now() - t0 < timeoutS * 1000; await page.waitForTimeout(500)) { const j = await fetchJson(`${api}/api/label/jobs/${id}`); if (j.status === 'idle') return j; }
   throw new Error(`the run of ${id} did not end within ${timeoutS} s`);
 }
 
 try {
-  const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' })).newPage();
-  watchPage(page, problems, { base: server.base });
+  const page = await openPage(browser, { problems, watch: { base: server.base } });
   await page.goto(`${server.base}/#/datasets/label`, { waitUntil: 'networkidle' });
   await page.getByRole('button', { name: 'New labeling job' }).first().click();
   const dialog = page.locator('dialog[open]');
@@ -54,13 +49,13 @@ try {
   const t0 = Date.now();
   let done = await idle(page, id);
   const u = done.run.usage;
-  console.log(`${agentName} (${done.run.model ?? 'its default model'}, ${done.run.effort}): ${done.run.outcome} in ${Math.round((Date.now() - t0) / 1000)} s; ${done.counts.labeled} labeled, ${done.counts.failed} failed, ${done.counts.boxes} boxes; ${u.calls} calls, ${u.input_tokens} tokens in (${u.cached_input_tokens} cached), ${u.output_tokens} out${u.cost_usd === null ? '' : `, $${u.cost_usd.toFixed(4)}`}`);
+  console.log(`${agentName} (${done.run.model ?? 'its default model'}, ${done.run.effort}): ${done.run.outcome} in ${elapsed(t0)} s; ${done.counts.labeled} labeled, ${done.counts.failed} failed, ${done.counts.boxes} boxes; ${u.calls} calls, ${u.input_tokens} tokens in (${u.cached_input_tokens} cached), ${u.output_tokens} out${u.cost_usd === null ? '' : `, $${u.cost_usd.toFixed(4)}`}`);
   if (done.run.outcome !== 'completed') problems.push(`the run ended ${done.run.outcome}: ${done.run.error}`);
   if (done.counts.labeled !== files.length) problems.push(`${done.counts.labeled} of ${files.length} images were labeled`);
   await page.getByRole('button', { name: 'Label all again' }).waitFor({ timeout: 15_000 });
   await shot(page, 'labeled');
 
-  const boxed = (await fetchJson(`${api}/api/label/jobs/${id}/images`)).images.find((/** @type {{ boxes: unknown[] }} */ i) => i.boxes.length > 0);
+  const boxed = (await fetchJson(`${api}/api/label/jobs/${id}/images`)).images.find((i) => i.boxes.length > 0);
   if (!boxed) problems.push('the agent drew no box at all');
   else {
     await page.goto(`${server.base}/#/datasets/label/${id}?image=${boxed.id}`, { waitUntil: 'networkidle' });
@@ -68,7 +63,7 @@ try {
     await editor.locator('ul.boxes button').first().click(); await shot(page, 'editor');
     await editor.getByRole('button', { name: 'Delete box' }).click();
     await editor.getByRole('button', { name: 'Save', exact: true }).click();
-    await page.waitForFunction(async ({ url, want }) => (await fetch(url).then((r) => r.json())).images.some((/** @type {{ source: string, boxes: unknown[] }} */ i) => i.source === 'manual' && i.boxes.length === want), { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 }, { timeout: 15_000 });
+    await page.waitForFunction(async ({ url, want }) => (await fetch(url).then((r) => r.json())).images.some((i) => i.source === 'manual' && i.boxes.length === want), { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 }, { timeout: 15_000 });
     await editor.getByLabel('Ask the agent again').fill('Keep the boxes tight around the visible part.');
     await editor.getByRole('button', { name: `Ask ${agentName}` }).click();
     await page.waitForTimeout(1500); await shot(page, 'asked-again');
@@ -87,7 +82,7 @@ try {
   console.log(`dataset: ${ds.name} at ${ds.path}: ${ds.splits.train} train, ${ds.splits.val} val, ${ds.stats.boxes} boxes`);
   if (ds.splits.train + ds.splits.val !== files.length) problems.push(`the dataset has ${ds.splits.train + ds.splits.val} of ${files.length} images`);
 
-  const phone = await (await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: 'light' })).newPage();
+  const phone = await openPage(browser, { viewport: { width: 390, height: 844 }, colorScheme: 'light' });
   phone.on('pageerror', (e) => problems.push(`phone pageerror: ${e.message}`));
   await phone.goto(`${server.base}/#/datasets/label/${id}`, { waitUntil: 'networkidle' });
   await phone.waitForTimeout(1500); await shot(phone, 'phone-job');

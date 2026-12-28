@@ -64,34 +64,31 @@ export function unsubscribeSources(head: Link | undefined, after?: () => void): 
 }
 
 /** Clears `target._sources` and unsubscribes every link in it. */
-export function unsubscribeTarget(target: Target): void {
-  const sources = target._sources; target._sources = undefined;
-  if (sources !== undefined) unsubscribeSources(sources);
-}
+export function unsubscribeTarget(target: Target): void { const s = target._sources; target._sources = undefined; if (s !== undefined) unsubscribeSources(s); }
 
 /** Clears stale NOTIFIED flags on retained non-OWNING upstream computeds. */
 export function clearUpstreamNotified(s: Source): void {
   const t = s as unknown as Partial<Target>;
   if (t._flags === undefined || (t._flags & (NOTIFIED | OWNING)) !== NOTIFIED) return;
   t._flags &= ~NOTIFIED;
-  for (let node = t._sources; node !== undefined; node = node._ns) clearUpstreamNotified(node._s);
+  for (let n = t._sources; n !== undefined; n = n._ns) clearUpstreamNotified(n._s);
 }
 
 /** Internal (text runs): drops sources up to `mark`, keeping any links also in `keep`. */
 export function dropSourcesThrough(mark: unknown, keep?: readonly unknown[]): void {
   const hasKeep = keep !== undefined && keep.length > 0;
-  for (let node = mark as Link | undefined; node !== undefined; node = node._ps) if (!hasKeep || !keep.includes(node)) node._v = -1;
+  for (let n = mark as Link | undefined; n !== undefined; n = n._ps) if (!hasKeep || !keep.includes(n)) n._v = -1;
 }
 
 /** Restores unread links before `cleanupSources` runs so a pre-read teardown throw keeps dependencies. */
 export function retainSources(target: Target, stale = false, onSource?: (s: Source) => void): void {
-  for (let node = target._sources; node !== undefined; node = node._ps) { if (node._v === -1) node._v = stale ? -2 : node._s._version; onSource?.(node._s); }
+  for (let n = target._sources; n !== undefined; n = n._ps) { if (n._v === -1) n._v = stale ? -2 : n._s._version; onSource?.(n._s); }
 }
 
 /** Whether any source of `target` changed since it last ran (pulling computeds up to date). */
 export function needsToRecompute(target: Target): boolean {
-  for (let node = target._sources; node !== undefined; node = node._ns)
-    if (node._s._version !== node._v || !node._s._refresh() || node._s._version !== node._v) return true;
+  for (let n = target._sources; n !== undefined; n = n._ns)
+    if (n._s._version !== n._v || !n._s._refresh() || n._s._version !== n._v) return true;
   return false;
 }
 
@@ -116,11 +113,7 @@ export function compareJobs(a: TreeNode, b: TreeNode): number {
   let pa = a, pb = b, da = a._depth, db = b._depth, diff = 0;
   while (da > db) { pa = pa._parent!; da--; }
   while (db > da) { pb = pb._parent!; db--; }
-  while (pa !== pb) {
-    if (pa._id !== pb._id) diff = pa._id - pb._id;
-    if (pa._parent === pb._parent) break;
-    pa = pa._parent!; pb = pb._parent!;
-  }
+  while (pa !== pb) { if (pa._id !== pb._id) diff = pa._id - pb._id; if (pa._parent === pb._parent) break; pa = pa._parent!; pb = pb._parent!; }
   return diff !== 0 ? diff : a._depth - b._depth;
 }
 

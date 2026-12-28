@@ -9,8 +9,7 @@ export interface IconData { name: string; size?: number; node: IconNode; aliases
 export interface IconProps {
   size?: number | string; color?: string; strokeWidth?: number | string;
   absoluteStrokeWidth?: boolean; nonScalingStroke?: boolean; class?: string; title?: string; role?: string;
-  [attr: `aria-${string}` | `data-${string}`]: unknown;
-  [attr: string]: unknown;
+  [attr: `aria-${string}` | `data-${string}`]: unknown; [attr: string]: unknown;
 }
 /** An icon component (lucide or custom). */
 export type IconComponent = (props: IconProps) => JSX.Element;
@@ -20,36 +19,22 @@ const OWN = new Set(['color', 'size', 'width', 'height', 'strokeWidth', 'absolut
 const isA11yKey = (k: string) => k.startsWith('aria-') || k === 'role' || k === 'title';
 const hasReactiveProps = (p: Record<PropertyKey, unknown>) =>
   isProxy(p) || Object.getOwnPropertyNames(p).some((k) => Object.getOwnPropertyDescriptor(p, k)?.get !== undefined);
-const setEventOrAttr = (svg: SVGElement, k: string, v: unknown) =>
-  k[0] === 'o' && k[1] === 'n' && typeof v === 'function' ? setEvent(svg, k.slice(2), v) : setAttribute(svg, k, v);
 
 /** Internal: builds a component for one vendored lucide icon. */
 export function createIcon(icon: IconData): IconComponent {
   const box = icon.size ?? 24;
   const classes = [...new Set(['lucide', `lucide-${icon.name}`, ...(icon.aliases ?? []).filter((a) => a.trim() !== '').map((a) => `lucide-${a}`), 'lucide-icon'])].join(' ');
-  const baseDefaults: Record<string, unknown> = {
-    xmlns: NS, width: 24, height: 24, viewBox: `0 0 ${box} ${box}`, fill: 'none',
-    stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: classes,
-  };
+  const baseDefaults: Record<string, unknown> = { xmlns: NS, width: 24, height: 24, viewBox: `0 0 ${box} ${box}`, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: classes };
   const defaults: Record<string, unknown> = { ...baseDefaults, 'aria-hidden': 'true' };
   let body: SVGElement | undefined;
   return (props) => {
     if (body === undefined) {
       body = document.createElementNS(NS, 'svg');
       for (const k in defaults) body.setAttribute(k, String(defaults[k]));
-      for (const [tag, attrs] of icon.node) {
-        const child = document.createElementNS(NS, tag);
-        for (const k in attrs) child.setAttribute(k, attrs[k]!);
-        body.appendChild(child);
-      }
+      for (const [tag, attrs] of icon.node) { const child = document.createElementNS(NS, tag); for (const k in attrs) child.setAttribute(k, attrs[k]!); body.appendChild(child); }
     }
     const p = props as Record<string, unknown>, nonScaling = Boolean(p.nonScalingStroke), svg = body.cloneNode(!nonScaling) as SVGElement;
-    if (nonScaling) {
-      for (let c = body.firstChild; c !== null; c = c.nextSibling) {
-        const clone = c.cloneNode(false) as SVGElement;
-        clone.setAttribute('vector-effect', 'non-scaling-stroke'); svg.appendChild(clone);
-      }
-    }
+    if (nonScaling) for (let c = body.firstChild; c !== null; c = c.nextSibling) { const cl = c.cloneNode(false) as SVGElement; cl.setAttribute('vector-effect', 'non-scaling-stroke'); svg.appendChild(cl); }
     let prev: Record<string, unknown> = defaults;
     const sync = () => {
       const rest: Record<string, unknown> = {}, size = p.size ?? 24, sw = p.strokeWidth ?? 2;
@@ -63,7 +48,7 @@ export function createIcon(icon: IconData): IconComponent {
       const hadExplicitAria = prev === defaults && 'aria-hidden' in rest;
       if (hadExplicitAria) svg.removeAttribute('aria-hidden');
       for (const k in prev) if (!(k in next)) svg.removeAttribute(k);
-      for (const k in next) { const v = next[k]; if (v !== prev[k] || (hadExplicitAria && k === 'aria-hidden')) setEventOrAttr(svg, k, v); }
+      for (const k in next) { const v = next[k]; if (v !== prev[k] || (hadExplicitAria && k === 'aria-hidden')) k[0] === 'o' && k[1] === 'n' && typeof v === 'function' ? setEvent(svg, k.slice(2), v) : setAttribute(svg, k, v); }
       prev = next;
     };
     if (hasReactiveProps(p)) renderEffect(sync); else sync();

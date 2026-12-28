@@ -3,7 +3,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { isMain, launchBrowser, opt, rootFrom, serveVite } from './entries.mjs';
+import { check, isMain, launchBrowser, opt, rootFrom, serveVite } from './entries.mjs';
 
 /** What the reference `sheets` (`/assets/<name>-<hash>.css`) of screen `title` lacks (`<title>-*.css` and `shared-*.css`). @param {string} title @param {string[]} sheets */
 export const referenceGaps = (title, sheets) => [`${title}-*.css`, 'shared-*.css'].filter((n) => !sheets.some((s) => new RegExp(`/assets/${n.slice(0, -6)}-[^/]+\\.css$`).test(s)));
@@ -13,8 +13,7 @@ if (isMain(import.meta.url)) {
   if (shard && !shard.startsWith('1/')) (console.log(`Load faults: run by shard 1, not ${shard}.`), process.exit(0));
 
   const SCREENS = [{ hash: '#/', title: 'Overview' }, { hash: '#/settings', title: 'Settings' }];
-  const overviewCss = (/** @type {string} */ u) => /\/assets\/Overview-[^/]+\.css$/.test(u);
-  /** @type {{ name: string, pick: (url: string) => boolean, fails: number, asked: number, first: 'shows' | 'says' | 'any', gone?: boolean }[]} */
+  const overviewCss = (u) => /\/assets\/Overview-[^/]+\.css$/.test(u);
   const CASES = [
     { name: 'stylesheet', pick: (u) => /\/assets\/[^/]+\.css$/.test(u) && !/\/assets\/(?:index|Overview)-[^/]+\.css$/.test(u), fails: 1, asked: 2, first: 'any' },
     { name: 'screen-css', pick: overviewCss, fails: 1, asked: 2, first: 'says' },
@@ -23,12 +22,10 @@ if (isMain(import.meta.url)) {
   ];
 
   const watchSheets = () => {
-    /** @type {WeakMap<Element, 'load' | 'error'>} */ const sheets = new WeakMap();
-    /** @type {Record<string, string[]>} */ const atShow = {};
-    /** @type {Record<string, true>} */ const said = {};
-    const applies = (/** @type {HTMLLinkElement} */ l) => l.sheet !== null && !l.disabled && !l.sheet.disabled && (!l.media || matchMedia(l.media).matches);
+    const sheets = new WeakMap(), atShow = {}, said = {};
+    const applies = (l) => l.sheet !== null && !l.disabled && !l.sheet.disabled && (!l.media || matchMedia(l.media).matches);
     Object.defineProperties(window, { __sheets: { value: sheets }, __applies: { value: applies }, __atShow: { value: atShow }, __said: { value: said } });
-    for (const outcome of /** @type {const} */ (['load', 'error']))
+    for (const outcome of ['load', 'error'])
       document.addEventListener(outcome, (e) => { if (e.target instanceof HTMLLinkElement && e.target.rel === 'stylesheet') sheets.set(e.target, outcome); }, true);
     new MutationObserver(() => {
       const title = document.querySelector('.page h1')?.textContent?.trim();
@@ -38,26 +35,25 @@ if (isMain(import.meta.url)) {
     }).observe(document, { childList: true, subtree: true, characterData: true });
   };
 
-  const state = (/** @type {import('playwright-core').Page} */ page) => page.evaluate(() => {
+  const state = (page) => page.evaluate(() => {
     const links = /** @type {HTMLLinkElement[]} */ ([...document.querySelectorAll('link[rel=stylesheet]')]), w = /** @type {any} */ (window);
-    const outcome = /** @type {WeakMap<Element, 'load' | 'error'>} */ (w.__sheets), applies = /** @type {(l: HTMLLinkElement) => boolean} */ (w.__applies);
-    const path = (/** @type {HTMLLinkElement} */ l) => new URL(l.href).pathname, title = document.querySelector('.page h1')?.textContent?.trim() ?? '';
+    const out = w.__sheets, applies = w.__applies, by = (fn) => links.filter(fn).map((l) => new URL(l.href).pathname);
+    const title = document.querySelector('.page h1')?.textContent?.trim() ?? '';
     return {
       title, failed: document.body.innerText.includes('Could not load this screen'), said: title in w.__said, conn: document.querySelector('.conn .label')?.textContent?.trim() ?? '',
-      sheets: [...new Set(links.filter((l) => outcome.get(l) === 'load' && applies(l)).map(path))], dead: links.filter((l) => outcome.get(l) === 'error').map(path),
-      loading: links.filter((l) => !outcome.has(l)).map(path), inert: links.filter((l) => outcome.get(l) === 'load' && !applies(l)).map(path),
+      sheets: [...new Set(by((l) => out.get(l) === 'load' && applies(l)))], dead: by((l) => out.get(l) === 'error'),
+      loading: by((l) => !out.has(l)), inert: by((l) => out.get(l) === 'load' && !applies(l)),
     };
   });
 
-  /** @param {import('playwright-core').Page} page @param {(s: Awaited<ReturnType<typeof state>>) => boolean} ok @param {string} [orError] */
-  async function until(page, ok, orError, ms = 15_000) {
+  async function until(page, ok, /** @type {string | undefined} */ orError = undefined, ms = 15_000) {
     let s = await state(page);
     for (const end = Date.now() + ms; Date.now() < end; ) { if (ok((s = await state(page))) || (orError !== undefined && s.failed && s.title === orError)) return s; await page.waitForTimeout(100); }
     return s;
   }
-  const showing = (/** @type {string} */ title) => (/** @type {Awaited<ReturnType<typeof state>>} */ s) => s.title === title && !s.failed && s.conn === 'Demo data';
-  const ordered = (/** @type {string[]} */ sheets) => sheets.filter((f) => /\/assets\/(index|shared|Overview|Settings)-[^/]+\.css$/.test(f));
-  async function retryIfThere(/** @type {import('playwright-core').Page} */ page, ms = 5_000) {
+  const showing = (title) => (s) => s.title === title && !s.failed && s.conn === 'Demo data';
+  const ordered = (sheets) => sheets.filter((f) => /\/assets\/(index|shared|Overview|Settings)-[^/]+\.css$/.test(f));
+  async function retryIfThere(page, ms = 5_000) {
     const button = page.getByRole('button', { name: 'Retry' }).first();
     for (const end = Date.now() + ms; Date.now() < end; ) {
       if ((await button.count()) === 0) return false;
@@ -69,53 +65,47 @@ if (isMain(import.meta.url)) {
 
   const given = opt(args, '--base'), dist = opt(args, '--dist'), delayArg = opt(args, '--delay');
   const delay = delayArg ? { re: new RegExp(delayArg.slice(0, delayArg.lastIndexOf('='))), ms: Number(delayArg.slice(delayArg.lastIndexOf('=') + 1)) } : null;
-  if (delay && !(delay.ms >= 0)) throw new Error(`--delay ${delayArg}: expected <regex>=<ms>`);
+  check(!delay || delay.ms >= 0, `--delay ${delayArg}: expected <regex>=<ms>`);
   const retryWaitArg = opt(args, '--retry-wait'), retryWait = Number(retryWaitArg ?? 0);
-  if (!(retryWait >= 0)) throw new Error(`--retry-wait ${retryWaitArg}: expected <ms>`);
-  const only = opt(args, '--only')?.split(',');
-  /** @type {string[]} */ const problems = [];
-  /** @type {{ base: string, close(): Promise<void> } | undefined} */ let server;
-  /** @type {import('playwright-core').Browser | undefined} */ let browser;
-  let made = '';
-
-  /** @param {import('playwright-core').Browser} b @param {(ctx: import('playwright-core').BrowserContext, page: import('playwright-core').Page) => Promise<void>} fn */
-  async function withWatched(b, fn) { const ctx = await b.newContext(); try { await ctx.addInitScript(watchSheets); await fn(ctx, await ctx.newPage()); } finally { await ctx.close(); } }
+  check(retryWait >= 0, `--retry-wait ${retryWaitArg}: expected <ms>`);
+  const only = opt(args, '--only')?.split(','), problems = [];
+  let server, browser, made = '';
+  const withWatched = async (b, fn) => { const ctx = await b.newContext(); try { await ctx.addInitScript(watchSheets); await fn(ctx, await ctx.newPage()); } finally { await ctx.close(); } };
 
   try {
     let base = given?.replace(/\/$/, '');
     if (!base) { if (!dist) made = mkdtempSync(join(tmpdir(), 'folo-load-faults-')); server = await serveVite({ root, port: 5197, prod: true, outDir: dist ? resolve(dist) : made, build: !dist }); base = server.base; }
     browser = await launchBrowser();
 
-    if (!only || only.includes('tool-chunks')) {
+    if (!only || only.includes('tool-chunks'))
       for (const [hash, title, expected] of [['#/', 'Overview', ''], ['#/playground', 'Playground', 'video-tools'], ['#/benchmarks', 'Benchmarks', 'bench-dialogs']])
         await withWatched(browser, async (ctx, page) => {
           await ctx.addInitScript(() => Object.defineProperty(navigator, 'connection', { value: { saveData: true } }));
           const tools = new Set();
           page.on('request', (r) => { const m = /\/assets\/(video-tools|bench-dialogs)-[^/]+\.js$/.exec(new URL(r.url()).pathname); if (m) tools.add(m[1]); });
           await page.goto(`${base}/?mock=1${hash}`);
-          if (!showing(title)(await until(page, showing(title)))) throw new Error(`Tool chunks: ${title} did not open`);
+          check(showing(title)(await until(page, showing(title))), `Tool chunks: ${title} did not open`);
           const got = [...tools].sort().join(',');
           if (got !== expected) problems.push(`${title}: expected tool chunks [${expected}], got [${got}]`);
         });
-    }
 
-    /** @type {Record<string, string[]>} */ const clean = {}, cleanOrder = {};
+    const gotoScreen = (page, i, sc) => (i > 0 ? page.evaluate((h) => (location.hash = h), sc.hash) : page.goto(`${base}/?mock=1${sc.hash}`));
+    const clean = {}, cleanOrder = {};
     for (const sc of SCREENS) await withWatched(browser, async (_ctx, page) => {
-      await page.goto(`${base}/?mock=1${sc.hash}`);
+      await gotoScreen(page, 0, sc);
       const s = await until(page, showing(sc.title));
-      if (!showing(sc.title)(s)) throw new Error(`a clean load of ${sc.hash} never showed: ${JSON.stringify(s)}`);
+      check(showing(sc.title)(s), `a clean load of ${sc.hash} never showed: ${JSON.stringify(s)}`);
       const at = await page.evaluate((t) => /** @type {any} */ (window).__atShow[t], sc.title);
-      if (!at?.length) throw new Error(`a clean load of ${sc.hash}: no stylesheet loaded when it showed`);
+      check(at?.length, `a clean load of ${sc.hash}: no stylesheet loaded when it showed`);
       const gaps = referenceGaps(sc.title, at);
-      if (gaps.length) throw new Error(`a clean load of ${sc.hash}: ${gaps.join(' and ')} had not loaded when it showed (${at.join(', ')})`);
+      check(!gaps.length, `a clean load of ${sc.hash}: ${gaps.join(' and ')} had not loaded when it showed (${at.join(', ')})`);
       clean[sc.hash] = at;
     });
     await withWatched(browser, async (_ctx, page) => {
-      await page.goto(`${base}/?mock=1${SCREENS[0].hash}`);
       for (const [i, sc] of SCREENS.entries()) {
-        if (i > 0) await page.evaluate((h) => (location.hash = h), sc.hash);
+        await gotoScreen(page, i, sc);
         const s = await until(page, (x) => showing(sc.title)(x) && clean[sc.hash].every((f) => x.sheets.includes(f)));
-        if (!showing(sc.title)(s)) throw new Error(`a clean load of ${sc.hash} never showed: ${JSON.stringify(s)}`);
+        check(showing(sc.title)(s), `a clean load of ${sc.hash} never showed: ${JSON.stringify(s)}`);
         cleanOrder[sc.hash] = ordered(s.sheets);
       }
     });
@@ -123,9 +113,8 @@ if (isMain(import.meta.url)) {
     for (const c of CASES) {
       if (only && !only.includes(c.name)) continue;
       await withWatched(browser, async (ctx, page) => {
-        /** @type {string[]} */ const errors = [];
-        const outcomes = { finished: 0, failed: 0 }; let failed = '', asked = 0;
-        const ofFailed = (/** @type {import('playwright-core').Request} */ r) => failed !== '' && new URL(r.url()).pathname === failed;
+        const errors = [], outcomes = { finished: 0, failed: 0 }; let failed = '', asked = 0;
+        const ofFailed = (r) => failed !== '' && new URL(r.url()).pathname === failed;
         page.on('pageerror', (e) => errors.push(e.message));
         page.on('requestfinished', (r) => ofFailed(r) && outcomes.finished++);
         page.on('requestfailed', (r) => ofFailed(r) && outcomes.failed++);
@@ -140,7 +129,7 @@ if (isMain(import.meta.url)) {
           if (url !== failed) { if (delay?.re.test(url)) await new Promise((later) => setTimeout(later, delay.ms)); return route.continue(); }
           return ++asked <= c.fails ? route.abort('connectionreset') : route.continue();
         });
-        const log = [`${c.name}:`], say = (/** @type {string} */ m) => log.push(`  ${m}`), fail = (/** @type {string} */ m) => (problems.push(`${c.name}: ${m}`), say(`FAIL ${m}`));
+        const log = [`${c.name}:`], say = (m) => log.push(`  ${m}`), fail = (m) => (problems.push(`${c.name}: ${m}`), say(`FAIL ${m}`));
 
         await page.goto(`${base}/?mock=1${SCREENS[0].hash}`);
         await page.evaluate(() => Object.defineProperty(window, '__faults', { value: true }));

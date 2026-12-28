@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { brotliCompressSync, constants as zc, gzipSync } from 'node:zlib';
-import { buildApps, defaultOut, fetchJson, isMain, launchBrowser, median, opt, rootFrom, serveVite, spawnFolo, timeStamp } from './entries.mjs';
+import { buildApps, check, defaultOut, elapsed, fetchJson, isMain, launchBrowser, median, opt, rootFrom, serveVite, spawnFolo, timeStamp } from './entries.mjs';
 
 export const isStream = (/** @type {string} */ u) => { try { return /\/events$/.test(new URL(u).pathname); } catch { return false; } };
 /** @typedef {{ id: string, hop: number, ts: number, url: string, kind: 'sent' | 'bytes', n: number, loader: string }} WireEvent
@@ -20,19 +20,15 @@ export function wireOf(cdp, now = Date.now) {
     cached: new Set(), events: [], inflight: new Map(), streams: new Set(), last: now(), stale: new Set(),
     upTo(t, from = -Infinity) {
       let bytes = 0; /** @type {string[]} */ const urls = [];
-      for (const e of this.events) {
-        if (e.ts > t || e.ts < from || this.stale.has(e.loader) || this.cached.has(`${e.id}#${e.hop}`)) continue;
-        if (e.kind === 'sent') urls.push(e.url); else bytes += e.n;
-      }
+      for (const e of this.events) if (e.ts <= t && e.ts >= from && !this.stale.has(e.loader) && !this.cached.has(`${e.id}#${e.hop}`))
+        e.kind === 'sent' ? urls.push(e.url) : (bytes += e.n);
       return { bytes, requests: urls.length, urls };
     },
     reset() { this.cached.clear(); this.events.length = 0; for (const l of loaderOf.values()) if (l) this.stale.add(l); },
   };
-  const hopKey = (/** @type {string} */ id) => `${id}#${hopOf.get(id) ?? 0}`;
-  const touch = (/** @type {string} */ id) => { const u = urlOf.get(id); if (u === undefined || !(wire.streams.has(id) || isStream(u))) wire.last = now(); };
-  const push = (/** @type {string} */ id, /** @type {number} */ ts, /** @type {'sent' | 'bytes'} */ kind, /** @type {number} */ n) =>
-    wire.events.push({ id, hop: hopOf.get(id) ?? 0, ts, url: urlOf.get(id) ?? '', kind, n, loader: loaderOf.get(id) ?? '' });
-
+  const hopKey = (id) => `${id}#${hopOf.get(id) ?? 0}`;
+  const touch = (id) => { const u = urlOf.get(id); if (u === undefined || !(wire.streams.has(id) || isStream(u))) wire.last = now(); };
+  const push = (id, ts, kind, n) => wire.events.push({ id, hop: hopOf.get(id) ?? 0, ts, url: urlOf.get(id) ?? '', kind, n, loader: loaderOf.get(id) ?? '' });
   cdp.on('Network.requestWillBeSent', (e) => {
     if (!/^https?:/.test(e.request.url)) return;
     if (e.redirectResponse) {
@@ -55,7 +51,7 @@ export function wireOf(cdp, now = Date.now) {
     if (!urlOf.has(e.requestId)) return;
     touch(e.requestId); wire.inflight.delete(e.requestId);
     let had = 0, hop = 0;
-    for (const x of wire.events) if (x.id === e.requestId) { if (x.kind === 'sent') hop = had; else had += x.n; }
+    for (const x of wire.events) if (x.id === e.requestId) x.kind === 'sent' ? (hop = had) : (had += x.n);
     if (e.encodedDataLength > had - hop) push(e.requestId, e.timestamp, 'bytes', e.encodedDataLength - (had - hop));
   });
   cdp.on('Network.loadingFailed', (e) => { if (urlOf.has(e.requestId)) (touch(e.requestId), wire.inflight.delete(e.requestId)); });
@@ -70,11 +66,11 @@ export async function settleRequests(wire, sleep, quiet = 500, max = 15_000, now
 }
 
 if (isMain(import.meta.url)) {
-  const root = rootFrom(import.meta.url), args = process.argv.slice(2), check = (/** @type {unknown} */ ok, /** @type {string} */ m) => { if (!ok) throw new Error(m); };
+  const root = rootFrom(import.meta.url), args = process.argv.slice(2);
   const baselineDist = opt(args, '--baseline-dist'), ref = opt(args, '--ref'), appArg = opt(args, '--app') ?? (baselineDist || ref ? 'both' : 'app');
   check(['app', 'base', 'both'].includes(appArg), `--app ${appArg}: expected app, base or both`);
   check(appArg === 'app' || baselineDist || ref, `--app ${appArg} needs a baseline: --baseline-dist <dir> or --ref <git ref>`);
-  const numOpt = (/** @type {string} */ f, /** @type {number} */ d) => Math.max(1, Number(opt(args, f) ?? d));
+  const numOpt = (f, d) => Math.max(1, Number(opt(args, f) ?? d));
   const runs = numOpt('--runs', 5), longRuns = numOpt('--long-runs', Math.min(runs, 2)), cycles = numOpt('--cycles', 20), liveSecs = numOpt('--live-secs', 15);
   let api = opt(args, '--api');
   const folo = opt(args, '--folo'), baseFolo = opt(args, '--base-folo') ?? folo, servedArg = opt(args, '--served');
@@ -91,29 +87,29 @@ if (isMain(import.meta.url)) {
   async function screens() {
     let run = 'run_7d1e', dataset = 'ds_fasteners';
     if (api) {
-      const rs = (await fetchJson(`${api}/api/runs`)).runs, ds = (await fetchJson(`${api}/api/datasets`)).datasets;
-      run = (rs.find((/** @type {{ status: string }} */ r) => r.status === 'running') ?? rs[0])?.id ?? run;
-      dataset = ds.sort((/** @type {{ images: number }} */ a, /** @type {{ images: number }} */ b) => b.images - a.images)[0]?.id ?? dataset;
+      const [rs, ds] = await Promise.all([fetchJson(`${api}/api/runs`), fetchJson(`${api}/api/datasets`)]);
+      run = (rs.runs.find((r) => r.status === 'running') ?? rs.runs[0])?.id ?? run;
+      dataset = ds.datasets.sort((a, b) => b.images - a.images)[0]?.id ?? dataset;
     }
     /** @type {Screen[]} */ const list = [
-      { key: 'overview', label: 'Overview', path: '/', ready: 'table[aria-label="Recent runs"][aria-busy="false"] tbody tr' },
-      { key: 'runs', label: 'Runs', path: '/runs', ready: 'table.runs[aria-busy="false"] tbody tr[data-row]' },
-      { key: 'run', label: `Run (${run}, live)`, path: `/runs/${run}`, ready: 'main svg[aria-roledescription=chart] path' },
-      { key: 'dataset', label: `Dataset (${dataset})`, path: `/datasets/${dataset}`, ready: 'main .cell img' },
-      { key: 'models', label: 'Models', path: '/models', ready: 'table.models[aria-busy="false"] tbody tr' },
-      { key: 'playground', label: 'Playground', path: '/playground', ready: 'main button.sample' },
-      { key: 'benchmarks', label: 'Benchmarks', path: '/benchmarks', ready: 'table.benches[aria-busy="false"] tbody tr[data-row]' },
-      { key: 'settings', label: 'Settings', path: '/settings', ready: 'body:has(.conn:is(.live, .mock)) main details.tech summary' },
-    ];
+      ['overview', 'Overview', '/', 'table[aria-label="Recent runs"][aria-busy="false"] tbody tr'],
+      ['runs', 'Runs', '/runs', 'table.runs[aria-busy="false"] tbody tr[data-row]'],
+      ['run', `Run (${run}, live)`, `/runs/${run}`, 'main svg[aria-roledescription=chart] path'],
+      ['dataset', `Dataset (${dataset})`, `/datasets/${dataset}`, 'main .cell img'],
+      ['models', 'Models', '/models', 'table.models[aria-busy="false"] tbody tr'],
+      ['playground', 'Playground', '/playground', 'main button.sample'],
+      ['benchmarks', 'Benchmarks', '/benchmarks', 'table.benches[aria-busy="false"] tbody tr[data-row]'],
+      ['settings', 'Settings', '/settings', 'body:has(.conn:is(.live, .mock)) main details.tech summary'],
+    ].map(([key, label, path, ready]) => ({ key, label, path, ready }));
     return api && !(await fetch(`${api}/api/bench/benchmarks`)).ok ? list.filter((s) => s.key !== 'benchmarks') : list;
   }
 
-  function buildRef(/** @type {string} */ gitRef) {
-    const tree = resolve(outDir, '.base-tree'), into = resolve(outDir, '.base-dist'), git = (/** @type {string[]} */ a) => execFileSync('git', a, { cwd: root, stdio: 'inherit' });
+  function buildRef(gitRef) {
+    const tree = resolve(outDir, '.base-tree'), into = resolve(outDir, '.base-dist'), git = (a) => execFileSync('git', a, { cwd: root, stdio: 'inherit' });
     rmSync(tree, { recursive: true, force: true }); git(['worktree', 'add', '--detach', tree, gitRef]);
     try {
       const env = { ...process.env }; delete env.NODE_ENV;
-      const npm = (/** @type {string[]} */ a) => execFileSync('npm', a, { cwd: join(tree, 'web'), stdio: 'inherit', shell: process.platform === 'win32', env });
+      const npm = (a) => execFileSync('npm', a, { cwd: join(tree, 'web'), stdio: 'inherit', shell: process.platform === 'win32', env });
       npm(['ci', '--include=dev', '--no-audit', '--no-fund']); npm(['exec', '--', 'vite', 'build', '--outDir', into, '--emptyOutDir']);
     } finally { git(['worktree', 'remove', '--force', tree]); }
     return into;
@@ -125,18 +121,13 @@ if (isMain(import.meta.url)) {
   check(!apps.includes('base') || existsSync(join(dists.base, 'index.html')), `no index.html in the baseline build ${dists.base}`);
   const baseLabel = ref ? `\`${ref}\` (built from its web/)` : baselineDist ? `\`${baselineDist}\`` : '';
 
-  /** @type {{ close(): Promise<void> }[]} */ const servers = [];
-  /** @type {Record<App, string>} */ const bases = /** @type {any} */ ({});
-  /** @type {Set<string>} */ const loadedUrls = new Set();
-  let serverDied = '', chrome = '';
-  /** @type {import('playwright-core').Browser} */ let browser = /** @type {any} */ (null);
-  /** @type {Screen[]} */ let SCREENS = []; /** @type {Record<string, Screen>} */ let byKey = {};
+  const servers = [], bases = /** @type {Record<App, string>} */ ({}), loadedUrls = new Set(), failures = [];
+  let serverDied = '', chrome = '', browser = /** @type {any} */ (null), SCREENS = /** @type {Screen[]} */ ([]), byKey = /** @type {Record<string, Screen>} */ ({});
 
   async function startServers() {
     if (served) {
       for (const a of apps) {
-        check(served[a], `--served names no server for ${a}`);
-        bases[a] = served[a];
+        check(served[a], `--served names no server for ${a}`); bases[a] = served[a];
         check((await (await fetch(`${served[a]}/`)).text()) === readFileSync(join(dists[a], 'index.html'), 'utf8'), `--served ${a}=${served[a]} serves another build than ${dists[a]} (its index.html differs)`);
       }
       api = served[apps[0]]; return;
@@ -149,9 +140,9 @@ if (isMain(import.meta.url)) {
     }
   }
 
-  const url = (/** @type {App} */ app, /** @type {string} */ path) => `${bases[app]}/${api || served ? '' : '?mock=1'}#${path}`;
-  function instrument(/** @type {string} */ sel) {
-    /** @type {any} */ const P = { sel, readyDom: null, ready: null, longtasks: /** @type {[number, number][]} */ ([]), raf: 0, onReady: /** @type {(() => void) | null} */ (null) };
+  const url = (app, path) => `${bases[app]}/${api || served ? '' : '?mock=1'}#${path}`;
+  function instrument(sel) {
+    /** @type {any} */ const P = { sel, readyDom: null, ready: null, longtasks: [], raf: 0, onReady: null };
     Object.defineProperty(window, '__perf', { value: P });
     try { new PerformanceObserver((l) => { for (const e of l.getEntries()) P.longtasks.push([e.startTime, e.duration]); }).observe({ type: 'longtask', buffered: true }); } catch {}
     const raf = window.requestAnimationFrame.bind(window);
@@ -159,10 +150,10 @@ if (isMain(import.meta.url)) {
     P.check = () => { if (P.readyDom === null && P.sel && document.querySelector(P.sel)) ((P.readyDom = performance.now()), raf(() => ((P.ready = performance.now()), P.onReady?.()))); };
     new MutationObserver(() => P.check()).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   }
-  const metrics = async (/** @type {import('playwright-core').CDPSession} */ cdp) => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((/** @type {{ name: string, value: number }} */ m) => [m.name, m.value]));
-  const afterGc = async (/** @type {import('playwright-core').CDPSession} */ cdp) => (await cdp.send('HeapProfiler.collectGarbage'), await cdp.send('HeapProfiler.collectGarbage'), { heapMB: (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20, m: await metrics(cdp) });
-  const readPerf = (/** @type {import('playwright-core').Page} */ page) => page.evaluate(() => { const P = /** @type {any} */ (window).__perf; return { ready: /** @type {number} */ (P.ready), raf: /** @type {number} */ (P.raf), lt: /** @type {number} */ (P.longtasks.length) }; });
-  async function openReady(/** @type {import('playwright-core').Page} */ page, /** @type {App} */ app, /** @type {string} */ path, timeout = 30_000) {
+  const metrics = async (cdp) => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((m) => [m.name, m.value]));
+  const afterGc = async (cdp) => (await cdp.send('HeapProfiler.collectGarbage'), await cdp.send('HeapProfiler.collectGarbage'), { heapMB: (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20, m: await metrics(cdp) });
+  const readPerf = (page) => page.evaluate(() => { const P = /** @type {any} */ (window).__perf; return { ready: P.ready, raf: P.raf, lt: P.longtasks.length }; });
+  async function openReady(page, app, path, timeout = 30_000) {
     await page.goto(url(app, path), { waitUntil: 'commit' });
     try { await page.waitForFunction(() => /** @type {any} */ (window).__perf.ready !== null, null, { timeout, polling: 16 }); }
     catch (e) {
@@ -170,48 +161,41 @@ if (isMain(import.meta.url)) {
       throw new Error(`${e instanceof Error ? e.message.split('\n')[0] : e} (${what})`);
     }
   }
-  /** @template T @param {string} sel @param {boolean} cache @param {(ctx: { page: import('playwright-core').Page, cdp: import('playwright-core').CDPSession, wire: Wire }) => Promise<T>} fn */
   async function withPage(sel, cache, fn) {
-    const context = await browser.newContext(VIEW);
+    const ctx = await browser.newContext(VIEW);
     try {
-      const page = await context.newPage(), cdp = await context.newCDPSession(page);
-      await cdp.send('Network.enable'); await cdp.send('Network.setCacheDisabled', { cacheDisabled: !cache });
-      if (net) await cdp.send('Network.emulateNetworkConditions', net);
-      await cdp.send('Performance.enable'); await cdp.send('HeapProfiler.enable');
+      const page = await ctx.newPage(), cdp = await ctx.newCDPSession(page);
+      for (const [m, p] of [['Network.enable'], ['Network.setCacheDisabled', { cacheDisabled: !cache }], ...(net ? [['Network.emulateNetworkConditions', net]] : []), ['Performance.enable'], ['HeapProfiler.enable']]) await cdp.send(m, p);
       await page.addInitScript(instrument, sel);
       if (served) cdp.on('Network.requestWillBeSent', (e) => void loadedUrls.add(e.request.url));
       return await fn({ page, cdp, wire: wireOf(cdp) });
-    } finally { await context.close(); }
+    } finally { await ctx.close(); }
   }
-
-  /** @type {string[]} */ const failures = [];
-  /** @template T @param {string} what @param {() => Promise<T>} f */
   async function sample(what, f) {
-    try { if (serverDied) throw new Error(serverDied); const v = await f(); if (serverDied) throw new Error(serverDied); return v; }
+    try { check(!serverDied, serverDied); const v = await f(); check(!serverDied, serverDied); return v; }
     catch (e) { const msg = `${what}: ${e instanceof Error ? e.message : e}`; failures.push(msg); console.warn(`! ${msg}`); return undefined; }
   }
 
-  const cold = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, false, async ({ page, cdp, wire }) => {
+  const cold = (app, screen) => withPage(screen.ready, false, async ({ page, cdp, wire }) => {
     await openReady(page, app, screen.path);
     const m = await metrics(cdp), at = m.NavigationStart + (await readPerf(page)).ready / 1000;
     const t = await page.evaluate(async () => {
       const P = /** @type {any} */ (window).__perf;
       const fcp = await new Promise((done) => { new PerformanceObserver((l) => { const e = l.getEntries().find((x) => x.name === 'first-contentful-paint'); if (e) done(e.startTime); }).observe({ type: 'paint', buffered: true }); setTimeout(() => done(null), 2000); });
-      return { fcp: /** @type {number | null} */ (fcp), ready: P.ready, longtasks: P.longtasks.filter((/** @type {[number, number]} */ l) => l[0] < P.ready), elements: document.querySelectorAll('*').length };
+      return { fcp, ready: P.ready, longtasks: P.longtasks.filter((l) => l[0] < P.ready), elements: document.querySelectorAll('*').length };
     });
     const g = await afterGc(cdp), got = wire.upTo(at), doc = wire.events.find((e) => e.kind === 'sent');
     check(doc && doc.ts >= m.NavigationStart && doc.ts <= at, `the page's clock and CDP's disagree (navigation ${m.NavigationStart}, document request ${doc?.ts}, mark ${at})`);
     return {
       fcp: t.fcp, ready: t.ready, script: m.ScriptDuration * 1000, task: m.TaskDuration * 1000, layout: m.LayoutDuration * 1000, recalc: m.RecalcStyleDuration * 1000,
-      longTasks: t.longtasks.length, longTaskMs: t.longtasks.reduce((/** @type {number} */ s, /** @type {[number, number]} */ l) => s + l[1], 0),
-      heapMB: g.heapMB, elements: t.elements, nodes: g.m.Nodes, listeners: g.m.JSEventListeners, requests: got.requests, kb: got.bytes / 1024, startup: got.urls,
+      longTasks: t.longtasks.length, longTaskMs: t.longtasks.reduce((s, l) => s + l[1], 0), heapMB: g.heapMB, elements: t.elements,
+      nodes: g.m.Nodes, listeners: g.m.JSEventListeners, requests: got.requests, kb: got.bytes / 1024, startup: got.urls,
     };
   });
 
-  const warm = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, true, async ({ page, cdp, wire }) => {
+  const warm = (app, screen) => withPage(screen.ready, true, async ({ page, cdp, wire }) => {
     await openReady(page, app, screen.path); await settleRequests(wire, (ms) => page.waitForTimeout(ms));
-    await page.goto('about:blank'); wire.reset();
-    await openReady(page, app, screen.path);
+    await page.goto('about:blank'); wire.reset(); await openReady(page, app, screen.path);
     const start = (await metrics(cdp)).NavigationStart, { ready } = await readPerf(page), at = start + ready / 1000;
     await page.waitForTimeout(250);
     const got = wire.upTo(at, start), fcp = await page.evaluate(() => performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null);
@@ -219,21 +203,19 @@ if (isMain(import.meta.url)) {
   });
 
   const navOrder = ['runs', 'run', 'dataset', 'models', 'playground', 'benchmarks', 'settings', 'overview'];
-  const nav = (/** @type {App} */ app) => {
+  const nav = (app) => {
     const order = navOrder.filter((k) => byKey[k]).map((k) => byKey[k]);
     return withPage(byKey.overview.ready, false, async ({ page, cdp }) => {
       await openReady(page, app, '/'); await page.waitForTimeout(500);
       /** @type {Record<string, number[]>} */ const times = Object.fromEntries(order.map((s) => [s.key, []]));
       let first = null;
       for (let c = 0; c < cycles; c++) {
-        for (const s of order) {
-          times[s.key].push(/** @type {number} */ (await page.evaluate(({ sel, path }) => new Promise((done, fail) => {
-            const P = /** @type {any} */ (window).__perf; P.sel = sel; P.readyDom = P.ready = null;
-            const t0 = performance.now(), timer = setTimeout(() => fail(new Error(`${path}: ${sel} never showed`)), 20_000);
-            P.onReady = () => (clearTimeout(timer), (P.onReady = null), done(P.ready - t0));
-            location.hash = `#${path}`; P.check();
-          }), { sel: s.ready, path: s.path })));
-        }
+        for (const s of order) times[s.key].push(await page.evaluate(({ sel, path }) => new Promise((done, fail) => {
+          const P = /** @type {any} */ (window).__perf; P.sel = sel; P.readyDom = P.ready = null;
+          const t0 = performance.now(), timer = setTimeout(() => fail(new Error(`${path}: ${sel} never showed`)), 20_000);
+          P.onReady = () => (clearTimeout(timer), (P.onReady = null), done(P.ready - t0));
+          location.hash = `#${path}`; P.check();
+        }), { sel: s.ready, path: s.path }));
         if (c === 0) first = await afterGc(cdp);
       }
       const end = await afterGc(cdp);
@@ -241,7 +223,7 @@ if (isMain(import.meta.url)) {
     });
   };
 
-  const live = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, false, async ({ page, cdp }) => {
+  const live = (app, screen) => withPage(screen.ready, false, async ({ page, cdp }) => {
     await openReady(page, app, screen.path); await page.waitForTimeout(2000);
     const g0 = await afterGc(cdp), p0 = await readPerf(page), m0 = await metrics(cdp), t0 = Date.now();
     await page.waitForTimeout(liveSecs * 1000);
@@ -249,7 +231,7 @@ if (isMain(import.meta.url)) {
     return { busyPct: ((m1.TaskDuration - m0.TaskDuration) / secs) * 100, scriptMsPerS: ((m1.ScriptDuration - m0.ScriptDuration) * 1000) / secs, layoutsPerS: (m1.LayoutCount - m0.LayoutCount) / secs, recalcsPerS: (m1.RecalcStyleCount - m0.RecalcStyleCount) / secs, rafPerS: (p1.raf - p0.raf) / secs, longTasks: p1.lt - p0.lt, heapGrowthMB: g1.heapMB - g0.heapMB, nodesGrowth: g1.m.Nodes - g0.m.Nodes, listenersGrowth: g1.m.JSEventListeners - g0.m.JSEventListeners };
   });
 
-  const large = (/** @type {App} */ app) => withPage(byKey.dataset.ready, false, async ({ page }) => {
+  const large = (app) => withPage(byKey.dataset.ready, false, async ({ page }) => {
     await openReady(page, app, byKey.dataset.path);
     const { ready: firstTiles } = await readPerf(page);
     await page.waitForTimeout(500); await page.mouse.move(VIEW.viewport.width / 2 + 100, VIEW.viewport.height / 2);
@@ -263,14 +245,14 @@ if (isMain(import.meta.url)) {
         const sc = el ?? document.scrollingElement ?? document.documentElement;
         done({ end: sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2, tiles: document.querySelectorAll('main .cell').length });
       })));
-      maxTiles = Math.max(maxTiles, /** @type {any} */ (s).tiles);
-      if (/** @type {any} */ (s).end) break;
+      maxTiles = Math.max(maxTiles, s.tiles);
+      if (s.end) break;
     }
-    const ms = Date.now() - t0, lt1 = (await readPerf(page)).lt;
-    return { firstTiles, scrollMs: ms, steps: steps + 1, msPerStep: ms / (steps + 1), longTasks: lt1 - lt0, maxTiles };
+    const ms = Date.now() - t0;
+    return { firstTiles, scrollMs: ms, steps: steps + 1, msPerStep: ms / (steps + 1), longTasks: (await readPerf(page)).lt - lt0, maxTiles };
   });
 
-  const sizes = (/** @type {string} */ dist, /** @type {string[]} */ paths) => {
+  const sizes = (dist, paths) => {
     let raw = 0, g = 0, b = 0;
     for (const p of paths) {
       const f = join(dist, p.replace(/^\//, '')); check(existsSync(f), `${p} is not in the build ${dist}`);
@@ -279,46 +261,41 @@ if (isMain(import.meta.url)) {
     }
     return { files: paths.length, raw, gzip: g, brotli: b };
   };
-  const bundle = (/** @type {App} */ app, /** @type {string[]} */ startupUrls) => {
+  const bundle = (app, startupUrls) => {
     const dist = dists[app], html = readFileSync(join(dist, 'index.html'), 'utf8');
     const ejs = [...html.matchAll(/<script[^>]+type="module"[^>]+src="([^"]+)"/g), ...html.matchAll(/<link[^>]+rel="modulepreload"[^>]+href="([^"]+)"/g)].map((m) => m[1]);
     const ecss = [...html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)].map((m) => m[1]);
     const local = startupUrls.map((u) => new URL(u).pathname), sjs = local.filter((p) => p.endsWith('.js')), scss = local.filter((p) => p.endsWith('.css'));
     return { entryJs: sizes(dist, ejs), entryCss: sizes(dist, ecss), startupJs: sizes(dist, sjs), startupCss: sizes(dist, scss), startupRequests: startupUrls.length, mockInStartup: sjs.some((p) => existsSync(join(dist, p)) && readFileSync(join(dist, p), 'utf8').includes('ds_fasteners_mini')) };
   };
-  const emitted = (/** @type {App} */ app) => {
-    const dist = dists[app], files = readdirSync(join(dist, 'assets')), pick = (/** @type {string} */ ext) => files.filter((f) => f.endsWith(ext)).map((f) => `/assets/${f}`);
+  const emitted = (app) => {
+    const dist = dists[app], files = readdirSync(join(dist, 'assets')), pick = (ext) => files.filter((f) => f.endsWith(ext)).map((f) => `/assets/${f}`);
     return { js: sizes(dist, pick('.js')), css: sizes(dist, pick('.css')), wasm: pick('.wasm').reduce((s, f) => s + statSync(join(dist, f)).size, 0) };
   };
 
-  /** @type {Record<App, any>} */ const raw = /** @type {any} */ ({ base: { cold: {}, warm: {}, nav: [], live: { run: [], overview: [] }, large: [] }, app: { cold: {}, warm: {}, nav: [], live: { run: [], overview: [] }, large: [] } });
-  const orderFor = (/** @type {number} */ i) => (apps.length === 2 && i % 2 === 1 ? [...apps].reverse() : apps);
-  const log = (/** @type {string} */ s) => console.log(`[${Math.round((Date.now() - started) / 1000)}s] ${s}`);
-  /** @type {Record<App, any>} */ const bundles = /** @type {any} */ ({});
+  const mkRaw = () => ({ cold: {}, warm: {}, nav: [], live: { run: [], overview: [] }, large: [] });
+  /** @type {Record<App, any>} */ const raw = { base: mkRaw(), app: mkRaw() }, bundles = /** @type {Record<App, any>} */ ({}), emittedAll = Object.fromEntries(apps.map((a) => [a, emitted(a)]));
+  const orderFor = (i) => (apps.length === 2 && i % 2 === 1 ? [...apps].reverse() : apps), log = (s) => console.log(`[${elapsed(started)}s] ${s}`);
 
   try {
     await startServers(); browser = await launchBrowser(); chrome = browser.version();
     SCREENS = await screens(); byKey = Object.fromEntries(SCREENS.map((s) => [s.key, s]));
-    if (phases.has('cold') || phases.has('bundle')) for (let r = 0; r < runs; r++) {
-      for (const [si, s] of SCREENS.entries()) {
-        if (!phases.has('cold') && s.key !== 'overview') continue;
-        for (const app of orderFor(r + si)) {
-          const v = await sample(`cold ${app} ${s.key}`, () => cold(app, s));
+    const runPass = async (kind, fn, count, overviewOnly = false) => {
+      for (let r = 0; r < count; r++) {
+        for (const [si, s] of SCREENS.entries()) if (!overviewOnly || s.key === 'overview') for (const app of orderFor(r + si)) {
+          const v = await sample(`${kind} ${app} ${s.key}`, () => fn(app, s));
           if (!v) continue;
-          if (s.key === 'overview' && !bundles[app]) bundles[app] = bundle(app, v.startup);
-          delete (/** @type {any} */ (v)).startup; (raw[app].cold[s.key] ??= []).push(v);
+          if (kind === 'cold' && s.key === 'overview' && !bundles[app]) bundles[app] = bundle(app, v.startup);
+          delete v.startup; (raw[app][kind][s.key] ??= []).push(v);
         }
+        log(`${kind} run ${r + 1}/${count}`);
       }
-      log(`cold run ${r + 1}/${runs}`);
-      if (!phases.has('cold')) break;
-    }
-    if (phases.has('warm')) for (let r = 0; r < runs; r++) {
-      for (const [si, s] of SCREENS.entries()) for (const app of orderFor(r + si)) { const v = await sample(`warm ${app} ${s.key}`, () => warm(app, s)); if (v) (raw[app].warm[s.key] ??= []).push(v); }
-      log(`warm run ${r + 1}/${runs}`);
-    }
+    };
+    if (phases.has('cold') || phases.has('bundle')) await runPass('cold', cold, phases.has('cold') ? runs : 1, !phases.has('cold'));
+    if (phases.has('warm')) await runPass('warm', warm, runs);
     for (let r = 0; r < longRuns; r++) for (const app of orderFor(r)) {
       if (phases.has('nav')) { const n = await sample(`nav ${app}`, () => nav(app)); if (n) raw[app].nav.push(n); log(`nav ${app} ${r + 1}/${longRuns}`); }
-      if (phases.has('live')) { for (const k of /** @type {const} */ (['run', 'overview'])) { const lv = await sample(`live ${app} ${k}`, () => live(app, byKey[k])); if (lv) raw[app].live[k].push(lv); } log(`live ${app} ${r + 1}/${longRuns}`); }
+      if (phases.has('live')) { for (const k of ['run', 'overview']) { const lv = await sample(`live ${app} ${k}`, () => live(app, byKey[k])); if (lv) raw[app].live[k].push(lv); } log(`live ${app} ${r + 1}/${longRuns}`); }
       if (phases.has('large')) { const g = await sample(`large ${app}`, () => large(app)); if (g) raw[app].large.push(g); log(`large ${app} ${r + 1}/${longRuns}`); }
     }
     for (const u of loadedUrls) for (const a of apps) {
@@ -327,19 +304,14 @@ if (isMain(import.meta.url)) {
     }
   } finally { await browser?.close(); for (const s of servers) await s.close(); }
 
-  const fmt = (/** @type {number} */ v, /** @type {number} */ d) => (Number.isFinite(v) ? v.toFixed(d) : '–');
-  const cellOf = (/** @type {number[] | undefined} */ xs, /** @type {number} */ d) => { if (!xs?.length) return '–'; const med = median(xs), lo = Math.min(...xs), hi = Math.max(...xs); return xs.length > 1 && lo !== hi ? `${fmt(med, d)} (${fmt(lo, d)}–${fmt(hi, d)})` : fmt(med, d); };
-  const change = (/** @type {number[] | undefined} */ a, /** @type {number[] | undefined} */ b) => { if (!a?.length || !b?.length) return ''; const ma = median(a), mb = median(b); if (!ma) return mb ? 'new' : '0%'; const pct = ((mb - ma) / Math.abs(ma)) * 100; return `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`; };
+  const fmt = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : '–'), vals = (xs, k) => xs?.map((v) => v[k]).filter((x) => x !== null);
+  const cellOf = (xs, d) => { if (!xs?.length) return '–'; const med = median(xs), lo = Math.min(...xs), hi = Math.max(...xs); return xs.length > 1 && lo !== hi ? `${fmt(med, d)} (${fmt(lo, d)}–${fmt(hi, d)})` : fmt(med, d); };
+  const change = (a, b) => { if (!a?.length || !b?.length) return ''; const ma = median(a), mb = median(b); if (!ma) return mb ? 'new' : '0%'; const pct = ((mb - ma) / Math.abs(ma)) * 100; return `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`; };
 
   /** @type {string[]} */ const md = [];
   const head = ['| metric | base | app | change |', '|---|---:|---:|---:|'];
-  const row = (/** @type {string} */ name, /** @type {(app: App) => number[] | undefined} */ get, /** @type {number} */ d) =>
-    md.push(`| ${name} | ${apps.includes('base') ? cellOf(get('base'), d) : '–'} | ${apps.includes('app') ? cellOf(get('app'), d) : '–'} | ${change(get('base'), get('app'))} |`);
-  const table = (/** @type {string[]} */ title, /** @type {readonly [string, string, number][]} */ specs, /** @type {(app: App, k: string) => number[] | undefined} */ get, /** @type {(() => void) | undefined} */ pre = undefined) => {
-    md.push(...title, ...head); pre?.();
-    for (const [label, key, d] of specs) row(label, (a) => get(a, key), d);
-    md.push('');
-  };
+  const row = (name, get, d) => md.push(`| ${name} | ${apps.includes('base') ? cellOf(get('base'), d) : '–'} | ${apps.includes('app') ? cellOf(get('app'), d) : '–'} | ${change(get('base'), get('app'))} |`);
+  const table = (title, specs, get, /** @type {(() => void) | undefined} */ pre = undefined) => { md.push(...title, ...head); pre?.(); for (const [l, k, d] of specs) row(l, (a) => get(a, k), d); md.push(''); };
 
   md.push(
     `# Studio perf: ${apps.join(' vs ')}`, '',
@@ -347,61 +319,51 @@ if (isMain(import.meta.url)) {
       `production build (${served ? `served at ${Object.entries(served).map(([k, v]) => `${k} ${v}`).join(', ')}` : folo ? `served by ${folo}${baseFolo !== folo ? `, the baseline's by ${baseFolo}` : ''}` : 'vite preview'}) · ` +
       `data: ${folo ? "the server's mock" : api ? `server ${api}` : 'in-browser mock (?mock=1)'} · ` +
       `${net ? `network: ${netArg} (RTT ms, Mbit/s), Chrome's network throttling (a delay per request and a bandwidth cap; no TCP set-up or slow start) · ` : ''}${runs} cold run(s) per screen, ` +
-      `${longRuns} nav/live/large run(s), ${cycles} nav cycles, ${liveSecs} s live · ${Math.round((Date.now() - started) / 1000)} s in all` +
-      `${apps.length === 2 ? ' · alternated (base first, then app first)' : ''}. Cells: median (min–max). Times in ms.`, '',
+      `${longRuns} nav/live/large run(s), ${cycles} nav cycles, ${liveSecs} s live · ${elapsed(started)} s in all${apps.length === 2 ? ' · alternated (base first, then app first)' : ''}. Cells: median (min–max). Times in ms.`, '',
     ...(apps.includes('base') ? [`base: ${baseLabel}; app: this checkout.`, ''] : []),
     ...(failures.length ? [`**${failures.length} sample(s) failed** (left out of the numbers):`, '', ...failures.map((f) => `- ${f}`), ''] : []),
   );
 
   if (phases.has('bundle') || phases.has('cold')) {
-    const em = Object.fromEntries(apps.map((a) => [a, emitted(a)]));
-    const bSpecs = /** @type {const} */ ([
-      ['entry JS (HTML script + modulepreload), KB raw', (/** @type {any} */ x) => x.entryJs.raw / 1024, 1], ['entry JS, KB gzip', (/** @type {any} */ x) => x.entryJs.gzip / 1024, 1], ['entry JS, KB brotli', (/** @type {any} */ x) => x.entryJs.brotli / 1024, 1],
-      ['entry CSS, KB raw', (/** @type {any} */ x) => x.entryCss.raw / 1024, 1], ['entry CSS, KB gzip', (/** @type {any} */ x) => x.entryCss.gzip / 1024, 1],
-      ['JS requested before Overview shows, KB raw', (/** @type {any} */ x) => x.startupJs.raw / 1024, 1], ['JS requested before Overview shows, KB brotli', (/** @type {any} */ x) => x.startupJs.brotli / 1024, 1],
-      ['JS files requested before Overview shows', (/** @type {any} */ x) => x.startupJs.files, 0], ['requests sent before Overview shows (all)', (/** @type {any} */ x) => x.startupRequests, 0],
-    ]);
-    md.push('## Bundle', '', ...head);
-    for (const [label, pick, d] of bSpecs) row(label, (a) => (bundles[a] ? [pick(bundles[a])] : undefined), d);
-    md.push('', `In-browser mock in the startup JS: ${apps.map((a) => `${a} ${bundles[a] ? (bundles[a].mockInStartup ? '**yes**' : 'no') : '?'}`).join(', ')}. ` +
-      `All emitted: ${apps.map((a) => `${a} JS ${fmt(em[a].js.raw / 1024, 1)} KB raw / ${fmt(em[a].js.gzip / 1024, 1)} gzip / ${fmt(em[a].js.brotli / 1024, 1)} brotli in ${em[a].js.files} files, CSS ${fmt(em[a].css.raw / 1024, 1)} KB raw / ${fmt(em[a].css.gzip / 1024, 1)} gzip in ${em[a].css.files} files`).join('; ')}.`, '');
+    const kb = (n) => fmt(n / 1024, 1);
+    table(['## Bundle', ''], [
+      ['entry JS (HTML script + modulepreload), KB raw', (x) => x.entryJs.raw / 1024, 1], ['entry JS, KB gzip', (x) => x.entryJs.gzip / 1024, 1], ['entry JS, KB brotli', (x) => x.entryJs.brotli / 1024, 1],
+      ['entry CSS, KB raw', (x) => x.entryCss.raw / 1024, 1], ['entry CSS, KB gzip', (x) => x.entryCss.gzip / 1024, 1],
+      ['JS requested before Overview shows, KB raw', (x) => x.startupJs.raw / 1024, 1], ['JS requested before Overview shows, KB brotli', (x) => x.startupJs.brotli / 1024, 1],
+      ['JS files requested before Overview shows', (x) => x.startupJs.files, 0], ['requests sent before Overview shows (all)', (x) => x.startupRequests, 0],
+    ], (a, pick) => (bundles[a] ? [pick(bundles[a])] : undefined));
+    md.push(`In-browser mock in the startup JS: ${apps.map((a) => `${a} ${bundles[a] ? (bundles[a].mockInStartup ? '**yes**' : 'no') : '?'}`).join(', ')}. ` +
+      `All emitted: ${apps.map((a) => { const e = emittedAll[a]; return `${a} JS ${kb(e.js.raw)} KB raw / ${kb(e.js.gzip)} gzip / ${kb(e.js.brotli)} brotli in ${e.js.files} files, CSS ${kb(e.css.raw)} KB raw / ${kb(e.css.gzip)} gzip in ${e.css.files} files`; }).join('; ')}.`, '');
   }
-  const vals = (/** @type {any[]} */ xs, /** @type {string} */ k) => xs?.map((v) => v[k]).filter((x) => x !== null);
+  const BASE_LOAD = [['first contentful paint', 'fcp', 0], ['content shown (+1 frame)', 'ready', 0]];
+  const WIRE_LOAD = [['requests sent by content shown (on the wire)', 'requests', 0], ['KB received by content shown (on the wire)', 'kb', 1]];
   if (phases.has('cold')) {
     md.push('## Cold load (fresh context, cache off)', '');
-    /** @type {readonly [string, string, number][]} */ const specs = [
-      ['first contentful paint', 'fcp', 0], ['content shown (+1 frame)', 'ready', 0], ['ScriptDuration', 'script', 0], ['TaskDuration', 'task', 0], ['LayoutDuration', 'layout', 1], ['RecalcStyleDuration', 'recalc', 1],
-      ['long tasks', 'longTasks', 0], ['long tasks, ms', 'longTaskMs', 0], ['JS heap after GC, MB', 'heapMB', 2], ['DOM elements', 'elements', 0], ['DOM nodes (CDP)', 'nodes', 0], ['JS event listeners', 'listeners', 0],
-      ['requests sent by content shown (on the wire)', 'requests', 0], ['KB received by content shown (on the wire)', 'kb', 1],
-    ];
+    const specs = [...BASE_LOAD, ['ScriptDuration', 'script', 0], ['TaskDuration', 'task', 0], ['LayoutDuration', 'layout', 1], ['RecalcStyleDuration', 'recalc', 1], ['long tasks', 'longTasks', 0], ['long tasks, ms', 'longTaskMs', 0], ['JS heap after GC, MB', 'heapMB', 2], ['DOM elements', 'elements', 0], ['DOM nodes (CDP)', 'nodes', 0], ['JS event listeners', 'listeners', 0], ...WIRE_LOAD];
     for (const s of SCREENS) table([`### ${s.label} \`#${s.path}\``, '', `Content: \`${s.ready}\``, ''], specs, (a, k) => vals(raw[a].cold[s.key], k));
   }
   if (phases.has('warm')) {
     md.push('## Warm load (a reload of the same build, the first load having filled the cache)', '', 'Not a return visit after a release: a new build renames almost every chunk (on main too), and those are fetched again.', '', ...head);
-    for (const s of SCREENS) for (const [label, k, d] of /** @type {const} */ ([['first contentful paint', 'fcp', 0], ['content shown (+1 frame)', 'ready', 0], ['requests sent by content shown (on the wire)', 'requests', 0], ['KB received by content shown (on the wire)', 'kb', 1]]))
-      row(`${s.label}: ${label}`, (a) => vals(raw[a].warm[s.key], k), d);
+    for (const s of SCREENS) for (const [label, k, d] of [...BASE_LOAD, ...WIRE_LOAD]) row(`${s.label}: ${label}`, (a) => vals(raw[a].warm[s.key], k), d);
     md.push('');
   }
   if (phases.has('nav')) table([`## Navigation (${cycles} cycles through the screens, from a loaded Overview)`, ''], [
     ['heap after GC after cycle 1, MB', 'heapFirstMB', 2], ['heap after GC at the end, MB', 'heapEndMB', 2], [`heap growth over ${cycles - 1} cycles, MB (leak)`, 'heapGrowthMB', 2],
     ['DOM nodes after cycle 1', 'nodesFirst', 0], ['DOM nodes at the end', 'nodesEnd', 0], ['listeners after cycle 1', 'listenersFirst', 0], ['listeners at the end', 'listenersEnd', 0],
   ], (a, k) => vals(raw[a].nav, k), () => {
-    row('any screen, ms', (a) => raw[a].nav.flatMap((/** @type {any} */ n) => Object.values(n.times).flat()), 1);
-    for (const s of navOrder.filter((k) => byKey[k])) row(`→ ${byKey[s].label}, ms`, (a) => raw[a].nav.flatMap((/** @type {any} */ n) => n.times[s]), 1);
+    row('any screen, ms', (a) => raw[a].nav.flatMap((n) => Object.values(n.times).flat()), 1);
+    for (const s of navOrder.filter((k) => byKey[k])) row(`→ ${byKey[s].label}, ms`, (a) => raw[a].nav.flatMap((n) => n.times[s]), 1);
   });
   if (phases.has('live')) {
-    /** @type {readonly [string, string, number][]} */ const specs = [
-      ['main thread busy, %', 'busyPct', 1], ['script, ms/s', 'scriptMsPerS', 1], ['layouts/s', 'layoutsPerS', 1], ['style recalcs/s', 'recalcsPerS', 1],
-      ['app rAF callbacks/s', 'rafPerS', 1], ['long tasks', 'longTasks', 0], ['heap growth after GC, MB', 'heapGrowthMB', 2], ['DOM node growth', 'nodesGrowth', 0], ['listener growth', 'listenersGrowth', 0],
-    ];
-    for (const k of /** @type {const} */ (['run', 'overview'])) table([`## Live: ${liveSecs} s on ${byKey[k].label}`, ''], specs, (a, f) => vals(raw[a].live[k], f));
+    const specs = [['main thread busy, %', 'busyPct', 1], ['script, ms/s', 'scriptMsPerS', 1], ['layouts/s', 'layoutsPerS', 1], ['style recalcs/s', 'recalcsPerS', 1], ['app rAF callbacks/s', 'rafPerS', 1], ['long tasks', 'longTasks', 0], ['heap growth after GC, MB', 'heapGrowthMB', 2], ['DOM node growth', 'nodesGrowth', 0], ['listener growth', 'listenersGrowth', 0]];
+    for (const k of ['run', 'overview']) table([`## Live: ${liveSecs} s on ${byKey[k].label}`, ''], specs, (a, f) => vals(raw[a].live[k], f));
   }
   if (phases.has('large')) table([`## Large list: ${byKey.dataset.label} image grid, wheel-scrolled to the end`, ''], [
     ['first tiles shown, ms', 'firstTiles', 0], ['scroll to the end, ms', 'scrollMs', 0], ['wheel steps (800 px)', 'steps', 0],
     ['ms per wheel step (+1 frame)', 'msPerStep', 1], ['long tasks while scrolling', 'longTasks', 0], ['most tiles mounted at once', 'maxTiles', 0],
   ], (a, f) => vals(raw[a].large, f));
 
-  writeFileSync(join(outDir, 'perf.json'), JSON.stringify({ apps, runs, longRuns, cycles, liveSecs, api: api ?? null, screens: SCREENS, bundles, emitted: Object.fromEntries(apps.map((a) => [a, emitted(a)])), raw }, null, 1));
+  writeFileSync(join(outDir, 'perf.json'), JSON.stringify({ apps, runs, longRuns, cycles, liveSecs, api: api ?? null, screens: SCREENS, bundles, emitted: emittedAll, raw }, null, 1));
   writeFileSync(join(outDir, 'perf.md'), md.join('\n'));
-  console.log(`${md.join('\n')}\n\nperf: ${Math.round((Date.now() - started) / 1000)} s -> ${join(outDir, 'perf.md')}`);
+  console.log(`${md.join('\n')}\n\nperf: ${elapsed(started)} s -> ${join(outDir, 'perf.md')}`);
 }

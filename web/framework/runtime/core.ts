@@ -17,8 +17,7 @@ export interface Signal<T> extends ReadSignal<T> { set(v: T | ((prev: T) => T)):
 export type Cleanup = () => void;
 
 let listener: Target | undefined, owner: Owner | null = null;
-let globalVersion = 0, nextId = 0, runSeq = 0, activeRun = 0;
-let splitTarget: Target | undefined, splitReads: Link[] | undefined;
+let globalVersion = 0, nextId = 0, runSeq = 0, activeRun = 0, splitTarget: Target | undefined, splitReads: Link[] | undefined;
 
 function addDependency(source: Source): Link | undefined {
   if (listener === undefined) return undefined;
@@ -39,9 +38,9 @@ const is = Object.is;
 class SignalNode<T> implements Source, Signal<T> {
   _version = 0; _node: Link | undefined = undefined; _targets: Link | undefined = undefined; _equals: Equals<T>;
   constructor(public _value: T, equals: Equals<T> | undefined) { this._equals = equals === undefined ? is : equals; }
-  _refresh(): boolean { return true; }
-  _subscribe(node: Link): void { subscribeLink(this, node); }
-  _unsubscribe(node: Link): void { unsubscribeLink(this, node); }
+  _refresh() { return true; }
+  _subscribe(node: Link) { subscribeLink(this, node); }
+  _unsubscribe(node: Link) { unsubscribeLink(this, node); }
   get(): T { const node = addDependency(this); if (node !== undefined) node._v = this._version; return this._value; }
   peek(): T { return this._value; }
   set(v: T | ((prev: T) => T)): void {
@@ -54,9 +53,9 @@ class SignalNode<T> implements Source, Signal<T> {
 
 class WatchedSignalNode<T> extends SignalNode<T> {
   constructor(value: T, public _watch: (on: boolean) => void, public _check?: () => boolean) { super(value, undefined); }
-  override _refresh(): boolean { return this._targets !== undefined || this._check === undefined || this._check(); }
-  override _subscribe(node: Link): void { const first = this._targets === undefined; subscribeLink(this, node); if (first && this._targets !== undefined) this._watch(true); }
-  override _unsubscribe(node: Link): void { if (this._targets === undefined) return; unsubscribeLink(this, node); if (this._targets === undefined) this._watch(false); }
+  override _refresh() { return this._targets !== undefined || this._check === undefined || this._check(); }
+  override _subscribe(node: Link) { const first = this._targets === undefined; subscribeLink(this, node); if (first && this._targets !== undefined) this._watch(true); }
+  override _unsubscribe(node: Link) { if (this._targets === undefined) return; unsubscribeLink(this, node); if (this._targets === undefined) this._watch(false); }
 }
 
 /** Internal: a signal that notifies `watch(true/false)` on first/last subscriber and optionally checks staleness when unwatched. */
@@ -125,15 +124,8 @@ class ComputedNode<T> implements Source, Target, ReadSignal<T> {
     if (this._flags & HAS_ERROR) throw this._value;
     return this._value;
   }
-  peek(): T {
-    const prev = listener; listener = undefined;
-    try { return this.get(); } finally { listener = prev; }
-  }
-  _update(): void {
-    if ((this._flags & (NOTIFIED | TRACKING)) !== (NOTIFIED | TRACKING)) return;
-    const prev = listener; listener = undefined;
-    try { this._refresh(); } finally { listener = prev; }
-  }
+  peek(): T { const prev = listener; listener = undefined; try { return this.get(); } finally { listener = prev; } }
+  _update(): void { if ((this._flags & (NOTIFIED | TRACKING)) === (NOTIFIED | TRACKING)) { const prev = listener; listener = undefined; try { this._refresh(); } finally { listener = prev; } } }
 }
 
 /** A lazy, memoized derived value (port of `$derived` / `$derived.by`). */
@@ -169,10 +161,7 @@ function detach(child: Owner): void {
   if (child._next !== null) child._next._prev = child._prev; else parent._last = child._prev;
   child._prev = child._next = null;
 }
-const addCleanup = (node: Owner, fn: Cleanup) => {
-  const c = node._cleanups;
-  node._cleanups = c === null ? fn : typeof c === 'function' ? [c, fn] : (c.push(fn), c);
-};
+const addCleanup = (node: Owner, fn: Cleanup) => { const c = node._cleanups; node._cleanups = c === null ? fn : typeof c === 'function' ? [c, fn] : (c.push(fn), c); };
 
 function cleanOwner(node: Owner): void {
   if (node._first === null && node._cleanups === null) return;
@@ -210,12 +199,10 @@ export function runWithOwner<T>(o: Owner | null, fn: () => T): T {
   const prevOwner = owner, prevListener = listener; owner = o; listener = undefined;
   try { return fn(); } finally { owner = prevOwner; listener = prevListener; }
 }
-
 /** Runs `fn` in a new root owner and returns its result (port of `$effect.root`). */
 export function createRoot<T>(fn: (dispose: () => void) => T, parent?: Owner | null): T {
   const root = parent === undefined ? new Owner(owner) : ownedRoot(parent);
-  try { return runWithOwner(root, () => fn(() => dispose(root))); }
-  catch (e) { disposeSafe(root); throw e; }
+  try { return runWithOwner(root, () => fn(() => dispose(root))); } catch (e) { disposeSafe(root); throw e; }
 }
 /** Registers `fn` to run when the current owner is disposed or re-runs. */
 export const onCleanup = (fn: Cleanup): void => { if (owner !== null) { if (owner._flags & DISPOSED) runWithOwner(null, fn); else addCleanup(owner, fn); } };
@@ -233,8 +220,7 @@ export function memo<T>(fn: () => T, options?: SignalOptions<T> & { raw?: boolea
   const c = new ComputedNode<T>(() => {
     if (root !== null) {
       const prev = root; root = null;
-      try { dispose(prev); }
-      catch (e) {
+      try { dispose(prev); } catch (e) {
         const stale = (c._flags & OUTDATED) !== 0 || c._globalVersion !== globalVersion;
         retainSources(c, stale, clearUpstreamNotified);
         if (stale && (c._flags & TRACKING) !== 0 && (c._flags & OUTDATED) === 0) c._notify();
@@ -304,8 +290,7 @@ class EffectNode extends Owner implements Target {
     } catch (e) { threw = true; throw e; }
     finally {
       listener = prevListener; owner = prevOwner; activeRun = prevRun; this._flags &= ~RUNNING;
-      try { cleanupSources(this); }
-      finally {
+      try { cleanupSources(this); } finally {
         if (this._flags & DISPOSED) {
           try { cleanOwner(this); } catch (e) { if (!threw) throw e; }
           finally { try { unsubscribeTarget(this); } catch (e) { if (!threw) throw e; } }

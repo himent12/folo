@@ -5,15 +5,14 @@ import { fetchJson, launchBrowser, reportProblems, rootFrom, serveVite, watchPag
 const api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', shots = process.env.SMOKE_SHOTS;
 const server = await serveVite({ root: rootFrom(import.meta.url), port: 5197 });
 const [res, ds, models] = await Promise.all(['/api/runs', '/api/datasets', '/api/models'].map((p) => fetchJson(`${api}${p}`)));
-const runIds = res.runs.map((/** @type {{ id: string }} */ r) => r.id), dsId = ds.datasets[0]?.id, modelId = models.models[0]?.id;
+const runIds = res.runs.map((r) => r.id), dsId = ds.datasets[0]?.id, modelId = models.models[0]?.id;
 const paths = [
-  '/', '/datasets', ...ds.datasets.map((/** @type {{ id: string }} */ d) => `/datasets/${d.id}?tab=stats`), ...(dsId ? [`/datasets/${dsId}?tab=images`] : []),
-  '/runs', ...runIds.map((/** @type {string} */ id) => `/runs/${id}`), '/runs/new', runIds.length ? `/runs/compare?ids=${runIds.slice(0, 3).join(',')}` : '/runs/compare',
-  '/models', ...models.models.map((/** @type {{ id: string }} */ m) => `/models/${m.id}`), modelId ? `/playground?model=${modelId}` : '/playground', '/datasets/label/video', '/world', '/settings',
+  '/', '/datasets', ...ds.datasets.map((d) => `/datasets/${d.id}?tab=stats`), ...(dsId ? [`/datasets/${dsId}?tab=images`] : []),
+  '/runs', ...runIds.map((id) => `/runs/${id}`), '/runs/new', runIds.length ? `/runs/compare?ids=${runIds.slice(0, 3).join(',')}` : '/runs/compare',
+  '/models', ...models.models.map((m) => `/models/${m.id}`), modelId ? `/playground?model=${modelId}` : '/playground', '/datasets/label/video', '/world', '/settings',
 ];
 
-const browser = await launchBrowser({ fallback: false });
-/** @type {string[]} */ const problems = [];
+const browser = await launchBrowser({ fallback: false }), problems = [];
 try {
   for (const path of paths) {
     const page = await browser.newPage();

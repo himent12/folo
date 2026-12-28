@@ -22,14 +22,14 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const origin = `http://127.0.0.1:${server.address().port}`, browser = await launchBrowser({ args: ['--js-flags=--expose-gc'], respectEnv: false });
 
 async function withPage(setup, fn) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
-    const p = await context.newPage();
+    const p = await ctx.newPage();
     await p.goto(`${origin}/framework/bench/fw.html`);
     await p.waitForFunction(() => window.bench !== undefined);
     for (const [n, x] of setup) await p.evaluate(([op, arg]) => (window.bench[op](arg), document.body.offsetHeight), [n, x]);
-    return await fn(p, context);
-  } finally { await context.close(); }
+    return await fn(p, ctx);
+  } finally { await ctx.close(); }
 }
 
 const OPS = [
@@ -53,22 +53,18 @@ for (const [name, setup, op] of OPS) {
 for (const [name, op] of [['swap rows', ['swapRows']], ['select row', ['select', -1]], ['update every 10th row', ['update']], ['remove row', ['remove', 10]]]) {
   const all = [];
   for (let k = 0; k < 6; k++) all.push(await withPage([], (p) => p.evaluate(([[n, x], times]) => [false, true].map((layout) => {
-    window.bench.run(); void document.body.offsetHeight;
-    const t0 = performance.now();
+    window.bench.run(); void document.body.offsetHeight; const t0 = performance.now();
     for (let i = 0; i < times; i++) { window.bench[n](x === -1 ? i % 1000 : x); if (layout) void document.body.offsetHeight; }
     return (performance.now() - t0) / times;
   }), [op, REPEAT])));
   const r = [median(all.map((x) => x[0])), median(all.map((x) => x[1]))];
   repeated.push([name, r]); console.log(`${name.padEnd(28)} x${REPEAT}: script ${r[0].toFixed(3)} ms; +layout ${r[1].toFixed(3)} ms`);
 }
-for (const [name, setup] of [
-  ['ready (empty table)', []], ['1,000 rows', [['run']]], ['10,000 rows', [['runLots']]],
-  ['1,000 rows created and cleared 5x', Array.from({ length: 5 }, () => [['run'], ['clear']]).flat()],
-]) {
+for (const [name, setup] of [['ready (empty table)', []], ['1,000 rows', [['run']]], ['10,000 rows', [['runLots']]], ['1,000 rows created and cleared 5x', Array.from({ length: 5 }, () => [['run'], ['clear']]).flat()]]) {
   const f = median(await Promise.all([0, 1, 2].map(() => withPage(setup, async (p, ctx) => {
     const cdp = await ctx.newCDPSession(p);
     await cdp.send('HeapProfiler.collectGarbage'); await cdp.send('HeapProfiler.collectGarbage');
-    return (await cdp.send('Runtime.getHeapUsage')).usedSize / 1024 / 1024;
+    return (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20;
   }))));
   memory.push([name, f]); console.log(`heap ${name.padEnd(34)} ${f.toFixed(2).padStart(6)} MB`);
 }

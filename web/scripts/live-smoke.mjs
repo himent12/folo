@@ -2,35 +2,29 @@
 //   FOLO_API=http://127.0.0.1:7979 npm run live-smoke -- <out dir> [--epochs 3] [--watch 120] [--weights <.folo>]
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fetchJson, launchBrowser, opt, positionalArgs, reportProblems, rootFrom, serveVite, watchPage } from './entries.mjs';
+import { check, elapsed, fetchJson, launchBrowser, openPage, opt, positionalArgs, reportProblems, rootFrom, serveVite } from './entries.mjs';
 
 const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--epochs', '--watch', '--weights'])[0] ?? 'shots/live');
 const epochs = Number(opt(args, '--epochs') ?? 3), watchS = Number(opt(args, '--watch') ?? 120), weights = opt(args, '--weights') ?? null;
-if (!(epochs > 0)) throw new Error('--epochs: expected a positive number');
-if (!(watchS >= 0)) throw new Error('--watch: expected a non-negative number');
+check(epochs > 0, '--epochs: expected a positive number'); check(watchS >= 0, '--watch: expected a non-negative number');
 mkdirSync(out, { recursive: true });
 
 const ds = (await fetchJson(`${api}/api/datasets`)).datasets[0];
-if (!ds) throw new Error(`No dataset on ${api}; create one first (see the header of this script).`);
+check(ds, `No dataset on ${api}; create one first (see the header of this script).`);
 
-const server = await serveVite({ root, port: 5196 }), browser = await launchBrowser({ fallback: false, args: ['--enable-unsafe-webgpu'] });
-/** @type {string[]} */ const problems = [];
+const server = await serveVite({ root, port: 5196 }), browser = await launchBrowser({ fallback: false, args: ['--enable-unsafe-webgpu'] }), problems = [];
 let n = 0;
-const shot = async (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ name) => {
+const shot = async (page, name) => {
   const vp = page.viewportSize(), h = await page.evaluate(() => document.documentElement.scrollHeight);
   if (vp && h > vp.height) (await page.setViewportSize({ width: vp.width, height: Math.min(h, 8000) }), await page.waitForTimeout(600));
   await page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
   if (vp) await page.setViewportSize(vp);
 };
-const open = async (/** @type {{ width: number, height: number }} */ viewport) => {
-  const p = await (await browser.newContext({ viewport, colorScheme: 'dark' })).newPage();
-  watchPage(p, problems, { base: server.base, ignore404Console: true, ignoreWeights404: true });
-  return p;
-};
+const open = (viewport = { width: 1440, height: 900 }) => openPage(browser, { viewport, problems, watch: { base: server.base, ignore404Console: true, ignoreWeights404: true } });
 
 try {
-  const page = await open({ width: 1440, height: 900 });
+  const page = await open();
   await page.goto(`${server.base}/#/runs/new?dataset=${ds.id}`, { waitUntil: 'networkidle' });
   await page.getByLabel('Epochs').first().fill(String(epochs));
   await page.getByRole('radio', { name: '320' }).first().click();
@@ -42,7 +36,7 @@ try {
 
   for (let t0 = Date.now(), last = ''; Date.now() - t0 < watchS * 1000; ) {
     await page.waitForTimeout(8000);
-    const status = (await page.locator('main .badge-slot .badge').first().textContent())?.trim() ?? '', s = Math.round((Date.now() - t0) / 1000);
+    const status = (await page.locator('main .badge-slot .badge').first().textContent())?.trim() ?? '', s = elapsed(t0);
     await shot(page, `desktop-run-${s}s-${status.toLowerCase()}`);
     if (status !== last) console.log(`  ${s}s: ${status}`);
     if (['Completed', 'Failed', 'Stopped'].includes((last = status))) break;

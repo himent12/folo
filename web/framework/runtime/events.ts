@@ -47,25 +47,22 @@ function hasHigherDelegatedTarget(path: EventTarget[], handlerElement: EventTarg
 }
 
 function propagate(this: EventTarget, event: Event): void {
-  const handlerElement = this, type = event.type, path = event.composedPath?.() ?? [];
+  const handlerElement = this, type = event.type, path = event.composedPath?.() ?? [], handledAt = handled.get(event);
   let pathIdx = 0;
-  const handledAt = handled.get(event);
   if (handledAt !== undefined && handledAt !== handlerElement) {
     const atIdx = path.indexOf(handledAt);
     if (atIdx !== -1 && (handlerElement === document || handlerElement === (window as EventTarget))) {
-      if (hasHigherDelegatedTarget(path, handlerElement, type)) handled.set(event, handlerElement); else handled.delete(event);
+      hasHigherDelegatedTarget(path, handlerElement, type) ? handled.set(event, handlerElement) : handled.delete(event);
       return;
     }
     const handlerIdx = path.indexOf(handlerElement);
     if (handlerIdx === -1) return;
     if (atIdx !== -1 && atIdx <= handlerIdx) pathIdx = atIdx;
   }
-  let current = (path[pathIdx] ?? event.target) as Element | null;
+  let current = (path[pathIdx] ?? event.target) as Element | null, defined = false, error: unknown;
   if (current === handlerElement) return;
   const key = '$$' + type;
-  let defined = false;
   try {
-    let error: unknown;
     while (current !== null && current !== handlerElement) {
       const h = (current as Delegating)[key];
       if (h != null && (!(current as HTMLButtonElement).disabled || event.target === current)) {
@@ -82,8 +79,7 @@ function propagate(this: EventTarget, event: Event): void {
     }
     if (error !== undefined) throw error;
   } finally {
-    if (event.cancelBubble || !event.bubbles || !hasHigherDelegatedTarget(path, handlerElement, type)) handled.delete(event);
-    else handled.set(event, handlerElement);
+    event.cancelBubble || !event.bubbles || !hasHigherDelegatedTarget(path, handlerElement, type) ? handled.delete(event) : handled.set(event, handlerElement);
     if (defined) delete (event as unknown as { currentTarget?: unknown }).currentTarget;
   }
 }
@@ -101,8 +97,7 @@ export function on<E extends Event = Event>(target: EventTarget, type: string, h
   const add = () => { if (!removed) target.addEventListener(type, fn, options); };
   if (target instanceof Element && (type.startsWith('pointer') || type.startsWith('touch') || type === 'wheel')) queueMicrotask(add); else add();
   const off = () => { removed = true; target.removeEventListener(type, fn, options); };
-  onCleanup(off);
-  return off;
+  return (onCleanup(off), off);
 }
 /** A window listener for the current component's life (port of `<svelte:window on...>`). */
 export const onWindow = <K extends keyof WindowEventMap>(type: K, handler: (e: WindowEventMap[K]) => unknown, options?: AddEventListenerOptions | boolean) => on(window, type, handler as (e: Event) => unknown, options);
