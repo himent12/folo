@@ -61,6 +61,9 @@ pub struct DistillConfig {
     /// BCKD focal disagreement exponent `γ` (`0.0` = legacy dense Bernoulli KL).
     #[serde(skip_serializing_if = "crate::is_zero_f32")]
     pub bckd_gamma: f32,
+    /// Fraction of classification KD retained on TAL-unassigned anchors (0 through 1).
+    #[serde(skip_serializing_if = "is_unscaled")]
+    pub background_cls_scale: f32,
     /// GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gt_verify: bool,
@@ -106,6 +109,7 @@ impl Default for DistillConfig {
             dfl_gain: 1.5,
             temperature: 4.0,
             bckd_gamma: 0.0,
+            background_cls_scale: 1.0,
             gt_verify: false,
             cross_kd_gain: 0.0,
             cwd_gain: 0.0,
@@ -170,6 +174,11 @@ impl DistillConfig {
         self.has_teacher() || self.has_vfm()
     }
 
+    /// Whether the teacher loss needs the student's one-to-many assignment.
+    pub(crate) fn needs_assignment(&self) -> bool {
+        self.bckd_gamma > 0.0 || self.gt_verify || self.background_cls_scale != 1.0
+    }
+
     /// Validate distillation settings.
     pub fn validate(&self) -> std::result::Result<(), String> {
         for (name, v, lo, hi, fmt_range) in [
@@ -180,6 +189,7 @@ impl DistillConfig {
             ("distill.vfm_gain", self.vfm_gain, 0.0, MAX_GAIN, None),
             ("distill.vfm_p4_gain", self.vfm_p4_gain, 0.0, MAX_GAIN, None),
             ("distill.iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
+            ("distill.background_cls_scale", self.background_cls_scale, 0.0, 1.0, None),
             ("distill.close_scale", self.close_scale, 0.0, 1.0, None),
             ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
@@ -210,6 +220,7 @@ impl DistillConfig {
         }
         if !self.has_teacher() {
             for (desc, on) in [
+                ("distill.background_cls_scale != 1", self.background_cls_scale != 1.0),
                 ("distill.cwd_gain > 0", self.cwd_gain > 0.0),
                 ("distill.cross_kd_gain > 0", self.cross_kd_gain > 0.0),
                 ("distill.iou_gain > 0", self.iou_gain > 0.0),
@@ -449,7 +460,38 @@ impl DistillLoss {
     }
 }
 
+// Broadcast over classes. TAL membership is independent of the assigned class and soft score.
+fn background_cls_weights(
+    scale: f32,
+    assignment: Option<&super::BatchAssignment>,
+    (b, nc, a): (usize, usize, usize),
+) -> Result<Tensor> {
+    loss_error_if!(!(0.0..=1.0).contains(&scale), "distill.background_cls_scale must be in 0..=1");
+    let asg = assignment
+        .ok_or_else(|| invalid("distill.background_cls_scale requires the supervised assignment"))?;
+    let n = asg.num_fg();
+    loss_error_if!(
+        (asg.batch, asg.num_classes, asg.num_anchors) != (b, nc, a)
+            || [asg.image.len(), asg.label.len(), asg.score.len(), asg.target.len()] != [n; 4],
+        "distill.background_cls_scale requires a matching assignment for B={b}, nc={nc}, A={a}"
+    );
+    let mut weights = vec![scale; b * a];
+    for k in 0..n {
+        let (img, anc, label) = (asg.image[k] as usize, asg.anchor[k] as usize, asg.label[k] as usize);
+        loss_error_if!(img >= b || anc >= a || label >= nc, "assignment entry {k} out of range");
+        let cell = &mut weights[img * a + anc];
+        loss_error_if!(*cell == 1.0, "duplicate assignment for image {img}, anchor {anc}");
+        loss_error_if!(
+            !asg.score[k].is_finite() || asg.score[k] < 0.0,
+            "invalid assignment score at entry {k}"
+        );
+        *cell = 1.0;
+    }
+    Tensor::from_vec(weights, [b, 1, a])
+}
+
 /// Distillation loss of docs/MODEL.md §8.9 for student raw outputs and teacher targets.
+/// Use [`distill_loss_with_context`] when `background_cls_scale != 1` or `gt_verify` is enabled.
 pub fn distill_loss(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -460,7 +502,8 @@ pub fn distill_loss(
     distill_loss_with_context(box_raw, cls_raw, targets, target_score_sum, cfg, None, None)
 }
 
-/// [`distill_loss`] with optional supervised assignment context (`gt_asg` and `anchor_ver_w`).
+/// [`distill_loss`] with supervised context. Background scaling requires `gt_asg`, and GT-verified
+/// DFL requires `anchor_ver_w`. Only positive `bckd_gamma` permits clamping class targets.
 pub fn distill_loss_with_context(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -491,6 +534,9 @@ pub fn distill_loss_with_context(
         targets.cls_prob.shape()
     );
     let (n, temp) = (target_score_sum.max(1.0), cfg.temperature);
+    let cls_weights = (cfg.background_cls_scale != 1.0)
+        .then(|| background_cls_weights(cfg.background_cls_scale, gt_asg, (b, nc, a)))
+        .transpose()?;
     let (cls_prob, cls_entropy) = if cfg.bckd_gamma > 0.0
         && let Some(asg) = gt_asg
         && asg.num_fg() > 0
@@ -520,6 +566,9 @@ pub fn distill_loss_with_context(
             cls_raw.sigmoid()?.sub(&cls_prob)?.abs()?.powf(cfg.bckd_gamma)?
         };
         elem_c = elem_c.mul(&w)?;
+    }
+    if let Some(weights) = cls_weights {
+        elem_c = elem_c.mul(&weights.to_device(cls_raw.device())?)?;
     }
     let l_kc = sum_fixed_order(&elem_c.sum(2, false)?)?.mul_scalar(cfg.cls_gain / n)?;
 

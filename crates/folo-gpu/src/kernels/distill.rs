@@ -116,8 +116,8 @@ fn dispatch_dfl(
 pub fn forward(
     ctx: &GpuContext,
     d: &KdDesc,
-    [s_box, s_cls]: [&wgpu::Buffer; 2],
-    [t_box, t_cls]: [&wgpu::Buffer; 2],
+    student: [&wgpu::Buffer; 2],
+    teacher: [&wgpu::Buffer; 2],
     gt_dense: Option<&wgpu::Buffer>,
     ver_w: Option<&wgpu::Buffer>,
     temp: f32,
@@ -128,10 +128,44 @@ pub fn forward(
     stats: &wgpu::Buffer,
     total: &wgpu::Buffer,
 ) -> Result<()> {
+    forward_scaled(
+        ctx,
+        d,
+        student,
+        teacher,
+        gt_dense,
+        1.0,
+        ver_w,
+        temp,
+        scales,
+        [part_cls, part_dfl, misc, stats, total],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_scaled(
+    ctx: &GpuContext,
+    d: &KdDesc,
+    [s_box, s_cls]: [&wgpu::Buffer; 2],
+    [t_box, t_cls]: [&wgpu::Buffer; 2],
+    gt_dense: Option<&wgpu::Buffer>,
+    background_cls_scale: f32,
+    ver_w: Option<&wgpu::Buffer>,
+    temp: f32,
+    scales: [f32; 3],
+    [part_cls, part_dfl, misc, stats, total]: [&wgpu::Buffer; 5],
+) -> Result<()> {
     d.validate()?;
     let (dummy, chunks, groups) = (ctx.dummy().clone(), d.a.div_ceil(CLS_CHUNK), d.cls_partials());
     let k = ctx.kernel(&CLS_FWD, d.spec().bool("HAS_GT", gt_dense.is_some()))?;
-    let p = Params::new().uz(d.a)?.uz(chunks)?.uz(groups)?.uz(d.nc)?.uz(d.b * d.a)?.f(d.bckd_gamma);
+    let p = Params::new()
+        .uz(d.a)?
+        .uz(chunks)?
+        .uz(groups)?
+        .uz(d.nc)?
+        .uz(d.b * d.a)?
+        .f(d.bckd_gamma)
+        .f(background_cls_scale);
     ctx.dispatch(
         &k,
         &[s_cls, t_cls, part_cls, misc, gt_dense.unwrap_or(&dummy)],
@@ -179,8 +213,8 @@ pub fn gt_verify_weights(
 pub fn backward(
     ctx: &GpuContext,
     d: &KdDesc,
-    [s_box, s_cls]: [&wgpu::Buffer; 2],
-    [t_box, t_cls]: [&wgpu::Buffer; 2],
+    student: [&wgpu::Buffer; 2],
+    teacher: [&wgpu::Buffer; 2],
     gt_dense: Option<&wgpu::Buffer>,
     ver_w: Option<&wgpu::Buffer>,
     temp: f32,
@@ -189,10 +223,33 @@ pub fn backward(
     dbox: &wgpu::Buffer,
     dcls: &wgpu::Buffer,
 ) -> Result<()> {
+    backward_scaled(ctx, d, student, teacher, gt_dense, 1.0, ver_w, temp, scales, [grad, dbox, dcls])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn backward_scaled(
+    ctx: &GpuContext,
+    d: &KdDesc,
+    [s_box, s_cls]: [&wgpu::Buffer; 2],
+    [t_box, t_cls]: [&wgpu::Buffer; 2],
+    gt_dense: Option<&wgpu::Buffer>,
+    background_cls_scale: f32,
+    ver_w: Option<&wgpu::Buffer>,
+    temp: f32,
+    scales: [f32; 2],
+    [grad, dbox, dcls]: [&wgpu::Buffer; 3],
+) -> Result<()> {
     d.validate()?;
     let (dummy, n) = (ctx.dummy().clone(), d.b * d.nc * d.a);
     let k = ctx.kernel(&CLS_BWD, d.spec().bool("HAS_GT", gt_dense.is_some()))?;
-    let p = Params::new().uz(n)?.f(scales[0]).uz(d.a)?.uz(d.nc)?.uz(d.b * d.a)?.f(d.bckd_gamma);
+    let p = Params::new()
+        .uz(n)?
+        .f(scales[0])
+        .uz(d.a)?
+        .uz(d.nc)?
+        .uz(d.b * d.a)?
+        .f(d.bckd_gamma)
+        .f(background_cls_scale);
     ctx.dispatch(
         &k,
         &[s_cls, t_cls, grad, dcls, gt_dense.unwrap_or(&dummy)],
@@ -209,3 +266,21 @@ pub fn backward(
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&CLS_FWD, &CLS_BWD, &DFL, &GT_VERIFY, &COMBINE];
+
+#[test]
+fn kd_class_shaders_validate_with_and_without_assignment() {
+    use wgpu::naga::{front::wgsl, valid};
+
+    for def in [&CLS_FWD, &CLS_BWD] {
+        for half in [false, true] {
+            for has_gt in [false, true] {
+                let spec = Spec::new().bool("TF16", half).bool("HAS_GT", has_gt);
+                let src = crate::pipeline::render(def, &spec);
+                let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap();
+            }
+        }
+    }
+}

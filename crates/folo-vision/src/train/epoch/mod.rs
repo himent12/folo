@@ -90,7 +90,7 @@ impl Trainer {
         let epoch_distill = self.cfg.distill.as_ref().and_then(|d| epoch_distill_cfg(d, closed));
         let distill = epoch_distill.as_ref();
         let with_teacher = self.teacher.is_some() && distill.is_some();
-        let need_kd_asg = with_teacher && distill.is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let need_kd_asg = with_teacher && distill.is_some_and(DistillConfig::needs_assignment);
         let want_cwd = with_teacher && distill.is_some_and(|d| d.cwd_gain > 0.0);
         let want_cross_kd = with_teacher && distill.is_some_and(|d| d.cross_kd_gain > 0.0);
         let want_vfm_p5 = distill.is_some_and(DistillConfig::has_vfm_p5);

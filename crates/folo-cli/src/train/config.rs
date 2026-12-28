@@ -134,6 +134,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         for (key, value) in [
             ("teacher_weights", json!(null)),
             ("bckd_gamma", json!(0.0)),
+            ("background_cls_scale", json!(1.0)),
             ("gt_verify", json!(false)),
             ("cross_kd_gain", json!(0.0)),
             ("cwd_gain", json!(0.0)),

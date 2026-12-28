@@ -45,7 +45,7 @@ Conventions used throughout:
 | **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
 | **OT-DFL** | `loss.dfl_ot_weight = 0.25` (default in `for_arch`; legacy `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4, §11.5 |
 | **CRPS-DFL** | `loss.dfl_crps_weight > 0` (opt-in; default `0.0`) | closed-form `O(R)` 1-D excess CRPS / squared Energy Distance over dual-ended CDF masses `F_k` and `S_k` (`reg_max >= 2`, tails never cancel) | §7.4 |
-| **Distillation (CWD / CrossKD / VFM / multi-teacher)** | `distill.teacher` (single or comma-separated), `teacher_weights`, `cwd_gain`, `cross_kd_gain`, `bckd_gamma`, `gt_verify`, `vfm_dir`, `vfm_gain`, `vfm_p4_gain`, `iou_gain` | frozen single-teacher or equal/weighted multi-teacher F32 logit KD, Channel-Wise neck feature KD (`cwd_gain`), Box + Cls CrossKD (`cross_kd_gain`), teacher IoU-head KD (`iou_gain`), and precomputed P5 / dual-scale P4+P5 VFM dense cosine KD with training-only `1×1` `DistillAdapters` | §8.9 |
+| **Distillation (CWD / CrossKD / VFM / multi-teacher)** | `distill.teacher` (single or comma-separated), `teacher_weights`, `cwd_gain`, `cross_kd_gain`, `bckd_gamma`, `background_cls_scale`, `gt_verify`, `vfm_dir`, `vfm_gain`, `vfm_p4_gain`, `iou_gain` | frozen single-teacher or equal/weighted multi-teacher F32 logit KD, Channel-Wise neck feature KD (`cwd_gain`), Box + Cls CrossKD (`cross_kd_gain`), teacher IoU-head KD (`iou_gain`), and precomputed P5 / dual-scale P4+P5 VFM dense cosine KD with training-only `1×1` `DistillAdapters` | §8.9 |
 | **PC-PEMA** | `ema_mode = power` (opt-in; default `legacy`) | Prior-Shifted LR-Phase-Coupled Power-Law EMA (`γ₀ = 6.94`, `ρ = 0.25`, `lf_min = 0.01`, prior shift `t₀`) | §8.5 |
 | **SEBF / W2 / DFL-CGR / DFL-Rank** | `--fusion sebf\|w2`, `--score dfl-cgr\|dfl-cgr-diou\|dfl-loop\|dfl-rank`, `--iou-alpha` (`0.5`), `--iou-rank-blend` | Student-t (`ν = 3`) IRLS exclusive-ownership fusion (`sebf`) or exact closed-form 2-Wasserstein Gaussian box barycenter (`w2`); confidence-gated repulsion (`dfl-cgr`/`dfl-cgr-diou`), 4-round neighbor message passing (`dfl-loop`), 12-unit learned readout (`dfl-rank`), and IoU quality score fusion (`iou_alpha` / `iou_rank_blend`) | §9.4, §11.4 |
 | **DIoU-NMS / Soft-NMS** | `NmsConfig.nms_kind` (`{"kind": "diou" \| "soft_linear" \| "soft_gaussian"}`; default `standard`) | center-distance-aware DIoU-NMS (`IoU − ρ²/c² > iou`) or score-decaying Linear / Gaussian Soft-NMS (`sigma = 0.5`) | §9.3 |
@@ -1418,6 +1418,7 @@ bit-exact `--resume`; never in `ema.*` or exported inference weights).
 | `dfl_gain` | 1.5 | `λd`, 0 to 1e6 |
 | `temperature` | 4.0 | `T`, 0.05 to 100 (DFL term only; 4 beat 1 on the proxy, docs/notes/hill/r4-distill.md) |
 | `bckd_gamma` | 0.0 | opt-in conflict-free Binary Classification KD exponent `γ ∈ [0, 5]` (`\|p_S − p_T\|^γ` focal weighting with positive teacher target clamping `max(p_T, t_GT)`); `0` keeps standard Bernoulli KL |
+| `background_cls_scale` | 1.0 | fraction of classification KD retained at TAL-unassigned anchors, finite from 0 to 1 inclusive. A nondefault value requires a detector teacher. The default is omitted from JSON. |
 | `gt_verify` | false | opt-in positive-only GT-verified DFL KD: distills box DFL only at supervised positive anchors where `IoU(teacher, GT) > IoU(student, GT) + 0.02` and `IoU(teacher, GT) > 0.50` |
 | `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher with a `folo-*` (v1) or `folo2-*` (v2) student (`0` to `1e6`); uses the zero-adapter fast path when intermediate head widths `(c_box, c_cls)` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched widths or families (e.g. `folo2-x → folo-n` compact or `folo2-l → folo2-n`) before running the frozen teacher head tail |
 | `cwd_gain` | 0.0 | opt-in Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain (`0` to `1e6`) on `[P3, P4, P5]` pre-head neck features via training-only `1×1` Conv2d adapters (`distill_adapter.cwd.{p3,p4,p5}`) |
@@ -1526,6 +1527,19 @@ so its gradient is the BCE's and it is 0 when the student equals the teacher. Th
 class term shares the supervised normaliser, supervised BCE at class gain `g` plus `λc · L_kc` is exactly BCE against
 the blended target `(g · T + λc · p~) / (g + λc)` at gain `g + λc` (background pairs where both models say about 0
 give no gradient); the fair control of a distillation run is the same total class gain without a teacher.
+
+**Background classification ablation.** To vary the contribution of unassigned anchors, set
+`distill.background_cls_scale` and keep the other gains fixed. Each class term in `L_kc` and its logit
+gradient get the same multiplier for a given image and anchor. The multiplier is 1 when the student's
+one-to-many TAL assignment includes the anchor, even at zero target score and for competing classes.
+Every other anchor gets `background_cls_scale`, including cells marked for pseudo-label ignore.
+At 0 only assigned anchors contribute classification KD.
+
+This multiplier applies to both ordinary KD and CrossKD, including ensembles. With `bckd_gamma = 0`,
+the teacher probabilities stay unchanged. With positive gamma, the multiplier combines with the existing
+detached BCKD weight and keeps its positive target clamp. It leaves the supervised loss, `N`, DFL KD
+(including `gt_verify`) and all other distillation terms unchanged. The trainer reuses the supervised
+assignment. Direct loss calls with a nondefault scale must supply it through the context-taking API.
 
 Every element (`softplus(x) − x · p~ − H(p~)`, and `q_a · s~_i · (ln s~_i − log_softmax(z / T)_i)`) is formed before
 it is summed; the class elements are summed over `a` per `(b, c)` and the DFL elements over `a` per `(b, side, bin)`,

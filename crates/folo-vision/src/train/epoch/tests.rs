@@ -31,6 +31,7 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         cwd_gain: 0.75,
         iou_gain: 0.25,
         bckd_gamma: 1.5,
+        background_cls_scale: 0.5,
         gt_verify: true,
         ..DistillConfig::new_vfm_dual("features", 1.0, 0.5)
     };
@@ -226,7 +227,7 @@ impl<'a> StepFixture<'a> {
     ) -> (super::step::StepOutcome, T) {
         let (trainer, ctx, x) = (self.trainer, self.ctx, batch.x);
         let with_teacher = trainer.teacher.is_some();
-        let need_kd_asg = with_teacher && self.distill.is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let need_kd_asg = with_teacher && self.distill.is_some_and(DistillConfig::needs_assignment);
         let teacher_batch = trainer.teacher.as_ref().map(|t| t.batch(x).unwrap());
         let v2 = trainer.model.as_v2().unwrap();
         let aux_head = trainer.aux_head.as_ref().unwrap();
@@ -323,6 +324,9 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
         let d = cfg.distill.as_mut().unwrap();
         d.close_scale = 0.25;
+        if closed {
+            d.background_cls_scale = 0.25;
+        }
         let scheduled = super::epoch_distill_cfg(d, closed).unwrap();
         // Independent reference for the closed-window losses and every parameter gradient.
         // The CrossKD multiplier stays at 0.7 because it uses the reduced class and DFL gains.

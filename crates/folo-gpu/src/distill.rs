@@ -103,6 +103,7 @@ struct Saved {
     desc: KdDesc,
     inputs: [Tensor; 4],
     gt_dense: Option<Tensor>,
+    background_cls_scale: f32,
     ver_w: Option<Tensor>,
     temp: f32,
     scales: [f32; 2],
@@ -119,18 +120,17 @@ impl Saved {
         let (dcls, dcls_b) = bufs.alloc(DType::F32, &[d.b, d.nc, d.a], false)?;
         let gt_b = self.gt_dense.as_ref().map(buf).transpose()?;
         let vw_b = self.ver_w.as_ref().map(buf).transpose()?;
-        k::backward(
+        k::backward_scaled(
             &self.ctx,
             d,
             [&buf(s_box)?, &buf(s_cls)?],
             [&buf(t_box)?, &buf(t_cls)?],
             gt_b.as_ref(),
+            self.background_cls_scale,
             vw_b.as_ref(),
             self.temp,
             self.scales,
-            &gbuf,
-            &dbox_b,
-            &dcls_b,
+            [&gbuf, &dbox_b, &dcls_b],
         )
         .map_err(gpu)?;
         let mut grads = vec![Some(dbox), Some(dcls), None, None];
@@ -167,6 +167,33 @@ pub fn distill_loss_with_context(
     gt_asg: Option<&crate::detect::Assignment>,
     gt_verify: bool,
 ) -> Result<DeviceKd> {
+    distill_loss_with_background_scale(
+        [box_raw, cls_raw],
+        [teacher_box, teacher_cls],
+        s,
+        gt_asg,
+        gt_verify,
+        1.0,
+    )
+}
+
+/// [`distill_loss_with_context`] with a classification KD multiplier on unassigned anchors.
+/// Each pair holds the box and class logits, in that order. A scale below one requires a matching
+/// assignment even for plain Bernoulli KL.
+pub fn distill_loss_with_background_scale(
+    [box_raw, cls_raw]: [&Tensor; 2],
+    [teacher_box, teacher_cls]: [&Tensor; 2],
+    s: &KdSettings,
+    gt_asg: Option<&crate::detect::Assignment>,
+    gt_verify: bool,
+    background_cls_scale: f32,
+) -> Result<DeviceKd> {
+    if !(0.0..=1.0).contains(&background_cls_scale) {
+        return Err(err("background_cls_scale must be in 0..=1"));
+    }
+    if background_cls_scale != 1.0 && gt_asg.is_none() {
+        return Err(err("background_cls_scale requires a matching device Assignment"));
+    }
     let d = check([box_raw, cls_raw], [teacher_box, teacher_cls], s)?;
     let device = box_raw.device();
     let ctx = context_for(device).ok_or_else(|| err(format!("{device} is not a folo-gpu device")))?;
@@ -184,7 +211,8 @@ pub fn distill_loss_with_context(
         check_asg_tensors(device, asg, "folo_gpu::distill", true, true)?;
     }
     let gpu_buf = |t: &Tensor, name| saved_buf(t, &format!("assignment {name} is not on GPU"));
-    let (gt_dense_t, gt_dense_b) = match gt_asg.filter(|_| s.bckd_gamma > 0.0) {
+    let (gt_dense_t, gt_dense_b) = match gt_asg.filter(|_| s.bckd_gamma > 0.0 || background_cls_scale != 1.0)
+    {
         Some(asg) => (Some(asg.dense.clone()), Some(gpu_buf(&asg.dense, "dense")?)),
         None => (None, None),
     };
@@ -214,20 +242,17 @@ pub fn distill_loss_with_context(
     let (stats, stats_b) = bufs.alloc(DType::F32, &[4], false)?;
     let (total, total_b) = bufs.alloc(DType::F32, &[], false)?;
     let (n, t, nb) = (s.normaliser, s.temperature, d.b as f32);
-    k::forward(
+    k::forward_scaled(
         &ctx,
         &d,
         [&sb_b, &sc_b],
         [&tb_b, &tc_b],
         gt_dense_b.as_ref(),
+        background_cls_scale,
         ver_w_b.as_ref(),
         t,
         [s.cls_gain / n, s.dfl_gain * t * t / (4.0 * n), nb],
-        &pc,
-        &pd,
-        &misc,
-        &stats_b,
-        &total_b,
+        [&pc, &pd, &misc, &stats_b, &total_b],
     )
     .map_err(gpu)?;
     let gt_input = gt_dense_t.clone();
@@ -237,6 +262,7 @@ pub fn distill_loss_with_context(
         desc: d,
         inputs: [sb, sc, tb, tc],
         gt_dense: gt_dense_t,
+        background_cls_scale,
         ver_w: ver_w_t,
         temp: t,
         scales: backward_scales(s, d.b),
