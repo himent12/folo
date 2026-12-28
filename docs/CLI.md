@@ -212,10 +212,11 @@ or there are no closing epochs.
 and visits each subfolder before moving to the next entry. It follows directory links, skips links
 back to an ancestor when the paths can be resolved, and keeps each link's name in the output tree.
 Folder scans include `.jpg`, `.jpeg`, `.png`, `.bmp` and `.webp` files regardless of case.
+For repeatable results, keep the folder contents and links unchanged during the scan.
 
 `--vid-stride` and `--max-frames` apply to the combined list. For example, `--vid-stride 2 --max-frames 3`
 selects the first, third and fifth images. `--save` preserves the subfolders under each source and
-checks for overwrites against every input, including images skipped by either flag.
+checks for overwrites against inputs whose paths resolve, including images skipped by either flag.
 
 ## Live streaming in `folo predict`
 

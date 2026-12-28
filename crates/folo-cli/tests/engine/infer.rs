@@ -17,7 +17,7 @@ fn predict_skips_directory_link_cycles() {
     let t = tiny.cli("cli-predict-cycle");
     std::fs::create_dir_all(t.join("input/run-3")).unwrap();
     std::fs::create_dir_all(t.join("external")).unwrap();
-    for dst in ["input/a.png", "input/run-3/b.png", "external/c.png"] {
+    for dst in ["input/a.png", "input/run-3/b.png", "external/c.png", "input/z.png"] {
         std::fs::copy(&src_img, t.join(dst)).unwrap();
     }
     let _links = (
@@ -27,12 +27,12 @@ fn predict_skips_directory_link_cycles() {
     );
     let lines = t.lines("predict --model {0} @input");
     let preds: Vec<&str> = events_of(&lines, "prediction").into_iter().map(|l| vs(&l["file"])).collect();
-    assert_eq!(preds.len(), 4, "{preds:?}");
-    let expected = ["/a.png", "/extra.jpg/c.png", "/latest/b.png", "/run-3/b.png"];
+    let expected = ["/a.png", "/extra.jpg/c.png", "/latest/b.png", "/run-3/b.png", "/z.png"];
+    assert_eq!(preds.len(), expected.len(), "{preds:?}");
     for (path, suffix) in preds.iter().zip(expected) {
         assert!(path.ends_with(suffix), "expected {suffix} in {preds:?}");
     }
-    assert_match(lines.last().unwrap(), json!({"event": "done", "images": 4}));
+    assert_match(lines.last().unwrap(), json!({"event": "done", "images": 5}));
 
     let lines = t.lines("predict --model {0} @input --vid-stride 2 --max-frames 2 --save @out");
     let selected = events_of(&lines, "prediction");

@@ -142,8 +142,12 @@ pub(super) fn run_images(
     let limit = args.max_frames.unwrap_or(usize::MAX);
     if args.vid_stride > 1 {
         images = images.into_iter().step_by(args.vid_stride).take(limit).collect();
-    } else {
+    } else if limit < images.len() {
         images.truncate(limit);
+        // A small frame limit should not pin a large discovery buffer throughout inference.
+        if limit < images.capacity() / 2 {
+            images.shrink_to_fit();
+        }
     }
     let dests = save.map(|(dir, inputs)| save_paths(dir, &images, &inputs)).transpose()?;
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
@@ -272,8 +276,12 @@ mod tests {
         use std::os::unix::{ffi::OsStrExt, fs::symlink};
 
         let dir = TestDir::new("predict-links");
-        let name = Path::new(OsStr::from_bytes(b"\xff.png"));
-        std::fs::write(dir.join(name), []).unwrap();
+        let mut name = Path::new(OsStr::from_bytes(b"\xff.png"));
+        // Some Unix filesystems only accept UTF-8. Still exercise both kinds of link there.
+        if std::fs::write(dir.join(name), []).is_err() {
+            name = Path::new("target.png");
+            std::fs::write(dir.join(name), []).unwrap();
+        }
         symlink(name, dir.join("alias.JPG")).unwrap();
         symlink(name, dir.join("ignored.txt")).unwrap();
         symlink("missing", dir.join("broken.jpg")).unwrap();
