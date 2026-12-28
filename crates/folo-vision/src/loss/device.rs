@@ -6,8 +6,8 @@
 use folo_core::{Result, Tensor};
 
 use super::{
-    BatchAssignment, BoxLossKind, ClsLossKind, ImageTargets, LossConfig, LossItems, LossOutput, check_inputs,
-    check_targets, nan_loss,
+    BatchAssignment, BoxLossKind, ClsLossKind, ImageTargets, LossConfig, LossItems, LossOutput,
+    TrainingAssignment, check_inputs, check_targets, nan_loss,
 };
 use crate::assign::{is_pseudo_ignore, pseudo_gt_weight};
 use crate::boxes::Xyxy;
@@ -115,7 +115,7 @@ pub(super) fn detection_loss_device_with_assignment(
     anchors: &Anchors,
     targets: &[ImageTargets],
     cfg: &LossConfig,
-) -> Result<(LossOutput, Option<folo_gpu::detect::Assignment>)> {
+) -> Result<(LossOutput, Option<TrainingAssignment>)> {
     let (out, asg) = encode_detection_loss_device(box_raw, cls_raw, anchors, targets, cfg)?;
     let (total_value, items, num_fg, target_score_sum, ok) =
         decode_device_loss_values(&out.stats.to_vec::<f32>()?);
@@ -132,7 +132,7 @@ pub(super) fn detection_loss_device_with_assignment(
             mean_iou_loss: None,
             mean_iou_loss_o2o: None,
         },
-        Some(asg),
+        Some(TrainingAssignment::Device { assignment: asg, stats: out.stats }),
     ))
 }
 

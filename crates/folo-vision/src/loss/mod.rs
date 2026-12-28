@@ -547,6 +547,22 @@ pub enum DistillAssignment {
     Device(folo_gpu::detect::Assignment),
 }
 
+/// The device auxiliary losses need the exact normalizer from the supervised reduction.
+/// Keep it with its assignment until those losses have been encoded.
+pub(crate) enum TrainingAssignment {
+    Host(BatchAssignment),
+    Device { assignment: folo_gpu::detect::Assignment, stats: Tensor },
+}
+
+impl TrainingAssignment {
+    pub(crate) fn into_distill(self) -> DistillAssignment {
+        match self {
+            Self::Host(a) => DistillAssignment::Host(a),
+            Self::Device { assignment, .. } => DistillAssignment::Device(assignment),
+        }
+    }
+}
+
 impl DistillAssignment {
     pub(crate) fn as_host<'a>(
         &'a self,
@@ -580,6 +596,7 @@ pub fn detection_loss_for_distill(
     keep_assignment: bool,
 ) -> Result<(LossOutput, Option<DistillAssignment>)> {
     detection_loss_for_distill_with_wiou_mean(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, 1.0)
+        .map(|(loss, asg)| (loss, asg.map(TrainingAssignment::into_distill)))
 }
 
 pub(crate) fn detection_loss_for_distill_with_wiou_mean(
@@ -590,11 +607,11 @@ pub(crate) fn detection_loss_for_distill_with_wiou_mean(
     cfg: &LossConfig,
     keep_assignment: bool,
     wiou_iou_mean: f32,
-) -> Result<(LossOutput, Option<DistillAssignment>)> {
+) -> Result<(LossOutput, Option<TrainingAssignment>)> {
     if device_loss_supported(box_raw, cfg) {
         let (out, asg) =
             device::detection_loss_device_with_assignment(box_raw, cls_raw, anchors, targets, cfg)?;
-        return Ok((out, keep_assignment.then_some(asg).flatten().map(DistillAssignment::Device)));
+        return Ok((out, asg.filter(|_| keep_assignment)));
     }
     host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, wiou_iou_mean)
 }
@@ -607,13 +624,13 @@ fn host_loss_impl(
     cfg: &LossConfig,
     keep_assignment: bool,
     wiou_iou_mean: f32,
-) -> Result<(LossOutput, Option<DistillAssignment>)> {
+) -> Result<(LossOutput, Option<TrainingAssignment>)> {
     let asg = assign_batch(box_raw, cls_raw, anchors, targets, cfg)?;
     if !asg.inputs_finite {
         return Ok((nan_loss(cls_raw.device())?, None));
     }
     let out = terms::loss_with_assignment_wiou(box_raw, cls_raw, anchors, &asg, cfg, wiou_iou_mean)?;
-    Ok((out, keep_assignment.then_some(DistillAssignment::Host(asg))))
+    Ok((out, keep_assignment.then_some(TrainingAssignment::Host(asg))))
 }
 
 /// Whether [`detection_loss`] runs on the device for these outputs.
