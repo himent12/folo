@@ -551,6 +551,35 @@ async fn confine_embedded_and_local_proxy_enforce_world_boundaries() {
     store.shutdown();
 }
 
+#[test]
+fn shutdown_stops_world_run_registered_during_vision_cleanup() {
+    use folo_api::RunStatus;
+
+    let home = TestDir::new("mcp-world-shutdown");
+    let (store, server) = with_mock_store(opts(home.path(), false));
+    server.inner.created_runs.lock().unwrap().push("run_3c02".into());
+    let worlds = store.worlds().unwrap();
+    let cfg = serde_json::from_value(json!({ "dataset_id": "wds_arena", "epochs": 1000 })).unwrap();
+    let id = worlds.create_run(cfg).unwrap().id;
+
+    // Occupy the only blocking worker so shutdown must yield before it can finish the vision stop.
+    let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).build().unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let gate = rt.spawn_blocking(move || wait.blocking_recv());
+    rt.block_on(async {
+        tokio::join!(biased; server.stop_session_runs(), async {
+            server.inner.track_world_run(&id);
+            release.send(()).unwrap();
+        });
+        gate.await.unwrap().unwrap();
+    });
+    let status = worlds.get_run(&id).unwrap().status;
+    if !matches!(status, RunStatus::Stopping | RunStatus::Stopped) {
+        let _ = worlds.stop_run(&id);
+        panic!("late world run left {status:?} after disconnect");
+    }
+}
+
 #[tokio::test]
 async fn shutdown_resilience_stall_bound_and_byte_budgets() {
     let home = TestDir::new("mcp-world-resilience");
