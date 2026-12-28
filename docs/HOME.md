@@ -270,12 +270,16 @@ Compare two runs, inspect errors by class and export the model you want to keep.
 
 ![Studio shows a running training job with live performance charts.](img/studio-run-live.webp)
 
+![Studio’s detection playground displays predicted boxes and class scores.](img/studio-playground.webp)
+
 ## FOLO Desktop
 
 Desktop connects to the same server as Studio. Its native Rust interface draws on the CPU, leaving the GPU
 available for training and inference. Inspect datasets, compare models and step through simulations offline.
 
 ![FOLO Desktop shows training metrics and validation results for a live run.](img/desktop-run-live.webp)
+
+![The Desktop world playground with a simulated episode.](img/desktop-world.webp)
 
 ## Use FOLO from an agent
 
@@ -310,6 +314,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | doc | what it covers |
 |---|---|
 | [README](../README.md) | Run your first prediction and choose a detector |
+| [Docs index](README.md) | Guides grouped by task and a reading order for contributors |
 | [QUICKSTART](QUICKSTART.md) | Walkthrough: your own data, fine-tuning, export, in-browser inference |
 | [CLI](CLI.md) | Every `folo` command, `--json`, exit codes, dataset and world-model tools |
 | [LABELING](LABELING.md) | Unlabeled images to a dataset with Claude Code, Codex or Antigravity |

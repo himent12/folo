@@ -108,7 +108,9 @@ export async function generate({ write }: { write: boolean }): Promise<Generated
 function docMain(m: MarkdownIt, page: Page, prev?: Page, next?: Page): string {
   const tokens = page.parsed.tokens, h1 = tokens.findIndex((t) => t.type === 'heading_open' && t.tag === 'h1');
   const titleHtml = m.renderer.renderInline(tokens[h1 + 1].children ?? [], m.options, {});
-  const body = m.renderer.render(withoutTitle(tokens), m.options, {}), tocItems = toc(page.parsed.headings);
+  // The README's pre-title wordmark and navigation are for GitHub. Keep them in the raw Markdown.
+  const content = page.src === 'README.md' ? tokens.slice(h1 + 3) : withoutTitle(tokens);
+  const body = m.renderer.render(content, m.options, {}), tocItems = toc(page.parsed.headings);
   const pager = (p: Page | undefined, dir: 'prev' | 'next') => p
     ? `<a class="pager-${dir}" href="${relUrl(page.slug, p.slug)}" rel="${dir}"><span class="pager-dir">${dir === 'prev' ? `${ICONS.arrowLeft} Previous` : `Next ${ICONS.arrowRight}`}</span><span class="pager-label">${escapeHtml(p.label)}</span></a>`
     : '<span></span>';

@@ -27,7 +27,7 @@ FOLO-Omni gets four frames and an estimate of how the camera car moves over the 
 
 ## Quickstart
 
-Install the CLI with [stable Rust](https://rustup.rs/) on Linux, macOS or Windows.
+[Try your own image in the browser](https://getfolo.net/#detector) or install the CLI with [stable Rust](https://rustup.rs/) on Linux, macOS or Windows.
 
 ```sh
 git clone https://github.com/himent12/folo

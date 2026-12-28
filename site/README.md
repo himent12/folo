@@ -1,7 +1,8 @@
 # FOLO docs site
 
 The static documentation site builds from the repository’s Markdown. [HOME.md](../docs/HOME.md) supplies the
-landing page. The [root README](../README.md) appears under **Overview** at `overview/`. Build and serve it locally.
+landing page. The [root README](../README.md) appears under **Overview** at `overview/`. The wordmark and links
+above its title appear only on GitHub and in the raw Markdown. Build and serve the site locally.
 
 ```sh
 cd site
@@ -85,7 +86,7 @@ The link to the full [methodology](../docs/BENCHMARKS.md#current-detector-downlo
 ```
 scripts/standalone.ts   export the comparison to a self-contained HTML file
 scripts/detectors.ts  compact detector scores, costs and CPU timing summaries at build time
-scripts/check-detectors.ts  exercise all score/cost pairs, controls, SVG, CSV and fallback without a server
+scripts/check-detectors.ts  exercise the detector comparison, exports, fallback and Overview at six widths
 src/detectors.ts      comparison controls, sorting, reference deltas and CSV export
 src/figure.ts         self-contained SVG export of the selected comparison and its values
 src/scatter.ts        responsive plot with directly labeled models
