@@ -528,6 +528,75 @@ fn temporal_detect_split_plans_interleaved_anticipate_and_mode_switch_no_evictio
 }
 
 #[test]
+fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
+    let Some(dev) = gpu() else { return };
+    let _guard = gpu_plan_lock();
+    let frames = test_frames(96, 64, 8);
+    let nms = nms_conf_iou(0.25, 0.45);
+    for context_len in [1, 3] {
+        let cfg = tiny_disc_cfg([96, 64], 3, context_len, 4)
+            .with_latent(4, 4)
+            .with_pixel_perception(true)
+            .with_spd_stem(true)
+            .with_memory_channels(8);
+        let base = new_model(cfg, 983);
+        boost_cls_bias(&base, 1.2);
+        let make = || {
+            let vae = WorldVae::new(
+                WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
+                &mut Rng::seed(984),
+            )
+            .unwrap();
+            let model =
+                LatentOmniModel::new(clone_eval_on(&base, dev, DType::F32), to_dev_eval(vae, dev)).unwrap();
+            td_eng(model, &nms, DEFAULT_IOU_FUSION_ALPHA)
+        };
+        let (mut planned, mut eager) = (make(), make());
+        eager.set_plans_enabled(false);
+        for eng in [&mut planned, &mut eager] {
+            eng.reset(&frames[0], 19).unwrap();
+        }
+        for (i, frame) in frames.iter().enumerate().skip(1) {
+            let action = (i % 2 == 1).then_some(Action::Discrete((i % 4) as u32));
+            // Skip one speculative pass, forcing a null transition on the next observation.
+            planned.set_emit_anticipated(i != 5);
+            eager.set_emit_anticipated(i != 5);
+            let a = planned.detect_next(frame, action.as_ref()).unwrap();
+            let b = eager.detect_next(frame, action.as_ref()).unwrap();
+            assert!(!a.detections.is_empty() && a.used_prior);
+            assert_eq!(a.anticipated_detections.is_empty(), i == 5);
+            assert_temporal_dets(&a, &b, 1e-4, 1e-3, "pixel perception");
+            assert_eq!((a.frame_index, a.used_prior), (b.frame_index, b.used_prior));
+            assert_eq!((a.reward, a.done_prob), (b.reward, b.done_prob));
+            let (p, e) = (planned.rollout_state(), eager.rollout_state());
+            assert_eq!((p.step, p.philox_counter), (e.step, e.philox_counter));
+            assert_eq!(p.context.dims(), &[1, 4 * context_len, 16, 24]);
+            assert_bits_eq(&p.context, &e.context, "VAE context");
+            assert_eq!(
+                p.action_history.to_device(Device::Cpu).unwrap().to_vec::<u32>().unwrap(),
+                e.action_history.to_device(Device::Cpu).unwrap().to_vec::<u32>().unwrap()
+            );
+            assert_bits_eq(p.memory.as_ref().unwrap(), e.memory.as_ref().unwrap(), "live memory");
+            if context_len > 1 {
+                assert_bits_eq(planned.latest_prev_n3().unwrap(), eager.latest_prev_n3().unwrap(), "RGB n3");
+            }
+        }
+        assert!(
+            planned.plan_replays() > 0 && planned.dynamics_plan_replays() > 0,
+            "expected split replays, refusal={:?}",
+            planned.plan_refusal()
+        );
+
+        // A bad scoring configuration must still go through head validation and leave state intact.
+        let step = planned.rollout_state().step;
+        planned.set_nms_config(NmsConfig { iou_rank_blend: 0.5, ..nms.clone() });
+        let err = planned.detect_next(&frames[0], None).unwrap_err();
+        assert!(err.to_string().contains("iou_rank_blend"), "{err}");
+        assert_eq!(planned.rollout_state().step, step);
+    }
+}
+
+#[test]
 fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();

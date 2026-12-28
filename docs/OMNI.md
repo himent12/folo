@@ -1171,6 +1171,18 @@ projection (**319.3 FPS** F16 with `fusion=ON, ant=ON`), `set_emit_anticipated(b
 speculative null-action next-frame decoding (**464.4 FPS** F16 with `rd=OFF`), plus O(1)-forked multi-step
 `anticipate(&actions)` returning `Vec<AnticipatedStep>` without mutating live stream state.
 
+With `pixel_perception = true`, the GPU streaming path normalizes each observed frame once. The d4 VAE
+encodes it before plan replay. The detection plan reads the same RGB tensor for the perception encoder
+and rolls only the VAE latents into the context. A one-frame context keeps the new latent directly.
+Resets, scene cuts, reliability gating, ranking options and unsupported candidate decoding still use eager
+execution for these models.
+
+Run `cargo bench -p folo-omni --bench temporal_stream` to compare eager and planned `detect_next`
+on seeded Arena sequences at 256×256 and 512×288. The benchmark alternates action inputs with passive
+observations, checks detections and final state before timing, then reports median milliseconds per frame
+over nine pairs of runs in alternating order. Each run skips four warmup frames and times the next 24.
+The seeded weights exercise inference and do not measure trained detection accuracy.
+
 Both `TemporalDetectEngine` and `OmniReflexRunner` also support an opt-in streaming scene-cut auto-reset guard via
 `with_scene_cut_guard(SceneCutGuardConfig::recommended())` / `set_scene_cut_guard(...)` (disabled by default, skipping
 pixel reads and heap allocations for bit-identical outputs). Powered by `StreamCutGuard`

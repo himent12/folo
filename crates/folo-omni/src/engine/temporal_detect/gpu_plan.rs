@@ -30,7 +30,8 @@ use crate::model::{FuturePyramid, PreparedObjectPrior};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
-    canonical_f32_bits, done_prob_from_logits, ensure_tight_dense, fuse_neck_in_plan, memory_dtype,
+    canonical_f32_bits, done_prob_from_logits, encode_neg_one_batch_via_codec, ensure_tight_dense,
+    fuse_neck_in_plan, memory_dtype, normalize_single_frame,
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
@@ -124,28 +125,35 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action_tensor: Option<&Tensor>,
     ) -> Result<Option<TemporalDetectOutput>> {
-        // `pixel_perception` takes both full-res RGB and VAE latents; route through the eager
-        // codec-aware path (plan caching for dual RGB+latent inputs is left as a follow-up).
-        if self.rollout.omni_model().config().pixel_perception {
-            return Ok(None);
-        }
+        const CALLER: &str = "TemporalDetectEngine::detect_next";
         let device = self.rollout.device();
         let dtype = self.rollout.dtype();
         let Some(gpu_ctx) = folo_gpu::context_for(device) else {
             return Ok(None);
         };
 
-        let is_pixel_identity = self.rollout.model().codec().is_pixel_identity();
-        let Some(frame_input) = upload_or_encode_frame_gpu(
-            self.rollout.model(),
-            frame,
-            is_pixel_identity,
-            device,
-            dtype,
-            "TemporalDetectEngine::detect_next",
-        )?
-        else {
-            return Ok(None);
+        let model = self.rollout.model();
+        let is_pixel_identity = model.codec().is_pixel_identity();
+        let (frame_input, perception_rgb) = if model.omni_model().config().pixel_perception {
+            // Keep head validation for ranking options and eager abstention/feedback ordering.
+            if self.nms.iou_rank_blend != 0.0
+                || self.nms.rank_table.is_some()
+                || self.reliability_policy.enabled
+            {
+                return Ok(None);
+            }
+            // The codec runs once outside the replay, just as for latent-only detection. Keep
+            // its exact normalized input for the RGB encoder instead of uploading it again.
+            let rgb = normalize_single_frame(model, frame, device, dtype, CALLER)?;
+            let latent = encode_neg_one_batch_via_codec(model, &rgb, 1, device, dtype, CALLER)?;
+            (latent, Some(rgb))
+        } else {
+            let Some(input) =
+                upload_or_encode_frame_gpu(model, frame, is_pixel_identity, device, dtype, CALLER)?
+            else {
+                return Ok(None);
+            };
+            (input, None)
         };
 
         let _ng = no_grad();
@@ -359,8 +367,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let active_prior_ref = action_prior
                 .as_ref()
                 .or_else(|| use_pending_prior_in.then_some(self.pending_prior.as_ref()).flatten());
-            let mut d_inputs: Vec<&Tensor> = Vec::with_capacity(7);
+            let mut d_inputs: Vec<&Tensor> = Vec::with_capacity(8);
             d_inputs.extend([&frame_input, &prev_state.context]);
+            let rgb_idx = push_opt_input(&mut d_inputs, perception_rgb.as_ref());
             let active_prior_idxs = active_prior_ref.map(|pp| {
                 (
                     push_opt_input(&mut d_inputs, Some(&pp.f3)).expect("f3"),
@@ -385,6 +394,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 emit_no_prior_obs,
                 crate::model::fused_omni_ops_enabled(),
                 det.strides.len() == 4,
+                rgb_idx.is_some(),
             ]);
             let detect_key: DetectPlanKey = [
                 detect_flags,
@@ -411,7 +421,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                         ins[0].clone()
                     };
                     let prev_ctx = ins[1];
-                    let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &frame_latent)?;
+                    let perception = rgb_idx.map_or(&frame_latent, |i| ins[i]);
+                    let (neck_raw, scene_vec) = encode_neck_and_scene(omni, perception)?;
                     let prior_fp = active_prior_idxs.map(|(i3, i4, i5)| FuturePyramid {
                         f3: ins[i3].clone(),
                         f4: ins[i4].clone(),
