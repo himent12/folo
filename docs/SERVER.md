@@ -140,6 +140,9 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   `cache/eval/`), derived `/weights?format=…` exports serialize per `(model, variant)` (with versioned cache keys and
   verified `folo.coco_fit` propagation on `f16` exports for both v1 and v2 models), and `GET /api/models`,
   `GET /api/models/{id}` and `GET /api/models/{id}/eval` support conditional weak-`ETag` (`304` / `412`) caching.
+- `POST /api/predict` and `POST /api/label/jobs/{id}/images` accept multipart requests up to 64 MiB.
+  Both handlers consume each buffered `image` field as a `Vec<u8>`. This lets `Bytes` reuse the field's
+  allocation when uniquely owned and copy when necessary. Label metadata has a separate 4 MiB limit.
 - `/predict`, `/val`, and `/models/{id}/profile` (`routes/infer.rs`) share centralized checkpoint-aware preset
   resolution (`folo_vision::preset::resolve_inference` via `InferenceSpec`), keeping a single-flight LRU of loaded,
   fused `Predictor`s (`engine.rs`, `PREDICTOR_CACHE` models). `/api/health` and `/api/system` advertise

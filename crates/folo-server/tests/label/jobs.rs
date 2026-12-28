@@ -63,6 +63,27 @@ async fn conditional_job_edits_compare_only_supplied_fields_and_commit_together(
 }
 
 #[tokio::test]
+async fn fragmented_images_keep_upload_order_bytes_and_named_metadata() {
+    let t = TestDir::new("label-fragmented");
+    let f = fixture(&t.join("home"), vec![]);
+    let job = f.job_with_images(0).await;
+    let uri = format!("/api/label/jobs/{}/images", job.id);
+    let files = [("b.png", png(1, 64, 48)), ("a.png", png(2, 48, 64))];
+    let request = |meta: &str| crate::image_upload(&uri, &files, "image/png", &[("meta", meta)]);
+    let bad = crate::common::fragmented(request(r#"[{"file":"missing.png"}]"#)).await;
+    f.app.err(bad, 400, "invalid_body").await;
+    let req = crate::common::fragmented(request(r#"[{"file":"a.png","boxes":[]}]"#)).await;
+    let result: LabelImagesAdded = f.app.ok(req).await;
+    assert_eq!(result.added.len(), 2);
+    assert_eq!(result.added[0].status, LabelImageStatus::Pending);
+    assert_eq!(result.added[1].status, LabelImageStatus::Labeled);
+    for (image, (name, original)) in result.added.iter().zip(files) {
+        assert_eq!(image.file, name);
+        assert_eq!(f.app.bytes(&format!("{uri}/{}", image.id)).await.1, original);
+    }
+}
+
+#[tokio::test]
 async fn upload_label_review_and_make_a_dataset() {
     let t = TestDir::new("label-flow");
     let home = t.join("home");

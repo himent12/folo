@@ -167,7 +167,7 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
     while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "image" {
-            image = Some(field.bytes().await.map_err(|e| Error::multipart("image", e))?.to_vec());
+            image = Some(field.bytes().await.map_err(|e| Error::multipart("image", e))?.into());
             continue;
         }
         let text = field.text().await.map_err(|e| Error::multipart(&name, e))?;

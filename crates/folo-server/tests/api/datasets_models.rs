@@ -303,7 +303,16 @@ async fn predict_json_and_multipart() {
         (1280, 720, false, 1, &up.boxes[0])
     );
 
+    // The last image wins, even when the fields span multiple body frames.
+    let repeated = multipart(
+        "/api/predict",
+        &[("model_id", &model.id), ("conf", "0.1"), ("max_det", "300")],
+        &[("image", "first.jpg", None, b"invalid"), ("image", "last.jpg", Some("image/jpeg"), &jpg)],
+    );
+    assert_eq!(c.ok::<PredictResponse>(super::common::fragmented(repeated).await).await, up);
+
     for (r, s, code) in [
+        (mp(b"", "300"), 400, "invalid_body"),
         (mp(b"not an image", "300"), 422, "image_decode_failed"),
         (
             post_req(
