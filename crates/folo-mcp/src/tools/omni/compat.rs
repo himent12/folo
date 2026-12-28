@@ -18,36 +18,17 @@ use crate::types::*;
 struct Issues(Vec<OmniCompatIssue>);
 
 impl Issues {
-    fn push(
-        &mut self,
-        severity: CompatSeverity,
-        category: &str,
-        msg: impl Into<String>,
-        hint: impl Into<String>,
-    ) {
-        self.0.push(OmniCompatIssue {
-            severity,
-            category: category.into(),
-            message: short(&msg.into(), 400),
-            fix_hint: short(&hint.into(), 300),
-        });
-    }
-    fn err(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) {
-        self.push(CompatSeverity::Error, cat, msg, hint);
-    }
-    fn warn(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) {
-        self.push(CompatSeverity::Warning, cat, msg, hint);
-    }
-    fn info(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) {
-        self.push(CompatSeverity::Info, cat, msg, hint);
-    }
-    fn count(&self, sev: CompatSeverity) -> u32 {
-        self.0.iter().filter(|i| i.severity == sev).count() as u32
+    crate::delegate_methods! {
+        fn push(&mut self, severity: CompatSeverity, category: &str, msg: impl Into<String>, hint: impl Into<String>) => self.0.push(OmniCompatIssue { severity, category: category.into(), message: short(&msg.into(), 400), fix_hint: short(&hint.into(), 300) });
+        fn err(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) => self.push(CompatSeverity::Error, cat, msg, hint);
+        fn warn(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) => self.push(CompatSeverity::Warning, cat, msg, hint);
+        fn info(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) => self.push(CompatSeverity::Info, cat, msg, hint);
+        fn count(&self, sev: CompatSeverity) -> u32 => self.0.iter().filter(|i| i.severity == sev).count() as u32;
     }
 }
 
-fn more_suffix(total: usize) -> String {
-    if total > 1 { format!(" (+{} more)", total - 1) } else { String::new() }
+crate::delegate_methods! {
+    fn more_suffix(total: usize) -> String => if total > 1 { format!(" (+{} more)", total - 1) } else { String::new() };
 }
 
 fn check_action_compat(meta: &OmniWeightsMeta, ds: &InspectedWorld, issues: &mut Issues) -> bool {
@@ -202,14 +183,14 @@ fn check_boxes_and_classes(
     let mut presence = OmniBoxSidecarPresence { train: false, val: false, test: false };
     let (mut loaded, mut ok) = (Vec::new(), true);
 
-    for (name, split) in [("train", &ds.train), ("val", &ds.val), ("test", &ds.test)] {
+    for (name, split, slot) in [
+        ("train", &ds.train, &mut presence.train),
+        ("val", &ds.val, &mut presence.val),
+        ("test", &ds.test, &mut presence.test),
+    ] {
         match &split.sidecar {
             Ok(Some(sidecar)) => {
-                match name {
-                    "train" => presence.train = true,
-                    "val" => presence.val = true,
-                    _ => presence.test = true,
-                }
+                *slot = true;
                 ok &= validate_sidecar_alignment(name, split, sidecar, name == "train", issues);
                 loaded.push((name, sidecar.classes.clone()));
             }
@@ -474,12 +455,10 @@ pub(super) fn build_compat_result(
         WorldStorage::Packed => "packed",
         WorldStorage::Frames => "frames",
     };
-    let (model_path, dataset_path) =
-        (folo_api::json::path(&header.resolved_path), folo_api::json::path(&ds.root));
     Ok(CheckOmniDatasetCompatResult {
         compatible: error_count == 0,
-        model_path,
-        dataset_path,
+        model_path: folo_api::json::path(&header.resolved_path),
+        dataset_path: folo_api::json::path(&ds.root),
         model: OmniCompatModelSummary {
             scale: m.scale.as_str().into(),
             image_size: model_res,
@@ -493,11 +472,8 @@ pub(super) fn build_compat_result(
         },
         dataset: crate::map_fields!(ds.manifest => OmniCompatDatasetSummary {
             has_rewards, has_dones, fps;
-            environment: ds.manifest.environment.clone(),
-            storage: storage.into(),
-            resolution: ds_res,
-            action_space: summarize_action_space(&ds.manifest.action_space),
-            episodes, box_sidecars, box_classes,
+            environment: ds.manifest.environment.clone(), storage: storage.into(), resolution: ds_res,
+            action_space: summarize_action_space(&ds.manifest.action_space), episodes, box_sidecars, box_classes,
         }),
         checks: OmniCompatChecks {
             action_space_ok,

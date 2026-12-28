@@ -14,13 +14,12 @@ use crate::{data_dir, default_data_dir, serve_lock};
 /// The web app folder used when `--web-dir` is not given and nothing is embedded.
 pub(crate) const DEFAULT_WEB_DIR: &str = "web/dist";
 
-/// Resolves the static Studio source: explicit `--web-dir`, else embedded Studio, else `web/dist`.
-pub(crate) fn resolve_web(web_dir: Option<PathBuf>) -> WebSource {
-    match web_dir {
-        Some(dir) => WebSource::Dir(dir),
-        None if folo_server::web::embedded().is_some() => WebSource::Embedded,
-        None => WebSource::Dir(PathBuf::from(DEFAULT_WEB_DIR)),
-    }
+delegate_methods! {
+    /// Resolves the static Studio source: explicit `--web-dir`, else embedded Studio, else `web/dist`.
+    pub(crate) fn resolve_web(web_dir: Option<PathBuf>) -> WebSource => match web_dir { Some(dir) => WebSource::Dir(dir), None if folo_server::web::embedded().is_some() => WebSource::Embedded, None => WebSource::Dir(PathBuf::from(DEFAULT_WEB_DIR)) };
+    /// Acquiring the data dir's lock failed with an OS error.
+    pub(crate) fn data_dir_lock_failed(dir: &Path, e: std::io::Error) -> CliError => CliError::new(ExitCode::Runtime, "data_dir_lock_failed", format!("could not lock {}: {e}", folo_api::json::path(dir.join("serve.lock")))).hint("the data dir must be writable and support file locks; pass another --data-dir");
+    fn host_lookup_failed(host: &str, port: u16, e: std::io::Error) -> CliError => CliError::new(ExitCode::Runtime, "bind_failed", format!("could not bind {host}:{port}: {e}")).hint("could not resolve --host; pass an IP address or resolvable hostname (e.g. 127.0.0.1 or 0.0.0.0)");
 }
 
 pub(crate) fn init_tracing() {
@@ -232,17 +231,10 @@ impl ListenUrls {
         token: bool,
     ) -> serde_json::Value {
         json!({
-            "event": "listening",
-            "url": self.url,
-            "bind": self.bind,
-            "api": format!("{}/api", self.url),
-            "mock": mock,
-            "web_source": if web_dir.is_some() { "dir" } else { "embedded" },
-            "web_dir": web_dir.map(crate::output::record_path),
-            "web_ready": web_ready,
-            "data_dir": (!mock).then(|| crate::output::record_path(data_dir)),
-            "token": token,
-            "tls": self.tls,
+            "event": "listening", "url": self.url, "bind": self.bind, "api": format!("{}/api", self.url),
+            "mock": mock, "web_source": if web_dir.is_some() { "dir" } else { "embedded" },
+            "web_dir": web_dir.map(crate::output::record_path), "web_ready": web_ready,
+            "data_dir": (!mock).then(|| crate::output::record_path(data_dir)), "token": token, "tls": self.tls,
         })
     }
 }
@@ -259,19 +251,6 @@ pub(crate) fn data_dir_in_use(dir: &Path, url: Option<&str>) -> CliError {
         format!("another FOLO process is using {}", folo_api::json::path(dir)),
     )
     .hint(hint)
-}
-
-/// Acquiring the data dir's lock failed with an OS error.
-pub(crate) fn data_dir_lock_failed(dir: &Path, e: std::io::Error) -> CliError {
-    let lock = folo_api::json::path(dir.join("serve.lock"));
-    CliError::new(ExitCode::Runtime, "data_dir_lock_failed", format!("could not lock {lock}: {e}"))
-        .hint("the data dir must be writable and support file locks; pass another --data-dir")
-}
-
-fn host_lookup_failed(host: &str, port: u16, e: std::io::Error) -> CliError {
-    CliError::new(ExitCode::Runtime, "bind_failed", format!("could not bind {host}:{port}: {e}")).hint(
-        "could not resolve --host; pass an IP address or resolvable hostname (e.g. 127.0.0.1 or 0.0.0.0)",
-    )
 }
 
 fn bind_failed(host: &str, port: u16, e: std::io::Error) -> CliError {

@@ -41,8 +41,19 @@ use crate::output::{CliError, ExitCode, Out, record_path};
 const TC_F16_NOTE: &str =
     "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them";
 
-pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
-    engine_error(command, e.into())
+delegate_methods! {
+    pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError => engine_error(command, e.into());
+    pub(super) fn class_name(classes: &[String], class: u32) -> String => classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string());
+    pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError => CliError::new(ExitCode::Usage, "invalid_config", message).hint(format!("see `folo describe {command} --json` for the accepted ranges"));
+    pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> => bounds::UNIT_INTERVAL.contains_f64(f64::from(v)).then_some(()).ok_or_else(|| invalid_config(command, format!("{flag} must be in 0..=1, got {v}")));
+    pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> => bounds::POSITIVE_INT.contains_u64(v).then_some(()).ok_or_else(|| invalid_config(command, format!("{flag} must be at least 1")));
+    /// Check the inference canvas side and name the offending flag in a usage error.
+    pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> => bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)).then_some(()).ok_or_else(|| usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)));
+    pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> => bounds::UNIT_INTERVAL.contains_f64(f64::from(v)).then_some(()).ok_or_else(|| usage_err(format!("--fusion-iou must be in 0..=1, got {v}")));
+    pub(super) fn precision_of(model: &Detector) -> &'static str => if model.int8().is_some() { "int8" } else if model.dtype() == Precision::F16.dtype() { Precision::F16.as_str() } else { Precision::F32.as_str() };
+    pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool => explicit.iter().any(|s| s == id);
+    fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> => if auto_size && batch != 1 { Err(invalid_config(command, "--auto-size requires --batch 1")) } else { Ok(()) };
+    fn check_val_views(args: &ValArgs) -> Result<(), CliError> => { check_paired_size("val", args.imgsz, args.paired_imgsz)?; check_auto_batch("val", args.auto_size, args.batch) };
 }
 
 /// A weights file that cannot be read: `invalid_weights` saying what the file is not.
@@ -58,29 +69,6 @@ pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> Cl
         );
     }
     err
-}
-
-pub(super) fn class_name(classes: &[String], class: u32) -> String {
-    classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
-}
-
-pub(super) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
-}
-
-pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> {
-    if bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
-        return Ok(());
-    }
-    Err(invalid_config(command, format!("{flag} must be in 0..=1, got {v}")))
-}
-
-pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> {
-    if bounds::POSITIVE_INT.contains_u64(v) {
-        return Ok(());
-    }
-    Err(invalid_config(command, format!("{flag} must be at least 1")))
 }
 
 /// Prints the human-readable mAP/P/R table shared by `folo val` and `folo train` summaries.
@@ -106,12 +94,7 @@ pub(crate) fn print_metrics_table(
     }
 }
 
-pub(super) fn ensure_parent(path: &Path) -> std::io::Result<()> {
-    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => std::fs::create_dir_all(parent),
-        None => Ok(()),
-    }
-}
+pub(super) use crate::output_file::ensure_parent;
 
 /// Atomically writes `bytes` to `dst` through a unique short-named sibling temp file (`sync_all` + `rename_over`).
 pub(super) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -233,31 +216,6 @@ fn int8_kernel_note(
         )
     };
     Some(format!("note: --precision int8: using {} kernel ({why}); {tail}", simd.int8_kernel))
-}
-
-pub(super) fn precision_of(model: &Detector) -> &'static str {
-    if model.int8().is_some() {
-        "int8"
-    } else if model.dtype() == Precision::F16.dtype() {
-        Precision::F16.as_str()
-    } else {
-        Precision::F32.as_str()
-    }
-}
-
-/// Check the inference canvas side and name the offending flag in a usage error.
-pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> {
-    if bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {
-        return Ok(());
-    }
-    Err(usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX)))
-}
-
-pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> {
-    if bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
-        return Ok(());
-    }
-    Err(usage_err(format!("--fusion-iou must be in 0..=1, got {v}")))
 }
 
 pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32) -> Result<(), CliError> {
@@ -420,14 +378,9 @@ struct ViewCounts {
 }
 
 impl Views {
-    fn mode(&self, fallback: MultiViewMode) -> MultiViewMode {
-        if self.pyramid.is_some() {
-            MultiViewMode::Pyramid
-        } else if self.paired.is_some() {
-            MultiViewMode::Paired
-        } else {
-            fallback
-        }
+    delegate_methods! {
+        fn mode(&self, fallback: MultiViewMode) -> MultiViewMode => if self.pyramid.is_some() { MultiViewMode::Pyramid } else if self.paired.is_some() { MultiViewMode::Paired } else { fallback };
+        fn override_size(&self, model: &Detector) -> Result<Option<u32>, folo_vision::Error> => if self.auto_size { model.max_auto_size().map(Some) } else { Ok(self.pyramid.map(|s| s[0])) };
     }
 
     fn shape(&self, mut shape: String, rect: bool) -> String {
@@ -446,10 +399,6 @@ impl Views {
             shape.push_str(" tta-hflip");
         }
         shape
-    }
-
-    fn override_size(&self, model: &Detector) -> Result<Option<u32>, folo_vision::Error> {
-        if self.auto_size { model.max_auto_size().map(Some) } else { Ok(self.pyramid.map(|s| s[0])) }
     }
 
     fn report(
@@ -496,18 +445,19 @@ impl Views {
         }
         if self.tta_hflip {
             record["tta_hflip"] = json!(true);
-            let note = if self.pyramid.is_some() {
-                if self.adaptive_pair {
-                    "horizontal-flip TTA enabled (4 views: adaptive 2 scales × 2 flips)"
-                } else if self.adaptive_pyramid {
+            let note = match (
+                self.pyramid.is_some(),
+                self.adaptive_pair,
+                self.adaptive_pyramid,
+                self.paired.is_some(),
+            ) {
+                (true, true, _, _) => "horizontal-flip TTA enabled (4 views: adaptive 2 scales × 2 flips)",
+                (true, false, true, _) => {
                     "horizontal-flip TTA enabled (6–8 views: adaptive 3–4 scales × 2 flips)"
-                } else {
-                    "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)"
                 }
-            } else if self.paired.is_some() {
-                "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)"
-            } else {
-                "horizontal-flip TTA enabled (2 views: original + mirrored)"
+                (true, false, false, _) => "horizontal-flip TTA enabled (8 views: 4 scales × 2 flips)",
+                (false, _, _, true) => "horizontal-flip TTA enabled (4 views: 2 scales × 2 flips)",
+                (false, _, _, false) => "horizontal-flip TTA enabled (2 views: original + mirrored)",
             };
             say(note.into());
         }
@@ -590,22 +540,6 @@ fn report_auto_size(
     }
 }
 
-pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
-    explicit.iter().any(|s| s == id)
-}
-
-fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> {
-    if auto_size && batch != 1 {
-        return Err(invalid_config(command, "--auto-size requires --batch 1"));
-    }
-    Ok(())
-}
-
-fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
-    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
-    check_auto_batch("val", args.auto_size, args.batch)
-}
-
 /// Validates shared `ValArgs` / `PredictArgs` fields and builds `(Views, PresetOverrides)`.
 macro_rules! prepare_common_infer {
     ($cmd:expr, $a:expr, $imgsz_bounds:expr, $rect_override:expr, $check_views:path) => {{
@@ -673,8 +607,11 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let diag_settings = diag::check_diag_args(&args)?;
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
-    thresholds::check_table_output_collisions("--rank-table", args.rank_table.as_deref(), save_th, save_js)?;
-    thresholds::check_table_output_collisions("--edge-table", args.edge_table.as_deref(), save_th, save_js)?;
+    for (flag, path) in
+        [("--rank-table", args.rank_table.as_deref()), ("--edge-table", args.edge_table.as_deref())]
+    {
+        thresholds::check_table_output_collisions(flag, path, save_th, save_js)?;
+    }
     let resolved_model = crate::weights::resolve(&args.model)?;
     if resolved_model != args.model {
         thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
@@ -857,17 +794,12 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     ));
     let at = m.best_f1_conf.map_or(String::new(), |c| format!("  (P and R at conf {c:.3}, the best F1)"));
     print_metrics_table(out, &at, Some(&m), &m.per_class, names);
-    for line in thresholds::human_val_lines(cal, names, save_th) {
-        out.human(line);
-    }
+    out.human_lines(thresholds::human_val_lines(cal, names, save_th));
     if let Some(text) = coco_text {
-        out.human("COCOeval (pycocotools-exact, original-image boxes):");
-        out.human(text.trim_end());
+        out.human_lines(["COCOeval (pycocotools-exact, original-image boxes):", text.trim_end()]);
     }
     if let Some(d) = diag_out {
-        for line in diag::human_lines(&d) {
-            out.human(line);
-        }
+        out.human_lines(diag::human_lines(&d));
     }
     Ok(())
 }

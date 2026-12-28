@@ -82,15 +82,17 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
         "has_ema": has_ema, "bytes": bytes, "params": params, "version": cm.version,
         "created": cm.created, "metrics": cm.metrics,
     }));
-    out.human(format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()));
-    out.human(format!(
-        "  frame    {}x{}   context {}   solver {} ({} steps)",
-        meta.model.image_size[0],
-        meta.model.image_size[1],
-        meta.model.context_len,
-        solver_name(meta.default_solver),
-        meta.default_denoise_steps,
-    ));
+    out.human_lines([
+        format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()),
+        format!(
+            "  frame    {}x{}   context {}   solver {} ({} steps)",
+            meta.model.image_size[0],
+            meta.model.image_size[1],
+            meta.model.context_len,
+            solver_name(meta.default_solver),
+            meta.default_denoise_steps
+        ),
+    ]);
     if meta.model.latent_space || meta.model.memory_channels > 0 {
         out.human(format!(
             "  arch     latent {} ({}ch)   memory {}ch",
@@ -99,13 +101,15 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
             meta.model.memory_channels,
         ));
     }
-    out.human(format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)));
-    out.human(format!(
-        "  heads    reward/done {}   ema {}   params {}   size {}",
-        if meta.model.predict_reward_done { "on" } else { "off" },
-        if has_ema { "yes" } else { "no" },
-        params,
-        format_bytes(bytes),
-    ));
+    out.human_lines([
+        format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)),
+        format!(
+            "  heads    reward/done {}   ema {}   params {}   size {}",
+            if meta.model.predict_reward_done { "on" } else { "off" },
+            if has_ema { "yes" } else { "no" },
+            params,
+            format_bytes(bytes)
+        ),
+    ]);
     Ok(())
 }

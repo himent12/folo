@@ -45,9 +45,11 @@ impl<R: Read> MjpegParser<R> {
         }
     }
 
-    #[inline]
-    fn avail(&self) -> &[u8] {
-        &self.buf[self.pos..]
+    delegate_methods! {
+        #[inline] fn avail(&self) -> &[u8] => &self.buf[self.pos..];
+        fn stream_err(&self, msg: impl Into<String>) -> CliError => rt_err("stream_error", msg);
+        fn header_overflow(&self) -> CliError => self.stream_err(format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url));
+        fn too_large(&self, bytes: usize) -> CliError => rt_err("payload_too_large", format!("MJPEG frame from {} exceeds the {} byte limit (got at least {bytes} bytes)", self.safe_url, self.max_frame_bytes));
     }
 
     fn consume(&mut self, n: usize) {
@@ -59,14 +61,6 @@ impl<R: Read> MjpegParser<R> {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
-    }
-
-    fn stream_err(&self, msg: impl Into<String>) -> CliError {
-        rt_err("stream_error", msg)
-    }
-
-    fn header_overflow(&self) -> CliError {
-        self.stream_err(format!("MJPEG stream {} headers exceeded {MAX_HEADER_BYTES} bytes", self.safe_url))
     }
 
     fn push_payload(&self, payload: &mut Vec<u8>, slice: &[u8]) -> Result<(), CliError> {
@@ -271,16 +265,6 @@ impl<R: Read> MjpegParser<R> {
         }
     }
 
-    fn too_large(&self, bytes: usize) -> CliError {
-        rt_err(
-            "payload_too_large",
-            format!(
-                "MJPEG frame from {} exceeds the {} byte limit (got at least {bytes} bytes)",
-                self.safe_url, self.max_frame_bytes
-            ),
-        )
-    }
-
     /// Reads the next raw frame payload from the multipart stream, or `Ok(None)` on clean EOF.
     pub(super) fn next_frame_bytes(&mut self) -> Result<Option<Vec<u8>>, CliError> {
         if self.finished {
@@ -406,24 +390,9 @@ impl<R: Read> MjpegParser<R> {
     }
 }
 
-fn is_possible_boundary_tail(tail: &[u8]) -> bool {
-    if tail == b"-" {
-        return true;
-    }
-    let rest = tail.strip_prefix(b"--").unwrap_or(tail);
-    let lwsp = rest.strip_suffix(b"\r").unwrap_or(rest);
-    lwsp.iter().all(|&b| matches!(b, b' ' | b'\t'))
-}
-
-fn trim_lwsp(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.last() {
-        if b == b' ' || b == b'\t' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
+delegate_methods! {
+    fn is_possible_boundary_tail(tail: &[u8]) -> bool => tail == b"-" || tail.strip_prefix(b"--").unwrap_or(tail).strip_suffix(b"\r").unwrap_or_else(|| tail.strip_prefix(b"--").unwrap_or(tail)).iter().all(|&b| matches!(b, b' ' | b'\t'));
+    fn trim_lwsp(s: &[u8]) -> &[u8] => s.trim_ascii_end();
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

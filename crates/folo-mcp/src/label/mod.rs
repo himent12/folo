@@ -55,26 +55,12 @@ macro_rules! label_dispatch {
 }
 
 impl Labels {
-    fn via(&self) -> Result<Via<'_>, Error> {
-        Ok(match self {
-            Labels::Store(s) => Via::Here(s.labeler()?),
-            Labels::Local(l) => Via::Here(l),
-            Labels::Http(h) => Via::Http(h),
-        })
-    }
-
-    /// Whether the calls go to a `folo serve` (which reads image files on its machine).
-    pub fn is_remote(&self) -> bool {
-        matches!(self, Labels::Http(_))
-    }
-
-    /// `POST /api/label/jobs/{id}/dataset`: writes and registers the dataset (not on [`Labels::Local`]).
-    pub fn dataset(&self, id: &str, req: LabelDatasetRequest) -> Result<Dataset, Error> {
-        match self {
-            Labels::Store(s) => s.label_dataset(id, req),
-            Labels::Local(_) => Err(Error::internal("a dataset is registered through a store")),
-            Labels::Http(h) => h.post(&job_path(id, "/dataset")?, &req),
-        }
+    crate::delegate_methods! {
+        fn via(&self) -> Result<Via<'_>, Error> => Ok(match self { Labels::Store(s) => Via::Here(s.labeler()?), Labels::Local(l) => Via::Here(l), Labels::Http(h) => Via::Http(h) });
+        /// Whether the calls go to a `folo serve` (which reads image files on its machine).
+        pub fn is_remote(&self) -> bool => matches!(self, Labels::Http(_));
+        /// `POST /api/label/jobs/{id}/dataset`: writes and registers the dataset (not on [`Labels::Local`]).
+        pub fn dataset(&self, id: &str, req: LabelDatasetRequest) -> Result<Dataset, Error> => match self { Labels::Store(s) => s.label_dataset(id, req), Labels::Local(_) => Err(Error::internal("a dataset is registered through a store")), Labels::Http(h) => h.post(&job_path(id, "/dataset")?, &req) };
     }
 
     label_dispatch! {
@@ -156,14 +142,14 @@ impl Labels {
     }
 }
 
-/// Normalizes an absolute path for wire transport (`/` separators, no `\\?\` unless stripping breaks absoluteness).
-pub fn wire_path(p: &std::path::Path) -> String {
-    let shown = folo_api::json::path(p);
-    if std::path::Path::new(&shown).is_absolute() == p.is_absolute() {
-        shown
-    } else {
-        p.to_string_lossy().into_owned()
-    }
+crate::delegate_methods! {
+    /// Normalizes an absolute path for wire transport (`/` separators, no `\\?\` unless stripping breaks absoluteness).
+    pub fn wire_path(p: &std::path::Path) -> String => { let shown = folo_api::json::path(p); if std::path::Path::new(&shown).is_absolute() == p.is_absolute() { shown } else { p.to_string_lossy().into_owned() } };
+    /// Whether `p` is an absolute path on POSIX or Windows (`/…`, `\\…`, `C:/…`, `C:\…`).
+    pub fn looks_absolute(p: &str) -> bool => { let b = p.as_bytes(); p.starts_with('/') || p.starts_with(r"\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')) };
+    fn images_path(id: &str, status: Option<LabelImageStatus>, offset: u64, limit: u64) -> Result<String, Error> => { let mut path = job_path(id, &format!("/images?offset={offset}&limit={limit}"))?; push_opt(&mut path, "status", status.map(LabelImageStatus::as_str)); Ok(path) };
+    fn job_path(id: &str, rest: &str) -> Result<String, Error> => seg("label_job", "/label/jobs", id, rest);
+    fn image_path(id: &str, image_id: &str) -> Result<String, Error> => seg2("label_job", "/label/jobs", id, "/images", "image", image_id, "");
 }
 
 fn fast_offered(agents: &[LabelAgent], req: &StartLabeling) -> Result<(), Error> {
@@ -180,20 +166,6 @@ fn fast_offered(agents: &[LabelAgent], req: &StartLabeling) -> Result<(), Error>
          the Fast tier would run at the standard one); start without fast",
         req.agent.display_name()
     )))
-}
-
-/// Whether `p` is an absolute path on POSIX or Windows (`/…`, `\\…`, `C:/…`, `C:\…`).
-pub fn looks_absolute(p: &str) -> bool {
-    let b = p.as_bytes();
-    p.starts_with('/')
-        || p.starts_with(r"\\")
-        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\'))
-}
-
-fn images_path(id: &str, status: Option<LabelImageStatus>, offset: u64, limit: u64) -> Result<String, Error> {
-    let mut path = job_path(id, &format!("/images?offset={offset}&limit={limit}"))?;
-    push_opt(&mut path, "status", status.map(LabelImageStatus::as_str));
-    Ok(path)
 }
 
 #[cfg(not(test))]
@@ -223,14 +195,6 @@ fn filter_here(h: &HttpStore, id: &str, q: &LabelImageQuery) -> Result<LabelImag
         }
     }
     Ok(LabelImagePage { total, images })
-}
-
-fn job_path(id: &str, rest: &str) -> Result<String, Error> {
-    seg("label_job", "/label/jobs", id, rest)
-}
-
-fn image_path(id: &str, image_id: &str) -> Result<String, Error> {
-    seg2("label_job", "/label/jobs", id, "/images", "image", image_id, "")
 }
 
 #[cfg(test)]

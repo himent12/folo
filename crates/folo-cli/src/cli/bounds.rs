@@ -267,19 +267,23 @@ pub enum BoundValue {
     Float(f64),
 }
 
-impl BoundValue {
-    fn to_json(self) -> Value {
-        match self {
-            Self::Int(v) => json!(v),
-            Self::Float(v) => json!(v),
-        }
-    }
+/// Defines concise single-expression methods (preserving `self` hygiene).
+macro_rules! delegate_fn {
+    () => {};
+    ($(#[$meta:meta])* $vis:vis const fn $m:ident($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis const fn $m($($args)*) $(-> $r)? { $body }
+        delegate_fn! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m($($args)*) $(-> $r)? { $body }
+        delegate_fn! { $($rest)* }
+    };
+}
 
-    fn as_f64(self) -> f64 {
-        match self {
-            Self::Int(n) => n as f64,
-            Self::Float(f) => f,
-        }
+impl BoundValue {
+    delegate_fn! {
+        fn to_json(self) -> Value => match self { Self::Int(v) => json!(v), Self::Float(v) => json!(v) };
+        fn as_f64(self) -> f64 => match self { Self::Int(n) => n as f64, Self::Float(f) => f };
     }
 }
 
@@ -299,50 +303,20 @@ pub struct NumericBounds {
 }
 
 impl NumericBounds {
-    const fn new(
-        min: Option<BoundValue>,
-        max: Option<BoundValue>,
-        min_inclusive: bool,
-        max_inclusive: bool,
-        multiple_of: Option<u64>,
-    ) -> Self {
-        Self { min, max, min_inclusive, max_inclusive, multiple_of }
-    }
-
-    /// Inclusive integer range `[min..=max]`.
-    pub const fn int_range(min: u64, max: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, None)
-    }
-
-    /// Lower-bounded integer `[>= min]`.
-    pub const fn int_min(min: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), None, true, true, None)
-    }
-
-    /// Inclusive integer range `[min..=max]` restricted to multiples of `step`.
-    pub const fn int_range_multiple(min: u64, max: u64, step: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, Some(step))
-    }
-
-    /// Lower-bounded integer `[>= min]` restricted to multiples of `step`.
-    pub const fn int_min_multiple(min: u64, step: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), None, true, true, Some(step))
-    }
-
-    /// Floating-point range with configurable endpoint inclusivity.
-    pub const fn float_range(min: f64, min_inclusive: bool, max: f64, max_inclusive: bool) -> Self {
-        Self::new(
-            Some(BoundValue::Float(min)),
-            Some(BoundValue::Float(max)),
-            min_inclusive,
-            max_inclusive,
-            None,
-        )
-    }
-
-    /// Lower-bounded finite float `[>= min]` or `(> min)`.
-    pub const fn float_min(min: f64, min_inclusive: bool) -> Self {
-        Self::new(Some(BoundValue::Float(min)), None, min_inclusive, true, None)
+    delegate_fn! {
+        const fn new(min: Option<BoundValue>, max: Option<BoundValue>, min_inclusive: bool, max_inclusive: bool, multiple_of: Option<u64>) -> Self => Self { min, max, min_inclusive, max_inclusive, multiple_of };
+        /// Inclusive integer range `[min..=max]`.
+        pub const fn int_range(min: u64, max: u64) -> Self => Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, None);
+        /// Lower-bounded integer `[>= min]`.
+        pub const fn int_min(min: u64) -> Self => Self::new(Some(BoundValue::Int(min)), None, true, true, None);
+        /// Inclusive integer range `[min..=max]` restricted to multiples of `step`.
+        pub const fn int_range_multiple(min: u64, max: u64, step: u64) -> Self => Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, Some(step));
+        /// Lower-bounded integer `[>= min]` restricted to multiples of `step`.
+        pub const fn int_min_multiple(min: u64, step: u64) -> Self => Self::new(Some(BoundValue::Int(min)), None, true, true, Some(step));
+        /// Floating-point range with configurable endpoint inclusivity.
+        pub const fn float_range(min: f64, min_inclusive: bool, max: f64, max_inclusive: bool) -> Self => Self::new(Some(BoundValue::Float(min)), Some(BoundValue::Float(max)), min_inclusive, max_inclusive, None);
+        /// Lower-bounded finite float `[>= min]` or `(> min)`.
+        pub const fn float_min(min: f64, min_inclusive: bool) -> Self => Self::new(Some(BoundValue::Float(min)), None, min_inclusive, true, None);
     }
 
     /// Whether an unsigned integer value satisfies these bounds.
@@ -617,20 +591,10 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     },
     "folo rl generate" => { ["count"]: RL_ENV_COUNT },
     "folo rl train" => {
-        ["generate_envs"]: RL_ENV_COUNT,
-        ["iterations"]: TRAIN_EPOCHS,
-        ["episodes_per_env"]: RL_EPISODES_PER_ENV,
-        ["dyna_rounds"]: RL_DYNA_ROUNDS,
-        ["horizon"]: RL_HORIZON,
-        ["batch_size"]: RL_BATCH_SIZE,
-        ["adapt_epochs"]: RL_ADAPT_EPOCHS,
+        ["generate_envs"]: RL_ENV_COUNT, ["iterations"]: TRAIN_EPOCHS, ["episodes_per_env"]: RL_EPISODES_PER_ENV,
+        ["dyna_rounds"]: RL_DYNA_ROUNDS, ["horizon"]: RL_HORIZON, ["batch_size"]: RL_BATCH_SIZE, ["adapt_epochs"]: RL_ADAPT_EPOCHS,
     },
 };
-
-/// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.
-pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> {
-    ARG_BOUNDS.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map(|&(_, _, b)| b)
-}
 
 /// Peer arguments unconditionally required whenever an argument is supplied, keyed by `(command_path, arg_id)`.
 pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
@@ -702,23 +666,15 @@ pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
     "folo rl train" => { ["generate_envs"]: "4", ["spread"]: "curriculum" },
 };
 
-/// Looks up the peer argument ids required whenever `(cmd_path, arg_id)` is supplied on the command line.
-pub fn required_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] {
-    ARG_REQUIRES
-        .iter()
-        .chain(ARG_CLI_REQUIRES.iter())
-        .find(|&&(p, a, _)| p == cmd_path && a == arg_id)
-        .map_or(&[], |&(_, _, reqs)| reqs)
-}
-
-/// Looks up the disjunctive peer argument ids (at least one required) for `(cmd_path, arg_id)`.
-pub fn required_any_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] {
-    ARG_REQUIRES_ANY.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map_or(&[], |&(_, _, reqs)| reqs)
-}
-
-/// Looks up the effective default value for a conditional argument, if one is declared.
-pub fn effective_default(cmd_path: &str, arg_id: &str) -> Option<&'static str> {
-    ARG_EFFECTIVE_DEFAULTS.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map(|&(_, _, val)| val)
+delegate_fn! {
+    /// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.
+    pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> => ARG_BOUNDS.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map(|&(_, _, b)| b);
+    /// Looks up the peer argument ids required whenever `(cmd_path, arg_id)` is supplied on the command line.
+    pub fn required_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] => ARG_REQUIRES.iter().chain(ARG_CLI_REQUIRES.iter()).find(|&&(p, a, _)| p == cmd_path && a == arg_id).map_or(&[], |&(_, _, reqs)| reqs);
+    /// Looks up the disjunctive peer argument ids (at least one required) for `(cmd_path, arg_id)`.
+    pub fn required_any_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] => ARG_REQUIRES_ANY.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map_or(&[], |&(_, _, reqs)| reqs);
+    /// Looks up the effective default value for a conditional argument, if one is declared.
+    pub fn effective_default(cmd_path: &str, arg_id: &str) -> Option<&'static str> => ARG_EFFECTIVE_DEFAULTS.iter().find(|&&(p, a, _)| p == cmd_path && a == arg_id).map(|&(_, _, val)| val);
 }
 
 #[cfg(test)]

@@ -59,17 +59,9 @@ pub fn run(cmd: OmniCommand, out: Out) -> Result<(), CliError> {
 }
 
 impl<M: OmniModel + 'static> OmniModel for SharedWorldModel<M> {
-    fn omni_model(&self) -> &FoloOmniModel {
-        self.inner().omni_model()
-    }
-
-    fn detect_image(
-        &self,
-        image: &Image,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-    ) -> folo_omni::Result<Vec<Detection>> {
-        self.inner().detect_image(image, nms, iou_alpha)
+    delegate_methods! {
+        fn omni_model(&self) -> &FoloOmniModel => self.inner().omni_model();
+        fn detect_image(&self, image: &Image, nms: &NmsConfig, iou_alpha: f32) -> folo_omni::Result<Vec<Detection>> => self.inner().detect_image(image, nms, iou_alpha);
     }
 }
 
@@ -91,18 +83,22 @@ macro_rules! with_omni_model {
 }
 pub(super) use with_omni_model;
 
-/// Request tensor cores when enabled, then resolve the device for this command.
-pub(super) fn request_tc_and_device(cmd: &str, tensor_cores: bool, dev: &str) -> Result<Device, CliError> {
-    if tensor_cores {
-        folo_gpu::context::request_tensor_cores();
-    }
-    crate::world::resolve_world_device(cmd, dev)
-}
-
-/// Use the checkpoint stem as the entry name, falling back to its model scale.
-pub(super) fn entry_name_for(path: &Path, meta: &OmniWeightsMeta) -> String {
-    path.file_stem()
-        .map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned())
+delegate_methods! {
+    /// Request tensor cores when enabled, then resolve the device for this command.
+    pub(super) fn request_tc_and_device(cmd: &str, tensor_cores: bool, dev: &str) -> Result<Device, CliError> => { if tensor_cores { folo_gpu::context::request_tensor_cores(); } crate::world::resolve_world_device(cmd, dev) };
+    /// Use the checkpoint stem as the entry name, falling back to its model scale.
+    pub(super) fn entry_name_for(path: &Path, meta: &OmniWeightsMeta) -> String => path.file_stem().map_or_else(|| meta.model.scale.as_str().to_string(), |s| s.to_string_lossy().into_owned());
+    /// Load a `.folo` (`folo.task = "omni"`) model onto `device` in eval mode.
+    pub(super) fn load_omni_model(path: &Path, vae: Option<&Path>, device: Device, command: &str) -> Result<(LoadedOmniModel, OmniWeightsMeta), CliError> => load_omni_model_checked(path, vae, device, command, |_| Ok(()));
+    /// Load a `.folo` (`folo.task = "omni-rl"`) [`OmniActorCritic`] policy onto `device` in eval mode.
+    pub(super) fn load_omni_policy(path: &Path, device: Device) -> Result<(OmniActorCritic, OmniActorCriticMeta), CliError> => { require_model_exists(path, false, "pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train` or `folo omni rl-fit`")?; load_omni_actor_critic(path, device).map_err(|e| omni_rl_weights_error(path, e)) };
+    pub(super) fn omni_rl_weights_error(path: &Path, e: OmniError) -> CliError => omni_file_error(path, e, "omni-rl `.folo` policy", "policy", "pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train` or `folo omni rl-fit`");
+    pub(super) fn omni_weights_error(path: &Path, e: OmniError) -> CliError => omni_file_error(path, e, "omni `.folo`", "weights", "pass a `.folo` file with `folo.task = \"omni\"` produced by `folo omni train` or `folo omni export`");
+    pub(super) fn class_name(class_names: &[String], class: u32) -> String => class_names.get(class as usize).cloned().unwrap_or_else(|| format!("class_{class}"));
+    pub(super) fn resolve_omni_action_space(meta: &OmniWeightsMeta) -> ActionSpace => resolve_default_action_space(meta.action_space.as_ref(), &meta.model.action);
+    pub(super) fn check_omni_action_space_compat(meta: &OmniWeightsMeta, candidate: &ActionSpace, source_label: &str) -> Result<(), CliError> => check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label);
+    pub(super) fn default_action(action_cfg: &WorldActionConfig) -> Action => match action_cfg { WorldActionConfig::Discrete { .. } => Action::Discrete(0), WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.0; *dim]) };
+    pub(super) fn model_size_u32(meta: &OmniWeightsMeta) -> [u32; 2] => [meta.model.image_size[0] as u32, meta.model.image_size[1] as u32];
 }
 
 /// Validate that `--vae` presence matches whether the checkpoint operates in latent space
@@ -231,17 +227,6 @@ pub(super) fn validate_latent_vae_against_extra(
     Ok(())
 }
 
-/// Load a `.folo` (`folo.task = "omni"`) model onto `device` in eval mode, pairing `--vae` into a
-/// [`LatentOmniModel`] for latent checkpoints and rejecting `--vae` for pixel checkpoints.
-pub(super) fn load_omni_model(
-    path: &Path,
-    vae: Option<&Path>,
-    device: Device,
-    command: &str,
-) -> Result<(LoadedOmniModel, OmniWeightsMeta), CliError> {
-    load_omni_model_checked(path, vae, device, command, |_| Ok(()))
-}
-
 /// Run command-specific metadata checks before suggesting a VAE for a latent model.
 fn load_omni_model_checked(
     path: &Path,
@@ -278,25 +263,11 @@ pub(super) fn load_omni_model_any_with_extra(
     Ok((model, meta, extra))
 }
 
-/// Load a `.folo` (`folo.task = "omni-rl"`) [`OmniActorCritic`] policy onto `device` in eval mode.
-pub(super) fn load_omni_policy(
-    path: &Path,
-    device: Device,
-) -> Result<(OmniActorCritic, OmniActorCriticMeta), CliError> {
-    require_model_exists(
-        path,
-        false,
-        "pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train` or `folo omni rl-fit`",
-    )?;
-    load_omni_actor_critic(path, device).map_err(|e| omni_rl_weights_error(path, e))
-}
-
 fn omni_file_error(path: &Path, e: OmniError, kind: &str, readable_kind: &str, hint: &str) -> CliError {
     match e {
-        OmniError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-            not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
-        }
-        OmniError::Nn(folo_nn::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+        OmniError::Io(io) | OmniError::Nn(folo_nn::Error::Io { source: io, .. })
+            if io.kind() == std::io::ErrorKind::NotFound =>
+        {
             not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
         }
         OmniError::Invalid(msg) => {
@@ -309,26 +280,6 @@ fn omni_file_error(path: &Path, e: OmniError, kind: &str, readable_kind: &str, h
         ),
         other => omni_error("omni", other),
     }
-}
-
-pub(super) fn omni_rl_weights_error(path: &Path, e: OmniError) -> CliError {
-    omni_file_error(
-        path,
-        e,
-        "omni-rl `.folo` policy",
-        "policy",
-        "pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train` or `folo omni rl-fit`",
-    )
-}
-
-pub(super) fn omni_weights_error(path: &Path, e: OmniError) -> CliError {
-    omni_file_error(
-        path,
-        e,
-        "omni `.folo`",
-        "weights",
-        "pass a `.folo` file with `folo.task = \"omni\"` produced by `folo omni train` or `folo omni export`",
-    )
 }
 
 /// Map any `folo_omni::OmniError` to a CLI error with stable code and actionable hint.
@@ -353,10 +304,6 @@ pub(super) fn omni_error(command: &str, e: OmniError) -> CliError {
         },
         OmniError::Stopped => rt_err("interrupted", msg),
     }
-}
-
-pub(super) fn class_name(class_names: &[String], class: u32) -> String {
-    class_names.get(class as usize).cloned().unwrap_or_else(|| format!("class_{class}"))
 }
 
 /// Convert engine [`Detection`]s from `from_size` pixel coordinates into wire [`ScoredBox`]es
@@ -390,25 +337,6 @@ pub(super) fn detections_to_scored_boxes(
     out
 }
 
-pub(super) fn resolve_omni_action_space(meta: &OmniWeightsMeta) -> ActionSpace {
-    resolve_default_action_space(meta.action_space.as_ref(), &meta.model.action)
-}
-
-pub(super) fn check_omni_action_space_compat(
-    meta: &OmniWeightsMeta,
-    candidate: &ActionSpace,
-    source_label: &str,
-) -> Result<(), CliError> {
-    check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label)
-}
-
-pub(super) fn default_action(action_cfg: &WorldActionConfig) -> Action {
-    match action_cfg {
-        WorldActionConfig::Discrete { .. } => Action::Discrete(0),
-        WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.0; *dim]),
-    }
-}
-
 pub(super) fn describe_action(action: &Action, space: Option<&ActionSpace>) -> String {
     match (action, space) {
         (Action::Discrete(idx), Some(ActionSpace::Discrete { names })) => {
@@ -420,8 +348,4 @@ pub(super) fn describe_action(action: &Action, space: Option<&ActionSpace>) -> S
             format!("[{}]", parts.join(", "))
         }
     }
-}
-
-pub(super) fn model_size_u32(meta: &OmniWeightsMeta) -> [u32; 2] {
-    [meta.model.image_size[0] as u32, meta.model.image_size[1] as u32]
 }

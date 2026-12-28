@@ -247,12 +247,12 @@ impl FoloMcp {
                 mock,
                 opts,
                 paths,
-                created_runs: Mutex::new(Vec::new()),
-                created_world_runs: Mutex::new(Vec::new()),
-                world_sessions: Arc::new(Mutex::new(WorldSessionTracker::default())),
+                created_runs: Default::default(),
+                created_world_runs: Default::default(),
+                world_sessions: Default::default(),
                 batches: Mutex::new(BatchCache::new()),
-                revisions: Mutex::new(HashMap::new()),
-                legacy_subs: Mutex::new(HashMap::new()),
+                revisions: Default::default(),
+                legacy_subs: Default::default(),
             }),
         }
     }
@@ -260,22 +260,6 @@ impl FoloMcp {
     /// Stops active runs and closes interactive world sessions started by this session, and aborts any legacy subscriptions.
     pub async fn stop_session_runs(&self) {
         let ids = std::mem::take(&mut *self.inner.created_runs.lock().unwrap());
-        if !ids.is_empty() {
-            let _ = self
-                .inner
-                .blocking(move |s| {
-                    for id in ids {
-                        if s.get_run(&id).is_ok_and(|r| r.status.is_active()) {
-                            match s.stop_run(&id) {
-                                Ok(_) => tracing::info!(run = %id, "stopped run on disconnect"),
-                                Err(e) => tracing::warn!(run = %id, "could not stop run: {e}"),
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
-        }
         let world_runs =
             std::mem::take(&mut *self.inner.created_world_runs.lock().unwrap_or_else(|e| e.into_inner()));
         let world_sessions = {
@@ -283,21 +267,26 @@ impl FoloMcp {
             tracker.shutting_down = true;
             std::mem::take(&mut tracker.sessions)
         };
-        if !world_runs.is_empty() || !world_sessions.is_empty() {
+        if !ids.is_empty() || !world_runs.is_empty() || !world_sessions.is_empty() {
             let _ = self
                 .inner
                 .blocking(move |s| {
-                    if let Ok(w) = s.worlds() {
-                        for id in world_runs {
-                            if w.get_run(&id).is_ok_and(|r| r.status.is_active()) {
-                                match w.stop_run(&id) {
-                                    Ok(_) => {
-                                        tracing::info!(world_run = %id, "stopped world run on disconnect")
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(world_run = %id, "could not stop world run: {e}")
-                                    }
-                                }
+                    for id in ids.into_iter().filter(|id| s.get_run(id).is_ok_and(|r| r.status.is_active())) {
+                        match s.stop_run(&id) {
+                            Ok(_) => tracing::info!(run = %id, "stopped run on disconnect"),
+                            Err(e) => tracing::warn!(run = %id, "could not stop run: {e}"),
+                        }
+                    }
+                    if (!world_runs.is_empty() || !world_sessions.is_empty())
+                        && let Ok(w) = s.worlds()
+                    {
+                        for id in world_runs
+                            .into_iter()
+                            .filter(|id| w.get_run(id).is_ok_and(|r| r.status.is_active()))
+                        {
+                            match w.stop_run(&id) {
+                                Ok(_) => tracing::info!(world_run = %id, "stopped world run on disconnect"),
+                                Err(e) => tracing::warn!(world_run = %id, "could not stop world run: {e}"),
                             }
                         }
                         for id in world_sessions {
@@ -408,15 +397,10 @@ fn resource_error(uri: &str, e: Error) -> McpError {
     }
 }
 
-fn not_found(uri: &str) -> McpError {
-    McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })))
-}
-fn json_resource(uri: String, mut v: Value) -> ResourceContents {
-    folo_api::json::clean_floats(&mut v);
-    ResourceContents::text(v.to_string(), uri).with_mime_type("application/json")
-}
-fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents {
-    ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime)
+crate::delegate_methods! {
+    fn not_found(uri: &str) -> McpError => McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })));
+    fn json_resource(uri: String, mut v: Value) -> ResourceContents => { folo_api::json::clean_floats(&mut v); ResourceContents::text(v.to_string(), uri).with_mime_type("application/json") };
+    fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents => ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime);
 }
 
 /// Tail-caps `metrics.steps` and `metrics.epochs` for `folo://world/runs/{id}` so long runs
@@ -486,8 +470,9 @@ impl ServerHandler for FoloMcp {
             .with_instructions(instructions(self.inner.opts.read_only))
     }
 
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&VERSIONS)
+    crate::delegate_methods! {
+        fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> => Cow::Borrowed(&VERSIONS);
+        fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> => tools::listed(self.inner.opts.read_only).find(|t| t.name == name).map(tools::ToolDef::tool);
     }
 
     #[allow(deprecated)]
@@ -507,10 +492,6 @@ impl ServerHandler for FoloMcp {
         Ok(ListToolsResult::with_all_items(
             tools::listed(self.inner.opts.read_only).map(tools::ToolDef::tool).collect(),
         ))
-    }
-
-    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        tools::listed(self.inner.opts.read_only).find(|t| t.name == name).map(tools::ToolDef::tool)
     }
 
     async fn call_tool(

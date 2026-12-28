@@ -126,14 +126,11 @@ pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
         WorldFormatArg::Frames => "frames",
     };
     out.record(&synth_done_json(&written, &env_name, format_str, cfg.seed, secs));
-    out.human(format!(
-        "wrote {} {env_name} episodes ({ep_train} train / {ep_val} val, {} frames, {format_str}) to {} in {secs:.2}s",
-        ep_train + ep_val,
-        fr_train + fr_val,
-        json::path(&written.root),
-    ));
-    out.human(format!("  manifest {}", json::path(&written.manifest_path)));
-    out.human(json::cli_command("  next: folo world stats {dataset}", &[("dataset", &args.out)]));
+    out.human_lines([
+        format!("wrote {} {env_name} episodes ({ep_train} train / {ep_val} val, {} frames, {format_str}) to {} in {secs:.2}s", ep_train + ep_val, fr_train + fr_val, json::path(&written.root)),
+        format!("  manifest {}", json::path(&written.manifest_path)),
+        json::cli_command("  next: folo world stats {dataset}", &[("dataset", &args.out)]),
+    ]);
     Ok(())
 }
 
@@ -148,13 +145,8 @@ struct FrameEpisode {
     meta_json: String,
 }
 
-fn synth_env_config(cfg: &WorldSynthConfig) -> EnvConfig {
-    EnvConfig {
-        resolution: cfg.resolution,
-        fps: cfg.fps,
-        max_steps: cfg.max_steps,
-        continuous: cfg.continuous,
-    }
+delegate_methods! {
+    fn synth_env_config(cfg: &WorldSynthConfig) -> EnvConfig => EnvConfig { resolution: cfg.resolution, fps: cfg.fps, max_steps: cfg.max_steps, continuous: cfg.continuous };
 }
 
 fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<FrameEpisode, DataError> {
@@ -187,13 +179,7 @@ fn generate_frame_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<Frame
             break;
         }
     }
-    let meta_json = json!({
-        "environment": cfg.environment,
-        "seed": ep_seed,
-        "final_score": info.score,
-        "steps": rewards.len(),
-    })
-    .to_string();
+    let meta_json = json!({ "environment": cfg.environment, "seed": ep_seed, "final_score": info.score, "steps": rewards.len() }).to_string();
     Ok(FrameEpisode {
         id: format!("{}-ep{ep_idx:06}", cfg.environment),
         frames_png,

@@ -101,20 +101,22 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
     let r = &res.report;
     let psnr1 = fmt_opt(r.psnr_1step, |v| format!("{v:.2} dB"));
     let cl_delta = fmt_opt(r.copy_last_delta_psnr, |v| format!("{v:+.2} dB"));
-    out.human(format!(
-        "world eval  {}  ({source_kind}, {}, {}x{}, {} {} steps) in {secs:.2}s",
-        meta.model.scale.as_str(),
-        device_label(device),
-        meta.model.image_size[0],
-        meta.model.image_size[1],
-        solver_name(solver),
-        denoise_steps,
-    ));
-    out.human(format!("  1-step   PSNR {psnr1}   SSIM {:.3}   vs copy-last {cl_delta}", r.ssim_1step));
-    out.human(format!(
-        "  ACS      acc {:.3}   div {:.4}   motion_err {:.4}   speed {:.2} ms/step ({:.1} FPS)",
-        r.acs_acc, r.acs_div, res.mean_motion_delta_error, r.step_ms, r.fps
-    ));
+    out.human_lines([
+        format!(
+            "world eval  {}  ({source_kind}, {}, {}x{}, {} {} steps) in {secs:.2}s",
+            meta.model.scale.as_str(),
+            device_label(device),
+            meta.model.image_size[0],
+            meta.model.image_size[1],
+            solver_name(solver),
+            denoise_steps
+        ),
+        format!("  1-step   PSNR {psnr1}   SSIM {:.3}   vs copy-last {cl_delta}", r.ssim_1step),
+        format!(
+            "  ACS      acc {:.3}   div {:.4}   motion_err {:.4}   speed {:.2} ms/step ({:.1} FPS)",
+            r.acs_acc, r.acs_div, res.mean_motion_delta_error, r.step_ms, r.fps
+        ),
+    ]);
     if res.mean_centroid_err_px.is_some() || res.entity_presence_recall.is_some() {
         out.human(format!(
             "  entity   centroid_err {}   presence_recall {}",
@@ -197,29 +199,16 @@ struct FlowWorldBenchEntry {
 }
 
 impl FlowWorldBenchEntry {
-    fn step_ms(&self) -> f64 {
-        if self.total_steps == 0 { 0.0 } else { self.total_step_ms / self.total_steps as f64 }
-    }
-
-    fn fps(&self) -> f64 {
-        let ms = self.step_ms();
-        if ms > 0.0 { 1000.0 / ms } else { 0.0 }
+    delegate_methods! {
+        fn step_ms(&self) -> f64 => if self.total_steps == 0 { 0.0 } else { self.total_step_ms / self.total_steps as f64 };
+        fn fps(&self) -> f64 => { let ms = self.step_ms(); if ms > 0.0 { 1000.0 / ms } else { 0.0 } };
     }
 }
 
 impl WorldEntry for FlowWorldBenchEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
-        self.engine
-            .reset_frames_with_actions(
-                &ctx.context_frames,
-                &ctx.context_actions,
-                Some(self.seed ^ ctx.episode_seed),
-            )
-            .map_err(|e| WorldBenchError::Entry(e.to_string()))
+    delegate_methods! {
+        fn name(&self) -> &str => &self.name;
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> => self.engine.reset_frames_with_actions(&ctx.context_frames, &ctx.context_actions, Some(self.seed ^ ctx.episode_seed)).map_err(|e| WorldBenchError::Entry(e.to_string()));
     }
 
     fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
@@ -296,46 +285,19 @@ pub(super) fn bench(args: WorldBenchArgs, out: Out) -> Result<(), CliError> {
         "fingerprint": fingerprint, "config_fingerprint": config_fingerprint, "report": report, "seconds": secs,
     }));
 
-    out.human(format!(
-        "world bench  {}  score {:.1}/100  ({}x{}, {}, {} {} steps)  {:.2} ms/step ({:.1} FPS)  in {secs:.2}s",
-        meta.model.scale.as_str(),
-        composite,
-        meta.model.image_size[0],
-        meta.model.image_size[1],
-        device_label(device),
-        solver_name(solver),
-        denoise_steps,
-        step_ms,
-        fps,
-    ));
     let s = &report.summary;
-    out.human(format!(
-        "  axis 1 horizon   PSNR {:.2} dB (vs copy-last {:+.2} dB)  SSIM {:.3}  L1 {:.4}  motion_err {:.4}",
-        s.mean_psnr, s.mean_copy_last_delta_psnr, s.mean_ssim, s.mean_l1, s.mean_motion_delta_error
-    ));
-    out.human(format!(
-        "  axis 2 ACS       acc {}  div {:.4}  gt_div {:.4}  ratio {:.3}",
-        fmt_opt(s.acs_accuracy, |v| format!("{v:.3}")),
-        s.acs_divergence,
-        s.gt_divergence,
-        s.divergence_ratio,
-    ));
-    out.human(format!(
-        "  axis 3 entity    presence_f1 {:.3}  centroid_err {}  tracked {}",
-        s.presence_accuracy,
-        fmt_opt(s.mean_centroid_err_px, |v| format!("{v:.2} px")),
-        s.tracked_samples,
-    ));
-    if s.reward_mae.is_some() || s.done_f1.is_some() {
-        out.human(format!(
-            "  axis 4 heads     reward_mae {}  done_f1 {}",
-            fmt_opt(s.reward_mae, |v| format!("{v:.4}")),
-            fmt_opt(s.done_f1, |v| format!("{v:.3}")),
-        ));
-    } else {
-        out.human("  axis 4 heads     n/a (model has no reward/done heads)");
-    }
-    out.human(format!("  fingerprint      {fingerprint}"));
+    out.human_lines([
+        format!("world bench  {}  score {:.1}/100  ({}x{}, {}, {} {} steps)  {:.2} ms/step ({:.1} FPS)  in {secs:.2}s", meta.model.scale.as_str(), composite, meta.model.image_size[0], meta.model.image_size[1], device_label(device), solver_name(solver), denoise_steps, step_ms, fps),
+        format!("  axis 1 horizon   PSNR {:.2} dB (vs copy-last {:+.2} dB)  SSIM {:.3}  L1 {:.4}  motion_err {:.4}", s.mean_psnr, s.mean_copy_last_delta_psnr, s.mean_ssim, s.mean_l1, s.mean_motion_delta_error),
+        format!("  axis 2 ACS       acc {}  div {:.4}  gt_div {:.4}  ratio {:.3}", fmt_opt(s.acs_accuracy, |v| format!("{v:.3}")), s.acs_divergence, s.gt_divergence, s.divergence_ratio),
+        format!("  axis 3 entity    presence_f1 {:.3}  centroid_err {}  tracked {}", s.presence_accuracy, fmt_opt(s.mean_centroid_err_px, |v| format!("{v:.2} px")), s.tracked_samples),
+        if s.reward_mae.is_some() || s.done_f1.is_some() {
+            format!("  axis 4 heads     reward_mae {}  done_f1 {}", fmt_opt(s.reward_mae, |v| format!("{v:.4}")), fmt_opt(s.done_f1, |v| format!("{v:.3}")))
+        } else {
+            "  axis 4 heads     n/a (model has no reward/done heads)".into()
+        },
+        format!("  fingerprint      {fingerprint}"),
+    ]);
     Ok(())
 }
 

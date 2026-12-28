@@ -43,8 +43,8 @@ pub(super) struct FoloOmniBenchEntry<M: OmniModel + 'static> {
     seed: u64,
 }
 
-fn entry_err(e: impl std::fmt::Display) -> OmniBenchError {
-    OmniBenchError::Entry(e.to_string())
+delegate_methods! {
+    fn entry_err(e: impl std::fmt::Display) -> OmniBenchError => OmniBenchError::Entry(e.to_string());
 }
 
 fn remap_class_ids<'a>(remap: Option<&[u32]>, ids: impl Iterator<Item = &'a mut u32>) {
@@ -118,16 +118,11 @@ impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
         })
     }
 
-    fn fit(&self, frame: &Image) -> Image {
-        fit_frame(frame.clone(), self.target_size)
-    }
-
-    fn fit_all(&self, frames: &[Image]) -> Vec<Image> {
-        frames.iter().map(|f| self.fit(f)).collect()
-    }
-
-    fn remap_detections(&self, dets: &mut [Detection]) {
-        remap_class_ids(self.class_remap.as_deref(), dets.iter_mut().map(|d| &mut d.class));
+    delegate_methods! {
+        fn fit(&self, frame: &Image) -> Image => fit_frame(frame.clone(), self.target_size);
+        fn fit_all(&self, frames: &[Image]) -> Vec<Image> => frames.iter().map(|f| self.fit(f)).collect();
+        fn remap_detections(&self, dets: &mut [Detection]) => remap_class_ids(self.class_remap.as_deref(), dets.iter_mut().map(|d| &mut d.class));
+        fn remap_tracks(&self, tracks: &mut [TrackedDetection]) => remap_class_ids(self.class_remap.as_deref(), tracks.iter_mut().map(|t| &mut t.class_id));
     }
 
     fn scale_detections_to(&self, dets: &mut [Detection], to_size: [u32; 2]) {
@@ -139,10 +134,6 @@ impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
         for d in dets {
             d.bbox = d.bbox.scale(sx, sy).clip(to_size[0] as f32, to_size[1] as f32);
         }
-    }
-
-    fn remap_tracks(&self, tracks: &mut [TrackedDetection]) {
-        remap_class_ids(self.class_remap.as_deref(), tracks.iter_mut().map(|t| &mut t.class_id));
     }
 
     /// Attach world-prior-guided [`folo_omni::OmniTracker`] so head-to-head comparisons score
@@ -218,8 +209,10 @@ impl<M: OmniModel + 'static> FoloOmniBenchEntry<M> {
 }
 
 impl<M: OmniModel + 'static> OmniEntry for FoloOmniBenchEntry<M> {
-    fn name(&self) -> &str {
-        &self.name
+    delegate_methods! {
+        fn name(&self) -> &str => &self.name;
+        fn step_rollout(&mut self, action: &Action) -> BenchResult<OmniStepOut> => { let t0 = Instant::now(); let step = self.rollout.step(action).map_err(entry_err)?; self.finish_rollout_step(step, t0) };
+        fn step_rollout_autonomous(&mut self) -> BenchResult<Option<OmniStepOut>> => { let t0 = Instant::now(); let step = self.rollout.step_unconditioned().map_err(entry_err)?; Ok(Some(self.finish_rollout_step(step, t0)?)) };
     }
 
     fn detect_static(&mut self, frame: &Image) -> BenchResult<(Vec<Detection>, f64)> {
@@ -268,18 +261,6 @@ impl<M: OmniModel + 'static> OmniEntry for FoloOmniBenchEntry<M> {
         let mut out = self.temporal.detect_next(&fitted, prev_action).map_err(entry_err)?;
         self.remap_tracks(&mut out.tracks);
         Ok(Some(out.tracks))
-    }
-
-    fn step_rollout(&mut self, action: &Action) -> BenchResult<OmniStepOut> {
-        let t0 = Instant::now();
-        let step = self.rollout.step(action).map_err(entry_err)?;
-        self.finish_rollout_step(step, t0)
-    }
-
-    fn step_rollout_autonomous(&mut self) -> BenchResult<Option<OmniStepOut>> {
-        let t0 = Instant::now();
-        let step = self.rollout.step_unconditioned().map_err(entry_err)?;
-        Ok(Some(self.finish_rollout_step(step, t0)?))
     }
 
     fn fork(&self) -> Option<Box<dyn OmniEntry>> {

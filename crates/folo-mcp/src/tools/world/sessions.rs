@@ -31,12 +31,13 @@ enum FrameAttach {
     Failed(String),
 }
 
-fn shutting_down_err() -> Error {
-    Error::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "shutting_down",
-        "MCP server is shutting down; cannot open a new world session",
-    )
+crate::delegate_methods! {
+    fn shutting_down_err() -> Error => Error::new(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "MCP server is shutting down; cannot open a new world session");
+    /// Decoded byte length estimate for a base64 string (exact for valid padded base64).
+    fn decoded_base64_len(b64: &str) -> usize => { let t = b64.trim(); let pad = t.bytes().rev().take_while(|&b| b == b'=').count().min(2); (t.len() / 4).saturating_mul(3).saturating_sub(pad) };
+    /// Sums per-step branch rewards; returns `None` if rewards are absent, any step reward is
+    /// non-finite, or the cumulative sum overflows to a non-finite value.
+    pub(crate) fn sum_finite_rewards(rewards: Option<&[f32]>) -> Option<f32> => { let rs = rewards?; rs.iter().all(|v| v.is_finite()).then(|| rs.iter().copied().sum::<f32>()).filter(|s| s.is_finite()) };
 }
 
 /// Validates `WorldSessionInit::FrameBase64` byte size upfront before uploading over HTTP or decoding.
@@ -56,13 +57,6 @@ fn validate_init_frame_base64(init: Option<&WorldSessionInit>) -> Result<(), Err
         |e| invalid_arguments(format!("invalid frame_base64: {e}")),
     )?;
     Ok(())
-}
-
-/// Decoded byte length estimate for a base64 string (exact for valid padded base64).
-fn decoded_base64_len(b64: &str) -> usize {
-    let trimmed = b64.trim();
-    let pad = trimmed.bytes().rev().take_while(|&b| b == b'=').count().min(2);
-    (trimmed.len() / 4).saturating_mul(3).saturating_sub(pad)
 }
 
 /// Best-effort fetch of an optional inline PNG frame AFTER a session mutation has already committed.
@@ -97,17 +91,6 @@ fn apply_frame_attach(o: &mut Output, attach: FrameAttach) {
             o.summary.push_str(&format!("; inline image unavailable ({code}, use frame_uri)"))
         }
     }
-}
-
-/// Sums per-step branch rewards; returns `None` if rewards are absent, any step reward is
-/// non-finite, or the cumulative sum overflows to a non-finite value.
-pub(crate) fn sum_finite_rewards(rewards: Option<&[f32]>) -> Option<f32> {
-    let rs = rewards?;
-    if !rs.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let sum: f32 = rs.iter().copied().sum();
-    sum.is_finite().then_some(sum)
 }
 
 impl Inner {

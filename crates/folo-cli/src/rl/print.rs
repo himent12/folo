@@ -212,20 +212,7 @@ pub(super) fn policies(policies: &[RlPolicy], out: Out) {
     }
 }
 
-fn fmt_action_space(space: &WorldActionSpace) -> String {
-    match space {
-        WorldActionSpace::Discrete { names } => format!("disc({})", names.len()),
-        WorldActionSpace::Continuous { dim, .. } => format!("cont({dim})"),
-        WorldActionSpace::Unknown => "unknown".into(),
-    }
-}
-
-fn fmt_bytes(bytes: u64) -> String {
-    let b = bytes as f64;
-    for (unit, scale) in [("GB", 1024.0 * 1024.0 * 1024.0), ("MB", 1024.0 * 1024.0), ("KB", 1024.0)] {
-        if b >= scale {
-            return format!("{:.1} {unit}", b / scale);
-        }
-    }
-    format!("{bytes} B")
+delegate_methods! {
+    fn fmt_action_space(space: &WorldActionSpace) -> String => match space { WorldActionSpace::Discrete { names } => format!("disc({})", names.len()), WorldActionSpace::Continuous { dim, .. } => format!("cont({dim})"), WorldActionSpace::Unknown => "unknown".into() };
+    fn fmt_bytes(bytes: u64) -> String => { let b = bytes as f64; for (u, s) in [("GB", 1073741824.0), ("MB", 1048576.0), ("KB", 1024.0)] { if b >= s { return format!("{:.1} {u}", b / s); } } format!("{bytes} B") };
 }

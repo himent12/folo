@@ -99,21 +99,16 @@ type DatasetVerdict = (Option<ProxyTag>, Result<(), Error>);
 type JobCheck = (u64, Result<(), Error>);
 const WALK_PAGE: u64 = 1000;
 
-fn is_not_found<T>(r: std::io::Result<T>) -> bool {
-    matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
-fn prefix_outside(mut e: Error, prefix: &str) -> Error {
-    if e.body.code == "path_outside_data_dir" {
-        e.body.message = format!("{prefix}: {}", e.body.message);
-    }
-    e
-}
-
-/// Resolve relative paths against the dataset root and retain absolute paths.
-pub(crate) fn resolve_under(base: &Path, file: &str) -> PathBuf {
-    let f = Path::new(file);
-    if f.is_absolute() { f.to_path_buf() } else { base.join(f) }
+crate::delegate_methods! {
+    fn is_not_found<T>(r: std::io::Result<T>) -> bool => matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    fn prefix_outside(mut e: Error, prefix: &str) -> Error => { if e.body.code == "path_outside_data_dir" { e.body.message = format!("{prefix}: {}", e.body.message); } e };
+    /// Resolve relative paths against the dataset root and retain absolute paths.
+    pub(crate) fn resolve_under(base: &Path, file: &str) -> PathBuf => { let f = Path::new(file); if f.is_absolute() { f.to_path_buf() } else { base.join(f) } };
+    /// Installs the process-wide read guard for `data_dir`. Unresolvable paths are let through (cannot be opened).
+    pub fn install_read_guard(policy: &PathPolicy) -> Result<(), Error> => { let root = policy.canonical_root()?; folo_data::guard::install(move |p: &Path| std::fs::canonicalize(p).map_or(true, |c| c.starts_with(&root))); Ok(()) };
+    /// Maps any guard-refused read ([`folo_data::guard::DENIED`]) into `403 path_outside_data_dir`.
+    pub fn map_denied(e: Error) -> Error => if e.body.code != "path_outside_data_dir" && e.body.message.contains(folo_data::guard::DENIED) { forbidden(e.body.message) } else { e };
+    fn in_dataset(e: Error, id: &str) -> Error => prefix_outside(e, &format!("dataset '{id}' reads files outside the data dir"));
 }
 
 fn walk_pages(mut step: impl FnMut(u64) -> Result<(u64, u64), Error>) -> Result<(), Error> {
@@ -127,24 +122,6 @@ fn walk_pages(mut step: impl FnMut(u64) -> Result<(u64, u64), Error>) -> Result<
     }
 }
 
-/// Installs the process-wide read guard for `data_dir`. Unresolvable paths are let through (cannot be opened).
-pub fn install_read_guard(policy: &PathPolicy) -> Result<(), Error> {
-    let root = policy.canonical_root()?;
-    folo_data::guard::install(move |p: &Path| {
-        std::fs::canonicalize(p).map_or(true, |c| c.starts_with(&root))
-    });
-    Ok(())
-}
-
-/// Maps any guard-refused read ([`folo_data::guard::DENIED`]) into `403 path_outside_data_dir`.
-pub fn map_denied(e: Error) -> Error {
-    if e.body.code != "path_outside_data_dir" && e.body.message.contains(folo_data::guard::DENIED) {
-        forbidden(e.body.message)
-    } else {
-        e
-    }
-}
-
 /// The dataset and labeling-job confinement checker for `--confine`. Cheap to clone.
 #[derive(Clone)]
 pub struct Confinement {
@@ -155,19 +132,17 @@ pub struct Confinement {
 }
 
 impl Confinement {
-    /// A checker for `policy` (a no-op without `confine`).
-    pub fn new(policy: PathPolicy, proxy: Option<Arc<HttpStore>>) -> Confinement {
-        Confinement { policy, proxy, cache: Arc::default(), jobs: Arc::default() }
-    }
-
-    /// True when the check does anything.
-    pub fn active(&self) -> bool {
-        self.policy.confine
-    }
-
-    /// True when proxying a non-local URL (fast syntactic check, no network calls).
-    pub fn has_non_local_proxy_url(&self) -> bool {
-        self.proxy.as_ref().is_some_and(|p| !is_local_url(p.base()))
+    crate::delegate_methods! {
+        /// A checker for `policy` (a no-op without `confine`).
+        pub fn new(policy: PathPolicy, proxy: Option<Arc<HttpStore>>) -> Confinement => Confinement { policy, proxy, cache: Arc::default(), jobs: Arc::default() };
+        /// True when the check does anything.
+        pub fn active(&self) -> bool => self.policy.confine;
+        /// True when proxying a non-local URL (fast syntactic check, no network calls).
+        pub fn has_non_local_proxy_url(&self) -> bool => self.proxy.as_ref().is_some_and(|p| !is_local_url(p.base()));
+        fn skip_local(&self) -> Result<bool, Error> => Ok(!self.policy.confine || self.is_verified_remote_proxy()?);
+        /// Drops the cached result of `id` (after it was unregistered).
+        pub fn forget(&self, id: &str) => { self.cache.lock().unwrap().remove(id); };
+        fn check_yolo_label(&self, labels: &LabelPaths, img: &Path, wrap: &dyn Fn(Error) -> Error) -> Result<(), Error> => { self.policy.check_path_if_present(&labels.of(img)).map_err(wrap)?; self.policy.check_path_if_present(&folo_data::label_path_for(img)).map_err(wrap) };
     }
 
     pub(crate) fn is_verified_remote_proxy(&self) -> Result<bool, Error> {
@@ -178,10 +153,6 @@ impl Confinement {
         let Some(remote_dir) = proxy.remote_data_dir()? else { return Ok(false) };
         let p = Path::new(&remote_dir);
         Ok(is_not_found(std::fs::symlink_metadata(p)) && is_not_found(std::fs::canonicalize(p)))
-    }
-
-    fn skip_local(&self) -> Result<bool, Error> {
-        Ok(!self.policy.confine || self.is_verified_remote_proxy()?)
     }
 
     fn check_yolo_sidecars(
@@ -198,16 +169,6 @@ impl Confinement {
             }
         }
         Ok(())
-    }
-
-    fn check_yolo_label(
-        &self,
-        labels: &LabelPaths,
-        img: &Path,
-        wrap: &dyn Fn(Error) -> Error,
-    ) -> Result<(), Error> {
-        self.policy.check_path_if_present(&labels.of(img)).map_err(wrap)?;
-        self.policy.check_path_if_present(&folo_data::label_path_for(img)).map_err(wrap)
     }
 
     fn check_discovery_candidates(&self, root: &Path, wrap: &dyn Fn(Error) -> Error) -> Result<(), Error> {
@@ -452,11 +413,6 @@ impl Confinement {
         r
     }
 
-    /// Drops the cached result of `id` (after it was unregistered).
-    pub fn forget(&self, id: &str) {
-        self.cache.lock().unwrap().remove(id);
-    }
-
     fn verify_loaded_dataset(
         &self,
         root: &Path,
@@ -635,10 +591,6 @@ fn minimize_watched(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     }
     out.sort();
     out
-}
-
-fn in_dataset(e: Error, id: &str) -> Error {
-    prefix_outside(e, &format!("dataset '{id}' reads files outside the data dir"))
 }
 
 #[path = "confine_world.rs"]

@@ -20,27 +20,17 @@ use crate::errors::{Error, invalid_arguments};
 use crate::server::Inner;
 use crate::types::*;
 
-fn invalid_config(msg: impl Into<String>) -> Error {
-    Error::new(http::StatusCode::BAD_REQUEST, "invalid_config", msg)
-}
-
-/// A run as a list item: names and the error cut so every item is small.
-fn run_summary(mut r: Run) -> Run {
-    r.name = short(&r.name, MAX_NAME_CHARS);
-    r.config.name = short(&r.config.name, MAX_NAME_CHARS);
-    r.error = r.error.map(|e| short(&e, 500));
-    r
+crate::delegate_methods! {
+    fn invalid_config(msg: impl Into<String>) -> Error => Error::new(http::StatusCode::BAD_REQUEST, "invalid_config", msg);
+    /// A run as a list item: names and the error cut so every item is small.
+    fn run_summary(mut r: Run) -> Run => { r.name = short(&r.name, MAX_NAME_CHARS); r.config.name = short(&r.config.name, MAX_NAME_CHARS); r.error = r.error.map(|e| short(&e, 500)); r };
 }
 
 impl Inner {
-    /// Tracks embedded local runs so they are stopped on disconnect; proxied and cloud runs outlive the session.
-    fn track_local_run(&self, run: &Run) {
-        if self.proxy.is_none() && run.config.compute.is_none() {
-            let mut created = self.created_runs.lock().unwrap();
-            if !created.contains(&run.id) {
-                created.push(run.id.clone());
-            }
-        }
+    crate::delegate_methods! {
+        /// Tracks embedded local runs so they are stopped on disconnect; proxied and cloud runs outlive the session.
+        fn track_local_run(&self, run: &Run) => if self.proxy.is_none() && run.config.compute.is_none() { let mut created = self.created_runs.lock().unwrap(); if !created.contains(&run.id) { created.push(run.id.clone()); } };
+        pub(super) async fn stop_run(&self, a: RunIdArgs) -> Result<Output, Error> => { let run = self.blocking(move |s| s.stop_run(&a.run_id)).await?; out(&run, format!("{}: {}", run.id, enum_word(run.status))) };
     }
 
     pub(crate) async fn train(&self, mut args: JsonObject) -> Result<Output, Error> {
@@ -219,11 +209,6 @@ impl Inner {
         }
         let page = page_of_window(all.into_iter().map(run_summary).collect(), offset, limit);
         out(&page, format!("{} of {} runs", page.items.len(), page.total))
-    }
-
-    pub(super) async fn stop_run(&self, a: RunIdArgs) -> Result<Output, Error> {
-        let run = self.blocking(move |s| s.stop_run(&a.run_id)).await?;
-        out(&run, format!("{}: {}", run.id, enum_word(run.status)))
     }
 
     pub(super) async fn reorder_run(&self, a: ReorderRunArgs) -> Result<Output, Error> {

@@ -32,34 +32,33 @@ const DEFAULT_ROLLOUT_STEPS: usize = 8;
 
 /// Validate each supplied value in flag order, skipping absent optional flags.
 pub(crate) fn check_pos_all<T: Copy + Into<Option<usize>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
-    for &(flag, value) in pairs {
-        check_pos(flag, value.into().map(|v| v as u64))?;
-    }
-    Ok(())
+    pairs.iter().try_for_each(|&(f, v)| check_pos(f, v.into().map(|n| n as u64)))
+}
+/// Validate that every supplied `(flag, value)` pair is finite and in `0..=1`.
+pub(crate) fn check_unit_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
+    pairs.iter().try_for_each(|&(f, v)| check_unit_f32(f, v))
+}
+/// Validate that every supplied `(flag, value)` pair is finite and non-negative.
+pub(crate) fn check_non_neg_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
+    pairs.iter().try_for_each(|&(f, v)| check_non_neg_f32(f, v))
 }
 
-/// Validate that every `(flag, value)` pair is finite and in `0..=1`.
-pub(crate) fn check_unit_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
-    for &(flag, val) in pairs {
-        check_unit_f32(flag, val)?;
-    }
-    Ok(())
-}
-
-/// Validate that every `(flag, value)` pair is finite and non-negative.
-pub(crate) fn check_non_neg_all(pairs: &[(&str, f32)]) -> Result<(), CliError> {
-    for &(flag, val) in pairs {
-        check_non_neg_f32(flag, val)?;
-    }
-    Ok(())
-}
-
-/// Validate that every present `(flag, Some(path))` pair is non-empty.
-pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> {
-    for &(flag, opt) in pairs {
-        check_optional_path(flag, opt)?;
-    }
-    Ok(())
+delegate_methods! {
+    /// Validate that every present `(flag, Some(path))` pair is non-empty.
+    pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> => pairs.iter().try_for_each(|&(f, opt)| check_optional_path(f, opt));
+    /// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
+    pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> => psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 });
+    /// Atomically write `bytes` to `path`, creating parent directories as needed.
+    pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> => { ensure_parent_dir(path)?; let mut o = OutputFile::new_explicit(command, path.to_path_buf())?; o.write_bytes(bytes)?; o.publish().map(|_| ()) };
+    /// Format an optional value with `f`, returning `"n/a"` when `None`.
+    pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String => v.map_or_else(|| "n/a".into(), f);
+    /// Validate world ODE sampling arguments and parse `--schedule`.
+    pub(crate) fn check_world_sample_args(denoise_steps: Option<usize>, schedule: &str, cfg: f32, cfg_rescale: f32) -> Result<folo_world::TimeSchedule, CliError> => { check_pos_all(&[("--denoise-steps", denoise_steps)])?; let s = parse_schedule(schedule)?; check_non_neg_f32("--cfg", cfg)?; check_unit_f32("--cfg-rescale", cfg_rescale)?; Ok(s) };
+    /// Resize `img` to `target_size` only when its dimensions differ.
+    pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image => if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) };
+    /// Return the canonical lowercase label for a [`DoneFlag`].
+    pub(crate) fn done_label(d: DoneFlag) -> &'static str => match d { DoneFlag::Running => "running", DoneFlag::Terminated => "terminated", DoneFlag::Truncated => "truncated" };
+    fn invalid_action(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Usage, "invalid_action", msg);
 }
 
 /// Dispatch a block over either a pixel-space `FlowWorldModel` or a VAE-wrapped `LatentFlowWorldModel`.
@@ -80,11 +79,6 @@ macro_rules! with_world_model {
 }
 pub(crate) use with_world_model;
 
-/// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
-pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> {
-    psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
-}
-
 /// Shared upfront check for an optional `--out` file path that must never overwrite an existing entry.
 pub(crate) fn check_new_out_file(path: Option<&Path>, hint: &str) -> Result<(), CliError> {
     if let Some(out_path) = path {
@@ -95,15 +89,6 @@ pub(crate) fn check_new_out_file(path: Option<&Path>, hint: &str) -> Result<(), 
             );
         }
     }
-    Ok(())
-}
-
-/// Atomically write `bytes` to `path`, creating parent directories as needed.
-pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    ensure_parent_dir(path)?;
-    let mut output = OutputFile::new_explicit(command, path.to_path_buf())?;
-    output.write_bytes(bytes)?;
-    output.publish()?;
     Ok(())
 }
 
@@ -218,33 +203,12 @@ pub(crate) fn push_context_window(
     }
 }
 
-/// Format an optional value with `f`, returning `"n/a"` when `None`.
-pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
-    v.map_or_else(|| "n/a".into(), f)
-}
-
 /// Shallow-merge fields from `extra` into `base` when both are JSON objects.
 pub(crate) fn merge_json(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
     if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
-        for (k, v) in e {
-            b.insert(k.clone(), v.clone());
-        }
+        b.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     base
-}
-
-/// Validate world ODE sampling arguments and parse `--schedule`.
-pub(crate) fn check_world_sample_args(
-    denoise_steps: Option<usize>,
-    schedule: &str,
-    cfg: f32,
-    cfg_rescale: f32,
-) -> Result<folo_world::TimeSchedule, CliError> {
-    check_pos_all(&[("--denoise-steps", denoise_steps)])?;
-    let sched = parse_schedule(schedule)?;
-    check_non_neg_f32("--cfg", cfg)?;
-    check_unit_f32("--cfg-rescale", cfg_rescale)?;
-    Ok(sched)
 }
 
 /// Build the common JSON fields describing a world-model sampling run.
@@ -489,16 +453,16 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
         run_rollout_steps(&mut engine, &inputs, args.seed, out)?
     });
 
-    let (mut filmstrip_size, mut saved_path) = (None, None);
-    if let Some(ref out_path) = args.out {
-        let (png_bytes, dims) = build_filmstrip_png(&pred_frames, inputs.gt_frames.as_deref())?;
-        write_bytes_atomic("world rollout", out_path, &png_bytes)?;
-        filmstrip_size = Some(dims);
-        saved_path = Some(out_path.clone());
-    }
+    let (filmstrip_size, saved_path) = match &args.out {
+        Some(out_path) => {
+            let (png_bytes, dims) = build_filmstrip_png(&pred_frames, inputs.gt_frames.as_deref())?;
+            write_bytes_atomic("world rollout", out_path, &png_bytes)?;
+            (Some(dims), Some(out_path.clone()))
+        }
+        None => (None, None),
+    };
 
-    let n = inputs.actions.len().max(1) as f64;
-    let mean_step_ms = total_step_ms / n;
+    let mean_step_ms = total_step_ms / inputs.actions.len().max(1) as f64;
     let fps = if mean_step_ms > 0.0 { 1000.0 / mean_step_ms } else { 0.0 };
     let base = world_sample_json(
         &args.model,
@@ -521,19 +485,20 @@ pub(super) fn rollout(args: WorldRolloutArgs, out: Out) -> Result<(), CliError> 
             "filmstrip_path": saved_path.as_deref().map(json::path), "filmstrip_size": filmstrip_size,
         }),
     ));
-    if let Some(ref p) = saved_path {
-        let [fw, fh] = filmstrip_size.unwrap_or([0, 0]);
-        out.human(format!(
-            "wrote {fw}x{fh} rollout filmstrip ({} steps) to {} ({mean_step_ms:.2} ms/step, {fps:.1} FPS)",
-            inputs.actions.len(),
-            json::path(p),
-        ));
-    } else {
-        out.human(format!(
-            "rolled out {} steps ({mean_step_ms:.2} ms/step, {fps:.1} FPS)",
-            inputs.actions.len()
-        ));
-    }
+    let line = match &saved_path {
+        Some(p) => {
+            let [fw, fh] = filmstrip_size.unwrap_or([0, 0]);
+            format!(
+                "wrote {fw}x{fh} rollout filmstrip ({} steps) to {} ({mean_step_ms:.2} ms/step, {fps:.1} FPS)",
+                inputs.actions.len(),
+                json::path(p)
+            )
+        }
+        None => {
+            format!("rolled out {} steps ({mean_step_ms:.2} ms/step, {fps:.1} FPS)", inputs.actions.len())
+        }
+    };
+    out.human(line);
     Ok(())
 }
 
@@ -565,13 +530,8 @@ fn run_rollout_steps<W: WorldModel>(
         let step_psnr = inputs.gt_frames.as_deref().and_then(|gts| clamped_psnr(&frame, &gts[i]));
         let done_str = done.map(done_label);
         out.record(&json!({
-            "event": "step",
-            "step": step.step,
-            "action": act,
-            "reward": reward,
-            "done": done_str,
-            "psnr": step_psnr,
-            "step_ms": step_ms,
+            "event": "step", "step": step.step, "action": act, "reward": reward,
+            "done": done_str, "psnr": step_psnr, "step_ms": step_ms,
         }));
         let rew_s = reward.map_or_else(String::new, |r| format!("  reward={r:+.3}"));
         let done_s = done_str.map_or_else(String::new, |d| format!("  done={d}"));
@@ -580,28 +540,6 @@ fn run_rollout_steps<W: WorldModel>(
         pred_frames.push(frame);
     }
     Ok((pred_frames, total_step_ms))
-}
-
-/// Resize `img` to `target_size` only when its dimensions differ.
-pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
-}
-
-/// Return the canonical lowercase label for a [`DoneFlag`].
-pub(crate) fn done_label(d: DoneFlag) -> &'static str {
-    match d {
-        DoneFlag::Running => "running",
-        DoneFlag::Terminated => "terminated",
-        DoneFlag::Truncated => "truncated",
-    }
-}
-
-fn invalid_action(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_action", msg)
 }
 
 /// Parses `--actions` as a JSON list (`[0, 1]` or `[[0.5, -0.2], ...]`), comma-separated discrete indices

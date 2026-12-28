@@ -89,11 +89,19 @@ struct CancelState {
 }
 
 impl CancelSlot {
+    delegate_methods! {
+        fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> => self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        pub(in super::super) fn is_cancelled(&self) -> bool => self.lock().cancelled;
+        pub(in super::super) fn had_child(&self) -> bool => self.lock().had_child;
+        #[cfg(test)] pub(in super::super) fn mark_child_for_test(&self) => { self.lock().had_child = true; };
+        #[cfg(test)] pub(in super::super) fn wait_cancelled(&self, timeout: Duration) -> bool => self.inner.1.wait_timeout_while(self.lock(), timeout, |s| !s.cancelled).unwrap_or_else(|e| e.into_inner()).0.cancelled;
+    }
+
     /// Atomically checks cancellation, spawns `cmd`, and records `had_child` + `active_pid`.
     pub(super) fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
-        let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         if g.cancelled {
-            return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
+            return Err(cancelled_io_err());
         }
         let child = cmd.spawn()?;
         g.had_child = true;
@@ -102,30 +110,9 @@ impl CancelSlot {
         Ok(child)
     }
 
-    pub(in super::super) fn is_cancelled(&self) -> bool {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
-    }
-
-    pub(in super::super) fn had_child(&self) -> bool {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).had_child
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn mark_child_for_test(&self) {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).had_child = true;
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn wait_cancelled(&self, timeout: Duration) -> bool {
-        let g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (g, _) =
-            self.inner.1.wait_timeout_while(g, timeout, |s| !s.cancelled).unwrap_or_else(|e| e.into_inner());
-        g.cancelled
-    }
-
     /// Marks the slot cancelled and forcefully terminates any active subprocess tree while still unreaped.
     pub(in super::super) fn cancel(&self) {
-        let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         g.cancelled = true;
         self.inner.1.notify_all();
         if let Some(pid) = g.active_pid.take() {
@@ -143,7 +130,7 @@ impl CancelSlot {
     ) -> std::io::Result<ExitStatus> {
         let mut delay_ms = 2u64;
         loop {
-            let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.lock();
             let status = child.try_wait()?;
             let cancelled = state.cancelled;
             if status.is_none() && !cancelled && deadline.is_none_or(|d| Instant::now() < d) {
@@ -162,9 +149,9 @@ impl CancelSlot {
                 kill_tree_and_wait(child, pid);
             }
             if cancelled {
-                return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
+                return Err(cancelled_io_err());
             }
-            return status.ok_or_else(|| std::io::Error::new(ErrorKind::TimedOut, "video probe timed out"));
+            return status.ok_or_else(timeout_io_err);
         }
     }
 
@@ -172,13 +159,8 @@ impl CancelSlot {
     /// zombie while a background helper survives), clears `active_pid` atomically, and reaps `child`.
     fn kill_and_reap_child(&self, child: &mut Child, pid: u32) {
         let need_kill = {
-            let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-            if g.active_pid == Some(pid) {
-                g.active_pid = None;
-                true
-            } else {
-                false
-            }
+            let mut g = self.lock();
+            (g.active_pid == Some(pid)).then(|| g.active_pid = None).is_some()
         };
         if need_kill {
             terminate_pid_tree(pid);
@@ -188,10 +170,10 @@ impl CancelSlot {
     }
 }
 
-fn kill_tree_and_wait(child: &mut Child, pid: u32) {
-    terminate_pid_tree(pid);
-    let _ = child.kill();
-    let _ = child.wait();
+delegate_methods! {
+    fn cancelled_io_err() -> std::io::Error => std::io::Error::new(ErrorKind::Interrupted, "video process cancelled");
+    fn timeout_io_err() -> std::io::Error => std::io::Error::new(ErrorKind::TimedOut, "video probe timed out");
+    fn kill_tree_and_wait(child: &mut Child, pid: u32) => { terminate_pid_tree(pid); let _ = child.kill(); let _ = child.wait(); };
 }
 
 /// Drain continuously, retaining only the start of probe JSON or the end of diagnostics.
@@ -259,11 +241,11 @@ fn recv_pipe_until(
 ) -> std::io::Result<Vec<u8>> {
     loop {
         if cancel_slot.is_some_and(CancelSlot::is_cancelled) {
-            return Err(std::io::Error::new(ErrorKind::Interrupted, "video process cancelled"));
+            return Err(cancelled_io_err());
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(std::io::Error::new(ErrorKind::TimedOut, "video probe timed out"));
+            return Err(timeout_io_err());
         }
         let step = (deadline - now).min(CANCEL_POLL_STEP);
         match rx.recv_timeout(step) {

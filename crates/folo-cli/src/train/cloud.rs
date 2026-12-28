@@ -9,22 +9,20 @@ use folo_api::{
     Augment, CloudAvailability, CloudOffer, Compute, DatasetFormat, Head, RegisterDataset, Run, RunStatus,
     TrainConfig,
 };
-use folo_server::RealStore;
 use folo_server::store::{
-    AutoBatchOptions, CloudPreemptionStatus, DEFAULT_MAX_PREEMPT_RETRIES, RunOptions, Store,
+    AutoBatchOptions, CloudPreemptionStatus, DEFAULT_MAX_PREEMPT_RETRIES, RunOptions,
     check_max_preempt_retries, parse_arch_override,
 };
 use serde_json::json;
 
-use crate::bench::{StoreTarget, connect_store, not_found_err, usage_err};
+use crate::bench::{StoreSession, not_found_err, usage_err};
 use crate::cli::bounds::{
     CLOUD_DISK_GB, CLOUD_MAX_HOURS, CLOUD_MAX_PREEMPT_RETRIES, CLOUD_SWARM_SIZE, NON_NEGATIVE_FLOAT,
-    TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
+    NumericBounds, TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
 };
 use crate::cli::{FormatArg, HeadArg, JsonEvents, TrainArgs};
 use crate::cloud::api_error;
 use crate::output::{CliError, ExitCode, Out};
-use crate::serve_lock::ServeLock;
 
 use super::invalid_config;
 
@@ -49,8 +47,12 @@ const LOCAL_ONLY_FLAGS: &[&str] = &[
 ];
 const CLOUD_ONLY_CONN_FLAGS: &[&str] = &["data_dir", "server", "token", "tls_ca"];
 
-fn flag_name(id: &str) -> String {
-    format!("--{}", id.replace('_', "-"))
+delegate_methods! {
+    fn flag_name(id: &str) -> String => format!("--{}", id.replace('_', "-"));
+    fn open_session(args: &TrainArgs) -> Result<StoreSession, CliError> => StoreSession::open(args.server.as_deref(), args.data_dir.clone(), args.token.as_deref(), args.tls_ca.as_deref(), None, false, None).map(|(s, _)| s);
+    fn resolve_cloud_head(explicit: Option<HeadArg>, weights_head: Option<Head>) -> Head => explicit.map(Into::into).or(weights_head).unwrap_or(Head::O2m);
+    fn failed_run_error(run: &Run) -> CliError => { let code = run.error_code.as_deref().unwrap_or("training_failed"); CliError::new(ExitCode::of(code), code, run.error.clone().unwrap_or_else(|| format!("cloud run {} failed", run.id))) };
+    fn emit_record(mut rec: serde_json::Value, preemption: Option<&CloudPreemptionStatus>, out: Out) => { if let Some(p) = preemption { rec["cloud_preemption"] = json!(p); } out.record(&rec); };
 }
 
 /// Rejects explicit `--server` / `--data-dir` / `--token` / `--tls-ca` on a local run while ignoring env vars.
@@ -83,31 +85,29 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         .hint("omit local-only flags when using `--cloud`"));
     }
     let check = |ok: bool, msg: String| if ok { Ok(()) } else { Err(invalid_config(msg)) };
-    check(
-        CLOUD_SWARM_SIZE.contains_u64(u64::from(args.swarm_size)),
-        format!("--swarm-size must be in 1..={}, got {}", folo_api::MAX_SWARM_SIZE, args.swarm_size),
-    )?;
+    let max_preempt_range = format!("0..={}", folo_server::store::MAX_PREEMPT_RETRIES);
+    let max_swarm_range = format!("1..={}", folo_api::MAX_SWARM_SIZE);
+    let u64_checks: &[(&str, Option<u64>, NumericBounds, &str)] = &[
+        ("--swarm-size", Some(u64::from(args.swarm_size)), CLOUD_SWARM_SIZE, &max_swarm_range),
+        ("--disk-gb", args.disk_gb.map(u64::from), CLOUD_DISK_GB, "10..=4096"),
+        (
+            "--max-preempt-retries",
+            args.max_preempt_retries.map(u64::from),
+            CLOUD_MAX_PREEMPT_RETRIES,
+            &max_preempt_range,
+        ),
+        ("--epochs", Some(u64::from(args.epochs)), TRAIN_EPOCHS, "1..=10000"),
+        ("--imgsz", Some(u64::from(args.imgsz)), TRAIN_IMGSZ, "64..=4096 and a multiple of 32"),
+    ];
+    for &(flag, val, b, range) in u64_checks {
+        if let Some(v) = val {
+            check(b.contains_u64(v), format!("{flag} must be in {range}, got {v}"))?;
+        }
+    }
     if let Some(h) = args.max_hours {
         check(CLOUD_MAX_HOURS.contains_f64(h), format!("--max-hours must be finite in 0.25..=720, got {h}"))?;
     }
-    if let Some(gb) = args.disk_gb {
-        check(
-            CLOUD_DISK_GB.contains_u64(u64::from(gb)),
-            format!("--disk-gb must be in 10..=4096, got {gb}"),
-        )?;
-    }
-    if let Some(n) = args.max_preempt_retries {
-        let max = folo_server::store::MAX_PREEMPT_RETRIES;
-        check(
-            CLOUD_MAX_PREEMPT_RETRIES.contains_u64(u64::from(n)),
-            format!("--max-preempt-retries must be in 0..={max}, got {n}"),
-        )?;
-    }
     check_max_preempt_retries(args.max_preempt_retries, true).map_err(api_error)?;
-    check(
-        TRAIN_EPOCHS.contains_u64(u64::from(args.epochs)),
-        format!("--epochs must be in 1..=10000, got {}", args.epochs),
-    )?;
     if matches!(args.format, FormatArg::Voc) {
         return Err(invalid_config("`--format voc` is not supported with `--cloud` (cloud training accepts `auto`, `yolo`, or `coco`)")
             .hint("convert the dataset with `folo dataset convert` or omit `--format voc`"));
@@ -118,10 +118,6 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
     }
     let b = args.batch.fixed_or_default();
     check((1..=1024).contains(&b), format!("--batch must be in 1..=1024, got {b}"))?;
-    check(
-        TRAIN_IMGSZ.contains_u64(u64::from(args.imgsz)),
-        format!("--imgsz must be in 64..=4096 and a multiple of 32, got {}", args.imgsz),
-    )?;
     check(
         TRAIN_LR0.contains_f64(f64::from(args.lr0)),
         format!("--lr0 must be in (0, 10), got {}", args.lr0),
@@ -152,35 +148,6 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         ));
     }
     Ok((arch, None))
-}
-
-struct CloudSession {
-    store: Arc<dyn Store>,
-    local: Option<ServeLock>,
-}
-
-impl Drop for CloudSession {
-    fn drop(&mut self) {
-        if self.local.is_some() {
-            self.store.shutdown();
-        }
-    }
-}
-
-fn open_session(args: &TrainArgs) -> Result<CloudSession, CliError> {
-    match connect_store(
-        args.server.as_deref(),
-        args.data_dir.clone(),
-        args.token.as_deref(),
-        args.tls_ca.as_deref(),
-        None,
-    )? {
-        StoreTarget::Http { store, .. } => Ok(CloudSession { store, local: None }),
-        StoreTarget::Local { data_dir, lock } => Ok(CloudSession {
-            store: Arc::new(RealStore::open(data_dir).published_weights(folo_api::weights::cache_dir())),
-            local: Some(lock),
-        }),
-    }
 }
 
 pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError> {
@@ -306,10 +273,6 @@ pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError>
     follow_cloud_run_with_poll(&session, &run.id, &stop, args.json_events, out, poll)
 }
 
-fn resolve_cloud_head(explicit: Option<HeadArg>, weights_head: Option<Head>) -> Head {
-    explicit.map(Into::into).or(weights_head).unwrap_or(Head::O2m)
-}
-
 fn select_default_offer(offers: &[CloudOffer], connection_id: &str) -> Result<String, CliError> {
     offers.iter().find(|o| o.availability != CloudAvailability::None).map(|o| o.id.clone()).ok_or_else(|| {
         not_found_err(
@@ -318,15 +281,6 @@ fn select_default_offer(offers: &[CloudOffer], connection_id: &str) -> Result<St
         )
         .hint("run `folo cloud offers <CONNECTION_ID>` to inspect availability or pass `--offer <OFFER_ID>`")
     })
-}
-
-fn failed_run_error(run: &Run) -> CliError {
-    let code = run.error_code.as_deref().unwrap_or("training_failed");
-    CliError::new(
-        ExitCode::of(code),
-        code,
-        run.error.clone().unwrap_or_else(|| format!("cloud run {} failed", run.id)),
-    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -339,7 +293,7 @@ struct ProgressSig {
 }
 
 fn follow_cloud_run_with_poll(
-    session: &CloudSession,
+    session: &StoreSession,
     run_id: &str,
     stop: &AtomicBool,
     json_events: JsonEvents,
@@ -404,13 +358,6 @@ fn follow_cloud_run_with_poll(
             RunStatus::Queued | RunStatus::Running | RunStatus::Stopping => std::thread::sleep(poll),
         }
     }
-}
-
-fn emit_record(mut rec: serde_json::Value, preemption: Option<&CloudPreemptionStatus>, out: Out) {
-    if let Some(p) = preemption {
-        rec["cloud_preemption"] = json!(p);
-    }
-    out.record(&rec);
 }
 
 fn emit_progress(run: &Run, preemption: Option<&CloudPreemptionStatus>, out: Out) {
@@ -593,6 +540,7 @@ mod tests {
     #[test]
     fn follow_retries_transient_stop_error_and_reports_persistent_stop_failure() {
         use folo_server::error::{Error as ServerError, Result as SRes};
+        use folo_server::store::Store;
         use std::sync::atomic::AtomicU32;
 
         struct StopStore {
@@ -635,26 +583,16 @@ mod tests {
                 self.get_run(id)
             }
             stub_store! {
-                fn list_datasets(&self) -> SRes<Vec<folo_api::Dataset>>;
-                fn register_dataset(&self, a: RegisterDataset) -> SRes<folo_api::Dataset>;
-                fn get_dataset(&self, a: &str) -> SRes<folo_api::Dataset>;
-                fn delete_dataset(&self, a: &str) -> SRes<()>;
-                fn list_images(&self, a: &str, b: &folo_server::store::ImageQuery) -> SRes<folo_api::ImagePage>;
-                fn create_synthetic(&self, a: folo_api::SyntheticDataset) -> SRes<folo_api::Dataset>;
-                fn list_issues(&self, a: &str, b: &folo_server::store::IssueQuery) -> SRes<folo_api::IssuePage>;
-                fn image(&self, a: &str, b: &str, c: Option<u32>) -> SRes<folo_server::store::ImageData>;
-                fn list_models(&self) -> SRes<Vec<folo_api::Model>>;
-                fn get_model(&self, a: &str) -> SRes<folo_api::Model>;
-                fn model_eval(&self, a: &str) -> SRes<folo_api::ModelEval>;
-                fn export_model(&self, a: &str, b: folo_api::ExportSpec) -> SRes<folo_api::ExportResult>;
-                fn list_runs(&self) -> SRes<Vec<Run>>;
-                fn create_run(&self, a: TrainConfig) -> SRes<Run>;
-                fn move_run(&self, a: &str, b: folo_server::store::QueueMove) -> SRes<Run>;
-                fn delete_run(&self, a: &str) -> SRes<()>;
-                fn run_metrics(&self, a: &str, b: &folo_server::store::MetricsQuery) -> SRes<folo_api::RunMetrics>;
-                fn run_logs(&self, a: &str, b: &folo_server::store::LogsQuery) -> SRes<folo_api::RunLogs>;
-                fn run_samples(&self, a: &str, b: Option<u32>) -> SRes<folo_api::RunSamples>;
-                fn subscribe(&self, a: &str) -> SRes<folo_server::store::Subscription>;
+                fn list_datasets(&self) -> SRes<Vec<folo_api::Dataset>>; fn register_dataset(&self, a: RegisterDataset) -> SRes<folo_api::Dataset>;
+                fn get_dataset(&self, a: &str) -> SRes<folo_api::Dataset>; fn delete_dataset(&self, a: &str) -> SRes<()>;
+                fn list_images(&self, a: &str, b: &folo_server::store::ImageQuery) -> SRes<folo_api::ImagePage>; fn create_synthetic(&self, a: folo_api::SyntheticDataset) -> SRes<folo_api::Dataset>;
+                fn list_issues(&self, a: &str, b: &folo_server::store::IssueQuery) -> SRes<folo_api::IssuePage>; fn image(&self, a: &str, b: &str, c: Option<u32>) -> SRes<folo_server::store::ImageData>;
+                fn list_models(&self) -> SRes<Vec<folo_api::Model>>; fn get_model(&self, a: &str) -> SRes<folo_api::Model>;
+                fn model_eval(&self, a: &str) -> SRes<folo_api::ModelEval>; fn export_model(&self, a: &str, b: folo_api::ExportSpec) -> SRes<folo_api::ExportResult>;
+                fn list_runs(&self) -> SRes<Vec<Run>>; fn create_run(&self, a: TrainConfig) -> SRes<Run>;
+                fn move_run(&self, a: &str, b: folo_server::store::QueueMove) -> SRes<Run>; fn delete_run(&self, a: &str) -> SRes<()>;
+                fn run_metrics(&self, a: &str, b: &folo_server::store::MetricsQuery) -> SRes<folo_api::RunMetrics>; fn run_logs(&self, a: &str, b: &folo_server::store::LogsQuery) -> SRes<folo_api::RunLogs>;
+                fn run_samples(&self, a: &str, b: Option<u32>) -> SRes<folo_api::RunSamples>; fn subscribe(&self, a: &str) -> SRes<folo_server::store::Subscription>;
                 fn predict(&self, a: folo_server::store::PredictInput) -> SRes<folo_api::PredictResponse>;
             }
         }
@@ -668,7 +606,7 @@ mod tests {
         };
         let run = |store: Arc<StopStore>, id, stop: &AtomicBool, ev| {
             follow_cloud_run_with_poll(
-                &CloudSession { store, local: None },
+                &StoreSession { store, local: None },
                 id,
                 stop,
                 ev,

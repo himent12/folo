@@ -12,52 +12,19 @@ const SHORT_CLASS: usize = 12;
 /// Most boxes a view (or a saved edit) lists; the image draws them all.
 pub const VIEW_BOXES: usize = 300;
 
-/// `[width, height]` of a view whose long side is at most `size` (never upscaled).
-pub fn frame(width: u32, height: u32, size: u32) -> [u32; 2] {
-    let (width, height) = (width.max(1), height.max(1));
-    let long = width.max(height);
-    if long <= size {
-        return [width, height];
-    }
-    let side = |v: u32| ((v as f64 * size as f64 / long as f64).round() as u32).clamp(1, size);
-    if width >= height { [size, side(height)] } else { [side(width), size] }
-}
-
-/// Unrounded box corners in pixels of `frame` (for drawing).
-pub fn view_corners(b: &BBox, (width, height): (u32, u32), frame: [u32; 2]) -> [f32; 4] {
-    let (sx, sy) = (frame[0] as f32 / width.max(1) as f32, frame[1] as f32 / height.max(1) as f32);
-    [b.x1 * sx, b.y1 * sy, b.x2 * sx, b.y2 * sy]
-}
-
-/// Stored box as a rounded [`PxBox`] clamped inside `frame`.
-pub fn to_view(b: &BBox, size: (u32, u32), frame: [u32; 2]) -> PxBox {
-    let [x1, y1, x2, y2] = view_corners(b, size, frame);
-    let px = |v: f32, side: u32| v.round().clamp(0.0, side as f32) as u32;
-    [b.class, px(x1, frame[0]), px(y1, frame[1]), px(x2, frame[0]), px(y2, frame[1])]
-}
-
-/// [`PxBox`] of `frame` converted back to stored pixels of a `width` × `height` image.
-pub fn from_view(p: &PxBox, (width, height): (u32, u32), frame: [u32; 2]) -> BBox {
-    let (sx, sy) = (width as f64 / frame[0].max(1) as f64, height as f64 / frame[1].max(1) as f64);
-    BBox {
-        class: p[0],
-        x1: (p[1] as f64 * sx) as f32,
-        y1: (p[2] as f64 * sy) as f32,
-        x2: (p[3] as f64 * sx) as f32,
-        y2: (p[4] as f64 * sy) as f32,
-    }
-}
-
-pub(crate) fn agent(a: LabelAgent) -> LabelAgentSummary {
-    map_fields!(a => LabelAgentSummary {
-        id, available, version, default_model, default_effort, hint;
-        models: a.models.into_iter().map(|m| m.id).collect(),
-    })
-}
-
-pub(crate) fn job(j: LabelJob) -> LabelJobSummary {
-    let (name, classes) = (short(&j.name, 128), summary_classes(&j.classes));
-    map_fields!(j => LabelJobSummary { id, status, counts, dataset_id; name: name, classes: classes })
+crate::delegate_methods! {
+    /// `[width, height]` of a view whose long side is at most `size` (never upscaled).
+    pub fn frame(width: u32, height: u32, size: u32) -> [u32; 2] => { let (w, h) = (width.max(1), height.max(1)); let long = w.max(h); if long <= size { [w, h] } else { let side = |v: u32| ((v as f64 * size as f64 / long as f64).round() as u32).clamp(1, size); if w >= h { [size, side(h)] } else { [side(w), size] } } };
+    /// Unrounded box corners in pixels of `frame` (for drawing).
+    pub fn view_corners(b: &BBox, (width, height): (u32, u32), frame: [u32; 2]) -> [f32; 4] => { let (sx, sy) = (frame[0] as f32 / width.max(1) as f32, frame[1] as f32 / height.max(1) as f32); [b.x1 * sx, b.y1 * sy, b.x2 * sx, b.y2 * sy] };
+    /// Stored box as a rounded [`PxBox`] clamped inside `frame`.
+    pub fn to_view(b: &BBox, size: (u32, u32), frame: [u32; 2]) -> PxBox => { let [x1, y1, x2, y2] = view_corners(b, size, frame); let px = |v: f32, side: u32| v.round().clamp(0.0, side as f32) as u32; [b.class, px(x1, frame[0]), px(y1, frame[1]), px(x2, frame[0]), px(y2, frame[1])] };
+    /// [`PxBox`] of `frame` converted back to stored pixels of a `width` × `height` image.
+    pub fn from_view(p: &PxBox, (width, height): (u32, u32), frame: [u32; 2]) -> BBox => { let (sx, sy) = (width as f64 / frame[0].max(1) as f64, height as f64 / frame[1].max(1) as f64); BBox { class: p[0], x1: (p[1] as f64 * sx) as f32, y1: (p[2] as f64 * sy) as f32, x2: (p[3] as f64 * sx) as f32, y2: (p[4] as f64 * sy) as f32 } };
+    pub(crate) fn agent(a: LabelAgent) -> LabelAgentSummary => map_fields!(a => LabelAgentSummary { id, available, version, default_model, default_effort, hint; models: a.models.into_iter().map(|m| m.id).collect() });
+    pub(crate) fn job(j: LabelJob) -> LabelJobSummary => { let (name, classes) = (short(&j.name, 128), summary_classes(&j.classes)); map_fields!(j => LabelJobSummary { id, status, counts, dataset_id; name: name, classes: classes }) };
+    fn short_err(i: &LabelImage) -> Option<String> => i.error.as_deref().map(|e| short(e, 300));
+    pub(crate) fn log_line(l: &LogLine) -> String => { let message = short(&l.message, 300); match l.level { LogLevel::Warn => format!("warn: {message}"), LogLevel::Error => format!("error: {message}"), _ => message } };
 }
 
 pub(crate) fn added(job_id: &str, adds: &[LabelImagesAdded], images: u64) -> LabelImagesAddedResult {
@@ -72,10 +39,6 @@ pub(crate) fn added(job_id: &str, adds: &[LabelImagesAdded], images: u64) -> Lab
             .map(|s| folo_api::SkippedImage { file: short(&s.file, 200), reason: short(&s.reason, 200) })
             .collect(),
     }
-}
-
-fn short_err(i: &LabelImage) -> Option<String> {
-    i.error.as_deref().map(|e| short(e, 300))
 }
 
 pub(crate) fn image_summary(i: &LabelImage, boxes: bool) -> LabelImageSummary {
@@ -102,15 +65,6 @@ pub(crate) fn image_view(i: &LabelImage, frame: [u32; 2], from: u32) -> LabelIma
         id: i.id.clone(), file: short(&i.file, 128), size: frame, error: short_err(i),
         revision: label_box_revision(&i.boxes), num_boxes: i.boxes.len() as u32, from, boxes,
     })
-}
-
-pub(crate) fn log_line(l: &LogLine) -> String {
-    let message = short(&l.message, 300);
-    match l.level {
-        LogLevel::Warn => format!("warn: {message}"),
-        LogLevel::Error => format!("error: {message}"),
-        _ => message,
-    }
 }
 
 /// Companion text beside a view, fitting within `budget` bytes (truncates boxes, never paging or classes).

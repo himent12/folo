@@ -86,15 +86,12 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Progress for a request with `token` (none without one).
-    pub fn new(peer: Peer<RoleServer>, token: Option<ProgressToken>) -> Progress {
-        Progress { target: token.map(|t| (peer, t)), last_sent: None, last_value: f64::NEG_INFINITY }
-    }
-
-    /// No progress (tests call tools without a peer).
-    #[cfg(test)]
-    pub fn none() -> Progress {
-        Progress { target: None, last_sent: None, last_value: f64::NEG_INFINITY }
+    crate::delegate_methods! {
+        /// Progress for a request with `token` (none without one).
+        pub fn new(peer: Peer<RoleServer>, token: Option<ProgressToken>) -> Progress => Progress { target: token.map(|t| (peer, t)), last_sent: None, last_value: f64::NEG_INFINITY };
+        /// No progress (tests call tools without a peer).
+        #[cfg(test)]
+        pub fn none() -> Progress => Progress { target: None, last_sent: None, last_value: f64::NEG_INFINITY };
     }
 
     /// Reports `done` of `total`. `last` forces the send.
@@ -237,36 +234,21 @@ impl Inner {
         e
     }
 
-    /// With `--confine`, fails unless dataset `id` reads only files inside the data dir.
-    pub(super) async fn ensure_dataset(&self, id: &str) -> Result<(), Error> {
-        if !self.confinement.active() {
-            return Ok(());
-        }
-        let (c, id) = (self.confinement.clone(), id.to_string());
-        self.blocking(move |s| c.dataset(s, &id)).await
-    }
-
-    /// Resolves an input path on the blocking pool (canonicalisation touches the disk).
-    pub(super) async fn resolve(&self, input: String) -> Result<std::path::PathBuf, Error> {
-        let paths = self.paths.clone();
-        run_blocking(move || paths.resolve(&input)).await
+    crate::delegate_methods! {
+        /// With `--confine`, fails unless dataset `id` reads only files inside the data dir.
+        pub(super) async fn ensure_dataset(&self, id: &str) -> Result<(), Error> => if !self.confinement.active() { Ok(()) } else { let (c, id) = (self.confinement.clone(), id.to_string()); self.blocking(move |s| c.dataset(s, &id)).await };
+        /// Resolves an input path on the blocking pool (canonicalisation touches the disk).
+        pub(super) async fn resolve(&self, input: String) -> Result<std::path::PathBuf, Error> => { let paths = self.paths.clone(); run_blocking(move || paths.resolve(&input)).await };
     }
 }
 
-fn mcp_code(mut e: Error) -> Error {
-    if matches!(e.body.code.as_str(), "invalid_body" | "invalid_query" | "invalid_path" | "bad_request") {
-        e.body.code = "invalid_arguments".into();
-        e.body.hint.get_or_insert_with(|| "check the tool's inputSchema (tools/list)".into());
-    }
-    e
+crate::delegate_methods! {
+    fn mcp_code(mut e: Error) -> Error => { if matches!(e.body.code.as_str(), "invalid_body" | "invalid_query" | "invalid_path" | "bad_request") { e.body.code = "invalid_arguments".into(); e.body.hint.get_or_insert_with(|| "check the tool's inputSchema (tools/list)".into()); } e };
+    pub(crate) fn join(e: tokio::task::JoinError) -> Error => Error::internal(format!("task failed: {e}"));
 }
 
 pub(super) async fn run_blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     tokio::task::spawn_blocking(f).await.map_err(join)?
-}
-
-pub(crate) fn join(e: tokio::task::JoinError) -> Error {
-    Error::internal(format!("task failed: {e}"))
 }

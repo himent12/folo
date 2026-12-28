@@ -138,16 +138,18 @@ fn print_human_table(
         .map(|(r, m, ms)| format!("{}x{}={m:.3} ({ms:.2}ms)", r[0], r[1]))
         .collect::<Vec<_>>()
         .join("  ");
-    out.human(format!(
-        "  summary  lighting_ret={:.3}  passive={:.3}  cut_drop={:.3}  vs_tracker={:+.3}",
-        sc.unseen_lighting_retention,
-        sc.passive_action_free_map50,
-        sc.scene_cut_drop_map50,
-        sc.vs_tracker_delta_map50,
-    ));
-    out.human(format!("  occlusion  {gaps}"));
-    out.human(format!("  scaling    {res}"));
-    out.human(format!("  fingerprint  {}", sc.fingerprint));
+    out.human_lines([
+        format!(
+            "  summary  lighting_ret={:.3}  passive={:.3}  cut_drop={:.3}  vs_tracker={:+.3}",
+            sc.unseen_lighting_retention,
+            sc.passive_action_free_map50,
+            sc.scene_cut_drop_map50,
+            sc.vs_tracker_delta_map50
+        ),
+        format!("  occlusion  {gaps}"),
+        format!("  scaling    {res}"),
+        format!("  fingerprint  {}", sc.fingerprint),
+    ]);
     if let Some(p) = out_path {
         out.human(format!("  saved        {}", json::path(p)));
     }

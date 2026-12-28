@@ -8,12 +8,8 @@ use folo_server::system::CpuSimd;
 use serde_json::json;
 
 use crate::cli::DoctorArgs;
-use crate::output::{CliError, Out, record_path};
+use crate::output::{CliError, Out, fmt_gib, record_path};
 use crate::serve::{DEFAULT_WEB_DIR, resolve_web};
-
-fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SimdOverrides {
@@ -23,23 +19,9 @@ pub(crate) struct SimdOverrides {
 }
 
 impl SimdOverrides {
-    pub(crate) fn from_env() -> Self {
-        Self {
-            scalar: std::env::var_os("FOLO_Q8_SCALAR").is_some(),
-            no_vnni: std::env::var_os("FOLO_Q8_NO_VNNI").is_some(),
-            no_avx512: std::env::var_os("FOLO_Q8_NO_AVX512").is_some(),
-        }
-    }
-
-    pub(crate) fn active_names(self) -> Vec<&'static str> {
-        [
-            (self.scalar, "FOLO_Q8_SCALAR"),
-            (self.no_vnni, "FOLO_Q8_NO_VNNI"),
-            (self.no_avx512, "FOLO_Q8_NO_AVX512"),
-        ]
-        .into_iter()
-        .filter_map(|(on, name)| on.then_some(name))
-        .collect()
+    delegate_methods! {
+        pub(crate) fn from_env() -> Self => Self { scalar: std::env::var_os("FOLO_Q8_SCALAR").is_some(), no_vnni: std::env::var_os("FOLO_Q8_NO_VNNI").is_some(), no_avx512: std::env::var_os("FOLO_Q8_NO_AVX512").is_some() };
+        pub(crate) fn active_names(self) -> Vec<&'static str> => [(self.scalar, "FOLO_Q8_SCALAR"), (self.no_vnni, "FOLO_Q8_NO_VNNI"), (self.no_avx512, "FOLO_Q8_NO_AVX512")].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
     }
 }
 
@@ -51,7 +33,7 @@ fn format_simd(simd: &CpuSimd, overrides: SimdOverrides) -> String {
         (simd.neon, "neon"),
     ]
     .into_iter()
-    .filter_map(|(on, name)| on.then_some(name))
+    .filter_map(|(on, n)| on.then_some(n))
     .collect();
     let isa = if isas.is_empty() { "none".to_string() } else { isas.join(", ") };
     let mut notes = vec![format!("int8: {}", simd.int8_kernel)];
@@ -67,20 +49,10 @@ fn format_simd(simd: &CpuSimd, overrides: SimdOverrides) -> String {
     format!("{isa} ({})", notes.join("; "))
 }
 
-fn abs_path(p: PathBuf) -> PathBuf {
-    std::path::absolute(&p).unwrap_or(p)
-}
-
-fn non_empty_env(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-fn resolved_home_dir() -> PathBuf {
-    non_empty_env("FOLO_HOME").unwrap_or_else(|| {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map_or_else(|| PathBuf::from(".folo"), |h| PathBuf::from(h).join(".folo"))
-    })
+delegate_methods! {
+    fn abs_path(p: PathBuf) -> PathBuf => std::path::absolute(&p).unwrap_or(p);
+    fn non_empty_env(name: &str) -> Option<PathBuf> => std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    fn resolved_home_dir() -> PathBuf => non_empty_env("FOLO_HOME").unwrap_or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map_or_else(|| PathBuf::from(".folo"), |h| PathBuf::from(h).join(".folo")));
 }
 
 pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
@@ -155,39 +127,40 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         "web_source": web_source, "web_folo_wasm": served_wasm,
     }));
 
-    out.human(format!("folo      {VERSION}"));
-    out.human(format!("os        {} ({})", host.os, host.arch));
-    out.human(format!("cpu       {} ({} threads)", host.cpu_name, host.cpu_threads));
-    out.human(format!("simd      {}", format_simd(&simd, simd_overrides)));
-    out.human(format!(
-        "memory    {} total, {} available",
-        gib(host.memory_total_bytes),
-        gib(host.memory_available_bytes)
-    ));
-    out.human(format!("data      {}", record_path(&data_dir)));
-    out.human(format!("weights   {}", record_path(&weights_dir)));
-    out.human(if cache_disabled {
+    let cache_line = if cache_disabled {
         format!("cache     {} (disabled by FOLO_NO_CACHE)", record_path(&cache_dir))
     } else {
         format!("cache     {}", record_path(&cache_dir))
-    });
+    };
+    out.human_lines([
+        format!("folo      {VERSION}"),
+        format!("os        {} ({})", host.os, host.arch),
+        format!("cpu       {} ({} threads)", host.cpu_name, host.cpu_threads),
+        format!("simd      {}", format_simd(&simd, simd_overrides)),
+        format!(
+            "memory    {} total, {} available",
+            fmt_gib(host.memory_total_bytes),
+            fmt_gib(host.memory_available_bytes)
+        ),
+        format!("data      {}", record_path(&data_dir)),
+        format!("weights   {}", record_path(&weights_dir)),
+        cache_line,
+    ]);
     if adapters.is_empty() {
         out.human("gpu       no adapters found (Vulkan / DX12 / Metal); FOLO runs on the CPU");
     }
-    for a in &adapters {
-        out.human(format!("gpu       {a}"));
-    }
+    out.human_lines(adapters.iter().map(|a| format!("gpu       {a}")));
     match &selected {
-        Ok((s, tc)) => {
-            out.human(format!(
+        Ok((s, tc)) => out.human_lines([
+            format!(
                 "gpu       FOLO uses [{}] {} ({}); set {} to pick another",
                 s.index,
                 s.name,
                 s.backend,
                 folo_gpu::context::ENV_ADAPTER
-            ));
-            out.human(format!("gpu       tensor cores (f16): {tc}"));
-        }
+            ),
+            format!("gpu       tensor cores (f16): {tc}"),
+        ]),
         Err(e) => out.human(format!("gpu       no usable adapter: {e}")),
     }
     let tc = &capabilities.tensor_cores;
@@ -205,7 +178,6 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         }
         Some(why) => format!("not available: {why}"),
     };
-    out.human(format!("amp       {amp}"));
     let web = if web_ready {
         "built"
     } else if web_exists {
@@ -213,23 +185,28 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
     } else {
         "not built (run `npm ci && npm run build` in web/)"
     };
-    out.human(format!("web/dist  {} — {web}", folo_api::json::path(&web_dir)));
     let studio = match embedded_files {
         Some(n) if web_source == "embedded" => format!("embedded ({n} files); `folo serve` uses it"),
         Some(n) => format!("embedded ({n} files); `folo serve --web-dir` overrides it"),
-        None => "not embedded (build with --features embed-web)".to_string(),
+        None => "not embedded (build with --features embed-web)".into(),
     };
-    out.human(format!("studio    {studio}"));
-    let source = if web_source == "embedded" {
-        "the embedded Studio".to_string()
+    let source =
+        if web_source == "embedded" { "the embedded Studio".into() } else { folo_api::json::path(&web_dir) };
+    let browser = if served_wasm {
+        format!(
+            "browser   folo-wasm in {source}; the Playground can run models in the browser (WebGPU or CPU)"
+        )
     } else {
-        folo_api::json::path(&web_dir)
+        format!(
+            "browser   no folo-wasm in {source}; the Playground runs models on the server only (build it with scripts/build-wasm before `npm run build`)"
+        )
     };
-    out.human(if served_wasm {
-        format!("browser   folo-wasm in {source}; the Playground can run models in the browser (WebGPU or CPU)")
-    } else {
-        format!("browser   no folo-wasm in {source}; the Playground runs models on the server only (build it with scripts/build-wasm before `npm run build`)")
-    });
+    out.human_lines([
+        format!("amp       {amp}"),
+        format!("web/dist  {} — {web}", folo_api::json::path(&web_dir)),
+        format!("studio    {studio}"),
+        browser,
+    ]);
     Ok(())
 }
 

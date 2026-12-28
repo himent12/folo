@@ -11,9 +11,16 @@ use crate::test_support::{Defer, LoopbackServer, Request, TestHttp, open_entry, 
 
 pub(super) const THREE: PartLimits = PartLimits { records: 3, boxes: 10, bytes: usize::MAX };
 
-pub(super) fn record(image: &str, boxes: usize) -> BenchPrediction {
-    let det = folo_api::BenchDetection { class: 0, score: 1.0, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 };
-    BenchPrediction { image: image.into(), condition: None, severity: None, boxes: vec![det; boxes] }
+crate::delegate_methods! {
+    pub(super) fn record(image: &str, boxes: usize) -> BenchPrediction => BenchPrediction { image: image.into(), condition: None, severity: None, boxes: vec![folo_api::BenchDetection { class: 0, score: 1.0, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }; boxes] };
+    pub(super) fn http(url: &str) -> Benchmarks => Benchmarks::Http(Arc::new(crate::proxy::HttpStore::new(url, None)));
+    pub(super) fn starts_entry(l: &str) -> bool => l.starts_with("POST") && (l.contains("/entries ") || l.contains("/entries?"));
+    pub(super) fn stops_entry(l: &str) -> bool => l.starts_with("POST") && (l.contains("/stop ") || l.contains("/stop?"));
+    pub(super) fn finishes_entry(l: &str) -> bool => l.starts_with("POST") && l.contains("/finish ");
+    pub(super) fn reads_entry(l: &str) -> bool => l.starts_with("GET") && l.contains("/entries/");
+    pub(super) fn entry_id_from_line(l: &str, has_action: bool) -> &str => l.split(' ').nth(1).unwrap().split('?').next().unwrap().rsplit('/').nth(usize::from(has_action)).unwrap();
+    pub(super) fn write_jsonl(dir: &Path, name: &str, lines: &[String]) -> PathBuf => { let file = dir.join(name); crate::test_support::write_file(&file, lines.join("\n").as_bytes()); file };
+    pub(super) fn whole_file(dir: &Path) -> PathBuf => prediction_file(dir, "whole.jsonl", "4");
 }
 
 pub(super) fn bench_store(home: &Path) -> (Arc<folo_server::RealStore>, String) {
@@ -50,10 +57,6 @@ pub(super) fn with_server(name: &str, f: impl FnOnce(&str, &str, &Path)) {
     f(&url, &id, home.path());
 }
 
-pub(super) fn http(url: &str) -> Benchmarks {
-    Benchmarks::Http(Arc::new(crate::proxy::HttpStore::new(url, None)))
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Fate {
     Pass,
@@ -66,22 +69,6 @@ impl From<bool> for Fate {
     fn from(lose: bool) -> Fate {
         if lose { Fate::LoseAnswer } else { Fate::Pass }
     }
-}
-
-pub(super) fn starts_entry(l: &str) -> bool {
-    l.starts_with("POST") && (l.contains("/entries ") || l.contains("/entries?"))
-}
-pub(super) fn stops_entry(l: &str) -> bool {
-    l.starts_with("POST") && (l.contains("/stop ") || l.contains("/stop?"))
-}
-pub(super) fn finishes_entry(l: &str) -> bool {
-    l.starts_with("POST") && l.contains("/finish ")
-}
-pub(super) fn reads_entry(l: &str) -> bool {
-    l.starts_with("GET") && l.contains("/entries/")
-}
-pub(super) fn entry_id_from_line(l: &str, has_action: bool) -> &str {
-    l.split(' ').nth(1).unwrap().split('?').next().unwrap().rsplit('/').nth(usize::from(has_action)).unwrap()
 }
 
 pub(super) struct Forwarder {
@@ -180,12 +167,6 @@ fn forward(client: &mut std::net::TcpStream, request: Request, upstream: &str, f
     let _ = client.shutdown(std::net::Shutdown::Both);
 }
 
-pub(super) fn write_jsonl(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
-    let file = dir.join(name);
-    crate::test_support::write_file(&file, lines.join("\n").as_bytes());
-    file
-}
-
 pub(super) fn prediction_file(dir: &Path, name: &str, last_haze: &str) -> PathBuf {
     let mut lines: Vec<_> = (1..=4).map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)).collect();
     lines.extend(
@@ -193,8 +174,4 @@ pub(super) fn prediction_file(dir: &Path, name: &str, last_haze: &str) -> PathBu
             .map(|i| format!(r#"{{"image":"{i}","condition":"haze","severity":2,"boxes":[]}}"#)),
     );
     write_jsonl(dir, name, &lines)
-}
-
-pub(super) fn whole_file(dir: &Path) -> PathBuf {
-    prediction_file(dir, "whole.jsonl", "4")
 }

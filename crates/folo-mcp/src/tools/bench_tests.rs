@@ -19,24 +19,9 @@ use crate::test_support::{
     str_field, write_file,
 };
 
-fn truth_line(im: &folo_api::BenchImage, score: f64, haze: bool) -> String {
-    let boxes: Vec<_> = im
-        .boxes
-        .iter()
-        .map(|b| json!({ "class": b.class, "score": score, "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2 }))
-        .collect();
-    if haze {
-        json!({ "image": im.id, "condition": "haze", "severity": 2, "boxes": boxes })
-    } else {
-        json!({ "image": im.id, "boxes": boxes })
-    }
-    .to_string()
-}
-
-fn truth_lines(store: &RealStore, id: &str, score: f64) -> (Vec<folo_api::BenchImage>, Vec<String>) {
-    let imgs = store.benches().unwrap().images(id, 0, 1000, None).unwrap().images;
-    let lines = imgs.iter().map(|im| truth_line(im, score, false)).collect();
-    (imgs, lines)
+crate::delegate_methods! {
+    fn truth_line(im: &folo_api::BenchImage, score: f64, haze: bool) -> String => { let boxes: Vec<_> = im.boxes.iter().map(|b| json!({ "class": b.class, "score": score, "x1": b.x1, "y1": b.y1, "x2": b.x2, "y2": b.y2 })).collect(); if haze { json!({ "image": im.id, "condition": "haze", "severity": 2, "boxes": boxes }) } else { json!({ "image": im.id, "boxes": boxes }) }.to_string() };
+    fn truth_lines(store: &RealStore, id: &str, score: f64) -> (Vec<folo_api::BenchImage>, Vec<String>) => { let imgs = store.benches().unwrap().images(id, 0, 1000, None).unwrap().images; let lines = imgs.iter().map(|im| truth_line(im, score, false)).collect(); (imgs, lines) };
 }
 
 async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
@@ -128,6 +113,20 @@ fn benchmark_detail_and_entry_fit_the_result_limit() {
     use super::results::{MAX_RESULT_BYTES, json_len};
     let (wide, ctrl) = (|n: usize| "\u{1F600}".repeat(n), |n: usize| "\u{1}".repeat(n));
     let mk_detail = |classes: Vec<String>, description: String, names: &dyn Fn(usize) -> String| {
+        let leaderboard = (0..50)
+            .map(|i| crate::types::BenchEntryRow {
+                id: format!("be_{i}"),
+                name: names(i),
+                kind: "model".into(),
+                status: folo_api::BenchEntryStatus::Done,
+                images: 5000,
+                score: Some(50.0),
+                partial: false,
+                map50_95: Some(0.5),
+                ci95: Some([0.4, 0.6]),
+                stale: false,
+            })
+            .collect();
         crate::types::BenchDetail {
             id: "bn_1".into(),
             name: "b".into(),
@@ -141,20 +140,7 @@ fn benchmark_detail_and_entry_fit_the_result_limit() {
             seed: 0,
             fingerprint: "f".repeat(64),
             active: false,
-            leaderboard: (0..50)
-                .map(|i| crate::types::BenchEntryRow {
-                    id: format!("be_{i}"),
-                    name: names(i),
-                    kind: "model".into(),
-                    status: folo_api::BenchEntryStatus::Done,
-                    images: 5000,
-                    score: Some(50.0),
-                    partial: false,
-                    map50_95: Some(0.5),
-                    ci95: Some([0.4, 0.6]),
-                    stale: false,
-                })
-                .collect(),
+            leaderboard,
         }
     };
     let check_fit = |d: &mut crate::types::BenchDetail| {

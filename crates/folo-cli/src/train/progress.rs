@@ -66,13 +66,11 @@ impl Progress {
                     return;
                 }
                 let filled = (((k as f64 / nb as f64) * BAR as f64).round() as usize).min(BAR);
-                let eta = {
-                    let secs = s.eta_s.max(0.0).round() as u64;
-                    if secs >= 3600 {
-                        format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
-                    } else {
-                        format!("{}m{:02}s", secs / 60, secs % 60)
-                    }
+                let secs = s.eta_s.max(0.0).round() as u64;
+                let eta = if secs >= 3600 {
+                    format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
+                } else {
+                    format!("{}m{:02}s", secs / 60, secs % 60)
                 };
                 let line = format!(
                     "epoch {:>3}/{} [{}{}] {:>4}/{nb}  box {:.3}  cls {:.3}  dfl {:.3}  {:>6.1} img/s  ETA {eta}",
@@ -87,22 +85,21 @@ impl Progress {
                     s.imgs_per_s
                 );
                 let mut stdout = std::io::stdout().lock();
-                if self.tty {
-                    let _ = write!(stdout, "\r\x1b[2K{line}");
+                let _ = if self.tty {
                     self.live = true;
+                    write!(stdout, "\r\x1b[2K{line}")
                 } else {
-                    let _ = writeln!(stdout, "{line}");
-                }
+                    writeln!(stdout, "{line}")
+                };
                 let _ = stdout.flush();
             }
             RunEvent::Epoch(ep) => {
                 self.end_line();
-                if !self.header {
+                if !std::mem::replace(&mut self.header, true) {
                     println!(
                         "{:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9} {:>7}",
                         "epoch", "box", "cls", "dfl", "P", "R", "mAP50", "mAP50-95", "time"
                     );
-                    self.header = true;
                 }
                 let (l, v) = (&ep.train_loss, &ep.val);
                 println!(
@@ -151,23 +148,14 @@ pub(super) fn auto_batch_json(
     }
     if let Some(plan) = plan {
         let mut v = serde_json::to_value(plan).expect("AutoBatchPlan serializes");
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("probed".into(), json!(true));
-        }
+        v["probed"] = json!(true);
         return Some(v);
     }
     let mut v = json!({
-        "probed": false,
-        "chosen_batch": cfg.batch,
-        "grad_accum": accumulate,
-        "effective_batch": cfg.batch.saturating_mul(accumulate),
-        "target_utilization": cfg.auto_batch_target,
+        "probed": false, "chosen_batch": cfg.batch, "grad_accum": accumulate,
+        "effective_batch": cfg.batch.saturating_mul(accumulate), "target_utilization": cfg.auto_batch_target,
     });
-    if resumed {
-        v["resumed"] = json!(true);
-    } else {
-        v["fallback"] = json!("cpu");
-    }
+    v[if resumed { "resumed" } else { "fallback" }] = if resumed { json!(true) } else { json!("cpu") };
     Some(v)
 }
 
@@ -182,19 +170,15 @@ pub(super) fn finish(
     let best_metrics = recover_best_metrics(s, run_dir);
     let path = |p: &Option<PathBuf>| p.as_ref().map(json::path);
     let mut done = json!({
-        "event": "done",
-        "status": s.status,
-        "run_dir": json::path(run_dir),
-        "epochs_completed": s.epochs_completed,
-        "epochs": cfg.epochs,
-        "early_stopped": s.early_stopped,
+        "event": "done", "status": s.status, "run_dir": json::path(run_dir),
+        "epochs_completed": s.epochs_completed, "epochs": cfg.epochs, "early_stopped": s.early_stopped,
         "best": s.best.map(|(epoch, fitness)| json!({ "epoch": epoch, "map50_95": fitness })),
         "best_metrics": best_metrics,
         "weights": { "best": path(&s.best_weights), "last": path(&s.last) },
         "resolved": resolved,
     });
-    if let (Some(ab), Some(obj)) = (auto_batch, done.as_object_mut()) {
-        obj.insert("auto_batch".into(), ab.clone());
+    if let Some(ab) = auto_batch {
+        done["auto_batch"] = ab.clone();
     }
     out.record(&done);
     let verb = match s.status {
@@ -249,22 +233,20 @@ pub(super) fn recover_best_metrics(s: &TrainSummary, run_dir: &Path) -> Option<f
     let mut matched: Option<folo_api::ValMetrics> = None;
     for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
         let trimmed = line.trim();
-        if !serde_json::from_str::<EventTag<'_>>(trimmed).is_ok_and(|t| t.event == "epoch") {
-            continue;
-        }
         let Ok(ep) = serde_json::from_str::<folo_api::Epoch>(trimmed) else { continue };
-        if ep.epoch != best_epoch
+        if !serde_json::from_str::<EventTag<'_>>(trimmed).is_ok_and(|t| t.event == "epoch")
+            || ep.epoch != best_epoch
             || ep.val.per_class.is_empty()
             || ((ep.val.map50_95 as f64) - best_fitness).abs() > 1e-5
         {
             continue;
         }
         if let Some(ref m) = cur
-            && (!(close(ep.val.map50, m.map50)
-                && close(ep.val.map50_95, m.map50_95)
-                && close(ep.val.precision, m.precision)
-                && close(ep.val.recall, m.recall))
-                || matches!((ep.val.best_f1_conf, m.best_f1_conf), (Some(a), Some(b)) if !close(a, b)))
+            && !([ep.val.map50, ep.val.map50_95, ep.val.precision, ep.val.recall]
+                .into_iter()
+                .zip([m.map50, m.map50_95, m.precision, m.recall])
+                .all(|(a, b)| close(a, b))
+                && !matches!((ep.val.best_f1_conf, m.best_f1_conf), (Some(a), Some(b)) if !close(a, b)))
         {
             continue;
         }
@@ -296,21 +278,9 @@ mod tests {
     use folo_api::{ClassMetrics, Epoch, Loss, ValMetrics};
     use folo_test_support::TestDir;
 
-    fn sample_val(map50_95: f32, per_class: Vec<ClassMetrics>) -> ValMetrics {
-        ValMetrics { map50: 0.5, map50_95, precision: 0.6, recall: 0.7, best_f1_conf: Some(0.42), per_class }
-    }
-
-    fn sample_summary(best: Option<(u32, f64)>, best_metrics: Option<ValMetrics>) -> TrainSummary {
-        TrainSummary {
-            status: RunStatus::Completed,
-            epochs_completed: 2,
-            early_stopped: false,
-            best,
-            best_metrics,
-            epochs: Vec::new(),
-            last: None,
-            best_weights: None,
-        }
+    delegate_methods! {
+        fn sample_val(map50_95: f32, per_class: Vec<ClassMetrics>) -> ValMetrics => ValMetrics { map50: 0.5, map50_95, precision: 0.6, recall: 0.7, best_f1_conf: Some(0.42), per_class };
+        fn sample_summary(best: Option<(u32, f64)>, best_metrics: Option<ValMetrics>) -> TrainSummary => TrainSummary { status: RunStatus::Completed, epochs_completed: 2, early_stopped: false, best, best_metrics, epochs: Vec::new(), last: None, best_weights: None };
     }
 
     #[test]

@@ -22,19 +22,11 @@ use super::{PredictSession, format_boxes_json, image_line, save_frame};
 
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
-/// Shared HTTP read and video probe timeout.
-pub(super) fn stream_timeout() -> Duration {
-    let ms = std::env::var("FOLO_STREAM_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(15_000);
-    Duration::from_millis(ms)
-}
-
-/// Read a positive per-frame size cap, ignoring invalid overrides.
-pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default)
+delegate_methods! {
+    /// Shared HTTP read and video probe timeout.
+    pub(super) fn stream_timeout() -> Duration => Duration::from_millis(std::env::var("FOLO_STREAM_TIMEOUT_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(15_000));
+    /// Read a positive per-frame size cap, ignoring invalid overrides.
+    pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize => std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default);
 }
 
 /// Payload delivered by a [`FrameSource`].
@@ -129,38 +121,35 @@ impl InterruptibleReader {
                 }
             }
         });
+        let (mut req_tx, mut resp_rx, mut join) = (Some(req_tx), Some(resp_rx), Some(join));
+        let mut cleanup = |cancel: bool| {
+            drop(req_tx.take());
+            drop(resp_rx.take());
+            if cancel {
+                cancel_slot.cancel();
+            }
+            if cancel_slot.had_child()
+                && let Some(j) = join.take()
+            {
+                let _ = j.join();
+            }
+        };
         loop {
             match open_rx.recv_timeout(INTERRUPT_POLL) {
                 Ok(Ok(source_fps)) => {
-                    return Ok(OpenOutcome::Ready(Self {
-                        req_tx: Some(req_tx),
-                        resp_rx: Some(resp_rx),
-                        cancel_slot,
-                        join: Some(join),
-                        source_fps,
-                    }));
+                    return Ok(OpenOutcome::Ready(Self { req_tx, resp_rx, cancel_slot, join, source_fps }));
                 }
                 Ok(Err(e)) => {
                     drop(open_rx);
-                    drop(req_tx);
-                    drop(resp_rx);
-                    if cancel_slot.had_child() {
-                        let _ = join.join();
-                    }
+                    cleanup(false);
                     return Err(e);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stop.load(Ordering::Relaxed) {
-                        drop(open_rx);
-                        drop(req_tx);
-                        drop(resp_rx);
-                        cancel_slot.cancel();
-                        if cancel_slot.had_child() {
-                            let _ = join.join();
-                        }
-                        return Ok(OpenOutcome::Interrupted);
-                    }
+                Err(mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => {
+                    drop(open_rx);
+                    cleanup(true);
+                    return Ok(OpenOutcome::Interrupted);
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(rt_err("internal", "stream opener terminated unexpectedly"));
                 }
@@ -168,8 +157,8 @@ impl InterruptibleReader {
         }
     }
 
-    fn source_fps(&self) -> Option<f64> {
-        self.source_fps
+    delegate_methods! {
+        fn source_fps(&self) -> Option<f64> => self.source_fps;
     }
 
     fn next(&self, pixels: Vec<u8>, stop: &AtomicBool) -> Result<NextOutcome, CliError> {
@@ -245,8 +234,9 @@ struct BoundedTrackCounter {
 }
 
 impl BoundedTrackCounter {
-    fn reset_clip(&mut self) {
-        self.live_in_clip.clear();
+    delegate_methods! {
+        fn reset_clip(&mut self) => self.live_in_clip.clear();
+        fn total(&self) -> usize => self.total;
     }
 
     fn record(&mut self, frame_id: u64, track_buffer: u32, active: &[folo_vision::TrackedDetection]) {
@@ -257,10 +247,6 @@ impl BoundedTrackCounter {
         }
         let retain_after = frame_id.saturating_sub(u64::from(track_buffer).saturating_add(1));
         self.live_in_clip.retain(|_, &mut seen_at| seen_at >= retain_after);
-    }
-
-    fn total(&self) -> usize {
-        self.total
     }
 }
 
@@ -443,19 +429,11 @@ pub(super) fn run_stream_with_stop(
                 let (boxes_json, count, summary) =
                     format_boxes_json(&p, tracks.as_deref(), session.predictor.classes());
                 let mut rec = json!({
-                    "event": "prediction",
-                    "frame": frame_num,
-                    "source_frame": meta.source_frame,
-                    "timestamp_ms": json::round_ms(meta.timestamp_ms),
-                    "source": meta.source,
-                    "width": p.width,
-                    "height": p.height,
-                    "image": { "width": p.width, "height": p.height },
-                    "boxes": boxes_json,
-                    "timing": ti.to_api(),
-                    "device": session.device,
-                    "dtype": session.precision,
-                    "saved": saved.map(record_path),
+                    "event": "prediction", "frame": frame_num, "source_frame": meta.source_frame,
+                    "timestamp_ms": json::round_ms(meta.timestamp_ms), "source": meta.source,
+                    "width": p.width, "height": p.height, "image": { "width": p.width, "height": p.height },
+                    "boxes": boxes_json, "timing": ti.to_api(), "device": session.device,
+                    "dtype": session.precision, "saved": saved.map(record_path),
                 });
                 view.record(&mut rec);
                 if tracks.is_some() {
@@ -474,9 +452,7 @@ pub(super) fn run_stream_with_stop(
             if let Some((err_src, err_frame, msg)) = pending_decode_err.take() {
                 failed += 1;
                 emit(&json!({
-                    "event": "error",
-                    "source": err_src,
-                    "source_frame": err_frame,
+                    "event": "error", "source": err_src, "source_frame": err_frame,
                     "error": { "code": "image_decode_failed", "message": msg },
                 }))?;
                 if !out.json {
@@ -674,30 +650,29 @@ mod tests {
         args.conf = 1.0;
         args.explicit.push("conf".into());
         let out = Out { json: false };
-        let (_, prepared) = validate_upfront(&args).unwrap();
-        let session = setup_session(&args, prepared, None, out).unwrap();
-        let open: StreamOpenFn = Box::new(|_| Ok(Box::new(Tagged(0))));
         let stop = Arc::new(AtomicBool::new(false));
-        run_stream_with_stop(session, vec![("tagged".into(), open)], &args, out, stop).unwrap();
+        let run = |args: &PredictArgs, label: &str, open: StreamOpenFn, stop: Arc<AtomicBool>| {
+            let (_, prepared) = validate_upfront(args).unwrap();
+            let session = setup_session(args, prepared, None, out).unwrap();
+            run_stream_with_stop(session, vec![(label.into(), open)], args, out, stop)
+        };
+        run(&args, "tagged", Box::new(|_| Ok(Box::new(Tagged(0)))), stop.clone()).unwrap();
         for (i, value) in [1, 3, 5, 7].into_iter().enumerate() {
             let saved = folo_data::read_image(&dir.join(format!("out/frame_{i:06}.png"))).unwrap();
             assert_eq!(saved, Image::new(32, 32, [value; 3]));
         }
 
         // Decoded encoded-stream (e.g. MJPEG) images stay out of the RGB24 pixel pool across batches.
-        struct EncodedOnly {
-            idx: usize,
-            png: Vec<u8>,
-        }
+        struct EncodedOnly(usize, Vec<u8>);
         impl FrameSource for EncodedOnly {
             fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
                 assert!(pixels.is_empty(), "decoded encoded frames must stay out of the pixel pool");
-                if self.idx >= 4 {
+                if self.0 >= 4 {
                     return Ok(None);
                 }
-                let idx = self.idx;
-                self.idx += 1;
-                let bytes = if idx.is_multiple_of(2) { self.png.clone() } else { b"skipped".to_vec() };
+                let idx = self.0;
+                self.0 += 1;
+                let bytes = if idx.is_multiple_of(2) { self.1.clone() } else { b"skipped".to_vec() };
                 Ok(Some(RawFrame {
                     data: RawFrameData::Encoded(bytes),
                     source_frame: idx,
@@ -708,11 +683,7 @@ mod tests {
             }
         }
         let png = folo_data::encode(&Image::new(32, 32, [9, 9, 9]), ImageFormat::Png).unwrap();
-        let (_, prepared) = validate_upfront(&args).unwrap();
-        let session = setup_session(&args, prepared, None, out).unwrap();
-        let open: StreamOpenFn = Box::new(move |_| Ok(Box::new(EncodedOnly { idx: 0, png })));
-        let stop = Arc::new(AtomicBool::new(false));
-        run_stream_with_stop(session, vec![("encoded".into(), open)], &args, out, stop).unwrap();
+        run(&args, "encoded", Box::new(move |_| Ok(Box::new(EncodedOnly(0, png)))), stop).unwrap();
     }
 
     #[test]

@@ -4,45 +4,15 @@
 use super::*;
 use crate::test_support::assert_hint;
 
-fn submit(url: &str, id: &str, name: &str, file: &Path) -> Result<BenchEntry, Error> {
-    http(url).submit_in(id, name.into(), true, file, THREE, &AtomicBool::new(false))
-}
-fn submit_whole(url: &str, id: &str, name: &str, dir: &Path) -> Result<BenchEntry, Error> {
-    submit(url, id, name, &whole_file(dir))
-}
-fn submit_recs(
-    url: &str,
-    id: &str,
-    name: &str,
-    records: impl Iterator<Item = Result<BenchPrediction, Error>>,
-    stop: &AtomicBool,
-) -> Result<BenchEntry, Error> {
-    http(url).submit_numbered_records(
-        id,
-        name.into(),
-        true,
-        "f",
-        records.enumerate().map(|(i, r)| r.map(|p| (i + 1, p))),
-        THREE,
-        stop,
-    )
-}
-fn hint(e: &Error) -> &str {
-    e.body.hint.as_deref().unwrap_or_default()
-}
-fn bad_file(dir: &Path) -> PathBuf {
-    write_jsonl(dir, "bad.jsonl", &["1", "2", "3", "99"].map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)))
-}
-fn conflict_file(dir: &Path) -> PathBuf {
-    let file = dir.join("conflict.jsonl");
-    std::fs::write(&file, "{\"image\":\"1\",\"boxes\":[]}\n{\"image\":\"2\",\"boxes\":[]}\n{\"image\":\"3\",\"boxes\":[]}\n\n{\"image\":\"1\",\"boxes\":[{\"class\":0,\"score\":0.5,\"x1\":5,\"y1\":5,\"x2\":15,\"y2\":15}]}\n").unwrap();
-    file
-}
-fn clear_entries(url: &str, id: &str) {
-    let b = http(url);
-    for e in b.entries(id).unwrap() {
-        let _ = (b.stop_entry(id, &e.id), b.delete_entry(id, &e.id));
-    }
+crate::delegate_methods! {
+    fn submit(url: &str, id: &str, name: &str, file: &Path) -> Result<BenchEntry, Error> => http(url).submit_in(id, name.into(), true, file, THREE, &AtomicBool::new(false));
+    fn submit_whole(url: &str, id: &str, name: &str, dir: &Path) -> Result<BenchEntry, Error> => submit(url, id, name, &whole_file(dir));
+    fn submit_recs(url: &str, id: &str, name: &str, records: impl Iterator<Item = Result<BenchPrediction, Error>>, stop: &AtomicBool) -> Result<BenchEntry, Error> => http(url).submit_numbered_records(id, name.into(), true, "f", records.enumerate().map(|(i, r)| r.map(|p| (i + 1, p))), THREE, stop);
+    fn hint(e: &Error) -> &str => e.body.hint.as_deref().unwrap_or_default();
+    fn bad_file(dir: &Path) -> PathBuf => write_jsonl(dir, "bad.jsonl", &["1", "2", "3", "99"].map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)));
+    fn conflict_file(dir: &Path) -> PathBuf => { let f = dir.join("conflict.jsonl"); std::fs::write(&f, "{\"image\":\"1\",\"boxes\":[]}\n{\"image\":\"2\",\"boxes\":[]}\n{\"image\":\"3\",\"boxes\":[]}\n\n{\"image\":\"1\",\"boxes\":[{\"class\":0,\"score\":0.5,\"x1\":5,\"y1\":5,\"x2\":15,\"y2\":15}]}\n").unwrap(); f };
+    fn clear_entries(url: &str, id: &str) => { let b = http(url); for e in b.entries(id).unwrap() { let _ = (b.stop_entry(id, &e.id), b.delete_entry(id, &e.id)); } };
+    fn counted(dir: &Path, during: impl Fn(usize)) -> impl Iterator<Item = Result<BenchPrediction, Error>> => { let all: Vec<_> = read_predictions(&whole_file(dir)).unwrap().collect(); let mut n = 0; all.into_iter().inspect(move |_| { n += 1; during(n); }) };
 }
 fn assert_kept(
     url: &str,
@@ -57,14 +27,6 @@ fn assert_kept(
     let kept = listed.iter().find(|l| l.name == name).expect("entry stays");
     assert_eq!((listed.len(), kept.status, rem.load(Ordering::Relaxed)), (1, status, 0));
     assert_hint(err, &[&format!("'{name}'"), &kept.id, phrase]);
-}
-fn counted(dir: &Path, during: impl Fn(usize)) -> impl Iterator<Item = Result<BenchPrediction, Error>> {
-    let all: Vec<_> = read_predictions(&whole_file(dir)).unwrap().collect();
-    let mut n = 0;
-    all.into_iter().inspect(move |_| {
-        n += 1;
-        during(n);
-    })
 }
 
 fn parts(b: &Benchmarks, id: &str, dir: &Path) {

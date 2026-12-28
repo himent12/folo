@@ -11,12 +11,9 @@ use serde::Deserialize;
 
 use crate::output::{CliError, ExitCode};
 
-fn invalid_dataset(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Runtime, "invalid_dataset", msg)
-}
-
-fn write_io(path: &Path, e: std::io::Error) -> CliError {
-    CliError::new(ExitCode::Runtime, "io_error", format!("cannot write {}: {e}", folo_api::json::path(path)))
+delegate_methods! {
+    fn invalid_dataset(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Runtime, "invalid_dataset", msg);
+    fn write_io(path: &Path, e: std::io::Error) -> CliError => CliError::new(ExitCode::Runtime, "io_error", format!("cannot write {}: {e}", folo_api::json::path(path)));
 }
 
 /// The ground truth of `split` of the COCO dataset at `data`, image paths resolved like the loader's.
@@ -52,19 +49,13 @@ pub struct CategoryMap {
 }
 
 impl CategoryMap {
-    /// Total number of classes in the dataset (and model).
-    pub fn num_classes(&self) -> usize {
-        self.class_to_cat.len()
-    }
-
-    /// COCO `category_id` for a model/dataset class index, or `None` if absent from this split's JSON.
-    pub fn category_of(&self, class: u32) -> Option<u64> {
-        self.class_to_cat.get(class as usize).copied().flatten()
-    }
-
-    /// Model/dataset class index for a COCO `category_id` declared in this split's JSON.
-    pub fn class_of(&self, category_id: u64) -> Option<u32> {
-        self.cat_to_class.get(&category_id).copied()
+    delegate_methods! {
+        /// Total number of classes in the dataset (and model).
+        pub fn num_classes(&self) -> usize => self.class_to_cat.len();
+        /// COCO `category_id` for a model/dataset class index, or `None` if absent from this split's JSON.
+        pub fn category_of(&self, class: u32) -> Option<u64> => self.class_to_cat.get(class as usize).copied().flatten();
+        /// Model/dataset class index for a COCO `category_id` declared in this split's JSON.
+        pub fn class_of(&self, category_id: u64) -> Option<u32> => self.cat_to_class.get(&category_id).copied();
     }
 }
 

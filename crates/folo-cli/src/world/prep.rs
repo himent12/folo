@@ -21,25 +21,17 @@ use crate::output::{CliError, Out};
 
 use super::synth::ensure_empty_output;
 use super::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_unit_f32, invalid_config,
-    open_world_dataset, parse_size, world_data_error,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_unit_f32, display_data_path,
+    invalid_config, open_world_dataset, parse_size, world_data_error,
 };
 use crate::world::rollout::merge_json;
 
 const VIDEO_EXTENSIONS: &[&str] =
     &["mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts", "mpg", "mpeg", "ogv"];
 
-fn check_out_dir(out: &Path, example: &str) -> Result<(), CliError> {
-    check_non_empty_path("--out directory", out)
-        .map_err(|e| e.hint(format!("pass a target folder path, e.g. `{example}`")))
-}
-
-fn split_counts(c: [usize; 3], with_total: bool) -> serde_json::Value {
-    let mut obj = json!({ "train": c[0], "val": c[1], "test": c[2] });
-    if with_total {
-        obj["total"] = json!(c[0] + c[1] + c[2]);
-    }
-    obj
+delegate_methods! {
+    fn check_out_dir(out: &Path, example: &str) -> Result<(), CliError> => check_non_empty_path("--out directory", out).map_err(|e| e.hint(format!("pass a target folder path, e.g. `{example}`")));
+    fn split_counts(c: [usize; 3], with_total: bool) -> serde_json::Value => { let mut o = json!({ "train": c[0], "val": c[1], "test": c[2] }); if with_total { o["total"] = json!(c[0] + c[1] + c[2]); } o };
 }
 
 fn prep_done(
@@ -167,12 +159,8 @@ enum ResolvedImportMode {
 }
 
 impl ResolvedImportMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Frames => "frames",
-            Self::Video => "video",
-            Self::Episodes => "episodes",
-        }
+    delegate_methods! {
+        const fn as_str(self) -> &'static str => match self { Self::Frames => "frames", Self::Video => "video", Self::Episodes => "episodes" };
     }
 }
 
@@ -487,18 +475,13 @@ fn dir_has_grouped_flat_log(src: &Path, explicit_log: Option<&Path>) -> bool {
 }
 
 fn import_data_error(e: DataError, fallback_path: &Path) -> CliError {
-    use std::io::ErrorKind;
     match e {
-        DataError::Io { path: err_path, source } if source.kind() == ErrorKind::NotFound => {
-            let shown = if !err_path.as_os_str().is_empty() {
-                json::path(&err_path)
-            } else if !fallback_path.as_os_str().is_empty() {
-                json::path(fallback_path)
-            } else {
-                "<unknown path>".to_string()
-            };
-            not_found_err("path_not_found", format!("{shown} does not exist"))
-                .hint("check `--src`, `--log`, and frame paths referenced by the recording or manifest")
+        DataError::Io { path: err_path, source } if source.kind() == std::io::ErrorKind::NotFound => {
+            not_found_err(
+                "path_not_found",
+                format!("{} does not exist", display_data_path(&err_path, fallback_path)),
+            )
+            .hint("check `--src`, `--log`, and frame paths referenced by the recording or manifest")
         }
         other => world_data_error(other, fallback_path),
     }

@@ -10,20 +10,16 @@ use serde_json::{Value, json};
 use crate::output::{CliError, ExitCode, error_shape};
 
 fn value_type(arg: &Arg) -> &'static str {
-    if matches!(arg.get_action(), ArgAction::SetTrue | ArgAction::SetFalse) {
-        return "boolean";
-    }
-    if matches!(arg.get_action(), ArgAction::Count) {
-        return "count";
-    }
-    if arg.get_action().takes_values() && !arg.get_possible_values().is_empty() {
-        return "enum";
+    match arg.get_action() {
+        ArgAction::SetTrue | ArgAction::SetFalse => return "boolean",
+        ArgAction::Count => return "count",
+        a if a.takes_values() && !arg.get_possible_values().is_empty() => return "enum",
+        _ => {}
     }
     let t = arg.get_value_parser().type_id();
-    let is = |id: TypeId| t == id;
-    if is(TypeId::of::<PathBuf>()) {
+    if t == TypeId::of::<PathBuf>() {
         "path"
-    } else if is(TypeId::of::<bool>()) {
+    } else if t == TypeId::of::<bool>() {
         "boolean"
     } else if [
         TypeId::of::<u8>(),
@@ -34,11 +30,11 @@ fn value_type(arg: &Arg) -> &'static str {
         TypeId::of::<i32>(),
         TypeId::of::<i64>(),
     ]
-    .into_iter()
-    .any(is)
+    .iter()
+    .any(|id| t == *id)
     {
         "integer"
-    } else if is(TypeId::of::<f32>()) || is(TypeId::of::<f64>()) {
+    } else if t == TypeId::of::<f32>() || t == TypeId::of::<f64>() {
         "number"
     } else {
         "string"
@@ -189,6 +185,10 @@ fn describe_command(cmd: &Command, path: &[&str], root_globals: &BTreeSet<&str>)
     json!({ "name": cmd.get_name(), "aliases": aliases, "path": cmd_path, "about": styled(cmd.get_about()), "groups": groups, "args": args, "subcommands": subs })
 }
 
+fn root_globals(root: &Command) -> BTreeSet<&str> {
+    root.get_arguments().filter(|a| a.is_global_set()).map(|a| a.get_id().as_str()).collect()
+}
+
 /// The CLI surface: everything (`path` empty), or the command `path` names (e.g. `["dataset", "check"]`).
 pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Value, CliError> {
     if path.is_empty() {
@@ -198,10 +198,8 @@ pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Valu
         }
         return Ok(all);
     }
-    let root_globals: BTreeSet<&str> =
-        root.get_arguments().filter(|a| a.is_global_set()).map(|a| a.get_id().as_str()).collect();
-    let mut cmd = root;
-    let mut names = vec![root.get_name()];
+    let globals = root_globals(root);
+    let (mut cmd, mut names) = (root, vec![root.get_name()]);
     for name in path {
         cmd = cmd
             .get_subcommands()
@@ -221,27 +219,26 @@ pub fn describe(root: &Command, path: &[String], mcp_tools: bool) -> Result<Valu
         names.push(cmd.get_name());
     }
     names.pop();
-    Ok(describe_command(cmd, &names, &root_globals))
+    Ok(describe_command(cmd, &names, &globals))
 }
 
 fn architectures() -> Vec<Value> {
     type ScaleLookup = fn(&str) -> Option<(f64, f64, u32)>;
     const FAMILIES: [(&str, ScaleLookup); 2] =
         [("folo", folo_nn::io::scale_row), ("folo2", folo_nn::io::scale_row_v2)];
-    let mut out = Vec::with_capacity(10);
-    for (family, lookup) in FAMILIES {
-        for scale in ["n", "s", "m", "l", "x"] {
-            if let Some((depth, width, max_channels)) = lookup(scale) {
-                out.push(json!({ "arch": format!("{family}-{scale}"), "family": family, "scale": scale, "depth": depth, "width": width, "max_channels": max_channels }));
-            }
-        }
-    }
-    out
+    FAMILIES
+        .into_iter()
+        .flat_map(|(family, lookup)| {
+            ["n", "s", "m", "l", "x"].into_iter().filter_map(move |scale| {
+                let (depth, width, max_channels) = lookup(scale)?;
+                Some(json!({ "arch": format!("{family}-{scale}"), "family": family, "scale": scale, "depth": depth, "width": width, "max_channels": max_channels }))
+            })
+        })
+        .collect()
 }
 
 fn describe_all(root: &Command) -> Value {
-    let root_globals: BTreeSet<&str> =
-        root.get_arguments().filter(|a| a.is_global_set()).map(|a| a.get_id().as_str()).collect();
+    let rg = root_globals(root);
     let globals: Vec<Value> = root
         .get_arguments()
         .filter(|a| a.is_global_set())
@@ -250,7 +247,7 @@ fn describe_all(root: &Command) -> Value {
     let commands: Vec<Value> = root
         .get_subcommands()
         .filter(|c| !c.is_hide_set())
-        .map(|c| describe_command(c, &[root.get_name()], &root_globals))
+        .map(|c| describe_command(c, &[root.get_name()], &rg))
         .collect();
     let mut out = json!({
         "name": root.get_name(), "version": env!("CARGO_PKG_VERSION"), "about": styled(root.get_about()),

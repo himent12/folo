@@ -12,8 +12,8 @@ use folo_data::Image;
 
 use crate::bench::{io_err, rt_err, usage_err};
 use crate::output::CliError;
+use crate::output_file::{ensure_parent, path_identity};
 
-use super::super::ensure_parent;
 use super::mjpeg::redact_url;
 use super::video::{
     ChildProcessGuard, isolate_subprocess, map_ffmpeg_spawn_err, non_empty_suffix, resolve_existing_path,
@@ -63,12 +63,9 @@ pub(super) fn check_save_video_path(
         return Err(usage_err(format!("--save-video parent {} is a file, not a folder", json::path(parent)))
             .hint(HINT));
     }
-    let dst_norm = crate::dataset::canonical_target(dst);
+    let dst_id = path_identity(dst);
     let check_not_same = |other: &Path, label: &str| -> Result<(), CliError> {
-        let Some(ref dn) = dst_norm else { return Ok(()) };
-        if let Some(on) = crate::dataset::canonical_target(other)
-            && dn == &on
-        {
+        if path_identity(other) == dst_id {
             return Err(usage_err(format!(
                 "--save-video {} collides with {label} {}",
                 json::path(dst),
@@ -151,8 +148,8 @@ fn remove_temp_slot_best_effort(tmp_dir: &Path, tmp_path: &Path) {
     }
 }
 
-fn format_fps(fps: f64) -> String {
-    if fps >= 0.001 { format!("{fps:.6}") } else { format!("{fps:.9}") }
+delegate_methods! {
+    fn format_fps(fps: f64) -> String => if fps >= 0.001 { format!("{fps:.6}") } else { format!("{fps:.9}") };
 }
 
 struct TempVideoSlot {
@@ -189,15 +186,9 @@ pub(super) struct VideoWriter {
 }
 
 impl VideoWriter {
-    pub(super) fn from_args(args: &crate::cli::PredictArgs) -> Option<Self> {
-        let dst = args.save_video.as_ref()?;
-        let bin = super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref());
-        Some(Self::new(dst.clone(), bin, 30.0 / args.vid_stride.max(1) as f64))
-    }
-
-    pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self {
-        let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
-        Self { dst, ffmpeg_bin, fps, active: None }
+    delegate_methods! {
+        pub(super) fn from_args(args: &crate::cli::PredictArgs) -> Option<Self> => args.save_video.as_ref().map(|dst| Self::new(dst.clone(), super::video::resolve_ffmpeg_bin(args.ffmpeg.as_deref()), 30.0 / args.vid_stride.max(1) as f64));
+        pub(super) fn new(dst: PathBuf, ffmpeg_bin: PathBuf, fps: f64) -> Self => Self { dst, ffmpeg_bin, fps: if fps.is_finite() && fps > 0.0 { fps } else { 30.0 }, active: None };
     }
 
     /// Sets the target output frame rate before encoding starts, or rejects mismatched rates across multiple

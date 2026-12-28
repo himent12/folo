@@ -16,7 +16,19 @@ use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::cli::{ConvertArgs, DatasetCommand, FormatArg, StatsArgs, TargetFormatArg};
-use crate::output::{CliError, Out};
+use crate::output::{CliError, ExitCode, Out, truncate_chars};
+
+delegate_methods! {
+    pub(crate) fn format_of(f: FormatArg) -> Format => f.into();
+    pub(super) fn target_format_of(f: TargetFormatArg) -> Format => f.into();
+    pub(super) fn format_name(f: Format) -> &'static str => match f { Format::Auto => "auto", Format::Yolo => "yolo", Format::Coco => "coco", Format::Voc => "voc" };
+    pub(super) fn invalid_ds(cmd: &str, msg: impl Into<String>, flags_and: bool) -> CliError => CliError::new(ExitCode::Usage, "invalid_config", msg).hint(format!("see `folo describe dataset {cmd} --json` for the accepted {}", if flags_and { "flags and ranges" } else { "ranges" }));
+    pub(super) fn write_dataset_error(e: DataError, out_dir: &Path) -> CliError => match e { DataError::Config(m) => rt_err("invalid_dataset", m), e => output_data_error(e, out_dir) };
+    pub(crate) fn output_exists(dir: &Path, unfinished: bool) -> CliError => rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(dir))).hint(if unfinished { folo_data::unfinished::HINT } else { "pick a new folder, or delete this one first" });
+    pub(super) fn rel(p: &Path, root: &Path) -> String => folo_data::paths::relative_to(p, root);
+    pub(super) fn splits_json(s: [usize; 3]) -> Value => json!({ "train": s[0], "val": s[1], "test": s[2] });
+    pub(super) fn open(path: &Path, format: Format) -> Result<LoadedDataset, CliError> => folo_data::open_with(path, &OpenOptions { format, verify_images: true }).map_err(|e| data_error(e, path));
+}
 
 pub fn run(cmd: DatasetCommand, out: Out) -> Result<(), CliError> {
     match cmd {
@@ -28,23 +40,6 @@ pub fn run(cmd: DatasetCommand, out: Out) -> Result<(), CliError> {
         DatasetCommand::Merge(a) => merge::merge(a, out),
         DatasetCommand::Filter(a) => filter::filter(a, out),
         DatasetCommand::Export(a) => export::export(a, out),
-    }
-}
-
-pub(crate) fn format_of(f: FormatArg) -> Format {
-    f.into()
-}
-
-pub(super) fn target_format_of(f: TargetFormatArg) -> Format {
-    f.into()
-}
-
-pub(super) fn format_name(f: Format) -> &'static str {
-    match f {
-        Format::Auto => "auto",
-        Format::Yolo => "yolo",
-        Format::Coco => "coco",
-        Format::Voc => "voc",
     }
 }
 
@@ -86,14 +81,6 @@ pub(super) fn output_data_error(e: DataError, out_dir: &Path) -> CliError {
     }
 }
 
-pub(super) fn write_dataset_error(e: DataError, out_dir: &Path) -> CliError {
-    match e {
-        DataError::Config(m) => rt_err("invalid_dataset", m),
-        e => output_data_error(e, out_dir),
-    }
-}
-
-/// Canonical path of `p`, resolving each existing prefix via the filesystem before applying subsequent `..`.
 pub(crate) fn canonical_target(p: &Path) -> Option<PathBuf> {
     let p = if p.as_os_str().is_empty() { Path::new(".") } else { p };
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
@@ -184,20 +171,6 @@ pub(crate) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn output_exists(dir: &Path, unfinished: bool) -> CliError {
-    rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(dir))).hint(
-        if unfinished { folo_data::unfinished::HINT } else { "pick a new folder, or delete this one first" },
-    )
-}
-
-pub(super) fn rel(p: &Path, root: &Path) -> String {
-    folo_data::paths::relative_to(p, root)
-}
-
-pub(super) fn splits_json(s: [usize; 3]) -> Value {
-    json!({ "train": s[0], "val": s[1], "test": s[2] })
-}
-
 pub(super) fn warn_skipped(skipped: usize, input: &Path, out: Out) {
     if skipped > 0 {
         out.human(format!(
@@ -205,10 +178,6 @@ pub(super) fn warn_skipped(skipped: usize, input: &Path, out: Out) {
             json::cli_command("run `folo dataset check {dataset}`", &[("dataset", input)])
         ));
     }
-}
-
-pub(super) fn open(path: &Path, format: Format) -> Result<LoadedDataset, CliError> {
-    folo_data::open_with(path, &OpenOptions { format, verify_images: true }).map_err(|e| data_error(e, path))
 }
 
 /// Shared opening, split-manifest validation, output-containment check, and empty-output check for write commands.
@@ -246,15 +215,9 @@ pub(super) fn write_dataset_record(
     secs: f64,
 ) -> Value {
     json!({
-        "input": json::path(input),
-        "output": json::path(output),
-        "from": format_name(from),
-        "to": format_name(to),
-        "classes": classes,
-        "splits": splits_json(splits),
-        "boxes": boxes,
-        "skipped_images": skipped,
-        "seconds": secs,
+        "input": json::path(input), "output": json::path(output), "from": format_name(from),
+        "to": format_name(to), "classes": classes, "splits": splits_json(splits),
+        "boxes": boxes, "skipped_images": skipped, "seconds": secs,
     })
 }
 
@@ -269,9 +232,7 @@ fn stats(args: StatsArgs, out: Out) -> Result<(), CliError> {
         "format": format_name(ds.format), "classes": ds.classes, "splits": splits_json(ds.split_sizes()),
         "skipped_images": ds.report.skipped_images(), "stats": stats,
     }));
-    for line in stats_table(&name, &ds, &stats) {
-        out.human(line);
-    }
+    out.human_lines(stats_table(&name, &ds, &stats));
     Ok(())
 }
 
@@ -317,16 +278,6 @@ fn hist_rows(h: &Histogram, label: impl Fn(f64, f64, bool) -> String) -> Vec<Str
 
 const MAX_CLASS_NAME_CHARS: usize = 24;
 
-fn truncate_class_name(name: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if name.chars().count() <= max_chars {
-        return name.to_string();
-    }
-    format!("{}…", name.chars().take(max_chars - 1).collect::<String>())
-}
-
 fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> {
     let [train, val, test] = ds.split_sizes();
     let skipped = match ds.report.skipped_images() {
@@ -356,8 +307,8 @@ fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> 
         .take(SHOWN)
         .map(|&i| {
             let label = ds.classes.get(i).map_or_else(
-                || truncate_class_name(&format!("class{i}"), MAX_CLASS_NAME_CHARS),
-                |name| truncate_class_name(name, MAX_CLASS_NAME_CHARS),
+                || truncate_chars(&format!("class{i}"), MAX_CLASS_NAME_CHARS),
+                |name| truncate_chars(name, MAX_CLASS_NAME_CHARS),
             );
             (i, label)
         })
@@ -457,17 +408,13 @@ mod tests {
     #[test]
     fn truncate_class_name_marks_long_labels_with_ellipsis() {
         assert_eq!(
-            (truncate_class_name("circle", 24), truncate_class_name(&"a".repeat(24), 24)),
+            (truncate_chars("circle", 24), truncate_chars(&"a".repeat(24), 24)),
             ("circle".into(), "a".repeat(24))
         );
-        let t = truncate_class_name("industrial_safety_helmet_yellow", 24);
+        let t = truncate_chars("industrial_safety_helmet_yellow", 24);
         assert_eq!((t.chars().count(), t.as_str()), (24, "industrial_safety_helme…"));
         assert_eq!(
-            (
-                truncate_class_name("héllo_wörld", 5),
-                truncate_class_name("abc", 1),
-                truncate_class_name("abc", 0)
-            ),
+            (truncate_chars("héllo_wörld", 5), truncate_chars("abc", 1), truncate_chars("abc", 0)),
             ("héll…".into(), "…".into(), "".into())
         );
     }

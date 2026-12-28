@@ -78,37 +78,18 @@ pub(crate) fn render(r: &BenchCompareResult, format: BenchCompareFormat) -> Stri
     }
 }
 
-fn opt_fmt(v: Option<f32>, f: impl FnOnce(f32) -> String) -> String {
-    v.map_or_else(|| "-".into(), f)
-}
-fn opt_f(v: Option<f32>, p: usize) -> String {
-    opt_fmt(v, |x| format!("{x:.p$}"))
-}
-fn opt_signed(v: Option<f32>, p: usize) -> String {
-    opt_fmt(v, |x| format!("{x:+.p$}"))
-}
-fn opt_pct(v: Option<f32>) -> String {
-    opt_fmt(v, |x| format!("{:.1}%", x * 100.0))
-}
-fn opt_signed_pct(v: Option<f32>) -> String {
-    opt_fmt(v, |x| format!("{:+.1}pp", x * 100.0))
-}
-fn f4(v: Option<f32>) -> String {
-    v.map_or_else(String::new, |x| format!("{x:.4}"))
-}
-
-fn match_label(m: BenchConditionMatch) -> &'static str {
-    match m {
-        BenchConditionMatch::Shared => "shared",
-        BenchConditionMatch::BaselineOnly => "baseline_only",
-        BenchConditionMatch::CandidateOnly => "candidate_only",
-    }
+delegate_methods! {
+    fn opt_f(v: Option<f32>, p: usize) -> String => v.map_or_else(|| "-".into(), |x| format!("{x:.p$}"));
+    fn opt_signed(v: Option<f32>, p: usize) -> String => v.map_or_else(|| "-".into(), |x| format!("{x:+.p$}"));
+    fn opt_pct(v: Option<f32>) -> String => v.map_or_else(|| "-".into(), |x| format!("{:.1}%", x * 100.0));
+    fn opt_signed_pct(v: Option<f32>) -> String => v.map_or_else(|| "-".into(), |x| format!("{:+.1}pp", x * 100.0));
+    fn f4(v: Option<f32>) -> String => v.map_or_else(String::new, |x| format!("{x:.4}"));
+    fn match_label(m: BenchConditionMatch) -> &'static str => match m { BenchConditionMatch::Shared => "shared", BenchConditionMatch::BaselineOnly => "baseline_only", BenchConditionMatch::CandidateOnly => "candidate_only" };
 }
 
 fn render_table(r: &BenchCompareResult) -> String {
     let (b, c, a) = (&r.baseline, &r.candidate, &r.accuracy);
-    let mut s = String::new();
-    let _ = writeln!(s, "benchmark {} '{}'", r.benchmark_id, r.benchmark_name);
+    let mut s = format!("benchmark {} '{}'\n", r.benchmark_id, r.benchmark_name);
     for (lbl, side) in [("baseline ", b), ("candidate", c)] {
         let star = if side.partial { "*" } else { "" };
         let _ = writeln!(
@@ -117,22 +98,20 @@ fn render_table(r: &BenchCompareResult) -> String {
             side.entry_id, side.name, side.kind, side.images, side.score
         );
     }
-    let _ = writeln!(s, "score     {:.1} -> {:.1} ({:+.1} pts)", b.score, c.score, r.score_delta);
     let ci = if a.ci_overlap { "95% CIs overlap" } else { "95% CIs disjoint" };
     let _ = writeln!(
         s,
-        "accuracy  mAP50-95 {:.3} -> {:.3} ({:+.3}; {ci})  mAP50 {:+.3}  mAP75 {:+.3}  P {:+.3}  R {:+.3}",
+        "score     {:.1} -> {:.1} ({:+.1} pts)\naccuracy  mAP50-95 {:.3} -> {:.3} ({:+.3}; {ci})  mAP50 {:+.3}  mAP75 {:+.3}  P {:+.3}  R {:+.3}\ndetails   ECE delta {}  mean IoU delta {}  self-labeling recall {:+.3}",
+        b.score,
+        c.score,
+        r.score_delta,
         a.baseline_map50_95,
         a.candidate_map50_95,
         a.map50_95_delta,
         a.map50_delta,
         a.map75_delta,
         a.precision_delta,
-        a.recall_delta
-    );
-    let _ = writeln!(
-        s,
-        "details   ECE delta {}  mean IoU delta {}  self-labeling recall {:+.3}",
+        a.recall_delta,
         opt_signed(r.ece_delta, 3),
         opt_signed(r.mean_iou_delta, 3),
         r.self_labeling_recall_delta
@@ -322,22 +301,10 @@ impl Csv {
         self.0.push('\n');
     }
 
-    fn vals(&mut self, sec: &str, m: &str, st: &str, v: [Option<f32>; 3], u: &str, n: &str) {
-        self.row([sec, m, st, &f4(v[0]), &f4(v[1]), &f4(v[2]), u, n]);
-    }
-
-    fn vals3(&mut self, sec: &str, m: &str, v: [f32; 3], u: &str, n: &str) {
-        self.vals(sec, m, "shared", v.map(Some), u, n);
-    }
-
-    fn pair(&mut self, sec: &str, m: &str, v: [Option<f32>; 3], u: &str, n: &str) {
-        let st = match (v[0].is_some(), v[1].is_some()) {
-            (true, true) => "shared",
-            (true, false) => "baseline_only",
-            (false, true) => "candidate_only",
-            (false, false) => "unmeasured",
-        };
-        self.vals(sec, m, st, v, u, n);
+    delegate_methods! {
+        fn vals(&mut self, sec: &str, m: &str, st: &str, v: [Option<f32>; 3], u: &str, n: &str) => self.row([sec, m, st, &f4(v[0]), &f4(v[1]), &f4(v[2]), u, n]);
+        fn vals3(&mut self, sec: &str, m: &str, v: [f32; 3], u: &str, n: &str) => self.vals(sec, m, "shared", v.map(Some), u, n);
+        fn pair(&mut self, sec: &str, m: &str, v: [Option<f32>; 3], u: &str, n: &str) => self.vals(sec, m, match (v[0].is_some(), v[1].is_some()) { (true, true) => "shared", (true, false) => "baseline_only", (false, true) => "candidate_only", (false, false) => "unmeasured" }, v, u, n);
     }
 }
 
@@ -407,18 +374,17 @@ fn render_csv(r: &BenchCompareResult) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use folo_api::BenchAxis;
-    use folo_mcp::types::{
-        BenchAccuracyDelta, BenchAxisDelta, BenchCompareResult, BenchCompareSide, BenchConditionDelta,
-        BenchConditionMatch, BenchSeverityDelta, BenchSpeedDelta,
-    };
 
     use super::*;
     use crate::cli::{BenchCommand, Cli, Command};
     use crate::output::ExitCode;
 
     fn sample_compare() -> BenchCompareResult {
-        let side = |id: &str, name: &str, score, map50_95, ci95, ms| BenchCompareSide {
+        use folo_mcp::types::{
+            BenchAccuracyDelta, BenchAxisDelta, BenchCompareSide, BenchConditionDelta, BenchSeverityDelta,
+            BenchSpeedDelta,
+        };
+        let side = |id: &str, name: &str, score, map, ci95, ms| BenchCompareSide {
             entry_id: id.into(),
             name: name.into(),
             kind: "model".into(),
@@ -427,16 +393,16 @@ mod tests {
             images: 100,
             conditions: true,
             stale: false,
-            map50_95,
+            map50_95: map,
             ci95,
             ms_per_image: Some(ms),
         };
         BenchCompareResult {
             benchmark_id: "bn_1".into(),
             benchmark_name: "Outdoor | Smoke".into(),
+            score_delta: 6.5,
             baseline: side("be_1", "folo-n, v1", 70.0, 0.60, [0.55, 0.65], 10.0),
             candidate: side("be_2", "folo2-n \"v2\"", 76.5, 0.72, [0.68, 0.76], 8.0),
-            score_delta: 6.5,
             accuracy: BenchAccuracyDelta {
                 baseline_map50_95: 0.60,
                 candidate_map50_95: 0.72,
@@ -448,7 +414,7 @@ mod tests {
                 recall_delta: 0.08,
             },
             axes: vec![BenchAxisDelta {
-                axis: BenchAxis::Accuracy,
+                axis: folo_api::BenchAxis::Accuracy,
                 weight: 0.35,
                 baseline: Some(0.60),
                 candidate: Some(0.72),

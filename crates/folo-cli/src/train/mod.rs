@@ -95,12 +95,15 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
-fn checkpoint_uses_amp(ckpt: &Path) -> bool {
-    folo_nn::io::ModelFile::open(ckpt)
-        .ok()
-        .and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool()))
-        == Some(true)
+delegate_methods! {
+    /// Whether `ckpt` belongs to a mixed-precision run (`folo.train.amp == true`).
+    fn checkpoint_uses_amp(ckpt: &Path) -> bool => folo_nn::io::ModelFile::open(ckpt).ok().and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool())) == Some(true);
+    /// `p` made absolute (so a resume from another folder finds the dataset).
+    fn absolute(p: &str) -> String => std::path::absolute(p).map_or_else(|_| p.to_string(), json::path);
+    /// `distill.teacher` of a single teacher entry `t`: an existing file made absolute, else `t` as given.
+    pub(super) fn teacher_setting(t: &str) -> String => if Path::new(t).is_file() { absolute(t) } else { t.to_string() };
+    /// Validates and normalizes `--teacher` for `distill.teacher`.
+    #[cfg(test)] pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> => resolve_teacher_setting_with_count(t).map(|(s, _)| s);
 }
 
 /// Removes the folder of a new run that failed before writing any checkpoint or step snapshot.
@@ -121,29 +124,37 @@ pub(super) fn check_run_name(raw: &str) -> Result<String, CliError> {
         invalid_config(msg)
             .hint("pass a single folder name for --name (e.g. --name shapes-n); use --project for the parent folder")
     };
-    if raw.chars().any(char::is_control) {
-        return Err(bad("--name must not contain line breaks or other control characters".into()));
-    }
-    if raw.trim().is_empty() {
-        return Err(bad("--name must not be empty".into()));
-    }
     let mut comps = Path::new(raw).components();
     let single = matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
-    if !single || raw.contains('/') {
-        return Err(bad(format!(
-            "--name `{raw}` must be a single folder name without path separators, `.`, or `..`"
-        )));
+    for (bad_cond, msg) in [
+        (
+            raw.chars().any(char::is_control),
+            "--name must not contain line breaks or other control characters".into(),
+        ),
+        (raw.trim().is_empty(), "--name must not be empty".into()),
+        (
+            !single || raw.contains('/'),
+            format!("--name `{raw}` must be a single folder name without path separators, `.`, or `..`"),
+        ),
+    ] {
+        if bad_cond {
+            return Err(bad(msg));
+        }
     }
     #[cfg(windows)]
-    {
-        if raw.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) {
-            return Err(bad(format!("--name `{raw}` contains characters Windows forbids in folder names")));
-        }
-        if raw.ends_with(['.', ' ']) {
-            return Err(bad(format!("--name `{raw}` must not end with a dot or space on Windows")));
-        }
-        if raw.eq_ignore_ascii_case("nul") {
-            return Err(bad(format!("--name `{raw}` uses the reserved Windows device name NUL")));
+    for (bad_cond, msg) in [
+        (
+            raw.contains(['\\', ':', '<', '>', '"', '|', '?', '*']),
+            format!("--name `{raw}` contains characters Windows forbids in folder names"),
+        ),
+        (raw.ends_with(['.', ' ']), format!("--name `{raw}` must not end with a dot or space on Windows")),
+        (
+            raw.eq_ignore_ascii_case("nul"),
+            format!("--name `{raw}` uses the reserved Windows device name NUL"),
+        ),
+    ] {
+        if bad_cond {
+            return Err(bad(msg));
         }
     }
     Ok(raw.to_string())
@@ -224,10 +235,9 @@ pub(super) fn apply_distill_cli_flags(
     if let Some(t) = teacher {
         let (resolved, count) = resolve_teacher_setting_with_count(t)?;
         teacher_count = Some(count);
-        base.distill = Some(match base.distill.take() {
-            Some(d) => folo_vision::DistillConfig { teacher: resolved, ..d },
-            None => folo_vision::DistillConfig::new(resolved),
-        });
+        let mut d = base.distill.take().unwrap_or_else(|| folo_vision::DistillConfig::new(String::new()));
+        d.teacher = resolved;
+        base.distill = Some(d);
     }
     if let Some(v) = vfm_dir {
         let resolved = resolve_vfm_dir_setting(v)?;
@@ -275,45 +285,24 @@ pub(super) fn finalize_distill_after_sets(
     Ok(())
 }
 
-/// `p` made absolute (so a resume from another folder finds the dataset).
-fn absolute(p: &str) -> String {
-    std::path::absolute(p).map_or_else(|_| p.to_string(), json::path)
-}
-
-/// `distill.teacher` of a single teacher entry `t`: an existing file made absolute, else `t` as given.
-pub(super) fn teacher_setting(t: &str) -> String {
-    if Path::new(t).is_file() { absolute(t) } else { t.to_string() }
-}
-
-/// Validates and normalizes `--teacher` for `distill.teacher`: a single `.folo` file (even with a
-/// comma in its filename), a single published name, or a comma-separated list of `.folo` files /
-/// published names for multi-teacher ensembling.
-#[cfg(test)]
-pub(super) fn resolve_teacher_setting(t: &str) -> Result<String, CliError> {
-    resolve_teacher_setting_with_count(t).map(|(s, _)| s)
-}
-
 pub(super) fn resolve_teacher_setting_with_count(t: &str) -> Result<(String, usize), CliError> {
-    if Path::new(t).is_file() {
+    if Path::new(t).is_file() || !t.contains(',') {
         crate::weights::resolve(Path::new(t))?;
-        return Ok((absolute(t), 1));
+        return Ok((teacher_setting(t), 1));
     }
-    if t.contains(',') {
-        let mut out = Vec::new();
-        for part in t.split(',') {
+    let out = t
+        .split(',')
+        .map(|part| {
             let trimmed = part.trim();
             invalid_if!(
                 trimmed.is_empty(),
                 "--teacher `{t}` contains an empty entry in its comma-separated teacher list"
             );
             crate::weights::resolve(Path::new(trimmed))?;
-            out.push(teacher_setting(trimmed));
-        }
-        let count = out.len();
-        return Ok((out.join(","), count));
-    }
-    crate::weights::resolve(Path::new(t))?;
-    Ok((teacher_setting(t), 1))
+            Ok(teacher_setting(trimmed))
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    Ok((out.join(","), out.len()))
 }
 
 /// Validates and normalizes `--vfm-dir` (or `--set distill.vfm_dir=...`) into absolute directory paths.

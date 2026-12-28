@@ -18,10 +18,11 @@ use folo_omni::{
 use crate::bench::not_found_err;
 use crate::cli::{OmniClsLossArg, OmniTrainArgs, bounds};
 use crate::output::CliError;
+use crate::world::rollout::{check_non_neg_all, check_opt_paths, check_unit_all};
 use crate::world::train::TrainFlags;
 use crate::world::{
-    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_optional_path,
-    check_pos, check_unit_f32, invalid_config, parse_size,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, invalid_config,
+    parse_size,
 };
 
 use super::super::omni_weights_error;
@@ -32,29 +33,34 @@ pub(super) const MAX_OMNI_TRAIN_SIZE: u32 = 2048;
 
 pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> {
     check_non_empty_path("--dataset", &args.dataset)?;
-    for (flag, opt) in [("--output", &args.output), ("--aux-vision", &args.aux_vision), ("--vae", &args.vae)]
-    {
-        check_optional_path(flag, opt.as_deref())?;
+    check_opt_paths(&[
+        ("--output", args.output.as_deref()),
+        ("--aux-vision", args.aux_vision.as_deref()),
+        ("--vae", args.vae.as_deref()),
+    ])?;
+    for &(flag, val, b, desc) in &[
+        ("--epochs", args.epochs.map(u64::from), bounds::TRAIN_EPOCHS, "in 1..=10000"),
+        ("--context", Some(args.context as u64), bounds::OMNI_CONTEXT_LEN, "in 1..=64"),
+        (
+            "--memory-channels",
+            Some(args.memory_channels as u64),
+            bounds::WORLD_MEMORY_CHANNELS,
+            "0 or in 4..=512",
+        ),
+        ("--dfl-margin", Some(u64::from(args.dfl_margin)), bounds::OMNI_DFL_MARGIN, "in 0..=4"),
+        (
+            "--rare-class-oversample",
+            Some(args.rare_class_oversample as u64),
+            bounds::OMNI_RARE_CLASS_OVERSAMPLE,
+            "in 1..=16",
+        ),
+    ] {
+        check_bound_u64(flag, val, b, desc)?;
     }
-    check_bound_u64("--epochs", args.epochs.map(u64::from), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
     check_pos("--steps", args.steps)?;
     check_pos("--batch", args.batch as u64)?;
-    check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
-    check_bound_u64("--context", args.context as u64, bounds::OMNI_CONTEXT_LEN, "in 1..=64")?;
-    check_bound_u64(
-        "--memory-channels",
-        args.memory_channels as u64,
-        bounds::WORLD_MEMORY_CHANNELS,
-        "0 or in 4..=512",
-    )?;
-    check_bound_u64("--dfl-margin", u64::from(args.dfl_margin), bounds::OMNI_DFL_MARGIN, "in 0..=4")?;
-    check_bound_u64(
-        "--rare-class-oversample",
-        args.rare_class_oversample as u64,
-        bounds::OMNI_RARE_CLASS_OVERSAMPLE,
-        "in 1..=16",
-    )?;
-    for (flag, opt) in [
+    check_pos("--aux-vision-every", args.aux_vision_every.map(|v| v as u64))?;
+    check_non_neg_all(&[
         ("--subcell-weight", args.subcell_weight),
         ("--stal-min-px", args.stal_min_px),
         ("--min-box-size", args.min_box_size),
@@ -64,20 +70,24 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
         ("--laplacian-flow-weight", args.laplacian_flow_weight),
         ("--flow-straightness-weight", args.flow_straightness_weight),
         ("--jepa-cosine-weight", args.jepa_cosine_weight),
-    ] {
-        check_non_neg_f32(flag, opt)?;
-    }
-    for (flag, opt) in [
+    ])?;
+    check_unit_all(&[
         ("--box-nwd-weight", args.box_nwd_weight),
         ("--tal-nwd-weight", args.tal_nwd_weight),
         ("--prior-grad-scale", args.prior_grad_scale),
         ("--small-entity-knockout-prob", args.small_entity_knockout_prob),
         ("--context-corrupt-prob", args.context_corrupt_prob),
+    ])?;
+    for &(flag, val, b, desc) in &[
+        ("--lr", Some(args.lr), bounds::TRAIN_LR0, "in (0, 10)"),
+        ("--mal-gamma", args.mal_gamma.map(f64::from), bounds::OMNI_MAL_GAMMA, "in 0..=5"),
+        ("--vfl-alpha", args.vfl_alpha.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0"),
+        ("--encoder-lr-scale", Some(args.encoder_lr_scale), bounds::POSITIVE_FLOAT, "and > 0"),
+        ("--dynamics-lr-scale", Some(args.dynamics_lr_scale), bounds::POSITIVE_FLOAT, "and > 0"),
+        ("--aux-vision-weight", args.aux_vision_weight.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0"),
     ] {
-        check_unit_f32(flag, opt)?;
+        check_bound_f64(flag, val, b, desc)?;
     }
-    check_bound_f64("--mal-gamma", args.mal_gamma.map(f64::from), bounds::OMNI_MAL_GAMMA, "in 0..=5")?;
-    check_bound_f64("--vfl-alpha", args.vfl_alpha.map(f64::from), bounds::POSITIVE_FLOAT, "and > 0")?;
     if let Some(b) = args.qfl_beta {
         check_non_neg_f32("--qfl-beta", b)?;
         invalid_if!(b > 0.0 && b < 1.0, "`--qfl-beta` must be 0 or >= 1.0, got {b}");
@@ -91,15 +101,6 @@ pub(super) fn validate_train_args(args: &OmniTrainArgs) -> Result<(), CliError> 
             cls.as_str()
         )));
     }
-    check_bound_f64("--encoder-lr-scale", args.encoder_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
-    check_bound_f64("--dynamics-lr-scale", args.dynamics_lr_scale, bounds::POSITIVE_FLOAT, "and > 0")?;
-    check_pos("--aux-vision-every", args.aux_vision_every.map(|v| v as u64))?;
-    check_bound_f64(
-        "--aux-vision-weight",
-        args.aux_vision_weight.map(f64::from),
-        bounds::POSITIVE_FLOAT,
-        "and > 0",
-    )?;
     if let Some(ref sz) = args.size {
         let _ = parse_size(sz, 32, MAX_OMNI_TRAIN_SIZE, 32)?;
     }
@@ -142,20 +143,10 @@ pub(super) fn read_resume_checkpoint(path: &Path) -> Result<ResumeCheckpointInfo
     Ok(ResumeCheckpointInfo { meta, train_cfg, used_aux_vision })
 }
 
-pub(super) fn is_sota_objective(obj: &OmniObjectiveConfig) -> bool {
-    obj.perceptual_loss_weight > 0.0
-        || (obj.motion_flow_weight > 0.0
-            && obj.jepa_cosine_weight > 0.0
-            && obj.jepa_use_ema_target
-            && obj.context_corrupt_prob > 0.0)
-}
-
-pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool {
-    is_sota_objective(obj)
-        && (obj.laplacian_flow_weight > 0.0
-            || obj.flow_straightness_weight > 0.0
-            || obj.prior_grad_scale < 1.0
-            || obj.small_entity_knockout_prob > 0.0)
+delegate_methods! {
+    pub(super) fn is_sota_objective(obj: &OmniObjectiveConfig) -> bool => obj.perceptual_loss_weight > 0.0 || (obj.motion_flow_weight > 0.0 && obj.jepa_cosine_weight > 0.0 && obj.jepa_use_ema_target && obj.context_corrupt_prob > 0.0);
+    pub(super) fn is_sota_v2_objective(obj: &OmniObjectiveConfig) -> bool => is_sota_objective(obj) && (obj.laplacian_flow_weight > 0.0 || obj.flow_straightness_weight > 0.0 || obj.prior_grad_scale < 1.0 || obj.small_entity_knockout_prob > 0.0);
+    pub(super) fn derive_step_budget_epochs(max_steps: u64, steps_per_epoch: u64) -> u32 => max_steps.div_ceil(steps_per_epoch.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
 }
 
 fn apply_objective_overrides(args: &OmniTrainArgs, obj: &mut OmniObjectiveConfig) {
@@ -241,32 +232,17 @@ fn apply_training_flags(args: &OmniTrainArgs, cfg: &mut OmniTrainConfig, flags: 
     }
 }
 
-fn check_fixed_model<T: PartialEq + std::fmt::Display>(
+fn check_fixed<T: PartialEq + std::fmt::Display>(
     flags: &TrainFlags<'_>,
     id: &str,
-    field: &str,
+    ctx: &str,
     requested: T,
     saved: T,
 ) -> Result<(), CliError> {
     if flags.includes(id) && requested != saved {
-        let flag = id.replace('_', "-");
         return Err(invalid_config(format!(
-            "cannot change `--{flag}` ({requested}) when resuming a checkpoint with {field}={saved}"
-        )));
-    }
-    Ok(())
-}
-
-fn check_fixed_training<T: PartialEq + std::fmt::Display>(
-    flags: &TrainFlags<'_>,
-    id: &str,
-    requested: T,
-    saved: T,
-) -> Result<(), CliError> {
-    if flags.includes(id) && requested != saved {
-        let flag = id.replace('_', "-");
-        return Err(invalid_config(format!(
-            "cannot change `--{flag}` ({requested}) when resuming a checkpoint trained with {id}={saved}"
+            "cannot change `--{}` ({requested}) when resuming a {ctx}={saved}",
+            id.replace('_', "-")
         )));
     }
     Ok(())
@@ -302,30 +278,46 @@ pub(super) fn apply_resume_overrides(
         }
     }
     // Compare in CLI validation order, before any mutable overrides are applied.
-    check_fixed_model(&flags, "context", "context_len", args.context, saved_model.context_len)?;
-    check_fixed_model(
-        &flags,
-        "memory_channels",
-        "memory_channels",
-        args.memory_channels,
-        saved_model.memory_channels,
-    )?;
-    check_fixed_model(&flags, "dfl_margin", "dfl_margin", args.dfl_margin, saved_model.dfl_margin)?;
-    check_fixed_model(&flags, "p2_head", "p2_head", args.p2_head, saved_model.p2_head)?;
-    check_fixed_training(
-        &flags,
-        "rare_class_oversample",
-        args.rare_class_oversample,
-        saved.rare_class_oversample,
-    )?;
-    check_fixed_training(
-        &flags,
-        "freeze_encoder_epochs",
-        args.freeze_encoder_epochs,
-        saved.freeze_encoder_epochs,
-    )?;
-    check_fixed_training(&flags, "encoder_lr_scale", args.encoder_lr_scale, saved.encoder_lr_scale)?;
-    check_fixed_training(&flags, "dynamics_lr_scale", args.dynamics_lr_scale, saved.dynamics_lr_scale)?;
+    macro_rules! fixed {
+        ($(($id:literal, $ctx:literal, $req:expr, $sav:expr)),* $(,)?) => {
+            $(check_fixed(&flags, $id, $ctx, $req, $sav)?;)*
+        };
+    }
+    fixed!(
+        ("context", "checkpoint with context_len", args.context, saved_model.context_len),
+        (
+            "memory_channels",
+            "checkpoint with memory_channels",
+            args.memory_channels,
+            saved_model.memory_channels
+        ),
+        ("dfl_margin", "checkpoint with dfl_margin", args.dfl_margin, saved_model.dfl_margin),
+        ("p2_head", "checkpoint with p2_head", args.p2_head, saved_model.p2_head),
+        (
+            "rare_class_oversample",
+            "checkpoint trained with rare_class_oversample",
+            args.rare_class_oversample,
+            saved.rare_class_oversample
+        ),
+        (
+            "freeze_encoder_epochs",
+            "checkpoint trained with freeze_encoder_epochs",
+            args.freeze_encoder_epochs,
+            saved.freeze_encoder_epochs
+        ),
+        (
+            "encoder_lr_scale",
+            "checkpoint trained with encoder_lr_scale",
+            args.encoder_lr_scale,
+            saved.encoder_lr_scale
+        ),
+        (
+            "dynamics_lr_scale",
+            "checkpoint trained with dynamics_lr_scale",
+            args.dynamics_lr_scale,
+            saved.dynamics_lr_scale
+        ),
+    );
     if flags.includes("best_metric") && args.best_metric.to_omni_best_metric() != saved.best_metric {
         return reject(
             "--best-metric",
@@ -370,10 +362,6 @@ pub(super) fn check_val_episode_lengths(
         .hint("pass `--no-val` or `--val-every 0`, lower `--context`, or generate longer episodes"));
     }
     Ok(())
-}
-
-pub(super) fn derive_step_budget_epochs(max_steps: u64, steps_per_epoch: u64) -> u32 {
-    max_steps.div_ceil(steps_per_epoch.max(1)).clamp(1, u64::from(u32::MAX)) as u32
 }
 
 pub(super) fn estimate_world_steps_per_epoch(

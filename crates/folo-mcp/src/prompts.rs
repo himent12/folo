@@ -61,18 +61,10 @@ pub fn list(read_only: bool) -> Vec<Prompt> {
         .collect()
 }
 
-fn arg(req: &GetPromptRequestParams, name: &str) -> Option<String> {
-    req.arguments.as_ref()?.get(name)?.as_str().map(str::to_string).filter(|s| !s.trim().is_empty())
-}
-
-fn req_arg(req: &GetPromptRequestParams, prompt: &str, name: &str) -> Result<String, McpError> {
-    arg(req, name).ok_or_else(|| {
-        McpError::invalid_params(format!("prompt `{prompt}` needs the `{name}` argument"), None)
-    })
-}
-
-fn prompt_ok(desc: impl Into<String>, text: String) -> Result<GetPromptResult, McpError> {
-    Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description(desc))
+crate::delegate_methods! {
+    fn arg(req: &GetPromptRequestParams, name: &str) -> Option<String> => req.arguments.as_ref()?.get(name)?.as_str().map(str::to_string).filter(|s| !s.trim().is_empty());
+    fn req_arg(req: &GetPromptRequestParams, prompt: &str, name: &str) -> Result<String, McpError> => arg(req, name).ok_or_else(|| McpError::invalid_params(format!("prompt `{prompt}` needs the `{name}` argument"), None));
+    fn prompt_ok(desc: impl Into<String>, text: String) -> Result<GetPromptResult, McpError> => Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description(desc));
 }
 
 /// `prompts/get`.

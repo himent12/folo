@@ -1,6 +1,22 @@
 //! The `folo` command-line tool (`docs/CLI.md`): parses args, dispatches subcommands, and initializes caches.
 
 // Keep error construction on the failing path, including formatting dynamic flag values.
+macro_rules! delegate_methods {
+    () => {};
+    ($(#[$meta:meta])* $vis:vis const fn $m:ident $(<$($g:ident $(: $b:path)?),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis const fn $m $(<$($g $(: $b)?),+>)? ($($args)*) $(-> $r)? { $body }
+        delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis async fn $m:ident $(<$($g:ident $(: $b:path)?),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis async fn $m $(<$($g $(: $b)?),+>)? ($($args)*) $(-> $r)? { $body }
+        delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident $(<$($g:ident $(: $b:path)?),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m $(<$($g $(: $b)?),+>)? ($($args)*) $(-> $r)? { $body }
+        delegate_methods! { $($rest)* }
+    };
+}
+
 macro_rules! invalid_if {
     ($condition:expr, $($message:tt)+) => {
         if $condition {
@@ -70,43 +86,40 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> {
-    m.ids()
-        .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
-        .map(|id| id.to_string())
-        .collect()
+delegate_methods! {
+    pub(crate) fn explicit_args(m: &clap::ArgMatches) -> Vec<String> => m.ids().filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)).map(|id| id.to_string()).collect();
+    fn names_mcp(args: &[OsString]) -> bool => subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp");
+    /// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
+    pub(crate) fn default_data_dir() -> PathBuf => folo_api::weights::home_dir();
 }
 
 fn parse() -> Result<Cli, clap::Error> {
     use clap::FromArgMatches;
     let matches = Cli::command().try_get_matches()?;
     let mut cli = Cli::from_arg_matches(&matches)?;
+    let set_nested = |target: &mut Vec<String>, outer: &clap::ArgMatches, sub: &str| {
+        if let Some((name, m)) = outer.subcommand()
+            && name == sub
+        {
+            *target = explicit_args(m);
+        }
+    };
     match (&mut cli.command, matches.subcommand()) {
         (Command::Train(t), Some(("train", m))) => t.explicit = explicit_args(m),
         (Command::Val(v), Some(("val", m))) => v.explicit = explicit_args(m),
         (Command::Predict(p), Some(("predict", m))) => p.explicit = explicit_args(m),
-        (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", wm))) => {
-            if let Some(("train", m)) = wm.subcommand() {
-                t.explicit = explicit_args(m);
-            }
+        (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", m))) => {
+            set_nested(&mut t.explicit, m, "train");
         }
-        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", om))) => {
-            if let Some(("train", m)) = om.subcommand() {
-                t.explicit = explicit_args(m);
-            }
+        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", m))) => {
+            set_nested(&mut t.explicit, m, "train");
         }
-        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", om))) => {
-            if let Some(("rl-train", m)) = om.subcommand() {
-                t.explicit = explicit_args(m);
-            }
+        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", m))) => {
+            set_nested(&mut t.explicit, m, "rl-train");
         }
         _ => {}
     }
     Ok(cli)
-}
-
-fn names_mcp(args: &[OsString]) -> bool {
-    subcommand_token(&Cli::command(), args).is_some_and(|t| t == "mcp")
 }
 
 fn subcommand_token<'a>(root: &clap::Command, args: &'a [OsString]) -> Option<&'a OsStr> {
@@ -175,53 +188,47 @@ fn subcommand_path(root: &clap::Command, args: &[OsString]) -> Vec<String> {
 }
 
 fn usage_cli_error(root: &clap::Command, args: &[OsString], e: &clap::Error) -> CliError {
-    use clap::error::{ContextKind, ContextValue};
+    use clap::error::{ContextKind as CK, ContextValue as CV};
     let rendered = e.render().to_string();
-    let message: Vec<&str> = rendered.lines().map(str::trim).take_while(|l| !l.is_empty()).collect();
-    let message = match message.join(" ").trim_start_matches("error: ") {
-        "" => "invalid usage".to_string(),
+    let msg: Vec<&str> = rendered.lines().map(str::trim).take_while(|l| !l.is_empty()).collect();
+    let message = match msg.join(" ").trim_start_matches("error: ") {
+        "" => "invalid usage".into(),
         m => m.to_string(),
     };
-
-    let mut tips = Vec::new();
+    let (mut tips, mut usage_line) = (Vec::new(), None::<String>);
     let mut push_tip = |tip: String| {
         if !tip.is_empty() && !tips.contains(&tip) {
             tips.push(tip);
         }
     };
-    let mut usage_line: Option<String> = None;
     for (kind, value) in e.context() {
         match (kind, value) {
-            (
-                ContextKind::SuggestedArg | ContextKind::SuggestedSubcommand | ContextKind::SuggestedValue,
-                ContextValue::String(s),
-            ) => push_tip(format!("did you mean `{s}`?")),
-            (
-                ContextKind::SuggestedArg | ContextKind::SuggestedSubcommand | ContextKind::SuggestedValue,
-                ContextValue::Strings(vs),
-            ) if !vs.is_empty() => {
+            (CK::SuggestedArg | CK::SuggestedSubcommand | CK::SuggestedValue, CV::String(s)) => {
+                push_tip(format!("did you mean `{s}`?"));
+            }
+            (CK::SuggestedArg | CK::SuggestedSubcommand | CK::SuggestedValue, CV::Strings(vs))
+                if !vs.is_empty() =>
+            {
                 let joined = vs.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
                 push_tip(format!("did you mean {joined}?"));
             }
-            (ContextKind::Suggested, ContextValue::StyledStrs(vs)) => {
+            (CK::Suggested, CV::StyledStrs(vs)) => {
                 for s in vs {
                     push_tip(s.to_string().trim().to_string());
                 }
             }
-            (ContextKind::Usage, ContextValue::StyledStr(u)) => usage_line = Some(u.to_string()),
+            (CK::Usage, CV::StyledStr(u)) => usage_line = Some(u.to_string()),
             _ => {}
         }
     }
-
-    let path = match usage_line.as_deref() {
-        Some(u) => command_path_from_usage(root, u),
-        None => subcommand_path(root, args),
-    };
+    let path = usage_line
+        .as_deref()
+        .map_or_else(|| subcommand_path(root, args), |u| command_path_from_usage(root, u));
     let help = if path.is_empty() {
-        "run `folo --help` or `folo describe --json`".to_string()
+        "run `folo --help` or `folo describe --json`".into()
     } else {
-        let joined = path.join(" ");
-        format!("run `folo {joined} --help` or `folo describe {joined} --json`")
+        let j = path.join(" ");
+        format!("run `folo {j} --help` or `folo describe {j} --json`")
     };
     let hint = if tips.is_empty() { help } else { format!("{}; {help}", tips.join("; ")) };
     CliError::new(ExitCode::Usage, "usage", message).hint(hint)
@@ -282,11 +289,6 @@ fn init_caches() {
     };
     folo_gpu::set_pipeline_cache_dir(Some(dir.join("gpu")));
     folo_data::set_scan_cache_dir(Some(dir.join("scan")));
-}
-
-/// `$FOLO_HOME`, else `~/.folo`, else `./.folo`.
-pub(crate) fn default_data_dir() -> PathBuf {
-    folo_api::weights::home_dir()
 }
 
 /// `--data-dir` (else [`default_data_dir`]), refused when it exists and is not a folder.
@@ -577,84 +579,70 @@ mod tests {
 
     #[test]
     fn describe_surfaces_aliases_env_conflicts_and_groups() {
+        macro_rules! check {
+            ($cmd:expr => $( $arg:literal . $field:literal == $want:tt ),* $(,)?) => {{
+                let cmd = $cmd;
+                $( assert_eq!(find_arg(cmd, $arg)[$field], json!($want), "{} {}.{}", cmd["path"], $arg, $field); )*
+            }};
+        }
+        let find_pv = |cmd: &Value, arg: &str, val: &str| {
+            find_arg(cmd, arg)["possible_values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["value"] == val)
+                .unwrap()
+                .clone()
+        };
         let train = describe_path(&["train"]);
-        assert_eq!(find_arg(&train, "model")["aliases"], json!(["--arch"]));
-        assert_eq!(find_arg(&train, "model")["conflicts_with"], json!(["--weights"]));
-        assert_eq!(find_arg(&train, "weights")["conflicts_with"], json!(["--model"]));
-        let o2o = find_arg(&train, "head")["possible_values"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["value"] == "o2o")
-            .unwrap();
-        assert_eq!(o2o["aliases"], json!(["end2end"]));
+        check!(&train => "model"."aliases" == ["--arch"], "model"."conflicts_with" == ["--weights"], "weights"."conflicts_with" == ["--model"]);
+        assert_eq!(find_pv(&train, "head", "o2o")["aliases"], json!(["end2end"]));
         assert_eq!(
             train["groups"],
             json!([{ "name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"] }])
         );
 
         let val = describe_path(&["val"]);
-        assert_eq!(find_arg(&val, "half")["conflicts_with"], json!(["--precision"]));
-        assert_eq!(find_arg(&val, "precision")["conflicts_with"], json!(["--half"]));
+        check!(&val => "half"."conflicts_with" == ["--precision"], "precision"."conflicts_with" == ["--half"]);
         assert_eq!(val["groups"], json!([]));
 
         let serve = describe_path(&["serve"]);
-        for (name, env, req) in
-            [("tls_cert", "FOLO_TLS_CERT", "--tls-key"), ("tls_key", "FOLO_TLS_KEY", "--tls-cert")]
-        {
-            let a = find_arg(&serve, name);
-            assert_eq!((&a["type"], &a["env"], &a["requires"]), (&json!("path"), &json!(env), &json!([req])));
-        }
-        assert_eq!(find_arg(&serve, "host")["requires"], json!([]));
-        assert_eq!(find_arg(&serve, "port")["bounds"], json!({ "minimum": 0, "maximum": 65535 }));
+        check!(&serve =>
+            "tls_cert"."type" == "path", "tls_cert"."env" == "FOLO_TLS_CERT", "tls_cert"."requires" == ["--tls-key"],
+            "tls_key"."type" == "path", "tls_key"."env" == "FOLO_TLS_KEY", "tls_key"."requires" == ["--tls-cert"],
+            "host"."requires" == [], "port"."bounds" == { "minimum": 0, "maximum": 65535 },
+        );
         assert!(find_arg(&serve, "port")["help"].as_str().unwrap().contains("[0..=65535]"));
 
         let mcp = describe_path(&["mcp"]);
-        assert_eq!(
-            (&find_arg(&mcp, "server")["env"], &find_arg(&mcp, "server")["conflicts_with"]),
-            (&json!("FOLO_SERVER"), &json!(["--mock"]))
+        check!(&mcp =>
+            "server"."env" == "FOLO_SERVER", "server"."conflicts_with" == ["--mock"],
+            "tls_ca"."type" == "path", "tls_ca"."env" == "FOLO_TLS_CA", "tls_ca"."conflicts_with" == ["--mock"],
+            "mock"."conflicts_with" == ["--server", "--tls-ca"],
         );
-        assert_eq!(
-            (
-                &find_arg(&mcp, "tls_ca")["type"],
-                &find_arg(&mcp, "tls_ca")["env"],
-                &find_arg(&mcp, "tls_ca")["conflicts_with"]
-            ),
-            (&json!("path"), &json!("FOLO_TLS_CA"), &json!(["--mock"]))
-        );
-        assert_eq!(find_arg(&mcp, "mock")["conflicts_with"], json!(["--server", "--tls-ca"]));
 
         let bcreate = describe_path(&["bench", "create"]);
         assert_eq!(
             bcreate["groups"],
             json!([{ "name": "source", "required": true, "exclusive": true, "args": ["--dataset", "--data", "--label-job", "--generated"] }])
         );
-        for (name, conflicts) in [
-            ("dataset", json!(["--data", "--generated", "--label-job"])),
-            ("data", json!(["--dataset", "--generated", "--label-job"])),
-            ("label_job", json!(["--data", "--dataset", "--generated", "--split"])),
-            ("generated", json!(["--data", "--dataset", "--label-job", "--split"])),
-            ("split", json!(["--generated", "--label-job"])),
-        ] {
-            assert_eq!(find_arg(&bcreate, name)["conflicts_with"], conflicts, "{name}");
-        }
-        assert_eq!(find_arg(&bcreate, "generated")["aliases"], json!(["--synthetic"]));
+        check!(&bcreate =>
+            "dataset"."conflicts_with" == ["--data", "--generated", "--label-job"],
+            "data"."conflicts_with" == ["--dataset", "--generated", "--label-job"],
+            "label_job"."conflicts_with" == ["--data", "--dataset", "--generated", "--split"],
+            "generated"."conflicts_with" == ["--data", "--dataset", "--label-job", "--split"],
+            "split"."conflicts_with" == ["--generated", "--label-job"], "generated"."aliases" == ["--synthetic"],
+        );
 
-        let dcheck = describe_path(&["dataset", "check"]);
-        let warning = find_arg(&dcheck, "min_severity")["possible_values"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["value"] == "warning")
-            .unwrap();
-        assert_eq!(warning["aliases"], json!(["warn"]));
-
+        assert_eq!(
+            find_pv(&describe_path(&["dataset", "check"]), "min_severity", "warning")["aliases"],
+            json!(["warn"])
+        );
         assert_eq!(find_arg(&describe_path(&["label", "set"]), "expect")["required"], json!(true));
-
-        let export = describe_path(&["export"]);
-        assert_eq!(find_arg(&export, "batch")["conflicts_with"], json!(["--dynamic", "--dynamic-batch"]));
-        assert_eq!(find_arg(&export, "dynamic")["conflicts_with"], json!(["--batch"]));
-        assert_eq!(find_arg(&export, "dynamic_batch")["conflicts_with"], json!(["--batch"]));
+        check!(&describe_path(&["export"]) =>
+            "batch"."conflicts_with" == ["--dynamic", "--dynamic-batch"],
+            "dynamic"."conflicts_with" == ["--batch"], "dynamic_batch"."conflicts_with" == ["--batch"],
+        );
 
         let synthetic =
             clap::Command::new("root").subcommand(clap::Command::new("check").visible_alias("verify").arg(
@@ -662,10 +650,7 @@ mod tests {
             ));
         let via_alias = describe::describe(&synthetic, &["verify".into()], false).unwrap();
         assert_eq!((&via_alias["name"], &via_alias["aliases"]), (&json!("check"), &json!(["verify"])));
-        assert_eq!(
-            (&find_arg(&via_alias, "fast")["aliases"], &find_arg(&via_alias, "fast")["bounds"]),
-            (&json!(["-f"]), &json!(null))
-        );
+        check!(&via_alias => "fast"."aliases" == ["-f"], "fast"."bounds" == null);
     }
 
     #[test]

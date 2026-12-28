@@ -21,9 +21,30 @@ pub fn record_path(p: impl AsRef<std::path::Path>) -> String {
     }
     let shown = folo_api::json::path(p);
     let native = shown.replace('/', r"\");
-    let short = native.encode_utf16().count() < LONG_PATH;
-    let same = std::path::absolute(&native).is_ok_and(|a| a.as_os_str() == native.as_str());
-    if short && same { shown } else { raw.into_owned() }
+    let ok = native.encode_utf16().count() < LONG_PATH
+        && std::path::absolute(&native).is_ok_and(|a| a.as_os_str() == native.as_str());
+    if ok { shown } else { raw.into_owned() }
+}
+
+delegate_methods! {
+    pub(crate) fn fmt_gib(bytes: u64) -> String => format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
+    pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Usage, "invalid_config", msg);
+    pub(crate) fn usage_err(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Usage, "usage", msg);
+    /// Description of the error envelope for `folo describe`.
+    pub fn error_shape() -> Value => json!({ "error": { "code": "string (stable, snake_case)", "message": "string", "hint": "string | null" } });
+}
+
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max - 1).collect();
+    match chars.next() {
+        None => s.to_string(),
+        Some(c) if chars.next().is_none() => format!("{head}{c}"),
+        Some(_) => format!("{head}…"),
+    }
 }
 
 /// Stable process exit codes.
@@ -94,34 +115,14 @@ pub struct CliError {
 }
 
 impl CliError {
-    /// A new error.
-    pub fn new(exit: ExitCode, code: &str, message: impl Into<String>) -> CliError {
-        CliError { exit, code: code.into(), message: message.into(), hint: None }
+    delegate_methods! {
+        /// A new error.
+        pub fn new(exit: ExitCode, code: &str, message: impl Into<String>) -> CliError => CliError { exit, code: code.into(), message: message.into(), hint: None };
+        /// Adds a hint.
+        pub fn hint(mut self, hint: impl Into<String>) -> CliError => { self.hint = Some(hint.into()); self };
+        /// The JSON envelope.
+        pub fn to_json(&self) -> Value => json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } });
     }
-
-    /// Adds a hint.
-    pub fn hint(mut self, hint: impl Into<String>) -> CliError {
-        self.hint = Some(hint.into());
-        self
-    }
-
-    /// The JSON envelope.
-    pub fn to_json(&self) -> Value {
-        json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } })
-    }
-}
-
-pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", msg)
-}
-
-pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "usage", msg)
-}
-
-/// Description of the error envelope for `folo describe`.
-pub fn error_shape() -> Value {
-    json!({ "error": { "code": "string (stable, snake_case)", "message": "string", "hint": "string | null" } })
 }
 
 /// Where a command writes.
@@ -132,9 +133,11 @@ pub struct Out {
 }
 
 impl Out {
-    /// Human text: stdout normally, stderr in `--json` mode.
-    pub fn human(&self, text: impl AsRef<str>) {
-        if self.json { eprintln!("{}", text.as_ref()) } else { println!("{}", text.as_ref()) }
+    delegate_methods! {
+        /// Human text: stdout normally, stderr in `--json` mode.
+        pub fn human(&self, text: impl AsRef<str>) => if self.json { eprintln!("{}", text.as_ref()) } else { println!("{}", text.as_ref()) };
+        /// Emits several human text lines in order.
+        pub(crate) fn human_lines(&self, lines: impl IntoIterator<Item = impl AsRef<str>>) => for line in lines { self.human(line); };
     }
 
     /// Emits one compact JSON line on stdout in `--json` mode (with clean floats).

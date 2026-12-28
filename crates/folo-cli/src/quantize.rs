@@ -19,13 +19,11 @@ use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out};
 use crate::output_file::OutputFile;
 
-fn nn_error(e: folo_nn::Error) -> CliError {
-    engine_error("quantize", e.into())
-}
-
-fn unknown_f32_conv(model: &Detector, name: &str, sample: &[&str]) -> CliError {
-    usage(format!("--f32-conv `{name}` is not an int8-eligible backbone/neck conv of {}", model.arch()))
-        .hint(format!("examples of eligible conv names: {}", sample.join(", ")))
+delegate_methods! {
+    fn nn_error(e: folo_nn::Error) -> CliError => engine_error("quantize", e.into());
+    fn unknown_f32_conv(model: &Detector, name: &str, sample: &[&str]) -> CliError => usage(format!("--f32-conv `{name}` is not an int8-eligible backbone/neck conv of {}", model.arch())).hint(format!("examples of eligible conv names: {}", sample.join(", ")));
+    fn stem_conv_name(model: &Detector) -> &'static str => match model { Detector::V1(_) => "backbone.stem", Detector::V2(_) => "backbone.stem.conv" };
+    fn open_cpu(file: &ModelFile) -> Result<Detector, CliError> => { let cpu = resolve_device("cpu").map_err(|e| engine_error("quantize", e))?; Detector::from_file_for_inference(file, cpu, Precision::F32.dtype()).map_err(nn_error) };
 }
 
 struct SelectiveF32 {
@@ -46,29 +44,28 @@ fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
         )
         .hint("remove those flags, or use `--f32-policy auto`"));
     }
-    let sensitivity = if args.f32_policy == F32PolicyArg::Auto {
-        let mut policy = SensitivityPolicy {
-            include_p5_head_out: !args.no_p5_head_out,
-            pair_residual_bottlenecks: !args.no_pair_bottlenecks,
-            ..SensitivityPolicy::default()
-        };
-        if let Some(frac) = args.max_f32_macs {
-            if !bounds::UNIT_INTERVAL.contains_f64(frac) {
-                return Err(usage(format!("--max-f32-macs must be finite in 0..=1, got {frac}")));
+    let sensitivity = (args.f32_policy == F32PolicyArg::Auto)
+        .then(|| {
+            let mut policy = SensitivityPolicy {
+                include_p5_head_out: !args.no_p5_head_out,
+                pair_residual_bottlenecks: !args.no_pair_bottlenecks,
+                ..SensitivityPolicy::default()
+            };
+            if let Some(frac) = args.max_f32_macs {
+                usage_if!(
+                    !bounds::UNIT_INTERVAL.contains_f64(frac),
+                    "--max-f32-macs must be finite in 0..=1, got {frac}"
+                );
+                policy.max_f32_mac_fraction = frac;
             }
-            policy.max_f32_mac_fraction = frac;
-        }
-        if let Some(db) = args.sqnr_threshold {
-            if !db.is_finite() {
-                return Err(usage(format!("--sqnr-threshold must be a finite number in dB, got {db}")));
+            if let Some(db) = args.sqnr_threshold {
+                usage_if!(!db.is_finite(), "--sqnr-threshold must be a finite number in dB, got {db}");
+                policy.sqnr_threshold_db = db;
             }
-            policy.sqnr_threshold_db = db;
-        }
-        policy.validate().map_err(|e| usage(e.to_string()))?;
-        Some(policy)
-    } else {
-        None
-    };
+            policy.validate().map_err(|e| usage(e.to_string()))?;
+            Ok(policy)
+        })
+        .transpose()?;
 
     let mut explicit_convs = Vec::new();
     for raw in &args.f32_conv {
@@ -177,10 +174,8 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
         .collect();
     let sensitivity_policy = selective.sensitivity.map(|p| {
         json!({
-            "max_f32_mac_fraction": p.max_f32_mac_fraction,
-            "sqnr_threshold_db": p.sqnr_threshold_db,
-            "include_p5_head_out": p.include_p5_head_out,
-            "pair_residual_bottlenecks": p.pair_residual_bottlenecks,
+            "max_f32_mac_fraction": p.max_f32_mac_fraction, "sqnr_threshold_db": p.sqnr_threshold_db,
+            "include_p5_head_out": p.include_p5_head_out, "pair_residual_bottlenecks": p.pair_residual_bottlenecks,
         })
     });
     let secs = t.elapsed().as_secs_f64();
@@ -280,145 +275,32 @@ struct BoundaryCollector {
 }
 
 impl BoundaryCollector {
-    fn record(&mut self, name: &str) {
-        self.ranges.entry(name.to_string()).or_insert([0.0, 1.0]);
-    }
-
-    fn conv_out(h: usize, w: usize, cfg: &folo_nn::Conv2dConfig, fallback: (usize, usize)) -> (usize, usize) {
-        folo_core::cpu::q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or(fallback)
+    delegate_methods! {
+        fn record(&mut self, name: &str) => { self.ranges.entry(name.to_string()).or_insert([0.0, 1.0]); };
+        fn conv_out(h: usize, w: usize, cfg: &folo_nn::Conv2dConfig, fallback: (usize, usize)) -> (usize, usize) => folo_core::cpu::q8::out_size(h, w, cfg.kernel, cfg.stride, cfg.padding).unwrap_or(fallback);
     }
 }
 
 impl quant::walk::Exec for BoundaryCollector {
     type A = [usize; 4];
 
-    fn stem(&mut self, name: &str, conv: &folo_nn::ConvBnAct, x: &Tensor) -> folo_nn::Result<Self::A> {
-        self.record(name);
-        let (n, _, h, w) = x.dims4()?;
-        let cfg = conv.conv.config();
-        let (oh, ow) = Self::conv_out(h, w, cfg, (h / 2, w / 2));
-        Ok([n, cfg.out_channels, oh, ow])
-    }
-
-    fn stem_v2(
-        &mut self,
-        name: &str,
-        stem: &folo_vision::model::v2::StemV2,
-        x: &Tensor,
-    ) -> folo_nn::Result<Self::A> {
-        self.record(name);
-        let (n, _, h, w) = x.dims4()?;
-        let cfg = stem.conv.conv.config();
-        let (ih, iw) = if stem.spd { (h / 2, w / 2) } else { (h, w) };
-        let (oh, ow) = Self::conv_out(ih, iw, cfg, (h / 2, w / 2));
-        Ok([n, cfg.out_channels, oh, ow])
-    }
-
-    fn conv(
-        &mut self,
-        name: &str,
-        conv: &folo_nn::ConvBnAct,
-        parts: &[&Self::A],
-        res: Option<&Self::A>,
-    ) -> folo_nn::Result<Self::A> {
-        self.record(name);
-        let [n, _, h, w] = *parts[0];
-        let cfg = conv.conv.config();
-        let (oh, ow) = Self::conv_out(h, w, cfg, (h, w));
-        let (oh, ow) = res.map_or((oh, ow), |r| (oh.max(r[2]), ow.max(r[3])));
-        Ok([n, cfg.out_channels, oh, ow])
-    }
-
-    fn rep_conv(
-        &mut self,
-        name: &str,
-        rep: &folo_vision::model::v2::WsQARepConv3x3,
-        x: &Self::A,
-        _: bool,
-    ) -> folo_nn::Result<Self::A> {
-        self.record(name);
-        let [n, _, h, w] = *x;
-        let (oh, ow) = rep.fused.as_ref().map_or((h, w), |c| Self::conv_out(h, w, c.config(), (h, w)));
-        Ok([n, rep.out_channels, oh, ow])
-    }
-
-    fn conv_f32(&mut self, _: &str, _: &folo_nn::ConvBnAct, _: &Self::A) -> folo_nn::Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-    fn fullpad_gate(
-        &mut self,
-        _: &folo_vision::model::v2::FullPadGate,
-        _: &Tensor,
-        _: &Tensor,
-    ) -> folo_nn::Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-    fn dequantize(&mut self, _: &Self::A) -> folo_nn::Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-    fn narrow(&mut self, x: &Self::A, _: usize, len: usize) -> folo_nn::Result<Self::A> {
-        Ok([x[0], len, x[2], x[3]])
-    }
-    fn max_pool(&mut self, x: &Self::A, _: usize) -> folo_nn::Result<Self::A> {
-        Ok(*x)
-    }
-    fn upsample2(&mut self, x: &Self::A) -> folo_nn::Result<Self::A> {
-        Ok([x[0], x[1], 2 * x[2], 2 * x[3]])
-    }
-    fn space_to_depth2_parts(&mut self, x: &Self::A, _: bool) -> folo_nn::Result<[Self::A; 4]> {
-        Ok([[x[0], x[1], x[2] / 2, x[3] / 2]; 4])
-    }
-    fn dims(&self, x: &Self::A) -> [usize; 4] {
-        *x
-    }
-
-    fn attend_and_pe(
-        &mut self,
-        a: &folo_vision::model::blocks::Attention,
-        _: &Tensor,
-        b: usize,
-        h: usize,
-        w: usize,
-    ) -> folo_nn::Result<Tensor> {
-        self.pending_attn_dims = Some([b, a.proj.conv.config().in_channels, h, w]);
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn hyper_attend_and_scene(
-        &mut self,
-        h_ctx: &folo_vision::model::v2::HyperContext,
-        _: &Tensor,
-        b: usize,
-        h: usize,
-        w: usize,
-    ) -> folo_nn::Result<(Tensor, Tensor)> {
-        self.pending_attn_dims = Some([b, h_ctx.c_g, h, w]);
-        Ok((Tensor::zeros([0]), Tensor::zeros([0])))
-    }
-
-    fn conv_out_f32(
-        &mut self,
-        name: &str,
-        _: &folo_nn::ConvBnAct,
-        _: &[&Self::A],
-    ) -> folo_nn::Result<Tensor> {
-        self.record(name);
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn quantize(&mut self, name: &str, x: &Tensor) -> folo_nn::Result<Self::A> {
-        self.record(name);
-        match self.pending_attn_dims.take() {
-            Some(d) => Ok(d),
-            None => x.dims4().map(|(n, c, h, w)| [n, c, h, w]).map_err(Into::into),
-        }
-    }
-}
-
-fn stem_conv_name(model: &Detector) -> &'static str {
-    match model {
-        Detector::V1(_) => "backbone.stem",
-        Detector::V2(_) => "backbone.stem.conv",
+    delegate_methods! {
+        fn stem(&mut self, name: &str, conv: &folo_nn::ConvBnAct, x: &Tensor) -> folo_nn::Result<Self::A> => { self.record(name); let (n, _, h, w) = x.dims4()?; let cfg = conv.conv.config(); let (oh, ow) = Self::conv_out(h, w, cfg, (h / 2, w / 2)); Ok([n, cfg.out_channels, oh, ow]) };
+        fn stem_v2(&mut self, name: &str, stem: &folo_vision::model::v2::StemV2, x: &Tensor) -> folo_nn::Result<Self::A> => { self.record(name); let (n, _, h, w) = x.dims4()?; let cfg = stem.conv.conv.config(); let (ih, iw) = if stem.spd { (h / 2, w / 2) } else { (h, w) }; let (oh, ow) = Self::conv_out(ih, iw, cfg, (h / 2, w / 2)); Ok([n, cfg.out_channels, oh, ow]) };
+        fn conv(&mut self, name: &str, conv: &folo_nn::ConvBnAct, parts: &[&Self::A], res: Option<&Self::A>) -> folo_nn::Result<Self::A> => { self.record(name); let [n, _, h, w] = *parts[0]; let cfg = conv.conv.config(); let (oh, ow) = Self::conv_out(h, w, cfg, (h, w)); let (oh, ow) = res.map_or((oh, ow), |r| (oh.max(r[2]), ow.max(r[3]))); Ok([n, cfg.out_channels, oh, ow]) };
+        fn rep_conv(&mut self, name: &str, rep: &folo_vision::model::v2::WsQARepConv3x3, x: &Self::A, _: bool) -> folo_nn::Result<Self::A> => { self.record(name); let [n, _, h, w] = *x; let (oh, ow) = rep.fused.as_ref().map_or((h, w), |c| Self::conv_out(h, w, c.config(), (h, w))); Ok([n, rep.out_channels, oh, ow]) };
+        fn conv_f32(&mut self, _: &str, _: &folo_nn::ConvBnAct, _: &Self::A) -> folo_nn::Result<Tensor> => Ok(Tensor::zeros([0]));
+        fn fullpad_gate(&mut self, _: &folo_vision::model::v2::FullPadGate, _: &Tensor, _: &Tensor) -> folo_nn::Result<Tensor> => Ok(Tensor::zeros([0]));
+        fn dequantize(&mut self, _: &Self::A) -> folo_nn::Result<Tensor> => Ok(Tensor::zeros([0]));
+        fn narrow(&mut self, x: &Self::A, _: usize, len: usize) -> folo_nn::Result<Self::A> => Ok([x[0], len, x[2], x[3]]);
+        fn max_pool(&mut self, x: &Self::A, _: usize) -> folo_nn::Result<Self::A> => Ok(*x);
+        fn upsample2(&mut self, x: &Self::A) -> folo_nn::Result<Self::A> => Ok([x[0], x[1], 2 * x[2], 2 * x[3]]);
+        fn space_to_depth2_parts(&mut self, x: &Self::A, _: bool) -> folo_nn::Result<[Self::A; 4]> => Ok([[x[0], x[1], x[2] / 2, x[3] / 2]; 4]);
+        fn dims(&self, x: &Self::A) -> [usize; 4] => *x;
+        fn attend_and_pe(&mut self, a: &folo_vision::model::blocks::Attention, _: &Tensor, b: usize, h: usize, w: usize) -> folo_nn::Result<Tensor> => { self.pending_attn_dims = Some([b, a.proj.conv.config().in_channels, h, w]); Ok(Tensor::zeros([0])) };
+        fn hyper_attend_and_scene(&mut self, h_ctx: &folo_vision::model::v2::HyperContext, _: &Tensor, b: usize, h: usize, w: usize) -> folo_nn::Result<(Tensor, Tensor)> => { self.pending_attn_dims = Some([b, h_ctx.c_g, h, w]); Ok((Tensor::zeros([0]), Tensor::zeros([0]))) };
+        fn conv_out_f32(&mut self, name: &str, _: &folo_nn::ConvBnAct, _: &[&Self::A]) -> folo_nn::Result<Tensor> => { self.record(name); Ok(Tensor::zeros([0])) };
+        fn quantize(&mut self, name: &str, x: &Tensor) -> folo_nn::Result<Self::A> => { self.record(name); match self.pending_attn_dims.take() { Some(d) => Ok(d), None => x.dims4().map(|(n, c, h, w)| [n, c, h, w]).map_err(Into::into) } };
     }
 }
 
@@ -470,11 +352,6 @@ fn validate_explicit_convs(model: &Detector, explicit_convs: &[String]) -> Resul
         }
     }
     Ok(())
-}
-
-fn open_cpu(file: &ModelFile) -> Result<Detector, CliError> {
-    let cpu = resolve_device("cpu").map_err(|e| engine_error("quantize", e))?;
-    Detector::from_file_for_inference(file, cpu, Precision::F32.dtype()).map_err(nn_error)
 }
 
 #[cfg(test)]
@@ -577,30 +454,36 @@ mod tests {
             meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
         };
 
+        macro_rules! save_det {
+            ($m:expr, $src:expr) => {{
+                let mut m = $m;
+                m.set_classes(classes.clone()).unwrap();
+                m.set_imgsz(64);
+                m.eval();
+                m.fuse().unwrap();
+                m.save($src).unwrap();
+            }};
+        }
         let save_model = |src: &std::path::Path, v2: bool| {
             let mut rng = folo_core::rng::Rng::seed(13);
             if v2 {
-                let mut m = folo_vision::FoloV2Model::with_rng(
-                    folo_vision::FoloV2Config::new("n", 80).unwrap(),
-                    &mut rng,
-                )
-                .unwrap();
-                m.set_classes(classes.clone()).unwrap();
-                m.set_imgsz(64);
-                m.eval();
-                m.fuse().unwrap();
-                m.save(src).unwrap();
+                save_det!(
+                    folo_vision::FoloV2Model::with_rng(
+                        folo_vision::FoloV2Config::new("n", 80).unwrap(),
+                        &mut rng,
+                    )
+                    .unwrap(),
+                    src
+                );
             } else {
-                let mut m = folo_vision::FoloModel::with_rng(
-                    folo_vision::ModelConfig::new("n", 80).unwrap(),
-                    &mut rng,
-                )
-                .unwrap();
-                m.set_classes(classes.clone()).unwrap();
-                m.set_imgsz(64);
-                m.eval();
-                m.fuse().unwrap();
-                m.save(src).unwrap();
+                save_det!(
+                    folo_vision::FoloModel::with_rng(
+                        folo_vision::ModelConfig::new("n", 80).unwrap(),
+                        &mut rng,
+                    )
+                    .unwrap(),
+                    src
+                );
             }
         };
         for (tag, v2) in [("v1", false), ("v2", true)] {

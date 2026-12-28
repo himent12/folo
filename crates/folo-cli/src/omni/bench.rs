@@ -100,28 +100,29 @@ fn bench_with_model<M: OmniModel + 'static>(
     };
 
     let t0 = Instant::now();
-    let emit_eval = |report: &folo_api::OmniEvalReport, secs: f64| {
-        print_single_report(
-            out,
-            &meta,
-            &env_name,
-            device,
-            solver,
-            denoise_steps,
-            secs,
-            report,
-            args.out.as_deref(),
-        );
-    };
+    let save_and_emit =
+        |report: &folo_api::OmniEvalReport, payload: &serde_json::Value, secs: f64| -> Result<(), CliError> {
+            if let Some(ref p) = args.out {
+                write_pretty_json_atomic("omni bench", p, payload, "report JSON", false)?;
+            }
+            out.record(payload);
+            print_single_report(
+                out,
+                &meta,
+                &env_name,
+                device,
+                solver,
+                denoise_steps,
+                secs,
+                report,
+                args.out.as_deref(),
+            );
+            Ok(())
+        };
     if args.baseline == OmniBenchBaselineArg::None {
         let report = evaluate_omni_entry(&bench_cfg, &mut entry).map_err(map_bench_err)?;
-        let secs = t0.elapsed().as_secs_f64();
-        if let Some(ref p) = args.out {
-            write_pretty_json_atomic("omni bench", p, &report, "report JSON", false)?;
-        }
-        out.record(&report);
-        emit_eval(&report, secs);
-        return Ok(());
+        let payload = serde_json::to_value(&report).expect("OmniEvalReport serializes");
+        return save_and_emit(&report, &payload, t0.elapsed().as_secs_f64());
     }
 
     let comparison = match args.baseline {
@@ -153,36 +154,18 @@ fn bench_with_model<M: OmniModel + 'static>(
             }
         }
     };
-    let secs = t0.elapsed().as_secs_f64();
-    if let Some(ref p) = args.out {
-        write_pretty_json_atomic("omni bench", p, &comparison, "report JSON", false)?;
-    }
-    out.record(&comparison);
-    emit_eval(&comparison.omni.report, secs);
+    let payload = serde_json::to_value(&comparison).expect("OmniBenchComparison serializes");
+    save_and_emit(&comparison.omni.report, &payload, t0.elapsed().as_secs_f64())?;
     print_comparison_table(out, &comparison);
     Ok(())
 }
 
-/// Report invalid benchmark settings separately from runtime failures.
-pub(super) fn map_bench_err(e: OmniBenchError) -> CliError {
-    match e {
-        OmniBenchError::Config(m) => invalid_config(m),
-        other => rt_err("internal", other.to_string()),
-    }
-}
-
-/// Resolve an explicit or inferred environment, its action space and the class mapping.
-pub(super) fn resolve_bench_env(
-    explicit_env: Option<String>,
-    meta: &OmniWeightsMeta,
-) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> {
-    match explicit_env {
-        Some(env_id) => {
-            let (space, remap) = verify_env_compat(&env_id, meta)?;
-            Ok((env_id, space, remap))
-        }
-        None => infer_compatible_env(meta),
-    }
+delegate_methods! {
+    /// Report invalid benchmark settings separately from runtime failures.
+    pub(super) fn map_bench_err(e: OmniBenchError) -> CliError => match e { OmniBenchError::Config(m) => invalid_config(m), other => rt_err("internal", other.to_string()) };
+    /// Resolve an explicit or inferred environment, its action space and the class mapping.
+    pub(super) fn resolve_bench_env(explicit_env: Option<String>, meta: &OmniWeightsMeta) -> Result<(String, folo_data::world::ActionSpace, Option<Vec<u32>>), CliError> => match explicit_env { Some(id) => { let (sp, rm) = verify_env_compat(&id, meta)?; Ok((id, sp, rm)) } None => infer_compatible_env(meta) };
+    fn probe_env_cfg(want_continuous: bool) -> EnvConfig => EnvConfig { resolution: [64, 64], max_steps: 32, continuous: want_continuous.then_some(true), ..EnvConfig::default() };
 }
 
 fn aligned_bench_track_config(conf: f32) -> TrackConfig {
@@ -441,15 +424,6 @@ fn print_comparison_table(out: Out, cmp: &TrackerComparisonReport) {
         ),
     ] {
         out.human(format!("  {label:<24} {ov:>8} {bv:>8} {dv:>8}"));
-    }
-}
-
-fn probe_env_cfg(want_continuous: bool) -> EnvConfig {
-    EnvConfig {
-        resolution: [64, 64],
-        max_steps: 32,
-        continuous: want_continuous.then_some(true),
-        ..EnvConfig::default()
     }
 }
 

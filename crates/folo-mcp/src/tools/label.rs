@@ -156,12 +156,8 @@ impl Inner {
         out(&r, summary)
     }
 
-    pub(super) async fn stop_labeling(&self, a: JobIdArgs) -> Result<Output, Error> {
-        let r = self.labels_job(a.job_id, |l, id| l.stop_run(id)).await?;
-        out(
-            &r,
-            format!("{}: {} (calls in flight are ended; done images stay)", r.job_id, enum_word(r.status)),
-        )
+    crate::delegate_methods! {
+        pub(super) async fn stop_labeling(&self, a: JobIdArgs) -> Result<Output, Error> => { let r = self.labels_job(a.job_id, |l, id| l.stop_run(id)).await?; out(&r, format!("{}: {} (calls in flight are ended; done images stay)", r.job_id, enum_word(r.status))) };
     }
 
     pub(super) async fn label_status(&self, a: LabelStatusArgs) -> Result<Output, Error> {

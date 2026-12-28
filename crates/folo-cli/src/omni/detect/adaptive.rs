@@ -79,11 +79,10 @@ pub(super) fn validate_adaptive_args(args: &OmniDetectArgs) -> Result<(), CliErr
     check_optional_path("--crop-model", args.crop_model.as_deref())?;
     check_optional_path("--crop-vae", args.crop_vae.as_deref())?;
     check_unit_f32("--crop-conf", args.crop_conf)?;
-    if let Some(ref csv) = args.crop_classes
-        && csv.trim().is_empty()
-    {
-        return Err(invalid_config("--crop-classes must not be empty"));
-    }
+    invalid_if!(
+        args.crop_classes.as_deref().is_some_and(|s| s.trim().is_empty()),
+        "--crop-classes must not be empty"
+    );
     Ok(())
 }
 
@@ -95,8 +94,8 @@ pub(super) fn parse_overview_roi(spec: &str) -> Result<[u32; 4], CliError> {
         "--overview-roi `{spec}` must have 4 comma-separated pixel coordinates `x1,y1,x2,y2` (e.g. `384,648,3456,1368`)"
     );
     let mut vals = [0u32; 4];
-    for (i, part) in parts.iter().enumerate() {
-        vals[i] = part.parse::<u32>().map_err(|_| {
+    for (dst, part) in vals.iter_mut().zip(&parts) {
+        *dst = part.parse::<u32>().map_err(|_| {
             invalid_config(format!(
                 "--overview-roi `{spec}` contains non-integer coordinate `{part}` (expected non-negative pixel integers `x1,y1,x2,y2`)"
             ))
@@ -118,15 +117,12 @@ pub(super) fn crop_overview_image(image: &Image, roi: [u32; 4]) -> Result<Image,
         image.width,
         image.height
     );
-    let rw = (x2 - x1) as usize;
-    let rh = (y2 - y1) as usize;
-    let src_stride = image.width as usize * 3;
+    let (rw, rh, src_stride) = ((x2 - x1) as usize, (y2 - y1) as usize, image.width as usize * 3);
     let row_bytes = rw * 3;
     let mut out = vec![0u8; rh * row_bytes];
-    for row in 0..rh {
-        let src_off = (y1 as usize + row) * src_stride + x1 as usize * 3;
-        let dst_off = row * row_bytes;
-        out[dst_off..dst_off + row_bytes].copy_from_slice(&image.data[src_off..src_off + row_bytes]);
+    for (row, dst) in out.chunks_exact_mut(row_bytes).enumerate() {
+        let off = (y1 as usize + row) * src_stride + x1 as usize * 3;
+        dst.copy_from_slice(&image.data[off..off + row_bytes]);
     }
     Ok(Image { width: x2 - x1, height: y2 - y1, data: out })
 }
@@ -306,10 +302,8 @@ impl AdaptiveCropState {
         if args.adaptive_crops == 0 {
             return Ok(None);
         }
-        let crop_size = match args.crop_size.as_deref() {
-            Some(spec) => parse_crop_size(spec)?,
-            None => DEFAULT_CROP_SIZE,
-        };
+        let crop_size =
+            args.crop_size.as_deref().map(parse_crop_size).transpose()?.unwrap_or(DEFAULT_CROP_SIZE);
         let crop_classes =
             args.crop_classes.as_deref().map(|spec| parse_crop_classes(spec, primary_meta)).transpose()?;
 
@@ -319,18 +313,13 @@ impl AdaptiveCropState {
                     load_crop_model(path, args.crop_vae.as_deref(), args.vae.as_deref(), device)?;
                 let remap = resolve_crop_class_remap(primary_meta, &crop_meta)?;
                 let primary_ids: Vec<u32> = match remap.as_deref() {
-                    Some(map) => {
-                        let uniq: BTreeSet<u32> = map.iter().flatten().copied().collect();
-                        uniq.into_iter().collect()
-                    }
+                    Some(map) => map.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect(),
                     None => (0..crop_meta.model.num_classes as u32).collect(),
                 };
                 if let Some(ref allow) = crop_classes {
-                    let has_overlap = primary_ids.iter().any(|p| allow.contains(p));
                     invalid_if!(
-                        !has_overlap,
-                        "--crop-classes {:?} has no overlap with --crop-model classes {:?}",
-                        allow,
+                        !primary_ids.iter().any(|p| allow.contains(p)),
+                        "--crop-classes {allow:?} has no overlap with --crop-model classes {:?}",
                         crop_meta.model.class_names
                     );
                 }
@@ -341,14 +330,9 @@ impl AdaptiveCropState {
 
         let budget = args.adaptive_crops;
         let max_track_crops = args.crop_track_crops.unwrap_or_else(|| 1usize.min(budget));
-        // When `--temporal-confidence` runs post-merge, retain head-room above small `--max-det`
-        // values during merge so suppressible stationary distractors cannot crowd out weak moving
-        // targets before `post_tc.update` re-ranks them; `self.final_max_det` still enforces `--max-det`.
-        let merge_max_det = if args.temporal_confidence {
-            args.max_det.max(NmsConfig::default().max_det)
-        } else {
-            args.max_det
-        };
+        let default_max_det = NmsConfig::default().max_det;
+        let merge_max_det =
+            if args.temporal_confidence { args.max_det.max(default_max_det) } else { args.max_det };
         let acfg = AdaptiveCropConfig::default()
             .with_max_crops(budget)
             .with_max_track_crops(max_track_crops)
@@ -361,28 +345,22 @@ impl AdaptiveCropState {
         let crop_final_conf = args.crop_conf.unwrap_or(args.conf);
         let crop_nms_conf =
             if args.temporal_confidence { crop_final_conf.min(0.05) } else { crop_final_conf };
-        // Keep per-crop NMS head-room above small `--max-det` values so suppressible cropped
-        // fragments cannot crowd out valid tiny detections before Step 3 full-frame protection;
-        // `AdaptiveCropConfig::max_det` / `self.final_max_det` still enforces the exact final output cap.
         let crop_nms = NmsConfig {
             conf: crop_nms_conf,
             iou: args.iou,
-            max_det: args.max_det.max(NmsConfig::default().max_det),
+            max_det: args.max_det.max(default_max_det),
             ..NmsConfig::default()
         };
-        let post_tc = if args.temporal_confidence {
-            let mut tc_cfg = TemporalConfidenceConfig::recommended();
-            if let Some(ref allow) = crop_classes {
-                tc_cfg.target_classes = Some(allow.clone());
-            } else if let Some(ref ids) = crop_model_primary_classes
-                && ids.len() < primary_meta.model.num_classes
-            {
-                tc_cfg.target_classes = Some(ids.clone());
-            }
-            Some(TemporalConfidenceFilter::new(tc_cfg).map_err(|e| omni_error("omni detect", e))?)
-        } else {
-            None
-        };
+        let post_tc = args
+            .temporal_confidence
+            .then(|| {
+                let mut tc_cfg = TemporalConfidenceConfig::recommended();
+                tc_cfg.target_classes = crop_classes.clone().or_else(|| {
+                    crop_model_primary_classes.filter(|ids| ids.len() < primary_meta.model.num_classes)
+                });
+                TemporalConfidenceFilter::new(tc_cfg).map_err(|e| omni_error("omni detect", e))
+            })
+            .transpose()?;
         let cut_guard = StreamCutGuard::new(SceneCutGuardConfig::recommended())
             .map_err(|e| omni_error("omni detect", e))?;
 
@@ -405,32 +383,17 @@ impl AdaptiveCropState {
         }))
     }
 
-    #[inline]
-    pub(super) fn budget(&self) -> usize {
-        self.budget
-    }
-
-    #[inline]
-    pub(super) fn total_crops(&self) -> usize {
-        self.total_crops
-    }
-
-    /// Reset temporal proposer, post-merge confidence filter, cached causal hints, and source
-    /// cut-guard history for a new clip.
-    pub(super) fn reset_for_clip(&mut self) {
-        self.reset_for_cut();
-        self.prev_orig_size = None;
-        self.cut_guard.reset();
-    }
-
-    /// Reset temporal proposer, post-merge confidence filter, and cached causal hints on a
-    /// detected cut without invalidating the pending `CutEvaluation` token in `self.cut_guard`.
-    pub(super) fn reset_for_cut(&mut self) {
-        self.runner.reset();
-        if let Some(ref mut tc) = self.post_tc {
-            tc.reset();
-        }
-        self.prev_hints.clear();
+    delegate_methods! {
+        #[inline]
+        pub(super) fn budget(&self) -> usize => self.budget;
+        #[inline]
+        pub(super) fn total_crops(&self) -> usize => self.total_crops;
+        /// Reset temporal proposer, post-merge confidence filter, cached causal hints, and source
+        /// cut-guard history for a new clip.
+        pub(super) fn reset_for_clip(&mut self) => { self.reset_for_cut(); self.prev_orig_size = None; self.cut_guard.reset(); };
+        /// Reset temporal proposer, post-merge confidence filter, and cached causal hints on a
+        /// detected cut without invalidating the pending `CutEvaluation` token in `self.cut_guard`.
+        pub(super) fn reset_for_cut(&mut self) => { self.runner.reset(); if let Some(ref mut tc) = self.post_tc { tc.reset(); } self.prev_hints.clear(); };
     }
 
     /// Evaluate the full source frame (independent of `--overview-roi`) for either a source
@@ -591,12 +554,12 @@ impl AdaptiveCropState {
     }
 }
 
-fn finite_box(bbox: Xyxy, score: f32) -> bool {
-    score.is_finite()
-        && bbox.x1.is_finite()
-        && bbox.y1.is_finite()
-        && bbox.x2.is_finite()
-        && bbox.y2.is_finite()
+delegate_methods! {
+    fn finite_box(b: Xyxy, score: f32) -> bool => [score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite);
+    /// Serialize per-frame adaptive crop proposals into `[{"rect": [x, y, w, h], "origin": "...", "salience": ...}]`.
+    pub(super) fn proposals_to_json(proposals: &[AdaptiveCropProposal]) -> Vec<Value> => proposals.iter().map(|p| json!({ "rect": [p.rect.x, p.rect.y, p.rect.width, p.rect.height], "origin": p.origin, "salience": p.salience })).collect();
+    /// Serialize per-frame [`AdaptiveCropStats`] to JSON.
+    pub(super) fn stats_to_json(stats: &AdaptiveCropStats) -> Value => serde_json::to_value(stats).expect("AdaptiveCropStats serializes");
 }
 
 /// Affine box projector from model overview coordinates (optionally cropped from `overview_roi`)
@@ -705,25 +668,6 @@ fn downsample_cut_thumb<'a>(frame: &'a Image, scratch: &mut Vec<u8>) -> Cow<'a, 
         }
     }
     Cow::Owned(Image { width: tw, height: th, data: std::mem::take(scratch) })
-}
-
-/// Serialize per-frame adaptive crop proposals into `[{"rect": [x, y, w, h], "origin": "...", "salience": ...}]`.
-pub(super) fn proposals_to_json(proposals: &[AdaptiveCropProposal]) -> Vec<Value> {
-    proposals
-        .iter()
-        .map(|p| {
-            json!({
-                "rect": [p.rect.x, p.rect.y, p.rect.width, p.rect.height],
-                "origin": p.origin,
-                "salience": p.salience,
-            })
-        })
-        .collect()
-}
-
-/// Serialize per-frame [`AdaptiveCropStats`] to JSON.
-pub(super) fn stats_to_json(stats: &AdaptiveCropStats) -> Value {
-    serde_json::to_value(stats).expect("AdaptiveCropStats serializes")
 }
 
 #[cfg(test)]

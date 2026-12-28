@@ -135,6 +135,10 @@ struct RunTiming {
 }
 
 impl RunTiming {
+    delegate_methods! {
+        fn mean(&self, n: usize) -> [f64; 4] => if n == 1 { self.first.unwrap_or_default() } else { self.sum.map(|v| v / n.saturating_sub(1).max(1) as f64) };
+    }
+
     fn add(&mut self, parts: [f64; 4]) {
         if self.first.is_none() {
             self.first = Some(parts);
@@ -142,14 +146,6 @@ impl RunTiming {
             for (sum, v) in self.sum.iter_mut().zip(parts) {
                 *sum += v;
             }
-        }
-    }
-
-    fn mean(&self, n: usize) -> [f64; 4] {
-        if n == 1 {
-            self.first.unwrap_or_default()
-        } else {
-            self.sum.map(|v| v / n.saturating_sub(1).max(1) as f64)
         }
     }
 }
@@ -161,12 +157,8 @@ enum FrameView {
 }
 
 impl FrameView {
-    fn record(self, rec: &mut Value) {
-        match self {
-            Self::Fixed => (),
-            Self::Second(side) => rec["second_imgsz"] = json!(side),
-            Self::Canvas(size) => rec["selected_canvas"] = json!(size),
-        }
+    delegate_methods! {
+        fn record(self, rec: &mut Value) => match self { Self::Fixed => (), Self::Second(side) => rec["second_imgsz"] = json!(side), Self::Canvas(size) => rec["selected_canvas"] = json!(size) };
     }
 }
 
@@ -183,6 +175,11 @@ enum PredictInput {
 }
 
 impl StreamTarget {
+    delegate_methods! {
+        fn label(&self) -> String => match self { Self::VideoFile(path) => record_path(path), Self::Http(url) | Self::Rtsp(url) => mjpeg::redact_url(url) };
+        pub(super) fn raw_url(&self) -> Option<&str> => match self { Self::VideoFile(_) => None, Self::Http(u) | Self::Rtsp(u) => Some(u.as_str()) };
+    }
+
     fn check_path(&self) -> Result<(), CliError> {
         if let Self::VideoFile(path) = self
             && !path.exists()
@@ -193,13 +190,6 @@ impl StreamTarget {
             ));
         }
         Ok(())
-    }
-
-    fn label(&self) -> String {
-        match self {
-            Self::VideoFile(path) => record_path(path),
-            Self::Http(url) | Self::Rtsp(url) => mjpeg::redact_url(url),
-        }
     }
 
     fn opener(self, ffmpeg: &Path) -> StreamOpener {
@@ -487,11 +477,8 @@ pub(super) fn format_boxes_json(
     }
 }
 
-pub(super) fn timing_obj(v: [f64; 4]) -> Value {
-    json!({
-        "preprocess_ms": json::round_ms(v[0]), "inference_ms": json::round_ms(v[1]),
-        "postprocess_ms": json::round_ms(v[2]), "total_ms": json::round_ms(v[3]),
-    })
+delegate_methods! {
+    pub(super) fn timing_obj(v: [f64; 4]) -> Value => json!({ "preprocess_ms": json::round_ms(v[0]), "inference_ms": json::round_ms(v[1]), "postprocess_ms": json::round_ms(v[2]), "total_ms": json::round_ms(v[3]) });
 }
 
 pub(super) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) -> String {
@@ -788,15 +775,7 @@ mod tests {
 
     use super::*;
     use crate::output::ExitCode;
-
-    fn dir_names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
+    use crate::output_file::dir_names;
 
     #[test]
     fn an_image_line_counts_its_boxes_and_lists_none_for_none() {
@@ -809,12 +788,16 @@ mod tests {
 
     #[test]
     fn url_scheme_distinguishes_urls_from_windows_paths() {
-        assert_eq!(url_scheme("http://127.0.0.1:8080/mjpeg"), Some("http"));
-        assert_eq!(url_scheme("HTTPS://example.com/cam"), Some("HTTPS"));
-        assert_eq!(url_scheme("rtsp://cam/stream"), Some("rtsp"));
-        assert_eq!(url_scheme(r"C:\images\a.jpg"), None);
-        assert_eq!(url_scheme("/tmp/a.jpg"), None);
-        assert_eq!(url_scheme("relative/a.jpg"), None);
+        for (raw, want) in [
+            ("http://127.0.0.1:8080/mjpeg", Some("http")),
+            ("HTTPS://example.com/cam", Some("HTTPS")),
+            ("rtsp://cam/stream", Some("rtsp")),
+            (r"C:\images\a.jpg", None),
+            ("/tmp/a.jpg", None),
+            ("relative/a.jpg", None),
+        ] {
+            assert_eq!(url_scheme(raw), want, "{raw}");
+        }
     }
 
     #[test]

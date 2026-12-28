@@ -105,50 +105,39 @@ fn inspect_only(args: &OmniExportArgs, out: Out) -> Result<(), CliError> {
         "precision": precision, "has_ema": has_ema, "bytes": bytes, "params": params,
         "version": cm.version, "created": cm.created, "metrics": cm.metrics,
     }));
-    out.human(format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()));
-    out.human(format!(
-        "  frame    {}x{}   classes {}   context {}   solver {} ({} steps)",
-        meta.model.image_size[0],
-        meta.model.image_size[1],
-        meta.model.num_classes,
-        meta.model.context_len,
-        solver_name(meta.default_solver),
-        meta.default_denoise_steps,
-    ));
-    out.human(format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)));
     let margin_desc = if meta.model.dfl_margin > 0 {
         format!("   dfl_margin {}", meta.model.dfl_margin)
     } else {
         String::new()
     };
-    out.human(format!(
-        "  heads    reward/done {}   iou {}   o2o {}   p2 {}{margin_desc}   ema {}   params {}   size {}",
-        if meta.model.predict_reward_done { "on" } else { "off" },
-        if meta.model.iou_head { "on" } else { "off" },
-        if meta.model.o2o_head { "on" } else { "off" },
-        if meta.model.p2_head { "on" } else { "off" },
-        if has_ema { "yes" } else { "no" },
-        params,
-        format_bytes(bytes),
-    ));
+    out.human_lines([
+        format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()),
+        format!(
+            "  frame    {}x{}   classes {}   context {}   solver {} ({} steps)",
+            meta.model.image_size[0],
+            meta.model.image_size[1],
+            meta.model.num_classes,
+            meta.model.context_len,
+            solver_name(meta.default_solver),
+            meta.default_denoise_steps
+        ),
+        format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)),
+        format!(
+            "  heads    reward/done {}   iou {}   o2o {}   p2 {}{margin_desc}   ema {}   params {}   size {}",
+            if meta.model.predict_reward_done { "on" } else { "off" },
+            if meta.model.iou_head { "on" } else { "off" },
+            if meta.model.o2o_head { "on" } else { "off" },
+            if meta.model.p2_head { "on" } else { "off" },
+            if has_ema { "yes" } else { "no" },
+            params,
+            format_bytes(bytes)
+        ),
+    ]);
     Ok(())
 }
 
-fn is_non_param_buffer(name: &str) -> bool {
-    let leaf = name.rsplit('.').next().unwrap_or(name);
-    matches!(
-        leaf,
-        "cos"
-            | "sin"
-            | "cos_h"
-            | "sin_h"
-            | "cos_w"
-            | "sin_w"
-            | "freqs"
-            | "running_mean"
-            | "running_var"
-            | "num_batches_tracked"
-    )
+delegate_methods! {
+    fn is_non_param_buffer(name: &str) -> bool => matches!(name.rsplit('.').next().unwrap_or(name), "cos" | "sin" | "cos_h" | "sin_h" | "cos_w" | "sin_w" | "freqs" | "running_mean" | "running_var" | "num_batches_tracked");
 }
 
 #[cfg(test)]

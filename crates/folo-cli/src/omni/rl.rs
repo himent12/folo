@@ -16,10 +16,10 @@ use folo_omni::{
 use folo_world::SampleConfig;
 use serde_json::json;
 
-use crate::bench::usage_err;
 use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
+use crate::output_file::path_identity;
 use crate::world::rollout::{check_non_neg_all, check_pos_all, check_unit_all};
 use crate::world::train::{TrainFlags, training_device};
 use crate::world::{
@@ -281,14 +281,11 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     Ok(())
 }
 
-fn load_rl_world(
-    weights: &Path,
-    vae: Option<&Path>,
-    device: folo_core::Device,
-) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> {
-    let (model, meta, extra) = load_omni_model_any_with_extra(weights, device)?;
-    check_omni_vae_presence(weights, &meta, vae)?;
-    Ok((model, meta, extra))
+delegate_methods! {
+    fn load_rl_world(weights: &Path, vae: Option<&Path>, device: folo_core::Device) -> Result<(FoloOmniModel, OmniWeightsMeta, std::collections::BTreeMap<String, String>), CliError> => { let (m, meta, extra) = load_omni_model_any_with_extra(weights, device)?; check_omni_vae_presence(weights, &meta, vae)?; Ok((m, meta, extra)) };
+    fn resolve_target_path(path: &Path) -> PathBuf => canonical_target(path).unwrap_or_else(|| path.to_path_buf());
+    fn same_target_path(existing_input: &Path, output: &Path) -> bool => path_identity(existing_input) == path_identity(output);
+    fn same_resolved_path(a: &Path, b: &Path) -> bool => a == b || (cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
 }
 
 fn run_rl_trainer<M: OmniModel>(
@@ -338,10 +335,6 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     ])
 }
 
-fn resolve_target_path(path: &Path) -> PathBuf {
-    canonical_target(path).unwrap_or_else(|| path.to_path_buf())
-}
-
 fn check_fit_output(data: &LoadedWorldDataset, output: &Path) -> Result<(), CliError> {
     let target = resolve_target_path(output);
     for source in &data.sources {
@@ -387,45 +380,27 @@ fn check_policy_paths(
         "--output {} is an existing directory; pass a `.folo` file path",
         json::path(output)
     );
-    usage_if!(same_target_path(weights, output), "--output must not overwrite --weights");
-    if let Some(vae) = vae
-        && same_target_path(vae, output)
-    {
-        return Err(usage_err("--output must not overwrite --vae"));
+    let check_not_overwrite = |p: &Path, label: &str| {
+        usage_if!(same_target_path(p, output), "--output must not overwrite {label}");
+        Ok(())
+    };
+    check_not_overwrite(weights, "--weights")?;
+    if let Some(vae) = vae {
+        check_not_overwrite(vae, "--vae")?;
     }
-    usage_if!(same_target_path(dataset, output), "--output must not overwrite --dataset");
+    check_not_overwrite(dataset, "--dataset")?;
     // Like locate_world, resolve sidecars beside the supplied manifest, even
     // when that manifest is a symlink to a file in another directory.
-    let ds_root = if dataset.is_dir() { Some(dataset) } else { dataset.parent() };
-    if let Some(root) = ds_root {
-        usage_if!(
-            same_target_path(&root.join("world.yaml"), output),
-            "--output must not overwrite --dataset manifest `world.yaml`"
-        );
+    if let Some(root) = if dataset.is_dir() { Some(dataset) } else { dataset.parent() } {
+        check_not_overwrite(&root.join("world.yaml"), "--dataset manifest `world.yaml`")?;
         for sidecar in ["train_boxes.json", "val_boxes.json", "test_boxes.json"] {
             let p = root.join(sidecar);
-            usage_if!(
-                p.exists() && same_target_path(&p, output),
-                "--output must not overwrite --dataset sidecar `{sidecar}`"
-            );
+            if p.exists() {
+                check_not_overwrite(&p, &format!("--dataset sidecar `{sidecar}`"))?;
+            }
         }
     }
     Ok(())
-}
-
-fn same_target_path(existing_input: &Path, output: &Path) -> bool {
-    same_resolved_path(&resolve_target_path(existing_input), &resolve_target_path(output))
-}
-
-fn same_resolved_path(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
 }
 
 #[cfg(test)]

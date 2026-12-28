@@ -146,38 +146,47 @@ fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
     v.checked_add(mask).map(|x| x & !mask).ok_or_else(|| DataError::Format("alignment overflow".into()))
 }
 
-fn validate_shard_header(hdr: &FepHeader, manifest: &WorldManifest, path: &Path) -> Result<(), DataError> {
-    let err = |msg: String| Err(DataError::Format(format!("shard {} {msg}", folo_api::json::path(path))));
-    if hdr.continuous_actions != manifest.action_space.is_continuous() {
-        return err("action kind disagrees with world.yaml action_space".into());
-    }
-    if hdr.action_dim as usize != manifest.action_space.size() {
-        return err(format!(
-            "action_dim={} disagrees with world.yaml action_space size {}",
-            hdr.action_dim,
-            manifest.action_space.size()
-        ));
-    }
-    if hdr.codec != manifest.codec {
-        return err(format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, manifest.codec));
-    }
-    if [hdr.width, hdr.height] != manifest.resolution {
-        return err(format!(
-            "resolution {}x{} disagrees with world.yaml {}x{}",
-            hdr.width, hdr.height, manifest.resolution[0], manifest.resolution[1]
-        ));
-    }
-    if hdr.has_rewards != manifest.has_rewards {
-        return err(format!(
-            "has_rewards={} disagrees with world.yaml has_rewards={}",
-            hdr.has_rewards, manifest.has_rewards
-        ));
-    }
-    if hdr.has_dones != manifest.has_dones {
-        return err(format!(
-            "has_dones={} disagrees with world.yaml has_dones={}",
-            hdr.has_dones, manifest.has_dones
-        ));
+fn validate_shard_header(hdr: &FepHeader, m: &WorldManifest, path: &Path) -> Result<(), DataError> {
+    let checks: [(bool, String); 6] = [
+        (
+            hdr.continuous_actions == m.action_space.is_continuous(),
+            "action kind disagrees with world.yaml action_space".into(),
+        ),
+        (
+            hdr.action_dim as usize == m.action_space.size(),
+            format!(
+                "action_dim={} disagrees with world.yaml action_space size {}",
+                hdr.action_dim,
+                m.action_space.size()
+            ),
+        ),
+        (
+            hdr.codec == m.codec,
+            format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, m.codec),
+        ),
+        (
+            [hdr.width, hdr.height] == m.resolution,
+            format!(
+                "resolution {}x{} disagrees with world.yaml {}x{}",
+                hdr.width, hdr.height, m.resolution[0], m.resolution[1]
+            ),
+        ),
+        (
+            hdr.has_rewards == m.has_rewards,
+            format!(
+                "has_rewards={} disagrees with world.yaml has_rewards={}",
+                hdr.has_rewards, m.has_rewards
+            ),
+        ),
+        (
+            hdr.has_dones == m.has_dones,
+            format!("has_dones={} disagrees with world.yaml has_dones={}", hdr.has_dones, m.has_dones),
+        ),
+    ];
+    for (ok, msg) in checks {
+        if !ok {
+            return Err(DataError::Format(format!("shard {} {msg}", folo_api::json::path(path))));
+        }
     }
     Ok(())
 }
@@ -241,34 +250,42 @@ fn inspect_fep_shard_file(
         |e: std::io::Error| map_world_data_err(path, DataError::Io { path: path.to_path_buf(), source: e });
     let fmt_map = |e: DataError| map_world_data_err(path, e);
     let bad = |msg: String| fmt_map(DataError::Format(msg));
-    let ensure_fmt = |ok: bool, msg: &dyn Fn() -> String| if ok { Ok(()) } else { Err(bad(msg())) };
-    let ovf_u64 = |v: Option<u64>, msg: &str| v.ok_or_else(|| bad(msg.into()));
-    let ovf_usize = |v: Option<usize>, msg: &str| v.ok_or_else(|| bad(msg.into()));
+    macro_rules! ensure_fmt {
+        ($ok:expr, $($msg:tt)+) => { if !$ok { return Err(bad(format!($($msg)+))); } };
+    }
+    macro_rules! need {
+        ($opt:expr, $msg:literal) => {
+            $opt.ok_or_else(|| bad($msg.into()))?
+        };
+    }
 
     let file_len = file.metadata().map_err(io_map)?.len();
-    ensure_fmt(file_len >= FEP_HEADER_SIZE as u64, &|| {
-        format!("truncated .fep header: {file_len} bytes (need {FEP_HEADER_SIZE})")
-    })?;
+    ensure_fmt!(
+        file_len >= FEP_HEADER_SIZE as u64,
+        "truncated .fep header: {file_len} bytes (need {FEP_HEADER_SIZE})"
+    );
     let mut hdr_buf = [0u8; FEP_HEADER_SIZE];
     read_exact_at(file, 0, &mut hdr_buf, &io_map)?;
     let hdr = FepHeader::from_bytes(&hdr_buf).map_err(fmt_map)?;
     validate_shard_header(&hdr, manifest, path).map_err(fmt_map)?;
 
-    let idx_bytes_u64 = ovf_u64(
+    let idx_bytes_u64 = need!(
         (hdr.episode_count as u64).checked_mul(FEP_INDEX_ENTRY_SIZE as u64),
-        "episode index size overflow",
-    )?;
-    let expected_end = ovf_u64(hdr.index_offset.checked_add(idx_bytes_u64), "shard end offset overflow")?;
-    ensure_fmt(file_len >= expected_end, &|| {
-        format!("truncated .fep shard: file has {file_len} bytes, index requires {expected_end}")
-    })?;
-    ensure_fmt(file_len == expected_end, &|| {
-        format!("corrupt .fep shard: file has {file_len} bytes, expected exact end {expected_end}")
-    })?;
-    let idx_bytes = ovf_usize(
+        "episode index size overflow"
+    );
+    let expected_end = need!(hdr.index_offset.checked_add(idx_bytes_u64), "shard end offset overflow");
+    ensure_fmt!(
+        file_len >= expected_end,
+        "truncated .fep shard: file has {file_len} bytes, index requires {expected_end}"
+    );
+    ensure_fmt!(
+        file_len == expected_end,
+        "corrupt .fep shard: file has {file_len} bytes, expected exact end {expected_end}"
+    );
+    let idx_bytes = need!(
         usize::try_from(idx_bytes_u64).ok().filter(|&n| n <= MAX_FEP_INDEX_BYTES),
-        "episode index exceeds inspection limit",
-    )?;
+        "episode index exceeds inspection limit"
+    );
     let mut idx_raw = vec![0u8; idx_bytes];
     read_exact_at(file, hdr.index_offset, &mut idx_raw, &io_map)?;
 
@@ -282,20 +299,20 @@ fn inspect_fep_shard_file(
             .offset
             .checked_add(entry.length)
             .ok_or_else(|| bad(format!("episode {i} offset/length overflow")))?;
-        ensure_fmt(entry.offset % 8 == 0 && entry.length >= 16 && entry.length % 8 == 0, &|| {
-            format!("episode {i} block [{}..{end}) is unaligned or shorter than 16 bytes", entry.offset)
-        })?;
-        ensure_fmt(entry.offset >= prev_end && end <= hdr.index_offset, &|| {
-            format!(
-                "episode {i} block [{}..{end}) overlaps prior data or lies outside payload [{prev_end}..{})",
-                entry.offset, hdr.index_offset
-            )
-        })?;
+        ensure_fmt!(
+            entry.offset % 8 == 0 && entry.length >= 16 && entry.length % 8 == 0,
+            "episode {i} block [{}..{end}) is unaligned or shorter than 16 bytes",
+            entry.offset
+        );
+        ensure_fmt!(
+            entry.offset >= prev_end && end <= hdr.index_offset,
+            "episode {i} block [{}..{end}) overlaps prior data or lies outside payload [{prev_end}..{})",
+            entry.offset,
+            hdr.index_offset
+        );
         prev_end = end;
-        ensure_fmt(entry.num_frames >= 2, &|| {
-            format!("episode {i} has {} frames (need >= 2)", entry.num_frames)
-        })?;
-        ensure_fmt(entry.width > 0 && entry.height > 0, &|| format!("episode {i} has zero resolution"))?;
+        ensure_fmt!(entry.num_frames >= 2, "episode {i} has {} frames (need >= 2)", entry.num_frames);
+        ensure_fmt!(entry.width > 0 && entry.height > 0, "episode {i} has zero resolution");
         index.push(entry);
     }
 
@@ -306,21 +323,18 @@ fn inspect_fep_shard_file(
             [0, 4, 8, 12].map(|o| read_u32_le(&prefix, o).map(|v| v as usize).map_err(fmt_map));
         let (num_frames, num_transitions, id_len, meta_len) =
             (num_frames?, num_transitions?, id_len?, meta_len?);
-        ensure_fmt(
+        ensure_fmt!(
             num_frames == entry.num_frames as usize && num_frames >= 2 && num_transitions == num_frames - 1,
-            &|| {
-                format!(
-                    "episode {i} frame/transition mismatch: num_frames={num_frames}, transitions={num_transitions}, index={}",
-                    entry.num_frames
-                )
-            },
-        )?;
-        ensure_fmt(id_len <= MAX_EPISODE_ID_BYTES, &|| {
-            format!("episode {i} id length {id_len} exceeds inspection limit")
-        })?;
-        let id_end = ovf_usize(16usize.checked_add(id_len), "episode id length overflow")?;
-        let meta_end = ovf_usize(id_end.checked_add(meta_len), "episode meta length overflow")?;
-        ensure_fmt(meta_end as u64 <= entry.length, &|| format!("episode {i} id/meta truncated"))?;
+            "episode {i} frame/transition mismatch: num_frames={num_frames}, transitions={num_transitions}, index={}",
+            entry.num_frames
+        );
+        ensure_fmt!(
+            id_len <= MAX_EPISODE_ID_BYTES,
+            "episode {i} id length {id_len} exceeds inspection limit"
+        );
+        let id_end = need!(16usize.checked_add(id_len), "episode id length overflow");
+        let meta_end = need!(id_end.checked_add(meta_len), "episode meta length overflow");
+        ensure_fmt!(meta_end as u64 <= entry.length, "episode {i} id/meta truncated");
         let mut id_bytes = vec![0u8; id_len];
         file.read_exact(&mut id_bytes).map_err(io_map)?;
         let id =
@@ -328,19 +342,19 @@ fn inspect_fep_shard_file(
 
         // Seek past meta + frame offsets/lengths to inspect only the compact action transition vector.
         let frame_offsets_pos = align_up(meta_end, 4).map_err(fmt_map)?;
-        let offsets_and_lens = ovf_usize(num_frames.checked_mul(12), "episode frame table overflow")?;
+        let offsets_and_lens = need!(num_frames.checked_mul(12), "episode frame table overflow");
         let actions_pos =
-            ovf_usize(frame_offsets_pos.checked_add(offsets_and_lens), "episode actions offset overflow")?;
+            need!(frame_offsets_pos.checked_add(offsets_and_lens), "episode actions offset overflow");
         let stride = if hdr.continuous_actions {
-            ovf_usize((hdr.action_dim as usize).checked_mul(4), "action byte size overflow")?
+            need!((hdr.action_dim as usize).checked_mul(4), "action byte size overflow")
         } else {
             4
         };
-        let action_bytes = ovf_usize(num_transitions.checked_mul(stride), "action byte size overflow")?;
-        let actions_end = ovf_usize(actions_pos.checked_add(action_bytes), "actions end overflow")?;
-        ensure_fmt(actions_end as u64 <= entry.length, &|| format!("episode {i} actions truncated"))?;
+        let action_bytes = need!(num_transitions.checked_mul(stride), "action byte size overflow");
+        let actions_end = need!(actions_pos.checked_add(action_bytes), "actions end overflow");
+        ensure_fmt!(actions_end as u64 <= entry.length, "episode {i} actions truncated");
         if action_bytes <= MAX_ACTION_CHUNK_BYTES {
-            let seek_to = ovf_u64(entry.offset.checked_add(actions_pos as u64), "actions seek overflow")?;
+            let seek_to = need!(entry.offset.checked_add(actions_pos as u64), "actions seek overflow");
             let mut raw_actions = vec![0u8; action_bytes];
             read_exact_at(file, seek_to, &mut raw_actions, &io_map)?;
             validate_recorded_actions(
@@ -469,18 +483,14 @@ fn load_split_sidecar(
         Err(e) if e.body.code == "path_outside_data_dir" => return Err(e),
         Err(e) => return Ok(Err(e.body.message)),
     };
-    let bytes = match read_bounded_bytes(&mut file, &sidecar_path, MAX_SIDECAR_BYTES) {
-        Ok(b) => b,
-        Err(e) => return Ok(Err(e.body.message)),
-    };
-    let sidecar: WorldBoxSidecar = match serde_json::from_slice(&bytes) {
-        Ok(s) => s,
-        Err(e) => return Ok(Err(format!("invalid JSON: {e}"))),
-    };
-    if let Err(e) = sidecar.validate() {
-        return Ok(Err(e.to_string()));
-    }
-    Ok(Ok(Some(sidecar)))
+    Ok((|| -> Result<Option<WorldBoxSidecar>, String> {
+        let bytes =
+            read_bounded_bytes(&mut file, &sidecar_path, MAX_SIDECAR_BYTES).map_err(|e| e.body.message)?;
+        let sidecar: WorldBoxSidecar =
+            serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON: {e}"))?;
+        sidecar.validate().map_err(|e| e.to_string())?;
+        Ok(Some(sidecar))
+    })())
 }
 
 fn inspect_split(

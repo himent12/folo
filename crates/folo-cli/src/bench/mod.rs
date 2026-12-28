@@ -90,6 +90,56 @@ pub(crate) fn connect_store(
     })
 }
 
+/// Opens a local [`RealStore`] configured with `device` (or `FOLO_DEVICE`, defaulting to `"auto"`)
+/// and the published weights cache.
+pub(crate) fn open_local_store(data_dir: PathBuf, device: Option<&str>) -> RealStore {
+    let dev = device
+        .map(str::to_string)
+        .or_else(|| std::env::var("FOLO_DEVICE").ok())
+        .unwrap_or_else(|| "auto".into());
+    RealStore::open(data_dir).device(dev).published_weights(folo_api::weights::cache_dir())
+}
+
+/// Owned connection to either a remote `folo serve` or an in-process [`RealStore`], shutting down
+/// the local store when dropped.
+pub(crate) struct StoreSession {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) local: Option<ServeLock>,
+}
+
+impl Drop for StoreSession {
+    fn drop(&mut self) {
+        if self.local.is_some() {
+            self.store.shutdown();
+        }
+    }
+}
+
+impl StoreSession {
+    /// Connects to a server or opens a locked in-process [`RealStore`] with published weights.
+    pub(crate) fn open(
+        server: Option<&str>,
+        data_dir: Option<PathBuf>,
+        token: Option<&str>,
+        tls_ca: Option<&Path>,
+        device: Option<&str>,
+        use_env_device: bool,
+        help_hint: Option<&str>,
+    ) -> Result<(Self, Option<Arc<HttpStore>>), CliError> {
+        match connect_store(server, data_dir, token, tls_ca, help_hint)? {
+            StoreTarget::Http { store, .. } => Ok((Self { store: store.clone(), local: None }, Some(store))),
+            StoreTarget::Local { data_dir, lock } => {
+                let real = if use_env_device {
+                    open_local_store(data_dir, device)
+                } else {
+                    RealStore::open(data_dir).published_weights(folo_api::weights::cache_dir())
+                };
+                Ok((Self { store: Arc::new(real), local: Some(lock) }, None))
+            }
+        }
+    }
+}
+
 /// Converts an API error body into a [`CliError`], mapping bad-input API codes to `usage`.
 pub(crate) fn map_api_body_error(
     mut code: String,
@@ -111,9 +161,13 @@ pub(crate) fn map_api_body_error(
     }
 }
 
-/// Converts a store/server error to a [`CliError`], mapping bad-input API codes to `usage`.
-pub(crate) fn cli_store_error(e: folo_server::error::Error, help_hint: &str) -> CliError {
-    map_api_body_error(e.body.code, e.body.message, e.body.hint, help_hint)
+delegate_methods! {
+    /// Converts a store/server error to a [`CliError`], mapping bad-input API codes to `usage`.
+    pub(crate) fn cli_store_error(e: folo_server::error::Error, help_hint: &str) -> CliError => map_api_body_error(e.body.code, e.body.message, e.body.hint, help_hint);
+    pub(crate) fn io_err(msg: impl Into<String>) -> CliError => CliError::new(ExitCode::Runtime, "io_error", msg);
+    fn default_weight() -> f32 => 1.0;
+    fn api_error(e: folo_server::error::Error) -> CliError => cli_store_error(hints::decorate(e, Front::Cli), "see `folo bench <command> --help`");
+    fn usage(message: impl Into<String>) -> CliError => usage_err(message).hint("see `folo bench --help`");
 }
 
 /// Emits `value` as a JSON record with `"event": event` added.
@@ -126,10 +180,6 @@ pub(crate) fn record_event(value: &impl Serialize, event: &str, out: Out) {
 }
 
 pub(crate) use crate::output::usage_err;
-
-pub(crate) fn io_err(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Runtime, "io_error", msg)
-}
 
 pub(crate) fn rt_err(code: &str, msg: impl Into<String>) -> CliError {
     CliError::new(ExitCode::Runtime, code, msg)
@@ -186,40 +236,24 @@ pub fn run(cmd: BenchCommand, out: Out) -> Result<(), CliError> {
 
 struct Session {
     benchmarks: Benchmarks,
-    store: Arc<dyn Store>,
-    local: Option<ServeLock>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if self.local.is_some() {
-            self.store.shutdown();
-        }
-    }
+    inner: StoreSession,
 }
 
 fn open(conn: &BenchServerArgs, device: Option<&str>) -> Result<Session, CliError> {
-    match connect_store(
+    let (inner, http) = StoreSession::open(
         conn.server.as_deref(),
         conn.data_dir.clone(),
         conn.token.as_deref(),
         conn.tls_ca.as_deref(),
+        device,
+        true,
         Some("see `folo bench --help`"),
-    )? {
-        StoreTarget::Http { store, .. } => {
-            Ok(Session { benchmarks: Benchmarks::Http(store.clone()), store, local: None })
-        }
-        StoreTarget::Local { data_dir, lock } => {
-            let dev = device
-                .map(str::to_string)
-                .or_else(|| std::env::var("FOLO_DEVICE").ok())
-                .unwrap_or("auto".into());
-            let store: Arc<dyn Store> = Arc::new(
-                RealStore::open(data_dir).device(dev).published_weights(folo_api::weights::cache_dir()),
-            );
-            Ok(Session { benchmarks: Benchmarks::Store(store.clone()), store, local: Some(lock) })
-        }
-    }
+    )?;
+    let benchmarks = match http {
+        Some(h) => Benchmarks::Http(h),
+        None => Benchmarks::Store(inner.store.clone()),
+    };
+    Ok(Session { benchmarks, inner })
 }
 
 fn create(a: BenchCreateArgs, out: Out) -> Result<(), CliError> {
@@ -269,6 +303,7 @@ fn create(a: BenchCreateArgs, out: Out) -> Result<(), CliError> {
                 let path = crate::label::paths(&[path], a.conn.server.is_some())?.remove(0);
                 s.benchmarks.check().map_err(api_error)?;
                 let (ds, rollback) = s
+                    .inner
                     .store
                     .register_dataset_tracked(RegisterDataset {
                         name: None,
@@ -295,7 +330,7 @@ fn create(a: BenchCreateArgs, out: Out) -> Result<(), CliError> {
             if e.status.is_client_error()
                 && let Some((ds, Some(token))) = &registered_ds
             {
-                let _ = s.store.delete_dataset_if_unused(&ds.id, token);
+                let _ = s.inner.store.delete_dataset_if_unused(&ds.id, token);
             }
             api_error(e)
         })?;
@@ -336,10 +371,6 @@ struct BenchDesignerInput {
     agent: folo_api::LabelAgentId,
     #[serde(default)]
     model: Option<String>,
-}
-
-fn default_weight() -> f32 {
-    1.0
 }
 
 fn plan(arg: &str) -> Result<BenchPlan, CliError> {
@@ -394,13 +425,13 @@ fn run_entry(a: BenchRunArgs, out: Out) -> Result<(), CliError> {
     };
     let model = matches!(who, Contestant::Model { .. });
     let s = open(&a.conn, a.device.as_deref())?;
-    if a.device.is_some() && s.local.is_none() {
+    let in_process = s.inner.local.is_some();
+    if a.device.is_some() && !in_process {
         let why = if remote { "--server / FOLO_SERVER" } else { "the `folo serve` that owns the data dir" };
         return Err(usage(format!(
             "--device is for an entry run in this process; {why} runs it on its own device"
         )));
     }
-    let in_process = s.local.is_some();
     let stop = Arc::new(AtomicBool::new(false));
     if model && in_process {
         crate::train::watch_interrupt(
@@ -412,7 +443,7 @@ fn run_entry(a: BenchRunArgs, out: Out) -> Result<(), CliError> {
     }
     let who = match who {
         Contestant::Model { model_id, max_images, conditions } => {
-            Contestant::Model { model_id: model_id_of(&*s.store, &model_id)?, max_images, conditions }
+            Contestant::Model { model_id: model_id_of(&*s.inner.store, &model_id)?, max_images, conditions }
         }
         other => other,
     };
@@ -460,7 +491,7 @@ fn model_id_of(store: &dyn Store, arg: &str) -> Result<String, CliError> {
 }
 
 fn follow(s: &Session, first: BenchEntry, stop: Option<&AtomicBool>, out: Out) -> Result<(), CliError> {
-    let poll = if s.local.is_some() { POLL_HERE } else { POLL_SERVER };
+    let poll = if s.inner.local.is_some() { POLL_HERE } else { POLL_SERVER };
     let (id, entry_id, mut last, mut asked_stop) = (first.bench_id.clone(), first.id.clone(), None, false);
     let mut progress = |e: &BenchEntry| {
         let p = (e.progress.done, e.progress.total, e.progress.condition.clone(), e.progress.severity);
@@ -496,14 +527,6 @@ fn failure(status: BenchEntryStatus, error: Option<String>, hint: Option<String>
     }
     Err(rt_err("bench_entry_failed", error.unwrap_or_else(|| "the benchmark entry failed".into()))
         .hint(hint.unwrap_or_else(|| "see `folo bench status BENCH ENTRY`".into())))
-}
-
-fn api_error(e: folo_server::error::Error) -> CliError {
-    cli_store_error(hints::decorate(e, Front::Cli), "see `folo bench <command> --help`")
-}
-
-fn usage(message: impl Into<String>) -> CliError {
-    usage_err(message).hint("see `folo bench --help`")
 }
 
 #[cfg(test)]

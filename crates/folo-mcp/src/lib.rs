@@ -1,6 +1,24 @@
 //! `folo mcp`: Model Context Protocol server over stdio (`docs/MCP.md`), built on `rmcp` and `folo-server`'s
 //! [`folo_server::Store`] (embedded [`RealStore`]/[`MockStore`] or HTTP [`proxy::HttpStore`]).
 
+/// Defines concise delegating methods in traits and impls while preserving `self` hygiene.
+macro_rules! delegate_methods {
+    () => {};
+    ($(#[$meta:meta])* $vis:vis const fn $m:ident $(<$($g:ident),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis const fn $m $(<$($g),+>)? ($($args)*) $(-> $r)? { $body }
+        crate::delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis async fn $m:ident $(<$($g:ident),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis async fn $m $(<$($g),+>)? ($($args)*) $(-> $r)? { $body }
+        crate::delegate_methods! { $($rest)* }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $m:ident $(<$($g:ident),+>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])* $vis fn $m $(<$($g),+>)? ($($args)*) $(-> $r)? { $body }
+        crate::delegate_methods! { $($rest)* }
+    };
+}
+pub(crate) use delegate_methods;
+
 /// Projects matching fields from `$src` into struct `$dst`, optionally adding explicit overrides after `;`.
 macro_rules! map_fields {
     ($src:expr => $($dst:ident)::+ { $($f:ident),* $(,)?; $($k:ident $(: $v:expr)?),* $(,)? }) => {

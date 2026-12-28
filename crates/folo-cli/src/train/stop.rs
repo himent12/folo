@@ -73,15 +73,13 @@ impl RunClaim {
     }
 }
 
-fn is_marker(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v["owner"] == "folo train")
-}
-
-fn remove_if_exists(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+delegate_methods! {
+    fn is_marker(bytes: &[u8]) -> bool => serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v["owner"] == "folo train");
+    fn remove_if_exists(path: &Path) -> std::io::Result<()> => match std::fs::remove_file(path) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
+    fn remove_request(run_dir: &Path) -> Result<(), CliError> => { let f = run_dir.join(STOP_FILE); remove_if_exists(&f).map_err(|e| io_error(&f, e)) };
+    fn not_active(run_dir: &Path) -> CliError => rt_err("run_not_active", format!("no `folo train` is running the run in {}; there is nothing to stop", json::path(run_dir)));
+    fn io_error(p: &Path, e: std::io::Error) -> CliError => io_err(format!("cannot use {}: {e}", json::path(p)));
+    fn server_run_id(run_dir: &Path) -> Option<String> => serde_json::from_slice::<serde_json::Value>(&std::fs::read(run_dir.join("run.json")).ok()?).ok()?["run"]["id"].as_str().map(str::to_string);
 }
 
 impl Drop for RunClaim {
@@ -184,27 +182,6 @@ pub(super) fn confirm_request(run_dir: &Path, out: Out) -> Result<(), CliError> 
          (`completed` when the request comes after its last batch)."
     ));
     Ok(())
-}
-
-fn remove_request(run_dir: &Path) -> Result<(), CliError> {
-    let file = run_dir.join(STOP_FILE);
-    remove_if_exists(&file).map_err(|e| io_error(&file, e))
-}
-
-fn not_active(run_dir: &Path) -> CliError {
-    rt_err(
-        "run_not_active",
-        format!("no `folo train` is running the run in {}; there is nothing to stop", json::path(run_dir)),
-    )
-}
-
-fn io_error(p: &Path, e: std::io::Error) -> CliError {
-    io_err(format!("cannot use {}: {e}", json::path(p)))
-}
-
-fn server_run_id(run_dir: &Path) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(run_dir.join("run.json")).ok()?).ok()?;
-    v["run"]["id"].as_str().map(str::to_string)
 }
 
 /// First Ctrl+C (or Ctrl+Break on Windows) sets `stop` and prints `message`; second exits (130).

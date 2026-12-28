@@ -9,16 +9,16 @@ use serde_json::json;
 
 use crate::bench::rt_err;
 use crate::cli::{FilterArgs, bounds};
-use crate::output::{CliError, ExitCode, Out};
+use crate::output::{CliError, Out};
 
 use super::{
-    format_name, open_for_write, output_data_error, target_format_of, warn_skipped, write_dataset_error,
-    write_dataset_record,
+    format_name, invalid_ds, open_for_write, output_data_error, target_format_of, warn_skipped,
+    write_dataset_error, write_dataset_record,
 };
 
-fn invalid_filter(message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint("see `folo describe dataset filter --json` for the accepted flags and ranges")
+delegate_methods! {
+    fn invalid_filter(message: impl Into<String>) -> CliError => invalid_ds("filter", message, true);
+    fn total_images(ds: &LoadedDataset) -> usize => Split::ALL.iter().map(|&s| ds.split(s).entries().len()).sum();
 }
 
 fn check_opt_f32(
@@ -102,10 +102,6 @@ fn find_unmatched_classes(ds_classes: &[String], cfg: &FilterConfig) -> Vec<Stri
         .collect()
 }
 
-fn total_images(ds: &LoadedDataset) -> usize {
-    Split::ALL.iter().map(|&s| ds.split(s).entries().len()).sum()
-}
-
 pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {
     let cfg = build_filter_config(&args)?;
     let (ds, _, skipped) = open_for_write(&args.path, args.from, &args.out, false)?;
@@ -166,6 +162,7 @@ pub(super) fn filter(args: FilterArgs, out: Out) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::ExitCode;
     use clap::Parser;
 
     #[test]

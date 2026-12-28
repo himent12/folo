@@ -27,21 +27,24 @@ const MAX_VIDEO_FRAME_BYTES_ENV: &str = "FOLO_VIDEO_MAX_FRAME_BYTES";
 /// Default decoded RGB24 frame-size cap (64 MiB — fits 4K/5K/6K frames while rejecting pathological probes).
 const DEFAULT_MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// Returns true when `path` has a recognized video container extension (case-insensitive).
-pub(super) fn is_video_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v)))
-}
-
-/// Returns true when `scheme` is `rtsp` or `rtsps` (case-insensitive).
-pub(super) fn is_rtsp_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps")
-}
-
-/// Returns the configured `ffmpeg` binary path (`--ffmpeg` / `FOLO_FFMPEG`), defaulting to `"ffmpeg"` on `PATH`.
-pub(super) fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf {
-    explicit.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("ffmpeg"))
+delegate_methods! {
+    /// Returns true when `path` has a recognized video container extension (case-insensitive).
+    pub(super) fn is_video_path(path: &Path) -> bool => path.extension().and_then(|e| e.to_str()).is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v)));
+    /// Returns true when `scheme` is `rtsp` or `rtsps` (case-insensitive).
+    pub(super) fn is_rtsp_scheme(scheme: &str) -> bool => scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps");
+    /// Returns the configured `ffmpeg` binary path (`--ffmpeg` / `FOLO_FFMPEG`), defaulting to `"ffmpeg"` on `PATH`.
+    pub(super) fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf => explicit.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    /// Actionable `ffmpeg_not_found` (exit 3) error when `ffmpeg` is missing.
+    pub(super) fn ffmpeg_not_found_err(ffmpeg_bin: &Path) -> CliError => not_found_err("ffmpeg_not_found", format!("ffmpeg binary `{}` was not found", json::path(ffmpeg_bin))).hint("install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, or pass `--ffmpeg <PATH>` / set `FOLO_FFMPEG`");
+    /// On Windows, spawning a missing `.cmd`/`.bat` launches `cmd.exe` (exit 1) instead of `ErrorKind::NotFound`.
+    fn is_missing_windows_batch(path: &Path) -> bool => cfg!(windows) && path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) && !path.is_file();
+    /// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
+    pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError => match e.kind() { ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin), ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"), _ => rt_err("stream_error", format!("{ctx}: {e}")) };
+    /// Prefix nonempty diagnostic detail with a colon and a space.
+    pub(super) fn non_empty_suffix(detail: &str) -> String => if detail.is_empty() { String::new() } else { format!(": {detail}") };
+    fn valid_fps(fps: f64) -> Option<f64> => (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps);
+    fn is_quarter_turn(deg: f64) -> bool => deg.is_finite() && { let norm = deg.abs() % 360.0; (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0 };
+    fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> => v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
 }
 
 /// Derives candidate `ffprobe` paths next to an explicit `ffmpeg` path (or `"ffprobe"` on `PATH`).
@@ -57,58 +60,20 @@ pub(super) fn resolve_ffprobe_candidates(ffmpeg_bin: &Path) -> Vec<PathBuf> {
             out.push(parent.join(replaced));
         }
     }
-    if let Some(ext) = ffmpeg_bin.extension().and_then(|e| e.to_str()) {
-        let candidate = parent.join(format!("ffprobe.{ext}"));
-        if !out.contains(&candidate) {
-            out.push(candidate);
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
         }
+    };
+    if let Some(ext) = ffmpeg_bin.extension().and_then(|e| e.to_str()) {
+        push_unique(parent.join(format!("ffprobe.{ext}")));
     }
     for fallback in
         if cfg!(windows) { &["ffprobe.exe", "ffprobe.cmd", "ffprobe"][..] } else { &["ffprobe"][..] }
     {
-        let p = parent.join(fallback);
-        if !out.contains(&p) {
-            out.push(p);
-        }
+        push_unique(parent.join(fallback));
     }
     out
-}
-
-/// Actionable `ffmpeg_not_found` (exit 3) error when `ffmpeg` is missing.
-pub(super) fn ffmpeg_not_found_err(ffmpeg_bin: &Path) -> CliError {
-    not_found_err(
-        "ffmpeg_not_found",
-        format!("ffmpeg binary `{}` was not found", json::path(ffmpeg_bin)),
-    )
-    .hint(
-        "install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, or pass `--ffmpeg <PATH>` / set `FOLO_FFMPEG`",
-    )
-}
-
-/// On Windows, spawning a missing `.cmd`/`.bat` launches `cmd.exe` (exit 1) instead of `ErrorKind::NotFound`.
-/// Scoping the pre-check to batch extensions preserves valid extensionless Windows paths like `C:\bin\ffmpeg`.
-fn is_missing_windows_batch(path: &Path) -> bool {
-    cfg!(windows)
-        && path.parent().is_some_and(|p| !p.as_os_str().is_empty())
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-        && !path.is_file()
-}
-
-/// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
-pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError {
-    match e.kind() {
-        ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin),
-        ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"),
-        _ => rt_err("stream_error", format!("{ctx}: {e}")),
-    }
-}
-
-/// Prefix nonempty diagnostic detail with a colon and a space.
-pub(super) fn non_empty_suffix(detail: &str) -> String {
-    if detail.is_empty() { String::new() } else { format!(": {detail}") }
 }
 
 /// Checks that `ffmpeg` exists and is runnable before starting video decode or `--save-video` encoding.
@@ -150,35 +115,14 @@ pub(super) struct VideoProbe {
 
 fn parse_fps_str(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
-    if let Some((num_s, den_s)) = trimmed.split_once('/') {
-        let num: f64 = num_s.trim().parse().ok()?;
-        let den: f64 = den_s.trim().parse().ok()?;
-        if num > 0.0 && den > 0.0 {
-            let fps = num / den;
-            if fps.is_finite() && (0.05..=1000.0).contains(&fps) {
-                return Some(fps);
-            }
+    let fps = match trimmed.split_once('/') {
+        Some((n, d)) => {
+            let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
+            (n > 0.0 && d > 0.0).then_some(n / d)?
         }
-        return None;
-    }
-    let fps: f64 = trimmed.parse().ok()?;
-    (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps)
-}
-
-/// Returns true when a `displaymatrix` / `rotate` tag angle is a ±90° or ±270° quarter turn that FFmpeg's
-/// default `-autorotate` transposes to `(height, width)`.
-fn is_quarter_turn(deg: f64) -> bool {
-    if !deg.is_finite() {
-        return false;
-    }
-    let norm = deg.abs() % 360.0;
-    (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0
-}
-
-fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_i64().map(|n| n as f64))
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        None => trimmed.parse::<f64>().ok()?,
+    };
+    valid_fps(fps)
 }
 
 fn stream_is_rotated_quarter_turn(st: &serde_json::Value) -> bool {
@@ -370,10 +314,7 @@ fn probe_video(
     cancel_slot: CancelSlot,
 ) -> Result<VideoProbe, CliError> {
     let timeout = stream_timeout();
-    let raw_url = match target {
-        StreamTarget::VideoFile(_) => None,
-        StreamTarget::Http(url) | StreamTarget::Rtsp(url) => Some(url.as_str()),
-    };
+    let raw_url = target.raw_url();
     let failed = |detail: &str| {
         rt_err("stream_error", format!("could not probe video {safe_label}: {detail}"))
             .hint("verify that the file or URL contains a valid video stream readable by ffmpeg")
@@ -555,10 +496,7 @@ impl FfmpegVideoSource {
         })?;
         let stdout = child.stdout.take();
         let guard = ChildProcessGuard::new(child, Some(cancel_slot));
-        let raw_url = match target {
-            StreamTarget::VideoFile(_) => None,
-            StreamTarget::Http(url) | StreamTarget::Rtsp(url) => Some(url),
-        };
+        let raw_url = target.raw_url().map(str::to_string);
 
         Ok(Self {
             safe_label,
@@ -575,6 +513,10 @@ impl FfmpegVideoSource {
         })
     }
 
+    fn stderr_suffix(&self, stderr: &str) -> String {
+        non_empty_suffix(&sanitize_ffmpeg_stderr(stderr, self.raw_url.as_deref(), &self.safe_label))
+    }
+
     fn finish_eof(&mut self) -> Result<Option<RawFrame>, CliError> {
         self.finished = true;
         drop(self.stdout.take());
@@ -588,8 +530,7 @@ impl FfmpegVideoSource {
         if status.success() {
             return Ok(None);
         }
-        let suffix =
-            non_empty_suffix(&sanitize_ffmpeg_stderr(&stderr, self.raw_url.as_deref(), &self.safe_label));
+        let suffix = self.stderr_suffix(&stderr);
         Err(rt_err(
             "stream_error",
             format!("ffmpeg exited with {status} while decoding {}{suffix}", self.safe_label),
@@ -636,15 +577,8 @@ impl FrameSource for FfmpegVideoSource {
         if read_total < self.frame_bytes {
             self.finished = true;
             drop(self.stdout.take());
-            let stderr_note = match self.guard.wait_and_collect() {
-                Ok((_, stderr)) if !stderr.is_empty() => {
-                    format!(
-                        ": {}",
-                        sanitize_ffmpeg_stderr(&stderr, self.raw_url.as_deref(), &self.safe_label)
-                    )
-                }
-                _ => String::new(),
-            };
+            let stderr_note =
+                self.guard.wait_and_collect().ok().map(|(_, s)| self.stderr_suffix(&s)).unwrap_or_default();
             return Err(rt_err(
                 "stream_error",
                 format!(
