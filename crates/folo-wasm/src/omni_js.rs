@@ -99,16 +99,11 @@ impl FoloOmni {
     /// Advance the autoregressive FOLO-Omni world model by one step. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub fn step(&self, action: JsValue, options_: Option<JsValue>) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
-        wasm_bindgen_futures::future_to_promise(async move {
+        self.run_gen(|inner, g| async move {
             let act = parse_world_action(&action, "step")?;
-            let opts: OmniStepOptions = parse_options_with_policy(
-                options_.as_ref(),
-                validate_omni_step_ranges,
-                reject_omitted_js_field,
-            )?;
+            let opts: OmniStepOptions = parse_omni_step_opts(options_.as_ref())?;
             opts.resolve_nms().map_err(js_err)?;
-            omni_step_output_to_js(inner.step_action_at(act, opts, Some(entry_gen)).await.map_err(js_err)?)
+            omni_step_output_to_js(inner.step_action_at(act, opts, Some(g)).await.map_err(js_err)?)
         })
     }
 
@@ -122,22 +117,17 @@ impl FoloOmni {
         prev_action: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
         let prepared = (|| -> Result<_, JsValue> {
             let (rgba, w, h) = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detectNext")?;
             let prev_act =
                 js_present(prev_action.as_ref()).map(|v| parse_world_action(v, "detectNext")).transpose()?;
-            let opts: OmniTemporalOptions = parse_options_with_policy(
-                options_.as_ref(),
-                validate_omni_step_ranges,
-                reject_omitted_js_field,
-            )?;
+            let opts: OmniTemporalOptions = parse_omni_step_opts(options_.as_ref())?;
             opts.resolve_nms().map_err(js_err)?;
             Ok((rgba, w, h, prev_act, opts))
         })();
-        wasm_bindgen_futures::future_to_promise(async move {
+        self.run_gen(|inner, g| async move {
             let (rgba, w, h, prev_act, opts) = prepared?;
-            to_js(&inner.detect_next_at(&rgba, w, h, prev_act, opts, Some(entry_gen)).await.map_err(js_err)?)
+            to_js(&inner.detect_next_at(&rgba, w, h, prev_act, opts, Some(g)).await.map_err(js_err)?)
         })
     }
 
@@ -145,21 +135,16 @@ impl FoloOmni {
     /// (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(js_name = anticipatePassive, skip_typescript)]
     pub fn anticipate_passive(&self, horizon: JsValue, options_: Option<JsValue>) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
         let prepared = (|| -> Result<_, JsValue> {
             let h =
                 parse_bounded_usize(&horizon, "anticipatePassive", "horizon", MAX_OMNI_ANTICIPATE_HORIZON)?;
-            let opts: OmniAnticipateOptions = parse_options_with_policy(
-                options_.as_ref(),
-                validate_omni_step_ranges,
-                reject_omitted_js_field,
-            )?;
+            let opts: OmniAnticipateOptions = parse_omni_step_opts(options_.as_ref())?;
             opts.resolve_nms().map_err(js_err)?;
             Ok((h, opts))
         })();
-        wasm_bindgen_futures::future_to_promise(async move {
+        self.run_gen(|inner, g| async move {
             let (h, opts) = prepared?;
-            to_js(&inner.anticipate_passive_at(h, opts, Some(entry_gen)).await.map_err(js_err)?)
+            to_js(&inner.anticipate_passive_at(h, opts, Some(g)).await.map_err(js_err)?)
         })
     }
 
@@ -184,14 +169,13 @@ impl FoloOmni {
     /// Plan using Object-Aware MPC and execute the recommended action. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(js_name = planAndStep, skip_typescript)]
     pub fn plan_and_step(&self, options_: Option<JsValue>) -> Promise {
-        let (entry_gen, inner) = (self.inner.generation(), self.inner.clone());
-        wasm_bindgen_futures::future_to_promise(async move {
+        self.run_gen(|inner, g| async move {
             let opts: OmniPlanOptions = parse_options_with_policy(
                 options_.as_ref(),
                 validate_omni_plan_ranges,
                 reject_omitted_omni_plan_field,
             )?;
-            let out = inner.plan_and_step_at(opts, Some(entry_gen)).await.map_err(js_err)?;
+            let out = inner.plan_and_step_at(opts, Some(g)).await.map_err(js_err)?;
             plan_and_step_to_js(&out.plan, omni_step_output_to_js(out.step)?)
         })
     }
@@ -228,12 +212,10 @@ impl FoloOmni {
         deterministic: Option<JsValue>,
         seed: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let greedy = match js_present(deterministic.as_ref()) {
-            Some(v) => {
-                v.as_bool().ok_or_else(|| js_err("selectPolicyAction: deterministic must be a boolean"))?
-            }
-            None => true,
-        };
+        let greedy = js_present(deterministic.as_ref())
+            .map(|v| v.as_bool().ok_or_else(|| js_err("selectPolicyAction: deterministic must be a boolean")))
+            .transpose()?
+            .unwrap_or(true);
         let seed = parse_seed_or(seed.as_ref(), "selectPolicyAction", self.inner.default_seed())?;
         to_js(&WorldActionValue::from(&self.inner.select_policy_action(greedy, seed).map_err(js_err)?))
     }
@@ -244,6 +226,21 @@ impl FoloOmni {
         let opts = parse_required_world_step_options(&options, "setSampleConfig")?;
         self.inner.set_sample_config(opts.solver, opts.denoise_steps, opts.cfg_scale).map_err(js_err)
     }
+}
+
+impl FoloOmni {
+    fn run_gen<F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static>(
+        &self,
+        f: impl FnOnce(Rc<OmniRuntime>, u64) -> F,
+    ) -> Promise {
+        wasm_bindgen_futures::future_to_promise(f(self.inner.clone(), self.inner.generation()))
+    }
+}
+
+fn parse_omni_step_opts<O: serde::de::DeserializeOwned + Default>(
+    opts: Option<&JsValue>,
+) -> Result<O, JsValue> {
+    parse_options_with_policy(opts, validate_omni_step_ranges, reject_omitted_js_field)
 }
 
 fn validate_omni_load_ranges(map: &Map<String, Value>) -> Result<(), String> {

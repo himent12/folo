@@ -246,28 +246,22 @@ impl Tracker {
         let mut dets = Vec::with_capacity(boxes.len());
         let mut best_name: HashMap<u32, (f32, f32, f32, f32, f32, &str)> = HashMap::new();
         for b in boxes {
-            let eligible = b.score.is_finite()
+            let eligible = [b.score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite)
                 && b.score >= low_thresh
-                && b.x1.is_finite()
-                && b.y1.is_finite()
-                && b.x2.is_finite()
-                && b.y2.is_finite()
                 && b.x2 > b.x1
                 && b.y2 > b.y1;
             if eligible && let Some(name) = b.name.as_deref().filter(|s| !s.is_empty()) {
                 let cand = (b.score, b.x1, b.y1, b.x2, b.y2, name);
-                let replace = match best_name.get(&b.class) {
-                    None => true,
-                    Some(prev) => cand
-                        .0
+                let replace = best_name.get(&b.class).is_none_or(|prev| {
+                    cand.0
                         .total_cmp(&prev.0)
                         .then_with(|| prev.1.total_cmp(&cand.1))
                         .then_with(|| prev.2.total_cmp(&cand.2))
                         .then_with(|| prev.3.total_cmp(&cand.3))
                         .then_with(|| prev.4.total_cmp(&cand.4))
                         .then_with(|| prev.5.cmp(cand.5))
-                        .is_gt(),
-                };
+                        .is_gt()
+                });
                 if replace {
                     best_name.insert(b.class, cand);
                 }
@@ -363,16 +357,12 @@ mod tests {
         assert_eq!((lo.low_thresh, lo.high_thresh, lo.new_track_thresh), (0.05, 0.05, 0.6));
 
         // Explicit conflicting bounds are still rejected.
-        assert!(
-            TrackerOptions { high_thresh: 0.5, new_track_thresh: Some(0.4), ..Default::default() }
-                .to_track_config()
-                .is_err()
-        );
-        assert!(
-            TrackerOptions { high_thresh: 0.5, low_thresh: Some(0.6), ..Default::default() }
-                .to_track_config()
-                .is_err()
-        );
-        assert!(TrackerOptions { min_hits: 0, ..Default::default() }.to_track_config().is_err());
+        for bad in [
+            TrackerOptions { high_thresh: 0.5, new_track_thresh: Some(0.4), ..Default::default() },
+            TrackerOptions { high_thresh: 0.5, low_thresh: Some(0.6), ..Default::default() },
+            TrackerOptions { min_hits: 0, ..Default::default() },
+        ] {
+            assert!(bad.to_track_config().is_err());
+        }
     }
 }

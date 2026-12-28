@@ -7,39 +7,31 @@ use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
 use folo_nn::Module;
 use folo_world::{
-    DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig, FlowWorldModel,
-    LatentFlowWorldModel, RolloutEngine, SampleConfig, VelocityOutput, WorldActionConfig, WorldEvalConfig,
-    WorldModel, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig, WorldValueHeadConfig,
+    BatchedRolloutEngine, DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig,
+    FlowWorldModel, LatentFlowWorldModel, RolloutEngine, SampleConfig, VelocityOutput, WorldActionConfig,
+    WorldEvalConfig, WorldModel, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
+    WorldValueHeadConfig,
 };
 
 use super::asserts::f32s;
 
-/// Builds a CPU `F32` tensor from a slice and shape.
 pub fn t_f32(vals: &[f32], shape: impl Into<Shape>) -> Tensor {
     Tensor::from_slice(vals, shape).unwrap()
 }
-
-/// Builds a CPU `U32` tensor from a slice and shape.
 pub fn t_u32(vals: &[u32], shape: impl Into<Shape>) -> Tensor {
     Tensor::from_slice(vals, shape).unwrap()
 }
-
-/// Builds a CPU `U8` tensor from a slice and shape.
 pub fn t_u8(vals: &[u8], shape: impl Into<Shape>) -> Tensor {
     Tensor::from_slice(vals, shape).unwrap()
 }
-
-/// Builds a CPU `I64` tensor from a slice and shape.
 pub fn t_i64(vals: &[i64], shape: impl Into<Shape>) -> Tensor {
     Tensor::from_slice(vals, shape).unwrap()
 }
 
-/// Moves `t` to `dev` (no-op if already on `dev`).
 pub fn to_dev(t: &Tensor, dev: Device) -> Tensor {
     if t.device() == dev { t.clone() } else { t.to_device(dev).unwrap() }
 }
 
-/// Detaches `t`, transfers it to `dev`, casts to `dt` if needed, and optionally enables gradients.
 pub fn to_gpu_dt(t: &Tensor, dev: Device, dt: DType, req_grad: bool) -> Tensor {
     let mut g = t.detach().to_device(dev).unwrap();
     if dt != g.dtype() {
@@ -48,17 +40,33 @@ pub fn to_gpu_dt(t: &Tensor, dev: Device, dt: DType, req_grad: bool) -> Tensor {
     if req_grad { g.detach().requires_grad_() } else { g }
 }
 
-/// Converts a slice of discrete indices into `Vec<Action>`.
 pub fn disc_acts(xs: &[u32]) -> Vec<Action> {
     xs.iter().map(|&a| Action::Discrete(a)).collect()
 }
-
-/// Builds a discrete action space with `n` named actions (`a0`, `a1`, ...).
+pub fn cont_acts(xs: &[&[f32]]) -> Vec<Action> {
+    xs.iter().map(|v| Action::Continuous(v.to_vec())).collect()
+}
+pub fn flow_raw(cfg: WorldModelConfig, seed: u64) -> FlowWorldModel {
+    FlowWorldModel::new(cfg, &mut Rng::seed(seed)).unwrap()
+}
+pub fn dit_raw(cfg: DiTWorldConfig, seed: u64) -> DiTWorldModel {
+    DiTWorldModel::new(cfg, &mut Rng::seed(seed)).unwrap()
+}
+pub fn rollout_e<W: WorldModel>(model: W, sc: SampleConfig, seed: u64) -> RolloutEngine<W> {
+    RolloutEngine::new(model, sc, seed).unwrap()
+}
+pub fn batched_e<W: WorldModel>(
+    model: W,
+    sc: SampleConfig,
+    batch: usize,
+    seed: u64,
+) -> BatchedRolloutEngine<W> {
+    BatchedRolloutEngine::new(model, sc, batch, seed).unwrap()
+}
 pub fn discrete_space(n: usize) -> ActionSpace {
     ActionSpace::Discrete { names: (0..n).map(|i| format!("a{i}")).collect() }
 }
 
-/// Builds a continuous action space of dimension `dim` with uniform `[low, high]` bounds.
 pub fn continuous_space_range(dim: usize, low: f32, high: f32) -> ActionSpace {
     ActionSpace::Continuous {
         dim,
@@ -68,19 +76,14 @@ pub fn continuous_space_range(dim: usize, low: f32, high: f32) -> ActionSpace {
     }
 }
 
-/// Builds a continuous action space of dimension `dim` with `[-1.0, 1.0]` bounds.
 pub fn continuous_space(dim: usize) -> ActionSpace {
     continuous_space_range(dim, -1.0, 1.0)
 }
 
-/// Copies all named tensors from `src` into `dst`, converting device/dtype as needed.
 pub fn copy_module_tensors(dst: &impl Module, src: &impl Module) {
     let _g = no_grad();
     for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-        let mut t = s.tensor.to_device(Device::Cpu).unwrap();
-        if t.device() != d.tensor.device() {
-            t = t.to_device(d.tensor.device()).unwrap();
-        }
+        let mut t = to_dev(&s.tensor, d.tensor.device());
         if t.dtype() != d.tensor.dtype() {
             t = t.to_dtype(d.tensor.dtype()).unwrap();
         }
@@ -96,17 +99,13 @@ fn finish_clone<M: Module>(mut dst: M, src: &M, dev: Device) -> M {
     dst
 }
 
-/// Clones a `FlowWorldModel` onto `dev`.
 pub fn clone_flow_model(src: &FlowWorldModel, dev: Device) -> FlowWorldModel {
-    finish_clone(FlowWorldModel::new(src.config().clone(), &mut Rng::seed(999)).unwrap(), src, dev)
+    finish_clone(flow_raw(src.config().clone(), 999), src, dev)
 }
-
-/// Clones a `DiTWorldModel` onto `dev`.
 pub fn clone_dit_model(src: &DiTWorldModel, dev: Device) -> DiTWorldModel {
-    finish_clone(DiTWorldModel::new(src.dit_config().clone(), &mut Rng::seed(999)).unwrap(), src, dev)
+    finish_clone(dit_raw(src.dit_config().clone(), 999), src, dev)
 }
 
-/// Clones a `LatentFlowWorldModel` onto `dev`.
 pub fn clone_latent_model(src: &LatentFlowWorldModel, dev: Device) -> LatentFlowWorldModel {
     let mut dst = LatentFlowWorldModel::new(
         clone_flow_model(src.flow(), Device::Cpu),
@@ -119,10 +118,8 @@ pub fn clone_latent_model(src: &LatentFlowWorldModel, dev: Device) -> LatentFlow
     dst
 }
 
-/// Randomizes parameters whose names match any substring in `patterns` with `N(0, std)`.
 pub fn perturb_layers(model: &impl Module, seed: u64, std: f32, patterns: &[&str]) {
-    let mut rng = Rng::seed(seed);
-    let _g = no_grad();
+    let (mut rng, _g) = (Rng::seed(seed), no_grad());
     for (name, p) in model.named_parameters() {
         if patterns.iter().any(|pat| name.contains(pat)) {
             let init = Tensor::randn(p.dims(), 0.0, std, &mut rng)
@@ -135,7 +132,6 @@ pub fn perturb_layers(model: &impl Module, seed: u64, std: f32, patterns: &[&str
     }
 }
 
-/// Randomizes all standard zero-initialized residual/FiLM/AdaLN/head projections with `N(0, std)`.
 pub fn randomize_zero_init_layers(model: &impl Module, seed: u64, std: f32) {
     perturb_layers(
         model,
@@ -145,7 +141,6 @@ pub fn randomize_zero_init_layers(model: &impl Module, seed: u64, std: f32) {
     );
 }
 
-/// Builds a square `TinyTest` discrete `WorldModelConfig`.
 pub fn tiny_cfg(size: u32, ctx_len: usize, num_actions: usize) -> WorldModelConfig {
     WorldModelConfig::new(
         WorldScale::TinyTest,
@@ -154,13 +149,9 @@ pub fn tiny_cfg(size: u32, ctx_len: usize, num_actions: usize) -> WorldModelConf
         WorldActionConfig::Discrete { num_actions },
     )
 }
-
-/// Builds a square `TinyTest` continuous `WorldModelConfig`.
 pub fn tiny_cont_cfg(size: u32, ctx_len: usize, dim: usize) -> WorldModelConfig {
     WorldModelConfig::new(WorldScale::TinyTest, [size, size], ctx_len, WorldActionConfig::Continuous { dim })
 }
-
-/// Builds a square `TinyTest` discrete `DiTWorldConfig`.
 pub fn tiny_dit_cfg(size: u32, ctx_len: usize, num_actions: usize) -> DiTWorldConfig {
     DiTWorldConfig::from_scale(
         DiTScale::TinyTest,
@@ -169,18 +160,12 @@ pub fn tiny_dit_cfg(size: u32, ctx_len: usize, num_actions: usize) -> DiTWorldCo
         WorldActionConfig::Discrete { num_actions },
     )
 }
-
-/// Builds a compact `WorldVaeConfig` with `base_channels = 8` and `groups = 4`.
 pub fn tiny_vae_cfg(downsample: usize, latent_ch: usize) -> WorldVaeConfig {
     WorldVaeConfig::new(latent_ch, downsample).with_base_channels(8).with_groups(4)
 }
-
-/// Builds a compact `WorldVae` seeded with `seed`.
 pub fn tiny_vae(downsample: usize, latent_ch: usize, seed: u64) -> WorldVae {
     WorldVae::new(tiny_vae_cfg(downsample, latent_ch), &mut Rng::seed(seed)).unwrap()
 }
-
-/// Builds a compact eval-mode `WorldVae` with explicit `latent_scale`.
 pub fn tiny_vae_eval(downsample: usize, latent_ch: usize, scale: f32, seed: u64) -> WorldVae {
     let vae =
         WorldVae::new(tiny_vae_cfg(downsample, latent_ch).with_latent_scale(scale), &mut Rng::seed(seed))
@@ -188,8 +173,6 @@ pub fn tiny_vae_eval(downsample: usize, latent_ch: usize, scale: f32, seed: u64)
     vae.eval();
     vae
 }
-
-/// Builds a compact `WorldValueHeadConfig` with `groups = 4`.
 pub fn tiny_value_cfg(
     in_ch: usize,
     channels: Vec<usize>,
@@ -205,7 +188,6 @@ pub fn tiny_value_cfg(
         .with_max_symlog(max_symlog)
 }
 
-/// Builds a `WorldEvalConfig` with `eval_batch_size = 1` and default entity color tolerance.
 pub fn test_eval_cfg(
     sample: SampleConfig,
     horizon: usize,
@@ -226,9 +208,8 @@ pub fn test_eval_cfg(
     }
 }
 
-/// Builds an eval-mode `FlowWorldModel` with randomized zero-init layers on `dev`.
 pub fn make_flow(cfg: WorldModelConfig, seed: u64, dev: Device) -> FlowWorldModel {
-    let mut m = FlowWorldModel::new(cfg, &mut Rng::seed(seed)).unwrap();
+    let mut m = flow_raw(cfg, seed);
     randomize_zero_init_layers(&m, seed ^ 0xA5A5, 0.15);
     if !dev.is_cpu() {
         m.to_device(dev).unwrap();
@@ -237,7 +218,6 @@ pub fn make_flow(cfg: WorldModelConfig, seed: u64, dev: Device) -> FlowWorldMode
     m
 }
 
-/// Builds an eval-mode `LatentFlowWorldModel` pairing `make_flow` with `tiny_vae(4, 4)` on `dev`.
 pub fn make_latent(fcfg: WorldModelConfig, seed: u64, dev: Device) -> LatentFlowWorldModel {
     let mut m =
         LatentFlowWorldModel::new(make_flow(fcfg, seed, Device::Cpu), tiny_vae(4, 4, seed ^ 0x5A5A)).unwrap();
@@ -248,13 +228,11 @@ pub fn make_latent(fcfg: WorldModelConfig, seed: u64, dev: Device) -> LatentFlow
     m
 }
 
-/// Builds a `FlowObjective` with `cfg_drop_prob = 0.0` and the requested `context_noise_prob`.
 pub fn flow_without_cfg_dropout(context_noise_prob: f32) -> FlowObjective {
     FlowObjective::new(FlowObjectiveConfig { context_noise_prob, cfg_drop_prob: 0.0, ..Default::default() })
         .unwrap()
 }
 
-/// Sum of `F32` mean-squared norms across a non-empty slice of tensors.
 pub fn sq_mean_sum(tensors: &[&Tensor]) -> Tensor {
     let mut iter =
         tensors.iter().map(|t| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap());
@@ -262,7 +240,6 @@ pub fn sq_mean_sum(tensors: &[&Tensor]) -> Tensor {
     iter.fold(first, |acc, x| acc.add(&x).unwrap())
 }
 
-/// Converts a probability in `[0, 1]` to a clamped log-odds logit (for binary `[0.0, logit]` done logits).
 pub fn done_logit(p: f32, clamp: f32) -> f32 {
     if p <= 1e-6 {
         -clamp
@@ -273,7 +250,6 @@ pub fn done_logit(p: f32, clamp: f32) -> f32 {
     }
 }
 
-/// Returns `(mean, std)` of a slice computed in `f64`.
 pub fn sample_stats_f64(vals: &[f32]) -> (f64, f64) {
     let n = vals.len() as f64;
     let mean = vals.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
@@ -281,18 +257,15 @@ pub fn sample_stats_f64(vals: &[f32]) -> (f64, f64) {
     (mean, std)
 }
 
-/// Returns the population standard deviation of a slice in `f32`.
 pub fn sample_std_f32(vals: &[f32]) -> f32 {
     let mean = vals.iter().copied().sum::<f32>() / (vals.len() as f32);
     (vals.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / (vals.len() as f32)).sqrt()
 }
 
-/// Computes the global `f64` standard deviation of a tensor.
 pub fn global_std_f64(t: &Tensor) -> f64 {
     sample_stats_f64(&f32s(t)).1
 }
 
-/// Creates `batch` independent `RolloutEngine` instances reset with identical `(frames, init_a, seed)`.
 pub fn make_singles<W: WorldModel>(
     clone_fn: impl Fn() -> W,
     batch: usize,
@@ -303,14 +276,13 @@ pub fn make_singles<W: WorldModel>(
 ) -> Vec<RolloutEngine<W>> {
     (0..batch)
         .map(|_| {
-            let mut e = RolloutEngine::new(clone_fn(), sc, seed).unwrap();
+            let mut e = rollout_e(clone_fn(), sc, seed);
             e.reset_frames_with_actions(frames, init_a, Some(seed)).unwrap();
             e
         })
         .collect()
 }
 
-/// Assembles a mock `VelocityOutput` targeting `next_frames` from `x_t` with optional symlog rewards and done logits.
 pub fn step_world_velocity(
     x_t: &Tensor,
     [b, c, h, w]: [usize; 4],

@@ -16,7 +16,7 @@ use folo_vision::preset::{
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::err;
-use crate::runtime::impl_display_as_str;
+use crate::runtime::impl_enum_str;
 
 /// Numeric precision for browser inference (`FoloLoadOptions.precision` and `FoloDetectorInfo.precision`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,18 +33,9 @@ pub enum Precision {
     Int8,
 }
 
-impl Precision {
-    /// `"f32"`, `"f16"`, or `"int8"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Precision::F32 => "f32",
-            Precision::F16 => "f16",
-            Precision::Int8 => "int8",
-        }
-    }
-}
-
-impl_display_as_str!(Precision);
+impl_enum_str!(Precision, doc = "`\"f32\"`, `\"f16\"`, or `\"int8\"`.", display = true {
+    F32 => "f32", F16 => "f16", Int8 => "int8"
+});
 
 /// How an arbitrary-aspect RGBA input frame is fitted into a fixed-size model's `[width, height]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,17 +49,9 @@ pub enum FrameFitMode {
     Letterbox,
 }
 
-impl FrameFitMode {
-    /// `"stretch"` or `"letterbox"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FrameFitMode::Stretch => "stretch",
-            FrameFitMode::Letterbox => "letterbox",
-        }
-    }
-}
-
-impl_display_as_str!(FrameFitMode);
+impl_enum_str!(FrameFitMode, doc = "`\"stretch\"` or `\"letterbox\"`.", display = true {
+    Stretch => "stretch", Letterbox => "letterbox"
+});
 
 /// Deserialize [`FrameFitMode`], accepting `null` as [`FrameFitMode::Stretch`].
 pub(crate) fn deserialize_fit_mode<'de, D>(deserializer: D) -> Result<FrameFitMode, D::Error>
@@ -123,15 +106,9 @@ pub enum Backend {
     Cpu,
 }
 
-impl Backend {
-    /// `"webgpu"` or `"cpu"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Backend::Webgpu => "webgpu",
-            Backend::Cpu => "cpu",
-        }
-    }
-}
+impl_enum_str!(Backend, doc = "`\"webgpu\"` or `\"cpu\"`.", display = false {
+    Webgpu => "webgpu", Cpu => "cpu"
+});
 
 /// [`super::Detector::load`] options (the JS `load` options object; unknown fields are ignored).
 #[derive(Clone, Debug, Default, Deserialize)]

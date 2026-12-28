@@ -118,15 +118,13 @@ impl Detector {
 
             for &imgsz in &imgszs {
                 resolved.imgsz = imgsz;
-                let t_orig = Instant::now();
-                let (orig_dets, t) = self.detect_cpu_raw(rgba, width, height, &resolved, &nms, t_orig)?;
+                let (orig_dets, t) =
+                    self.detect_cpu_raw(rgba, width, height, &resolved, &nms, Instant::now())?;
                 timing.add(t);
                 all_dets.extend(orig_dets);
-
                 if let Some(fl) = &flipped_rgba {
-                    let t_fl = Instant::now();
                     let (flip_dets, t) =
-                        self.detect_cpu_raw(&fl.buf, width, height, &resolved, &nms, t_fl)?;
+                        self.detect_cpu_raw(&fl.buf, width, height, &resolved, &nms, Instant::now())?;
                     timing.add(t);
                     let t_unflip = Instant::now();
                     extend_unflipped(flip_dets, width, &mut all_dets);

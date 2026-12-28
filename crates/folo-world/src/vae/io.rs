@@ -69,42 +69,44 @@ fn validate_vae_header_shapes(file: &FoloFile, cfg: &WorldVaeConfig) -> Result<(
     let last_ch = *stages
         .last()
         .ok_or_else(|| WorldError::Invalid("WorldVaeConfig produced empty stage schedule".into()))?;
-    let mut expected: Vec<(String, Vec<usize>)> = vec![
-        ("enc.stem.weight".into(), vec![cfg.base_channels, 3, 3, 3]),
-        ("enc.mid.conv1.weight".into(), vec![last_ch, last_ch, 3, 3]),
-        ("enc.mid.conv2.weight".into(), vec![last_ch, last_ch, 3, 3]),
-        ("enc.out.weight".into(), vec![2 * cfg.latent_channels, last_ch, 3, 3]),
-        ("dec.stem.weight".into(), vec![last_ch, cfg.latent_channels, 3, 3]),
-        ("dec.mid.conv1.weight".into(), vec![last_ch, last_ch, 3, 3]),
-        ("dec.mid.conv2.weight".into(), vec![last_ch, last_ch, 3, 3]),
-        ("dec.out.weight".into(), vec![3, cfg.base_channels, 3, 3]),
-    ];
-    for i in 0..stages.len().saturating_sub(1) {
-        let (in_c, out_c) = (stages[i], stages[i + 1]);
-        expected.push((format!("enc.down.{i}.conv1.weight"), vec![out_c, in_c, 3, 3]));
-        expected.push((format!("enc.down.{i}.conv2.weight"), vec![out_c, out_c, 3, 3]));
-        expected.push((format!("enc.down.{i}.skip.weight"), vec![out_c, in_c, 3, 3]));
+    let use_ema = file.info("ema.enc.stem.weight").is_some();
+    let check = |name: &str, want: &[usize]| {
+        check_required_folo_tensor(file, use_ema, name, want, WORLD_VAE_TASK, cfg)
+    };
+    for (name, shape) in [
+        ("enc.stem.weight", [cfg.base_channels, 3, 3, 3]),
+        ("enc.mid.conv1.weight", [last_ch, last_ch, 3, 3]),
+        ("enc.mid.conv2.weight", [last_ch, last_ch, 3, 3]),
+        ("enc.out.weight", [2 * cfg.latent_channels, last_ch, 3, 3]),
+        ("dec.stem.weight", [last_ch, cfg.latent_channels, 3, 3]),
+        ("dec.mid.conv1.weight", [last_ch, last_ch, 3, 3]),
+        ("dec.mid.conv2.weight", [last_ch, last_ch, 3, 3]),
+        ("dec.out.weight", [3, cfg.base_channels, 3, 3]),
+    ] {
+        check(name, &shape)?;
+    }
+    for (i, w) in stages.windows(2).enumerate() {
+        let (in_c, out_c) = (w[0], w[1]);
+        check(&format!("enc.down.{i}.conv1.weight"), &[out_c, in_c, 3, 3])?;
+        check(&format!("enc.down.{i}.conv2.weight"), &[out_c, out_c, 3, 3])?;
+        check(&format!("enc.down.{i}.skip.weight"), &[out_c, in_c, 3, 3])?;
     }
     for (i, w) in stages.windows(2).rev().enumerate() {
         let (in_c, out_c) = (w[1], w[0]);
         match cfg.upsample {
             VaeUpsample::Nearest => {
-                expected.push((format!("dec.up.{i}.res.conv1.weight"), vec![out_c, in_c, 3, 3]));
-                expected.push((format!("dec.up.{i}.res.conv2.weight"), vec![out_c, out_c, 3, 3]));
+                check(&format!("dec.up.{i}.res.conv1.weight"), &[out_c, in_c, 3, 3])?;
+                check(&format!("dec.up.{i}.res.conv2.weight"), &[out_c, out_c, 3, 3])?;
                 if in_c != out_c {
-                    expected.push((format!("dec.up.{i}.res.skip.weight"), vec![out_c, in_c, 1, 1]));
+                    check(&format!("dec.up.{i}.res.skip.weight"), &[out_c, in_c, 1, 1])?;
                 }
             }
             VaeUpsample::PixelShuffle => {
-                expected.push((format!("dec.up.{i}.up_conv.weight"), vec![4 * out_c, in_c, 3, 3]));
-                expected.push((format!("dec.up.{i}.res.conv1.weight"), vec![out_c, out_c, 3, 3]));
-                expected.push((format!("dec.up.{i}.res.conv2.weight"), vec![out_c, out_c, 3, 3]));
+                check(&format!("dec.up.{i}.up_conv.weight"), &[4 * out_c, in_c, 3, 3])?;
+                check(&format!("dec.up.{i}.res.conv1.weight"), &[out_c, out_c, 3, 3])?;
+                check(&format!("dec.up.{i}.res.conv2.weight"), &[out_c, out_c, 3, 3])?;
             }
         }
-    }
-    let use_ema = file.info("ema.enc.stem.weight").is_some();
-    for (name, want_shape) in expected {
-        check_required_folo_tensor(file, use_ema, &name, &want_shape, WORLD_VAE_TASK, cfg)?;
     }
     Ok(())
 }

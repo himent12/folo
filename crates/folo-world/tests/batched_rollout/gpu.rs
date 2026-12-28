@@ -8,69 +8,51 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 use folo_data::world::Action;
 use folo_nn::Module;
-use folo_world::{
-    BatchedNoiseMode, BatchedRolloutEngine, FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine,
-    SampleConfig,
-};
+use folo_world::{BatchedNoiseMode, BatchedRolloutStep, LatentFlowWorldModel, OdeSolver, SampleConfig};
 
 use super::SchemaFlipWorldModel;
 use super::common::{
-    assert_close, assert_slice_close, assert_tight_dense, clone_flow_model, clone_latent_model, gpu, gpu_f16,
-    randomize_zero_init_layers, synth_image, tiny_cfg, tiny_vae,
+    assert_close, assert_slice_close, assert_tight_dense, batched_e, clone_flow_model, clone_latent_model,
+    disc_acts, flow_raw, gpu, gpu_dtypes, randomize_zero_init_layers, rollout_e, synth_image, tiny_cfg,
+    tiny_vae,
 };
+
+#[track_caller]
+fn assert_step_pair_close(got: &BatchedRolloutStep, want: &BatchedRolloutStep, tol: f32, lbl: &str) {
+    assert_close(got.frames.as_ref().unwrap(), want.frames.as_ref().unwrap(), tol, tol, lbl);
+    assert_slice_close(&got.rewards().unwrap().unwrap(), &want.rewards().unwrap().unwrap(), tol, 0.0, lbl);
+    assert_slice_close(
+        &got.done_probs().unwrap().unwrap(),
+        &want.done_probs().unwrap().unwrap(),
+        tol,
+        0.0,
+        lbl,
+    );
+}
 
 #[test]
 fn gpu_batched_rollout_parity_and_forward_plans_replay() {
     let Some(dev) = gpu() else { return };
-    let cpu_model = FlowWorldModel::new(
-        tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true),
-        &mut Rng::seed(71),
-    )
-    .unwrap();
+    let cpu_model = flow_raw(tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true), 71);
     randomize_zero_init_layers(&cpu_model, 707, 0.15);
     let (gpu_model, gpu_single_model) =
         (clone_flow_model(&cpu_model, dev), clone_flow_model(&cpu_model, dev));
 
     let (batch, sc) = (4usize, SampleConfig::new(OdeSolver::Midpoint, 2));
-    let mut cpu_eng = BatchedRolloutEngine::new(cpu_model, sc, batch, 909).unwrap();
-    let mut gpu_eng = BatchedRolloutEngine::new(gpu_model, sc, batch, 909).unwrap();
+    let (mut cpu_eng, mut gpu_eng) =
+        (batched_e(cpu_model, sc, batch, 909), batched_e(gpu_model, sc, batch, 909));
     let (frames, init_a) = ([synth_image(32, 32, 12), synth_image(32, 32, 13)], [Action::Discrete(2)]);
     cpu_eng.reset_broadcast(&frames, &init_a, Some(909)).unwrap();
     gpu_eng.reset_broadcast(&frames, &init_a, Some(909)).unwrap();
 
-    let sched = [
-        [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)],
-        [Action::Discrete(4), Action::Discrete(3), Action::Discrete(2), Action::Discrete(1)],
-        [Action::Discrete(1), Action::Discrete(4), Action::Discrete(0), Action::Discrete(2)],
-        [Action::Discrete(2), Action::Discrete(0), Action::Discrete(3), Action::Discrete(4)],
-    ];
+    let sched = [[0u32, 1, 2, 3], [4, 3, 2, 1], [1, 4, 0, 2], [2, 0, 3, 4]].map(|r| disc_acts(&r));
     for (t, acts) in sched.iter().enumerate() {
         let (sc_s, sg_s) = (cpu_eng.step_batch(acts).unwrap(), gpu_eng.step_batch(acts).unwrap());
-        assert_close(
-            sg_s.frames.as_ref().unwrap(),
-            sc_s.frames.as_ref().unwrap(),
-            5e-3,
-            5e-3,
-            &format!("t={t}"),
-        );
-        assert_slice_close(
-            &sg_s.rewards().unwrap().unwrap(),
-            &sc_s.rewards().unwrap().unwrap(),
-            5e-3,
-            0.0,
-            "rew",
-        );
-        assert_slice_close(
-            &sg_s.done_probs().unwrap().unwrap(),
-            &sc_s.done_probs().unwrap().unwrap(),
-            5e-3,
-            0.0,
-            "done",
-        );
+        assert_step_pair_close(&sg_s, &sc_s, 5e-3, &format!("t={t}"));
     }
     assert!(gpu_eng.plan_replays() >= 2 && gpu_eng.plan_refusal().is_none());
 
-    let mut single_gpu = RolloutEngine::new(gpu_single_model, sc, 1).unwrap();
+    let mut single_gpu = rollout_e(gpu_single_model, sc, 1);
     single_gpu.reset_frames_with_actions(&frames, &init_a, Some(909)).unwrap();
     for _ in 0..3 {
         single_gpu.step(&Action::Discrete(1)).unwrap();
@@ -112,8 +94,6 @@ fn gpu_batched_rollout_parity_and_forward_plans_replay() {
         gpu_eng.step_batch(acts).unwrap();
     }
     assert!(gpu_eng.plan_replays() > r1 && gpu_eng.plan_refusal().is_none());
-    // A latents-only step must still correct the newest RGB context. Raw
-    // endpoint decoding has no history and applies only the pixel clamp.
     let _ng = folo_core::no_grad();
     let cfg = sc.with_color_feedback(true);
     let before = gpu_eng.plan_replays();
@@ -122,10 +102,9 @@ fn gpu_batched_rollout_parity_and_forward_plans_replay() {
         let s = gpu_eng.step_batch_latents_with_config(acts, &cfg).unwrap();
         assert!(s.frames.is_none());
         let (frame, raw) = cfg.finish_frame(s.raw_latents.clone(), &prev, true).unwrap();
-        let last = gpu_eng.state().context.narrow(1, 3, 3).unwrap();
-        assert_close(&last, &frame, 2e-6, 0., "feedback in branch state");
+        assert_close(&gpu_eng.state().context.narrow(1, 3, 3).unwrap(), &frame, 2e-6, 0., "feedback");
         let decoded = gpu_eng.decode_latents_with_config(&raw, &cfg).unwrap();
-        assert_close(&decoded, &raw.clamp(-1., 1.).unwrap(), 0., 0., "decode without history");
+        assert_close(&decoded, &raw.clamp(-1., 1.).unwrap(), 0., 0., "decode");
     }
     assert!(gpu_eng.plan_replays() > before);
 }
@@ -135,27 +114,23 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     let Some(dev) = gpu() else { return };
 
     // 1. LatentFlowWorldModel: autocast-safe reset_broadcast + interleaved step_batch_latents / step_batch.
-    let flow = FlowWorldModel::new(
+    let flow = flow_raw(
         tiny_cfg(32, 2, 4).with_latent_channels(4).with_memory_channels(8).with_reward_done(true),
-        &mut Rng::seed(82),
-    )
-    .unwrap();
+        82,
+    );
     randomize_zero_init_layers(&flow, 808, 0.15);
     let cpu_m = LatentFlowWorldModel::new(flow, tiny_vae(4, 4, 81)).unwrap();
     let gpu_m = clone_latent_model(&cpu_m, dev);
     let frames = [synth_image(32, 32, 12), synth_image(32, 32, 13)];
-    let mut cl = BatchedRolloutEngine::new(cpu_m, SampleConfig::new(OdeSolver::Euler, 1), 4, 1234).unwrap();
-    let mut gl = BatchedRolloutEngine::new(gpu_m, SampleConfig::new(OdeSolver::Euler, 1), 4, 1234).unwrap();
+    let (mut cl, mut gl) = (
+        batched_e(cpu_m, SampleConfig::new(OdeSolver::Euler, 1), 4, 1234),
+        batched_e(gpu_m, SampleConfig::new(OdeSolver::Euler, 1), 4, 1234),
+    );
     cl.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234)).unwrap();
     with_autocast(true, || gl.reset_broadcast(&frames, &[Action::Discrete(1)], Some(1234))).unwrap();
     assert_eq!(gl.state().context.dtype(), DType::F32);
 
-    let sched = [
-        [Action::Discrete(0), Action::Discrete(1), Action::Discrete(2), Action::Discrete(3)],
-        [Action::Discrete(3), Action::Discrete(2), Action::Discrete(1), Action::Discrete(0)],
-        [Action::Discrete(1), Action::Discrete(0), Action::Discrete(3), Action::Discrete(2)],
-        [Action::Discrete(2), Action::Discrete(3), Action::Discrete(0), Action::Discrete(1)],
-    ];
+    let sched = [[0u32, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1]].map(|r| disc_acts(&r));
     for acts in &sched {
         let (sc, sg) = (cl.step_batch_latents(acts).unwrap(), gl.step_batch_latents(acts).unwrap());
         assert!(sg.frames.is_none());
@@ -175,32 +150,26 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     assert!(gl.plan_replays() >= r_lat + 2 && gl.plan_refusal().is_none());
 
     // 2. B=1, L=1 replay-vs-eager parity across clamp={true,false}, decoded/latents, Independent, F32/F16.
-    for &dt in if gpu_f16().is_some() { &[DType::F32, DType::F16][..] } else { &[DType::F32][..] } {
-        let base =
-            FlowWorldModel::new(tiny_cfg(16, 1, 4).with_reward_done(true), &mut Rng::seed(95)).unwrap();
+    for &dt in gpu_dtypes(dev) {
+        let base = flow_raw(tiny_cfg(16, 1, 4).with_reward_done(true), 95);
         randomize_zero_init_layers(&base, 955, 0.15);
-        let (mut pm, mut em) = (
-            clone_flow_model(&base, folo_core::Device::Cpu),
-            clone_flow_model(&base, folo_core::Device::Cpu),
-        );
-        for m in [&mut pm, &mut em] {
+        let mk_m = || {
+            let mut m = clone_flow_model(&base, folo_core::Device::Cpu);
             if dt != DType::F32 {
                 m.to_dtype(dt).unwrap();
             }
             m.to_device(dev).unwrap();
-        }
-        let mut planned =
-            BatchedRolloutEngine::new(pm, SampleConfig::new(OdeSolver::Euler, 1), 1, 515).unwrap();
-        let mut eager =
-            BatchedRolloutEngine::new(em, SampleConfig::new(OdeSolver::Euler, 1), 1, 515).unwrap();
+            m
+        };
+        let sc0 = SampleConfig::new(OdeSolver::Euler, 1);
+        let (mut planned, mut eager) = (batched_e(mk_m(), sc0, 1, 515), batched_e(mk_m(), sc0, 1, 515));
         eager.set_plans_enabled(false);
         let img = [synth_image(16, 16, 21)];
         planned.reset_broadcast(&img, &[], Some(515)).unwrap();
         eager.reset_broadcast(&img, &[], Some(515)).unwrap();
         let tol = if dt == DType::F16 { 5e-3 } else { 1e-4 };
         for clamp in [true, false] {
-            let mut sc = SampleConfig::new(OdeSolver::Euler, 1);
-            sc.clamp_output = clamp;
+            let sc = SampleConfig { clamp_output: clamp, ..sc0 };
             planned.set_sample_config(sc).unwrap();
             eager.set_sample_config(sc).unwrap();
             let r0 = planned.plan_replays();
@@ -210,8 +179,8 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
                 assert_close(sp.frames.as_ref().unwrap(), se.frames.as_ref().unwrap(), tol, tol, "b1 dec");
                 assert_close(&sp.raw_latents, &se.raw_latents, tol, tol, "b1 raw");
             }
-            assert!(planned.plan_replays() > r0);
             let r1 = planned.plan_replays();
+            assert!(r1 > r0);
             for i in 0..3u32 {
                 let a = [Action::Discrete((i + 1) % 4)];
                 assert_close(
@@ -229,28 +198,18 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
         let r2 = planned.plan_replays();
         for i in 0..3u32 {
             let a = [Action::Discrete(i % 4)];
-            let (sp, se) = (planned.step_batch(&a).unwrap(), eager.step_batch(&a).unwrap());
-            assert_close(sp.frames.as_ref().unwrap(), se.frames.as_ref().unwrap(), tol, tol, "b1 ind");
-            assert_slice_close(
-                &sp.rewards().unwrap().unwrap(),
-                &se.rewards().unwrap().unwrap(),
+            assert_step_pair_close(
+                &planned.step_batch(&a).unwrap(),
+                &eager.step_batch(&a).unwrap(),
                 tol,
-                0.0,
-                "b1 ind rew",
-            );
-            assert_slice_close(
-                &sp.done_probs().unwrap().unwrap(),
-                &se.done_probs().unwrap().unwrap(),
-                tol,
-                0.0,
-                "b1 ind done",
+                "b1 ind",
             );
         }
         assert!(planned.plan_replays() > r2 && planned.plan_refusal().is_none());
     }
 
     // 3. GPU schema flip during ForwardPlans recording aborts cleanly without poisoning plan cache.
-    let mut f_eng = BatchedRolloutEngine::new(
+    let mut f_eng = batched_e(
         SchemaFlipWorldModel {
             cfg: tiny_cfg(8, 1, 2).with_reward_done(true),
             dev,
@@ -259,9 +218,8 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
         SampleConfig::new(OdeSolver::Euler, 1),
         2,
         77,
-    )
-    .unwrap();
-    let acts = [Action::Discrete(0), Action::Discrete(1)];
+    );
+    let acts = disc_acts(&[0, 1]);
     assert!(f_eng.step_batch(&acts).unwrap().reward_tensor.is_some());
     f_eng.model().emit_reward.store(false, Ordering::Relaxed);
     assert!(f_eng.step_batch(&acts).is_err() && f_eng.state().step == 1);

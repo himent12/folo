@@ -155,6 +155,27 @@ where
     Ok((built.engine, rm))
 }
 
+/// Load a latent-space model + `WorldVae` pair from raw `.folo` bytes.
+pub(crate) fn load_latent_pair_generic<B, Meta, L, E1, E2>(
+    model_bytes: &[u8],
+    vae_bytes: &[u8],
+    load_base: impl FnOnce(Vec<u8>) -> Result<(B, Meta), E1>,
+    is_latent: impl FnOnce(&B) -> bool,
+    pixel_err: &str,
+    pair: impl FnOnce(B, folo_world::WorldVae) -> Result<L, E2>,
+) -> Result<(L, Meta), String>
+where
+    E1: std::fmt::Display,
+    E2: std::fmt::Display,
+{
+    let (base, meta) = load_base(model_bytes.to_vec()).map_err(err)?;
+    if !is_latent(&base) {
+        return Err(pixel_err.into());
+    }
+    let (vae, _) = folo_world::load_world_vae_from_bytes(vae_bytes.to_vec()).map_err(err)?;
+    Ok((pair(base, vae).map_err(err)?, meta))
+}
+
 /// Load a single-file pixel-space model with owned `bytes`, cloning only if `backend == Auto` needs a CPU fallback.
 pub(crate) async fn load_owned_bytes_with_fallback<M, T, Parse, LoadGpu, Fut, BuildCpu>(
     bytes: Vec<u8>,

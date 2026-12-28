@@ -157,35 +157,31 @@ impl VaeLoss {
 
             let grad_t = if cfg.grad_weight > 0.0 && h >= 2 && w >= 2 {
                 // Preserve the f32 subtraction order before comparing spatial gradients.
-                let pred_dx = recon_f32.narrow(3, 1, w - 1)?.sub(&recon_f32.narrow(3, 0, w - 1)?)?;
-                let tgt_dx = target_f32.narrow(3, 1, w - 1)?.sub(&target_f32.narrow(3, 0, w - 1)?)?;
-                let pred_dy = recon_f32.narrow(2, 1, h - 1)?.sub(&recon_f32.narrow(2, 0, h - 1)?)?;
-                let tgt_dy = target_f32.narrow(2, 1, h - 1)?.sub(&target_f32.narrow(2, 0, h - 1)?)?;
-                let dx_l = charbonnier_mean(&pred_dx.sub(&tgt_dx)?, eps, eps_sq)?;
-                let dy_l = charbonnier_mean(&pred_dy.sub(&tgt_dy)?, eps, eps_sq)?;
+                let d1 = |t: &Tensor, ax, n| -> Result<Tensor> {
+                    Ok(t.narrow(ax, 1, n - 1)?.sub(&t.narrow(ax, 0, n - 1)?)?)
+                };
+                let dx_l =
+                    charbonnier_mean(&d1(&recon_f32, 3, w)?.sub(&d1(&target_f32, 3, w)?)?, eps, eps_sq)?;
+                let dy_l =
+                    charbonnier_mean(&d1(&recon_f32, 2, h)?.sub(&d1(&target_f32, 2, h)?)?, eps, eps_sq)?;
                 Some(dx_l.add(&dy_l)?.mul_scalar(0.5)?)
             } else {
                 None
             };
 
-            let ssim_t = if cfg.ssim_weight > 0.0 && h >= 3 && w >= 3 {
-                Some(compute_patch_ssim_loss(&recon_f32, &target_f32, &diff, &sq, h, w)?)
-            } else {
-                None
-            };
+            let ssim_t = (cfg.ssim_weight > 0.0 && h >= 3 && w >= 3)
+                .then(|| compute_patch_ssim_loss(&recon_f32, &target_f32, &diff, &sq, h, w))
+                .transpose()?;
 
             let laplacian_t = if cfg.laplacian_weight > 0.0 && h >= 3 && w >= 3 {
-                let d2x = diff
-                    .narrow(3, 2, w - 2)?
-                    .sub(&diff.narrow(3, 1, w - 2)?.mul_scalar(2.0)?)?
-                    .add(&diff.narrow(3, 0, w - 2)?)?;
-                let d2y = diff
-                    .narrow(2, 2, h - 2)?
-                    .sub(&diff.narrow(2, 1, h - 2)?.mul_scalar(2.0)?)?
-                    .add(&diff.narrow(2, 0, h - 2)?)?;
-                let d2x_l = charbonnier_mean(&d2x, eps, eps_sq)?;
-                let d2y_l = charbonnier_mean(&d2y, eps, eps_sq)?;
-                Some(d2x_l.add(&d2y_l)?.mul_scalar(0.5)?)
+                let d2 = |ax, n| -> Result<Tensor> {
+                    let s = diff
+                        .narrow(ax, 2, n - 2)?
+                        .sub(&diff.narrow(ax, 1, n - 2)?.mul_scalar(2.0)?)?
+                        .add(&diff.narrow(ax, 0, n - 2)?)?;
+                    charbonnier_mean(&s, eps, eps_sq)
+                };
+                Some(d2(3, w)?.add(&d2(2, h)?)?.mul_scalar(0.5)?)
             } else {
                 None
             };
@@ -200,28 +196,23 @@ impl VaeLoss {
                 .mean_all()?;
 
             let mut total: Option<Tensor> = None;
-            let mut add_term = |term: &Tensor, weight: f32| -> Result<()> {
-                if weight <= 0.0 {
-                    return Ok(());
-                }
-                let scaled =
-                    if (weight - 1.0).abs() > 1e-7 { term.mul_scalar(weight)? } else { term.clone() };
-                total = Some(match total.take() {
-                    Some(acc) => acc.add(&scaled)?,
-                    None => scaled,
-                });
-                Ok(())
-            };
-            add_term(&l1_t, cfg.l1_weight)?;
-            add_term(&mse_t, cfg.mse_weight)?;
-            for (opt_t, w) in
-                [(&grad_t, cfg.grad_weight), (&ssim_t, cfg.ssim_weight), (&laplacian_t, cfg.laplacian_weight)]
-            {
-                if let Some(t) = opt_t {
-                    add_term(t, w)?;
+            for (opt_t, weight) in [
+                (Some(&l1_t), cfg.l1_weight),
+                (Some(&mse_t), cfg.mse_weight),
+                (grad_t.as_ref(), cfg.grad_weight),
+                (ssim_t.as_ref(), cfg.ssim_weight),
+                (laplacian_t.as_ref(), cfg.laplacian_weight),
+                (Some(&kl_t), cfg.kl_weight),
+            ] {
+                if let Some(term) = opt_t.filter(|_| weight > 0.0) {
+                    let scaled =
+                        if (weight - 1.0).abs() > 1e-7 { term.mul_scalar(weight)? } else { term.clone() };
+                    total = Some(match total.take() {
+                        Some(acc) => acc.add(&scaled)?,
+                        None => scaled,
+                    });
                 }
             }
-            add_term(&kl_t, cfg.kl_weight)?;
 
             let total =
                 total.ok_or_else(|| WorldError::Invalid("VaeLoss produced no active terms".into()))?;
@@ -265,40 +256,29 @@ fn compute_patch_ssim_loss(
     h: usize,
     w: usize,
 ) -> Result<Tensor> {
-    let k = if h >= 5 && w >= 5 { 5 } else { 3 };
-    let c = recon.dims()[1];
-    let recon_sq = recon.square()?;
-    let target_sq = target.square()?;
-
+    let (k, c) = (if h >= 5 && w >= 5 { 5 } else { 3 }, recon.dims()[1]);
     // Pack the 4 differentiable channels separately from the 2 target channels so GPU/CPU execute
     // only 2 `avg_pool2d` dispatches in forward and skip pooling backward on non-grad `target`.
-    let pooled_x = Tensor::cat(&[recon, diff, &recon_sq, diff_sq], 1)?.avg_pool2d(k, 1, 0)?;
-    let pooled_y = Tensor::cat(&[target, &target_sq], 1)?.avg_pool2d(k, 1, 0)?;
+    let pooled_x = Tensor::cat(&[recon, diff, &recon.square()?, diff_sq], 1)?.avg_pool2d(k, 1, 0)?;
+    let pooled_y = Tensor::cat(&[target, &target.square()?], 1)?.avg_pool2d(k, 1, 0)?;
 
-    let mu_x = pooled_x.narrow(1, 0, c)?;
-    let mu_d = pooled_x.narrow(1, c, c)?;
-    let ex2 = pooled_x.narrow(1, 2 * c, c)?;
-    let ed2 = pooled_x.narrow(1, 3 * c, c)?;
-    let mu_y = pooled_y.narrow(1, 0, c)?;
-    let ey2 = pooled_y.narrow(1, c, c)?;
-
-    let mu_x_sq = mu_x.square()?;
-    let mu_y_sq = mu_y.square()?;
-    let mu_d_sq = mu_d.square()?;
-
+    let (mu_x_sq, mu_d_sq, mu_y_sq) = (
+        pooled_x.narrow(1, 0, c)?.square()?,
+        pooled_x.narrow(1, c, c)?.square()?,
+        pooled_y.narrow(1, 0, c)?.square()?,
+    );
     // Clamp empirical local variances to >= 0.0 (preserving NaN) to guard against tiny negative
     // F32 rounding in `E[X^2] - E[X]^2`, keeping `den_cs >= C2 > 0`.
-    let sigma_x_sq = clamp_nonneg_preserve_nan(&ex2.sub(&mu_x_sq)?)?;
-    let sigma_y_sq = clamp_nonneg_preserve_nan(&ey2.sub(&mu_y_sq)?)?;
-    let sigma_d_sq = clamp_nonneg_preserve_nan(&ed2.sub(&mu_d_sq)?)?;
+    let var = |p: &Tensor, slot: usize, mu_sq: &Tensor| {
+        clamp_nonneg_preserve_nan(&p.narrow(1, slot * c, c)?.sub(mu_sq)?)
+    };
+    let sigma_x_sq = var(&pooled_x, 2, &mu_x_sq)?;
+    let sigma_d_sq = var(&pooled_x, 3, &mu_d_sq)?;
+    let sigma_y_sq = var(&pooled_y, 1, &mu_y_sq)?;
 
-    let den_lum = mu_x_sq.add(&mu_y_sq)?.add_scalar(SSIM_C1)?;
-    let den_cs = sigma_x_sq.add(&sigma_y_sq)?.add_scalar(SSIM_C2)?;
-    let one_minus_l = mu_d_sq.div(&den_lum)?;
-    let one_minus_cs = sigma_d_sq.div(&den_cs)?;
-
-    let one_minus_ssim = one_minus_l.add(&one_minus_cs)?.sub(&one_minus_l.mul(&one_minus_cs)?)?;
-    Ok(one_minus_ssim.mean_all()?)
+    let one_minus_l = mu_d_sq.div(&mu_x_sq.add(&mu_y_sq)?.add_scalar(SSIM_C1)?)?;
+    let one_minus_cs = sigma_d_sq.div(&sigma_x_sq.add(&sigma_y_sq)?.add_scalar(SSIM_C2)?)?;
+    Ok(one_minus_l.add(&one_minus_cs)?.sub(&one_minus_l.mul(&one_minus_cs)?)?.mean_all()?)
 }
 
 /// Convert pixel MSE in `[0, 1]` to PSNR in dB, capped at `100.0` dB.

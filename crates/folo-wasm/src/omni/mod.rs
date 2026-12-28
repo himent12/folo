@@ -40,13 +40,6 @@ pub use options::{
 /// Default maximum number of live counterfactual snapshots retained by an [`OmniRuntime`].
 pub const MAX_OMNI_SNAPSHOTS: usize = 64;
 
-struct ResetInitData {
-    detections: Vec<folo_api::ScoredBox>,
-    anticipated_detections: Vec<folo_api::ScoredBox>,
-    reward: Option<f32>,
-    done_prob: Option<f32>,
-}
-
 pub(crate) struct OmniInner {
     engine: OmniEngine,
     policy: Option<OmniActorCritic>,
@@ -253,8 +246,15 @@ impl OmniRuntime {
         )?;
         let rgba = rgb_image_to_rgba(&fitted);
         let shadow_id = env_name.to_ascii_lowercase();
-        let init_data = self.commit_reset(&fitted, seed, Some((env, shadow_id.clone())))?;
-        Ok(build_reset_output(target_size, rgba, init_data, Some(shadow_id), ms(t0)))
+        self.commit_reset(
+            &fitted,
+            seed,
+            Some((env, shadow_id.clone())),
+            target_size,
+            rgba,
+            Some(shadow_id),
+            t0,
+        )
     }
 
     /// Reset BOTH rollout and temporal engines from an RGBA frame (`width * height * 4` bytes).
@@ -269,52 +269,36 @@ impl OmniRuntime {
         let target_size = self.inner.borrow().engine.world_config().image_size;
         let fitted = fit_frame(rgba_to_image(rgba, width, height)?, target_size);
         let out_rgba = rgb_image_to_rgba(&fitted);
-        let init_data = self.commit_reset(&fitted, seed, None)?;
-        Ok(build_reset_output(target_size, out_rgba, init_data, None, ms(t0)))
+        self.commit_reset(&fitted, seed, None, target_size, out_rgba, None, t0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_reset(
         &self,
         fitted: &folo_data::Image,
         seed: u64,
         shadow: Option<ShadowEnv>,
-    ) -> Result<ResetInitData, String> {
+        [width, height]: [u32; 2],
+        rgba: Vec<u8>,
+        shadow_env: Option<String>,
+        t0: Instant,
+    ) -> Result<OmniResetOutput, String> {
         let mut inner = self.inner.borrow_mut();
         let prev_rollout = inner.engine.fork_rollout_state();
         inner.engine.reset_rollout_frames(std::slice::from_ref(fitted), Some(seed)).map_err(err)?;
 
         let class_names = inner.engine.omni_config().class_names.clone();
         let res = if self.meta.gpu.is_some() {
-            init_gpu_temporal_state(&inner.engine, fitted, seed).map(|(gs, d, a, reward, done_prob)| {
-                (
-                    ResetInitData {
-                        detections: detections_to_scored_boxes(&d, &class_names),
-                        anticipated_detections: detections_to_scored_boxes(&a, &class_names),
-                        reward,
-                        done_prob,
-                    },
-                    Some(gs),
-                )
-            })
+            init_gpu_temporal_state(&inner.engine, fitted, seed)
+                .map(|(gs, d, a, r, dp)| (d, a, r, dp, Some(gs)))
         } else {
             inner.engine.reset_temporal_cpu(fitted, seed).map_err(err).and_then(|t| {
-                let reward = validate_finite_opt_f32(t.reward, "reward")?;
-                let done_prob = validate_finite_opt_prob(t.done_prob, "done_prob")?;
-                Ok((
-                    ResetInitData {
-                        detections: detections_to_scored_boxes(&t.detections, &class_names),
-                        anticipated_detections: detections_to_scored_boxes(
-                            &t.anticipated_detections,
-                            &class_names,
-                        ),
-                        reward,
-                        done_prob,
-                    },
-                    None,
-                ))
+                let r = validate_finite_opt_f32(t.reward, "reward")?;
+                let dp = validate_finite_opt_prob(t.done_prob, "done_prob")?;
+                Ok((t.detections, t.anticipated_detections, r, dp, None))
             })
         };
-        let (init_data, new_gpu_temporal) = match res {
+        let (dets, ant, reward, done_prob, new_gpu_temporal) = match res {
             Ok(v) => v,
             Err(e) => {
                 let _ = inner.engine.restore_rollout_state(&prev_rollout);
@@ -331,7 +315,17 @@ impl OmniRuntime {
             shadow,
             CachedOmniPlanner::reset_warm_start,
         );
-        Ok(init_data)
+        Ok(OmniResetOutput {
+            width,
+            height,
+            rgba,
+            detections: detections_to_scored_boxes(&dets, &class_names),
+            anticipated_detections: detections_to_scored_boxes(&ant, &class_names),
+            reward,
+            done_prob,
+            shadow_env,
+            timing_ms: ms(t0),
+        })
     }
 
     /// Snapshot the current rollout state (and active shadow environment) in O(1).
@@ -367,25 +361,5 @@ impl OmniRuntime {
             CachedOmniPlanner::reset_warm_start,
         );
         Ok(())
-    }
-}
-
-fn build_reset_output(
-    target_size: [u32; 2],
-    rgba: Vec<u8>,
-    init: ResetInitData,
-    shadow_env: Option<String>,
-    timing_ms: f64,
-) -> OmniResetOutput {
-    OmniResetOutput {
-        width: target_size[0],
-        height: target_size[1],
-        rgba,
-        detections: init.detections,
-        anticipated_detections: init.anticipated_detections,
-        reward: init.reward,
-        done_prob: init.done_prob,
-        shadow_env,
-        timing_ms,
     }
 }

@@ -42,16 +42,13 @@ pub(super) fn predict_self_forcing_frame<W: WorldModel + ?Sized>(
     let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
     let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
     let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-    let pred = match amp {
-        Some(on) => {
-            let _amp = on.then(folo_core::autocast);
-            model.predict_velocity_with_memory(&z0, in_ctx, &t_zero, &tau_zero, in_act, in_h)?
-        }
-        None => model.predict_velocity_with_memory(&z0, in_ctx, &t_zero, &tau_zero, in_act, in_h)?,
+    let pred = {
+        let _amp = (amp == Some(true)).then(folo_core::autocast);
+        model.predict_velocity_with_memory(&z0, in_ctx, &t_zero, &tau_zero, in_act, in_h)?
     };
     with_autocast(false, || -> Result<Tensor> {
-        let v_f32 = match_dtype(&pred.velocity, DType::F32)?;
-        Ok(if latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? })
+        let out = z0.add(&match_dtype(&pred.velocity, DType::F32)?)?;
+        Ok(if latent_space { out } else { out.clamp(-1.0, 1.0)? })
     })
 }
 
@@ -246,29 +243,22 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
         )?;
         let gt_frame = gt_ctx.narrow(1, c_z * (l - 1), c_z)?;
         let mask_4d = to_device_if_needed(Tensor::from_slice(&chain.masks[0], [b, 1, 1, 1])?, device)?;
-        let keep_gt = mask_4d.rsub_scalar(1.0)?;
-        let next_frame = x_self.mul(&mask_4d)?.add(&gt_frame.mul(&keep_gt)?)?;
-
-        return if l == 1 {
-            Ok(next_frame)
+        let next_frame = x_self.mul(&mask_4d)?.add(&gt_frame.mul(&mask_4d.rsub_scalar(1.0)?)?)?;
+        return Ok(if l == 1 {
+            next_frame
         } else {
-            let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
-            Ok(Tensor::cat(&[tail, next_frame], 1)?)
-        };
+            Tensor::cat(&[cur_ctx.narrow(1, c_z, c_z * (l - 1))?, next_frame], 1)?
+        });
     }
 
     debug_assert!(l > 1);
-
     for step in 0..k_steps {
-        // Ground-truth frame corresponding to this step lives at slot `l - k_steps + step` of `gt_ctx`.
-        let gt_slot = l - k_steps + step;
-        let gt_f32 = match_dtype(&gt_ctx.narrow(1, c_z * gt_slot, c_z)?, DType::F32)?;
+        let gt_f32 = match_dtype(&gt_ctx.narrow(1, c_z * (l - k_steps + step), c_z)?, DType::F32)?;
         let selected_lanes: Vec<u32> = chain.masks[step]
             .iter()
             .enumerate()
             .filter_map(|(bi, &m)| (m > 0.0).then_some(bi as u32))
             .collect();
-
         let next_frame = if selected_lanes.is_empty() {
             gt_f32
         } else {
@@ -283,9 +273,7 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
                 rng,
             )?
         };
-
-        let tail = cur_ctx.narrow(1, c_z, c_z * (l - 1))?;
-        let shifted = Tensor::cat(&[tail, next_frame.clone()], 1)?;
+        let shifted = Tensor::cat(&[cur_ctx.narrow(1, c_z, c_z * (l - 1))?, next_frame.clone()], 1)?;
         let rst = &chain.reset_lanes[step];
         cur_ctx = if rst.is_empty() {
             shifted
@@ -296,7 +284,6 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
             merge_selected_lanes(shifted, rst_rows, rst, b, device)?
         };
     }
-
     Ok(cur_ctx)
 }
 
@@ -495,11 +482,15 @@ impl<'a> TrainingWindow<'a> {
         }
         let first = self.starts(start_off, isolate_boundaries);
         let init_ctx = init(start_off, &first)?;
-        let mut actions = Vec::with_capacity(sf_steps);
-        actions.push(self.actions(start_off, &first, false)?);
-        for off in start_off + 1..offset {
-            actions.push(self.actions(off, &self.starts(off, isolate_boundaries), false)?);
-        }
+        let actions = (start_off..offset)
+            .map(|off| {
+                if off == start_off {
+                    self.actions(off, &first, false)
+                } else {
+                    self.actions(off, &self.starts(off, isolate_boundaries), false)
+                }
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
         Ok(Some(SelfForcingChain { init_ctx, actions, masks, reset_lanes }))
     }
 }
@@ -536,87 +527,76 @@ mod tests {
     use folo_core::is_grad_enabled;
     use folo_nn::Module;
 
+    fn cfg_of(size: u32, l: usize, act: WorldActionConfig) -> WorldModelConfig {
+        WorldModelConfig::new(WorldScale::TinyTest, [size, size], l, act)
+    }
+
     #[test]
     fn unpack_batch_masks_padded_step_mask_and_two_step_sf_and_latent_unclamped() {
         // 1. Padded step_mask -> null tokens for discrete & continuous.
-        let batch_d = mk_batch(
-            [1, 4, 3, 8, 8],
-            vec![0.0; 4 * 3 * 64],
-            vec![2, 1, 3],
-            Vec::new(),
-            0,
-            vec![0; 3],
-            vec![0, 1, 1],
-        );
-        let cfg_d = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            3,
-            WorldActionConfig::Discrete { num_actions: 5 },
-        );
+        let batch_d =
+            mk_batch([1, 4, 3, 8, 8], vec![0.0; 768], vec![2, 1, 3], vec![], 0, vec![0; 3], vec![0, 1, 1]);
+        let cfg_d = cfg_of(8, 3, WorldActionConfig::Discrete { num_actions: 5 });
         let ((_, _, act_d, _, _), prev_d) =
             unpack_batch(&batch_d, &cfg_d, 0, false, false, true, Device::Cpu).unwrap();
-        assert!(
-            prev_d.is_none() && act_d.dims() == [1, 3] && act_d.to_vec::<u32>().unwrap() == vec![5, 1, 3]
-        );
         let (_, _, act_d_iso, _, _) =
             unpack_target_step(&batch_d, 0, &cfg_d, false, false, true, Device::Cpu).unwrap();
-        assert!(act_d_iso.dims() == [1, 3] && act_d_iso.to_vec::<u32>().unwrap() == vec![5, 1, 3]);
+        assert!(prev_d.is_none());
+        for a in [act_d, act_d_iso] {
+            assert!(a.dims() == [1, 3] && a.to_vec::<u32>().unwrap() == [5, 1, 3]);
+        }
 
         let batch_c = mk_batch(
             [1, 4, 3, 8, 8],
-            vec![0.0; 4 * 3 * 64],
-            Vec::new(),
+            vec![0.0; 768],
+            vec![],
             vec![0.9, -0.8, 0.25, -0.5, 0.1, 0.2],
             2,
             vec![0; 3],
             vec![0, 1, 1],
         );
-        let cfg_c =
-            WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });
+        let cfg_c = cfg_of(8, 3, WorldActionConfig::Continuous { dim: 2 });
         let ((_, _, act_c, _, _), _) =
             unpack_batch(&batch_c, &cfg_c, 0, false, false, false, Device::Cpu).unwrap();
-        assert!(
-            act_c.dims() == [1, 3, 3]
-                && act_c.to_vec::<f32>().unwrap() == vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]
-        );
         let (_, _, act_c_iso, _, _) =
             unpack_target_step(&batch_c, 0, &cfg_c, false, false, true, Device::Cpu).unwrap();
-        assert!(
-            act_c_iso.dims() == [1, 3, 3]
-                && act_c_iso.to_vec::<f32>().unwrap() == vec![0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]
-        );
+        for a in [act_c, act_c_iso] {
+            assert!(
+                a.dims() == [1, 3, 3]
+                    && a.to_vec::<f32>().unwrap() == [0.0, 0.0, 0.0, 0.25, -0.5, 1.0, 0.1, 0.2, 1.0]
+            );
+        }
 
         // 2. Two-step chain preserves terminal target and masks padded lane.
-        let plane = 3 * 64;
+        let plane = 192;
         let frames: Vec<f32> = (0..10).flat_map(|i| std::iter::repeat_n(i as f32 * 0.1, plane)).collect();
         let mut batch = mk_batch(
             [2, 5, 3, 8, 8],
             frames,
             vec![0, 1, 2, 3, 0, 0, 0, 2],
-            Vec::new(),
+            vec![],
             0,
             vec![0, 0, 0, 1, 0, 0, 0, 0],
             vec![1, 1, 1, 1, 0, 0, 0, 1],
         );
         batch.rewards = vec![0.0, 0.0, 0.5, -1.0, 0.0, 0.0, 0.0, 1.0];
-        let cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_reward_done(true);
+        let cfg = cfg_of(8, 2, WorldActionConfig::Discrete { num_actions: 4 }).with_reward_done(true);
         let ((x1, ctx, act, rew, done), chain) =
             unpack_batch(&batch, &cfg, 2, true, true, true, Device::Cpu).unwrap();
         let chain = chain.unwrap();
-        assert_eq!(chain.masks, vec![vec![1.0, 0.0], vec![1.0, 0.0]]);
-        assert_eq!(act.to_vec::<u32>().unwrap(), vec![2, 3, 4, 2]);
-        assert_eq!(rew.unwrap().to_vec::<f32>().unwrap(), vec![-1.0, 1.0]);
-        assert_eq!(done.unwrap().to_vec::<u8>().unwrap(), vec![1, 0]);
+        assert_eq!(chain.masks, [[1.0, 0.0], [1.0, 0.0]]);
+        assert_eq!(act.to_vec::<u32>().unwrap(), [2, 3, 4, 2]);
+        assert_eq!(rew.unwrap().to_vec::<f32>().unwrap(), [-1.0, 1.0]);
+        assert_eq!(done.unwrap().to_vec::<u8>().unwrap(), [1, 0]);
         assert!((x1.to_vec::<f32>().unwrap()[0] - 0.4).abs() < 1e-6);
-        let model = FlowWorldModel::new(cfg, &mut Rng::seed(1)).unwrap();
-        let sf_ctx = apply_self_forcing(&model, &ctx, &chain, false, &mut Rng::seed(2)).unwrap();
+        let sf_ctx = apply_self_forcing(
+            &FlowWorldModel::new(cfg, &mut Rng::seed(1)).unwrap(),
+            &ctx,
+            &chain,
+            false,
+            &mut Rng::seed(2),
+        )
+        .unwrap();
         let (orig, got) = (ctx.to_vec::<f32>().unwrap(), sf_ctx.to_vec::<f32>().unwrap());
         assert!((got[0] - 0.1).abs() < 1e-5 && (got[plane] - 0.1).abs() < 1e-5);
         assert!(
@@ -625,63 +605,48 @@ mod tests {
         );
 
         // 3. Latent Self-Forcing stays unclamped (> 1.0).
-        let lat_plane = 4 * 64;
-        let lat_b = mk_batch(
-            [1, 4, 4, 8, 8],
-            vec![2.75; 4 * lat_plane],
-            vec![0, 1, 2],
-            Vec::new(),
-            0,
-            vec![0; 3],
-            vec![1; 3],
-        );
-        let lat_cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [32, 32],
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_latent_channels(4);
+        let lat_b =
+            mk_batch([1, 4, 4, 8, 8], vec![2.75; 1024], vec![0, 1, 2], vec![], 0, vec![0; 3], vec![1; 3]);
+        let lat_cfg = cfg_of(32, 2, WorldActionConfig::Discrete { num_actions: 4 }).with_latent_channels(4);
         let ((_, lctx, _, _, _), lchain) =
             unpack_batch(&lat_b, &lat_cfg, 1, false, false, true, Device::Cpu).unwrap();
-        let lmodel = FlowWorldModel::new(lat_cfg, &mut Rng::seed(13)).unwrap();
-        let lsf =
-            apply_self_forcing(&lmodel, &lctx, lchain.as_ref().unwrap(), false, &mut Rng::seed(14)).unwrap();
-        assert!((lsf.to_vec::<f32>().unwrap()[lat_plane] - 2.75).abs() < 1e-4);
+        let lsf = apply_self_forcing(
+            &FlowWorldModel::new(lat_cfg, &mut Rng::seed(13)).unwrap(),
+            &lctx,
+            lchain.as_ref().unwrap(),
+            false,
+            &mut Rng::seed(14),
+        )
+        .unwrap();
+        assert!((lsf.to_vec::<f32>().unwrap()[256] - 2.75).abs() < 1e-4);
     }
 
     #[test]
     fn self_forcing_three_step_chain_feeds_previous_predictions_and_masks_boundaries() {
         type SpyCall = (usize, bool, Vec<Vec<f32>>, Vec<Vec<f32>>);
-        struct ShiftAddSpy {
-            cfg: WorldModelConfig,
-            delta: f32,
-            calls: Mutex<Vec<SpyCall>>,
-        }
+        struct ShiftAddSpy(WorldModelConfig, f32, Mutex<Vec<SpyCall>>);
         impl Module for ShiftAddSpy {}
         impl WorldModel for ShiftAddSpy {
             fn config(&self) -> &WorldModelConfig {
-                &self.cfg
+                &self.0
             }
             fn predict_velocity(
                 &self,
                 x_t: &Tensor,
-                context: &Tensor,
+                ctx: &Tensor,
                 _: &Tensor,
                 _: &Tensor,
-                action: &Tensor,
+                act: &Tensor,
             ) -> Result<VelocityOutput> {
                 let (b, c_z, h, w) = x_t.dims4()?;
-                let (l, plane) = (self.cfg.context_len, c_z * h * w);
-                let cv = context.to_vec::<f32>()?;
-                let ctx_slots = (0..b).map(|bi| (0..l).map(|s| cv[(bi * l + s) * plane]).collect()).collect();
-                let av = action.to_vec::<f32>()?;
+                let (l, plane) = (self.0.context_len, c_z * h * w);
+                let (cv, av) = (ctx.to_vec::<f32>()?, act.to_vec::<f32>()?);
                 let stride = av.len() / b;
+                let ctx_slots = (0..b).map(|bi| (0..l).map(|s| cv[(bi * l + s) * plane]).collect()).collect();
                 let act_slots = (0..b).map(|bi| av[bi * stride..(bi + 1) * stride].to_vec()).collect();
-                self.calls.lock().unwrap().push((b, is_grad_enabled(), ctx_slots, act_slots));
-                let target = context.narrow(1, c_z * (l - 1), c_z)?.add_scalar(self.delta)?;
+                self.2.lock().unwrap().push((b, is_grad_enabled(), ctx_slots, act_slots));
                 Ok(VelocityOutput {
-                    velocity: target.sub(x_t)?,
+                    velocity: ctx.narrow(1, c_z * (l - 1), c_z)?.add_scalar(self.1)?.sub(x_t)?,
                     reward: None,
                     done_logits: None,
                     memory_out: None,
@@ -689,7 +654,7 @@ mod tests {
             }
         }
 
-        let (l, k, t, steps, plane) = (4usize, 3usize, 8usize, 7usize, 3 * 64);
+        let (l, k, t, steps, plane) = (4usize, 3usize, 8usize, 7usize, 192usize);
         let frames: Vec<f32> = (0..3)
             .flat_map(|bi| {
                 (0..t)
@@ -699,52 +664,38 @@ mod tests {
         let batch = mk_batch(
             [3, t, 3, 8, 8],
             frames,
-            Vec::new(),
+            vec![],
             vec![0.25f32; 3 * steps * 2],
             2,
             vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
             vec![1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         );
-        let cfg =
-            WorldModelConfig::new(WorldScale::TinyTest, [8, 8], l, WorldActionConfig::Continuous { dim: 2 });
-        let ((_, ctx, act, _, _), chain) =
-            unpack_batch(&batch, &cfg, k, false, false, true, Device::Cpu).unwrap();
-        let chain = chain.unwrap();
-        assert_eq!(chain.masks, vec![vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0], vec![1.0, 1.0, 1.0]]);
+        let cfg = cfg_of(8, l, WorldActionConfig::Continuous { dim: 2 });
+        let run = |b: &SequenceBatch| {
+            let ((_, ctx, act, _, _), chain) =
+                unpack_batch(b, &cfg, k, false, false, true, Device::Cpu).unwrap();
+            let chain = chain.unwrap();
+            let spy = ShiftAddSpy(cfg.clone(), 0.1, Mutex::new(Vec::new()));
+            let sf_ctx = apply_self_forcing(&spy, &ctx, &chain, false, &mut Rng::seed(21)).unwrap();
+            (ctx, act, chain, sf_ctx, spy.2.into_inner().unwrap())
+        };
+        let (ctx, act, chain, sf_ctx, calls) = run(&batch);
+        assert_eq!(chain.masks, [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 1.0]]);
         assert_eq!(chain.reset_lanes, vec![vec![], vec![2], vec![]]);
-
-        let spy = ShiftAddSpy { cfg: cfg.clone(), delta: 0.1, calls: Mutex::new(Vec::new()) };
-        let sf_ctx = apply_self_forcing(&spy, &ctx, &chain, false, &mut Rng::seed(21)).unwrap();
-        let calls = spy.calls.lock().unwrap().clone();
         assert_eq!(
             calls.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(),
-            vec![(1, false), (1, false), (3, false)]
+            [(1, false), (1, false), (3, false)]
         );
-
-        let f2_5 = -0.5 + 0.4 + 0.25;
-        assert!(calls[2].2[2].iter().all(|&v| (v - f2_5).abs() < 1e-6));
-        assert_eq!(calls[2].3[2], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 1.0]);
+        assert!(calls[2].2[2].iter().all(|&v| (v - 0.15).abs() < 1e-6));
+        assert_eq!(calls[2].3[2], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 1.0]);
         let (orig, got) = (ctx.to_vec::<f32>().unwrap(), sf_ctx.to_vec::<f32>().unwrap());
-        let f0_3 = -0.5 + 0.15;
-        assert!(
-            (got[0] - orig[0]).abs() < 1e-6
-                && (got[plane] - (f0_3 + 0.1)).abs() < 1e-5
-                && (got[2 * plane] - (f0_3 + 0.2)).abs() < 1e-5
-                && (got[3 * plane] - (f0_3 + 0.3)).abs() < 1e-5
-        );
+        assert!((got[0] - orig[0]).abs() < 1e-6);
+        assert!((1..4).all(|s| (got[s * plane] - (-0.35 + 0.1 * s as f32)).abs() < 1e-5));
 
-        // Pre-reset isolation: mutating pre-reset frames/actions on lane 2 leaves k=2 and sf_ctx identical.
         let mut perturbed = batch;
-        for fi in 0..5 {
-            perturbed.frames[(2 * t + fi) * plane..(2 * t + fi + 1) * plane].fill(-0.99);
-        }
+        perturbed.frames[2 * t * plane..(2 * t + 5) * plane].fill(-0.99);
         perturbed.actions_continuous[2 * steps * 2..2 * steps * 2 + 10].fill(-0.77);
-        let ((_, ctx_p, act_p, _, _), chain_p) =
-            unpack_batch(&perturbed, &cfg, k, false, false, true, Device::Cpu).unwrap();
-        let spy_p = ShiftAddSpy { cfg, delta: 0.1, calls: Mutex::new(Vec::new()) };
-        let sf_ctx_p =
-            apply_self_forcing(&spy_p, &ctx_p, chain_p.as_ref().unwrap(), false, &mut Rng::seed(21)).unwrap();
-        let calls_p = spy_p.calls.lock().unwrap();
+        let (_, act_p, _, sf_ctx_p, calls_p) = run(&perturbed);
         assert_eq!((&calls_p[2].2[2], &calls_p[2].3[2]), (&calls[2].2[2], &calls[2].3[2]));
         assert_eq!(act_p.to_vec::<f32>().unwrap(), act.to_vec::<f32>().unwrap());
         assert_eq!(&sf_ctx_p.to_vec::<f32>().unwrap()[2 * l * plane..], &got[2 * l * plane..]);

@@ -12,9 +12,8 @@ mod policy;
 
 use std::sync::OnceLock;
 
-use folo_core::{Tensor, no_grad, rng::Rng};
+use folo_core::rng::Rng;
 use folo_data::world::{Action, ActionSpace};
-use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig, OmniRolloutEngine, OmniScale,
     OmniWeightsMeta, TemporalDetectEngine, export_omni_f16, load_omni_weights_from_bytes,
@@ -30,14 +29,12 @@ use folo_wasm::{
     OmniRuntime, OmniStepOptions, OmniStepOutput, OmniTemporalOptions, OmniTemporalOutput, WorldActionValue,
     WorldPlanResult, WorldPlanStrategy, WorldPrecision,
 };
-use folo_world::{
-    OdeSolver, SampleConfig, WorldActionConfig, WorldVae, WorldVaeConfig, WorldVaeMeta,
-    write_world_vae_to_bytes,
-};
+use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldVaeConfig};
 
 pub(crate) use common::{
     assert_boxes_close_ordered, assert_boxes_valid_in_bounds, assert_opt_f32_close, assert_rgba_close,
-    detector_only_bytes, env_space, from_json, has_gpu, pattern_rgba, rgb_to_rgba,
+    block_on, build_vae_bytes, detector_only_bytes, env_space, fill_named, from_json, has_gpu, pattern_rgba,
+    perturb_named, rgb_to_rgba,
 };
 
 pub(crate) fn class_names() -> Vec<String> {
@@ -45,20 +42,12 @@ pub(crate) fn class_names() -> Vec<String> {
 }
 
 pub(crate) fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
-    let mut rng = Rng::seed(seed);
-    let _g = no_grad();
-    for (name, p) in model.named_parameters() {
-        if name.contains("spatial_proj.")
-            || name.contains("cond_fc2.")
-            || name.contains("out_conv.")
-            || name.contains("film.proj.")
-            || name.contains("fuse_out.")
-            || name.ends_with(".gamma")
-            || name.ends_with("cls.p3.out.bias")
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
-        }
-    }
+    perturb_named(
+        model,
+        seed,
+        0.2,
+        &["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj.", "fuse_out.", ".gamma", "cls.p3.out.bias"],
+    );
 }
 
 pub(crate) fn arena_space() -> ActionSpace {
@@ -115,13 +104,10 @@ pub(crate) fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
     static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
     P.get_or_init(|| {
         let space = env_space("arena", [128, 128], false);
-        let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.8);
-        let vae_bytes = write_world_vae_to_bytes(
-            &WorldVae::new(vae_cfg.clone(), &mut Rng::seed(41)).unwrap(),
-            &WorldVaeMeta::new(vae_cfg).unwrap(),
-            None,
-        )
-        .unwrap();
+        let vae_bytes = build_vae_bytes(
+            WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.8),
+            41,
+        );
         let cfg = OmniModelConfig::new(
             OmniScale::TinyTest,
             [128, 128],
@@ -138,7 +124,7 @@ pub(crate) fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
 }
 
 pub(crate) fn load_omni(bytes: &[u8], opts: OmniLoadOptions) -> OmniRuntime {
-    pollster::block_on(OmniRuntime::load_from_bytes(bytes, opts)).unwrap()
+    block_on(OmniRuntime::load_from_bytes(bytes, opts)).unwrap()
 }
 
 pub(crate) fn load_cpu(bytes: &[u8]) -> OmniRuntime {
@@ -156,11 +142,11 @@ pub(crate) fn detect_rt(
     h: u32,
     opts: DetectOptions,
 ) -> OmniDetectOutput {
-    pollster::block_on(rt.detect_rgba(rgba, w, h, opts)).unwrap()
+    block_on(rt.detect_rgba(rgba, w, h, opts)).unwrap()
 }
 
 pub(crate) fn step_rt(rt: &OmniRuntime, act: WorldActionValue, opts: OmniStepOptions) -> OmniStepOutput {
-    pollster::block_on(rt.step_async(act, opts)).unwrap()
+    block_on(rt.step_async(act, opts)).unwrap()
 }
 
 pub(crate) fn detect_next_rt(
@@ -171,7 +157,7 @@ pub(crate) fn detect_next_rt(
     act: Option<WorldActionValue>,
     opts: OmniTemporalOptions,
 ) -> OmniTemporalOutput {
-    pollster::block_on(rt.detect_next_rgba(rgba, w, h, act, opts)).unwrap()
+    block_on(rt.detect_next_rgba(rgba, w, h, act, opts)).unwrap()
 }
 
 pub(crate) fn anticipate_rt(
@@ -179,15 +165,15 @@ pub(crate) fn anticipate_rt(
     horizon: usize,
     opts: OmniAnticipateOptions,
 ) -> OmniAnticipateOutput {
-    pollster::block_on(rt.anticipate_passive_async(horizon, opts)).unwrap()
+    block_on(rt.anticipate_passive_async(horizon, opts)).unwrap()
 }
 
 pub(crate) fn plan_rt(rt: &OmniRuntime, opts: OmniPlanOptions) -> WorldPlanResult {
-    pollster::block_on(rt.plan(opts)).unwrap()
+    block_on(rt.plan(opts)).unwrap()
 }
 
 pub(crate) fn plan_step_rt(rt: &OmniRuntime, opts: OmniPlanOptions) -> OmniPlanAndStepOutput {
-    pollster::block_on(rt.plan_and_step(opts)).unwrap()
+    block_on(rt.plan_and_step(opts)).unwrap()
 }
 
 pub(crate) fn ref_temporal(
@@ -274,17 +260,17 @@ fn omni_load_f32_f16_latent_and_rejects_malformed() {
     // Malformed bytes & invalid options reject cleanly.
     let cpu_opts: OmniLoadOptions = from_json(r#"{"backend":"cpu"}"#);
     for bad in [Vec::new(), b"not a folo file".to_vec(), bytes[..24].to_vec(), detector_only_bytes()] {
-        assert!(pollster::block_on(OmniRuntime::load_from_bytes(&bad, cpu_opts.clone())).is_err());
+        assert!(block_on(OmniRuntime::load_from_bytes(&bad, cpu_opts.clone())).is_err());
     }
     for j in [r#"{"backend":"cpu","denoiseSteps":0}"#, r#"{"backend":"cpu","maxSnapshots":0}"#] {
-        assert!(pollster::block_on(OmniRuntime::load_from_bytes(&bytes, from_json(j))).is_err());
+        assert!(block_on(OmniRuntime::load_from_bytes(&bytes, from_json(j))).is_err());
     }
 
     // Latent model requires paired vae_bytes; pixel model rejects vae_bytes.
     let (lat_bytes, vae_bytes) = latent_omni_and_vae_bytes();
-    assert!(pollster::block_on(OmniRuntime::load_from_bytes(&lat_bytes, cpu_opts.clone())).is_err());
+    assert!(block_on(OmniRuntime::load_from_bytes(&lat_bytes, cpu_opts.clone())).is_err());
     let with_vae = |v| OmniLoadOptions { vae_bytes: Some(v), ..cpu_opts.clone() };
-    assert!(pollster::block_on(OmniRuntime::load_from_bytes(&bytes, with_vae(vae_bytes.clone()))).is_err());
+    assert!(block_on(OmniRuntime::load_from_bytes(&bytes, with_vae(vae_bytes.clone()))).is_err());
     let rt_lat = load_omni(&lat_bytes, with_vae(vae_bytes));
     assert!(rt_lat.info().latent_space && rt_lat.info().width == 128);
     assert_eq!(rt_lat.reset_rgba(&pattern_rgba(128, 128, 3), 128, 128, 9).unwrap().rgba.len(), 128 * 128 * 4);
@@ -334,18 +320,10 @@ fn omni_detect_step_snapshots_and_temporal_parity() {
         64,
         48,
     );
-    assert!(pollster::block_on(rt.detect_rgba(&[0u8; 16], 32, 32, DetectOptions::default())).is_err());
-
-    // detect_next_rgba before reset fails cleanly.
+    assert!(block_on(rt.detect_rgba(&[0u8; 16], 32, 32, DetectOptions::default())).is_err());
     assert!(
-        pollster::block_on(rt.detect_next_rgba(
-            &pattern_rgba(32, 32, 1),
-            32,
-            32,
-            None,
-            OmniTemporalOptions::default()
-        ))
-        .is_err()
+        block_on(rt.detect_next_rgba(&pattern_rgba(32, 32, 1), 32, 32, None, OmniTemporalOptions::default()))
+            .is_err()
     );
 
     // Reset env + step_async parity + O(1) fork/restore determinism + eviction.
@@ -406,19 +384,14 @@ fn omni_detect_step_snapshots_and_temporal_parity() {
     assert!(step_rt(&rt, WorldActionValue::Discrete(0), OmniStepOptions::default()).shadow_rgba.is_none());
 
     // Streaming temporal detection parity + sample config override non-persistence.
+    let dn = |r: &OmniRuntime, f: &[u8], a, o| detect_next_rt(r, f, 32, 32, a, o);
     let ref_rt = load_cpu(&bytes);
     let r_env = rt.reset_env("arena", 42).unwrap();
     ref_rt.reset_env("arena", 42).unwrap();
     let (f1, f2) = (pattern_rgba(32, 32, 13), pattern_rgba(32, 32, 29));
-    let t1 = detect_next_rt(
-        &rt,
-        &f1,
-        32,
-        32,
-        Some(WorldActionValue::Discrete(1)),
-        temporal_opts(0.01, true, FrameFitMode::Stretch),
-    );
-    let t2 = detect_next_rt(&rt, &f2, 32, 32, None, temporal_opts(0.01, false, FrameFitMode::Stretch));
+    let t1 =
+        dn(&rt, &f1, Some(WorldActionValue::Discrete(1)), temporal_opts(0.01, true, FrameFitMode::Stretch));
+    let t2 = dn(&rt, &f2, None, temporal_opts(0.01, false, FrameFitMode::Stretch));
     assert_eq!((t1.frame_index, t1.used_prior, t2.frame_index, t2.used_prior), (1, true, 2, false));
 
     let nms = NmsConfig { conf: 0.01, ..Default::default() };
@@ -437,29 +410,23 @@ fn omni_detect_step_snapshots_and_temporal_parity() {
     let heun_opts: OmniTemporalOptions = from_json(r#"{"conf":0.01,"solver":"heun","denoiseSteps":3}"#);
     let plain_opts: OmniTemporalOptions = from_json(r#"{"conf":0.01}"#);
     rt.reset_env("arena", 42).unwrap();
-    let heun = detect_next_rt(&rt, &f1, 32, 32, Some(WorldActionValue::Discrete(1)), heun_opts.clone());
+    let heun = dn(&rt, &f1, Some(WorldActionValue::Discrete(1)), heun_opts.clone());
     assert!(
         heun.reward != t1.reward
             || heun.done_prob != t1.done_prob
             || heun.anticipated_detections != t1.anticipated_detections
     );
     rt.reset_env("arena", 42).unwrap();
-    let a1 = detect_next_rt(&rt, &f1, 32, 32, Some(WorldActionValue::Discrete(1)), plain_opts.clone());
-    let b1 = detect_next_rt(&ref_rt, &f1, 32, 32, Some(WorldActionValue::Discrete(1)), plain_opts.clone());
-    assert_eq!((a1.detections, a1.reward, a1.done_prob), (b1.detections, b1.reward, b1.done_prob));
+    let pair = |f: &[u8], act: u32| {
+        let a = dn(&rt, f, Some(WorldActionValue::Discrete(act)), plain_opts.clone());
+        let b = dn(&ref_rt, f, Some(WorldActionValue::Discrete(act)), plain_opts.clone());
+        assert_eq!((a.detections, a.reward, a.done_prob), (b.detections, b.reward, b.done_prob));
+    };
+    pair(&f1, 1);
     assert!(
-        pollster::block_on(rt.detect_next_rgba(
-            &f2,
-            32,
-            32,
-            Some(WorldActionValue::Discrete(999)),
-            heun_opts
-        ))
-        .is_err()
+        block_on(rt.detect_next_rgba(&f2, 32, 32, Some(WorldActionValue::Discrete(999)), heun_opts)).is_err()
     );
-    let a2 = detect_next_rt(&rt, &f2, 32, 32, Some(WorldActionValue::Discrete(0)), plain_opts.clone());
-    let b2 = detect_next_rt(&ref_rt, &f2, 32, 32, Some(WorldActionValue::Discrete(0)), plain_opts);
-    assert_eq!((a2.detections, a2.reward, a2.done_prob), (b2.detections, b2.reward, b2.done_prob));
+    pair(&f2, 0);
 }
 
 #[test]
@@ -539,7 +506,7 @@ fn omni_objectives_continuous_and_gpu_parity() {
     assert_eq!((gpu.backend(), gpu.info().supports_planning), (Backend::Webgpu, true));
     let img = pattern_rgba(32, 32, 17);
     let bad = OmniTemporalOptions { denoise_steps: Some(0), ..Default::default() };
-    let err = pollster::block_on(gpu.detect_next_rgba(&img, 32, 32, None, bad)).err().unwrap();
+    let err = block_on(gpu.detect_next_rgba(&img, 32, 32, None, bad)).err().unwrap();
     assert_eq!(err, "detect_next_rgba: call reset_env or reset_rgba before calling detect_next_rgba");
 
     let d_opts: DetectOptions = from_json(r#"{"conf":0.01}"#);
@@ -585,16 +552,9 @@ fn p2_head_load_step_detect_and_anticipate() {
     let cfg = arena_cfg(space.size()).with_p2_head(true);
     let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(1131)).unwrap();
     perturb_zero_inits(&model, 1132);
-    {
-        let _g = no_grad();
-        for (name, p) in model.named_parameters() {
-            if (name.contains("detect_head.cls.p2.") || name.contains("detect_head.o2o.p2."))
-                && name.ends_with(".out.bias")
-            {
-                p.copy_from(&Tensor::full(p.dims(), 1.5)).unwrap();
-            }
-        }
-    }
+    fill_named(&model, 1.5, |n| {
+        (n.contains("detect_head.cls.p2.") || n.contains("detect_head.o2o.p2.")) && n.ends_with(".out.bias")
+    });
     let bytes = encode_omni(&model, cfg, Some(space));
 
     let rt = load_cpu(&bytes);

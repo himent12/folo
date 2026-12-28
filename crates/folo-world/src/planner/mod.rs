@@ -44,7 +44,7 @@ use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
-use self::beam::{BeamWarmStart, plan_beam};
+use self::beam::plan_beam;
 use self::cem::plan_sampling;
 use self::exhaustive::plan_exhaustive;
 
@@ -52,9 +52,13 @@ pub use self::scoring::{BranchScoreContext, BranchScorer, StepScore, TrajectoryA
 pub use self::value_bootstrap::ValueBootstrappedScorer;
 #[doc(hidden)]
 pub use self::{
-    beam::{branch_factor, expand_beam_actions},
-    cem::{DistState, DistWarmStart, SamplingResult, SamplingSearch},
+    beam::{
+        Beam, BeamWarmStart, branch_factor, expand_beam_actions, expand_for_beam, insert_chunked_beam,
+        prepare_in_place_step, prune_in_place_beams, sorted_indices_desc,
+    },
+    cem::{DistState, DistWarmStart, SamplingResult, SamplingSearch, finalize_plan_result},
     exhaustive::{best_branch, exhaustive_sequences},
+    scoring::{chunk_root_state, decode_done_logits_f64, decode_symlog_rewards, pad_actions_to_batch},
 };
 
 /// Planning algorithm executed by [`WorldPlanner`].
@@ -202,8 +206,7 @@ impl PlannerConfig {
 
     /// Set the continuous exploration standard deviation bounds `(init_std, min_std)`.
     pub fn with_std(mut self, init_std: f32, min_std: f32) -> Self {
-        self.init_std = init_std;
-        self.min_std = min_std;
+        (self.init_std, self.min_std) = (init_std, min_std);
         self
     }
 
@@ -347,25 +350,107 @@ pub struct PlanResult {
     pub imagined_steps: usize,
 }
 
+/// Persisted warm-start payload carried across receding-horizon planning calls.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
-enum WarmStartState {
+pub enum WarmStartState {
+    /// Nominal action sequence for beam search.
     Beam(BeamWarmStart),
+    /// Action-distribution parameters for CEM / MPPI sampling planners.
     Dist(DistWarmStart),
 }
 
 impl WarmStartState {
-    fn shift(&mut self, action_space: &ActionSpace) {
+    /// Shift the stored warm-start sequence forward by one macro-step.
+    pub fn shift(&mut self, action_space: &ActionSpace) {
         match self {
             Self::Beam(b) => b.shift(action_space),
             Self::Dist(d) => d.shift(action_space),
         }
     }
 
-    fn nominal_sequence(&self) -> Vec<Action> {
+    /// Return the nominal action sequence represented by this warm-start state.
+    pub fn nominal_sequence(&self) -> Vec<Action> {
         match self {
             Self::Beam(b) => b.nominal.clone(),
             Self::Dist(d) => d.nominal_sequence(),
         }
+    }
+}
+
+/// Shared receding-horizon warm-start & step counter state for [`WorldPlanner`] and async WebGPU planners.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct WarmStartTracker {
+    state: Option<WarmStartState>,
+    pending_shift: bool,
+    plan_step: u64,
+}
+
+impl WarmStartTracker {
+    /// Clear warm-start state and reset the planning step counter to zero.
+    pub fn reset(&mut self) {
+        self.state = None;
+        self.pending_shift = false;
+        self.plan_step = 0;
+    }
+
+    /// Advance the warm-start state by one executed step and increment the step counter.
+    pub fn advance(&mut self, action_space: &ActionSpace) {
+        if let Some(ref mut ws) = self.state {
+            ws.shift(action_space);
+        }
+        self.pending_shift = false;
+        self.plan_step = self.plan_step.wrapping_add(1);
+    }
+
+    /// Return the current warm-start nominal action sequence, if initialized.
+    pub fn nominal_sequence(&self) -> Option<Vec<Action>> {
+        self.state.as_ref().map(WarmStartState::nominal_sequence)
+    }
+
+    /// Return the step counter that will be used for the next planning call.
+    pub fn effective_step(&self, warm_start: bool) -> u64 {
+        if warm_start && self.pending_shift { self.plan_step.wrapping_add(1) } else { self.plan_step }
+    }
+
+    /// Whether switching from `old` to `new` planner config invalidates cached warm-start state.
+    pub fn should_reset(old: &PlannerConfig, new: &PlannerConfig, include_seed: bool) -> bool {
+        new.kind != old.kind
+            || new.horizon != old.horizon
+            || new.action_repeat != old.action_repeat
+            || (include_seed && new.seed != old.seed)
+            || !new.warm_start
+    }
+
+    /// Prepare `(effective_step, shifted_warm_start, rng)` for a planning call without mutating self.
+    pub fn prepare(
+        &self,
+        config: &PlannerConfig,
+        action_space: &ActionSpace,
+    ) -> (u64, Option<WarmStartState>, Rng) {
+        let will_shift = config.warm_start && self.pending_shift;
+        let effective_step = self.effective_step(config.warm_start);
+        let shifted = config
+            .warm_start
+            .then(|| {
+                self.state.clone().map(|mut ws| {
+                    if will_shift {
+                        ws.shift(action_space);
+                    }
+                    ws
+                })
+            })
+            .flatten();
+        let rng = Rng::seed(mix_seed(&[config.seed, effective_step, 0x4D50_4352]));
+        (effective_step, shifted, rng)
+    }
+
+    /// Commit the completed planning step and resulting warm-start state.
+    pub fn commit(&mut self, config: &PlannerConfig, effective_step: u64, next: Option<WarmStartState>) {
+        self.plan_step = effective_step;
+        self.state = if config.warm_start { next } else { None };
+        self.pending_shift = self.state.is_some();
     }
 }
 
@@ -380,9 +465,7 @@ pub struct WorldPlanner<W: WorldModel> {
     engine: BatchedRolloutEngine<W>,
     action_space: ActionSpace,
     config: PlannerConfig,
-    warm_start: Option<WarmStartState>,
-    warm_start_pending_shift: bool,
-    plan_step: u64,
+    ws: WarmStartTracker,
 }
 
 impl<W: WorldModel> WorldPlanner<W> {
@@ -419,14 +502,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         config.validate(&action_space)?;
         validate_action_space_matches_model(&action_space, &engine.model().config().action)?;
         engine.set_noise_mode(config.noise_mode);
-        Ok(Self {
-            engine,
-            action_space,
-            config,
-            warm_start: None,
-            warm_start_pending_shift: false,
-            plan_step: 0,
-        })
+        Ok(Self { engine, action_space, config, ws: WarmStartTracker::default() })
     }
 
     /// Borrow the underlying [`BatchedRolloutEngine`].
@@ -453,14 +529,11 @@ impl<W: WorldModel> WorldPlanner<W> {
     /// incompatible warm-start state if `kind`, `horizon`, `action_repeat`, or `warm_start` changed.
     pub fn set_config(&mut self, config: PlannerConfig) -> Result<()> {
         config.validate(&self.action_space)?;
-        let reset_ws = config.kind != self.config.kind
-            || config.horizon != self.config.horizon
-            || config.action_repeat != self.config.action_repeat
-            || !config.warm_start;
+        let reset_ws = WarmStartTracker::should_reset(&self.config, &config, false);
         self.engine.set_noise_mode(config.noise_mode);
         self.config = config;
         if reset_ws {
-            self.reset_warm_start();
+            self.ws.reset();
         }
         Ok(())
     }
@@ -472,9 +545,7 @@ impl<W: WorldModel> WorldPlanner<W> {
 
     /// Clear any cached receding-horizon warm-start distribution and reset the internal step counter.
     pub fn reset_warm_start(&mut self) {
-        self.warm_start = None;
-        self.warm_start_pending_shift = false;
-        self.plan_step = 0;
+        self.ws.reset();
     }
 
     /// Explicitly shift the cached warm-start plan forward by one macro-step (`step t <- step t+1`,
@@ -483,23 +554,19 @@ impl<W: WorldModel> WorldPlanner<W> {
     /// Consecutive `plan_from_*` calls also shift automatically when `PlannerConfig::warm_start` is
     /// `true`, without double-shifting if `advance_warm_start()` was already called explicitly.
     pub fn advance_warm_start(&mut self) {
-        if let Some(ref mut ws) = self.warm_start {
-            ws.shift(&self.action_space);
-        }
-        self.warm_start_pending_shift = false;
-        self.plan_step = self.plan_step.wrapping_add(1);
+        self.ws.advance(&self.action_space);
     }
 
     /// Inspect the current warm-start nominal action sequence, if any.
     pub fn warm_start_sequence(&self) -> Option<Vec<Action>> {
-        self.warm_start.as_ref().map(WarmStartState::nominal_sequence)
+        self.ws.nominal_sequence()
     }
 
     /// Plan from a single-stream [`RolloutState`] (carrying forward its context frames, action
     /// history, optional recurrent spatial memory, and Philox RNG stream with zero pixel
     /// re-encoding). Transactional on error.
     pub fn plan_from_state(&mut self, state: &RolloutState) -> Result<PlanResult> {
-        self.plan_from_state_inner(state, None)
+        self.plan_after_reset(|this| this.engine.reset_from_rollout_state(state), None)
     }
 
     /// Plan from a single-stream [`RolloutState`] using a custom [`BranchScorer`] callback/closure.
@@ -509,19 +576,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         state: &RolloutState,
         scorer: &mut S,
     ) -> Result<PlanResult> {
-        self.plan_from_state_inner(state, Some(scorer))
-    }
-
-    fn plan_from_state_inner<'a>(
-        &mut self,
-        state: &RolloutState,
-        scorer: Option<&mut (dyn BranchScorer + 'a)>,
-    ) -> Result<PlanResult> {
-        self.run_transactional(|this| {
-            this.engine.reset_from_rollout_state(state)?;
-            let root_state = this.engine.fork_state();
-            this.plan_from_batched_root(&root_state, scorer)
-        })
+        self.plan_after_reset(|this| this.engine.reset_from_rollout_state(state), Some(scorer))
     }
 
     /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
@@ -538,7 +593,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         frames: &[Image],
         context_actions: &[Action],
     ) -> Result<PlanResult> {
-        self.plan_from_context_frames_inner(frames, context_actions, None)
+        self.plan_after_reset(|this| this.reset_frames_seeded(frames, context_actions), None)
     }
 
     /// Plan from recent RGB context [`Image`]s and `context_actions` with a custom [`BranchScorer`]
@@ -549,39 +604,30 @@ impl<W: WorldModel> WorldPlanner<W> {
         context_actions: &[Action],
         scorer: &mut S,
     ) -> Result<PlanResult> {
-        self.plan_from_context_frames_inner(frames, context_actions, Some(scorer))
+        self.plan_after_reset(|this| this.reset_frames_seeded(frames, context_actions), Some(scorer))
     }
 
-    fn plan_from_context_frames_inner<'a>(
+    fn reset_frames_seeded(&mut self, frames: &[Image], context_actions: &[Action]) -> Result<()> {
+        let rollout_seed =
+            mix_seed(&[self.config.seed, self.ws.effective_step(self.config.warm_start), 0x504C_414E]);
+        self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))
+    }
+
+    fn plan_after_reset<'a>(
         &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
+        reset: impl FnOnce(&mut Self) -> Result<()>,
         scorer: Option<&mut (dyn BranchScorer + 'a)>,
     ) -> Result<PlanResult> {
-        self.run_transactional(|this| {
-            let step_idx = this.effective_plan_step();
-            let rollout_seed = mix_seed(&[this.config.seed, step_idx, 0x504C_414E]);
-            this.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
-            let root_state = this.engine.fork_state();
-            this.plan_from_batched_root(&root_state, scorer)
-        })
-    }
-
-    fn run_transactional<F: FnOnce(&mut Self) -> Result<PlanResult>>(&mut self, f: F) -> Result<PlanResult> {
         let prev_engine = self.engine.fork_state();
-        let res = f(self);
+        let res = (|| {
+            reset(self)?;
+            let root_state = self.engine.fork_state();
+            self.plan_from_batched_root(&root_state, scorer)
+        })();
         if res.is_err() {
             let _ = self.engine.restore_state(prev_engine);
         }
         res
-    }
-
-    fn effective_plan_step(&self) -> u64 {
-        if self.config.warm_start && self.warm_start_pending_shift {
-            self.plan_step.wrapping_add(1)
-        } else {
-            self.plan_step
-        }
     }
 
     fn plan_from_batched_root<'a>(
@@ -594,19 +640,7 @@ impl<W: WorldModel> WorldPlanner<W> {
             let mcfg = model.config();
             s.validate_for_rollout(mcfg.latent_channels, mcfg.context_len, model.device(), &self.config)?;
         }
-        let will_shift = self.config.warm_start && self.warm_start_pending_shift;
-        let effective_step = self.effective_plan_step();
-        let shifted_ws = if self.config.warm_start {
-            self.warm_start.clone().map(|mut ws| {
-                if will_shift {
-                    ws.shift(&self.action_space);
-                }
-                ws
-            })
-        } else {
-            None
-        };
-        let mut rng = Rng::seed(mix_seed(&[self.config.seed, effective_step, 0x4D50_4352]));
+        let (effective_step, shifted_ws, mut rng) = self.ws.prepare(&self.config, &self.action_space);
 
         let (result, next_ws) = match self.config.kind {
             PlannerKind::Exhaustive => (
@@ -647,14 +681,7 @@ impl<W: WorldModel> WorldPlanner<W> {
             }
         };
 
-        self.plan_step = effective_step;
-        if self.config.warm_start {
-            self.warm_start = next_ws;
-            self.warm_start_pending_shift = self.warm_start.is_some();
-        } else {
-            self.warm_start = None;
-            self.warm_start_pending_shift = false;
-        }
+        self.ws.commit(&self.config, effective_step, next_ws);
         Ok(result)
     }
 }
@@ -672,11 +699,7 @@ pub(crate) fn validate_action_space_matches_model(
 }
 
 pub(crate) fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {
-    let mut acc = 1usize;
-    for _ in 0..exp {
-        acc = acc.checked_mul(base)?;
-    }
-    Some(acc)
+    (0..exp).try_fold(1usize, |acc, _| acc.checked_mul(base))
 }
 
 #[inline]

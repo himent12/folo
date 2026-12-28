@@ -469,17 +469,9 @@ impl BatchedRolloutCore {
                 );
                 (false, ensure_tight_dense(&z0)?)
             } else {
-                let tile_z0 = !cfg.deterministic_init
-                    && matches!(self.noise_mode, BatchedNoiseMode::Shared)
-                    && batch_size > 1;
-                let noise_b =
-                    if !cfg.deterministic_init && matches!(self.noise_mode, BatchedNoiseMode::Shared) {
-                        1
-                    } else {
-                        batch_size
-                    };
+                let shared = !cfg.deterministic_init && matches!(self.noise_mode, BatchedNoiseMode::Shared);
                 let z0_input = sample_step_z0(
-                    noise_b,
+                    if shared { 1 } else { batch_size },
                     c_z,
                     h,
                     w,
@@ -489,7 +481,7 @@ impl BatchedRolloutCore {
                     self.dtype(),
                     self.device(),
                 )?;
-                (tile_z0, z0_input)
+                (shared && batch_size > 1, z0_input)
             };
 
             let out = self.runner.step(

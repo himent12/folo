@@ -9,48 +9,11 @@ pub(crate) fn is_int_in_range(f: f64, min: f64, max: f64, inclusive_max: bool) -
     f.is_finite() && f >= min && upper_ok && f.fract() == 0.0
 }
 
-fn is_world_plan_key(name: &str) -> bool {
-    matches!(
-        name,
-        "strategy"
-            | "horizon"
-            | "branches"
-            | "numSamples"
-            | "budget"
-            | "beamWidth"
-            | "iterations"
-            | "elites"
-            | "numElites"
-            | "temperature"
-            | "discount"
-            | "terminalPenalty"
-            | "survivalWeighting"
-            | "warmStart"
-            | "actionRepeat"
-            | "initStd"
-            | "minStd"
-            | "momentum"
-            | "noiseMode"
-            | "seed"
-            | "solver"
-            | "denoiseSteps"
-            | "cfgScale"
-    )
-}
+const WORLD_PLAN_KEYS: &str = "strategy horizon branches numSamples budget beamWidth iterations elites numElites temperature discount terminalPenalty survivalWeighting warmStart actionRepeat initStd minStd momentum noiseMode seed solver denoiseSteps cfgScale";
+const OMNI_PLAN_EXTRA_KEYS: &str = "objectives conf iou maxDet valueWeight policyPriorFraction policyPriorWeight fastFuturePrior fastFutureRlFeatures";
 
-fn is_omni_plan_extra_key(name: &str) -> bool {
-    matches!(
-        name,
-        "objectives"
-            | "conf"
-            | "iou"
-            | "maxDet"
-            | "valueWeight"
-            | "policyPriorFraction"
-            | "policyPriorWeight"
-            | "fastFuturePrior"
-            | "fastFutureRlFeatures"
-    )
+fn has_key(keys: &str, name: &str) -> bool {
+    keys.split(' ').any(|k| k == name)
 }
 
 pub(crate) fn reject_omitted_js_field(
@@ -62,13 +25,14 @@ pub(crate) fn reject_omitted_js_field(
         return Err(format!("invalid options: perClassConf[{name}] must be a finite number in [0, 1]"));
     }
     if parent_path.is_empty() && !prop_is_undefined {
-        if name == "perClassConf" {
-            return Err(
-                "invalid options: perClassConf must be an object mapping class IDs to thresholds".into()
-            );
-        }
-        if name == "fitMode" {
-            return Err("invalid options: fitMode must be \"stretch\" or \"letterbox\"".into());
+        match name {
+            "perClassConf" => {
+                return Err(
+                    "invalid options: perClassConf must be an object mapping class IDs to thresholds".into(),
+                );
+            }
+            "fitMode" => return Err("invalid options: fitMode must be \"stretch\" or \"letterbox\"".into()),
+            _ => {}
         }
     }
     Ok(())
@@ -87,11 +51,11 @@ fn reject_omitted_if(
 }
 
 pub(crate) fn reject_omitted_world_plan_field(p: &str, n: &str, u: bool) -> Result<(), String> {
-    reject_omitted_if(p, n, u, is_world_plan_key(n))
+    reject_omitted_if(p, n, u, has_key(WORLD_PLAN_KEYS, n))
 }
 
 pub(crate) fn reject_omitted_omni_plan_field(p: &str, n: &str, u: bool) -> Result<(), String> {
-    reject_omitted_if(p, n, u, is_world_plan_key(n) || is_omni_plan_extra_key(n))
+    reject_omitted_if(p, n, u, has_key(WORLD_PLAN_KEYS, n) || has_key(OMNI_PLAN_EXTRA_KEYS, n))
 }
 
 fn map_f64(map: &Map<String, Value>, key: &str) -> Option<f64> {
@@ -126,11 +90,17 @@ pub(crate) fn check_bounded_int(map: &Map<String, Value>, key: &str, max: usize)
     check_f64_int(map, key, 1.0, max as f64, true, format_args!("an integer in 1..={max}"))
 }
 
-fn check_pos_f32_val(f: f64, name: &str) -> Result<(), String> {
-    if !f.is_finite() || f <= 0.0 || (f as f32) <= 0.0 || !(f as f32).is_finite() {
-        return Err(format!("invalid options: {name} must be finite and > 0, got {f}"));
-    }
-    Ok(())
+fn ok_pos_f32(f: f64) -> bool {
+    f.is_finite() && f > 0.0 && (f as f32) > 0.0 && (f as f32).is_finite()
+}
+fn ok_unit(f: f64) -> bool {
+    f.is_finite() && (0.0..=1.0).contains(&f)
+}
+fn ok_half_open(f: f64) -> bool {
+    f.is_finite() && (0.0..1.0).contains(&f) && (f as f32) < 1.0
+}
+fn ok_nonneg_f32(f: f64) -> bool {
+    f.is_finite() && f >= 0.0 && (f as f32).is_finite()
 }
 
 fn check_keys(
@@ -149,16 +119,6 @@ fn check_keys(
     Ok(())
 }
 
-fn ok_unit(f: f64) -> bool {
-    f.is_finite() && (0.0..=1.0).contains(&f)
-}
-fn ok_half_open(f: f64) -> bool {
-    f.is_finite() && (0.0..1.0).contains(&f) && (f as f32) < 1.0
-}
-fn ok_nonneg_f32(f: f64) -> bool {
-    f.is_finite() && f >= 0.0 && (f as f32).is_finite()
-}
-
 pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(), String> {
     check_keys(
         map,
@@ -169,8 +129,9 @@ pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(),
     check_keys(map, &["overlap", "overlapX", "overlapY", "iouAlpha"], ok_half_open, "finite and in [0, 1)")?;
     if let Some(sigma) =
         map.get("nmsKind").and_then(Value::as_object).and_then(|o| o.get("sigma")).and_then(Value::as_f64)
+        && !ok_pos_f32(sigma)
     {
-        check_pos_f32_val(sigma, "nmsKind.sigma")?;
+        return Err(format!("invalid options: nmsKind.sigma must be finite and > 0, got {sigma}"));
     }
     check_keys(map, &["budgetMs"], |f| f.is_finite() && f > 0.0, "finite and > 0")?;
     let max_wu = folo_vision::preset::MAX_PROFILE_WARMUP;
@@ -264,11 +225,7 @@ pub(crate) fn validate_world_plan_option_ranges(map: &Map<String, Value>) -> Res
         "finite and in (0, 1]",
     )?;
     check_keys(map, &["momentum"], ok_half_open, "finite and in [0, 1)")?;
-    for key in ["temperature", "initStd", "minStd"] {
-        if let Some(f) = map_f64(map, key) {
-            check_pos_f32_val(f, key)?;
-        }
-    }
+    check_keys(map, &["temperature", "initStd", "minStd"], ok_pos_f32, "finite and > 0")?;
     check_keys(
         map,
         &["terminalPenalty", "cfgScale", "valueWeight", "policyPriorWeight"],

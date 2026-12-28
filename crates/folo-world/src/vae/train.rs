@@ -174,23 +174,23 @@ impl WorldVaeTrainer {
     ) -> Result<Self> {
         cfg.validate()?;
         let train_frames = collect_frame_indices(train_ds.as_ref())?;
-        let train_cache = if cfg.cache_ram {
-            Some(WorldRamCache::new_frames(train_ds.clone(), cfg.image_size, ResizeMode::default())?)
-        } else {
-            None
-        };
+        let train_cache = cfg
+            .cache_ram
+            .then(|| WorldRamCache::new_frames(train_ds.clone(), cfg.image_size, ResizeMode::default()))
+            .transpose()?;
         let steps_per_epoch = train_frames.len().div_ceil(cfg.batch_size).max(1) as u64;
 
         let mut init_rng = Rng::seed(folo_data::mix_seed(&[cfg.seed, 0x5641_4501]));
         let mut model = WorldVae::new(cfg.vae.clone(), &mut init_rng)?;
         prepare_train_model(&mut model, cfg.device)?;
 
-        let ema = if cfg.use_ema {
-            let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
-            Some(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
-        } else {
-            None
-        };
+        let ema = cfg
+            .use_ema
+            .then(|| {
+                let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
+                Ok::<_, crate::error::WorldError>(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
+            })
+            .transpose()?;
 
         let optimizer = init_adamw(&model, cfg.lr0, cfg.weight_decay)?;
         let schedule = build_wsd_schedule(
@@ -320,6 +320,17 @@ impl WorldVaeTrainer {
         Ok(scale)
     }
 
+    fn load_train_chunk(&self, chunk_idx: &[usize]) -> Result<Tensor> {
+        let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect();
+        load_frame_batch(
+            self.train_ds.as_ref(),
+            self.train_cache.as_ref(),
+            &coords,
+            self.cfg.image_size,
+            self.cfg.device,
+        )
+    }
+
     /// Estimate `(1.0 / global_std(mu)).clamp(0.05, 20.0)` over a deterministic shuffled sample of
     /// `self.train_frames` (capped to `cfg.calibrate_max_batches` when `> 0`) in `no_grad`, `F32`.
     fn estimate_latent_scale(&self, model: &WorldVae, check_stop: bool) -> Result<ScaleEstimate> {
@@ -336,16 +347,8 @@ impl WorldVaeTrainer {
                 if check_stop && self.is_stopped() {
                     return Ok(ScaleEstimate::Stopped);
                 }
-                let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect();
-                let frames = load_frame_batch(
-                    self.train_ds.as_ref(),
-                    self.train_cache.as_ref(),
-                    &coords,
-                    self.cfg.image_size,
-                    self.cfg.device,
-                )?;
-                let vals = tensor_to_cpu_f32(&model.encode_dist(&frames)?.0)?;
-                if !stats.add(&vals) {
+                let frames = self.load_train_chunk(chunk_idx)?;
+                if !stats.add(&tensor_to_cpu_f32(&model.encode_dist(&frames)?.0)?) {
                     return Ok(ScaleEstimate::Unchanged);
                 }
             }
@@ -392,19 +395,12 @@ impl WorldVaeTrainer {
             std::fs::create_dir_all(dir.join("weights"))?;
         }
 
-        let mut initial_loss = None;
-        let mut initial_psnr = None;
-        let mut final_loss = 0.0f32;
-        let mut final_psnr = 0.0f32;
-        let mut best_val_psnr: Option<f32> = None;
-        let mut best_fitness: Option<f64> = None;
-        let mut best_from_val = false;
-        let mut best_epoch: Option<u32> = None;
-        let mut last_metrics: Option<serde_json::Value> = None;
-        let mut best_metrics: Option<serde_json::Value> = None;
-        let mut epochs_done = 0u32;
-        let mut stopped = false;
-
+        let (mut initial_loss, mut initial_psnr) = (None, None);
+        let (mut final_loss, mut final_psnr) = (0.0f32, 0.0f32);
+        let (mut best_val_psnr, mut best_fitness, mut best_from_val, mut best_epoch) =
+            (None, None, false, None);
+        let (mut last_metrics, mut best_metrics) = (None, None);
+        let (mut epochs_done, mut stopped) = (0u32, false);
         let mut order: Vec<usize> = (0..self.train_frames.len()).collect();
 
         for epoch in 0..self.cfg.epochs {
@@ -418,10 +414,7 @@ impl WorldVaeTrainer {
                 &mut order,
                 &mut Rng::seed(folo_data::mix_seed(&[self.cfg.seed, epoch as u64, 0x5641_4503])),
             );
-            let mut sum_loss = 0.0f64;
-            let mut sum_rank_loss = 0.0f64;
-            let mut sum_mse = 0.0f64;
-            let mut samples = 0u64;
+            let (mut sum_loss, mut sum_rank_loss, mut sum_mse, mut samples) = (0.0f64, 0.0f64, 0.0f64, 0u64);
             let mut epoch_loss_cfg = self.cfg.loss.clone();
             epoch_loss_cfg.kl_weight = self.cfg.effective_kl_weight(epoch);
             let delta_kl_w = (self.cfg.loss.kl_weight as f64) - (epoch_loss_cfg.kl_weight as f64);
@@ -431,23 +424,13 @@ impl WorldVaeTrainer {
                     stopped = true;
                     break;
                 }
-                let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect();
-                let b = coords.len();
-                let frames = load_frame_batch(
-                    self.train_ds.as_ref(),
-                    self.train_cache.as_ref(),
-                    &coords,
-                    self.cfg.image_size,
-                    self.cfg.device,
-                )?;
+                let b = chunk_idx.len();
+                let frames = self.load_train_chunk(chunk_idx)?;
                 let loss = self.step_batch(&frames, &epoch_loss_cfg)?;
-                let batch_rank_loss = if delta_kl_w != 0.0 {
-                    (loss.total_value as f64) + delta_kl_w * (loss.kl as f64)
-                } else {
-                    loss.total_value as f64
-                };
+                let rank = (loss.total_value as f64)
+                    + if delta_kl_w != 0.0 { delta_kl_w * (loss.kl as f64) } else { 0.0 };
                 sum_loss += (loss.total_value as f64) * (b as f64);
-                sum_rank_loss += batch_rank_loss * (b as f64);
+                sum_rank_loss += rank * (b as f64);
                 sum_mse += (loss.mse as f64) * (b as f64);
                 samples += b as u64;
             }
@@ -528,16 +511,14 @@ impl WorldVaeTrainer {
 
         let mut latent_scale = self.ema_model().unwrap_or(&self.model).config().latent_scale;
         if !stopped && epochs_done > 0 && self.cfg.calibrate_latent_scale {
-            if self.is_stopped() {
-                stopped = true;
+            let (cal_scale, cal_stopped) = if self.is_stopped() {
+                (latent_scale, true)
             } else {
-                let (cal_scale, cal_stopped) =
-                    self.finalize_calibrated_weights(epochs_done, best_epoch, last_metrics, best_metrics)?;
-                if cal_stopped {
-                    stopped = true;
-                } else {
-                    latent_scale = cal_scale;
-                }
+                self.finalize_calibrated_weights(epochs_done, best_epoch, last_metrics, best_metrics)?
+            };
+            stopped = cal_stopped;
+            if !cal_stopped {
+                latent_scale = cal_scale;
             }
         }
 
@@ -672,13 +653,7 @@ fn with_latent_scale_metric(metrics: Option<serde_json::Value>, scale: f32) -> O
 }
 
 fn collect_frame_indices(ds: &dyn WorldDataset) -> Result<Vec<(usize, usize)>> {
-    let mut coords = Vec::new();
-    for ep in 0..ds.len() {
-        let len = ds.episode_len(ep);
-        for f in 0..len {
-            coords.push((ep, f));
-        }
-    }
+    let coords: Vec<_> = (0..ds.len()).flat_map(|ep| (0..ds.episode_len(ep)).map(move |f| (ep, f))).collect();
     invalid_if!(coords.is_empty(), "WorldVaeTrainer: dataset contains no frames");
     Ok(coords)
 }

@@ -115,8 +115,9 @@ impl WorldTrainer {
             got_sched.epochs
         );
 
-        match (self.cfg.amp, resumed.scaler) {
-            (true, Some(sc)) => self.scaler = Some(sc),
+        self.scaler = match (self.cfg.amp, resumed.scaler) {
+            (true, Some(sc)) => Some(sc),
+            (false, None) => None,
             (true, None) => {
                 return Err(WorldError::Invalid(
                     "checkpoint was saved with amp=true but is missing folo.amp scaler state".into(),
@@ -127,8 +128,7 @@ impl WorldTrainer {
                     "checkpoint contains folo.amp scaler state and cannot be resumed with amp=false".into(),
                 ));
             }
-            (false, None) => self.scaler = None,
-        }
+        };
         invalid_if!(
             !resumed.resumed.rng.streams.contains_key("flow"),
             "checkpoint folo.rng is missing required `flow` stream"
@@ -183,28 +183,28 @@ impl WorldTrainer {
         let mut train_json = serde_json::to_value(&self.cfg)
             .map_err(|e| WorldError::Invalid(format!("serialising train config: {e}")))?;
         if let Some(obj) = train_json.as_object_mut() {
-            obj.insert("bptt_self_forcing".into(), serde_json::Value::from(self.bptt_self_forcing));
+            obj.insert("bptt_self_forcing".into(), self.bptt_self_forcing.into());
             if let Some(ref vae) = self.vae {
-                let fp = vae_fingerprint(vae)?;
-                obj.insert("vae_fingerprint".into(), serde_json::Value::from(fp));
+                obj.insert("vae_fingerprint".into(), vae_fingerprint(vae)?.into());
             }
         }
-        let ema_ref = self.ema.as_ref().map(|e| e as &dyn EmaState);
-        let parts = WorldCheckpointParts {
-            model: &self.model,
-            meta: &self.meta,
-            ema: ema_ref,
-            optimizer: self.optimizer.as_ref(),
-            schedule: &self.schedule,
-            scaler: self.scaler.as_ref(),
-            rng: &self.rng,
-            epoch,
-            best: self.best,
-            best_from_val: self.best_from_val,
-            train_config: &train_json,
-            metrics: None,
-        };
-        save_world_checkpoint(path, &parts)
+        save_world_checkpoint(
+            path,
+            &WorldCheckpointParts {
+                model: &self.model,
+                meta: &self.meta,
+                ema: self.ema.as_ref().map(|e| e as &dyn EmaState),
+                optimizer: self.optimizer.as_ref(),
+                schedule: &self.schedule,
+                scaler: self.scaler.as_ref(),
+                rng: &self.rng,
+                epoch,
+                best: self.best,
+                best_from_val: self.best_from_val,
+                train_config: &train_json,
+                metrics: None,
+            },
+        )
     }
 
     /// Save inference weights (`folo.kind = "weights"`) from either EMA (if enabled and requested) or live.

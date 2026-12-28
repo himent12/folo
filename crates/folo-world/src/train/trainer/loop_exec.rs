@@ -361,7 +361,6 @@ impl WorldTrainer {
     }
 
     fn run_validation(&self) -> Result<crate::eval::WorldEvalResult> {
-        let val_ds = self.val_ds.as_ref().expect("checked");
         let eval_model = self.clone_eval_model()?;
         let eval_cfg = WorldEvalConfig {
             sample: self.cfg.sample,
@@ -376,34 +375,24 @@ impl WorldTrainer {
         if let Some(ref vae) = self.vae {
             let eval_vae = vae.clone_weights()?;
             eval_vae.eval();
-            eval_dataset_with_model(
-                LatentFlowWorldModel::new(eval_model, eval_vae)?,
-                self.cfg.sample,
-                self.cfg.seed ^ 0xE7A1,
-                val_ds.as_ref(),
-                &eval_cfg,
-            )
+            self.eval_val_model(LatentFlowWorldModel::new(eval_model, eval_vae)?, &eval_cfg)
         } else {
-            eval_dataset_with_model(
-                eval_model,
-                self.cfg.sample,
-                self.cfg.seed ^ 0xE7A1,
-                val_ds.as_ref(),
-                &eval_cfg,
-            )
+            self.eval_val_model(eval_model, &eval_cfg)
         }
     }
-}
 
-fn eval_dataset_with_model<W: crate::model::WorldModel>(
-    model: W,
-    sample: crate::sampler::SampleConfig,
-    seed: u64,
-    val_ds: &dyn folo_data::world::WorldDataset,
-    eval_cfg: &WorldEvalConfig,
-) -> Result<crate::eval::WorldEvalResult> {
-    let mut engine = RolloutEngine::new(model, sample, seed)?;
-    WorldEvaluator::evaluate_dataset(&mut engine, val_ds, eval_cfg)
+    fn eval_val_model<W: crate::model::WorldModel>(
+        &self,
+        model: W,
+        eval_cfg: &WorldEvalConfig,
+    ) -> Result<crate::eval::WorldEvalResult> {
+        let mut engine = RolloutEngine::new(model, self.cfg.sample, self.cfg.seed ^ 0xE7A1)?;
+        WorldEvaluator::evaluate_dataset(
+            &mut engine,
+            self.val_ds.as_ref().expect("checked").as_ref(),
+            eval_cfg,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -412,25 +401,27 @@ mod tests {
 
     #[test]
     fn effective_self_forcing_prob_handles_warmup_immediate_and_linear_ramp() {
-        // Disabled target -> always 0.0.
-        assert_eq!(effective_self_forcing_prob(100, 0, 0.0, 0, 10), 0.0);
-        assert_eq!(effective_self_forcing_prob(100, 0, 0.0, 5, 10), 0.0);
-
-        // Warmup gate -> strictly 0.0 before warmup_iters.
-        assert_eq!(effective_self_forcing_prob(0, 10, 0.5, 0, 4), 0.0);
-        assert_eq!(effective_self_forcing_prob(9, 10, 0.5, 0, 4), 0.0);
-        assert_eq!(effective_self_forcing_prob(9, 10, 0.5, 2, 4), 0.0);
-
-        // ramp_epochs == 0 -> immediate exact switch at warmup_iters.
-        assert_eq!(effective_self_forcing_prob(10, 10, 0.4, 0, 4).to_bits(), 0.4f32.to_bits());
-        assert_eq!(effective_self_forcing_prob(99, 10, 0.4, 0, 4).to_bits(), 0.4f32.to_bits());
-
-        // ramp_epochs == 2, steps_per_epoch == 4 -> 8 ramp steps starting at warmup_iters = 10.
-        assert_eq!(effective_self_forcing_prob(10, 10, 0.8, 2, 4), 0.0);
-        assert!((effective_self_forcing_prob(12, 10, 0.8, 2, 4) - 0.2).abs() < 1e-6);
-        assert!((effective_self_forcing_prob(14, 10, 0.8, 2, 4) - 0.4).abs() < 1e-6);
-        assert!((effective_self_forcing_prob(16, 10, 0.8, 2, 4) - 0.6).abs() < 1e-6);
-        assert_eq!(effective_self_forcing_prob(18, 10, 0.8, 2, 4).to_bits(), 0.8f32.to_bits());
-        assert_eq!(effective_self_forcing_prob(50, 10, 0.8, 2, 4).to_bits(), 0.8f32.to_bits());
+        for (step, warmup, target, ramp, spe, want, exact) in [
+            (100, 0, 0.0, 0, 10, 0.0f32, true),
+            (100, 0, 0.0, 5, 10, 0.0, true),
+            (0, 10, 0.5, 0, 4, 0.0, true),
+            (9, 10, 0.5, 0, 4, 0.0, true),
+            (9, 10, 0.5, 2, 4, 0.0, true),
+            (10, 10, 0.4, 0, 4, 0.4, true),
+            (99, 10, 0.4, 0, 4, 0.4, true),
+            (10, 10, 0.8, 2, 4, 0.0, true),
+            (12, 10, 0.8, 2, 4, 0.2, false),
+            (14, 10, 0.8, 2, 4, 0.4, false),
+            (16, 10, 0.8, 2, 4, 0.6, false),
+            (18, 10, 0.8, 2, 4, 0.8, true),
+            (50, 10, 0.8, 2, 4, 0.8, true),
+        ] {
+            let got = effective_self_forcing_prob(step, warmup, target, ramp, spe);
+            if exact {
+                assert_eq!(got.to_bits(), want.to_bits());
+            } else {
+                assert!((got - want).abs() < 1e-6, "got {got} want {want}");
+            }
+        }
     }
 }

@@ -121,26 +121,34 @@ pub(crate) fn sample_continuous_sequences(
     num_samples: usize,
     rng: &mut Rng,
 ) -> Vec<Vec<Action>> {
-    let dim = low.len();
     let mut sequences = Vec::with_capacity(num_samples);
     // Sample 0 deterministically evaluates the current nominal/mean trajectory.
     sequences.push(means.iter().map(|m| Action::Continuous(m.clone())).collect());
     for _ in 1..num_samples {
-        let mut seq = Vec::with_capacity(means.len());
-        for (t, m_t) in means.iter().enumerate() {
-            let mut vals = Vec::with_capacity(dim);
-            for d in 0..dim {
-                let v = f64::from(m_t[d]) + f64::from(std_at(t, d)) * f64::from(rng.normal());
-                vals.push((v as f32).clamp(low[d], high[d]));
-            }
-            seq.push(Action::Continuous(vals));
-        }
-        sequences.push(seq);
+        sequences.push(
+            means
+                .iter()
+                .enumerate()
+                .map(|(t, m_t)| {
+                    Action::Continuous(
+                        (0..low.len())
+                            .map(|d| {
+                                (f64::from(m_t[d]) + f64::from(std_at(t, d)) * f64::from(rng.normal())) as f32
+                            })
+                            .enumerate()
+                            .map(|(d, v)| v.clamp(low[d], high[d]))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
     }
     sequences
 }
 
-pub(crate) fn finalize_plan_result(
+/// Assemble a [`PlanResult`] from the winning action sequence and rollout summary.
+#[doc(hidden)]
+pub fn finalize_plan_result(
     action_sequence: Vec<Action>,
     ret: f64,
     surv: f64,
@@ -502,15 +510,11 @@ pub(super) fn plan_sampling<'a, W: WorldModel>(
 }
 
 pub(crate) fn argmax_prob(probs: &[f32]) -> usize {
-    let mut best = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &p) in probs.iter().enumerate() {
-        if p > best_v {
-            best_v = p;
-            best = i;
-        }
-    }
-    best
+    probs
+        .iter()
+        .enumerate()
+        .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &p)| if p > bv { (i, p) } else { (bi, bv) })
+        .0
 }
 
 pub(crate) fn normalize_probs(probs: &mut [f32]) {
@@ -520,8 +524,7 @@ pub(crate) fn normalize_probs(probs: &mut [f32]) {
             *p = (f64::from(p.max(0.0)) / sum) as f32;
         }
     } else if !probs.is_empty() {
-        let u = 1.0 / probs.len() as f32;
-        probs.fill(u);
+        probs.fill(1.0 / probs.len() as f32);
     }
 }
 

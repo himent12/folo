@@ -65,11 +65,9 @@ pub(crate) const MAX_DIT_ATTN_SCORE_BYTES: usize = 512 * 1024 * 1024;
 /// Validate that the F32 self-attention score matrix `[batch, num_heads, n_tokens, n_tokens]`
 /// does not overflow `usize` arithmetic or exceed [`MAX_DIT_ATTN_SCORE_BYTES`].
 pub(crate) fn validate_attention_score_budget(batch: usize, num_heads: usize, n_tokens: usize) -> Result<()> {
-    let bytes = batch
-        .checked_mul(num_heads)
-        .and_then(|bh| bh.checked_mul(n_tokens))
-        .and_then(|bhn| bhn.checked_mul(n_tokens))
-        .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()));
+    let bytes = [batch, num_heads, n_tokens, n_tokens, size_of::<f32>()]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul);
     match bytes {
         Some(b) if b <= MAX_DIT_ATTN_SCORE_BYTES => Ok(()),
         Some(b) => Err(WorldError::Invalid(format!(
@@ -304,12 +302,18 @@ impl DiTWorldConfig {
             self.scale,
             self.scale.to_world_scale()
         );
-        check_range_usize(self.base.context_len, 1, MAX_DIT_CONTEXT_LEN, "DiTWorldConfig: context_len")?;
         let action_size = self.base.action.size();
-        check_range_usize(action_size, 1, MAX_DIT_ACTION_SIZE, "DiTWorldConfig: action size")?;
-        check_range_usize(self.patch_size, 1, MAX_DIT_PATCH_SIZE, "DiTWorldConfig: patch_size")?;
-        check_range_usize(self.embed_dim, 1, MAX_DIT_EMBED_DIM, "DiTWorldConfig: embed_dim")?;
-        check_range_usize(self.depth, 1, MAX_DIT_DEPTH, "DiTWorldConfig: depth")?;
+        for (val, max, name) in [
+            (self.base.context_len, MAX_DIT_CONTEXT_LEN, "DiTWorldConfig: context_len"),
+            (action_size, MAX_DIT_ACTION_SIZE, "DiTWorldConfig: action size"),
+            (self.patch_size, MAX_DIT_PATCH_SIZE, "DiTWorldConfig: patch_size"),
+            (self.embed_dim, MAX_DIT_EMBED_DIM, "DiTWorldConfig: embed_dim"),
+            (self.depth, MAX_DIT_DEPTH, "DiTWorldConfig: depth"),
+            (self.loop_steps, MAX_DIT_LOOP_STEPS, "DiTWorldConfig: loop_steps"),
+            (self.base.max_grid_hw, MAX_DIT_GRID_HW, "DiTWorldConfig: max_grid_hw"),
+        ] {
+            check_range_usize(val, 1, max, name)?;
+        }
         invalid_if!(
             self.num_heads == 0 || !self.embed_dim.is_multiple_of(self.num_heads),
             "DiTWorldConfig: embed_dim ({}) must be divisible by num_heads ({})",
@@ -335,9 +339,7 @@ impl DiTWorldConfig {
             "DiTWorldConfig: mhc_streams must be 0 (disabled) or in 2..={MAX_DIT_MHC_STREAMS}, got {}",
             self.mhc_streams
         );
-        check_range_usize(self.loop_steps, 1, MAX_DIT_LOOP_STEPS, "DiTWorldConfig: loop_steps")?;
         check_half_open_f32(self.mlp_ratio, MAX_DIT_MLP_RATIO, "DiTWorldConfig: mlp_ratio")?;
-        check_range_usize(self.base.max_grid_hw, 1, MAX_DIT_GRID_HW, "DiTWorldConfig: max_grid_hw")?;
 
         match self.estimate_param_elems(action_size) {
             Some(total) if total <= MAX_DIT_PARAM_ELEMS => {}
@@ -378,88 +380,73 @@ impl DiTWorldConfig {
     }
 
     fn estimate_param_elems(&self, action_size: usize) -> Option<usize> {
-        let d = self.embed_dim;
-        let d2 = d.checked_mul(d)?;
-        let p2 = self.patch_size.checked_mul(self.patch_size)?;
+        let sum = |xs: &[usize]| xs.iter().try_fold(0usize, |a, &b| a.checked_add(b));
+        let prod = |xs: &[usize]| xs.iter().try_fold(1usize, |a, &b| a.checked_mul(b));
+        let (d, p) = (self.embed_dim, self.patch_size);
+        let (d2, p2) = (d.checked_mul(d)?, p.checked_mul(p)?);
         let patch_out = p2.checked_mul(self.base.latent_channels)?;
-        let patch_in_elems = self.base.in_channels().checked_mul(p2)?.checked_mul(d)?.checked_add(d)?;
-        let ffn_hidden = self.ffn_hidden_dim();
-        let diff_extra = if self.diff_attn {
-            let hd = d / self.num_heads;
-            // `subln.weight` (`hd`) + 4 × `lambda_*` (`hd / 2` each = `2 * hd`).
-            hd.checked_mul(3)?
-        } else {
-            0
-        };
+        let patch_in = prod(&[self.base.in_channels(), p2, d])?.checked_add(d)?;
+        let diff_extra = if self.diff_attn { (d / self.num_heads).checked_mul(3)? } else { 0 };
         let mhc_extra = if self.mhc_streams >= 2 {
             let s = self.mhc_streams;
-            let s2 = s.checked_mul(s)?;
-            let out_r = s2.checked_add(s.checked_mul(2)?)?;
-            let in_r = s.checked_mul(d)?;
-            // Two routers per block (`mhc_attn`, `mhc_mlp`): static biases + dyn norm + dyn proj + 3 alphas.
-            let one_router =
-                out_r.checked_add(in_r)?.checked_add(out_r.checked_mul(in_r)?)?.checked_add(3)?;
-            one_router.checked_mul(2)?
+            let (out_r, in_r) = (s.checked_mul(s)?.checked_add(s.checked_mul(2)?)?, s.checked_mul(d)?);
+            sum(&[out_r, in_r, out_r.checked_mul(in_r)?, 3])?.checked_mul(2)?
         } else {
             0
         };
-        let per_block = d2
-            .checked_mul(10)?
-            .checked_add(d.checked_mul(6)?)?
-            .checked_add(ffn_hidden.checked_mul(3)?.checked_mul(d)?)?
-            .checked_add(diff_extra)?
-            .checked_add(mhc_extra)?;
-        let blocks_elems = per_block.checked_mul(self.depth)?;
+        let per_block = sum(&[
+            d2.checked_mul(10)?,
+            d.checked_mul(6)?,
+            prod(&[self.ffn_hidden_dim(), 3, d])?,
+            diff_extra,
+            mhc_extra,
+        ])?;
         let loop_elems = if self.loop_steps > 1 {
-            let sd = self.time_dim();
-            let two_d = d.checked_mul(2)?;
-            self.loop_steps.checked_mul(sd)?.checked_add(two_d.checked_mul(sd)?)?.checked_add(two_d)?
+            let (sd, two_d) = (self.time_dim(), d.checked_mul(2)?);
+            sum(&[self.loop_steps.checked_mul(sd)?, two_d.checked_mul(sd)?, two_d])?
         } else {
             0
         };
         let slot_dim = (d / self.base.context_len).max(16);
-        let action_elems = action_size
-            .checked_add(1)?
-            .checked_mul(slot_dim)?
-            .checked_add(self.base.context_len.checked_mul(slot_dim)?.checked_mul(d)?)?;
-        let cond_elems = action_elems
-            .checked_add(self.time_dim().checked_mul(d)?.checked_mul(2)?)?
-            .checked_add(d2.checked_mul(4)?)?;
-        let head_elems = patch_out
-            .checked_mul(d)?
-            .checked_add(patch_out)?
-            .checked_add(d2.checked_mul(if self.base.predict_reward_done { 5 } else { 2 })?)?;
+        let cond_elems = sum(&[
+            action_size.checked_add(1)?.checked_mul(slot_dim)?,
+            prod(&[self.base.context_len, slot_dim, d])?,
+            prod(&[self.time_dim(), d, 2])?,
+            d2.checked_mul(4)?,
+        ])?;
+        let head_elems = sum(&[
+            patch_out.checked_mul(d)?,
+            patch_out,
+            d2.checked_mul(if self.base.predict_reward_done { 5 } else { 2 })?,
+        ])?;
         let mem_elems = if self.base.memory_channels > 0 {
             let m = self.base.memory_channels;
             match self.base.memory_kind {
                 MemoryKind::ConvGru => {
                     let two_m = m.checked_mul(2)?;
-                    d.checked_mul(m)?
-                        .checked_mul(2)?
-                        .checked_add(two_m.checked_mul(two_m)?.checked_mul(9)?)?
-                        .checked_add(m.checked_mul(two_m)?.checked_mul(9)?)?
-                        .checked_add(d.checked_mul(3)?)?
-                        .checked_add(m.checked_mul(6)?)?
+                    sum(&[
+                        prod(&[d, m, 2])?,
+                        prod(&[two_m, two_m, 9])?,
+                        prod(&[m, two_m, 9])?,
+                        d.checked_mul(3)?,
+                        m.checked_mul(6)?,
+                    ])?
                 }
                 MemoryKind::DeltaNet => {
                     let h = crate::model::default_delta_heads(m);
-                    d.checked_mul(m)?
-                        .checked_mul(4)?
-                        .checked_add(d.checked_mul(h)?.checked_mul(3)?)?
-                        .checked_add(d.checked_mul(3)?)?
-                        .checked_add(m.checked_mul(5)?)?
-                        .checked_add(h.checked_mul(2)?)?
+                    sum(&[
+                        prod(&[d, m, 4])?,
+                        prod(&[d, h, 3])?,
+                        d.checked_mul(3)?,
+                        m.checked_mul(5)?,
+                        h.checked_mul(2)?,
+                    ])?
                 }
             }
         } else {
             0
         };
-        patch_in_elems
-            .checked_add(blocks_elems)?
-            .checked_add(loop_elems)?
-            .checked_add(cond_elems)?
-            .checked_add(head_elems)?
-            .checked_add(mem_elems)
+        sum(&[patch_in, per_block.checked_mul(self.depth)?, loop_elems, cond_elems, head_elems, mem_elems])
     }
 }
 

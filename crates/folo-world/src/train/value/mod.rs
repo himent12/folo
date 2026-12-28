@@ -222,13 +222,21 @@ impl ValueHeadTrainConfig {
             "ValueHeadTrainConfig: image_size {:?} must be non-zero",
             self.image_size
         );
-        check_pos_usize(self.epochs, "ValueHeadTrainConfig: epochs")?;
-        check_pos_usize(self.batch_size, "ValueHeadTrainConfig: batch_size")?;
-        check_pos_usize(self.encode_batch_size, "ValueHeadTrainConfig: encode_batch_size")?;
-        check_pos_usize(self.context_len, "ValueHeadTrainConfig: context_len")?;
-        check_unit_f32(self.gamma, "ValueHeadTrainConfig: gamma")?;
-        check_unit_f32(self.lambda, "ValueHeadTrainConfig: lambda")?;
-        check_unit_f32(self.target_ema_decay, "ValueHeadTrainConfig: target_ema_decay")?;
+        for (v, n) in [
+            (self.epochs, "ValueHeadTrainConfig: epochs"),
+            (self.batch_size, "ValueHeadTrainConfig: batch_size"),
+            (self.encode_batch_size, "ValueHeadTrainConfig: encode_batch_size"),
+            (self.context_len, "ValueHeadTrainConfig: context_len"),
+        ] {
+            check_pos_usize(v, n)?;
+        }
+        for (v, n) in [
+            (self.gamma, "ValueHeadTrainConfig: gamma"),
+            (self.lambda, "ValueHeadTrainConfig: lambda"),
+            (self.target_ema_decay, "ValueHeadTrainConfig: target_ema_decay"),
+        ] {
+            check_unit_f32(v, n)?;
+        }
         check_finite_pos_f32(self.lr, "ValueHeadTrainConfig: lr")?;
         check_half_open_f32(self.lrf, 1.0, "ValueHeadTrainConfig: lrf")?;
         check_finite_nonneg_f32(self.weight_decay, "ValueHeadTrainConfig: weight_decay")?;

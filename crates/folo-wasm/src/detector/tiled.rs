@@ -196,25 +196,21 @@ impl Detector {
         let mut all_dets: Vec<Detection> = Vec::new();
 
         if let Some(ctx) = &self.gpu {
-            let cfg = resolved.predict_config();
-            let t_rgb = Instant::now();
+            let (cfg, t_rgb) = (resolved.predict_config(), Instant::now());
             let pooled = PooledRgb::new(&self.scratch, rgba, width, height, false);
-            let full_img = &pooled.as_slice()[0];
             timing.pre += ms(t_rgb);
 
-            let batch_cap = effective_gpu_tile_batch(&tiles, tile_cfg.tile_batch, cfg.imgsz);
-            for chunk in tiles.chunks(batch_cap) {
+            for chunk in tiles.chunks(effective_gpu_tile_batch(&tiles, tile_cfg.tile_batch, cfg.imgsz)) {
                 let t_crop = Instant::now();
                 let crops: Vec<Image> = chunk
                     .iter()
-                    .map(|&r| crop_tile(full_img, r))
+                    .map(|&r| crop_tile(&pooled.as_slice()[0], r))
                     .collect::<folo_vision::Result<_>>()
                     .map_err(err)?;
                 timing.pre += ms(t_crop);
 
                 let (batch_dets, t) = self.detect_gpu_batch(ctx, &crops, &cfg, &nms).await?;
                 timing.add(t);
-
                 let t_shift = Instant::now();
                 for (dets, &tile) in batch_dets.into_iter().zip(chunk) {
                     check_tiled_detection_budget(all_dets.len(), dets.len())?;
@@ -222,7 +218,6 @@ impl Detector {
                 }
                 timing.post += ms(t_shift);
             }
-
             if tile_cfg.full_image {
                 let (mut full_dets, t) = self.detect_gpu_batch(ctx, pooled.as_slice(), &cfg, &nms).await?;
                 timing.add(t);
@@ -245,10 +240,8 @@ impl Detector {
                 timing.post += ms(t_shift);
             }
             drop(tile_rgba);
-
             if tile_cfg.full_image {
-                let t_full = Instant::now();
-                let (dets, t) = self.detect_cpu_raw(rgba, width, height, &resolved, &nms, t_full)?;
+                let (dets, t) = self.detect_cpu_raw(rgba, width, height, &resolved, &nms, Instant::now())?;
                 timing.add(t);
                 check_tiled_detection_budget(all_dets.len(), dets.len())?;
                 all_dets.extend(dets);
@@ -301,8 +294,6 @@ mod tests {
 
     #[test]
     fn gpu_tile_batch_bounds_host_rgb_and_canvas_memory_and_detection_budget() {
-        // 1600x1600 with tileSize=1024, overlap=0.99 produces 3481 tiles (< MAX_BROWSER_TILES);
-        // requesting tileBatch=3481 would otherwise try to materialize >10 GiB of RGB crops at once.
         let cfg = TileConfig {
             tile_width: 1024,
             tile_height: 1024,
@@ -314,26 +305,27 @@ mod tests {
         let tiles = compute_tiles(1600, 1600, &cfg).unwrap();
         assert_eq!(tiles.len(), 3481);
         let cap = effective_gpu_tile_batch(&tiles, cfg.tile_batch, 640);
-        assert!((1..=16).contains(&cap), "unexpectedly large tile batch cap: {cap}");
-        assert!((cap as u64) * 1024 * 1024 * 3 <= MAX_BROWSER_TILE_BATCH_RGB_BYTES);
+        assert!(
+            (1..=16).contains(&cap) && (cap as u64) * 1024 * 1024 * 3 <= MAX_BROWSER_TILE_BATCH_RGB_BYTES
+        );
 
-        // Small 8x8 tiles on a large 1024x1024 canvas: crops fit in 768 KiB, but 4096 * 3 * 1024 * 1024
-        // elements would overflow 32-bit `usize` on wasm32; the tensor byte budget caps the batch safely.
-        let small_tiles = vec![TileRect { x: 0, y: 0, width: 8, height: 8 }; 4096];
-        let small_cap = effective_gpu_tile_batch(&small_tiles, 4096, 1024);
+        let small_cap =
+            effective_gpu_tile_batch(&vec![TileRect { x: 0, y: 0, width: 8, height: 8 }; 4096], 4096, 1024);
         let tensor_bytes = (small_cap as u64) * 3 * 1024 * 1024 * 4;
-        assert!(small_cap >= 1 && tensor_bytes <= MAX_BROWSER_TILE_BATCH_TENSOR_BYTES);
-        assert!(u32::try_from(tensor_bytes).is_ok());
+        assert!(
+            small_cap >= 1
+                && tensor_bytes <= MAX_BROWSER_TILE_BATCH_TENSOR_BYTES
+                && u32::try_from(tensor_bytes).is_ok()
+        );
 
-        // Normal 640x640 tiles at imgsz=640 keep the default tileBatch=8 untouched.
-        let std_tiles = vec![TileRect { x: 0, y: 0, width: 640, height: 640 }; 16];
-        assert_eq!(effective_gpu_tile_batch(&std_tiles, 8, 640), 8);
-
-        // Single huge tile (> budget) still makes progress with batch size 1.
-        let giant = vec![TileRect { x: 0, y: 0, width: 4096, height: 4096 }; 2];
-        assert_eq!(effective_gpu_tile_batch(&giant, 8, 640), 1);
-
-        // Aggregate detection accumulator cap enforces checked addition.
+        assert_eq!(
+            effective_gpu_tile_batch(&vec![TileRect { x: 0, y: 0, width: 640, height: 640 }; 16], 8, 640),
+            8
+        );
+        assert_eq!(
+            effective_gpu_tile_batch(&[TileRect { x: 0, y: 0, width: 4096, height: 4096 }; 2], 8, 640),
+            1
+        );
         assert!(check_tiled_detection_budget(MAX_BROWSER_TILED_DETECTIONS, 0).is_ok());
         assert!(check_tiled_detection_budget(MAX_BROWSER_TILED_DETECTIONS, 1).is_err());
         assert!(check_tiled_detection_budget(usize::MAX, 1).is_err());

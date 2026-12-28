@@ -113,26 +113,33 @@ impl WorldTrainer {
         Self::new_latent_from_cache_with_spec(cfg, WORLD_FORMAT_SPEC, vae, cache, val_ds)
     }
 
+    fn validate_common_inputs(
+        cfg: &WorldTrainConfig,
+        action_space: &ActionSpace,
+        val_ds: Option<&dyn WorldDataset>,
+    ) -> Result<()> {
+        cfg.validate()?;
+        validate_dataset_action_compat(&cfg.model.action, action_space)?;
+        cfg.augment.validate(action_space)?;
+        validate_val_dataset(cfg, action_space, val_ds)
+    }
+
     fn new_with_spec(
         cfg: WorldTrainConfig,
         format_spec: u32,
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
-        cfg.validate()?;
+        Self::validate_common_inputs(&cfg, train_ds.action_space(), val_ds.as_deref())?;
         invalid_if!(
             cfg.model.latent_space || cfg.model.latent_channels != 3,
             "WorldTrainer::new trains pixel-space RGB models only (got latent_space={}, latent_channels={}); use WorldTrainer::new_latent with a WorldVae",
             cfg.model.latent_space,
             cfg.model.latent_channels
         );
-        validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
-        cfg.augment.validate(train_ds.action_space())?;
-        validate_val_dataset(&cfg, train_ds.action_space(), val_ds.as_deref())?;
 
-        let train_has_rewards = train_ds.has_rewards();
-        let train_has_dones = train_ds.has_dones();
-        let action_space = train_ds.action_space().clone();
+        let (train_has_rewards, train_has_dones, action_space) =
+            (train_ds.has_rewards(), train_ds.has_dones(), train_ds.action_space().clone());
         let (loader, loader_prefix_offset) = build_sequence_loader(train_ds, &cfg)?;
         Self::finish_construct(
             cfg,
@@ -153,15 +160,13 @@ impl WorldTrainer {
         action_space: &ActionSpace,
         val_ds: Option<&dyn WorldDataset>,
     ) -> Result<()> {
-        cfg.validate()?;
+        Self::validate_common_inputs(cfg, action_space, val_ds)?;
         validate_latent_vae_compat(&cfg.model, vae)?;
         invalid_if!(
             cfg.augment.has_pixel_augment(),
             "latent pre-encoded training does not support pixel-space augmentation (disable hsv, photometric, noise, crop, and translate)"
         );
-        validate_dataset_action_compat(&cfg.model.action, action_space)?;
-        cfg.augment.validate(action_space)?;
-        validate_val_dataset(cfg, action_space, val_ds)
+        Ok(())
     }
 
     fn new_latent_with_spec(
@@ -230,12 +235,13 @@ impl WorldTrainer {
         let mut model = FlowWorldModel::new_for_spec(cfg.model.clone(), format_spec, &mut init_rng)?;
         crate::train::prepare_train_model(&mut model, cfg.device)?;
 
-        let ema = if cfg.use_ema {
-            let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
-            Some(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
-        } else {
-            None
-        };
+        let ema = cfg
+            .use_ema
+            .then(|| {
+                let shadow = model.clone_structure(cfg.seed.wrapping_add(1))?;
+                Ok::<_, WorldError>(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
+            })
+            .transpose()?;
 
         let optimizer = cfg.build_optimizer(&model)?;
         let schedule = cfg.build_schedule(steps_per_epoch)?;

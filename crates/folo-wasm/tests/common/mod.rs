@@ -2,17 +2,16 @@
 
 #![allow(dead_code, unused_macros)]
 
-use std::sync::OnceLock;
-
 use folo_api::ScoredBox;
 use folo_core::{Tensor, no_grad, rng::Rng};
 use folo_data::world::{ActionSpace, EnvConfig, create_env};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_vision::{FoloModel, ModelConfig};
+use folo_world::{WorldVae, WorldVaeConfig, WorldVaeMeta, write_world_vae_to_bytes};
+pub use pollster::block_on;
 use serde::de::DeserializeOwned;
 
-/// Define a `OnceLock`-cached `fn() -> Vec<u8>` fixture builder.
 macro_rules! cached_bytes {
     ($vis:vis $name:ident, $init:expr) => {
         $vis fn $name() -> Vec<u8> {
@@ -22,7 +21,6 @@ macro_rules! cached_bytes {
     };
 }
 
-/// Save a `.folo` model into a temporary [`TestDir`] and return its raw bytes.
 pub fn save_to_bytes<F: FnOnce(&std::path::Path)>(tag: &str, name: &str, write: F) -> Vec<u8> {
     let dir = TestDir::new(tag);
     let path = dir.join(name);
@@ -30,7 +28,6 @@ pub fn save_to_bytes<F: FnOnce(&std::path::Path)>(tag: &str, name: &str, write: 
     std::fs::read(&path).unwrap()
 }
 
-/// Whether a usable GPU adapter is available (or software GPU tests are explicitly enabled).
 pub fn has_gpu() -> bool {
     matches!(
         folo_gpu::GpuContext::shared(),
@@ -38,31 +35,49 @@ pub fn has_gpu() -> bool {
     )
 }
 
-/// Zero out all detection classification output biases (`head.cls.*.out.bias` and `head.o2o.*`).
+pub fn fill_named(m: &impl Module, val: f32, pred: impl Fn(&str) -> bool) -> usize {
+    let (_g, mut n) = (no_grad(), 0);
+    for t in m.named_tensors() {
+        if pred(&t.name) {
+            t.tensor.copy_from(&Tensor::full(t.tensor.dims(), val)).unwrap();
+            n += 1;
+        }
+    }
+    n
+}
+
+pub fn perturb_named(m: &impl Module, seed: u64, std: f32, patterns: &[&str]) {
+    let (mut rng, _g) = (Rng::seed(seed), no_grad());
+    for (name, p) in m.named_parameters() {
+        if patterns.iter().any(|&pat| name.contains(pat)) {
+            p.copy_from(&Tensor::randn(p.dims(), 0.0, std, &mut rng)).unwrap();
+        }
+    }
+}
+
+pub fn build_vae_bytes(cfg: WorldVaeConfig, seed: u64) -> Vec<u8> {
+    let vae = WorldVae::new(cfg.clone(), &mut Rng::seed(seed)).unwrap();
+    write_world_vae_to_bytes(&vae, &WorldVaeMeta::new(cfg).unwrap(), None).unwrap()
+}
+
 pub fn zero_cls_biases(m: &impl Module) {
-    let _g = no_grad();
-    for t in m.named_tensors() {
-        if ((t.name.starts_with("head.cls.") || t.name.starts_with("head.o2o."))
-            && t.name.ends_with(".out.bias"))
-            || (t.name.starts_with("head.o2o.") && t.name.ends_with(".cls.bias"))
-        {
-            t.tensor.copy_from(&t.tensor.zeros_like().unwrap()).unwrap();
-        }
-    }
+    fill_named(m, 0.0, |n| {
+        ((n.starts_with("head.cls.") || n.starts_with("head.o2o.")) && n.ends_with(".out.bias"))
+            || (n.starts_with("head.o2o.") && n.ends_with(".cls.bias"))
+    });
 }
 
-/// Fill all `head.cls.*.out.bias` tensors with a constant value.
 pub fn fill_cls_biases(m: &impl Module, val: f32) {
-    let _g = no_grad();
-    for t in m.named_tensors() {
-        if t.name.starts_with("head.cls.") && t.name.ends_with(".out.bias") {
-            let filled = Tensor::from_vec(vec![val; t.tensor.numel()], t.tensor.dims()).unwrap();
-            t.tensor.copy_from(&filled).unwrap();
-        }
-    }
+    fill_named(m, val, |n| n.starts_with("head.cls.") && n.ends_with(".out.bias"));
 }
 
-/// Deterministic gradient RGBA test image (`width * height * 4` bytes).
+pub fn sorted_json_keys(v: &impl serde::Serialize) -> Vec<String> {
+    let mut keys: Vec<String> =
+        serde_json::to_value(v).unwrap().as_object().unwrap().keys().cloned().collect();
+    keys.sort_unstable();
+    keys
+}
+
 pub fn rgba_gradient(w: u32, h: u32) -> Vec<u8> {
     (0..h)
         .flat_map(|y| {
@@ -73,7 +88,6 @@ pub fn rgba_gradient(w: u32, h: u32) -> Vec<u8> {
         .collect()
 }
 
-/// Deterministic textured RGBA test image (`width * height * 4` bytes) parameterized by `offset`.
 pub fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
     (0..h)
         .flat_map(|y| {
@@ -89,31 +103,22 @@ pub fn pattern_rgba(w: u32, h: u32, offset: u32) -> Vec<u8> {
         .collect()
 }
 
-/// Pack tight RGB bytes (`[R, G, B]`) into tight RGBA bytes (`[R, G, B, 255]`).
 pub fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
 }
 
-/// Minimal valid detector-only `.folo` file bytes (for rejecting non-world / non-omni checkpoints).
-pub fn detector_only_bytes() -> Vec<u8> {
-    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES
-        .get_or_init(|| {
-            let mut m = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(3)).unwrap();
-            m.set_classes(vec!["a".into(), "b".into()]).unwrap();
-            save_to_bytes("wasm-detect-reject", "det.folo", |p| m.save(p).unwrap())
-        })
-        .clone()
-}
+cached_bytes!(pub detector_only_bytes, {
+    let mut m = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(3)).unwrap();
+    m.set_classes(vec!["a".into(), "b".into()]).unwrap();
+    save_to_bytes("wasm-detect-reject", "det.folo", |p| m.save(p).unwrap())
+});
 
-/// Action space of a built-in environment at the given resolution and action mode.
 pub fn env_space(env_id: &str, resolution: [u32; 2], continuous: bool) -> ActionSpace {
     create_env(env_id, EnvConfig { resolution, continuous: Some(continuous), ..Default::default() })
         .unwrap()
         .action_space()
 }
 
-/// NaN-safe absolute tolerance assertion on finite `f32` values.
 #[track_caller]
 pub fn assert_close_f32(got: f32, want: f32, tol: f32, label: &str) {
     assert!(
@@ -122,7 +127,6 @@ pub fn assert_close_f32(got: f32, want: f32, tol: f32, label: &str) {
     );
 }
 
-/// NaN-safe absolute tolerance assertion on `Option<f32>` (both must be `Some` and finite).
 #[track_caller]
 pub fn assert_opt_f32_close(got: Option<f32>, want: Option<f32>, tol: f32, label: &str) {
     match (got, want) {
@@ -131,7 +135,6 @@ pub fn assert_opt_f32_close(got: Option<f32>, want: Option<f32>, tol: f32, label
     }
 }
 
-/// Assert two RGBA buffers have equal length and max per-byte difference `<= max_diff`.
 #[track_caller]
 pub fn assert_rgba_close(got: &[u8], want: &[u8], max_diff: u8, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: RGBA length mismatch");
@@ -139,20 +142,23 @@ pub fn assert_rgba_close(got: &[u8], want: &[u8], max_diff: u8, label: &str) {
     assert!(diff <= max_diff, "{label}: RGBA max diff {diff} > {max_diff}");
 }
 
-/// Raw predictions may extend past an edge, but every coordinate and score must be finite.
 pub fn box_is_finite(b: &ScoredBox) -> bool {
     [b.score, b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite)
 }
 
-/// Assert every box has finite score and coordinates within `[0..w, 0..h]`.
 #[track_caller]
 pub fn assert_boxes_valid_in_bounds(boxes: &[ScoredBox], w: u32, h: u32) {
     let (wf, hf) = (w as f32, h as f32);
     for b in boxes {
-        assert!(box_is_finite(b), "non-finite box emitted: {b:?}");
         assert!(
-            b.x1 >= 0.0 && b.y1 >= 0.0 && b.x2 <= wf && b.y2 <= hf && b.x1 <= b.x2 && b.y1 <= b.y2,
-            "box out of [0..{w}, 0..{h}] bounds: {b:?}"
+            box_is_finite(b)
+                && b.x1 >= 0.0
+                && b.y1 >= 0.0
+                && b.x2 <= wf
+                && b.y2 <= hf
+                && b.x1 <= b.x2
+                && b.y1 <= b.y2,
+            "invalid/out-of-bounds box in [0..{w}, 0..{h}]: {b:?}"
         );
     }
 }
@@ -160,14 +166,12 @@ pub fn assert_boxes_valid_in_bounds(boxes: &[ScoredBox], w: u32, h: u32) {
 #[inline]
 fn box_within_tol(b: &ScoredBox, w: &ScoredBox, score_tol: f32, coord_tol: f32) -> bool {
     b.class == w.class
-        && b.score.is_finite()
-        && w.score.is_finite()
+        && box_is_finite(b)
+        && box_is_finite(w)
         && (b.score - w.score).abs() < score_tol
-        && [b.x1, b.y1, b.x2, b.y2, w.x1, w.y1, w.x2, w.y2].iter().all(|v| v.is_finite())
         && [b.x1 - w.x1, b.y1 - w.y1, b.x2 - w.x2, b.y2 - w.y2].iter().all(|d| d.abs() < coord_tol)
 }
 
-/// NaN-safe unordered box matching assertion (used for GPU vs CPU detector parity).
 #[track_caller]
 pub fn assert_boxes_close_unordered(
     got: &[ScoredBox],
@@ -189,7 +193,6 @@ pub fn assert_boxes_close_unordered(
     }
 }
 
-/// NaN-safe ordered zip box matching assertion (used for Omni CPU vs GPU parity).
 #[track_caller]
 pub fn assert_boxes_close_ordered(
     got: &[ScoredBox],
@@ -200,20 +203,15 @@ pub fn assert_boxes_close_ordered(
 ) {
     assert_eq!(got.len(), want.len(), "{label}: box count mismatch");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert!(
-            box_within_tol(g, w, score_tol, coord_tol),
-            "{label}[{i}]: box mismatch got {g:?}, want {w:?} (score_tol={score_tol}, coord_tol={coord_tol})"
-        );
+        assert!(box_within_tol(g, w, score_tol, coord_tol), "{label}[{i}]: got {g:?}, want {w:?}");
     }
 }
 
-/// Deserialize a JSON snippet into `T`, panicking with context on error.
 #[track_caller]
 pub fn from_json<T: DeserializeOwned>(json: &str) -> T {
     serde_json::from_str(json).unwrap_or_else(|e| panic!("invalid test JSON `{json}`: {e}"))
 }
 
-/// Assert every JSON snippet fails to deserialize into `T`.
 #[track_caller]
 pub fn assert_json_err_all<T: DeserializeOwned>(cases: &[&str]) {
     for &json in cases {

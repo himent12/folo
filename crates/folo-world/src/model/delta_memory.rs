@@ -148,17 +148,18 @@ impl DeltaMemoryCell {
             head_dim < 2,
             "DeltaMemoryCell: head_dim ({head_dim} = {mem_channels} / {num_heads}) must be >= 2"
         );
-        let three_mem = mem_channels
-            .checked_mul(3)
-            .ok_or_else(|| WorldError::Invalid("DeltaMemoryCell: mem_channels overflow".into()))?;
-        let two_heads = num_heads
-            .checked_mul(2)
-            .ok_or_else(|| WorldError::Invalid("DeltaMemoryCell: num_heads overflow".into()))?;
-        let total_weight_elems = in_channels
-            .checked_mul(three_mem)
-            .and_then(|qkv| qkv.checked_add(in_channels.checked_mul(num_heads)?))
-            .and_then(|s| s.checked_add(in_channels.checked_mul(two_heads)?))
-            .and_then(|s| s.checked_add(in_channels.checked_mul(mem_channels)?))
+        let (three_mem, two_heads) = (
+            mem_channels
+                .checked_mul(3)
+                .ok_or_else(|| WorldError::Invalid("DeltaMemoryCell: mem_channels overflow".into()))?,
+            num_heads
+                .checked_mul(2)
+                .ok_or_else(|| WorldError::Invalid("DeltaMemoryCell: num_heads overflow".into()))?,
+        );
+        let total_weight_elems = mem_channels
+            .checked_mul(4)
+            .and_then(|m4| m4.checked_add(num_heads.checked_mul(3)?))
+            .and_then(|s| s.checked_mul(in_channels))
             .ok_or_else(|| {
                 WorldError::Invalid(format!(
                     "DeltaMemoryCell: weight element count overflow for in_channels={in_channels}, mem_channels={mem_channels}"
@@ -284,9 +285,10 @@ impl DeltaMemoryCell {
         let (o_f32, s_next_4d) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
             let (q, k, v_pooled) = {
                 let qkv_f32 = match_dtype_into(qkv, DType::F32)?;
-                let q_raw = qkv_f32.narrow(1, 0, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
-                let k_raw = qkv_f32.narrow(1, c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
-                let v_raw = qkv_f32.narrow(1, 2 * c_mem, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?;
+                let split_qkv = |off| -> Result<Tensor> {
+                    Ok(qkv_f32.narrow(1, off, c_mem)?.contiguous()?.reshape([b, h_heads, d, n])?)
+                };
+                let (q_raw, k_raw, v_raw) = (split_qkv(0)?, split_qkv(c_mem)?, split_qkv(2 * c_mem)?);
                 drop(qkv_f32);
 
                 let attn_w = match_dtype_into(write_logits, DType::F32)?
@@ -300,51 +302,42 @@ impl DeltaMemoryCell {
 
                 let k = l2_normalize_dim2(&k_pooled)?;
                 drop(k_pooled);
-                let q = l2_normalize_dim2(&q_raw)?;
-                (q, k, v_pooled)
+                (l2_normalize_dim2(&q_raw)?, k, v_pooled)
             };
 
             let (alpha, beta) = {
                 let gates_f32 = match_dtype_into(gate_logits, DType::F32)?;
-                let alpha =
-                    gates_f32.narrow(1, 0, h_heads)?.contiguous()?.sigmoid()?.reshape([b, h_heads, 1, 1])?;
-                let beta = gates_f32
-                    .narrow(1, h_heads, h_heads)?
-                    .contiguous()?
-                    .sigmoid()?
-                    .reshape([b, h_heads, 1, 1])?;
-                (alpha, beta)
+                let gate = |off| -> Result<Tensor> {
+                    Ok(gates_f32
+                        .narrow(1, off, h_heads)?
+                        .contiguous()?
+                        .sigmoid()?
+                        .reshape([b, h_heads, 1, 1])?)
+                };
+                (gate(0)?, gate(h_heads)?)
             };
 
             let s_next_mat = {
-                let s_decayed = {
-                    let s_prev_mat =
-                        match_dtype(s_prev_ref, DType::F32)?.contiguous()?.reshape([b, h_heads, d, d])?;
-                    s_prev_mat.mul(&alpha)?
-                };
+                let s_decayed = match_dtype(s_prev_ref, DType::F32)?
+                    .contiguous()?
+                    .reshape([b, h_heads, d, d])?
+                    .mul(&alpha)?;
                 drop(alpha);
                 // Associative prediction error ("surprise"): e_t = v_t - (alpha_t * S_{t-1}) k_t.
-                let surprise = {
-                    let v_pred = s_decayed.matmul(&k)?;
-                    v_pooled.sub(&v_pred)?
-                };
+                let surprise = v_pooled.sub(&s_decayed.matmul(&k)?)?;
                 drop(v_pooled);
                 // Rank-1 Householder erasure + surprise write:
                 // S_t = alpha_t * S_{t-1} (I - beta_t k_t k_t^T) + beta_t * v_t k_t^T.
-                let write_mat = {
-                    let k_t = k.reshape([b, h_heads, 1, d])?;
-                    let scaled = surprise.mul(&beta)?;
-                    drop((surprise, beta));
-                    scaled.matmul(&k_t)?
-                };
-                s_decayed.add(&write_mat)?
+                let k_t = k.reshape([b, h_heads, 1, d])?;
+                let scaled = surprise.mul(&beta)?;
+                drop((surprise, beta));
+                s_decayed.add(&scaled.matmul(&k_t)?)?
             };
 
             // Spatial associative retrieval across all N = H_b * W_b bottleneck positions.
             let o_f32 = s_next_mat.matmul(&q)?.reshape([b, c_mem, h, w])?;
             drop(q);
-            let s_next_4d = s_next_mat.reshape([b, c_mem, d, 1])?;
-            Ok((o_f32, s_next_4d))
+            Ok((o_f32, s_next_mat.reshape([b, c_mem, d, 1])?))
         })?;
 
         let o_comp = match_dtype_into(o_f32, comp_dt)?;

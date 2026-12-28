@@ -12,9 +12,8 @@ use folo_data::Image;
 use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{
-    BatchedNoiseMode, BatchedRolloutEngine, BranchScoreContext, FlowWorldModel, LatentFlowWorldModel,
-    OdeSolver, PlanResult, PlannerConfig, Result, RolloutEngine, SampleConfig, TrajectoryAccumulator,
-    WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
+    BatchedNoiseMode, BranchScoreContext, LatentFlowWorldModel, OdeSolver, PlanResult, PlannerConfig, Result,
+    SampleConfig, TrajectoryAccumulator, WorldModel, WorldPlanner, WorldVae, WorldVaeConfig, symlog_f32,
 };
 
 /// Optimal discrete combo `[2, 1, 3]` (`+2 -> +4 -> +8`); action `0` at step 0 is a deadly trap.
@@ -82,9 +81,26 @@ fn continuous_world() -> impl WorldModel {
 }
 
 pub(crate) fn zero_rollout_state<W: WorldModel>(model: W) -> folo_world::RolloutState {
-    let mut eng = RolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 42).unwrap();
+    let mut eng = rollout_e(model, SampleConfig::new(OdeSolver::Euler, 1), 42);
     eng.reset_tensor(Tensor::zeros([1, 3, 8, 8]), Some(42)).unwrap();
     eng.fork_state()
+}
+
+pub(crate) fn mk_planner<W: WorldModel>(
+    model: W,
+    space: &folo_data::world::ActionSpace,
+    cfg: PlannerConfig,
+) -> WorldPlanner<W> {
+    WorldPlanner::new(model, SampleConfig::new(OdeSolver::Euler, 1), space.clone(), cfg).unwrap()
+}
+
+pub(crate) fn plan_state<W: WorldModel>(
+    model: W,
+    space: &folo_data::world::ActionSpace,
+    cfg: PlannerConfig,
+    root: &folo_world::RolloutState,
+) -> PlanResult {
+    mk_planner(model, space, cfg).plan_from_state(root).unwrap()
 }
 
 fn random_baseline<W: WorldModel>(
@@ -93,7 +109,7 @@ fn random_baseline<W: WorldModel>(
     seed: u64,
     mut sample_act: impl FnMut(&mut Rng) -> Action,
 ) -> f32 {
-    let mut eng = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 64, 99).unwrap();
+    let mut eng = batched_e(model, SampleConfig::new(OdeSolver::Euler, 1), 64, 99);
     eng.reset_from_rollout_state(root).unwrap();
     let (mut rng, mut acc) = (Rng::seed(seed), TrajectoryAccumulator::new(64, 0.95, 10.0, true));
     for t in 0..3 {
@@ -121,9 +137,10 @@ fn config_validation_and_survival_weighted_scoring() {
     {
         cfg.validate(&cont).unwrap();
     }
+    let cem = || PlannerConfig::cem(3, 8, 4, 2);
     for cfg in [
         PlannerConfig::cem(0, 16, 4, 2),
-        PlannerConfig::cem(3, 16, 4, 2).with_action_repeat(0),
+        cem().with_action_repeat(0),
         PlannerConfig::cem(3, 8, 9, 2),
         PlannerConfig::cem(3, 8, 0, 2),
         PlannerConfig::cem(3, 0, 1, 2),
@@ -134,22 +151,22 @@ fn config_validation_and_survival_weighted_scoring() {
         assert!(cfg.validate(&disc).is_err());
     }
     for g in [0.0, -0.5, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(PlannerConfig::cem(3, 16, 4, 2).with_discount(g).validate(&disc).is_err());
+        assert!(cem().with_discount(g).validate(&disc).is_err());
     }
     for p in [-0.1, f32::NAN, f32::INFINITY] {
-        assert!(PlannerConfig::cem(3, 16, 4, 2).with_terminal_penalty(p).validate(&disc).is_err());
+        assert!(cem().with_terminal_penalty(p).validate(&disc).is_err());
     }
     for t in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         assert!(PlannerConfig::mppi(3, 16, t).validate(&disc).is_err());
     }
     for cfg in [
         PlannerConfig::exhaustive(2),
-        PlannerConfig::cem(3, 8, 4, 2).with_std(0.0, 0.0),
-        PlannerConfig::cem(3, 8, 4, 2).with_std(0.2, 0.5),
-        PlannerConfig::cem(3, 8, 4, 2).with_std(f32::NAN, 0.05),
-        PlannerConfig::cem(3, 8, 4, 2).with_momentum(-0.1),
-        PlannerConfig::cem(3, 8, 4, 2).with_momentum(1.0),
-        PlannerConfig::cem(3, 8, 4, 2).with_momentum(f32::NAN),
+        cem().with_std(0.0, 0.0),
+        cem().with_std(0.2, 0.5),
+        cem().with_std(f32::NAN, 0.05),
+        cem().with_momentum(-0.1),
+        cem().with_momentum(1.0),
+        cem().with_momentum(f32::NAN),
     ] {
         assert!(cfg.validate(&cont).is_err());
     }
@@ -188,8 +205,7 @@ fn config_validation_and_survival_weighted_scoring() {
 
 #[test]
 fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn() {
-    let (d_space, c_space, scfg) =
-        (discrete_space(4), continuous_space_range(2, -1.0, 1.0), SampleConfig::new(OdeSolver::Euler, 1));
+    let (d_space, c_space) = (discrete_space(4), continuous_space_range(2, -1.0, 1.0));
     let root_d = zero_rollout_state(discrete_world(true));
     let (expected_opt, expected_opt_ret) = (disc_acts(&[2, 1, 3]), 2.0 + 0.95 * 4.0 + 0.95 * 0.95 * 8.0);
     let rand_d =
@@ -203,10 +219,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 4), 7)),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(3), 7)),
     ] {
-        let res = WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg)
-            .unwrap()
-            .plan_from_state(&root_d)
-            .unwrap();
+        let res = plan_state(discrete_world(true), &d_space, cfg, &root_d);
         assert_eq!(
             (res.action_sequence, res.best_action),
             (expected_opt.clone(), Action::Discrete(2)),
@@ -222,15 +235,14 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
     }
 
     let beam_cfg = tune(PlannerConfig::beam_search(3, 4), 7);
-    let mut fast_beam =
-        WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), beam_cfg.clone()).unwrap();
+    let fast_beam = plan_state(discrete_world(true), &d_space, beam_cfg.clone(), &root_d);
     let mut chunked_beam = WorldPlanner::from_engine(
-        BatchedRolloutEngine::new(discrete_world(true), scfg, 2, 7).unwrap(),
+        batched_e(discrete_world(true), SampleConfig::new(OdeSolver::Euler, 1), 2, 7),
         d_space,
         beam_cfg,
     )
     .unwrap();
-    assert_eq!(fast_beam.plan_from_state(&root_d).unwrap(), chunked_beam.plan_from_state(&root_d).unwrap());
+    assert_eq!(fast_beam, chunked_beam.plan_from_state(&root_d).unwrap());
 
     let root_c = zero_rollout_state(continuous_world());
     let rand_c = random_baseline(continuous_world(), &root_c, 555, |r| {
@@ -245,10 +257,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
         ("Cem", tune(PlannerConfig::cem(3, 48, 8, 5).with_std(0.7, 0.05), 11), 0.30),
         ("Mppi", tune(PlannerConfig::mppi(3, 64, 0.5).with_iterations(4).with_std(0.7, 0.05), 11), 0.30),
     ] {
-        let res = WorldPlanner::new(continuous_world(), scfg, c_space.clone(), cfg)
-            .unwrap()
-            .plan_from_state(&root_c)
-            .unwrap();
+        let res = plan_state(continuous_world(), &c_space, cfg, &root_c);
         assert!(
             res.action_sequence.len() == 3
                 && res.action_sequence.iter().all(|a| c_space.contains(a))
@@ -264,8 +273,7 @@ fn discrete_and_continuous_planners_find_optimal_actions_and_match_chunked_crn()
 
 #[test]
 fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
-    let (d_space, c_space, scfg) =
-        (discrete_space(4), continuous_space_range(2, -1.0, 1.0), SampleConfig::new(OdeSolver::Euler, 1));
+    let (d_space, c_space) = (discrete_space(4), continuous_space_range(2, -1.0, 1.0));
     let (root_d, root_c) = (zero_rollout_state(discrete_world(true)), zero_rollout_state(continuous_world()));
     for cfg in [
         PlannerConfig::exhaustive(2).with_seed(777),
@@ -274,24 +282,16 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
         PlannerConfig::mppi(3, 16, 0.8).with_iterations(2).with_seed(777),
     ] {
         assert_eq!(
-            WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg.clone())
-                .unwrap()
-                .plan_from_state(&root_d)
-                .unwrap(),
-            WorldPlanner::new(discrete_world(true), scfg, d_space.clone(), cfg)
-                .unwrap()
-                .plan_from_state(&root_d)
-                .unwrap()
+            plan_state(discrete_world(true), &d_space, cfg.clone(), &root_d),
+            plan_state(discrete_world(true), &d_space, cfg, &root_d)
         );
     }
 
-    let mut cem = WorldPlanner::new(
+    let mut cem = mk_planner(
         discrete_world(true),
-        scfg,
-        d_space.clone(),
+        &d_space,
         PlannerConfig::cem(3, 48, 8, 4).with_terminal_penalty(10.0).with_seed(19),
-    )
-    .unwrap();
+    );
     assert!(cem.warm_start_sequence().is_none());
     let r1 = cem.plan_from_state(&root_d).unwrap();
     let ws0 = cem.warm_start_sequence().unwrap();
@@ -303,21 +303,16 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
 
     let mcfg = PlannerConfig::mppi(3, 32, 0.5).with_iterations(2).with_seed(23);
     let (mut m_auto, mut m_exp) = (
-        WorldPlanner::new(continuous_world(), scfg, c_space.clone(), mcfg.clone()).unwrap(),
-        WorldPlanner::new(continuous_world(), scfg, c_space, mcfg).unwrap(),
+        mk_planner(continuous_world(), &c_space, mcfg.clone()),
+        mk_planner(continuous_world(), &c_space, mcfg),
     );
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
     m_exp.advance_warm_start();
     assert_eq!(m_auto.plan_from_state(&root_c).unwrap(), m_exp.plan_from_state(&root_c).unwrap());
 
     let root_no_head = zero_rollout_state(discrete_world(false));
-    let mut plain = WorldPlanner::new(
-        discrete_world(false),
-        scfg,
-        d_space,
-        PlannerConfig::exhaustive(2).with_action_repeat(2),
-    )
-    .unwrap();
+    let mut plain =
+        mk_planner(discrete_world(false), &d_space, PlannerConfig::exhaustive(2).with_action_repeat(2));
     let pres = plain.plan_from_state(&root_no_head).unwrap();
     assert_eq!(
         (pres.expected_return, pres.survival_prob, pres.branches_evaluated, pres.imagined_steps),
@@ -344,15 +339,13 @@ fn determinism_warm_start_and_custom_scorer_with_action_repeat() {
 
 #[test]
 fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
-    let (space, scfg) = (discrete_space(3), SampleConfig::new(OdeSolver::Euler, 1));
+    let space = discrete_space(3);
     let frames = vec![Image::new(16, 16, [20, 40, 80]), Image::new(16, 16, [40, 80, 120])];
-    let mut planner = WorldPlanner::new(
-        FlowWorldModel::new(tiny_cfg(16, 2, 3).with_reward_done(true), &mut Rng::seed(1)).unwrap(),
-        scfg,
-        space.clone(),
+    let mut planner = mk_planner(
+        flow_raw(tiny_cfg(16, 2, 3).with_reward_done(true), 1),
+        &space,
         PlannerConfig::beam_search(2, 2).with_seed(5),
-    )
-    .unwrap();
+    );
     let res: PlanResult = planner.plan_from_context_frames(&frames).unwrap();
     assert!(
         res.action_sequence.len() == 2
@@ -373,17 +366,14 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
     );
 
     let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(16).with_groups(4);
-    let latent = LatentFlowWorldModel::new(
-        FlowWorldModel::new(
-            tiny_cfg(32, 2, 3).with_latent_channels(4).with_reward_done(true),
-            &mut Rng::seed(2),
+    let mk_latent = |na, fseed, vseed| {
+        LatentFlowWorldModel::new(
+            flow_raw(tiny_cfg(32, 2, na).with_latent_channels(4).with_reward_done(true), fseed),
+            WorldVae::new(vcfg.clone(), &mut Rng::seed(vseed)).unwrap(),
         )
-        .unwrap(),
-        WorldVae::new(vcfg.clone(), &mut Rng::seed(3)).unwrap(),
-    )
-    .unwrap();
-    let mut lp =
-        WorldPlanner::new(latent, scfg, space.clone(), PlannerConfig::cem(2, 4, 2, 1).with_seed(9)).unwrap();
+        .unwrap()
+    };
+    let mut lp = mk_planner(mk_latent(3, 2, 3), &space, PlannerConfig::cem(2, 4, 2, 1).with_seed(9));
     let lat_frames = vec![Image::new(32, 32, [60, 100, 140]), Image::new(32, 32, [70, 110, 150])];
     let mut skipped_decode = false;
     let mut check = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
@@ -395,21 +385,11 @@ fn real_flow_and_latent_world_models_plan_cpu_and_gpu() {
     assert!(skipped_decode && space.contains(&lres.best_action) && lres.expected_return.is_finite());
 
     let Some(dev) = gpu() else { return };
-    let mut gmodel = LatentFlowWorldModel::new(
-        FlowWorldModel::new(
-            tiny_cfg(32, 2, 4).with_latent_channels(4).with_reward_done(true),
-            &mut Rng::seed(11),
-        )
-        .unwrap(),
-        WorldVae::new(vcfg, &mut Rng::seed(12)).unwrap(),
-    )
-    .unwrap();
+    let mut gmodel = mk_latent(4, 11, 12);
     gmodel.to_device(dev).unwrap();
     gmodel.eval();
     let gspace = discrete_space(4);
-    let mut gp =
-        WorldPlanner::new(gmodel, scfg, gspace.clone(), PlannerConfig::beam_search(3, 2).with_seed(17))
-            .unwrap();
+    let mut gp = mk_planner(gmodel, &gspace, PlannerConfig::beam_search(3, 2).with_seed(17));
     gp.engine_mut()
         .reset_tensor_broadcast(
             to_dev(&Tensor::randn([1, 8, 8, 8], 0.0, 0.5, &mut Rng::seed(3)), dev),

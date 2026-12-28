@@ -137,40 +137,33 @@ impl DiTWorldModel {
         let rope_head_dim = if config.diff_attn { head_dim / 2 } else { head_dim };
         let rope2d = Arc::new(RoPE2d::new(rope_head_dim, config.base.max_grid_hw, config.base.max_grid_hw)?);
 
-        let loop_mod = if config.loop_steps > 1 {
-            Some(LoopedStepModulator::new(config.loop_steps, config.time_dim(), d, rng)?)
-        } else {
-            None
-        };
-
+        let loop_mod = (config.loop_steps > 1)
+            .then(|| LoopedStepModulator::new(config.loop_steps, config.time_dim(), d, rng))
+            .transpose()?;
         let ffn_hidden = config.ffn_hidden_dim();
-        let mut blocks = Vec::with_capacity(config.depth);
-        for layer_idx in 0..config.depth {
-            blocks.push(Arc::new(DiTBlock::new_configured(
-                d,
-                d,
-                config.num_heads,
-                ffn_hidden,
-                config.diff_attn,
-                config.mhc_streams,
-                layer_idx,
-                rng,
-            )?));
-        }
-
-        let spatial_memory = if config.base.memory_channels > 0 {
-            Some(BottleneckMemory::new(config.base.memory_kind, d, config.base.memory_channels, rng)?)
-        } else {
-            None
-        };
-
+        let blocks = (0..config.depth)
+            .map(|layer_idx| {
+                Ok(Arc::new(DiTBlock::new_configured(
+                    d,
+                    d,
+                    config.num_heads,
+                    ffn_hidden,
+                    config.diff_attn,
+                    config.mhc_streams,
+                    layer_idx,
+                    rng,
+                )?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let spatial_memory = (config.base.memory_channels > 0)
+            .then(|| BottleneckMemory::new(config.base.memory_kind, d, config.base.memory_channels, rng))
+            .transpose()?;
         let final_norm = LayerNorm::new(d)?.affine(false);
         let final_film = FiLM::new(d, d)?;
         // Zero-initialise unpatchify projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
         let final_proj = zero_linear(d, c_z * p * p)?;
-
         let reward_done_head =
-            if config.base.predict_reward_done { Some(DiTRewardDoneHead::new(d, d, rng)?) } else { None };
+            config.base.predict_reward_done.then(|| DiTRewardDoneHead::new(d, d, rng)).transpose()?;
 
         Ok(Self {
             config,
@@ -339,44 +332,27 @@ impl DiTWorldModel {
             if loop_step == 0
                 && let Some(cell) = &self.spatial_memory
             {
-                let (next_state, h_next) = if mhc {
-                    let mem_tok = ManifoldHyperConnect::collapse_streams(&state)?;
-                    let (fused, h_next) = {
-                        let feat_grid =
-                            mem_tok.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                        step_bottleneck_memory(
-                            cell,
-                            &req,
-                            &feat_grid,
-                            memory,
-                            b,
-                            [h_p, w_p],
-                            "DiTWorldModel",
-                        )?
-                    };
-                    let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
-                    drop(fused);
-                    let delta = match_dtype_into(fused_tok, state.dtype())?
-                        .sub(&match_dtype_into(mem_tok, state.dtype())?)?;
-                    (state.add(&delta.unsqueeze(1)?)?, h_next)
+                let (saved, feat_grid) = if mhc {
+                    let collapsed = ManifoldHyperConnect::collapse_streams(&state)?;
+                    let grid = collapsed.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                    (Some((state, collapsed)), grid)
                 } else {
-                    let (fused, h_next) = {
-                        let feat_grid = state.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                        drop(state);
-                        step_bottleneck_memory(
-                            cell,
-                            &req,
-                            &feat_grid,
-                            memory,
-                            b,
-                            [h_p, w_p],
-                            "DiTWorldModel",
-                        )?
-                    };
-                    let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
-                    (fused_tok, h_next)
+                    let grid = state.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                    (None, grid)
                 };
-                state = next_state;
+                let (fused, h_next) =
+                    step_bottleneck_memory(cell, &req, &feat_grid, memory, b, [h_p, w_p], "DiTWorldModel")?;
+                drop(feat_grid);
+                let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
+                drop(fused);
+                state = match saved {
+                    Some((streams, mem_tok)) => {
+                        let delta = match_dtype_into(fused_tok, streams.dtype())?
+                            .sub(&match_dtype_into(mem_tok, streams.dtype())?)?;
+                        streams.add(&delta.unsqueeze(1)?)?
+                    }
+                    None => fused_tok,
+                };
                 memory_out = Some(h_next);
             }
             for blk in &self.blocks[mid_idx..] {
@@ -397,19 +373,20 @@ impl DiTWorldModel {
             self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?
         };
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
-            Some(head) => {
-                req.heads(|start| head.forward(&h_final.narrow(0, start, b)?, &cond.narrow(0, start, b)?))?
-            }
+            Some(head) => req.heads(|s| head.forward(&h_final.narrow(0, s, b)?, &cond.narrow(0, s, b)?))?,
             None => (None, None),
         };
         drop(cond);
-        let delta = {
-            let patches = self.final_proj.forward(&h_final)?;
-            drop(h_final);
-            unpatchify(&patches, lanes, c_z, h_p, w_p, p)?
-        };
-        let velocity = req.velocity(&delta, self.config.base.context_len)?;
-        Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
+        let patches = self.final_proj.forward(&h_final)?;
+        drop(h_final);
+        let delta = unpatchify(&patches, lanes, c_z, h_p, w_p, p)?;
+        drop(patches);
+        Ok(VelocityOutput {
+            velocity: req.velocity(&delta, self.config.base.context_len)?,
+            reward,
+            done_logits,
+            memory_out,
+        })
     }
 }
 
@@ -470,7 +447,6 @@ mod tests {
 
     #[test]
     fn dit_owned_blocks_preserve_live_outputs_and_backward_parity() -> Result<()> {
-        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         for mhc_streams in [0usize, 2] {
             let mut rng = Rng::seed(4100 + mhc_streams as u64);
             let mut cfg = DiTWorldConfig::from_scale(
@@ -485,74 +461,19 @@ mod tests {
             let mut model = DiTWorldModel::new(cfg, &mut rng)?;
             {
                 let _ng = folo_core::no_grad();
-                model.final_proj.weight.copy_from(&Tensor::randn(
-                    model.final_proj.weight.dims(),
-                    0.0,
-                    0.05,
-                    &mut rng,
-                ))?;
+                let w = &model.final_proj.weight;
+                w.copy_from(&Tensor::randn(w.dims(), 0.0, 0.05, &mut rng))?;
             }
-            let x1 = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
-            let ctx1 = Tensor::randn([1, 6, 16, 16], 0.0, 0.5, &mut rng);
-            let t = Tensor::from_slice(&[0.4f32], [1])?;
-            let tau = Tensor::zeros([1]);
-            let act = Tensor::from_slice(&[1u32, 2], [1, 2])?;
-            let mem1 = Tensor::randn(model.memory_shape(1, [16, 16]).unwrap(), 0.0, 0.2, &mut rng);
-
-            // Verify no_grad pooled execution matches grad forward bit-identically and retains
-            // live outputs across a subsequent pooled call.
-            let out_grad = model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, Some(&mem1))?;
-            let (out_ng, vb, rb, db, mb) = {
-                let _ng = folo_core::no_grad();
-                let out = folo_core::cpu::in_pool(|| {
-                    model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, Some(&mem1))
-                })?;
-                let (vb, rb, db, mb) = (
-                    bits(&out.velocity),
-                    bits(out.reward.as_ref().unwrap()),
-                    bits(out.done_logits.as_ref().unwrap()),
-                    bits(out.memory_out.as_ref().unwrap()),
-                );
-                assert_eq!(vb, bits(&out_grad.velocity));
-                assert_eq!(rb, bits(out_grad.reward.as_ref().unwrap()));
-                assert_eq!(db, bits(out_grad.done_logits.as_ref().unwrap()));
-                assert_eq!(mb, bits(out_grad.memory_out.as_ref().unwrap()));
-                let x2 = Tensor::randn([1, 3, 16, 16], 0.0, 0.5, &mut rng);
-                let _ = folo_core::cpu::in_pool(|| {
-                    model.predict_velocity_with_memory(&x2, &ctx1, &t, &tau, &act, Some(&mem1))
-                })?;
-                (out, vb, rb, db, mb)
-            };
-            assert_eq!(bits(&out_ng.velocity), vb);
-            assert_eq!(bits(out_ng.reward.as_ref().unwrap()), rb);
-            assert_eq!(bits(out_ng.done_logits.as_ref().unwrap()), db);
-            assert_eq!(bits(out_ng.memory_out.as_ref().unwrap()), mb);
-
-            // Verify backward pass and grad_checkpoint parity.
-            let x_leaf = x1.detach().requires_grad_();
-            let o1 = model.predict_velocity_with_memory(&x_leaf, &ctx1, &t, &tau, &act, Some(&mem1))?;
-            let loss1 = o1
-                .velocity
-                .square()?
-                .mean_all()?
-                .add(&o1.memory_out.as_ref().unwrap().square()?.mean_all()?)?;
-            let g1 = loss1.backward()?;
-            let dx1 = g1.get(&x_leaf).unwrap().to_vec::<f32>()?;
-            assert!(dx1.iter().all(|v| v.is_finite()) && dx1.iter().any(|&v| v.abs() > 1e-6));
-
-            model.set_grad_checkpoint(true);
-            let x_ckpt = x1.detach().requires_grad_();
-            let o2 = model.predict_velocity_with_memory(&x_ckpt, &ctx1, &t, &tau, &act, Some(&mem1))?;
-            let loss2 = o2
-                .velocity
-                .square()?
-                .mean_all()?
-                .add(&o2.memory_out.as_ref().unwrap().square()?.mean_all()?)?;
-            let g2 = loss2.backward()?;
-            let dx2 = g2.get(&x_ckpt).unwrap().to_vec::<f32>()?;
-            for (a, b) in dx1.iter().zip(&dx2) {
-                assert!((a - b).abs() <= 1e-5, "mhc={mhc_streams} ckpt dx mismatch: {a} vs {b}");
-            }
+            super::super::assert_pooled_and_checkpoint_parity(
+                &mut model,
+                DiTWorldModel::set_grad_checkpoint,
+                16,
+                0.4,
+                [1, 2],
+                false,
+                &mut rng,
+                &format!("dit mhc={mhc_streams}"),
+            )?;
         }
         Ok(())
     }

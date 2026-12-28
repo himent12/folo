@@ -171,21 +171,23 @@ pub(crate) fn unpack_rgb24_to_chw_01(rgb: &[u8], w: usize, h: usize, flip_lr: bo
     }
 }
 
+#[inline]
+fn checked_dims_prod(dims: &[usize], op: &str, kind: &str) -> Result<usize> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| WorldError::Invalid(format!("{op}: {kind} overflow")))
+}
+
 /// Compute the number of RGB components in one frame, rejecting dimension overflow.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checked_rgb_frame_elems(size: [u32; 2], op: &str) -> Result<usize> {
-    (size[0] as usize)
-        .checked_mul(size[1] as usize)
-        .and_then(|hw| hw.checked_mul(3))
-        .ok_or_else(|| WorldError::Invalid(format!("{op}: RGB frame size overflow")))
+    checked_dims_prod(&[size[0] as usize, size[1] as usize, 3], op, "RGB frame size")
 }
 
 /// Compute the number of latent components in one frame, rejecting dimension overflow.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checked_latent_frame_elems(c: usize, h: usize, w: usize, op: &str) -> Result<usize> {
-    c.checked_mul(h)
-        .and_then(|v| v.checked_mul(w))
-        .ok_or_else(|| WorldError::Invalid(format!("{op}: latent frame size overflow")))
+    checked_dims_prod(&[c, h, w], op, "latent frame size")
 }
 
 /// Download optional scalar tensors in a single packed GPU->CPU transfer, returning `0.0` for `None`.
@@ -337,13 +339,43 @@ fn pack_episode_context(
     Ok(())
 }
 
-fn checked_context_ep_elems(context_len: usize, expected_size: [u32; 2], label: &str) -> Result<usize> {
+fn pack_context_episodes(
+    episodes: &[&[Image]],
+    context_len: usize,
+    expected_size: [u32; 2],
+    device: Device,
+    dtype: DType,
+    batched: bool,
+) -> Result<Tensor> {
+    invalid_if!(episodes.is_empty(), "context episode batch cannot be empty");
+    for (ep_idx, frames) in episodes.iter().enumerate() {
+        invalid_if!(
+            frames.is_empty(),
+            "{}",
+            if batched {
+                format!("context frames for branch {ep_idx} cannot be empty")
+            } else {
+                "context frames cannot be empty".into()
+            }
+        );
+    }
+    check_pos_usize(context_len, "context_len")?;
+    let b = episodes.len();
+    let label = if batched { "context batch tensor" } else { "context tensor" };
     let [w, h] = expected_size;
-    context_len
-        .checked_mul(3)
-        .and_then(|c| c.checked_mul(w as usize))
-        .and_then(|cw| cw.checked_mul(h as usize))
-        .ok_or_else(|| WorldError::Invalid(format!("{label}: [3*{context_len}, {h}, {w}] overflows")))
+    let ep_elems = checked_dims_prod(
+        &[context_len, 3, w as usize, h as usize],
+        label,
+        &format!("[3*{context_len}, {h}, {w}]"),
+    )?;
+    let total_elems =
+        checked_dims_prod(&[b, ep_elems], label, &format!("[{b}, {}, {h}, {w}]", 3 * context_len))?;
+    let mut buf = vec![0.0f32; total_elems];
+    for (ep_idx, frames) in episodes.iter().enumerate() {
+        let ep_dst = &mut buf[ep_idx * ep_elems..(ep_idx + 1) * ep_elems];
+        pack_episode_context(frames, context_len, expected_size, batched.then_some(ep_idx), ep_dst)?;
+    }
+    to_device_dtype(Tensor::from_vec(buf, [b, 3 * context_len, h as usize, w as usize])?, device, dtype)
 }
 
 /// Stack `context_len` RGB [`Image`]s into a `[1, 3 * context_len, H, W]` tensor in `[-1.0, 1.0]`.
@@ -357,13 +389,7 @@ pub fn images_to_context_tensor(
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    invalid_if!(frames.is_empty(), "context frames cannot be empty");
-    check_pos_usize(context_len, "context_len")?;
-    let total_elems = checked_context_ep_elems(context_len, expected_size, "context tensor")?;
-    let mut buf = vec![0.0f32; total_elems];
-    pack_episode_context(frames, context_len, expected_size, None, &mut buf)?;
-    let [w, h] = expected_size;
-    to_device_dtype(Tensor::from_vec(buf, [1, 3 * context_len, h as usize, w as usize])?, device, dtype)
+    pack_context_episodes(&[frames], context_len, expected_size, device, dtype, false)
 }
 
 /// Stack `B` episodes' `context_len` RGB [`Image`]s into a `[B, 3 * context_len, H, W]` tensor in
@@ -375,23 +401,7 @@ pub(crate) fn images_batch_to_context_tensor(
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    invalid_if!(episodes.is_empty(), "context episode batch cannot be empty");
-    for (ep_idx, frames) in episodes.iter().enumerate() {
-        invalid_if!(frames.is_empty(), "context frames for branch {ep_idx} cannot be empty");
-    }
-    check_pos_usize(context_len, "context_len")?;
-    let b = episodes.len();
-    let ep_elems = checked_context_ep_elems(context_len, expected_size, "context batch tensor")?;
-    let [w, h] = expected_size;
-    let total_elems = b.checked_mul(ep_elems).ok_or_else(|| {
-        WorldError::Invalid(format!("context batch tensor [{b}, {}, {h}, {w}] overflows", 3 * context_len))
-    })?;
-    let mut buf = vec![0.0f32; total_elems];
-    for (ep_idx, frames) in episodes.iter().enumerate() {
-        let ep_dst = &mut buf[ep_idx * ep_elems..(ep_idx + 1) * ep_elems];
-        pack_episode_context(frames, context_len, expected_size, Some(ep_idx), ep_dst)?;
-    }
-    to_device_dtype(Tensor::from_vec(buf, [b, 3 * context_len, h as usize, w as usize])?, device, dtype)
+    pack_context_episodes(episodes, context_len, expected_size, device, dtype, true)
 }
 
 pub(crate) fn decode_neg_one_plane(vals: &[f32], h: usize, w: usize, check_finite: bool) -> (bool, Image) {
@@ -444,11 +454,36 @@ pub fn tensor_all_finite(tensor: &Tensor) -> Result<bool> {
     Ok(tensor_to_cpu_f32(tensor)?.iter().all(|v| v.is_finite()))
 }
 
+/// Convert planar `[3, H, W]` `f32` pixels in `[-1.0, 1.0]` to tight RGBA `[R, G, B, 255]` bytes,
+/// matching [`neg_one_tensor_to_image`] bit for bit on the RGB channels.
+#[doc(hidden)]
+pub fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) -> Result<Vec<u8>> {
+    let plane = checked_dims_prod(
+        &[width as usize, height as usize],
+        "frame dimensions",
+        &format!("{width}x{height}"),
+    )?;
+    let expected = checked_dims_prod(&[plane, 3], "frame element count", &format!("{width}x{height}x3"))?;
+    invalid_if!(
+        planar.len() != expected,
+        "expected {expected} planar frame values for {width}x{height}, got {}",
+        planar.len()
+    );
+    let (r, rest) = planar.split_at(plane);
+    let (g, b) = rest.split_at(plane);
+    let mut rgba = vec![255u8; plane * 4];
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = neg_one_to_u8(r[i]);
+        px[1] = neg_one_to_u8(g[i]);
+        px[2] = neg_one_to_u8(b[i]);
+    }
+    Ok(rgba)
+}
+
 #[inline]
 fn neg_one_to_u8(v: f32) -> u8 {
     if !v.is_finite() {
         return 0;
     }
-    let u = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor();
-    u.clamp(0.0, 255.0) as u8
+    ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
 }

@@ -119,10 +119,7 @@ fn symlog_twohot_roundtrip_and_grad_checks() {
     )
     .unwrap();
     let grads = small.loss(&head.forward_logits(&x).unwrap(), &y).unwrap().backward().unwrap();
-    for (name, p) in head.named_parameters() {
-        let gv = output_f32(grads.get(&p).unwrap());
-        assert!(gv.iter().all(|v| v.is_finite()) && gv.iter().any(|&v| v.abs() > 1e-9), "{name}");
-    }
+    assert_all_grads_finite(&head, &grads, Some(1e-9), "value head");
 }
 
 #[test]
@@ -136,25 +133,33 @@ fn compute_lambda_returns_analytical_and_validation() {
         (1.0, [27.1, 29.0, 6.6, 4.0]),
         (0.95, [1.0 + g * ((1.0 - l) * 20.0 + l * g1), g1, g2, 4.0]),
     ] {
-        let got = compute_lambda_returns(&rewards, &flags, &boot, gamma, lam).unwrap();
-        assert_slice_close(&got, &want.map(|v| v as f32), 1e-5, 0.0, "td");
+        assert_slice_close(
+            &compute_lambda_returns(&rewards, &flags, &boot, gamma, lam).unwrap(),
+            &want.map(|v| v as f32),
+            1e-5,
+            0.0,
+            "td",
+        );
     }
-    let run_mc = compute_lambda_returns(&rewards, &[DoneFlag::Running; 4], &boot, gamma, 1.0).unwrap();
     let e3 = 4.0 + 0.9 * 50.0;
     let e2 = 3.0 + 0.9 * e3;
     let e1 = 2.0 + 0.9 * e2;
     assert_slice_close(
-        &run_mc,
+        &compute_lambda_returns(&rewards, &[DoneFlag::Running; 4], &boot, gamma, 1.0).unwrap(),
         &[(1.0 + 0.9 * e1) as f32, e1 as f32, e2 as f32, e3 as f32],
         1e-4,
         0.0,
         "open",
     );
-    assert!(compute_lambda_returns(&rewards, &flags[..3], &boot, gamma, 0.95).is_err());
-    assert!(compute_lambda_returns(&rewards, &flags, &boot[..4], gamma, 0.95).is_err());
-    assert!(compute_lambda_returns(&rewards, &flags, &boot, 1.1, 0.95).is_err());
-    assert!(compute_lambda_returns(&rewards, &flags, &boot, gamma, -0.1).is_err());
-    assert!(compute_lambda_returns(&[f32::NAN], &[DoneFlag::Running], &[0.0, 0.0], 0.99, 0.95).is_err());
+    for (r, f, b, g_v, l_v) in [
+        (&rewards[..], &flags[..3], &boot[..], gamma, 0.95),
+        (&rewards[..], &flags[..], &boot[..4], gamma, 0.95),
+        (&rewards[..], &flags[..], &boot[..], 1.1, 0.95),
+        (&rewards[..], &flags[..], &boot[..], gamma, -0.1),
+        (&[f32::NAN][..], &[DoneFlag::Running][..], &[0.0, 0.0][..], 0.99, 0.95),
+    ] {
+        assert!(compute_lambda_returns(r, f, b, g_v, l_v).is_err());
+    }
     assert!(compute_lambda_returns(&[], &[], &[], 0.99, 0.95).unwrap().is_empty());
 }
 
@@ -213,10 +218,14 @@ fn world_value_head_io_bytes_f16_and_gpu_parity() {
         t_f32(&[-50.0, -1.0, 0.0, 120.0], [4]),
     );
     let (xg, tg, _ng) = (to_dev(&xc, dev), to_dev(&tc, dev), no_grad());
-    let (cl, cv) = (cpu_h.forward_logits(&xc).unwrap(), cpu_h.predict_value(&xc).unwrap());
-    let cc = cpu_h.dist().loss(&cl, &tc).unwrap().item::<f32>().unwrap();
-    let (gl, gv) = (gpu_h.forward_logits(&xg).unwrap(), gpu_h.predict_value(&xg).unwrap());
-    let gc = gpu_h.dist().loss(&gl, &tg).unwrap().to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
+    let ((cl, cv), (gl, gv)) = (
+        (cpu_h.forward_logits(&xc).unwrap(), cpu_h.predict_value(&xc).unwrap()),
+        (gpu_h.forward_logits(&xg).unwrap(), gpu_h.predict_value(&xg).unwrap()),
+    );
+    let (cc, gc) = (
+        cpu_h.dist().loss(&cl, &tc).unwrap().item::<f32>().unwrap(),
+        gpu_h.dist().loss(&gl, &tg).unwrap().to_device(Device::Cpu).unwrap().item::<f32>().unwrap(),
+    );
     assert_close(&gl, &cl, 2e-3, 1e-3, "gpu logit");
     assert_close(&gv, &cv, 5e-3, 1e-3, "gpu val");
     assert_close_f32(gc, cc, 2e-3, 1e-3, "gpu ce");
@@ -285,24 +294,11 @@ fn value_head_trainer_converges_is_deterministic_and_supports_latent_codec() {
             && ra.final_mae < 2.0
     );
     let head = ta.into_model();
-    let pair = Tensor::cat(
-        &[
-            folo_world::image_to_neg_one_tensor(
-                &step_marked_image(16, 16, [20, 220, 40], 0),
-                Device::Cpu,
-                DType::F32,
-            )
-            .unwrap(),
-            folo_world::image_to_neg_one_tensor(
-                &step_marked_image(16, 16, [220, 25, 25], 0),
-                Device::Cpu,
-                DType::F32,
-            )
-            .unwrap(),
-        ],
-        0,
-    )
-    .unwrap();
+    let to_t = |bg| {
+        folo_world::image_to_neg_one_tensor(&step_marked_image(16, 16, bg, 0), Device::Cpu, DType::F32)
+            .unwrap()
+    };
+    let pair = Tensor::cat(&[to_t([20, 220, 40]), to_t([220, 25, 25])], 0).unwrap();
     let preds = folo_core::with_no_grad(|| output_f32(&head.predict_value(&pair).unwrap()));
     assert!(preds[0] > 3.0 && preds[1] < -1.0 && preds[0] - preds[1] > 5.0, "{preds:?}");
     assert_eq!(ra.epoch_losses, ValueHeadTrainer::new(cfg, &ds, None).unwrap().train().unwrap().epoch_losses);
@@ -317,27 +313,37 @@ fn value_head_trainer_converges_is_deterministic_and_supports_latent_codec() {
     assert!(lr.epoch_losses.len() == 3 && lr.final_twohot_ce.is_finite());
 }
 
-fn terminal_value_world(step_rewards: Vec<f32>, step_done_probs: Vec<f32>) -> impl WorldModel {
-    FnWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), move |x_t, context, _, _, action| {
-        let (b, c, h, w) = context.dims4()?;
-        let (ctx_vals, acts, plane) =
-            (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?, h * w);
-        let stride = c * plane;
+pub(crate) fn mock_value_world(
+    ctx_len: usize,
+    step_rewards: Vec<f32>,
+    done_logits_per_step: Vec<[f32; 2]>,
+    next_val: impl Fn(f32, u32) -> f32 + Send + Sync + 'static,
+) -> impl WorldModel {
+    let cfg = tiny_cfg(8, ctx_len, 2).with_reward_done(true);
+    let channels = cfg.latent_channels;
+    FnWorldModel::new(cfg, move |x_t, context, _, _, action| {
+        let (b, ctx_c, h, w) = context.dims4()?;
+        let (c, plane, last_off) = (channels, h * w, ctx_c - channels);
+        let (ctx_vals, acts) = (context.to_dtype(DType::F32)?.to_vec::<f32>()?, action.to_vec::<u32>()?);
         let (mut next, mut rews, mut dones) =
-            (vec![0.0f32; b * stride], Vec::with_capacity(b), Vec::with_capacity(b * 2));
+            (vec![0.0f32; b * c * plane], Vec::with_capacity(b), Vec::with_capacity(b * 2));
         for (bi, &act) in acts.iter().enumerate().take(b) {
-            let base = bi * stride;
-            let s = (ctx_vals[base] * 10.0).round().max(0.0) as usize;
-            let ns = (ctx_vals[base + plane] + if act == 1 { 0.4 } else { -0.4 }).clamp(-1.0, 1.0);
-            next[base..base + plane].fill(((s + 1).min(9) as f32) * 0.1);
-            next[base + plane..base + 3 * plane].fill(ns);
+            let src = bi * ctx_c * plane + last_off * plane;
+            let s = (ctx_vals[src] * 10.0).round().max(0.0) as usize;
+            let dst = &mut next[bi * c * plane..(bi + 1) * c * plane];
+            dst[..plane].fill(((s + 1).min(9) as f32) * 0.1);
+            dst[plane..3 * plane].fill(next_val(ctx_vals[src + plane], act));
             rews.push(symlog_f32(step_rewards[s.min(step_rewards.len() - 1)]));
-            dones.extend_from_slice(&[
-                0.0,
-                done_logit(step_done_probs[s.min(step_done_probs.len() - 1)], 30.0),
-            ]);
+            dones.extend_from_slice(&done_logits_per_step[s.min(done_logits_per_step.len() - 1)]);
         }
         step_world_velocity(x_t, [b, c, h, w], next, Some(rews), Some(dones))
+    })
+}
+
+fn terminal_value_world(step_rewards: Vec<f32>, step_done_probs: Vec<f32>) -> impl WorldModel {
+    let logits = step_done_probs.into_iter().map(|p| [0.0, done_logit(p, 30.0)]).collect();
+    mock_value_world(1, step_rewards, logits, |prev, act| {
+        (prev + if act == 1 { 0.4 } else { -0.4 }).clamp(-1.0, 1.0)
     })
 }
 
@@ -384,16 +390,15 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
     let tune = |c: PlannerConfig| {
         c.with_discount(gamma).with_terminal_penalty(pen).with_survival_weighting(true).with_seed(7)
     };
+    let mk_p = |r: Vec<f32>, d: Vec<f32>, c: PlannerConfig| {
+        WorldPlanner::new(terminal_value_world(r, d), scfg, space.clone(), c).unwrap()
+    };
     let base_cfg = tune(PlannerConfig::exhaustive(2));
-    let mut bp = WorldPlanner::new(
-        terminal_value_world(rews.clone(), dones.clone()),
-        scfg,
-        space.clone(),
-        base_cfg.clone(),
-    )
-    .unwrap();
     assert_eq!(
-        bp.plan_from_context_frames(std::slice::from_ref(&init)).unwrap().best_action,
+        mk_p(rews.clone(), dones.clone(), base_cfg.clone())
+            .plan_from_context_frames(std::slice::from_ref(&init))
+            .unwrap()
+            .best_action,
         Action::Discrete(0)
     );
 
@@ -414,16 +419,11 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
         tune(PlannerConfig::cem(2, 16, 4, 3)),
         tune(PlannerConfig::mppi(2, 16, 0.25).with_iterations(2)),
     ] {
-        let mut pl = WorldPlanner::new(
-            terminal_value_world(rews.clone(), dones.clone()),
-            scfg,
-            space.clone(),
-            cfg.clone(),
-        )
-        .unwrap();
         let mut sc =
             ValueBootstrappedScorer::from_planner_config(&head, &cfg).unwrap().with_value_weight(vw).unwrap();
-        let res = pl.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc).unwrap();
+        let res = mk_p(rews.clone(), dones.clone(), cfg)
+            .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut sc)
+            .unwrap();
         assert_eq!(res.action_sequence, disc_acts(&[1, 1]));
         assert_close_f32(res.expected_return, want_total as f32, 2e-3, 1e-4, "bootstrapped return");
         assert_close_f32(res.survival_prob, s2 as f32, 1e-4, 0.0, "surv");
@@ -435,9 +435,6 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
         .with_terminal_penalty(0.0)
         .with_survival_weighting(true)
         .with_seed(7);
-    let mut rp =
-        WorldPlanner::new(terminal_value_world(vec![0.0, 0.0], vec![0.0, 0.0]), scfg, space, rcfg.clone())
-            .unwrap();
     let mut dsc = ValueBootstrappedScorer::from_planner_config(&head, &rcfg).unwrap().with_inner(
         |ctx: &BranchScoreContext<'_>| {
             Ok((
@@ -446,7 +443,9 @@ fn value_bootstrapped_scorer_flips_all_four_planners_with_exact_math() {
             ))
         },
     );
-    let dres = rp.plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut dsc).unwrap();
+    let dres = mk_p(vec![0.0, 0.0], vec![0.0, 0.0], rcfg)
+        .plan_from_context_frames_with_scorer(std::slice::from_ref(&init), &[], &mut dsc)
+        .unwrap();
     assert_close_f32(dres.expected_return, 1.0 + 0.9 * 2.0, 1e-5, 0.0, "death zeroes bootstrap");
     assert_close_f32(dres.survival_prob, 0.0, 1e-6, 0.0, "death surv");
 }

@@ -389,27 +389,26 @@ impl WorldModelConfig {
             self.scale
         );
         if self.memory_channels > 0 {
-            let group_align = spec.groups.min(self.memory_channels);
-            if self.memory_channels < 4
-                || self.memory_channels > MAX_MEMORY_CHANNELS
-                || !self.memory_channels.is_multiple_of(4)
-                || !self.memory_channels.is_multiple_of(group_align)
-            {
-                let rule = if spec.groups <= 4 {
+            let align = spec.groups.min(self.memory_channels);
+            invalid_if!(
+                !(4..=MAX_MEMORY_CHANNELS).contains(&self.memory_channels)
+                    || !self.memory_channels.is_multiple_of(4)
+                    || !self.memory_channels.is_multiple_of(align),
+                "memory_channels must be {} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
+                if spec.groups <= 4 {
                     "0 or a multiple of 4".into()
                 } else {
                     format!("0, 4, or a multiple of {}", spec.groups)
-                };
-                return Err(WorldError::Invalid(format!(
-                    "memory_channels must be {rule} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
-                    self.scale, self.memory_channels
-                )));
-            }
-        } else if self.memory_kind != MemoryKind::ConvGru {
-            return Err(WorldError::Invalid(format!(
+                },
+                self.scale,
+                self.memory_channels
+            );
+        } else {
+            invalid_if!(
+                self.memory_kind != MemoryKind::ConvGru,
                 "WorldModelConfig: memory_kind={:?} requires memory_channels > 0 (got 0)",
                 self.memory_kind
-            )));
+            );
         }
         Ok(())
     }

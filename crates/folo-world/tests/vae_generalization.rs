@@ -5,8 +5,8 @@ mod common;
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use common::*;
 use folo_core::rng::Rng;
@@ -20,29 +20,18 @@ use folo_world::{
     evaluate_vae_domain_shift, evaluate_vae_domain_shift_async, load_world_vae,
 };
 
-struct TestWaker(Mutex<bool>, Condvar);
-impl Wake for TestWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        *self.0.lock().unwrap() = true;
-        self.1.notify_all();
-    }
+fn rand_rgb(shape: [usize; 4], seed: u64) -> Tensor {
+    Tensor::randn(shape, 0.5, 0.2, &mut Rng::seed(seed)).clamp(0.0, 1.0).unwrap()
 }
+
 fn block_on<F: Future>(fut: F) -> F::Output {
-    let st = Arc::new(TestWaker(Mutex::new(false), Condvar::new()));
-    let (waker, mut fut) = (Waker::from(Arc::clone(&st)), pin!(fut));
-    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
     loop {
         if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
             return out;
         }
-        let mut g = st.0.lock().unwrap();
-        while !*g {
-            g = st.1.wait(g).unwrap();
-        }
-        *g = false;
+        std::thread::yield_now();
     }
 }
 
@@ -70,21 +59,29 @@ fn vae_augment_config_validation_serde_and_inactive_noop() {
     preset.validate().unwrap();
     assert_serde_roundtrip(&preset);
 
-    let bad_configs = [
-        VaeAugmentConfig { flip_lr_prob: -0.01, ..def.clone() },
-        VaeAugmentConfig { flip_lr_prob: 1.01, ..def.clone() },
-        VaeAugmentConfig { flip_lr_prob: f32::NAN, ..def.clone() },
-        VaeAugmentConfig { brightness_jitter: -0.1, ..def.clone() },
-        VaeAugmentConfig { brightness_jitter: 1.05, ..def.clone() },
-        VaeAugmentConfig { brightness_jitter: f32::INFINITY, ..def.clone() },
-        VaeAugmentConfig { contrast_jitter: -0.05, ..def.clone() },
-        VaeAugmentConfig { contrast_jitter: 0.91, ..def.clone() },
-        VaeAugmentConfig { color_temp_jitter: -0.05, ..def.clone() },
-        VaeAugmentConfig { color_temp_jitter: 0.51, ..def.clone() },
-        VaeAugmentConfig { noise_std: -0.01, ..def.clone() },
-        VaeAugmentConfig { noise_std: 0.51, ..def.clone() },
-        VaeAugmentConfig { noise_std: f32::NAN, ..def.clone() },
+    let bad_fns: [fn(&mut VaeAugmentConfig); 13] = [
+        |c| c.flip_lr_prob = -0.01,
+        |c| c.flip_lr_prob = 1.01,
+        |c| c.flip_lr_prob = f32::NAN,
+        |c| c.brightness_jitter = -0.1,
+        |c| c.brightness_jitter = 1.05,
+        |c| c.brightness_jitter = f32::INFINITY,
+        |c| c.contrast_jitter = -0.05,
+        |c| c.contrast_jitter = 0.91,
+        |c| c.color_temp_jitter = -0.05,
+        |c| c.color_temp_jitter = 0.51,
+        |c| c.noise_std = -0.01,
+        |c| c.noise_std = 0.51,
+        |c| c.noise_std = f32::NAN,
     ];
+    let bad_configs: Vec<_> = bad_fns
+        .into_iter()
+        .map(|f| {
+            let mut c = def.clone();
+            f(&mut c);
+            c
+        })
+        .collect();
     for bad in &bad_configs {
         assert!(
             bad.validate().is_err()
@@ -93,7 +90,7 @@ fn vae_augment_config_validation_serde_and_inactive_noop() {
         );
     }
 
-    let x = Tensor::randn([2, 3, 8, 8], 0.5, 0.2, &mut Rng::seed(11)).clamp(0.0, 1.0).unwrap();
+    let x = rand_rgb([2, 3, 8, 8], 11);
     let (mut rng, state_before) = (Rng::seed(77), Rng::seed(77).state());
     let (inp, tgt) = augment_vae_pair(&x, &def, &mut rng).unwrap();
     let single = augment_vae_batch(&x, &def, &mut rng).unwrap();
@@ -128,33 +125,10 @@ fn vae_augment_config_validation_serde_and_inactive_noop() {
 #[test]
 fn vae_augment_isolated_photometric_and_mixed_flip_analytical_formulas() {
     let base = t_f32(&[0.25, 0.50, 0.75, 0.25, 0.50, 0.75], [2, 3, 1, 1]);
-    let cv = f32s(
-        &augment_vae_pair(
-            &base,
-            &VaeAugmentConfig { contrast_jitter: 0.4, ..Default::default() },
-            &mut Rng::seed(123),
-        )
-        .unwrap()
-        .1,
-    );
-    let bv = f32s(
-        &augment_vae_pair(
-            &base,
-            &VaeAugmentConfig { brightness_jitter: 0.2, ..Default::default() },
-            &mut Rng::seed(124),
-        )
-        .unwrap()
-        .1,
-    );
-    let tv = f32s(
-        &augment_vae_pair(
-            &base,
-            &VaeAugmentConfig { color_temp_jitter: 0.25, ..Default::default() },
-            &mut Rng::seed(125),
-        )
-        .unwrap()
-        .1,
-    );
+    let aug_tgt = |cfg, seed| f32s(&augment_vae_pair(&base, &cfg, &mut Rng::seed(seed)).unwrap().1);
+    let cv = aug_tgt(VaeAugmentConfig { contrast_jitter: 0.4, ..Default::default() }, 123);
+    let bv = aug_tgt(VaeAugmentConfig { brightness_jitter: 0.2, ..Default::default() }, 124);
+    let tv = aug_tgt(VaeAugmentConfig { color_temp_jitter: 0.25, ..Default::default() }, 125);
     for lane in 0..2 {
         assert_abs_lt(cv[lane * 3 + 1], 0.5, 1e-6, "contrast mid-gray");
         assert_abs_lt((cv[lane * 3] - 0.5) + (cv[lane * 3 + 2] - 0.5), 0.0, 1e-6, "contrast sym");
@@ -222,15 +196,13 @@ fn vae_augment_denoising_target_separation_clamping_and_determinism() {
         }
     }
 
-    let batch = Tensor::randn([4, 3, 16, 16], 0.5, 0.2, &mut Rng::seed(2026)).clamp(0.0, 1.0).unwrap();
+    let batch = rand_rgb([4, 3, 16, 16], 2026);
     let preset = VaeAugmentConfig::domain_generalization();
-    let (in_a, tgt_a) = augment_vae_pair(&batch, &preset, &mut Rng::seed(42)).unwrap();
-    let (in_b, tgt_b) = augment_vae_pair(&batch, &preset, &mut Rng::seed(42)).unwrap();
-    let (in_clean, tgt_clean) =
-        augment_vae_pair(&batch, &VaeAugmentConfig { noise_std: 0.0, ..preset.clone() }, &mut Rng::seed(42))
-            .unwrap();
+    let aug = |cfg: &VaeAugmentConfig, seed| augment_vae_pair(&batch, cfg, &mut Rng::seed(seed)).unwrap();
+    let ((in_a, tgt_a), (in_b, tgt_b)) = (aug(&preset, 42), aug(&preset, 42));
+    let (in_clean, tgt_clean) = aug(&VaeAugmentConfig { noise_std: 0.0, ..preset.clone() }, 42);
     let batch_single = augment_vae_batch(&batch, &preset, &mut Rng::seed(42)).unwrap();
-    let (in_other, _) = augment_vae_pair(&batch, &preset, &mut Rng::seed(43)).unwrap();
+    let (in_other, _) = aug(&preset, 43);
     assert_eq!(
         (bits(&in_a), bits(&tgt_a), bits(&batch_single), bits(&tgt_a), bits(&in_clean)),
         (bits(&in_b), bits(&tgt_b), bits(&in_a), bits(&tgt_clean), bits(&tgt_clean))
@@ -292,18 +264,15 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
     let sum_key = |s: &folo_world::WorldVaeTrainSummary| {
         (s.final_train_loss.to_bits(), s.latent_scale.to_bits(), s.best_val_psnr.map(f32::to_bits))
     };
-    let mut tr_base_a =
-        WorldVaeTrainer::new(base_cfg.clone(), train_ds.clone(), Some(val_ds.clone())).unwrap();
-    let mut tr_base_b = WorldVaeTrainer::new(
-        WorldVaeTrainConfig {
+    let mk_tr = |cfg| WorldVaeTrainer::new(cfg, train_ds.clone(), Some(val_ds.clone())).unwrap();
+    let (mut tr_base_a, mut tr_base_b) = (
+        mk_tr(base_cfg.clone()),
+        mk_tr(WorldVaeTrainConfig {
             augment: serde_json::from_str("{}").unwrap(),
             save_dir: Some(dir.join("base_b")),
             ..base_cfg.clone()
-        },
-        train_ds.clone(),
-        Some(val_ds.clone()),
-    )
-    .unwrap();
+        }),
+    );
     assert_eq!(sum_key(&tr_base_a.train().unwrap()), sum_key(&tr_base_b.train().unwrap()));
     assert_eq!(state_bits(&tr_base_a.into_best_model()), state_bits(&tr_base_b.into_best_model()));
 
@@ -311,26 +280,14 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
         save_dir: Some(dir.join("aug_a")),
         ..base_cfg.clone().with_augment(VaeAugmentConfig::domain_generalization())
     };
-    let mut tr_aug_a =
-        WorldVaeTrainer::new(aug_cfg_a.clone(), train_ds.clone(), Some(val_ds.clone())).unwrap();
-    let mut tr_aug_b = WorldVaeTrainer::new(
-        WorldVaeTrainConfig { save_dir: Some(dir.join("aug_b")), ..aug_cfg_a.clone() },
-        train_ds.clone(),
-        Some(val_ds.clone()),
-    )
-    .unwrap();
-    let mut tr_pre_aug = WorldVaeTrainer::new(
-        WorldVaeTrainConfig { save_dir: None, ..aug_cfg_a },
-        train_ds.clone(),
-        Some(val_ds.clone()),
-    )
-    .unwrap();
-    let mut tr_pre_base = WorldVaeTrainer::new(
-        WorldVaeTrainConfig { save_dir: None, ..base_cfg },
-        train_ds,
-        Some(val_ds.clone()),
-    )
-    .unwrap();
+    let (mut tr_aug_a, mut tr_aug_b) = (
+        mk_tr(aug_cfg_a.clone()),
+        mk_tr(WorldVaeTrainConfig { save_dir: Some(dir.join("aug_b")), ..aug_cfg_a.clone() }),
+    );
+    let (mut tr_pre_aug, mut tr_pre_base) = (
+        mk_tr(WorldVaeTrainConfig { save_dir: None, ..aug_cfg_a }),
+        mk_tr(WorldVaeTrainConfig { save_dir: None, ..base_cfg }),
+    );
     assert_eq!(
         tr_pre_aug.evaluate(&val_ds).unwrap().to_bits(),
         tr_pre_base.evaluate(&val_ds).unwrap().to_bits()
@@ -361,7 +318,7 @@ fn vae_trainer_domain_augmentation_smoke_and_default_bit_identity() {
 fn vae_domain_shift_eval_determinism_bounds_and_errors() {
     let vcfg = tiny_vae_cfg(4, 4);
     let vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(909)).unwrap();
-    let frames = Tensor::randn([3, 3, 16, 16], 0.5, 0.2, &mut Rng::seed(910)).clamp(0.0, 1.0).unwrap();
+    let frames = rand_rgb([3, 3, 16, 16], 910);
 
     let m1 = evaluate_vae_domain_shift(&vae, &frames).unwrap();
     assert_eq!(m1, evaluate_vae_domain_shift(&vae, &frames).unwrap());
@@ -417,7 +374,7 @@ fn vae_domain_shift_eval_determinism_bounds_and_errors() {
 #[test]
 fn gpu_vae_augment_and_domain_shift_parity() {
     let Some(dev) = gpu() else { return };
-    let x_cpu = Tensor::randn([4, 3, 16, 16], 0.5, 0.2, &mut Rng::seed(4040)).clamp(0.0, 1.0).unwrap();
+    let x_cpu = rand_rgb([4, 3, 16, 16], 4040);
     let (x_gpu, preset) = (x_cpu.to_device(dev).unwrap(), VaeAugmentConfig::domain_generalization());
     let ((in_c, tgt_c), (in_g, tgt_g)) = (
         augment_vae_pair(&x_cpu, &preset, &mut Rng::seed(55)).unwrap(),

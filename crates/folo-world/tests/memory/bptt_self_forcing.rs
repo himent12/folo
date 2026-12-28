@@ -6,8 +6,8 @@ use folo_test_support::TestDir;
 use folo_world::{FlowObjectiveConfig, WorldTrainConfig, WorldTrainer};
 
 use super::common::{
-    gpu_f16, rewrite_ckpt_train_json, state_bits, stop_after_epoch, synth_disc_dataset, tiny_cfg,
-    tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
+    assert_trainer_smoke, gpu_f16, make_world_trainer, rewrite_ckpt_train_json, state_bits, stop_after_epoch,
+    synth_disc_dataset, tiny_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
 };
 
 #[test]
@@ -35,9 +35,7 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
     );
 
     // 2. Pixel (F32 + AMP) & Latent BPTT Self-Forcing activation + bit-exact resume.
-    let ds32 = synth_disc_dataset(32, &[8, 8], true);
-    let vae = tiny_vae_eval(4, 4, 0.5, 31);
-
+    let (ds32, vae) = (synth_disc_dataset(32, &[8, 8], true), tiny_vae_eval(4, 4, 0.5, 31));
     for (tag, latent, amp) in [("px_f32", false, false), ("px_amp", false, true), ("lat_f32", true, false)] {
         let (ds, mcfg) = if latent {
             (
@@ -55,14 +53,14 @@ fn bptt_self_forcing_warmup_gate_pixel_and_latent_bit_exact_resume() {
             seed: 73,
             ..tiny_train_cfg(16, 2, 3, 2)
         };
-        let cfg_sf = WorldTrainConfig { self_forcing_prob: 0.75, ..cfg_off.clone() };
-        let fl = verify_bit_exact_resume(&dir.join(tag), cfg_sf, ds.clone(), latent.then_some(&vae));
+        let (fl, _) = verify_bit_exact_resume(
+            &dir.join(tag),
+            WorldTrainConfig { self_forcing_prob: 0.75, ..cfg_off.clone() },
+            ds.clone(),
+            latent.then_some(&vae),
+        );
         if !amp {
-            let mut off = if latent {
-                WorldTrainer::new_latent(cfg_off, vae.clone_weights().unwrap(), ds, None).unwrap()
-            } else {
-                WorldTrainer::new(cfg_off, ds, None).unwrap()
-            };
+            let mut off = make_world_trainer(cfg_off, ds, latent.then_some(&vae));
             off.train().unwrap();
             assert_ne!(fl, state_bits(off.model()), "{tag}");
         }
@@ -85,7 +83,7 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
     let stf = ref_tf.train().unwrap();
     let (wl, we) = (state_bits(ref_tf.model()), state_bits(ref_tf.ema_model().unwrap()));
 
-    let ep1_dir = dir.join("ep1");
+    let (ep1_dir, ep2_dir, leg_ckpt) = (dir.join("ep1"), dir.join("ep2"), dir.join("legacy.folo"));
     assert_eq!(
         stop_after_epoch(
             WorldTrainer::new(
@@ -96,17 +94,16 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
             .unwrap(),
             1
         )
+        .0
         .epochs_completed,
         1
     );
-
-    let leg_ckpt = dir.join("legacy.folo");
     rewrite_ckpt_train_json(&ep1_dir.join("weights/last.folo"), &leg_ckpt, &tf_cfg, |j| {
-        j.as_object_mut().unwrap().remove("bptt_self_forcing");
-        j.as_object_mut().unwrap().insert("self_forcing_prob".into(), serde_json::Value::from(0.75f32));
+        let obj = j.as_object_mut().unwrap();
+        obj.remove("bptt_self_forcing");
+        obj.insert("self_forcing_prob".into(), serde_json::Value::from(0.75f32));
     });
 
-    let ep2_dir = dir.join("ep2");
     let lcfg = WorldTrainConfig { self_forcing_prob: 0.75, ..tf_cfg };
     assert_eq!(
         stop_after_epoch(
@@ -119,6 +116,7 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
             .unwrap(),
             2
         )
+        .0
         .epochs_completed,
         2
     );
@@ -134,6 +132,7 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
 
     // GPU F16 AMP BPTT Self-Forcing pixel (p=0.5) & latent (p=1.0) smoke.
     let Some(dev) = gpu_f16() else { return };
+    let vae = tiny_vae_eval(4, 4, 0.5, 37);
     for (latent, sf_p, seed) in [(false, 0.5f32, 101u64), (true, 1.0, 103)] {
         let size = if latent { 32 } else { 16 };
         let mut mcfg = tiny_cfg(size, 2, 3).with_memory_channels(8).with_reward_done(true);
@@ -152,13 +151,6 @@ fn legacy_pre_pr_bptt_checkpoint_and_gpu_f16_amp_smoke() {
             device: dev,
             ..tiny_train_cfg(size, 2, 3, 1)
         };
-        let ds_g = synth_disc_dataset(size, &[8, 8], true);
-        let mut tr = if latent {
-            WorldTrainer::new_latent(cfg, tiny_vae_eval(4, 4, 0.5, 37), ds_g, None).unwrap()
-        } else {
-            WorldTrainer::new(cfg, ds_g, None).unwrap()
-        };
-        let before = state_bits(tr.model());
-        assert!(tr.train().unwrap().final_train_loss.total.is_finite() && state_bits(tr.model()) != before);
+        assert_trainer_smoke(cfg, synth_disc_dataset(size, &[8, 8], true), latent.then_some(&vae));
     }
 }

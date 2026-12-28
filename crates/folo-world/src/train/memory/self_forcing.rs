@@ -93,15 +93,7 @@ mod tests {
 
     #[test]
     fn bptt_self_forcing_respects_boundaries_clamping_compaction_and_memory_grad() {
-        #[derive(Clone)]
-        struct CallRec {
-            batch: usize,
-            grad: bool,
-            ctx_grad: bool,
-            ctx_slots: Vec<Vec<f32>>,
-            act_slots: Vec<Vec<u32>>,
-            mem_first: Vec<f32>,
-        }
+        type CallRec = (usize, bool, bool, Vec<Vec<f32>>, Vec<Vec<u32>>, Vec<f32>);
         struct SpyBpttModel {
             cfg: WorldModelConfig,
             step0_mem: Tensor,
@@ -136,9 +128,8 @@ mod tests {
             ) -> Result<VelocityOutput> {
                 let (b, c_z, h, w) = x_t.dims4()?;
                 let (l, elems) = (self.cfg.context_len, c_z * h * w);
-                let cv = context.detach().to_vec::<f32>()?;
+                let (cv, av) = (context.detach().to_vec::<f32>()?, action.detach().to_vec::<u32>()?);
                 let ctx_slots = (0..b).map(|bi| (0..l).map(|s| cv[(bi * l + s) * elems]).collect()).collect();
-                let av = action.detach().to_vec::<u32>()?;
                 let act_slots = (0..b).map(|bi| av[bi * l..(bi + 1) * l].to_vec()).collect();
                 let mem_first = match memory {
                     Some(m) => {
@@ -147,29 +138,33 @@ mod tests {
                     }
                     None => Vec::new(),
                 };
-                self.calls.lock().unwrap().push(CallRec {
-                    batch: b,
-                    grad: is_grad_enabled(),
-                    ctx_grad: context.requires_grad(),
+                self.calls.lock().unwrap().push((
+                    b,
+                    is_grad_enabled(),
+                    context.requires_grad(),
                     ctx_slots,
                     act_slots,
                     mem_first,
-                });
+                ));
                 let mut velocity =
                     Tensor::full_with([b, c_z, h, w], 2.75, DType::F32, Device::Cpu)?.sub(x_t)?;
-                let memory_out = if self.cfg.memory_channels > 0 {
-                    let m_shape = [b, self.cfg.memory_channels, h / 8, w / 8];
-                    Some(match memory {
-                        Some(m) => {
-                            velocity = velocity
-                                .add(&m.narrow(1, 0, 1)?.broadcast_to([b, c_z, h, w])?.mul_scalar(1e-4)?)?;
-                            m.add_scalar(1.0)?
+                let memory_out = (self.cfg.memory_channels > 0)
+                    .then(|| -> Result<Tensor> {
+                        match memory {
+                            Some(m) => {
+                                velocity = velocity.add(
+                                    &m.narrow(1, 0, 1)?.broadcast_to([b, c_z, h, w])?.mul_scalar(1e-4)?,
+                                )?;
+                                Ok(m.add_scalar(1.0)?)
+                            }
+                            None => Ok(self
+                                .step0_mem
+                                .narrow(0, 0, b)?
+                                .broadcast_to([b, self.cfg.memory_channels, h / 8, w / 8])?
+                                .contiguous()?),
                         }
-                        None => self.step0_mem.narrow(0, 0, b)?.broadcast_to(m_shape)?.contiguous()?,
                     })
-                } else {
-                    None
-                };
+                    .transpose()?;
                 Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out })
             }
         }
@@ -181,7 +176,7 @@ mod tests {
                 [b, t, c_z, 8, 8],
                 frames,
                 vec![1u32; b * (t - 1)],
-                Vec::new(),
+                vec![],
                 0,
                 dones,
                 step_mask,
@@ -194,14 +189,17 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pixel_cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(4)
-        .with_reward_done(false);
+        let mem_cfg = |size: u32, l: usize| {
+            WorldModelConfig::new(
+                WorldScale::TinyTest,
+                [size, size],
+                l,
+                WorldActionConfig::Discrete { num_actions: 4 },
+            )
+            .with_memory_channels(4)
+            .with_reward_done(false)
+        };
+        let pixel_cfg = mem_cfg(8, 2);
         let mk_spy = |cfg: WorldModelConfig, b: usize| SpyBpttModel {
             cfg,
             step0_mem: Tensor::ones([b, 1, 1, 1]).requires_grad_(),
@@ -213,23 +211,15 @@ mod tests {
                    bptt_steps: usize,
                    sf: f32,
                    seed: u64| {
-            compute_bptt_microbatch(
-                &obj,
-                spy,
-                None,
-                batch,
-                cfg,
-                BpttOptions {
-                    bptt_steps,
-                    has_rewards: false,
-                    has_dones: false,
-                    self_forcing_prob: sf,
-                    context_noise_std: 0.0,
-                    device: Device::Cpu,
-                },
-                &mut Rng::seed(seed),
-            )
-            .unwrap()
+            let opts = BpttOptions {
+                bptt_steps,
+                has_rewards: false,
+                has_dones: false,
+                self_forcing_prob: sf,
+                context_noise_std: 0.0,
+                device: Device::Cpu,
+            };
+            compute_bptt_microbatch(&obj, spy, None, batch, cfg, opts, &mut Rng::seed(seed)).unwrap()
         };
 
         let batch = make_batch(
@@ -248,31 +238,23 @@ mod tests {
         assert!(fin_px);
         let calls = spy_px.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 5);
-        assert!(calls.iter().all(|c| !c.ctx_grad));
-        assert!(!calls[1].grad && calls[1].batch == 1 && !calls[3].grad && calls[3].batch == 4);
-        assert_eq!(calls[3].mem_first, vec![1.0, 0.0, 0.0, 0.0]);
-        assert!((calls[2].ctx_slots[0][1] - 1.0).abs() < 1e-4 && calls[2].act_slots[0] == vec![1, 1]);
-        assert_eq!(calls[2].act_slots[1], vec![4, 1]);
-        assert_eq!(calls[2].act_slots[2], vec![4, 1]);
-        assert_eq!(calls[2].act_slots[3], vec![4, 1]);
+        assert!(calls.iter().all(|c| !c.2));
+        assert!(!calls[1].1 && calls[1].0 == 1 && !calls[3].1 && calls[3].0 == 4);
+        assert_eq!(calls[3].5, [1.0, 0.0, 0.0, 0.0]);
+        assert!((calls[2].3[0][1] - 1.0).abs() < 1e-4 && calls[2].4 == [[1, 1], [4, 1], [4, 1], [4, 1]]);
         let d_h0 =
             tot_px.unwrap().backward().unwrap().get(&spy_px.step0_mem).unwrap().to_vec::<f32>().unwrap();
         assert!(d_h0[0].is_finite() && d_h0[0].abs() > 0.0 && d_h0[1..4] == [0.0, 0.0, 0.0]);
 
         // 2. Latent space stays unclamped (2.75) for L=1 and L=2; all-done batch skips SF forward.
         for l in [1usize, 2] {
-            let lat_cfg = WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [32, 32],
-                l,
-                WorldActionConfig::Discrete { num_actions: 4 },
-            )
-            .with_latent_channels(4)
-            .with_memory_channels(4);
-            let lat_b = make_batch(1, l + 2, 4, vec![0; l + 1], vec![1; l + 1]);
+            let lat_cfg = mem_cfg(32, l).with_latent_channels(4);
             let spy_lat = mk_spy(lat_cfg.clone(), 1);
-            assert!(run(&spy_lat, &lat_b, &lat_cfg, 2, 1.0, 12).2);
-            assert!((spy_lat.calls.lock().unwrap()[2].ctx_slots[0][l - 1] - 2.75).abs() < 1e-3);
+            assert!(
+                run(&spy_lat, &make_batch(1, l + 2, 4, vec![0; l + 1], vec![1; l + 1]), &lat_cfg, 2, 1.0, 12)
+                    .2
+            );
+            assert!((spy_lat.calls.lock().unwrap()[2].3[0][l - 1] - 2.75).abs() < 1e-3);
         }
         let spy_skip = mk_spy(pixel_cfg.clone(), 2);
         assert!(
@@ -282,13 +264,7 @@ mod tests {
         assert_eq!(spy_skip.calls.lock().unwrap().len(), 2);
 
         // 3. Pre-reset isolation (L=3, bptt=3).
-        let iso_cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            3,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(4);
+        let iso_cfg = mem_cfg(8, 3);
         let mut b_a = make_batch(1, 6, 3, vec![0, 0, 1, 0, 0], vec![1; 5]);
         b_a.actions_discrete = vec![0, 1, 2, 3, 1];
         let mut b_b = b_a.clone();
@@ -300,10 +276,7 @@ mod tests {
         let (ca, cb) = (sa.calls.into_inner().unwrap(), sb.calls.into_inner().unwrap());
         assert_eq!(ca.len(), 4);
         for idx in 1..4 {
-            assert_eq!(
-                (&ca[idx].ctx_slots, &ca[idx].act_slots, &ca[idx].mem_first),
-                (&cb[idx].ctx_slots, &cb[idx].act_slots, &cb[idx].mem_first)
-            );
+            assert_eq!((&ca[idx].3, &ca[idx].4, &ca[idx].5), (&cb[idx].3, &cb[idx].4, &cb[idx].5));
         }
     }
 }

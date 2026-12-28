@@ -4,19 +4,18 @@
 use std::sync::{Arc, Mutex};
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor};
 use folo_nn::Module;
 use folo_nn::io::{FileKind, FileMetadata, write_weights_any};
 use folo_test_support::TestDir;
 use folo_world::vae::VaeUpsample;
 use folo_world::{
-    SpatialCodec, VaeLoss, VaeLossConfig, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig,
-    WorldVaeTrainer, export_world_vae_f16, inspect_world_vae_meta, load_world_vae, load_world_vae_from_bytes,
-    save_world_vae, write_world_vae_to_bytes,
+    VaeLoss, VaeLossConfig, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
+    load_world_vae, load_world_vae_from_bytes, write_world_vae_to_bytes,
 };
 
 use crate::common::*;
-use crate::{check_latent_gpu_plans, check_vae_cpu_gpu_parity};
+use crate::{check_latent_gpu_plans, check_vae_cpu_gpu_parity, rand_rgb, train_vae, verify_vae_io_and_f16};
 
 fn zero_vae_loss_cfg() -> VaeLossConfig {
     VaeLossConfig {
@@ -141,7 +140,7 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
     lap_only.validate().unwrap();
 
     let mut rng = Rng::seed(1001);
-    let img = Tensor::randn([2, 3, 8, 8], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap();
+    let img = rand_rgb([2, 3, 8, 8], 0.2, &mut rng);
     let (mu, lv) = (Tensor::zeros([2, 4, 2, 2]), Tensor::zeros([2, 4, 2, 2]));
     let id = VaeLoss::compute(&def, &img, &img, &mu, &lv).unwrap();
     assert!(
@@ -201,7 +200,7 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
             names.iter().any(|n| n == "dec.up.0.up_conv.weight")
                 && !names.iter().any(|n| n.starts_with("dec.up.") && n.ends_with(".res.skip.weight"))
         );
-        let rgb = Tensor::randn([2, 3, 32, 32], 0.5, 0.2, &mut rng).clamp(0.0, 1.0).unwrap();
+        let rgb = rand_rgb([2, 3, 32, 32], 0.2, &mut rng);
         let (mu, lv) = vae.encode_dist(&rgb).unwrap();
         let rec = vae.decode_unscaled(&vae.reparameterize(&mu, &lv, &mut rng).unwrap()).unwrap();
         assert_eq!(rec.dims(), [2, 3, 32, 32]);
@@ -213,21 +212,10 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
                 .total
                 .backward()
                 .unwrap(),
-            true,
+            Some(0.0),
             "ps",
         );
-        let (fb, fbm) =
-            load_world_vae_from_bytes(write_world_vae_to_bytes(&vae, &meta, None).unwrap()).unwrap();
-        assert_eq!((fbm, state_bits(&fb)), (meta.clone(), state_bits(&vae)));
-        let (dp, f16p) = (dir.join(format!("ps-d{ds}.folo")), dir.join(format!("ps-d{ds}-f16.folo")));
-        save_world_vae(&dp, &vae, &meta, None).unwrap();
-        export_world_vae_f16(&f16p, &vae, &meta, None).unwrap();
-        assert_eq!(inspect_world_vae_meta(&dp).unwrap(), meta);
-        let ((fd, _), (ff, _)) = (load_world_vae(&dp).unwrap(), load_world_vae(&f16p).unwrap());
-        let _g = no_grad();
-        let ys = vae.decode(&vae.encode(&rgb).unwrap()).unwrap();
-        assert_eq!(bits(&fd.decode(&fd.encode(&rgb).unwrap()).unwrap()), bits(&ys));
-        assert_close(&ff.decode(&ff.encode(&rgb).unwrap()).unwrap(), &ys, 1.5e-2, 1.5e-2, "ps f16");
+        verify_vae_io_and_f16(dir.path(), &format!("ps-d{ds}"), &vae, &meta, &rgb, 1.5e-2);
     }
 
     let (ps_v, nr_v) =
@@ -321,11 +309,7 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
     let s_nw = t_nw.train().unwrap();
     assert_ne!(state_bits(t_nw.model()), state_bits(t_nw.ema_model().unwrap()));
     assert!(
-        WorldVaeTrainer::new(kb.with_kl_warmup_epochs(2), tiny.clone(), None)
-            .unwrap()
-            .train()
-            .unwrap()
-            .initial_train_loss
+        train_vae(kb.with_kl_warmup_epochs(2), tiny.clone(), None).initial_train_loss
             < s_nw.initial_train_loss
     );
 
@@ -379,7 +363,7 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
     }
     if f16_ok {
         let ds = arena_ds(1, 4, 32, 808);
-        let sum = WorldVaeTrainer::new(
+        let sum = train_vae(
             WorldVaeTrainConfig {
                 vae: tiny_vae_cfg(4, 4).with_upsample(VaeUpsample::PixelShuffle),
                 batch_size: 2,
@@ -392,10 +376,7 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
             },
             ds.clone(),
             Some(ds),
-        )
-        .unwrap()
-        .train()
-        .unwrap();
+        );
         assert!(
             sum.epochs_completed == 2
                 && sum.steps_completed >= 2

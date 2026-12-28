@@ -112,11 +112,18 @@ impl VaeAugmentConfig {
 
     /// Validate that every augmentation parameter is finite and within its documented bounds.
     pub fn validate(&self) -> Result<()> {
-        check_closed_range_f32(self.flip_lr_prob, 1.0, "VaeAugmentConfig::flip_lr_prob")?;
-        check_closed_range_f32(self.brightness_jitter, 1.0, "VaeAugmentConfig::brightness_jitter")?;
-        check_closed_range_f32(self.contrast_jitter, 0.9, "VaeAugmentConfig::contrast_jitter")?;
-        check_closed_range_f32(self.color_temp_jitter, 0.5, "VaeAugmentConfig::color_temp_jitter")?;
-        check_closed_range_f32(self.noise_std, 0.5, "VaeAugmentConfig::noise_std")?;
+        for (v, hi, name) in [
+            (self.flip_lr_prob, 1.0, "VaeAugmentConfig::flip_lr_prob"),
+            (self.brightness_jitter, 1.0, "VaeAugmentConfig::brightness_jitter"),
+            (self.contrast_jitter, 0.9, "VaeAugmentConfig::contrast_jitter"),
+            (self.color_temp_jitter, 0.5, "VaeAugmentConfig::color_temp_jitter"),
+            (self.noise_std, 0.5, "VaeAugmentConfig::noise_std"),
+        ] {
+            invalid_if!(
+                !v.is_finite() || !(0.0..=hi).contains(&v),
+                "{name} must be finite and in [0.0, {hi}], got {v}"
+            );
+        }
         Ok(())
     }
 }
@@ -440,15 +447,6 @@ fn validate_rgb_batch(x: &Tensor, op: &str) -> Result<(usize, usize, usize)> {
         x.dtype()
     );
     Ok((b, h, w))
-}
-
-#[inline]
-fn check_closed_range_f32(val: f32, hi: f32, name: &str) -> Result<()> {
-    invalid_if!(
-        !val.is_finite() || !(0.0..=hi).contains(&val),
-        "{name} must be finite and in [0.0, {hi}], got {val}"
-    );
-    Ok(())
 }
 
 /// Convert pixel MSE in `[0.0, 1.0]` to PSNR in dB capped at `100.0` using zero-`libm` IEEE `ln`.

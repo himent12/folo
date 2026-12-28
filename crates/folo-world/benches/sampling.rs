@@ -4,15 +4,16 @@ mod common;
 #[path = "../tests/common/full_forward.rs"]
 mod full_forward;
 
-use std::time::Instant;
-
-use common::{GpuBenchEnv, nano_pixel_cfg, prep_eval, sync};
+use common::{
+    GpuBenchEnv, alternating_rounds, dit_cfg, median_f64, nano_pixel_cfg, perturb_named, prep_eval,
+    to_cpu_f32, trace_ops,
+};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_gpu::ForwardPlans;
 use folo_world::{
-    DiTScale, DiTWorldConfig, DiTWorldModel, FlowWorldModel, OdeSolver, SampleConfig, WorldActionConfig,
-    WorldError, WorldModel, sample_next_frame_from_noise,
+    DiTScale, DiTWorldModel, FlowWorldModel, OdeSolver, SampleConfig, WorldError, WorldModel,
+    sample_next_frame_from_noise,
 };
 use full_forward::FullForward;
 
@@ -22,11 +23,7 @@ const ITERS: usize = 16;
 fn measure<W: WorldModel>(name: &str, model: W, dtype: DType, dev: Device) {
     // Make the predicted delta and its dependence on conditioning nontrivial.
     let mut rng = Rng::seed(19);
-    for (key, p) in model.named_parameters() {
-        if ["out_conv.", "film.proj.", "final_proj.", "adaln.proj."].iter().any(|s| key.contains(s)) {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.01, &mut rng)).unwrap();
-        }
-    }
+    perturb_named(&model, &["out_conv.", "film.proj.", "final_proj.", "adaln.proj."], 0.01, &mut rng);
     let reference = FullForward(prep_eval(model, dtype, dev));
     let model = &reference.0;
     let params = model.named_tensors();
@@ -62,52 +59,28 @@ fn measure<W: WorldModel>(name: &str, model: W, dtype: DType, dev: Device) {
                 })
                 .unwrap()
         };
-        // Trace eager GPU operations separately. Tracing disables plan capture and replay.
-        let gpu = folo_gpu::context_for(dev).unwrap();
-        let [full_ops, fast_ops] = [0, 1].map(|i| {
-            gpu.trace_begin();
-            run(i);
-            gpu.trace_end().len()
-        });
+        let [full_ops, fast_ops] = [0, 1].map(|i| trace_ops(dev, || run(i)).1);
         assert!(fast_ops < full_ops);
         for _ in 0..4 {
             run(0);
             run(1);
         }
-        let values = |i| {
-            run(i)
-                .iter()
-                .flat_map(|t| {
-                    t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
-                })
-                .collect::<Vec<_>>()
-        };
+        let values = |i| run(i).iter().flat_map(to_cpu_f32).collect::<Vec<_>>();
         let (baseline, factored) = (values(0), values(1));
         assert_eq!(baseline.len(), factored.len());
-        let mut max_abs = 0.0f32;
-        for (x, y) in baseline.iter().zip(factored) {
+        let max_abs = baseline.iter().zip(factored).fold(0.0f32, |m, (&x, y)| {
             assert!(x.is_finite() && y.is_finite());
-            max_abs = max_abs.max((x - y).abs());
-        }
+            m.max((x - y).abs())
+        });
         assert_eq!(max_abs, 0.0);
-        let mut ms = [Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS)];
         let before = plans.each_ref().map(ForwardPlans::replays);
-        sync(dev);
-        for r in 0..ROUNDS {
-            for i in [r % 2, 1 - r % 2] {
-                let start = Instant::now();
-                for _ in 0..ITERS {
-                    run(i);
-                }
-                sync(dev);
-                ms[i].push(start.elapsed().as_secs_f64() * 1000.0 / ITERS as f64);
-            }
-        }
+        let ms = alternating_rounds(dev, ROUNDS, ITERS, 1000.0, |i, _| {
+            run(i);
+        });
         for i in 0..2 {
             assert_eq!(plans[i].replays() - before[i], (ROUNDS * ITERS) as u64, "{:?}", plans[i].refusal());
-            ms[i].sort_by(f64::total_cmp);
         }
-        let [full, fast] = ms.map(|a| a[ROUNDS / 2]);
+        let [full, fast] = ms.map(|mut a| median_f64(&mut a));
         println!(
             "{name} {dtype:?} heads={heads} {:?} x{} CFG={} | full {full:.3} ms | factored {fast:.3} ms | {:.3}x | traced ops {full_ops} -> {fast_ops} | max_abs={max_abs:e}",
             cfg.solver,
@@ -127,15 +100,13 @@ fn main() {
         for heads in [false, true] {
             let unet = FlowWorldModel::new(nano_pixel_cfg(9, heads, 0), &mut Rng::seed(42)).unwrap();
             measure("UNet-N", unet, dtype, env.dev);
-            let cfg = DiTWorldConfig::from_scale(
-                DiTScale::Nano,
-                [64, 64],
-                4,
-                WorldActionConfig::Discrete { num_actions: 9 },
-            )
-            .with_patch_size(4)
-            .with_reward_done(heads);
-            measure("DiT-N", DiTWorldModel::new(cfg, &mut Rng::seed(42)).unwrap(), dtype, env.dev);
+            measure(
+                "DiT-N",
+                DiTWorldModel::new(dit_cfg(DiTScale::Nano, [64, 64], 4, None, heads), &mut Rng::seed(42))
+                    .unwrap(),
+                dtype,
+                env.dev,
+            );
         }
     }
 }

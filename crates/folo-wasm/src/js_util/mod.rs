@@ -447,14 +447,13 @@ pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, 
     if !off.is_finite() || off < 0.0 || !len.is_finite() || len < 0.0 || len > isize::MAX as f64 {
         return Err(bad());
     }
-    let byte_len = len as usize;
-    if byte_len == 0 {
+    if len as usize == 0 {
         return Ok((None, 0));
     }
     let ctor = Reflect::get(&js_sys::global(), &"Uint8Array".into())?.unchecked_into::<js_sys::Function>();
-    let args = js_sys::Array::of3(&buf, &off.into(), &len.into());
-    let view = Reflect::construct(&ctor, &args)?.unchecked_into::<Uint8Array>();
-    Ok((Some(view), byte_len))
+    let view = Reflect::construct(&ctor, &js_sys::Array::of3(&buf, &off.into(), &len.into()))?
+        .unchecked_into::<Uint8Array>();
+    Ok((Some(view), len as usize))
 }
 
 pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
@@ -529,8 +528,8 @@ pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValu
             .0
             .iter()
             .enumerate()
-            .map(|(i, chunk)| {
-                let x = f32::from_le_bytes(*chunk);
+            .map(|(i, c)| {
+                let x = f32::from_le_bytes(*c);
                 x.is_finite()
                     .then_some(x)
                     .ok_or_else(|| js_err(format!("{op}: continuous action[{i}] contains non-finite value")))
@@ -540,19 +539,19 @@ pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValu
     }
     if is_js_array(v)? {
         let len = read_js_array_len(v, op, "action", 0.0, 10_000.0, "invalid continuous action length")?;
-        let mut vals = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let item =
-                Reflect::get_u32(v, i).map_err(|_| js_err(format!("{op}: cannot read action[{i}]")))?;
-            let Some(f) = item.as_f64() else {
-                return Err(js_err(format!("{op}: action[{i}] must be a finite number")));
-            };
-            let f32_val = f as f32;
-            if !f.is_finite() || !f32_val.is_finite() {
-                return Err(js_err(format!("{op}: action[{i}] must be a finite f32, got {f}")));
-            }
-            vals.push(f32_val);
-        }
+        let vals = (0..len)
+            .map(|i| {
+                let item =
+                    Reflect::get_u32(v, i).map_err(|_| js_err(format!("{op}: cannot read action[{i}]")))?;
+                let f = item
+                    .as_f64()
+                    .ok_or_else(|| js_err(format!("{op}: action[{i}] must be a finite number")))?;
+                let x = f as f32;
+                (f.is_finite() && x.is_finite())
+                    .then_some(x)
+                    .ok_or_else(|| js_err(format!("{op}: action[{i}] must be a finite f32, got {f}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok(Action::Continuous(vals));
     }
     Err(js_err(format!("{op}: action must be a non-negative integer, number[], or Float32Array")))

@@ -580,9 +580,7 @@ pub(crate) fn resolve_simple_nms(
     iou: Option<f32>,
     max_det: Option<usize>,
 ) -> Result<NmsConfig, String> {
-    let conf = conf.unwrap_or(0.25);
-    let iou = iou.unwrap_or(0.7);
-    let max_det = max_det.unwrap_or(300);
+    let (conf, iou, max_det) = (conf.unwrap_or(0.25), iou.unwrap_or(0.7), max_det.unwrap_or(300));
     validate_detect_params(conf, iou, max_det)?;
     Ok(NmsConfig { conf, iou, max_det, ..NmsConfig::default() })
 }

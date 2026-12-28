@@ -2,9 +2,11 @@
 
 use folo_core::Tensor;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::{FlowWorldModel, OdeSolver, PlannerKind, SampleConfig, WorldActionConfig, WorldWeightsMeta};
+use folo_world::{
+    FlowWorldModel, OdeSolver, PlannerKind, SampleConfig, TrajectoryAccumulator, WorldActionConfig,
+    WorldWeightsMeta,
+};
 
-use super::planner::{AsyncTrajectoryAccumulator, decode_done_alive_probs_f64};
 use super::step::neg_one_planar_to_rgba;
 use super::*;
 use crate::detector::BackendChoice;
@@ -36,22 +38,10 @@ fn tiny_world_runtime(num_actions: usize, seed: u64) -> WorldRuntime {
 
 #[test]
 fn neg_one_planar_to_rgba_matches_folo_world_codec() {
-    let vals = vec![
-        -1.0f32,
-        0.0,
-        1.0,
-        f32::NAN,
-        -2.0,
-        0.5,
-        2.0,
-        f32::INFINITY,
-        -0.5,
-        -0.25,
-        0.25,
-        f32::NEG_INFINITY,
-    ];
+    let vals =
+        [-1.0f32, 0.0, 1.0, f32::NAN, -2.0, 0.5, 2.0, f32::INFINITY, -0.5, -0.25, 0.25, f32::NEG_INFINITY];
     let rgba = neg_one_planar_to_rgba(&vals, 2, 2).unwrap();
-    let img = folo_world::neg_one_tensor_to_image(&Tensor::from_vec(vals, [1, 3, 2, 2]).unwrap()).unwrap();
+    let img = folo_world::neg_one_tensor_to_image(&Tensor::from_slice(&vals, [1, 3, 2, 2]).unwrap()).unwrap();
     assert_eq!(rgba.len(), 16);
     for i in 0..4 {
         assert_eq!((&rgba[i * 4..i * 4 + 3], rgba[i * 4 + 3]), (&img.data[i * 3..i * 3 + 3], 255));
@@ -112,28 +102,16 @@ fn world_and_plan_options_validate_and_resolve_defaults() {
         (Some(WorldPlanStrategy::Beam), Some(3), Some(12), Some(2), Some(WorldNoiseMode::Independent))
     );
 
-    for bad_json in [
-        r#"{"horizon":0}"#,
-        r#"{"branches":0}"#,
-        r#"{"beamWidth":0}"#,
-        r#"{"iterations":0}"#,
-        r#"{"elites":0}"#,
-        r#"{"actionRepeat":0}"#,
-        r#"{"discount":0.0}"#,
-        r#"{"discount":1.1}"#,
-        r#"{"terminalPenalty":-0.5}"#,
-        r#"{"temperature":0.0}"#,
-        r#"{"momentum":1.0}"#,
-        r#"{"initStd":0.1,"minStd":0.2}"#,
-        r#"{"strategy":"cem","branches":4,"elites":5}"#,
-        r#"{"strategy":"exhaustive","horizon":3,"branches":10}"#,
-        r#"{"denoiseSteps":0}"#,
-        r#"{"cfgScale":-1.0}"#,
-        r#"{"horizon":1000000000}"#,
-        r#"{"strategy":"beam","beamWidth":2000}"#,
-        r#"{"strategy":"cem","branches":4096,"horizon":256,"actionRepeat":64}"#,
-        r#"{"denoiseSteps":128}"#,
-    ] {
+    for bad_json in concat!(
+        r#"{"horizon":0} {"branches":0} {"beamWidth":0} {"iterations":0} {"elites":0} {"actionRepeat":0} "#,
+        r#"{"discount":0.0} {"discount":1.1} {"terminalPenalty":-0.5} {"temperature":0.0} {"momentum":1.0} "#,
+        r#"{"initStd":0.1,"minStd":0.2} {"strategy":"cem","branches":4,"elites":5} "#,
+        r#"{"strategy":"exhaustive","horizon":3,"branches":10} {"denoiseSteps":0} {"cfgScale":-1.0} "#,
+        r#"{"horizon":1000000000} {"strategy":"beam","beamWidth":2000} "#,
+        r#"{"strategy":"cem","branches":4096,"horizon":256,"actionRepeat":64} {"denoiseSteps":128}"#,
+    )
+    .split(' ')
+    {
         assert!(json_plan(bad_json).resolve(&disc, &base, 0).is_err(), "{bad_json}");
     }
     assert!(json_plan(r#"{"strategy":"exhaustive","horizon":1}"#).resolve(&cont, &base, 0).is_err());
@@ -240,11 +218,11 @@ fn async_gpu_driver_matches_cpu_planner_and_enforces_txn_guards() {
 
 #[test]
 fn async_accumulator_preserves_f64_survival_on_saturated_done_logits() {
-    let (d0, a0) = decode_done_alive_probs_f64(0.0, 20.0).unwrap();
-    let (d1, a1) = decode_done_alive_probs_f64(0.0, 25.0).unwrap();
+    let (d0, a0) = folo_world::rollout::softmax_done_pair_f64(0.0, 20.0).unwrap();
+    let (d1, a1) = folo_world::rollout::softmax_done_pair_f64(0.0, 25.0).unwrap();
     assert!(a0 > 2.0e-9 && a0 < 2.1e-9 && a1 > 1.3e-11 && a1 < 1.5e-11);
 
-    let mut acc = AsyncTrajectoryAccumulator::new(2, 1.0, 0.0, true);
+    let mut acc = TrajectoryAccumulator::new(2, 1.0, 0.0, true);
     acc.accumulate_f64_probs(0, &[0.0, 0.0], &[d0, d1], &[a0, a1]).unwrap();
     acc.accumulate_f64_probs(1, &[1e10, 1e10], &[0.0, 0.0], &[1.0, 1.0]).unwrap();
     let rets = acc.returns_f64();

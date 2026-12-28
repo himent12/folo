@@ -55,6 +55,21 @@ pub(crate) fn crop_rgba_tile(rgba: &[u8], width: u32, height: u32, rect: TileRec
     }
 }
 
+/// Dispatch to `wasm_simd` on `wasm32 + simd128`, or run the portable scalar fallback elsewhere.
+macro_rules! simd128_or_scalar {
+    ($simd:expr, $scalar:expr) => {{
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: caller validated all slice lengths and index bounds above.
+        unsafe {
+            $simd;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            $scalar
+        }
+    }};
+}
+
 /// Horizontally mirror an RGBA image (`width * height * 4` bytes) into reusable `dst`, matching
 /// `folo_data::Image::oriented(2)` on the RGB channels.
 ///
@@ -70,17 +85,13 @@ pub(crate) fn flip_rgba_h(rgba: &[u8], width: u32, height: u32, dst: &mut Vec<u8
     for y in 0..h {
         let src_row = &rgba[y * stride..(y + 1) * stride];
         let dst_row = &mut dst[y * stride..(y + 1) * stride];
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        // SAFETY: `src_row.len() == dst_row.len() == w * 4`.
-        unsafe {
-            wasm_simd::flip_rgba_row_simd128(src_row, dst_row, w);
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        for (dst_px, src_px) in
-            dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0.iter().rev())
-        {
-            *dst_px = *src_px;
-        }
+        simd128_or_scalar!(wasm_simd::flip_rgba_row_simd128(src_row, dst_row, w), {
+            for (dst_px, src_px) in
+                dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0.iter().rev())
+            {
+                *dst_px = *src_px;
+            }
+        });
     }
 }
 
@@ -92,17 +103,11 @@ pub(crate) fn rgba_to_rgb(rgba: &[u8], out: &mut [u8]) {
     assert_eq!(rgba.len() % 4, 0, "rgba_to_rgb: input length must be a multiple of 4");
     let n = rgba.len() / 4;
     assert_eq!(out.len(), n * 3, "rgba_to_rgb: output length must be 3 * pixels");
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `rgba.len() == n * 4` and `out.len() == n * 3`.
-    unsafe {
-        wasm_simd::rgba_to_rgb_simd128(rgba, out, n);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for (dst, src) in out.as_chunks_mut::<3>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-    }
+    simd128_or_scalar!(wasm_simd::rgba_to_rgb_simd128(rgba, out, n), {
+        for (dst, src) in out.as_chunks_mut::<3>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
+            dst.copy_from_slice(&src[..3]);
+        }
+    });
 }
 
 /// Direct RGBA→planar-`f32` letterbox (bit-exact with `folo_data::Letterbox::apply_planar_f32`), reusing
@@ -250,10 +255,7 @@ fn box_downsample_rgba_into(
     col_sum: &mut Vec<u32>,
     out: &mut Vec<u8>,
 ) -> usize {
-    let pw = w.div_ceil(fx);
-    let ph = h.div_ceil(fy);
-    let sstride = w * 4;
-    let dstride = pw * 4;
+    let (pw, ph, sstride, dstride) = (w.div_ceil(fx), h.div_ceil(fy), w * 4, w.div_ceil(fx) * 4);
     out.resize(ph * dstride, 0);
     let use_u64 = (fx as u64)
         .checked_mul(fy as u64)
@@ -262,42 +264,37 @@ fn box_downsample_rgba_into(
     if !use_u64 {
         col_sum.resize(sstride, 0);
         for oy in 0..ph {
-            let y0 = oy * fy;
-            let y1 = (y0 + fy).min(h);
-            let ny = (y1 - y0) as u32;
+            let (y0, y1) = (oy * fy, (oy * fy + fy).min(h));
             col_sum.fill(0);
             for y in y0..y1 {
-                let row = &rgba[y * sstride..(y + 1) * sstride];
-                vaccum_u8_into_u32(row, col_sum);
+                vaccum_u8_into_u32(&rgba[y * sstride..(y + 1) * sstride], col_sum);
             }
-            let dst = &mut out[oy * dstride..(oy + 1) * dstride];
-            box_hreduce_rgba32(col_sum, dst, w, pw, fx, ny);
+            box_hreduce_rgba32(
+                col_sum,
+                &mut out[oy * dstride..(oy + 1) * dstride],
+                w,
+                pw,
+                fx,
+                (y1 - y0) as u32,
+            );
         }
     } else {
         for oy in 0..ph {
-            let y0 = oy * fy;
-            let y1 = (y0 + fy).min(h);
-            let ny = (y1 - y0) as u64;
-            let dst = &mut out[oy * dstride..(oy + 1) * dstride];
+            let (y0, y1) = (oy * fy, (oy * fy + fy).min(h));
+            let (ny, dst) = ((y1 - y0) as u64, &mut out[oy * dstride..(oy + 1) * dstride]);
             for ox in 0..pw {
-                let x0 = ox * fx;
-                let x1 = (x0 + fx).min(w);
-                let n = (x1 - x0) as u64 * ny;
-                let half = n / 2;
-                let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+                let (x0, x1) = (ox * fx, (ox * fx + fx).min(w));
+                let (n, mut s) = ((x1 - x0) as u64 * ny, [0u64; 3]);
                 for y in y0..y1 {
-                    let row = &rgba[y * sstride..(y + 1) * sstride];
-                    for x in x0..x1 {
-                        let q = x * 4;
-                        sr += row[q] as u64;
-                        sg += row[q + 1] as u64;
-                        sb += row[q + 2] as u64;
+                    for px in rgba[y * sstride + x0 * 4..y * sstride + x1 * 4].as_chunks::<4>().0 {
+                        for c in 0..3 {
+                            s[c] += px[c] as u64;
+                        }
                     }
                 }
-                let d = ox * 4;
-                dst[d] = ((sr + half) / n) as u8;
-                dst[d + 1] = ((sg + half) / n) as u8;
-                dst[d + 2] = ((sb + half) / n) as u8;
+                for c in 0..3 {
+                    dst[ox * 4 + c] = ((s[c] + n / 2) / n) as u8;
+                }
             }
         }
     }
@@ -306,94 +303,60 @@ fn box_downsample_rgba_into(
 
 fn vaccum_u8_into_u32(row: &[u8], col_sum: &mut [u32]) {
     debug_assert_eq!(row.len(), col_sum.len());
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `row.len() == col_sum.len()`.
-    unsafe {
-        wasm_simd::vaccum_u8_into_u32_simd128(row, col_sum);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for (acc, &v) in col_sum.iter_mut().zip(row) {
-        *acc += v as u32;
-    }
+    simd128_or_scalar!(wasm_simd::vaccum_u8_into_u32_simd128(row, col_sum), {
+        for (acc, &v) in col_sum.iter_mut().zip(row) {
+            *acc += v as u32;
+        }
+    });
 }
 
 fn box_hreduce_rgba32(col_sum: &[u32], dst: &mut [u8], w: usize, pw: usize, fx: usize, ny: u32) {
     debug_assert!(fx >= 1 && ny >= 1 && pw == w.div_ceil(fx));
     debug_assert_eq!(col_sum.len(), w * 4);
     debug_assert_eq!(dst.len(), pw * 4);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `fx >= 1`, `ny >= 1`, `pw == w.div_ceil(fx)`, `col_sum.len() == w * 4`, and `dst.len() == pw * 4`
-    // (all guaranteed by `box_downsample_rgba`).
-    unsafe {
-        wasm_simd::box_hreduce_rgba32_simd128(col_sum, dst, w, pw, fx, ny);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for ox in 0..pw {
-        let x0 = ox * fx;
-        let x1 = (x0 + fx).min(w);
-        let n = (x1 - x0) as u32 * ny;
-        let half = n / 2;
-        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-        for px in col_sum[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-            sr += px[0];
-            sg += px[1];
-            sb += px[2];
+    simd128_or_scalar!(wasm_simd::box_hreduce_rgba32_simd128(col_sum, dst, w, pw, fx, ny), {
+        for ox in 0..pw {
+            let (x0, x1) = (ox * fx, (ox * fx + fx).min(w));
+            let (n, mut s) = ((x1 - x0) as u32 * ny, [0u32; 3]);
+            for px in col_sum[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                for c in 0..3 {
+                    s[c] += px[c];
+                }
+            }
+            for c in 0..3 {
+                dst[ox * 4 + c] = ((s[c] + n / 2) / n) as u8;
+            }
         }
-        let d = ox * 4;
-        dst[d..d + 3].copy_from_slice(&[
-            ((sr + half) / n) as u8,
-            ((sg + half) / n) as u8,
-            ((sb + half) / n) as u8,
-        ]);
-    }
+    });
 }
 
 fn rgba_row_to_planar_f32_scale(src: &[u8], scale: f32, r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
     let n = r.len();
-    debug_assert_eq!(g.len(), n);
-    debug_assert_eq!(b.len(), n);
-    debug_assert_eq!(src.len(), n * 4);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: lengths checked above.
-    unsafe {
-        wasm_simd::rgba_row_to_planar_f32_scale_simd128(src, scale, r, g, b);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for (i, px) in src.as_chunks::<4>().0.iter().enumerate() {
-        r[i] = px[0] as f32 * scale;
-        g[i] = px[1] as f32 * scale;
-        b[i] = px[2] as f32 * scale;
-    }
+    debug_assert!(g.len() == n && b.len() == n && src.len() == n * 4);
+    simd128_or_scalar!(wasm_simd::rgba_row_to_planar_f32_scale_simd128(src, scale, r, g, b), {
+        for (i, px) in src.as_chunks::<4>().0.iter().enumerate() {
+            (r[i], g[i], b[i]) = (px[0] as f32 * scale, px[1] as f32 * scale, px[2] as f32 * scale);
+        }
+    });
 }
 
 fn vshift_rgba_to_u32(src: &[u8], dst: &mut [u32]) {
     debug_assert_eq!(src.len(), dst.len());
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `src.len() == dst.len()`.
-    unsafe {
-        wasm_simd::vshift_u8_to_u32_simd128(src, dst);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = (s as u32) << BITS;
-    }
+    simd128_or_scalar!(wasm_simd::vshift_u8_to_u32_simd128(src, dst), {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = (s as u32) << BITS;
+        }
+    });
 }
 
 fn vblend_rgba_to_u32(top: &[u8], bot: &[u8], wy: u32, dst: &mut [u32]) {
-    debug_assert_eq!(top.len(), dst.len());
-    debug_assert_eq!(bot.len(), dst.len());
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `top.len() == bot.len() == dst.len()`.
-    unsafe {
-        wasm_simd::vblend_u8_to_u32_simd128(top, bot, wy, dst);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
+    debug_assert!(top.len() == dst.len() && bot.len() == dst.len());
+    simd128_or_scalar!(wasm_simd::vblend_u8_to_u32_simd128(top, bot, wy, dst), {
         let w0 = ONE - wy;
         for ((d, &t), &b) in dst.iter_mut().zip(top).zip(bot) {
             *d = t as u32 * w0 + b as u32 * wy;
         }
-    }
+    });
 }
 
 fn hinterp_rgba32_to_planar_f32_scale(
@@ -406,27 +369,15 @@ fn hinterp_rgba32_to_planar_f32_scale(
     b: &mut [f32],
 ) {
     let n = r.len();
-    debug_assert_eq!(g.len(), n);
-    debug_assert_eq!(b.len(), n);
-    debug_assert_eq!(x0.len(), n);
-    debug_assert_eq!(wx.len(), n);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: caller asserted every `x0[i] < sw` and `v.len() == (sw + 1) * 4`, so `x0[i] * 4 + 8 <= v.len()`.
-    unsafe {
-        wasm_simd::hinterp_rgba32_to_planar_f32_scale_simd128(v, x0, wx, scale, r, g, b);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for i in 0..n {
-        let base = x0[i] as usize * 4;
-        let w1 = wx[i];
-        let w0 = ONE - w1;
-        let rv = (v[base] * w0 + v[base + 4] * w1 + HALF) >> SHIFT;
-        let gv = (v[base + 1] * w0 + v[base + 5] * w1 + HALF) >> SHIFT;
-        let bv = (v[base + 2] * w0 + v[base + 6] * w1 + HALF) >> SHIFT;
-        r[i] = rv as f32 * scale;
-        g[i] = gv as f32 * scale;
-        b[i] = bv as f32 * scale;
-    }
+    debug_assert!(g.len() == n && b.len() == n && x0.len() == n && wx.len() == n);
+    simd128_or_scalar!(wasm_simd::hinterp_rgba32_to_planar_f32_scale_simd128(v, x0, wx, scale, r, g, b), {
+        for i in 0..n {
+            let (base, w1) = (x0[i] as usize * 4, wx[i]);
+            let w0 = ONE - w1;
+            let ch = |c: usize| (((v[base + c] * w0 + v[base + 4 + c] * w1 + HALF) >> SHIFT) as f32) * scale;
+            (r[i], g[i], b[i]) = (ch(0), ch(1), ch(2));
+        }
+    });
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

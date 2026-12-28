@@ -165,14 +165,11 @@ impl ValueHeadTrainer {
     }
 
     fn transition_coords(&self) -> Vec<(usize, usize)> {
-        let total: usize = self.episodes.iter().map(|e| e.num_frames - 1).sum();
-        let mut coords = Vec::with_capacity(total);
-        for (ep_idx, ep) in self.episodes.iter().enumerate() {
-            for t in 0..(ep.num_frames - 1) {
-                coords.push((ep_idx, t));
-            }
-        }
-        coords
+        self.episodes
+            .iter()
+            .enumerate()
+            .flat_map(|(ep_idx, ep)| (0..(ep.num_frames - 1)).map(move |t| (ep_idx, t)))
+            .collect()
     }
 
     /// Run `cfg.epochs` epochs of episode-aware TD(λ) distributional value training and return
@@ -322,17 +319,12 @@ impl ValueHeadTrainer {
                 // terminal/truncated final observation retains its ending episode's real history.
                 let window_start = t.saturating_sub(l - 1);
                 let scan_end = if t + 1 == ep.num_frames { t.saturating_sub(1) } else { t };
-                let mut ep_start = window_start;
-                for k in (window_start..scan_end).rev() {
-                    if ep.dones[k] != DoneFlag::Running {
-                        ep_start = k + 1;
-                        break;
-                    }
-                }
+                let ep_start = (window_start..scan_end)
+                    .rev()
+                    .find(|&k| ep.dones[k] != DoneFlag::Running)
+                    .map_or(window_start, |k| k + 1);
                 for slot in 0..l {
-                    let back = (l - 1) - slot;
-                    let fi = t.saturating_sub(back).max(ep_start);
-                    buf.extend_from_slice(ep.frame_slice(fi));
+                    buf.extend_from_slice(ep.frame_slice(t.saturating_sub((l - 1) - slot).max(ep_start)));
                 }
             }
         }
@@ -401,39 +393,31 @@ mod tests {
 
     #[test]
     fn pack_state_batch_clamps_context_at_terminated_and_truncated_resets() {
-        for boundary in [DoneFlag::Terminated, DoneFlag::Truncated] {
-            let t_a = make_const_frame_trainer([-9.0, 0.25, 0.75], vec![boundary, DoneFlag::Running], 2);
-            let t_b = make_const_frame_trainer([9.0, 0.25, 0.75], vec![boundary, DoneFlag::Running], 2);
-            // State 1 immediately follows the reset boundary on transition 0: changing `f0` must not
-            // alter the packed `[f1, f1]` input!
-            let s1_a = t_a.pack_state_batch(&[(0, 1)]).unwrap().to_vec::<f32>().unwrap();
-            let s1_b = t_b.pack_state_batch(&[(0, 1)]).unwrap().to_vec::<f32>().unwrap();
-            assert_eq!(s1_a, s1_b, "post-reset state 1 leaked pre-reset frame across {boundary:?}");
-            assert!(s1_a.iter().all(|&v| v == 0.25), "post-reset state 1 must repeat f1");
-
-            // State 2 follows Running transition 1: packs `[f1, f2]`, unaffected by `f0`.
-            let s2_a = t_a.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
-            let s2_b = t_b.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
-            assert_eq!(s2_a, s2_b);
-            assert!(s2_a[..3 * 16].iter().all(|&v| v == 0.25));
-            assert!(s2_a[3 * 16..].iter().all(|&v| v == 0.75));
+        use DoneFlag::{Running, Terminated, Truncated};
+        let pack = |t: &ValueHeadTrainer, idx: usize| {
+            t.pack_state_batch(&[(0, idx)]).unwrap().to_vec::<f32>().unwrap()
+        };
+        let check_slots = |v: &[f32], want: &[f32]| {
+            for (i, &w) in want.iter().enumerate() {
+                assert!(v[i * 48..(i + 1) * 48].iter().all(|&x| x == w), "slot {i} expected {w}");
+            }
+        };
+        for boundary in [Terminated, Truncated] {
+            let t_a = make_const_frame_trainer([-9.0, 0.25, 0.75], vec![boundary, Running], 2);
+            let t_b = make_const_frame_trainer([9.0, 0.25, 0.75], vec![boundary, Running], 2);
+            let (s1_a, s2_a) = (pack(&t_a, 1), pack(&t_a, 2));
+            assert_eq!(s1_a, pack(&t_b, 1), "post-reset state 1 leaked pre-reset frame across {boundary:?}");
+            assert_eq!(s2_a, pack(&t_b, 2));
+            check_slots(&s1_a, &[0.25, 0.25]);
+            check_slots(&s2_a, &[0.25, 0.75]);
         }
-
-        // Final time-limit observation (`dones = [Running, Truncated]`, `t = 2 = num_frames - 1`)
-        // must retain its real ending-episode history `[f1, f2]` (never `[f2, f2]`) for V(s_T).
-        let t_trunc =
-            make_const_frame_trainer([0.1, 0.25, 0.75], vec![DoneFlag::Running, DoneFlag::Truncated], 2);
-        let s_final = t_trunc.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
-        assert!(s_final[..3 * 16].iter().all(|&v| v == 0.25), "final truncated frame must retain f1 history");
-        assert!(s_final[3 * 16..].iter().all(|&v| v == 0.75), "final truncated frame must end with f2");
-
-        // Final truncated frame preceded by an earlier interior reset (`[Terminated, Truncated]`, L=3)
-        // clamps at `ep_start = 1`, packing `[f1, f1, f2]` without leaking `f0`.
-        let t_reset_trunc =
-            make_const_frame_trainer([0.1, 0.25, 0.75], vec![DoneFlag::Terminated, DoneFlag::Truncated], 3);
-        let s_rt = t_reset_trunc.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
-        assert!(s_rt[..3 * 16].iter().all(|&v| v == 0.25), "slot 0 must clamp to f1");
-        assert!(s_rt[3 * 16..6 * 16].iter().all(|&v| v == 0.25), "slot 1 must be f1");
-        assert!(s_rt[6 * 16..].iter().all(|&v| v == 0.75), "slot 2 must be f2");
+        check_slots(
+            &pack(&make_const_frame_trainer([0.1, 0.25, 0.75], vec![Running, Truncated], 2), 2),
+            &[0.25, 0.75],
+        );
+        check_slots(
+            &pack(&make_const_frame_trainer([0.1, 0.25, 0.75], vec![Terminated, Truncated], 3), 2),
+            &[0.25, 0.25, 0.75],
+        );
     }
 }

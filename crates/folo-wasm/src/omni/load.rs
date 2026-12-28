@@ -2,14 +2,14 @@
 //! backend placement with a 1-step Euler async-readback probe.
 
 use folo_omni::{LatentOmniModel, OmniModel, OmniWeightsMeta, load_omni_weights_from_bytes};
-use folo_world::{SampleConfig, load_world_vae_from_bytes};
+use folo_world::SampleConfig;
 
 use super::OmniRuntime;
 use super::engine::OmniEngine;
 use super::options::OmniLoadOptions;
 use crate::detector::err;
 use crate::runtime::{
-    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, load_gpu_runtime,
+    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, load_gpu_runtime, load_latent_pair_generic,
     load_owned_bytes_with_fallback, load_with_backend_fallback,
 };
 
@@ -29,7 +29,14 @@ impl OmniRuntime {
             return load_with_backend_fallback(
                 opts.backend,
                 |_| {
-                    let pair = load_latent_omni_pair(&bytes, vae_bytes)?;
+                    let pair = load_latent_pair_generic(
+                        &bytes,
+                        vae_bytes,
+                        load_omni_weights_from_bytes,
+                        |m| m.config().latent_space,
+                        "load: omni model is pixel-space (latent_space=false); omit options.vaeBytes when loading pixel-space models",
+                        LatentOmniModel::new,
+                    )?;
                     validate_model_dimensions(&pair.0)?;
                     Ok(pair)
                 },
@@ -175,21 +182,6 @@ fn validate_dimensions_budget(
         check_buf_budget(&[b, c, mh, mw, 4], limit, &format!("f32 memory buffer ({b}x{c}x{mh}x{mw})"))?;
     }
     Ok(())
-}
-
-fn load_latent_omni_pair(
-    model_bytes: &[u8],
-    vae_bytes: &[u8],
-) -> Result<(LatentOmniModel, OmniWeightsMeta), String> {
-    let (omni, meta) = load_omni_weights_from_bytes(model_bytes.to_vec()).map_err(err)?;
-    if !omni.config().latent_space {
-        return Err(
-            "load: omni model is pixel-space (latent_space=false); omit options.vaeBytes when loading pixel-space models"
-                .into(),
-        );
-    }
-    let (vae, _) = load_world_vae_from_bytes(vae_bytes.to_vec()).map_err(err)?;
-    Ok((LatentOmniModel::new(omni, vae).map_err(err)?, meta))
 }
 
 #[cfg(test)]

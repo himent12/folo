@@ -139,60 +139,61 @@ impl FlowWorldModel {
             rng,
         )?;
 
-        let mut down_levels = Vec::with_capacity(4);
-        for level in 0..4 {
-            let c = ch[level];
-            let mut blocks = Vec::with_capacity(spec.blocks_per_level);
-            for _ in 0..spec.blocks_per_level {
-                blocks.push(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?));
-            }
-            let downsample = if level < 3 {
-                Some(Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng)?)
-            } else {
-                None
-            };
-            down_levels.push(DownLevel { blocks, downsample });
-        }
+        let down_levels = (0..4)
+            .map(|level| {
+                let c = ch[level];
+                let blocks = (0..spec.blocks_per_level)
+                    .map(|_| Ok(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let downsample = (level < 3)
+                    .then(|| {
+                        Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng)
+                    })
+                    .transpose()?;
+                Ok(DownLevel { blocks, downsample })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
-        let spatial_memory = if config.memory_channels > 0 {
-            Some(BottleneckMemory::new(config.memory_kind, mid_c, config.memory_channels, rng)?)
-        } else {
-            None
-        };
-        let head_dim = mid_c / spec.attn_heads;
-        let rope2d = Arc::new(RoPE2d::new(head_dim, config.max_grid_hw, config.max_grid_hw)?);
-        let mut mid_attn = Vec::with_capacity(spec.attn_layers);
-        for _ in 0..spec.attn_layers {
-            mid_attn.push(Arc::new(BottleneckAttnBlock::new(mid_c, spec.attn_heads, groups, rng)?));
-        }
+        let spatial_memory = (config.memory_channels > 0)
+            .then(|| BottleneckMemory::new(config.memory_kind, mid_c, config.memory_channels, rng))
+            .transpose()?;
+        let rope2d = Arc::new(RoPE2d::new(mid_c / spec.attn_heads, config.max_grid_hw, config.max_grid_hw)?);
+        let mid_attn = (0..spec.attn_layers)
+            .map(|_| Ok(Arc::new(BottleneckAttnBlock::new(mid_c, spec.attn_heads, groups, rng)?)))
+            .collect::<Result<Vec<_>>>()?;
         let mid_res2 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
 
-        let mut up_levels = Vec::with_capacity(4);
-        for level in (0..4).rev() {
-            let c = ch[level];
-            let mut blocks = Vec::with_capacity(spec.blocks_per_level);
-            // First block receives concatenated `[decoder_feat, skip_feat]` with `2 * c` channels.
-            blocks.push(Arc::new(AdaGnResBlock::new(2 * c, c, cond_dim, groups, rng)?));
-            for _ in 1..spec.blocks_per_level {
-                blocks.push(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?));
-            }
-            let upsample = if level > 0 { Some(UpStage::new(c, ch[level - 1], rng)?) } else { None };
-            up_levels.push(UpLevel { blocks, upsample });
-        }
+        let up_levels = (0..4)
+            .rev()
+            .map(|level| {
+                let c = ch[level];
+                // First block receives concatenated `[decoder_feat, skip_feat]` with `2 * c` channels.
+                let blocks = (0..spec.blocks_per_level)
+                    .map(|i| {
+                        Ok(Arc::new(AdaGnResBlock::new(
+                            if i == 0 { 2 * c } else { c },
+                            c,
+                            cond_dim,
+                            groups,
+                            rng,
+                        )?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let upsample = (level > 0).then(|| UpStage::new(c, ch[level - 1], rng)).transpose()?;
+                Ok(UpLevel { blocks, upsample })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        let c_z = config.latent_channels;
         let out_norm = GroupNorm::new(groups.min(ch[0]), ch[0])?;
         let out_film = FiLM::new(cond_dim, ch[0])?;
         // Zero-initialise output projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
-        let out_conv = zero_conv2d(Conv2dConfig::new(ch[0], c_z, 3).padding(1))?;
-
-        let reward_done_head = if config.predict_reward_done {
-            Some(RewardDoneHead::new_for_spec(mid_c, ch[0], cond_dim, format_spec, rng)?)
-        } else {
-            None
-        };
+        let out_conv = zero_conv2d(Conv2dConfig::new(ch[0], config.latent_channels, 3).padding(1))?;
+        let reward_done_head = config
+            .predict_reward_done
+            .then(|| RewardDoneHead::new_for_spec(mid_c, ch[0], cond_dim, format_spec, rng))
+            .transpose()?;
 
         Ok(Self {
             config,
@@ -445,19 +446,16 @@ mod tests {
             let yo = blk.forward_owned(xo.clone(), &co)?;
             let go = yo.mul(&w)?.mean_all()?.backward()?;
             assert_eq!(bits(&yb), bits(&yo), "grad forward mismatch for {in_ch}->{out_ch}");
-            for (got, want, label) in [
-                (go.get(&xo).unwrap(), gb.get(&xb).unwrap(), "dx"),
-                (go.get(&co).unwrap(), gb.get(&cb).unwrap(), "dcond"),
-            ] {
+            let chk = |got: &Tensor, want: &Tensor, label: &str| -> Result<()> {
                 for (a, b) in got.to_vec::<f32>()?.into_iter().zip(want.to_vec::<f32>()?) {
                     assert!((a - b).abs() <= 1e-6, "{in_ch}->{out_ch} {label}: {a} vs {b}");
                 }
-            }
+                Ok(())
+            };
+            chk(go.get(&xo).unwrap(), gb.get(&xb).unwrap(), "dx")?;
+            chk(go.get(&co).unwrap(), gb.get(&cb).unwrap(), "dcond")?;
             for (name, p) in blk.named_parameters() {
-                let (ga, gb) = (go.get(&p).unwrap().to_vec::<f32>()?, gb.get(&p).unwrap().to_vec::<f32>()?);
-                for (a, b) in ga.into_iter().zip(gb) {
-                    assert!((a - b).abs() <= 1e-6, "{in_ch}->{out_ch} {name}: {a} vs {b}");
-                }
+                chk(go.get(&p).unwrap(), gb.get(&p).unwrap(), &name)?;
             }
         }
         Ok(())
@@ -467,7 +465,6 @@ mod tests {
     fn flow_world_buffer_reuse_preserves_live_outputs_and_backward() -> Result<()> {
         use crate::config::{MemoryKind, WorldActionConfig, WorldScale};
 
-        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         for (mem_ch, mem_kind, with_rd) in [
             (0usize, MemoryKind::ConvGru, false),
             (8, MemoryKind::ConvGru, true),
@@ -486,78 +483,19 @@ mod tests {
             let mut model = FlowWorldModel::new(cfg, &mut rng)?;
             {
                 let _ng = folo_core::no_grad();
-                model.out_conv.weight.copy_from(&Tensor::randn(
-                    model.out_conv.weight.dims(),
-                    0.0,
-                    0.05,
-                    &mut rng,
-                ))?;
+                let w = &model.out_conv.weight;
+                w.copy_from(&Tensor::randn(w.dims(), 0.0, 0.05, &mut rng))?;
             }
-            let x1 = Tensor::randn([1, 3, 8, 8], 0.0, 0.5, &mut rng);
-            let ctx1 = Tensor::randn([1, 6, 8, 8], 0.0, 0.5, &mut rng);
-            let t = Tensor::from_slice(&[0.3f32], [1])?;
-            let tau = Tensor::zeros([1]);
-            let act = Tensor::from_slice(&[0u32, 1], [1, 2])?;
-            let mem1 = model.memory_shape(1, [8, 8]).map(|s| Tensor::randn(s, 0.0, 0.2, &mut rng));
-
-            // 1. Grad vs no_grad bit-exactness on 8x8 (direct convs) + live-output isolation across
-            //    a second pooled inference pass with different inputs.
-            let out_grad = model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, mem1.as_ref())?;
-            let (out_ng, v_bits, r_bits, d_bits, m_bits) = {
-                let _ng = folo_core::no_grad();
-                let out = folo_core::cpu::in_pool(|| {
-                    model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, mem1.as_ref())
-                })?;
-                let vb = bits(&out.velocity);
-                let rb = out.reward.as_ref().map(bits);
-                let db = out.done_logits.as_ref().map(bits);
-                let mb = out.memory_out.as_ref().map(bits);
-                assert_eq!(vb, bits(&out_grad.velocity));
-                assert_eq!(rb, out_grad.reward.as_ref().map(bits));
-                assert_eq!(db, out_grad.done_logits.as_ref().map(bits));
-                assert_eq!(mb, out_grad.memory_out.as_ref().map(bits));
-                // Second pooled forward must not clobber retained outputs from the first call.
-                let x2 = Tensor::randn([1, 3, 8, 8], 0.0, 0.5, &mut rng);
-                let ctx2 = Tensor::randn([1, 6, 8, 8], 0.0, 0.5, &mut rng);
-                let _ = folo_core::cpu::in_pool(|| {
-                    model.predict_velocity_with_memory(&x2, &ctx2, &t, &tau, &act, mem1.as_ref())
-                })?;
-                (out, vb, rb, db, mb)
-            };
-            assert_eq!(bits(&out_ng.velocity), v_bits);
-            assert_eq!(out_ng.reward.as_ref().map(bits), r_bits);
-            assert_eq!(out_ng.done_logits.as_ref().map(bits), d_bits);
-            assert_eq!(out_ng.memory_out.as_ref().map(bits), m_bits);
-
-            // 2. Autograd backward + checkpoint parity.
-            let x_leaf = x1.detach().requires_grad_();
-            let o1 = model.predict_velocity_with_memory(&x_leaf, &ctx1, &t, &tau, &act, mem1.as_ref())?;
-            let mut loss = o1.velocity.square()?.mean_all()?;
-            if let Some(r) = &o1.reward {
-                loss = loss.add(&r.square()?.mean_all()?)?;
-            }
-            if let Some(m) = &o1.memory_out {
-                loss = loss.add(&m.square()?.mean_all()?)?;
-            }
-            let g1 = loss.backward()?;
-            let dx1 = g1.get(&x_leaf).unwrap().to_vec::<f32>()?;
-            assert!(dx1.iter().all(|v| v.is_finite()) && dx1.iter().any(|&v| v.abs() > 1e-6));
-
-            model.set_grad_checkpoint(true);
-            let x_ckpt = x1.detach().requires_grad_();
-            let o2 = model.predict_velocity_with_memory(&x_ckpt, &ctx1, &t, &tau, &act, mem1.as_ref())?;
-            let mut loss2 = o2.velocity.square()?.mean_all()?;
-            if let Some(r) = &o2.reward {
-                loss2 = loss2.add(&r.square()?.mean_all()?)?;
-            }
-            if let Some(m) = &o2.memory_out {
-                loss2 = loss2.add(&m.square()?.mean_all()?)?;
-            }
-            let g2 = loss2.backward()?;
-            let dx2 = g2.get(&x_ckpt).unwrap().to_vec::<f32>()?;
-            for (a, b) in dx1.iter().zip(&dx2) {
-                assert!((a - b).abs() <= 1e-5, "grad_checkpoint dx mismatch: {a} vs {b}");
-            }
+            super::super::assert_pooled_and_checkpoint_parity(
+                &mut model,
+                FlowWorldModel::set_grad_checkpoint,
+                8,
+                0.3,
+                [0, 1],
+                true,
+                &mut rng,
+                &format!("unet mem={mem_ch} kind={mem_kind:?} rd={with_rd}"),
+            )?;
         }
         Ok(())
     }

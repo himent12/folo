@@ -5,7 +5,6 @@
 mod common;
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace, EnvConfig, ResizeMode, create_env, resize_frame};
 use folo_nn::Module;
 use folo_wasm::detector::rgba_to_image;
@@ -16,14 +15,14 @@ use folo_wasm::{
 };
 use folo_world::{
     FlowWorldModel, LatentFlowWorldModel, OdeSolver, PlannerConfig, PlannerKind, RolloutEngine, RolloutStep,
-    SampleConfig, WorldActionConfig, WorldModelConfig, WorldPlanner, WorldScale, WorldVae, WorldVaeConfig,
-    WorldVaeMeta, WorldWeightsMeta, load_world_vae_from_bytes, load_world_weights_from_bytes,
-    write_world_vae_to_bytes, write_world_weights_to_bytes,
+    SampleConfig, WorldActionConfig, WorldModelConfig, WorldPlanner, WorldScale, WorldVaeConfig,
+    WorldWeightsMeta, load_world_vae_from_bytes, load_world_weights_from_bytes, write_world_weights_to_bytes,
 };
 
 use common::{
-    assert_close_f32, assert_opt_f32_close, assert_rgba_close, detector_only_bytes, env_space, from_json,
-    has_gpu, pattern_rgba, rgb_to_rgba,
+    assert_close_f32, assert_json_err_all, assert_opt_f32_close, assert_rgba_close, block_on,
+    build_vae_bytes, detector_only_bytes, env_space, from_json, has_gpu, pattern_rgba, perturb_named,
+    rgb_to_rgba,
 };
 
 fn build_world_bytes(
@@ -34,24 +33,14 @@ fn build_world_bytes(
     seed: u64,
 ) -> Vec<u8> {
     let model = FlowWorldModel::new(cfg.clone(), &mut Rng::seed(seed)).unwrap();
-    let mut rng = Rng::seed(seed.wrapping_add(101));
-    let _g = no_grad();
-    for (name, p) in model.named_parameters() {
-        if name.starts_with("out_conv.")
-            || name.contains("film.proj.")
-            || name.contains("fuse_out.")
-            || name.contains("reward_done_head.")
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.14, &mut rng)).unwrap();
-        }
-    }
+    perturb_named(
+        &model,
+        seed.wrapping_add(101),
+        0.14,
+        &["out_conv.", "film.proj.", "fuse_out.", "reward_done_head."],
+    );
     write_world_weights_to_bytes(&model, &WorldWeightsMeta::new(cfg, solver, steps, space).unwrap(), None)
         .unwrap()
-}
-
-fn build_vae_bytes(cfg: WorldVaeConfig, seed: u64) -> Vec<u8> {
-    let vae = WorldVae::new(cfg.clone(), &mut Rng::seed(seed)).unwrap();
-    write_world_vae_to_bytes(&vae, &WorldVaeMeta::new(cfg).unwrap(), None).unwrap()
 }
 
 fn tiny_world_bytes(env_id: &str, continuous: bool, solver: OdeSolver, steps: usize, seed: u64) -> Vec<u8> {
@@ -89,15 +78,15 @@ fn cpu_load(steps: Option<u32>, seed: Option<u64>) -> WorldLoadOptions {
 }
 
 fn load_world(bytes: Vec<u8>, opts: WorldLoadOptions) -> WorldRuntime {
-    pollster::block_on(WorldRuntime::load(bytes, opts)).unwrap()
+    block_on(WorldRuntime::load(bytes, opts)).unwrap()
 }
 
 fn load_world_vae(model: &[u8], vae: &[u8], opts: WorldLoadOptions) -> WorldRuntime {
-    pollster::block_on(WorldRuntime::load_with_vae(model, vae, opts)).unwrap()
+    block_on(WorldRuntime::load_with_vae(model, vae, opts)).unwrap()
 }
 
 fn step_d(rt: &WorldRuntime, act: u32, opts: WorldStepOptions) -> WorldStepOutput {
-    pollster::block_on(rt.step_discrete(act, opts)).unwrap()
+    block_on(rt.step_discrete(act, opts)).unwrap()
 }
 
 fn step_d0(rt: &WorldRuntime, act: u32) -> WorldStepOutput {
@@ -105,15 +94,15 @@ fn step_d0(rt: &WorldRuntime, act: u32) -> WorldStepOutput {
 }
 
 fn step_c(rt: &WorldRuntime, act: &[f32], opts: WorldStepOptions) -> WorldStepOutput {
-    pollster::block_on(rt.step_continuous(act, opts)).unwrap()
+    block_on(rt.step_continuous(act, opts)).unwrap()
 }
 
 fn plan_rt(rt: &WorldRuntime, opts: WorldPlanOptions) -> WorldPlanResult {
-    pollster::block_on(rt.plan(opts)).unwrap()
+    block_on(rt.plan(opts)).unwrap()
 }
 
 fn plan_step_rt(rt: &WorldRuntime, p_opts: WorldPlanOptions) -> WorldPlanAndStepOutput {
-    pollster::block_on(rt.plan_and_step(p_opts, WorldStepOptions::default())).unwrap()
+    block_on(rt.plan_and_step(p_opts, WorldStepOptions::default())).unwrap()
 }
 
 fn native_pixel_engine(
@@ -215,7 +204,6 @@ fn cpu_discrete_and_continuous_rollouts_match_native_engine() {
     let (f0, f1) = (pattern_rgba(48, 40, 0), pattern_rgba(48, 40, 33));
     rt.reset_rgba(&[&f0, &f1], 48, 40, Some(77)).unwrap();
     reset_rgba_native(&mut native, &[&f0, &f1], 48, 40, [32, 32], 77);
-
     for (idx, (act, step_j, native_cfg)) in [
         (1u32, "{}", SampleConfig::new(OdeSolver::Euler, 2)),
         (
@@ -228,8 +216,10 @@ fn cpu_discrete_and_continuous_rollouts_match_native_engine() {
     .into_iter()
     .enumerate()
     {
-        let got = step_d(&rt, act, from_json(step_j));
-        let want = native.step_with_config(&Action::Discrete(act), &native_cfg).unwrap();
+        let (got, want) = (
+            step_d(&rt, act, from_json(step_j)),
+            native.step_with_config(&Action::Discrete(act), &native_cfg).unwrap(),
+        );
         assert_eq!(
             (got.step, got.width, got.height, got.real_rgba.is_none()),
             ((idx + 1) as u64, 32, 32, true)
@@ -239,7 +229,6 @@ fn cpu_discrete_and_continuous_rollouts_match_native_engine() {
     rt.set_sample_config(Some(OdeSolver::Heun), Some(3), Some(1.25)).unwrap();
     assert_eq!((rt.info().default_solver, rt.info().default_denoise_steps), (OdeSolver::Heun, 3));
 
-    // Continuous (`drive`) + shadow env + out-of-bounds rejection.
     let cbytes = continuous_world_bytes();
     let crt = load_world(cbytes.clone(), cpu_load(None, Some(55)));
     assert!(matches!(crt.info().action_space, ActionSpace::Continuous { dim: 2, .. }));
@@ -257,14 +246,16 @@ fn cpu_discrete_and_continuous_rollouts_match_native_engine() {
     ncont.reset_frames(&[ref_init.frame], Some(99)).unwrap();
 
     assert!(
-        pollster::block_on(crt.step_continuous(&[1.5, 0.0], WorldStepOptions::default()))
+        block_on(crt.step_continuous(&[1.5, 0.0], WorldStepOptions::default()))
             .unwrap_err()
             .contains("outside active shadow environment")
     );
     for action in [[0.5f32, 0.8], [-0.4, 0.3]] {
-        let got = step_c(&crt, &action, WorldStepOptions::default());
-        let want = ncont.step(&Action::Continuous(action.to_vec())).unwrap();
-        let ref_env = shadow.step(&Action::Continuous(action.to_vec()));
+        let (got, want, ref_env) = (
+            step_c(&crt, &action, WorldStepOptions::default()),
+            ncont.step(&Action::Continuous(action.to_vec())).unwrap(),
+            shadow.step(&Action::Continuous(action.to_vec())),
+        );
         assert_eq!(got.rgba, rgb_to_rgba(&want.frame_image().unwrap().data));
         assert_eq!(
             (got.real_rgba.as_deref(), got.real_reward, got.real_done),
@@ -296,22 +287,14 @@ fn snapshots_shadow_env_and_validation_errors() {
     rt.reset_rgba(&[&pattern_rgba(32, 32, 1)], 32, 32, None).unwrap();
     assert!(rt.info().shadow_env.is_none());
 
-    // Non-world file, garbage bytes, invalid options & actions reject cleanly.
-    let cpu_opts: WorldLoadOptions = from_json(r#"{"backend":"cpu"}"#);
-    assert!(
-        pollster::block_on(WorldRuntime::load(detector_only_bytes(), cpu_opts.clone()))
-            .err()
-            .unwrap()
-            .contains("world")
-    );
-    assert!(pollster::block_on(WorldRuntime::load(b"not a folo file".to_vec(), cpu_opts)).is_err());
-    assert!(
-        pollster::block_on(WorldRuntime::load(
-            discrete_world_bytes(),
-            from_json(r#"{"backend":"cpu","denoiseSteps":0}"#)
-        ))
-        .is_err()
-    );
+    for (bytes, opts, needle) in [
+        (detector_only_bytes(), r#"{"backend":"cpu"}"#, Some("world")),
+        (b"not a folo file".to_vec(), r#"{"backend":"cpu"}"#, None),
+        (discrete_world_bytes(), r#"{"backend":"cpu","denoiseSteps":0}"#, None),
+    ] {
+        let err = block_on(WorldRuntime::load(bytes, from_json(opts))).err().unwrap();
+        assert!(needle.is_none_or(|n| err.contains(n)), "{err}");
+    }
 
     let lo: WorldLoadOptions = from_json(
         r#"{"backend":"webgpu","precision":"f16","solver":"heun","denoiseSteps":3,"seed":7,"extra":1}"#,
@@ -320,9 +303,7 @@ fn snapshots_shadow_env_and_validation_errors() {
         (lo.backend, lo.precision, lo.solver, lo.denoise_steps, lo.seed),
         (BackendChoice::Webgpu, WorldPrecisionChoice::F16, Some(OdeSolver::Heun), Some(3), Some(7))
     );
-    for bad in [r#"{"precision":"int8"}"#, r#"{"solver":"rk4"}"#] {
-        assert!(serde_json::from_str::<WorldLoadOptions>(bad).is_err());
-    }
+    assert_json_err_all::<WorldLoadOptions>(&[r#"{"precision":"int8"}"#, r#"{"solver":"rk4"}"#]);
     let so: WorldStepOptions = from_json(r#"{"solver":"midpoint","denoiseSteps":2,"cfgScale":1.5}"#);
     assert_eq!((so.solver, so.denoise_steps, so.cfg_scale), (Some(OdeSolver::Midpoint), Some(2), Some(1.5)));
 
@@ -331,20 +312,25 @@ fn snapshots_shadow_env_and_validation_errors() {
             && rt.reset_rgba(&[&[0u8; 10]], 32, 32, None).is_err()
             && rt.reset_env("nonexistent_env", 0).is_err()
     );
-    assert!(pollster::block_on(rt.step_discrete(99, WorldStepOptions::default())).is_err());
-    assert!(pollster::block_on(rt.step_continuous(&[0.0, 0.0], WorldStepOptions::default())).is_err());
+    assert!(
+        block_on(rt.step_discrete(99, WorldStepOptions::default())).is_err()
+            && block_on(rt.step_continuous(&[0.0, 0.0], WorldStepOptions::default())).is_err()
+    );
     for bad in [
         from_json(r#"{"denoiseSteps":0}"#),
         from_json(r#"{"cfgScale":-0.5}"#),
         WorldStepOptions { cfg_scale: Some(f32::NAN), ..Default::default() },
     ] {
-        assert!(pollster::block_on(rt.step_discrete(0, bad.clone())).is_err());
-        assert!(rt.set_sample_config(bad.solver, bad.denoise_steps, bad.cfg_scale).is_err());
+        assert!(
+            block_on(rt.step_discrete(0, bad.clone())).is_err()
+                && rt.set_sample_config(bad.solver, bad.denoise_steps, bad.cfg_scale).is_err()
+        );
     }
     let crt = load_world(continuous_world_bytes(), cpu_load(None, None));
-    assert!(pollster::block_on(crt.step_discrete(0, WorldStepOptions::default())).is_err());
-    assert!(pollster::block_on(crt.step_continuous(&[0.0], WorldStepOptions::default())).is_err());
-    assert!(pollster::block_on(crt.step_continuous(&[f32::NAN, 0.0], WorldStepOptions::default())).is_err());
+    assert!(block_on(crt.step_discrete(0, WorldStepOptions::default())).is_err());
+    for bad_a in [&[0.0][..], &[f32::NAN, 0.0]] {
+        assert!(block_on(crt.step_continuous(bad_a, WorldStepOptions::default())).is_err());
+    }
 }
 
 #[test]
@@ -379,7 +365,7 @@ fn latent_vae_recurrent_memory_and_rectangular_models() {
     let cpu_opts = cpu_load(None, None);
     let bad_vae = build_vae_bytes(WorldVaeConfig::new(8, 4).with_base_channels(8).with_groups(4), 91);
     assert!(
-        pollster::block_on(WorldRuntime::load(model_bytes.clone(), cpu_opts.clone()))
+        block_on(WorldRuntime::load(model_bytes.clone(), cpu_opts.clone()))
             .err()
             .unwrap()
             .contains("load_with_vae")
@@ -390,15 +376,11 @@ fn latent_vae_recurrent_memory_and_rectangular_models() {
         (model_bytes.clone(), discrete_world_bytes(), "world-vae"),
     ] {
         assert!(
-            pollster::block_on(WorldRuntime::load_with_vae(&m, &v, cpu_opts.clone()))
-                .err()
-                .unwrap()
-                .contains(needle),
+            block_on(WorldRuntime::load_with_vae(&m, &v, cpu_opts.clone())).err().unwrap().contains(needle),
             "expected `{needle}`"
         );
     }
 
-    // Pixel recurrent memory (16x8 rectangular) + latent rectangular (64x32).
     let px_cfg = WorldModelConfig::new(
         WorldScale::TinyTest,
         [16, 8],
@@ -441,11 +423,14 @@ fn latent_vae_recurrent_memory_and_rectangular_models() {
     if !has_gpu() {
         return;
     }
-    for (prec_j, check_close) in [
-        (r#"{"backend":"webgpu","precision":"f32","solver":"euler","denoiseSteps":1,"seed":71}"#, true),
-        (r#"{"backend":"webgpu","precision":"f16","solver":"euler","denoiseSteps":1,"seed":71}"#, false),
-    ] {
-        let grt = load_world_vae(&model_bytes, &vae_bytes, from_json(prec_j));
+    for (prec, check_close) in [("f32", true), ("f16", false)] {
+        let grt = load_world_vae(
+            &model_bytes,
+            &vae_bytes,
+            from_json(&format!(
+                r#"{{"backend":"webgpu","precision":"{prec}","solver":"euler","denoiseSteps":1,"seed":71}}"#
+            )),
+        );
         grt.reset_rgba(&[&f0, &f1], 32, 32, Some(101)).unwrap();
         let gs = step_d0(&grt, 1);
         assert_eq!(gs.rgba.len(), 32 * 32 * 4);
@@ -576,14 +561,15 @@ fn cpu_and_gpu_mpc_planner_match_native_world_planner() {
     if !has_gpu() {
         return;
     }
-    let grt = load_world(
-        bytes.clone(),
-        from_json(r#"{"backend":"webgpu","precision":"f32","solver":"euler","denoiseSteps":1,"seed":3}"#),
-    );
-    let crt2 = load_world(
-        bytes,
-        from_json(r#"{"backend":"cpu","precision":"f32","solver":"euler","denoiseSteps":1,"seed":3}"#),
-    );
+    let mk = |b| {
+        load_world(
+            bytes.clone(),
+            from_json(&format!(
+                r#"{{"backend":"{b}","precision":"f32","solver":"euler","denoiseSteps":1,"seed":3}}"#
+            )),
+        )
+    };
+    let (grt, crt2) = (mk("webgpu"), mk("cpu"));
     grt.reset_env("breakout", 42).unwrap();
     crt2.reset_env("breakout", 42).unwrap();
     for (strategy, _, branches, beam_width, iterations, elites) in strategies {
@@ -604,19 +590,21 @@ fn cpu_and_gpu_mpc_planner_match_native_world_planner() {
 #[test]
 fn gpu_rollout_parity_with_cpu_and_f16_precision_option() {
     let bytes = discrete_world_bytes();
-    let cpu = load_world(
-        bytes.clone(),
-        from_json(r#"{"backend":"cpu","precision":"f16","solver":"euler","denoiseSteps":2,"seed":11}"#),
-    );
+    let mk = |b, p, steps| {
+        load_world(
+            bytes.clone(),
+            from_json(&format!(
+                r#"{{"backend":"{b}","precision":"{p}","solver":"euler","denoiseSteps":{steps},"seed":11}}"#
+            )),
+        )
+    };
+    let cpu = mk("cpu", "f16", 2);
     assert_eq!((cpu.info().backend, cpu.info().precision), (Backend::Cpu, WorldPrecision::F32));
     assert!(cpu.info().precision_fallback.as_deref().is_some_and(|w| w.contains("GPU")));
     if !has_gpu() {
         return;
     }
-    let gpu = load_world(
-        bytes.clone(),
-        from_json(r#"{"backend":"webgpu","precision":"f32","solver":"euler","denoiseSteps":2,"seed":11}"#),
-    );
+    let gpu = mk("webgpu", "f32", 2);
     assert_eq!(cpu.reset_env("arena", 42).unwrap(), gpu.reset_env("arena", 42).unwrap());
     for act in [1u32, 3, 2] {
         let (sc, sg) = (step_d0(&cpu, act), step_d0(&gpu, act));
@@ -624,12 +612,8 @@ fn gpu_rollout_parity_with_cpu_and_f16_precision_option() {
         assert_opt_f32_close(sg.reward, sc.reward, 5e-3, "gpu reward");
         assert_eq!(sg.done, sc.done);
     }
-    let gpu_f16 = load_world(
-        bytes,
-        from_json(r#"{"backend":"webgpu","precision":"f16","solver":"euler","denoiseSteps":1,"seed":11}"#),
-    );
+    let gpu_f16 = mk("webgpu", "f16", 1);
     let _ = gpu_f16.reset_env("arena", 42).unwrap();
     let sf = step_d0(&gpu_f16, 1);
-    assert_eq!(sf.rgba.len(), 32 * 32 * 4);
-    assert!(sf.reward.is_some_and(f32::is_finite));
+    assert!(sf.rgba.len() == 32 * 32 * 4 && sf.reward.is_some_and(f32::is_finite));
 }

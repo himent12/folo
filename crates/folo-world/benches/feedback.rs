@@ -17,16 +17,18 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::common::{GpuBenchEnv, prep_eval, sync};
+    use super::common::{
+        GpuBenchEnv, alternating_timed, env_flag, env_parse, hash_rollout_step, load_dit_weights, median_f64,
+        prep_eval, sync, to_cpu_f32,
+    };
     use folo_core::{DType, Device, Tensor, no_grad, rng::Rng};
     use folo_data::{
         Image,
         world::{Action, EnvConfig, WorldDataset, create_env, open_world},
     };
-    use folo_nn::io::FoloFile;
     use folo_world::{
-        DiTWorldConfig, DiTWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel,
-        image_to_neg_one_tensor, load_world_weights,
+        OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig, WorldModel, image_to_neg_one_tensor,
+        load_world_weights,
     };
     use std::time::Instant;
 
@@ -75,15 +77,12 @@ mod native {
             let game = std::env::var("FOLO_BENCH_GAME").expect("set FOLO_BENCH_GAME or FOLO_BENCH_DATA");
             let cfg = EnvConfig { resolution: [64, 64], continuous: Some(false), ..Default::default() };
             let mut env = create_env(&game, cfg).unwrap();
-            let seed0: u64 = std::env::var("FOLO_BENCH_SEED").map_or(700_212, |s| s.parse().unwrap());
+            let seed0: u64 = env_parse("FOLO_BENCH_SEED", 700_212);
             assert_eq!(env.action_space().size(), nact);
             for i in 0..TRIALS * 4 {
                 let seed = seed0.checked_add(i as u64).unwrap();
-                let mut state = seed;
-                let mut frames = vec![env.reset(seed).frame];
-                let mut steps = Vec::new();
-                let mut rewards = Vec::new();
-                let mut terminal = false;
+                let (mut state, mut frames, mut steps, mut rewards, mut terminal) =
+                    (seed, vec![env.reset(seed).frame], Vec::new(), Vec::new(), false);
                 let burn = (i * 7) % 32;
                 for _ in 0..burn + k - 1 {
                     state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -116,12 +115,8 @@ mod native {
         cases
     }
 
-    fn data(t: &Tensor) -> Vec<f32> {
-        t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
-    }
-
     fn pixels(img: &Image) -> Vec<f32> {
-        let v = data(&image_to_neg_one_tensor(img, Device::Cpu, DType::F32).unwrap());
+        let v = to_cpu_f32(&image_to_neg_one_tensor(img, Device::Cpu, DType::F32).unwrap());
         assert_eq!(v.len(), 3 * HW);
         v
     }
@@ -202,6 +197,40 @@ mod native {
             self.temporal += delta / (3 * HW) as f64;
             self.similarity += ssim(p, gt);
         }
+        fn observe_reward(&mut self, pred: Option<f32>, truth: Option<&[f32]>, j: usize) {
+            if let (Some(r), Some(rs)) = (pred, truth) {
+                self.reward += f64::from((r - rs[j]).abs());
+                self.n_rewards += 1;
+            }
+        }
+
+        fn csv_prefix(&self, seed: u64) -> String {
+            let n = HORIZON as f64;
+            format!(
+                "{seed},{},{},{},{},{},{},{},{}",
+                self.first,
+                self.quality / n,
+                self.similarity / n,
+                self.moving_error,
+                self.moving,
+                self.temporal / n,
+                self.reward,
+                self.n_rewards
+            )
+        }
+    }
+
+    fn mse_psnr(a: &[f32], b: &[f32]) -> f64 {
+        let sq: f64 = a.iter().zip(b).map(|(x, y)| f64::from(x - y).powi(2)).sum();
+        assert!(sq.is_finite());
+        psnr(sq / b.len() as f64)
+    }
+
+    fn write_f32s(w: &mut std::io::BufWriter<std::fs::File>, vals: &[f32]) {
+        use std::io::Write;
+        for &x in vals {
+            w.write_all(&x.to_le_bytes()).unwrap();
+        }
     }
 
     fn reset<W: WorldModel>(engine: &mut RolloutEngine<W>, t: &Trial, ctx: usize) {
@@ -211,41 +240,25 @@ mod native {
     // A short, CPU-only measurement for comparing revisions. The fingerprint
     // covers what flows into the next step as well as the displayed result.
     fn check_cpu<W: WorldModel>(engine: &mut RolloutEngine<W>, cases: &[Trial], ctx: usize, count: usize) {
+        use std::io::{BufWriter, Write};
         assert!((1..=cases.len()).contains(&count), "choose 1..={} windows", cases.len());
         reset(engine, &cases[0], ctx);
         for a in &cases[0].steps[ctx - 1..ctx + 1] {
             std::hint::black_box(engine.step(a).unwrap());
         }
-        use std::io::{BufWriter, Write};
-        let mut dump = std::env::var_os("FOLO_BENCH_CPU_DUMP").map(|path| {
-            BufWriter::new(std::fs::File::create_new(path).expect("choose a fresh FOLO_BENCH_CPU_DUMP"))
+        let mut dump = std::env::var_os("FOLO_BENCH_CPU_DUMP").map(|p| {
+            BufWriter::new(std::fs::File::create_new(p).expect("choose a fresh FOLO_BENCH_CPU_DUMP"))
         });
         let mut hash = 0xcbf29ce484222325u64;
         for t in &cases[..count] {
             reset(engine, t, ctx);
             for a in &t.steps[ctx - 1..] {
                 let out = engine.step(a).unwrap();
-                for (kind, tensor) in [
-                    Some(out.frame),
-                    Some(out.raw_latent),
-                    out.reward_tensor,
-                    out.done_logits,
-                    engine.state().memory.clone(),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let Some(tensor) = tensor else { continue };
-                    for x in data(&tensor) {
-                        if kind == 0
-                            && let Some(w) = &mut dump
-                        {
-                            w.write_all(&x.to_le_bytes()).unwrap();
-                        }
-                        assert!(x.is_finite());
-                        hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3);
+                hash_rollout_step(&mut hash, out, engine, |vals| {
+                    if let Some(w) = &mut dump {
+                        write_f32s(w, vals);
                     }
-                }
+                });
             }
         }
         if let Some(mut w) = dump {
@@ -261,8 +274,10 @@ mod native {
             }
             *t = start.elapsed().as_secs_f64() * 1000. / HORIZON as f64;
         }
-        ms.sort_by(f64::total_cmp);
-        println!("CPU {count} × {HORIZON} steps, hash={hash:016x}, median {:.5} ms/step", ms[ms.len() / 2]);
+        println!(
+            "CPU {count} × {HORIZON} steps, hash={hash:016x}, median {:.5} ms/step",
+            median_f64(&mut ms)
+        );
     }
 
     // Matched eager controls. Each method receives the same contexts at reset,
@@ -284,7 +299,7 @@ mod native {
                 "training export expects two prior frames and 48 windows"
             );
             &["raw", "rawmean", "zero", "raw-f", "rawmean-f"]
-        } else if std::env::var_os("FOLO_BENCH_MOTION").is_some() {
+        } else if env_flag("FOLO_BENCH_MOTION") {
             &["raw", "raw-f", "raw-m", "rawmean", "rawmean-f", "rawmean-m", "zero", "zero-f", "zero-m"]
         } else {
             &["raw", "rawmean", "indraw", "zero", "two"]
@@ -357,27 +372,21 @@ mod native {
                     } else {
                         first
                     };
-                    let pred = data(&out.frame);
-                    assert!(data(&out.raw_frame).iter().all(|v| v.is_finite()));
+                    let pred = to_cpu_f32(&out.frame);
+                    assert!(to_cpu_f32(&out.raw_frame).iter().all(|v| v.is_finite()));
                     let gt = pixels(&t.frames[ctx + j]);
                     if let (Some(w), Some(past)) = (&mut dump, &mut older) {
-                        let original = data(&out.raw_frame.clamp(-1., 1.).unwrap());
+                        let original = to_cpu_f32(&out.raw_frame.clamp(-1., 1.).unwrap());
                         for frame in [&*past, &prev, &original, &gt] {
-                            for v in frame {
-                                w.write_all(&v.to_le_bytes()).unwrap();
-                            }
+                            write_f32s(w, frame);
                         }
                         past.copy_from_slice(&prev);
                     }
                     s.observe(&pred, &gt, &prev, &prev_gt, j == 0);
-                    if let (Some(r), Some(rs)) = (out.reward.as_ref(), &t.rewards) {
-                        let r = data(r)[0];
-                        let value = r.signum() * r.abs().exp_m1();
-                        s.reward += f64::from((value - rs[j]).abs());
-                        s.n_rewards += 1;
-                    }
+                    let pred_r = out.reward.as_ref().map(|r| folo_world::symexp_f32(to_cpu_f32(r)[0]));
+                    s.observe_reward(pred_r, t.rewards.as_deref(), j);
                     if let (Some(d), Some(terminal)) = (out.done_logits.as_ref(), t.terminal) {
-                        let d = data(d);
+                        let d = to_cpu_f32(d);
                         let (running, end) = (d[0], d[1]);
                         assert!(running.is_finite() && end.is_finite());
                         let p = 1. / (1. + (f64::from(running) - f64::from(end)).exp());
@@ -388,28 +397,14 @@ mod native {
                         positives += i32::from(truth);
                         brier += (p - f64::from(u8::from(truth))).powi(2);
                     }
-                    prev = pred;
-                    prev_gt = gt;
-                    memory = out.memory;
+                    (prev, prev_gt, memory) = (pred, gt, out.memory);
                     context = if ctx == 1 {
                         out.frame
                     } else {
                         Tensor::cat(&[context.narrow(1, 3, 3 * (ctx - 1)).unwrap(), out.frame], 1).unwrap()
                     };
                 }
-                let n = HORIZON as f64;
-                println!(
-                    "{setting},{},{},{},{},{},{},{},{},{},{decisions},{done},{hits},{positives},{brier}",
-                    t.seed,
-                    s.first,
-                    s.quality / n,
-                    s.similarity / n,
-                    s.moving_error,
-                    s.moving,
-                    s.temporal / n,
-                    s.reward,
-                    s.n_rewards
-                );
+                println!("{setting},{},{decisions},{done},{hits},{positives},{brier}", s.csv_prefix(t.seed));
             }
         }
         if let Some(mut w) = dump {
@@ -425,24 +420,20 @@ mod native {
         let ctx = model.config().context_len;
         let cases = trials(ctx, num_actions);
         let model = prep_eval(model, DType::F32, dev);
-        if std::env::var_os("FOLO_BENCH_CONTROLS").is_some()
-            || std::env::var_os("FOLO_BENCH_MOTION_DUMP").is_some()
-        {
+        if env_flag("FOLO_BENCH_CONTROLS") || env_flag("FOLO_BENCH_MOTION_DUMP") {
             controls(&model, &cases, ctx, dev);
             return;
         }
         let mut engine = RolloutEngine::new(model, SampleConfig::default(), 42).unwrap();
-        let steps = std::env::var("FOLO_BENCH_STEPS").map_or(1, |s| s.parse().unwrap());
-        let base = SampleConfig::new(OdeSolver::Euler, steps)
-            .with_deterministic_init(std::env::var_os("FOLO_BENCH_ZERO_INIT").is_some())
-            .with_antithetic_mean(std::env::var_os("FOLO_BENCH_ANTITHETIC").is_some());
+        let base = SampleConfig::new(OdeSolver::Euler, env_parse("FOLO_BENCH_STEPS", 1))
+            .with_deterministic_init(env_flag("FOLO_BENCH_ZERO_INIT"))
+            .with_antithetic_mean(env_flag("FOLO_BENCH_ANTITHETIC"));
         if let Ok(count) = std::env::var("FOLO_BENCH_CPU_CHECK") {
-            let cfg = std::env::var("FOLO_BENCH_CFG").map_or(1., |s| s.parse().unwrap());
-            engine.set_sample_config(base.with_cfg_scale(cfg)).unwrap();
+            engine.set_sample_config(base.with_cfg_scale(env_parse("FOLO_BENCH_CFG", 1.))).unwrap();
             check_cpu(&mut engine, &cases, ctx, count.parse().unwrap());
             return;
         }
-        let motion = std::env::var_os("FOLO_BENCH_MOTION").is_some();
+        let motion = env_flag("FOLO_BENCH_MOTION");
         if motion {
             eprintln!("feedback=true selects the learned motion correction");
         }
@@ -465,11 +456,10 @@ mod native {
                 for j in 0..HORIZON {
                     let out = engine.step(&t.steps[ctx - 1 + j]).unwrap();
                     let gt = pixels(&t.frames[ctx + j]);
-                    assert!(data(&out.raw_latent).iter().all(|x| x.is_finite()));
-                    let pred = data(&out.frame);
+                    assert!(to_cpu_f32(&out.raw_latent).iter().all(|x| x.is_finite()));
+                    let pred = to_cpu_f32(&out.frame);
                     s.observe(&pred, &gt, &prev, &prev_gt, j == 0);
-                    let sq: f64 = initial.iter().zip(&gt).map(|(a, b)| f64::from(a - b).powi(2)).sum();
-                    copy += psnr(sq / gt.len() as f64);
+                    copy += mse_psnr(&initial, &gt);
                     // Isolate the value of feeding the correction back. When
                     // disabled, project only the frame shown to the observer.
                     // The engine and its next input receive the original frame.
@@ -479,69 +469,42 @@ mod native {
                         } else {
                             prev.clone()
                         };
-                        let channels = history.len() / (SIDE * SIDE);
-                        let prior = Tensor::from_vec(history, [1, channels, SIDE, SIDE])
-                            .unwrap()
-                            .to_device(dev)
-                            .unwrap();
+                        let ch = history.len() / HW;
+                        let prior =
+                            Tensor::from_vec(history, [1, ch, SIDE, SIDE]).unwrap().to_device(dev).unwrap();
                         let shown = config(true).finish_frame(out.frame.clone(), &prior, true).unwrap().0;
-                        let sq: f64 =
-                            data(&shown).iter().zip(&gt).map(|(a, b)| f64::from(a - b).powi(2)).sum();
-                        assert!(sq.is_finite());
-                        corrected += psnr(sq / gt.len() as f64);
+                        corrected += mse_psnr(&to_cpu_f32(&shown), &gt);
                     }
-                    if let (Some(r), Some(rs)) = (out.reward().unwrap(), t.rewards.as_ref()) {
-                        s.reward += f64::from((r - rs[j]).abs());
-                        s.n_rewards += 1;
-                    }
-                    older = prev;
-                    prev = pred;
-                    prev_gt = gt;
+                    s.observe_reward(out.reward().unwrap(), t.rewards.as_deref(), j);
+                    (older, prev, prev_gt) = (prev, pred, gt);
                 }
                 let n = HORIZON as f64;
                 println!(
-                    "{on},{},{},{},{},{},{},{},{},{},{},{}",
-                    t.seed,
-                    s.first,
-                    s.quality / n,
-                    s.similarity / n,
-                    s.moving_error,
-                    s.moving,
-                    s.temporal / n,
-                    s.reward,
-                    s.n_rewards,
+                    "{on},{},{},{}",
+                    s.csv_prefix(t.seed),
                     copy / n,
                     if on { s.quality / n } else { corrected / n }
                 );
             }
         }
-        // Alternate modes, use a fresh reset in every round and exclude I/O and
-        // scoring. The first pair warms the two cached GPU graphs.
-        let mut times = [Vec::new(), Vec::new()];
         let mut replays = [0u64; 2];
-        for i in 0..22 {
+        let mut timed = alternating_timed(22, |i, mode| {
             let trial = &cases[i % cases.len()];
-            for j in 0..2 {
-                let mode = (i + j) % 2;
-                engine.set_sample_config(config(mode == 1)).unwrap();
-                reset(&mut engine, trial, ctx);
-                sync(dev);
-                let before = engine.plan_replays();
-                let start = Instant::now();
-                for a in &trial.steps[ctx - 1..] {
-                    std::hint::black_box(engine.step(a).unwrap());
-                }
-                sync(dev);
-                if i != 0 {
-                    times[mode].push(start.elapsed().as_secs_f64() * 1000. / HORIZON as f64);
-                    replays[mode] += engine.plan_replays() - before;
-                }
+            engine.set_sample_config(config(mode == 1)).unwrap();
+            reset(&mut engine, trial, ctx);
+            sync(dev);
+            let before = engine.plan_replays();
+            let start = Instant::now();
+            for a in &trial.steps[ctx - 1..] {
+                std::hint::black_box(engine.step(a).unwrap());
             }
-        }
-        let [base, active] = times.map(|mut ts| {
-            ts.sort_by(f64::total_cmp);
-            ts[ts.len() / 2]
+            sync(dev);
+            if i != 0 {
+                replays[mode] += engine.plan_replays() - before;
+            }
+            start.elapsed().as_secs_f64() * 1000. / HORIZON as f64
         });
+        let [base, active] = [median_f64(&mut timed[0][1..]), median_f64(&mut timed[1][1..])];
         eprintln!(
             "{} trials, median ms/step over 21 pairs, ordinary={base:.5} feedback={active:.5}, timed GPU replays {replays:?}",
             cases.len()
@@ -550,24 +513,14 @@ mod native {
 
     pub(super) fn run() {
         let _guard = no_grad();
-        let dev = if std::env::var_os("FOLO_BENCH_CPU").is_some()
-            || std::env::var_os("FOLO_BENCH_CPU_CHECK").is_some()
-        {
+        let dev = if env_flag("FOLO_BENCH_CPU") || env_flag("FOLO_BENCH_CPU_CHECK") {
             Device::Cpu
         } else {
             let Some(env) = GpuBenchEnv::init() else { return };
             env.dev
         };
         if let Some(path) = std::env::var_os("FOLO_BENCH_DIT") {
-            #[derive(serde::Deserialize)]
-            struct Config {
-                dit: DiTWorldConfig,
-            }
-            let file = FoloFile::open(path).unwrap();
-            let cfg: Config = file.as_custom_metadata().unwrap().parse_config().unwrap();
-            let model = DiTWorldModel::new(cfg.dit, &mut Rng::seed(42)).unwrap();
-            file.load_for_inference(&model).unwrap();
-            exercise(model, dev);
+            exercise(load_dit_weights(path, &mut Rng::seed(42)), dev);
         } else if let Some(path) = std::env::var_os("FOLO_BENCH_UNET") {
             exercise(load_world_weights(path).unwrap().0, dev);
         } else {

@@ -218,24 +218,16 @@ fn dit_frontier_step0_identity_folo_roundtrip_and_standard_groups() {
         file.load_for_inference(&loaded).unwrap();
         loaded.eval();
         let _ng = no_grad();
-        let (y0, y1) = (
-            model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap(),
-            loaded.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap(),
-        );
-        assert_eq!(
+        let out_bits = |m: &DiTWorldModel| {
+            let y = m.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
             (
-                bits(&y0.velocity),
-                bits(y0.reward.as_ref().unwrap()),
-                bits(y0.done_logits.as_ref().unwrap()),
-                bits(y0.memory_out.as_ref().unwrap())
-            ),
-            (
-                bits(&y1.velocity),
-                bits(y1.reward.as_ref().unwrap()),
-                bits(y1.done_logits.as_ref().unwrap()),
-                bits(y1.memory_out.as_ref().unwrap())
+                bits(&y.velocity),
+                bits(y.reward.as_ref().unwrap()),
+                bits(y.done_logits.as_ref().unwrap()),
+                bits(y.memory_out.as_ref().unwrap()),
             )
-        );
+        };
+        assert_eq!(out_bits(&model), out_bits(&loaded));
     }
 }
 
@@ -282,13 +274,7 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
 
     let y_plain = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
     let g_plain = all_head_loss(&y_plain).backward().unwrap();
-    for (name, p) in model.named_parameters() {
-        let g = g_plain.get(&p).unwrap_or_else(|| panic!("missing grad for `{name}`"));
-        let gv = g.to_vec::<f32>().unwrap();
-        assert!(gv.iter().all(|v| v.is_finite()), "non-finite grad for `{name}`");
-        let norm: f32 = gv.iter().map(|v| v * v).sum();
-        assert!(norm > 0.0, "zero grad for `{name}`");
-    }
+    assert_all_grads_finite(&model, &g_plain, Some(0.0), "frontier plain");
 
     model.set_grad_checkpoint(true);
     let y_ckpt = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
@@ -297,15 +283,14 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
     assert_param_grads_close(&model, &model, &g_plain, &g_ckpt, 2e-4, true, "frontier ckpt bwd");
 
     // 3. Training loss drop with AdamW on FlowObjective.
-    let train_model = DiTWorldModel::new(
+    let train_model = dit_raw(
         tiny_dit_cfg(16, 2, 4)
             .with_dims(32, 2, 4)
             .with_diff_attn(true)
             .with_mhc_streams(2)
             .with_loop_steps(2),
-        &mut Rng::seed(55),
-    )
-    .unwrap();
+        55,
+    );
     let obj = flow_without_cfg_dropout(0.0);
     let (x1, c_train, a_train) = (
         Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng),

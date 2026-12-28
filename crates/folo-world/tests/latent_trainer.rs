@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{
     assert_slice_close, f32s, record_env_dataset, state_bits, stop_after_epoch, tiny_cfg, tiny_train_cfg,
-    tiny_vae_eval,
+    tiny_vae_eval, verify_bit_exact_resume,
 };
 use folo_api::WorldEvent;
 use folo_core::{Device, Tensor, no_grad};
@@ -174,70 +174,30 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
             seed: 63,
             ..tiny_train_cfg(32, 2, 9, 2)
         };
-        let mut ref_tr = WorldTrainer::new_latent_from_cache(
-            cfg.clone(),
-            rvae.clone_weights().unwrap(),
-            cache.clone(),
-            None,
-        )
-        .unwrap();
-        let rsum = ref_tr.train().unwrap();
-        let (wl, we) = (state_bits(ref_tr.model()), state_bits(ref_tr.ema_model().unwrap()));
-
-        let rdir = dir.join(format!("lat-{tag}"));
-        let s1 = stop_after_epoch(
-            WorldTrainer::new_latent(
-                WorldTrainConfig { save_dir: Some(rdir.clone()), ..cfg.clone() },
-                rvae.clone_weights().unwrap(),
-                rds.clone(),
-                None,
-            )
-            .unwrap(),
-            1,
-        );
-        assert!(s1.epochs_completed == 1 && s1.stopped);
-        let ckpt = rdir.join("weights/last.folo");
+        let (live, ckpt) =
+            verify_bit_exact_resume(&dir.join(format!("lat-{tag}")), cfg.clone(), rds.clone(), Some(&rvae));
         assert!(WorldTrainer::resume(&ckpt, cfg.clone(), rds.clone(), None).is_err());
-        let mut t2 =
-            WorldTrainer::resume_latent(&ckpt, cfg, rvae.clone_weights().unwrap(), rds.clone(), None)
-                .unwrap();
-        let s2 = t2.train().unwrap();
-        assert_eq!(
-            (
-                s2.epochs_completed,
-                s2.steps_completed,
-                state_bits(t2.model()),
-                state_bits(t2.ema_model().unwrap())
-            ),
-            (2, rsum.steps_completed, wl, we),
-            "{tag}"
-        );
+        if tag == "sf" {
+            let mut from_cache =
+                WorldTrainer::new_latent_from_cache(cfg, rvae.clone_weights().unwrap(), cache.clone(), None)
+                    .unwrap();
+            from_cache.train().unwrap();
+            assert_eq!(state_bits(from_cache.model()), live);
+        }
     }
 
     // Guardrails: pixel model & HSV jitter rejected in latent mode.
     let pmodel = tiny_cfg(32, 2, 9);
-    assert!(
-        WorldTrainer::new_latent(
-            WorldTrainConfig { model: pmodel.clone(), ..Default::default() },
-            rvae.clone_weights().unwrap(),
-            rds.clone(),
-            None
-        )
-        .is_err()
-    );
-    assert!(
-        WorldTrainer::new_latent(
-            WorldTrainConfig {
-                model: pmodel.with_latent_channels(4),
-                augment: SequenceAugmentConfig { hsv: [0.05, 0.0, 0.0], ..SequenceAugmentConfig::default() },
-                ..Default::default()
-            },
-            rvae,
-            rds,
-            None
-        )
-        .is_err()
-    );
+    for cfg in [
+        WorldTrainConfig { model: pmodel.clone(), ..Default::default() },
+        WorldTrainConfig {
+            model: pmodel.with_latent_channels(4),
+            augment: SequenceAugmentConfig { hsv: [0.05, 0.0, 0.0], ..Default::default() },
+            ..Default::default()
+        },
+    ] {
+        assert!(WorldTrainer::new_latent(cfg, rvae.clone_weights().unwrap(), rds.clone(), None).is_err());
+    }
 }
 
 #[test]
@@ -380,48 +340,35 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
         seed: 5,
         ..tiny_train_cfg(32, 2, 9, 1)
     };
-    assert!(
-        WorldTrainer::new_latent_from_cache(
-            fcfg.clone(),
-            vae_scaled.clone_weights().unwrap(),
-            cache.clone(),
-            None
-        )
-        .is_err()
-    );
-    let mut flipped = fcfg.clone();
+    let fckpt = dir.join("fp/weights/last.folo");
+    for bad_vae in [&vae_scaled, &vae_other] {
+        assert!(
+            WorldTrainer::new_latent_from_cache(
+                fcfg.clone(),
+                bad_vae.clone_weights().unwrap(),
+                cache.clone(),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            WorldTrainer::resume_latent(
+                &fckpt,
+                WorldTrainConfig { epochs: 2, ..fcfg.clone() },
+                bad_vae.clone_weights().unwrap(),
+                ds.clone(),
+                None
+            )
+            .is_err()
+        );
+    }
+    let mut flipped = fcfg;
     flipped.augment.flip_lr = 0.5;
     flipped.augment.flip_action_map = Some(FlipActionMap::Discrete { perm: flip_perm });
-    let err =
-        WorldTrainer::new_latent_from_cache(flipped, vae_other.clone_weights().unwrap(), cache.clone(), None)
-            .err()
-            .expect("incompatible VAE and missing flipped latents");
+    let err = WorldTrainer::new_latent_from_cache(flipped, vae_other, cache, None)
+        .err()
+        .expect("incompatible VAE and missing flipped latents");
     assert!(err.to_string().contains("fingerprint mismatch"), "{err}");
-    assert!(
-        WorldTrainer::new_latent_from_cache(fcfg.clone(), vae_other.clone_weights().unwrap(), cache, None)
-            .is_err()
-    );
-    let fckpt = dir.join("fp/weights/last.folo");
-    assert!(
-        WorldTrainer::resume_latent(
-            &fckpt,
-            WorldTrainConfig { epochs: 2, ..fcfg.clone() },
-            vae_scaled,
-            ds.clone(),
-            None
-        )
-        .is_err()
-    );
-    assert!(
-        WorldTrainer::resume_latent(
-            &fckpt,
-            WorldTrainConfig { epochs: 2, ..fcfg },
-            vae_other,
-            ds.clone(),
-            None
-        )
-        .is_err()
-    );
     let rgb_batch = SequenceLoader::new(
         ds,
         SequenceLoaderConfig {

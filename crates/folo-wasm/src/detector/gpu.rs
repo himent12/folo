@@ -74,6 +74,7 @@ impl DflWants {
 /// Prepared GPU compact candidate readback metadata.
 struct GpuCandidates {
     tensor: Tensor,
+    iou_raw: Option<Tensor>,
     mode: HeadMode,
     b: usize,
     a: usize,
@@ -155,28 +156,47 @@ impl Detector {
         };
 
         // Keep quality fusion, thresholding, DFL stats, and edge refinement on the same path as native prediction.
-        let gpu_cands =
-            self.try_gpu_candidates(&det_out.head, det_out.iou_raw.as_ref(), canvas, nms, cfg.iou_alpha)?;
+        let gpu_cands = self.try_gpu_candidates(
+            ctx,
+            &det_out.head,
+            det_out.iou_raw.as_ref(),
+            canvas,
+            nms,
+            cfg.iou_alpha,
+        )?;
         let (mut raw_dets, inf, t2): (Vec<Vec<Detection>>, _, _) = match gpu_cands {
             Some(gc) => {
                 drop(det_out);
-                let records =
-                    download_candidate_records_batch(ctx, &gc.tensor, gc.b, gc.a, gc.rec_words).await?;
+                let (records, iou_vals) = download_candidate_records_batch(
+                    ctx,
+                    &gc.tensor,
+                    gc.iou_raw.as_ref(),
+                    gc.b,
+                    gc.a,
+                    gc.rec_words,
+                )
+                .await?;
                 let (inf, t2) = (ms(t1), Instant::now());
-                let raw_dets = records.into_iter().map(|r| finish_inline_records(&r, &gc, nms)).collect();
+                let raw_dets = records
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let iou_img = iou_vals.as_deref().map(|v| &v[i * gc.a..(i + 1) * gc.a]);
+                        finish_inline_records(&r, iou_img, &gc, nms)
+                    })
+                    .collect();
                 (raw_dets, inf, t2)
             }
             None => {
-                let n_classes = det_out.head.num_classes;
                 let (mode, nc, b, a, rm) = (
                     det_out.head.mode,
-                    n_classes,
+                    det_out.head.num_classes,
                     det_out.head.batch(),
                     det_out.head.num_anchors(),
                     det_out.head.reg_max,
                 );
-                let wants = DflWants::for_mode(mode, nms);
-                let want_strides = DflWants::wants_strides(mode, nms);
+                let (wants, want_strides) =
+                    (DflWants::for_mode(mode, nms), DflWants::wants_strides(mode, nms));
                 let strides = if wants.side || want_strides {
                     det_out.head.anchors.strides.clone()
                 } else {
@@ -194,7 +214,7 @@ impl Detector {
                     .map(|iou| -> Result<Tensor, BatchError> {
                         if iou.dims() != [b, 1, a] {
                             return Err(BatchError::Other(format!(
-                                "iou_raw {:?} does not match [{b}, 1, {a}]",
+                                "iou_raw {:?} != [{b}, 1, {a}]",
                                 iou.dims()
                             )));
                         }
@@ -208,32 +228,17 @@ impl Detector {
                     .transpose()?;
                 drop(det_out.head);
 
-                let (host, iou_host, stats_host) = {
-                    let mut dl_batch = TensorDownloadBatch::with_capacity(3);
-                    let (di, ii, si) = (
-                        dl_batch.push(&dec),
-                        dl_batch.push_opt(iou_f32.as_ref()),
-                        dl_batch.push_opt(stats_t.as_ref()),
-                    );
-                    let dl = dl_batch.download_core(ctx).await.map_err(BatchError::from_core)?;
-                    (dl[di].clone(), ii.map(|i| dl[i].clone()), si.map(|i| dl[i].clone()))
-                };
+                let mut dl_batch = TensorDownloadBatch::with_capacity(3);
+                let (di, ii, si) = (
+                    dl_batch.push(&dec),
+                    dl_batch.push_opt(iou_f32.as_ref()),
+                    dl_batch.push_opt(stats_t.as_ref()),
+                );
+                let dl = dl_batch.download_core(ctx).await.map_err(BatchError::from_core)?;
                 let (inf, t2) = (ms(t1), Instant::now());
-                let all = host.to_vec::<f32>().map_err(BatchError::from_core)?;
-                let mut decoded = HeadOutput::split_decoded(&all, a, nc);
-                let iou_vals = iou_host
-                    .map(|h| -> Result<Vec<f32>, BatchError> {
-                        let vals = h.to_vec::<f32>().map_err(BatchError::from_core)?;
-                        if vals.len() != b * a {
-                            return Err(BatchError::Other(format!(
-                                "iou_raw: expected {} values, got {}",
-                                b * a,
-                                vals.len()
-                            )));
-                        }
-                        Ok(vals)
-                    })
-                    .transpose()?;
+                let mut decoded =
+                    HeadOutput::split_decoded(&dl[di].to_vec::<f32>().map_err(BatchError::from_core)?, a, nc);
+                let iou_vals = unpack_iou_vals(&dl, ii, b * a)?;
                 if cfg.iou_alpha > 0.0
                     && let Some(vals) = iou_vals.as_deref()
                 {
@@ -242,16 +247,15 @@ impl Detector {
                     }
                 }
                 let stats_raw =
-                    stats_host.map(|t| t.to_vec::<f32>().map_err(BatchError::from_core)).transpose()?;
-                let ch = (if wants.moments() { 8 } else { 0 }) + usize::from(wants.ent);
+                    si.map(|i| dl[i].to_vec::<f32>().map_err(BatchError::from_core)).transpose()?;
+                let ch = usize::from(wants.moments()) * 8 + usize::from(wants.ent);
                 let raw_dets = decoded
                     .into_iter()
                     .enumerate()
                     .map(|(i, (boxes, scores))| {
                         let (prec, bprec, ent) = match stats_raw.as_deref() {
                             Some(raw) if a > 0 => {
-                                let img = &raw[i * ch * a..(i + 1) * ch * a];
-                                unpack_dense_stats(img, a, wants, &strides)
+                                unpack_dense_stats(&raw[i * ch * a..(i + 1) * ch * a], a, wants, &strides)
                             }
                             _ => (None, None, None),
                         };
@@ -282,6 +286,7 @@ impl Detector {
 
     fn try_gpu_candidates(
         &self,
+        ctx: &GpuContext,
         out: &HeadOutput,
         iou_raw: Option<&Tensor>,
         canvas: [usize; 2],
@@ -290,9 +295,26 @@ impl Detector {
     ) -> Result<Option<GpuCandidates>, BatchError> {
         let _g = no_grad();
         let (b, a, nc, rm) = (out.batch(), out.num_anchors(), out.num_classes, out.reg_max);
+        let dev = out.box_raw.device();
         let iou_opt = iou_raw.filter(|_| iou_alpha > 0.0);
+        let want_iou_rank = out.mode == HeadMode::O2m && iou_raw.is_some() && nms.wants_iou_logits();
+        let rank_ok = !want_iou_rank
+            || (iou_alpha == 0.0
+                && !nms.conf_inclusive
+                && nms.conf.is_finite()
+                && nms.per_class_conf.as_ref().is_none_or(|m| m.values().all(|v| v.is_finite()))
+                && nms.candidate_conf_for(out.mode) > f32::MIN_POSITIVE
+                && ctx.caps().max_storage_buffers >= 5
+                && iou_raw.is_some_and(|iou| {
+                    iou.dims() == [b, 1, a]
+                        && [&out.box_raw, &out.cls_raw, iou].iter().all(|t| {
+                            t.device() == dev
+                                && (t.dtype() == DType::F32
+                                    || (t.dtype() == DType::F16 && ctx.caps().shader_f16))
+                        })
+                }));
         if nms.multi_label
-            || (out.mode == HeadMode::O2m && iou_raw.is_some() && nms.wants_iou_logits())
+            || !rank_ok
             || (iou_opt.is_some() && !HeadOutputV2::gpu_iou_candidates_apply(out.mode, nms, iou_alpha))
             || b == 0
             || a == 0
@@ -315,26 +337,47 @@ impl Detector {
         }
         let anchors = self.gpu_anchors(out, canvas, box_ref.device())?;
         let params = DetectDecode { reg_max: rm, num_classes: nc, conf: nms.candidate_conf_for(out.mode) };
-        let wants = DflWants::for_mode(out.mode, nms);
-        let want_strides = DflWants::wants_strides(out.mode, nms);
+        let (wants, want_strides) =
+            (DflWants::for_mode(out.mode, nms), DflWants::wants_strides(out.mode, nms));
         let stats_mask = wants.stats_mask();
-        let (cands, rec_words) = match if stats_mask != 0 {
+        let Some((tensor, rec_words)) = (if stats_mask != 0 {
             folo_gpu::detect_candidates_with_stats(
                 box_ref, cls_ref, iou_opt, &anchors, &params, iou_alpha, stats_mask,
             )
             .map_err(BatchError::from_core)?
             .map(|c| (c, folo_gpu::detect_record_words(stats_mask)))
         } else {
+            if want_iou_rank && let Some(limit) = folo_gpu::effective_storage_limit(dev) {
+                let fits = |bytes| folo_gpu::storage_fits_limit(limit, bytes);
+                let words = (a as u64 * DETECT_RECORD_WORDS as u64 + 1) * b as u64;
+                if !fits(words * 4)
+                    || [box_ref, cls_ref, &anchors]
+                        .iter()
+                        .any(|t| !fits(t.numel() as u64 * t.dtype().size_in_bytes() as u64))
+                {
+                    return Ok(None);
+                }
+            }
             Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_opt, &anchors, &params, iou_alpha)
                 .map_err(BatchError::from_core)?
                 .map(|c| (c, DETECT_RECORD_WORDS))
-        } {
-            Some(pair) => pair,
-            None => return Ok(None),
+        }) else {
+            return Ok(None);
+        };
+        let iou_rank_f32 = if want_iou_rank {
+            let iou = iou_raw.expect("checked above");
+            Some(if iou.dtype() == DType::F32 {
+                iou.clone()
+            } else {
+                iou.to_dtype(DType::F32).map_err(BatchError::from_core)?
+            })
+        } else {
+            None
         };
         let strides = if wants.side || want_strides { out.anchors.strides.clone() } else { Vec::new() };
         Ok(Some(GpuCandidates {
-            tensor: cands,
+            tensor,
+            iou_raw: iou_rank_f32,
             mode: out.mode,
             b,
             a,
@@ -418,18 +461,14 @@ fn sanitize_entropy(v: f32) -> f32 {
 }
 
 #[inline]
-fn sides_prec_4(mut read: impl FnMut(usize) -> (f32, f32), st: f32) -> [f32; 4] {
+fn prec_4(mut read: impl FnMut(usize) -> (f32, f32), st: Option<f32>) -> [f32; 4] {
     std::array::from_fn(|s| {
         let (mean, m2) = read(s);
-        side_precision(mean, moment_var(mean, m2), st)
-    })
-}
-
-#[inline]
-fn bins_prec_4(mut read: impl FnMut(usize) -> (f32, f32)) -> [f32; 4] {
-    std::array::from_fn(|s| {
-        let (mean, m2) = read(s);
-        bin_precision(mean, moment_var(mean, m2))
+        let var = moment_var(mean, m2);
+        match st {
+            Some(st) => side_precision(mean, var, st),
+            None => bin_precision(mean, var),
+        }
     })
 }
 
@@ -440,11 +479,9 @@ fn unpack_dense_stats(
     wants: DflWants,
     strides: &[f32],
 ) -> (Option<Vec<[f32; 4]>>, Option<Vec<[f32; 4]>>, Option<Vec<f32>>) {
-    let prec = wants.side.then(|| {
-        (0..a).map(|j| sides_prec_4(|s| (img[s * a + j], img[(4 + s) * a + j]), strides[j])).collect()
-    });
-    let bprec =
-        wants.bin.then(|| (0..a).map(|j| bins_prec_4(|s| (img[s * a + j], img[(4 + s) * a + j]))).collect());
+    let at = |j| move |s| (img[s * a + j], img[(4 + s) * a + j]);
+    let prec = wants.side.then(|| (0..a).map(|j| prec_4(at(j), Some(strides[j]))).collect());
+    let bprec = wants.bin.then(|| (0..a).map(|j| prec_4(at(j), None)).collect());
     let ent_ch = if wants.moments() { 8 } else { 0 };
     let ent = wants.ent.then(|| (0..a).map(|j| sanitize_entropy(img[ent_ch * a + j])).collect());
     (prec, bprec, ent)
@@ -494,22 +531,35 @@ pub(crate) fn is_core_gpu_oom(e: &folo_core::Error) -> bool {
     }
 }
 
+fn unpack_iou_vals(dl: &[Tensor], idx: Option<usize>, want: usize) -> Result<Option<Vec<f32>>, BatchError> {
+    idx.map(|i| {
+        let v = dl[i].to_vec::<f32>().map_err(BatchError::from_core)?;
+        if v.len() != want {
+            return Err(BatchError::Other(format!("iou_raw: expected {want}, got {}", v.len())));
+        }
+        Ok(v)
+    })
+    .transpose()
+}
+
 /// Downloads the compacted `[B, 1 + rec_words * A]` candidate buffer asynchronously: one readback of the counts
 /// plus up to `CANDIDATE_READBACK` records per image, and a second readback only for any image that overflows.
 async fn download_candidate_records_batch(
     ctx: &GpuContext,
     cands: &Tensor,
+    iou_raw: Option<&Tensor>,
     b: usize,
     a: usize,
     rec_words: usize,
-) -> Result<Vec<Vec<u32>>, BatchError> {
+) -> Result<(Vec<Vec<u32>>, Option<Vec<f32>>), BatchError> {
     let cap = CANDIDATE_READBACK.min(a);
     let stride = 1 + rec_words * cap;
     let head_view = cands.narrow(1, 0, stride).map_err(BatchError::from_core)?;
-    let head = folo_gpu::download_async(ctx, &head_view)
-        .await
-        .and_then(|t| t.to_vec::<u32>())
-        .map_err(BatchError::from_core)?;
+    let mut dl_batch = TensorDownloadBatch::with_capacity(2);
+    let (hi, ii) = (dl_batch.push(&head_view), dl_batch.push_opt(iou_raw));
+    let dl = dl_batch.download_core(ctx).await.map_err(BatchError::from_core)?;
+    let head = dl[hi].to_vec::<u32>().map_err(BatchError::from_core)?;
+    let iou_vals = unpack_iou_vals(&dl, ii, b * a)?;
     if head.len() != b * stride {
         return Err(BatchError::Other(format!(
             "detect_candidates: expected {} header words, got {}",
@@ -543,22 +593,28 @@ async fn download_candidate_records_batch(
             records[i] = Some(t.to_vec::<u32>().map_err(BatchError::from_core)?);
         }
     }
-    Ok(records.into_iter().map(|r| r.expect("populated record row")).collect())
+    Ok((records.into_iter().map(|r| r.expect("populated record row")).collect(), iou_vals))
 }
 
 /// Unpack `gc.rec_words`-word inline GPU candidate records in ascending anchor order and finish NMS / top-k.
-fn finish_inline_records(records: &[u32], gc: &GpuCandidates, nms: &NmsConfig) -> Vec<Detection> {
+fn finish_inline_records(
+    records: &[u32],
+    iou_img: Option<&[f32]>,
+    gc: &GpuCandidates,
+    nms: &NmsConfig,
+) -> Vec<Detection> {
     let w = gc.rec_words;
     let n = records.len() / w;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_unstable_by_key(|&k| records[k * w]);
 
     let mut cands = Vec::with_capacity(n);
-    let (mut prec, mut bprec, mut ent, mut strides) = (
+    let (mut prec, mut bprec, mut ent, mut strides, mut iou_logits) = (
         gc.wants.side.then(|| Vec::with_capacity(n)),
         gc.wants.bin.then(|| Vec::with_capacity(n)),
         gc.wants.ent.then(|| Vec::with_capacity(n)),
         gc.want_strides.then(|| Vec::with_capacity(n)),
+        iou_img.map(|_| Vec::with_capacity(n)),
     );
     let ent_off = if gc.wants.moments() { 15 } else { 7 };
     for k in order {
@@ -572,17 +628,20 @@ fn finish_inline_records(records: &[u32], gc: &GpuCandidates, nms: &NmsConfig) -
         });
         let st = if gc.wants.side || gc.want_strides { gc.strides[anchor as usize] } else { 0.0 };
         let rec_moment = |side| (fb(r[7 + side]), fb(r[11 + side]));
-        if let Some(pv) = &mut prec {
-            pv.push(sides_prec_4(rec_moment, st));
+        if let Some(v) = &mut prec {
+            v.push(prec_4(rec_moment, Some(st)));
         }
-        if let Some(bv) = &mut bprec {
-            bv.push(bins_prec_4(rec_moment));
+        if let Some(v) = &mut bprec {
+            v.push(prec_4(rec_moment, None));
         }
-        if let Some(ev) = &mut ent {
-            ev.push(sanitize_entropy(fb(r[ent_off])));
+        if let Some(v) = &mut ent {
+            v.push(sanitize_entropy(fb(r[ent_off])));
         }
-        if let Some(sv) = &mut strides {
-            sv.push(st);
+        if let Some(v) = &mut strides {
+            v.push(st);
+        }
+        if let (Some(v), Some(src)) = (&mut iou_logits, iou_img) {
+            v.push(src[anchor as usize]);
         }
     }
 
@@ -591,7 +650,7 @@ fn finish_inline_records(records: &[u32], gc: &GpuCandidates, nms: &NmsConfig) -
         bin_precision: bprec.as_deref(),
         entropy: ent.as_deref(),
         strides: strides.as_deref(),
-        iou_logits: None,
+        iou_logits: iou_logits.as_deref(),
     };
     match gc.mode {
         HeadMode::O2m => nms_candidates_with_inputs(&cands, dfl, nms),

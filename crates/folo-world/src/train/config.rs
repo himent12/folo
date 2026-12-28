@@ -293,61 +293,43 @@ pub(super) fn validate_dataset_action_compat(
     Ok(())
 }
 
-pub(super) fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
-    let checks = [
-        (saved.model.same_architecture(&cur.model), "model config"),
-        (saved.seed == cur.seed, "seed"),
+pub(super) fn validate_resume_config_compat(s: &WorldTrainConfig, c: &WorldTrainConfig) -> Result<()> {
+    let opt_key = |x: &WorldTrainConfig| {
         (
-            (saved.batch_size, saved.grad_accum_steps, saved.bptt_steps)
-                == (cur.batch_size, cur.grad_accum_steps, cur.bptt_steps),
+            x.optimizer,
+            x.lr0,
+            x.lrf,
+            x.weight_decay,
+            x.warmup_iters,
+            x.wsd_decay_fraction,
+            x.wsd_tail,
+            x.grad_clip,
+        )
+    };
+    let sf_key = |x: &WorldTrainConfig| {
+        (
+            x.terminal_oversample,
+            x.self_forcing_prob.to_bits(),
+            x.self_forcing_ramp_epochs,
+            x.self_forcing_steps,
+        )
+    };
+    for (ok, field) in [
+        (s.model.same_architecture(&c.model), "model config"),
+        (s.seed == c.seed, "seed"),
+        (
+            (s.batch_size, s.grad_accum_steps, s.bptt_steps)
+                == (c.batch_size, c.grad_accum_steps, c.bptt_steps),
             "batch_size/grad_accum_steps/bptt_steps",
         ),
-        (saved.amp == cur.amp, "amp"),
-        (
-            (
-                saved.optimizer,
-                saved.lr0,
-                saved.lrf,
-                saved.weight_decay,
-                saved.warmup_iters,
-                saved.wsd_decay_fraction,
-                saved.wsd_tail,
-                saved.grad_clip,
-            ) == (
-                cur.optimizer,
-                cur.lr0,
-                cur.lrf,
-                cur.weight_decay,
-                cur.warmup_iters,
-                cur.wsd_decay_fraction,
-                cur.wsd_tail,
-                cur.grad_clip,
-            ),
-            "optimizer, LR schedule, or grad_clip",
-        ),
-        (
-            saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
-            "EMA configuration",
-        ),
-        (saved.flow == cur.flow, "FlowObjectiveConfig"),
-        (saved.augment == cur.augment, "augment config"),
-        (
-            (
-                saved.terminal_oversample,
-                saved.self_forcing_prob.to_bits(),
-                saved.self_forcing_ramp_epochs,
-                saved.self_forcing_steps,
-            ) == (
-                cur.terminal_oversample,
-                cur.self_forcing_prob.to_bits(),
-                cur.self_forcing_ramp_epochs,
-                cur.self_forcing_steps,
-            ),
-            "terminal_oversample/self_forcing (prob/ramp/steps)",
-        ),
-        (saved.context_noise_std == cur.context_noise_std, "context_noise_std"),
-    ];
-    for (ok, field) in checks {
+        (s.amp == c.amp, "amp"),
+        (opt_key(s) == opt_key(c), "optimizer, LR schedule, or grad_clip"),
+        (s.use_ema == c.use_ema && (!s.use_ema || s.ema_power == c.ema_power), "EMA configuration"),
+        (s.flow == c.flow, "FlowObjectiveConfig"),
+        (s.augment == c.augment, "augment config"),
+        (sf_key(s) == sf_key(c), "terminal_oversample/self_forcing (prob/ramp/steps)"),
+        (s.context_noise_std == c.context_noise_std, "context_noise_std"),
+    ] {
         invalid_if!(!ok, "cannot resume: {field} does not match saved checkpoint");
     }
     Ok(())

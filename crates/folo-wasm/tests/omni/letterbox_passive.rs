@@ -7,10 +7,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use folo_api::ScoredBox;
-use folo_core::{Tensor, no_grad};
 use folo_data::world::{ResizeMode, resize_frame};
 use folo_data::{Letterbox, LetterboxOptions, letterbox};
-use folo_nn::Module;
 use folo_omni::{load_omni_weights_from_bytes, write_omni_weights_to_bytes};
 use folo_vision::boxes::Xyxy;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -24,9 +22,9 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     anticipate_rt, arena_omni_bytes, assert_boxes_close_ordered, assert_boxes_valid_in_bounds,
-    assert_opt_f32_close, detect_next_rt, detect_rt, drive_omni_bytes, from_json, has_gpu,
-    latent_omni_and_vae_bytes, load_cpu, load_gpu, load_omni, pattern_rgba, ref_temporal, rgb_to_rgba,
-    step_rt, temporal_opts,
+    assert_opt_f32_close, block_on, detect_next_rt, detect_rt, drive_omni_bytes, fill_named, from_json,
+    has_gpu, latent_omni_and_vae_bytes, load_cpu, load_gpu, load_omni, pattern_rgba, ref_temporal,
+    rgb_to_rgba, step_rt, temporal_opts,
 };
 
 #[track_caller]
@@ -73,15 +71,17 @@ fn omni_letterbox_vs_stretch_on_nonsquare_frames_cpu_and_gpu() {
     for (w, h, offset) in [(64u32, 32u32, 17u32), (32u32, 64u32, 29u32)] {
         let rgba = pattern_rgba(w, h, offset);
         let rgb = rgba_to_image(&rgba, w, h).unwrap();
-
-        let det_default = detect_rt(&rt, &rgba, w, h, from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100}"#));
-        let det_stretch = detect_rt(
-            &rt,
-            &rgba,
-            w,
-            h,
-            from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100,"fitMode":"stretch"}"#),
-        );
+        let det_mode = |extra: &str| {
+            detect_rt(
+                &rt,
+                &rgba,
+                w,
+                h,
+                from_json(&format!(r#"{{"conf":0.01,"iou":0.7,"maxDet":100{extra}}}"#)),
+            )
+        };
+        let (det_default, det_stretch, det_lb) =
+            (det_mode(""), det_mode(r#","fitMode":"stretch""#), det_mode(r#","fitMode":"letterbox""#));
         assert_eq!(det_default.boxes, det_stretch.boxes);
         assert_boxes_valid_in_bounds(&det_stretch.boxes, w, h);
 
@@ -91,13 +91,6 @@ fn omni_letterbox_vs_stretch_on_nonsquare_frames_cpu_and_gpu() {
             ref_model.detect_image(&stretched_img, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap().len()
         );
 
-        let det_lb = detect_rt(
-            &rt,
-            &rgba,
-            w,
-            h,
-            from_json(r#"{"conf":0.01,"iou":0.7,"maxDet":100,"fitMode":"letterbox"}"#),
-        );
         assert_eq!((det_lb.width, det_lb.height), (w, h));
         assert_boxes_valid_in_bounds(&det_lb.boxes, w, h);
         let (lb_img, lb) = letterbox(&rgb, 32, 32, &LetterboxOptions::default());
@@ -166,32 +159,25 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
     let bytes = arena_omni_bytes();
     let (rt_a, rt_b) = (load_cpu(&bytes), load_cpu(&bytes));
 
-    // Reject before reset.
-    assert!(pollster::block_on(rt_a.anticipate_passive_async(1, OmniAnticipateOptions::default())).is_err());
+    assert!(block_on(rt_a.anticipate_passive_async(1, OmniAnticipateOptions::default())).is_err());
 
     rt_a.reset_env("arena", 42).unwrap();
     rt_b.reset_env("arena", 42).unwrap();
 
     // Horizon bounds, ODE eval cap, and option validation.
     assert_eq!((MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_ANTICIPATE_EVALS), (64, 256));
-    for (h, j) in [
-        (0, "{}"),
-        (MAX_OMNI_ANTICIPATE_HORIZON + 1, "{}"),
-        (16, r#"{"denoiseSteps":17}"#),
-        (2, r#"{"conf":1.5}"#),
-        (2, r#"{"iou":-0.1}"#),
-        (2, r#"{"maxDet":0}"#),
-        (2, r#"{"denoiseSteps":0}"#),
+    for (h, o) in [
+        (0, from_json("{}")),
+        (MAX_OMNI_ANTICIPATE_HORIZON + 1, from_json("{}")),
+        (16, from_json(r#"{"denoiseSteps":17}"#)),
+        (2, from_json(r#"{"conf":1.5}"#)),
+        (2, from_json(r#"{"iou":-0.1}"#)),
+        (2, from_json(r#"{"maxDet":0}"#)),
+        (2, from_json(r#"{"denoiseSteps":0}"#)),
+        (2, OmniAnticipateOptions { conf: Some(f32::NAN), ..Default::default() }),
     ] {
-        assert!(pollster::block_on(rt_a.anticipate_passive_async(h, from_json(j))).is_err());
+        assert!(block_on(rt_a.anticipate_passive_async(h, o)).is_err());
     }
-    assert!(
-        pollster::block_on(rt_a.anticipate_passive_async(
-            2,
-            OmniAnticipateOptions { conf: Some(f32::NAN), ..Default::default() }
-        ))
-        .is_err()
-    );
 
     // Advance both twins by one observed frame.
     let (f1, f2) = (pattern_rgba(32, 32, 13), pattern_rgba(32, 32, 29));
@@ -217,9 +203,7 @@ fn omni_anticipate_passive_preserves_live_state_and_validates_bounds() {
                 && step.done_prob.is_some_and(|p| p.is_finite() && (0.0..=1.0).contains(&p))
         );
     }
-    assert!(
-        pollster::block_on(rt_a.anticipate_passive_async(2, from_json(r#"{"denoiseSteps":0}"#))).is_err()
-    );
+    assert!(block_on(rt_a.anticipate_passive_async(2, from_json(r#"{"denoiseSteps":0}"#))).is_err());
 
     // Next `detect_next_rgba` AND `step_async` on `rt_a` must match untouched twin `rt_b` bit-for-bit!
     let (t2_a, t2_b) =
@@ -300,7 +284,7 @@ fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_
     detect_next_rt(&rt, &rgba, w, h, Some(WorldActionValue::Discrete(1)), to.clone());
 
     assert!(
-        pollster::block_on(rt.detect_next_rgba(
+        block_on(rt.detect_next_rgba(
             &pattern_rgba(32, 32, 5),
             32,
             32,
@@ -341,22 +325,15 @@ fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_
     assert_eq!((p_reset.width, p_reset.height), (32, 32));
 
     let (overflow_model, overflow_meta) = load_omni_weights_from_bytes(bytes.clone()).unwrap();
-    {
-        let _g = no_grad();
-        let mut found = false;
-        for (name, p) in overflow_model.named_parameters() {
-            if name.contains("reward_done_head.reward_out") && name.ends_with(".bias") {
-                p.copy_from(&Tensor::full(p.dims(), 120.0)).unwrap();
-                found = true;
-            }
-        }
-        assert!(found, "expected reward_done_head.reward_out bias parameter");
-    }
+    let found = fill_named(&overflow_model, 120.0, |n| {
+        n.contains("reward_done_head.reward_out") && n.ends_with(".bias")
+    });
+    assert!(found > 0, "expected reward_done_head.reward_out bias parameter");
     let overflow_bytes = write_omni_weights_to_bytes(&overflow_model, &overflow_meta, None).unwrap();
     let rt_ov = load_cpu(&overflow_bytes);
     let err = rt_ov.reset_env("arena", 42).unwrap_err();
     assert!(err.contains("non-finite") || err.contains("overflow"), "got: {err}");
-    assert!(pollster::block_on(rt_ov.anticipate_passive_async(1, p_opts.clone())).is_err());
+    assert!(block_on(rt_ov.anticipate_passive_async(1, p_opts.clone())).is_err());
 
     if !has_gpu() {
         return;
@@ -390,7 +367,7 @@ fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_
     );
     let finished_live = match first_poll {
         Poll::Ready(res) => res,
-        Poll::Pending => pollster::block_on(fut_live),
+        Poll::Pending => block_on(fut_live),
     }
     .expect("passive anticipation should still finish after live step");
     assert_eq!((finished_live.width, finished_live.height), (w, h));
@@ -398,7 +375,7 @@ fn omni_anticipate_passive_preserves_letterbox_geometry_and_concurrency_cpu_and_
     let mut fut_cancel = Box::pin(gpu.anticipate_passive_async(2, p_opts));
     if Pin::as_mut(&mut fut_cancel).poll(&mut cx).is_pending() {
         gpu.reset_env("arena", 42).unwrap();
-        let err = pollster::block_on(fut_cancel).unwrap_err();
+        let err = block_on(fut_cancel).unwrap_err();
         assert!(err.contains("reset"), "expected reset cancellation error, got: {err}");
     }
 }

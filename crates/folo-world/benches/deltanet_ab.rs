@@ -9,85 +9,17 @@ mod common;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{GpuBenchEnv, sync};
+use common::{GpuBenchEnv, clone_eval_flow, synth_arena_dataset, time_ms};
 use folo_core::{Device, Tensor};
 use folo_data::world::{
-    Action, ActionSpace, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy,
-    PolicyKind, ScriptedPolicy, WorldDataset, create_env,
+    Action, ActionSpace, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, PolicyKind, WorldDataset,
 };
-use folo_data::{Image, Rng, Split};
-use folo_nn::Module;
+use folo_data::{Image, Split};
 use folo_world::{
     FlowObjectiveConfig, FlowWorldModel, MemoryKind, OdeSolver, RolloutEngine, SampleConfig,
     WorldActionConfig, WorldEvalConfig, WorldEvaluator, WorldModel, WorldModelConfig, WorldOptimizerChoice,
     WorldScale, WorldTrainConfig, WorldTrainer,
 };
-
-fn generate_arena_dataset(
-    split: Split,
-    size: u32,
-    episodes: usize,
-    steps: usize,
-    base_seed: u64,
-) -> Arc<InMemoryWorldDataset> {
-    let mut env = create_env(
-        "arena",
-        EnvConfig {
-            resolution: [size, size],
-            fps: 10.0,
-            max_steps: steps as u32 + 4,
-            continuous: Some(false),
-        },
-    )
-    .unwrap();
-    let space = env.action_space().clone();
-    let mut policy = ScriptedPolicy::new(PolicyKind::default());
-    let mut rng = Rng::new(base_seed ^ 0xA1E4);
-    let mut eps = Vec::with_capacity(episodes);
-    for ep in 0..episodes {
-        let mut frames = Vec::with_capacity(steps + 1);
-        let mut actions = Vec::with_capacity(steps);
-        let mut rewards = Vec::with_capacity(steps);
-        let mut dones = Vec::with_capacity(steps);
-        let init = env.reset(base_seed + ep as u64 * 97);
-        frames.push(init.frame);
-        let mut cur_info = init.info;
-        policy.reset();
-        for _ in 0..steps {
-            let act = policy.act("arena", &space, &cur_info, &mut rng);
-            let a_id = match act {
-                Action::Discrete(i) => i,
-                _ => unreachable!(),
-            };
-            let tr = env.step(&act);
-            actions.push(a_id);
-            rewards.push(tr.reward);
-            dones.push(tr.done);
-            frames.push(tr.frame);
-            cur_info = tr.info;
-        }
-        eps.push(InMemoryEpisode {
-            id: format!("arena_{ep}"),
-            frames,
-            transitions: EpisodeTransitions {
-                actions_discrete: actions,
-                actions_continuous: Vec::new(),
-                rewards: Some(rewards),
-                dones: Some(dones),
-            },
-            meta_json: None,
-        });
-    }
-    Arc::new(InMemoryWorldDataset {
-        split,
-        action_space: space,
-        fps: 10.0,
-        resolution: [size, size],
-        has_rewards: true,
-        has_dones: true,
-        episodes: eps,
-    })
-}
 
 fn build_quadrant_cue_image(size: u32, quadrant: usize, rgb: [u8; 3]) -> Image {
     let mut img = Image::new(size, size, [96, 96, 96]);
@@ -105,37 +37,35 @@ fn build_quadrant_cue_image(size: u32, quadrant: usize, rgb: [u8; 3]) -> Image {
 /// 4 distinct (quadrant, color) cues shown at step 0, followed by `gap` identical gray distractor
 /// frames (`gap >> context_len`), then a reveal action at step `gap + 1`.
 fn build_associative_recall_dataset(size: u32, gap: usize) -> (Arc<InMemoryWorldDataset>, Vec<Image>) {
-    let cues = vec![
-        build_quadrant_cue_image(size, 0, [235, 35, 35]),
-        build_quadrant_cue_image(size, 1, [35, 220, 55]),
-        build_quadrant_cue_image(size, 2, [40, 80, 235]),
-        build_quadrant_cue_image(size, 3, [235, 210, 35]),
-    ];
+    let cues: Vec<Image> = [[235, 35, 35], [35, 220, 55], [40, 80, 235], [235, 210, 35]]
+        .into_iter()
+        .enumerate()
+        .map(|(q, rgb)| build_quadrant_cue_image(size, q, rgb))
+        .collect();
     let gray = Image::new(size, size, [120, 120, 120]);
-    let mut episodes = Vec::new();
-    for (ci, cue) in cues.iter().enumerate() {
-        let mut frames = Vec::with_capacity(gap + 4);
-        frames.push(cue.clone());
-        for _ in 0..gap {
-            frames.push(gray.clone());
-        }
-        frames.push(cue.clone());
-        frames.push(gray.clone());
-        frames.push(gray.clone());
-        let mut acts = vec![0u32; frames.len() - 1];
-        acts[gap] = 1; // reveal trigger after `gap` distractor steps
-        episodes.push(InMemoryEpisode {
-            id: format!("cue_{ci}"),
-            frames,
-            transitions: EpisodeTransitions {
-                actions_discrete: acts,
-                actions_continuous: Vec::new(),
-                rewards: None,
-                dones: None,
-            },
-            meta_json: None,
-        });
-    }
+    let episodes = cues
+        .iter()
+        .enumerate()
+        .map(|(ci, cue)| {
+            let mut frames = Vec::with_capacity(gap + 4);
+            frames.push(cue.clone());
+            frames.extend(std::iter::repeat_n(gray.clone(), gap));
+            frames.extend([cue.clone(), gray.clone(), gray.clone()]);
+            let mut acts = vec![0u32; frames.len() - 1];
+            acts[gap] = 1; // reveal trigger after `gap` distractor steps
+            InMemoryEpisode {
+                id: format!("cue_{ci}"),
+                frames,
+                transitions: EpisodeTransitions {
+                    actions_discrete: acts,
+                    actions_continuous: Vec::new(),
+                    rewards: None,
+                    dones: None,
+                },
+                meta_json: None,
+            }
+        })
+        .collect();
     let ds = Arc::new(InMemoryWorldDataset {
         split: Split::Train,
         action_space: ActionSpace::Discrete { names: vec!["hold".into(), "recall".into()] },
@@ -154,25 +84,16 @@ fn frame_mse(a: &Image, b: &Image) -> f64 {
 }
 
 fn eval_recall(model: &FlowWorldModel, cues: &[Image], gap: usize, dev: Device) -> (f64, usize) {
-    let mut eval_m = model.clone_structure(1).unwrap();
-    {
-        let _ng = folo_core::no_grad();
-        for (d, s) in eval_m.named_tensors().iter().zip(model.named_tensors()) {
-            d.tensor.copy_from(&s.tensor).unwrap();
-        }
-    }
-    eval_m.to_device(dev).unwrap();
-    eval_m.eval();
+    let eval_m = clone_eval_flow(model, 1, Some(dev));
     let mut eng =
         RolloutEngine::new(eval_m, SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true), 7)
             .unwrap();
-    let mut mse_sum = 0.0f64;
-    let mut correct = 0usize;
+    let (mut mse_sum, mut correct) = (0.0f64, 0usize);
     for (ci, cue) in cues.iter().enumerate() {
         eng.reset_frames(std::slice::from_ref(cue), Some(7)).unwrap();
         let mut pred = None;
         for step in 0..=gap {
-            let out = eng.step(&Action::Discrete(if step == gap { 1 } else { 0 })).unwrap();
+            let out = eng.step(&Action::Discrete(u32::from(step == gap))).unwrap();
             if step == gap {
                 pred = Some(out.frame_image().unwrap());
             }
@@ -184,9 +105,7 @@ fn eval_recall(model: &FlowWorldModel, cues: &[Image], gap: usize, dev: Device) 
             .min_by(|(_, a), (_, b)| frame_mse(&img, a).total_cmp(&frame_mse(&img, b)))
             .unwrap()
             .0;
-        if best == ci {
-            correct += 1;
-        }
+        correct += usize::from(best == ci);
         mse_sum += frame_mse(&img, cue);
     }
     let mse = mse_sum / cues.len() as f64;
@@ -195,34 +114,16 @@ fn eval_recall(model: &FlowWorldModel, cues: &[Image], gap: usize, dev: Device) 
 }
 
 fn measure_latency(model: &FlowWorldModel, sample: SampleConfig, dev: Device) -> (f64, f64, u64) {
-    let mut eval_m = model.clone_structure(2).unwrap();
-    {
-        let _ng = folo_core::no_grad();
-        for (d, s) in eval_m.named_tensors().iter().zip(model.named_tensors()) {
-            d.tensor.copy_from(&s.tensor).unwrap();
-        }
-    }
-    eval_m.to_device(dev).unwrap();
-    eval_m.eval();
-    let (w, h, ctx_ch, action_size) = {
-        let cfg = eval_m.config();
-        (cfg.image_size[0], cfg.image_size[1], cfg.context_channels(), cfg.action.size())
-    };
+    let eval_m = clone_eval_flow(model, 2, Some(dev));
+    let cfg = eval_m.config();
+    let ([w, h], ctx_ch, action_size) = (cfg.image_size, cfg.context_channels(), cfg.action.size());
     let init_ctx =
         Tensor::zeros_with([1, ctx_ch, h as usize, w as usize], eval_m.weight_dtype(), dev).unwrap();
     let mut eng = RolloutEngine::new(eval_m, sample, 42).unwrap();
     eng.reset_tensor(init_ctx, Some(42)).unwrap();
-    for i in 0..6u32 {
-        eng.step(&Action::Discrete(i % action_size as u32)).unwrap();
-    }
-    sync(dev);
-    let iters = 30usize;
-    let t0 = Instant::now();
-    for i in 0..iters {
+    let ms = time_ms(dev, 6, 30, |i| {
         eng.step(&Action::Discrete((i % action_size) as u32)).unwrap();
-    }
-    sync(dev);
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    });
     (ms, 1000.0 / ms, eng.plan_replays())
 }
 
@@ -234,13 +135,10 @@ fn main() {
     env.print_adapter();
     let dev = env.dev;
 
-    // -------------------------------------------------------------------------
-    // Benchmark 1: Synthetic Arena 32x32 real GPU training A/B
-    // -------------------------------------------------------------------------
     println!("\n=== Benchmark 1: Arena 32x32 Real GPU Training A/B ===");
     let size = 32u32;
-    let train_ds = generate_arena_dataset(Split::Train, size, 32, 24, 1001);
-    let val_ds = generate_arena_dataset(Split::Val, size, 6, 16, 9001);
+    let train_ds = synth_arena_dataset(Split::Train, size, 10.0, 32, 24, 1001, true, PolicyKind::default());
+    let val_ds = synth_arena_dataset(Split::Val, size, 10.0, 6, 16, 9001, true, PolicyKind::default());
     let action_cfg = WorldActionConfig::from_action_space(train_ds.action_space()).unwrap();
 
     let train_arm = |label: &str, mem_kind: MemoryKind, mf_weight: f32| -> FlowWorldModel {
@@ -274,20 +172,14 @@ fn main() {
         };
         let mut tr = WorldTrainer::new(cfg, train_ds.clone(), None).unwrap();
         let sum = tr.train().unwrap();
-        let secs = t0.elapsed().as_secs_f64();
         println!(
             "[{label}] trained {} epochs ({} steps) in {:.2}s | final_loss={:.5}",
-            sum.epochs_completed, sum.steps_completed, secs, sum.final_train_loss.total
+            sum.epochs_completed,
+            sum.steps_completed,
+            t0.elapsed().as_secs_f64(),
+            sum.final_train_loss.total
         );
-        let model = tr.ema_model().unwrap_or(tr.model()).clone_structure(99).unwrap();
-        {
-            let _ng = folo_core::no_grad();
-            let src = tr.ema_model().unwrap_or(tr.model());
-            for (d, s) in model.named_tensors().iter().zip(src.named_tensors()) {
-                d.tensor.copy_from(&s.tensor).unwrap();
-            }
-        }
-        model
+        clone_eval_flow(tr.ema_model().unwrap_or(tr.model()), 99, None)
     };
 
     let base_m = train_arm("Baseline (ConvGru + StdFlow)", MemoryKind::ConvGru, 0.0);
@@ -310,16 +202,7 @@ fn main() {
         ("Upgraded + UniPc2 4-NFE", &upg_m, OdeSolver::UniPc2, 4),
     ] {
         let sc = SampleConfig::new(solver, steps).with_deterministic_init(true);
-        let mut eval_m = model.clone_structure(5).unwrap();
-        {
-            let _ng = folo_core::no_grad();
-            for (d, s) in eval_m.named_tensors().iter().zip(model.named_tensors()) {
-                d.tensor.copy_from(&s.tensor).unwrap();
-            }
-        }
-        eval_m.to_device(dev).unwrap();
-        eval_m.eval();
-        let mut eng = RolloutEngine::new(eval_m, sc, 777).unwrap();
+        let mut eng = RolloutEngine::new(clone_eval_flow(model, 5, Some(dev)), sc, 777).unwrap();
         let ev = WorldEvaluator::evaluate_dataset(
             &mut eng,
             val_ds.as_ref(),
@@ -329,25 +212,23 @@ fn main() {
                 max_episodes: 6,
                 counterfactual_pairs: 0,
                 counterfactual_horizon: 1,
-                entity_color_tol: 36,
                 seed: 777,
                 eval_batch_size: 1,
+                ..Default::default()
             },
         )
         .unwrap();
         let p1 = ev.report.psnr_1step.unwrap_or(0.0);
-        let p4 = ev.report.rollout.iter().find(|r| r.horizon == 4).and_then(|r| r.psnr).unwrap_or(0.0);
-        let p8 = ev.report.rollout.iter().find(|r| r.horizon == 8).and_then(|r| r.psnr).unwrap_or(0.0);
+        let h_psnr =
+            |h| ev.report.rollout.iter().find(|r| r.horizon == h).and_then(|r| r.psnr).unwrap_or(0.0);
         let (ms, hz, replays) = measure_latency(model, sc, dev);
         println!(
-            "{:<36} | {:>9.2} | {:>9.2} | {:>9.2} | {:>8.2} | {:>7.1} (replays={replays})",
-            tag, p1, p4, p8, ms, hz
+            "{tag:<36} | {p1:>9.2} | {:>9.2} | {:>9.2} | {ms:>8.2} | {hz:>7.1} (replays={replays})",
+            h_psnr(4),
+            h_psnr(8),
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Benchmark 2: 4-Cue Spatial Associative Recall (gap=8 >> context_len=2)
-    // -------------------------------------------------------------------------
     println!("\n=== Benchmark 2: 4-Cue Spatial Associative Recall (16x16, gap=8, context_len=2) ===");
     let gap = 8usize;
     let (recall_ds, cues) = build_associative_recall_dataset(16, gap);
@@ -356,16 +237,14 @@ fn main() {
         ("ConvGru   (mem=16)", 16, MemoryKind::ConvGru),
         ("DeltaNet  (mem=16)", 16, MemoryKind::DeltaNet),
     ] {
-        let mut mcfg = WorldModelConfig::new(
+        let mcfg = WorldModelConfig::new(
             WorldScale::TinyTest,
             [16, 16],
             2,
             WorldActionConfig::Discrete { num_actions: 2 },
         )
-        .with_memory_channels(mem_ch);
-        if mem_ch > 0 {
-            mcfg = mcfg.with_memory_kind(kind);
-        }
+        .with_memory_channels(mem_ch)
+        .with_memory_kind(kind);
         let cfg = WorldTrainConfig {
             model: mcfg,
             flow: FlowObjectiveConfig {
@@ -386,12 +265,9 @@ fn main() {
             warmup_iters: 3,
             bptt_steps: gap + 2,
             use_ema: false,
-            amp: false,
             seed: 42,
             device: dev,
             eval_every: 0,
-            self_forcing_prob: 0.0,
-            terminal_oversample: 1,
             ..Default::default()
         };
         let t0 = Instant::now();
@@ -399,12 +275,9 @@ fn main() {
         let sum = tr.train().unwrap();
         let (psnr, correct) = eval_recall(tr.model(), &cues, gap, dev);
         println!(
-            "{:<20} | time={:>5.2}s | loss={:.5} | recall_psnr={:>6.2} dB | cue_acc={}/{}",
-            label,
+            "{label:<20} | time={:>5.2}s | loss={:.5} | recall_psnr={psnr:>6.2} dB | cue_acc={correct}/{}",
             t0.elapsed().as_secs_f64(),
             sum.final_train_loss.total,
-            psnr,
-            correct,
             cues.len()
         );
     }

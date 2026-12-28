@@ -3,9 +3,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::time::Instant;
-
-use common::{GpuBenchEnv, build_latent_flow, build_pixel_flow, fmt_refusal, sync};
+use common::{GpuBenchEnv, build_latent_flow, build_pixel_flow, fmt_refusal, time_ms};
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 use folo_data::world::ActionSpace;
@@ -36,15 +34,11 @@ fn bench_planner_suite<W: WorldModel>(
         for _ in 0..2 {
             let _ = planner.plan_from_state(&root_state).unwrap();
         }
-        sync(dev);
         let rep0 = planner.engine().plan_replays();
-        let t0 = Instant::now();
         let mut last = None;
-        for _ in 0..decisions {
+        let ms = time_ms(dev, 0, decisions, |_| {
             last = Some(planner.plan_from_state(&root_state).unwrap());
-        }
-        sync(dev);
-        let ms = t0.elapsed().as_secs_f64() * 1000.0 / (decisions as f64);
+        });
         let res = last.unwrap();
         println!(
             "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | br={:<3} steps={:<3} | replays={}{}",

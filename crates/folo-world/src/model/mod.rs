@@ -590,3 +590,75 @@ macro_rules! impl_latent_world_model {
     };
 }
 pub(crate) use impl_latent_world_model;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assert_pooled_and_checkpoint_parity<M: WorldModel>(
+    model: &mut M,
+    set_ckpt: impl FnOnce(&mut M, bool),
+    hw: usize,
+    t_val: f32,
+    act_vals: [u32; 2],
+    include_reward_in_loss: bool,
+    rng: &mut Rng,
+    tag: &str,
+) -> Result<()> {
+    let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let x1 = Tensor::randn([1, 3, hw, hw], 0.0, 0.5, rng);
+    let ctx1 = Tensor::randn([1, 6, hw, hw], 0.0, 0.5, rng);
+    let (t, tau) = (Tensor::from_slice(&[t_val], [1])?, Tensor::zeros([1]));
+    let act = Tensor::from_slice(&act_vals, [1, 2])?;
+    let mem1 = model.memory_shape(1, [hw, hw]).map(|s| Tensor::randn(s, 0.0, 0.2, rng));
+
+    // Verify no_grad pooled execution matches grad forward bit-identically and retains live outputs
+    // across a subsequent pooled forward with different inputs.
+    let out_grad = model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, mem1.as_ref())?;
+    let (out_ng, snap) = {
+        let _ng = folo_core::no_grad();
+        let out = folo_core::cpu::in_pool(|| {
+            model.predict_velocity_with_memory(&x1, &ctx1, &t, &tau, &act, mem1.as_ref())
+        })?;
+        let snap = (
+            bits(&out.velocity),
+            out.reward.as_ref().map(bits),
+            out.done_logits.as_ref().map(bits),
+            out.memory_out.as_ref().map(bits),
+        );
+        assert_eq!(snap.0, bits(&out_grad.velocity), "{tag}: velocity");
+        assert_eq!(snap.1, out_grad.reward.as_ref().map(bits), "{tag}: reward");
+        assert_eq!(snap.2, out_grad.done_logits.as_ref().map(bits), "{tag}: done");
+        assert_eq!(snap.3, out_grad.memory_out.as_ref().map(bits), "{tag}: mem");
+        let x2 = Tensor::randn([1, 3, hw, hw], 0.0, 0.5, rng);
+        let ctx2 = Tensor::randn([1, 6, hw, hw], 0.0, 0.5, rng);
+        let _ = folo_core::cpu::in_pool(|| {
+            model.predict_velocity_with_memory(&x2, &ctx2, &t, &tau, &act, mem1.as_ref())
+        })?;
+        (out, snap)
+    };
+    assert_eq!(bits(&out_ng.velocity), snap.0, "{tag}: retained velocity");
+    assert_eq!(out_ng.reward.as_ref().map(bits), snap.1, "{tag}: retained reward");
+    assert_eq!(out_ng.done_logits.as_ref().map(bits), snap.2, "{tag}: retained done");
+    assert_eq!(out_ng.memory_out.as_ref().map(bits), snap.3, "{tag}: retained mem");
+
+    // Verify backward pass and grad_checkpoint parity.
+    let run_bwd = |m: &M| -> Result<Vec<f32>> {
+        let x_leaf = x1.detach().requires_grad_();
+        let o = m.predict_velocity_with_memory(&x_leaf, &ctx1, &t, &tau, &act, mem1.as_ref())?;
+        let mut loss = o.velocity.square()?.mean_all()?;
+        if include_reward_in_loss && let Some(r) = &o.reward {
+            loss = loss.add(&r.square()?.mean_all()?)?;
+        }
+        if let Some(mem) = &o.memory_out {
+            loss = loss.add(&mem.square()?.mean_all()?)?;
+        }
+        Ok(loss.backward()?.get(&x_leaf).unwrap().to_vec::<f32>()?)
+    };
+    let dx1 = run_bwd(model)?;
+    assert!(dx1.iter().all(|v| v.is_finite()) && dx1.iter().any(|&v| v.abs() > 1e-6), "{tag}");
+    set_ckpt(model, true);
+    let dx2 = run_bwd(model)?;
+    for (a, b) in dx1.iter().zip(&dx2) {
+        assert!((a - b).abs() <= 1e-5, "{tag} ckpt dx mismatch: {a} vs {b}");
+    }
+    Ok(())
+}

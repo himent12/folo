@@ -51,17 +51,17 @@ impl Detector {
             ));
         }
 
-        let synthetic_buf;
-        let (rgba, width, height, probe_source) = match probe {
+        let (synthetic_buf, rgba_w_h_src) = match probe {
             Some((bytes, w, h)) => {
                 validate_rgba(bytes, w, h)?;
-                (bytes, w, h, "image")
+                (None, Some((bytes, w, h, "image")))
             }
-            None => {
-                let (buf, w, h) = synthetic_probe_rgba(DEFAULT_PROBE_SIZE[0], DEFAULT_PROBE_SIZE[1]);
-                synthetic_buf = buf;
-                (synthetic_buf.as_slice(), w, h, "synthetic")
-            }
+            None => (Some(synthetic_probe_rgba(DEFAULT_PROBE_SIZE[0], DEFAULT_PROBE_SIZE[1])), None),
+        };
+        let (rgba, width, height, probe_source) = match (&synthetic_buf, rgba_w_h_src) {
+            (_, Some(p)) => p,
+            (Some((buf, w, h)), None) => (buf.as_slice(), *w, *h, "synthetic"),
+            _ => unreachable!(),
         };
 
         let profile = self.checkpoint_profile();
@@ -100,16 +100,15 @@ impl Detector {
 
         for &idx in &distinct {
             for _ in 0..warmup {
-                let _ = self
-                    .detect_single_resolved(
-                        rgba,
-                        width,
-                        height,
-                        &resolved[idx],
-                        &nms_configs[idx],
-                        Instant::now(),
-                    )
-                    .await?;
+                self.detect_single_resolved(
+                    rgba,
+                    width,
+                    height,
+                    &resolved[idx],
+                    &nms_configs[idx],
+                    Instant::now(),
+                )
+                .await?;
             }
         }
 

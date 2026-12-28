@@ -90,36 +90,36 @@ impl ActionEncoder {
     ) -> Result<Self> {
         cfg.validate()?;
         check_pos_usize(context_len, "ActionEncoder: context_len")?;
-        if format_spec == crate::io::WORLD_FORMAT_SPEC_V1 {
-            return Ok(match *cfg {
-                WorldActionConfig::Discrete { num_actions } => {
-                    let weight =
-                        folo_nn::init::normal([num_actions + 1, cond_dim], 0.5, rng).requires_grad_();
-                    let emb = Embedding::from_tensor(weight)?;
-                    Self::DiscreteV1 { emb, num_actions, context_len }
-                }
-                WorldActionConfig::Continuous { dim } => {
-                    let fc1 = Linear::new(dim + 1, cond_dim, true, rng);
-                    let fc2 = Linear::new(cond_dim, cond_dim, true, rng);
-                    Self::ContinuousV1 { fc1, fc2, dim, context_len }
-                }
-            });
-        }
-        let slot_dim = (cond_dim / context_len).max(16);
-        let flat_dim = context_len * slot_dim;
+        let is_v1 = format_spec == crate::io::WORLD_FORMAT_SPEC_V1;
+        let slot_dim = if is_v1 { cond_dim } else { (cond_dim / context_len).max(16) };
+        let flat_dim = if is_v1 { cond_dim } else { context_len * slot_dim };
         Ok(match *cfg {
             WorldActionConfig::Discrete { num_actions } => {
                 // Match the O(1) scale of the sinusoidal time/tau MLP outputs so action conditioning
                 // receives immediate, balanced gradients alongside flow time `t`.
-                let weight = folo_nn::init::normal([num_actions + 1, slot_dim], 0.5, rng).requires_grad_();
-                let emb = Embedding::from_tensor(weight)?;
-                let proj = Linear::new(flat_dim, cond_dim, true, rng);
-                Self::Discrete { emb, proj, num_actions, context_len, slot_dim }
+                let emb = Embedding::from_tensor(
+                    folo_nn::init::normal([num_actions + 1, slot_dim], 0.5, rng).requires_grad_(),
+                )?;
+                if is_v1 {
+                    Self::DiscreteV1 { emb, num_actions, context_len }
+                } else {
+                    Self::Discrete {
+                        emb,
+                        proj: Linear::new(flat_dim, cond_dim, true, rng),
+                        num_actions,
+                        context_len,
+                        slot_dim,
+                    }
+                }
             }
             WorldActionConfig::Continuous { dim } => {
                 let fc1 = Linear::new(dim + 1, slot_dim, true, rng);
                 let fc2 = Linear::new(flat_dim, cond_dim, true, rng);
-                Self::Continuous { fc1, fc2, dim, context_len, slot_dim }
+                if is_v1 {
+                    Self::ContinuousV1 { fc1, fc2, dim, context_len }
+                } else {
+                    Self::Continuous { fc1, fc2, dim, context_len, slot_dim }
+                }
             }
         })
     }
@@ -168,7 +168,11 @@ fn prepare_discrete_action(
     context_len: usize,
     want_seq: bool,
 ) -> Result<Tensor> {
-    check_discrete_dtype(action)?;
+    invalid_if!(
+        !matches!(action.dtype(), DType::U32 | DType::I64),
+        "discrete action must have dtype U32 or I64, got {}",
+        action.dtype()
+    );
     match action.dims() {
         [b, l] if *b == batch && *l == context_len => {
             if want_seq {
@@ -411,18 +415,14 @@ fn residual_conv(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> Result<Ten
 impl AdaGnResBlock {
     /// Construct an [`AdaGnResBlock`] with `groups` GroupNorm groups and `cond_dim` FiLM conditioning.
     pub fn new(in_ch: usize, out_ch: usize, cond_dim: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        let g1 = groups.min(in_ch);
-        let g2 = groups.min(out_ch);
-        let norm1 = GroupNorm::new(g1, in_ch)?;
+        let norm1 = GroupNorm::new(groups.min(in_ch), in_ch)?;
         let conv1 = Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)?;
-        let norm2 = GroupNorm::new(g2, out_ch)?;
+        let norm2 = GroupNorm::new(groups.min(out_ch), out_ch)?;
         let film = FiLM::new(cond_dim, out_ch)?;
         let conv2 = Conv2d::try_new(Conv2dConfig::new(out_ch, out_ch, 3).padding(1), rng)?;
-        let skip = if in_ch != out_ch {
-            Some(Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 1).padding(0), rng)?)
-        } else {
-            None
-        };
+        let skip = (in_ch != out_ch)
+            .then(|| Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 1).padding(0), rng))
+            .transpose()?;
         Ok(Self { norm1, conv1, norm2, film, conv2, skip })
     }
 
@@ -443,17 +443,7 @@ impl AdaGnResBlock {
         x: &Tensor,
         project: impl FnOnce() -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
-        let mut h = fused_ops::group_norm_film_act(&self.norm1, x, None, None, NormAct::Gelu)?;
-        h = residual_conv(&self.conv1, &h, None)?;
-        {
-            let (scale, shift) = project()?;
-            h = fused_ops::group_norm_film_act(&self.norm2, &h, Some(&scale), Some(&shift), NormAct::Gelu)?;
-        }
-        let res = match &self.skip {
-            Some(proj) => match_dtype_into(proj.forward(x)?, h.dtype())?,
-            None => match_dtype(x, h.dtype())?,
-        };
-        residual_conv(&self.conv2, &h, Some(&res))
+        self.forward_with_film_owned(x.clone(), project)
     }
 
     pub(super) fn forward_with_film_owned(
@@ -462,20 +452,10 @@ impl AdaGnResBlock {
         project: impl FnOnce() -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
         // When `skip` projects `x` (e.g. decoder `2*C -> C`), project `res` and run `norm1` before
-        // dropping `x` so `conv1` (and its Winograd/im2col scratch), `norm2`, and `conv2` never
-        // overlap with the full `2*C` input buffer.
-        let (mut h, res) = match &self.skip {
-            Some(proj) => {
-                let res = proj.forward(&x)?;
-                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
-                drop(x);
-                (h, res)
-            }
-            None => {
-                let h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
-                (h, x)
-            }
-        };
+        // dropping `x` (via `unwrap_or`) so `conv1` never overlaps with the full `2*C` input buffer.
+        let res = self.skip.as_ref().map(|proj| proj.forward(&x)).transpose()?;
+        let mut h = fused_ops::group_norm_film_act(&self.norm1, &x, None, None, NormAct::Gelu)?;
+        let res = res.unwrap_or(x);
         h = residual_conv(&self.conv1, &h, None)?;
         {
             let (scale, shift) = project()?;
@@ -582,10 +562,12 @@ impl RewardDoneHead {
                 return Err(WorldError::Invalid(format!("unsupported RewardDoneHead format spec {other}")));
             }
         };
-        let fc1 = Linear::new(in_dim, cond_dim, true, rng);
-        let reward_out = Linear::new(cond_dim, 1, true, rng);
-        let done_out = Linear::new(cond_dim, 2, true, rng);
-        Ok(Self { fc1, reward_out, done_out, mode })
+        Ok(Self {
+            fc1: Linear::new(in_dim, cond_dim, true, rng),
+            reward_out: Linear::new(cond_dim, 1, true, rng),
+            done_out: Linear::new(cond_dim, 2, true, rng),
+            mode,
+        })
     }
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])` from `mid_feat [B, c3, H/8, W/8]`,
@@ -620,15 +602,6 @@ impl RewardDoneHead {
         };
         project_reward_done(&self.fc1, &self.reward_out, &self.done_out, &joined)
     }
-}
-
-fn check_discrete_dtype(action: &Tensor) -> Result<()> {
-    invalid_if!(
-        !matches!(action.dtype(), DType::U32 | DType::I64),
-        "discrete action must have dtype U32 or I64, got {}",
-        action.dtype()
-    );
-    Ok(())
 }
 
 fn append_cond_flag<const N: usize>(

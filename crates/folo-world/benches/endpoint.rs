@@ -11,11 +11,10 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::common::{GpuBenchEnv, sync};
+    use super::common::{GpuBenchEnv, alternating_rounds, median_f64, to_cpu_f32, trace_ops};
     use folo_core::{DType, Device, Tensor, no_grad, rng::Rng};
     use folo_gpu::ForwardPlans;
     use folo_world::{WorldError, sampler::trajectory_midpoint};
-    use std::time::Instant;
 
     const ROUNDS: usize = 12;
     const REPLAYS: usize = 64;
@@ -57,14 +56,8 @@ mod native {
                 })
                 .unwrap()
         };
-        let ctx = folo_gpu::context_for(dev).unwrap();
-        let ops = [0, 1].map(|i| {
-            ctx.trace_begin();
-            execute(i);
-            ctx.trace_end().len()
-        });
-        assert_eq!(ops[1], counts.len());
-        assert!(ops[0] > ops[1]);
+        let ops = [0, 1].map(|i| trace_ops(dev, || execute(i)).1);
+        assert!(ops[1] == counts.len() && ops[0] > ops[1]);
         for _ in 0..4 {
             execute(0);
             execute(1);
@@ -72,9 +65,7 @@ mod native {
         let bits = |i| {
             execute(i)
                 .into_iter()
-                .flat_map(|y| {
-                    y.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
-                })
+                .flat_map(|y| to_cpu_f32(&y))
                 .map(|v| {
                     assert!(v.is_finite());
                     v.to_bits()
@@ -85,26 +76,14 @@ mod native {
         assert_eq!(reference.len(), counts.iter().sum::<usize>());
         assert!(reference == bits(1), "forecast output mismatch for {name} {dt:?}");
         let before = plans.each_ref().map(ForwardPlans::replays);
-        let mut us = [Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS)];
-        sync(dev);
-        for r in 0..ROUNDS {
-            for i in [r % 2, 1 - r % 2] {
-                let start = Instant::now();
-                for _ in 0..REPLAYS {
-                    execute(i);
-                }
-                sync(dev);
-                us[i].push(start.elapsed().as_secs_f64() * 1e6 / REPLAYS as f64);
-            }
-        }
+        let us = alternating_rounds(dev, ROUNDS, REPLAYS, 1e6, |i, _| {
+            execute(i);
+        });
         for (i, plan) in plans.iter().enumerate() {
             assert_eq!(plan.replays() - before[i], (ROUNDS * REPLAYS) as u64, "{:?}", plan.refusal());
         }
         let wins = us[0].iter().zip(&us[1]).filter(|(a, b)| a > b).count();
-        let [old, new] = us.map(|mut t| {
-            t.sort_by(f64::total_cmp);
-            (t[ROUNDS / 2 - 1] + t[ROUNDS / 2]) * 0.5
-        });
+        let [old, new] = us.map(|mut t| median_f64(&mut t));
         println!(
             "{name} {dt:?} ops={ops:?} {old:.3} -> {new:.3} us, {:.3}x, wins={wins}/{ROUNDS}",
             old / new
