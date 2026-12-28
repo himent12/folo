@@ -115,6 +115,12 @@ opens without checking train2017's 118 287 images (the probe of a file not opene
 machine (an i7-14700KF), 0.35 ms each at 28 threads: 40-50 s for train2017).
 
 ### Scan cache
+On a cache miss, `verify_images` checks each image even when COCO declares its dimensions. For common JPEGs,
+`probe_size` reads one buffered block (currently 8 KiB), walks the marker lengths for EXIF and passes the header
+through the first Start of Scan segment to the `image` decoder for validation and dimensions. If the header
+doesn't fit, the marker sequence is unfamiliar or the decoder rejects the prefix, the probe retries with the
+file reader. This can read the entire JPEG and finds EXIF even after large metadata segments.
+
 Opening a large dataset costs a header probe per image (COCO train2017: 30-80 s on our test machine when the files
 were not opened since boot) and, for COCO, a parse of the JSON (5-8 s for train2017's 448 MB). With
 `folo_data::set_scan_cache_dir(Some(dir))` (`folo` sets `<FOLO_HOME>/cache/scan`, docs/CLI.md Caches; off by default)
