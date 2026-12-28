@@ -17,7 +17,29 @@ use super::distill_step::{
 use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
-use crate::loss::{BoxLossKind, LossConfig, device_loss_supported, targets_from_normalized_with_weights};
+use crate::loss::{
+    BoxLossKind, DistillConfig, LossConfig, device_loss_supported, targets_from_normalized_with_weights,
+};
+
+// Derive the gains once per epoch from the original recipe. Checkpoints and resumed runs keep
+// the original gains, even when the last epochs use only supervised losses.
+fn epoch_distill_cfg(cfg: &DistillConfig, closed: bool) -> Option<DistillConfig> {
+    let scale = if closed { cfg.close_scale } else { 1.0 };
+    if scale == 0.0 {
+        return None;
+    }
+    let mut d = cfg.clone();
+    if scale != 1.0 {
+        // CrossKD multiplies these two gains by cross_kd_gain, so leave its multiplier alone.
+        d.cls_gain *= scale;
+        d.dfl_gain *= scale;
+        d.cwd_gain *= scale;
+        d.iou_gain *= scale;
+        d.vfm_gain *= scale;
+        d.vfm_p4_gain *= scale;
+    }
+    Some(d)
+}
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
 impl Drop for RestoreGrad {
@@ -49,7 +71,8 @@ impl Trainer {
                     .collect(),
             )
         });
-        if self.cfg.bn_freeze_close_mosaic && self.is_mosaic_closed(e) {
+        let closed = self.is_mosaic_closed(e);
+        if self.cfg.bn_freeze_close_mosaic && closed {
             let freeze_bn = |m: &dyn Module| {
                 m.for_each_module(&mut |_, sub| {
                     if let Some(bn) = (sub as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
@@ -64,8 +87,15 @@ impl Trainer {
         }
         let loss_cfg = self.epoch_loss_cfg(e);
         let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
-        let need_kd_asg = self.teacher.is_some()
-            && self.cfg.distill.as_ref().is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let epoch_distill = self.cfg.distill.as_ref().and_then(|d| epoch_distill_cfg(d, closed));
+        let distill = epoch_distill.as_ref();
+        let with_teacher = self.teacher.is_some() && distill.is_some();
+        let need_kd_asg = with_teacher && distill.is_some_and(|d| d.bckd_gamma > 0.0 || d.gt_verify);
+        let want_cwd = with_teacher && distill.is_some_and(|d| d.cwd_gain > 0.0);
+        let want_cross_kd = with_teacher && distill.is_some_and(|d| d.cross_kd_gain > 0.0);
+        let want_vfm_p5 = distill.is_some_and(DistillConfig::has_vfm_p5);
+        let want_vfm_p4 = distill.is_some_and(DistillConfig::has_vfm_p4);
+        let want_vfm = want_vfm_p5 || want_vfm_p4;
         self.acc.zero();
         let (nb, acc_n) = (self.nb, self.accumulate);
         let decay = self.opt.groups().iter().position(|g| g.name == "decay").unwrap_or(0);
@@ -128,20 +158,14 @@ impl Trainer {
                 }
             }
             let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
-            let want_vfm_p5 = self.cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p5());
-            let want_vfm_p4 = self.cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4());
-            let want_vfm = want_vfm_p5 || want_vfm_p4;
-            let vfm_batch = load_vfm_batch_targets(&mut batch, self.cfg.distill.as_ref(), self.device)?;
+            let vfm_batch = load_vfm_batch_targets(&mut batch, distill, self.device)?;
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {
                 snapshot.recapture()?;
                 snapshot_dirty = false;
             }
-            let teacher_batch = self.teacher.as_ref().map(|t| t.batch(&x)).transpose()?;
-            let want_cwd =
-                self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cwd_gain > 0.0);
-            let want_cross_kd =
-                self.teacher.is_some() && self.cfg.distill.as_ref().is_some_and(|d| d.cross_kd_gain > 0.0);
+            let teacher_batch =
+                self.teacher.as_ref().filter(|_| with_teacher).map(|t| t.batch(&x)).transpose()?;
             let project_distill = |pyr: &[Tensor; 3]| -> Result<(Option<[Tensor; 3]>, VfmStepPreds)> {
                 let s_pyr = want_cwd
                     .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(pyr))
@@ -165,7 +189,7 @@ impl Trainer {
                     let cross_in = taps.cross_features.map(project_cross).transpose()?;
                     let (s_pyr, vp) = project_distill(&taps.neck_pyramid)?;
                     (taps.output, s_pyr, vp, cross_in, Some(aux_raw))
-                } else if want_cross_kd && self.teacher.is_some() {
+                } else if want_cross_kd {
                     let (out, pyr, cross_feats) = self.model.forward_with_pyramid_and_cross_features(&x)?;
                     let cross_in = project_cross(cross_feats)?;
                     let (s_pyr, vp) = project_distill(&pyr)?;
@@ -216,6 +240,7 @@ impl Trainer {
                 out: det_out.head,
                 targets: &targets,
                 loss_cfg: &loss_cfg,
+                distill,
                 o2o_cfg: &o2o_cfg,
                 snapshot: &snapshot,
             };

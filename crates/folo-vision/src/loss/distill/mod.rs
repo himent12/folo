@@ -37,6 +37,10 @@ fn is_default_cwd_temperature(v: &f32) -> bool {
     *v == DEFAULT_CWD_TEMPERATURE
 }
 
+fn is_unscaled(v: &f32) -> bool {
+    *v == 1.0
+}
+
 /// `TrainConfig.distill` (docs/MODEL.md §8.9): teacher path/name and distillation loss settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,6 +91,10 @@ pub struct DistillConfig {
     /// student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub iou_gain: f32,
+    /// Fraction of detector and VFM distillation to retain after mosaic closes (0 through 1).
+    /// The default keeps all terms unchanged. Zero skips the teacher and adapter forwards.
+    #[serde(skip_serializing_if = "is_unscaled")]
+    pub close_scale: f32,
 }
 
 impl Default for DistillConfig {
@@ -106,6 +114,7 @@ impl Default for DistillConfig {
             vfm_gain: 0.0,
             vfm_p4_gain: 0.0,
             iou_gain: 0.0,
+            close_scale: 1.0,
         }
     }
 }
@@ -171,6 +180,7 @@ impl DistillConfig {
             ("distill.vfm_gain", self.vfm_gain, 0.0, MAX_GAIN, None),
             ("distill.vfm_p4_gain", self.vfm_p4_gain, 0.0, MAX_GAIN, None),
             ("distill.iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
+            ("distill.close_scale", self.close_scale, 0.0, 1.0, None),
             ("distill.temperature", self.temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.cwd_temperature", self.cwd_temperature, *TEMPERATURE.start(), *TEMPERATURE.end(), None),
             ("distill.bckd_gamma", self.bckd_gamma, 0.0, 5.0, Some("in 0..=5")),

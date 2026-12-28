@@ -142,6 +142,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             ("vfm_gain", json!(0.0)),
             ("vfm_p4_gain", json!(0.0)),
             ("iou_gain", json!(0.0)),
+            ("close_scale", json!(1.0)),
         ] {
             distill.entry(key).or_insert(value);
         }

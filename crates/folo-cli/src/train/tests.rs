@@ -150,6 +150,7 @@ fn teacher_flag_and_distill_keys() {
             "distill.cwd_gain=0.75",
             "distill.cwd_temperature=3.0",
             "distill.iou_gain=1.0",
+            "distill.close_scale=0.25",
             "distill.teacher_weights=[0.6,0.4]",
         ],
     )
@@ -163,6 +164,7 @@ fn teacher_flag_and_distill_keys() {
             && (c.cls_lr_close_scale - 0.333).abs() < 1e-9
     );
     let d = c.distill.unwrap();
+    assert_eq!(d.close_scale, 0.25);
     assert_eq!(
         (
             c.loss.mal_gamma,
@@ -554,6 +556,46 @@ fn stop_server_runs_and_marker_preservation() {
         (b"{\"mine\":true}".to_vec(), b"keep".to_vec())
     );
     assert_eq!(std::fs::read_dir(&user).unwrap().count(), 2);
+}
+
+#[test]
+fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
+    use folo_server::cli::{recorded_distill, train_command, with_distill};
+    use folo_vision::DistillConfig;
+
+    let dir = TestDir::new("copy-distillation");
+    let teacher_file = dir.join("test teacher.folo");
+    wr(&teacher_file, b"fixture");
+    let path = folo_api::json::path(&teacher_file);
+    let vfm = dir.join("features");
+    std::fs::create_dir(&vfm).unwrap();
+    let bank = folo_api::json::path(&vfm);
+    let api: folo_api::TrainConfig = serde_json::from_value(json!({"dataset_id": "ds_1"})).unwrap();
+    let teacher = DistillConfig {
+        bckd_gamma: 1.5,
+        gt_verify: true,
+        iou_gain: 0.125,
+        close_scale: 0.25,
+        ..DistillConfig::new(&path)
+    };
+    for expected in [
+        DistillConfig::new(path),
+        teacher.clone(),
+        DistillConfig { close_scale: 0.0, ..DistillConfig::new_vfm(&bank, 1.0) },
+        DistillConfig { vfm_dir: Some(bank.clone()), vfm_gain: 0.5, ..teacher },
+    ] {
+        wr(dir.join("config.json"), json!({"train":{"distill":expected}}).to_string());
+        let cmd = with_distill(
+            train_command(&api, "data", folo_api::DatasetFormat::Coco, None),
+            recorded_distill(&dir),
+        );
+        let args = parse_train(&cmd.argv.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut base = TrainConfig::default();
+        super::apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref()).unwrap();
+        let actual = apply_sets(base, &args.set).unwrap().distill.unwrap();
+        assert_eq!(actual, expected, "{}", cmd.cli);
+        assert_eq!(cmd.cli.matches("distill.close_scale=").count(), usize::from(expected.close_scale != 1.0));
+    }
 }
 
 #[test]

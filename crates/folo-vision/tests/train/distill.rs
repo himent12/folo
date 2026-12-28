@@ -332,6 +332,64 @@ fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
 }
 
 #[test]
+fn fractional_close_scale_matches_explicit_gains_for_the_same_updates() {
+    let dir = TestDir::new("distill-fractional-close");
+    let teacher = teacher_file(&dir, 2, 123);
+    let tiny = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
+    let run = |scale, cls_gain, dfl_gain| {
+        let mut cfg = crate::common::cpu_tiny_train_cfg(1);
+        cfg.augment.mosaic = 1.0;
+        cfg.augment.close_mosaic_fixed = Some(1);
+        cfg.distill =
+            Some(DistillConfig { close_scale: scale, cls_gain, dfl_gain, ..DistillConfig::new(&teacher) });
+        let (opts, log) = train_opts(None);
+        let mut t = Trainer::new(cfg, tiny.clone(), opts).unwrap();
+        t.run().unwrap();
+        let kd = log_messages(&log).into_iter().find(|l| l.starts_with("epoch 1: distillation cls")).unwrap();
+        (weights_hash(&t), kd)
+    };
+    let scaled = run(0.25, 2.0, 3.0);
+    assert_eq!(scaled, run(1.0, 0.5, 0.75));
+    assert_ne!(scaled.1, run(1.0, 2.0, 3.0).1);
+}
+
+#[test]
+fn close_scale_zero_stops_distillation_at_the_same_epoch_after_resume() {
+    let dir = TestDir::new("distill-close-scale");
+    let teacher = fused_teacher(&dir, "n", 117, false);
+    let tiny = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
+    let mut cfg = micro(2);
+    cfg.batch = 2;
+    cfg.nbs = 2;
+    cfg.workers = 0;
+    cfg.augment.mosaic = 1.0;
+    cfg.augment.close_mosaic = 1;
+    cfg.distill = Some(DistillConfig {
+        cwd_gain: 0.5,
+        cross_kd_gain: 0.5,
+        close_scale: 0.0,
+        ..DistillConfig::new(teacher)
+    });
+    let (full, resumed) = check_adapter_resume(
+        cfg,
+        &tiny,
+        &dir.join("full"),
+        &dir.join("resumed"),
+        "close mosaic without teacher",
+        |ad| assert!(ad.has_cwd()),
+    );
+    assert!(full.iter().any(|l| l.starts_with("epoch 1: distillation cls")));
+    for msgs in [full, resumed] {
+        assert!(!msgs.iter().any(|l| l.starts_with("epoch 2: distillation")));
+    }
+    let file = ModelFile::open(dir.join("resumed/weights/last.folo")).unwrap();
+    let stored = &file.checkpoint().unwrap().train["distill"];
+    assert_eq!(stored["close_scale"], 0.0);
+    assert_eq!(stored["cls_gain"], 0.5);
+    assert_eq!(stored["cwd_gain"], 0.5);
+}
+
+#[test]
 fn folo_v1_compact_student_cross_kd_from_v2_teacher_resume_and_zero_export_cost() {
     let dir = TestDir::new("distill-v1-cross-kd");
     let teacher_s = fused_teacher(&dir, "s", 109, false);
